@@ -551,3 +551,60 @@ fn signed_texture_exchange_readback() {
         assert_eq!(data, [10, -123, -7, 40]);
     }
 }
+
+#[test]
+#[ignore = "requires Metal 4, Xcode Metal tools and spirv-val"]
+fn forced_early_tests_control_fragment_side_effects() {
+    let gpu = Gpu::new();
+    let (vl, v, _) = gpu.shader(
+        ShaderSource::Wgsl(
+            r#"
+        @vertex fn main(@builtin(vertex_index) i:u32)->@builtin(position) vec4<f32>{
+            return vec4(vec2<f32>(f32((i<<1u)&2u),f32(i&2u))*2.-1.,0.5,1.);
+        }
+    "#,
+        ),
+        &selected("main"),
+    );
+    let desc = unsafe {
+        MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+            MTLPixelFormat::Depth32Float,
+            4,
+            4,
+            false,
+        )
+    };
+    desc.setStorageMode(MTLStorageMode::Private);
+    desc.setUsage(MTLTextureUsage::RenderTarget);
+    let depth = gpu.device.newTextureWithDescriptor(&desc).unwrap();
+    let ds = MTLDepthStencilDescriptor::new();
+    ds.setDepthCompareFunction(MTLCompareFunction::Less);
+    let state = gpu.device.newDepthStencilStateWithDescriptor(&ds).unwrap();
+    for early in [false, true] {
+        let input = bytes(&depth_side_effects(early));
+        validate_spirv(&input);
+        let (fl, f, t) = gpu.shader(ShaderSource::Spirv(&input), &selected("main"));
+        let slot = t.bindings().resources[0].slot.index();
+        for (clear, pass) in [(0.25, false), (0.75, true)] {
+            let count = gpu.buffer(&[0, 7, 8, 9]);
+            let table = gpu.table();
+            unsafe {
+                table.setAddress_atIndex(count.gpuAddress(), slot.into());
+            }
+            let pixels = render_pass(
+                &gpu,
+                (&vl, &v),
+                (&fl, &f),
+                0..3,
+                &table,
+                (&[&count], &[]),
+                Some((&depth, &state, clear)),
+            );
+            let actual = unsafe { *count.contents().as_ptr().cast::<[u32; 4]>() };
+            assert_eq!(actual, [if early && !pass { 0 } else { 16 }, 7, 8, 9]);
+            assert!(pixels
+                .iter()
+                .all(|p| p[..3] == [if pass { 255 } else { 0 }; 3]));
+        }
+    }
+}

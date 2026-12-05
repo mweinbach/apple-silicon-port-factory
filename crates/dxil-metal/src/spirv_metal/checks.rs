@@ -1216,3 +1216,53 @@ fn texture_exchange_is_native_or_rejected() {
             .contains("device-scope relaxed")
     );
 }
+
+#[test]
+fn forced_early_tests_are_explicit_and_reject_depth_writes() {
+    let opts = selected("main");
+    for early in [false, true] {
+        let words = depth_side_effects(early);
+        assert_eq!(
+            spv::instructions(&words).any(|(_, op, w)| op == Some(spirv::Op::ExecutionMode)
+                && w[2] == spirv::ExecutionMode::EarlyFragmentTests as u32),
+            early
+        );
+        let input = bytes(&words);
+        let source = ShaderSource::Spirv(&input);
+        let t = translate_test(source, &opts).unwrap();
+        assert_eq!(
+            t.translation()
+                .msl_source
+                .matches("[[early_fragment_tests]]")
+                .count(),
+            usize::from(early)
+        );
+        assert_eq!(
+            t.translation()
+                .reflection
+                .json
+                .contains(r#""early_depth_test":"Force""#),
+            early
+        );
+        let mut denied = opts.clone();
+        denied
+            .capabilities
+            .remove(ShaderCapabilities::EARLY_DEPTH_TEST);
+        assert_eq!(prepare(source, &denied).is_err(), early);
+    }
+    let depth =
+        "@fragment @early_depth_test(force) fn main()->@builtin(frag_depth) f32 {return 0.25;}";
+    assert!(
+        translate_test(ShaderSource::Spirv(&bytes(&wgsl_spirv(depth))), &opts)
+            .unwrap_err()
+            .to_string()
+            .contains("forbid depth")
+    );
+    let conservative = depth.replace("force", "less_equal");
+    let t = translate_test(ShaderSource::Wgsl(&conservative), &opts).unwrap();
+    assert!(t.translation().msl_source.contains("[[depth(any)]]"));
+    assert!(!t
+        .translation()
+        .msl_source
+        .contains("[[early_fragment_tests]]"));
+}

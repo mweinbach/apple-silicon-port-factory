@@ -76,3 +76,35 @@ pub(super) fn writer_view(module: &Module) -> Result<Cow<'_, Module>, Error> {
     }
     Ok(out)
 }
+
+/// Metal Shading Language spec, graphics functions. Force changes observable
+/// storage side effects of rejected fragments. Conservative depth only permits
+/// an optimization, so keep ordinary late tests and the original depth result.
+pub(super) fn fragment_tests(
+    ep: &naga::EntryPoint,
+    name: &str,
+    source: &mut String,
+) -> Result<(), Error> {
+    if ep.early_depth_test != Some(naga::EarlyDepthTest::Force) {
+        return Ok(());
+    }
+    if source.contains("[[depth(") || source.contains("[[stencil]]") {
+        return Err(unsupported(
+            "Metal early fragment tests forbid depth or stencil outputs",
+        ));
+    }
+    // Require the exact emitted declaration, including the final function
+    // name. A writer format change must not silently revert to late tests.
+    let bad = || unsupported("cannot identify a unique Metal fragment declaration for early tests");
+    let mut entries = source.match_indices("\nfragment ");
+    let (at, _) = entries.next().ok_or_else(bad)?;
+    let line = source[at + 1..].lines().next().ok_or_else(bad)?;
+    if entries.next().is_some()
+        || source.contains("[[early_fragment_tests]]")
+        || !line.ends_with(&format!(" {name}("))
+    {
+        return Err(bad());
+    }
+    source.insert_str(at + 1, "[[early_fragment_tests]]\n");
+    Ok(())
+}
