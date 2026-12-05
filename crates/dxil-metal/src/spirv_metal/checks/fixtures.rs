@@ -449,3 +449,47 @@ pub fn arithmetic_spirv(n: usize) -> Vec<u32> {
     assert_eq!(replaced, [true, true]);
     out.finish()
 }
+
+/// Project only the first explicit sample, with q=2. Keep an unprojected
+/// explicit comparison and an implicit comparison as independent controls.
+pub fn projected_depth() -> Vec<u32> {
+    use super::super::spv::{edit::Writer, instructions};
+    let words = wgsl_spirv(
+        r#"
+        @group(0) @binding(0) var tex: texture_depth_2d;
+        @group(0) @binding(1) var samp: sampler_comparison;
+        @fragment fn main(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+            let uv=p.xy*0.5;
+            let a=textureSampleCompareLevel(tex,samp,uv,0.75,vec2<i32>(1,0));
+            let b=textureSampleCompareLevel(tex,samp,uv,0.75);
+            let c=textureSampleCompare(tex,samp,uv,0.375);
+            return vec4(a,b,c,1.);
+        }
+    "#,
+    );
+    let mut out = Writer::new(&words);
+    let scalar = instructions(&words)
+        .find(|(_, op, _)| *op == Some(Op::TypeFloat))
+        .unwrap()
+        .2[1];
+    let v3 = out.id().unwrap();
+    let q = out.id().unwrap();
+    let mut projected = false;
+    for (_, op, w) in instructions(&words) {
+        if op == Some(Op::Function) && !projected {
+            out.push(Op::TypeVector, &[v3, scalar, 3]).unwrap();
+            out.push(Op::Constant, &[scalar, q, 2f32.to_bits()])
+                .unwrap();
+        }
+        if op == Some(Op::ImageSampleDrefExplicitLod) && !projected {
+            let mut args = w[1..].to_vec();
+            args[3] = out.value(Op::CompositeConstruct, v3, &[w[4], q]).unwrap();
+            out.push(Op::ImageSampleProjDrefExplicitLod, &args).unwrap();
+            projected = true;
+        } else {
+            out.copy(w);
+        }
+    }
+    assert!(projected);
+    out.finish()
+}

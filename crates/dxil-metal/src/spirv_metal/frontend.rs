@@ -1,5 +1,7 @@
 //! Import, select, specialize, optimize, bind and emit a single Metal entry.
 
+mod depth;
+
 use std::{collections::BTreeMap, sync::Arc};
 
 use naga::{
@@ -271,16 +273,6 @@ fn check_image_levels(
                     level: SampleLevel::Auto,
                     ..
                 } => continue,
-                E::ImageSample {
-                    level: SampleLevel::Zero,
-                    depth_ref: Some(_),
-                    gather: None,
-                    ..
-                } if ep.stage == naga::ShaderStage::Fragment => {
-                    return Err(unsupported(
-                        "explicit zero comparison LOD is lost in fragment MSL",
-                    ))
-                }
                 E::ImageSample { image, .. }
                 | E::ImageLoad {
                     image,
@@ -531,6 +523,9 @@ fn prepare_inner<'a>(
         (info, report) = optimize(&mut module, caps, keep)?;
     }
 
+    if depth::add_literals(&mut module) {
+        info = source.validate(&module, caps, true)?;
+    }
     let ep = &module.entry_points[0];
     check_image_levels(source, &module, &info)?;
     options.limits.check(stage, ep.workgroup_size)?;
@@ -674,8 +669,9 @@ impl PreparedShader<'_> {
                 ep.name
             ))
         };
-        let (mut msl_source, names) =
-            msl::write_string(module, info, &writer, &pipeline).map_err(|e| fail(e.to_string()))?;
+        let writer_module = depth::writer_view(module)?;
+        let (mut msl_source, names) = msl::write_string(&writer_module, info, &writer, &pipeline)
+            .map_err(|e| fail(e.to_string()))?;
         let metal_function_name = match names.entry_point_names.as_slice() {
             [Ok(name)] if !name.is_empty() => name.clone(),
             [Err(e)] => return Err(fail(e.to_string())),
