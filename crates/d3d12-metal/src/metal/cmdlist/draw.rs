@@ -2058,7 +2058,7 @@ impl CommandList {
             self.note_pipeline_stats_draw(vertices, instances);
             return Ok(());
         }
-        let heap = self.record_native_direct(false)?;
+        let (heap, attachments) = self.record_native_direct(false)?;
         if !self.icb.icb_segs.is_empty()
             && self.batch_targets_compatible()
             && !self.check_batched_draw_uav_hazard(false)
@@ -2100,6 +2100,7 @@ impl CommandList {
                 first_instance as usize,
             )
         })?;
+        self.rp_sync.native_attachments = attachments;
         self.note_pipeline_stats_draw(vertices, instances);
         Ok(())
     }
@@ -2191,7 +2192,7 @@ impl CommandList {
             self.note_pipeline_stats_draw(indices, instances);
             return Ok(());
         }
-        let heap = self.record_native_direct(true)?;
+        let (heap, attachments) = self.record_native_direct(true)?;
         if !self.icb.icb_segs.is_empty()
             && self.batch_targets_compatible()
             && !self.check_batched_draw_uav_hazard(true)
@@ -2256,6 +2257,7 @@ impl CommandList {
                 first_instance as usize,
             )
         })?;
+        self.rp_sync.native_attachments = attachments;
         self.note_pipeline_stats_draw(indices, instances);
         Ok(())
     }
@@ -2272,6 +2274,7 @@ impl CommandList {
         if !crate::mesh::check_dispatch(x, y, z)? {
             return Ok(());
         }
+        self.finish_native_reads();
         if self.predication.is_some() {
             let ring = self.ring.clone().ok_or("command list is not open")?;
             let mut bytes = [0u8; 12];

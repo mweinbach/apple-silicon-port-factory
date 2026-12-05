@@ -176,9 +176,11 @@ that time to a compute program. Retained examples can differ from the
 full window, and the independent medians do not sum to a frame interval.
 
 The Spider-Man 2 city draws include a [minimum mip level of four](../../crates/d3d12-metal/NATIVE_VIEW_LOD.md)
-on a sampled array. This GPU rejects the hardware view clamp. The renderer
-can apply the integral minimum to a private sampler when the original
-shader proves all its uses are compatible. Controlled draws with the two
+on a sampled array. This GPU rejects the hardware view clamp. The compiler
+records the sampler rows used with each eligible image. At submission the
+renderer checks the actual image, its mip range and all those samplers.
+An older library can use a private sampler copy when the original shader
+proves exclusive use of the pair. Controlled draws with the two
 original pipelines matched all 46 independently predicted results.
 The default converter gave the zero-minimum control for the observed
 descriptor. Each fragment shader retains six gradient qualifications.
@@ -191,8 +193,29 @@ minimum changes the footprint used for anisotropic filtering. In a
 two-tap control the expected value was 0.875. Dropping levels gave
 1.0 and ignoring the minimum gave zero. The compiler keeps the full
 view and applies the selected image's minimum before choosing the
-levels for each tap. The cache records which sampler rows must pass
-the live checks for that image.
+levels for each tap. The same rule applies when fixed table images use
+independent samplers. A shared Metal sampler ID cannot identify the
+original biases. Across eleven original recipes, 105 controlled draws
+matched the predicted pixels and padding. Another 34 cases failed
+admission as expected. Reopening the eleven device pipelines required
+zero builds.
+
+One [fragment](../../crates/d3d12-metal/NATIVE_HEAP_LINES.md) selects
+a 128 × 16 BC1 sRGB array through the direct heap
+and samples it as a one-dimensional texture. Direct3D gives no portable
+answer for this dimension mismatch. The native renderer warns and samples
+the middle row coordinate of the first visible layer through a private
+2D view. A separate build of the original fragment using the converter's
+explicit array option gives the same coordinates, including layer zero.
+
+We checked the limits of the scene evidence in two diagnostic runs with
+the original converter shader. GPU copies around 39 affected draws showed
+the expected root bytes and no changes to targets 0 or 3. In a separate
+run, counting visibility queries reported zero passing samples on all 58
+affected draws among the first 1,000 inspected. Other draws in those two
+command buffers recorded 333,687 passing samples. A fragment can still
+sample before discard. These observations cannot establish a pixel value
+for the mismatched view.
 
 ### What the captured dispatches returned
 
@@ -202,10 +225,10 @@ ranges. The following checks use original dispatches. They cover particular
 inputs. The compiler and renderer tests also use authored resources to vary
 branches, descriptors, scheduling and error paths.
 
-In this targeted set, four of nineteen byte comparisons matched exactly.
-Fifteen differed. Each outcome repeated with a fresh cache-only player.
+In this targeted set, four of twenty-one byte comparisons matched exactly.
+Seventeen differed. Each outcome repeated with a fresh cache-only player.
 Two more recordings deliberately omit needed textures and fail on the
-GPU. Empty shader stores miss all twenty-one requests. These counts
+GPU. Empty shader stores miss all twenty-three requests. These counts
 describe the selected cases, which include known failures.
 
 | Dispatch | Exact native comparison with the recorded GPU bytes |
@@ -215,6 +238,8 @@ describe the selected cases, which include known failures.
 | Two-channel half-float blend | Matched all 10,819,482 bytes. The 553 changed bytes only affect signs of zero. A separate nonzero control checks the rounded pairs and their dependent mask. |
 | [Unsigned pair sort](NATIVE_RG32_BUFFER.md) | Matched all 142,606,336 bytes, including the 49 changed bytes in an 8 MiB typed buffer. An independent sort reproduced all 26 pairs, including the order of equal keys. |
 | Wind, earlier input | Mismatch in 757 red half-floats, one representable step each. |
+| Direct lighting | Mismatch in 2,364,915 of 208,679,032 bytes, across two outputs. |
+| Shading | Mismatch in 27,403 of 586,316,824 bytes, across two outputs. |
 | Skinning | Mismatch in 1,799 bytes. Each changed packed field moved by one code across 1,785 affected vertices. |
 | Bounds | Mismatch in 31,236 bytes, affecting 19,209 of 27,154 records. |
 | Triangle selection | Mismatch in the output order. All 1,159 members, counters, guards and the order inside each of 68 wave reservations agreed. |
@@ -227,7 +252,7 @@ describe the selected cases, which include known failures.
 | Packed RGB array mip stores | Mismatch. Three native executions differed in 1,042, 1,114 and 1,102 of 136,314,392 bytes. All differences were in the texture. |
 | Light-shaft integration | The original library reproduced all 147,707,904 bytes. Native differed in five bytes of the output. All three inputs matched. |
 | Six image faces | Mismatch in 390,361 of 136,838,592 bytes, confined to the compressed output. Each of the 24,576 written blocks differed from the observation. |
-| Single cube sampled as an array | Mismatch in 82,784 of 136,401,728 bytes. Both inputs matched. All differences were in the output mip chain. |
+| Single cube sampled as an array | Mismatch in 82,786 of 136,401,728 bytes. Both inputs matched. All differences were in the output mip chain. |
 | Half-resolution normals | Mismatch in 6,983 bytes in one half-float output. The other eight resources matched. The recorded library reproduced all 141,820,000 bytes. |
 
 Run `d3d12-replay --dispatch FILE --native --json` to save the
@@ -359,11 +384,22 @@ original verdicts intact.
   array and samples cube zero in this recording. Exposing the same six
   faces as a one-cube array leaves every native byte unchanged. The
   output differs from the original observation at all 21,824 written
-  pixels. With matching array views on both paths, 1,633 bytes still
-  differ across 1,481 pixels. Each differing component moves by one
-  packed code on this input. Separate changes to the input confirmed
-  that all six faces contributed. With matching views those controls
-  differed by up to seven codes. The cause remains open.
+  pixels. With matching array views on both paths, 1,689 bytes still
+  differ across 1,529 pixels. Separate changes to the input confirmed
+  that all six faces contributed.
+* **Packed color filtering.** A two-texel control exposed a precision
+  problem even when both translators agreed. With equal weights, the
+  exact red and blue averages are 0.99993896484375 and 0.999755859375.
+  The hardware cube sample returned 1 for both on this device. The
+  [native cube filter](../../crates/d3d12-metal/NATIVE_CUBE_FILTER.md)
+  reads the individual texels, handles neighboring faces and blends
+  in float32. The resulting R11G11B10 codes are 959, 896 and 479,
+  as predicted independently. The compiler records the sampler uses
+  and the renderer checks the final format and filter. This correction
+  changes 154 packed pixels in the array recording. The earlier
+  comparison against matching converter output differed at 1,481
+  pixels. The two-texel control distinguishes the results even when
+  the two converters share the same rounding error.
 * **[Half-resolution normals](../../crates/d3d12-metal/NATIVE_UNORM_STORES.md).**
   The shader declares normalized stores
   and the application binds RGBA16_FLOAT. The native path follows the

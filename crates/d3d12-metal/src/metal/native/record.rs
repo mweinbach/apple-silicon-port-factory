@@ -26,6 +26,7 @@ pub(in crate::metal) struct Check {
     // Original stage ordinal, including inline constants that need no
     // submission check. Heap sample links use this before and after narrowing.
     pub(super) row: usize,
+    pub(super) axis: super::axis::Use,
     pub(super) producer: ShaderProducer,
     pub(super) stage: ShaderStage,
     pub(super) access: ResourceAccess,
@@ -44,6 +45,17 @@ pub(in crate::metal) struct Check {
 }
 
 impl Check {
+    /// The ordinary draw path can order attachment writes in the render pass.
+    /// Keep UAVs (even load-only), ray traversal and every non-raster stage on
+    /// the full dependency path. Inline root constants have no Check.
+    pub(in crate::metal) fn read_only_draw(&self) -> bool {
+        let a = &self.access;
+        matches!(self.stage, ShaderStage::Vertex | ShaderStage::Fragment)
+            && matches!(a.class, Class::Cbv | Class::Srv | Class::Sampler)
+            && a.kind != Kind::AccelerationStructure
+            && !(a.write || a.atomic || a.counter || a.globally_coherent || a.raster_ordered)
+    }
+
     pub(super) fn diagnostic(&self, reason: String) -> String {
         format!(
             "native descriptor admission for {:?} {:032x}, {:?}{} space {} {:?} {:?}: {reason}",
@@ -476,6 +488,7 @@ pub(in crate::metal) fn record<'a>(
                 out.push(Check {
                     key: shader.key,
                     row,
+                    axis: super::axis::Use::Ordinary,
                     published_samplers: if access.kind == Kind::Sampler {
                         *published_samplers
                             .get_or_insert_with(super::registry::published_sampler_count)

@@ -890,6 +890,7 @@ fn ib_tight_skips_disjoint_barriers_and_orders_true_raw_war_waw_and_blit_on_gpu(
     assert!(!l.ib.ib_obl_tight.is_empty(), "compute_clear_batch must record per-resource Dispatch obligation");
 
     let pso_unbounded_srv = Arc::new(ComputePipeline {
+        axis: None,
         linear: None,
         tbuf_spec: None,
         uid: crate::metal::pipeline::next_pso_uid(),
@@ -1484,6 +1485,7 @@ fn ib_exact_obl_skips_false_uav_and_vb_barriers_for_bindless_srv_while_ordering_
     // Model `skinning:transformCS`: exact `uav_slots` (`u0`), exact `bounded_read_slots` (`t0`),
     // `read_slots = None` due to an unbounded Buffer SRV table (`unbounded_srv_classes = READS_BUF`).
     let pso_skinning_like = Arc::new(ComputePipeline {
+        axis: None,
         linear: None,
         tbuf_spec: None,
         uid: crate::metal::pipeline::next_pso_uid(),
@@ -2247,6 +2249,7 @@ fn barrier_tight_v2_eliminates_false_frag_to_vtx_on_kept_writes_and_generic_read
     .unwrap();
     let cs_base = ComputePipeline::new(cs_rs.clone(), &cs_dxil, "g32_v2_cs").unwrap();
     let cs_pso = Arc::new(ComputePipeline {
+        axis: None,
         linear: None,
         tbuf_spec: None,
         uid: crate::metal::pipeline::next_pso_uid(),

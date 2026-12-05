@@ -1315,6 +1315,7 @@ impl CommandList {
         if max_count == 0 {
             return Ok(());
         }
+        self.finish_native_reads();
         let compute = l.work == Work::Dispatch;
         #[cfg(target_os = "macos")]
         if compute && crate::metal::dispatch_snapshot::armed() {

@@ -60,8 +60,10 @@ and linked.
 * `Sample`, `SampleBias` and `SampleGrad` support an instruction minimum.
   Intersect it with the sampler and view limits before mip rounding. An
   empty interval reads outside the actual mapped view, preserving missing
-  components. A null view still returns zero. Nonzero resource minimum
-  LOD, dynamic offsets and gathers on lines remain unsupported.
+  components. A null view still returns zero. A nonzero resource minimum
+  needs the [per-view checks](../../../../d3d12-metal/NATIVE_VIEW_LOD.md)
+  for eligible 2D and array fragment samples. Lines still reject nonzero
+  resource minima, dynamic offsets and gathers.
 * Stages sampling lines or volumes mark used samplers `DimensionAware`
   (wire kind 18, parameter 1). This proves that each lookup handles the
   actual dimension, including in a stage that also samples 2D images.

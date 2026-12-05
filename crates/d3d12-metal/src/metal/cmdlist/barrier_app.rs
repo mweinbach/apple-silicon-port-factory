@@ -2215,6 +2215,9 @@ impl CommandList {
 
     pub(super) fn barrier_list_with(&mut self, items: &[Barrier], elide_r2r: bool, uav0_keep: bool) {
         use MTLStages as S;
+        // A kept transition can defer work until the next draw. It must
+        // see the normal full native dependency, including deferred clears.
+        self.rp_sync.native_attachments = 0..0;
         self.flush_icb_prepass_if_pending();
         if crate::metal::gpunan::sanitize_f16_inf_active()
             && self.open

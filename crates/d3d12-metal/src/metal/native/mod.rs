@@ -6,6 +6,7 @@
 //! `docs/design/NATIVE_DESCRIPTOR_ADMISSION.md`.
 mod aliases;
 pub(super) mod array_uav;
+pub(super) mod axis;
 pub(super) mod cube;
 mod packed_filter;
 mod guarded;

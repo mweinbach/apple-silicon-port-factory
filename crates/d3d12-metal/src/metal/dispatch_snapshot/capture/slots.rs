@@ -22,10 +22,12 @@ pub(super) fn set_tracking(enabled: bool) {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Origin {
+    Failed,
     Cbv,
     Unwritten,
     NullBufferSrv([u32; 10]),
     NullTextureSrv([u32; 10]),
+    NullOtherSrv([u32; 10]),
     NullTextureUav([u32; 10]),
     View { generation: Option<u64>, uav: bool, desc: Option<ViewDesc> },
     Sampler([u32; 13]),
@@ -133,6 +135,7 @@ impl Table {
                     | (Origin::Unwritten, Class::Srv)
                     | (Origin::NullBufferSrv(_), Class::Srv)
                     | (Origin::NullTextureSrv(_), Class::Srv)
+                    | (Origin::NullOtherSrv(_), Class::Srv)
                     | (Origin::NullTextureUav(_), Class::Uav)
                     | (Origin::Sampler(_), Class::Sampler)
                     | (Origin::View { uav: false, .. }, Class::Srv)
@@ -200,6 +203,9 @@ pub fn view(
                 (None, false, Some(ViewDesc::Explicit(words))) if words[1] == 4 && entry == [0; ENTRY] => {
                     Origin::NullTextureSrv(words)
                 }
+                (None, false, Some(ViewDesc::Explicit(words))) if entry == [0; ENTRY] => {
+                    Origin::NullOtherSrv(words)
+                }
                 (None, true, Some(ViewDesc::Explicit(words)))
                     if matches!(words[1], 4 | 5) && entry == [0; ENTRY] =>
                 {
@@ -213,7 +219,9 @@ pub fn view(
             };
             Tagged { entry, origin }
         });
-        s.put(dst, tag);
+        // Remember failed writes across copies. Losing the tag here would
+        // misclassify their compatibility bytes as an untracked zero.
+        s.put(dst, Some(tag.unwrap_or(Tagged { entry: [0; ENTRY], origin: Origin::Failed })));
     });
 }
 

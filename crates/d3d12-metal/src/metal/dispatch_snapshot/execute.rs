@@ -144,7 +144,10 @@ fn entry(
         }
         Descriptor::UnwrittenRaw => return Err("unwritten raw slot requires guarded native replay".into()),
         Descriptor::NullTextureUav(_) => return Err("null texture UAV requires guarded native replay".into()),
-        Descriptor::NullBufferSrv(_) | Descriptor::NullFixedTextureSrv(_) => return Ok([0; ENTRY]),
+        // These exact bytes were present in the captured heap. No zero
+        // without a known write is turned into a managed null on replay.
+        Descriptor::ZeroFixedSrv { .. } | Descriptor::NullOtherSrv(_)
+        | Descriptor::NullBufferSrv(_) | Descriptor::NullFixedTextureSrv(_) => return Ok([0; ENTRY]),
         Descriptor::Sampler(words) => {
             return views::sampler_entry_for(&sampler_desc(*words), native_slot.is_some())
         }
@@ -275,6 +278,7 @@ struct Arguments {
     variant_slots: Vec<VariantSlot>,
     requires_guard: bool,
     requires_indexed: bool,
+    axis: Option<(dxil_metal::native_dxil::DispatchUses, [u32; 3], [u32; 3])>,
     root: Shared,
     state: binding::RootState,
     // Inline constants become resident CBVs under the linear ABI.
@@ -306,6 +310,10 @@ impl Arguments {
         let original = self.root.0.gpuAddress();
         let result = list
             .record_native_bindings(crate::metal::native::GroupKind::Compute, rs, [shader], &[])
+            .and_then(|()| match &self.axis {
+                Some((proof, threads, groups)) => list.native_dispatch_uses(proof, *threads, Some(*groups)),
+                None => Ok(()),
+            })
             .and_then(|()| list.native_dispatch_root(original, self.requires_indexed));
         std::mem::swap(&mut list.compute_root, &mut self.state);
         let root = result?;
@@ -351,6 +359,14 @@ fn compatible(
         }
     }
     let heaps = heaps(count, shader.is_some())?;
+    let axis = match shader {
+        Some(shader) if axis::needed(s, slots) => {
+            let proof = crate::metal::native::axis::checked(&s.dxil, rs, shader)?
+                .ok_or("missing matching native dispatch proof")?;
+            Some((proof, s.kernel.threads, s.groups))
+        }
+        _ => None,
+    };
     let mut variant_slots = vec![];
     let mut state = binding::RootState::default();
     if let Some(shader) = shader {
@@ -381,10 +397,12 @@ fn compatible(
                 } else if matches!(
                     descriptor,
                     Descriptor::UnwrittenRaw | Descriptor::UnwrittenTexture | Descriptor::OmittedTextures(_)
+                        | Descriptor::ZeroFixedSrv { .. }
                 ) {
                     // Preserve the hole in the fresh managed heap. Still set
                     // the table base below, even for a wholly empty range.
                 } else if let Descriptor::NullBufferSrv(words)
+                | Descriptor::NullOtherSrv(words)
                 | Descriptor::NullTextureSrv(words)
                 | Descriptor::NullFixedTextureSrv(words) = descriptor
                 {
@@ -449,7 +467,7 @@ fn compatible(
     let root = Shared::upload(state.argument_image().ok_or("missing relocated root image")?)?;
     Ok(Arguments {
         heaps, variant_slots, requires_guard, requires_indexed: s.requires_indexed_replay(),
-        root, state, _constants: vec![],
+        axis, root, state, _constants: vec![],
     })
 }
 
@@ -544,6 +562,7 @@ fn linear(
         variant_slots: vec![],
         requires_guard: false,
         requires_indexed: false,
+        axis: None,
         state: binding::RootState::default(),
         root: Shared::upload(&flat)?,
         _constants: constants,

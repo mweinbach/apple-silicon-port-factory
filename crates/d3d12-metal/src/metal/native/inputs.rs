@@ -19,6 +19,31 @@ pub(in crate::metal) enum Input {
 }
 
 impl Input {
+    /// Also compare the registration. The caller can move a Resource and
+    /// reuse its old address for a different, still-live attachment.
+    pub(in crate::metal) fn same_attachment(&self, other: &Self) -> bool {
+        let Self::Attachment { resource, mip, slices, slot, read_only, accesses_storage } = self
+        else {
+            return false;
+        };
+        let Self::Attachment {
+            resource: owner,
+            mip: level,
+            slices: layers,
+            slot: index,
+            read_only: read,
+            accesses_storage: storage,
+        } = other else {
+            return false;
+        };
+        resource.same_registration(owner)
+            && mip == level
+            && slices == layers
+            && slot == index
+            && read_only == read
+            && accesses_storage == storage
+    }
+
     pub(in crate::metal) fn buffer(
         name: &'static str,
         address: impl Into<BufferAddress>,

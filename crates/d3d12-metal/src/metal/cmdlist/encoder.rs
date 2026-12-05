@@ -254,7 +254,16 @@ impl CommandList {
                 self.enc_vis_buf = None;
                 self.enc_vis_reset = false;
                 self.enc_vis_used_indices.clear();
-                if had_ts && !legacy_barriers() && barrier_masks() {
+                if self.rp_sync.native_shared {
+                    // A later pass could overwrite any earlier draw's final
+                    // volatile input. Preserve that ordering even for a
+                    // consumer with no native descriptors or a narrowed wait.
+                    e.barrierAfterStages_beforeQueueStages_visibilityOptions(
+                        MTLStages::All,
+                        MTLStages::All,
+                        MTL4VisibilityOptions::Device,
+                    );
+                } else if had_ts && !legacy_barriers() && barrier_masks() {
                     // Order encoder-level `EndQuery(TIMESTAMP)` writes before any subsequent
                     // `resolveCounterHeap` (`MTLStages::Blit`) on this queue without stalling
                     // Vertex, Fragment, or Dispatch stages.
