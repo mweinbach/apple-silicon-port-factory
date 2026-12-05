@@ -2,7 +2,7 @@
 //! Keep the original Activity error pending only for one exact, ungranted
 //! predecessor. All ordinary descriptor, residency, simultaneous and later
 //! ordered checks still run. No state transition creates an alias grant.
-use super::super::tiles::Arguments as TileArguments;
+use super::super::tiles::{Arguments as TileArguments, Notice};
 use super::super::{handoff::Arguments, record::Check};
 use super::{invalidation::Scope, Activity, Pins, Range, Resident, View};
 use crate::types::{dim, heap_type, resource_flags as flags, ResourceDesc};
@@ -24,7 +24,7 @@ mod sample;
 mod tiles;
 mod witness;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(in crate::metal::native) struct Image {
     size: [u32; 3],
     format: u32,
@@ -596,6 +596,12 @@ impl Pins {
         // Resolve ordered depth contacts and pin any additional parents
         // before checking every reservation. Publish only after all checks.
         self.invalidations.incomplete = !complete || self.depth.opaque;
+        self.select_siblings(queue, live, |id| {
+            active
+                .get(&id)
+                .and_then(Weak::upgrade)
+                .is_some_and(|r| !r.complete.load(Ordering::Acquire))
+        });
         let depth = self.prepare_depth(queue)?;
         if self.depth_watched() {
             if !complete {
@@ -643,10 +649,17 @@ impl Pins {
                 {
                     // An indirect transfer may still be suppressed by
                     // the GPU. Report both facts together only on success.
-                    if let Some((_, notice)) = self.tile_warnings.iter().find(|(key, _)| key == id)
-                    {
+                    let tile = self.tile_warnings.iter().find(|(key, _)| key == id);
+                    let after_success = self.invalidations.after_success(*id);
+                    if after_success.is_some() && (tile.is_none() || !self.depth_watched()) {
+                        return Err("missing protected tiled placement report".into());
+                    }
+                    if let Some((_, notice)) = tile {
                         notice
-                            .set(warning)
+                            .set(Notice {
+                                history: warning,
+                                after_success,
+                            })
                             .map_err(|_| "duplicate tiled transfer")?;
                     } else {
                         self.handoff_warnings.push(warning);

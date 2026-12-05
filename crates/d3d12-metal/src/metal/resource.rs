@@ -2203,6 +2203,7 @@ impl Drop for Resource {
             if self.placed_uid != 0 {
                 let cur_epoch = super::queue::submit_epoch();
                 let mut tr = h.placed_spans.lock().unwrap();
+                tr.ever_retired = true;
                 tr.live.retain(|&(uid, _, _, _)| uid != self.placed_uid);
                 let (lo, hi) = self.placed_span;
                 if lo < hi {

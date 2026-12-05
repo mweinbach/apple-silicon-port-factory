@@ -130,6 +130,10 @@ impl Operation {
             );
         } else {
             keep.require_image_history(c.old, c.earlier.image, c.next, b.image, Scope::Ordinary)?;
+            keep.require_sibling_candidate(
+                c.next.owner,
+                std::iter::once(c.old).chain(self.images.iter().map(|b| b.range)),
+            )?;
             keep.activity.initialize_image(c.old, c.next, c.earlier)?;
         }
         let r = &rows[b.row];

@@ -940,7 +940,7 @@ impl Swapchain {
                 cap.encode(&e, src);
                 e.endEncoding();
                 cb.endCommandBuffer();
-                let v = self.queue.submit(&[&cb]);
+                let v = self.submit_present(&self.queue, &cb);
                 st.ring_values[i] = v;
                 st.ring_owner[i] = RingOwner::Main;
                 self.buf_cap_v[self.current] = v;
@@ -1010,7 +1010,7 @@ impl Swapchain {
                 super::encstats::inc(&super::encstats::c::present_sq);
                 let vm = self.queue.flush_timeline();
                 sq.wait(&self.queue.timeline, vm);
-                let sv = sq.submit(&[&cb]);
+                let sv = self.submit_present(&sq, &cb);
                 if !keep_views.is_empty() {
                     sq.defer_release(Box::new(keep_views));
                 }
@@ -1040,7 +1040,7 @@ impl Swapchain {
                 });
             }
         }
-        let v = self.queue.submit(&[&cb]);
+        let v = self.submit_present(&self.queue, &cb);
         if !keep_views.is_empty() {
             self.queue.defer_release(Box::new(keep_views));
         }
@@ -1066,6 +1066,21 @@ impl Swapchain {
             timeline_value: v,
             captured,
         })
+    }
+
+    // These private encoders can only copy/render the current back buffer
+    // to a drawable, private staging texture or fresh capture buffer. The
+    // optional linear views come from our own committed buffers. The public
+    // buffers vector can change, so verify the actual source at each submit.
+    fn submit_present(&self, q: &Queue, cb: &super::queue::MtlCommandBuffer) -> u64 {
+        let r = &self.buffers[self.current];
+        if r.native.is_some() && r.placed_in.is_none() && r.texture().is_some_and(|t| {
+            t.heap().is_none() && t.parentTexture().is_none() && t.buffer().is_none()
+        }) {
+            q.submit_unplaced_present(cb)
+        } else {
+            q.submit(&[cb])
+        }
     }
 
     /// Vsync'd on-screen present (blit on the present queue from this
@@ -1184,7 +1199,7 @@ impl Swapchain {
                 let vm = self.queue.flush_timeline();
                 pq.wait(&self.queue.timeline, vm);
                 pq.q.waitForDrawable(md);
-                let pv = pq.submit(&[&cb]);
+                let pv = self.submit_present(&pq, &cb);
                 if !keep_views.is_empty() {
                     pq.defer_release(Box::new(keep_views));
                 }
@@ -1211,7 +1226,7 @@ impl Swapchain {
                 (vm, pv, RingOwner::Present, Arc::clone(pq))
             }
             None => {
-                let v = self.queue.submit(&[&cb]);
+                let v = self.submit_present(&self.queue, &cb);
                 if capture.is_some() {
                     self.buf_cap_v[self.current] = v;
                 }

@@ -11,6 +11,8 @@ use std::{sync::mpsc, time::Duration};
 mod empty;
 #[path = "tile_growth.rs"]
 mod growth;
+#[path = "tile_history.rs"]
+mod history;
 
 const READ: &[u8] =
     include_bytes!("../../../../dxil-metal/tests/fixtures/image_tiles_readBack.cs.dxil");
@@ -75,14 +77,25 @@ impl Case {
         source: Option<&Resource>,
         size: [u32; 3],
     ) -> Self {
+        Self::on_heap(q, shader, clear, source, size, None)
+    }
+
+    fn on_heap(
+        q: &Queue,
+        shader: &[u8],
+        clear: bool,
+        source: Option<&Resource>,
+        size: [u32; 3],
+        parent: Option<&Resource>,
+    ) -> Self {
         let a = CommandAllocator::new(ListType::Direct).unwrap();
         let small = image(10, OLD, RT | UAV);
         let incoming = image(10, size, RT | UAV);
         let (old, new) = if size == LARGER {
-            let new = placed(incoming, None);
+            let new = placed(incoming, parent);
             (placed(small, Some(&new)), new)
         } else {
-            let old = placed(small, None);
+            let old = placed(small, parent);
             let new = placed(incoming, Some(&old));
             (old, new)
         };
@@ -757,12 +770,15 @@ fn refusals(q: &Queue) {
 
 #[test]
 fn tiled_image_submission() {
-    let Some(file) = env::var_os("PORT_TEST_NATIVE_CHILD") else {
-        return cache_children("handoff::tiles::tiled_image_submission");
-    };
-    log::set_logger(&Diagnostics).unwrap();
-    log::set_max_level(log::LevelFilter::Warn);
-    portable::activate();
+    cached("handoff::tiles::tiled_image_submission", ordinary);
+}
+
+#[test]
+fn tiled_image_history() {
+    cached("handoff::tiles::tiled_image_history", history::run);
+}
+
+fn ordinary() {
     let q = Queue::new(ListType::Direct, "ordered tile witness").unwrap();
     explicit(&q);
     refusals(&q);
@@ -787,6 +803,16 @@ fn tiled_image_submission() {
         late(&q, grid, &[0], Some(2), false);
     }
     q.wait_idle();
+}
+
+fn cached(test: &str, run: fn()) {
+    let Some(file) = env::var_os("PORT_TEST_NATIVE_CHILD") else {
+        return cache_children(test);
+    };
+    log::set_logger(&Diagnostics).unwrap();
+    log::set_max_level(log::LevelFilter::Warn);
+    portable::activate();
+    run();
     converters::assert_no_converters();
     let pipeline = ShaderPipeline::global().unwrap();
     let stats = pipeline.stats();

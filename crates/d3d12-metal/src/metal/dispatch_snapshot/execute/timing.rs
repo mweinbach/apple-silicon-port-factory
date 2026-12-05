@@ -274,10 +274,7 @@ fn submit(
 
     // Same admission and residency as Queue::try_submit. Keep the pins,
     // recording, allocator, and all caller-owned objects through feedback.
-    let pins = crate::metal::native::admit([&*list.cb])?;
-    if guarded && pins.is_none() {
-        return Err("missing native admission for guarded timing".into());
-    }
+    let pins = crate::metal::native::admit(&list.cb, guarded)?;
     let (tx, rx) = mpsc::channel();
     {
         let handler = block2::RcBlock::new(move |fb: NonNull<ProtocolObject<dyn MTL4CommitFeedback>>| {
