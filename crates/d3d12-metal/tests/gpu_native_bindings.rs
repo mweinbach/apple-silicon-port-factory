@@ -60,6 +60,8 @@ mod ordinary_depth;
 mod packed;
 #[path = "gpu_native_bindings/portable.rs"]
 mod portable;
+#[path = "gpu_native_bindings/r32.rs"]
+mod r32;
 #[path = "gpu_native_bindings/root_words.rs"]
 mod root_words;
 #[path = "gpu_native_bindings/resource_heap.rs"]
@@ -116,6 +118,7 @@ fn native_descriptor_submission() {
         ordinary_depth::run(&q);
         cube::run(&q, true);
         slice::run(&q, true);
+        r32::run(&q, true);
         mip::run(&q);
         inactive::run(&q);
         gather::draw(&q);
