@@ -146,6 +146,12 @@ fn pair_uses_locations_in_stage_order_and_declines_mismatches() {
         .to_string()
         .contains("metadata v1"));
     r.driver.metadata_version = 1;
+    r.graphics.as_mut().unwrap().attributes[0].format = 100;
+    let scalar = source(&compile_program(&r).unwrap()[1]);
+    assert!(scalar.contains("metal::float2(pf_fetch_data."));
+    assert!(
+        scalar.contains(", 0)") && scalar.contains("pf_fetch_input pf_fetch_data [[stage_in]]")
+    );
     r.graphics.as_mut().unwrap().attributes[0].format = 101;
     assert!(compile_program(&r)
         .unwrap_err()
@@ -190,6 +196,27 @@ fn runtime_lengths_follow_metal_slots_and_shared_storage_is_static() {
     r.driver.metadata_version = 1;
     r.sets[0][1].count = 29;
     assert!(compile_program(&r).is_err());
+}
+
+#[test]
+fn argument_mode_without_sets_keeps_discrete_push_index() {
+    let mut r = request(vec![authored(
+        VERTEX,
+        "@vertex fn main() -> @builtin(position) vec4f { return vec4f(0,0,0,1); }",
+    )]);
+    r.driver.argument_buffers = true;
+    let info = compile_program(&r).unwrap().remove(0).info;
+    let n = u32::MAX;
+    assert_eq!(driver_bindings(&r, 0, &info).unwrap(), [[n; 5]]);
+    r.pushes.push(PushRange {
+        stages: VERTEX,
+        offset: 0,
+        size: 4,
+    });
+    assert_eq!(
+        driver_bindings(&r, 0, &info).unwrap(),
+        [[n; 5], [n, 0, 0, n, n]]
+    );
 }
 
 #[test]
@@ -333,7 +360,7 @@ fn build_external_direct_programs_when_configured() {
         VertexAttribute {
             location: 1,
             binding: 3,
-            format: 103,
+            format: 106,
             offset: 12,
         },
     ];

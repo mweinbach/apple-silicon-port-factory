@@ -213,6 +213,7 @@ pub fn compile_program(request: &ProgramRequest) -> Result<Vec<DirectStage>, Fai
         } else {
             source
         };
+        let source = metal::vertex_fetch(source, &io.fetch_widths)?;
         let info = DirectInfo {
             metal_entry: msl.metal_function_name.clone(),
             workgroup: (stage.stage == COMPUTE)
@@ -308,7 +309,17 @@ pub fn driver_bindings<M>(
         }
         slots.check_sizes(size)?;
     }
-    slots.driver_rows(&info.used_bindings)
+    let mut rows = slots.driver_rows(&info.used_bindings)?;
+    if request.driver.metadata_version == 1
+        && request.driver.argument_buffers
+        && request.sets.is_empty()
+    {
+        // MVKPipeline takes its conversion mode from the device even with
+        // zero sets. MVKPipelineLayout reserves set slots only when a set
+        // uses argument buffers, so a push-only layout still uses slot 0.
+        rows.insert(0, [u32::MAX; 5]);
+    }
+    Ok(rows)
 }
 
 #[cfg(test)]

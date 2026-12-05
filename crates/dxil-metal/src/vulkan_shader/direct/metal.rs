@@ -1,9 +1,93 @@
-//! Adapt the two host arguments in the pinned Naga writer which have no
-//! equivalent on a stock direct module. Check the complete forms we consume
-//! and decline if the writer contract changes.
+//! Adapt host arguments in the pinned Naga writer. Check the complete
+//! forms we consume and decline if the writer contract changes.
 
 use super::{compiler, unsupported, Failure};
 use crate::spirv_metal::{BindingPlan, MetalSlot, PreparedShader, ShaderTranslation};
+use std::collections::BTreeMap;
+
+/// Match the Metal stage input to the physical attribute and reconstruct
+/// the Vulkan input after fetch. Vulkan fills absent Y/Z with zero and W
+/// with one, and drops excess lanes. Do this explicitly even on GPUs that
+/// happen to extend some formats the same way.
+pub(super) fn vertex_fetch(
+    mut source: String,
+    widths: &BTreeMap<u32, (u32, u32)>,
+) -> Result<String, Failure> {
+    if widths.is_empty() {
+        return Ok(source);
+    }
+    let bad = || unsupported("unexpected MSL vertex input layout");
+    let mark = " [[stage_in]]";
+    if source.contains("pf_fetch_") || source.matches(mark).count() != 1 {
+        return Err(bad());
+    }
+    let arg_end = source.find(mark).ok_or_else(bad)?;
+    let line = source[..arg_end].rsplit_once('\n').ok_or_else(bad)?.1;
+    let decl = line.trim().trim_start_matches(", ");
+    let (ty, name) = decl.split_once(' ').ok_or_else(bad)?;
+    let tag = format!("struct {ty} {{\n");
+    let start = source[..arg_end].rfind(&tag).ok_or_else(bad)?;
+    let members = &source[start + tag.len()..arg_end];
+    let rows = members.split_once("};").ok_or_else(bad)?.0;
+    let end = start + tag.len() + rows.len() + 2;
+    let mut original = tag.clone();
+    let mut fetch = String::from("struct pf_fetch_input {\n");
+    let mut values = Vec::new();
+    let mut pending = widths.clone();
+    for row in rows.lines() {
+        let (field, index) = row.trim().split_once(" [[attribute(").ok_or_else(bad)?;
+        let loc = index
+            .strip_suffix(")]];")
+            .and_then(|s| s.parse::<u32>().ok())
+            .ok_or_else(bad)?;
+        let (kind, field_name) = field.split_once(' ').ok_or_else(bad)?;
+        let value = format!("pf_fetch_data.{field_name}");
+        original.push_str(&format!("    {field};\n"));
+        if let Some((from, to)) = pending.remove(&loc) {
+            let scalar = kind
+                .trim_start_matches("metal::")
+                .trim_end_matches(['2', '3', '4']);
+            if !matches!(scalar, "float" | "int" | "uint") {
+                return Err(bad());
+            }
+            let vector = |n| {
+                if n == 1 {
+                    scalar.to_owned()
+                } else {
+                    format!("metal::{scalar}{n}")
+                }
+            };
+            if vector(to) != kind {
+                return Err(bad());
+            }
+            fetch.push_str(&format!(
+                "    {} {field_name} [[attribute({loc})]];\n",
+                vector(from)
+            ));
+            values.push(if from > to {
+                format!("{value}.{}", &"xyz"[..to as usize])
+            } else {
+                let mut lanes = vec![value];
+                lanes.extend((from..to).map(|i| u32::from(i == 3).to_string()));
+                format!("{kind}({})", lanes.join(", "))
+            });
+        } else {
+            fetch.push_str(row);
+            fetch.push('\n');
+            values.push(value);
+        }
+    }
+    if !pending.is_empty() {
+        return Err(bad());
+    }
+    let body = arg_end + source[arg_end..].find(") {\n").ok_or_else(bad)? + 4;
+    let local = format!("    const {ty} {name} = {{{}}};\n", values.join(", "));
+    let arg = arg_end - decl.len();
+    source.insert_str(body, &local);
+    source.replace_range(arg..arg_end, "pf_fetch_input pf_fetch_data");
+    source.replace_range(start..end, &format!("{original}}};\n{fetch}}};"));
+    Ok(source)
+}
 
 fn adapt_sizes(
     shader: &PreparedShader<'_>,
