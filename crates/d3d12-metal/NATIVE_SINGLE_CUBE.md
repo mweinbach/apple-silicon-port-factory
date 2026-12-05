@@ -1,6 +1,6 @@
 # Sampling a single cube from an array view
 
-In a direct native DXIL compute dispatch, a fixed `TextureCube<float4>`
+In native DXIL compute, vertex and fragment shaders, a fixed `TextureCube<float4>`
 binding can receive a tracked SRV that describes an array of exactly one
 cube. The runtime exposes the six selected faces to the shader as a real
 Metal cube. A warning identifies the first use of this interpretation.
@@ -14,14 +14,14 @@ for accessing the mismatched dimension. When the first face is zero,
 use a matching cube SRV over the same faces as the control. For a shifted
 view, compare against sampling element zero of a correctly declared
 array and independent per-face values. An observed output from a
-mismatched dispatch alone cannot establish correctness.
+mismatched draw or dispatch alone cannot establish correctness.
 
 ## What the queue checks
 
 * The original access must be a fixed, singleton, read-only, sampled
   float cube in a root table. Ordinary matching bindings keep their
-  existing semantics. This exception excludes indirect dispatch, other
-  stages, indexed cube selection, comparisons and storage access.
+  existing semantics. Other stages, indexed cube selection, comparisons
+  and storage access cannot request the projection.
 * The final tracked write must select one complete aligned set of six
   faces in a square, single-sample texture. Check the original bounds
   before normalization, including the remaining-mips sentinel. Reject a
@@ -40,9 +40,27 @@ mismatched dispatch alone cannot establish correctness.
   leave unrelated holes alone and replace only the selected texture IDs.
   Two root parameters can point to the same heap slot and receive
   different types. Contradictory uses of one slot within a single
-  parameter fail. So does copying a guarded indexed range into that table.
+  parameter fail, including across vertex and fragment stages.
+  A guarded indexed compute range cannot be copied into that table.
+  [Indexed draws](NATIVE_INDEXED_DRAW.md) can use the same parameter
+  only with a separate checked directory for the sparse range. The
+  tagged argument still points to the updated ordinary image.
   Normal alias, placement, residency and lifetime checks still apply.
   The queue retains the root, tables, backing and views through completion.
+
+[ExecuteIndirect](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12graphicscommandlist-executeindirect)
+inherits descriptor tables. An unexpanded dispatch uses the private root
+directly. When the GPU expands commands it uses that same template and
+patches only the specified inline constants in the command's copy.
+The original argument buffer, command count, [predication](https://learn.microsoft.com/en-us/windows/win32/direct3d12/predication)
+and subsequent root resets still apply. Each indexed command keeps its
+own report and points to the corresponding patched root. A suppressed
+command cannot excuse an incompatible fixed descriptor.
+
+This change needs no new shader, cache entry layout or utility kernel.
+Existing entries must carry the same fixed access proof. A private table
+does not authorize indirect array UAV projection, inactive exclusions
+or mip narrowing.
 
 This preserves the guest heap and shader argument layout. Applications
 still have to honor the [D3D descriptor and data lifetimes](https://learn.microsoft.com/en-us/windows/win32/direct3d12/root-signature-version-1-1).
@@ -69,7 +87,7 @@ changes. The existing conditional argument and report formats still apply.
 
 ## Capture and replay
 
-The reference capture observer preserves the active fields of the original
+For direct compute only, the reference capture observer preserves the active fields of the original
 array descriptor, the physical view and the resource bytes. It warns about
 the mismatch and leaves the executing dispatch unchanged. Both descriptions
 must agree with a single sampled source binding. A conditional exception
@@ -108,6 +126,11 @@ The [cube fixture](tests/gpu_native_bindings/cube.rs) computes expected
 float bits independently from [BC6H](https://learn.microsoft.com/en-us/windows/win32/direct3d11/bc6h-format)
 unsigned mode 11 blocks. It checks all faces and levels, a shifted and
 swizzled subview, late writes, retries and release behind a queue wait.
+Indirect tests cover the original work arguments, GPU-written count
+and constant patches, and both outcomes of a high-word predicate.
+The [draw fixture](tests/gpu_native_bindings/cube/draw.rs) checks both
+stages, an independent array use, a neighbor beyond a hole, and a
+contradictory root slot on direct and indirect draws.
 The [replay test](tests/gpu_native_bindings/cube/replay.rs) records a mismatch,
 checks that the observer accepted its metadata, then discards the command
 without submitting it. A second recording runs with matching dimensions.

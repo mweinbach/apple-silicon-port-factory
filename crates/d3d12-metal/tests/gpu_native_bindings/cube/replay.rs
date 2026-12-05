@@ -26,7 +26,7 @@ fn projected_capture() {
             }
             "record" => {
                 let q = Queue::new(ListType::Direct, "legal cube capture").unwrap();
-                run(&q, false);
+                exercise(&q, Case::Reference);
                 assert_eq!(wait().unwrap(), file);
             }
             "replay" => {
