@@ -204,6 +204,7 @@ pub(super) struct Pins {
     allocations: HashMap<usize, Arc<Resident>>,
     pub(super) visible_chunks: usize,
     pub(super) tables: Vec<super::tables::Published>,
+    pub(super) line_heaps: Vec<Arc<super::line::Heap>>,
     pub(super) roots: Vec<Arc<super::mip::Arguments>>,
     pub(super) inactive: Vec<Arc<super::inactive::Arguments>>,
     pub(super) reports: Vec<Box<dyn super::guarded::Report>>,
@@ -224,6 +225,13 @@ struct HeapRecord {
 pub(in crate::metal) struct BoundHeap {
     pub(in crate::metal) base: u64,
     generation: Option<Generation>,
+}
+
+impl BoundHeap {
+    // Only the immutable allocation size. Never inspect volatile slots at Close.
+    pub(super) fn resource_count(self) -> Option<u32> {
+        Some(registry().read().unwrap().bound_heap(self, heap_kind::CBV_SRV_UAV).ok()?.count)
+    }
 }
 
 pub(in crate::metal) fn bound_heaps(bases: [u64; 2]) -> [BoundHeap; 2] {

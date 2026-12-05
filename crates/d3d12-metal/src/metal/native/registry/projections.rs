@@ -14,6 +14,7 @@ pub(super) struct View {
     format: Format,
     ty: Ty,
     levels: NSRange,
+    slices: NSRange,
     pooled: view_pool::PooledView,
     view: Retained<MtlTexture>,
 }
@@ -30,6 +31,44 @@ impl Drop for View {
 }
 
 impl Pins {
+    pub(in crate::metal::native) fn sample_line(
+        &self,
+        owner: usize,
+        id: u64,
+        expected: ViewKey,
+    ) -> Result<u64, String> {
+        let usage = MTLTextureUsage::ShaderRead;
+        // Verify the whole source. Request just its first *visible* layer
+        // from the parent, keeping the original mip origin and swizzle.
+        self.sibling(owner, id, expected.mips, (expected.slices.0, 1), usage, |source| {
+            if source.textureType() != Ty::Type2DArray
+                || source.textureType().0 != expected.ty
+                || source.pixelFormat().0 != expected.format
+                || source.arrayLength() != expected.slices.1 as usize
+                || source.sampleCount() != 1
+                || source.swizzle() != unpack_swizzle(expected.swizzle)
+                || expected.min_lod_bits != 0
+                || !source.usage().contains(usage)
+            {
+                return Err("Metal view differs from the sampled line source".into());
+            }
+            let getter: objc2::runtime::Bool =
+                unsafe { objc2::msg_send![source, respondsToSelector: objc2::sel!(minLOD)] };
+            if getter.as_bool() {
+                let floor: f32 = unsafe { objc2::msg_send![source, minLOD] };
+                if floor != 0. {
+                    return Err("unexpected hardware minimum on sampled line source".into());
+                }
+            }
+            let (first, count) = expected.mips;
+            Ok(Some((
+                source.pixelFormat(),
+                Ty::Type2D,
+                NSRange::new(first as usize, count as usize),
+            )))
+        })
+    }
+
     pub(in crate::metal::native) fn project(
         &self,
         owner: usize,
@@ -207,10 +246,11 @@ impl Pins {
                 "R32_UINT float sampling requires PixelFormatView and float32 filtering".into(),
             );
         }
+        let slices = NSRange::new(slices.0 as usize, slices.1 as usize);
         let pooled = if let Some(v) = entry
             .projections
             .iter()
-            .find(|v| v.format == format && v.ty == ty && v.levels == levels)
+            .find(|v| v.format == format && v.ty == ty && v.levels == levels && v.slices == slices)
         {
             // The same source ID can have an SRV and a UAV publication.
             if !v.view.usage().contains(usage) {
@@ -223,7 +263,7 @@ impl Pins {
                     format,
                     ty,
                     levels,
-                    NSRange::new(slices.0 as usize, slices.1 as usize),
+                    slices,
                     source.swizzle(),
                 )
             }
@@ -233,8 +273,8 @@ impl Pins {
                 .is_none_or(|p| mtl_tex_id(&p) != mtl_tex_id(&base))
                 || view.parentRelativeLevel() != levels.location
                 || view.mipmapLevelCount() != levels.length
-                || view.parentRelativeSlice() != slices.0 as usize
-                || view.arrayLength() != source.arrayLength()
+                || view.parentRelativeSlice() != slices.location
+                || view.arrayLength() != if ty == Ty::Type2D { 1 } else { source.arrayLength() }
                 || view.sampleCount() != source.sampleCount()
                 || view.width() != (base.width() >> levels.location).max(1)
                 || view.height() != (base.height() >> levels.location).max(1)
@@ -252,6 +292,7 @@ impl Pins {
                 format,
                 ty,
                 levels,
+                slices,
                 pooled,
                 view,
             });
