@@ -57,6 +57,10 @@ impl Draw {
     }
 
     fn with(q: &Queue, vs: &[u8], ps: &[u8]) -> Self {
+        Self::with_cut(q, vs, ps, 0)
+    }
+
+    fn with_cut(q: &Queue, vs: &[u8], ps: &[u8], strip_cut: u32) -> Self {
         let rs = signature(
             vec![
                 Param::Constants {
@@ -107,7 +111,7 @@ impl Draw {
                     raster,
                     depth_stencil: DepthStencilState::default(),
                     input_layout: vec![],
-                    strip_cut: 0,
+                    strip_cut,
                     topology_type: 3,
                     rtv_formats: vec![2],
                     dsv_format: 0,
@@ -250,10 +254,14 @@ impl Draw {
     }
 
     fn indirect(&self, mesh: bool) -> CommandList {
+        use d3d12_metal::metal::encstats;
+        use std::sync::atomic::Ordering::Relaxed;
+
         let mut l = self.begin(mesh, 4, [0, 99, 0, 0]);
         let work = if mesh { arg::DISPATCH_MESH } else { arg::DRAW };
         let layout =
             IndirectLayout::new(32, &[(arg::CONSTANT, [0, 0, 4]), (work, [0; 3])]).unwrap();
+        let before = encstats::c::ei_icb.load(Relaxed);
         l.execute_indirect(
             &layout,
             2,
@@ -262,6 +270,16 @@ impl Draw {
             Some(self.indirect.gpu_va + 64),
         )
         .unwrap();
+        if encstats::active() {
+            let checked = !mesh
+                && matches!(&self.graphics.vs.native_bindings,
+                Some(NativeBindings::Dxil(rows)) if rows.iter().any(|a| a.indexed_draw.is_some()));
+            let count = encstats::c::ei_icb.load(Relaxed) - before;
+            eprintln!("indexed indirect mesh={mesh} checked_vertex={checked} ICB count={count}");
+            if checked {
+                assert_eq!(count, 0);
+            }
+        }
         self.end(l)
     }
 

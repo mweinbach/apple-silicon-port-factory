@@ -32,10 +32,11 @@ immutable pages when the stage, access, heap, table and conflicting spans
 match. Each operation still checks placement history and owns its report.
 Every retry rebuilds the inputs from final writes. An error is sticky across
 all commands in an indirect operation and is observed through ordered queue
-completion or synchronous feedback. Graphics reports signal faults only.
+completion or synchronous feedback. A report identifies a denied register.
+If multiple invocations fail, their order is unspecified.
 A zero count, culling or early tests can leave a stage completely idle.
 An empty report proves no execution count. An unsuccessful submission can
-have earlier writes, just as a failed dispatch can.
+have earlier writes, including depth updates from forced early tests.
 
 ## Participating lanes
 
@@ -44,17 +45,34 @@ entry can therefore use sparse raw SRVs only when the compiler proves a
 repeatable sequence of checked reads. Selectors and branches that change
 the sequence must come from exact integer inputs and computations. Paths
 that rejoin before the next check may still compute ordinary floating
-outputs. Loops, dependencies on unproved values and effects stay outside
-this vertex proof.
+outputs. Loops, selectors that depend on input-layout fetches, unproved
+values and effects stay outside this vertex proof.
 
-Both entries in the same library use the original body and arguments.
-The first runs without rasterization and reports denied selections. The
-renderer issues the same draw, including the same GPU count, root patches,
-vertex fetches and index offsets, for the rasterizing entry. Vertex barriers
-order the report. A failed check clips all vertices, and the real entry
-also checks each lookup before dereferencing it. The visibility query stays
-bound. Only the rasterizing draw produces samples. The extra device PSO is
-part of the recipe's required archive keys even with lazy ICB creation.
+The offline library also contains a mesh entry that emits zero primitives.
+It checks the same registers using the original integer operations, with
+loads and branches restricted to their dependencies. It reads the effective
+GPU arguments, patched root and, where needed, the submitted index view.
+Zero work and strip cuts perform no lookups. An axis independent of vertex
+or instance ID only needs one check. The compiler can therefore check a
+draw-uniform trace once for a list, even with a large index buffer. Repeated
+indices can repeat immutable checks. All submitted non-cut vertices are
+eligible, including incomplete primitives. Direct3D allows partial work
+to be discarded early or late in the pipeline. See the [functional
+specification on assembly, vertex invocation and statistics](https://microsoft.github.io/DirectX-Specs/d3d/archive/D3D11_3_FunctionalSpec.htm).
+
+The rasterizing draw retains the full vertex program and the original
+arguments. [Intra-pass barriers](https://developer.apple.com/documentation/metal/mtl4commandencoder/barrier%28afterencoderstages%3Abeforeencoderstages%3Avisibilityoptions%3A%29)
+order its reads of the report. A failed vertex check clips the affected
+draw, and the rasterizing entry still checks each lookup before
+dereferencing it. Both passes share the active visibility slot. Only the
+rasterizing draw produces samples. Indirect vertex checks use the existing
+per-command expansion, preserving GPU count, predication and root patches.
+
+The extra device pipeline is a required archive key even with lazy ICB
+creation. Existing libraries with a void vertex companion keep their original
+encoder path. On the tested device a rasterization-disabled vertex pipeline
+can be created but misses strict archive lookup after reopening. Such a miss
+remains an error. Rebuild from the original input for the mesh companion.
 
 Mesh admission requires independent invocations up to cooperative export.
 A failed lookup exits the invocation body, marks the group and still reaches
@@ -85,7 +103,8 @@ for those cases.
 Use private empty shader and pipeline caches. The authored source records
 the DXC commands in `indexed_draw.hlsl`. The focused test exercises dynamic
 managed tables, different commands in one indirect operation, late writes,
-helper derivatives, and ordered negative controls on a Metal 4 device.
+helper derivatives, GPU copies into argument and index buffers, strip cuts,
+occlusion and fault delivery before a fence signal on a Metal 4 device.
 
 ```sh
 MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 \
@@ -98,6 +117,19 @@ cargo test --locked -p d3d12-metal --target aarch64-apple-darwin \
   --test-threads=1 --nocapture
 ```
 
-Repeat with GPU instrumentation disabled to exercise eligible ICB expansion.
+Repeat with GPU instrumentation disabled, `PORT_EI_ICB=1` and
+`PORT_ENC_STATS=1` to check which indirect draws actually used an ICB.
 The `native_descriptor_submission` test also runs the draws in fresh loose
 and sealed cache-only processes.
+
+For the device archive, keep API validation on and GPU instrumentation off.
+The following check reopens both eager and lazy variants. It omits the
+companion from a second archive, requires a strict miss, repairs the single
+missing pipeline and verifies strict hits after reopening.
+
+```sh
+MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=0 \
+PORT_SHADER_COMPILER=native PORT_SHADER_BACKEND=inprocess \
+cargo test --locked -p d3d12-metal --target aarch64-apple-darwin --lib \
+  -- requires_the_vertex_check --ignored --test-threads=1 --nocapture
+```

@@ -24,6 +24,17 @@ pub(super) fn run(q: &Queue) {
     f.submit(q, f.direct(false, 4, WORDS), jobs, None, None);
     f.expect(ROW);
 
+    // A nonzero base instance is subtracted in the D3D system ID.
+    // Only the second instance reaches the other lookup. Its vertices
+    // would all be clipped by the actual vertex shader.
+    for instances in [1, 2] {
+        let mut l = f.begin(false, 4, [0, 0, 4, 0]);
+        l.draw(3, instances, 7, 3).unwrap();
+        let fault = instances == 2;
+        f.submit(q, f.end(l), [7, 9], None, fault.then_some("native vertex"));
+        f.expect(if fault { [[-1.; 4]; 4] } else { ROW });
+    }
+
     // A reached raw read on the last vertex must fault even when no
     // primitive survives. Check the rasterizing case separately too.
     for mode in [1, 3] {
@@ -57,6 +68,55 @@ pub(super) fn run(q: &Queue) {
         [0., -33., 0., 2.],
     ]);
     indexed(q, &f, &ib);
+    gpu_arguments(q, &f);
+    strip(q);
+}
+
+fn gpu_arguments(q: &Queue, f: &Draw) {
+    // No expander or CPU mirror. The GPU supplies the actual 32-bit
+    // indices and draw arguments after submission, in the same list.
+    let layout = IndirectLayout::new(20, &[(arg::DRAW_INDEXED, [0; 3])]).unwrap();
+    let source = buffer(&[0; 9]);
+    let ib = buffer(&[0; 4]);
+    for (vertices, instances, bad) in [(0, 1, true), (3, 0, true), (3, 1, false), (3, 1, true)] {
+        let mut l = f.begin(false, 4, [0, 0, u32::from(bad), 0]);
+        l.copy_buffer(&f.indirect, 0, &source, 0, 20).unwrap();
+        l.copy_buffer(&ib, 0, &source, 20, 16).unwrap();
+        l.barrier();
+        l.gfx.ib = Some((ib.gpu_va, 16, 42));
+        l.execute_indirect(&layout, 1, f.indirect.gpu_va, None, None)
+            .unwrap();
+        let active = vertices != 0 && instances != 0;
+        let fault = (active && bad).then_some("native vertex");
+        f.submit_with(q, f.end(l), [7, 9], fault, || {
+            write(&ib, &[0; 4]);
+            write(&source, &[vertices, instances, 1, 4, 3, 91, 0, 1, 2]);
+        });
+        f.expect(if active && !bad { ROW } else { [[-1.; 4]; 4] });
+    }
+}
+
+fn strip(q: &Queue) {
+    let f = Draw::with_cut(q, CHECKED, PS, 1);
+    f.sampler();
+    f.write(TILE + 32, Some(&f.b), mip(1));
+    // Three cut indices followed by 0, 1, 2. Supply the data after
+    // recording so that only GPU consumers see the final index words.
+    let ib = buffer(&[0; 3]);
+    for (start, jobs, fault) in [(0, [9, 9], false), (3, [7, 8], false), (3, [7, 9], true)] {
+        let mut l = f.begin(false, 4, [0, 0, u32::from(fault), 0]);
+        l.gfx.topology = 5;
+        l.gfx.ib = Some((ib.gpu_va, 12, 57));
+        l.draw_indexed(3, 1, start, 0, 0).unwrap();
+        f.submit_with(q, f.end(l), jobs, fault.then_some("native vertex"), || {
+            write(&ib, &[u32::MAX, 0xffff, 0x0002_0001]);
+        });
+        f.expect(if start == 0 || fault {
+            [[-1.; 4]; 4]
+        } else {
+            ROW
+        });
+    }
 }
 
 fn indexed(q: &Queue, f: &Draw, ib: &Resource) {
