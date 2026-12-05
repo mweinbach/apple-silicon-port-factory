@@ -1398,6 +1398,7 @@ impl CommandList {
             self.wait_pending_mfx_fence(ProtocolObject::from_ref(e), mfx_cs);
         }
         if full {
+            self.bar.cs_end_full_after |= self.bar.enc_ran_stages & COMPUTE_STAGES;
             self.bar.cs_mid_v3_items.clear();
             self.bar.cs_mid_v3_poisoned = [false; 3];
             self.bar.pend_cs_items.clear();
@@ -1439,6 +1440,28 @@ impl CommandList {
             }
             let orig_pend_after = self.bar.pend_after;
             let orig_pend_cs_before = self.bar.pend_before & COMPUTE_STAGES;
+            // A mid-pass queue wait only covers earlier encoders. The
+            // companion intra-pass wait only protects this encoder. Keep
+            // the open producers for later encoders, even if a disjoint
+            // command consumes the pending queue masks here.
+            let pend = &self.bar.split_pend;
+            let reqs = [&pend.disp_req, &pend.blit_req, &pend.as_req];
+            for &(ci, dst) in &CS_SUB_BITS {
+                if !cs_mask.contains(dst) {
+                    continue;
+                }
+                let open = self.bar.enc_ran_stages & pend.after_for_compute_stage(dst);
+                if !open.is_empty() {
+                    for (pi, &src) in STAGE_BITS.iter().enumerate() {
+                        // A stage may also have run since the barrier.
+                        // Only a requirement beyond the last closed pass
+                        // depends on this pass.
+                        if open.contains(src) && reqs[ci][pi] > self.bar.stage_gen[pi] {
+                            self.bar.cs_end_after[ci] |= src;
+                        }
+                    }
+                }
+            }
             let (qa, eff_qb, cs_req) = self.bar.split_pend.take_compute_for(cs_mask);
             if cs_mask.contains(MTLStages::Dispatch) {
                 self.reset_cs_soft_disp();
@@ -1898,6 +1921,13 @@ impl CommandList {
             } else {
                 self.bar.pend_before
             };
+            if !full {
+                for &(ci, stage) in &CS_SUB_BITS {
+                    if qb.contains(stage) {
+                        self.bar.cs_end_after[ci] |= self.bar.enc_ran_stages & qa;
+                    }
+                }
+            }
             if !full && self.mid_qb_stagesync_active() {
                 let eff_qb = qb & COMPUTE_STAGES;
                 let in_list_clean = qa != MTLStages::All
@@ -2317,6 +2347,7 @@ impl CommandList {
         let ib_tight = self.opts.opt_ib_tight && masked_mode;
         let copy_light = self.is_copy_queue_light();
         let track_transitions = masked_mode && !copy_light && !forwarded;
+        let tight_list = self.list_barrier_tight_active();
         let shader =
             S::Vertex | S::Object | S::Mesh | S::Fragment | S::Dispatch | S::AccelerationStructure;
         let track_read_only =
@@ -2446,7 +2477,10 @@ impl CommandList {
             Vec::new()
         };
         let mut uav0_disp_after = S::empty();
+        // The exact clear replan updates UAV state passthrough. Only the
+        // original transitions may change that state.
         let track_exact_clear = self.opts.opt_clear_overlap_exact
+            && !forwarded
             && masked_mode
             && !copy_light
             && !self.bar.in_list_gfx_non_clear;
@@ -2648,20 +2682,34 @@ impl CommandList {
                             self.bar.mark_blit_safe(r);
                         }
                     }
+                    // Tight list starts omit prior Fragment work before
+                    // compute and pre-raster. A read state can still carry a
+                    // Fragment writer from a previous list. Preserve that
+                    // source until its new consumers have a direct wait.
+                    let inherited_write =
+                        tight_list && state_stages_for_res(r, s0).contains(S::Fragment);
                     if s0 == s1 && !forwarded {
                         stats::inc(&stats::c::rb_noop);
                         if elide_r2r {
                             continue;
                         }
-                    } else if is_read_to_read_transition(s0, s1) {
+                    } else if !forwarded && is_read_to_read_transition(s0, s1) {
                         stats::inc(&stats::c::rb_r2r);
                         if elide_r2r
+                            && !(inherited_write
+                                && state_stages_for_res(r, s1)
+                                    .intersects(PRE_RASTER | COMPUTE_STAGES))
                             && !self.clears.pending_clears.iter().any(|p| p.view.resource == r)
                             && (!self.ps_to_cs_active()
                                 || self.cs_disp_passthrough_for(r).is_empty())
                         {
                             if track_transitions {
-                                self.bar.transitions.transition(r, s0, s1);
+                                self.bar.transitions.transition(r, s0, s1, inherited_write);
+                                self.note_stage_change(
+                                    r,
+                                    state_stages_for_res(r, s0),
+                                    state_stages_for_res(r, s1),
+                                );
                             }
                             stats::inc(&stats::c::rb_r2r_elided);
                             continue;
@@ -2702,7 +2750,7 @@ impl CommandList {
                     };
                     // A proven fresh COMMON upload has no source to carry.
                     if track_transitions && !st_after.is_empty() {
-                        self.bar.transitions.transition(r, s0, s1);
+                        self.bar.transitions.transition(r, s0, s1, inherited_write);
                     }
                     if !forwarded {
                         if (eff_s0 & 0x8) != 0 && (eff_s1 & 0x8) == 0 {

@@ -1064,10 +1064,32 @@ impl CommandList {
 
     #[inline]
     pub(super) fn flush_cs_end_after(&mut self) {
+        let full = std::mem::replace(&mut self.bar.cs_end_full_after, MTLStages::empty());
+        if !full.is_empty() {
+            let before = if self.is_copy_queue_light() {
+                MTLStages::Blit
+            } else {
+                MTLStages::All
+            };
+            self.add_pend(full, before);
+        }
         if self.bar.cs_end_after == [MTLStages::empty(); 3] && self.bar.cs_end_res.is_empty() {
             return;
         }
-        let ea = std::mem::replace(&mut self.bar.cs_end_after, [MTLStages::empty(); 3]);
+        let mut ea = std::mem::replace(&mut self.bar.cs_end_after, [MTLStages::empty(); 3]);
+        if !self.render_split_sync_active() {
+            // Merge into the live unsplit masks. The split representation
+            // does not track which destinations this path already consumed.
+            for (_, da, ba, aa) in self.bar.cs_end_res.drain(..) {
+                ea[0] |= da;
+                ea[1] |= ba;
+                ea[2] |= aa;
+            }
+            for &(ci, stage) in &CS_SUB_BITS {
+                self.add_pend(ea[ci], stage);
+            }
+            return;
+        }
         let req = self.cur_producer_gen();
         for &(ci, cbit) in &CS_SUB_BITS {
             if !ea[ci].is_empty() {
@@ -1410,6 +1432,17 @@ impl CommandList {
             if self.opts.opt_cs_mid_qb_exact_v2 {
                 stats::inc(&stats::c::cs_mid_qb_v2);
             }
+        }
+    }
+
+    /// A later list can infer only the stages in the exposed D3D state.
+    /// Remember any others until real work bridges the dependency or the
+    /// close-time guard arranges a direct wait.
+    pub(super) fn note_stage_change(&mut self, r: usize, source: MTLStages, exposed: MTLStages) {
+        let lost = sub_stages_preserving_all(source, exposed);
+        if !lost.is_empty() && barrier_masks() && !legacy_barriers() && !self.is_copy_queue_light() {
+            let req = self.cur_producer_gen();
+            self.bar.trail_narrow_items.push((r, lost, exposed, req));
         }
     }
 

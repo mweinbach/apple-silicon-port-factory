@@ -728,12 +728,12 @@ impl CommandList {
             self.flush_staged_timestamps();
         }
         if self.list_barrier_tight_active() {
-            self.emit_close_producer_barriers();
+            result = result.and(self.emit_close_producer_barriers());
         } else if !opts::legacy_barriers()
             && opts::barrier_masks()
             && !self.is_copy_queue_light()
         {
-            self.emit_close_trailing_producer_barriers();
+            result = result.and(self.emit_close_trailing_producer_barriers());
         }
         // Different ExecuteCommandLists calls are alias boundaries even
         // when their logical command buffers share one physical commit.

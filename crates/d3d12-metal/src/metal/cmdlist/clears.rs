@@ -887,6 +887,11 @@ impl CommandList {
         }
         if n_items > 0 {
             self.note_stage_ran(MTLStages::Dispatch);
+            // A later list sees RENDER_TARGET even though this clear ran
+            // in compute. Its narrowed copy wait can otherwise omit Dispatch.
+            for &r in &clear_keys {
+                self.note_stage_change(r, MTLStages::Dispatch, MTLStages::Fragment);
+            }
         }
         e.setArgumentTable(Some(&self.table));
         self.compute_pso_bound = false;
@@ -2126,6 +2131,12 @@ impl CommandList {
         }
 
         self.note_stage_ran(MTLStages::Blit);
+        // The UAV state exposes shader stages, while the raw clear used Blit.
+        self.note_stage_change(
+            res_key,
+            MTLStages::Blit,
+            PRE_RASTER | MTLStages::Fragment | MTLStages::Dispatch,
+        );
         if masked {
             if ib_tight {
                 self.clear_uav_post_sync(res_key, MTLStages::Blit);

@@ -2486,6 +2486,7 @@ pub(super) struct BarrierState {
     pub(super) cs_mid_v3_poisoned: [bool; 3],
     pub(super) pend_cs_items: Vec<CsMidResObl>,
     pub(super) pend_cs_poisoned: [bool; 3],
+    pub(super) cs_end_full_after: MTLStages,
     pub(super) cs_end_after: [MTLStages; 3],
     pub(super) cs_end_res: Vec<(usize, MTLStages, MTLStages, MTLStages)>,
     pub(super) bar_scratch_res: Vec<usize>,
@@ -2616,6 +2617,7 @@ impl BarrierState {
             cs_mid_v3_poisoned: [false; 3],
             pend_cs_items: Vec::new(),
             pend_cs_poisoned: [false; 3],
+            cs_end_full_after: MTLStages::empty(),
             cs_end_after: [MTLStages::empty(); 3],
             cs_end_res: Vec::new(),
             bar_scratch_res: Vec::new(),
@@ -2702,6 +2704,7 @@ impl BarrierState {
         self.cs_uav_soft_items[0].clear();
         self.cs_uav_soft_items[1].clear();
         self.cs_uav_soft_poisoned = [false; 2];
+        self.cs_end_full_after = MTLStages::empty();
         self.cs_end_after = [MTLStages::empty(); 3];
         self.cs_end_res.clear();
         self.uav_passthrough.clear();
