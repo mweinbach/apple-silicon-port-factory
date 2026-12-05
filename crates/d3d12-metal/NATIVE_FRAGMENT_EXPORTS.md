@@ -51,6 +51,19 @@ produce different dependent RGB values. Retain the actual blend operations,
 write masks and source stores, including for zero weights. Never infer that a
 zero source alpha makes every equation preserve the destination.
 
+An isolated Metal probe illustrates why the compiler emits W explicitly.
+It drew 1,024 pixels per case to R16Float on an M3 Ultra with source red
+`s = 0.25` and clear red `d = 0.75`. Each column below is the measured
+destination red. Both API validation alone and API plus GPU validation gave
+these values. The scalar row has no portable interpretation as a particular W.
+
+| Metal return | Blend disabled | `s*a + d*(1-a)` | `s + d*a` | MAX |
+| --- | ---: | ---: | ---: | ---: |
+| scalar | 0.25 | 0 | 0 | 0.75 |
+| float4 with W = 0 | 0.25 | 0.75 | 0.25 | 0.75 |
+| float4 with W = 0.5 | 0.25 | 0.5 | 0.625 | 0.75 |
+| float4 with W = 1 | 0.25 | 0.25 | 1 | 0.75 |
+
 An undeclared channel required for storage still declines. Dual-source blending
 can consume an output with
 no matching attachment. It and alpha-to-coverage, partial sample masks and
@@ -78,7 +91,7 @@ destination channels retain their contents. Depth, coverage, pre-raster
 outputs and SM4/5 keep their existing write requirements.
 
 The linked mask describes possible omissions in the source graph. A particular
-draw can take only defined paths. Optimization can also eliminate a path.
+draw might take only defined paths. Optimization can also eliminate a path.
 The verifier rejects any new omission outside that mask. An unbound slot, a
 masked lane unused by blending and vector padding need no such choice.
 
@@ -125,7 +138,11 @@ optimizer, code generation, external compiler or device.
 `fragment_summary()` provides the common count,
 integer bitset and discard flag. A count alone cannot validate a native link.
 The CLI exposes `color_exports`, `depth_export` and `coverage_export` when
-reading linked cache entries.
+reading linked cache entries. Each color lists `unspecified_alpha`,
+`float_bits_to_uint` and `possibly_unwritten`. Translation reports use
+`unspecified_blend_alpha`, `float_bits_to_uint` and `unwritten_color` notes.
+An entry can also have independent source qualifications such as a gradient
+or a choice for an undefined incoming value.
 
 Request hashes include the projection for the empty portable namespace and for
 versioned native and mixed namespaces. Use the pipeline's actual fingerprint.
@@ -155,11 +172,12 @@ export PORT_SHADER_CACHE_FALLBACK=0 PORT_PSO_MANIFEST_FALLBACK=0
 export PORT_SHADER_MANIFEST=off PORT_PSO_MANIFEST=off
 unset PORT_SHADER_COMPILER PORT_SHADER_BACKEND PORT_SHADER_FINGERPRINT PORT_SHADER_SELECTION
 target=aarch64-apple-darwin
-cargo test --locked --target "$target" -p dxil-metal --lib -- wire:: native_dxil::graphics::
-cargo test --locked --target "$target" -p dxil-metal --test native_dxil_graphics --test native_dxbc
-cargo test --locked --target "$target" -p dxil-metal --test native_dxil_graphics -- --ignored offline_graphics_targets
-cargo test --locked --target "$target" -p d3d12-metal --lib -- graphics::native state::fragment
-cargo test --locked --target "$target" -p d3d12-metal --test gpu_native_graphics -- --nocapture
+cargo test --locked --target "$target" -p dxil-metal --lib -- wire:: native_dxil::graphics:: --test-threads=1
+cargo test --locked --target "$target" -p dxil-metal --test native_dxil_graphics --test native_dxbc -- --test-threads=1
+cargo test --locked --target "$target" -p dxil-metal --test native_dxil_graphics -- --ignored offline_graphics_targets --test-threads=1
+cargo test --locked --target "$target" -p d3d12-metal --lib -- graphics::native state::fragment --test-threads=1
+cargo test --locked --target "$target" -p d3d12-metal --test gpu_native_graphics -- linked_graphics_control --test-threads=1 --nocapture
+cargo test --locked --target "$target" -p d3d12-metal --test gpu_native_graphics -- --ignored offline_fragment_exports --test-threads=1
 ```
 
 The authored HLSL and rebuild commands are in
@@ -167,13 +185,17 @@ The authored HLSL and rebuild commands are in
 against independently calculated values, including preserved destination
 channels, a later integer slot across a hole, source alpha on a single-channel
 target, the physical A8 byte, depth, and buffer writes on either side of
-discard. An SM4 draw also checks RGB widening. The harness rejects an
-artifact with the right export count and wrong slot. Cold primary and indirect
-variants must reopen from the device archive with no compilation.
+discard. An SM4 draw also checks RGB widening. The
+[conditional pixel fixture](../dxil-metal/tests/fixtures/standalone_outputs.hlsl)
+skips two stores on even columns. The linked test checks all channels, masked
+destination preservation and conditional W used solely as a factor. It also
+rejects wrong slots and spurious alpha or conditional masks on otherwise
+usable cached libraries. Cold primary and indirect variants must reopen from
+the device archive with no compilation.
 
-The platform test builds eight entries for each of macOS, iOS and iOS
-Simulator, including signed widening and removal of all colors. It measures
-offline compilation only.
+The platform tests build entries for macOS, iOS and iOS Simulator, including
+signed widening, removal of all colors and the three specializations above.
+They measure offline compilation only.
 
 To exercise the same native draw cases across the worker protocol, run the
 native child of the harness directly in a fresh directory. The second launch
@@ -249,34 +271,59 @@ export PORT_SHADER_FINGERPRINT=$(basename "$PORT_SHADER_CACHE"/pf2-native-*)
 PORT_SHADER_BACKEND=cache-only "$scratch/probe" "$manifest" verify
 ```
 
-## Historical capture evidence before blend and integer specialization
+## Verification on selected portable recipes
 
-These figures compare `c581da69` with the initial implementation in
-`2294fc0a`. Later changes to the other shader stages can change the first
-decline. On an M3 Ultra with Metal validation, the two ordinary-graphics
-subsets selected by their first export decline linked 10 of 11 and 220 of 236.
-The first retained one reference integer export. The second included 206
-links among 220 previously blocked on an absent second target. Its remaining
-16 declines involved resource kinds, possibly live undefined values or
-derivative control flow. Five separately reproduced RGB link failures
-(two ordinary pipelines and three mesh pipelines) linked after widening.
-The stricter blend check also declined 90 previously translated recipes whose
-scalar output could not supply the required source alpha. These are capture
-link and translation checks. Only authored draws have pixel comparisons here.
+The checks below used unchanged stages, root signatures and recorded output
+state with controlled input buffers, textures and draw arguments on an M3 Ultra.
+A second set of diagnostic draws changed fixed state as indicated. All original
+recipes linked. Offline builds of their linked pixel requests also succeeded
+for macOS, iOS and iOS Simulator 26. These are local observations on the
+selected inputs. They establish neither a whole-capture execution result nor
+equivalence on other hardware or other paths through the same shader.
 
-Across the full captures, strict translation changed from 1,245 to 1,255 of
-1,464 and from 3,669 to 3,799 of 6,286. The second change includes 220 gains
-and those 90 new declines. Both affected tessellation recipes use source alpha
-in the RGB equation on R16_FLOAT. Both still decline.
+* **Missing W used to blend red.** All 88 ordinary and two tessellated
+  recipes reported the choice on slot zero. Each draw covered 32 by 32 pixels.
+  Another slot had explicit alpha. Varying it through 0, 0.5 and 1 exercised
+  both terms of its blend independently. At pixel centers let
+  `(u,v) = ((x+0.5)/32-0.5, (y+0.5)/32-0.5)`. The second slot stored
+  `(1-a) + a*(u,v)` per component. With blending disabled it stored
+  `(u,v)`. Widening this second target for the ordinary diagnostic draws
+  exposed the actual alpha. Every compared packed component matched.
+  The first slot retained clear red 1 with the chosen zero W. Disabling
+  blending instead exposed red `0.25 + 0.5*z` in the ordinary draws, where
+  `z = 0.5 + 0.125*u - 0.0625*v`. Both tessellated draws then stored 0.25.
+  Ordinary depth was exact. Tessellated depth differed by at most 0.00000752
+  from the independent plane. Native and MSC agreed byte for byte on these
+  draws, including the result that depends on unspecified W.
+* **Float red on R32_UINT.** The original ordinary recipe read two synthetic
+  textures. Identity and depth-dependent reprojection produced all 2,048
+  expected words, including negative zero. The authored special-value control
+  also checked a NaN payload, infinity and a negative fraction.
+* **Conditional stores to slot two.** One mesh and one ordinary recipe use the
+  same pixel shader. With the pixel flag set, both store XY. With it clear,
+  surviving invocations skip the entire declared output. Both recipes report
+  mask 3 on slot two. A third recipe using the same mesh and pixel stages
+  leaves that target unbound and reports no conditional color. The pre-raster
+  stage supplied both clip positions for either pixel flag. Two material and
+  mip choices kept quads uniform and on defined paths for the compared values.
+  The gradient and undefined incoming value notes remain on the programs.
+  Across 12 draws per producer, 40 defined color and depth planes matched
+  the CPU expectations. For the half targets the comparison uses the
+  narrowing rule in section 3.2.2, rounding toward zero. A separate draw
+  widened the first two attachments to RGBA32_FLOAT and verified each source
+  word before this conversion, including the product with the shader's
+  single-precision reciprocal of 255. The written
+  velocity pairs were exactly `(0.25, -0.125)`. Separately, all 4,096 pairs
+  on the skipped paths were positive zeros with both native and MSC. The
+  clear was nonzero. Agreement on that choice is specific to this experiment.
 
-The renderer prewarmed the 230 newly translated ordinary recipes and all five
-repaired links in private directories. Fresh cache-only processes hit all 235
-device pipelines with no compilation. Decoding the saved stages showed native
-DXIL throughout and exact linked reflection on every pixel entry.
-The float-to-R32_UINT recipe separately passed prewarm and sealed replay under
-mixed policy. Both saved stages identified MSC as their producer. With private
-copies of the old packaged MSC shader directories, 19 and 236 selected recipes also
-built local device pipelines without compiling shaders. Every pipeline reopened
-from its local archive. After integrating the geometry and convergence work in
-`f3b9b0df`, one combined cold run built 145 native stages and the same 235
-pipelines. A fresh process verified 235 archive hits and zero compiles.
+Fresh processes reopened the primary device archives with the native and
+mixed policies and with older packaged MSC shader records. For the 89
+ordinary recipes in the first two checks and all three conditional controls,
+the native and mixed tests also built the late indirect variants and reopened
+both descriptors without pipeline compilation. Those counts cover the game
+pipeline descriptors. Counted indirect execution additionally needs renderer
+helper pipelines. API validation ran during archive checks. Separate cold
+draws used API and GPU validation together. Deliberately removing or changing
+the applied masks in otherwise decodable cache records failed the native link.
+Missing stage records and missing device archives failed the strict readers.

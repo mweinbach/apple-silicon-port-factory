@@ -156,6 +156,10 @@ fn seed_control(dir: &Path, vs: &[u8], ps: &[u8], mode: &str) {
         // The library, slot, class and width are all correct. Its original
         // shader supplies alpha, so it cannot carry this specialization flag.
         outputs.unspecified_alpha = 1;
+    } else if mode == "bad-conditional" {
+        // A well-formed mask on an actual source lane, but the original
+        // shader always stores that lane.
+        outputs.possibly_unwritten[0] = 2;
     }
     let fragment = StageInfo::LinkedFragment { outputs, discards: false };
     for (bytes, stage, entry, info) in [
@@ -394,7 +398,7 @@ fn run_child(dir: &Path, mode: &str, replay: bool, vs: &[u8], ps: &[u8]) {
         // Require the missing varying in Metal's link diagnostic. An unrelated
         // failure to build or load the pipeline must fail this test.
         "bad-link" => rejection(&desc(vs, ps), "pf_color_1"),
-        "bad-target" | "bad-alpha" => {
+        "bad-target" | "bad-alpha" | "bad-conditional" => {
             rejection(&desc(vs, ps), "fragment reflection does not match linked outputs")
         }
         "reference" => {
@@ -555,7 +559,7 @@ fn linked_graphics_control() {
         std::process::id(),
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
     ));
-    for mode in ["authored", "bad-link", "bad-target", "bad-alpha"] {
+    for mode in ["authored", "bad-link", "bad-target", "bad-alpha", "bad-conditional"] {
         let dir = tmp.join(mode);
         std::fs::create_dir_all(&dir).unwrap();
         seed_control(&dir, &vs, &ps, mode);
