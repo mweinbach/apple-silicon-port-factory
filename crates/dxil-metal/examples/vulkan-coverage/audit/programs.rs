@@ -3,7 +3,7 @@
 //! different bytes under the original digest.
 
 use super::{
-    device::Device,
+    device::{Device, PatchVertex},
     input::{sha256, Binary},
     report::{Check, Module, Status},
 };
@@ -135,7 +135,9 @@ impl Programs {
         modules: &mut [Module],
         tools: Option<&MetalToolchain>,
         device: Option<&Device>,
-    ) {
+        errors: &mut Vec<String>,
+    ) -> Vec<PatchVertex> {
+        let mut patches = Vec::new();
         let indices: BTreeMap<_, _> = modules
             .iter()
             .enumerate()
@@ -220,9 +222,17 @@ impl Programs {
                         Ok(()) => Check::passed(),
                         Err(e) => failure(e),
                     };
+                    if row.link.status == Status::Passed {
+                        match PatchVertex::from_linked(index, row, &t, lib) {
+                            Ok(Some(p)) => patches.push(p),
+                            Ok(None) => (),
+                            Err(e) => errors.push(format!("program {index} patch interface: {e}")),
+                        }
+                    }
                 })
             });
         }
+        patches
     }
 }
 
