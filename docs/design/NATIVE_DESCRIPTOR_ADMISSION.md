@@ -85,6 +85,11 @@ retained views also returned incorrect data when thousands of new IDs were
 allocated between recording and choosing the final view.
 
 Native recording now reserves Metal texture IDs before encoding begins.
+The allocator tries to keep at least 4,096 free IDs visible at that point.
+It uses recycled slots and the unfilled tail of the current pool before
+advancing into reserved space. A descriptor written after close can thus
+cross a pool boundary. All lists share this capacity. An allocation failure
+or a larger burst can still leave a new pool outside the recording.
 When a native-capable resource supplies a shader view, the renderer uses
 [Metal's default-view copy](https://developer.apple.com/documentation/metal/mtltextureviewpool/settextureview%28texture%3Aindex%3A%29)
 to publish the exact retained view in a pool slot. This includes whole

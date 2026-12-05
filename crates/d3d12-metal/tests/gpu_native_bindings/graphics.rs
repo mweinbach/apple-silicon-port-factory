@@ -148,7 +148,27 @@ pub(super) fn draw(q: &Queue) {
         }
         list.close().unwrap();
     };
+    // Leave one slot in the current pools. Begin must make another pool
+    // visible before encoding the draw. Consume the last old slot after
+    // Close, then publish the sampled mip into the newly reserved space.
+    use d3d12_metal::metal::view_pool;
+    use objc2_metal::MTLPixelFormat;
+    q.wait_idle();
+    let initial = view_pool::stats();
+    let remaining = initial.capacity - initial.active_views;
+    assert!(remaining > 0);
+    let fill = buffer(&vec![0; remaining * 64]);
+    let occupy = |i: usize| {
+        fill.buffer_texture_view_id(MTLPixelFormat::R32Uint, i as u64 * 256, 1, false)
+            .unwrap()
+    };
+    for i in 0..remaining - 1 {
+        occupy(i);
+    }
+    assert_eq!(view_pool::stats().active_views + 1, initial.capacity);
     record(&mut list, None);
+    assert!(view_pool::stats().chunks > initial.chunks);
+    occupy(remaining - 1);
     put(&heap, 2, views::srv_entry(Some(&targets[1]), None).unwrap());
     rejected(q, &list, "Fragment");
     assert_eq!(read::<1>(&rb), [GUARD]);

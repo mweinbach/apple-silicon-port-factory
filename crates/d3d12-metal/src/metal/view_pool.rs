@@ -82,8 +82,6 @@ pub fn enabled() -> bool {
 struct PoolChunk {
     /// Retained `id<MTLTextureViewPool>`. Kept alive for the lifetime of the device.
     pool: Retained<AnyObject>,
-    /// Next never-used slot index in `0..CHUNK_SLOTS`.
-    next_slot: u32,
 }
 
 // SAFETY: `MTLTextureViewPool` is only accessed while holding `PoolState`'s `Mutex`.
@@ -92,8 +90,9 @@ unsafe impl Send for PoolChunk {}
 #[derive(Default)]
 struct PoolState {
     chunks: Vec<PoolChunk>,
+    /// Slots below this cursor are either live or in `free_slots`.
+    next_unused: usize,
     free_slots: Vec<PoolSlot>,
-    active_views: usize,
     total_texture_views: u64,
     total_buffer_views: u64,
     total_recycled: u64,
@@ -131,7 +130,7 @@ fn alloc_chunk(chunk_idx: usize) -> Option<PoolChunk> {
             }
             return None;
         }
-        Some(PoolChunk { pool: pool.unwrap(), next_slot: 0 })
+        Some(PoolChunk { pool: pool.unwrap() })
     })
 }
 
@@ -141,8 +140,12 @@ fn alloc_chunk(chunk_idx: usize) -> Option<PoolChunk> {
 /// in one of these chunks are valid, including after the list is closed.
 pub(super) fn reserve_native() -> usize {
     let mut state = global_pool().lock().unwrap();
-    if let Some(slot) = state.alloc_slot() {
-        state.return_slot_unused(slot);
+    // A single free ID can be consumed before even the next descriptor write.
+    // Keep a chunk's worth of space across the current boundary. Concurrent
+    // lists share that space. Admission still checks the actual chunk of
+    // every submitted view, including any overflow if reservation failed.
+    if state.chunks.len() * CHUNK_SLOTS - state.active_views() < CHUNK_SLOTS {
+        state.grow();
     }
     state.chunks.len()
 }
@@ -171,40 +174,43 @@ pub(super) fn copy_native(tex: &MtlTexture) -> Option<PooledView> {
 }
 
 impl PoolState {
+    fn active_views(&self) -> usize {
+        self.next_unused - self.free_slots.len()
+    }
+
+    fn grow(&mut self) -> bool {
+        if self.creation_failed {
+            return false;
+        }
+        let Some(chunk) = alloc_chunk(self.chunks.len()) else {
+            self.creation_failed = true;
+            return false;
+        };
+        self.chunks.push(chunk);
+        true
+    }
+
     fn alloc_slot(&mut self) -> Option<PoolSlot> {
         if let Some(slot) = self.free_slots.pop() {
-            self.active_views += 1;
             return Some(slot);
         }
-        if let Some((idx, chunk)) = self.chunks.iter_mut().enumerate().last() {
-            if (chunk.next_slot as usize) < CHUNK_SLOTS {
-                let slot = chunk.next_slot;
-                chunk.next_slot += 1;
-                self.active_views += 1;
-                return Some(PoolSlot { chunk: idx as u32, slot });
-            }
-        }
-        if self.creation_failed {
+        // Fill the current tail even when a later chunk was reserved at Begin.
+        let next = self.next_unused;
+        if next == self.chunks.len() * CHUNK_SLOTS && !self.grow() {
             return None;
         }
-        let chunk_idx = self.chunks.len();
-        let Some(mut chunk) = alloc_chunk(chunk_idx) else {
-            self.creation_failed = true;
-            return None;
-        };
-        chunk.next_slot = 1;
-        self.chunks.push(chunk);
-        self.active_views += 1;
-        Some(PoolSlot { chunk: chunk_idx as u32, slot: 0 })
+        self.next_unused += 1;
+        Some(PoolSlot {
+            chunk: (next / CHUNK_SLOTS) as u32,
+            slot: (next % CHUNK_SLOTS) as u32,
+        })
     }
 
     fn return_slot_unused(&mut self, slot: PoolSlot) {
-        self.active_views = self.active_views.saturating_sub(1);
         self.free_slots.push(slot);
     }
 
     fn release_slots(&mut self, slots: &[PoolSlot]) {
-        self.active_views = self.active_views.saturating_sub(slots.len());
         self.total_recycled += slots.len() as u64;
         self.free_slots.extend_from_slice(slots);
     }
@@ -338,7 +344,7 @@ pub fn stats() -> ViewPoolStats {
         enabled: is_on,
         chunks: state.chunks.len(),
         capacity: state.chunks.len() * CHUNK_SLOTS,
-        active_views: state.active_views,
+        active_views: state.active_views(),
         free_slots: state.free_slots.len(),
         total_texture_views: state.total_texture_views,
         total_buffer_views: state.total_buffer_views,
