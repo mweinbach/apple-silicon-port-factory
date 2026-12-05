@@ -30,7 +30,7 @@ mod validate;
 mod view_lod;
 mod views;
 
-pub(super) use registry::{native_sampler_layout, BufferAddress, RecordedResource};
+pub(super) use registry::{native_sampler_layout, BufferAddress, ColorClear, RecordedResource};
 #[cfg(target_os = "macos")]
 pub(super) use validate::check_component;
 
@@ -79,6 +79,7 @@ pub(super) struct Group {
 
 pub(super) enum Step {
     Group(Group),
+    ColorClear(ColorClear),
     Access(RecordedResource),
     Alias(AliasingBarrier),
     DepthHandoff(Box<registry::DepthHandoff>),
@@ -88,6 +89,9 @@ pub(super) enum Step {
 #[derive(Default)]
 pub(super) struct Plan {
     pub(super) has_direct: bool,
+    // A possible color reader must follow the last opaque scaler pass,
+    // including any split into a new Metal command buffer.
+    pub(super) color_start: usize,
     pub(super) roots: tables::Roots,
     line_cache: Option<line::Layout>,
     pub(super) rays: Vec<crate::rt::native::DispatchCheck>,

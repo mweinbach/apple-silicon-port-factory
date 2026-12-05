@@ -622,7 +622,10 @@ unsafe extern "win64" fn resource_barrier(this: PL, n: u32, b: *const ResourceBa
 unsafe extern "win64" fn clear_render_target_view(this: PL, rtv: usize, color: *const [f32; 4], n: u32, rects: *const Rect) {
     let c = if color.is_null() { [0.0; 4] } else { std::ptr::read_unaligned(color) };
     tr!(Call::ClearRenderTargetView { list: this as u64, rtv: rtv as u64, color: c, rects: tr::raw_n(rects, n as usize) });
-    let v = read_target(rtv);
+    let mut v = read_target(rtv);
+    if color.is_null() || (n != 0 && rects.is_null()) {
+        v.invalidate_clear_proof();
+    }
     if v.resource == 0 {
         invalid(this, format!("ClearRenderTargetView: null RTV {rtv:#x}"));
         return;

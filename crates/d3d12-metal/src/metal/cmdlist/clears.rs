@@ -12,6 +12,7 @@ use crate::metal::clear::{self, Class, ClearValue, FillParams, RectClearParams, 
 use crate::metal::descriptor::{resolve_uav_for_clear, UavClearLookup};
 use crate::metal::encstats as stats;
 use crate::metal::passtiming as pt;
+use crate::metal::native::{ColorClear, Step};
 use crate::metal::pipeline::READS_TEX;
 use crate::metal::resource::{MtlTexture, Resource};
 use crate::types::Rect;
@@ -1356,7 +1357,39 @@ impl CommandList {
         self.disc_unmark(v.resource);
         let (tex, level, first_slice) =
             Self::target_texture(v).ok_or("RTV does not reference a texture")?;
-        self.placed_access(&*(v.resource as *const Resource));
+        let r = &*(v.resource as *const Resource);
+        if rects.is_empty() && self.predication.is_none()
+            && matches!(self.kind, super::ListType::Direct)
+            && v.flags == super::view_flags::EXACT_RTV_2D
+            && v.ty == MTLTextureType::Type2D.0 as u32 && v.format == r.mtl_format.0 as u32
+            && (level, v.plane, first_slice, v.slices) == (0, 0, 0, 1)
+            && color.iter().all(|v| v.is_finite() && !v.is_subnormal())
+        {
+            let clear = self.native_checks.as_ref()
+                .filter(|p| p.has_direct)
+                .and_then(|p| ColorClear::capture(r, &tex, p.color_start));
+            if let Some(clear) = clear {
+                // Volatile descriptors are resolved at Execute. Make the
+                // requested initialization unconditional on real backing
+                // here, even if no owner switch ultimately needs it.
+                let result = (|| {
+                    self.flush_clears(&stats::c::cf_barrier_res, |_| true)?;
+                    self.order_placements();
+                    self.end_encoder();
+                    self.rtv_clear_slice(&tex, 0, 0, 1, color, v.resource)?;
+                    self.order_placements();
+                    self.end_encoder();
+                    Ok::<_, String>(())
+                })();
+                let plan = self.native_checks.as_mut().unwrap();
+                match &result {
+                    Ok(()) => plan.steps.push(Step::ColorClear(clear)),
+                    Err(e) => plan.error = Some(e.clone()),
+                }
+                return result;
+            }
+        }
+        self.placed_access(r);
         let slices = v.slices.max(1) as usize;
         if rects.is_empty() && slices == 1 && !legacy_barriers() {
             return self.defer_clear(*v, ClearKind::Color(color));

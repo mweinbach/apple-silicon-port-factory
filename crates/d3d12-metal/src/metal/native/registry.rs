@@ -5,6 +5,7 @@
 #[path = "ray.rs"]
 mod ray;
 mod activity;
+mod color;
 mod counters;
 mod depth_reuse;
 mod depth;
@@ -19,6 +20,7 @@ pub(in crate::metal) use counters::note_counter;
 pub(in crate::metal) use depth_reuse::DepthHandoff;
 pub(super) use depth_reuse::DepthOrder;
 pub(super) use placement::IndexedPlacements;
+pub(in crate::metal) use color::ColorClear;
 pub(super) use handoff::Image;
 pub(in crate::metal) use publications::Generation;
 use publications::{Fact, Publications};

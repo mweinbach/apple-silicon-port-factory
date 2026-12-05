@@ -34,7 +34,10 @@ impl Plan {
             return Err(e.clone());
         }
         keep.begin_image_list();
-        let trace_images = self.steps.iter().any(|s| matches!(s, Step::Group(g) if g.handoff.is_some()));
+        let trace_colors = self.steps.iter().any(|s| matches!(s, Step::ColorClear(_)));
+        let trace_images = trace_colors
+            || self.steps.iter().any(|s| matches!(s, Step::Group(g) if g.handoff.is_some()));
+        let mut color_start = 0;
         for (ordinal, step) in self.steps.iter().enumerate() {
             let &Group {
                 direct,
@@ -50,12 +53,19 @@ impl Plan {
                 ref draw,
             } = match step {
                 Step::Group(g) => g,
+                Step::ColorClear(clear) => {
+                    clear.admit(keep, ordinal, color_start)?;
+                    continue;
+                }
                 Step::Access(r) => {
                     r.access(keep)?;
                     continue;
                 }
                 Step::Alias(b) => {
                     b.admit(keep)?;
+                    // Even a disjoint or wrongly named explicit request
+                    // ends the window for this compatibility decision.
+                    color_start = ordinal + 1;
                     continue;
                 }
                 Step::DepthHandoff(h) => {
@@ -69,6 +79,9 @@ impl Plan {
             // the conservative rule for those, including inline ray queries.
             let complete = kind != GroupKind::OtherCompute
                 && group.iter().all(|c| c.access.kind != Kind::AccelerationStructure);
+            if !complete {
+                color_start = ordinal + 1;
+            }
             keep.with_placements(complete, |keep| {
                 if let Some(args) = handoff {
                     if !direct {
@@ -81,6 +94,9 @@ impl Plan {
                 }
                 if trace_images && direct && inputs.is_empty() {
                     keep.begin_images(group, handoff.is_some());
+                    if trace_colors && self.rays.is_empty() {
+                        keep.begin_color_reads(ordinal, group);
+                    }
                 }
                 let mut aliases = Aliases::for_group(group);
                 // Both dispatch paths record the final tables. The indirect
@@ -153,7 +169,11 @@ impl Plan {
                     ),
                     None => format!("native descriptor admission: {e}"),
                 })?;
-                keep.finish_images(ordinal, handoff.as_ref(), group)
+                keep.finish_images(ordinal, handoff.as_ref(), group)?;
+                if trace_colors {
+                    keep.finish_color_reads();
+                }
+                Ok(())
             })?;
             start = end;
             input_start = input_end;
@@ -424,6 +444,7 @@ impl Check {
         let (resource, view, source) = live.view(a.class, slot, exact, keep)?;
         if exact.is_some() {
             keep.image_view(self, resource, view, source);
+            keep.color_view(self, resource, view);
         }
         let owner = std::sync::Arc::as_ptr(resource) as usize;
         if let View::Texture { dxgi, .. } = *view {
