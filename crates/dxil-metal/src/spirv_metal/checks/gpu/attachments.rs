@@ -6,7 +6,8 @@ mod external;
 
 use super::*;
 use crate::spirv_metal::extensions::attachments::{
-    tests as authored, Numeric, Pass, PassView, Source,
+    native::RenderTargets, tests as authored, Numeric, Pass, PassView, Requirements, Source,
+    REQUIREMENT,
 };
 use std::collections::BTreeMap;
 
@@ -78,6 +79,7 @@ impl Harness {
             clipped,
             table,
             buffers,
+            inputs,
             extra_residency,
             textures,
         } = draw;
@@ -129,12 +131,67 @@ impl Harness {
                 .newDepthStencilStateWithDescriptor(&d)
                 .unwrap()
         });
+        let inputs = inputs.map(|inputs| {
+            let resolve = |extent, textures: &BTreeMap<_, _>| {
+                inputs.req.snapshot(
+                    &self.gpu.device,
+                    &inputs.pass,
+                    RenderTargets {
+                        pass: &pass,
+                        pipeline: &desc,
+                        extent,
+                    },
+                    textures,
+                )
+            };
+            assert!(resolve([N + 1, N], &inputs.textures).is_err());
+            assert!(resolve([N, N], &BTreeMap::new()).is_err());
+            for i in &inputs.req.inputs {
+                if let Source::FramebufferColor(slot) = i.source {
+                    // Dropping the previous contents makes this pass unusable.
+                    let a = unsafe {
+                        pass.colorAttachments()
+                            .objectAtIndexedSubscript(slot.into())
+                    };
+                    let action = a.loadAction();
+                    a.setLoadAction(MTLLoadAction::DontCare);
+                    assert!(resolve([N, N], &inputs.textures).is_err());
+                    a.setLoadAction(action);
+                } else {
+                    // Detect a real output alias even when the supplied flags
+                    // incorrectly say the input is immutable.
+                    let mut alias = inputs.textures.clone();
+                    alias.insert((i.set, i.binding), colors[0].1.clone());
+                    assert!(resolve([N, N], &alias).is_err());
+                }
+            }
+            let snap = resolve([N, N], &inputs.textures).unwrap();
+            let set = self
+                .gpu
+                .device
+                .newResidencySetWithDescriptor_error(&MTLResidencySetDescriptor::new())
+                .unwrap();
+            snap.add_residency(&set);
+            set.commit();
+            // The fragment table has eight slots. All reflected input slots
+            // are in range and the snapshot lives through GPU completion.
+            assert!(inputs
+                .req
+                .inputs
+                .iter()
+                .all(|i| i.texture_slot.is_none_or(|n| n < 8)));
+            unsafe { snap.bind(table.unwrap()) }
+            (snap, set)
+        });
         let pipeline = self.gpu.pipelines.render_pipeline(None, &desc).unwrap();
         assert_eq!(
             unsafe { pipeline.shaderValidation() },
             MTLShaderValidation::Enabled
         );
         self.gpu.run(buffers, &resident, |cb| {
+            if let Some((_, set)) = &inputs {
+                cb.useResidencySet(set);
+            }
             if let Some(set) = extra_residency {
                 cb.useResidencySet(set);
             }
@@ -192,6 +249,7 @@ impl Harness {
             samples,
             instances: layers,
             clipped: false,
+            inputs: None,
             table: None,
             extra_residency: None,
             buffers: &[],
@@ -238,7 +296,14 @@ impl Harness {
     }
 }
 
+struct Inputs {
+    req: Requirements,
+    pass: Pass,
+    textures: BTreeMap<(u32, u32), Texture>,
+}
+
 struct Draw<'a> {
+    inputs: Option<Inputs>,
     vertex: &'a str,
     fragment: (&'a Library, &'a str),
     colors: &'a [(usize, &'a Texture, bool)],
@@ -277,7 +342,7 @@ fn inside(x: usize, y: usize) -> bool {
 
 fn view(tex: &Texture, index: Option<u32>, source: Source, writable: bool) -> PassView {
     let numeric = match tex.pixelFormat() {
-        F | D => Numeric::Float,
+        F | D | MTLPixelFormat::R32Float => Numeric::Float,
         I => Numeric::Sint,
         U => Numeric::Uint,
         _ => unreachable!(),
@@ -288,6 +353,10 @@ fn view(tex: &Texture, index: Option<u32>, source: Source, writable: bool) -> Pa
         source,
         numeric,
         samples: tex.sampleCount() as u32,
+        arrayed: matches!(
+            tex.textureType(),
+            MTLTextureType::Type2DArray | MTLTextureType::Type2DMultisampleArray
+        ),
         layers: tex.arrayLength() as u32,
         overlaps_writes: writable,
     }
@@ -312,6 +381,10 @@ fn replay(key: &str) {
     let cache = disk(&std::env::current_dir().unwrap());
     let hit = load_cached(&cache, key).unwrap();
     assert_eq!(hit.key, key);
+    let json: serde_json::Value = serde_json::from_str(&hit.reflection.json).unwrap();
+    if json["requirements"].get(REQUIREMENT).is_some() {
+        Requirements::from_reflection(&hit.reflection).unwrap();
+    }
     assert!(load_cached(&cache, key ^ 1).is_err());
     assert_eq!((cache.stats().disk_hits, cache.stats().compiles), (1, 0));
     std::fs::write("hit.metallib", &hit.metallib).unwrap();
@@ -350,28 +423,26 @@ fn stored_and_tile_readbacks() {
         let opts = authored::options(source, layers > 1);
         let t = translate(ShaderSource::Spirv(&spv), &opts, h.gpu.tools.msl_options()).unwrap();
         let req = authored::requirements(&t);
-        req.check_pass(&Pass {
+        let pass = Pass {
+            raster_samples: 1,
+            ordered_color_access: false,
             layers: layers as u32,
             ordinary_pixel_coordinates: true,
             views: BTreeMap::from([(authored::KEY, input)]),
-        })
-        .unwrap();
+        };
         let (lib, name) = h.library(&t);
         let dst = h.image(if format == D { F } else { format }, 1, layers, true);
         let mut colors = vec![(0, &dst, false)];
-        let mut textures = Vec::new();
         let table = h.gpu.table();
-        match req.inputs[0].source {
-            Source::FramebufferColor(slot) => colors.push((slot.into(), &tex, true)),
-            _ => {
-                let slot = req.inputs[0].texture_slot.unwrap();
-                unsafe {
-                    table.setTexture_atIndex(tex.gpuResourceID(), slot.into());
-                }
-                textures.push(&tex);
-            }
+        if let Source::FramebufferColor(slot) = req.inputs[0].source {
+            colors.push((slot.into(), &tex, true));
         }
         h.draw(Draw {
+            inputs: Some(Inputs {
+                req,
+                pass,
+                textures: BTreeMap::from([(authored::KEY, tex.clone())]),
+            }),
             vertex: if layers > 1 { "layered" } else { "plain" },
             fragment: (&lib, &name),
             colors: &colors,
@@ -383,7 +454,7 @@ fn stored_and_tile_readbacks() {
             table: Some(&table),
             extra_residency: None,
             buffers: &[],
-            textures: &textures,
+            textures: &[],
         });
         for layer in 0..layers {
             for (i, actual) in read(&dst, layer).into_iter().enumerate() {
@@ -401,6 +472,115 @@ fn stored_and_tile_readbacks() {
                     }
                 };
                 assert_eq!(actual, expected, "pixel ({x},{y}) layer {layer}");
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a physical Metal 4 GPU, offline tools and spirv-val"]
+fn offset_view_reads_only_the_selected_subresource() {
+    use objc2_foundation::NSRange;
+
+    let h = Harness::new();
+    let format = MTLPixelFormat::R32Float;
+    let d = unsafe {
+        MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+            format,
+            2 * N,
+            2 * N,
+            true,
+        )
+    };
+    d.setTextureType(MTLTextureType::Type2DArray);
+    unsafe { d.setArrayLength(3) };
+    d.setStorageMode(MTLStorageMode::Shared);
+    d.setUsage(
+        MTLTextureUsage::ShaderRead
+            | MTLTextureUsage::RenderTarget
+            | MTLTextureUsage::PixelFormatView,
+    );
+    let image = h.gpu.device.newTextureWithDescriptor(&d).unwrap();
+    // Distinct guards at the parent origin and adjacent slices make either
+    // an ignored base mip or a doubled layer offset visible.
+    for level in 0..=1 {
+        let n = (2 * N) >> level;
+        for slice in 0..3 {
+            let data: Vec<_> = (0..n * n)
+                .map(|i| (i + 1 + 1000 * slice + 4000 * level) as f32)
+                .collect();
+            unsafe {
+                image.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
+                    square(n),
+                    level,
+                    slice,
+                    NonNull::from(data.as_slice()).cast(),
+                    4 * n,
+                    4 * n * n,
+                );
+            }
+        }
+    }
+    for layered in [false, true] {
+        let (ty, layers) = if layered {
+            (MTLTextureType::Type2DArray, 2)
+        } else {
+            (MTLTextureType::Type2D, 1)
+        };
+        let tex = unsafe {
+            image.newTextureViewWithPixelFormat_textureType_levels_slices(
+                format,
+                ty,
+                NSRange::new(1, 1),
+                NSRange::new(1, layers),
+            )
+        }
+        .unwrap();
+        let w = bytes(&authored::fixture(Numeric::Float, false, true));
+        authored::validator(&w);
+        let t = translate(
+            ShaderSource::Spirv(&w),
+            &authored::options(Source::StoredColor, layered),
+            h.gpu.tools.msl_options(),
+        )
+        .unwrap();
+        let (lib, name) = h.library(&t);
+        let input = view(&tex, Some(5), Source::StoredColor, false);
+        let dst = h.image(F, 1, layers, true);
+        let pass = Pass {
+            layers: layers as u32,
+            raster_samples: 1,
+            ordered_color_access: false,
+            ordinary_pixel_coordinates: true,
+            views: BTreeMap::from([(authored::KEY, input)]),
+        };
+        h.draw(Draw {
+            inputs: Some(Inputs {
+                req: authored::requirements(&t),
+                pass,
+                textures: BTreeMap::from([(authored::KEY, tex)]),
+            }),
+            vertex: if layered { "layered" } else { "plain" },
+            fragment: (&lib, &name),
+            colors: &[(0, &dst, false)],
+            depth: None,
+            layers,
+            samples: 1,
+            instances: layers,
+            clipped: true,
+            table: Some(&h.gpu.table()),
+            extra_residency: None,
+            buffers: &[],
+            textures: &[],
+        });
+        for layer in 0..layers {
+            for (i, v) in read(&dst, layer).into_iter().enumerate() {
+                let expected = if inside(i % N, i / N) {
+                    [(i + 5001 + 1000 * layer) as f32, 0., 0., 1.]
+                } else {
+                    [0.; 4]
+                };
+                assert_eq!(v.map(f32::from_bits), expected, "pixel {i} layer {layer}");
             }
         }
     }

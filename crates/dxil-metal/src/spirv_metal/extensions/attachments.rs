@@ -8,6 +8,8 @@
 
 mod lower;
 mod metal;
+#[cfg(feature = "metal")]
+pub mod native;
 
 #[cfg(test)]
 pub(in crate::spirv_metal) mod tests;
@@ -20,7 +22,7 @@ use super::{Extension, ExtensionOutput};
 use crate::spirv_metal::{
     unsupported, ImageClass, ImageDimension, MetalBindingType, MetalSlot, ScalarKind,
 };
-use crate::Error;
+use crate::{Error, ShaderReflection, ShaderStage};
 
 pub(super) use lower::lower;
 
@@ -98,6 +100,8 @@ pub struct PassView {
     pub source: Source,
     pub numeric: Numeric,
     pub samples: u32,
+    /// A one-slice array is still a different Metal texture type from 2D.
+    pub arrayed: bool,
     pub layers: u32,
     pub overlaps_writes: bool,
 }
@@ -107,53 +111,131 @@ pub struct PassView {
 #[derive(Clone, Debug)]
 pub struct Pass {
     pub layers: u32,
+    pub raster_samples: u32,
+    /// The source requires and the render pass supplies the necessary
+    /// dependencies or raster order for any overlapping color writes.
+    pub ordered_color_access: bool,
     pub ordinary_pixel_coordinates: bool,
     pub views: BTreeMap<(u32, u32), PassView>,
 }
 
 impl Requirements {
-    /// Check the pass-dependent part of this ABI. The encoder still owns
-    /// synchronization, device limits and the rest of the reflected bindings.
-    pub fn check_pass(&self, pass: &Pass) -> Result<(), Error> {
-        if !pass.ordinary_pixel_coordinates
-            || pass.layers == 0
-            || (!self.layered && pass.layers != 1)
-        {
-            return Err(unsupported(
-                "input attachment framebuffer coordinates or layers",
-            ));
+    /// Read the contract from a freshly produced or cache-only library. Check
+    /// stored views against the other half of the ABI in the binding plan.
+    pub fn from_reflection(reflection: &ShaderReflection) -> Result<Self, Error> {
+        let bad = || unsupported("missing or inconsistent input attachment reflection");
+        if reflection.stage != ShaderStage::Fragment {
+            return Err(bad());
         }
+        let json: serde_json::Value = serde_json::from_str(&reflection.json).map_err(|_| bad())?;
+        let contract = json["requirements"][REQUIREMENT].as_str().ok_or_else(bad)?;
+        let req: Self = serde_json::from_str(contract).map_err(|_| bad())?;
+        req.check_layout()?;
+        let bindings = json["bindings"].as_array().ok_or_else(bad)?;
+        for i in &req.inputs {
+            let mut found = bindings
+                .iter()
+                .filter(|r| r["set"] == i.set && r["binding"] == i.binding);
+            let Some(slot) = i.texture_slot else {
+                if found.next().is_some() {
+                    return Err(bad());
+                }
+                continue;
+            };
+            let r = found.next().ok_or_else(bad)?;
+            if found.next().is_some()
+                || r["metal"] != "texture"
+                || r["index"] != slot
+                || r["dimension"] != "D2"
+                || r["arrayed"] != req.layered
+                || r["multisampled"] != i.multisampled
+                || r["write"] != false
+                || r["combined"] == true
+                || r["descriptor_array"] == true
+                || bindings
+                    .iter()
+                    .filter(|b| b["metal"] == "texture" && b["index"] == slot)
+                    .count()
+                    != 1
+            {
+                return Err(bad());
+            }
+            let valid = match i.source {
+                Source::StoredDepth => r["image"] == "depth",
+                Source::StoredColor => {
+                    r["image"] == "sampled" && r["sample_type"] == format!("{:?}", i.numeric.kind())
+                }
+                Source::FramebufferColor(_) => false,
+            };
+            if !valid {
+                return Err(bad());
+            }
+        }
+        Ok(req)
+    }
+
+    fn check_layout(&self) -> Result<(), Error> {
         let mut descriptors = BTreeSet::new();
         let mut indices = BTreeSet::new();
         let mut colors = BTreeSet::new();
         let mut textures = BTreeSet::new();
+        for i in &self.inputs {
+            let valid = match (i.source, i.texture_slot) {
+                (Source::FramebufferColor(c), None) => c < 8 && colors.insert(c) && !i.multisampled,
+                (Source::StoredColor | Source::StoredDepth, Some(slot)) => {
+                    slot < 128
+                        && textures.insert(slot)
+                        && (i.source != Source::StoredDepth || i.numeric == Numeric::Float)
+                }
+                _ => false,
+            };
+            if !valid
+                || !descriptors.insert((i.set, i.binding))
+                || !indices.insert(i.input_attachment_index)
+                || (i.input_attachment_index.is_none() && i.source != Source::StoredDepth)
+            {
+                return Err(unsupported("invalid input attachment layout"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Check the pass-dependent part of this ABI. The encoder still owns
+    /// synchronization, device limits and the rest of the reflected bindings.
+    pub fn check_pass(&self, pass: &Pass) -> Result<(), Error> {
+        self.check_layout()?;
+        let samples = |n: u32| n.is_power_of_two() && n <= 64;
+        if !pass.ordinary_pixel_coordinates
+            || pass.layers == 0
+            || (!self.layered && pass.layers != 1)
+            || !samples(pass.raster_samples)
+        {
+            return Err(unsupported(
+                "input attachment framebuffer coordinates, samples or layers",
+            ));
+        }
         for input in &self.inputs {
             let key = (input.set, input.binding);
             let bad = || unsupported(format!("incompatible input attachment view at {key:?}"));
             let view = pass.views.get(&key).ok_or_else(bad)?;
-            if !descriptors.insert(key)
-                || !indices.insert(input.input_attachment_index)
+            let valid = match input.source {
+                Source::FramebufferColor(_) => {
+                    pass.raster_samples == 1 && (!view.overlaps_writes || pass.ordered_color_access)
+                }
+                Source::StoredColor | Source::StoredDepth => {
+                    !view.overlaps_writes && view.arrayed == self.layered
+                }
+            };
+            if !valid
                 || view.input_attachment_index != input.input_attachment_index
                 || view.source != input.source
                 || view.numeric != input.numeric
-                || !view.samples.is_power_of_two()
-                || view.samples > 64
+                || !samples(view.samples)
                 || (view.samples > 1) != input.multisampled
                 || view.layers < pass.layers
-                || (input.input_attachment_index.is_none() && input.source != Source::StoredDepth)
+                || (!view.arrayed && view.layers != 1)
             {
                 return Err(bad());
-            }
-            match (input.source, input.texture_slot) {
-                (Source::FramebufferColor(c), None)
-                    if c < 8 && colors.insert(c) && !input.multisampled => {}
-                (Source::StoredColor | Source::StoredDepth, Some(slot))
-                    if !view.overlaps_writes
-                        && (input.source != Source::StoredDepth
-                            || input.numeric == Numeric::Float)
-                        && slot < 128
-                        && textures.insert(slot) => {}
-                _ => return Err(bad()),
             }
         }
         Ok(())
@@ -213,6 +295,7 @@ impl Extension for Attachments {
         for (&location, &attribute) in &self.attributes {
             metal::bind(out, location, attribute)?;
         }
+        plan.check_layout()?;
         let json = serde_json::to_string(&plan)
             .map_err(|e| Error::InvalidInput(format!("input attachment requirements: {e}")))?;
         out.requirements.insert(REQUIREMENT.into(), json);
