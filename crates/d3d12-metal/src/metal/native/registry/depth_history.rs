@@ -8,6 +8,7 @@ use super::{
     strict_native, Class, MtlTexture, Pins, Range, RecordedResource, Resident, Resource, Slot,
     View,
 };
+use crate::metal::heap::Heap;
 use crate::metal::native::{
     record::{Check, Source},
     Input, Plan, Step,
@@ -162,7 +163,8 @@ pub(super) struct Contacts {
     events: Vec<(Range, Use)>,
     replacements: Vec<(Proof, bool)>,
     pub(super) epoch: usize,
-    passes: HashMap<usize, bool>,
+    passes: HashMap<usize, Pass>,
+    tracking: bool,
     direct: bool,
     opaque: bool,
     boundary: Option<super::depth_order::Boundary>,
@@ -173,16 +175,25 @@ pub(super) struct Contacts {
     failed: Option<Arc<AtomicBool>>,
 }
 
+struct Pass {
+    test_only: bool,
+    admitted: bool,
+}
+
 fn overlaps(a: Range, b: Range) -> bool {
     a.heap == b.heap && a.lo < b.hi && b.lo < a.hi
 }
 
 impl Contacts {
     pub(super) fn touch(&mut self, r: Range) {
-        self.events.push((r, Use::Unknown));
+        if self.tracking {
+            self.events.push((r, Use::Unknown));
+        }
     }
     pub(super) fn named(&mut self, r: Range) {
-        self.events.push((r, Use::Named));
+        if self.tracking {
+            self.events.push((r, Use::Named));
+        }
     }
     fn classify(&mut self, owner: usize, usage: Use) {
         if let Some((r, u)) = self.events.last_mut() {
@@ -239,6 +250,7 @@ impl Contacts {
 
 impl Pins {
     pub(in crate::metal::native) fn begin_depth_list(&mut self, plan: &Plan) {
+        self.depth.tracking = strict_native();
         self.depth.opaque |= plan.depth.opaque || !plan.rays.is_empty();
         self.depth.passes.clear();
         for (r, test) in &plan.depth.passes {
@@ -249,13 +261,19 @@ impl Pins {
             self.depth
                 .passes
                 .entry(id)
-                .and_modify(|ok| *ok &= *test)
-                .or_insert(*test);
+                .and_modify(|p| p.test_only &= *test)
+                .or_insert(Pass {
+                    test_only: *test,
+                    admitted: false,
+                });
         }
     }
-    pub(in crate::metal::native) fn finish_depth_list(&mut self, plan: &Plan) -> Result<(), String> {
+    pub(in crate::metal::native) fn finish_depth_list(
+        &mut self,
+        plan: &Plan,
+    ) -> Result<(), String> {
         for (r, _) in &plan.depth.passes {
-            if !self.allocations.contains_key(&(r.0.as_ptr() as usize)) {
+            if !self.depth.passes[&(r.0.as_ptr() as usize)].admitted {
                 // A pass outside the ordinary input path supplies no proof.
                 // Preserve the lifetime check for that case too.
                 r.live()?;
@@ -269,20 +287,29 @@ impl Pins {
         plan: &Plan,
         i: usize,
         r: &RecordedResource,
-    ) -> Result<(), String> {
+    ) {
         if let Some(&usage) = plan.depth.fixed.get(&i) {
             self.depth.classify(r.0.as_ptr() as usize, usage);
         }
-        Ok(())
     }
-    pub(in crate::metal::native) fn depth_dispatch(&mut self, direct: bool) {
-        self.depth.direct = direct;
+    pub(in crate::metal::native) fn depth_group(&mut self, complete: bool, direct_compute: bool) {
+        self.depth.opaque |= !complete;
+        self.depth.direct = complete && direct_compute;
     }
     pub(in crate::metal::native) fn depth_input(&mut self, plan: &Plan, i: usize, input: &Input) {
-        if let Input::Attachment { resource, .. } = input {
+        if let Input::Attachment {
+            resource,
+            slot: 8,
+            accesses_storage: true,
+            ..
+        } = input
+        {
             let id = resource.0.as_ptr() as usize;
-            if plan.depth.tests.contains(&i) && self.depth.passes.get(&id) == Some(&true) {
-                self.depth.classify(id, Use::DepthTest);
+            if let Some(pass) = self.depth.passes.get_mut(&id) {
+                pass.admitted = true;
+                if pass.test_only && plan.depth.tests.contains(&i) {
+                    self.depth.classify(id, Use::DepthTest);
+                }
             }
         }
     }
@@ -377,12 +404,89 @@ impl Lease {
         self.status.load(Ordering::Acquire)
     }
 }
+// Ordinary contacts need only a weak link to the submission hold.
+// Keep an observed failure independently of that hold and of the old
+// source registration. A failed replay can leave the replacement unusable
+// through another queue or an alias created after the guest releases it.
+struct Exposure {
+    lease: Arc<Lease>,
+    heaps: Vec<Weak<Heap>>,
+}
+impl Exposure {
+    fn live(&self, range: Range) -> bool {
+        self.heaps
+            .iter()
+            .any(|h| h.as_ptr() as usize == range.heap && h.strong_count() != 0)
+    }
+}
+enum Lifetime {
+    Ordinary(Weak<Lease>),
+    Observed(Exposure),
+}
 struct Flight {
-    lease: Weak<Lease>,
+    lifetime: Lifetime,
     touched: Vec<Range>,
     protected: Vec<Range>,
     opaque: bool,
 }
+impl Flight {
+    fn outstanding(&self) -> bool {
+        match &self.lifetime {
+            Lifetime::Observed(e) => match e.lease.result() {
+                SUCCESS => false,
+                FAILED => self.protected.iter().any(|r| e.live(*r)),
+                _ => true,
+            },
+            Lifetime::Ordinary(lease) => lease.strong_count() != 0,
+        }
+    }
+
+    fn check(
+        &self,
+        queue: Option<&QueueId>,
+        touched: &[Range],
+        protected: &[Range],
+        opaque: bool,
+    ) -> Result<(), String> {
+        if !(intersects(&self.protected, touched)
+            || intersects(protected, &self.touched)
+            || self.opaque && !protected.is_empty()
+            || opaque && !self.protected.is_empty())
+        {
+            return Ok(());
+        }
+        let lease = match &self.lifetime {
+            Lifetime::Ordinary(w) => {
+                let Some(lease) = w.upgrade() else {
+                    return Ok(());
+                };
+                lease
+            }
+            Lifetime::Observed(e) if e.lease.result() == FAILED => {
+                if self
+                    .protected
+                    .iter()
+                    .any(|r| e.live(*r) && (opaque || touched.iter().any(|t| overlaps(*r, *t))))
+                {
+                    return Err("overlap with a failed depth placement submission".into());
+                }
+                return Ok(());
+            }
+            Lifetime::Observed(e) => e.lease.clone(),
+        };
+        if lease.result() == SUCCESS {
+            return Ok(());
+        }
+        if lease.result() == FAILED || !queue.is_some_and(|q| lease.ordered(q)) {
+            return Err(
+                "overlapping depth placement reserved by a failed or unordered submission".into(),
+            );
+        }
+        Ok(())
+    }
+}
+
+type QueueFault = (Weak<Mutex<Option<String>>>, Arc<AtomicBool>);
 type Markers = HashMap<usize, Invalid>;
 #[derive(Default)]
 struct History {
@@ -390,12 +494,13 @@ struct History {
     flying: Vec<Flight>,
     // Raw callers can consume a diagnostic. That cannot repair a device
     // whose physical restoration failed. Keep failure for the queue lifetime.
-    queues: Vec<(Weak<Mutex<Option<String>>>, Arc<AtomicBool>)>,
+    queues: Vec<QueueFault>,
 }
 pub(super) struct Commit {
     history: MutexGuard<'static, History>,
     invalid: Markers,
     flight: Flight,
+    new_queue: Option<QueueFault>,
 }
 impl Commit {
     // All checks, including the other placement proofs, have succeeded.
@@ -404,7 +509,11 @@ impl Commit {
             mut history,
             invalid,
             flight,
+            new_queue,
         } = self;
+        if let Some(fault) = new_queue {
+            history.queues.push(fault);
+        }
         history.invalid = invalid;
         history.flying.push(flight);
     }
@@ -443,9 +552,7 @@ impl Pins {
         if touched.is_empty() && !self.depth.opaque {
             return Ok(None);
         }
-        history
-            .flying
-            .retain(|f| f.lease.upgrade().is_some_and(|l| l.result() != SUCCESS));
+        history.flying.retain(Flight::outstanding);
         history
             .invalid
             .retain(|_, m| m.source.live().is_ok() && !(m.reset && m.last.result() == SUCCESS));
@@ -486,6 +593,11 @@ impl Pins {
                         m.saved = None;
                     }
                     protected.push(m.range);
+                    // The first actual contact can be on the independent
+                    // copy or on the extension of the replacement.
+                    if r != m.range {
+                        protected.push(r);
+                    }
                     self.depth.dependencies.push(m.last.clone());
                     m.last = lease.clone();
                 }
@@ -507,8 +619,10 @@ impl Pins {
                 }
                 let blocked = || {
                     format!(
-                    "invalidated opaque depth placement {:#x}, heap {:#x} [{:#x},{:#x}), {usage:?}. Require a real whole initialization or an uninterrupted, same-queue read of the intact copy",
-                    r.owner,r.heap,r.lo,r.hi)
+                        "invalidated opaque depth placement {:#x}, heap {:#x} [{:#x},{:#x}), {usage:?}. \
+                         Require a real whole initialization or an uninterrupted, same-queue read of the intact copy",
+                        r.owner, r.heap, r.lo, r.hi
+                    )
                 };
                 let saved = m.saved.as_ref().ok_or_else(blocked)?;
                 if !matches!(usage, Use::StencilRead | Use::DepthTest)
@@ -550,6 +664,14 @@ impl Pins {
             if self.depth.events.iter().any(|&(r, u)| !p.permits(r, u)) {
                 return Err("conflicting contact in read-only depth recovery batch".into());
             }
+            // Any intersection between saved proofs must have expired
+            // at the second whole copy or replacement. Never let private
+            // encoders touch bytes still promised to a different proof.
+            if invalid.values().filter_map(|m| m.saved.as_ref()).any(|s| {
+                s.proof.src != p.src && (p.covers(s.proof.copy) || p.covers(s.proof.target))
+            }) {
+                return Err("overlapping independent depth recovery proofs".into());
+            }
             let src = invalid
                 .get(&p.src.owner)
                 .ok_or("lost depth invalidation")?
@@ -566,53 +688,67 @@ impl Pins {
                 touched.push(range);
                 protected.push(range);
             }
-            let texture =
-                |r: &Arc<Resident>| r.depth_parent.clone().ok_or("missing typed depth parent");
+            fn texture(owner: &Resident) -> Result<&MtlTexture, &'static str> {
+                owner
+                    .depth_parent
+                    .as_deref()
+                    .ok_or("missing typed depth parent")
+            }
             self.depth.envelope = Some(Envelope::new(
-                &*texture(&copy)?,
-                &*texture(&src)?,
-                &*texture(&target)?,
+                texture(&copy)?,
+                texture(&src)?,
+                texture(&target)?,
                 p.values,
             )?);
-            self.depth.notice=Some(format!(
-                "D3D12 compatibility read after missing alias barrier. Temporarily restored invalidated opaque depth {:?} at heap {:#x} [{:#x},{:#x}) from its independent whole copy {:?} at heap {:#x} [{:#x},{:#x}). Repeated the unchanged full replacement clear {:?} [{:#x},{:#x}), depth {:?}, stencil {}. No portable data inheritance",
-                src.generation,p.src.heap,p.src.lo,p.src.hi,copy.generation,p.copy.heap,p.copy.lo,p.copy.hi,
-                target.generation,p.target.lo,p.target.hi,p.values.depth,p.values.stencil));
+            self.depth.notice = Some(format!(
+                "D3D12 compatibility read after the producer omitted an alias barrier. \
+                 Temporarily restored invalidated opaque depth {:?} at heap {:#x} [{:#x},{:#x}) \
+                 from its independent whole copy {:?} at heap {:#x} [{:#x},{:#x}). \
+                 Repeated the unchanged full replacement clear {:?} [{:#x},{:#x}), depth {:?}, stencil {}. \
+                 No portable data inheritance",
+                src.generation, p.src.heap, p.src.lo, p.src.hi,
+                copy.generation, p.copy.heap, p.copy.lo, p.copy.hi,
+                target.generation, p.target.lo, p.target.hi, p.values.depth, p.values.stencil
+            ));
         }
         for f in &history.flying {
-            if !(intersects(&f.protected, &touched)
-                || intersects(&protected, &f.touched)
-                || f.opaque && !protected.is_empty()
-                || self.depth.opaque && !f.protected.is_empty())
-            {
-                continue;
-            }
-            let Some(other) = f.lease.upgrade() else {
-                continue;
-            };
-            if other.result() == SUCCESS {
-                continue;
-            }
-            if other.result() == FAILED || !queue.is_some_and(|q| other.ordered(q)) {
-                return Err(
-                    "overlapping depth placement reserved by a failed or unordered submission"
-                        .into(),
-                );
-            }
+            f.check(queue, &touched, &protected, self.depth.opaque)?;
         }
         if !protected.is_empty() && queue.is_none() {
             return Err("depth placement recovery requires an observed public queue".into());
         }
-        if !protected.is_empty() {
+        let mut new_queue = None;
+        let lifetime = if protected.is_empty() {
+            Lifetime::Ordinary(Arc::downgrade(&lease))
+        } else {
             self.depth.boundary = Some(super::depth_order::Boundary::new()?);
             self.depth.failed = Some(fault.unwrap_or_else(|| {
                 let f = Arc::new(AtomicBool::new(false));
-                history.queues.push((lease.queue.clone(), f.clone()));
+                new_queue = Some((lease.queue.clone(), f.clone()));
                 f
             }));
-        }
+            // Weak heap references prevent ABA while allowing every guest
+            // allocation to retire normally. Only protect live intervals.
+            let mut heaps = Vec::new();
+            for r in &protected {
+                if let Some(p) = self
+                    .allocations
+                    .get(&r.owner)
+                    .and_then(|o| o.placement.as_ref())
+                {
+                    let h = Arc::downgrade(&p.heap);
+                    if !heaps.iter().any(|other| Weak::ptr_eq(other, &h)) {
+                        heaps.push(h)
+                    }
+                }
+            }
+            Lifetime::Observed(Exposure {
+                lease: lease.clone(),
+                heaps,
+            })
+        };
         let flight = Flight {
-            lease: Arc::downgrade(&lease),
+            lifetime,
             touched,
             protected,
             opaque: self.depth.opaque,
@@ -623,6 +759,7 @@ impl Pins {
             history,
             invalid,
             flight,
+            new_queue,
         }))
     }
 
@@ -669,7 +806,7 @@ impl Pins {
                 );
                 if error.is_none() {
                     if let Some(message) = notice {
-                        log::warn!(target:"d3d","{message}");
+                        log::warn!(target: "d3d", "{message}");
                     }
                 }
             }

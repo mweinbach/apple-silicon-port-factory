@@ -236,8 +236,12 @@ impl DepthHandoff {
         // invalidation. No permission survives on the bytes the clear uses.
         keep.activity.barrier(Some(before), Some(after));
         self.target.access(keep)?;
-        let copy = self.copy.retain(keep)?.ok_or("missing independent depth copy")?;
-        keep.depth.replace(before, copy, after, self.depth, self.stencil.unwrap_or(0))?;
+        let copy = self
+            .copy
+            .retain(keep)?
+            .ok_or("missing independent depth copy")?;
+        keep.depth
+            .replace(before, copy, after, self.depth, self.stencil.unwrap_or(0))?;
         let stencil = if self.stencil.is_none() {
             " Later reads of the replacement can observe zero in its invalidated, unspecified stencil plane."
         } else {

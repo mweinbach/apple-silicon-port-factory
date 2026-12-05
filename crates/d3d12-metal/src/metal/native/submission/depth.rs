@@ -115,3 +115,80 @@ impl Drop for Delivery {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{sync::mpsc, time::Duration};
+
+    fn observe(j: &Arc<Join>) -> mpsc::Receiver<bool> {
+        let (tx, rx) = mpsc::channel();
+        j.ordered(Box::new(move |ok| tx.send(ok).unwrap()));
+        rx
+    }
+
+    #[test]
+    fn join_requires_every_recording_and_the_ordered_result() {
+        // The middle recording is split. A partial delivery is never
+        // evidence of the success of the whole recording.
+        for ordered_first in [false, true] {
+            for failed in [None, Some(0), Some(1), Some(2)] {
+                let j = Join::new(3);
+                let votes = [j.vote(), j.vote(), j.vote()];
+                let early = ordered_first.then(|| observe(&j));
+                votes[0].delivery().received(Some(failed != Some(0)));
+                votes[1].delivery().received(None);
+                votes[2].delivery().received(Some(failed != Some(2)));
+                votes[2].finish(true);
+                if let Some(rx) = &early {
+                    assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+                }
+                votes[1].delivery().received(Some(failed != Some(1)));
+                let rx = early.unwrap_or_else(|| observe(&j));
+                assert_eq!(rx.try_recv(), Ok(failed.is_none()));
+                j.missing();
+                assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+            }
+        }
+    }
+
+    #[test]
+    fn abandoned_feedback_and_expiry_fail_once() {
+        let j = Join::new(1);
+        let v = j.vote();
+        let dropped = v.delivery();
+        let second_owner = dropped.clone();
+        let rx = observe(&j);
+        drop(dropped);
+        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+        drop(second_owner);
+        assert_eq!(rx.try_recv(), Ok(false));
+        v.finish(true);
+        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+
+        // Exercise the actual deadline with a retained callback. It starts
+        // only on the GPU-done report and cannot manufacture success.
+        let j = Join::new(1);
+        let late = j.vote().delivery();
+        let rx = observe(&j);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(false));
+        late.received(Some(true));
+        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    }
+
+    #[test]
+    fn final_delivery_can_race_the_ordered_callback() {
+        for ok in [true, false] {
+            for _ in 0..32 {
+                let j = Join::new(1);
+                let last = j.vote().delivery();
+                let rx = std::thread::scope(|scope| {
+                    scope.spawn(move || last.received(Some(ok)));
+                    observe(&j)
+                });
+                assert_eq!(rx.try_recv(), Ok(ok));
+                assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+            }
+        }
+    }
+}

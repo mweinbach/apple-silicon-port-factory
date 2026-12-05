@@ -601,6 +601,7 @@ fn depth_copy_order() {
     deferred(&q, &reader, true, Some(91));
     negatives(&q, &reader);
     recovery::exercise(&q, &reader);
+    recovery::controls(&q, &reader);
     converters::assert_no_converters();
     let pipeline = ShaderPipeline::global().unwrap();
     let stats = pipeline.stats();
