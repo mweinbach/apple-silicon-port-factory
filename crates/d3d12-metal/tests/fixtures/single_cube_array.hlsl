@@ -10,7 +10,7 @@ void main(uint face : SV_DispatchThreadID) {
     float side = (face & 1) ? -1.0 : 1.0;
     float3 dir = face < 2 ? float3(side, 0, 0) :
                  face < 4 ? float3(0, side, 0) : float3(0, 0, side);
-    float layer = face == 5 ? 1000.0 : float(face) - 2.5;
+    float layer = face == 1 ? 0.75 : face == 5 ? 1000.0 : float(face) - 2.5;
     float4 pos = float4(dir, layer);
     uint w, h, cubes, levels;
     inputView.GetDimensions(0, w, h, cubes, levels);

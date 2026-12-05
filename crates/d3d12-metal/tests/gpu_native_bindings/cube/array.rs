@@ -40,10 +40,10 @@ fn verify(report: &Resource, result: &Resource, cubes: u32) {
         }
     }
     for face in 0..6 {
-        // Layer coordinates are -2.5, -1.5, -0.5, 0.5, 1.5 and 1000.
-        // Halfway to cube one still selects zero. Only the final two
-        // lanes see the second cube when the view actually exposes it.
-        let cube = u32::from(cubes == 2 && face >= 4);
+        // Layer coordinates are -2.5, 0.75, -0.5, 0.5, 1.5 and 1000.
+        // A tie selects zero. The 0.75 lane distinguishes rounding
+        // from truncation when the view exposes the second cube.
+        let cube = u32::from(cubes == 2 && (face == 1 || face >= 4));
         let p = 1 + 12 * face;
         want[p..p + 4].copy_from_slice(&[4, 4, cubes, 2]);
         for (j, mip) in [1., 2.].into_iter().enumerate() {
