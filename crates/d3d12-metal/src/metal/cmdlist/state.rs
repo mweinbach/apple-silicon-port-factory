@@ -2846,6 +2846,11 @@ impl IntraComputeState {
 /// Open render-pass kept-write tracking, per-stage exact bindings, UAV hazard sets,
 /// render-encoder state cache, and `RuntimeDrawParams` upload dedup cache.
 pub(super) struct RenderPassSyncState {
+    /// Fixed attachments of the last eligible direct draw in the native plan.
+    /// Any intervening barrier invalidates the range, even if the pass stays open.
+    pub(super) native_attachments: std::ops::Range<usize>,
+    /// Once draws share a wait, publish all their reads on encoder close.
+    pub(super) native_shared: bool,
     pub(super) rp_write_after: MTLStages,
     pub(super) rp_write_before: MTLStages,
     pub(super) rp_write_soft: [MTLStages; 2],
@@ -2898,6 +2903,8 @@ pub(super) struct RenderPassSyncState {
 impl RenderPassSyncState {
     pub(super) fn new() -> Self {
         Self {
+            native_attachments: 0..0,
+            native_shared: false,
             rp_write_after: MTLStages::empty(),
             rp_write_before: MTLStages::empty(),
             rp_write_soft: [MTLStages::empty(); 2],
@@ -2976,6 +2983,8 @@ impl RenderPassSyncState {
         sync_targets: &[usize],
         opening_pre_raster_reads: u8,
     ) {
+        self.native_attachments = 0..0;
+        self.native_shared = false;
         self.enc_sync_targets.clear();
         self.enc_sync_targets.extend_from_slice(sync_targets);
         self.enc_pre_raster_reads = opening_pre_raster_reads;

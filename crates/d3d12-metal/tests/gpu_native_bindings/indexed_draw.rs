@@ -14,6 +14,8 @@ use d3d12_metal::{
 use dxil_metal::{native::NativeBindings, ShaderStage};
 use objc2_metal::MTLCullMode;
 
+#[path = "indexed_draw/passes.rs"]
+mod passes;
 #[path = "indexed_draw/reuse.rs"]
 mod reuse;
 #[path = "indexed_draw/vertex.rs"]
@@ -471,6 +473,7 @@ pub(super) fn run(q: &Queue) {
     retired.retire_native_access();
     f.submit(q, l, jobs, None, Some("released"));
     reuse::run(q, &f);
+    passes::run(q);
     terminal(q);
     vertex::run(q);
 }

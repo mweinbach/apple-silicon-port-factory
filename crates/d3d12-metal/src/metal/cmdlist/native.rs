@@ -1,4 +1,4 @@
-use super::{view_flags, CommandList, GfxState, TargetView};
+use super::{opts, state::GFX_DIRTY_ALL, view_flags, CommandList, GfxState, TargetView};
 use crate::metal::{
     indirect::{IndirectLayout, RootPatch, Work, MAX_PATCHES},
     native::{self, BufferAddress, Input, RecordedResource, Step},
@@ -6,7 +6,8 @@ use crate::metal::{
     resource::Resource,
 };
 use dxil_metal::{CompiledShader, RootSignature};
-use objc2_metal::MTLPixelFormat;
+use objc2_metal::{MTLPixelFormat, MTLStages};
+use std::ops::Range;
 
 fn read_only_dsv(
     gfx: &GfxState,
@@ -51,10 +52,11 @@ fn graphics_inputs(
     gfx: &GfxState,
     rtvs: &[TargetView],
     indexed: bool,
-) -> Result<(), String> {
+) -> Result<Range<usize>, String> {
     // SAFETY: The bound resources are live while the draw is recorded.
     // Use the same attachment choice as the Metal pass, including for ICB.
     let transient = unsafe { gfx.transient_dsv(None)? }.is_some();
+    let start = out.len();
     for (slot, v) in rtvs
         .iter()
         .enumerate()
@@ -74,6 +76,7 @@ fn graphics_inputs(
             )?);
         }
     }
+    let attachments = start..out.len();
     let mut mask = gfx.pso.as_ref().map_or(0, |p| p.vertex_slots);
     while mask != 0 {
         let (va, bytes, _) = gfx.vbs[mask.trailing_zeros() as usize];
@@ -84,7 +87,7 @@ fn graphics_inputs(
         let (va, bytes, _) = gfx.ib.ok_or("native indexed draw needs an index buffer")?;
         out.push(Input::buffer("index buffer", va, bytes.into()));
     }
-    Ok(())
+    Ok(attachments)
 }
 
 impl CommandList {
@@ -117,9 +120,20 @@ impl CommandList {
         indexed: bool,
         patches: &[RootPatch],
     ) -> Result<(), String> {
+        self.finish_native_reads();
         if !self.native_graphics() {
             return Ok(());
         }
+        self.record_graphics_group(indexed, patches, false)?;
+        Ok(())
+    }
+
+    fn record_graphics_group(
+        &mut self,
+        indexed: bool,
+        patches: &[RootPatch],
+        direct: bool,
+    ) -> Result<Range<usize>, String> {
         let p = self.gfx.pso.as_ref().unwrap().clone();
         // The hull artifact includes independent accesses from the patch
         // function. A GS following DS lives inside tess_emu.
@@ -130,27 +144,73 @@ impl CommandList {
             .chain(tess.and_then(|t| t.gs.as_deref()))
             .chain(p.gs_emu.as_ref().map(|g| g.gs.as_ref()))
             .chain(p.ps.as_deref());
-        self.record_native_bindings(
+        self.record_group(
             native::GroupKind::Graphics { indexed, view_lod: p.view_lod },
             &p.rs,
             stages,
             patches,
+            direct,
         )
     }
 
     // Only ordinary direct draws bind the optional private resource heap.
     // ROV fragments have a separate argument table. Indirect work can patch
     // arguments and has its own validation and binding path.
-    pub(super) fn record_native_direct(&mut self, indexed: bool) -> Result<Option<u64>, String> {
+    pub(super) fn record_native_direct(
+        &mut self,
+        indexed: bool,
+    ) -> Result<(Option<u64>, Range<usize>), String> {
         if !self.native_graphics() {
-            return Ok(None);
+            self.finish_native_reads();
+            return Ok((None, 0..0));
         }
         let start = self.native_checks.as_ref().map_or(0, |p| p.checks.len());
-        self.record_native_graphics(indexed, &[])?;
+        let attachments = self.record_graphics_group(indexed, &[], true)?;
         if self.gfx.pso.as_ref().is_some_and(|p| p.ps_uses_rov) {
-            return Ok(None);
+            return Ok((None, attachments));
         }
-        self.native_checks.as_mut().unwrap().line_heap(start)
+        let heap = self.native_checks.as_mut().unwrap().line_heap(start)?;
+        Ok((heap, attachments))
+    }
+
+    /// Only consecutive ordinary draws may share the native dependency.
+    /// Before unrelated draw work (including deferred ICB segments), close
+    /// any shared pass so its producer barrier covers all the earlier reads.
+    pub(super) fn finish_native_reads(&mut self) {
+        self.rp_sync.native_attachments = 0..0;
+        if self.rp_sync.native_shared {
+            self.end_encoder();
+        }
+    }
+
+    /// Each admitted draw excludes its own writable attachments from every
+    /// ordinary and guarded read, including overlapping placements. Matching
+    /// the exact same attachments and access modes extends that exclusion to
+    /// the entire pass. Private GPU fault records are distinct per draw.
+    fn can_share_native_wait(&self, attachments: Range<usize>) -> bool {
+        let previous = self.rp_sync.native_attachments.clone();
+        if previous.is_empty()
+            || previous.len() != attachments.len()
+            || !self.gfx.draw_pass
+            || !self.gfx.targets_clean
+            || self.gfx.pass_uav_hazard
+            || self.bar.needs_barrier
+            || self.bar.enc_sync_after != MTLStages::All
+            || self.bar.enc_sync_before != MTLStages::All
+            || !self.clears.pending_clears.is_empty()
+            || !self.icb.icb_segs.is_empty()
+            || self.occlusion.is_some()
+            || self.enc_vis_buf.is_some()
+            || self.enc_ts_count != 0
+            || !self.batch_targets_compatible()
+        {
+            return false;
+        }
+        let inputs = &self.native_checks.as_ref().unwrap().inputs;
+        inputs[previous]
+            .iter()
+            .zip(&inputs[attachments])
+            .all(|(a, b)| a.same_attachment(b))
     }
 
     /// The expander can read all max_count records even when the GPU count
@@ -260,6 +320,18 @@ impl CommandList {
         shaders: impl IntoIterator<Item = &'a CompiledShader>,
         patches: &[RootPatch],
     ) -> Result<(), String> {
+        self.record_group(kind, rs, shaders, patches, false)?;
+        Ok(())
+    }
+
+    fn record_group<'a>(
+        &mut self,
+        kind: native::GroupKind,
+        rs: &RootSignature,
+        shaders: impl IntoIterator<Item = &'a CompiledShader>,
+        patches: &[RootPatch],
+        direct: bool,
+    ) -> Result<Range<usize>, String> {
         if !self.open {
             return Err("native work requires an open command list".into());
         }
@@ -290,6 +362,7 @@ impl CommandList {
             draw: None,
         };
         let mut image = None;
+        let mut attachments = 0..0;
         if let Some((indexed, (rtvs, count))) = targets {
             image = match native::record_draw(&mut group, &checks[start..], root.argument_image()) {
                 Ok(address) => address,
@@ -299,11 +372,14 @@ impl CommandList {
                 }
             };
             let old = plan.inputs.len();
-            if let Err(e) = graphics_inputs(&mut plan.inputs, &self.gfx, &rtvs[..count], indexed) {
-                plan.inputs.truncate(old);
-                checks.truncate(start);
-                return Err(e);
-            }
+            attachments = match graphics_inputs(&mut plan.inputs, &self.gfx, &rtvs[..count], indexed) {
+                Ok(range) => range,
+                Err(e) => {
+                    plan.inputs.truncate(old);
+                    checks.truncate(start);
+                    return Err(e);
+                }
+            };
         }
         if let Some(p) = self.predication {
             let address = self.named_predicate.unwrap_or_else(|| p.gpu_va.into());
@@ -314,15 +390,38 @@ impl CommandList {
         // operand may use placed storage. The caller adds any indirect inputs.
         group.input_end = plan.inputs.len();
         plan.steps.push(Step::Group(group));
-        if checks.len() != start {
-            // A deferred clear or a dependency must not be elided by inspecting
-            // an early descriptor that can still be replaced before submission.
+        let checked = checks.len() != start;
+        let eligible = direct
+            && checked
+            && !attachments.is_empty()
+            && checks[start..].iter().all(|c| c.read_only_draw())
+            && self.gfx.pso.as_ref().is_some_and(|p|
+                !p.ps_uses_rov && p.ordered_route.is_none() && p.sample_count == 1)
+            && !opts::legacy_barriers()
+            && opts::barrier_masks()
+            && !crate::metal::passtiming::split()
+            && !crate::metal::gpunan::is_capturing();
+        if !eligible {
+            attachments = 0..0;
+        }
+        if eligible && self.can_share_native_wait(attachments.clone()) {
+            // Metal orders attachment updates per fragment. The opening
+            // All -> All wait covers all other inputs, even replacements
+            // made after Close. Keep all per-draw roots and admission steps.
+            self.rp_sync.native_shared = true;
+            // Preserve the state a fresh encoder would bind, even when
+            // callers changed public graphics fields without a setter.
+            self.rp_sync.enc_render_cache.reset();
+            self.gfx.dirty = GFX_DIRTY_ALL;
+        } else if checked {
             self.internal_barrier();
+        } else if direct {
+            self.finish_native_reads();
         }
         if let Some(address) = image {
             self.gfx_root.draw_image = Some(address);
         }
-        Ok(())
+        Ok(attachments)
     }
 
     pub(super) fn record_dispatch_uses(
