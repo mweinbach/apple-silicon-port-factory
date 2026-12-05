@@ -7,6 +7,8 @@ use std::collections::BTreeMap;
 use super::{BindingOptions, BindingPlan, MslCompileOptions, PreparedShader, ShaderOptions};
 use crate::{Error, StageInfo};
 
+pub mod image;
+
 pub struct ExtensionOutput<'a> {
     pub prepared: &'a PreparedShader<'a>,
     pub options: &'a ShaderOptions,
@@ -36,8 +38,10 @@ pub(super) trait Extension: Send + Sync {
 /// with checked header and instruction lengths. Only remove semantics once
 /// their implementation has taken ownership. A decline must propagate.
 pub(super) fn lower(
-    _words: &mut Vec<u32>,
-    _values: &BTreeMap<String, f64>,
+    words: &mut Vec<u32>,
+    values: &BTreeMap<String, f64>,
 ) -> Result<Vec<Box<dyn Extension>>, Error> {
-    Ok(Vec::new())
+    let mut extensions = Vec::new();
+    image::lower(words, values, &mut extensions)?;
+    Ok(extensions)
 }
