@@ -14,6 +14,7 @@ use std::collections::BTreeSet;
 mod device;
 mod group;
 pub mod tensor;
+pub mod tessellation;
 mod translate;
 #[cfg(feature = "metal")]
 pub use device::{check_functions, link, load_library};
