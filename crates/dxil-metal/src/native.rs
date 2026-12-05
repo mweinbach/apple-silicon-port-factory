@@ -26,6 +26,8 @@ pub struct NativeTranslation {
     /// Original export, before Metal naming. SM4/5 has one implicit entry.
     pub source_entry: String,
     pub bindings: NativeBindings,
+    /// DXIL coherent UAV ordering diagnostics. Empty for other producers.
+    pub uav_ordering: crate::native_dxil::UavOrdering,
     pub msl: String,
     pub reflection: ShaderReflection,
 }
@@ -59,6 +61,7 @@ pub fn translate_native(req: &CompileRequest<'_>) -> Result<NativeTranslation, E
             producer: ShaderProducer::NativeDxbc,
             source_entry: "main".into(),
             bindings: NativeBindings::Dxbc(out.bindings),
+            uav_ordering: Default::default(),
             msl: out.msl,
             reflection: out.reflection,
         }
@@ -69,6 +72,7 @@ pub fn translate_native(req: &CompileRequest<'_>) -> Result<NativeTranslation, E
             producer: ShaderProducer::NativeDxil,
             source_entry: out.source_entry,
             bindings: NativeBindings::Dxil(out.access),
+            uav_ordering: out.uav_ordering,
             msl: out.msl,
             reflection: out.reflection,
         }

@@ -232,6 +232,7 @@ pub(super) fn translate(
     };
     Ok(Translation {
         msl,
+        uav_ordering: Default::default(),
         access,
         optimizations,
         source_entry: ir.entry,

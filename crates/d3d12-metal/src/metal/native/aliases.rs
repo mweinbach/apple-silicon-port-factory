@@ -19,6 +19,7 @@ pub(super) enum Mode {
     CoherentWords,
     TextureUav(u64, ShaderStage),
     CoherentTexture(u64),
+    CoherentAtomicTexture(u64),
     AtomicTexture(u64),
     // Physical slot address. The same slot may be used many times, but
     // two distinct UAVs cannot name the same word in a dispatch.

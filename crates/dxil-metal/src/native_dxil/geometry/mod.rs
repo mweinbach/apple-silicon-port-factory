@@ -376,6 +376,7 @@ pub(super) fn translate(
     }
     Ok(Translation {
         msl,
+        uav_ordering: Default::default(),
         reflection: ShaderReflection {
             stage,
             function_name: if entry { name } else { inline_name }.into(),

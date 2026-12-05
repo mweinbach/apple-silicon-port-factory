@@ -9,6 +9,8 @@ use std::{
     fmt::Write,
 };
 
+mod broadcast;
+
 struct Barrier {
     sync: bool,
     shared: bool,
@@ -100,14 +102,28 @@ pub(super) fn covers_device_uavs(ir: &Shader, i: &Inst, op: u32) -> Result<bool>
     Ok(op != 245 && b.device && b.uav)
 }
 
+pub(super) const DEVICE_FENCE: &str = "  atomic_thread_fence(mem_flags::mem_device | mem_flags::mem_texture, memory_order_seq_cst, thread_scope_device);\n";
+
 pub(in super::super) fn emit(
     s: &mut String,
     ir: &Shader,
     i: &Inst,
     op: u32,
-    device_coherent: bool,
+    plan: &Plan,
 ) -> Result<()> {
-    let b = decode(ir, i, op)?;
+    let mut b = decode(ir, i, op)?;
+    // Keep explicit fences for a source device barrier. When extending a
+    // local rendezvous below, the interlocked operation already has both
+    // fences. The rendezvous only has to transfer visibility among peers.
+    let explicit_device = b.device && plan.access.iter().any(|r| r.globally_coherent || r.counter);
+    // A signaling lane can acquire data for its peers, or publish their
+    // earlier writes. Carry both UAV address spaces through every existing
+    // rendezvous in these kernels. Never turn a fence into a rendezvous or
+    // infer a source UAV fence (for example from legacy mode 9).
+    if b.sync && plan.access.iter().any(|r| r.globally_coherent && r.atomic) {
+        b.uav = true;
+        b.device = true;
+    }
     let flags = match (b.shared, b.uav) {
         (true, true) => {
             "mem_flags::mem_threadgroup | mem_flags::mem_device | mem_flags::mem_texture"
@@ -124,16 +140,12 @@ pub(in super::super) fn emit(
         "thread_scope_thread"
     };
     if b.sync {
-        // The execution rendezvous is always local to the group. When a
-        // source barrier also orders device-coherent UAVs, explicitly order
-        // publication before it and observation after it on the device.
-        const FENCE: &str = "  atomic_thread_fence(mem_flags::mem_device | mem_flags::mem_texture, memory_order_seq_cst, thread_scope_device);\n";
-        if device_coherent && b.device {
-            s.push_str(FENCE);
+        if explicit_device {
+            s.push_str(DEVICE_FENCE);
         }
         writeln!(s, "  threadgroup_barrier({flags}, {scope});").unwrap();
-        if device_coherent && b.device {
-            s.push_str(FENCE);
+        if explicit_device {
+            s.push_str(DEVICE_FENCE);
         }
     } else if b.shared || b.uav {
         writeln!(
@@ -148,11 +160,10 @@ pub(in super::super) fn emit(
     Ok(())
 }
 
-// A synchronized read of one shared atomic word broadcasts its final
-// value even when different lanes contributed to the reduction. Require
-// an initializing store and rule out *all* later writes, including via an
-// alias, on another arm, or on the next iteration. The old value returned
-// by the atomic itself is never uniform by this argument.
+// The word can be initialized by an elected lane on one arm of a diamond,
+// or by a dominating write to shared atomic storage. Only the synchronized
+// load broadcasts a stable value. The old value returned by an atomic
+// can differ between lanes.
 fn published_word(
     ir: &Shader,
     plan: &Plan,
@@ -160,6 +171,7 @@ fn published_word(
     b: usize,
     fence: usize,
     base: Id,
+    single_writer: bool,
 ) -> bool {
     // The single-word candidate is addressed directly. A write through
     // an alias is sufficient to invalidate the proof but never establishes
@@ -169,22 +181,29 @@ fn published_word(
         Op::Memory(Access::Atomic(a)) => i.args[0] == base && a.op == atomic::Operation::Exchange,
         _ => false,
     };
-    let mut n = b;
-    loop {
-        let code = &ir.blocks[n].code;
-        let before = if n == b {
-            &code[..fence]
-        } else {
-            code.as_slice()
-        };
-        if before.iter().any(initializes) {
-            break;
-        }
-        let Some(parent) = dom[n].filter(|&p| p != n) else {
+    if !single_writer {
+        if !plan.memory.atomics.contains(&base) {
             return false;
-        };
-        n = parent;
+        }
+        let mut n = b;
+        loop {
+            let code = &ir.blocks[n].code;
+            let before = if n == b {
+                &code[..fence]
+            } else {
+                code.as_slice()
+            };
+            if before.iter().any(initializes) {
+                break;
+            }
+            let Some(parent) = dom[n].filter(|&p| p != n) else {
+                return false;
+            };
+            n = parent;
+        }
     }
+    // Rule out *all* later writes, including through an alias, on another
+    // arm, or by the same elected writer on the next trip around a loop.
     let writes = |i: &Inst| {
         matches!(i.op, Op::Memory(Access::Store | Access::Atomic(_)))
             && plan.memory.origins.get(&i.args[0]) == Some(&base)
@@ -228,11 +247,10 @@ pub(in super::super) fn check_convergence(ir: &Shader, plan: &Plan) -> Result<bo
                 Op::Memory(Access::Load) => {
                     if let Some(fence) = shared {
                         let base = i.args[0];
-                        if plan.memory.atomics.contains(&base)
-                            && ir
-                                .globals
-                                .get(&base)
-                                .is_some_and(|g| g.initial.is_none() && g.words == 1)
+                        if ir
+                            .globals
+                            .get(&base)
+                            .is_some_and(|g| g.initial.is_none() && g.words == 1)
                         {
                             candidates
                                 .entry((b, fence, base))
@@ -250,9 +268,12 @@ pub(in super::super) fn check_convergence(ir: &Shader, plan: &Plan) -> Result<bo
     }
     let mut published = BTreeSet::new();
     if !candidates.is_empty() {
-        let dom = cfg::dominators(&cfg::order(&ir.blocks)?, &cfg::predecessors(&ir.blocks)?);
+        let order = cfg::order(&ir.blocks)?;
+        let pred = cfg::predecessors(&ir.blocks)?;
+        let dom = cfg::dominators(&order, &pred);
+        let single = broadcast::single_writers(ir, plan, &pred);
         for ((b, fence, base), values) in candidates {
-            if published_word(ir, plan, &dom, b, fence, base) {
+            if published_word(ir, plan, &dom, b, fence, base, single.contains(&(b, base))) {
                 published.extend(values);
             }
         }

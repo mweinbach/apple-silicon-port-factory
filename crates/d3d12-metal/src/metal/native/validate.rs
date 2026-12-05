@@ -300,10 +300,17 @@ impl Check {
                 }
 
                 let mode = if a.globally_coherent {
-                    if a.atomic || !self.needs_read_write {
+                    if !self.needs_read_write {
                         return Err("unproved device-coherent texture access".into());
                     }
-                    Mode::CoherentTexture(slot.texture_view_id)
+                    // The live atomic check above also applies to coherent
+                    // views. Don't mix atomic and ordinary accesses even
+                    // through the same coherent texture ID.
+                    if a.atomic {
+                        Mode::CoherentAtomicTexture(slot.texture_view_id)
+                    } else {
+                        Mode::CoherentTexture(slot.texture_view_id)
+                    }
                 } else if a.raster_ordered {
                     Mode::Ordered(binding)
                 } else if a.atomic {

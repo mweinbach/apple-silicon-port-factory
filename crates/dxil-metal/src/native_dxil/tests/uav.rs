@@ -85,7 +85,7 @@ fn counter_and_data_interlocked_paths_are_independent() {
         .globally_coherent = true;
     let e = verify::check(&ir, Some(&table_root(5))).err().unwrap();
     assert!(
-        e.is_unsupported() && e.to_string().contains("device-scope UAV fence before"),
+        e.is_unsupported() && e.to_string().contains("noncoherent interlocked"),
         "{e}"
     );
 }

@@ -31,7 +31,7 @@ mod wave;
 pub use arrays::RootIndex;
 pub use bindings::{Binding, ResourceAccess, ResourceKind};
 pub use load_components::compute_texture_load_components;
-pub use memory::uav::CounterView;
+pub use memory::uav::{CounterView, UavOrdering};
 pub use optimize::{Optimization, Passes};
 pub use raster_order::requires_raster_order;
 pub(crate) use raster_order::validate_bindings as validate_ordered_bindings;
@@ -94,6 +94,8 @@ pub struct Translation {
     /// Logical resources and possible accesses. These do not establish
     /// non-aliasing, residency, descriptor stability or barrier elision.
     pub access: Vec<ResourceAccess>,
+    /// Possible gaps in source ordering, before strengthening in Metal.
+    pub uav_ordering: UavOrdering,
     pub source_entry: String,
     /// Ordered explanations of the optional changes applied to checked SSA.
     pub optimizations: Vec<Optimization>,
@@ -297,6 +299,7 @@ fn compile(
             info,
             json: String::new(),
         },
+        uav_ordering: memory::uav::source_ordering(&ir, &plan)?,
         access: plan.access,
         source_entry: ir.entry,
         optimizations,

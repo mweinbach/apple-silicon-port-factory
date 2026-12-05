@@ -1,48 +1,45 @@
-//! A globally coherent view extends visibility. Neither an interlocked
-//! operation nor a group/shared fence publishes unrelated UAV data across
-//! groups. Admit mixed data and ticket protocols only with explicit ordering.
+//! Report source paths separately from the stronger fences emitted in Metal.
 use super::super::barrier;
-use crate::native_dxil::{bindings::Plan, ir::*, unsupported, Result};
+use crate::native_dxil::{bindings::Plan, ir::*, Result};
+
+/// Possible paths in the checked DXIL, before Metal adds fences. A path can
+/// be infeasible or touch independent data. Handle-specific fences cannot
+/// prove ordering of *all* UAVs. Clear flags do not establish race freedom,
+/// synchronization between lanes, or the application's dispatch protocol.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct UavOrdering {
+    /// Ordinary coherent store followed by an interlocked update on a path
+    /// with no intervening whole-UAV device fence.
+    pub may_signal_without_device_fence: bool,
+    /// Interlocked update followed by an ordinary coherent load on such a path.
+    pub may_observe_without_device_fence: bool,
+}
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 struct Pending {
-    publish: bool,
-    observe: bool,
+    store: bool,
+    update: bool,
 }
 
 impl Pending {
     fn union(self, other: Self) -> Self {
         Self {
-            publish: self.publish || other.publish,
-            observe: self.observe || other.observe,
+            store: self.store || other.store,
+            update: self.update || other.update,
         }
     }
 }
 
-pub(in crate::native_dxil) fn verify_publication(ir: &Shader, plan: &Plan) -> Result<()> {
-    // A hidden counter can signal even when the data uses ordinary loads.
-    if !plan.access.iter().any(|r| r.atomic || r.counter) {
-        return Ok(());
+pub(in crate::native_dxil) fn source_ordering(ir: &Shader, plan: &Plan) -> Result<UavOrdering> {
+    let mut gaps = UavOrdering::default();
+    if !plan.access.iter().any(|r| r.globally_coherent && r.atomic) {
+        return Ok(gaps);
     }
     let coherent = |i: &Inst| plan.access[plan.handles[&i.args[0]]].globally_coherent;
-    // Another lane can write the data before this lane signals completion.
-    // Require an explicit device publication point on every path to such
-    // a signal, even on paths without a local write. A subsequent coherent
-    // write invalidates the proof. Union at joins, including loop backedges.
-    let stores = ir.blocks.iter().flat_map(|b| &b.code).any(|i| {
-        matches!(
-            i.op,
-            Op::Dx {
-                opcode: 67 | 69 | 140,
-                ..
-            }
-        ) && coherent(i)
-    });
+    // Union at joins, including loop backedges. Only reachable operations
+    // on this invocation's path contribute. Other lanes need their own sync.
     let mut incoming = vec![None; ir.blocks.len()];
-    incoming[0] = Some(Pending {
-        publish: stores,
-        observe: false,
-    });
+    incoming[0] = Some(Pending::default());
     let mut work = vec![0];
     while let Some(b) = work.pop() {
         let mut pending = incoming[b].unwrap();
@@ -54,21 +51,13 @@ pub(in crate::native_dxil) fn verify_publication(ir: &Shader, plan: &Plan) -> Re
                 80 | 244 | 245 if barrier::covers_device_uavs(ir, i, opcode)? => {
                     pending = Pending::default();
                 }
-                67 | 69 | 140 if coherent(i) => pending.publish = true,
-                70 | 78 | 79 => {
-                    if pending.publish {
-                        return Err(unsupported("coherent UAV publication needs a device-scope UAV fence before the interlocked update").at(i.loc));
-                    }
-                    if !coherent(i) {
-                        return Err(unsupported(
-                            "unproved mixed coherent UAV and noncoherent interlocked access",
-                        )
-                        .at(i.loc));
-                    }
-                    pending.observe = true;
+                67 | 69 | 140 if coherent(i) => pending.store = true,
+                78 | 79 => {
+                    gaps.may_signal_without_device_fence |= pending.store;
+                    pending.update = true;
                 }
-                66 | 68 | 139 if coherent(i) && pending.observe => {
-                    return Err(unsupported("coherent UAV observation needs a device-scope UAV fence after the interlocked update").at(i.loc));
+                66 | 68 | 139 if coherent(i) => {
+                    gaps.may_observe_without_device_fence |= pending.update;
                 }
                 _ => {}
             }
@@ -81,8 +70,5 @@ pub(in crate::native_dxil) fn verify_publication(ir: &Shader, plan: &Plan) -> Re
             }
         }
     }
-    for a in &plan.access {
-        a.check_uav_requirements()?;
-    }
-    Ok(())
+    Ok(gaps)
 }

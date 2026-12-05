@@ -74,34 +74,113 @@ and fallback policies are unchanged.
 
 ## Visibility and ordering
 
-Compute accepts device-coherent raw and structured words and ordinary
-2D and 2D-array UAV texels. The original handle property survives the
-root address, table or heap lookup. The emitted Metal uses
-`coherent(device)` through each buffer pointer and atomic cast, relaxed
-word operations, and `memory_coherence_device` on read/write textures.
-Submission checks each live view and rejects overlapping coherent and
-ordinary access paths. Coherent texture writes retain the same-thread
-texture fence. Cross-thread visibility requires separate synchronization.
-See [Metal sections 4.8, 6.10, 6.13 and 6.16](https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf).
+### What the source promises
 
-Execution synchronization is always local to a threadgroup. The memory
-scope comes from the [DXIL barrier flags](https://microsoft.github.io/DirectX-Specs/d3d/WorkGraphs.html).
-A device UAV fence orders device and texture memory. For a device fence
-with group synchronization in a shader using these views, explicit
-device fences bracket the group rendezvous. Group scope stays local even
-on globally coherent storage. No operation waits for all groups to arrive.
+The [D3D shader memory model, §§7.14.2–4](https://microsoft.github.io/DirectX-Specs/d3d/archive/D3D11_3_FunctionalSpec.htm#ShaderMemoryConsistencyModel)
+serializes atomics on one word in an unspecified order. UAV loads and stores
+also respect those atomic updates at 32-bit granularity. A multiword access
+can observe different updates in different words. Group-shared memory has a
+separate restriction on mixing unsynchronized stores with atomics.
 
-[Interlocked operations](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/interlockedadd)
-do not supply a publication fence. When coherent data and UAV interlocked
-operations coexist, admission tracks pending stores and subsequent reads
-across branches and loop backedges. If the shader stores coherent data,
-every path to a signaling update needs a device UAV fence. A later store
-requires another fence. A path from an update to a coherent read needs a
-device UAV fence too. A handle-only fence cannot establish this whole-UAV
-condition. The check is conservative and can decline independent accesses.
-It does not prove race freedom, forward progress or the application's
-dispatch protocol. Coherent counters, coherent texture interlocked access
-and mixed coherent data with noncoherent interlocked updates remain declined.
+For ordinary UAV loads, `globallycoherent` allows visibility across groups.
+[InterlockedAdd](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/interlockedadd)
+does not order accesses to other locations. In particular,
+[DXIL BarrierMode](https://github.com/microsoft/DirectXShaderCompiler/blob/main/include/dxc/DXIL/DxilConstants.h)
+9 combines group execution sync (1) and a group-shared fence (8). Neither
+UAV fence bit is set. See the [sync scopes](https://microsoft.github.io/DirectX-Specs/d3d/archive/D3D11_3_FunctionalSpec.htm#inst_SYNC)
+and the [SM 6.8 memory and semantic flags](https://microsoft.github.io/DirectX-Specs/d3d/WorkGraphs.html#barrier).
+
+For example, A writes a texel and gets ticket 0. B gets ticket 1, shares
+it with its group using mode 9, then reads A's texel. DXIL permits B to
+observe the older texel. The tickets and the shared broadcast still have
+defined requirements. A source-level publication protocol needs ordering
+on **both** sides of the signal. A full result from one device or converter
+cannot prove the source orders the payload.
+
+`native_dxil::Translation` and `native::NativeTranslation` expose
+`uav_ordering` for the checked DXIL entering emission. Its flags
+`may_signal_without_device_fence` and `may_observe_without_device_fence`
+report possible store-to-update and update-to-load paths respectively
+on a thread without an intervening device fence covering all UAVs.
+They include branches and loop backedges. A handle fence may cover the
+relevant location, branches may be correlated, and resources may be
+independent. Treat a flag as a reason to inspect the protocol. Clear flags
+cannot prove synchronization among different lanes or exclude races.
+
+### Metal lowering and ticket ordering
+
+The [Metal Shading Language specification](https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf)
+describes the following parts of the implementation.
+
+* **Coherence (§4.8).** Keep `coherent(device)` on raw and structured
+  buffer pointers through the atomic cast. Use `memory_coherence_device`
+  for coherent read/write 2D textures and arrays. Coherence bounds who can
+  observe synchronized memory. A texture's `.fence()` addresses same-thread
+  access (§6.13.17).
+* **Atomicity (§§6.13, 6.16).** Use relaxed operations on coherent buffer
+  words. On a texture binding with interlocked operations, use the R32
+  atomic path for its ordinary loads and stores as well. For example,
+  simultaneous zero resets remain individual atomic stores. This preserves
+  the serialization against increments even if a reset comes early. Live
+  admission checks signedness, usage and view identity, and rejects
+  overlapping atomic and ordinary texture paths. Coherent hidden counters
+  and mixed coherent data with noncoherent interlocked updates remain
+  outside admission.
+* **Ordering (§6.16.1–3).** For each coherent interlocked operation, issue a
+  device-scope sequentially consistent fence on device and texture memory
+  before and after the operation. On the Metal 4.0 target these fences
+  provide release and acquire ordering around the relaxed update. A failed
+  compare-exchange observes a value but publishes no modification. The
+  fences stay at the operation even in divergent control flow and loops.
+* **Transfer to peers (§6.10).** In such a kernel, widen the memory effects
+  of existing group rendezvous to include device and texture memory at
+  device scope, keeping any required group-shared fence. An explicit
+  source device barrier with group sync retains its surrounding device
+  fences. The widened group barrier itself transfers visibility among
+  peers (§6.10, Table 6.13). This lets an elected lane publish writes
+  ordered before it by a rendezvous or pass acquired data to peers after
+  the rendezvous. Only threads in the group wait. A fence without group
+  sync remains a per-thread operation.
+
+Here is the ordering argument for a contiguous chain of read-modify-write
+operations on one coherent word. Metal defines its atomics as a subset of
+C++17 and gives texture atomics the same semantics. Applying the
+[C++17 fence rule](https://timsong-cpp.github.io/cppwp/n4659/atomics.fences#2),
+each earlier release fence precedes an update. The last update
+[reads its predecessor](https://timsong-cpp.github.io/cppwp/n4659/atomics.order),
+which is either that update or in the hypothetical
+[release sequence](https://timsong-cpp.github.io/cppwp/n4659/intro.races)
+it would head. Intervening read-modify-writes extend that sequence. The final acquire
+fence follows this read. Thus the final invocation can observe writes
+ordered before each earlier release, including when the unsigned counter
+wraps. This argument uses modification order on **one location**. It does
+not infer a total order on relaxed accesses to unrelated locations.
+
+The argument is conditional. A read in the middle has no corresponding
+guarantee for later tickets. A reset can interrupt the sequence. A lane's
+release cannot publish another lane's unordered stores. Incorrect counts,
+aliased data, competing writers or reads racing a later overwrite may change
+the result. The compiler preserves the original coordinates, comparison,
+initial counter, updates and resets. It inserts no grid wait and assumes no
+particular group wins, no matching dispatch count and no forward progress
+between groups. Applications still need race-free access to ordinary
+payload data. In particular an input causing an unordered conflicting
+ordinary texture access has no portable readback guarantee here.
+
+### Proving a shared broadcast
+
+A later group barrier may depend on a group-shared copy of an arbitrary
+ticket. For a plain word, require exactly one direct full-word store and
+exclude writes through every pointer alias. The store must be guarded
+by equality of an in-range literal and a unique group lane ID.
+Both arms must go directly to the join, one through the store. A component
+ID works only when the other two group dimensions are one. Require a
+direct load in that join after a group rendezvous with group-shared memory
+ordering. Reject any reachable later write, including a return to the
+writer on a backedge. This proves the value is uniform **if** the group
+reaches the rendezvous together. Only that load gets the uniformity fact.
+The existing convergence check still has to prove every rendezvous,
+including the publishing one. The atomic result stays lane-dependent.
 
 ## Capture findings
 
@@ -123,12 +202,51 @@ use the same manifest and sum occurrences of `pf_atomic_load(p,`,
 counter translations' `msl` before and after the change. These are static
 call sites. Runtime frequency and elapsed time were not measured.
 
-The first set had four coherent kernels and the second had one. They
-communicate through an interlocked update and use only legacy barrier
-mode 9, which synchronizes group-shared memory and group execution. All
-five remain declined. Four fail the publication check and one encounters
-unsupported storage earlier. The inline ray extension counts above are
-from a separate Tier 1 manifest. Recheck them with
+### Coherent reductions
+
+The first set had four coherent kernels and the second had one. In all five,
+the path to the ticket writes one reduced texel per participating group.
+In four kernels the writer has a flattened lane index below four with the
+low two bits clear. In the fifth the guard directly tests lane zero. That
+same lane performs the interlocked increment, stores the old ticket in
+a dedicated shared word and joins its peers at mode 9. Each lane reads
+the word and compares it with a supplied count minus one. The selected
+group resets the counter and consumes the reduced texture. Both source
+ordering diagnostics apply. Neither the count nor the initial counter
+is a compiler invariant.
+
+With one ticket per tile, separate destinations, a matching target for
+the last ticket and no intervening reset, the stronger Metal order makes
+the earlier tiles available to every reader in that group. The controlled
+tests check that result. They also request a ticket beyond the last group
+(no consumption or reset), start near wraparound, and stop after the
+tile phase (counter untouched). A manifest supplies shaders, root
+signatures and pipeline options. It does not supply these dispatch inputs.
+
+On the M3 Ultra the original four ran with generated depth, linear color,
+encoded color and luminance inputs. A CPU reduction checks each output
+level, including the stored values fed back into the next reduction.
+The fifth also requires the legacy minimum-precision importer. With that
+importer, the array reduction ran with separate tickets for up to six
+slices. Its dyadic inputs keep the tested sums exact at either precision.
+Fresh cache-only processes repeated the readbacks. The reference producer
+met the same expectations on these inputs. This is controlled dispatch
+evidence. Other legal source interleavings, formats and application inputs
+can give different observations.
+
+The luminance test uses an ordinary RG32Float read/write exposure view.
+[Apple's Tier 2 list](https://developer.apple.com/documentation/metal/mtlreadwritetexturetier/tier2)
+does not guarantee that combination. Like the measured packed format, the
+extra native compute admission covers only a whole, single-mip 2D float
+table UAV with one slot, loads and stores, on the tested arm64 macOS
+Tier 2 execution device (Apple M3 Ultra, build 26C5047e). Other devices,
+subviews and coherent or atomic uses retain their checks. The general D3D
+format bits stay unchanged.
+
+### Other captures
+
+The inline ray extension counts above are from a separate Tier 1
+manifest. Recheck them with
 `PORT_RAY_QUERY_MANIFEST` pointing to its directory and the ignored
 `native_rayquery_manifest` integration test. In DXC disassembly inspect
 the structured UAV stride, the opcode stores and the uses of
@@ -139,7 +257,8 @@ the structured UAV stride, the opcode stores and the uses of
 Use a private shader and PSO cache. Run hardware tests serially with
 `MTL_DEBUG_LAYER=1`. The DXC commands in `../fixtures/counters.hlsl` rebuild
 the counter inputs. See `../fixtures/coherence.hlsl` for the publication,
-group exchange and negative examples.
+group exchange and conditional paths. The ticket and prefix fixtures give
+their DXC commands in the source files.
 
 ```sh
 cargo test -p dxil-metal --lib native_dxil::tests::uav -- --test-threads=1
@@ -168,7 +287,24 @@ dispatches. Both native modes run SM 6.5, 6.6 and 6.8. The converter
 comparison covers 6.5 and 6.6. The tested converter diagnosed its SM 6.8
 memory-type barrier lowering as unimplemented, so the 6.8 oracle is the
 CPU. A separate SM 6.8 exchange uses group scope alone. The live D3D test
-also reopens compiled bindings in a fresh cache-only process.
+also reopens compiled bindings in fresh loose and sealed cache-only processes.
+It rejects a wrong signed format and overlapping atomic and ordinary texture
+access before retrying the same list. The two-channel control also checks
+both rows of the underlying storage, absent-channel defaults and rejection
+of a multi-mip allocation.
+
+`coherent_ticket.hlsl` uses only mode 9. A nonzero lane stores a payload,
+increments a wrapping R32Uint texture ticket and broadcasts it. The winner
+takes a second rendezvous. Check the exact ticket permutation, the identity
+of the holder of the last ticket in that particular run, every payload and
+the reset. Identical scheduling across runs would also be legal.
+
+`coherent_prefix.hlsl` uses explicit device fences and signed array texels.
+It checks both successful and failed compare-exchange. The reader is chosen
+by ticket, including the first and a middle ticket. Earlier publications
+must be visible. For later tickets the reader may see either the initial
+value or the corresponding store. A later group need never run before the
+reader finishes.
 
 For read-only portable inputs set `PORT_NATIVE_DXIL_MANIFEST` to the
 directory containing `records.p2m`. The ignored test

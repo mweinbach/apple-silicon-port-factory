@@ -62,7 +62,16 @@ pub(super) fn check_with(
         ));
     }
     if plan.access.iter().any(|r| r.globally_coherent) {
-        super::memory::uav::verify_publication(ir, &plan)?;
+        for r in &plan.access {
+            r.check_uav_requirements()?;
+            // The strengthened interlocked path requires device coherence
+            // on the signaling view, independently of the payload view.
+            if (r.atomic || r.counter) && !r.globally_coherent {
+                return Err(unsupported(
+                    "unproved mixed coherent UAV and noncoherent interlocked access",
+                ));
+            }
+        }
     }
     super::ray_query::verify_queries(ir, &reachable)?;
     super::guards::verify(ir)?;
