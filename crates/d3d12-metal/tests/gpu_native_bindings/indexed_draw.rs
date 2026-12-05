@@ -16,6 +16,8 @@ use objc2_metal::MTLCullMode;
 
 #[path = "indexed_draw/reuse.rs"]
 mod reuse;
+#[path = "indexed_draw/vertex.rs"]
+mod vertex;
 
 const MS: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.ms.dxil");
@@ -23,6 +25,8 @@ const VS: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.vs.dxil");
 const PS: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.ps.dxil");
+const TAIL: &[u8] =
+    include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.tail.dxil");
 const RAW: usize = 3;
 const TILE: usize = 73;
 const WORDS: [u32; 4] = [0; 4];
@@ -49,6 +53,10 @@ fn mip(n: u32) -> [u8; 40] {
 
 impl Draw {
     fn new(q: &Queue) -> Self {
+        Self::with(q, VS, PS)
+    }
+
+    fn with(q: &Queue, vs: &[u8], ps: &[u8]) -> Self {
         let rs = signature(
             vec![
                 Param::Constants {
@@ -75,7 +83,7 @@ impl Draw {
                 &MeshDesc {
                     amplification: None,
                     mesh: MS,
-                    pixel: Some(PS),
+                    pixel: Some(ps),
                     blend,
                     sample_mask: u32::MAX,
                     raster,
@@ -92,8 +100,8 @@ impl Draw {
             GraphicsPipeline::new(
                 rs.clone(),
                 &GraphicsDesc {
-                    vs: VS,
-                    ps: Some(PS),
+                    vs,
+                    ps: Some(ps),
                     blend,
                     sample_mask: u32::MAX,
                     raster,
@@ -118,9 +126,11 @@ impl Draw {
             let Some(NativeBindings::Dxil(rows)) = &shader.native_bindings else {
                 panic!()
             };
-            assert!(rows
-                .iter()
-                .any(|a| a.indexed_draw == Some(shader.stage) && a.guarded_raw));
+            assert_eq!(
+                rows.iter()
+                    .any(|a| a.indexed_draw == Some(shader.stage) && a.guarded_raw),
+                shader.stage == ShaderStage::Mesh || ps == PS
+            );
             assert_eq!(
                 rows.iter()
                     .any(|a| a.indexed_draw == Some(shader.stage) && a.guarded_texture),
@@ -256,10 +266,36 @@ impl Draw {
     fn submit(
         &self,
         q: &Queue,
-        mut l: CommandList,
+        l: CommandList,
         jobs: [u32; 2],
         indirect: Option<(bool, u32)>,
         expected: Option<&str>,
+    ) {
+        self.submit_with(q, l, jobs, expected, || {
+            if let Some((mesh, count)) = indirect {
+                let work = if mesh { [1, 1, 1, 0] } else { [3, 1, 0, 0] };
+                write(
+                    &self.indirect,
+                    &[
+                        [0, 0, 0, 1].as_slice(),
+                        &work,
+                        &[1, 0, 0, 2],
+                        &work,
+                        &[count],
+                    ]
+                    .concat(),
+                );
+            }
+        });
+    }
+
+    fn submit_with(
+        &self,
+        q: &Queue,
+        mut l: CommandList,
+        jobs: [u32; 2],
+        expected: Option<&str>,
+        publish: impl FnOnce(),
     ) {
         write(&self.jobs, &[65; 2]);
         write(&self.indirect, &[0; 32]);
@@ -275,20 +311,7 @@ impl Draw {
         });
         q.signal(&end, 1);
         write(&self.jobs, &jobs);
-        if let Some((mesh, count)) = indirect {
-            let work = if mesh { [1, 1, 1, 0] } else { [3, 1, 0, 0] };
-            write(
-                &self.indirect,
-                &[
-                    [0, 0, 0, 1].as_slice(),
-                    &work,
-                    &[1, 0, 0, 2],
-                    &work,
-                    &[count],
-                ]
-                .concat(),
-            );
-        }
+        publish();
         start.signal_cpu(1);
         result.unwrap();
         assert!(end.wait_cpu(1, 30000));
@@ -401,6 +424,47 @@ pub(super) fn run(q: &Queue) {
     retired.retire_native_access();
     f.submit(q, l, jobs, None, Some("released"));
     reuse::run(q, &f);
+    terminal(q);
+    vertex::run(q);
+}
+
+fn terminal(q: &Queue) {
+    let f = Draw::with(q, VS, TAIL);
+    f.sampler();
+    let tex = texture(2, 1, 2, resource_flags::ALLOW_RENDER_TARGET);
+    let mut l = CommandList::new(ListType::Direct).unwrap();
+    l.begin(&f.alloc).unwrap();
+    let mip_zero = TargetView::rtv(&tex, None).unwrap();
+    unsafe { l.clear_rtv(&mip_zero, [-42.; 4], &[]).unwrap() };
+    l.copy_texture_region(
+        CopyLoc::Subresource(&tex, 1),
+        [0; 3],
+        CopyLoc::Subresource(&f.b, 1),
+        None,
+    )
+    .unwrap();
+    l.close().unwrap();
+    q.try_submit(&[&l.cb]).unwrap();
+    q.wait_idle();
+    f.write(TILE + 32, Some(&tex), desc(&[2, 4, 0x1688, 0, 0, 2]));
+    // Only the even lanes need a sample. Their x gradient still spans
+    // the odd lanes, which select the unwritten slot t33.
+    let clear = [-1.; 4];
+    let left = [33., 0., 0., 1.];
+    let right = [44., 0., 0., 1.];
+    for mesh in [false, true] {
+        f.submit(q, f.direct(mesh, 1, WORDS), [7, 8], None, None);
+        f.expect([left, clear, clear, clear]);
+        f.submit(q, f.direct(mesh, 4, [0, 0, 1, 0]), [7, 8], None, None);
+        f.expect([left, clear, right, clear]);
+        f.submit(
+            q,
+            f.direct(mesh, 4, WORDS),
+            [7, 8],
+            None,
+            Some("texture SRV t33"),
+        );
+    }
 }
 
 #[test]
@@ -419,6 +483,6 @@ fn physical() {
     );
     if env::var("PORT_SHADER_BACKEND").as_deref() == Ok("cache-only") {
         assert_eq!(stats.compiles, 0);
-        assert!(stats.disk_hits >= 3);
+        assert!(stats.disk_hits >= 5);
     }
 }

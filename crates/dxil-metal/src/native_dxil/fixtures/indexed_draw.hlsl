@@ -1,4 +1,6 @@
 // for s in ms vs ps; do dxc -T ${s}_6_6 -E $s -validator-version 1.7 -Qstrip_debug -Qstrip_reflect -Fo indexed_draw.$s.dxil indexed_draw.hlsl; done
+// dxc -T ps_6_6 -E tail -validator-version 1.7 -Qstrip_debug -Qstrip_reflect -Fo indexed_draw.tail.dxil indexed_draw.hlsl
+// for s in checked unstable; do dxc -T vs_6_6 -E $s -validator-version 1.7 -Qstrip_debug -Qstrip_reflect -Fo indexed_draw.$s.dxil indexed_draw.hlsl; done
 cbuffer Draw : register(b0) { uint job, bias, mode, side; }
 ByteAddressBuffer jobs : register(t0);
 ByteAddressBuffer streams[] : register(t0, space2);
@@ -57,4 +59,36 @@ float4 ps(Vertex v) : SV_Target {
     uint w, h;
     tiles[NonUniformResourceIndex(index)].GetDimensions(w, h);
     return float4(r, dx, sample, w + side);
+}
+
+float4 tail(Vertex v) : SV_Target {
+    uint odd = uint(v.position.x) & 1;
+    if ((mode & 1) && odd)
+        discard;
+    // Scale just x. The covered pixel needs its horizontal neighbor's
+    // actual coordinate to select mip one, even if that neighbor has
+    // no output and no texture of its own.
+    uint index = 25 + v.stream + odd;
+    return tiles[NonUniformResourceIndex(index)].Sample(pointSampler, v.uv * float2(2, 1));
+}
+
+Vertex checked(uint i : SV_VertexID, uint instance : SV_InstanceID) {
+    // Distinct vertices of a triangle can use distinct registers. Keep
+    // the original vertex and instance offsets visible in the result.
+    uint slot = jobs.Load(4 * (job + ((mode & 1) && i == 2)));
+    uint stream = streams[NonUniformResourceIndex(slot)].Load(0);
+    Vertex v = vertex(i, stream);
+    if (instance != 0 || (mode & 2))
+        v.position.x = 3;
+    return v;
+}
+
+Vertex unstable(uint i : SV_VertexID) {
+    // A floating calculation chooses whether to perform a checked read.
+    // A second vertex invocation cannot prove the same access trace.
+    float x = asfloat(jobs.Load(4 * job));
+    uint stream = 7;
+    if (sin(x) > 0)
+        stream = streams[jobs.Load(4 * job + 4)].Load(0);
+    return vertex(i, stream);
 }

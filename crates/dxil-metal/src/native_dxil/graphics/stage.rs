@@ -77,6 +77,54 @@ impl Field {
 }
 
 impl Interface {
+    /// Metal requires a void entry for vertex buffer writes. Both entries
+    /// execute the same verified lookup sequence with identical arguments.
+    /// Only the first publishes faults. The encoder orders its writes before
+    /// the second reads the status and emits the real raster outputs.
+    fn checked_vertex(
+        &self,
+        s: &mut String,
+        ir: &Shader,
+        plan: &Plan,
+        entry: &str,
+        args: &str,
+    ) -> Result<Vec<FragmentGradient>> {
+        use super::super::indexed::draw;
+        let pos = self
+            .outputs
+            .iter()
+            .find(|f| f.semantic == Semantic::Position)
+            .ok_or_else(|| unsupported("checked vertex requires a position"))?
+            .member();
+        let check = draw::vertex_check_name(entry);
+        let mut prologue = String::new();
+        draw::prologue(&mut prologue, plan)?;
+        let mut body = String::from("  PFOutput pf_out;\n");
+        let (_, sites) = emit::body_with_gradients(&mut body, ir, plan, "return pf_out;")?;
+        writeln!(s, r#"inline PFOutput pf_rejected_vertex() {{
+  PFOutput out = {{}};
+  out.{pos} = float4(2.0f, 2.0f, 0.0f, 1.0f);
+  return out;
+}}
+[[host_name("{check}")]]
+vertex void pf_vertex_check({args}) {{
+{prologue}
+  const auto pf_vertex_fault = [](constant PFIndexedDispatch* d, uint r) {{ pf_indexed_fault(d, r); }};
+  (void)[&]() -> PFOutput {{
+{body}
+  }}();
+}}
+[[host_name("{entry}")]]
+vertex PFOutput pf_vertex_main({args}) {{
+{prologue}
+  if (pf_indexed != nullptr && atomic_load_explicit(pf_indexed->report, memory_order_relaxed) != 0u)
+    return pf_rejected_vertex();
+  const auto pf_vertex_fault = [](constant PFIndexedDispatch*, uint) {{}};
+{body}
+}}"#).unwrap();
+        Ok(sites)
+    }
+
     pub(in crate::native_dxil) fn rejected_pixel(&self) -> &'static str {
         // The diagnostic precedes discard, which suppresses subsequent
         // stores. A discarded output still needs the entry's return type.
@@ -165,6 +213,9 @@ impl Interface {
             s.push_str("};\n");
             "PFOutput"
         };
+        if self.vertex && plan.indexed_draw().is_some() {
+            return self.checked_vertex(s, ir, plan, entry, &args.join(", "));
+        }
         if self.early_depth {
             s.push_str("[[early_fragment_tests]]\n");
         }

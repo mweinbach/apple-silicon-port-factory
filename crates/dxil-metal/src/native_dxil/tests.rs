@@ -11,6 +11,7 @@ mod corpus;
 mod gather;
 mod defined;
 mod inactive_srv;
+mod indexed_draw;
 mod indexed_raw;
 mod indexed_texture;
 mod mip_projection;

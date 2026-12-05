@@ -271,6 +271,7 @@ pub(super) fn put(w: &mut Writer, bindings: &NativeBindings) {
                         None => 0,
                         Some(crate::ShaderStage::Mesh) => 1,
                         Some(crate::ShaderStage::Fragment) => 2,
+                        Some(crate::ShaderStage::Vertex) => 3,
                         Some(_) => 7, // invalid, never silently weaken it
                     };
                     w.u8(e.counter as u8
@@ -476,6 +477,7 @@ fn dxil(r: &mut Reader<'_>, version: u8) -> Result<il::ResourceAccess, Error> {
     let indexed_draw = match (version, guarded_raw || guarded_texture, uav >> 5) {
         (DXIL_INDEXED_DRAW, true, 1) => Some(crate::ShaderStage::Mesh),
         (DXIL_INDEXED_DRAW, true, 2) => Some(crate::ShaderStage::Fragment),
+        (DXIL_INDEXED_DRAW, true, 3) => Some(crate::ShaderStage::Vertex),
         (DXIL_INDEXED_DRAW, true, _) => return Err(bad("missing indexed draw stage")),
         (_, _, 0) => None,
         _ => return Err(bad("unexpected indexed draw stage")),
@@ -1103,6 +1105,23 @@ mod tests {
         let ms = il::ResourceAccess { indexed_draw: Some(S::Mesh), ..raw.clone() };
         let bindings = decode(&encode(vec![ms])).unwrap();
         assert!(round_trip(&fragment(bindings)).is_err());
+        let vs = il::ResourceAccess { indexed_draw: Some(S::Vertex), ..raw.clone() };
+        let bindings = decode(&encode(vec![vs])).unwrap();
+        let mut vertex = fragment(bindings);
+        assert!(round_trip(&vertex).is_err());
+        vertex.stage = S::Vertex;
+        vertex.reflection.stage = S::Vertex;
+        vertex.reflection.info = StageInfo::Vertex {
+            instance_id_index: -1,
+            vertex_id_index: -1,
+            vertex_output_size_in_bytes: 16,
+            needs_draw_params: false,
+            inputs: vec![],
+        };
+        assert_eq!(round_trip(&vertex).unwrap(), vertex);
+        let wrong = il::ResourceAccess { indexed_draw: Some(S::Vertex), ..texture.clone() };
+        vertex.native_bindings = Some(decode(&encode(vec![wrong])).unwrap());
+        assert!(round_trip(&vertex).is_err());
         for bad in [
             il::ResourceAccess { indexed_draw: None, ..texture.clone() },
             il::ResourceAccess { indexed_draw: Some(S::Compute), ..texture.clone() },

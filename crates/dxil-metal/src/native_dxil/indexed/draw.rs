@@ -8,6 +8,13 @@ use crate::{
 };
 use std::fmt::Write;
 
+mod vertex;
+
+/// Both vertex entries live in the same offline library.
+pub fn vertex_check_name(entry: &str) -> String {
+    format!("{entry}_pf_check")
+}
+
 /// Aligned table pointers never have these low bits. A tagged table points
 /// to the same fixed array in every participating stage of a draw.
 pub const TAG: u64 = 5;
@@ -23,6 +30,12 @@ pub fn slot(stage: ShaderStage, texture: bool) -> usize {
 fn independent(stage: ShaderStage, a: &ResourceAccess) -> bool {
     super::ordinary(a)
         && !a.atomic
+        && (stage != ShaderStage::Vertex
+            || matches!(
+                (a.class, a.kind),
+                (Class::Srv, Kind::Raw | Kind::Structured { .. })
+                    | (Class::Cbv, Kind::ConstantBuffer { .. })
+            ))
         && (a.class != Class::Uav
             || stage == ShaderStage::Fragment
                 && a.write
@@ -34,7 +47,8 @@ fn independent(stage: ShaderStage, a: &ResourceAccess) -> bool {
 pub(super) fn check(stage: ShaderStage, info: &StageInfo, rows: &[ResourceAccess]) -> Result<()> {
     if !matches!(
         (stage, info),
-        (ShaderStage::Mesh, StageInfo::Mesh { .. })
+        (ShaderStage::Vertex, StageInfo::Vertex { .. })
+            | (ShaderStage::Mesh, StageInfo::Mesh { .. })
             | (
                 ShaderStage::Fragment,
                 StageInfo::LinkedFragment { .. }
@@ -50,7 +64,7 @@ pub(super) fn check(stage: ShaderStage, info: &StageInfo, rows: &[ResourceAccess
 
 pub(in crate::native_dxil) fn derive(stage: ShaderStage, ir: &Shader, plan: &mut Plan) {
     let pixel = stage == ShaderStage::Fragment;
-    if !(pixel || stage == ShaderStage::Mesh)
+    if !(pixel || matches!(stage, ShaderStage::Mesh | ShaderStage::Vertex))
         || !plan.access.iter().any(super::candidate)
         || ir.mesh.as_ref().is_some_and(|m| !m.fits_indexed_export())
         || !plan.access.iter().all(|a| independent(stage, a))
@@ -74,6 +88,14 @@ pub(in crate::native_dxil) fn derive(stage: ShaderStage, ir: &Shader, plan: &mut
         return;
     }
     super::mark(ir, plan, pixel);
+    if stage == ShaderStage::Vertex && !vertex::repeatable(ir, plan) {
+        // Fall back to ordinary full admission. A rasterizing vertex
+        // function cannot itself publish a missed selection.
+        for a in &mut plan.access {
+            a.guarded_raw = false;
+        }
+        return;
+    }
     for a in &mut plan.access {
         if a.guarded_index() {
             a.indexed_draw = Some(stage);
@@ -145,6 +167,18 @@ pub(in crate::native_dxil) fn select(
         s.push_str("  uint pf_failed = 0u;\n  if (pf_live) {\n");
     }
     super::lookup(s, a)?;
+    if ir.graphics.as_ref().is_some_and(|g| g.vertex) {
+        writeln!(
+            s,
+            "  if (denied) {{
+    pf_vertex_fault({arg}, v{v});
+    return pf_rejected_vertex();
+  }}
+}}"
+        )
+        .unwrap();
+        return Ok(());
+    }
     if quad {
         // A helper cannot publish a diagnostic itself. Keep bypassed and
         // already discarded lanes at this vote, before any dependent gradient.
