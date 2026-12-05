@@ -20,6 +20,7 @@ use std::{
 };
 
 mod tiles;
+mod witness;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::metal::native) struct Image {
@@ -100,8 +101,6 @@ pub(super) struct Operation {
     pending: Vec<Conflict>,
 }
 impl Operation {
-    fn prepare_witness(&self, _args: &Arc<Arguments>, _keep: &mut Pins) {}
-
     // Spans has already inserted this allocation, including its whole
     // simultaneous range. No two different owners can enter here together
     // for any of these bytes. Preserve the ordinary error for every decline.
@@ -137,7 +136,7 @@ impl Operation {
             || self.images.iter().enumerate().any(|(n, b)| {
                 self.images[..n]
                     .iter()
-                    .any(|a| a.range.owner == b.range.owner)
+                    .any(|a| a.range.owner == b.range.owner || a.row == b.row)
             })
         {
             return Err("requires distinct tracked whole image bindings".into());

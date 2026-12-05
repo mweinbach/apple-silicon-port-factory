@@ -113,48 +113,78 @@ impl CommandList {
         let Some(proof) = pso.axis.as_ref().and_then(|p| p.stores.as_ref()) else {
             return Ok(None);
         };
-        if !self.native_checks.as_ref().is_some_and(|p| p.has_direct) || pso.linear_trial().is_some() {
+        if pso.linear_trial().is_some() {
             return Ok(None);
         }
-        let Some(args) = crate::metal::native::handoff::Arguments::new(proof, pso.threadgroup, groups)? else {
+        // The first direct dispatch cannot consume an earlier handoff in
+        // this list, but its actual writes may matter to a later Execute.
+        let prior = self.native_checks.as_ref().is_some_and(|p| p.has_direct);
+        let checker = if proof.witness().is_empty() {
+            None
+        } else {
+            crate::metal::clear::store_kernel().unwrap_or_else(|e| {
+                log::warn!(target: "d3d", "conditional image checker unavailable: {e}");
+                None
+            })
+        };
+        let Some(args) = crate::metal::native::handoff::Arguments::new(
+            proof, pso.threadgroup, groups, prior, checker.is_some(),
+        )? else {
             return Ok(None);
         };
-        let Some([origin, discard]) = crate::metal::clear::handoff_kernels()? else {
-            return Ok(None);
+        let kernels = if prior {
+            let Some(pair) = crate::metal::clear::handoff_kernels()? else {
+                return Ok(None);
+            };
+            Some(pair)
+        } else {
+            None
         };
-        let indirect = args.origin();
+        let check = match (args.origin(), args.witness_address()) {
+            (Some(address), None) => Some((address, &*kernels.ok_or("missing image origin checker")?[0])),
+            (None, Some(address)) => Some((address, checker.ok_or("missing image store checker")?)),
+            (None, None) => None,
+            _ => return Err("conflicting image checks".into()),
+        };
         self.native_checks.as_mut().unwrap().arm_handoff(args.clone())?;
+        if !prior && check.is_none() {
+            return Ok(None);
+        }
         self.flush_clears(&stats::c::cf_barrier_res, |_| true)?;
         self.order_placements();
         self.end_encoder();
-        if indirect.is_some() || args.discards().next().is_some() {
+        if let Some((address, kernel)) = check {
             let table = self.ensure_util_table()?;
             let e = self.compute().ok_or("image handoff compute encoder")?;
-            if let Some(address) = indirect {
-                unsafe { table.setAddress_atIndex(address, 0) };
-                e.setArgumentTable(Some(&table));
-                e.setComputePipelineState(origin);
-                let one = MTLSize { width: 1, height: 1, depth: 1 };
-                e.dispatchThreadgroups_threadsPerThreadgroup(one, one);
-            } else {
-                e.setComputePipelineState(discard);
-                for address in args.discards() {
-                    unsafe { table.setAddress_atIndex(address, 0) };
-                    e.setArgumentTable(Some(&table));
-                    unsafe {
-                        e.dispatchThreadgroupsWithIndirectBuffer_threadsPerThreadgroup(
-                            address, MTLSize { width: 8, height: 8, depth: 1 },
-                        );
-                    }
-                }
-            }
+            unsafe { table.setAddress_atIndex(address, 0) };
+            e.setArgumentTable(Some(&table));
+            e.setComputePipelineState(kernel);
+            let one = MTLSize { width: 1, height: 1, depth: 1 };
+            e.dispatchThreadgroups_threadsPerThreadgroup(one, one);
             self.note_stage_ran(MTLStages::Dispatch);
-            // Publish both typed stores and late indirect counts. The
-            // producer barrier requires a subsequent consumer encoder.
+            // Discard consumes the proof's indirect counts too. It must
+            // start in a later encoder, before touching either alias.
             self.order_placements();
             self.end_encoder();
         }
-        Ok(indirect)
+        if let Some([_, discard]) = kernels.filter(|_| args.discards().next().is_some()) {
+            let table = self.ensure_util_table()?;
+            let e = self.compute().ok_or("image handoff discard encoder")?;
+            e.setComputePipelineState(discard);
+            for address in args.discards() {
+                unsafe { table.setAddress_atIndex(address, 0) };
+                e.setArgumentTable(Some(&table));
+                unsafe {
+                    e.dispatchThreadgroupsWithIndirectBuffer_threadsPerThreadgroup(
+                        address, MTLSize { width: 8, height: 8, depth: 1 },
+                    );
+                }
+            }
+            self.note_stage_ran(MTLStages::Dispatch);
+            self.order_placements();
+            self.end_encoder();
+        }
+        Ok(check.filter(|_| prior).map(|(address, _)| address))
     }
 
     /// `Dispatch(x, y, z)`.

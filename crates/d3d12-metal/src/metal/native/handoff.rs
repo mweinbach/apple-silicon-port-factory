@@ -14,6 +14,8 @@ use dxil_metal::{
 use objc2_metal::MTLBuffer;
 use std::sync::Arc;
 
+mod witness;
+
 pub(super) fn checked(
     dxil: &[u8],
     rs: &RootSignature,
@@ -101,6 +103,9 @@ const _: () = assert!(
 );
 
 enum Work {
+    // First direct in a list. There is no earlier direct to transfer
+    // from. Record writes without an indirect guest dispatch or discard.
+    Observe,
     Volume(Option<Shared>),
     Color(Shared),
 }
@@ -109,30 +114,27 @@ pub(in crate::metal) struct Arguments {
     pub(super) extent: [u32; 3],
     groups: [u32; 3],
     work: Work,
+    witness: Option<witness::Witness>,
 }
 
 impl Arguments {
-    // A conditional branch alone provides no evidence of a write.
-    pub(super) fn store_witness(
-        self: &Arc<Self>,
-        _n: usize,
-    ) -> Option<Arc<dyn Fn() -> bool + Send + Sync>> {
-        None
-    }
-
-    pub(super) fn require_store(self: &Arc<Self>, _n: usize) -> Result<(), String> {
-        Err("no GPU witness for conditional image reuse after a prior accepted use".into())
-    }
-
     pub(in crate::metal) fn new(
         proof: &Arc<ImageStores>,
         threads: [u32; 3],
         groups: [u32; 3],
+        prior: bool,
+        observe: bool,
     ) -> Result<Option<Arc<Self>>, String> {
         let Some(extent) = proof.extent(threads, groups) else {
             return Ok(None);
         };
-        let work = if proof.stores()[0].volume_source.is_some() {
+        let volume = proof.stores()[0].volume_source.is_some();
+        let work = if !prior {
+            if volume {
+                return Ok(None);
+            }
+            Work::Observe
+        } else if volume {
             let dynamic = proof.offsets().iter().any(Option::is_some);
             Work::Volume(
                 dynamic
@@ -142,11 +144,21 @@ impl Arguments {
         } else {
             Work::Color(Shared::new(size_of::<Discard>() * proof.stores().len())?)
         };
+        let witness = if observe && !proof.witness().is_empty() {
+            witness::Witness::new(proof.witness())
+                .map_err(|e| {
+                    log::warn!(target: "d3d", "conditional image evidence unavailable: {e}");
+                })
+                .ok()
+        } else {
+            None
+        };
         Ok(Some(Arc::new(Self {
             proof: proof.clone(),
             extent,
             groups,
             work,
+            witness,
         })))
     }
     pub(in crate::metal) fn origin(&self) -> Option<u64> {
@@ -164,8 +176,11 @@ impl Arguments {
     // An admission claimant exclusively owns these arguments until rejection
     // or GPU completion. Never retain addresses or success from an old attempt.
     pub(super) fn ordinary(&self) {
+        if let Some(w) = &self.witness {
+            w.ordinary(self.groups);
+        }
         match &self.work {
-            Work::Volume(None) => (),
+            Work::Observe | Work::Volume(None) => (),
             Work::Volume(Some(b)) => unsafe {
                 b.0.contents().cast::<Origin>().as_ptr().write(Origin {
                     counts: self.groups,
@@ -210,12 +225,16 @@ impl Arguments {
         if target == 0 || n >= self.proof.stores().len() || width == 0 || height == 0 {
             return Err("invalid image initialization target".into());
         }
+        let mut discard = Discard::new(target, width, height);
+        if self.witness.as_ref().is_some_and(witness::Witness::required) {
+            discard.counts = [0; 3];
+        }
         unsafe {
             b.0.contents()
                 .cast::<Discard>()
                 .as_ptr()
                 .add(n)
-                .write(Discard::new(target, width, height));
+                .write(discard);
         }
         Ok(())
     }
