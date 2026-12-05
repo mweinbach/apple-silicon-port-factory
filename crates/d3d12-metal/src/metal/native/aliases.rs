@@ -20,9 +20,8 @@ pub(super) enum Mode {
     // The additional compute formats are qualified for a single writable
     // argument per subresource. Two different slots can hold the same ID.
     ReadWriteTexture(Binding),
-    // Keep the argument, component and coherence distinct until every use
-    // of this final array ID has passed the shared table check.
-    ArrayReadWrite(u64, Option<(Binding, u32, bool)>),
+    // Every use of this final ID must pass the shared table check first.
+    ArrayReadWrite(u64),
     UnormStore(Binding),
     AtomicRead,
     AtomicUav,

@@ -25,7 +25,7 @@ fn stock_capture() {
     ));
     fs::create_dir_all(&dir).unwrap();
     let dir = dir.canonicalize().unwrap();
-    for phase in [
+    let mut phases = vec![
         "discard",
         "hole",
         "failed",
@@ -33,10 +33,14 @@ fn stock_capture() {
         "changed",
         "matching",
         "null",
-        "native",
-        "cache-only",
-        "miss",
-    ] {
+    ];
+    if super::super::packed::verified() {
+        phases.extend(rg8::CAPTURES);
+    } else {
+        eprintln!("Skipping RG8 reference dispatches on an unqualified device");
+    }
+    phases.extend(["native", "cache-only", "miss"]);
+    for phase in phases {
         let mut cmd = Command::new(env::current_exe().unwrap());
         cmd.args([
             "--ignored",
@@ -84,6 +88,12 @@ fn stock_capture() {
 
 fn capture(phase: &str) {
     let q = Queue::new(ListType::Direct, "array UAV capture").unwrap();
+    let file = env::current_dir().unwrap().join(phase);
+    if rg8::CAPTURES.contains(&phase) {
+        rg8::capture(&q, phase);
+        assert_eq!(wait_for_capture(Duration::from_secs(30)).unwrap(), file);
+        return;
+    }
     let (case, error) = match phase {
         "discard" => (
             Case::Discard,
@@ -97,7 +107,6 @@ fn capture(phase: &str) {
         _ => panic!("unknown phase"),
     };
     exercise(&q, 1, true, phase != "matching", case);
-    let file = env::current_dir().unwrap().join(phase);
     let capture = wait_for_capture(Duration::from_secs(30));
     if error.is_empty() {
         assert_eq!(capture.unwrap(), file);
@@ -126,12 +135,15 @@ fn project(s: &mut Snapshot) {
                 *origin = Some(if i == 0 {
                     ViewDesc::Default
                 } else {
-                    ViewDesc::Explicit([10, 4, view.mips.0, 0, 0, 0, 0, 0, 0, 0])
+                    let Some(ViewDesc::Explicit(w)) = origin else {
+                        panic!()
+                    };
+                    ViewDesc::Explicit([w[0], 4, view.mips.0, 0, 0, 0, 0, 0, 0, 0])
                 });
             }
             Descriptor::NullTextureUav(w) => {
-                assert_eq!(*w, [28, 5, 3, 0, 1, 0, 0, 0, 0, 0]);
-                *w = [28, 4, 0, 0, 0, 0, 0, 0, 0, 0];
+                assert_eq!(w[1..], [5, 3, 0, 1, 0, 0, 0, 0, 0]);
+                *w = [w[0], 4, 0, 0, 0, 0, 0, 0, 0, 0];
             }
             _ => panic!("missing original array member"),
         }
@@ -141,6 +153,10 @@ fn project(s: &mut Snapshot) {
 fn playback(phase: &str) {
     let mut s = Snapshot::load("null").unwrap();
     assert_eq!(s.dxil, SHADER);
+    assert_eq!(
+        *slot(&mut s, 4),
+        Descriptor::NullTextureUav([28, 5, 3, 0, 1, 0, 0, 0, 0, 0])
+    );
     assert_eq!(s.null_texture_uavs(), 1);
     assert!(!s.requires_array_uav_projection().unwrap());
     assert!(s.requires_guarded_replay());
@@ -148,6 +164,11 @@ fn playback(phase: &str) {
     if phase == "miss" {
         let e = result.unwrap_err();
         assert!(e.contains("cache"), "{e}");
+        if super::super::packed::verified() {
+            let s = Snapshot::load("rg8-single").unwrap();
+            let e = s.compile_native_identified().unwrap_err();
+            assert!(e.contains("cache"), "{e}");
+        }
         converters::assert_no_converters();
         return;
     }
@@ -221,7 +242,102 @@ fn playback(phase: &str) {
     }
     drop(timing);
     reject_mutations(&s);
+    if super::super::packed::verified() {
+        for name in rg8::CAPTURES {
+            replay_rg8(name, phase);
+        }
+    }
     converters::assert_no_converters();
+}
+
+fn replay_rg8(name: &str, phase: &str) {
+    let mut s = Snapshot::load(name).unwrap();
+    assert_eq!(s.null_texture_uavs(), usize::from(name != "rg8-whole"));
+    assert!(!s.requires_array_uav_projection().unwrap());
+    let (shader, _, backend) = s.compile_native_identified().unwrap();
+    if phase == "cache-only" {
+        assert_eq!(backend, dxil_metal::BackendKind::CacheOnly);
+    }
+    // The MSC capture process already compared every pixel and report
+    // against the independent oracle. Keep even the unused array member.
+    assert_eq!(s.bindings.len(), 6);
+    let after: Vec<_> = s.resources.iter().map(|r| r.after.clone()).collect();
+    assert_eq!(execute_native(&s, &shader).unwrap(), after);
+    match name {
+        "rg8-single" => {
+            project(&mut s);
+            let s = Snapshot::decode(&s.encode().unwrap()).unwrap();
+            assert!(s.requires_array_uav_projection().unwrap());
+            assert!(execute(&s, &s.kernel, Layout::Compatible)
+                .unwrap_err()
+                .contains("guarded native"));
+            assert_eq!(execute_native(&s, &shader).unwrap(), after);
+        }
+        "rg8-range" => {
+            let mut bad = s.clone();
+            let Descriptor::Texture { view, origin, .. } = slot(&mut bad, 3) else {
+                panic!()
+            };
+            let Some(ViewDesc::Explicit(w)) = origin else {
+                panic!()
+            };
+            assert_eq!(view.slices, (1, 2));
+            view.slices.0 = 2;
+            w[3] = 2;
+            assert!(bad
+                .validate()
+                .unwrap_err()
+                .contains("overlapping array UAV views"));
+
+            let mut bad = s.clone();
+            let Descriptor::Texture { resource, .. } = *slot(&mut bad, 0) else {
+                panic!()
+            };
+            bad.resources[resource as usize].desc.Format = 48;
+            assert!(bad
+                .validate()
+                .unwrap_err()
+                .contains("matching typed storage"));
+
+            let mut bad = s.clone();
+            let Descriptor::Texture {
+                origin: Some(ViewDesc::Explicit(w)),
+                ..
+            } = slot(&mut bad, 0)
+            else {
+                panic!()
+            };
+            w[0] = 0;
+            assert!(bad
+                .validate()
+                .unwrap_err()
+                .contains("matching typed storage"));
+        }
+        "rg8-null" => {
+            // Two ordinary slots, one of which loads. Even with no mixed
+            // coherence they must not share this additional format.
+            let mut bad = s.clone();
+            *slot(&mut bad, 0) = slot(&mut bad, 2).clone();
+            assert!(bad
+                .validate()
+                .unwrap_err()
+                .contains("overlapping array UAV accesses"));
+            for w in [
+                [50, 5, 0, 0, 1, 0, 0, 0, 0, 0],
+                [49, 4, 0, 0, 0, 0, 0, 0, 0, 0],
+            ] {
+                let mut bad = s.clone();
+                *slot(&mut bad, 3) = Descriptor::NullTextureUav(w);
+                assert!(bad.validate().unwrap_err().contains("array UAV null"));
+            }
+        }
+        "rg8-whole" => {
+            assert!(!s.requires_guarded_replay());
+            assert_eq!(execute(&s, &s.kernel, Layout::Compatible).unwrap(), after);
+        }
+        _ => unreachable!(),
+    }
+    eprintln!("{name} {phase} matched all captured bytes");
 }
 
 fn reject_mutations(s: &Snapshot) {

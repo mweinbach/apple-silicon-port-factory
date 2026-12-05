@@ -66,37 +66,38 @@ pub(super) fn source(
     if r.desc.Format != dxgi || r.desc.SampleCount != 1 || r.desc.SampleQuality != 0 {
         return None;
     }
-    let parent_ty = if ty == Texture::Type2DArray {
-        // note_texture has already reconstructed every field with
-        // array_uav::view_key, including for a default array view.
-        if dxgi != 49 {
-            return None;
-        }
-        if r.desc.array_size() == 1 {
-            Texture::Type2D
-        } else {
-            Texture::Type2DArray
-        }
-    } else {
-        let dimension = match (ty, r.desc.Dimension, r.desc.DepthOrArraySize) {
-            (Texture::Type2D, dim::TEXTURE2D, 1) => 4,
-            (Texture::Type3D, dim::TEXTURE3D, 1..) => 8,
-            _ => return None,
-        };
-        match desc {
-            Some(d) => {
-                let words = std::array::from_fn(|i| {
-                    u32::from_le_bytes(d[4 * i..4 * i + 4].try_into().unwrap())
-                });
-                if words != [dxgi, dimension, mip, 0] {
+    let (dimension, parent_ty) = match (ty, r.desc.Dimension, r.desc.DepthOrArraySize) {
+        (Texture::Type2D, dim::TEXTURE2D, 1) => (4, ty),
+        (Texture::Type2DArray, dim::TEXTURE2D, 1..) if dxgi == 49 => (
+            5,
+            if r.desc.array_size() == 1 {
+                Texture::Type2D
+            } else {
+                ty
+            },
+        ),
+        (Texture::Type3D, dim::TEXTURE3D, 1..) => (8, ty),
+        _ => return None,
+    };
+    // Use only the meaningful union fields. The array path also requires
+    // array_uav::view_key to match the original at submission, including
+    // when the D3D view itself is 2D and the shader needs a sibling.
+    match desc {
+        Some(d) => {
+            let words: [u32; 6] = std::array::from_fn(|i| {
+                u32::from_le_bytes(d[4 * i..4 * i + 4].try_into().unwrap())
+            });
+            if dimension == 5 {
+                if words != [dxgi, dimension, mip, slices.0, slices.1, 0] {
                     return None;
                 }
+            } else if slices != (0, 1) || words[..4] != [dxgi, dimension, mip, 0] {
+                return None;
             }
-            None if mip != 0 => return None,
-            None => {}
         }
-        ty
-    };
+        None if mip != 0 || slices != (0, r.desc.array_size()) => return None,
+        None => {}
+    }
     let t = r.texture()?;
     let fmt = format::info(dxgi).mtl;
     if t.textureType() != parent_ty
