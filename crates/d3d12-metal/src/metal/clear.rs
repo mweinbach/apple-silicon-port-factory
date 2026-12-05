@@ -1029,13 +1029,18 @@ fn optional_tile_kernel(
     slot.get_or_init(|| {
         let lib = kernels().lib.as_ref().map_err(Clone::clone)?;
         if dxil_metal::pso_cache::utility_library_path().is_some()
-            && !lib.functionNames().containsObject(&objc2_foundation::NSString::from_str(name))
+            && !lib
+                .functionNames()
+                .containsObject(&objc2_foundation::NSString::from_str(name))
         {
             return Ok(None);
         }
         handoff_kernels()?.ok_or("tile checker requires the image handoff kernels")?;
         super::pipeline::compute_pipeline_from_function(lib, name).map(Some)
-    }).as_ref().map(Option::as_deref).map_err(Clone::clone)
+    })
+    .as_ref()
+    .map(Option::as_deref)
+    .map_err(Clone::clone)
 }
 
 /// Capture or verify the ordinary and pinned clear descriptors, then the
