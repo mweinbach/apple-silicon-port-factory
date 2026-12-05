@@ -1104,6 +1104,11 @@ fn aggregate_interfaces_preserve_columns_and_flat_integer_location() {
         let words = interface_block(vertex);
         let t = translate_test(ShaderSource::Spirv(&bytes(&words)), &selected("main")).unwrap();
         let msl = &t.translation().msl_source;
+        let json = &t.translation().reflection.json;
+        assert!(json.contains(
+            r#""ir_interface":{"before_extension_emission":true,"has_extensions":false"#
+        ));
+        assert!(json.contains(r#""location":7,"interpolation":"Flat""#));
         for loc in 3..=7 {
             assert!(msl.contains(&format!("user(loc{loc})")), "{msl}");
         }
@@ -1133,4 +1138,13 @@ fn logical_copy_checks_nested_types_before_reconstruction() {
         .unwrap_err()
         .to_string()
         .contains("logically match"));
+}
+
+#[test]
+fn inverse_and_smod_use_checked_ordinary_ir() {
+    for n in 2..=4 {
+        let source = bytes(&arithmetic_spirv(n));
+        let t = translate_test(ShaderSource::Spirv(&source), &selected("main")).unwrap();
+        assert!(!t.translation().msl_source.contains("metal::floor("));
+    }
 }

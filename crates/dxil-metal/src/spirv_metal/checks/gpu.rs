@@ -859,3 +859,90 @@ fn aggregate_interface_readback() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires Metal 4, Xcode Metal tools and spirv-val"]
+fn inverse_and_smod_readback() {
+    let gpu = Gpu::new();
+    for n in 2usize..=4 {
+        let mut words = arithmetic_spirv(n);
+        let original = bytes(&words);
+        validate_spirv(&original);
+        spv::arithmetic::lower(&mut words).unwrap();
+        validate_spirv(&bytes(&words));
+        for optimize in [false, true] {
+            let (lib, shader, t) = gpu.shader(
+                ShaderSource::Spirv(&original),
+                &ShaderOptions {
+                    optimize,
+                    ..Default::default()
+                },
+            );
+            let stride = if n == 2 { 2 } else { 4 };
+            let matrix = n * stride;
+            for scale in [1., 1e20f32, 1e-20] {
+                let mut input = vec![0xfeed_beef; 2 * matrix + 16];
+                for c in 0..n {
+                    for r in 0..n {
+                        let a = if c == r {
+                            4. + c as f32
+                        } else if (c + 1) % n == r {
+                            -2.
+                        } else {
+                            0.5
+                        };
+                        input[c * stride + r] = (a * scale).to_bits();
+                    }
+                }
+                // The first lane is defined even without Vulkan maintenance8.
+                // The negative lanes test SPIR-V and maintenance8 semantics.
+                let x = [16_777_217i32, -19, 21, -20];
+                let y = [3i32, 7, -4, 5];
+                input[2 * matrix..2 * matrix + 4].copy_from_slice(&x.map(|v| v as u32));
+                input[2 * matrix + 4..2 * matrix + 8].copy_from_slice(&y.map(|v| v as u32));
+                let data = gpu.buffer(&input);
+                let table = gpu.table();
+                unsafe {
+                    table.setAddress_atIndex(
+                        data.gpuAddress(),
+                        t.bindings().resources[0].slot.index().into(),
+                    );
+                }
+                gpu.kernel(
+                    (&lib, &shader.function_name),
+                    &table,
+                    &[],
+                    (1, 1),
+                    &[&data],
+                    &[],
+                );
+                let actual = unsafe {
+                    std::slice::from_raw_parts(data.contents().as_ptr().cast::<u32>(), input.len())
+                };
+                assert_eq!(&actual[..matrix], &input[..matrix]);
+                // Independent double-precision product with the source matrix.
+                // Padding within a vec3 column has no defined value.
+                for c in 0..n {
+                    for r in 0..n {
+                        let product: f64 = (0..n)
+                            .map(|k| {
+                                f32::from_bits(input[k * stride + r]) as f64
+                                    * f32::from_bits(actual[matrix + c * stride + k]) as f64
+                            })
+                            .sum();
+                        let expected = if c == r { 1. } else { 0. };
+                        assert!(
+                            (product - expected).abs() < 1e-5,
+                            "{n}x{n} scale {scale} [{c},{r}] = {product}"
+                        );
+                    }
+                }
+                assert_eq!(
+                    &actual[2 * matrix + 8..2 * matrix + 12],
+                    &[2, 2, (-3i32) as u32, 0]
+                );
+                assert_eq!(&actual[2 * matrix + 12..], &[0xfeed_beef; 4]);
+            }
+        }
+    }
+}
