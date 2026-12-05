@@ -439,6 +439,8 @@ impl ViewDesc {
             std::array::from_fn(|i| u32::from_le_bytes(d[i * 4..i * 4 + 4].try_into().unwrap()));
         let used = match (uav, words[1]) {
             (false, 1) => 9,
+            (false, 2) => 7, // Texture1D has no plane field
+            (false, 3) => 9,
             (false, 4) => 8,
             (false, 5) => 10,
             (false, 8 | 9) => 7,

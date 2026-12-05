@@ -43,17 +43,18 @@ fn tagged_metadata(
 }
 
 fn check_texture(d: ResourceDesc, v: ViewKey, metadata: u64, slot: Slot, proved: bool) -> Result<(), String> {
+    let line = matches!(slot.psv_kind, 1 | 6);
     let ty = match slot.psv_kind {
-        2 => MTLTextureType::Type2D,
+        1 | 2 => MTLTextureType::Type2D,
         4 => MTLTextureType::Type3D,
         5 => MTLTextureType::TypeCube,
-        7 => MTLTextureType::Type2DArray,
+        6 | 7 => MTLTextureType::Type2DArray,
         9 => MTLTextureType::TypeCubeArray,
         _ => return Err("expected a buffer or sampler, found a texture".into()),
     };
     // A proved exclusion or projection may differ. Still validate
     // the physical dimension, format and complete subresource range.
-    let ty = if proved { MTLTextureType(v.ty) } else { ty };
+    let ty = if proved && !line { MTLTextureType(v.ty) } else { ty };
     let fits = |(start, n): (u32, u32), size| n > 0 && start.checked_add(n).is_some_and(|end| end <= size);
     let fmt = MTLPixelFormat(v.format);
     let info = format::typed_for_mtl(fmt).ok_or("unknown view pixel format")?;
@@ -65,11 +66,20 @@ fn check_texture(d: ResourceDesc, v: ViewKey, metadata: u64, slot: Slot, proved:
                     && crate::metal::views::mapped_depth_format(storage, ty).is_some()
                     && v.swizzle == crate::metal::views::DEPTH_SRV_SWIZZLE)
                 || (storage == MTLPixelFormat::Depth32Float_Stencil8 && fmt == MTLPixelFormat::X32_Stencil8))
+    } else if let Some(compatible) = crate::metal::views::decoded_rgb_cast(d.Format, info.dxgi) {
+        slot.class == Class::Srv && compatible
     } else {
         !info.is_depth_stencil()
             && metal_pixel_format_view_compatible(format::resource_format(d.Format, false), fmt)
     };
-    let dimension = if ty == MTLTextureType::Type3D {
+    // A one-row 2D allocation is physically indistinguishable on Metal.
+    // Only accept the actual D3D line, with its original array shape.
+    let dimension = if line {
+        if d.Height != 1 || (slot.psv_kind == 1 && d.array_size() != 1) {
+            return Err("invalid 1D texture extent or array".into());
+        }
+        crate::types::dim::TEXTURE1D
+    } else if ty == MTLTextureType::Type3D {
         crate::types::dim::TEXTURE3D
     } else {
         crate::types::dim::TEXTURE2D

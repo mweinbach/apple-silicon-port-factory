@@ -1,6 +1,12 @@
 //! D3D11.3 §§19.3.2, 19.5.13, 7.18.16. Observe integer-coordinate
 //! loads as well as samples. A converter result is never the oracle.
 use super::*;
+#[path = "decoded/decode.rs"]
+mod decode;
+#[path = "decoded/replay.rs"]
+mod replay;
+#[path = "decoded/storage.rs"]
+mod storage;
 
 const TAPS: &[u8] = include_bytes!("../../fixtures/decoded_float.taps.dxil");
 const SHAPES: &[u8] = include_bytes!("../../fixtures/decoded_float.shapes.dxil");
@@ -45,6 +51,15 @@ fn endpoints(fmt: u32) -> [[f64; 4]; 2] {
     }
 }
 
+fn signed_block(side: usize) -> [u8; 16] {
+    mode14(
+        [
+            [(-15856i16) as u16, 0, 15824],
+            [(-15888i16) as u16, 15856, 15856],
+        ][side],
+    )
+}
+
 fn ramp(
     q: &Queue,
     fmt: u32,
@@ -58,12 +73,7 @@ fn ramp(
             mode11([[495, 0, 494], [496, 495, 495]][side(l, m, x * 4, y * 4, z)])
         }),
         96 => upload_bytes(q, dimension, extent, levels, 0, fmt, |l, m, x, y, z| {
-            mode14(
-                [
-                    [(-15856i16) as u16, 0, 15824],
-                    [(-15888i16) as u16, 15856, 15856],
-                ][side(l, m, x * 4, y * 4, z)],
-            )
+            signed_block(side(l, m, x * 4, y * 4, z))
         }),
         67 => upload_bytes(q, dimension, extent, levels, 0, fmt, |l, m, x, y, z| {
             [shared(9, [1, 0, 511]), shared(16, [256, 256, 257])][side(l, m, x, y, z)]
@@ -78,11 +88,16 @@ fn queries() -> Vec<[f32; 4]> {
         .collect()
 }
 
-fn weights(q: &Queue, producer: ShaderProducer) {
+fn tap_queries() -> Vec<[f32; 4]> {
     let mut input = queries();
     for (i, v) in input.iter_mut().enumerate() {
         v[2] = f32::from_bits(3 + (i as u32 & 1));
     }
+    input
+}
+
+fn weights(q: &Queue, producer: ShaderProducer) {
+    let input = tap_queries();
     let p = Probe::with_producer(TAPS, &input, input.len() * 2, producer);
     let mut wrong = 0;
     for fmt in [95, 96, 67] {
@@ -177,6 +192,10 @@ fn physical() {
     let q = Queue::new(ListType::Direct, "decoded float filtering").unwrap();
     weights(&q, ShaderProducer::NativeDxil);
     shapes(&q);
+    decode::run(&q);
+    storage::controls(&q);
+    storage::lines(&q, ShaderProducer::NativeDxil);
+    cache_checks(3);
     converters::assert_no_converters();
 }
 
@@ -185,4 +204,85 @@ fn physical() {
 fn reference() {
     let q = Queue::new(ListType::Direct, "reference decoded float samples").unwrap();
     weights(&q, ShaderProducer::Msc);
+}
+
+fn cache_checks(min_hits: u64) {
+    let pipeline = ShaderPipeline::global().unwrap();
+    let stats = pipeline.stats();
+    eprintln!("{} {stats:?}", pipeline.converter_fingerprint());
+    if env::var("PORT_SHADER_BACKEND").as_deref() == Ok("cache-only") {
+        assert_eq!(stats.compiles, 0);
+        assert!(stats.disk_hits >= min_hits);
+        converters::assert_no_converters();
+    }
+}
+
+#[test]
+#[ignore = "requires the genuine pre-float16 cache described in NATIVE_DECODED_FLOAT_FILTERING.md"]
+fn previous() {
+    assert_eq!(env::var("PORT_SHADER_BACKEND").unwrap(), "cache-only");
+    let q = Queue::new(ListType::Direct, "historical ordinary samples").unwrap();
+    let p = Probe::new(
+        include_bytes!("../../fixtures/packed_filter.pairs.dxil"),
+        &[],
+        3,
+    );
+    let shader = &p.pso.shader;
+    eprintln!(
+        "prior shader {:032x}, {} library bytes",
+        shader.key,
+        shader.metallib.len()
+    );
+    let Some(NativeBindings::Dxil(rows)) = &shader.native_bindings else {
+        panic!()
+    };
+    assert_eq!(
+        rows.iter()
+            .filter(|a| a.sampled)
+            .inspect(|a| {
+                assert!(!a.float16_filter);
+                assert!(a.packed_samplers.as_ref().is_some_and(|s| !s.is_empty()));
+            })
+            .count(),
+        2
+    );
+    for fmt in [95, 96, 67] {
+        let tex = ramp(&q, fmt, dim::TEXTURE2D, [8, 8, 1], 2, |_, _, x, _, _| {
+            usize::from(x >= 4)
+        });
+        let point = SamplerDesc {
+            filter: 0,
+            ..state()
+        };
+        p.sampler(0, point);
+        for t in [2, 6] {
+            p.image(t, Some(&tex), &[fmt, 4, ID, 0, 0, 1]);
+        }
+        let expected = [bits(endpoints(fmt)[1]); 3];
+        for filter in [0, 1] {
+            p.sampler(1, SamplerDesc { filter, ..state() });
+            assert_eq!(p.read(&q, &p.record(1)), expected);
+        }
+        // Late replacement must check both the actual sampler and the
+        // final view level count. No links or flags are patched in memory.
+        for filter in [0x15, 0x04, 0x10] {
+            // Metal object IDs must exist at recording time.
+            p.sampler(1, SamplerDesc { filter, ..state() });
+            p.sampler(1, point);
+            let list = p.record(1);
+            p.sampler(1, SamplerDesc { filter, ..state() });
+            p.reject(&q, &list, "rebuilt native library");
+        }
+        p.sampler(
+            1,
+            SamplerDesc {
+                filter: 1,
+                ..state()
+            },
+        );
+        let list = p.record(1);
+        p.image(6, Some(&tex), &[fmt, 4, ID, 0, 0, 2]);
+        p.reject(&q, &list, "rebuilt native library");
+    }
+    cache_checks(1);
 }
