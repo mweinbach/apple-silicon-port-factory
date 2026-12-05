@@ -11,14 +11,15 @@ use super::{
 use crate::{DescriptorRangeType as Class, RootSignature, ShaderStage};
 
 /// For a one-dimensional dispatch, group x loads exactly one packed u32
-/// at list[x]. Every invocation stores both images at
-/// 8 * (low16, high16) + (lane % 8, lane / 8). The caller must establish
-/// the actual grid, list extent and view sizes. Tiles can repeat or miss.
+/// at list[x]. Each invocation writes the same coordinate in every
+/// destination (one or two images), 8 * (low16, high16) + (lane % 8,
+/// lane / 8). The caller must establish the actual grid, list extent
+/// and view sizes. Tiles can repeat or miss.
 #[derive(Debug, PartialEq, Eq)]
 pub struct TiledStores {
     bindings: Vec<ResourceAccess>,
     list: usize,
-    destinations: [usize; 2],
+    destinations: Vec<usize>,
 }
 
 impl TiledStores {
@@ -32,8 +33,8 @@ impl TiledStores {
         self.list
     }
 
-    pub fn destinations(&self) -> [usize; 2] {
-        self.destinations
+    pub fn destinations(&self) -> &[usize] {
+        &self.destinations
     }
 
     /// Prove the original graph and the graph consumed by the emitter.
@@ -106,7 +107,12 @@ fn derive(ir: &Shader, plan: &Plan) -> Option<TiledStores> {
         }
     }
     let list = list?;
-    let destinations: [usize; 2] = outputs.as_slice().try_into().ok()?;
+    if !matches!(outputs.len(), 1 | 2) {
+        return None;
+    }
+    // Each declared output must be consumed by exactly one whole store
+    // below, including when the list and a single image are the only rows.
+    let destinations = outputs.clone();
     let mut defs = vec![None; ir.values.len()];
     let mut load = None;
     let mut coords = None;
