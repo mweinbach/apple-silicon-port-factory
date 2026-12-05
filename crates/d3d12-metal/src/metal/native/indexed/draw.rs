@@ -38,6 +38,7 @@ pub(in crate::metal) fn record(
     let project = checks.iter().any(|c| {
         cube::projection(c).is_some()
             || slice::projection(c).is_some()
+            || tables::shared_filter(c)
             || matches!(c.access.binding, Binding::Table { .. })
                 && !c.access.heap_lod_samplers.is_empty()
     }) || (checks.iter().any(|c| c.r32 == Some(r32::Access::Sample))

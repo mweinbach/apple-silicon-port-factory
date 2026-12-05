@@ -360,6 +360,23 @@ impl Registry {
                 )
             })
     }
+
+    // This only selects possible sampler copies. Actual directory
+    // admission still checks each generation, format, visibility and
+    // alias, retaining all denied entries as ordered GPU faults.
+    pub(in crate::metal::native) fn indexed_half(
+        &self,
+        range: &IndexedRange,
+        access: &ResourceAccess,
+    ) -> bool {
+        self.indexed_writes(range, access).any(|(_, write)| {
+            let Ok(Some((generation, slot))) = write else { return false };
+            let Ok(p) = self.publication((Class::Srv, slot), Some(generation), "missing view") else {
+                return false;
+            };
+            matches!(&p.fact, Fact::View(Ok(View::Texture { half_metadata, .. })) if *half_metadata != 0)
+        })
+    }
 }
 
 /// Create a CPU staging or shader-visible resource heap. Populate it with

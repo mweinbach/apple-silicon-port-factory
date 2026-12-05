@@ -87,7 +87,7 @@ fn upload(
     })
 }
 
-fn upload_bytes<const N: usize>(
+pub(super) fn upload_bytes<const N: usize>(
     q: &Queue,
     dimension: u32,
     [width, height, layers]: [u32; 3],
@@ -567,6 +567,7 @@ fn reference() {
 }
 
 pub(super) fn run(q: &Queue) {
+    half::run(q);
     compare(q, ShaderProducer::NativeDxil);
     sweep(q);
     precision::run(q);
