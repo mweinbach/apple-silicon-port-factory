@@ -106,8 +106,10 @@ pub(super) fn run_with(
             if checked != changes.len() {
                 // A failed postcondition is a compiler error. Never make it
                 // eligible for a compatibility fallback.
-                *plan =
+                let mut verified =
                     check(ir).map_err(|e| invalid(format!("verification after {name}: {e}")))?;
+                verified.memory.retain_storage(&plan.memory);
+                *plan = verified;
                 checked = changes.len();
             }
             Ok(())

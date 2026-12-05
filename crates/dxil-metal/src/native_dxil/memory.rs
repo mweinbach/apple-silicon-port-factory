@@ -2,7 +2,8 @@
 //! a wrapping 32-bit byte offset. Only the offset is a runtime SSA value.
 //! Keep a single word representation across type punning and all aliases.
 //! The source must obey DXIL's bounds and initialization rules for local
-//! memory. Never invent initial values for threadgroup or alloca storage.
+//! memory. The only chosen initial representation is for a checked append
+//! with an unspecified first ticket (see barrier/publication.rs).
 use super::{
     emit::{msl_type, value},
     invalid,
@@ -117,6 +118,12 @@ pub(super) struct Layout {
     /// a single allocation. Pointers to unrelated objects cannot be merged.
     pub origins: BTreeMap<Id, Id>,
     pub group_sync: bool,
+    /// Current block and instruction indices, recomputed after CFG edits.
+    pub masked_sync: Option<(usize, usize)>,
+    /// Only words with unspecified entry bits needed by a checked append.
+    entry_words: BTreeSet<(Id, u32)>,
+    /// Plain shared allocations promoted to atomic storage for publication.
+    serialized: BTreeSet<Id>,
     /// Read-only object data has an allocation identity and byte-offset
     /// aliases like any other storage, but comes from an entry argument.
     pub payload: Option<(Id, u32)>,
@@ -128,6 +135,38 @@ pub(super) struct Layout {
 }
 
 impl Layout {
+    /// SSA allocation IDs survive optimization. Even if a dependent branch
+    /// disappears, keep the storage choices already made for this entry.
+    /// Reprove all publication, mask and convergence facts on the new CFG.
+    pub(super) fn retain_storage(&mut self, old: &Self) {
+        self.serialized.extend(&old.serialized);
+        self.atomics.extend(&old.serialized);
+        self.entry_words.extend(&old.entry_words);
+    }
+
+    pub(super) fn refinements(&self, ir: &Shader) -> Vec<super::GroupRefinement> {
+        use super::GroupRefinement::*;
+        let mut result = Vec::new();
+        if let Some((b, n)) = self.masked_sync {
+            let loc = ir.blocks[b].code[n].loc;
+            result.push(PaddedBarrier {
+                block: loc.block,
+                instruction: loc.instruction,
+            });
+        }
+        result.extend(
+            self.serialized
+                .iter()
+                .map(|&allocation| SerializedStores { allocation }),
+        );
+        result.extend(
+            self.entry_words
+                .iter()
+                .map(|&(allocation, word)| UnspecifiedSharedWord { allocation, word }),
+        );
+        result
+    }
+
     pub(super) fn words(&self, ir: &Shader, base: Id) -> Result<u32> {
         ir.globals
             .get(&base)
@@ -292,6 +331,25 @@ pub(super) fn declarations(s: &mut String, ir: &Shader, l: &Layout) {
     }
     for (&id, words) in &l.locals {
         writeln!(s, "  uint pf_mem{id}[{words}];").unwrap();
+    }
+    if !l.entry_words.is_empty() {
+        s.push_str("  // Chosen representation for unspecified initial append storage.\n");
+        s.push_str("  if (local_index == 0u) {\n");
+        for &(base, word) in &l.entry_words {
+            let cell = format!("pf_mem{base}[{word}]");
+            if l.atomics.contains(&base) {
+                writeln!(
+                    s,
+                    "    atomic_store_explicit(&{cell}, 0u, memory_order_relaxed);"
+                )
+                .unwrap();
+            } else {
+                writeln!(s, "    {cell} = 0u;").unwrap();
+            }
+        }
+        s.push_str(
+            "  }\n  threadgroup_barrier(mem_flags::mem_threadgroup, thread_scope_threadgroup);\n",
+        );
     }
 }
 

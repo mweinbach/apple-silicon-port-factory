@@ -26,6 +26,8 @@ pub enum NativeBindings {
 #[derive(Debug, Clone, PartialEq)]
 pub struct NativeTranslation {
     pub producer: ShaderProducer,
+    /// Compute synchronization choices, available before invoking Metal.
+    pub group_refinements: Vec<crate::native_dxil::GroupRefinement>,
     /// Original export, before Metal naming. SM4/5 has one implicit entry.
     pub source_entry: String,
     /// Source diagnostics for DXIL, including linked functions. Empty for
@@ -63,6 +65,7 @@ pub fn translate_native(req: &CompileRequest<'_>) -> Result<NativeTranslation, E
             crate::native_dxbc::translate(req).map_err(|e| import_error(e.is_unsupported(), e))?;
         NativeTranslation {
             producer: ShaderProducer::NativeDxbc,
+            group_refinements: vec![],
             source_entry: "main".into(),
             phi_refinements: vec![],
             bindings: NativeBindings::Dxbc(out.bindings),
@@ -74,6 +77,7 @@ pub fn translate_native(req: &CompileRequest<'_>) -> Result<NativeTranslation, E
             crate::native_dxil::translate(req).map_err(|e| import_error(e.is_unsupported(), e))?;
         NativeTranslation {
             producer: ShaderProducer::NativeDxil,
+            group_refinements: out.group_refinements,
             source_entry: out.source_entry,
             phi_refinements: out.phi_refinements,
             bindings: NativeBindings::Dxil(out.access),

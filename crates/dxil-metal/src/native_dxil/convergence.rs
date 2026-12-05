@@ -35,7 +35,7 @@ struct Variation {
 }
 
 impl<'a> Analysis<'a> {
-    fn new(ir: &'a Shader, plan: Option<&Plan>, published: BTreeSet<Id>) -> Result<Self> {
+    fn new(ir: &'a Shader, plan: Option<&Plan>, published: &BTreeSet<Id>) -> Result<Self> {
         let order = cfg::order(&ir.blocks)?;
         let pred = cfg::predecessors(&ir.blocks)?;
         let loops = cfg::natural_loops(&ir.blocks, &order, &pred)
@@ -185,7 +185,7 @@ impl<'a> Analysis<'a> {
 
 /// The mesh checks only need the conservative, unconditional result.
 pub(super) fn varying_blocks(ir: &Shader) -> Result<Vec<bool>> {
-    Ok(Analysis::new(ir, None, BTreeSet::new())?
+    Ok(Analysis::new(ir, None, &BTreeSet::new())?
         .variation(&Graph::new(ir, None)?)?
         .blocks)
 }
@@ -193,14 +193,14 @@ pub(super) fn varying_blocks(ir: &Shader) -> Result<Vec<bool>> {
 pub(super) fn check_group(
     ir: &Shader,
     plan: &Plan,
-    published: BTreeSet<Id>,
+    published: &BTreeSet<Id>,
     sync: &[(usize, Location)],
-) -> Result<()> {
+) -> Result<Option<(usize, usize)>> {
     let analysis = Analysis::new(ir, Some(plan), published)?;
     let graph = Graph::new(ir, None)?;
     let base = analysis.variation(&graph)?;
     if sync.iter().all(|&(b, _)| !base.blocks[b]) {
-        return Ok(());
+        return Ok(None);
     }
     // An early lane exit may be possible only when a later uniform
     // branch bypasses the barrier entirely. Partition on a group-uniform
@@ -247,13 +247,57 @@ pub(super) fn check_group(
             }
         }
         if pending[site] {
+            if sync.len() == 1 {
+                if let Some(n) = masked_rendezvous(ir, &analysis.loops, site)? {
+                    return Ok(Some((site, n)));
+                }
+            }
             return Err(unsupported(
                 "group synchronization in potentially nonuniform control flow",
             )
             .at(loc));
         }
     }
-    Ok(())
+    Ok(None)
+}
+
+/// A single shared-only rendezvous can be made unconditional when the
+/// entry either goes straight to the common empty return or must reach
+/// that site exactly once. Even the bypassing lanes stay in the kernel
+/// until after the barrier. All other instructions retain their guards.
+/// For a whole-group exit the extra shared fence has no observer. D3D
+/// leaves a partially reached GroupMemoryBarrierWithGroupSync undefined.
+fn masked_rendezvous(ir: &Shader, loops: &cfg::Loops, site: usize) -> Result<Option<usize>> {
+    if !wave::is_compute(ir) || site == 0 || loops.values().any(|m| m.contains(&site)) {
+        return Ok(None);
+    }
+    let Exit::Branch { yes, no, .. } = ir.blocks[0].exit else {
+        return Ok(None);
+    };
+    let order = cfg::order(&ir.blocks)?;
+    let mut returns = order
+        .iter()
+        .copied()
+        .filter(|&b| matches!(ir.blocks[b].exit, Exit::Return));
+    let Some(end) = returns.next() else {
+        return Ok(None);
+    };
+    if returns.next().is_some() || !ir.blocks[end].code.is_empty() {
+        return Ok(None);
+    }
+    let active = match (yes == end, no == end) {
+        (true, false) => no,
+        (false, true) => yes,
+        _ => return Ok(None),
+    };
+    let joins = cfg::joins(&ir.blocks, &cfg::predecessors(&ir.blocks)?);
+    if !cfg::dominates(&joins, site, active) {
+        return Ok(None);
+    }
+    Ok(ir.blocks[site]
+        .code
+        .iter()
+        .position(|i| matches!(i.op, Op::Dx { opcode: 80, .. }) && ir.uint(i.args[0]) == Ok(9)))
 }
 
 /// Directly reconstructed branches retain the DXIL contract for derivatives
@@ -287,7 +331,7 @@ pub(super) fn check_derivatives(ir: &Shader, plan: &Plan, scoped: bool) -> Resul
             }
             if analysis.is_none() {
                 analysis = Some(
-                    Analysis::new(ir, Some(plan), BTreeSet::new())?
+                    Analysis::new(ir, Some(plan), &BTreeSet::new())?
                         .variation(&Graph::new(ir, None)?)?,
                 );
             }

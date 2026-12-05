@@ -7,7 +7,8 @@ pub(super) fn upload(
     [w, h, depth]: [u32; 3],
     words: &[u32],
 ) -> Texture {
-    assert!(r.class == Class::Srv && r.read && !r.write && !r.atomic && !r.comparison);
+    assert!(!r.atomic && !r.comparison && (r.read || r.write));
+    assert!(r.class == Class::Uav || (r.class == Class::Srv && !r.write));
     let ty = match r.kind {
         ResourceKind::Texture2dArray { .. } => MTLTextureType::Type2DArray,
         ResourceKind::Texture3d { .. } => MTLTextureType::Type3D,
@@ -24,7 +25,14 @@ pub(super) fn upload(
     let d = MTLTextureDescriptor::new();
     d.setTextureType(ty);
     d.setPixelFormat(format);
-    d.setUsage(MTLTextureUsage::ShaderRead);
+    let mut usage = MTLTextureUsage::empty();
+    if r.read {
+        usage |= MTLTextureUsage::ShaderRead;
+    }
+    if r.write {
+        usage |= MTLTextureUsage::ShaderWrite;
+    }
+    d.setUsage(usage);
     d.setStorageMode(MTLStorageMode::Shared);
     // sizes() checks positive dimensions. One complete plane per slice.
     unsafe {

@@ -155,6 +155,7 @@ fn run(
             desc.setMagFilter(MTLSamplerMinMagFilter::Linear);
             desc.setSAddressMode(MTLSamplerAddressMode::ClampToEdge);
             desc.setTAddressMode(MTLSamplerAddressMode::ClampToEdge);
+            desc.setRAddressMode(MTLSamplerAddressMode::ClampToEdge);
             let sampler = g.device.newSamplerStateWithDescriptor(&desc).unwrap();
             let slot = Slot::sampler(rid(sampler.gpuResourceID()), 0.);
             samplers.push(sampler);
@@ -346,6 +347,10 @@ fn cases(kernels: impl Fn(&Gpu, &[u8], &RootSignature) -> Vec<Kernel>) {
             unchanged.sort();
         }
         for k in kernels(&g, &dxil, &rs) {
+            ComputeWaveRequirement::from_dxil(&dxil)
+                .unwrap()
+                .check(k.pso.threadExecutionWidth())
+                .unwrap();
             run(&g, &k, &rs, &translated.access, &dir, true);
             for control in &unchanged {
                 eprintln!(

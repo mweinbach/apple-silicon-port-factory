@@ -2,6 +2,8 @@
 use super::*;
 use ir::{Data, Exit, Op, Value, UINT};
 
+pub(super) mod collectives;
+
 pub(super) const RENDEZVOUS: &[u8] = include_bytes!("../fixtures/rendezvous.dxil");
 pub(super) const PUBLISHED: &[u8] = include_bytes!("../fixtures/published.dxil");
 pub(super) const GRADIENTS: &[u8] = include_bytes!("../fixtures/quad_gradients.dxil");

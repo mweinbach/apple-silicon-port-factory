@@ -127,9 +127,20 @@ pub(super) fn body_with(
     let guards = super::guards::verify(ir)?;
     super::texture::gather_declarations(s, ir, plan);
     let mut blocks = Vec::new();
+    let mut split = None;
     for (n, b) in ir.blocks.iter().enumerate() {
         let mut text = format!("// block {n}\n");
-        for i in &b.code {
+        for (index, i) in b.code.iter().enumerate() {
+            if plan.memory.masked_sync == Some((n, index)) {
+                let mut barrier = String::new();
+                instruction(&mut barrier, ir, plan, i).map_err(|e| e.at(i.loc))?;
+                split = Some(flow::Split {
+                    block: n,
+                    prefix: std::mem::take(&mut text),
+                    barrier,
+                });
+                continue;
+            }
             if stage(s, &mut text, i).map_err(|e| e.at(i.loc))? {
                 continue;
             }
@@ -171,7 +182,7 @@ pub(super) fn body_with(
         blocks.push(text);
     }
     let convergent = plan.memory.group_sync || super::graphics::uses_derivatives(ir);
-    let flow = flow::write(s, ir, &blocks, exit, convergent)?;
+    let flow = flow::write(s, ir, &blocks, exit, convergent, split)?;
     if flow == ControlFlow::BlockSelector && plan.memory.group_sync {
         return Err(unsupported(
             "group synchronization requires structured control flow",

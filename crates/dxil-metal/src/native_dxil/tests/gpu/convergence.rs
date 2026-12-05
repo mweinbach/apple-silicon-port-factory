@@ -7,6 +7,7 @@ use super::super::waves::wave_root;
 use super::*;
 
 mod capture;
+mod collectives;
 
 const GUARD: u32 = 0xcdcd_cdcd;
 

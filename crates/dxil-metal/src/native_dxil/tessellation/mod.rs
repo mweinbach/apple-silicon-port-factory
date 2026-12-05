@@ -234,6 +234,7 @@ pub(super) fn translate(
     };
     Ok(Translation {
         msl,
+        group_refinements: vec![],
         access,
         optimizations,
         source_entry: ir.entry,
