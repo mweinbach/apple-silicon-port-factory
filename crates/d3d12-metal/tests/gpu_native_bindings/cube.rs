@@ -119,7 +119,8 @@ pub(super) fn run(q: &Queue, native: bool) {
         } else {
             Case::Reference
         },
-    )
+    );
+    draw::run(q, native);
 }
 
 fn exercise(q: &Queue, case: Case) {
@@ -389,5 +390,7 @@ fn physical() {
     }
 }
 
+#[path = "cube/draw.rs"]
+mod draw;
 #[path = "cube/replay.rs"]
 mod replay;

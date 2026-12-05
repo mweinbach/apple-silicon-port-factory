@@ -73,8 +73,10 @@ pub(in crate::metal) fn sampled(a: &ResourceAccess) -> bool {
 }
 
 pub(super) fn eligible(check: &Check) -> bool {
-    check.stage == ShaderStage::Compute
-        && check.producer == ShaderProducer::NativeDxil
+    matches!(
+        check.stage,
+        ShaderStage::Compute | ShaderStage::Vertex | ShaderStage::Fragment
+    ) && check.producer == ShaderProducer::NativeDxil
         && sampled(&check.access)
 }
 

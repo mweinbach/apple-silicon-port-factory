@@ -105,7 +105,7 @@ impl Projection {
             Self::Cube => {
                 static ONCE: Once = Once::new();
                 ONCE.call_once(|| log::warn!(target: "d3d",
-                    "native compute uses an exact six-face Metal cube for a one-cube array SRV. D3D does not guarantee this dimension mismatch"));
+                    "native shader uses an exact six-face Metal cube for a one-cube array SRV. D3D does not guarantee this dimension mismatch"));
             }
             Self::Array => {
                 static ONCE: Once = Once::new();
