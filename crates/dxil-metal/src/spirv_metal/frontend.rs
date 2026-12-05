@@ -637,9 +637,11 @@ impl PreparedShader<'_> {
         let internal_layout = if self.legacy_layout {
             BindingOptions::legacy(module, uses)
         } else {
-            self.split.remap(layout)?
+            self.split.remap(layout, module)?
         };
-        let mut bindings = BindingPlan::for_entry(module, uses, &internal_layout, options.limits)?;
+        let arrays = self.extensions.iter().any(|e| e.descriptor_arrays());
+        let mut bindings =
+            BindingPlan::for_entry(module, uses, &internal_layout, options.limits, arrays)?;
         let resources = bindings.naga_resources();
         for r in &mut bindings.resources {
             let internal = naga::ResourceBinding {
@@ -661,7 +663,13 @@ impl PreparedShader<'_> {
                 index: bounds,
                 buffer: bounds,
                 image_load: bounds,
-                binding_array: bounds,
+                // Descriptor selection has its own Vulkan validity contract.
+                // There is no default-constructible MSL texture or sampler.
+                binding_array: if arrays {
+                    BoundsCheckPolicy::Unchecked
+                } else {
+                    bounds
+                },
             },
             force_loop_bounding: false,
             zero_initialize_workgroup_memory,
