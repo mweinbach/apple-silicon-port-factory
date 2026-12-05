@@ -39,7 +39,7 @@ pub(super) fn shader_flags(kind: ProgramKind) -> u64 {
 pub(super) struct Interface {
     vertex: bool,
     early_depth: bool,
-    pub(in crate::native_dxil) targets: Option<crate::FragmentTargets>,
+    linked: Option<crate::FragmentOutputs>,
     pub inputs: Vec<Field>,
     pub outputs: Vec<Field>,
 }
@@ -191,7 +191,7 @@ impl Interface {
                 inputs,
             });
         }
-        if let Some(outputs) = self.linked_outputs()? {
+        if let Some(outputs) = self.linked {
             return Ok(StageInfo::LinkedFragment {
                 outputs,
                 discards: uses(ir, 82),

@@ -158,6 +158,8 @@ impl Stage {
         let (mut size, mut alignment) = (0u32, 1u32);
         for (i, s) in p.outputs.iter().enumerate().filter(|(_, s)| s.declared_mask != 0) {
             let mut mask = s.mask;
+            let mut scalar = s.scalar;
+            let mut supply_alpha = false;
             let ty = s.scalar.vector(width(s));
             let local = s.local(false);
             let semantic = s.semantic_name.to_ascii_lowercase();
@@ -193,34 +195,44 @@ impl Stage {
             {
                 if let Some(slots) = &opts.native_fragment {
                     let slot = s.register as usize;
-                    let Some(target) = slots[slot] else { continue };
                     let component = match s.scalar {
                         Scalar::Float => FragmentComponent::Float,
                         Scalar::Int => FragmentComponent::Sint,
                         Scalar::Uint => FragmentComponent::Uint,
                     };
                     let available = s.declared_mask & !s.read_write_mask;
-                    let Some(export) = target
-                        .export(s.register, component, available)
-                        .map_err(Unsupported)?
-                    else {
-                        continue;
-                    };
-                    outputs.colors[slot] = Some(export);
+                    slots.link_color(&mut outputs, slot, component, s.mask, available).map_err(Unsupported)?;
+                    let Some(export) = outputs.colors[slot] else { continue };
+                    if outputs.float_bits_to_uint & (1 << slot) != 0 {
+                        // SM4/5 locals already contain the raw register words.
+                        scalar = Scalar::Uint;
+                    }
+                    supply_alpha = outputs.unspecified_alpha & (1 << slot) != 0;
                     mask = (1 << export.width) - 1;
                 }
                 let bit = 1u8 << s.register;
                 targets |= bit;
-                if s.scalar != Scalar::Float {
+                if scalar != Scalar::Float {
                     integers |= bit;
                 }
                 format!("color({})", s.register)
             } else {
                 return Err(bad());
             };
-            let ty = s.scalar.vector(mask.count_ones());
+            let ty = scalar.vector(mask.count_ones());
             writeln!(fields, "  {ty} o{i} [[{attr}]];").unwrap();
-            values.push(format!("as_type<{ty}>({}.{})", local.name(), suffix(mask)));
+            if supply_alpha {
+                // Read only declared lanes. Pad through RGB as needed, then
+                // supply the explicit +0.0 blend alpha.
+                let source = s.scalar.vector(width(s));
+                let padding = ", 0.0f".repeat(3 - width(s) as usize);
+                values.push(format!(
+                    "float4(as_type<{source}>({}.{}){padding}, 0.0f)",
+                    local.name(), suffix(s.mask)
+                ));
+            } else {
+                values.push(format!("as_type<{ty}>({}.{})", local.name(), suffix(mask)));
+            }
             let bytes = 4 * width(s).next_power_of_two();
             size = size.next_multiple_of(bytes) + bytes;
             alignment = alignment.max(bytes);

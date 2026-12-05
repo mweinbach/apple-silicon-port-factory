@@ -132,7 +132,7 @@ pub(in crate::native_dxbc) fn check(
                         f.register as usize
                     };
                     let required = match pixel {
-                        Some(o) if i < 8 => o.colors[i].map_or(0, |t| t.mask),
+                        Some(o) if i < 8 => o.source_mask(i),
                         _ => f.mask,
                     };
                     if written[i] & required != required {

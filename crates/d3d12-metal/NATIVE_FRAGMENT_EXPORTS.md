@@ -11,15 +11,15 @@ geometry and tessellation use the same rules during creation and prewarm.
   `SV_Target` numbers across holes. A bound attachment with no declared output
   keeps its contents. Its Metal descriptor stays present with blending and writes
   disabled. A fully masked target can similarly lose its export.
-* For a declared, bound output the component class must match the format. Start
+* For a declared, bound output check the component class against the format. Start
   with the enabled channels present in storage. Include source alpha when a
   surviving RGB equation uses it on either operand, including saturated source
   alpha. MIN and MAX ignore the factors. A zero weight alone gives no proof that a
   channel is irrelevant. Native descriptors retain the requested live blend.
 * Metal can require a wider color vector than the enabled channels. For example,
   RGB addition into RGBA16Float with write mask 7 can use a four-lane field with
-  padding. The destination alpha stays intact. An alpha write, a source-alpha
-  factor in either RGB term, or alpha-to-coverage prevents that proof.
+  padding. The destination alpha stays intact. If RGB reads alpha, that lane
+  becomes a real blend input even when the destination has no alpha storage.
 * The compiler checks the original instructions even when an export disappears.
   DXIL intersects definite writes at control-flow joins. A verified constant-true
   discard removes that path from the proof. A conditional discard alone is
@@ -34,25 +34,45 @@ sections 4.4.3.3, 16.9, 17.5, 17.6 and 17.15. The
 describes indexed fragment outputs. Apple's [fragment write and discard rules](https://developer.apple.com/library/archive/documentation/Miscellaneous/Conceptual/MetalProgrammingGuide/WhatsNewiniOS10tvOS10andOSX1012/WhatsNewiniOS10tvOS10andOSX1012.html)
 also preserve resource writes issued before discard.
 
-## Limits and compatibility
+## Missing source alpha
 
-The linker declines missing observable lanes. It does not infer a default source
-alpha from a texture read rule. Dual-source blending can consume an output with
+The [Direct3D functional specification](https://microsoft.github.io/DirectX-Specs/d3d/archive/D3D11_3_FunctionalSpec.htm)
+sections 4.4.3.3 and 17.15 leave the result unspecified when an output register
+provides insufficient data for an enabled write. Section 16.9.1 separately
+covers entirely absent registers and partial writes to declared components.
+Section 17.5 gives the blend equations. Taken together, a scalar red output
+used with SRC_ALPHA and INV_SRC_ALPHA has no prescribed source alpha. Texture
+read defaults do not apply. Each attachment uses its own source register.
+
+For a declared output missing W, the native compiler explicitly supplies
+**+0.0** when W is needed only as a blend factor. This deterministic choice
+agrees with the measured MSC cases below. Different implementations can
+produce different dependent RGB values. Retain the actual blend operations,
+write masks and source stores, including for zero weights. Never infer that a
+zero source alpha makes every equation preserve the destination.
+
+Missing stored channels still decline. When W is declared, even blend-only W
+requires a source write on every surviving path. This distinction prevents an
+uninitialized path from acquiring a value just because the attachment is
+narrow. Dual-source blending can consume an output with
 no matching attachment. It and alpha-to-coverage, partial sample masks and
 unimplemented logic operations stay outside the native contract. Integer
 blending on a declared output remains unsupported. A broadcast blend covering
 an undeclared integer slot cannot affect it. Device format and sample checks
 still apply.
 
-[Direct3D 12 PSO validation](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_graphics_pipeline_state_desc#remarks)
-checks output type compatibility. There is no general float-to-unsigned export
-rule here. For the existing DXIL float output on R32_UINT the native linker
-explicitly declines. Exploratory mixed policy can route the whole group through
-[Metal Shader Converter](https://developer.apple.com/metal/shader-converter/).
-Its SDK header documents a bitcast for `IRCompilerSetIntRTMask`. The GPU test
-exercises that compatibility path separately. A reference result does not
-establish a portable Direct3D conversion. Other incompatible scalar classes
-remain invalid.
+## Float registers on R32_UINT
+
+Sections 7.6, 7.8.1 and 7.8.5 describe format interpretation of output registers
+and the absence of implicit integer conversion. [Metal Shader Converter](https://developer.apple.com/metal/shader-converter/)
+documents a bitcast for `IRCompilerSetIntRTMask` in its SDK header. For a
+float32 source on exactly R32_UINT, preserve the final red word. DXIL uses
+`as_type<uint>` on the float store. SM4/5 already carries register words.
+Original instruction types and definite writes still undergo validation.
+Other incompatible classes and formats, including narrower unsigned targets,
+remain invalid. [Direct3D 12 PSO validation](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_graphics_pipeline_state_desc#remarks)
+separately checks format compatibility. This is a narrow compatibility path.
+Matching MSC on Metal does not establish which mismatched PSOs Windows admits.
 
 ## Requests and cache hits
 
@@ -60,15 +80,23 @@ Call `preflight_native_fragment` for the source and fixed state and
 `NativeFragment::validate` for the resulting library, including on cache hits.
 The group must also validate stage linkage and device state.
 `state::pixel_compile_options` and `metal::pipeline::portable_pixel_options`
-supply `CompileOptions.native_fragment`. Each bound slot carries its float, uint
-or sint class, required RGBA lane mask and Metal field width. The contract assumes
+supply `CompileOptions.native_fragment`. The `FragmentProjection` contains a
+`colors` array with component class, required RGBA lane mask and Metal field
+width. Its `blend_alpha_only` and `r32_uint` bitsets disambiguate states that
+otherwise have identical masks and field types. Converting a bare
+`FragmentTargets` array with `.into()` keeps strict matching. The contract assumes
 the preflight checks. Standalone callers leaving it unset keep the full signature.
 Geometry and tessellation retain the reference request as their mixed lookup
 anchor. Both option sets enter the group identity. A native geometry wrapper
 must preserve the projection when specializing the pixel entry.
 
 `StageInfo::LinkedFragment` records only emitted slots, their exact fields, depth
-mode, coverage and discard use. `fragment_summary()` provides the common count,
+mode, coverage and discard use. `outputs.unspecified_alpha` and
+`outputs.float_bits_to_uint` are slot bitsets for the specializations actually
+used. A masked export sets neither. An explicit alpha or a matching unsigned
+source leaves the corresponding bit clear. `NativeFragment::validate` compares
+both masks with expectations recomputed from source and state, even on hits.
+`fragment_summary()` provides the common count,
 integer bitset and discard flag. A count alone cannot validate a native link.
 The CLI exposes `color_exports`, `depth_export` and `coverage_export` when
 reading linked cache entries.
@@ -76,7 +104,10 @@ reading linked cache entries.
 Request hashes include the projection for the empty portable namespace and for
 versioned native and mixed namespaces. Use the pipeline's actual fingerprint.
 The complete PSO still keys the original formats and blend state. The optional
-wire prefix and reflection tag travel through worker and cache records. Default
+wire prefix and reflection tag travel through worker and cache records.
+`PS02` extends `PS01` with the two request masks. Reflection tag 11 extends
+tag 10 with the two actual masks. Empty extensions keep their older encodings.
+Default
 MSC capture strips the projection and keeps the historical request bytes and
 keys. Regenerate native or mixed artifacts with the matching compiler before
 sealed replay. Device archives remain local.
@@ -181,7 +212,7 @@ fn main() {
 }
 RS
 build="$CARGO_TARGET_DIR/$target/debug"
-rustc --edition 2021 --target "$target" -L dependency="$build/deps" \
+rustc --edition 2021 -Cpanic=abort --target "$target" -L dependency="$build/deps" \
   -L dependency="$CARGO_TARGET_DIR/debug/deps" \
   --extern d3d12_metal="$build/libd3d12_metal.rlib" "$scratch/probe.rs" -o "$scratch/probe"
 export PORT_SHADER_COMPILER=native PORT_SHADER_BACKEND=inprocess
@@ -192,7 +223,7 @@ export PORT_SHADER_FINGERPRINT=$(basename "$PORT_SHADER_CACHE"/pf2-native-*)
 PORT_SHADER_BACKEND=cache-only "$scratch/probe" "$manifest" verify
 ```
 
-## Capture evidence
+## Historical capture evidence before blend and integer specialization
 
 These figures compare `c581da69` with the initial implementation in
 `2294fc0a`. Later changes to the other shader stages can change the first

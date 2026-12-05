@@ -8,6 +8,8 @@ use dxil_metal::{
 
 const RGBA16_FLOAT: u32 = 10;
 const R32_FLOAT: u32 = 41;
+const R16_FLOAT: u32 = 54;
+const RG16_FLOAT: u32 = 34;
 const D32_FLOAT: u32 = 40;
 const A8_UNORM: u32 = 65;
 const PROBE: [u32; 4] = [0x8000_0000, 0x7f80_0000, 0x7fc1_2345, 0xbfc0_0000];
@@ -18,8 +20,78 @@ enum Case {
     Max,
     Alpha,
     DepthOnly,
-    ReferenceBits,
+    Bits,
+    Pair { blended: bool },
+    MissingAlpha,
     Effects,
+}
+
+fn pair_desc<'a>(vs: &'a [u8], ps: &'a [u8]) -> GraphicsDesc<'a> {
+    let mut d = desc(vs, ps);
+    d.rtv_formats = vec![R16_FLOAT, RG16_FLOAT];
+    let a = &mut d.blend.RenderTarget[0];
+    a.BlendEnable = 1;
+    a.SrcBlend = blend::SRC_ALPHA;
+    a.DestBlend = blend::INV_SRC_ALPHA;
+    a.BlendOp = 1;
+    a.SrcBlendAlpha = blend::INV_DEST_ALPHA;
+    a.DestBlendAlpha = blend::ONE;
+    a.BlendOpAlpha = 1;
+    d
+}
+
+#[test]
+#[ignore = "requires the macOS, iOS and simulator Metal toolchains"]
+fn offline_fragment_exports() {
+    use d3d12_metal::metal::pipeline::portable_pixel_options;
+    use dxil_metal::spirv_metal::{MetalTarget, MetalToolchain};
+    let vs = signed(include_bytes!("../fixtures/linked.vs.dxil"));
+    let pair = signed(include_bytes!("../fixtures/export_pair.ps.dxil"));
+    let bits = signed(include_bytes!("../fixtures/export_bits.ps.dxil"));
+    let mut integer = desc(&vs, &bits);
+    integer.rtv_formats = vec![R32_UINT];
+    let rs = root();
+    for (d, expected) in [(pair_desc(&vs, &pair), (1, 0)), (integer, (0, 1))] {
+        let opts = portable_pixel_options(&d.blend, &d.rtv_formats, d.sample_count, d.sample_mask)
+            .unwrap();
+        let req = CompileRequest::new(d.ps.unwrap(), Some(&rs), &opts).stage(ShaderStage::Fragment);
+        let t = dxil_metal::translate_native(&req).unwrap();
+        let StageInfo::LinkedFragment { outputs, .. } = t.reflection.info else { panic!() };
+        assert_eq!((outputs.unspecified_alpha, outputs.float_bits_to_uint), expected);
+        for target in
+            [MetalTarget::macos(26, 0), MetalTarget::ios(26, 0), MetalTarget::ios_simulator(26, 0)]
+        {
+            let lib = MetalToolchain::discover(target).unwrap().compile(&t.msl).unwrap();
+            assert!(lib.starts_with(b"MTLB"));
+            eprintln!("{target:?} compiled {outputs:?}");
+        }
+    }
+}
+
+pub(super) fn pair(dir: &Path, replay: bool, vs: &[u8], producer: ShaderProducer) {
+    let ps = signed(include_bytes!("../fixtures/export_pair.ps.dxil"));
+    let mut d = pair_desc(vs, &ps);
+    let mut keys = Vec::new();
+    for blended in [false, true] {
+        d.blend.RenderTarget[0].BlendEnable = i32::from(blended);
+        let p = GraphicsPipeline::new_with_pso_opts(root(), &d, "paired alpha", true, true, false)
+            .unwrap();
+        let ps = p.ps.as_ref().unwrap();
+        assert_eq!((p.vs.producer, ps.producer), (producer, producer));
+        keys.push(ps.key);
+        if producer.is_native() {
+            let StageInfo::LinkedFragment { outputs, .. } = ps.reflection.info else { panic!() };
+            assert_eq!(outputs.unspecified_alpha, u8::from(blended));
+            assert_eq!(outputs.float_bits_to_uint, 0);
+            assert_eq!(outputs.colors[0].unwrap().mask, if blended { 9 } else { 1 });
+            assert_eq!(outputs.colors[1].unwrap().mask, if blended { 11 } else { 3 });
+        }
+        draw_and_compare(Arc::new(p), Case::Pair { blended });
+        if blended && !replay {
+            archive_round_trip(&dir.join("pair"), &d);
+        }
+    }
+    assert_eq!(keys[0] != keys[1], producer.is_native());
 }
 
 pub(super) fn capture(dir: &Path, vs: &[u8], ps: &[u8], native: bool) {
@@ -61,16 +133,28 @@ pub(super) fn capture(dir: &Path, vs: &[u8], ps: &[u8], native: bool) {
     assert!(expected.is_empty());
 }
 
-pub(super) fn reference_bits(vs: &[u8]) {
+pub(super) fn bits(dir: &Path, replay: bool, vs: &[u8], producer: ShaderProducer) {
     let ps = signed(include_bytes!("../fixtures/export_bits.ps.dxil"));
     let mut d = desc(vs, &ps);
     d.rtv_formats = vec![R32_UINT];
-    let p = GraphicsPipeline::new_with_pso_opts(root(), &d, "reference bitcast", true, true, false)
+    let p = GraphicsPipeline::new_with_pso_opts(root(), &d, "integer bitcast", true, true, false)
         .unwrap();
-    assert_eq!(p.vs.producer, ShaderProducer::Msc);
-    assert_eq!(p.ps.as_ref().unwrap().producer, ShaderProducer::Msc);
-    draw_and_compare(Arc::new(p), Case::ReferenceBits);
-    eprintln!("reference integer export preserved -0, infinity, NaN payload and -1.5");
+    let ps = p.ps.as_ref().unwrap();
+    assert_eq!((p.vs.producer, ps.producer), (producer, producer));
+    if producer.is_native() {
+        let StageInfo::LinkedFragment { outputs, .. } = ps.reflection.info else { panic!() };
+        assert_eq!(outputs.float_bits_to_uint, 1);
+        assert_eq!(outputs.unspecified_alpha, 0);
+        assert_eq!(
+            outputs.colors[0],
+            Some(FragmentTarget { component: C::Uint, mask: 1, width: 1 })
+        );
+    }
+    draw_and_compare(Arc::new(p), Case::Bits);
+    if !replay {
+        archive_round_trip(&dir.join("bits"), &d);
+    }
+    eprintln!("{producer:?} integer export preserved -0, infinity, NaN payload and -1.5");
 }
 
 pub(super) fn run(dir: &Path, replay: bool, vs: &[u8]) {
@@ -107,6 +191,8 @@ pub(super) fn run(dir: &Path, replay: bool, vs: &[u8]) {
         assert!(discards && !outputs.coverage);
         assert_eq!(outputs.depth, FragmentDepth::Any);
         assert_eq!(outputs.colors, colors);
+        assert_eq!(outputs.unspecified_alpha, u8::from(matches!(case, Case::MissingAlpha)));
+        assert_eq!(outputs.float_bits_to_uint, 0);
         draw_and_compare(Arc::new(p), case);
         if !replay {
             archive_round_trip(&dir.join(name), d);
@@ -122,9 +208,7 @@ pub(super) fn run(dir: &Path, replay: bool, vs: &[u8]) {
     }
     d.blend.RenderTarget[0].DestBlend = blend::INV_SRC_ALPHA;
     d.blend.RenderTarget[0].RenderTargetWriteMask = 5;
-    if strict {
-        rejection(&d, "needs lanes");
-    }
+    check("missing-alpha", Case::MissingAlpha, &d, &[(0, C::Float, 13, 4), (2, C::Uint, 1, 1)]);
     // MAX ignores the source-alpha factor. Red and blue survive, green and
     // alpha must retain the clear value even though green was declared.
     d.blend.RenderTarget[0].BlendOp = 5;
@@ -184,6 +268,7 @@ fn effects(vs: &[u8]) {
 }
 
 fn draw_and_compare(p: Arc<GraphicsPipeline>, case: Case) {
+    let producer = p.ps.as_ref().unwrap().producer;
     let mut vertices = Vec::new();
     for [x, y] in [[-1f32, -1.], [3., -1.], [-1., 3.]] {
         vertices.extend([x.to_bits(), y.to_bits(), 0xff00ffff]);
@@ -236,7 +321,7 @@ fn draw_and_compare(p: Arc<GraphicsPipeline>, case: Case) {
     list.gfx_root.set_root_signature(p.rs.clone()).unwrap();
     list.set_graphics_pipeline(p);
     list.gfx.topology = d3d::TRIANGLELIST;
-    let params = if matches!(case, Case::ReferenceBits) { PROBE } else { TINT.map(f32::to_bits) };
+    let params = if matches!(case, Case::Bits) { PROBE } else { TINT.map(f32::to_bits) };
     list.gfx_root.set_constants(0, 0, &params).unwrap();
     const BYTES: u64 = (4 * N * N) as u64;
     let effects = matches!(case, Case::Effects).then(|| {
@@ -287,7 +372,7 @@ fn draw_and_compare(p: Arc<GraphicsPipeline>, case: Case) {
         .unwrap();
     }
     list.close().unwrap();
-    q.submit(&[&list.cb]);
+    q.try_submit(&[&list.cb]).expect("admit graphics bindings");
     q.wait_idle();
     if let Some((_, out)) = &effects {
         let words = out.buffer().unwrap().contents().as_ptr().cast::<u32>();
@@ -297,10 +382,36 @@ fn draw_and_compare(p: Arc<GraphicsPipeline>, case: Case) {
         }
     }
     let src = rb.buffer().unwrap().contents().as_ptr().cast::<u32>();
+    let mut alpha_differences = 0;
     for (i, (slot, format, _)) in read.iter().enumerate() {
         for y in 0..N {
             for x in 0..N {
                 let live = x >= 4;
+                if let Case::Pair { blended } = case {
+                    let lanes = slot + 1;
+                    let index = (i * size as usize + (y * PITCH) as usize) / 2 + x as usize * lanes;
+                    let got =
+                        unsafe { std::slice::from_raw_parts(src.cast::<u16>().add(index), lanes) };
+                    // Exact dyadic values. Compare both unblended sources first,
+                    // then blend each against 0.5 with its own alpha.
+                    let red = if y < 4 { 0.125 } else { 0.875 };
+                    let alpha = if *slot == 0 { 0.0 } else { TINT[(x & 3) as usize] };
+                    for (lane, &source) in [red, 0.75][..lanes].iter().enumerate() {
+                        let expected =
+                            if blended { source * alpha + 0.5 * (1.0 - alpha) } else { source };
+                        // All expected values are positive, normal and exactly representable in f16.
+                        let bits = expected.to_bits();
+                        assert_eq!(bits & 0x1fff, 0);
+                        let half = ((bits - (112 << 23)) >> 13) as u16;
+                        if blended && *slot == 0 && !producer.is_native() {
+                            // A different driver can choose a different unspecified alpha.
+                            alpha_differences += usize::from(got[lane] != half);
+                        } else {
+                            assert_eq!(got[lane], half, "slot {slot} lane {lane} ({x},{y})");
+                        }
+                    }
+                    continue;
+                }
                 if *format == A8_UNORM {
                     let index = i * size as usize + (y * PITCH + x) as usize;
                     let byte = unsafe { *src.cast::<u8>().add(index) };
@@ -314,12 +425,16 @@ fn draw_and_compare(p: Arc<GraphicsPipeline>, case: Case) {
                     RGBA16_FLOAT if live && matches!(case, Case::Add) => {
                         &[0x3c00_3a00, 0x3800_3d00]
                     }
+                    // ONE + INV_SRC_ALPHA, A chosen as +0. Only R and B are stored.
+                    RGBA16_FLOAT if live && matches!(case, Case::MissingAlpha) => {
+                        &[0x3800_3a00, 0x3800_3d00]
+                    }
                     RGBA16_FLOAT if live && matches!(case, Case::Max) => {
                         &[0x3600_3600, 0x3600_3a00]
                     }
                     RGBA16_FLOAT if matches!(case, Case::Max) => &[0x3600_3600; 2],
                     RGBA16_FLOAT => &[0x3800_3800; 2],
-                    R32_UINT if matches!(case, Case::ReferenceBits) => &[PROBE[(x & 3) as usize]],
+                    R32_UINT if matches!(case, Case::Bits) => &[PROBE[(x & 3) as usize]],
                     R32_UINT if live && *slot == 2 => &[0x8765_4320 + x],
                     R32_UINT => &[3],
                     RGBA32_FLOAT => &[half; 4],
@@ -336,5 +451,8 @@ fn draw_and_compare(p: Arc<GraphicsPipeline>, case: Case) {
                 assert_eq!(actual, expected, "attachment {slot}, format {format}, ({x},{y})");
             }
         }
+    }
+    if matches!(case, Case::Pair { blended: true }) {
+        eprintln!("{producer:?} paired blend matched explicit alpha, {alpha_differences}/{} differences from +0 on the unspecified slot", N * N);
     }
 }

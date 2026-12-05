@@ -28,31 +28,91 @@ impl FragmentTarget {
     pub(crate) fn valid(self) -> bool {
         (1..=4).contains(&self.width) && self.mask >> self.width == 0
     }
+}
+
+/// Two requests can have identical Metal fields yet accept different source
+/// signatures. In particular R8_UINT and R32_UINT both use a scalar uint, and
+/// a blend factor can require alpha even when alpha storage is masked off.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct FragmentProjection {
+    pub colors: FragmentTargets,
+    /// Slots whose live RGB equation reads alpha without storing alpha.
+    pub blend_alpha_only: u8,
+    /// Slots with precisely DXGI_FORMAT_R32_UINT storage.
+    pub r32_uint: u8,
+}
+
+impl From<FragmentTargets> for FragmentProjection {
+    fn from(colors: FragmentTargets) -> Self {
+        Self {
+            colors,
+            ..Self::default()
+        }
+    }
+}
+
+impl FragmentProjection {
+    /// Class mismatches are invalid even on a masked slot. A caller can
+    /// distinguish those from a missing lane before attempting the link.
+    pub fn accepts(&self, slot: usize, component: FragmentComponent) -> bool {
+        self.colors.get(slot).copied().flatten().is_some_and(|t| {
+            t.component == component
+                || (component == FragmentComponent::Float
+                    && t.component == FragmentComponent::Uint
+                    && t.width == 1
+                    && self.r32_uint & (1 << slot) != 0)
+        })
+    }
 
     /// Link one declared source register. An entirely undeclared register
     /// leaves its attachment untouched, regardless of the output write mask.
-    pub fn export(
-        self,
-        slot: u32,
+    /// Keep the declaration separate from the write proof. Never use the
+    /// unspecified-alpha rule to fill a declared but conditionally written lane.
+    pub fn link_color(
+        &self,
+        outputs: &mut FragmentOutputs,
+        slot: usize,
         component: FragmentComponent,
+        declared: u8,
         available: u8,
-    ) -> Result<Option<Self>, String> {
-        if !self.valid() {
-            return Err(format!("invalid SV_Target{slot} mask or width"));
+    ) -> Result<(), String> {
+        let Some(&target) = self.colors.get(slot) else {
+            return Err(format!("invalid SV_Target{slot}"));
+        };
+        validate_slot(slot, target, self.blend_alpha_only, self.r32_uint)?;
+        let Some(target) = target else { return Ok(()) };
+        if !matches!(declared, 1 | 3 | 7 | 15) || available & !declared != 0 {
+            return Err(format!("invalid SV_Target{slot} source masks"));
         }
-        if self.component != component {
+        if outputs.colors[slot].is_some() {
+            return Err(format!("duplicate SV_Target{slot}"));
+        }
+        if !self.accepts(slot, component) {
             return Err(format!(
                 "SV_Target{slot} is {component:?}, attachment needs {:?}",
-                self.component
+                target.component
             ));
         }
-        if self.mask & !available != 0 {
+        if target.mask == 0 {
+            return Ok(());
+        }
+        let bit = 1 << slot;
+        let missing_alpha = self.blend_alpha_only & bit != 0 && declared & 8 == 0;
+        let required = source_mask(target.mask, missing_alpha);
+        if required & !available != 0 {
             return Err(format!(
                 "SV_Target{slot} needs lanes {:#x} for writes and blending, available {available:#x}",
-                self.mask
+                target.mask
             ));
         }
-        Ok((self.mask != 0).then_some(self))
+        outputs.colors[slot] = Some(target);
+        if missing_alpha {
+            outputs.unspecified_alpha |= bit;
+        }
+        if component != target.component {
+            outputs.float_bits_to_uint |= bit;
+        }
+        Ok(())
     }
 }
 
@@ -72,6 +132,29 @@ pub struct FragmentOutputs {
     pub colors: FragmentTargets,
     pub depth: FragmentDepth,
     pub coverage: bool,
+    /// Slot bits where the RGB equation consumes an undeclared source alpha.
+    /// D3D leaves this value unspecified. The native entry exports +0.0 there.
+    pub unspecified_alpha: u8,
+    /// Slot bits where a float32 source exports its raw red bits to R32_UINT.
+    /// This follows MSC's raw register interpretation.
+    pub float_bits_to_uint: u8,
+}
+
+impl FragmentOutputs {
+    /// Original stores that must reach every surviving return. An unspecified
+    /// blend input still appears in the emitted field's mask.
+    pub(crate) fn source_mask(&self, slot: usize) -> u8 {
+        let mask = self.colors[slot].map_or(0, |t| t.mask);
+        source_mask(mask, self.unspecified_alpha & (1 << slot) != 0)
+    }
+}
+
+fn source_mask(mask: u8, unspecified_alpha: bool) -> u8 {
+    if unspecified_alpha {
+        mask & !8
+    } else {
+        mask
+    }
 }
 
 pub(crate) fn integer_mask(targets: &FragmentTargets) -> u8 {
@@ -84,11 +167,44 @@ pub(crate) fn integer_mask(targets: &FragmentTargets) -> u8 {
     mask
 }
 
-pub(crate) fn validate(targets: &FragmentTargets, int_rt_mask: u8) -> Result<(), String> {
-    if targets.iter().flatten().any(|t| !t.valid()) {
+pub(crate) fn validate_fields(
+    colors: &FragmentTargets,
+    blend_alpha_only: u8,
+    r32_uint: u8,
+) -> Result<(), String> {
+    for (i, &color) in colors.iter().enumerate() {
+        validate_slot(i, color, blend_alpha_only, r32_uint)?;
+    }
+    Ok(())
+}
+
+fn validate_slot(
+    i: usize,
+    color: Option<FragmentTarget>,
+    blend_alpha_only: u8,
+    r32_uint: u8,
+) -> Result<(), String> {
+    if color.is_some_and(|t| !t.valid()) {
         return Err("invalid native fragment lane mask or width".into());
     }
-    if integer_mask(targets) != int_rt_mask {
+    if blend_alpha_only & (1 << i) != 0
+        && !color.is_some_and(|t| {
+            t.component == FragmentComponent::Float && t.mask & 8 != 0 && t.mask & 7 != 0
+        })
+    {
+        return Err(format!("invalid blend alpha input for SV_Target{i}"));
+    }
+    if r32_uint & (1 << i) != 0
+        && !color.is_some_and(|t| t.component == FragmentComponent::Uint && t.width == 1)
+    {
+        return Err(format!("invalid R32_UINT export for SV_Target{i}"));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate(targets: &FragmentProjection, int_rt_mask: u8) -> Result<(), String> {
+    validate_fields(&targets.colors, targets.blend_alpha_only, targets.r32_uint)?;
+    if integer_mask(&targets.colors) != int_rt_mask {
         return Err("native fragment targets disagree with int_rt_mask".into());
     }
     Ok(())

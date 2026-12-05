@@ -838,7 +838,7 @@ mod tests {
         slots[2] = Some(FragmentTarget { component: FragmentComponent::Sint, mask: 1, width: 1 });
         assert_eq!(o, CompileOptions {
             int_rt_mask: 0b110,
-            native_fragment: Some(slots),
+            native_fragment: Some(slots.into()),
             ..Default::default()
         });
         d.RenderTarget[0] = rt(blend::ONE, blend::INV_SRC1_COLOR, 1);

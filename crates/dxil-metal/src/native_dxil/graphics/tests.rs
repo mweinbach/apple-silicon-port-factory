@@ -3,10 +3,87 @@ use crate::dxbc::{Container, FOURCC_DXIL};
 
 // Mutate parsed IR to exercise cases DXC deliberately does not produce.
 fn fragment() -> Shader {
-    let bytes = include_bytes!("../../../tests/fixtures/native_graphics_system.ps.dxil");
+    import(include_bytes!(
+        "../../../tests/fixtures/native_graphics_system.ps.dxil"
+    ))
+}
+
+fn import(bytes: &[u8]) -> Shader {
     let c = Container::parse(bytes).unwrap();
     let bits = crate::bitcode::dxil_part_bitcode(c.part(FOURCC_DXIL).unwrap()).unwrap();
     decode::import(&stream::module(bits).unwrap(), &c, c.program().unwrap()).unwrap()
+}
+
+#[test]
+fn declared_blend_alpha_still_needs_a_store_and_dropped_lanes_still_need_valid_columns() {
+    use crate::{FragmentComponent, FragmentProjection, FragmentTarget};
+    let mut ir = import(include_bytes!(
+        "../../../tests/fixtures/native_graphics.ps.dxil"
+    ));
+    let mut projection = FragmentProjection::default();
+    projection.colors[0] = Some(FragmentTarget {
+        component: FragmentComponent::Float,
+        mask: 9,
+        width: 4,
+    });
+    projection.blend_alpha_only = 1;
+    ir.graphics
+        .as_mut()
+        .unwrap()
+        .project_outputs(&projection)
+        .unwrap();
+    let ps = ir.graphics.as_ref().unwrap();
+    assert_eq!(ps.linked.unwrap().unspecified_alpha, 0);
+    ps.check_stage(&ir).unwrap();
+    let index = ir.blocks[0]
+        .code
+        .iter()
+        .position(|i| {
+            matches!(i.op, Op::Dx { opcode: 5, .. })
+                && ir.uint(i.args[0]) == Ok(0)
+                && ir.uint(i.args[2]) == Ok(3)
+        })
+        .unwrap();
+    ir.blocks[0].code.remove(index);
+    let err = ps.check_stage(&ir).unwrap_err();
+    assert!(
+        matches!(&err, Error::Unsupported(s) if s.contains("incomplete SV_TARGET0")),
+        "{err}"
+    );
+
+    projection.colors[0] = Some(FragmentTarget {
+        component: FragmentComponent::Uint,
+        mask: 1,
+        width: 1,
+    });
+    projection.blend_alpha_only = 0;
+    projection.r32_uint = 1;
+    ir.graphics
+        .as_mut()
+        .unwrap()
+        .project_outputs(&projection)
+        .unwrap();
+    let ps = ir.graphics.as_ref().unwrap();
+    ps.check_stage(&ir).unwrap();
+    let green = ir.blocks[0]
+        .code
+        .iter()
+        .position(|i| {
+            matches!(i.op, Op::Dx { opcode: 5, .. })
+                && ir.uint(i.args[0]) == Ok(0)
+                && ir.uint(i.args[2]) == Ok(1)
+        })
+        .unwrap();
+    ir.blocks[0].code[green].args[2] = ir.values.len();
+    ir.values.push(Value {
+        ty: BYTE,
+        data: Data::Bits(4),
+    });
+    let err = ps.check_stage(&ir).unwrap_err();
+    assert!(
+        matches!(&err, Error::Invalid(s) if s.contains("column 4 outside")),
+        "{err}"
+    );
 }
 
 #[test]

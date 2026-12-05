@@ -1,9 +1,39 @@
-use super::{bad, Error, Reader, StageInfo};
-use crate::{FragmentComponent, FragmentDepth, FragmentOutputs, FragmentTarget, FragmentTargets};
+use super::{bad, Error, Reader, StageInfo, Writer};
+use crate::{
+    FragmentComponent, FragmentDepth, FragmentOutputs, FragmentProjection, FragmentTarget,
+    FragmentTargets,
+};
 
-pub(super) const OPTIONS_V1: u32 = u32::from_le_bytes(*b"PS01");
+const OPTIONS_V1: u32 = u32::from_le_bytes(*b"PS01");
+const OPTIONS_V2: u32 = u32::from_le_bytes(*b"PS02");
 
-pub(super) fn targets(r: &mut Reader<'_>) -> Result<FragmentTargets, Error> {
+pub(super) fn put_projection(w: &mut Writer, p: &FragmentProjection) {
+    if p.blend_alpha_only != 0 || p.r32_uint != 0 {
+        w.u32(OPTIONS_V2).u8(p.blend_alpha_only).u8(p.r32_uint);
+    } else {
+        w.u32(OPTIONS_V1);
+    }
+    w.buf.extend_from_slice(&crate::fragment::encode(&p.colors));
+}
+
+pub(super) fn projection(
+    r: &mut Reader<'_>,
+    first: u32,
+) -> Result<(Option<FragmentProjection>, u32), Error> {
+    let (blend_alpha_only, r32_uint) = match first {
+        OPTIONS_V1 => (0, 0),
+        OPTIONS_V2 => (r.u8()?, r.u8()?),
+        family => return Ok((None, family)),
+    };
+    let projection = FragmentProjection {
+        colors: targets(r)?,
+        blend_alpha_only,
+        r32_uint,
+    };
+    Ok((Some(projection), r.u32()?))
+}
+
+fn targets(r: &mut Reader<'_>) -> Result<FragmentTargets, Error> {
     let mut slots = [None; 8];
     for slot in &mut slots {
         let (kind, mask, width) = (r.u8()?, r.u8()?, r.u8()?);
@@ -27,8 +57,12 @@ pub(super) fn targets(r: &mut Reader<'_>) -> Result<FragmentTargets, Error> {
     Ok(slots)
 }
 
-pub(super) fn reflection(r: &mut Reader<'_>) -> Result<StageInfo, Error> {
+pub(super) fn reflection(r: &mut Reader<'_>, extended: bool) -> Result<StageInfo, Error> {
+    let (unspecified_alpha, float_bits_to_uint) =
+        if extended { (r.u8()?, r.u8()?) } else { (0, 0) };
     let colors = targets(r)?;
+    crate::fragment::validate_fields(&colors, unspecified_alpha, float_bits_to_uint)
+        .map_err(|s| bad(&s))?;
     if colors.iter().flatten().any(|t| t.mask == 0) {
         return Err(bad("empty emitted fragment target"));
     }
@@ -49,6 +83,8 @@ pub(super) fn reflection(r: &mut Reader<'_>) -> Result<StageInfo, Error> {
             colors,
             depth,
             coverage: flag()?,
+            unspecified_alpha,
+            float_bits_to_uint,
         },
         discards: flag()?,
     })
@@ -57,7 +93,7 @@ pub(super) fn reflection(r: &mut Reader<'_>) -> Result<StageInfo, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wire::{get_options, get_reflection, put_options, put_reflection, Writer};
+    use crate::wire::{get_options, get_reflection, put_options, put_reflection};
     use crate::{CompileOptions, CompileRequest, ShaderReflection, ShaderStage};
     use FragmentComponent::{Float, Sint, Uint};
 
@@ -83,7 +119,7 @@ mod tests {
         let mut slots = [None; 8];
         slots[0] = field(Float, 7, 4);
         slots[3] = field(Sint, 0, 2);
-        opts.native_fragment = Some(slots);
+        opts.native_fragment = Some(slots.into());
         let mut w = Writer::default();
         put_options(&mut w, &opts);
         assert_eq!(&w.buf[..4], b"PS01");
@@ -120,6 +156,7 @@ mod tests {
             colors,
             depth: FragmentDepth::LessEqual,
             coverage: true,
+            ..Default::default()
         };
         let info = StageInfo::LinkedFragment {
             outputs,
@@ -141,11 +178,106 @@ mod tests {
 
         let mut payload = crate::fragment::encode(&colors).to_vec();
         payload.extend([2, 1, 1]);
-        assert_eq!(reflection(&mut Reader::new(&payload)).unwrap(), info);
+        assert_eq!(reflection(&mut Reader::new(&payload), false).unwrap(), info);
         for (i, byte) in [(7, 0), (24, 4), (25, 2), (26, 2)] {
             let mut bad = payload.clone();
             bad[i] = byte;
-            assert!(reflection(&mut Reader::new(&bad)).is_err());
+            assert!(reflection(&mut Reader::new(&bad), false).is_err());
+        }
+    }
+
+    #[test]
+    fn projection_and_actual_specializations_survive_wire_and_reject_wrong_slots() {
+        let mut colors = [None; 8];
+        colors[1] = field(Float, 9, 4);
+        colors[4] = field(Uint, 1, 1);
+        let projection = FragmentProjection {
+            colors,
+            blend_alpha_only: 2,
+            r32_uint: 16,
+        };
+        let opts = CompileOptions {
+            int_rt_mask: 16,
+            native_fragment: Some(projection),
+            ..Default::default()
+        };
+        let mut w = Writer::default();
+        put_options(&mut w, &opts);
+        assert_eq!(&w.buf[..6], b"PS02\x02\x10");
+        assert_eq!(get_options(&mut Reader::new(&w.buf)).unwrap(), opts);
+        for (i, byte) in [(4, 1), (5, 2), (10, 8), (20, 2)] {
+            let mut bad = w.buf.clone();
+            bad[i] = byte;
+            assert!(get_options(&mut Reader::new(&bad)).is_err(), "byte {i}");
+        }
+
+        let mut outputs = FragmentOutputs::default();
+        projection.link_color(&mut outputs, 1, Float, 1, 1).unwrap();
+        projection
+            .link_color(&mut outputs, 4, Float, 15, 1)
+            .unwrap();
+        assert_eq!(outputs.colors, colors);
+        assert_eq!(
+            (outputs.unspecified_alpha, outputs.float_bits_to_uint),
+            (2, 16)
+        );
+        let r = ShaderReflection {
+            stage: ShaderStage::Fragment,
+            function_name: "pixel".into(),
+            resources: vec![],
+            needs_function_constants: false,
+            function_constants: vec![],
+            info: StageInfo::LinkedFragment {
+                outputs,
+                discards: false,
+            },
+            json: String::new(),
+        };
+        let mut w = Writer::default();
+        put_reflection(&mut w, &r);
+        assert_eq!(get_reflection(&mut Reader::new(&w.buf)).unwrap(), r);
+        for n in 0..w.buf.len() {
+            assert!(get_reflection(&mut Reader::new(&w.buf[..n])).is_err());
+        }
+        for flags in [[1, 16], [16, 16], [2, 2], [2, 8]] {
+            let mut payload = flags.to_vec();
+            payload.extend(crate::fragment::encode(&colors));
+            payload.extend([0; 3]);
+            assert!(reflection(&mut Reader::new(&payload), true).is_err());
+        }
+    }
+
+    #[test]
+    fn same_metal_fields_with_different_input_rules_only_split_native_keys() {
+        let mut colors = [None; 8];
+        colors[0] = field(Float, 9, 4);
+        colors[3] = field(Uint, 1, 1);
+        let mut keys = std::collections::HashSet::new();
+        let plain = CompileOptions {
+            int_rt_mask: 8,
+            ..Default::default()
+        };
+        let old = CompileRequest::new(b"pixel", None, &plain);
+        for blend_alpha_only in [0, 1] {
+            for r32_uint in [0, 8] {
+                let opts = CompileOptions {
+                    native_fragment: Some(FragmentProjection {
+                        colors,
+                        blend_alpha_only,
+                        r32_uint,
+                    }),
+                    ..plain.clone()
+                };
+                let req = CompileRequest::new(b"pixel", None, &opts);
+                assert_eq!(req.cache_key("msc"), old.cache_key("msc"));
+                for ns in [
+                    "",
+                    "pf2-native-00000000000000000000000000000000",
+                    "pf2-mixed-00000000000000000000000000000000",
+                ] {
+                    assert!(keys.insert(req.cache_key(ns)));
+                }
+            }
         }
     }
 
@@ -180,7 +312,7 @@ mod tests {
                     ..Default::default()
                 };
                 let linked = CompileOptions {
-                    native_fragment: Some(colors),
+                    native_fragment: Some(colors.into()),
                     ..old.clone()
                 };
                 let ps = CompileRequest::new(b"pixel", None, &linked);

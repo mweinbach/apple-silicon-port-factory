@@ -213,7 +213,7 @@ pub(super) fn render(pso: Arc<GraphicsPipeline>, draw: Draw, vertices: Vertices)
     )
     .unwrap();
     list.close().unwrap();
-    q.submit(&[&list.cb]);
+    q.try_submit(&[&list.cb]).expect("admit graphics bindings");
     q.wait_idle();
     let pixels = rb.buffer().unwrap().contents().as_ptr().cast::<u8>();
     for y in 0..N {
@@ -222,7 +222,7 @@ pub(super) fn render(pso: Arc<GraphicsPipeline>, draw: Draw, vertices: Vertices)
                 let bits = unsafe {
                     pixels.add((y * PITCH + 4 * x) as usize).cast::<u32>().read_unaligned()
                 };
-                assert_eq!(bits, 0.5f32.to_bits(), "MSC R32_UINT ({x},{y}) = {bits:#010x}");
+                assert_eq!(bits, 0.5f32.to_bits(), "R32_UINT ({x},{y}) = {bits:#010x}");
                 continue;
             }
             let pixel = unsafe {
