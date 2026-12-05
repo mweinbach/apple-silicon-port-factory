@@ -35,6 +35,7 @@ mod request;
 mod stream;
 pub mod tessellation;
 mod texture;
+mod tiles;
 mod typed_buffer;
 mod unsigned64;
 mod verify;
@@ -52,6 +53,7 @@ pub use overwrite::{ImageOffset, ImageStore, ImageStores};
 pub use raster_order::requires_raster_order;
 pub(crate) use raster_order::validate_bindings as validate_ordered_bindings;
 pub use ray_query::ACCELERATION_STRUCTURE_MSL;
+pub use tiles::TiledStores;
 pub use wave::ComputeWaveRequirement;
 
 use crate::{dxbc, CompileRequest, ShaderReflection, ShaderStage, StageInfo};
