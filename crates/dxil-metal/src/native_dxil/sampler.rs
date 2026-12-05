@@ -163,9 +163,7 @@ pub(super) fn valid_slot(spatial: u64, word: u32, comparison: bool) -> bool {
         return false;
     }
     let address: [u32; 3] = std::array::from_fn(|i| (((spatial >> (2 + i * 3)) & 7) as u32) ^ 3);
-    if address.iter().any(|a| !(1..=5).contains(a))
-        || (border != 0 && !address.contains(&4))
-    {
+    if address.iter().any(|a| !(1..=5).contains(a)) || (border != 0 && !address.contains(&4)) {
         return false;
     }
     if !exact(word) {

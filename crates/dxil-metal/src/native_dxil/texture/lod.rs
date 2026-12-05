@@ -180,7 +180,11 @@ pub(super) fn emit(
             .as_deref()
             .map_or(("false", "0.0f"), |m| ("true", m));
         writeln!(s, "        if (pf_packed) {{").unwrap();
-        writeln!(s, "          auto pf_tex = t.tex; ulong pf_state = smp.spatial;").unwrap();
+        writeln!(
+            s,
+            "          auto pf_tex = t.tex; ulong pf_state = smp.spatial;"
+        )
+        .unwrap();
         dim.packed_fetch(s, &spatial, &offset, &extra, filter_line);
         let empty = if dim.cube && minimum.is_some() {
             // The original packed cube tag has no component mapping.

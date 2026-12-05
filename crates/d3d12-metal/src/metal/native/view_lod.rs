@@ -329,8 +329,7 @@ impl Limits {
             };
             match c.source {
                 Source::Static(ref saved) => {
-                    check(c.access.binding, saved.entry, None)
-                        .map_err(|e| c.diagnostic(e))?;
+                    check(c.access.binding, saved.entry, None).map_err(|e| c.diagnostic(e))?;
                 }
                 Source::Table { heap, table } => {
                     for (index, address, slot) in

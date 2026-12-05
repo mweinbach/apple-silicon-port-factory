@@ -386,9 +386,7 @@ impl Selection {
                 let Source::Table { heap, table } = c.source else {
                     return Err("missing original descriptor table".into());
                 };
-                for (i, _, slot) in
-                    live.slots(heap, table, &c.access, c.required_slots, keep)?
-                {
+                for (i, _, slot) in live.slots(heap, table, &c.access, c.required_slots, keep)? {
                     if i >= count {
                         return Err("projected slot outside the admitted ranges".into());
                     }
