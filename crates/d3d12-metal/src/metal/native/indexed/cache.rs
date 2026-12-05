@@ -129,6 +129,7 @@ impl<'a> Cache<'a> {
                     indexed_draw: None,
                     cube_samplers: None,
                     packed_samplers: None,
+                    float16_filter: false,
                     ..a.clone()
                 },
             };

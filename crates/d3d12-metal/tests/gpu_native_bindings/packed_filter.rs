@@ -488,6 +488,7 @@ fn pairs(q: &Queue) {
         };
         for row in rows {
             row.packed_samplers = None;
+            row.float16_filter = false;
             row.heap_lod_samplers = Box::default();
         }
         p.pso = Arc::new(legacy);

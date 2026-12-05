@@ -18,6 +18,19 @@ pub(super) fn name((class, register): Key) -> String {
 }
 
 impl Binding {
+    pub(super) fn float_image(&self) -> bool {
+        use super::Scalar::Float;
+        self.class == Class::Srv
+            && self.read
+            && !self.write
+            && matches!(
+                self.resource,
+                Resource::Texture2D(Float)
+                    | Resource::Texture2DArray(Float)
+                    | Resource::TextureCube(Float)
+            )
+    }
+
     pub(super) fn reflect(&self) -> ResourceLocation {
         let (top_level_offset, size_bytes) = match self.location {
             Location::Table { offset, .. }
@@ -39,6 +52,40 @@ impl Binding {
             size_bytes,
             name: name((self.class, self.register)),
         }
+    }
+}
+
+impl super::ir::Program {
+    pub(super) fn link_samples(&self, rows: &mut [Binding]) -> Result<(), Error> {
+        use super::{
+            ir::Op,
+            memory::{Action, Memory, Sample, Target},
+        };
+        if !rows.iter().any(|b| b.resource == Resource::Sampler) {
+            return Ok(());
+        }
+        let mut masks = std::collections::BTreeMap::new();
+        for i in &self.code {
+            if let Op::Memory(Memory {
+                target: Target::Binding(image),
+                action: Action::Sample { sampler, mode, .. },
+                ..
+            }) = &i.op
+            {
+                if !matches!(mode, Sample::Gather(..)) {
+                    *masks.entry(image.1).or_insert(0u16) |= 1u16
+                        .checked_shl(sampler.1)
+                        .ok_or_else(|| Invalid("DXBC sampler register".into()))?;
+                }
+            }
+        }
+        for b in rows.iter_mut().filter(|b| b.float_image()) {
+            b.filter_samplers = Some(masks.remove(&b.register).unwrap_or(0));
+        }
+        if !masks.is_empty() {
+            return Err(Invalid("missing DXBC filter image".into()));
+        }
+        super::check_filter_links(rows)
     }
 }
 

@@ -190,7 +190,8 @@ pub fn matches_optimized_access(
     root: &RootSignature,
     rows: &[ResourceAccess],
 ) -> Result<bool> {
-    Ok(compute_access(dxil, root, Some(super::Passes::default()))? == rows)
+    let mut source = compute_access(dxil, root, Some(super::Passes::default()))?;
+    Ok(super::packed_filter::match_consumers(&mut source, rows))
 }
 
 fn compute_access(

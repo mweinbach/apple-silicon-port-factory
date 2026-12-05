@@ -193,6 +193,7 @@ fn missing_sampler_proof(d: &Draw, legacy: bool) {
         // Exercise the older floor-only contract independently.
         for row in rows {
             row.packed_samplers = None;
+            row.float16_filter = false;
         }
         "inconsistent resource minimum links"
     } else {

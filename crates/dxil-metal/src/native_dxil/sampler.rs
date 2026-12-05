@@ -62,8 +62,8 @@ pub(super) fn valid(word: u32) -> bool {
 
 // A strict sampler's second word stores the two spatial filter bits
 // (point, linear, mag only, min only), then three 3-bit address modes
-// and a white-border bit. XOR clamp so old all-clamp cube samplers keep
-// their original 0/1 encoding. Alpha defaults to one on RG11B10_FLOAT.
+// and a five-bit border code. XOR clamp so old all-clamp cube samplers
+// keep their original 0/1 encoding.
 // Comparison samplers never take this path.
 const EXACT: u32 = 0x4e00_0000;
 
@@ -78,6 +78,22 @@ pub fn native_words(
     max: f32,
     address: [u32; 3],
     white: bool,
+) -> (u64, u32) {
+    native_border_words(filter, anisotropy, min, max, address, [f32::from(white); 4])
+}
+
+/// The renderer separately verifies that a used border is one of Metal's
+/// three colors. Preserve the sign of each zero in the D3D declaration.
+/// Zero and one retain the original transparent black and white codes.
+/// Otherwise odd codes carry a nonempty sign mask for transparent black.
+/// Even codes carry the RGB sign mask plus one for opaque black.
+pub fn native_border_words(
+    filter: u32,
+    anisotropy: u32,
+    min: f32,
+    max: f32,
+    address: [u32; 3],
+    border: [f32; 4],
 ) -> (u64, u32) {
     let limits = limits(filter, anisotropy, min, max);
     if filter & 0x80 != 0 {
@@ -106,7 +122,22 @@ pub fn native_words(
     for (i, a) in address.into_iter().enumerate() {
         spatial |= u64::from(a ^ 3) << (2 + 3 * i);
     }
-    spatial |= u64::from(white && address.contains(&4)) << 11;
+    if address.contains(&4) {
+        let mut signs = 0;
+        for (i, c) in border.into_iter().enumerate() {
+            signs |= u64::from(c.is_sign_negative()) << i;
+        }
+        let code = if border == [1.; 4] {
+            1
+        } else if border == [0., 0., 0., 1.] {
+            2 * (signs + 1)
+        } else if signs != 0 {
+            2 * signs + 1
+        } else {
+            0
+        };
+        spatial |= code << 11;
+    }
     if let Some(limits) = limits {
         return (spatial, limits);
     }
@@ -127,17 +158,18 @@ pub(super) fn valid_slot(spatial: u64, word: u32, comparison: bool) -> bool {
     if word == 0 || comparison {
         return spatial == 0 && (word == 0 || valid(word));
     }
-    if spatial & 0xf000 != 0 {
+    let border = (spatial >> 11) & 31;
+    if border & 1 == 0 && border > 16 {
         return false;
     }
     let address: [u32; 3] = std::array::from_fn(|i| (((spatial >> (2 + i * 3)) & 7) as u32) ^ 3);
     if address.iter().any(|a| !(1..=5).contains(a))
-        || (spatial & 0x800 != 0 && !address.contains(&4))
+        || (border != 0 && !address.contains(&4))
     {
         return false;
     }
     if !exact(word) {
-        return spatial < 4096 && spatial & 3 <= 1 && valid(word);
+        return spatial < 65536 && spatial & 3 <= 1 && valid(word);
     }
     let min = f32::from_bits((spatial >> 16) as u32);
     let max = f32::from_bits((word << 16) | (spatial >> 48) as u32);
@@ -154,7 +186,7 @@ pub(super) fn valid_slot(spatial: u64, word: u32, comparison: bool) -> bool {
         m if filter == 0x14 && m > ANISOTROPIC_BASE => (0x55, m - ANISOTROPIC_BASE),
         _ => return false,
     };
-    native_words(filter, ratio, min, max, address, spatial & 0x800 != 0) == (spatial, word)
+    native_words(filter, ratio, min, max, address, false) == (spatial & !(31 << 11), word)
 }
 
 /// A legacy table is sufficient for a clamped instruction only if the
@@ -184,7 +216,11 @@ mod tests {
                         assert_eq!(((spatial >> (2 + 3 * i)) & 7) ^ 3, u64::from(*a));
                     }
                     assert_eq!(spatial & 2048 != 0, address.contains(&4));
-                    assert!(!valid_slot(spatial | 4096, word, false));
+                    assert!(!valid_slot(
+                        (spatial & !(31 << 11)) | (18 << 11),
+                        word,
+                        false
+                    ));
                     if exact(word) {
                         assert_eq!((spatial >> 16) as u32, lo.to_bits());
                         assert_eq!((word << 16) | (spatial >> 48) as u32, hi.to_bits());

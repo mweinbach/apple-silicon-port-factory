@@ -588,6 +588,7 @@ fn check_samplers(dir: &Path, file: &Path, s: &Snapshot, stat: bool) {
                 // consistent so the original view reaches the format check.
                 access[i].kind = ResourceKind::Texture2d { component: 5 };
                 access[i].packed_samplers = None;
+                access[i].float16_filter = false;
                 access[i].heap_lod_samplers = Box::default();
                 "incompatible"
             }

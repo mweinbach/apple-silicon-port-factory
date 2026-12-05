@@ -78,6 +78,12 @@ impl ImageStores {
         &self.bindings
     }
 
+    /// As with DispatchUses, retain only permissions of the actual
+    /// library when matching an older otherwise identical access plan.
+    pub fn for_library(mut self, rows: &[ResourceAccess]) -> Option<Self> {
+        super::packed_filter::match_consumers(&mut self.bindings, rows).then_some(self)
+    }
+
     pub fn stores(&self) -> &[ImageStore] {
         &self.stores
     }

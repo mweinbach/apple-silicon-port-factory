@@ -78,6 +78,12 @@ impl DispatchUses {
         &self.bindings
     }
 
+    /// Retain row ordinals only when the actual library has the same
+    /// complete access plan. Never upgrade its filter permissions.
+    pub fn for_library(mut self, rows: &[ResourceAccess]) -> Option<Self> {
+        super::packed_filter::match_consumers(&mut self.bindings, rows).then_some(self)
+    }
+
     /// Use only the actual group counts of a direct dispatch and the actual
     /// threads per group. An absent row carries no permission to omit a check.
     pub fn unused(

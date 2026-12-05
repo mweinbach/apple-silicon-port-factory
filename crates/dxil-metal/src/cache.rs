@@ -1405,6 +1405,7 @@ mod cache_only_tests {
         let mut shader = dummy_compiled(11, ShaderStage::Compute, b"MTLB_fixture");
         shader.producer = crate::ShaderProducer::NativeDxbc;
         shader.native_bindings = Some(NativeBindings::Dxbc(vec![Binding {
+            filter_samplers: None,
             class: crate::DescriptorRangeType::Uav,
             register: 3,
             resource: Resource::TypedBuffer(Scalar::Uint),

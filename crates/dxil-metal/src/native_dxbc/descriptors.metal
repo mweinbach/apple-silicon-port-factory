@@ -1,5 +1,5 @@
 struct PFEntry { device uchar *data; ulong id; ulong meta; };
-struct PFSampler { sampler state; ulong unused; ulong meta; };
+struct PFSampler { sampler state; ulong spatial; ulong meta; };
 static_assert(sizeof(PFEntry) == 24 && sizeof(PFSampler) == 24, "descriptor stride");
 
 // Inline constants can end in a partial vector. Check each word before a

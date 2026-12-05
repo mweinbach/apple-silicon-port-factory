@@ -1,6 +1,6 @@
 
 // D3D11.3 §§7.18.12–13, 7.18.16.2–3. On Apple9 a hardware linear
-// sample of RG11B10Float can round a half-weight sum to half precision.
+// sample of a narrow float format can round a half-weight sum to half precision.
 // Separately rounding the rows to float can still break monotonicity.
 
 // Face order is +X, -X, +Y, -Y, +Z, -Z. Each row gives the neighbors
@@ -26,21 +26,18 @@ inline int3 pf_cube_edge(uchar4 edge, int along, int last, thread int3& next) {
     return p;
 }
 
-inline float4 pf_cube_blend(float4 a, float4 b, float f) {
-    // Exclude zero-weight nonfinite texels, including at mip endpoints.
-    if (f == 0.0f) return a;
-    if (f == 1.0f) return b;
-    return pf_weighted(a, b, f);
-}
-
 template<class Fetch>
-inline float4 pf_cube_spatial(uint face, float2 uv, int side, Fetch fetch) {
+inline float4 pf_cube_spatial(uint face, float2 uv, int side, bool linear, Fetch fetch) {
     // Snap to 8 fractional texel bits before choosing the four neighbors.
     float2 p = fma(uv, float2(0.5f * side), float2(0.5f * (side - 1)));
     // §3.2.4.1 converts a NaN scaled coordinate to fixed zero. This
     // also keeps 0/0 and infinity/infinity out of the integer conversion.
     p = select(p, float2(0.0f), isnan(p));
     p = rint(p * 256.0f) * (1.0f / 256.0f);
+    if (!linear) {
+        int2 point = clamp(int2(floor(p + 0.5f)), int2(0), int2(side - 1));
+        return fetch(uint2(point), face);
+    }
     int2 xy = int2(floor(p));
     uint2 f = uint2((p - float2(xy)) * 256.0f);
 
@@ -62,7 +59,7 @@ inline float4 pf_cube_spatial(uint face, float2 uv, int side, Fetch fetch) {
     // denominator 3 * 65536 each real tap gets 3*w + w_missing.
     uint scale = corner ? 3u : 1u;
     uint extra = corner ? diagonal_weight : 0u;
-    PFPackedSum sum = {};
+    PFPlaneSum sum = {};
     pf_packed_add(sum, fetch(uint2(home), face), scale * near.x * near.y + extra);
 
     // Crossing an edge rotates the diagonal. Never read a zero-weight
@@ -82,12 +79,11 @@ inline float4 pf_cube_spatial(uint face, float2 uv, int side, Fetch fetch) {
     if (diagonal_weight != 0u) {
         pf_packed_add(sum, fetch(uint2(diagonal.xy), uint(diagonal.z)), diagonal_weight);
     }
-    return pf_packed_result(sum, 0x1p-36f);
+    return pf_packed_result(sum);
 }
 
-template<class Width, class Read>
-inline float4 pf_cube_filter(float3 ray, uint limits, float lo, float hi, float lod,
-                             Width width, Read read_texel) {
+struct PFCube { uint face; float2 uv; };
+inline PFCube pf_cube_project(float3 ray) {
     // Ignore unordered magnitudes and break ties Z, Y, X. Select minor
     // components directly so an unrelated infinity cannot contaminate UV.
     float3 a = select(abs(ray), float3(-1.0f), isnan(ray));
@@ -98,19 +94,5 @@ inline float4 pf_cube_filter(float3 ray, uint limits, float lo, float hi, float 
     float u = axis == 0u ? (negative ? ray.z : -ray.z)
                           : (axis == 2u && negative ? -ray.x : ray.x);
     float v = axis == 1u ? (negative ? -ray.z : ray.z) : -ray.y;
-    float2 uv = float2(u, v) / abs(major);
-    auto level_color = [&](uint m) {
-        return pf_cube_spatial(face, uv, int(width(m)), [&](uint2 p, uint f) {
-            return read_texel(p, f, m);
-        });
-    };
-    // Integer reads bypass physical sampler clamps. Apply the whole
-    // effective interval once, then use the actual adjacent mip levels.
-    float l = min(hi, pf_max(lo, pf_min(hi, lod)));
-    uint base = uint(floor(l));
-    float f = l - float(base);
-    if ((limits >> 24) == 0xa3u) return level_color(base + uint(f >= 0.5f));
-    float4 color = level_color(base);
-    if (f == 0.0f) return color;
-    return pf_cube_blend(color, level_color(base + 1u), f);
+    return {face, float2(u, v) / abs(major)};
 }

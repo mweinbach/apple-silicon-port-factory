@@ -154,6 +154,7 @@ fn dxbc(b: &legacy::Binding) -> Result<ResourceAccess, String> {
         heap_lod_samplers: Box::default(),
         cube_samplers: None,
         packed_samplers: None,
+        float16_filter: false,
     })
 }
 

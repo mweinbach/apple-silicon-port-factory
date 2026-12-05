@@ -154,6 +154,7 @@ fn a_persisted_native_read_forbids_an_empty_descriptor_table() {
     };
     let mut sh = native();
     sh.native_bindings = Some(NativeBindings::Dxbc(vec![Binding {
+        filter_samplers: None,
         class: DescriptorRangeType::Cbv,
         register: 0,
         resource: Resource::ConstantBuffer { vectors: 1 },

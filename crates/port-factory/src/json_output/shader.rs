@@ -401,6 +401,7 @@ fn bindings(plan: &NativeBindings) -> Value {
                         array(rows.iter().map(|&i| Value::UInt(i.into())))
                     }),
                 )
+                .bool("float16_filter", a.float16_filter)
                 .bool("counter", a.counter)
                 .bool("globally_coherent", a.globally_coherent)
                 .bool("raster_ordered", a.raster_ordered)
@@ -436,6 +437,11 @@ fn bindings(plan: &NativeBindings) -> Value {
                 .str("resource", format!("{:?}", a.resource))
                 .bool("read", a.read)
                 .bool("write", a.write)
+                .val(
+                    "float16_sampler_mask",
+                    a.filter_samplers
+                        .map_or(Value::Null, |m| Value::UInt(m.into())),
+                )
                 .val("location", loc)
                 .build()
         })),
@@ -603,6 +609,7 @@ mod tests {
             heap_lod_samplers: Box::default(),
             cube_samplers: None,
             packed_samplers: None,
+            float16_filter: false,
             counter: false,
             globally_coherent: false,
             raster_ordered: false,
