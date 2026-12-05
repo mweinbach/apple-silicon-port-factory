@@ -58,8 +58,14 @@ inline float4 pf_packed_result(PFPackedSum sum, float scale) {
 inline float4 pf_packed_thirds(PFPackedSum sum) {
     bool4 small = sum.units < (1ul << 32);
     ulong4 n = select(sum.units, sum.units << 32, small);
-    ulong4 q = n / 3ul;
-    q |= ulong4(n != q * 3ul);
+    // Avoid a 64-bit divide on Apple GPUs. Since 2^32 = 3 * 0x55555555 + 1,
+    // the two word remainders contribute at most one carry. The low
+    // quotient fits uint even for a high remainder of two and low UINT_MAX.
+    uint4 hi = uint4(n >> 32);
+    uint4 lo = uint4(n);
+    uint4 rem = hi % 3u + lo % 3u;
+    uint4 low = lo / 3u + (hi % 3u) * 0x55555555u + rem / 3u;
+    ulong4 q = (ulong4(hi / 3u) << 32) | ulong4(low | uint4(rem % 3u != 0u));
     float4 scale = select(float4(0x1p-36f), float4(0x1p-68f), small);
     return pf_packed_finish(sum, static_cast<float4>(q) * scale);
 }
