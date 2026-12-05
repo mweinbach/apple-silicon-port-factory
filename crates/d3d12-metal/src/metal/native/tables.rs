@@ -59,7 +59,10 @@ pub(super) fn record_dispatch(
     image: Option<&[u8]>,
 ) -> Result<u64, String> {
     let direct = group.kind == GroupKind::Compute;
-    if !checks.iter().any(|c| cube::eligible(c) || direct && array_uav::eligible(c)) {
+    if !checks
+        .iter()
+        .any(|c| cube::eligible(c) || slice::eligible(c) || direct && array_uav::eligible(c))
+    {
         return Ok(root);
     }
     if root == 0 || (!direct && group.kind != GroupKind::IndirectCompute) || group.tables.is_some() {
@@ -78,8 +81,7 @@ pub(super) struct Published {
     _tables: Vec<(usize, Shared)>,
 }
 
-// The interpretation belongs to the slot, not the draw. A draw may use
-// both an array projection and a float view at different slots.
+// A single table can need different interpretations at different slots.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Projection {
     Cube,
@@ -108,7 +110,7 @@ impl Projection {
             Self::Array => {
                 static ONCE: Once = Once::new();
                 ONCE.call_once(|| log::warn!(target: "d3d",
-                    "native draw reads a 2D SRV as a one-layer Metal array. D3D does not guarantee this dimension mismatch"));
+                    "native shader reads a 2D SRV as a one-layer Metal array. D3D does not guarantee this dimension mismatch"));
             }
             Self::ArrayUav => {
                 static ONCE: Once = Once::new();
@@ -141,7 +143,7 @@ impl Selection {
         }
     }
 
-    // Reserving an indirect cube template must not opt unrelated UAVs
+    // Reserving an indirect SRV template must not opt unrelated UAVs
     // into the direct dispatch interpretation or its explicit null rules.
     pub(super) fn array_uav(&self, c: &Check) -> bool {
         self.direct_compute && array_uav::eligible(c)

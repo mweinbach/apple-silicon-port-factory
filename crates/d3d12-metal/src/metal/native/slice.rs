@@ -1,5 +1,5 @@
 //! A 2D SRV at an array binding is a D3D dimension mismatch. Interpret
-//! an exact single image as a one-layer array for ordinary fragment reads.
+//! an exact single image as a one-layer array for fragment and compute reads.
 //! The original load still checks its integer layer against the view.
 //! Sampling rounds and clamps its floating layer to the view instead.
 use super::record::Check;
@@ -17,7 +17,10 @@ use dxil_metal::{
 pub(super) fn eligible(c: &Check) -> bool {
     let a = &c.access;
     c.producer == ShaderProducer::NativeDxil
-        && c.stage == ShaderStage::Fragment
+        && matches!(c.stage, ShaderStage::Fragment | ShaderStage::Compute)
+        // A guarded dimension mismatch still needs the existing proof
+        // that the read is inactive before any shader effects.
+        && a.inactive.is_none()
         && a.class == Class::Srv
         && matches!(a.kind, ResourceKind::Texture2dArray { .. })
         && matches!(a.binding, Binding::Table { .. })
