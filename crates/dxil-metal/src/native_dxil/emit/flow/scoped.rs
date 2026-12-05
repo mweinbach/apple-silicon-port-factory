@@ -65,8 +65,8 @@ fn schedule(order: &[usize], loops: &cfg::Loops, count: usize) -> Vec<usize> {
     result
 }
 
-/// Only the gradient itself may run on a lane that skipped this block.
-/// Keep the ordinary instructions on either side in their original order.
+/// Only the collective itself runs outside the source block mask. Keep
+/// the ordinary instructions on either side in their original order.
 pub(in super::super) fn flush_active(out: &mut String, body: &mut String) {
     if !body.is_empty() {
         out.push_str("if (pf_live) {\n");
@@ -76,31 +76,33 @@ pub(in super::super) fn flush_active(out: &mut String, body: &mut String) {
     }
 }
 
+pub(in super::super) fn masked_schedule(ir: &Shader) -> Result<(Vec<usize>, cfg::Loops)> {
+    let order = cfg::order(&ir.blocks)?;
+    let pred = cfg::predecessors(&ir.blocks)?;
+    let loops = cfg::natural_loops(&ir.blocks, &order, &pred)
+        .ok_or_else(|| unsupported("masked operations require reducible, bounded loop nesting"))?;
+    check_loop_masks(ir, &loops, &cfg::joins(&ir.blocks, &pred))?;
+    Ok((schedule(&order, &loops, ir.blocks.len()), loops))
+}
+
 /// Every lane follows the same lexical loops until the last member of
-/// its quad leaves. A parked lane retains its pending destination (or
-/// the return sentinel) and can still supply pixel inputs. Only live lanes
-/// execute source transfers, including the simultaneous phi copies.
-pub(in super::super) fn write_quads(
+/// its collective leaves. A parked lane retains its destination (or the
+/// return sentinel) and can still supply pixel inputs or vote on a fault.
+/// Only live lanes execute source transfers, including simultaneous phis.
+pub(in super::super) fn write_masked(
     out: &mut String,
     ir: &Shader,
     blocks: &[String],
     exit: &str,
+    any: impl Fn(&str) -> String,
 ) -> Result<()> {
-    let order = cfg::order(&ir.blocks)?;
-    let pred = cfg::predecessors(&ir.blocks)?;
-    let loops = cfg::natural_loops(&ir.blocks, &order, &pred)
-        .ok_or_else(|| unsupported("masked gradients require reducible, bounded loop nesting"))?;
-    check_loop_masks(ir, &loops, &cfg::joins(&ir.blocks, &pred))?;
-    let order = schedule(&order, &loops, blocks.len());
+    let (order, loops) = masked_schedule(ir)?;
     let mut ends = Vec::new();
     indented(out, "uint block_id = 0u;", 1);
     for (i, &b) in order.iter().enumerate() {
         if let Some(members) = loops.get(&b) {
-            indented(
-                out,
-                &format!("while (quad_any(block_id == {b}u)) {{"),
-                1 + ends.len(),
-            );
+            let running = any(&format!("block_id == {b}u"));
+            indented(out, &format!("while ({running}) {{"), 1 + ends.len());
             ends.push(i + members.len());
         }
         let depth = 1 + ends.len();

@@ -6,6 +6,10 @@ use dxil_metal::{native::NativeBindings, native_dxil::indexed_raw};
 
 const SHADER: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_raw.dxil");
+const WAVE: &[u8] =
+    include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_wave.dxil");
+const GROUP: &[u8] =
+    include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_group.dxil");
 const STEP: usize = size_of::<Entry>();
 const BASE: usize = 7; // table starts at 3, range starts at 4
 const COUNT: usize = 65;
@@ -37,6 +41,10 @@ impl Fixture {
     }
 
     fn with_count(native: bool, managed: bool, count: u32) -> Self {
+        Self::with_shader(native, managed, count, SHADER)
+    }
+
+    fn with_shader(native: bool, managed: bool, count: u32, shader: &'static [u8]) -> Self {
         let rs = signature(
             vec![
                 Param::DescriptorTable(vec![
@@ -48,7 +56,7 @@ impl Fixture {
             vec![],
         );
         let pipeline =
-            Arc::new(ComputePipeline::new(rs.clone(), SHADER, "indexed raw reads").unwrap());
+            Arc::new(ComputePipeline::new(rs.clone(), shader, "indexed raw reads").unwrap());
         if native {
             assert_eq!(pipeline.shader.producer, ShaderProducer::NativeDxil);
             let Some(NativeBindings::Dxil(rows)) = &pipeline.shader.native_bindings else {
@@ -249,6 +257,57 @@ fn singleton(q: &Queue) {
     eprintln!("{error}");
 }
 
+fn collectives(q: &Queue, native: bool) {
+    for (shader, group) in [(WAVE, false), (GROUP, true)] {
+        let f = Fixture::with_shader(native, true, COUNT as u32, shader);
+        f.srv(0, Some(&f.input), raw(4, 4));
+        f.srv(3, Some(&f.output), raw(4, 1));
+        let mut jobs = [[31; 4]; 8];
+        jobs[0][0] = 0;
+        let mut expected = EMPTY;
+        if group {
+            // The second wave reads too, but only the first writes.
+            for (id, word) in expected[4..36].iter_mut().enumerate() {
+                *word = 11 + id as u32;
+            }
+        } else {
+            // Sixteen odd lanes sum 11 in iteration zero. Eight sum 21
+            // in iteration one. Both results contribute per active lane.
+            // The final reduction includes the even lanes that skipped both.
+            let total: u32 = (1..32).sum::<u32>() + 16 * 16 * 11 + 8 * 8 * 21;
+            expected[4] = GUARD.wrapping_add(total);
+        }
+        for view in [raw(8, 4), structured(8, 4, 4)] {
+            f.srv(31, Some(&f.input), view);
+            assert_eq!(f.submit(q, f.record(false, 0), jobs), None);
+            assert_eq!(read::<40>(&f.output), expected);
+        }
+        eprintln!("indexed collective group={group}, both views match all 40 words");
+        if !native {
+            continue;
+        }
+        // Only the final lane fails on its second iteration. No partial
+        // reduction, interlocked update or sibling wave output may escape.
+        for (index, reason) in [
+            (3, "overlapping buffer"),
+            (2, "no tracked compatible write"),
+            (COUNT as u32, "outside the checked range"),
+            (u32::MAX, "outside the checked range"),
+        ] {
+            jobs[7][3] = index;
+            let error = f
+                .submit(q, f.record(false, 0), jobs)
+                .expect("collective fault");
+            assert!(
+                error.contains(reason)
+                    && error.contains(&format!("t{} space 3", index.wrapping_add(7))),
+                "{error}"
+            );
+            assert_eq!(read::<40>(&f.output), EMPTY);
+        }
+    }
+}
+
 fn ordinary(q: &Queue) {
     // Without tracked writes the direct path must still admit the whole
     // range. ExecuteIndirect uses the original root and does the same.
@@ -315,6 +374,7 @@ fn placed(q: &Queue, f: &Fixture) {
 }
 
 pub(super) fn run(q: &Queue) {
+    collectives(q, true);
     singleton(q);
     ordinary(q);
     let f = Fixture::new(true, true);
@@ -385,6 +445,7 @@ pub(super) fn run(q: &Queue) {
 fn physical() {
     let q = Queue::new(ListType::Direct, "indexed raw checks").unwrap();
     if env::var("PORT_SHADER_COMPILER").as_deref() == Ok("msc") {
+        collectives(&q, false);
         let f = Fixture::new(false, true);
         // Compare in-bounds loads. MSC 4.0.1 reads past a short raw view
         // into its backing here. The native short test checks the D3D

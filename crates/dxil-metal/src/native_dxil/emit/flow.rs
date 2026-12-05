@@ -9,7 +9,7 @@ use std::fmt::Write;
 
 mod counted;
 mod scoped;
-pub(super) use scoped::{flush_active, write_quads};
+pub(super) use scoped::{flush_active, masked_schedule, write_masked};
 
 pub(super) struct Split {
     pub block: usize,

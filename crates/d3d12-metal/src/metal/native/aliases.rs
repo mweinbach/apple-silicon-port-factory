@@ -174,12 +174,13 @@ impl Aliases {
     /// Called last, after admitting every ordinary operand. All projected
     /// reads are mutually compatible. Exclude any that would conflict with
     /// an earlier mode, including partial overlap with a writable root tail.
-    pub(super) fn disjoint_buffer_reads(&self) -> impl Fn(u64, u64) -> bool {
+    pub(super) fn disjoint_buffer_reads(&self, read: Mode) -> impl Fn(u64, u64) -> bool {
+        debug_assert!(matches!(read, Mode::Read | Mode::AtomicRead));
         let mut spans: Vec<_> = self
             .spans
             .iter()
             .filter_map(|&(space, lo, hi, mode)| {
-                (space == Space::Buffer && mode != Mode::Read).then_some((lo, hi))
+                (space == Space::Buffer && mode != read).then_some((lo, hi))
             })
             .collect();
         spans.sort_unstable();
@@ -215,9 +216,21 @@ mod tests {
         a.buffer(20, 24, Mode::Uav);
         a.buffer(12, 64, Mode::Uav);
         a.buffer(72, 80, Mode::Uav);
-        let disjoint = a.disjoint_buffer_reads();
+        let disjoint = a.disjoint_buffer_reads(Mode::Read);
         assert!(disjoint(8, 12) && disjoint(64, 72) && disjoint(80, 96));
         assert!(!disjoint(8, 16) && !disjoint(32, 40) && !disjoint(76, 84));
+    }
+
+    #[test]
+    fn projected_atomic_words_can_only_overlap_the_same_read_mode() {
+        let mut a = all();
+        a.buffer(8, 12, Mode::Read);
+        a.buffer(12, 16, Mode::AtomicRead);
+        a.buffer(16, 20, Mode::AtomicUav);
+        let disjoint = a.disjoint_buffer_reads(Mode::AtomicRead);
+        assert!(disjoint(12, 16));
+        assert!(!disjoint(8, 16) && !disjoint(12, 20));
+        assert!(!a.disjoint_buffer_reads(Mode::Read)(12, 16));
     }
 
     #[test]

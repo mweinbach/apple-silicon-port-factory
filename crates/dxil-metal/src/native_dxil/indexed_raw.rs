@@ -6,11 +6,14 @@
 use super::{
     bindings::Plan,
     invalid,
-    ir::{Op, Shader},
-    wave, Binding, ResourceAccess, ResourceKind as Kind, Result,
+    ir::{Inst, Op, Shader},
+    Binding, ResourceAccess, ResourceKind as Kind, Result,
 };
 use crate::DescriptorRangeType as Class;
 use std::fmt::Write;
+
+mod vote;
+pub(super) use vote::Vote;
 
 /// At the table pointer offset. No aligned D3D table can have this value.
 pub const MARKER: u64 = 3;
@@ -49,6 +52,7 @@ fn candidate(a: &ResourceAccess) -> bool {
         && a.kind == Kind::Raw
         && a.read
         && !a.write
+        && !a.atomic
         && !a.sampled
         && !a.texel_load
         && !a.comparison
@@ -64,12 +68,12 @@ fn candidate(a: &ResourceAccess) -> bool {
 }
 
 fn ordinary(a: &ResourceAccess) -> bool {
-    matches!(
+    // Other operands, including textures and interlocked UAVs, keep
+    // their ordinary checks. No competing argument layout is permitted.
+    !matches!(
         a.kind,
-        Kind::Raw | Kind::Structured { .. } | Kind::ConstantBuffer { .. }
-    ) && !a.atomic
-        && !(a.class == Class::Uav && a.read)
-        && !a.counter
+        Kind::AccelerationStructure | Kind::TypedBuffer { .. }
+    ) && !a.counter
         && !a.globally_coherent
         && !a.raster_ordered
         && a.mip_guard.is_none()
@@ -108,15 +112,18 @@ pub(super) fn derive(ir: &Shader, plan: &mut Plan) {
     else {
         return;
     };
-    // A failed lane returns at this instruction. Exclude shared storage,
-    // rendezvous and any operation observing which lanes are still active.
-    if !plan.access.iter().all(ordinary) || !ir.globals.is_empty() || plan.memory.group_sync {
+    if !plan.access.iter().all(ordinary) || !vote::supported(ir, plan) {
         return;
     }
     let selected = |a: &ResourceAccess| candidate(a) && same_range(a, first);
     for i in ir.blocks.iter().flat_map(|b| &b.code) {
-        if matches!(i.op, Op::Dx { opcode, .. } if wave::is_opcode(opcode) || matches!(opcode, 80 | 244 | 245))
-        {
+        if matches!(
+            i.op,
+            Op::Dx {
+                opcode: 80 | 122 | 123 | 222 | 244..=246,
+                ..
+            }
+        ) {
             return;
         }
         // In particular a dimensions query through the same handle has a
@@ -145,7 +152,10 @@ pub(super) fn derive(ir: &Shader, plan: &mut Plan) {
     }
 }
 
-pub(super) fn declaration(s: &mut String) {
+pub(super) fn declaration(s: &mut String, ir: &Shader) {
+    if Vote::for_shader(ir) == Some(Vote::Group) {
+        s.push_str(vote::GROUP_ANY);
+    }
     writeln!(s, "struct PFRawPage {{ uint mask; uint first; uint nulls; }};
 struct PFRawView {{ device uint* data; ulong bytes; }};
 struct PFRawDispatch {{
@@ -175,13 +185,17 @@ inline bool pf_raw_view(constant PFRawDispatch* d, uint i, thread PFRawView& vie
 }}", size_of::<Page>(), size_of::<View>(), size_of::<Dispatch>()).unwrap();
 }
 
-pub(super) fn prologue(s: &mut String, a: &ResourceAccess) {
+pub(super) fn prologue(s: &mut String, ir: &Shader, a: &ResourceAccess) {
     let Binding::Table { offset, .. } = a.binding else {
         unreachable!()
     };
+    if Vote::for_shader(ir) == Some(Vote::Group) {
+        s.push_str("  threadgroup atomic_uint pf_vote;\n");
+    }
     writeln!(
         s,
-        "  constant uint* root = pf_arguments;
+        "  PFRawView pf_selected;
+  constant uint* root = pf_arguments;
   constant uint* tag = pf_arguments + {};
   constant PFRawDispatch* pf_raw = nullptr;
   if (*reinterpret_cast<constant ulong*>(tag) == {MARKER}ul) {{
@@ -195,33 +209,50 @@ pub(super) fn prologue(s: &mut String, a: &ResourceAccess) {
     .unwrap();
 }
 
-pub(super) fn load(s: &mut String, a: &ResourceAccess) -> Result<()> {
+pub(super) fn selection<'a>(plan: &'a Plan, i: &Inst) -> Option<&'a ResourceAccess> {
+    if !matches!(
+        i.op,
+        Op::Dx {
+            opcode: 68 | 139,
+            ..
+        }
+    ) {
+        return None;
+    }
+    let a = &plan.access[*plan.handles.get(i.args.first()?)?];
+    a.guarded_raw.then_some(a)
+}
+
+pub(super) fn select(s: &mut String, a: &ResourceAccess, vote: Option<Vote>) -> Result<()> {
     let slot = super::arrays::table(a, "PFBuffer")?;
     let v = a.index_value.unwrap();
     let base = a.register;
     let count = a.count.unwrap();
+    // A parked lane neither evaluates the SSA selector nor forms a pointer.
+    // It still votes before *any* lane can consume the result of this load.
+    let active = if vote.is_some() { "if (pf_live) " } else { "" };
+    let stop = vote.map_or_else(|| "denied".into(), |v| v.any("denied"));
     // A valid physical table does not prove a GPU selector is in range.
     // Check even ordinary roots (including ExecuteIndirect) before indexing.
     writeln!(
         s,
-        "    uint relative = v{v} - {base}u;
+        "  {{
+  bool denied = false;
+  {active}{{
+    uint relative = v{v} - {base}u;
     if (v{v} < {base}u || relative >= {count}u) {{
-      pf_raw_fault(pf_raw, v{v});
-      return;
-    }}
-    PFRawView view;
-    if (pf_raw != nullptr && pf_raw->pages != nullptr) {{
-      if (!pf_raw_view(pf_raw, relative, view)) {{
-        pf_raw_fault(pf_raw, v{v});
-        return;
-      }}
+      denied = true;
+    }} else if (pf_raw != nullptr && pf_raw->pages != nullptr) {{
+      denied = !pf_raw_view(pf_raw, relative, pf_selected);
     }} else {{
       constant PFBuffer& slot = {slot};
-      view.data = slot.data;
-      view.bytes = uint(slot.meta);
+      pf_selected.data = slot.data;
+      pf_selected.bytes = uint(slot.meta);
     }}
-    device uint* p = view.data;
-    ulong size = view.bytes;"
+    if (denied) pf_raw_fault(pf_raw, v{v});
+  }}
+  if ({stop}) return;
+  }}"
     )
     .unwrap();
     Ok(())

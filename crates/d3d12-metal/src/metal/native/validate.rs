@@ -168,6 +168,12 @@ impl Check {
             .is_some_and(|stage| self.access.uses_atomic_buffer_words(stage, slot))
     }
 
+    // Raw words have one access mode for this entire stage. Interlocked
+    // buffer operations can promote even an ordinary SRV load to atomic.
+    pub(super) fn raw_read_mode(&self) -> Mode {
+        if self.words(None) { Mode::AtomicRead } else { Mode::Read }
+    }
+
     fn buffer_mode(&self, words: bool, texture: u64, binding: Binding) -> Result<Mode, String> {
         if self.access.globally_coherent {
             if !words || texture != 0 {
