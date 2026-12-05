@@ -178,7 +178,43 @@ fn palettes(q: &Queue) {
     }
 }
 
+// Mode 1, partition zero splits the block into left and right halves.
+// All indices select the first endpoint of their subset. The second
+// subset adds (1,1,0) modulo 1024, so G wraps to zero from the largest
+// unsigned code or from signed -1. See D3D11.3 §§19.5.13.4–8.
+fn partition(q: &Queue) {
+    let block = (495u128 << 5) | (1023 << 15) | (1 << 65) | (1 << 41);
+    let tex = upload_bytes(q, dim::TEXTURE2D, [4, 4, 1], 1, 0, 94, |_, _, _, _, _| {
+        block.to_le_bytes()
+    });
+    let input: Vec<_> = (0..=256)
+        .map(|i| {
+            [
+                (1.5 + i as f32 / 256.) / 4.,
+                0.5,
+                f32::from_bits(1 + i % 2),
+                0.,
+            ]
+        })
+        .collect();
+    let p = Probe::new(TAPS, &input, 2 * input.len());
+    p.sampler(0, state());
+    for fmt in [95, 96] {
+        let signed = fmt == 96;
+        let g = if signed { -96 } else { 65535 };
+        let a = rgb([finish(495 * 64 + 32, signed), finish(g, signed), 0.]);
+        let b = rgb([finish(496 * 64 + 32, signed), 0., 0.]);
+        p.image(2, Some(&tex), &[fmt, 4, ID, 0, 0, 1]);
+        let got = p.read(q, &p.record(input.len() as u32));
+        for (i, row) in got.chunks_exact(2).enumerate() {
+            assert_eq!(row[0], bits([a, b][i % 2]));
+            assert_eq!(row[1], bits(blend(a, b, i as f64 / 256.)));
+        }
+    }
+}
+
 pub(super) fn run(q: &Queue) {
     ranges(q);
     palettes(q);
+    partition(q);
 }
