@@ -102,7 +102,9 @@ impl Activity {
         }
     }
 
-    pub(super) fn access(&mut self, r: Range) -> Result<(), String> {
+    // Check an operand without consuming a grant or changing the last
+    // owner. An empty dispatch has only its real argument-buffer access.
+    pub(super) fn check_access(&self, r: Range) -> Result<(), String> {
         let Range {
             heap,
             lo,
@@ -112,14 +114,6 @@ impl Activity {
         if lo >= hi {
             return Err("empty placed allocation span".into());
         }
-        if let Some(last) = self.spans.get_mut(&(heap, lo)) {
-            if last.end == hi && last.permits(owner) {
-                last.owner = owner;
-                last.allowed.clear();
-                last.earlier = None;
-                return Ok(());
-            }
-        }
         if let Some(((_, start), last)) =
             self.overlaps(heap, lo, hi).find(|(_, v)| !v.permits(owner))
         {
@@ -128,6 +122,20 @@ impl Activity {
                 last.end
             ));
         }
+        Ok(())
+    }
+
+    pub(super) fn access(&mut self, r: Range) -> Result<(), String> {
+        let Range { heap, lo, hi, owner } = r;
+        if let Some(last) = self.spans.get_mut(&(heap, lo)) {
+            if last.end == hi && last.permits(owner) {
+                last.owner = owner;
+                last.allowed.clear();
+                last.earlier = None;
+                return Ok(());
+            }
+        }
+        self.check_access(r)?;
         self.edit(heap, lo, hi, |_| false);
         self.spans.insert(
             (heap, lo),

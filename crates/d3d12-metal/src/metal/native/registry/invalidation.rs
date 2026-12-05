@@ -268,7 +268,7 @@ pub(super) struct Pending {
 pub(in crate::metal::native) struct Writes(Vec<Write>);
 
 impl Pins {
-    fn retained_image(&self, r: Range, image: Image) -> Option<&Arc<Resident>> {
+    pub(super) fn retained_image(&self, r: Range, image: Image) -> Option<&Arc<Resident>> {
         let o = self.allocations.get(&r.owner)?;
         (o.placement.as_ref()?.range(Arc::as_ptr(o) as usize) == r
             && o.history.as_ref()?.image == image)

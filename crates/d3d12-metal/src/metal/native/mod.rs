@@ -9,6 +9,7 @@ pub(super) mod array_uav;
 pub(super) mod axis;
 pub(super) mod cube;
 mod packed_filter;
+mod empty;
 mod guarded;
 pub(super) mod handoff;
 mod inactive;
@@ -70,6 +71,7 @@ pub(super) struct Group {
     pub(super) handoff: Option<std::sync::Arc<handoff::Arguments>>,
     pub(super) plain_indirect: bool,
     pub(super) tiles: Option<std::sync::Arc<tiles::Arguments>>,
+    pub(super) empty: Option<std::sync::Arc<empty::Arguments>>,
     pub(super) end: usize,
     pub(super) input_end: usize,
     pub(super) kind: GroupKind,
@@ -100,7 +102,7 @@ pub(super) struct Plan {
     pub(super) temporal_passes: usize,
     pub(super) has_direct: bool,
     pub(super) has_plain_indirect: bool,
-    pub(super) has_tiles: bool,
+    pub(super) checks_indirect_images: bool,
     // A possible color reader must follow the last opaque scaler pass,
     // including any split into a new Metal command buffer.
     pub(super) color_start: usize,

@@ -12,6 +12,7 @@ impl Pins {
             if let Some(c) = op.pending.first() {
                 return Err(format!("{} (projected tiled image binding)", c.error));
             }
+            op.commit_staged(&mut self.activity)?;
         }
         Ok(())
     }

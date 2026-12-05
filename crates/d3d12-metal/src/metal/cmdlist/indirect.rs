@@ -1302,32 +1302,39 @@ impl CommandList {
     }
 
     // Volatile descriptors can reveal a missing aliasing barrier only at
-    // submission. Record the optional check after all earlier work, then
-    // order its two independent indirect grids and the exact typed discard.
-    // Ordinary admission never enables a discard or constrains the grid.
-    fn prepare_tile_transfer(
+    // submission. Order the GPU read of the live grid after all producers
+    // and before consuming its private copy. Ordinary admission forwards
+    // all three words. Only an actual tiled witness may open a discard.
+    fn prepare_image_dispatch(
         &mut self,
         pso: &crate::metal::pipeline::ComputePipeline,
         work: u64,
     ) -> Result<u64, String> {
-        let Some(proof) = pso.axis.as_ref().and_then(|a| a.tiles.as_ref()) else {
-            return Ok(work);
-        };
         if !self.native_checks.as_ref().is_some_and(|p| p.has_plain_indirect) {
             return Ok(work);
         }
-        let Some(check) = clear::tile_kernel()? else { return Ok(work) };
-        let [_, discard] = clear::handoff_kernels()?.ok_or("missing tile discard kernel")?;
-        self.flush_icb_prepass_if_pending();
-        self.flush_clears(&stats::c::cf_barrier_res, |_| true)?;
-        let private = self.native_checks.as_mut().unwrap().arm_tiles(proof, work)?;
-        let [dispatch, initialize, target] = private.addresses();
+        let (check, params, dispatch, init) = if let Some(proof) = pso.axis.as_ref().and_then(|a| a.tiles.as_ref()) {
+            let Some(check) = clear::tile_kernel()? else { return Ok(work) };
+            let [_, discard] = clear::handoff_kernels()?.ok_or("missing tile discard kernel")?;
+            self.flush_icb_prepass_if_pending();
+            self.flush_clears(&stats::c::cf_barrier_res, |_| true)?;
+            let private = self.native_checks.as_mut().unwrap().arm_tiles(proof, work)?;
+            let [dispatch, initialize, target] = private.addresses();
+            (check, dispatch, dispatch, Some((discard, initialize, target)))
+        } else {
+            let Some((copy, params, dispatch)) = self.native_checks.as_mut().unwrap().arm_empty(work)? else {
+                return Ok(work);
+            };
+            self.flush_icb_prepass_if_pending();
+            self.flush_clears(&stats::c::cf_barrier_res, |_| true)?;
+            (copy, params, dispatch, None)
+        };
         let table = self.ensure_util_table()?;
 
         self.order_placements();
         self.end_encoder();
-        let e = self.compute().ok_or("tile witness encoder")?;
-        unsafe { table.setAddress_atIndex(dispatch, 0) };
+        let e = self.compute().ok_or("indirect image grid encoder")?;
+        unsafe { table.setAddress_atIndex(params, 0) };
         e.setArgumentTable(Some(&table));
         e.setComputePipelineState(check);
         e.dispatchThreadgroups_threadsPerThreadgroup(
@@ -1338,6 +1345,7 @@ impl CommandList {
         self.order_placements();
         self.end_encoder();
 
+        let Some((discard, initialize, target)) = init else { return Ok(dispatch) };
         let e = self.compute().ok_or("tile discard encoder")?;
         unsafe { table.setAddress_atIndex(target, 0) };
         e.setArgumentTable(Some(&table));
@@ -1778,7 +1786,7 @@ impl CommandList {
                 && pso.linear_trial().is_none()
                 && pso.axis.as_ref().is_some_and(|a| a.plain_image_dispatch(&pso));
             let work_addr = if plain {
-                self.prepare_tile_transfer(&pso, work_addr).inspect_err(|e| {
+                self.prepare_image_dispatch(&pso, work_addr).inspect_err(|e| {
                     self.native_checks.as_mut().unwrap().error = Some(e.clone());
                 })?
             } else {
