@@ -19,6 +19,60 @@ use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command, time::
 use support::{dxil, signature, GUARD, TYPED_FIRST};
 
 #[test]
+#[ignore = "requires Metal 4, Metal Shader Converter and the Xcode Metal tools"]
+fn anisotropic_sampler_round_trip() {
+    if let Ok(task) = std::env::var("D3D12_REPLAY_TEST_CASE") {
+        if task.starts_with("record/") {
+            support::anisotropy::record(task == "record/static").unwrap();
+            wait_for_capture(Duration::from_secs(30)).unwrap();
+        } else {
+            let s = Snapshot::load(Path::new("sample.pfd")).unwrap();
+            check_file(Path::new("sample.pfd"), &s);
+            support::anisotropy::verify(&s);
+        }
+        return;
+    }
+    for case in ["table", "static"] {
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+            "aniso-{case}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("sample.pfd");
+        for action in ["record", "verify"] {
+            let mut cmd = isolated(std::env::current_exe().unwrap(), &dir);
+            cmd.args([
+                "--ignored",
+                "--exact",
+                "anisotropic_sampler_round_trip",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .current_dir(&dir)
+            .env("D3D12_REPLAY_TEST_CASE", format!("{action}/{case}"));
+            if action == "record" {
+                cmd.env("PORT_D3D12_DISPATCH_CAPTURE", &file)
+                    .env("PORT_D3D12_DISPATCH_INDEX", "0");
+            }
+            eprintln!("{}", checked(&mut cmd));
+        }
+        let cached = checked(
+            cli(&dir, &file)
+                .arg("--native")
+                .env("PORT_SHADER_CACHE_FALLBACK", dir.join("shaders"))
+                .env("PATH", dir.join("empty-home")),
+        );
+        assert!(cached.contains("producer=native-dxil"), "{cached}");
+        assert_eq!(cached.matches("MATCH\n").count(), 2, "{cached}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
 #[ignore = "requires Metal 4 and the reference converter"]
 fn counter_round_trip() {
     if let Ok(action) = std::env::var("D3D12_REPLAY_TEST_CASE") {

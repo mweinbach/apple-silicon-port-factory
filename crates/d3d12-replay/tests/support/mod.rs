@@ -1,5 +1,8 @@
 //! Project-owned GPU inputs shared by the executable example and integration test.
 pub mod arrays;
+#[cfg(test)]
+#[allow(dead_code)]
+pub mod anisotropy;
 pub mod atomic_words;
 #[cfg(test)]
 #[allow(dead_code)] // The timing test also imports this shared fixture module.
