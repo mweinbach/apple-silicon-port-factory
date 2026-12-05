@@ -191,8 +191,14 @@ fn overlaps(a: Range, b: Range) -> bool {
 impl Contacts {
     // The ordered contact stream includes actual uses and named endpoints
     // across all lists. A clear at a temporal cut cannot pass a later reader.
-    pub(super) fn position(&self) -> Option<usize> {
-        self.tracking.then_some(self.events.len())
+    pub(super) fn render_cut(&mut self) -> Option<usize> {
+        if !self.tracking {
+            return None;
+        }
+        // A cached indexed placement may be used on both sides of this
+        // cut. Make its next replay contribute a new ordered contact.
+        self.epoch += 1;
+        Some(self.events.len())
     }
 
     pub(super) fn untouched_since(&self, at: usize, range: Range) -> bool {

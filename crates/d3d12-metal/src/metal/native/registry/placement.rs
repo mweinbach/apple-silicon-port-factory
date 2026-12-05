@@ -104,7 +104,7 @@ impl IndexedPlacements {
         // for other such sets in this operation. A memoryless attachment
         // participates in simultaneous checks without entering Activity.
         // Within this admission the original pins are sufficient until
-        // a depth copy, reset or replacement can create new evidence.
+        // a depth copy, reset, replacement or render cut needs new contacts.
         if self.depth_epoch != keep.depth.epoch {
             for &(_, r) in self.slots.iter() {
                 keep.depth.touch(r);

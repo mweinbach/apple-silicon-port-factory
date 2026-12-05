@@ -3,7 +3,9 @@
 //! earlier contents of a different returning image may we initialize the
 //! latter before a real Load. Neither recording nor a possible SRV read
 //! supplies that invalidation.
-use super::super::{guarded::Shared, GroupKind, Input, Plan, Step};
+use super::super::{
+    guarded::Shared, record::read_only_raster_access, GroupKind, Input, Plan, Step,
+};
 use super::{color::placement, strict_native, Image, Pins, Range, RecordedResource};
 use crate::metal::{
     pipeline::GraphicsPipeline,
@@ -11,7 +13,10 @@ use crate::metal::{
     resource::{unpack_swizzle, MtlTexture, Resource, SWIZZLE_IDENTITY},
     temporal_queue,
 };
-use dxil_metal::{FragmentComponent, FragmentDepth, ShaderProducer, StageInfo};
+use dxil_metal::{
+    native::NativeBindings, FragmentComponent, FragmentDepth, ShaderProducer, ShaderStage,
+    StageInfo,
+};
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_metal::*;
 use std::{
@@ -40,13 +45,25 @@ fn writes_red(p: &GraphicsPipeline) -> bool {
         return false;
     };
     let blend = &p.blend.attachments[0];
-    p.vs.producer == ShaderProducer::NativeDxil
-        && ps.producer == ShaderProducer::NativeDxil
+    p.vs.stage == ShaderStage::Vertex
+        && ps.stage == ShaderStage::Fragment
+        && [&*p.vs, &**ps].iter().all(|s| {
+            s.producer == ShaderProducer::NativeDxil
+                && matches!(&s.native_bindings, Some(NativeBindings::Dxil(rows))
+                    if rows.iter().all(|a| read_only_raster_access(a)
+                        && !a.guarded_index() && a.indexed_draw.is_none()))
+        })
         && p.rtv_formats == [54]
         && p.dsv_format == 0
         && p.sample_count == 1
+        && p.topology_type == 3
+        && !p.raster.unsupported_conservative
+        && p.raster.forced_sample_count == 0
         && !p.depth_bounds
         && !p.blend.alpha_to_coverage
+        && !p.blend.dual_source
+        && p.blend.unsupported_logic_ops.is_empty()
+        && p.blend.invalid.is_empty()
         && !blend.enabled
         && blend.write_mask.contains(MTLColorWriteMask::Red)
         && !p.ps_uses_rov
@@ -82,6 +99,7 @@ impl Plan {
         if !strict_native()
             || !eligible(r)
             || !r.may_alias_placed()
+            || !r.native.as_ref()?.owner.history.as_ref()?.continuous()
             || !writes_red(p)
             || rp.visibilityResultBuffer().is_some()
         {
@@ -102,16 +120,14 @@ impl Plan {
         let (Step::Group(g), prev) = self.steps.split_last()? else {
             return None;
         };
-        let (start, first) = prev
+        let first = prev
             .iter()
             .rev()
             .find_map(|s| match s {
-                Step::Group(g) => Some((g.end, g.input_end)),
+                Step::Group(g) => Some(g.input_end),
                 _ => None,
             })
             .unwrap_or_default();
-        // The barrier profile conservatively marks every native DXIL draw
-        // as a possible UAV user. Check the actual linked accesses below.
         let target = RecordedResource::capture(r);
         if !matches!(g.kind, GroupKind::Graphics { indexed: false, .. })
             || g.draw.is_some()
@@ -121,9 +137,6 @@ impl Plan {
                 [Input::Attachment { resource, slot: 0, mip: 0, slices: (0, 1),
                     read_only: false, accesses_storage: true }, rest @ ..]
                 if target.same_registration(resource) && rest.iter().all(|i| matches!(i, Input::Buffer(..))))
-            || !self.checks[start..g.end].iter().all(|c| {
-                c.read_only_draw() && !c.access.guarded_index() && c.access.indexed_draw.is_none()
-            })
         {
             return None;
         }
@@ -279,14 +292,14 @@ struct Staged {
 }
 
 impl Pins {
-    pub(in crate::metal::native) fn render_cut(&self) -> Option<usize> {
-        self.depth.position()
+    pub(in crate::metal::native) fn render_cut(&mut self) -> Option<usize> {
+        self.depth.render_cut()
     }
 
     pub(super) fn render_witness(
         &mut self,
         draw: &Draw,
-    ) -> Option<(RecordedResource, Arc<dyn Fn() -> bool + Send + Sync>)> {
+    ) -> Option<(RecordedResource, super::invalidation::Witness)> {
         self.loads.counters.push(draw.samples.clone());
         if !draw.issued {
             return None;

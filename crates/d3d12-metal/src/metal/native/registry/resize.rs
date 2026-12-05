@@ -146,11 +146,11 @@ impl Pins {
     ) -> Result<(), String> {
         // The indirect tile and sampled-store bounds checks remain growth only.
         let render = matches!(initialization, Initialization::RenderLoad);
-        let growing = if render {
-            before.hi <= after.hi && old.render_size().zip(new.render_size())
+        let growing = before.hi <= after.hi && if render {
+            old.render_size().zip(new.render_size())
                 .is_some_and(|([w, h], [x, y])| w < x && h < y)
         } else {
-            new.grows_from(old) && before.hi <= after.hi
+            new.grows_from(old)
         };
         let shrinking = !matches!(initialization, Initialization::Growth | Initialization::RenderLoad)
             && new.replaces(old)
@@ -255,11 +255,17 @@ impl Pins {
                 let live = live.ok_or("growth requires the live placement registry")?;
                 let p = self.allocations[&after.owner].placement.as_ref().unwrap();
                 let tracker = p.heap.placed_spans.lock().unwrap();
+                let lower = if render { after.lo } else { before.hi };
+                if render && tracker.ever_retired {
+                    return Err("render Load cannot reconstruct a retired placement's history".into());
+                }
+                let mut found = [false; 2];
+                let mut images = std::collections::HashSet::new();
                 for (_, lo, hi, flag) in &tracker.live {
                     // A returning Load also needs continuous tracking of
                     // every live sibling in the prefix, even at equal pitches.
-                    if *lo >= after.hi || *hi <= if render { after.lo } else { before.hi }
-                        || Arc::ptr_eq(flag, &p.alias)
+                    if *lo >= after.hi || *hi <= lower
+                        || (!render && Arc::ptr_eq(flag, &p.alias))
                     {
                         continue;
                     }
@@ -283,13 +289,28 @@ impl Pins {
                         .live()?;
                     let id = Arc::as_ptr(&idle) as usize;
                     let other = idle.placement.as_ref().ok_or_else(reject)?;
-                    if render && other.range(id) == before {
-                        continue;
-                    }
                     if !Arc::ptr_eq(&other.alias, flag)
                         || !Arc::ptr_eq(&other.heap, &p.heap)
                         || other.span != (*lo, *hi)
-                        || self.allocations.contains_key(&id)
+                    {
+                        return Err(reject());
+                    }
+                    if render {
+                        let image = idle.history.as_ref().and_then(|h| h.render_image())
+                            .ok_or_else(reject)?;
+                        if !images.insert(image) {
+                            return Err("render Load cannot ignore an equivalent placement".into());
+                        }
+                        let pair = [before, after];
+                        if let Some(i) = pair.iter().position(|&r| r == other.range(id)) {
+                            if found[i] || !Arc::ptr_eq(&idle, &self.allocations[&id]) {
+                                return Err(reject());
+                            }
+                            found[i] = true;
+                            continue;
+                        }
+                    }
+                    if self.allocations.contains_key(&id)
                         || reserved(id)
                         || !idle.history.as_ref().is_some_and(|h| {
                             h.render_target.is_some() == render && (!render || h.continuous())
@@ -298,6 +319,9 @@ impl Pins {
                     {
                         return Err(reject());
                     }
+                }
+                if render && found != [true; 2] {
+                    return Err("render Load requires both live placement identities".into());
                 }
             }
         }

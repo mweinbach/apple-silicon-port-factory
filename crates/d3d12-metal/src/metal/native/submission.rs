@@ -244,8 +244,9 @@ pub(in crate::metal) fn admit_observed<'a>(
         }
         join
     });
+    let all_parts_observed = claims.recordings.len() == 1 || joined.is_some();
     for (recording, writes) in claims.recordings.iter().zip(writes) {
-        if let Some(writes) = hold.pins.commit_writes(writes, claims.recordings.len() == 1 || joined.is_some()) {
+        if let Some(writes) = hold.pins.commit_writes(writes, all_parts_observed) {
             recording.ivars().writes.set(writes).unwrap_or_else(|_| unreachable!("one admission per recording"));
         }
         hold.rays

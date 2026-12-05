@@ -319,6 +319,7 @@ pub(super) struct Read {
 pub(super) struct Readers {
     step: usize,
     indirect: bool,
+    render: bool,
     reads: Vec<Read>,
 }
 
@@ -328,6 +329,7 @@ impl Pins {
         step: usize,
         group: &[Check],
         indirect: bool,
+        render: bool,
     ) {
         let Some(spans) = &mut self.dispatch else {
             return;
@@ -336,6 +338,7 @@ impl Pins {
             spans.colors = Some(Box::new(Readers {
                 step,
                 indirect,
+                render,
                 reads: Vec::new(),
             }));
         }
@@ -366,7 +369,8 @@ impl Pins {
         }
         let View::Texture {
             dxgi,
-            whole_image: Some(image),
+            whole_image,
+            render_read,
             depth: false,
             readable: true,
             projection_swizzle: Some(SWIZZLE_IDENTITY),
@@ -375,12 +379,15 @@ impl Pins {
         else {
             return;
         };
-        let size = if readers.indirect {
-            image.clear_size(*dxgi).or_else(|| image.render_size())
+        let candidate = if readers.indirect && readers.render && *render_read {
+            owner.history.as_ref().and_then(|h| h.render_image())
+                .and_then(|image| Some((image, image.render_size()?)))
         } else {
-            image.clear_size(26)
+            whole_image.and_then(|image| {
+                Some((image, image.clear_size(if readers.indirect { *dxgi } else { 26 })?))
+            })
         };
-        let Some(size) = size else {
+        let Some((image, size)) = candidate else {
             return;
         };
         let Some(range) = placement(owner) else {
@@ -392,7 +399,7 @@ impl Pins {
             step: readers.step,
             register: a.register,
             space: a.space,
-            indirect: readers.indirect.then_some(*image),
+            indirect: readers.indirect.then_some(image),
         });
     }
 
