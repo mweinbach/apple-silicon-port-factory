@@ -9,6 +9,8 @@ use io::{placed, shared, Transfer};
 mod color;
 #[path = "handoff/io.rs"]
 mod io;
+#[path = "handoff/tiles.rs"]
+mod tiles;
 #[path = "handoff/volume.rs"]
 mod volume;
 

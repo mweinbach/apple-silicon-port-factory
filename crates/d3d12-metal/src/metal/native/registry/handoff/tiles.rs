@@ -1,0 +1,109 @@
+//! Only a complete, tracked indirect operation can supply the last possible
+//! reader. Only the tiled proof can consume it, and only for one destination.
+use super::{Check, Class, Earlier, Kind, Operation, Pins, TileArguments};
+use std::sync::Arc;
+
+impl Pins {
+    // Do not use a guest descriptor as evidence when a private table
+    // selection may replace the ID seen by the shader. Ordinary admission
+    // and the ordered history still see every original operand.
+    pub(in crate::metal::native) fn exclude_projected_tiles(&mut self) -> Result<(), String> {
+        if let Some(op) = self.dispatch.as_mut().and_then(|s| s.images.take()) {
+            if let Some(c) = op.pending.first() {
+                return Err(format!("{} (projected tiled image binding)", c.error));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn remember_tile_reads(&mut self, step: usize, group: &[Check], op: &Operation) {
+        let Some(spans) = &self.dispatch else { return };
+        for b in &op.images {
+            if b.write || !spans.sole_operand(b.range) {
+                continue;
+            }
+            let Some(c) = group.iter().find(|c| c.row == b.row) else {
+                continue;
+            };
+            let a = &c.access;
+            if !matches!(a.kind, Kind::Texture2d { component: 9 | 14 })
+                || a.inactive.is_some()
+                || a.raster_ordered
+            {
+                continue;
+            }
+            self.activity.remember(
+                b.range,
+                Earlier {
+                    step,
+                    image: b.image,
+                    write: false,
+                    indirect_read: Some((a.register, a.space)),
+                },
+            );
+        }
+    }
+}
+
+impl Operation {
+    pub(super) fn qualify_tiles(
+        &self,
+        args: &Arc<TileArguments>,
+        keep: &mut Pins,
+    ) -> Result<(), String> {
+        let [c] = self.pending.as_slice() else {
+            return Err("tiled transfer requires exactly one conflicting allocation".into());
+        };
+        let (read, space) = c
+            .earlier
+            .indirect_read
+            .ok_or("missing possible indirect reader")?;
+        let rows = args.proof.bindings();
+        self.distinct_images(rows)?;
+        if self.cbvs.len() != rows.iter().filter(|a| a.class == Class::Cbv).count() {
+            return Err("tiled transfer requires tracked CBVs".into());
+        }
+        let (row, list) = self.list.ok_or("missing tracked tile list")?;
+        if row != args.proof.list() || list.texture_view_id != 0 || list.metadata % 4 != 0 {
+            return Err("expected the exact structured tile list".into());
+        }
+        let bytes = u32::try_from(list.metadata).map_err(|_| "invalid tile list extent")?;
+        let b = self
+            .images
+            .iter()
+            .find(|b| b.range == c.next && b.write)
+            .ok_or("conflict is not a whole write-only image")?;
+        if !args.proof.destinations().contains(&b.row)
+            || c.earlier.step < args.start
+            || !b.image.replaces(c.earlier.image)
+            || self.first.get(&b.range.owner) != Some(&true)
+            || !keep
+                .dispatch
+                .as_ref()
+                .is_some_and(|s| s.sole_operand(b.range))
+        {
+            return Err(
+                "requires first use of one smaller, independently written tiled image".into(),
+            );
+        }
+        // Recheck the intact interval after *all* simultaneous operands,
+        // including the other output and the indirect argument. Do not
+        // create a D3D grant, initialize the peer, or use direct freshness.
+        keep.require_invalidated_image(c.old, c.earlier.image, c.next, b.image)?;
+        keep.activity.initialize_image(c.old, c.next, c.earlier)?;
+        let r = &rows[b.row];
+        let warning = format!(
+            "compatibility placed image handoff without a D3D aliasing barrier. Possible whole SRV read t{read} space {space} at step {}, heap {:#x}, owner {:#x} [{:#x},{:#x}) {:?} to previously invalidated owner {:#x} [{:#x},{:#x}) {:?}, DXGI {}, u{} space {}. Metal orders both aliases. One in-bounds tile proves a write. Discard chose transparent black for unspecified contents. Unwritten texels can affect later reads and visible results",
+            c.earlier.step, b.range.heap, c.old.owner, c.old.lo, c.old.hi, c.earlier.image.size,
+            b.range.owner, b.range.lo, b.range.hi, b.image.size, b.image.format, r.register, r.space);
+        args.guard(
+            keep,
+            b.range.owner,
+            list.gpu_va,
+            bytes / 4,
+            b.texture,
+            b.image.size,
+            warning,
+        )
+    }
+}

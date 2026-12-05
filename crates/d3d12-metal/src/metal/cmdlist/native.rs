@@ -364,6 +364,8 @@ impl CommandList {
         let mut group = native::Group {
             direct: false,
             handoff: None,
+            plain_indirect: false,
+            tiles: None,
             end: checks.len(),
             input_end: 0,
             kind,
