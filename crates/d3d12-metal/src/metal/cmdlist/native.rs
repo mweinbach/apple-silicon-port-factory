@@ -351,6 +351,8 @@ impl CommandList {
             return Err(e);
         }
         let mut group = native::Group {
+            direct: false,
+            handoff: None,
             end: checks.len(),
             input_end: 0,
             kind,
@@ -436,7 +438,10 @@ impl CommandList {
         groups: Option<[u32; 3]>,
     ) -> Result<(), String> {
         if let Some(axis) = &p.axis {
-            self.native_dispatch_uses(axis.get(p)?, p.threadgroup, groups)?;
+            axis.check(p)?;
+            if let Some(proof) = &axis.proof {
+                self.native_dispatch_uses(proof, p.threadgroup, groups)?;
+            }
         }
         Ok(())
     }

@@ -62,7 +62,8 @@ pub(in crate::metal) fn checked(
 // The public fields of a pipeline can be replaced. Pin the exact original
 // objects and never transfer this proof to another shader, PSO or root.
 pub(in crate::metal) struct Pipeline {
-    proof: DispatchUses,
+    pub(in crate::metal) proof: Option<DispatchUses>,
+    pub(in crate::metal) stores: Option<Arc<dxil_metal::native_dxil::ImageStores>>,
     shader: Arc<CompiledShader>,
     pso: Retained<MtlComputePipeline>,
     root: u128,
@@ -74,9 +75,12 @@ impl Pipeline {
         shader: &Arc<CompiledShader>,
         pso: &Retained<MtlComputePipeline>,
     ) -> Result<Option<Box<Self>>, String> {
-        Ok(checked(dxil, rs, shader)?.map(|proof| {
+        let proof = checked(dxil, rs, shader)?;
+        let stores = super::handoff::checked(dxil, rs, shader)?;
+        Ok((proof.is_some() || stores.is_some()).then(|| {
             Box::new(Self {
                 proof,
+                stores,
                 shader: shader.clone(),
                 pso: pso.clone(),
                 root: rs.hash(),
@@ -84,7 +88,7 @@ impl Pipeline {
         }))
     }
 
-    pub(in crate::metal) fn get(&self, p: &ComputePipeline) -> Result<&DispatchUses, String> {
+    pub(in crate::metal) fn check(&self, p: &ComputePipeline) -> Result<(), String> {
         if !Arc::ptr_eq(&self.shader, &p.shader)
             || !std::ptr::eq(&*self.pso, &*p.pso)
             || self.root != p.rs.hash()
@@ -92,7 +96,7 @@ impl Pipeline {
         {
             return Err("dispatch axis proof no longer identifies this compute pipeline".into());
         }
-        Ok(&self.proof)
+        Ok(())
     }
 }
 

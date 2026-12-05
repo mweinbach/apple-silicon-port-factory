@@ -2,9 +2,10 @@
 //! Walk their *submitted* operands in order. In D3D's advanced model the
 //! first use needs no activation, but two distinct uses of the same bytes
 //! need an intervening alias barrier. A new Execute call starts fresh.
+use super::handoff::Earlier;
 use std::collections::BTreeMap;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Range {
     pub heap: usize,
     pub lo: u64,
@@ -21,6 +22,7 @@ struct Last {
     end: u64,
     owner: usize,
     allowed: Vec<usize>,
+    earlier: Option<Earlier>,
 }
 
 impl Last {
@@ -34,11 +36,12 @@ impl Last {
 pub(super) struct Activity {
     spans: BTreeMap<(usize, u64), Last>,
     barriers: usize,
+    tagged: bool,
 }
 
 impl Activity {
-    /// After a successful access only a barrier can let another owner
-    /// use any of its bytes. Count even partial grants and wildcards.
+    /// Invalidate cached indexed replay after grants, compatibility
+    /// transfers or installing evidence that another access must consume.
     pub(super) fn barriers(&self) -> usize {
         self.barriers
     }
@@ -100,6 +103,7 @@ impl Activity {
             if last.end == hi && last.permits(owner) {
                 last.owner = owner;
                 last.allowed.clear();
+                last.earlier = None;
                 return Ok(());
             }
         }
@@ -118,6 +122,7 @@ impl Activity {
                 end: hi,
                 owner,
                 allowed: Vec::new(),
+                earlier: None,
             },
         );
         Ok(())
@@ -137,6 +142,7 @@ impl Activity {
             _ => return,
         };
         self.edit(r.heap, r.lo, r.hi, |last| {
+            last.earlier = None;
             if before.is_some_and(|b| !last.permits(b.owner)) {
                 return true;
             }
@@ -146,6 +152,50 @@ impl Activity {
             }
             true
         });
+    }
+
+    // Evidence is local to one recorded list. The ordinary explicit
+    // barrier history always spans the entire Execute call.
+    pub(super) fn begin_list(&mut self) {
+        if std::mem::take(&mut self.tagged) {
+            for last in self.spans.values_mut() {
+                last.earlier = None;
+            }
+        }
+    }
+
+    pub(super) fn remember(&mut self, r: Range, earlier: Earlier) {
+        if let Some(last) = self.spans.get_mut(&(r.heap, r.lo)) {
+            if last.owner == r.owner && last.end == r.hi && last.allowed.is_empty() {
+                last.earlier = Some(earlier);
+                self.tagged = true;
+                self.barriers += 1;
+            }
+        }
+    }
+
+    pub(super) fn earlier(&self, r: Range) -> Option<(usize, Earlier)> {
+        let last = self.spans.get(&(r.heap, r.lo))?;
+        (last.end == r.hi && last.allowed.is_empty()).then_some(())?;
+        Some((last.owner, last.earlier?))
+    }
+
+    /// Consume exactly one rejected interval, only after independently
+    /// proving its ordered initialization. This creates no D3D grant.
+    pub(super) fn initialized(
+        &mut self,
+        r: Range,
+        old: usize,
+        earlier: Earlier,
+    ) -> Result<(), String> {
+        if old == r.owner || self.earlier(r) != Some((old, earlier)) {
+            return Err("placed image predecessor changed during admission".into());
+        }
+        let last = self.spans.get_mut(&(r.heap, r.lo)).unwrap();
+        last.owner = r.owner;
+        last.earlier = None;
+        self.barriers += 1;
+        Ok(())
     }
 }
 

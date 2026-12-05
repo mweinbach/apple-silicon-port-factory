@@ -7,6 +7,7 @@ mod ray;
 mod activity;
 mod counters;
 mod depth;
+mod handoff;
 mod placement;
 mod projections;
 mod publications;
@@ -15,6 +16,7 @@ pub mod sampler_heap;
 mod slot_writes;
 pub(in crate::metal) use counters::note_counter;
 pub(super) use placement::IndexedPlacements;
+pub(super) use handoff::Image;
 pub(in crate::metal) use publications::Generation;
 use publications::{Fact, Publications};
 pub(super) use ray::admit_rays;
@@ -105,6 +107,7 @@ pub(in crate::metal) struct Resident {
     explicit: bool,
     flags: u32,
     placement: Option<placement::Placement>,
+    submitted: AtomicBool,
     transient_depth: OnceLock<Box<depth::Attachments>>,
     published: Mutex<HashMap<u64, PublishedView>>,
     retired: OnceLock<(Vec<Retained<MtlTexture>>, Vec<PoolSlot>)>,
@@ -207,9 +210,11 @@ pub(super) struct Pins {
     pub(super) line_heaps: Vec<Arc<super::line::Heap>>,
     pub(super) roots: Vec<Arc<super::mip::Arguments>>,
     pub(super) inactive: Vec<Arc<super::inactive::Arguments>>,
+    pub(super) image_arguments: Vec<Arc<super::handoff::Arguments>>,
     pub(super) reports: Vec<Box<dyn super::guarded::Report>>,
     // A later operand or command list can still reject the entire batch.
     pub(super) handoff_warnings: Vec<String>,
+    handoffs: handoff::Publication,
 }
 type Key = (Class, Slot);
 
@@ -317,6 +322,7 @@ pub(in crate::metal) fn register_heap(b: &MtlBuffer, kind: u32, count: u32) {
         return;
     }
     let owner = Arc::new(Resident {
+        submitted: AtomicBool::new(false),
         generation: Generation::new(),
         base: 0,
         api_released: AtomicBool::new(false),
@@ -495,6 +501,7 @@ impl Registration {
             return None;
         }
         let owner = Arc::new(Resident {
+            submitted: AtomicBool::new(false),
             generation: Generation::new(),
             base: r.gpu_va,
             api_released: AtomicBool::new(false),

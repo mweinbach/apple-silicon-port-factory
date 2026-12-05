@@ -13,7 +13,7 @@ use crate::metal::pipeline::{
     resolve_pso_hk_profile, ComputeBind, ComputePipeline, HandleKindProfile, READS_TEX,
 };
 use crate::metal::resource;
-use objc2_metal::{MTL4ComputeCommandEncoder, MTLSize, MTLStages};
+use objc2_metal::{MTL4ArgumentTable, MTL4ComputeCommandEncoder, MTLSize, MTLStages};
 use std::sync::Arc;
 
 /// The heaps selected by SetDescriptorHeaps. Capture identity on the
@@ -105,6 +105,58 @@ impl CommandList {
         root.flush(&mut ring)
     }
 
+    // Volatile tables are resolved at Execute. Order any potential transfer
+    // while recording, then let admission select only its proven destinations.
+    // No D3D alias step is synthesized. An old utility library without these
+    // kernels keeps the ordinary, explicit-only checks.
+    fn prepare_handoff(&mut self, pso: &ComputePipeline, groups: [u32; 3]) -> Result<Option<u64>, String> {
+        let Some(proof) = pso.axis.as_ref().and_then(|p| p.stores.as_ref()) else {
+            return Ok(None);
+        };
+        if !self.native_checks.as_ref().is_some_and(|p| p.has_direct) || pso.linear_trial().is_some() {
+            return Ok(None);
+        }
+        let Some(args) = crate::metal::native::handoff::Arguments::new(proof, pso.threadgroup, groups)? else {
+            return Ok(None);
+        };
+        let Some([origin, discard]) = crate::metal::clear::handoff_kernels()? else {
+            return Ok(None);
+        };
+        let indirect = args.origin();
+        self.native_checks.as_mut().unwrap().arm_handoff(args.clone())?;
+        self.flush_clears(&stats::c::cf_barrier_res, |_| true)?;
+        self.order_placements();
+        self.end_encoder();
+        if indirect.is_some() || args.discards().next().is_some() {
+            let table = self.ensure_util_table()?;
+            let e = self.compute().ok_or("image handoff compute encoder")?;
+            if let Some(address) = indirect {
+                unsafe { table.setAddress_atIndex(address, 0) };
+                e.setArgumentTable(Some(&table));
+                e.setComputePipelineState(origin);
+                let one = MTLSize { width: 1, height: 1, depth: 1 };
+                e.dispatchThreadgroups_threadsPerThreadgroup(one, one);
+            } else {
+                e.setComputePipelineState(discard);
+                for address in args.discards() {
+                    unsafe { table.setAddress_atIndex(address, 0) };
+                    e.setArgumentTable(Some(&table));
+                    unsafe {
+                        e.dispatchThreadgroupsWithIndirectBuffer_threadsPerThreadgroup(
+                            address, MTLSize { width: 8, height: 8, depth: 1 },
+                        );
+                    }
+                }
+            }
+            self.note_stage_ran(MTLStages::Dispatch);
+            // Publish both typed stores and late indirect counts. The
+            // producer barrier requires a subsequent consumer encoder.
+            self.order_placements();
+            self.end_encoder();
+        }
+        Ok(indirect)
+    }
+
     /// `Dispatch(x, y, z)`.
     pub fn dispatch(&mut self, x: u32, y: u32, z: u32) -> Result<(), String> {
         self.disc_unmark(0);
@@ -140,6 +192,13 @@ impl CommandList {
             self.record_dispatch_uses(&pso, Some([x, y, z]))?;
         }
         self.flush_icb_prepass_if_pending();
+        let indirect = if native {
+            self.prepare_handoff(&pso, [x, y, z]).inspect_err(|e| {
+                self.native_checks.get_or_insert_with(Default::default).error = Some(e.clone());
+            })?
+        } else {
+            None
+        };
         self.pt_split();
         let root = self.flush_root(true)?;
         let e = if !native && self.ib_tight_active() {
@@ -893,10 +952,18 @@ impl CommandList {
         } else {
             None
         };
-        e.dispatchThreadgroups_threadsPerThreadgroup(
-            MTLSize { width: x as usize, height: y as usize, depth: z as usize },
-            MTLSize { width: tg[0] as usize, height: tg[1] as usize, depth: tg[2] as usize },
-        );
+        let threads = MTLSize { width: tg[0] as usize, height: tg[1] as usize, depth: tg[2] as usize };
+        if let Some(address) = indirect {
+            unsafe { e.dispatchThreadgroupsWithIndirectBuffer_threadsPerThreadgroup(address, threads) };
+        } else {
+            e.dispatchThreadgroups_threadsPerThreadgroup(
+                MTLSize { width: x as usize, height: y as usize, depth: z as usize },
+                threads,
+            );
+        }
+        if native && linear.is_none() {
+            self.native_checks.as_mut().unwrap().finish_direct();
+        }
         #[cfg(target_os = "macos")]
         if let Some(capture) = capture {
             capture.finish_encoding(&e);

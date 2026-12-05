@@ -61,6 +61,7 @@ pub(super) enum View {
         projection_swizzle: Option<u32>,
         readable: bool,
         whole_2d: bool,
+        whole_image: Option<registry::Image>,
         // The single-mip source ID and the particular use proved for it.
         qualified_uav: Option<super::read_write::QualifiedUav>,
         mips: (u32, u32),
@@ -349,6 +350,22 @@ pub(in crate::metal) fn note_texture(
                 && t.textureType() == Texture::Type2D
                 && swizzle == DEPTH_SRV_SWIZZLE,
             readable: t.usage().contains(Usage::ShaderRead),
+            whole_image: (r.desc.Format == dxgi
+                && r.desc.Layout == 0 && r.desc.SampleCount == 1 && r.desc.SampleQuality == 0
+                && r.desc.array_size() == 1 && r.desc.mip_levels() == 1
+                && matches!((r.desc.Dimension, ty),
+                    (crate::types::dim::TEXTURE2D, Texture::Type2D)
+                    | (crate::types::dim::TEXTURE3D, Texture::Type3D))
+                && mips == (0, 1) && slices == (0, 1) && clamp == 0
+                && swizzle == crate::metal::resource::SWIZZLE_IDENTITY
+                && t.textureType() == ty && t.pixelFormat() == fmt
+                && t.width() as u64 == r.desc.Width && t.height() == r.desc.Height as usize
+                && t.depth() == r.desc.depth() as usize && t.mipmapLevelCount() == 1
+                && t.arrayLength() == 1 && t.sampleCount() == 1
+                && t.usage().contains(Usage::ShaderRead | Usage::ShaderWrite)
+                && (r.desc.Flags & resource_flags::ALLOW_RENDER_TARGET == 0
+                    || t.usage().contains(Usage::RenderTarget)))
+                .then(|| registry::Image::new(r.desc)),
             // Ordered UAVs and paired R32 reads both require the whole image.
             whole_2d: (writable || super::r32::render_image(&r.desc))
                 && r.desc.Format == dxgi

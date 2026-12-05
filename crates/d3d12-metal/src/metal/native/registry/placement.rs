@@ -45,6 +45,9 @@ impl Placement {
             return Err("overlapping placed allocation".into());
         }
         if let Some(spans) = &mut keep.dispatch {
+            if let Some(op) = &mut spans.images {
+                op.first.entry(owner).or_insert_with(|| !keep.allocations.contains_key(&owner));
+            }
             spans.access(self.range(owner), accesses_storage, &mut keep.activity)?;
         }
         Ok(())
@@ -144,6 +147,7 @@ pub(super) fn unique_address<T>(
 /// from texel coordinates, a subview, or a filtered subset of a dynamic range.
 #[derive(Default)]
 pub(super) struct Spans {
+    pub(super) images: Option<Box<super::handoff::Operation>>,
     bounds: BTreeMap<(usize, u64), Bound>,
     active: Vec<Slots>,
     has_nonstorage: bool,
@@ -160,6 +164,9 @@ impl Spans {
         if self.add(r, accessed)? {
             // Check at the exact operand for its slot diagnostic. A
             // failure drops the complete batch and its private history.
+            if let Some(op) = &mut self.images {
+                return op.access(activity, r);
+            }
             activity.access(r)?;
         }
         Ok(())
