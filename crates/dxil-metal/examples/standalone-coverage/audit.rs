@@ -75,6 +75,7 @@ fn translation(t: &NativeTranslation) -> Translation {
         stage: format!("{:?}", t.reflection.stage),
         msl_sha256: digest(t.msl.as_bytes()),
         source_notes: t.source_notes(),
+        required_ordered_link: ordered_link(&t.reflection.info),
     }
 }
 
@@ -94,14 +95,25 @@ impl Audit<'_> {
         let read = || {
             let bytes = fs::read(&file).map_err(|e| format!("reading {k:032x}.aw2s: {e}"))?;
             let shader = decode_aw2s(&bytes).map_err(|e| e.to_string())?;
+            if shader.key != k {
+                return Err("persisted record has the wrong key".into());
+            }
             Ok::<_, String>((digest(&bytes), shader))
         };
-        // Inspect a cache-only record before normal lookup, which may otherwise
-        // evict a corrupt file. A build checks the persisted bytes after writing.
-        let before = (self.phase == Phase::CacheOnly).then(read).transpose()?;
+        // Inspect existing records before normal lookup can evict corrupt
+        // bytes. Missing files must exercise the real cache-only miss path.
+        let before =
+            if self.phase == Phase::CacheOnly && file.try_exists().map_err(|e| e.to_string())? {
+                Some(read()?)
+            } else {
+                None
+            };
         let s = p.compile(req).map_err(|e| e.to_string())?;
         let (aw2s_sha256, disk) = match before {
             Some(v) => v,
+            None if self.phase == Phase::CacheOnly => {
+                return Err("hit without the exact persisted record".into())
+            }
             None => read()?,
         };
         if disk != *s
@@ -129,6 +141,7 @@ impl Audit<'_> {
             metal_entry: s.function_name.clone(),
             metallib_sha256: digest(&s.metallib),
             aw2s_sha256,
+            required_ordered_link: ordered_link(&s.reflection.info),
         };
         Ok((artifact, s))
     }
@@ -241,6 +254,7 @@ pub fn scan(
     let manifest = &input.manifest;
     let mut report = Report {
         schema: 1,
+        scope: SCOPE,
         phase,
         records_sha256: hex(&input.records_sha256),
         target: target_name(target),

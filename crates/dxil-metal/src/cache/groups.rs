@@ -12,6 +12,7 @@ use std::{cell::LazyCell, sync::Arc};
 mod linked;
 pub use linked::{LinkedStages, StageVariants};
 mod mesh;
+mod ordered;
 mod ray;
 pub use ray::ray_dispatch_key;
 pub use mesh::MeshStages;
@@ -206,6 +207,9 @@ impl ShaderPipeline {
         }
         if native {
             (*layout).clone()?;
+            if let (Some(request), Some(pixel)) = (ps.as_ref(), pair.1.as_ref()) {
+                ordered::check(&vs, &pair.0, request, pixel)?;
+            }
         }
         self.check_approval(recipe_key, &pair.0)?;
         if let Some(p) = &pair.1 {

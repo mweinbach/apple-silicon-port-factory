@@ -455,6 +455,33 @@ mod tests {
         shader.reflection.stage = S::Fragment;
         shader.reflection.info = StageInfo::None;
         assert!(round_trip(&shader).is_err());
+
+        let entry = crate::native_dxil::STANDALONE_ORDERED_FRAGMENT_ENTRY;
+        shader.function_name = entry.into();
+        shader.reflection.function_name = entry.into();
+        assert!(round_trip(&shader).is_err());
+        shader.reflection.info = StageInfo::OrderedStandaloneFragment {
+            inputs: crate::OrderedFragmentInputs { layer: true, viewport: false, primitive_base: false },
+            outputs: Default::default(),
+            discards: false,
+        };
+        assert_eq!(round_trip(&shader).unwrap(), shader);
+        shader.stage = S::Vertex;
+        assert!(round_trip(&shader).is_err());
+        shader.stage = S::Fragment;
+        shader.reflection.stage = S::Vertex;
+        assert!(round_trip(&shader).is_err());
+        shader.reflection.stage = S::Fragment;
+        shader.function_name = "ps".into();
+        assert!(round_trip(&shader).is_err());
+        shader.function_name = entry.into();
+        shader.reflection.function_name = "ps".into();
+        assert!(round_trip(&shader).is_err());
+        shader.reflection.function_name = entry.into();
+        shader.native_bindings = Some(NativeBindings::Dxil(vec![]));
+        assert!(round_trip(&shader).is_err());
+        shader.native_bindings = None;
+        assert!(round_trip(&shader).is_err());
     }
 
     #[test]

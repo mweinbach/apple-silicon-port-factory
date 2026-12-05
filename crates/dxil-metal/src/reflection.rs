@@ -106,6 +106,13 @@ pub enum StageInfo {
         outputs: crate::StandaloneOutputs,
         discards: bool,
     },
+    /// Full pixel exports requiring the ordered vertex and draw ABI. The
+    /// original request supplies no partner, attachment layout or draw bounds.
+    OrderedStandaloneFragment {
+        inputs: crate::OrderedFragmentInputs,
+        outputs: crate::StandaloneOutputs,
+        discards: bool,
+    },
     Geometry {
         outputs: Vec<VertexAttribute>,
         is_passthrough: bool,
@@ -158,6 +165,14 @@ pub enum StageInfo {
 }
 
 impl StageInfo {
+    /// Required partner inputs on a standalone stage, independent of any PSO.
+    pub fn standalone_ordered_inputs(&self) -> Option<crate::OrderedFragmentInputs> {
+        match self {
+            Self::OrderedStandaloneFragment { inputs, .. } => Some(*inputs),
+            _ => None,
+        }
+    }
+
     /// Color count, integer slot mask and discard use across fragment ABIs.
     pub fn fragment_summary(&self) -> Option<(i32, u8, bool)> {
         match self {
@@ -169,7 +184,8 @@ impl StageInfo {
                 crate::fragment::integer_mask(&outputs.colors),
                 *discards,
             )),
-            Self::StandaloneFragment { outputs, discards } => Some((
+            Self::StandaloneFragment { outputs, discards }
+            | Self::OrderedStandaloneFragment { outputs, discards, .. } => Some((
                 outputs.colors.iter().flatten().count() as i32,
                 crate::fragment::integer_mask(&outputs.colors),
                 *discards,

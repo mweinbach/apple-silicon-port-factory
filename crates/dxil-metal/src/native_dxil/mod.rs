@@ -51,6 +51,8 @@ pub(crate) const FRAGMENT_ENTRY: &str = "port_fragment";
 /// system values. Ordinary vertex descriptors cannot be used with this ABI.
 pub const ORDERED_VERTEX_ENTRY: &str = "pf_ordered_vertex_v1";
 pub const ORDERED_FRAGMENT_ENTRY: &str = "pf_ordered_fragment_v1";
+/// Unprojected pixel exports. Requires ORDERED_VERTEX_ENTRY and its draw ABI.
+pub const STANDALONE_ORDERED_FRAGMENT_ENTRY: &str = "pf_standalone_ordered_fragment_v1";
 
 /// Only an explicit capability decline is eligible for a compatibility producer.
 /// This importer checks its IR invariants, not DXIL signatures or full DXC validity.
@@ -308,6 +310,9 @@ fn compile(
     } else {
         opts.metal_function_name.as_deref().unwrap_or(default_name)
     };
+    if function_name == STANDALONE_ORDERED_FRAGMENT_ENTRY {
+        return Err(invalid("reserved standalone ordered pixel entry"));
+    }
     if function_name.is_empty()
         || !function_name
             .bytes()
@@ -329,7 +334,29 @@ fn compile(
     }
     let mut ir = decode::import(&module, &c, profile)?;
     let ordered = stage == ShaderStage::Fragment && raster_order::requested(&ir)?;
-    if opts.native_ordered_routing && stage == ShaderStage::Fragment {
+    // The original standalone request has no vertex or attachment state.
+    // Preserve even an unused declared index. The ordinary Metal system
+    // input would expose the physical (possibly clamped) destination.
+    let standalone_route =
+        if ordered && !opts.native_ordered_routing && opts.native_fragment.is_none() {
+            ir.graphics
+                .as_ref()
+                .and_then(graphics::Interface::ordered_inputs)
+        } else {
+            None
+        };
+    let function_name = if standalone_route.is_some() {
+        if opts.metal_function_name.is_some() {
+            return Err(unsupported(
+                "custom entry name for a standalone ordered pixel",
+            ));
+        }
+        STANDALONE_ORDERED_FRAGMENT_ENTRY
+    } else {
+        function_name
+    };
+    let ordered_routing = opts.native_ordered_routing || standalone_route.is_some();
+    if ordered_routing && stage == ShaderStage::Fragment {
         if !ordered {
             return Err(invalid(
                 "ordered routing requires a raster-ordered pixel shader",
@@ -382,7 +409,7 @@ fn compile(
         .transpose()?;
     let opts = routed.as_ref().unwrap_or(opts);
     let info = match (&ir.graphics, &ir.mesh) {
-        (Some(graphics), None) => graphics.reflection(&ir, opts)?,
+        (Some(graphics), None) => graphics.reflection(&ir, opts, standalone_route)?,
         (None, Some(mesh)) => mesh.reflection(opts)?,
         (None, None) => StageInfo::Compute {
             threadgroup_size: ir.threads,
@@ -390,7 +417,7 @@ fn compile(
         _ => return Err(invalid("multiple stage interfaces")),
     };
     let (msl, fragment_gradients) =
-        emit::source_with_gradients(&ir, &plan, function_name, opts.native_ordered_routing)?;
+        emit::source_with_gradients(&ir, &plan, function_name, ordered_routing)?;
     Ok(Translation {
         msl,
         group_refinements: plan.memory.refinements(&ir),

@@ -11,6 +11,8 @@ use std::{
     fmt::Write,
 };
 
+pub const SCOPE: &str = "standalone_stage";
+
 pub fn hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for b in bytes {
@@ -55,6 +57,21 @@ pub struct Translation {
     pub stage: String,
     pub msl_sha256: String,
     pub source_notes: Vec<SourceNote>,
+    pub required_ordered_link: Option<OrderedLink>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrderedLink {
+    vertex_entry: String,
+    #[serde(flatten)]
+    inputs: dxil_metal::OrderedFragmentInputs,
+}
+
+pub fn ordered_link(info: &dxil_metal::StageInfo) -> Option<OrderedLink> {
+    info.standalone_ordered_inputs().map(|inputs| OrderedLink {
+        vertex_entry: dxil_metal::native_dxil::ORDERED_VERTEX_ENTRY.into(),
+        inputs,
+    })
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,6 +82,7 @@ pub struct Artifact {
     pub metal_entry: String,
     pub metallib_sha256: String,
     pub aw2s_sha256: String,
+    pub required_ordered_link: Option<OrderedLink>,
 }
 
 #[derive(Serialize)]
@@ -187,6 +205,7 @@ pub fn options(o: &CompileOptions) -> Value {
 #[derive(Serialize)]
 pub struct Report {
     pub schema: u32,
+    pub scope: &'static str,
     pub phase: Phase,
     pub records_sha256: String,
     pub target: String,
@@ -209,6 +228,7 @@ pub struct Summary {
     translated: usize,
     with_source_notes: usize,
     requests_by_note: BTreeMap<&'static str, usize>,
+    requires_ordered_vertex: usize,
     artifacts: usize,
     distinct_artifacts: usize,
     requests_by_loaded_function: BTreeMap<&'static str, usize>,
@@ -234,6 +254,17 @@ impl Report {
                 current.extend(r.request_key.iter());
             }
             let result = &row.outcome;
+            if result
+                .translation
+                .as_ref()
+                .is_some_and(|t| t.required_ordered_link.is_some())
+                || result
+                    .artifact
+                    .as_ref()
+                    .is_some_and(|a| a.required_ordered_link.is_some())
+            {
+                s.requires_ordered_vertex += 1;
+            }
             if let Some(t) = &result.translation {
                 s.translated += 1;
                 s.with_source_notes += usize::from(!t.source_notes.is_empty());
@@ -279,7 +310,8 @@ impl Report {
             self.cache = Some(
                 json!({"compiles":c.compiles,"compile_failures":c.compile_failures,
                 "disk_hits":c.disk_hits,"memory_hits":c.memory_hits,"disk_errors":c.disk_errors,
-                "disk_bytes_written":c.disk_bytes_written}),
+                "stage_reuses":c.stage_reuses,"native_probes":c.native_probes,"negative_hits":c.negative_hits,
+                "disk_bytes_read":c.disk_bytes_read,"disk_bytes_written":c.disk_bytes_written}),
             );
             if c.disk_errors != 0 || c.compile_failures != 0 {
                 self.errors.push("cache I/O or compilation errors".into());
@@ -287,6 +319,9 @@ impl Report {
             if self.phase == Phase::CacheOnly
                 && (c.compiles != 0
                     || c.memory_hits != 0
+                    || c.stage_reuses != 0
+                    || c.native_probes != 0
+                    || c.negative_hits != 0
                     || c.disk_bytes_written != 0
                     || c.disk_hits != s.artifacts as u64)
             {
@@ -322,6 +357,7 @@ impl Report {
 #[derive(Deserialize)]
 pub struct Baseline {
     schema: u32,
+    scope: String,
     phase: Phase,
     complete: bool,
     target: String,
@@ -349,6 +385,7 @@ impl Baseline {
         let b: Self =
             serde_json::from_slice(bytes).map_err(|e| format!("invalid build report: {e}"))?;
         if b.schema != 1
+            || b.scope != SCOPE
             || b.phase != Phase::Metallib
             || !b.complete
             || b.target != target

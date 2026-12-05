@@ -179,11 +179,28 @@ fn offline_then_fresh_tool_free_lookup() {
         assert_eq!(r["cache"]["compiles"], 0);
         assert_eq!(r["cache"]["memory_hits"], 0);
         assert_eq!(r["summary"]["translated"], 0);
+        if code == 0 {
+            assert_eq!(r["summary"]["requires_ordered_vertex"], 1);
+            assert_eq!(
+                r["requests"][3]["artifact"]["required_ordered_link"]["layer"],
+                true
+            );
+        }
         fs::write("lookup.json", serde_json::to_vec(&(code, r)).unwrap()).unwrap();
         return;
     }
     let d = Temp::new();
     record(&d.0);
+    let bytes = include_bytes!("../../tests/fixtures/standalone_ordered.ps.dxil");
+    let root = RootSignature::new_deferred(RootSignatureDesc::covering_dxil(bytes).unwrap());
+    ManifestWriter::open(&d.0)
+        .unwrap()
+        .record(&CompileRequest::new(
+            bytes,
+            Some(&root),
+            &CompileOptions::default(),
+        ))
+        .unwrap();
     let cache = d.0.join("cache");
     let mut args = vec!["--metallib", cache.to_str().unwrap(), "--jobs", "2"];
     if cfg!(feature = "metal") {
@@ -191,12 +208,21 @@ fn offline_then_fresh_tool_free_lookup() {
     }
     let (code, r) = execute(&d.0, &args).unwrap();
     assert_eq!(code, 0, "{r}");
-    assert_eq!(r["cache"]["compiles"], 2);
-    assert_eq!(r["summary"]["artifacts"], 3);
+    assert_eq!(r["scope"], "standalone_stage");
+    assert_eq!(r["cache"]["compiles"], 3);
+    assert_eq!(r["summary"]["artifacts"], 4);
+    assert_eq!(r["summary"]["requires_ordered_vertex"], 1);
+    let link = serde_json::json!({
+        "vertex_entry": "pf_ordered_vertex_v1",
+        "layer": true, "viewport": true, "primitive_base": true
+    });
+    for phase in ["translation", "artifact"] {
+        assert_eq!(r["requests"][3][phase]["required_ordered_link"], link);
+    }
     if cfg!(feature = "metal") {
         assert_eq!(
             r["summary"]["requests_by_loaded_function"],
-            serde_json::json!({"kernel":2,"vertex":1})
+            serde_json::json!({"kernel":2,"vertex":1,"fragment":1})
         );
     }
     assert_eq!(r["requests"][0]["artifact"], r["requests"][1]["artifact"]);
@@ -230,18 +256,27 @@ fn offline_then_fresh_tool_free_lookup() {
         fs::remove_file(result).unwrap();
         assert_eq!(code, expected, "{r}");
         assert_eq!(r["cache"]["disk_hits"], hits);
+        r
     };
-    child(0, 3);
+    child(0, 4);
+    let mut wrong = r.clone();
+    wrong["requests"][3]["artifact"]["required_ordered_link"] = Value::Null;
+    fs::write(&report, serde_json::to_vec(&wrong).unwrap()).unwrap();
+    child(4, 4);
     let mut wrong = r.clone();
     wrong["requests"][0]["artifact"]["aw2s_sha256"] = "wrong".into();
     fs::write(&report, serde_json::to_vec(&wrong).unwrap()).unwrap();
-    child(4, 3);
+    child(4, 4);
     fs::write(&report, serde_json::to_vec(&r).unwrap()).unwrap();
     let k = r["requests"][0]["artifact"]["key"].as_str().unwrap();
     let file = cache.join(format!("{ns}/{}/{k}.aw2s", &k[..2]));
     fs::write(&file, b"damaged").unwrap();
-    child(4, 1);
+    child(4, 2);
     assert_eq!(fs::read(&file).unwrap(), b"damaged");
     fs::remove_file(&file).unwrap();
-    child(4, 1);
+    let miss = child(4, 2);
+    assert!(miss["requests"][0]["loss"]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("precompiled shader cache miss"));
 }

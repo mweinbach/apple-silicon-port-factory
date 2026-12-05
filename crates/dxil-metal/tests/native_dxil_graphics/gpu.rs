@@ -14,6 +14,8 @@ use std::{path::Path, process::Command, ptr::NonNull};
 mod defined;
 #[path = "standalone_gpu.rs"]
 mod standalone_gpu;
+#[path = "standalone_ordered_gpu.rs"]
+mod standalone_ordered_gpu;
 
 type Texture = Retained<Obj<dyn MTLTexture>>;
 type Buffer = Retained<Obj<dyn MTLBuffer>>;
@@ -170,7 +172,12 @@ fn pipeline(
                 .setPixelFormat(format);
         }
     }
-    desc.setVertexDescriptor(Some(&vd));
+    if ps.0.info.standalone_ordered_inputs().is_some() {
+        assert!(inputs.is_empty());
+        desc.setInputPrimitiveTopology(MTLPrimitiveTopologyClass::Triangle);
+    } else {
+        desc.setVertexDescriptor(Some(&vd));
+    }
     PipelineCache::open(
         d,
         &PipelineCacheConfig {
