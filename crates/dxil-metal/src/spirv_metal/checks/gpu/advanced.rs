@@ -595,7 +595,7 @@ fn forced_early_tests_control_fragment_side_effects() {
                 &gpu,
                 (&vl, &v),
                 (&fl, &f),
-                0..3,
+                Draw::Vertices(0..3),
                 &table,
                 (&[&count], &[]),
                 Some((&depth, &state, clear)),
@@ -751,6 +751,74 @@ fn external_vulkan_row_major_grid_readback() {
             let y = 0.75 - (i / 4) as f64 * 0.5;
             let expected = [0.5 + 0.25 * x, 0.5625 + 0.25 * y, 0.3125, 0.8125].map(unorm);
             assert_eq!(actual, expected, "pixel {i}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Metal 4, Xcode Metal tools and spirv-val"]
+fn indexed_draw_parameters_readback() {
+    use spirv::{BuiltIn, Capability, Decoration, Op};
+    // WGSL lacks the Vulkan draw parameters. Give two signed vertex
+    // arguments their SPIR-V builtin decorations and validate the module.
+    let words = wgsl_spirv(
+        r#"
+        struct V { @builtin(position) p:vec4<f32>, @location(0) color:vec4<f32> }
+        @vertex fn main(@builtin(vertex_index) vertex:u32,
+                        @builtin(instance_index) instance:u32,
+                        @location(5) base_v:i32, @location(6) base_i:i32)->V {
+            let i=vertex%4u;
+            let xy=vec2<f32>(vec2<bool>(i==1u,i==2u))*4.-1.;
+            return V(vec4(xy,0.,1.),vec4(f32(base_v+4)/8.,f32(base_i)/16.,f32(instance)/16.,1.));
+        }
+    "#,
+    );
+    let mut spv = words[..5].to_vec();
+    spv.extend([
+        (2 << 16) | Op::Capability as u32,
+        Capability::DrawParameters as u32,
+    ]);
+    for (_, op, w) in spv::instructions(&words) {
+        if op == Some(Op::Decorate) && w[2] == Decoration::Location as u32 && matches!(w[3], 5 | 6)
+        {
+            let builtin = if w[3] == 5 {
+                BuiltIn::BaseVertex
+            } else {
+                BuiltIn::BaseInstance
+            };
+            spv.extend([w[0], w[1], Decoration::BuiltIn as u32, builtin as u32]);
+        } else {
+            spv.extend_from_slice(w);
+        }
+    }
+    let input = bytes(&spv);
+    validate_spirv(&input);
+    let gpu = Gpu::new();
+    let (fl,f,_)=gpu.shader(ShaderSource::Wgsl("@fragment fn main(@location(0) color:vec4<f32>)->@location(0) vec4<f32>{return color;}"),&selected("main"));
+    for optimize in [false, true] {
+        let opts = ShaderOptions {
+            optimize,
+            ..Default::default()
+        };
+        let (vl, v, _) = gpu.shader(ShaderSource::Spirv(&input), &opts);
+        for (indices, base_vertex, base_instance) in [([3, 4, 5], -3, 11), ([0, 1, 2], 4, 2)] {
+            let indices = gpu.buffer(&indices);
+            let pixels = render_pass(
+                &gpu,
+                (&vl, &v),
+                (&fl, &f),
+                Draw::IndexedTriangle {
+                    indices: &indices,
+                    base_vertex,
+                    base_instance,
+                },
+                &gpu.table(),
+                (&[&indices], &[]),
+                None,
+            );
+            let first = unorm(base_instance as f64 / 16.);
+            let expected = [unorm((base_vertex + 4) as f64 / 8.), first, first, 255];
+            assert_eq!(pixels, [expected; 16]);
         }
     }
 }

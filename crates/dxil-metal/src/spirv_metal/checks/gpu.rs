@@ -406,18 +406,27 @@ fn render_rgba(
         gpu,
         (vlib, vertex),
         (flib, fragment),
-        vertices,
+        Draw::Vertices(vertices),
         table,
         (buffers, textures),
         None,
     )
 }
 
+enum Draw<'a> {
+    Vertices(std::ops::Range<usize>),
+    IndexedTriangle {
+        indices: &'a Buffer,
+        base_vertex: isize,
+        base_instance: usize,
+    },
+}
+
 fn render_pass(
     gpu: &Gpu,
     (vlib, vertex): (&Library, &CompiledShader),
     (flib, fragment): (&Library, &CompiledShader),
-    vertices: std::ops::Range<usize>,
+    draw: Draw<'_>,
     table: &ProtocolObject<dyn MTL4ArgumentTable>,
     (buffers, textures): (&[&Buffer], &[&Texture]),
     depth: Option<(&Texture, &ProtocolObject<dyn MTLDepthStencilState>, f64)>,
@@ -483,11 +492,13 @@ fn render_pass(
             height: 4,
         });
         unsafe {
-            enc.drawPrimitives_vertexStart_vertexCount(
-                MTLPrimitiveType::Triangle,
-                vertices.start,
-                vertices.len(),
-            )
+            match draw {
+                Draw::Vertices(vertices)=>enc.drawPrimitives_vertexStart_vertexCount(
+                    MTLPrimitiveType::Triangle,vertices.start,vertices.len()),
+                Draw::IndexedTriangle {indices,base_vertex,base_instance} =>
+                    enc.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferLength_instanceCount_baseVertex_baseInstance(
+                        MTLPrimitiveType::Triangle,3,MTLIndexType::UInt32,indices.gpuAddress(),12,1,base_vertex,base_instance),
+            }
         }
         enc.endEncoding();
     });
