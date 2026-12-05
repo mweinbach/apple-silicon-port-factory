@@ -9,7 +9,10 @@
 //! See https://learn.microsoft.com/windows/win32/direct3d12/copying-descriptors
 //! and https://learn.microsoft.com/windows/win32/direct3d12/root-signature-version-1-1.
 
-use super::{enabled, registry, BoundHeap, Class, Fact, Generation, Pins, Registry, Resident, Resource, Slot, View, LIVE};
+use super::{
+    enabled, registry, BoundHeap, Class, Fact, Generation, Pins, Registry, Resident, Resource,
+    Slot, View, LIVE,
+};
 use crate::metal::{
     descriptor::{self, heap_kind, DescriptorHeap, UavClearLookup},
     views::{self, Encoded, Entry},
@@ -93,11 +96,6 @@ impl Registry {
         }
     }
 
-    pub(in crate::metal::native) fn tracks_resources(&self, bound: BoundHeap) -> Result<bool, String> {
-        let h = self.bound_heap(bound, heap_kind::CBV_SRV_UAV)?;
-        Ok(self.resource_heaps.contains(h.cpu))
-    }
-
     /// A managed write must still name the exact live publication. Byte equality
     /// alone cannot distinguish a retired generation, failed write or remap.
     /// Defer pinning until after checking the type, extent and write aliases.
@@ -122,7 +120,9 @@ impl Registry {
             Origin::View(g) => Some(g),
             _ => return Err("not a raw buffer view or compatible null"),
         };
-        access.check_descriptor(&slot).map_err(|_| "invalid raw buffer encoding")?;
+        access
+            .check_descriptor(&slot)
+            .map_err(|_| "invalid raw buffer encoding")?;
         let p = self.publication((Class::Srv, slot), generation, "no live SRV publication")?;
         match &p.fact {
             // The compiler proves ordinary DWORD loads only. A four-byte
@@ -140,23 +140,27 @@ impl Registry {
         Ok(Some((&p.owner, slot)))
     }
 
+    /// Only a managed heap can supply the per-slot proof. None requires
+    /// ordinary admission of the complete interval, including holes.
     pub(in crate::metal::native) fn raw_reads<'a>(
         &'a self,
         bound: BoundHeap,
         table: u64,
         access: &'a ResourceAccess,
         keep: &mut Pins,
-    ) -> Result<impl Iterator<Item = (u32, RawRead<'a>)> + 'a, String> {
+    ) -> Result<Option<impl Iterator<Item = (u32, RawRead<'a>)> + 'a>, String> {
         let (base, indices) = self.slot_range(bound, table, access, 0, keep)?;
         let start = base + indices.start as usize * STRIDE;
         let end = base + indices.end as usize * STRIDE;
         if !self.resource_heaps.contains(start) {
-            return Err("indexed raw arguments require a tracked heap".into());
+            return Ok(None);
         }
-        Ok(self.resource_heaps.written(start, end).map(move |(addr, w)| {
-            let index = ((addr - start) / STRIDE) as u32;
-            (index, self.raw_read(access, addr, w))
-        }))
+        Ok(Some(self.resource_heaps.written(start, end).map(
+            move |(addr, w)| {
+                let index = ((addr - start) / STRIDE) as u32;
+                (index, self.raw_read(access, addr, w))
+            },
+        )))
     }
 }
 
@@ -218,8 +222,13 @@ pub(in crate::metal) fn clear(addr: usize, r: &Resource) -> Option<UavClearLooku
 // copy. A null has no extent, including a zero-element structured null.
 fn raw_null(d: &[u8; 40]) -> bool {
     let word = |i: usize| u32::from_le_bytes(d[i * 4..i * 4 + 4].try_into().unwrap());
-    word(1) == 1 && matches!(word(2), 0 | 0x1688)
-        && matches!((word(0), word(7), word(8)), (39, 0, 1) | (0, 4, 0))
+    let (format, dimension, mapping) = (word(0), word(1), word(2));
+    let (stride, flags) = (word(7), word(8));
+    // D3D12_BUFFER_SRV with identity mapping. Match either R32_TYPELESS
+    // with the RAW flag or UNKNOWN with a single DWORD per element.
+    dimension == 1
+        && matches!(mapping, 0 | 0x1688)
+        && matches!((format, stride, flags), (39, 0, 1) | (0, 4, 0))
 }
 
 unsafe fn store(
@@ -253,7 +262,11 @@ unsafe fn store(
             let write = origin.map(|origin| Write {
                 class,
                 origin,
-                uav: if class == Class::Uav { desc.copied() } else { None },
+                uav: if class == Class::Uav {
+                    desc.copied()
+                } else {
+                    None
+                },
             });
             live.resource_heaps.put(dst, bytes, write);
         }
@@ -302,15 +315,7 @@ unsafe fn write_view(
 ) -> Result<(), String> {
     let class = if uav { Class::Uav } else { Class::Srv };
     let entry = encoded.as_ref().ok().copied();
-    let tracked = unsafe {
-        store(
-            dst,
-            class,
-            entry,
-            r.is_none(),
-            desc,
-        )
-    };
+    let tracked = unsafe { store(dst, class, entry, r.is_none(), desc) };
     // Only legacy heaps need the old pointer-based clear fallback. Never
     // leave a managed heap's pointer in that map after its storage is freed.
     if uav && !tracked {

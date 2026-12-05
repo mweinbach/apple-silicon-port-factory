@@ -18,7 +18,7 @@ fn layout(count: u32) -> std::sync::Arc<RootSignature> {
 #[test]
 fn retain_the_interval_and_check_the_actual_load() {
     let opts = CompileOptions::default();
-    for count in [65, u32::MAX] {
+    for count in [1, 65, u32::MAX] {
         let rs = layout(count);
         let req = CompileRequest::new(SHADER, Some(&rs), &opts);
         for t in [
@@ -40,12 +40,13 @@ fn retain_the_interval_and_check_the_actual_load() {
                 assert!(a.descriptor_range(u32::MAX).is_err());
             } else {
                 assert_eq!(checked, Some(a));
-                assert_eq!(a.descriptor_range(69).unwrap(), 4..69);
-                assert!(a.descriptor_range(68).is_err());
+                let end = 4 + count;
+                assert_eq!(a.descriptor_range(end).unwrap(), 4..end);
+                assert!(a.descriptor_range(end - 1).is_err());
                 let v = a.index_value.unwrap();
                 let bounds = t
                     .msl
-                    .find(&format!("if (v{v} < 7u || relative >= 65u)"))
+                    .find(&format!("if (v{v} < 7u || relative >= {count}u)"))
                     .unwrap();
                 assert!(
                     bounds
@@ -84,5 +85,23 @@ fn query_barrier_and_wave_consumers_keep_full_admission() {
         });
         guard::derive(&ir, &mut plan);
         assert!(plan.access.iter().all(|a| !a.guarded_raw));
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires the Xcode Metal tools and both SDKs"]
+fn compile_indexed_raw_libraries() {
+    use crate::spirv_metal::{MetalTarget, MetalToolchain};
+
+    let opts = CompileOptions::default();
+    for target in [MetalTarget::macos(27, 0), MetalTarget::ios(26, 0)] {
+        let tools = MetalToolchain::discover(target).unwrap();
+        for count in [1, 65] {
+            let rs = layout(count);
+            let t = translate(&CompileRequest::new(SHADER, Some(&rs), &opts)).unwrap();
+            assert!(guard::contract(&t.access).unwrap().is_some());
+            tools.compile(&t.msl).unwrap();
+        }
     }
 }

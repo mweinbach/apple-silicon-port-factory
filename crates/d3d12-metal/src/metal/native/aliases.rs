@@ -175,9 +175,13 @@ impl Aliases {
     /// reads are mutually compatible. Exclude any that would conflict with
     /// an earlier mode, including partial overlap with a writable root tail.
     pub(super) fn disjoint_buffer_reads(&self) -> impl Fn(u64, u64) -> bool {
-        let mut spans: Vec<_> = self.spans.iter().filter_map(|&(space, lo, hi, mode)| {
-            (space == Space::Buffer && mode != Mode::Read).then_some((lo, hi))
-        }).collect();
+        let mut spans: Vec<_> = self
+            .spans
+            .iter()
+            .filter_map(|&(space, lo, hi, mode)| {
+                (space == Space::Buffer && mode != Mode::Read).then_some((lo, hi))
+            })
+            .collect();
         spans.sort_unstable();
         // Prefix maximum handles nested ranges without a quadratic scan.
         let mut end = 0;

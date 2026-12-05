@@ -115,6 +115,13 @@ pub(super) fn put(w: &mut Writer, bindings: &NativeBindings) {
             w.u8(tag).u64(entries.len() as u64);
             for e in entries {
                 let (kind, param) = match e.kind {
+                    // Never silently discard a conflicting link on encode.
+                    // Kind zero is invalid in every DXIL binding version.
+                    k if (e.guarded_raw && k != K::Raw)
+                        || (tag == DXIL_INDEXED_RAW && e.mip_guard.is_some()) =>
+                    {
+                        (0, 0)
+                    }
                     K::Texture1d { component } => (1, component),
                     K::Texture2d { component } => (2, component),
                     K::Texture3d { component } => (4, component),
@@ -484,9 +491,7 @@ pub(super) fn get(r: &mut Reader<'_>, producer: ShaderProducer) -> Result<Native
         let mut entries = (0..n)
             .map(|_| dxil(r, tag))
             .collect::<Result<Vec<_>, _>>()?;
-        if tag == DXIL_INDEXED_RAW
-            && !matches!(il::indexed_raw::contract(&entries), Ok(Some(_)))
-        {
+        if tag == DXIL_INDEXED_RAW && !matches!(il::indexed_raw::contract(&entries), Ok(Some(_))) {
             return Err(bad("DXIL indexed raw contract"));
         }
         if tag == DXIL_V7 {
@@ -719,13 +724,18 @@ mod tests {
             w.buf
         };
         let mut legacy = encode(vec![a.clone()]);
-        let NativeBindings::Dxil(old) = decode(&legacy).unwrap() else { panic!() };
+        let NativeBindings::Dxil(old) = decode(&legacy).unwrap() else {
+            panic!()
+        };
         assert!(!old[0].guarded_raw);
         legacy[0] = DXIL_INDEXED_RAW;
         assert!(decode(&legacy).is_err());
 
         a.guarded_raw = true;
-        let b = il::ResourceAccess { index_value: Some(13), ..a.clone() };
+        let b = il::ResourceAccess {
+            index_value: Some(13),
+            ..a.clone()
+        };
         let mut bytes = encode(vec![a.clone(), b.clone()]);
         assert_eq!(bytes[0], DXIL_INDEXED_RAW);
         let rows = decode(&bytes).unwrap();
@@ -733,11 +743,52 @@ mod tests {
         bytes[0] = DXIL_V5;
         assert!(decode(&bytes).is_err());
         for bad in [
-            il::ResourceAccess { register: 0, ..b.clone() },
-            il::ResourceAccess { count: None, ..b.clone() },
-            il::ResourceAccess { write: true, ..b.clone() },
-            il::ResourceAccess { class: DescriptorRangeType::Uav, ..b.clone() },
-            il::ResourceAccess { binding: B::Table { offset: 8, index: 5 }, ..b },
+            il::ResourceAccess {
+                register: 0,
+                ..b.clone()
+            },
+            il::ResourceAccess {
+                count: None,
+                ..b.clone()
+            },
+            il::ResourceAccess {
+                write: true,
+                ..b.clone()
+            },
+            il::ResourceAccess {
+                class: DescriptorRangeType::Uav,
+                ..b.clone()
+            },
+            il::ResourceAccess {
+                kind: K::Structured { stride: 4 },
+                ..b.clone()
+            },
+            il::ResourceAccess {
+                mip_guard: Some(mip::Guard {
+                    sampler: B::Table {
+                        offset: 8,
+                        index: 2,
+                    },
+                    level: mip::Level::Fixed(0),
+                }),
+                ..b.clone()
+            },
+            il::ResourceAccess {
+                inactive: Some(il::inactive::Guard {
+                    offset: 8,
+                    index: 2,
+                    word: 0,
+                    zero: true,
+                }),
+                ..b.clone()
+            },
+            il::ResourceAccess {
+                binding: B::Table {
+                    offset: 8,
+                    index: 5,
+                },
+                ..b
+            },
         ] {
             assert!(decode(&encode(vec![a.clone(), bad])).is_err());
         }
@@ -746,7 +797,9 @@ mod tests {
         shader.stage = S::Compute;
         shader.reflection.stage = S::Compute;
         assert!(round_trip(&shader).is_err());
-        shader.reflection.info = StageInfo::Compute { threadgroup_size: [8, 1, 1] };
+        shader.reflection.info = StageInfo::Compute {
+            threadgroup_size: [8, 1, 1],
+        };
         assert_eq!(round_trip(&shader).unwrap(), shader);
     }
 

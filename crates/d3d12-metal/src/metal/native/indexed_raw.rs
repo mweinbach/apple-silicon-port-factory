@@ -4,7 +4,7 @@ use super::{
     aliases::Aliases,
     guarded::{self, Shared},
     record::{Check, Source},
-    registry::{registry, Pins, Registry},
+    registry::{Pins, Registry},
     Group, GroupKind,
 };
 use dxil_metal::native_dxil::{
@@ -18,13 +18,10 @@ pub(in crate::metal) struct Arguments {
     buffer: Shared,
     offset: usize,
     root: u64,
-    pub(super) project: bool,
 }
 
 pub(super) fn record(group: &mut Group, check: &Check, root: u64) -> Result<u64, String> {
-    let (Binding::Table { offset, .. }, Source::Table { heap, .. }) =
-        (check.access.binding, &check.source)
-    else {
+    let Binding::Table { offset, .. } = check.access.binding else {
         return Err("expected an indexed raw table".into());
     };
     if root == 0
@@ -38,18 +35,10 @@ pub(super) fn record(group: &mut Group, check: &Check, root: u64) -> Result<u64,
     let offset = offset as usize;
     let buffer = Shared::new(offset + size_of::<Dispatch>())?;
     let address = buffer.0.gpuAddress();
-    // Unmanaged heaps still require full admission. Give them a report
-    // for out-of-range indices too. Missing or recycled heaps fail at submit.
-    let project = registry()
-        .read()
-        .unwrap()
-        .tracks_resources(*heap)
-        .unwrap_or(false);
     group.raw = Some(Arc::new(Arguments {
         buffer,
         offset,
         root,
-        project,
     }));
     Ok(address)
 }
@@ -98,7 +87,10 @@ impl guarded::Report for Report {
                 self.register, self.count
             ),
         };
-        Err(format!("native compute {:032x} rejected indexed raw SRV t{reg} space {}, {location} before this load", self.key, self.space))
+        Err(format!(
+            "native compute {:032x} rejected indexed raw SRV t{reg} space {}, {location}",
+            self.key, self.space
+        ))
     }
 }
 
@@ -119,7 +111,7 @@ impl Arguments {
         self: &Arc<Self>,
         check: &Check,
         live: &Registry,
-        aliases: &Aliases,
+        aliases: &mut Aliases,
         keep: &mut Pins,
     ) -> Result<(), String> {
         let a = &check.access;
@@ -128,13 +120,12 @@ impl Arguments {
         else {
             return Err("expected a finite indexed raw table".into());
         };
-        // Check the physical extent before allocating anything proportional
-        // to it. read() on the registry covers all these writes and owners.
+        // The submission holds the registry read lock over the whole batch.
+        // Check the physical extent before allocating the directory.
         let mut pages = Vec::new();
         let mut views = Vec::new();
         let mut denied = Vec::new();
-        if self.project {
-            let reads = live.raw_reads(*heap, *table, a, keep)?;
+        if let Some(reads) = live.raw_reads(*heap, *table, a, keep)? {
             let disjoint = aliases.disjoint_buffer_reads();
             pages.resize(count.div_ceil(32) as usize, Page::default());
             for (i, read) in reads {
@@ -175,24 +166,26 @@ impl Arguments {
                 page.mask |= bit;
                 views.push(view);
             }
+        } else {
+            // An unmanaged heap has no write provenance. Admit every slot
+            // through the ordinary path. The direct bounds report still
+            // applies. All marked selectors share this exact read contract.
+            check.admit(live, keep, aliases)?;
         }
 
         // One resident allocation for the report, directory and packed views.
         // Even a wholly inactive table gets an in-allocation views pointer.
         let directory = size_of::<Status>();
         let data = (directory + size_of_val(pages.as_slice())).next_multiple_of(align_of::<View>());
-        let payload =
-            Shared::new(data + views.len().max(usize::from(self.project)) * size_of::<View>())?;
+        let project = !pages.is_empty();
+        let records = if project { views.len().max(1) } else { 0 };
+        let payload = Shared::new(data + records * size_of::<View>())?;
         let gpu = payload.0.gpuAddress();
         let dispatch = Dispatch {
             marker: MARKER,
             root: self.root,
-            pages: if self.project {
-                gpu + directory as u64
-            } else {
-                0
-            },
-            views: if self.project { gpu + data as u64 } else { 0 },
+            pages: if project { gpu + directory as u64 } else { 0 },
+            views: if project { gpu + data as u64 } else { 0 },
             report: gpu,
         };
         // Exclusive recording claim. Rewrite the complete argument on each

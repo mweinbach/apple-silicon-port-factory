@@ -771,7 +771,8 @@ impl Registry {
             .ok_or_else(|| "named buffer has no matching live owner".into())
     }
 
-    // The caller already pinned this publication under the registry lock.
+    // The registry lock keeps the publication live. The caller pins every
+    // admitted owner before releasing that lock.
     // Only a tracked write (including a tracked copy) selects its exact
     // generation. Raw bytes must also identify one unambiguous allocation.
     pub(super) fn view_buffer(
