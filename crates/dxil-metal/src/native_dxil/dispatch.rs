@@ -45,7 +45,7 @@ impl DispatchUses {
         if original.is_empty() {
             return Ok(None);
         }
-        super::optimize::run(&mut ir, Some(root), &mut plan, Passes::default())?;
+        super::link_access(&mut ir, Some(root), &mut plan, Some(Passes::default()))?;
         super::compute_guards(&ir, &mut plan);
         let mut lower = Vec::new();
         for (row, after) in bounds(&ir, &plan)? {

@@ -76,3 +76,50 @@ fn a_second_range_at_the_same_root_offset_blocks_exclusion() {
         [2, 4]
     );
 }
+
+#[test]
+fn complete_plan_includes_empty_gather_and_nonempty_sample_links() {
+    use dxil_metal::native_dxil::indexed;
+    let dxil = include_bytes!("fixtures/dispatch_axis_samples.cs.dxil");
+    let mut desc = signature(false).desc().clone();
+    desc.parameters.push(RootParameter {
+        visibility: 0,
+        kind: RootParameterKind::DescriptorTable(vec![DescriptorRange {
+            range_type: Class::Sampler,
+            base_shader_register: 0,
+            register_space: 0,
+            num_descriptors: 1,
+            flags: 0,
+            offset_in_descriptors_from_table_start: 0,
+        }]),
+    });
+    let root = RootSignature::new_deferred(desc);
+    let proof = DispatchUses::from_dxil(dxil, &root).unwrap().unwrap();
+    let emitted = translate(&CompileRequest::new(
+        dxil,
+        Some(&root),
+        &CompileOptions::default(),
+    ))
+    .unwrap();
+    let rows = proof.bindings();
+    assert_eq!(rows, emitted.access);
+    assert!(indexed::matches_optimized_access(dxil, &root, rows).unwrap());
+    let sampler = rows.iter().position(|a| a.class == Class::Sampler).unwrap() as u32;
+    let srv = |n| {
+        rows.iter()
+            .find(|a| a.class == Class::Srv && a.register == n)
+            .unwrap()
+    };
+    assert_eq!(srv(0).packed_samplers.as_deref(), Some([].as_slice()));
+    assert_eq!(
+        srv(1).packed_samplers.as_deref(),
+        Some([sampler].as_slice())
+    );
+    assert_eq!(
+        proof
+            .unused([1; 3], [1; 3])
+            .map(|(_, a)| a)
+            .collect::<Vec<_>>(),
+        [srv(1)]
+    );
+}

@@ -201,10 +201,7 @@ fn compute_access(
     let (c, profile, _, _, module) = super::checked_module(dxil, Some(ShaderStage::Compute))?;
     let mut ir = super::decode::import(&module, &c, profile)?;
     let mut plan = super::verify::prepare(&mut ir, Some(root))?;
-    if let Some(passes) = passes {
-        super::optimize::run(&mut ir, Some(root), &mut plan, passes)?;
-    }
-    super::packed_filter::derive(&ir, &mut plan);
+    super::link_access(&mut ir, Some(root), &mut plan, passes)?;
     super::compute_guards(&ir, &mut plan);
     Ok(plan.access)
 }
