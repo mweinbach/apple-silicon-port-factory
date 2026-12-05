@@ -30,6 +30,7 @@ of this path.
 - Exercise D3D11 and Vulkan on shipping titles, and Metal barriers and residency on a second
   D3D12 engine with the validation layer enabled.
 - Complete Return 0 and Chapter 1 in Alan Wake 2, including resize, audio, input and save/load.
-- Verify offline SPIR-V/WGSL compilation with the Metal toolchain on the target machine.
+- Repeat the [offline shader readbacks](OFFLINE_SHADERS.md) on another GPU family.
+  SPIR-V and WGSL conversion and dispatch passed on M3 Ultra.
 
 [Engineering backlog](TODOS.md) · [Prerequisites](WHATS_NEEDED.md) · [End goal](END_GOAL.md)

@@ -144,8 +144,9 @@ Related docs: [What's Next](WHATS_NEXT.md) · [What's Needed](WHATS_NEEDED.md) �
 - [ ] Qualify individual optimizations with controlled output checks and repeated frame runs on
       each target. Rebuild the selection when compiler inputs change. See the
       [promotion procedure](../tools/shader-promotion/README.md).
-- [ ] Verify offline SPIR-V / WGSL → `.metallib` end-to-end once Xcode Metal Toolchain is
-      installed (`xcodebuild -downloadComponent MetalToolchain`).
+- [x] Verify offline SPIR-V and WGSL conversion to Metal libraries. The
+      [CLI tests](../crates/port-factory/tests/shader_kit.rs) dispatch exported functions
+      on Metal using the reported names and slots. See the [offline guide](OFFLINE_SHADERS.md).
 - [x] Keep `dxil-metald` worker cleanly managed on process exit (`crates/dxil-metal/src/{bin/dxil-metald.rs,helper.rs}`):
       added macOS `kqueue(EVFILT_PROC | NOTE_EXIT)` parent-death watchdog, async-signal-safe
       `SIGTERM`/`SIGINT` exit, clean stdin EOF / `BrokenPipe` handling, and global `atexit` +

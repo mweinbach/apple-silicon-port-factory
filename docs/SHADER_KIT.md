@@ -13,6 +13,10 @@ Vulkan shaders and link a subset of desktop OpenGL programs. Coverage depends
 on the program, pipeline state, resources and device. Keep the originals and
 record failures. A successful compile alone says little about a frame.
 
+The [M3 Ultra results](design/SHADER_KIT_RESULTS.md) separate pipeline
+coverage, exact output comparisons, GPU timings and playback in two games.
+Use them to decide which paths to try on a new capture.
+
 ## Build the tools together
 
 On Apple Silicon, run [the build script](../scripts/build_shader_kit.sh) from
