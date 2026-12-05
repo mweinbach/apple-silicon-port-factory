@@ -77,6 +77,8 @@ Vertex checked(uint i : SV_VertexID, uint instance : SV_InstanceID) {
     // the original vertex and instance offsets visible in the result.
     uint slot = jobs.Load(4 * (job + ((mode & 1) && i == 2)));
     uint stream = streams[NonUniformResourceIndex(slot)].Load(0);
+    if ((mode & 4) && instance == 1)
+        stream ^= streams[NonUniformResourceIndex(jobs.Load(4 * job + 4))].Load(0);
     Vertex v = vertex(i, stream);
     if (instance != 0 || (mode & 2))
         v.position.x = 3;
@@ -85,7 +87,7 @@ Vertex checked(uint i : SV_VertexID, uint instance : SV_InstanceID) {
 
 Vertex unstable(uint i : SV_VertexID) {
     // A floating calculation chooses whether to perform a checked read.
-    // A second vertex invocation cannot prove the same access trace.
+    // The reporting entry cannot prove the same access trace.
     float x = asfloat(jobs.Load(4 * job));
     uint stream = 7;
     if (sin(x) > 0)

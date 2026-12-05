@@ -3,6 +3,8 @@
 
 mod geometry;
 mod ordered;
+mod vertex;
+pub(super) use vertex::VertexArgs;
 
 use super::opts::rp_discard;
 use super::state::{
@@ -99,36 +101,6 @@ impl super::GfxState {
 }
 
 impl CommandList {
-    /// Issue the identical command with the same argument table and IA.
-    /// Metal requires the reporting vertex function to return void. Its
-    /// pipeline disables rasterization, so leave the active visibility
-    /// slot alone. Rebinding that slot can reset its accumulated count.
-    pub(super) fn vertex_draw(
-        e: &ProtocolObject<dyn MTL4RenderCommandEncoder>,
-        p: &GraphicsPipeline,
-        issue: impl Fn(),
-    ) -> Result<(), String> {
-        if let Some(check) = &p.vertex_check {
-            let raster = p.active_pso()?;
-            let order = || {
-                e.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(
-                    MTLStages::Vertex,
-                    MTLStages::Vertex,
-                    MTL4VisibilityOptions::Device,
-                )
-            };
-            // Expanded commands share one sticky report. Complete any
-            // earlier read before this write, then publish to rasterization.
-            order();
-            e.setRenderPipelineState(check);
-            issue();
-            order();
-            e.setRenderPipelineState(&raster);
-        }
-        issue();
-        Ok(())
-    }
-
     /// Native fetches require real IA bindings. The reference path can synthesize
     /// a constant zero slot and the indirect expanders can substitute static views
     /// for a null per-command view. Neither is a validated native input contract.
@@ -2038,27 +2010,21 @@ impl CommandList {
             return Ok(());
         }
         self.validate_native_draw(false, false)?;
-        let args = dxil_metal::runtime::RuntimeDrawParams {
-            draw: dxil_metal::runtime::RuntimeDrawArgument {
-                vertex_count_per_instance: vertices,
-                instance_count: instances,
-                start_vertex_location: first_vertex,
-                start_instance_location: first_instance,
-            },
-        };
+        // The non-indexed arguments occupy four words of the five-word
+        // union. Initialize its padding before copying the same bytes to
+        // the raster and reporting entries.
+        let mut params = [0u8; 20];
+        for (dst, word) in params.chunks_exact_mut(4)
+            .zip([vertices, instances, first_vertex, first_instance])
+        {
+            dst.copy_from_slice(&word.to_le_bytes());
+        }
         if self.gfx.pso.as_ref().is_some_and(|p| p.tess_emu.is_some()) {
-            self.draw_tessellation_emulated(None, vertices, instances, &args.to_bytes())?;
+            self.draw_tessellation_emulated(None, vertices, instances, &params)?;
             self.note_pipeline_stats_draw(vertices, instances);
             return Ok(());
         }
         if self.gfx.pso.as_ref().is_some_and(|p| p.gs_emu.is_some()) {
-            // The non-indexed arguments occupy four words of the five-word union.
-            let mut params = [0u8; 20];
-            for (dst, word) in params.chunks_exact_mut(4)
-                .zip([vertices, instances, first_vertex, first_instance])
-            {
-                dst.copy_from_slice(&word.to_le_bytes());
-            }
             self.draw_geometry_emulated(None, vertices, instances, &params)?;
             self.note_pipeline_stats_draw(vertices, instances);
             return Ok(());
@@ -2070,7 +2036,7 @@ impl CommandList {
         }
         if self.predication.is_some() {
             let ring = self.ring.clone().ok_or("command list is not open")?;
-            let a = ring.lock().unwrap().upload(&args.to_bytes()[..16], 16)?;
+            let a = ring.lock().unwrap().upload(&params[..16], 16)?;
             let layout = IndirectLayout {
                 stride: 16,
                 work: Work::Draw,
@@ -2092,7 +2058,7 @@ impl CommandList {
             })
         {
             let (pso, prim, dyn_idx, bind, deferred_meta) =
-                self.begin_draw_batched(None, &args.to_bytes())?;
+                self.begin_draw_batched(None, &params)?;
             self.icb.icb_segs.push(DrawSeg {
                 pso,
                 dyn_idx,
@@ -2109,8 +2075,8 @@ impl CommandList {
             self.note_pipeline_stats_draw(vertices, instances);
             return Ok(());
         }
-        let (e, p, prim) = self.begin_draw(None, &args.to_bytes())?;
-        Self::vertex_draw(&e, &p, || unsafe {
+        let (e, p, prim) = self.begin_draw(None, &params)?;
+        self.vertex_draw(&e, &p, VertexArgs::Direct(&params[..16]), None, || unsafe {
             e.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
                 prim,
                 first_vertex as usize,
@@ -2247,7 +2213,8 @@ impl CommandList {
             self.note_pipeline_stats_draw(indices, instances);
             return Ok(());
         }
-        let (e, p, prim) = self.begin_draw(Some(f.ir), &args.to_bytes())?;
+        let params = args.to_bytes();
+        let (e, p, prim) = self.begin_draw(Some(f.ir), &params)?;
         if !crate::topology::strip_cut_matches(p.strip_cut, fmt, self.gfx.topology) {
             log::debug!(
                 target: "d3d",
@@ -2256,7 +2223,7 @@ impl CommandList {
                 self.gfx.topology
             );
         }
-        Self::vertex_draw(&e, &p, || unsafe {
+        self.vertex_draw(&e, &p, VertexArgs::Direct(&params), Some((addr, size, f)), || unsafe {
             e.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferLength_instanceCount_baseVertex_baseInstance(
                 prim,
                 indices as usize,

@@ -6,6 +6,7 @@ mod native;
 mod prepare;
 mod tessellation;
 mod vertex_check;
+pub(crate) use vertex_check::VertexCheck;
 
 pub use tessellation::{preflight_native_tessellation, NativeTessellation, TessellationRequests};
 
@@ -425,7 +426,7 @@ pub struct GraphicsPipeline {
     /// Native ROV pair with a pulled input layout and per-primitive array indices.
     pub(crate) ordered_route: Option<Box<native::OrderedRoute>>,
     /// Non-rasterizing companion for a repeatable indexed vertex entry.
-    pub(crate) vertex_check: Option<Retained<MtlRenderPipeline>>,
+    pub(crate) vertex_check: Option<VertexCheck>,
     /// Present when this pipeline emulates a D3D11/D3D12 geometry shader on a Metal 4
     /// mesh render pipeline (object = VS + linked stage-in, mesh = GS, fragment = PS).
     pub gs_emu: Option<GeometryEmulation>,
@@ -1341,7 +1342,7 @@ impl GraphicsPipeline {
         Ok(out)
     }
 
-    /// Computes the exact `PipelineCache` render key(s) (primary + optional ICB variant) for a
+    /// Computes the exact `PipelineCache` render keys (including ICB and vertex checks) for a
     /// portable graphics recipe without creating any Metal libraries, vertex descriptors, or
     /// pipeline states. Call inside `run_cache_only`.
     #[allow(clippy::too_many_arguments)]

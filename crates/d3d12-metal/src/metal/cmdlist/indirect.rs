@@ -2121,6 +2121,10 @@ impl CommandList {
                     self.table
                         .setAddress_atIndex(a, ARGUMENT_BUFFER_DRAW_ARGUMENTS_BIND_POINT as usize);
                 }
+                let work = super::draw::VertexArgs::Indirect {
+                    args: a,
+                    root: tlabs.map_or_else(|| self.gfx_root.bound_image(), |(t, ts)| t + i * ts),
+                };
                 match cmd_ib {
                     Some((addr, size, f)) => {
                         if p.ordered_route.is_none() {
@@ -2131,7 +2135,7 @@ impl CommandList {
                                 );
                             }
                         }
-                        Self::vertex_draw(&e, &p, || {
+                        self.vertex_draw(&e, &p, work, cmd_ib, || {
                             e.drawIndexedPrimitives_indexType_indexBuffer_indexBufferLength_indirectBuffer(
                                 prim,
                                 f.mtl,
@@ -2141,7 +2145,7 @@ impl CommandList {
                             )
                         })?;
                     }
-                    None => Self::vertex_draw(&e, &p, || e.drawPrimitives_indirectBuffer(prim, a))?,
+                    None => self.vertex_draw(&e, &p, work, cmd_ib, || e.drawPrimitives_indirectBuffer(prim, a))?,
                 }
             }
         }

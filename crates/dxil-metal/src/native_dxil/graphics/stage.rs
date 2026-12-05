@@ -77,10 +77,9 @@ impl Field {
 }
 
 impl Interface {
-    /// Metal requires a void entry for vertex buffer writes. Both entries
-    /// execute the same verified lookup sequence with identical arguments.
-    /// Only the first publishes faults. The encoder orders its writes before
-    /// the second reads the status and emits the real raster outputs.
+    /// Rasterizing vertices cannot publish faults. The encoder orders the
+    /// companion's writes before this entry reads the report. Keep the full
+    /// original vertex program, including each checked access, on this path.
     fn checked_vertex(
         &self,
         s: &mut String,
@@ -96,7 +95,7 @@ impl Interface {
             .find(|f| f.semantic == Semantic::Position)
             .ok_or_else(|| unsupported("checked vertex requires a position"))?
             .member();
-        let check = draw::vertex_check_name(entry);
+        draw::emit_vertex_check(s, ir, plan, entry)?;
         let mut prologue = String::new();
         draw::prologue(&mut prologue, plan)?;
         let mut body = String::from("  PFOutput pf_out;\n");
@@ -106,20 +105,11 @@ impl Interface {
   out.{pos} = float4(2.0f, 2.0f, 0.0f, 1.0f);
   return out;
 }}
-[[host_name("{check}")]]
-vertex void pf_vertex_check({args}) {{
-{prologue}
-  const auto pf_vertex_fault = [](constant PFIndexedDispatch* d, uint r) {{ pf_indexed_fault(d, r); }};
-  (void)[&]() -> PFOutput {{
-{body}
-  }}();
-}}
 [[host_name("{entry}")]]
 vertex PFOutput pf_vertex_main({args}) {{
 {prologue}
   if (pf_indexed != nullptr && atomic_load_explicit(pf_indexed->report, memory_order_relaxed) != 0u)
     return pf_rejected_vertex();
-  const auto pf_vertex_fault = [](constant PFIndexedDispatch*, uint) {{}};
 {body}
 }}"#).unwrap();
         Ok(sites)
