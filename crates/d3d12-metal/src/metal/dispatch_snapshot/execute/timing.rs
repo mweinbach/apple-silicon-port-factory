@@ -67,6 +67,12 @@ impl<'a> TimedReplay<'a> {
     pub const RECORDED: usize = 0;
 
     pub fn new(snapshot: &'a Snapshot) -> Result<Self, String> {
+        snapshot.require_complete_textures()?;
+        if snapshot.unwritten_raw_slots() != 0 {
+            return Err(
+                "unwritten raw slots require guarded native replay, incompatible with paired timing".into()
+            );
+        }
         let conditional = snapshot.validated_exclusion()?;
         let d = device().ok_or("no Metal 4 device")?;
         let desc = MTL4CommandQueueDescriptor::new();

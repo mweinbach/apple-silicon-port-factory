@@ -35,6 +35,7 @@ environment works with a built runner. Set these options **before startup**.
 | `PORT_D3D12_DISPATCH_RECIPE` | Optional full 32-hex-digit portable compute recipe key from the PSO manifest or pass report. |
 | `PORT_D3D12_DISPATCH_INDEX` | Zero-based occurrence **after** filtering by recipe, default 0. |
 | `PORT_D3D12_DISPATCH_TRIGGER` | Optional path to a separate regular file. Counting starts when a matching dispatch first sees that file. |
+| `PORT_D3D12_DISPATCH_TEXTURE_SUBSET` | Optional [explicit texture selection](TEXTURE_SUBSET.md) for one indexed Texture2D SRV declaration. Omitted entries currently allow inspection only. |
 
 To skip loading screens, set the trigger to an unused absolute path before launch.
 Create the file with `touch` when the scene is ready. The recorder remembers resources

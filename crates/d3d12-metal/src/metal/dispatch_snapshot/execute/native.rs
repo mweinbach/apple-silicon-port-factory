@@ -237,6 +237,9 @@ pub(super) fn recreate(
         return Ok(views::Encoded::plain(expected));
     }
     let (resource, origin) = match desc {
+        Descriptor::OmittedTextures(_) | Descriptor::UnwrittenTexture | Descriptor::NullTextureSrv(_) => {
+            return Err("texture subset requires guarded native replay".into())
+        }
         Descriptor::Sampler(_) => return Err("sampler in resource heap".into()),
         Descriptor::UnwrittenRaw => return Err("unwritten raw slot needs a guarded table".into()),
         Descriptor::NullBufferSrv(_) => return Err("null SRV needs a managed null write".into()),

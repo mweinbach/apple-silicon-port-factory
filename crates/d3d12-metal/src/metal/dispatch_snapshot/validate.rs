@@ -124,6 +124,18 @@ impl Resources<'_> {
     fn descriptor(&mut self, slot: Slot, d: &Descriptor, inactive: bool) -> Result<(), String> {
         let (id, offset, meta, texture, origin) = match *d {
             Descriptor::Sampler(_) if slot.class == Class::Sampler => return Ok(()),
+            Descriptor::OmittedTextures(_) | Descriptor::UnwrittenTexture if slot.texture_array() => {
+                return Ok(())
+            }
+            Descriptor::NullTextureSrv([fmt, 4, 0x1688, 0, 0, 1 | u32::MAX, 0, 0, 0, 0])
+                if slot.texture_array()
+                    && format::info(fmt).mtl != MTLPixelFormat::Invalid
+                    && !crate::format_ext::is_typeless(fmt)
+                    && !format::info(fmt).is_depth_stencil()
+                    && format::info(fmt).planes == 1 =>
+            {
+                return Ok(())
+            }
             Descriptor::UnwrittenRaw
                 if slot.class == Class::Srv && slot.psv_type == 4 && slot.psv_kind == 11
                     && slot.count > 1 => return Ok(()),
@@ -277,6 +289,7 @@ impl Snapshot {
         let mut resources = Resources { images: &self.resources, used: HashSet::new() };
         let mut tables = HashMap::new();
         let mut entries = HashMap::new();
+        let mut omitted = std::collections::BTreeMap::new();
         for (i, (slot, binding)) in slots.into_iter().zip(&self.bindings).enumerate() {
             let result = match (slot.source, binding) {
                 (Source::StaticSampler(_) | Source::Constants(_), Binding::Embedded) => Ok(()),
@@ -286,10 +299,20 @@ impl Snapshot {
                 (Source::Table { parameter, offset }, Binding::Table { index, descriptor }) => {
                     let sampler = slot.class == Class::Sampler;
                     let base = index.checked_sub(offset).ok_or("invalid table base")?;
+                    if let Descriptor::OmittedTextures(n) = descriptor {
+                        let end = index
+                            .checked_add(*n)
+                            .filter(|&end| end <= MAX_HEAP_ENTRIES)
+                            .ok_or("omitted texture range exceeds heap")?;
+                        omitted.insert(*index, end);
+                    }
                     if *index >= MAX_HEAP_ENTRIES
                         || (sampler && *index >= 2048)
                         || tables.insert(parameter, base).is_some_and(|old| old != base)
-                        || entries.insert((sampler, *index), descriptor).is_some_and(|old| old != descriptor)
+                        || (!matches!(descriptor, Descriptor::OmittedTextures(_))
+                            && entries
+                                .insert((sampler, *index), descriptor)
+                                .is_some_and(|old| old != descriptor))
                     {
                         return Err(format!("{slot:?}: oversized heap or inconsistent shared table entries"));
                     }
@@ -298,6 +321,13 @@ impl Snapshot {
                 _ => Err("missing or wrong relocation kind".into()),
             };
             result.map_err(|e| format!("{slot:?}: {e}"))?;
+        }
+        // A single omitted declaration has a unique table base, so its runs
+        // are disjoint. A second logical consumer may never fill one by alias.
+        for &(sampler, index) in entries.keys() {
+            if !sampler && omitted.range(..=index).next_back().is_some_and(|(_, &end)| index < end) {
+                return Err(format!("omitted texture overlaps a retained heap entry at {index}"));
+            }
         }
         if resources.used.len() != self.resources.len() {
             return Err("unreferenced resource in snapshot".into());

@@ -139,6 +139,9 @@ fn entry(
 ) -> Result<[u8; ENTRY], String> {
     let get = |id: u32| &images[id as usize].resource;
     let e = match d {
+        Descriptor::OmittedTextures(_) | Descriptor::UnwrittenTexture | Descriptor::NullTextureSrv(_) => {
+            return Err("texture subset requires guarded native replay".into())
+        }
         Descriptor::UnwrittenRaw => return Err("unwritten raw slot requires guarded native replay".into()),
         Descriptor::NullBufferSrv(_) => return Ok([0; ENTRY]),
         Descriptor::Sampler(words) => {
@@ -529,6 +532,7 @@ fn linear(
 /// and residency, restore the original preimages, wait for successful GPU
 /// feedback and return complete postimages in snapshot resource order.
 pub fn execute(s: &Snapshot, k: &Kernel, layout: Layout<'_>) -> Result<Vec<Vec<u8>>, String> {
+    s.require_complete_textures()?;
     run(s, k, layout, None)
 }
 
@@ -536,6 +540,7 @@ pub fn execute(s: &Snapshot, k: &Kernel, layout: Layout<'_>) -> Result<Vec<Vec<u
 /// Keep the requirements through the last check against the destination PSO
 /// and the actual relocated descriptors, including on cache hits.
 pub fn execute_native(s: &Snapshot, shader: &CompiledShader) -> Result<Vec<Vec<u8>>, String> {
+    s.require_complete_textures()?;
     let k = native_kernel(s, shader)?;
     native::registered(|| run(s, &k, Layout::Compatible, Some(shader)))
 }

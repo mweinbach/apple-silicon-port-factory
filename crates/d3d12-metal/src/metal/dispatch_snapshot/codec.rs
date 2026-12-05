@@ -258,6 +258,15 @@ impl Wire for ViewDesc {
 impl Wire for Descriptor {
     fn put(&self, out: &mut Vec<u8>) {
         match self {
+            Self::OmittedTextures(n) => {
+                7u8.put(out);
+                n.put(out);
+            }
+            Self::UnwrittenTexture => 8u8.put(out),
+            Self::NullTextureSrv(words) => {
+                9u8.put(out);
+                words.put(out);
+            }
             Self::UnwrittenRaw => 6u8.put(out),
             Self::NullBufferSrv(words) => {
                 5u8.put(out);
@@ -308,6 +317,9 @@ impl Wire for Descriptor {
             2 => Ok(Self::Sampler(Wire::get(src)?)),
             5 => Ok(Self::NullBufferSrv(Wire::get(src)?)),
             6 => Ok(Self::UnwrittenRaw),
+            7 => Ok(Self::OmittedTextures(u32::get(src)?)),
+            8 => Ok(Self::UnwrittenTexture),
+            9 => Ok(Self::NullTextureSrv(Wire::get(src)?)),
             _ => Err("unknown descriptor tag".into()),
         }
     }
