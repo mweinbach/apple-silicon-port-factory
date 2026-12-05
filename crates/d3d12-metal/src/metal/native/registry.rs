@@ -208,6 +208,8 @@ pub(super) struct Pins {
     pub(super) roots: Vec<Arc<super::mip::Arguments>>,
     pub(super) inactive: Vec<Arc<super::inactive::Arguments>>,
     pub(super) reports: Vec<Box<dyn super::guarded::Report>>,
+    // A later operand or command list can still reject the entire batch.
+    pub(super) handoff_warnings: Vec<String>,
 }
 type Key = (Class, Slot);
 

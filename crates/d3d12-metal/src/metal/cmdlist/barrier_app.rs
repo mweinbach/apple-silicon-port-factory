@@ -2061,7 +2061,9 @@ impl CommandList {
             e.barrierAfterStages_beforeQueueStages_visibilityOptions(
                 MTLStages::All,
                 MTLStages::All,
-                MTL4VisibilityOptions::Device,
+                // Distinct placements can use different virtual addresses
+                // for the very same heap bytes.
+                MTL4VisibilityOptions::Device | MTL4VisibilityOptions::ResourceAlias,
             );
         };
         match &self.enc {
