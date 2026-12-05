@@ -88,6 +88,22 @@ fn exclusions(q: &Queue) {
     decline(q, &f.pair(), "compatible resized owner");
 }
 
+fn history(q: &Queue) {
+    unconfirmed(q, &Case::sized(q, SMALL, LARGE), true, NO_WRITE);
+
+    let f = Case::sized(q, SMALL, LARGE);
+    let gap = "growth requires ordered contacts";
+    unconfirmed(q, &f, false, gap);
+    // Even a subsequent whole clear in a fully tracked Execute cannot
+    // repair the gap in the old allocation's history.
+    let (old, got) = clear(&f, &f.old, 0x40, 0x40);
+    q.try_submit(&[&old.cb]).unwrap();
+    q.wait_idle();
+    assert_eq!(q.take_submission_error(), None);
+    half(&got, SMALL);
+    decline(q, &f.pair(), gap);
+}
+
 pub(super) fn run(q: &Queue) {
     let bytes = |size| allocation_info(&image(10, size, RT | UAV)).unwrap().0;
     assert!(bytes(SMALL) < bytes(LARGE));
@@ -101,5 +117,6 @@ pub(super) fn run(q: &Queue) {
     }
     extension(q);
     exclusions(q);
+    history(q);
     failed(SMALL, LARGE);
 }

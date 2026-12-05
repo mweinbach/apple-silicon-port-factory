@@ -343,9 +343,8 @@ fn expiration(q: &Queue) {
     decline(q, &l, NO_WRITE);
 }
 
-fn unconfirmed(q: &Queue, failed_report: bool) {
-    let f = Case::new(q);
-    let (old, a) = clear(&f, &f.old, 8, 0x40);
+fn unconfirmed(q: &Queue, f: &Case, failed_report: bool, reason: &str) {
+    let (old, a) = clear(f, &f.old, 8, 0x40);
     if failed_report {
         crate::mip::reject_after(q, &old);
     } else {
@@ -355,14 +354,14 @@ fn unconfirmed(q: &Queue, failed_report: bool) {
         q.wait_idle();
         assert_eq!(q.take_submission_error(), None);
     }
-    half(&a, OLD);
-    let (new, b) = clear(&f, &f.new, 0x400, 0x400);
+    half(&a, f.old_size);
+    let (new, b) = clear(f, &f.new, 0x400, 0x400);
     q.try_submit(&[&new.cb]).unwrap();
     q.wait_idle();
     assert_eq!(q.take_submission_error(), None);
-    half(&b, NEW);
-    let (l, _mid, _dst) = pair(&f, false);
-    decline(q, &l, NO_WRITE);
+    half(&b, f.new_size);
+    let (l, _mid, _dst) = pair(f, false);
+    decline(q, &l, reason);
 }
 
 pub(super) fn run(q: &Queue) {
@@ -372,8 +371,9 @@ pub(super) fn run(q: &Queue) {
     pending(q);
     expiration(q);
     concurrent(q);
-    unconfirmed(q, false);
-    unconfirmed(q, true);
+    for failed_report in [false, true] {
+        unconfirmed(q, &Case::new(q), failed_report, NO_WRITE);
+    }
     failed(OLD, NEW);
     growth::run(q);
 }
