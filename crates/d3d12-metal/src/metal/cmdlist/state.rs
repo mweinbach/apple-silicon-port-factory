@@ -222,6 +222,12 @@ impl TargetView {
         Ok(v)
     }
 
+    /// Mark a call-local DSV when the bridge could not prove the original
+    /// clear arguments. Keep its ordinary view and clear behavior.
+    pub fn invalidate_depth_clear_proof(&mut self) {
+        self.flags |= view_flags::INEXACT_DSV;
+    }
+
     /// Preserve D3D11 binding rules even when both APIs use the same PSO.
     pub fn dsv_for_d3d11(r: &Resource, desc: &[u32; 6]) -> Result<TargetView, String> {
         let mut v = Self::dsv(r, Some(desc))?;

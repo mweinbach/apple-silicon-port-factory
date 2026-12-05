@@ -658,9 +658,24 @@ unsafe extern "win64" fn clear_render_target_view(this: PL, rtv: usize, color: *
     }
 }
 
+unsafe fn read_clear_dsv(
+    dsv: usize,
+    flags: u32,
+    n: u32,
+    rects: *const Rect,
+) -> d3d12_metal::metal::cmdlist::TargetView {
+    let mut v = read_target(dsv);
+    // Keep the original descriptor intact. Masking unknown bits or reducing
+    // a nonzero count to an empty slice cannot establish a whole clear.
+    if flags & !3 != 0 || (n != 0 && rects.is_null()) {
+        v.invalidate_depth_clear_proof();
+    }
+    v
+}
+
 unsafe extern "win64" fn clear_depth_stencil_view(this: PL, dsv: usize, flags: u32, depth: f32, stencil: u8, n: u32, rects: *const Rect) {
     tr!(Call::ClearDepthStencilView { list: this as u64, dsv: dsv as u64, flags, depth, stencil, rects: tr::raw_n(rects, n as usize) });
-    let v = read_target(dsv);
+    let v = read_clear_dsv(dsv, flags, n, rects);
     if v.resource == 0 {
         invalid(this, format!("ClearDepthStencilView: null DSV {dsv:#x}"));
         return;
@@ -2163,6 +2178,24 @@ pub(crate) fn plain_xmm_stack_fns() -> &'static [usize] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn depth_clear_proof_uses_original_arguments_and_preserves_descriptor() {
+        use d3d12_metal::metal::cmdlist::{view_flags, TargetView};
+        let mut storage = [0u64; 5];
+        let ptr = unsafe { storage.as_mut_ptr().cast::<u8>().add(1).cast::<TargetView>() };
+        let v = TargetView { flags: view_flags::IS_DSV, ..TargetView::NULL };
+        unsafe { ptr.write_unaligned(v) };
+        let handle = ptr as usize;
+        let null = std::ptr::null();
+        unsafe {
+            assert_ne!(read_clear_dsv(handle, 5, 0, null).flags, v.flags);
+            assert_ne!(read_clear_dsv(handle, 1, 1, null).flags, v.flags);
+            assert_eq!(read_clear_dsv(handle, 1, 0, null).flags, v.flags);
+            assert_eq!(read_clear_dsv(handle, 3, 0, null).flags, v.flags);
+            assert_eq!(read_target(handle).flags, v.flags);
+        }
+    }
 
     #[test]
     fn ia_set_vertex_buffers_ignores_null_clears_past_max_slots_but_flags_nonnull() {

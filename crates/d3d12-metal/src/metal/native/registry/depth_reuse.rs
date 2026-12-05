@@ -3,7 +3,10 @@
 //! placement. The submitted steps describe the physical order.
 use super::{strict_native, MtlTexture, Pins, Range, RecordedResource, Resource};
 use crate::{
-    metal::native::{GroupKind, Input, Plan, Step},
+    metal::{
+        heap::MtlHeap,
+        native::{GroupKind, Input, Plan, Step},
+    },
     types::{dim, heap_type, resource_flags},
 };
 use dxil_metal::native_dxil::ResourceKind;
@@ -13,7 +16,7 @@ use std::{ptr, sync::Arc};
 
 // Private, opaque, single-subresource D32S8 only. Reject shared, cross-adapter
 // and special heaps. The only heap flags allowed restrict resource classes.
-fn placement(r: &Resource) -> Option<Range> {
+fn placement(r: &Resource) -> Option<(Range, &MtlHeap)> {
     let d = &r.desc;
     if !matches!(d.Format, 19 | 20)
         || d.Dimension != dim::TEXTURE2D
@@ -49,7 +52,7 @@ fn placement(r: &Resource) -> Option<Range> {
     {
         return None;
     }
-    Some(p.range(Arc::as_ptr(owner) as usize))
+    Some((p.range(Arc::as_ptr(owner) as usize), &p.heap.heap))
 }
 
 pub(in crate::metal::native) struct DepthOrder {
@@ -91,7 +94,7 @@ impl Plan {
         {
             return;
         }
-        let (Some(range), Some(copy)) = (placement(src), placement(dst)) else {
+        let (Some((range, heap)), Some((copy, other))) = (placement(src), placement(dst)) else {
             return;
         };
         let [.., Step::Access(d), Step::Access(s)] = self.steps.as_slice() else {
@@ -99,6 +102,7 @@ impl Plan {
         };
         let source = RecordedResource::capture(src);
         if range.heap == copy.heap
+            || ptr::eq(heap, other)
             || !s.same_registration(&source)
             || !d.same_registration(&RecordedResource::capture(dst))
         {
@@ -146,7 +150,7 @@ impl Plan {
         if self.steps.len() != order.steps || size == (r.desc.Width, r.desc.Height) {
             return false;
         }
-        let Some(next) = placement(r) else {
+        let Some((next, _)) = placement(r) else {
             return false;
         };
         if range.heap != next.heap || range.lo != next.lo || range.owner == next.owner {
