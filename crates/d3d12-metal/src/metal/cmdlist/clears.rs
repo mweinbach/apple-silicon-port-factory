@@ -1413,7 +1413,7 @@ impl CommandList {
                 .native_checks
                 .as_ref()
                 .filter(|p| p.has_direct || p.has_plain_indirect)
-                .and_then(|p| ColorClear::capture(p, r, &tex, None));
+                .and_then(|p| ColorClear::capture(p, r, &tex, 26));
             if let Some(clear) = clear {
                 // Volatile descriptors are resolved at Execute. Make the
                 // requested initialization unconditional on real backing
@@ -1788,9 +1788,9 @@ impl CommandList {
                     let bits = w as u16;
                     bits == 0 || (1..31).contains(&((bits >> 10) & 31))
                 }))
-        }).and_then(|h| {
+        }).and_then(|_| {
             let plan = self.native_checks.as_deref()?;
-            ColorClear::capture(plan, r, r.texture()?, Some((h, self.native_heaps.0[0])))
+            ColorClear::capture(plan, r, r.texture()?, 10)
         });
         if let Some(clear) = ordered {
             let result = (|| {
@@ -1801,14 +1801,9 @@ impl CommandList {
                 self.encode_uav_body(r, desc, v, rects, tight_stages, handles)?;
                 self.order_placements();
                 self.end_encoder();
-                let plan = self.native_checks.as_mut().unwrap();
                 // Only the exact full dispatch on the original texture
                 // records a write below. Missing evidence poisons the list.
-                if plan.encoded_clears.len() != before + 1 {
-                    return Err(String::from("ordered UAV clear lost its whole dispatch"));
-                }
-                plan.steps.push(Step::ColorClear(clear));
-                Ok(())
+                clear.record_uav(self.native_checks.as_mut().unwrap(), before)
             })();
             if let Err(e) = &result {
                 self.native_checks.as_mut().unwrap().error = Some(e.clone());

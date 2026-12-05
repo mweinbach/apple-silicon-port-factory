@@ -43,7 +43,7 @@ impl Plan {
             if g.handoff.as_ref().is_some_and(|a| a.sample_start.is_some() && a.orders_placements())));
         let mut trace_indirect = (self.checks_indirect_images || trace_samples) && self.rays.is_empty();
         for (ordinal, step) in self.steps.iter().enumerate() {
-            let &Group {
+            let recorded @ &Group {
                 direct,
                 ref handoff,
                 plain_indirect,
@@ -61,7 +61,7 @@ impl Plan {
             } = match step {
                 Step::Group(g) => g,
                 Step::ColorClear(clear) => {
-                    clear.admit(live, keep, ordinal)?;
+                    clear.admit(self, live, keep, ordinal)?;
                     continue;
                 }
                 Step::Access(r) => {
@@ -127,10 +127,8 @@ impl Plan {
                 {
                     keep.begin_images(group, tiles.is_some(), true, false);
                 }
-                if trace_colors && plain_indirect && kind == GroupKind::IndirectCompute
-                    && matches!(inputs, [super::Input::Buffer(_, _, 12)])
-                    && projection.is_none() && inactive.is_none() && indexed.is_none() && line_heap.is_none()
-                {
+                let trace_color_reader = trace_colors && recorded.plain_color_reader(inputs);
+                if trace_color_reader {
                     keep.begin_color_reads(ordinal, group, true);
                 }
                 let mut aliases = Aliases::for_group(group);
@@ -203,12 +201,14 @@ impl Plan {
                     if let Some(copy) = &args.copy {
                         copy.select(&mut selected, &mut aliases, group, keep)?;
                     }
-                    if ((trace_indirect || trace_colors) && plain_indirect || sampled)
+                    if (trace_color_reader || (trace_indirect && plain_indirect) || sampled)
                         && group.iter().any(|c| selected.projects(c.access.binding))
                     {
                         original_sample = false;
-                        if plain_indirect {
+                        if trace_color_reader {
                             keep.exclude_indirect_color();
+                        }
+                        if trace_indirect && plain_indirect {
                             keep.exclude_projected_tiles()?;
                         }
                     }
