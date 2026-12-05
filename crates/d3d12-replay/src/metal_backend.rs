@@ -10,7 +10,7 @@ use std::sync::Arc;
 use d3d12_metal::layout::PlacedFootprint;
 use d3d12_metal::mesh::{MeshDesc, MeshPipeline};
 use d3d12_metal::metal::clear::ClearValue;
-use d3d12_metal::metal::cmdlist::{Barrier, CommandAllocator, CommandList, CopyBox, CopyLoc, TargetView};
+use d3d12_metal::metal::cmdlist::{AliasingBarrier, Barrier, CommandAllocator, CommandList, CopyBox, CopyLoc, TargetView};
 use d3d12_metal::metal::descriptor::{self, heap_kind, DescriptorHeap};
 use d3d12_metal::metal::fence::Fence;
 use d3d12_metal::metal::heap::Heap;
@@ -1416,6 +1416,7 @@ impl Backend for MetalBackend {
                 let raw_barriers = read_copy_array::<ResourceBarrier>(barriers)?;
                 let mut items = Vec::with_capacity(raw_barriers.len());
                 let mut barrier_res = Vec::with_capacity(raw_barriers.len());
+                let mut aliases = Vec::new();
                 for b in &raw_barriers {
                     match b.Type {
                         0 => {
@@ -1435,7 +1436,19 @@ impl Backend for MetalBackend {
                                 _ => items.push(Barrier::Transition(ptr, before, after)),
                             }
                         }
-                        1 => items.push(Barrier::Full),
+                        1 if b.Flags == 0 => {
+                            let mut endpoint = |id| {
+                                if id == 0 {
+                                    return Ok(None);
+                                }
+                                let r = self.resources.get(&id)
+                                    .ok_or_else(|| format!("ResourceBarrier unknown alias endpoint {id:#x}"))?;
+                                barrier_res.push(Arc::clone(r));
+                                Ok::<_, String>(Some(r.as_ref()))
+                            };
+                            aliases.push(AliasingBarrier::new(endpoint(b.u[0])?, endpoint(b.u[1])?));
+                            items.push(Barrier::Full);
+                        }
                         2 => {
                             let res_id = b.u[0];
                             let ptr = if let Some(r) = self.resources.get(&res_id) {
@@ -1446,7 +1459,7 @@ impl Backend for MetalBackend {
                             };
                             items.push(Barrier::Uav(ptr));
                         }
-                        _ => items.push(Barrier::Full),
+                        _ => return Err(format!("invalid ResourceBarrier type/flags {}/{}", b.Type, b.Flags)),
                     }
                 }
                 let l = self
@@ -1454,7 +1467,7 @@ impl Backend for MetalBackend {
                     .get_mut(list)
                     .ok_or_else(|| format!("ResourceBarrier unknown command list {list:#x}"))?;
                 l.retained_resources.extend(barrier_res);
-                l.cl.barrier_list(&items);
+                l.cl.barrier_list_scoped(&items, aliases);
                 Ok(Handled::Done)
             }
             Call::SetPipelineState { list, pso } => {

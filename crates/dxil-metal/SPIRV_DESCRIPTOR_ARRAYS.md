@@ -121,3 +121,58 @@ Additional out-of-range **data** probes check the explicit Metal policies
 ReadZeroSkipWrite and Restrict. They establish no Vulkan result for an
 undefined source access. The tests never dispatch an invalid descriptor
 index.
+
+## Original stage readbacks
+
+Point `PORT_TEST_VULKAN_SAMPLES` at the
+[pinned Khronos Vulkan-Samples shaders directory](https://github.com/KhronosGroup/Vulkan-Samples/tree/65d2ec562c5d34ab025e208b4588be102b9f86b7/shaders).
+Only the ignored hardware test needs these external inputs.
+
+```sh
+CARGO_BUILD_JOBS=2 MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 \
+cargo test --locked -p dxil-metal --lib --target aarch64-apple-darwin -- \
+  original_array_stages --ignored --nocapture --test-threads=1
+```
+
+The inventory checked all 592 files against Vulkan 1.3 and 1.4. Of the
+520 vertex, fragment and compute inputs, 513 passed default validation.
+The 24 of those declaring descriptor arrays comprise 3 vertex and 21
+fragment stages. Two of the seven default failures are additional array
+fragments that pass with `--scalar-block-layout` and require inline queries.
+Keep them separate. Of the 72 other inputs, 71 passed default validation.
+Seven use descriptor arrays in ray pipeline stages outside this test.
+
+[The input digests](src/spirv_metal/extensions/arrays/samples.sha256)
+cover the 22 stages that need no attachment or query lowering. Each input
+passes a SHA-256 check and Vulkan validation before offline compilation.
+The child process starts in cache-only mode with no source root or compiler
+search path. It reopens stage metadata by key and links and draws with the
+Metal 4 encoder. A cache miss must fail. The control vertex functions for
+isolated fragments are also built offline.
+
+On an M3 Ultra with Metal API and GPU validation, both optimization settings
+passed all 22 stage readbacks with zero source compiles in replay. Each run
+checks every pixel inside the scissor and the surrounding clear color.
+
+* Three descriptor-heap pairs link both original stages. Four draws per
+  pair vary frame, instance, independently selected sampler and the matrices
+  needed to position the triangle.
+* Six descriptor-indexing fragments check an unsized image table, including
+  updates after encoding. Three profile fragments use combined descriptors.
+* Three mipmap fragments select among samplers. The remaining four
+  fragments cover a 225-element combined table, alpha composition across
+  layers and two lighting variants.
+
+The tests vary indices within one draw only for the HLSL nonuniform quads
+and GLSL and HLSL profiles. Those stages declare the nonuniform sampled
+image capability and decorate the sampled operand. Adjacent rectangles
+select different entries with a constant index in each derivative quad.
+Other draws use dynamically uniform indices. This avoids assigning meaning
+to under-decorated divergence or unspecified implicit derivatives. See the
+[Vulkan SPIR-V environment](https://docs.vulkan.org/spec/latest/appendices/spirvenv.html).
+
+The two remaining default-valid array fragments need the input-attachment
+contract as well. Test them with the attachment encoder. Test the two
+scalar-layout exceptions with the inline-query encoder. These are stage
+proofs for specific pass state and draw inputs. They do not demonstrate
+execution of a complete sample, signed delivery or direct MoltenVK binding.

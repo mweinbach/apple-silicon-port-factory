@@ -66,8 +66,11 @@ impl Device {
         json!({
             "name": self.raw.name().to_string(), "registry_id": format!("{:x}", self.raw.registryID()),
             "os_device": self.pipelines.device_identity_str(), "ordinary_api": "MTL4Compiler",
+            "supports_apple10":self.raw.supportsFamily(MTLGPUFamily::Apple10),
+            "execution_support":"not_inferred", "draw":"not_run", "dispatch":"not_run",
             "debug_layer_env": std::env::var("MTL_DEBUG_LAYER").ok(),
             "shader_validation_env": std::env::var("MTL_SHADER_VALIDATION").ok(),
+            "validation_stderr_env": std::env::var("MTL_SHADER_VALIDATION_REPORT_TO_STDERR").ok(),
             "ordinary_pipeline_builds": self.pipelines.stats().compiles,
         })
     }

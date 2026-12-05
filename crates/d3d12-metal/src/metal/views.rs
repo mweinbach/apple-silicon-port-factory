@@ -501,9 +501,7 @@ fn buffer_entry(
                 typed_buffer: false,
             };
             let entry = DescriptorTableEntry::buffer_view(&v);
-            let view = native.and_then(|(_, view)| {
-                super::native::note_counter(r, cr, entry, first, num, stride, coff, view)
-            });
+            let view = super::native::note_counter(r, cr, entry, first, num, stride, coff, native.map(|(_, v)| v));
             return Ok(Encoded { bytes: entry.to_bytes(), view });
         }
         let entry = DescriptorTableEntry::buffer(base + off, dxil_metal::runtime::buffer_metadata(size, 0, false));

@@ -160,7 +160,14 @@ impl<'a> TimedReplay<'a> {
                     i.footprint.copy(e, &i.resource.backing, &i.upload, true);
                 }
             })?;
-            let check = v.native.as_deref().map(|s| (&mut bound.args, &*self.rs, s));
+            // A preceding native sample may have installed private arguments
+            // that expired with its commit. Always restore the original root.
+            unsafe {
+                bound.table.setAddress_atIndex(
+                    bound.args.root.0.gpuAddress(), ARGUMENT_BUFFER_BIND_POINT as usize,
+                );
+            }
+            let check = v.native.as_deref().map(|s| (&mut bound.args, &*self.rs, s, &*bound.table));
             let interval = submit(&self.queue, check, |e| {
                 e.setArgumentTable(Some(&bound.table));
                 e.setComputePipelineState(&v.pso);
@@ -203,15 +210,15 @@ impl<'a> TimedReplay<'a> {
 // batching, presentation or other queue users can widen the measured interval.
 fn submit(
     queue: &MtlQueue,
-    check: Option<(&mut Arguments, &RootSignature, &CompiledShader)>,
+    check: Option<(&mut Arguments, &RootSignature, &CompiledShader, &binding::MtlArgumentTable)>,
     encode: impl FnOnce(&Encoder),
 ) -> Result<GpuInterval, String> {
     let d = device().ok_or("no Metal 4 device")?;
     let alloc = CommandAllocator::new(ListType::Compute).ok_or("creating replay allocator")?;
     let mut list = CommandList::new(ListType::Compute).ok_or("creating replay list")?;
     list.begin(&alloc)?;
-    if let Some((args, rs, shader)) = check {
-        if let Err(e) = args.record_native(&mut list, rs, shader) {
+    if let Some((args, rs, shader, table)) = check {
+        if let Err(e) = args.record_native(&mut list, rs, shader, table) {
             list.close()?;
             return Err(e);
         }
@@ -226,7 +233,7 @@ fn submit(
 
     // Same admission and residency as Queue::try_submit. Keep the pins,
     // recording, allocator, and all caller-owned objects through feedback.
-    let _pins = crate::metal::native::admit([&*list.cb])?;
+    let pins = crate::metal::native::admit([&*list.cb])?;
     let (tx, rx) = mpsc::channel();
     {
         let handler = block2::RcBlock::new(move |fb: NonNull<ProtocolObject<dyn MTL4CommitFeedback>>| {
@@ -245,7 +252,11 @@ fn submit(
             queue.commit_count_options(NonNull::from(&mut cb), 1, &opts)
         });
     }
-    rx.recv().map_err(|_| "missing Metal timing feedback")?
+    let interval = rx.recv().map_err(|_| "missing Metal timing feedback")??;
+    if let Some(hold) = pins {
+        hold.check_reports()?;
+    }
+    Ok(interval)
 }
 
 #[cfg(test)]

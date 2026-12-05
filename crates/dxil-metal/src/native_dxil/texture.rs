@@ -394,7 +394,14 @@ pub(super) fn emit(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst, op: u32) 
     } else {
         table(r, &descriptor_type(r, read_write)?)?
     };
-    writeln!(s, "    constant auto& t = {slot};").unwrap();
+    if r.mip_guard.is_some() {
+        if op != 62 {
+            return Err(invalid("mip projection requires SampleLevel"));
+        }
+        writeln!(s, "    constant auto& t = pf_project ? pf_mips->views[pf_level] : {slot};").unwrap();
+    } else {
+        writeln!(s, "    constant auto& t = {slot};").unwrap();
+    }
     if let Some(id) = i.result {
         writeln!(
             s,
@@ -423,7 +430,11 @@ pub(super) fn emit(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst, op: u32) 
                     v(9)?
                 )
                 .unwrap();
-                args.push_str(", level(lod)");
+                if r.mip_guard.is_some() {
+                    args.push_str(", level(pf_project ? 0.0f : lod)");
+                } else {
+                    args.push_str(", level(lod)");
+                }
             } else if matches!(op, 60 | 61) {
                 args.push_str(", bias(as_type<float>(uint(smp.meta))");
                 if op == 61 {

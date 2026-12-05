@@ -2604,7 +2604,8 @@ impl CommandList {
         if self.opts.opt_icb_fast_v3 {
             stats::inc(&stats::c::icb_v3_fast);
         }
-        if self.opts.opt_icb_batch && indirect_icb::in_pass() && !pt::split() {
+        let in_pass = indirect_icb::draw_in_pass(&p.rtv_formats, p.sample_count, use_v2, use_v3)?;
+        if self.opts.opt_icb_batch && in_pass && !pt::split() {
             let _ = p.active_icb_pso()?;
             let writes_uav = self.gfx_pso_writes_uav(&p);
             let non_const_patch = !l.patches.is_empty()
@@ -2795,7 +2796,7 @@ impl CommandList {
         }
         let icb_pso = p.active_icb_pso()?;
         let before_icb = if use_v3 || self.opts.opt_icb_enc_barrier_exact {
-            if !use_v3 && self.opts.opt_icb_enc_barrier_exact && indirect_icb::in_pass() {
+            if !use_v3 && self.opts.opt_icb_enc_barrier_exact && in_pass {
                 stats::inc(&stats::c::icb_enc_barrier_exact);
             }
             if p.ps.is_some() {
@@ -2806,7 +2807,7 @@ impl CommandList {
         } else {
             MTLStages::Vertex | MTLStages::Object | MTLStages::Mesh | MTLStages::Fragment
         };
-        let (e, icb) = if indirect_icb::in_pass() {
+        let (e, icb) = if in_pass {
             let ex = if use_v3 {
                 indirect_icb::expander_v3(&p.rtv_formats, p.sample_count)?
             } else {

@@ -9,6 +9,7 @@ pub(super) const TINT: &[u8] = include_bytes!("../fixtures/guard_tint.dxil");
 pub(super) const OPEN_FLAGS: &[u8] = include_bytes!("../fixtures/guard_open_flags.dxil");
 pub(super) const OPEN_SELECTOR: &[u8] = include_bytes!("../fixtures/guard_open_selector.dxil");
 pub(super) const EDGES: &[u8] = include_bytes!("../fixtures/guard_edges.dxil");
+pub(super) const PRECISION: &[u8] = include_bytes!("../fixtures/guard_precision.dxil");
 const VERTEX: &[u8] = include_bytes!("../fixtures/guard_stages.vs.dxil");
 const HULL: &[u8] = include_bytes!("../fixtures/guard_stages.hs.dxil");
 const MESH: &[u8] = include_bytes!("../fixtures/guard_stages.ms.dxil");
@@ -91,7 +92,16 @@ fn compile_guarded_libraries() {
     let opts = CompileOptions::default();
     for target in [MetalTarget::macos(27, 0), MetalTarget::ios(26, 0)] {
         let tools = MetalToolchain::discover(target).unwrap();
-        for bytes in [CARRY, PUBLISH, PICK, TINT, OPEN_FLAGS, OPEN_SELECTOR, EDGES] {
+        for bytes in [
+            CARRY,
+            PUBLISH,
+            PICK,
+            TINT,
+            OPEN_FLAGS,
+            OPEN_SELECTOR,
+            EDGES,
+            PRECISION,
+        ] {
             let req = CompileRequest::new(bytes, Some(&rs), &opts);
             for t in [
                 translate_unoptimized(&req).unwrap(),
@@ -223,6 +233,60 @@ fn affected_private_load_needs_every_word_even_if_the_chosen_index_is_zero() {
     // A second write through the same alias cannot initialize the other word.
     stores.next().unwrap().args[0] = first;
     cannot_refine(ir, "uninitialized private storage");
+}
+
+#[test]
+fn conditional_lifetime_can_invalidate_an_unconditional_load() {
+    use ir::{Scalar, Ty};
+
+    // A separate allocation has exactly one fixed store at entry and a
+    // fixed load at exit. Only the lifetime marker depends on the PHI.
+    let mut ir = imported(EDGES);
+    let Exit::Branch { yes, .. } = ir.blocks[1].exit else {
+        panic!()
+    };
+    let exit = ir.blocks.len() - 1;
+    let value = find(&mut ir, |i| matches!(i.op, Op::Memory(Access::Store))).args[1];
+    let size = ir.values.len();
+    ir.values.push(Value {
+        ty: ir::ULONG,
+        data: Data::Bits(4),
+    });
+    let ptr = |s| Ty::Pointer {
+        space: memory::PRIVATE,
+        scalar: Some(s),
+    };
+    let mut append = |block: usize, op, args, ty| {
+        let result = (ty != Ty::Void).then(|| {
+            ir.values.push(Value {
+                ty,
+                data: Data::Result,
+            });
+            ir.values.len() - 1
+        });
+        let code = &mut ir.blocks[block].code;
+        code.push(Inst {
+            loc: ir::Location {
+                block,
+                instruction: code.len(),
+            },
+            result,
+            op: Op::Memory(op),
+            args,
+        });
+        result
+    };
+    let cell = append(0, Access::Alloca { words: 1 }, vec![], ptr(Scalar::U32)).unwrap();
+    append(0, Access::Store, vec![cell, value], Ty::Void);
+    let bytes = append(yes, Access::Bitcast, vec![cell], ptr(Scalar::U8)).unwrap();
+    append(yes, Access::Lifetime, vec![size, bytes], Ty::Void);
+    append(exit, Access::Load, vec![cell], ir::UINT);
+    append(yes, Access::Store, vec![cell, value], Ty::Void);
+    let rewrite = ir.blocks[yes].code.pop().unwrap();
+    assert!(matches!(verify::prepare(&mut ir, Some(&guard_root())),
+        Err(Error::Unsupported(e)) if e.contains("uninitialized private storage")));
+    ir.blocks[yes].code.push(rewrite);
+    verify::prepare(&mut ir, Some(&guard_root())).unwrap();
 }
 
 fn edge_payload(ir: &Shader) -> usize {
@@ -425,6 +489,44 @@ fn open_input_domains_record_the_choice_in_both_modes() {
                 edge.phi
             )));
             assert!(t.msl.contains("pf_store("));
+        }
+    }
+}
+
+#[test]
+fn precision_choices_keep_the_source_types_and_their_storage_widths() {
+    let rs = guard_root();
+    let opts = CompileOptions::default();
+    let req = CompileRequest::new(PRECISION, Some(&rs), &opts);
+    let choices = phi_refinements(&req).unwrap();
+    let [wide, narrow] = choices.as_slice() else {
+        panic!("expected both inputs, got {choices:?}");
+    };
+    assert_eq!((wide.ty, wide.bits), ("double", 0));
+    assert_eq!((narrow.ty, narrow.bits), ("half", 0));
+    assert_ne!(wide.predecessor, narrow.predecessor);
+    assert!(matches!(translate_strict(&req), Err(Error::Unsupported(_))));
+    let t = crate::native::translate_for_dispatch(&req).unwrap();
+    assert_eq!(
+        t.source_notes(),
+        choices
+            .iter()
+            .cloned()
+            .map(crate::native::SourceNote::UndefPhi)
+            .collect::<Vec<_>>()
+    );
+    for t in [
+        translate_unoptimized(&req).unwrap(),
+        translate(&req).unwrap(),
+    ] {
+        assert_eq!(t.phi_refinements, choices);
+        for (choice, literal) in [
+            (wide, "0x0000000000000000ul"),
+            (narrow, "as_type<float>(0x00000000u)"),
+        ] {
+            assert!(t
+                .msl
+                .contains(&format!("const auto next{} = {literal};", choice.phi)));
         }
     }
 }

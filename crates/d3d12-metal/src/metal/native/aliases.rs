@@ -38,6 +38,7 @@ pub(super) struct Aliases {
     buffers: bool,
     textures: bool,
     spans: Vec<(Space, u64, u64, Mode)>,
+    pub(super) projection: Option<super::mip::Selection>,
 }
 
 impl Aliases {
@@ -107,6 +108,27 @@ impl Aliases {
                 mode,
             ));
         }
+    }
+
+    /// Candidate levels for a guarded read. Include every incompatible access
+    /// whose slice range intersects, even one reaching only part of the array.
+    pub(super) fn disjoint_reads(
+        &self,
+        owner: usize,
+        mips: (u32, u32),
+        slices: (u32, u32),
+    ) -> u32 {
+        let mut mask = (1u32 << mips.1) - 1;
+        for &(space, lo, hi, mode) in &self.spans {
+            let Space::Texture(id, mip) = space else { continue };
+            if id == owner && mode != Mode::Read
+                && (mips.0..mips.0 + mips.1).contains(&mip)
+                && lo < u64::from(slices.0 + slices.1) && u64::from(slices.0) < hi
+            {
+                mask &= !(1 << (mip - mips.0));
+            }
+        }
+        mask
     }
 
     pub fn finish(mut self) -> Result<(), String> {

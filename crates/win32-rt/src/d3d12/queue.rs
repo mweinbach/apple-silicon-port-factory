@@ -220,8 +220,8 @@ unsafe fn submit_lists(q: &Queue, health: &Arc<Health>, ls: &[ListPtr], native: 
         q.prepare_list(&mut batch, &mut g.l, i);
     }
     let device = health.clone();
-    let res = match q.try_submit_prepared_with_ray_fault(batch, move |e| {
-        device.remove(DXGI_ERROR_DRIVER_INTERNAL_ERROR, format!("DispatchRays completion: {e}"));
+    let res = match q.try_submit_prepared_with_native_fault(batch, move |e| {
+        device.remove(DXGI_ERROR_DRIVER_INTERNAL_ERROR, format!("native completion: {e}"));
     }) {
         Ok(res) => res,
         Err(e) => {

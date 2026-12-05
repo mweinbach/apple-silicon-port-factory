@@ -109,7 +109,12 @@ pub(in crate::spirv_metal::extensions) fn lower(
     };
     let mut annotated = false;
     let mut types = None;
+    // Names and decorations can refer forward to opaque loads. Inspect them
+    // before dropping those IDs so no dangling annotation reaches the reader.
     let mut loads = BTreeMap::new();
+    let removed = |id: &u32| {
+        info.images.contains(id) || info.pointers.contains_key(id) || info.handles.contains(id)
+    };
 
     for (_, op, w) in instructions(words) {
         if !annotated && matches!(op, Some(Op::Decorate | Op::MemberDecorate)) {
@@ -140,8 +145,16 @@ pub(in crate::spirv_metal::extensions) fn lower(
                 }
                 out.push(Op::EntryPoint, &args)?;
             }
-            (Some(Op::TypeImage | Op::TypePointer | Op::Name), [_, id, ..])
-                if info.images.contains(id) || info.pointers.contains_key(id) => {}
+            (Some(Op::TypeImage | Op::TypePointer | Op::Name), [_, id, ..]) if removed(id) => {}
+            (Some(Op::Decorate), [_, id, kind, rest @ ..]) if removed(id) => {
+                // Computing at full precision is permitted. Other annotations
+                // on the eliminated handles need their own implementation.
+                if *kind != D::RelaxedPrecision as u32 || !rest.is_empty() {
+                    return Err(unsupported(format!(
+                        "decoration {kind} on opaque input handle"
+                    )));
+                }
+            }
             // Naga looks up an unnamed int2 while splitting an array coordinate.
             // Keep the original type ID and discard just that optional debug name.
             (Some(Op::Name), [_, id, ..])
@@ -172,9 +185,17 @@ pub(in crate::spirv_metal::extensions) fn lower(
             (Some(Op::Decorate), [_, _, INDEX, ..]) => {
                 return Err(invalid("index on a non-attachment"))
             }
-            (Some(Op::Function), _) if types.is_none() => {
-                types =
-                    Some(info.declare(&mut out, &inputs, new_position, layer, options.layered)?);
+            (Some(Op::Function), _) => {
+                loads.clear();
+                if types.is_none() {
+                    types = Some(info.declare(
+                        &mut out,
+                        &inputs,
+                        new_position,
+                        layer,
+                        options.layered,
+                    )?);
+                }
                 out.copy(w);
             }
             (Some(Op::Load), [_, ty, id, var, rest @ ..])
@@ -183,12 +204,12 @@ pub(in crate::spirv_metal::extensions) fn lower(
                 if !inputs.contains_key(var)
                     || info.image(*var)? != *ty
                     || (!rest.is_empty() && rest != [0])
-                    || loads.insert(*id, *var).is_some()
                 {
                     return Err(unsupported(
                         "expected a direct, ordinary input attachment load",
                     ));
                 }
+                loads.insert(*id, *var);
             }
             (Some(Op::ImageRead), [_, ty, result, image, coord, operands @ ..])
                 if loads.contains_key(image) =>
@@ -218,7 +239,7 @@ pub(in crate::spirv_metal::extensions) fn lower(
                     out.push(Op::Load, &[*ty, *result, var])?;
                 } else {
                     let xy = types.pixel(&mut out, position.unwrap(), glsl.unwrap(), layer)?;
-                    types.fetch(&mut out, var, *ty, *result, xy, sample, input.source)?;
+                    types.fetch(&mut out, var, [*ty, *result], xy, sample, input.source)?;
                 }
             }
             (
@@ -255,6 +276,7 @@ struct Module<'a> {
     decorations: BTreeMap<(u32, u32), u32>,
     images: BTreeSet<u32>,
     pointers: BTreeMap<u32, u32>,
+    handles: BTreeSet<u32>,
     locations: BTreeSet<u32>,
     interface: BTreeSet<u32>,
     glsl: Option<u32>,
@@ -347,6 +369,10 @@ impl<'a> Module<'a> {
                         ));
                     }
                     m.images.insert(*id);
+                    definition = Some(*id);
+                }
+                (Some(Op::Load), [_, ty, id, ..]) if m.images.contains(ty) => {
+                    m.handles.insert(*id);
                     definition = Some(*id);
                 }
                 (Some(Op::TypePointer), [_, id, storage, base]) if m.images.contains(base) => {
@@ -706,8 +732,7 @@ impl Types {
         &self,
         out: &mut Writer,
         var: u32,
-        ty: u32,
-        result: u32,
+        [ty, result]: [u32; 2],
         xy: u32,
         sample: Option<u32>,
         source: Source,

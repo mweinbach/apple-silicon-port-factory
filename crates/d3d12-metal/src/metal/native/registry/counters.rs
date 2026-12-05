@@ -31,12 +31,15 @@ pub(in crate::metal) fn note_counter(
     count: u32,
     stride: u32,
     offset: u64,
-    view: CounterView,
+    view: Option<CounterView>,
 ) -> Option<Generation> {
     let (Some(d), Some(c)) = (&data.native, &counter.native) else {
         return None;
     };
     let fact = (|| {
+        // A reference-only encoding still needs exact ownership and a
+        // clear range. It cannot supply an atomic counter to a native PSO.
+        let view = view.ok_or("no matching live atomic UAV counter view")?;
         let start = first.checked_mul(u64::from(stride));
         let len = u64::from(count) * u64::from(stride);
         if len != u64::from(slot.metadata as u32)
@@ -97,17 +100,13 @@ impl Registry {
         }
         p.owner.pin(keep)?;
         c.counter.pin(keep)?;
-        if self.address_generation(slot.gpu_va) != Some(p.owner.generation)
-            || self.address_generation(word) != Some(c.counter.generation)
-        {
-            return Err("counter addresses no longer identify their backing allocations".into());
-        }
-        self.buffer_end(word, 4, Some(Class::Uav), keep)?;
-        self.buffer_end(
+        self.view_buffer(&c.counter, exact, word, 4, Class::Uav)?;
+        self.view_buffer(
+            &p.owner,
+            exact,
             slot.gpu_va,
             u64::from(slot.metadata as u32),
-            Some(Class::Uav),
-            keep,
+            Class::Uav,
         )?;
         Ok(word)
     }

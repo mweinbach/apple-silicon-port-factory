@@ -41,6 +41,7 @@ impl ComClass for DescriptorHeap {
     }
 
     fn final_release(&self) {
+        self.h.retire_native_access();
         super::cs::defer_gpu_drop(self.h.clone());
     }
 }

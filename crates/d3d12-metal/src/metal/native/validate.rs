@@ -2,9 +2,9 @@
 use super::{
     aliases::{Aliases, Mode},
     record::{Check, Source},
-    registry::{Pins, Registry},
+    registry::{BufferAddress, Pins, Registry},
     views::View,
-    Group, GroupKind, Plan,
+    Group, GroupKind, Plan, Step,
 };
 use crate::{
     format::{self, Num},
@@ -21,7 +21,21 @@ impl Plan {
     pub(super) fn admit_groups(&self, live: &Registry, keep: &mut Pins) -> Result<(), String> {
         let mut start = 0;
         let mut input_start = 0;
-        for &Group { end, input_end, kind } in &self.groups {
+        if let Some(e) = &self.error {
+            return Err(e.clone());
+        }
+        for step in &self.steps {
+            let &Group { end, input_end, kind, ref projection } = match step {
+                Step::Group(g) => g,
+                Step::Access(r) => {
+                    r.access(keep)?;
+                    continue;
+                }
+                Step::Alias(b) => {
+                    b.admit(keep)?;
+                    continue;
+                }
+            };
             let group = &self.checks[start..end];
             let inputs = &self.inputs[input_start..input_end];
             // Acceleration structures can reach additional allocations. Keep
@@ -30,6 +44,7 @@ impl Plan {
                 && group.iter().all(|c| c.access.kind != Kind::AccelerationStructure);
             keep.with_placements(complete, |keep| {
                 let mut aliases = Aliases::for_group(group);
+                aliases.projection = projection.as_ref().map(super::mip::Selection::new);
                 for input in inputs {
                     input.admit(live, keep, &mut aliases)
                         .map_err(|e| format!("native descriptor admission: {e}"))?;
@@ -38,6 +53,11 @@ impl Plan {
                     check
                         .admit(live, keep, &mut aliases)
                         .map_err(|e| check.diagnostic(e))?;
+                }
+                if let Some(args) = projection {
+                    aliases.projection.take().ok_or("missing mip selection")?
+                        .publish(args, &mut aliases, keep)
+                        .map_err(|e| format!("native descriptor admission: {e}"))?;
                 }
                 aliases.finish().map_err(|e| match group.first() {
                     Some(check) => check.diagnostic(e),
@@ -57,7 +77,7 @@ impl Plan {
 impl Check {
     fn admit(&self, live: &Registry, keep: &mut Pins, aliases: &mut Aliases) -> Result<(), String> {
         match self.source {
-            Source::Root(va) => self.root(va, live, keep, aliases),
+            Source::Root(address) => self.root(address, live, keep, aliases),
             Source::Static(slot) => {
                 self.descriptor(slot, self.access.binding, None, live, keep, aliases)
             }
@@ -141,16 +161,17 @@ impl Check {
 
     fn root(
         &self,
-        va: u64,
+        address: BufferAddress,
         live: &Registry,
         keep: &mut Pins,
         aliases: &mut Aliases,
     ) -> Result<(), String> {
+        let va = address.va();
         // Root addresses have no descriptor length. Prove the first complete
         // element and conservatively include the whole tail in alias checks.
         let bytes = match self.access.kind {
             Kind::AccelerationStructure if self.access.class == Class::Srv => {
-                return tlas(va, live, keep, aliases)
+                return tlas(address, live, keep, aliases)
             }
             Kind::ConstantBuffer { bytes } if bytes <= 65536 => bytes,
             Kind::Raw => 4,
@@ -160,7 +181,7 @@ impl Check {
         if va == 0 || va % 4 != 0 {
             return Err(format!("null or misaligned root address {va:#x}"));
         }
-        let allocation_end = live.buffer_end(va, bytes.into(), Some(self.access.class), keep)?;
+        let allocation_end = live.buffer_end(address, bytes.into(), Some(self.access.class), keep)?;
         let end = if self.access.class == Class::Cbv {
             va + u64::from(bytes)
         } else {
@@ -195,13 +216,16 @@ impl Check {
         }
         match a.kind {
             Kind::Sampler => {
-                let comparison = live.sampler(slot, address)?;
-                if comparison != a.comparison {
+                let fact = live.sampler(slot, address)?;
+                if fact.comparison != a.comparison {
                     return Err("sampler comparison mode disagrees with the shader".into());
+                }
+                if let Some(p) = &mut aliases.projection {
+                    p.sampler(binding, fact.projectable);
                 }
                 return Ok(());
             }
-            Kind::AccelerationStructure => return tlas(slot.gpu_va, live, keep, aliases),
+            Kind::AccelerationStructure => return tlas(slot.gpu_va.into(), live, keep, aliases),
             Kind::ConstantBuffer { .. } => {
                 if slot.metadata > 65536 {
                     return Err("CBV exceeds 64 KiB".into());
@@ -212,7 +236,8 @@ impl Check {
             }
             _ => {}
         }
-        let (owner, view, source) = live.view(a.class, slot, exact, keep)?;
+        let (resource, view, source) = live.view(a.class, slot, exact, keep)?;
+        let owner = std::sync::Arc::as_ptr(resource) as usize;
         let words = self.words(Some(&slot));
         let bytes = match (a.kind, view) {
             (Kind::Raw, View::Raw) => u64::from(slot.metadata as u32),
@@ -334,7 +359,12 @@ impl Check {
                 } else {
                     Mode::Read
                 };
-                aliases.texture(owner, *mips, *slices, mode);
+                match &mut aliases.projection {
+                    Some(p) if a.mip_guard.is_some() && mode == Mode::Read && !*depth => {
+                        p.view(owner, slot.texture_view_id, *mips, *slices)?;
+                    }
+                    _ => aliases.texture(owner, *mips, *slices, mode),
+                }
 
                 if a.raster_ordered && !readable {
                     return Err("raster-ordered read_write texture lacks ShaderRead usage".into());
@@ -349,14 +379,15 @@ impl Check {
             }
             _ => return Err(format!("incompatible live view {view:?}")),
         };
-        live.buffer_end(slot.gpu_va, bytes, Some(a.class), keep)?;
+        live.view_buffer(resource, exact, slot.gpu_va, bytes, a.class)?;
         let mode = self.buffer_mode(words, slot.texture_view_id, binding)?;
         aliases.buffer(slot.gpu_va, slot.gpu_va + bytes, mode);
         Ok(())
     }
 }
 
-fn tlas(va: u64, live: &Registry, keep: &mut Pins, aliases: &mut Aliases) -> Result<(), String> {
+fn tlas(address: BufferAddress, live: &Registry, keep: &mut Pins, aliases: &mut Aliases) -> Result<(), String> {
+    let va = address.va();
     // A null AS is a defined miss.
     if va == 0 {
         return Ok(());
@@ -373,7 +404,7 @@ fn tlas(va: u64, live: &Registry, keep: &mut Pins, aliases: &mut Aliases) -> Res
     // timelines when their D3D result buffers die. Keep the public header
     // and per-instance contributions resident on this timeline too.
     let bytes = accel::result_size(instances);
-    live.buffer(va, bytes, keep)?;
+    live.buffer(address, bytes, keep)?;
     aliases.buffer(va, va + bytes, Mode::Read);
     Ok(())
 }

@@ -170,7 +170,7 @@ fn collect(opts: &Options) -> (report::Summary, Value) {
         .programs
         .run(&mut inventory.modules, tools.as_ref(), device.as_ref());
     let summary = report::summarize(
-        &inventory.modules,
+        &mut inventory.modules,
         &audit.programs.rows,
         &probes,
         inventory.errors.is_empty(),

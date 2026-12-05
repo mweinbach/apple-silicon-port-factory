@@ -325,6 +325,11 @@ pub fn retire_slots(slots: Vec<PoolSlot>) {
     super::queue::defer_release_all(RetiredPoolSlots(slots));
 }
 
+/// A private native slot whose final queue lease has already retired.
+pub(super) fn release_completed(slot: PoolSlot) {
+    global_pool().lock().unwrap().release_slots(&[slot]);
+}
+
 /// Snapshot current `MTLTextureViewPool` allocation statistics.
 pub fn stats() -> ViewPoolStats {
     let is_on = enabled();

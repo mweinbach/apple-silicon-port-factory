@@ -331,6 +331,7 @@ pub(super) fn verify(
                         count: selection.count(),
                         index_value: selection.value,
                         root_index: None,
+                        mip_guard: None,
                         nonuniform: selection.nonuniform,
                         flags: flags::RANGE_V1_0_DEFAULT_CBV_SRV_UAV,
                         read: false,

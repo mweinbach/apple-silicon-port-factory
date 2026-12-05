@@ -42,6 +42,7 @@ impl ComClass for Resource {
     }
 
     fn final_release(&self) {
+        self.r.retire_native_access();
         super::cs::defer_gpu_drop(self.r.clone());
     }
 }

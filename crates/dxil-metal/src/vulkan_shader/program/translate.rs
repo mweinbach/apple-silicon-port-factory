@@ -22,6 +22,8 @@ pub fn translate(stages: &[Stage<'_>]) -> Result<Translation, Failure> {
     }
     let model = group::select(stages.iter().map(|s| s.model))?;
     let result = match (model, stages) {
+        (None, _) => super::tensor::translate(stages),
+        (Some(ExecutionModel::Geometry), _) => super::geometry::translate(stages),
         (Some(ExecutionModel::GLCompute), [s]) => {
             ordinary(s, ShaderStage::Compute, FunctionKind::Kernel)
         }
@@ -52,6 +54,16 @@ fn convert(error: crate::Error) -> Failure {
     }
 }
 
+/// Prepare an offline vertex, fragment or compute entry without a live pipeline.
+/// Preserve a declared point size output. Callers linking the result must choose
+/// a compatible primitive topology. Live pipelines supply their own draw state.
+pub fn prepare_ordinary<'a>(
+    source: &'a [u8],
+    options: &sm::ShaderOptions,
+) -> Result<sm::PreparedShader<'a>, crate::Error> {
+    Ok(sm::prepare(sm::ShaderSource::Spirv(source), options)?.preserve_point_size())
+}
+
 fn ordinary(
     input: &Stage<'_>,
     stage: ShaderStage,
@@ -64,7 +76,7 @@ fn ordinary(
         constants: constants(input)?,
         ..Default::default()
     };
-    let shader = sm::prepare(sm::ShaderSource::Spirv(&bytes), &options)
+    let shader = prepare_ordinary(&bytes, &options)
         .map_err(convert)?
         .emit_vulkan(&options.bindings, sm::MetalTarget::macos(26, 0).msl)
         .map_err(convert)?;

@@ -3,14 +3,17 @@
 //! environment validation still belongs to SPIRV-Tools or the Vulkan caller.
 
 pub(super) mod arithmetic;
+pub(super) mod barycentric;
 pub(super) mod combined;
+mod derivatives;
 pub(super) mod edit;
 mod features;
+mod formatless;
 mod interface;
 mod interface_blocks;
 pub(super) mod logical;
 pub(super) mod push;
-mod specialize;
+pub(super) mod specialize;
 
 pub(super) use specialize::Frozen;
 
@@ -245,6 +248,7 @@ pub(super) struct Imported {
     pub module: naga::Module,
     pub caps: Vec<u32>,
     pub frozen: Vec<Frozen>,
+    pub barycentric: BTreeMap<String, u32>,
     pub notes: Vec<String>,
     pub split: SplitBindings,
     pub extensions: Vec<Box<dyn extensions::Extension>>,
@@ -256,6 +260,7 @@ impl From<naga::Module> for Imported {
             module,
             caps: Vec::new(),
             frozen: Vec::new(),
+            barycentric: BTreeMap::new(),
             notes: Vec::new(),
             split: SplitBindings::default(),
             extensions: Vec::new(),
@@ -286,7 +291,7 @@ fn parse(bytes: &[u8], options: &ShaderOptions, strict: bool) -> Result<Imported
             _ => None,
         })
         .collect();
-    let extensions = if strict {
+    let mut extensions = if strict {
         extensions::lower(&mut words, values, &options.input_attachments)?
     } else {
         Vec::new()
@@ -294,6 +299,10 @@ fn parse(bytes: &[u8], options: &ShaderOptions, strict: bool) -> Result<Imported
     check_framing(&words)?;
     let mut notes = Vec::new();
     let frozen = specialize::freeze(&mut words, values)?;
+    if strict {
+        derivatives::lower(&mut words, &mut extensions)?;
+        formatless::lower(&mut words, &mut extensions)?;
+    }
     push::lower(&mut words, &mut notes)?;
     notes.extend(features::lower(&mut words)?);
     logical::lower(&mut words)?;
@@ -505,8 +514,10 @@ fn parse(bytes: &[u8], options: &ShaderOptions, strict: bool) -> Result<Imported
         extension.after_import(&mut module)?;
     }
     interface::lower(&mut module)?;
+    let barycentric = barycentric::lower(&mut module)?;
     features::storage(&mut module)?;
     Ok(Imported {
+        barycentric,
         notes,
         module,
         caps,

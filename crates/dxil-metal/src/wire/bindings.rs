@@ -4,7 +4,7 @@ use super::{bad, Reader, Writer};
 use crate::{
     native::NativeBindings,
     native_dxbc::{self as bc, Location as L, Resource as R, Scalar},
-    native_dxil::{self as il, Binding as B, ResourceKind as K},
+    native_dxil::{self as il, mip, Binding as B, ResourceKind as K},
     root_signature::flags,
     DescriptorRangeType, Error, ShaderProducer,
 };
@@ -22,6 +22,10 @@ const DXIL_V4: u8 = 5;
 const DXIL_V5: u8 = 6;
 // Same width as tag 6. Older readers must never lose the ordering contract.
 const DXIL_V6: u8 = 7;
+// V6 rows followed by one checked link between the sampled view, sampler
+// and level source. Earlier libraries never accept the private root argument.
+const DXIL_V7: u8 = 8;
+const MIP_BYTES: usize = 4 + 9 + 9;
 const SM13_V1: u8 = 13;
 const OPENGL_V1: u8 = 14;
 
@@ -81,7 +85,9 @@ pub(super) fn put(w: &mut Writer, bindings: &NativeBindings) {
         }
         NativeBindings::OpenGl(meta) => meta.encode(w.u8(OPENGL_V1)),
         NativeBindings::Dxil(entries) => {
-            let tag = if entries.iter().any(|e| e.raster_ordered) {
+            let tag = if entries.iter().any(|e| e.mip_guard.is_some()) {
+                DXIL_V7
+            } else if entries.iter().any(|e| e.raster_ordered) {
                 DXIL_V6
             } else if entries.iter().any(|e| e.root_index.is_some()) {
                 DXIL_V5
@@ -146,6 +152,21 @@ pub(super) fn put(w: &mut Writer, bindings: &NativeBindings) {
                         // A real root word is aligned.
                         w.u32(u32::MAX).u8(0).u32(0).u32(0);
                     }
+                }
+            }
+            if tag == DXIL_V7 {
+                for (i, e) in entries.iter().enumerate() {
+                    let Some(g) = e.mip_guard else { continue };
+                    w.u32(i as u32);
+                    match g.sampler {
+                        B::Table { offset, index } => location(w, L::Table { offset, index }),
+                        B::StaticSampler { offset, index } => location(w, L::StaticSampler { offset, index }),
+                        _ => { w.u8(255).u32(0).u32(0); }
+                    }
+                    match g.level {
+                        mip::Level::Fixed(n) => w.u8(0).u32(0).u32(n),
+                        mip::Level::RootCbv { offset, word } => w.u8(1).u32(offset).u32(word),
+                    };
                 }
             }
         }
@@ -291,6 +312,7 @@ fn dxil(r: &mut Reader<'_>, version: u8) -> Result<il::ResourceAccess, Error> {
     };
     let record = il::ResourceAccess {
         root_index,
+        mip_guard: None,
         counter: uav & 1 != 0,
         globally_coherent: uav & 2 != 0,
         raster_ordered: uav & 4 != 0,
@@ -376,17 +398,34 @@ pub(super) fn get(r: &mut Reader<'_>, producer: ShaderProducer) -> Result<Native
         (DXIL_V2, ShaderProducer::NativeDxil) => 39,
         (DXIL_V3, ShaderProducer::NativeDxil) => 40,
         (DXIL_V4, ShaderProducer::NativeDxil) => 41,
-        (DXIL_V5 | DXIL_V6, ShaderProducer::NativeDxil) => 54,
+        (DXIL_V5 | DXIL_V6 | DXIL_V7, ShaderProducer::NativeDxil) => 54,
         (DXBC_V1, ShaderProducer::NativeDxbc) => 23,
         _ => return Err(bad("binding producer")),
     };
-    if n.checked_mul(size) != Some(r.remaining()) {
+    let extra = if tag == DXIL_V7 { MIP_BYTES } else { 0 };
+    if n.checked_mul(size).and_then(|x| x.checked_add(extra)) != Some(r.remaining()) {
         return Err(bad("binding record length"));
     }
     Ok(if tag != DXBC_V1 {
-        let entries = (0..n)
+        let mut entries = (0..n)
             .map(|_| dxil(r, tag))
             .collect::<Result<Vec<_>, _>>()?;
+        if tag == DXIL_V7 {
+            let row = r.u32()? as usize;
+            let sampler = match read_location(r)? {
+                L::Table { offset, index } => B::Table { offset, index },
+                L::StaticSampler { offset, index } => B::StaticSampler { offset, index },
+                _ => return Err(bad("DXIL mip sampler")),
+            };
+            let level = match (r.u8()?, r.u32()?, r.u32()?) {
+                (0, 0, n) => mip::Level::Fixed(n),
+                (1, offset, word) => mip::Level::RootCbv { offset, word },
+                _ => return Err(bad("DXIL mip level")),
+            };
+            entries.get_mut(row).ok_or_else(|| bad("DXIL mip row"))?.mip_guard =
+                Some(mip::Guard { sampler, level });
+            mip::contract(&entries).map_err(|_| bad("DXIL mip projection contract"))?;
+        }
         if tag == DXIL_V4 && !entries.iter().any(|e| e.counter || e.globally_coherent) {
             return Err(bad("empty DXIL UAV requirements"));
         }
@@ -498,6 +537,7 @@ mod tests {
             count: Some(4),
             index_value: Some(12),
             root_index: None,
+            mip_guard: None,
             nonuniform: true,
             flags: 0x10000,
             read: true,

@@ -55,6 +55,10 @@ pub fn link(
     check_functions(library, functions)?;
     check_interface(interface)?;
     match model {
+        None => super::tensor::link(device, library, functions, interface),
+        Some(ExecutionModel::Geometry) => {
+            super::geometry::link(device, library, functions, interface)
+        }
         Some(ExecutionModel::GLCompute) => {
             let [kernel] = functions else {
                 return Err(Failure::Invalid("expected one compute kernel".into()));

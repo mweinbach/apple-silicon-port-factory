@@ -1,6 +1,8 @@
 //! Compare both native paths and the compatibility producer independently
 //! against every expected word, including skipped groups and trailing guards.
-use super::super::defined::{CARRY, EDGES, OPEN_FLAGS, OPEN_SELECTOR, PICK, PUBLISH, TINT};
+use super::super::defined::{
+    CARRY, EDGES, OPEN_FLAGS, OPEN_SELECTOR, PICK, PRECISION, PUBLISH, TINT,
+};
 use super::*;
 
 const SENTINEL: u32 = 0xcdcd_cdcd;
@@ -104,6 +106,27 @@ fn open_cases(exceptional: bool, mut run: impl FnMut(&[u8], &[u32], &[u32])) {
     run(EDGES, &masks, &expected);
 }
 
+fn native_cases(mut run: impl FnMut(&[u8], &[u32], &[u32])) {
+    open_cases(true, &mut run);
+
+    // The compatibility producer declines this binary64 program. Check
+    // both products against exact CPU values, including each missing edge
+    // separately and the case where both operands are missing.
+    let selectors = [0u32, 5, 10, 1, 6, 7, 14, 15];
+    let wide = [f64::from_bits(1f64.to_bits() + 1), -17.25, 0.125, 0.];
+    let narrow = [6f32, -14., 31., 0.];
+    let words = |x: f64| [x.to_bits() as u32, (x.to_bits() >> 32) as u32];
+    let mut input = selectors.to_vec();
+    input.extend(wide[..3].iter().copied().flat_map(words));
+    input.extend(narrow[..3].iter().map(|x| x.to_bits()));
+    let mut expected = vec![];
+    for selector in selectors {
+        expected.extend(words(wide[(selector & 3) as usize] * 2.));
+        expected.push((narrow[(selector >> 2) as usize] * 0.5).to_bits());
+    }
+    run(PRECISION, &input, &expected);
+}
+
 #[test]
 #[ignore = "requires physical Metal 4 and Xcode Metal tools"]
 fn refined_selectors_and_disk_cache() {
@@ -116,7 +139,7 @@ fn refined_selectors_and_disk_cache() {
     if BackendKind::from_env() == Some(BackendKind::CacheOnly) {
         let reader = ShaderPipeline::new(CacheConfig::from_env()).unwrap();
         assert_eq!(reader.backend(), BackendKind::CacheOnly);
-        open_cases(true, |shader, input, expected| {
+        native_cases(|shader, input, expected| {
             let req = CompileRequest::new(shader, Some(&rs), &opts);
             let hit = reader.compile(&req).unwrap();
             assert_eq!(hit.producer, ShaderProducer::NativeDxil);
@@ -132,8 +155,8 @@ fn refined_selectors_and_disk_cache() {
             "expected an uncached request to fail, got {miss:?}"
         );
         let stats = reader.stats();
-        assert_eq!((stats.disk_hits, stats.compiles), (3, 0));
-        eprintln!("Cold PHI readbacks passed with three hits, one miss and zero compiles");
+        assert_eq!((stats.disk_hits, stats.compiles), (4, 0));
+        eprintln!("Cold PHI readbacks passed with four hits, one miss and zero compiles");
         return;
     }
 
@@ -151,7 +174,7 @@ fn refined_selectors_and_disk_cache() {
         CompilerPolicy::Native,
     )
     .unwrap();
-    open_cases(true, |shader, input, expected| {
+    native_cases(|shader, input, expected| {
         check(&g, shader, 1, input, expected, false);
         writer
             .compile(&CompileRequest::new(shader, Some(&rs), &opts))

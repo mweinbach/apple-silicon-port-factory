@@ -493,3 +493,104 @@ pub fn projected_depth() -> Vec<u32> {
     assert!(projected);
     out.finish()
 }
+
+/// Two native triangle weights, with no per-vertex attributes. This isolates
+/// the barycentric hardware capability from Metal 4 vertex_value support.
+pub fn paired_weights() -> Vec<u32> {
+    use super::super::spv::edit::Writer;
+    let mut w = Writer::new(&[spirv::MAGIC_NUMBER, 0x10300, 0, 32, 0]);
+    let mut op = |o: Op, args: &[u32]| w.push(o, args).unwrap();
+    op(Op::Capability, &[spirv::Capability::Shader as u32]);
+    op(
+        Op::Capability,
+        &[spirv::Capability::FragmentBarycentricKHR as u32],
+    );
+    let ext = b"SPV_KHR_fragment_shader_barycentric\0";
+    op(
+        Op::Extension,
+        &ext.chunks(4)
+            .map(|b| {
+                let mut x = [0; 4];
+                x[..b.len()].copy_from_slice(b);
+                u32::from_le_bytes(x)
+            })
+            .collect::<Vec<_>>(),
+    );
+    op(Op::MemoryModel, &[0, 1]);
+    op(Op::EntryPoint, &[4, 1, 0x6e69616d, 0, 10, 11, 12]);
+    op(
+        Op::ExecutionMode,
+        &[1, ExecutionMode::OriginUpperLeft as u32],
+    );
+    op(
+        Op::Decorate,
+        &[10, D::BuiltIn as u32, BuiltIn::BaryCoordKHR as u32],
+    );
+    op(
+        Op::Decorate,
+        &[11, D::BuiltIn as u32, BuiltIn::BaryCoordNoPerspKHR as u32],
+    );
+    op(Op::Decorate, &[12, D::Location as u32, 0]);
+    op(Op::TypeVoid, &[2]);
+    op(Op::TypeFunction, &[3, 2]);
+    op(Op::TypeFloat, &[4, 32]);
+    op(Op::TypeVector, &[5, 4, 3]);
+    op(Op::TypeVector, &[6, 4, 4]);
+    op(Op::TypePointer, &[7, 1, 5]);
+    op(Op::TypePointer, &[8, 3, 6]);
+    op(Op::Variable, &[7, 10, 1]);
+    op(Op::Variable, &[7, 11, 1]);
+    op(Op::Variable, &[8, 12, 3]);
+    op(Op::Function, &[2, 1, 0, 3]);
+    op(Op::Label, &[13]);
+    op(Op::Load, &[5, 14, 10]);
+    op(Op::Load, &[5, 15, 11]);
+    op(Op::VectorShuffle, &[6, 16, 14, 15, 0, 1, 3, 4]);
+    op(Op::Store, &[12, 16]);
+    op(Op::Return, &[]);
+    op(Op::FunctionEnd, &[]);
+    w.finish()
+}
+
+/// Two variables share the same logical block, including its member Flat
+/// decoration, but occupy disjoint location ranges. Reverse the second pair
+/// of matrices so a read of the first variable cannot satisfy the oracle.
+pub fn relocated_block(vertex: bool) -> Vec<u32> {
+    use super::super::spv::{edit::Writer, instructions};
+    let words = interface_block(vertex);
+    let mut out = Writer::new(&words);
+    for (_, op, w) in instructions(&words) {
+        match op {
+            Some(Op::EntryPoint) => {
+                let mut args = w[1..].to_vec();
+                args.push(44);
+                out.push(Op::EntryPoint, &args).unwrap();
+                continue;
+            }
+            Some(Op::TypeVoid) => out
+                .push(Op::Decorate, &[44, D::Location as u32, 8])
+                .unwrap(),
+            Some(Op::Function) => {
+                let space = if vertex { Space::Output } else { Space::Input };
+                out.push(Op::Variable, &[11, 44, space as u32]).unwrap();
+                if vertex {
+                    out.push(Op::ConstantComposite, &[9, 45, 28, 27]).unwrap();
+                    out.push(Op::ConstantComposite, &[10, 46, 45, 22]).unwrap();
+                }
+            }
+            Some(Op::Store) if vertex && w[1] == 15 => out.push(Op::Store, &[44, 46]).unwrap(),
+            Some(Op::Load) if !vertex => {
+                out.push(Op::Load, &[10, 47, 15]).unwrap();
+                out.push(Op::Load, &[10, 32, 44]).unwrap();
+                continue;
+            }
+            Some(Op::CompositeExtract) if !vertex && w[2] == 38 => {
+                out.push(Op::CompositeExtract, &[8, 38, 47, 1]).unwrap();
+                continue;
+            }
+            _ => {}
+        }
+        out.copy(w);
+    }
+    out.finish()
+}

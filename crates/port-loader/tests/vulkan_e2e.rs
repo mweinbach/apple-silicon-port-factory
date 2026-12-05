@@ -33,6 +33,8 @@ use std::time::{Duration, Instant};
 mod fixture;
 #[path = "../../dxil-metal/tests/fixtures/vulkan_fragment.rs"]
 mod fragment;
+#[path = "vulkan/store.rs"]
+mod store;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -884,6 +886,14 @@ int main(void) {
     p_vkGetDeviceQueue(device, gfx_qf, 0, &queue);
     CHECK_COND(queue != NULL, "vkGetDeviceQueue");
 
+#ifdef STORE_TRACE
+    printf("STORE_BEFORE_SHADERS\n");
+    fflush(stdout);
+#endif
+#ifdef STORE_COMPUTE_ONLY
+#include "store_compute.h"
+#endif
+
     /* 7. Render pass + SPIR-V shaders + graphics pipeline */
     VkAttachmentDescription color_att;
     memset(&color_att, 0, sizeof(color_att));
@@ -1018,6 +1028,9 @@ int main(void) {
     Specialization red_spec = {1, &red_map, sizeof(red), &red};
     stages[1].pSpecializationInfo = &red_spec;
 #endif
+#ifdef STORE_PROBE_STOCK
+#include "store_probe.h"
+#endif
     // Exercise instance resolution and an unsupported second pipeline after
     // a fully prepared first one. A strict rejection must clear both handles.
     PFN_vkCreateGraphicsPipelines graphics_via_instance = (PFN_vkCreateGraphicsPipelines)
@@ -1058,6 +1071,12 @@ int main(void) {
     CHECK_COND(pipeline != VK_NULL_HANDLE, "vkCreateGraphicsPipelines");
 #ifndef VERIFY_SAMPLES
     red = 1;
+#endif
+#ifdef STORE_PROBE_STOCK
+    p_vkDestroyShaderModule(device, frag_mod, NULL);
+    CHECK_VK(via_instance(device, &store_fragment_b, NULL, &frag_mod));
+    stages[1].module = frag_mod;
+    stages[1].pName = STORE_FRAGMENT_B_ENTRY;
 #endif
     VkPipeline resized_pipeline = VK_NULL_HANDLE;
     CHECK_VK(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1u, &gpci, &guest_alloc, &resized_pipeline));
@@ -1502,6 +1521,16 @@ enum Guest<'a> {
 }
 
 fn compile_guest(zig: &Path, work_dir: &Path, guest: Guest<'_>) -> PathBuf {
+    compile_guest_with_header(zig, work_dir, guest, fixture::COMPUTE, "")
+}
+
+fn compile_guest_with_header(
+    zig: &Path,
+    work_dir: &Path,
+    guest: Guest<'_>,
+    compute: &[u32],
+    extra: &str,
+) -> PathBuf {
     let def_file = work_dir.join("vulkan-1.def");
     let lib_file = work_dir.join("libvulkan-1.a");
     let c_file = work_dir.join("vulkan_e2e.c");
@@ -1509,7 +1538,7 @@ fn compile_guest(zig: &Path, work_dir: &Path, guest: Guest<'_>) -> PathBuf {
 
     std::fs::write(&def_file, VULKAN_DEF).expect("write vulkan-1.def");
     let mut header = String::new();
-    let mut inputs = vec![("COMPUTE", fixture::COMPUTE)];
+    let mut inputs = vec![("COMPUTE", compute)];
     if let Guest::Samples { particle, color } = guest {
         header.push_str("#define VERIFY_SAMPLES 1\n");
         inputs.extend([("PARTICLE", particle), ("FRAG", color)]);
@@ -1526,6 +1555,7 @@ fn compile_guest(zig: &Path, work_dir: &Path, guest: Guest<'_>) -> PathBuf {
             "static const uint32_t {name}_SPV[] = {{{data}}};\n"
         ));
     }
+    header.push_str(extra);
     std::fs::write(work_dir.join("shader_words.h"), header).unwrap();
     std::fs::write(work_dir.join("compute.h"), include_str!("vulkan/compute.h")).unwrap();
     std::fs::write(&c_file, VULKAN_E2E_C).expect("write vulkan_e2e.c");
@@ -1580,6 +1610,18 @@ fn run_port_runner(
     headless: bool,
     limit: Duration,
     shaders: Option<ShaderRun<'_>>,
+) -> (Option<i32>, String, PathBuf) {
+    run_configured(exe, moltenvk, work_dir, headless, limit, shaders, |_| {})
+}
+
+fn run_configured(
+    exe: &Path,
+    moltenvk: &Path,
+    work_dir: &Path,
+    headless: bool,
+    limit: Duration,
+    shaders: Option<ShaderRun<'_>>,
+    configure: impl FnOnce(&mut Command),
 ) -> (Option<i32>, String, PathBuf) {
     let drive_c = work_dir.join("drive_c");
     let log_dir = work_dir.join("logs");
@@ -1648,6 +1690,7 @@ fn run_port_runner(
         cmd.env_remove("PORT_HEADLESS").env_remove("AW2_HEADLESS");
     }
 
+    configure(&mut cmd);
     let mut child = cmd.spawn().expect("spawn port-runner");
     let mut out_pipe = child.stdout.take().unwrap();
     let mut err_pipe = child.stderr.take().unwrap();
