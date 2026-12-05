@@ -13,6 +13,8 @@ use crate::spirv_metal::spv::{
     instructions,
 };
 
+mod packed;
+
 const HANDLE: u32 = S::UniformConstant as u32;
 
 #[derive(Default)]
@@ -26,6 +28,8 @@ struct Declarations {
     sampled: BTreeMap<u32, u32>,
     sampler: Option<u32>,
     access: BTreeMap<u32, StorageAccess>,
+    member_count: BTreeMap<u32, usize>,
+    member_limits: BTreeMap<(u32, u32), StorageAccess>,
     variables: Vec<(u32, u32, u32)>,
     non_uniform: Vec<u32>,
     caps: BTreeSet<u32>,
@@ -68,6 +72,19 @@ impl Declarations {
                 },
                 (Some(Op::TypePointer), [_, id, class, base]) => {
                     d.pointers.insert(*id, (*class, *base));
+                }
+                (Some(Op::TypeStruct), [_, id, members @ ..]) => {
+                    d.member_count.insert(*id, members.len());
+                }
+                (Some(Op::MemberDecorate), [_, id, i, dec])
+                    if matches!(D::from_u32(*dec), Some(D::NonReadable | D::NonWritable)) =>
+                {
+                    let denied = if *dec == D::NonReadable as u32 {
+                        StorageAccess::LOAD
+                    } else {
+                        StorageAccess::STORE
+                    };
+                    d.member_limits.entry((*id, *i)).or_default().insert(denied);
                 }
                 (Some(Op::TypeArray), [_, id, base, len]) => {
                     d.arrays.insert(*id, (*base, Some(*len)));
@@ -155,12 +172,25 @@ pub(super) fn lower(words: &mut Vec<u32>) -> Result<Option<Arrays>, Error> {
                 .get(&base)
                 .ok_or_else(|| unsupported("descriptor array must contain interface blocks"))?;
             let kind = if legacy || class == S::StorageBuffer as u32 {
-                Kind::Storage(
-                    d.access
-                        .get(&id)
-                        .copied()
-                        .unwrap_or(StorageAccess::LOAD | StorageAccess::STORE),
-                )
+                let mut access = d
+                    .access
+                    .get(&id)
+                    .copied()
+                    .unwrap_or(StorageAccess::LOAD | StorageAccess::STORE);
+                if let Some(&n) = d.member_count.get(&base) {
+                    // A member-only restriction covers the block if every
+                    // member carries it, as in HLSL StructuredBuffer<T>.
+                    for bit in [StorageAccess::LOAD, StorageAccess::STORE] {
+                        if (0..n as u32).all(|i| {
+                            d.member_limits
+                                .get(&(base, i))
+                                .is_some_and(|m| m.contains(bit))
+                        }) {
+                            access.remove(bit);
+                        }
+                    }
+                }
+                Kind::Storage(access)
             } else {
                 Kind::Uniform
             };
@@ -368,6 +398,7 @@ pub(super) fn lower(words: &mut Vec<u32>) -> Result<Option<Arrays>, Error> {
         }
     }
     *words = out.finish();
+    packed::lower(words, &d, &block_ptrs)?;
     Ok(Some(Arrays {
         source,
         non_uniform: d.non_uniform,

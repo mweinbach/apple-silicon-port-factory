@@ -227,8 +227,10 @@ pub struct PushConstants {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RuntimeArray {
-    /// Write this binding's entire visible byte length as a u32 at this
-    /// word index in the sizes buffer. Supply at least one complete element.
+    /// For an ordinary buffer write its visible byte length as a u32 at
+    /// this word index. For a descriptor array write an aligned 64-bit
+    /// pointer to per-descriptor lengths here (Snapshot::write_sizes).
+    /// Supply at least one complete element in each visible buffer.
     pub size_index: u32,
     pub offset: u32,
     pub stride: u32,
@@ -425,11 +427,6 @@ impl BindingPlan {
             }
             let (element, descriptor_array) = match *inner {
                 TypeInner::BindingArray { base, size } if allow_arrays => {
-                    if inner.needs_host_buffer_byte_size(&module.types) {
-                        return Err(unsupported(
-                            "descriptor array with runtime-sized buffer elements",
-                        ));
-                    }
                     (
                         base,
                         Some(super::extensions::arrays::DescriptorCount::from_ir(size)?),

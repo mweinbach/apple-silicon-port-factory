@@ -14,6 +14,7 @@ use crate::{
 };
 
 mod import;
+mod lengths;
 #[cfg(feature = "metal")]
 pub mod metal;
 mod tables;
@@ -76,6 +77,7 @@ impl Extension for Arrays {
         // Naga's SPIR-V reader recognizes opaque binding arrays but treats
         // arrays of blocks as contiguous data. Reclassify just the descriptor
         // variable. Its struct and all member offsets remain the shader's.
+        let mut tails = BTreeMap::new();
         for (_, var) in module.global_variables.iter_mut() {
             let Some(rb) = var.binding else { continue };
             let Some([(kind @ (Kind::Uniform | Kind::Storage(_)), runtime)]) =
@@ -103,14 +105,15 @@ impl Extension for Arrays {
                 _ => unreachable!(),
             };
             var.space = AddressSpace::Storage { access };
-            // Binding arrays emit a pointer, never an inline array. For an
-            // unsized buffer table the only static limit is Vulkan's u32
-            // descriptorCount domain. Naga would otherwise treat the selector
-            // as an index into a runtime data member and use its byte length.
-            let size = match size {
-                ArraySize::Dynamic => ArraySize::Constant(NonZeroU32::MAX),
-                other => other,
-            };
+            if module.types[base]
+                .inner
+                .needs_host_buffer_byte_size(&module.types)
+            {
+                // Such a type cannot be an ordinary array, even if unused.
+                // Replace in place so pointer types see the corrected base.
+                tails.insert(var.ty, TypeInner::BindingArray { base, size });
+                continue;
+            }
             var.ty = module.types.insert(
                 naga::Type {
                     name: None,
@@ -119,10 +122,29 @@ impl Extension for Arrays {
                 module.types.get_span(var.ty),
             );
         }
-        Ok(())
+        let compact = !tails.is_empty();
+        for (ty, inner) in tails {
+            let new = naga::Type {
+                name: module.types[ty].name.clone(),
+                inner,
+            };
+            if module.types.get(&new).is_some() {
+                return Err(unsupported("duplicate runtime block array type"));
+            }
+            module.types.replace(ty, new);
+        }
+        if compact {
+            // Import leaves anonymous SPIR-V OpTypePointer declarations to
+            // the old arrays. No Naga expression uses pointers to whole
+            // binding arrays. Discard these obsolete types before validation
+            // while retaining every function, global and entry point.
+            naga::compact::compact(module, naga::compact::KeepUnused::Yes);
+        }
+        check_strides(module)
     }
 
     fn emit(&self, out: &mut ExtensionOutput<'_>) -> Result<(), Error> {
+        lengths::lower(out)?;
         let mut tables = Vec::new();
         for r in &mut out.bindings.resources {
             let Some(ir_count) = r.descriptor_array else {
@@ -177,6 +199,81 @@ impl Extension for Arrays {
         );
         Ok(())
     }
+}
+
+// The pinned MSL writer uses native C arrays. A larger SPIR-V ArrayStride
+// cannot be represented just by reporting it to the host.
+fn check_strides(module: &naga::Module) -> Result<(), Error> {
+    let mut layouts = naga::proc::Layouter::default();
+    layouts.update(module.to_ctx()).map_err(invalid)?;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut todo = module
+        .global_variables
+        .iter()
+        .filter_map(|(_, g)| match module.types[g.ty].inner {
+            TypeInner::BindingArray { base, .. } => Some(base),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    while let Some(ty) = todo.pop() {
+        if !seen.insert(ty) {
+            continue;
+        }
+        match &module.types[ty].inner {
+            TypeInner::Array { base, stride, .. } => {
+                if *stride != layouts[*base].to_stride() {
+                    return Err(unsupported("non-native ArrayStride in descriptor block"));
+                }
+                todo.push(*base);
+            }
+            TypeInner::Struct { members, .. } => todo.extend(members.iter().map(|m| m.ty)),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// The MSL writer indexes buffer tables through a pointer. A dynamic outer
+/// length confuses its data bounds checks with descriptor selection. Give
+/// just that pointer the full u32 descriptorCount domain for code generation.
+/// No array of this size is allocated. The inspected IR and reflected count
+/// keep their actual runtime size. Validate the writer's copy independently.
+pub(in crate::spirv_metal) fn writer_module(
+    module: &naga::Module,
+) -> Result<Option<naga::Module>, Error> {
+    let mut copy = None;
+    for (_, var) in module.global_variables.iter() {
+        let TypeInner::BindingArray {
+            base,
+            size: ArraySize::Dynamic,
+        } = module.types[var.ty].inner
+        else {
+            continue;
+        };
+        if !matches!(var.space, AddressSpace::Storage { .. }) {
+            continue;
+        }
+        let m = copy.get_or_insert_with(|| module.clone());
+        if matches!(
+            m.types[var.ty].inner,
+            TypeInner::BindingArray {
+                size: ArraySize::Constant(_),
+                ..
+            }
+        ) {
+            continue;
+        }
+        let mut new = m.types[var.ty].clone();
+        new.inner = TypeInner::BindingArray {
+            base,
+            size: ArraySize::Constant(NonZeroU32::MAX),
+        };
+        if m.types.get(&new).is_some() {
+            return Err(unsupported("ambiguous buffer table type"));
+        }
+        m.types.replace(var.ty, new);
+    }
+    Ok(copy)
 }
 
 #[cfg(test)]

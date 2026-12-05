@@ -686,9 +686,23 @@ impl PreparedShader<'_> {
                 ep.name
             ))
         };
-        let writer_module = depth::writer_view(module)?;
-        let (mut msl_source, names) = msl::write_string(&writer_module, info, &writer, &pipeline)
-            .map_err(|e| fail(e.to_string()))?;
+        let adjusted = if arrays {
+            super::extensions::arrays::writer_module(module)?
+        } else {
+            None
+        };
+        let checked = adjusted
+            .as_ref()
+            .map(|m| source.validate(m, options.effective_capabilities(), true))
+            .transpose()?;
+        let writer_module = depth::writer_view(adjusted.as_ref().unwrap_or(module))?;
+        let (mut msl_source, names) = msl::write_string(
+            &writer_module,
+            checked.as_ref().unwrap_or(info),
+            &writer,
+            &pipeline,
+        )
+        .map_err(|e| fail(e.to_string()))?;
         let metal_function_name = match names.entry_point_names.as_slice() {
             [Ok(name)] if !name.is_empty() => name.clone(),
             [Err(e)] => return Err(fail(e.to_string())),

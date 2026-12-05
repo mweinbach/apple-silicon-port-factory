@@ -38,6 +38,15 @@ usual meaning. The array lowering needs no hidden vertex slots.
   The submitting renderer must establish bounds for GPU-computed selectors.
   There is no shader-side descriptor fault recovery. The selected payload's
   data indices still use the requested compiler bounds policy.
+* For a storage block with a runtime array tail, `lengths` gives the
+  member offset, element stride and aligned word index in the stage size
+  buffer. Allocate `sizes_word_count` words. Ordinary size entries hold a
+  byte count. Each indirect entry occupies **two** words and holds a GPU
+  address of a dense array of u32 byte lengths in descriptor order. Use
+  `Snapshot::write_sizes` for these fields. Supply at least one whole
+  element per descriptor and a range representable in u32. Round trailing
+  partial elements down to the last complete stride. Keep the length
+  arrays resident too. A refresh preserves their recorded addresses.
 * Preserve Vulkan feature, layout, addressing, sampler, synchronization,
   image state and aliasing rules. Respect device limits across all stages
   and live allocations. Review implicit derivatives separately for
@@ -57,6 +66,18 @@ completion. Allocate separate snapshots for overlapping submissions.
 These helpers operate on already resolved Metal resources. They do not
 intercept Vulkan descriptor writes, resolve dynamic offsets, implement
 updates racing execution, or certify compatibility with other requirements.
+
+The compiler retains SPIR-V member offsets. For scalar-layout storage tails
+made of 32-bit scalar and vector fields it can represent packed vectors as
+scalar members and reconstruct direct vector loads at their original use.
+This needs no host repacking. A device using the original SPIR-V still needs
+the source layout feature. Unsupported packed access paths, non-native data
+array strides and unfamiliar Metal writer forms are grounds for declining a
+stage. In particular, Naga 30.0.1's default bound check on a runtime member
+inside a descriptor array uses the member subscript as a descriptor index.
+The lowering checks the generated size layout, selected entry's actual
+buffer slot, pointee, guard and access chain before using the descriptor's
+own byte length for this check. Ordinary buffer bounds policy is unchanged.
 
 ## Specifications
 
@@ -81,7 +102,7 @@ run the authored cases from the repository root.
 ```sh
 CARGO_BUILD_JOBS=2 MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 \
 cargo test --locked -p dxil-metal --lib --target aarch64-apple-darwin -- \
-  extensions::arrays::tests independent_indices_and_cached_tables \
+  extensions::arrays::tests independent_indices_and_cached_tables scalar_records_and_per_descriptor_lengths \
   --include-ignored --nocapture --test-threads=1
 ```
 
@@ -92,3 +113,11 @@ compiles, independent per-lane texture, sampler and uniform-buffer selection,
 a late replacement after dispatch encoding, invalid counts and views, and
 the output guard. It covers both compiler optimization settings. It does
 not certify a signed package or a Vulkan pipeline.
+
+The separate storage test exercises 20-byte scalar-layout records, two
+different lengths, trailing bytes, arrayLength, stores and late range
+updates. Valid data accesses run under all three compiler bounds policies.
+Additional out-of-range **data** probes check the explicit Metal policies
+ReadZeroSkipWrite and Restrict. They establish no Vulkan result for an
+undefined source access. The tests never dispatch an invalid descriptor
+index.

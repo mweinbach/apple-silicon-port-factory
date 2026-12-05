@@ -65,6 +65,7 @@ pub struct Snapshot {
     abi: DescriptorArrays,
     allocated: BTreeMap<(u32, u32), (u32, usize)>,
     tables: BTreeMap<u8, Buffer>,
+    lengths: BTreeMap<u32, Buffer>,
     counts: BTreeMap<(u32, u32), u32>,
     buffers: Vec<Buffer>,
     textures: Vec<Texture>,
@@ -94,8 +95,16 @@ impl Snapshot {
                 "descriptor allocation or device changed after binding",
             ));
         }
-        for (&slot, bound) in &self.tables {
-            let next = &replacement.tables[&slot];
+        let copies = self
+            .tables
+            .iter()
+            .map(|(slot, b)| (b, &replacement.tables[slot]))
+            .chain(
+                self.lengths
+                    .iter()
+                    .map(|(word, b)| (b, &replacement.lengths[word])),
+            );
+        for (bound, next) in copies {
             // Both allocations use the same ABI and element count and the
             // replacement was freshly allocated by snapshot().
             unsafe {
@@ -107,7 +116,27 @@ impl Snapshot {
             }
         }
         std::mem::swap(&mut self.tables, &mut replacement.tables);
+        std::mem::swap(&mut self.lengths, &mut replacement.lengths);
         *self = replacement;
+        Ok(())
+    }
+
+    /// Fill just the indirect fields of the stage's sizes buffer. Allocate
+    /// BindingPlan::sizes_word_count words. Set ordinary byte lengths at
+    /// their own reflected indices. Addresses remain stable across refresh.
+    pub fn write_sizes(&self, words: &mut [u32]) -> Result<(), Error> {
+        if self
+            .lengths
+            .keys()
+            .any(|&i| words.len().saturating_sub(i as usize) < 2)
+        {
+            return Err(invalid("short stage sizes buffer"));
+        }
+        for (&i, buf) in &self.lengths {
+            let addr = buf.gpuAddress();
+            words[i as usize] = addr as u32;
+            words[i as usize + 1] = (addr >> 32) as u32;
+        }
         Ok(())
     }
 
@@ -126,7 +155,12 @@ impl Snapshot {
     /// Include indirect targets as well as the tables. Commit the residency
     /// set and use it on the command buffer before executing the stage.
     pub fn add_residency(&self, set: &Obj<dyn MTLResidencySet>) {
-        for b in self.tables.values().chain(&self.buffers) {
+        for b in self
+            .tables
+            .values()
+            .chain(self.lengths.values())
+            .chain(&self.buffers)
+        {
             set.addAllocation(Obj::from_ref(&**b));
         }
         for t in &self.textures {
@@ -240,6 +274,7 @@ impl DescriptorArrays {
                 .map(|(&key, b)| (key, (b.layout_count, b.elements.len())))
                 .collect(),
             tables: BTreeMap::new(),
+            lengths: BTreeMap::new(),
             counts: BTreeMap::new(),
             buffers: Vec::new(),
             textures: Vec::new(),
@@ -269,6 +304,7 @@ impl DescriptorArrays {
                 return Err(invalid("inconsistent combined descriptor count"));
             }
             let mut words = Vec::with_capacity(visible as usize);
+            let mut sizes = Vec::new();
             for (index, &entry) in b.elements[..visible as usize].iter().enumerate() {
                 let word = result
                     .element(device, t, entry, &mut unique_samplers)
@@ -277,6 +313,25 @@ impl DescriptorArrays {
                     return Err(invalid("null GPU address or resource ID"));
                 }
                 words.push(word);
+                if let Some(a) = t.lengths {
+                    let Descriptor::Buffer { range, .. } = entry else {
+                        return Err(invalid("expected buffer range"));
+                    };
+                    let n = u32::try_from(range)
+                        .map_err(invalid)?
+                        .checked_sub(a.offset)
+                        .ok_or_else(|| invalid("range ends before runtime member"))?
+                        / a.stride;
+                    if n == 0 {
+                        return Err(invalid("at least one complete runtime element is required"));
+                    }
+                    // Vulkan ArrayLength counts whole strides. Ignore trailing
+                    // bytes even when a tightly packed last value would fit.
+                    sizes.push(a.offset + n * a.stride);
+                }
+            }
+            if let Some(a) = t.lengths {
+                result.lengths.insert(a.size_word, shared(device, &sizes)?);
             }
             if result
                 .tables
