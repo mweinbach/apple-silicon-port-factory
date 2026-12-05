@@ -169,8 +169,11 @@ subtracts the header from `codeSize`. Some libraries have an odd byte
 length. The final padding of the aligned Rust backing allocation must
 stay outside that count.
 
-The header carries no workgroup size. The bridge restores all three
-specialized dimensions on each temporary compute module using
+The header carries no workgroup size. MoltenVK
+[defaults each dimension to one](https://github.com/KhronosGroup/MoltenVK/blob/v1.4.0/MoltenVKShaderConverter/MoltenVKShaderConverter/SPIRVToMSLConverter.h#L215-L237)
+and [uses their product in the Metal pipeline descriptor](https://github.com/KhronosGroup/MoltenVK/blob/v1.4.0/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm#L2318-L2329).
+The bridge restores all three specialized dimensions on each temporary
+compute module using
 [`vkSetWorkgroupSizeMVK`](https://github.com/KhronosGroup/MoltenVK/blob/v1.4.0/MoltenVK/MoltenVK/API/mvk_deprecated_api.h#L254-L271).
 Stock 1.4.0 can load a compiled vertex library, but
 [graphics pipeline creation still asks for the original SPIR-V vertex outputs](https://github.com/KhronosGroup/MoltenVK/blob/v1.4.0/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm#L955-L965).
@@ -260,8 +263,11 @@ before ordinary playback.
 ## Measured scope
 
 On an M3 Ultra with macOS and Xcode 27.3, stock 1.4.0 replayed the
-four 4×2×1 compute groups. The libraries were 3,947 bytes each. The
-compiled vertex probe reached pipeline creation and failed to obtain the
+four 4×2×1 compute groups. The libraries were 3,947 bytes each. A control
+omitted the size setter for one of those same libraries. Module creation
+succeeded, then Metal rejected the pipeline because the kernel declared
+eight threads and the driver requested one. The compiled vertex probe
+also reached pipeline creation and failed to obtain the
 vertex outputs. The same compiled fragments rendered both expected frames
 when paired with the original Vulkan vertex stage.
 

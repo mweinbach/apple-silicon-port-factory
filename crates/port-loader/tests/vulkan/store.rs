@@ -324,6 +324,35 @@ fn rejected(log: &str) {
     assert!(!log.contains("PORT_VK_STORE linked inventory="), "{log}");
 }
 
+// The compiled envelope carries no local size. Reuse the exact library
+// that the normal bridge submits with a 4x2x1 size, this time on its own.
+fn workgroup_probe(work: &Work, capture: &Capture, store: &Store) {
+    let mut matching = capture
+        .requests()
+        .iter()
+        .filter(|(_, r)| r.sets[0].len() == 2 && r.stages[0].specialization.is_empty());
+    let (key, _) = matching.next().unwrap();
+    assert!(matching.next().is_none());
+    let stages = store.load(&capture.request(key).unwrap()).unwrap();
+    let mut header = String::from("#define STORE_PROBE_WORKGROUP\n");
+    emit_stage(&mut header, "STORE_RAW", &stages[0]);
+    let exe = work.compute("header-guest", &header);
+    let log = work.run("header", &exe, "off", &work.dir.join("unused"), &[]);
+    assert_compute(&log);
+    assert_eq!(count(&log, LOAD), 1, "{log}");
+    assert!(log.contains("STORE_HEADER_ONLY_REJECTED"), "{log}");
+    assert_eq!(log.matches("[mvk-error]").count(), 1, "{log}");
+    assert!(log.contains("VK_ERROR_INITIALIZATION_FAILED"), "{log}");
+    assert!(
+        log.contains("max total threads per threadgroup (8)"),
+        "{log}"
+    );
+    assert!(
+        log.contains("max total threads per threadgroup (1)"),
+        "{log}"
+    );
+}
+
 // Obtain the genuine source-bearing driver cache from the passthrough
 // control. Import it without a single guest pipeline to establish that this
 // exact input can compile source on stock MoltenVK.
@@ -425,6 +454,7 @@ fn stock_compute() {
         .groups
         .values()
         .all(|g| g.stages[0].info.workgroup == Some([4, 2, 1])));
+    workgroup_probe(&work, &capture, &store);
     let replay = import_probe(&work, &capture, &store);
     let log = work.run("play", &replay, "cache-only", &output, &[]);
     assert_compute(&log);

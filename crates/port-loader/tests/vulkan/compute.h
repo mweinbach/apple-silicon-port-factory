@@ -213,6 +213,22 @@ static void compute_readback(VkInstance instance, VkDevice device, VkQueue queue
             }
             printf("COMPUTE_READBACK layout=%u spec=%u words=192\n", variant, j);
             fflush(stdout);
+#ifdef STORE_PROBE_WORKGROUP
+            if (!variant && !j) {
+                // Stock driver characterization only. Submit the exact library for
+                // this layout and specialization without vkSetWorkgroupSizeMVK.
+                VkShaderModuleCreateInfo raw = {16, NULL, 0, STORE_RAW_BYTES, STORE_RAW_WORDS};
+                ComputeInfo one = ci[0];
+                one.stage.pName = STORE_RAW_ENTRY;
+                CHECK_VK(vkCreateShaderModule(device, &raw, NULL, &one.stage.module));
+                // MoltenVK requests one thread, but this kernel declares eight.
+                VkPipeline direct = ~0ull;
+                VkResult rc = vkCreateComputePipelines(device, 0, 1, &one, NULL, &direct);
+                CHECK_COND(rc == -3 && !direct, "expected workgroup initialization failure");
+                vkDestroyShaderModule(device, one.stage.module, NULL);
+                printf("STORE_HEADER_ONLY_REJECTED\n");
+            }
+#endif
             vkDestroyPipeline(device, pipelines[j], allocator);
         }
         p_vkDestroyDescriptorPool(device, pool, NULL);
