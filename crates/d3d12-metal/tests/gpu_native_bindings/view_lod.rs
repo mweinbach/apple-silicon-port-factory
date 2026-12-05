@@ -315,6 +315,66 @@ fn verify(out: &Resource, expected: [[f32; 4]; 4]) {
     }
 }
 
+pub(super) fn half_floor(q: &Queue) {
+    // The array view starts at mip one. Its absolute floor wins over
+    // MaxLOD before min/mag selection. The shader still sees the original
+    // dimensions. Poison the other layer and both unselected levels.
+    let image = super::packed_filter::upload_bytes(
+        q,
+        dim::TEXTURE2D,
+        [8, 8, 2],
+        4,
+        0,
+        34,
+        |layer, mip, _, _, _| {
+            match (layer, mip) {
+                (1, 1) => 0x3a00_b800u32,
+                (1, 2) => 0x3400_b801,
+                _ => 0x7e00_7e00,
+            }
+            .to_le_bytes()
+        },
+    );
+    let d = Draw::new();
+    let p = pipeline(VS, PS);
+    assert_eq!(p.ps.as_ref().unwrap().producer, ShaderProducer::NativeDxil);
+    let view = |floor: f32| [34, 5, 0x1681, 0, 1, 3, 0, 2, 0, floor.to_bits()];
+    d.sampler(SamplerDesc {
+        filter: 0x10,
+        address: [4; 3],
+        max_lod: 0.,
+        ..state()
+    });
+    d.set(0, &image, &view(0.));
+    d.check(q, &d.record(&p, 0., 1), [0.75, -0.5, 2., 3.]);
+    let late = d.record(&p, 0., 1);
+    d.set(0, &image, &view(2.));
+    d.check(q, &late, [0.0625, -0.50048828125 * 0.25, 2., 3.]);
+    let late = d.record(&p, 0., 1);
+    d.set(0, &image, &view(2.5));
+    d.refuse(q, &late, "ResourceMinLODClamp");
+
+    let biased = pipeline(VS, include_bytes!("../fixtures/packed_filter.bias.dxil"));
+    assert_eq!(
+        biased.ps.as_ref().unwrap().producer,
+        ShaderProducer::NativeDxil
+    );
+    d.sampler(SamplerDesc {
+        filter: 0x15,
+        mip_lod_bias: -0.25,
+        ..state()
+    });
+    d.set(0, &image, &view(0.));
+    d.check(
+        q,
+        &d.record(&biased, 0.25, 0),
+        [0.5, -0.500244140625, 0., 1.],
+    );
+    let late = d.record(&biased, 0.25, 0);
+    d.set(0, &image, &view(2.));
+    d.check(q, &late, [0.25, -0.50048828125, 0., 1.]);
+}
+
 pub(super) fn packed_floor(q: &Queue) {
     let image = super::packed_filter::image(
         q,

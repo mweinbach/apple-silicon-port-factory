@@ -1,10 +1,15 @@
 //! Binary16 samples observed at the output of original, authored DXIL.
 //! Compare raw binary32 words, including the signs of exact zeros.
 use super::*;
+#[path = "half/state.rs"]
+mod cases;
 #[path = "half/oracle.rs"]
 mod oracle;
+#[path = "half/routes.rs"]
+mod routes;
 
 const EDGES: &[u8] = include_bytes!("../../fixtures/packed_filter.edges.dxil");
+const GRAD: &[u8] = include_bytes!("../../fixtures/packed_filter.gradient.dxil");
 
 fn rgba(c: [u16; 4]) -> [u8; 8] {
     std::array::from_fn(|i| c[i / 2].to_le_bytes()[i % 2])
@@ -62,6 +67,8 @@ fn reference() {
 pub(super) fn run(q: &Queue) {
     ramp(q, ShaderProducer::NativeDxil);
     oracle::run(q);
+    cases::run(q);
+    routes::run(q, false);
 }
 
 #[test]
@@ -70,4 +77,21 @@ fn physical() {
     let q = Queue::new(ListType::Direct, "native half samples").unwrap();
     run(&q);
     converters::assert_no_converters();
+}
+
+#[test]
+#[ignore = "fresh prefer-native process with shared physical descriptor heaps"]
+fn shared() {
+    let q = Queue::new(ListType::Direct, "shared half samples").unwrap();
+    routes::run(&q, true);
+    // Each pipeline asserts the actual producer. Mixed discovery also
+    // opens the reference compiler to identify its cache namespace.
+    if std::env::var("PORT_SHADER_BACKEND").as_deref() == Ok("cache-only") {
+        converters::assert_no_converters();
+    } else {
+        assert_eq!(
+            std::env::var("PORT_SHADER_COMPILER").unwrap(),
+            "prefer-native"
+        );
+    }
 }

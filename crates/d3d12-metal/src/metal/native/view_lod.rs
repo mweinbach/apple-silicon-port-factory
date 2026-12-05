@@ -141,7 +141,8 @@ impl SamplePair {
         if selected != index {
             return Err("unexpected sampler selection for ResourceMinLODClamp".into());
         }
-        slot.metadata = checked_limits(c, live, slot, Some(address), minimum)?;
+        let fact = c.sampler_fact(live, slot, Some(address))?;
+        slot.metadata = checked_limits(fact, slot, minimum)?;
         c.access
             .check_descriptor(&slot)
             .map_err(|e| e.to_string())?;
@@ -209,6 +210,7 @@ pub(super) struct Limits(BTreeMap<(u128, ShaderStage, usize), u32>);
 pub(super) fn admit(
     c: &Check,
     slot: Slot,
+    filter_slot: Slot,
     exact: Option<Generation>,
     live: &Registry,
     keep: &mut Pins,
@@ -218,7 +220,7 @@ pub(super) fn admit(
     aliases
         .packed_filter
         .policy(c)?
-        .check(dxgi, slot, view.mips.1)?;
+        .check(dxgi, filter_slot, view.mips.1)?;
     let requested = match c.access.kind {
         Kind::Texture2d { component: 9 } => Texture::Type2D,
         Kind::Texture2dArray { component: 9 } => Texture::Type2DArray,
@@ -278,7 +280,7 @@ pub(super) fn admit(
     // A checked packed pair reads integer mip levels. It can apply the
     // resource floor even above the hardware sampler maximum (§5.8).
     // Keep checking that sampler against every hardware-filtered sibling.
-    if slot.metadata >> 32 == 0 || (dxgi != 26 && !c.access.float16_filter) {
+    if filter_slot.metadata >> 32 == 0 || (dxgi != 26 && !c.access.float16_filter) {
         for &row in &c.access.heap_lod_samplers {
             let floor = aliases
                 .view_lod
@@ -300,6 +302,7 @@ impl Limits {
     pub(super) fn check(
         &self,
         checks: &[Check],
+        tables: Option<&super::tables::Selection>,
         live: &Registry,
         keep: &mut Pins,
     ) -> Result<(), String> {
@@ -316,16 +319,28 @@ impl Limits {
             }
             // Check reach without changing the sampler. Another image,
             // cube or stage can use it with completely different limits.
+            let check = |binding, slot, address| -> Result<(), String> {
+                let fact = c.sampler_fact(live, slot, address)?;
+                let selected = match tables {
+                    Some(t) => t.filter_slot(binding, slot)?,
+                    None => slot,
+                };
+                checked_limits(fact, selected, minimum).map(|_| ())
+            };
             match c.source {
                 Source::Static(ref saved) => {
-                    checked_limits(c, live, saved.entry, None, minimum)
+                    check(c.access.binding, saved.entry, None)
                         .map_err(|e| c.diagnostic(e))?;
                 }
                 Source::Table { heap, table } => {
                     for (index, address, slot) in
                         live.slots(heap, table, &c.access, c.required_slots, keep)?
                     {
-                        checked_limits(c, live, slot, Some(address), minimum)
+                        let binding = match c.access.binding {
+                            Binding::Table { offset, .. } => Binding::Table { offset, index },
+                            b => b,
+                        };
+                        check(binding, slot, Some(address))
                             .map_err(|e| c.diagnostic(format!("sampler slot {index}: {e}")))?;
                     }
                 }
@@ -337,13 +352,10 @@ impl Limits {
 }
 
 fn checked_limits(
-    check: &Check,
-    live: &Registry,
+    fact: super::views::SamplerFact,
     slot: Slot,
-    address: Option<usize>,
     minimum: u32,
 ) -> Result<u64, String> {
-    let fact = check.sampler_fact(live, slot, address)?;
     if fact.border
         || slot.metadata >> 32 == 0
         || dxil_metal::native_dxil::sampler::exact((slot.metadata >> 32) as u32)
