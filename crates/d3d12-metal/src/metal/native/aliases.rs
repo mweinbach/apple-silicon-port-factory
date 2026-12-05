@@ -241,12 +241,9 @@ impl Aliases {
         // argument must still be disjoint. Keep the longest remaining span
         // for load-only UAVs separately. All other simultaneously live
         // spans must have the same mode, so one more span suffices.
-        self.spans.sort_unstable_by_key(|(region, _)| {
-            let (space, start, _) = region.bounds();
-            (space, start)
-        });
+        self.spans.sort_unstable_by(|(a, _), (b, _)| a.compare_start(b));
         let mut previous = Space::Buffer;
-        let mut active: [Option<(&Region, Mode)>; 2] = [None; 2];
+        let mut active: [Option<(u64, Mode, &Region)>; 2] = [None; 2];
         for &(ref region, next) in &self.spans {
             let (space, lo, hi) = region.bounds();
             let next = self.shared_arrays.as_ref().map_or(next, |a| a.mode(next));
@@ -254,8 +251,7 @@ impl Aliases {
                 previous = space;
                 active = [None; 2];
             }
-            for &(prior, mode) in active.iter().flatten() {
-                let (_, start, end) = prior.bounds();
+            for &(end, mode, prior) in active.iter().flatten() {
                 if lo >= end || mode.compatible(next) {
                     continue;
                 }
@@ -270,6 +266,7 @@ impl Aliases {
                     }
                     _ => {}
                 }
+                let (_, start, _) = prior.bounds();
                 let location = match space {
                     Space::Buffer => format!("buffer at {lo:#x}"),
                     Space::Texture(_, mip) => format!("texture mip {mip} slice {lo}"),
@@ -280,8 +277,8 @@ impl Aliases {
                 ));
             }
             let span = &mut active[usize::from(next == Mode::ReadUav)];
-            if span.is_none_or(|(prior, _)| prior.bounds().2 < hi) {
-                *span = Some((region, next));
+            if span.is_none_or(|(end, _, _)| end < hi) {
+                *span = Some((hi, next, region));
             }
         }
         if let Some((key, register, space)) = self.raw_vertex {

@@ -5,6 +5,7 @@
 use super::{Check, Mode, Space};
 use crate::metal::native::registry::Pins;
 use dxil_metal::native_dxil::Binding;
+use std::cmp::Ordering;
 
 #[derive(Clone, Copy)]
 pub(in crate::metal::native) enum Origin {
@@ -92,6 +93,31 @@ pub(super) enum Region {
 const _: () = assert!(size_of::<(Region, Mode)>() <= size_of::<(Space, u64, u64, Mode)>());
 
 impl Region {
+    // Compare the original keys directly. Expanding both compact slice
+    // intervals to 64-bit buffer bounds at every comparison is expensive
+    // for large descriptor ranges. Origins never break ties.
+    pub(super) fn compare_start(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (Self::Buffer(a, _), Self::Buffer(b, _)) => a.cmp(b),
+            (Self::Buffer(..), _) => Ordering::Less,
+            (_, Self::Buffer(..)) => Ordering::Greater,
+            (
+                Self::Texture {
+                    owner: a,
+                    mip: am,
+                    first: af,
+                    ..
+                },
+                Self::Texture {
+                    owner: b,
+                    mip: bm,
+                    first: bf,
+                    ..
+                },
+            ) => (a, am, af).cmp(&(b, bm, bf)),
+        }
+    }
+
     pub(super) fn bounds(self) -> (Space, u64, u64) {
         match self {
             Self::Buffer(lo, hi) => (Space::Buffer, lo, hi),
