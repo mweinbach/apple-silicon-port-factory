@@ -901,6 +901,7 @@ mod tests {
         for (at, value) in [
             (0, DXIL_V8),
             (0, DXIL_INDEXED_RAW),
+            (0, DXIL_INDEXED_TEXTURE),
             (f, 4),
             (f + 1, 1),
             (i + 1, 0),
@@ -918,6 +919,10 @@ mod tests {
         duplicate.copy_within(f..i, i);
         duplicate[i + 1] = 1;
         assert!(decode(&duplicate).is_err());
+        let mut indexed = rows.clone();
+        indexed[0].guarded_texture = true;
+        assert!(il::inactive::contract(&indexed).is_err());
+        assert!(decode(&encode(indexed)).is_err());
         let mut mixed = rows.clone();
         mixed[1].mip_guard = Some(mip::Guard {
             sampler: B::Table {
