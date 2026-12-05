@@ -85,7 +85,8 @@ impl Case {
         paint.uav(2, &peer);
         let mut init = begin(&a);
         // Both incoming allocations have a prior definition. The peer
-        // stays defined. Only a later actual clear of old can invalidate new.
+        // stays defined. The positive case uses a later real clear of old
+        // as evidence that new was invalidated.
         let _prior = Transfer::upload(&mut init, &new, &[0x35; 8].repeat(count(NEW)));
         let _peer = Transfer::upload(&mut init, &peer, &peer_bytes());
         init.barrier_list(&[transition(&new, 0x400, 8), transition(&peer, 0x400, 8)]);
@@ -233,6 +234,19 @@ fn late(q: &Queue, grid: [u32; 3], words: &[u32], failure: Option<u32>, callback
     let wait = Fence::new(0).unwrap();
     let done = Arc::new(Fence::new(0).unwrap());
     let (tx, rx) = mpsc::channel();
+    // One denial checks that neither generation can be admitted on a
+    // different queue until diagnosis, even though neither grid will open.
+    let foreign = callback.then(|| {
+        let other = Queue::new(ListType::Direct, "unordered tile user").unwrap();
+        let a = CommandAllocator::new(ListType::Direct).unwrap();
+        let lists = [&f.old, &f.new].map(|r| {
+            let mut l = begin(&a);
+            let value = Transfer::download(&mut l, r);
+            l.close().unwrap();
+            (l, value)
+        });
+        (other, a, lists)
+    });
     q.wait(&wait, 1);
     let accepted = after_feedback(|| {
         if callback {
@@ -249,11 +263,22 @@ fn late(q: &Queue, grid: [u32; 3], words: &[u32], failure: Option<u32>, callback
         }
     });
     drop(l);
+    let blocked = foreign.as_ref().map(|(other, _, lists)| {
+        lists
+            .each_ref()
+            .map(|(l, _)| other.try_submit(&[&l.cb]).map(|_| ()))
+    });
     q.signal(&done, 1);
     f.set(grid, words);
     let pending = warnings();
     wait.signal_cpu(1);
     accepted.unwrap();
+    if let Some(results) = blocked {
+        for r in results {
+            let e = r.unwrap_err();
+            assert!(e.contains("reserved by an unordered submission"), "{e}");
+        }
+    }
     assert_eq!(pending, before);
     assert!(done.wait_cpu(1, 10_000));
     let error = if callback {
@@ -291,6 +316,9 @@ fn late(q: &Queue, grid: [u32; 3], words: &[u32], failure: Option<u32>, callback
         }
     }
     f.check(q, &f.new, 0, words, failure.is_some());
+    // Both accepted transfers and suppressed attempts are contacts.
+    // The same earlier invalidating clear must never authorize a retry.
+    reject(q, f.pair(), "no confirmed ordered invalidation");
 }
 
 // Commit feedback and the queue timeline may arrive in either order.
@@ -374,6 +402,92 @@ fn reject(q: &Queue, mut l: CommandList, reason: &str) {
     decline(q, &l, reason);
 }
 
+// Transfer the *second* output instead, with a much larger old range.
+// Its single in-bounds pixel lies outside the first image. All bytes of
+// the already defined first image must survive. Also drop the recorded
+// list and retire its list SRV while the accepted work waits on the GPU.
+fn second_output(q: &Queue) {
+    let f = Case::new(q, PAINT, true);
+    let size = [513, 257, 1];
+    let old = placed(image(61, size, RT | UAV), None);
+    let next = placed(image(61, PEER, RT | UAV), Some(&old));
+    let color = placed(f.new.desc, None);
+    let mirror = placed(image(10, size, RT | UAV), None);
+    let mut l = begin(&f.a);
+    let _prior = Transfer::upload(&mut l, &next, &peer_bytes());
+    let sentinel = [0x38; 8].repeat(count(NEW));
+    let _defined = Transfer::upload(&mut l, &color, &sentinel);
+    l.barrier_list(&[transition(&next, 0x400, 8), transition(&color, 0x400, 8)]);
+    execute(q, l);
+    let mut l = begin(&f.a);
+    l.aliasing_barrier(None, Some(&old));
+    l.clear_uav(&old, Some(&desc(&[61, 4])), ClearValue::Float([1.; 4]), &[])
+        .unwrap();
+    l.barrier_list(&[transition(&old, 8, 0x40)]);
+    execute(q, l);
+
+    // Two earlier readers and two conflicting writes still must fail.
+    let mut both = begin(&f.a);
+    f.reader(&mut both);
+    let other = Dispatch {
+        p: f.read.p.clone(),
+        h: heap::new(2, true, "second reader").unwrap(),
+    };
+    other.srv(0, &old);
+    other.uav(1, &mirror);
+    other.bind(&mut both);
+    let grid = buffer(&size);
+    both.execute_indirect_buffers(
+        &plain(),
+        1,
+        IndirectBuffer::new(&grid, 0).unwrap(),
+        None,
+        None,
+    )
+    .unwrap();
+    f.paint.uav(2, &next);
+    f.writer(&mut both);
+    reject(q, both, "exactly one conflicting allocation");
+
+    write(&f.prior, &size);
+    f.read.srv(0, &old);
+    f.read.uav(1, &mirror);
+    f.paint.uav(1, &color);
+    f.set([1; 3], &[PEER_ONLY]);
+    let mut l = f.pair();
+    let result = [&mirror, &color, &next].map(|r| Transfer::download(&mut l, r));
+    l.close().unwrap();
+    let mut later = f.pair();
+    later.close().unwrap();
+    let before = warnings();
+    let gate = Fence::new(0).unwrap();
+    q.wait(&gate, 1);
+    let accepted = after_feedback(|| q.try_submit(&[&l.cb]).map(|_| ()));
+    f.list.retire_native_access();
+    let refused = q.try_submit(&[&later.cb]);
+    drop((l, later, f, other, grid, old, next, color, mirror));
+    gate.signal_cpu(1);
+    accepted.unwrap();
+    let e = refused.unwrap_err();
+    assert!(e.contains("released"), "{e}");
+    q.wait_idle();
+    assert_eq!(q.take_submission_error(), None);
+    assert_eq!(warnings(), before + 1);
+    assert!(WARNINGS
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .contains("u7 space 0"));
+    let [read, kept, target] = result.map(|t| t.read());
+    let pixel = encode_element(10, ClearValue::Float([1., 0., 0., 1.])).unwrap();
+    assert!(read == pixel.repeat(count(size)), "earlier whole R8 reader");
+    assert_eq!(kept, sentinel);
+    let mut expected = vec![0; count(PEER)];
+    *expected.last_mut().unwrap() = 255;
+    assert_eq!(target, expected);
+}
+
 fn refusals(q: &Queue) {
     let unproven = Case::new(q, PAINT, false);
     reject(q, unproven.pair(), "no confirmed ordered invalidation");
@@ -453,6 +567,11 @@ fn refusals(q: &Queue) {
     l.close().unwrap();
     f.set_list(&f.list, 8);
     decline(q, &l, "stride");
+    unsafe {
+        let null = desc(&[0, 1, 5768, 0, 0, 0, CAP as u32, 4, 0]);
+        heap::write_srv(f.paint.addr(0), None, Some(&null)).unwrap();
+    }
+    decline(q, &l, "missing tracked tile list");
     f.set_list(&f.list, 4);
     // Even a later *possible* contact ends the old invalidation proof.
     let mut touch = begin(&f.a);
@@ -473,6 +592,7 @@ fn tiled_image_submission() {
     explicit(&q);
     refusals(&q);
     retry(&q);
+    second_output(&q);
     let mut words = [u32::MAX; CAP];
     words[0] = PEER_ONLY;
     words[CAP - 1] = EDGE;
