@@ -138,8 +138,8 @@ mod tests {
         let slot = Slot::sampler(7, 0.0);
         let bytes = slot.to_bytes();
         live.samplers.insert(slot, Err("ambiguous"));
-        let ordinary = Ok(SamplerFact { comparison: false, projectable: 3 });
-        let compare = Ok(SamplerFact { comparison: true, projectable: 0 });
+        let ordinary = Ok(SamplerFact { comparison: false, anisotropic: false, projectable: 3 });
+        let compare = Ok(SamplerFact { comparison: true, anisotropic: false, projectable: 0 });
         let s = STRIDE;
         live.sampler_heaps.ends.insert(s, 5 * s);
         live.sampler_heaps.put(s, Some((bytes, ordinary)));

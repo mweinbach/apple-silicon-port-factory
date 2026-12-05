@@ -28,6 +28,7 @@ pub(in crate::metal) struct Check {
     pub(super) access: ResourceAccess,
     pub(super) required_slots: u32,
     pub(super) needs_read_write: bool,
+    pub(super) requires_isotropic: bool,
     // Stages with interlocked or coherent word operations need the complete list
     // to identify the emitted access path for each final buffer view.
     pub(super) atomic_stage: Option<Arc<[ResourceAccess]>>,
@@ -417,6 +418,13 @@ pub(in crate::metal) fn record<'a>(
         return Err("native indirect patches require the pipeline root signature".into());
     }
     for shader in shaders {
+        // D3D11.3 §7.18.11 requires isotropic LOD for lines and volumes.
+        // A logical line is a Metal 2D texture here. The persisted contract
+        // does not pair individual samplers with textures, so check the
+        // whole stage. Native DXBC only samples 2D, arrays and cubes.
+        let requires_isotropic = matches!(&shader.native_bindings, Some(NativeBindings::Dxil(rows))
+            if rows.iter().any(|a| a.sampled && matches!(a.kind,
+                Kind::Texture1d { .. } | Kind::Texture1dArray { .. } | Kind::Texture3d { .. })));
         let mut limits = matches!(&shader.native_bindings, Some(NativeBindings::Dxil(rows))
             if shader.stage == ShaderStage::Fragment && rows.iter().any(|a| a.raster_ordered))
         .then(super::ordered::Limits::default);
@@ -456,6 +464,7 @@ pub(in crate::metal) fn record<'a>(
                     access,
                     required_slots,
                     needs_read_write,
+                    requires_isotropic,
                     atomic_stage,
                     source,
                 });
