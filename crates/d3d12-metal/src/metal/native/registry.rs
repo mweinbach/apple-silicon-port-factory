@@ -27,7 +27,7 @@ pub(in crate::metal) use depth_reuse::DepthHandoff;
 pub(super) use depth_reuse::DepthOrder;
 pub(super) use depth_history::DepthPlan;
 pub(super) use placement::{IndexedBlock, IndexedPlacements};
-pub(in crate::metal) use color::ColorClear;
+pub(in crate::metal) use color::{ColorClear, FragmentPipeline};
 pub(super) use handoff::Image;
 pub(in crate::metal) use invalidation::{ClearWrite, ConfirmedWrites};
 pub(in crate::metal) use publications::Generation;

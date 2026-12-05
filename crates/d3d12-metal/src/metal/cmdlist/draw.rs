@@ -2105,7 +2105,7 @@ impl CommandList {
             self.note_pipeline_stats_draw(vertices, instances);
             return Ok(());
         }
-        let (heap, attachments) = self.record_native_direct(false)?;
+        let (heap, attachments, reader) = self.record_native_direct(false)?;
         if !self.icb.icb_segs.is_empty()
             && self.batch_targets_compatible()
             && !self.check_batched_draw_uav_hazard(false)
@@ -2158,6 +2158,9 @@ impl CommandList {
         })?;
         if let Some(slot) = slot {
             self.native_checks.as_mut().unwrap().issued_render_draw(slot);
+        }
+        if let Some(step) = reader {
+            self.native_checks.as_mut().unwrap().issued_fragment_draw(step);
         }
         self.rp_sync.native_attachments = attachments;
         self.note_pipeline_stats_draw(vertices, instances);
@@ -2251,7 +2254,7 @@ impl CommandList {
             self.note_pipeline_stats_draw(indices, instances);
             return Ok(());
         }
-        let (heap, attachments) = self.record_native_direct(true)?;
+        let (heap, attachments, reader) = self.record_native_direct(true)?;
         if !self.icb.icb_segs.is_empty()
             && self.batch_targets_compatible()
             && !self.check_batched_draw_uav_hazard(true)
@@ -2316,6 +2319,9 @@ impl CommandList {
                 first_instance as usize,
             )
         })?;
+        if let Some(step) = reader {
+            self.native_checks.as_mut().unwrap().issued_fragment_draw(step);
+        }
         self.rp_sync.native_attachments = attachments;
         self.note_pipeline_stats_draw(indices, instances);
         Ok(())

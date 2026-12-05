@@ -39,6 +39,11 @@ pub(in crate::metal) struct ClearWrite {
 }
 
 impl ClearWrite {
+    // Called only on the fresh result of whole_rtv_clear.
+    pub(super) fn rtv_for(&self, target: &RecordedResource) -> bool {
+        self.handles.is_none() && self.owner.same_registration(target)
+    }
+
     pub(super) fn uav_for(&self, target: &RecordedResource) -> Option<(ResolvedClear, BoundHeap)> {
         self.handles
             .filter(|(h, _)| h.paired() && self.owner.same_registration(target))

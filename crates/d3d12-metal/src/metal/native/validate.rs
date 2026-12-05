@@ -39,7 +39,8 @@ impl Plan {
         keep.begin_depth_list(self);
         let point = self.render_load_point(cb);
         let mut cut = None;
-        let trace_colors = self.steps.iter().any(|s| matches!(s, Step::ColorClear(_)));
+        let trace_colors = self.steps.iter().any(|s| matches!(s, Step::ColorClear(c) if c.traces_compute()));
+        let trace_fragments = self.steps.iter().any(|s| matches!(s, Step::ColorClear(c) if c.traces_fragment()));
         let trace_images = trace_colors
             || self.steps.iter().any(|s| matches!(s, Step::Group(g) if g.handoff.is_some()));
         let trace_samples = self.steps.iter().any(|s| matches!(s, Step::Group(g)
@@ -51,6 +52,7 @@ impl Plan {
             }
             let recorded @ &Group {
                 direct,
+                fragment_reader,
                 ref handoff,
                 plain_indirect,
                 ref tiles,
@@ -138,6 +140,10 @@ impl Plan {
                 if trace_color_reader {
                     keep.begin_color_reads(ordinal, group, true, before_load_cut);
                 }
+                let trace_fragment = trace_fragments && fragment_reader;
+                if trace_fragment {
+                    keep.begin_fragment_reads(ordinal);
+                }
                 let mut aliases = Aliases::for_group(group);
                 // Both dispatch paths record the final tables. The indirect
                 // path also contributes the argument and count buffer spans.
@@ -212,6 +218,9 @@ impl Plan {
                     if let Some(copy) = &args.copy {
                         copy.select(&mut selected, &mut aliases, group, keep)?;
                     }
+                    if trace_fragment {
+                        keep.check_fragment_tables(&selected);
+                    }
                     if (trace_color_reader || (trace_indirect && plain_indirect) || sampled)
                         && group.iter().any(|c| selected.projects(c.access.binding))
                     {
@@ -249,7 +258,7 @@ impl Plan {
                     None => format!("native descriptor admission: {e}"),
                 })?;
                 keep.finish_images(ordinal, handoff.as_ref(), tiles.as_ref(), group, original_sample)?;
-                if trace_colors || trace_color_reader {
+                if trace_colors || trace_color_reader || trace_fragment {
                     keep.finish_color_reads();
                 }
                 Ok(())

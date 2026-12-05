@@ -11,7 +11,7 @@ use super::CommandList;
 use crate::metal::clear::{self, Class, ClearValue, FillParams, RectClearParams, TexParams};
 use crate::metal::descriptor::resource_heap::ResolvedClear;
 use crate::metal::encstats as stats;
-use crate::metal::native::{ClearWrite, ColorClear, Step};
+use crate::metal::native::{ClearWrite, ColorClear};
 use crate::metal::passtiming as pt;
 use crate::metal::pipeline::READS_TEX;
 use crate::metal::resource::{MtlTexture, Resource};
@@ -1412,7 +1412,7 @@ impl CommandList {
             let clear = self
                 .native_checks
                 .as_ref()
-                .filter(|p| p.has_direct || p.has_plain_indirect)
+                .filter(|p| p.has_direct || p.has_plain_indirect || p.fragment_clear_start.is_some())
                 .and_then(|p| ColorClear::capture(p, r, &tex, 26));
             if let Some(clear) = clear {
                 // Volatile descriptors are resolved at Execute. Make the
@@ -1430,8 +1430,9 @@ impl CommandList {
                 let plan = self.native_checks.as_mut().unwrap();
                 match &result {
                     Ok(()) => {
-                        plan.steps.push(Step::ColorClear(clear));
+                        let first = plan.encoded_clears.len();
                         plan.encoded_clears.extend(Self::whole_rtv_clear(r, v, &tex, color));
+                        clear.record_rtv(plan, first);
                     }
                     Err(e) => plan.error = Some(e.clone()),
                 }
