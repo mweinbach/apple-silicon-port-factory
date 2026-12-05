@@ -1,6 +1,6 @@
 //! Only a complete, tracked indirect operation can supply the last possible
-//! reader. A transfer also needs a tiled proof for the specific destination.
-use super::{Check, Class, Earlier, Kind, Operation, Pins, TileArguments};
+//! reader. A possible output may link it to a later full direct store.
+use super::{Check, Class, Earlier, Kind, Operand, Operation, Pins, Scope, TileArguments};
 use std::sync::Arc;
 
 impl Check {
@@ -31,16 +31,27 @@ impl Pins {
         Ok(())
     }
 
-    pub(super) fn remember_tile_reads(&mut self, step: usize, group: &[Check], op: &Operation) {
+    pub(super) fn remember_indirect(
+        &mut self,
+        step: usize,
+        group: &[Check],
+        op: &Operation,
+        trace_samples: bool,
+    ) {
         let Some(spans) = &self.dispatch else { return };
+        // Only original, ordinary work can supply a possible output. A
+        // suppressed, guarded or projected group cannot create this link.
+        let outputs = trace_samples
+            && op.pending.is_empty()
+            && crate::metal::native::empty::ordinary_image_bindings(group);
         for b in &op.images {
-            if b.write || !spans.sole_operand(b.range) {
+            if (b.write && !outputs) || !spans.sole_operand(b.range) {
                 continue;
             }
             let Some(c) = group.iter().find(|c| c.row == b.row) else {
                 continue;
             };
-            if !c.possible_indirect_reader() {
+            if !b.write && !c.possible_indirect_reader() {
                 continue;
             }
             let a = &c.access;
@@ -49,8 +60,11 @@ impl Pins {
                 Earlier {
                     step,
                     image: b.image,
-                    write: false,
-                    indirect_read: Some((a.register, a.space)),
+                    operand: if b.write {
+                        Operand::IndirectWrite(a.register, a.space)
+                    } else {
+                        Operand::IndirectRead(a.register, a.space)
+                    },
                 },
             );
         }
@@ -66,10 +80,9 @@ impl Operation {
         let [c] = self.pending.as_slice() else {
             return Err("tiled transfer requires exactly one conflicting allocation".into());
         };
-        let (read, space) = c
-            .earlier
-            .indirect_read
-            .ok_or("missing possible indirect reader")?;
+        let Operand::IndirectRead(read, space) = c.earlier.operand else {
+            return Err("missing possible indirect reader".into());
+        };
         let rows = args.proof.bindings();
         self.distinct_images(rows)?;
         if self.cbvs.len() != rows.iter().filter(|a| a.class == Class::Cbv).count() {
@@ -101,7 +114,7 @@ impl Operation {
         // Recheck the intact interval after *all* simultaneous operands,
         // including any other output and the indirect argument. Do not
         // create a D3D grant, initialize a peer, or use direct freshness.
-        keep.require_invalidated_image(c.old, c.earlier.image, c.next, b.image)?;
+        keep.require_invalidated_image(c.old, c.earlier.image, c.next, b.image, Scope::Ordinary)?;
         keep.activity.initialize_image(c.old, c.next, c.earlier)?;
         let r = &rows[b.row];
         let warning = format!(

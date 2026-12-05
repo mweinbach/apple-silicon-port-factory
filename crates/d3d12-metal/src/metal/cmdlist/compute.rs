@@ -116,9 +116,7 @@ impl CommandList {
         if pso.linear_trial().is_some() {
             return Ok(None);
         }
-        // The first direct dispatch cannot consume an earlier handoff in
-        // this list, but its actual writes may matter to a later Execute.
-        let prior = self.native_checks.as_ref().is_some_and(|p| p.has_direct);
+        let plan = self.native_checks.as_ref().ok_or("missing native image recording")?;
         let checker = if proof.witness().is_empty() {
             None
         } else {
@@ -128,10 +126,11 @@ impl CommandList {
             })
         };
         let Some(args) = crate::metal::native::handoff::Arguments::new(
-            proof, pso.threadgroup, groups, prior, checker.is_some(),
+            proof, pso.threadgroup, groups, plan, checker.is_some(),
         )? else {
             return Ok(None);
         };
+        let prior = args.orders_placements();
         let kernels = if prior {
             let Some(pair) = crate::metal::clear::handoff_kernels()? else {
                 return Ok(None);

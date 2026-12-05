@@ -1,7 +1,7 @@
 //! The placement walk always consumes the actual argument read first.
 //! Defer only shader effects. Simultaneous spans, live descriptor checks,
 //! pins and conservative lifetime contacts remain in force on both paths.
-use super::{Activity, Check, Class, Kind, Operation, Pins, Range};
+use super::{Activity, Check, Class, Kind, Operand, Operation, Pins, Range};
 use crate::metal::native::empty::Arguments;
 use std::sync::Arc;
 
@@ -44,7 +44,9 @@ impl Operation {
             return Err("empty dispatch requires one conflicting image".into());
         };
         let args = &self.staged.as_ref().ok_or("missing private grid")?.args;
-        let (reg, space) = c.earlier.indirect_read.ok_or("missing indirect reader")?;
+        let Operand::IndirectRead(reg, space) = c.earlier.operand else {
+            return Err("missing indirect reader".into());
+        };
         let mut textures = 0;
         for check in group {
             match check.access.kind {

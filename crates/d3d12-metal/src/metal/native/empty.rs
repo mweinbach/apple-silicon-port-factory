@@ -112,7 +112,7 @@ impl Report for Empty {
 // Only prepare a copy for ordinary, directly identified table images. The
 // later placement walk still checks every original operand and exact view.
 // No shader instruction, payload, grid shape or register predicts emptiness.
-fn candidate(group: &[Check]) -> bool {
+pub(super) fn ordinary_image_bindings(group: &[Check]) -> bool {
     if !Pins::tracks_images(group, true, true) {
         return false;
     }
@@ -147,7 +147,7 @@ impl Plan {
         if g.kind != GroupKind::IndirectCompute
             || g.tiles.is_some()
             || g.empty.is_some()
-            || !candidate(checks)
+            || !ordinary_image_bindings(checks)
         {
             return Ok(None);
         }

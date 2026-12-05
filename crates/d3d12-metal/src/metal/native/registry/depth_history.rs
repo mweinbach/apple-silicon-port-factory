@@ -166,7 +166,8 @@ pub(super) struct Contacts {
     passes: HashMap<usize, Pass>,
     tracking: bool,
     direct: bool,
-    opaque: bool,
+    // Also excludes fixed-level image observations and transfers in this batch.
+    pub(super) opaque: bool,
     boundary: Option<super::depth_order::Boundary>,
     pub(super) lease: Option<Arc<Lease>>,
     pub(super) envelope: Option<Envelope>,

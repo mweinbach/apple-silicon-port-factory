@@ -8,13 +8,36 @@ use super::{
 };
 use dxil_metal::{
     native::NativeBindings,
-    native_dxil::{Binding, ImageStores, ResourceKind as Kind},
+    native_dxil::{mip::Level, Binding, ImageStores, ResourceKind as Kind},
     CompiledShader, DescriptorRangeType as Class, RootSignature, ShaderProducer, ShaderStage,
 };
 use objc2_metal::MTLBuffer;
 use std::sync::Arc;
 
 mod witness;
+
+// Keep the optional mip contract separate from the existing direct pairs.
+// Only a single fixed-level reader and a single definite 2D output can
+// use it. Admission must still establish that the original, whole view
+// survived all the normal table, projection and simultaneous checks.
+fn fixed_sample(proof: &ImageStores) -> bool {
+    proof.bindings().iter().any(|a| a.mip_guard.is_some())
+}
+
+fn full_sample_store(proof: &ImageStores) -> bool {
+    let [store] = proof.stores() else {
+        return false;
+    };
+    let mut inputs = proof.bindings().iter().filter(|a| a.class == Class::Srv);
+    store.unconditional
+        && store.volume_source.is_none()
+        && proof.offsets() == [None; 3]
+        && proof.bindings().iter().all(|a| a.inactive.is_none())
+        && inputs
+            .next()
+            .is_some_and(|a| a.sampled && a.mip_guard.is_some_and(|g| g.level == Level::Fixed(0)))
+        && inputs.next().is_none()
+}
 
 pub(super) fn checked(
     dxil: &[u8],
@@ -45,7 +68,8 @@ pub(super) fn checked(
                 || a.root_index.is_some()
                 || a.nonuniform
                 || a.guarded_index()
-                || a.mip_guard.is_some()
+                || a.mip_guard
+                    .is_some_and(|g| a.class != Class::Srv || g.level != Level::Fixed(0))
                 || a.atomic
                 || a.counter
         })
@@ -58,6 +82,9 @@ pub(super) fn checked(
     let proof = proof.for_library(rows).ok_or_else(|| {
         "image store proof disagrees with the complete native binding plan".to_owned()
     })?;
+    if fixed_sample(&proof) && (!super::registry::strict_native() || !full_sample_store(&proof)) {
+        return Ok(None);
+    }
     Ok(Some(Arc::new(proof)))
 }
 
@@ -103,8 +130,7 @@ const _: () = assert!(
 );
 
 enum Work {
-    // First direct in a list. There is no earlier direct to transfer
-    // from. Record writes without an indirect guest dispatch or discard.
+    // No eligible predecessor in this list. Observe writes without a discard.
     Observe,
     Volume(Option<Shared>),
     Color(Shared),
@@ -112,6 +138,9 @@ enum Work {
 pub(in crate::metal) struct Arguments {
     pub(super) proof: Arc<ImageStores>,
     pub(super) extent: [u32; 3],
+    // Only the fixed-level proof can follow a possible indirect reader.
+    // Never carry that link across an opaque scaler, including a split.
+    pub(super) sample_start: Option<usize>,
     groups: [u32; 3],
     work: Work,
     witness: Option<witness::Witness>,
@@ -122,11 +151,17 @@ impl Arguments {
         proof: &Arc<ImageStores>,
         threads: [u32; 3],
         groups: [u32; 3],
-        prior: bool,
+        plan: &Plan,
         observe: bool,
     ) -> Result<Option<Arc<Self>>, String> {
         let Some(extent) = proof.extent(threads, groups) else {
             return Ok(None);
+        };
+        let sample_start = fixed_sample(proof).then_some(plan.color_start);
+        let prior = if sample_start.is_some() {
+            plan.has_indirect_image_reader
+        } else {
+            plan.has_direct
         };
         let volume = proof.stores()[0].volume_source.is_some();
         let work = if !prior {
@@ -144,7 +179,7 @@ impl Arguments {
         } else {
             Work::Color(Shared::new(size_of::<Discard>() * proof.stores().len())?)
         };
-        let witness = if observe && !proof.witness().is_empty() {
+        let witness = if sample_start.is_none() && observe && !proof.witness().is_empty() {
             witness::Witness::new(proof.witness())
                 .map_err(|e| {
                     log::warn!(target: "d3d", "conditional image evidence unavailable: {e}");
@@ -156,10 +191,14 @@ impl Arguments {
         Ok(Some(Arc::new(Self {
             proof: proof.clone(),
             extent,
+            sample_start,
             groups,
             work,
             witness,
         })))
+    }
+    pub(in crate::metal) fn orders_placements(&self) -> bool {
+        !matches!(self.work, Work::Observe)
     }
     pub(in crate::metal) fn origin(&self) -> Option<u64> {
         match &self.work {

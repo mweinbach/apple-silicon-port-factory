@@ -4,7 +4,7 @@
 //! ordered checks still run. No state transition creates an alias grant.
 use super::super::tiles::Arguments as TileArguments;
 use super::super::{handoff::Arguments, record::Check};
-use super::{Activity, Pins, Range, Resident, View};
+use super::{invalidation::Scope, Activity, Pins, Range, Resident, View};
 use crate::types::{dim, heap_type, resource_flags as flags, ResourceDesc};
 use dxil_metal::{
     native_dxil::{Binding, ResourceKind as Kind},
@@ -20,6 +20,7 @@ use std::{
 };
 
 mod empty;
+mod sample;
 mod tiles;
 mod witness;
 
@@ -68,10 +69,17 @@ impl Image {
 pub(super) struct Earlier {
     step: usize,
     image: Image,
-    write: bool,
-    // A possible indirect read may only feed independently guarded indirect
-    // checks. It never establishes a direct handoff or an input writer.
-    indirect_read: Option<(u32, u32)>,
+    operand: Operand,
+}
+
+// These are possible uses of intact allocations. Neither an indirect
+// operand nor this short-lived link is evidence of a completed write.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Operand {
+    Read,
+    Write,
+    IndirectRead(u32, u32),
+    IndirectWrite(u32, u32),
 }
 
 #[derive(Clone, Copy)]
@@ -94,6 +102,7 @@ struct Conflict {
 pub(super) struct Operation {
     candidate: bool,
     indirect: bool,
+    sampled: bool,
     list: Option<(usize, Slot)>,
     pub(super) first: HashMap<usize, bool>,
     images: Vec<Bound>,
@@ -111,7 +120,11 @@ impl Operation {
             .candidate
             .then(|| activity.covering_image(r))
             .flatten()
-            .filter(|(_, e)| e.indirect_read.is_some() == self.indirect);
+            .filter(|(_, e)| match e.operand {
+                Operand::Read | Operand::Write => !self.indirect && !self.sampled,
+                Operand::IndirectRead(..) => self.indirect || self.sampled,
+                Operand::IndirectWrite(..) => self.sampled,
+            });
         let result = match &mut self.staged {
             Some(s) => {
                 s.ranges.push(r);
@@ -120,11 +133,16 @@ impl Operation {
             None => activity.access(r),
         };
         match (result, prior) {
-            (Ok(()), Some((old, e))) if old == r && e.write => {
+            (Ok(()), Some((old, e)))
+                if old == r && matches!(e.operand, Operand::Write | Operand::IndirectWrite(..)) =>
+            {
                 self.writers.insert(old.owner, e);
                 Ok(())
             }
-            (Err(error), Some((old, earlier))) if old.owner != r.owner && !earlier.write => {
+            (Err(error), Some((old, earlier)))
+                if old.owner != r.owner
+                    && matches!(earlier.operand, Operand::Read | Operand::IndirectRead(..)) =>
+            {
                 self.pending.push(Conflict {
                     next: r,
                     old,
@@ -134,6 +152,22 @@ impl Operation {
                 Ok(())
             }
             (result, _) => result,
+        }
+    }
+
+    fn declined(&self, group: &[Check], why: String) -> String {
+        let Some(first) = self.pending.first() else {
+            return why;
+        };
+        let reason = format!("{} (image handoff declined: {why})", first.error);
+        match self
+            .images
+            .iter()
+            .find(|b| b.range == first.next)
+            .and_then(|b| group.iter().find(|c| c.row == b.row))
+        {
+            Some(check) => check.diagnostic(reason),
+            None => format!("native descriptor admission: {reason}"),
         }
     }
 
@@ -266,7 +300,13 @@ impl Operation {
             };
             keep.activity.initialize_image(c.old, c.next, c.earlier)?;
             if renewal {
-                keep.require_invalidated_image(c.old, c.earlier.image, c.next, b.image)?;
+                keep.require_invalidated_image(
+                    c.old,
+                    c.earlier.image,
+                    c.next,
+                    b.image,
+                    Scope::Ordinary,
+                )?;
             } else {
                 keep.handoffs.required.push(c.next.owner);
             }
@@ -290,7 +330,7 @@ impl Pins {
 
     pub(in crate::metal::native) fn tracks_images(
         group: &[Check],
-        candidate: bool,
+        exclude_mip: bool,
         indirect: bool,
     ) -> bool {
         group.iter().all(|c| {
@@ -307,10 +347,9 @@ impl Pins {
                 && !a.counter
                 && !a.globally_coherent
                 && !a.guarded_index()
-                // An unrelated SRV in the earlier dispatch can have
-                // its own mip proof. Its normal validation and failure
-                // reporting still run. It cannot supply either endpoint.
-                && (a.mip_guard.is_none() || (!candidate && a.class == Class::Srv))
+                // Except for the separate full-store proof, an unrelated
+                // mip row can never supply either endpoint.
+                && (a.mip_guard.is_none() || (!exclude_mip && a.class == Class::Srv))
                 && c.axis == super::super::axis::Use::Ordinary
                 && (matches!(
                     a.kind,
@@ -334,14 +373,16 @@ impl Pins {
         group: &[Check],
         candidate: bool,
         indirect: bool,
+        sampled: bool,
     ) {
         let Some(spans) = &mut self.dispatch else {
             return;
         };
-        if Self::tracks_images(group, candidate, indirect) {
+        if Self::tracks_images(group, candidate && !sampled, indirect) {
             spans.images = Some(Box::new(Operation {
                 candidate,
                 indirect,
+                sampled,
                 ..Default::default()
             }));
         }
@@ -370,7 +411,7 @@ impl Pins {
         let Some(op) = self.dispatch.as_mut().and_then(|s| s.images.as_mut()) else {
             return;
         };
-        if c.access.mip_guard.is_some() {
+        if c.access.mip_guard.is_some() && !op.sampled {
             return;
         }
         if op.indirect && op.candidate && matches!(view, View::Structured(4)) {
@@ -417,6 +458,7 @@ impl Pins {
         args: Option<&Arc<Arguments>>,
         tiles: Option<&Arc<TileArguments>>,
         group: &[Check],
+        original_sample: bool,
     ) -> Result<(), String> {
         let Some(op) = self.dispatch.as_mut().and_then(|s| s.images.take()) else {
             return Ok(());
@@ -424,25 +466,18 @@ impl Pins {
         if let Some(args) = args {
             op.prepare_witness(args, self);
         }
-        if let Some(first) = op.pending.first() {
+        if op.sampled {
+            let args = args.ok_or("missing fixed-level store proof")?;
+            op.finish_sample(args, original_sample, self)
+                .map_err(|why| op.declined(group, why))?;
+        } else if !op.pending.is_empty() {
             let result = match (op.indirect, args, tiles) {
                 (false, Some(args), None) => op.qualify(args, self),
                 (true, None, Some(tiles)) => op.qualify_tiles(tiles, self),
                 (true, None, None) if op.staged.is_some() => op.require_empty(step, group, self),
                 _ => Err("missing ordered image arguments".into()),
             };
-            result.map_err(|why| {
-                let reason = format!("{} (image handoff declined: {why})", first.error);
-                match op
-                    .images
-                    .iter()
-                    .find(|b| b.range == first.next)
-                    .and_then(|b| group.iter().find(|c| c.row == b.row))
-                {
-                    Some(check) => check.diagnostic(reason),
-                    None => format!("native descriptor admission: {reason}"),
-                }
-            })?;
+            result.map_err(|why| op.declined(group, why))?;
             if op.staged.is_some() {
                 // The argument read is already recorded. No shader operand
                 // may change ownership, spend a grant or become evidence.
@@ -451,13 +486,13 @@ impl Pins {
         }
         if op.indirect {
             op.commit_staged(&mut self.activity)?;
-            self.remember_tile_reads(step, group, &op);
+            self.remember_indirect(step, group, &op, original_sample);
             return Ok(());
         }
         // Only actual, nonempty direct dispatches can get here with a
         // checked store plan. Record even an ordinary non-conflicting
         // write. Successful Metal completion must still confirm it.
-        if let Some(args) = args {
+        if let Some(args) = args.filter(|_| !op.sampled) {
             for (n, store) in args.proof.stores().iter().enumerate() {
                 let Some(b) = op
                     .images
@@ -477,13 +512,20 @@ impl Pins {
             }
         }
         for b in &op.images {
+            // Keep mip-guarded inputs out of all direct-to-direct proofs.
+            if op.sampled && !b.write {
+                continue;
+            }
             self.activity.remember(
                 b.range,
                 Earlier {
                     step,
                     image: b.image,
-                    write: b.write,
-                    indirect_read: None,
+                    operand: if b.write {
+                        Operand::Write
+                    } else {
+                        Operand::Read
+                    },
                 },
             );
         }
@@ -521,6 +563,7 @@ impl Pins {
         let mut active = RESERVED.lock().unwrap();
         // Resolve ordered depth contacts and pin any additional parents
         // before checking every reservation. Publish only after all checks.
+        self.invalidations.incomplete = !complete || self.depth.opaque;
         let depth = self.prepare_depth(queue)?;
         if self.depth_watched() {
             if !complete {
@@ -644,8 +687,7 @@ mod tests {
                 flags: 5,
                 volume: false,
             },
-            write: false,
-            indirect_read: None,
+            operand: Operand::Read,
         };
         let start = || {
             let mut a = Activity::default();

@@ -81,6 +81,15 @@ struct Write {
     owner: Weak<Resident>,
     kind: &'static str,
     witness: Option<Witness>,
+    scope: Scope,
+}
+
+// Keep the additional feedback local to full overwrites. In particular
+// a successful sampled store must never enable a partial or tiled handoff.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Scope {
+    Ordinary,
+    FullSample,
 }
 
 impl Batch {
@@ -118,7 +127,7 @@ impl Batch {
             }
             if let Some(owner) = w.owner.upgrade() {
                 if let Some(h) = &owner.history {
-                    h.state.lock().unwrap().confirm(self, w.kind);
+                    h.state.lock().unwrap().confirm(self, w.kind, w.scope);
                 }
             }
         }
@@ -153,6 +162,7 @@ struct State {
     last: Option<Arc<Batch>>,
     unordered: bool,
     confirmed: Option<Confirmed>,
+    sampled: Option<Confirmed>,
 }
 impl State {
     fn contact(&mut self, batch: &Arc<Batch>) {
@@ -166,14 +176,13 @@ impl State {
         self.last = Some(batch.clone());
     }
 
-    fn confirm(&mut self, batch: &Batch, kind: &'static str) {
-        if batch.begin != 0
-            && self
-                .confirmed
-                .as_ref()
-                .is_none_or(|old| old.begin < batch.begin)
-        {
-            self.confirmed = Some(Confirmed {
+    fn confirm(&mut self, batch: &Batch, kind: &'static str, scope: Scope) {
+        let last = match scope {
+            Scope::Ordinary => &mut self.confirmed,
+            Scope::FullSample => &mut self.sampled,
+        };
+        if batch.begin != 0 && last.as_ref().is_none_or(|old| old.begin < batch.begin) {
+            *last = Some(Confirmed {
                 queue: batch.queue.clone(),
                 begin: batch.begin,
                 kind,
@@ -187,18 +196,24 @@ impl State {
         (!self.unordered && last.queue.ptr_eq(q) && end != 0).then_some(end)
     }
 
-    fn invalidates(&self, incoming: &Self, queue: &QueueId) -> Option<&Confirmed> {
+    fn latest(&self, scope: Scope) -> Option<&Confirmed> {
+        self.confirmed
+            .iter()
+            .chain(self.sampled.iter().filter(|_| scope == Scope::FullSample))
+            .max_by_key(|w| w.begin)
+    }
+
+    fn invalidates(&self, incoming: &Self, queue: &QueueId, scope: Scope) -> Option<&Confirmed> {
         let q = Arc::downgrade(queue);
-        let write = self.confirmed.as_ref()?;
+        let write = self.latest(scope)?;
         self.ordered_end(&q)?;
         (write.queue.ptr_eq(&q) && incoming.ordered_end(&q)? < write.begin).then_some(write)
     }
 
-    fn diagnostic(&self, q: &Queue) -> String {
+    fn diagnostic(&self, q: &Queue, scope: Scope) -> String {
         let end = self.ordered_end(q);
         let confirmed = self
-            .confirmed
-            .as_ref()
+            .latest(scope)
             .map(|w| (w.kind, w.begin, w.queue.ptr_eq(q)));
         format!("ordered enqueue {end:?}, mixed or unordered {}, confirmed (operation, admission, same queue) {confirmed:?}", self.unordered)
     }
@@ -255,10 +270,12 @@ impl History {
 struct Demand {
     before: Arc<Resident>,
     after: Arc<Resident>,
+    scope: Scope,
 }
 
 #[derive(Default)]
 pub(super) struct Pending {
+    pub(super) incomplete: bool,
     demands: BTreeMap<usize, Demand>,
     batch: Option<Arc<Batch>>,
     writes: Vec<Write>,
@@ -284,6 +301,7 @@ impl Pins {
         old: Image,
         after: Range,
         new: Image,
+        scope: Scope,
     ) -> Result<(), String> {
         if before.owner == after.owner
             || before.heap != after.heap
@@ -297,6 +315,7 @@ impl Pins {
             );
         }
         let demand = Demand {
+            scope,
             before: self
                 .retained_image(before, old)
                 .ok_or("invalidating image lacks retained placement")?
@@ -322,12 +341,24 @@ impl Pins {
         if let Some(owner) = self.retained_image(r, image) {
             self.invalidations.writes.push(Write {
                 owner: Arc::downgrade(owner),
+                scope: Scope::Ordinary,
                 kind: if witness.is_some() {
                     "witnessed direct store"
                 } else {
                     "unconditional direct store"
                 },
                 witness,
+            });
+        }
+    }
+
+    pub(super) fn record_sample_store(&mut self, r: Range, image: Image) {
+        if let Some(owner) = self.retained_image(r, image) {
+            self.invalidations.writes.push(Write {
+                owner: Arc::downgrade(owner),
+                scope: Scope::FullSample,
+                kind: "unconditional direct store with a whole fixed-level input",
+                witness: None,
             });
         }
     }
@@ -346,6 +377,7 @@ impl Pins {
             }
             writes.push(Write {
                 owner: c.owner.0.clone(),
+                scope: Scope::Ordinary,
                 kind: c.kind,
                 witness: None,
             });
@@ -355,8 +387,11 @@ impl Pins {
 
     pub(in crate::metal::native) fn commit_writes(
         &self,
-        writes: Writes,
+        mut writes: Writes,
     ) -> Option<Arc<ConfirmedWrites>> {
+        if self.invalidations.incomplete {
+            writes.0.retain(|w| w.scope == Scope::Ordinary);
+        }
         if writes.0.is_empty() {
             return None;
         }
@@ -393,17 +428,23 @@ impl Pending {
             format!("overlapping placed allocations without a matching aliasing barrier in this submission (destination {id:#x} requires proof after any prior accepted use, no confirmed ordered invalidation)")
         };
         let d = demand.ok_or_else(reject)?;
+        if d.scope == Scope::FullSample && self.incomplete {
+            return Err(format!(
+                "{}. Fixed-level reuse requires a fully tracked native submission",
+                reject()
+            ));
+        }
         let old = d.before.history.as_ref().unwrap().state.lock().unwrap();
         let new = d.after.history.as_ref().unwrap().state.lock().unwrap();
         let queue = queue.ok_or_else(reject)?;
-        let w = old.invalidates(&new, queue).ok_or_else(|| {
+        let w = old.invalidates(&new, queue, d.scope).ok_or_else(|| {
             let q = Arc::downgrade(queue);
             format!(
                 "{}. Old owner {:#x} ({}), incoming ({})",
                 reject(),
                 Arc::as_ptr(&d.before) as usize,
-                old.diagnostic(&q),
-                new.diagnostic(&q)
+                old.diagnostic(&q, d.scope),
+                new.diagnostic(&q, d.scope)
             )
         })?;
         Ok(Some(format!(
@@ -460,21 +501,54 @@ mod tests {
         let mut old = State::default();
         let mut incoming = State::default();
         let early = enqueue(&mut old, &q);
-        old.confirm(&early, "early");
+        old.confirm(&early, "early", Scope::Ordinary);
         enqueue(&mut incoming, &q);
         let write = enqueue(&mut old, &q);
-        assert!(old.invalidates(&incoming, &q).is_none());
-        old.confirm(&write, "later");
-        old.confirm(&early, "delayed");
-        assert_eq!(old.invalidates(&incoming, &q).unwrap().kind, "later");
-        assert!(old.invalidates(&incoming, &other).is_none());
+        assert!(old.invalidates(&incoming, &q, Scope::Ordinary).is_none());
+        old.confirm(&write, "later", Scope::Ordinary);
+        old.confirm(&early, "delayed", Scope::Ordinary);
+        assert_eq!(
+            old.invalidates(&incoming, &q, Scope::Ordinary)
+                .unwrap()
+                .kind,
+            "later"
+        );
+        assert!(old
+            .invalidates(&incoming, &other, Scope::Ordinary)
+            .is_none());
         enqueue(&mut incoming, &q);
-        assert!(old.invalidates(&incoming, &q).is_none());
+        assert!(old.invalidates(&incoming, &q, Scope::Ordinary).is_none());
         enqueue(&mut incoming, &other);
         enqueue(&mut incoming, &q);
         let mixed = enqueue(&mut old, &q);
-        old.confirm(&mixed, "still mixed");
-        assert!(old.invalidates(&incoming, &q).is_none());
+        old.confirm(&mixed, "still mixed", Scope::Ordinary);
+        assert!(old.invalidates(&incoming, &q, Scope::Ordinary).is_none());
+    }
+
+    #[test]
+    fn a_sampled_store_only_supports_a_later_full_overwrite() {
+        let q = Arc::new(Mutex::new(None));
+        let mut old = State::default();
+        let mut incoming = State::default();
+        let early = enqueue(&mut old, &q);
+        enqueue(&mut incoming, &q);
+        let write = enqueue(&mut old, &q);
+        old.confirm(&write, "full", Scope::FullSample);
+        old.confirm(&early, "early", Scope::Ordinary);
+        assert!(old.invalidates(&incoming, &q, Scope::Ordinary).is_none());
+        assert_eq!(
+            old.invalidates(&incoming, &q, Scope::FullSample)
+                .unwrap()
+                .kind,
+            "full"
+        );
+        enqueue(&mut incoming, &q);
+        assert!(old.invalidates(&incoming, &q, Scope::FullSample).is_none());
+        let later = enqueue(&mut old, &q);
+        old.confirm(&later, "clear", Scope::Ordinary);
+        for scope in [Scope::Ordinary, Scope::FullSample] {
+            assert_eq!(old.invalidates(&incoming, &q, scope).unwrap().kind, "clear");
+        }
     }
 
     #[test]
@@ -485,18 +559,18 @@ mod tests {
         let delayed = Arc::new(Batch::new(Some(&q), false));
         incoming.contact(&delayed);
         let write = enqueue(&mut old, &q);
-        old.confirm(&write, "overlapped enqueue");
-        assert!(old.invalidates(&incoming, &q).is_none());
+        old.confirm(&write, "overlapped enqueue", Scope::Ordinary);
+        assert!(old.invalidates(&incoming, &q, Scope::Ordinary).is_none());
         delayed.enqueued.store(stamp(), Ordering::Release);
-        assert!(old.invalidates(&incoming, &q).is_none());
+        assert!(old.invalidates(&incoming, &q, Scope::Ordinary).is_none());
         let next = enqueue(&mut old, &q);
-        old.confirm(&next, "ordered");
-        assert!(old.invalidates(&incoming, &q).is_some());
+        old.confirm(&next, "ordered", Scope::Ordinary);
+        assert!(old.invalidates(&incoming, &q, Scope::Ordinary).is_some());
         incoming.contact(&Arc::new(Batch::new(Some(&q), false)));
         enqueue(&mut incoming, &q);
         let next = enqueue(&mut old, &q);
-        old.confirm(&next, "ambiguous contact");
-        assert!(old.invalidates(&incoming, &q).is_none());
+        old.confirm(&next, "ambiguous contact", Scope::Ordinary);
+        assert!(old.invalidates(&incoming, &q, Scope::Ordinary).is_none());
     }
 
     #[test]
@@ -510,6 +584,7 @@ mod tests {
                     batch: batch.clone(),
                     writes: Mutex::new(vec![Write {
                         owner: Weak::new(),
+                        scope: Scope::Ordinary,
                         kind: "conditional",
                         witness: Some(Arc::new(move || {
                             seen.fetch_add(1, Ordering::Relaxed);
