@@ -599,6 +599,10 @@ pub struct ResolvedClear {
 }
 
 impl ResolvedClear {
+    pub(in crate::metal) fn paired(&self) -> bool {
+        self.source.is_some()
+    }
+
     pub fn capture(cpu: usize, gpu: u64, r: &Resource, what: &str) -> Option<Self> {
         if let Some(live) = LIVE.get() {
             let live = live.read().unwrap();

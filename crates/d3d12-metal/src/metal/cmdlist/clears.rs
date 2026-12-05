@@ -1412,8 +1412,8 @@ impl CommandList {
             let clear = self
                 .native_checks
                 .as_ref()
-                .filter(|p| p.has_direct)
-                .and_then(|p| ColorClear::capture(p, r, &tex));
+                .filter(|p| p.has_direct || p.has_plain_indirect)
+                .and_then(|p| ColorClear::capture(p, r, &tex, None));
             if let Some(clear) = clear {
                 // Volatile descriptors are resolved at Execute. Make the
                 // requested initialization unconditional on real backing
@@ -1776,7 +1776,54 @@ impl CommandList {
         tight_stages: bool, handles: Option<ResolvedClear>,
     ) -> Result<(), String> {
         self.flush_icb_prepass_if_pending();
+        // A tracked staging UAV was consumed by the caller. Its visible
+        // partner is volatile until Execute. Bracket the actual dispatch
+        // now, even when the final bindings turn out to be disjoint.
+        let ordered = handles.filter(|h| {
+            h.paired() && self.kind == super::ListType::Direct
+                && self.predication.is_none() && rects.is_empty()
+                // RGBA16_FLOAT Uint uses each low half word verbatim. The
+                // float kernel round-trips normal halves and positive zero.
+                && matches!(v, ClearValue::Uint(words) if words.iter().all(|&w| {
+                    let bits = w as u16;
+                    bits == 0 || (1..31).contains(&((bits >> 10) & 31))
+                }))
+        }).and_then(|h| {
+            let plan = self.native_checks.as_deref()?;
+            ColorClear::capture(plan, r, r.texture()?, Some((h, self.native_heaps.0[0])))
+        });
+        if let Some(clear) = ordered {
+            let result = (|| {
+                self.flush_clears(&stats::c::cf_barrier_res, |_| true)?;
+                self.order_placements();
+                self.end_encoder();
+                let before = self.native_checks.as_ref().unwrap().encoded_clears.len();
+                self.encode_uav_body(r, desc, v, rects, tight_stages, handles)?;
+                self.order_placements();
+                self.end_encoder();
+                let plan = self.native_checks.as_mut().unwrap();
+                // Only the exact full dispatch on the original texture
+                // records a write below. Missing evidence poisons the list.
+                if plan.encoded_clears.len() != before + 1 {
+                    return Err(String::from("ordered UAV clear lost its whole dispatch"));
+                }
+                plan.steps.push(Step::ColorClear(clear));
+                Ok(())
+            })();
+            if let Err(e) = &result {
+                self.native_checks.as_mut().unwrap().error = Some(e.clone());
+            }
+            return result;
+        }
         self.placed_access(r);
+        self.encode_uav_body(r, desc, v, rects, tight_stages, handles)
+    }
+
+    fn encode_uav_body(
+        &mut self, r: &Resource, desc: Option<&[u8; 40]>, v: ClearValue, rects: &[Rect],
+        tight_stages: bool,
+        handles: Option<ResolvedClear>,
+    ) -> Result<(), String> {
         r.register_ptr();
         r.mark_gpu_used();
         self.disc_unmark(r as *const Resource as usize);

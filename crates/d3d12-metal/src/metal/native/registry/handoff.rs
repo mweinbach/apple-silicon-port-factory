@@ -41,9 +41,10 @@ impl Image {
         }
     }
 
-    pub(super) fn packed_color_size(self) -> Option<[u32; 2]> {
+    pub(super) fn clear_size(self, format: u32) -> Option<[u32; 2]> {
         (!self.volume
-            && self.format == 26
+            && self.format == format
+            && matches!(format, 10 | 26)
             && self.size[2] == 1
             && self.flags == (flags::ALLOW_RENDER_TARGET | flags::ALLOW_UNORDERED_ACCESS))
             .then_some([self.size[0], self.size[1]])
@@ -500,6 +501,11 @@ impl Pins {
             op.finish_sample(args, original_sample, self)
                 .map_err(|why| op.declined(group, why))?;
         } else if !op.pending.is_empty() {
+            // A guarded tile or suppressed grid is not an ordinary reader
+            // for a subsequent clear, even if its other bindings are exact.
+            if op.indirect {
+                self.exclude_indirect_color();
+            }
             let result = match (op.indirect, args, tiles) {
                 (false, Some(args), None) => op.qualify(args, self),
                 (true, None, Some(tiles)) => op.qualify_tiles(tiles, self),
