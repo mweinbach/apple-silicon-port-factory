@@ -279,6 +279,10 @@ pub struct MetalBinding {
     /// An indirect table occupies a buffer slot. Type, access, alignment and
     /// minimum byte size then describe each element. See descriptor_arrays.v1.
     pub descriptor_array: Option<super::extensions::arrays::DescriptorCount>,
+    /// The source leaves the storage view format to descriptor binding.
+    /// In that case `ty` carries only the scalar class and access. Its
+    /// internal Naga format is not a required pixel format.
+    pub formatless: bool,
     pub slot: MetalSlot,
     pub ty: MetalBindingType,
     /// Conservative transitive access. For buffers ATOMIC indicates a used
@@ -496,6 +500,7 @@ impl BindingPlan {
             plan.resources.push(MetalBinding {
                 combined: false,
                 descriptor_array,
+                formatless: false,
                 source: ResourceLocation {
                     resource_type: class,
                     space: rb.group,

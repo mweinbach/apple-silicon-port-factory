@@ -5,8 +5,10 @@
 pub(super) mod arithmetic;
 pub(super) mod barycentric;
 pub(super) mod combined;
+mod derivatives;
 pub(super) mod edit;
 mod features;
+mod formatless;
 mod interface;
 mod interface_blocks;
 pub(super) mod logical;
@@ -289,7 +291,7 @@ fn parse(bytes: &[u8], options: &ShaderOptions, strict: bool) -> Result<Imported
             _ => None,
         })
         .collect();
-    let extensions = if strict {
+    let mut extensions = if strict {
         extensions::lower(&mut words, values, &options.input_attachments)?
     } else {
         Vec::new()
@@ -297,6 +299,10 @@ fn parse(bytes: &[u8], options: &ShaderOptions, strict: bool) -> Result<Imported
     check_framing(&words)?;
     let mut notes = Vec::new();
     let frozen = specialize::freeze(&mut words, values)?;
+    if strict {
+        derivatives::lower(&mut words, &mut extensions)?;
+        formatless::lower(&mut words, &mut extensions)?;
+    }
     push::lower(&mut words, &mut notes)?;
     notes.extend(features::lower(&mut words)?);
     logical::lower(&mut words)?;
