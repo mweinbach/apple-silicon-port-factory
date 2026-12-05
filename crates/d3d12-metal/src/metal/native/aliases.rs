@@ -18,7 +18,7 @@ pub(super) enum Mode {
     // repeated accesses through the very same argument may overlap.
     Ordered(Binding),
     // The additional compute formats are qualified for a single writable
-    // argument per subresource. Two different slots can hold the same ID.
+    // argument per subresource or byte range. Two slots can hold the same ID.
     ReadWriteTexture(Binding),
     // Every use of this final ID must pass the shared table check first.
     ArrayReadWrite(u64),
@@ -53,7 +53,7 @@ enum Space {
 
 #[derive(Default)]
 pub(super) struct Aliases {
-    pub(super) direct_compute: bool,
+    pub(super) compute_dispatch: bool,
     buffers: bool,
     textures: bool,
     unorm_store: bool,

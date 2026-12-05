@@ -62,7 +62,9 @@ impl Plan {
                 && group.iter().all(|c| c.access.kind != Kind::AccelerationStructure);
             keep.with_placements(complete, |keep| {
                 let mut aliases = Aliases::for_group(group);
-                aliases.direct_compute = kind == GroupKind::Compute;
+                // Both dispatch paths record the final tables. The indirect
+                // path also contributes the argument and count buffer spans.
+                aliases.compute_dispatch = matches!(kind, GroupKind::Compute | GroupKind::IndirectCompute);
                 aliases.tables = tables.as_ref().map(|_| super::tables::Selection::new(kind));
                 if kind == GroupKind::Compute && tables.is_some()
                     && group.iter().any(|c| c.access.globally_coherent && super::array_uav::eligible(c))
@@ -449,7 +451,7 @@ impl Check {
                 }
                 let rw = self.needs_read_write && slot.texture_view_id != 0 && !words;
                 qualified_buffer = rw
-                    && aliases.direct_compute
+                    && aliases.compute_dispatch
                     && exact.is_some()
                     && *read_write_source == Some(source.texture_view_id)
                     && super::typed_buffer::fixed(a);
@@ -703,7 +705,10 @@ fn check_support(
         let tier = read_write::tier();
         if a.raster_ordered {
             can_load |= super::ordered::admit(check, dxgi, qualified_view, tier)?;
-        } else if matches!(a.kind, Kind::TypedBuffer { component: 5 }) && dxgi == 17 && qualified_view {
+        } else if matches!(a.kind, Kind::TypedBuffer { component: 5 }) && dxgi == 17 {
+            if !qualified_view {
+                return Err("RG32Uint read_write buffer requires one tracked, exact, fixed read/write UAV in a compute dispatch".into());
+            }
             read_write::require_device(check, info.name, tier)?;
             can_load = true;
         } else if matches!(a.kind, Kind::Texture2d { .. } | Kind::Texture2dArray { .. } | Kind::Texture3d { .. }) {
