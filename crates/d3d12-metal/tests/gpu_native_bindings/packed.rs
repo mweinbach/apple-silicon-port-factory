@@ -51,10 +51,12 @@ fn native() {
 }
 
 pub(super) fn run(q: &Queue, native: bool) {
-    for edges in [false, true] {
-        exercise(q, native, 26, edges);
+    for mip in [0, 1] {
+        for edges in [false, true] {
+            exercise(q, native, 26, mip, edges);
+        }
+        exercise(q, native, 16, mip, false);
     }
-    exercise(q, native, 16, false);
     for format in [26, 16] {
         split::run(q, native, format, false);
         split::run(q, native, format, true);
@@ -70,7 +72,65 @@ fn verified() -> bool {
         && d.dev.readWriteTextureSupport() == Tier::Tier2
 }
 
-fn exercise(q: &Queue, native: bool, format: u32, edges: bool) {
+fn chain(format: u32) -> Resource {
+    Resource::new_committed_default(
+        &ResourceDesc {
+            Dimension: dim::TEXTURE2D,
+            Width: 8,
+            Height: 4,
+            DepthOrArraySize: 1,
+            MipLevels: 3,
+            SampleCount: 1,
+            Format: format,
+            Flags: resource_flags::ALLOW_UNORDERED_ACCESS | resource_flags::ALLOW_RENDER_TARGET,
+            ..Default::default()
+        },
+        &HeapProperties {
+            Type: heap_type::DEFAULT,
+            ..Default::default()
+        },
+        "three distinct levels",
+    )
+    .unwrap()
+}
+
+// Different mip numbers prove separation only for views of one allocation.
+// Two distinct D3D resources placed at the same heap offset must still fail.
+fn placed_overlap(q: &Queue, list: &CommandList, d: ResourceDesc, dst: usize, src: usize) {
+    use d3d12_metal::{
+        metal::{heap::Heap, resource::allocation_info},
+        types::HeapDesc,
+    };
+    use descriptor::resource_heap as tracked;
+    let heap = Arc::new(
+        Heap::new(
+            &HeapDesc {
+                SizeInBytes: allocation_info(&d).unwrap().0,
+                Properties: HeapProperties {
+                    Type: heap_type::DEFAULT,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            "overlapping float UAVs",
+        )
+        .unwrap(),
+    );
+    let a = Resource::new_placed_default(&heap, 0, &d, "first owner").unwrap();
+    let b = Resource::new_placed_default(&heap, 0, &d, "second owner").unwrap();
+    let mip = match d.Dimension {
+        dim::TEXTURE2D => desc(&[d.Format, 4, 1, 0]),
+        dim::TEXTURE3D => desc(&[d.Format, 8, 1, 0, u32::MAX]),
+        _ => unreachable!(),
+    };
+    unsafe {
+        tracked::write_uav(dst, Some(&a), None, Some(&mip)).unwrap();
+        tracked::write_uav(src, Some(&b), None, None).unwrap();
+    }
+    rejected(q, list, "overlapping placed allocations");
+}
+
+fn exercise(q: &Queue, native: bool, format: u32, mip: u32, edges: bool) {
     let name = d3d12_metal::format::info(format).name;
     let d = d3d12_metal::metal::device().unwrap();
     let identity = dxil_metal::pso_cache::device_identity(&d.dev);
@@ -99,8 +159,12 @@ fn exercise(q: &Queue, native: bool, format: u32, edges: bool) {
     let heap = DescriptorHeap::new(heap_kind::CBV_SRV_UAV, 1, true, "packed table").unwrap();
     let alloc = CommandAllocator::new(ListType::Direct).unwrap();
     let mut list = CommandList::new(ListType::Direct).unwrap();
-    let tex = texture(format, 1, 1, resource_flags::ALLOW_UNORDERED_ACCESS);
-    let good = views::uav_entry(Some(&tex), Some(&desc(&[format, 4, 0, 0]))).unwrap();
+    let tex = if mip == 0 {
+        texture(format, 1, 1, resource_flags::ALLOW_UNORDERED_ACCESS)
+    } else {
+        chain(format)
+    };
+    let good = views::uav_entry(Some(&tex), Some(&desc(&[format, 4, mip, 0]))).unwrap();
     put(&heap, 0, good);
 
     // Two pitched rows, with untouched pixels on both sides.
@@ -136,7 +200,7 @@ fn exercise(q: &Queue, native: bool, format: u32, edges: bool) {
     };
     list.begin(&alloc).unwrap();
     list.copy_texture_region(
-        CopyLoc::Subresource(&tex, 0),
+        CopyLoc::Subresource(&tex, mip),
         [0; 3],
         CopyLoc::Footprint(&upload, fp),
         None,
@@ -153,7 +217,7 @@ fn exercise(q: &Queue, native: bool, format: u32, edges: bool) {
     list.copy_texture_region(
         CopyLoc::Footprint(&pixels, fp),
         [0; 3],
-        CopyLoc::Subresource(&tex, 0),
+        CopyLoc::Subresource(&tex, mip),
         None,
     )
     .unwrap();
@@ -213,7 +277,7 @@ fn exercise(q: &Queue, native: bool, format: u32, edges: bool) {
         }
     }
     assert_eq!(got[32], GUARD);
-    eprintln!("{name} load, store and reload passed on {identity}, edges={edges}");
+    eprintln!("{name} load, store and reload passed on {identity}, mip={mip}, edges={edges}");
 }
 
 // Packed input, packed output, and exact floats from the shader's two reads.

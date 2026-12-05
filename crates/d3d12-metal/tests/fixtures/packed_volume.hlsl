@@ -16,6 +16,8 @@ void main(uint3 p : SV_DispatchThreadID) {
     // Shift by one depth plane. Preserve the first and discard past the last.
     target[0][p + uint3(0, 0, 1)] = float4(prior + bias, old.g, old.r, 42);
     target[1][p] = float4(old.g * 2, old.r, prior, 42);
-    report.Store4(32 * i, uint4(w, h, d, asuint(old.a)));
-    report.Store4(32 * i + 16, asuint(target[1][p]));
+    report.Store4(48 * i, uint4(w, h, d, asuint(old.a)));
+    report.Store4(48 * i + 16, asuint(target[1][p]));
+    // One plane past the selected mip. Missing alpha still defaults to one.
+    report.Store4(48 * i + 32, asuint(target[1][uint3(p.xy, d)]));
 }

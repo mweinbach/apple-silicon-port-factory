@@ -34,25 +34,7 @@ pub(super) fn run(q: &Queue, native: bool, format: u32, subview: bool) {
     } else {
         assert_eq!(p.shader.producer, ShaderProducer::Msc);
     }
-    let image = Resource::new_committed_default(
-        &ResourceDesc {
-            Dimension: dim::TEXTURE2D,
-            Width: 8,
-            Height: 4,
-            DepthOrArraySize: 1,
-            MipLevels: 3,
-            SampleCount: 1,
-            Format: format,
-            Flags: FLAGS,
-            ..Default::default()
-        },
-        &HeapProperties {
-            Type: heap_type::DEFAULT,
-            ..Default::default()
-        },
-        "three distinct levels",
-    )
-    .unwrap();
+    let image = chain(format);
     let whole = (!subview).then(|| texture(format, 1, 1, FLAGS));
     let output = whole.as_ref().unwrap_or(&image);
     let mip = u32::from(subview);
@@ -144,6 +126,16 @@ pub(super) fn run(q: &Queue, native: bool, format: u32, subview: bool) {
         unsafe { tracked::write_uav(slot(61), Some(&stale), None, None).unwrap() };
         stale.retire_native_access();
         rejected(q, &list, "released before submission");
+        if format == 16 {
+            // R32G32_TYPELESS shares RG32Float storage with the admitted
+            // typed parent. That alone cannot qualify this interpretation.
+            let typeless = chain(15);
+            unsafe { tracked::write_uav(slot(61), Some(&typeless), None, Some(&good)).unwrap() };
+            rejected(q, &list, "unverified R32G32_FLOAT");
+        }
+        if subview {
+            placed_overlap(q, &list, image.desc, slot(61), slot(62));
+        }
         unsafe {
             tracked::copy(slot(61), stage.cpu_base, 1);
             tracked::copy(slot(62), stage.cpu_base, 1);

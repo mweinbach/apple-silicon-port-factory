@@ -8,7 +8,7 @@ const SHADER: &[u8] = include_bytes!("../../fixtures/packed_volume.cs.dxil");
 const FLAGS: u32 = resource_flags::ALLOW_UNORDERED_ACCESS | resource_flags::ALLOW_RENDER_TARGET;
 const ROW: usize = 64;
 const WORDS: usize = 42 * ROW;
-const REPORT: usize = 24 * 8 + 1;
+const REPORT: usize = 24 * 12 + 1;
 
 fn volume(format: u32, chain: bool, flags: u32) -> Resource {
     let (w, h, d, levels) = if chain { (8, 4, 7, 3) } else { (4, 2, 3, 1) };
@@ -174,6 +174,10 @@ pub(super) fn run(q: &Queue, native: bool, format: u32) {
             unsafe { tracked::write_uav(slot(1), Some(&stale), None, None).unwrap() };
             stale.retire_native_access();
             rejected(q, &list, "released before submission");
+            if subview {
+                placed_overlap(q, &list, chain.desc, slot(1), slot(3));
+                unsafe { tracked::write_uav(slot(3), Some(&chain), None, None).unwrap() };
+            }
             unsafe { tracked::copy(slot(1), slot(2), 1) };
             rejected(q, &list, "incompatible overlapping texture mip");
             unsafe {
@@ -238,9 +242,11 @@ fn oracle(format: u32, subview: bool) -> ([u32; WORDS], [u32; WORDS], [u32; REPO
             0.
         };
         expected[src..src + channels].copy_from_slice(&input[src..src + channels]);
-        report[8 * i..8 * i + 4].copy_from_slice(&[4, 2, 3, 1f32.to_bits()]);
+        let lane = &mut report[12 * i..12 * (i + 1)];
+        lane[..4].copy_from_slice(&[4, 2, 3, 1f32.to_bits()]);
         let red = if format == 26 { 4. } else { -4. };
-        report[8 * i + 4..8 * i + 8].copy_from_slice(&[red, r, blue, 1.].map(f32::to_bits));
+        lane[4..8].copy_from_slice(&[red, r, blue, 1.].map(f32::to_bits));
+        lane[8..].copy_from_slice(&[0, 0, 0, 1f32.to_bits()]);
     }
     (input, expected, report)
 }
