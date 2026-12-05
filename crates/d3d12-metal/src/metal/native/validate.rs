@@ -153,8 +153,8 @@ impl Check {
     ) -> Result<(), String> {
         match self.source {
             Source::Root(address) => self.root(address, live, keep, aliases),
-            Source::Static(slot) => {
-                self.descriptor(slot, self.access.binding, None, live, keep, aliases)
+            Source::Static(ref saved) => {
+                self.descriptor(saved.entry, self.access.binding, None, live, keep, aliases)
             }
             Source::Table { heap, table } => {
                 for (index, address, slot) in
@@ -335,7 +335,7 @@ impl Check {
             if !shared {
                 a.check_descriptor(&slot).map_err(|e| e.to_string())?;
             }
-            let fact = live.sampler(slot, address)?;
+            let fact = self.sampler_fact(live, slot, address)?;
             if fact.comparison != a.comparison {
                 return Err("sampler comparison mode disagrees with the shader".into());
             }

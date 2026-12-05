@@ -141,7 +141,7 @@ impl SamplePair {
         if selected != index {
             return Err("unexpected sampler selection for ResourceMinLODClamp".into());
         }
-        slot.metadata = checked_limits(live, slot, Some(address), minimum)?;
+        slot.metadata = checked_limits(c, live, slot, Some(address), minimum)?;
         c.access
             .check_descriptor(&slot)
             .map_err(|e| e.to_string())?;
@@ -304,14 +304,15 @@ impl Limits {
             // Check reach without changing the sampler. Another image,
             // cube or stage can use it with completely different limits.
             match c.source {
-                Source::Static(slot) => {
-                    checked_limits(live, slot, None, minimum).map_err(|e| c.diagnostic(e))?;
+                Source::Static(ref saved) => {
+                    checked_limits(c, live, saved.entry, None, minimum)
+                        .map_err(|e| c.diagnostic(e))?;
                 }
                 Source::Table { heap, table } => {
                     for (index, address, slot) in
                         live.slots(heap, table, &c.access, c.required_slots, keep)?
                     {
-                        checked_limits(live, slot, Some(address), minimum)
+                        checked_limits(c, live, slot, Some(address), minimum)
                             .map_err(|e| c.diagnostic(format!("sampler slot {index}: {e}")))?;
                     }
                 }
@@ -323,12 +324,13 @@ impl Limits {
 }
 
 fn checked_limits(
+    check: &Check,
     live: &Registry,
     slot: Slot,
     address: Option<usize>,
     minimum: u32,
 ) -> Result<u64, String> {
-    let fact = live.sampler(slot, address)?;
+    let fact = check.sampler_fact(live, slot, address)?;
     if fact.border
         || slot.metadata >> 32 == 0
         || dxil_metal::native_dxil::sampler::exact((slot.metadata >> 32) as u32)

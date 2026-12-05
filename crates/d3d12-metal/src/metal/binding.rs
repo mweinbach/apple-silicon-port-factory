@@ -565,22 +565,49 @@ pub(crate) fn static_sampler_desc(s: &StaticSampler) -> super::views::SamplerDes
 // Private native replay can share a root signature with the reference
 // converter. Their immutable tables must never share a layout by accident.
 type SamplerKey = (u128, bool);
-struct SamplerTables(RwLock<HashMap<SamplerKey, (Retained<MtlBuffer>, u64)>>);
+// Metal can intern distinct D3D descriptions to one ID. Keep each immutable
+// declaration alongside the bytes it actually published. A later, unrelated
+// write can make the global raw-slot interpretation ambiguous.
+pub(super) struct StaticSlot {
+    pub entry: DescriptorTableEntry,
+    pub desc: super::views::SamplerDesc,
+}
+
+struct StaticTable {
+    buffer: Retained<MtlBuffer>,
+    va: u64,
+    slots: Box<[Arc<StaticSlot>]>,
+}
+
+impl StaticTable {
+    fn slot(&self, index: usize) -> Option<&Arc<StaticSlot>> {
+        let saved = self.slots.get(index)?;
+        // The buffer holds exactly slots.len() entries in declaration order.
+        let actual = unsafe {
+            self.buffer
+                .contents()
+                .cast::<DescriptorTableEntry>()
+                .as_ptr()
+                .add(index)
+                .read_unaligned()
+        };
+        (actual == saved.entry).then_some(saved)
+    }
+}
+
+struct SamplerTables(RwLock<HashMap<SamplerKey, StaticTable>>);
 unsafe impl Send for SamplerTables {}
 unsafe impl Sync for SamplerTables {}
 static STATIC_TABLES: OnceLock<SamplerTables> = OnceLock::new();
 
 /// Read the immutable slot actually bound by this root image, in declaration order.
-pub(super) fn static_sampler_slot(hash: u128, va: u64, index: u32) -> Option<DescriptorTableEntry> {
+pub(super) fn static_sampler_slot(hash: u128, va: u64, index: u32) -> Option<Arc<StaticSlot>> {
     let tables = STATIC_TABLES.get()?.0.read().unwrap();
-    let (buf, _) = [false, true].into_iter()
+    let table = [false, true]
+        .into_iter()
         .filter_map(|native| tables.get(&(hash, native)))
-        .find(|(_, base)| *base == va)?;
-    let offset = index as usize * size_of::<DescriptorTableEntry>();
-    if offset + size_of::<DescriptorTableEntry>() > buf.length() {
-        return None;
-    }
-    Some(unsafe { buf.contents().cast::<DescriptorTableEntry>().as_ptr().add(index as usize).read_unaligned() })
+        .find(|table| table.va == va)?;
+    table.slot(index as usize).cloned()
 }
 
 thread_local! {
@@ -606,15 +633,20 @@ pub(super) fn static_sampler_table_for(rs: &RootSignature, native: bool) -> Resu
         return Ok(Some(va));
     }
     let t = STATIC_TABLES.get_or_init(|| SamplerTables(RwLock::new(HashMap::new())));
-    if let Some(&(_, va)) = t.0.read().unwrap().get(&key) {
+    if let Some(table) = t.0.read().unwrap().get(&key) {
+        let va = table.va;
         SAMPLER_VA_TLS.with(|c| {
             c.borrow_mut().insert(key, va);
         });
         return Ok(Some(va));
     }
     let mut bytes = Vec::with_capacity(samplers.len() * 24);
+    let mut slots = Vec::with_capacity(samplers.len());
     for s in samplers {
-        bytes.extend_from_slice(&super::views::sampler_entry_for(&static_sampler_desc(s), native)?);
+        let desc = static_sampler_desc(s);
+        let entry = super::views::sampler_descriptor_for(&desc, native)?;
+        bytes.extend_from_slice(&entry.to_bytes());
+        slots.push(Arc::new(StaticSlot { entry, desc }));
     }
     let d = super::device().ok_or("no device")?;
     let b = d
@@ -627,12 +659,19 @@ pub(super) fn static_sampler_table_for(rs: &RootSignature, native: bool) -> Resu
     unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), b.contents().as_ptr() as *mut u8, bytes.len()) };
     b.setLabel(Some(&objc2_foundation::NSString::from_str("port static samplers")));
     let mut m = t.0.write().unwrap();
-    let va = if let Some(&(_, existing_va)) = m.get(&key) {
-        existing_va
+    let va = if let Some(table) = m.get(&key) {
+        table.va
     } else {
         d.add_resident(ProtocolObject::from_ref(&*b));
         let a = b.gpuAddress();
-        m.insert(key, (b, a));
+        m.insert(
+            key,
+            StaticTable {
+                buffer: b,
+                va: a,
+                slots: slots.into_boxed_slice(),
+            },
+        );
         a
     };
     drop(m);
@@ -649,16 +688,18 @@ pub(super) fn static_sampler_entries(rs: &RootSignature) -> Result<(u64, Vec<Des
         return Ok((0, Vec::new()));
     };
     let tables = STATIC_TABLES.get().unwrap().0.read().unwrap();
-    let (buffer, _) = tables.get(&(rs.hash(), native)).ok_or("missing static sampler table")?;
-    // SAFETY: static_sampler_table initialized these repr(C) entries once in shared
-    // storage. The cache retains the buffer permanently and never changes its contents.
-    let entries = unsafe {
-        std::slice::from_raw_parts(
-            buffer.contents().as_ptr().cast::<DescriptorTableEntry>(),
-            rs.desc().static_samplers.len(),
-        )
-    };
-    Ok((va, entries.to_vec()))
+    let table = tables
+        .get(&(rs.hash(), native))
+        .ok_or("missing static sampler table")?;
+    let entries = (0..rs.desc().static_samplers.len())
+        .map(|i| {
+            table
+                .slot(i)
+                .map(|s| s.entry)
+                .ok_or("changed immutable sampler slot")
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((va, entries))
 }
 
 // ---------------------------------------------------------------------------
