@@ -42,6 +42,8 @@ Validate originals and optimizer outputs, then independently translate originals
                          Pass the named layout option to both validations
   --programs FILE        JSON array of ordered program groups (repeatable).
                          Extension entries also get independent singleton probes
+  --no-auto-programs     Only probe the specified groups for extension stages.
+                         Strict mode still requires coverage of every input
   --metallib             Also build libraries with the Xcode Metal tools
   --pso                  Also resolve device functions and link synthetic Metal
                          pipelines from supplied stages (macOS target only)
@@ -58,6 +60,7 @@ struct Options {
     roots: Vec<PathBuf>,
     all_files: bool,
     programs: Vec<PathBuf>,
+    no_auto_programs: bool,
     validator: PathBuf,
     target_env: String,
     flags: Vec<String>,
@@ -71,6 +74,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options>, St
         roots: vec![],
         all_files: false,
         programs: vec![],
+        no_auto_programs: false,
         validator: "spirv-val".into(),
         target_env: "vulkan1.3".into(),
         flags: vec![],
@@ -85,6 +89,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options>, St
             "-h" | "--help" => return Ok(None),
             "--json" => opts.json = true,
             "--all-files" => opts.all_files = true,
+            "--no-auto-programs" => opts.no_auto_programs = true,
             "--strict" | "--require-all" => opts.strict = true,
             "--metallib" | "--pso" => {
                 if opts.level != Level::Translation {
@@ -175,6 +180,7 @@ fn collect(opts: &Options) -> (report::Summary, Value) {
         functions: Default::default(),
         programs: programs::Programs::read(&opts.programs, &mut errors),
     };
+    audit.programs.no_auto = opts.no_auto_programs;
     let mut inventory = input::scan(&opts.roots, opts.all_files, |digest, bytes| {
         audit.inspect(digest, bytes)
     });
@@ -202,6 +208,7 @@ fn collect(opts: &Options) -> (report::Summary, Value) {
     }
     let report = json!({
         "schema_version": 1, "requested": opts.level, "strict": opts.strict, "all_files":opts.all_files,
+        "automatic_programs": !opts.no_auto_programs,
         "validator": {
             "requested": opts.validator.display().to_string(),
             "target_env": opts.target_env, "flags": opts.flags, "input": "stdin",
@@ -209,7 +216,7 @@ fn collect(opts: &Options) -> (report::Summary, Value) {
         },
         "compiler": {
             "build": env!("PORT_SHADER_BUILD"),
-            "optimizer": "dxil_metal::vulkan_shader::optimize_spirv",
+            "optimizer": "dxil_metal::vulkan_shader::optimize_entry",
             "ordinary_msl": "dxil_metal::vulkan_shader::program::prepare_ordinary + PreparedShader::emit_vulkan",
             "ordinary_specialization": "module_defaults", "ordinary_bindings": "offline_direct_slots",
             "ordinary_point_size":"preserve_declared_vertex_output",

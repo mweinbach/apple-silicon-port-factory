@@ -69,10 +69,7 @@ impl Audit<'_> {
             if let Some(validator) = validated {
                 // These are independent consumers of the validated original.
                 let stage = point.stage();
-                row.optimized_spirv = match stage {
-                    Some(stage) => optimize(validator, &binary, point, stage),
-                    None => Check::unsupported(format!("no optimizer stage for {}", point.model)),
-                };
+                row.optimized_spirv = optimize(validator, &binary, point);
                 if !point.ordinary() {
                     row.msl =
                         Check::new(Status::NotRun, "see program results for this declaration");
@@ -220,8 +217,15 @@ fn rejection(phase: &str, e: Error) -> Check {
     Check::new(status, format!("{phase}: {e}"))
 }
 
-fn optimize(val: &Validator, input: &Binary, point: &EntryPoint, stage: ShaderStage) -> Check {
-    let result = match vk::optimize_spirv(&input.words, stage, &point.name) {
+fn optimize(val: &Validator, input: &Binary, point: &EntryPoint) -> Check {
+    let model = match point.execution_model {
+        None => None,
+        Some(n) => match vk::program::ExecutionModel::from_u32(n) {
+            Some(m) => Some(m),
+            None => return Check::unsupported(format!("unknown execution model {n}")),
+        },
+    };
+    let result = match vk::optimize_entry(&input.words, model, &point.name) {
         Ok(output) => output,
         Err(e @ Failure::Unsupported(_)) => return Check::unsupported(e),
         Err(e) => return Check::error(e),

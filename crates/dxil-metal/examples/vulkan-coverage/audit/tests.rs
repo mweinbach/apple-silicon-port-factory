@@ -709,6 +709,22 @@ fn external_vulkan_post_tessellation_needs_a_selected_pair_and_matching_fragment
     assert_eq!(entry["synthetic_link"]["status"], "unsupported");
     assert!(entry["default_direct"]["metal_link"].is_null());
     assert_eq!(r["vulkan"]["draw"], "not_run");
+
+    // Omit the unmatched control and opt into the exact selected group.
+    // Both patch stages must still appear in the linked entry inventory.
+    opts.roots.pop();
+    opts.no_auto_programs = true;
+    let (s, r) = collect(&opts);
+    assert_eq!(s.exit_code, 0, "{r}");
+    assert!(s.optimizer_complete && s.coverage_complete);
+    assert_eq!(s.requested_programs.link.passed, 1);
+    assert_eq!(s.automatic_programs.groups, 0);
+    assert_eq!(s.files.all.default_direct.metal_link, 3);
+    opts.programs.clear();
+    let (s, r) = collect(&opts);
+    assert_eq!(s.exit_code, 5, "{r}");
+    assert!(!s.default_direct_complete);
+    assert_eq!(s.automatic_programs.groups, 0);
 }
 
 #[test]
