@@ -24,14 +24,16 @@ struct Descriptor {
     duplicate: bool,
 }
 
-/// Split ordinary combined descriptors. Leave descriptor arrays to their
-/// own lowering, which must keep both indices and nonuniform selection.
-pub(in crate::spirv_metal) fn lower(words: &mut Vec<u32>) -> Result<SplitBindings, Error> {
+/// Split scalar descriptors and allocate private bindings for every pair,
+/// including those already normalized by extensions.
+pub(in crate::spirv_metal) fn lower(
+    words: &mut Vec<u32>,
+    pairs: impl IntoIterator<Item = (ResourceBinding, u32)>,
+) -> Result<SplitBindings, Error> {
     let mut sampled = BTreeMap::new();
     let mut images = BTreeSet::new();
     let mut sampler_ty = None;
     let mut pointers = BTreeMap::new();
-    let mut arrays = BTreeMap::new();
     let mut sets = BTreeMap::new();
     let mut bindings = BTreeMap::new();
     let mut variables = Vec::new();
@@ -44,9 +46,6 @@ pub(in crate::spirv_metal) fn lower(words: &mut Vec<u32>) -> Result<SplitBinding
                 images.insert(*id);
             }
             (Some(Op::TypeSampler), [_, id]) => sampler_ty = Some(*id),
-            (Some(Op::TypeArray | Op::TypeRuntimeArray), [_, id, base, ..]) => {
-                arrays.insert(*id, *base);
-            }
             (Some(Op::TypePointer), [_, id, UNIFORM, base]) => {
                 pointers.insert(*id, *base);
             }
@@ -90,14 +89,11 @@ pub(in crate::spirv_metal) fn lower(words: &mut Vec<u32>) -> Result<SplitBinding
         let d = descriptors
             .entry(ResourceBinding { group, binding })
             .or_default();
-        // The descriptor-array pass has already split sampled-image arrays.
-        // Pair co-bound halves using the same source identity as scalar pairs.
-        let element = arrays.get(&base).copied().unwrap_or(base);
         let field = if sampled.contains_key(&base) {
             &mut d.combined
-        } else if images.contains(&element) {
+        } else if images.contains(&base) {
             &mut d.image
-        } else if Some(element) == sampler_ty {
+        } else if Some(base) == sampler_ty {
             &mut d.sampler
         } else {
             continue;
@@ -108,8 +104,15 @@ pub(in crate::spirv_metal) fn lower(words: &mut Vec<u32>) -> Result<SplitBinding
     let mut out = Writer::new(words);
     let mut split = SplitBindings::default();
     let mut companions = BTreeMap::new();
-    let mut remap = BTreeMap::new();
-    let mut next = BTreeMap::<u32, u32>::new();
+    let mut samplers = BTreeMap::new();
+    for (src, sampler) in pairs {
+        if sets.get(&sampler) != Some(&src.group)
+            || bindings.get(&sampler) != Some(&src.binding)
+            || samplers.insert(src, sampler).is_some()
+        {
+            return Err(invalid(format!("inconsistent sampler pair at {src:?}")));
+        }
+    }
     for (src, d) in descriptors {
         let sampler = if let Some(var) = d.combined {
             if d.image.is_some() || d.sampler.is_some() {
@@ -130,6 +133,13 @@ pub(in crate::spirv_metal) fn lower(words: &mut Vec<u32>) -> Result<SplitBinding
                 "aliased combined resources at {src:?}"
             )));
         }
+        if samplers.insert(src, sampler).is_some() {
+            return Err(unsupported(format!("multiple sampler pairs at {src:?}")));
+        }
+    }
+    let mut remap = BTreeMap::new();
+    let mut next = BTreeMap::<u32, u32>::new();
+    for (src, sampler) in samplers {
         let slot = next.entry(src.group).or_default();
         let internal = loop {
             let rb = ResourceBinding {

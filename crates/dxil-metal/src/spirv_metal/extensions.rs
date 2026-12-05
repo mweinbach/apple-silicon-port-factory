@@ -35,6 +35,12 @@ pub(super) trait Extension: Send + Sync {
         false
     }
 
+    /// Already normalized pairs. Each sampler variable ID needs a private
+    /// importer binding. Allocate these together with the ordinary pairs.
+    fn paired_samplers(&self) -> &[(naga::ResourceBinding, u32)] {
+        &[]
+    }
+
     /// Finish lowering before the complete module is validated.
     fn after_import(&self, _module: &mut naga::Module) -> Result<(), Error> {
         Ok(())

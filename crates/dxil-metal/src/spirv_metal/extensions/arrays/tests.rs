@@ -161,6 +161,35 @@ fn build(bytes: &[u8], opts: &ShaderOptions) -> Result<ShaderTranslation, Error>
 }
 
 #[test]
+fn array_pairs_are_known_before_scalar_splitting() {
+    let mut words = spv::words(&fragment(true)).unwrap();
+    let combined = import::lower(&mut words).unwrap().unwrap();
+    let [(source, sampler)] = *combined.paired_samplers() else {
+        panic!("expected one image and sampler pair");
+    };
+    assert_eq!((source.group, source.binding), (3, 9));
+    // The expanded declaration is now the separate, co-bound source
+    // form. Both forms must register the very same sampler variable.
+    let aliases = import::lower(&mut words).unwrap().unwrap();
+    assert_eq!(aliases.paired_samplers(), &[(source, sampler)]);
+    let mut scalar_only = words.clone();
+    assert!(spv::combined::lower(&mut scalar_only, [])
+        .unwrap()
+        .0
+        .is_empty());
+    assert_eq!(scalar_only, words);
+    let wrong = ResourceBinding {
+        binding: 8,
+        ..source
+    };
+    assert!(spv::combined::lower(&mut words.clone(), [(wrong, sampler)]).is_err());
+    assert!(spv::combined::lower(&mut words.clone(), [(source, sampler); 2]).is_err());
+    let split = spv::combined::lower(&mut words, [(source, sampler)]).unwrap();
+    assert_eq!(split.0.len(), 2);
+    assert!(split.0.values().all(|rb| *rb == source));
+}
+
+#[test]
 fn paired_slots_specialization_and_contract() {
     for runtime in [false, true] {
         let source = fragment(runtime);

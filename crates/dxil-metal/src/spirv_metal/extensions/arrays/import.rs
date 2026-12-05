@@ -133,6 +133,7 @@ pub(super) fn lower(words: &mut Vec<u32>) -> Result<Option<Arrays>, Error> {
     let mut block_ptrs = BTreeSet::new();
     let mut image_roots = BTreeSet::new();
     let mut companions = BTreeMap::new();
+    let mut samplers = BTreeMap::new();
     for &(ptr, id, class) in &d.variables {
         let Some(&(space, array)) = d.pointers.get(&ptr) else {
             continue;
@@ -164,7 +165,9 @@ pub(super) fn lower(words: &mut Vec<u32>) -> Result<Option<Arrays>, Error> {
         if class == HANDLE {
             if d.sampled.contains_key(&base) {
                 image_roots.insert(id);
-                companions.insert(id, out.id()?);
+                let sampler = out.id()?;
+                companions.insert(id, sampler);
+                samplers.insert(rb, sampler);
                 kinds.extend([(Kind::Image, runtime), (Kind::Sampler, runtime)]);
             } else if let Some(&format) = d.storage_images.get(&base) {
                 if format == spirv::ImageFormat::Unknown as u32 {
@@ -181,6 +184,7 @@ pub(super) fn lower(words: &mut Vec<u32>) -> Result<Option<Arrays>, Error> {
                 image_roots.insert(id);
                 kinds.push((Kind::Image, runtime));
             } else if Some(base) == d.sampler {
+                samplers.insert(rb, id);
                 kinds.push((Kind::Sampler, runtime));
             } else {
                 return Err(unsupported(format!("descriptor array element %{base}")));
@@ -238,6 +242,10 @@ pub(super) fn lower(words: &mut Vec<u32>) -> Result<Option<Arrays>, Error> {
             )));
         }
     }
+    // Resolve both a split sampled-image array and independently indexed
+    // co-bound image/sampler variables here. Only private binding number
+    // allocation is shared with scalar descriptors.
+    let mut paired_samplers = Vec::new();
     for (rb, kinds) in &source {
         if kinds.len() > 1
             && !(kinds.len() == 2
@@ -250,6 +258,12 @@ pub(super) fn lower(words: &mut Vec<u32>) -> Result<Option<Arrays>, Error> {
             return Err(unsupported(format!(
                 "incompatible aliased descriptor arrays at {rb:?}"
             )));
+        }
+        if kinds.len() == 2 {
+            let sampler = samplers
+                .get(rb)
+                .ok_or_else(|| invalid("missing array sampler"))?;
+            paired_samplers.push((*rb, *sampler));
         }
     }
     if !d.non_uniform.is_empty() && !d.caps.contains(&(C::ShaderNonUniform as u32)) {
@@ -441,6 +455,7 @@ pub(super) fn lower(words: &mut Vec<u32>) -> Result<Option<Arrays>, Error> {
     let image_helpers = images::lower(words, &image_roots, &d)?;
     Ok(Some(Arrays {
         image_helpers,
+        paired_samplers,
         source,
         non_uniform: d.non_uniform,
     }))

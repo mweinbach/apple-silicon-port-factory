@@ -54,6 +54,7 @@ enum Kind {
 
 struct Arrays {
     image_helpers: BTreeMap<String, ResourceBinding>,
+    paired_samplers: Vec<(ResourceBinding, u32)>,
     // A combined descriptor has two entries, selected by element kind.
     source: BTreeMap<ResourceBinding, Vec<(Kind, bool)>>,
     non_uniform: Vec<u32>,
@@ -73,6 +74,10 @@ pub(super) fn lower(
 impl Extension for Arrays {
     fn descriptor_arrays(&self) -> bool {
         true
+    }
+
+    fn paired_samplers(&self) -> &[(ResourceBinding, u32)] {
+        &self.paired_samplers
     }
 
     fn after_import(&self, module: &mut naga::Module) -> Result<(), Error> {
