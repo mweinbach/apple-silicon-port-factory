@@ -396,7 +396,7 @@ impl Check {
             let legacy = aliases.tables.as_ref().and_then(|t| t.sample_pair);
             if !a.heap_lod_samplers.is_empty()
                 || legacy.is_some_and(|p| p.applies(self, binding))
-                || super::view_lod::heap_dimensions(self)
+                || self.heap_dimensions
             {
                 return super::view_lod::admit(self, slot, filter_slot, exact, live, keep, aliases);
             }
