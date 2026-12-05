@@ -27,8 +27,8 @@ fi
 CDPATH='' cd "$(dirname "$0")/.."
 host=aarch64-apple-darwin
 target=${CARGO_TARGET_DIR:-"$PWD/target"}
-programs="port-factory port-runner dxil-metald d3d12-replay"
-examples="native-coverage portable_selection shader_inputs"
+programs="port-factory port-runner dxil-metald d3d12-replay vulkan-program vulkan-store"
+examples="native-coverage standalone-coverage vulkan-coverage portable_selection shader_inputs"
 set -- -p port-factory -p port-loader -p dxil-metal -p d3d12-metal -p d3d12-replay
 for tool in $programs; do
     set -- "$@" --bin "$tool"

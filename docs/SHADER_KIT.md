@@ -35,7 +35,9 @@ The [check](../scripts/check_shader_kit.py) builds 11 project fixtures and
 compares the extracted libraries byte for byte. It also repeats seven Direct3D
 and OpenGL requests in fresh cache-only processes with an empty tool search
 path. Add `--include-ios` to repeat for iOS 26 and Simulator with both SDKs
-installed. This checks target metadata and library bytes without a GPU draw.
+installed. Add `--spirv-val /path/to/spirv-val` to validate an original Vulkan
+module, rebuild its program and verify the package with no tools on the search
+path. These checks exercise target metadata and library bytes without a GPU draw.
 
 | Tool | Use |
 | --- | --- |
@@ -43,6 +45,10 @@ installed. This checks target metadata and library bytes without a GPU draw.
 | `port-runner` and `dxil-metald` | Execute guest programs and optionally run compilation in a separate process. |
 | `d3d12-replay` | Check captured dispatches and measure paired runs. |
 | `native-coverage` | Count translations, libraries and device links separately. |
+| `standalone-coverage` | Check every captured Direct3D stage request, including historical keys, and compare a fresh cache-only run to its build. |
+| `vulkan-coverage` | [Validate and count SPIR-V originals](../crates/dxil-metal/examples/vulkan-coverage/README.md), stage exports, ordered groups and device links. |
+| `vulkan-program` | [Build, reproduce or open Metal programs](VULKAN_PROGRAMS.md) for a host implementing the exported interface. |
+| `vulkan-store` | [Prepare exact guest pipelines](VULKAN_STORE.md) from a private Vulkan capture for playback through the Windows bridge. |
 | `portable_selection` | List recipe IDs and write an explicit selection for a build. |
 | `shader_inputs` | Write project fixtures for the example below. |
 
@@ -62,7 +68,7 @@ player from source. Keep that checkout on the same compiler revision.
 | D3D10 and 10.1 | [Use ordinary D3D10 entry points](D3D10.md). The shim owns a private D3D11 device and forwards the original program. | Supported draws link on demand. The D3D10 feature level and guest interfaces remain separate. |
 | D3D11 FXC shader model 4/5 | [Use the original DXBC](design/D3D11_NATIVE_DXBC.md) with the generated root signature | The native importer reads tokens directly. The compatibility path uses DXILConv and Metal Shader Converter (MSC). |
 | D3D12 DXIL and FXC | [Compute](../crates/dxil-metal/src/native_dxil/README.md) and [graphics](../crates/d3d12-metal/NATIVE_GRAPHICS.md) through the ordinary device and command lists | Preserve roots, layouts, topology, render targets, masks and specialization. Advanced stages have separate checks below. |
-| Windows Vulkan | [Process guest SPIR-V](VULKAN_SHADERS.md) with `PORT_VULKAN_SHADER_MODE=spirv` or `mixed-msl`. Append `-required` to reject unsupported batches. | Default passthrough. The MSL route covers compute and selected fragments. Vertex uses SPIR-V. MoltenVK still implements the device, resource binding, synchronization and presentation. |
+| Windows Vulkan | [Process guest SPIR-V](VULKAN_SHADERS.md) with `PORT_VULKAN_SHADER_MODE=direct-msl-required` or use `capture` and `cache-only` with an explicit store. | Default passthrough. Full direct graphics needs the compatible MoltenVK metadata interface. MoltenVK implements the device, resource binding, synchronization and presentation. |
 | Desktop GLSL through WGL | [Opt in](OPENGL_PROGRAMMABLE.md) with `PORT_GL_PROGRAMMABLE=1`. Use `--compiler opengl` for the same stage contract offline. | Checked vertex/fragment pairs and compute. The default software path and the advertised context version stay unchanged. |
 | SPIR-V, WGSL, Vulkan GLSL and Metal files | [Inspect or convert offline](OFFLINE_SHADERS.md) using the [Metal tools and Naga adapter](../crates/dxil-metal/SPIRV_METAL.md) | Respect the returned entry name, binding layout, buffer sizes and function constants. GLSL defaults to the Vulkan convention. WGSL here is an offline input. |
 

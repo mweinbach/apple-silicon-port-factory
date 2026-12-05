@@ -103,11 +103,40 @@ def check_target(tool, src, work, env, sdk, target):
     print(f"{target} passed {len(CASES)} library checks and {hits} cache-only requests")
 
 
+def check_program(tool, validator, src, work, env, target):
+    package = work / "programs"
+    module = src / "store.spv"
+    options = ["--spirv-val", validator]
+
+    def run(environment, *args):
+        return json.loads(subprocess.check_output([tool, *args], env=environment))
+
+    build = dict(env, PORT_SHADER_BACKEND="inprocess")
+    result = run(build, "build", module, "--out", package, "--target", target, *options)
+    rebuilt = run(build, "reproduce", package, module, *options)
+    replay = dict(env, PORT_SHADER_BACKEND="cache-only", PATH=str(work / "absent"))
+    checked = run(
+        replay, "verify", package, "--target", target, "--id", result["inventory_sha256"]
+    )
+    if (
+        result["distinct_originals"] != 1
+        or result["distinct_libraries"] != 1
+        or not rebuilt["reproduced"]
+        or result["inventory"] != rebuilt["inventory"]
+        or result["inventory"] != checked["inventory"]
+    ):
+        raise SystemExit(f"Vulkan program mismatch for {target}")
+    print(f"{target} reproduced and verified a standalone Vulkan program")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("kit", type=Path, help="directory written by build_shader_kit.sh")
     parser.add_argument(
         "--include-ios", action="store_true", help="also compile for device and Simulator"
+    )
+    parser.add_argument(
+        "--spirv-val", metavar="TOOL", help="also validate, package and reproduce a Vulkan program"
     )
     args = parser.parse_args()
     kit = args.kit.resolve()
@@ -126,6 +155,8 @@ def main():
             work = root / target
             work.mkdir()
             check_target(kit / "port-factory", src, work, env, sdk, target)
+            if args.spirv_val:
+                check_program(kit / "vulkan-program", args.spirv_val, src, work, env, target)
 
 
 if __name__ == "__main__":
