@@ -210,20 +210,43 @@ pub fn sampler_state(d: &SamplerDesc) -> Result<Retained<ProtocolObject<dyn MTLS
 static SAMPLERS: OnceLock<SamplerCache> = OnceLock::new();
 
 #[cfg(target_os = "macos")]
-pub(crate) fn sampler_words(id: u64, bias: u64) -> Option<[u32; 13]> {
-    // Metal may share a state across descriptions (LOD bias lives in the descriptor).
+pub(crate) fn sampler_words(id: u64, metadata: u64) -> Option<[u32; 13]> {
+    // Require the complete metadata of the active layout. An erased high
+    // word in a native heap must not pass as an MSC descriptor.
+    let native = super::native::native_sampler_layout();
     let cache = SAMPLERS.get()?.0.lock().unwrap();
     let matching = cache.iter().filter_map(|(words, state)| {
         let actual = unsafe { std::mem::transmute::<MTLResourceID, u64>(state.gpuResourceID()) };
-        (actual == id && u64::from(words[4]) == bias).then_some(*words)
+        if actual != id {
+            return None;
+        }
+        let d = unsafe { std::mem::transmute::<[u32; 13], SamplerDesc>(*words) };
+        (sampler_metadata(&d, native) == metadata).then_some(*words)
     });
     super::dispatch_snapshot::resolve_sampler(matching)
 }
 
-pub fn sampler_entry(d: &SamplerDesc) -> Result<Entry, String> {
+pub(super) fn sampler_metadata(d: &SamplerDesc, native: bool) -> u64 {
+    let limits = if native {
+        dxil_metal::native_dxil::sampler::limits(d.filter, d.max_anisotropy, d.min_lod, d.max_lod)
+    } else {
+        None
+    };
+    u64::from(d.mip_lod_bias.to_bits()) | (u64::from(limits.unwrap_or(0)) << 32)
+}
+
+pub(super) fn sampler_entry_for(d: &SamplerDesc, native: bool) -> Result<Entry, String> {
     let s = sampler_state(d)?;
     let id: u64 = unsafe { std::mem::transmute::<MTLResourceID, u64>(s.gpuResourceID()) };
-    Ok(DescriptorTableEntry::sampler(id, d.mip_lod_bias).to_bytes())
+    Ok(DescriptorTableEntry {
+        gpu_va: id,
+        texture_view_id: 0,
+        metadata: sampler_metadata(d, native),
+    }.to_bytes())
+}
+
+pub fn sampler_entry(d: &SamplerDesc) -> Result<Entry, String> {
+    sampler_entry_for(d, super::native::native_sampler_layout())
 }
 
 // ---------------------------------------------------------------------------

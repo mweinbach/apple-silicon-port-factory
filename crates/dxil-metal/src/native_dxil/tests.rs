@@ -669,9 +669,15 @@ fn explicit_sampling_contracts() {
         .find(|i| matches!(i.op, ir::Op::Dx { opcode: 63, .. }))
         .unwrap();
     grad.args[15] = grad.args[9];
-    assert!(
-        matches!(verify::check(&ir,Some(&rs)),Err(Error::Unsupported(s)) if s.contains("per-sample LOD clamp"))
-    );
+    let clamped = verify::check(&ir, Some(&rs)).unwrap();
+    let sampler = clamped.access.iter().find(|r| r.instruction_clamp == Some(true)).unwrap();
+    assert!(sampler.zero_bias);
+    assert!(sampler.check_descriptor(&Slot::sampler(7, 0.)).is_err());
+    let slot = Slot::sampler(7, 0.);
+    assert!(sampler.check_shared_sampler(&slot, None).is_err());
+    assert!(sampler.check_shared_sampler(&slot, sampler::limits(0x15, 1, 0., 3.)).is_err());
+    sampler.check_shared_sampler(&slot, sampler::limits(0x15, 1, 0., f32::MAX)).unwrap();
+    assert!(emit::source(&ir, &clamped, "clamped").unwrap().contains("pf_empty"));
     let mut ir = imported(COMPARE);
     ir.resources
         .iter_mut()

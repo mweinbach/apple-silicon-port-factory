@@ -61,9 +61,7 @@ pub(super) fn verify(
         }
         plan.access[n].comparison = true;
     } else {
-        // The array coordinate has no derivative. A per-sample clamp can
-        // make the permitted mip interval empty in D3D, which requires an
-        // out-of-bounds result. The sampler's clamps are absent from the ABI.
+        // The array coordinate has no derivative.
         for d in [&a[9..12], &a[12..15]] {
             for &id in &d[..dim.axes] {
                 ir.defined(id)?;
@@ -73,7 +71,8 @@ pub(super) fn verify(
             }
         }
         if !ir.undef(a[15]) {
-            return Err(unsupported("SampleGrad with per-sample LOD clamp"));
+            ir.defined(a[15])?;
+            plan.access[sampler].instruction_clamp = Some(true);
         }
         plan.access[sampler].zero_bias = true;
     }
@@ -180,16 +179,20 @@ pub(super) fn emit(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst, op: u32) 
     let offset = dim.sample_offset(&offsets);
     let id = i.result.unwrap();
     if matches!(op, 64 | 65) {
-        // Apply the separate sampler bias to the implicit LOD, or to
-        // level zero for sample_c_lz. Metal applies the sampler clamps.
-        let lod = if op == 64 { "bias(lod)" } else { "level(lod)" };
+        let sample = lod::Sample {
+            dim,
+            dest: format!("v{id}.x"),
+            prefix: format!("t.tex.sample_compare(smp.state, {coords}, {}, ", v(9)?),
+            suffix: format!(", {offset})"),
+        };
         writeln!(s, "      float lod = as_type<float>(uint(smp.meta));").unwrap();
-        writeln!(
-            s,
-            "      v{id}.x = t.tex.sample_compare(smp.state, {coords}, {}, {lod}, {offset});",
-            v(9)?
-        )
-        .unwrap();
+        if op == 64 {
+            let spatial = dim.sample_spatial(ir, &a[2..6])?;
+            let level = format!("t.tex.calculate_unclamped_lod(smp.state, {spatial}) + lod");
+            sample.emit(s, &level, lod::Operation::Implicit("bias(lod)"));
+        } else {
+            sample.emit(s, "lod", lod::Operation::Level("level(lod)"));
+        }
     } else {
         let gradient = |j| -> Result<String> {
             let values = (j..j + dim.axes)
@@ -198,13 +201,24 @@ pub(super) fn emit(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst, op: u32) 
                 .join(", ");
             Ok(dim.spatial("float", &values, "0.0f"))
         };
-        let grad = format!("gradient2d({}, {})", gradient(9)?, gradient(12)?);
+        let (dx, dy) = (gradient(9)?, gradient(12)?);
         let field = if r.comparison { ".x" } else { "" };
-        writeln!(
-            s,
-            "      v{id}{field} = t.tex.sample(smp.state, {coords}, {grad}, {offset});"
-        )
-        .unwrap();
+        if ir.undef(a[15]) {
+            writeln!(s, "      v{id}{field} = t.tex.sample(smp.state, {coords}, gradient2d({dx}, {dy}), {offset});").unwrap();
+        } else {
+            // The clamped operation requires isotropic filtering at submission.
+            // D3D11.3 §7.18.11 scales only the spatial derivatives by the
+            // dimensions of the first view level. A logical line has dy.y=0.
+            writeln!(s, "      float2 extent = float2(t.tex.get_width(), t.tex.get_height());").unwrap();
+            writeln!(s, "      float lod = log2(pf_max(length({dx} * extent), length({dy} * extent)));").unwrap();
+            let sample = lod::Sample {
+                dim,
+                dest: format!("v{id}{field}"),
+                prefix: format!("t.tex.sample(smp.state, {coords}, "),
+                suffix: format!(", {offset})"),
+            };
+            sample.emit(s, "lod", lod::Operation::Clamped(v(15)?));
+        }
     }
     Ok(())
 }

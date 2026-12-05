@@ -23,18 +23,19 @@ use support::{dxil, signature, GUARD, TYPED_FIRST};
 fn anisotropic_sampler_round_trip() {
     if let Ok(task) = std::env::var("D3D12_REPLAY_TEST_CASE") {
         if task.starts_with("record/") {
-            support::anisotropy::record(task == "record/static").unwrap();
+            support::anisotropy::record(task.ends_with("/static"), task.contains("levels/")).unwrap();
             wait_for_capture(Duration::from_secs(30)).unwrap();
         } else {
             let s = Snapshot::load(Path::new("sample.pfd")).unwrap();
             check_file(Path::new("sample.pfd"), &s);
-            support::anisotropy::verify(&s);
+            support::anisotropy::verify(&s, task.contains("levels/"));
         }
         return;
     }
-    for case in ["table", "static"] {
+    for case in ["table", "static", "levels/table", "levels/static"] {
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
-            "aniso-{case}-{}-{}",
+            "aniso-{}-{}-{}",
+            case.replace('/', "-"),
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -43,7 +44,7 @@ fn anisotropic_sampler_round_trip() {
         ));
         fs::create_dir_all(&dir).unwrap();
         let file = dir.join("sample.pfd");
-        for action in ["record", "verify"] {
+        for action in ["record", "verify", "cached"] {
             let mut cmd = isolated(std::env::current_exe().unwrap(), &dir);
             cmd.args([
                 "--ignored",
@@ -57,17 +58,30 @@ fn anisotropic_sampler_round_trip() {
             if action == "record" {
                 cmd.env("PORT_D3D12_DISPATCH_CAPTURE", &file)
                     .env("PORT_D3D12_DISPATCH_INDEX", "0");
+            } else if action == "cached" {
+                let home = dir.join("empty-home");
+                fs::create_dir_all(&home).unwrap();
+                cmd.env("HOME", &home)
+                    .env("PORT_SHADER_BACKEND", "cache-only")
+                    .env("PORT_SHADER_CACHE", home.join("shaders"))
+                    .env("PORT_SHADER_CACHE_FALLBACK", dir.join("shaders"))
+                    .env("METAL_IRCONVERTER_DYLIB", home.join("missing.dylib"))
+                    .env("PATH", &home);
             }
             eprintln!("{}", checked(&mut cmd));
         }
-        let cached = checked(
-            cli(&dir, &file)
-                .arg("--native")
-                .env("PORT_SHADER_CACHE_FALLBACK", dir.join("shaders"))
-                .env("PATH", dir.join("empty-home")),
-        );
-        assert!(cached.contains("producer=native-dxil"), "{cached}");
-        assert_eq!(cached.matches("MATCH\n").count(), 2, "{cached}");
+        // The CLI intentionally fails on any difference from the capture.
+        // The library checks above also cover MSC versions that omit bias.
+        if !case.starts_with("levels/") {
+            let cached = checked(
+                cli(&dir, &file)
+                    .arg("--native")
+                    .env("PORT_SHADER_CACHE_FALLBACK", dir.join("shaders"))
+                    .env("PATH", dir.join("empty-home")),
+            );
+            assert!(cached.contains("producer=native-dxil"), "{cached}");
+            assert_eq!(cached.lines().filter(|l| *l == "MATCH").count(), 2, "{cached}");
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 }

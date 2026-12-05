@@ -17,6 +17,7 @@ use std::fmt::Write;
 
 mod explicit;
 mod gather;
+mod lod;
 pub(super) use explicit::check_sampling;
 pub(super) use gather::declarations as gather_declarations;
 
@@ -147,13 +148,17 @@ impl Shape {
 
     /// MSL argument list for verified sample coordinates. Array expressions
     /// refer to the non-null descriptor as `t.tex` in the enclosing scope.
-    pub(super) fn sample_coords(self, ir: &Shader, ids: &[Id]) -> Result<String> {
+    fn sample_spatial(self, ir: &Shader, ids: &[Id]) -> Result<String> {
         let coords = ids[..self.axes]
             .iter()
             .map(|&id| value(ir, id))
             .collect::<Result<Vec<_>>>()?
             .join(", ");
-        let mut args = self.spatial("float", &coords, "0.5f");
+        Ok(self.spatial("float", &coords, "0.5f"))
+    }
+
+    pub(super) fn sample_coords(self, ir: &Shader, ids: &[Id]) -> Result<String> {
+        let mut args = self.sample_spatial(ir, ids)?;
         self.append_layer(&mut args, ir, ids)?;
         Ok(args)
     }
@@ -236,9 +241,6 @@ pub(super) fn verify(
             }
             if op != 62 && !ir.undef(a[len - 1]) {
                 ir.defined(a[len - 1])?; // optional instruction LOD clamp
-                if s.axes == 1 {
-                    return Err(unsupported("1D sample with per-sample LOD clamp"));
-                }
             }
             s.offsets(ir, &a[6..9])?;
             let sampler = handle(a[1])?;
@@ -252,6 +254,9 @@ pub(super) fn verify(
             plan.access[n].sampled = true;
             let smp = &mut plan.access[sampler];
             smp.read = true;
+            if op != 62 && !ir.undef(a[len - 1]) {
+                smp.instruction_clamp = Some(true);
+            }
             smp.sampler_lod = smp.sampler_lod.max(match op {
                 60 => SamplerLod::Implicit,
                 61 => SamplerLod::InstructionBias,
@@ -427,45 +432,38 @@ pub(super) fn emit(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst, op: u32) 
                 sampler(plan, resource(1))?
             )
             .unwrap();
-            let mut args = dim.sample_coords(ir, &a[2..6])?;
-            let offset = dim.offsets(ir, &a[6..9])?;
-            if op == 62 {
-                writeln!(
-                    s,
-                    "      float lod = {} + as_type<float>(uint(smp.meta));",
-                    v(9)?
-                )
-                .unwrap();
-                if r.mip_guard.is_some() {
-                    args.push_str(", level(pf_project ? 0.0f : lod)");
-                } else {
-                    args.push_str(", level(lod)");
-                }
-            } else if matches!(op, 60 | 61) {
-                args.push_str(", bias(as_type<float>(uint(smp.meta))");
-                if op == 61 {
-                    write!(args, " + {}", v(9)?).unwrap();
-                }
-                args.push(')');
-                // This clamp is view-relative. Descriptor validation rejects
-                // resource clamps that need the missing MostDetailedMip.
-                let clamp = a.len() - 1;
-                if !ir.undef(a[clamp]) {
-                    write!(args, ", min_lod_clamp({})", v(clamp)?).unwrap();
-                }
-            }
-            if !dim.cube {
-                write!(args, ", {}", dim.sample_offset(&offset)).unwrap();
-            }
-            let id = i.result.unwrap();
-            if r.comparison {
-                writeln!(s, "      v{id}.x = t.tex.sample(smp.state, {args});").unwrap();
+            let coords = dim.sample_coords(ir, &a[2..6])?;
+            let suffix = if dim.cube {
+                ")".into()
             } else {
-                writeln!(
-                    s,
-                    "      v{id} = as_type<{vector}>(t.tex.sample(smp.state, {args}));"
-                )
-                .unwrap();
+                format!(", {})", dim.sample_offset(&dim.offsets(ir, &a[6..9])?))
+            };
+            let id = i.result.unwrap();
+            let sample = lod::Sample {
+                dim,
+                dest: if r.comparison { format!("v{id}.x") } else { format!("v{id}") },
+                prefix: format!("t.tex.sample(smp.state, {coords}, "),
+                suffix,
+            };
+            if op == 62 {
+                writeln!(s, "      float lod = {} + as_type<float>(uint(smp.meta));", v(9)?).unwrap();
+                let level = if r.mip_guard.is_some() { "pf_project ? 0.0f : lod" } else { "lod" };
+                sample.emit(s, level, lod::Operation::Level(&format!("level({level})")));
+            } else {
+                let spatial = dim.sample_spatial(ir, &a[2..6])?;
+                let mut bias = "as_type<float>(uint(smp.meta))".to_owned();
+                if op == 61 {
+                    write!(bias, " + {}", v(9)?).unwrap();
+                }
+                let lod = format!("t.tex.calculate_unclamped_lod(smp.state, {spatial}) + {bias}");
+                let clamp = a.len() - 1;
+                if ir.undef(a[clamp]) {
+                    let option = format!("bias({bias})");
+                    let op = if op == 60 { lod::Operation::Implicit(&option) } else { lod::Operation::Bias(&option) };
+                    sample.emit(s, &lod, op);
+                } else {
+                    sample.emit(s, &lod, lod::Operation::Clamped(v(clamp)?));
+                }
             }
         }
         66 => {

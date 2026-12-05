@@ -111,6 +111,7 @@ fn dxbc(b: &legacy::Binding) -> Result<ResourceAccess, String> {
         comparison: false,
         zero_bias: false,
         sampler_lod: Default::default(),
+        instruction_clamp: None,
     })
 }
 
@@ -271,7 +272,7 @@ impl Arguments<'_> {
         }
         if (a.class == Class::Cbv) != matches!(a.kind, Kind::ConstantBuffer { .. })
             || sampler != (a.kind == Kind::Sampler)
-            || a.zero_bias && !sampler
+            || (a.zero_bias || a.instruction_clamp.is_some() || a.sampler_lod != Default::default()) && !sampler
             || a.comparison
                 && !sampler
                 && (a.class != Class::Srv || a.kind.texture_component() != Some(9))

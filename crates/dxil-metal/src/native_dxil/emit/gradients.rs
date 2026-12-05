@@ -1,7 +1,7 @@
 //! Keep the checked lookup, including its null guard, on a complete pixel
 //! quad. Only the original participants commit results. See
 //! `native_dxil/FRAGMENT_GRADIENTS.md` for the source guarantees.
-use super::super::{convergence, graphics, ir::*, texture, unsupported};
+use super::super::{convergence, graphics, ir::*, texture};
 use super::{flow::indented, instruction, msl_type, FragmentGradient, Plan, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -101,15 +101,6 @@ impl Inputs<'_> {
         };
         if !masked && !indexed {
             return Ok(None);
-        }
-        // D3D11.3 §5.9.4.5.4 requires the out-of-bounds value when
-        // the per-sample minimum leaves no mip. Metal can sample the last
-        // permitted mip instead. The slot has no sampler maximum with
-        // which to detect this. Do not extend the existing clamp path.
-        if matches!(opcode, 60 | 61) && !self.ir.undef(*i.args.last().unwrap()) {
-            return Err(unsupported(
-                "quad-wide sample with per-sample LOD clamp requires sampler limits",
-            ));
         }
         let temporary = masked && spatial.iter().any(|&id| self.temporary(id));
         let info = FragmentGradient {

@@ -47,8 +47,8 @@ struct Variant {
 }
 
 /// Prepared PFCDSP replay. Every variant sees the same allocations and
-/// preimages. Compatible variants share heap and root addresses. Only native
-/// R32 depth reads can require a different physical channel swizzle.
+/// preimages. Compatible variants share heap and root addresses. Restore
+/// the physical depth mapping and sampler layout of the selected variant.
 /// Prepare variants before sampling to keep those addresses fixed.
 /// The caller must check all returned bytes before using times.
 pub struct TimedReplay<'a> {
@@ -150,10 +150,28 @@ impl<'a> TimedReplay<'a> {
                     Some(Bound::new(compatible(s, &self.images, &s.slots()?, &self.rs, None)?)?);
             }
             self.started = true;
+            let compatible_layout = v.linear.is_none();
             let bound = v.linear.as_mut().or(self.compatible.as_mut()).expect("live replay arguments");
-            for d in &bound.args.depth_slots {
+            for d in &bound.args.variant_slots {
                 let bytes = if v.native.is_some() { d.native } else { d.recorded };
-                write_slot(&bound.args.heaps[0], d.index, bytes);
+                write_slot(&bound.args.heaps[d.heap], d.index, bytes);
+            }
+            if compatible_layout {
+                if let Some(t) = self.rs.layout().static_samplers {
+                    let va = binding::static_sampler_table_for(&self.rs, v.native.is_some())?
+                        .ok_or("missing static replay samplers")?;
+                    // The shared root is private and the preceding run has
+                    // completed. Native restores the same pointer recorded in
+                    // RootState. MSC sees its own immutable sampler layout.
+                    let offset = t.offset as usize;
+                    if offset + 8 > bound.args.root.0.length() {
+                        return Err("static sampler table outside replay root".into());
+                    }
+                    unsafe {
+                        bound.args.root.0.contents().cast::<u8>().as_ptr()
+                            .add(offset).cast::<u64>().write_unaligned(va);
+                    }
+                }
             }
             submit(&self.queue, None, |e| {
                 for i in &self.images {

@@ -218,6 +218,10 @@ pub struct ResourceAccess {
     /// Check the final sampler slot with `check_descriptor` before submission.
     pub zero_bias: bool,
     pub sampler_lod: SamplerLod,
+    /// Some records the use or proven absence of an instruction MinLOD
+    /// in a shader with native sampler limits and precise mip blending.
+    /// None is a non-sampler or a legacy artifact without that proof.
+    pub instruction_clamp: Option<bool>,
 }
 
 impl ResourceAccess {
@@ -296,6 +300,7 @@ impl ResourceAccess {
             texel_load: false,
             comparison: r.comparison_sampler,
             zero_bias: false,
+            instruction_clamp: (r.kind == ResourceKind::Sampler).then_some(false),
             sampler_lod: if r.kind == ResourceKind::Sampler {
                 SamplerLod::Explicit
             } else {
@@ -351,6 +356,28 @@ impl ResourceAccess {
             return Err(unsupported(
                 "atomic texture requires a live view, format and ShaderAtomic usage check",
             ));
+        }
+        if self.instruction_clamp == Some(true) && slot.metadata >> 32 == 0 {
+            return Err(unsupported("instruction MinLOD needs verified sampler limits"));
+        }
+        self.check_slot(slot)
+    }
+
+    /// Shared MSC tables have no high word. The caller must authenticate
+    /// the original description of the final slot and supply its limits.
+    /// The clamped MSL path defaults to unrestricted isotropic linear mips.
+    pub fn check_shared_sampler(
+        &self,
+        slot: &crate::runtime::DescriptorTableEntry,
+        limits: Option<u32>,
+    ) -> Result<()> {
+        if self.kind != ResourceKind::Sampler || self.instruction_clamp != Some(true)
+            || slot.metadata >> 32 != 0 || self.counter || self.atomic
+        {
+            return Err(invalid("expected a shared sampler slot"));
+        }
+        if !super::sampler::full_linear(limits) || f32::from_bits(slot.metadata as u32) != 0. {
+            return Err(unsupported("instruction MinLOD needs verified full-range linear sampler limits"));
         }
         self.check_slot(slot)
     }
@@ -412,7 +439,7 @@ impl ResourceAccess {
                 }
                 slot.gpu_va != 0
                     && slot.texture_view_id == 0
-                    && high == 0
+                    && (high == 0 || super::sampler::valid(high as u32))
                     && f32::from_bits(low).is_finite()
             }
             kind => {

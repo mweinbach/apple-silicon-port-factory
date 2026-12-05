@@ -25,6 +25,10 @@ const DXIL_V6: u8 = 7;
 // V6 rows followed by one checked link between the sampled view, sampler
 // and level source. Earlier libraries never accept the private root argument.
 const DXIL_V7: u8 = 8;
+// This resource kind, independent of the enclosing plan version, requires
+// an explicit yes/no instruction-clamp proof. Clearing a requirement on a
+// new row cannot make it look like a legacy sampler to any reader.
+const SAMPLER_WITH_LIMITS: u8 = 17;
 const MIP_BYTES: usize = 4 + 9 + 9;
 const SM13_V1: u8 = 13;
 const OPENGL_V1: u8 = 14;
@@ -110,6 +114,7 @@ pub(super) fn put(w: &mut Writer, bindings: &NativeBindings) {
                     K::Raw => (11, 0),
                     K::Structured { stride } => (12, stride),
                     K::ConstantBuffer { bytes } => (13, bytes),
+                    K::Sampler if e.instruction_clamp.is_some() => (SAMPLER_WITH_LIMITS, 0),
                     K::Sampler => (14, 0),
                     K::AccelerationStructure => (16, 0),
                 };
@@ -141,6 +146,11 @@ pub(super) fn put(w: &mut Writer, bindings: &NativeBindings) {
                     .u32(e.flags)
                     .u8(e.comparison as u8
                         | (e.zero_bias as u8) << 1
+                        | match e.instruction_clamp {
+                            None => 0,
+                            Some(false) => 32,
+                            Some(true) => 64,
+                        }
                         | match e.sampler_lod {
                             il::SamplerLod::Unknown => 0,
                             il::SamplerLod::Explicit => 4,
@@ -204,7 +214,8 @@ fn class(r: &mut Reader<'_>) -> Result<DescriptorRangeType, Error> {
 
 fn dxil(r: &mut Reader<'_>, version: u8) -> Result<il::ResourceAccess, Error> {
     let (class, space, register) = (class(r)?, r.u32()?, r.u32()?);
-    let kind = match (r.u8()?, r.u32()?) {
+    let kind_tag = r.u8()?;
+    let kind = match (kind_tag, r.u32()?) {
         // Previously unassigned tags. Old readers reject them as unknown.
         (1, component) if version >= DXIL_V3 => K::Texture1d { component },
         (2, component) => K::Texture2d { component },
@@ -218,6 +229,7 @@ fn dxil(r: &mut Reader<'_>, version: u8) -> Result<il::ResourceAccess, Error> {
         (12, stride) => K::Structured { stride },
         (13, bytes) => K::ConstantBuffer { bytes },
         (14, 0) => K::Sampler,
+        (SAMPLER_WITH_LIMITS, 0) if version >= DXIL_V3 => K::Sampler,
         (16, 0) => K::AccelerationStructure,
         _ => return Err(bad("DXIL binding kind")),
     };
@@ -287,14 +299,22 @@ fn dxil(r: &mut Reader<'_>, version: u8) -> Result<il::ResourceAccess, Error> {
     let depth = class == DescriptorRangeType::Srv && kind.supports_depth();
     // Missing bits include v1/v2 and old v3+ entries. Preserve Unknown on
     // re-encode. Dropping a proof cannot grant permission to apply bias.
-    let sampler_lod = match requirements & !3 {
+    let sampler_lod = match requirements & 28 {
         0 => il::SamplerLod::Unknown,
         4 if sampler => il::SamplerLod::Explicit,
         8 if sampler => il::SamplerLod::Implicit,
         16 if sampler && !comparison => il::SamplerLod::InstructionBias,
         _ => return Err(bad("DXIL sampler LOD requirement")),
     };
-    if comparison && !(sampler || depth)
+    let instruction_clamp = match requirements & !31 {
+        0 => None,
+        32 if sampler_lod != il::SamplerLod::Unknown => Some(false),
+        64 if sampler_lod != il::SamplerLod::Unknown && !comparison
+            && (sampler_lod != il::SamplerLod::Explicit || zero_bias) => Some(true),
+        _ => return Err(bad("DXIL instruction clamp requirement")),
+    };
+    if (kind_tag == SAMPLER_WITH_LIMITS) != instruction_clamp.is_some()
+        || comparison && !(sampler || depth)
         || zero_bias && (!sampler || comparison)
     {
         return Err(bad("DXIL sampling requirements"));
@@ -334,6 +354,7 @@ fn dxil(r: &mut Reader<'_>, version: u8) -> Result<il::ResourceAccess, Error> {
         comparison,
         zero_bias,
         sampler_lod,
+        instruction_clamp,
         class,
         space,
         register,
@@ -563,6 +584,7 @@ mod tests {
             comparison: false,
             zero_bias: false,
             sampler_lod: Default::default(),
+            instruction_clamp: None,
             atomic: false,
             counter: false,
             globally_coherent: false,
@@ -627,6 +649,32 @@ mod tests {
                 w.buf[0] = DXIL_V2;
                 assert_eq!(decode(&w.buf).unwrap(), plan);
             }
+        }
+        for (lod, gradient, clamp, bits) in [
+            (il::SamplerLod::Implicit, false, false, 8 | 32),
+            (il::SamplerLod::InstructionBias, false, true, 16 | 64),
+            (il::SamplerLod::Explicit, true, true, 4 | 2 | 64),
+        ] {
+            let plan = NativeBindings::Dxil(vec![il::ResourceAccess {
+                comparison: false,
+                sampler_lod: lod,
+                zero_bias: gradient,
+                instruction_clamp: Some(clamp),
+                ..sampler.clone()
+            }]);
+            let mut w = Writer::default();
+            put(&mut w, &plan);
+            assert_eq!((w.buf[21], w.buf[48]), (SAMPLER_WITH_LIMITS, bits));
+            assert_eq!(decode(&w.buf).unwrap(), plan);
+            // Lost yes/no proof, lost operation, contradictory bits,
+            // unsupported comparison clamp or non-gradient explicit clamp.
+            for bad in [bits & 31, bits & !28, bits | 96, 8 | 1 | 64, 4 | 64] {
+                w.buf[48] = bad;
+                assert!(decode(&w.buf).is_err(), "requirements {bad}");
+            }
+            w.buf[48] = bits;
+            w.buf[21] = 14;
+            assert!(decode(&w.buf).is_err(), "downgraded sampler kind");
         }
         let sampling = NativeBindings::Dxil(vec![depth, sampler, gradient]);
         let mut samples = Writer::default();

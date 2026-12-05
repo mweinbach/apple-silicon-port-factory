@@ -206,6 +206,27 @@ impl Check {
     ) -> Result<(), String> {
         let a = &self.access;
         let exact = live.written_view(address, a, slot)?;
+        if a.kind == Kind::Sampler {
+            let shared = a.instruction_clamp == Some(true) && slot.metadata >> 32 == 0;
+            if !shared {
+                a.check_descriptor(&slot).map_err(|e| e.to_string())?;
+            }
+            let fact = live.sampler(slot, address)?;
+            if fact.comparison != a.comparison {
+                return Err("sampler comparison mode disagrees with the shader".into());
+            }
+            fact.check_lod(a, self.stage, self.producer, slot.metadata)?;
+            if shared {
+                a.check_shared_sampler(&slot, fact.limits).map_err(|e| e.to_string())?;
+            }
+            if fact.anisotropic && self.requires_isotropic {
+                return Err("cannot prove isotropic filtering for a sampled 1D or 3D view".into());
+            }
+            if let Some(p) = &mut aliases.projection {
+                p.sampler(binding, fact.projectable);
+            }
+            return Ok(());
+        }
         // Non-null texture atomics require the stronger check_atomic_texture
         // below. It includes the compiler's normal slot checks.
         if slot == Slot::NULL || !a.atomic || a.kind.texture_component().is_none() {
@@ -215,20 +236,6 @@ impl Check {
             return Ok(());
         }
         match a.kind {
-            Kind::Sampler => {
-                let fact = live.sampler(slot, address)?;
-                if fact.comparison != a.comparison {
-                    return Err("sampler comparison mode disagrees with the shader".into());
-                }
-                fact.check_lod(a, self.stage, f32::from_bits(slot.metadata as u32))?;
-                if fact.anisotropic && self.requires_isotropic {
-                    return Err("cannot prove isotropic filtering for a sampled 1D or 3D view".into());
-                }
-                if let Some(p) = &mut aliases.projection {
-                    p.sampler(binding, fact.projectable);
-                }
-                return Ok(());
-            }
             Kind::AccelerationStructure => return tlas(slot.gpu_va.into(), live, keep, aliases),
             Kind::ConstantBuffer { .. } => {
                 if slot.metadata > 65536 {

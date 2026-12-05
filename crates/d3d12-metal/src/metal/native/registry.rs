@@ -58,6 +58,34 @@ pub(in crate::metal) fn enabled() -> bool {
         .is_some_and(|b| CompilerPolicy::from_namespace(&b.namespace).is_some())
 }
 
+/// Only a strictly native heap can carry extra sampler words. A mixed
+/// process must preserve the MSC layout for every mutable slot. Private
+/// replay owns its heaps and explicitly restores MSC bytes between variants.
+pub(in crate::metal) fn native_sampler_layout() -> bool {
+    #[cfg(target_os = "macos")]
+    if crate::metal::dispatch_snapshot::registering_native_replay() {
+        return true;
+    }
+    if let Some(bundle) = dxil_metal::precompiled::active() {
+        return bundle.policy() == CompilerPolicy::Native;
+    }
+    static NATIVE: OnceLock<bool> = OnceLock::new();
+    *NATIVE.get_or_init(|| {
+        if std::env::var_os("PORT_SHADER_COMPILER").is_some() {
+            return CompilerPolicy::from_env().ok() == Some(CompilerPolicy::Native);
+        }
+        // Only cache-only players inherit a policy from a loose fingerprint.
+        // An ordinary build may still compile MSC with that variable present.
+        if !cfg!(target_os = "ios")
+            && dxil_metal::BackendKind::from_env() != Some(dxil_metal::BackendKind::CacheOnly)
+        {
+            return false;
+        }
+        crate::metal::env_canonical_or_alias("PORT_SHADER_FINGERPRINT", "AW2_SHADER_FINGERPRINT")
+            .and_then(|s| CompilerPolicy::from_namespace(s.trim())) == Some(CompilerPolicy::Native)
+    })
+}
+
 /// One lease for the backing allocation and all its views. The original
 /// owner unregisters before destruction. A submitted batch may still need
 /// the Metal IDs, pool slots and residency until its queue timeline passes.

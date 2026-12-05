@@ -16,6 +16,7 @@ mod memory;
 pub(crate) mod mesh;
 mod metadata;
 pub mod mip;
+pub mod sampler;
 mod optimize;
 mod precision;
 mod raster_order;

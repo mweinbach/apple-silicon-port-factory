@@ -16,7 +16,7 @@ mod validate;
 mod views;
 
 pub use registry::AliasingBarrier;
-pub(super) use registry::RecordedResource;
+pub(super) use registry::{native_sampler_layout, RecordedResource};
 
 #[cfg(target_os = "macos")]
 pub(super) use views::sampler_fact;

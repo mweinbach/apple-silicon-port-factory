@@ -562,7 +562,10 @@ pub(crate) fn static_sampler_desc(s: &StaticSampler) -> super::views::SamplerDes
     }
 }
 
-struct SamplerTables(RwLock<HashMap<u128, (Retained<MtlBuffer>, u64)>>);
+// Private native replay can share a root signature with the reference
+// converter. Their immutable tables must never share a layout by accident.
+type SamplerKey = (u128, bool);
+struct SamplerTables(RwLock<HashMap<SamplerKey, (Retained<MtlBuffer>, u64)>>);
 unsafe impl Send for SamplerTables {}
 unsafe impl Sync for SamplerTables {}
 static STATIC_TABLES: OnceLock<SamplerTables> = OnceLock::new();
@@ -570,44 +573,48 @@ static STATIC_TABLES: OnceLock<SamplerTables> = OnceLock::new();
 /// Read the immutable slot actually bound by this root image, in declaration order.
 pub(super) fn static_sampler_slot(hash: u128, va: u64, index: u32) -> Option<DescriptorTableEntry> {
     let tables = STATIC_TABLES.get()?.0.read().unwrap();
-    let (buf, base) = tables.get(&hash)?;
+    let (buf, _) = [false, true].into_iter()
+        .filter_map(|native| tables.get(&(hash, native)))
+        .find(|(_, base)| *base == va)?;
     let offset = index as usize * size_of::<DescriptorTableEntry>();
-    if *base != va || offset + size_of::<DescriptorTableEntry>() > buf.length() {
+    if offset + size_of::<DescriptorTableEntry>() > buf.length() {
         return None;
     }
     Some(unsafe { buf.contents().cast::<DescriptorTableEntry>().as_ptr().add(index as usize).read_unaligned() })
 }
 
 thread_local! {
-    /// Lock-free thread-local cache of `(RootSignature::hash() -> static sampler table GPU VA)`.
+    /// Lock-free cache of static table addresses by signature hash and sampler layout.
     /// Entries live for the process lifetime and are never mutated or evicted.
-    static SAMPLER_VA_TLS: RefCell<HashMap<u128, u64>> = RefCell::new(HashMap::new());
+    static SAMPLER_VA_TLS: RefCell<HashMap<SamplerKey, u64>> = RefCell::new(HashMap::new());
 }
 
 /// GPU address of the root signature's static sampler table (one
 /// `IRDescriptorTableEntry` per sampler, declaration order), created once
 /// per root signature and kept for the process lifetime.
 pub fn static_sampler_table(rs: &RootSignature) -> Result<Option<u64>, String> {
+    static_sampler_table_for(rs, super::native::native_sampler_layout())
+}
+
+pub(super) fn static_sampler_table_for(rs: &RootSignature, native: bool) -> Result<Option<u64>, String> {
     let samplers = &rs.desc().static_samplers;
     if samplers.is_empty() {
         return Ok(None);
     }
-    let hash = rs.hash();
-    if let Some(va) = SAMPLER_VA_TLS.with(|c| c.borrow().get(&hash).copied()) {
+    let key = (rs.hash(), native);
+    if let Some(va) = SAMPLER_VA_TLS.with(|c| c.borrow().get(&key).copied()) {
         return Ok(Some(va));
     }
     let t = STATIC_TABLES.get_or_init(|| SamplerTables(RwLock::new(HashMap::new())));
-    if let Some(&(_, va)) = t.0.read().unwrap().get(&hash) {
+    if let Some(&(_, va)) = t.0.read().unwrap().get(&key) {
         SAMPLER_VA_TLS.with(|c| {
-            c.borrow_mut().insert(hash, va);
+            c.borrow_mut().insert(key, va);
         });
         return Ok(Some(va));
     }
     let mut bytes = Vec::with_capacity(samplers.len() * 24);
     for s in samplers {
-        let st = super::views::sampler_state(&static_sampler_desc(s))?;
-        let id: u64 = unsafe { std::mem::transmute::<MTLResourceID, u64>(st.gpuResourceID()) };
-        bytes.extend_from_slice(&DescriptorTableEntry::sampler(id, s.mip_lod_bias).to_bytes());
+        bytes.extend_from_slice(&super::views::sampler_entry_for(&static_sampler_desc(s), native)?);
     }
     let d = super::device().ok_or("no device")?;
     let b = d
@@ -620,28 +627,29 @@ pub fn static_sampler_table(rs: &RootSignature) -> Result<Option<u64>, String> {
     unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), b.contents().as_ptr() as *mut u8, bytes.len()) };
     b.setLabel(Some(&objc2_foundation::NSString::from_str("port static samplers")));
     let mut m = t.0.write().unwrap();
-    let va = if let Some(&(_, existing_va)) = m.get(&hash) {
+    let va = if let Some(&(_, existing_va)) = m.get(&key) {
         existing_va
     } else {
         d.add_resident(ProtocolObject::from_ref(&*b));
         let a = b.gpuAddress();
-        m.insert(hash, (b, a));
+        m.insert(key, (b, a));
         a
     };
     drop(m);
     SAMPLER_VA_TLS.with(|c| {
-        c.borrow_mut().insert(hash, va);
+        c.borrow_mut().insert(key, va);
     });
     Ok(Some(va))
 }
 
 /// Copy the exact immutable table used by the compatible shader, in declaration order.
 pub(super) fn static_sampler_entries(rs: &RootSignature) -> Result<(u64, Vec<DescriptorTableEntry>), String> {
-    let Some(va) = static_sampler_table(rs)? else {
+    let native = super::native::native_sampler_layout();
+    let Some(va) = static_sampler_table_for(rs, native)? else {
         return Ok((0, Vec::new()));
     };
     let tables = STATIC_TABLES.get().unwrap().0.read().unwrap();
-    let (buffer, _) = tables.get(&rs.hash()).ok_or("missing static sampler table")?;
+    let (buffer, _) = tables.get(&(rs.hash(), native)).ok_or("missing static sampler table")?;
     // SAFETY: static_sampler_table initialized these repr(C) entries once in shared
     // storage. The cache retains the buffer permanently and never changes its contents.
     let entries = unsafe {
@@ -758,11 +766,17 @@ impl RootState {
     /// `SetXxxRootSignature`: a different root signature resets all root
     /// arguments; setting the current one again keeps them.
     pub fn set_root_signature(&mut self, rs: Arc<RootSignature>) -> Result<(), String> {
+        self.set_root_signature_for(rs, super::native::native_sampler_layout())
+    }
+
+    // Private replay builds fresh root states for a particular layout,
+    // independently of the process compiler policy.
+    pub(super) fn set_root_signature_for(&mut self, rs: Arc<RootSignature>, native: bool) -> Result<(), String> {
         if self.rs.as_ref().is_some_and(|c| Arc::ptr_eq(c, &rs)) {
             return Ok(());
         }
         let mut args = rs.layout().new_argument_buffer();
-        if let Some(t) = static_sampler_table(&rs)? {
+        if let Some(t) = static_sampler_table_for(&rs, native)? {
             args.set_static_sampler_table(rs.layout(), t);
         }
         let mut mask = 0u64;
