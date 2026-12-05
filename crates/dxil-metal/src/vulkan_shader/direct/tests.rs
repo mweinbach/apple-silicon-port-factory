@@ -69,6 +69,7 @@ fn authored(kind: u32, wgsl: &str) -> StageRequest {
     let options = spv::Options {
         lang_version: (1, 3),
         flags: spv::WriterFlags::empty(),
+        zero_initialize_workgroup_memory: spv::ZeroInitializeWorkgroupMemoryMode::None,
         ..Default::default()
     };
     stage(
@@ -92,6 +93,8 @@ fn ordinary_compute_keeps_stock_support_and_checks_replay_metadata() {
         size: 4,
     });
     let a = compile_program(&r).unwrap().remove(0);
+    assert!(a.submission_size(true).is_err());
+    assert_eq!(a.submission_size(false).unwrap(), a.words.len() * 4);
     assert_eq!(a.info.workgroup, Some([4, 2, 1]));
     assert_eq!(a.info.used_bindings, [(0, 3), (0, 7)]);
     assert!(source(&a).contains("[[buffer(3)]]"));
@@ -162,15 +165,7 @@ fn pair_uses_locations_in_stage_order_and_declines_mismatches() {
 fn shared_kernel() -> ProgramRequest {
     let mut r = request(vec![authored(
         COMPUTE,
-        "
-        struct Data { p: vec4u, tail: array<vec3u> }
-        @group(0) @binding(9) var<storage, read_write> data: Data;
-        var<workgroup> lanes: array<u32,4>;
-        @compute @workgroup_size(4) fn main(@builtin(local_invocation_index) i: u32) {
-            lanes[i] = arrayLength(&data.tail) + i;
-            workgroupBarrier();
-            data.p[i] = lanes[3u - i];
-        }",
+        include_str!("../../../tests/fixtures/vulkan_lengths.wgsl"),
     )]);
     r.sets = vec![vec![descriptor(9, 7, COMPUTE), descriptor(1, 6, COMPUTE)]];
     r
@@ -195,6 +190,20 @@ fn runtime_lengths_follow_metal_slots_and_shared_storage_is_static() {
     r.driver.metadata_version = 1;
     r.sets[0][1].count = 29;
     assert!(compile_program(&r).is_err());
+}
+
+#[test]
+fn inactive_argument_descriptors_take_ids_without_exhausting_discrete_slots() {
+    let mut r = shared_kernel();
+    r.sets[0].extend((10..60).map(|binding| descriptor(binding, 7, COMPUTE)));
+    r.sets[0].extend((60..85).map(|binding| descriptor(binding, 0, COMPUTE)));
+    r.sets[0][1].count = 42;
+    assert!(compile_program(&r).is_err());
+    r.driver.argument_buffers = true;
+    let stage = compile_program(&r).unwrap().remove(0);
+    assert_eq!(stage.info.used_bindings, [(0, 9)]);
+    assert_eq!(driver_bindings(&r, 0, &stage.info).unwrap()[1][2], 43);
+    assert!(source(&stage).contains("pf_mvk_sizes_0[43]"));
 }
 
 #[test]
@@ -277,26 +286,118 @@ fn build_external_direct_programs_when_configured() {
         .sets
         .push(vec![descriptor(0, 7, COMPUTE), descriptor(1, 6, COMPUTE)]);
     particles.stages[0].specialization.push((0, 4));
+    let mut forces = request(vec![read(
+        COMPUTE,
+        "compute_nbody/glsl/particle_calculate.comp.spv",
+    )]);
+    forces.sets = particles.sets.clone();
+    forces.stages[0].specialization = vec![
+        (0, 4),
+        (1, 4),
+        (2, 0.25f32.to_bits()),
+        (3, 1f32.to_bits()),
+        (4, 1f32.to_bits()),
+    ];
+    let mut dynamic = request(vec![authored(
+        COMPUTE,
+        include_str!("../../../tests/fixtures/vulkan_dynamic.wgsl"),
+    )]);
+    dynamic.sets = vec![
+        vec![descriptor(1, 3, COMPUTE), descriptor(6, 8, COMPUTE)],
+        vec![descriptor(5, 9, COMPUTE)],
+    ];
+    let mut raster = request(vec![
+        authored(
+            VERTEX,
+            include_str!("../../../tests/fixtures/vulkan_raster_vertex.wgsl"),
+        ),
+        authored(
+            FRAGMENT,
+            include_str!("../../../tests/fixtures/vulkan_raster_fragment.wgsl"),
+        ),
+    ]);
+    let g = raster.graphics.as_mut().unwrap();
+    g.colors.push(37);
+    g.bindings.push(VertexBinding {
+        binding: 3,
+        stride: 32,
+        rate: 0,
+    });
+    g.attributes = vec![
+        VertexAttribute {
+            location: 0,
+            binding: 3,
+            format: 103,
+            offset: 0,
+        },
+        VertexAttribute {
+            location: 1,
+            binding: 3,
+            format: 103,
+            offset: 12,
+        },
+    ];
+    raster.sets.push(vec![descriptor(5, 7, VERTEX | FRAGMENT)]);
     let mut target = MetalTarget::macos(14, 0);
     target.msl = MslCompileOptions::legacy_msl31();
     let tools = MetalToolchain::discover(target).unwrap();
-    for (name, r) in [
+    for (name, mut r) in [
         ("triangle", triangle),
         ("imgui", imgui),
         ("separate", separate),
         ("particles", particles),
+        ("forces", forces),
         ("shared", shared_kernel()),
+        ("dynamic", dynamic),
+        ("raster", raster),
     ] {
-        for stage in compile_program(&r).unwrap_or_else(|e| panic!("{name}: {e}")) {
-            if name == "particles" {
-                assert_eq!(stage.info.workgroup, Some([4, 1, 1]));
+        for args in [false, true] {
+            r.driver.argument_buffers = args;
+            for stage in compile_program(&r).unwrap_or_else(|e| panic!("{name}: {e}")) {
+                if name == "particles" {
+                    assert_eq!(stage.info.workgroup, Some([4, 1, 1]));
+                }
+                let text = source(&stage);
+                let lib = tools
+                    .compile(&text)
+                    .unwrap_or_else(|e| panic!("{name}: {e}\n{text}"));
+                assert!(lib.starts_with(b"MTLB"));
+                eprintln!(
+                    "{name} args={args} {:?} MTLB bytes={}",
+                    stage.info,
+                    lib.len()
+                );
             }
-            let text = source(&stage);
-            let lib = tools
-                .compile(&text)
-                .unwrap_or_else(|e| panic!("{name}: {e}\n{text}"));
-            assert!(lib.starts_with(b"MTLB"));
-            eprintln!("{name} {:?} MTLB bytes={}", stage.info, lib.len());
         }
     }
+}
+
+#[test]
+fn argument_layout_counts_other_stages_and_checks_dynamic_indices() {
+    let mut r = shared_kernel();
+    r.driver.argument_buffers = true;
+    let earlier = descriptor(4, 8, VERTEX);
+    r.sets.push(vec![]);
+    r.sets[0].push(earlier);
+    r.sets[0][0].kind = 9;
+    let stage = compile_program(&r).unwrap().remove(0);
+    assert_eq!(stage.info.sizes_buffer, None);
+    assert_eq!(
+        driver_bindings(&r, 0, &stage.info).unwrap(),
+        [
+            [u32::MAX, u32::MAX, 30, u32::MAX, u32::MAX],
+            [0, 9, 3, u32::MAX, u32::MAX],
+            [u32::MAX, 1, 0, 9, 1],
+        ]
+    );
+    let msl = source(&stage);
+    assert!(
+        msl.contains("pf_mvk_offsets[1]") && msl.contains("pf_mvk_sizes_0[3]"),
+        "{msl}"
+    );
+    let mut stale = stage.info;
+    stale.sizes_buffer = Some(29);
+    assert!(driver_bindings(&r, 0, &stale).is_err());
+    r.driver.metadata_version = 0;
+    assert!(compile_program(&r).is_err());
 }

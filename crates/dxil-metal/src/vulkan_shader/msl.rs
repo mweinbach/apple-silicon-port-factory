@@ -462,7 +462,7 @@ pub fn compile_moltenvk_msl(
     }
     let result = translated.translation();
     let metal_entry = result.metal_function_name.clone();
-    if result.msl_source.contains('\0')
+    if !translated.requirements().is_empty()
         || metal_entry.is_empty()
         || result.reflection.needs_function_constants
     {
@@ -470,15 +470,7 @@ pub fn compile_moltenvk_msl(
             "invalid direct MSL source or unresolved entry".into(),
         ));
     }
-    let mut bytes = result.msl_source.as_bytes().to_vec();
-    bytes.push(0);
-    bytes.resize(bytes.len().next_multiple_of(4), 0);
-    let mut code = vec![0x1996_0412]; // kMVKMagicNumberMSLSourceCode
-    code.extend(
-        bytes
-            .chunks_exact(4)
-            .map(|b| u32::from_le_bytes(b.try_into().unwrap())),
-    );
+    let code = source_envelope(&result.msl_source)?;
     Ok(MoltenVkMsl {
         words: code,
         metal_entry,
@@ -488,4 +480,20 @@ pub fn compile_moltenvk_msl(
         removed_dead_instructions: cleanup.removed_dead_instructions,
         optimization: translated.optimization(),
     })
+}
+
+pub(super) fn source_envelope(source: &str) -> Result<Vec<u32>, Failure> {
+    if source.is_empty() || source.contains('\0') {
+        return Err(Failure::Compiler("invalid MSL text".into()));
+    }
+    let mut bytes = source.as_bytes().to_vec();
+    bytes.push(0);
+    bytes.resize(bytes.len().next_multiple_of(4), 0);
+    let mut words = vec![super::MSL_SOURCE];
+    words.extend(
+        bytes
+            .chunks_exact(4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap())),
+    );
+    Ok(words)
 }
