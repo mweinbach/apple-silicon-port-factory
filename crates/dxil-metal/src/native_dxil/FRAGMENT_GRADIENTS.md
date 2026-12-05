@@ -71,19 +71,21 @@ licenses a wave broadcast.
   previously served lanes. Only a participating lane can supply an address.
   The ordinary null test is now quad-wide too. Descriptor bounds, residency,
   view compatibility and the root layout retain their usual checks.
-* The lookup uses the existing texture emitter. Keeping implicit sampling
-  preserves the hardware footprint and filtering, including sampler bias.
-  For comparison sampling the supported float line and 2D views, including
-  arrays, use Metal depth views and a scalar result.
+* The shared texture emitter computes the footprint with the participating
+  quad. Depending on the operation and final sampler it can use the hardware
+  lookup or select levels and taps explicitly. Supported comparison lookups
+  use Metal depth views and a scalar result.
 
-Sampler LOD clamps remain part of the actual sampler. Widened samples
-decline an additional **instruction** minimum LOD. D3D11.3 §5.9.4.5.4
-requires an out-of-bounds value if the permitted interval becomes empty.
-For example, on an M3 Ultra, Metal sampled mip 0 with sampler maximum 0
-and instruction minimum 2. The descriptor slot carries no sampler maximum
-to detect this case. The pre-existing uniform `Sample` and `SampleBias`
-path still forwards that operand to Metal. Its empty-range case remains
-outside this work.
+For both uniform and widened `Sample` and `SampleBias`, an instruction minimum
+can exceed the maximum allowed by the sampler or view. D3D11.3 §5.9.4.5.4
+requires an out-of-bounds value in that case. In a direct Metal test on M3
+Ultra, sampler maximum 0 and instruction minimum 2 still sampled mip 0.
+The compiler records the instruction clamp and tests the interval. An empty
+interval uses an out-of-range read on the actual view to preserve mapped
+component defaults. Null resources have a separate result. Comparison
+instructions with a minimum still decline. See the
+[sampler contract](../../../d3d12-metal/NATIVE_SAMPLER_LOD.md) for the
+native slot encoding, compatibility checks and restrictions on older plans.
 
 The lowering uses Metal quad votes, broadcasts, derivatives, depth sampling and
 post-discard helper execution as described in the

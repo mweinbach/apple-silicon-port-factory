@@ -7,7 +7,7 @@ A rejection leaves the requested shader and compiler policy unchanged.
 
 ## Recording and submission
 
-`CommandList::record_native_bindings(compute, rs, shaders, patches)` is the
+`CommandList::record_native_bindings(kind, rs, shaders, patches)` is the
 crate-internal hook for a complete stage group. Call it before encoding work,
 with the root signature used to build the pipeline and the actual compiled
 stages. The ordinary draw and indexed draw paths include VS and PS. Emulated
@@ -32,9 +32,13 @@ asynchronous commit worker.
 | `try_submit_prepared`, `try_execute_command_lists` | `Err(String)` instead of an `ExecuteResult` |
 | Existing submission methods | Log the error and preserve timeline progress with an empty submission. The list result reports zero submitted buffers. `take_submission_error()` consumes the most recent such rejection. |
 
-These results cover admission. GPU completion and device errors still use
-the renderer's normal timeline and feedback mechanisms. Bypassing the renderer
-and committing its Metal command buffer directly bypasses admission.
+These results cover rejection before commit. Some native operations also
+check a value on the GPU. Wait for completion and consume the submission
+error before trusting the result. The guest path uses
+`try_submit_prepared_with_native_fault` to deliver a failure before dependent
+queue signals. Already submitted work can have side effects. A failed GPU
+check has no rollback guarantee. Committing a Metal command buffer outside
+the renderer bypasses these checks.
 
 Repairing a rejected batch and retrying is supported. A successful native
 recording can be committed once. On the tested device Metal validation aborts
@@ -120,14 +124,23 @@ Reference-only processes keep the existing optional view pool behavior.
 
 ## What the checks establish
 
-* Every potentially selected slot must be valid. This includes bounded dynamic
-  and nonuniform selections, overlapping requirements, and direct resource and
-  sampler heaps. A rebased constant or a compiler-proved finite range can fit
-  inside an unbounded D3D declaration. A compiler-proved selector may also
-  use an initialized inline root word that no indirect argument can patch.
-  The selected view still passes the same final checks. A selection with
-  no proved upper bound is declined. Scanning the remaining heap could touch
-  unrelated volatile bytes.
+* Ordinarily, every potentially selected slot must be valid. This includes
+  bounded dynamic and nonuniform selections, overlapping requirements,
+  and direct resource and sampler heaps. A rebased constant or a proved
+  finite range can fit inside an unbounded D3D declaration. A selector can
+  also use an initialized inline root word that no indirect argument can
+  patch. Without a proved upper bound the renderer declines. Scanning the
+  remaining heap could touch unrelated volatile bytes.
+* Some compiler plans carry additional proofs. The renderer checks the
+  final bindings, supplies private arguments where needed and consumes a
+  GPU report. See the contracts for [sampled mips](../../crates/d3d12-metal/NATIVE_MIP_PROJECTION.md),
+  [inactive SRVs](../../crates/d3d12-metal/NATIVE_INACTIVE_SRVS.md),
+  [indexed raw loads](../../crates/d3d12-metal/NATIVE_INDEXED_RAW.md) and
+  [indexed textures](../../crates/d3d12-metal/NATIVE_INDEXED_TEXTURE.md).
+  A guard covers only its marked operations. Preserve the physical extent,
+  every other consumer's checks and the distinction between a compatible
+  explicit null and a slot with no tracked write. A successful execution
+  proves nothing about the next selection on the same pipeline.
 * Submitters may update volatile descriptors up to submission. Keep all candidate
   slots stable until completion and obey any stronger static declarations.
   See [Root Signature 1.1](https://learn.microsoft.com/en-us/windows/win32/direct3d12/root-signature-version-1-1).
@@ -146,13 +159,15 @@ Reference-only processes keep the existing optional view pool behavior.
   range cannot stand in for a longer requested view. Raw and structured
   pointer loads cannot apply a component remap. These views require the
   identity mapping, including the legacy zero spelling.
-* The 24 bytes omit some creation facts. Use the renderer's view constructors.
-  Byte copies retain their meaning. Conflicting interpretations of identical
-  bytes within a class are rejected conservatively for that live allocation.
-  A zeroed final slot carries no history of an earlier creation error. Diagnose
-  such errors at the creation call too. Set the compiler or cache profile before
-  creating resources. Native-capable runs track these extra facts without
-  initializing a converter. Reference-only queues do no descriptor scans.
+* The 24 bytes omit some creation facts. The D3D12 bridge uses
+  [managed resource heaps](../../crates/d3d12-metal/src/metal/native/registry/resource_heap.rs).
+  A tracked write and its descriptor copies carry the exact view and
+  allocation generation, including a separate counter owner where needed.
+  A late edit must agree with the final bytes. Failed writes, retirement,
+  partial overwrites and untracked ambiguous addresses cannot supply this
+  proof. Use the managed writers and copy routines together. Keep the
+  compiler or cache profile fixed from before resource creation. Native
+  tracking does not need a converter. Reference-only queues skip admission.
 * A root address has no descriptor length. Admission proves live backing for
   the declared constant buffer or the first complete raw/structured element.
   Code supplying a root address remains responsible for all dynamic accesses.
@@ -168,9 +183,11 @@ Reference-only processes keep the existing optional view pool behavior.
   See [R32 depth reads](../../crates/d3d12-metal/NATIVE_R32_DEPTH.md) for
   ordinary color channel defaults. Native DXIL compute also checks D32S8
   depth comparisons and unsigned stencil loads against the specific plane
-  view published to the GPU. Explicit gradients check
-  the final zero-bias requirement. The runtime currently declines nonzero
-  sampler bias even for other operations pending independent parity.
+  view published to the GPU. Check the actual
+  [filter, bias, mip limits and sampler proof](../../crates/d3d12-metal/NATIVE_SAMPLER_LOD.md).
+  A late edit may select a different state already available when the
+  operation was encoded. Re-record if it introduces an unseen state.
+  See the [visibility test](../../crates/d3d12-metal/NATIVE_SAMPLER_VISIBILITY.md).
 * Typed buffer interlocked operations require a matching, exact R32_UINT or
   R32_SINT UAV range. The emitted device-word path can safely share storage
   with other proved atomic word accesses. The runtime uses the compiler's
@@ -220,33 +237,18 @@ changes a sampler after close, verifies rejection before any writes, then
 repairs the slot, releases the source heap and checks every output channel.
 On the M3 Ultra the two borders had identical descriptor bytes.
 
-## Reusing a placed texture
+## Reusing placed storage
 
-A game can allocate multiple [D3D placed resources](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12device-createplacedresource)
-over the same bytes in a [Metal placement heap](https://developer.apple.com/documentation/metal/mtlheaptype/placement).
-An ordinary direct dispatch identifies its textures by object ID. If the
-shader cannot reach an acceleration structure, submission can check all
-reachable placements together. It compares whole backing intervals per heap,
-including every candidate in dynamic ranges and the actual descriptors at
-submission. Distinct reachable allocations must be disjoint, even for two
-reads. Multiple views of one allocation still undergo the view and access
-checks above. The queue repeats this test for each dispatch, including objects
-already held by the submission.
+The [placement checks](NATIVE_PLACED_RESOURCES.md) cover whole backing
+intervals and command order. Two live objects can occupy the same bytes at
+different points in an ordered submission. Distinct overlapping placements
+cannot be operands of the same operation, even for two reads. Multiple views
+of one allocation still need compatible accesses. Use the exact tracked
+owner where the API names one. A bare GPU address must resolve uniquely.
+The caller still owns D3D synchronization and initialization. Final API
+release prevents new admission even when a prior submission pins the object.
 
-A dormant texture can therefore share space with a live one. The caller must
-still synchronize alias transitions and initialize data as D3D requires.
-The check cannot establish this across submissions or queues. Buffer addresses
-can be ambiguous, so a buffer flagged for aliasing still fails. Graphics,
-indirect or predicated work and ray operations can reach other resources and
-keep the conservative rejection of flagged placements.
-
-The [placement test](../../crates/d3d12-metal/tests/gpu_native_bindings/atomics/placed.rs)
-switches two regions between direct dispatches with a full barrier. A late
-edit makes the second dispatch collide. Neither output changes until the
-descriptor is repaired and the same list is submitted successfully. The
-indirect control rejects the same flagged allocations.
-
-## Packed R11G11B10_FLOAT read and write
+## R11G11B10_FLOAT and R32G32_FLOAT read and write
 
 Apple's [Metal feature tables](https://developer.apple.com/metal/Metal-Feature-Set-Tables.pdf)
 list writes for ordinary RG11B10Float textures. The texture-buffer table lists
@@ -257,9 +259,9 @@ same UAV really needs `access::read_write`. A write-only handle cannot express
 that load. Reinterpreting storage as R32_UINT would require a compatible view,
 explicit conversion and separate alias checks.
 
-There is one measured exception. Native DXIL compute may use a single table
+Two ordinary texture formats have device measurements. Native DXIL compute may use a single table
 slot that both loads and stores a whole, single-mip, single-sample, non-array
-2D float UAV with matching packed storage. The renderer checks the **execution**
+2D float UAV with matching RG11B10Float or RG32Float storage. The renderer checks the **execution**
 device at submission, including on cache-only players. It requires Tier 2 and
 the exact identity `Apple M3 Ultra | Version 27.3 (Build 26C5047e)` on arm64
 macOS. An unknown build, localized identity mismatch or unproved view fails
@@ -271,7 +273,8 @@ existing limits. Microsoft defines this as an
 To qualify another execution device, run the independent reference test below
 and the native test with a candidate identity locally. Require exact guarded
 readback on that device under Metal validation, both fresh and cache-only.
-Retain the unsupported-device and invalid late-view controls. The fixture
+Retain the unsupported-device and invalid late-view controls. The [fixture](../../crates/d3d12-metal/tests/gpu_native_bindings/packed.rs)
+checks RG32Float channel defaults and readback separately. For RG11B10Float it
 checks packed words, both loads around the store, default alpha and neighboring
 pixels. Its vectors cover negative clamp, finite overflow, infinity,
 subnormals and NaN classification. Replacing the final slot with a partial mip

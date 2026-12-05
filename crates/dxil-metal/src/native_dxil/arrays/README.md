@@ -98,8 +98,9 @@ such proof need tag 6. Older records keep their conservative intervals.
 * A `comparison` sampler requires a live comparison filter and matching
   predicate. Its texture requires an identity-mapped Depth32Float view.
   Check those properties for every candidate, including table and direct
-  samplers in the same heap. Explicit gradients set `zero_bias` on their
-  sampler. Its final slot must contain zero bias.
+  samplers in the same heap. Older `zero_bias` rows still require zero in
+  the final slot. Current gradients carry an explicit
+  [sampler LOD contract](../../../../d3d12-metal/NATIVE_SAMPLER_LOD.md).
 * Union read, write, atomic, sampling and texel access across overlapping
   selections and actual resource aliases. Retain residency and barriers.
   For ordinary UAV textures and hardware typed buffer views, `needs_texture_read_write(&stage_access)`

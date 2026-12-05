@@ -62,11 +62,16 @@ loads, uses safe math and honors separate sampler bias.
   use guarded blocks. For group rendezvous and fragment gradients the
   [convergence checks](../../../../docs/design/NATIVE_DXIL_CONVERGENCE.md)
   require matching source iterations and preserve the original sites.
-  A missing phi input is omitted only after proving it cannot be observed
-  on that edge.
+  A dead incoming value may be omitted. For supported live `undef` edges,
+  the compiler chooses and records bits and keeps subsequent effects. See
+  [PHI inputs](../../../../docs/design/NATIVE_DXIL_PHI_REFINEMENT.md),
+  [workgroup synchronization](../../../../docs/design/NATIVE_DXIL_COMPUTE_SYNCHRONIZATION.md)
+  and [fragment gradients](FRAGMENT_GRADIENTS.md). Inspect
+  `NativeTranslation::source_notes()` for source choices and assumptions.
 - Compute operations include thread and group IDs, scalar Boolean, 32-bit
   integer and float operations, comparisons, casts, bit operations, dot
   products, selected math intrinsics and legacy packed half conversions.
+  See [precision](PRECISION.md) for additional scalar and storage rules.
   Explicit denormal modes, unsupported precision/feature flags, live
   undefined operands and unimplemented intrinsics decline. The packed
   conversion uses bit operations for round-toward-zero and signed subnormals.
@@ -109,9 +114,14 @@ padding, register spaces and visibility. Root descriptors are GPU addresses.
 Inline constants occupy exactly the stated number of words. A referenced row
 must fit and have a known index.
 
-Before submitting, establish all of the following for the actual bindings.
-If any required property is unknown, decline that variant. Enforce the same
-checks for a previously compiled library.
+The ordinary submission checks follow. Cached libraries need the same
+evidence as fresh builds. Some plans additionally require private arguments
+or GPU checks. The renderer documents [mip views](../../../d3d12-metal/NATIVE_MIP_PROJECTION.md),
+[inactive reads](../../../d3d12-metal/NATIVE_INACTIVE_SRVS.md),
+[indexed buffers](../../../d3d12-metal/NATIVE_INDEXED_RAW.md) and
+[indexed textures](../../../d3d12-metal/NATIVE_INDEXED_TEXTURE.md).
+Honor each plan's root layout, final view checks and completion reports.
+Decline a variant if its required host contract is unavailable.
 
 1. Resolve each potentially accessed slot, including static samplers. Call
    `ResourceAccess::check_descriptor` on the final, stable bytes of every
@@ -138,14 +148,15 @@ checks for a previously compiled library.
 4. Check the actual sampler, including addressing, representable border,
    min/mag/mip filters, clamps and reduction mode. The slot contains an
    opaque state ID and a separate finite mip bias. Apply the bias exactly
-   once. Null samplers decline. The following two extra booleans must survive
-   serialization and any merging of possible accesses.
+   once. Null samplers decline. Preserve the following facts through
+   serialization and merging of possible accesses.
 
 | Access fact | Required evidence |
 |---|---|
 | `comparison` on an SRV | For every non-null slot require an identity-mapped, shader-readable Metal `Depth32Float` view with the correct D3D depth aspect, 2D or 2D array shape, slices and levels. Reject ordinary `R32Float` color views. |
 | `comparison` on a sampler | Require D3D comparison filtering and the matching Metal comparison predicate, addressing, clamps and filter state. Ordinary sampling needs a non-comparison sampler. Reconstruct the state from trusted creation facts. The opaque ID alone is insufficient. |
 | `zero_bias` on a sampler | Require positive or negative zero in the final slot and no independent bias in the Metal state. `check_descriptor` rejects a nonzero encoded bias. The compiler also checks known static bias. |
+| `sampler_lod` and `instruction_clamp` | Check the operations proved for this sampler and the limits encoded for this heap. Keep older plans within their original restrictions. |
 
 `SampleCmpLevelZero` marks **both** the sampler and the depth SRV. It starts
 at level zero, applies the separate bias, and filters comparison results.
@@ -155,10 +166,11 @@ Other depth fetch components decline. Metadata sampler kind 1 and bit 15 of a
 sampler annotation must agree. On direct heap paths this bit must be decoded
 for samplers independently of UAV counter semantics, or the case must decline.
 
-`SampleGrad` uses explicit per-invocation 2D gradients. It marks its ordinary
-sampler `zero_bias` because this Metal operation cannot also consume the
-separate bias. A per-sample clamp declines because the available interval can
-be empty. Both operations currently require 2D or 2D array float declarations.
+`SampleGrad` supplies explicit per-invocation gradients. The
+[sampler LOD rules](../../../d3d12-metal/NATIVE_SAMPLER_LOD.md) describe
+how the native path applies bias, filters across levels and handles an
+empty interval. Check [visibility](../../../d3d12-metal/NATIVE_SAMPLER_VISIBILITY.md)
+when a table changes after encoding.
 Keep conflicting requirements on overlapping ranges distinct and reject
 incompatible uses. Never infer a depth view or comparison state from the
 numeric component code alone.
@@ -256,7 +268,11 @@ native_gpu case::dispatch_from_manifest
 gpu case::compare_from_manifest
 ```
 
-## Standalone evidence, 2026-12-04
+## Earlier standalone compute evidence, 2026-12-04
+
+These counts describe the original compute milestone. Use the
+[kit capture check](../../../../docs/SHADER_KIT.md#check-a-direct3d-capture)
+for current standalone functions and complete pipeline recipes.
 
 These counts cover the compute compiler here before separately developed
 stage, storage, wave, typed-buffer and descriptor-indexing extensions. Two
