@@ -142,15 +142,34 @@ impl Gpu {
         buffers: &[&Buffer],
         textures: &[&Texture],
     ) {
-        let pipeline = self
-            .pipelines
-            .compute_pipeline_from_function(None, lib, name)
-            .unwrap();
         let line = |width| MTLSize {
             width,
             height: 1,
             depth: 1,
         };
+        self.grid(
+            (lib, name),
+            table,
+            memory,
+            (line(groups), line(threads)),
+            buffers,
+            textures,
+        )
+    }
+
+    fn grid(
+        &self,
+        (lib, name): (&Library, &str),
+        table: &ProtocolObject<dyn MTL4ArgumentTable>,
+        memory: &[ThreadgroupMemory],
+        (groups, threads): (MTLSize, MTLSize),
+        buffers: &[&Buffer],
+        textures: &[&Texture],
+    ) {
+        let pipeline = self
+            .pipelines
+            .compute_pipeline_from_function(None, lib, name)
+            .unwrap();
         self.run(buffers, textures, |cb| {
             let enc = cb.computeCommandEncoder().unwrap();
             enc.setComputePipelineState(&pipeline);
@@ -160,7 +179,7 @@ impl Gpu {
                     enc.setThreadgroupMemoryLength_atIndex(arg.length as usize, arg.index.into())
                 }
             }
-            enc.dispatchThreadgroups_threadsPerThreadgroup(line(groups), line(threads));
+            enc.dispatchThreadgroups_threadsPerThreadgroup(groups, threads);
             enc.endEncoding();
         });
     }
@@ -1042,5 +1061,152 @@ fn projected_comparison_mip_readback() {
             render_rgba(&gpu, (&vl, &v), (&fl, &f), 0, &table, &[], &[&depth]),
             [[255, 0, 0, 255]; 16]
         );
+    }
+}
+
+fn extent(x: usize, y: usize) -> MTLSize {
+    MTLSize {
+        width: x,
+        height: y,
+        depth: 1,
+    }
+}
+
+fn image_2d(gpu: &Gpu, format: MTLPixelFormat, size: usize, usage: MTLTextureUsage) -> Texture {
+    let d = unsafe {
+        MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+            format, size, size, false,
+        )
+    };
+    d.setStorageMode(MTLStorageMode::Shared);
+    d.setUsage(usage);
+    gpu.device.newTextureWithDescriptor(&d).unwrap()
+}
+
+#[test]
+#[ignore = "requires pinned Vulkan-Samples inputs, Metal 4, Xcode Metal tools and spirv-val"]
+fn external_vulkan_narrow_push_readback() {
+    let original = pinned_sample(
+        "16bit_arithmetic/compute_buffer_fp16.comp.spv",
+        "27dfe994a5efe417725ee335ff2322c41cf82da740f9485f3506dfedcaf33e51",
+    );
+    let mut normalized = spv::words(&original).unwrap();
+    spv::push::lower(&mut normalized, &mut Vec::new()).unwrap();
+    validate_spirv(&bytes(&normalized));
+    let gpu = Gpu::new();
+    // One half4 blob at (1/8,-1/4), with weight 1/4. Do not read the
+    // trailing guard. A larger output image checks the dispatch extent.
+    let blob = gpu.buffer(&[0xb400_3000, 0x3400_0000, 0xfeed_beef, 0xfeed_beef]);
+    let sizes = gpu.buffer(&[8]);
+    let image = image_2d(
+        &gpu,
+        MTLPixelFormat::RGBA16Float,
+        10,
+        MTLTextureUsage::ShaderWrite,
+    );
+    for optimize in [false, true] {
+        let mut opts = ShaderOptions {
+            optimize,
+            ..Default::default()
+        };
+        opts.constants.insert("0".into(), 8.);
+        opts.constants.insert("1".into(), 8.);
+        let (lib, shader, t) = gpu.shader(ShaderSource::Spirv(&original), &opts);
+        let plan = t.bindings();
+        let push = plan.push_constants.unwrap();
+        assert_eq!(push.size, 8);
+        for (count, seed_bits, rx, ry) in [
+            (0u32, 0x3800u32, 1i16, 0i16),
+            (1, 0x3800, 1, 0),
+            (1, 0x3400, 0, 1),
+            (1, 0x3800, -1, 1),
+        ] {
+            let seed = if seed_bits == 0x3800 { 0.5f64 } else { 0.25 };
+            let params = gpu.buffer(&[
+                count | (seed_bits << 16),
+                u32::from(rx as u16) | (u32::from(ry as u16) << 16),
+            ]);
+            let table = gpu.table();
+            let mut pixels = [[0x6a5au16; 4]; 100];
+            unsafe {
+                image.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
+                    square(10),
+                    0,
+                    NonNull::from(&pixels).cast(),
+                    80,
+                );
+                table.setAddress_atIndex(params.gpuAddress(), push.buffer.into());
+                table.setAddress_atIndex(sizes.gpuAddress(), plan.sizes_buffer.unwrap().into());
+                for r in &plan.resources {
+                    match r.slot {
+                        MetalSlot::Buffer(i) => {
+                            table.setAddress_atIndex(blob.gpuAddress(), i.into())
+                        }
+                        MetalSlot::Texture(i) => {
+                            table.setTexture_atIndex(image.gpuResourceID(), i.into())
+                        }
+                        _ => panic!("unexpected resource"),
+                    }
+                }
+            }
+            gpu.grid(
+                (&lib, &shader.function_name),
+                &table,
+                &[],
+                (extent(1, 1), extent(8, 8)),
+                &[&params, &blob, &sizes],
+                &[&image],
+            );
+            unsafe {
+                image.getBytes_bytesPerRow_fromRegion_mipmapLevel(
+                    NonNull::from(&mut pixels).cast(),
+                    80,
+                    square(10),
+                    0,
+                );
+            }
+            for (i, pixel) in pixels.iter().enumerate() {
+                let (x, y) = (i % 10, i / 10);
+                if x >= 8 || y >= 8 {
+                    assert_eq!(*pixel, [0x6a5a; 4]);
+                    continue;
+                }
+                let mut expected = [0f64; 4];
+                for _ in 0..count {
+                    for j in -ry..=ry {
+                        for k in -rx..=rx {
+                            let dx = x as f64 / 8. - 0.625 + seed * 0.3 * f64::from(k);
+                            let dy = y as f64 / 8. - 0.25 + seed * 0.3 * f64::from(j);
+                            let mut p = [0.; 4];
+                            for (c, s) in [0.95, 1., 1.05, 1.1 + seed].into_iter().enumerate() {
+                                let mut d = (dx * dx + dy * dy) * s * s * 0.25;
+                                for _ in 0..6 {
+                                    d = d * d + d;
+                                }
+                                p[c] = ((if c == 3 { 0.9 } else { 1. }) - d).max(0.);
+                            }
+                            for c in 0..4 {
+                                expected[c] += (p[c] - p[3]).max(0.);
+                            }
+                        }
+                    }
+                }
+                for (bits, reference) in pixel.iter().copied().zip(expected) {
+                    assert!(bits < 0x7c00);
+                    let exponent = i32::from(bits >> 10);
+                    let actual = f64::from((bits & 1023) + if exponent == 0 { 0 } else { 1024 })
+                        * 2f64.powi(exponent.max(1) - 25);
+                    // Independent f64 reference. The original rounds six
+                    // nonlinear iterations and the accumulation to half.
+                    assert!(
+                        (actual - reference).abs() < 0.015,
+                        "({x},{y}) {actual} vs {reference}"
+                    );
+                    if count == 0 || rx < 0 {
+                        assert_eq!(bits, 0);
+                    }
+                }
+            }
+        }
     }
 }

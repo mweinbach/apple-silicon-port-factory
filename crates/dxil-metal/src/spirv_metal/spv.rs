@@ -9,6 +9,7 @@ mod features;
 mod interface;
 mod interface_blocks;
 pub(super) mod logical;
+pub(super) mod push;
 mod specialize;
 
 pub(super) use specialize::Frozen;
@@ -299,8 +300,10 @@ fn parse(
         Vec::new()
     };
     check_framing(&words)?;
-    let notes = features::lower(&mut words)?;
+    let mut notes = Vec::new();
     let frozen = specialize::freeze(&mut words, values)?;
+    push::lower(&mut words, &mut notes)?;
+    notes.extend(features::lower(&mut words)?);
     logical::lower(&mut words)?;
     arithmetic::lower(&mut words)?;
     let split = combined::lower(&mut words)?;
