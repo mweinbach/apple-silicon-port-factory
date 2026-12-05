@@ -471,9 +471,6 @@ impl AliasingBarrier {
     pub(super) fn admit(&self, keep: &mut Pins) -> Result<(), String> {
         let before = self.before.as_ref().map(|r| r.retain(keep)).transpose()?;
         let after = self.after.as_ref().map(|r| r.retain(keep)).transpose()?;
-        // Named endpoints appear in the retained placement set. A global
-        // grant has no endpoint to intersect an outstanding image transfer.
-        keep.handoffs.wildcard |= before.is_none() && after.is_none();
         for r in [before, after].into_iter().flatten().flatten() {
             keep.depth.named(r);
         }

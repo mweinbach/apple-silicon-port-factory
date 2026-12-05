@@ -549,7 +549,6 @@ pub(super) struct Publication {
     pub(super) required: Vec<usize>,
     // Whole intervals requiring the shared placement completion check.
     pub(super) protected: Vec<Range>,
-    pub(super) wildcard: bool,
     reservation: Option<Arc<Reservation>>,
 }
 impl Pins {
