@@ -2,6 +2,7 @@
 //! then bind from the returned plan. No runtime source compiler or disk PSO cache.
 
 mod attachments;
+mod recovery;
 
 use super::*;
 use crate::pso_cache::{library_from_file, Library, PipelineCache, PipelineCacheConfig};
