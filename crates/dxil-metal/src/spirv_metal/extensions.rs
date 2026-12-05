@@ -2,6 +2,8 @@
 //! reflection and Apple producer as ordinary modules. An extension must
 //! describe every extra host contract in its emitted requirements.
 
+pub mod attachments;
+
 use std::collections::BTreeMap;
 
 use super::{BindingOptions, BindingPlan, MslCompileOptions, PreparedShader, ShaderOptions};
@@ -36,8 +38,11 @@ pub(super) trait Extension: Send + Sync {
 /// with checked header and instruction lengths. Only remove semantics once
 /// their implementation has taken ownership. A decline must propagate.
 pub(super) fn lower(
-    _words: &mut Vec<u32>,
+    words: &mut Vec<u32>,
     _values: &BTreeMap<String, f64>,
+    inputs: &attachments::Options,
 ) -> Result<Vec<Box<dyn Extension>>, Error> {
-    Ok(Vec::new())
+    let mut extensions = Vec::new();
+    attachments::lower(words, inputs, &mut extensions)?;
+    Ok(extensions)
 }
