@@ -1,0 +1,126 @@
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKShaderModule.h
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKShaderModule.h
+@@ -238,0 +239,20 @@
++// Optional Port Factory direct-module metadata. The driver owns all copies.
++// UINT32_MAX means that a slot is absent. Keep in sync with shaders/driver.rs.
++struct PFBindingV1 {
++    uint32_t set, binding, buffer, texture, sampler;
++};
++struct PFShaderV1 {
++    const uint32_t* spirv;
++    size_t wordCount;
++    const char* metalEntry;
++    const PFBindingV1* bindings;
++    size_t bindingCount;
++    uint32_t stage, attributeMask, sizesBuffer, flipY, argumentBuffers;
++};
++extern "C" MVK_PUBLIC_SYMBOL VkResult portSetShaderMetadataMVK1(VkShaderModule, const PFShaderV1*);
++struct PFMetadata {
++    std::vector<PFBindingV1> bindings;
++    uint32_t stage, attributeMask, sizesBuffer, flipY, argumentBuffers;
++    bool apply(mvk::SPIRVToMSLConversionConfiguration& config) const;
++};
++
+@@ -268,0 +289,2 @@
++    VkResult attachPortMetadata(const PFShaderV1& info);
++
+@@ -279,0 +302 @@
++    std::unique_ptr<PFMetadata> _portMetadata;
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKShaderModule.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKShaderModule.mm
+@@ -397,0 +398,73 @@
++// A host-only symbol, deliberately absent from Vulkan proc tables. Call once
++// on a private direct module before its synchronous pipeline creation.
++extern "C" MVK_PUBLIC_SYMBOL VkResult portSetShaderMetadataMVK1(VkShaderModule module, const PFShaderV1* info) {
++    if (!module || !info) { return VK_ERROR_INITIALIZATION_FAILED; }
++    try {
++        return ((MVKShaderModule*)module)->attachPortMetadata(*info);
++    } catch (const std::bad_alloc&) {
++        return VK_ERROR_OUT_OF_HOST_MEMORY;
++    }
++}
++
++VkResult MVKShaderModule::attachPortMetadata(const PFShaderV1& info) {
++    if (!_directMSLLibrary || _portMetadata || !info.metalEntry || !*info.metalEntry ||
++        (info.bindingCount && !info.bindings) || !info.spirv || info.wordCount < 5 ||
++        *info.spirv != kMVKMagicNumberSPIRVCode) {
++        return VK_ERROR_INITIALIZATION_FAILED;
++    }
++    auto data = std::make_unique<PFMetadata>();
++    if (info.bindingCount) { data->bindings.assign(info.bindings, info.bindings + info.bindingCount); }
++    data->stage = info.stage;
++    data->attributeMask = info.attributeMask;
++    data->sizesBuffer = info.sizesBuffer;
++    data->flipY = info.flipY;
++    data->argumentBuffers = info.argumentBuffers;
++    // newMTLRenderPipelineDescriptor reflects the original vertex interface
++    // using the Vulkan name. getMTLFunction still takes the direct library path.
++    if (info.stage == VK_SHADER_STAGE_VERTEX_BIT) { _spvConverter.setSPIRV(info.spirv, info.wordCount); }
++    auto& result = _directMSLLibrary->_shaderConversionResultInfo;
++    result.entryPoint.mtlFunctionName = info.metalEntry;
++    result.needsBufferSizeBuffer = info.sizesBuffer != UINT32_MAX;
++    _portMetadata = std::move(data);
++    return VK_SUCCESS;
++}
++
++bool PFMetadata::apply(SPIRVToMSLConversionConfiguration& config) const {
++    const auto& opt = config.options;
++    const auto& msl = opt.mslOptions;
++    if ((stage == VK_SHADER_STAGE_VERTEX_BIT && (opt.entryPointStage != spv::ExecutionModelVertex ||
++                                               opt.shouldFlipVertexY != bool(flipY) || opt.shouldFixupClipSpace)) ||
++        (stage == VK_SHADER_STAGE_FRAGMENT_BIT && opt.entryPointStage != spv::ExecutionModelFragment) ||
++        (stage == VK_SHADER_STAGE_COMPUTE_BIT && opt.entryPointStage != spv::ExecutionModelGLCompute) ||
++        msl.argument_buffers != bool(argumentBuffers) ||
++        (sizesBuffer != UINT32_MAX && msl.buffer_size_buffer_index != sizesBuffer)) {
++        return false;
++    }
++    if (stage == VK_SHADER_STAGE_VERTEX_BIT) {
++        uint32_t seen = 0;
++        for (auto& input : config.shaderInputs) {
++            uint32_t loc = input.shaderVar.location;
++            uint32_t bit = loc < 32 ? 1u << loc : 0;
++            input.outIsUsedByShader = (attributeMask & bit) != 0;
++            seen |= bit;
++        }
++        if ((seen & attributeMask) != attributeMask) { return false; }
++    }
++    // The same config is reused by both stages. Only edit this stage.
++    size_t found = 0;
++    for (auto& resource : config.resourceBindings) {
++        const auto& r = resource.resourceBinding;
++        if (r.stage != opt.entryPointStage) { continue; }
++        resource.outIsUsedByShader = false;
++        for (const auto& b : bindings) {
++            if (b.set != r.desc_set || b.binding != r.binding) { continue; }
++            if ((b.buffer != UINT32_MAX && b.buffer != r.msl_buffer) ||
++                (b.texture != UINT32_MAX && b.texture != r.msl_texture) ||
++                (b.sampler != UINT32_MAX && b.sampler != r.msl_sampler)) { return false; }
++            resource.outIsUsedByShader = true;
++            ++found;
++        }
++    }
++    return found == bindings.size();
++}
++
+@@ -411,0 +485,5 @@
++    } else if (_portMetadata) {
++        if (!_portMetadata->apply(*pShaderConfig)) {
++            reportError(VK_ERROR_INITIALIZATION_FAILED, "Direct shader metadata disagrees with the MoltenVK pipeline layout.");
++            return MVKMTLFunctionNull;
++        }
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKDescriptor.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKDescriptor.mm
+@@ -276 +276 @@
+-                    bb.size = (uint32_t)(buffer->getByteCount() - bb.offset);
++                    bb.size = (uint32_t)(buffer->getByteCount() - bufferInfo.offset);
+@@ -785 +785 @@
+-					 ? _mvkBuffer->getByteCount() - (_mvkBuffer->getMTLBufferOffset() + _buffOffset + dynamicOffset)
++					 ? _mvkBuffer->getByteCount() - (_buffOffset + dynamicOffset)
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandEncoderState.mm
+@@ -901 +901 @@
+-            if (b.isDirty) { updateImplicitBuffer(shaderStage.bufferSizes, b.index, b.size); }
++            updateImplicitBuffer(shaderStage.bufferSizes, b.index, b.size);
+@@ -1277 +1277 @@
+-			if (b.isDirty) { updateImplicitBuffer(_resourceBindings.bufferSizes, b.index, b.size); }
++			updateImplicitBuffer(_resourceBindings.bufferSizes, b.index, b.size);
