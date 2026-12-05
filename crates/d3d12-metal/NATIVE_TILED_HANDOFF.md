@@ -1,7 +1,7 @@
 # Indirect stores on overlapping placed images
 
-Strict native D3D12 can handle one missing legacy aliasing barrier under
-the checks below. This is a warned compatibility decision. Applications
+Strict native D3D12 can handle one missing legacy aliasing barrier per
+qualifying dispatch. This is a warned compatibility decision. Applications
 should order overlapping accesses and initialize the incoming renderable
 subresource explicitly.
 
@@ -25,7 +25,7 @@ When both hold, the backend orders the change of owner and initializes
 only the invalidated image to transparent black. This is a choice for
 unspecified discard contents. A partial writer can leave many holes.
 Later reads can expose those values and change visible results. The
-other image keeps its own contents wherever the original shader skips it.
+other output, if present, keeps its contents wherever the shader skips it.
 There is no assumption about subsequent consumers.
 
 ## Checks at recording and submission
@@ -39,9 +39,9 @@ The original dispatch uses its actual root template and original images.
 imported [DXIL](https://github.com/microsoft/DirectXShaderCompiler/blob/main/docs/DXIL.rst)
 and the lowered graph. The caller compares the entire loaded binding plan,
 including on cache hits. In the supported straight-line graph, a group
-has 64 lanes and reads one four-byte structured element at group X. Each
-lane unconditionally stores both distinct write-only UAVs. For a word
-`w` and a lane `i`, both stores use
+has 64 lanes and reads one four-byte structured element at group X. There
+are one or two distinct write-only UAVs. Each lane unconditionally stores
+once to each. For a word `w` and a lane `i`, every store uses
 
 ```text
 x = 8 * (w & 65535) + (i & 7)
@@ -49,7 +49,9 @@ y = 8 * (w >> 16)   + (i >> 3)
 ```
 
 The query checks the actual SSA edges, masks, shifts and store handles.
-Other inputs can affect the values. No register number, resolution, list
+Other inputs can affect the values. A store may even write the value
+already present. The witness establishes that the store occurs without
+assuming a change in pixel values. No register number, resolution, list
 content, unique-tile property or application identity selects this path.
 
 At Execute the [placement walk](src/metal/native/registry/handoff/tiles.rs)
@@ -72,6 +74,12 @@ residency and alias checks. It consumes exactly one outstanding conflict.
   reserved against unordered admission through diagnosis. A rejected
   recording can be repaired. Every retry resets the private GPU arguments.
   An accepted attempt counts as a contact even if its GPU check fails.
+
+A dispatch can also read a different old image through an SRV. That read
+can supply the predecessor for the next dispatch. The second transfer
+requires its own placement, history and GPU checks, even when the two
+dispatches use the same argument and list buffers. Failure at admission
+rejects the entire Execute before either transfer runs.
 
 ## GPU order and failure
 
@@ -104,11 +112,14 @@ must treat the failed submission as an error. No fallback shader runs.
 
 The public [fixture](../dxil-metal/tests/fixtures/image_tiles.hlsl) includes
 DXC rebuild commands. The [Metal tests](tests/gpu_native_bindings/handoff/tiles.rs)
-check every output texel, including clipped tiles, preserved holes, both
-choices of conflicting target, late GPU copies, negative controls and
-ordered failure delivery. The parent test launches fresh native, loose
-cache-only and sealed cache-only children. Check stderr for both Metal
-validators and the intended denial diagnostics on a physical device.
+check every output texel, including clipped tiles and preserved holes.
+They cover both choices of conflicting target, late GPU copies, negative
+controls and ordered failure delivery. A paired writer followed by a
+single-output writer exercises separate lists, a late admission refusal
+and retry, an explicit second transfer and a suppressed second transfer.
+The parent test launches fresh native, loose cache-only and sealed
+cache-only children. Check stderr for both Metal validators and the
+intended denial diagnostics on a physical device.
 
 ```sh
 export CARGO_BUILD_JOBS=2 MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1

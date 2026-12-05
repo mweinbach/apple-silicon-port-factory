@@ -11,6 +11,10 @@ const READ: &[u8] =
     include_bytes!("../../../../dxil-metal/tests/fixtures/image_tiles_readBack.cs.dxil");
 const PAINT: &[u8] =
     include_bytes!("../../../../dxil-metal/tests/fixtures/image_tiles_paint.cs.dxil");
+const STAMP: &[u8] =
+    include_bytes!("../../../../dxil-metal/tests/fixtures/image_tiles_stamp.cs.dxil");
+const RELAY: &[u8] =
+    include_bytes!("../../../../dxil-metal/tests/fixtures/image_tiles_relay.cs.dxil");
 const CONDITIONAL: &[u8] =
     include_bytes!("../../../../dxil-metal/tests/fixtures/image_tiles_conditional.cs.dxil");
 const OLD: [u32; 3] = [24, 16, 1];
@@ -51,12 +55,17 @@ struct Case {
 
 impl Case {
     fn new(q: &Queue, shader: &[u8], clear: bool) -> Self {
+        Self::with_source(q, shader, clear, None)
+    }
+
+    fn with_source(q: &Queue, shader: &[u8], clear: bool, source: Option<&Resource>) -> Self {
         let a = CommandAllocator::new(ListType::Direct).unwrap();
         let old = placed(image(10, OLD, RT | UAV), None);
         let new = placed(image(10, NEW, RT | UAV), Some(&old));
         let peer = placed(image(61, PEER, RT | UAV), None);
         let mirror = placed(old.desc, None);
         let make = |code: &[u8], ranges: Vec<DescriptorRange>| {
+            let slots = ranges.len() as u32;
             let rs = signature(vec![Param::DescriptorTable(ranges)], vec![]);
             let p = Arc::new(
                 ComputePipeline::new_with_all_opts(rs, code, "tile test", true, true).unwrap(),
@@ -64,7 +73,7 @@ impl Case {
             assert_eq!(p.shader.producer, ShaderProducer::NativeDxil);
             Dispatch {
                 p,
-                h: heap::new(3, true, "tile views").unwrap(),
+                h: heap::new(slots, true, "tile views").unwrap(),
             }
         };
         let read = make(
@@ -73,16 +82,20 @@ impl Case {
         );
         read.srv(0, &old);
         read.uav(1, &mirror);
-        let paint = make(
-            shader,
-            vec![
-                range(Class::Srv, 5, 0, 1, 0),
-                range(Class::Uav, 3, 0, 1, 1),
-                range(Class::Uav, 7, 0, 1, 2),
-            ],
-        );
+        let mut ranges = vec![
+            range(Class::Srv, 5, 0, 1, 0),
+            range(Class::Uav, 3, 0, 1, 1),
+            range(Class::Uav, 7, 0, 1, 2),
+        ];
+        if source.is_some() {
+            ranges.push(range(Class::Srv, 0, 0, 1, 3));
+        }
+        let paint = make(shader, ranges);
         paint.uav(1, &new);
         paint.uav(2, &peer);
+        if let Some(source) = source {
+            paint.srv(3, source);
+        }
         let mut init = begin(&a);
         // Both incoming allocations have a prior definition. The peer
         // stays defined. The positive case uses a later real clear of old
@@ -488,9 +501,118 @@ fn second_output(q: &Queue) {
     assert_eq!(target, expected);
 }
 
+// A paired writer also reads a different old image. That SRV can supply
+// the next predecessor. Check that the single-output writer still needs
+// its own lifetime evidence and a hit in its own list.
+fn chained(q: &Queue) {
+    enum Second {
+        Transfer,
+        Explicit,
+        Miss,
+    }
+    for mode in [Second::Transfer, Second::Explicit, Second::Miss] {
+        let explicit = matches!(mode, Second::Explicit);
+        let miss = matches!(mode, Second::Miss);
+        let last = Case::new(q, STAMP, false);
+        let first = Case::with_source(q, RELAY, true, Some(&last.old));
+        let before = warnings();
+        let mut l = first.pair();
+        let _fill = explicit.then(|| {
+            l.aliasing_barrier(Some(&last.old), Some(&last.new));
+            l.barrier_list(&[transition(&last.new, 8, 0x400)]);
+            let t = Transfer::upload(&mut l, &last.new, &[0x37; 8].repeat(count(NEW)));
+            l.barrier_list(&[transition(&last.new, 0x400, 8)]);
+            t
+        });
+        last.set([if miss { 1 } else { 2 }, 1, 1], &[PEER_ONLY, EDGE]);
+        last.writer(&mut l);
+        l.close().unwrap();
+
+        let source = if explicit {
+            // The explicit path needs no prior invalidation.
+            vec![0x34; 8]
+        } else {
+            // Reject the entire chain before publication. Only a real
+            // subsequent clear of this older image can repair the history
+            // used here. Retry exactly the same recording.
+            decline(q, &l, "no confirmed ordered invalidation");
+            let value = ClearValue::Float([0.75, 0.125, 0.5, 3.]);
+            let mut clear = begin(&last.a);
+            clear.barrier_list(&[transition(&last.old, 0x40, 8)]);
+            clear
+                .clear_uav(&last.old, Some(&desc(&[10, 4])), value, &[])
+                .unwrap();
+            clear.barrier_list(&[transition(&last.old, 8, 0x40)]);
+            execute(q, clear);
+            encode_element(10, value).unwrap()
+        };
+        after_feedback(|| q.try_submit(&[&l.cb]).map(|_| ())).unwrap();
+        q.wait_idle();
+        if miss {
+            let e = q.take_submission_error().unwrap();
+            assert!(
+                e.contains("status 3") && e.contains("discard [0, 0, 0], dispatch [0, 0, 0]"),
+                "{e}"
+            );
+        } else {
+            assert_eq!(q.take_submission_error(), None);
+        }
+        {
+            let warnings = WARNINGS.lock().unwrap();
+            let issued = &warnings[before..];
+            assert_eq!(issued.len(), 1 + usize::from(!explicit && !miss));
+            assert!(issued[0].contains("list[0]"));
+            if issued.len() == 2 {
+                assert!(issued[1].contains("list[1]"));
+            }
+        }
+
+        let mut copy = begin(&first.a);
+        let [mirror, relay, peer, result, untouched] = [
+            &first.mirror,
+            &first.new,
+            &first.peer,
+            if miss { &last.old } else { &last.new },
+            &last.peer,
+        ]
+        .map(|r| Transfer::download(&mut copy, r));
+        execute(q, copy);
+        assert_eq!(
+            mirror.read(),
+            encode_element(10, CLEAR).unwrap().repeat(count(OLD))
+        );
+        let mut a = vec![0; count(NEW) * 8];
+        let mut expected_peer = peer_bytes();
+        let mut b = vec![if explicit { 0x37 } else { 0 }; count(NEW) * 8];
+        for y in 0..NEW[1] {
+            for x in 0..NEW[0] {
+                let i = (y * NEW[0] + x) as usize * 8;
+                if x < 8 && y < 8 {
+                    a[i..i + 8].copy_from_slice(&source);
+                    expected_peer[(y * PEER[0] + x) as usize] = 255;
+                }
+                if x >= 16 && y >= 8 {
+                    let lane = (y - 8) * 8 + (x - 16);
+                    let pixel = ClearValue::Float([(64 - lane) as f32, x as f32, y as f32, 1.]);
+                    b[i..i + 8].copy_from_slice(&encode_element(10, pixel).unwrap());
+                }
+            }
+        }
+        assert_eq!(relay.read(), a, "the second old image must be read first");
+        assert_eq!(peer.read(), expected_peer);
+        assert_eq!(
+            result.read(),
+            if miss { source.repeat(count(OLD)) } else { b }
+        );
+        assert_eq!(untouched.read(), peer_bytes());
+    }
+}
+
 fn refusals(q: &Queue) {
     let unproven = Case::new(q, PAINT, false);
     reject(q, unproven.pair(), "no confirmed ordered invalidation");
+    let single = Case::new(q, STAMP, false);
+    reject(q, single.pair(), "no confirmed ordered invalidation");
     let conditional = Case::new(q, CONDITIONAL, true);
     reject(q, conditional.pair(), MISSING);
 
@@ -593,6 +715,7 @@ fn tiled_image_submission() {
     refusals(&q);
     retry(&q);
     second_output(&q);
+    chained(&q);
     let mut words = [u32::MAX; CAP];
     words[0] = PEER_ONLY;
     words[CAP - 1] = EDGE;
