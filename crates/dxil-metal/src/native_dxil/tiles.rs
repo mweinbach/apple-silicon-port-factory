@@ -20,6 +20,7 @@ pub struct TiledStores {
     bindings: Vec<ResourceAccess>,
     list: usize,
     destinations: Vec<usize>,
+    gather: bool,
 }
 
 impl TiledStores {
@@ -37,16 +38,35 @@ impl TiledStores {
         &self.destinations
     }
 
+    /// True only when both checked graphs contain TextureGather. This
+    /// distinguishes the additional cases from existing mandatory writes.
+    pub fn uses_gather(&self) -> bool {
+        self.gather
+    }
+
     /// Prove the original graph and the graph consumed by the emitter.
     /// Check binding identity through optimization independently of late
     /// sampler permissions, which belong to the final library.
     pub fn from_dxil(dxil: &[u8], root: &RootSignature) -> Result<Option<Self>> {
+        Self::prove(dxil, root, false)
+    }
+
+    /// Also recognize straight-line gathers that contribute to payloads.
+    /// Callers must still establish the grid and actual placement permissions.
+    pub fn including_gathers(dxil: &[u8], root: &RootSignature) -> Result<Option<Self>> {
+        Self::prove(dxil, root, true)
+    }
+
+    fn prove(dxil: &[u8], root: &RootSignature, allow_gather: bool) -> Result<Option<Self>> {
         let (c, profile, _, _, module) = super::checked_module(dxil, Some(ShaderStage::Compute))?;
         let mut ir = super::decode::import(&module, &c, profile)?;
         let mut plan = super::verify::prepare(&mut ir, Some(root))?;
         let Some(mut before) = derive(&ir, &plan) else {
             return Ok(None);
         };
+        if before.gather && !allow_gather {
+            return Ok(None);
+        }
         super::link_access(&mut ir, Some(root), &mut plan, Some(Passes::default()))?;
         super::compute_guards(&ir, &mut plan);
         let identity = |a: &ResourceAccess| {
@@ -116,6 +136,7 @@ fn derive(ir: &Shader, plan: &Plan) -> Option<TiledStores> {
     let mut defs = vec![None; ir.values.len()];
     let mut load = None;
     let mut coords = None;
+    let mut gather = false;
     for i in &block.code {
         if let Some(id) = i.result {
             defs[id] = Some(i);
@@ -135,6 +156,10 @@ fn derive(ir: &Shader, plan: &Plan) -> Option<TiledStores> {
                 ..
             } => (),
             Op::Dx { opcode: 80, .. } if ir.uint(a[0]).ok()? == 9 => (),
+            // Verified TextureGather reads a texture through its sampler.
+            // The independent SSA match below excludes gathered values
+            // from both the list index and every store address.
+            Op::Dx { opcode: 73, .. } => gather = true,
             Op::Dx { opcode: 139, .. } => {
                 if load.is_some()
                     || *plan.handles.get(&a[0])? != list
@@ -165,6 +190,7 @@ fn derive(ir: &Shader, plan: &Plan) -> Option<TiledStores> {
         bindings: plan.access.clone(),
         list,
         destinations,
+        gather,
     })
 }
 
