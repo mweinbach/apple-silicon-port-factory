@@ -382,6 +382,7 @@ pub fn translate(req: &CompileRequest<'_>, info: &mut Stage) -> Result<(), Block
             "expected original-format native MSL for requested stage",
         ));
     }
+    info.source_notes = t.source_notes();
     info.expected_stage = Some(t.reflection.stage);
     info.source_entry = Some(t.source_entry);
     info.producer = Some(t.producer.as_str());

@@ -127,6 +127,79 @@ fn frame(r: &PsoRecipe) -> Vec<u8> {
 }
 
 #[test]
+fn source_notes_are_counted_per_recipe_and_can_fail_a_complete_scan() {
+    use dxil_metal::{
+        DescriptorRange, DescriptorRangeType as Class, RootParameter, RootParameterKind,
+        RootSignatureVersion,
+    };
+    let c = Capture::new();
+    let ranges = [Class::Srv, Class::Uav]
+        .into_iter()
+        .enumerate()
+        .map(|(i, range_type)| DescriptorRange {
+            range_type,
+            num_descriptors: 1,
+            base_shader_register: 0,
+            register_space: 0,
+            flags: 0,
+            offset_in_descriptors_from_table_start: i as u32,
+        })
+        .collect();
+    let root = RootSignatureDesc {
+        version: RootSignatureVersion::V1_1,
+        flags: 0,
+        parameters: vec![RootParameter {
+            kind: RootParameterKind::DescriptorTable(ranges),
+            visibility: 0,
+        }],
+        static_samplers: vec![],
+    };
+    let r = PsoRecipe::Compute {
+        rs_hash: c.put(&root.to_rts0()),
+        cs_hash: c.signed(include_bytes!(
+            "../../../dxil-metal/src/native_dxil/fixtures/guard_open_flags.dxil"
+        )),
+        pin_tg: false,
+        immut_opt: false,
+    };
+    c.write(&[frame(&r), frame(&r), frame(&c.compute(false))]);
+    let mut previous = None;
+    for deny in [false, true] {
+        let mut args = vec![
+            "--json".into(),
+            "--require-all".into(),
+            c.0.clone().into_os_string(),
+        ];
+        if deny {
+            args.push("--deny-source-notes".into());
+        }
+        let mut bytes = Vec::new();
+        let status = crate::cli::run_with(args, &mut bytes).unwrap();
+        assert_eq!(status, if deny { 4 } else { 0 });
+        let report: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(report["coverage_complete"], true);
+        let counts = &report["summary"]["totals"];
+        assert_eq!(counts["translated"], 2);
+        assert_eq!(counts["recipes_with_notes"], 1);
+        assert_eq!(counts["translated_with_notes"], 1);
+        assert_eq!(counts["source_notes_by_kind"]["undef_phi"], 1);
+        let note = report["recipes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|r| r["stages"][0]["source_notes"].get(0))
+            .unwrap();
+        assert_eq!(note["kind"], "undef_phi");
+        assert_eq!(note["ty"], "float");
+        assert_eq!(note["bits"], 0);
+        if let Some(old) = &previous {
+            assert_eq!(old, &bytes);
+        }
+        previous = Some(bytes);
+    }
+}
+
+#[test]
 fn offline_cli_checks_the_reported_target_even_for_compute() {
     use std::{ffi::OsString, os::unix::ffi::OsStringExt, process::Command};
 

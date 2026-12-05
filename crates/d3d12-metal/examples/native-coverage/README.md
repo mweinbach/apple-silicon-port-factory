@@ -28,6 +28,25 @@ The scanner checks `PORT_SHADER_TARGET` even for translation alone. An
 invalid target appears in `setup_errors` and fails the run. You can still
 inspect the verified inputs and any target-independent translations.
 
+### Inspect source decisions
+
+Strict native coverage counts the requested compiler or device operation.
+Two implementations can both accept a program whose source leaves a value
+unspecified. Use `--deny-source-notes` with `--require-all` to also fail when
+a translated stage has any of the reported decisions. The command keeps the
+same results and checks the whole input even with `--validate-recipe`.
+
+Each affected stage has a `source_notes` array in JSON. For `undef_phi` the
+record identifies the original incoming edge, the chosen typed bits and a
+possible observation. This does not establish that a draw takes the edge.
+Copies proved unobservable need no such choice. Within each summary,
+`recipes_with_notes` counts affected records once, including partial groups.
+`translated_with_notes` restricts the count to complete translations.
+`source_notes_by_kind` counts a recipe once per category, so categories can
+overlap. An empty list gives no general guarantee of defined behavior or
+agreement with a different compiler. Record actual draw or dispatch checks
+separately.
+
 ### Retest specific failures
 
 Use `--validate-recipe` with `--metallib` or `--pso` to restrict expensive

@@ -18,7 +18,7 @@ mod shared;
 /// proved. Locations and IDs refer to the imported scalar SSA before
 /// optional passes. Repeated switch edges share one choice. The reason
 /// names a conservative observation, which a given invocation may avoid.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct PhiRefinement {
     pub entry: String,
     pub block: usize,

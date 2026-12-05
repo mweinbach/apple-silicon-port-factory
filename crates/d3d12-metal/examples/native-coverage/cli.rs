@@ -17,7 +17,7 @@ use std::{
 };
 
 const USAGE: &str = "\
-native-coverage [--metallib | --pso] [--validate-recipe KEY]... [--mixed-fingerprint] [--require-all] [--json] MANIFEST
+native-coverage [--metallib | --pso] [--validate-recipe KEY]... [--mixed-fingerprint] [--require-all] [--deny-source-notes] [--json] MANIFEST
 
 Read a records.p2m file or its directory and verify every referenced blob.
 By default translate original stages to MSL. --metallib builds strict native
@@ -28,7 +28,9 @@ All inputs are still checked and translated. Every named recipe must pass.
 in a separate process (requires the reference tools). No selection is written.
 --json writes the full report to stdout. The summary always goes to stderr.
 Invalid inputs, incomplete inventories and errors fail. --require-all also
-fails if any recipe is unsupported at the requested step.";
+fails if any recipe is unsupported at the requested step.
+--deny-source-notes fails if any reviewed stage has a source note. It keeps
+all evidence and applies to the entire inventory, including unbuilt recipes.";
 
 // Set process-wide renderer policy before initializing Metal or any global
 // cache. Re-exec avoids mutating the environment of a multithreaded process.
@@ -114,6 +116,7 @@ pub fn run_with(args: Vec<OsString>, mut output: impl Write) -> Result<u8, Strin
     let (mut requested, mut json, mut require_all, mut mixed) =
         (Phase::Translate, false, false, false);
     let mut manifest = None;
+    let mut deny_source_notes = false;
     let mut build_recipes = BTreeSet::new();
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -124,6 +127,7 @@ pub fn run_with(args: Vec<OsString>, mut output: impl Write) -> Result<u8, Strin
             }
             Some("--json") => json = true,
             Some("--require-all") => require_all = true,
+            Some("--deny-source-notes") => deny_source_notes = true,
             Some("--mixed-fingerprint") => mixed = true,
             Some("--validate-recipe") => {
                 let key = recipe_key(it.next().and_then(|s| s.to_str()).unwrap_or_default())?;
@@ -178,6 +182,10 @@ pub fn run_with(args: Vec<OsString>, mut output: impl Write) -> Result<u8, Strin
         out.write_all(b"\n")
             .and_then(|_| out.flush())
             .map_err(|e| e.to_string())?;
+    }
+    if deny_source_notes && report.summary.totals.recipes_with_notes != 0 {
+        eprintln!("--deny-source-notes rejected the reported source decisions");
+        return Ok(4);
     }
     Ok(report.exit_code(require_all))
 }

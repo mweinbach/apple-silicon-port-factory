@@ -1,5 +1,8 @@
 //! Native Direct3D translation. Importing the original shader and building its
 //! binding description require neither a loaded converter nor a Metal device.
+mod notes;
+pub use notes::SourceNote;
+
 use crate::dxbc::{Container, ProgramKind};
 use crate::hash::{hash128, KeyHasher};
 use crate::selection::{Route, Selection};

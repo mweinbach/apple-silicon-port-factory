@@ -160,6 +160,8 @@ pub struct Stage {
     pub producer: Option<&'static str>,
     pub metal_entry: Option<String>,
     pub msl_hash: Option<Key>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_notes: Vec<dxil_metal::native::SourceNote>,
     pub artifact_key: Option<Key>,
     pub metallib_hash: Option<Key>,
     pub blocker: Option<Blocker>,
@@ -182,6 +184,7 @@ impl Stage {
             producer: None,
             metal_entry: None,
             msl_hash: None,
+            source_notes: Vec::new(),
             artifact_key: None,
             metallib_hash: None,
             blocker: None,
@@ -286,6 +289,11 @@ pub struct Counts {
     pub unsupported: usize,
     pub invalid: usize,
     pub errors: usize,
+    /// Includes observations from translated stages of otherwise rejected
+    /// recipes. A recipe may appear under several kinds, but only once per kind.
+    pub recipes_with_notes: usize,
+    pub translated_with_notes: usize,
+    pub source_notes_by_kind: BTreeMap<&'static str, usize>,
 }
 
 impl Counts {
@@ -295,6 +303,18 @@ impl Counts {
         self.metallibs += usize::from(r.metallib == Check::Passed);
         self.linked_psos += usize::from(r.linked_pso == Check::Passed);
         self.dispatched += usize::from(r.dispatch == Check::Passed);
+        let kinds: BTreeSet<_> = r
+            .stages
+            .iter()
+            .flat_map(|s| s.source_notes.iter().map(|note| note.kind()))
+            .collect();
+        if !kinds.is_empty() {
+            self.recipes_with_notes += 1;
+            self.translated_with_notes += usize::from(r.translation == Check::Passed);
+        }
+        for kind in kinds {
+            *self.source_notes_by_kind.entry(kind).or_default() += 1;
+        }
         match r.blocker.as_ref().map(|b| b.category) {
             Some(Category::Unsupported) => self.unsupported += 1,
             Some(Category::Invalid) => self.invalid += 1,
@@ -542,6 +562,15 @@ impl Report {
         }
         if let Some(d) = &self.device {
             eprintln!("Device {d}");
+        }
+        if s.totals.recipes_with_notes != 0 {
+            eprintln!(
+                "Source notes affect {} recipes, including {} complete translations. See stages[].source_notes in --json.",
+                s.totals.recipes_with_notes, s.totals.translated_with_notes
+            );
+            for (kind, n) in &s.totals.source_notes_by_kind {
+                eprintln!("  {kind}   {n} recipes");
+            }
         }
         eprintln!(
             "{:<16} {:>7} {:>7} {:>7} {:>7} {:>7} {:>11} {:>7} {:>7}",
