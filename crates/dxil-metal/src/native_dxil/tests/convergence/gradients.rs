@@ -148,8 +148,7 @@ pub(in super::super) fn late_inputs(passes: Passes) -> Translation {
         })
         .unwrap();
     code.splice(n..n, loads);
-    let (mut plan, changes) = lower(&mut ir, &req, passes, None).unwrap();
-    packed_filter::derive(&ir, &mut plan);
+    let (plan, changes) = lower(&mut ir, &req, passes, None).unwrap();
     let mut t = translate_with_passes(&req, passes).unwrap();
     assert_eq!(t.access, plan.access);
     (t.msl, t.fragment_gradients) =

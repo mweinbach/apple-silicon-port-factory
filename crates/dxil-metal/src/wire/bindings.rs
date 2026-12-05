@@ -1195,6 +1195,38 @@ mod tests {
         }
         let combined = fragment(NativeBindings::Dxil(current.clone()));
         assert_eq!(round_trip(&combined).unwrap(), combined);
+        // Linked bodies have independent handle numbering. Project out
+        // a local row, then concatenate two exports in a dispatch kernel.
+        let body = [
+            None,
+            Some(current[1].clone()),
+            Some(current[2].clone()),
+            Some(current[0].clone()),
+        ];
+        let mut export = Vec::new();
+        il::packed_filter::append(&mut export, body.clone()).unwrap();
+        assert_eq!(
+            export[2].packed_samplers.as_deref(),
+            Some([0, 1].as_slice())
+        );
+        let mut dispatch = export.clone();
+        il::packed_filter::append(&mut dispatch, export.into_iter().map(Some)).unwrap();
+        assert_eq!(
+            dispatch[5].packed_samplers.as_deref(),
+            Some([3, 4].as_slice())
+        );
+        let mut ray = fragment(NativeBindings::Dxil(dispatch));
+        ray.stage = crate::ShaderStage::Compute;
+        ray.reflection.stage = ray.stage;
+        ray.reflection.info = crate::StageInfo::None;
+        ray.function_name = il::ray::ENTRY.into();
+        ray.reflection.function_name.clone_from(&ray.function_name);
+        assert_eq!(round_trip(&ray).unwrap(), ray);
+        ray.reflection.function_name = "ordinary".into();
+        assert!(round_trip(&ray).is_err());
+        let mut dropped = body;
+        dropped[1] = None;
+        assert!(il::packed_filter::append(&mut Vec::new(), dropped).is_err());
         let mut packed = Writer::default();
         put(&mut packed, combined.native_bindings.as_ref().unwrap());
         assert_eq!(packed.buf[0], DXIL_PACKED_FILTER);

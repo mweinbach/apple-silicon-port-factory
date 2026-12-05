@@ -204,6 +204,7 @@ fn compute_access(
     if let Some(passes) = passes {
         super::optimize::run(&mut ir, Some(root), &mut plan, passes)?;
     }
+    super::packed_filter::derive(&ir, &mut plan);
     super::compute_guards(&ir, &mut plan);
     Ok(plan.access)
 }

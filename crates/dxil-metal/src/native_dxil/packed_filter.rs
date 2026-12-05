@@ -113,6 +113,42 @@ pub(super) fn derive(ir: &Shader, plan: &mut Plan) {
     }
 }
 
+/// Append one separately lowered body, omitting unused or local rows.
+/// Its sample operands are ordinals in that body's original plan. Never
+/// coalesce equal-looking image rows across independently numbered bodies.
+pub(crate) fn append(
+    out: &mut Vec<ResourceAccess>,
+    body: impl IntoIterator<Item = Option<ResourceAccess>>,
+) -> Result<()> {
+    let first = out.len();
+    let mut remap = Vec::new();
+    for row in body {
+        if let Some(row) = row {
+            if row.cube_samplers.is_some() || !row.heap_lod_samplers.is_empty() {
+                return Err(invalid(
+                    "unexpected additional links in a linked shader body",
+                ));
+            }
+            remap.push(u32::try_from(out.len()).ok());
+            out.push(row);
+        } else {
+            remap.push(None);
+        }
+    }
+    for image in &mut out[first..] {
+        if let Some(links) = &mut image.packed_samplers {
+            for i in links.iter_mut() {
+                *i = remap
+                    .get(*i as usize)
+                    .copied()
+                    .flatten()
+                    .ok_or_else(|| invalid("missing linked body sampler"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Check the complete stage before any root selector narrows a row.
 /// A legacy plan grants no permission to use the packed filtering path.
 pub(crate) fn contract(rows: &[ResourceAccess]) -> Result<()> {
@@ -153,21 +189,30 @@ pub fn check_entry(
     {
         return Ok(());
     }
+    // A linked ray dispatch is a compute kernel with a reserved name
+    // and no fixed threadgroup shape. Its global rows are already rebased.
+    let dispatch = stage == S::Compute
+        && matches!(reflection.info, I::None)
+        && reflection.function_name == super::ray::ENTRY;
     if reflection.stage != stage
-        || !matches!(
-            (stage, &reflection.info),
-            (S::Compute, I::Compute { .. })
-                | (S::Vertex, I::Vertex { .. })
-                | (S::Mesh, I::Mesh { .. })
-                | (S::Amplification, I::Amplification { .. })
-                | (
-                    S::Fragment,
-                    I::Fragment { .. }
-                        | I::LinkedFragment { .. }
-                        | I::StandaloneFragment { .. }
-                        | I::OrderedStandaloneFragment { .. }
-                )
-        )
+        || !dispatch
+            && !matches!(
+                (stage, &reflection.info),
+                (S::Compute, I::Compute { .. })
+                    | (S::Vertex, I::Vertex { .. })
+                    | (S::Geometry, I::Geometry { .. })
+                    | (S::Hull, I::Hull { .. })
+                    | (S::Domain, I::Domain { .. })
+                    | (S::Mesh, I::Mesh { .. })
+                    | (S::Amplification, I::Amplification { .. })
+                    | (
+                        S::Fragment,
+                        I::Fragment { .. }
+                            | I::LinkedFragment { .. }
+                            | I::StandaloneFragment { .. }
+                            | I::OrderedStandaloneFragment { .. }
+                    )
+            )
     {
         return Err(invalid("packed filter entry stage mismatch"));
     }

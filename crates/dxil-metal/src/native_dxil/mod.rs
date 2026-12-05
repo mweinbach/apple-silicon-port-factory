@@ -437,11 +437,8 @@ fn compile(
     };
     if stage == ShaderStage::Compute {
         compute_guards(&ir, &mut plan);
-    } else {
-        packed_filter::derive(&ir, &mut plan);
-        if !ordered_routing && !opts.geometry_tessellation_emulation {
-            indexed::draw::derive(stage, &ir, &mut plan);
-        }
+    } else if !ordered_routing && !opts.geometry_tessellation_emulation {
+        indexed::draw::derive(stage, &ir, &mut plan);
     }
     if stage == ShaderStage::Fragment {
         heap_lod::derive(&ir, &mut plan);
@@ -470,7 +467,6 @@ fn compile(
 }
 
 fn compute_guards(ir: &ir::Shader, plan: &mut bindings::Plan) {
-    packed_filter::derive(ir, plan);
     mip::derive(ir, plan);
     inactive::derive(ir, plan);
     // Preserve an existing, independently proved private argument.
@@ -490,6 +486,9 @@ fn lower(
         d.0.push_str(&ir.dump());
     }
     let changes = optimize::run(ir, req.root_signature, &mut plan, passes)?;
+    // Geometry adapters and tessellation bodies leave the common entry
+    // path early. They use the same sample emitter and live descriptor ABI.
+    packed_filter::derive(ir, &mut plan);
     if let Some(d) = dumps {
         d.1.push_str(&ir.dump());
     }

@@ -200,7 +200,7 @@ pub(super) fn translate(
     decode::check_profile(&ir, module, c, profile, flags)?;
     let (plan, mut optimizations) = super::lower(&mut ir, req, passes, dumps.as_deref_mut())?;
     let t = ir.tessellation.as_ref().unwrap();
-    let mut access = plan.access.clone();
+    let mut access = Vec::new();
     let mut phi_refinements: Vec<_> = ir.refined.values().cloned().collect();
     let mut resources = plan.locations();
     let (stage, msl, info) = if let Some(mut pc) = patch {
@@ -216,12 +216,14 @@ pub(super) fn translate(
         }));
         // Each body has independent handles, including any dynamic indices.
         // Keep distinct reads instead of assuming identical access order.
-        for a in pc_plan.access.iter().filter(|a| a.read || a.write) {
-            if !access.contains(a) {
-                access.push(a.clone());
-            }
+        for body in [&plan, &pc_plan] {
+            super::packed_filter::append(
+                &mut access,
+                body.access
+                    .iter()
+                    .map(|a| (a.read || a.write).then(|| a.clone())),
+            )?;
         }
-        access.retain(|a| a.read || a.write);
         for loc in pc_plan.locations() {
             if !resources.contains(&loc) {
                 resources.push(loc);
@@ -230,6 +232,7 @@ pub(super) fn translate(
         let (msl, info) = t.object(&ir, &plan, &pc, &pc_plan)?;
         (ShaderStage::Hull, msl, info)
     } else {
+        access.clone_from(&plan.access);
         let (msl, info) = t.mesh(&ir, &plan)?;
         (ShaderStage::Domain, msl, info)
     };
