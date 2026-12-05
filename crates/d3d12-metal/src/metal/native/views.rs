@@ -47,7 +47,8 @@ pub(super) enum View {
     Typed {
         dxgi: u32,
         bytes: u64,
-        read_write_source: Option<u64>,
+        // Implicit ID of the checked RG32Uint UAV or RG16Sint SRV.
+        qualified_source: Option<u64>,
     },
     Texture {
         ty: Texture,
@@ -150,11 +151,7 @@ pub(in crate::metal) fn note_buffer(
             View::Typed {
                 dxgi,
                 bytes: len,
-                read_write_source: if writable {
-                    super::typed_buffer::source(r, slot, dxgi, first, count)
-                } else {
-                    None
-                },
+                qualified_source: super::typed_buffer::source(r, slot, dxgi, first, count, writable),
             }
         })
     })();
