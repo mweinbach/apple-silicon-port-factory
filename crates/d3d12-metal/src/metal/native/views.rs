@@ -312,8 +312,15 @@ pub(in crate::metal) fn note_texture(
     Some(reg.view(class(writable), slot(bytes), fact))
 }
 
-/// A successfully represented sampler returns its D3D comparison mode.
-pub(in crate::metal) fn sampler_fact(d: &SamplerDesc) -> Result<bool, &'static str> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::metal) struct SamplerFact {
+    pub comparison: bool,
+    // Integral levels unchanged by the clamps, with identical spatial
+    // filters before and after rebasing a one-level view to level zero.
+    pub projectable: u32,
+}
+
+pub(in crate::metal) fn sampler_fact(d: &SamplerDesc) -> Result<SamplerFact, &'static str> {
     let comparison = d.filter & 0x80 != 0;
     if d.filter & !0x95 != 0 {
         Err("only point/linear and comparison point/linear filters are admitted")
@@ -328,7 +335,15 @@ pub(in crate::metal) fn sampler_fact(d: &SamplerDesc) -> Result<bool, &'static s
     } else if !d.min_lod.is_finite() || !d.max_lod.is_finite() || d.min_lod > d.max_lod {
         Err("invalid sampler LOD interval")
     } else {
-        Ok(comparison)
+        let mut projectable = 0;
+        if matches!(d.filter, 0 | 1 | 0x14 | 0x15) && d.min_lod <= 0.0 {
+            for n in 0..dxil_metal::native_dxil::mip::LEVELS {
+                if n as f32 <= d.max_lod {
+                    projectable |= 1 << n;
+                }
+            }
+        }
+        Ok(SamplerFact { comparison, projectable })
     }
 }
 
@@ -344,6 +359,12 @@ pub(in crate::metal) fn note_sampler(d: &SamplerDesc, state: &ProtocolObject<dyn
     let mut live = registry::registry().write().unwrap();
     let old = live.samplers.entry(slot).or_insert(fact);
     if *old != fact {
-        *old = Err("ambiguous Metal sampler encoding");
+        *old = match (*old, fact) {
+            (Ok(mut a), Ok(b)) if a.comparison == b.comparison => {
+                a.projectable &= b.projectable;
+                Ok(a)
+            }
+            _ => Err("ambiguous Metal sampler encoding"),
+        };
     }
 }

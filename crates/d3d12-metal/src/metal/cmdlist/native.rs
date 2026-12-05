@@ -229,6 +229,7 @@ impl CommandList {
             end: checks.len(),
             input_end: plan.inputs.len(),
             kind,
+            projection: None,
         }));
         if checks.len() != start {
             // A deferred clear or a dependency must not be elided by inspecting
@@ -236,5 +237,11 @@ impl CommandList {
             self.internal_barrier();
         }
         Ok(())
+    }
+
+    /// Call only for the direct dispatch about to bind this exact address.
+    /// Indirect and predicated work must keep the original root ABI.
+    pub(in crate::metal) fn native_dispatch_root(&mut self, root: u64) -> Result<u64, String> {
+        self.native_checks.as_mut().ok_or("missing native dispatch checks")?.direct_root(root)
     }
 }

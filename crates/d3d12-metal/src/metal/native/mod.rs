@@ -6,6 +6,7 @@
 //! `docs/design/NATIVE_DESCRIPTOR_ADMISSION.md`.
 mod aliases;
 mod inputs;
+mod mip;
 mod ordered;
 mod read_write;
 mod record;
@@ -25,7 +26,9 @@ pub(super) use record::record;
 pub use registry::{resource_heap, sampler_heap};
 pub(super) use registry::{bound_heaps, BoundHeap};
 pub(super) use registry::{enabled, note_counter, register_heap, unregister_heap, Generation, Registration};
-pub(super) use submission::{admit, admit_observed, attach, begin};
+#[cfg(target_os = "macos")]
+pub(super) use submission::admit;
+pub(super) use submission::{admit_observed, attach, begin};
 pub(super) use views::{note_buffer, note_sampler, note_texture};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -36,11 +39,11 @@ pub(super) enum GroupKind {
     OtherCompute,
 }
 
-#[derive(Clone, Copy)]
 pub(super) struct Group {
     pub(super) end: usize,
     pub(super) input_end: usize,
     pub(super) kind: GroupKind,
+    pub(super) projection: Option<std::sync::Arc<mip::Arguments>>,
 }
 
 pub(super) enum Step {

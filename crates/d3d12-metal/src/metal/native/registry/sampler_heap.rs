@@ -8,13 +8,13 @@
 use super::{enabled, registry, Registry, Slot, LIVE};
 use crate::metal::{
     descriptor::{heap_kind, DescriptorHeap},
-    native::views::sampler_fact,
+    native::views::{sampler_fact, SamplerFact},
     views::{self, Entry, SamplerDesc},
 };
 use std::collections::BTreeMap;
 
 const STRIDE: usize = size_of::<Entry>();
-type Fact = Result<bool, &'static str>;
+type Fact = Result<SamplerFact, &'static str>;
 
 #[derive(Default)]
 pub(super) struct Heaps {
@@ -138,22 +138,24 @@ mod tests {
         let slot = Slot::sampler(7, 0.0);
         let bytes = slot.to_bytes();
         live.samplers.insert(slot, Err("ambiguous"));
+        let ordinary = Ok(SamplerFact { comparison: false, projectable: 3 });
+        let compare = Ok(SamplerFact { comparison: true, projectable: 0 });
         let s = STRIDE;
         live.sampler_heaps.ends.insert(s, 5 * s);
-        live.sampler_heaps.put(s, Some((bytes, Ok(false))));
-        live.sampler_heaps.put(2 * s, Some((bytes, Ok(true))));
+        live.sampler_heaps.put(s, Some((bytes, ordinary)));
+        live.sampler_heaps.put(2 * s, Some((bytes, compare)));
         live.sampler_heaps
             .put(3 * s, Some((bytes, Err("unsupported"))));
         live.sampler_heaps.copy(2 * s, s, 3);
-        assert_eq!(live.sampler(slot, Some(2 * s)), Ok(false));
-        assert_eq!(live.sampler(slot, Some(3 * s)), Ok(true));
+        assert_eq!(live.sampler(slot, Some(2 * s)), ordinary);
+        assert_eq!(live.sampler(slot, Some(3 * s)), compare);
         assert_eq!(live.sampler(slot, Some(4 * s)), Err("unsupported"));
         assert!(live.sampler(Slot::sampler(8, 0.0), Some(s)).is_err());
         assert!(live.sampler(Slot::sampler(7, 1.0), Some(s)).is_err());
         assert_eq!(live.sampler(slot, None), Err("ambiguous"));
 
         live.sampler_heaps.copy(s, 2 * s, 3);
-        assert_eq!(live.sampler(slot, Some(2 * s)), Ok(true));
+        assert_eq!(live.sampler(slot, Some(2 * s)), compare);
         assert_eq!(live.sampler(slot, Some(3 * s)), Err("unsupported"));
         live.sampler_heaps.copy(s, 6 * s, 1);
         assert_eq!(live.sampler(slot, Some(s)), Err("ambiguous"));

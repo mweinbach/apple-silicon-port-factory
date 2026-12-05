@@ -15,6 +15,7 @@ mod math;
 mod memory;
 pub(crate) mod mesh;
 mod metadata;
+pub mod mip;
 mod optimize;
 mod precision;
 mod raster_order;
@@ -356,7 +357,7 @@ fn compile(
             .ok_or_else(|| invalid("missing pixel interface"))?
             .standalone_outputs(opts.int_rt_mask)?;
     }
-    let (plan, optimizations) = lower(&mut ir, req, passes, dumps)?;
+    let (mut plan, optimizations) = lower(&mut ir, req, passes, dumps)?;
     if stage == ShaderStage::Fragment && opts.native_fragment.is_none() {
         graphics::Interface::finish_standalone(&mut ir)?;
     }
@@ -389,6 +390,9 @@ fn compile(
         },
         _ => return Err(invalid("multiple stage interfaces")),
     };
+    if stage == ShaderStage::Compute {
+        mip::derive(&ir, &mut plan);
+    }
     let (msl, fragment_gradients) =
         emit::source_with_gradients(&ir, &plan, function_name, opts.native_ordered_routing)?;
     Ok(Translation {
