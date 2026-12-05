@@ -76,6 +76,13 @@ fn check(mut s: Snapshot, case: &str) {
         recorded
     );
     let native = execute_native(&s, &p.shader).unwrap();
+    for (i, r) in s.resources.iter().enumerate() {
+        if i != index {
+            // The complete input includes unused mips and the stencil bytes.
+            assert_eq!(recorded[i], r.before);
+            assert_eq!(native[i], r.before);
+        }
+    }
     let words: Vec<_> = native[index]
         .chunks_exact(4)
         .map(|b| u32::from_le_bytes(b.try_into().unwrap()))

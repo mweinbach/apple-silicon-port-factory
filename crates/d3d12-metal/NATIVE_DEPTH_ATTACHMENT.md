@@ -6,12 +6,13 @@ or the pipeline disables depth writes. A draw can still test depth. The caller
 must supply the appropriate resource transitions. A clear or depth write
 requires exclusive write access. Discarded contents have no expected value.
 
-Native admission recognizes an unflagged, exact, single-sample D32 or D16
-view of matching typeless storage when the bound pipeline disables writes,
+Native admission recognizes an unflagged, exact, single-sample D32, D16 or
+D32S8 view of matching typeless storage when the bound pipeline disables writes,
 stencil and depth bounds. The ordinary shader view still has to pass the
-[depth SRV checks](NATIVE_R32_DEPTH.md). Combined depth/stencil graphics
-reads get no new permission. A placed DSV replaced by a temporary attachment
-for an inactive test retains its original binding restrictions.
+[depth SRV checks](NATIVE_R32_DEPTH.md) or the
+[packed plane checks](NATIVE_PACKED_DEPTH.md). A placed DSV replaced by a
+temporary attachment for an inactive test retains its original binding
+restrictions.
 
 The command list records access for each draw. Two pipelines sharing a
 Metal render archive can install different depth/stencil states. Open passes
