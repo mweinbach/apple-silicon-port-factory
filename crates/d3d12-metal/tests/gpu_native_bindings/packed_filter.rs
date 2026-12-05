@@ -202,22 +202,36 @@ impl Probe {
                 flags::CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED | flags::SAMPLER_HEAP_DIRECTLY_INDEXED;
             RootSignature::new_deferred(d)
         } else {
-            signature(
-                vec![
-                    root(RootDescriptorKind::Uav, 0),
-                    Param::DescriptorTable(vec![
-                        range(Class::Srv, 0, 0, 5, 0),
-                        range(Class::Uav, 1, 0, 1, 5),
-                        range(Class::Srv, 6, 0, 1, 6),
-                    ]),
-                    Param::DescriptorTable(vec![range(Class::Sampler, 0, 0, 2, 0)]),
-                    root(RootDescriptorKind::Srv, 5),
-                ],
-                vec![],
-            )
+            Self::table_root()
         };
         let pso = Arc::new(ComputePipeline::new(rs.clone(), code, "packed samples").unwrap());
         assert_eq!(pso.shader.producer, producer);
+        Self::with_pipeline(rs, pso, direct, inputs, results)
+    }
+
+    fn table_root() -> Arc<RootSignature> {
+        signature(
+            vec![
+                root(RootDescriptorKind::Uav, 0),
+                Param::DescriptorTable(vec![
+                    range(Class::Srv, 0, 0, 5, 0),
+                    range(Class::Uav, 1, 0, 1, 5),
+                    range(Class::Srv, 6, 0, 1, 6),
+                ]),
+                Param::DescriptorTable(vec![range(Class::Sampler, 0, 0, 2, 0)]),
+                root(RootDescriptorKind::Srv, 5),
+            ],
+            vec![],
+        )
+    }
+
+    fn with_pipeline(
+        rs: Arc<RootSignature>,
+        pso: Arc<ComputePipeline>,
+        direct: bool,
+        inputs: &[[f32; 4]],
+        results: usize,
+    ) -> Self {
         let mut words: Vec<_> = inputs.iter().flatten().map(|x| x.to_bits()).collect();
         words.push(GUARD);
         Self {
@@ -405,7 +419,11 @@ fn corrupt(p: &Probe, q: &Queue, l: &CommandList, h: &DescriptorHeap, i: usize, 
     let mut bad = slot;
     bad[byte] ^= 1;
     put(h, i, bad);
-    p.reject(q, l, "recorded write");
+    p.reject(
+        q,
+        l,
+        &format!("slot {i}: live descriptor bytes disagree with the recorded write"),
+    );
     put(h, i, slot);
 }
 

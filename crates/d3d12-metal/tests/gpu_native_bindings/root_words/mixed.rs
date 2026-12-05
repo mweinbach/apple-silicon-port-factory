@@ -7,8 +7,23 @@ use dxil_metal::CompilerPolicy;
 #[test]
 #[ignore = "requires Metal 4, Xcode Metal tools and the reference converter"]
 fn mixed_root_reset() {
-    let rs = layout(5);
-    let mut code = SHADER.to_vec();
+    selected_pair(
+        "root_words::mixed::mixed_root_reset",
+        layout(5),
+        SHADER,
+        exercise,
+    );
+}
+
+// Run the original bytecode as two distinct PSO recipes on one mixed
+// heap, then reopen both selected producers in a tool-free process.
+pub(crate) fn selected_pair(
+    test: &str,
+    rs: Arc<RootSignature>,
+    code: &[u8],
+    exercise: impl FnOnce(&Arc<RootSignature>, &[u8]),
+) {
+    let mut code = code.to_vec();
     dxil_metal::dxbc::sign_container(&mut code).unwrap();
     if let Some(namespace) = env::var_os("PORT_TEST_ROOT_RESET_NS") {
         exercise(&rs, &code);
@@ -48,7 +63,7 @@ fn mixed_root_reset() {
         cmd.args([
             "--ignored",
             "--exact",
-            "root_words::mixed::mixed_root_reset",
+            test,
             "--nocapture",
             "--test-threads=1",
         ])
@@ -62,9 +77,14 @@ fn mixed_root_reset() {
         .env("PORT_PSO_MANIFEST", "off")
         .env_remove("AW2_SHADER_FINGERPRINT");
         if replay {
+            let empty = dir.join("empty");
+            fs::create_dir(&empty).unwrap();
             cmd.env("PORT_SHADER_BACKEND", "cache-only")
                 .env("PORT_SHADER_FINGERPRINT", fs::read_to_string(&ns).unwrap())
                 .env("METAL_IRCONVERTER_DYLIB", dir.join("absent.dylib"))
+                .env("DXILCONV_DYLIB", dir.join("absent.dylib"))
+                .env("PATH", &empty)
+                .env("HOME", &empty)
                 .env_remove("PORT_SHADER_SELECTION")
                 .env_remove("PORT_SHADER_COMPILER");
         } else {

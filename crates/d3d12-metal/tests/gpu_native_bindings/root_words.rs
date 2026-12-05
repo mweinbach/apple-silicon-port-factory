@@ -5,7 +5,7 @@ use arrays::raw;
 use dxil_metal::root_signature::flags;
 
 #[path = "root_words/mixed.rs"]
-mod mixed;
+pub(crate) mod mixed;
 
 const SHADER: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/root_slots66.dxil");

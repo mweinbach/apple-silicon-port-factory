@@ -118,19 +118,6 @@ impl Arguments {
             let directory = pages
                 .get(check, checks, live, aliases, keep)
                 .map_err(|e| check.diagnostic(e))?;
-            // Only a real sparse directory makes every guarded lookup
-            // independent of the ordinary table. A dense fallback would
-            // still dereference the original interval, holes included.
-            if directory.packed.is_none()
-                && aliases
-                    .tables
-                    .as_ref()
-                    .is_some_and(|s| s.projects(check.access.binding))
-            {
-                return Err(
-                    check.diagnostic("projected table needs a managed draw directory".into())
-                );
-            }
             let offset = self.status_offset(i);
             let (page, at) = self.buffer.range(offset, size_of::<Status>())?;
             let dispatch = directory.dispatch(root, super::reset(page, at));

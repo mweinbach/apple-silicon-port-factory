@@ -4,7 +4,7 @@
 //! including other stages which alias a promoted sampler. The original
 //! IDs, placement, residency and publication checks still use guest bytes.
 use super::{Binding, Check, Pins, Registry, Selection, Slot, Source};
-use crate::metal::native::{registry, views::View};
+use crate::metal::native::registry;
 use std::collections::BTreeSet;
 
 pub(in crate::metal::native) fn shared_filter(c: &Check) -> bool {
@@ -64,25 +64,33 @@ impl Selection {
                 // Never enumerate the holes of an indexed range. Its
                 // private directory, keyed by the final sampler policy,
                 // will insert the high word only after validating the slot.
-                if let Some(range) = live.indexed_range(heap, table, &c.access, keep)? {
+                if let Some(range) = live
+                    .indexed_range(heap, table, &c.access, keep)
+                    .map_err(|e| c.diagnostic(e))?
+                {
                     if live.indexed_half(&range, &c.access) {
                         link();
                     }
+                    continue;
                 }
-                continue;
+                // An unmanaged range follows the ordinary root. Every
+                // slot must pass full admission before it can be copied.
             }
-            for (i, address, slot) in live.slots(heap, table, &c.access, c.required_slots, keep)? {
+            for (i, address, slot) in live
+                .slots(heap, table, &c.access, c.required_slots, keep)
+                .map_err(|e| c.diagnostic(e))?
+            {
                 if slot.texture_view_id == 0 || slot.gpu_va != 0 || slot.metadata >> 32 != 0 {
                     continue;
                 }
-                let exact = live.written_view(Some(address), &c.access, slot, indexed)?;
-                let (_, view, _) = live.view(c.access.class, slot, exact, keep)?;
-                let View::Texture { half_metadata, .. } = *view else {
+                // Selection never admits a slot. Leave invalid publications
+                // to Check::descriptor so it reports the shader and index.
+                let Ok(exact) = live.written_view(Some(address), &c.access, slot, indexed) else {
                     continue;
                 };
-                if half_metadata == 0 {
+                let Some(half_metadata) = live.half_metadata(slot, exact) else {
                     continue;
-                }
+                };
                 let private = Slot {
                     metadata: slot.metadata | half_metadata,
                     ..slot
@@ -102,8 +110,16 @@ impl Selection {
                 return Ok(());
             };
             let mut promote = |i, slot: Slot, address| -> Result<bool, String> {
-                let Some((spatial, metadata)) = c.sampler_fact(live, slot, address)?.native_words
-                else {
+                let fact = c.sampler_fact(live, slot, address).map_err(|e| {
+                    let source = match c.source {
+                        Source::Table { heap, table } => {
+                            format!("heap {:#x} table {table:#x}", heap.base)
+                        }
+                        _ => "static sampler".into(),
+                    };
+                    c.diagnostic(format!("{source} slot {i}: {e}"))
+                })?;
+                let Some((spatial, metadata)) = fact.native_words else {
                     return Ok(false);
                 };
                 if slot.texture_view_id != 0
@@ -127,25 +143,26 @@ impl Selection {
                     }
                 }
                 Source::Table { heap, table } => {
-                    for (i, address, slot) in
-                        live.slots(heap, table, &c.access, c.required_slots, keep)?
+                    for (i, address, slot) in live
+                        .slots(heap, table, &c.access, c.required_slots, keep)
+                        .map_err(|e| c.diagnostic(e))?
                     {
                         if !promote(i, slot, Some(address))? {
                             return Ok(());
                         }
                     }
                 }
-                Source::Root(_) => return Err("expected a sampler slot".into()),
+                Source::Root(_) => return Err(c.diagnostic("expected a sampler slot".into())),
             }
         }
         if !samplers.is_empty() {
-            return Err("missing private filter sampler".into());
+            return Err("native descriptor admission: missing private filter sampler".into());
         }
         for (offset, i, original, private) in edits {
             let entry = self.slots.entry(offset).or_default().entry(i).or_default();
             let pair = (original, private);
             if entry.filter.replace(pair).is_some_and(|old| old != pair) {
-                return Err("conflicting private filter slots".into());
+                return Err("native descriptor admission: conflicting private filter slots".into());
             }
         }
         Ok(())

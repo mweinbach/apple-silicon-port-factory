@@ -126,9 +126,7 @@ impl Plan {
                 // The indexed directory and any rebased mip below also
                 // need the filter words from the selected private pair.
                 if let Some(tables) = &mut aliases.tables {
-                    tables
-                        .select_filters(group, &aliases.indexed_slots, live, keep)
-                        .map_err(|e| format!("native descriptor admission: {e}"))?;
+                    tables.select_filters(group, &aliases.indexed_slots, live, keep)?;
                 }
                 aliases.projection = projection.as_ref().map(super::mip::Selection::new);
                 aliases.inactive = inactive.as_deref().map(super::inactive::Selection::new);
@@ -150,14 +148,18 @@ impl Plan {
                         .admit(live, keep, &mut aliases)
                         .map_err(|e| check.diagnostic(e))?;
                 }
-                aliases
-                    .view_lod
-                    .check(group, aliases.tables.as_ref(), live, keep)?;
-                // A projected table can omit indexed draw ranges only after
-                // proving the shader will use their separate directories.
+                // Resolve directories against the complete ordinary write
+                // set. A dense directory adds checked root consumers of its
+                // own. A sparse one reads separately published pages.
                 if let Some(args) = draw {
                     args.publish(group, live, &mut aliases, keep, pages)?;
                 }
+                if let Some(args) = indexed {
+                    args.publish(group, live, &mut aliases, keep, pages)?;
+                }
+                aliases
+                    .view_lod
+                    .check(group, aliases.tables.as_ref(), live, keep)?;
                 if let Some(args) = tables {
                     let selected = aliases.tables.take().ok_or("missing private table selection")?;
                     if trace_tiles && plain_indirect
@@ -181,11 +183,6 @@ impl Plan {
                     aliases.inactive.take().ok_or("missing inactive SRV selection")?
                         .publish(args, keep)
                         .map_err(|e| format!("native descriptor admission: {e}"))?;
-                }
-                if let Some(args) = indexed {
-                    // Resolve all marked ranges after collecting the complete
-                    // ordinary write set, including overlapping selections.
-                    args.publish(group, live, &mut aliases, keep, pages)?;
                 }
                 aliases.finish().map_err(|e| match group.first() {
                     Some(check) => format!(

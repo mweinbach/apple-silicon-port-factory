@@ -18,6 +18,81 @@ fn result() -> [u32; 4] {
     [MID, -0., -MID, 1.].map(f32::to_bits)
 }
 
+#[test]
+#[ignore = "select native and MSC recipes sharing real heaps, then repeat from cache"]
+fn both_producers() {
+    crate::root_words::mixed::selected_pair(
+        "packed_filter::half::routes::both_producers",
+        Probe::table_root(),
+        include_bytes!("../../../fixtures/packed_filter.pairs.dxil"),
+        |rs, code| {
+            let q = Queue::new(ListType::Direct, "shared half heaps").unwrap();
+            let make = |pin| {
+                Arc::new(
+                    ComputePipeline::new_with_all_opts(rs.clone(), code, "mixed half", pin, false)
+                        .unwrap(),
+                )
+            };
+            let native = make(false);
+            let reference = make(true);
+            assert_eq!(native.shader.producer, ShaderProducer::NativeDxil);
+            assert_eq!(reference.shader.producer, ShaderProducer::Msc);
+            let mut p = Probe::with_pipeline(rs.clone(), reference.clone(), false, &[], 3);
+            let tex = upload_bytes(&q, dim::TEXTURE2D, [2, 1, 1], 1, 0, 10, |_, _, x, _, _| {
+                rgba([
+                    END[x as usize],
+                    [0x3400, 0x3a00][x as usize],
+                    0xb800 + x as u16,
+                    0x3c00,
+                ])
+            });
+            let wide = colors_resource(&q, [11., 22.]);
+            p.image(2, Some(&tex), &[10, 4, ID, 0, 0, 1]);
+            p.image(6, Some(&wide), &[2, 4, ID, 0, 1, 1]);
+            p.sampler(0, state());
+            p.sampler(1, state());
+            let bytes = [
+                entry(&p.images, 2),
+                entry(&p.samplers, 0),
+                entry(&p.samplers, 1),
+            ];
+            assert!(bytes.iter().all(|b| b[20..] == [0; 4]));
+            let mut observed = None;
+            for use_native in [false, true, true, false] {
+                p.pso = if use_native {
+                    native.clone()
+                } else {
+                    reference.clone()
+                };
+                let got = p.read(&q, &p.record(1));
+                assert_eq!(got[0], got[1]);
+                assert_eq!(got[0][1], 0.5f32.to_bits());
+                assert_eq!(got[2], [16.5, 0., 0., 1.].map(f32::to_bits));
+                if use_native {
+                    assert_eq!(got[0], [MID, 0.5, -MID, 1.].map(f32::to_bits));
+                } else {
+                    assert_eq!(*observed.get_or_insert(got[0]), got[0]);
+                }
+                assert_eq!(
+                    bytes,
+                    [
+                        entry(&p.images, 2),
+                        entry(&p.samplers, 0),
+                        entry(&p.samplers, 1)
+                    ]
+                );
+            }
+            eprintln!(
+                "shared reference midpoint {:?}",
+                observed.unwrap().map(f32::from_bits)
+            );
+            if env::var("PORT_SHADER_BACKEND").as_deref() == Ok("cache-only") {
+                converters::assert_no_converters();
+            }
+        },
+    );
+}
+
 // An authored SM5 token program. No converted high-level shader is
 // involved in either admission or the actual sampled bytes.
 fn tokens(dimension: u32) -> Vec<u8> {
@@ -322,6 +397,46 @@ fn indexed(q: &Queue) {
     );
 }
 
+// Without managed writes the directory follows the ordinary root for
+// every element, including the sampled suffix of the loaded range.
+fn dense(q: &Queue) {
+    let code = include_bytes!("../../../fixtures/packed_filter.indexed.dxil");
+    let mut p = Probe::new(code, &[[0.; 4]], 2);
+    p.images = DescriptorHeap::new(heap_kind::CBV_SRV_UAV, 7, true, "dense half array").unwrap();
+    let tex = plane(q);
+    let half = views::srv_entry(Some(&tex), Some(&desc(&[10, 4, ID, 0, 0, 1]))).unwrap();
+    let other = colors_resource(q, [11., 22.]);
+    let wide = views::srv_entry(Some(&other), Some(&desc(&[2, 4, ID, 0, 1, 1]))).unwrap();
+    for (i, slot) in [wide, half, half, wide].into_iter().enumerate() {
+        put(&p.images, i, slot);
+    }
+    p.sampler(0, state());
+    let args = buffer(&[1, 1, 1]);
+    for indirect in [None, Some(&args)] {
+        let l = p.dispatch(1, indirect);
+        write(&p.inputs, &[4]);
+        assert_eq!(
+            p.read(q, &l),
+            [[0.5, -0., -0.5, 1.].map(f32::to_bits), result()]
+        );
+        let l = p.dispatch(1, indirect);
+        write(&p.inputs, &[9]);
+        assert_eq!(
+            p.read(q, &l),
+            [
+                [0.5, -0., -0.5, 1.].map(f32::to_bits),
+                [16.5, 0., 0., 1.].map(f32::to_bits),
+            ]
+        );
+        // No sparse exemption. Even an unselected hole is an error.
+        let l = p.dispatch(1, indirect);
+        put(&p.images, 0, [0; 24]);
+        p.reject(q, &l, "unproven null in checked SRV range");
+        put(&p.images, 0, wide);
+        assert_eq!(entry(&p.images, 2), half);
+    }
+}
+
 fn projected(q: &Queue) {
     let p = Probe::new(
         include_bytes!("../../../fixtures/packed_filter.projected.dxil"),
@@ -446,6 +561,11 @@ pub(super) fn run(q: &Queue, shared: bool) {
     late(q, shared);
     crate::view_lod::half_floor(q);
     indexed(q);
+    dense(q);
+    let cube = upload_bytes(q, dim::TEXTURE2D, [2, 2, 6], 1, 0, 10, |_, _, x, _, _| {
+        rgba([END[x as usize], 0, 0xb800 + x as u16, 0x3c00])
+    });
+    crate::cube::indexed::half(q, cube);
     projected(q);
     crate::indexed_draw::half(q, &plane(q));
 }
