@@ -14,6 +14,7 @@ const WORDS: usize = 2 * ROW;
 fn vectors() -> [([f32; 4], [u16; 4], [u16; 4]); 6] {
     let halfway = 1. + 3. / 2048.;
     let tiny = 2f32.powi(-24);
+    let below_one = f32::from_bits(1f32.to_bits() - 1);
     [
         (
             [-2., 0.25, 1.5, 0.5],
@@ -36,9 +37,11 @@ fn vectors() -> [([f32; 4], [u16; 4], [u16; 4]); 6] {
             [0, 0, 65535, 0],
         ),
         (
-            [0.375, 0.125, 0.875, 65504.],
-            [0x3600, 0x3000, 0x3b00, 0x7bff],
-            [24576, 8192, 57343, 65535],
+            // Adjacent f32 values straddle a half boundary but give the
+            // same UNORM word. A small negative also narrows to signed zero.
+            [below_one, 1., -tiny * 0.5, 65504.],
+            [0x3bff, 0x3c00, 0x8000, 0x7bff],
+            [65535, 65535, 0, 65535],
         ),
         (
             [f32::NAN, 0.75, 2f32.powi(-14), 0.625],
@@ -92,6 +95,7 @@ fn exercise(q: &Queue, native: bool, format: u32, mip: u32) {
     let input = texture(2, 1, 1, 0);
     let target = texture(format, 1, 1 + mip as u16, UAV);
     let control = texture(10, 1, 1, UAV);
+    let decoy = (native && format == 10).then(|| texture(11, 1, 1, UAV));
     let gpu = tracked::new(3, true, "volatile images").unwrap();
     let cpu = tracked::new(1, false, "staged UAV").unwrap();
     let slot = |i: usize| gpu.cpu_base + i * size_of::<Entry>();
@@ -106,6 +110,11 @@ fn exercise(q: &Queue, native: bool, format: u32, mip: u32) {
         bind(2, &control, None);
     };
     restore();
+    if let Some(r) = &decoy {
+        // Record against a matching UNORM view. Only the final, volatile
+        // table contents at submission may choose the store conversion.
+        bind(1, r, None);
+    }
     let mut data = [0x4200_0000; WORDS];
     for (i, (v, _, _)) in vectors().into_iter().enumerate() {
         let at = i / 3 * ROW + i % 3 * 4;
@@ -125,6 +134,8 @@ fn exercise(q: &Queue, native: bool, format: u32, mip: u32) {
     };
     let mut l = CommandList::new(ListType::Direct).unwrap();
     l.begin(&alloc).unwrap();
+    let submitted = buffer(&[GUARD]);
+    l.copy_buffer(&submitted, 0, &upload, 0, 4).unwrap();
     let fp = |format, level| PlacedFootprint {
         format,
         ..footprint(4u32 >> level, 2u32 >> level)
@@ -161,6 +172,9 @@ fn exercise(q: &Queue, native: bool, format: u32, mip: u32) {
         .unwrap();
     }
     l.close().unwrap();
+    if decoy.is_some() {
+        restore();
+    }
 
     if native && format == 10 && mip == 0 {
         // Even with a supported physical format a load must still match.
@@ -179,15 +193,36 @@ fn exercise(q: &Queue, native: bool, format: u32, mip: u32) {
             (slot(1) as *mut Entry).write_unaligned(other);
         }
         rejected(q, &l, "bytes disagree");
+        unsafe {
+            let bad = desc(&[10, 4, 1, 0]);
+            let e = tracked::write_uav(cpu.cpu_base, Some(&target), None, Some(&bad)).unwrap_err();
+            assert!(e.contains("mip is outside"), "{e}");
+            tracked::copy(slot(1), cpu.cpu_base, 1);
+        }
+        rejected(q, &l, "descriptor creation failed");
         restore();
         srv(&target);
         rejected(q, &l, "overlapping texture mip");
         restore();
         bind(2, &target, None);
         rejected(q, &l, "overlapping texture mip");
+        super::packed::placed_overlap(
+            q,
+            &l,
+            ResourceDesc {
+                MipLevels: 2,
+                ..target.desc
+            },
+            slot(1),
+            slot(2),
+        );
         restore();
         bind(1, &target, Some(&[10, 4, 0, 1]));
         rejected(q, &l, "unsupported UAV plane");
+        // Even identical physical formats need the exact D3D storage type.
+        let typeless = texture(9, 1, 1, UAV);
+        bind(1, &typeless, Some(&[10, 4, 0, 0]));
+        rejected(q, &l, "incompatible numeric format");
         for other in [2, 12, 13, 14, 34, 41] {
             let wrong = texture(other, 1, 1, UAV);
             bind(1, &wrong, None);
@@ -196,6 +231,8 @@ fn exercise(q: &Queue, native: bool, format: u32, mip: u32) {
         let array = texture(10, 2, 1, UAV);
         bind(1, &array, None);
         rejected(q, &l, "incompatible live view");
+        bind(1, &array, Some(&[10, 4, 0, 0]));
+        rejected(q, &l, "incompatible numeric format");
         let denied = texture(10, 1, 1, 0);
         bind(1, &denied, None);
         rejected(q, &l, "writable single-mip UAV");
@@ -204,9 +241,11 @@ fn exercise(q: &Queue, native: bool, format: u32, mip: u32) {
         stale.retire_native_access();
         rejected(q, &l, "released before submission");
         q.wait_idle();
+        assert_eq!(read::<1>(&submitted), [GUARD]);
         assert_eq!(read::<WORDS>(&a), [GUARD; WORDS]);
         assert_eq!(read::<WORDS>(&b), [GUARD; WORDS]);
-        restore();
+        // Repair the same list using a tracked default (mip zero) view.
+        bind(1, &target, None);
     }
     let entries = || unsafe { (slot(0) as *const [Entry; 3]).read_unaligned() };
     let original = entries();
@@ -224,6 +263,7 @@ fn exercise(q: &Queue, native: bool, format: u32, mip: u32) {
     assert!(unchanged);
     q.wait_idle();
     assert_eq!(q.take_submission_error(), None);
+    assert_eq!(read::<1>(&submitted), [data[0]]);
     check_pixels(&a, format, mip);
     check_pixels(&b, 10, 0);
     if mip != 0 {
@@ -241,6 +281,15 @@ pub(super) fn run(q: &Queue, native: bool) {
         exercise(q, true, 10, 0);
         exercise(q, true, 10, 1);
     }
+}
+
+// This deliberately mismatched source has no D3D parity requirement.
+// Keep the observation separate from the two matching reference stores.
+#[test]
+#[ignore = "observe Metal Shader Converter's choice for the mismatched store"]
+fn msc_observation() {
+    let q = Queue::new(ListType::Direct, "MSC store observation").unwrap();
+    exercise(&q, false, 10, 0);
 }
 
 #[test]

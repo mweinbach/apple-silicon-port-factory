@@ -104,7 +104,7 @@ fn chain(format: u32) -> Resource {
 
 // Different mip numbers prove separation only for views of one allocation.
 // Two distinct D3D resources placed at the same heap offset must still fail.
-fn placed_overlap(q: &Queue, list: &CommandList, d: ResourceDesc, dst: usize, src: usize) {
+pub(super) fn placed_overlap(q: &Queue, list: &CommandList, d: ResourceDesc, dst: usize, src: usize) {
     use d3d12_metal::{
         metal::{heap::Heap, resource::allocation_info},
         types::HeapDesc,
