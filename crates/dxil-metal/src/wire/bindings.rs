@@ -26,6 +26,10 @@ const DXIL_V6: u8 = 7;
 // and level source. Earlier libraries never accept the private root argument.
 const DXIL_V7: u8 = 8;
 const MIP_BYTES: usize = 4 + 9 + 9;
+// V6 rows followed by a table CBV predicate and one membership byte per row.
+// Older libraries and unguarded stages must never select the private arguments.
+const DXIL_V8: u8 = 9;
+const INACTIVE_BYTES: usize = 4 + 4 + 4 + 1;
 const SM13_V1: u8 = 13;
 const OPENGL_V1: u8 = 14;
 
@@ -85,7 +89,10 @@ pub(super) fn put(w: &mut Writer, bindings: &NativeBindings) {
         }
         NativeBindings::OpenGl(meta) => meta.encode(w.u8(OPENGL_V1)),
         NativeBindings::Dxil(entries) => {
-            let tag = if entries.iter().any(|e| e.mip_guard.is_some()) {
+            let inactive = entries.iter().find_map(|e| e.inactive);
+            let tag = if inactive.is_some() {
+                DXIL_V8
+            } else if entries.iter().any(|e| e.mip_guard.is_some()) {
                 DXIL_V7
             } else if entries.iter().any(|e| e.raster_ordered) {
                 DXIL_V6
@@ -159,6 +166,18 @@ pub(super) fn put(w: &mut Writer, bindings: &NativeBindings) {
                         // A real root word is aligned.
                         w.u32(u32::MAX).u8(0).u32(0).u32(0);
                     }
+                }
+            }
+            if let Some(g) = inactive {
+                w.u32(g.offset).u32(g.index).u32(g.word).u8(g.zero as u8);
+                for e in entries {
+                    // Make inconsistent mixed links undecodable.
+                    let member = if e.mip_guard.is_some() || e.inactive.is_some_and(|h| h != g) {
+                        2
+                    } else {
+                        e.inactive.is_some() as u8
+                    };
+                    w.u8(member);
                 }
             }
             if tag == DXIL_V7 {
@@ -328,6 +347,7 @@ fn dxil(r: &mut Reader<'_>, version: u8) -> Result<il::ResourceAccess, Error> {
     let record = il::ResourceAccess {
         root_index,
         mip_guard: None,
+        inactive: None,
         counter: uav & 1 != 0,
         globally_coherent: uav & 2 != 0,
         raster_ordered: uav & 4 != 0,
@@ -415,10 +435,15 @@ pub(super) fn get(r: &mut Reader<'_>, producer: ShaderProducer) -> Result<Native
         (DXIL_V3, ShaderProducer::NativeDxil) => 40,
         (DXIL_V4, ShaderProducer::NativeDxil) => 41,
         (DXIL_V5 | DXIL_V6 | DXIL_V7, ShaderProducer::NativeDxil) => 54,
+        (DXIL_V8, ShaderProducer::NativeDxil) => 55,
         (DXBC_V1, ShaderProducer::NativeDxbc) => 23,
         _ => return Err(bad("binding producer")),
     };
-    let extra = if tag == DXIL_V7 { MIP_BYTES } else { 0 };
+    let extra = match tag {
+        DXIL_V7 => MIP_BYTES,
+        DXIL_V8 => INACTIVE_BYTES,
+        _ => 0,
+    };
     if n.checked_mul(size).and_then(|x| x.checked_add(extra)) != Some(r.remaining()) {
         return Err(bad("binding record length"));
     }
@@ -441,6 +466,28 @@ pub(super) fn get(r: &mut Reader<'_>, producer: ShaderProducer) -> Result<Native
             entries.get_mut(row).ok_or_else(|| bad("DXIL mip row"))?.mip_guard =
                 Some(mip::Guard { sampler, level });
             mip::contract(&entries).map_err(|_| bad("DXIL mip projection contract"))?;
+        }
+        if tag == DXIL_V8 {
+            let g = il::inactive::Guard {
+                offset: r.u32()?,
+                index: r.u32()?,
+                word: r.u32()?,
+                zero: match r.u8()? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(bad("DXIL inactive predicate")),
+                },
+            };
+            for e in &mut entries {
+                e.inactive = match r.u8()? {
+                    0 => None,
+                    1 => Some(g),
+                    _ => return Err(bad("DXIL inactive membership")),
+                };
+            }
+            if il::inactive::contract(&entries).ok() != Some(Some(g)) {
+                return Err(bad("DXIL inactive SRV contract"));
+            }
         }
         if tag == DXIL_V4 && !entries.iter().any(|e| e.counter || e.globally_coherent) {
             return Err(bad("empty DXIL UAV requirements"));
@@ -559,6 +606,7 @@ mod tests {
             index_value: Some(12),
             root_index: None,
             mip_guard: None,
+            inactive: None,
             nonuniform: true,
             flags: 0x10000,
             read: true,

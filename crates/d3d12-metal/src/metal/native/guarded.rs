@@ -58,6 +58,9 @@ impl Plan {
         if checks.iter().any(|c| c.access.mip_guard.is_some()) {
             return mip::record(group, checks, root);
         }
+        if checks.iter().any(|c| c.access.inactive.is_some()) {
+            return super::inactive::record(group, checks, root);
+        }
         Ok(root)
     }
 }

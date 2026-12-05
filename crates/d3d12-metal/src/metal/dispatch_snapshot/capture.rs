@@ -886,7 +886,9 @@ pub(crate) fn begin(
             bindings,
             resources: graph.images,
         };
-        snapshot.validate_metadata()?;
+        // A conditional exception is provisional until the GPU has copied
+        // the predicate bytes. write_new runs full validation before saving.
+        let _pending = snapshot.validate_metadata()?;
         let copies = Copies::new(graph.backing, &snapshot, graph.checks)?;
         Ok((snapshot, copies))
     };

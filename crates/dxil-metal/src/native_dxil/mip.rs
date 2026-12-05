@@ -4,9 +4,9 @@
 
 use super::{
     bindings::{Binding, Plan, ResourceAccess, ResourceKind as Kind},
+    guarded::{before_effects, legacy_word, singleton},
     invalid,
     ir::{Id, Inst, Op, Shader, FLOAT},
-    memory::Access,
     Result,
 };
 use crate::{runtime::DescriptorTableEntry, DescriptorRangeType as Class};
@@ -60,10 +60,6 @@ pub const SKIPPED: u32 = 4;
 pub fn exact_level(bits: u32) -> Option<u32> {
     let bits = if bits == (-0.0f32).to_bits() { 0 } else { bits };
     (0..LEVELS as u32).find(|&n| (n as f32).to_bits() == bits)
-}
-
-fn singleton(a: &ResourceAccess) -> bool {
-    a.count == Some(1) && a.index_value.is_none() && a.root_index.is_none() && !a.nonuniform
 }
 
 fn candidate(a: &ResourceAccess) -> bool {
@@ -136,23 +132,10 @@ fn level(ir: &Shader, plan: &Plan, defs: &[Option<&Inst>], id: Id) -> Option<Lev
     }
     // An exact legacy vector and lane of one fixed root CBV. Its live byte
     // extent, lifetime and lack of simultaneous writes are checked elsewhere.
-    let extract = defs[id]?;
-    let Op::Extract(lane @ 0..=3) = extract.op else {
-        return None;
-    };
-    let load = defs[extract.args[0]]?;
-    if !matches!(load.op, Op::Dx { opcode: 59, .. }) {
-        return None;
-    }
-    let source = &plan.access[*plan.handles.get(&load.args[0])?];
+    let (source, word) = legacy_word(ir, plan, defs, id)?;
     let Binding::Root { offset } = source.binding else {
         return None;
     };
-    let word = ir
-        .uint(load.args[1])
-        .ok()?
-        .checked_mul(4)?
-        .checked_add(lane)?;
     Some(Level::RootCbv { offset, word })
 }
 
@@ -186,49 +169,6 @@ fn common(ir: &Shader, plan: &Plan, defs: &[Option<&Inst>], n: usize) -> Option<
     guard
 }
 
-/// Stop each path at its first emitted sample. An invalid uniform level
-/// makes *every* such invocation return there. A path that never samples
-/// must have no effects either. In particular no thread can enter a group
-/// barrier while a peer returns on a failed check. Never hoist a CBV read
-/// from a conditional arm or assume the loop executes even once.
-fn before_effects(ir: &Shader, plan: &Plan, n: usize) -> bool {
-    // The structured emitter can widen a masked barrier to lanes that
-    // bypass it in DXIL. A walk of source edges alone would miss that
-    // rendezvous on the path of a peer that skips the checked sample.
-    if plan.memory.masked_sync.is_some() {
-        return false;
-    }
-    let mut todo = vec![0];
-    let mut seen = vec![false; ir.blocks.len()];
-    let mut found = false;
-    'path: while let Some(b) = todo.pop() {
-        if std::mem::replace(&mut seen[b], true) {
-            continue;
-        }
-        for i in &ir.blocks[b].code {
-            if i.result
-                .is_some_and(|id| plan.load_lanes.get(&id) == Some(&0))
-            {
-                continue; // omitted by the emitter
-            }
-            if uses(plan, i, n) {
-                found = true;
-                continue 'path;
-            }
-            match i.op {
-                Op::Binary { .. } | Op::Cast(_) | Op::Extract(_) | Op::Compare { .. }
-                | Op::Select | Op::Phi(_)
-                | Op::Memory(Access::Alloca { .. } | Access::Offset { .. } | Access::Bitcast | Access::Lifetime)
-                // Handle construction, legacy CBV reads and thread IDs.
-                | Op::Dx { opcode: 57 | 59 | 93..=96 | 216..=218, .. } => {}
-                _ => return false,
-            }
-        }
-        todo.extend(ir.blocks[b].exit.targets());
-    }
-    found
-}
-
 pub(super) fn derive(ir: &Shader, plan: &mut Plan) {
     if !plan
         .access
@@ -248,7 +188,9 @@ pub(super) fn derive(ir: &Shader, plan: &mut Plan) {
         if !candidate(&plan.access[n]) {
             continue;
         }
-        if let Some(g) = common(ir, plan, &defs, n).filter(|_| before_effects(ir, plan, n)) {
+        if let Some(g) =
+            common(ir, plan, &defs, n).filter(|_| before_effects(ir, plan, |i| uses(plan, i, n)))
+        {
             plan.access[n].mip_guard = Some(g);
             if contract(&plan.access).is_ok() {
                 return;

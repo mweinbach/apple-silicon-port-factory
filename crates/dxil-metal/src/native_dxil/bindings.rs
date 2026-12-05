@@ -182,6 +182,9 @@ pub struct ResourceAccess {
     /// single-level views. Without the private dispatch arguments the kernel
     /// and its caller must both use the ordinary full-view contract.
     pub mip_guard: Option<super::mip::Guard>,
+    /// This fixed SRV is unreachable on the specified uniform branch.
+    /// Ordinary and indirect arguments still require its full contract.
+    pub inactive: Option<super::inactive::Guard>,
     /// DXIL permits a lane-varying selection. A false bit is no proof of a
     /// constant slot, even for a single dispatch.
     pub nonuniform: bool,
@@ -284,6 +287,7 @@ impl ResourceAccess {
             index_value: None,
             root_index: None,
             mip_guard: None,
+            inactive: None,
             nonuniform: false,
             flags,
             read: false,
@@ -444,6 +448,8 @@ impl ResourceAccess {
 }
 
 pub(super) struct Plan {
+    /// Comparison result and its exact DWORD operand. Local to final emission.
+    pub inactive_test: Option<(usize, usize, bool)>,
     pub memory: super::memory::Layout,
     pub ordered: super::raster_order::Layout,
     pub access: Vec<ResourceAccess>,
@@ -470,6 +476,7 @@ impl Plan {
         visibility: u32,
     ) -> Result<Self> {
         let mut plan = Self {
+            inactive_test: None,
             memory: Default::default(),
             ordered: Default::default(),
             access: vec![],

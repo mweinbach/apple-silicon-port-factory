@@ -57,6 +57,7 @@ pub struct TimedReplay<'a> {
     images: Vec<Image>,
     rs: Arc<RootSignature>,
     compatible: Option<Bound>,
+    conditional: bool,
     started: bool,
     variants: Vec<Variant>,
 }
@@ -66,7 +67,7 @@ impl<'a> TimedReplay<'a> {
     pub const RECORDED: usize = 0;
 
     pub fn new(snapshot: &'a Snapshot) -> Result<Self, String> {
-        snapshot.validate()?;
+        let conditional = snapshot.validated_exclusion()?;
         let d = device().ok_or("no Metal 4 device")?;
         let desc = MTL4CommandQueueDescriptor::new();
         desc.setLabel(Some(&NSString::from_str("isolated dispatch timing")));
@@ -86,6 +87,7 @@ impl<'a> TimedReplay<'a> {
             images,
             rs,
             compatible: None,
+            conditional,
             started: false,
             variants: vec![Variant { pso, native: None, linear: None }],
         })
@@ -122,6 +124,9 @@ impl<'a> TimedReplay<'a> {
             return Err("prepare linear variants before sampling".into());
         }
         let s = self.snapshot;
+        if self.conditional {
+            return Err("conditional snapshot cannot authorize a different linear kernel".into());
+        }
         let kernel = Kernel::from_compiled(shader, s.kernel.tbuf_masks)?;
         let pso = checked_pipeline(s, &kernel, false)?;
         let args = linear(s, &self.images, &s.slots()?, &self.rs, &shader.reflection.resources)?;

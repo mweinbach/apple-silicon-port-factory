@@ -332,6 +332,7 @@ pub(super) fn verify(
                         index_value: selection.value,
                         root_index: None,
                         mip_guard: None,
+                        inactive: None,
                         nonuniform: selection.nonuniform,
                         flags: flags::RANGE_V1_0_DEFAULT_CBV_SRV_UAV,
                         read: false,
@@ -428,10 +429,17 @@ pub(super) fn table(r: &ResourceAccess, ty: &str) -> Result<String> {
                 Some(v) => format!("{index}ul + ulong(v{v} - {}u)", r.register),
                 None => format!("{index}u"),
             };
-            Ok(format!(
+            let slot = format!(
                 "reinterpret_cast<constant PFTable<{ty}>*>(root + {})->slots[{subscript}]",
                 offset / 4
-            ))
+            );
+            if r.inactive.is_some() {
+                // Select the address before loading any typed descriptor. An
+                // excluded arm must never fetch the mismatched Metal object.
+                Ok(format!("(*(pf_exclude ? reinterpret_cast<constant {ty}*>(pf_args->unused) : &{slot}))"))
+            } else {
+                Ok(slot)
+            }
         }
         Binding::Heap { index } => {
             let (heap, _) = heap_name(r.class == Class::Sampler);

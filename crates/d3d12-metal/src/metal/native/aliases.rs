@@ -39,6 +39,7 @@ pub(super) struct Aliases {
     textures: bool,
     spans: Vec<(Space, u64, u64, Mode)>,
     pub(super) projection: Option<super::mip::Selection>,
+    pub(super) inactive: Option<super::inactive::Selection>,
 }
 
 impl Aliases {

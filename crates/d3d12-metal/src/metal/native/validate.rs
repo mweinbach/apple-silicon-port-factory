@@ -25,7 +25,7 @@ impl Plan {
             return Err(e.clone());
         }
         for step in &self.steps {
-            let &Group { end, input_end, kind, ref projection } = match step {
+            let &Group { end, input_end, kind, ref projection, ref inactive } = match step {
                 Step::Group(g) => g,
                 Step::Access(r) => {
                     r.access(keep)?;
@@ -45,6 +45,7 @@ impl Plan {
             keep.with_placements(complete, |keep| {
                 let mut aliases = Aliases::for_group(group);
                 aliases.projection = projection.as_ref().map(super::mip::Selection::new);
+                aliases.inactive = inactive.as_deref().map(super::inactive::Selection::new);
                 for input in inputs {
                     input.admit(live, keep, &mut aliases)
                         .map_err(|e| format!("native descriptor admission: {e}"))?;
@@ -61,6 +62,11 @@ impl Plan {
                             Some(check) => check.diagnostic(e),
                             None => format!("native descriptor admission: {e}"),
                         })?;
+                }
+                if let Some(args) = inactive {
+                    aliases.inactive.take().ok_or("missing inactive SRV selection")?
+                        .publish(args, keep)
+                        .map_err(|e| format!("native descriptor admission: {e}"))?;
                 }
                 aliases.finish().map_err(|e| match group.first() {
                     Some(check) => check.diagnostic(e),
@@ -239,6 +245,12 @@ impl Check {
                     return Err("CBV exceeds 64 KiB".into());
                 }
                 live.buffer(slot.gpu_va, slot.metadata, keep)?;
+                if let Some(p) = &mut aliases.inactive {
+                    if p.guard.cbv() == binding {
+                        p.source = slot.metadata / 4 > u64::from(p.guard.word)
+                            && live.written_cbv(address, slot)?;
+                    }
+                }
                 aliases.buffer(slot.gpu_va, slot.gpu_va + slot.metadata, Mode::Read);
                 return Ok(());
             }
@@ -249,7 +261,10 @@ impl Check {
         let words = self.words(Some(&slot));
         let bytes = match (a.kind, view) {
             (Kind::Raw, View::Raw) => u64::from(slot.metadata as u32),
-            (Kind::Structured { stride }, View::Structured(s)) if stride == *s => {
+            (Kind::Structured { stride }, View::Structured(s))
+                if stride == *s || aliases.inactive.as_mut()
+                    .is_some_and(|p| p.request(a.inactive, exact.is_some())) =>
+            {
                 u64::from(slot.metadata as u32)
             }
             (Kind::TypedBuffer { component }, View::Typed { dxgi, bytes }) => {
@@ -294,7 +309,11 @@ impl Check {
                     | (Kind::Texture3d { .. }, Texture::Type3D)
                     | (Kind::TextureCube { .. }, Texture::TypeCube)
                     | (Kind::TextureCubeArray { .. }, Texture::TypeCubeArray)
-            ) =>
+            ) || (!*depth && plane_source.is_none()
+                && matches!((kind, *ty),
+                    (Kind::Texture2d { .. }, Texture::Type2DArray)
+                    | (Kind::Texture2dArray { .. }, Texture::Type2D))
+                && aliases.inactive.as_mut().is_some_and(|p| p.request(a.inactive, exact.is_some()))) =>
             {
                 if let Some(id) = plane_source {
                     // source is the implicit ID of the actual retained view
@@ -417,14 +436,7 @@ fn tlas(address: BufferAddress, live: &Registry, keep: &mut Pins, aliases: &mut 
     Ok(())
 }
 
-fn format(
-    check: &Check,
-    component: u32,
-    dxgi: u32,
-    rw: bool,
-    whole_2d: bool,
-) -> Result<(), String> {
-    let a = &check.access;
+pub(in crate::metal) fn check_component(component: u32, dxgi: u32) -> Result<(), String> {
     let info = format::info(dxgi);
     let compatible = match component {
         4 => info.num == Num::Sint,
@@ -440,6 +452,19 @@ fn format(
             info.name
         ));
     }
+    Ok(())
+}
+
+fn format(
+    check: &Check,
+    component: u32,
+    dxgi: u32,
+    rw: bool,
+    whole_2d: bool,
+) -> Result<(), String> {
+    let a = &check.access;
+    let info = format::info(dxgi);
+    check_component(component, dxgi)?;
     let (support, extra) = format::support(dxgi);
     let mut can_load = extra & format::support2::UAV_TYPED_LOAD != 0;
     if rw {
