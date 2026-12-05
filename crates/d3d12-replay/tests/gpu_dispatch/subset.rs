@@ -526,7 +526,8 @@ fn texture_subset_round_trip() {
             rejected(&mut cached(), "compiling strict native candidate");
             let mut cached = cached();
             cached.env("PORT_SHADER_CACHE_FALLBACK", dir.join("shaders"));
-            if matches!(case, "discovery" | "missing-second") {
+            let fault = matches!(case, "discovery" | "missing-second");
+            if fault {
                 rejected(&mut cached, "rejected indexed texture SRV");
             } else {
                 let text = checked(&mut cached);
@@ -538,6 +539,19 @@ fn texture_subset_round_trip() {
                 );
                 assert!(text.contains("Recorded replay unavailable"));
                 assert_eq!(text.lines().filter(|l| *l == "MATCH").count(), 1);
+            }
+            let report = super::json_report(&mut cached, if fault { "error" } else { "match" });
+            assert_eq!(report["mode"], "native");
+            assert_eq!(report["capture"]["guarded_native_required"], true);
+            assert_eq!(report["recorded_skipped"], true);
+            assert!(report["recorded"].is_null());
+            assert_eq!(report["candidate_artifact"]["producer"], "native-dxil");
+            if fault {
+                assert!(report["candidate"].is_null());
+                assert!(report["error"].as_str().unwrap().contains("rejected indexed texture SRV"));
+            } else {
+                assert_eq!(report["candidate"]["matched"], true);
+                assert_eq!(report["candidate"]["total_mismatches"], 0);
             }
         }
     }

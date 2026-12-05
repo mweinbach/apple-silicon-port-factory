@@ -126,6 +126,22 @@ fn anisotropic_sampler_round_trip() {
             let stderr = String::from_utf8_lossy(&result.stderr);
             assert_eq!(result.status.code(), Some(1), "{stderr}");
             assert!(stderr.contains("recorded library readback mismatch"), "{stderr}");
+            let report = json_report(
+                cli(&dir, &altered)
+                    .arg("--native")
+                    .env("PORT_SHADER_CACHE_FALLBACK", dir.join("shaders"))
+                    .env("PATH", dir.join("empty-home")),
+                "mismatch",
+            );
+            assert_eq!(report["recorded"]["matched"], false);
+            assert_eq!(report["candidate"]["matched"], !same);
+            if same {
+                assert_eq!(report["recorded"]["total_mismatches"], 1);
+                let first = report["recorded"]["resources"].as_array().unwrap()
+                    .iter().find_map(|r| r["first"].as_object()).unwrap();
+                assert_eq!(first["offset"], 0);
+                assert_eq!(first["expected"].as_u64().unwrap() ^ first["actual"].as_u64().unwrap(), 1);
+            }
             let stdout = String::from_utf8_lossy(&result.stdout);
             let comparisons: Vec<_> =
                 stdout.lines().filter(|l| matches!(*l, "MATCH" | "MISMATCH")).collect();
@@ -299,6 +315,18 @@ fn cli(dir: &Path, file: &Path) -> Command {
         .arg("--dispatch")
         .arg(file);
     cmd
+}
+
+fn json_report(cmd: &mut Command, status: &str) -> serde_json::Value {
+    let out = cmd.arg("--json").output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(i32::from(status != "match")), "{stderr}");
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}\n{stderr}", String::from_utf8_lossy(&out.stdout)));
+    assert_eq!(report["schema"], "dispatch-comparison.v1");
+    assert_eq!(report["status"], status, "{report}");
+    assert_eq!(report["error"].is_string(), status == "error");
+    report
 }
 
 fn record(case: &str, file: &Path) {
@@ -683,6 +711,19 @@ fn verify(case: &str, file: &Path) {
     let miss = cli(dir, file).arg("--native").output().unwrap();
     assert_eq!(miss.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&miss.stderr).contains("compiling strict native candidate"));
+    if case == "views" {
+        let report = json_report(cli(dir, file).arg("--native"), "error");
+        assert_eq!(report["capture"]["recipe"], format!("{:032x}", s.identity.recipe));
+        assert_eq!(report["capture"]["groups"], serde_json::json!(s.groups));
+        assert_eq!(report["recorded_skipped"], false);
+        assert_eq!(report["recorded"]["matched"], true);
+        assert!(report["recorded"]["changed_in_capture"].as_u64().unwrap() > 0);
+        assert!(report["candidate"].is_null());
+        assert!(report["candidate_artifact"].is_null());
+        assert!(report["error"].as_str().unwrap().contains("compiling strict native candidate"));
+        let missing = json_report(&mut cli(dir, &dir.join("absent.pfd")), "error");
+        assert!(missing["capture"].is_null() && missing["recorded"].is_null());
+    }
     let r = Runner::new(&s).unwrap();
     let reference = r.reference().unwrap();
     assert!(reference.passed(), "{reference}");

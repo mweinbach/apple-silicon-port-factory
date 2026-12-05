@@ -120,6 +120,41 @@ MTL_DEBUG_LAYER=1 "$replay" --dispatch "$file" --metallib "$library" --entry "$e
   writes or floating-point differences can fail this strict check. Use a
   separate CPU or platform reference to establish source-level correctness.
 
+### Save an exact comparison
+
+Add `--json` to a dispatch comparison to write one `dispatch-comparison.v1`
+document to stdout. Save the document even on failure.
+
+```sh
+rc=0
+"$replay" --dispatch "$file" --native --json > comparison.json || rc=$?
+jq '{status, error, recorded_skipped, recorded: .recorded.matched,
+     candidate: .candidate.matched, differing: [.candidate.resources[]?
+       | select(.mismatches != 0) | {id, mismatches, first}]}' comparison.json
+test "$rc" -eq 0
+```
+
+The exit status is zero only for `match`. A completed byte difference gives
+`mismatch`. An execution or input failure gives `error` with a diagnostic.
+Both fail the command. Argument errors, including combining `--inspect` and
+`--json`, can fail before a document is written.
+
+`capture` identifies the recorded request and its binding restrictions.
+`candidate_artifact` identifies the replacement library once available.
+`recorded` and `candidate` each compare an execution against the captured
+postimages. A null comparison means that execution produced no result.
+Guarded replay requires `--native` and sets `recorded_skipped` when it skips
+the original library. On ordinary inputs a completed reference mismatch
+still permits an independent native comparison. Both outcomes are retained.
+
+Each completed comparison gives `matched`, `retained_bytes`,
+`changed_in_capture`, `total_mismatches` and per-resource counts and hashes.
+`changed_in_capture` counts bytes that changed between the two recorded
+images. A difference in replay is counted separately under `mismatches`.
+`first` is null on equality, otherwise it holds the zero-based byte offset
+within that resource and the expected and actual byte values. No tolerance,
+sorting or special treatment of untouched bytes applies.
+
 ## Use the runner from another compiler
 
 The macOS API is [`d3d12_replay::dispatch`](src/dispatch.rs). This example

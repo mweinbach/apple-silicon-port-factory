@@ -358,6 +358,12 @@ The GPU checks which entries this execution uses. An omitted entry can
 fault when the input changes. Keep the checked replay and exact comparison
 results with any timing data.
 
+Use `"$replay" --dispatch "$CAPTURE" --native --json > comparison.json`
+to retain the [exact comparison](../crates/d3d12-replay/README.md#save-an-exact-comparison)
+for each recording. Preserve the exit status. The report distinguishes
+completed mismatches, unavailable reference execution and execution errors.
+Successful compilation or a cache hit alone cannot establish output equality.
+
 ## Prepare another machine
 
 Follow [portable builds and verification](PORTABLE_SHADER_COMPILERS.md).
