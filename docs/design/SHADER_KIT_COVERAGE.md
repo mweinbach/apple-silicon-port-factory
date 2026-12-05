@@ -92,14 +92,16 @@ The shader checks the selected absolute slot before fetching it. An
 explicit null, an omitted slot and a skipped operation have different
 meanings. The [volume tests](../../crates/d3d12-metal/tests/gpu_native_bindings/indexed_volume.rs)
 exercise those distinctions and check the error before fence progress.
+The [direct heap guide](../../crates/d3d12-metal/NATIVE_INDEXED_VOLUME.md)
+lists the supported operations and the checks on cached shaders.
 
 The first attempt to use that shader in the city exposed another
 constraint. Two possible entries can refer to overlapping placements.
 The renderer excludes a candidate that conflicts with a required
 operand or lacks the necessary ordering. If remaining candidates
 conflict with each other, it excludes both. Selecting an excluded slot
-still faults. In a diagnostic run five dispatches completed with this
-check. None took the conditional texture read. We exercised the read
+still faults. Across two diagnostic runs ten dispatches completed with
+this check. None took the conditional texture read. We exercised the read
 separately with controlled inputs to the original pipeline.
 
 ### What the player needs
