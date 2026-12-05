@@ -114,13 +114,25 @@ impl Inputs<'_> {
             indexed,
             unmarked_index,
         };
-        let final_selection = self.helpers.is_some_and(|ids| !ids.contains(&i.result.unwrap()))
+        let final_selection = self
+            .helpers
+            .is_some_and(|ids| !ids.contains(&i.result.unwrap()))
             && super::super::indexed::selection(self.plan, i).is_some();
         let code = self.emit(i, info, &indices, final_selection)?;
-        Ok(Some(Site { info, code, final_selection }))
+        Ok(Some(Site {
+            info,
+            code,
+            final_selection,
+        }))
     }
 
-    fn emit(&self, i: &Inst, info: FragmentGradient, indices: &BTreeSet<Id>, final_selection: bool) -> Result<String> {
+    fn emit(
+        &self,
+        i: &Inst,
+        info: FragmentGradient,
+        indices: &BTreeSet<Id>,
+        final_selection: bool,
+    ) -> Result<String> {
         let ir = self.ir;
         let result = i.result.unwrap();
         let mut out = String::new();
@@ -170,8 +182,14 @@ impl Inputs<'_> {
         // for every elected pair. Their own result is unobservable. Never
         // manufacture a lookup (or a fault) solely for such a result.
         let need = if final_selection {
-            if info.masked { "(pf_live && pf_output_lane)" } else { "pf_output_lane" }
-        } else { live };
+            if info.masked {
+                "(pf_live && pf_output_lane)"
+            } else {
+                "pf_output_lane"
+            }
+        } else {
+            live
+        };
         // Each site needs its own scope for the subscript and result locals.
         if info.masked || final_selection {
             writeln!(out, "if (quad_any({need})) {{").unwrap();
@@ -258,7 +276,11 @@ fn first_lane(s: &mut String, name: &str, predicate: &str) {
 
 /// Use the final verified graph in both compiler modes. Explicit level/grad,
 /// loads and fixed-level gathers need no widening.
-pub(super) fn lower(ir: &Shader, plan: &Plan, helpers: Option<&BTreeSet<Id>>) -> Result<BTreeMap<Id, Site>> {
+pub(super) fn lower(
+    ir: &Shader,
+    plan: &Plan,
+    helpers: Option<&BTreeSet<Id>>,
+) -> Result<BTreeMap<Id, Site>> {
     let mut sites = BTreeMap::new();
     if !graphics::uses_derivatives(ir) {
         return Ok(sites);

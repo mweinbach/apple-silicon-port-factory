@@ -390,7 +390,11 @@ fn exercise(q: &Queue, case: Case) {
         "requires the original cube-array slot",
     );
     srv(1, CUBE);
-    rejected(q, &make(&both, None, None), "requires the original cube slot");
+    rejected(
+        q,
+        &make(&both, None, None),
+        "requires the original cube slot",
+    );
     srv(1, ARRAY);
     assert_eq!(read::<WORDS>(&out), [GUARD; WORDS]);
 

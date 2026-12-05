@@ -108,7 +108,10 @@ pub fn contract(rows: &[ResourceAccess]) -> Result<Option<&ResourceAccess>> {
     let mut raw = None;
     let mut texture = None;
     let stage = rows.iter().find_map(|a| a.indexed_draw);
-    if rows.iter().any(|a| a.indexed_draw.is_some() && !a.guarded_index()) {
+    if rows
+        .iter()
+        .any(|a| a.indexed_draw.is_some() && !a.guarded_index())
+    {
         return Err(invalid("draw directory without a guarded selection"));
     }
     for a in rows.iter().filter(|a| a.guarded_index()) {
@@ -136,11 +139,21 @@ pub fn contract(rows: &[ResourceAccess]) -> Result<Option<&ResourceAccess>> {
 }
 
 /// The wire reader and the live recorder must agree on the entry ABI.
-pub fn check_entry(stage: ShaderStage, info: &crate::StageInfo, rows: &[ResourceAccess]) -> Result<()> {
-    let Some(first) = contract(rows)? else { return Ok(()) };
+pub fn check_entry(
+    stage: ShaderStage,
+    info: &crate::StageInfo,
+    rows: &[ResourceAccess],
+) -> Result<()> {
+    let Some(first) = contract(rows)? else {
+        return Ok(());
+    };
     match first.indexed_draw {
         Some(s) if s == stage => draw::check(stage, info, rows),
-        None if stage == ShaderStage::Compute && matches!(info, crate::StageInfo::Compute { .. }) => Ok(()),
+        None if stage == ShaderStage::Compute
+            && matches!(info, crate::StageInfo::Compute { .. }) =>
+        {
+            Ok(())
+        }
         _ => Err(invalid("indexed SRV guard does not match the shader stage")),
     }
 }
@@ -204,7 +217,9 @@ fn supported_use(raw: bool, i: &Inst, fragment: bool) -> bool {
             opcode: 62 | 63 | 66 | 72,
             ..
         } => !raw,
-        Op::Dx { opcode: 60 | 61, .. } => !raw && fragment,
+        Op::Dx {
+            opcode: 60 | 61, ..
+        } => !raw && fragment,
         _ => false,
     }
 }
@@ -352,8 +367,12 @@ pub(super) fn prologue(
 pub(super) fn selection<'a>(plan: &'a Plan, i: &Inst) -> Option<&'a ResourceAccess> {
     let a = &plan.access[*plan.handles.get(i.args.first()?)?];
     (a.guarded_index()
-        && supported_use(a.guarded_raw, i, plan.indexed_draw() == Some(ShaderStage::Fragment)))
-        .then_some(a)
+        && supported_use(
+            a.guarded_raw,
+            i,
+            plan.indexed_draw() == Some(ShaderStage::Fragment),
+        ))
+    .then_some(a)
 }
 
 pub(super) fn select(s: &mut String, a: &ResourceAccess, vote: Option<Vote>) -> Result<()> {
@@ -390,9 +409,13 @@ fn lookup(s: &mut String, a: &ResourceAccess) -> Result<()> {
     let v = a.index_value.unwrap();
     let base = a.register;
     let count = a.count.unwrap();
-    writeln!(s, "    uint relative = v{v} - {base}u;
+    writeln!(
+        s,
+        "    uint relative = v{v} - {base}u;
     if (v{v} < {base}u || relative >= {count}u) {{
-      denied = true;").unwrap();
+      denied = true;"
+    )
+    .unwrap();
     if a.guarded_raw {
         indexed_raw::select(s, a)?;
     } else {

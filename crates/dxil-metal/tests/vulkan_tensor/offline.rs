@@ -28,12 +28,13 @@ pub fn validate(name: &str, bytes: &[u8]) {
     let file = dir().join(format!("{name}.spv"));
     fs::write(&file, bytes).unwrap();
     for target in ["vulkan1.3", "vulkan1.4"] {
-        let result =
-            Command::new(env::var_os("PORT_TEST_SPIRV_VAL").expect("set PORT_TEST_SPIRV_VAL to spirv-val"))
-                .args(["--target-env", target])
-                .arg(&file)
-                .output()
-                .unwrap();
+        let result = Command::new(
+            env::var_os("PORT_TEST_SPIRV_VAL").expect("set PORT_TEST_SPIRV_VAL to spirv-val"),
+        )
+        .args(["--target-env", target])
+        .arg(&file)
+        .output()
+        .unwrap();
         assert!(
             result.status.success(),
             "{name} {target}: {}",

@@ -548,7 +548,10 @@ fn texture_subset_round_trip() {
             assert_eq!(report["candidate_artifact"]["producer"], "native-dxil");
             if fault {
                 assert!(report["candidate"].is_null());
-                assert!(report["error"].as_str().unwrap().contains("rejected indexed texture SRV"));
+                assert!(report["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("rejected indexed texture SRV"));
             } else {
                 assert_eq!(report["candidate"]["matched"], true);
                 assert_eq!(report["candidate"]["total_mismatches"], 0);

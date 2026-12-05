@@ -41,16 +41,23 @@ impl Pins {
         if relative >= mips.1 {
             return Err("projected mip outside the source view".into());
         }
-        self.sibling(owner, id, mips, slices, MTLTextureUsage::ShaderRead, |source| {
-            if source.arrayLength() != slices.1 as usize {
-                return Err("mip source differs from the checked SRV slice range".into());
-            }
-            Ok(Some((
-                source.pixelFormat(),
-                source.textureType(),
-                NSRange::new((mips.0 + relative) as usize, 1),
-            )))
-        })
+        self.sibling(
+            owner,
+            id,
+            mips,
+            slices,
+            MTLTextureUsage::ShaderRead,
+            |source| {
+                if source.arrayLength() != slices.1 as usize {
+                    return Err("mip source differs from the checked SRV slice range".into());
+                }
+                Ok(Some((
+                    source.pixelFormat(),
+                    source.textureType(),
+                    NSRange::new((mips.0 + relative) as usize, 1),
+                )))
+            },
+        )
     }
 
     pub(in crate::metal::native) fn retype(
@@ -85,9 +92,7 @@ impl Pins {
                 (Projection::Array | Projection::ArrayUav, Ty::Type2D, (0, 1)) => {
                     (source.pixelFormat(), Ty::Type2DArray)
                 }
-                (Projection::Image, Ty::Type2DArray, (_, 1)) => {
-                    (source.pixelFormat(), Ty::Type2D)
-                }
+                (Projection::Image, Ty::Type2DArray, (_, 1)) => (source.pixelFormat(), Ty::Type2D),
                 (Projection::Float(_), Ty::Type2D, (0, 1))
                     if source.pixelFormat() == Format::R32Uint && expected.mips == (0, 1) =>
                 {
@@ -106,7 +111,11 @@ impl Pins {
                 return Err("Metal view differs from the projection source".into());
             }
             let (first, count) = expected.mips;
-            Ok(Some((format, target, NSRange::new(first as usize, count as usize))))
+            Ok(Some((
+                format,
+                target,
+                NSRange::new(first as usize, count as usize),
+            )))
         })
     }
 
@@ -132,9 +141,8 @@ impl Pins {
             }
             // minLOD is optional before Metal 4.1. Check the retained
             // object, including fallback when the view request failed.
-            let getter: objc2::runtime::Bool = unsafe {
-                objc2::msg_send![source, respondsToSelector: objc2::sel!(minLOD)]
-            };
+            let getter: objc2::runtime::Bool =
+                unsafe { objc2::msg_send![source, respondsToSelector: objc2::sel!(minLOD)] };
             if getter.as_bool() {
                 let floor: f32 = unsafe { objc2::msg_send![source, minLOD] };
                 if floor != 0. && floor.to_bits() != expected.min_lod_bits {
@@ -145,8 +153,11 @@ impl Pins {
                 Ty::Type2DArray => Ok(None),
                 Ty::Type2D if expected.slices == (0, 1) => {
                     let (first, count) = expected.mips;
-                    Ok(Some((source.pixelFormat(), Ty::Type2DArray,
-                        NSRange::new(first as usize, count as usize))))
+                    Ok(Some((
+                        source.pixelFormat(),
+                        Ty::Type2DArray,
+                        NSRange::new(first as usize, count as usize),
+                    )))
                 }
                 _ => Err("invalid clamped array source".into()),
             }
@@ -179,9 +190,7 @@ impl Pins {
             || source.mipmapLevelCount() != mips.1 as usize
             || source.parentRelativeSlice() != slices.0 as usize
         {
-            return Err(
-                "projection source differs from the checked range or allocation".into(),
-            );
+            return Err("projection source differs from the checked range or allocation".into());
         }
         let Some((format, ty, levels)) = target(source)? else {
             return Ok(id);

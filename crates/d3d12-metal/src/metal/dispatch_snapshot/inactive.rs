@@ -89,7 +89,9 @@ fn candidate<'a>(s: &Snapshot, slot: Slot, b: &'a Binding) -> Option<&'a Descrip
     match descriptor {
         Descriptor::NullFixedTextureSrv(_) => Some(descriptor),
         Descriptor::Texture { .. } if cube::mismatch(slot.psv_kind, descriptor) => Some(descriptor),
-        Descriptor::Texture { .. } if slice::mismatch(s, slot.psv_kind, descriptor) => Some(descriptor),
+        Descriptor::Texture { .. } if slice::mismatch(s, slot.psv_kind, descriptor) => {
+            Some(descriptor)
+        }
         Descriptor::Buffer { .. } if slot.psv_kind == 12 => Some(descriptor),
         _ => None,
     }
@@ -269,15 +271,24 @@ pub(super) fn pending(s: &Snapshot, slots: &[Slot]) -> Result<Option<Pending>, S
         let row = matched.next();
         if matches!(slot.psv_kind, 5 | 9) {
             let Some(row) = row.filter(|_| matched.next().is_none()) else {
-                return Err(format!("expected a single sampled cube binding for {slot:?}"));
+                return Err(format!(
+                    "expected a single sampled cube binding for {slot:?}"
+                ));
             };
             // Separate parameters can read the same heap entry in different
             // ways. Within one parameter all readers must agree on the type.
-            if slots.iter().any(|other| {
-                other.source == slot.source && other.psv_kind != slot.psv_kind
-            }) {
-                let original = if slot.psv_kind == 5 { "cube-array" } else { "cube" };
-                return Err(format!("another captured binding needs the original {original} slot"));
+            if slots
+                .iter()
+                .any(|other| other.source == slot.source && other.psv_kind != slot.psv_kind)
+            {
+                let original = if slot.psv_kind == 5 {
+                    "cube-array"
+                } else {
+                    "cube"
+                };
+                return Err(format!(
+                    "another captured binding needs the original {original} slot"
+                ));
             }
             protected.insert(cube::check(s, slot, descriptor, row)?);
             textures.insert(i);

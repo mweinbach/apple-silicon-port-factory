@@ -60,11 +60,14 @@ pub(super) fn record_dispatch(
 ) -> Result<u64, String> {
     let direct = group.kind == GroupKind::Compute;
     if !checks.iter().any(|c| {
-        cube::projection(c).is_some() || slice::projection(c).is_some() || direct && array_uav::eligible(c)
+        cube::projection(c).is_some()
+            || slice::projection(c).is_some()
+            || direct && array_uav::eligible(c)
     }) {
         return Ok(root);
     }
-    if root == 0 || (!direct && group.kind != GroupKind::IndirectCompute) || group.tables.is_some() {
+    if root == 0 || (!direct && group.kind != GroupKind::IndirectCompute) || group.tables.is_some()
+    {
         return Err("invalid private dispatch arguments".into());
     }
     // The final heap contents can change after Close. Reserve a private
@@ -200,7 +203,9 @@ impl Selection {
     ) -> Result<(), String> {
         let mut tables = Vec::new();
         if let Some(minimum) = self.minimum {
-            let pair = self.sample_pair.ok_or("missing ResourceMinLODClamp proof")?;
+            let pair = self
+                .sample_pair
+                .ok_or("missing ResourceMinLODClamp proof")?;
             tables.push(pair.publish(minimum, checks, live, keep)?);
         }
         for (&offset, ids) in &self.slots {

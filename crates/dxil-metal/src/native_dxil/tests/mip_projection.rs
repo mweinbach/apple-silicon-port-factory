@@ -61,10 +61,16 @@ fn final_operand_controls_the_optional_entry() {
             );
             assert_eq!(t.msl.contains("struct PFMips"), level.is_some());
             if level.is_some() {
-                assert!(t.msl.lines().any(|line| line.contains("level(pf_project ? 0.0f : ")
-                    && line.contains(" + pf_bias)")));
-                assert!(t.msl.lines().any(|line| line.contains("pf_requested = pf_project ? 0.0f : ")
-                    && line.contains(" + pf_bias;")));
+                assert!(t
+                    .msl
+                    .lines()
+                    .any(|line| line.contains("level(pf_project ? 0.0f : ")
+                        && line.contains(" + pf_bias)")));
+                assert!(t
+                    .msl
+                    .lines()
+                    .any(|line| line.contains("pf_requested = pf_project ? 0.0f : ")
+                        && line.contains(" + pf_bias;")));
                 assert!(
                     t.msl.find("if (!valid) return;").unwrap() < t.msl.find(".sample(").unwrap()
                 );
