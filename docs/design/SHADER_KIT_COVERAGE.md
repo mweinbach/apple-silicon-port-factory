@@ -7,6 +7,11 @@ participated in a Metal link. Five other files failed independent SPIR-V
 validation. A separate build covers all 592 sample paths using five
 documented replacement inputs.
 
+**Execution still has gaps.** Of [50 distinct Direct3D recordings](#what-the-captured-dispatches-returned),
+21 matched the saved bytes, 27 differed and two triggered the expected
+missing-texture faults. The inputs deliberately exercise difficult
+cases. These counts cannot predict the fraction of correct frames.
+
 These tests used an Apple M3 Ultra, macOS 27.3 build 26C5047e and Xcode
 27.3. Each count answers a different question. The device can open a
 function before it has a compatible partner. A pipeline can link before
@@ -351,6 +356,14 @@ Changing only those reproduced both perturbed images. Changing only
 the other 102,002 reproduced both original images. The discard choice
 can therefore affect later work.
 
+A second dispatch writes zero to one target using the same tile list.
+It leaves the same 107,104 holes. Black initialization differed from
+32,864 of those retained pixels. Replaying with the recorded initial
+values reproduced both writers' outputs. Both initializations agreed
+on every selected store and on the independent peer. These tests used
+reconstructed inputs. The earlier reader still differed from its
+historical output at 3,250 pixels even with explicit ordering.
+
 Depth provides a useful example. A whole copy reads the smaller packed
 depth and stencil image. A depth clear then names a larger overlapping
 image. A later compute shader needs stencil from the smaller image.
@@ -401,7 +414,25 @@ ranges. The following checks use original dispatches. They cover particular
 inputs. The compiler and renderer tests also use authored resources to vary
 branches, descriptors, scheduling and error paths.
 
-In this targeted set, eight of thirty-one byte comparisons matched exactly.
+Across both investigations we checked 50 distinct files covering 40
+recipes. The [batch check](../../scripts/check_dispatches.py) counts
+files by SHA-256, so two copies of one blur recording count once.
+
+| Saved inputs | Native match | Different bytes | Missing texture fault |
+| --- | ---: | ---: | ---: |
+| Earlier timing investigation, including excluded inputs | 13 | 4 | 0 |
+| Targeted cases below | 8 | 23 | 2 |
+| Total | 21 | 27 | 2 |
+
+Only 15 of the matches include a byte that changed during the original
+dispatch. Six unchanged captures would also match a no-op. Each
+classification held in a fresh cache-only process, though some failing
+images varied between runs. All 50 empty-cache controls refused the
+requested shader. Guarded replay skipped the original library in 13
+cases. Of the other 37, the original library itself differed on three.
+We keep those failures too.
+
+In the targeted set, eight of thirty-one byte comparisons matched exactly.
 Twenty-three differed. Each outcome repeated with a fresh cache-only player.
 Two more recordings deliberately omit needed textures and fail on the
 GPU. Empty shader stores miss all thirty-three requests. These counts
