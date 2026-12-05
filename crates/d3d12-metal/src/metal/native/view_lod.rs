@@ -1,6 +1,6 @@
 //! Linked samples read each image minimum at the operation. A legacy
 //! exclusive pair can raise its private sampler minimum. Both retain the
-//! original extent for gradients and offsets.
+//! original extent for gradients, offsets and dimension queries.
 //! D3D11.3 §§5.8, 7.18, 22.4.14. See native_dxil/texture/lod.metal.
 use super::{
     aliases::{Aliases, Mode},
@@ -62,6 +62,58 @@ fn sampler(a: &ResourceAccess) -> bool {
         && a.kind == Kind::Sampler
         && a.instruction_clamp == Some(false)
         && a.sampler_lod == SamplerLod::ImplicitGradient
+}
+
+// Every native DXIL direct-heap encoding stores all three access bits.
+// For a color SRV, texture::verify sets read for GetDimensions, additionally
+// texel_load for Load, and sampled for every sample, comparison or gather.
+// Uses accumulate per handle. Only the first operation can produce this
+// exact read contract. Keep it exhaustive when adding new consumers.
+//
+// D3D11.3 §22.4.14 keeps the view's mip count. For clamped-off levels
+// returning the original dimensions is permitted. The emitted query reads
+// just that unchanged Metal view. It needs no sampler and proves nothing
+// about any other selection, even one resolving to the same slot.
+pub(super) fn heap_dimensions(c: &Check) -> bool {
+    use dxil_metal::root_signature::flags::RANGE_V1_0_DEFAULT_CBV_SRV_UAV;
+    c.producer == ShaderProducer::NativeDxil
+        && c.stage == ShaderStage::Fragment
+        && matches!(
+            &c.access,
+            ResourceAccess {
+                class: Class::Srv,
+                space: u32::MAX,
+                register: u32::MAX,
+                kind: Kind::Texture2d { component: 9 } | Kind::Texture2dArray { component: 9 },
+                binding: Binding::Heap { .. },
+                count: Some(1..),
+                index_value: _,
+                root_index: _,
+                flags: RANGE_V1_0_DEFAULT_CBV_SRV_UAV,
+                nonuniform: false,
+                read: true,
+                sampled: false,
+                texel_load: false,
+                write: false,
+                atomic: false,
+                counter: false,
+                globally_coherent: false,
+                raster_ordered: false,
+                comparison: false,
+                zero_bias: false,
+                sampler_lod: SamplerLod::Unknown,
+                instruction_clamp: None,
+                mip_guard: None,
+                inactive: None,
+                guarded_raw: false,
+                guarded_texture: false,
+                indexed_draw: None,
+                heap_lod_samplers,
+                cube_samplers: None,
+                packed_samplers: None,
+                float16_filter: false,
+            } if heap_lod_samplers.is_empty()
+        )
 }
 
 impl SamplePair {
@@ -205,8 +257,8 @@ fn clamped_view(
 #[derive(Default)]
 pub(super) struct Limits(BTreeMap<(u128, ShaderStage, usize), u32>);
 
-// The caller verified either the legacy exclusive pair or a positive list
-// of sampler links in this stage. Only the former edits a sampler table.
+// The caller verified a query-only heap row, a positive list of sampler
+// links or the legacy exclusive pair. Only the last edits a sampler table.
 pub(super) fn admit(
     c: &Check,
     slot: Slot,

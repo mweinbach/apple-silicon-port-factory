@@ -362,15 +362,27 @@ fn excluded(q: &Queue, d: &Draw, ib: &Resource, tex: &Resource) {
     let p = Arc::new(pipeline(VS, EXCLUDED));
     let draw = || d.heap_draw(&p, ib, words(1, SMALL), &d.target);
     d.check(q, &draw(), [1., 7., 0., 1.]);
-    // Respectively a gradient with instruction clamp, a query by itself,
-    // and a level sample sharing its image with a texel load.
-    for i in 0..3 {
+    // Only the query reads slot one. Its mip count survives a late floor.
+    // Neither the instruction clamp nor the load on the other two rows
+    // acquires permission, even when the query names the same slot.
+    let late = draw();
+    d.set(1, tex, &array(2.));
+    d.check(q, &late, [1., 7., 0., 1.]);
+    for i in [0, 2] {
         let retry = draw();
         d.set(i, tex, &array(2.));
         d.refuse(q, &retry, "nonzero texture ResourceMinLODClamp");
+        let mut same = words(1, SMALL);
+        same[0] = (i as u32) << 16;
+        d.refuse(
+            q,
+            &d.heap_draw(&p, ib, same, &d.target),
+            "nonzero texture ResourceMinLODClamp",
+        );
         d.set(i, tex, &array(0.));
         d.check(q, &retry, [1., 7., 0., 1.]);
     }
+    d.set(1, tex, &array(0.));
     let p = Arc::new(pipeline(VS, VARYING));
     d.sampler_at(0, aniso());
     let draw = || d.heap_draw(&p, ib, words(1, SMALL), &d.target);
