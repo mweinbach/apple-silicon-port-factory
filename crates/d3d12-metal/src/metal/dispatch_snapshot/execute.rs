@@ -139,6 +139,7 @@ fn entry(
 ) -> Result<[u8; ENTRY], String> {
     let get = |id: u32| &images[id as usize].resource;
     let e = match d {
+        Descriptor::NullBufferSrv(_) => return Ok([0; ENTRY]),
         Descriptor::Sampler(words) => {
             return views::sampler_entry_for(&sampler_desc(*words), native_slot.is_some())
         }
@@ -366,6 +367,11 @@ fn compatible(
                 let heap = &heaps[(slot.class == Class::Sampler) as usize];
                 if shader.is_none() {
                     write_slot(heap, *index, entry(descriptor, images, None)?);
+                } else if let Descriptor::NullBufferSrv(words) = descriptor {
+                    let desc = std::array::from_fn(|i| words[i / 4].to_le_bytes()[i % 4]);
+                    // The validated slot is private. A byte copy here would
+                    // lose the distinction between a null SRV and a hole.
+                    unsafe { resource_heap::write_srv(slot_address(heap, *index), None, Some(&desc))? };
                 } else if let Descriptor::Sampler(words) = descriptor {
                     // Validation proved the descriptor class. Keep this
                     // exact sampler even when Metal interns its ID.

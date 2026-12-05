@@ -1,18 +1,15 @@
+//! Read-only queries over the original, checked compute entry.
 use super::{
     decode, dxbc, invalid, ir::Op, optimize, request, stream, unsupported, verify, Binding, Result,
 };
 use crate::{DescriptorRangeType as Class, RootSignature, ShaderStage};
 
-/// Conservative RGBA mask for a compute texture SRV used only by loads
-/// (and optional dimension queries). Check every possible selection in
-/// the original verified program, before dead code or lane elimination.
-/// This read-only query needs neither a compiled artifact nor a converter.
-pub fn compute_texture_load_components(
+use std::collections::HashMap;
+
+fn compute(
     dxil: &[u8],
     root: &RootSignature,
-    space: u32,
-    register: u32,
-) -> Result<u32> {
+) -> Result<(super::ir::Shader, super::bindings::Plan)> {
     let c = dxbc::Container::parse(dxil).map_err(|e| invalid(e.to_string()))?;
     request::container(dxil, &c, Some(ShaderStage::Compute))?;
     let profile = c
@@ -24,6 +21,52 @@ pub fn compute_texture_load_components(
         .ok_or_else(|| invalid("missing DXIL bitcode"))?;
     let mut ir = decode::import(&stream::module(bytes)?, &c, profile)?;
     let plan = verify::prepare(&mut ir, Some(root))?;
+    Ok((ir, plan))
+}
+
+/// Inclusive last possible register for each unbounded PSV declaration,
+/// keyed by (class, space, first register). Verify the original bitcode,
+/// root mappings and PSV agreement before using the union of all selectors.
+/// No converter, optimized code, current descriptor contents or dispatch
+/// constants participate in the proof. Reject any missing or clipped proof.
+pub fn compute_descriptor_limits(
+    dxil: &[u8],
+    root: &RootSignature,
+) -> Result<HashMap<(Class, u32, u32), u32>> {
+    let (ir, plan) = compute(dxil, root)?;
+    if plan
+        .access
+        .iter()
+        .any(|a| matches!(a.binding, Binding::Heap { .. }))
+    {
+        return Err(unsupported("direct heap access cannot be relocated"));
+    }
+    let mut limits = HashMap::new();
+    for (i, r) in ir.resources.iter().enumerate() {
+        if r.upper.is_none() {
+            let last = plan.selections.proved_last(i)?;
+            if limits
+                .insert((r.class, r.space, r.register), last)
+                .is_some()
+            {
+                return Err(invalid("duplicate unbounded compute declaration"));
+            }
+        }
+    }
+    Ok(limits)
+}
+
+/// Conservative RGBA mask for a compute texture SRV used only by loads
+/// (and optional dimension queries). Check every possible selection in
+/// the original verified program, before dead code or lane elimination.
+/// This read-only query needs neither a compiled artifact nor a converter.
+pub fn compute_texture_load_components(
+    dxil: &[u8],
+    root: &RootSignature,
+    space: u32,
+    register: u32,
+) -> Result<u32> {
+    let (ir, plan) = compute(dxil, root)?;
     let mut selected = vec![false; plan.access.len()];
     for (i, a) in plan
         .access

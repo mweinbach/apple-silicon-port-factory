@@ -110,6 +110,33 @@ pub(super) struct Selections {
 }
 
 impl Selections {
+    /// Largest absolute register in the original selector proof. Declaration
+    /// resolution intersects dynamic indices with the legal root range. A
+    /// recorder also needs to rule out omitted slots independently of that
+    /// intersection, before it can allocate a smaller replay heap.
+    pub(super) fn proved_last(&self, declaration: usize) -> Result<u32> {
+        let selected = self
+            .declared
+            .get(&declaration)
+            .ok_or_else(|| unsupported("no selection for unbounded declaration"))?;
+        let mut last = None;
+        for s in selected.selections.keys() {
+            if let Some(id) = s.value {
+                let bounds = self
+                    .bounds
+                    .get()
+                    .and_then(|b| b.get(id as usize))
+                    .ok_or_else(|| invalid("missing descriptor selector bounds"))?;
+                if bounds.lo != s.first || bounds.hi != s.last {
+                    return Err(unsupported("descriptor selection depends on a clipped range"));
+                }
+            }
+            last = Some(last.map_or(s.last, |n: u32| n.max(s.last)));
+        }
+        last.filter(|&n| n != u32::MAX)
+            .ok_or_else(|| unsupported("no finite descriptor selection proof"))
+    }
+
     pub fn new(root: Option<&RootSignature>) -> Self {
         Self {
             counter_handles: BTreeSet::new(),

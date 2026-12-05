@@ -182,6 +182,7 @@ pub(super) fn recreate(
     }
     let (resource, origin) = match desc {
         Descriptor::Sampler(_) => return Err("sampler in resource heap".into()),
+        Descriptor::NullBufferSrv(_) => return Err("null SRV needs a managed null write".into()),
         Descriptor::Buffer {
             resource, origin, ..
         }

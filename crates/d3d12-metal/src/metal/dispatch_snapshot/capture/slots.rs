@@ -23,6 +23,7 @@ pub(super) fn set_tracking(enabled: bool) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Origin {
     Cbv,
+    NullBufferSrv([u32; 10]),
     View { generation: Option<u64>, uav: bool, desc: Option<ViewDesc> },
     Sampler([u32; 13]),
 }
@@ -95,6 +96,7 @@ impl Table {
             || !matches!(
                 (tag.origin, class),
                 (Origin::Cbv, Class::Cbv)
+                    | (Origin::NullBufferSrv(_), Class::Srv)
                     | (Origin::Sampler(_), Class::Sampler)
                     | (Origin::View { uav: false, .. }, Class::Srv)
                     | (Origin::View { uav: true, .. }, Class::Uav)
@@ -143,13 +145,19 @@ pub fn view(
     entry: Option<&views::Entry>,
 ) {
     update(|s| {
-        let tag = entry.map(|&entry| Tagged {
-            entry,
-            origin: Origin::View {
-                generation: resource.and_then(|r| s.live.get(&key(&r.backing)).copied()),
-                uav,
-                desc: ViewDesc::from_d3d(uav, desc),
-            },
+        let tag = entry.map(|&entry| {
+            let desc = ViewDesc::from_d3d(uav, desc);
+            let origin = match (resource, uav, desc) {
+                (None, false, Some(ViewDesc::Explicit(words))) if words[1] == 1 && entry == [0; ENTRY] => {
+                    Origin::NullBufferSrv(words)
+                }
+                _ => Origin::View {
+                    generation: resource.and_then(|r| s.live.get(&key(&r.backing)).copied()),
+                    uav,
+                    desc,
+                },
+            };
+            Tagged { entry, origin }
         });
         s.put(dst, tag);
     });
