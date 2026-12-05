@@ -927,31 +927,29 @@ fn image_operands_and_lod_gaps_are_diagnostics() {
     let err = translate_test(ShaderSource::Spirv(&bytes(&words)), &selected("fs")).unwrap_err();
     assert!(err.to_string().contains("image operands"), "{err}");
 
-    for (source, expected) in [
-        (
-            r#"
-            @group(0) @binding(0) var tex: texture_1d<f32>;
-            @group(0) @binding(1) var samp: sampler;
-            @fragment fn fs() -> @location(0) vec4<f32> {
-                return textureSampleLevel(tex, samp, 0.5, 2.0);
-            }
-        "#,
-            "1D Metal texture",
-        ),
-        (
-            r#"
-            @group(0) @binding(0) var tex: texture_depth_2d;
-            @group(0) @binding(1) var samp: sampler_comparison;
-            @fragment fn fs() -> @location(0) f32 {
-                return textureSampleCompareLevel(tex, samp, vec2(0.5), 0.0);
-            }
-        "#,
-            "comparison LOD",
-        ),
-    ] {
-        let err = translate_test(ShaderSource::Wgsl(source), &selected("fs")).unwrap_err();
-        assert!(err.to_string().contains(expected), "{err}");
-    }
+    let source = ShaderSource::Wgsl(
+        r#"
+        @group(0) @binding(0) var tex: texture_1d<f32>;
+        @group(0) @binding(1) var samp: sampler;
+        @fragment fn fs() -> @location(0) vec4<f32> {
+            return textureSampleLevel(tex, samp, 0.5, 2.0);
+        }
+    "#,
+    );
+    let err = translate_test(source, &selected("fs")).unwrap_err();
+    assert!(err.to_string().contains("1D Metal texture"), "{err}");
+
+    let mut words = projected_depth();
+    let t = translate_test(ShaderSource::Spirv(&bytes(&words)), &selected("main")).unwrap();
+    let msl = &t.translation().msl_source;
+    assert_eq!(msl.matches(".sample_compare(").count(), 3, "{msl}");
+    assert_eq!(msl.matches("metal::level(").count(), 2, "{msl}");
+    let (at, _, w) = spv::instructions(&words)
+        .find(|(_, op, _)| *op == Some(spirv::Op::ImageSampleProjDrefExplicitLod))
+        .unwrap();
+    words[at + 7] = w[5]; // nonzero reference in place of zero
+    let err = translate_test(ShaderSource::Spirv(&bytes(&words)), &selected("main")).unwrap_err();
+    assert!(err.to_string().contains("comparison LOD"), "{err}");
 }
 
 #[test]
