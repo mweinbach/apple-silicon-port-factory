@@ -1,8 +1,11 @@
 //! Two independently observed indirect commands. The reference is the
 //! same two guest shaders with an explicit alias barrier and a real clear.
 use super::*;
-use d3d12_metal::metal::resource::allocation_info;
+use d3d12_metal::metal::{cmdlist::TargetView, resource::allocation_info};
 use descriptor::sampler_heap as sam;
+
+#[path = "pair/guards.rs"]
+mod guards;
 
 const WRITE: &[u8] =
     include_bytes!("../../../../dxil-metal/tests/fixtures/tiled_gather_writeTile.cs.dxil");
@@ -52,7 +55,7 @@ struct Pair {
     writer: Dispatch,
     reader: Dispatch,
     color: Box<Resource>,
-    _words: Resource,
+    words: Resource,
     next: Resource,
 }
 
@@ -60,9 +63,23 @@ fn clear(l: &mut CommandList, r: &Resource, value: ClearValue) {
     l.clear_uav(r, Some(&desc(&[10, 4])), value, &[]).unwrap();
 }
 
+fn initialize(l: &mut CommandList, r: &Resource, state: u32, value: ClearValue) {
+    let ClearValue::Float(color) = value else {
+        unreachable!()
+    };
+    l.barrier_list(&[transition(r, state, 4)]);
+    unsafe {
+        l.clear_rtv(&TargetView::rtv(r, None).unwrap(), color, &[])
+            .unwrap()
+    };
+    l.barrier_list(&[transition(r, 4, 8)]);
+}
+
 impl Pair {
     fn new(q: &Queue, size: [u32; 3], history: bool) -> Self {
-        let f = Case::sized(q, STAMP, history, None, size);
+        // Both aliases start with independent whole copies. Only the
+        // additional UAV clear below qualifies as ordered invalidation.
+        let f = Case::sized(q, STAMP, false, None, size);
         let bytes = |r: &Resource| allocation_info(&r.desc).unwrap().0;
         if size == LARGER {
             assert!(bytes(&f.new) > bytes(&f.old))
@@ -72,10 +89,18 @@ impl Pair {
         }
         let color = placed(image(10, PEER, RT | UAV), None);
         let mut l = begin(&f.a);
-        l.barrier_list(&[transition(&color, 0, 8)]);
-        clear(&mut l, &color, SEED);
-        clear(&mut l, &f.mirror, CLEAR);
-        execute(q, l);
+        initialize(&mut l, &color, 0, SEED);
+        initialize(&mut l, &f.mirror, 8, CLEAR);
+        if history {
+            l.barrier_list(&[transition(&f.old, 0x40, 8)]);
+            clear(&mut l, &f.old, CLEAR);
+            l.barrier_list(&[transition(&f.old, 8, 0x40)]);
+            // A lost race with commit feedback would select the independent
+            // empty checks. Wait for a last clear in this same recording.
+            history::with_feedback(q, l);
+        } else {
+            execute(q, l);
+        }
         let sampler = sam::new(1, true, "point clamp").unwrap();
         let point = views::SamplerDesc {
             filter: 0,
@@ -104,7 +129,7 @@ impl Pair {
             writer,
             reader,
             color,
-            _words: words,
+            words,
             next: buffer(&[0, 3, 1, 1]),
         }
     }
@@ -125,24 +150,22 @@ impl Pair {
         .unwrap();
     }
 
-    fn start(&self, explicit: Option<ClearValue>) -> CommandList {
+    fn start(&self, l: &mut CommandList, explicit: Option<ClearValue>) {
         let f = &self.f;
-        let mut l = begin(&f.a);
-        f.reader(&mut l);
+        f.reader(l);
         l.barrier_list(&[transition(&f.mirror, 8, 0x40)]);
-        f.inputs(&mut l);
+        f.inputs(l);
         if let Some(value) = explicit {
             l.aliasing_barrier(Some(&f.old), Some(&f.new));
-            clear(&mut l, &f.new, value);
-            l.barrier_list(&[transition(&f.new, 8, 0x40), transition(&f.new, 0x40, 8)]);
+            initialize(l, &f.new, 8, value);
         }
-        self.dispatch(&mut l, &self.writer, &f.args);
+        self.dispatch(l, &self.writer, &f.args);
         l.barrier_list(&[transition(&f.new, 8, 0x40)]);
-        l
     }
 
     fn record(&self, explicit: Option<ClearValue>) -> CommandList {
-        let mut l = self.start(explicit);
+        let mut l = begin(&self.f.a);
+        self.start(&mut l, explicit);
         self.dispatch(&mut l, &self.reader, &self.next);
         l
     }
@@ -222,6 +245,8 @@ fn positive(
         let msg = &warnings[before];
         for phrase in [
             "Ordered GPU grids [70, 1, 1] (status 1",
+            &format!("args {:#x}", p.f.args.gpu_va + 4),
+            &format!("args {:#x}", p.next.gpu_va + 4),
             "list[69] = 0x1",
             "Confirmed",
             "transparent black",
@@ -310,7 +335,9 @@ fn fault(grid: [u32; 3], words: &[u32], next: [u32; 3], expected: &str) {
     let e = q.take_submission_error().expect("ordered error");
     eprintln!("expected denial {e}");
     for part in [
-        "Ordered GPU grids",
+        &format!("Ordered GPU grids {grid:?}"),
+        &format!("args {:#x}) then {next:?}", p.f.args.gpu_va + 4),
+        &format!("args {:#x}", p.next.gpu_va + 4),
         "failed ordered GPU tile check",
         expected,
         "launch [0, 0, 0]",
@@ -330,11 +357,16 @@ fn fault(grid: [u32; 3], words: &[u32], next: [u32; 3], expected: &str) {
 #[test]
 fn gather_pair_submission() {
     cached_images("handoff::tiles::pair::gather_pair_submission", |q| {
+        guards::run(q);
         empty(q, true);
         empty(q, false);
         fault([1; 3], &[u32::MAX, 0], [1; 3], "status 3");
         fault([0, 1, 1], &[0], [1; 3], "predecessor permits work false");
         fault([1; 3], &[0], [4, 1, 1], "capacity 3");
+        fault([1; 3], &[0], [0, 65536, 1], "status 2");
+        fault([1; 3], &[0], [1, 1, 2], "status 2");
+        fault([1, 2, 1], &[0], [1; 3], "status 2");
+        fault([CAP as u32 + 1, 1, 1], &[0], [1; 3], "status 2");
         fault([65536, 0, 1], &[0], [0; 3], "status 2");
         for size in [SMALL, LARGER] {
             let legal = positive(q, size, Some(BLACK), true);

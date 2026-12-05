@@ -289,6 +289,71 @@ fn supported() -> bool {
     true
 }
 
+// Exercise the same Execute, including the classic temporal split and
+// both sides of the R16 Load, with unrelated work between two transfers.
+// Admission diagnostics survive an ordered failure. They confer no write
+// credit on the failed submission.
+pub(in crate::handoff) fn with_ordered_neighbors(
+    q: &Queue,
+    encode: impl FnOnce(&mut CommandList),
+    fault: bool,
+) {
+    if !supported() {
+        return;
+    }
+    let color = Case::new(q, 10);
+    let f = Images::new(q);
+    f.writer(q, 7);
+    let fx = temporal::Temporal::new();
+    let mut l = f.start();
+    color.reader(&mut l);
+    let (state, value) = color.clear(&mut l);
+    encode(&mut l);
+    let scaled = fx.encode(&mut l, true);
+    f.draw(&mut l, &f.new, 9);
+    let cleared = snapshot(&mut l, &color.new, state);
+    let output = snapshot(&mut l, &f.new, 4);
+    let mirror = snapshot(&mut l, &f.mirror, 8);
+    l.close().unwrap();
+    publish(&color.gpu, &color.new);
+    let before = WARNINGS.lock().unwrap().len();
+    let gate = Gate::hold(q);
+    after_feedback(|| q.try_submit(&[&l.cb]));
+    {
+        let messages = WARNINGS.lock().unwrap();
+        let admission = &messages[before..];
+        for needle in [
+            "requested whole ClearUnorderedAccessViewUint",
+            "R16_FLOAT Load",
+            "witnessed render write to red",
+        ] {
+            assert!(
+                admission.iter().any(|s| s.contains(needle)),
+                "{admission:?}"
+            );
+        }
+        assert!(admission.iter().all(|s| !s.contains("Ordered GPU grids")));
+    }
+    drop(gate);
+    q.wait_idle();
+    let err = q.take_submission_error();
+    if fault {
+        assert!(err.unwrap().contains("failed ordered GPU tile check"));
+    } else {
+        assert_eq!(err, None);
+    }
+    temporal::Temporal::check(scaled);
+    assert!(cleared.read() == fill(&color.new, value));
+    assert!(mirror.read() == stripes(OLD, 7, 0x3c00, true));
+    assert!(output.read() == stripes(NEW, 9, 0, false));
+    let messages = WARNINGS.lock().unwrap();
+    let pairs = messages[before..]
+        .iter()
+        .filter(|s| s.contains("Ordered GPU grids"))
+        .count();
+    assert_eq!(pairs, usize::from(!fault));
+}
+
 #[test]
 fn ordered_render_load() {
     if !supported() {
