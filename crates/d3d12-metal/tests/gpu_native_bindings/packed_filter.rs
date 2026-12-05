@@ -9,6 +9,8 @@ use views::SamplerDesc;
 mod edges;
 #[path = "packed_filter/guards.rs"]
 mod guards;
+#[path = "packed_filter/precision.rs"]
+mod precision;
 
 const LOW: u32 = 0x7fc0_03ff;
 const HIGH: u32 = 0x4fde_023f;
@@ -412,6 +414,39 @@ fn pairs(q: &Queue) {
             let l = p.dispatch(1, indirect.then_some(&args));
             corrupt(&p, q, &l, &p.images, 2, 20);
             corrupt(&p, q, &l, &p.samplers, 0, 8);
+            // Invalid descriptions can normalize to the same hardware
+            // state as legal ones. Admission must follow each late write.
+            p.sampler(
+                0,
+                SamplerDesc {
+                    address: [4; 3],
+                    border: [0.125, 0., 0., 0.],
+                    ..state()
+                },
+            );
+            p.reject(q, &l, "sampler border color");
+            p.sampler(
+                0,
+                SamplerDesc {
+                    filter: 0x55,
+                    max_anisotropy: 3,
+                    ..state()
+                },
+            );
+            p.reject(q, &l, "MaxAnisotropy");
+            for filter in [0x115, 0x195] {
+                let desc = SamplerDesc { filter, ..state() };
+                let write = unsafe { sam::write(p.samplers.cpu_base, &desc) };
+                if d3d12_metal::metal::device().unwrap().apple10 {
+                    write.unwrap();
+                    p.reject(q, &l, "unsupported sampler filter");
+                } else {
+                    assert!(write.unwrap_err().contains("reduction requires Apple10"));
+                    let slot = unsafe { (p.samplers.cpu_base as *const Entry).read_unaligned() };
+                    assert_eq!(slot, [0; 24]);
+                    p.reject(q, &l, "slot 0");
+                }
+            }
             p.sampler(0, mixed);
             let got = p.read(q, &l);
             assert_eq!(got[0], half);
@@ -433,7 +468,13 @@ fn pairs(q: &Queue) {
             }
             let l = p.dispatch(1, indirect.then_some(&args));
             p.image(2, Some(&source), &packed);
-            p.sampler(0, state());
+            p.sampler(
+                0,
+                SamplerDesc {
+                    address: [4; 3],
+                    ..state()
+                },
+            );
             assert_eq!(p.read(q, &l), got);
         }
 
@@ -502,6 +543,7 @@ fn reference() {
 pub(super) fn run(q: &Queue) {
     compare(q, ShaderProducer::NativeDxil);
     sweep(q);
+    precision::run(q);
     pairs(q);
     edges::run(q);
     gradient(q);

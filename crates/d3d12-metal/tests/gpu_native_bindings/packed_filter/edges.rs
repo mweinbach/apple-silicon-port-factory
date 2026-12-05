@@ -140,12 +140,16 @@ pub(super) fn run(q: &Queue) {
                         .zip(row)
                 {
                     let expected = sample(d, uv, offset, axes, levels - 1);
-                    // The GPU rounds the separable float blends. Compare
-                    // against the once-rounded f64 corner sum. Constant
-                    // channels and point selections remain exact.
+                    // The spatial sums of these nearby values fit in f64.
+                    // Require the exact rounded result unless two mips
+                    // participate. Those levels round before the f32 blend.
+                    let lod = (uv[3] + d.mip_lod_bias)
+                        .clamp(d.min_lod, d.max_lod)
+                        .clamp(0., (levels - 1) as f32);
+                    let two_mips = d.filter & 1 != 0 && lod.fract() != 0.;
                     for k in 0..4 {
                         let tolerance =
-                            if expected[k] == 0 || expected[k] == 1f32.to_bits() || d.filter == 0 {
+                            if expected[k] == 0 || expected[k] == 1f32.to_bits() || !two_mips {
                                 0
                             } else {
                                 3
