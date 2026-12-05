@@ -1,11 +1,15 @@
 //! Compare all stages and reachable slots of one operation. The compiler
 //! cannot tell when different registers end up naming the same storage.
 
-use super::record::Check;
+mod span;
+pub(super) use span::Origin;
+
+use super::{record::Check, registry::Pins};
 use dxil_metal::{
     native_dxil::{Binding, ResourceKind},
     DescriptorRangeType as Class, ShaderStage,
 };
+use span::Region;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Mode {
@@ -58,7 +62,7 @@ pub(super) struct Aliases {
     textures: bool,
     unorm_store: bool,
     pub(super) raw_vertex: Option<(u128, u32, u32)>,
-    spans: Vec<(Space, u64, u64, Mode)>,
+    spans: Vec<(Region, Mode)>,
     pub(super) tables: Option<super::tables::Selection>,
     pub(super) packed_filter: super::packed_filter::Uses,
     pub(super) line_heap: Option<std::sync::Arc<super::line::Heap>>,
@@ -154,7 +158,7 @@ impl Aliases {
 
     pub fn buffer(&mut self, start: u64, end: u64, mode: Mode) {
         if self.buffers {
-            self.spans.push((Space::Buffer, start, end, mode));
+            self.spans.push((Region::Buffer(start, end), mode));
         }
     }
 
@@ -167,18 +171,27 @@ impl Aliases {
 
     pub fn attachment(&mut self, owner: usize, mip: u32, slices: (u32, u32), mode: Mode) {
         self.textures = true;
-        self.texture(owner, (mip, 1), slices, mode);
+        self.texture_from(owner, (mip, 1), slices, mode, Origin::Attachment);
     }
 
     pub fn texture(&mut self, owner: usize, mips: (u32, u32), slices: (u32, u32), mode: Mode) {
+        self.texture_from(owner, mips, slices, mode, Origin::Other);
+    }
+
+    pub(super) fn texture_from(
+        &mut self,
+        owner: usize,
+        mips: (u32, u32),
+        slices: (u32, u32),
+        mode: Mode,
+        origin: Origin,
+    ) {
         if !self.textures {
             return;
         }
         for mip in mips.0..mips.0 + mips.1 {
             self.spans.push((
-                Space::Texture(owner, mip),
-                slices.0.into(),
-                (slices.0 + slices.1).into(),
+                Region::Texture { owner, mip, first: slices.0, end: slices.0 + slices.1, origin },
                 mode,
             ));
         }
@@ -193,7 +206,8 @@ impl Aliases {
         slices: (u32, u32),
     ) -> u32 {
         let mut mask = (1u32 << mips.1) - 1;
-        for &(space, lo, hi, mode) in &self.spans {
+        for &(region, mode) in &self.spans {
+            let (space, lo, hi) = region.bounds();
             let Space::Texture(id, mip) = space else { continue };
             if id == owner && mode != Mode::Read
                 && (mips.0..mips.0 + mips.1).contains(&mip)
@@ -209,7 +223,8 @@ impl Aliases {
         let mut spans: Vec<_> = self
             .spans
             .iter()
-            .filter_map(|&(space, lo, hi, mode)| {
+            .filter_map(|&(region, mode)| {
+                let (space, lo, hi) = region.bounds();
                 let Space::Texture(owner, mip) = space else {
                     return None;
                 };
@@ -220,23 +235,27 @@ impl Aliases {
         Exclusions::Textures(spans)
     }
 
-    pub fn finish(mut self) -> Result<(), String> {
+    pub(super) fn finish_group(mut self, group: &[Check], keep: &Pins) -> Result<(), String> {
         // A load-only UAV can share bytes with another ordinary UAV or
         // with a read (including an indirect argument). A writer and the
         // argument must still be disjoint. Keep the longest remaining span
         // for load-only UAVs separately. All other simultaneously live
         // spans must have the same mode, so one more span suffices.
-        self.spans
-            .sort_unstable_by_key(|&(space, start, _, _)| (space, start));
+        self.spans.sort_unstable_by_key(|(region, _)| {
+            let (space, start, _) = region.bounds();
+            (space, start)
+        });
         let mut previous = Space::Buffer;
-        let mut active: [Option<(u64, u64, Mode)>; 2] = [None; 2];
-        for (space, lo, hi, next) in self.spans {
+        let mut active: [Option<(&Region, Mode)>; 2] = [None; 2];
+        for &(ref region, next) in &self.spans {
+            let (space, lo, hi) = region.bounds();
             let next = self.shared_arrays.as_ref().map_or(next, |a| a.mode(next));
             if previous != space {
                 previous = space;
                 active = [None; 2];
             }
-            for &(start, end, mode) in active.iter().flatten() {
+            for &(prior, mode) in active.iter().flatten() {
+                let (_, start, end) = prior.bounds();
                 if lo >= end || mode.compatible(next) {
                     continue;
                 }
@@ -256,12 +275,13 @@ impl Aliases {
                     Space::Texture(_, mip) => format!("texture mip {mip} slice {lo}"),
                 };
                 return Err(format!(
-                    "incompatible overlapping {location} ({mode:?} [{start:#x}, {end:#x}), {next:?} [{lo:#x}, {hi:#x}))"
+                    "incompatible overlapping {location} ({mode:?} [{start:#x}, {end:#x}), {next:?} [{lo:#x}, {hi:#x})){}",
+                    span::context(space, (prior.origin(), mode), (region.origin(), next), group, keep)
                 ));
             }
             let span = &mut active[usize::from(next == Mode::ReadUav)];
-            if span.is_none_or(|(_, end, _)| end < hi) {
-                *span = Some((lo, hi, next));
+            if span.is_none_or(|(prior, _)| prior.bounds().2 < hi) {
+                *span = Some((region, next));
             }
         }
         if let Some((key, register, space)) = self.raw_vertex {
@@ -285,7 +305,8 @@ impl Aliases {
         let mut spans: Vec<_> = self
             .spans
             .iter()
-            .filter_map(|&(space, lo, hi, mode)| {
+            .filter_map(|&(region, mode)| {
+                let (space, lo, hi) = region.bounds();
                 (space == Space::Buffer && !mode.compatible(read)).then_some((lo, hi))
             })
             .collect();
@@ -303,6 +324,12 @@ impl Aliases {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl Aliases {
+        fn finish(self) -> Result<(), String> {
+            self.finish_group(&[], &Pins::default())
+        }
+    }
 
     fn all() -> Aliases {
         Aliases {

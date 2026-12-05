@@ -271,6 +271,7 @@ pub(super) fn admit(
     live: &Registry,
     keep: &mut Pins,
     aliases: &mut Aliases,
+    origin: super::aliases::Origin,
 ) -> Result<(), String> {
     let (owner, dxgi, view, marker) = clamped_view(slot, exact, live, keep)?;
     aliases
@@ -364,7 +365,7 @@ pub(super) fn admit(
         }
     }
     // Retain the entire original interval for placement and alias checks.
-    aliases.texture(owner, view.mips, view.slices, Mode::Read);
+    aliases.texture_from(owner, view.mips, view.slices, Mode::Read, origin);
     Ok(())
 }
 

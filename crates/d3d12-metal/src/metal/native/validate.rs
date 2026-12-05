@@ -1,6 +1,6 @@
 //! The final slot and its live backing must both satisfy the compiled access.
 use super::{
-    aliases::{Aliases, Mode},
+    aliases::{Aliases, Mode, Origin},
     r32,
     read_write::{self, QualifiedUav},
     record::{Check, Source},
@@ -159,8 +159,9 @@ impl Plan {
                 }
                 // Resolve the actual, narrowed sampler rows under this same
                 // lock before any image (including a private projection).
-                let samplers = group.iter().filter(|c| c.access.kind == Kind::Sampler);
-                for check in samplers.chain(group.iter().filter(|c| c.access.kind != Kind::Sampler)) {
+                let checks = group.iter().enumerate();
+                let samplers = checks.clone().filter(|(_, c)| c.access.kind == Kind::Sampler);
+                for (row, check) in samplers.chain(checks.filter(|(_, c)| c.access.kind != Kind::Sampler)) {
                     if draw.is_some() && check.access.indexed_draw.is_some() {
                         continue;
                     }
@@ -168,7 +169,7 @@ impl Plan {
                         continue;
                     }
                     check
-                        .admit(live, keep, &mut aliases)
+                        .admit(row, live, keep, &mut aliases)
                         .map_err(|e| check.diagnostic(e))?;
                 }
                 // Resolve directories against the complete ordinary write
@@ -211,7 +212,7 @@ impl Plan {
                         .publish(args, keep)
                         .map_err(|e| format!("native descriptor admission: {e}"))?;
                 }
-                aliases.finish().map_err(|e| match group.first() {
+                aliases.finish_group(group, keep).map_err(|e| match group.first() {
                     Some(check) => format!(
                         "native descriptor admission for group containing {:?} {:032x}: {e}",
                         check.stage, check.key
@@ -237,6 +238,7 @@ impl Plan {
 impl Check {
     pub(super) fn admit(
         &self,
+        row: usize,
         live: &Registry,
         keep: &mut Pins,
         aliases: &mut Aliases,
@@ -244,7 +246,7 @@ impl Check {
         match self.source {
             Source::Root(address) => self.root(address, live, keep, aliases),
             Source::Static(ref saved) => {
-                self.descriptor(saved.entry, self.access.binding, None, live, keep, aliases)
+                self.descriptor(row, saved.entry, self.access.binding, None, live, keep, aliases)
             }
             Source::Table { heap, table } => {
                 for (index, address, slot) in
@@ -272,7 +274,7 @@ impl Check {
                             Binding::Heap { .. } => Binding::Heap { index },
                             _ => return Err("invalid table binding".into()),
                         };
-                        self.descriptor(slot, binding, Some(address), live, keep, aliases)
+                        self.descriptor(row, slot, binding, Some(address), live, keep, aliases)
                     };
                     result.map_err(|e| {
                         let heap = heap.base;
@@ -389,6 +391,7 @@ impl Check {
 
     fn descriptor(
         &self,
+        row: usize,
         slot: Slot,
         binding: Binding,
         address: Option<usize>,
@@ -397,6 +400,7 @@ impl Check {
         aliases: &mut Aliases,
     ) -> Result<(), String> {
         let a = &self.access;
+        let origin = Origin::descriptor(row, binding);
         let exact = live.written_view(address, a, slot, &aliases.indexed_slots)?;
         // Only the private copy can omit a proven unused entry. A larger
         // grid or indirect command still needs an actual compatible write.
@@ -425,7 +429,7 @@ impl Check {
                 || legacy.is_some_and(|p| p.applies(self, binding))
                 || self.heap_dimensions
             {
-                return super::view_lod::admit(self, slot, filter_slot, exact, live, keep, aliases);
+                return super::view_lod::admit(self, slot, filter_slot, exact, live, keep, aliases, origin);
             }
         }
         if a.kind == Kind::Sampler {
@@ -518,7 +522,7 @@ impl Check {
         }
         if aliases.line_heap.is_some()
             && exact.is_some()
-            && super::line::project(self, slot, owner, view, keep, aliases)?
+            && super::line::project(self, slot, owner, view, keep, aliases, origin)?
         {
             return Ok(());
         }
@@ -578,7 +582,7 @@ impl Check {
                     // device, coherence and overlap checks to the actual ID.
                     projected_uav = Some(id);
                 } else {
-                    aliases.texture(owner, *mips, *slices, Mode::Read);
+                    aliases.texture_from(owner, *mips, *slices, Mode::Read, origin);
                     return Ok(());
                 }
             }
@@ -686,7 +690,7 @@ impl Check {
                     {
                         return Err("D32S8 requires a native DXIL compute, vertex or fragment float depth read, depth comparison or unsigned stencil load".into());
                     }
-                    aliases.texture(owner, *mips, *slices, Mode::Read);
+                    aliases.texture_from(owner, *mips, *slices, Mode::Read, origin);
                     return Ok(());
                 }
                 if a.comparison && !*depth {
@@ -778,7 +782,7 @@ impl Check {
                             *slices,
                         )?;
                     }
-                    _ => aliases.texture(owner, *mips, *slices, mode),
+                    _ => aliases.texture_from(owner, *mips, *slices, mode, origin),
                 }
 
                 if a.raster_ordered && !readable {

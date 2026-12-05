@@ -82,7 +82,7 @@ impl<'a> Cache<'a> {
         let a = &check.access;
         // The compiler proves one directory of each kind per entry.
         // Its widest range also covers every rebased suffix.
-        let consumers = checks.iter().filter(|c| {
+        let consumers = checks.iter().enumerate().filter(|(_, c)| {
             c.access.guarded_index()
                 && c.access.guarded_texture == a.guarded_texture
                 && c.key == check.key
@@ -117,7 +117,7 @@ impl<'a> Cache<'a> {
         };
         let packed = if let Some(slots) = slots {
             let mut policies = Vec::new();
-            for c in consumers.clone().filter(|c| c.access.guarded_texture) {
+            for (_, c) in consumers.clone().filter(|(_, c)| c.access.guarded_texture) {
                 let start = c
                     .access
                     .register
@@ -179,13 +179,13 @@ impl<'a> Cache<'a> {
         } else {
             // Ordinary admission can itself add spans for subsequent checks.
             // An unmanaged table never gets a sparse exemption.
-            for c in consumers.clone() {
-                c.admit(live, keep, aliases)?;
+            for (row, c) in consumers.clone() {
+                c.admit(row, live, keep, aliases)?;
             }
             None
         };
         if let Some(tables) = &mut aliases.tables {
-            for c in consumers {
+            for (_, c) in consumers {
                 tables.record_directory(c, packed.is_some())?;
             }
         }
