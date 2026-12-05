@@ -72,6 +72,8 @@ pub(super) fn add_producer(json: &mut String, toolchain: &str, request_key: u128
 }
 
 pub(super) struct Entry<'a> {
+    pub requirements: &'a std::collections::BTreeMap<String, String>,
+    pub zero_initialize_workgroup_memory: bool,
     pub source: ShaderSource<'a>,
     pub ep: &'a naga::EntryPoint,
     pub metal: &'a str,
@@ -84,6 +86,8 @@ pub(super) struct Entry<'a> {
 
 pub(super) fn reflection(entry: Entry<'_>) -> String {
     let Entry {
+        requirements,
+        zero_initialize_workgroup_memory,
         source,
         ep,
         metal,
@@ -166,7 +170,25 @@ pub(super) fn reflection(entry: Entry<'_>) -> String {
         // Nonfinite values were rejected. Debug preserves signed zero and round-trips f64.
         write!(json, "{}:{v:?}", string(k)).unwrap();
     }
-    json.push_str("}}");
+    json.push('}');
+    if matches!(source, ShaderSource::Spirv(_)) {
+        write!(
+            json,
+            r#","zero_initialize_workgroup_memory":{zero_initialize_workgroup_memory}"#
+        )
+        .unwrap();
+    }
+    if !requirements.is_empty() {
+        json.push_str(r#","requirements":{"#);
+        for (i, (key, value)) in requirements.iter().enumerate() {
+            if i != 0 {
+                json.push(',');
+            }
+            write!(json, "{}:{}", string(key), string(value)).unwrap();
+        }
+        json.push('}');
+    }
+    json.push('}');
     json
 }
 

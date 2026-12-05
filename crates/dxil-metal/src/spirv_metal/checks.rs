@@ -986,3 +986,39 @@ fn inspect_specialized_ir_then_assign_slots_on_the_same_entry() {
     options.bindings.combined_samplers.insert((2, 7), 1);
     assert!(prepared.emit(&options.bindings, msl).is_err());
 }
+
+#[test]
+fn direct_vulkan_preserves_uninitialized_workgroup_storage() {
+    let words =
+        wgsl_spirv("var<workgroup> n: u32; @compute @workgroup_size(1) fn main() { n = 7u; }");
+    let input = bytes(&words);
+    let opts = ShaderOptions::default();
+    let prepared = prepare(ShaderSource::Spirv(&input), &opts).unwrap();
+    let msl = MslCompileOptions::default();
+    let ordinary = prepared.emit(&opts.bindings, msl).unwrap();
+    let direct = prepared.emit_vulkan(&opts.bindings, msl).unwrap();
+    assert!(ordinary
+        .translation()
+        .msl_source
+        .contains("threadgroup_barrier"));
+    assert_eq!(
+        ordinary
+            .translation()
+            .msl_source
+            .matches("threadgroup_barrier")
+            .count(),
+        direct
+            .translation()
+            .msl_source
+            .matches("threadgroup_barrier")
+            .count()
+            + 1
+    );
+    assert!(direct
+        .translation()
+        .reflection
+        .json
+        .contains(r#""zero_initialize_workgroup_memory":false"#));
+    assert_eq!(ordinary.bindings(), direct.bindings());
+    assert_ne!(ordinary.request_key(), direct.request_key());
+}
