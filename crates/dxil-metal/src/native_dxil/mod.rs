@@ -32,6 +32,7 @@ mod wave;
 
 pub use arrays::RootIndex;
 pub use bindings::{Binding, ResourceAccess, ResourceKind};
+pub use graphics::link_pixel_writes;
 pub use guards::PhiRefinement;
 pub use load_components::compute_texture_load_components;
 pub use memory::uav::{CounterView, UavOrdering};
@@ -378,6 +379,7 @@ fn compile(
             .as_mut()
             .ok_or_else(|| invalid("missing pixel interface"))?
             .project_outputs(&targets)?;
+        graphics::Interface::link_writes(&mut ir)?;
     } else if stage == ShaderStage::Fragment {
         ir.graphics
             .as_mut()

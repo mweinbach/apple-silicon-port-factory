@@ -66,8 +66,8 @@ impl FragmentProjection {
 
     /// Link one declared source register. An entirely undeclared register
     /// leaves its attachment untouched, regardless of the output write mask.
-    /// Keep the declaration separate from the write proof. Never use the
-    /// unspecified-alpha rule to fill a declared but conditionally written lane.
+    /// Keep the declaration separate from the write proof. A conditional
+    /// store of declared alpha has a different source rule from absent alpha.
     pub fn link_color(
         &self,
         outputs: &mut FragmentOutputs,
@@ -185,6 +185,10 @@ pub struct FragmentOutputs {
     /// Slot bits where a float32 source exports its raw red bits to R32_UINT.
     /// This follows MSC's raw register interpretation.
     pub float_bits_to_uint: u8,
+    /// Per-slot RGBA bits needed by the merger that a surviving path in the
+    /// original DXIL may leave unwritten. Only those paths use the zero word.
+    /// Excludes vector padding, masked stores and undeclared blend alpha.
+    pub possibly_unwritten: [u8; 8],
 }
 
 impl FragmentOutputs {

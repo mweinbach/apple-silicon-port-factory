@@ -180,7 +180,10 @@ pub(crate) fn put_reflection(w: &mut Writer, s: &ShaderReflection) {
         }
         StageInfo::LinkedFragment { outputs, discards } => {
             // Tag 10 predates per-slot specialization diagnostics.
-            if outputs.unspecified_alpha != 0 || outputs.float_bits_to_uint != 0 {
+            if outputs.possibly_unwritten != [0; 8] {
+                w.u8(13).u8(outputs.unspecified_alpha).u8(outputs.float_bits_to_uint);
+                w.buf.extend_from_slice(&outputs.possibly_unwritten);
+            } else if outputs.unspecified_alpha != 0 || outputs.float_bits_to_uint != 0 {
                 w.u8(11).u8(outputs.unspecified_alpha).u8(outputs.float_bits_to_uint);
             } else {
                 w.u8(10);
@@ -336,7 +339,7 @@ pub(crate) fn get_reflection(r: &mut Reader) -> Result<ShaderReflection, Error> 
         },
         8 => StageInfo::Amplification { threadgroup_size: r.u32x3()?, max_payload_size_in_bytes: r.u32()? },
         9 => StageInfo::RayTracing { is_indirect_intersection_function: r.bool()? },
-        tag @ (10 | 11) => fragment::reflection(r, tag == 11)?,
+        tag @ (10 | 11 | 13) if stage == ShaderStage::Fragment => fragment::reflection(r, tag)?,
         12 if stage == ShaderStage::Fragment => fragment::standalone(r)?,
         14 if stage == ShaderStage::Fragment
             && function_name == crate::native_dxil::STANDALONE_ORDERED_FRAGMENT_ENTRY =>

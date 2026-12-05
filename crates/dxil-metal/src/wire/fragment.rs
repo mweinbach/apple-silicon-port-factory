@@ -57,9 +57,21 @@ fn targets(r: &mut Reader<'_>) -> Result<FragmentTargets, Error> {
     Ok(slots)
 }
 
-pub(super) fn reflection(r: &mut Reader<'_>, extended: bool) -> Result<StageInfo, Error> {
-    let (unspecified_alpha, float_bits_to_uint) =
-        if extended { (r.u8()?, r.u8()?) } else { (0, 0) };
+pub(super) fn reflection(r: &mut Reader<'_>, tag: u8) -> Result<StageInfo, Error> {
+    let (unspecified_alpha, float_bits_to_uint) = if tag == 10 {
+        (0, 0)
+    } else {
+        (r.u8()?, r.u8()?)
+    };
+    let mut possibly_unwritten = [0; 8];
+    if tag == 13 {
+        for mask in &mut possibly_unwritten {
+            *mask = r.u8()?;
+        }
+        if possibly_unwritten == [0; 8] {
+            return Err(bad("empty conditional color masks"));
+        }
+    }
     let colors = targets(r)?;
     crate::fragment::validate_fields(&colors, unspecified_alpha, float_bits_to_uint)
         .map_err(|s| bad(&s))?;
@@ -67,16 +79,20 @@ pub(super) fn reflection(r: &mut Reader<'_>, extended: bool) -> Result<StageInfo
         return Err(bad("empty emitted fragment target"));
     }
     let (depth, coverage, discards) = flags(r)?;
-    Ok(StageInfo::LinkedFragment {
-        outputs: FragmentOutputs {
-            colors,
-            depth,
-            coverage,
-            unspecified_alpha,
-            float_bits_to_uint,
-        },
-        discards,
-    })
+    let outputs = FragmentOutputs {
+        colors,
+        depth,
+        coverage,
+        unspecified_alpha,
+        float_bits_to_uint,
+        possibly_unwritten,
+    };
+    for (slot, mask) in possibly_unwritten.into_iter().enumerate() {
+        if mask & !outputs.source_mask(slot) != 0 {
+            return Err(bad("conditional color outside linked source lanes"));
+        }
+    }
+    Ok(StageInfo::LinkedFragment { outputs, discards })
 }
 
 pub(super) fn put_standalone(w: &mut Writer, outputs: &crate::StandaloneOutputs, discards: bool) {
@@ -282,6 +298,53 @@ mod tests {
     }
 
     #[test]
+    fn linked_conditional_masks_require_observable_declared_source_lanes() {
+        let mut outputs = FragmentOutputs::default();
+        outputs.colors[1] = field(Float, 9, 4);
+        outputs.unspecified_alpha = 2;
+        outputs.colors[6] = field(Uint, 1, 1);
+        outputs.float_bits_to_uint = 64;
+        outputs.possibly_unwritten[1] = 1;
+        outputs.possibly_unwritten[6] = 1;
+        let mut r = ShaderReflection {
+            stage: ShaderStage::Fragment,
+            function_name: "pixel".into(),
+            resources: vec![],
+            needs_function_constants: false,
+            function_constants: vec![],
+            info: StageInfo::LinkedFragment {
+                outputs,
+                discards: true,
+            },
+            json: String::new(),
+        };
+        let mut w = Writer::default();
+        put_reflection(&mut w, &r);
+        assert_eq!(get_reflection(&mut Reader::new(&w.buf)).unwrap(), r);
+        for n in 0..w.buf.len() {
+            assert!(get_reflection(&mut Reader::new(&w.buf[..n])).is_err());
+        }
+        r.stage = ShaderStage::Vertex;
+        let mut w = Writer::default();
+        put_reflection(&mut w, &r);
+        assert!(get_reflection(&mut Reader::new(&w.buf)).is_err());
+
+        let mut payload = vec![2, 64];
+        payload.extend(outputs.possibly_unwritten);
+        payload.extend(crate::fragment::encode(&outputs.colors));
+        payload.extend([0, 0, 1]);
+        assert_eq!(reflection(&mut Reader::new(&payload), 13).unwrap(), r.info);
+        // Absent slot, padding, undeclared blend alpha and narrowed integer.
+        for (slot, lanes) in [(0, 1), (1, 2), (1, 8), (6, 2)] {
+            let mut bad = payload.clone();
+            bad[2 + slot] = lanes;
+            assert!(reflection(&mut Reader::new(&bad), 13).is_err());
+        }
+        payload[2..10].fill(0);
+        assert!(reflection(&mut Reader::new(&payload), 13).is_err());
+    }
+
+    #[test]
     fn optional_request_prefix_preserves_legacy_frames_and_checks_every_slot() {
         let mut opts = CompileOptions {
             int_rt_mask: 8,
@@ -354,11 +417,11 @@ mod tests {
 
         let mut payload = crate::fragment::encode(&colors).to_vec();
         payload.extend([2, 1, 1]);
-        assert_eq!(reflection(&mut Reader::new(&payload), false).unwrap(), info);
+        assert_eq!(reflection(&mut Reader::new(&payload), 10).unwrap(), info);
         for (i, byte) in [(7, 0), (24, 4), (25, 2), (26, 2)] {
             let mut bad = payload.clone();
             bad[i] = byte;
-            assert!(reflection(&mut Reader::new(&bad), false).is_err());
+            assert!(reflection(&mut Reader::new(&bad), 10).is_err());
         }
     }
 
@@ -419,7 +482,7 @@ mod tests {
             let mut payload = flags.to_vec();
             payload.extend(crate::fragment::encode(&colors));
             payload.extend([0; 3]);
-            assert!(reflection(&mut Reader::new(&payload), true).is_err());
+            assert!(reflection(&mut Reader::new(&payload), 11).is_err());
         }
     }
 

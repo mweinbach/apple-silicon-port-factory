@@ -15,7 +15,14 @@ impl Interface {
         if ir.globals.values().any(|g| g.initial.is_none()) || super::uses(ir, 80) {
             return Err(unsupported("threadgroup storage or barrier in graphics"));
         }
-        self.check_writes(ir).map(|_| ())
+        let allowed = if let Some(linked) = self.linked {
+            linked.possibly_unwritten
+        } else if self.standalone.is_some() {
+            [15; 8]
+        } else {
+            [0; 8]
+        };
+        self.check_writes(ir, allowed).map(|_| ())
     }
 
     pub(in crate::native_dxil) fn field(
@@ -55,15 +62,21 @@ impl Interface {
     }
 
     /// Intersect definitely written lanes on surviving incoming edges, including
-    /// loop back edges. Record the union of missing standalone color lanes.
+    /// loop back edges. Record the union of missing pixel color lanes.
     /// At each merge the set of definitely written lanes can only shrink.
-    pub(super) fn check_writes(&self, ir: &Shader) -> Result<[u8; 8]> {
-        let mut missing = [0; 8];
+    pub(super) fn check_writes(
+        &self,
+        ir: &Shader,
+        allowed: [u8; 8],
+    ) -> Result<super::outputs::ColorWrites> {
+        let mut writes = super::outputs::ColorWrites::default();
         if self.outputs.is_empty() {
-            return Ok(missing);
+            return Ok(writes);
         }
         let mut incoming = vec![None; ir.blocks.len()];
-        incoming[0] = Some(vec![0u8; self.outputs.len()]);
+        *incoming
+            .first_mut()
+            .ok_or_else(|| invalid("missing entry block"))? = Some(vec![0u8; self.outputs.len()]);
         let mut todo = VecDeque::from([0]);
         'block: while let Some(b) = todo.pop_front() {
             let mut set = incoming[b].as_ref().unwrap().clone();
@@ -73,9 +86,12 @@ impl Interface {
                     if mask & required != required {
                         // D3D11.3 §16.9.1 leaves a declared pixel color channel
                         // without a write undefined. This says nothing about
-                        // depth, coverage, pre-raster outputs or a linked ABI.
-                        if self.standalone.is_some() && f.semantic == Semantic::Target {
-                            missing[f.index as usize] |= required & !mask;
+                        // depth, coverage or pre-raster outputs. A linked entry
+                        // can only rely on choices made on the original graph.
+                        if f.semantic == Semantic::Target
+                            && required & !mask & !allowed[f.index as usize] == 0
+                        {
+                            writes.missing[f.index as usize] |= required & !mask;
                             continue;
                         }
                         return Err(unsupported(format!(
@@ -90,12 +106,20 @@ impl Interface {
                 // Only a proven discard kills an edge of this dataflow proof.
                 // Keep the original CFG, instruction checks and emission intact
                 // (including helper-lane work and effects *before* the discard).
-                if matches!(i.op, Op::Dx { opcode: 82, .. }) && ir.bits(i.args[0]) == Ok(1) {
-                    continue 'block;
+                if matches!(i.op, Op::Dx { opcode: 82, .. }) {
+                    let [condition] = i.args[..] else {
+                        return Err(invalid("invalid discard operands"));
+                    };
+                    if ir.bits(condition) == Ok(1) {
+                        continue 'block;
+                    }
                 }
                 if matches!(i.op, Op::Dx { opcode: 5, .. }) {
-                    let (n, _, col) = self.field(ir, &i.args, false)?;
+                    let (n, f, col) = self.field(ir, &i.args, false)?;
                     set[n] |= 1 << col;
+                    if f.semantic == Semantic::Target {
+                        writes.stored[f.index as usize] |= 1 << col;
+                    }
                 }
                 if ir.geometry.is_some()
                     && matches!(
@@ -114,7 +138,10 @@ impl Interface {
                 complete(&set, "return")?;
             }
             for next in ir.blocks[b].exit.targets() {
-                if let Some(prev) = &mut incoming[next] {
+                let edge = incoming
+                    .get_mut(next)
+                    .ok_or_else(|| invalid("missing successor"))?;
+                if let Some(prev) = edge {
                     let mut changed = false;
                     for (old, &new) in prev.iter_mut().zip(&set) {
                         changed |= *old & new != *old;
@@ -124,12 +151,12 @@ impl Interface {
                         continue;
                     }
                 } else {
-                    incoming[next] = Some(set.clone());
+                    *edge = Some(set.clone());
                 }
                 todo.push_back(next);
             }
         }
-        Ok(missing)
+        Ok(writes)
     }
 }
 

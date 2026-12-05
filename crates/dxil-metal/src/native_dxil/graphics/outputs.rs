@@ -1,12 +1,76 @@
 //! Project only the final pixel exports. Signature IDs and store validation
 //! always refer to the original fields, including completely unbound slots.
 
-use super::super::ir::Shader;
+use super::super::{decode, invalid, ir::Shader, stream};
 use super::{unsupported, Component, Field, Interface, Result, Semantic};
 use crate::{
     FragmentComponent, FragmentDepth, FragmentOutputs, FragmentProjection, FragmentTarget,
     StandaloneOutputs,
 };
+
+/// Source control flow is independent of the root layout and render targets.
+/// Capture the choices before optimization so the linker can derive the same
+/// contract from the original bytes on a cache hit. Later passes may prove a
+/// path infeasible, but must never introduce another uninitialized lane.
+#[derive(Clone, Copy, Default)]
+pub(super) struct ColorWrites {
+    pub(super) stored: [u8; 8],
+    pub(super) missing: [u8; 8],
+}
+
+impl ColorWrites {
+    fn project(self, outputs: &mut FragmentOutputs) -> Result<()> {
+        for slot in 0..8 {
+            let missing = self.missing[slot] & outputs.source_mask(slot);
+            if missing & !self.stored[slot] != 0 {
+                return Err(unsupported(format!(
+                    "SV_Target{slot} has no source store for required lanes {:#x}",
+                    missing & !self.stored[slot]
+                )));
+            }
+            outputs.possibly_unwritten[slot] = missing;
+        }
+        Ok(())
+    }
+}
+
+/// Complete a signature-checked native pixel contract with the exact source
+/// lane choices. This inspects DXIL and control flow only. It needs no root
+/// signature, code generation, toolchain or device. Multiple pipelines using
+/// the same shader can share the small unprojected result.
+pub fn link_pixel_writes(bytes: &[u8], outputs: &mut FragmentOutputs) -> Result<()> {
+    use crate::dxbc::{Container, ProgramKind, FOURCC_DXIL};
+    use std::collections::HashMap;
+    use std::sync::{LazyLock, Mutex};
+
+    static CACHE: LazyLock<Mutex<HashMap<u128, ColorWrites>>> = LazyLock::new(Default::default);
+    let key = crate::hash::hash128(bytes);
+    let cached = CACHE.lock().unwrap().get(&key).copied();
+    if let Some(writes) = cached {
+        return writes.project(outputs);
+    }
+    let c = Container::parse(bytes).map_err(|e| invalid(e.to_string()))?;
+    let profile = c
+        .program()
+        .filter(|p| p.kind == ProgramKind::Pixel)
+        .ok_or_else(|| invalid("expected a pixel shader"))?;
+    let bits = c
+        .part(FOURCC_DXIL)
+        .and_then(crate::bitcode::dxil_part_bitcode)
+        .ok_or_else(|| invalid("missing pixel DXIL bitcode"))?;
+    let ir = decode::import(&stream::module(bits)?, &c, profile)?;
+    let ps = ir
+        .graphics
+        .as_ref()
+        .ok_or_else(|| invalid("missing pixel interface"))?;
+    let writes = ps.check_writes(&ir, [15; 8])?;
+    let mut cache = CACHE.lock().unwrap();
+    if cache.len() >= 4096 {
+        cache.clear();
+    }
+    cache.insert(key, writes);
+    writes.project(outputs)
+}
 
 impl Interface {
     pub(super) fn output_mask(&self, f: &Field) -> u8 {
@@ -64,8 +128,7 @@ impl Interface {
     ) -> Result<()> {
         let mut outputs = FragmentOutputs::default();
         (outputs.depth, outputs.coverage) = self.visit_outputs(|f, component| {
-            // check_writes independently proves every required store
-            // at every surviving return, including after CFG joins.
+            // The source write analysis separately checks surviving returns.
             let declared = f.mask as u8;
             targets
                 .link_color(
@@ -80,6 +143,12 @@ impl Interface {
         self.linked = Some(outputs);
         self.standalone = None;
         Ok(())
+    }
+
+    pub(in crate::native_dxil) fn link_writes(ir: &mut Shader) -> Result<()> {
+        let ps = ir.graphics.as_ref().expect("verified pixel signature");
+        let writes = ps.check_writes(ir, [15; 8])?;
+        writes.project(ir.graphics.as_mut().unwrap().linked.as_mut().unwrap())
     }
 
     pub(in crate::native_dxil) fn standalone_outputs(&mut self, int_rt_mask: u8) -> Result<()> {
@@ -108,7 +177,7 @@ impl Interface {
         // that originally needed an unspecified value.
         let ps = ir.graphics.as_ref().expect("verified pixel signature");
         let mut outputs = ps.standalone.expect("unprojected pixel entry");
-        outputs.possibly_unwritten = ps.check_writes(ir)?;
+        outputs.possibly_unwritten = ps.check_writes(ir, [15; 8])?.missing;
         ir.graphics.as_mut().unwrap().standalone = Some(outputs);
         Ok(())
     }

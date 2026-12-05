@@ -173,38 +173,46 @@ impl Interface {
         let exit = if !has_outputs {
             "return;"
         } else {
-            if self.linked.is_some() || super::uses(ir, 82) {
-                // Initialize padding and discarded lanes. check_writes still
-                // proves all observable source stores independently.
+            // A discarded path may reach the syntactic return without any
+            // outputs. Otherwise initialize only padding and the documented
+            // choices. Actual stores always run in their original order.
+            if super::uses(ir, 82) {
                 s.push_str("  PFOutput pf_out = {};\n");
-                if let Some(linked) = &self.linked {
-                    for f in &self.outputs {
-                        if f.semantic == Target && linked.unspecified_alpha & (1 << f.index) != 0 {
-                            writeln!(
-                                s,
-                                "  pf_out.{}.w = 0.0f; // unspecified blend alpha",
-                                f.member()
-                            )
-                            .unwrap();
-                        }
-                    }
-                }
             } else {
                 s.push_str("  PFOutput pf_out;\n");
-                if let Some(outputs) = &self.standalone {
-                    // Only initialize lanes without a guaranteed store. Every
-                    // executed store still overwrites its lane in source order.
-                    for f in self.outputs.iter().filter(|f| f.semantic == Target) {
-                        for col in 0..f.width {
-                            if outputs.possibly_unwritten[f.index as usize] & (1 << col) != 0 {
-                                writeln!(
-                                    s,
-                                    "  pf_out.{} = 0; // possibly unwritten color",
-                                    f.lane(col, f.width)
-                                )
-                                .unwrap();
-                            }
+            }
+            for f in self.outputs.iter().filter(|f| f.semantic == Target) {
+                let slot = f.index as usize;
+                let width = self.output_width(f);
+                let missing = if let Some(linked) = &self.linked {
+                    let Some(target) = linked.colors[slot] else {
+                        continue;
+                    };
+                    for col in 0..width {
+                        if target.mask & (1 << col) == 0 {
+                            writeln!(s, "  pf_out.{} = 0; // padding", f.lane(col, width)).unwrap();
                         }
+                    }
+                    if linked.unspecified_alpha & (1 << slot) != 0 {
+                        writeln!(
+                            s,
+                            "  pf_out.{}.w = 0.0f; // unspecified blend alpha",
+                            f.member()
+                        )
+                        .unwrap();
+                    }
+                    linked.possibly_unwritten[slot]
+                } else {
+                    self.standalone.map_or(0, |o| o.possibly_unwritten[slot])
+                };
+                for col in 0..width {
+                    if missing & (1 << col) != 0 {
+                        writeln!(
+                            s,
+                            "  pf_out.{} = 0; // possibly unwritten color",
+                            f.lane(col, width)
+                        )
+                        .unwrap();
                     }
                 }
             }
