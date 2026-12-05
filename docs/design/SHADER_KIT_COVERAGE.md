@@ -1014,6 +1014,13 @@ binary loads, six local pipeline builds and zero conversions or source
 compilations including startup. The ordinary driver still compiles a
 startup library. Keep the driver and its notices together.
 
+A [separate Windows test](../VULKAN_PACKAGING.md#run-original-vulkan-sample-shaders-in-a-signed-guest)
+uses eight unmodified Khronos binaries and five project modules. Some
+stages appear more than once. Its signed, tier-2 player reopens 17 stage
+occurrences. The driver reports 18 binary loads including startup, 13
+device pipeline builds and zero source builds or conversions. All five
+32 × 32 images matched the separate reference run byte for byte.
+
 Those guests exercise a subset of the public shader inventory. Advanced
 program tests run directly on Metal with the required host state. Mobile
 results cover compilation for iOS and Simulator. We have no physical iOS
