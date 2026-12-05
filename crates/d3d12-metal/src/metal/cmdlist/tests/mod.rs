@@ -67,11 +67,15 @@ fn test_buffer(size: u64, ty: u32, flags: u32) -> Resource {
 }
 
 fn test_texture(w: u64, h: u32, format: u32, flags: u32) -> Resource {
+    test_texture_layers(w, h, format, flags, 1)
+}
+
+fn test_texture_layers(w: u64, h: u32, format: u32, flags: u32, layers: u16) -> Resource {
     let d = ResourceDesc {
         Dimension: dim::TEXTURE2D,
         Width: w,
         Height: h,
-        DepthOrArraySize: 1,
+        DepthOrArraySize: layers,
         MipLevels: 1,
         Format: format,
         SampleCount: 1,

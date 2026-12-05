@@ -245,3 +245,7 @@ mod cache;
 
 #[path = "gpu_mesh/bindings.rs"]
 mod bindings;
+
+#[cfg(target_os = "macos")]
+#[path = "gpu_mesh/indirect.rs"]
+mod indirect;

@@ -20,7 +20,7 @@ use dxil_metal::root_signature::{RootParameterLayoutKind, RootSignatureLayout};
 use objc2::runtime::ProtocolObject;
 use objc2_metal::*;
 
-pub(super) mod utility;
+pub(crate) mod utility;
 
 /// `D3D12_INDIRECT_ARGUMENT_TYPE`.
 pub mod arg {

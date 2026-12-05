@@ -1065,10 +1065,11 @@ impl MeshIcbParams {
     }
 }
 
-const MESH_ICB_SRC: &str = r#"
+pub(crate) const MESH_ICB_SRC: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
 
+namespace mesh_expansion {
 struct Patch { uint src; uint dst; uint dwords; uint kind; };
 struct MeshIcbParams {
     command_buffer icb;
@@ -1139,82 +1140,29 @@ static void encode_mesh(constant MeshIcbParams& p, uint i) {
     rc.draw_mesh_threadgroups(uint3(gx, gy, gz), obj_tg, uint3(p.mesh_x, p.mesh_y, p.mesh_z));
 }
 
-kernel void aw2_ei_mesh_icb(constant MeshIcbParams& p [[buffer(0)]], uint i [[thread_position_in_grid]]) {
-    encode_mesh(p, i);
+} // namespace mesh_expansion
+
+kernel void aw2_ei_mesh_icb(constant mesh_expansion::MeshIcbParams& p [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+    mesh_expansion::encode_mesh(p, i);
 }
 
-vertex void aw2_ei_mesh_icb_vs(constant MeshIcbParams& p [[buffer(0)]], uint i [[vertex_id]]) {
-    encode_mesh(p, i);
+vertex void aw2_ei_mesh_icb_vs(constant mesh_expansion::MeshIcbParams& p [[buffer(0)]], uint i [[vertex_id]]) {
+    mesh_expansion::encode_mesh(p, i);
 }
 "#;
 
-struct MeshIcbLib(Result<Retained<crate::metal::pipeline::MtlLibrary>, String>);
-unsafe impl Send for MeshIcbLib {}
-unsafe impl Sync for MeshIcbLib {}
-
-fn mesh_icb_library() -> Result<&'static crate::metal::pipeline::MtlLibrary, String> {
-    static L: OnceLock<MeshIcbLib> = OnceLock::new();
-    L.get_or_init(|| MeshIcbLib(crate::metal::pipeline::library_from_source("mesh indirect icb kernel", MESH_ICB_SRC)))
-        .0
-        .as_deref()
-        .map_err(|e| e.clone())
-}
-
-struct MeshIcbKernel(Result<Retained<MtlComputePso>, String>);
-unsafe impl Send for MeshIcbKernel {}
-unsafe impl Sync for MeshIcbKernel {}
-
-/// Compute fallback expander for `PORT_EI_INPASS=0` mesh `ExecuteIndirect` ICBs.
+/// GPU compute expansion for mesh commands, including bundled archive replay.
 pub fn mesh_icb_kernel() -> Result<&'static MtlComputePso, String> {
-    let tg = crate::metal::pipeline::fast_bind_pso().then_some([64, 1, 1]);
-    static K: OnceLock<MeshIcbKernel> = OnceLock::new();
-    let k = K.get_or_init(|| {
-        MeshIcbKernel(mesh_icb_library().and_then(|lib| {
-            crate::metal::pipeline::compute_pipeline_from_function_tg(lib, "aw2_ei_mesh_icb", tg)
-        }))
-    });
-    k.0.as_deref().map_err(|e| e.clone())
+    crate::metal::indirect::utility::Kernel::Mesh.get()
 }
 
-struct MeshExpanders(Mutex<HashMap<(Vec<u32>, u32), Retained<MtlRenderPipeline>>>);
-unsafe impl Send for MeshExpanders {}
-unsafe impl Sync for MeshExpanders {}
-
-/// In-pass `Point` vertex-stage expander (`aw2_ei_mesh_icb_vs`) for a render pass with
-/// `rtv_formats` (DXGI) and `sample_count`, encoding `MTLIndirectCommandTypeDrawMeshThreadgroups`
-/// commands without splitting the open render pass.
+/// Explicitly request the in-pass mesh expander for these attachments.
+/// ExecuteIndirect can also use compute when the render descriptor misses.
 pub fn mesh_icb_expander(
     rtv_formats: &[u32],
     sample_count: u32,
 ) -> Result<Retained<MtlRenderPipeline>, String> {
-    static E: OnceLock<MeshExpanders> = OnceLock::new();
-    let e = E.get_or_init(|| MeshExpanders(Mutex::new(HashMap::new())));
-    let key = (rtv_formats.to_vec(), sample_count.max(1));
-    if let Some(p) = e.0.lock().unwrap().get(&key) {
-        return Ok(p.clone());
-    }
-    let lib = mesh_icb_library()?;
-    let desc = MTL4RenderPipelineDescriptor::new();
-    desc.setVertexFunctionDescriptor(Some(&crate::metal::pipeline::function_descriptor(
-        lib,
-        "aw2_ei_mesh_icb_vs",
-    )));
-    desc.setRasterizationEnabled(false);
-    desc.setLabel(Some(&NSString::from_str("aw2 ExecuteIndirect mesh expander")));
-    let ca = desc.colorAttachments();
-    for (i, f) in rtv_formats.iter().enumerate().take(8) {
-        let a = unsafe { ca.objectAtIndexedSubscript(i) };
-        a.setPixelFormat(crate::format::info(*f).mtl);
-    }
-    unsafe { desc.setRasterSampleCount(key.1 as usize) };
-    desc.setInputPrimitiveTopology(MTLPrimitiveTopologyClass::Point);
-    let mut h = dxil_metal::hash::KeyHasher::new("d3d12-metal ei mesh expander v1");
-    h.bytes(format!("{:?}|{}", key.0, key.1).as_bytes());
-    let pso = pso_cache()?
-        .render_pipeline(Some(h.finish()), &desc)
-        .map_err(|err| format!("ExecuteIndirect mesh expander: {err}"))?;
-    e.0.lock().unwrap().insert(key, pso.clone());
-    Ok(pso)
+    crate::metal::indirect::utility::Expander::Mesh.get(rtv_formats, sample_count)
 }
 
 struct MeshIcbChunk {

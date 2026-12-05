@@ -12,6 +12,7 @@ use super::CommandList;
 use crate::metal::binding::{self, MtlArgumentTable};
 use crate::metal::clear;
 use crate::metal::encstats as stats;
+use crate::metal::indirect::utility::Expander;
 use crate::metal::indirect::{self, IndirectLayout, KernelParams, TessGridParams, Work};
 use crate::metal::indirect_icb::{self, IcbParams, MtlIcb, PrepBatch, PrepItem, MAX_PREP_BATCH};
 use crate::metal::passtiming as pt;
@@ -2604,7 +2605,9 @@ impl CommandList {
         if self.opts.opt_icb_fast_v3 {
             stats::inc(&stats::c::icb_v3_fast);
         }
-        let in_pass = indirect_icb::draw_in_pass(&p.rtv_formats, p.sample_count, use_v2, use_v3)?;
+        let expander = Expander::draw(use_v2, use_v3);
+        let formats = self.icb_rtv_formats(&p.rtv_formats);
+        let in_pass = expander.in_pass(&formats, p.sample_count)?;
         if self.opts.opt_icb_batch && in_pass && !pt::split() {
             let _ = p.active_icb_pso()?;
             let writes_uav = self.gfx_pso_writes_uav(&p);
@@ -2689,11 +2692,7 @@ impl CommandList {
                 });
                 return Ok(());
             }
-            let ex = if use_v3 {
-                indirect_icb::expander_v3(&p.rtv_formats, p.sample_count)?
-            } else {
-                indirect_icb::expander_with(&p.rtv_formats, p.sample_count, true)?
-            };
+            let ex = expander.get(&formats, p.sample_count)?;
             let check_hazard = self.gfx.pass_uav_hazard
                 && self.opts.opt_rp_split_exact_keep
                 && (writes_uav || p.uses_uav);
@@ -2808,11 +2807,7 @@ impl CommandList {
             MTLStages::Vertex | MTLStages::Object | MTLStages::Mesh | MTLStages::Fragment
         };
         let (e, icb) = if in_pass {
-            let ex = if use_v3 {
-                indirect_icb::expander_v3(&p.rtv_formats, p.sample_count)?
-            } else {
-                indirect_icb::expander_with(&p.rtv_formats, p.sample_count, use_v2)?
-            };
+            let ex = expander.get(&formats, p.sample_count)?;
             let (e, _p, _prim) = self.begin_draw_ext(None, &[0u8; 20], true)?;
             let (icb, params, root) = self.alloc_icb_params(
                 &mut q,
@@ -2904,10 +2899,8 @@ impl CommandList {
         Ok(())
     }
 
-    /// GPU-encoded `ExecuteIndirect(DispatchMesh)` using `MTLIndirectCommandTypeDrawMeshThreadgroups`
-    /// and an in-pass `Point` vertex expander (`aw2_ei_mesh_icb_vs`), staying inside the open
-    /// TBDR render pass without splitting into a compute encoder, wiping discard marks, or
-    /// issuing a `0..max_count` CPU loop.
+    /// Encode mesh commands on the GPU. The vertex and compute entry points
+    /// use the same arguments, command range, root patches and grid checks.
     fn execute_indirect_mesh_icb(
         &mut self,
         l: &IndirectLayout,
@@ -2970,13 +2963,13 @@ impl CommandList {
         let cb_ptr = Retained::as_ptr(logical_cb) as usize;
         let alloc_key = self.alloc_key;
 
-        let (e, icb) = if indirect_icb::in_pass() {
+        let formats = self.icb_rtv_formats(&p.rtv_formats);
+        let (e, icb) = if Expander::Mesh.in_pass(&formats, p.sample_count)? {
             // Preserve `pass_uav_hazard` ordering, render-pass barriers (including
             // `MTLStages::Vertex` + `READS_BUF` for the vertex expander's `args`/`count`/`pred`
             // inputs), dynamic state, and masked RTV attachments via `begin_mesh_for(true, true)`.
             let (e, _p) = self.begin_mesh_for(true, true)?;
-            let eff_fmts = self.open_pass_rtv_formats(&p.rtv_formats);
-            let ex = crate::mesh::mesh_icb_expander(&eff_fmts, p.sample_count)?;
+            let ex = Expander::Mesh.get(&formats, p.sample_count)?;
             let (icb, location) =
                 crate::mesh::alloc_mesh_icb(cb_ptr, alloc_key, max_count, has_object)?;
             q.icb = unsafe { std::mem::transmute::<MTLResourceID, u64>(icb.gpuResourceID()) };

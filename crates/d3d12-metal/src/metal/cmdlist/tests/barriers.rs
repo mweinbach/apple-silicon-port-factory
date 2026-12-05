@@ -2523,7 +2523,7 @@ fn ro_dsv_dontcare_skips_tile_store_and_waw_barriers_while_preserving_depth_sten
 
     l.gfx_root.set_constants(0, 0, &[0, 0, 0x3f80_0000, 0x3f80_0000]).unwrap();
     l.set_render_targets(vec![rtv_b], Some(dsv_ro_both));
-    l.set_graphics_pipeline(pso_ro_ds);
+    l.set_graphics_pipeline(pso_ro_ds.clone());
     l.set_viewports(vec![MTLViewport { originX: 0.0, originY: 0.0, width: 8.0, height: 8.0, znear: 0.125, zfar: 1.0 }]);
     l.draw(3, 1, 0, 0).unwrap();
     l.end_encoder();
@@ -2556,6 +2556,28 @@ fn ro_dsv_dontcare_skips_tile_store_and_waw_barriers_while_preserving_depth_sten
     l.end_encoder();
     assert_eq!(stats::c::ro_dsv_dontcare.load(Relaxed) - dc2, 1, "single-plane D32_FLOAT with DSV_READ_ONLY_DEPTH must use DontCare");
     assert!(!l.bar.written.contains(&d32_id), "single-plane D32_FLOAT with DSV_READ_ONLY_DEPTH must NOT be added to self.written");
+
+    // The first PSO in a layered pass can be ordinary. A later ordered
+    // draw may reuse the encoder, split between primitives and reload both
+    // planes. Check the store decisions even on GPUs that retain DontCare.
+    let array = test_texture_layers(8, 8, D32_S8, resource_flags::ALLOW_DEPTH_STENCIL, 2);
+    let colors = test_texture_layers(8, 8, RGBA8_UNORM, resource_flags::ALLOW_RENDER_TARGET, 2);
+    let layered = TargetView::dsv(&array, Some(&[D32_S8, 4, 0, 0, 0, 2])).unwrap();
+    let ro = TargetView::dsv(&array, Some(&[D32_S8, 4, 3, 0, 0, 2])).unwrap();
+    let color = TargetView::rtv(&colors, Some(&[RGBA8_UNORM, 5, 0, 0, 2, 0])).unwrap();
+    unsafe { l.clear_dsv(&layered, true, 0.5, true, 0x2A, &[]).unwrap() };
+    l.set_graphics_pipeline(pso_ro_ds);
+    l.set_render_targets(vec![color], Some(layered));
+    l.draw(3, 1, 0, 0).unwrap();
+    l.end_encoder();
+    let array_id = &array as *const Resource as usize;
+    l.barrier_list_with(&[Barrier::Transition(array_id, STATE_DEPTH_WRITE, STATE_DEPTH_READ)], true, false);
+    let dc3 = stats::c::ro_dsv_dontcare.load(Relaxed);
+    l.set_render_targets(vec![color], Some(ro));
+    l.draw(3, 1, 0, 0).unwrap();
+    l.end_encoder();
+    assert_eq!(stats::c::ro_dsv_dontcare.load(Relaxed), dc3);
+    assert!(l.bar.written.contains(&array_id));
 
     // Read back `rt_a`, `rt_b`, and both planes of `ds` (`D32_S8`) to prove 100% VRAM preservation!
     l.barrier_list_with(

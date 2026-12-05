@@ -26,7 +26,7 @@ fn resource(ty: u32, desc: ResourceDesc) -> Resource {
     .unwrap()
 }
 
-fn buffer(ty: u32, bytes: usize) -> Resource {
+pub(super) fn buffer(ty: u32, bytes: usize) -> Resource {
     resource(
         ty,
         ResourceDesc {
@@ -42,7 +42,7 @@ fn buffer(ty: u32, bytes: usize) -> Resource {
     )
 }
 
-fn render_target(slices: u16) -> Resource {
+pub(super) fn render_target(slices: u16) -> Resource {
     resource(
         heap_type::DEFAULT,
         ResourceDesc {
@@ -59,7 +59,7 @@ fn render_target(slices: u16) -> Resource {
     )
 }
 
-fn read_slices(list: &mut CommandList, target: &Resource, read: &Resource, slices: u32) {
+pub(super) fn read_slices(list: &mut CommandList, target: &Resource, read: &Resource, slices: u32) {
     list.barrier_list(&[Barrier::Transition(
         target as *const Resource as usize,
         4,
