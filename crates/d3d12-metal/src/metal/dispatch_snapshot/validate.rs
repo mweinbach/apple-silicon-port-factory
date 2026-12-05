@@ -103,7 +103,7 @@ fn check_texture(d: ResourceDesc, v: ViewKey, metadata: u64, slot: Slot, proved:
 
 // A null still needs a possible single-plane Texture2D description.
 // A full chain at D3D's maximum 2D extent has fifteen levels.
-fn valid_null_texture(words: [u32; 10]) -> bool {
+pub(super) fn valid_null_texture(words: [u32; 10]) -> bool {
     let [fmt, 4, 0x1688, 0, first, levels, 0, clamp, 0, 0] = words else {
         return false;
     };
@@ -278,7 +278,7 @@ impl Snapshot {
         Ok(())
     }
 
-    pub(super) fn validate_metadata(&self) -> Result<Option<inactive::Pending>, String> {
+    pub(super) fn validate_metadata(&self) -> Result<(Option<inactive::Pending>, bool), String> {
         self.kernel.validate()?;
         if self.groups.iter().any(|&n| n == 0 || n > 65535) {
             return Err(format!("invalid direct group counts {:?}", self.groups));
@@ -305,7 +305,7 @@ impl Snapshot {
             return Err("incomplete or excessive capture bindings/resources".into());
         }
         self.check_resources()?;
-        axis::check(self, &slots)?;
+        let axis = axis::check(self, &slots)?;
         let pending = inactive::pending(self, &slots)?;
         let arrays = self.checked_array_uavs(&slots);
         if (pending.is_some() || arrays) && self.requires_indexed_replay() {
@@ -362,7 +362,7 @@ impl Snapshot {
         if arrays {
             array_uav::original(self, &slots)?;
         }
-        Ok(pending)
+        Ok((pending, axis))
     }
 }
 

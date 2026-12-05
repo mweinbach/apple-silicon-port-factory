@@ -1030,7 +1030,7 @@ pub(crate) fn begin(
         } else {
             (binding_plan(&p.dxil, &rts0)?, None)
         };
-        for slot in slots {
+        for &slot in &slots {
             let b = match slot.source {
                 Source::Constants(_) | Source::StaticSampler(_) => Binding::Embedded,
                 Source::Root(i) => {
@@ -1045,6 +1045,7 @@ pub(crate) fn begin(
             };
             bindings.push(b);
         }
+        axis::classify_nulls(&p.dxil, &pso.rs, pso.threadgroup, groups, &slots, &mut bindings);
         let identity = Identity {
             recipe: p.key,
             shader: pso.shader.key,
@@ -1068,7 +1069,13 @@ pub(crate) fn begin(
         };
         // A conditional exception is provisional until the GPU has copied
         // the predicate bytes. write_new runs full validation before saving.
-        if let Some(proof) = snapshot.validate_metadata()? {
+        let (pending, axis) = snapshot.validate_metadata()?;
+        if axis {
+            report(log::Level::Info, format_args!(
+                "retained original fixed SRV entries excluded by the direct grid. Replay requires the recorded kernel or its checked native build"
+            ));
+        }
+        if let Some(proof) = pending {
             if proof.projects_cube {
                 report(log::Level::Warn, format_args!(
                     "observing an existing cube/array dimension mismatch. Captured outputs are observations only. Replay requires the checked native view of the six faces"

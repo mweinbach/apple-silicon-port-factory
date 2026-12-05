@@ -178,7 +178,7 @@ pub enum Descriptor {
     /// All 24 original bytes were zero. Only a fresh tracked slot proves
     /// untouched storage. Neither case is evidence of a typed null write.
     ZeroFixedSrv { untouched: bool },
-    /// Positive creation with a different texture dimension in a fixed
+    /// Positive creation with a different texture type in a fixed
     /// image slot. Preserve the exact original union for managed replay.
     NullOtherSrv([u32; 10]),
     /// Consecutive logical and physical entries deliberately not captured.
@@ -348,7 +348,7 @@ impl Snapshot {
     }
 
     fn validated_exclusion(&self) -> Result<bool, String> {
-        let pending = self.validate_metadata()?;
+        let (pending, axis) = self.validate_metadata()?;
         for (i, r) in self.resources.iter().enumerate() {
             let len = transfer::Footprint::new(&r.desc)?.packed_size;
             if r.before.len() != len || r.after.len() != len {
@@ -362,6 +362,6 @@ impl Snapshot {
         if let Some(proof) = &pending {
             proof.verify(self)?;
         }
-        Ok(pending.is_some() || axis::needed(self, &self.slots()?))
+        Ok(pending.is_some() || axis)
     }
 }
