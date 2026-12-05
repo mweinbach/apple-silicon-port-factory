@@ -1,6 +1,8 @@
 //! Direct Metal slots for one fully specialized entry. The same decisions feed
 //! both the MSL writer and the encoder-facing reflection.
 
+pub(super) mod layout;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 pub use naga::valid::GlobalUse as ResourceAccess;
@@ -259,6 +261,10 @@ pub struct MetalBinding {
     pub source: ResourceLocation,
     /// This resource is one half of a Vulkan combined image sampler.
     pub combined: bool,
+    /// The source leaves the storage view format to descriptor binding.
+    /// In that case `ty` carries only the scalar class and access. Its
+    /// internal Naga format is not a required pixel format.
+    pub formatless: bool,
     pub slot: MetalSlot,
     pub ty: MetalBindingType,
     /// Conservative transitive access. For buffers ATOMIC indicates a used
@@ -307,6 +313,7 @@ impl BindingPlan {
         layouts
             .update(module.to_ctx())
             .map_err(|e| Error::InvalidInput(format!("buffer layout: {e}")))?;
+        layout::check(module, info, &layouts)?;
         let mut plan = Self::default();
         let atomic = atomic_types(module);
         let mut used = BTreeSet::new();
@@ -457,6 +464,7 @@ impl BindingPlan {
             }
             plan.resources.push(MetalBinding {
                 combined: false,
+                formatless: false,
                 source: ResourceLocation {
                     resource_type: class,
                     space: rb.group,

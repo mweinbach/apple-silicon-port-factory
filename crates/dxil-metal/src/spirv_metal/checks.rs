@@ -927,31 +927,29 @@ fn image_operands_and_lod_gaps_are_diagnostics() {
     let err = translate_test(ShaderSource::Spirv(&bytes(&words)), &selected("fs")).unwrap_err();
     assert!(err.to_string().contains("image operands"), "{err}");
 
-    for (source, expected) in [
-        (
-            r#"
-            @group(0) @binding(0) var tex: texture_1d<f32>;
-            @group(0) @binding(1) var samp: sampler;
-            @fragment fn fs() -> @location(0) vec4<f32> {
-                return textureSampleLevel(tex, samp, 0.5, 2.0);
-            }
-        "#,
-            "1D Metal texture",
-        ),
-        (
-            r#"
-            @group(0) @binding(0) var tex: texture_depth_2d;
-            @group(0) @binding(1) var samp: sampler_comparison;
-            @fragment fn fs() -> @location(0) f32 {
-                return textureSampleCompareLevel(tex, samp, vec2(0.5), 0.0);
-            }
-        "#,
-            "comparison LOD",
-        ),
-    ] {
-        let err = translate_test(ShaderSource::Wgsl(source), &selected("fs")).unwrap_err();
-        assert!(err.to_string().contains(expected), "{err}");
-    }
+    let source = ShaderSource::Wgsl(
+        r#"
+        @group(0) @binding(0) var tex: texture_1d<f32>;
+        @group(0) @binding(1) var samp: sampler;
+        @fragment fn fs() -> @location(0) vec4<f32> {
+            return textureSampleLevel(tex, samp, 0.5, 2.0);
+        }
+    "#,
+    );
+    let err = translate_test(source, &selected("fs")).unwrap_err();
+    assert!(err.to_string().contains("1D Metal texture"), "{err}");
+
+    let mut words = projected_depth();
+    let t = translate_test(ShaderSource::Spirv(&bytes(&words)), &selected("main")).unwrap();
+    let msl = &t.translation().msl_source;
+    assert_eq!(msl.matches(".sample_compare(").count(), 3, "{msl}");
+    assert_eq!(msl.matches("metal::level(").count(), 2, "{msl}");
+    let (at, _, w) = spv::instructions(&words)
+        .find(|(_, op, _)| *op == Some(spirv::Op::ImageSampleProjDrefExplicitLod))
+        .unwrap();
+    words[at + 7] = w[5]; // nonzero reference in place of zero
+    let err = translate_test(ShaderSource::Spirv(&bytes(&words)), &selected("main")).unwrap_err();
+    assert!(err.to_string().contains("comparison LOD"), "{err}");
 }
 
 #[test]
@@ -1147,4 +1145,192 @@ fn inverse_and_smod_use_checked_ordinary_ir() {
         let t = translate_test(ShaderSource::Spirv(&source), &selected("main")).unwrap();
         assert!(!t.translation().msl_source.contains("metal::floor("));
     }
+}
+
+#[test]
+fn triangle_records_are_bounded_and_outside_the_descriptor_namespace() {
+    let source = bytes(&paired_weights());
+    let t = translate_test(ShaderSource::Spirv(&source), &selected("main")).unwrap();
+    assert!(t.bindings().resources.is_empty());
+    let layout = t.triangle_table().unwrap();
+    let mut record = Triangle {
+        metal_lane: [2, 0, 1],
+        clip_w: [1., 2., 4.],
+        attributes: Default::default(),
+    };
+    let data = layout.pack(&[record.clone()]).unwrap();
+    assert_eq!(
+        data,
+        [2, 0, 1, 1f32.to_bits(), 2f32.to_bits(), 4f32.to_bits()]
+    );
+    assert!(layout.set_size(&data, &mut []).is_err());
+    assert!(layout.set_size(&data[..5], &mut [0]).is_err());
+    record.clip_w[1] = 0.;
+    assert!(layout.pack(&[record.clone()]).is_err());
+    record.clip_w[1] = 1.;
+    record.metal_lane = [0, 1, 1];
+    assert!(layout.pack(&[record]).is_err());
+    let mut opts = selected("main");
+    opts.limits.buffers = 1;
+    assert!(translate_test(ShaderSource::Spirv(&source), &opts).is_err());
+}
+
+#[test]
+fn one_block_type_can_occupy_two_location_ranges() {
+    for vertex in [false, true] {
+        let words = relocated_block(vertex);
+        let t = translate_test(ShaderSource::Spirv(&bytes(&words)), &selected("main")).unwrap();
+        for location in 3..=12 {
+            assert!(t
+                .translation()
+                .reflection
+                .json
+                .contains(&format!(r#""location":{location},"#)));
+        }
+    }
+}
+
+#[test]
+fn texture_exchange_is_native_or_rejected() {
+    let input = bytes(&signed_exchange(false));
+    let source = ShaderSource::Spirv(&input);
+    let opts = selected("main");
+    let stage = prepare(source, &opts).unwrap();
+    assert!(stage.has_extensions());
+    let mut msl = MetalTarget::macos(26, 0).msl;
+    msl.naga_lang_version = (3, 0);
+    assert!(stage
+        .emit(&opts.bindings, msl)
+        .unwrap_err()
+        .to_string()
+        .contains("MSL 3.1"));
+    let t = translate_test(source, &opts).unwrap();
+    let code = &t.translation().msl_source;
+    assert!(code.contains(".atomic_exchange("));
+    assert!(!code.contains(".write(") && !code.contains(".read("));
+    assert!(t.requirements()["image_exchange.v1"].contains("R32Sint"));
+    assert!(
+        translate_test(ShaderSource::Spirv(&bytes(&signed_exchange(true))), &opts)
+            .unwrap_err()
+            .to_string()
+            .contains("device-scope relaxed")
+    );
+}
+
+#[test]
+fn forced_early_tests_are_explicit_and_reject_depth_writes() {
+    let opts = selected("main");
+    for early in [false, true] {
+        let words = depth_side_effects(early);
+        assert_eq!(
+            spv::instructions(&words).any(|(_, op, w)| op == Some(spirv::Op::ExecutionMode)
+                && w[2] == spirv::ExecutionMode::EarlyFragmentTests as u32),
+            early
+        );
+        let input = bytes(&words);
+        let source = ShaderSource::Spirv(&input);
+        let t = translate_test(source, &opts).unwrap();
+        assert_eq!(
+            t.translation()
+                .msl_source
+                .matches("[[early_fragment_tests]]")
+                .count(),
+            usize::from(early)
+        );
+        assert_eq!(
+            t.translation()
+                .reflection
+                .json
+                .contains(r#""early_depth_test":"Force""#),
+            early
+        );
+        let mut denied = opts.clone();
+        denied
+            .capabilities
+            .remove(ShaderCapabilities::EARLY_DEPTH_TEST);
+        assert_eq!(prepare(source, &denied).is_err(), early);
+    }
+    let depth =
+        "@fragment @early_depth_test(force) fn main()->@builtin(frag_depth) f32 {return 0.25;}";
+    assert!(
+        translate_test(ShaderSource::Spirv(&bytes(&wgsl_spirv(depth))), &opts)
+            .unwrap_err()
+            .to_string()
+            .contains("forbid depth")
+    );
+    let conservative = depth.replace("force", "less_equal");
+    let t = translate_test(ShaderSource::Wgsl(&conservative), &opts).unwrap();
+    assert!(t.translation().msl_source.contains("[[depth(any)]]"));
+    assert!(!t
+        .translation()
+        .msl_source
+        .contains("[[early_fragment_tests]]"));
+}
+
+#[test]
+fn block_layout_tracks_physical_strides_and_rejects_short_rows() {
+    let mut words = block_layout();
+    let t = translate_test(ShaderSource::Spirv(&bytes(&words)), &selected("main")).unwrap();
+    let plan = t.bindings();
+    assert_eq!(plan.push_constants.as_ref().unwrap().size, 32);
+    assert_eq!(plan.sizes_word_count, 1);
+    let array = plan.resources.iter().find_map(|r| r.runtime_array).unwrap();
+    assert_eq!((array.offset, array.stride), (128, 16));
+    let (at, _, _) = spv::instructions(&words)
+        .find(|(_, op, w)| {
+            *op == Some(spirv::Op::MemberDecorate) && w[3] == spirv::Decoration::MatrixStride as u32
+        })
+        .unwrap();
+    words[at + 4] = 4;
+    assert!(
+        translate_test(ShaderSource::Spirv(&bytes(&words)), &selected("main"))
+            .unwrap_err()
+            .to_string()
+            .contains("non-native block stride")
+    );
+}
+
+#[test]
+#[ignore = "requires Khronos SPIRV-Tools spirv-val"]
+fn independent_spirv_block_layout() {
+    let mut words = block_layout();
+    validate_spirv(&bytes(&words));
+    spv::layout::lower(&mut words).unwrap();
+    validate_spirv(&bytes(&words));
+}
+
+#[test]
+fn writer_rejects_non_native_stride_if_ir_bypasses_normalization() {
+    let mut words = compute_spirv();
+    let (at, _, _) = spv::instructions(&words)
+        .find(|(_, op, w)| {
+            *op == Some(spirv::Op::Decorate) && w[2] == spirv::Decoration::ArrayStride as u32
+        })
+        .unwrap();
+    words[at + 3] = 16;
+    let input = bytes(&words);
+    let source = ShaderSource::Spirv(&input);
+    let imported = spv::inspect(&input).unwrap();
+    let mut validator = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        ShaderCapabilities::all(),
+    );
+    let info = validator.validate(&imported.module).unwrap();
+    let opts = ShaderOptions::default();
+    let mut layouts = naga::proc::Layouter::default();
+    layouts.update(imported.module.to_ctx()).unwrap();
+    assert!(
+        bindings::layout::check(&imported.module, info.get_entry_point(0), &layouts)
+            .unwrap_err()
+            .to_string()
+            .contains("Metal array stride")
+    );
+    let t = translate_test(source, &opts).unwrap();
+    let array = t
+        .bindings()
+        .resources
+        .iter()
+        .find_map(|r| r.runtime_array)
+        .unwrap();
+    assert_eq!(array.stride, 16);
 }

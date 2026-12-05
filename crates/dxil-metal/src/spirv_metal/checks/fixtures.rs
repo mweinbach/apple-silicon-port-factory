@@ -449,3 +449,241 @@ pub fn arithmetic_spirv(n: usize) -> Vec<u32> {
     assert_eq!(replaced, [true, true]);
     out.finish()
 }
+
+/// Project only the first explicit sample, with q=2. Keep an unprojected
+/// explicit comparison and an implicit comparison as independent controls.
+pub fn projected_depth() -> Vec<u32> {
+    use super::super::spv::{edit::Writer, instructions};
+    let words = wgsl_spirv(
+        r#"
+        @group(0) @binding(0) var tex: texture_depth_2d;
+        @group(0) @binding(1) var samp: sampler_comparison;
+        @fragment fn main(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+            let uv=p.xy*0.5;
+            let a=textureSampleCompareLevel(tex,samp,uv,0.75,vec2<i32>(1,0));
+            let b=textureSampleCompareLevel(tex,samp,uv,0.75);
+            let c=textureSampleCompare(tex,samp,uv,0.375);
+            return vec4(a,b,c,1.);
+        }
+    "#,
+    );
+    let mut out = Writer::new(&words);
+    let scalar = instructions(&words)
+        .find(|(_, op, _)| *op == Some(Op::TypeFloat))
+        .unwrap()
+        .2[1];
+    let v3 = out.id().unwrap();
+    let q = out.id().unwrap();
+    let mut projected = false;
+    for (_, op, w) in instructions(&words) {
+        if op == Some(Op::Function) && !projected {
+            out.push(Op::TypeVector, &[v3, scalar, 3]).unwrap();
+            out.push(Op::Constant, &[scalar, q, 2f32.to_bits()])
+                .unwrap();
+        }
+        if op == Some(Op::ImageSampleDrefExplicitLod) && !projected {
+            let mut args = w[1..].to_vec();
+            args[3] = out.value(Op::CompositeConstruct, v3, &[w[4], q]).unwrap();
+            out.push(Op::ImageSampleProjDrefExplicitLod, &args).unwrap();
+            projected = true;
+        } else {
+            out.copy(w);
+        }
+    }
+    assert!(projected);
+    out.finish()
+}
+
+/// Two native triangle weights, with no per-vertex attributes. This isolates
+/// the barycentric hardware capability from Metal 4 vertex_value support.
+pub fn paired_weights() -> Vec<u32> {
+    use super::super::spv::edit::Writer;
+    let mut w = Writer::new(&[spirv::MAGIC_NUMBER, 0x10300, 0, 32, 0]);
+    let mut op = |o: Op, args: &[u32]| w.push(o, args).unwrap();
+    op(Op::Capability, &[spirv::Capability::Shader as u32]);
+    op(
+        Op::Capability,
+        &[spirv::Capability::FragmentBarycentricKHR as u32],
+    );
+    let ext = b"SPV_KHR_fragment_shader_barycentric\0";
+    op(
+        Op::Extension,
+        &ext.chunks(4)
+            .map(|b| {
+                let mut x = [0; 4];
+                x[..b.len()].copy_from_slice(b);
+                u32::from_le_bytes(x)
+            })
+            .collect::<Vec<_>>(),
+    );
+    op(Op::MemoryModel, &[0, 1]);
+    op(Op::EntryPoint, &[4, 1, 0x6e69616d, 0, 10, 11, 12]);
+    op(
+        Op::ExecutionMode,
+        &[1, ExecutionMode::OriginUpperLeft as u32],
+    );
+    op(
+        Op::Decorate,
+        &[10, D::BuiltIn as u32, BuiltIn::BaryCoordKHR as u32],
+    );
+    op(
+        Op::Decorate,
+        &[11, D::BuiltIn as u32, BuiltIn::BaryCoordNoPerspKHR as u32],
+    );
+    op(Op::Decorate, &[12, D::Location as u32, 0]);
+    op(Op::TypeVoid, &[2]);
+    op(Op::TypeFunction, &[3, 2]);
+    op(Op::TypeFloat, &[4, 32]);
+    op(Op::TypeVector, &[5, 4, 3]);
+    op(Op::TypeVector, &[6, 4, 4]);
+    op(Op::TypePointer, &[7, 1, 5]);
+    op(Op::TypePointer, &[8, 3, 6]);
+    op(Op::Variable, &[7, 10, 1]);
+    op(Op::Variable, &[7, 11, 1]);
+    op(Op::Variable, &[8, 12, 3]);
+    op(Op::Function, &[2, 1, 0, 3]);
+    op(Op::Label, &[13]);
+    op(Op::Load, &[5, 14, 10]);
+    op(Op::Load, &[5, 15, 11]);
+    op(Op::VectorShuffle, &[6, 16, 14, 15, 0, 1, 3, 4]);
+    op(Op::Store, &[12, 16]);
+    op(Op::Return, &[]);
+    op(Op::FunctionEnd, &[]);
+    w.finish()
+}
+
+/// Two variables share the same logical block, including its member Flat
+/// decoration, but occupy disjoint location ranges. Reverse the second pair
+/// of matrices so a read of the first variable cannot satisfy the oracle.
+pub fn relocated_block(vertex: bool) -> Vec<u32> {
+    use super::super::spv::{edit::Writer, instructions};
+    let words = interface_block(vertex);
+    let mut out = Writer::new(&words);
+    for (_, op, w) in instructions(&words) {
+        match op {
+            Some(Op::EntryPoint) => {
+                let mut args = w[1..].to_vec();
+                args.push(44);
+                out.push(Op::EntryPoint, &args).unwrap();
+                continue;
+            }
+            Some(Op::TypeVoid) => out
+                .push(Op::Decorate, &[44, D::Location as u32, 8])
+                .unwrap(),
+            Some(Op::Function) => {
+                let space = if vertex { Space::Output } else { Space::Input };
+                out.push(Op::Variable, &[11, 44, space as u32]).unwrap();
+                if vertex {
+                    out.push(Op::ConstantComposite, &[9, 45, 28, 27]).unwrap();
+                    out.push(Op::ConstantComposite, &[10, 46, 45, 22]).unwrap();
+                }
+            }
+            Some(Op::Store) if vertex && w[1] == 15 => out.push(Op::Store, &[44, 46]).unwrap(),
+            Some(Op::Load) if !vertex => {
+                out.push(Op::Load, &[10, 47, 15]).unwrap();
+                out.push(Op::Load, &[10, 32, 44]).unwrap();
+                continue;
+            }
+            Some(Op::CompositeExtract) if !vertex && w[2] == 38 => {
+                out.push(Op::CompositeExtract, &[8, 38, 47, 1]).unwrap();
+                continue;
+            }
+            _ => {}
+        }
+        out.copy(w);
+    }
+    out.finish()
+}
+
+/// Exchange -7 into (0,1), then exchange the old value into (1,0).
+/// Discarding the second return value must retain the write side effect.
+pub fn signed_exchange(ordered: bool) -> Vec<u32> {
+    let mut words = vec![spirv::MAGIC_NUMBER, 0x00010500, 0, 21, 0];
+    let mut emit = |op: Op, args: &[u32]| {
+        words.push(((args.len() as u32 + 1) << 16) | op as u32);
+        words.extend_from_slice(args);
+    };
+    emit(Op::Capability, &[spirv::Capability::Shader as u32]);
+    emit(Op::MemoryModel, &[0, 1]);
+    emit(
+        Op::EntryPoint,
+        &[
+            ExecutionModel::GLCompute as u32,
+            14,
+            u32::from_le_bytes(*b"main"),
+            0,
+            8,
+        ],
+    );
+    emit(
+        Op::ExecutionMode,
+        &[14, ExecutionMode::LocalSize as u32, 1, 1, 1],
+    );
+    emit(Op::Decorate, &[8, D::DescriptorSet as u32, 1]);
+    emit(Op::Decorate, &[8, D::Binding as u32, 3]);
+    emit(Op::TypeVoid, &[1]);
+    emit(Op::TypeFunction, &[2, 1]);
+    emit(Op::TypeInt, &[3, 32, 1]);
+    emit(Op::TypeVector, &[4, 3, 2]);
+    emit(
+        Op::TypeImage,
+        &[
+            5,
+            3,
+            spirv::Dim::Dim2D as u32,
+            0,
+            0,
+            0,
+            2,
+            spirv::ImageFormat::R32i as u32,
+        ],
+    );
+    emit(Op::TypePointer, &[6, Space::UniformConstant as u32, 5]);
+    emit(Op::TypePointer, &[7, Space::Image as u32, 3]);
+    emit(Op::Variable, &[6, 8, Space::UniformConstant as u32]);
+    emit(Op::Constant, &[3, 9, 0]);
+    emit(Op::Constant, &[3, 10, 1]); // Device
+    emit(Op::Constant, &[3, 11, -7i32 as u32]);
+    emit(Op::ConstantComposite, &[4, 12, 9, 10]);
+    emit(Op::ConstantComposite, &[4, 13, 10, 9]);
+    let semantics = if ordered {
+        use spirv::MemorySemantics as S;
+        emit(
+            Op::Constant,
+            &[3, 20, (S::ACQUIRE_RELEASE | S::IMAGE_MEMORY).bits()],
+        );
+        20
+    } else {
+        9
+    };
+    emit(Op::Function, &[1, 14, 0, 2]);
+    emit(Op::Label, &[15]);
+    emit(Op::ImageTexelPointer, &[7, 16, 8, 12, 9]);
+    emit(Op::AtomicExchange, &[3, 17, 16, 10, semantics, 11]);
+    emit(Op::ImageTexelPointer, &[7, 18, 8, 13, 9]);
+    emit(Op::AtomicExchange, &[3, 19, 18, 10, semantics, 17]);
+    emit(Op::Return, &[]);
+    emit(Op::FunctionEnd, &[]);
+    words
+}
+
+/// Storage writes make the ordering of a failed depth test observable.
+pub fn depth_side_effects(early: bool) -> Vec<u32> {
+    let mode = if early {
+        "@early_depth_test(force)"
+    } else {
+        ""
+    };
+    wgsl_spirv(&format!(
+        r#"
+        @group(0) @binding(0) var<storage,read_write> count: atomic<u32>;
+        @fragment {mode} fn main() -> @location(0) vec4<f32> {{
+            atomicAdd(&count, 1u);
+            return vec4(1.);
+        }}
+    "#
+    ))
+}
+
+mod layout;
+pub use layout::block_layout;

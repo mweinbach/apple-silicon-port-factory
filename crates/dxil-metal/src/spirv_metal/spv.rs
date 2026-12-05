@@ -3,12 +3,18 @@
 //! environment validation still belongs to SPIRV-Tools or the Vulkan caller.
 
 pub(super) mod arithmetic;
+pub(super) mod barycentric;
 pub(super) mod combined;
+mod derivatives;
 pub(super) mod edit;
+pub(super) mod exchange;
 mod features;
+mod formatless;
 mod interface;
 mod interface_blocks;
+pub(super) mod layout;
 pub(super) mod logical;
+pub(super) mod push;
 pub(super) mod specialize;
 
 pub(super) use specialize::Frozen;
@@ -108,7 +114,7 @@ fn decoration(word: u32, at: usize) -> Result<D, Error> {
 
 // The pinned SPIR-V reader warns and skips unknown image operands. Reject
 // them before import so offsets, mip selection and memory flags cannot vanish.
-fn check_image(op: Op, w: &[u32], at: usize) -> Result<(), Error> {
+fn check_image(op: Op, w: &[u32], at: usize, zero_lod: &BTreeSet<u32>) -> Result<(), Error> {
     use spirv::ImageOperands as I;
     let (index, allowed, explicit_lod) = match op {
         Op::ImageWrite => (4, I::empty(), false),
@@ -123,11 +129,15 @@ fn check_image(op: Op, w: &[u32], at: usize) -> Result<(), Error> {
         Op::ImageSampleExplicitLod | Op::ImageSampleProjExplicitLod => {
             (5, I::LOD | I::GRAD | I::CONST_OFFSET, true)
         }
-        // Naga assumes the comparison LOD is zero, including for gradients.
+        // Naga represents an explicit comparison as level zero. Check
+        // the actual specialized scalar before handing it to the reader.
         Op::ImageSampleDrefExplicitLod | Op::ImageSampleProjDrefExplicitLod => {
-            return Err(unsupported(format!(
-                "SPIR-V {op:?} at word {at}: explicit depth comparison LOD cannot be preserved"
-            )))
+            if !w.get(7).is_some_and(|id| zero_lod.contains(id)) {
+                return Err(unsupported(format!(
+                    "SPIR-V {op:?} at word {at}: comparison LOD must be constant zero"
+                )));
+            }
+            (6, I::LOD | I::CONST_OFFSET, true)
         }
         _ => return Ok(()),
     };
@@ -240,6 +250,7 @@ pub(super) struct Imported {
     pub module: naga::Module,
     pub caps: Vec<u32>,
     pub frozen: Vec<Frozen>,
+    pub barycentric: BTreeMap<String, u32>,
     pub notes: Vec<String>,
     pub split: SplitBindings,
     pub extensions: Vec<Box<dyn extensions::Extension>>,
@@ -251,6 +262,7 @@ impl From<naga::Module> for Imported {
             module,
             caps: Vec::new(),
             frozen: Vec::new(),
+            barycentric: BTreeMap::new(),
             notes: Vec::new(),
             split: SplitBindings::default(),
             extensions: Vec::new(),
@@ -289,18 +301,27 @@ fn parse(
             _ => None,
         })
         .collect();
-    let extensions = if strict {
+    let mut extensions = if strict {
         extensions::lower(&mut words, values)?
     } else {
         Vec::new()
     };
     check_framing(&words)?;
-    let notes = features::lower(&mut words)?;
+    let mut notes = Vec::new();
     let frozen = specialize::freeze(&mut words, values)?;
+    if strict {
+        exchange::lower(&mut words, &mut extensions)?;
+        derivatives::lower(&mut words, &mut extensions)?;
+        formatless::lower(&mut words, &mut extensions)?;
+    }
+    push::lower(&mut words, &mut notes)?;
+    notes.extend(features::lower(&mut words)?);
     logical::lower(&mut words)?;
     arithmetic::lower(&mut words)?;
     let split = combined::lower(&mut words)?;
     let mut scalars = Scalars::default();
+    let mut floats = BTreeSet::new();
+    let mut zero_lod = BTreeSet::new();
     let mut shader = false;
     let mut entries = BTreeSet::new();
     let mut memory_model = false;
@@ -352,6 +373,15 @@ fn parse(
                         "SPIR-V member Coherent decoration at word {at}"
                     )));
                 }
+            }
+            (Some(Op::TypeFloat), [_, id, 32]) => {
+                floats.insert(*id);
+            }
+            (Some(Op::Constant), [_, ty, id, 0 | 0x8000_0000])
+            | (Some(Op::ConstantNull), [_, ty, id])
+                if floats.contains(ty) =>
+            {
+                zero_lod.insert(*id);
             }
             (Some(Op::TypeInt), [_, id, 32, _]) => {
                 scalars.types.insert(*id);
@@ -443,9 +473,12 @@ fn parse(
         }
         if strict {
             scalars.check_memory(op, w, at)?;
-            check_image(op, w, at)?;
+            check_image(op, w, at, &zero_lod)?;
         }
         normalized.extend_from_slice(w);
+    }
+    if strict {
+        layout::lower(&mut normalized)?;
     }
     interface_blocks::for_reader(&mut normalized)?;
     let options = naga::front::spv::Options {
@@ -495,8 +528,10 @@ fn parse(
         extension.after_import(&mut module)?;
     }
     interface::lower(&mut module)?;
+    let barycentric = barycentric::lower(&mut module)?;
     features::storage(&mut module)?;
     Ok(Imported {
+        barycentric,
         notes,
         module,
         caps,
