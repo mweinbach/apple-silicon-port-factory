@@ -475,6 +475,23 @@ fn compute_guards(ir: &ir::Shader, plan: &mut bindings::Plan) {
     indexed::derive(ir, plan);
 }
 
+// Translation (including early-return adapters) and both compute proof
+// queries must number and link exactly the same final resource operands.
+// The original-consumer query skips optimization but still needs the links.
+fn link_access(
+    ir: &mut ir::Shader,
+    root: Option<&crate::RootSignature>,
+    plan: &mut bindings::Plan,
+    passes: Option<Passes>,
+) -> Result<Vec<Optimization>> {
+    let changes = match passes {
+        Some(passes) => optimize::run(ir, root, plan, passes)?,
+        None => Vec::new(),
+    };
+    packed_filter::derive(ir, plan);
+    Ok(changes)
+}
+
 /// Hull and patch share a module but have independent SSA and binding plans.
 /// Append both functions when the caller requests the verified dumps.
 fn lower(
@@ -487,10 +504,7 @@ fn lower(
     if let Some(d) = dumps.as_deref_mut() {
         d.0.push_str(&ir.dump());
     }
-    let changes = optimize::run(ir, req.root_signature, &mut plan, passes)?;
-    // Geometry adapters and tessellation bodies leave the common entry
-    // path early. They use the same sample emitter and live descriptor ABI.
-    packed_filter::derive(ir, &mut plan);
+    let changes = link_access(ir, req.root_signature, &mut plan, Some(passes))?;
     if let Some(d) = dumps {
         d.1.push_str(&ir.dump());
     }
