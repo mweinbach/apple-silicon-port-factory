@@ -216,6 +216,7 @@ impl CompileOptions {
 /// Default minimum deployment target: the host OS (macOS 27; converter 4.0.1 accepts it and
 /// emits `air64-apple-macosx27.0.0`). Metal libraries built for it won't load on older macOS.
 pub const DEFAULT_MIN_MACOS: &str = "27.0.0";
+const TYPED_BUFFER_REVISION: &str = "air-tbuf/v8";
 
 impl CompileOptions {
     /// Strip linked native extensions for historical MSC capture and reuse.
@@ -303,6 +304,12 @@ impl<'a> CompileRequest<'a> {
         fp64_lower: bool,
         converter_fingerprint: &str,
     ) -> u128 {
+        self.key_prefix(dxil_hash, fp64_lower, converter_fingerprint)
+            .bytes(TYPED_BUFFER_REVISION.as_bytes())
+            .finish()
+    }
+
+    fn key_prefix(&self, dxil_hash: u128, fp64_lower: bool, converter_fingerprint: &str) -> KeyHasher {
         let mut k = KeyHasher::new("dxil-metal/compile/v1");
         k.u128(dxil_hash);
         k.u128(self.root_signature.map_or(0, |r| r.hash()));
@@ -344,8 +351,32 @@ impl<'a> CompileRequest<'a> {
         if fp64_lower {
             k.bytes(b"fp64-lower/v1");
         }
-        k.bytes(b"air-tbuf/v8");
-        k.finish()
+        k
+    }
+
+    /// Identify a captured standalone request, including records from earlier
+    /// typed-buffer revisions. Only the historical manifest key is checked
+    /// here. Always use the current namespace and cache_key for actual lookup.
+    pub fn manifest_key_version(&self, recorded: u128) -> Option<&'static str> {
+        let hash = hash128(self.dxil);
+        let fp64 = crate::bitcode::needs_fp64_lowering_for_hash(hash, self.dxil);
+        let prefix = self.key_prefix(hash, fp64, "");
+        if prefix.clone().bytes(TYPED_BUFFER_REVISION.as_bytes()).finish() == recorded {
+            return Some(TYPED_BUFFER_REVISION);
+        }
+        // Linked native extensions postdate all the old salts.
+        if self.options.native_fragment.is_some() || self.options.native_ordered_routing {
+            return None;
+        }
+        if prefix.finish() == recorded {
+            return Some("original");
+        }
+        [
+            "air-tbuf/v1", "air-tbuf/v2", "air-tbuf/v3", "air-tbuf/v4",
+            "air-tbuf/v5", "air-tbuf/v6", "air-tbuf/v7",
+        ]
+        .into_iter()
+        .find(|salt| prefix.clone().bytes(salt.as_bytes()).finish() == recorded)
     }
 }
 

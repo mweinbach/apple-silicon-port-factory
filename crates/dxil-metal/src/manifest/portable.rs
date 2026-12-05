@@ -15,7 +15,7 @@ const OPENGL: u8 = 14;
 
 /// Direct3D denotes the original DXIL/DXBC request (including its roots and
 /// CompileOptions). Portable variants carry their own options here instead.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ManifestKind {
     Direct3D,
     Sm13 { optimize: bool },
