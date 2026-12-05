@@ -8,6 +8,7 @@ mod codec;
 mod execute;
 mod inactive;
 mod plan;
+mod slice;
 mod transfer;
 mod validate;
 
@@ -273,6 +274,7 @@ impl Snapshot {
     pub fn requires_guarded_replay(&self) -> bool {
         self.requires_indexed_replay()
             || self.requires_cube_projection().unwrap_or(true)
+            || self.requires_slice_projection().unwrap_or(true)
             || self.null_texture_uavs() != 0
             || self.requires_array_uav_projection().unwrap_or(true)
     }

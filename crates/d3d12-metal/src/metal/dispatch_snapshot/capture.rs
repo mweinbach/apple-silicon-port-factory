@@ -503,6 +503,7 @@ struct Graph<'a> {
     addresses: OnceLock<BTreeMap<u64, Owner>>,
     views: OnceLock<HashMap<u64, Option<(usize, LiveView)>>>,
     untracked_array_uav: bool,
+    untracked_array_srvs: HashSet<u32>,
     images: Vec<ResourceImage>,
     backing: Vec<Backing>,
     checks: Vec<Check>,
@@ -602,6 +603,9 @@ impl Graph<'_> {
             slot: Some((handle, tag)),
         });
         self.untracked_array_uav |= slot.array_uav() && tag.is_none();
+        if slot.class == DescriptorRangeType::Srv && slot.psv_kind == 7 && tag.is_none() {
+            self.untracked_array_srvs.insert(index);
+        }
         let va = word(&entry, 0);
         let tex = word(&entry, 8);
         let metadata = word(&entry, 16);
@@ -928,6 +932,7 @@ pub(crate) fn begin(
             addresses: OnceLock::new(),
             views: OnceLock::new(),
             untracked_array_uav: false,
+            untracked_array_srvs: HashSet::new(),
             images: vec![],
             backing: vec![],
             checks: vec![Check {
@@ -1004,10 +1009,23 @@ pub(crate) fn begin(
         };
         // A conditional exception is provisional until the GPU has copied
         // the predicate bytes. write_new runs full validation before saving.
-        if snapshot.validate_metadata()?.is_some_and(|p| p.projects_cube) {
-            report(log::Level::Warn, format_args!(
-                "observing an existing cube/array dimension mismatch. Captured outputs are observations only. Replay requires the checked native cube view"
-            ));
+        if let Some(proof) = snapshot.validate_metadata()? {
+            if proof.projects_cube {
+                report(log::Level::Warn, format_args!(
+                    "observing an existing cube/array dimension mismatch. Captured outputs are observations only. Replay requires the checked native cube view"
+                ));
+            }
+            if !proof.projected_slices.is_empty() {
+                if proof.projected_slices.iter().any(|&i| {
+                    matches!(&snapshot.bindings[i], Binding::Table { index, .. }
+                        if graph.untracked_array_srvs.contains(index))
+                }) {
+                    return Err("projected slice capture requires the original tracked 2D SRV write".into());
+                }
+                report(log::Level::Warn, format_args!(
+                    "observing a 2D/array SRV dimension mismatch. Captured outputs are observations only. Replay requires the checked native one-layer view"
+                ));
+            }
         }
         let projected = snapshot.requires_array_uav_projection()?;
         if (projected || snapshot.null_texture_uavs() != 0) && graph.untracked_array_uav {

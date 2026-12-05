@@ -10,17 +10,14 @@ use crate::{
     types::{dim, resource_flags, ResourceDesc},
 };
 use dxil_metal::{
-    native_dxil::{Binding, ResourceKind},
+    native_dxil::{Binding, ResourceAccess, ResourceKind},
     DescriptorRangeType as Class, ShaderProducer, ShaderStage,
 };
 
-pub(super) fn eligible(c: &Check) -> bool {
-    let a = &c.access;
-    c.producer == ShaderProducer::NativeDxil
-        && matches!(c.stage, ShaderStage::Fragment | ShaderStage::Compute)
-        // A guarded dimension mismatch still needs the existing proof
-        // that the read is inactive before any shader effects.
-        && a.inactive.is_none()
+fn fixed(a: &ResourceAccess) -> bool {
+    // A guarded dimension mismatch still needs the existing proof
+    // that the read is inactive before any shader effects.
+    a.inactive.is_none()
         && a.class == Class::Srv
         && matches!(a.kind, ResourceKind::Texture2dArray { .. })
         && matches!(a.binding, Binding::Table { .. })
@@ -38,14 +35,27 @@ pub(super) fn eligible(c: &Check) -> bool {
         && !a.raster_ordered
 }
 
+fn stage(c: &Check) -> bool {
+    c.producer == ShaderProducer::NativeDxil
+        && matches!(c.stage, ShaderStage::Fragment | ShaderStage::Compute)
+}
+
+pub(super) fn eligible(c: &Check) -> bool {
+    stage(c) && fixed(&c.access)
+}
+
+pub(in crate::metal) fn readable(a: &ResourceAccess, dxgi: u32) -> bool {
+    fixed(a) && (!a.sampled || format::support(dxgi).0 & support1::SHADER_SAMPLE != 0)
+}
+
 pub(super) fn compatible(c: &Check, dxgi: u32) -> bool {
-    eligible(c) && (!c.access.sampled || format::support(dxgi).0 & support1::SHADER_SAMPLE != 0)
+    stage(c) && readable(&c.access, dxgi)
 }
 
 // Check the original D3D description before accepting a physical 2D
 // publication. In particular, a one-row emulated 1D texture and the
 // first slice of a larger allocation cannot supply this proof.
-pub(super) fn mapping(
+pub(in crate::metal) fn mapping(
     d: ResourceDesc,
     desc: Option<&[u8; 40]>,
     dxgi: u32,

@@ -17,7 +17,7 @@ mod r32;
 mod read_write;
 mod record;
 mod registry;
-mod slice;
+pub(super) mod slice;
 mod submission;
 mod tables;
 mod validate;
