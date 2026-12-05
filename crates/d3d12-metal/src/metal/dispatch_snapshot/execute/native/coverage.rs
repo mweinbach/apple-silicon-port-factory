@@ -247,7 +247,7 @@ pub(in crate::metal::dispatch_snapshot::execute) fn check(
             }
         }
     }
-    if array_gap || s.requires_guarded_replay() {
+    if array_gap || s.requires_guarded_replay() || axis::needed(s, &slots) {
         // CompiledShader is public. Matching a key, producer or even every
         // binding row alone would allow an arbitrary library to bypass the
         // guard. Use exactly the build or trusted cache entry for this input.

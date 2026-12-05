@@ -654,6 +654,12 @@ impl Graph<'_> {
             && matches!(tag.map(|t| t.origin), Some(slots::Origin::Unwritten))
         {
             Descriptor::UnwrittenTexture
+        } else if slot.fixed_texture() && entry == [0; ENTRY]
+            && matches!(tag.map(|t| t.origin), None | Some(slots::Origin::Unwritten))
+        {
+            Descriptor::ZeroFixedSrv { untouched: tag.is_some() }
+        } else if let Some(slots::Origin::NullOtherSrv(words)) = tag.map(|t| t.origin) {
+            Descriptor::NullOtherSrv(words)
         } else if let Some(slots::Origin::NullTextureSrv(words)) = tag.map(|t| t.origin) {
             if slot.fixed_texture() {
                 Descriptor::NullFixedTextureSrv(words)
@@ -682,6 +688,11 @@ impl Graph<'_> {
             }
             Descriptor::Texture { resource, view, metadata: metadata ^ bits, origin }
         } else {
+            if slot.fixed_texture() && !matches!(tag.map(|t| t.origin),
+                Some(slots::Origin::View { generation: Some(_), uav: false, desc: Some(ViewDesc::Explicit(_)) }))
+            {
+                return Err("buffer in a fixed image requires the exact tracked original SRV write".into());
+            }
             let (resource, offset) = self.address(va)?;
             let texture = if tex == 0 {
                 None
