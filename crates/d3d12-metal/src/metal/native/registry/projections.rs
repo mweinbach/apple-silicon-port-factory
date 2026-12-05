@@ -1,12 +1,10 @@
 //! Project the exact final SRV onto one mip or a compatible type. Cache siblings
 //! with that publication. Its allocation lease pins every view and pool slot.
 use super::{device, view_pool, MtlTexture, Pins};
-use crate::metal::resource::{mtl_tex_id, unpack_swizzle};
+use crate::metal::resource::{mtl_tex_id, unpack_swizzle, ViewKey};
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_foundation::NSRange;
-use objc2_metal::{
-    MTLAllocation, MTLPixelFormat, MTLTexture, MTLTextureType as Ty, MTLTextureUsage,
-};
+use objc2_metal::{MTLAllocation, MTLTexture, MTLTextureType as Ty, MTLTextureUsage};
 
 pub(super) struct View {
     ty: Ty,
@@ -53,32 +51,29 @@ impl Pins {
         &self,
         owner: usize,
         id: u64,
-        mips: (u32, u32),
-        slices: (u32, u32),
-        format: MTLPixelFormat,
-        swizzle: u32,
-        ty: Ty,
+        expected: ViewKey,
     ) -> Result<u64, String> {
-        self.sibling(owner, id, mips, slices, |source| {
+        self.sibling(owner, id, expected.mips, expected.slices, |source| {
+            let ty = source.textureType();
             // Metal arrayLength counts cubes. The view creation API and
             // parentRelativeSlice count faces for both cube types.
-            let target = match ty {
-                Ty::TypeCubeArray if slices.1 == 6 && source.width() == source.height() => {
-                    Ty::TypeCube
-                }
-                Ty::Type2D if slices == (0, 1) => Ty::Type2DArray,
+            let target = match (ty, expected.slices) {
+                (Ty::TypeCubeArray, (_, 6)) if source.width() == source.height() => Ty::TypeCube,
+                (Ty::Type2D, (0, 1)) => Ty::Type2DArray,
                 _ => return Err("invalid texture projection shape".into()),
             };
-            if source.textureType() != ty
+            if ty.0 != expected.ty
                 || source.arrayLength() != 1
                 || source.sampleCount() != 1
-                || source.pixelFormat() != format
-                || source.swizzle() != unpack_swizzle(swizzle)
+                || source.pixelFormat().0 != expected.format
+                || source.swizzle() != unpack_swizzle(expected.swizzle)
+                || f32::from_bits(expected.min_lod_bits) != 0.
                 || !source.usage().contains(MTLTextureUsage::ShaderRead)
             {
                 return Err("Metal view differs from the projected SRV source".into());
             }
-            Ok((target, NSRange::new(mips.0 as usize, mips.1 as usize)))
+            let (first, count) = expected.mips;
+            Ok((target, NSRange::new(first as usize, count as usize)))
         })
     }
 

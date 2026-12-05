@@ -246,7 +246,9 @@ pub(super) fn run(q: &Queue, native: bool) {
         assert_eq!(slot(), before, "guest slot changed");
         verify(value, dims, plain, bias);
     };
-    // Both producers see a real one-layer view, then a two-layer positive control.
+    // Both producers see matching array dimensions. Check a missing
+    // layer, a real second layer, and defaults under the same mapping
+    // and mip rebasing used by the late 2D view below.
     check(&record(&p, [1, 0, 0], false, false), ZERO, DIMS, PLAIN, 0);
     set(2, &two, Some(TWO));
     check(
@@ -256,6 +258,17 @@ pub(super) fn run(q: &Queue, native: bool) {
         PLAIN,
         0,
     );
+    let mapped = [1, 1, 0, 47];
+    set(2, &one, Some(&[42, 5, 0x111d, 0, 1, 1, 0, 1]));
+    for (layer, value) in [(0, mapped), (1, [1, 1, 0, 0])] {
+        check(
+            &record(&p, [layer, 0, 0], false, false),
+            value,
+            [2, 1, 1, 1],
+            PLAIN,
+            0,
+        );
+    }
     if !native {
         return;
     }
@@ -274,7 +287,6 @@ pub(super) fn run(q: &Queue, native: bool) {
     ] {
         check(&record(&p, words, true, false), ZERO, DIMS, PLAIN, 0);
     }
-    let mapped = [1, 1, 0, 47];
     let l = record(&p, [0, 0, 0], true, false);
     set(2, &one, Some(MAPPED));
     check(&l, mapped, [2, 1, 1, 1], mapped, 0);
@@ -294,6 +306,19 @@ pub(super) fn run(q: &Queue, native: bool) {
     set(2, &one, Some(IMAGE));
     descriptor::bump_desc_heap_range(heap.cpu_base + 48, 24);
     rejected(q, &l, "incompatible live view");
+    let float = Box::new(texture(41, 1, 1, 0));
+    set(2, &float, None);
+    rejected(q, &l, "incompatible numeric format");
+    // These bytes can match IMAGE after physical mip clamping. The
+    // managed copy must select the rejected publication.
+    set(2, &one, Some(&[42, 4, 0x1688, 0, 0, 3]));
+    rejected(q, &l, "mip range was clamped");
+    let placement = one.placed_in.as_ref().unwrap();
+    let overlap =
+        Box::new(Resource::new_placed_default(placement, 0, &one.desc, "late alias").unwrap());
+    set(2, &overlap, Some(IMAGE));
+    rejected(q, &l, "overlapping placed allocations");
+    drop(overlap);
     set(2, &one, Some(IMAGE));
     assert!(q
         .try_submit(&[&l.cb, &l.cb])
@@ -309,34 +334,61 @@ pub(super) fn run(q: &Queue, native: bool) {
         &record(&pipeline(Layout::SameSlot, true), [0; 3], false, false),
         "requires the original 2D slot",
     );
-    rejected(
-        q,
-        &record(&pipeline(Layout::SameTable, true), [0; 3], false, false),
-        "guarded indexed range",
-    );
-    let indexed = pipeline(Layout::Indexed, true);
-    check(&record(&indexed, [0; 3], true, true), ZERO, DIMS, PLAIN, 19);
-    let l = record(&indexed, [0; 3], true, false);
-    // Change the neighbor *inside* the copied table. Its new value selects
-    // an unwritten slot. The actual GPU report must still reach the queue.
     let missing = image(q, 1, 2, false);
-    set(5, &missing, None);
-    q.try_submit(&[&l.cb]).unwrap();
-    q.wait_idle();
-    assert!(q
-        .take_submission_error()
-        .unwrap()
-        .contains("no tracked compatible write"));
-    set(5, &neighbor, None);
+    for layout in [Layout::Indexed, Layout::SameTable] {
+        // Exercise both images, including when the projected table
+        // occupies the tag word itself. An indirect patch changes layer.
+        let indexed = pipeline(layout, true);
+        check(
+            &record(&indexed, [0; 3], true, false),
+            PLAIN,
+            DIMS,
+            PLAIN,
+            19,
+        );
+        check(&record(&indexed, [0; 3], true, true), ZERO, DIMS, PLAIN, 19);
+        let l = record(&indexed, [0; 3], true, false);
+        // Change the neighbor inside the private table. Its new value
+        // selects an unwritten slot. The GPU report must reach the queue.
+        set(5, &missing, None);
+        q.try_submit(&[&l.cb]).unwrap();
+        q.wait_idle();
+        assert!(q
+            .take_submission_error()
+            .unwrap()
+            .contains("no tracked compatible write"));
+        set(5, &neighbor, None);
 
+        // On retry even the tagged image and directory report must work
+        // when the new write no longer needs a projected table.
+        let retry = record(&indexed, [1, 0, 0], false, false);
+        assert!(q
+            .try_submit(&[&retry.cb, &retry.cb])
+            .unwrap_err()
+            .contains("repeated"));
+        set(2, &two, Some(TWO));
+        check(&retry, [57, 0, 0, 1], [4, 2, 2, 2], PLAIN, 19);
+        set(2, &one, Some(IMAGE));
+    }
+
+    let stale = record(&p, [0; 3], true, false);
     let last = record(&p, [0; 3], true, false);
     let gate = Fence::new(0).unwrap();
     q.wait(&gate, 1);
     let accepted = q.try_submit(&[&last.cb]);
     q.flush_timeline();
-    drop((last, one, two, neighbor, stream, heap, cpu));
+    one.retire_native_access();
+    let retired = q.try_submit(&[&stale.cb]);
+    drop((last, stale, one, two, neighbor, stream, heap, cpu));
     gate.signal_cpu(1);
     accepted.unwrap();
+    let error = retired.unwrap_err();
+    assert!(
+        error.contains("no matching live view")
+            || error.contains("no longer live")
+            || error.contains("released"),
+        "{error}"
+    );
     q.wait_idle();
     assert_eq!(q.take_submission_error(), None);
     verify(PLAIN, DIMS, PLAIN, 0);

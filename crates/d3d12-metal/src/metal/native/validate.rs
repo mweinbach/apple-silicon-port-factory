@@ -8,6 +8,7 @@ use super::{
 };
 use crate::{
     format::{self, Num},
+    metal::resource::ViewKey,
     rt::accel,
 };
 use dxil_metal::{
@@ -73,6 +74,11 @@ impl Plan {
                         .admit(live, keep, &mut aliases)
                         .map_err(|e| check.diagnostic(e))?;
                 }
+                // A projected table can omit indexed draw ranges only after
+                // proving the shader will use their separate directories.
+                if let Some(args) = draw {
+                    args.publish(group, live, &mut aliases, keep, &mut pages)?;
+                }
                 if let Some(args) = tables {
                     aliases.tables.take().ok_or("missing private table selection")?
                         .publish(args, group, live, keep)
@@ -95,9 +101,6 @@ impl Plan {
                     // Resolve all marked ranges after collecting the complete
                     // ordinary write set, including overlapping selections.
                     args.publish(group, live, &mut aliases, keep)?;
-                }
-                if let Some(args) = draw {
-                    args.publish(group, live, &mut aliases, keep, &mut pages)?;
                 }
                 aliases.finish().map_err(|e| match group.first() {
                     Some(check) => format!(
@@ -384,11 +387,14 @@ impl Check {
                 let id = keep.retype(
                     owner,
                     slot.texture_view_id,
-                    *mips,
-                    *slices,
-                    format::info(*dxgi).mtl,
-                    *swizzle,
-                    *ty,
+                    ViewKey {
+                        format: format::info(*dxgi).mtl.0,
+                        ty: ty.0,
+                        mips: *mips,
+                        slices: *slices,
+                        swizzle: *swizzle,
+                        min_lod_bits: slot.metadata as u32,
+                    },
                 )?;
                 aliases.tables.as_mut().unwrap().insert(binding, id)?;
                 aliases.texture(owner, *mips, *slices, Mode::Read);
