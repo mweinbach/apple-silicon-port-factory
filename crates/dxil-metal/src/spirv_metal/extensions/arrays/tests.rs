@@ -81,6 +81,77 @@ pub(in crate::spirv_metal) fn fragment(runtime: bool) -> Vec<u8> {
     w.finish().into_iter().flat_map(u32::to_le_bytes).collect()
 }
 
+// Copy both members of one selected block as a single SPIR-V value.
+// The source table is fixed and the destination table has runtime size.
+pub(in crate::spirv_metal) fn whole_blocks() -> Vec<u8> {
+    let mut w = Writer::new(&[spirv::MAGIC_NUMBER, 0x10500, 0, 24, 0]);
+    let mut emit = |op, operands: &[u32]| w.push(op, operands).unwrap();
+    let storage = S::StorageBuffer as u32;
+    for cap in [
+        C::Shader,
+        C::ShaderNonUniform,
+        C::RuntimeDescriptorArray,
+        C::StorageBufferArrayNonUniformIndexing,
+    ] {
+        emit(Op::Capability, &[cap as u32]);
+    }
+    emit(Op::MemoryModel, &[0, 1]);
+    emit(
+        Op::EntryPoint,
+        &[
+            Model::GLCompute as u32,
+            17,
+            u32::from_le_bytes(*b"main"),
+            0,
+            14,
+            15,
+            16,
+        ],
+    );
+    emit(Op::ExecutionMode, &[17, Mode::LocalSize as u32, 2, 1, 1]);
+    emit(Op::Decorate, &[6, D::Block as u32]);
+    for i in [0, 1] {
+        emit(Op::MemberDecorate, &[6, i, D::Offset as u32, 4 * i]);
+        emit(Op::Decorate, &[14 + i, D::DescriptorSet as u32, 0]);
+        emit(Op::Decorate, &[14 + i, D::Binding as u32, i]);
+        emit(Op::Decorate, &[21 + i, D::NonUniform as u32]);
+    }
+    emit(
+        Op::Decorate,
+        &[
+            16,
+            D::BuiltIn as u32,
+            spirv::BuiltIn::LocalInvocationIndex as u32,
+        ],
+    );
+    emit(Op::TypeVoid, &[1]);
+    emit(Op::TypeFunction, &[2, 1]);
+    emit(Op::TypeInt, &[3, 32, 0]);
+    emit(Op::Constant, &[3, 4, 2]);
+    emit(Op::Constant, &[3, 5, 1]);
+    emit(Op::TypeStruct, &[6, 3, 3]);
+    emit(Op::TypeArray, &[7, 6, 4]);
+    emit(Op::TypeRuntimeArray, &[8, 6]);
+    emit(Op::TypePointer, &[9, storage, 7]);
+    emit(Op::TypePointer, &[10, storage, 8]);
+    emit(Op::TypePointer, &[11, storage, 6]);
+    emit(Op::TypePointer, &[12, S::Input as u32, 3]);
+    emit(Op::Variable, &[9, 14, storage]);
+    emit(Op::Variable, &[10, 15, storage]);
+    emit(Op::Variable, &[12, 16, S::Input as u32]);
+    emit(Op::Function, &[1, 17, 0, 2]);
+    emit(Op::Label, &[18]);
+    emit(Op::Load, &[3, 19, 16]);
+    emit(Op::ISub, &[3, 20, 5, 19]);
+    emit(Op::AccessChain, &[11, 21, 14, 19]);
+    emit(Op::InBoundsAccessChain, &[11, 22, 15, 20]);
+    emit(Op::Load, &[6, 23, 21]);
+    emit(Op::Store, &[22, 23]);
+    emit(Op::Return, &[]);
+    emit(Op::FunctionEnd, &[]);
+    w.finish().into_iter().flat_map(u32::to_le_bytes).collect()
+}
+
 fn build(bytes: &[u8], opts: &ShaderOptions) -> Result<ShaderTranslation, Error> {
     translate(
         ShaderSource::Spirv(bytes),
@@ -248,7 +319,12 @@ fn ordinary_arrays_remain_direct() {
 #[ignore = "independent SPIRV-Tools Vulkan environment validation"]
 fn validate_authored_modules() {
     let scratch = toolchain::Scratch::new().unwrap();
-    for source in [fragment(false), fragment(true), scalar_alias()] {
+    for source in [
+        fragment(false),
+        fragment(true),
+        scalar_alias(),
+        whole_blocks(),
+    ] {
         let file = scratch.0.join("array.spv");
         std::fs::write(&file, source).unwrap();
         assert!(std::process::Command::new("spirv-val")

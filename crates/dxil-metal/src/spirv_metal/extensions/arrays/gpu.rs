@@ -518,26 +518,7 @@ fn indexed_fetch_storage_read_and_write() {
         );
         assert!(make(&[Descriptor::Texture(&wrong), planes[1]]).is_err());
         let snap = make(&planes).unwrap();
-        let table = gpu.table();
-        unsafe { snap.bind(&table) }
-        let resident = gpu
-            .device
-            .newResidencySetWithDescriptor_error(&MTLResidencySetDescriptor::new())
-            .unwrap();
-        snap.add_residency(&resident);
-        resident.commit();
-        let pso = gpu
-            .pipelines
-            .compute_pipeline_from_function(None, &lib, &shader.function_name)
-            .unwrap();
-        gpu.run(&[], &[], |cb| {
-            cb.useResidencySet(&resident);
-            let enc = cb.computeCommandEncoder().unwrap();
-            enc.setComputePipelineState(&pso);
-            enc.setArgumentTable(Some(&table));
-            enc.dispatchThreadgroups_threadsPerThreadgroup(line(1), line(8));
-            enc.endEncoding();
-        });
+        dispatch_tables(&gpu, &snap, &lib, &shader.function_name, 8);
         for d in 0..2 {
             let mut actual = [[0f32; 4]; 16];
             unsafe {
@@ -556,6 +537,76 @@ fn indexed_fetch_storage_read_and_write() {
                 expected[8 + x] = std::array::from_fn(|k| a[k] + c[k] + b[k] + [0., 0., 4., 4.][k]);
             }
             assert_eq!(actual, expected, "plane {d}, optimize {optimize}");
+        }
+    }
+}
+
+fn dispatch_tables(
+    gpu: &Gpu,
+    snap: &extensions::arrays::metal::Snapshot,
+    lib: &Library,
+    name: &str,
+    width: usize,
+) {
+    let table = gpu.table();
+    unsafe { snap.bind(&table) }
+    let resident = gpu
+        .device
+        .newResidencySetWithDescriptor_error(&MTLResidencySetDescriptor::new())
+        .unwrap();
+    snap.add_residency(&resident);
+    resident.commit();
+    let pso = gpu
+        .pipelines
+        .compute_pipeline_from_function(None, lib, name)
+        .unwrap();
+    gpu.run(&[], &[], |cb| {
+        cb.useResidencySet(&resident);
+        let enc = cb.computeCommandEncoder().unwrap();
+        enc.setComputePipelineState(&pso);
+        enc.setArgumentTable(Some(&table));
+        enc.dispatchThreadgroups_threadsPerThreadgroup(line(1), line(width));
+        enc.endEncoding();
+    });
+}
+
+#[test]
+#[ignore = "spirv-val, offline Metal tools and a physical Metal 4 device"]
+fn copy_selected_block_values() {
+    let gpu = Gpu::new();
+    let bytes = extensions::arrays::tests::whole_blocks();
+    let file = gpu.files.0.join("blocks.spv");
+    std::fs::write(&file, &bytes).unwrap();
+    checked(
+        Command::new("spirv-val")
+            .args(["--target-env", "vulkan1.3"])
+            .arg(&file),
+    );
+    let input = [[GUARD, 3, 11, GUARD], [GUARD, 7, 23, GUARD]];
+    let read = input.map(|v| gpu.buffer(&v));
+    let src = read.each_ref().map(|b| buf(b, 4, 8));
+    for optimize in [false, true] {
+        let opts = ShaderOptions {
+            optimize,
+            ..Default::default()
+        };
+        let (lib, shader, _) = gpu.shader(ShaderSource::Spirv(&bytes), &opts);
+        let abi = DescriptorArrays::from_reflection(&shader.reflection).unwrap();
+        let write = [gpu.buffer(&[GUARD; 4]), gpu.buffer(&[GUARD; 4])];
+        let dst = write.each_ref().map(|b| buf(b, 4, 8));
+        let snap = abi
+            .snapshot(
+                &gpu.device,
+                &[binding(0, 0, 2, &src), binding(0, 1, 2, &dst)],
+            )
+            .unwrap();
+        dispatch_tables(&gpu, &snap, &lib, &shader.function_name, 2);
+        for i in 0..2 {
+            for (b, expected) in [(&read[i], input[i]), (&write[i], input[1 - i])] {
+                let actual =
+                    unsafe { std::slice::from_raw_parts(b.contents().as_ptr().cast::<u32>(), 4) };
+                assert_eq!(actual, expected, "block {i}, optimize {optimize}");
+            }
         }
     }
 }
