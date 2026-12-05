@@ -1,7 +1,7 @@
 # Single-channel reads from 2D depth textures
 
-The native descriptor path accepts two explicit, identity-mapped, plane-zero
-Texture2D SRVs on single-sample 2D storage.
+For depth-only storage the native descriptor path accepts two explicit,
+identity-mapped, plane-zero Texture2D SRVs on single-sample 2D storage.
 
 | D3D SRV | Metal storage |
 |---|---|
@@ -9,10 +9,10 @@ Texture2D SRVs on single-sample 2D storage.
 | `R32_FLOAT` | `Depth32Float` |
 
 The shader must request a float SRV. The live descriptor still has to pass the
-usual mip, resource flags, sampler, alias and lifetime checks. This path adds
-no ordinary depth support for arrays, 1D, combined depth/stencil, remapped
-components, resource LOD clamps or writes. Comparison accesses retain their
-separate compiler and sampler checks.
+usual mip, resource flags, sampler, alias and lifetime checks. This path excludes
+arrays, 1D, remapped components, resource LOD clamps and writes. Comparison
+accesses retain their separate compiler and sampler checks. See
+[packed D32S8](NATIVE_PACKED_DEPTH.md) for combined 2D and array views.
 
 ## Why the physical view matters
 
@@ -65,7 +65,7 @@ The [authored shader](../dxil-metal/src/native_dxil/fixtures/ordinary_depth.hlsl
 includes its DXC rebuild command. It exposes all four channels of loads,
 filtered samples and gathers, checks mip subviews and uses the same view
 for a comparison where two of four taps pass. The test checks independent
-expected values on R32 color, D16, D32 and null inputs. D16 loads and
+expected values on R32 color, D16, D32, packed D32S8 and null inputs. D16 loads and
 gathers use the uploaded integer codes divided by 65535. Filtering can round
 to a stored depth step. The other channels, comparison and guards stay exact. Invalid late replacements
 must fail before any output changes.

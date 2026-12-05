@@ -58,6 +58,7 @@ fn initialize(q: &Queue, alloc: &CommandAllocator, r: &Resource) {
     let src = buffer(&data);
     let mut l = CommandList::new(ListType::Direct).unwrap();
     l.begin(alloc).unwrap();
+    l.aliasing_barrier(None, Some(r));
     l.barrier_list(&[transition(r, 0, 0x400)]);
     for (i, level) in levels.iter().enumerate() {
         if i == 4 {
@@ -162,6 +163,27 @@ pub(super) fn run(q: &Queue, base: ResourceDesc) {
             ..state
         },
     );
+    let equal = StencilFace {
+        compare: MTLCompareFunction::Equal,
+        pass: MTLStencilOperation::Keep,
+        write_mask: 0,
+        ..replace
+    };
+    let stencil_test = pipeline(
+        &rs,
+        DepthStencilState {
+            front: Some(equal),
+            back: Some(equal),
+            ..state
+        },
+    );
+    enum Draw {
+        Direct,
+        Indexed,
+        Indirect,
+        AfterClear(u32),
+    }
+    use Draw::*;
     let args = buffer(&[3, 1, 0, 0]);
     let ib = buffer(&[0, 1, 2]);
     let layout = IndirectLayout::new(16, &[(arg::DRAW, [0; 3])]).unwrap();
@@ -169,18 +191,28 @@ pub(super) fn run(q: &Queue, base: ResourceDesc) {
         let mut l = begin(&alloc, heap.gpu_base, &rs, rtv, view);
         l.barrier_list(&[transition(&target, 0, 4)]);
         unsafe { l.clear_rtv(&rtv, [-1.; 4], &[]).unwrap() };
+        // A clear queued before a simultaneous read must reach the texture
+        // before either shader fetches from it, even on an otherwise new pass.
+        if let AfterClear(reference) = route {
+            l.barrier_list(&[transition(&source, SAMPLE, DS_WRITE)]);
+            unsafe {
+                l.clear_dsv(&dsv(20, 0), true, 0.625, true, 41, &[])
+                    .unwrap()
+            };
+            l.barrier_list(&[transition(&source, DS_WRITE, SAMPLE)]);
+            l.set_stencil_ref(reference);
+        }
         l.set_graphics_pipeline(p.clone());
         l.gfx_root.set_table(0, heap.gpu_base).unwrap();
         match route {
-            "direct" => l.draw(3, 1, 0, 0).unwrap(),
-            "indexed" => {
+            Direct | AfterClear(_) => l.draw(3, 1, 0, 0).unwrap(),
+            Indexed => {
                 l.gfx.ib = Some((ib.gpu_va, 12, 42));
                 l.draw_indexed(3, 1, 0, 0, 0).unwrap();
             }
-            "indirect" => l
+            Indirect => l
                 .execute_indirect(&layout, 1, args.gpu_va, None, None)
                 .unwrap(),
-            _ => unreachable!(),
         }
         read_color(&mut l, &target, &out);
         l.barrier_list(&[
@@ -208,10 +240,12 @@ pub(super) fn run(q: &Queue, base: ResourceDesc) {
     };
     let passes = encstats::c::draw_pass.load(Relaxed);
     let before = encstats::c::ro_dsv_dontcare.load(Relaxed);
-    let direct = record(dsv(20, 3), &test, "direct");
-    let indexed = record(dsv(20, 0), &test, "indexed");
-    let indirect = record(dsv(20, 3), &test, "indirect");
-    let changed = record(dsv(20, 3), &test, "direct");
+    let direct = record(dsv(20, 3), &test, Direct);
+    let indexed = record(dsv(20, 0), &test, Indexed);
+    let indirect = record(dsv(20, 3), &test, Indirect);
+    let changed = record(dsv(20, 3), &test, Direct);
+    let pass = record(dsv(20, 3), &stencil_test, AfterClear(41));
+    let fail = record(dsv(20, 3), &stencil_test, AfterClear(42));
     // A DontCare store can appear to preserve both planes on one device.
     // With encoder counters enabled check the actual store choices too.
     if encstats::active() {
@@ -224,22 +258,28 @@ pub(super) fn run(q: &Queue, base: ResourceDesc) {
     bind(2, &source, 22, 1);
     rejected(
         q,
-        &record(dsv(20, 2), &writer, "direct"),
+        &record(dsv(20, 2), &writer, Direct),
         "incompatible overlapping",
     );
     rejected(
         q,
-        &record(dsv(20, 1), &stencil_writer, "indirect"),
+        &record(dsv(20, 1), &stencil_writer, Indirect),
         "incompatible overlapping",
     );
     // D24 has the same Metal format. It cannot prove a matching DSV.
     rejected(
         q,
-        &record(dsv(45, 3), &test, "direct"),
+        &record(dsv(45, 3), &test, Direct),
         "incompatible overlapping",
     );
     let d11 = TargetView::dsv_for_d3d11(&source, &[20, 4, 1, 1, 1, 1]).unwrap();
-    rejected(q, &record(d11, &test, "direct"), "incompatible overlapping");
+    rejected(q, &record(d11, &test, Direct), "incompatible overlapping");
+    // Individually valid views must also match how each stage uses them.
+    bind(0, &source, 22, 1);
+    rejected(q, &direct, "D32S8 requires a native DXIL");
+    bind(0, &source, 21, 0);
+    bind(2, &source, 21, 0);
+    rejected(q, &direct, "D32S8 requires a native DXIL");
     bind(2, &alias, 22, 1);
     rejected(q, &direct, "overlapping placed allocations");
     bind(2, &source, 22, 1);
@@ -257,13 +297,19 @@ pub(super) fn run(q: &Queue, base: ResourceDesc) {
     for dst in [&out, &planes[0], &planes[1]] {
         assert_eq!(read::<128>(dst), [GUARD; 128]);
     }
-    // Change only the comparison SRV for the second closed direct list.
-    // The other layer has depth 1/8, so LESS now fails.
-    for (list, layer, cmp) in [
-        (&direct, 1, 1.),
-        (&indexed, 1, 1.),
-        (&indirect, 1, 1.),
-        (&changed, 0, 0.),
+    // Initially z=1/2 fails on the left. On the right the fragment adds
+    // its two planes to the first texel fetched in the vertex stage.
+    // Move just the comparison SRV to layer zero to make LESS fail.
+    let untouched = [-1f32; 4];
+    let right = [1., 234., 1., 4.];
+    let cleared = [1.25, 82., 1., 4.];
+    for (list, layer, colors, after_clear) in [
+        (&direct, 1, [untouched, right], false),
+        (&indexed, 1, [untouched, right], false),
+        (&indirect, 1, [untouched, right], false),
+        (&changed, 0, [untouched, [1., 234., 0., 4.]], false),
+        (&pass, 1, [cleared; 2], true),
+        (&fail, 1, [untouched; 2], true),
     ] {
         select(1, &source, 21, 0, layer);
         for dst in [&out, &planes[0], &planes[1]] {
@@ -274,25 +320,22 @@ pub(super) fn run(q: &Queue, base: ResourceDesc) {
         assert_eq!(q.take_submission_error(), None);
         for row in read::<128>(&out).chunks_exact(64) {
             for (x, pixel) in row[..32].chunks_exact(4).enumerate() {
-                // z=1/2 fails the left depth test. The vertex still loaded
-                // the first texel. The right fragment adds its own two planes
-                // and the comparison result.
-                let color = if x < 4 {
-                    [-1f32; 4]
-                } else {
-                    [1., 234., cmp, 4.]
-                };
-                assert_eq!(pixel, color.map(f32::to_bits));
+                assert_eq!(pixel, colors[x / 4].map(f32::to_bits));
             }
             assert_eq!(row[32..], [GUARD; 32]);
         }
+        let (depth, stencil) = if after_clear {
+            ([0.625f32; 2], [41u8; 2])
+        } else {
+            ([0.25, 0.75], [23, 211])
+        };
         for row in read::<128>(&planes[0]).chunks_exact(64) {
-            assert_eq!(row[..4], [0.25f32.to_bits(); 4]);
-            assert_eq!(row[4..8], [0.75f32.to_bits(); 4]);
+            assert_eq!(row[..4], [depth[0].to_bits(); 4]);
+            assert_eq!(row[4..8], [depth[1].to_bits(); 4]);
             assert_eq!(row[8..], [GUARD; 56]);
         }
         for row in read::<128>(&planes[1]).chunks_exact(64) {
-            assert_eq!(row[..2], [0x1717_1717, 0xd3d3_d3d3]);
+            assert_eq!(row[..2], stencil.map(|s| u32::from_ne_bytes([s; 4])));
             assert_eq!(row[2..], [GUARD; 62]);
         }
     }
