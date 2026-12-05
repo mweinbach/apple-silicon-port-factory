@@ -366,12 +366,15 @@ impl Selection {
                 for (i, _, mut slot) in
                     live.slots(heap, table, &c.access, c.required_slots, keep)?
                 {
+                    if i >= count {
+                        return Err("projected slot outside the admitted ranges".into());
+                    }
                     if let Some(replacement) = slots.get(&i) {
-                        // No invocation consumes this entry. Keep a speculative
-                        // descriptor fetch inside the private table, away from
-                        // the incompatible object. Never change the guest write.
+                        // Each reservation is a fresh range of a zero-initialized
+                        // Metal buffer. Leave a gap so even a speculative fetch
+                        // cannot see the incompatible ID. Keep the guest write.
                         if replacement.excluded {
-                            slot = Slot::NULL;
+                            continue;
                         }
                         if let Some((_, id)) = replacement.view {
                             slot.texture_view_id = id;
@@ -380,9 +383,6 @@ impl Selection {
                             let low = u64::from((minimum as f32).to_bits());
                             slot.metadata = (slot.metadata & !u64::from(u32::MAX)) | low;
                         }
-                    }
-                    if i >= count {
-                        return Err("projected slot outside the admitted ranges".into());
                     }
                     // Fresh exclusive range with room for count slots.
                     unsafe { dst.add(i as usize).write(slot) };

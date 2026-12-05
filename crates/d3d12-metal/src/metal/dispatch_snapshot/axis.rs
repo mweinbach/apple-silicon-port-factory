@@ -41,6 +41,50 @@ pub(super) fn needed(s: &Snapshot, slots: &[Slot]) -> bool {
     candidates(s, slots).next().is_some()
 }
 
+// Preserve the ordinary fixed-null contract for every compatible write.
+// If a *positive* 2D null write has a different numeric type, store the
+// same words under the conditional tag. Decoding repeats the proof.
+pub(super) fn classify_nulls(
+    dxil: &[u8],
+    rs: &RootSignature,
+    threads: [u32; 3],
+    groups: [u32; 3],
+    slots: &[Slot],
+    bindings: &mut [Binding],
+) {
+    if !bindings.iter().any(|b| {
+        matches!(
+            b,
+            Binding::Table {
+                descriptor: Descriptor::NullFixedTextureSrv(_),
+                ..
+            }
+        )
+    }) {
+        return;
+    }
+    // Without a proof leave every write under the ordinary fixed-null
+    // checks. An incompatible one will then fail capture validation.
+    let Ok(Some(uses)) = DispatchUses::from_dxil(dxil, rs) else {
+        return;
+    };
+    for (&slot, b) in slots.iter().zip(bindings) {
+        let Binding::Table { descriptor, .. } = b else {
+            continue;
+        };
+        let Descriptor::NullFixedTextureSrv(words) = *descriptor else {
+            continue;
+        };
+        if uses.unused(threads, groups).any(|(_, a)| {
+            native::axis::eligible(a)
+                && inactive::matches_row(slot, rs, a)
+                && !native::resource_heap::compatible_null_texture(&words, a)
+        }) {
+            *descriptor = Descriptor::NullOtherSrv(words);
+        }
+    }
+}
+
 // Match the *original* D3D write to both relocated pointer fields, the
 // entire physical extent and the exact metadata. Normal validation still
 // checks allocation bounds, placement, texture layout and device limits.
@@ -108,9 +152,9 @@ fn typed(s: &Snapshot, d: &Descriptor) -> Result<u32, String> {
     Ok(resource)
 }
 
-pub(super) fn check(s: &Snapshot, slots: &[Slot]) -> Result<(), String> {
+pub(super) fn check(s: &Snapshot, slots: &[Slot]) -> Result<bool, String> {
     if !needed(s, slots) {
-        return Ok(());
+        return Ok(false);
     }
     if s.requires_indexed_replay() {
         return Err("cannot combine fixed dispatch exclusions with indexed omissions".into());
@@ -139,7 +183,7 @@ pub(super) fn check(s: &Snapshot, slots: &[Slot]) -> Result<(), String> {
                 let dimension = if matches!(d, Descriptor::NullBufferSrv(_)) {
                     w[1] == 1
                 } else {
-                    matches!(w[1], 5 | 8..=10)
+                    matches!(w[1], 5 | 8..=10) || validate::valid_null_texture(w)
                 };
                 if !dimension
                     || ViewDesc::from_d3d(false, Some(&bytes)) != Some(ViewDesc::Explicit(w))
@@ -163,5 +207,5 @@ pub(super) fn check(s: &Snapshot, slots: &[Slot]) -> Result<(), String> {
             return Err("an excluded typed buffer changed during dispatch".into());
         }
     }
-    Ok(())
+    Ok(true)
 }

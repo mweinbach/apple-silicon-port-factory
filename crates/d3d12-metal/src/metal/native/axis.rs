@@ -117,17 +117,22 @@ impl Plan {
         ) {
             return Err("invalid dispatch shape for axis proof".into());
         }
-        for c in checks {
+        for c in checks.iter_mut() {
             if c.producer != ShaderProducer::NativeDxil || c.stage != ShaderStage::Compute {
                 return Err("dispatch axis proof needs a single native DXIL stage".into());
             }
             if eligible(&c.access) {
                 c.axis = Use::Required;
-                if let Some(groups) = groups {
-                    if proof
-                        .unused(threads, groups)
-                        .any(|(row, a)| c.row == row && c.access == *a)
-                    {
+            }
+        }
+        // A single compute stage records checks in original row order.
+        // Inline constants can leave gaps. Walk both lists once per call.
+        if let Some(groups) = groups {
+            let mut recorded = checks.iter_mut().peekable();
+            for (row, access) in proof.unused(threads, groups) {
+                while recorded.next_if(|c| c.row < row).is_some() {}
+                if let Some(c) = recorded.next_if(|c| c.row == row) {
+                    if c.axis == Use::Required && c.access == *access {
                         c.axis = Use::Unused;
                     }
                 }

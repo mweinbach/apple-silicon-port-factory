@@ -128,6 +128,9 @@ impl Table {
     ) -> Result<Option<Tagged>, String> {
         let Some(tag) = self.lookup(handle) else { return Ok(None) };
         use DescriptorRangeType as Class;
+        if tag.origin == Origin::Failed {
+            return Err("D3D descriptor creation failed".into());
+        }
         if tag.entry != bytes
             || !matches!(
                 (tag.origin, class),

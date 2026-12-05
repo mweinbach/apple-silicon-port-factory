@@ -28,7 +28,7 @@ fn original_writes() {
             .as_nanos(),
     ));
     fs::create_dir_all(&root).unwrap();
-    for case in ["zero", "null", "changed"] {
+    for case in ["zero", "null", "numeric", "changed", "failed"] {
         let file = root.join(case);
         for run in ["msc", "native", "hit", "miss"] {
             let mut cmd = Command::new(env::current_exe().unwrap());
@@ -73,7 +73,7 @@ fn original_writes() {
                 }
             }
             assert!(cmd.status().unwrap().success(), "{case} {run}");
-            if case == "changed" {
+            if matches!(case, "changed" | "failed") {
                 assert!(!file.exists());
                 break;
             }
@@ -98,10 +98,22 @@ fn record(file: &Path) {
             )
             .unwrap();
         }
+    } else if file.ends_with("numeric") {
+        unsafe {
+            heap::write_srv(f.addr(1), None, Some(&desc(&[41, 4, 0x1688, 0, 0, 1]))).unwrap();
+            heap::write_srv(f.addr(4), None, Some(&desc(&[42, 4, 0x1688, 0, 0, 1]))).unwrap();
+        }
+    } else if file.ends_with("failed") {
+        let staging = heap::new(1, false, "failed staging").unwrap();
+        unsafe {
+            heap::write_srv(staging.cpu_base, Some(&f.typed), None).unwrap_err();
+            heap::copy(f.addr(1), staging.cpu_base, 1);
+        }
     } else {
-        // Copying zero bytes from untouched storage does not prove either
-        // positive creation or untouched storage at the destination.
-        unsafe { heap::copy(f.addr(1), f.addr(4), 1) };
+        // A raw zero overwrite has no known D3D type and the destination
+        // is no longer untouched. The other slot is still fresh.
+        put(&f.h, 1, [0; 24]);
+        descriptor::bump_desc_heap_range(f.addr(1), 24);
     }
     let l = f.record(1, 3);
     let changed = file.ends_with("changed");
@@ -114,6 +126,9 @@ fn record(file: &Path) {
     if changed {
         let e = result.unwrap_err();
         assert!(e.contains("description changed"), "{e}");
+    } else if file.ends_with("failed") {
+        let e = result.unwrap_err();
+        assert!(e.contains("descriptor creation failed"), "{e}");
     } else {
         assert_eq!(result.unwrap(), file);
     }
@@ -140,6 +155,15 @@ fn replay(file: &Path) {
             Descriptor::ZeroFixedSrv { untouched: false }
         );
         assert_eq!(*at(&mut s, 4), Descriptor::ZeroFixedSrv { untouched: true });
+    } else if file.ends_with("numeric") {
+        assert!(matches!(
+            at(&mut s, 1),
+            Descriptor::NullOtherSrv([41, 4, ..])
+        ));
+        assert!(matches!(
+            at(&mut s, 4),
+            Descriptor::NullFixedTextureSrv([42, 4, ..])
+        ));
     } else {
         assert!(matches!(
             at(&mut s, 1),
