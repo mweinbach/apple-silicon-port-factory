@@ -1304,7 +1304,7 @@ struct QueueInner {
     pending: VecDeque<QueueItem>,
     submitted: VecDeque<SubmittedEntry>,
     #[cfg(test)]
-    pause_after_empty_scan: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
+    pause: Option<schedule::Pause>,
     in_flight: usize,
     closed: bool,
     worker_started: bool,
@@ -1377,9 +1377,16 @@ impl QueueState {
         if st.batch_first_error.is_none() {
             st.batch_first_error = Some(hresult);
         }
-        drop(st);
+        // Serialize both edges of the manual-reset event with the unread record.
+        // This native Event takes waiter locks under inner, releases them before
+        // waking threads, and never calls back into the queue or guest.
         self.error_event
-            .set_with_context(crate::wait_trace::SignalContext::dstorage_event(self.trace_id, hresult as u32 as u64));
+            .set_with_context(crate::wait_trace::SignalContext::dstorage_event(
+                self.trace_id,
+                hresult as u32 as u64,
+            ));
+        #[cfg(test)]
+        schedule::unlock(st, schedule::Point::ErrorRecorded);
     }
 
     fn flush_gpu_uploads(&self) -> Result<(), i32> {
@@ -1843,11 +1850,7 @@ impl QueueState {
                 }
                 #[cfg(test)]
                 if st.submitted.is_empty() {
-                    if let Some((scanned, resume)) = st.pause_after_empty_scan.take() {
-                        drop(st);
-                        let _ = scanned.send(());
-                        let _ = resume.recv();
-                    }
+                    schedule::unlock(st, schedule::Point::EmptyScan);
                 }
                 batch
             };
@@ -2407,9 +2410,13 @@ unsafe extern "win64" fn ds_queue_retrieve_error_record(
         let count = st.failure_count;
         st.failure_count = 0;
         let first = st.first_failure.take();
+        // Clear only the notification for this snapshot. A later failure must
+        // stay signaled even while we format and copy the record to the guest.
+        q.error_event.reset();
+        #[cfg(test)]
+        schedule::unlock(st, schedule::Point::ErrorsTaken);
         (count, first)
     };
-    q.error_event.reset();
 
     rec.failure_count = failure_count;
     if let Some(first) = first_failure {
@@ -2549,7 +2556,7 @@ pub(super) fn new_queue_obj(desc: DSTORAGE_QUEUE_DESC, name_buf: Option<Box<[u8]
             pending: VecDeque::new(),
             submitted: VecDeque::new(),
             #[cfg(test)]
-            pause_after_empty_scan: None,
+            pause: None,
             in_flight: 0,
             closed: false,
             worker_started: false,
@@ -2949,12 +2956,45 @@ pub(super) fn custom_decomp_singleton() -> usize {
 }
 
 #[cfg(test)]
-pub(super) unsafe fn pause_after_empty_scan(
-    queue: usize,
-) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
-    let obj = com_from_iface::<QueueObj>(queue as *mut c_void, queue_vtable()).unwrap();
-    let (scanned_tx, scanned_rx) = std::sync::mpsc::channel();
-    let (resume_tx, resume_rx) = std::sync::mpsc::channel();
-    obj.inner.state.inner.lock().unwrap().pause_after_empty_scan = Some((scanned_tx, resume_rx));
-    (scanned_rx, resume_tx)
+pub(super) mod schedule {
+    use super::{com_from_iface, queue_vtable, QueueInner, QueueObj};
+    use std::sync::{mpsc, MutexGuard};
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum Point {
+        EmptyScan,
+        ErrorRecorded,
+        ErrorsTaken,
+    }
+
+    pub(super) struct Pause {
+        point: Point,
+        reached: mpsc::Sender<()>,
+        resume: mpsc::Receiver<()>,
+    }
+
+    pub unsafe fn arm(queue: usize, point: Point) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let obj = com_from_iface::<QueueObj>(queue as *mut _, queue_vtable()).unwrap();
+        let (reached, observed) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let mut st = obj.inner.state.inner.lock().unwrap();
+        assert!(st.pause.is_none());
+        st.pause = Some(Pause {
+            point,
+            reached,
+            resume,
+        });
+        (observed, release)
+    }
+
+    // Only stop at a real unlock boundary. Dropping the resume sender also
+    // releases a paused thread if the test unwinds before joining it.
+    pub(super) fn unlock(mut st: MutexGuard<'_, QueueInner>, point: Point) {
+        if let Some(pause) = st.pause.take_if(|pause| pause.point == point) {
+            drop(st);
+            if pause.reached.send(()).is_ok() {
+                let _ = pause.resume.recv();
+            }
+        }
+    }
 }
