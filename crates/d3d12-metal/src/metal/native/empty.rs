@@ -6,10 +6,17 @@ use super::{
     guarded::{Report, Shared},
     record::Check,
     registry::{self, Pins},
+    tiles::pair,
     GroupKind, Input, Plan,
 };
-use crate::metal::indirect::{self, KernelParams};
-use dxil_metal::{native_dxil::ResourceKind as Kind, DescriptorRangeType as Class};
+use crate::metal::{
+    clear,
+    indirect::{self, KernelParams, MtlComputePso},
+};
+use dxil_metal::{
+    native_dxil::{ResourceKind as Kind, TiledStores},
+    DescriptorRangeType as Class,
+};
 use objc2_metal::MTLBuffer;
 use std::{mem::offset_of, sync::Arc};
 
@@ -22,16 +29,18 @@ struct Grids {
 
 pub(in crate::metal) struct Arguments {
     pub(super) start: usize,
-    source: u64,
-    buffer: Shared,
+    pub(super) source: u64,
+    pub(super) buffer: Shared,
+    pub(super) proof: Option<Arc<TiledStores>>,
 }
 
 impl Arguments {
-    fn address(&self, offset: usize) -> u64 {
+    pub(super) fn address(&self, offset: usize) -> u64 {
         self.buffer.0.gpuAddress() + offset as u64
     }
 
     fn record(&self) -> *mut Grids {
+        debug_assert!(self.proof.is_none());
         self.buffer.0.contents().cast::<Grids>().as_ptr()
     }
 
@@ -62,17 +71,29 @@ impl Arguments {
         if !matches!(inputs, [Input::Buffer(_, address, 12)] if address.va() == self.source) {
             return Err("plain dispatch lost its recorded grid".into());
         }
-        self.copy_to(offset_of!(Grids, launch));
+        if self.proof.is_some() {
+            self.forward_pair();
+        } else {
+            self.copy_to(offset_of!(Grids, launch));
+        }
         keep.empty_arguments.push(self.clone());
         Ok(())
     }
 
-    pub(super) fn require_empty(self: &Arc<Self>, keep: &mut Pins, context: String) {
+    pub(super) fn require_empty(
+        self: &Arc<Self>,
+        keep: &mut Pins,
+        context: String,
+    ) -> Option<Arc<pair::Watch>> {
+        if self.proof.is_some() {
+            return Some(self.watch_pair(keep, context));
+        }
         self.copy_to(offset_of!(Grids, observed));
         keep.reports.push(Box::new(Empty {
             args: self.clone(),
             context,
         }));
+        None
     }
 }
 
@@ -81,7 +102,7 @@ struct Empty {
     context: String,
 }
 
-fn no_groups(grid: [u32; 3]) -> bool {
+pub(super) fn no_groups(grid: [u32; 3]) -> bool {
     grid.contains(&0) && grid.iter().all(|&n| n <= 65535)
 }
 
@@ -134,11 +155,15 @@ pub(super) fn ordinary_image_bindings(group: &[Check]) -> bool {
     read && write
 }
 
+type Kernel = &'static MtlComputePso;
+type Setup = (Kernel, u64, u64, Option<(Kernel, u64, u64)>);
+
 impl Plan {
     pub(in crate::metal) fn arm_empty(
         &mut self,
         source: u64,
-    ) -> Result<Option<(&'static indirect::MtlComputePso, u64, u64)>, String> {
+        proof: Option<&Arc<TiledStores>>,
+    ) -> Result<Option<Setup>, String> {
         if !self.has_indirect_image_reader || !self.rays.is_empty() || !registry::strict_native() {
             return Ok(None);
         }
@@ -151,19 +176,49 @@ impl Plan {
         {
             return Ok(None);
         }
-        let Some(kernel) = indirect::utility::optional_expand()? else {
-            return Ok(None);
+        // A sealed library may provide only the original copy. The
+        // absence of an optional entry never relaxes an admission check.
+        let pair = match proof {
+            Some(p)
+                if p.uses_gather()
+                    && checks
+                        .iter()
+                        .map(|c| (c.row, &c.access))
+                        .eq(p.bindings().iter().enumerate()) =>
+            {
+                clear::pair_kernel()?.map(|kernel| (p, kernel))
+            }
+            _ => None,
         };
-        let args = Arc::new(Arguments {
-            start,
-            source,
-            buffer: Shared::new(size_of::<Grids>())?,
-        });
-        let params = args.address(0);
-        let launch = args.address(offset_of!(Grids, launch));
-        g.empty = Some(args);
+        let (args, setup) = if let Some((p, kernel)) = pair {
+            let [_, discard] = clear::handoff_kernels()?.ok_or("missing pair discard kernel")?;
+            let args = Arguments::pair(start, source, p.clone())?;
+            let [params, launch, grid, target] = args.pair_addresses();
+            (
+                args,
+                (kernel, params, launch, Some((&**discard, grid, target))),
+            )
+        } else {
+            let Some(kernel) = indirect::utility::optional_expand()? else {
+                return Ok(None);
+            };
+            let args = Arguments {
+                start,
+                source,
+                proof: None,
+                buffer: Shared::new(size_of::<Grids>())?,
+            };
+            let setup = (
+                kernel,
+                args.address(0),
+                args.address(offset_of!(Grids, launch)),
+                None,
+            );
+            (args, setup)
+        };
+        g.empty = Some(Arc::new(args));
         self.checks_indirect_images = true;
-        Ok(Some((kernel, params, launch)))
+        Ok(Some(setup))
     }
 }
 

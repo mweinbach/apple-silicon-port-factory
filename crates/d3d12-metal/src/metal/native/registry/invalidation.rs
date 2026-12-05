@@ -473,6 +473,39 @@ impl Pins {
         Ok(())
     }
 
+    // Publication holds the same locks as the ordinary history check.
+    // Require a real invalidator even for a fresh destination. Never
+    // install a speculative demand or publish a conditional write.
+    pub(super) fn prove_pair_invalidation(
+        &self,
+        before: Range,
+        old: Image,
+        after: Range,
+        new: Image,
+        queue: &QueueId,
+    ) -> Result<String, String> {
+        let tracked = |r, image| {
+            self.retained_image(r, image)
+                .filter(|o| o.history.as_ref().is_some_and(|h| h.continuous()))
+                .cloned()
+                .ok_or("missing continuous ordered tile history")
+        };
+        if self.handoffs.required.contains(&after.owner)
+            || self.invalidations.demands.contains_key(&after.owner)
+        {
+            return Err("repeated ordered tile destination".into());
+        }
+        let demand = Demand {
+            before: tracked(before, old)?,
+            after: tracked(after, new)?,
+            scope: Scope::Ordinary,
+            sibling: None,
+        };
+        self.invalidations
+            .check_demand(after.owner, true, Some(queue), Some(&demand))?
+            .ok_or_else(|| "missing ordered tile invalidation".into())
+    }
+
     pub(super) fn record_store(&mut self, r: Range, image: Image, witness: Option<Witness>) {
         if let Some(owner) = self.retained_image(r, image) {
             self.invalidations.writes.push(Write {
@@ -573,7 +606,16 @@ impl Pending {
         submitted: bool,
         queue: Option<&QueueId>,
     ) -> Result<Option<String>, String> {
-        let demand = self.demands.get(&id);
+        self.check_demand(id, submitted, queue, self.demands.get(&id))
+    }
+
+    fn check_demand(
+        &self,
+        id: usize,
+        submitted: bool,
+        queue: Option<&QueueId>,
+        demand: Option<&Demand>,
+    ) -> Result<Option<String>, String> {
         if !submitted && demand.is_none() {
             return Ok(None);
         }

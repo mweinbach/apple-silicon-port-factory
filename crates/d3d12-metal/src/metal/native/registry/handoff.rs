@@ -20,6 +20,7 @@ use std::{
 };
 
 mod empty;
+mod pair;
 mod sample;
 mod tiles;
 mod witness;
@@ -364,7 +365,8 @@ impl Operation {
 }
 
 impl Pins {
-    pub(in crate::metal::native) fn begin_image_list(&mut self) {
+    pub(in crate::metal::native) fn begin_image_list(&mut self, pairs: bool) {
+        self.handoffs.pair.begin_list(pairs);
         self.activity.begin_list();
     }
 
@@ -503,6 +505,7 @@ impl Pins {
         let Some(op) = self.dispatch.as_mut().and_then(|s| s.images.take()) else {
             return Ok(());
         };
+        self.handoffs.pair.check_links(&op);
         if let Some(args) = args {
             op.prepare_witness(args, self);
         }
@@ -532,6 +535,7 @@ impl Pins {
         if op.indirect {
             op.commit_staged(&mut self.activity)?;
             self.remember_indirect(step, group, &op, original_sample);
+            self.save_pair_inputs(step);
             return Ok(());
         }
         // Only actual, nonempty direct dispatches can get here with a
@@ -595,6 +599,7 @@ pub(super) struct Publication {
     // Whole intervals requiring the shared placement completion check.
     pub(super) protected: Vec<Range>,
     reservation: Option<Arc<Reservation>>,
+    pair: pair::Pending,
 }
 impl Pins {
     pub(in crate::metal::native) fn has_handoffs(&self) -> bool {
@@ -612,15 +617,16 @@ impl Pins {
         // Resolve ordered depth contacts and pin any additional parents
         // before checking every reservation. Publish only after all checks.
         self.invalidations.incomplete = !complete || self.depth.opaque;
-        self.select_siblings(queue, live, |id| {
+        let reserved = |id| {
             active
                 .get(&id)
                 .and_then(Weak::upgrade)
                 .is_some_and(|r| !r.complete.load(Ordering::Acquire))
-        });
+        };
+        self.select_siblings(queue, live, reserved);
         // prepare_depth consumes the ordered contacts across the Execute.
         self.check_loads()?;
-        let depth = self.prepare_depth(queue)?;
+        let depth = self.prepare_depth(queue, live, reserved)?;
         if self.depth_watched() {
             if !complete {
                 return Err(
@@ -718,8 +724,14 @@ impl Pins {
         // Synchronous private timing instead drops its Hold on completion.
         let reservation = self.handoffs.reservation.clone();
         let outcome = self.invalidations.outcome();
+        let notices = self.pair_notices.clone();
         Ok(move |success| {
             outcome(success);
+            if success {
+                for msg in notices.iter().filter_map(|n| n.get()) {
+                    log::warn!(target: "d3d", "{msg}");
+                }
+            }
             if let Some(r) = reservation {
                 r.complete.store(true, Ordering::Release);
             }

@@ -1317,8 +1317,11 @@ impl CommandList {
         {
             return Ok(work);
         }
+        let tiles = pso.axis.as_ref().and_then(|a| a.tiles.as_ref());
+        // Previously proved stores still require a positive witness even
+        // for zero grids. Gather proofs only extend independent empty checks.
         let (check, params, dispatch, init) = if let Some(proof) =
-            pso.axis.as_ref().and_then(|a| a.tiles.as_ref())
+            tiles.filter(|p| !p.uses_gather())
         {
             let Some(check) = clear::tile_kernel()? else {
                 return Ok(work);
@@ -1336,17 +1339,20 @@ impl CommandList {
                 check,
                 dispatch,
                 dispatch,
-                Some((discard, initialize, target)),
+                Some((&**discard, initialize, target)),
             )
         } else {
-            let Some((copy, params, dispatch)) =
-                self.native_checks.as_mut().unwrap().arm_empty(work)?
+            let Some(setup) = self
+                .native_checks
+                .as_mut()
+                .unwrap()
+                .arm_empty(work, tiles)?
             else {
                 return Ok(work);
             };
             self.flush_icb_prepass_if_pending();
             self.flush_clears(&stats::c::cf_barrier_res, |_| true)?;
-            (copy, params, dispatch, None)
+            setup
         };
         let table = self.ensure_util_table()?;
 

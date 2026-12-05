@@ -147,6 +147,21 @@ impl Pins {
         new: Image,
         initialization: Initialization,
     ) -> Result<(), String> {
+        let resize = self.prove_resize(before, old, after, new, initialization)?;
+        // The larger interval covers the intact prefix and all padding.
+        self.handoffs.protected.push(resize.larger());
+        self.resizes.push(resize);
+        Ok(())
+    }
+
+    fn prove_resize(
+        &self,
+        before: Range,
+        old: Image,
+        after: Range,
+        new: Image,
+        initialization: Initialization,
+    ) -> Result<Resize, String> {
         // The indirect tile and sampled-store bounds checks remain growth only.
         let (grows, shrinks) = match initialization {
             // Invalidation is for the overlapping opaque resource in either
@@ -181,12 +196,30 @@ impl Pins {
             return Err("resize requires two retained private native images".into());
         }
         resize.check_contacts(self)?;
-        // The larger interval covers the intact prefix too. Protect the
-        // pair in both directions through physical and ordered
-        // diagnosis, including aliases created after this admission.
-        self.handoffs.protected.push(resize.larger());
-        self.resizes.push(resize);
-        Ok(())
+        Ok(resize)
+    }
+
+    // Test the optional positive path without changing the independently
+    // admitted empty path, even if some other resize was already required.
+    pub(super) fn prove_pair_growth(
+        &self,
+        before: Range,
+        old: Image,
+        after: Range,
+        new: Image,
+        queue: &QueueId,
+        live: &Registry,
+        reserved: impl Fn(usize) -> bool,
+    ) -> Result<Resize, String> {
+        let resize = self.prove_resize(before, old, after, new, Initialization::Growth)?;
+        self.validate_resizes(
+            &[resize],
+            Some(queue),
+            Some(live),
+            reserved,
+            &mut Vec::new(),
+        )?;
+        Ok(resize)
     }
 
     // Recheck after every list has passed, under the common publication
@@ -200,7 +233,21 @@ impl Pins {
         live: Option<&Registry>,
         reserved: impl Fn(usize) -> bool,
     ) -> Result<(), String> {
-        for &resize in &self.resizes {
+        let mut warnings = Vec::new();
+        self.validate_resizes(&self.resizes, queue, live, reserved, &mut warnings)?;
+        self.handoff_warnings.extend(warnings);
+        Ok(())
+    }
+
+    fn validate_resizes(
+        &self,
+        resizes: &[Resize],
+        queue: Option<&QueueId>,
+        live: Option<&Registry>,
+        reserved: impl Fn(usize) -> bool,
+        warnings: &mut Vec<String>,
+    ) -> Result<(), String> {
+        for &resize in resizes {
             let Resize {
                 before,
                 after,
@@ -249,7 +296,7 @@ impl Pins {
                     .submitted
                     .load(Ordering::Relaxed)
             {
-                self.handoff_warnings.push(format!(
+                warnings.push(format!(
                     "compatibility placed image reuse of volume owner {:#x} after prior contacts on this queue. The required full store replaces even previously valid texels. No prior invalidation inferred. Reads of invalidated aliases have no promised value and can affect the result",
                     after.owner
                 ));

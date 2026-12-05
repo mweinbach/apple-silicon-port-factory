@@ -103,7 +103,7 @@ struct Origin {
     reserved: u32,
 }
 #[repr(C)]
-#[derive(Default, Copy, Clone)]
+#[derive(Default, Copy, Clone, PartialEq, Eq)]
 pub(super) struct Discard {
     counts: [u32; 3],
     reserved: u32,

@@ -13,6 +13,8 @@ mod empty;
 mod growth;
 #[path = "tile_history.rs"]
 mod history;
+#[path = "pair.rs"]
+mod pair;
 
 const READ: &[u8] =
     include_bytes!("../../../../dxil-metal/tests/fixtures/image_tiles_readBack.cs.dxil");

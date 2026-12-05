@@ -149,7 +149,11 @@ impl Drop for Claims {
 #[cfg(target_os = "macos")]
 impl Hold {
     pub(in crate::metal) fn check_reports(&self) -> Result<(), String> {
-        self.pins.reports.iter().try_for_each(|r| r.check())
+        self.pins.reports.iter().try_for_each(|r| r.check())?;
+        for msg in self.pins.pair_notices.iter().filter_map(|n| n.get()) {
+            log::warn!(target: "d3d", "{msg}");
+        }
+        Ok(())
     }
 }
 
