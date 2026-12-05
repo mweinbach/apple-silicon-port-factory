@@ -3,6 +3,9 @@
 use super::*;
 use dxil_metal::{hash::KeyHasher, native::NativeBindings, native_dxil::indexed::draw};
 
+#[cfg(test)]
+mod archive;
+
 pub(crate) enum VertexCheck {
     Legacy(Retained<MtlRenderPipeline>),
     Mesh(Retained<MtlRenderPipeline>),
