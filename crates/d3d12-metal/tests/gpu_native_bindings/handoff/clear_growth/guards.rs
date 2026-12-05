@@ -42,6 +42,19 @@ fn volatile(q: &Queue) {
     let peer = placed(f.new.desc, Some(&f.new));
     f.read.srv(0, &peer);
     decline(q, &l, MISSING);
+    peer.retire_native_access();
+    decline(q, &l, "released before submission");
+    drop(peer);
+    // Even on the correct owner this view swaps the first two channels.
+    unsafe {
+        heap::write_srv(
+            f.read.addr(0),
+            Some(&f.old),
+            Some(&desc(&[10, 4, 0x1681, 0, 0, 1])),
+        )
+        .unwrap();
+    }
+    decline(q, &l, MISSING);
     f.read.srv(0, &f.old);
     q.try_submit(&[&l.cb]).unwrap();
     q.wait_idle();

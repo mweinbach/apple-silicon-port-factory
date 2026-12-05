@@ -141,14 +141,17 @@ impl Depth {
     }
 }
 
+pub(super) fn supported() -> bool {
+    let device = &d3d12_metal::metal::device().unwrap().dev;
+    device.supportsFamily(MTLGPUFamily::Apple9)
+        && !device.supportsFamily(MTLGPUFamily::Apple10)
+        && metalfx::is_temporal_enabled()
+}
+
 // Both actual clears are adjacent in one continuation. Rejecting the second
 // must also discard the first provisional transfer and both lease requests.
 pub(super) fn run(q: &Queue) {
-    let device = &d3d12_metal::metal::device().unwrap().dev;
-    if !device.supportsFamily(MTLGPUFamily::Apple9)
-        || device.supportsFamily(MTLGPUFamily::Apple10)
-        || !metalfx::is_temporal_enabled()
-    {
+    if !supported() {
         eprintln!("skipping classic temporal split (unavailable)");
         return;
     }

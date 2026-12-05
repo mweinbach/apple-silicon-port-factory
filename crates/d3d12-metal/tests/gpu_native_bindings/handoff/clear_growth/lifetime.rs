@@ -123,7 +123,14 @@ fn growth(q: &Queue, other: &Queue) {
 
 fn suffix(q: &Queue, other: &Queue) {
     let f = Case::sized(q, 26, NEW, OLD);
-    let mut l = f.pair();
+    let mut l = CommandList::new_for_queue(ListType::Direct).unwrap();
+    l.begin(&f.a).unwrap();
+    f.reader(&mut l);
+    f.clear(&mut l);
+    // The write belongs to the prefix. Its own successful completion,
+    // even followed by a good companion and continuation, is insufficient.
+    let fx = temporal::supported().then(temporal::Temporal::new);
+    let scaled = fx.as_ref().map(|t| t.encode(&mut l, true));
     let read = snapshot(&mut l, &f.new, 4);
     l.close().unwrap();
     let tail = at(&f.old, allocation_info(&f.new.desc).unwrap().0, f.new.desc);
@@ -145,6 +152,9 @@ fn suffix(q: &Queue, other: &Queue) {
     // GPU report. No queue may reuse even the portion outside the clear.
     crate::mip::reject_after(q, &l);
     assert!(read.read() == fill(&f.new, ClearValue::Float(COLOR)));
+    if let Some(t) = scaled {
+        temporal::Temporal::check(t);
+    }
     let late = placed(f.new.desc, Some(&f.old));
     for r in [&late, &tail] {
         decline(other, &named(&f.a, r), "failed protected placement");
@@ -167,10 +177,30 @@ fn retired(q: &Queue) {
     }
 }
 
+fn foreign(q: &Queue, other: &Queue) {
+    let f = Case::new(q, 10);
+    publish(&f.gpu, &f.new);
+    other.try_submit(&[&named(&f.a, &f.new).cb]).unwrap();
+    other.wait_idle();
+    assert_eq!(other.take_submission_error(), None);
+    let mut l = f.pair();
+    l.close().unwrap();
+    decline(q, &l, "ordered contacts on this queue");
+    // A real named barrier still works after the foreign queue is idle.
+    let mut l = begin(&f.a);
+    f.reader(&mut l);
+    l.aliasing_barrier(Some(&f.old), Some(&f.new));
+    f.clear(&mut l);
+    let read = snapshot(&mut l, &f.new, 8);
+    execute(q, l);
+    assert!(read.read() == fill(&f.new, UINT));
+}
+
 pub(super) fn run(q: &Queue) {
     shapes(q);
     retired(q);
     let other = Queue::new(ListType::Direct, "foreign placement").unwrap();
+    foreign(q, &other);
     growth(q, &other);
     let fault = Queue::new(ListType::Direct, "failed clear report").unwrap();
     suffix(&fault, &other);
