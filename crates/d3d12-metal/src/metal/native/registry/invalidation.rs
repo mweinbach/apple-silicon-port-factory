@@ -39,6 +39,11 @@ pub(in crate::metal) struct ClearWrite {
 }
 
 impl ClearWrite {
+    pub(super) fn uav_for(&self, target: &RecordedResource) -> Option<(ResolvedClear, BoundHeap)> {
+        self.handles
+            .filter(|(h, _)| h.paired() && self.owner.same_registration(target))
+    }
+
     pub(in crate::metal) fn eligible(r: &Resource) -> bool {
         r.desc.Dimension == dim::TEXTURE2D
             && r.native

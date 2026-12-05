@@ -1,10 +1,7 @@
 //! A requested whole color clear can initialize a distinct opaque image.
 //! Keep this evidence independent of the fresh-destination compute proof.
-use super::super::{axis, record::Check, Group, GroupKind, Plan, Step};
-use super::{
-    heap_kind, resource_heap::ResolvedClear, BoundHeap, Image, Pins, Range, RecordedResource,
-    Registry, Resident, View,
-};
+use super::super::{axis, record::Check, Group, GroupKind, Input, Plan, Step};
+use super::{heap_kind, Image, Pins, Range, RecordedResource, Registry, Resident, View};
 use crate::{
     metal::resource::{MtlTexture, Resource, SWIZZLE_IDENTITY},
     types::{dim, heap_type},
@@ -34,18 +31,20 @@ pub(in crate::metal) struct ColorClear {
     size: [u32; 2],
     direct: Option<usize>,
     indirect: Option<usize>,
-    uav: Option<(ResolvedClear, BoundHeap)>,
+    // Index of the actual utility dispatch's write in this plan. The same
+    // snapshot and bound heap govern both admission and later write credit.
+    uav: Option<usize>,
 }
 
 fn reads_color(c: &Check, indirect: bool) -> bool {
     axis::eligible(&c.access)
+        && c.access.mip_guard.is_none()
+        && c.axis == axis::Use::Ordinary
         && if indirect {
             c.possible_indirect_reader()
         } else {
             c.access.sampled
         }
-        && c.access.mip_guard.is_none()
-        && c.axis == axis::Use::Ordinary
 }
 
 fn possible_reader(group: &[Check], indirect: bool) -> bool {
@@ -75,15 +74,18 @@ fn possible_reader(group: &[Check], indirect: bool) -> bool {
         })
 }
 
-// Only the successfully encoded, unpredicated single dispatch with
-// the original PSO, root and one 12-byte argument can set plain_indirect.
-fn plain(g: &Group) -> bool {
-    g.plain_indirect
-        && g.kind == GroupKind::IndirectCompute
-        && g.projection.is_none()
-        && g.inactive.is_none()
-        && g.indexed.is_none()
-        && g.line_heap.is_none()
+impl Group {
+    // Only the successfully encoded, unpredicated single dispatch with
+    // the original PSO, root and one 12-byte argument can set plain_indirect.
+    pub(in crate::metal::native) fn plain_color_reader(&self, inputs: &[Input]) -> bool {
+        self.plain_indirect
+            && self.kind == GroupKind::IndirectCompute
+            && matches!(inputs, [Input::Buffer(_, _, 12)])
+            && self.projection.is_none()
+            && self.inactive.is_none()
+            && self.indexed.is_none()
+            && self.line_heap.is_none()
+    }
 }
 
 // Inspect only immutable recording facts here. Avoid forcing a separate
@@ -100,12 +102,15 @@ fn first_reader(plan: &Plan, indirect: bool) -> Option<usize> {
         return None;
     }
     let mut start = 0;
+    let mut input_start = 0;
     let mut reader = None;
     for (step, op) in plan.steps.iter().enumerate() {
         match op {
             Step::Group(g) => {
                 let group = &plan.checks[start..g.end];
+                let inputs = &plan.inputs[input_start..g.input_end];
                 start = g.end;
+                input_start = g.input_end;
                 if step < floor {
                     continue;
                 }
@@ -115,11 +120,15 @@ fn first_reader(plan: &Plan, indirect: bool) -> Option<usize> {
                         .any(|c| c.access.kind == Kind::AccelerationStructure)
                 {
                     reader = None;
-                } else if reader.is_none()
-                    && (if indirect { plain(g) } else { g.direct })
-                    && possible_reader(group, indirect)
-                {
-                    reader = Some(step);
+                } else if reader.is_none() {
+                    let eligible = if indirect {
+                        g.plain_color_reader(inputs)
+                    } else {
+                        g.direct
+                    };
+                    if eligible && possible_reader(group, indirect) {
+                        reader = Some(step);
+                    }
                 }
             }
             Step::Access(_) | Step::ColorClear(_) => {}
@@ -151,12 +160,12 @@ impl ColorClear {
         plan: &Plan,
         r: &Resource,
         tex: &MtlTexture,
-        uav: Option<(ResolvedClear, BoundHeap)>,
+        format: u32,
     ) -> Option<Self> {
         let owner = &r.native.as_ref()?.owner;
         let d = r.desc;
         let image = Image::new(d);
-        let size = image.clear_size(if uav.is_some() { 10 } else { 26 })?;
+        let size = image.clear_size(format)?;
         if !r.may_alias_placed()
             || !super::native_sampler_layout()
             || placement(owner).is_none()
@@ -183,7 +192,7 @@ impl ColorClear {
         {
             return None;
         }
-        let direct = if uav.is_none() {
+        let direct = if format == 26 {
             first_reader(plan, false)
         } else {
             None
@@ -202,12 +211,28 @@ impl ColorClear {
             size,
             direct,
             indirect,
-            uav,
+            uav: None,
         })
+    }
+
+    pub(in crate::metal) fn record_uav(
+        mut self,
+        plan: &mut Plan,
+        first: usize,
+    ) -> Result<(), String> {
+        match plan.encoded_clears.get(first..) {
+            Some([write]) if write.uav_for(&self.target).is_some() => {
+                self.uav = Some(first);
+                plan.steps.push(Step::ColorClear(self));
+                Ok(())
+            }
+            _ => Err("ordered UAV clear lost its whole dispatch".into()),
+        }
     }
 
     pub(in crate::metal::native) fn admit(
         &self,
+        plan: &Plan,
         live: &Registry,
         keep: &mut Pins,
         step: usize,
@@ -225,21 +250,24 @@ impl ColorClear {
         if !first {
             return Err(error);
         }
-        let read = keep
-            .activity
-            .color_reader(next, self.size)
-            .ok_or_else(|| error.clone())?;
-        let start = if read.indirect.is_some() {
-            self.indirect
-        } else {
-            self.direct
-        }
-        .filter(|&s| read.step >= s)
-        .ok_or_else(|| error.clone())?;
         // The switch, lease and warning remain provisional until the
         // entire Execute (including the physical extension) is admitted.
+        let Some(read) = keep.activity.clear_after_read(next, self.size, |r| {
+            if r.indirect.is_some() {
+                self.indirect
+            } else {
+                self.direct
+            }
+        }) else {
+            return Err(error);
+        };
         if let Some(old) = read.indirect {
-            let (name, format) = if let Some((view, bound)) = self.uav {
+            let (name, format) = if let Some(index) = self.uav {
+                let (view, bound) = plan
+                    .encoded_clears
+                    .get(index)
+                    .and_then(|write| write.uav_for(&self.target))
+                    .ok_or("ordered UAV clear lost its original write")?;
                 // An ordinary historical clear can simply lose write credit
                 // on a late mismatch. Here the switch itself depends on it.
                 if !view.matches(live, bound, &owner) {
@@ -251,8 +279,10 @@ impl ColorClear {
                     .owner
                     .pin(keep)?;
                 ("ClearUnorderedAccessViewUint", 10)
-            } else {
+            } else if self.image.clear_size(26).is_some() {
                 ("ClearRenderTargetView", 26)
+            } else {
+                return Err(error);
             };
             keep.require_clear_bounds(read.range, old, next, self.image)
                 .map_err(|e| format!("{error} ({e})"))?;
@@ -270,9 +300,6 @@ impl ColorClear {
             next.owner, self.size, next.lo, next.hi,
             ));
         }
-        keep.activity
-            .clear_after_read(next, self.size, start)
-            .ok_or(error)?;
         Ok(())
     }
 }
@@ -425,15 +452,21 @@ mod tests {
                 ..NEXT
             },
         ] {
-            assert_eq!(a.clear_after_read(r, SIZE, 0), None);
+            assert_eq!(a.clear_after_read(r, SIZE, |_| Some(0)), None);
         }
-        assert_eq!(a.clear_after_read(NEXT, READ.size, 0), None);
-        assert_eq!(a.clear_after_read(NEXT, SIZE, READ.step + 1), None);
+        assert_eq!(a.clear_after_read(NEXT, READ.size, |_| Some(0)), None);
+        assert_eq!(
+            a.clear_after_read(NEXT, SIZE, |_| Some(READ.step + 1)),
+            None
+        );
         assert_eq!(a.barriers(), epoch);
         assert!(a.access(NEXT).is_err());
-        assert_eq!(a.clear_after_read(NEXT, SIZE, READ.step), Some(READ));
+        assert_eq!(
+            a.clear_after_read(NEXT, SIZE, |_| Some(READ.step)),
+            Some(READ)
+        );
         assert_ne!(a.barriers(), epoch);
-        assert_eq!(a.clear_after_read(OLD, SIZE, 0), None);
+        assert_eq!(a.clear_after_read(OLD, SIZE, |_| Some(0)), None);
         assert!(a.access(OLD).is_err());
         a.access(NEXT).unwrap();
     }
@@ -442,17 +475,20 @@ mod tests {
     fn split_granted_or_stale_reads_cannot_transfer() {
         let mut a = active();
         a.barrier(Some(Range { lo: 8, ..OLD }), None);
-        assert_eq!(a.clear_after_read(Range { hi: 8, ..NEXT }, SIZE, 0), None);
-        assert_eq!(a.clear_after_read(NEXT, SIZE, 0), None);
+        assert_eq!(
+            a.clear_after_read(Range { hi: 8, ..NEXT }, SIZE, |_| Some(0)),
+            None
+        );
+        assert_eq!(a.clear_after_read(NEXT, SIZE, |_| Some(0)), None);
 
         let mut a = active();
         a.barrier(Some(OLD), Some(NEXT));
-        assert_eq!(a.clear_after_read(NEXT, SIZE, 0), None);
+        assert_eq!(a.clear_after_read(NEXT, SIZE, |_| Some(0)), None);
         a.access(NEXT).unwrap();
 
         let mut a = active();
         a.begin_list();
-        assert_eq!(a.clear_after_read(NEXT, SIZE, 0), None);
+        assert_eq!(a.clear_after_read(NEXT, SIZE, |_| Some(0)), None);
         assert!(a.access(NEXT).is_err());
     }
 
@@ -465,10 +501,10 @@ mod tests {
             owner: 4,
             ..NEXT
         };
-        assert_eq!(a.clear_after_read(small, SIZE, 0), Some(READ));
+        assert_eq!(a.clear_after_read(small, SIZE, |_| Some(0)), Some(READ));
         assert!(a.access(OLD).is_err());
         assert!(a.access(suffix).is_err());
-        assert_eq!(a.clear_after_read(suffix, SIZE, 0), None);
+        assert_eq!(a.clear_after_read(suffix, SIZE, |_| Some(0)), None);
         let whole = Range { owner: 4, ..NEXT };
         // Even an independent fresh read of the prefix cannot grow back
         // across the old owner's remaining bytes.
@@ -478,7 +514,7 @@ mod tests {
             size: SIZE,
             ..READ
         });
-        assert_eq!(a.clear_after_read(whole, READ.size, 0), None);
+        assert_eq!(a.clear_after_read(whole, READ.size, |_| Some(0)), None);
         // A grant for the new prefix cannot transfer the occupied tail.
         a.barrier(Some(small), Some(whole));
         assert!(a.access(whole).is_err());
@@ -502,8 +538,11 @@ mod tests {
         a.access(neighbor).unwrap();
         a.remember_color(other);
         let grow = Range { hi: 16, ..NEXT };
-        assert_eq!(a.clear_after_read(Range { hi: 17, ..grow }, SIZE, 0), None);
-        assert_eq!(a.clear_after_read(grow, SIZE, 0), Some(READ));
+        assert_eq!(
+            a.clear_after_read(Range { hi: 17, ..grow }, SIZE, |_| Some(0)),
+            None
+        );
+        assert_eq!(a.clear_after_read(grow, SIZE, |_| Some(0)), Some(READ));
         assert!(a
             .access(Range {
                 lo: 12,
@@ -518,7 +557,7 @@ mod tests {
                     ..neighbor
                 },
                 SIZE,
-                0
+                |_| Some(0)
             ),
             Some(other)
         );
@@ -536,7 +575,7 @@ mod tests {
         };
         a.access(tail).unwrap();
         a.barrier(Some(tail), Some(grow));
-        assert_eq!(a.clear_after_read(grow, SIZE, 0), None);
+        assert_eq!(a.clear_after_read(grow, SIZE, |_| Some(0)), None);
         // The decline consumed neither history nor the ordinary grant.
         a.barrier(Some(OLD), Some(grow));
         a.access(grow).unwrap();
