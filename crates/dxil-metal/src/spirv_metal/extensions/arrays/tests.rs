@@ -147,7 +147,62 @@ fn paired_slots_specialization_and_contract() {
 }
 
 #[test]
+fn reject_inconsistent_cache_contract() {
+    let t = build(&fragment(true), &ShaderOptions::default()).unwrap();
+    let original = &t.translation().reflection;
+    let reject = |edit: fn(&mut serde_json::Value)| {
+        let mut reflection = original.clone();
+        let mut value = serde_json::from_str(&reflection.json).unwrap();
+        edit(&mut value);
+        reflection.json = value.to_string();
+        assert!(DescriptorArrays::from_reflection(&reflection).is_err());
+    };
+    reject(|j| j["binding_abi"] = "direct-metal-v1".into());
+    reject(|j| j["metal_function"] = "other".into());
+    reject(|j| j["bindings"][0]["class"] = "Cbv".into());
+    reject(|j| j["bindings"][1]["binding"] = 33.into());
+    reject(|j| j["bindings"][1]["index"] = j["bindings"][0]["index"].clone());
+    reject(|j| j["push_constant_buffer"] = j["bindings"][0]["index"].clone());
+    reject(|j| j["sizes_buffer"] = j["bindings"][0]["index"].clone());
+    reject(|j| {
+        let text = &mut j["requirements"][REQUIREMENT];
+        let mut abi: DescriptorArrays = serde_json::from_str(text.as_str().unwrap()).unwrap();
+        abi.tables[1].count = DescriptorCount::Fixed(NonZeroU32::new(1).unwrap());
+        *text = serde_json::to_string(&abi).unwrap().into();
+    });
+}
+
+fn scalar_alias() -> Vec<u8> {
+    let words = spv::words(&fragment(true)).unwrap();
+    let mut out = Writer::new(&words);
+    let id = out.id().unwrap();
+    for (_, op, w) in spv::instructions(&words) {
+        match op {
+            Some(Op::TypeVoid) => {
+                out.push(Op::Decorate, &[id, D::DescriptorSet as u32, 3])
+                    .unwrap();
+                out.push(Op::Decorate, &[id, D::Binding as u32, 9]).unwrap();
+            }
+            Some(Op::Function) => {
+                out.push(Op::Variable, &[16, id, S::UniformConstant as u32])
+                    .unwrap();
+            }
+            _ => {}
+        }
+        out.copy(w);
+    }
+    out.finish()
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect()
+}
+
+#[test]
 fn decline_bad_layout_and_unsupported_inputs() {
+    assert!(build(&scalar_alias(), &ShaderOptions::default())
+        .unwrap_err()
+        .to_string()
+        .contains("scalar alias"));
     let source = fragment(false);
     let reject = |o: &ShaderOptions| assert!(build(&source, o).is_err());
     let mut o = ShaderOptions::default();
@@ -193,9 +248,9 @@ fn ordinary_arrays_remain_direct() {
 #[ignore = "independent SPIRV-Tools Vulkan environment validation"]
 fn validate_authored_modules() {
     let scratch = toolchain::Scratch::new().unwrap();
-    for runtime in [false, true] {
+    for source in [fragment(false), fragment(true), scalar_alias()] {
         let file = scratch.0.join("array.spv");
-        std::fs::write(&file, fragment(runtime)).unwrap();
+        std::fs::write(&file, source).unwrap();
         assert!(std::process::Command::new("spirv-val")
             .args(["--target-env", "vulkan1.3"])
             .arg(file)

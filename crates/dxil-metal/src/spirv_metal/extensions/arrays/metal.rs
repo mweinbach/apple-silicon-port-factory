@@ -164,7 +164,17 @@ impl Snapshot {
             set.addAllocation(Obj::from_ref(&**b));
         }
         for t in &self.textures {
-            set.addAllocation(Obj::from_ref(&**t));
+            // Views share a root allocation. A buffer texture also needs
+            // the backing buffer resident for the lifetime of the view.
+            let mut root = t.clone();
+            while let Some(parent) = root.parentTexture() {
+                root = parent;
+            }
+            if let Some(b) = root.buffer() {
+                set.addAllocation(Obj::from_ref(&*b));
+            } else {
+                set.addAllocation(Obj::from_ref(&*root));
+            }
         }
     }
 
@@ -196,14 +206,12 @@ fn shared<T: Copy>(device: &Obj<dyn MTLDevice>, words: &[T]) -> Result<Buffer, E
     Ok(buf)
 }
 
-fn texture_matches(
+fn texture_shape(
     texture: &Obj<dyn MTLTexture>,
     dimension: &str,
     arrayed: bool,
-    sample: &str,
     multi: bool,
 ) -> bool {
-    use MTLPixelFormat as F;
     use MTLTextureType as T;
     let ty = match (dimension, arrayed, multi) {
         ("D1", false, false) => T::Type1D,
@@ -217,12 +225,11 @@ fn texture_matches(
         ("Cube", true, false) => T::TypeCubeArray,
         _ => return false,
     };
-    if texture.textureType() != ty
-        || !texture.usage().contains(MTLTextureUsage::ShaderRead)
-        || texture.isFramebufferOnly()
-    {
-        return false;
-    }
+    texture.textureType() == ty && !texture.isFramebufferOnly()
+}
+
+fn sample_matches(texture: &Obj<dyn MTLTexture>, sample: &str) -> bool {
+    use MTLPixelFormat as F;
     // This helper accepts the view classes it can verify. A renderer can
     // encode other compatible formats using the same published table ABI.
     match texture.pixelFormat() {
@@ -247,6 +254,26 @@ fn texture_matches(
         F::Depth16Unorm | F::Depth32Float => sample == "Depth",
         _ => false,
     }
+}
+
+fn storage_format(format: &str) -> Option<MTLPixelFormat> {
+    use MTLPixelFormat as F;
+    Some(match format {
+        "R32Uint" => F::R32Uint,
+        "R32Sint" => F::R32Sint,
+        "R32Float" => F::R32Float,
+        "Rg32Uint" => F::RG32Uint,
+        "Rg32Sint" => F::RG32Sint,
+        "Rg32Float" => F::RG32Float,
+        "Rgba8Unorm" => F::RGBA8Unorm,
+        "Rgba8Uint" => F::RGBA8Uint,
+        "Rgba8Sint" => F::RGBA8Sint,
+        "Rgba16Float" => F::RGBA16Float,
+        "Rgba32Float" => F::RGBA32Float,
+        "Rgba32Uint" => F::RGBA32Uint,
+        "Rgba32Sint" => F::RGBA32Sint,
+        _ => return None,
+    })
 }
 
 impl DescriptorArrays {
@@ -407,9 +434,33 @@ impl Snapshot {
                 Descriptor::Texture(tex) | Descriptor::Combined(tex, _),
             ) => {
                 if tex.device().registryID() != registry
-                    || !texture_matches(tex, dimension, *arrayed, sample, *multisampled)
+                    || !texture_shape(tex, dimension, *arrayed, *multisampled)
+                    || !tex.usage().contains(MTLTextureUsage::ShaderRead)
+                    || !sample_matches(tex, sample)
                 {
                     return Err(invalid("incompatible Metal texture view"));
+                }
+                self.textures.push(tex.clone());
+                Ok(resource_id(tex.gpuResourceID()))
+            }
+            (
+                Element::StorageTexture {
+                    dimension,
+                    arrayed,
+                    format,
+                    read,
+                    write,
+                },
+                Descriptor::Texture(tex),
+            ) => {
+                if tex.device().registryID() != registry
+                    || !texture_shape(tex, dimension, *arrayed, false)
+                    || storage_format(format) != Some(tex.pixelFormat())
+                    || (*read && !tex.usage().contains(MTLTextureUsage::ShaderRead))
+                    || (*write && !tex.usage().contains(MTLTextureUsage::ShaderWrite))
+                    || !(*read || *write)
+                {
+                    return Err(invalid("incompatible Metal storage texture view"));
                 }
                 self.textures.push(tex.clone());
                 Ok(resource_id(tex.gpuResourceID()))

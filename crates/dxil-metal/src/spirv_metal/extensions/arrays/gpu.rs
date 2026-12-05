@@ -308,6 +308,11 @@ fn scalar_records_and_per_descriptor_lengths() {
         let abi = DescriptorArrays::from_reflection(&shader.reflection).unwrap();
         let packed = abi.tables.iter().find(|t| t.binding == 0).unwrap();
         assert_eq!(packed.lengths.unwrap().stride, 20);
+        let mut short_sizes = shader.reflection.clone();
+        let mut json: serde_json::Value = serde_json::from_str(&short_sizes.json).unwrap();
+        json["sizes_word_count"] = (packed.lengths.unwrap().size_word + 1).into();
+        short_sizes.json = json.to_string();
+        assert!(DescriptorArrays::from_reflection(&short_sizes).is_err());
         let plan = t.bindings();
         let direct = plan
             .resources
@@ -417,5 +422,140 @@ fn scalar_records_and_per_descriptor_lengths() {
         }
         assert_eq!(actual[32..], [GUARD; 4]);
         eprintln!("packed loads, stores, array length and late range updates passed ({policy:?}, data policy probe {probe})");
+    }
+}
+
+#[test]
+#[ignore = "DXC, spirv-val, offline Metal tools and a physical Metal 4 device"]
+fn indexed_fetch_storage_read_and_write() {
+    let gpu = Gpu::new();
+    let spv = authored(&gpu, include_str!("images.hlsl"), false);
+    // Malformed controls exercise importer declines only. A helper must
+    // never lose an unrepresentable image operand or invent a view format.
+    let reject = |words: Vec<u32>, reason: &str| {
+        let bytes = words
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let err =
+            translate_test(ShaderSource::Spirv(&bytes), &ShaderOptions::default()).unwrap_err();
+        assert!(err.to_string().contains(reason), "{err}");
+    };
+    let mut words = spv::words(&spv).unwrap();
+    let at = spv::instructions(&words)
+        .find(|(_, op, w)| *op == Some(spirv::Op::ImageFetch) && w.len() >= 7)
+        .unwrap()
+        .0;
+    words[at + 5] |= spirv::ImageOperands::MIN_LOD.bits();
+    reject(words, "image operands");
+    let mut words = spv::words(&spv).unwrap();
+    let at = spv::instructions(&words)
+        .find(|(_, op, w)| *op == Some(spirv::Op::TypeImage) && w[7] == 2)
+        .unwrap()
+        .0;
+    words[at + 8] = spirv::ImageFormat::Unknown as u32;
+    reject(words, "formatless storage image table");
+    let initial = |i: usize| {
+        std::array::from_fn::<_, 16, _>(|j| [(i * 32 + j) as f32, (j * 2) as f32, -3., 1.])
+    };
+    let texture = |i: usize, write: bool| {
+        let desc = unsafe {
+            MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                MTLPixelFormat::RGBA32Float,
+                4,
+                4,
+                false,
+            )
+        };
+        desc.setStorageMode(MTLStorageMode::Shared);
+        let mut usage = MTLTextureUsage::ShaderRead;
+        if write {
+            usage |= MTLTextureUsage::ShaderWrite
+        }
+        desc.setUsage(usage);
+        let tex = gpu.device.newTextureWithDescriptor(&desc).unwrap();
+        let values = initial(i);
+        unsafe {
+            tex.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
+                square(4),
+                0,
+                NonNull::from(&values).cast(),
+                64,
+            )
+        }
+        tex
+    };
+    let view = texture(2, false)
+        .newTextureViewWithPixelFormat(MTLPixelFormat::RGBA32Float)
+        .unwrap();
+    assert!(view.parentTexture().is_some());
+    let input = [texture(0, false), texture(1, false), view];
+    let inputs = input.each_ref().map(Descriptor::Texture);
+    for optimize in [false, true] {
+        let opts = ShaderOptions {
+            optimize,
+            ..Default::default()
+        };
+        let (lib, shader, t) = gpu.shader(ShaderSource::Spirv(&spv), &opts);
+        let abi = DescriptorArrays::from_reflection(&shader.reflection).unwrap();
+        assert!(t
+            .bindings()
+            .resources
+            .iter()
+            .any(|r| r.source.space == 1 && r.access.contains(ResourceAccess::WRITE)));
+        let plane = [texture(3, true), texture(4, true)];
+        let planes = plane.each_ref().map(Descriptor::Texture);
+        let make = |p: &[Descriptor<'_>]| {
+            abi.snapshot(
+                &gpu.device,
+                &[binding(0, 2, 4, &inputs), binding(1, 1, 2, p)],
+            )
+        };
+        assert!(make(&inputs[..2]).is_err());
+        let wrong = gpu.texture(
+            4,
+            MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite,
+        );
+        assert!(make(&[Descriptor::Texture(&wrong), planes[1]]).is_err());
+        let snap = make(&planes).unwrap();
+        let table = gpu.table();
+        unsafe { snap.bind(&table) }
+        let resident = gpu
+            .device
+            .newResidencySetWithDescriptor_error(&MTLResidencySetDescriptor::new())
+            .unwrap();
+        snap.add_residency(&resident);
+        resident.commit();
+        let pso = gpu
+            .pipelines
+            .compute_pipeline_from_function(None, &lib, &shader.function_name)
+            .unwrap();
+        gpu.run(&[], &[], |cb| {
+            cb.useResidencySet(&resident);
+            let enc = cb.computeCommandEncoder().unwrap();
+            enc.setComputePipelineState(&pso);
+            enc.setArgumentTable(Some(&table));
+            enc.dispatchThreadgroups_threadsPerThreadgroup(line(1), line(8));
+            enc.endEncoding();
+        });
+        for d in 0..2 {
+            let mut actual = [[0f32; 4]; 16];
+            unsafe {
+                plane[d].getBytes_bytesPerRow_fromRegion_mipmapLevel(
+                    NonNull::from(&mut actual).cast(),
+                    64,
+                    square(4),
+                    0,
+                )
+            }
+            let mut expected = initial(3 + d);
+            for x in 0..4 {
+                let a = initial(2 * d)[x];
+                let b = initial(4 - d)[4 + x];
+                let c = initial(1)[15 - x];
+                expected[8 + x] = std::array::from_fn(|k| a[k] + c[k] + b[k] + [0., 0., 4., 4.][k]);
+            }
+            assert_eq!(actual, expected, "plane {d}, optimize {optimize}");
+        }
     }
 }
