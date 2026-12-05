@@ -195,7 +195,11 @@ pub(super) fn body_with(
     let guards = super::guards::verify(ir)?;
     let gradients = gradients::lower(ir, plan)?;
     let indexed = plan.access.iter().any(|a| a.guarded_raw);
-    let vote = indexed.then(|| super::indexed_raw::Vote::for_shader(ir)).flatten();
+    let vote = if indexed {
+        super::indexed_raw::Vote::for_shader(ir)
+    } else {
+        None
+    };
     let masked = vote.is_some() || gradients.values().any(|site| site.info.masked);
     let mut sites = Vec::with_capacity(gradients.len());
     super::texture::gather_declarations(s, ir, plan);

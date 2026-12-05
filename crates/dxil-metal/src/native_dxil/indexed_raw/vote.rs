@@ -4,7 +4,7 @@
 //! exits before a peer could observe a partial reduction or shared result.
 use super::{Plan, Shader};
 use crate::{
-    native_dxil::{emit, wave},
+    native_dxil::{emit, memory, wave},
     DescriptorRangeType as Class,
 };
 
@@ -52,7 +52,7 @@ pub(super) fn supported(ir: &Shader, plan: &Plan) -> bool {
         // interlocked publication. Reserve one word within the same 32 KiB
         // limit as the storage verifier. Leave other entries unchanged.
         Some(Vote::Group) => {
-            shared_words(ir) < 8192
+            shared_words(ir) < memory::MAX_SHARED_WORDS
                 && plan.memory.atomics.is_empty()
                 && !plan
                     .access

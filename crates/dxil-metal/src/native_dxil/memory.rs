@@ -21,6 +21,7 @@ pub(super) mod uav;
 
 pub(super) const PRIVATE: u32 = 0;
 pub(super) const SHARED: u32 = 3;
+pub(super) const MAX_SHARED_WORDS: u64 = 8192;
 
 #[derive(Debug)]
 pub(super) struct Global {
@@ -214,7 +215,7 @@ pub(super) fn layout_with_inputs(ir: &Shader, inputs: &[(Id, u32)]) -> Result<La
             }
         }
     }
-    if shared > 8192 {
+    if shared > MAX_SHARED_WORDS {
         return Err(unsupported(format!(
             "{} bytes of threadgroup storage exceeds 32 KiB",
             shared * 4

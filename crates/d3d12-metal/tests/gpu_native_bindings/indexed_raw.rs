@@ -10,6 +10,8 @@ const WAVE: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_wave.dxil");
 const GROUP: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_group.dxil");
+const NESTED: &[u8] =
+    include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_nested.dxil");
 const STEP: usize = size_of::<Entry>();
 const BASE: usize = 7; // table starts at 3, range starts at 4
 const COUNT: usize = 65;
@@ -45,12 +47,13 @@ impl Fixture {
     }
 
     fn with_shader(native: bool, managed: bool, count: u32, shader: &'static [u8]) -> Self {
+        let mut fixed = vec![range(Class::Srv, 2, 0, 1, 0), range(Class::Uav, 0, 0, 1, 1)];
+        if shader == NESTED {
+            fixed.extend([range(Class::Srv, 3, 0, 1, 2), range(Class::Uav, 1, 0, 1, 3)]);
+        }
         let rs = signature(
             vec![
-                Param::DescriptorTable(vec![
-                    range(Class::Srv, 2, 0, 1, 0),
-                    range(Class::Uav, 0, 0, 1, 1),
-                ]),
+                Param::DescriptorTable(fixed),
                 Param::DescriptorTable(vec![range(Class::Srv, 7, 3, count, 4)]),
             ],
             vec![],
@@ -308,6 +311,62 @@ fn collectives(q: &Queue, native: bool) {
     }
 }
 
+fn nested(q: &Queue, native: bool) {
+    let f = Fixture::with_shader(native, true, COUNT as u32, NESTED);
+    let source = colors_resource(q, [11., 22.]);
+    let target = texture(2, 1, 1, resource_flags::ALLOW_UNORDERED_ACCESS);
+    let srv = f.heap.cpu_base + 2 * STEP;
+    let uav = f.heap.cpu_base + 3 * STEP;
+    unsafe {
+        tracked::write_srv(srv, Some(&source), Some(&desc(&[2, 4, 0x1688, 0, 1, 1]))).unwrap();
+        tracked::write_uav(uav, Some(&target), None, Some(&desc(&[2, 4, 0, 0]))).unwrap();
+    }
+    f.srv(0, Some(&f.input), raw(4, 4));
+    f.srv(31, Some(&f.input), structured(8, 4, 4));
+    let mut jobs = [[31; 4]; 8];
+    assert_eq!(f.submit(q, f.record(false, 0), jobs), None);
+    // Each outer iteration reduces after its unequal inner trip counts.
+    // The first has 31 participants, the second 16. Lane zero left before
+    // the broadcast. Only the other lanes contribute the first texel.
+    let total = 31 * (11 + 47 * 11) + 16 * (16 * 11 + 8 * 21);
+    let mut expected = EMPTY;
+    expected[4] = GUARD.wrapping_add(total);
+    assert_eq!(read::<40>(&f.output), expected);
+    let pixels = buffer(&[0; 128]);
+    let mut copy = CommandList::new(ListType::Direct).unwrap();
+    copy.begin(&f.alloc).unwrap();
+    copy.copy_texture_region(
+        CopyLoc::Footprint(&pixels, footprint(4, 2)),
+        [0; 3],
+        CopyLoc::Subresource(&target, 0),
+        None,
+    )
+    .unwrap();
+    copy.close().unwrap();
+    q.try_submit(&[&copy.cb]).unwrap();
+    q.wait_idle();
+    assert_eq!(q.take_submission_error(), None);
+    assert_eq!(
+        read::<4>(&pixels),
+        [total as f32, 11., 1., 1.].map(f32::to_bits)
+    );
+    eprintln!("indexed nested loops match all 40 words and pixel [{total}, 11, 1, 1]");
+    if native {
+        jobs[7][3] = COUNT as u32;
+        let error = f
+            .submit(q, f.record(false, 0), jobs)
+            .expect("inner loop fault");
+        assert!(error.contains("outside the checked range"), "{error}");
+        assert_eq!(read::<40>(&f.output), EMPTY);
+        // A guard on the buffer range cannot excuse an independent
+        // texture alias, even if no indexed read would have executed.
+        unsafe {
+            tracked::write_srv(srv, Some(&target), Some(&desc(&[2, 4, 0x1688, 0, 0, 1]))).unwrap();
+        }
+        rejected(q, &f.record(false, 0), "overlapping texture");
+    }
+}
+
 fn ordinary(q: &Queue) {
     // Without tracked writes the direct path must still admit the whole
     // range. ExecuteIndirect uses the original root and does the same.
@@ -374,6 +433,7 @@ fn placed(q: &Queue, f: &Fixture) {
 }
 
 pub(super) fn run(q: &Queue) {
+    nested(q, true);
     collectives(q, true);
     singleton(q);
     ordinary(q);
@@ -445,6 +505,7 @@ pub(super) fn run(q: &Queue) {
 fn physical() {
     let q = Queue::new(ListType::Direct, "indexed raw checks").unwrap();
     if env::var("PORT_SHADER_COMPILER").as_deref() == Ok("msc") {
+        nested(&q, false);
         collectives(&q, false);
         let f = Fixture::new(false, true);
         // Compare in-bounds loads. MSC 4.0.1 reads past a short raw view
