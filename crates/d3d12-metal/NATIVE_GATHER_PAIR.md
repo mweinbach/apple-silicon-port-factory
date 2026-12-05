@@ -2,9 +2,10 @@
 
 Strict native D3D12 can check one particular sequence in a single
 `ExecuteCommandLists`. An earlier indirect command may read a placed
-image. A later command may write a larger image at the same heap offset.
-The next command may read that larger image. All three keep their original
-shaders, views and argument sources. Only the GPU knows which grids run.
+image. A later command may write a larger or smaller image at the same
+heap offset. The next command may read that incoming image. All three keep
+their original shaders, views and argument sources. Only the GPU knows
+which grids run.
 
 The [D3D12 placed resource rules](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12device-createplacedresource#remarks)
 require an aliasing barrier between conflicting accesses inside that
@@ -65,27 +66,41 @@ arguments, even if a previous admission installed roles and then failed.
 
 ## What must hold on either GPU outcome
 
-* Only componentwise growth with at least one larger dimension qualifies.
-  The images must be compatible private single-subresource RT/UAV placements
-  of the same supported format. Both equal rounded sizes and a larger
-  rounded allocation use the [growth checks](NATIVE_IMAGE_GROWTH.md).
-  The old interval must remain intact and ungranted. Check all bytes of
-  the extension, including padding, for activity, contacts, registrations
-  and outstanding work. Only separately qualified idle same-base siblings
-  can coexist there. Their presence supplies no permission.
+* The images must be compatible private single-subresource RT/UAV placements
+  of the same supported format. At least one dimension changes and all
+  changes point in one direction. The rounded allocations must nest in that
+  direction and may be equal. Both groups need the earlier reader's intact
+  tag over its entire allocation, with no grants. Growth retains its
+  [extension checks](NATIVE_IMAGE_GROWTH.md).
+* When the image shrinks, the empty path preserves the entire old placement.
+  The [live placement check](src/metal/native/registry/resize.rs) covers that
+  interval, including padding, even for equal rounded sizes.
+  It resolves both exact owners and rejects shifted, released, untracked
+  or equivalent aliases. A heap with any retired placement lacks enough
+  history for this check. Other live registrations must be distinct
+  compatible same-base images with dimensions comparable to the destination.
+  Each must have continuous tracking, fresh or ordered history on this
+  queue, no reservation and no contact anywhere in this Execute. Only
+  the exact predecessor can have earlier work pending over the interval,
+  in order on this queue. An idle sibling supplies neither a grant nor
+  evidence of invalidation.
 * Under the publication locks require a completely tracked submission,
-  continuous placement histories and a confirmed ordinary invalidating
-  write on this queue strictly after any prior incoming contact.
-  A queued write, an invalidation in the same admission as that prior
+  continuous placement histories and a confirmed ordinary write to the
+  earlier reader's image. That write must occur on this queue strictly
+  after the destination's last contact. A fresh destination,
+  a queued write, an invalidation in the same admission as that prior
   contact or an observed grid alone is insufficient. See
   [ordered history](NATIVE_TILED_HISTORY.md).
 * The ordinary placement walk retains the permissions valid for empty work.
   The optional path cannot spend a grant, create a grant or supply conditional
-  write evidence. Check the entire suffix across lists. Exclude any later
-  contact with either target span, a new owner or named endpoint on other
-  pair operands, or a decision depending on a possibly consumed writer tag
-  or indexed selection. Same-owner work valid on both paths can proceed.
-  At most one pair can qualify in an Execute.
+  write evidence. Check the entire suffix across lists, even for work
+  that might never run. Exclude any later contact or named endpoint on
+  either target span, including the old tail. Exclude a new owner or named
+  endpoint on other pair operands, or a decision depending on a possibly
+  consumed writer tag or indexed selection. The other operands can still
+  serve same-owner work valid on both paths. Publication considers at
+  most one pair per Execute. It takes the first growth candidate if
+  present, otherwise the first shrink candidate.
 * Protect both complete rounded spans and the placed operands of all three
   groups through joined feedback, including inputs, list and argument
   buffers. Check outstanding reservations in both submission orders,
@@ -157,15 +172,20 @@ export MTL_SHADER_VALIDATION_ENABLE_ERROR_REPORTING=1
 export MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1 MTL_SHADER_VALIDATION_ABORT_ON_FAULT=1
 cargo test --locked -p dxil-metal --target aarch64-apple-darwin --test tiled_gather -- --test-threads=1
 cargo test --locked -p dxil-metal --target aarch64-apple-darwin --lib -- native_dxil::tiles::tests --test-threads=1
-cargo test --locked -p d3d12-metal --target aarch64-apple-darwin --lib -- native::tiles::pair native::empty::tests native::registry::handoff::tests native::registry::activity::tests native::registry::invalidation::tests native::registry::placement::tests native::submission::depth --test-threads=1
+cargo test --locked -p d3d12-metal --target aarch64-apple-darwin --lib -- native::tiles::pair native::empty::tests native::registry::handoff::tests native::registry::activity::tests native::registry::invalidation::tests native::registry::placement::tests native::registry::resize::tests native::submission::depth --test-threads=1
 cargo test --locked -p d3d12-metal --target aarch64-apple-darwin --test gpu_native_bindings -- handoff::tiles::pair::gather_pair_submission --exact --test-threads=1 --nocapture
 cargo test --locked -p d3d12-metal --target aarch64-apple-darwin --test gpu_native_bindings -- handoff::tiles::tiled_image_submission --exact --test-threads=1 --nocapture
 cargo test --locked -p d3d12-metal --target aarch64-apple-darwin --test gpu_native_bindings -- handoff::tiles::tiled_image_history --exact --test-threads=1 --nocapture
 ```
 
-The fixture compares whole image readbacks, checks the negative cases in
-[guards.rs](tests/gpu_native_bindings/handoff/pair/guards.rs), and repeats in
-fresh loose and sealed cache-only children. Require zero shader compiles
+The fixture compares whole readbacks with explicit controls in both
+directions, including equal rounded sizes. The
+[denial cases](tests/gpu_native_bindings/handoff/pair/guards.rs) distinguish
+two independent zeros from suppressed positive work. The
+[shrink cases](tests/gpu_native_bindings/handoff/pair/returning.rs) check
+the full reader tag, growth priority, absence of speculative permission
+and quarantine of a new last-page alias after release. The tests repeat
+in fresh loose and sealed cache-only children. Require zero shader compiles
 and positive cache hits in each replay. This exercises shader libraries
 and device execution. A device archive and application behavior each
 need their own evidence.
