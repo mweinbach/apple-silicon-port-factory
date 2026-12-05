@@ -877,6 +877,7 @@ struct Kernels {
     lib: Result<Retained<ProtocolObject<dyn MTLLibrary>>, String>,
     compute: Result<HashMap<String, Retained<MtlComputePso>>, String>,
     handoff: OnceLock<Result<Option<[Retained<MtlComputePso>; 2]>, String>>,
+    tiles: OnceLock<Result<Option<Retained<MtlComputePso>>, String>>,
     fast_compute: std::sync::Mutex<HashMap<String, Retained<MtlComputePso>>>,
     rtv_pso: std::sync::Mutex<HashMap<(usize, usize), Retained<MtlRenderPso>>>,
     dsv_pso: std::sync::Mutex<HashMap<(usize, usize), Retained<MtlRenderPso>>>,
@@ -964,6 +965,7 @@ fn kernels() -> &'static Kernels {
             lib,
             compute,
             handoff: OnceLock::new(),
+            tiles: OnceLock::new(),
             fast_compute: std::sync::Mutex::new(HashMap::new()),
             rtv_pso: std::sync::Mutex::new(HashMap::new()),
             dsv_pso: std::sync::Mutex::new(HashMap::new()),
@@ -990,6 +992,24 @@ pub(super) fn handoff_kernels() -> Result<Option<&'static [Retained<MtlComputePs
     }).as_ref().map(Option::as_ref).map_err(Clone::clone)
 }
 
+/// Earlier bundles may have only the direct handoff pair. Keep those
+/// usable, and never substitute a locally compiled checker for a missing
+/// sealed entry.
+pub(super) fn tile_kernel() -> Result<Option<&'static MtlComputePso>, String> {
+    const NAME: &str = "port_check_image_tiles_v1";
+    let k = kernels();
+    k.tiles.get_or_init(|| {
+        let lib = k.lib.as_ref().map_err(Clone::clone)?;
+        if dxil_metal::pso_cache::utility_library_path().is_some()
+            && !lib.functionNames().containsObject(&objc2_foundation::NSString::from_str(NAME))
+        {
+            return Ok(None);
+        }
+        handoff_kernels()?.ok_or("tile checker requires the image handoff kernels")?;
+        super::pipeline::compute_pipeline_from_function(lib, NAME).map(Some)
+    }).as_ref().map(Option::as_deref).map_err(Clone::clone)
+}
+
 /// Capture or verify the ordinary and pinned clear descriptors, then the
 /// dispatch descriptors present in the bundled DXR and indirect utility sets.
 pub fn prewarm_compute_variants() -> Result<usize, String> {
@@ -1003,6 +1023,7 @@ pub fn prewarm_compute_variants() -> Result<usize, String> {
     // Indirect render expanders also require the live formats and sample count.
     Ok(ordinary.len() * 2
         + handoff_kernels()?.map_or(0, |p| p.len())
+        + usize::from(tile_kernel()?.is_some())
         + crate::rt::kernels::prewarm_bundled()?
         + super::indirect::utility::prewarm_compute()?)
 }
