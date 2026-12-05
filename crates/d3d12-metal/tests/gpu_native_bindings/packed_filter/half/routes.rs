@@ -20,29 +20,50 @@ fn result() -> [u32; 4] {
 
 // An authored SM5 token program. No converted high-level shader is
 // involved in either admission or the actual sampled bytes.
-fn tokens() -> Vec<u8> {
+fn tokens(dimension: u32) -> Vec<u8> {
     let mut b = Vec::new();
     let mut op = |code, args: &[u32]| legacy::inst(&mut b, code, args);
     op(0x406a, &[]); // raw buffers
     op(90, &[0x106000, 1]); // s1
-    op(88 | (3 << 11), &[0x107000, 2, 0x5555]); // Texture2D<float4> t2
+    op(88 | (dimension << 11), &[0x107000, 2, 0x5555]); // float texture t2
     op(157, &[0x11e000, 0]); // raw u0
     op(104, &[1]); // r0
     op(155, &[1, 1, 1]);
-    // sample_l r0, (.5,.5,0,0), t2, s1, 0
-    op(
-        72,
-        &[
-            0x1000f2, 0, 0x4002, 0x3f000000, 0x3f000000, 0, 0, 0x107e46, 2, 0x106000, 1, 0x4001, 0,
-        ],
-    );
+    let uv = match dimension {
+        3 => [0.5, 0.5, 0., 0.],
+        6 => [1., 0., 0., 0.],
+        8 => [0.5, 0.5, 1., 0.],
+        _ => unreachable!(),
+    };
+    let mut args = vec![0x1000f2, 0, 0x4002];
+    args.extend(uv.map(f32::to_bits));
+    args.extend([0x107e46, 2, 0x106000, 1]);
+    if dimension == 8 {
+        // sample_d, unit footprint on a 4x4 base. The layer is separate.
+        args.extend([
+            0x4002,
+            0.25f32.to_bits(),
+            0,
+            0,
+            0,
+            0x4002,
+            0,
+            0.25f32.to_bits(),
+            0,
+            0,
+        ]);
+        op(73, &args);
+    } else {
+        args.extend([0x4001, 0]); // sample_l at LOD zero
+        op(72, &args);
+    }
     op(166, &[0x11e0f2, 0, 0x4001, 0, 0x100e46, 0]);
     op(62, &[]);
     legacy::shader(0x50050, &[], &[], &b)
 }
 
 fn token(q: &Queue, shared: bool) {
-    let mut p = Probe::with_producer(&tokens(), &[], 1, ShaderProducer::NativeDxbc);
+    let mut p = Probe::with_producer(&tokens(3), &[], 1, ShaderProducer::NativeDxbc);
     let Some(NativeBindings::Dxbc(rows)) = &p.pso.shader.native_bindings else {
         panic!()
     };
@@ -70,6 +91,58 @@ fn token(q: &Queue, shared: bool) {
         b.filter_samplers = None;
     }
     p.reject(q, &p.record(1), "rebuilt native library");
+}
+
+fn token_layers(q: &Queue) {
+    let image = upload_bytes(
+        q,
+        dim::TEXTURE2D,
+        [4, 4, 6],
+        2,
+        0,
+        10,
+        |layer, mip, x, _, _| {
+            if mip == 1 && layer <= 1 {
+                rgba([
+                    END[x as usize],
+                    0x8000,
+                    0xb800 + x as u16,
+                    if layer == 0 { 0 } else { 0x3c00 },
+                ])
+            } else {
+                rgba([0x7e00; 4])
+            }
+        },
+    );
+    for dim in [6, 8] {
+        let p = Probe::with_producer(&tokens(dim), &[], 1, ShaderProducer::NativeDxbc);
+        p.image(
+            2,
+            Some(&image),
+            if dim == 6 {
+                &[10, 9, ID, 0, 0, 2]
+            } else {
+                &[10, 5, ID, 0, 0, 2, 0, 6]
+            },
+        );
+        p.sampler(
+            1,
+            SamplerDesc {
+                mip_lod_bias: 1.,
+                ..state()
+            },
+        );
+        let mut expected = result();
+        if dim == 6 {
+            expected[3] = 0;
+        }
+        assert_eq!(p.read(q, &p.record(1)), [expected]);
+        p.sampler(1, state());
+        assert!(p.read(q, &p.record(1))[0]
+            .map(f32::from_bits)
+            .iter()
+            .all(|v| v.is_nan()));
+    }
 }
 
 fn cubes(q: &Queue, shared: bool) {
@@ -368,6 +441,7 @@ fn late(q: &Queue, shared: bool) {
 
 pub(super) fn run(q: &Queue, shared: bool) {
     token(q, shared);
+    token_layers(q);
     cubes(q, shared);
     late(q, shared);
     crate::view_lod::half_floor(q);
