@@ -7,9 +7,12 @@ use d3d12_metal::{
         heap::Heap,
         resource::allocation_info,
     },
-    types::HeapDesc,
+    types::{HeapDesc, Rect},
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+#[path = "color_order/guards.rs"]
+mod guards;
 
 const TEST: &str = "packed_filter::color_order::placed_color_clear";
 const SRV: [u32; 6] = [26, 4, ID, 0, 0, 1];
@@ -63,7 +66,7 @@ fn transition(r: &Resource, from: u32, to: u32) -> Barrier {
 }
 
 fn clear(l: &mut CommandList, r: &Resource, value: [f32; 4]) {
-    let v = TargetView::rtv(r, Some(&[26, 4, 0, 0, 0, 0])).unwrap();
+    let v = TargetView::rtv(r, Some(&[r.desc.Format, 4, 0, 0, 0, 0])).unwrap();
     unsafe { l.clear_rtv(&v, value, &[]).unwrap() }
 }
 
@@ -102,12 +105,11 @@ fn copy(l: &mut CommandList, src: &Resource, dst: &Resource) {
     l.barrier_list(&[transition(src, 0x800, 4)]);
 }
 
-fn exercise(q: &Queue) {
-    assert_eq!(color(WORD), NEW.map(f64::from));
-    let heap = Arc::new(
+fn parent() -> Arc<Heap> {
+    Arc::new(
         Heap::new(
             &HeapDesc {
-                SizeInBytes: 65536,
+                SizeInBytes: 4 * 65536,
                 Flags: 0x84,
                 Properties: HeapProperties {
                     Type: heap_type::DEFAULT,
@@ -118,11 +120,10 @@ fn exercise(q: &Queue) {
             "packed color placements",
         )
         .unwrap(),
-    );
-    let old = placed(&heap, 37, 23);
-    let new = placed(&heap, WIDTH as u32, HEIGHT as u32);
-    let same = placed(&heap, 37, 23);
-    let other = image(q, dim::TEXTURE2D, [2, 1, 1], 1, |_, _, _, _, _| OTHER);
+    )
+}
+
+fn probe(old: &Resource, other: &Resource) -> Probe {
     let p = Probe::new(
         include_bytes!("../../fixtures/packed_filter.pairs.dxil"),
         &[],
@@ -136,8 +137,19 @@ fn exercise(q: &Queue) {
             ..state()
         },
     );
-    p.image(2, Some(&old), &SRV);
-    p.image(6, Some(&other), &SRV);
+    p.image(2, Some(old), &SRV);
+    p.image(6, Some(other), &SRV);
+    p
+}
+
+fn exercise(q: &Queue) {
+    assert_eq!(color(WORD), NEW.map(f64::from));
+    let heap = parent();
+    let old = placed(&heap, 37, 23);
+    let new = placed(&heap, WIDTH as u32, HEIGHT as u32);
+    let same = placed(&heap, 37, 23);
+    let other = image(q, dim::TEXTURE2D, [2, 1, 1], 1, |_, _, _, _, _| OTHER);
+    let p = probe(&old, &other);
     let result = buffer(&[GUARD; SIZE]);
 
     // Prior use in a different Execute cannot influence a fresh, complete
@@ -146,7 +158,7 @@ fn exercise(q: &Queue) {
     clear(&mut init, &new, OLD);
     init.close().unwrap();
     submit(q, &init);
-    for explicit in [false, true] {
+    for barrier in [None, Some(false), Some(true)] {
         let warnings = WARNINGS.load(Ordering::Relaxed);
         write(&p.output, &[GUARD; 37]);
         write(&result, &[GUARD; SIZE]);
@@ -156,8 +168,9 @@ fn exercise(q: &Queue) {
         for i in 0..3 {
             sample(&mut l, &p, i);
         }
-        if explicit {
-            l.aliasing_barrier(Some(&old), Some(&new));
+        l.barrier_list(&[transition(&old, 0x40, 4)]);
+        if let Some(wildcard) = barrier {
+            l.aliasing_barrier((!wildcard).then_some(&old), Some(&new));
         }
         clear(&mut l, &new, NEW);
         copy(&mut l, &new, &result);
@@ -174,7 +187,7 @@ fn exercise(q: &Queue) {
         submit(q, &l);
         assert_eq!(
             WARNINGS.load(Ordering::Relaxed),
-            warnings + usize::from(!explicit)
+            warnings + usize::from(barrier.is_none())
         );
         let got = read::<37>(&p.output);
         for words in got[..36].chunks_exact(12) {
@@ -195,13 +208,46 @@ fn exercise(q: &Queue) {
             );
         }
     }
-    let mut bad = begin(&p);
-    sample(&mut bad, &p, 0);
-    clear(&mut bad, &same, NEW);
-    bad.close().unwrap();
-    let error = q.try_submit(&[&bad.cb]).unwrap_err();
-    assert!(error.contains(OVERLAP), "{error}");
+    guards::negatives(q, &p, &old, &new, &other);
     assert_eq!(WARNINGS.load(Ordering::Relaxed), 1);
+    leased(q, &p, old, new);
+}
+
+fn leased(q: &Queue, p: &Probe, old: Box<Resource>, new: Box<Resource>) {
+    // Once accepted, both allocations must survive final API release.
+    // Hold execution behind a real wait until both wrappers are gone.
+    let mut l = begin(p);
+    clear(&mut l, &old, OLD);
+    l.barrier_list(&[transition(&old, 4, 0x40)]);
+    sample(&mut l, p, 0);
+    let view = TargetView::rtv(&new, None).unwrap();
+    unsafe { l.clear_rtv(&view, [0.; 4], &[]).unwrap() };
+    let result = buffer(&[GUARD; SIZE]);
+    copy(&mut l, &new, &result);
+    l.close().unwrap();
+    write(&p.output, &[GUARD; 37]);
+    let wait = Fence::new(0).unwrap();
+    q.wait(&wait, 1);
+    let submitted = q.try_submit(&[&l.cb]);
+    old.retire_native_access();
+    new.retire_native_access();
+    drop((old, new));
+    wait.signal_cpu(1);
+    submitted.unwrap();
+    q.wait_idle();
+    assert_eq!(q.take_submission_error(), None);
+    assert_eq!(WARNINGS.load(Ordering::Relaxed), 2);
+    assert_eq!(read::<4>(&p.output), OLD.map(f32::to_bits));
+    for (i, word) in read::<SIZE>(&result).into_iter().enumerate() {
+        assert_eq!(
+            word,
+            if i / PITCH < HEIGHT && i % PITCH < WIDTH {
+                0
+            } else {
+                GUARD
+            }
+        );
+    }
 }
 
 #[test]

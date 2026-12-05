@@ -37,7 +37,6 @@ impl Plan {
         let trace_colors = self.steps.iter().any(|s| matches!(s, Step::ColorClear(_)));
         let trace_images = trace_colors
             || self.steps.iter().any(|s| matches!(s, Step::Group(g) if g.handoff.is_some()));
-        let mut color_start = 0;
         for (ordinal, step) in self.steps.iter().enumerate() {
             let &Group {
                 direct,
@@ -54,7 +53,7 @@ impl Plan {
             } = match step {
                 Step::Group(g) => g,
                 Step::ColorClear(clear) => {
-                    clear.admit(keep, ordinal, color_start)?;
+                    clear.admit(keep, ordinal)?;
                     continue;
                 }
                 Step::Access(r) => {
@@ -63,9 +62,6 @@ impl Plan {
                 }
                 Step::Alias(b) => {
                     b.admit(keep)?;
-                    // Even a disjoint or wrongly named explicit request
-                    // ends the window for this compatibility decision.
-                    color_start = ordinal + 1;
                     continue;
                 }
                 Step::DepthHandoff(h) => {
@@ -79,9 +75,6 @@ impl Plan {
             // the conservative rule for those, including inline ray queries.
             let complete = kind != GroupKind::OtherCompute
                 && group.iter().all(|c| c.access.kind != Kind::AccelerationStructure);
-            if !complete {
-                color_start = ordinal + 1;
-            }
             keep.with_placements(complete, |keep| {
                 if let Some(args) = handoff {
                     if !direct {
