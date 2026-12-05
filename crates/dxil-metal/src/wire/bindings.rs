@@ -624,6 +624,53 @@ mod tests {
     }
 
     #[test]
+    fn inactive_links_require_the_exact_cbv_fixed_rows_and_compute_stage() {
+        let g = il::inactive::Guard { offset: 8, index: 4, word: 3, zero: false };
+        let srv = il::ResourceAccess {
+            kind: K::Texture2dArray { component: 5 },
+            count: Some(1),
+            index_value: None,
+            nonuniform: false,
+            texel_load: true,
+            inactive: Some(g),
+            ..table()
+        };
+        let cbv = il::ResourceAccess {
+            class: DescriptorRangeType::Cbv,
+            kind: K::ConstantBuffer { bytes: 16 },
+            binding: g.cbv(),
+            texel_load: false,
+            inactive: None,
+            ..srv.clone()
+        };
+        let bindings = NativeBindings::Dxil(vec![srv, cbv]);
+        let mut w = Writer::default();
+        put(&mut w, &bindings);
+        assert_eq!(w.buf[0], DXIL_V8);
+        assert_eq!(decode(&w.buf).unwrap(), bindings);
+        let link = w.buf.len() - INACTIVE_BYTES - 2;
+        for n in link..w.buf.len() {
+            assert!(decode(&w.buf[..n]).is_err());
+        }
+        for (at, bad) in [
+            (0, DXIL_V7), (0, DXIL_V6), (link, 9), (link + 4, 3),
+            (link + 8, 4), (link + 12, 2), (link + 13, 0),
+            (link + 13, 2), (link + 14, 1),
+        ] {
+            let mut bytes = w.buf.clone();
+            bytes[at] = bad;
+            assert!(decode(&bytes).is_err(), "accepted byte {at}");
+        }
+        let mut shader = fragment(bindings);
+        assert!(round_trip(&shader).is_err());
+        shader.stage = S::Compute;
+        shader.reflection.stage = S::Compute;
+        assert!(round_trip(&shader).is_err());
+        shader.reflection.info = StageInfo::Compute { threadgroup_size: [2, 1, 1] };
+        assert_eq!(round_trip(&shader).unwrap(), shader);
+    }
+
+    #[test]
     fn mip_links_require_their_exact_rows_and_compute_stage() {
         let srv = il::ResourceAccess {
             kind: K::Texture2d { component: 9 },
