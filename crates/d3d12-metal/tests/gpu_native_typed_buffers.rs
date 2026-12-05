@@ -27,6 +27,8 @@ use std::{env, fs, path::Path, process::Command, sync::Arc};
 mod atomics;
 #[path = "native_typed/captured.rs"]
 mod captured;
+#[path = "native_typed/read_write.rs"]
+mod read_write;
 #[path = "native_typed/vectors.rs"]
 mod vectors;
 
@@ -257,6 +259,16 @@ impl Gpu {
         len: usize,
         after_close: impl FnOnce(),
     ) -> Result<Vec<u32>, String> {
+        self.submit_dispatch(first, len, None, after_close)
+    }
+
+    fn submit_dispatch<R>(
+        &self,
+        first: u32,
+        len: usize,
+        indirect: Option<(u64, Option<u64>)>,
+        after_close: impl FnOnce() -> R,
+    ) -> Result<Vec<u32>, String> {
         let mut report = buffer(len + 16);
         bytes(&mut report, 0, len + 16).fill(GUARD);
         let alloc = CommandAllocator::new(ListType::Direct).unwrap();
@@ -270,13 +282,22 @@ impl Gpu {
         list.compute_root.set_constants(0, 0, &[first]).unwrap();
         list.compute_root.set_table(1, self.heap.gpu_base).unwrap();
         list.compute_root.set_descriptor(2, report.gpu_va).unwrap();
-        list.dispatch(1, 1, 1).unwrap();
+        if let Some((args, count)) = indirect {
+            use d3d12_metal::metal::indirect::{arg, IndirectLayout};
+            let layout = IndirectLayout::new(12, &[(arg::DISPATCH, [0; 3])]).unwrap();
+            list.execute_indirect(&layout, 1, args, None, count).unwrap();
+        } else {
+            list.dispatch(1, 1, 1).unwrap();
+        }
         list.close().unwrap();
-        after_close();
+        let through_submit = after_close();
         if let Err(e) = self.queue.try_submit(&[&list.cb]) {
             assert!(bytes(&mut report, 0, len + 16).iter().all(|&b| b == GUARD));
             return Err(e);
         }
+        // The queue must keep admitted views alive until GPU completion,
+        // even when the caller releases the D3D objects at submit return.
+        drop(through_submit);
         self.queue.wait_idle();
         alloc.reset();
         assert_eq!(bytes(&mut report, len, 16), &[GUARD; 16]);
