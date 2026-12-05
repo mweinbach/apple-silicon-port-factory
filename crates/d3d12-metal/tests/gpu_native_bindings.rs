@@ -66,6 +66,8 @@ mod root_words;
 mod resource_heap;
 #[path = "gpu_native_bindings/sampler_heap.rs"]
 mod sampler_heap;
+#[path = "gpu_native_bindings/slice.rs"]
+mod slice;
 #[path = "gpu_native_bindings/uav.rs"]
 mod uav;
 #[path = "gpu_native_bindings/texture1d.rs"]
@@ -113,6 +115,7 @@ fn native_descriptor_submission() {
         anisotropy::run(&q);
         ordinary_depth::run(&q);
         cube::run(&q, true);
+        slice::run(&q, true);
         mip::run(&q);
         inactive::run(&q);
         gather::draw(&q);

@@ -1,4 +1,4 @@
-//! Project the exact final SRV onto one mip or one cube. Cache these siblings
+//! Project the exact final SRV onto one mip or a compatible type. Cache siblings
 //! with that publication. Its allocation lease pins every view and pool slot.
 use super::{device, view_pool, MtlTexture, Pins};
 use crate::metal::resource::{mtl_tex_id, unpack_swizzle};
@@ -20,7 +20,7 @@ impl Drop for View {
         if let Some(d) = device() {
             d.remove_resident(ProtocolObject::from_ref(&*self.view));
         }
-        // Only checked native dispatches can reach this private slot. They
+        // Only checked native commands can reach this private slot. They
         // pin its owner through completion, including asynchronous commits.
         view_pool::release_completed(self.pooled.slot);
     }
@@ -49,7 +49,7 @@ impl Pins {
         })
     }
 
-    pub(in crate::metal::native) fn cube(
+    pub(in crate::metal::native) fn retype(
         &self,
         owner: usize,
         id: u64,
@@ -57,21 +57,28 @@ impl Pins {
         slices: (u32, u32),
         format: MTLPixelFormat,
         swizzle: u32,
+        ty: Ty,
     ) -> Result<u64, String> {
         self.sibling(owner, id, mips, slices, |source| {
             // Metal arrayLength counts cubes. The view creation API and
             // parentRelativeSlice count faces for both cube types.
-            if slices.1 != 6
-                || source.textureType() != Ty::TypeCubeArray
+            let target = match ty {
+                Ty::TypeCubeArray if slices.1 == 6 && source.width() == source.height() => {
+                    Ty::TypeCube
+                }
+                Ty::Type2D if slices == (0, 1) => Ty::Type2DArray,
+                _ => return Err("invalid texture projection shape".into()),
+            };
+            if source.textureType() != ty
                 || source.arrayLength() != 1
-                || source.width() != source.height()
+                || source.sampleCount() != 1
                 || source.pixelFormat() != format
                 || source.swizzle() != unpack_swizzle(swizzle)
                 || !source.usage().contains(MTLTextureUsage::ShaderRead)
             {
-                return Err("Metal view differs from the single-cube array SRV".into());
+                return Err("Metal view differs from the projected SRV source".into());
             }
-            Ok((Ty::TypeCube, NSRange::new(mips.0 as usize, mips.1 as usize)))
+            Ok((target, NSRange::new(mips.0 as usize, mips.1 as usize)))
         })
     }
 

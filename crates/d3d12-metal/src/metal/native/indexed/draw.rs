@@ -1,7 +1,7 @@
 //! One immutable root template per logical draw, including an entire
 //! ExecuteIndirect. The expander patches only inline constants. Tables and
 //! other descriptors still use the original image, common to every command.
-use super::super::aliases::Exclusions;
+use super::super::{aliases::Exclusions, slice, tables};
 use super::{
     guarded, Aliases, Binding, Check, Directory, Dispatch, Pins, Registry, Shared, FAILED,
 };
@@ -11,7 +11,7 @@ use objc2_metal::MTLBuffer;
 use std::sync::Arc;
 
 pub(in crate::metal) struct Arguments {
-    buffer: Shared,
+    buffer: Arc<Shared>,
     stride: usize,
 }
 
@@ -37,14 +37,24 @@ fn directories(checks: &[Check]) -> [Option<&Check>; SLOTS] {
 pub(in crate::metal) fn record(
     checks: &[Check],
     image: Option<&[u8]>,
-) -> Result<Option<Arc<Arguments>>, String> {
+) -> Result<(Option<Arc<Arguments>>, Option<Arc<tables::Arguments>>), String> {
     let dirs = directories(checks);
+    let project = checks.iter().any(slice::eligible);
     if dirs.iter().all(Option::is_none) {
-        return Ok(None);
+        let tables = if project {
+            Some(tables::Arguments::new(
+                image.ok_or("missing native draw root")?,
+            )?)
+        } else {
+            None
+        };
+        return Ok((None, tables));
     }
     let image = image.ok_or("missing indexed draw root")?;
     let stride = image.len().next_multiple_of(256);
-    let buffer = Shared::new(2 * stride + SLOTS * (size_of::<Dispatch>() + size_of::<Status>()))?;
+    let buffer = Arc::new(Shared::new(
+        2 * stride + SLOTS * (size_of::<Dispatch>() + size_of::<Status>()),
+    )?);
     let gpu = buffer.0.gpuAddress();
     let tag = (gpu + 2 * stride as u64) | TAG;
     // The bound and original images do not overlap. Only the former
@@ -83,7 +93,8 @@ pub(in crate::metal) fn record(
         }
         word.copy_from_slice(&tag.to_le_bytes());
     }
-    Ok(Some(Arc::new(Arguments { buffer, stride })))
+    let tables = project.then(|| tables::Arguments::indexed(buffer.clone(), bound, stride, image));
+    Ok((Some(Arc::new(Arguments { buffer, stride })), tables))
 }
 
 /// Scoped to one recording under one registry read lock. Visibility,

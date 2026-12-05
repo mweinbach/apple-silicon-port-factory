@@ -215,9 +215,9 @@ impl CommandList {
             checks.truncate(start);
             return Err(e);
         }
-        let mut draw = None;
+        let (mut draw, mut tables) = (None, None);
         if let Some((indexed, (rtvs, count))) = targets {
-            draw = match native::record_draw(&checks[start..], root.argument_image()) {
+            (draw, tables) = match native::record_draw(&checks[start..], root.argument_image()) {
                 Ok(args) => args,
                 Err(e) => {
                     checks.truncate(start);
@@ -238,12 +238,13 @@ impl CommandList {
         }
         // Even with no shader descriptors an attachment, IA or indirect
         // operand may use placed storage. The caller adds any indirect inputs.
-        let image = draw.as_ref().map(|args| args.address());
+        let image = draw.as_ref().map(|args| args.address())
+            .or_else(|| tables.as_ref().map(|args| args.address()));
         plan.steps.push(Step::Group(native::Group {
             end: checks.len(),
             input_end: plan.inputs.len(),
             kind,
-            cubes: None,
+            tables,
             projection: None,
             inactive: None,
             indexed: None,
