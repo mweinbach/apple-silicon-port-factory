@@ -26,6 +26,7 @@ pub mod inactive;
 pub mod mip;
 pub mod sampler;
 mod optimize;
+mod overwrite;
 mod precision;
 mod raster_order;
 pub mod ray;
@@ -47,6 +48,7 @@ pub use guards::PhiRefinement;
 pub use inspect::{compute_descriptor_limits, compute_texture_load_components};
 pub use memory::uav::{CounterView, UavOrdering};
 pub use optimize::{Optimization, Passes};
+pub use overwrite::{ImageOffset, ImageStore, ImageStores};
 pub use raster_order::requires_raster_order;
 pub(crate) use raster_order::validate_bindings as validate_ordered_bindings;
 pub use ray_query::ACCELERATION_STRUCTURE_MSL;
@@ -478,7 +480,7 @@ fn compute_guards(ir: &ir::Shader, plan: &mut bindings::Plan) {
     heap_lod::derive(ir, plan);
 }
 
-// Translation (including early-return adapters) and both compute proof
+// Translation (including early-return adapters) and compute proof
 // queries must number and link exactly the same final resource operands.
 // The original-consumer query skips optimization but still needs the links.
 fn link_access(
