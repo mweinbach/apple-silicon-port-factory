@@ -321,6 +321,38 @@ pub(in crate::metal) struct SamplerFact {
     pub projectable: u32,
 }
 
+impl SamplerFact {
+    pub(in crate::metal) fn check_lod(
+        self,
+        access: &dxil_metal::native_dxil::ResourceAccess,
+        stage: dxil_metal::ShaderStage,
+        bias: f32,
+    ) -> Result<(), &'static str> {
+        use dxil_metal::native_dxil::SamplerLod;
+        // At the anisotropy limit Metal can apply bias to the minor axis
+        // before limiting the ratio. D3D11.3 §7.18.11 biases the resulting
+        // LOD. An 8:1 footprint, 2x sampler and +1 instruction bias on
+        // Apple9 give mip 2 where D3D needs mip 3. Older fragment and DXBC
+        // records cannot exclude that instruction.
+        if self.anisotropic
+            && (access.sampler_lod == SamplerLod::InstructionBias
+                || access.sampler_lod == SamplerLod::Unknown
+                    && stage == dxil_metal::ShaderStage::Fragment)
+        {
+            return Err("anisotropic filtering requires proof of no implicit instruction bias");
+        }
+        // SampleLevel and SampleCmpLevelZero add the descriptor's low word
+        // once, before the hardware clamps. Explicit gradients still require
+        // zero, including when they share this sampler with a level sample.
+        if bias != 0. && (access.sampler_lod != SamplerLod::Explicit || access.zero_bias) {
+            return Err(
+                "nonzero sampler MipLODBias requires a proven explicit level without gradients",
+            );
+        }
+        Ok(())
+    }
+}
+
 pub(in crate::metal) fn sampler_fact(d: &SamplerDesc) -> Result<SamplerFact, &'static str> {
     let comparison = d.filter & 0x80 != 0;
     // sampler_state sets linear min/mag/mip and the D3D limit for these
@@ -339,13 +371,17 @@ pub(in crate::metal) fn sampler_fact(d: &SamplerDesc) -> Result<SamplerFact, &'s
         Err("unsupported sampler address mode")
     } else if d.address.contains(&4) && ![[0.; 4], [0., 0., 0., 1.], [1.; 4]].contains(&d.border) {
         Err("Metal cannot represent the sampler border color")
-    } else if d.mip_lod_bias != 0.0 {
-        Err("nonzero sampler MipLODBias needs independent parity")
+    } else if !(-16.0..=15.99).contains(&d.mip_lod_bias)
+        || d.mip_lod_bias != 0. && !matches!(d.filter, 0x15 | 0x55 | 0x95 | 0xd5)
+    {
+        // With a point mip filter exact half levels can select the lower
+        // mip on Apple9. Keep the new fractional bias path trilinear.
+        Err("sampler MipLODBias must be in range and requires trilinear filtering when nonzero")
     } else if !d.min_lod.is_finite() || !d.max_lod.is_finite() || d.min_lod > d.max_lod {
         Err("invalid sampler LOD interval")
     } else {
         let mut projectable = 0;
-        if matches!(d.filter, 0 | 1 | 0x14 | 0x15) && d.min_lod <= 0.0 {
+        if d.mip_lod_bias == 0. && matches!(d.filter, 0 | 1 | 0x14 | 0x15) && d.min_lod <= 0.0 {
             for n in 0..dxil_metal::native_dxil::mip::LEVELS {
                 if n as f32 <= d.max_lod {
                     projectable |= 1 << n;
@@ -422,6 +458,16 @@ mod tests {
         d.filter = 0x15;
         d.max_anisotropy = 0;
         assert!(!sampler_fact(&d).unwrap().anisotropic);
+        assert_ne!(sampler_fact(&d).unwrap().projectable, 0);
+        for bias in [-16., -0.4375, 0.25, 15.99] {
+            d.mip_lod_bias = bias;
+            assert_eq!(sampler_fact(&d).unwrap().projectable, 0);
+        }
+        for bias in [-16.01, 16., f32::INFINITY, f32::NAN] {
+            d.mip_lod_bias = bias;
+            assert!(sampler_fact(&d).is_err());
+        }
+        d.mip_lod_bias = -0.;
         assert_ne!(sampler_fact(&d).unwrap().projectable, 0);
     }
 }

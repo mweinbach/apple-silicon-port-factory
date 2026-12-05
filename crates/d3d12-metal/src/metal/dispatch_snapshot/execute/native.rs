@@ -129,6 +129,8 @@ pub(super) fn samplers(
                     "{slot:?}: sampler filter or bias disagrees with native access"
                 ));
             }
+            fact.check_lod(a, dxil_metal::ShaderStage::Compute, d.mip_lod_bias)
+                .map_err(|e| format!("{slot:?}: {e}"))?;
         }
         checked.push(d);
     }

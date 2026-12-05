@@ -110,6 +110,7 @@ fn dxbc(b: &legacy::Binding) -> Result<ResourceAccess, String> {
         texel_load: b.read,
         comparison: false,
         zero_bias: false,
+        sampler_lod: Default::default(),
     })
 }
 

@@ -344,6 +344,11 @@ pub(super) fn verify(
                         texel_load: false,
                         comparison: sampler && basic & properties::COMPARISON != 0,
                         zero_bias: false,
+                        sampler_lod: if sampler {
+                            super::SamplerLod::Explicit
+                        } else {
+                            super::SamplerLod::Unknown
+                        },
                     });
                     plan.access.len() - 1
                 }

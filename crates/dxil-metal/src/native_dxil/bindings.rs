@@ -144,6 +144,18 @@ pub enum Binding {
     },
 }
 
+/// Strongest LOD operation on this sampler. Explicit also covers gathers
+/// (fixed level) and SampleGrad, which independently requires zero_bias.
+/// No evidence is available for older cached plans and other frontends.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SamplerLod {
+    #[default]
+    Unknown,
+    Explicit,
+    Implicit,
+    InstructionBias,
+}
+
 /// Possible access through one selection. Multiple selections may overlap
 /// or alias. Union their effects and validate all applicable contracts.
 /// A texture requires a compatible, resident view at dispatch. A root address
@@ -205,6 +217,7 @@ pub struct ResourceAccess {
     /// Explicit gradients cannot also apply a separate sampler LOD bias.
     /// Check the final sampler slot with `check_descriptor` before submission.
     pub zero_bias: bool,
+    pub sampler_lod: SamplerLod,
 }
 
 impl ResourceAccess {
@@ -283,6 +296,11 @@ impl ResourceAccess {
             texel_load: false,
             comparison: r.comparison_sampler,
             zero_bias: false,
+            sampler_lod: if r.kind == ResourceKind::Sampler {
+                SamplerLod::Explicit
+            } else {
+                SamplerLod::Unknown
+            },
         }
     }
 

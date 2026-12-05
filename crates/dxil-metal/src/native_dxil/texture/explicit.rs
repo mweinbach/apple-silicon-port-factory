@@ -55,6 +55,10 @@ pub(super) fn verify(
         if op == 64 && !ir.undef(a[10]) {
             return Err(unsupported("SampleCmp with per-sample LOD clamp"));
         }
+        if op == 64 {
+            let smp = &mut plan.access[sampler];
+            smp.sampler_lod = smp.sampler_lod.max(SamplerLod::Implicit);
+        }
         plan.access[n].comparison = true;
     } else {
         // The array coordinate has no derivative. A per-sample clamp can

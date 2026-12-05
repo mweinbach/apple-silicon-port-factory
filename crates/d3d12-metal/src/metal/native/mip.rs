@@ -189,7 +189,7 @@ impl Selection {
                 aliases.texture(v.owner, v.mips, v.slices, Mode::Read);
             } else {
                 if self.sampler.is_none_or(|mask| mask & full != full) {
-                    return Err("overlapping SampleLevel needs equal spatial filters and an unclamped sampler mip range".into());
+                    return Err("overlapping SampleLevel needs equal spatial filters and an unclamped sampler mip range with zero MipLODBias".into());
                 }
                 data.allowed = match self.guard.level {
                     Level::Fixed(n) => disjoint & (1 << n),
