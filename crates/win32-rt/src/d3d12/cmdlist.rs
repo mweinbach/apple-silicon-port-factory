@@ -1796,15 +1796,18 @@ unsafe extern "win64" fn execute_indirect(this: PL, sig: *mut c_void, max_count:
     });
 }
 
-unsafe fn clear_uav(this: PL, what: &'static str, cpu: usize, res: *mut c_void, v: d3d12_metal::metal::clear::ClearValue, n: u32, rects: *const Rect) {
+unsafe fn clear_uav(this: PL, what: &'static str, gpu: u64, cpu: usize, res: *mut c_void, v: d3d12_metal::metal::clear::ClearValue, n: u32, rects: *const Rect) {
     let Some(r) = resource::from_ptr(res) else {
         invalid(this, format!("{what}: foreign resource {res:?}"));
         return;
     };
     note_placement(this, &r.r);
-    let desc = match d3d12_metal::metal::descriptor::resolve_uav_for_clear(cpu, &r.r, what) {
-        d3d12_metal::metal::descriptor::UavClearLookup::Found(d) => d,
-        d3d12_metal::metal::descriptor::UavClearLookup::MissingBufferView => {
+    // A missing rect array cannot witness a whole clear, even though the
+    // ordinary encoder treats it as an empty list.
+    let gpu = if n != 0 && rects.is_null() { 0 } else { gpu };
+    let desc = match d3d12_metal::metal::descriptor::resource_heap::ResolvedClear::capture(cpu, gpu, &r.r, what) {
+        Some(d) => d,
+        None => {
             trap(format!("ID3D12GraphicsCommandList::{what}: CPU handle {cpu:#x} holds no UAV created by CreateUnorderedAccessView"));
         }
     };
@@ -1812,7 +1815,7 @@ unsafe fn clear_uav(this: PL, what: &'static str, cpu: usize, res: *mut c_void, 
     if n == 0 || rects.is_null() {
         rec(this, move |s| {
             let r = &*rp.0;
-            if let Err(e) = s.l.clear_uav(r, desc.as_ref(), v, &[]) {
+            if let Err(e) = s.l.clear_uav_resolved(r, desc, v, &[]) {
                 s.error(E_FAIL, format_args!("ID3D12GraphicsCommandList::{what}({:?}): {e}", r.desc));
             }
         });
@@ -1824,7 +1827,7 @@ unsafe fn clear_uav(this: PL, what: &'static str, cpu: usize, res: *mut c_void, 
         }
         rec(this, move |s| {
             let r = &*rp.0;
-            if let Err(e) = s.l.clear_uav(r, desc.as_ref(), v, &inline[..len as usize]) {
+            if let Err(e) = s.l.clear_uav_resolved(r, desc, v, &inline[..len as usize]) {
                 s.error(E_FAIL, format_args!("ID3D12GraphicsCommandList::{what}({:?}): {e}", r.desc));
             }
         });
@@ -1835,7 +1838,7 @@ unsafe fn clear_uav(this: PL, what: &'static str, cpu: usize, res: *mut c_void, 
         }
         rec(this, move |s| {
             let r = &*rp.0;
-            if let Err(e) = s.l.clear_uav(r, desc.as_ref(), v, &rs) {
+            if let Err(e) = s.l.clear_uav_resolved(r, desc, v, &rs) {
                 s.error(E_FAIL, format_args!("ID3D12GraphicsCommandList::{what}({:?}): {e}", r.desc));
             }
         });
@@ -1845,13 +1848,13 @@ unsafe fn clear_uav(this: PL, what: &'static str, cpu: usize, res: *mut c_void, 
 unsafe extern "win64" fn clear_uav_uint(this: PL, gpu: u64, cpu: usize, res: *mut c_void, values: *const [u32; 4], n: u32, rects: *const Rect) {
     let vals = if values.is_null() { [0; 4] } else { std::ptr::read_unaligned(values) };
     tr!(Call::ClearUnorderedAccessViewUint { list: this as u64, gpu_handle: gpu, cpu_handle: cpu as u64, resource: res as u64, values: U32s::from_slice(&vals), rects: tr::raw_n(rects, n as usize) });
-    clear_uav(this, "ClearUnorderedAccessViewUint", cpu, res, d3d12_metal::metal::clear::ClearValue::Uint(vals), n, rects);
+    clear_uav(this, "ClearUnorderedAccessViewUint", if values.is_null() { 0 } else { gpu }, cpu, res, d3d12_metal::metal::clear::ClearValue::Uint(vals), n, rects);
 }
 
 unsafe extern "win64" fn clear_uav_float(this: PL, gpu: u64, cpu: usize, res: *mut c_void, values: *const [f32; 4], n: u32, rects: *const Rect) {
     let vals = if values.is_null() { [0.0; 4] } else { std::ptr::read_unaligned(values) };
     tr!(Call::ClearUnorderedAccessViewFloat { list: this as u64, gpu_handle: gpu, cpu_handle: cpu as u64, resource: res as u64, values: vals, rects: tr::raw_n(rects, n as usize) });
-    clear_uav(this, "ClearUnorderedAccessViewFloat", cpu, res, d3d12_metal::metal::clear::ClearValue::Float(vals), n, rects);
+    clear_uav(this, "ClearUnorderedAccessViewFloat", if values.is_null() { 0 } else { gpu }, cpu, res, d3d12_metal::metal::clear::ClearValue::Float(vals), n, rects);
 }
 
 /// `D3D12_DISCARD_REGION` (NumRects, pRects, FirstSubresource, NumSubresources).

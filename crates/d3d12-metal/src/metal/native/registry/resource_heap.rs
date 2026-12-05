@@ -392,13 +392,15 @@ pub(in crate::metal) fn invalidate(addr: usize, bytes: usize) {
     }
 }
 
-pub(in crate::metal) fn clear(addr: usize, r: &Resource) -> Option<UavClearLookup> {
-    let live = LIVE.get()?.read().unwrap();
-    if !live.resource_heaps.contains(addr) {
-        return None;
-    }
-    let lookup = || {
-        let (w, bytes) = live.resource_heaps.recorded(addr).ok()??;
+struct ClearSlot<'a> {
+    owner: &'a Arc<Resident>,
+    desc: Option<[u8; 40]>,
+    whole_image: bool,
+}
+
+impl Registry {
+    fn clear_slot(&self, addr: usize) -> Option<ClearSlot<'_>> {
+        let (w, bytes) = self.resource_heaps.recorded(addr).ok()??;
         let Origin::View(id) = w.origin else {
             return None;
         };
@@ -407,16 +409,85 @@ pub(in crate::metal) fn clear(addr: usize, r: &Resource) -> Option<UavClearLooku
         if w.class != Class::Uav || bytes != slot.to_bytes() {
             return None;
         }
-        let p = live
+        let p = self
             .publication((Class::Uav, slot), Some(id), "missing UAV")
             .ok()?;
         if p.owner.released() || matches!(&p.fact, super::Fact::Counter(c) if c.counter.released())
         {
             return None;
         }
-        Arc::ptr_eq(&p.owner, &r.native.as_ref()?.owner).then_some(UavClearLookup::Found(w.uav))
+        Some(ClearSlot {
+            owner: &p.owner,
+            desc: w.uav,
+            whole_image: matches!(&p.fact, Fact::View(Ok(View::Texture {
+                whole_image: Some(_), depth: false, ..
+            }))),
+        })
+    }
+}
+
+pub(in crate::metal) fn clear(addr: usize, r: &Resource) -> Option<UavClearLookup> {
+    let live = LIVE.get()?.read().unwrap();
+    if !live.resource_heaps.contains(addr) {
+        return None;
+    }
+    let lookup = || {
+        let slot = live.clear_slot(addr)?;
+        Arc::ptr_eq(slot.owner, &r.native.as_ref()?.owner).then_some(UavClearLookup::Found(slot.desc))
     };
     Some(lookup().unwrap_or(UavClearLookup::MissingBufferView))
+}
+
+/// Resolve the CPU view on the caller's thread, before it can be reused.
+/// Only a tracked staging view can establish a prior write. Recheck its
+/// shader-visible counterpart at Execute. Ordinary clear encoding keeps
+/// the original descriptor resolution, including for unmanaged callers.
+/// See [ClearUnorderedAccessViewUint](https://learn.microsoft.com/windows/win32/api/d3d12/nf-d3d12-id3d12graphicscommandlist-clearunorderedaccessviewuint).
+#[derive(Clone, Copy)]
+pub struct ResolvedClear {
+    pub(in crate::metal) desc: Option<[u8; 40]>,
+    source: Option<(Generation, u64)>,
+}
+
+impl ResolvedClear {
+    pub fn capture(cpu: usize, gpu: u64, r: &Resource, what: &str) -> Option<Self> {
+        if let Some(live) = LIVE.get() {
+            let live = live.read().unwrap();
+            if live.resource_heaps.contains(cpu) {
+                let slot = live.clear_slot(cpu)?;
+                if !Arc::ptr_eq(slot.owner, &r.native.as_ref()?.owner) {
+                    return None;
+                }
+                let source = (gpu != 0 && slot.whole_image && slot.owner.history.is_some()
+                    && !live.heaps.values().any(|h| {
+                        cpu.checked_sub(h.cpu).is_some_and(|d| d < h.count as usize * STRIDE)
+                    }))
+                    .then_some((slot.owner.generation, gpu));
+                return Some(Self { desc: slot.desc, source });
+            }
+        }
+        match descriptor::resolve_uav_for_clear(cpu, r, what) {
+            UavClearLookup::Found(desc) => Some(Self { desc, source: None }),
+            UavClearLookup::MissingBufferView => None,
+        }
+    }
+
+    pub(super) fn matches(&self, live: &Registry, bound: BoundHeap, owner: &Arc<Resident>) -> bool {
+        let Some((generation, gpu)) = self.source else { return false };
+        let Ok(h) = live.bound_heap(bound, heap_kind::CBV_SRV_UAV) else { return false };
+        let Some(offset) = gpu.checked_sub(bound.base) else { return false };
+        if owner.generation != generation || offset % STRIDE as u64 != 0
+            || offset / STRIDE as u64 >= u64::from(h.count)
+        {
+            return false;
+        }
+        // For this single-mip, one-slice typed owner there is one exact
+        // whole UAV. Unused union bytes and an omitted default description
+        // need not have the same representation on the two handles.
+        live.clear_slot(h.cpu + offset as usize).is_some_and(|slot| {
+            slot.whole_image && Arc::ptr_eq(slot.owner, owner)
+        })
+    }
 }
 
 // Null descriptors otherwise lose their D3D type in the 24-byte ABI.
