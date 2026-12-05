@@ -14,6 +14,9 @@ mod submission;
 mod validate;
 mod views;
 
+pub use registry::AliasingBarrier;
+pub(super) use registry::RecordedResource;
+
 #[cfg(target_os = "macos")]
 pub(super) use views::sampler_fact;
 
@@ -32,18 +35,26 @@ pub(super) enum GroupKind {
     OtherCompute,
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct Group {
     pub(super) end: usize,
     pub(super) input_end: usize,
     pub(super) kind: GroupKind,
 }
 
-/// Allocated only once a list records native work.
+pub(super) enum Step {
+    Group(Group),
+    Access(RecordedResource),
+    Alias(AliasingBarrier),
+}
+
+/// Allocated only once a list records native work or placement dependencies.
 #[derive(Default)]
 pub(super) struct Plan {
     pub(super) rays: Vec<crate::rt::native::DispatchCheck>,
     pub(super) checks: Vec<record::Check>,
-    pub(super) groups: Vec<Group>,
+    pub(super) steps: Vec<Step>,
+    pub(super) error: Option<String>,
     // Flat storage for non-descriptor operands. The same allocation can
     // legitimately appear on opposite sides of a barrier in different groups.
     pub(super) inputs: Vec<Input>,

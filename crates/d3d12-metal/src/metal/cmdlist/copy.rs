@@ -294,7 +294,9 @@ impl CommandList {
         if n == 0 {
             return Ok(());
         }
+        self.placed_access(dst);
         dst.register_ptr();
+        self.placed_access(src);
         src.register_ptr();
         if d.storageMode() != MTLStorageMode::Shared && dst.cpu_ptr().is_none() {
             if let Some(bytes) = src.cpu_bytes(src_off, n as usize) {
@@ -348,6 +350,7 @@ impl CommandList {
             }
             (b, off)
         };
+        self.placed_access(dst);
         dst.register_ptr();
         dst.mark_gpu_used();
         let touch = [dst as *const Resource as usize];
@@ -379,7 +382,9 @@ impl CommandList {
     ) -> Result<(), String> {
         let (CopyLoc::Subresource(d, _) | CopyLoc::Footprint(d, _)) = dst;
         let (CopyLoc::Subresource(s, _) | CopyLoc::Footprint(s, _)) = src;
+        self.placed_access(d);
         d.register_ptr();
+        self.placed_access(s);
         s.register_ptr();
         let touch = [d as *const Resource as usize, s as *const Resource as usize];
         self.disc_unmark(touch[0]);
@@ -743,7 +748,9 @@ impl CommandList {
 
     /// `CopyResource`: whole-resource copy (buffers or all subresources).
     pub fn copy_resource(&mut self, dst: &Resource, src: &Resource) -> Result<(), String> {
+        self.placed_access(dst);
         dst.register_ptr();
+        self.placed_access(src);
         src.register_ptr();
         let touch = [dst as *const Resource as usize, src as *const Resource as usize];
         self.disc_unmark(touch[0]);
@@ -839,6 +846,7 @@ impl CommandList {
         slice_count: u32,
     ) -> Result<(), String> {
         self.flush_icb_prepass_if_pending();
+        self.placed_access(r);
         r.register_ptr();
         r.mark_gpu_used();
         let rk = r as *const Resource as usize;
@@ -930,7 +938,9 @@ impl CommandList {
         dxgi: u32,
     ) -> Result<(), String> {
         self.flush_icb_prepass_if_pending();
+        self.placed_access(dst);
         dst.register_ptr();
+        self.placed_access(src);
         src.register_ptr();
         dst.mark_gpu_used();
         src.mark_gpu_used();
@@ -1570,6 +1580,7 @@ impl CommandList {
             return Ok(());
         }
         let d = dst.buffer().ok_or("resolve destination is not a buffer")?;
+        self.placed_access(dst);
         dst.register_ptr();
         let dst_id = dst as *const Resource as usize;
         let src_ptr = src as *const MtlBuffer as usize;
@@ -1754,6 +1765,7 @@ impl CommandList {
             ));
         }
         let d = dst.buffer().ok_or("resolve destination is not a buffer")?;
+        self.placed_access(dst);
         dst.register_ptr();
         dst.mark_gpu_used();
         let dst_id = dst as *const Resource as usize;

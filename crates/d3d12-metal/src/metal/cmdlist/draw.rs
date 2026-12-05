@@ -413,6 +413,7 @@ impl CommandList {
     /// attaching it.
     pub fn discard_resource(&mut self, r: &Resource, region: Option<(u32, u32, u32)>) {
         self.flush_icb_prepass_if_pending();
+        self.placed_access(r);
         stats::inc(&stats::c::disc_call);
         if r.texture().is_none() {
             return;

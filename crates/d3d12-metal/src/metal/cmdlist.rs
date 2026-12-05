@@ -32,6 +32,7 @@ mod tests;
 pub(crate) use copy::metal_pixel_format_view_compatible;
 #[cfg(target_os = "macos")]
 pub(crate) use copy::plane_option;
+pub use super::native::AliasingBarrier;
 pub use copy::{split_subresource, CopyBox, CopyLoc};
 pub use draw::d3d12_sample_position_to_metal;
 pub use opts::{copy_queue_light, take_ios_icb_pass_splits};
@@ -667,6 +668,14 @@ impl CommandList {
         {
             self.emit_close_trailing_producer_barriers();
         }
+        // Different ExecuteCommandLists calls are alias boundaries even
+        // when their logical command buffers share one physical commit.
+        // The final volatile descriptors are not known at Close.
+        if self.native_checks.as_ref().is_some_and(|plan| {
+            matches!(plan.steps.last(), Some(super::native::Step::Group(_) | super::native::Step::Access(_)))
+        }) {
+            self.order_placements();
+        }
         self.end_encoder();
         if let Some(lease) = self.ts_scratch_lease.take() {
             self.ts_scratch_cursor = 0;
@@ -683,7 +692,15 @@ impl CommandList {
             }
             super::temporal_queue::attach_recording(&self.cb, std::mem::take(&mut self.temporal_segments));
         }
-        if let Some(checks) = self.native_checks.take() {
+        let mut result = flushed;
+        if let Some(mut checks) = self.native_checks.take() {
+            if let Some(e) = &checks.error {
+                result = Err(e.clone());
+            } else if let Err(e) = &result {
+                // The raw command buffer is also exposed to Rust callers.
+                // Keep a failed initialization clear from being submitted.
+                checks.error = Some(e.clone());
+            }
             let ring = self.ring.clone().ok_or("native recording lost its upload ring")?;
             super::native::attach(&self.cb, self.native_view_chunks, checks, ring, self.icb.icb_scratch.clone());
         }
@@ -695,6 +712,6 @@ impl CommandList {
             self.pt = None;
             stats::inc(&stats::c::empty_list_elided);
         }
-        flushed
+        result
     }
 }
