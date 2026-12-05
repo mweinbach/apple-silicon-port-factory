@@ -613,7 +613,15 @@ fn forced_early_tests_control_fragment_side_effects() {
 #[ignore = "requires Metal 4 and Xcode Metal tools"]
 fn padded_block_and_matrix_readback() {
     let gpu = Gpu::new();
-    let input = bytes(&block_layout());
+    let input = bytes(&repeated_address(AddressCase::Same));
+    let cleaned = optimize_spirv(&input).unwrap();
+    assert!(cleaned.changed());
+    for src in [&input, &cleaned.bytes] {
+        check_block(&gpu, src);
+    }
+}
+
+fn check_block(gpu: &Gpu, input: &[u8]) {
     const PAD: u32 = 0xfeed_beef;
     let mut uniform = [PAD; 56];
     for k in 0..2 {
@@ -632,7 +640,7 @@ fn padded_block_and_matrix_readback() {
             optimize,
             ..Default::default()
         };
-        let (lib, shader, t) = gpu.shader(ShaderSource::Spirv(&input), &opts);
+        let (lib, shader, t) = gpu.shader(ShaderSource::Spirv(input), &opts);
         let plan = t.bindings();
         for (row, col, count) in [(0usize, 1usize, 3usize), (2, 0, 2)] {
             let p = gpu.buffer(&[row as u32, 0, PAD, PAD, col as u32, 0, PAD, PAD]);
