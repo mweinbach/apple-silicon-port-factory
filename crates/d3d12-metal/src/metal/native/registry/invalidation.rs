@@ -28,7 +28,7 @@ use std::{
 mod sibling;
 
 type Queue = Weak<Mutex<Option<String>>>;
-type Witness = Arc<dyn Fn() -> bool + Send + Sync>;
+pub(super) type Witness = Arc<dyn Fn() -> bool + Send + Sync>;
 
 // The ordinary placed access or ordered clear is still authoritative.
 // Keep only weak identity here, after checking the actual encoder target.
@@ -308,12 +308,18 @@ impl History {
         self.tracked.strong_count() != 0
     }
 
+    pub(super) fn render_image(&self) -> Option<Image> {
+        self.render_target.as_ref().map(|_| self.image)
+    }
+
     pub(super) fn capture(r: &Resource) -> Option<Box<Self>> {
         let heap = r.placed_in.as_ref()?;
         let d = r.desc;
         // Volumes track queue contacts for direct growth. A volume
         // contact is never a clear or color invalidation witness.
-        let render = Image::new(d).render_size().is_some() && super::strict_native();
+        let render = Image::new(d).render_size().is_some()
+            && super::strict_native()
+            && crate::metal::temporal_queue::preferred();
         let (ty, allowed, usage) = match d.Dimension {
             dim::TEXTURE2D
                 if d.DepthOrArraySize == 1

@@ -45,6 +45,12 @@ pub(in crate::metal) struct Check {
     pub(super) source: Source,
 }
 
+pub(super) fn read_only_raster_access(a: &ResourceAccess) -> bool {
+    matches!(a.class, Class::Cbv | Class::Srv | Class::Sampler)
+        && a.kind != Kind::AccelerationStructure
+        && !(a.write || a.atomic || a.counter || a.globally_coherent || a.raster_ordered)
+}
+
 impl Check {
     pub(super) fn sampler_fact(
         &self,
@@ -65,11 +71,8 @@ impl Check {
     /// Keep UAVs (even load-only), ray traversal and every non-raster stage on
     /// the full dependency path. Inline root constants have no Check.
     pub(in crate::metal) fn read_only_draw(&self) -> bool {
-        let a = &self.access;
         matches!(self.stage, ShaderStage::Vertex | ShaderStage::Fragment)
-            && matches!(a.class, Class::Cbv | Class::Srv | Class::Sampler)
-            && a.kind != Kind::AccelerationStructure
-            && !(a.write || a.atomic || a.counter || a.globally_coherent || a.raster_ordered)
+            && read_only_raster_access(&self.access)
     }
 
     pub(super) fn diagnostic(&self, reason: String) -> String {

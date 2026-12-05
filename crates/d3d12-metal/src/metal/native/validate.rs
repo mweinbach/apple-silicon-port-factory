@@ -39,7 +39,7 @@ impl Plan {
         keep.begin_depth_list(self);
         let point = self.render_load_point(cb);
         let mut cut = None;
-        let trace_colors = point.is_some() || self.steps.iter().any(|s| matches!(s, Step::ColorClear(_)));
+        let trace_colors = self.steps.iter().any(|s| matches!(s, Step::ColorClear(_)));
         let trace_images = trace_colors
             || self.steps.iter().any(|s| matches!(s, Step::Group(g) if g.handoff.is_some()));
         let trace_samples = self.steps.iter().any(|s| matches!(s, Step::Group(g)
@@ -126,16 +126,17 @@ impl Plan {
                 if trace_images && direct && inputs.is_empty() {
                     keep.begin_images(group, handoff.is_some(), false, sampled);
                     if trace_colors && self.rays.is_empty() {
-                        keep.begin_color_reads(ordinal, group, false);
+                        keep.begin_color_reads(ordinal, group, false, false);
                     }
                 } else if trace_indirect && plain_indirect && projection.is_none()
                     && inactive.is_none() && indexed.is_none() && line_heap.is_none()
                 {
                     keep.begin_images(group, tiles.is_some(), true, false);
                 }
-                let trace_color_reader = trace_colors && recorded.plain_color_reader(inputs);
+                let before_load_cut = point.is_some_and(|p| ordinal < p.at);
+                let trace_color_reader = (trace_colors || before_load_cut) && recorded.plain_color_reader(inputs);
                 if trace_color_reader {
-                    keep.begin_color_reads(ordinal, group, true);
+                    keep.begin_color_reads(ordinal, group, true, before_load_cut);
                 }
                 let mut aliases = Aliases::for_group(group);
                 // Both dispatch paths record the final tables. The indirect
@@ -164,13 +165,11 @@ impl Plan {
                 }
                 aliases.projection = projection.as_ref().map(super::mip::Selection::new);
                 aliases.inactive = inactive.as_deref().map(super::inactive::Selection::new);
+                if let (Some(point), Some(cut), Some(first)) = (point, cut, inputs.first()) {
+                    self.admit_render_load(keep, point, cut, ordinal, first)
+                        .map_err(|e| format!("native descriptor admission: {e}"))?;
+                }
                 for (i, input) in inputs.iter().enumerate() {
-                    if i == 0 {
-                        if let (Some(point), Some(cut)) = (point, cut) {
-                            self.admit_render_load(keep, point, cut, ordinal, input)
-                                .map_err(|e| format!("native descriptor admission: {e}"))?;
-                        }
-                    }
                     input.admit(live, keep, &mut aliases)
                         .map_err(|e| format!("native descriptor admission: {e}"))?;
                     keep.depth_input(self, input_start + i, input);
@@ -250,7 +249,7 @@ impl Plan {
                     None => format!("native descriptor admission: {e}"),
                 })?;
                 keep.finish_images(ordinal, handoff.as_ref(), tiles.as_ref(), group, original_sample)?;
-                if trace_colors {
+                if trace_colors || trace_color_reader {
                     keep.finish_color_reads();
                 }
                 Ok(())
