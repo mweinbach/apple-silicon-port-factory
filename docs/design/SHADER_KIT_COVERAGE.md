@@ -97,8 +97,8 @@ function loading, pipeline linking and execution on a device. Use
 We also built separate, locally signed native apps from the two complete
 captures. Each app carries portable libraries and manifests. We denied
 access to conversion tools and external converter libraries, started with
-empty user caches and verified the signature after playback. On this Mac,
-preparation includes 79 utility compute pipelines. The destination builds
+empty user caches and verified the signature after playback. Preparation
+includes the renderer's utility compute pipelines. The destination builds
 its own device archives. Run both the cold check and the separate strict
 verification described in [the packaging guide](../SHADER_KIT.md#prepare-another-machine).
 Check actual archive hits, memory reuse, misses and compilations.
@@ -272,6 +272,68 @@ averaged 182. The detailed work counts differed in every interval and the
 screenshots showed a loading indicator. These runs only illustrate the
 change in pass count. They do not measure gameplay speed.
 
+### What happens when the resolution changes
+
+Some city submissions use different textures at the same heap offset.
+For example, a compute pass reads 120 × 68 × 64 history volumes before
+the next pass writes 115 × 65 × 64 volumes there. The trace shows state
+transitions with no intervening aliasing barrier. Under the
+[D3D12 advanced placement model](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12device-createplacedresource),
+two accesses through different owners of those bytes need a barrier
+inside one execution of the command lists. The differently shaped
+opaque textures also fail the
+[conditions for inheriting data](https://learn.microsoft.com/en-us/windows/win32/direct3d12/memory-aliasing-and-data-inheritance).
+Any execution that supplies missing ordering is a compatibility choice.
+An exact replay of an isolated dispatch cannot validate that choice.
+
+The native renderer reports each such transfer on an accepted submission.
+It still checks the final descriptors, protects the old allocation until
+its last use and orders the GPU work on both sides of the transfer. A
+state transition alone gives no permission to reuse storage. The kind
+of write matters.
+
+* For the volume copy, both the original and optimized shader must cover
+  the entire new image. When coverage depends on an offset in a constant
+  buffer, the GPU checks the actual origin. Failure suppresses the copy
+  and fails the queue. The source and destination must also pass the
+  ordinary checks for simultaneous accesses.
+* A full color clear supplies its own replacement value. The renderer
+  can apply that requested clear after a qualified read of a different
+  image at the same placement. No previous color needs to survive.
+* A conditional store is harder. For the supported fresh 2D history
+  targets the renderer initializes discarded storage to transparent
+  black. It checks the predecessor, the dependent input and the other
+  writes in the dispatch. A smaller new image can occupy a proven
+  prefix. The remaining bytes stay occupied and give no further
+  permission to reinterpret the old image.
+
+See the [image ordering checks](../../crates/d3d12-metal/NATIVE_IMAGE_HANDOFF.md)
+for the allocation and queue requirements. The image history experiment
+below shows how the choice of black can affect later sampling.
+
+Depth provides a useful example. A whole copy reads the smaller packed
+depth and stencil image. A depth clear then names a larger overlapping
+image. A later compute shader needs stencil from the smaller image.
+The intervening draws use memoryless attachments and have depth and
+stencil tests disabled. The renderer can [defer the clear](NATIVE_DEPTH_COPY_REUSE.md) until after
+those reads when it proves that no intervening operation needs the
+larger allocation. It initializes an unspecified replacement stencil
+to zero only on this path and reports the choice. A later read could
+observe that value.
+
+We also ran a diagnostic control that gave the larger depth image its
+own storage and added explicit ordering for other overlaps. We read
+both planes on the GPU at the copy and at the shader. The source, copy
+and shader input agreed on all 1,898,880 pixels. No stencil value had
+bit 7 set. The mask output was zero throughout, so checking only that
+output would have missed many possible corruptions of either plane.
+
+In a second diagnostic run the two depth images shared the original
+heap and offset. We kept extra barriers for other images so the queue
+could run. Again, both planes agreed at the copy and the shader. This
+time eight pixels had bit 7 set. The shader returned 77 at exactly
+those pixels and zero elsewhere. The runs used different frame inputs.
+
 ### What the captured dispatches returned
 
 The [replay tool](../../crates/d3d12-replay) restores the recorded inputs,
@@ -297,7 +359,7 @@ describe the selected cases, which include known failures.
 | Image history copy | Matched all 143,003,876 bytes in isolation, including the original contents of pixels the shader left unwritten. |
 | Stencil mask | Matched all 145,611,008 bytes in isolation. The dispatch replaced 116,080 nonzero bytes with zero. |
 | Volume history update | Mismatch in 16,594 and 13,427 bytes in the two outputs. The original library reproduced all 148,147,200 bytes. |
-| Image history update | Mismatch in 43,813 bytes of one output. The original library reproduced all 146,487,268 bytes. |
+| Image history update | Mismatch in 97,820 bytes of one output. The original library reproduced all 146,487,268 bytes. |
 | Motion blur downsample | Mismatch in 427 color bytes and 373 bytes of a two-channel output. The original library reproduced all 161,795,232 bytes. |
 | Motion blur temporal update | Mismatch in 9,360 bytes in the packed color target. The original library reproduced all 144,361,568 bytes. |
 | Weather particles | Mismatch in 192 of 585,365,056 bytes, all in one buffer. The capture contains a cube view mismatch, so the checked reader skips reference execution. |
@@ -310,7 +372,7 @@ describe the selected cases, which include known failures.
 | Triangle selection | Mismatch in the output order. All 1,159 members, counters, guards and the order inside each of 68 wave reservations agreed. |
 | Packed 2D outputs | Mismatch in values and membership. Native returned 833,749 records and the original library returned 841,235. Even the original library changes the output order on replay. |
 | Packed volumes | Mismatch in 18,701 and 147,079 bytes in two images. The original replay matched all 637,302,024 captured bytes. |
-| Single cube | Mismatch in 1,898,719 of 590,892,544 bytes. The shader declares a cube and receives a one-cube array. |
+| Single cube | Mismatch in 1,898,726 of 590,892,544 bytes. The shader declares a cube and receives a one-cube array. |
 | Fog with a cube and a single-layer view | Mismatch in 194,741 of 570,099,264 bytes on the 8 × 8 × 32 dispatch. The two output volumes differed in 194,713 and 28 bytes. |
 | Array mip stores | Mismatch in the texture. The recording left all 134,916,800 bytes unchanged. Native wrote lower levels. |
 | Two-channel array mip stores | Mismatch. The same kernel on an RG8 image left all 145,402,562 captured bytes unchanged. One native run differed in 2,794,154 bytes of the lower levels. |
@@ -345,11 +407,20 @@ original verdicts intact.
   skips color at 267,488 of 474,720 pixels, as two different starting
   colors confirmed. Starting the color target at transparent black
   changes 8,900 retained pixels on both backends. The update samples
-  depth at a point and blends neighboring colors. Changing only the
-  colors at negative depth in the old history changed 42 stored pixels
-  with the converter and 43 with native. A negative depth marker alone
-  cannot prove that a color has no effect. Each dispatch was recorded
-  separately. These checks cannot identify which changes reach a frame.
+  depth at a point and blends neighboring colors. In a control with the
+  earlier hardware filter, changing just one old color at negative depth
+  affected a sample whose point depth was positive. Each dispatch was
+  recorded separately. These checks cannot identify which changes reach
+  a frame.
+
+  The earlier filter differed from the recording in 43,813 bytes. A
+  midpoint test explains why a smaller mismatch can still hide a defect.
+  Between 0.5 and 0.50048828125 the hardware returned the upper endpoint
+  on an RGBA16 float texture. The exact midpoint, 0.500244140625, is
+  representable in the shader's float result. All 255 interior weights
+  on the tested grid lost precision. The current native filter reproduces
+  those weights and the independently calculated history image, while
+  increasing the byte count in the table. We retain the strict failure.
 * **Three outputs.** Complementing each destination before dispatch
   left the results unchanged. Setting motion to zero produced three
   zero images. On the recorded input the packed color differences
@@ -429,7 +500,8 @@ original verdicts intact.
 * **[Single cube](../../crates/d3d12-metal/NATIVE_SINGLE_CUBE.md).**
   The native implementation exposes the six selected faces as one cube
   in a private table. A separate GPU predicate excludes an inactive
-  array read. With matching views on both backends, the two images in
+  array read. Before the half filtering change, with matching views on
+  both backends, the two images in
   the listed capture still differed by 459 and 38 bytes, at 427 and 14
   texels respectively. Each differing channel moved by one packed code.
   On an earlier input, correcting either or both view shapes left every

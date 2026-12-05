@@ -120,6 +120,29 @@ orders potentially placed native work across separate Execute calls,
 including when Metal commits are coalesced. Each Execute starts a new
 history. Across queues the application must supply fence synchronization.
 
+### Missing barriers during a resize
+
+The explicit barrier rules above apply to portable code. Strict native
+playback also recognizes a few cases where a program omitted the barrier
+between differently sized opaque images. The renderer checks the final
+owners and operations, orders the Metal accesses and reports each such
+decision when it accepts the submission. An ordinary state transition
+still grants no alias permission.
+
+* A requested full color clear supplies all the new texels. The renderer
+  can order it after a qualified read of the overlapping image.
+* The [compute checks](../../crates/d3d12-metal/NATIVE_IMAGE_HANDOFF.md)
+  distinguish full overwrites from partial stores. A discard can leave
+  visible holes. The warning identifies the initialization choice.
+* A [deferred depth clear](NATIVE_DEPTH_COPY_REUSE.md) lets the last
+  stencil reader finish on its original texture. The renderer must
+  account for every intervening operation before reusing the bytes.
+
+None of these paths permits simultaneous use of overlapping owners or
+establishes portable data inheritance. See the
+[resize experiments](SHADER_KIT_COVERAGE.md#what-happens-when-the-resolution-changes)
+for readbacks and limitations.
+
 ## Limits and checks
 
 Applications still own valid resource states, initialization and cross-queue
