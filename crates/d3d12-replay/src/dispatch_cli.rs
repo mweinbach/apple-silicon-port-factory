@@ -176,6 +176,7 @@ fn describe(s: &Snapshot, output: &mut Report) -> Result<()> {
         })
         .count();
     let cube = s.requires_cube_projection().map_err(|e| anyhow!(e))?;
+    let cube_array = s.requires_cube_array_projection().map_err(|e| anyhow!(e))?;
     let slice = s.requires_slice_projection().map_err(|e| anyhow!(e))?;
     let image = s.requires_image_projection().map_err(|e| anyhow!(e))?;
     let array_uav = s.requires_array_uav_projection().map_err(|e| anyhow!(e))?;
@@ -202,6 +203,7 @@ fn describe(s: &Snapshot, output: &mut Report) -> Result<()> {
             "explicit_null_texture_slots": nulls,
             "explicit_null_texture_uavs": uavs,
             "single_cube_projection": cube,
+            "single_cube_array_projection": cube_array,
             "single_slice_projection": slice,
             "single_image_projection": image,
             "array_uav_projection": array_uav,
@@ -233,6 +235,10 @@ fn describe(s: &Snapshot, output: &mut Report) -> Result<()> {
     if cube {
         println!("single_cube_projection=true guarded_native_required=true");
         println!("D3D does not guarantee the captured cube/array mismatch. Comparisons use observed bytes only.");
+    }
+    if cube_array {
+        println!("single_cube_array_projection=true guarded_native_required=true");
+        println!("D3D does not guarantee reading a cube SRV as an array. Comparisons use observed bytes only.");
     }
     if slice {
         println!("single_slice_projection=true guarded_native_required=true");

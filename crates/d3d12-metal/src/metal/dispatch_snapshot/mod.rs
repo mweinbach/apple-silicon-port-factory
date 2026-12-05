@@ -5,6 +5,7 @@
 mod array_uav;
 mod capture;
 mod codec;
+mod cube;
 mod execute;
 mod inactive;
 mod plan;
@@ -274,6 +275,7 @@ impl Snapshot {
     pub fn requires_guarded_replay(&self) -> bool {
         self.requires_indexed_replay()
             || self.requires_cube_projection().unwrap_or(true)
+            || self.requires_cube_array_projection().unwrap_or(true)
             || self.requires_slice_projection().unwrap_or(true)
             || self.requires_image_projection().unwrap_or(true)
             || self.null_texture_uavs() != 0

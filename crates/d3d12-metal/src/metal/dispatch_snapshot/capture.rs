@@ -686,6 +686,13 @@ impl Graph<'_> {
             let origin = self.origin(resource, slot.class, entry, tag)?;
             Descriptor::Buffer { resource, offset, metadata, texture, origin }
         };
+        // A unique description elsewhere in the allocation cannot prove
+        // which D3D view was written to this mismatched array binding.
+        if slot.class == DescriptorRangeType::Srv && slot.psv_kind == 9
+            && cube::mismatch(slot.psv_kind, &descriptor) && tag.is_none()
+        {
+            return Err("projected cube-array capture requires the original tracked cube SRV write".into());
+        }
         Ok(Binding::Table { index, descriptor })
     }
 
@@ -1045,7 +1052,7 @@ pub(crate) fn begin(
         if let Some(proof) = snapshot.validate_metadata()? {
             if proof.projects_cube {
                 report(log::Level::Warn, format_args!(
-                    "observing an existing cube/array dimension mismatch. Captured outputs are observations only. Replay requires the checked native cube view"
+                    "observing an existing cube/array dimension mismatch. Captured outputs are observations only. Replay requires the checked native view of the six faces"
                 ));
             }
             if !proof.projected_slices.is_empty() {

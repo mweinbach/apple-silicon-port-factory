@@ -17,6 +17,90 @@ fn projected_capture() {
     );
 }
 
+#[test]
+#[ignore = "requires Metal 4, the reference converter and offline Metal tools"]
+fn projected_array_capture() {
+    projection_capture::run_with_error(
+        "cube::replay::projected_array_capture",
+        Some("requires the original tracked cube SRV write"),
+        |q, tracked| exercise(q, Case::RecordArrayOnly { tracked }),
+        |q| exercise(q, Case::Reference),
+        replay_array,
+    );
+}
+
+fn replay_array(mut s: Snapshot) {
+    assert!(!s.requires_guarded_replay());
+    let after: Vec<_> = s.resources.iter().map(|r| r.after.clone()).collect();
+    assert_eq!(execute(&s, &s.kernel, Layout::Compatible).unwrap(), after);
+
+    // Exercise both directions at once with independent parameters, then
+    // isolate the array projection and share one physical cube entry.
+    let cube = descriptor(&mut s, 1).clone();
+    let array = descriptor(&mut s, 0).clone();
+    *descriptor(&mut s, 0) = cube.clone();
+    *descriptor(&mut s, 1) = array;
+    assert!(s.requires_cube_projection().unwrap());
+    assert!(s.requires_cube_array_projection().unwrap());
+    projection_capture::guarded_only(&s);
+    *descriptor(&mut s, 1) = cube;
+    let separate = s.clone();
+    separate.validate().unwrap();
+    for b in &mut s.bindings {
+        if let Binding::Table { index: i @ 0, .. } = b {
+            *i = 1;
+        }
+    }
+    let bytes = s.encode().unwrap();
+    let s = Snapshot::decode(&bytes).unwrap();
+    assert_eq!(s.encode().unwrap(), bytes);
+    assert!(!s.requires_cube_projection().unwrap());
+    assert!(s.requires_cube_array_projection().unwrap());
+    projection_capture::guarded_only(&s);
+
+    // Keep the slots separate so these errors cannot be explained by
+    // disagreement between two descriptions of a shared heap entry.
+    for n in 0..13 {
+        let mut bad = separate.clone();
+        let Descriptor::Texture {
+            origin,
+            view,
+            metadata,
+            ..
+        } = descriptor(&mut bad, 0)
+        else {
+            panic!()
+        };
+        let Some(ViewDesc::Explicit(w)) = origin else {
+            panic!()
+        };
+        match n {
+            0 => *origin = None,
+            1 => *origin = Some(ViewDesc::Default),
+            2 => view.slices.0 = 6,
+            3 => view.slices.1 = 12,
+            4 => view.mips = (1, 5),
+            5 => w[6] = 0.25f32.to_bits(),
+            6 => w[2] = 0x1a0a,
+            7 => *metadata = 1,
+            8 => w[7] = 1,    // non-canonical inactive union field
+            9 => view.ty = 6, // disguise the cube as a Metal cube array
+            10 => w[1] = 10,  // disguise it in the D3D write instead
+            11 => w[0] = 42,
+            12 => view.min_lod_bits = 1,
+            _ => unreachable!(),
+        }
+        assert!(bad.requires_guarded_replay());
+        let err = bad.encode().unwrap_err();
+        assert!(
+            err.contains("projected cube"),
+            "mutation {n} failed with {err}"
+        );
+    }
+    let shared = overlapping(RootSignatureDesc::from_rts0(&s.root_signature).unwrap());
+    assert!(projection_capture::shared_table_error(s, &shared).contains("original cube slot"));
+}
+
 fn replay(mut s: Snapshot) {
     assert_eq!(s.dxil, SHADER);
     let after: Vec<_> = s.resources.iter().map(|r| r.after.clone()).collect();
