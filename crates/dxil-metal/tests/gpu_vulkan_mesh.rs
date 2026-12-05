@@ -148,13 +148,13 @@ fn unbounded() -> Vec<u32> {
     words
 }
 
-fn padded() -> Vec<u32> {
+fn grid_stride(stride: u32) -> Vec<u32> {
     let mut words = fixtures::grid(false);
     edit(
         &mut words,
         spirv::Op::Decorate,
         |a| a[1] == spirv::Decoration::ArrayStride as u32,
-        |a| a[2] = 8,
+        |a| a[2] = stride,
     );
     words
 }
@@ -235,7 +235,10 @@ fn refusals() {
         .unwrap_err()
         .to_string()
         .contains("bound"));
-    assert!(mesh::translate(&[stage(&padded(), Model::MeshEXT, &[])]).is_err());
+    // Word arrays may have an explicit larger stride. Overlapping words
+    // still cannot be represented by the storage buffer layout.
+    mesh::translate(&[stage(&grid_stride(8), Model::MeshEXT, &[])]).unwrap();
+    assert!(mesh::translate(&[stage(&grid_stride(2), Model::MeshEXT, &[])]).is_err());
     let mut wrong = ms.clone();
     edit(&mut wrong, Op::SetMeshOutputsEXT, |_| true, |a| a[0] = 14);
     assert!(mesh::translate(&[stage(&wrong, Model::MeshEXT, &[])]).is_err());
@@ -292,7 +295,7 @@ fn export_fixtures() {
         ("parents", fixtures::parents()),
         ("child", fixtures::grid(true)),
         ("refuse-unbounded", unbounded()),
-        ("refuse-padded", padded()),
+        ("grid-padded", grid_stride(8)),
     ] {
         fs::write(
             dir.join(format!("{name}.spv")),

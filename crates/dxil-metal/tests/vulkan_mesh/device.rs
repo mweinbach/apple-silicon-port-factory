@@ -132,6 +132,7 @@ fn ios_libraries() {
             "parents",
             "grid",
             "grid-direct",
+            "grid-padded",
             "grid-discard",
         ]
         .map(String::from),
@@ -537,6 +538,12 @@ fn build_authored() {
     ];
     compile(&tools, "grid", &group).unwrap();
     compile(&tools, "grid-direct", &group[1..]).unwrap();
+    compile(
+        &tools,
+        "grid-padded",
+        &[stage(&super::grid_stride(8), Model::MeshEXT, &[]), group[2]],
+    )
+    .unwrap();
     compile(&tools, "grid-discard", &group[1..2]).unwrap();
 }
 
@@ -607,13 +614,15 @@ fn draw_grid() {
     cache::run_cache_only(|| {
         let device = MTLCreateSystemDefaultDevice().unwrap();
         let sentinel = 0xfedc_ba98;
-        for (label, root, depth) in [
-            ("grid", [1; 3], 2u32),
-            ("grid-direct", [4, 2, 1], 1),
-            ("parents", [2; 3], 1),
+        for (label, root, depth, stride) in [
+            ("grid", [1; 3], 2u32, 1),
+            ("grid-direct", [4, 2, 1], 1, 1),
+            ("grid-padded", [4, 2, 1], 1, 2),
+            ("parents", [2; 3], 1, 1),
         ] {
             let p = load(&device, label);
-            let report = buffer(&device, &[sentinel; 17]);
+            let n = 17 * stride;
+            let report = buffer(&device, &vec![sentinel; n]);
             let pixels = draw(&device, &p, root, &[((1, 9), &report)]);
             verify(label, &pixels, |x, y| {
                 Some(if (28..36).contains(&x) && (28..36).contains(&y) {
@@ -623,15 +632,20 @@ fn draw_grid() {
                 })
             });
             let words =
-                unsafe { std::slice::from_raw_parts(report.contents().as_ptr().cast::<u32>(), 17) };
-            for (i, &word) in words[..16].iter().enumerate() {
-                assert_eq!(
-                    word,
-                    (i / 2 + i % 2) as u32 + depth + 17,
-                    "{label} word {i}"
+                unsafe { std::slice::from_raw_parts(report.contents().as_ptr().cast::<u32>(), n) };
+            for (i, record) in words.chunks_exact(stride).enumerate() {
+                // arrayLength counts elements, including the final guard.
+                let expected = if i < 16 {
+                    (i / 2 + i % 2) as u32 + depth + 17
+                } else {
+                    sentinel
+                };
+                assert_eq!(record[0], expected, "{label} word {i}");
+                assert!(
+                    record[1..].iter().all(|&x| x == sentinel),
+                    "{label} padding {i}"
                 );
             }
-            assert_eq!(words[16], sentinel);
         }
         // A real raster-discard PSO must still execute the mesh storage writes.
         // Bind only the middle of the allocation and check guards on both sides.

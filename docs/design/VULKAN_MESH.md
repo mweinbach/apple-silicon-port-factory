@@ -156,7 +156,7 @@ entry and one static EXT group instruction in each relevant entry. Scalar
 specialization and composites are supported. Unsupported combinations fail
 explicitly. Examples include NV's different instruction model, images,
 atomics, push constants, descriptor arrays, arbitrary specialization
-expressions, exceptional float literals, non-natural external layouts,
+expressions, exceptional float literals, overlapping storage elements,
 shared vector component writes and unproved child dispatch bounds.
 
 Use full scalar/vector output stores, directly indexed arrays or a single
@@ -241,9 +241,9 @@ cat "$iso/replay.log"
 The focused checks used an Apple M3 Ultra, macOS 27.3, Xcode 27.3,
 Apple Metal 32023.925 and SPIRV-Tools v2026.5. Both Metal API and GPU
 validation were enabled. Static Vulkan 1.3 validation accepted the 13
-original modules and ten authored modules. The latter include two deliberate
-translation refusals, an unbounded buffer-dependent child count and a
-non-natural runtime array stride.
+original modules and ten authored modules. The translator rejects the
+unbounded buffer-dependent child count. A separate malformed two-byte
+stride for four-byte words also fails import.
 
 | Input family | Original binaries and result |
 | --- | --- |
@@ -267,14 +267,17 @@ ranks, storage writes and guards. They also check typed scalar and array
 payloads, first-invocation counts, reversed point indices, flat per-primitive
 color, a saved ballot counted in a divergent branch, object shared memory
 and a payload-free dispatch. The grid tests observe overlapping primitive
-order across parent and child groups. An attachment-free draw checks all 16
+order across parent and child groups. The direct grid also runs with an
+eight-byte stride for four-byte words. The check reads the array length,
+all 16 written values, every untouched padding word and the final guard.
+An attachment-free draw checks all 16
 storage writes, including `OpArrayLength` of an offset descriptor slice, and
 both surrounding guards. Color comparisons allow one RGBA8 code per channel.
 
-In total, 14 original stage groupings and seven authored programs compiled
+In total, 14 original stage groupings and eight authored programs compiled
 offline for each platform. These are repeated uses of source entries. The
 originals contain six distinct mesh entries, one task entry and six fragment
-companions. On macOS, 12 original groupings and all seven authored programs
+companions. On macOS, 12 original groupings and all eight authored programs
 linked. Two partial originals stopped at symbol resolution. All six full
 original graphics groups drew, including the qualified culling observation.
 The iOS check ends at offline compilation. No live Vulkan pipeline, signed
