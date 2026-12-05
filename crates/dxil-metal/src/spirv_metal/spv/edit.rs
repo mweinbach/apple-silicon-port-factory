@@ -46,3 +46,13 @@ pub fn string_end(words: &[u32]) -> Result<usize, Error> {
         .map(|i| i + 1)
         .ok_or_else(|| invalid("unterminated literal string"))
 }
+
+pub fn string(words: &[u32]) -> Result<String, Error> {
+    let end = string_end(words)?;
+    let bytes = words[..end]
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .take_while(|&b| b != 0)
+        .collect();
+    String::from_utf8(bytes).map_err(|_| invalid("invalid UTF-8 literal string"))
+}
