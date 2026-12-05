@@ -18,6 +18,7 @@ enum Initialization {
     // The caller supplies its own positive proof. Bounds alone can never
     // authorize a partial store or spend the returning volume exception.
     Growth,
+    GatherPair,
     Volume(Range),
     WholeClear,
     RenderLoad,
@@ -27,13 +28,10 @@ impl Resize {
     pub(super) fn range_name(self) -> &'static str {
         if self.growing {
             "growing image"
-        } else if matches!(
-            self.initialization,
-            Initialization::WholeClear | Initialization::RenderLoad
-        ) {
-            "shrinking image"
-        } else {
+        } else if matches!(self.initialization, Initialization::Volume(_)) {
             "returning volume pair"
+        } else {
+            "shrinking image"
         }
     }
 
@@ -162,7 +160,7 @@ impl Pins {
         new: Image,
         initialization: Initialization,
     ) -> Result<Resize, String> {
-        // The indirect tile and sampled-store bounds checks remain growth only.
+        // The mandatory tile and sampled-store bounds checks remain growth only.
         let (grows, shrinks) = match initialization {
             // Invalidation is for the overlapping opaque resource in either
             // direction. A sample tells us nothing about individual bytes.
@@ -171,7 +169,7 @@ impl Pins {
                 None => (false, false),
             },
             Initialization::Growth => (new.grows_from(old), false),
-            Initialization::WholeClear | Initialization::Volume(_) => {
+            Initialization::GatherPair | Initialization::WholeClear | Initialization::Volume(_) => {
                 (new.grows_from(old), new.replaces(old))
             }
         };
@@ -201,7 +199,7 @@ impl Pins {
 
     // Test the optional positive path without changing the independently
     // admitted empty path, even if some other resize was already required.
-    pub(super) fn prove_pair_growth(
+    pub(super) fn prove_pair_resize(
         &self,
         before: Range,
         old: Image,
@@ -211,7 +209,7 @@ impl Pins {
         live: &Registry,
         reserved: impl Fn(usize) -> bool,
     ) -> Result<Resize, String> {
-        let resize = self.prove_resize(before, old, after, new, Initialization::Growth)?;
+        let resize = self.prove_resize(before, old, after, new, Initialization::GatherPair)?;
         self.validate_resizes(
             &[resize],
             Some(queue),
@@ -257,7 +255,9 @@ impl Pins {
             let volume_input = match initialization {
                 Initialization::Volume(input) => Some(input),
                 Initialization::Growth => None,
-                Initialization::WholeClear | Initialization::RenderLoad => {
+                Initialization::GatherPair
+                | Initialization::WholeClear
+                | Initialization::RenderLoad => {
                     // A later list, named endpoint or inactive operand can
                     // introduce a third owner even on the retained suffix.
                     resize.check_contacts(self)?;
@@ -279,10 +279,15 @@ impl Pins {
                     )
                 })?;
             let render = matches!(initialization, Initialization::RenderLoad);
+            // Growth keeps its original extension check. For a returning
+            // gather the old allocation remains occupied on the empty path.
+            // Verify all registrations over it, even for equal rounded sizes.
+            let returning = !growing && matches!(initialization, Initialization::GatherPair);
+            let whole = render || returning;
             for r in [before, after].into_iter().chain(volume_input) {
                 let owner = &self.allocations[&r.owner];
                 if !owner.history.as_ref().is_some_and(|h| {
-                    (!render || h.continuous())
+                    (!whole || h.continuous())
                         && h.ordered_or_fresh(q, owner.submitted.load(Ordering::Relaxed))
                 }) {
                     return Err(format!(
@@ -301,26 +306,28 @@ impl Pins {
                     after.owner
                 ));
             }
-            if before.hi < after.hi || render {
+            if before.hi < after.hi || whole {
                 // Include padding. Never infer a free suffix from logical
                 // dimensions, the alias bit, or a retirement epoch.
                 let live = live.ok_or("resize requires the live placement registry")?;
                 let p = self.allocations[&after.owner].placement.as_ref().unwrap();
                 let tracker = p.heap.placed_spans.lock().unwrap();
-                let lower = if render { after.lo } else { before.hi };
+                let lower = if whole { after.lo } else { before.hi };
                 let upper = resize.larger().hi;
-                if render && tracker.ever_retired {
-                    return Err(
-                        "render Load cannot reconstruct a retired placement's history".into(),
-                    );
+                let proof = if render {
+                    "render Load"
+                } else {
+                    "returning gather"
+                };
+                if whole && tracker.ever_retired {
+                    return Err(format!(
+                        "{proof} cannot reconstruct a retired placement's history"
+                    ));
                 }
                 let mut found = [false; 2];
                 let mut images = std::collections::HashSet::new();
                 for (_, lo, hi, flag) in &tracker.live {
-                    // A returning Load also needs continuous tracking of
-                    // every sibling, including the occupied predecessor tail
-                    // when the incoming attachment is smaller.
-                    if *lo >= upper || *hi <= lower || (!render && Arc::ptr_eq(flag, &p.alias)) {
+                    if *lo >= upper || *hi <= lower || (!whole && Arc::ptr_eq(flag, &p.alias)) {
                         continue;
                     }
                     // An idle same-base object owns no bytes in this
@@ -331,12 +338,14 @@ impl Pins {
                     let reject = || {
                         let span = if render {
                             "protected render range"
+                        } else if returning {
+                            "protected gather range"
                         } else {
                             "growing image extension"
                         };
                         format!("another live placement [{lo:#x},{hi:#x}) occupies the {span} or lacks proven idle history")
                     };
-                    if *lo != after.lo {
+                    if *lo != after.lo || lo >= hi {
                         return Err(reject());
                     }
                     let idle = live
@@ -352,14 +361,17 @@ impl Pins {
                     {
                         return Err(reject());
                     }
-                    if render {
-                        let image = idle
-                            .history
-                            .as_ref()
-                            .and_then(|h| h.render_image())
-                            .ok_or_else(reject)?;
+                    let history = idle.history.as_ref().ok_or_else(reject)?;
+                    if whole {
+                        let image = if render {
+                            history.render_image()
+                        } else {
+                            let target = self.allocations[&after.owner].history.as_ref().unwrap();
+                            history.pair_image(target)
+                        }
+                        .ok_or_else(reject)?;
                         if !images.insert(image) {
-                            return Err("render Load cannot ignore an equivalent placement".into());
+                            return Err(format!("{proof} cannot ignore an equivalent placement"));
                         }
                         let pair = [before, after];
                         if let Some(i) = pair.iter().position(|&r| r == other.range(id)) {
@@ -372,17 +384,15 @@ impl Pins {
                     }
                     if self.allocations.contains_key(&id)
                         || reserved(id)
-                        || !idle.history.as_ref().is_some_and(|h| {
-                            h.render_target.is_some() == render
-                                && (!render || h.continuous())
-                                && h.ordered_or_fresh(q, idle.submitted.load(Ordering::Relaxed))
-                        })
+                        || history.render_target.is_some() != render
+                        || (whole && !history.continuous())
+                        || !history.ordered_or_fresh(q, idle.submitted.load(Ordering::Relaxed))
                     {
                         return Err(reject());
                     }
                 }
-                if render && found != [true; 2] {
-                    return Err("render Load requires both live placement identities".into());
+                if whole && found != [true; 2] {
+                    return Err(format!("{proof} requires both live placement identities"));
                 }
             }
         }

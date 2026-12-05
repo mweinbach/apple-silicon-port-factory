@@ -216,12 +216,12 @@ impl Contacts {
     }
 
     // After the reader neither possible owner can justify another
-    // contact. Other operands may be used in both branches by their
-    // original owner. Never carry a grant or switch an alias on one path.
-    pub(super) fn pair_suffix(&self, at: usize, target: Range, operands: &[Range]) -> bool {
+    // contact, even in the larger placement's padding. Other operands
+    // may be used in both branches by their original owner.
+    pub(super) fn pair_suffix(&self, at: usize, resize: Resize, operands: &[Range]) -> bool {
         self.events.get(at..).is_some_and(|events| {
             events.iter().all(|&(r, usage)| {
-                !overlaps(r, target)
+                !resize.overlaps(r)
                     && operands
                         .iter()
                         .all(|&other| !overlaps(r, other) || (r == other && usage != Use::Named))
@@ -630,7 +630,7 @@ impl Pins {
         }
         history.flying.retain(Flight::outstanding);
         // Try only under the common publication, live and flight locks.
-        // A pending overlap can disallow growth while two independent
+        // A pending overlap can disallow a resize while two independent
         // empty checks remain legal. Recheck the full union below.
         self.select_pair(queue, live, reserved, |resize, protected| {
             let pair = Images {

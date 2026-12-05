@@ -260,7 +260,10 @@ fn positive(
         unreachable!()
     };
     let value = |x: u32, y: u32| {
-        if (8..16).contains(&x) && y < 8 {
+        if x >= size[0] || y >= size[1] {
+            // The reader can load past a smaller source.
+            [0.; 4]
+        } else if (8..16).contains(&x) && y < 8 {
             [0.25, 0.25, 0.25 + x as f32, 0.25 + y as f32]
         } else {
             hole
@@ -293,8 +296,8 @@ fn positive(
     got
 }
 
-fn empty(q: &Queue, history: bool) {
-    let p = Pair::new(q, LARGER, history);
+fn empty(q: &Queue, size: [u32; 3], history: bool) {
+    let p = Pair::new(q, size, history);
     p.set([23, 0, 1], &[0], [65535, 7, 0]);
     let before = warnings();
     execute(q, p.record(None));
@@ -358,8 +361,6 @@ fn fault(grid: [u32; 3], words: &[u32], next: [u32; 3], expected: &str) {
 fn gather_pair_submission() {
     cached_images("handoff::tiles::pair::gather_pair_submission", |q| {
         guards::run(q);
-        empty(q, true);
-        empty(q, false);
         fault([1; 3], &[u32::MAX, 0], [1; 3], "status 3");
         fault([0, 1, 1], &[0], [1; 3], "predecessor permits work false");
         fault([1; 3], &[0], [4, 1, 1], "capacity 3");
@@ -368,7 +369,9 @@ fn gather_pair_submission() {
         fault([1, 2, 1], &[0], [1; 3], "status 2");
         fault([CAP as u32 + 1, 1, 1], &[0], [1; 3], "status 2");
         fault([65536, 0, 1], &[0], [0; 3], "status 2");
-        for size in [SMALL, LARGER] {
+        for size in [SMALL, LARGER, NEW] {
+            empty(q, size, true);
+            empty(q, size, false);
             let legal = positive(q, size, Some(BLACK), true);
             assert!(positive(q, size, None, true) == legal);
             let changed = positive(q, size, Some(SEED), true);

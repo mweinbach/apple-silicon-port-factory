@@ -1,4 +1,4 @@
-//! A conditional growth must be valid alongside the already admitted
+//! A conditional resize must be valid alongside the already admitted
 //! independently empty path. Keep Activity on that path. Never spend a
 //! grant, remember a speculative access or publish a conditional write.
 //! Restrict the rest of the Execute to decisions valid in both histories.
@@ -42,6 +42,15 @@ fn overlaps(a: Range, b: Range) -> bool {
 }
 
 impl Pending {
+    // Keep the original first growth candidate, even if a shrink was
+    // seen first. Neither choice changes the walk or arms a GPU role.
+    fn has_growth(&self) -> bool {
+        self.candidate.as_ref().is_some_and(|c| {
+            let w = &c.writer;
+            w.destination.image.grows_from(w.earlier.image)
+        })
+    }
+
     pub(super) fn begin_list(&mut self, track: bool) {
         self.tracking = track;
         self.inputs.clear();
@@ -71,10 +80,10 @@ impl Publication {
         ranges: &[(Range, usize)],
     ) {
         if let Some(c) = &mut self.pair.candidate {
-            if ranges
-                .iter()
-                .any(|&(r, _)| c.writer.operands.iter().any(|&s| overlaps(r, s)))
-            {
+            // Even a masked-out alias can consult the predecessor tail.
+            if ranges.iter().any(|&(r, _)| {
+                overlaps(r, c.writer.old) || c.writer.operands.iter().any(|&s| overlaps(r, s))
+            }) {
                 c.declined = Some("later indexed selection could depend on conditional storage");
             }
         }
@@ -96,7 +105,10 @@ impl Operation {
         keep: &mut Pins,
     ) {
         let pair = &mut keep.handoffs.pair;
-        if !pair.tracking || pair.candidate.is_some() {
+        if !pair.tracking
+            || pair.has_growth()
+            || (pair.candidate.is_some() && !b.image.grows_from(c.earlier.image))
+        {
             return;
         }
         let Some(proof) = &args.proof else { return };
@@ -115,8 +127,10 @@ impl Operation {
             || bytes == 0
             || bytes % 4 != 0
             || b.texture == 0
-            || !b.image.grows_from(c.earlier.image)
-            || keep.activity.growing_image(c.next) != Some((c.old, c.earlier))
+            // require_empty checked the direction, containment or free
+            // extension. Both groups must still see the *whole* tag,
+            // including any suffix outside the incoming allocation.
+            || keep.activity.earlier(c.old) != Some((c.old.owner, c.earlier))
             || operands
                 .iter()
                 .any(|&r| r != c.next && !keep.activity.uncontested(r))
@@ -165,7 +179,7 @@ impl Operation {
                 writer.operands.push(r);
             }
         }
-        let Some(prior_inputs) = pair.inputs.remove(&c.earlier.step) else {
+        let Some(prior_inputs) = pair.inputs.get(&c.earlier.step).cloned() else {
             return;
         };
         let Some(cut) = keep.depth.render_cut() else {
@@ -185,7 +199,7 @@ impl Operation {
 impl Pins {
     pub(super) fn save_pair_inputs(&mut self, step: usize) {
         let pair = &mut self.handoffs.pair;
-        if pair.tracking && pair.candidate.is_none() {
+        if pair.tracking && !pair.has_growth() {
             if let Some(inputs) = self.dispatch.as_ref().and_then(|s| s.plain_ranges()) {
                 pair.inputs.insert(step, inputs);
             }
@@ -215,10 +229,7 @@ impl Pins {
                 .filter(|_| !self.invalidations.incomplete)
                 .ok_or("requires complete observed queue")?;
             let live = live.ok_or("requires the live placement registry")?;
-            if !self.depth.pair_suffix(c.cut, b.range, &w.operands) {
-                return Err("later contact could depend on the ordered tile outcome".into());
-            }
-            let resize = self.prove_pair_growth(
+            let resize = self.prove_pair_resize(
                 w.old,
                 w.earlier.image,
                 b.range,
@@ -227,6 +238,9 @@ impl Pins {
                 live,
                 reserved,
             )?;
+            if !self.depth.pair_suffix(c.cut, resize, &w.operands) {
+                return Err("later contact could depend on the ordered tile outcome".into());
+            }
             let history =
                 self.prove_pair_invalidation(w.old, w.earlier.image, b.range, b.image, queue)?;
             // Protect the full rounded target (including any extension),
