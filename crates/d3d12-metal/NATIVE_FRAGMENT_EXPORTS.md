@@ -95,6 +95,11 @@ draw might take only defined paths. Optimization can also eliminate a path.
 The verifier rejects any new omission outside that mask. An unbound slot, a
 masked lane unused by blending and vector padding need no such choice.
 
+For a live slot, `source_mask` identifies the declared lanes consumed by the
+merger. Outside `possibly_unwritten`, each of these lanes must have a definite
+store at every surviving return. The compiler checks the declaration and
+store operands even when the merger ignores the result.
+
 ## Float registers on R32_UINT
 
 Sections 7.6, 7.8.1 and 7.8.5 describe format interpretation of output registers
@@ -327,3 +332,22 @@ helper pipelines. API validation ran during archive checks. Separate cold
 draws used API and GPU validation together. Deliberately removing or changing
 the applied masks in otherwise decodable cache records failed the native link.
 Missing stage records and missing device archives failed the strict readers.
+
+For counted indirect replay, the test also sealed the renderer utility library
+with the compiled stages for the original recipes in a private inventory. A fresh
+reader reopened all 79 prewarmed utility descriptors. On this machine four
+explicit requests for rasterization-disabled vertex helpers still missed after
+serialization. The bundled renderer can expand the same indirect commands
+with its compute kernels when those vertex pipelines miss. Removing just the
+utility archive caused both the ordinary and mesh counted controls to fail
+strict replay. With it present, both indirect preferences reproduced every
+color and depth plane of the 12 conditional draws. Each fresh draw process
+reopened six primary and late descriptors and two compute helpers without
+compiling.
+
+Counted execution of the other 91 recipes also matched the direct controls
+under both native and mixed policies. This covered both integer reprojections
+and the missing-alpha cases with explicit alpha 0.5 on the neighboring slot.
+In separate fresh processes the integer, ordinary blend and tessellated draws
+had 3, 177 and 3 device archive hits respectively, including one compute
+helper in each process. None compiled a pipeline.
