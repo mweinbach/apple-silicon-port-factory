@@ -1281,7 +1281,13 @@ kernel void test_uav_counter(device IRDescEntry* table [[buffer(0)]], uint tid [
         let entry_id = u64::from_le_bytes(e_on[8..16].try_into().unwrap());
         let entry_min_lod = f32::from_bits(u32::from_le_bytes(e_on[16..20].try_into().unwrap()));
         assert!((entry_min_lod - 1.5).abs() < 1e-6, "descriptor min_lod_clamp must be 1.5");
-        assert_eq!(entry_id, tex_id(&v_on), "SRV entry must reference texture view");
+        // Native descriptors name a pooled copy. Check the retained source of
+        // that exact publication against the requested Metal view.
+        let source_id = match &res.native {
+            Some(native) => tex_id(&native.published_source(entry_id).expect("published SRV")),
+            None => entry_id,
+        };
+        assert_eq!(source_id, tex_id(&v_on), "SRV entry must reference texture view");
         if dev.supports_texture_view_min_lod() {
             let has_min_lod: objc2::runtime::Bool = unsafe {
                 objc2::msg_send![&*v_on, respondsToSelector: objc2::sel!(minLOD)]

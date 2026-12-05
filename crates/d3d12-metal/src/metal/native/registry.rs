@@ -526,6 +526,11 @@ impl Registration {
         self.creation_usage.contains(MTLTextureUsage::ShaderAtomic)
     }
 
+    #[cfg(test)]
+    pub(in crate::metal) fn published_source(&self, id: u64) -> Option<Retained<MtlTexture>> {
+        self.owner.published.lock().unwrap().get(&id).map(|p| p.source.clone())
+    }
+
     pub(in crate::metal) fn publish(&self, p: view_pool::PooledView, id: u64, view: &MtlTexture) {
         let source = ProtocolObject::<dyn MTLAllocation>::from_ref(view);
         let separate = !std::ptr::eq(source, &*self.owner.allocation);
