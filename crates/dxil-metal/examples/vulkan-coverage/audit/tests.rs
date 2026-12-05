@@ -311,6 +311,33 @@ fn point_coordinates_require_a_supplied_point_vertex() {
     assert_eq!(s.exit_code, 0, "{r}");
     assert_eq!(s.ordinary_probes.passed, 1);
     assert_eq!(r["ordinary_probes"][0]["evidence"]["topology"], "point");
+
+    // The exporter and the audit must preserve the same declared output.
+    use dxil_metal::vulkan_shader::program;
+    let bytes = std::fs::read(&vertex).unwrap();
+    let digest = input::sha256(&bytes);
+    assert_eq!(
+        r["ordinary_probes"][0]["evidence"]["vertex"]["sha256"],
+        digest
+    );
+    let m = r["modules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["sha256"] == digest)
+        .unwrap();
+    let entry = &m["entries"][0];
+    let export = program::translate(&[program::Stage {
+        words: &Binary::read(&bytes).words,
+        model: Some(program::ExecutionModel::Vertex),
+        entry: entry["name"].as_str().unwrap(),
+        specialization: &[],
+    }])
+    .unwrap();
+    let evidence = &entry["msl"]["evidence"];
+    assert_eq!(evidence["reflection"]["point_size"], true);
+    assert_eq!(evidence["reflection"], export.interface["reflection"]);
+    assert_eq!(evidence["sha256"], input::sha256(export.msl.as_bytes()));
 }
 
 #[test]
@@ -370,6 +397,61 @@ fn list(dir: &Temp, name: &str, groups: Value) -> PathBuf {
     let file = dir.0.join(name);
     std::fs::write(&file, serde_json::to_vec(&groups).unwrap()).unwrap();
     file
+}
+
+fn pinned_sample(name: &str, expected: &str) -> PathBuf {
+    let root = env::var_os("PORT_TEST_VULKAN_SAMPLES")
+        .expect("set PORT_TEST_VULKAN_SAMPLES to the pinned Vulkan-Samples shaders directory");
+    let file = PathBuf::from(root).join(name);
+    assert_eq!(
+        input::sha256(&std::fs::read(&file).unwrap()),
+        expected,
+        "{name}"
+    );
+    file
+}
+
+#[test]
+#[ignore = "requires the public pin, spirv-val, Xcode Metal tools and a physical Metal 4 device"]
+fn external_vulkan_triangle_table_keeps_the_host_contract() {
+    let fragment = pinned_sample(
+        "fragment_shader_barycentric/glsl/object.frag.spv",
+        "b69f337eb93ddcbc2b1b987d0e79939f5f2eafeeee66ed40cf6d3bb18addb747",
+    );
+    let vertex = pinned_sample(
+        "fragment_shader_barycentric/glsl/object.vert.spv",
+        "95632c0b2c8a24a232e0968334653fd23e81a8117a5267406d5e7dbe112e1e15",
+    );
+    let dir = Temp::new();
+    let mut opts = dir.options();
+    opts.level = Level::SyntheticLink;
+    opts.roots = vec![fragment];
+    let (s, r) = collect(&opts);
+    assert_eq!(s.exit_code, 5, "{r}");
+    assert_eq!(s.files.all.device_function.passed, 1);
+    assert_eq!(s.files.all.default_direct.metal_link, 0);
+    let entry = &r["modules"][0]["entries"][0];
+    let requirements = &entry["msl"]["evidence"]["reflection"]["requirements"];
+    let table: Value =
+        serde_json::from_str(requirements["triangle_table.v1"].as_str().unwrap()).unwrap();
+    assert_eq!(table["topology"], "triangle_list");
+    assert_eq!(table["per_vertex"][0]["location"], 0);
+    assert_eq!(table["ir_affine_location"], 1);
+
+    opts.roots.push(vertex);
+    let (s, r) = collect(&opts);
+    assert_eq!(s.exit_code, 0, "{r}");
+    assert_eq!(s.ordinary_probes.passed, 1);
+    let probe = &r["ordinary_probes"][0]["evidence"];
+    assert_eq!(probe["topology"], "triangle");
+    let inputs = &probe["fragment_interface"]["inputs"];
+    assert_eq!(inputs["locations"], json!({}));
+    assert_eq!(
+        inputs["ir_only_locations"],
+        json!({"0":"triangle_attribute","1":"affine_barycentrics"})
+    );
+    assert_eq!(r["device"]["draw"], "not_run");
+    assert_eq!(r["vulkan"]["application_pipeline"], "not_run");
 }
 
 #[test]

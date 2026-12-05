@@ -258,7 +258,7 @@ A compiler that disagrees with it reports its own decline or error.
    visible even when a direct translation succeeds.
 3. Entry-level `msl`, `metallib`, `device_function` and `synthetic_link`
    describe **ordinary** vertex, fragment and compute attempts. The command
-   feeds the original to `spirv_metal::prepare` and `emit_vulkan` with module
+   feeds the original to `program::prepare_ordinary` and `emit_vulkan` with module
    defaults and project-assigned slots. It retains a declared vertex point
    size for point probes. Reflection records the option. Vulkan emission
    leaves ordinary uninitialized workgroup storage uninitialized.
@@ -303,6 +303,21 @@ requirements and both entry identities. Unhandled graphics contracts decline
 the probe. Successful linkage does not test resources, precision of a color
 store, primitive assembly, memory residency, synchronization, a source draw
 or any live driver path.
+
+For graphics, inspect the reflected `requirements` along with the numeric
+interface. A binding contract can still need argument tables, immutable
+stored subpass inputs, resident device addresses, particular texture views
+or acceleration structures. [Sparse images and fragment regions](../../SPIRV_IMAGES.md)
+need their own residency or scaled draw and expansion steps. Those obligations
+remain with the host. For a
+fragment using [triangle data](../../src/spirv_metal/triangles.rs), the
+compiler removes per-vertex arrays and any temporary affine-weight location
+from the stage varyings. The probe lists these under
+`fragment_interface.inputs.ir_only_locations`, requires triangle topology
+and matches the remaining varyings. It never produces the required table.
+A draw needs the actual lane order, attributes and clip W as specified in
+`triangle_table.v1`. The recorded built-ins describe the validated IR before
+the compiler adapts it for Metal.
 
 ### Totals and exit status
 
@@ -360,10 +375,12 @@ jq '.modules[] | select(.original.status=="passed") | . as $m | .entries[] |
 
 Use the validator built above on `PATH`. The default test subset covers
 inventory, schema and failure accounting. The following also runs the external
-validator, offline compiler and device tests.
+validator, offline compiler and device tests. Without the public pin, append
+`--skip external_vulkan_` to skip only tests that read those samples.
 
 ```sh
-PATH="$(dirname "$validator"):$PATH" MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 \
+PORT_TEST_VULKAN_SAMPLES="$samples" PATH="$(dirname "$validator"):$PATH" \
+  MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 \
   MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1 \
   cargo test --locked -p dxil-metal --example vulkan-coverage --target "$target_triple" \
   -- --include-ignored --test-threads=1 --nocapture
