@@ -19,6 +19,7 @@ const CLEAR: Color = [255, 0, 255, 255];
 #[ignore = "pinned Vulkan-Samples shaders, spirv-val, offline Metal tools and physical Metal 4"]
 fn original_array_stages() {
     if toolchain::cache_only() {
+        assert!(std::env::var_os("PORT_TEST_VULKAN_SAMPLES").is_none());
         return replay();
     }
     let tools = MetalToolchain::discover(MetalTarget::macos(26, 0)).unwrap();
@@ -88,7 +89,6 @@ struct Stage {
 fn replay() {
     assert!(toolchain::cache_only());
     assert!(MetalToolchain::discover(MetalTarget::macos(26, 0)).is_err());
-    assert!(std::env::var_os("PORT_TEST_VULKAN_SAMPLES").is_none());
     let gpu = Gpu::new();
     let root = std::env::current_dir().unwrap();
     let cache = disk(root.join("cache"));

@@ -4,14 +4,14 @@ use serde_json::{json, Value};
 use std::{env, fs, path::PathBuf, process::Command};
 
 pub fn dir() -> PathBuf {
-    env::var_os("TENSOR_TEST_DIR")
-        .expect("set TENSOR_TEST_DIR")
+    env::var_os("PORT_TEST_TENSOR_DIR")
+        .expect("set PORT_TEST_TENSOR_DIR")
         .into()
 }
 pub fn samples() -> PathBuf {
     PathBuf::from(
-        env::var_os("TENSOR_TEST_SAMPLES")
-            .expect("set TENSOR_TEST_SAMPLES to the shaders directory"),
+        env::var_os("PORT_TEST_VULKAN_SAMPLES")
+            .expect("set PORT_TEST_VULKAN_SAMPLES to the shaders directory"),
     )
     .join("tensor_and_data_graph")
 }
@@ -29,7 +29,7 @@ pub fn validate(name: &str, bytes: &[u8]) {
     fs::write(&file, bytes).unwrap();
     for target in ["vulkan1.3", "vulkan1.4"] {
         let result =
-            Command::new(env::var_os("TENSOR_TEST_VAL").expect("set TENSOR_TEST_VAL to spirv-val"))
+            Command::new(env::var_os("PORT_TEST_SPIRV_VAL").expect("set PORT_TEST_SPIRV_VAL to spirv-val"))
                 .args(["--target-env", target])
                 .arg(&file)
                 .output()

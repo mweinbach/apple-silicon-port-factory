@@ -402,7 +402,7 @@ readback log and the defined input domain with this comparison.
 
 ```sh
 for graph in pool conv quant; do
-  jq -e --slurpfile stored "$TENSOR_TEST_DIR/$graph.json" '
+  jq -e --slurpfile stored "$PORT_TEST_TENSOR_DIR/$graph.json" '
     $stored[0] as $s | .compiler.metal_toolchain == $s.toolchain and
     any(.programs[];
       .group.stages[0].sha256 == $s.source and .link.status == "passed" and

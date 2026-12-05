@@ -127,14 +127,14 @@ must stage each representation explicitly and preserve dependencies.
 ## Reproduce the checks
 
 Use the external [Vulkan-Samples shaders at 65d2ec56](https://github.com/KhronosGroup/Vulkan-Samples/tree/65d2ec56/shaders/tensor_and_data_graph)
-and a recent SPIRV-Tools with ARM grammar support. Set `TENSOR_TEST_SAMPLES`
-to the absolute **shaders** directory and `TENSOR_TEST_VAL` to the validator
-executable. These and `TENSOR_TEST_DIR` are test inputs only. Keep generated
+and a recent SPIRV-Tools with ARM grammar support. Set `PORT_TEST_VULKAN_SAMPLES`
+to the absolute **shaders** directory and `PORT_TEST_SPIRV_VAL` to the validator
+executable. These and `PORT_TEST_TENSOR_DIR` are test inputs only. Keep generated
 modules and logs private. From the repository root run
 
 ```sh
 export CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR="$PWD/target"
-export TENSOR_TEST_DIR="$PWD/out/tensor-proof"
+export PORT_TEST_TENSOR_DIR="$PWD/out/tensor-proof"
 export PORT_SHADER_CACHE_FALLBACK=0 MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1
 export MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1
 cargo test --locked -p dxil-metal --target aarch64-apple-darwin \
@@ -153,12 +153,12 @@ original modules, generated MSL and tool search path out of playback.
 ```sh
 play=$(mktemp -d)
 mkdir "$play/home" "$play/empty"
-cp -R "$TENSOR_TEST_DIR/cache" "$play/"
-cp "$TENSOR_TEST_DIR"/*.json "$TENSOR_TEST_DIR"/*.metallib "$play/"
+cp -R "$PORT_TEST_TENSOR_DIR/cache" "$play/"
+cp "$PORT_TEST_TENSOR_DIR"/*.json "$PORT_TEST_TENSOR_DIR"/*.metallib "$play/"
 (
   cd "$play" || exit
   env -i HOME="$play/home" TMPDIR="$play/home/" PATH="$play/empty" \
-    TENSOR_TEST_DIR="$play" PORT_SHADER_CACHE="$play/cache" PORT_PSO_CACHE="$play/home/pso" \
+    PORT_TEST_TENSOR_DIR="$play" PORT_SHADER_CACHE="$play/cache" PORT_PSO_CACHE="$play/home/pso" \
     METAL_IRCONVERTER_DYLIB="$play/empty/missing" PORT_SHADER_BACKEND=cache-only \
     PORT_SHADER_CACHE_FALLBACK=0 MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 \
     MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1 \

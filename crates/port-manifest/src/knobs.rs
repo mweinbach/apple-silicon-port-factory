@@ -1650,7 +1650,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "",
         description: "Comma-separated builtin DLL routing overrides (0 disables all builtin overrides).",
         affects_aot_key: false,
-        crates: &["port-loader"],
+        crates: &["port-factory", "port-loader"],
     },
     KnobSpec {
         name: "PORT_CALLVA_PROF",
@@ -2109,7 +2109,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "",
         description: "Output path to record binary D3D12 call trace for d3d12-replay.",
         affects_aot_key: false,
-        crates: &["d3d12-metal"],
+        crates: &["d3d12-metal", "win32-rt"],
     },
     KnobSpec {
         name: "PORT_D3D_CS",
@@ -3837,7 +3837,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "0",
         description: "Suppress macOS foreground activation when opening windows.",
         affects_aot_key: false,
-        crates: &["port-loader", "win32-rt"],
+        crates: &["port-factory", "port-loader", "win32-rt"],
     },
     KnobSpec {
         name: "PORT_NO_BASE_RETRY",
@@ -4062,7 +4062,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "",
         description: "Additional read-only pipeline recipe directory. Unset it to exclude this input even when automatic cache discovery is disabled.",
         affects_aot_key: false,
-        crates: &["d3d12-metal", "dxil-metal", "port-factory", "port-loader"],
+        crates: &["d3d12-metal", "d3d12-replay", "dxil-metal", "port-factory", "port-loader"],
     },
     KnobSpec {
         name: "PORT_PSO_MAX_ARCHIVES",
@@ -4422,7 +4422,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "",
         description: "Additional read-only Tier-1 request directory containing records.aw2m. Unset it to exclude this explicit input.",
         affects_aot_key: false,
-        crates: &["d3d12-metal", "dxil-metal", "port-factory", "port-loader"],
+        crates: &["d3d12-metal", "d3d12-replay", "dxil-metal", "port-factory", "port-loader"],
     },
     KnobSpec {
         name: "PORT_SHADER_PSO_OPT_V2",
@@ -4449,7 +4449,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "",
         description: "Metal build platform and minimum OS (macos-X.Y, ios-X.Y or ios-simulator-X.Y). Native defaults to macos-27.0. Mixed builds require macOS. Sealed playback uses the recorded target.",
         affects_aot_key: false,
-        crates: &["d3d12-metal", "d3d12-replay", "dxil-metal", "port-factory", "port-loader"],
+        crates: &["d3d12-metal", "d3d12-replay", "dxil-metal", "port-factory", "port-loader", "win32-rt"],
     },
     KnobSpec {
         name: "PORT_SHADOW",
@@ -4800,16 +4800,25 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "",
         description: "Override path to Vulkan loader or MoltenVK dylib for vulkan-1.dll.",
         affects_aot_key: false,
-        crates: &["port-factory", "port-loader", "win32-rt"],
+        crates: &["dxil-metal", "port-factory", "port-loader", "win32-rt"],
     },
     KnobSpec {
         name: "PORT_VULKAN_SHADER_MODE",
         aliases: &[],
-        kind: KnobType::Enum(&["off", "passthrough", "spirv", "spirv-required", "mixed-msl", "mixed-msl-required"]),
+        kind: KnobType::Enum(&["off", "passthrough", "spirv", "spirv-required", "mixed-msl", "mixed-msl-required", "direct-msl", "direct-msl-required", "capture", "cache-only"]),
         default: "off",
-        description: "Process Windows Vulkan pipelines with SPIR-V optimization or checked MoltenVK MSL. Required modes reject unsupported batches.",
+        description: "Select Vulkan passthrough, optimized SPIR-V, mixed or direct Metal source, portable capture, or cache-only playback. Required modes, capture and playback reject unsupported batches.",
         affects_aot_key: false,
-        crates: &["port-loader", "win32-rt"],
+        crates: &["dxil-metal", "port-factory", "port-loader", "win32-rt"],
+    },
+    KnobSpec {
+        name: "PORT_VULKAN_SHADER_STORE",
+        aliases: &[],
+        kind: KnobType::Path,
+        default: "",
+        description: "Vulkan capture output directory in capture mode or verified Metal library store directory in cache-only mode.",
+        affects_aot_key: false,
+        crates: &["dxil-metal", "port-factory", "port-loader", "win32-rt"],
     },
     KnobSpec {
         name: "PORT_WAIT_DEBUGGER",
@@ -4961,7 +4970,8 @@ mod tests {
         ("MACOSX_DEPLOYMENT_TARGET", Host, &["dxil-metal"]),
         ("MTL_DEBUG_LAYER", Host, &["d3d12-metal", "d3d12-replay", "dxil-metal", "port-factory", "port-loader"]),
         ("MTL_SHADER_COMPILER_CACHE_DIR", Host, &["port-loader"]),
-        ("MTL_SHADER_VALIDATION", Host, &["d3d12-metal", "d3d12-replay", "port-loader"]),
+        ("MTL_SHADER_VALIDATION", Host, &["d3d12-metal", "d3d12-replay", "dxil-metal", "port-factory", "port-loader"]),
+        ("MTL_SHADER_VALIDATION_REPORT_TO_STDERR", Host, &["d3d12-metal", "dxil-metal", "port-loader"]),
         // pso-prewarm passes a verified inventory root, an optional writable
         // cache base, or a destination for legacy reflection to its runner.
         ("PORT_PRECOMPILED_IOS_STAGE_REPLAY", Internal, &["d3d12-metal", "port-factory"]),
@@ -5037,7 +5047,13 @@ mod tests {
         ("PORT_TEST_UAV_KEY", TestInput, &["d3d12-metal", "win32-rt"]),
         ("PORT_TEST_UAV_MANIFEST", TestInput, &["d3d12-metal", "win32-rt"]),
         ("PORT_TEST_UAV_WORDS", TestInput, &["d3d12-metal", "win32-rt"]),
+        ("PORT_TEST_TENSOR_DIR", TestInput, &["dxil-metal"]),
+        ("PORT_TEST_VULKAN_PACKAGE", TestInput, &["port-factory"]),
+        ("PORT_TEST_VULKAN_RECOVERY", TestInput, &["dxil-metal"]),
+        ("PORT_TEST_VULKAN_REPLAY_DYLIB", TestInput, &["port-loader"]),
         ("PORT_TEST_VULKAN_SAMPLES", TestInput, &["dxil-metal", "port-loader"]),
+        ("PORT_TEST_VULKAN_STOCK_DYLIB", TestInput, &["port-loader"]),
+        ("PORT_TEST_VULKAN_STORE_OUT", TestInput, &["port-loader"]),
         ("PORT_TEST_WAVE_TEXTURE_CASES", TestInput, &["dxil-metal"]),
         ("PORT_TYPED_BUFFER_CASES", TestInput, &["d3d12-metal"]),
         ("PORT_TYPED_BUFFER_MANIFESTS", TestInput, &["d3d12-metal"]),
@@ -5059,17 +5075,19 @@ mod tests {
         ("PORT_TEST_GL_CONTEXT_CHILD", TestChild, &["win32-rt"]),
         ("PORT_TEST_GRAPHICS_CHILD", TestChild, &["dxil-metal"]),
         ("PORT_TEST_MESH_CACHE_CHILD", TestChild, &["d3d12-metal"]),
-        ("PORT_TEST_NATIVE_CHILD", TestChild, &["d3d12-metal", "dxil-metal", "win32-rt"]),
+        ("PORT_TEST_NATIVE_CHILD", TestChild, &["d3d12-metal", "d3d12-replay", "dxil-metal", "win32-rt"]),
         ("PORT_TEST_OPENGL_TOOLS_CHILD", TestChild, &["dxil-metal"]),
         ("PORT_TEST_RAY_SELECTION_PHASE", TestChild, &["d3d12-metal"]),
         ("PORT_TEST_RAY_SELECTION_ROOT", TestChild, &["d3d12-metal"]),
         ("PORT_TEST_RECORDED_GRAPHICS_CHILD", TestChild, &["d3d12-metal"]),
         ("PORT_TEST_SELECTION_MODE", TestChild, &["dxil-metal"]),
         ("PORT_TEST_ROOT_RESET_NS", TestChild, &["d3d12-metal"]),
+        ("PORT_TEST_ORDERED_V1_MODE", TestChild, &["d3d12-metal"]),
         ("PORT_TEST_OPENGL_WRONG_TARGET", TestChild, &["dxil-metal"]),
         ("PORT_TEST_SELECTION_ROOT", TestChild, &["dxil-metal"]),
         ("PORT_TEST_SM13_CHILD", TestChild, &["dxil-metal"]),
         ("PORT_TEST_SPIRV_REPLAY_KEY", TestChild, &["dxil-metal"]),
+        ("PORT_TEST_STANDALONE_CHILD", TestChild, &["dxil-metal"]),
         ("PORT_TEST_STRICT_PROBE_CHILD", TestChild, &["d3d12-metal"]),
         ("PORT_TEST_WAVE_CHILD", TestChild, &["d3d12-metal"]),
         ("PORT_TYPED_TEST_RESULT", TestChild, &["d3d12-metal"]),
@@ -5481,6 +5499,7 @@ mod tests {
         for (name, kind) in [
             ("PORT_SHADER_TARGET", KnobType::String),
             ("PORT_SHADER_SELECTION", KnobType::Path),
+            ("PORT_VULKAN_SHADER_STORE", KnobType::Path),
         ] {
             let spec = lookup(name).unwrap();
             assert_eq!(spec.kind, kind);
@@ -5489,15 +5508,21 @@ mod tests {
         let manifest = GameManifest::parse(
             r#"[knobs]
                 PORT_GL_PROGRAMMABLE = true
-                PORT_VULKAN_SHADER_MODE = "mixed-msl-required"
+                PORT_VULKAN_SHADER_MODE = "cache-only"
+                PORT_VULKAN_SHADER_STORE = "Vulkan Libraries"
                 PORT_SHADER_BACKEND = "helper"
                 PORT_SHADER_COMPILER = "prefer-native"
                 PORT_SHADER_TARGET = "macos-27.0"
                 PORT_SHADER_SELECTION = "approved recipes.txt"
             "#,
         );
-        assert_eq!(manifest.knobs.len(), 6);
-        assert_eq!(manifest.knobs["PORT_VULKAN_SHADER_MODE"], "mixed-msl-required");
+        assert_eq!(manifest.knobs.len(), 7);
+        assert_eq!(manifest.knobs["PORT_VULKAN_SHADER_STORE"], "Vulkan Libraries");
+        for mode in ["mixed-msl-required", "direct-msl", "direct-msl-required", "capture", "cache-only"] {
+            let mut settings = manifest.knobs.clone();
+            settings.insert("PORT_VULKAN_SHADER_MODE".into(), mode.into());
+            assert!(validate_manifest_knobs(&settings).is_empty());
+        }
         assert_eq!(manifest.knobs["PORT_GL_PROGRAMMABLE"], "1");
         assert!(validate_manifest_knobs(&manifest.knobs).is_empty());
         assert_eq!(

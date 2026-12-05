@@ -105,7 +105,7 @@ fn recorded_v1_utilities() {
     let file = original.utility_path().expect("v1 utility file");
     const CHILD: &str = "PF_ORDERED_V1_PLAYER";
     if let Some(player) = env::var_os(CHILD) {
-        let mode = env::var("PF_ORDERED_V1_MODE").unwrap();
+        let mode = env::var("PORT_TEST_ORDERED_V1_MODE").unwrap();
         let activate = precompiled::activate_for_replay(root, Some(Path::new(&player)));
         if mode == "wrong-pin" {
             let e = activate.unwrap_err();
@@ -183,7 +183,7 @@ fn recorded_v1_utilities() {
                     "--nocapture"
                 ])
                 .env(CHILD, &dir)
-                .env("PF_ORDERED_V1_MODE", mode)
+                .env("PORT_TEST_ORDERED_V1_MODE", mode)
                 .env("PORT_REQUIRED_SHADER_NAMESPACE", pin)
                 .env("PORT_SHADER_COMPILER", "msc")
                 .env("MTL_DEBUG_LAYER", "1")

@@ -170,7 +170,7 @@ fn corrupt_source_and_non_direct_requests_are_explicit_losses() {
 #[ignore = "requires the Xcode Metal tools and, with the metal feature, a device"]
 fn offline_then_fresh_tool_free_lookup() {
     // Use this test binary as a new player so an in-memory hit cannot pass.
-    if let Some(dir) = env::var_os("STANDALONE_TEST_CHILD") {
+    if let Some(dir) = env::var_os("PORT_TEST_STANDALONE_CHILD") {
         let (code, r) = execute(
             Path::new(&dir),
             &["--cache-only", "cache", "--against", "build.json"],
@@ -239,7 +239,7 @@ fn offline_then_fresh_tool_free_lookup() {
                 "tests::offline_then_fresh_tool_free_lookup",
                 "--test-threads=1",
             ])
-            .env("STANDALONE_TEST_CHILD", &d.0)
+            .env("PORT_TEST_STANDALONE_CHILD", &d.0)
             .env("HOME", &d.0)
             .env("PATH", "")
             .env("PORT_SHADER_BACKEND", "cache-only")

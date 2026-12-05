@@ -218,8 +218,8 @@ mod tests {
     #[test]
     #[ignore = "requires the offline tensor stage inputs and spirv-val"]
     fn validate_normalized_tensor_stages() {
-        let dir = std::path::PathBuf::from(std::env::var_os("TENSOR_TEST_DIR").unwrap());
-        let val = std::env::var_os("TENSOR_TEST_VAL").unwrap();
+        let dir = std::path::PathBuf::from(std::env::var_os("PORT_TEST_TENSOR_DIR").unwrap());
+        let val = std::env::var_os("PORT_TEST_SPIRV_VAL").unwrap();
         for name in ["pre", "post", "two", "three", "edges", "vertex", "fragment"] {
             let original = std::fs::read(dir.join(format!("{name}.spv"))).unwrap();
             let (normalized, _) = lower::rewrite(&spv::words(&original).unwrap()).unwrap();
