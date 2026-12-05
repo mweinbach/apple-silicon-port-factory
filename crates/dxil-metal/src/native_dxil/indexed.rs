@@ -30,6 +30,7 @@ pub struct Page {
 
 /// One record per directory, raw first if present. Each has its own
 /// completion report. The single-record raw layout is unchanged.
+#[derive(Clone, Copy)]
 #[repr(C)]
 pub struct Dispatch {
     pub marker: u64,
