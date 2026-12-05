@@ -114,6 +114,10 @@ impl Depth {
     }
 
     pub(super) fn encode(&self, l: &mut CommandList) {
+        self.encode_replacement(l, false);
+    }
+
+    pub(super) fn encode_replacement(&self, l: &mut CommandList, explicit: bool) {
         let clear = |l: &mut CommandList, r: &Resource, d, s| {
             let v = TargetView::dsv(r, Some(&[20, 3, 0, 0, 0, 0])).unwrap();
             unsafe { l.clear_dsv(&v, true, d, true, s, &[]).unwrap() }
@@ -121,6 +125,9 @@ impl Depth {
         clear(l, &self.src, 0.25, 17);
         l.barrier_list(&[transition(&self.src, 0x10, 0x800)]);
         l.copy_resource(&self.copy, &self.src).unwrap();
+        if explicit {
+            l.aliasing_barrier(Some(&self.src), Some(&self.next));
+        }
         clear(l, &self.next, 0.75, 29);
     }
 
