@@ -7,6 +7,12 @@ participated in a Metal link. Five other files failed independent SPIR-V
 validation. A separate build covers all 592 sample paths using five
 documented replacement inputs.
 
+Combining the two original Direct3D captures with later gameplay
+recordings grew the inventory to **7,763 recipes and 25,471 standalone
+requests**. All 7,763 linked and all 25,471 requests opened from cache.
+The larger counts include the originals. They describe those particular
+recordings. A new route can still introduce a new shader or pipeline.
+
 **Execution still has gaps.** Of [50 distinct Direct3D recordings](#what-the-captured-dispatches-returned),
 21 matched the saved bytes, 27 differed and two triggered the expected
 missing-texture faults. The inputs deliberately exercise difficult
@@ -169,6 +175,21 @@ request produced the same library bytes as an existing pipeline stage.
 The extra pipeline also mapped to existing device keys. This is why
 counting new manifest records alone can overstate the amount of work
 left for an offline build.
+
+Other routes needed additional libraries. A longer city run finished 11,775
+frames and compiled 11 shaders while playing. Its frame report identifies
+two graphics recipes outside the original set, including two new shader
+keys. Across the isolated recordings we found 36 further requests and
+12 further graphics recipes. The [capture merger](../SHADER_KIT.md#combine-direct3d-captures-from-several-runs)
+reproduced both independently assembled inventories byte for byte,
+including the referenced blobs. Only Spider-Man 2 needed new libraries.
+The original counts above stay fixed so we can compare compiler revisions
+on the same inputs.
+
+| Combined recordings | Standalone requests | Linked recipes |
+| --- | ---: | ---: |
+| Alan Wake 2 | 4,782 | 1,465 |
+| Spider-Man 2 | 20,689 | 6,298 |
 
 Capture indirect work as well as pipeline creation. Two controlled mesh
 draws needed indirect variants absent from their original records. Strict
@@ -366,6 +387,19 @@ sample its own writes. A later descriptor change still has to pass
 admission. This costs a pass break, storage and a full image copy.
 The rejected recording gives no reference pixels for this choice.
 
+In a later instrumented city run, two consecutive draws bound the
+private copy. We read back the table address and slot from the
+GPU, checked the successful submission and compared both copies with
+the original target immediately before each draw. Each copy matched
+all 2,106,368 bytes, with 397,396 distinct 32-bit values. Another
+run gave a third exact copy with 491,583 distinct values. All five
+color attachments and both depth and stencil stayed byte-identical
+across each draw. The captures establish the bindings and copy
+contents. They cannot tell us which fragments sampled the texture.
+With controlled inputs, the two original pixel programs did change
+the expected packed normal when we varied that input. The extra
+readbacks and pass breaks make the city capture unsuitable for timing.
+
 A separate [ordering regression](../../crates/d3d12-metal/tests/gpu_native_bindings/handoff/sample/transitions.rs)
 reproduced with an ordinary image and defined accesses. After a compute
 write, two transitions through a shader read state led to an immediate
@@ -449,6 +483,23 @@ of write matters.
   A typed UAV clear needs both the recorded staging view and the final
   shader-visible descriptor. A smaller clear leaves the old allocation's
   remaining range occupied. No value transfers between the two images.
+  In one city run we traced a 528 × 296 to 484 × 272 change through
+  both clear descriptors, the actual submission, successful completion
+  and the resulting write history. We did not read back those pixels.
+  Two other clears in a rejected submission established no writes.
+* A returning R16_FLOAT attachment can request a load even though
+  another image at the same address has invalidated its contents.
+  For a narrowly checked direct triangle, the renderer can count
+  passing samples. It checks that the original shaders and draw state
+  require a red write for a passing sample. A positive count proves
+  a write only after every part of the submission succeeds. Even a
+  count equal to the pixel count cannot prove that every pixel changed.
+  Overdraw can leave holes. When that write follows every use of
+  the returning image, the renderer can choose zero for its unspecified
+  contents at an ordered temporal pass boundary. It issues an actual
+  clear before the original load, warns and protects the larger placement
+  in either resize direction. A possible indirect read alone supplies
+  no such proof.
 * A [conditional store](../../crates/d3d12-metal/NATIVE_IMAGE_WITNESS.md)
   may skip most of the image. The renderer can initialize discarded
   storage to transparent black for a fresh target or one whose contents
