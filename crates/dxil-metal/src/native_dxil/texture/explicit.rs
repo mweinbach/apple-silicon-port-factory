@@ -89,7 +89,7 @@ pub(in crate::native_dxil) fn check_sampling(
     plan: &mut Plan,
     root: Option<&RootSignature>,
 ) -> Result<()> {
-    // The persisted stage does not pair texture and sampler selections.
+    // Only a subset of heap images pair texture and sampler selections.
     // Each newly emitted lookup handles its actual dimension, so every
     // used sampler in such a stage can carry that stronger contract.
     let dimensional = plan

@@ -252,6 +252,11 @@ pub struct ResourceAccess {
     /// in a shader with native sampler limits and precise mip blending.
     /// None is a non-sampler or a legacy artifact without that proof.
     pub instruction_clamp: Option<bool>,
+    /// Nonempty only when every image consumer applies this direct heap
+    /// slot's integral resource floor in the packed sampler path. These
+    /// are sampler row numbers in the same complete stage plan. Admission
+    /// must check every linked selection and the original mip-zero view.
+    pub heap_lod_samplers: Box<[u32]>,
 }
 
 impl ResourceAccess {
@@ -351,6 +356,7 @@ impl ResourceAccess {
             comparison: r.comparison_sampler,
             zero_bias: false,
             instruction_clamp: (r.kind == ResourceKind::Sampler).then_some(false),
+            heap_lod_samplers: Box::default(),
             sampler_lod: if r.kind == ResourceKind::Sampler {
                 SamplerLod::Explicit
             } else {

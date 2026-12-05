@@ -118,6 +118,7 @@ fn dxbc(b: &legacy::Binding) -> Result<ResourceAccess, String> {
         zero_bias: false,
         sampler_lod: Default::default(),
         instruction_clamp: None,
+        heap_lod_samplers: Box::default(),
     })
 }
 

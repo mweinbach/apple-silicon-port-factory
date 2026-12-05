@@ -154,6 +154,13 @@ pub(super) fn emit(
         "        float pf_lo = float(pf_sampler_limits & 4095u) / 64.0f;"
     )
     .unwrap();
+    if !r.heap_lod_samplers.is_empty() {
+        // The live proof requires a mip-zero view and an integral floor
+        // within both maxima. Raising the lower endpoint before splitting
+        // cannot cut a fractional tap interval. Keep the original extent,
+        // tap line, bias and sampler, including any fractional endpoints.
+        writeln!(s, "        pf_lo = max(pf_lo, as_type<float>(uint(t.meta)));").unwrap();
+    }
     let filtered = "pf_filter_lod(pf_sampler_limits, pf_lo, pf_hi, pf_requested, pf_fetch)";
     if let Some(minimum) = minimum {
         // Intersect before mip rounding. Only the physical sampler

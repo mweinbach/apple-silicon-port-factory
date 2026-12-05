@@ -9,6 +9,7 @@ mod emit;
 pub mod geometry;
 mod graphics;
 mod guards;
+pub mod heap_lod;
 pub mod indexed;
 pub mod indexed_raw;
 mod ir;
@@ -436,6 +437,9 @@ fn compile(
         compute_guards(&ir, &mut plan);
     } else if !ordered_routing && !opts.geometry_tessellation_emulation {
         indexed::draw::derive(stage, &ir, &mut plan);
+    }
+    if stage == ShaderStage::Fragment {
+        heap_lod::derive(&ir, &mut plan);
     }
     let (msl, fragment_gradients) =
         emit::source_with_gradients(&ir, &plan, function_name, ordered_routing)?;

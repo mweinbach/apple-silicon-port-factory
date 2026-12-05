@@ -63,6 +63,11 @@ const OPENGL_V1: u8 = 14;
 // A graphics directory never has the compute argument layout. Persist
 // the entry stage alongside each guarded link, even on a raw-only draw.
 const DXIL_INDEXED_DRAW: u8 = 15;
+// Wrap an ordinary plan with a separate stream of sampler links. The
+// image kind also has to opt in, so adding or losing a header cannot
+// silently promote a legacy library. Keep all existing row widths.
+const DXIL_HEAP_LOD: u8 = 16;
+const HEAP_LOD_IMAGE: u8 = 19;
 
 fn scalar(s: Scalar) -> u32 {
     match s {
@@ -168,6 +173,20 @@ pub(super) fn put(w: &mut Writer, bindings: &NativeBindings) {
         }
         NativeBindings::OpenGl(meta) => meta.encode(w.u8(OPENGL_V1)),
         NativeBindings::Dxil(entries) => {
+            let mut links = Writer::default();
+            for (i, e) in entries.iter().enumerate() {
+                if !e.heap_lod_samplers.is_empty() {
+                    links.u64(i as u64).u64(e.heap_lod_samplers.len() as u64);
+                    for &s in &e.heap_lod_samplers {
+                        // A damaged link must not redirect the proof to a
+                        // different, otherwise compatible sampler row.
+                        links.u32(s).u32(!s);
+                    }
+                }
+            }
+            if !links.buf.is_empty() {
+                w.u8(DXIL_HEAP_LOD).bytes(&links.buf);
+            }
             let tag = if entries.iter().any(|e| e.indexed_draw.is_some()) {
                 DXIL_INDEXED_DRAW
             } else if let Some(tag) = inactive_tag(entries) {
@@ -198,6 +217,11 @@ pub(super) fn put(w: &mut Writer, bindings: &NativeBindings) {
                     {
                         (0, 0)
                     }
+                    k if !e.heap_lod_samplers.is_empty() => match k {
+                        K::Texture2d { component: 9 } => (HEAP_LOD_IMAGE, 2),
+                        K::Texture2dArray { component: 9 } => (HEAP_LOD_IMAGE, 7),
+                        _ => (0, 0),
+                    },
                     K::Texture1d { component } => (1, component),
                     K::Texture2d { component } => (2, component),
                     K::Texture3d { component } => (4, component),
@@ -344,11 +368,40 @@ fn class(r: &mut Reader<'_>) -> Result<DescriptorRangeType, Error> {
     DescriptorRangeType::from_raw(r.u32()?).ok_or_else(|| bad("binding class"))
 }
 
-fn dxil(r: &mut Reader<'_>, version: u8) -> Result<il::ResourceAccess, Error> {
+fn dxil(
+    r: &mut Reader<'_>,
+    version: u8,
+    row: usize,
+    links: &mut Reader<'_>,
+) -> Result<il::ResourceAccess, Error> {
     let (class, space, register) = (class(r)?, r.u32()?, r.u32()?);
     let kind_tag = r.u8()?;
     let param = r.u32()?;
+    let mut heap_lod_samplers = Box::default();
     let kind = match (kind_tag, param) {
+        (HEAP_LOD_IMAGE, 2 | 7) if version >= DXIL_V3 => {
+            if links.u64()? != row as u64 {
+                return Err(bad("DXIL resource minimum image row"));
+            }
+            let n = usize::try_from(links.u64()?).map_err(|_| bad("DXIL resource minimum count"))?;
+            if n == 0 || n > links.remaining() / 8 {
+                return Err(bad("DXIL resource minimum count"));
+            }
+            heap_lod_samplers = (0..n)
+                .map(|_| {
+                    let s = links.u32()?;
+                    if links.u32()? != !s {
+                        return Err(bad("DXIL resource minimum sampler row"));
+                    }
+                    Ok(s)
+                })
+                .collect::<Result<_, Error>>()?;
+            if param == 2 {
+                K::Texture2d { component: 9 }
+            } else {
+                K::Texture2dArray { component: 9 }
+            }
+        }
         // Previously unassigned tags. Old readers reject them as unknown.
         (1, component) if version >= DXIL_V3 => K::Texture1d { component },
         (2, component) => K::Texture2d { component },
@@ -526,6 +579,7 @@ fn dxil(r: &mut Reader<'_>, version: u8) -> Result<il::ResourceAccess, Error> {
         zero_bias,
         sampler_lod,
         instruction_clamp,
+        heap_lod_samplers,
         class,
         space,
         register,
@@ -600,6 +654,15 @@ pub(super) fn get(r: &mut Reader<'_>, producer: ShaderProducer) -> Result<Native
         return crate::spirv_metal::opengl::StageMetadata::decode(r)
             .map(Box::new).map(NativeBindings::OpenGl);
     }
+    let (tag, mut links) = if tag == DXIL_HEAP_LOD && producer == ShaderProducer::NativeDxil {
+        let bytes = r.bytes()?;
+        if bytes.is_empty() {
+            return Err(bad("empty DXIL resource minimum links"));
+        }
+        (r.u8()?, Reader::new(bytes))
+    } else {
+        (tag, Reader::new(&[]))
+    };
     let n = usize::try_from(r.u64()?).map_err(|_| bad("binding count"))?;
     let size = match (tag, producer) {
         (DXIL_V1, ShaderProducer::NativeDxil) => 27,
@@ -622,7 +685,7 @@ pub(super) fn get(r: &mut Reader<'_>, producer: ShaderProducer) -> Result<Native
     }
     Ok(if tag != DXBC_V1 {
         let mut entries = (0..n)
-            .map(|_| dxil(r, tag))
+            .map(|i| dxil(r, tag, i, &mut links))
             .collect::<Result<Vec<_>, _>>()?;
         if tag == DXIL_INDEXED_RAW && !matches!(il::indexed_raw::contract(&entries), Ok(Some(_))) {
             return Err(bad("DXIL indexed raw contract"));
@@ -698,6 +761,9 @@ pub(super) fn get(r: &mut Reader<'_>, producer: ShaderProducer) -> Result<Native
             {
                 return Err(bad("missing DXIL inline root index source"));
             }
+        }
+        if links.remaining() != 0 || il::heap_lod::contract(&entries).is_err() {
+            return Err(bad("DXIL resource minimum links"));
         }
         NativeBindings::Dxil(entries)
     } else {
@@ -812,11 +878,87 @@ mod tests {
             zero_bias: false,
             sampler_lod: Default::default(),
             instruction_clamp: None,
+            heap_lod_samplers: Box::default(),
             atomic: false,
             counter: false,
             globally_coherent: false,
             raster_ordered: false,
         }
+    }
+
+    #[test]
+    fn heap_minimum_requires_positive_image_and_sampler_links() {
+        let image = il::ResourceAccess {
+            kind: K::Texture2dArray { component: 9 },
+            binding: B::Heap { index: 0 },
+            space: u32::MAX,
+            register: u32::MAX,
+            flags: flags::RANGE_V1_0_DEFAULT_CBV_SRV_UAV,
+            nonuniform: false,
+            sampled: true,
+            ..table()
+        };
+        let sampler = il::ResourceAccess {
+            class: DescriptorRangeType::Sampler,
+            kind: K::Sampler,
+            sampled: false,
+            instruction_clamp: Some(false),
+            sampler_lod: il::SamplerLod::ImplicitGradient,
+            ..image.clone()
+        };
+        let mut rows = vec![image.clone(), sampler.clone(), sampler, image];
+        rows[3].kind = K::Texture2d { component: 9 };
+        let legacy = fragment(NativeBindings::Dxil(rows.clone()));
+        assert_eq!(round_trip(&legacy).unwrap(), legacy);
+        rows[0].heap_lod_samplers = Box::new([1, 2]);
+        rows[3].heap_lod_samplers = Box::new([2]);
+        let bindings = NativeBindings::Dxil(rows.clone());
+        let mut shader = fragment(bindings.clone());
+        assert_eq!(round_trip(&shader).unwrap(), shader);
+        shader.stage = S::Compute;
+        assert!(round_trip(&shader).is_err());
+        shader.stage = S::Fragment;
+        shader.reflection.stage = S::Vertex;
+        assert!(round_trip(&shader).is_err());
+        shader.reflection.stage = S::Fragment;
+        shader.reflection.info = StageInfo::None;
+        assert!(round_trip(&shader).is_err());
+
+        let mut w = Writer::default();
+        put(&mut w, &bindings);
+        assert_eq!(w.buf[0], DXIL_HEAP_LOD);
+        let base = 9 + u64::from_le_bytes(w.buf[1..9].try_into().unwrap()) as usize;
+        assert!(decode(&w.buf[base..]).is_err());
+        let mut old = Writer::default();
+        put(&mut old, legacy.native_bindings.as_ref().unwrap());
+        assert!(decode(&[&w.buf[..base], &old.buf].concat()).is_err());
+        for n in 0..w.buf.len() {
+            assert!(decode(&w.buf[..n]).is_err());
+        }
+        for i in 0..base {
+            let mut bytes = w.buf.clone();
+            bytes[i] ^= 1;
+            assert!(decode(&bytes).is_err(), "accepted changed link byte {i}");
+        }
+        let reject = |bad: Vec<il::ResourceAccess>| {
+            assert!(round_trip(&fragment(NativeBindings::Dxil(bad))).is_err());
+        };
+        for links in [vec![0], vec![4], vec![1, 1], vec![2, 1]] {
+            let mut bad = rows.clone();
+            bad[0].heap_lod_samplers = links.into();
+            reject(bad);
+        }
+        let mut bad = rows.clone();
+        bad[0].texel_load = true;
+        reject(bad);
+        let mut bad = rows.clone();
+        bad[0].nonuniform = true;
+        reject(bad);
+        let mut bad = rows.clone();
+        bad[2].instruction_clamp = Some(true);
+        reject(bad);
+        rows[2].sampler_lod = il::SamplerLod::Implicit;
+        reject(rows);
     }
 
     #[test]
