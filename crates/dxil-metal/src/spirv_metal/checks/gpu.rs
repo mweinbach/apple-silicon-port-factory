@@ -294,11 +294,19 @@ fn draw(gpu: &Gpu, vs: ShaderSource<'_>, fs: ShaderSource<'_>, optimize: bool) {
     opts.stage = Some(ShaderStage::Fragment);
     opts.bindings.slots.insert((1, 4), MetalSlot::Texture(3));
     opts.bindings.slots.insert((2, 4), MetalSlot::Sampler(3));
-    let (flib, fragment, t) = gpu.shader(fs, &opts);
+    let fragment = gpu.shader(fs, &opts);
+    draw_texels(gpu, (&vlib, &vertex), &fragment, |i, texels| texels[i]);
+}
 
+fn draw_texels(
+    gpu: &Gpu,
+    (vlib, vertex): (&Library, &CompiledShader),
+    (flib, fragment, t): &(Library, CompiledShader, ShaderTranslation),
+    expected: impl Fn(usize, &[[u8; 4]; 4]) -> [u8; 4],
+) {
     let desc = MTL4RenderPipelineDescriptor::new();
-    desc.setVertexFunctionDescriptor(Some(&function(&vlib, &vertex.function_name)));
-    desc.setFragmentFunctionDescriptor(Some(&function(&flib, &fragment.function_name)));
+    desc.setVertexFunctionDescriptor(Some(&function(vlib, &vertex.function_name)));
+    desc.setFragmentFunctionDescriptor(Some(&function(flib, &fragment.function_name)));
     desc.setInputPrimitiveTopology(MTLPrimitiveTopologyClass::Triangle);
     let vd = MTLVertexDescriptor::new();
     unsafe {
@@ -312,7 +320,9 @@ fn draw(gpu: &Gpu, vs: ShaderSource<'_>, fs: ShaderSource<'_>, optimize: bool) {
         attr.setBufferIndex(6);
         vd.layouts().objectAtIndexedSubscript(6).setStride(8);
     }
-    desc.setVertexDescriptor(Some(&vd));
+    if matches!(&vertex.reflection.info, StageInfo::Vertex { inputs, .. } if !inputs.is_empty()) {
+        desc.setVertexDescriptor(Some(&vd));
+    }
     let pipeline = gpu.pipelines.render_pipeline(None, &desc).unwrap();
 
     let vertices = gpu.buffer(&[-1., -1., 3., -1., -1., 3.].map(f32::to_bits));
@@ -389,12 +399,7 @@ fn draw(gpu: &Gpu, vs: ShaderSource<'_>, fs: ShaderSource<'_>, optimize: bool) {
     }
     for (i, pixel) in pixels.iter().enumerate() {
         let quadrant = (i % 4) / 2 + (i / 8) * 2;
-        assert_eq!(
-            *pixel,
-            texels[quadrant],
-            "{} pixel {i}, optimize={optimize}",
-            vs.kind()
-        );
+        assert_eq!(*pixel, expected(quadrant, &texels), "pixel {i}");
     }
 }
 
@@ -596,5 +601,79 @@ fn barrier_atomic_and_storage_texture_readback() {
             )
         }
         assert_eq!(pixels, [11, 12, 13, 10].map(|v| [v, 0, 0, 255]));
+    }
+}
+
+#[test]
+#[ignore = "requires Metal 4, Xcode Metal tools and spirv-val"]
+fn combined_image_sampler_readback() {
+    let gpu = Gpu::new();
+    let (lib, vs, _) = gpu.shader(ShaderSource::Wgsl(GRAPHICS), &selected("vs"));
+    for aliases in [false, true] {
+        let input = bytes(&combined_fragment(aliases));
+        validate_spirv(&input);
+        for optimize in [false, true] {
+            let mut opts = selected("fs");
+            opts.optimize = optimize;
+            opts.bindings.slots.insert((1, 4), MetalSlot::Texture(3));
+            opts.bindings.combined_samplers.insert((1, 4), 6);
+            let fs = gpu.shader(ShaderSource::Spirv(&input), &opts);
+            draw_texels(&gpu, (&lib, &vs), &fs, |i, texels| texels[i]);
+        }
+    }
+}
+
+fn pinned_sample(relative: &str, sha256: &str) -> Vec<u8> {
+    let root = std::env::var_os("PORT_TEST_VULKAN_SAMPLES")
+        .expect("set PORT_TEST_VULKAN_SAMPLES to the pinned Vulkan-Samples shaders directory");
+    let file = std::path::PathBuf::from(root).join(relative);
+    let digest = Command::new("shasum")
+        .args(["-a", "256"])
+        .arg(&file)
+        .output()
+        .unwrap();
+    assert!(digest.status.success());
+    assert_eq!(
+        std::str::from_utf8(&digest.stdout)
+            .unwrap()
+            .split_whitespace()
+            .next(),
+        Some(sha256)
+    );
+    let bytes = std::fs::read(file).unwrap();
+    validate_spirv(&bytes);
+    bytes
+}
+
+#[test]
+#[ignore = "requires pinned Vulkan-Samples inputs, Metal 4, Xcode Metal tools and spirv-val"]
+fn external_vulkan_combined_readback() {
+    let v = pinned_sample(
+        "16bit_arithmetic/visualize.vert.spv",
+        "4dfdc9023776dc420cece9be2b8e7499fbdfd0c7f125ca71b5462fe6f368fef7",
+    );
+    let f = pinned_sample(
+        "16bit_arithmetic/visualize.frag.spv",
+        "12a8b9ad175d70f5ecd788945b0da6085ea916ab2e4e1eb95fb67bde166b4893",
+    );
+    let gpu = Gpu::new();
+    for optimize in [false, true] {
+        for flip_spirv_y in [false, true] {
+            let mut opts = selected("main");
+            opts.optimize = optimize;
+            opts.flip_spirv_y = flip_spirv_y;
+            let (lib, vs, _) = gpu.shader(ShaderSource::Spirv(&v), &opts);
+            opts.flip_spirv_y = false;
+            opts.bindings.slots.insert((0, 0), MetalSlot::Texture(5));
+            opts.bindings.combined_samplers.insert((0, 0), 2);
+            let fs = gpu.shader(ShaderSource::Spirv(&f), &opts);
+            // The original VS maps clip XY into UV before any viewport flip.
+            // Metal starts at the upper left. The original FS forces alpha.
+            draw_texels(&gpu, (&lib, &vs), &fs, |i, texels| {
+                let mut rgba = texels[if flip_spirv_y { i } else { i ^ 2 }];
+                rgba[3] = 255;
+                rgba
+            });
+        }
     }
 }

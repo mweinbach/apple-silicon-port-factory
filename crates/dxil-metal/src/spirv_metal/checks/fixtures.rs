@@ -211,3 +211,77 @@ pub fn composite_spirv() -> Vec<u32> {
     }
     words
 }
+
+/// Fragment input UV at location 0. Fetch the full RGBA texel using either
+/// legal Vulkan spelling of a combined image sampler at set 1, binding 4.
+pub fn combined_fragment(aliases: bool) -> Vec<u32> {
+    let mut words = vec![spirv::MAGIC_NUMBER, 0x0001_0400, 0, 24, 0];
+    let mut emit = |op: Op, args: &[u32]| {
+        words.push(((args.len() as u32 + 1) << 16) | op as u32);
+        words.extend_from_slice(args);
+    };
+    emit(Op::Capability, &[spirv::Capability::Shader as u32]);
+    emit(Op::MemoryModel, &[0, 1]);
+    let mut entry = vec![
+        ExecutionModel::Fragment as u32,
+        16,
+        u32::from_le_bytes(*b"fs\0\0"),
+        7,
+        9,
+        13,
+    ];
+    if aliases {
+        entry.push(15);
+    }
+    emit(Op::EntryPoint, &entry);
+    emit(
+        Op::ExecutionMode,
+        &[16, ExecutionMode::OriginUpperLeft as u32],
+    );
+    emit(Op::Decorate, &[7, D::Location as u32, 0]);
+    emit(Op::Decorate, &[9, D::Location as u32, 0]);
+    for id in [13, 15].into_iter().take(if aliases { 2 } else { 1 }) {
+        emit(Op::Decorate, &[id, D::DescriptorSet as u32, 1]);
+        emit(Op::Decorate, &[id, D::Binding as u32, 4]);
+    }
+    emit(Op::TypeVoid, &[1]);
+    emit(Op::TypeFunction, &[2, 1]);
+    emit(Op::TypeFloat, &[3, 32]);
+    emit(Op::TypeVector, &[4, 3, 2]);
+    emit(Op::TypeVector, &[5, 3, 4]);
+    emit(Op::TypePointer, &[6, Space::Input as u32, 4]);
+    emit(Op::Variable, &[6, 7, Space::Input as u32]);
+    emit(Op::TypePointer, &[8, Space::Output as u32, 5]);
+    emit(Op::Variable, &[8, 9, Space::Output as u32]);
+    emit(Op::TypeImage, &[10, 3, 1, 0, 0, 0, 1, 0]);
+    emit(Op::TypeSampledImage, &[11, 10]);
+    emit(
+        Op::TypePointer,
+        &[
+            12,
+            Space::UniformConstant as u32,
+            if aliases { 10 } else { 11 },
+        ],
+    );
+    emit(Op::Variable, &[12, 13, Space::UniformConstant as u32]);
+    if aliases {
+        emit(Op::TypeSampler, &[14]);
+        emit(Op::TypePointer, &[23, Space::UniformConstant as u32, 14]);
+        emit(Op::Variable, &[23, 15, Space::UniformConstant as u32]);
+    }
+    emit(Op::Function, &[1, 16, 0, 2]);
+    emit(Op::Label, &[17]);
+    emit(Op::Load, &[4, 18, 7]);
+    if aliases {
+        emit(Op::Load, &[10, 19, 13]);
+        emit(Op::Load, &[14, 20, 15]);
+        emit(Op::SampledImage, &[11, 21, 19, 20]);
+    } else {
+        emit(Op::Load, &[11, 21, 13]);
+    }
+    emit(Op::ImageSampleImplicitLod, &[5, 22, 21, 18]);
+    emit(Op::Store, &[9, 22]);
+    emit(Op::Return, &[]);
+    emit(Op::FunctionEnd, &[]);
+    words
+}
