@@ -218,7 +218,12 @@ impl Selection {
         let Binding::Table { offset, index } = binding else {
             return Err("a projected view needs a root table".into());
         };
-        Ok(self.slots.entry(offset).or_default().entry(index).or_default())
+        Ok(self
+            .slots
+            .entry(offset)
+            .or_default()
+            .entry(index)
+            .or_default())
     }
 
     pub(super) fn exclude(&mut self, binding: Binding, zero: Option<usize>) -> Result<(), String> {
@@ -232,7 +237,11 @@ impl Selection {
         Ok(())
     }
 
-    pub(super) fn relative_minimum(&mut self, binding: Binding, minimum: u32) -> Result<(), String> {
+    pub(super) fn relative_minimum(
+        &mut self,
+        binding: Binding,
+        minimum: u32,
+    ) -> Result<(), String> {
         if self
             .replacement(binding)?
             .minimum
@@ -313,7 +322,9 @@ impl Selection {
                         return Err("another access needs the excluded table entry".into());
                     }
                     if replacement.minimum.is_some() && c.access.heap_lod_samplers.is_empty() {
-                        return Err("another shader access needs the original resource minimum".into());
+                        return Err(
+                            "another shader access needs the original resource minimum".into()
+                        );
                     }
                     let Some((projection, _)) = replacement.view else {
                         continue;

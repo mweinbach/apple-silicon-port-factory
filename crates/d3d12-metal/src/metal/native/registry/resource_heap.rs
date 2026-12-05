@@ -79,8 +79,10 @@ impl Registry {
         if !self.resource_heaps.contains(addr) {
             return Err("dispatch image needs a managed SRV slot for zero bytes".into());
         }
-        Ok(matches!(self.resource_heaps.get(addr, Slot::NULL.to_bytes())?,
-            Some(Write { class: Class::Srv, origin: Origin::Null(null), .. }) if null.texture(access)))
+        Ok(
+            matches!(self.resource_heaps.get(addr, Slot::NULL.to_bytes())?,
+            Some(Write { class: Class::Srv, origin: Origin::Null(null), .. }) if null.texture(access)),
+        )
     }
 
     // An untyped zero is never evidence of a null for a second consumer,
@@ -98,7 +100,9 @@ impl Registry {
             if c.axis == super::super::axis::Use::Unused || c.access.class == Class::Sampler {
                 continue;
             }
-            let Source::Table { heap, table } = c.source else { continue };
+            let Source::Table { heap, table } = c.source else {
+                continue;
+            };
             let (base, span) = self.slot_range(heap, table, &c.access, c.required_slots, keep)?;
             let range = base + span.start as usize * STRIDE..base + span.end as usize * STRIDE;
             if addresses.range(range).next().is_some() {

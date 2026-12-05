@@ -385,7 +385,11 @@ fn shared_sampler(q: &Queue, p: &Arc<GraphicsPipeline>) {
     neighbor[2] = MAP;
     neighbor[9] = 0.5f32.to_bits();
     d.set(5, &r, &neighbor);
-    d.reject(q, &l, "ResourceMinLODClamp must be a positive integral level");
+    d.reject(
+        q,
+        &l,
+        "ResourceMinLODClamp must be a positive integral level",
+    );
     neighbor[9] = 1f32.to_bits();
     d.set(5, &r, &neighbor);
     d.check(q, &l, |x, y| {
