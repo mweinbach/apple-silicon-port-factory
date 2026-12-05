@@ -28,6 +28,38 @@ The scanner checks `PORT_SHADER_TARGET` even for translation alone. An
 invalid target appears in `setup_errors` and fails the run. You can still
 inspect the verified inputs and any target-independent translations.
 
+### Run library builds in parallel
+
+Use `--jobs N` with `--metallib` or `--pso`. The limit is 1 to 64, including
+the calling thread. The default is 1. Start with 2 on a shared Mac. For a
+large manifest on a machine with ample memory, try the following settings.
+
+```sh
+PORT_SHADER_CACHE_MEM_MB=4096 MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 \
+  "$tool" --pso --jobs 4 --json "$manifest" >device.json
+```
+
+The scanner checks inputs and translates in recipe key order. It can build
+independent DXBC and DXIL groups together, including mesh, geometry and
+tessellation. It waits before reusing a stage that has yet to enter the
+cache. This preserves the compiler's retry order on failures. Each group
+still goes through the renderer's checks, even on a cache hit. All workers
+finish before the scanner links that batch in order with shader compilation
+forbidden. Ray states, SM1–3 pairs and OpenGL programs run serially.
+Translation-only scans accept the option and stay serial.
+
+The in-memory shader budget is shared across all jobs. It defaults to
+512 MiB on macOS. Budget for the sum of distinct library sizes across the
+scan, plus separate memory for the compiler processes, inventory and device
+pipelines. The 4096 MiB example gives large scans extra room. If only some
+new libraries fit in a parallel batch, completion order could change which
+ones survive. The tool warns on stderr, discards the partial run and restarts
+the entire command with `--jobs 1` in a fresh process. It keeps the same
+memory limit, input, filters and failure rules. Keep the manifest read-only
+throughout the scan. Missing libraries can still fail cache-only links.
+The single JSON report and its build counts describe only the final process.
+No disk cache or results from a previous process contribute evidence.
+
 ### Inspect source decisions
 
 Strict native coverage counts the requested compiler or device operation.
@@ -307,7 +339,7 @@ cargo check --locked -p d3d12-metal --lib --example native-coverage --target aar
 
 The ignored tests require Xcode Metal tools. The cross-build test builds
 iOS libraries from original legacy, raster, compute and OpenGL inputs and
-checks that no device work received credit. The two device tests need a
+checks that no device work received credit. The device tests need a
 physical Metal 4 GPU. They link
 project-owned DXBC and DXIL compute fixtures, a vertex and pixel pair, a
 depth-only pipeline, direct and amplified mesh pipelines, geometry,
@@ -316,3 +348,11 @@ indices read by the pixel shader), a procedural ray state, an original
 SM2 token pair and OpenGL draw and compute programs. They check both variants of lazy graphics and mesh
 ICB recipes, including reuse of an earlier build in the same process and
 restricted validation of one exact record.
+
+The parallel test compares entire JSON reports and exit codes from fresh
+serial and two-job processes. It checks shared requests, ordered links,
+source notes outside a selected subset, an unknown frame, cache-only misses
+with a zero memory budget and retries after real scratch directory failures.
+Another test measures two actual libraries, limits the cache to the larger
+of their sizes and checks that either completion order triggers detection
+of a partially filled batch.

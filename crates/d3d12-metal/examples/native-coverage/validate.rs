@@ -1,5 +1,8 @@
 //! Only explicit strict-native compilation earns a library. Link through
 //! the real renderer with further shader conversion forbidden.
+mod batch;
+pub use batch::{Batch, RetrySerial};
+
 use crate::{
     group::Group,
     report::{Blocker, Category, Check, Key, Phase, Recipe, Report, Stage},
@@ -11,8 +14,8 @@ use dxil_metal::{
     hash::hash128,
     native::{native_target, translate_for_dispatch},
     spirv_metal::ApplePlatform,
-    BackendKind, CompileRequest, CompiledShader, CompilerPolicy, RootSignature, ShaderPipeline,
-    ShaderProducer,
+    BackendKind, CompileOptions, CompileRequest, CompiledShader, CompilerPolicy, RootSignature,
+    ShaderPipeline, ShaderProducer, ShaderStage,
 };
 
 use serde::Serialize;
@@ -37,6 +40,38 @@ pub struct Validator {
     device_ready: bool,
     pub mixed: Option<String>,
     direct: Vec<DeviceVariant>,
+}
+
+type StageInput<'a> = (&'a [u8], ShaderStage, CompileOptions);
+
+// Keep the original renderer descriptor and options through both operations.
+// Only verified blob slices are borrowed from the inventory.
+pub struct Build<'a> {
+    pipeline: &'static ShaderPipeline,
+    key: Key,
+    group: Group<'a>,
+    rs: Arc<RootSignature>,
+    inputs: Vec<StageInput<'a>>,
+    expected: Vec<(Option<ShaderStage>, u128)>,
+}
+
+fn requests<'a>(rs: &'a RootSignature, inputs: &'a [StageInput<'_>]) -> Vec<CompileRequest<'a>> {
+    inputs
+        .iter()
+        .map(|(bytes, stage, opts)| CompileRequest::new(bytes, Some(rs), opts).stage(*stage))
+        .collect()
+}
+
+impl Build<'_> {
+    fn keys(&self) -> impl Iterator<Item = u128> + '_ {
+        self.expected.iter().map(|&(_, key)| key)
+    }
+
+    fn compile(&self) -> Result<Vec<Arc<CompiledShader>>, Blocker> {
+        let requests = requests(&self.rs, &self.inputs);
+        self.group
+            .build(self.pipeline, self.key, &requests, &self.rs)
+    }
 }
 
 fn strict_pipeline() -> Result<&'static ShaderPipeline, String> {
@@ -95,13 +130,13 @@ impl Validator {
         }
     }
 
-    pub fn validate(
+    pub fn prepare<'a>(
         &self,
         row: &mut Recipe,
-        group: &Group<'_>,
-        rs: &Arc<RootSignature>,
-        requests: &[CompileRequest<'_>],
-    ) -> Result<(), Blocker> {
+        group: Group<'a>,
+        rs: Arc<RootSignature>,
+        inputs: Vec<StageInput<'a>>,
+    ) -> Result<Option<Build<'a>>, Blocker> {
         // A successful stage probe cannot establish compatibility with its
         // partners. Apply the renderer's original-signature check to every
         // graphics recipe, even if several share the exact same stage requests.
@@ -113,32 +148,58 @@ impl Validator {
                 "missing renderer identity",
             )
         })?;
-        group.lookup_keys(rs, key, self.mixed.as_deref(), requests, row)?;
+        let requests = requests(&rs, &inputs);
+        group.lookup_keys(&rs, key, self.mixed.as_deref(), &requests, row)?;
         group
             .preflight()
             .map_err(|e| Blocker::compiler(Phase::Preflight, e))?;
         if let Some(b) = row.first_failure() {
             return Err(b);
         }
-        let Some(p) = self.begin_build(row)? else {
-            return Ok(());
+        let Some(pipeline) = self.begin_build(row)? else {
+            return Ok(None);
         };
-        let shaders = group.build(p, key, requests, rs)?;
-        if shaders.len() != requests.len() || shaders.len() != row.stages.len() {
+        let expected = requests
+            .iter()
+            .map(|r| {
+                (
+                    r.expected_stage,
+                    r.cache_key(pipeline.converter_fingerprint()),
+                )
+            })
+            .collect();
+        Ok(Some(Build {
+            pipeline,
+            key,
+            group,
+            rs,
+            inputs,
+            expected,
+        }))
+    }
+
+    fn validate_build(
+        &self,
+        row: &mut Recipe,
+        build: Build<'_>,
+        shaders: Vec<Arc<CompiledShader>>,
+    ) -> Result<(), Blocker> {
+        if shaders.len() != build.expected.len() || shaders.len() != row.stages.len() {
             return Err(Blocker::new(
                 Category::Error,
                 Phase::Metallib,
                 "incomplete strict shader group",
             ));
         }
-        for ((info, req), shader) in row.stages.iter_mut().zip(requests).zip(shaders) {
+        for ((info, (stage, key)), shader) in row.stages.iter_mut().zip(build.expected).zip(shaders)
+        {
             if !shader.producer.is_native()
                 || Some(shader.producer.as_str()) != info.producer
-                || Some(shader.stage) != req.expected_stage
+                || Some(shader.stage) != stage
                 || shader.reflection.stage != shader.stage
                 || shader.reflection.function_name != shader.function_name
                 || Some(shader.function_name.as_str()) != info.metal_entry.as_deref()
-                || shader.key != req.cache_key(p.converter_fingerprint())
+                || shader.key != key
                 || !shader.metallib.starts_with(b"MTLB")
             {
                 return Err(Blocker::new(
@@ -157,7 +218,7 @@ impl Validator {
 
         // Only warm in-memory entries from this invocation may reach the PSO.
         // A different request, generated helper or eviction must fail closed.
-        objc2::rc::autoreleasepool(|_| run_cache_only(|| group.link(rs.clone(), &row.stages)))?;
+        objc2::rc::autoreleasepool(|_| run_cache_only(|| build.group.link(build.rs, &row.stages)))?;
         row.linked_pso = Check::Passed;
         Ok(())
     }

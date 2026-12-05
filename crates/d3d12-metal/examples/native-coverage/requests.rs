@@ -4,7 +4,7 @@ use crate::{
     group::Group,
     input::{Frame, Input},
     report::{Blocker, Category, Key, Phase, Recipe, Report, Stage},
-    validate::{translate, Validator},
+    validate::{translate, Batch, Build, RetrySerial, Validator},
 };
 use dxil_metal::{
     dxbc::{self, Container, ProgramKind},
@@ -159,13 +159,14 @@ struct Cache {
 }
 
 impl Cache {
-    fn inspect(
+    fn inspect<'a>(
         &mut self,
         row: &mut Recipe,
         recipe: &PsoRecipe,
-        blobs: &Blobs,
+        stages: Option<(u128, Vec<Slot>)>,
+        blobs: &'a Blobs,
         validator: &mut Validator,
-    ) -> Result<(), Blocker> {
+    ) -> Result<Option<Build<'a>>, Blocker> {
         row.kind = recipe.kind_name();
         // Keep the hash of the recorded bytes for auditing and focused builds.
         // The shared projection identifies the renderer's primary ICB group.
@@ -192,18 +193,18 @@ impl Cache {
             .blob_hashes
             .iter()
             .try_for_each(|h| blob(blobs, h.0).map(|_| ()));
-        if let PsoRecipe::OpenGl { state } = recipe {
-            return crate::opengl::inspect(row, state, blobs, validator);
-        }
-        if let PsoRecipe::Sm13 { state } = recipe {
-            return crate::sm13::inspect(row, state, blobs, validator);
-        }
-        if let PsoRecipe::Raytracing { state } = recipe {
-            // The adapter checks every root and library, retaining the graph
-            // and any available profiles even when an individual blob is bad.
-            return crate::ray::inspect(row, state, blobs, validator);
-        }
-        let Some((rs_hash, slots)) = slots(recipe) else {
+        let Some((rs_hash, slots)) = stages else {
+            if let PsoRecipe::OpenGl { state } = recipe {
+                return crate::opengl::inspect(row, state, blobs, validator).map(|_| None);
+            }
+            if let PsoRecipe::Sm13 { state } = recipe {
+                return crate::sm13::inspect(row, state, blobs, validator).map(|_| None);
+            }
+            if let PsoRecipe::Raytracing { state } = recipe {
+                // The adapter checks every root and library, retaining the graph
+                // and any available profiles even when an individual blob is bad.
+                return crate::ray::inspect(row, state, blobs, validator).map(|_| None);
+            }
             row.required_icb_states.clear();
             verified?;
             return Err(Blocker::new(
@@ -264,11 +265,7 @@ impl Cache {
             return Err(b);
         }
         row.inputs_verified = true;
-        let requests: Vec<_> = inputs
-            .iter()
-            .map(|(bytes, stage, opts)| CompileRequest::new(bytes, Some(&rs), opts).stage(*stage))
-            .collect();
-        validator.validate(row, &descriptor, &rs, &requests)
+        validator.prepare(row, descriptor, rs, inputs)
     }
 }
 
@@ -277,13 +274,15 @@ pub fn inspect(
     requested: Phase,
     mixed: Result<Option<String>, String>,
     build_recipes: BTreeSet<Key>,
-) -> Report {
+    jobs: usize,
+) -> Result<Report, RetrySerial> {
     let mut report = Report::new(&input, requested, build_recipes);
     match mixed {
         Ok(fp) => report.mixed_compiler = fp,
         Err(e) => report.setup_errors.push(e),
     }
     let mut validator = Validator::new(&mut report);
+    let mut batch = Batch::new(jobs);
     let mut cache = Cache::default();
     let total = input.frames.len();
     let mut progress = Instant::now();
@@ -291,17 +290,34 @@ pub fn inspect(
         if progress.elapsed() >= Duration::from_secs(60) {
             eprintln!(
                 "Checked {} of {total} recipes, now processing {key}",
-                report.recipes.len()
+                report.recipes.len() - batch.pending_count()
             );
             progress = Instant::now();
         }
         let mut row = Recipe::new(key, wire);
-        row.blocker = recipe
-            .and_then(|r| cache.inspect(&mut row, &r, &input.blobs, &mut validator))
-            .err();
+        let work = match recipe {
+            Err(b) => Err(b),
+            Ok(r) => {
+                // Direct adapters measure process-wide counters around a single
+                // link. Finish all earlier groups before entering one of them.
+                let stages = slots(&r);
+                if stages.is_none() {
+                    batch.flush(&validator, &mut report.recipes)?;
+                }
+                cache.inspect(&mut row, &r, stages, &input.blobs, &mut validator)
+            }
+        };
+        let build = work.unwrap_or_else(|b| {
+            row.blocker = Some(b);
+            None
+        });
         report.recipes.push(row);
+        if let Some(build) = build {
+            batch.push(build, &validator, &mut report.recipes)?;
+        }
     }
+    batch.flush(&validator, &mut report.recipes)?;
     validator.finish(&mut report);
     report.summarize();
-    report
+    Ok(report)
 }

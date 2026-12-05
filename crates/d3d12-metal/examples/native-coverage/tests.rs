@@ -23,11 +23,12 @@ use std::{
 
 mod advanced;
 mod opengl;
+mod parallel;
 mod ray;
 mod sm13;
 
 fn inspect(input: Input, requested: Phase, mixed: Result<Option<String>, String>) -> Report {
-    crate::requests::inspect(input, requested, mixed, Default::default())
+    crate::requests::inspect(input, requested, mixed, Default::default(), 1).unwrap()
 }
 
 struct Capture(PathBuf);
@@ -113,7 +114,7 @@ impl Drop for Capture {
     }
 }
 
-fn empty_compute() -> Vec<u8> {
+pub(super) fn empty_compute() -> Vec<u8> {
     // Authored cs_5_0 token stream with a 4 x 8 x 1 group and ret.
     let bytes: Vec<_> = [0x50050u32, 7, 0x0400009b, 4, 8, 1, 0x0100003e]
         .into_iter()
@@ -126,13 +127,11 @@ fn frame(r: &PsoRecipe) -> Vec<u8> {
     encode_framed_payload(&encode_recipe(r))
 }
 
-#[test]
-fn source_notes_are_counted_per_recipe_and_can_fail_a_complete_scan() {
+fn noted_compute(c: &Capture) -> PsoRecipe {
     use dxil_metal::{
         DescriptorRange, DescriptorRangeType as Class, RootParameter, RootParameterKind,
         RootSignatureVersion,
     };
-    let c = Capture::new();
     let ranges = [Class::Srv, Class::Uav]
         .into_iter()
         .enumerate()
@@ -154,14 +153,20 @@ fn source_notes_are_counted_per_recipe_and_can_fail_a_complete_scan() {
         }],
         static_samplers: vec![],
     };
-    let r = PsoRecipe::Compute {
+    PsoRecipe::Compute {
         rs_hash: c.put(&root.to_rts0()),
         cs_hash: c.signed(include_bytes!(
             "../../../dxil-metal/src/native_dxil/fixtures/guard_open_flags.dxil"
         )),
         pin_tg: false,
         immut_opt: false,
-    };
+    }
+}
+
+#[test]
+fn source_notes_are_counted_per_recipe_and_can_fail_a_complete_scan() {
+    let c = Capture::new();
+    let r = noted_compute(&c);
     c.write(&[frame(&r), frame(&r), frame(&c.compute(false))]);
     let mut previous = None;
     for deny in [false, true] {
@@ -260,12 +265,12 @@ fn offline_cli_checks_the_reported_target_even_for_compute() {
         assert_eq!(row[phase], "not_run");
     }
     for mode in ["--metallib", "--pso", "--mixed-fingerprint"] {
-        let err = crate::cli::run_with(
-            vec![mode.into(), c.0.clone().into_os_string()],
-            std::io::sink(),
-        )
-        .unwrap_err();
-        assert!(err.contains("cache-only"));
+        for jobs in [&[][..], &["--jobs", "2"]] {
+            let mut args = vec![mode.into(), c.0.clone().into_os_string()];
+            args.extend(jobs.iter().map(OsString::from));
+            let err = crate::cli::run_with(args, std::io::sink()).unwrap_err();
+            assert!(err.contains("cache-only"));
+        }
     }
 }
 
@@ -745,7 +750,7 @@ fn focused_validation_takes_only_full_record_keys_and_requires_success() {
     assert_eq!(r.exit_code(false), 4);
 }
 
-fn isolated_build_test(name: &str, target: Option<&str>) -> bool {
+pub(super) fn isolated_build_test(name: &str, target: Option<&str>) -> bool {
     if std::env::var_os("PORT_COVERAGE_TEST_CHILD").is_none() {
         let mut child = isolated_command(&std::env::current_exe().unwrap());
         if let Some(target) = target {
@@ -826,7 +831,9 @@ fn focused_link_never_credits_an_unselected_variant() {
         Phase::Link,
         Ok(None),
         [key].into_iter().collect(),
-    );
+        1,
+    )
+    .unwrap();
     assert_eq!(r.exit_code(false), 0);
     assert_eq!(r.exit_code(true), 4);
     assert!(r.inventory_complete && !r.coverage_complete);
