@@ -39,6 +39,12 @@ application gives up the old allocation at this point. This assumption
 can change the result of an invalid program. No game identity, recipe
 key, reference conversion or state transition selects it.
 
+In an application this path requires the strict native descriptor layout.
+A mixed compiler policy can submit accesses outside native tracking.
+Even if both particular shaders were compiled natively, such a process
+cannot use this exception. The offline player can isolate native replay
+resources. An isolated dispatch alone cannot establish a predecessor.
+
 1. This path requires two direct native compute operations in one recorded
    list. The earlier operation has an exact singleton SRV that it may
    read and a possible write to an input that remains active until the
@@ -174,10 +180,15 @@ requires all `1 + 2n` results. The native prefix and each continuation
 need error-free Metal 4 feedback. Each intervening classic command
 buffer must reach [completed status](https://developer.apple.com/documentation/metal/mtlcommandbufferstatus/completed)
 without error. Each callback identifies one part, even when the queue
-combines lists in the prefix or a dispatch capture handles the commit.
+combines lists in the prefix. The dispatch snapshot and replay commit
+handler forwards the same results. Recording a reference dispatch still
+requires the compatible reference producer.
 A duplicate callback cannot fill a missing part. If the recorded and
 submitted counts disagree, a result fails or a callback never arrives,
 the recording supplies no positive writes. It still publishes contacts.
+This check installs completion callbacks only where a recording has
+candidate writes. The CPU does not wait for GPU completion to collect
+this evidence. The queue keeps its ordinary driver error handling.
 
 Until GPU completion and report delivery, a different queue cannot admit
 a reserved destination. A transfer relying on invalidation also reserves
@@ -250,6 +261,12 @@ before testing negative cases. On devices using the classic temporal
 queue, the test also reads back two distinct temporal outputs and checks
 clears from all three native parts and both neighboring lists. The unit
 test covers missing, failed, duplicate and reordered completions.
+The [guest COM checks](../win32-rt/tests/d3d12_native_errors/image_handoff.rs)
+reuse the staging slot immediately, exercise a late change to the GPU
+slot, and poll a fence while a queued origin check runs. They verify both
+the event notification and the first value visible to the guest. The
+driver varies command streaming and asynchronous commit in fresh
+processes.
 Check stderr for Metal validation failures even when the process succeeds.
 The deliberate origin failures report zero dispatched groups.
 
@@ -261,4 +278,5 @@ cargo test --locked -p dxil-metal --test image_stores --target aarch64-apple-dar
 cargo test --locked -p d3d12-metal --lib --target aarch64-apple-darwin -- native::registry:: native::submission::feedback:: --test-threads=1
 cargo test --locked -p d3d12-metal --test gpu_native_bindings --target aarch64-apple-darwin -- handoff::placed_image_submission --test-threads=1 --nocapture
 cargo test --locked -p win32-rt --lib --target aarch64-apple-darwin -- d3d12::fence:: --test-threads=1
+PORT_REQUIRE_NATIVE_TESTS=1 PORT_SHADER_COMPILER=native cargo test --locked -p win32-rt --test d3d12_native_errors --target aarch64-apple-darwin -- native_guest_errors --test-threads=1 --nocapture
 ```

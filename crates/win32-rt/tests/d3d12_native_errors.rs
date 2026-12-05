@@ -36,6 +36,9 @@ fn native_guest_errors() {
         } else {
             eprintln!("skipping DXR cases (requires Metal ray tracing)");
         }
+        if pipeline.policy() == CompilerPolicy::Native {
+            compute::image_handoff::run();
+        }
         let stats = pipeline.stats();
         let backend = env::var("PORT_SHADER_BACKEND").unwrap();
         eprintln!(

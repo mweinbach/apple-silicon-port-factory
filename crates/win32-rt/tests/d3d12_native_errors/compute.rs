@@ -8,6 +8,8 @@ mod placed;
 mod capture;
 #[path = "slots.rs"]
 mod slots;
+#[path = "image_handoff.rs"]
+pub(super) mod image_handoff;
 
 const SHADER: &[u8] = include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/guard.dxil");
 const G: u32 = 0xdead_beef;
