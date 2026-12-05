@@ -62,7 +62,7 @@ impl Plan {
                 && group.iter().all(|c| c.access.kind != Kind::AccelerationStructure);
             keep.with_placements(complete, |keep| {
                 let mut aliases = Aliases::for_group(group);
-                aliases.tables = tables.as_ref().map(|_| Default::default());
+                aliases.tables = tables.as_ref().map(|_| super::tables::Selection::new(kind));
                 if kind == GroupKind::Compute && tables.is_some()
                     && group.iter().any(|c| c.access.globally_coherent && super::array_uav::eligible(c))
                 {
@@ -324,7 +324,7 @@ impl Check {
             a.check_descriptor(&slot).map_err(|e| e.to_string())?;
         }
         if slot == Slot::NULL {
-            if aliases.tables.is_some() && super::array_uav::eligible(self) {
+            if aliases.tables.as_ref().is_some_and(|t| t.array_uav(self)) {
                 live.check_array_null(address, a)?;
             }
             return Ok(());
@@ -372,7 +372,7 @@ impl Check {
             let projection = match *ty {
                 Texture::TypeCubeArray if super::cube::eligible(self) => Some(Projection::Cube),
                 Texture::Type2D if super::slice::compatible(self, *dxgi) => Some(Projection::Array),
-                Texture::Type2D if super::array_uav::eligible(self) => Some(Projection::ArrayUav),
+                Texture::Type2D if tables.array_uav(self) => Some(Projection::ArrayUav),
                 Texture::Type2D if *dxgi == 42 && *whole_2d && *swizzle == SWIZZLE_IDENTITY
                     && self.r32 == Some(r32::Access::Sample) => Some(Projection::Float(generation)),
                 _ => None,

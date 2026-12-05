@@ -89,11 +89,18 @@ impl Plan {
         Ok(root)
     }
 
-    // Tags 10 and 11 both accept the private root and report execution.
-    // Earlier unmarked entries, mip and inactive contracts do not.
-    pub(in crate::metal) fn needs_indexed_expansion(&mut self) -> Result<bool, String> {
-        let (_, checks) = self.current_dispatch()?;
-        Ok(checks.iter().any(|c| c.access.guarded_index()))
+    // The expander patches only inline constants. Every command inherits
+    // the same table pointers, even when each has its own indexed report.
+    pub(in crate::metal) fn indirect_template(
+        &mut self,
+        root: u64,
+        image: Option<&[u8]>,
+    ) -> Result<(u64, bool), String> {
+        let (group, checks) = self.current_dispatch()?;
+        let template = super::tables::record_dispatch(group, checks, root, image)?;
+        // Only indexed entries have an indirect report contract. Mip and
+        // inactive entries must still admit every ordinary access.
+        Ok((template, checks.iter().any(|c| c.access.guarded_index())))
     }
 
     pub(in crate::metal) fn indexed_dispatches(

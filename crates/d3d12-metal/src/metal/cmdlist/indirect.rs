@@ -1436,9 +1436,17 @@ impl CommandList {
         };
         // A checked indexed dispatch needs the effective dimensions even
         // without patches or a count. Only the GPU knows if a command ran.
-        let checked_dispatch = native_compute
-            && self.native_checks.as_mut().ok_or("missing native indirect checks")?
-                .needs_indexed_expansion()?;
+        // Use one template for unpatched dispatches and as the source of
+        // GPU patches. Never install a submission-private address in the
+        // guest root state inherited by subsequent commands.
+        let (native_template, checked_dispatch) = if native_compute {
+            let root = self.flush_root(true)?;
+            let (template, checked) = self.native_checks.as_mut().ok_or("missing native indirect checks")?
+                .indirect_template(root, self.compute_root.argument_image())?;
+            (Some(template), checked)
+        } else {
+            (None, false)
+        };
         if checked_dispatch && (l.ib_offset.is_some() || !l.vb_offsets.is_empty()) {
             return Err("indexed compute cannot carry indirect vertex or index views".into());
         }
@@ -1460,7 +1468,9 @@ impl CommandList {
             let (out, roots, params) = {
                 let mut r = ring.lock().unwrap();
                 let root_state = if compute { &mut self.compute_root } else { &mut self.gfx_root };
-                let template = if root_state.rs.is_some() {
+                let template = if let Some(template) = native_template {
+                    template
+                } else if root_state.rs.is_some() {
                     if root_state.is_dirty() {
                         root_state.flush(&mut r)?
                     } else {
@@ -1705,7 +1715,10 @@ impl CommandList {
                 .compute_pso
                 .clone()
                 .ok_or("ExecuteIndirect dispatch without a compute PSO")?;
-            let root = self.flush_root(true)?;
+            let root = match native_template {
+                Some(template) => template,
+                None => self.flush_root(true)?,
+            };
             let e = if ei_cs_exact {
                 let mut scratch_uav = std::mem::take(&mut self.ib.ib_scratch_uav);
                 let mut scratch_read = std::mem::take(&mut self.ib.ib_scratch_read);

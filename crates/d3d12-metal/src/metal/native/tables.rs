@@ -58,10 +58,11 @@ pub(super) fn record_dispatch(
     root: u64,
     image: Option<&[u8]>,
 ) -> Result<u64, String> {
-    if !checks.iter().any(|c| cube::eligible(c) || array_uav::eligible(c)) {
+    let direct = group.kind == GroupKind::Compute;
+    if !checks.iter().any(|c| cube::eligible(c) || direct && array_uav::eligible(c)) {
         return Ok(root);
     }
-    if root == 0 || group.kind != GroupKind::Compute || group.tables.is_some() {
+    if root == 0 || (!direct && group.kind != GroupKind::IndirectCompute) || group.tables.is_some() {
         return Err("invalid private dispatch arguments".into());
     }
     // The final heap contents can change after Close. Reserve a private
@@ -127,11 +128,25 @@ impl Projection {
 // parameters may legitimately need different views of the same heap slot.
 #[derive(Default)]
 pub(super) struct Selection {
+    direct_compute: bool,
     slots: BTreeMap<u32, BTreeMap<u32, (Projection, u64)>>,
     pub(super) uint_loads: Vec<Generation>,
 }
 
 impl Selection {
+    pub(super) fn new(kind: GroupKind) -> Self {
+        Self {
+            direct_compute: kind == GroupKind::Compute,
+            ..Self::default()
+        }
+    }
+
+    // Reserving an indirect cube template must not opt unrelated UAVs
+    // into the direct dispatch interpretation or its explicit null rules.
+    pub(super) fn array_uav(&self, c: &Check) -> bool {
+        self.direct_compute && array_uav::eligible(c)
+    }
+
     pub(super) fn projects(&self, binding: Binding) -> bool {
         matches!(binding, Binding::Table { offset, .. } if self.slots.contains_key(&offset))
     }
