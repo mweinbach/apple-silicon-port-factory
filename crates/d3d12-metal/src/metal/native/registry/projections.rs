@@ -177,9 +177,9 @@ impl Pins {
         })
     }
 
-    // Both clamped paths apply an integral minimum before selecting either
-    // tap. An identical hardware minimum is then redundant. Only the fixed
-    // table path can ask for a different texture type.
+    // An identical integral hardware minimum is redundant. A fractional
+    // one could clamp the lower tap a second time after the shader split.
+    // Only the fixed table path can ask for a different texture type.
     pub(in crate::metal::native) fn sampled_view(
         &self,
         owner: usize,
@@ -200,7 +200,7 @@ impl Pins {
                 return Err("Metal view differs from the clamped SRV".into());
             }
             let floor = hardware_minimum(source);
-            if floor != 0. && floor.to_bits() != expected.min_lod_bits {
+            if floor != 0. && (floor.to_bits() != expected.min_lod_bits || floor.fract() != 0.) {
                 return Err("unexpected hardware minimum on clamped SRV".into());
             }
             match (source.textureType(), requested) {

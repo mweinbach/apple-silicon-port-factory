@@ -197,7 +197,8 @@ impl SamplePair {
             return Err("unexpected sampler selection for ResourceMinLODClamp".into());
         }
         let fact = c.sampler_fact(live, slot, Some(address))?;
-        slot.metadata = checked_limits(fact, slot, minimum)?;
+        check_limits(fact, slot, minimum as f32)?;
+        slot.metadata = raise_minimum(slot.metadata, minimum);
         c.access
             .check_descriptor(&slot)
             .map_err(|e| e.to_string())?;
@@ -258,7 +259,7 @@ fn clamped_view(
 // Only the greatest required floor matters when checking a sampler's
 // reach. The shader applies the individual image minimum at each sample.
 #[derive(Default)]
-pub(super) struct Limits(BTreeMap<(u128, ShaderStage, usize), u32>);
+pub(super) struct Limits(BTreeMap<(u128, ShaderStage, usize), f32>);
 
 // The caller verified a query-only heap row, a positive list of sampler
 // links or the legacy exclusive pair. Only the last edits a sampler table.
@@ -281,7 +282,14 @@ pub(super) fn admit(
         Kind::Texture2dArray { component: 9 } => Texture::Type2DArray,
         _ => return Err("invalid resource minimum type".into()),
     };
-    let minimum = relative_minimum(view.mips, f32::from_bits(slot.metadata as u32))?;
+    let absolute = f32::from_bits(view.min_lod_bits);
+    let minimum = relative_minimum(view.mips, absolute)?;
+    // A query only reads the original dimensions. Every sampled use,
+    // even one sharing that slot, must prove its own mip split. Old
+    // linked libraries folded the floor into a physical tap endpoint.
+    if absolute.fract() != 0. && !c.heap_dimensions && !c.access.fractional_lod {
+        return Err("fractional ResourceMinLODClamp requires a rebuilt native library".into());
+    }
     check_component(9, dxgi)?;
     match c.access.binding {
         Binding::Heap { .. } => {
@@ -319,7 +327,8 @@ pub(super) fn admit(
                     .as_mut()
                     .ok_or("missing private sample table")?;
                 if legacy {
-                    if tables.legacy_minimum.replace(minimum).is_some() {
+                    // The exclusive pair is integral only, checked above.
+                    if tables.legacy_minimum.replace(minimum as u32).is_some() {
                         return Err("multiple clamped sample selections".into());
                     }
                 } else if view.mips.0 != 0 {
@@ -380,7 +389,7 @@ impl Limits {
                     Some(t) => t.filter_slot(binding, slot)?,
                     None => slot,
                 };
-                checked_limits(fact, selected, minimum).map(|_| ())
+                check_limits(fact, selected, minimum)
             };
             match c.source {
                 Source::Static(ref saved) => {
@@ -405,11 +414,7 @@ impl Limits {
     }
 }
 
-fn checked_limits(
-    fact: super::views::SamplerFact,
-    slot: Slot,
-    minimum: u32,
-) -> Result<u64, String> {
+fn check_limits(fact: super::views::SamplerFact, slot: Slot, minimum: f32) -> Result<(), String> {
     if fact.border
         || slot.metadata >> 32 == 0
         || dxil_metal::native_dxil::sampler::exact((slot.metadata >> 32) as u32)
@@ -418,34 +423,34 @@ fn checked_limits(
             "ResourceMinLODClamp needs packed sampler limits without border addressing".into(),
         );
     }
-    Ok(raise_minimum(slot.metadata, minimum)?)
+    // Only the sampler is on a 1/64 grid. Compare the unrounded image
+    // bound. Even one float step beyond MaxLOD is unreachable here.
+    let hi = ((slot.metadata >> 44) & 4095) as f32 / 64.;
+    if minimum > hi {
+        return Err("ResourceMinLODClamp exceeds physical sampler MaxLOD".into());
+    }
+    Ok(())
 }
 
-fn relative_minimum((first, count): (u32, u32), absolute: f32) -> Result<u32, &'static str> {
-    if !absolute.is_finite() || absolute <= 0. || absolute.fract() != 0. {
-        return Err("nonzero texture ResourceMinLODClamp must be a positive integral level");
+fn relative_minimum((first, count): (u32, u32), absolute: f32) -> Result<f32, &'static str> {
+    if !absolute.is_finite() || absolute <= 0. {
+        return Err("nonzero texture ResourceMinLODClamp must be positive and finite");
     }
-    let relative = (absolute as u32).saturating_sub(first);
-    if relative >= count || relative > 31 {
+    // D3D11.3 §5.8.5. Even a fraction past the last level makes the
+    // interval empty, with format-dependent out-of-bounds behavior.
+    let relative = (absolute - first as f32).max(0.);
+    if count == 0 || relative > (count - 1).min(31) as f32 {
         return Err("ResourceMinLODClamp leaves no supported mip interval");
     }
     Ok(relative)
 }
 
-// The high word is authenticated against the physical sampler before this
-// step. Raise only its low 12 bits (1/64 levels). The original Metal sampler
-// still clamps every explicit tap. At an integer boundary no interpolation
-// interval straddles the new minimum. A fractional view floor would need a
-// different proof. D3D's resource clamp can override MaxLOD, but the original
-// Metal sampler cannot fetch that mip in that case.
-fn raise_minimum(metadata: u64, minimum: u32) -> Result<u64, &'static str> {
+// Exclusive legacy pair only. Reach has already been checked. An integer
+// boundary cannot cut a physical interpolation interval.
+fn raise_minimum(metadata: u64, minimum: u32) -> u64 {
     let lo = (metadata >> 32) & 4095;
-    let hi = (metadata >> 44) & 4095;
     let floor = lo.max(u64::from(minimum) * 64);
-    if floor > hi {
-        return Err("ResourceMinLODClamp exceeds physical sampler MaxLOD");
-    }
-    Ok((metadata & !(4095u64 << 32)) | (floor << 32))
+    (metadata & !(4095u64 << 32)) | (floor << 32)
 }
 
 #[cfg(test)]
@@ -453,17 +458,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resource_floor_precedes_mip_splitting_and_preserves_bias_and_filter() {
+    fn legacy_integral_floor_preserves_bias_and_filter() {
         let packed = 0xb87c0000_bf000000;
-        assert_eq!(raise_minimum(packed, 4), Ok(0xb87c0100_bf000000));
-        assert_eq!(
-            raise_minimum(0xa17c0160_00000000, 4),
-            Ok(0xa17c0160_00000000)
-        );
-        assert!(raise_minimum(0xa10ff000_00000000, 4).is_err());
-        assert_eq!(relative_minimum((2, 3), 4.), Ok(2));
-        assert_eq!(relative_minimum((2, 3), 1.), Ok(0));
-        for value in [0., -1., 2.5, 5., f32::INFINITY, f32::NAN] {
+        assert_eq!(raise_minimum(packed, 4), 0xb87c0100_bf000000);
+        assert_eq!(raise_minimum(0xa17c0160_00000000, 4), 0xa17c0160_00000000);
+    }
+
+    #[test]
+    fn keep_the_float_through_the_last_visible_level() {
+        assert_eq!(relative_minimum((2, 3), 4.), Ok(2.));
+        assert_eq!(relative_minimum((2, 3), 1.5), Ok(0.));
+        assert_eq!(relative_minimum((2, 3), 2.25), Ok(0.25));
+        assert_eq!(relative_minimum((2, 3), 2f32.next_up()), Ok(2f32.powi(-22)));
+        assert!(relative_minimum((2, 0), 2.).is_err());
+        assert!(relative_minimum((0, 1), 0.01).is_err());
+        for value in [0., -1., 4f32.next_up(), 5., f32::INFINITY, f32::NAN] {
             assert!(relative_minimum((2, 3), value).is_err());
         }
     }

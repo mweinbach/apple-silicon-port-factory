@@ -141,6 +141,65 @@ fn aniso() -> SamplerDesc {
     }
 }
 
+// On this ramp the answer is the LOD itself. A hardware fetch at an
+// arbitrary fractional endpoint loses low bits on Apple9. Exercise two
+// sampler rows reaching the same image and another image sharing one row.
+fn fractional(
+    q: &Queue,
+    d: &Draw,
+    p: &Arc<GraphicsPipeline>,
+    ib: &Resource,
+    two: &Resource,
+    one: &Resource,
+) {
+    let draw = |scale| d.heap_draw(p, ib, words(1, scale), &d.target);
+    let linear = SamplerDesc {
+        mip_lod_bias: -1.4,
+        max_anisotropy: 4,
+        ..aniso()
+    };
+    let limited = SamplerDesc {
+        min_lod: 0.25,
+        max_lod: 0.75,
+        ..linear
+    };
+    d.sampler(linear);
+    d.sampler_at(1, limited);
+    d.set(0, two, &array(0.));
+    d.set(1, two, &array(2.));
+    d.set(2, one, &single(0.));
+    let retry = draw(SMALL);
+    d.set(0, two, &array(0.75f32.next_up()));
+    d.refuse(q, &retry, "sampler slot 1: ResourceMinLODClamp exceeds");
+    let r = 0.375 + 1. / 1024.;
+    d.set(0, two, &array(r));
+    d.check(q, &retry, [r, 2., 0.25, r]);
+    d.set(0, two, &array(0.037_125));
+    d.set(2, one, &single(0.75));
+    d.check(q, &draw(SMALL), [0.037_125, 2., 0.75, 0.25]);
+
+    // Both physical endpoints lie inside one mip interval. A request
+    // above the image minimum still interpolates between those endpoints.
+    let biased = SamplerDesc {
+        mip_lod_bias: 0.5,
+        ..limited
+    };
+    d.sampler_at(1, biased);
+    d.set(0, two, &array(r));
+    d.check(q, &draw(SMALL), [r, 2., 0.75, 0.5]);
+
+    let point = SamplerDesc {
+        filter: 0,
+        max_anisotropy: 1,
+        ..linear
+    };
+    d.sampler(point);
+    d.sampler_at(1, point);
+    d.set(0, two, &array(0.5f32.next_down()));
+    d.set(1, two, &array(0.5));
+    d.check(q, &draw(SMALL), [0., 1., 1., 0.]);
+}
+
 fn levels(
     q: &Queue,
     d: &Draw,
@@ -316,7 +375,7 @@ fn invalid(
     d.set(0, two, &array(2.));
     descriptor::bump_desc_heap_range(d.heap.cpu_base, 24);
     d.refuse(q, &retry, "exact managed texture");
-    for m in [-1., 1.25, 7., f32::NAN, f32::INFINITY] {
+    for m in [-1., 6f32.next_up(), 7., f32::NAN, f32::INFINITY] {
         d.set(0, two, &array(m));
         d.refuse(q, &retry, "ResourceMinLODClamp");
     }
@@ -477,6 +536,7 @@ pub(super) fn run(q: &Queue) {
     let two = image(q, 2, false);
     let one = image(q, 1, false);
     let p = Arc::new(pipeline(VS, SAMPLES));
+    fractional(q, &d, &p, &ib, &two, &one);
     levels(q, &d, &p, &ib, &two, &one);
     consumers(q, &d, &ib, &two, &one);
     computed_indices(q, &d, &ib, &one);

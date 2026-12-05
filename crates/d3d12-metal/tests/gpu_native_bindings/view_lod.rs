@@ -351,8 +351,12 @@ pub(super) fn half_floor(q: &Queue) {
     d.set(0, &image, &view(2.));
     d.check(q, &late, [0.0625, -0.50048828125 * 0.25, 2., 3.]);
     let late = d.record(&p, 0., 1);
-    d.set(0, &image, &view(2.5));
+    d.set(0, &image, &view(3.01));
     d.refuse(q, &late, "ResourceMinLODClamp");
+    // Point mip selection after the fractional resource limit. Level
+    // two still wins over sampler MaxLOD zero. Level three is poison.
+    d.set(0, &image, &view(1.5));
+    d.check(q, &late, [0.0625, -0.50048828125 * 0.25, 2., 3.]);
 
     let biased = pipeline(VS, include_bytes!("../fixtures/packed_filter.bias.dxil"));
     assert_eq!(
@@ -395,7 +399,7 @@ pub(super) fn decoded_floor(q: &Queue, image: &Resource, fmt: u32, mid: [f32; 4]
     d.set(0, image, &view(2.));
     d.check(q, &late, next);
     let late = d.record(&p, 1., 0);
-    d.set(0, image, &view(1.5));
+    d.set(0, image, &view(2f32.next_up()));
     d.refuse(q, &late, "ResourceMinLODClamp");
 }
 
@@ -429,8 +433,10 @@ pub(super) fn packed_floor(q: &Queue) {
     d.set(0, &image, &view(2.));
     d.check(q, &late, [0., 1.984375 * 0.25, 2., 3.]);
     let late = d.record(&p, 0., 1);
-    d.set(0, &image, &view(2.5));
+    d.set(0, &image, &view(3f32.next_up()));
     d.refuse(q, &late, "ResourceMinLODClamp");
+    d.set(0, &image, &view(1.5));
+    d.check(q, &late, [0., 1.984375 * 0.25, 2., 3.]);
 
     // One texel per pixel in the shifted view gives LOD zero. The
     // instruction adds 0.75 and the sampler subtracts 0.25. Halfway
@@ -468,14 +474,19 @@ fn levels(q: &Queue, d: &Draw, p: &Arc<GraphicsPipeline>, two: &Resource, one: &
     d.check(q, &d.record(p, SMALL, 0), [4., 1., 64., 7.]);
     d.check(q, &d.record(p, SMALL, 7), [4., 1., 0., 7.]);
     let retry = d.record(p, SMALL, 2);
-    for floor in [-1., 3.5, 7., f32::NAN, f32::INFINITY] {
+    for floor in [-1., 6f32.next_up(), 7., f32::NAN, f32::INFINITY] {
         d.set(0, two, &array(floor));
         d.refuse(q, &retry, "ResourceMinLODClamp");
     }
     // The original first mip and slice remain the base. Test a floor within
     // the view, then one above its most detailed level in resource space.
-    d.set(0, two, &[2, 5, 0x1688, 0, 2, 4, 1, 1, 0, 4f32.to_bits()]);
-    d.check(q, &retry, [4., 1., 4., 4.]);
+    let off_grid = 4.037_125f32;
+    d.set(
+        0,
+        two,
+        &[2, 5, 0x1688, 0, 2, 4, 1, 1, 0, off_grid.to_bits()],
+    );
+    d.check(q, &retry, [off_grid, 1., 4., 4.]);
     d.set(0, two, &[2, 5, 0x1688, 0, 2, 4, 1, 1, 0, 1f32.to_bits()]);
     d.check(q, &d.record(p, SMALL, 0), [2., 1., 16., 4.]);
     d.set(0, one, &single(4.));
@@ -539,8 +550,12 @@ fn image_levels(q: &Queue, d: &Draw, two: &Resource, one: &Resource) {
     let retry = d.record(&p, SMALL, 0);
     d.set(0, two, &array(3.));
     d.refuse(q, &retry, "invalid clamped texture source");
-    d.set(0, two, &[2, 5, 0x1681, 0, 2, 4, 1, 1, 0, 4f32.to_bits()]);
-    d.check(q, &retry, [1., 4., 0., 0.]);
+    d.set(
+        0,
+        two,
+        &[2, 5, 0x1681, 0, 2, 4, 1, 1, 0, 4.125f32.to_bits()],
+    );
+    d.check(q, &retry, [1., 4.125, 0., 0.]);
 }
 
 fn other_users(q: &Queue, d: &Draw, two: &Resource, ordinary: &GraphicsPipeline) {

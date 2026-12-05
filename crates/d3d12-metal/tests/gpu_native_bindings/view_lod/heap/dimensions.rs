@@ -161,7 +161,7 @@ fn range(q: &Queue, d: &Draw, ib: &Resource) {
     d.refuse(q, &retry, "matching sampleable");
     d.set(0, &uint, &[42, 4, 0x1688, 0, 0, 2, 0, 1f32.to_bits()]);
     d.refuse(q, &retry, "incompatible numeric format");
-    for minimum in [-1., 1.25, 7., f32::INFINITY, f32::NAN] {
+    for minimum in [-1., 6f32.next_up(), 7., f32::INFINITY, f32::NAN] {
         d.set(0, &one, &single(minimum));
         d.refuse(q, &retry, "ResourceMinLODClamp");
     }
@@ -170,7 +170,10 @@ fn range(q: &Queue, d: &Draw, ib: &Resource) {
     shifted[5] = 6;
     d.set(0, &one, &shifted);
     d.refuse(q, &retry, "mip-zero view");
-    d.set(0, &one, &single(2.));
+    // The selected level two is still available at a minimum of 2.75.
+    // Its dimensions and the full count are both required (§22.4.14).
+    d.set(0, &one, &single(2.75));
+    d.set(1, &one, &single(2.75));
     d.check(q, &retry, [16., 16., 7., 1.]);
 
     // With no sampler links there is no linked sample stage check to

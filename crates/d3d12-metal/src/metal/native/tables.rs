@@ -181,7 +181,7 @@ impl Projection {
 struct Replacement {
     excluded: bool,
     view: Option<(Projection, u64)>,
-    minimum: Option<u32>,
+    minimum: Option<f32>,
     // Match the complete shared publication before substituting private
     // filter words. Sibling view and relative minimum edits follow this.
     filter: Option<(Slot, Slot)>,
@@ -275,7 +275,7 @@ impl Selection {
     pub(super) fn relative_minimum(
         &mut self,
         binding: Binding,
-        minimum: u32,
+        minimum: f32,
     ) -> Result<(), String> {
         if self
             .replacement(binding)?
@@ -431,7 +431,7 @@ impl Selection {
                             slot.texture_view_id = id;
                         }
                         if let Some(minimum) = replacement.minimum {
-                            let low = u64::from((minimum as f32).to_bits());
+                            let low = u64::from(minimum.to_bits());
                             slot.metadata = (slot.metadata & !u64::from(u32::MAX)) | low;
                         }
                     }

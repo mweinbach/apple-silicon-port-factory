@@ -219,9 +219,9 @@ fn gradients(q: &Queue, d: &Draw, ib: &Resource) {
     d.refuse(q, &retry, "exceeds physical sampler MaxLOD");
     d.sampler_at(1, clamp);
     d.set(1, &b, &view(5, 4, 3.5));
-    d.refuse(q, &retry, "positive integral level");
+    d.check(q, &retry, [1., 0.5, 1., 54.]);
     d.set(1, &b, &view(5, 4, 3.));
-    d.check(q, &retry, [1., 1., 1., 54.]);
+    d.check(q, &small(), [1., 1., 1., 54.]);
 
     // Keep b exactly at level three. The 16-texel square footprint on a
     // requests 4 - 0.5. Half of the white mip and half black must survive.
@@ -500,6 +500,9 @@ fn compute(q: &Queue, d: &Draw, tex: &Resource) {
     assert_eq!(read::<6>(&out), [GUARD; 6]);
     d.sampler(aniso());
     check(&late, 2., 4.);
+    d.set(0, tex, &array(2.037_125));
+    d.set(1, tex, &array(3.625));
+    check(&record(), 2.037_125, 3.625);
 }
 
 pub(super) fn run(q: &Queue) {
