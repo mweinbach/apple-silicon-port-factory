@@ -108,7 +108,11 @@ impl Operation {
             "Possible whole read t{reg} space {space} at step {}, heap {:#x}, owner {:#x} overlaps owner {:#x} at step {step}, Compute {:032x} {binding}{} space {} without a matching aliasing barrier",
             c.earlier.step, c.old.heap, c.old.owner, c.next.owner, check.key, check.access.register, check.access.space,
         );
-        args.require_empty(keep, context);
+        if let Some(watch) = args.require_empty(keep, context) {
+            // The complete empty contract remains installed unless both
+            // adjacent operations and all publication checks qualify.
+            self.consider_pair(step, c, *b, args, watch, keep);
+        }
         Ok(())
     }
 }

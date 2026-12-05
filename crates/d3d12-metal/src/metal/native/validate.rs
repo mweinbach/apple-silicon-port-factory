@@ -34,7 +34,9 @@ impl Plan {
         if let Some(e) = &self.error {
             return Err(e.clone());
         }
-        keep.begin_image_list();
+        keep.begin_image_list(self.checks_indirect_images && self.steps.iter().any(|s| {
+            matches!(s, Step::Group(g) if g.empty.as_ref().is_some_and(|a| a.proof.is_some()))
+        }));
         keep.copy_images.extend(self.copy_images.iter().cloned());
         keep.begin_depth_list(self);
         let point = self.render_load_point(cb);

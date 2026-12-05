@@ -28,7 +28,7 @@ impl IndexedBlock {
 
 impl Pins {
     pub(in crate::metal::native) fn exclude_volumes(
-        &self,
+        &mut self,
         views: &[(u32, Read<'_>)],
         blocked: &mut [Option<IndexedBlock>],
     ) -> Result<(), String> {
@@ -48,6 +48,9 @@ impl Pins {
                 ranges.push((p.range(Arc::as_ptr(owner) as usize), n));
             }
         }
+        // A masked candidate can consult Activity without leaving a
+        // storage contact. Do not choose a mask from just one pair outcome.
+        self.handoffs.check_pair_mask(&ranges);
         spans.exclude(&self.activity, ranges, blocked)
     }
 }

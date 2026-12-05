@@ -18,6 +18,8 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
+pub(super) mod pair;
+
 pub(super) fn checked(
     dxil: &[u8],
     root: &RootSignature,
@@ -47,7 +49,7 @@ pub(super) fn checked(
     {
         return Ok(None);
     }
-    let Some(proof) = TiledStores::from_dxil(dxil, root).map_err(|e| e.to_string())? else {
+    let Some(proof) = TiledStores::including_gathers(dxil, root).map_err(|e| e.to_string())? else {
         return Ok(None);
     };
     let proof = proof
@@ -60,7 +62,7 @@ pub(super) fn checked(
 // grids are independent of the discard's texture argument. Only the GPU
 // can open either grid on an exceptional transfer.
 #[repr(C)]
-#[derive(Default, Copy, Clone)]
+#[derive(Default, Copy, Clone, PartialEq, Eq)]
 struct Tiles {
     counts: [u32; 3],
     status: u32,
@@ -233,6 +235,7 @@ impl Plan {
         let start = self.color_start;
         let (g, checks, _) = self.current_dispatch()?;
         if g.kind != GroupKind::IndirectCompute
+            || proof.uses_gather()
             || g.tiles.is_some()
             || checks.len() != proof.bindings().len()
             || checks

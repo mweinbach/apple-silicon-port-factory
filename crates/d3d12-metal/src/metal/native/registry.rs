@@ -246,6 +246,7 @@ pub(super) struct Pins {
     pub(super) tile_arguments: Vec<Arc<super::tiles::Arguments>>,
     pub(super) empty_arguments: Vec<Arc<super::empty::Arguments>>,
     pub(super) tile_warnings: Vec<(usize, Arc<OnceLock<super::tiles::Notice>>)>,
+    pub(super) pair_notices: Vec<Arc<OnceLock<String>>>,
     pub(super) reports: Vec<Box<dyn super::guarded::Report>>,
     // A later operand or command list can still reject the entire batch.
     pub(super) handoff_warnings: Vec<String>,

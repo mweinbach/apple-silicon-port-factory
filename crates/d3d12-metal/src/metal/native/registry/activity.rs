@@ -125,6 +125,15 @@ impl Activity {
         Ok(())
     }
 
+    // A conditional shader access must not depend on, spend or preserve
+    // a grant on only one path. Do not infer a whole owner from fragments.
+    pub(super) fn uncontested(&self, r: Range) -> bool {
+        r.lo < r.hi
+            && self.overlaps(r.heap, r.lo, r.hi).all(|(&(_, lo), last)| {
+                lo == r.lo && last.end == r.hi && last.owner == r.owner && last.allowed.is_empty()
+            })
+    }
+
     pub(super) fn access(&mut self, r: Range) -> Result<(), String> {
         let Range {
             heap,

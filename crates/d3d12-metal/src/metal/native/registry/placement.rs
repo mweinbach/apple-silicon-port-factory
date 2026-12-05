@@ -175,6 +175,22 @@ struct Bound {
 }
 
 impl Spans {
+    // Only ordinary complete indirect groups can enter the pair. Include
+    // the actual argument read and every placed table input, even on zero.
+    pub(super) fn plain_ranges(&self) -> Option<Vec<Range>> {
+        (self.active.is_empty() && !self.has_nonstorage).then(|| {
+            self.bounds
+                .iter()
+                .map(|(&(heap, lo), b)| Range {
+                    heap,
+                    lo,
+                    hi: b.end,
+                    owner: b.owner,
+                })
+                .collect()
+        })
+    }
+
     pub(super) fn sole_operand(&self, r: Range) -> bool {
         self.bounds.get(&(r.heap, r.lo)).is_some_and(|b| {
             b.owner == r.owner && b.end == r.hi && b.accessed && !b.repeated

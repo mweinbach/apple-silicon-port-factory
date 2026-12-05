@@ -215,6 +215,20 @@ impl Contacts {
             .is_some_and(|events| events.iter().all(|&(r, _)| r != range))
     }
 
+    // After the reader neither possible owner can justify another
+    // contact. Other operands may be used in both branches by their
+    // original owner. Never carry a grant or switch an alias on one path.
+    pub(super) fn pair_suffix(&self, at: usize, target: Range, operands: &[Range]) -> bool {
+        self.events.get(at..).is_some_and(|events| {
+            events.iter().all(|&(r, usage)| {
+                !overlaps(r, target)
+                    && operands
+                        .iter()
+                        .all(|&other| !overlaps(r, other) || (r == other && usage != Use::Named))
+            })
+        })
+    }
+
     pub(super) fn touch(&mut self, r: Range) {
         if self.tracking {
             self.events.push((r, Use::Unknown));
@@ -589,6 +603,8 @@ impl Pins {
     pub(super) fn prepare_depth(
         &mut self,
         queue: Option<&QueueId>,
+        live: Option<&super::Registry>,
+        reserved: impl Fn(usize) -> bool,
     ) -> Result<Option<Commit>, String> {
         use std::sync::LazyLock;
         static HISTORY: LazyLock<Mutex<History>> = LazyLock::new(Default::default);
@@ -612,6 +628,21 @@ impl Pins {
         if fault.as_ref().is_some_and(|f| f.load(Ordering::Acquire)) {
             return Err("native queue lost after failed protected placement execution".into());
         }
+        history.flying.retain(Flight::outstanding);
+        // Try only under the common publication, live and flight locks.
+        // A pending overlap can disallow growth while two independent
+        // empty checks remain legal. Recheck the full union below.
+        self.select_pair(queue, live, reserved, |resize, protected| {
+            let pair = Images {
+                protected: true,
+                unbounded: false,
+            };
+            for f in &history.flying {
+                f.check(queue, &touched, protected, false, pair)?;
+                f.check_resizes(&[resize])?;
+            }
+            Ok(())
+        })?;
         let images = Images {
             protected: !self.handoffs.protected.is_empty(),
             // A wildcard alias barrier orders this queue and edits Activity
@@ -622,7 +653,6 @@ impl Pins {
         if touched.is_empty() && !self.depth.opaque && !images.unbounded {
             return Ok(None);
         }
-        history.flying.retain(Flight::outstanding);
         history
             .invalid
             .retain(|_, m| m.source.live().is_ok() && !(m.reset && m.last.result() == SUCCESS));
