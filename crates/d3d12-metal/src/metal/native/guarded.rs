@@ -72,7 +72,7 @@ impl Plan {
         let (group, checks) = self.current_dispatch()?;
         // A projected table changes an ordinary root pointer. Any execution
         // guards must refer to that same root for their ordinary accesses.
-        let root = super::cube::record(group, checks, root, image)?;
+        let root = super::tables::record_dispatch(group, checks, root, image)?;
         // A different root address alone cannot prove indexed replay.
         if checks.iter().any(|c| c.access.guarded_index()) {
             return indexed::record(group, checks, root);

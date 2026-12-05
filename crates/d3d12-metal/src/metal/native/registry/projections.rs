@@ -1,4 +1,4 @@
-//! Project the exact final SRV onto one mip or a compatible type. Cache siblings
+//! Project the exact final view onto one mip or a compatible type. Cache siblings
 //! with that publication. Its allocation lease pins every view and pool slot.
 use super::super::tables::Projection;
 use super::{device, view_pool, MtlTexture, Pins};
@@ -41,7 +41,7 @@ impl Pins {
         if relative >= mips.1 {
             return Err("projected mip outside the source view".into());
         }
-        self.sibling(owner, id, mips, slices, |source| {
+        self.sibling(owner, id, mips, slices, MTLTextureUsage::ShaderRead, |source| {
             if source.arrayLength() != slices.1 as usize {
                 return Err("mip source differs from the checked SRV slice range".into());
             }
@@ -60,7 +60,14 @@ impl Pins {
         expected: ViewKey,
         projection: Projection,
     ) -> Result<u64, String> {
-        self.sibling(owner, id, expected.mips, expected.slices, |source| {
+        let mut usage = MTLTextureUsage::ShaderRead;
+        if projection == Projection::ArrayUav {
+            if expected.mips.1 != 1 {
+                return Err("projected UAV must select a single mip".into());
+            }
+            usage |= MTLTextureUsage::ShaderWrite;
+        }
+        self.sibling(owner, id, expected.mips, expected.slices, usage, |source| {
             let ty = source.textureType();
             // Metal arrayLength counts cubes. The view creation API and
             // parentRelativeSlice count faces for both cube types.
@@ -70,7 +77,9 @@ impl Pins {
                 {
                     (source.pixelFormat(), Ty::TypeCube)
                 }
-                (Projection::Array, Ty::Type2D, (0, 1)) => (source.pixelFormat(), Ty::Type2DArray),
+                (Projection::Array | Projection::ArrayUav, Ty::Type2D, (0, 1)) => {
+                    (source.pixelFormat(), Ty::Type2DArray)
+                }
                 (Projection::Float(_), Ty::Type2D, (0, 1))
                     if source.pixelFormat() == Format::R32Uint && expected.mips == (0, 1) =>
                 {
@@ -84,9 +93,9 @@ impl Pins {
                 || source.pixelFormat().0 != expected.format
                 || source.swizzle() != unpack_swizzle(expected.swizzle)
                 || f32::from_bits(expected.min_lod_bits) != 0.
-                || !source.usage().contains(MTLTextureUsage::ShaderRead)
+                || !source.usage().contains(usage)
             {
-                return Err("Metal view differs from the projected SRV source".into());
+                return Err("Metal view differs from the projection source".into());
             }
             let (first, count) = expected.mips;
             Ok((format, target, NSRange::new(first as usize, count as usize)))
@@ -99,6 +108,7 @@ impl Pins {
         id: u64,
         mips: (u32, u32),
         slices: (u32, u32),
+        usage: MTLTextureUsage,
         target: impl FnOnce(&MtlTexture) -> Result<(Format, Ty, NSRange), String>,
     ) -> Result<u64, String> {
         let lease = self
@@ -119,7 +129,7 @@ impl Pins {
             || source.parentRelativeSlice() != slices.0 as usize
         {
             return Err(
-                "projection source differs from the checked SRV range or allocation".into(),
+                "projection source differs from the checked range or allocation".into(),
             );
         }
         let (format, ty, levels) = target(source)?;
@@ -139,6 +149,10 @@ impl Pins {
             .iter()
             .find(|v| v.format == format && v.ty == ty && v.levels == levels)
         {
+            // The same source ID can have an SRV and a UAV publication.
+            if !v.view.usage().contains(usage) {
+                return Err("cached Metal projection lacks required usage".into());
+            }
             v.pooled
         } else {
             let view = unsafe {
@@ -158,10 +172,13 @@ impl Pins {
                 || view.mipmapLevelCount() != levels.length
                 || view.parentRelativeSlice() != slices.0 as usize
                 || view.arrayLength() != source.arrayLength()
+                || view.sampleCount() != source.sampleCount()
+                || view.width() != (base.width() >> levels.location).max(1)
+                || view.height() != (base.height() >> levels.location).max(1)
                 || view.textureType() != ty
                 || view.pixelFormat() != format
                 || view.swizzle() != source.swizzle()
-                || !view.usage().contains(MTLTextureUsage::ShaderRead)
+                || !view.usage().contains(usage)
             {
                 return Err("Metal projection lost its view contract".into());
             }

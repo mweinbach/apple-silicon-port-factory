@@ -55,7 +55,7 @@ pub(super) enum View {
         // Implicit ID of the exact D32S8 view copied to the native pool.
         plane_source: Option<u64>,
         ordinary_depth: bool,
-        // The original SRV qualifies for an exact sibling of another type.
+        // Exact source shape and mapping for a sibling or shared array UAV.
         projection_swizzle: Option<u32>,
         readable: bool,
         whole_2d: bool,
@@ -296,6 +296,16 @@ pub(in crate::metal) fn note_texture(
             && t.textureType() == Texture::Type2D && slices == (0, 1)
         {
             super::slice::mapping(r.desc, desc, dxgi, mips).filter(|s| *s == swizzle)
+        } else if writable && matches!(ty, Texture::Type2D | Texture::Type2DArray)
+            && (ty != Texture::Type2D || t.textureType() == Texture::Type2D)
+        {
+            let words = desc.map(|d| std::array::from_fn(|i| {
+                u32::from_le_bytes(d[i * 4..i * 4 + 4].try_into().unwrap())
+            }));
+            super::array_uav::view_key(r.desc, words).and_then(|(format, key)| {
+                (format == dxgi && key.ty == ty.0 && key.format == fmt.0 && key.mips == mips
+                    && key.slices == slices && key.swizzle == swizzle).then_some(swizzle)
+            })
         } else {
             None
         };

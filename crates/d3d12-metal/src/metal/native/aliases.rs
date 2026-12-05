@@ -54,6 +54,7 @@ pub(super) struct Aliases {
     textures: bool,
     spans: Vec<(Space, u64, u64, Mode)>,
     pub(super) tables: Option<super::tables::Selection>,
+    pub(super) shared_arrays: Option<super::array_uav::Shared>,
     // Other readers can reach the same physical slots through different
     // root parameters. They still need the final writes for those slots.
     pub(super) indexed_slots: Vec<std::ops::Range<usize>>,
@@ -212,6 +213,7 @@ impl Aliases {
         let mut previous = Space::Buffer;
         let mut active: [Option<(u64, u64, Mode)>; 2] = [None; 2];
         for (space, lo, hi, next) in self.spans {
+            let next = self.shared_arrays.as_ref().map_or(next, |a| a.mode(next));
             if previous != space {
                 previous = space;
                 active = [None; 2];

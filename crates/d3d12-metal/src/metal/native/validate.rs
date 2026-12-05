@@ -62,6 +62,11 @@ impl Plan {
             keep.with_placements(complete, |keep| {
                 let mut aliases = Aliases::for_group(group);
                 aliases.tables = tables.as_ref().map(|_| Default::default());
+                if kind == GroupKind::Compute && tables.is_some()
+                    && group.iter().any(|c| c.access.globally_coherent && super::array_uav::eligible(c))
+                {
+                    aliases.shared_arrays = Some(Default::default());
+                }
                 aliases.indexed_slots = live.indexed_ranges(group, keep)?;
                 aliases.projection = projection.as_ref().map(super::mip::Selection::new);
                 aliases.inactive = inactive.as_deref().map(super::inactive::Selection::new);
@@ -318,6 +323,9 @@ impl Check {
             a.check_descriptor(&slot).map_err(|e| e.to_string())?;
         }
         if slot == Slot::NULL {
+            if aliases.tables.is_some() && super::array_uav::eligible(self) {
+                live.check_array_null(address, a)?;
+            }
             return Ok(());
         }
         match a.kind {
@@ -339,6 +347,7 @@ impl Check {
         }
         let (resource, view, source) = live.view(a.class, slot, exact, keep)?;
         let owner = std::sync::Arc::as_ptr(resource) as usize;
+        let mut projected_uav = None;
         if let (
             Some(generation),
             Some(tables),
@@ -362,13 +371,16 @@ impl Check {
             let projection = match *ty {
                 Texture::TypeCubeArray if super::cube::eligible(self) => Some(Projection::Cube),
                 Texture::Type2D if super::slice::compatible(self, *dxgi) => Some(Projection::Array),
+                Texture::Type2D if super::array_uav::eligible(self) => Some(Projection::ArrayUav),
                 Texture::Type2D if *dxgi == 42 && *whole_2d && *swizzle == SWIZZLE_IDENTITY
                     && self.r32 == Some(r32::Access::Sample) => Some(Projection::Float(generation)),
                 _ => None,
             };
             if let Some(projection) = projection {
-                let effective = if matches!(projection, Projection::Float(_)) { 41 } else { *dxgi };
-                format(self, a.kind.texture_component().unwrap(), effective, false, false)?;
+                if projection != Projection::ArrayUav {
+                    let effective = if matches!(projection, Projection::Float(_)) { 41 } else { *dxgi };
+                    format(self, a.kind.texture_component().unwrap(), effective, false, false)?;
+                }
                 let id = keep.retype(
                     owner,
                     slot.texture_view_id,
@@ -383,8 +395,14 @@ impl Check {
                     projection,
                 )?;
                 tables.insert(binding, projection, id)?;
-                aliases.texture(owner, *mips, *slices, Mode::Read);
-                return Ok(());
+                if projection == Projection::ArrayUav {
+                    // Only the dimension has changed. Apply normal UAV format,
+                    // device, coherence and overlap checks to the actual ID.
+                    projected_uav = Some(id);
+                } else {
+                    aliases.texture(owner, *mips, *slices, Mode::Read);
+                    return Ok(());
+                }
             }
         }
         let words = self.words(Some(&slot));
@@ -427,6 +445,7 @@ impl Check {
                     dxgi,
                     depth,
                     plane_source,
+                    projection_swizzle,
                     ordinary_depth,
                     readable,
                     whole_2d,
@@ -445,7 +464,7 @@ impl Check {
                     | (Kind::Texture3d { .. }, Texture::Type3D)
                     | (Kind::TextureCube { .. }, Texture::TypeCube)
                     | (Kind::TextureCubeArray { .. }, Texture::TypeCubeArray)
-            ) || (!*depth && plane_source.is_none()
+            ) || projected_uav.is_some() || (!*depth && plane_source.is_none()
                 && matches!((kind, *ty),
                     (Kind::Texture2d { .. }, Texture::Type2DArray)
                     | (Kind::Texture2dArray { .. }, Texture::Type2D))
@@ -501,7 +520,8 @@ impl Check {
                         .map_err(|e| e.to_string())?;
                 }
 
-                let exact_rw = *read_write_source == Some(source.texture_view_id);
+                let exact_rw = projected_uav.is_none() && *read_write_source == Some(source.texture_view_id);
+                let texture_id = projected_uav.unwrap_or(slot.texture_view_id);
                 let mode = if a.globally_coherent {
                     if !self.needs_read_write {
                         return Err("unproved device-coherent texture access".into());
@@ -510,21 +530,26 @@ impl Check {
                     // views. Don't mix atomic and ordinary accesses even
                     // through the same coherent texture ID.
                     if a.atomic {
-                        Mode::CoherentAtomicTexture(slot.texture_view_id)
+                        Mode::CoherentAtomicTexture(texture_id)
                     } else {
-                        Mode::CoherentTexture(slot.texture_view_id)
+                        Mode::CoherentTexture(texture_id)
                     }
                 } else if a.raster_ordered {
                     Mode::Ordered(binding)
                 } else if a.atomic {
-                    Mode::AtomicTexture(slot.texture_view_id)
+                    Mode::AtomicTexture(texture_id)
                 } else if self.needs_read_write && exact_rw {
                     Mode::ReadWriteTexture(binding)
                 } else if a.class == Class::Uav {
-                    Mode::TextureUav(slot.texture_view_id, self.stage)
+                    Mode::TextureUav(texture_id, self.stage)
                 } else {
                     Mode::Read
                 };
+                if let Some(shared) = &mut aliases.shared_arrays {
+                    if matches!(mode, Mode::TextureUav(..) | Mode::CoherentTexture(_)) {
+                        shared.note(self, texture_id, exact.filter(|_| projection_swizzle.is_some()));
+                    }
+                }
                 match &mut aliases.projection {
                     Some(p) if a.mip_guard.is_some() && mode == Mode::Read && !*depth => {
                         p.view(owner, slot.texture_view_id, *mips, *slices)?;
