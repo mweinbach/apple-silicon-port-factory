@@ -288,7 +288,7 @@ pub(in crate::metal) fn note_texture(
         };
         let clamp = slot(bytes).metadata as u32;
         let projection_swizzle = if !writable && !depth && !combined
-            && f32::from_bits(clamp) != 0.
+            && (f32::from_bits(clamp) != 0. || ty == Texture::Type2DArray && slices.1 == 1)
             && (ty == Texture::Type2DArray
                 || ty == Texture::Type2D && t.textureType() == Texture::Type2D && slices == (0, 1))
         {

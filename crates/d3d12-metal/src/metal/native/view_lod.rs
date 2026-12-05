@@ -133,7 +133,7 @@ impl SamplePair {
         else {
             return Err("ResourceMinLODClamp needs an exact readable color view".into());
         };
-        if !slice::compatible(c, dxgi) {
+        if slice::compatible(c, dxgi) != Some(Projection::Array) {
             return Err("incompatible ResourceMinLODClamp sample".into());
         }
         check_component(9, dxgi)?;
