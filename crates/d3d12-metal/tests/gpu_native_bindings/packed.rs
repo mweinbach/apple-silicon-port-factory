@@ -6,6 +6,8 @@ use objc2_metal::{MTLDevice, MTLReadWriteTextureTier as Tier};
 const CS: &[u8] = include_bytes!("../fixtures/packed_rw.cs.dxil");
 #[path = "packed/split.rs"]
 mod split;
+#[path = "packed/volume.rs"]
+mod volume;
 
 fn pack(r: u32, g: u32, b: u32) -> u32 {
     r | (g << 11) | (b << 22)
@@ -25,20 +27,24 @@ fn reference() {
 fn native() {
     let q = Queue::new(ListType::Direct, "packed native").unwrap();
     let cache = d3d12_metal::metal::pipeline::pso_cache().unwrap();
-    if env::var("PORT_SHADER_BACKEND").as_deref() == Ok("cache-only") {
+    let cached = env::var("PORT_SHADER_BACKEND").as_deref() == Ok("cache-only");
+    // Instrumented pipelines cannot supply a reusable Metal archive.
+    let instrumented = env::var("MTL_SHADER_VALIDATION").as_deref() == Ok("1");
+    if cached && !instrumented {
         dxil_metal::pso_cache::run_archive_only(|| run(&q, true));
-        let shaders = ShaderPipeline::global().unwrap().stats();
-        assert_eq!(shaders.compiles, 0);
-        assert!(shaders.disk_hits >= 2);
         assert_eq!(cache.stats().compiles, 0);
-        assert!(cache.stats().archive_hits >= 2);
-        eprintln!("{} shader disk hits, zero conversions", shaders.disk_hits);
+        assert!(cache.stats().archive_hits >= 3);
     } else {
         run(&q, true);
-        // Instrumented pipelines cannot supply a reusable Metal archive.
-        if env::var("MTL_SHADER_VALIDATION").as_deref() != Ok("1") {
+        if !instrumented {
             cache.flush().unwrap();
         }
+    }
+    if cached {
+        let shaders = ShaderPipeline::global().unwrap().stats();
+        assert_eq!(shaders.compiles, 0);
+        assert!(shaders.disk_hits >= 3);
+        eprintln!("{} shader disk hits, zero conversions", shaders.disk_hits);
     }
     eprintln!("{:?}", cache.stats());
     converters::assert_no_converters();
@@ -52,6 +58,7 @@ pub(super) fn run(q: &Queue, native: bool) {
     for format in [26, 16] {
         split::run(q, native, format, false);
         split::run(q, native, format, true);
+        volume::run(q, native, format);
     }
 }
 

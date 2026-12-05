@@ -18,25 +18,35 @@ use objc2_metal::{
 };
 use std::sync::OnceLock;
 
-// Called only after the ordinary UAV checks (including plane, range, usage
-// and allocation flags). A default 2D UAV selects mip zero. For an explicit
-// UAV require the same typed format and the exact D3D12_TEX2D_UAV tuple.
+// Called after the ordinary UAV checks, including usage, the 2D plane
+// and the 3D W range. A volume mip has one Metal slice. D3D's FirstWSlice
+// must be zero and WSize must cover its entire depth (or be UINT_MAX).
 // Remember the actual view copied to the pool, including for a whole image.
-pub(super) fn source(r: &Resource, desc: Option<&[u8; 40]>, dxgi: u32, mip: u32) -> Option<u64> {
+pub(super) fn source(
+    r: &Resource,
+    desc: Option<&[u8; 40]>,
+    dxgi: u32,
+    ty: Texture,
+    mip: u32,
+) -> Option<u64> {
     if !matches!(dxgi, 16 | 26)
         || r.desc.Format != dxgi
-        || r.desc.Dimension != dim::TEXTURE2D
-        || r.desc.DepthOrArraySize != 1
         || r.desc.SampleCount != 1
+        || r.desc.SampleQuality != 0
     {
         return None;
     }
+    let dimension = match (ty, r.desc.Dimension, r.desc.DepthOrArraySize) {
+        (Texture::Type2D, dim::TEXTURE2D, 1) => 4,
+        (Texture::Type3D, dim::TEXTURE3D, 1..) => 8,
+        _ => return None,
+    };
     match desc {
         Some(d) => {
             let words = std::array::from_fn(|i| {
                 u32::from_le_bytes(d[4 * i..4 * i + 4].try_into().unwrap())
             });
-            if words != [dxgi, 4, mip, 0] {
+            if words != [dxgi, dimension, mip, 0] {
                 return None;
             }
         }
@@ -45,16 +55,17 @@ pub(super) fn source(r: &Resource, desc: Option<&[u8; 40]>, dxgi: u32, mip: u32)
     }
     let t = r.texture()?;
     let fmt = format::info(dxgi).mtl;
-    if t.textureType() != Texture::Type2D
+    if t.textureType() != ty
         || t.pixelFormat() != fmt
         || t.width() as u64 != r.desc.Width
         || t.height() != r.desc.Height as usize
+        || t.depth() != r.desc.depth() as usize
         || t.mipmapLevelCount() != r.desc.mip_levels() as usize
         || t.arrayLength() != 1
     {
         return None;
     }
-    let view = r.texture_view(fmt, Texture::Type2D, (mip, 1), (0, 1))?;
+    let view = r.texture_view(fmt, ty, (mip, 1), (0, 1))?;
     let id = mtl_tex_id(&view);
     if id != mtl_tex_id(t)
         && view
@@ -63,7 +74,7 @@ pub(super) fn source(r: &Resource, desc: Option<&[u8; 40]>, dxgi: u32, mip: u32)
     {
         return None;
     }
-    (view.textureType() == Texture::Type2D
+    (view.textureType() == ty
         && view.pixelFormat() == fmt
         && view.sampleCount() == 1
         && view
@@ -75,7 +86,8 @@ pub(super) fn source(r: &Resource, desc: Option<&[u8; 40]>, dxgi: u32, mip: u32)
         && view.parentRelativeSlice() == 0
         && view.arrayLength() == 1
         && view.width() == (t.width() >> mip).max(1)
-        && view.height() == (t.height() >> mip).max(1))
+        && view.height() == (t.height() >> mip).max(1)
+        && view.depth() == (t.depth() >> mip).max(1))
     .then_some(id)
 }
 
@@ -105,7 +117,10 @@ pub(super) fn admit(
     if !exact_view
         || !check.needs_read_write
         || a.class != Class::Uav
-        || a.kind != (ResourceKind::Texture2d { component: 9 })
+        || !matches!(
+            a.kind,
+            ResourceKind::Texture2d { component: 9 } | ResourceKind::Texture3d { component: 9 }
+        )
         || !matches!(a.binding, Binding::Table { .. })
         || a.count != Some(1)
         || !(a.texel_load || a.write)
@@ -116,7 +131,7 @@ pub(super) fn admit(
         || a.raster_ordered
         || a.globally_coherent
     {
-        return Err(format!("unverified {format} read_write access (requires an exact single-mip 2D float UAV in one table slot with a load or store)"));
+        return Err(format!("unverified {format} read_write access (requires an exact single-mip 2D or full-depth 3D float UAV in one table slot with a load or store)"));
     }
     // Query the execution device, including on a cache-only player. A
     // captured device string or the package builder's GPU proves nothing

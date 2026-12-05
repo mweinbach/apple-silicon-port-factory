@@ -582,7 +582,7 @@ fn format(
         });
         if a.raster_ordered {
             can_load |= super::ordered::admit(check, dxgi, qualified_view, tier)?;
-        } else if matches!(a.kind, Kind::Texture2d { .. }) {
+        } else if matches!(a.kind, Kind::Texture2d { .. } | Kind::Texture3d { .. }) {
             can_load |= super::read_write::admit(check, dxgi, qualified_view, tier)?;
         }
         if !can_load

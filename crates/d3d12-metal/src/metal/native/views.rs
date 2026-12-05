@@ -320,8 +320,8 @@ pub(in crate::metal) fn note_texture(
                 && t.pixelFormat() == fmt
                 && t.mipmapLevelCount() == 1
                 && t.usage().contains(Usage::ShaderRead),
-            read_write_source: if writable && ty == Texture::Type2D && slices == (0, 1) {
-                super::read_write::source(r, desc, dxgi, mips.0)
+            read_write_source: if writable && slices == (0, 1) {
+                super::read_write::source(r, desc, dxgi, ty, mips.0)
             } else {
                 None
             },
