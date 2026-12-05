@@ -1000,7 +1000,7 @@ mod tests {
             il::ResourceAccess { write: true, ..b.clone() },
             il::ResourceAccess { guarded_raw: true, ..b.clone() },
             il::ResourceAccess { inactive: Some(il::inactive::Guard {
-                offset: 8, index: 2, word: 0, zero: true,
+                group: 0, offset: 8, index: 2, word: 0, predicate: Predicate::Zero,
             }), ..b },
         ] {
             assert!(decode(&encode(vec![a.clone(), bad])).is_err());
