@@ -66,6 +66,7 @@ pub(in crate::metal) fn checked(
 pub(in crate::metal) struct Pipeline {
     pub(in crate::metal) proof: Option<DispatchUses>,
     pub(in crate::metal) stores: Option<Arc<dxil_metal::native_dxil::ImageStores>>,
+    pub(in crate::metal) tiles: Option<Arc<dxil_metal::native_dxil::TiledStores>>,
     shader: Arc<CompiledShader>,
     pso: Retained<MtlComputePipeline>,
     root: u128,
@@ -79,10 +80,19 @@ impl Pipeline {
     ) -> Result<Option<Box<Self>>, String> {
         let proof = checked(dxil, rs, shader)?;
         let stores = super::handoff::checked(dxil, rs, shader)?;
-        Ok((proof.is_some() || stores.is_some()).then(|| {
+        let tiles = super::tiles::checked(dxil, rs, shader)?;
+        // A possible earlier reader needs no coordinate proof. Keep its
+        // original PSO, root and shader together for the late alias check.
+        let reader = matches!(&shader.native_bindings, Some(NativeBindings::Dxil(rows))
+            if shader.producer == ShaderProducer::NativeDxil
+                && rows.iter().any(eligible)
+                && rows.iter().any(|a| a.class == Class::Uav && a.write)
+                && super::registry::strict_native());
+        Ok((proof.is_some() || stores.is_some() || tiles.is_some() || reader).then(|| {
             Box::new(Self {
                 proof,
                 stores,
+                tiles,
                 shader: shader.clone(),
                 pso: pso.clone(),
                 root: rs.hash(),
@@ -90,11 +100,23 @@ impl Pipeline {
         }))
     }
 
+    fn identifies(&self, p: &ComputePipeline) -> bool {
+        Arc::ptr_eq(&self.shader, &p.shader)
+            && std::ptr::eq(&*self.pso, &*p.pso)
+            && self.root == p.rs.hash()
+            && p.tbuf_spec.is_none()
+    }
+
+    pub(in crate::metal) fn plain_image_dispatch(&self, p: &ComputePipeline) -> bool {
+        self.identifies(p)
+            && matches!(p.shader.reflection.info, dxil_metal::StageInfo::Compute { threadgroup_size }
+                if threadgroup_size == p.threadgroup)
+    }
+
     pub(in crate::metal) fn check(&self, p: &ComputePipeline) -> Result<(), String> {
-        if !Arc::ptr_eq(&self.shader, &p.shader)
-            || !std::ptr::eq(&*self.pso, &*p.pso)
-            || self.root != p.rs.hash()
-            || p.tbuf_spec.is_some()
+        // Retaining a potential reader alone changes no ordinary admission.
+        if (self.proof.is_some() || self.stores.is_some() || self.tiles.is_some())
+            && !self.identifies(p)
         {
             return Err("dispatch axis proof no longer identifies this compute pipeline".into());
         }

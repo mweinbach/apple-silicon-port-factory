@@ -1,8 +1,9 @@
-//! A separate, warned compatibility decision for fresh opaque images.
+//! Separate, warned compatibility decisions for opaque images.
 //! Keep the original Activity error pending only for one exact, ungranted
 //! predecessor. All ordinary descriptor, residency, simultaneous and later
 //! ordered checks still run. No state transition creates an alias grant.
 use super::super::{handoff::Arguments, record::Check};
+use super::super::tiles::Arguments as TileArguments;
 use super::{Activity, Pins, Range, Resident, View};
 use crate::types::{dim, heap_type, resource_flags as flags, ResourceDesc};
 use dxil_metal::{
@@ -17,6 +18,8 @@ use std::{
         Arc, Mutex, Weak,
     },
 };
+
+mod tiles;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::metal::native) struct Image {
@@ -62,6 +65,9 @@ pub(super) struct Earlier {
     step: usize,
     image: Image,
     write: bool,
+    // A possible indirect read may only feed the independently guarded
+    // tiled path. It never establishes a direct handoff or an input writer.
+    indirect_read: Option<(u32, u32)>,
 }
 
 #[derive(Clone, Copy)]
@@ -83,6 +89,8 @@ struct Conflict {
 #[derive(Default)]
 pub(super) struct Operation {
     candidate: bool,
+    indirect: bool,
+    list: Option<(usize, Slot)>,
     pub(super) first: HashMap<usize, bool>,
     images: Vec<Bound>,
     cbvs: Vec<(usize, Slot)>,
@@ -96,7 +104,8 @@ impl Operation {
     // simultaneous range. No two different owners can enter here together
     // for any of these bytes. Preserve the ordinary error for every decline.
     pub(super) fn access(&mut self, activity: &mut Activity, r: Range) -> Result<(), String> {
-        let prior = self.candidate.then(|| activity.covering_image(r)).flatten();
+        let prior = self.candidate.then(|| activity.covering_image(r)).flatten()
+            .filter(|(_, e)| e.indirect_read.is_some() == self.indirect);
         match (activity.access(r), prior) {
             (Ok(()), Some((old, e))) if old == r && e.write => {
                 self.writers.insert(old.owner, e);
@@ -115,8 +124,7 @@ impl Operation {
         }
     }
 
-    fn qualify(&self, args: &Arc<Arguments>, keep: &mut Pins) -> Result<(), String> {
-        let rows = args.proof.bindings();
+    fn distinct_images(&self, rows: &[dxil_metal::native_dxil::ResourceAccess]) -> Result<(), String> {
         // Require ordinary, positively identified views even for inputs
         // a different, guarded rendering path could legally omit.
         let textures = rows
@@ -132,6 +140,12 @@ impl Operation {
         {
             return Err("requires distinct tracked whole image bindings".into());
         }
+        Ok(())
+    }
+
+    fn qualify(&self, args: &Arc<Arguments>, keep: &mut Pins) -> Result<(), String> {
+        let rows = args.proof.bindings();
+        self.distinct_images(rows)?;
         let stores = args.proof.stores();
         // Do not introduce an initialization solely for a branch that
         // might never execute. Require a definite store to an independently
@@ -252,7 +266,7 @@ impl Pins {
         self.activity.begin_list();
     }
 
-    pub(in crate::metal::native) fn begin_images(&mut self, group: &[Check], candidate: bool) {
+    pub(in crate::metal::native) fn begin_images(&mut self, group: &[Check], candidate: bool, indirect: bool) {
         let Some(spans) = &mut self.dispatch else {
             return;
         };
@@ -275,14 +289,15 @@ impl Pins {
                 // reporting still run. It cannot supply either endpoint.
                 && (a.mip_guard.is_none() || (!candidate && a.class == Class::Srv))
                 && c.axis == super::super::axis::Use::Ordinary
-                && matches!(
+                && (matches!(
                     a.kind,
                     Kind::Sampler
                         | Kind::ConstantBuffer { .. }
                         | Kind::Texture2d { .. }
                         | Kind::Texture2dArray { .. }
                         | Kind::Texture3d { .. }
-                )
+                ) || (indirect && a.class == Class::Srv && a.read && !a.write
+                    && matches!(a.kind, Kind::Structured { stride: 4 })))
         }) && group
             .iter()
             .any(|c| c.access.class == Class::Srv && c.access.read)
@@ -292,6 +307,7 @@ impl Pins {
         {
             spans.images = Some(Box::new(Operation {
                 candidate,
+                indirect,
                 ..Default::default()
             }));
         }
@@ -321,6 +337,10 @@ impl Pins {
             return;
         };
         if c.access.mip_guard.is_some() {
+            return;
+        }
+        if op.indirect && op.candidate && matches!(view, View::Structured(4)) {
+            op.list = Some((c.row, source));
             return;
         }
         let View::Texture {
@@ -361,6 +381,7 @@ impl Pins {
         &mut self,
         step: usize,
         args: Option<&Arc<Arguments>>,
+        tiles: Option<&Arc<TileArguments>>,
         group: &[Check],
     ) -> Result<(), String> {
         let Some(op) = self.dispatch.as_mut().and_then(|s| s.images.take()) else {
@@ -370,8 +391,12 @@ impl Pins {
             op.prepare_witness(args, self);
         }
         if let Some(first) = op.pending.first() {
-            let args = args.ok_or("missing ordered image arguments")?;
-            op.qualify(args, self).map_err(|why| {
+            let result = match (op.indirect, args, tiles) {
+                (false, Some(args), None) => op.qualify(args, self),
+                (true, None, Some(tiles)) => op.qualify_tiles(tiles, self),
+                _ => Err("missing ordered image arguments".into()),
+            };
+            result.map_err(|why| {
                 let reason = format!("{} (image handoff declined: {why})", first.error);
                 match op
                     .images
@@ -383,6 +408,10 @@ impl Pins {
                     None => format!("native descriptor admission: {reason}"),
                 }
             })?;
+        }
+        if op.indirect {
+            self.remember_tile_reads(step, group, &op);
+            return Ok(());
         }
         // Only actual, nonempty direct dispatches can get here with a
         // checked store plan. Record even an ordinary non-conflicting
@@ -409,6 +438,7 @@ impl Pins {
                     step,
                     image: b.image,
                     write: b.write,
+                    indirect_read: None,
                 },
             );
         }
@@ -472,7 +502,13 @@ impl Pins {
                 if let Some(warning) = self.invalidations.check(
                     *id, owner.submitted.load(Ordering::Relaxed), queue,
                 )? {
-                    self.handoff_warnings.push(warning);
+                    // An indirect transfer may still be suppressed by
+                    // the GPU. Report both facts together only on success.
+                    if let Some((_, notice)) = self.tile_warnings.iter().find(|(key, _)| key == id) {
+                        notice.set(warning).map_err(|_| "duplicate tiled transfer")?;
+                    } else {
+                        self.handoff_warnings.push(warning);
+                    }
                 }
             }
             let lease = Arc::new(Reservation {
@@ -534,6 +570,7 @@ mod tests {
                 volume: false,
             },
             write: false,
+            indirect_read: None,
         };
         let start = || {
             let mut a = Activity::default();

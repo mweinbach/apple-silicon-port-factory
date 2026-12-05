@@ -25,6 +25,7 @@ pub(super) mod slice;
 mod storage;
 mod submission;
 mod tables;
+mod tiles;
 mod typed_buffer;
 mod validate;
 mod view_lod;
@@ -67,6 +68,8 @@ pub(super) enum GroupKind {
 pub(super) struct Group {
     pub(super) direct: bool,
     pub(super) handoff: Option<std::sync::Arc<handoff::Arguments>>,
+    pub(super) plain_indirect: bool,
+    pub(super) tiles: Option<std::sync::Arc<tiles::Arguments>>,
     pub(super) end: usize,
     pub(super) input_end: usize,
     pub(super) kind: GroupKind,
@@ -93,6 +96,8 @@ pub(super) struct Plan {
     // observations never replace ordered Step::Access validation.
     pub(super) encoded_clears: Vec<ClearWrite>,
     pub(super) has_direct: bool,
+    pub(super) has_plain_indirect: bool,
+    pub(super) has_tiles: bool,
     // A possible color reader must follow the last opaque scaler pass,
     // including any split into a new Metal command buffer.
     pub(super) color_start: usize,

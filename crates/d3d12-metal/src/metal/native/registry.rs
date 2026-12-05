@@ -81,7 +81,7 @@ pub(in crate::metal) fn native_sampler_layout() -> bool {
     strict_native()
 }
 
-fn strict_native() -> bool {
+pub(super) fn strict_native() -> bool {
     if let Some(bundle) = dxil_metal::precompiled::active() {
         return bundle.policy() == CompilerPolicy::Native;
     }
@@ -223,6 +223,8 @@ pub(super) struct Pins {
     pub(super) roots: Vec<Arc<super::mip::Arguments>>,
     pub(super) inactive: Vec<Arc<super::inactive::Arguments>>,
     pub(super) image_arguments: Vec<Arc<super::handoff::Arguments>>,
+    pub(super) tile_arguments: Vec<Arc<super::tiles::Arguments>>,
+    pub(super) tile_warnings: Vec<(usize, Arc<std::sync::OnceLock<String>>)>,
     pub(super) reports: Vec<Box<dyn super::guarded::Report>>,
     // A later operand or command list can still reject the entire batch.
     pub(super) handoff_warnings: Vec<String>,

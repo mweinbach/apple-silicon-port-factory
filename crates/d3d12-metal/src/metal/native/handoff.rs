@@ -75,12 +75,23 @@ struct Origin {
 }
 #[repr(C)]
 #[derive(Default, Copy, Clone)]
-struct Discard {
+pub(super) struct Discard {
     counts: [u32; 3],
     reserved: u32,
     target: u64,
     width: u32,
     height: u32,
+}
+impl Discard {
+    pub(super) fn new(target: u64, width: u32, height: u32) -> Self {
+        Self {
+            counts: [width.div_ceil(8), height.div_ceil(8), 1],
+            reserved: 0,
+            target,
+            width,
+            height,
+        }
+    }
 }
 const _: () = assert!(
     size_of::<Origin>() == 72
@@ -204,13 +215,7 @@ impl Arguments {
                 .cast::<Discard>()
                 .as_ptr()
                 .add(n)
-                .write(Discard {
-                    counts: [width.div_ceil(8), height.div_ceil(8), 1],
-                    reserved: 0,
-                    target,
-                    width,
-                    height,
-                });
+                .write(Discard::new(target, width, height));
         }
         Ok(())
     }

@@ -37,11 +37,14 @@ impl Plan {
         let trace_colors = self.steps.iter().any(|s| matches!(s, Step::ColorClear(_)));
         let trace_images = trace_colors
             || self.steps.iter().any(|s| matches!(s, Step::Group(g) if g.handoff.is_some()));
+        let mut trace_tiles = self.has_tiles && self.rays.is_empty();
         let mut color_start = 0;
         for (ordinal, step) in self.steps.iter().enumerate() {
             let &Group {
                 direct,
                 ref handoff,
+                plain_indirect,
+                ref tiles,
                 end,
                 input_end,
                 kind,
@@ -81,6 +84,7 @@ impl Plan {
                 && group.iter().all(|c| c.access.kind != Kind::AccelerationStructure);
             if !complete {
                 color_start = ordinal + 1;
+                trace_tiles = false;
             }
             keep.with_placements(complete, |keep| {
                 if let Some(args) = handoff {
@@ -92,11 +96,21 @@ impl Plan {
                     // covers disabled kernels in ordinary, nonconflicting work.
                     keep.image_arguments.push(args.clone());
                 }
+                if let Some(args) = tiles {
+                    if !plain_indirect || kind != GroupKind::IndirectCompute {
+                        return Err("incomplete tiled image dispatch".into());
+                    }
+                    args.ordinary(inputs, keep)?;
+                }
                 if trace_images && direct && inputs.is_empty() {
-                    keep.begin_images(group, handoff.is_some());
+                    keep.begin_images(group, handoff.is_some(), false);
                     if trace_colors && self.rays.is_empty() {
                         keep.begin_color_reads(ordinal, group);
                     }
+                } else if trace_tiles && plain_indirect && projection.is_none()
+                    && inactive.is_none() && indexed.is_none() && line_heap.is_none()
+                {
+                    keep.begin_images(group, tiles.is_some(), true);
                 }
                 let mut aliases = Aliases::for_group(group);
                 // Both dispatch paths record the final tables. The indirect
@@ -140,7 +154,13 @@ impl Plan {
                     args.publish(group, live, &mut aliases, keep, pages)?;
                 }
                 if let Some(args) = tables {
-                    aliases.tables.take().ok_or("missing private table selection")?
+                    let selected = aliases.tables.take().ok_or("missing private table selection")?;
+                    if trace_tiles && plain_indirect
+                        && group.iter().any(|c| selected.projects(c.access.binding))
+                    {
+                        keep.exclude_projected_tiles()?;
+                    }
+                    selected
                         .publish(args, &self.roots, group, live, keep)
                         .map_err(|e| format!("native descriptor admission: {e}"))?;
                 }
@@ -169,7 +189,7 @@ impl Plan {
                     ),
                     None => format!("native descriptor admission: {e}"),
                 })?;
-                keep.finish_images(ordinal, handoff.as_ref(), group)?;
+                keep.finish_images(ordinal, handoff.as_ref(), tiles.as_ref(), group)?;
                 if trace_colors {
                     keep.finish_color_reads();
                 }
