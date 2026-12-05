@@ -5,6 +5,9 @@ use crate::spirv_metal::extensions::arrays::{
     DescriptorArrays,
 };
 
+#[path = "samples.rs"]
+mod samples;
+
 const GUARD: u32 = 0xdeadbeef;
 
 fn pixels(gpu: &Gpu, a: [u8; 4], b: [u8; 4]) -> Texture {
