@@ -8,7 +8,7 @@ use super::{
 };
 use crate::metal::{device, resource::MtlBuffer};
 use dxil_metal::native_dxil::{
-    mip::{Dispatch, Guard, Level, LEVELS, MARKER},
+    mip::{self, Dispatch, Guard, Level, LEVELS, MARKER},
     Binding,
 };
 use objc2::{rc::Retained, runtime::ProtocolObject};
@@ -18,7 +18,7 @@ use std::sync::Arc;
 struct Shared(Retained<MtlBuffer>);
 
 // Recording has one claimant. Only that claimant fills the arguments before
-// commit. Only GPU thread zero writes a report, read after the queue signal.
+// commit. GPU reports use atomic words, read only after the queue signal.
 unsafe impl Send for Shared {}
 unsafe impl Sync for Shared {}
 
@@ -59,10 +59,14 @@ impl Plan {
         let Some((super::Step::Group(group), previous)) = self.steps.split_last_mut() else {
             return Err("missing native dispatch".into());
         };
-        let start = previous.iter().rev().find_map(|step| match step {
-            super::Step::Group(g) => Some(g.end),
-            _ => None,
-        }).unwrap_or(0);
+        let start = previous
+            .iter()
+            .rev()
+            .find_map(|step| match step {
+                super::Step::Group(g) => Some(g.end),
+                _ => None,
+            })
+            .unwrap_or(0);
         let mut guards = self.checks[start..group.end]
             .iter()
             .filter_map(|c| c.access.mip_guard.map(|g| (c, g)));
@@ -110,15 +114,21 @@ impl Report {
                 .cast::<[u32; 2]>()
                 .read_volatile()
         };
+        check_report(self.key, self.allowed, status, bits)
+    }
+}
+
+fn check_report(key: u128, allowed: u32, status: u32, bits: u32) -> Result<(), String> {
+    if status & mip::FAILED != 0 {
         let x = f32::from_bits(bits);
-        let n = x as u32;
-        if status == 1 && n < LEVELS as u32 && x == n as f32 && self.allowed & (1 << n) != 0 {
-            return Ok(());
-        }
-        if status == 2 {
-            return Err(format!("native compute {:032x} rejected SampleLevel LOD {x} ({bits:#010x}) before shader effects. Expected an exact disjoint view-relative mip in mask {:#x}", self.key, self.allowed));
-        }
-        Err(format!("native compute {:032x} missing or inconsistent GPU mip report ({status}, {bits:#010x})", self.key))
+        return Err(format!("native compute {key:032x} rejected SampleLevel LOD {x} ({bits:#010x}) before shader effects. Expected an exact disjoint view-relative mip in mask {allowed:#x}"));
+    }
+    // SKIPPED means thread zero returned without sampling. A fault from
+    // another invocation takes precedence, independent of execution order.
+    match status {
+        mip::PASSED if mip::exact_level(bits).is_some_and(|n| allowed & (1 << n) != 0) => Ok(()),
+        mip::SKIPPED if bits == 0 => Ok(()),
+        _ => Err(format!("native compute {key:032x} missing or inconsistent GPU mip report ({status}, {bits:#010x})")),
     }
 }
 
@@ -189,7 +199,7 @@ impl Selection {
                 aliases.texture(v.owner, v.mips, v.slices, Mode::Read);
             } else {
                 if self.sampler.is_none_or(|mask| mask & full != full) {
-                    return Err("overlapping SampleLevel needs equal spatial filters and an unclamped sampler mip range with zero MipLODBias".into());
+                    return Err("overlapping SampleLevel needs ordinary point/linear filtering, equal spatial filters, an unclamped sampler mip range and zero MipLODBias".into());
                 }
                 data.allowed = match self.guard.level {
                     Level::Fixed(n) => disjoint & (1 << n),
@@ -243,5 +253,33 @@ impl Selection {
         };
         keep.roots.push(args.clone());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_or_contradictory_report_is_a_fault() {
+        let check = |status, bits| check_report(1, 0b101, status, bits);
+        assert!(check(mip::PASSED, (-0.0f32).to_bits()).is_ok());
+        assert!(check(mip::PASSED, 2.0f32.to_bits()).is_ok());
+        assert!(check(mip::SKIPPED, 0).is_ok());
+        for (status, bits) in [
+            (0, 0),
+            (8, 0),
+            (mip::PASSED, 1),
+            (mip::PASSED, 1.0f32.to_bits()),
+            (mip::SKIPPED, 1),
+            (mip::PASSED | mip::SKIPPED, 0),
+        ] {
+            assert!(check(status, bits)
+                .unwrap_err()
+                .contains("missing or inconsistent"));
+        }
+        assert!(check(mip::SKIPPED | mip::FAILED, 1.0f32.to_bits())
+            .unwrap_err()
+            .contains("rejected SampleLevel"));
     }
 }

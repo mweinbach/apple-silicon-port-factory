@@ -474,9 +474,10 @@ mod tests {
         get(&mut Reader::new(data), ShaderProducer::NativeDxil)
     }
 
-    fn check_ordered_stage(bindings: NativeBindings) {
-        use crate::{wire, CompiledShader, ShaderReflection, ShaderStage as S, StageInfo};
-        let mut shader = CompiledShader {
+    use crate::{wire, CompiledShader, ShaderReflection, ShaderStage as S, StageInfo};
+
+    fn fragment(bindings: NativeBindings) -> CompiledShader {
+        CompiledShader {
             key: 1,
             stage: S::Fragment,
             producer: ShaderProducer::NativeDxil,
@@ -495,12 +496,17 @@ mod tests {
                 },
                 json: "{}".into(),
             },
-        };
-        let round_trip = |s: &CompiledShader| {
-            let mut w = Writer::default();
-            wire::put_shader(&mut w, s);
-            wire::get_shader(&mut Reader::new(&w.buf), 1)
-        };
+        }
+    }
+
+    fn round_trip(s: &CompiledShader) -> Result<CompiledShader, Error> {
+        let mut w = Writer::default();
+        wire::put_shader(&mut w, s);
+        wire::get_shader(&mut Reader::new(&w.buf), 1)
+    }
+
+    fn check_ordered_stage(bindings: NativeBindings) {
+        let mut shader = fragment(bindings);
         assert_eq!(round_trip(&shader).unwrap(), shader);
         shader.stage = S::Vertex;
         assert!(round_trip(&shader).is_err());
@@ -539,9 +545,8 @@ mod tests {
         assert!(round_trip(&shader).is_err());
     }
 
-    #[test]
-    fn versioned_selections_preserve_spans_and_reject_bad_encodings() {
-        let table = il::ResourceAccess {
+    fn table() -> il::ResourceAccess {
+        il::ResourceAccess {
             class: DescriptorRangeType::Srv,
             space: 7,
             register: 3,
@@ -567,7 +572,84 @@ mod tests {
             counter: false,
             globally_coherent: false,
             raster_ordered: false,
+        }
+    }
+
+    #[test]
+    fn mip_links_require_their_exact_rows_and_compute_stage() {
+        let srv = il::ResourceAccess {
+            kind: K::Texture2d { component: 9 },
+            count: Some(1),
+            index_value: None,
+            nonuniform: false,
+            sampled: true,
+            ..table()
         };
+        let sampler = il::ResourceAccess {
+            class: DescriptorRangeType::Sampler,
+            kind: K::Sampler,
+            binding: B::Table { offset: 8, index: 2 },
+            sampled: false,
+            ..srv.clone()
+        };
+        let cbv = il::ResourceAccess {
+            class: DescriptorRangeType::Cbv,
+            kind: K::ConstantBuffer { bytes: 32 },
+            binding: B::Root { offset: 0 },
+            sampled: false,
+            flags: 2,
+            ..srv.clone()
+        };
+        let mut rows = vec![srv, sampler, cbv];
+        let mut old = Writer::default();
+        put(&mut old, &NativeBindings::Dxil(rows.clone()));
+        assert_ne!(old.buf[0], DXIL_V7);
+        assert_eq!(decode(&old.buf).unwrap(), NativeBindings::Dxil(rows.clone()));
+
+        for level in [mip::Level::RootCbv { offset: 0, word: 6 }, mip::Level::Fixed(1)] {
+            rows[0].mip_guard = Some(mip::Guard { sampler: rows[1].binding, level });
+            // Include both the original tag-8 sampler record and the more
+            // precise explicit-level classification in newer libraries.
+            rows[1].sampler_lod = match level {
+                mip::Level::RootCbv { .. } => il::SamplerLod::Unknown,
+                mip::Level::Fixed(_) => il::SamplerLod::Explicit,
+            };
+            let bindings = NativeBindings::Dxil(rows.clone());
+            let mut w = Writer::default();
+            put(&mut w, &bindings);
+            assert_eq!(w.buf[0], DXIL_V7);
+            assert_eq!(decode(&w.buf).unwrap(), bindings);
+            for n in w.buf.len() - MIP_BYTES..w.buf.len() {
+                assert!(decode(&w.buf[..n]).is_err());
+            }
+            let link = w.buf.len() - MIP_BYTES;
+            for (at, bad) in [
+                (0, DXIL_V6), // no silent downgrade
+                (link, 1), // wrong row
+                (link, 3), // out of range
+                (link + 4, 3), // static sampler absent
+                (link + 9, 3), // wrong sampler index
+                (link + 13, 2), // unknown level source
+                (link + 14, 8), // wrong CBV or noncanonical literal
+                (link + 18, 16), // out of bounds
+            ] {
+                let mut bytes = w.buf.clone();
+                bytes[at] = bad;
+                assert!(decode(&bytes).is_err(), "accepted bad byte {at}");
+            }
+            let mut shader = fragment(bindings);
+            assert!(round_trip(&shader).is_err());
+            shader.stage = S::Compute;
+            shader.reflection.stage = S::Compute;
+            assert!(round_trip(&shader).is_err());
+            shader.reflection.info = StageInfo::Compute { threadgroup_size: [2, 1, 1] };
+            assert_eq!(round_trip(&shader).unwrap(), shader);
+        }
+    }
+
+    #[test]
+    fn versioned_selections_preserve_spans_and_reject_bad_encodings() {
+        let table = table();
         let heap = il::ResourceAccess {
             class: DescriptorRangeType::Uav,
             write: true,

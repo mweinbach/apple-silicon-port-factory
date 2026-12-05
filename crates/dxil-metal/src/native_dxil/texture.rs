@@ -404,6 +404,7 @@ pub(super) fn emit(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst, op: u32) 
         if op != 62 {
             return Err(invalid("mip projection requires SampleLevel"));
         }
+        super::mip::check_sample(s, &v(9)?);
         writeln!(s, "    constant auto& t = pf_project ? pf_mips->views[pf_level] : {slot};").unwrap();
     } else {
         writeln!(s, "    constant auto& t = {slot};").unwrap();

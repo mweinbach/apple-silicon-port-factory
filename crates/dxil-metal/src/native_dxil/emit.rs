@@ -114,10 +114,12 @@ pub(super) fn source_with_gradients(
     )
     .unwrap();
     wave::compute_ids(&mut s, ir)?;
-    if let Some((r, g)) = projection {
-        super::mip::prologue(&mut s, r, g);
+    if let Some((r, _)) = projection {
+        super::mip::prologue(&mut s, r);
+        body(&mut s, ir, plan, &super::mip::exit())?;
+    } else {
+        body(&mut s, ir, plan, "return;")?;
     }
-    body(&mut s, ir, plan, "return;")?;
     s.push_str("}\n");
     Ok((s, Vec::new()))
 }
