@@ -37,6 +37,42 @@ access must be an ordinary store with a compatible numeric type. The
 existing null check discards it. No dimensions or dispatch counts are
 used to predict which branches execute.
 
+## RG8 read/write arrays
+
+[Metal Tier 2](https://developer.apple.com/documentation/metal/mtlreadwritetexturetier/tier2)
+does not guarantee `RG8Unorm` for `access::read_write`.
+The [additional format check](src/metal/native/read_write.rs) admits
+this combination on arm64 macOS with Tier 2 and the exact execution
+device identity `Apple M3 Ultra | Version 27.3 (Build 26C5047e)`.
+It applies to fixed native DXIL selections in direct compute, including
+matching arrays and the one-layer interpretation above. The queue checks
+the device again on a cache hit. Format feature bits stay unchanged.
+
+[Direct3D treats RG8 typed loads as an optional per-format capability](https://learn.microsoft.com/en-us/windows/win32/direct3d12/typed-unordered-access-view-loads).
+DXC preserves both float (component 9) and unsigned normalized float
+(14). Current Direct3D guidance allows float loads from a supported
+UNORM view. The older [functional specification](https://microsoft.github.io/DirectX-Specs/d3d/archive/D3D11_3_FunctionalSpec.htm)
+requires matching declaration types in §22.3.42 and assigns conversion
+to the bound view in §§22.4.8–9. Here both declarations use the actual
+normalized Metal view. This choice gives no general permission to
+reinterpret integer formats or to change the shader's dimensionality.
+
+* Require typed `R8G8_UNORM` storage (DXGI 49) with UAV usage and an
+  exact view of plane zero, one mip and a nonempty in-bounds slice range.
+  A default view covers mip zero and all slices. An explicit view must
+  specify 49. Typeless storage and an explicit unknown format stay outside
+  this qualification.
+* Check the final managed write, generation, original Metal ID, parent,
+  dimensions, mip and slice offsets, lengths, identity swizzle and shader
+  read/write usage. This includes a view that is the whole parent. A
+  projection must also pass the sibling checks. Reject failed creations,
+  stale copies and overlapping placements before dispatch.
+* Keep the original layer coordinates. For the tested RG8 view a load
+  outside the selected interval reads `(0,0,0,1)`, including the absent
+  alpha channel's default. A compatible explicit array null reads four
+  zeros. Both discard stores. A managed slot with no successful write
+  cannot supply this null. An RG8 null load has the same device restriction.
+
 ## Shared writable views
 
 Apple [requires a single shader argument for a writable texture](https://developer.apple.com/documentation/apple-silicon/porting-your-metal-code-to-apple-silicon).
@@ -56,6 +92,16 @@ For source controls, compile with `-res-may-alias` and check the
 [DXIL no-alias flag](https://github.com/microsoft/DirectXShaderCompiler/blob/main/include/dxc/DXIL/DxilShaderFlags.h).
 Sharing storage cannot restore a dependency lost to a source no-alias
 promise.
+
+For the additional RG8 format, overlapping accesses must either use one
+argument with consistent type and coherence, or satisfy the shared table
+rule above. The [live check](src/metal/native/array_uav.rs) intersects
+these choices over all uses of the final ID. The
+[capture check](src/metal/dispatch_snapshot/array_uav.rs) uses the same
+rule on the original selections and exact slice ranges. Disjoint ranges
+of one mip can coexist. Partly overlapping ranges fail. A positive
+admission proves that the views can be bound. Racing writes and missing
+publication barriers still preclude a unique source result.
 
 The [Metal language specification](https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf)
 describes argument buffers in §2.13, coherence in §4.8, arguments in §5.2
@@ -107,6 +153,20 @@ For numerical comparisons, also account for the source's permitted
 [minimum precision](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/using-hlsl-minimum-precision).
 Use exactly representable inputs to isolate binding behavior.
 
+For a reduction that writes several mips, retain the original comparison
+even if all captured bytes were unchanged. In a separate control, bind
+matching arrays including the explicit null and capture again. Keep the
+same shader, root and dispatch. Separate competing writers onto equally
+sized destinations with identical initial bytes. If the shader has a
+level-count input, a shorter run can stop before a cross-group read.
+Compare each stored level against the actual reduction order. Carry
+unquantized intermediates across levels until the program reloads a
+texture. The [native minimum-precision path](../dxil-metal/src/native_dxil/PRECISION.md)
+uses full precision. Compare both permitted precisions independently
+when rounding differs. A control with exact endpoint values can test the
+entire binding and write path without this ambiguity. None of these
+controls relaxes the byte comparison on the original.
+
 ## Physical checks
 
 The [authored shader](tests/fixtures/array_uav.hlsl) includes a rebuild
@@ -117,6 +177,18 @@ matching dimensions execute on MSC. The capture test also records and
 discards a mismatched command, rejects invalid writes and forged
 selectors, replays matching postimages through projected descriptors,
 and repeats in a fresh cache-only process with the tools absent.
+
+On the qualified device the [RG8 fixture](tests/fixtures/rg8_array.hlsl)
+also runs with both DXIL component declarations. Its
+[physical test](tests/gpu_native_bindings/array_uav/rg8.rs) compares
+decoded channel bits, guards and every texel across whole arrays,
+subranges, adjacent slices, distinct mips, a synchronized shared mip,
+positive nulls and one-layer projections. It changes descriptors after
+close, checks failed submissions, repairs them by tracked copies and
+releases the owners while the queue waits on a fence. The capture test
+compares complete MSC postimages for four matching configurations,
+projects the single-layer case with those same expected bytes, rejects
+invalid descriptions and checks an empty cache miss.
 
 Run from the repository root on a physical Metal 4 Mac with the offline
 Metal tools and reference converter available.
@@ -136,4 +208,36 @@ for compiler in native msc; do
 done
 cargo test --locked -p d3d12-metal --test gpu_native_bindings --target aarch64-apple-darwin -- \
   --ignored --exact array_uav::replay::stock_capture --test-threads=1 --nocapture
+cargo test --locked -p d3d12-metal --lib --target aarch64-apple-darwin -- \
+  metal::native::array_uav metal::native::read_write metal::dispatch_snapshot:: --test-threads=1
 ```
+
+Use `array_uav::rg8::physical` for the RG8 cases alone. On the measured
+device the native run checked 26 dispatches and the matching MSC run
+checked 20. The converter warned about possible reliance on forward
+progress. Neither Metal validator reported a fault. To check reusable
+pipeline archives separately, leave API validation on and disable GPU
+instrumentation for both the archive build and consumption. With the
+environment above, run the following in a subshell.
+
+```sh
+(
+  set -e
+  unset MTL_SHADER_VALIDATION MTL_SHADER_VALIDATION_ENABLE_ERROR_REPORTING
+  unset MTL_SHADER_VALIDATION_REPORT_TO_STDERR MTL_SHADER_VALIDATION_ABORT_ON_FAULT
+  export PORT_SHADER_CACHE="$cache/rg8" PORT_PSO_CACHE="$cache/rg8-archive"
+  export PORT_PSO_CACHE_FALLBACK=0 METAL_IRCONVERTER_DYLIB="$cache/absent.dylib"
+  PORT_SHADER_COMPILER=native cargo test --locked -p d3d12-metal --test gpu_native_bindings \
+    --target aarch64-apple-darwin -- --ignored --exact array_uav::rg8::physical --test-threads=1 --nocapture
+  unset PORT_SHADER_COMPILER
+  export PORT_SHADER_BACKEND=cache-only
+  export PORT_SHADER_FINGERPRINT="$(basename "$PORT_SHADER_CACHE"/pf2-native-*)"
+  mkdir -p "$cache/home" "$cache/empty"
+  bin=$(find "$CARGO_TARGET_DIR/aarch64-apple-darwin/debug/deps" -type f -name 'gpu_native_bindings-*' -perm -111)
+  HOME="$cache/home" PATH="$cache/empty" "$bin" --ignored --exact array_uav::rg8::physical --test-threads=1 --nocapture
+)
+```
+
+Use a fresh target directory or select the executable printed by Cargo
+if several test binaries are present. The second process requires shader
+disk hits, archive hits, zero compiles and no loaded converter.
