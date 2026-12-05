@@ -135,6 +135,9 @@ pub(super) fn run(q: &Queue) {
             let Some(NativeBindings::Dxil(rows)) = &mut shader.native_bindings else {
                 unreachable!()
             };
+            for row in rows.iter_mut() {
+                row.packed_samplers = None;
+            }
             let sampler = rows.iter_mut().find(|r| r.class == Class::Sampler).unwrap();
             assert_eq!(sampler.sampler_lod, SamplerLod::Explicit);
             sampler.sampler_lod = SamplerLod::Unknown;

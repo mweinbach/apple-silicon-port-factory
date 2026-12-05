@@ -63,6 +63,7 @@ fn draw(
             .position(|r| r.class == Class::Sampler && r.register == 0)
             .unwrap();
         for row in rows.iter_mut() {
+            row.packed_samplers = None;
             if row.heap_lod_samplers.contains(&(index as u32)) {
                 row.heap_lod_samplers = Box::default();
             }

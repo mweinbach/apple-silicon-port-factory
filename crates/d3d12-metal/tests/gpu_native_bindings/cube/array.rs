@@ -193,8 +193,10 @@ pub(super) fn run(q: &Queue, native: bool) {
         assert!(err.contains(reason), "{err}");
         rejected(q, &l, "descriptor creation failed");
     }
+    // The mapped 2D array marker already conflicts with the required
+    // cube encoding, before the renderer can consider a sibling view.
     srv(&[26, 5, 0x1a0a, 0, 1, 2, 0, 6]);
-    rejected(q, &l, "incompatible live view");
+    rejected(q, &l, "descriptor encoding for TextureCubeArray");
     srv(&[26, 9, 0x1a0a, 0, 1, 5]);
     rejected(q, &l, "mip range was clamped");
     srv(&[26, 9, 0x1a0a, 0, 1, 2, 0.25f32.to_bits()]);
