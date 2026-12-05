@@ -63,16 +63,28 @@ impl Plan {
         Ok((group, checks))
     }
 
-    pub(in crate::metal) fn direct_root(&mut self, root: u64) -> Result<u64, String> {
+    pub(in crate::metal) fn direct_root(
+        &mut self,
+        root: u64,
+        image: Option<&[u8]>,
+        require_indexed: bool,
+    ) -> Result<u64, String> {
         let (group, checks) = self.current_dispatch()?;
+        // A projected table changes an ordinary root pointer. Any execution
+        // guards must refer to that same root for their ordinary accesses.
+        let root = super::cube::record(group, checks, root, image)?;
+        // A different root address alone cannot prove indexed replay.
+        if checks.iter().any(|c| c.access.guarded_index()) {
+            return indexed::record(group, checks, root);
+        }
+        if require_indexed {
+            return Err("missing checked native dispatch arguments".into());
+        }
         if checks.iter().any(|c| c.access.mip_guard.is_some()) {
             return mip::record(group, checks, root);
         }
         if checks.iter().any(|c| c.access.inactive.is_some()) {
             return super::inactive::record(group, checks, root);
-        }
-        if checks.iter().any(|c| c.access.guarded_index()) {
-            return indexed::record(group, checks, root);
         }
         Ok(root)
     }

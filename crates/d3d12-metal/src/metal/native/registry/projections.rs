@@ -1,23 +1,26 @@
-//! Project the exact final SRV onto individual levels. Cache these siblings
+//! Project the exact final SRV onto one mip or one cube. Cache these siblings
 //! with that publication. Its allocation lease pins every view and pool slot.
 use super::{device, view_pool, MtlTexture, Pins};
-use crate::metal::resource::mtl_tex_id;
+use crate::metal::resource::{mtl_tex_id, unpack_swizzle};
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_foundation::NSRange;
-use objc2_metal::{MTLAllocation, MTLTexture, MTLTextureUsage};
+use objc2_metal::{
+    MTLAllocation, MTLPixelFormat, MTLTexture, MTLTextureType as Ty, MTLTextureUsage,
+};
 
-pub(super) struct Level {
-    relative: u32,
+pub(super) struct View {
+    ty: Ty,
+    levels: NSRange,
     pooled: view_pool::PooledView,
     view: Retained<MtlTexture>,
 }
 
-impl Drop for Level {
+impl Drop for View {
     fn drop(&mut self) {
         if let Some(d) = device() {
             d.remove_resident(ProtocolObject::from_ref(&*self.view));
         }
-        // Only guarded native dispatches can reach this private slot. They
+        // Only checked native dispatches can reach this private slot. They
         // pin its owner through completion, including asynchronous commits.
         view_pool::release_completed(self.pooled.slot);
     }
@@ -32,11 +35,62 @@ impl Pins {
         slices: (u32, u32),
         relative: u32,
     ) -> Result<u64, String> {
-        let lease = self.allocations.get(&owner).ok_or("unleased mip source")?;
+        if relative >= mips.1 {
+            return Err("projected mip outside the source view".into());
+        }
+        self.sibling(owner, id, mips, slices, |source| {
+            if source.arrayLength() != slices.1 as usize {
+                return Err("mip source differs from the checked SRV slice range".into());
+            }
+            Ok((
+                source.textureType(),
+                NSRange::new((mips.0 + relative) as usize, 1),
+            ))
+        })
+    }
+
+    pub(in crate::metal::native) fn cube(
+        &self,
+        owner: usize,
+        id: u64,
+        mips: (u32, u32),
+        slices: (u32, u32),
+        format: MTLPixelFormat,
+        swizzle: u32,
+    ) -> Result<u64, String> {
+        self.sibling(owner, id, mips, slices, |source| {
+            // Metal arrayLength counts cubes. The view creation API and
+            // parentRelativeSlice count faces for both cube types.
+            if slices.1 != 6
+                || source.textureType() != Ty::TypeCubeArray
+                || source.arrayLength() != 1
+                || source.width() != source.height()
+                || source.pixelFormat() != format
+                || source.swizzle() != unpack_swizzle(swizzle)
+                || !source.usage().contains(MTLTextureUsage::ShaderRead)
+            {
+                return Err("Metal view differs from the single-cube array SRV".into());
+            }
+            Ok((Ty::TypeCube, NSRange::new(mips.0 as usize, mips.1 as usize)))
+        })
+    }
+
+    fn sibling(
+        &self,
+        owner: usize,
+        id: u64,
+        mips: (u32, u32),
+        slices: (u32, u32),
+        target: impl FnOnce(&MtlTexture) -> Result<(Ty, NSRange), String>,
+    ) -> Result<u64, String> {
+        let lease = self
+            .allocations
+            .get(&owner)
+            .ok_or("unleased projection source")?;
         let mut published = lease.published.lock().unwrap();
         let entry = published
             .get_mut(&id)
-            .ok_or("missing published mip source")?;
+            .ok_or("missing published projection source")?;
         let source = &entry.source;
         let base = source.parentTexture().unwrap_or_else(|| source.clone());
         let allocation = ProtocolObject::<dyn MTLAllocation>::from_ref(&*base);
@@ -45,44 +99,49 @@ impl Pins {
             || source.parentRelativeLevel() != mips.0 as usize
             || source.mipmapLevelCount() != mips.1 as usize
             || source.parentRelativeSlice() != slices.0 as usize
-            || source.arrayLength() != slices.1 as usize
-            || relative >= mips.1
         {
-            return Err("mip source differs from the checked SRV range or allocation".into());
+            return Err(
+                "projection source differs from the checked SRV range or allocation".into(),
+            );
         }
-        let pooled = if let Some(v) = entry.levels.iter().find(|v| v.relative == relative) {
+        let (ty, levels) = target(source)?;
+        let pooled = if let Some(v) = entry
+            .projections
+            .iter()
+            .find(|v| v.ty == ty && v.levels == levels)
+        {
             v.pooled
         } else {
-            let level = (mips.0 + relative) as usize;
             let view = unsafe {
                 base.newTextureViewWithPixelFormat_textureType_levels_slices_swizzle(
                     source.pixelFormat(),
-                    source.textureType(),
-                    NSRange::new(level, 1),
+                    ty,
+                    levels,
                     NSRange::new(slices.0 as usize, slices.1 as usize),
                     source.swizzle(),
                 )
             }
-            .ok_or("cannot create projected Metal mip view")?;
+            .ok_or("cannot create projected Metal view")?;
             if view
                 .parentTexture()
                 .is_none_or(|p| mtl_tex_id(&p) != mtl_tex_id(&base))
-                || view.parentRelativeLevel() != level
-                || view.mipmapLevelCount() != 1
+                || view.parentRelativeLevel() != levels.location
+                || view.mipmapLevelCount() != levels.length
                 || view.parentRelativeSlice() != slices.0 as usize
-                || view.arrayLength() != slices.1 as usize
-                || view.textureType() != source.textureType()
+                || view.arrayLength() != source.arrayLength()
+                || view.textureType() != ty
                 || view.pixelFormat() != source.pixelFormat()
                 || view.swizzle() != source.swizzle()
                 || !view.usage().contains(MTLTextureUsage::ShaderRead)
             {
-                return Err("Metal mip projection lost its view contract".into());
+                return Err("Metal projection lost its view contract".into());
             }
-            let d = device().ok_or("no Metal device for mip projection")?;
-            let pooled = view_pool::copy_native(&view).ok_or("cannot publish projected mip")?;
+            let d = device().ok_or("no Metal device for projection")?;
+            let pooled = view_pool::copy_native(&view).ok_or("cannot publish projected view")?;
             d.add_resident(ProtocolObject::from_ref(&*view));
-            entry.levels.push(Level {
-                relative,
+            entry.projections.push(View {
+                ty,
+                levels,
                 pooled,
                 view,
             });
@@ -90,7 +149,7 @@ impl Pins {
         };
         if pooled.slot.chunk as usize >= self.visible_chunks {
             return Err(
-                "projected mip pool was created after recording began. Record the list again"
+                "projected view pool was created after recording began. Record the list again"
                     .into(),
             );
         }

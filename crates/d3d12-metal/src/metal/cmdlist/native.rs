@@ -234,6 +234,7 @@ impl CommandList {
             end: checks.len(),
             input_end: plan.inputs.len(),
             kind,
+            cubes: None,
             projection: None,
             inactive: None,
             indexed: None,
@@ -248,7 +249,12 @@ impl CommandList {
 
     /// Call only for the direct dispatch about to bind this exact address.
     /// Checked indirect work binds its own per-command records during expansion.
-    pub(in crate::metal) fn native_dispatch_root(&mut self, root: u64) -> Result<u64, String> {
-        self.native_checks.as_mut().ok_or("missing native dispatch checks")?.direct_root(root)
+    pub(in crate::metal) fn native_dispatch_root(
+        &mut self,
+        root: u64,
+        require_indexed: bool,
+    ) -> Result<u64, String> {
+        self.native_checks.as_mut().ok_or("missing native dispatch checks")?
+            .direct_root(root, self.compute_root.argument_image(), require_indexed)
     }
 }

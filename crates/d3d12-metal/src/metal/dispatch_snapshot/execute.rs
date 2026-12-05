@@ -301,19 +301,12 @@ impl Arguments {
     ) -> Result<(), String> {
         list.set_descriptor_heaps(self.heaps[0].gpu_base, self.heaps[1].gpu_base);
         std::mem::swap(&mut list.compute_root, &mut self.state);
-        let result = list.record_native_bindings(
-            crate::metal::native::GroupKind::Compute,
-            rs,
-            [shader],
-            &[],
-        );
-        std::mem::swap(&mut list.compute_root, &mut self.state);
-        result?;
         let original = self.root.0.gpuAddress();
-        let root = list.native_dispatch_root(original)?;
-        if self.requires_guard && root == original {
-            return Err("missing checked native dispatch arguments".into());
-        }
+        let result = list
+            .record_native_bindings(crate::metal::native::GroupKind::Compute, rs, [shader], &[])
+            .and_then(|()| list.native_dispatch_root(original, self.requires_guard));
+        std::mem::swap(&mut list.compute_root, &mut self.state);
+        let root = result?;
         unsafe { table.setAddress_atIndex(root, ARGUMENT_BUFFER_BIND_POINT as usize) };
         Ok(())
     }

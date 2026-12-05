@@ -683,7 +683,10 @@ fn make_srv_entry(r: Option<&Resource>, desc: Option<&[u8; 40]>) -> Result<Encod
         7 => (T::Type2DMultisampleArray, (0, 1), (u32s(u, 0), u32s(u, 1)), 0.0),
         8 => (T::Type3D, mip_range(r, u32s(u, 0), u32s(u, 1)), (0, 1), f32s(u, 2)),
         9 => (T::TypeCube, mip_range(r, u32s(u, 0), u32s(u, 1)), (0, 6), f32s(u, 2)),
-        10 => (T::TypeCubeArray, mip_range(r, u32s(u, 0), u32s(u, 1)), (u32s(u, 2), u32s(u, 3) * 6), f32s(u, 4)),
+        10 => {
+            let faces = u32s(u, 3).checked_mul(6).ok_or("cube array face count overflow")?;
+            (T::TypeCubeArray, mip_range(r, u32s(u, 0), u32s(u, 1)), (u32s(u, 2), faces), f32s(u, 4))
+        }
         _ => return Err(format!("SRV view dimension {dimension}")),
     };
     if matches!(ty, T::Type1D | T::Type1DArray)

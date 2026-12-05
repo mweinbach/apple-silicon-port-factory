@@ -50,6 +50,7 @@ pub(super) struct Aliases {
     buffers: bool,
     textures: bool,
     spans: Vec<(Space, u64, u64, Mode)>,
+    pub(super) cubes: Option<super::cube::Selection>,
     pub(super) projection: Option<super::mip::Selection>,
     pub(super) inactive: Option<super::inactive::Selection>,
 }

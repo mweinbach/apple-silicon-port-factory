@@ -38,6 +38,8 @@ mod batches;
 mod capture;
 #[path = "gpu_native_bindings/comparison.rs"]
 mod comparison;
+#[path = "gpu_native_bindings/cube.rs"]
+mod cube;
 #[path = "gpu_native_bindings/gather.rs"]
 mod gather;
 #[path = "gpu_native_bindings/graphics.rs"]
@@ -107,6 +109,7 @@ fn native_descriptor_submission() {
         comparison::run(&q, true);
         anisotropy::run(&q);
         ordinary_depth::run(&q);
+        cube::run(&q, true);
         mip::run(&q);
         inactive::run(&q);
         gather::draw(&q);

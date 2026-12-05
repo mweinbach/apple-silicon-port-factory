@@ -29,6 +29,7 @@ impl Plan {
                 end,
                 input_end,
                 kind,
+                ref cubes,
                 ref projection,
                 ref inactive,
                 ref indexed,
@@ -51,6 +52,7 @@ impl Plan {
                 && group.iter().all(|c| c.access.kind != Kind::AccelerationStructure);
             keep.with_placements(complete, |keep| {
                 let mut aliases = Aliases::for_group(group);
+                aliases.cubes = cubes.as_ref().map(|_| Default::default());
                 aliases.projection = projection.as_ref().map(super::mip::Selection::new);
                 aliases.inactive = inactive.as_deref().map(super::inactive::Selection::new);
                 for input in inputs {
@@ -64,6 +66,11 @@ impl Plan {
                     check
                         .admit(live, keep, &mut aliases)
                         .map_err(|e| check.diagnostic(e))?;
+                }
+                if let Some(args) = cubes {
+                    aliases.cubes.take().ok_or("missing cube selection")?
+                        .publish(args, group, live, keep)
+                        .map_err(|e| format!("native descriptor admission: {e}"))?;
                 }
                 if let Some(args) = projection {
                     aliases.projection.take().ok_or("missing mip selection")?
@@ -348,6 +355,33 @@ impl Check {
                 *bytes
             }
             (
+                Kind::TextureCube { component },
+                View::Texture {
+                    ty: Texture::TypeCubeArray,
+                    dxgi,
+                    depth: false,
+                    plane_source: None,
+                    readable: true,
+                    cube_swizzle: Some(swizzle),
+                    mips,
+                    slices,
+                    ..
+                },
+            ) if exact.is_some() && super::cube::eligible(self) && aliases.cubes.is_some() => {
+                format(self, component, *dxgi, false, false)?;
+                let id = keep.cube(
+                    owner,
+                    slot.texture_view_id,
+                    *mips,
+                    *slices,
+                    format::info(*dxgi).mtl,
+                    *swizzle,
+                )?;
+                aliases.cubes.as_mut().unwrap().insert(binding, id)?;
+                aliases.texture(owner, *mips, *slices, Mode::Read);
+                return Ok(());
+            }
+            (
                 kind,
                 View::Texture {
                     ty,
@@ -360,6 +394,7 @@ impl Check {
                     mips,
                     slices,
                     atomic,
+                    ..
                 },
             ) if matches!(
                 (kind, *ty),
