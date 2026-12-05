@@ -677,3 +677,99 @@ fn external_vulkan_combined_readback() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires pinned Vulkan-Samples inputs, Metal 4, Xcode Metal tools and spirv-val"]
+fn external_vulkan_specialized_nbody_readback() {
+    let source = pinned_sample(
+        "compute_nbody/glsl/particle_calculate.comp.spv",
+        "54a59b353ddd96bc7660f8a975629b8964bf1ad98be5710d32d40d39fd4e5b40",
+    );
+    let gpu = Gpu::new();
+    // Use whole workgroups. Each thread reaches both barriers and consumes
+    // exactly the initialized tile. Incomplete groups would not prove this.
+    for width in [2usize, 4] {
+        for optimize in [false, true] {
+            let mut opts = selected("main");
+            opts.optimize = optimize;
+            for (id, value) in [width as f64, width as f64, 0.5, 1., 1.]
+                .into_iter()
+                .enumerate()
+            {
+                opts.constants.insert(id.to_string(), value);
+            }
+            let (lib, shader, t) = gpu.shader(ShaderSource::Spirv(&source), &opts);
+            assert_eq!(
+                shader.reflection.threadgroup_size(),
+                Some([width as u32, 1, 1])
+            );
+            let plan = t.bindings();
+            assert_eq!(plan.threadgroup_memory.len(), 1);
+            assert_eq!(plan.threadgroup_memory[0].length, (width * 16) as u32);
+            let mut initial = Vec::new();
+            for i in 0..8 {
+                initial.extend(
+                    [i as f32, 0., 0., (i + 1) as f32, 1., -2., 3., 0.96].map(f32::to_bits),
+                );
+            }
+            initial.extend([0xfeed_beef; 8]);
+            let particles = gpu.buffer(&initial);
+            let uniform = gpu.buffer(&[20f32.to_bits(), 8, 0, 0]);
+            let sizes = gpu.buffer(&[8 * 32]);
+            let table = gpu.table();
+            let bind = |slot: u8, buf: &Buffer| unsafe {
+                table.setAddress_atIndex(buf.gpuAddress(), slot.into())
+            };
+            bind(plan.sizes_buffer.unwrap(), &sizes);
+            for r in &plan.resources {
+                match (r.source.space, r.source.slot) {
+                    (0, 0) => {
+                        assert_eq!(r.runtime_array.unwrap().stride, 32);
+                        assert_eq!(r.runtime_array.unwrap().size_index, 0);
+                        bind(r.slot.index(), &particles);
+                    }
+                    (0, 1) => bind(r.slot.index(), &uniform),
+                    _ => panic!("unexpected particle binding {r:?}"),
+                }
+            }
+            gpu.kernel(
+                (&lib, &shader.function_name),
+                &table,
+                &plan.threadgroup_memory,
+                (8 / width, width),
+                &[&particles, &uniform, &sizes],
+                &[],
+            );
+            let actual = unsafe {
+                std::slice::from_raw_parts(
+                    particles.contents().as_ptr().cast::<u32>(),
+                    initial.len(),
+                )
+            };
+            assert_eq!(&actual[64..], &initial[64..]);
+            for i in 0..8 {
+                let start = i * 8;
+                assert_eq!(&actual[start..start + 4], &initial[start..start + 4]);
+                assert_eq!(
+                    &actual[start + 5..start + 7],
+                    &initial[start + 5..start + 7]
+                );
+                // With power and softening 1 and dt*0.05 = 1 the independent
+                // reference reduces to a weighted sum of rational functions.
+                let expected = 1.
+                    + (0..8)
+                        .map(|j| {
+                            let dx = j as f64 - i as f64;
+                            0.5 * dx * (j + 1) as f64 / (dx * dx + 1.)
+                        })
+                        .sum::<f64>();
+                let velocity = f32::from_bits(actual[start + 4]) as f64;
+                assert!(
+                    (velocity - expected).abs() < 2e-5,
+                    "{velocity} vs {expected}"
+                );
+                assert!((f32::from_bits(actual[start + 7]) - 0.06).abs() < 1e-6);
+            }
+        }
+    }
+}

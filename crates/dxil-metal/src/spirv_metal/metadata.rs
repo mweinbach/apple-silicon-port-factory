@@ -72,6 +72,7 @@ pub(super) fn add_producer(json: &mut String, toolchain: &str, request_key: u128
 }
 
 pub(super) struct Entry<'a> {
+    pub frozen: &'a [super::spv::Frozen],
     pub requirements: &'a std::collections::BTreeMap<String, String>,
     pub zero_initialize_workgroup_memory: bool,
     pub source: ShaderSource<'a>,
@@ -86,6 +87,7 @@ pub(super) struct Entry<'a> {
 
 pub(super) fn reflection(entry: Entry<'_>) -> String {
     let Entry {
+        frozen,
         requirements,
         zero_initialize_workgroup_memory,
         source,
@@ -177,6 +179,21 @@ pub(super) fn reflection(entry: Entry<'_>) -> String {
             r#","zero_initialize_workgroup_memory":{zero_initialize_workgroup_memory}"#
         )
         .unwrap();
+    }
+    if !frozen.is_empty() {
+        json.push_str(r#","spirv_specialization":["#);
+        for (i, item) in frozen.iter().enumerate() {
+            if i != 0 {
+                json.push(',');
+            }
+            write!(
+                json,
+                r#"{{"result_id":{},"spec_id":{},"scalar":"{:?}","bits":{},"supplied":{}}}"#,
+                item.result, item.spec_id, item.scalar, item.bits, item.supplied
+            )
+            .unwrap();
+        }
+        json.push(']');
     }
     if !requirements.is_empty() {
         json.push_str(r#","requirements":{"#);
