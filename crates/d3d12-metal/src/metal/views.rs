@@ -714,10 +714,17 @@ fn make_srv_entry(r: Option<&Resource>, desc: Option<&[u8; 40]>) -> Result<Encod
     let (physical, slices) = texture_view_shape(r, ty, mips, slices)?;
     // Metal validates the physical slice interval before queue admission.
     let packed_depth = r.mtl_format == MTLPixelFormat::Depth32Float_Stencil8;
-    if r.native.is_some() && (ty == T::Type2DArray || packed_depth)
+    let cube = matches!(ty, T::TypeCube | T::TypeCubeArray);
+    if r.native.is_some() && (ty == T::Type2DArray || cube || packed_depth)
         && (slices.1 == 0 || slices.0.checked_add(slices.1).is_none_or(|end| end > r.desc.array_size()))
     {
         return Err("invalid array SRV slice range".into());
+    }
+    if r.native.is_some() && cube {
+        let size = |n: u64| (n >> mips.0).max(1);
+        if r.desc.SampleCount > 1 || size(r.desc.Width) != size(u64::from(r.desc.Height)) {
+            return Err("cube SRV requires square, single-sample faces".into());
+        }
     }
     // Reject invalid physical requests before Metal creates a view. The
     // queue checks the exact D3D format, plane and mip range at submission.

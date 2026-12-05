@@ -1,5 +1,5 @@
-//! Both stages sample one cube. The vertex stage also samples the original
-//! array through a separate parameter. The fragment stage reads a neighbor.
+//! The vertex stage samples a cube and an array. The fragment stage
+//! shares one of those slots and reads a neighbor of the same kind.
 use super::*;
 use d3d12_metal::{
     metal::{
@@ -11,9 +11,33 @@ use d3d12_metal::{
 };
 use objc2_metal::MTLCullMode;
 
-fn pipeline(shared: bool, native: bool) -> Arc<GraphicsPipeline> {
-    let mut rows = vec![range(Class::Srv, 0, 0, 1, 1), range(Class::Srv, 2, 0, 1, 4)];
-    if shared {
+enum Case {
+    CubeNeighbor,
+    ArrayNeighbor,
+    VertexConflict,
+    FragmentConflict,
+}
+
+fn pipeline(case: Case, native: bool) -> Arc<GraphicsPipeline> {
+    let vertex_alias = matches!(case, Case::VertexConflict);
+    let neighbor = if matches!(case, Case::FragmentConflict) {
+        1
+    } else {
+        4
+    };
+    let ps: &[u8] = match case {
+        Case::CubeNeighbor | Case::VertexConflict => {
+            include_bytes!("../../fixtures/single_cube.ps.dxil")
+        }
+        Case::ArrayNeighbor | Case::FragmentConflict => {
+            include_bytes!("../../fixtures/single_cube_array.ps.dxil")
+        }
+    };
+    let mut rows = vec![
+        range(Class::Srv, 0, 0, 1, 1),
+        range(Class::Srv, 2, 0, 1, neighbor),
+    ];
+    if vertex_alias {
         rows.push(range(Class::Srv, 1, 0, 1, 1));
     }
     let mut params = vec![
@@ -24,7 +48,7 @@ fn pipeline(shared: bool, native: bool) -> Arc<GraphicsPipeline> {
         },
         Param::DescriptorTable(rows),
     ];
-    if !shared {
+    if !vertex_alias {
         params.push(Param::DescriptorTable(vec![range(Class::Srv, 1, 0, 1, 0)]));
     }
     let rs = signature(
@@ -41,7 +65,7 @@ fn pipeline(shared: bool, native: bool) -> Arc<GraphicsPipeline> {
     blend.RenderTarget[0].RenderTargetWriteMask = 15;
     let d = GraphicsDesc {
         vs: include_bytes!("../../fixtures/single_cube.vs.dxil"),
-        ps: Some(include_bytes!("../../fixtures/single_cube.ps.dxil")),
+        ps: Some(ps),
         blend,
         sample_mask: u32::MAX,
         raster: RasterState {
@@ -64,7 +88,8 @@ fn pipeline(shared: bool, native: bool) -> Arc<GraphicsPipeline> {
 }
 
 pub(super) fn run(q: &Queue, native: bool) {
-    let p = pipeline(false, native);
+    let p = pipeline(Case::CubeNeighbor, native);
+    let array = pipeline(Case::ArrayNeighbor, native);
     let cubes = image(q);
     let target = texture(3, 1, 1, resource_flags::ALLOW_RENDER_TARGET);
     let out = buffer(&[GUARD; 128]);
@@ -125,7 +150,8 @@ pub(super) fn run(q: &Queue, native: bool) {
         l.close().unwrap();
         l
     };
-    let shared = native.then(|| pipeline(true, native));
+    let shared = native.then(|| pipeline(Case::VertexConflict, native));
+    let fragment = native.then(|| pipeline(Case::FragmentConflict, native));
     for indirect in [false, true] {
         let mip = if indirect { 3 } else { 1 };
         let check = |l: &CommandList, shifted: bool| {
@@ -150,7 +176,20 @@ pub(super) fn run(q: &Queue, native: bool) {
         };
         set(1, CUBE);
         check(&record(&p, false, indirect), false);
-        let Some(shared) = &shared else { continue };
+        set(4, ARRAY);
+        check(&record(&array, false, indirect), false);
+        set(4, CUBE);
+        let (Some(shared), Some(fragment)) = (&shared, &fragment) else {
+            continue;
+        };
+        // Project both array accesses. A conflicting fragment reader of
+        // the vertex cube slot has no separate root in which to do this.
+        check(&record(&array, true, indirect), false);
+        rejected(
+            q,
+            &record(fragment, false, indirect),
+            "requires the original cube slot",
+        );
         // The vertex array sample projects the cube in the second root.
         // Both ordinary cube readers must still see the guest descriptor.
         check(&record(&p, true, indirect), false);
