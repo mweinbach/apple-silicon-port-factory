@@ -364,6 +364,10 @@ pub(in crate::metal) struct Registration {
 pub(in crate::metal) struct RecordedResource(Weak<Resident>);
 
 impl RecordedResource {
+    pub(super) fn same_registration(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
+
     pub(in crate::metal) fn capture(r: &Resource) -> Self {
         // Never turn a missing registration into a wildcard.
         r.native.as_ref().map_or_else(|| Self(Weak::new()), |n| n.recorded())

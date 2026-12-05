@@ -44,6 +44,17 @@ pub(in crate::metal) struct Check {
 }
 
 impl Check {
+    /// The ordinary draw path can order attachment writes in the render pass.
+    /// Keep UAVs (even load-only), ray traversal and every non-raster stage on
+    /// the full dependency path. Inline root constants have no Check.
+    pub(in crate::metal) fn read_only_draw(&self) -> bool {
+        let a = &self.access;
+        matches!(self.stage, ShaderStage::Vertex | ShaderStage::Fragment)
+            && matches!(a.class, Class::Cbv | Class::Srv | Class::Sampler)
+            && a.kind != Kind::AccelerationStructure
+            && !(a.write || a.atomic || a.counter || a.globally_coherent || a.raster_ordered)
+    }
+
     pub(super) fn diagnostic(&self, reason: String) -> String {
         format!(
             "native descriptor admission for {:?} {:032x}, {:?}{} space {} {:?} {:?}: {reason}",
