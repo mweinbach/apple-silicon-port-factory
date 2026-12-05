@@ -7,6 +7,10 @@ use d3d12_metal::metal::{
     resource::allocation_info,
 };
 
+#[path = "clear_growth/guards.rs"]
+mod guards;
+#[path = "clear_growth/lifetime.rs"]
+mod lifetime;
 #[path = "clear_growth/temporal.rs"]
 mod temporal;
 
@@ -138,6 +142,23 @@ impl Case {
             (4, ClearValue::Float(COLOR))
         }
     }
+
+    fn pair(&self) -> CommandList {
+        let mut l = begin(&self.a);
+        self.reader(&mut l);
+        self.clear(&mut l);
+        l
+    }
+}
+
+fn reject_batch(q: &Queue, a: &CommandList, b: &CommandList, reason: &str) {
+    let before = q.last_submitted();
+    let warnings = WARNINGS.lock().unwrap().len();
+    let e = q.try_submit(&[&a.cb, &b.cb]).unwrap_err();
+    assert!(e.contains(reason), "{e}");
+    assert_eq!(q.last_submitted(), before);
+    assert_eq!(WARNINGS.lock().unwrap().len(), warnings);
+    assert_eq!(q.take_submission_error(), None);
 }
 
 fn ordered(q: &Queue, fmt: u32, explicit: bool) {
@@ -179,5 +200,7 @@ fn whole_clear_growth() {
             ordered(q, fmt, false);
         }
         temporal::run(q);
+        guards::run(q);
+        lifetime::run(q);
     });
 }
