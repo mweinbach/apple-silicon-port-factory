@@ -10,6 +10,11 @@ use d3d12_metal::metal::{
 #[ignore = "requires strict native and a physical Metal 4 device"]
 fn packed_samples_across_patch_bodies() {
     patch_samples(26, [0x7fc0_03ff, 0x4fde_023f]);
+}
+
+#[test]
+#[ignore = "requires native or prefer-native and a physical Metal 4 device"]
+fn half_samples_across_patch_bodies() {
     // RG16_FLOAT. Averaging 2 and -2^-13 gives the same 1 - 2^-14
     // tested by each original body. The nearest sampler still sees G=1.
     patch_samples(34, [0x0000_4000, 0x3c00_8800]);
