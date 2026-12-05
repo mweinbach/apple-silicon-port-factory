@@ -39,7 +39,70 @@ struct PFImageDiscard {
 
 kernel void port_discard_image_2d_v1(const device PFImageDiscard &p [[buffer(0)]],
                                      uint2 xy [[thread_position_in_grid]]) {
-    // One whole fresh color subresource. Leave no bytes from an old owner
+    // One whole discarded color subresource. Leave no bytes from an old owner
     // in texels skipped by the guest. Disabled records launch no threads.
     if (xy.x < p.width && xy.y < p.height) p.target.write(float4(0.0f), xy);
+}
+
+// One group of 64. Admission starts both indirect grids at zero. In the
+// ordinary case pass through all three original words, even for a no-op.
+// An exceptional transfer needs a real store. Lane zero of each guest
+// group hits its tile origin, the minimum of both coordinates.
+struct PFImageTiles {
+    uint counts[3];
+    uint status;
+    uint discard[3];
+    uint index;
+    uint observed[3];
+    uint tile;
+    uint width, height, capacity, enabled;
+    const device uint *args;
+    const device uint *tiles;
+};
+
+kernel void port_check_image_tiles_v1(device PFImageTiles &p [[buffer(0)]],
+                                      uint lane [[thread_index_in_threadgroup]]) {
+    threadgroup uint2 first[64];
+    uint3 g = uint3(p.args[0], p.args[1], p.args[2]);
+    if (!p.enabled) {
+        if (lane == 0) {
+            p.counts[0] = g.x;
+            p.counts[1] = g.y;
+            p.counts[2] = g.z;
+        }
+        return;
+    }
+    bool valid = g.x > 0 && g.x <= 65535 && g.y == 1 && g.z == 1 && g.x <= p.capacity;
+    uint2 hit = uint2(~0u, 0u);
+    if (valid) {
+        for (uint i = lane; i < g.x; i += 64) {
+            uint tile = p.tiles[i];
+            if ((tile & 65535u) * 8u < p.width && (tile >> 16) * 8u < p.height) {
+                hit = uint2(i, tile);
+                break;
+            }
+        }
+    }
+    first[lane] = hit;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane != 0) return;
+    for (uint i = 1; i < 64; ++i) {
+        if (first[i].x < hit.x) hit = first[i];
+    }
+    p.observed[0] = g.x;
+    p.observed[1] = g.y;
+    p.observed[2] = g.z;
+    p.index = hit.x;
+    p.tile = hit.y;
+    if (!valid || hit.x == ~0u) {
+        p.status = valid ? 3u : 2u;
+        return;
+    }
+    p.discard[0] = (p.width + 7u) / 8u;
+    p.discard[1] = (p.height + 7u) / 8u;
+    p.discard[2] = 1;
+    p.counts[0] = g.x;
+    p.counts[1] = g.y;
+    p.counts[2] = g.z;
+    p.status = 1;
 }
