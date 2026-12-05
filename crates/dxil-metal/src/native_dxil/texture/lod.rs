@@ -70,12 +70,9 @@ pub(super) fn emit(
             Operation::Gradient { dx, dy } => format!("gradient2d({dx}, {dy})"),
             Operation::Implicit { .. } => format!("bias({bias})"),
         };
-        let plain = if matches!(op, Operation::Implicit { bias: None }) {
-            " || pf_bias == 0.0f"
-        } else {
-            ""
-        };
-        writeln!(s, "      if (pf_sampler_limits == 0u{plain}) {{").unwrap();
+        // A plain sample still needs the same mip precision and midpoint
+        // rule as a gradient lookup. Only the legacy layout lacks limits.
+        writeln!(s, "      if (pf_sampler_limits == 0u) {{").unwrap();
         writeln!(s, "        {dest} = {};", fetch(&spatial, &option)).unwrap();
         writeln!(s, "      }} else {{").unwrap();
     }

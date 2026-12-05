@@ -69,7 +69,12 @@ fn select(input: &Path, lists: &[PathBuf], mut wanted: BTreeSet<String>) -> Resu
 
 // Send the exact buffer we translate to the validator. Inherit diagnostics
 // and always reap the child, including on a rejected/truncated stdin write.
-fn validate(tool: &Path, environment: &str, scalar: bool, bytes: &[u8]) -> io::Result<()> {
+pub(super) fn validate(
+    tool: &Path,
+    environment: &str,
+    scalar: bool,
+    bytes: &[u8],
+) -> io::Result<()> {
     let mut cmd = Command::new(tool);
     cmd.args(["--target-env", environment]);
     if scalar {
@@ -130,12 +135,11 @@ pub(super) fn reproduce(root: &Path, args: &[OsString]) -> Result<Value> {
     report(&package, Probe::Files, true)
 }
 
-pub(super) fn run(input: &Path, args: &[OsString]) -> Result<Value> {
-    let mut lists = Vec::new();
-    let mut labels = BTreeSet::new();
-    let mut target = None;
+pub(super) fn source_options<'a>(
+    args: &'a [OsString],
+    mut extra: impl FnMut(&str, &'a OsString) -> Result<()>,
+) -> Result<(&'a Path, &'a Path, Validation)> {
     let mut output = None;
-    let mut emit = None;
     let mut validator = None;
     let mut environment = None;
     let mut scalar = false;
@@ -149,23 +153,38 @@ pub(super) fn run(input: &Path, args: &[OsString]) -> Result<Value> {
             .next()
             .ok_or_else(|| format!("missing value for {flag:?}"))?;
         match text(flag)? {
-            "--programs" => lists.push(PathBuf::from(value)),
-            "--label" if labels.insert(text(value)?.to_owned()) => (),
             "--out" if output.is_none() => output = Some(Path::new(value)),
-            "--emit-msl" if emit.is_none() => emit = Some(Path::new(value)),
-            "--target" if target.is_none() => target = Some(parse_target(text(value)?)?),
             "--spirv-val" if validator.is_none() => validator = Some(Path::new(value)),
             "--target-env" if environment.is_none() => environment = Some(text(value)?),
-            _ => return Err(format!("unexpected or repeated build option {flag:?}").into()),
+            flag => extra(flag, value)?,
         }
     }
     let output = output.ok_or("missing --out")?;
-    let target = target.ok_or("missing --target")?;
     let validator = validator.unwrap_or_else(|| Path::new("spirv-val"));
     let rules = Validation {
         target_env: environment.unwrap_or("vulkan1.3").to_owned(),
         scalar_block_layout: scalar,
     };
+    rules.check()?;
+    Ok((output, validator, rules))
+}
+
+pub(super) fn run(input: &Path, args: &[OsString]) -> Result<Value> {
+    let mut lists = Vec::new();
+    let mut labels = BTreeSet::new();
+    let mut target = None;
+    let mut emit = None;
+    let (output, validator, rules) = source_options(args, |flag, value| {
+        match flag {
+            "--programs" => lists.push(PathBuf::from(value)),
+            "--label" if labels.insert(text(value)?.to_owned()) => (),
+            "--emit-msl" if emit.is_none() => emit = Some(Path::new(value)),
+            "--target" if target.is_none() => target = Some(parse_target(text(value)?)?),
+            _ => return Err(format!("unexpected or repeated build option {flag:?}").into()),
+        }
+        Ok(())
+    })?;
+    let target = target.ok_or("missing --target")?;
     for dir in Some(output).into_iter().chain(emit) {
         if dir.try_exists()?
             || dir.is_symlink()

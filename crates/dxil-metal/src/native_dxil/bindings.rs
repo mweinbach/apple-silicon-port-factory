@@ -203,6 +203,9 @@ pub struct ResourceAccess {
     /// Every load through this selection supports the optional direct compute
     /// argument in `indexed_raw`. Ordinary roots still require the whole range.
     pub guarded_raw: bool,
+    /// Every use checks the GPU selector before reading a texture descriptor.
+    /// Only a direct dispatch with the private arguments can omit unsafe slots.
+    pub guarded_texture: bool,
     /// DXIL permits a lane-varying selection. A false bit is no proof of a
     /// constant slot, even for a single dispatch.
     pub nonuniform: bool,
@@ -246,6 +249,10 @@ pub struct ResourceAccess {
 }
 
 impl ResourceAccess {
+    pub fn guarded_index(&self) -> bool {
+        self.guarded_raw || self.guarded_texture
+    }
+
     /// Is the containing Metal argument a statically laid out resource tree?
     /// The layout follows ordinary siblings too. The direct sampler heap is
     /// a separate argument. On submission the entire typed extent must fit,
@@ -311,6 +318,7 @@ impl ResourceAccess {
             mip_guard: None,
             inactive: None,
             guarded_raw: false,
+            guarded_texture: false,
             nonuniform: false,
             flags,
             read: false,
@@ -506,8 +514,8 @@ impl ResourceAccess {
 }
 
 pub(super) struct Plan {
-    /// Comparison result and its exact DWORD operand. Local to final emission.
-    pub inactive_test: Option<(usize, usize, bool)>,
+    /// Executed SSA sites for the inactive proofs. Local to final emission.
+    pub inactive_tests: Vec<(super::inactive::Site, super::inactive::Guard)>,
     pub memory: super::memory::Layout,
     pub ordered: super::raster_order::Layout,
     pub access: Vec<ResourceAccess>,
@@ -534,7 +542,7 @@ impl Plan {
         visibility: u32,
     ) -> Result<Self> {
         let mut plan = Self {
-            inactive_test: None,
+            inactive_tests: Vec::new(),
             memory: Default::default(),
             ordered: Default::default(),
             access: vec![],

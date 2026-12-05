@@ -143,7 +143,7 @@ pub(in super::super) fn write_masked(
     ir: &Shader,
     blocks: &[String],
     exit: &str,
-    vote: Option<crate::native_dxil::indexed_raw::Vote>,
+    vote: Option<crate::native_dxil::indexed::Vote>,
 ) -> Result<()> {
     let MaskedSchedule {
         order,

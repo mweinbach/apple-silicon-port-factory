@@ -59,6 +59,40 @@ Build a separate package for each deployment, for example `ios-26.0` and
 require the matching platform and a sufficient OS version. The package ships
 Metal library bytes. Final device pipeline creation can still cost time.
 
+## Export optimized SPIR-V
+
+Use this optional step when you want to inspect, validate or package the
+rewritten module. Ordinary builds read the file you give them. The command
+requires a new output file and keeps the original byte order and entry list.
+It runs `spirv-val` on both sides with the same Vulkan target and feature
+flags. Pass `--scalar-block-layout` only for programs using that feature.
+
+```sh
+"$tool" optimize "$COMPUTE_SPV" --target-env vulkan1.3 \
+  --out "$work/optimized.spv" > "$work/optimization.json"
+"$tool" build "$work/optimized.spv" --target-env vulkan1.3 \
+  --target macos-26.0 --out "$work/optimized-programs"
+"$tool" reproduce "$work/optimized-programs" "$work/optimized.spv"
+```
+
+Keep the JSON with the original. The two digests identify which bytes to
+use in a group request and for reproduction. Change a stage digest only
+after matching its original digest. Preserve stage order, entry names,
+specializations and ray record selection.
+
+The Rust API `vulkan_shader::optimize_module` handles the whole module.
+`optimize_entry` also checks that the requested declaration exists.
+Callers of either API validate the bytes separately. The local shader
+rewrites also apply to geometry, tessellation, mesh and ray stages.
+Supported ARM graphs can share identical constants under the
+[graph import checks](../crates/dxil-metal/ARM_TENSORS.md). Some modules
+pass through byte for byte. A rewrite count measures changes to SPIR-V.
+Measure any speed or memory benefit on the intended workload.
+
+The [coverage regression](../crates/dxil-metal/examples/vulkan-coverage/README.md#check-export-and-fresh-device-replay-in-one-run)
+can build, reproduce and link the resulting packages in a separate process.
+This workflow leaves the live Vulkan bridge and its selection policy alone.
+
 ## Select a group
 
 Use an ordered JSON list of programs. Each object contains a unique `label`

@@ -131,6 +131,51 @@ fn validator() -> String {
 }
 
 #[test]
+#[ignore = "requires SPIRV-Tools"]
+fn optimized_files_preserve_endianness_and_never_overwrite_inputs() {
+    let temp = Temp::new();
+    let root = &temp.0;
+    let mut input = sample_vulkan_compute_spirv();
+    let mut outputs = vec![];
+    for (i, big) in [false, true].into_iter().enumerate() {
+        if big {
+            for w in input.chunks_exact_mut(4) {
+                w.reverse();
+            }
+        }
+        fs::write(root.join("input.spv"), &input).unwrap();
+        let out = format!("out-{i}.spv");
+        let optimize = |dest: &str| {
+            let mut cmd = command(root);
+            cmd.args([
+                "optimize",
+                "input.spv",
+                "--out",
+                dest,
+                "--spirv-val",
+                &validator(),
+            ]);
+            cmd
+        };
+        let report = run(&mut optimize(&out));
+        let result = fs::read(root.join(&out)).unwrap();
+        assert_eq!(report["big_endian"], big);
+        assert_eq!(report["original_sha256"], digest(&input));
+        assert_eq!(report["optimized_sha256"], digest(&result));
+        assert_eq!(report["changed"], input != result);
+        assert_eq!(&input[..4], &result[..4]);
+        outputs.push(programs::words(&result).unwrap());
+        assert!(!optimize("input.spv").output().unwrap().status.success());
+        assert_eq!(fs::read(root.join("input.spv")).unwrap(), input);
+        reject(optimize(&out).arg("--out").arg("other.spv"), "repeated");
+        fs::write(root.join("input.spv"), &input[..16]).unwrap();
+        reject(&mut optimize("other.spv"), "validation failed");
+        assert!(!root.join("other.spv").exists());
+    }
+    assert_eq!(outputs[0], outputs[1]);
+}
+
+#[test]
 #[ignore = "requires SPIRV-Tools and Xcode with macOS Metal tools"]
 fn originals_are_validated_and_rebuilt_before_distribution() {
     let temp = Temp::new();

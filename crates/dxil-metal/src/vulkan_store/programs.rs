@@ -112,7 +112,9 @@ fn check_library(target: MetalTarget, program: &Program, bytes: &[u8]) -> io::Re
     Ok(())
 }
 
-fn words(raw: &[u8]) -> io::Result<Vec<u32>> {
+/// Decode either SPIR-V byte order for the in-memory program APIs. Keep the
+/// original bytes for validation and content identities.
+pub fn words(raw: &[u8]) -> io::Result<Vec<u32>> {
     let bytes = normalize_spirv_le(raw).map_err(invalid)?;
     Ok(bytes
         .chunks_exact(4)

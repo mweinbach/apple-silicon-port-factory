@@ -212,7 +212,7 @@ python3 scripts/check_vulkan_samples.py out/shader-kit "$samples" \
   out/vulkan-check --spirv-val "$validator"
 ```
 
-The script keeps three directories. `plain` and `scalar` use exactly the
+By default the script keeps three directories. `plain` and `scalar` use exactly the
 34 named groups. `plain-zero` adds one independently composed request.
 Use `--profile` with any one of these names to run just that check. Each
 directory contains a strict source report, a program package, a path map,
@@ -232,6 +232,39 @@ participate in a link under plain validation. It cannot stand in for the
 original reflection program, which needs the scalar layout closest-hit
 shader. The [ray example](../../../../docs/VULKAN_PROGRAMS.md#select-ray-records-explicitly)
 checks both a hit and a miss from the exported bytes.
+
+#### Build a separate package that covers every path
+
+Follow the [recovery instructions](../../tools/spirv-reference/RECOVERY.md)
+to produce the directory containing `predecessor/` and `recompiled/`.
+Pass that directory as `$alternates`. Use a fresh output path.
+
+```sh
+python3 scripts/check_vulkan_samples.py out/shader-kit "$samples" \
+  out/vulkan-check-all --spirv-val "$validator" --recovery "$alternates"
+```
+
+This runs the original checks first, then two additional scalar-layout
+checks. Both require strict success in the source and replay commands.
+
+* `prepared/provenance.json` maps all 592 original paths and hashes to
+  the inputs actually built. The script checks all original bytes and
+  pins each alternate. It keeps 587 unchanged, takes three earlier HLSL
+  binaries and uses two new Slang compilations. It keeps 33 compatible
+  original groups, tests the mismatched Slang miss independently and
+  adds the separately labelled cross-language composition below.
+* `optimized/` runs [`vulkan-program optimize`](../../../../docs/VULKAN_PROGRAMS.md#export-optimized-spir-v)
+  on the prepared modules. It checks output digests and rewrite counts
+  against the first survey of those bytes and updates the requested
+  stage digests. It then repeats validation, translation, export,
+  reproduction and isolated device linkage on the actual output files.
+
+These two runs pass `--no-auto-programs` with the explicit groups.
+The flag skips speculative single-stage probes for advanced entries,
+including the culling pair that needs to link together. Every entry
+still needs its own evidence at the requested level. The original runs
+retain the probes, the five invalid inputs under scalar layout and the
+rejected same-directory ray group. Report these populations separately.
 
 ### Other groupings
 
@@ -309,7 +342,8 @@ A compiler that disagrees with it reports its own decline or error.
    shared program reader must agree. A damaged tail can leave useful earlier
    declarations in the inventory. Check `declarations`, `without_entries`
    and `entry_inventory_complete` before using entry totals as a denominator.
-2. Each entry's `optimized_spirv` measures `vulkan_shader::optimize_spirv`.
+2. Each entry's `optimized_spirv` measures `vulkan_shader::optimize_entry`,
+   which checks the requested declaration and rewrites the whole module.
    A pass requires revalidation with the same target and flags, identical
    declarations, and agreement between byte changes and the rewrite count.
    Unchanged outputs count separately. An unsupported optimizer remains

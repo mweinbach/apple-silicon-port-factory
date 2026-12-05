@@ -51,7 +51,12 @@ fn build_graphs() {
         );
     };
     for (name, rel) in GRAPHS {
-        build(name, fs::read(samples().join(rel)).unwrap(), "main");
+        let input = fs::read(samples().join(rel)).unwrap();
+        let original = dxil_metal::vulkan_store::programs::words(&input).unwrap();
+        build(name, input, "main");
+        let output = dxil_metal::vulkan_shader::optimize_entry(&original, None, "main").unwrap();
+        assert!(output.rewrites > 0 && output.words.len() < original.len());
+        build(&format!("{name}-optimized"), bytes(&output.words), "main");
     }
     build(
         "asymmetric",
@@ -474,6 +479,9 @@ fn replay_graphs() {
     pooling(&open(&device, "pool"));
     convolution(&open(&device, "conv"));
     quantized(&open(&device, "quant"));
+    pooling(&open(&device, "pool-optimized"));
+    convolution(&open(&device, "conv-optimized"));
+    quantized(&open(&device, "quant-optimized"));
     asymmetric(&open(&device, "asymmetric"));
     rounding(&open(&device, "rounding"));
     widening(&open(&device, "widen"));

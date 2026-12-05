@@ -2094,6 +2094,15 @@ pub const KNOBS: &[KnobSpec] = &[
         crates: &["d3d12-metal", "d3d12-replay"],
     },
     KnobSpec {
+        name: "PORT_D3D12_DISPATCH_TEXTURE_SUBSET",
+        aliases: &[],
+        kind: KnobType::String,
+        default: "",
+        description: "Capture selected absolute texture SRV registers as decimal space:first=register,... or space:first=none. Omitted registers require checked execution.",
+        affects_aot_key: false,
+        crates: &["d3d12-metal", "d3d12-replay"],
+    },
+    KnobSpec {
         name: "PORT_D3D12_DISPATCH_TRIGGER",
         aliases: &[],
         kind: KnobType::Path,

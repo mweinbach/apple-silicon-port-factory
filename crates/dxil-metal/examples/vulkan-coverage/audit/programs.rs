@@ -26,6 +26,7 @@ use std::{
 
 #[derive(Default)]
 pub struct Programs {
+    pub no_auto: bool,
     pub manifests: Vec<Value>,
     pub rows: Vec<Program>,
     selected: BTreeSet<String>,
@@ -134,7 +135,7 @@ impl Programs {
     pub fn retain(&mut self, digest: &str, binary: Binary) {
         let mut needed = self.selected.contains(digest);
         for p in &binary.points {
-            if p.ordinary() {
+            if p.ordinary() || self.no_auto {
                 continue;
             }
             needed = true;

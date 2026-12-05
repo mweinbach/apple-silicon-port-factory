@@ -101,14 +101,14 @@ pub(super) fn source_with_gradients(
     }
     let projection = super::mip::contract(&plan.access)?;
     let inactive = super::inactive::contract(&plan.access)?;
-    let indexed_raw = super::indexed_raw::contract(&plan.access)?;
+    let indexed = super::indexed::contract(&plan.access)?;
     let root = if let Some((r, _)) = projection {
         super::mip::declaration(&mut s, r)?;
         "pf_arguments"
-    } else if indexed_raw.is_some() {
-        super::indexed_raw::declaration(&mut s, ir);
+    } else if let Some(first) = indexed {
+        super::indexed::declaration(&mut s, ir, first.guarded_raw);
         "pf_arguments"
-    } else if inactive.is_some() {
+    } else if !inactive.is_empty() {
         super::inactive::declaration(&mut s);
         "pf_arguments"
     } else {
@@ -134,12 +134,12 @@ pub(super) fn source_with_gradients(
     if let Some((r, _)) = projection {
         super::mip::prologue(&mut s, r);
         body(&mut s, ir, plan, &super::mip::exit())?;
-    } else if let Some(g) = inactive {
-        super::inactive::prologue(&mut s, g);
-        body(&mut s, ir, plan, &super::inactive::exit())?;
+    } else if !inactive.is_empty() {
+        super::inactive::prologue(&mut s, &inactive);
+        body(&mut s, ir, plan, &super::inactive::exit(&inactive))?;
     } else {
-        if let Some(r) = indexed_raw {
-            super::indexed_raw::prologue(&mut s, ir, r);
+        if let Some(r) = indexed {
+            super::indexed::prologue(&mut s, ir, r, &plan.access)?;
         }
         body(&mut s, ir, plan, "return;")?;
     }
@@ -194,9 +194,9 @@ pub(super) fn body_with(
     // undefined edge copy without the same proof on the final graph.
     let guards = super::guards::verify(ir)?;
     let gradients = gradients::lower(ir, plan)?;
-    let indexed = plan.access.iter().any(|a| a.guarded_raw);
+    let indexed = plan.access.iter().any(|a| a.guarded_index());
     let vote = if indexed {
-        super::indexed_raw::Vote::for_shader(ir)
+        super::indexed::Vote::for_shader(ir)
     } else {
         None
     };
@@ -266,14 +266,14 @@ pub(super) fn body_with(
                 }
             }
             if indexed {
-                if let Some(a) = super::indexed_raw::selection(plan, i) {
+                if let Some(a) = super::indexed::selection(plan, i) {
                     let dst = if vote.is_some() {
                         flow::flush_active(&mut collective, &mut text);
                         &mut collective
                     } else {
                         &mut text
                     };
-                    super::indexed_raw::select(dst, a, vote)?;
+                    super::indexed::select(dst, a, vote)?;
                 }
             }
             let guard = guards.store_condition(i);
@@ -515,9 +515,7 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
     if ty == Ty::Handle {
         return Ok(());
     } // Resolved symbolically in Plan.
-    if let Some((_, operand, zero)) = plan.inactive_test.filter(|(id, ..)| i.result == Some(*id)) {
-        super::inactive::check(s, &value(ir, operand)?, zero);
-    }
+    super::inactive::comparison(s, plan, i.result);
     let expr = match i.op {
         Op::Vector(_) => return Err(super::invalid("unexpanded vector instruction")),
         Op::Memory(ref op) => return super::memory::emit(s, ir, &plan.memory, i, op),
@@ -637,12 +635,9 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
                             } else {
                                 "uint"
                             };
-                        writeln!(
-                            s,
-                            "    v{id}[{j}] = as_type<{component}>({prefix}_load(p, size, base + {}ul));",
-                            j * 4
-                        )
-                        .unwrap();
+                        let load = format!("{prefix}_load(p, size, base + {}ul)", j * 4);
+                        let word = super::inactive::loaded(s, plan, id, j, load);
+                        writeln!(s, "    v{id}[{j}] = as_type<{component}>({word});").unwrap();
                     }
                 }
             } else {
