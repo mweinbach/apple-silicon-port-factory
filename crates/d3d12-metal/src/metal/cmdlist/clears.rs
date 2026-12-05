@@ -1138,6 +1138,48 @@ impl CommandList {
         self.dsv_clear_slice(&tex, level, slice, 1, depth, stencil, v.resource)
     }
 
+    /// Materialize a postponed placed clear before any external temporal
+    /// encoder or the end of the list. Order real heap reuse on both sides,
+    /// including tile stores. Never dereference recording-time Resource
+    /// pointers here. The weak registrations are checked at submission.
+    pub(super) fn flush_depth_handoff(&mut self) -> Result<(), String> {
+        if !self.native_checks.as_ref().is_some_and(|p| p.pending_depth()) {
+            return Ok(());
+        }
+        let result = self.encode_depth_handoff();
+        if let Err(e) = &result {
+            // Even a caller submitting the raw command buffer must fail.
+            self.native_checks.as_mut().unwrap().error = Some(e.clone());
+        }
+        result
+    }
+
+    fn encode_depth_handoff(&mut self) -> Result<(), String> {
+        self.order_placements();
+        self.end_encoder();
+        let pass = self.native_checks.as_mut().unwrap().take_depth_pass()?;
+        let rp = MTL4RenderPassDescriptor::new();
+        let d = rp.depthAttachment();
+        d.setTexture(Some(&pass.texture));
+        d.setLoadAction(MTLLoadAction::Clear);
+        d.setClearDepth(f64::from(pass.depth));
+        d.setStoreAction(MTLStoreAction::Store);
+        let s = rp.stencilAttachment();
+        s.setTexture(Some(&pass.texture));
+        s.setLoadAction(MTLLoadAction::Clear);
+        // The actual overlapping copy read invalidated the entire differently
+        // shaped opaque replacement. Never load its former stencil metadata.
+        // Choose zero only for this unspecified plane, after the old reads.
+        s.setClearStencil(u32::from(pass.stencil.unwrap_or(0)));
+        s.setStoreAction(MTLStoreAction::Store);
+        self.util_render_pass(&rp, &[], pt::kind::CLEAR)
+            .ok_or("cannot encode deferred placed depth clear")?;
+        stats::inc(&stats::c::clear_pass);
+        self.order_placements();
+        self.end_encoder();
+        Ok(())
+    }
+
     /// Clear `layers` slices starting at `slice` in one (layered) render pass.
     #[allow(clippy::too_many_arguments)]
     fn dsv_clear_slice(
@@ -1450,9 +1492,26 @@ impl CommandList {
         if !clear_d && !clear_s {
             return Ok(());
         }
-        self.placed_access(&*(v.resource as *const Resource));
-        let slices = v.slices.max(1) as usize;
+        let r = &*(v.resource as *const Resource);
         let (d_val, s_val) = (clear_d.then_some(depth), clear_s.then_some(stencil));
+        if clear_d
+            && rects.is_empty()
+            && (0.0..=1.0).contains(&depth)
+            && self.predication.is_none()
+            && self.kind == super::ListType::Direct
+            && v.flags == super::view_flags::IS_DSV
+            && v.matches_depth(r, 20, 1)
+            && v.ty == MTLTextureType::Type2D.0 as u32
+            && v.mip == 0
+            && v.plane == 0
+            && v.first_slice == 0
+            && v.slices == 1
+            && self.native_checks.as_mut().is_some_and(|p| p.defer_depth(r, depth, s_val))
+        {
+            return Ok(());
+        }
+        self.placed_access(r);
+        let slices = v.slices.max(1) as usize;
         if rects.is_empty() && slices == 1 && !legacy_barriers() {
             return self.defer_clear(
                 *v,

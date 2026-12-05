@@ -784,6 +784,11 @@ impl CommandList {
         self.pt_note_util(pt::synth::COPY_BLIT, 0);
         if let Some((sv, dv)) = try_matching_copy_textures(src, dst)? {
             unsafe { e.copyFromTexture_toTexture(&sv, &dv) };
+            if self.kind == super::ListType::Direct && self.predication.is_none() {
+                if let Some(plan) = &mut self.native_checks {
+                    plan.copied_depth(src, dst);
+                }
+            }
         } else {
             let mips = src.desc.mip_levels().min(dst.desc.mip_levels());
             let slices = src.desc.array_size().min(dst.desc.array_size());
