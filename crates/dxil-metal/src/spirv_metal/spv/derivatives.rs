@@ -444,12 +444,20 @@ impl Extension for Groups {
             body,
             &format!("\n    const uint {name} = 4u * pf_quad_group + pf_quad_lane;"),
         );
-        source.replace_range(start..start+old.len(),"uint pf_quad_group [[quadgroup_index_in_threadgroup]], uint pf_quad_lane [[thread_index_in_quadgroup]]");
+        source.replace_range(
+            start..start+old.len(),
+            "uint pf_quad_group [[quadgroup_index_in_threadgroup]], uint pf_quad_lane [[thread_index_in_quadgroup]]",
+        );
         let mode = match self {
             Self::Linear => "linear",
             Self::Quads => "quads",
         };
-        out.requirements.insert("compute_derivatives.v1".into(),format!(r#"{{"mode":"{mode}","full_workgroups":true,"ir_LocalInvocationIndex":"4*quadgroup_index_in_threadgroup+thread_index_in_quadgroup","ordinary_derivative":"fine"}}"#));
+        let index = "4*quadgroup_index_in_threadgroup+thread_index_in_quadgroup";
+        let contract = format!(
+            r#"{{"mode":"{mode}","full_workgroups":true,"ir_LocalInvocationIndex":"{index}","ordinary_derivative":"fine"}}"#
+        );
+        out.requirements
+            .insert("compute_derivatives.v1".into(), contract);
         Ok(())
     }
 }

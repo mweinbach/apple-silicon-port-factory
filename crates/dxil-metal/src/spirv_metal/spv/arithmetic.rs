@@ -23,7 +23,7 @@ impl Minors<'_> {
     fn cofactor(&mut self, rows: u8, cols: u8, r: u8, c: u8) -> Result<u32, Error> {
         let sub = self.det(rows ^ (1 << r), cols ^ (1 << c))?;
         let parity = (rows & ((1 << r) - 1)).count_ones() + (cols & ((1 << c) - 1)).count_ones();
-        if parity % 2 == 0 {
+        if parity.is_multiple_of(2) {
             Ok(sub)
         } else {
             self.out.value(Op::FNegate, self.scalar, &[sub])

@@ -37,13 +37,14 @@ pub(super) fn check_offsets(words: &[u32]) -> Result<(), Error> {
             {
                 interfaces.insert(*id, arrays.get(ty).copied().unwrap_or(*ty));
             }
-            (Some(Op::Variable), [_, ptr, id, ..]) => {
+            (Some(Op::Variable), [_, ptr, id, ..])
                 if interfaces
                     .get(ptr)
-                    .is_some_and(|ty| offsets.contains(ty) || offsets.contains(id))
-                {
-                    return Err(unsupported(format!("stage interface Offset on %{id} requires per-task data or transform feedback")));
-                }
+                    .is_some_and(|ty| offsets.contains(ty) || offsets.contains(id)) =>
+            {
+                return Err(unsupported(format!(
+                    "stage interface Offset on %{id} requires per-task data or transform feedback"
+                )));
             }
             _ => {}
         }

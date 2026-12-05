@@ -114,9 +114,9 @@ pub(in crate::spirv_metal) fn lower(
     }
     let mut new_ints = Vec::new();
     for bits in [16, 32] {
-        if !ints.contains_key(&bits) {
+        if let std::collections::btree_map::Entry::Vacant(entry) = ints.entry(bits) {
             let id = out.id()?;
-            ints.insert(bits, id);
+            entry.insert(id);
             new_ints.push([id, bits, 0]);
         }
     }
