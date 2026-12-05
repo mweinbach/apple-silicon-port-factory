@@ -5,7 +5,7 @@ use super::{
     guarded::{Report, Shared},
     handoff::Discard,
     registry::{self, Pins},
-    GroupKind, Input, Plan, Step,
+    GroupKind, Input, Plan,
 };
 use dxil_metal::{
     native::NativeBindings,
@@ -235,11 +235,25 @@ impl Plan {
 
     // Only a fully encoded plain command may establish the possible reader.
     pub(in crate::metal) fn finish_plain_indirect(&mut self) {
-        if let Some(Step::Group(g)) = self.steps.last_mut() {
-            if g.kind == GroupKind::IndirectCompute {
-                g.plain_indirect = true;
-                self.has_plain_indirect = true;
-            }
+        let need_reader = !self.has_indirect_image_reader;
+        let Ok((g, checks, _)) = self.current_dispatch() else {
+            return;
+        };
+        if g.kind != GroupKind::IndirectCompute {
+            return;
         }
+        g.plain_indirect = true;
+        // Volatile slots are unknown until submission, but the earlier
+        // operation must at least be capable of reading a whole image.
+        // Avoid extra encoders and grid storage until that is possible.
+        let reader = need_reader
+            && g.projection.is_none()
+            && g.inactive.is_none()
+            && g.indexed.is_none()
+            && g.line_heap.is_none()
+            && checks.iter().any(|c| c.possible_indirect_reader())
+            && Pins::tracks_images(checks, false, true);
+        self.has_indirect_image_reader |= reader;
+        self.has_plain_indirect = true;
     }
 }

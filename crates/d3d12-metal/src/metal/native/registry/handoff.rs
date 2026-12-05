@@ -19,8 +19,8 @@ use std::{
     },
 };
 
-mod tiles;
 mod empty;
+mod tiles;
 mod witness;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -288,16 +288,12 @@ impl Pins {
         self.activity.begin_list();
     }
 
-    pub(in crate::metal::native) fn begin_images(
-        &mut self,
+    pub(in crate::metal::native) fn tracks_images(
         group: &[Check],
         candidate: bool,
         indirect: bool,
-    ) {
-        let Some(spans) = &mut self.dispatch else {
-            return;
-        };
-        if group.iter().all(|c| {
+    ) -> bool {
+        group.iter().all(|c| {
             let a = &c.access;
             c.producer == ShaderProducer::NativeDxil
                 && c.stage == ShaderStage::Compute
@@ -331,7 +327,18 @@ impl Pins {
             && group
                 .iter()
                 .any(|c| c.access.class == Class::Uav && c.access.write)
-        {
+    }
+
+    pub(in crate::metal::native) fn begin_images(
+        &mut self,
+        group: &[Check],
+        candidate: bool,
+        indirect: bool,
+    ) {
+        let Some(spans) = &mut self.dispatch else {
+            return;
+        };
+        if Self::tracks_images(group, candidate, indirect) {
             spans.images = Some(Box::new(Operation {
                 candidate,
                 indirect,

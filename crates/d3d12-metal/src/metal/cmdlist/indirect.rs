@@ -1310,19 +1310,38 @@ impl CommandList {
         pso: &crate::metal::pipeline::ComputePipeline,
         work: u64,
     ) -> Result<u64, String> {
-        if !self.native_checks.as_ref().is_some_and(|p| p.has_plain_indirect) {
+        if !self
+            .native_checks
+            .as_ref()
+            .is_some_and(|p| p.has_plain_indirect)
+        {
             return Ok(work);
         }
-        let (check, params, dispatch, init) = if let Some(proof) = pso.axis.as_ref().and_then(|a| a.tiles.as_ref()) {
-            let Some(check) = clear::tile_kernel()? else { return Ok(work) };
+        let (check, params, dispatch, init) = if let Some(proof) =
+            pso.axis.as_ref().and_then(|a| a.tiles.as_ref())
+        {
+            let Some(check) = clear::tile_kernel()? else {
+                return Ok(work);
+            };
             let [_, discard] = clear::handoff_kernels()?.ok_or("missing tile discard kernel")?;
             self.flush_icb_prepass_if_pending();
             self.flush_clears(&stats::c::cf_barrier_res, |_| true)?;
-            let private = self.native_checks.as_mut().unwrap().arm_tiles(proof, work)?;
+            let private = self
+                .native_checks
+                .as_mut()
+                .unwrap()
+                .arm_tiles(proof, work)?;
             let [dispatch, initialize, target] = private.addresses();
-            (check, dispatch, dispatch, Some((discard, initialize, target)))
+            (
+                check,
+                dispatch,
+                dispatch,
+                Some((discard, initialize, target)),
+            )
         } else {
-            let Some((copy, params, dispatch)) = self.native_checks.as_mut().unwrap().arm_empty(work)? else {
+            let Some((copy, params, dispatch)) =
+                self.native_checks.as_mut().unwrap().arm_empty(work)?
+            else {
                 return Ok(work);
             };
             self.flush_icb_prepass_if_pending();
@@ -1338,21 +1357,36 @@ impl CommandList {
         e.setArgumentTable(Some(&table));
         e.setComputePipelineState(check);
         e.dispatchThreadgroups_threadsPerThreadgroup(
-            MTLSize { width: 1, height: 1, depth: 1 },
-            MTLSize { width: 64, height: 1, depth: 1 },
+            MTLSize {
+                width: 1,
+                height: 1,
+                depth: 1,
+            },
+            MTLSize {
+                width: 64,
+                height: 1,
+                depth: 1,
+            },
         );
         self.note_stage_ran(MTLStages::Dispatch);
         self.order_placements();
         self.end_encoder();
 
-        let Some((discard, initialize, target)) = init else { return Ok(dispatch) };
+        let Some((discard, initialize, target)) = init else {
+            return Ok(dispatch);
+        };
         let e = self.compute().ok_or("tile discard encoder")?;
         unsafe { table.setAddress_atIndex(target, 0) };
         e.setArgumentTable(Some(&table));
         e.setComputePipelineState(discard);
         unsafe {
             e.dispatchThreadgroupsWithIndirectBuffer_threadsPerThreadgroup(
-                initialize, MTLSize { width: 8, height: 8, depth: 1 },
+                initialize,
+                MTLSize {
+                    width: 8,
+                    height: 8,
+                    depth: 1,
+                },
             );
         }
         self.note_stage_ran(MTLStages::Dispatch);
