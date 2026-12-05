@@ -125,6 +125,9 @@ impl Mode {
 fn mode() -> &'static Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     MODE.get_or_init(|| {
+        if dxil_metal::vulkan_bundle::active().is_some() {
+            return Mode::parse("cache-only", true);
+        }
         let value = std::env::var_os("PORT_VULKAN_SHADER_MODE").unwrap_or_default();
         let value = value.to_string_lossy();
         let cache_only = !matches!(&*value, "" | "off" | "passthrough")
@@ -133,6 +136,15 @@ fn mode() -> &'static Mode {
                 || matches!(BackendKind::from_env(), Some(BackendKind::CacheOnly)));
         Mode::parse(&value, cache_only)
     })
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn verify_packaged_playback() -> Result<(), Failure> {
+    // Also catches early initialization of a different mode before activation.
+    if !mode().required || mode().live_target()? != Some(Target::CacheOnly) {
+        return Err(invalid("Vulkan package requires cache-only playback"));
+    }
+    portable::check_target(portable::player()?)
 }
 
 pub(super) fn replay() -> bool {

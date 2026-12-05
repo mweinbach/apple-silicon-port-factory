@@ -17,7 +17,9 @@ fn main() {
     let bundled_moltenvk = frameworks_dir.join("libMoltenVK.dylib");
     let shader_namespace: &str = __SHADER_NAMESPACE_DEBUG__;
     let shader_compiler: &str = __SHADER_COMPILER_DEBUG__;
-    let precompiled = !shader_namespace.is_empty();
+    let vulkan_package: &str = __VULKAN_PACKAGE_DEBUG__;
+    let direct_vulkan = !vulkan_package.is_empty();
+    let precompiled = !shader_namespace.is_empty() || direct_vulkan;
 
     fn dir_is_writable(dir: &std::path::Path) -> bool {
         #[cfg(unix)]
@@ -65,9 +67,12 @@ fn main() {
         println!("  Bundled DXILConv (DX11): {}", bundled_dxilconv.is_file());
         println!("  Bundled MoltenVK (VK)  : {}", bundled_moltenvk.is_file());
         println!("  Shader Mode            : {}", if precompiled { "precompiled" } else { "runtime" });
-        if precompiled {
+        if !shader_namespace.is_empty() {
             println!("  Shader Namespace       : {shader_namespace}");
             println!("  Shader Compiler        : {shader_compiler}");
+        }
+        if direct_vulkan {
+            println!("  Vulkan Package         : {vulkan_package}");
         }
         return;
     }
@@ -118,6 +123,16 @@ fn main() {
     };
 
     let mut cmd = std::process::Command::new(&loader_bin);
+    if direct_vulkan {
+        if !has_bundled_game || !bundled_manifest.is_file() || loader_bin.is_symlink() {
+            eprintln!("Vulkan package requires its bundled PE, manifest and runner");
+            std::process::exit(1);
+        }
+        // Native children invoke port-runner directly. An app invocation is
+        // always the primary launch, even with inherited child settings.
+        cmd.env_remove("PORT_CHILD_PROCESS")
+            .arg("--require-vulkan-package").arg(vulkan_package);
+    }
     if has_bundled_game {
         cmd.arg("--game-dir")
             .arg(&game_dir)
@@ -142,7 +157,7 @@ fn main() {
             .env("SteamGameId", bundled_steam_app_id);
     }
 
-    if has_bundled_game && env_unset("PORT_GAME_DIR") {
+    if has_bundled_game && (direct_vulkan || env_unset("PORT_GAME_DIR")) {
         cmd.env("PORT_GAME_DIR", &game_dir);
     }
     if bundled_manifest.is_file() && (precompiled || env_unset("PORT_MANIFEST")) {
@@ -237,7 +252,7 @@ fn main() {
     if bundled_moltenvk.is_file() && env_unset("PORT_VULKAN_DYLIB") {
         cmd.env("PORT_VULKAN_DYLIB", &bundled_moltenvk);
     }
-    if precompiled {
+    if !shader_namespace.is_empty() {
         // The runner validates the signed inventory and pins all cache paths after
         // applying manifest knobs. Requiring the namespace also catches a lost index.
         if std::env::var_os("PORT_SHADER_COMPILER").is_some_and(|v| {
@@ -250,8 +265,23 @@ fn main() {
             .env("PORT_SHADER_COMPILER", shader_compiler)
             .env("PORT_SHADER_BACKEND", "cache-only")
             .env("PORT_SHADER_FINGERPRINT", shader_namespace)
-            .env_remove("PORT_SHADER_SELECTION")
-            .env_remove("PORT_SHADER_TARGET");
+            .env_remove("PORT_SHADER_SELECTION");
+        if !direct_vulkan {
+            cmd.env_remove("PORT_SHADER_TARGET");
+        }
+    }
+    if direct_vulkan {
+        // The runner verifies the pin and fixes the store and ABI after
+        // manifest processing. Do not carry host dyld search overrides into it.
+        for (key, _) in std::env::vars_os() {
+            if key.as_encoded_bytes().starts_with(b"DYLD_") {
+                cmd.env_remove(key);
+            }
+        }
+        cmd.env_remove("DYLD_FALLBACK_LIBRARY_PATH")
+            .env("PORT_VULKAN_DYLIB", &bundled_moltenvk)
+            .env("PORT_VULKAN_SHADER_MODE", "cache-only")
+            .env("PORT_SHADER_BACKEND", "cache-only");
     }
 
     use std::os::unix::process::CommandExt;

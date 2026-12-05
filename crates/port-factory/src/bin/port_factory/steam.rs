@@ -8,8 +8,8 @@ use port_factory::steam_library::{
     apply_post_install, convert_steam_game, default_apps_dir, default_steam_downloads_dir,
     download_steam_game, find_depot_downloader, format_steam_scan_report, install_depot_downloader,
     port_steam_game, resolve_steam_target_app_id, sanitize_game_title, scan_all_steam_libraries,
-    write_steam_browser_html, ConversionFormat, SteamConvertOptions, SteamDownloadOptions,
-    SteamPortOptions, NativePipelines, PrecompiledOptions,
+    write_steam_browser_html, ConversionFormat, NativePipelines, PrecompiledOptions,
+    SteamConvertOptions, SteamDownloadOptions, SteamPortOptions, VulkanOptions,
 };
 use std::path::PathBuf;
 
@@ -360,7 +360,7 @@ pub fn cmd_steam_postinstall(args: &[String]) -> Result<i32> {
 pub fn cmd_steam_convert(args: &[String]) -> Result<i32> {
     if args.is_empty() {
         return Err(usage_err(
-            "steam-convert requires <APPID_OR_NAME_OR_DIR_OR_APP> [--format app|aot-crate|shaders] [--out PATH] [--shader-limit N] [--precompiled-shaders [--shader-manifest DIR] [--pso-manifest DIR] [--native-pipelines host|family] [--with-moltenvk]] [--sign-identity ID]",
+            "steam-convert requires <APPID_OR_NAME_OR_DIR_OR_APP> [--format app|aot-crate|shaders] [--out PATH] [--shader-limit N] [--precompiled-shaders [--shader-manifest DIR] [--pso-manifest DIR] [--native-pipelines host|family] [--with-moltenvk]] [--vulkan-store DIR and/or --vulkan-capture DIR, --moltenvk FILE --moltenvk-notices FILE] [--sign-identity ID]",
         ));
     }
     let mut target: Option<String> = None;
@@ -374,6 +374,7 @@ pub fn cmd_steam_convert(args: &[String]) -> Result<i32> {
     let mut prewarm_host_pso_cache = true;
     let mut precompiled = false;
     let mut release = PrecompiledOptions::default();
+    let (mut store, mut capture, mut driver, mut notices) = (None, None, None, None);
     let mut codesign_identity: Option<String> = None;
 
     let mut cur = ArgCursor::new(args);
@@ -398,6 +399,21 @@ pub fn cmd_steam_convert(args: &[String]) -> Result<i32> {
             "--no-shaders" => precompile_shaders = false,
             "--precompiled-shaders" => precompiled = true,
             "--with-moltenvk" => release.include_moltenvk = true,
+            "--vulkan-store" | "--vulkan-capture" | "--moltenvk" | "--moltenvk-notices" => {
+                let slot = match a {
+                    "--vulkan-store" => &mut store,
+                    "--vulkan-capture" => &mut capture,
+                    "--moltenvk" => &mut driver,
+                    _ => &mut notices,
+                };
+                let value = cur
+                    .next_opt_value()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| usage_err(format!("{a} requires a path")))?;
+                if slot.replace(PathBuf::from(value)).is_some() {
+                    return Err(usage_err(format!("duplicate {a}")));
+                }
+            }
             "--native-pipelines" => {
                 release.native = Some(
                     match cur.next_or_err("--native-pipelines requires host or family")? {
@@ -468,7 +484,23 @@ pub fn cmd_steam_convert(args: &[String]) -> Result<i32> {
             "--shader-manifest, --native-pipelines and --with-moltenvk require --precompiled-shaders",
         ));
     }
+    let vulkan = if store.is_some() || capture.is_some() || driver.is_some() || notices.is_some() {
+        if store.is_none() && capture.is_none() {
+            return Err(usage_err("supply --vulkan-store or --vulkan-capture"));
+        }
+        Some(VulkanOptions {
+            store,
+            capture,
+            moltenvk: driver
+                .ok_or_else(|| usage_err("Vulkan packaging requires --moltenvk FILE"))?,
+            notices: notices
+                .ok_or_else(|| usage_err("Vulkan packaging requires --moltenvk-notices FILE"))?,
+        })
+    } else {
+        None
+    };
     let opts = SteamConvertOptions {
+        vulkan,
         precompiled: precompiled.then_some(release),
         target,
         format,
@@ -509,8 +541,12 @@ pub fn cmd_steam_convert(args: &[String]) -> Result<i32> {
     }
     if res.format == ConversionFormat::MacOsApp {
         let fw = res.staged_frameworks.staged_names();
-        if precompiled {
+        if precompiled || res.vulkan_package.is_some() {
             println!("  Shader Mode        : precompiled (verified, cache-only)");
+        }
+        if let Some(package) = &res.vulkan_package {
+            println!("  Vulkan             : {package}");
+            println!("  Vulkan verification: driver ABI and Metal entries checked. Run the guest to test pipeline links and rendering.");
         }
         println!(
             "  Bundled Frameworks : {}",
@@ -554,7 +590,7 @@ pub fn cmd_steam_convert(args: &[String]) -> Result<i32> {
             "  Shader Pipeline    : {}/{} Metal shader(s) pre-compiled ({} failed)",
             res.shaders_converted, res.shaders_total, res.shaders_failed
         );
-    } else {
+    } else if res.vulkan_package.is_none() {
         println!(
             "  Shader Pipeline    : {} Metal shader(s) pre-compiled",
             res.shaders_converted
