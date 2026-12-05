@@ -21,6 +21,9 @@ fn modes_are_explicit_and_cache_only_cannot_request_live_compilation() {
         ("spirv-required", Target::Spirv, true),
         ("mixed-msl", Target::MixedMsl, false),
         ("mixed-msl-required", Target::MixedMsl, true),
+        ("direct-msl", Target::DirectMsl, false),
+        ("direct-msl-required", Target::DirectMsl, true),
+        ("capture", Target::Capture, true),
     ] {
         let policy = Mode::parse(value, false);
         assert_eq!(policy.target, Ok(Some(target)));
@@ -28,12 +31,17 @@ fn modes_are_explicit_and_cache_only_cannot_request_live_compilation() {
         assert!(policy.tracks(Object::Module));
         assert_eq!(
             policy.tracks(Object::PipelineLayout),
-            target == Target::MixedMsl
+            target != Target::Spirv
         );
         let disabled = Mode::parse(value, true);
         assert!(disabled.target.is_err() && !disabled.tracks(Object::Module));
         assert_eq!(disabled.required, required);
     }
+    let replay = Mode::parse("cache-only", true);
+    assert!(replay.required && replay.tracks(Object::PipelineLayout));
+    dxil_metal::cache::run_cache_only(|| {
+        assert_eq!(replay.live_target(), Ok(Some(Target::CacheOnly)))
+    });
     let typo = Mode::parse("msl", false);
     assert!(typo.target.is_err() && typo.required);
 }
@@ -254,4 +262,147 @@ fn inline_spirv_keeps_guest_chain_and_specialization_alive_and_unchanged() {
         unsafe { ctx.compute(&mut p, &mut ci) },
         Err(Failure::Unsupported(_))
     ));
+}
+
+#[test]
+fn replay_checks_the_exact_module_bytes_and_refuses_serialized_source() {
+    let mut info = VkShaderModuleCreateInfo {
+        s_type: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+        p_next: ptr::null(),
+        flags: 0,
+        p_code: fixture::COMPUTE.as_ptr(),
+        code_size: std::mem::size_of_val(fixture::COMPUTE),
+    };
+    let cache = CacheInfo {
+        header: Header {
+            ty: 17,
+            next: ptr::null(),
+        },
+        flags: 0,
+        initial_size: 0,
+    };
+    unsafe {
+        assert_eq!(replay_module(&info).unwrap(), fixture::COMPUTE);
+        for magic in [0x1996_0412, 0x1998_1215, 0] {
+            let code = [magic; 5];
+            info.p_code = code.as_ptr();
+            info.code_size = 20;
+            assert!(replay_module(&info).is_err());
+        }
+        assert!(empty_cache(ptr::from_ref(&cache).cast()));
+        assert!(!empty_cache(
+            ptr::from_ref(&CacheInfo {
+                initial_size: 1,
+                ..cache
+            })
+            .cast()
+        ));
+    }
+}
+
+#[test]
+fn pass_snapshots_follow_reference_indices_and_refuse_unmodeled_subpasses() {
+    let header = |ty| Header {
+        ty,
+        next: ptr::null(),
+    };
+    let attachment = |format| Attachment {
+        flags: 0,
+        format,
+        samples: 1,
+        ops_and_layouts: [0; 6],
+    };
+    let attachments = [attachment(129), attachment(37), attachment(97)];
+    let refs = [
+        Reference {
+            attachment: 2,
+            layout: 2,
+        },
+        Reference {
+            attachment: 1,
+            layout: 2,
+        },
+    ];
+    let depth = Reference {
+        attachment: 0,
+        layout: 3,
+    };
+    let sub = Subpass {
+        flags: 0,
+        bind_point: 0,
+        input_count: 0,
+        inputs: ptr::null(),
+        color_count: 2,
+        colors: refs.as_ptr(),
+        resolves: ptr::null(),
+        depth: &depth,
+    };
+    let subs = [
+        sub,
+        Subpass {
+            input_count: 1,
+            ..sub
+        },
+    ];
+    let rp = RenderPassInfo {
+        header: header(38),
+        flags: 0,
+        count: 3,
+        attachments: attachments.as_ptr(),
+        subpass_count: 2,
+        subpasses: subs.as_ptr(),
+    };
+    let pass = unsafe { render::pass(ptr::from_ref(&rp).cast()) }.unwrap();
+    assert!(pass.simple().is_err());
+    assert_eq!(pass.formats(0).unwrap(), (vec![97, 37], 129, 129));
+    assert!(pass.formats(1).is_err());
+    let a = attachments.map(|attachment| Attachment2 {
+        header: header(1_000_109_000),
+        attachment,
+    });
+    let c = refs.map(|reference| Reference2 {
+        header: header(1_000_109_001),
+        reference,
+        aspect_mask: 1,
+    });
+    let d = Reference2 {
+        header: header(1_000_109_001),
+        reference: depth,
+        aspect_mask: 6,
+    };
+    let mut sub = Subpass2 {
+        header: header(1_000_109_002),
+        flags: 0,
+        bind_point: 0,
+        view_mask: 0,
+        input_count: 0,
+        inputs: ptr::null(),
+        color_count: 2,
+        colors: c.as_ptr(),
+        resolves: ptr::null(),
+        depth: &d,
+    };
+    let rp2 = RenderPassInfo {
+        header: header(1_000_109_004),
+        attachments: a.as_ptr().cast(),
+        subpass_count: 1,
+        subpasses: ptr::from_ref(&sub).cast(),
+        ..rp
+    };
+    assert_eq!(
+        unsafe { render::pass(ptr::from_ref(&rp2).cast()) }
+            .unwrap()
+            .formats(0)
+            .unwrap(),
+        (vec![97, 37], 129, 129)
+    );
+    sub.view_mask = 1;
+    let rp2 = RenderPassInfo {
+        subpasses: ptr::from_ref(&sub).cast(),
+        ..rp2
+    };
+    assert!(unsafe { render::pass(ptr::from_ref(&rp2).cast()) }
+        .unwrap()
+        .formats(0)
+        .is_err());
 }
