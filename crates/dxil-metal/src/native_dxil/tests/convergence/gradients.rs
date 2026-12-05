@@ -4,6 +4,7 @@ pub(in super::super) const VS: &[u8] = include_bytes!("../../fixtures/masked_vs.
 pub(in super::super) const MASKED: &[u8] = include_bytes!("../../fixtures/masked_ps.dxil");
 pub(in super::super) const COMPUTED: &[u8] = include_bytes!("../../fixtures/computed_ps.dxil");
 pub(in super::super) const HEAP: &[u8] = include_bytes!("../../fixtures/heap_gradients_ps.dxil");
+pub(in super::super) const LOOPS: &[u8] = include_bytes!("../../fixtures/quad_loops.dxil");
 
 pub(in super::super) fn bindings() -> std::sync::Arc<RootSignature> {
     let rs = root(vec![
@@ -18,6 +19,28 @@ pub(in super::super) fn bindings() -> std::sync::Arc<RootSignature> {
     let mut desc = rs.desc().clone();
     desc.flags |= crate::root_signature::flags::SAMPLER_HEAP_DIRECTLY_INDEXED;
     RootSignature::new_deferred(desc)
+}
+
+#[test]
+fn only_the_gradient_loop_needs_parked_neighbors() {
+    let rs = bindings();
+    let opts = CompileOptions::default();
+    let req = CompileRequest::new(LOOPS, Some(&rs), &opts);
+    let raw = translate_unoptimized(&req).unwrap();
+    let opt = translate(&req).unwrap();
+    check_sites(&req, &raw, &opt);
+    assert_eq!(raw.access, opt.access);
+    assert_eq!(raw.reflection, opt.reflection);
+    for t in [&raw, &opt] {
+        assert_eq!(t.fragment_gradients.len(), 2);
+        assert!(t
+            .fragment_gradients
+            .iter()
+            .all(|s| s.masked && !s.temporary));
+        assert_eq!(t.msl.matches("while (quad_any(block_id == ").count(), 1);
+        assert_eq!(t.msl.matches("while (true) {").count(), 2);
+        assert_eq!(t.msl.matches("return pf_out;").count(), 1);
+    }
 }
 
 #[test]
@@ -165,7 +188,10 @@ fn a_widened_sample_needs_sampler_limits_for_an_instruction_clamp() {
         *sample.args.last_mut().unwrap() = sample.args[2];
         let plan = verify::check(&ir, Some(&rs)).unwrap();
         let source = emit::source(&ir, &plan, "clamped").unwrap();
-        assert!(plan.access.iter().any(|r| r.instruction_clamp == Some(true)));
+        assert!(plan
+            .access
+            .iter()
+            .any(|r| r.instruction_clamp == Some(true)));
         assert!(source.contains("pf_empty") && source.contains("pf_filter_lod("));
     }
 }
@@ -243,6 +269,7 @@ fn offline_fragment_targets() {
             (MASKED, &rs),
             (COMPUTED, &rs),
             (HEAP, &rs),
+            (LOOPS, &rs),
             (
                 include_bytes!("../../fixtures/implicit66.dxil").as_slice(),
                 &heap,
