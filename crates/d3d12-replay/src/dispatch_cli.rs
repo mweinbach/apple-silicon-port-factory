@@ -2,13 +2,10 @@ use anyhow::{anyhow, bail, Context, Result};
 use d3d12_replay::dispatch::{Binding, Comparison, Descriptor, Kernel, Layout, Runner, Snapshot};
 use dxil_metal::hash::hash128;
 
-fn report(name: &str, result: Result<Comparison, String>) -> Result<()> {
+fn report(name: &str, result: Result<Comparison, String>) -> Result<Option<String>> {
     let comparison = result.map_err(|e| anyhow!("{name}: {e}"))?;
     print!("{name}\n{comparison}");
-    if !comparison.passed() {
-        bail!("{name} readback mismatch");
-    }
-    Ok(())
+    Ok((!comparison.passed()).then(|| format!("{name} readback mismatch")))
 }
 
 pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
@@ -104,10 +101,19 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     let device = d3d12_metal::metal::device().context("no Metal 4 device")?;
     println!("replay_device={:?}", dxil_metal::pso_cache::device_identity(&device.dev));
     let runner = Runner::new(&s).map_err(|e| anyhow!(e))?;
+    let mut mismatches = Vec::new();
     if guarded {
         println!("Recorded replay unavailable. Restoring retained GPU inputs and comparing all retained bytes after guarded native execution.");
     } else {
-        report("recorded library", runner.reference())?;
+        // A completed reference dispatch can produce a different byte
+        // order on each run. Native replay independently checks all
+        // bindings and restores the original preimage. Keep both results.
+        if let Some(error) = report("recorded library", runner.reference())? {
+            if !native {
+                bail!("{error}");
+            }
+            mismatches.push(error);
+        }
     }
     if linear || native {
         let shader = if native { runner.compile_native() } else { runner.compile_linear_msc() }
@@ -120,16 +126,19 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             shader.function_name
         );
         if native {
-            report("native DXIL", runner.run_native(&shader))?;
+            mismatches.extend(report("native DXIL", runner.run_native(&shader))?);
         } else {
-            report("linear MSC", runner.run_linear(&shader))?;
+            mismatches.extend(report("linear MSC", runner.run_linear(&shader))?);
         }
     }
     if let (Some(path), Some(entry)) = (library, entry) {
         let bytes = std::fs::read(&path).with_context(|| format!("reading {path}"))?;
         println!("candidate={:032x} entry={entry}", hash128(&bytes));
         let candidate = Kernel::new(bytes, entry, s.kernel.threads);
-        report("candidate", runner.run(&candidate, Layout::Compatible))?;
+        mismatches.extend(report("candidate", runner.run(&candidate, Layout::Compatible))?);
+    }
+    if !mismatches.is_empty() {
+        bail!("{}", mismatches.join(", "));
     }
     Ok(())
 }

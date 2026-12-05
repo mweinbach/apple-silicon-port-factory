@@ -82,8 +82,12 @@ MTL_DEBUG_LAYER=1 "$replay" --dispatch "$file" --metallib "$library" --entry "$e
   pipeline with the recorded entry, threadgroup, specialization and runtime
   pipeline settings. It needs neither the original application nor a
   converter. The device and OS must support that library and its views.
-* For fully populated tables, candidate modes require reference agreement
-  first. For [partial texture captures](TEXTURE_SUBSET.md) or unwritten raw
+* For fully populated tables the command requires reference agreement.
+  If the recorded kernel completes with different bytes, `--native` also
+  compares its own output against the same capture. Either mismatch fails
+  the command. A reference execution error still stops replay immediately.
+  The linear and custom modes require an exact reference match before
+  running. For [partial texture captures](TEXTURE_SUBSET.md) or unwritten raw
   SRV slots, only the guarded native path can run. It restores the captured
   inputs and compares the retained outputs directly. `--linear-msc` uses MSC
   without the root signature and remaps bindings with its linear reflection.

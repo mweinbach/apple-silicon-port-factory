@@ -35,7 +35,7 @@ impl Case {
     // A constant red of 10+m at each mip m. For the 8 by 1 gradient
     // the 2:1 cap gives minor length 4, hence LOD 2 before bias. The
     // explicit levels also honor bias and the maximum of 3.
-    fn expected(self) -> Vec<u8> {
+    pub fn expected(self) -> Vec<u8> {
         match self {
             Self::Unbiased => postimage(&[10., 0., 11.25, 13., 10., 0., 0., 0.]),
             Self::Levels => postimage(&[10., 10.5, 10.75, 13.]),

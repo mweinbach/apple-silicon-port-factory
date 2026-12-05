@@ -105,6 +105,32 @@ fn anisotropic_sampler_round_trip() {
             .filter(|l| matches!(*l, "MATCH" | "MISMATCH"))
             .collect::<Vec<_>>();
         assert_eq!(results, ["MATCH", if same { "MATCH" } else { "MISMATCH" }]);
+        if case == "null/static" || !same {
+            // Feed a valid file with a different expected postimage. The
+            // reference mismatch must survive a second failure or a native
+            // match. Neither comparison may inherit the other's output.
+            let mut changed = Snapshot::load(&file).unwrap();
+            let output = changed.resources.iter_mut().find(|r| r.desc.is_buffer()).unwrap();
+            output.after = Case::from_name(case).expected();
+            if same {
+                output.after[0] ^= 1;
+            }
+            let altered = dir.join("changed.pfd");
+            changed.write_new(&altered).unwrap();
+            let result = cli(&dir, &altered)
+                .arg("--native")
+                .env("PORT_SHADER_CACHE_FALLBACK", dir.join("shaders"))
+                .env("PATH", dir.join("empty-home"))
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            assert_eq!(result.status.code(), Some(1), "{stderr}");
+            assert!(stderr.contains("recorded library readback mismatch"), "{stderr}");
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            let comparisons: Vec<_> =
+                stdout.lines().filter(|l| matches!(*l, "MATCH" | "MISMATCH")).collect();
+            assert_eq!(comparisons, ["MISMATCH", if same { "MISMATCH" } else { "MATCH" }]);
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 }
