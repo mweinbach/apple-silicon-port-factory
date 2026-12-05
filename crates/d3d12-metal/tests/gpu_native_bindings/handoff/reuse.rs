@@ -123,6 +123,75 @@ fn last_clear(q: &Queue, l: &mut CommandList) -> Pair {
     f
 }
 
+fn write_one(f: &Pair) -> CommandList {
+    let mut l = activate(f, false);
+    let old = &f.old[1];
+    l.barrier_list(&[transition(old, 4, 8)]);
+    l.clear_uav(old, None, ClearValue::Float([1.; 4]), &[])
+        .unwrap();
+    l.barrier_list(&[transition(old, 8, 0x40)]);
+    l
+}
+
+fn publication(q: &Queue) {
+    let other = Queue::new(ListType::Direct, "foreign clear queue").unwrap();
+    let f = Pair::new(q);
+    define(&other, &f);
+    let mut write = write_one(&f);
+    let control = last_clear(q, &mut write);
+    execute(q, write);
+    consume(q, &control, Some("encoded whole UAV clear"));
+    consume(q, &f, None);
+
+    let f = Pair::new(q);
+    define(q, &f);
+    let mut write = write_one(&f);
+    let control = last_clear(q, &mut write);
+    write.close().unwrap();
+    let mut tail = begin(&f.a);
+    let _forbidden = Transfer::download(&mut tail, &f.dst[1]);
+    tail.close().unwrap();
+    let before = q.last_submitted();
+    let err = q.try_submit(&[&write.cb, &tail.cb]).unwrap_err();
+    assert!(err.contains(MISSING), "{err}");
+    assert_eq!(q.last_submitted(), before);
+    consume(q, &f, None);
+
+    // Accepted, but still blocked on a real queue wait. No feedback yet.
+    let mut transfer = f.pair();
+    transfer.close().unwrap();
+    let gate = Fence::new(0).unwrap();
+    q.wait(&gate, 1);
+    let accepted = q.try_submit(&[&write.cb]);
+    let early = q.try_submit(&[&transfer.cb]);
+    gate.signal_cpu(1);
+    accepted.unwrap();
+    assert!(early
+        .unwrap_err()
+        .contains("no confirmed ordered invalidation"));
+    consume(q, &control, Some("encoded whole UAV clear"));
+
+    // Both exact generations underpin a renewal. Neither endpoint may
+    // be admitted on another queue before execution and diagnosis.
+    let mut endpoints = begin(&f.a);
+    endpoints.aliasing_barrier(None, Some(&f.old[1]));
+    endpoints.close().unwrap();
+    let gate = Fence::new(0).unwrap();
+    q.wait(&gate, 1);
+    let accepted = q.try_submit(&[&transfer.cb]);
+    let blocked = other.try_submit(&[&endpoints.cb]);
+    gate.signal_cpu(1);
+    accepted.unwrap();
+    assert!(blocked
+        .unwrap_err()
+        .contains("reserved by an unordered submission"));
+    q.wait_idle();
+    assert_eq!(q.take_submission_error(), None);
+    other.try_submit(&[&endpoints.cb]).unwrap();
+    other.wait_idle();
+    assert_eq!(other.take_submission_error(), None);
+}
+
 fn clears(q: &Queue) {
     let predicate = shared(256, heap_type::UPLOAD);
     for which in [
@@ -200,8 +269,10 @@ fn clears(q: &Queue) {
 fn handle_clears(q: &Queue) {
     for which in [
         "exact",
+        "same default view",
         "late match",
         "late mismatch",
+        "untracked cpu",
         "visible cpu",
         "foreign gpu",
         "unaligned",
@@ -226,7 +297,17 @@ fn handle_clears(q: &Queue) {
                 heap::write_uav(slot, Some(&f.mid[1]), None, Some(&desc)).unwrap();
             }
         }
-        let view = heap::ResolvedClear::capture(cpu.cpu_base, handle, old, "test").unwrap();
+        let view = heap::ResolvedClear::capture(
+            if which == "untracked cpu" {
+                0
+            } else {
+                cpu.cpu_base
+            },
+            handle,
+            old,
+            "test",
+        )
+        .unwrap();
         // D3D consumes the staging handle at the call, before deferred encoding.
         unsafe {
             heap::write_uav(cpu.cpu_base, Some(&f.mid[1]), None, Some(&desc)).unwrap();
@@ -246,6 +327,11 @@ fn handle_clears(q: &Queue) {
         l.barrier_list(&[transition(old, 8, 0x40)]);
         let control = last_clear(q, &mut l);
         l.close().unwrap();
+        if which == "same default view" {
+            unsafe {
+                heap::write_uav(slot, Some(old), None, None).unwrap();
+            }
+        }
         if which.starts_with("late") {
             let r = if which == "late match" {
                 old
@@ -264,13 +350,15 @@ fn handle_clears(q: &Queue) {
         consume(
             q,
             &f,
-            matches!(which, "exact" | "late match").then_some("encoded whole UAV clear"),
+            matches!(which, "exact" | "same default view" | "late match")
+                .then_some("encoded whole UAV clear"),
         );
     }
 }
 
 pub(super) fn run(q: &Queue) {
     prior_store(q);
+    publication(q);
     clears(q);
     handle_clears(q);
 }
