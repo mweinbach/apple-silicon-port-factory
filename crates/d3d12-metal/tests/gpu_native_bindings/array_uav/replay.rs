@@ -31,8 +31,10 @@ fn stock_capture() {
         "failed",
         "untracked",
         "changed",
+        "changed-gap",
         "matching",
         "null",
+        "null-gap",
     ];
     if super::super::packed::verified() {
         phases.extend(rg8::CAPTURES);
@@ -104,6 +106,8 @@ fn capture(phase: &str) {
         "failed" => (Case::Failed, "null texture ID"),
         "untracked" => (Case::Untracked, "original tracked writes"),
         "changed" => (Case::ReplaceNull, "D3D description changed"),
+        "changed-gap" => (Case::ReplaceGap, "D3D description changed"),
+        "null-gap" => (Case::NullGap, ""),
         "matching" | "null" => (Case::Matching, ""),
         _ => panic!("unknown phase"),
     };
@@ -204,6 +208,37 @@ fn playback(phase: &str) {
     assert!(execute_native(&full, &filled)
         .unwrap_err()
         .contains("selections disagree"));
+    let mut gap = Snapshot::load("null-gap").unwrap();
+    assert_eq!(gap.null_texture_uavs(), 2);
+    assert_eq!(
+        *slot(&mut gap, 1),
+        Descriptor::NullTextureUav([28, 5, 1, 0, 1, 0, 0, 0, 0, 0])
+    );
+    assert!(gap.requires_guarded_replay() && !gap.requires_array_uav_projection().unwrap());
+    let expected: Vec<_> = gap.resources.iter().map(|r| r.after.clone()).collect();
+    assert_eq!(execute_native(&gap, &shader).unwrap(), expected);
+    for (i, value) in [(0, 42), (1, 1), (2, 15), (3, 2048), (4, 0), (5, 1), (9, 1)] {
+        let mut bad = gap.clone();
+        let Descriptor::NullTextureUav(w) = slot(&mut bad, 1) else {
+            panic!()
+        };
+        w[i] = value;
+        assert!(bad.encode().is_err(), "invalid gap word {i}");
+    }
+    *slot(&mut gap, 1) = Descriptor::UnwrittenTexture;
+    assert!(gap.encode().is_err());
+    let null = Descriptor::NullTextureUav([28, 4, 0, 0, 0, 0, 0, 0, 0, 0]);
+    *slot(&mut gap, 1) = null.clone();
+    let mut gap = Snapshot::decode(&gap.encode().unwrap()).unwrap();
+    assert_eq!(*slot(&mut gap, 1), null);
+    assert!(gap.requires_array_uav_projection().unwrap());
+    assert!(execute(&gap, &gap.kernel, Layout::Compatible).is_err());
+    assert!(execute_native(&gap, &filled)
+        .unwrap_err()
+        .contains("selections disagree"));
+    assert_eq!(execute_native(&gap, &shader).unwrap(), expected);
+    *slot(&mut gap, 0) = null;
+    assert!(gap.validate().unwrap_err().contains("array UAV null"));
     project(&mut full);
     assert!(full.requires_guarded_replay() && full.requires_array_uav_projection().unwrap());
     assert_eq!(execute_native(&full, &shader).unwrap(), bytes);

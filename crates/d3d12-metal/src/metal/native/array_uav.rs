@@ -129,13 +129,12 @@ impl Shared {
     }
 }
 
-// Check the meaningful fields of an explicit null. No texture is
-// created. Only a store can use the 2D interpretation here, and the
-// native null check discards it regardless of coordinates.
-pub(in crate::metal) fn null_matches(w: [u32; 6], a: &ResourceAccess) -> bool {
+// No texture is created. Validate the meaningful fields of the original
+// explicit description even when the program never selects this member.
+fn null_support(w: [u32; 6], component: u32) -> Option<u32> {
     let [dxgi, dimension, mip, first, count, plane] = w;
     let shape = match dimension {
-        4 => first == 0 && a.write && !a.read && !a.globally_coherent,
+        4 => first == 0, // PlaneSlice
         5 => {
             plane == 0 && first < 2048 && (count == u32::MAX || (1..=2048 - first).contains(&count))
         }
@@ -143,15 +142,30 @@ pub(in crate::metal) fn null_matches(w: [u32; 6], a: &ResourceAccess) -> bool {
     };
     let (support, extra) = format::support(dxgi);
     let need = support1::TEXTURE2D | support1::TYPED_UNORDERED_ACCESS_VIEW;
-    shape
-        && fixed(a)
+    (shape
         && mip < 15
         && view_cast_ok(dxgi, dxgi, ViewKind::Uav)
         && format::info(dxgi).planes == 1
         && support & need == need
-        && (!a.write || extra & format::support2::UAV_TYPED_STORE != 0)
-        && (!a.texel_load || extra & format::support2::UAV_TYPED_LOAD != 0 || additional(dxgi, a))
-        && super::validate::check_component(a.kind.texture_component().unwrap(), dxgi).is_ok()
+        && super::validate::check_component(component, dxgi).is_ok())
+    .then_some(extra)
+}
+
+pub(in crate::metal) fn unselected_null(w: [u32; 6], component: u32) -> bool {
+    null_support(w, component).is_some_and(|bits| bits & format::support2::UAV_TYPED_STORE != 0)
+}
+
+// For a selected 2D null only an ordinary store is proved. The native
+// null check discards it regardless of coordinates.
+pub(in crate::metal) fn null_matches(w: [u32; 6], a: &ResourceAccess) -> bool {
+    fixed(a)
+        && (w[1] != 4 || a.write && !a.read && !a.globally_coherent)
+        && null_support(w, a.kind.texture_component().unwrap()).is_some_and(|extra| {
+            (!a.write || extra & format::support2::UAV_TYPED_STORE != 0)
+                && (!a.texel_load
+                    || extra & format::support2::UAV_TYPED_LOAD != 0
+                    || additional(w[0], a))
+        })
 }
 
 // Reconstruct the source independently of the Metal descriptor. Unused

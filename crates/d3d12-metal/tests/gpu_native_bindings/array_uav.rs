@@ -7,12 +7,12 @@ use d3d12_metal::{
 };
 use descriptor::resource_heap as tracked;
 
+#[path = "array_uav/r11.rs"]
+mod r11;
 #[path = "array_uav/replay.rs"]
 mod replay;
 #[path = "array_uav/rg8.rs"]
 mod rg8;
-#[path = "array_uav/r11.rs"]
-mod r11;
 
 const SHADER: &[u8] = include_bytes!("../fixtures/array_uav.cs.dxil");
 const WORDS: usize = 2 + 3 * 8 * 8;
@@ -95,6 +95,8 @@ enum Case {
     Failed,
     Untracked,
     ReplaceNull,
+    NullGap,
+    ReplaceGap,
 }
 
 fn exercise(q: &Queue, layers: usize, shared: bool, null: bool, case: Case) {
@@ -146,7 +148,8 @@ fn exercise(q: &Queue, layers: usize, shared: bool, null: bool, case: Case) {
             if i == 4 && case == Case::Hole {
                 continue;
             }
-            let r = (i != 4 || !null).then_some(&texture);
+            let gap = i == 1 && matches!(case, Case::NullGap | Case::ReplaceGap);
+            let r = (!gap && (i != 4 || !null)).then_some(&texture);
             let fmt = if r.is_some() { 10 } else { 28 };
             if array {
                 set(i, r, Some(&[fmt, 5, mip, 0, layers as u32, 0]));
@@ -244,7 +247,13 @@ fn exercise(q: &Queue, layers: usize, shared: bool, null: bool, case: Case) {
         // matching dispatch remains valid but the recording must fail.
         set(4, None, Some(&[10, 5, 0, 0, 1, 0]));
     }
-    if matches!(case, Case::Matching | Case::ReplaceNull) {
+    if case == Case::ReplaceGap {
+        set(1, None, Some(&[10, 5, 0, 0, 1, 0]));
+    }
+    if matches!(
+        case,
+        Case::Matching | Case::ReplaceNull | Case::NullGap | Case::ReplaceGap
+    ) {
         q.try_submit(&[&l.cb]).unwrap();
         verify();
         return;

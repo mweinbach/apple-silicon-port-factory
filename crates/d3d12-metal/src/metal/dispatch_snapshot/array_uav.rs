@@ -268,10 +268,19 @@ pub(super) fn check(
         match *descriptor {
             Descriptor::NullTextureUav(w) => {
                 let words = canonical(w)?;
-                if accesses.is_empty()
-                    || accesses.iter().any(|(a, _)| !live::null_matches(words, a))
-                {
-                    return Err("incompatible or unproved array UAV null".into());
+                // A gap is proved by fixed source selections, including a
+                // typed use in this declaration. Replay checks the same gap
+                // against the translation. Preserve the actual null write.
+                let valid = if accesses.is_empty() {
+                    live::unselected_null(words, component)
+                } else {
+                    accesses.iter().all(|(a, _)| live::null_matches(words, a))
+                };
+                if !valid {
+                    return Err(format!(
+                        "incompatible or unproved array UAV null at u{} space {}: {words:?}, component {component}, {} selections",
+                        slot.register, slot.space, accesses.len()
+                    ));
                 }
             }
             Descriptor::Texture {
@@ -296,7 +305,9 @@ pub(super) fn check(
                         && live::additional(format, a)
                         && (desc.Format != format || words.is_some_and(|w| w[0] != format))
                     {
-                        return Err("additional read_write array requires matching typed storage".into());
+                        return Err(
+                            "additional read_write array requires matching typed storage".into(),
+                        );
                     }
                     record(&mut ranges, resource, view, format, component, a, rw)?;
                 }
