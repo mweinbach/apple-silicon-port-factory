@@ -947,3 +947,42 @@ fn image_operands_and_lod_gaps_are_diagnostics() {
         assert!(err.to_string().contains(expected), "{err}");
     }
 }
+
+#[test]
+fn inspect_specialized_ir_then_assign_slots_on_the_same_entry() {
+    let source = ShaderSource::Wgsl(COMPUTE);
+    let mut options = selected("main");
+    options.constants.insert("3".into(), 8.0);
+    let prepared = prepare(source, &options).unwrap();
+    let [ep] = prepared.module().entry_points.as_slice() else {
+        panic!("single entry")
+    };
+    assert_eq!(ep.workgroup_size, [8, 1, 1]);
+    let uses = prepared.info().get_entry_point(0);
+    let active = prepared
+        .module()
+        .global_variables
+        .iter()
+        .filter(|(h, _)| !uses[*h].is_empty())
+        .filter_map(|(_, v)| v.binding)
+        .collect::<Vec<_>>();
+    assert_eq!(active.len(), 2);
+    for rb in active {
+        assert_eq!(prepared.original_binding(rb), rb);
+        assert!(!prepared.is_combined(rb));
+    }
+    let msl = MetalTarget::macos(26, 0).msl;
+    let first = prepared.emit(&options.bindings, msl).unwrap();
+    options.bindings.slots.insert((2, 7), MetalSlot::Buffer(5));
+    let second = prepared.emit(&options.bindings, msl).unwrap();
+    let direct = translate(source, &options, msl).unwrap();
+    assert_ne!(first.request_key(), second.request_key());
+    assert_eq!(second.request_key(), direct.request_key());
+    assert_eq!(
+        second.translation().msl_source,
+        direct.translation().msl_source
+    );
+    assert_eq!(second.bindings(), direct.bindings());
+    options.bindings.combined_samplers.insert((2, 7), 1);
+    assert!(prepared.emit(&options.bindings, msl).is_err());
+}

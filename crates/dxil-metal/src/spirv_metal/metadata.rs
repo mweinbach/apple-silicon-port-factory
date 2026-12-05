@@ -119,6 +119,9 @@ pub(super) fn reflection(entry: Entry<'_>) -> String {
             r.access.contains(ResourceAccess::READ), r.access.contains(ResourceAccess::WRITE),
             r.access.contains(ResourceAccess::QUERY), r.access.contains(ResourceAccess::ATOMIC),
         ).unwrap();
+        if r.combined {
+            json.push_str(r#","combined":true"#);
+        }
         binding_type(&mut json, r.ty).unwrap();
         if let Some(a) = r.runtime_array {
             write!(
