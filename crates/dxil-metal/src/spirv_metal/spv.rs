@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use spirv::{Decoration as D, ExecutionMode, MemorySemantics as Sem, Op, Scope};
 
-use super::{unsupported, SpirvHeader};
+use super::{bindings::SplitBindings, extensions, unsupported, SpirvHeader};
 use crate::Error;
 
 fn invalid(message: impl std::fmt::Display) -> Error {
@@ -25,6 +25,17 @@ pub(super) fn words(bytes: &[u8]) -> Result<Vec<u32>, Error> {
         .chunks_exact(4)
         .map(|b| read(b.try_into().unwrap()))
         .collect();
+    check_framing(&words)?;
+    Ok(words)
+}
+
+fn check_framing(words: &[u32]) -> Result<(), Error> {
+    if words.len() < 5
+        || words[0] != spirv::MAGIC_NUMBER
+        || !(1..=super::MAX_ID_BOUND).contains(&words[3])
+    {
+        return Err(invalid("bad normalized header"));
+    }
     let mut at = 5;
     while at < words.len() {
         let n = (words[at] >> 16) as usize;
@@ -33,7 +44,7 @@ pub(super) fn words(bytes: &[u8]) -> Result<Vec<u32>, Error> {
         }
         at += n;
     }
-    Ok(words)
+    Ok(())
 }
 
 /// Only call on the output of words(), which has already checked all lengths.
@@ -240,20 +251,38 @@ impl Scalars {
     }
 }
 
+pub(super) struct Imported {
+    pub module: naga::Module,
+    pub caps: Vec<u32>,
+    pub split: SplitBindings,
+    pub extensions: Vec<Box<dyn extensions::Extension>>,
+}
+
+impl From<naga::Module> for Imported {
+    fn from(module: naga::Module) -> Self {
+        Self {
+            module,
+            caps: Vec::new(),
+            split: SplitBindings::default(),
+            extensions: Vec::new(),
+        }
+    }
+}
+
 /// Resolve workgroup dimensions for Naga, which reads literal LocalSize.
 /// Keep the scalar overrides so other arithmetic sees the same values.
 pub(super) fn import(
     bytes: &[u8],
     flip_y: bool,
     values: &BTreeMap<String, f64>,
-) -> Result<(naga::Module, Vec<u32>), Error> {
+) -> Result<Imported, Error> {
     parse(bytes, flip_y, values, true)
 }
 
 // Inventory can still report resources for modules that cannot be emitted as
 // MSL. Never use this permissive route to compile.
 pub(super) fn inspect(bytes: &[u8]) -> Result<naga::Module, Error> {
-    Ok(parse(bytes, false, &BTreeMap::new(), false)?.0)
+    Ok(parse(bytes, false, &BTreeMap::new(), false)?.module)
 }
 
 fn parse(
@@ -261,10 +290,24 @@ fn parse(
     flip_y: bool,
     values: &BTreeMap<String, f64>,
     strict: bool,
-) -> Result<(naga::Module, Vec<u32>), Error> {
-    let words = words(bytes)?;
+) -> Result<Imported, Error> {
+    let mut words = words(bytes)?;
+    // Preserve the declarations from the original even when a lowering
+    // implements an operation outside Naga's native capability vocabulary.
+    let caps = instructions(&words)
+        .filter_map(|(_, op, w)| match (op, w) {
+            (Some(Op::Capability), [_, cap]) => Some(*cap),
+            _ => None,
+        })
+        .collect();
+    let extensions = if strict {
+        extensions::lower(&mut words, values)?
+    } else {
+        Vec::new()
+    };
+    check_framing(&words)?;
     let mut scalars = Scalars::default();
-    let mut caps = Vec::new();
+    let mut shader = false;
     let mut entries = BTreeSet::new();
     let mut memory_model = false;
     let mut builtin_id = None;
@@ -273,7 +316,7 @@ fn parse(
     for (at, op, w) in instructions(&words) {
         let malformed = || invalid(format!("malformed {op:?} at word {at}"));
         match (op, w) {
-            (Some(Op::Capability), [_, cap]) => caps.push(*cap),
+            (Some(Op::Capability), [_, cap]) => shader |= *cap == spirv::Capability::Shader as u32,
             (Some(Op::MemoryModel), [_, addressing, model]) => {
                 if memory_model {
                     return Err(malformed());
@@ -361,7 +404,7 @@ fn parse(
             _ => {}
         }
     }
-    if !memory_model || !caps.contains(&(spirv::Capability::Shader as u32)) || entries.is_empty() {
+    if !memory_model || !shader || entries.is_empty() {
         return Err(invalid(
             "expected Shader capability, memory model and at least one entry point",
         ));
@@ -485,5 +528,13 @@ fn parse(
             }
         }
     }
-    Ok((module, caps))
+    for extension in &extensions {
+        extension.after_import(&mut module)?;
+    }
+    Ok(Imported {
+        module,
+        caps,
+        split: SplitBindings::default(),
+        extensions,
+    })
 }

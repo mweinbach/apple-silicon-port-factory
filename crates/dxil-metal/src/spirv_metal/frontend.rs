@@ -12,6 +12,7 @@ pub use naga::{proc::BoundsCheckPolicy, valid::Capabilities as ShaderCapabilitie
 
 use super::{
     bindings::{stage_info, BindingOptions, BindingPlan, MetalLimits},
+    extensions::{Extension, ExtensionOutput},
     map_naga_stage, metadata,
     optimize::{optimize, OptimizationReport},
     spv, toolchain, unsupported, MetalToolchain, MslCompileOptions, MslTranslation,
@@ -47,7 +48,7 @@ impl<'a> ShaderSource<'a> {
         }
     }
 
-    fn import(self, options: &ShaderOptions) -> Result<(naga::Module, Vec<u32>), Error> {
+    fn import(self, options: &ShaderOptions) -> Result<spv::Imported, Error> {
         if options.flip_spirv_y && !matches!(self, Self::Spirv(_)) {
             return Err(Error::InvalidInput("flip_spirv_y requires SPIR-V".into()));
         }
@@ -66,7 +67,7 @@ impl<'a> ShaderSource<'a> {
                     ))
                 })?,
         };
-        Ok((module, Vec::new()))
+        Ok(module.into())
     }
 
     fn validate(
@@ -150,7 +151,7 @@ impl ShaderOptions {
 
 /// Enumerate validated source names and stages without resolving overrides or running Apple tools.
 pub fn entry_points(source: ShaderSource<'_>) -> Result<Vec<(String, ShaderStage)>, Error> {
-    let (module, _) = source.import(&ShaderOptions::default())?;
+    let module = source.import(&ShaderOptions::default())?.module;
     source.validate(&module, ShaderCapabilities::all(), false)?;
     Ok(module
         .entry_points
@@ -327,6 +328,7 @@ pub struct ShaderTranslation {
     report: OptimizationReport,
     spirv_capabilities: Vec<u32>,
     msl: MslCompileOptions,
+    requirements: BTreeMap<String, String>,
     request_key: u128,
 }
 
@@ -343,6 +345,11 @@ impl ShaderTranslation {
     /// Numeric OpCapability declarations in the original module, before specialization.
     pub fn spirv_capabilities(&self) -> &[u32] {
         &self.spirv_capabilities
+    }
+    /// Additional contracts required by this stage. A consumer must support
+    /// every entry before admitting it. Also persisted in the reflection JSON.
+    pub fn requirements(&self) -> &BTreeMap<String, String> {
+        &self.requirements
     }
     /// Excludes the Apple producer. Use [Self::key] for library cache lookup.
     pub fn request_key(&self) -> u128 {
@@ -442,6 +449,7 @@ pub struct PreparedShader<'a> {
     report: OptimizationReport,
     spirv_capabilities: Vec<u32>,
     split: super::bindings::SplitBindings,
+    extensions: Vec<Box<dyn Extension>>,
     legacy_layout: bool,
 }
 
@@ -459,7 +467,12 @@ fn prepare_inner<'a>(
     options: &ShaderOptions,
     legacy_layout: bool,
 ) -> Result<PreparedShader<'a>, Error> {
-    let (mut module, spirv_capabilities) = source.import(options)?;
+    let spv::Imported {
+        mut module,
+        caps: spirv_capabilities,
+        split,
+        extensions,
+    } = source.import(options)?;
     // Validate the whole source before compaction. Apply target capabilities to
     // the selected entry so unrelated stages need not fit the destination.
     source.validate(&module, ShaderCapabilities::all(), false)?;
@@ -520,12 +533,24 @@ fn prepare_inner<'a>(
         info,
         report,
         spirv_capabilities,
-        split: Default::default(),
+        split,
+        extensions,
         legacy_layout: keep == KeepUnused::Yes,
     })
 }
 
 impl PreparedShader<'_> {
+    /// Original bytes or source text, before normalization.
+    pub fn source(&self) -> ShaderSource<'_> {
+        self.source
+    }
+
+    /// Extension IR may need additional bindings or interface lowering during
+    /// emission. Inspect [ShaderTranslation::requirements] before using it.
+    pub fn has_extensions(&self) -> bool {
+        !self.extensions.is_empty()
+    }
+
     /// Entry zero is the sole selected entry.
     pub fn module(&self) -> &naga::Module {
         &self.module
@@ -552,6 +577,36 @@ impl PreparedShader<'_> {
         layout: &BindingOptions,
         msl: MslCompileOptions,
     ) -> Result<ShaderTranslation, Error> {
+        self.emit_inner(layout, msl, true)
+    }
+
+    /// Direct Vulkan adapter variant. Leave ordinary Workgroup memory
+    /// uninitialized. The adapter must exclude explicit initializers.
+    pub fn emit_vulkan(
+        &self,
+        layout: &BindingOptions,
+        msl: MslCompileOptions,
+    ) -> Result<ShaderTranslation, Error> {
+        if !matches!(self.source, ShaderSource::Spirv(_))
+            || self
+                .module
+                .global_variables
+                .iter()
+                .any(|(_, g)| g.space == naga::AddressSpace::WorkGroup && g.init.is_some())
+        {
+            return Err(unsupported(
+                "Vulkan emission needs SPIR-V without explicit workgroup initializers",
+            ));
+        }
+        self.emit_inner(layout, msl, false)
+    }
+
+    fn emit_inner(
+        &self,
+        layout: &BindingOptions,
+        msl: MslCompileOptions,
+        zero_initialize_workgroup_memory: bool,
+    ) -> Result<ShaderTranslation, Error> {
         let source = self.source;
         let options = &self.options;
         let report = self.report;
@@ -560,12 +615,12 @@ impl PreparedShader<'_> {
         let ep = &module.entry_points[0];
         let stage = map_naga_stage(ep.stage);
         let uses = info.get_entry_point(0);
-        let layout = if self.legacy_layout {
+        let internal_layout = if self.legacy_layout {
             BindingOptions::legacy(module, uses)
         } else {
             self.split.remap(layout)?
         };
-        let mut bindings = BindingPlan::for_entry(module, uses, &layout, options.limits)?;
+        let mut bindings = BindingPlan::for_entry(module, uses, &internal_layout, options.limits)?;
         let resources = bindings.naga_resources();
         for r in &mut bindings.resources {
             let internal = naga::ResourceBinding {
@@ -577,7 +632,7 @@ impl PreparedShader<'_> {
             r.source.space = original.group;
             r.source.slot = original.binding;
         }
-        let stage_info = stage_info(module, uses)?;
+        let mut stage_info = stage_info(module, uses)?;
         let bounds = options.bounds;
         let writer = msl::Options {
             lang_version: msl.naga_lang_version,
@@ -590,6 +645,7 @@ impl PreparedShader<'_> {
                 binding_array: bounds,
             },
             force_loop_bounding: false,
+            zero_initialize_workgroup_memory,
             ..Default::default()
         };
         let pipeline = msl::PipelineOptions {
@@ -606,7 +662,7 @@ impl PreparedShader<'_> {
                 ep.name
             ))
         };
-        let (msl_source, names) =
+        let (mut msl_source, names) =
             msl::write_string(module, info, &writer, &pipeline).map_err(|e| fail(e.to_string()))?;
         let metal_function_name = match names.entry_point_names.as_slice() {
             [Ok(name)] if !name.is_empty() => name.clone(),
@@ -614,7 +670,39 @@ impl PreparedShader<'_> {
             _ => return Err(fail("writer did not emit exactly one named entry".into())),
         };
 
+        let mut requirements = BTreeMap::new();
+        for extension in &self.extensions {
+            let mut extra = BTreeMap::new();
+            extension.emit(&mut ExtensionOutput {
+                prepared: self,
+                options,
+                layout,
+                msl,
+                metal_function_name: &metal_function_name,
+                msl_source: &mut msl_source,
+                bindings: &mut bindings,
+                stage_info: &mut stage_info,
+                requirements: &mut extra,
+            })?;
+            if extra.is_empty() {
+                return Err(unsupported(
+                    "SPIR-V extension did not report its requirements",
+                ));
+            }
+            for (key, value) in extra {
+                if key.is_empty()
+                    || value.is_empty()
+                    || requirements.insert(key.clone(), value).is_some()
+                {
+                    return Err(unsupported(format!(
+                        "empty or duplicate SPIR-V requirement {key:?}"
+                    )));
+                }
+            }
+        }
         let json = metadata::reflection(metadata::Entry {
+            requirements: &requirements,
+            zero_initialize_workgroup_memory,
             source,
             ep,
             metal: &metal_function_name,
@@ -624,11 +712,17 @@ impl PreparedShader<'_> {
             report,
             msl,
         });
-        let request_key = KeyHasher::new("dxil-metal/naga-request/v3")
+        let mut request = KeyHasher::new("dxil-metal/naga-request/v3");
+        request
             .bytes(source.kind().as_bytes())
             .bytes(source.bytes())
-            .bytes(json.as_bytes())
-            .finish();
+            .bytes(json.as_bytes());
+        if matches!(source, ShaderSource::Spirv(_)) {
+            // The same original can acquire new lowering or host requirements
+            // without a Naga update. Bind the request to the actual final code.
+            request.bytes(msl_source.as_bytes());
+        }
+        let request_key = request.finish();
         let reflection = ShaderReflection {
             stage,
             function_name: metal_function_name.clone(),
@@ -654,8 +748,50 @@ impl PreparedShader<'_> {
             bindings,
             report,
             spirv_capabilities: self.spirv_capabilities.clone(),
+            requirements,
             msl,
             request_key,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Requirement(&'static str, &'static str);
+
+    impl Extension for Requirement {
+        fn emit(&self, out: &mut ExtensionOutput<'_>) -> Result<(), Error> {
+            out.requirements.insert(self.0.into(), self.1.into());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn extension_contracts_compose_and_participate_in_identity() {
+        let options = ShaderOptions::default();
+        let msl = MslCompileOptions::default();
+        let source = ShaderSource::Wgsl("@compute @workgroup_size(1) fn c() {}");
+        let mut shader = prepare(source, &options).unwrap();
+        let emit = |s: &PreparedShader| s.emit(&options.bindings, msl);
+        let ordinary = emit(&shader).unwrap();
+        assert!(!shader.has_extensions() && ordinary.requirements().is_empty());
+        assert!(shader.emit_vulkan(&options.bindings, msl).is_err());
+        shader
+            .extensions
+            .push(Box::new(Requirement("buffers", "a\"b")));
+        shader.extensions.push(Box::new(Requirement("views", "2")));
+        let extended = emit(&shader).unwrap();
+        assert!(shader.has_extensions());
+        assert_eq!(extended.requirements().len(), 2);
+        assert_ne!(ordinary.request_key(), extended.request_key());
+        assert!(extended
+            .translation()
+            .reflection
+            .json
+            .contains(r#""requirements":{"buffers":"a\"b","views":"2"}"#));
+        shader.extensions.push(Box::new(Requirement("views", "1")));
+        assert!(emit(&shader).is_err());
     }
 }
