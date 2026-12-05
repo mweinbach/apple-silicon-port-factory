@@ -11,6 +11,7 @@ mod projections;
 mod publications;
 pub mod resource_heap;
 pub mod sampler_heap;
+mod slot_writes;
 pub(in crate::metal) use counters::note_counter;
 pub(in crate::metal) use publications::Generation;
 use publications::{Fact, Publications};
@@ -345,6 +346,10 @@ impl Resource {
     /// End native access at final D3D Release, before deferring the drop.
     /// Only the last API owner should call this. In-flight leases survive.
     pub fn retire_native_access(&self) {
+        // A capture must observe the same end of ownership even if a
+        // deferred drop keeps the backing and its Metal IDs alive.
+        #[cfg(target_os = "macos")]
+        crate::metal::dispatch_snapshot::forget_resource(self);
         if let Some(r) = &self.native {
             let mut live = registry().write().unwrap();
             r.owner.api_released.store(true, Ordering::Relaxed);
@@ -359,10 +364,13 @@ impl DescriptorHeap {
     /// End access through this bound heap at final D3D Release. Copies in
     /// other heaps have independent histories, even for CPU staging sources.
     pub fn retire_native_access(&self) {
+        #[cfg(target_os = "macos")]
+        self.forget_capture();
         if let Some(live) = LIVE.get() {
             let (gpu, cpu) = self.storage_bases();
             let mut live = live.write().unwrap();
             live.resource_heaps.release(cpu);
+            live.sampler_heaps.release(cpu);
             if let Some(h) = live.heaps.get(&gpu) {
                 h.owner.api_released.store(true, Ordering::Relaxed);
             }

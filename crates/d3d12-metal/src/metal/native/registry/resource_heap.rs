@@ -15,7 +15,7 @@ use crate::metal::{
     views::{self, Encoded, Entry},
 };
 use dxil_metal::native_dxil::{ResourceAccess, ResourceKind};
-use std::{collections::BTreeMap, sync::Arc};
+use std::sync::Arc;
 
 const STRIDE: usize = size_of::<Entry>();
 
@@ -27,8 +27,7 @@ enum Origin {
     Address(Generation),
 }
 
-struct Write {
-    bytes: Entry,
+pub(super) struct Write {
     class: Class,
     origin: Origin,
     // ClearUnorderedAccessView needs the original range, including on a
@@ -37,85 +36,7 @@ struct Write {
     uav: Option<[u8; 40]>,
 }
 
-struct Range {
-    end: usize,
-    released: bool,
-}
-
-#[derive(Default)]
-pub(super) struct Heaps {
-    ranges: BTreeMap<usize, Range>,
-    writes: BTreeMap<usize, Result<Arc<Write>, &'static str>>,
-}
-
-impl Heaps {
-    fn register(&mut self, base: usize, count: usize) {
-        let end = base + count * STRIDE;
-        self.ranges.insert(
-            base,
-            Range {
-                end,
-                released: false,
-            },
-        );
-    }
-
-    fn range(&self, addr: usize) -> Option<&Range> {
-        let (&base, range) = self.ranges.range(..=addr).next_back()?;
-        (addr < range.end && (addr - base).is_multiple_of(STRIDE)).then_some(range)
-    }
-
-    // Deferred destruction can keep even a CPU staging allocation mapped.
-    // Copies made earlier own their records. A later copy from this storage
-    // cannot use either the old record or the raw encoding fallback.
-    pub(super) fn release(&mut self, base: usize) {
-        if let Some(range) = self.ranges.get_mut(&base) {
-            range.released = true;
-            let end = range.end;
-            self.erase(base, end);
-        }
-    }
-
-    pub(super) fn forget(&mut self, base: usize) {
-        if let Some(range) = self.ranges.remove(&base) {
-            self.erase(base, range.end);
-        }
-    }
-
-    fn erase(&mut self, start: usize, end: usize) {
-        while let Some((&addr, _)) = self.writes.range(start..end).next() {
-            self.writes.remove(&addr);
-        }
-    }
-
-    // Move in memmove order. Check the actual source while it is still
-    // readable, so a damaged copy can never recover its old provenance.
-    unsafe fn copy(&mut self, dst: usize, src: usize, count: usize) {
-        for n in 0..count {
-            let off = if dst > src { count - n - 1 } else { n } * STRIDE;
-            let (to, from) = (dst + off, src + off);
-            let bytes = unsafe { (from as *const Entry).read_unaligned() };
-            unsafe { (to as *mut Entry).write_unaligned(bytes) };
-            if self.range(to).is_none() {
-                continue;
-            }
-            let write = if self.range(from).is_some_and(|r| r.released) {
-                Err("copied from a released descriptor heap")
-            } else if let Some(w) = self.writes.get(&from) {
-                match w {
-                    Ok(w) if w.bytes != bytes => {
-                        Err("copied descriptor bytes disagree with the recorded write")
-                    }
-                    _ => w.clone(),
-                }
-            } else {
-                self.writes.remove(&to);
-                continue;
-            };
-            self.writes.insert(to, write);
-        }
-    }
-}
+pub(super) type Heaps = super::slot_writes::Heaps<Write>;
 
 impl Registry {
     pub(in crate::metal::native) fn written_view(
@@ -124,13 +45,10 @@ impl Registry {
         access: &ResourceAccess,
         slot: Slot,
     ) -> Result<Option<Generation>, &'static str> {
-        let Some(w) = address.and_then(|addr| self.resource_heaps.writes.get(&addr)) else {
+        let Some(addr) = address else { return Ok(None) };
+        let Some(w) = self.resource_heaps.get(addr, slot.to_bytes())? else {
             return Ok(None);
         };
-        let w = w.as_ref().map_err(|&e| e)?;
-        if w.bytes != slot.to_bytes() {
-            return Err("live descriptor bytes disagree with the recorded write");
-        }
         if w.class != access.class {
             return Err("descriptor class disagrees with the recorded write");
         }
@@ -180,27 +98,26 @@ pub fn new(count: u32, visible: bool, label: &str) -> Result<DescriptorHeap, Str
 pub(in crate::metal) fn invalidate(addr: usize, bytes: usize) {
     if bytes != 0 {
         if let Some(live) = LIVE.get() {
-            live.write()
-                .unwrap()
-                .resource_heaps
-                .erase(addr.saturating_sub(STRIDE - 1), addr.saturating_add(bytes));
+            let mut live = live.write().unwrap();
+            live.resource_heaps.invalidate(addr, bytes);
+            live.sampler_heaps.invalidate(addr, bytes);
         }
     }
 }
 
 pub(in crate::metal) fn clear(addr: usize, r: &Resource) -> Option<UavClearLookup> {
     let live = LIVE.get()?.read().unwrap();
-    if live.resource_heaps.range(addr)?.released {
-        return Some(UavClearLookup::MissingBufferView);
+    if !live.resource_heaps.contains(addr) {
+        return None;
     }
     let lookup = || {
-        let w = live.resource_heaps.writes.get(&addr)?.as_ref().ok()?;
+        let (w, bytes) = live.resource_heaps.recorded(addr).ok()??;
         let Origin::View(id) = w.origin else {
             return None;
         };
         // The registered heap cannot retire while this lock is held.
         let slot = unsafe { (addr as *const Slot).read_unaligned() };
-        if w.class != Class::Uav || slot.to_bytes() != w.bytes {
+        if w.class != Class::Uav || bytes != slot.to_bytes() {
             return None;
         }
         let p = live
@@ -226,7 +143,7 @@ unsafe fn store(
     let tracked = if let Some(live) = LIVE.get() {
         let mut live = live.write().unwrap();
         unsafe { (dst as *mut Entry).write_unaligned(bytes) };
-        let tracked = live.resource_heaps.range(dst).is_some();
+        let tracked = live.resource_heaps.contains(dst);
         if tracked {
             let origin = match encoded {
                 None => Err("descriptor creation failed"),
@@ -241,15 +158,12 @@ unsafe fn store(
                     .map(Origin::View)
                     .ok_or("missing native view registration at descriptor creation"),
             };
-            let write = origin.map(|origin| {
-                Arc::new(Write {
-                    bytes,
-                    class,
-                    origin,
-                    uav: uav.copied(),
-                })
+            let write = origin.map(|origin| Write {
+                class,
+                origin,
+                uav: uav.copied(),
             });
-            live.resource_heaps.writes.insert(dst, write);
+            live.resource_heaps.put(dst, bytes, write);
         }
         tracked
     } else {
@@ -381,49 +295,4 @@ pub unsafe fn copy(dst: usize, src: usize, count: usize) {
     #[cfg(target_os = "macos")]
     crate::metal::dispatch_snapshot::slots::copy(dst, src, count);
     descriptor::publish_desc_heap_range(dst, count * STRIDE);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn overlapping_copies_move_holes_and_retirement_erases_reused_addresses() {
-        let mut memory = [[3u8; STRIDE]; 5];
-        let base = memory.as_mut_ptr() as usize;
-        let end = base + memory.len() * STRIDE;
-        let mut h = Heaps::default();
-        h.register(base, memory.len());
-        assert!(h.range(base + 1).is_none() && h.range(end).is_none());
-        for i in [0, 1, 3, 4] {
-            h.writes.insert(
-                base + i * STRIDE,
-                Ok(Arc::new(Write {
-                    bytes: memory[i],
-                    class: Class::Uav,
-                    origin: Origin::View(Generation::new()),
-                    uav: None,
-                })),
-            );
-        }
-        let original = h.writes.clone();
-        unsafe { h.copy(base + STRIDE, base, 4) };
-        for i in [0, 1, 3] {
-            assert!(Arc::ptr_eq(
-                h.writes[&(base + (i + 1) * STRIDE)].as_ref().unwrap(),
-                original[&(base + i * STRIDE)].as_ref().unwrap()
-            ));
-        }
-        assert!(!h.writes.contains_key(&(base + 3 * STRIDE)));
-        unsafe { h.copy(base, base + STRIDE, 4) };
-        assert!(!h.writes.contains_key(&(base + 2 * STRIDE)));
-        assert!(Arc::ptr_eq(
-            h.writes[&base].as_ref().unwrap(),
-            original[&base].as_ref().unwrap()
-        ));
-        h.forget(base);
-        assert!(h.range(base).is_none());
-        h.register(base, memory.len());
-        assert!(h.writes.is_empty());
-    }
 }

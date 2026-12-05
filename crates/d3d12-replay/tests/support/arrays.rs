@@ -151,6 +151,12 @@ pub fn record(case: &str) -> Result<(), String> {
     } else if relabel {
         // No GPU byte changes. The recorded D3D description is stale.
         copy(4, 2, 1);
+    } else if case == "raw-origin" {
+        // An untyped overwrite also loses the original description, even
+        // when it leaves all 24 GPU bytes unchanged.
+        let dst = heap.cpu_base + 4 * 24;
+        unsafe { (dst as *mut [u8; 24]).write_unaligned(entries[1]) };
+        descriptor::bump_desc_heap_range(dst, 24);
     }
     assert_eq!(q.try_execute_command_lists(&mut [&mut l])?.submitted_cbs, 1);
     q.wait_idle();
