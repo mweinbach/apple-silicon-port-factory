@@ -27,12 +27,12 @@ fn graphics_inputs(
     let mut mask = gfx.pso.as_ref().map_or(0, |p| p.vertex_slots);
     while mask != 0 {
         let (va, bytes, _) = gfx.vbs[mask.trailing_zeros() as usize];
-        out.push(Input::Buffer("vertex buffer", va, bytes.into()));
+        out.push(Input::buffer("vertex buffer", va, bytes.into()));
         mask &= mask - 1;
     }
     if indexed {
         let (va, bytes, _) = gfx.ib.ok_or("native indexed draw needs an index buffer")?;
-        out.push(Input::Buffer("index buffer", va, bytes.into()));
+        out.push(Input::buffer("index buffer", va, bytes.into()));
     }
     Ok(())
 }
@@ -171,10 +171,10 @@ impl CommandList {
         let plan = self.native_checks.as_mut().unwrap();
         if !uploaded {
             plan.inputs
-                .push(Input::Buffer("indirect arguments", args, bytes));
+                .push(Input::buffer("indirect arguments", args, bytes));
         }
         if let Some(v) = count {
-            plan.inputs.push(Input::Buffer("indirect count", v, 4));
+            plan.inputs.push(Input::buffer("indirect count", v, 4));
         }
         let Some(Step::Group(group)) = plan.steps.last_mut() else {
             return Err("missing native indirect operation".into());
@@ -221,7 +221,7 @@ impl CommandList {
         }
         if let Some(p) = self.predication {
             plan.inputs
-                .push(Input::Buffer("indirect predicate", p.gpu_va, 8));
+                .push(Input::buffer("indirect predicate", p.gpu_va, 8));
         }
         // Even with no shader descriptors an attachment, IA or indirect
         // operand may use placed storage. The caller adds any indirect inputs.

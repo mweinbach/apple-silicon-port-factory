@@ -22,7 +22,7 @@ pub(super) fn draw(q: &Queue, p: &Arc<GraphicsPipeline>, rs: &Arc<RootSignature>
     let parent = Arc::new(
         Heap::new(
             &HeapDesc {
-                SizeInBytes: 2 * stride,
+                SizeInBytes: 3 * stride,
                 Properties: HeapProperties {
                     Type: heap_type::DEFAULT,
                     ..Default::default()
@@ -34,6 +34,7 @@ pub(super) fn draw(q: &Queue, p: &Arc<GraphicsPipeline>, rs: &Arc<RootSignature>
         .unwrap(),
     );
     let at = |i| Resource::new_placed_default(&parent, stride * i, &d, "placed").unwrap();
+    inherited_texture(q, &parent, ResourceDesc { Flags: 0, ..d });
     ordered_lists(q, &at);
     let (a, b, target, other_target) = (at(0), at(0), at(1), at(1));
     let srv = |r| views::srv_entry(Some(r), None).unwrap();
@@ -66,7 +67,12 @@ pub(super) fn draw(q: &Queue, p: &Arc<GraphicsPipeline>, rs: &Arc<RootSignature>
     stale.close().unwrap();
     list.begin(&alloc).unwrap();
     bind(&mut list);
-    let args = buffer(&[3, 1, 0, 0]);
+    let upload = buffer(&[3, 1, 0, 0]);
+    let args =
+        Resource::new_placed_default(&parent, 2 * stride, &upload.desc, "indirect arguments")
+            .unwrap();
+    list.copy_buffer(&args, 0, &upload, 0, 16).unwrap();
+    list.barrier_list(&[transition(&args, 0x400, 0x200)]);
     let layout = IndirectLayout::new(16, &[(arg::DRAW, [0; 3])]).unwrap();
     for (i, (image, value)) in [(&a, 17.), (&b, 29.)].into_iter().enumerate() {
         // The second RTV is outside this PSO's output mask. It aliases the
@@ -115,6 +121,25 @@ pub(super) fn draw(q: &Queue, p: &Arc<GraphicsPipeline>, rs: &Arc<RootSignature>
     put(&heap, 2, srv(&a));
     missing_barrier(q.try_submit(&[&list.cb]).unwrap_err());
     put(&heap, 2, srv(&b));
+    // D3D considers the entire 64 KiB buffer allocation. This small
+    // texture can even have disjoint Metal payload bytes and still alias
+    // the fixed argument buffer. It was created only after preparation.
+    let tiny = ResourceDesc {
+        Alignment: 4096,
+        Flags: 0,
+        ..d
+    };
+    let small_size = allocation_info(&tiny).unwrap().0;
+    assert!(small_size < stride);
+    let dormant = Resource::new_placed_default(
+        &parent,
+        3 * stride - small_size,
+        &tiny,
+        "inside argument allocation",
+    )
+    .unwrap();
+    put(&heap, 3, srv(&dormant));
+    rejected(q, &list, "overlapping placed allocations in one operation");
     put(&heap, 3, srv(&other_target));
     rejected(q, &list, "overlapping placed allocations");
     put(&heap, 3, srv(&target));
@@ -131,7 +156,7 @@ pub(super) fn draw(q: &Queue, p: &Arc<GraphicsPipeline>, rs: &Arc<RootSignature>
     let alive = Arc::downgrade(&parent);
     drop(target);
     let retired = q.try_submit(&[&stale.cb]);
-    drop((stale, list, heap, a, b, other_target, parent, args));
+    drop((stale, list, heap, a, b, other_target, parent, args, dormant));
     let pinned = alive.upgrade().is_some();
     gate.signal_cpu(1);
     submitted.unwrap();
@@ -172,6 +197,61 @@ fn missing_barrier(error: String) {
         error.contains("without a matching aliasing barrier"),
         "{error}"
     );
+}
+
+// D3D defines inheritance here even for an opaque layout. Both objects are
+// placed at the same offset, have identical descriptions and no optimized
+// clear value, and are in COMMON at the handoff. Neither is an RT or DS.
+fn inherited_texture(q: &Queue, heap: &Arc<Heap>, d: ResourceDesc) {
+    let a = Resource::new_placed_default(heap, 0, &d, "written").unwrap();
+    let b = Resource::new_placed_default(heap, 0, &d, "inherited").unwrap();
+    let mut expected = [GUARD; 128];
+    for (i, row) in expected.chunks_exact_mut(64).enumerate() {
+        for (j, one) in row[..16].iter_mut().enumerate() {
+            *one = (1. + (16 * i + j) as f32).to_bits();
+        }
+    }
+    let mut upload = expected;
+    for row in upload.chunks_exact_mut(64) {
+        row[16..].fill(!GUARD);
+    }
+    let src = buffer(&upload);
+    let dst = buffer(&[GUARD; 128]);
+    let alloc = CommandAllocator::new(ListType::Direct).unwrap();
+    let record = |ordered: bool| {
+        let mut list = CommandList::new(ListType::Direct).unwrap();
+        list.begin(&alloc).unwrap();
+        list.barrier_list(&[transition(&a, 0, 0x400)]);
+        list.copy_texture_region(
+            CopyLoc::Subresource(&a, 0),
+            [0; 3],
+            CopyLoc::Footprint(&src, footprint(4, 2)),
+            None,
+        )
+        .unwrap();
+        list.barrier_list(&[transition(&a, 0x400, 0)]);
+        if ordered {
+            list.aliasing_barrier(Some(&a), Some(&b));
+        }
+        list.barrier_list(&[transition(&b, 0, COPY_SRC)]);
+        list.copy_texture_region(
+            CopyLoc::Footprint(&dst, footprint(4, 2)),
+            [0; 3],
+            CopyLoc::Subresource(&b, 0),
+            None,
+        )
+        .unwrap();
+        list.close().unwrap();
+        list
+    };
+    let unordered = record(false);
+    missing_barrier(q.try_submit(&[&unordered.cb]).unwrap_err());
+    assert_eq!(read::<128>(&dst), [GUARD; 128]);
+    let ordered = record(true);
+    q.try_submit(&[&ordered.cb]).unwrap();
+    q.wait_idle();
+    assert_eq!(read::<128>(&dst), expected);
+    eprintln!("placed texture inherited both rows and preserved padding");
 }
 
 // Producer and consumer lists contain only deferred clears and blits. The

@@ -2,7 +2,7 @@
 use super::{
     aliases::{Aliases, Mode},
     record::{Check, Source},
-    registry::{Pins, Registry},
+    registry::{BufferAddress, Pins, Registry},
     views::View,
     Group, GroupKind, Plan, Step,
 };
@@ -71,7 +71,7 @@ impl Plan {
 impl Check {
     fn admit(&self, live: &Registry, keep: &mut Pins, aliases: &mut Aliases) -> Result<(), String> {
         match self.source {
-            Source::Root(va) => self.root(va, live, keep, aliases),
+            Source::Root(address) => self.root(address, live, keep, aliases),
             Source::Static(slot) => {
                 self.descriptor(slot, self.access.binding, None, live, keep, aliases)
             }
@@ -155,16 +155,17 @@ impl Check {
 
     fn root(
         &self,
-        va: u64,
+        address: BufferAddress,
         live: &Registry,
         keep: &mut Pins,
         aliases: &mut Aliases,
     ) -> Result<(), String> {
+        let va = address.va();
         // Root addresses have no descriptor length. Prove the first complete
         // element and conservatively include the whole tail in alias checks.
         let bytes = match self.access.kind {
             Kind::AccelerationStructure if self.access.class == Class::Srv => {
-                return tlas(va, live, keep, aliases)
+                return tlas(address, live, keep, aliases)
             }
             Kind::ConstantBuffer { bytes } if bytes <= 65536 => bytes,
             Kind::Raw => 4,
@@ -174,7 +175,7 @@ impl Check {
         if va == 0 || va % 4 != 0 {
             return Err(format!("null or misaligned root address {va:#x}"));
         }
-        let allocation_end = live.buffer_end(va, bytes.into(), Some(self.access.class), keep)?;
+        let allocation_end = live.buffer_end(address, bytes.into(), Some(self.access.class), keep)?;
         let end = if self.access.class == Class::Cbv {
             va + u64::from(bytes)
         } else {
@@ -215,7 +216,7 @@ impl Check {
                 }
                 return Ok(());
             }
-            Kind::AccelerationStructure => return tlas(slot.gpu_va, live, keep, aliases),
+            Kind::AccelerationStructure => return tlas(slot.gpu_va.into(), live, keep, aliases),
             Kind::ConstantBuffer { .. } => {
                 if slot.metadata > 65536 {
                     return Err("CBV exceeds 64 KiB".into());
@@ -363,7 +364,8 @@ impl Check {
     }
 }
 
-fn tlas(va: u64, live: &Registry, keep: &mut Pins, aliases: &mut Aliases) -> Result<(), String> {
+fn tlas(address: BufferAddress, live: &Registry, keep: &mut Pins, aliases: &mut Aliases) -> Result<(), String> {
+    let va = address.va();
     // A null AS is a defined miss.
     if va == 0 {
         return Ok(());
@@ -380,7 +382,7 @@ fn tlas(va: u64, live: &Registry, keep: &mut Pins, aliases: &mut Aliases) -> Res
     // timelines when their D3D result buffers die. Keep the public header
     // and per-instance contributions resident on this timeline too.
     let bytes = accel::result_size(instances);
-    live.buffer(va, bytes, keep)?;
+    live.buffer(address, bytes, keep)?;
     aliases.buffer(va, va + bytes, Mode::Read);
     Ok(())
 }

@@ -177,6 +177,9 @@ pub(super) fn bound_heaps(bases: [u64; 2]) -> [BoundHeap; 2] {
 pub(super) struct Registry {
     heaps: HashMap<u64, HeapRecord>,
     buffers: BTreeMap<u64, Vec<(u64, Arc<Resident>)>>,
+    // Bounds the backwards search for a larger enclosing placed buffer.
+    // A high-water mark also works after its original owner retires.
+    longest_placed_buffer: u64,
     views: HashMap<Key, Publications>,
     resource_heaps: resource_heap::Heaps,
     pub(super) samplers: HashMap<Slot, Result<bool, &'static str>>,
@@ -340,17 +343,17 @@ impl Registration {
                 heap: heap.clone(),
                 span: r.placed_span,
                 alias: alias.expect("placed resource has an overlap flag"),
-                texture: !r.desc.is_buffer(),
             }),
             published: Mutex::default(),
             retired: OnceLock::new(),
         });
         if let Some(b) = r.buffer() {
             let bytes = r.desc.Width.min(b.length() as u64);
-            registry()
-                .write()
-                .unwrap()
-                .buffers
+            let mut live = registry().write().unwrap();
+            if r.placed_in.is_some() {
+                live.longest_placed_buffer = live.longest_placed_buffer.max(bytes);
+            }
+            live.buffers
                 .entry(r.gpu_va)
                 .or_default()
                 .push((bytes, owner.clone()));
@@ -412,6 +415,33 @@ impl Registration {
     }
 }
 
+/// Only a volatile descriptor may select a new address at submission.
+/// A fixed IA, predicate, indirect or root binding must still name its
+/// recording-time allocation, even if the same VA has since been reused.
+#[derive(Clone, Copy)]
+pub(in crate::metal) enum BufferAddress {
+    Volatile(u64),
+    Recorded(u64, Option<Generation>),
+}
+
+impl From<u64> for BufferAddress {
+    fn from(va: u64) -> Self {
+        Self::Volatile(va)
+    }
+}
+
+impl BufferAddress {
+    pub(super) fn capture(va: u64) -> Self {
+        Self::Recorded(va, registry().read().unwrap().address_generation(va))
+    }
+
+    pub(super) fn va(self) -> u64 {
+        match self {
+            Self::Volatile(va) | Self::Recorded(va, _) => va,
+        }
+    }
+}
+
 impl Registry {
     pub(super) fn slots(
         &self,
@@ -465,32 +495,54 @@ impl Registry {
         }))
     }
 
-    pub(super) fn buffer(&self, va: u64, bytes: u64, keep: &mut Pins) -> Result<(), String> {
-        self.buffer_end(va, bytes, None, keep).map(|_| ())
+    pub(super) fn buffer(
+        &self, address: impl Into<BufferAddress>, bytes: u64, keep: &mut Pins,
+    ) -> Result<(), String> {
+        self.buffer_end(address, bytes, None, keep).map(|_| ())
     }
 
     fn address_generation(&self, va: u64) -> Option<Generation> {
-        let (&start, bufs) = self.buffers.range(..=va).next_back()?;
-        let [(len, owner)] = bufs.as_slice() else { return None };
-        (va - start < *len).then_some(owner.generation)
+        let (start, len, owner) = self.unique_buffer(va).ok()?;
+        (va - start < len).then_some(owner.generation)
     }
 
-    pub(super) fn buffer_end(
-        &self,
-        va: u64,
-        bytes: u64,
-        class: Option<Class>,
-        keep: &mut Pins,
-    ) -> Result<u64, String> {
-        let (&start, bufs) = self
-            .buffers
-            .range(..=va)
-            .next_back()
+    fn unique_buffer(&self, va: u64) -> Result<(u64, u64, &Arc<Resident>), String> {
+        let (&start, bufs) = self.buffers.range(..=va).next_back()
             .ok_or_else(|| format!("unknown buffer address {va:#x}"))?;
         let [(len, owner)] = bufs.as_slice() else {
             return Err("ambiguous buffer address".into());
         };
-        if bytes == 0 || (va - start).checked_add(bytes).is_none_or(|end| end > *len) {
+        // A predecessor search alone can pick the inner of two overlapping
+        // addresses. Require the entire allocation to be unambiguous (a raw
+        // root can access its tail). Only placed aliases can share an address.
+        if owner.placement.as_ref().is_some_and(placement::Placement::may_alias) {
+            let lo = start.saturating_sub(self.longest_placed_buffer);
+            let hi = start.checked_add(*len).ok_or("buffer end overflow")?;
+            if self.buffers.range(lo..hi).any(|(&base, entries)| {
+                base != start && entries.iter().any(|(n, _)| base.saturating_add(*n) > start)
+            }) {
+                return Err("ambiguous buffer address in overlapping placed buffers".into());
+            }
+        }
+        Ok((start, *len, owner))
+    }
+
+    pub(super) fn buffer_end(
+        &self,
+        address: impl Into<BufferAddress>,
+        bytes: u64,
+        class: Option<Class>,
+        keep: &mut Pins,
+    ) -> Result<u64, String> {
+        let address = address.into();
+        let va = address.va();
+        let (start, len, owner) = self.unique_buffer(va)?;
+        if let BufferAddress::Recorded(_, generation) = address {
+            if generation != Some(owner.generation) {
+                return Err("recorded buffer address has no matching live owner".into());
+            }
+        }
+        if bytes == 0 || (va - start).checked_add(bytes).is_none_or(|end| end > len) {
             return Err(format!(
                 "buffer range {va:#x} + {bytes} is outside a live allocation"
             ));
@@ -506,7 +558,7 @@ impl Registry {
         }
         owner.pin(keep)?;
         start
-            .checked_add(*len)
+            .checked_add(len)
             .ok_or_else(|| "buffer end overflow".into())
     }
 

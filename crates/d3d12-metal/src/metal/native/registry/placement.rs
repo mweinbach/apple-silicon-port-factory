@@ -16,10 +16,13 @@ pub(super) struct Placement {
     pub(super) heap: Arc<Heap>,
     pub(super) span: (u64, u64),
     pub(super) alias: Arc<AtomicBool>,
-    pub(super) texture: bool,
 }
 
 impl Placement {
+    pub(super) fn may_alias(&self) -> bool {
+        self.alias.load(Ordering::Acquire)
+    }
+
     pub(super) fn range(&self, owner: usize) -> Range {
         Range {
             heap: Arc::as_ptr(&self.heap) as usize,
@@ -30,10 +33,10 @@ impl Placement {
     }
 
     pub(super) fn check(&self, owner: usize, keep: &mut Pins) -> Result<(), String> {
-        // A texture ID identifies a particular Metal object. A buffer VA may
-        // instead name several objects. Keep rejecting the latter even if
-        // only one range occurs in the shader's bindings.
-        if (!self.texture || keep.dispatch.is_none()) && self.alias.load(Ordering::Acquire) {
+        // Unknown indirect resource sets still require the conservative
+        // flag. Complete operations prove buffer address uniqueness in the
+        // live registry before using this placement.
+        if keep.dispatch.is_none() && self.may_alias() {
             return Err("overlapping placed allocation".into());
         }
         if let Some(spans) = &mut keep.dispatch {

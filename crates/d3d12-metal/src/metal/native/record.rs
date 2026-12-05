@@ -1,5 +1,5 @@
 //! Capture immutable facts. Never read mutable descriptor memory here.
-use super::registry::{bound_heaps, BoundHeap};
+use super::registry::{bound_heaps, BoundHeap, BufferAddress};
 use crate::metal::{
     binding::{self, RootState},
     indirect::RootPatch,
@@ -16,7 +16,7 @@ use dxil_metal::{
 use std::sync::Arc;
 
 pub(super) enum Source {
-    Root(u64),
+    Root(BufferAddress),
     Table { heap: BoundHeap, table: u64 },
     Static(Slot),
 }
@@ -345,7 +345,7 @@ impl Arguments<'_> {
                 && root_class(*kind) == a.class
                 && matches(*shader_register, *register_space) =>
             {
-                Ok(Some(Source::Root(value(offset)?)))
+                Ok(Some(Source::Root(BufferAddress::capture(value(offset)?))))
             }
             (Param::DescriptorTable { sampler: s, ranges }, Binding::Table { index, .. })
                 if *s == sampler
