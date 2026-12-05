@@ -12,7 +12,7 @@ pub use naga::{proc::BoundsCheckPolicy, valid::Capabilities as ShaderCapabilitie
 
 use super::{
     bindings::{stage_info, BindingOptions, BindingPlan, MetalLimits},
-    extensions::{Extension, ExtensionOutput},
+    extensions::{attachments, Extension, ExtensionOutput},
     map_naga_stage, metadata,
     optimize::{optimize, OptimizationReport},
     spv, toolchain, unsupported, MetalToolchain, MslCompileOptions, MslTranslation,
@@ -49,13 +49,18 @@ impl<'a> ShaderSource<'a> {
     }
 
     fn import(self, options: &ShaderOptions) -> Result<spv::Imported, Error> {
+        if options.input_attachments != attachments::Options::default()
+            && !matches!(self, Self::Spirv(_))
+        {
+            return Err(Error::InvalidInput(
+                "input attachments require SPIR-V".into(),
+            ));
+        }
         if options.flip_spirv_y && !matches!(self, Self::Spirv(_)) {
             return Err(Error::InvalidInput("flip_spirv_y requires SPIR-V".into()));
         }
         let module = match self {
-            Self::Spirv(bytes) => {
-                return spv::import(bytes, options.flip_spirv_y, &options.constants)
-            }
+            Self::Spirv(bytes) => return spv::import(bytes, options),
             Self::Wgsl(s) => naga::front::wgsl::parse_str(s)
                 .map_err(|e| Error::InvalidInput(format!("WGSL parse: {}", e.emit_to_string(s))))?,
             Self::Glsl { source, stage } => naga::front::glsl::Frontend::default()
@@ -114,6 +119,9 @@ pub struct ShaderOptions {
     /// Booleans are 0 or 1. Integer values must be integral and in range.
     pub constants: BTreeMap<String, f64>,
     pub bindings: BindingOptions,
+    /// Pass-specific input views. Check the emitted attachment requirements
+    /// before using the library, including when accepting the default layout.
+    pub input_attachments: attachments::Options,
     pub capabilities: ShaderCapabilities,
     pub limits: MetalLimits,
     pub bounds: BoundsCheckPolicy,
@@ -132,6 +140,7 @@ impl Default for ShaderOptions {
             stage: None,
             constants: BTreeMap::new(),
             bindings: BindingOptions::default(),
+            input_attachments: attachments::Options::default(),
             capabilities: msl::supported_capabilities(),
             limits: MetalLimits::default(),
             bounds: BoundsCheckPolicy::ReadZeroSkipWrite,

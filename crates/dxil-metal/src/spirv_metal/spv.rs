@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use spirv::{Decoration as D, ExecutionMode, MemorySemantics as Sem, Op, Scope};
 
-use super::{bindings::SplitBindings, extensions, unsupported, SpirvHeader};
+use super::{bindings::SplitBindings, extensions, unsupported, ShaderOptions, SpirvHeader};
 use crate::Error;
 
 fn invalid(message: impl std::fmt::Display) -> Error {
@@ -256,27 +256,19 @@ impl From<naga::Module> for Imported {
 
 /// Resolve workgroup dimensions for Naga, which reads literal LocalSize.
 /// Resolve specializations before building array types and entry interfaces.
-pub(super) fn import(
-    bytes: &[u8],
-    flip_y: bool,
-    values: &BTreeMap<String, f64>,
-) -> Result<Imported, Error> {
-    parse(bytes, flip_y, values, true)
+pub(super) fn import(bytes: &[u8], options: &ShaderOptions) -> Result<Imported, Error> {
+    parse(bytes, options, true)
 }
 
 // Inventory can still report resources for modules that cannot be emitted as
 // MSL. Never use this permissive route to compile.
 pub(super) fn inspect(bytes: &[u8]) -> Result<Imported, Error> {
-    parse(bytes, false, &BTreeMap::new(), false)
+    parse(bytes, &ShaderOptions::default(), false)
 }
 
-fn parse(
-    bytes: &[u8],
-    flip_y: bool,
-    values: &BTreeMap<String, f64>,
-    strict: bool,
-) -> Result<Imported, Error> {
+fn parse(bytes: &[u8], options: &ShaderOptions, strict: bool) -> Result<Imported, Error> {
     let mut words = words(bytes)?;
+    let values = &options.constants;
     // Preserve the declarations from the original even when a lowering
     // implements an operation outside Naga's native capability vocabulary.
     let caps = instructions(&words)
@@ -286,7 +278,7 @@ fn parse(
         })
         .collect();
     let extensions = if strict {
-        extensions::lower(&mut words, values)?
+        extensions::lower(&mut words, values, &options.input_attachments)?
     } else {
         Vec::new()
     };
@@ -442,7 +434,7 @@ fn parse(
         normalized.extend_from_slice(w);
     }
     let options = naga::front::spv::Options {
-        adjust_coordinate_space: flip_y,
+        adjust_coordinate_space: options.flip_spirv_y,
         strict_capabilities: strict,
         block_ctx_dump_prefix: None,
     };
