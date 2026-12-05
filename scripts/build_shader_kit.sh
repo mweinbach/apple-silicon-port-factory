@@ -1,7 +1,8 @@
 #!/bin/sh
-# Build the Apple Silicon host tools together. The review and packaging
-# commands still use the source checkout. Optional Vulkan builds stay in a
-# separate directory. Only their signed drivers and notices join the kit.
+# Build the Apple Silicon host tools together. Default packaging uses the
+# checkout. For sealed apps, steam-convert --shader-kit can use these tools
+# from a separate directory. Optional Vulkan builds contribute signed drivers
+# and notices.
 set -eu
 
 usage() {

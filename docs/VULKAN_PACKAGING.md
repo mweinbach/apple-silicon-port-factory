@@ -61,11 +61,18 @@ app unchanged while running it.
 
 ## Capture and build privately
 
-Use one checkout for the runner, factory and store tools. The store binds the
+Use one build for the runner, factory and store tools. The store binds the
 shader compiler build. Regenerate it when that identity changes. The examples
 assume a configured Xcode and Metal toolchain on the build Mac. Set `game` to
 the primary PE, `capture` and `store` to separate new directories, `driver` and
 `notices` to the files above, and `app` to a new absolute `.app` path.
+
+With a [copied shader kit](SHADER_KIT.md#package-from-a-copied-kit), set
+`bin` to its absolute tool directory, set `PORT_SHADER_TARGET=macos-27.0`
+and skip the Cargo build. Add `--shader-kit "$bin"` to the packaging
+command. Supply the driver, notices and capture or store explicitly.
+The builder checks the kit and uses its player. Keep `rustc` installed
+to build the per-app launcher. The following commands use a checkout.
 
 ```sh
 target=aarch64-apple-darwin
@@ -112,7 +119,7 @@ omit `--vulkan-capture` when importing an already trusted store. Import always
 verifies the complete inventory, referenced libraries, deployment and build.
 Only the explicit `reproduce` operation above rebuilds an existing store for
 a byte comparison. Import never tries to repair a failed check by compiling.
-Packaging still builds the native runner and launcher.
+Packaging from the checkout builds the native runner and launcher.
 
 For an application that also needs Direct3D, add `--precompiled-shaders` and
 the corresponding manifests to the same command. For example, with native
@@ -292,6 +299,78 @@ a store alongside Direct3D, verifies strict archive replay and exercises a real
 cache miss with an incomplete set of otherwise valid recorded batches. The
 guest deliberately handles the missing batch. Check the rejected request and
 both null pipeline handles even if the process exits successfully.
+
+## Run original Vulkan sample shaders in a signed guest
+
+The [Windows test host](../crates/port-loader/tests/vulkan/direct.rs)
+embeds eight unmodified Khronos binaries and five project shaders. It
+exercises the triangle, ImGui, separate image and sampler, and particle
+programs with controlled resources. The host supplies its own Windows
+code and test data. Keep the upstream license and notices with local
+copies.
+
+Use a Mac with tier-2 argument buffers, Zig, `spirv-val`, a matching
+checkout and [both kit drivers](SHADER_KIT.md#include-the-vulkan-drivers).
+Set `bin` to the absolute kit directory containing `port-factory` and
+`samples` to the
+[pinned shader directory](https://github.com/KhronosGroup/Vulkan-Samples/tree/65d2ec562c5d34ab025e208b4588be102b9f86b7/shaders).
+Run in Bash from the checkout. The test can skip on a missing prerequisite,
+so check that it produced the guest and linked store.
+
+```bash
+set -euo pipefail
+root=$(mktemp -d)
+capture="$bin/moltenvk/capture"
+sealed="$bin/moltenvk/sealed"
+export PORT_TEST_MOLTENVK=1 PORT_TEST_VULKAN_SAMPLES="$samples"
+export PORT_TEST_SPIRV_VAL
+PORT_TEST_SPIRV_VAL=$(command -v spirv-val)
+export PORT_TEST_VULKAN_STORE_OUT="$root/runs"
+export PORT_FACTORY_WORKSPACE="$PWD" PORT_RUNNER="$bin/port-runner"
+PORT_VULKAN_DYLIB="$capture/libMoltenVK.dylib" \
+  PORT_TEST_VULKAN_REPLAY_DYLIB="$sealed/libMoltenVK.dylib" \
+  cargo test --release --locked -p port-loader --test vulkan_e2e --target aarch64-apple-darwin -- \
+    direct::external_whole_programs --exact --test-threads=1 --nocapture
+dirs=("$root"/runs/port-vulkan-direct-*)
+test "${#dirs[@]}" = 1
+run=${dirs[0]}
+app="$root/Sample.app"
+mkdir "$root/Game"
+cp "$run/vulkan_e2e.exe" "$root/Game/guest.exe"
+PORT_SHADER_TARGET=macos-26.0 "$bin/port-factory" steam-convert \
+  "$root/Game/guest.exe" --out "$app" --sign-identity - \
+  --vulkan-capture "$run/captured-true" --vulkan-store "$run/compiled-true" \
+  --moltenvk "$sealed/libMoltenVK.dylib" \
+  --moltenvk-notices "$sealed/MoltenVK-notices.txt"
+"$bin/port-factory" bundle-verify "$app" --full
+exe=$(plutil -extract CFBundleExecutable raw -o - "$app/Contents/Info.plist")
+launcher="$app/Contents/MacOS/$exe"
+"$launcher" --verify-vulkan-package --json
+```
+
+Use a fresh home, match the reference Y convention and compare every
+row of the five images. The guest also checks its compute results.
+Inspect driver statistics in `play.log` to distinguish library loads,
+source builds and pipeline creation.
+
+```bash
+mkdir -p "$root/home"/{drive,empty,logs}
+env -i HOME="$root/home" CFFIXED_USER_HOME="$root/home" TMPDIR="$root/home/" \
+  PATH="$root/home/empty" TRANSLATOR_HOME="$root/home/drive" \
+  PORT_HEADLESS=1 PORT_CHILD_STDIO=1 PORT_CHILD_LOG_STDERR=1 \
+  PORT_LOG_DIR="$root/home/logs" RUST_LOG=warn,vulkan=info \
+  MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1 \
+  MVK_CONFIG_SHADER_CONVERSION_FLIP_VERTEX_Y=1 MVK_CONFIG_LOG_LEVEL=3 \
+  MVK_CONFIG_PERFORMANCE_TRACKING=1 MVK_CONFIG_ACTIVITY_PERFORMANCE_LOGGING_STYLE=2 \
+  "$launcher" >"$root/play.log" 2>&1
+grep DIRECT_PROGRAMS_PASS "$root/play.log"
+grep '^PIXELS ' "$run/off-true-true/combined.log" >"$root/expected"
+grep '^PIXELS ' "$root/play.log" >"$root/actual"
+test "$(wc -l <"$root/expected")" -eq 160
+cmp "$root/expected" "$root/actual"
+codesign --verify --deep --strict "$app"
+printf 'Retained results in %s\n' "$root"
+```
 
 ## What the signed tests measured
 
