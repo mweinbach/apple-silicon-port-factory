@@ -39,6 +39,7 @@ impl Plan {
                 input_end,
                 kind,
                 ref tables,
+                ref line_heap,
                 ref projection,
                 ref inactive,
                 ref indexed,
@@ -66,6 +67,10 @@ impl Plan {
                 // path also contributes the argument and count buffer spans.
                 aliases.compute_dispatch = matches!(kind, GroupKind::Compute | GroupKind::IndirectCompute);
                 aliases.tables = tables.as_ref().map(|_| super::tables::Selection::new(kind));
+                if let Some(heap) = line_heap {
+                    aliases.line_heap = Some(heap.clone());
+                    keep.line_heaps.push(heap.clone());
+                }
                 if kind == GroupKind::Compute && tables.is_some()
                     && group.iter().any(|c| c.access.globally_coherent && super::array_uav::eligible(c))
                 {
@@ -152,6 +157,13 @@ impl Check {
                 for (index, address, slot) in
                     live.slots(heap, table, &self.access, self.required_slots, keep)?
                 {
+                    // Copy precisely the slot being checked, including its
+                    // metadata. A qualified line below replaces only the ID.
+                    if matches!(self.access.binding, Binding::Heap { .. }) && self.access.class != Class::Sampler {
+                        if let Some(h) = &aliases.line_heap {
+                            h.write(index, slot)?;
+                        }
+                    }
                     let result = if self.access.counter {
                         let gpu = table
                             .checked_add(u64::from(index) * size_of::<Slot>() as u64)
@@ -363,6 +375,9 @@ impl Check {
         }
         let (resource, view, source) = live.view(a.class, slot, exact, keep)?;
         let owner = std::sync::Arc::as_ptr(resource) as usize;
+        if exact.is_some() && super::line::project(self, slot, owner, view, keep, aliases)? {
+            return Ok(());
+        }
         let mut projected_uav = None;
         if let (
             Some(generation),
@@ -680,7 +695,7 @@ pub(in crate::metal) fn check_component(component: u32, dxgi: u32) -> Result<(),
     Ok(())
 }
 
-fn format(
+pub(super) fn format(
     check: &Check,
     component: u32,
     dxgi: u32,

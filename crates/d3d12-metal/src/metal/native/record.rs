@@ -29,6 +29,9 @@ pub(in crate::metal) struct Check {
     pub(super) producer: ShaderProducer,
     pub(super) stage: ShaderStage,
     pub(super) access: ResourceAccess,
+    // A singleton span alone need not identify the runtime index. Record
+    // whether it was literal or actually narrowed by the inline word proof.
+    pub(super) known_index: bool,
     pub(super) required_slots: u32,
     pub(super) published_samplers: usize,
     pub(super) needs_read_write: bool,
@@ -479,6 +482,8 @@ pub(in crate::metal) fn record<'a>(
                     },
                     producer: shader.producer,
                     stage: shader.stage,
+                    known_index: original.index_value.is_none()
+                        || original.root_index.is_some() && access.root_index.is_none(),
                     access,
                     required_slots,
                     needs_read_write,

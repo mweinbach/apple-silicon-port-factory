@@ -2058,7 +2058,7 @@ impl CommandList {
             self.note_pipeline_stats_draw(vertices, instances);
             return Ok(());
         }
-        self.record_native_graphics(false, &[])?;
+        let heap = self.record_native_direct(false)?;
         if !self.icb.icb_segs.is_empty()
             && self.batch_targets_compatible()
             && !self.check_batched_draw_uav_hazard(false)
@@ -2066,8 +2066,11 @@ impl CommandList {
                 p.ps_uses_rov || p.ordered_route.is_some() || p.vertex_check.is_some()
             })
         {
-            let (pso, prim, dyn_idx, bind, deferred_meta) =
+            let (pso, prim, dyn_idx, mut bind, deferred_meta) =
                 self.begin_draw_batched(None, &params)?;
+            if let Some(address) = heap {
+                bind.heaps[0] = address;
+            }
             self.icb.icb_segs.push(DrawSeg {
                 pso,
                 dyn_idx,
@@ -2085,6 +2088,9 @@ impl CommandList {
             return Ok(());
         }
         let (e, p, prim) = self.begin_draw(None, &params)?;
+        if let Some(address) = heap {
+            self.set_table_addr(address, DESCRIPTOR_HEAP_BIND_POINT as usize);
+        }
         self.vertex_draw(&e, &p, VertexArgs::Direct(&params[..16]), None, || unsafe {
             e.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
                 prim,
@@ -2185,7 +2191,7 @@ impl CommandList {
             self.note_pipeline_stats_draw(indices, instances);
             return Ok(());
         }
-        self.record_native_graphics(true, &[])?;
+        let heap = self.record_native_direct(true)?;
         if !self.icb.icb_segs.is_empty()
             && self.batch_targets_compatible()
             && !self.check_batched_draw_uav_hazard(true)
@@ -2193,8 +2199,11 @@ impl CommandList {
                 p.ps_uses_rov || p.ordered_route.is_some() || p.vertex_check.is_some()
             })
         {
-            let (pso, prim, dyn_idx, bind, deferred_meta) =
+            let (pso, prim, dyn_idx, mut bind, deferred_meta) =
                 self.begin_draw_batched(Some(f.ir), &args.to_bytes())?;
+            if let Some(address) = heap {
+                bind.heaps[0] = address;
+            }
             if !crate::topology::strip_cut_matches(pso.strip_cut, fmt, self.gfx.topology) {
                 log::debug!(
                     target: "d3d",
@@ -2224,6 +2233,9 @@ impl CommandList {
         }
         let params = args.to_bytes();
         let (e, p, prim) = self.begin_draw(Some(f.ir), &params)?;
+        if let Some(address) = heap {
+            self.set_table_addr(address, DESCRIPTOR_HEAP_BIND_POINT as usize);
+        }
         if !crate::topology::strip_cut_matches(p.strip_cut, fmt, self.gfx.topology) {
             log::debug!(
                 target: "d3d",

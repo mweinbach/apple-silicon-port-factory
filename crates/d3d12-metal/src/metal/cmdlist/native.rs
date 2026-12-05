@@ -138,6 +138,21 @@ impl CommandList {
         )
     }
 
+    // Only ordinary direct draws bind the optional private resource heap.
+    // ROV fragments have a separate argument table. Indirect work can patch
+    // arguments and has its own validation and binding path.
+    pub(super) fn record_native_direct(&mut self, indexed: bool) -> Result<Option<u64>, String> {
+        if !self.native_graphics() {
+            return Ok(None);
+        }
+        let start = self.native_checks.as_ref().map_or(0, |p| p.checks.len());
+        self.record_native_graphics(indexed, &[])?;
+        if self.gfx.pso.as_ref().is_some_and(|p| p.ps_uses_rov) {
+            return Ok(None);
+        }
+        self.native_checks.as_mut().unwrap().line_heap(start)
+    }
+
     /// The expander can read all max_count records even when the GPU count
     /// disables some work. Prove source extents without reading GPU contents.
     /// Return true for native compute to disable early exact binding scans.
@@ -267,6 +282,7 @@ impl CommandList {
             input_end: 0,
             kind,
             tables: None,
+            line_heap: None,
             projection: None,
             inactive: None,
             indexed: None,

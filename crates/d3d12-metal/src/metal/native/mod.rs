@@ -11,6 +11,7 @@ mod guarded;
 mod inactive;
 mod indexed;
 mod inputs;
+mod line;
 mod mip;
 mod ordered;
 mod r32;
@@ -63,6 +64,7 @@ pub(super) struct Group {
     pub(super) input_end: usize,
     pub(super) kind: GroupKind,
     pub(super) tables: Option<std::sync::Arc<tables::Arguments>>,
+    pub(super) line_heap: Option<std::sync::Arc<line::Heap>>,
     pub(super) projection: Option<std::sync::Arc<mip::Arguments>>,
     pub(super) inactive: Option<std::sync::Arc<inactive::Arguments>>,
     pub(super) indexed: Option<std::sync::Arc<indexed::Arguments>>,
@@ -78,6 +80,7 @@ pub(super) enum Step {
 /// Allocated only once a list records native work or placement dependencies.
 #[derive(Default)]
 pub(super) struct Plan {
+    line_cache: line::Cache,
     pub(super) rays: Vec<crate::rt::native::DispatchCheck>,
     pub(super) checks: Vec<record::Check>,
     pub(super) steps: Vec<Step>,

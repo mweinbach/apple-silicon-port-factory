@@ -10,6 +10,8 @@ mod atomics;
 mod depth;
 #[path = "texture1d/graphics.rs"]
 mod graphics;
+#[path = "texture1d/heap.rs"]
+mod heap;
 #[path = "texture1d/sealed.rs"]
 mod sealed;
 
