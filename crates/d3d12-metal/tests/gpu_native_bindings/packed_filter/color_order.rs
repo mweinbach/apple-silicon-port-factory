@@ -13,6 +13,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[path = "color_order/guards.rs"]
 mod guards;
+#[path = "color_order/resize.rs"]
+mod resize;
 
 const TEST: &str = "packed_filter::color_order::placed_color_clear";
 const SRV: [u32; 6] = [26, 4, ID, 0, 0, 1];
@@ -46,6 +48,12 @@ impl log::Log for Warnings {
 }
 
 fn placed(heap: &Arc<Heap>, width: u32, height: u32) -> Box<Resource> {
+    let r = placed_at(heap, 0, width, height);
+    assert_eq!(allocation_info(&r.desc).unwrap().0, 65536);
+    r
+}
+
+fn placed_at(heap: &Arc<Heap>, offset: u64, width: u32, height: u32) -> Box<Resource> {
     let desc = ResourceDesc {
         Dimension: dim::TEXTURE2D,
         Width: width.into(),
@@ -57,8 +65,7 @@ fn placed(heap: &Arc<Heap>, width: u32, height: u32) -> Box<Resource> {
         Flags: resource_flags::ALLOW_RENDER_TARGET | resource_flags::ALLOW_UNORDERED_ACCESS,
         ..Default::default()
     };
-    assert_eq!(allocation_info(&desc).unwrap().0, 65536);
-    Box::new(Resource::new_placed_default(heap, 0, &desc, "ordered packed color").unwrap())
+    Box::new(Resource::new_placed_default(heap, offset, &desc, "ordered packed color").unwrap())
 }
 
 fn transition(r: &Resource, from: u32, to: u32) -> Barrier {
@@ -90,10 +97,11 @@ fn sample(l: &mut CommandList, p: &Probe, i: u64) {
 
 fn copy(l: &mut CommandList, src: &Resource, dst: &Resource) {
     l.barrier_list(&[transition(src, 4, 0x800)]);
+    let width = src.desc.Width as u32;
     let fp = PlacedFootprint {
         format: 26,
-        row_pitch: (4 * PITCH) as u32,
-        ..footprint(WIDTH as u32, HEIGHT as u32)
+        row_pitch: (4 * width).next_multiple_of(256),
+        ..footprint(width, src.desc.Height)
     };
     l.copy_texture_region(
         CopyLoc::Footprint(dst, fp),
@@ -260,6 +268,7 @@ fn placed_color_clear() {
     log::set_max_level(log::LevelFilter::Warn);
     let q = Queue::new(ListType::Direct, "placed color clear").unwrap();
     exercise(&q);
+    resize::exercise(&q);
     converters::assert_no_converters();
     let pipeline = ShaderPipeline::global().unwrap();
     let stats = pipeline.stats();

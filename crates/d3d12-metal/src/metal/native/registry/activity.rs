@@ -273,24 +273,49 @@ impl Activity {
         }
     }
 
-    // A split remainder must never masquerade as the whole old placement.
-    // Consume the exact interval without granting any later switches back.
+    // Require the whole, intact old placement at the same base. A grow
+    // must not take even a granted byte of another interval. A shrink
+    // leaves the suffix occupied, without promising any surviving data.
     pub(super) fn clear_after_read(
         &mut self,
         next: Range,
         size: [u32; 2],
         start: usize,
     ) -> Option<Read> {
-        let last = self.spans.get_mut(&(next.heap, next.lo))?;
+        let key = (next.heap, next.lo);
+        let last = self.spans.get(&key)?;
         let read = last.earlier.as_ref()?.color?;
-        if last.end != next.hi || !last.allowed.is_empty() || last.owner == next.owner
-            || read.range != (Range { owner: last.owner, ..next })
-            || read.size == size || read.step < start
+        let old = read.range;
+        if next.lo >= next.hi
+            || old.heap != next.heap
+            || old.lo != next.lo
+            || old.hi != last.end
+            || old.owner != last.owner
+            || old.owner == next.owner
+            || !last.allowed.is_empty()
+            || read.size == size
+            || read.step < start
+            || (next.hi > old.hi && self.overlaps(next.heap, old.hi, next.hi).next().is_some())
         {
             return None;
         }
+        // Drop *both* image proofs before splitting. A fragment cannot
+        // justify either a compute initialization or a second switch.
+        let last = self.spans.get_mut(&key).unwrap();
         last.owner = next.owner;
+        last.end = next.hi;
         last.earlier = None;
+        if next.hi < old.hi {
+            self.spans.insert(
+                (old.heap, next.hi),
+                Last {
+                    end: old.hi,
+                    owner: old.owner,
+                    allowed: Vec::new(),
+                    earlier: None,
+                },
+            );
+        }
         self.barriers += 1;
         Some(read)
     }

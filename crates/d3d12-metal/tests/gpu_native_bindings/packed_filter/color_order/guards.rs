@@ -2,7 +2,7 @@ use super::*;
 
 // Every failed batch must leave even its first command unsubmitted.
 // Check warning publication independently of the admission error.
-fn decline(q: &Queue, p: &Probe, lists: &mut [CommandList], why: &str) {
+pub(super) fn decline(q: &Queue, p: &Probe, lists: &mut [CommandList], why: &str) {
     for l in lists.iter_mut() {
         l.close().unwrap();
     }
@@ -31,19 +31,12 @@ pub(super) fn negatives(q: &Queue, p: &Probe, old: &Resource, new: &Resource, ot
     let make =
         |desc| Box::new(Resource::new_placed_default(parent, 0, &desc, "rejected target").unwrap());
     let same = make(old.desc);
-    let big = make(ResourceDesc {
-        Width: 192,
-        Height: 128,
-        ..new.desc
-    });
-    assert!(allocation_info(&big.desc).unwrap().0 > 65536);
     let mips = make(ResourceDesc {
         MipLevels: 2,
         ..new.desc
     });
     for dst in [
         &same,
-        &big,
         &mips,
         &make(ResourceDesc {
             Format: 34,
@@ -122,12 +115,9 @@ pub(super) fn negatives(q: &Queue, p: &Probe, old: &Resource, new: &Resource, ot
     reject(handoff());
     p.image(6, Some(other), &SRV);
 
-    // Full physical spans must match in both directions. A subview of
-    // the old allocation and an untracked slot cannot grant a switch.
-    for src in [&big, &mips] {
-        p.image(2, Some(src), &SRV);
-        reject(handoff());
-    }
+    // A subview of the old allocation and an untracked slot cannot grant a switch.
+    p.image(2, Some(&mips), &SRV);
+    reject(handoff());
     p.image(2, Some(old), &SRV);
     let loose = DescriptorHeap::new(heap_kind::CBV_SRV_UAV, 7, true, "untracked").unwrap();
     for (i, r) in [(2, old), (6, other)] {
