@@ -25,7 +25,7 @@ pub(super) const SHARED: u32 = 3;
 pub(super) struct Global {
     pub name: String,
     pub words: u32,
-    /// AS0 immutable data, stored as the original bit patterns. AS3 is uninitialized.
+    /// AS0 immutable data in emitted word representation. AS3 is uninitialized.
     pub initial: Option<Vec<u32>>,
 }
 
@@ -86,8 +86,8 @@ pub(super) fn check(ir: &Shader, i: &Inst, ty: Ty, op: &Access) -> Result<()> {
         }
         (Access::Load, [ptr]) | (Access::Store, [ptr, _]) => {
             let word = match pointer(ir.ty(*ptr)?)?.1 {
-                Some(s @ (Scalar::U32 | Scalar::F32)) => Ty::Scalar(s),
-                _ => return Err(unsupported("pointer access requires an i32 or f32 pointee")),
+                Some(s @ (Scalar::U32 | Scalar::F32 | Scalar::MinFloat)) => Ty::Scalar(s),
+                _ => return Err(unsupported("unsupported storage pointee")),
             };
             let valid = if i.args.len() == 1 {
                 ty == word

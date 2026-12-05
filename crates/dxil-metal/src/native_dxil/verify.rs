@@ -166,7 +166,7 @@ fn instruction(ir: &Shader, i: &Inst, plan: &mut Plan) -> Result<()> {
             if ty != BOOL || ir.ty(a[1])? != t {
                 return Err(invalid("comparison type mismatch"));
             }
-            if !(t == FLOAT && predicate <= 15 && flags & !31 == 0
+            if !(matches!(t, FLOAT | MIN_FLOAT) && predicate <= 15 && flags & !31 == 0
                 || t == UINT && (32..=41).contains(&predicate) && flags == 0
                 || t == ULONG && (32..=37).contains(&predicate) && flags == 0
                 || t == BOOL && matches!(predicate, 32 | 33) && flags == 0)
@@ -177,7 +177,10 @@ fn instruction(ir: &Shader, i: &Inst, plan: &mut Plan) -> Result<()> {
             }
         }
         Op::Select | Op::Phi(_) => {
-            if !matches!(ty, BOOL | UINT | ULONG | FLOAT | DOUBLE | Ty::Pointer { .. }) {
+            if !matches!(
+                ty,
+                BOOL | UINT | ULONG | FLOAT | DOUBLE | MIN_FLOAT | Ty::Pointer { .. }
+            ) {
                 return Err(unsupported(format!("select or phi on {ty:?}")));
             }
             let inputs = if matches!(i.op, Op::Select) {
@@ -203,6 +206,7 @@ fn instruction(ir: &Shader, i: &Inst, plan: &mut Plan) -> Result<()> {
                 UINT => code <= 12 && flags & !3 == 0,
                 FLOAT => matches!(code, 0..=2 | 4 | 6) && flags & !31 == 0,
                 DOUBLE => code == 2 && flags & !31 == 0,
+                MIN_FLOAT => matches!(code, 0..=2) && flags & !31 == 0,
                 BOOL => matches!(code, 10..=12) && flags == 0,
                 _ => false,
             };
@@ -225,6 +229,8 @@ fn instruction(ir: &Shader, i: &Inst, plan: &mut Plan) -> Result<()> {
                     | (5, BOOL, FLOAT)
                     | (7, DOUBLE, FLOAT)
                     | (8, FLOAT, DOUBLE)
+                    | (7, FLOAT, MIN_FLOAT)
+                    | (8, MIN_FLOAT, FLOAT)
             ) {
                 return Err(unsupported(format!("cast {code} from {src:?} to {ty:?}")));
             }
