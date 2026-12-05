@@ -271,10 +271,17 @@ pub(super) fn sampler_slot(id: u64, d: &SamplerDesc, native: bool) -> Descriptor
     }
 }
 
-pub(super) fn sampler_entry_for(d: &SamplerDesc, native: bool) -> Result<Entry, String> {
+pub(super) fn sampler_descriptor_for(
+    d: &SamplerDesc,
+    native: bool,
+) -> Result<DescriptorTableEntry, String> {
     let s = sampler_state(d)?;
     let id: u64 = unsafe { std::mem::transmute::<MTLResourceID, u64>(s.gpuResourceID()) };
-    Ok(sampler_slot(id, d, native).to_bytes())
+    Ok(sampler_slot(id, d, native))
+}
+
+pub(super) fn sampler_entry_for(d: &SamplerDesc, native: bool) -> Result<Entry, String> {
+    Ok(sampler_descriptor_for(d, native)?.to_bytes())
 }
 
 pub fn sampler_entry(d: &SamplerDesc) -> Result<Entry, String> {

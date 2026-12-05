@@ -116,7 +116,64 @@ pub(super) fn run(q: &Queue) {
         assert_eq!(pair[4..], color);
     }
     assert_eq!(got[128], GUARD);
+
+    // The same ambiguous bytes may also occur in an immutable table.
+    // Its exact D3D declaration survives the unrelated rejected write.
+    // An unsupported declaration must still fail its own checks.
+    for invalid in [false, true] {
+        let rs = signature(
+            vec![
+                Param::DescriptorTable(vec![range(Class::Srv, 0, 0, 1, 0)]),
+                root(RootDescriptorKind::Uav, 0),
+            ],
+            vec![
+                StaticSampler {
+                    filter: if invalid { 0x55 } else { 0 },
+                    address_u: 4,
+                    address_v: 3,
+                    address_w: 3,
+                    max_anisotropy: if invalid { 3 } else { 1 },
+                    ..Default::default()
+                },
+                StaticSampler {
+                    shader_register: 1,
+                    filter: 0,
+                    address_u: 3,
+                    address_v: 3,
+                    address_w: 3,
+                    ..Default::default()
+                },
+            ],
+        );
+        let p = Arc::new(ComputePipeline::new(rs.clone(), shader, "immutable samplers").unwrap());
+        let mut commands = CommandList::new(ListType::Direct).unwrap();
+        commands.begin(&alloc).unwrap();
+        commands.set_compute_pipeline(p);
+        commands.set_descriptor_heaps(heap.gpu_base, 0);
+        commands.compute_root.set_root_signature(rs).unwrap();
+        commands.compute_root.set_table(0, heap.gpu_base).unwrap();
+        commands.compute_root.set_descriptor(1, out.gpu_va).unwrap();
+        commands.dispatch(1, 1, 1).unwrap();
+        commands.close().unwrap();
+        write(&out, &[GUARD; 129]);
+        if invalid {
+            rejected(q, &commands, "MaxAnisotropy");
+            assert_eq!(read::<129>(&out), [GUARD; 129]);
+        } else {
+            q.try_submit(&[&commands.cb]).unwrap();
+            q.wait_idle();
+            assert_eq!(q.take_submission_error(), None);
+            assert_eq!(read::<129>(&out), got);
+        }
+    }
     drop(tex);
+}
+
+#[test]
+#[ignore = "physical Metal 4 sampler provenance checks"]
+fn immutable_after_ambiguous_write() {
+    let q = Queue::new(ListType::Direct, "sampler provenance").unwrap();
+    run(&q);
 }
 
 // Each dispatch can use states created up to that operation, including after

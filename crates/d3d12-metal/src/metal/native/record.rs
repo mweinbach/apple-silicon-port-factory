@@ -1,5 +1,5 @@
 //! Capture immutable facts. Never read mutable descriptor memory here.
-use super::registry::{BoundHeap, BufferAddress};
+use super::registry::{BoundHeap, BufferAddress, Registry};
 use crate::metal::{
     binding::{self, RootState},
     indirect::RootPatch,
@@ -18,7 +18,7 @@ use std::sync::Arc;
 pub(super) enum Source {
     Root(BufferAddress),
     Table { heap: BoundHeap, table: u64 },
-    Static(Slot),
+    Static(Arc<binding::StaticSlot>),
 }
 
 pub(in crate::metal) struct Check {
@@ -45,6 +45,21 @@ pub(in crate::metal) struct Check {
 }
 
 impl Check {
+    pub(super) fn sampler_fact(
+        &self,
+        live: &Registry,
+        slot: Slot,
+        address: Option<usize>,
+    ) -> Result<super::views::SamplerFact, &'static str> {
+        match &self.source {
+            Source::Static(saved) if address.is_none() && saved.entry == slot => {
+                super::views::sampler_fact(&saved.desc)
+            }
+            Source::Static(_) => Err("static sampler disagrees with its immutable slot"),
+            _ => live.sampler(slot, address),
+        }
+    }
+
     /// The ordinary draw path can order attachment writes in the render pass.
     /// Keep UAVs (even load-only), ray traversal and every non-raster stage on
     /// the full dependency path. Inline root constants have no Check.
