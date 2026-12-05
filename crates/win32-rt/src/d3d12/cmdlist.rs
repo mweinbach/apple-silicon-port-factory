@@ -806,6 +806,15 @@ unsafe extern "win64" fn om_set_front_and_back_stencil_ref(this: PL, front: u32,
     rec(this, move |s| s.l.set_front_and_back_stencil_ref(front, back));
 }
 
+// Check the named D3D resource before reducing the binding to a GPU
+// address. An out-of-range offset can otherwise land in a valid neighbor.
+fn buffer_address(r: &Res, offset: u64, bytes: u64, alignment: u64) -> Option<u64> {
+    if !r.desc.is_buffer() || offset % alignment != 0 || offset.checked_add(bytes)? > r.desc.Width {
+        return None;
+    }
+    r.gpu_va.checked_add(offset)
+}
+
 unsafe extern "win64" fn set_predication(this: PL, buffer: *mut c_void, aligned_offset: u64, op: u32) {
     tr!(Call::SetPredication { list: this as u64, buffer: buffer as u64, aligned_offset, operation: op });
     if buffer.is_null() {
@@ -816,8 +825,9 @@ unsafe extern "win64" fn set_predication(this: PL, buffer: *mut c_void, aligned_
         invalid(this, format!("SetPredication: foreign resource {buffer:?}"));
         return;
     };
-    let Some(va) = r.r.gpu_va.checked_add(aligned_offset) else {
-        invalid(this, "SetPredication: address overflow");
+    note_placement(this, &r.r);
+    let Some(va) = buffer_address(&r.r, aligned_offset, 8, 8) else {
+        invalid(this, "SetPredication: invalid predicate buffer range or alignment");
         return;
     };
     rec(this, move |s| s.l.set_predication(Some((va, op))));
@@ -1744,13 +1754,19 @@ unsafe extern "win64" fn execute_indirect(this: PL, sig: *mut c_void, max_count:
         invalid(this, format!("ExecuteIndirect: foreign argument buffer {args:?}"));
         return;
     };
+    let bytes = u64::from(max_count) * u64::from(l.stride);
+    let Some(args_va) = buffer_address(&*a.0, args_off, bytes, 4) else {
+        invalid(this, "ExecuteIndirect: invalid argument buffer range or alignment");
+        return;
+    };
     let c = if count.is_null() {
         None
     } else {
         match resource::from_ptr(count) {
             Some(c) => {
-                let Some(va) = c.r.gpu_va.checked_add(count_off) else {
-                    invalid(this, "ExecuteIndirect: count address overflow");
+                note_placement(this, &c.r);
+                let Some(va) = buffer_address(&c.r, count_off, 4, 4) else {
+                    invalid(this, "ExecuteIndirect: invalid count buffer range or alignment");
                     return;
                 };
                 Some(va)
@@ -1764,10 +1780,6 @@ unsafe extern "win64" fn execute_indirect(this: PL, sig: *mut c_void, max_count:
     let lp = cs::SendPtr(l as *const d3d12_metal::metal::indirect::IndirectLayout);
     rec(this, move |s| {
         let (l, a) = (&*lp.0, &*a.0);
-        let Some(args_va) = a.gpu_va.checked_add(args_off) else {
-            s.error(E_INVALIDARG, format_args!("ExecuteIndirect: argument address overflow"));
-            return;
-        };
         let args_owned;
         let args_cpu = if l.ib_offset.is_some() || !l.vb_offsets.is_empty() {
             let byte_len = (max_count as usize).saturating_mul(l.stride as usize);

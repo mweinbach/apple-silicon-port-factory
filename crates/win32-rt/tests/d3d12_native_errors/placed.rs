@@ -30,6 +30,36 @@ fn barriers(list: &Com, pair: ResourceBarrier, count: usize) {
     bytes.fill(0xcc);
 }
 
+fn invalid_offsets(d: &Com, alloc: &Com, buffer: &Com) {
+    use pso::{CommandSignatureDesc, IndirectArgument};
+    let arg = IndirectArgument { ty: 2, u: [0; 3] };
+    let desc = CommandSignatureDesc {
+        byte_stride: 12,
+        num_args: 1,
+        args: &arg,
+        node_mask: 0,
+    };
+    let sig = create(ID3D12CommandSignature, |out| {
+        call!(d, CreateCommandSignature(
+            &desc => *const CommandSignatureDesc, null_mut() => P,
+            &IID_ID3D12CommandSignature => *const Guid, out => *mut P
+        ) -> HRESULT)
+    });
+    // The named buffer is 16 bytes. Never resolve a bad offset to an
+    // adjacent live object, even if that object has an otherwise valid VA.
+    for offset in [4, 16, u64::MAX - 7] {
+        let list = d.list(alloc, null_mut());
+        call!(list, SetPredication(buffer.0 => P, offset => u64, 0 => u32) -> ());
+        assert_eq!(list.close(), E_INVALIDARG);
+    }
+    for (max, args, count) in [(1, 1, 0), (1, 8, 0), (2, 0, 0), (1, 0, 1), (1, 0, 16)] {
+        let list = d.list(alloc, null_mut());
+        call!(list, ExecuteIndirect(sig.0 => P, max => u32, buffer.0 => P, args => u64,
+            buffer.0 => P, count => u64) -> ());
+        assert_eq!(list.close(), E_INVALIDARG);
+    }
+}
+
 pub(super) fn run() {
     for (count, reversed) in [(1, false), (9, false), (1, true), (9, true), (0, false)] {
         let d = device();
@@ -66,6 +96,9 @@ pub(super) fn run() {
             })
         };
         let a = placed(COPY_DEST);
+        if count == 0 {
+            invalid_offsets(&d, &alloc, &a);
+        }
         let b = placed(COPY_SOURCE);
         // A foreign non-null endpoint must never turn into a wildcard.
         let invalid = d.list(&alloc, null_mut());

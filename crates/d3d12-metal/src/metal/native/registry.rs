@@ -546,7 +546,10 @@ impl Registry {
     }
 
     pub(super) fn buffer(
-        &self, address: impl Into<BufferAddress>, bytes: u64, keep: &mut Pins,
+        &self,
+        address: impl Into<BufferAddress>,
+        bytes: u64,
+        keep: &mut Pins,
     ) -> Result<(), String> {
         self.buffer_end(address, bytes, None, keep).map(|_| ())
     }
@@ -557,24 +560,9 @@ impl Registry {
     }
 
     fn unique_buffer(&self, va: u64) -> Result<(u64, u64, &Arc<Resident>), String> {
-        let (&start, bufs) = self.buffers.range(..=va).next_back()
-            .ok_or_else(|| format!("unknown buffer address {va:#x}"))?;
-        let [(len, owner)] = bufs.as_slice() else {
-            return Err("ambiguous buffer address".into());
-        };
-        // A predecessor search alone can pick the inner of two overlapping
-        // addresses. Require the entire allocation to be unambiguous (a raw
-        // root can access its tail). Only placed aliases can share an address.
-        if owner.placement.as_ref().is_some_and(placement::Placement::may_alias) {
-            let lo = start.saturating_sub(self.longest_placed_buffer);
-            let hi = start.checked_add(*len).ok_or("buffer end overflow")?;
-            if self.buffers.range(lo..hi).any(|(&base, entries)| {
-                base != start && entries.iter().any(|(n, _)| base.saturating_add(*n) > start)
-            }) {
-                return Err("ambiguous buffer address in overlapping placed buffers".into());
-            }
-        }
-        Ok((start, *len, owner))
+        placement::unique_address(&self.buffers, self.longest_placed_buffer, va, |owner| {
+            owner.placement.as_ref().is_some_and(placement::Placement::may_alias)
+        })
     }
 
     pub(super) fn buffer_end(
