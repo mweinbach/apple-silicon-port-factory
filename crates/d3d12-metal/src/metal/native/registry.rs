@@ -63,6 +63,9 @@ pub(in crate::metal) fn enabled() -> bool {
 /// the Metal IDs, pool slots and residency until its queue timeline passes.
 pub(in crate::metal) struct Resident {
     generation: Generation,
+    // Key of this exact allocation in Registry::buffers. Multiple placed
+    // resources can share a base or enclose another buffer's entire VA.
+    base: u64,
     // A final D3D Release can precede physical destruction by many
     // submissions. Deferred drops and replay keep the allocation alive for
     // old work. The registry lock orders this mark against new admissions.
@@ -221,6 +224,7 @@ pub(in crate::metal) fn register_heap(b: &MtlBuffer, kind: u32, count: u32) {
     }
     let owner = Arc::new(Resident {
         generation: Generation::new(),
+        base: 0,
         api_released: AtomicBool::new(false),
         allocation: ProtocolObject::from_ref(b).retain(),
         explicit: true,
@@ -257,7 +261,6 @@ pub(in crate::metal) fn unregister_heap(base: u64, cpu: usize) -> bool {
 
 pub(in crate::metal) struct Registration {
     owner: Arc<Resident>,
-    base: u64,
     keys: Mutex<Vec<Key>>,
     pub(super) creation_usage: MTLTextureUsage,
 }
@@ -343,8 +346,11 @@ impl Resource {
     /// Only the last API owner should call this. In-flight leases survive.
     pub fn retire_native_access(&self) {
         if let Some(r) = &self.native {
-            let _exclusive = registry().write().unwrap();
+            let mut live = registry().write().unwrap();
             r.owner.api_released.store(true, Ordering::Relaxed);
+            // A queue lease or deferred drop cannot make the released
+            // allocation a candidate for a new raw address binding.
+            live.forget_buffer(&r.owner);
         }
     }
 }
@@ -380,6 +386,7 @@ impl Registration {
         }
         let owner = Arc::new(Resident {
             generation: Generation::new(),
+            base: r.gpu_va,
             api_released: AtomicBool::new(false),
             allocation: r.allocation().retain(),
             explicit,
@@ -405,7 +412,6 @@ impl Registration {
         }
         Some(Box::new(Self {
             owner,
-            base: r.gpu_va,
             keys: Mutex::new(Vec::new()),
             creation_usage,
         }))
@@ -437,12 +443,7 @@ impl Registration {
     ) {
         {
             let mut live = registry().write().unwrap();
-            if let Some(bufs) = live.buffers.get_mut(&self.base) {
-                bufs.retain(|(_, o)| !Arc::ptr_eq(o, &self.owner));
-                if bufs.is_empty() {
-                    live.buffers.remove(&self.base);
-                }
-            }
+            live.forget_buffer(&self.owner);
             for key in self.keys.into_inner().unwrap() {
                 if live.views.get_mut(&key).is_some_and(|v| v.retire(&self.owner)) {
                     live.views.remove(&key);
@@ -546,7 +547,10 @@ impl Registry {
     }
 
     pub(super) fn buffer(
-        &self, address: impl Into<BufferAddress>, bytes: u64, keep: &mut Pins,
+        &self,
+        address: impl Into<BufferAddress>,
+        bytes: u64,
+        keep: &mut Pins,
     ) -> Result<(), String> {
         self.buffer_end(address, bytes, None, keep).map(|_| ())
     }
@@ -556,25 +560,19 @@ impl Registry {
         (va - start < len && !owner.released()).then_some(owner.generation)
     }
 
-    fn unique_buffer(&self, va: u64) -> Result<(u64, u64, &Arc<Resident>), String> {
-        let (&start, bufs) = self.buffers.range(..=va).next_back()
-            .ok_or_else(|| format!("unknown buffer address {va:#x}"))?;
-        let [(len, owner)] = bufs.as_slice() else {
-            return Err("ambiguous buffer address".into());
-        };
-        // A predecessor search alone can pick the inner of two overlapping
-        // addresses. Require the entire allocation to be unambiguous (a raw
-        // root can access its tail). Only placed aliases can share an address.
-        if owner.placement.as_ref().is_some_and(placement::Placement::may_alias) {
-            let lo = start.saturating_sub(self.longest_placed_buffer);
-            let hi = start.checked_add(*len).ok_or("buffer end overflow")?;
-            if self.buffers.range(lo..hi).any(|(&base, entries)| {
-                base != start && entries.iter().any(|(n, _)| base.saturating_add(*n) > start)
-            }) {
-                return Err("ambiguous buffer address in overlapping placed buffers".into());
+    fn forget_buffer(&mut self, owner: &Arc<Resident>) {
+        if let Some(bufs) = self.buffers.get_mut(&owner.base) {
+            bufs.retain(|(_, o)| !Arc::ptr_eq(o, owner));
+            if bufs.is_empty() {
+                self.buffers.remove(&owner.base);
             }
         }
-        Ok((start, *len, owner))
+    }
+
+    fn unique_buffer(&self, va: u64) -> Result<(u64, u64, &Arc<Resident>), String> {
+        placement::unique_address(&self.buffers, self.longest_placed_buffer, va, |owner| {
+            owner.placement.as_ref().is_some_and(placement::Placement::may_alias)
+        })
     }
 
     pub(super) fn buffer_end(
@@ -592,7 +590,40 @@ impl Registry {
                 return Err("recorded buffer address has no matching live owner".into());
             }
         }
-        if bytes == 0 || (va - start).checked_add(bytes).is_none_or(|end| end > len) {
+        let end = Self::check_buffer(owner, start, len, va, bytes, class)?;
+        owner.pin(keep)?;
+        Ok(end)
+    }
+
+    // The caller already pinned this publication under the registry lock.
+    // Only a tracked write (including a tracked copy) selects its exact
+    // generation. Raw bytes must also identify one unambiguous allocation.
+    pub(super) fn view_buffer(
+        &self,
+        owner: &Arc<Resident>,
+        exact: Option<Generation>,
+        va: u64,
+        bytes: u64,
+        class: Class,
+    ) -> Result<(), String> {
+        if exact.is_none() && self.address_generation(va) != Some(owner.generation) {
+            return Err("view address no longer identifies its backing allocation".into());
+        }
+        let (len, _) = self.buffers.get(&owner.base)
+            .and_then(|entries| entries.iter().find(|(_, candidate)| Arc::ptr_eq(owner, candidate)))
+            .ok_or("view has no live backing buffer")?;
+        Self::check_buffer(owner, owner.base, *len, va, bytes, Some(class)).map(|_| ())
+    }
+
+    fn check_buffer(
+        owner: &Resident,
+        start: u64,
+        len: u64,
+        va: u64,
+        bytes: u64,
+        class: Option<Class>,
+    ) -> Result<u64, String> {
+        if bytes == 0 || va.checked_sub(start).and_then(|n| n.checked_add(bytes)).is_none_or(|end| end > len) {
             return Err(format!(
                 "buffer range {va:#x} + {bytes} is outside a live allocation"
             ));
@@ -606,7 +637,6 @@ impl Registry {
             }
             _ => {}
         }
-        owner.pin(keep)?;
         start
             .checked_add(len)
             .ok_or_else(|| "buffer end overflow".into())
@@ -618,7 +648,7 @@ impl Registry {
         slot: Slot,
         exact: Option<Generation>,
         keep: &mut Pins,
-    ) -> Result<(usize, &View, Slot), String> {
+    ) -> Result<(&Arc<Resident>, &View, Slot), String> {
         let missing = "no matching live view for the final descriptor bytes";
         let p = self.publication((class, slot), exact, missing)?;
         let Fact::View(fact) = &p.fact else {
@@ -626,13 +656,12 @@ impl Registry {
         };
         let owner = &p.owner;
         owner.pin(keep)?;
-        if slot.gpu_va != 0 && self.address_generation(slot.gpu_va) != Some(owner.generation) {
+        let view = fact.as_ref().map_err(|e| e.to_string())?;
+        if matches!(view, View::Texture { .. }) && slot.gpu_va != 0
+            && self.address_generation(slot.gpu_va) != Some(owner.generation)
+        {
             return Err("view address no longer identifies its backing allocation".into());
         }
-        Ok((
-            Arc::as_ptr(owner) as usize,
-            fact.as_ref().map_err(|e| e.to_string())?,
-            owner.source(slot, keep)?,
-        ))
+        Ok((owner, view, owner.source(slot, keep)?))
     }
 }

@@ -51,6 +51,36 @@ impl Placement {
     }
 }
 
+/// Find the only possible allocation, then the caller checks the requested
+/// extent against it. A predecessor alone can pick the inner of two nested
+/// addresses. Check the whole candidate (a raw root can access its tail).
+/// Only placed aliases can share addresses. Test this arithmetic separately
+/// because Metal can assign distinct addresses even to identical placements.
+pub(super) fn unique_address<T>(
+    buffers: &BTreeMap<u64, Vec<(u64, T)>>,
+    longest_placed: u64,
+    va: u64,
+    may_alias: impl Fn(&T) -> bool,
+) -> Result<(u64, u64, &T), String> {
+    let (&start, entries) = buffers
+        .range(..=va)
+        .next_back()
+        .ok_or_else(|| format!("unknown buffer address {va:#x}"))?;
+    let [(len, owner)] = entries.as_slice() else {
+        return Err("ambiguous buffer address".into());
+    };
+    if may_alias(owner) {
+        let lo = start.saturating_sub(longest_placed);
+        let hi = start.checked_add(*len).ok_or("buffer end overflow")?;
+        if buffers.range(lo..hi).any(|(&base, entries)| {
+            base != start && entries.iter().any(|(n, _)| base.saturating_add(*n) > start)
+        }) {
+            return Err("ambiguous buffer address in overlapping placed buffers".into());
+        }
+    }
+    Ok((start, *len, owner))
+}
+
 /// Disjoint whole Metal allocation intervals. The parent and owner remain
 /// pinned while these pointer identities are in use. Never infer disjointness
 /// from texel coordinates, a subview, or a filtered subset of a dynamic range.
@@ -105,6 +135,33 @@ impl Pins {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn buffer_addresses_exclude_duplicate_and_nested_owners_until_retirement() {
+        let mut buffers = BTreeMap::from([
+            (0, vec![(128, 'a')]),
+            (32, vec![(8, 'b')]),
+            (64, vec![(16, 'c')]),
+            (80, vec![(16, 'd')]),
+        ]);
+        let find = |map: &BTreeMap<u64, Vec<(u64, char)>>, va| {
+            unique_address(map, 128, va, |_| true).map(|(s, n, o)| (s, n, *o))
+        };
+        for va in [0, 33, 64, 87] {
+            assert!(find(&buffers, va).unwrap_err().contains("ambiguous"));
+        }
+        buffers.remove(&0);
+        assert_eq!(find(&buffers, 65).unwrap(), (64, 16, 'c'));
+        assert_eq!(find(&buffers, 80).unwrap(), (80, 16, 'd'));
+        buffers.get_mut(&64).unwrap().push((12, 'e'));
+        assert!(find(&buffers, 64).unwrap_err().contains("ambiguous"));
+        buffers.get_mut(&64).unwrap().remove(0);
+        assert_eq!(find(&buffers, 65).unwrap(), (64, 12, 'e'));
+        buffers.insert(u64::MAX - 1, vec![(8, 'f')]);
+        assert!(find(&buffers, u64::MAX - 1)
+            .unwrap_err()
+            .contains("overflow"));
+    }
 
     #[test]
     fn whole_placements_are_disjoint_per_heap_and_operation() {

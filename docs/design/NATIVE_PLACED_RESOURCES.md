@@ -35,6 +35,17 @@ is still live under the registry lock. Only after admission do queue leases
 keep allocations, views, pool slots and parent heaps resident through the
 timeline. An older lease cannot make a retired owner usable by a later list.
 
+A fixed root, vertex, index, predicate or indirect address also records the
+allocation generation. Submission must find the same unique live buffer.
+An equal GPU address can belong to a replacement. A predecessor lookup can
+also hide an enclosing allocation, so the registry checks for overlapping
+addresses on both sides of a potentially aliased buffer. An ambiguous raw
+address fails even if an alias barrier has ordered the GPU work. A volatile
+table can still change after Close and undergoes the normal final slot and
+view checks. The guest bridge checks the ranges in the named buffers before
+forming addresses for [indirect commands](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12graphicscommandlist-executeindirect)
+and [predication](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12graphicscommandlist-setpredication).
+
 ## Ordered reuse
 
 The [advanced D3D model](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12device-createplacedresource)
@@ -54,6 +65,9 @@ remains in effect. The COM bridge and trace reader preserve both alias
 endpoints. Rust callers can use `aliasing_barrier(before, after)` or supply
 the ordered pairs for a mixed `barrier_list_scoped` batch. The public
 `barrier()` and plain `Barrier::Full` represent the two-null case.
+When the guest records asynchronously, a list containing only placed
+copies, clears or alias barriers also waits for admission at Execute.
+The GPU can still be running when Execute returns.
 
 The GPU also needs ordering. At an alias batch the renderer flushes preceding
 work, including deferred clears, and ends the pass with device visibility
@@ -74,17 +88,26 @@ discard or full subresource copy. A discard alone promises no texel value.
 A successful admission makes no assertion about unspecified contents.
 
 The [authored draw and list tests](../../crates/d3d12-metal/tests/gpu_native_bindings/gather/placed.rs)
-initialize each texture before reading it. They test late replacement,
+fully clear each new render target. A separate test writes two rows through
+one ordinary texture and reads them through another without rewriting them.
+Both have the same description, offset, creation method and clear value,
+and both are in COMMON at the handoff. These tests cover late replacement,
 direct and indirect draws, named and wildcard barriers, unrelated and
 reversed barriers, retirement behind a fence, guarded readbacks, separate
 Execute calls and cross-queue waits. The
+[fixed root test](../../crates/d3d12-metal/tests/gpu_native_bindings/batches/placed.rs)
+checks replacement, nested placements and retirement with a guarded
+compute readback. The
 [guest COM test](../../crates/win32-rt/tests/d3d12_native_errors/placed.rs)
 also checks defined buffer inheritance with no intervening initialization
 of the destination. Both harnesses run cache-only readers.
 
 ```sh
-export CARGO_BUILD_JOBS=2 MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1
+export CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR="$PWD/target"
+export MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1
+export MTL_SHADER_VALIDATION_ENABLE_ERROR_REPORTING=1 MTL_SHADER_VALIDATION_ABORT_ON_FAULT=1
 export MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1
+cargo test --locked -p d3d12-metal --target aarch64-apple-darwin --lib -- metal::native:: metal::cmdlist::tests::overlap_hk:: metal::resource::tests::placed --test-threads=1
 cargo test --locked -p d3d12-metal --target aarch64-apple-darwin --test gpu_native_bindings -- --exact native_descriptor_submission --test-threads=1 --nocapture
 cargo test --locked -p d3d12-metal --target aarch64-apple-darwin --test gpu_placed_resources -- --test-threads=1
 PORT_SHADER_COMPILER=native PORT_REQUIRE_NATIVE_TESTS=1 cargo test --locked -p win32-rt --target aarch64-apple-darwin --test d3d12_native_errors -- --test-threads=1 --nocapture

@@ -100,17 +100,13 @@ impl Registry {
         }
         p.owner.pin(keep)?;
         c.counter.pin(keep)?;
-        if self.address_generation(slot.gpu_va) != Some(p.owner.generation)
-            || self.address_generation(word) != Some(c.counter.generation)
-        {
-            return Err("counter addresses no longer identify their backing allocations".into());
-        }
-        self.buffer_end(word, 4, Some(Class::Uav), keep)?;
-        self.buffer_end(
+        self.view_buffer(&c.counter, exact, word, 4, Class::Uav)?;
+        self.view_buffer(
+            &p.owner,
+            exact,
             slot.gpu_va,
             u64::from(slot.metadata as u32),
-            Some(Class::Uav),
-            keep,
+            Class::Uav,
         )?;
         Ok(word)
     }
