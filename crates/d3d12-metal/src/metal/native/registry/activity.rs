@@ -41,7 +41,7 @@ impl Last {
 }
 
 #[derive(Default)]
-#[cfg_attr(test, derive(Debug, PartialEq))]
+#[cfg_attr(test, derive(Clone, Debug, PartialEq))]
 pub(super) struct Activity {
     spans: BTreeMap<(usize, u64), Last>,
     barriers: usize,
@@ -244,6 +244,47 @@ impl Activity {
             },
             earlier,
         ))
+    }
+
+    // Only the direct resize proof may extend an intact predecessor.
+    // Even a tail interval explicitly granted to the new owner is a
+    // second history. Check the entire extension, including beyond gaps.
+    pub(super) fn growing_image(&self, next: Range) -> Option<(Range, Earlier)> {
+        let last = self.spans.get(&(next.heap, next.lo))?;
+        if next.lo >= last.end
+            || last.end > next.hi
+            || !last.allowed.is_empty()
+            || self.overlaps(next.heap, last.end, next.hi).next().is_some()
+        {
+            return None;
+        }
+        Some((
+            Range {
+                hi: last.end,
+                owner: last.owner,
+                ..next
+            },
+            last.earlier.as_ref()?.compute?,
+        ))
+    }
+
+    pub(super) fn grow_image(
+        &mut self,
+        before: Range,
+        after: Range,
+        earlier: Earlier,
+    ) -> Result<(), String> {
+        if before.owner == after.owner || self.growing_image(after) != Some((before, earlier)) {
+            return Err("placed image prefix or extension changed during admission".into());
+        }
+        // Recheck after all simultaneous operands, then consume both
+        // kinds of evidence and occupy every byte. No D3D grant survives.
+        let last = self.spans.get_mut(&(after.heap, after.lo)).unwrap();
+        last.owner = after.owner;
+        last.end = after.hi;
+        last.earlier = None;
+        self.barriers += 1;
+        Ok(())
     }
 
     pub(super) fn initialize_image(

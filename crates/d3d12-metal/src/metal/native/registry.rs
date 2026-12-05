@@ -11,6 +11,7 @@ mod depth_reuse;
 mod depth_history;
 mod depth_order;
 mod depth;
+mod growth;
 mod handoff;
 mod invalidation;
 mod placement;
@@ -239,6 +240,7 @@ pub(super) struct Pins {
     // A later operand or command list can still reject the entire batch.
     pub(super) handoff_warnings: Vec<String>,
     handoffs: handoff::Publication,
+    growth: Vec<growth::Growth>,
     invalidations: invalidation::Pending,
     depth: depth_history::Contacts,
 }
