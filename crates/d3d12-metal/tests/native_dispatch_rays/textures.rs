@@ -12,7 +12,7 @@ struct Case {
     height: u32,
     inputs: Vec<Vec<u8>>,
     constants: Vec<Vec<u8>>,
-    packed_inputs: bool,
+    filtered_format: Option<u32>,
     samplers: Vec<dxil_metal::StaticSampler>,
     initial: Vec<u8>,
     expected: Vec<u8>,
@@ -21,7 +21,7 @@ struct Case {
 impl Case {
     fn footprint(&self, format: u32) -> PlacedFootprint {
         let bytes = match format {
-            26 | 41 => 4,
+            26 | 34 | 41 => 4,
             2 => 16,
             _ => unreachable!(),
         };
@@ -39,8 +39,8 @@ impl Case {
     fn texture(&self, list: &mut CommandList, data: &[u8], uav: bool) -> (Resource, Buffer) {
         let pixels = self.width as usize * self.height as usize;
         let format = match data.len() / pixels {
-            4 if !uav && self.packed_inputs && data.len() == pixels * 4 => 26,
-            4 if data.len() == pixels * 4 => 41,          // R32_FLOAT
+            4 if uav && data.len() == pixels * 4 => 41, // R32_FLOAT
+            4 if data.len() == pixels * 4 => self.filtered_format.unwrap_or(41),
             16 if !uav && data.len() == pixels * 16 => 2, // R32G32B32A32_FLOAT
             _ => panic!("expected one float per pixel or four for an input"),
         };
@@ -166,7 +166,7 @@ impl Case {
         let state = StateObject::new(d).unwrap();
         let rt = state.pipeline.as_ref().unwrap();
         let native = rt.native_shader().is_some();
-        if self.packed_inputs {
+        if self.filtered_format.is_some() {
             assert!(native, "packed readback requires the native linked kernel");
         }
         eprintln!("complete library producer {}", rt.producer);
@@ -326,7 +326,7 @@ fn indexed_textures_across_exports() {
             height: 4,
             inputs: (0..4).map(|l| words(&|p| value(l, p))).collect(),
             constants: vec![1u32.to_le_bytes().to_vec()],
-            packed_inputs: false,
+            filtered_format: None,
             samplers: vec![dxil_metal::StaticSampler {
                 filter: 0,
                 ..Default::default()
@@ -351,16 +351,25 @@ fn indexed_textures_across_exports() {
 fn packed_samples_across_exports() {
     // Launch reads the midpoint. One lane hits and uses point filtering
     // on the other image. The miss uses its own linear link to that image.
-    let mid = 1f32 - 2f32.powi(-14);
-    let high = 127f32 / 8192.;
+    filtered_exports(
+        26,
+        [0x7fc0_03ff, 0x4fde_023f],
+        1. - 2f32.powi(-14),
+        127. / 8192.,
+    );
+    // The same linked kernel sees signed RG16_FLOAT on the second run.
+    filtered_exports(34, [0xb800, 0xb801], -0.500244140625, -0.50048828125);
+}
+
+fn filtered_exports(format: u32, texels: [u32; 2], mid: f32, high: f32) {
     Case {
         dxil: signed(include_bytes!("../fixtures/packed_filter.ray.dxil")),
         exports: ["Launch", "Miss", "Hit"].map(str::to_owned).to_vec(),
         width: 2,
         height: 1,
-        inputs: vec![bytes_of(&[0x7fc0_03ffu32, 0x4fde_023f]).to_vec(); 2],
+        inputs: vec![bytes_of(&texels).to_vec(); 2],
         constants: vec![],
-        packed_inputs: true,
+        filtered_format: Some(format),
         samplers: vec![
             dxil_metal::StaticSampler {
                 filter: 0x15,
@@ -409,7 +418,7 @@ fn external_texture_library() {
         height,
         inputs: sequence("srv"),
         constants: sequence("cb"),
-        packed_inputs: false,
+        filtered_format: None,
         samplers: vec![],
         initial: read("initial"),
         expected: read("expected"),

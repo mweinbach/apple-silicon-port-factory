@@ -478,6 +478,37 @@ pub(super) fn run(q: &Queue) {
     vertex::run(q);
 }
 
+pub(super) fn half(q: &Queue, tex: &Resource) {
+    let f = Draw::new(q);
+    unsafe {
+        samplers::write(
+            f.samplers.cpu_base,
+            &views::SamplerDesc {
+                filter: 0x15,
+                address: [3; 3],
+                max_anisotropy: 1,
+                comparison: 1,
+                max_lod: f32::MAX,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+    let values = [0.5, 0.5001220703125, 0.5003662109375, 0.50048828125];
+    let view = desc(&[10, 4, 0x1688, 0, 0, 1]);
+    for mesh in [false, true] {
+        let direct = f.direct(mesh, 4, WORDS);
+        f.write(TILE + 31, Some(tex), view);
+        f.write(TILE + 32, Some(tex), view);
+        f.submit(q, direct, [7, 7], None, None);
+        f.expect(values.map(|sample| [0.5, 0., sample, 2.]));
+        f.submit(q, f.indirect(mesh), [7, 7], Some((mesh, 2)), None);
+        f.expect(std::array::from_fn(|i| {
+            [0.5, 0., values[i], if i < 2 { 3. } else { 4. }]
+        }));
+    }
+}
+
 fn terminal(q: &Queue) {
     let f = Draw::with(q, VS, TAIL);
     f.sampler();

@@ -17,6 +17,9 @@ use std::{
     sync::{Arc, Once},
 };
 
+mod half;
+pub(super) use half::shared_filter;
+
 // The CPU templates are immutable after recording. Keep offsets into one
 // list-local vector so each draw needs neither a box nor a Metal allocation.
 #[derive(Default)]
@@ -80,6 +83,7 @@ pub(super) fn record_dispatch(
     if !checks.iter().any(|c| {
         cube::projection(c).is_some()
             || slice::projection(c).is_some()
+            || shared_filter(c)
             || direct && (array_uav::eligible(c) || c.axis == super::axis::Use::Unused)
     }) {
         return Ok(root);
@@ -178,6 +182,9 @@ struct Replacement {
     excluded: bool,
     view: Option<(Projection, u64)>,
     minimum: Option<u32>,
+    // Match the complete shared publication before substituting private
+    // filter words. Sibling view and relative minimum edits follow this.
+    filter: Option<(Slot, Slot)>,
 }
 
 // Root byte offset -> relative slot -> exact replacement. Different
@@ -281,6 +288,13 @@ impl Selection {
         keep.tables.patches.clear();
         live.check_excluded_zeros(&self.excluded_zeros, checks, keep)?;
         if let Some(minimum) = self.legacy_minimum {
+            if self
+                .slots
+                .values()
+                .any(|s| s.values().any(|r| r.filter.is_some()))
+            {
+                return Err("legacy sampler minimum conflicts with private filter words".into());
+            }
             let pair = self
                 .sample_pair
                 .ok_or("missing ResourceMinLODClamp proof")?;
@@ -301,7 +315,7 @@ impl Selection {
             // for every guarded range sharing this parameter. Never copy
             // those sparse ranges, including unwritten slots.
             let rows = checks.iter().filter(|c| {
-                matches!(c.access.binding, Binding::Table { offset: o, .. } if o == offset)
+                matches!(c.access.binding, Binding::Table { offset: o, .. } | Binding::StaticSampler { offset: o, .. } if o == offset)
                     && !(args.ordinary.is_some() && c.access.indexed_draw.is_some())
             });
             let mut count = 0;
@@ -317,7 +331,8 @@ impl Selection {
                     if replacement.excluded
                         && (c.axis != super::axis::Use::Unused
                             || replacement.view.is_some()
-                            || replacement.minimum.is_some())
+                            || replacement.minimum.is_some()
+                            || replacement.filter.is_some())
                     {
                         return Err("another access needs the excluded table entry".into());
                     }
@@ -360,15 +375,24 @@ impl Selection {
             // Still under the registry read lock. Never read holes between
             // admitted ranges. They can be changing even during submission.
             for c in rows {
+                if let (Source::Static(saved), Binding::StaticSampler { index, .. }) =
+                    (&c.source, c.access.binding)
+                {
+                    let slot = self.filter_slot(c.access.binding, saved.entry)?;
+                    // The checked singleton was included in count above.
+                    unsafe { dst.add(index as usize).write(slot) };
+                    continue;
+                }
                 let Source::Table { heap, table } = c.source else {
                     return Err("missing original descriptor table".into());
                 };
-                for (i, _, mut slot) in
+                for (i, _, slot) in
                     live.slots(heap, table, &c.access, c.required_slots, keep)?
                 {
                     if i >= count {
                         return Err("projected slot outside the admitted ranges".into());
                     }
+                    let mut slot = self.filter_slot(Binding::Table { offset, index: i }, slot)?;
                     if let Some(replacement) = slots.get(&i) {
                         // Each reservation is a fresh range of a zero-initialized
                         // Metal buffer. Leave a gap so even a speculative fetch

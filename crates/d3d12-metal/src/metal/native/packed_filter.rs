@@ -20,6 +20,7 @@ pub(super) struct Uses(BTreeMap<(u128, ShaderStage, usize), States>);
 #[derive(Clone, Copy, Default)]
 struct States {
     shared: bool,
+    copied: bool,
     extended: bool,
     needs_reads: bool,
     linear: bool,
@@ -34,6 +35,7 @@ struct States {
 impl States {
     fn include(&mut self, other: Self) {
         self.shared |= other.shared;
+        self.copied |= other.copied;
         self.extended |= other.extended;
         self.needs_reads |= other.needs_reads;
         self.linear |= other.linear;
@@ -57,6 +59,7 @@ impl States {
             && (instruction_min || fact.anisotropic || f32::from_bits(slot.metadata as u32) != 0.);
         Ok(Self {
             shared: word == 0,
+            copied: false,
             extended,
             needs_reads,
             linear: fact.spatial == Spatial::Linear,
@@ -74,6 +77,9 @@ impl States {
 // incompatible slot. A different use of that same view can be legal.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Policy {
+    // The sampler words were supplied by a private root. Only a matching
+    // private directory can then publish image words for the shader.
+    pub(super) copy_half: bool,
     packed: Option<&'static str>,
     unmarked: Option<&'static str>,
     other: Option<&'static str>,
@@ -85,6 +91,7 @@ pub(super) struct Policy {
 
 impl Policy {
     fn include(&mut self, other: Self) {
+        self.copy_half |= other.copy_half;
         self.packed = self.packed.or(other.packed);
         self.unmarked = self.unmarked.or(other.unmarked);
         self.other = self.other.or(other.other);
@@ -149,8 +156,10 @@ impl Uses {
         c: &Check,
         fact: SamplerFact,
         slot: Slot,
+        copied: bool,
     ) -> Result<(), &'static str> {
-        let state = States::checked(fact, slot, c.access.instruction_clamp == Some(true))?;
+        let mut state = States::checked(fact, slot, c.access.instruction_clamp == Some(true))?;
+        state.copied = copied;
         if matches!(
             c.producer,
             ShaderProducer::NativeDxil | ShaderProducer::NativeDxbc
@@ -231,6 +240,7 @@ impl Uses {
         };
         let rebuild = "float16 filtering requires a rebuilt native library";
         let metadata = "float16 filtering requires checked native image and sampler metadata";
+        p.copy_half = a.float16_filter && states.copied && !states.shared;
         // Point spatial and point mip need no arithmetic. Also preserve
         // point spatial on a single-level view with a linear mip sampler.
         // An old library still has to meet every hardware LOD restriction.

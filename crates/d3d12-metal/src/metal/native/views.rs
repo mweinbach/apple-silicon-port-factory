@@ -59,6 +59,9 @@ pub(super) enum View {
         ordinary_depth: bool,
         // Exact source shape and mapping for a sibling, clamped SRV or shared array UAV.
         projection_swizzle: Option<u32>,
+        // Derived from the same physical view as the publication. A mixed
+        // heap keeps this out of the slot visible to the reference library.
+        half_metadata: u64,
         readable: bool,
         whole_2d: bool,
         whole_image: Option<registry::Image>,
@@ -341,6 +344,11 @@ pub(in crate::metal) fn note_texture(
             dxgi,
             depth,
             projection_swizzle,
+            half_metadata: if !writable && matches!(dxgi, 10 | 34 | 54) {
+                crate::metal::views::packed_metadata(fmt, metal_type, swizzle, true)
+            } else {
+                0
+            },
             plane_source,
             // The exact retained source has this swizzle before the pool
             // copy. A bare depth view cannot supply the missing channels

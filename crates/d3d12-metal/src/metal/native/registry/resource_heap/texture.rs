@@ -85,6 +85,7 @@ pub(super) fn read<'a>(
         depth,
         plane_source: None,
         ordinary_depth,
+        half_metadata,
         readable: true,
         mips,
         slices,
@@ -93,7 +94,6 @@ pub(super) fn read<'a>(
     else {
         return Err("incompatible live view for indexed texture reads");
     };
-    policy.check(dxgi, slot, mips.1)?;
     if !compatible(a, dxgi)
         || depth && !(ordinary_depth && a.kind == (ResourceKind::Texture2d { component: 9 }))
     {
@@ -106,5 +106,12 @@ pub(super) fn read<'a>(
     if source.texture_view_id == 0 {
         return Err("missing indexed texture view identity");
     }
+    // Resolve provenance and visibility against the original shared
+    // bytes first. Only the directory read by this operation changes.
+    let mut slot = slot;
+    if policy.copy_half {
+        slot.metadata |= half_metadata;
+    }
+    policy.check(dxgi, slot, mips.1)?;
     Ok(Read::Texture(&p.owner, slot, mips, slices))
 }

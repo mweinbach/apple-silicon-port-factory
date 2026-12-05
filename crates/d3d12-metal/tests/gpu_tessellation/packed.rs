@@ -9,6 +9,13 @@ use d3d12_metal::metal::{
 #[test]
 #[ignore = "requires strict native and a physical Metal 4 device"]
 fn packed_samples_across_patch_bodies() {
+    patch_samples(26, [0x7fc0_03ff, 0x4fde_023f]);
+    // RG16_FLOAT. Averaging 2 and -2^-13 gives the same 1 - 2^-14
+    // tested by each original body. The nearest sampler still sees G=1.
+    patch_samples(34, [0x0000_4000, 0x3c00_8800]);
+}
+
+fn patch_samples(format: u32, texels: [u32; 2]) {
     let vs = signed(include_bytes!("../fixtures/packed_filter.patch.vs.dxil"));
     let hs = signed(include_bytes!("../fixtures/packed_filter.patch.hs.dxil"));
     let ds = signed(include_bytes!("../fixtures/packed_filter.patch.ds.dxil"));
@@ -32,7 +39,7 @@ fn packed_samples_across_patch_bodies() {
             DepthOrArraySize: 1,
             MipLevels: 1,
             SampleCount: 1,
-            Format: 26,
+            Format: format,
             ..Default::default()
         },
         &HeapProperties {
@@ -43,8 +50,8 @@ fn packed_samples_across_patch_bodies() {
     )
     .unwrap();
     let mut words = [0u32; 128];
-    words[0] = 0x7fc0_03ff;
-    words[64] = 0x4fde_023f;
+    words[0] = texels[0];
+    words[64] = texels[1];
     let src = upload_buf(&words, "packed rows");
     let images = resource_heap::new(2, true, "patch images").unwrap();
     let states = sampler_heap::new(2, true, "patch samplers").unwrap();
@@ -86,7 +93,7 @@ fn packed_samples_across_patch_bodies() {
             l.begin(&a).unwrap();
             let fp = PlacedFootprint {
                 offset: 0,
-                format: 26,
+                format,
                 width: 1,
                 height: 2,
                 depth: 1,

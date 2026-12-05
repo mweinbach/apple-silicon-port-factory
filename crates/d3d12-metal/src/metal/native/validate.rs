@@ -113,6 +113,14 @@ impl Plan {
                     aliases.shared_arrays = Some(Default::default());
                 }
                 aliases.indexed_slots = live.indexed_ranges(group, keep)?;
+                // Checked dispatch guards refer to the same ordinary root.
+                // The indexed directory and any rebased mip below also
+                // need the filter words from the selected private pair.
+                if let Some(tables) = &mut aliases.tables {
+                    tables
+                        .select_filters(group, &aliases.indexed_slots, live, keep)
+                        .map_err(|e| format!("native descriptor admission: {e}"))?;
+                }
                 aliases.projection = projection.as_ref().map(super::mip::Selection::new);
                 aliases.inactive = inactive.as_deref().map(super::inactive::Selection::new);
                 for input in inputs {
@@ -133,7 +141,9 @@ impl Plan {
                         .admit(live, keep, &mut aliases)
                         .map_err(|e| check.diagnostic(e))?;
                 }
-                aliases.view_lod.check(group, live, keep)?;
+                aliases
+                    .view_lod
+                    .check(group, aliases.tables.as_ref(), live, keep)?;
                 // A projected table can omit indexed draw ranges only after
                 // proving the shader will use their separate directories.
                 if let Some(args) = draw {
@@ -365,23 +375,32 @@ impl Check {
         if a.class == Class::Srv && a.kind.texture_component().is_some() && slot.gpu_va != 0 {
             return Err("required texture SRV contains a buffer address".into());
         }
+        let filter_slot = if let Some(tables) = &aliases.tables {
+            tables.filter_slot(binding, slot)?
+        } else {
+            slot
+        };
         if f32::from_bits(slot.metadata as u32) != 0. {
             let legacy = aliases.tables.as_ref().and_then(|t| t.sample_pair);
             if !a.heap_lod_samplers.is_empty() || legacy.is_some_and(|p| p.applies(self, binding)) {
-                return super::view_lod::admit(self, slot, exact, live, keep, aliases);
+                return super::view_lod::admit(self, slot, filter_slot, exact, live, keep, aliases);
             }
         }
         if a.kind == Kind::Sampler {
+            let original = slot;
+            let slot = filter_slot;
             let shared = a.instruction_clamp == Some(true) && slot.metadata >> 32 == 0;
             if !shared {
                 a.check_descriptor(&slot).map_err(|e| e.to_string())?;
             }
-            let fact = self.sampler_fact(live, slot, address)?;
+            let fact = self.sampler_fact(live, original, address)?;
             if fact.comparison != a.comparison {
                 return Err("sampler comparison mode disagrees with the shader".into());
             }
             fact.check_lod(a, self.stage, self.producer, slot.metadata)?;
-            aliases.packed_filter.sampler(self, fact, slot)?;
+            aliases
+                .packed_filter
+                .sampler(self, fact, slot, original != slot)?;
             if shared {
                 a.check_shared_sampler(&slot, fact.limits)
                     .map_err(|e| e.to_string())?;
@@ -415,7 +434,8 @@ impl Check {
         if !typed_raw && !check_stride
             && (slot == Slot::NULL || !a.atomic || a.kind.texture_component().is_none())
         {
-            a.check_descriptor(&slot).map_err(|e| e.to_string())?;
+            a.check_descriptor(&filter_slot)
+                .map_err(|e| e.to_string())?;
         }
         if slot == Slot::NULL {
             if aliases.tables.as_ref().is_some_and(|t| t.array_uav(self)) {
@@ -448,7 +468,10 @@ impl Check {
         }
         let owner = std::sync::Arc::as_ptr(resource) as usize;
         if let View::Texture { dxgi, mips, .. } = *view {
-            aliases.packed_filter.policy(self)?.check(dxgi, slot, mips.1)?;
+            aliases
+                .packed_filter
+                .policy(self)?
+                .check(dxgi, filter_slot, mips.1)?;
         }
         if aliases.line_heap.is_some()
             && exact.is_some()
@@ -704,7 +727,13 @@ impl Check {
                 }
                 match &mut aliases.projection {
                     Some(p) if a.mip_guard.is_some() && mode == Mode::Read && !*depth => {
-                        p.view(owner, slot.texture_view_id, slot.metadata, *mips, *slices)?;
+                        p.view(
+                            owner,
+                            slot.texture_view_id,
+                            filter_slot.metadata,
+                            *mips,
+                            *slices,
+                        )?;
                     }
                     _ => aliases.texture(owner, *mips, *slices, mode),
                 }
