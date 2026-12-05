@@ -37,6 +37,8 @@ pub(super) fn record(group: &mut Group, checks: &[Check], root: u64) -> Result<u
         || group.kind != GroupKind::Compute
         || guards.next().is_some()
         || group.projection.is_some()
+        || group.inactive.is_some()
+        || group.raw.is_some()
     {
         return Err("invalid native mip dispatch arguments".into());
     }

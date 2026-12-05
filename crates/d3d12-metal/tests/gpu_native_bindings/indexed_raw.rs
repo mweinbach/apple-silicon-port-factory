@@ -1,0 +1,280 @@
+//! Final tracked SRV writes, GPU-produced nonuniform selectors and ordered
+//! faults. Also runs inside the ordinary loose and sealed descriptor players.
+use super::*;
+use descriptor::resource_heap as tracked;
+use dxil_metal::{native::NativeBindings, native_dxil::indexed_raw};
+
+const SHADER: &[u8] =
+    include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_raw.dxil");
+const STEP: usize = size_of::<Entry>();
+const BASE: usize = 7; // table starts at 3, range starts at 4
+const COUNT: usize = 65;
+const EMPTY: [u32; 40] = [GUARD; 40];
+
+fn raw(first: u32, words: u32) -> [u8; 40] {
+    desc(&[39, 1, 0x1688, 0, first, 0, words, 0, 1])
+}
+
+fn structured(first: u32, elements: u32, stride: u32) -> [u8; 40] {
+    desc(&[0, 1, 0x1688, 0, first, 0, elements, stride])
+}
+
+struct Fixture {
+    rs: Arc<RootSignature>,
+    pipeline: Arc<ComputePipeline>,
+    heap: DescriptorHeap,
+    alloc: CommandAllocator,
+    upload: Resource,
+    jobs: Resource,
+    indirect: Resource,
+    input: Resource,
+    output: Resource,
+}
+
+impl Fixture {
+    fn new(native: bool) -> Self {
+        let rs = signature(
+            vec![
+                Param::DescriptorTable(vec![
+                    range(Class::Srv, 2, 0, 1, 0),
+                    range(Class::Uav, 0, 0, 1, 1),
+                ]),
+                Param::DescriptorTable(vec![range(Class::Srv, 7, 3, COUNT as u32, 4)]),
+            ],
+            vec![],
+        );
+        let pipeline =
+            Arc::new(ComputePipeline::new(rs.clone(), SHADER, "indexed raw reads").unwrap());
+        if native {
+            assert_eq!(pipeline.shader.producer, ShaderProducer::NativeDxil);
+            let Some(NativeBindings::Dxil(rows)) = &pipeline.shader.native_bindings else {
+                panic!()
+            };
+            assert!(indexed_raw::contract(rows).unwrap().is_some());
+        } else {
+            assert_eq!(pipeline.shader.producer, ShaderProducer::Msc);
+        }
+        let f = Self {
+            rs,
+            pipeline,
+            heap: tracked::new((BASE + COUNT) as u32, true, "indexed table").unwrap(),
+            alloc: CommandAllocator::new(ListType::Direct).unwrap(),
+            upload: buffer(&[0; 32]),
+            jobs: buffer(&[0; 32]),
+            indirect: buffer(&[1, 1, 1]),
+            input: buffer(&[GUARD, GUARD, GUARD, GUARD, 11, 12, 13, 14, 21, 22, 23, 24]),
+            output: buffer(&EMPTY),
+        };
+        unsafe {
+            tracked::write_srv(f.heap.cpu_base, Some(&f.jobs), Some(&raw(0, 32))).unwrap();
+            tracked::write_uav(
+                f.heap.cpu_base + STEP,
+                Some(&f.output),
+                None,
+                Some(&desc(&[39, 1, 4, 0, 32, 0, 0, 0, 1])),
+            )
+            .unwrap();
+        }
+        f
+    }
+
+    fn slot(&self, i: usize) -> usize {
+        assert!(i < COUNT);
+        self.heap.cpu_base + (BASE + i) * STEP
+    }
+
+    fn srv(&self, i: usize, r: Option<&Resource>, d: [u8; 40]) {
+        unsafe { tracked::write_srv(self.slot(i), r, Some(&d)).unwrap() };
+    }
+
+    fn record(&self, indirect: bool, shift: usize) -> CommandList {
+        let mut l = CommandList::new(ListType::Direct).unwrap();
+        l.begin(&self.alloc).unwrap();
+        l.copy_buffer(&self.jobs, 0, &self.upload, 0, 128).unwrap();
+        l.barrier();
+        l.set_compute_pipeline(self.pipeline.clone());
+        l.set_descriptor_heaps(self.heap.gpu_base, 0);
+        l.compute_root.set_root_signature(self.rs.clone()).unwrap();
+        l.compute_root.set_table(0, self.heap.gpu_base).unwrap();
+        l.compute_root
+            .set_table(1, self.heap.gpu_base + ((3 + shift) * STEP) as u64)
+            .unwrap();
+        if indirect {
+            let layout = IndirectLayout::new(12, &[(arg::DISPATCH, [0; 3])]).unwrap();
+            l.execute_indirect(&layout, 1, self.indirect.gpu_va, None, None)
+                .unwrap();
+        } else {
+            l.dispatch(1, 1, 1).unwrap();
+        }
+        l.close().unwrap();
+        l
+    }
+
+    // The GPU copies the new requests *after* admission. Thread zero skips
+    // its invalid selection. Queue faults must precede the next guest fence.
+    fn submit(&self, q: &Queue, mut l: CommandList, jobs: [[u32; 4]; 8]) -> Option<String> {
+        write(&self.output, &EMPTY);
+        write(&self.upload, &[0; 32]);
+        let mut batch = q.begin_prepare(0);
+        q.prepare_list(&mut batch, &mut l, 0);
+        let start = Fence::new(0).unwrap();
+        let end = Fence::new(0).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        q.wait(&start, 1);
+        let submitted = q.try_submit_prepared_with_native_fault(batch, move |e| {
+            let _ = tx.send(e);
+        });
+        q.signal(&end, 1);
+        write(&self.upload, jobs.as_flattened());
+        start.signal_cpu(1);
+        submitted.unwrap();
+        assert!(end.wait_cpu(1, 30000));
+        let fault = rx.try_recv().ok();
+        q.wait_idle();
+        assert_eq!(q.take_submission_error(), None);
+        assert_eq!(read::<32>(&self.jobs), jobs.as_flattened());
+        fault
+    }
+
+    fn positive(&self, q: &Queue, stride_four: bool, short: bool) {
+        let l = self.record(false, 0);
+        // Copy a late exact view from a staging heap. Both descriptions
+        // have the same first byte and length. In the short case three
+        // components lie outside this volatile view but inside its backing.
+        let stage = tracked::new(1, false, "staging").unwrap();
+        let words = if short { 3 } else { 5 };
+        let d = if stride_four {
+            structured(4, words, 4)
+        } else {
+            raw(4, words)
+        };
+        unsafe {
+            tracked::write_srv(stage.cpu_base, Some(&self.input), Some(&d)).unwrap();
+            tracked::copy(self.slot(0), stage.cpu_base, 1);
+        }
+        self.srv(31, Some(&self.input), raw(8, 4));
+        let null = if stride_four {
+            structured(0, 0, 4)
+        } else {
+            raw(0, 1)
+        };
+        unsafe {
+            tracked::write_srv(stage.cpu_base, None, Some(&null)).unwrap();
+            tracked::copy(self.slot(32), stage.cpu_base, 1);
+        }
+        drop(stage);
+        self.srv(64, Some(&self.input), raw(4, 4));
+        self.srv(1, Some(&self.output), raw(4, 32));
+        self.srv(2, Some(&self.input), structured(2, 2, 8));
+        let jobs = [
+            [65, 0, 0, 0],
+            [0, 31, 2, 0],
+            [31, 1, 2, 4],
+            [64, 0, 1, 8],
+            [0, 0, 1, 8],
+            [0, 0, 1, 12],
+            [32, 0, 1, 0],
+            [31, 33, 2, 0],
+        ];
+        assert_eq!(self.submit(q, l, jobs), None);
+        let mut expected = EMPTY;
+        expected[8..12].copy_from_slice(&[11, 12, 21, 22]);
+        expected[12..16].copy_from_slice(&[22, 23, 0, 0]);
+        expected[16..18].copy_from_slice(&[13, 14]);
+        expected[20..22].copy_from_slice(&[13, if short { 0 } else { 14 }]);
+        expected[24..26].copy_from_slice(&if short { [0, 0] } else { [14, 21] });
+        expected[28..30].copy_from_slice(&[0, 0]);
+        expected[32..36].copy_from_slice(&[21, 22, 11, 12]);
+        assert_eq!(read::<40>(&self.output), expected);
+        eprintln!("indexed raw stride_four={stride_four} short={short}, all 40 words match");
+    }
+
+    fn fault(&self, q: &Queue, index: u32, reason: &str) {
+        let mut jobs = [[0; 4]; 8];
+        // Lane 3 writes a valid first pair, then must stop at the second
+        // load. Another lane can still complete. There is no rollback.
+        jobs[3] = [0, index, 2, 0];
+        jobs[6] = [31, 0, 1, 0];
+        let error = self
+            .submit(q, self.record(false, 0), jobs)
+            .expect("fault before guest fence");
+        assert!(
+            error.contains(reason)
+                && error.contains(&format!("t{} space 3", index.wrapping_add(7))),
+            "{error}"
+        );
+        let mut expected = EMPTY;
+        expected[16..18].copy_from_slice(&[11, 12]);
+        expected[28..30].copy_from_slice(&[21, 22]);
+        assert_eq!(read::<40>(&self.output), expected);
+        eprintln!("{error}");
+    }
+}
+
+pub(super) fn run(q: &Queue) {
+    let f = Fixture::new(true);
+    // No candidate is valid. A dispatch that executes no load is legal.
+    assert_eq!(f.submit(q, f.record(false, 0), [[0; 4]; 8]), None);
+    assert_eq!(read::<40>(&f.output), EMPTY);
+    for short in [false, true] {
+        f.positive(q, false, short);
+        f.positive(q, true, short);
+    }
+    f.fault(q, 1, "incompatible overlapping buffer");
+    f.fault(q, 2, "incompatible live view");
+    f.fault(q, 3, "no tracked");
+    f.fault(q, 65, "outside the checked range");
+    f.fault(q, u32::MAX - 3, "outside the checked range");
+    unsafe { tracked::failed_view(f.slot(3), false) };
+    f.fault(q, 3, "creation failed");
+    f.srv(3, None, structured(0, 1, 8));
+    f.fault(q, 3, "compatible null");
+    f.srv(3, Some(&f.input), structured(4, 10, 4));
+    f.fault(q, 3, "truncated");
+    let mut remap = structured(4, 3, 4);
+    remap[8..12].copy_from_slice(&0x1689u32.to_le_bytes());
+    f.srv(3, Some(&f.input), remap);
+    f.fault(q, 3, "component mapping");
+    f.srv(3, Some(&f.input), raw(4, 3));
+    unsafe { (f.slot(3) as *mut Entry).write_unaligned(NULL) };
+    f.fault(q, 3, "bytes disagree");
+    let stale = buffer(&[123; 4]);
+    f.srv(3, Some(&stale), raw(0, 4));
+    stale.retire_native_access();
+    f.fault(q, 3, "released");
+    rejected(q, &f.record(false, 1), "exceeds");
+    rejected(
+        q,
+        &f.record(true, 0),
+        "incompatible live view Structured(4)",
+    );
+    // Fail after populating the arguments, then change the selected slot.
+    // Retry must recompute the packed views and the original write set.
+    let l = f.record(false, 0);
+    assert!(q
+        .try_submit(&[&l.cb, &l.cb])
+        .unwrap_err()
+        .contains("repeated"));
+    f.srv(0, Some(&f.output), raw(3, 2)); // partial overlap
+    let mut jobs = [[0; 4]; 8];
+    jobs[1] = [0, 0, 1, 0];
+    assert!(f.submit(q, l, jobs).unwrap().contains("overlapping"));
+    assert_eq!(read::<40>(&f.output), EMPTY);
+}
+
+#[test]
+#[ignore = "focused physical check with PORT_SHADER_COMPILER=native or msc"]
+fn physical() {
+    let q = Queue::new(ListType::Direct, "indexed raw checks").unwrap();
+    if env::var("PORT_SHADER_COMPILER").as_deref() == Ok("msc") {
+        let f = Fixture::new(false);
+        // Compare in-bounds loads. MSC 4.0.1 reads past a short raw view
+        // into its backing here. The native short test checks the D3D
+        // per-word result independently, including the untouched guards.
+        f.positive(&q, false, false);
+        f.positive(&q, true, false);
+    } else {
+        run(&q);
+        converters::assert_no_converters();
+    }
+}

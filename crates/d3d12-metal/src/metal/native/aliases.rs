@@ -170,6 +170,26 @@ impl Aliases {
         }
         Ok(())
     }
+
+    /// Called last, after admitting every ordinary operand. All projected
+    /// reads are mutually compatible. Exclude any that would conflict with
+    /// an earlier mode, including partial overlap with a writable root tail.
+    pub(super) fn disjoint_buffer_reads(&self) -> impl Fn(u64, u64) -> bool {
+        let mut spans: Vec<_> = self.spans.iter().filter_map(|&(space, lo, hi, mode)| {
+            (space == Space::Buffer && mode != Mode::Read).then_some((lo, hi))
+        }).collect();
+        spans.sort_unstable();
+        // Prefix maximum handles nested ranges without a quadratic scan.
+        let mut end = 0;
+        for (_, hi) in &mut spans {
+            end = end.max(*hi);
+            *hi = end;
+        }
+        move |lo, hi| {
+            let n = spans.partition_point(|&(start, _)| start < hi);
+            n == 0 || spans[n - 1].1 <= lo
+        }
+    }
 }
 
 #[cfg(test)]
@@ -182,6 +202,18 @@ mod tests {
             textures: true,
             ..Aliases::default()
         }
+    }
+
+    #[test]
+    fn projected_reads_exclude_the_complete_union_of_incompatible_spans() {
+        let mut a = all();
+        a.buffer(8, 96, Mode::Read);
+        a.buffer(20, 24, Mode::Uav);
+        a.buffer(12, 64, Mode::Uav);
+        a.buffer(72, 80, Mode::Uav);
+        let disjoint = a.disjoint_buffer_reads();
+        assert!(disjoint(8, 12) && disjoint(64, 72) && disjoint(80, 96));
+        assert!(!disjoint(8, 16) && !disjoint(32, 40) && !disjoint(76, 84));
     }
 
     #[test]

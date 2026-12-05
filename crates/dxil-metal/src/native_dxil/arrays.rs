@@ -360,6 +360,7 @@ pub(super) fn verify(
                         root_index: None,
                         mip_guard: None,
                         inactive: None,
+                        guarded_raw: false,
                         nonuniform: selection.nonuniform,
                         flags: flags::RANGE_V1_0_DEFAULT_CBV_SRV_UAV,
                         read: false,

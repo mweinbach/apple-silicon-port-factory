@@ -25,7 +25,7 @@ impl Plan {
             return Err(e.clone());
         }
         for step in &self.steps {
-            let &Group { end, input_end, kind, ref projection, ref inactive } = match step {
+            let &Group { end, input_end, kind, ref projection, ref inactive, ref raw } = match step {
                 Step::Group(g) => g,
                 Step::Access(r) => {
                     r.access(keep)?;
@@ -51,6 +51,9 @@ impl Plan {
                         .map_err(|e| format!("native descriptor admission: {e}"))?;
                 }
                 for check in group {
+                    if check.access.guarded_raw && raw.as_ref().is_some_and(|args| args.project) {
+                        continue;
+                    }
                     check
                         .admit(live, keep, &mut aliases)
                         .map_err(|e| check.diagnostic(e))?;
@@ -67,6 +70,14 @@ impl Plan {
                     aliases.inactive.take().ok_or("missing inactive SRV selection")?
                         .publish(args, keep)
                         .map_err(|e| format!("native descriptor admission: {e}"))?;
+                }
+                if let Some(args) = raw {
+                    // One checked interval covers every marked selector.
+                    // Resolve it last, after collecting the complete write set.
+                    let check = group.iter().find(|c| c.access.guarded_raw)
+                        .ok_or("missing indexed raw selection")?;
+                    args.publish(check, live, &aliases, keep)
+                        .map_err(|e| check.diagnostic(e))?;
                 }
                 aliases.finish().map_err(|e| match group.first() {
                     Some(check) => check.diagnostic(e),

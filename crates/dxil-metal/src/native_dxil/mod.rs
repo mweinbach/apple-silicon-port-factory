@@ -9,6 +9,7 @@ mod emit;
 pub mod geometry;
 mod graphics;
 mod guards;
+pub mod indexed_raw;
 mod ir;
 mod inspect;
 mod math;
@@ -432,6 +433,7 @@ fn compile(
     };
     if stage == ShaderStage::Compute {
         mip::derive(&ir, &mut plan);
+        indexed_raw::derive(&ir, &mut plan);
         inactive::derive(&ir, &mut plan);
     }
     let (msl, fragment_gradients) =

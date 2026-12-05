@@ -100,6 +100,7 @@ fn dxbc(b: &legacy::Binding) -> Result<ResourceAccess, String> {
         root_index: None,
         mip_guard: None,
         inactive: None,
+        guarded_raw: false,
         nonuniform: false,
         flags: 0,
         read: b.read,
@@ -484,6 +485,11 @@ pub(in crate::metal) fn record<'a>(
         };
         match (shader.producer, &shader.native_bindings) {
             (ShaderProducer::NativeDxil, Some(NativeBindings::Dxil(list))) => {
+                if dxil_metal::native_dxil::indexed_raw::contract(list).map_err(|e| e.to_string())?.is_some()
+                    && shader.stage != ShaderStage::Compute
+                {
+                    return Err("indexed raw guard requires a native compute entry".into());
+                }
                 if dxil_metal::native_dxil::mip::contract(list).map_err(|e| e.to_string())?.is_some()
                     && shader.stage != ShaderStage::Compute
                 {

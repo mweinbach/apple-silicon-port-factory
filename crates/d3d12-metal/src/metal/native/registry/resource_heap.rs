@@ -9,7 +9,7 @@
 //! See https://learn.microsoft.com/windows/win32/direct3d12/copying-descriptors
 //! and https://learn.microsoft.com/windows/win32/direct3d12/root-signature-version-1-1.
 
-use super::{enabled, registry, Class, Generation, Registry, Resource, Slot, LIVE};
+use super::{enabled, registry, BoundHeap, Class, Fact, Generation, Pins, Registry, Resident, Resource, Slot, View, LIVE};
 use crate::metal::{
     descriptor::{self, heap_kind, DescriptorHeap, UavClearLookup},
     views::{self, Encoded, Entry},
@@ -21,7 +21,7 @@ const STRIDE: usize = size_of::<Entry>();
 
 #[derive(Clone, Copy)]
 enum Origin {
-    Null,
+    Null { raw: bool },
     View(Generation),
     // CBVs and acceleration structure SRVs are created from GPU addresses.
     Address(Generation),
@@ -37,6 +37,8 @@ pub(super) struct Write {
 }
 
 pub(super) type Heaps = super::slot_writes::Heaps<Write>;
+
+type RawRead<'a> = Result<Option<(&'a Arc<Resident>, Slot)>, &'static str>;
 
 impl Registry {
     // Called only after written_view has checked the class, bytes and live
@@ -66,7 +68,7 @@ impl Registry {
             return Err("descriptor class disagrees with the recorded write");
         }
         match w.origin {
-            Origin::Null => Ok(None),
+            Origin::Null { .. } => Ok(None),
             Origin::View(generation) => {
                 if matches!(
                     access.kind,
@@ -89,6 +91,72 @@ impl Registry {
                 Ok(None)
             }
         }
+    }
+
+    pub(in crate::metal::native) fn tracks_resources(&self, bound: BoundHeap) -> Result<bool, String> {
+        let h = self.bound_heap(bound, heap_kind::CBV_SRV_UAV)?;
+        Ok(self.resource_heaps.contains(h.cpu))
+    }
+
+    /// A managed write must still name the exact live publication. Byte equality
+    /// alone cannot distinguish a retired generation, failed write or remap.
+    /// Defer pinning until after checking the type, extent and write aliases.
+    fn raw_read(
+        &self,
+        access: &ResourceAccess,
+        addr: usize,
+        write: Result<(&Write, Entry), &'static str>,
+    ) -> RawRead<'_> {
+        let (w, bytes) = write?;
+        if w.class != Class::Srv {
+            return Err("not an SRV");
+        }
+        // Only managed writers populate this range. They take the exclusive
+        // registry lock for both the slot and its provenance. Never read holes.
+        let slot = unsafe { (addr as *const Slot).read_unaligned() };
+        if slot.to_bytes() != bytes {
+            return Err("live descriptor bytes disagree with the recorded write");
+        }
+        let generation = match w.origin {
+            Origin::Null { raw: true } if slot == Slot::NULL => return Ok(None),
+            Origin::View(g) => Some(g),
+            _ => return Err("not a raw buffer view or compatible null"),
+        };
+        access.check_descriptor(&slot).map_err(|_| "invalid raw buffer encoding")?;
+        let p = self.publication((Class::Srv, slot), generation, "no live SRV publication")?;
+        match &p.fact {
+            // The compiler proves ordinary DWORD loads only. A four-byte
+            // structured SRV has the same checked address, byte extent and
+            // identity mapping. Keep the shader's byte offsets and bounds.
+            Fact::View(Ok(View::Raw | View::Structured(4))) => {}
+            Fact::View(Err(e)) => return Err(e),
+            _ => return Err("incompatible live view for indexed raw loads"),
+        }
+        if p.owner.released() {
+            return Err("D3D owner was released before submission");
+        }
+        self.view_buffer(&p.owner, generation, slot.gpu_va, slot.metadata, Class::Srv)
+            .map_err(|_| "invalid live SRV backing, range or resource flags")?;
+        Ok(Some((&p.owner, slot)))
+    }
+
+    pub(in crate::metal::native) fn raw_reads<'a>(
+        &'a self,
+        bound: BoundHeap,
+        table: u64,
+        access: &'a ResourceAccess,
+        keep: &mut Pins,
+    ) -> Result<impl Iterator<Item = (u32, RawRead<'a>)> + 'a, String> {
+        let (base, indices) = self.slot_range(bound, table, access, 0, keep)?;
+        let start = base + indices.start as usize * STRIDE;
+        let end = base + indices.end as usize * STRIDE;
+        if !self.resource_heaps.contains(start) {
+            return Err("indexed raw arguments require a tracked heap".into());
+        }
+        Ok(self.resource_heaps.written(start, end).map(move |(addr, w)| {
+            let index = ((addr - start) / STRIDE) as u32;
+            (index, self.raw_read(access, addr, w))
+        }))
     }
 }
 
@@ -145,12 +213,21 @@ pub(in crate::metal) fn clear(addr: usize, r: &Resource) -> Option<UavClearLooku
     Some(lookup().unwrap_or(UavClearLookup::MissingBufferView))
 }
 
+// Null descriptors otherwise lose their D3D type in the 24-byte ABI.
+// Preserve a positive byte-load compatibility proof through every tracked
+// copy. A null has no extent, including a zero-element structured null.
+fn raw_null(d: &[u8; 40]) -> bool {
+    let word = |i: usize| u32::from_le_bytes(d[i * 4..i * 4 + 4].try_into().unwrap());
+    word(1) == 1 && matches!(word(2), 0 | 0x1688)
+        && matches!((word(0), word(7), word(8)), (39, 0, 1) | (0, 4, 0))
+}
+
 unsafe fn store(
     dst: usize,
     class: Class,
     encoded: Option<Encoded>,
     address_or_null: bool,
-    uav: Option<&[u8; 40]>,
+    desc: Option<&[u8; 40]>,
 ) -> bool {
     let bytes = encoded.map_or([0; STRIDE], |e| e.bytes);
     let tracked = if let Some(live) = LIVE.get() {
@@ -160,7 +237,9 @@ unsafe fn store(
         if tracked {
             let origin = match encoded {
                 None => Err("descriptor creation failed"),
-                Some(_) if address_or_null && bytes == [0; STRIDE] => Ok(Origin::Null),
+                Some(_) if address_or_null && bytes == [0; STRIDE] => Ok(Origin::Null {
+                    raw: class == Class::Srv && desc.is_some_and(raw_null),
+                }),
                 Some(e) if address_or_null => live
                     .address_generation(e.gpu_va())
                     .map(Origin::Address)
@@ -174,7 +253,7 @@ unsafe fn store(
             let write = origin.map(|origin| Write {
                 class,
                 origin,
-                uav: uav.copied(),
+                uav: if class == Class::Uav { desc.copied() } else { None },
             });
             live.resource_heaps.put(dst, bytes, write);
         }
@@ -229,7 +308,7 @@ unsafe fn write_view(
             class,
             entry,
             r.is_none(),
-            if uav { desc } else { None },
+            desc,
         )
     };
     // Only legacy heaps need the old pointer-based clear fallback. Never
