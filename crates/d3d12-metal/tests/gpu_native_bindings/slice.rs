@@ -91,9 +91,42 @@ fn image(q: &Queue, layers: u16, first: u32, placed: bool) -> Box<Resource> {
     r
 }
 
+// Only slice 0, mip 0 is attached. Put different texels in the two
+// neighboring subresources so a read proves both coordinates.
+fn target(q: &Queue) -> Box<Resource> {
+    let r = Box::new(texture(3, 2, 2, resource_flags::ALLOW_RENDER_TARGET));
+    let alloc = CommandAllocator::new(ListType::Direct).unwrap();
+    let mut l = CommandList::new(ListType::Direct).unwrap();
+    let mut data = [0; 256];
+    data[..4].copy_from_slice(&[10, 11, 12, 13]);
+    data[128..132].copy_from_slice(&[20, 21, 22, 23]);
+    let upload = buffer(&data);
+    l.begin(&alloc).unwrap();
+    for (i, offset, w, h) in [(1, 0, 2, 1), (2, 512, 4, 2)] {
+        l.copy_texture_region(
+            CopyLoc::Subresource(&r, i),
+            [0; 3],
+            CopyLoc::Footprint(
+                &upload,
+                PlacedFootprint {
+                    offset,
+                    format: 3,
+                    ..footprint(w, h)
+                },
+            ),
+            None,
+        )
+        .unwrap();
+    }
+    l.close().unwrap();
+    submit(q, &l);
+    r
+}
+
 #[derive(Clone, Copy)]
 enum Layout {
     Ordinary,
+    Images,
     SameSlot,
     Indexed,
     SameTable,
@@ -103,8 +136,11 @@ enum Layout {
 fn pipeline(layout: Layout, native: bool) -> Arc<GraphicsPipeline> {
     let indexed = matches!(layout, Layout::Indexed | Layout::SameTable);
     let mixed = matches!(layout, Layout::Mixed);
+    let images = matches!(layout, Layout::Images);
     let mut rows = if mixed {
         vec![range(Class::Srv, 7, 0, 1, 2)]
+    } else if images {
+        vec![range(Class::Srv, 2, 0, 1, 5)]
     } else {
         vec![range(Class::Srv, 0, 0, 1, 2), range(Class::Srv, 2, 0, 1, 5)]
     };
@@ -131,8 +167,14 @@ fn pipeline(layout: Layout, native: bool) -> Arc<GraphicsPipeline> {
     let mut blend = BlendDesc::default();
     blend.RenderTarget[0].RenderTargetWriteMask = 15;
     let d = GraphicsDesc {
-        vs: include_bytes!("../fixtures/single_slice.vs.dxil"),
-        ps: Some(if mixed {
+        vs: if images {
+            include_bytes!("../fixtures/selected_image.vs.dxil")
+        } else {
+            include_bytes!("../fixtures/single_slice.vs.dxil")
+        },
+        ps: Some(if images {
+            include_bytes!("../fixtures/selected_image.ps.dxil")
+        } else if mixed {
             include_bytes!("../fixtures/single_slice.mixed.dxil")
         } else if indexed {
             include_bytes!("../fixtures/single_slice.checked.dxil")
@@ -162,6 +204,7 @@ fn pipeline(layout: Layout, native: bool) -> Arc<GraphicsPipeline> {
         vec![]
     };
     let p = Arc::new(GraphicsPipeline::new(signature(params, samplers), &d, "one layer").unwrap());
+    assert_eq!(p.vs.producer == ShaderProducer::NativeDxil, native);
     let ps = p.ps.as_ref().unwrap();
     assert_eq!(ps.producer == ShaderProducer::NativeDxil, native);
     if native {
@@ -176,9 +219,9 @@ fn pipeline(layout: Layout, native: bool) -> Arc<GraphicsPipeline> {
 pub(super) fn run(q: &Queue, native: bool) {
     compute::run(q, native);
     let one = image(q, 1, 37, true);
-    let two = image(q, 2, 37, false);
+    let two = image(q, 2, 37, true);
     let neighbor = image(q, 1, 1, false);
-    let target = Box::new(texture(3, 1, 1, resource_flags::ALLOW_RENDER_TARGET));
+    let target = target(q);
     let out = buffer(&[GUARD; 128]);
     let stream = Box::new(buffer(&[19]));
     let heap = srv::new(10, true, "volatile layers").unwrap();
@@ -200,7 +243,8 @@ pub(super) fn run(q: &Queue, native: bool) {
         l.begin(&alloc).unwrap();
         l.set_graphics_pipeline(p.clone());
         l.gfx.topology = 4;
-        l.set_render_targets(vec![TargetView::rtv(&target, None).unwrap()], None);
+        let rtv = TargetView::rtv(&target, Some(&[3, 5, 0, 0, 1, 0])).unwrap();
+        l.set_render_targets(vec![rtv], None);
         l.set_viewports_raw(&[(0., 0., 4., 2., 0., 1.)]);
         l.set_scissors(vec![Rect {
             left: 0,
@@ -320,9 +364,79 @@ pub(super) fn run(q: &Queue, native: bool) {
             }
         }
     }
+    // Both stages read one fixed 2D slot, with no other reason to
+    // reserve a private table. The indirect command changes the VS mip.
+    let images = pipeline(Layout::Images, native);
+    let legal = image(q, 1, 57, false);
+    let selected = [42, 5, 0x1688, 0, 0, 2, 1, 1];
+    for indirect in [false, true] {
+        let mip = u32::from(indirect);
+        let value = [57 + 10 * mip, 0, 0, 1];
+        let dims = [4, 2, 2, mip];
+        let plain = [57, 0, 0, 1];
+        set(2, &legal, Some(IMAGE));
+        check(
+            &record(&images, [0; 3], true, indirect),
+            value,
+            dims,
+            plain,
+            0,
+        );
+        if native {
+            let l = record(&images, [0; 3], true, indirect);
+            set(2, &two, Some(&selected));
+            check(&l, value, dims, plain, 0);
+        }
+    }
     if !native {
         return;
     }
+
+    // The same allocation is safe only outside the attachment. The
+    // whole selected interval counts, even if this draw reads mip zero.
+    let l = record(&images, [0; 3], true, false);
+    set(2, &target, Some(&[3, 5, 0x1688, 0, 0, 2, 0, 1]));
+    rejected(q, &l, "overlap");
+    for (mip, layer, dims, texel) in [
+        (1, 0, [2, 1, 1, 0], [10, 11, 12, 13]),
+        (0, 1, [4, 2, 1, 0], [20, 21, 22, 23]),
+    ] {
+        set(2, &target, Some(&[3, 5, 0x1688, 0, mip, 1, layer, 1]));
+        check(&record(&images, [0; 3], true, false), texel, dims, texel, 0);
+    }
+    // Two root parameters can consume one slot differently. A single
+    // root location cannot supply both views.
+    let mapped_second = [1, 1, 0, 67];
+    set(2, &two, Some(&[42, 5, 0x111d, 0, 1, u32::MAX, 1, 1]));
+    check(
+        &record(&p, [0; 3], true, false),
+        mapped_second,
+        [2, 1, 1, 1],
+        mapped_second,
+        0,
+    );
+    rejected(
+        q,
+        &record(&pipeline(Layout::SameSlot, true), [0; 3], false, false),
+        "requires the original 2D array slot",
+    );
+    let alias = Box::new(
+        Resource::new_placed_default(
+            two.placed_in.as_ref().unwrap(),
+            0,
+            &two.desc,
+            "other placement",
+        )
+        .unwrap(),
+    );
+    set(0, &alias, Some(&selected));
+    rejected(
+        q,
+        &record(&p, [0; 3], false, false),
+        "overlapping placed allocations",
+    );
+    set(0, &one, Some(IMAGE));
+    drop(alias);
 
     // The first matching *2D* descriptor arrives after Close. Another
     // root must continue to see that very same heap slot as a 2D image.
@@ -399,6 +513,15 @@ pub(super) fn run(q: &Queue, native: bool) {
             19,
         );
         check(&record(&indexed, [0; 3], true, true), ZERO, DIMS, PLAIN, 19);
+        set(2, &two, Some(&selected));
+        check(
+            &record(&indexed, [0; 3], true, true),
+            ZERO,
+            DIMS,
+            [57, 0, 0, 1],
+            19,
+        );
+        set(2, &one, Some(IMAGE));
         let l = record(&indexed, [0; 3], true, false);
         // Change the neighbor inside the private table. Its new value
         // selects an unwritten slot. The GPU report must reach the queue.
