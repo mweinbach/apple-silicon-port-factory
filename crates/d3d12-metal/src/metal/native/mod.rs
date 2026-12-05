@@ -95,6 +95,9 @@ pub(super) struct Plan {
     // Only successfully encoded whole clears may enter this list. These
     // observations never replace ordered Step::Access validation.
     pub(super) encoded_clears: Vec<ClearWrite>,
+    // Feedback for the original command buffer covers only the prefix
+    // when a classic temporal pass splits a logical recording.
+    pub(super) split_commits: bool,
     pub(super) has_direct: bool,
     pub(super) has_plain_indirect: bool,
     pub(super) has_tiles: bool,
