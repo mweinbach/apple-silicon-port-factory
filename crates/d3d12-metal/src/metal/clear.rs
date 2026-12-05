@@ -836,6 +836,7 @@ kernel void port_diag_tex_scan_2d_b2(
 pub fn source() -> String {
     let mut s = SRC_HEAD.to_string();
     s.push_str(include_str!("image_handoff.metal"));
+    s.push_str(include_str!("image_store.metal"));
     for (cls, t, val) in [("f", "float", "p.f"), ("u", "uint", "p.u"), ("i", "int", "as_type<int4>(p.u)")] {
         for (name, tex, coord) in [
             ("1d", "texture1d", "x"),
@@ -974,6 +975,22 @@ fn kernels() -> &'static Kernels {
     })
 }
 
+/// Older bundles still support ordinary dispatches and any existing
+/// unconditional handoffs. Never compile a replacement for a missing entry.
+pub(super) fn store_kernel() -> Result<Option<&'static MtlComputePso>, String> {
+    const NAME: &str = "port_check_image_store_v1";
+    static PSO: OnceLock<Result<Option<Retained<MtlComputePso>>, String>> = OnceLock::new();
+    PSO.get_or_init(|| {
+        let lib = kernels().lib.as_ref().map_err(Clone::clone)?;
+        if dxil_metal::pso_cache::utility_library_path().is_some()
+            && !lib.functionNames().containsObject(&objc2_foundation::NSString::from_str(NAME))
+        {
+            return Ok(None);
+        }
+        super::pipeline::compute_pipeline_from_function(lib, NAME).map(Some)
+    }).as_ref().map(Option::as_deref).map_err(Clone::clone)
+}
+
 /// Legacy sealed libraries can lack both entries. In that case keep all
 /// ordinary operations available and decline the optional handoff proof.
 pub(super) fn handoff_kernels() -> Result<Option<&'static [Retained<MtlComputePso>; 2]>, String> {
@@ -1022,6 +1039,7 @@ pub fn prewarm_compute_variants() -> Result<usize, String> {
     // DXR and indirect compute each use their normal dispatch descriptors.
     // Indirect render expanders also require the live formats and sample count.
     Ok(ordinary.len() * 2
+        + usize::from(store_kernel()?.is_some())
         + handoff_kernels()?.map_or(0, |p| p.len())
         + usize::from(tile_kernel()?.is_some())
         + crate::rt::kernels::prewarm_bundled()?
@@ -1567,6 +1585,9 @@ mod tests {
         kernel("port_fill").unwrap();
         kernel("port_resolve_binary_occl").unwrap();
         kernel("port_clear_3d_i").unwrap();
+        if dxil_metal::pso_cache::utility_library_path().is_none() {
+            assert!(store_kernel().unwrap().is_some());
+        }
     }
 
     /// Runs the fill and a 2D uint clear kernel on the GPU via Metal 4.
