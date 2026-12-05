@@ -8,6 +8,9 @@ pub mod atomic_words;
 #[allow(dead_code)] // The timing test also imports this shared fixture module.
 pub mod counter;
 pub mod depth;
+#[cfg(test)]
+#[allow(dead_code)]
+pub mod indexed;
 pub mod volume;
 use d3d12_metal::{
     layout::copyable_footprints,

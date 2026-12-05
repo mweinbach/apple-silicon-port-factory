@@ -2,6 +2,8 @@
 //! processes. This also isolates the runtime's one-shot configuration.
 #![cfg(target_os = "macos")]
 
+#[path = "gpu_dispatch/indexed.rs"]
+mod indexed;
 #[path = "gpu_dispatch/stencil.rs"]
 mod stencil;
 mod support;

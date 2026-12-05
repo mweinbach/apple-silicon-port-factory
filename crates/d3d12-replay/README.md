@@ -251,16 +251,30 @@ with capture off.
 
 * Direct DXIL compute with complete typed PSV bindings, feature flags, a
   compatible root signature and at least one output UAV. Every declared
-  register must resolve, including all elements of bounded arrays. A root
-  signature may allow direct heap indexing if the shader does not use it.
-* No indirect arguments, predication, actual direct heap indexing, unbounded
-  shader ranges, null or missing entries, opaque pointer graphs, ray tracing,
+  register must resolve, including all elements of bounded arrays. For an
+  open shader array with a finite root range, capture the entire matching
+  range. If both are open, the original DXIL must prove a finite prefix
+  for every selector. Heap capacity and observed CPU values give no such
+  proof. Normal [D3D descriptor indexing rules](https://learn.microsoft.com/en-us/windows/win32/direct3d12/advanced-use-of-descriptor-tables)
+  apply on the reference path.
+* A raw buffer SRV slot can retain an explicitly written raw or stride-four
+  null. The recorder requires the successful D3D write or an exact copy,
+  its description at submission, and matching GPU bytes on both sides.
+  Replay recreates the typed write. Missing provenance, failed writes and
+  changed descriptions fail even when the bytes are all zero. Admission
+  still checks actual use, including the guarded direct native path.
+  Run the ignored `indexed::finite_table_round_trip` test in `gpu_dispatch`
+  for a 65,536-element table, last-slot read, corruption and replay checks.
+* No indirect arguments, predication, actual direct heap indexing, other
+  null or missing entries, opaque pointer graphs, ray tracing,
   sampler feedback, or legacy bytecode. Resource contents and inline numbers
   are opaque data. Only declared binding addresses can be relocated.
 * No MSAA, D24, D16, video planes, compressed volumes or hardware min-LOD views.
   Native typed views require replay-device format and alignment support.
-  The current limits are 65,536 declared slots, 512 MiB of combined resource
-  staging including both pitched images, and a 640 MiB file.
+  The current limits are 131,072 bindings, 65,536 resources, 256 MiB per
+  image, 2 GiB of combined resource staging including both pitched images,
+  and a 2,176 MiB file. Use trusted local captures and allow additional
+  memory for decoding, relocation and device allocations.
 * Use normal application synchronization. Keep descriptors stable while
   recording and synchronize the entire captured allocations against CPU and
   other-queue writes. Capture cannot make a racing workload deterministic.

@@ -667,17 +667,27 @@ impl Copies {
 
     fn copy(&self, e: &Encoder, side: usize) {
         let mut dst = 0;
-        for c in &self.checks {
+        // A complete descriptor array can occupy tens of thousands of
+        // adjacent slots. Copy runs in evidence order, keeping each slot's
+        // separate provenance and before/after comparison in the reader.
+        let mut checks = self.checks.iter().peekable();
+        while let Some(c) = checks.next() {
+            let mut len = c.expected.len();
+            while let Some(next) = checks.next_if(|next| {
+                std::ptr::eq(&*c.buffer, &*next.buffer) && c.offset + len == next.offset
+            }) {
+                len += next.expected.len();
+            }
             unsafe {
                 e.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
                     &c.buffer,
                     c.offset,
                     &self.evidence[side].0,
                     dst,
-                    c.expected.len(),
+                    len,
                 )
             };
-            dst += c.expected.len();
+            dst += len;
         }
         for i in &self.images {
             i.footprint.copy(e, &i.backing, &i.staging[side], false);
