@@ -653,14 +653,15 @@ impl CommandList {
         self.effective_rtvs_for(None)
     }
 
-    /// DXGI formats of the color attachments actually attached to the open render pass
-    /// (zeroing slots where `open_rtvs[i].resource == 0`) so in-pass ICB vertex expanders
-    /// match the framebuffer's exact color attachment mask under `MTL_DEBUG_LAYER=1`.
-    pub(super) fn open_pass_rtv_formats(&self, pso_rtvs: &[u32]) -> Vec<u32> {
-        let mut out = Vec::with_capacity(pso_rtvs.len());
-        for (i, &f) in pso_rtvs.iter().enumerate() {
-            let attached = self.gfx.open_rtvs.get(i).is_some_and(|v| v.resource != 0);
-            out.push(if attached { f } else { 0 });
+    /// Match the vertex expander to the same masked attachments as the next
+    /// pass. The archive probe must happen before choosing a render or compute
+    /// encoder. Preserve the PSO slice in the common fully attached case.
+    pub(super) fn icb_rtv_formats<'a>(&self, formats: &'a [u32]) -> std::borrow::Cow<'a, [u32]> {
+        let mut out = std::borrow::Cow::Borrowed(formats);
+        for (i, &f) in formats.iter().enumerate() {
+            if f != 0 && !self.gfx.rtvs.get(i).is_some_and(|v| v.resource != 0) {
+                out.to_mut()[i] = 0;
+            }
         }
         out
     }

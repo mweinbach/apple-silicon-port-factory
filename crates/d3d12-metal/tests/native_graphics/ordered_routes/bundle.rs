@@ -3,57 +3,31 @@
 use super::*;
 use d3d12_metal::metal::{clear, indirect, indirect_icb};
 use dxil_metal::{
-    native::native_target,
     precompiled::{self, Bundle},
-    pso_cache::{rtz_fp_conversion_enabled, run_archive_only},
-    pso_manifest::export_portable_manifests,
-    spirv_metal::compile_msl_to_metallib_for_target,
+    pso_cache::run_archive_only,
 };
 use std::fs;
-
-fn seal(bundle: &Bundle, source: String) {
-    let rtz = rtz_fp_conversion_enabled();
-    let mut target = native_target().unwrap();
-    target.msl.std_version = "metal4.1";
-    target.msl.rtz_fp_conversion = rtz;
-    let bytes = compile_msl_to_metallib_for_target(&source, target).unwrap();
-    fs::write(bundle.root.join(precompiled::utility_library(rtz)), bytes).unwrap();
-    bundle.seal().unwrap();
-}
+#[path = "../../common/indirect_bundle.rs"]
+mod portable;
 
 pub(super) fn exercise(dir: &Path, ns: &str) {
-    fs::write(dir.join("game.toml"), "name = \"Ordered test\"\n").unwrap();
-    let root = dir.join("shaders");
-    let export =
-        export_portable_manifests(&[dir.join("recorded")], &root.join(precompiled::RECIPES))
-            .unwrap();
-    assert_eq!(
-        export.recipes_written, 3,
-        "two primary PSOs and one lazy ICB variant"
-    );
-    let bundle = Bundle {
-        root,
-        namespace: ns.to_owned(),
-        gpu_family: CompileOptions::default().min_gpu_family as u32,
-        moltenvk: false,
-        requests: 0,
-        recipes: 3,
-    };
+    // Two primary PSOs and one lazy ICB variant.
+    let bundle = portable::export(dir, ns, 3);
     let run = |mode| child(dir, mode, "native", Some(ns));
     let source = clear::bundled_source();
-    seal(&bundle, source.clone());
+    portable::seal(&bundle, &source);
     run("ordered-routes-prepare");
     run("ordered-routes");
     Bundle::verify(&bundle.root).unwrap();
 
     // A renamed entry leaves the remaining real functions intact. Even the
     // cold path must diagnose the missing member of this partial export.
-    seal(
+    portable::seal(
         &bundle,
-        source.replace("aw2_ei_icb_vs_v2(", "renamed_entry("),
+        &source.replace("aw2_ei_icb_vs_v2(", "renamed_entry("),
     );
     run("ordered-routes-partial");
-    seal(&bundle, clear::source());
+    portable::seal(&bundle, &clear::source());
     run("ordered-routes-legacy");
 }
 
@@ -167,11 +141,20 @@ fn recorded_v1_utilities() {
             .err()
             .expect("no bundled expander");
         assert!(e.contains("requires bundled indirect kernels"), "{e}");
+        let mesh_miss = run_archive_only(d3d12_metal::mesh::mesh_icb_kernel)
+            .err()
+            .unwrap();
+        assert!(
+            mesh_miss.contains("requires bundled indirect kernels"),
+            "{mesh_miss}"
+        );
         assert_eq!(cache.stats().compiles, before);
         if mode == "cold" {
             indirect::kernel().unwrap();
             indirect_icb::expander(&[], 1).unwrap();
-            assert_eq!(cache.stats().compiles, before + 2);
+            d3d12_metal::mesh::mesh_icb_kernel().unwrap();
+            d3d12_metal::mesh::mesh_icb_expander(&[], 1).unwrap();
+            assert_eq!(cache.stats().compiles, before + 4);
         }
         assert_eq!(shaders.stats().compiles, 0);
         assert_no_converters();

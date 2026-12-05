@@ -12,14 +12,13 @@
 //! Per-command root argument patches, index buffer views and vertex buffer
 //! views are applied on the GPU. `AW2_EI_ICB=0` disables the path.
 
-use super::indirect::utility::{self, Kernel};
+use super::indirect::utility::{Expander, Kernel};
 use super::indirect::{KernelPatch, MAX_PATCHES};
 use super::pipeline::MAX_VERTEX_SLOTS;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::*;
-use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 
 pub type MtlIcb = ProtocolObject<dyn MTLIndirectCommandBuffer>;
 
@@ -539,13 +538,6 @@ pub fn prep_batch_kernel() -> Result<&'static MtlComputePso, String> {
     Kernel::PrepBatch.get()
 }
 
-// A miss is remembered only for optional archive probes. A caller explicitly
-// creating a vertex expander can still populate the entry afterwards.
-type ExpanderKey = (Vec<u32>, u32, u8);
-struct Expanders(Mutex<HashMap<ExpanderKey, Option<Retained<MtlRenderPso>>>>);
-unsafe impl Send for Expanders {}
-unsafe impl Sync for Expanders {}
-
 /// The vertex-stage expander for a render pass with `rtv_formats` (DXGI)
 /// and `sample_count`: `drawPrimitives(point, 0, max_count)` with the
 /// parameters at buffer 0 encodes the commands without leaving the pass.
@@ -556,88 +548,12 @@ pub fn expander(rtv_formats: &[u32], sample_count: u32) -> Result<Retained<MtlRe
 /// Vertex-stage ICB expander (`v2 = true` selects zero-spill `aw2_ei_icb_vs_v2`
 /// under a distinct `PipelineCache` archive key).
 pub fn expander_with(rtv_formats: &[u32], sample_count: u32, v2: bool) -> Result<Retained<MtlRenderPso>, String> {
-    expander_ver(rtv_formats, sample_count, u8::from(v2))
+    Expander::draw(v2, false).get(rtv_formats, sample_count)
 }
 
 /// Fragment-aware zero-spill v3 vertex-stage ICB expander (`AW2_ICB_FAST_V3=1`).
 pub fn expander_v3(rtv_formats: &[u32], sample_count: u32) -> Result<Retained<MtlRenderPso>, String> {
-    expander_ver(rtv_formats, sample_count, 2)
-}
-
-/// In a current utility bundle the compute expansion functions are prewarmed.
-/// Prefer an in-pass expansion only if Metal can actually reopen it. On some
-/// systems rasterization-disabled vertex pipelines serialize and appear in
-/// the index but miss the archive lookup. MSL §5.11 requires a void vertex
-/// return for buffer writes. The compute kernel encodes the same commands.
-pub(super) fn draw_in_pass(
-    formats: &[u32],
-    samples: u32,
-    v2: bool,
-    v3: bool,
-) -> Result<bool, String> {
-    if !in_pass() {
-        return Ok(false);
-    }
-    if !utility::has_bundle()? {
-        return Ok(true);
-    }
-    let ver = if v3 { 2 } else { u8::from(v2) };
-    Ok(lookup_expander(formats, samples, ver, true)?.is_some())
-}
-
-fn expander_ver(rtv_formats: &[u32], sample_count: u32, ver: u8) -> Result<Retained<MtlRenderPso>, String> {
-    lookup_expander(rtv_formats, sample_count, ver, false)?.ok_or("missing ICB expander".into())
-}
-
-fn lookup_expander(
-    rtv_formats: &[u32],
-    sample_count: u32,
-    ver: u8,
-    probe: bool,
-) -> Result<Option<Retained<MtlRenderPso>>, String> {
-    static E: OnceLock<Expanders> = OnceLock::new();
-    let e = E.get_or_init(|| Expanders(Mutex::new(HashMap::new())));
-    let key = (rtv_formats.to_vec(), sample_count.max(1), ver);
-    if let Some(p) = e.0.lock().unwrap().get(&key) {
-        if probe || p.is_some() {
-            return Ok(p.clone());
-        }
-    }
-    let lib = utility::library(true)?;
-    let fn_name = utility::VERTEX[ver as usize];
-    let (label, salt) = match ver {
-        2 => ("aw2 ExecuteIndirect expander v3", "d3d12-metal ei expander v3"),
-        1 => ("aw2 ExecuteIndirect expander v2", "d3d12-metal ei expander v2"),
-        _ => ("aw2 ExecuteIndirect expander", "d3d12-metal ei expander v1"),
-    };
-    let desc = MTL4RenderPipelineDescriptor::new();
-    desc.setVertexFunctionDescriptor(Some(&super::pipeline::function_descriptor(lib, fn_name)));
-    desc.setRasterizationEnabled(false);
-    desc.setLabel(Some(&objc2_foundation::NSString::from_str(label)));
-    let ca = desc.colorAttachments();
-    for (i, f) in rtv_formats.iter().enumerate().take(8) {
-        let a = unsafe { ca.objectAtIndexedSubscript(i) };
-        a.setPixelFormat(crate::format::info(*f).mtl);
-    }
-    unsafe { desc.setRasterSampleCount(key.1 as usize) };
-    desc.setInputPrimitiveTopology(MTLPrimitiveTopologyClass::Point);
-    let mut h = dxil_metal::hash::KeyHasher::new(salt);
-    h.bytes(format!("{:?}|{}", key.0, key.1).as_bytes());
-    let cache = super::pipeline::pso_cache()?;
-    let build = || cache.render_pipeline(Some(h.finish()), &desc);
-    let pso = if probe {
-        match dxil_metal::pso_cache::run_archive_only(build) {
-            Ok(p) => p,
-            Err(reason) => {
-                log::info!(target: "d3d", "{fn_name} unavailable for {key:?} ({reason}), using GPU compute ICB expansion");
-                return Ok(e.0.lock().unwrap().entry(key).or_default().clone());
-            }
-        }
-    } else {
-        build().map_err(|e| format!("ExecuteIndirect expander: {e}"))?
-    };
-    e.0.lock().unwrap().insert(key, Some(pso.clone()));
-    Ok(Some(pso))
+    Expander::DrawV3.get(rtv_formats, sample_count)
 }
 
 /// `PORT_ICB_FAST_V3` (alias `AW2_ICB_FAST_V3`, default **on**; `=0` disables):

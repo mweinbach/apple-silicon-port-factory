@@ -864,6 +864,7 @@ pub fn bundled_source() -> String {
     src.push_str(crate::rt::kernels::SOURCE);
     src.push_str(super::indirect::SRC);
     src.push_str(super::indirect_icb::SRC);
+    src.push_str(crate::mesh::MESH_ICB_SRC);
     src
 }
 
