@@ -8,26 +8,38 @@ use d3d12_metal::{
 };
 use objc2_metal::MTLCullMode;
 
-fn pipeline() -> Arc<GraphicsPipeline> {
+#[path = "fragment/guards.rs"]
+mod checks;
+
+fn pipeline(pair: bool) -> Arc<GraphicsPipeline> {
+    let sampler = |shader_register| StaticSampler {
+        shader_register,
+        filter: 0,
+        address_u: 3,
+        address_v: 3,
+        address_w: 3,
+        ..Default::default()
+    };
     let rs = signature(
         vec![
-            Param::DescriptorTable(vec![range(Class::Srv, 0, 0, 1, 0)]),
+            Param::DescriptorTable(vec![range(Class::Srv, 0, 0, if pair { 2 } else { 1 }, 0)]),
             root(RootDescriptorKind::Cbv, 0),
         ],
-        vec![StaticSampler {
-            shader_register: 5,
-            filter: 0,
-            address_u: 3,
-            address_v: 3,
-            address_w: 3,
-            ..Default::default()
-        }],
+        if pair {
+            vec![sampler(5), sampler(3)]
+        } else {
+            vec![sampler(5)]
+        },
     );
     let mut blend = BlendDesc::default();
     blend.RenderTarget[0].RenderTargetWriteMask = 15;
     let desc = GraphicsDesc {
         vs: include_bytes!("../../../fixtures/single_slice.vs.dxil"),
-        ps: Some(include_bytes!("../../../fixtures/view_lod.sample_2d.dxil")),
+        ps: Some(if pair {
+            include_bytes!("../../../fixtures/view_lod.pairs.dxil")
+        } else {
+            include_bytes!("../../../fixtures/view_lod.sample_2d.dxil")
+        }),
         blend,
         sample_mask: u32::MAX,
         raster: RasterState {
@@ -88,13 +100,20 @@ impl Draws {
             new,
             output,
             h: heap::new(2, true, "volatile fragment inputs").unwrap(),
-            p: pipeline(),
+            p: pipeline(false),
             cb: buffer_with_flags(&cb, 0),
             ib: buffer_with_flags(&[0, 1, 2], 0),
         };
         s.bind(0, &s.old);
         s.bind(1, &s.old);
         s
+    }
+
+    fn pair(&self) -> CommandList {
+        let mut l = begin(&self.a);
+        self.draw(&mut l, false, false);
+        clear(&mut l, &self.new, COLOR);
+        l
     }
 
     fn bind(&self, i: usize, r: &Resource) {
@@ -128,8 +147,8 @@ impl Draws {
     }
 }
 
-fn ordered(q: &Queue, explicit: bool, split: bool) {
-    let f = Draws::new(q, !split);
+fn ordered(q: &Queue, explicit: bool, shrink: bool, split: bool) {
+    let f = Draws::new(q, shrink);
     let mut l = CommandList::new_for_queue(ListType::Direct).unwrap();
     l.begin(&f.a).unwrap();
     f.draw(&mut l, false, false);
@@ -139,7 +158,7 @@ fn ordered(q: &Queue, explicit: bool, split: bool) {
         f.draw(&mut l, true, true);
     }
     if let Some(d) = &depth {
-        d.encode(&mut l);
+        d.encode_replacement(&mut l, explicit);
     }
     let scaled = fx.as_ref().map(|s| s.encode(&mut l, true));
     if explicit {
@@ -177,19 +196,76 @@ fn ordered(q: &Queue, explicit: bool, split: bool) {
     }
 }
 
+// The only reader draws with an empty scissor. Check both the untouched
+// output and the result of the actual clear, even when no sample passes.
+fn empty(q: &Queue, explicit: bool) {
+    use d3d12_metal::metal::query;
+    let f = Draws::new(q, false);
+    let query = query::QueryHeap::new(query::heap_type::OCCLUSION, 1).unwrap();
+    let counts = buffer_with_flags(&[99; 4], 0);
+    let mut l = begin(&f.a);
+    clear(&mut l, &f.output, [2.; 4]);
+    l.begin_occlusion(&query, 0, false).unwrap();
+    f.draw(&mut l, true, true);
+    l.end_occlusion(&query, 0).unwrap();
+    if explicit {
+        l.aliasing_barrier(Some(&f.old), Some(&f.new));
+    }
+    clear(&mut l, &f.new, COLOR);
+    l.resolve_occlusion(&query, 0, 1, &counts, 0).unwrap();
+    let visible = snapshot(&mut l, &f.output, 4);
+    let written = snapshot(&mut l, &f.new, 4);
+    let before = WARNINGS.lock().unwrap().len();
+    execute(q, l);
+    assert_eq!(read::<4>(&counts), [0, 0, 99, 99]);
+    assert!(visible.read() == fill(&f.output, ClearValue::Float([2.; 4])));
+    assert!(written.read() == fill(&f.new, ClearValue::Float(COLOR)));
+    assert_eq!(
+        WARNINGS.lock().unwrap().len() - before,
+        usize::from(!explicit)
+    );
+}
+
 #[test]
 fn fragment_before_whole_clear() {
     cached_images(
         "handoff::clear_growth::fragment::fragment_before_whole_clear",
         |q| {
             for explicit in [true, false] {
-                ordered(q, explicit, false);
+                empty(q, explicit);
+                ordered(q, explicit, true, false);
+                ordered(q, explicit, false, false);
                 if temporal::supported() {
-                    ordered(q, explicit, true);
+                    ordered(q, explicit, false, true);
                 } else {
                     eprintln!("skipping classic temporal split (unavailable)");
                 }
             }
+            checks::run(q);
         },
     );
+}
+
+#[test]
+#[ignore = "requires Metal 4 and PORT_SHADER_COMPILER=prefer-native"]
+fn mixed_requires_barrier() {
+    assert_eq!(env::var("PORT_SHADER_COMPILER").unwrap(), "prefer-native");
+    let q = Queue::new(ListType::Direct, "mixed policy").unwrap();
+    let f = Draws::new(&q, false);
+    assert_eq!(f.p.vs.producer, ShaderProducer::NativeDxil);
+    assert_eq!(
+        f.p.ps.as_ref().unwrap().producer,
+        ShaderProducer::NativeDxil
+    );
+    // Mixed heaps cannot prove packed filtering, even for these native
+    // stages. An explicit barrier cannot supply that missing metadata.
+    for explicit in [false, true] {
+        let mut l = begin(&f.a);
+        f.draw(&mut l, false, false);
+        if explicit {
+            l.aliasing_barrier(Some(&f.old), Some(&f.new));
+        }
+        clear(&mut l, &f.new, COLOR);
+        guards::reject(&q, l, "packed texture filtering requires checked native");
+    }
 }
