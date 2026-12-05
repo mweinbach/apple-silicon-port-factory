@@ -316,6 +316,7 @@ pub(in crate::metal) fn note_texture(
 pub(in crate::metal) struct SamplerFact {
     pub comparison: bool,
     pub anisotropic: bool,
+    pub limits: Option<u32>,
     // Integral levels unchanged by the clamps, with identical spatial
     // filters before and after rebasing a one-level view to level zero.
     pub projectable: u32,
@@ -326,28 +327,48 @@ impl SamplerFact {
         self,
         access: &dxil_metal::native_dxil::ResourceAccess,
         stage: dxil_metal::ShaderStage,
-        bias: f32,
+        producer: dxil_metal::ShaderProducer,
+        metadata: u64,
     ) -> Result<(), &'static str> {
         use dxil_metal::native_dxil::SamplerLod;
+        let bias = f32::from_bits(metadata as u32);
+        let limits = (metadata >> 32) as u32;
+        if limits != 0 && self.limits != Some(limits) {
+            return Err("sampler limits disagree with the live description");
+        }
+        // Only older ordinary fragment programs could have emitted an
+        // unguarded instruction clamp. A missing bit is not evidence that
+        // the old shader checks empty intervals.
+        if access.instruction_clamp.is_none() {
+            if producer == dxil_metal::ShaderProducer::NativeDxil
+                && stage == dxil_metal::ShaderStage::Fragment && !access.comparison
+                && access.sampler_lod != SamplerLod::Explicit
+            {
+                return Err("legacy fragment sampler lacks an instruction MinLOD proof, rebuild the native shader");
+            }
+            if bias != 0. || self.anisotropic {
+                return Err("MipLODBias and anisotropy require a native sampler LOD proof");
+            }
+            return Ok(());
+        }
+        if access.sampler_lod == SamplerLod::Unknown {
+            return Err("missing native sampler LOD operation");
+        }
         // At the anisotropy limit Metal can apply bias to the minor axis
         // before limiting the ratio. D3D11.3 §7.18.11 biases the resulting
         // LOD. An 8:1 footprint, 2x sampler and +1 instruction bias on
-        // Apple9 give mip 2 where D3D needs mip 3. Older fragment and DXBC
-        // records cannot exclude that instruction.
-        if self.anisotropic
-            && (access.sampler_lod == SamplerLod::InstructionBias
-                || access.sampler_lod == SamplerLod::Unknown
-                    && stage == dxil_metal::ShaderStage::Fragment)
-        {
-            return Err("anisotropic filtering requires proof of no implicit instruction bias");
+        // Apple9 give mip 2 where D3D needs mip 3.
+        if self.anisotropic && access.sampler_lod == SamplerLod::InstructionBias {
+            return Err("anisotropic filtering cannot preserve implicit instruction bias");
         }
-        // SampleLevel and SampleCmpLevelZero add the descriptor's low word
-        // once, before the hardware clamps. Explicit gradients still require
-        // zero, including when they share this sampler with a level sample.
-        if bias != 0. && (access.sampler_lod != SamplerLod::Explicit || access.zero_bias) {
-            return Err(
-                "nonzero sampler MipLODBias requires a proven explicit level without gradients",
-            );
+        if bias != 0. && (access.zero_bias || self.anisotropic && access.sampler_lod != SamplerLod::Explicit) {
+            return Err("nonzero sampler MipLODBias with explicit gradients or implicit anisotropic filtering");
+        }
+        if (self.anisotropic || bias != 0.) && limits == 0 {
+            return Err("anisotropy or MipLODBias requires representable native sampler limits");
+        }
+        if access.instruction_clamp == Some(true) && self.anisotropic {
+            return Err("instruction MinLOD needs representable isotropic sampler limits");
         }
         Ok(())
     }
@@ -391,6 +412,7 @@ pub(in crate::metal) fn sampler_fact(d: &SamplerDesc) -> Result<SamplerFact, &'s
         Ok(SamplerFact {
             comparison,
             anisotropic: aniso && d.max_anisotropy > 1,
+            limits: dxil_metal::native_dxil::sampler::limits(d.filter, d.max_anisotropy, d.min_lod, d.max_lod),
             projectable,
         })
     }
@@ -401,7 +423,11 @@ pub(in crate::metal) fn note_sampler(d: &SamplerDesc, state: &ProtocolObject<dyn
         return;
     }
     let id = unsafe { std::mem::transmute::<MTLResourceID, u64>(state.gpuResourceID()) };
-    let slot = Slot::sampler(id, d.mip_lod_bias);
+    let slot = Slot {
+        gpu_va: id,
+        texture_view_id: 0,
+        metadata: crate::metal::views::sampler_metadata(d, registry::native_sampler_layout()),
+    };
     let fact = sampler_fact(d);
     // Metal may intern distinct D3D descriptions to the same sampler ID.
     // An approximated description must never be admitted via that collision.
@@ -412,6 +438,9 @@ pub(in crate::metal) fn note_sampler(d: &SamplerDesc, state: &ProtocolObject<dyn
         *old = match (*old, fact) {
             (Ok(mut a), Ok(b)) if a.comparison == b.comparison => {
                 a.anisotropic |= b.anisotropic;
+                if a.limits != b.limits {
+                    a.limits = None;
+                }
                 a.projectable &= b.projectable;
                 Ok(a)
             }

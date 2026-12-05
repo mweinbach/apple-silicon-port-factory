@@ -192,9 +192,14 @@ fn implicit_comparison_groups_varying_handles_and_requires_scalar_depth() {
         let mut shader = imported(FRAGMENT);
         let i = operation(&mut shader, opcode);
         i.args[clamp] = i.args[value];
-        assert!(
-            matches!(verify::check(&shader, Some(&rs)), Err(Error::Unsupported(s)) if s.contains("per-sample LOD clamp"))
-        );
+        if opcode == 64 {
+            assert!(matches!(verify::check(&shader, Some(&rs)), Err(Error::Unsupported(s)) if s.contains("per-sample LOD clamp")));
+        } else {
+            let plan = verify::check(&shader, Some(&rs)).unwrap();
+            assert!(plan.access.iter().any(|r| r.instruction_clamp == Some(true)));
+            let source = emit::source(&shader, &plan, "clamped_line").unwrap();
+            assert!(source.contains("pf_empty") && source.contains("t.tex.get_width()"));
+        }
     }
     let mut shader = imported(FRAGMENT);
     let value = operation(&mut shader, 64).result.unwrap();

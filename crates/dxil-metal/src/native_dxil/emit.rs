@@ -40,6 +40,7 @@ fn common_preamble() -> String {
 pub(super) fn preamble() -> String {
     let mut s = common_preamble();
     s.push_str(super::typed_buffer::preamble());
+    s.push_str(include_str!("texture/lod.metal"));
     s
 }
 
@@ -51,7 +52,11 @@ pub(super) fn preamble_for(plan: &Plan) -> String {
     {
         preamble()
     } else {
-        common_preamble()
+        let mut s = common_preamble();
+        if plan.access.iter().any(|r| r.kind == Kind::Sampler) {
+            s.push_str(include_str!("texture/lod.metal"));
+        }
+        s
     };
     if plan.access.iter().any(|r| r.counter) {
         s.push_str(super::memory::uav::COUNTER);

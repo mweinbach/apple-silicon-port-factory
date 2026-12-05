@@ -16,17 +16,19 @@ mod submission;
 mod validate;
 mod views;
 
+pub(super) use registry::{native_sampler_layout, BufferAddress, RecordedResource};
 pub use registry::{AliasingBarrier, IndirectBuffer};
-pub(super) use registry::{BufferAddress, RecordedResource};
 
 #[cfg(target_os = "macos")]
 pub(super) use views::sampler_fact;
 
 pub(super) use inputs::Input;
 pub(super) use record::record;
-pub use registry::{resource_heap, sampler_heap};
 pub(super) use registry::{bound_heaps, BoundHeap};
-pub(super) use registry::{enabled, note_counter, register_heap, unregister_heap, Generation, Registration};
+pub(super) use registry::{
+    enabled, note_counter, register_heap, unregister_heap, Generation, Registration,
+};
+pub use registry::{resource_heap, sampler_heap};
 #[cfg(target_os = "macos")]
 pub(super) use submission::admit;
 pub(super) use submission::{admit_observed, attach, begin};

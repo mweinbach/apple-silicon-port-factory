@@ -66,7 +66,12 @@ fn pipeline_state(s: &Snapshot, k: &Kernel) -> Result<Retained<pipeline::MtlComp
         match constants.remove(name.as_str()) {
             Some(ty) if ty as usize == declared.r#type().0 => {}
             None if !declared.required() && (k.needs_constants || !k.constants.is_empty()) => {}
-            _ => return Err(format!("missing or mistyped function constant {name} for {}", k.entry)),
+            _ => {
+                return Err(format!(
+                    "missing or mistyped function constant {name} for {}",
+                    k.entry
+                ))
+            }
         }
     }
     if let Some(name) = constants.keys().next() {
@@ -127,11 +132,22 @@ fn sampler_desc(words: [u32; 13]) -> views::SamplerDesc {
     unsafe { std::mem::transmute(words) }
 }
 
-fn entry(d: &Descriptor, images: &[Image], native_counter: bool) -> Result<[u8; ENTRY], String> {
+fn entry(
+    d: &Descriptor,
+    images: &[Image],
+    native_slot: Option<Slot>,
+) -> Result<[u8; ENTRY], String> {
     let get = |id: u32| &images[id as usize].resource;
     let e = match d {
-        Descriptor::Sampler(words) => return views::sampler_entry(&sampler_desc(*words)),
-        Descriptor::Texture { resource, view: v, metadata, .. } => {
+        Descriptor::Sampler(words) => {
+            return views::sampler_entry_for(&sampler_desc(*words), native_slot.is_some())
+        }
+        Descriptor::Texture {
+            resource,
+            view: v,
+            metadata,
+            ..
+        } => {
             let id = get(*resource)
                 .texture_view_id_swizzled(
                     MTLPixelFormat(v.format),
@@ -157,7 +173,7 @@ fn entry(d: &Descriptor, images: &[Image], native_counter: bool) -> Result<[u8; 
                         "buffer view needs {alignment}-byte alignment on replay device: {v:?}"
                     ));
                 }
-                if native_counter {
+                if native_slot.is_some_and(|s| s.psv_type == 9) {
                     // Snapshot validation proved writable identity R32Uint
                     // and the exact extent including the element bias.
                     get(t.resource)
@@ -182,12 +198,53 @@ fn entry(d: &Descriptor, images: &[Image], native_counter: bool) -> Result<[u8; 
     Ok(e.to_bytes())
 }
 
-// Compatible timing reuses one heap. Preserve the exact recorded view for
-// the reference when native needs explicit single-channel defaults.
-struct DepthSlot {
-    index: u32,
-    recorded: [u8; ENTRY],
-    native: views::Encoded,
+// Compatible timing reuses the heaps. Restore reference depth mappings
+// and sampler words before every reference submission.
+enum VariantSlot {
+    Depth {
+        index: u32,
+        recorded: [u8; ENTRY],
+        native: views::Encoded,
+    },
+    Sampler {
+        index: u32,
+        words: [u32; 13],
+        recorded: [u8; ENTRY],
+    },
+}
+
+impl VariantSlot {
+    // Restore both the bytes and the provenance checked at native submission.
+    // The previous dispatch has completed before either heap is changed.
+    fn restore(&self, heaps: &[DescriptorHeap; 2], use_native: bool) -> Result<(), String> {
+        match *self {
+            Self::Depth {
+                index,
+                recorded,
+                native,
+            } => {
+                if use_native {
+                    write_native(&heaps[0], index, Class::Srv, native)?;
+                } else {
+                    write_slot(&heaps[0], index, recorded);
+                }
+            }
+            Self::Sampler {
+                index,
+                words,
+                recorded,
+            } => {
+                if use_native {
+                    native::registered(|| unsafe {
+                        sampler_heap::write(slot_address(&heaps[1], index), &sampler_desc(words))
+                    })?;
+                } else {
+                    write_slot(&heaps[1], index, recorded);
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 fn slot_address(heap: &DescriptorHeap, index: u32) -> usize {
@@ -199,9 +256,7 @@ fn write_slot(heap: &DescriptorHeap, index: u32, bytes: [u8; ENTRY]) {
     let dst = slot_address(heap, index);
     // Private heap, populated before submission or between completed runs.
     unsafe { (dst as *mut [u8; ENTRY]).write(bytes) };
-    if heap.kind == heap_kind::CBV_SRV_UAV {
-        resource_heap::invalidate(dst, ENTRY);
-    }
+    resource_heap::invalidate(dst, ENTRY);
 }
 
 fn write_native(heap: &DescriptorHeap, index: u32, class: Class, entry: views::Encoded) -> Result<(), String> {
@@ -211,7 +266,7 @@ fn write_native(heap: &DescriptorHeap, index: u32, class: Class, entry: views::E
 
 struct Arguments {
     heaps: [DescriptorHeap; 2],
-    depth_slots: Vec<DepthSlot>,
+    variant_slots: Vec<VariantSlot>,
     root: Shared,
     state: binding::RootState,
     // Inline constants become resident CBVs under the linear ABI.
@@ -284,7 +339,7 @@ fn compatible(
         }
     }
     let heaps = heaps(count, shader.is_some())?;
-    let mut depth_slots = vec![];
+    let mut variant_slots = vec![];
     let mut state = binding::RootState::default();
     if let Some(shader) = shader {
         let Some(NativeBindings::Dxil(access)) = &shader.native_bindings else {
@@ -292,7 +347,7 @@ fn compatible(
         };
         native::samplers(s, rs, slots, access)?;
     }
-    state.set_root_signature(rs.clone())?;
+    state.set_root_signature_for(rs.clone(), shader.is_some())?;
     for (i, p) in rs.layout().parameters.iter().enumerate() {
         if matches!(p.kind, dxil_metal::RootParameterLayoutKind::Constants { .. }) {
             let values = s.root[p.offset as usize..(p.offset + p.size) as usize]
@@ -310,23 +365,36 @@ fn compatible(
             (Source::Table { parameter, offset }, Binding::Table { index, descriptor }) => {
                 let heap = &heaps[(slot.class == Class::Sampler) as usize];
                 if shader.is_none() {
-                    write_slot(heap, *index, entry(descriptor, images, false)?);
+                    write_slot(heap, *index, entry(descriptor, images, None)?);
                 } else if let Descriptor::Sampler(words) = descriptor {
                     // Validation proved the descriptor class. Keep this
                     // exact sampler even when Metal interns its ID.
-                    unsafe { sampler_heap::write(slot_address(heap, *index), &sampler_desc(*words))? };
+                    let desc = sampler_desc(*words);
+                    unsafe { sampler_heap::write(slot_address(heap, *index), &desc)? };
+                    let recorded = views::sampler_entry_for(&desc, false)?;
+                    if views::sampler_entry_for(&desc, true)? != recorded {
+                        variant_slots.push(VariantSlot::Sampler {
+                            index: *index,
+                            words: *words,
+                            recorded,
+                        });
+                    }
                 } else {
-                    let recorded = entry(descriptor, images, slot.psv_type == 9)?;
+                    let recorded = entry(descriptor, images, Some(slot))?;
                     let depth = native::single_depth(slot, descriptor);
                     let expected = match &depth {
-                        Some(d) => entry(d, images, false)?,
+                        Some(d) => entry(d, images, Some(slot))?,
                         None => recorded,
                     };
                     let native = native::recreate(s, rs, slot, descriptor, images, expected)
                         .map_err(|e| format!("{slot:?}: {e}"))?;
                     write_native(heap, *index, slot.class, native)?;
                     if depth.is_some() {
-                        depth_slots.push(DepthSlot { index: *index, recorded, native });
+                        variant_slots.push(VariantSlot::Depth {
+                            index: *index,
+                            recorded,
+                            native,
+                        });
                     }
                 }
                 state
@@ -337,8 +405,18 @@ fn compatible(
         }
     }
     // The exact root image seen by record_native_bindings is uploaded.
-    let root = Shared::upload(state.argument_image().ok_or("missing relocated root image")?)?;
-    Ok(Arguments { heaps, depth_slots, root, state, _constants: vec![] })
+    let root = Shared::upload(
+        state
+            .argument_image()
+            .ok_or("missing relocated root image")?,
+    )?;
+    Ok(Arguments {
+        heaps,
+        variant_slots,
+        root,
+        state,
+        _constants: vec![],
+    })
 }
 
 fn linear_offsets(slots: &[Slot], locations: &[ResourceLocation]) -> Result<Vec<usize>, String> {
@@ -404,14 +482,17 @@ fn linear(
     let mut constants = Vec::new();
     for ((slot, b), off) in slots.iter().zip(&s.bindings).zip(offsets) {
         let bytes = match (slot.source, b) {
-            (Source::Table { .. }, Binding::Table { descriptor, .. }) => entry(descriptor, images, false)?,
+            (Source::Table { .. }, Binding::Table { descriptor, .. }) => {
+                entry(descriptor, images, None)?
+            }
             (Source::Root(_), Binding::Root { resource, offset }) => {
                 let r = &images[*resource as usize].resource;
                 DescriptorTableEntry::buffer(r.gpu_va + offset, r.desc.Width - offset).to_bytes()
             }
-            (Source::StaticSampler(i), Binding::Embedded) => {
-                views::sampler_entry(&binding::static_sampler_desc(&rs.desc().static_samplers[i]))?
-            }
+            (Source::StaticSampler(i), Binding::Embedded) => views::sampler_entry_for(
+                &binding::static_sampler_desc(&rs.desc().static_samplers[i]),
+                false,
+            )?,
             (Source::Constants(i), Binding::Embedded) => {
                 let p = &rs.layout().parameters[i];
                 let buf = Shared::upload(&s.root[p.offset as usize..(p.offset + p.size) as usize])?;
@@ -425,7 +506,7 @@ fn linear(
     }
     Ok(Arguments {
         heaps: heaps([1, 1], false)?,
-        depth_slots: vec![],
+        variant_slots: vec![],
         state: binding::RootState::default(),
         root: Shared::upload(&flat)?,
         _constants: constants,

@@ -344,6 +344,7 @@ pub(super) fn verify(
                         texel_load: false,
                         comparison: sampler && basic & properties::COMPARISON != 0,
                         zero_bias: false,
+                        instruction_clamp: sampler.then_some(false),
                         sampler_lod: if sampler {
                             super::SamplerLod::Explicit
                         } else {

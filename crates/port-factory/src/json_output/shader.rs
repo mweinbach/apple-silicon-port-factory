@@ -381,6 +381,7 @@ fn bindings(plan: &NativeBindings) -> Value {
                 .bool("comparison", a.comparison)
                 .bool("zero_bias", a.zero_bias)
                 .str("sampler_lod", format!("{:?}", a.sampler_lod))
+                .val("instruction_clamp", a.instruction_clamp.map_or(Value::Null, Value::Bool))
                 .bool("counter", a.counter)
                 .bool("globally_coherent", a.globally_coherent)
                 .bool("raster_ordered", a.raster_ordered)
@@ -576,6 +577,7 @@ mod tests {
             comparison: false,
             zero_bias: false,
             sampler_lod: Default::default(),
+            instruction_clamp: None,
             counter: false,
             globally_coherent: false,
             raster_ordered: false,
