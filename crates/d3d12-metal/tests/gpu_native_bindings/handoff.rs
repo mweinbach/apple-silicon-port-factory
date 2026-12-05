@@ -11,6 +11,8 @@ mod color;
 mod io;
 #[path = "handoff/volume.rs"]
 mod volume;
+#[path = "handoff/witness.rs"]
+mod witness;
 
 const MISSING: &str = "without a matching aliasing barrier";
 const UAV: u32 = resource_flags::ALLOW_UNORDERED_ACCESS;
@@ -154,6 +156,7 @@ fn placed_image_submission() {
     let q = Queue::new(ListType::Direct, "placed image ordering").unwrap();
     volume::run(&q);
     color::run(&q);
+    witness::run(&q);
     let warnings = WARNINGS.lock().unwrap();
     for required in [
         "possible SRV read",
