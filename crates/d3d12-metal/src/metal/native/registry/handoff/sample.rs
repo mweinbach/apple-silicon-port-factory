@@ -117,6 +117,9 @@ impl Operation {
             keep.activity.grow_image(c.old, c.next, c.earlier)?;
         } else {
             keep.require_image_history(c.old, old, c.next, new, Scope::FullSample)?;
+            // Both the containing old span and the linked input are always
+            // protected below. Selection adds the independent clear's span.
+            keep.require_sibling_candidate(c.next.owner, std::iter::empty())?;
             keep.activity.initialize_image(c.old, c.next, c.earlier)?;
             keep.handoffs.protected.push(c.old);
         }

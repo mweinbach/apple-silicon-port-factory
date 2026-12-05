@@ -6,6 +6,8 @@ use d3d12_metal::metal::cmdlist::TargetView;
 
 #[path = "growth.rs"]
 mod growth;
+#[path = "sibling.rs"]
+mod sibling;
 
 const RESERVED: &str = "reserved by a failed or unordered submission";
 
@@ -376,4 +378,5 @@ pub(super) fn run(q: &Queue) {
     }
     failed(OLD, NEW);
     growth::run(q);
+    sibling::run(q);
 }

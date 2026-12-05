@@ -31,7 +31,7 @@ No operation can observe the extra store before the dispatch replaces it.
 The dispatch cannot read C or any alias of C. For the same inputs and
 defined shader execution, the result therefore cannot depend on the
 initialization value. Writing C would invalidate A even if the indirect
-operation did nothing. There is no need to infer a third invalidating owner.
+operation did nothing.
 
 The warnings identify the possible access, the physical overlap, the
 independent earlier write, its order, the initialization and the missing
@@ -76,12 +76,41 @@ promised. A rejected Execute publishes no handoff.
 | Every earlier contact with C was enqueued before admission of the write on A | That write invalidated C. |
 | The write was in the last submission touching A, enqueued before admission of the last fully tracked contact with C | A was written. C might still hold data, and A may itself have become invalid. |
 
-Both orders deliberately bound the accepted histories. Safety of the
+These two orders cover the ordinary proof. Safety of the
 extra initialization follows from the **current whole overwrite**. A
 delayed confirmation for an older submission cannot satisfy the second
 order. A full sampled store supplies feedback only to this proof. Neither
 that extra evidence nor the second order broadens the [other direct](NATIVE_IMAGE_HANDOFF.md)
 or [tiled](NATIVE_TILED_HANDOFF.md) cases.
+
+### An independent clear when C shrinks
+
+Sometimes the last contact with A comes after the last contact with C,
+but the confirmed write on A is from an older submission. Neither row
+above applies. In that case the renderer can check a third placement D.
+It still requires a confirmed write on A from a distinct admission that
+began before the last admission of C. Only D supplies evidence that C
+was invalidated. D must have a completed whole clear admitted strictly
+after **every** earlier enqueue of C on this queue.
+
+The [live heap walk](src/metal/native/registry/invalidation/sibling.rs)
+checks the same registration, continuity, contact and clear evidence as
+the [independent tiled history check](NATIVE_TILED_HISTORY.md). For a full
+sampled overwrite, D may cover A or fit inside C. The logical image
+dimensions must differ in the corresponding direction, even if Metal
+rounds the allocations to equal byte counts. All three images start at
+the same heap offset. A write through a non-equivalent overlapping opaque
+image invalidates the **whole** image under the
+[D3D12 aliasing rules](https://microsoft.github.io/DirectX-Specs/d3d/ResourceHeaps.html).
+This does not supply the missing alias barrier, define A's reads, or let
+the smaller clear qualify a sparse writer.
+
+The renderer retains D, protects its span along with A and B through
+diagnosis, and names all three generations in the admission warning.
+The full direct overwrite has no conditional tile report. Confirmation
+of the new store still waits for successful completion. D gains no access
+or grant. Any retirement, gap in tracking, competing use of D or stale
+clear defeats this proof.
 
 ## Range checks in both directions
 
@@ -119,6 +148,9 @@ explicit initialization, and exercises a zero indirect grid as well as useful
 indirect work. The larger images exercise both equal byte counts and a real
 extension. In the second order the test keeps the indirect operation
 empty so the expected bytes never depend on invalidated texels.
+The [independent clear cases](tests/gpu_native_bindings/handoff/sample/sibling.rs)
+check both allowed sizes, a stale clear followed by a real later clear on
+the same recording's retry, missing reader evidence and broken histories.
 Negative controls include short
 coverage, predication, broken links, incomplete and failed feedback, stale
 owners, racing queues, and an overlapping copy between wildcard barriers.

@@ -562,6 +562,12 @@ impl Pending {
                 new.diagnostic(&q, d.scope)
             )
         };
+        // A staged independent clear already passed the stricter live heap
+        // walk and reserved its own span. Keep that decision if an ordinary
+        // write callback arrived in the meantime.
+        if let Some(warning) = d.sibling_warning() {
+            return Ok(Some(warning));
+        }
         if sampled {
             let (w, reader_end, incoming_end) = old.sample_history(&new, &q).ok_or_else(missing)?;
             let order = if w.begin > incoming_end {
@@ -573,9 +579,6 @@ impl Pending {
                 "compatibility placed image reuse of owner {id:#x}. Confirmed {} on possible reader owner {:#x} (admission {}, {order}). Reader enqueue {reader_end}, incoming enqueue {incoming_end}. This proves a prior write only. The direct store replaces every destination texel. Earlier values may still reach the sampled input. No inheritance or alias grant",
                 w.kind, Arc::as_ptr(&d.before) as usize, w.begin,
             )));
-        }
-        if let Some(warning) = d.sibling_warning() {
-            return Ok(Some(warning));
         }
         let w = old.invalidates(&new, queue, d.scope).ok_or_else(missing)?;
         Ok(Some(format!(

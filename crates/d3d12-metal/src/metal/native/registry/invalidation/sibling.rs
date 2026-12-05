@@ -1,6 +1,6 @@
-//! A shrinking sparse transfer can have an earlier invalidator distinct
-//! from its last possible reader. Keep this proof separate from grants,
-//! ordinary two-owner history and full overwrites.
+//! A shrinking transfer can have an earlier invalidator distinct from
+//! its last possible reader. A tile still needs its own GPU result. A
+//! full sampled overwrite still needs its complete direct store proof.
 use super::{
     Confirmed, Demand, Operation, Pending, Pins, Queue, QueueId, Range, Registry, Resident, Scope,
     State,
@@ -61,7 +61,8 @@ struct Proof {
     writer: Arc<Resident>,
     span: Range,
     warning: String,
-    success: Arc<OnceLock<String>>,
+    // Only a tiled dispatch has a conditional notice filled by the GPU report.
+    success: Option<Arc<OnceLock<String>>>,
 }
 
 impl Pins {
@@ -137,16 +138,17 @@ fn find_clear(
     contacts: &HashMap<usize, Arc<Resident>>,
     reserved: impl Fn(usize) -> bool,
 ) -> Option<Proof> {
-    if demand.scope != Scope::Ordinary {
-        return None;
-    }
     let q = Arc::downgrade(queue);
     let old = demand.before.history.as_ref()?;
     let incoming = demand.after.history.as_ref()?;
     let (reader_write, last) = {
         let a = old.state.lock().unwrap();
         let b = incoming.state.lock().unwrap();
-        if a.invalidates(&b, queue, Scope::Ordinary).is_some() {
+        let ordinary = match demand.scope {
+            Scope::Ordinary => a.invalidates(&b, queue, Scope::Ordinary).is_some(),
+            Scope::FullSample => a.sample_history(&b, &q).is_some(),
+        };
+        if ordinary {
             return None;
         }
         a.ordered_end(&q)?;
@@ -157,13 +159,19 @@ fn find_clear(
         if !w.complete || !w.queue.ptr_eq(&q) {
             return None;
         }
+        // In the sampled case keep a distinct earlier reader admission.
+        // Its stamp is a provenance filter only. The independent clear
+        // below supplies the actual ordering against the incoming enqueue.
+        if demand.scope == Scope::FullSample && w.begin >= b.last.as_ref()?.begin {
+            return None;
+        }
         (w.begin, b.ordered_end(&q)?)
     };
     let base = demand.before.placement.as_ref()?;
+    let target = demand.after.placement.as_ref()?;
     let tracker = base.heap.placed_spans.lock().unwrap();
     // All live allocations on this private heap must be distinct,
-    // same-base, single opaque color images. Smaller dormant images are
-    // checked for contacts too, but never supply this proof.
+    // same-base, single opaque color images. Check dormant images too.
     // Reject any retirement, even after the short alias hint has aged out.
     if tracker.ever_retired {
         return None;
@@ -206,7 +214,13 @@ fn find_clear(
         if contacts.contains_key(&id) || reserved(id) {
             return None;
         }
-        if *hi < base.span.1 || !old.image.replaces(h.image) {
+        // A complete clear on a non-equivalent opaque placement invalidates
+        // the entire overlapping image, even if it writes a proper subset of
+        // the physical bytes. Only a full sampled overwrite can use a smaller
+        // clear here. Sparse writers still require a larger covering image.
+        let larger = *hi >= base.span.1 && old.image.replaces(h.image);
+        let smaller = *hi <= target.span.1 && h.image.replaces(incoming.image);
+        if !larger && !(demand.scope == Scope::FullSample && smaller) {
             continue;
         }
         let state = h.state.lock().unwrap();
@@ -217,14 +231,23 @@ fn find_clear(
             continue;
         }
         latest = w.begin;
-        result = Some(Proof {
-            writer: owner.clone(),
-            span: p.range(id),
-            warning: format!(
+        let warning = match demand.scope {
+            Scope::Ordinary => format!(
                 "A different overlapping placement invalidated the incoming image. Confirmed {} on larger owner {id:#x} {:?} [{lo:#x},{hi:#x}) {:?}, admission {} after incoming enqueue {last} on this queue. The earlier reader write at admission {reader_write} supplies history only. No write inferred from the possible reader. No data inheritance or alias grant",
                 w.kind, owner.generation, h.image, w.begin,
             ),
-            success: Arc::new(OnceLock::new()),
+            Scope::FullSample => format!(
+                "compatibility placed image reuse for full sampled overwrite. A whole clear on a different placement invalidated incoming owner {:p} {:?}. Confirmed {} on {} owner {id:#x} {:?} [{lo:#x},{hi:#x}) {:?}, admission {} after incoming enqueue {last} on this queue. Possible reader owner {:p} {:?} has a confirmed write at admission {reader_write} for provenance only. Its reads may have no defined value. The direct store replaces every destination texel. No inheritance or alias grant",
+                Arc::as_ptr(&demand.after), demand.after.generation, w.kind,
+                if larger { "larger" } else { "smaller" }, owner.generation, h.image, w.begin,
+                Arc::as_ptr(&demand.before), demand.before.generation,
+            ),
+        };
+        result = Some(Proof {
+            writer: owner.clone(),
+            span: p.range(id),
+            warning,
+            success: (demand.scope == Scope::Ordinary).then(|| Arc::new(OnceLock::new())),
         });
     }
     if !pair.0 || !pair.1 {
@@ -254,13 +277,13 @@ impl Pending {
         &self,
         id: usize,
     ) -> Option<Arc<OnceLock<String>>> {
-        Some(self.demands.get(&id)?.proof()?.success.clone())
+        self.demands.get(&id)?.proof()?.success.clone()
     }
 
     pub(super) fn sibling_notices(&self) -> Vec<Arc<OnceLock<String>>> {
         self.demands
             .values()
-            .filter_map(|d| Some(d.proof()?.success.clone()))
+            .filter_map(|d| d.proof()?.success.clone())
             .collect()
     }
 }
