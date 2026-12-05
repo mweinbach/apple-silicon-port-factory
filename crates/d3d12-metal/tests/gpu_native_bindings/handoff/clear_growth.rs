@@ -15,6 +15,7 @@ mod guards;
 mod lifetime;
 #[path = "clear_growth/render_load.rs"]
 mod render_load;
+pub(super) use render_load::with_ordered_neighbors;
 #[path = "clear_growth/temporal.rs"]
 mod temporal;
 

@@ -55,7 +55,7 @@ fn confirm(q: &Queue, control: Case) {
     assert_eq!(q.take_submission_error(), None);
 }
 
-fn with_feedback(q: &Queue, mut l: CommandList) {
+pub(super) fn with_feedback(q: &Queue, mut l: CommandList) {
     let control = append_control(q, &mut l);
     execute(q, l);
     confirm(q, control);
