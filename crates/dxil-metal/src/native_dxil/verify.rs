@@ -9,7 +9,21 @@ use super::{
 };
 use crate::{DescriptorRangeType as Class, RootSignature};
 
+/// Only the original, fully checked function can introduce a choice.
+/// Rewrites and final emission must prove every remaining unmarked edge.
+pub(super) fn prepare(ir: &mut Shader, root: Option<&RootSignature>) -> Result<Plan> {
+    let plan = ordinary(ir, root)?;
+    super::guards::refine(ir, &plan)?;
+    Ok(plan)
+}
+
 pub(super) fn check(ir: &Shader, root: Option<&RootSignature>) -> Result<Plan> {
+    let plan = ordinary(ir, root)?;
+    super::guards::verify(ir)?;
+    Ok(plan)
+}
+
+fn ordinary(ir: &Shader, root: Option<&RootSignature>) -> Result<Plan> {
     let visibility = if ir.geometry.is_some() {
         4
     } else if let Some(t) = &ir.tessellation {
@@ -31,7 +45,8 @@ pub(super) fn check(ir: &Shader, root: Option<&RootSignature>) -> Result<Plan> {
 }
 
 /// Stage-specific operations and bindings still pass through the common
-/// dominance, edge, operand and resource-result checks.
+/// dominance, operand and resource-result checks. The caller must then
+/// check the edge proof for its stage.
 pub(super) fn check_with(
     ir: &Shader,
     mut plan: Plan,
@@ -65,7 +80,6 @@ pub(super) fn check_with(
         super::memory::uav::verify_publication(ir, &plan)?;
     }
     super::ray_query::verify_queries(ir, &reachable)?;
-    super::guards::verify(ir)?;
     super::wave::check_layout(ir)?;
     super::texture::check_sampling(ir, &plan, root)?;
     let mut lanes = vec![15u32; ir.values.len()];

@@ -120,6 +120,7 @@ fn tessellation_pattern_against_d3d() {
     let k = g.native(&Translation {
         msl: format!("{source}\n{PROBE}"),
         source_entry: "probe".into(),
+        phi_refinements: vec![],
         optimizations: vec![],
         access: vec![],
         reflection: ShaderReflection {

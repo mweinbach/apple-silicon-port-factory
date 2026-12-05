@@ -31,6 +31,7 @@ mod wave;
 
 pub use arrays::RootIndex;
 pub use bindings::{Binding, ResourceAccess, ResourceKind};
+pub use guards::PhiRefinement;
 pub use load_components::compute_texture_load_components;
 pub use memory::uav::CounterView;
 pub use optimize::{Optimization, Passes};
@@ -96,6 +97,9 @@ pub struct Translation {
     /// non-aliasing, residency, descriptor stability or barrier elision.
     pub access: Vec<ResourceAccess>,
     pub source_entry: String,
+    /// Explicit incoming values the source proof could not exclude. Includes
+    /// linked bodies (in particular the hull patch-constant function).
+    pub phi_refinements: Vec<PhiRefinement>,
     /// Ordered explanations of the optional changes applied to checked SSA.
     pub optimizations: Vec<Optimization>,
 }
@@ -106,6 +110,24 @@ pub struct Translation {
 /// [`ComputeWaveRequirement::from_dxil`] for this same input.
 pub fn translate(req: &CompileRequest<'_>) -> Result<Translation> {
     translate_with_passes(req, Passes::default())
+}
+
+/// Inspect the same accepted request as [translate], including all linked
+/// bodies. Pure source analysis, with no device, toolchain, cache or policy IO.
+/// Empty means the original edge proof succeeded for every missing input.
+pub fn phi_refinements(req: &CompileRequest<'_>) -> Result<Vec<PhiRefinement>> {
+    Ok(translate(req)?.phi_refinements)
+}
+
+/// Diagnose requests for which no explicit unspecified PHI input may reach
+/// an observation. This additional source proof makes no claim of bitwise
+/// agreement with another compiler.
+pub fn translate_strict(req: &CompileRequest<'_>) -> Result<Translation> {
+    let t = translate(req)?;
+    if let Some(edge) = t.phi_refinements.first() {
+        return Err(unsupported(&edge.reason).at(&edge.entry));
+    }
+    Ok(t)
 }
 
 /// Same importer, verification, ABI and emitter, without optional passes.
@@ -300,6 +322,7 @@ fn compile(
         },
         access: plan.access,
         source_entry: ir.entry,
+        phi_refinements: ir.refined.into_values().collect(),
         optimizations,
     })
 }
@@ -312,7 +335,7 @@ fn lower(
     passes: Passes,
     mut dumps: Option<&mut (String, String)>,
 ) -> Result<(bindings::Plan, Vec<Optimization>)> {
-    let mut plan = verify::check(ir, req.root_signature)?;
+    let mut plan = verify::prepare(ir, req.root_signature)?;
     if let Some(d) = dumps.as_deref_mut() {
         d.0.push_str(&ir.dump());
     }

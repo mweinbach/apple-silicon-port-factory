@@ -388,6 +388,7 @@ pub(super) fn translate(
         optimizations,
         access: plan.access,
         source_entry: ir.entry.clone(),
+        phi_refinements: ir.refined.values().cloned().collect(),
     })
 }
 

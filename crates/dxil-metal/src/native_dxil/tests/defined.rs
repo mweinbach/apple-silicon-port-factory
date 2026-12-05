@@ -6,6 +6,8 @@ pub(super) const CARRY: &[u8] = include_bytes!("../fixtures/guard_carry.dxil");
 pub(super) const PUBLISH: &[u8] = include_bytes!("../fixtures/guard_publish.dxil");
 pub(super) const PICK: &[u8] = include_bytes!("../fixtures/guard_pick.dxil");
 pub(super) const TINT: &[u8] = include_bytes!("../fixtures/guard_tint.dxil");
+pub(super) const OPEN_FLAGS: &[u8] = include_bytes!("../fixtures/guard_open_flags.dxil");
+pub(super) const OPEN_SELECTOR: &[u8] = include_bytes!("../fixtures/guard_open_selector.dxil");
 
 fn declined(ir: &Shader) {
     match verify::check(ir, Some(&guard_root())) {
@@ -13,6 +15,15 @@ fn declined(ir: &Shader) {
         Err(e) => panic!("unexpected diagnostic: {e}"),
         Ok(_) => panic!("accepted an observable or unproved phi"),
     }
+}
+
+fn cannot_refine(mut ir: Shader, why: &str) {
+    match verify::prepare(&mut ir, Some(&guard_root())) {
+        Err(e) if e.to_string().contains(why) => (),
+        Err(e) => panic!("expected {why}, got {e}"),
+        Ok(_) => panic!("missed {why}"),
+    }
+    assert!(ir.refined.is_empty());
 }
 
 fn find(ir: &mut Shader, f: impl Fn(&Inst) -> bool) -> &mut Inst {
@@ -29,6 +40,7 @@ fn codegen_uses_the_proof_on_both_paths() {
     let opts = CompileOptions::default();
     for bytes in [CARRY, PUBLISH, PICK, TINT] {
         let req = CompileRequest::new(bytes, Some(&rs), &opts);
+        assert!(translate_strict(&req).unwrap().phi_refinements.is_empty());
         for t in [
             translate_unoptimized(&req).unwrap(),
             translate(&req).unwrap(),
@@ -58,7 +70,7 @@ fn compile_guarded_libraries() {
     let opts = CompileOptions::default();
     for target in [MetalTarget::macos(27, 0), MetalTarget::ios(26, 0)] {
         let tools = MetalToolchain::discover(target).unwrap();
-        for bytes in [CARRY, PUBLISH, PICK, TINT] {
+        for bytes in [CARRY, PUBLISH, PICK, TINT, OPEN_FLAGS, OPEN_SELECTOR] {
             let req = CompileRequest::new(bytes, Some(&rs), &opts);
             for t in [
                 translate_unoptimized(&req).unwrap(),
@@ -72,21 +84,72 @@ fn compile_guarded_libraries() {
 }
 
 #[test]
-fn open_input_domains_decline_in_both_modes_at_the_observation() {
-    // flags == 3 and mode == 3.0 are each ordinary inputs. Neither shape
-    // admits a default value, even when an application usually avoids it.
+fn open_input_domains_record_the_choice_in_both_modes() {
+    // Flags 3 and mode 3 are ordinary inputs. Only their explicit missing
+    // operands permit a choice. Strict analysis must still diagnose them.
     let rs = guard_root();
     let opts = CompileOptions::default();
-    for bytes in [
-        &include_bytes!("../fixtures/guard_open_flags.dxil")[..],
-        &include_bytes!("../fixtures/guard_open_selector.dxil")[..],
-    ] {
+    for bytes in [OPEN_FLAGS, OPEN_SELECTOR] {
         let req = CompileRequest::new(bytes, Some(&rs), &opts);
-        for t in [translate_unoptimized(&req), translate(&req)] {
-            assert!(matches!(t, Err(Error::Unsupported(e))
-                if e.contains("possibly live undef") && e.contains("may reach dx.op.rawBufferStore")));
+        let report = phi_refinements(&req).unwrap();
+        assert_eq!(report.len(), 1);
+        let edge = &report[0];
+        assert_eq!((edge.ty, edge.bits), ("float", 0));
+        assert!(edge.reason.contains("may reach dx.op.rawBufferStore"));
+        assert_eq!(
+            crate::native::translate_for_dispatch(&req)
+                .unwrap()
+                .phi_refinements,
+            report
+        );
+        assert!(matches!(translate_strict(&req), Err(Error::Unsupported(e))
+            if e.contains("possibly live undef") && e.contains(&edge.reason)));
+        for t in [
+            translate_unoptimized(&req).unwrap(),
+            translate(&req).unwrap(),
+        ] {
+            assert_eq!(t.phi_refinements, report);
+            assert_eq!(t.source_entry, edge.entry);
+            assert!(t.msl.contains(&format!(
+                "const auto next{} = as_type<float>(0x00000000u);",
+                edge.phi
+            )));
+            assert!(t.msl.contains("pf_store("));
         }
     }
+}
+
+#[test]
+fn refinement_requires_an_explicit_well_typed_phi() {
+    let mut ir = imported(OPEN_SELECTOR);
+    let undef = ir.values.len();
+    ir.values.push(Value {
+        ty: ir::FLOAT,
+        data: Data::Undef,
+    });
+    find(&mut ir, |i| matches!(i.op, Op::Binary { code: 2, .. })).args[0] = undef;
+    cannot_refine(ir, "live undef");
+
+    let mut ir = imported(OPEN_SELECTOR);
+    let bad = ir.values.len();
+    ir.values.push(Value {
+        ty: ir::UINT,
+        data: Data::Undef,
+    });
+    find(&mut ir, |i| matches!(i.op, Op::Phi(_))).args[0] = bad;
+    cannot_refine(ir, "operand type mismatch");
+
+    let mut ir = imported(GUARD);
+    let bad = ir.values.len();
+    ir.values.push(Value {
+        ty: ir::BOOL,
+        data: Data::Undef,
+    });
+    let Exit::Branch { cond, .. } = &mut ir.blocks[0].exit else {
+        panic!()
+    };
+    *cond = bad;
+    cannot_refine(ir, "live undef");
 }
 
 #[test]
@@ -104,10 +167,13 @@ fn pixel_masks_prove_only_the_bits_fixed_on_this_edge() {
         let t = translate(&CompileRequest::new(MASKED, Some(&rs), &opts)).unwrap();
         assert!(t.msl.contains("unobserved phi copies"));
         // x == 7 skips the load but selects its value using an independent bit.
-        assert!(
-            matches!(translate(&CompileRequest::new(OPEN, Some(&rs), &opts)),
-            Err(Error::Unsupported(e)) if e.contains("possibly live undef") && e.contains("may reach dx.op.storeOutput"))
-        );
+        assert!(t.phi_refinements.is_empty());
+        let req = CompileRequest::new(OPEN, Some(&rs), &opts);
+        assert!(matches!(translate_strict(&req),
+            Err(Error::Unsupported(e)) if e.contains("possibly live undef") && e.contains("may reach dx.op.storeOutput")));
+        let t = translate(&req).unwrap();
+        assert_eq!(t.phi_refinements.len(), 1);
+        assert!(t.msl.contains("Explicit undef"));
     }
 }
 
@@ -191,8 +257,18 @@ fn reprove_each_iteration_and_every_observation() {
     // the resulting value is consumed only by an unselected arm.
     for code in [3, 7] {
         let mut ir = imported(CARRY);
-        find(&mut ir, |i| i.result == Some(add)).op = Op::Binary { code, flags: 0 };
+        let op = find(&mut ir, |i| i.result == Some(add));
+        op.op = Op::Binary { code, flags: 0 };
+        op.args[1] = old;
         declined(&ir);
+        cannot_refine(
+            ir,
+            if code == 3 {
+                "unsafe integer division"
+            } else {
+                "unbounded shift"
+            },
+        );
     }
     let mut ir = imported(CARRY);
     find(&mut ir, |i| matches!(i.op, Op::Select))
@@ -306,6 +382,14 @@ fn a_switch_must_cover_the_entire_proved_domain() {
         .push(i.args[pred.iter().position(|&p| p == 0).unwrap()]);
     pred.push(0);
     declined(&ir);
+    verify::prepare(&mut ir, Some(&guard_root())).unwrap();
+    assert_eq!(ir.refined.len(), 1);
+    let i = &ir.blocks[target].code[0];
+    let Op::Phi(pred) = &i.op else { panic!() };
+    assert_eq!(
+        i.args[pred.iter().position(|&p| p == 0).unwrap()],
+        *i.args.last().unwrap()
+    );
 }
 
 #[test]

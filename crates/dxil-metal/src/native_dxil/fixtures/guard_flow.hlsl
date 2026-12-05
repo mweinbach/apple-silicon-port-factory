@@ -2,7 +2,8 @@
 // dxc -T cs_6_6 -E Carry -validator-version 1.7 -Qstrip_debug -Qstrip_reflect -Fo guard_carry.dxil guard_flow.hlsl
 // The other entry/output pairs are Publish/guard_publish, Pick/guard_pick,
 // Tint/guard_tint, OpenFlags/guard_open_flags and OpenSelector/guard_open_selector.
-// The last two are rejection tests. Never dispatch them.
+// The last two exercise explicit undef inputs. Only compare defined lanes
+// across compilers. The strict proof must still decline both entries.
 StructuredBuffer<uint> src : register(t0);
 RWStructuredBuffer<uint> dst : register(u0);
 
@@ -63,8 +64,7 @@ void Tint(uint lane : SV_DispatchThreadID)
     dst[2 * lane + 1] = ((flags & 1) == 0) ? asuint(tint) : 19;
 }
 
-// Negative control only. A fourth run-time selector reaches an undefined
-// output, so neither compiler mode may produce this kernel.
+// Any other selector reaches an unspecified PHI input.
 [numthreads(8, 1, 1)]
 void OpenSelector(uint lane : SV_DispatchThreadID)
 {
@@ -76,7 +76,7 @@ void OpenSelector(uint lane : SV_DispatchThreadID)
     dst[lane] = asuint(x * 0.5);
 }
 
-// Negative control only. Both bits can be set in the same word.
+// Both bits can be set in the same word.
 [numthreads(8, 1, 1)]
 void OpenFlags(uint lane : SV_DispatchThreadID)
 {

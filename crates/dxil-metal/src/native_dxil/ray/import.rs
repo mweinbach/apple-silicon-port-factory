@@ -522,6 +522,9 @@ pub(super) fn read(
             ops.insert((i.loc.block, i.loc.instruction), op);
             Ok(true)
         })?;
+        // Linked ray records share caller storage across exports. Keep the
+        // strict edge proof until choices can be tracked across those calls.
+        super::super::guards::verify(ir)?;
         if plan.access.len() != local.len() {
             return Err(invalid("unresolved global or local ray binding scope"));
         }

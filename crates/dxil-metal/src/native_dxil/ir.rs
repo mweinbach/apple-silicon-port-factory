@@ -194,6 +194,10 @@ pub(super) struct Shader {
     pub resources: Vec<Resource>,
     pub globals: std::collections::BTreeMap<Id, super::memory::Global>,
     pub values: Vec<Value>,
+    /// Private copies of explicit undef constants used only by the indicated
+    /// PHI. Still unknown to folding, bounds, alias and convergence analysis.
+    /// Fresh value IDs survive block renumbering and preserve source provenance.
+    pub refined: std::collections::BTreeMap<Id, super::PhiRefinement>,
     pub blocks: Vec<Block>,
 }
 

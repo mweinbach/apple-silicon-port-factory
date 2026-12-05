@@ -164,6 +164,13 @@ impl Lanes {
 
     fn rearrange(&mut self, r: &mut Import, i: &Inst, op: &Vector) -> Result<()> {
         let dst = i.result.ok_or_else(|| invalid("void vector operation"))?;
+        // Check the raw operand before erasing the rearrangement. Otherwise
+        // an illegal undef could look like a legal missing input to a PHI.
+        for (n, &id) in i.args.iter().enumerate() {
+            if r.ir.undef(id) && !matches!((op, n), (Vector::Insert, 0) | (Vector::Shuffle, 1)) {
+                return Err(unsupported("illegal undef vector operand"));
+            }
+        }
         let a = &self.ids[&i.args[0]];
         match op {
             Vector::Extract => {

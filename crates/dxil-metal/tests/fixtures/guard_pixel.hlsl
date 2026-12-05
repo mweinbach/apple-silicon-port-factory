@@ -1,6 +1,6 @@
 // Compile both entries with DXC, e.g.
 // dxc -T ps_6_6 -E Masked -validator-version 1.7 -Qstrip_debug -Qstrip_reflect -Fo guard_masked.ps.dxil guard_pixel.hlsl
-// Compile Open as guard_open.ps.dxil. It is a rejection test only. Never draw with it.
+// Compile Open as guard_open.ps.dxil. At x == 7 its red input is unspecified.
 Texture2D<float4> source : register(t3, space1);
 struct Colors {
     float4 color : SV_Target0;
