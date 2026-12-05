@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+"""Exercise the built CLI and its fixtures without a game or destination GPU."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+
+# File, expected producer, arguments for shader-convert. Direct3D and desktop
+# OpenGL also have a runtime request key and an exportable cache record.
+CASES = [
+    ("sample.dxil", "native-dxil", "native --root sample.root --stage compute --entry main"),
+    ("guard.dxil", "native-dxil", "native --root guard.root --entry Guard"),
+    ("group.dxbc", "native-dxbc", "native --stage cs --linear"),
+    ("pixel.pso", "native-sm1-3", "native --stage ps"),
+    ("desktop-vs.glsl", "naga", "opengl --stage vertex"),
+    ("desktop-fs.glsl", "naga", "opengl --stage fragment"),
+    ("desktop-cs.glsl", "naga", "opengl --stage compute"),
+    (
+        "store.spv",
+        "naga",
+        "naga --entry main --constant 11=13 --bind 0:3=buffer:2 "
+        "--bind 0:7=buffer:6 --push-buffer 15",
+    ),
+    ("store.wgsl", "naga", "naga --entry store --constant value=12 --bind 1:2=buffer:5"),
+    ("store.comp", "naga", "naga --bind 0:1=buffer:3"),
+    ("functions.metal", "msl", "metal --entry increment"),
+]
+
+
+def convert(tool, src, env, *args):
+    result = subprocess.run(
+        [tool, "shader-convert", *args, "--json"],
+        cwd=src,
+        env=env,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    if result.returncode:
+        raise SystemExit(result.stdout or f"shader-convert exited with {result.returncode}")
+    return json.loads(result.stdout)["data"]
+
+
+def check_target(tool, src, work, env, sdk, target):
+    build = dict(env, PORT_SHADER_CACHE=str(work / "cache"), PORT_SHADER_BACKEND="inprocess")
+    absent = str(work / "absent")
+    replay = dict(
+        build,
+        PORT_SHADER_BACKEND="cache-only",
+        PATH=absent,
+        PORT_SHADERD=absent,
+        METAL_IRCONVERTER_DYLIB=absent,
+        AW2_DXILCONV=absent,
+    )
+    expected = {"sdk": sdk, "deployment": target.rsplit("-", 1)[1]}
+    hits = 0
+    for name, producer, flags in CASES:
+        compiler, *options = flags.split()
+        request = [name, "--compiler", compiler, *options, "--target", target]
+        runtime = compiler in ("native", "opengl")
+        lib = work / (name + ".metallib")
+        record = work / (name + ".aw2s")
+        export = ["--aw2s-out", record] if runtime else []
+        print(f"Checking {target} {name}", flush=True)
+        built = convert(tool, src, build, *request, "--out", lib, *export)
+        if built["action"] != "compile" or not built["converted"]:
+            raise SystemExit(f"Expected a fresh build for {name}")
+        if built["producer"] != producer or built["library_target"] != expected:
+            raise SystemExit(
+                f"Unexpected build for {name}: {built['producer']} {built['library_target']}"
+            )
+        original = lib.read_bytes()
+        if not original.startswith(b"MTLB") or len(original) != built["metallib_bytes"]:
+            raise SystemExit(f"Invalid library for {name}")
+        copy = work / (name + ".copy")
+        read = convert(
+            tool,
+            src,
+            replay,
+            record if runtime else lib,
+            "--entry",
+            built["reflection"]["metal_entry"],
+            "--out",
+            copy,
+        )
+        if read["library_target"] != expected or copy.read_bytes() != original:
+            raise SystemExit(f"Library extraction changed the target or bytes for {name}")
+        if runtime:
+            cached = work / (name + ".cached")
+            hit = convert(tool, src, replay, *request, "--out", cached)
+            if (
+                hit["action"] != "cache-hit"
+                or hit["converted"]
+                or hit["producer"] != producer
+                or hit["library_target"] != expected
+                or cached.read_bytes() != original
+            ):
+                raise SystemExit(f"Cache-only request did not reproduce {name}")
+            hits += 1
+    print(f"{target} passed {len(CASES)} library checks and {hits} cache-only requests")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("kit", type=Path, help="directory written by build_shader_kit.sh")
+    parser.add_argument(
+        "--include-ios", action="store_true", help="also compile for device and Simulator"
+    )
+    args = parser.parse_args()
+    kit = args.kit.resolve()
+    targets = [("macosx", "macos-27.0")]
+    if args.include_ios:
+        targets.extend([("iphoneos", "ios-26.0"), ("iphonesimulator", "ios-simulator-26.0")])
+
+    # Exercise only the new fixture cache even inside a configured player shell.
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("PORT_", "AW2_"))}
+    env.update(PORT_SHADER_CACHE_FALLBACK="0", PORT_SHADER_MANIFEST="0", PORT_PSO_MANIFEST="0")
+    with tempfile.TemporaryDirectory(prefix="shader-kit-") as tmp:
+        root = Path(tmp).resolve()
+        src = root / "src"
+        subprocess.run([kit / "shader_inputs", src], env=env, check=True)
+        for sdk, target in targets:
+            work = root / target
+            work.mkdir()
+            check_target(kit / "port-factory", src, work, env, sdk, target)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, subprocess.CalledProcessError) as error:
+        raise SystemExit(str(error)) from error

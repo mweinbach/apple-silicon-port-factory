@@ -24,7 +24,14 @@ scripts/build_shader_kit.sh out/shader-kit
 bin="$PWD/out/shader-kit"
 (cd "$bin" && shasum -a 256 -c SHA256SUMS)
 "$bin/port-factory" shader-convert --help
+python3 scripts/check_shader_kit.py "$bin"
 ```
+
+The [check](../scripts/check_shader_kit.py) builds 11 project fixtures and
+compares the extracted libraries byte for byte. It also repeats seven Direct3D
+and OpenGL requests in fresh cache-only processes with an empty tool search
+path. Add `--include-ios` to repeat for iOS 26 and Simulator with both SDKs
+installed. This checks target metadata and library bytes without a GPU draw.
 
 | Tool | Use |
 | --- | --- |
@@ -37,8 +44,9 @@ bin="$PWD/out/shader-kit"
 
 Keep the checkout for packaging and the measurement review scripts. The tool
 directory contains no game data, converter libraries or Apple SDKs. Install
-the [build dependencies](WHATS_NEEDED.md) for the paths you use. If several
-builds are available, set `PORT_RUNNER` and `PORT_SHADERD` to the matching
+the [build dependencies](WHATS_NEEDED.md) for the paths you use. If you move the tools, set
+`PORT_FACTORY_WORKSPACE` to the absolute path of the matching checkout for
+workspace commands. If several builds are available, set `PORT_RUNNER` and `PORT_SHADERD` to the matching
 binaries before invoking workspace tools. The signed app builder rebuilds the
 player from source. Keep that checkout on the same compiler revision.
 
@@ -62,17 +70,14 @@ For independent comparisons retain an explicit MSC build. The optional
 
 ## Try a shader without a game
 
-Run from the repository root on an Apple Silicon Mac. Use a fresh directory so
-an older cache cannot hide a missing input. This example uses project fixtures.
-With the release tools above, keep that `bin` value and start at `work=$(mktemp -d)`.
+Use the release directory from the build step. This example writes project
+fixtures and starts with an empty cache so earlier builds cannot mask a missing
+input. Change `bin` if you chose a different destination.
 
 ```sh
-export CARGO_TARGET_DIR="$PWD/target"
-cargo build --locked --target aarch64-apple-darwin -p port-factory \
-  --bin port-factory --example shader_inputs
-bin="$CARGO_TARGET_DIR/aarch64-apple-darwin/debug"
+bin="$PWD/out/shader-kit"
 work=$(mktemp -d)
-"$bin/examples/shader_inputs" "$work/src"
+"$bin/shader_inputs" "$work/src"
 export PORT_SHADER_CACHE="$work/cache" PORT_SHADER_CACHE_FALLBACK=0
 export PORT_SHADER_BACKEND=inprocess
 "$bin/port-factory" shader-inspect "$work/src/sample.dxil" --json
@@ -80,6 +85,15 @@ export PORT_SHADER_BACKEND=inprocess
   --root-signature "$work/src/sample.root" --stage compute --entry main \
   --msl-out "$work/sample.metal" --out "$work/sample.metallib" \
   --aw2s-out "$work/sample.aw2s" --reflection-out "$work/sample.json" --json
+```
+
+For a development build, use the following Cargo command. The two binaries
+then live under `debug/port-factory` and `debug/examples/shader_inputs` in the
+target directory for `aarch64-apple-darwin`. Adjust both paths in the example.
+
+```sh
+cargo build --locked --target aarch64-apple-darwin -p port-factory \
+  --bin port-factory --example shader_inputs
 ```
 
 Use `--msl-only` to inspect supported source lowering without compiling a
