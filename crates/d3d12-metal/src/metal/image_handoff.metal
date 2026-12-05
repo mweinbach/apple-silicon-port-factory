@@ -60,18 +60,8 @@ struct PFImageTiles {
     const device uint *tiles;
 };
 
-kernel void port_check_image_tiles_v1(device PFImageTiles &p [[buffer(0)]],
-                                      uint lane [[thread_index_in_threadgroup]]) {
-    threadgroup uint2 first[64];
-    uint3 g = uint3(p.args[0], p.args[1], p.args[2]);
-    if (!p.enabled) {
-        if (lane == 0) {
-            p.counts[0] = g.x;
-            p.counts[1] = g.y;
-            p.counts[2] = g.z;
-        }
-        return;
-    }
+inline void pf_positive_tiles(device PFImageTiles &p, uint3 g, uint lane,
+                              threadgroup uint2 *first) {
     bool valid = g.x > 0 && g.x <= 65535 && g.y == 1 && g.z == 1 && g.x <= p.capacity;
     uint2 hit = uint2(~0u, 0u);
     if (valid) {
@@ -105,4 +95,61 @@ kernel void port_check_image_tiles_v1(device PFImageTiles &p [[buffer(0)]],
     p.counts[1] = g.y;
     p.counts[2] = g.z;
     p.status = 1;
+}
+
+kernel void port_check_image_tiles_v1(device PFImageTiles &p [[buffer(0)]],
+                                      uint lane [[thread_index_in_threadgroup]]) {
+    threadgroup uint2 first[64];
+    uint3 g = uint3(p.args[0], p.args[1], p.args[2]);
+    if (!p.enabled) {
+        if (lane == 0) {
+            p.counts[0] = g.x;
+            p.counts[1] = g.y;
+            p.counts[2] = g.z;
+        }
+        return;
+    }
+    pf_positive_tiles(p, g, lane, first);
+}
+
+// Each invocation of the checker observes only its own command. A queue
+// dependency orders the second checker after the first check, optional
+// discard and original dispatch. The previous result is private and stays
+// live even when both commands read the same mutable argument address.
+struct PFImagePair {
+    uint mode; // 0 forward, 1 require empty, 2 writer, 3 dependent reader
+    uint reserved;
+    const device PFImageTiles *writer;
+    PFImageTiles task;
+};
+
+kernel void port_check_image_pair_v1(device PFImagePair &pair [[buffer(0)]],
+                                     uint lane [[thread_index_in_threadgroup]]) {
+    threadgroup uint2 first[64];
+    device PFImageTiles &p = pair.task;
+    uint3 g = uint3(p.args[0], p.args[1], p.args[2]);
+    bool empty = all(g <= 65535u) && any(g == 0u);
+    if (pair.mode == 2 && !empty) {
+        pf_positive_tiles(p, g, lane, first);
+        return;
+    }
+    if (lane != 0) return;
+    p.observed[0] = g.x;
+    p.observed[1] = g.y;
+    p.observed[2] = g.z;
+    // Both grids and status start closed. A missing, failed or unknown
+    // predecessor cannot open even the reader. Zero takes no ownership.
+    uint prior = pair.mode == 3 && pair.writer ? pair.writer->status : 0u;
+    if (pair.mode == 0 || (pair.mode == 3 && prior == 1 && g.x > 0 &&
+                          g.x <= 65535u && g.x <= p.capacity && g.y == 1 && g.z == 1)) {
+        p.counts[0] = g.x;
+        p.counts[1] = g.y;
+        p.counts[2] = g.z;
+        p.status = 5;
+    } else if (empty && (pair.mode == 1 || pair.mode == 2 ||
+                         (pair.mode == 3 && (prior == 1 || prior == 4)))) {
+        p.status = 4;
+    } else {
+        p.status = 2;
+    }
 }

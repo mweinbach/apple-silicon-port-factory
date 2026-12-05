@@ -1013,17 +1013,28 @@ pub(super) fn handoff_kernels() -> Result<Option<&'static [Retained<MtlComputePs
 /// usable, and never substitute a locally compiled checker for a missing
 /// sealed entry.
 pub(super) fn tile_kernel() -> Result<Option<&'static MtlComputePso>, String> {
-    const NAME: &str = "port_check_image_tiles_v1";
-    let k = kernels();
-    k.tiles.get_or_init(|| {
-        let lib = k.lib.as_ref().map_err(Clone::clone)?;
+    optional_tile_kernel("port_check_image_tiles_v1", &kernels().tiles)
+}
+
+/// Optional even in a bundle with the original mandatory tile checker.
+pub(super) fn pair_kernel() -> Result<Option<&'static MtlComputePso>, String> {
+    static PAIR: OnceLock<Result<Option<Retained<MtlComputePso>>, String>> = OnceLock::new();
+    optional_tile_kernel("port_check_image_pair_v1", &PAIR)
+}
+
+fn optional_tile_kernel(
+    name: &'static str,
+    slot: &'static OnceLock<Result<Option<Retained<MtlComputePso>>, String>>,
+) -> Result<Option<&'static MtlComputePso>, String> {
+    slot.get_or_init(|| {
+        let lib = kernels().lib.as_ref().map_err(Clone::clone)?;
         if dxil_metal::pso_cache::utility_library_path().is_some()
-            && !lib.functionNames().containsObject(&objc2_foundation::NSString::from_str(NAME))
+            && !lib.functionNames().containsObject(&objc2_foundation::NSString::from_str(name))
         {
             return Ok(None);
         }
         handoff_kernels()?.ok_or("tile checker requires the image handoff kernels")?;
-        super::pipeline::compute_pipeline_from_function(lib, NAME).map(Some)
+        super::pipeline::compute_pipeline_from_function(lib, name).map(Some)
     }).as_ref().map(Option::as_deref).map_err(Clone::clone)
 }
 
@@ -1042,6 +1053,7 @@ pub fn prewarm_compute_variants() -> Result<usize, String> {
         + usize::from(store_kernel()?.is_some())
         + handoff_kernels()?.map_or(0, |p| p.len())
         + usize::from(tile_kernel()?.is_some())
+        + usize::from(pair_kernel()?.is_some())
         + crate::rt::kernels::prewarm_bundled()?
         + super::indirect::utility::prewarm_compute()?)
 }
@@ -1587,6 +1599,8 @@ mod tests {
         kernel("port_clear_3d_i").unwrap();
         if dxil_metal::pso_cache::utility_library_path().is_none() {
             assert!(store_kernel().unwrap().is_some());
+            assert!(tile_kernel().unwrap().is_some());
+            assert!(pair_kernel().unwrap().is_some());
         }
     }
 
