@@ -34,7 +34,7 @@ pub enum SourceNote {
     UnspecifiedBlendAlpha { targets: u8 },
     /// These R32_UINT targets receive the raw float32 red bits.
     FloatBitsToUint { targets: u8 },
-    /// These declared standalone RGBA lanes may have no store on a surviving
+    /// These declared RGBA lanes may have no store on a surviving
     /// return. Only such lanes on those paths receive the specified word.
     UnwrittenColor { slot: u8, mask: u8, bits: u32 },
     /// The standalone integer mask transports all specified float lanes as
@@ -115,17 +115,13 @@ impl NativeTranslation {
                     targets: outputs.float_bits_to_uint,
                 });
             }
+            for (slot, mask) in outputs.possibly_unwritten.iter().copied().enumerate() {
+                unwritten_color(&mut notes, slot, mask);
+            }
         }
         if let crate::StageInfo::StandaloneFragment { outputs, .. } = &self.reflection.info {
             for (slot, color) in outputs.colors.iter().enumerate() {
-                let mask = outputs.possibly_unwritten[slot];
-                if mask != 0 {
-                    notes.push(SourceNote::UnwrittenColor {
-                        slot: slot as u8,
-                        mask,
-                        bits: 0,
-                    });
-                }
+                unwritten_color(&mut notes, slot, outputs.possibly_unwritten[slot]);
                 if let Some(c) = color.filter(|_| outputs.float_bits_to_uint & (1 << slot) != 0) {
                     notes.push(SourceNote::StandaloneFloatBitsToUint {
                         slot: slot as u8,
@@ -135,6 +131,16 @@ impl NativeTranslation {
             }
         }
         notes
+    }
+}
+
+fn unwritten_color(notes: &mut Vec<SourceNote>, slot: usize, mask: u8) {
+    if mask != 0 {
+        notes.push(SourceNote::UnwrittenColor {
+            slot: slot as u8,
+            mask,
+            bits: 0,
+        });
     }
 }
 

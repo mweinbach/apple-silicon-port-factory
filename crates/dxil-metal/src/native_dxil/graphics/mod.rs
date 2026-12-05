@@ -11,6 +11,7 @@ mod tests;
 use super::{ir::*, unsupported, Result};
 use crate::{dxbc::ProgramKind, CompileOptions, StageInMode, StageInfo, Tristate, VertexAttribute};
 pub(super) use intrinsic::{check, handles, instruction};
+pub use outputs::link_pixel_writes;
 pub(super) use signature::{signature_rows, varying, SignatureRow};
 
 const EARLY_DEPTH: u64 = 1 << 3;

@@ -51,7 +51,8 @@ pub fn preflight_native_fragment(
     limits.finish(fragment)
 }
 
-/// Checked expectations derived from the original PS signature, including stage absence.
+/// Expectations from the original pixel signature, surviving DXIL stores and
+/// merger state. An absent stage also has a distinct contract.
 #[derive(Debug)]
 pub struct NativeFragment {
     stage: Option<(ShaderProducer, FragmentOutputs)>,
@@ -251,6 +252,14 @@ fn fragment_outputs(
             slots.link_color(&mut outputs, i, component, p.mask, p.mask & !p.read_write_mask)
         {
             limits.decline(reason);
+        }
+    }
+    if stage.producer == ShaderProducer::NativeDxil && outputs.colors.iter().any(Option::is_some) {
+        use dxil_metal::native_dxil::{link_pixel_writes, Error};
+        match link_pixel_writes(stage.bytes, &mut outputs) {
+            Ok(()) => {}
+            Err(Error::Unsupported(reason)) => limits.decline(reason),
+            Err(Error::Invalid(reason)) => return Err(reason),
         }
     }
     Ok(outputs)

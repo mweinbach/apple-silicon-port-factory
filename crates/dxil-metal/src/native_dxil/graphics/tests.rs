@@ -50,6 +50,11 @@ fn declared_blend_alpha_still_needs_a_store_and_dropped_lanes_still_need_valid_c
         matches!(&err, Error::Unsupported(s) if s.contains("incomplete SV_TARGET0")),
         "{err}"
     );
+    let err = super::Interface::link_writes(&mut ir).unwrap_err();
+    assert!(
+        matches!(&err, Error::Unsupported(s) if s.contains("no source store for required lanes 0x8")),
+        "{err}"
+    );
 
     projection.colors[0] = Some(FragmentTarget {
         component: FragmentComponent::Uint,

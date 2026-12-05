@@ -130,6 +130,7 @@ impl Limits {
 }
 
 struct Stage<'a> {
+    bytes: &'a [u8],
     producer: ShaderProducer,
     raster_ordered: bool,
     inputs: Vec<Param<'a>>,
@@ -201,6 +202,7 @@ fn stage<'a>(bytes: &'a [u8], kind: ProgramKind, limits: &mut Limits) -> Result<
         }
     }
     Ok(Stage {
+        bytes,
         producer,
         raster_ordered,
         inputs,

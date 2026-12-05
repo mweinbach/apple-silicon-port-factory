@@ -51,15 +51,36 @@ produce different dependent RGB values. Retain the actual blend operations,
 write masks and source stores, including for zero weights. Never infer that a
 zero source alpha makes every equation preserve the destination.
 
-Missing stored channels still decline. When W is declared, even blend-only W
-requires a source write on every surviving path. This distinction prevents an
-uninitialized path from acquiring a value just because the attachment is
-narrow. Dual-source blending can consume an output with
+An undeclared channel required for storage still declines. Dual-source blending
+can consume an output with
 no matching attachment. It and alpha-to-coverage, partial sample masks and
 unimplemented logic operations stay outside the native contract. Integer
 blending on a declared output remains unsupported. A broadcast blend covering
 an undeclared integer slot cannot affect it. Device format and sample checks
 still apply.
+
+## Conditional stores to a declared color
+
+Section 16.9.1 distinguishes a statically undeclared register from a declared
+one. Hardware may assume that a shader writes its declared channels. The
+section explicitly leaves unwritten channels of a partial store undefined.
+For a surviving invocation that skips every store to a declared register, we
+apply that declaration rule together with section 17.15. An enabled write
+still lacks a source value. The destination has no preservation guarantee.
+
+For linked DXIL, intersect definitely written lanes over the original control
+flow and collect missing lanes at surviving returns. Keep only lanes consumed
+by the merger, including declared W used by a blend. Require an actual source
+store somewhere for each such conditional lane. Initialize it to a zero word
+and keep every executed store in order. This supplies +0 for float and zero
+for integer only where the invocation leaves the lane unwritten. Masked
+destination channels retain their contents. Depth, coverage, pre-raster
+outputs and SM4/5 keep their existing write requirements.
+
+The linked mask describes possible omissions in the source graph. A particular
+draw can take only defined paths. Optimization can also eliminate a path.
+The verifier rejects any new omission outside that mask. An unbound slot, a
+masked lane unused by blending and vector padding need no such choice.
 
 ## Float registers on R32_UINT
 
@@ -94,8 +115,13 @@ must preserve the projection when specializing the pixel entry.
 mode, coverage and discard use. `outputs.unspecified_alpha` and
 `outputs.float_bits_to_uint` are slot bitsets for the specializations actually
 used. A masked export sets neither. An explicit alpha or a matching unsigned
-source leaves the corresponding bit clear. `NativeFragment::validate` compares
-both masks with expectations recomputed from source and state, even on hits.
+source leaves the corresponding bit clear. `outputs.possibly_unwritten` holds
+one RGBA mask per slot. The shared `unwritten_color` note records its slot, mask
+and chosen zero bits. `NativeFragment::validate` compares all three fields with
+expectations recomputed from source and state, even on hits. For live DXIL
+colors the linker imports the source control flow once per cached shader digest.
+It retains just the store masks in a bounded process cache. This check needs no
+optimizer, code generation, external compiler or device.
 `fragment_summary()` provides the common count,
 integer bitset and discard flag. A count alone cannot validate a native link.
 The CLI exposes `color_exports`, `depth_export` and `coverage_export` when
@@ -106,9 +132,9 @@ versioned native and mixed namespaces. Use the pipeline's actual fingerprint.
 The complete PSO still keys the original formats and blend state. The optional
 wire prefix and reflection tag travel through worker and cache records.
 `PS02` extends `PS01` with the two request masks. Reflection tag 11 extends
-tag 10 with the two actual masks. Empty extensions keep their older encodings.
-Default
-MSC capture strips the projection and keeps the historical request bytes and
+tag 10 with the two actual masks. Tag 13 additionally records the eight
+conditional masks when any are set. Empty extensions keep their older encodings.
+Default MSC capture strips the projection and keeps the historical request bytes and
 keys. Regenerate native or mixed artifacts with the matching compiler before
 sealed replay. Device archives remain local.
 

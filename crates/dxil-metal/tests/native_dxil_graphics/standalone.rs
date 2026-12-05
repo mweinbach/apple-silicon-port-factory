@@ -91,7 +91,7 @@ fn standalone_integer_mask_preserves_width_without_inventing_an_attachment() {
 }
 
 #[test]
-fn linked_projection_still_requires_live_stores_and_the_exact_bit_transport_format() {
+fn linked_projection_reports_only_live_conditional_lanes_and_checks_integer_storage() {
     let mut projection = FragmentProjection::default();
     let mut check = |mask, cast: bool| {
         projection.colors[2] = color(FragmentComponent::Float, mask);
@@ -103,18 +103,37 @@ fn linked_projection_still_requires_live_stores_and_the_exact_bit_transport_form
         };
         translate_for_dispatch(&CompileRequest::new(CONDITIONAL, None, &opts))
     };
-    assert!(check(15, false)
-        .unwrap_err()
-        .to_string()
-        .contains("incomplete SV_TARGET2"));
+    for (mask, missing) in [(15, 10), (3, 2), (9, 8), (5, 0), (0, 0)] {
+        let t = check(mask, false).unwrap();
+        let StageInfo::LinkedFragment { outputs, .. } = t.reflection.info else {
+            panic!()
+        };
+        assert_eq!(outputs.possibly_unwritten, [0, 0, missing, 0, 0, 0, 0, 0]);
+        assert_eq!(outputs.unspecified_alpha, 0);
+        assert_eq!(outputs.colors[2].is_some(), mask != 0);
+        let notes = if missing != 0 {
+            vec![SourceNote::UnwrittenColor {
+                slot: 2,
+                mask: missing,
+                bits: 0,
+            }]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(t.source_notes(), notes);
+        assert!(!t.msl.contains("PFOutput pf_out = {}"));
+        assert_eq!(
+            t.msl.matches("// possibly unwritten color").count(),
+            missing.count_ones() as usize
+        );
+        // Reconstruct independently, as the renderer does on cache hits.
+        let mut expected = outputs;
+        expected.possibly_unwritten = [0; 8];
+        native_dxil::link_pixel_writes(CONDITIONAL, &mut expected).unwrap();
+        assert_eq!(outputs, expected);
+    }
     assert!(check(5, true)
         .unwrap_err()
         .to_string()
         .contains("attachment needs"));
-    let t = check(5, false).unwrap();
-    assert!(matches!(
-        t.reflection.info,
-        StageInfo::LinkedFragment { .. }
-    ));
-    assert!(t.source_notes().is_empty());
 }
