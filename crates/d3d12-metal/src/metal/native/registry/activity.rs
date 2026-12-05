@@ -222,7 +222,8 @@ impl Activity {
     pub(super) fn covering_image(&self, r: Range) -> Option<(Range, Earlier)> {
         let last = self.spans.get(&(r.heap, r.lo))?;
         (r.lo < r.hi && r.hi <= last.end && last.allowed.is_empty()).then_some(())?;
-        Some((Range { hi: last.end, owner: last.owner, ..r }, last.earlier?))
+        let earlier = last.earlier.as_ref()?.compute?;
+        Some((Range { hi: last.end, owner: last.owner, ..r }, earlier))
     }
 
     pub(super) fn initialize_image(
