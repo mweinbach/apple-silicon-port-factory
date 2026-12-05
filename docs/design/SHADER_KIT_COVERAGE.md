@@ -18,6 +18,15 @@ function before it has a compatible partner. A pipeline can link before
 the guest supplies a descriptor. A dispatch can complete and return
 different bytes. Keep the checks in that order when qualifying a new title.
 
+| Question | Evidence |
+| --- | --- |
+| Can I build the original Direct3D pipelines? | [Recipe counts and source assumptions](#direct3d) |
+| What can I ship to another Mac? | [Portable libraries and device preparation](#what-the-player-needs) |
+| What ran in the games? | [Forest and city runs](#interactive-checks) and [resource reuse during resizing](#what-happens-when-the-resolution-changes) |
+| Which results differed? | [Dispatch readbacks, rejected bindings and reproduction](#what-the-captured-dispatches-returned) |
+| Did the changes improve speed? | [Measured filtering costs](#cost-of-texture-filtering) and [paired timings](SHADER_KIT_RESULTS.md) for the earlier compiler |
+| What does Vulkan support? | [Original and prepared inputs](#vulkan), [host choices](#which-vulkan-path-to-use) and [Windows playback](#what-ran-through-the-windows-bridge) |
+
 ## Direct3D
 
 | Private capture | Earlier native links | Native links | Standalone requests | Distinct standalone keys |
@@ -135,10 +144,10 @@ The first preparation used the bundled libraries without any shader
 compilation. A separate verification process then made the following
 lookups. It had zero misses and built zero pipelines.
 
-| Capture | Standalone library hits | Recipes verified | Device archive hits | Device memory hits |
-| --- | ---: | ---: | ---: | ---: |
-| Alan Wake 2 | 4,089 | 1,464 | 1,596 | 9 |
-| Spider-Man 2 | 18,225 | 6,286 | 6,072 | 214 |
+| Capture | Bundled libraries | Standalone library hits | Recipes verified | Device archive hits | Device memory hits |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Alan Wake 2 | 2,136 | 4,089 | 1,464 | 1,596 | 9 |
+| Spider-Man 2 | 5,596 | 18,225 | 6,286 | 6,072 | 214 |
 
 Count device lookups separately. A recipe can need several pipelines,
 including a companion that checks a vertex shader's indexed reads.
@@ -152,6 +161,14 @@ can use a prebuilt compute expander, which can split an encoder. Direct
 requests for a missing vertex pipeline still fail. GPU shader instrumentation
 also produced an incompatible archive on this OS. We used API validation
 for archive checks and ran shader validation separately for execution tests.
+
+We kept later gameplay records separate from the original captures.
+One comparison added 693 standalone requests and one pipeline for Alan
+Wake 2, plus 2,428 standalone requests for Spider-Man 2. Every added
+request produced the same library bytes as an existing pipeline stage.
+The extra pipeline also mapped to existing device keys. This is why
+counting new manifest records alone can overstate the amount of work
+left for an offline build.
 
 Capture indirect work as well as pipeline creation. Two controlled mesh
 draws needed indirect variants absent from their original records. Strict
@@ -349,6 +366,18 @@ sample its own writes. A later descriptor change still has to pass
 admission. This costs a pass break, storage and a full image copy.
 The rejected recording gives no reference pixels for this choice.
 
+A separate [ordering regression](../../crates/d3d12-metal/tests/gpu_native_bindings/handoff/sample/transitions.rs)
+reproduced with an ordinary image and defined accesses. After a compute
+write, two transitions through a shader read state led to an immediate
+copy. No intervening shader ran. In one baseline run 36 of 36 immediate
+copies returned stale texels. A later download after completion was
+correct. Retaining the original producer inside one list still left a
+failure when we recorded the consumer list first and submitted it last.
+The [planner](../../crates/d3d12-metal/src/metal/cmdlist/transitions.rs)
+now carries the missing dependency through encoder and list boundaries.
+All 216 copies and controls passed in the focused rerun. Tracking costs
+memory per list and can add waits or retain a barrier-only command buffer.
+
 During city loading, [successive draws can share a render pass](NATIVE_DRAW_PASSES.md)
 when their attachments and read-only inputs allow it. In a controlled
 512-draw test, sharing reduced both the pass count and full waits from
@@ -406,10 +435,20 @@ of write matters.
   and successful completion. Three had a more recent use of the
   incoming image. All four reduced the resolution. The GPU tests also
   exercise growth, including two sizes with the same allocation size.
+  If a later contact with the old owner establishes no write, a shrink
+  can sometimes use a confirmed whole clear on a third, non-equivalent
+  placement. The renderer still checks the earlier write, the sampled
+  input and the full direct overwrite.
 * A [full color clear](NATIVE_PLACED_COLOR_CLEAR.md) supplies its own
-  replacement value. The renderer
-  can apply that requested clear after a qualified read of a different
-  image at the same placement. No previous color needs to survive.
+  replacement value. The renderer can apply the requested clear after
+  a qualified read of a different image at the same placement. An
+  [indirect dispatch](NATIVE_PLACED_INDIRECT_CLEAR.md) might read the
+  old image even when the host cannot
+  tell how many groups will run. The renderer orders the full clear
+  after that possible read, including across a checked temporal pass.
+  A typed UAV clear needs both the recorded staging view and the final
+  shader-visible descriptor. A smaller clear leaves the old allocation's
+  remaining range occupied. No value transfers between the two images.
 * A [conditional store](../../crates/d3d12-metal/NATIVE_IMAGE_WITNESS.md)
   may skip most of the image. The renderer can initialize discarded
   storage to transparent black for a fresh target or one whose contents
@@ -462,6 +501,29 @@ projection of the later shader's reads identified 5,102 relevant holes.
 Changing only those reproduced both perturbed images. Changing only
 the other 102,002 reproduced both original images. The discard choice
 can therefore affect later work.
+
+In a separate refusal the destination had last been touched at startup.
+Its possible reader had no qualifying newer write. We found an actual
+whole UAV clear of a larger image at the same offset, after the last
+destination enqueue. We traced 1,699 apparent gaps in this history to
+offscreen presents with unplaced back buffers. The
+[independent clear check](../../crates/d3d12-metal/NATIVE_TILED_HISTORY.md)
+requires continuous tracking, a retained larger placement, successful
+completion of the clear and ordering on the same queue. Generic raw
+submissions break that proof. A verified private present still goes
+through normal submission. This history supplies no tile coverage.
+The GPU must separately check the actual list. Only a full sampled
+overwrite can use a smaller independent clear.
+
+Two later city runs exercised the **larger** clear rule four times in
+three submissions. Each time we joined the exact reader, destination
+and clearing allocation to the same queue. The last destination enqueue
+preceded the actual whole UAV clear. We checked the visible handle,
+completion, live placement registrations and reservations, then the
+new GPU tile result and submission outcome. The lists contained 1,568,
+1,401, 3,901 and 3,901 entries. Each had an in-bounds tile. These checks
+establish the ordering and a real write. They cannot establish values
+in unwritten pixels. Both runs later stopped at separate color clears.
 
 A second dispatch writes zero to one target using the same tile list.
 It leaves the same 107,104 holes. Black initialization differed from
