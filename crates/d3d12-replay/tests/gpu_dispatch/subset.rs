@@ -60,6 +60,7 @@ fn verify(file: &Path, discovery: bool) {
     assert_eq!(output.after, fixture::expected());
     let r = Runner::new(&s).unwrap();
     assert!(r.reference().unwrap_err().contains("guarded native"));
+    assert!(r.compile_linear_msc().unwrap_err().contains("guarded native"));
     assert!(r.readback(&s.kernel, Layout::Linear(&[])).unwrap_err().contains("guarded native"));
     let mut other = s.kernel.clone();
     other.entry = "custom".into();
@@ -81,6 +82,12 @@ fn verify(file: &Path, discovery: bool) {
     let Binding::Table { index, .. } = &mut bad.bindings[run] else { unreachable!() };
     *index += 1;
     assert!(bad.validate().is_err());
+    // Even single-slot subset tags belong to the one selected array.
+    let mut bad = s.clone();
+    let i = slots.iter().position(|a| a.space == 0 && a.class == Class::Srv && a.register == 1).unwrap();
+    let Binding::Table { descriptor, .. } = &mut bad.bindings[i] else { unreachable!() };
+    *descriptor = Descriptor::UnwrittenTexture;
+    assert!(bad.slots().unwrap_err().contains("single Texture2D SRV array"));
 
     let native = r.compile_native().unwrap();
     let mut timed = TimedReplay::new(&s).unwrap();
@@ -201,6 +208,45 @@ fn check_selected(s: &Snapshot, native: &dxil_metal::CompiledShader) {
     }
 }
 
+fn verify_mixed(file: &Path, missing_second: bool) {
+    let mut s = Snapshot::load(file).unwrap();
+    check_file(file, &s);
+    assert_eq!(s.unwritten_raw_slots(), 6);
+    let retained = if missing_second { 4 } else { 5 };
+    assert_eq!(s.omitted_texture_slots(), u64::from(fixture::COUNT - retained));
+    let r = Runner::new(&s).unwrap();
+    assert!(r.reference().unwrap_err().contains("guarded native"));
+    let native = r.compile_native().unwrap();
+    let Some(NativeBindings::Dxil(rows)) = &native.native_bindings else { unreachable!() };
+    let mut readers: Vec<_> =
+        rows.iter().filter(|a| a.guarded_texture).map(|a| (a.register, a.count.unwrap())).collect();
+    readers.sort_unstable();
+    assert_eq!(readers, [(fixture::FIRST, fixture::COUNT), (fixture::FIRST + 8, fixture::COUNT - 8)]);
+    assert!(rows.iter().any(|a| a.space == 4 && a.guarded_raw));
+    if missing_second {
+        gpu_fault(r.readback_native(&native).unwrap_err(), Some(fixture::FIRST + 12));
+        return;
+    }
+    let comparison = r.run_native(&native).unwrap();
+    assert!(comparison.passed(), "{comparison}");
+
+    // Dropping the second requirement leaves exactly the same union of
+    // registers. Admission still needs that independent source reader.
+    let mut incomplete = (*native).clone();
+    let Some(NativeBindings::Dxil(rows)) = &mut incomplete.native_bindings else { unreachable!() };
+    rows.retain(|a| !a.guarded_texture || a.register == fixture::FIRST);
+    let err = r.readback_native(&incomplete).unwrap_err();
+    assert!(err.contains("guarded selections disagree with original DXIL"), "{err}");
+
+    // Keep every texture operand. Select the first raw hole only, using a
+    // separate synthetic job in a private preimage. Its own report is fatal.
+    let jobs = s.resources.iter_mut().find(|r| r.desc.is_buffer() && r.before.len() == 32).unwrap();
+    jobs.before[16..20].copy_from_slice(&0u32.to_le_bytes());
+    let err = Runner::new(&s).unwrap().readback_native(&native).unwrap_err();
+    eprintln!("expected independent raw refusal: {err}");
+    assert!(err.contains("rejected indexed raw SRV t9 space 4"), "{err}");
+}
+
 fn rejected(cmd: &mut Command, reason: &str) {
     let out = cmd.output().unwrap();
     let msg = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
@@ -213,13 +259,17 @@ fn rejected(cmd: &mut Command, reason: &str) {
 fn texture_subset_round_trip() {
     if let Ok(case) = std::env::var("D3D12_REPLAY_TEST_CASE") {
         if let Some(label) = case.strip_prefix("verify/") {
-            verify(Path::new("sample.pfd"), label == "discovery");
+            let file = Path::new("sample.pfd");
+            match label {
+                "mixed" | "missing-second" => verify_mixed(file, label == "missing-second"),
+                _ => verify(file, label == "discovery"),
+            }
             return;
         }
         fixture::record(&case).unwrap();
         let result = wait_for_capture(Duration::from_secs(60));
         match case.as_str() {
-            "discovery" | "selected" => {
+            "discovery" | "selected" | "mixed" | "missing-second" => {
                 result.unwrap();
             }
             _ => {
@@ -244,9 +294,19 @@ fn texture_subset_round_trip() {
         std::process::id(),
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
     ));
-    for case in
-        ["discovery", "selected", "unknown", "changed", "filled", "bytes", "outside", "wrong", "default"]
-    {
+    for case in [
+        "discovery",
+        "selected",
+        "mixed",
+        "missing-second",
+        "unknown",
+        "changed",
+        "filled",
+        "bytes",
+        "outside",
+        "wrong",
+        "default",
+    ] {
         let dir = root.join(case);
         fs::create_dir_all(&dir).unwrap();
         let file = dir.join("sample.pfd");
@@ -264,6 +324,8 @@ fn texture_subset_round_trip() {
         if case != "default" {
             let select = match case {
                 "discovery" => "3:7=none".to_string(),
+                "mixed" => format!("3:7=11,19,{}", fixture::FIRST + fixture::COUNT - 1),
+                "missing-second" => format!("3:7=11,{}", fixture::FIRST + fixture::COUNT - 1),
                 "outside" => format!("3:7={}", fixture::FIRST + fixture::COUNT),
                 "wrong" => "0:1=none".to_string(),
                 _ => format!("3:7=11,12,13,{}", fixture::FIRST + fixture::COUNT - 1),
@@ -271,7 +333,7 @@ fn texture_subset_round_trip() {
             cmd.env("PORT_D3D12_DISPATCH_TEXTURE_SUBSET", select);
         }
         eprintln!("{}", checked(&mut cmd));
-        if matches!(case, "discovery" | "selected") {
+        if matches!(case, "discovery" | "selected" | "mixed" | "missing-second") {
             eprintln!(
                 "{}",
                 checked(
@@ -302,13 +364,15 @@ fn texture_subset_round_trip() {
             rejected(&mut cached(), "compiling strict native candidate");
             let mut cached = cached();
             cached.env("PORT_SHADER_CACHE_FALLBACK", dir.join("shaders"));
-            if case == "discovery" {
-                rejected(&mut cached, "space 3");
+            if matches!(case, "discovery" | "missing-second") {
+                rejected(&mut cached, "rejected indexed texture SRV");
             } else {
                 let text = checked(&mut cached);
                 eprintln!("{text}");
+                let omitted = fixture::COUNT - if case == "mixed" { 5 } else { 6 };
                 assert!(
-                    text.contains("producer=native-dxil") && text.contains("omitted_texture_slots=262138")
+                    text.contains("producer=native-dxil")
+                        && text.contains(&format!("omitted_texture_slots={omitted}"))
                 );
                 assert!(text.contains("Recorded replay unavailable"));
                 assert_eq!(text.lines().filter(|l| *l == "MATCH").count(), 1);

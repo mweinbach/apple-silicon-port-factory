@@ -197,9 +197,10 @@ original DXIL, root signature, Metal library, pipeline identity, groups and
 threads, inline root bytes, and symbolic relocations. GPU pointers in the
 root image are cleared. Each retained table register records its absolute
 heap index and the fields needed to reconstruct the actual entry. Explicit
-omissions retain their own range records. When available, the buffer and texture records also carry
-the original D3D view description, with unused union fields cleared. This
-preserves facts such as structured stride that Metal entry bytes can lose.
+omissions retain their own range records. When available, the buffer and
+texture records also carry the original D3D view description, with unused
+union fields cleared. This preserves facts such as structured stride
+that Metal entry bytes can lose.
 Native execution requires an unambiguous description for each SRV and UAV.
 Older records without these fields still support exact reference replay.
 
