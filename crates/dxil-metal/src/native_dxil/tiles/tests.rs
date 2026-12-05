@@ -3,6 +3,7 @@ use crate::{native_dxil as dx, CompileOptions, CompileRequest, RootSignatureDesc
 use std::sync::Arc;
 
 const PAINT: &[u8] = include_bytes!("../../../tests/fixtures/image_tiles_paint.cs.dxil");
+const STAMP: &[u8] = include_bytes!("../../../tests/fixtures/image_tiles_stamp.cs.dxil");
 const CONDITIONAL: &[u8] =
     include_bytes!("../../../tests/fixtures/image_tiles_conditional.cs.dxil");
 
@@ -28,7 +29,11 @@ fn require_both_unconditional_stores_and_the_complete_loaded_plan() {
     let proof = source().for_library(&rows).unwrap();
     assert_eq!(proof.bindings(), rows);
     assert_eq!(rows[proof.list()].register, 5);
-    let mut outputs = proof.destinations().map(|n| rows[n].register);
+    let mut outputs: Vec<_> = proof
+        .destinations()
+        .iter()
+        .map(|&n| rows[n].register)
+        .collect();
     outputs.sort();
     assert_eq!(outputs, [3, 7]);
     rows.swap(0, 1);
@@ -41,6 +46,42 @@ fn require_both_unconditional_stores_and_the_complete_loaded_plan() {
     assert!(source().for_library(&rows).is_none());
     assert_eq!(TiledStores::from_dxil(CONDITIONAL, &root).unwrap(), None);
     assert!(TiledStores::from_dxil(&PAINT[..40], &root).is_err());
+}
+
+#[test]
+fn a_single_output_still_requires_its_exact_whole_store() {
+    let root = root();
+    let source = || TiledStores::from_dxil(STAMP, &root).unwrap().unwrap();
+    let mut rows = dx::translate(&CompileRequest::new(
+        STAMP,
+        Some(&root),
+        &CompileOptions::default(),
+    ))
+    .unwrap()
+    .access;
+    let proof = source().for_library(&rows).unwrap();
+    let &[out] = proof.destinations() else {
+        panic!("expected one destination")
+    };
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[out].register, 3);
+    assert_eq!(rows[proof.list()].register, 5);
+    rows[out].read = true;
+    assert!(source().for_library(&rows).is_none());
+
+    let (c, profile, _, _, module) = dx::checked_module(STAMP, Some(ShaderStage::Compute)).unwrap();
+    let mut ir = dx::decode::import(&module, &c, profile).unwrap();
+    let plan = dx::verify::prepare(&mut ir, Some(&root)).unwrap();
+    assert!(derive(&ir, &plan).is_some());
+    let store = ir.blocks[0]
+        .code
+        .iter()
+        .position(|i| matches!(i.op, Op::Dx { opcode: 67, .. }))
+        .unwrap();
+    ir.blocks[0].code[store].args.swap(1, 2);
+    assert!(derive(&ir, &plan).is_none());
+    ir.blocks[0].code.remove(store);
+    assert!(derive(&ir, &plan).is_none());
 }
 
 // Perturb one edge or operation of the already imported graph. All
