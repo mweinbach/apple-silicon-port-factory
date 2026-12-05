@@ -2,8 +2,8 @@
 //! its body. Each guard runs once per enclosing source iteration, after
 //! all its forward predecessors. A lane leaving a loop carries its exact
 //! destination through the remaining guards and rejoins outside the loop.
-use super::{cfg, indented, transfer, Result, Shader};
-use crate::native_dxil::{unsupported, wave};
+use super::{cfg, indented, transfer, Regions, Result, Shader};
+use crate::native_dxil::{graphics, unsupported, wave};
 
 pub(super) fn check_loop_masks(
     ir: &Shader,
@@ -76,10 +76,35 @@ pub(in super::super) fn flush_active(out: &mut String, body: &mut String) {
     }
 }
 
-/// Every lane follows the same lexical loops until the last member of
-/// its quad leaves. A parked lane retains its pending destination (or
-/// the return sentinel) and can still supply pixel inputs. Only live lanes
-/// execute source transfers, including the simultaneous phi copies.
+/// Guarding each block separately can make Metal carry hundreds of
+/// iteration-local values around the back edge. Use real branches when
+/// the entire nest can run independently per lane. Keep the quad schedule
+/// around every derivative, including implicit samples in nested loops.
+fn lane_loop(
+    ir: &Shader,
+    blocks: &[String],
+    joins: &[Option<usize>],
+    loops: &cfg::Loops,
+    head: usize,
+) -> Option<(String, usize)> {
+    let members = &loops[&head];
+    if members.iter().any(|&b| {
+        let block = &ir.blocks[b];
+        block.code.iter().any(graphics::derivative) || wave::call_site(block).is_some()
+    }) {
+        return None;
+    }
+    let nested = members.iter().filter_map(|h| loops.get_key_value(h));
+    let mut regions = Regions::new(ir, blocks, "block_id = ~0u;", joins, nested)?;
+    let exit = regions.loops[&head];
+    regions.region(head, exit, None, 0)?;
+    (regions.emitted == *members).then_some((regions.text, exit))
+}
+
+/// Every lane reaches the widened sites with its quad. A parked lane
+/// retains its pending destination (or the return sentinel) and can still
+/// supply pixel inputs. Only live lanes execute source transfers, including
+/// the simultaneous phi copies.
 pub(in super::super) fn write_quads(
     out: &mut String,
     ir: &Shader,
@@ -90,18 +115,27 @@ pub(in super::super) fn write_quads(
     let pred = cfg::predecessors(&ir.blocks)?;
     let loops = cfg::natural_loops(&ir.blocks, &order, &pred)
         .ok_or_else(|| unsupported("masked gradients require reducible, bounded loop nesting"))?;
-    check_loop_masks(ir, &loops, &cfg::joins(&ir.blocks, &pred))?;
+    let joins = cfg::joins(&ir.blocks, &pred);
+    check_loop_masks(ir, &loops, &joins)?;
     let order = schedule(&order, &loops, blocks.len());
     let mut ends = Vec::new();
     indented(out, "uint block_id = 0u;", 1);
-    for (i, &b) in order.iter().enumerate() {
+    let mut i = 0;
+    while let Some(&b) = order.get(i) {
+        let mut next = i + 1;
+        let mut local = None;
         if let Some(members) = loops.get(&b) {
-            indented(
-                out,
-                &format!("while (quad_any(block_id == {b}u)) {{"),
-                1 + ends.len(),
-            );
-            ends.push(i + members.len());
+            local = lane_loop(ir, blocks, &joins, &loops, b);
+            if local.is_some() {
+                next = i + members.len();
+            } else {
+                indented(
+                    out,
+                    &format!("while (quad_any(block_id == {b}u)) {{"),
+                    1 + ends.len(),
+                );
+                ends.push(i + members.len());
+            }
         }
         let depth = 1 + ends.len();
         indented(out, "{", depth);
@@ -110,12 +144,23 @@ pub(in super::super) fn write_quads(
             &format!("const bool pf_live = block_id == {b}u;"),
             depth + 1,
         );
-        indented(out, &blocks[b], depth + 1);
+        if local.is_none() {
+            indented(out, &blocks[b], depth + 1);
+        }
         indented(out, "if (pf_live) {", depth + 1);
-        transfer(out, ir, b, "block_id = ~0u;", depth + 2)?;
+        if let Some((body, to)) = local {
+            // The header is the only entry. Its guard stays true inside
+            // the nest, where structured branches select the exact blocks.
+            // Bypassing lanes keep their destination until reconvergence.
+            indented(out, &body, depth + 2);
+            indented(out, &format!("block_id = {to}u;"), depth + 2);
+        } else {
+            transfer(out, ir, b, "block_id = ~0u;", depth + 2)?;
+        }
         indented(out, "}", depth + 1);
         indented(out, "}", depth);
-        while ends.last() == Some(&(i + 1)) {
+        i = next;
+        while ends.last() == Some(&i) {
             ends.pop();
             indented(out, "}", 1 + ends.len());
         }
@@ -203,7 +248,90 @@ pub(super) fn write(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::native_dxil::ir::{Block, Exit, Inst, Location, Op};
+    use crate::native_dxil::ir::{Block, Data, Exit, Inst, Location, Op, Value, BOOL, UINT};
+
+    #[test]
+    fn reconstruct_only_complete_independent_nests() {
+        // The outer loop has one exit. The inner loop initially leaves
+        // for either 4 or 5, so both still need the guarded schedule.
+        let branch = |yes, no| Exit::Branch { cond: 0, yes, no };
+        let mut ir = Shader {
+            values: vec![Value {
+                ty: BOOL,
+                data: Data::Bits(1),
+            }],
+            blocks: [
+                Exit::Jump(1),
+                Exit::Jump(2),
+                branch(3, 4),
+                branch(2, 5),
+                Exit::Jump(5),
+                branch(1, 6),
+                Exit::Return,
+            ]
+            .into_iter()
+            .map(|exit| Block {
+                exit,
+                ..Default::default()
+            })
+            .collect(),
+            ..Default::default()
+        };
+        let blocks: Vec<_> = (0..ir.blocks.len())
+            .map(|b| format!("visit_{b}();"))
+            .collect();
+        let check = |ir: &Shader, guarded| -> Result<()> {
+            let mut msl = String::new();
+            write_quads(&mut msl, ir, &blocks, "return;")?;
+            for block in &blocks {
+                assert_eq!(msl.matches(block).count(), 1, "{msl}");
+            }
+            assert_eq!(msl.matches("while (quad_any(").count(), guarded, "{msl}");
+            assert_eq!(msl.matches("while (true)").count(), 2 - guarded, "{msl}");
+            Ok(())
+        };
+        check(&ir, 2).unwrap();
+        ir.blocks[3].exit = branch(2, 4);
+        check(&ir, 0).unwrap();
+
+        // A switch inside the nest defeats reconstruction after the
+        // outer header has been written. No speculative text may survive.
+        ir.values.push(Value {
+            ty: UINT,
+            data: Data::Bits(1),
+        });
+        ir.blocks[2].exit = Exit::Switch {
+            selector: 1,
+            default: 4,
+            cases: vec![(1, 3)],
+        };
+        check(&ir, 2).unwrap();
+        ir.blocks[2].exit = branch(3, 4);
+
+        // An implicit sample in the inner loop needs both enclosing
+        // masks. A wave there still fails the original convergence check.
+        ir.blocks[3].code.push(Inst {
+            loc: Location {
+                block: 3,
+                instruction: 0,
+            },
+            result: None,
+            op: Op::Dx {
+                opcode: 60,
+                callee: 0,
+            },
+            args: vec![],
+        });
+        check(&ir, 2).unwrap();
+        ir.blocks[3].code[0].op = Op::Dx {
+            opcode: 135,
+            callee: 0,
+        };
+        assert!(check(&ir, 0)
+            .unwrap_err()
+            .to_string()
+            .contains("wave or quad"));
+    }
 
     #[test]
     fn an_interleaved_exit_waits_for_the_whole_loop() {

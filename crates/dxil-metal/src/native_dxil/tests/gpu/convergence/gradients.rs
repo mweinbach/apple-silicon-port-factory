@@ -1,12 +1,12 @@
 //! Check pixels and independent UAV counts, including uncovered helpers,
 //! different iteration counts and neighbors which returned or discarded.
 use super::super::super::convergence::gradients::{
-    bindings, late_inputs, COMPUTED, HEAP, MASKED, VS,
+    bindings, late_inputs, COMPUTED, HEAP, LOOPS, MASKED, VS,
 };
 use super::*;
 use crate::{BackendKind, CompilerPolicy, ShaderPipeline, ShaderProducer};
 
-const STAGES: [&[u8]; 4] = [VS, MASKED, COMPUTED, HEAP];
+const STAGES: [&[u8]; 5] = [VS, MASKED, COMPUTED, HEAP, LOOPS];
 
 fn image(g: &Gpu, index: usize) -> Texture {
     let side = 16 << index;
@@ -223,8 +223,58 @@ fn draw_tables(g: &Gpu, stages: [&Library; 2], mode: u32, null: bool, computed: 
     }
 }
 
+fn draw_loops(g: &Gpu, stages: [&Library; 2]) {
+    let rs = bindings();
+    let l = rs.layout();
+    let mut counts = [0u32; 68];
+    counts[64..].fill(GUARD);
+    let effects = g.buffer(&bytes(&counts));
+    let views = g.table(&[
+        Slot::NULL,
+        Slot::NULL,
+        Slot::NULL,
+        Slot::buffer(effects.gpuAddress(), 64 * 4),
+    ]);
+    let mut args = l.new_argument_buffer();
+    args.set_descriptor_table(l, 1, views.gpuAddress());
+    let targets = render_with(
+        g,
+        stages,
+        &args.bytes,
+        &[],
+        (&[views, effects.clone()], &[]),
+        &[MTLPixelFormat::RGBA32Float],
+    );
+    let mut pixels = Vec::new();
+    for (p, count) in counts[..64].iter_mut().enumerate() {
+        let (x, y) = (p as u32 % 8, p as u32 / 8);
+        let pixel = if x & 3 == 0 {
+            [-1., -2., -3., -4.]
+        } else {
+            let (mut a, mut b) = (x + 1, y + 11);
+            for k in 0..=y % 3 {
+                for i in 0..(x + k) % 5 {
+                    for j in 0..=(y + i) % 3 {
+                        *count += a + if (j ^ k) & 1 != 0 { b } else { 0 };
+                        std::mem::swap(&mut a, &mut b);
+                    }
+                }
+            }
+            // Both slopes are exact powers of two, including at the
+            // shared diagonal where a helper belongs to this primitive.
+            let slope = if x + y < 7 { 0.125 } else { 0.25 };
+            [a as f32, b as f32, (1 + y % 3) as f32 * slope, slope]
+        };
+        pixels.extend(pixel.map(f32::to_bits));
+    }
+    assert_eq!(targets[0], pixels);
+    assert_eq!(read(&effects), counts);
+    eprintln!("nested loops matched all 64 pixels, atomic sums and four guards");
+}
+
 fn draw_cases(g: &Gpu, load: impl Fn(&[u8]) -> Library) {
-    let [vs, masked, computed, heap] = STAGES.map(load);
+    let [vs, masked, computed, heap, loops] = STAGES.map(load);
+    draw_loops(g, [&vs, &loops]);
     // Even modes keep a single descriptor pair. Odd modes exercise
     // independent selection, including the null guard.
     for (mode, null) in [

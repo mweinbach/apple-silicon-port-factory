@@ -263,23 +263,6 @@ fn dispatch(
     Ok(s)
 }
 
-/// A common break target allows a plain MSL while.
-fn single_exits(ir: &Shader, members: &cfg::Loops) -> Option<BTreeMap<usize, usize>> {
-    let mut result = BTreeMap::new();
-    for (&h, set) in members {
-        let mut exits = set
-            .iter()
-            .flat_map(|&b| ir.blocks[b].exit.targets())
-            .filter(|n| !set.contains(n));
-        let exit = exits.next()?;
-        if exits.any(|n| n != exit) {
-            return None;
-        }
-        result.insert(h, exit);
-    }
-    Some(result)
-}
-
 struct Regions<'a> {
     ir: &'a Shader,
     blocks: &'a [String],
@@ -290,7 +273,39 @@ struct Regions<'a> {
     text: String,
 }
 
-impl Regions<'_> {
+impl<'a> Regions<'a> {
+    /// A plain MSL while needs a common break target. Check every loop
+    /// in the candidate, whether it spans the whole graph or one nest.
+    fn new(
+        ir: &'a Shader,
+        blocks: &'a [String],
+        exit: &'a str,
+        joins: &'a [Option<usize>],
+        members: impl IntoIterator<Item = (&'a usize, &'a BTreeSet<usize>)>,
+    ) -> Option<Self> {
+        let mut loops = BTreeMap::new();
+        for (&h, set) in members {
+            let mut exits = set
+                .iter()
+                .flat_map(|&b| ir.blocks[b].exit.targets())
+                .filter(|n| !set.contains(n));
+            let to = exits.next()?;
+            if exits.any(|n| n != to) {
+                return None;
+            }
+            loops.insert(h, to);
+        }
+        Some(Self {
+            ir,
+            blocks,
+            exit,
+            joins,
+            loops,
+            emitted: BTreeSet::new(),
+            text: String::new(),
+        })
+    }
+
     fn edge(
         &mut self,
         from: usize,
@@ -414,16 +429,9 @@ pub(super) fn write(
     let pred = cfg::predecessors(&ir.blocks)?;
     let joins = cfg::joins(&ir.blocks, &pred);
     if let Some(natural) = cfg::natural_loops(&ir.blocks, &order, &pred) {
-        if let Some(loops) = single_exits(ir, &natural).filter(|_| split.is_none()) {
-            let mut regions = Regions {
-                ir,
-                blocks,
-                exit,
-                joins: &joins,
-                loops,
-                emitted: BTreeSet::new(),
-                text: String::new(),
-            };
+        if let Some(mut regions) =
+            Regions::new(ir, blocks, exit, &joins, &natural).filter(|_| split.is_none())
+        {
             if regions.region(0, blocks.len(), None, 0).is_some()
                 && regions.emitted.len() == order.len()
             {
