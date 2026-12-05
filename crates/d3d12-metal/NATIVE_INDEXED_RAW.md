@@ -1,6 +1,6 @@
 # GPU selection of raw buffer SRVs
 
-A direct compute dispatch can read a few members of a large descriptor
+A compute dispatch can read a few members of a large descriptor
 table. The index can come from a previous dispatch, change between loop
 iterations or differ by lane. Even a one-slot range can have a computed
 index. A CPU scan of the selector buffer at submission cannot predict
@@ -18,9 +18,8 @@ query on a selected handle would need its own checked lowering.
 
 Each executed load checks the actual unsigned DXIL register against both
 ends of the interval before looking up a descriptor. This includes wrap
-below a nonzero base, a readable heap slot immediately beyond the range,
-and the ordinary root used by indirect dispatch. A branch that skips the
-load never evaluates the check. An out-of-range descriptor selection
+below a nonzero base and a readable heap slot immediately beyond the range.
+A branch that skips the load never evaluates the check. An out-of-range descriptor selection
 has no useful portable result. The runtime stops it before dereference.
 
 Within an admitted view the original [DXIL byte offsets](https://github.com/microsoft/DirectXShaderCompiler/blob/main/docs/DXIL.rst)
@@ -53,16 +52,16 @@ cannot use it.
    report. The guest heap and root arguments remain unchanged.
 
 The application must still obey [descriptor and data lifetime rules](https://microsoft.github.io/DirectX-Specs/d3d/ResourceBinding.html).
-An unmanaged direct table requires ordinary admission of every slot and
-still gets a GPU bounds report. Raw-only indirect and predicated work keep the
-original root and require full admission. The marked kernel also stops an
-out-of-range selection there, but that ABI carries no per-selection report.
-Entries with a [checked texture interval](NATIVE_INDEXED_TEXTURE.md) use
-per-command reports for both directories.
+An unmanaged table requires ordinary admission of every slot and still
+gets a GPU bounds report. [Indirect and predicated dispatch](NATIVE_INDEXED_TEXTURE.md#indirect-and-predicated-dispatch)
+use the same private record for each command. The queue retains the
+GPU-expanded dimensions to distinguish skipped work from a missing
+report. A mixed entry also reports its checked texture selections.
+Unmarked entries retain ordinary admission.
 
 ## Failed loads and wave participation
 
-A direct dispatch records the first rejected logical register atomically.
+A dispatch records the first rejected logical register atomically.
 The queue checks the report before the next guest fence. Synchronous timing
 also checks it after Metal feedback. An absent or inconsistent report
 fails. Earlier stores and independent work can survive a fault. Callers

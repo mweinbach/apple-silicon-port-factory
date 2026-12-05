@@ -63,15 +63,15 @@ Unmanaged heaps retain their ordinary full-interval contract.
 
 ## Indirect and predicated dispatch
 
-For tag 11 the [indirect path](src/metal/native/indexed/indirect.rs)
+For tags 10 and 11 the [indirect path](src/metal/native/indexed/indirect.rs)
 uses the existing GPU expansion kernel even for an unpatched list.
 The GPU applies the count, predicate and permitted inline root patches.
 Each command has its own private arguments pointing to that command's
 original root and its own reports. The immutable directory and packed
 views are shared. The ordinary [ExecuteIndirect](https://learn.microsoft.com/en-us/windows/win32/direct3d12/indirect-drawing)
 root reset still applies. GPU patches cannot replace an admitted resource
-address. Earlier raw-only, mip and inactive-branch entries retain their
-existing indirect restrictions.
+address. Unmarked, mip and inactive-branch entries retain their existing
+indirect restrictions.
 
 Completion reads the private dimensions Metal actually consumed. The
 caller may already have overwritten the input arguments. Each command

@@ -77,11 +77,11 @@ impl Plan {
         Ok(root)
     }
 
-    // Tag 11 always checks the executed index and accepts the private root.
-    // Keep the historical raw-only, mip and inactive indirect contracts.
+    // Tags 10 and 11 both accept the private root and report execution.
+    // Earlier unmarked entries, mip and inactive contracts do not.
     pub(in crate::metal) fn needs_indexed_expansion(&mut self) -> Result<bool, String> {
         let (_, checks) = self.current_dispatch()?;
-        Ok(checks.iter().any(|c| c.access.guarded_texture))
+        Ok(checks.iter().any(|c| c.access.guarded_index()))
     }
 
     pub(in crate::metal) fn indexed_dispatches(
