@@ -175,6 +175,15 @@ a median 15.7 ms. Isolate the individual dispatches before attributing
 that time to a compute program. Retained examples can differ from the
 full window, and the independent medians do not sum to a frame interval.
 
+The Spider-Man 2 city draws include a [minimum mip level of four](../../crates/d3d12-metal/NATIVE_VIEW_LOD.md)
+on a sampled array. This GPU rejects the hardware view clamp. The renderer
+can apply the integral minimum to a private sampler when the original
+shader proves all its uses are compatible. Controlled draws with the two
+original pipelines matched all 46 independently predicted results.
+The default converter gave the zero-minimum control for the observed
+descriptor. Each fragment shader retains six gradient qualifications.
+The tests use uniform decisions within each group of four pixels.
+
 ### What the captured dispatches returned
 
 The [replay tool](../../crates/d3d12-replay) restores the recorded inputs,
@@ -182,6 +191,12 @@ runs the kernel and compares every retained byte, including unchanged
 ranges. The following checks use original dispatches. They cover particular
 inputs. The compiler and renderer tests also use authored resources to vary
 branches, descriptors, scheduling and error paths.
+
+In this targeted set, three of eighteen byte comparisons matched exactly.
+Fifteen differed. Each outcome repeated with a fresh cache-only player.
+Two more recordings deliberately omit needed textures and fail on the
+GPU. Empty shader stores miss all twenty requests. These counts
+describe the selected cases, which include known failures.
 
 | Dispatch | Exact native comparison with the recorded GPU bytes |
 | --- | --- |
@@ -198,14 +213,17 @@ branches, descriptors, scheduling and error paths.
 | Fog with a cube and a single-layer view | Mismatch in 194,741 of 570,099,264 bytes on the 8 × 8 × 32 dispatch. The two output volumes differed in 194,713 and 28 bytes. |
 | Array mip stores | Mismatch in the texture. The recording left all 134,916,800 bytes unchanged. Native wrote lower levels. |
 | Two-channel array mip stores | Mismatch. The same kernel on an RG8 image left all 145,402,562 captured bytes unchanged. One native run differed in 2,794,154 bytes of the lower levels. |
+| Packed RGB array mip stores | Mismatch. Three native executions differed in 1,042, 1,114 and 1,102 of 136,314,392 bytes. All differences were in the texture. |
 | Light-shaft integration | The original library reproduced all 147,707,904 bytes. Native differed in five bytes of the output. All three inputs matched. |
+| Six image faces | Mismatch in 390,361 of 136,838,592 bytes, confined to the compressed output. Each of the 24,576 written blocks differed from the observation. |
+| Single cube sampled as an array | Mismatch in 82,784 of 136,401,728 bytes. Both inputs matched. All differences were in the output mip chain. |
 | Half-resolution normals | Mismatch in 6,983 bytes in one half-float output. The other eight resources matched. The recorded library reproduced all 141,820,000 bytes. |
 
-Three of these twelve dispatches matched exactly. Replay with only cached
-native libraries gave the same pass or fail result in each case. The two
-deliberately incomplete texture captures below are separate error checks.
-Keep the nine exact comparison failures visible. Separate checks help
-distinguish likely causes.
+Run `d3d12-replay --dispatch FILE --native --json` to save the
+[per-resource comparisons](../../crates/d3d12-replay/README.md#save-an-exact-comparison).
+Both a completed mismatch and an execution error fail the command.
+The following controls help explain the differences. They leave the
+original verdicts intact.
 
 * **Wind.** The [inactive view checks](../../crates/d3d12-metal/NATIVE_INACTIVE_SRVS.md)
   read the actual uniform on the GPU. Supplying compatible views preserved
@@ -273,13 +291,50 @@ distinguish likely causes.
 * **Two-channel mip stores.** The RG8 capture has one explicitly written
   null. It targets 1,024 mip-5 texels through two different outputs.
   Repeated native runs also differed in levels 7 through 11. With matching
-  array views both compilers write the texture. The reference control
-  uses a separate sentinel image for an unreachable null slot. Splitting
+  array views both compilers write the texture. A fresh reference
+  capture preserved the explicit null and the original placements. Splitting
   the outputs and stopping after six levels removed the conflicting
   writes and the dependence on cross-group publication. Independent
   reductions then reproduced every byte with full float precision for
   native and half precision for the reference. The two results still
-  differed by up to one code per channel.
+  differed by up to one code per channel, affecting 298,772 bytes.
+  Changing the input to exactly representable group endpoints gave
+  identical results on all 145,410,754 bytes of that separate control.
+* **Packed RGB mip stores.** This six-layer dispatch uses the same kernel
+  with a different grid and seven explicitly written null views. One null
+  occupies a gap in the shader's selections. Both the original DXIL and
+  the compiled access records must prove that gap. The recording itself
+  changed 522,848 texture bytes. In 16 more executions only the two
+  writers' shared 4 × 4 region at mip 5 varied on each face. Outside
+  those regions the same 979 bytes differed on every execution. Both
+  candidate writes appeared in the shared regions. Splitting the outputs
+  and stopping after six levels still gave 1,002 differing bytes, with
+  independent full and half precision calculations reproducing each
+  result. A separate input with exact endpoints matched on every byte.
+* **[Light-shaft integration](../../crates/d3d12-metal/NATIVE_PACKED_DEPTH.md).**
+  A control exposing the depth sample
+  matched the independent lookup at all 518,400 pixels on both paths.
+  A wider output showed that the two paths already differed before
+  conversion to half. Truncating each path's values reproduced every
+  green word, including the five adjacent half values that disagreed.
+* **[Six image faces](../../crates/d3d12-metal/NATIVE_SELECTED_IMAGE.md).**
+  The application supplies a single slice of an
+  array where the shader declares a 2D image. Giving each face a
+  matching 2D view left the native output byte-identical. Rotating
+  the descriptors rotated the output blocks. With matching dimensions,
+  even the reference differs from its original observation on every
+  block. Comparing the two matching-view outputs still leaves 913
+  different bytes in 164 blocks. Decoding the compressed images on the
+  device gives 603 different texels, with maximum absolute component
+  difference 0.13671875. A descriptor fix alone cannot resolve that
+  difference.
+* **Single cube sampled as an array.** The original shader expects an
+  array and samples cube zero in this recording. Exposing the same six
+  faces as a one-cube array leaves every native byte unchanged. The
+  output differs from the original observation at all 21,824 written
+  pixels. With matching array views on both paths, 1,633 bytes still
+  differ across 1,481 pixels. Each differing component moves by one
+  packed code.
 * **[Half-resolution normals](../../crates/d3d12-metal/NATIVE_UNORM_STORES.md).**
   The shader declares normalized stores
   and the application binds RGBA16_FLOAT. The native path follows the

@@ -213,7 +213,9 @@ Reference-only processes keep the existing optional view pool behavior.
   bindings in compute, vertex and fragment stages the renderer can expose
   a [single cube](../../crates/d3d12-metal/NATIVE_SINGLE_CUBE.md) from a
   one-cube array or supply a real one-cube array for a single cube.
-  The same stages can read exactly one selected array slice as a 2D image.
+  The same stages can read exactly one
+  [selected array slice](../../crates/d3d12-metal/NATIVE_SELECTED_IMAGE.md)
+  as a 2D image.
   Compute and fragment bindings can also expose a
   [single image as an array](../../crates/d3d12-metal/NATIVE_SINGLE_SLICE.md)
   of length one. Loads retain out-of-range behavior. Ordinary filtered
