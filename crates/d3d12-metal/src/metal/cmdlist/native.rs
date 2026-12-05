@@ -290,7 +290,12 @@ impl CommandList {
         };
         let mut image = None;
         if let Some((indexed, (rtvs, count))) = targets {
-            image = match native::record_draw(&mut group, &checks[start..], root.argument_image()) {
+            image = match native::record_draw(
+                &mut plan.roots,
+                &mut group,
+                &checks[start..],
+                root.argument_image(),
+            ) {
                 Ok(address) => address,
                 Err(e) => {
                     checks.truncate(start);
@@ -299,6 +304,7 @@ impl CommandList {
             };
             let old = plan.inputs.len();
             if let Err(e) = graphics_inputs(&mut plan.inputs, &self.gfx, &rtvs[..count], indexed) {
+                plan.roots.discard(&group);
                 plan.inputs.truncate(old);
                 checks.truncate(start);
                 return Err(e);

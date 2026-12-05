@@ -20,6 +20,7 @@ mod read_write;
 mod record;
 mod registry;
 pub(super) mod slice;
+mod storage;
 mod submission;
 mod tables;
 mod typed_buffer;
@@ -64,7 +65,7 @@ pub(super) struct Group {
     pub(super) end: usize,
     pub(super) input_end: usize,
     pub(super) kind: GroupKind,
-    pub(super) tables: Option<std::sync::Arc<tables::Arguments>>,
+    pub(super) tables: Option<tables::Arguments>,
     pub(super) line_heap: Option<std::sync::Arc<line::Heap>>,
     pub(super) projection: Option<std::sync::Arc<mip::Arguments>>,
     pub(super) inactive: Option<std::sync::Arc<inactive::Arguments>>,
@@ -81,6 +82,7 @@ pub(super) enum Step {
 /// Allocated only once a list records native work or placement dependencies.
 #[derive(Default)]
 pub(super) struct Plan {
+    pub(super) roots: tables::Roots,
     line_cache: Option<line::Layout>,
     pub(super) rays: Vec<crate::rt::native::DispatchCheck>,
     pub(super) checks: Vec<record::Check>,

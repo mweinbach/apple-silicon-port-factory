@@ -146,6 +146,54 @@ pub(super) fn retry(q: &Queue, p: &Arc<GraphicsPipeline>) {
     }
 }
 
+// Use an isolated process so background retirement from another test cannot
+// return a slot to the older pool between filling it and requesting the view.
+#[test]
+#[ignore = "native projection visibility across Metal view pools"]
+fn visibility() {
+    use d3d12_metal::metal::view_pool;
+    use objc2_metal::MTLPixelFormat;
+
+    let q = Queue::new(ListType::Direct, "projection visibility").unwrap();
+    let p = pipeline(Layout::Ordinary, true);
+    let d = Draws::new(&q);
+    let out = buffer(&[GUARD; 128]);
+    let alloc = CommandAllocator::new(ListType::Direct).unwrap();
+    let record = || {
+        let mut l = CommandList::new(ListType::Direct).unwrap();
+        d.begin(&mut l, &alloc, &p);
+        d.draw(&mut l, 0);
+        d.copy(&mut l, &out, 0);
+        l.close().unwrap();
+        l
+    };
+    // The original image is in an old pool. Only its array sibling will
+    // land in the new pool. Warm that exact projection on the newer list.
+    d.set(2, &d.a, IMAGE);
+    let old = record();
+    let stats = view_pool::stats();
+    let n = stats.capacity - stats.active_views;
+    let fill = buffer(&vec![0; n * 64]);
+    for i in 0..n {
+        fill.buffer_texture_view_id(MTLPixelFormat::R32Uint, i as u64 * 256, 1, false)
+            .unwrap();
+    }
+    assert_eq!(view_pool::stats().active_views, stats.capacity);
+    submit(&q, &record());
+    verify(&out, 0, 0, false);
+    write(&out, &[GUARD; 128]);
+    rejected(
+        &q,
+        &old,
+        "projected view pool was created after recording began",
+    );
+    assert_eq!(read::<1>(&out), [GUARD]);
+    d.set(2, &d.a, ARRAY);
+    submit(&q, &old);
+    verify(&out, 0, 0, false);
+    converters::assert_no_converters();
+}
+
 // Run explicitly with PORT_SHADER_COMPILER=native. The matched row is a
 // typed control. D3D gives no portable result for the projected mismatch.
 #[test]

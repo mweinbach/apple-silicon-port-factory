@@ -1,24 +1,16 @@
 //! One immutable root template per logical draw, including an entire
 //! ExecuteIndirect. The expander patches only inline constants. Tables and
 //! other descriptors still use the original image, common to every command.
-use super::super::{cube, r32, slice, tables, Group};
+use super::super::{cube, r32, slice, storage::Region, tables, Group};
 use super::{
-    guarded, Aliases, Binding, Cache, Check, Directory, Dispatch, Pins, Registry, Shared, Status,
-    FAILED,
+    guarded, Aliases, Binding, Cache, Check, Directory, Dispatch, Pins, Registry, Status, FAILED,
 };
 use dxil_metal::native_dxil::indexed::draw::{slot, BAD_INDEX_VIEW, SLOTS, TAG};
-use objc2_metal::MTLBuffer;
 use std::sync::Arc;
 
 pub(in crate::metal) struct Arguments {
-    buffer: Arc<Shared>,
+    buffer: Region,
     stride: usize,
-}
-
-impl Arguments {
-    fn address(&self) -> u64 {
-        self.buffer.0.gpuAddress()
-    }
 }
 
 // The compiler contract has proved a common end and register rebasing
@@ -35,6 +27,7 @@ fn directories(checks: &[Check]) -> [Option<&Check>; SLOTS] {
 }
 
 pub(in crate::metal) fn record(
+    roots: &mut tables::Roots,
     group: &mut Group,
     checks: &[Check],
     image: Option<&[u8]>,
@@ -49,22 +42,21 @@ pub(in crate::metal) fn record(
         if !project {
             return Ok(None);
         }
-        let args = tables::Arguments::new(image.ok_or("missing native draw root")?)?;
-        let address = args.address();
-        group.tables = Some(args);
-        return Ok(Some(address));
+        return roots
+            .record(group, image.ok_or("missing native draw root")?)
+            .map(Some);
     }
     let image = image.ok_or("missing indexed draw root")?;
     let stride = image.len().next_multiple_of(256);
-    let buffer = Arc::new(Shared::new(
-        2 * stride + SLOTS * (size_of::<Dispatch>() + size_of::<Status>()),
-    )?);
-    let gpu = buffer.0.gpuAddress();
+    let buffer = roots
+        .pages
+        .reserve(2 * stride + SLOTS * (size_of::<Dispatch>() + size_of::<Status>()))?;
+    let gpu = buffer.address();
     let tag = (gpu + 2 * stride as u64) | TAG;
     // The bound and original images do not overlap. Only the former
     // receives tags. No guest descriptor or recorded root is mutated.
     let bound = unsafe {
-        let p = buffer.0.contents().as_ptr().cast::<u8>();
+        let p = buffer.ptr(0, 2 * stride)?;
         p.copy_from_nonoverlapping(image.as_ptr(), image.len());
         p.add(stride)
             .copy_from_nonoverlapping(image.as_ptr(), image.len());
@@ -97,8 +89,7 @@ pub(in crate::metal) fn record(
         }
         word.copy_from_slice(&tag.to_le_bytes());
     }
-    group.tables =
-        project.then(|| tables::Arguments::indexed(buffer.clone(), bound, stride, image));
+    group.tables = project.then(|| roots.capture(buffer.clone(), bound, Some((stride, image))));
     group.draw = Some(Arc::new(Arguments { buffer, stride }));
     Ok(Some(gpu))
 }
@@ -116,7 +107,7 @@ impl Arguments {
         keep: &mut Pins,
         pages: &mut Cache<'a>,
     ) -> Result<(), String> {
-        let root = self.address() + self.stride as u64;
+        let root = self.buffer.address() + self.stride as u64;
         for (i, check) in directories(checks).into_iter().enumerate() {
             let Some(check) = check else { continue };
             let directory = pages
@@ -136,14 +127,15 @@ impl Arguments {
                 );
             }
             let offset = self.status_offset(i);
-            let dispatch = directory.dispatch(root, super::reset(&self.buffer, offset));
+            let (page, at) = self.buffer.range(offset, size_of::<Status>())?;
+            let dispatch = directory.dispatch(root, super::reset(page, at));
             // The queue owns the recording claim. Rebuild each record on a
             // retry after failed admission, before the GPU sees any work.
             unsafe {
-                let p = self.buffer.0.contents().as_ptr().cast::<u8>();
-                p.add(2 * self.stride)
+                let at = 2 * self.stride + i * size_of::<Dispatch>();
+                self.buffer
+                    .ptr(at, size_of::<Dispatch>())?
                     .cast::<Dispatch>()
-                    .add(i)
                     .write(dispatch);
             }
             keep.reports.push(Box::new(Report {
@@ -167,7 +159,11 @@ impl guarded::Report for Report {
         let d = &self.directory;
         // A draw can have no invocations in either stage, including after
         // predication, culling or depth tests. This reports faults only.
-        match super::status(&self.arguments.buffer, self.offset) {
+        let (page, at) = self
+            .arguments
+            .buffer
+            .range(self.offset, size_of::<Status>())?;
+        match super::status(page, at) {
             [0, 0] => Ok(()),
             [bits, _] if bits & BAD_INDEX_VIEW != 0 => {
                 Err("native indexed vertex work exceeds its index buffer view".into())

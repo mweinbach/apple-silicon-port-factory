@@ -105,7 +105,7 @@ impl Plan {
                 }
                 if let Some(args) = tables {
                     aliases.tables.take().ok_or("missing private table selection")?
-                        .publish(args, group, live, keep)
+                        .publish(args, &self.roots, group, live, keep)
                         .map_err(|e| format!("native descriptor admission: {e}"))?;
                 }
                 if let Some(args) = projection {

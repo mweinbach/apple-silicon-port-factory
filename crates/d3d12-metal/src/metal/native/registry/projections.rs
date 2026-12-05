@@ -17,6 +17,9 @@ pub(super) struct View {
     slices: NSRange,
     pooled: view_pool::PooledView,
     view: Retained<MtlTexture>,
+    // Only a successful retype validates this full source description and
+    // requested usage. Another path can create the same sibling.
+    retype: Option<(ViewKey, Projection)>,
 }
 
 impl Drop for View {
@@ -55,9 +58,9 @@ impl Pins {
         self.sibling(
             owner,
             id,
-            expected.mips,
-            (expected.slices.0, 1),
+            (expected.mips, (expected.slices.0, 1)),
             usage,
+            None,
             |source| {
                 if source.textureType() != Ty::Type2DArray
                     || source.textureType().0 != expected.ty
@@ -97,9 +100,9 @@ impl Pins {
         self.sibling(
             owner,
             id,
-            mips,
-            slices,
+            (mips, slices),
             MTLTextureUsage::ShaderRead,
+            None,
             |source| {
                 if source.arrayLength() != slices.1 as usize {
                     return Err("mip source differs from the checked SRV slice range".into());
@@ -127,7 +130,9 @@ impl Pins {
             }
             usage |= MTLTextureUsage::ShaderWrite;
         }
-        self.sibling(owner, id, expected.mips, expected.slices, usage, |source| {
+        let key = Some((expected, projection));
+        let range = (expected.mips, expected.slices);
+        self.sibling(owner, id, range, usage, key, |source| {
             let ty = source.textureType();
             // Metal arrayLength counts cubes. The view creation API and
             // parentRelativeSlice count faces for both cube types.
@@ -183,7 +188,8 @@ impl Pins {
         requested: Ty,
     ) -> Result<u64, String> {
         let usage = MTLTextureUsage::ShaderRead;
-        self.sibling(owner, id, expected.mips, expected.slices, usage, |source| {
+        let range = (expected.mips, expected.slices);
+        self.sibling(owner, id, range, usage, None, |source| {
             if source.textureType().0 != expected.ty
                 || source.pixelFormat().0 != expected.format
                 || source.arrayLength() != expected.slices.1 as usize
@@ -216,9 +222,9 @@ impl Pins {
         &self,
         owner: usize,
         id: u64,
-        mips: (u32, u32),
-        slices: (u32, u32),
+        (mips, slices): ((u32, u32), (u32, u32)),
         usage: MTLTextureUsage,
+        retype: Option<(ViewKey, Projection)>,
         target: impl FnOnce(&MtlTexture) -> Result<Option<(Format, Ty, NSRange)>, String>,
     ) -> Result<u64, String> {
         let lease = self
@@ -229,6 +235,15 @@ impl Pins {
         let entry = published
             .get_mut(&id)
             .ok_or("missing published projection source")?;
+        // This publication owns both immutable Metal views and the pool
+        // slot. Reuse only their checked relationship. The caller has
+        // resolved the final write and pinned its placement for this group.
+        // Even a hit must be visible to this particular recording.
+        if retype.is_some() {
+            if let Some(v) = entry.projections.iter().find(|v| v.retype == retype) {
+                return self.visible_projection(v.pooled);
+            }
+        }
         let source = &entry.source;
         let base = source.parentTexture().unwrap_or_else(|| source.clone());
         let allocation = ProtocolObject::<dyn MTLAllocation>::from_ref(&*base);
@@ -257,12 +272,15 @@ impl Pins {
         let slices = NSRange::new(slices.0 as usize, slices.1 as usize);
         let pooled = if let Some(v) = entry
             .projections
-            .iter()
+            .iter_mut()
             .find(|v| v.format == format && v.ty == ty && v.levels == levels && v.slices == slices)
         {
             // The same source ID can have an SRV and a UAV publication.
             if !v.view.usage().contains(usage) {
                 return Err("cached Metal projection lacks required usage".into());
+            }
+            if retype.is_some() {
+                v.retype = retype;
             }
             v.pooled
         } else {
@@ -310,9 +328,14 @@ impl Pins {
                 slices,
                 pooled,
                 view,
+                retype,
             });
             pooled
         };
+        self.visible_projection(pooled)
+    }
+
+    fn visible_projection(&self, pooled: view_pool::PooledView) -> Result<u64, String> {
         if pooled.slot.chunk as usize >= self.visible_chunks {
             return Err(
                 "projected view pool was created after recording began. Record the list again"
