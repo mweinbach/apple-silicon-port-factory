@@ -32,7 +32,7 @@ use d3d12_metal::types::{
 };
 use dxil_metal::root_signature::RootSignature;
 use dxil_metal::InputElement;
-use objc2_metal::{MTLBuffer, MTLTextureUsage};
+use objc2_metal::MTLTextureUsage;
 
 use crate::golden::{self, FrameImage};
 use crate::pod::{self, IndexBufferView, VertexBufferView};
@@ -115,14 +115,7 @@ struct LiveCommandList {
     cl: CommandList,
     alloc_id: u64,
     initial_pso: u64,
-    open_ts_slot: Option<u32>,
-    /// Closed `(start_slot, end_slot)` timestamp pair awaiting actual submission via
-    /// `ExecuteCommandLists`; discarded recordings (`Reset` without submit) are never summed.
-    closed_ts_pair: Option<(u32, u32)>,
-    /// True once this closed command list has been submitted via `ExecuteCommandLists`
-    /// since its last `begin`/`Reset`, so timed benchmarks reject re-executing the same
-    /// baked timestamp writes into identical counter-heap slots.
-    submitted_since_reset: bool,
+    timing: ListTiming,
     /// Indirect argument buffers with embedded GPU VAs that must be refreshed from their
     /// source resource right before `ExecuteCommandLists` so submission-time `WriteResource`
     /// uploads (`tr::sync_uploads`) are reflected in the relocated scratch buffer.
@@ -144,12 +137,38 @@ struct LiveCmdSig {
     va_offsets: Vec<u32>,
 }
 
+// The GPU writes are baked into a recording. Disarming the timer or recycling
+// its slots must never make such a recording safe to submit again.
+#[derive(Clone, Copy)]
+enum ListTiming {
+    Untimed,
+    Started(u32),
+    Closed(u32, u32),
+    Submitted,
+    Expired,
+}
+
+impl ListTiming {
+    fn begin(&mut self, cl: &mut CommandList, timer: Option<&mut GpuTimer>) -> Result<(), String> {
+        *self = Self::Untimed;
+        let Some(t) = timer.filter(|t| t.armed && cl.kind != ListType::Bundle) else {
+            return Ok(());
+        };
+        *self = Self::Expired; // A partial recording cannot be submitted.
+        let slot = t.alloc_slot()?;
+        cl.write_timing_start(&t.heap, slot, &t.openings)?;
+        *self = Self::Started(slot);
+        Ok(())
+    }
+}
+
 /// Hardware GPU timestamp state (`MTL4CounterHeap`) for `--bench` `gpu_busy` timing.
 struct GpuTimer {
+    armed: bool,
     heap: QueryHeap,
-    readback: Resource,
-    alloc: CommandAllocator,
-    cl: CommandList,
+    // Each list resolves its opening slot here before allowing the workload to run.
+    // Staged resolves register the Resource by address, so keep it stable.
+    openings: Box<Resource>,
     capacity: u32,
     cursor: u32,
     overflowed: bool,
@@ -159,7 +178,9 @@ struct GpuTimer {
 impl GpuTimer {
     fn with_capacity(capacity: u32) -> Result<Self, String> {
         let cap = capacity.clamp(1, DEFAULT_MAX_TIMESTAMPS);
-        let heap = QueryHeap::new(query::heap_type::TIMESTAMP, cap)?;
+        let mut heap = QueryHeap::new(query::heap_type::TIMESTAMP, cap)?;
+        // Fresh allocation, with no CPU or GPU users.
+        unsafe { heap.invalidate_timestamp_prefix(cap)? };
         let rb_desc = ResourceDesc {
             Dimension: d3d12_metal::types::dim::BUFFER,
             Width: cap as u64 * 8,
@@ -171,15 +192,12 @@ impl GpuTimer {
             ..Default::default()
         };
         let hp = HeapProperties { Type: d3d12_metal::types::heap_type::READBACK, ..Default::default() };
-        let readback = Resource::new_committed(&rb_desc, &hp, MTLTextureUsage::empty(), "replay ts readback")
+        let openings = Resource::new_committed(&rb_desc, &hp, MTLTextureUsage::empty(), "replay opening timestamps")
             .map_err(|e| format!("timestamp readback buffer: {e:?}"))?;
-        let alloc = CommandAllocator::new(ListType::Direct).ok_or("timestamp resolve allocator")?;
-        let cl = CommandList::new(ListType::Direct).ok_or("timestamp resolve command list")?;
         Ok(Self {
+            armed: true,
             heap,
-            readback,
-            alloc,
-            cl,
+            openings: Box::new(openings),
             capacity: cap,
             cursor: 0,
             overflowed: false,
@@ -187,10 +205,14 @@ impl GpuTimer {
         })
     }
 
-    fn reset(&mut self) {
+    fn reset(&mut self) -> Result<(), String> {
+        // The caller drained all queues. Recycled slots must not inherit
+        // measurements from the previous batch if a write goes missing.
+        unsafe { self.heap.invalidate_timestamp_prefix(self.cursor)? };
         self.cursor = 0;
         self.overflowed = false;
         self.pairs.clear();
+        Ok(())
     }
 
     fn remaining(&self) -> u32 {
@@ -212,41 +234,45 @@ impl GpuTimer {
         }
     }
 
-    fn resolve_all_iterations_ms(&mut self, queue: &Queue, ranges: &[(usize, usize)]) -> Result<Vec<f64>, String> {
+    // Called only after checked_idle, including retired queues. CPU resolution
+    // needs no extra submission and still works if the trace released its queue.
+    fn resolve_pairs(&self) -> Result<Vec<(u64, u64)>, String> {
         if self.overflowed {
             return Err(format!(
                 "benchmark timestamp heap overflowed ({} slots); timing results would be incomplete",
                 self.capacity
             ));
         }
-        if self.cursor == 0 || ranges.is_empty() {
-            return Ok(vec![0.0; ranges.len()]);
+        if self.pairs.is_empty() {
+            return Ok(Vec::new());
         }
-        let count = self.cursor;
-        self.alloc.reset();
-        self.cl.begin(&self.alloc)?;
-        self.cl.resolve_timestamps(&self.heap, 0, count, &self.readback, 0)?;
-        self.cl.close()?;
-        queue.execute_command_lists(&mut [&mut self.cl]);
-        queue.wait_idle();
-
-        let buf = self.readback.buffer().ok_or("timestamp readback missing buffer")?;
-        let ticks = unsafe { std::slice::from_raw_parts(buf.contents().as_ptr() as *const u64, count as usize) };
-        let freq = query::timestamp_frequency() as f64;
-        let mut out = Vec::with_capacity(ranges.len());
-        for &(lo, hi) in ranges {
-            let mut total_ticks = 0u64;
-            for &(s, e) in &self.pairs[lo..hi] {
-                let t0 = ticks[s as usize];
-                let t1 = ticks[e as usize];
-                if t1 >= t0 {
-                    total_ticks = total_ticks.saturating_add(t1 - t0);
-                }
-            }
-            out.push((total_ticks as f64 / freq) * 1000.0);
-        }
-        Ok(out)
+        // This timer exclusively owns the heap and all writers have drained.
+        let ticks = unsafe { self.heap.read_timestamp_prefix(self.cursor)? };
+        self.pairs
+            .iter()
+            .map(|&(s, e)| {
+                let bytes = self.openings.shared_slice(u64::from(s) * 8, 8)
+                    .and_then(|b| b.try_into().ok())
+                    .ok_or("missing opening timestamp")?;
+                checked_bench_pair((s, e), u64::from_ne_bytes(bytes), ticks[s as usize], ticks[e as usize])
+            })
+            .collect()
     }
+}
+
+pub(crate) fn checked_bench_pair(
+    slots: (u32, u32),
+    opening: u64,
+    start: u64,
+    end: u64,
+) -> Result<(u64, u64), String> {
+    // Equal valid ticks can describe a sub-tick interval.
+    if opening != start || start == 0 || end == u64::MAX || end < start {
+        return Err(format!(
+            "invalid submitted benchmark timestamps at slots {slots:?}: pre-work resolve={opening}, start={start}, end={end}"
+        ));
+    }
+    Ok((start, end))
 }
 
 /// Real Metal 4 execution backend implementing [`Backend`].
@@ -287,7 +313,6 @@ pub struct MetalBackend {
     last_rtv: Option<Arc<Resource>>,
     /// Optional GPU timestamp timer used by `--bench`.
     gpu_timer: Option<GpuTimer>,
-    timing_armed: bool,
     /// When true, `Present` forces `sync_interval = 0` so headless replay never sleeps 16.6 ms.
     disable_vsync: bool,
     /// Queues that have submitted GPU work (`ExecuteCommandLists`/`Present`) since their last drain.
@@ -327,7 +352,6 @@ impl MetalBackend {
             last_presented: None,
             last_rtv: None,
             gpu_timer: None,
-            timing_armed: false,
             disable_vsync: true,
             queue_busy: HashSet::new(),
             queue_waits: HashMap::new(),
@@ -340,15 +364,12 @@ impl MetalBackend {
     }
 
     pub(crate) fn enable_gpu_timing_with_capacity(&mut self, enable: bool, capacity: u32) -> Result<(), String> {
-        if enable {
-            let cap = capacity.clamp(1, DEFAULT_MAX_TIMESTAMPS);
-            let need_new = self.gpu_timer.as_ref().is_none_or(|t| t.capacity != cap);
-            if need_new {
-                self.gpu_timer = Some(GpuTimer::with_capacity(cap)?);
-            }
-            self.timing_armed = true;
-        } else {
-            self.timing_armed = false;
+        // Keep the original allocation through disarm and rearm. Even closed,
+        // unsubmitted lists may still reference it. Capacity is set on creation.
+        if let Some(timer) = self.gpu_timer.as_mut() {
+            timer.armed = enable;
+        } else if enable {
+            self.gpu_timer = Some(GpuTimer::with_capacity(capacity)?);
         }
         Ok(())
     }
@@ -459,14 +480,32 @@ impl MetalBackend {
             .or_else(|| self.queues.values().next().cloned())
     }
 
-    /// Reset GPU timing counters before the measured phase of a benchmark.
-    pub fn reset_gpu_timer(&mut self) {
-        if let Some(t) = self.gpu_timer.as_mut() {
-            t.reset();
+    fn drain_for_timing(&mut self) -> Result<(), String> {
+        let blocked = self.blocked_queues();
+        if !blocked.is_empty() {
+            return Err(format!("cannot access benchmark timestamps with blocked queues {blocked:?}"));
         }
+        self.checked_idle()
     }
 
-    /// Number of completed command-buffer timestamp pairs recorded so far.
+    /// Recycle timestamp slots only after their writers have completed.
+    pub fn reset_gpu_timer(&mut self) -> Result<(), String> {
+        if self.gpu_timer.is_none() {
+            return Ok(());
+        }
+        self.drain_for_timing()?;
+        self.gpu_timer.as_mut().unwrap().reset()?;
+        // Discarded recordings can outlive their slots. Require a new
+        // recording before they can be submitted in the next batch.
+        for l in self.lists.values_mut() {
+            if !matches!(l.timing, ListTiming::Untimed) {
+                l.timing = ListTiming::Expired;
+            }
+        }
+        Ok(())
+    }
+
+    /// Number of timestamp pairs submitted in the current batch.
     pub fn gpu_timer_pair_count(&self) -> usize {
         self.gpu_timer.as_ref().map_or(0, |t| t.pairs.len())
     }
@@ -536,15 +575,8 @@ impl MetalBackend {
                 // Setup left this list open while timing was disarmed (e.g. warmup == 0):
                 // arm its opening timestamp now so `Close` records a complete GPU duration pair.
                 let l = self.lists.get_mut(&list_id).unwrap();
-                if self.timing_armed
-                    && l.open_ts_slot.is_none()
-                    && matches!(l.cl.kind, ListType::Direct | ListType::Compute | ListType::Copy)
-                {
-                    if let Some(timer) = self.gpu_timer.as_mut() {
-                        let slot = timer.alloc_slot()?;
-                        l.cl.write_timestamp(&timer.heap, slot)?;
-                        l.open_ts_slot = Some(slot);
-                    }
+                if matches!(l.timing, ListTiming::Untimed) {
+                    l.timing.begin(&mut l.cl, self.gpu_timer.as_mut())?;
                 }
                 continue;
             }
@@ -553,19 +585,9 @@ impl MetalBackend {
                 .get(&alloc_id)
                 .ok_or_else(|| format!("unknown allocator {alloc_id:#x} for list {list_id:#x}"))?;
             let pso = if init_pso != 0 { self.psos.get(&init_pso).cloned() } else { None };
-            let mut ts_slot = None;
             let l = self.lists.get_mut(&list_id).unwrap();
             l.cl.begin(alloc)?;
-            if self.timing_armed && matches!(l.cl.kind, ListType::Direct | ListType::Compute | ListType::Copy) {
-                if let Some(timer) = self.gpu_timer.as_mut() {
-                    let slot = timer.alloc_slot()?;
-                    l.cl.write_timestamp(&timer.heap, slot)?;
-                    ts_slot = Some(slot);
-                }
-            }
-            l.open_ts_slot = ts_slot;
-            l.closed_ts_pair = None;
-            l.submitted_since_reset = false;
+            l.timing.begin(&mut l.cl, self.gpu_timer.as_mut())?;
             l.pending_indirect_relocs.clear();
             l.retained_resources.clear();
             l.retained_desc_heaps.clear();
@@ -577,16 +599,32 @@ impl MetalBackend {
         Ok(())
     }
 
-    /// Resolve accumulated hardware `gpu_busy` durations (ms) for each `(pair_lo, pair_hi)` slice.
+    pub(crate) fn resolved_gpu_timer_pairs(&mut self) -> Result<Vec<(u64, u64)>, String> {
+        self.drain_for_timing()?;
+        self.gpu_timer.as_ref().ok_or("benchmark GPU timer is unavailable")?.resolve_pairs()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn invalidate_first_bench_start(&mut self) {
+        self.drain_for_timing().unwrap();
+        let t = self.gpu_timer.as_mut().unwrap();
+        // Stop before the end slot. No GPU access remains after the drain.
+        unsafe { t.heap.invalidate_timestamp_prefix(t.pairs[0].0 + 1).unwrap() };
+    }
+
+    /// Sum submitted list intervals, including timing synchronization. Lists on
+    /// different queues can contribute overlapping time to the sum.
     pub fn resolve_bench_gpu_busy_ms(&mut self, ranges: &[(usize, usize)]) -> Result<Vec<f64>, String> {
-        self.checked_idle()?;
-        let Some(q) = self.primary_queue() else {
-            return Ok(vec![0.0; ranges.len()]);
-        };
-        let Some(timer) = self.gpu_timer.as_mut() else {
-            return Ok(vec![0.0; ranges.len()]);
-        };
-        timer.resolve_all_iterations_ms(&q, ranges)
+        let pairs = self.resolved_gpu_timer_pairs()?;
+        let freq = query::hardware_timestamp_frequency().ok_or("benchmark GPU timestamp frequency is unavailable")?;
+        ranges
+            .iter()
+            .map(|&(lo, hi)| {
+                let submitted = pairs.get(lo..hi).ok_or("invalid benchmark timestamp pair range")?;
+                let ticks: u128 = submitted.iter().map(|&(s, e)| u128::from(e - s)).sum();
+                Ok((ticks as f64 / freq as f64) * 1000.0)
+            })
+            .collect()
     }
 
     /// Read back the last presented swapchain buffer (or last bound/cleared RTV) as RGB8.
@@ -920,7 +958,7 @@ impl Backend for MetalBackend {
                 }
                 let kind = ListType::from_raw(*list_type).unwrap_or(ListType::Direct);
                 let mut cl = CommandList::new(kind).ok_or("CommandList::new failed")?;
-                let mut open_ts_slot = None;
+                let mut timing = ListTiming::Untimed;
                 // `ID3D12Device4::CreateCommandList1` captures `allocator == 0` and creates a
                 // closed command list that will be opened later by `Reset`.
                 if *allocator != 0 {
@@ -929,13 +967,7 @@ impl Backend for MetalBackend {
                         .get(allocator)
                         .ok_or_else(|| format!("unknown allocator {allocator:#x}"))?;
                     cl.begin(alloc)?;
-                    if self.timing_armed && matches!(kind, ListType::Direct | ListType::Compute | ListType::Copy) {
-                        if let Some(timer) = self.gpu_timer.as_mut() {
-                            let slot = timer.alloc_slot()?;
-                            cl.write_timestamp(&timer.heap, slot)?;
-                            open_ts_slot = Some(slot);
-                        }
-                    }
+                    timing.begin(&mut cl, self.gpu_timer.as_mut())?;
                     if *initial_pso != 0 {
                         if let Some(p) = self.psos.get(initial_pso).cloned() {
                             bind_pso(&mut cl, p);
@@ -948,9 +980,7 @@ impl Backend for MetalBackend {
                         cl,
                         alloc_id: *allocator,
                         initial_pso: *initial_pso,
-                        open_ts_slot,
-                        closed_ts_pair: None,
-                        submitted_since_reset: false,
+                        timing,
                         pending_indirect_relocs: Vec::new(),
                         retained_resources: Vec::new(),
                         retained_desc_heaps: Vec::new(),
@@ -1364,17 +1394,7 @@ impl Backend for MetalBackend {
                 l.cl.begin(alloc)?;
                 l.alloc_id = *allocator;
                 l.initial_pso = *pso;
-                let mut open_ts_slot = None;
-                if self.timing_armed && matches!(l.cl.kind, ListType::Direct | ListType::Compute | ListType::Copy) {
-                    if let Some(timer) = self.gpu_timer.as_mut() {
-                        let slot = timer.alloc_slot()?;
-                        l.cl.write_timestamp(&timer.heap, slot)?;
-                        open_ts_slot = Some(slot);
-                    }
-                }
-                l.open_ts_slot = open_ts_slot;
-                l.closed_ts_pair = None;
-                l.submitted_since_reset = false;
+                l.timing.begin(&mut l.cl, self.gpu_timer.as_mut())?;
                 l.pending_indirect_relocs.clear();
                 let old_retained = std::mem::take(&mut l.retained_resources);
                 let old_desc_heaps = std::mem::take(&mut l.retained_desc_heaps);
@@ -1398,17 +1418,15 @@ impl Backend for MetalBackend {
                     .lists
                     .get_mut(list)
                     .ok_or_else(|| format!("Close unknown command list {list:#x}"))?;
-                l.closed_ts_pair = None;
-                if let Some(start_slot) = l.open_ts_slot.take() {
-                    if self.timing_armed {
-                        if let Some(timer) = self.gpu_timer.as_mut() {
-                            let end_slot = timer.alloc_slot()?;
-                            l.cl.write_timestamp(&timer.heap, end_slot)?;
-                            l.closed_ts_pair = Some((start_slot, end_slot));
-                        }
-                    }
+                if let ListTiming::Started(start) = l.timing {
+                    l.timing = ListTiming::Expired;
+                    let timer = self.gpu_timer.as_mut().ok_or("missing benchmark GPU timer")?;
+                    let end = timer.alloc_slot()?;
+                    l.cl.close_with_timestamp(&timer.heap, end)?;
+                    l.timing = ListTiming::Closed(start, end);
+                } else {
+                    l.cl.close()?;
                 }
-                l.cl.close()?;
                 Ok(Handled::Done)
             }
             Call::ClearState { list, pso } => {
@@ -2108,21 +2126,18 @@ impl Backend for MetalBackend {
                         .lists
                         .get(&id)
                         .ok_or_else(|| format!("ExecuteCommandLists unknown list {id:#x}"))?;
-                    if self.timing_armed
-                        && matches!(l.cl.kind, ListType::Direct | ListType::Compute | ListType::Copy)
-                    {
-                        if l.submitted_since_reset {
-                            return Err(format!(
-                                "cannot benchmark repeated submission of closed command list {id:#x} \
-                                 without Reset (re-executing baked timestamp writes would overwrite slots \
-                                 and understate gpu_busy_ms)"
-                            ));
-                        }
-                        if l.closed_ts_pair.is_none() {
-                            return Err(format!(
-                                "cannot benchmark command list {id:#x} recorded while GPU timing was disarmed"
-                            ));
-                        }
+                    let timed = self.gpu_timer.as_ref().is_some_and(|t| t.armed)
+                        && l.cl.kind != ListType::Bundle;
+                    match l.timing {
+                        ListTiming::Untimed if !timed => {}
+                        ListTiming::Closed(..) => {}
+                        ListTiming::Submitted => return Err(format!(
+                            "cannot benchmark repeated submission of closed command list {id:#x} \
+                             without Reset (would overwrite its timestamps)"
+                        )),
+                        _ => return Err(format!(
+                            "cannot submit command list {id:#x} without a closed timestamp pair in this batch"
+                        )),
                     }
                 }
                 // Extract command lists in submission order, execute as one batch, then restore.
@@ -2157,14 +2172,12 @@ impl Backend for MetalBackend {
                 }
                 self.queue_busy.insert(*queue);
                 for (id, mut l) in taken {
-                    if self.timing_armed {
-                        if let Some(pair) = l.closed_ts_pair.take() {
-                            if let Some(timer) = self.gpu_timer.as_mut() {
-                                timer.pairs.push(pair);
-                            }
+                    if let ListTiming::Closed(start, end) = l.timing {
+                        if let Some(t) = self.gpu_timer.as_mut().filter(|t| t.armed) {
+                            t.pairs.push((start, end));
                         }
+                        l.timing = ListTiming::Submitted;
                     }
-                    l.submitted_since_reset = true;
                     self.lists.insert(id, l);
                 }
                 Ok(Handled::Done)

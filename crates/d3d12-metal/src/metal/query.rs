@@ -387,10 +387,14 @@ unsafe impl Sync for QueryHeap {}
 
 /// GPU timestamp ticks per second (`GetTimestampFrequency`).
 pub fn timestamp_frequency() -> u64 {
+    hardware_timestamp_frequency().unwrap_or(1_000_000_000)
+}
+
+/// Measured intervals require the device's actual tick rate.
+pub fn hardware_timestamp_frequency() -> Option<u64> {
     super::device()
         .map(|d| d.dev.queryTimestampFrequency())
         .filter(|&f| f != 0)
-        .unwrap_or(1_000_000_000)
 }
 
 impl QueryHeap {
@@ -409,6 +413,67 @@ impl QueryHeap {
     #[inline]
     pub fn is_staged_timestamp(&self) -> bool {
         self.timestamp_buffer.is_some()
+    }
+
+    fn staged_timestamp_ptr(&self, count: usize) -> Result<*mut u8, String> {
+        let b = self.timestamp_buffer.as_ref().ok_or("missing timestamp backing")?;
+        if b.storageMode() != MTLStorageMode::Shared || b.length() < count * 8 {
+            return Err("invalid staged timestamp buffer".into());
+        }
+        Ok(b.contents().as_ptr().cast())
+    }
+
+    /// Invalidate the first `count` timestamps before reusing their slots. Use
+    /// a prefix because AGX on M3 Ultra can invalidate from zero even when
+    /// `invalidateCounterRange` receives a nonzero location.
+    ///
+    /// # Safety
+    /// The caller must have exclusive CPU and GPU access to the heap and
+    /// any staged storage. All prior GPU users must have completed.
+    pub unsafe fn invalidate_timestamp_prefix(&mut self, count: u32) -> Result<(), String> {
+        if count > self.count {
+            return Err("timestamp invalidation exceeds heap".into());
+        }
+        if count == 0 {
+            return Ok(());
+        }
+        let n = count as usize;
+        if let Some(h) = &self.timestamps {
+            unsafe { h.invalidateCounterRange(NSRange::new(0, n)) };
+        } else {
+            // Match Metal's invalid result for just the recycled staged slots.
+            unsafe { std::ptr::write_bytes(self.staged_timestamp_ptr(n)?, 0, n * 8) };
+        }
+        Ok(())
+    }
+
+    /// Read the first `count` hardware timestamps on the CPU timeline.
+    ///
+    /// # Safety
+    /// All GPU users must have completed. Keep the heap and any staged
+    /// storage idle during the read, including writes through CPU aliases.
+    pub unsafe fn read_timestamp_prefix(&self, count: u32) -> Result<Vec<u64>, String> {
+        if count > self.count {
+            return Err("timestamp read exceeds heap".into());
+        }
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let n = count as usize;
+        let resolved;
+        let bytes = if let Some(h) = &self.timestamps {
+            resolved = unsafe { h.resolveCounterRange(NSRange::new(0, n)) }
+                .ok_or("timestamp heap resolve failed")?
+                .to_vec();
+            if resolved.len() != n * 8 {
+                return Err(format!("incomplete timestamp resolve for {n} slots"));
+            }
+            resolved.as_slice()
+        } else {
+            // Staged writes resolve into shared storage on the recording list.
+            unsafe { std::slice::from_raw_parts(self.staged_timestamp_ptr(n)?, n * 8) }
+        };
+        Ok(bytes.chunks_exact(8).map(|b| u64::from_ne_bytes(b.try_into().unwrap())).collect())
     }
 
     /// Create a query heap with distinct validation (`InvalidArg`) vs allocation
