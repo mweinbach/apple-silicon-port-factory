@@ -24,6 +24,22 @@ use crate::spirv_metal::{
 };
 use crate::Error;
 
+/// Check an offline single-entry library without loading Metal or importing
+/// its original program. The device still has to accept the actual AIR.
+pub(crate) fn check_single_export(
+    bytes: &[u8],
+    stage: ShaderStage,
+    name: &str,
+) -> Result<(), Error> {
+    let entries = artifact::metal_entries(bytes)?;
+    if !matches!(entries.as_slice(), [entry] if entry.name == name && entry.stage() == Some(stage)) {
+        return Err(Error::InvalidInput(format!(
+            "expected a single {stage:?} Metal export named {name:?}"
+        )));
+    }
+    Ok(())
+}
+
 /// Canonical identifier for every shader file/container format recognized by the translator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ShaderFormatId {
