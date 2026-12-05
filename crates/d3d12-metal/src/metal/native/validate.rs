@@ -34,7 +34,7 @@ impl Plan {
             return Err(e.clone());
         }
         keep.begin_image_list();
-        keep.begin_depth_list(self)?;
+        keep.begin_depth_list(self);
         let trace_colors = self.steps.iter().any(|s| matches!(s, Step::ColorClear(_)));
         let trace_images = trace_colors
             || self.steps.iter().any(|s| matches!(s, Step::Group(g) if g.handoff.is_some()));
@@ -207,7 +207,7 @@ impl Plan {
         if start != self.checks.len() || input_start != self.inputs.len() {
             return Err("incomplete native descriptor admission group".into());
         }
-        Ok(())
+        keep.finish_depth_list(self)
     }
 }
 

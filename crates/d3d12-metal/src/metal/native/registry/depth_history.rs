@@ -238,17 +238,29 @@ impl Contacts {
 }
 
 impl Pins {
-    pub(in crate::metal::native) fn begin_depth_list(&mut self, plan: &Plan) -> Result<(), String> {
+    pub(in crate::metal::native) fn begin_depth_list(&mut self, plan: &Plan) {
         self.depth.opaque |= plan.depth.opaque || !plan.rays.is_empty();
         self.depth.passes.clear();
         for (r, test) in &plan.depth.passes {
-            let owner = r.live()?;
-            let id = Arc::as_ptr(&owner) as usize;
+            // The retained Weak prevents reuse of this identity. Resolve it
+            // in ordinary input order, so a stale DSV fails at the actual
+            // attachment with the same descriptor context as other views.
+            let id = r.0.as_ptr() as usize;
             self.depth
                 .passes
                 .entry(id)
                 .and_modify(|ok| *ok &= *test)
                 .or_insert(*test);
+        }
+    }
+    pub(in crate::metal::native) fn finish_depth_list(&mut self, plan: &Plan) -> Result<(), String> {
+        for (r, _) in &plan.depth.passes {
+            if !self.allocations.contains_key(&(r.0.as_ptr() as usize)) {
+                // A pass outside the ordinary input path supplies no proof.
+                // Preserve the lifetime check for that case too.
+                r.live()?;
+                self.depth.opaque = true;
+            }
         }
         Ok(())
     }
