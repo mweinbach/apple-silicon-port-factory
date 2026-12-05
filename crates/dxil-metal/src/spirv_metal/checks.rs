@@ -1334,3 +1334,31 @@ fn writer_rejects_non_native_stride_if_ir_bypasses_normalization() {
         .unwrap();
     assert_eq!(array.stride, 16);
 }
+
+#[test]
+fn interface_offsets_never_become_ordinary_locations() {
+    use spirv::{Decoration, Op};
+    for vertex in [false, true] {
+        let mut words = interface_block(vertex);
+        let (at, _, _) = spv::instructions(&words)
+            .find(|(_, op, _)| *op == Some(Op::Decorate))
+            .unwrap();
+        words.splice(
+            at..at,
+            [
+                (5 << 16) | Op::MemberDecorate as u32,
+                10,
+                0,
+                Decoration::Offset as u32,
+                0,
+            ],
+        );
+        let input = bytes(&words);
+        assert!(prepare(ShaderSource::Spirv(&input), &selected("main"))
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("interface Offset"));
+        assert!(optimize_spirv(&input).is_err());
+    }
+}

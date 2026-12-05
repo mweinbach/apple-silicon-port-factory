@@ -478,6 +478,7 @@ fn parse(
         normalized.extend_from_slice(w);
     }
     if strict {
+        interface_blocks::check_offsets(&normalized)?;
         layout::lower(&mut normalized)?;
     }
     interface_blocks::for_reader(&mut normalized)?;

@@ -10,6 +10,47 @@ use spirv::StorageClass;
 
 use super::{edit::Writer, instructions, invalid, unsupported, Error, Op, D};
 
+/// Vulkan standalone SPIR-V VUIDs 12509 and 04716. An Offset on a
+/// stage input or output describes a different interface (per-task data or
+/// transform feedback). Never consume it as ordinary location packing.
+/// Check before a shared memory type can acquire a separate physical copy.
+pub(super) fn check_offsets(words: &[u32]) -> Result<(), Error> {
+    let mut offsets = BTreeSet::new();
+    let mut arrays = BTreeMap::new();
+    let mut interfaces = BTreeMap::new();
+    for (_, op, w) in instructions(words) {
+        match (op, w) {
+            (Some(Op::Decorate), [_, id, d, _]) | (Some(Op::MemberDecorate), [_, id, _, d, _])
+                if *d == D::Offset as u32 =>
+            {
+                offsets.insert(*id);
+            }
+            (Some(Op::TypeArray | Op::TypeRuntimeArray), [_, id, base, ..]) => {
+                // Types are declared before they are used.
+                arrays.insert(*id, arrays.get(base).copied().unwrap_or(*base));
+            }
+            (Some(Op::TypePointer), [_, id, space, ty])
+                if matches!(
+                    StorageClass::from_u32(*space),
+                    Some(StorageClass::Input | StorageClass::Output)
+                ) =>
+            {
+                interfaces.insert(*id, arrays.get(ty).copied().unwrap_or(*ty));
+            }
+            (Some(Op::Variable), [_, ptr, id, ..]) => {
+                if interfaces
+                    .get(ptr)
+                    .is_some_and(|ty| offsets.contains(ty) || offsets.contains(id))
+                {
+                    return Err(unsupported(format!("stage interface Offset on %{id} requires per-task data or transform feedback")));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn for_reader(words: &mut Vec<u32>) -> Result<(), Error> {
     let mut structs = BTreeMap::new();
     let mut pointers = BTreeMap::new();
