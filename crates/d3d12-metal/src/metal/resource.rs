@@ -1010,6 +1010,9 @@ pub fn texture_descriptor(desc: &ResourceDesc, extra_usage: MTLTextureUsage) -> 
     let arr = desc.array_size() as usize;
     let ty = match (desc.Dimension, arr > 1, samples > 1) {
         (dim::TEXTURE1D, array, _) => {
+            if matches!(desc.Format, 94..=96) {
+                return Err(CreateError::InvalidArg("BC6H has no D3D 1D texture form".into()));
+            }
             if desc.Height != 1 || !(1..=16384).contains(&desc.Width)
                 || !(1..=2048).contains(&desc.DepthOrArraySize) || desc.SampleCount != 1 || desc.SampleQuality != 0
                 || desc.mip_levels() > 64 - desc.Width.leading_zeros()

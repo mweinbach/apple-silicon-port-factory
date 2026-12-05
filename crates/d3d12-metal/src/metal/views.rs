@@ -402,6 +402,9 @@ pub(super) fn packed_metadata(
         MTLPixelFormat::R16Float => 54,
         MTLPixelFormat::RG16Float => 34,
         MTLPixelFormat::RGBA16Float => 10,
+        MTLPixelFormat::RGB9E5Float => 67,
+        MTLPixelFormat::BC6H_RGBUfloat => 95,
+        MTLPixelFormat::BC6H_RGBFloat => 96,
         MTLPixelFormat::RG11B10Float => 26,
         _ => return 0,
     };
@@ -442,6 +445,21 @@ fn srv_texture(
 fn texture_entry(id: Option<u64>, min_lod: f32) -> Result<Entry, String> {
     let id = id.ok_or("texture view creation failed")?;
     Ok(DescriptorTableEntry::texture(id, min_lod, 0).to_bytes())
+}
+
+/// The renderer allocates BC6H_TYPELESS with PixelFormatView, so either
+/// signedness can be selected by the SRV. A typed allocation lacks that
+/// usage. Equal byte sizes alone also cannot authorize a shared-exponent
+/// view. Check before asking Metal to create a view, including on replay.
+pub(super) fn decoded_rgb_cast(resource: u32, view: u32) -> Option<bool> {
+    if !matches!(resource, 67 | 94..=96) && !matches!(view, 67 | 94..=96) {
+        return None;
+    }
+    Some(match resource {
+        94 => matches!(view, 95 | 96),
+        67 | 95 | 96 => view == 0 || view == resource,
+        _ => false,
+    })
 }
 
 /// Resolve an explicit D3D view against the allocation. A one-row D3D 2D
@@ -785,6 +803,9 @@ fn make_srv_entry(r: Option<&Resource>, desc: Option<&[u8; 40]>) -> Result<Encod
     }
     if r.texture().is_none() {
         return Err(format!("texture SRV (dimension {dimension}) of a buffer"));
+    }
+    if r.native.is_some() && decoded_rgb_cast(r.desc.Format, dxgi) == Some(false) {
+        return Err("unsupported BC6H or RGB9E5 texture view cast".into());
     }
     let fmt = format::view_format(dxgi, r.mtl_format);
     let swz = if mapping == DEFAULT_MAPPING && !matches!(dxgi, 47 | 22 | 88 | 93) { SWIZZLE_IDENTITY } else { swizzle(mapping, dxgi) };

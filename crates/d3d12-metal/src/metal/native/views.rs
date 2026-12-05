@@ -344,7 +344,7 @@ pub(in crate::metal) fn note_texture(
             dxgi,
             depth,
             projection_swizzle,
-            half_metadata: if !writable && matches!(dxgi, 10 | 34 | 54) {
+            half_metadata: if !writable && dxil_metal::native_dxil::packed_filter::half_channels(dxgi).is_some() {
                 crate::metal::views::packed_metadata(fmt, metal_type, swizzle, true)
             } else {
                 0

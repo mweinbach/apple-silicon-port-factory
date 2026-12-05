@@ -50,17 +50,26 @@ pub fn mapped_image(black: u8, white: u8) -> u64 {
     PACKED | (u64::from(black) << 8) | (u64::from(white) << 12)
 }
 
-/// R16_FLOAT, R16G16_FLOAT and R16G16B16A16_FLOAT. Encode Metal's
-/// four selectors (zero, one, R, G, B, A) after resolving channels
-/// absent in the physical view. This applies the SRV mapping to all
-/// three border colors, their signed zeros and the empty-interval value.
+/// Formats whose decoded taps fit the signed half accumulator. BC6H
+/// finishes in binary16 (including SF16's possible negative infinity).
+/// Each RGB9E5 component is m * 2^(e-24), m <= 511, e <= 31, also
+/// exactly representable in binary16. D3D11.3 §§19.5.13, 19.3.2.
+/// Keep the actual typed format in the word. R11G11B10 has its own ABI.
+pub fn half_channels(dxgi: u32) -> Option<u8> {
+    match dxgi {
+        54 => Some(1),
+        34 => Some(2),
+        67 | 95 | 96 => Some(3),
+        10 => Some(4),
+        _ => None,
+    }
+}
+
+/// Encode Metal's four selectors (zero, one, R, G, B, A) after resolving
+/// channels absent in the physical view. This applies the SRV mapping to
+/// all three border colors, their signed zeros and the empty interval.
 pub fn half_image(dxgi: u32, swizzle: [u8; 4]) -> Option<u64> {
-    let count = match dxgi {
-        54 => 1,
-        34 => 2,
-        10 => 4,
-        _ => return None,
-    };
+    let count = half_channels(dxgi)?;
     let mut word = u64::from(dxgi);
     for (i, channel) in swizzle.into_iter().enumerate() {
         let channel = match channel {
@@ -75,9 +84,14 @@ pub fn half_image(dxgi: u32, swizzle: [u8; 4]) -> Option<u64> {
 
 pub(super) fn valid_image(a: &ResourceAccess, word: u64) -> bool {
     if word & 255 != PACKED {
+        let dxgi = (word & 255) as u32;
+        if matches!(dxgi, 95 | 96)
+            && matches!(a.kind, Kind::Texture1d { .. } | Kind::Texture1dArray { .. })
+        {
+            return false;
+        }
         let channels = std::array::from_fn(|i| ((word >> (8 + 3 * i)) & 7) as u8);
-        return (ordinary(a) || float_cube(a))
-            && half_image((word & 255) as u32, channels) == Some(word);
+        return (ordinary(a) || float_cube(a)) && half_image(dxgi, channels) == Some(word);
     }
     let black = ((word >> 8) & 15) as u8;
     let white = ((word >> 12) & 15) as u8;

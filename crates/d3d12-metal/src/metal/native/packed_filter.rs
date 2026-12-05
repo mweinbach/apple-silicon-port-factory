@@ -6,7 +6,7 @@ use super::{record::Check, views::SamplerFact};
 use crate::metal::views::Spatial;
 use dxil_metal::{
     native_dxil::{
-        packed_filter::{LINEAR, PACKED},
+        packed_filter::{half_channels, LINEAR, PACKED},
         sampler, ResourceKind as Kind,
     },
     runtime::DescriptorTableEntry as Slot,
@@ -130,7 +130,7 @@ impl Policy {
             } else {
                 self.packed
             }
-        } else if matches!(dxgi, 10 | 34 | 54) {
+        } else if half_channels(dxgi).is_some() {
             let mut error = self.half;
             if slot.metadata >> 32 == 0 {
                 error = error.or(self.half_unmarked);
