@@ -16,6 +16,14 @@ pub(super) struct Resize {
 }
 
 impl Resize {
+    pub(super) fn range_name(self) -> &'static str {
+        if self.growing {
+            "growing image"
+        } else {
+            "returning volume pair"
+        }
+    }
+
     fn larger(self) -> Range {
         if self.growing {
             self.after
@@ -111,7 +119,10 @@ impl Pins {
                 r != before && r != after && resize.overlaps(r)
             })
         }) {
-            return Err("another placement already contacted the image resize range".into());
+            return Err(format!(
+                "another placement already contacted the {} range",
+                resize.range_name()
+            ));
         }
         // The larger interval covers the intact prefix too. Protect the
         // pair in both directions through physical and ordered
@@ -136,12 +147,17 @@ impl Pins {
             before,
             after,
             volume_input,
-            ..
+            growing,
         } in &self.resizes
         {
+            let action = if growing { "growth" } else { "return" };
             let q = queue
                 .filter(|_| !self.invalidations.incomplete)
-                .ok_or("placed image resize requires a fully tracked native queue submission")?;
+                .ok_or_else(|| {
+                    format!(
+                        "placed image {action} requires a fully tracked native queue submission"
+                    )
+                })?;
             for r in [before, after].into_iter().chain(volume_input) {
                 let owner = &self.allocations[&r.owner];
                 if !owner
@@ -150,7 +166,7 @@ impl Pins {
                     .is_some_and(|h| h.ordered_or_fresh(q, owner.submitted.load(Ordering::Relaxed)))
                 {
                     return Err(format!(
-                        "placed image resize requires ordered contacts on this queue for owner {:#x}",
+                        "placed image {action} requires ordered contacts on this queue for owner {:#x}",
                         r.owner
                     ));
                 }

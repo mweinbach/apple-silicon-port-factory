@@ -514,8 +514,8 @@ impl Flight {
         for resize in resizes {
             if let Some(r) = self.touched.iter().find(|&&r| resize.pending_conflict(r)) {
                 return Err(format!(
-                    "pending placement use conflicts with image resize on heap {:#x}, owner {:#x} [{:#x},{:#x})",
-                    r.heap, r.owner, r.lo, r.hi
+                    "pending placement use conflicts with {} on heap {:#x}, owner {:#x} [{:#x},{:#x})",
+                    resize.range_name(), r.heap, r.owner, r.lo, r.hi
                 ));
             }
         }
