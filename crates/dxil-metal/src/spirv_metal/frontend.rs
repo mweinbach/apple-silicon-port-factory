@@ -593,7 +593,10 @@ impl PreparedShader<'_> {
 
     /// Entry zero is the sole selected entry. Reflection's `ir_interface`
     /// describes this validated stage before emission. For extended stages
-    /// also inspect [ShaderTranslation::requirements] for Metal ABI changes.
+    /// this may include private intrinsic signatures describing effects
+    /// (e.g. texture reads and writes for a single atomic exchange). Use
+    /// [Self::emit] to implement those operations and inspect
+    /// [ShaderTranslation::requirements] for the final Metal contract.
     pub fn module(&self) -> &naga::Module {
         &self.module
     }

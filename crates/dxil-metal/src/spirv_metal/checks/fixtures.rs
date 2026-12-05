@@ -594,3 +594,75 @@ pub fn relocated_block(vertex: bool) -> Vec<u32> {
     }
     out.finish()
 }
+
+/// Exchange -7 into (0,1), then exchange the old value into (1,0).
+/// Discarding the second return value must retain the write side effect.
+pub fn signed_exchange(ordered: bool) -> Vec<u32> {
+    let mut words = vec![spirv::MAGIC_NUMBER, 0x00010500, 0, 21, 0];
+    let mut emit = |op: Op, args: &[u32]| {
+        words.push(((args.len() as u32 + 1) << 16) | op as u32);
+        words.extend_from_slice(args);
+    };
+    emit(Op::Capability, &[spirv::Capability::Shader as u32]);
+    emit(Op::MemoryModel, &[0, 1]);
+    emit(
+        Op::EntryPoint,
+        &[
+            ExecutionModel::GLCompute as u32,
+            14,
+            u32::from_le_bytes(*b"main"),
+            0,
+            8,
+        ],
+    );
+    emit(
+        Op::ExecutionMode,
+        &[14, ExecutionMode::LocalSize as u32, 1, 1, 1],
+    );
+    emit(Op::Decorate, &[8, D::DescriptorSet as u32, 1]);
+    emit(Op::Decorate, &[8, D::Binding as u32, 3]);
+    emit(Op::TypeVoid, &[1]);
+    emit(Op::TypeFunction, &[2, 1]);
+    emit(Op::TypeInt, &[3, 32, 1]);
+    emit(Op::TypeVector, &[4, 3, 2]);
+    emit(
+        Op::TypeImage,
+        &[
+            5,
+            3,
+            spirv::Dim::Dim2D as u32,
+            0,
+            0,
+            0,
+            2,
+            spirv::ImageFormat::R32i as u32,
+        ],
+    );
+    emit(Op::TypePointer, &[6, Space::UniformConstant as u32, 5]);
+    emit(Op::TypePointer, &[7, Space::Image as u32, 3]);
+    emit(Op::Variable, &[6, 8, Space::UniformConstant as u32]);
+    emit(Op::Constant, &[3, 9, 0]);
+    emit(Op::Constant, &[3, 10, 1]); // Device
+    emit(Op::Constant, &[3, 11, -7i32 as u32]);
+    emit(Op::ConstantComposite, &[4, 12, 9, 10]);
+    emit(Op::ConstantComposite, &[4, 13, 10, 9]);
+    let semantics = if ordered {
+        use spirv::MemorySemantics as S;
+        emit(
+            Op::Constant,
+            &[3, 20, (S::ACQUIRE_RELEASE | S::IMAGE_MEMORY).bits()],
+        );
+        20
+    } else {
+        9
+    };
+    emit(Op::Function, &[1, 14, 0, 2]);
+    emit(Op::Label, &[15]);
+    emit(Op::ImageTexelPointer, &[7, 16, 8, 12, 9]);
+    emit(Op::AtomicExchange, &[3, 17, 16, 10, semantics, 11]);
+    emit(Op::ImageTexelPointer, &[7, 18, 8, 13, 9]);
+    emit(Op::AtomicExchange, &[3, 19, 18, 10, semantics, 17]);
+    emit(Op::Return, &[]);
+    emit(Op::FunctionEnd, &[]);
+    words
+}

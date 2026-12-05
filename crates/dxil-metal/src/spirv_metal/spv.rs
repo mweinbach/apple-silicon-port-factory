@@ -7,6 +7,7 @@ pub(super) mod barycentric;
 pub(super) mod combined;
 mod derivatives;
 pub(super) mod edit;
+pub(super) mod exchange;
 mod features;
 mod formatless;
 mod interface;
@@ -300,6 +301,7 @@ fn parse(bytes: &[u8], options: &ShaderOptions, strict: bool) -> Result<Imported
     let mut notes = Vec::new();
     let frozen = specialize::freeze(&mut words, values)?;
     if strict {
+        exchange::lower(&mut words, &mut extensions)?;
         derivatives::lower(&mut words, &mut extensions)?;
         formatless::lower(&mut words, &mut extensions)?;
     }
