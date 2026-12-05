@@ -350,11 +350,12 @@ the exact identity `Apple M3 Ultra | Version 27.3 (Build 26C5047e)` on arm64
 macOS. An unknown build, localized identity mismatch or unproved view fails
 admission with a diagnostic. No device approval travels in the library.
 
-A [separate texture buffer check](../../crates/d3d12-metal/src/metal/native/typed_buffer.rs)
-on that device covers a fixed RG32Uint UAV that loads and stores unsigned
-pairs. It checks the actual Metal buffer, offset, extent, format, mapping
-and usage behind the final table entry. Other arguments cannot overlap
-that range. The proof excludes atomic and globally coherent access.
+The [RG32Uint texture buffer check](NATIVE_RG32_BUFFER.md) on that device
+covers a fixed UAV that loads and stores unsigned pairs in direct and
+indirect compute dispatches. It checks the actual Metal buffer, offset,
+extent, format, mapping and usage behind the final table entry. The range
+must be disjoint from other arguments, including indirect arguments and
+counts. The proof excludes atomic and globally coherent access.
 
 The public D3D format bits keep their existing limits. See Microsoft's
 [typed UAV load groups and feature queries](https://learn.microsoft.com/en-us/windows/win32/direct3d12/typed-unordered-access-view-loads).
