@@ -347,6 +347,26 @@ pub(super) fn packed_floor(q: &Queue) {
     let late = d.record(&p, 0., 1);
     d.set(0, &image, &view(2.5));
     d.refuse(q, &late, "ResourceMinLODClamp");
+
+    // One texel per pixel in the shifted view gives LOD zero. The
+    // instruction adds 0.75 and the sampler subtracts 0.25. Halfway
+    // across the two mapped levels, red and blue retain their low bits.
+    let biased = pipeline(VS, include_bytes!("../fixtures/packed_filter.bias.dxil"));
+    d.sampler(SamplerDesc {
+        filter: 0x15,
+        mip_lod_bias: -0.25,
+        ..state()
+    });
+    d.set(0, &image, &view(0.));
+    let late = d.record(&biased, 0.25, 0);
+    d.check(
+        q,
+        &late,
+        [0.5, 1. - 2f32.powi(-14), 1. - 2f32.powi(-12), 1.],
+    );
+    let late = d.record(&biased, 0.25, 0);
+    d.set(0, &image, &view(2.));
+    d.check(q, &late, [0., 1.984375, 1.96875, 1.]);
     heap::packed_floor(q);
 }
 

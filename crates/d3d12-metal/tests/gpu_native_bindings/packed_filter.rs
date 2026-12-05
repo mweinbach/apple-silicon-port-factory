@@ -9,6 +9,8 @@ use views::SamplerDesc;
 mod edges;
 #[path = "packed_filter/guards.rs"]
 mod guards;
+#[path = "packed_filter/precision.rs"]
+mod precision;
 
 const LOW: u32 = 0x7fc0_03ff;
 const HIGH: u32 = 0x4fde_023f;
@@ -502,6 +504,7 @@ fn reference() {
 pub(super) fn run(q: &Queue) {
     compare(q, ShaderProducer::NativeDxil);
     sweep(q);
+    precision::run(q);
     pairs(q);
     edges::run(q);
     gradient(q);
