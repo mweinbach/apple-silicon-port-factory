@@ -19,6 +19,10 @@ use std::collections::HashSet;
 
 pub(super) struct Pending {
     pub textures: HashSet<usize>,
+    predicates: Vec<PredicateWord>,
+}
+
+struct PredicateWord {
     guard: Guard,
     resource: usize,
     byte: usize,
@@ -26,6 +30,12 @@ pub(super) struct Pending {
 
 impl Pending {
     pub fn verify(&self, s: &Snapshot) -> Result<(), String> {
+        self.predicates.iter().try_for_each(|p| p.verify(s))
+    }
+}
+
+impl PredicateWord {
+    fn verify(&self, s: &Snapshot) -> Result<(), String> {
         let r = &s.resources[self.resource];
         let word = |bytes: &[u8]| -> Result<u32, String> {
             let b = bytes
@@ -236,17 +246,22 @@ pub(super) fn pending(s: &Snapshot, slots: &[Slot]) -> Result<Option<Pending>, S
     };
     let mut textures = HashSet::new();
     let mut protected = HashSet::new();
+    let mut required = HashSet::new();
     for (i, slot, descriptor) in candidates() {
         let mut matched = access.iter().filter(|a| matches_row(slot, &rs, a));
         let row = matched.next();
         let Some(id) = mismatch(s, slot, descriptor, row)? else {
             continue;
         };
-        if slot.count != 1 || row.and_then(|a| a.inactive).is_none() || matched.next().is_some() {
+        let Some(guard) = row
+            .and_then(|a| a.inactive)
+            .filter(|_| slot.count == 1 && matched.next().is_none())
+        else {
             return Err(format!(
                 "incompatible SRV without an inactive branch proof for {slot:?}"
             ));
-        }
+        };
+        required.insert(guard);
         protected.insert(id);
         if matches!(descriptor, Descriptor::Texture { .. }) {
             textures.insert(i);
@@ -255,14 +270,46 @@ pub(super) fn pending(s: &Snapshot, slots: &[Slot]) -> Result<Option<Pending>, S
     if protected.is_empty() {
         return Ok(None);
     }
-    let guard = inactive::contract(&access)
-        .map_err(|e| e.to_string())?
-        .ok_or("missing inactive predicate")?;
+    let mut predicates = Vec::new();
+    for guard in inactive::contract(&access).map_err(|e| e.to_string())? {
+        if required.remove(&guard) {
+            let p = predicate_word(s, slots, &rs, &access, guard)?;
+            protected.insert(p.resource as u32);
+            predicates.push(p);
+        }
+    }
+    if !required.is_empty() || predicates.is_empty() {
+        return Err("missing inactive predicate".into());
+    }
+    if pairs()
+        .any(|(slot, b)| slot.class == Class::Uav && protected.iter().any(|&id| writes(b, id)))
+    {
+        return Err(
+            "conditional snapshot has a writable alias of the predicate or excluded view".into(),
+        );
+    }
+    Ok(Some(Pending {
+        textures,
+        predicates,
+    }))
+}
+
+fn predicate_word(
+    s: &Snapshot,
+    slots: &[Slot],
+    rs: &RootSignature,
+    access: &[ResourceAccess],
+    guard: Guard,
+) -> Result<PredicateWord, String> {
     let (cbv, bytes) = access
         .iter()
         .find_map(|a| guard.source_bytes(a).map(|bytes| (a, bytes)))
         .ok_or("missing predicate CBV declaration")?;
-    let mut sources = pairs().filter(|(slot, _)| matches_row(*slot, &rs, cbv));
+    let mut sources = slots
+        .iter()
+        .copied()
+        .zip(&s.bindings)
+        .filter(|(slot, _)| matches_row(*slot, rs, cbv));
     let Some((
         Slot {
             psv_kind: 13,
@@ -287,21 +334,12 @@ pub(super) fn pending(s: &Snapshot, slots: &[Slot]) -> Result<Option<Pending>, S
     if sources.next().is_some() || !guard.covered_by(*offset, *metadata, bytes) {
         return Err("invalid predicate CBV extent or location".into());
     }
-    protected.insert(*resource);
-    if pairs()
-        .any(|(slot, b)| slot.class == Class::Uav && protected.iter().any(|&id| writes(b, id)))
-    {
-        return Err(
-            "conditional snapshot has a writable alias of the predicate or excluded view".into(),
-        );
-    }
     let byte = offset
         .checked_add(u64::from(guard.word) * 4)
         .ok_or("predicate address overflow")?;
-    Ok(Some(Pending {
-        textures,
+    Ok(PredicateWord {
         guard,
         resource: *resource as usize,
         byte: byte as usize,
-    }))
+    })
 }
