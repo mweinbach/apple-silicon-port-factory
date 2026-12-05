@@ -992,9 +992,25 @@ fn primitive_semantics() {
 }
 
 fn layered_strip<const BYTES: usize>(format: u32) {
+    use d3d12_metal::state::blend;
     let mut d = desc(1);
     d.rtv_formats = vec![format];
-    d.ps = Some(shader!("RoutedColor"));
+    let scalar = matches!(format, 41 | 42);
+    d.ps = if scalar {
+        Some(include_bytes!("fixtures/export_routed.ps.dxil"))
+    } else {
+        Some(shader!("RoutedColor"))
+    };
+    if format == 41 {
+        let a = &mut d.blend.RenderTarget[0];
+        a.BlendEnable = 1;
+        a.SrcBlend = blend::ONE;
+        a.DestBlend = blend::SRC_ALPHA;
+        a.BlendOp = 1;
+        a.SrcBlendAlpha = blend::ONE;
+        a.DestBlendAlpha = blend::ZERO;
+        a.BlendOpAlpha = 1;
+    }
     let rs = root();
     let p = Arc::new(
         GraphicsPipeline::new_with_geometry(rs.clone(), &d, shader!("Route"), "layered strip")
@@ -1007,9 +1023,17 @@ fn layered_strip<const BYTES: usize>(format: u32) {
         panic!("routed fragment lost the pipeline export options");
     };
     let export = outputs.colors[0].unwrap();
-    assert_eq!(export.width as usize, BYTES);
-    assert_eq!(export.mask, (1 << BYTES) - 1);
+    assert_eq!(outputs.unspecified_alpha, u8::from(format == 41));
+    assert_eq!(outputs.float_bits_to_uint, u8::from(format == 42));
+    let expected = match format {
+        28 => (4, 15),
+        41 => (4, 9),
+        42 | 61 => (1, 1),
+        _ => unreachable!(),
+    };
+    assert_eq!((export.width, export.mask), expected);
     let vb = words(&[0, 0, 23, 0]);
+    let seed = words(&[0, 0, 7, 0]);
     let args = words(&[1, 1, 0, 0]);
     let layout = IndirectLayout::new(16, &[(arg::DRAW, [0; 3])]).unwrap();
     for mode in 0..3 {
@@ -1046,6 +1070,13 @@ fn layered_strip<const BYTES: usize>(format: u32) {
                         })
                         .to_vec(),
                 );
+                // Seed different nonzero red. The second draw must run and
+                // give that destination zero weight in the blend.
+                if format == 41 {
+                    l.gfx.vbs[2] = (seed.gpu_va, 16, 16);
+                    l.draw(1, 1, 0, 0).unwrap();
+                    l.gfx.vbs[2] = (vb.gpu_va, 16, 16);
+                }
                 if mode == 1 {
                     l.execute_indirect(&layout, 1, args.gpu_va, None, None)
                         .unwrap();
@@ -1070,8 +1101,13 @@ fn layered_strip<const BYTES: usize>(format: u32) {
                 if layer != slice || x / 16 != viewport {
                     return [0; BYTES];
                 }
-                let rgba = [23 + n as u8, 1 + raw_layer as u8, 1 + raw_view as u8, 255];
-                std::array::from_fn(|i| rgba[i])
+                let bytes = if scalar {
+                    let red = ((raw_layer + 1) * 32 + raw_view + 23 + n) as f32 / 64.;
+                    red.to_le_bytes()
+                } else {
+                    [23 + n as u8, 1 + raw_layer as u8, 1 + raw_view as u8, 255]
+                };
+                std::array::from_fn(|i| bytes[i])
             },
         );
     }
@@ -1338,7 +1374,12 @@ fn routing_preserves_the_group_pixel_options() {
     assert_eq!(reference_options.sample_mask, Some(5));
     assert_eq!(native_options.sample_mask, Some(5));
     assert_eq!(reference_options.native_fragment, None);
-    assert_eq!(native_options.native_fragment.unwrap().colors[0].unwrap().mask, 15);
+    assert_eq!(
+        native_options.native_fragment.unwrap().colors[0]
+            .unwrap()
+            .mask,
+        15
+    );
     native_options.geometry_tessellation_emulation = true;
     native_options.metal_function_name = Some(ROUTED_FRAGMENT_ENTRY.into());
 
@@ -1435,8 +1476,8 @@ fn native_geometry() {
                 .inspect(true);
             let minimum = match policy.as_str() {
                 "msc" => 1,
-                "native" => 18,
-                "prefer-native" => 19,
+                "native" => 20,
+                "prefer-native" => 21,
                 _ => unreachable!(),
             };
             assert!(
@@ -1495,6 +1536,8 @@ fn native_geometry() {
         primitive_semantics();
         layered_strip::<4>(28); // RGBA8
         layered_strip::<1>(61); // Same PS, R8 only
+        layered_strip::<4>(41); // Scalar PS, blend-only alpha
+        layered_strip::<4>(42); // Same scalar PS, raw bits on R32_UINT
         adjacent_strips();
         stage_bindings(false);
         stage_bindings(true);

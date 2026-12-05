@@ -142,6 +142,8 @@ fn reflection(r: &ShaderReflection, producer: ShaderProducer) -> Value {
                         .str("component", format!("{:?}", f.component))
                         .u64("required_mask", f.mask.into())
                         .u64("metal_width", f.width.into())
+                        .bool("unspecified_alpha", outputs.unspecified_alpha & (1 << i) != 0)
+                        .bool("float_bits_to_uint", outputs.float_bits_to_uint & (1 << i) != 0)
                         .build(),
                 )
             });
@@ -503,11 +505,14 @@ mod tests {
     fn linked_fragment_reports_exact_lanes_alongside_the_legacy_summary() {
         use dxil_metal::{FragmentComponent, FragmentOutputs, FragmentTarget, ShaderStage};
         let mut outputs = FragmentOutputs::default();
-        outputs.colors[3] = Some(FragmentTarget {
-            component: FragmentComponent::Sint,
-            mask: 2,
-            width: 4,
-        });
+        outputs.colors[3] =
+            Some(FragmentTarget { component: FragmentComponent::Sint, mask: 2, width: 4 });
+        outputs.colors[5] =
+            Some(FragmentTarget { component: FragmentComponent::Float, mask: 9, width: 4 });
+        outputs.unspecified_alpha = 1 << 5;
+        outputs.colors[6] =
+            Some(FragmentTarget { component: FragmentComponent::Uint, mask: 1, width: 1 });
+        outputs.float_bits_to_uint = 1 << 6;
         let r = ShaderReflection {
             stage: ShaderStage::Fragment,
             function_name: "pixel".into(),
@@ -521,16 +526,22 @@ mod tests {
             json: String::new(),
         };
         let report = reflection(&r, ShaderProducer::NativeDxil);
-        assert_eq!(report.get("render_targets").unwrap().as_u64(), Some(1));
-        assert_eq!(report.get("integer_target_mask").unwrap().as_u64(), Some(8));
+        assert_eq!(report.get("render_targets").unwrap().as_u64(), Some(3));
+        assert_eq!(report.get("integer_target_mask").unwrap().as_u64(), Some(72));
         assert_eq!(report.get("discards").unwrap().as_bool(), Some(true));
         let colors = report.get("color_exports").unwrap().as_array().unwrap();
-        assert_eq!(colors.len(), 1);
+        assert_eq!(colors.len(), 3);
         let f = &colors[0];
         assert_eq!(f.get("slot").unwrap().as_u64(), Some(3));
         assert_eq!(f.get("required_mask").unwrap().as_u64(), Some(2));
         assert_eq!(f.get("metal_width").unwrap().as_u64(), Some(4));
         assert_eq!(f.get("component").unwrap().as_str(), Some("Sint"));
+        for (field, alpha, bits) in
+            [(&colors[0], false, false), (&colors[1], true, false), (&colors[2], false, true)]
+        {
+            assert_eq!(field.get("unspecified_alpha").unwrap().as_bool(), Some(alpha));
+            assert_eq!(field.get("float_bits_to_uint").unwrap().as_bool(), Some(bits));
+        }
     }
 
     #[test]

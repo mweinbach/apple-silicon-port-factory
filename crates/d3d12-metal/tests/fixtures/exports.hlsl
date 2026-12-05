@@ -41,6 +41,15 @@ BlendPair Pair(float4 pos : SV_Position) {
     return result;
 }
 
+// Exercise the geometry wrapper's layer and viewport inputs alongside both
+// output specializations. Every expected red is an exact binary fraction.
+// dxc -T ps_6_0 -E RoutedScalar -validator-version 1.6 -Fo export_routed.ps.dxil exports.hlsl
+float RoutedScalar(float4 pos : SV_Position, nointerpolation uint tag : TAG,
+                   nointerpolation uint layer : SV_RenderTargetArrayIndex,
+                   nointerpolation uint viewport : SV_ViewportArrayIndex) : SV_Target0 {
+    return float((layer + 1) * 32 + viewport + tag) / 64.0;
+}
+
 // Only the buffer and depth remain observable when the PSO binds no colors.
 // dxc -T ps_6_0 -E Effects -validator-version 1.6 -Fo export_effects.ps.dxil exports.hlsl
 RWByteAddressBuffer logWords : register(u0);
