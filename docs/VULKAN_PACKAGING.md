@@ -6,7 +6,8 @@ against a specific MoltenVK build through the builtin Windows Vulkan bridge.
 The default development package and live Vulkan passthrough remain available.
 
 The portable payload contains offline Metal libraries for **recorded stage
-groups**. A checked package can still encounter a new shader, layout, entry,
+groups** accepted by the live Vulkan bridge. Use a direct `vulkan-store`
+inventory here. Other offline program formats have separate consumers. A checked package can still encounter a new shader, layout, entry,
 specialization or render interface. Cache-only playback fails that request.
 Exercise the paths you intend to run, including settings and content changes,
 and retain the private originals so you can rebuild.
@@ -30,12 +31,15 @@ driver, copy a Vulkan SDK or search the host for a substitute.
   A generic Vulkan loader cannot substitute for the checked driver.
 * Ordinary drivers can compile their own internal Metal command shaders at
   runtime. For a driver with offline utilities, capture with the matching
-  source-capable metadata driver first. Supply the offline driver when
-  packaging. Preflight reports its `portSealedUtilitiesMVK1` declaration.
+  source-capable metadata driver first. To build the offline variant, run
+  `crates/dxil-metal/tools/moltenvk/build.sh --sealed NEW_DIRECTORY` explicitly.
+  The helper fetches pinned upstream sources unless supplied local archives.
+  Supply the resulting dylib when packaging. Preflight reports its `portSealedUtilitiesMVK1` declaration.
   Measure actual compilation and readbacks independently.
 * Pass one UTF-8 `--moltenvk-notices` file for **that exact binary**. Combine
   applicable licenses, attribution, notices, modification statements and
   other required materials for MoltenVK and all included dependencies.
+  For offline utilities include the original command and watermark credits.
   Consult the [upstream license](https://github.com/KhronosGroup/MoltenVK/blob/v1.4.0/LICENSE)
   and the distribution you used. The packager preserves this file byte for
   byte. It checks presence and identity and cannot determine permission or
@@ -122,7 +126,8 @@ and refuses Direct3D shader compilation.
 
 The factory stages a sibling directory and verifies the signed result before
 publishing it. Run `bundle-verify` on a Mac with the developer Mach-O
-inspection tools. The signed launcher can run its own preflight without them. Local ad hoc signing is the default. Use the usual signing
+inspection tools. The signed launcher can run its own preflight without them.
+Local ad hoc signing is the default. Use the usual signing
 identity options if appropriate. Preserve nested signatures because changing
 the driver or runner bytes requires a new package. Verify the origin of any
 app you receive independently. Ad hoc validity alone establishes no publisher.
@@ -162,7 +167,8 @@ Use one complete log for the specific inventory.
 
 ```sh
 logs=$(mktemp -d)
-PORT_CHILD_STDIO=1 PORT_LOG_DIR="$logs" RUST_LOG=vulkan=info "$run" >"$logs/combined" 2>&1
+PORT_CHILD_STDIO=1 PORT_CHILD_LOG_STDERR=1 PORT_LOG_DIR="$logs" \
+  RUST_LOG=vulkan=info "$run" >"$logs/combined" 2>&1
 "$bin/vulkan-store" verify "$app/Contents/Resources/VulkanShaders/Store" \
   --capture "$capture" --links "$logs/combined"
 ```
@@ -235,8 +241,8 @@ gate "$graphics_fixture" signed_offline_graphics
 Each case keeps signed apps, hashes, statuses and raw diagnostics under its
 own new directory. The tests use fresh homes, block network, app writes,
 private capture reads and shader tools during playback, and inject conflicting
-paths and modes. Passthrough first confirms that the counters detect conversion. A second
-playback records both streams in order. The guest flushes
+paths and modes. Passthrough first confirms that the counters detect
+conversion. A second playback records both streams in order. The guest flushes
 `STORE_BEFORE_SHADERS` after device creation and before submitting any shader.
 The test checks every group link and requires zero SPIR-V conversion and zero
 MSL source compilation after that marker. It checks each of the four compute
@@ -246,7 +252,8 @@ passthrough and direct capture on the same hardware. These comparisons are
 local observations. They do not impose cross-device equality on results that
 the source or graphics API leaves unspecified.
 
-The stock case also imports a store alongside Direct3D, verifies
+The offline graphics case imports a standalone macOS 26.0 store into the
+macOS 27 app. The stock case also imports a store alongside Direct3D, verifies
 strict archive replay and exercises a real cache miss with an incomplete set
 of otherwise valid recorded batches. These checks cover the authored fixtures
 on the test machine. Test your actual content and destination separately.

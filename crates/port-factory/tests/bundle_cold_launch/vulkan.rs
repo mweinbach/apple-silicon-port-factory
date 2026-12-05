@@ -4,6 +4,7 @@
 
 use super::precompiled;
 use dxil_metal::{
+    spirv_metal::MetalTarget,
     vulkan_bundle::{Package, DRIVER, NOTICES, ROOT, STORE},
     vulkan_store::{Capture, Store, INDEX},
 };
@@ -115,6 +116,7 @@ fn env_for_guest(cmd: &mut Command, home: &Path) {
         .env("TRANSLATOR_HOME", home.join("drive"))
         .env("PORT_HEADLESS", "1")
         .env("PORT_CHILD_STDIO", "1")
+        .env("PORT_CHILD_LOG_STDERR", "1")
         .env("AW2_NO_ACTIVATE", "1")
         .env("PORT_LOG_DIR", home.join("logs"))
         .env("PORT_PREWARM_SHADER_THREADS", "1")
@@ -176,10 +178,17 @@ fn isolated(dir: &Path, app: &Path, home: &str, binary: &Path) -> Command {
 fn count(log: &str, event: &str) -> usize {
     // Require a measured driver total, including for zero. A missing message
     // cannot establish that a conversion never ran.
-    log.lines()
-        .find(|s| s.contains(event) && s.contains("count: "))
-        .unwrap_or_else(|| panic!("no MoltenVK statistic for {event}"))
-        .rsplit_once("count: ")
+    let mut rows = log
+        .lines()
+        .filter(|s| s.contains(event) && s.contains("count: "));
+    let row = rows
+        .next()
+        .unwrap_or_else(|| panic!("no MoltenVK statistic for {event}"));
+    assert!(
+        rows.next().is_none(),
+        "expected one device summary for {event}"
+    );
+    row.rsplit_once("count: ")
         .unwrap()
         .1
         .trim()
@@ -324,7 +333,8 @@ fn check_app(
     let log = record(&evidence, "play", &mut run("play"), None);
     direct_readbacks(&log, graphics);
     assert!(log.contains(&format!(
-        "Loaded Vulkan/MoltenVK backend from {} ",
+        "PORT_VK_PACKAGE active package={} mode=cache-only sealed_utilities_v1={offline} driver={}",
+        package.id,
         contents.join(DRIVER).display()
     )));
     if graphics {
@@ -332,8 +342,9 @@ fn check_app(
     }
     package.store.verify_links(log.as_bytes()).unwrap();
     assert!(!log.contains("backend=msl") && !log.contains("PORT_VK_STORE captured"));
-    assert!(log.contains("backend=metallib"));
+    assert!(!log.contains("PORT_VK_SHADER passthrough"));
     assert_eq!(count(&log, CONVERT), 0);
+    assert_eq!(count(&log, "Read MSL from pipeline cache"), 0);
     let stages = package
         .store
         .inventory()
@@ -341,13 +352,16 @@ fn check_app(
         .values()
         .map(|g| g.stages.len())
         .sum::<usize>();
-    let loads = stages + usize::from(offline);
-    assert_eq!(count(&log, LOAD), loads);
-    assert!(count(&log, LINK) >= package.store.inventory().groups.len());
+    assert_eq!(log.matches("backend=metallib").count(), stages);
+    // The authored graphics negative control prepares both stages of
+    // pipeline zero before rejecting pipeline one. Neither gets linked.
+    let prepared = stages + if graphics { 2 } else { 0 };
+    assert_eq!(count(&log, LOAD), prepared + usize::from(offline));
+    assert_eq!(count(&log, LINK), package.store.inventory().groups.len());
     // Upstream 1.4.0 builds a private command library at device creation.
     // Distinguish it from the source stages measured on the live capture.
     assert_eq!(count(&log, SOURCE), usize::from(!offline));
-    assert_eq!(count(source_log, SOURCE), stages + 1);
+    assert_eq!(count(source_log, SOURCE), prepared + 1);
     assert_eq!(count(source_log, LOAD), 0);
     assert!(!dir.join("wrong-store").exists());
     if combined {
@@ -399,7 +413,14 @@ fn check_app(
         assert!(!startup.contains(LINK));
         assert!(!events.contains(CONVERT));
         assert!(!guest.contains(SOURCE));
-        assert_eq!(guest.matches(LOAD).count(), stages);
+        assert_eq!(guest.matches(LOAD).count(), prepared);
+        if graphics {
+            let (rejected, _) = guest
+                .split_once("PORT_VK_SHADER rejected index=1:")
+                .expect("negative graphics control");
+            assert_eq!(rejected.matches(LOAD).count(), 2);
+            assert!(!rejected.contains(LINK));
+        }
         assert!(guest.contains(LINK));
         package.store.verify_links(guest.as_bytes()).unwrap();
     }
@@ -436,10 +457,15 @@ fn controls(dir: &Path, original: &Path) {
         cmd
     };
     record(dir, "direct", &mut direct(), None);
+    let other_target = if Store::open(&store).unwrap().target().min_os == (26, 0) {
+        "macos-27.0"
+    } else {
+        "macos-26.0"
+    };
     record(
         dir,
         "target",
-        check().env("PORT_SHADER_TARGET", "macos-26.0"),
+        check().env("PORT_SHADER_TARGET", other_target),
         Some("expected Vulkan target"),
     );
     record(
@@ -649,6 +675,9 @@ fn package(driver: Driver) {
     fs::copy(private.join("guest.exe"), &pe).unwrap();
     let build = |out: &Path, driver_dir: &Path| {
         let mut cmd = precompiled::factory(&dir, "native");
+        if driver == Driver::Offline {
+            cmd.env("PORT_SHADER_TARGET", "macos-26.0");
+        }
         cmd.arg("steam-convert")
             .arg(&pe)
             .arg("--out")
@@ -661,12 +690,17 @@ fn package(driver: Driver) {
         cmd
     };
     let app = dir.join("Portable Vulkan.app");
-    record(
-        &dir,
-        "build",
-        build(&app, &private).arg("--vulkan-capture").arg(&capture),
-        None,
-    );
+    let mut convert = build(&app, &private);
+    if driver == Driver::Offline {
+        // Also cover standalone import and a payload targeting an earlier
+        // Metal deployment than the enclosing macOS 27 application.
+        let portable = private.join("portable");
+        dxil_metal::vulkan_store::rebuild(&recorded, &portable, MetalTarget::macos(26, 0)).unwrap();
+        convert.arg("--vulkan-store").arg(portable);
+    } else {
+        convert.arg("--vulkan-capture").arg(&capture);
+    }
+    record(&dir, "build", &mut convert, None);
     check_app(&dir, &app, &recorded, &source_log, driver, false);
     controls(&dir, &app);
     let store = app.join("Contents").join(ROOT).join(STORE);

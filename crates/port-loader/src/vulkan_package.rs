@@ -95,7 +95,15 @@ pub(super) fn check(
         args.pso_manifest_dirs.is_empty(),
         "a packaged app cannot redirect the pipeline manifest"
     );
-    win32_rt::misc::vulkan_1::verify_packaged_driver().map_err(anyhow::Error::msg)
+    let sealed = win32_rt::misc::vulkan_1::verify_packaged_driver().map_err(anyhow::Error::msg)?;
+    // Startup precedes logger installation. Report the checked image even
+    // on a direct runner launch. Keep machine-readable stdout separate.
+    eprintln!(
+        "PORT_VK_PACKAGE active package={} mode=cache-only sealed_utilities_v1={sealed} driver={}",
+        package.id,
+        package.driver.display()
+    );
+    Ok(sealed)
 }
 
 pub(super) fn verify_libraries(
