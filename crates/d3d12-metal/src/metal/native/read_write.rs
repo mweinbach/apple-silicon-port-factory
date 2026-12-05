@@ -1,4 +1,4 @@
-//! Tier 2 alone does not guarantee read_write for RG11B10Float or RG32Float.
+//! Tier 2 alone does not guarantee read_write for these additional formats.
 //! See the qualification procedure in docs/design/NATIVE_DESCRIPTOR_ADMISSION.md.
 //! Keep the measured exception local to native compute dispatch. The D3D
 //! format bits also cover texture buffers.
@@ -18,6 +18,10 @@ use objc2_metal::{
 };
 use std::sync::OnceLock;
 
+// RG32Float, RG11B10Float and RG16Float. View provenance, alias checks
+// and final admission must cover the same formats, including on cache hits.
+const QUALIFIED_FORMATS: [u32; 3] = [16, 26, 34];
+
 // Called after the ordinary UAV checks, including usage, the 2D plane
 // and the 3D W range. A volume mip has one Metal slice. D3D's FirstWSlice
 // must be zero and WSize must cover its entire depth (or be UINT_MAX).
@@ -29,7 +33,7 @@ pub(super) fn source(
     ty: Texture,
     mip: u32,
 ) -> Option<u64> {
-    if !matches!(dxgi, 16 | 26)
+    if !QUALIFIED_FORMATS.contains(&dxgi)
         || r.desc.Format != dxgi
         || r.desc.SampleCount != 1
         || r.desc.SampleQuality != 0
@@ -104,11 +108,10 @@ pub(super) fn admit(
     exact_view: bool,
     tier: Tier,
 ) -> Result<bool, String> {
-    let format = match dxgi {
-        16 => "R32G32_FLOAT",
-        26 => "R11G11B10_FLOAT",
-        _ => return Ok(false),
-    };
+    if !QUALIFIED_FORMATS.contains(&dxgi) {
+        return Ok(false);
+    }
+    let format = format::info(dxgi).name;
     let a = &check.access;
     // needs_texture_read_write promotes a store if *another* UAV loads,
     // and a load if another UAV stores. Check the emitted access mode and
@@ -169,7 +172,7 @@ mod tests {
         for other in ["", &id.replace("M3", "M4"), &id.replace("5047e", "5047f")] {
             assert!(!verified(other, Tier::Tier2, dxil, cs));
         }
-        for dxgi in [16, 26] {
+        for dxgi in QUALIFIED_FORMATS {
             assert_eq!(
                 crate::format::support(dxgi).1 & crate::format::support2::UAV_TYPED_LOAD,
                 0
