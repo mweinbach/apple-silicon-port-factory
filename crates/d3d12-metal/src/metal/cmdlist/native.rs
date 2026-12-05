@@ -235,6 +235,7 @@ impl CommandList {
             input_end: plan.inputs.len(),
             kind,
             projection: None,
+            inactive: None,
         }));
         if checks.len() != start {
             // A deferred clear or a dependency must not be elided by inspecting

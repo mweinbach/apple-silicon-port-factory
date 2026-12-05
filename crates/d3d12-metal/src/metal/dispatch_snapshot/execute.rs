@@ -569,7 +569,11 @@ fn run(
     layout: Layout<'_>,
     shader: Option<&CompiledShader>,
 ) -> Result<Vec<Vec<u8>>, String> {
-    s.validate()?;
+    if s.validated_exclusion()? && shader.is_none()
+        && (k != &s.kernel || !matches!(layout, Layout::Compatible))
+    {
+        return Err("conditional snapshot requires its recorded kernel or checked native admission".into());
+    }
     let pso = checked_pipeline(s, k, shader.is_some())?;
     let images = s.resources.iter().map(Image::restore).collect::<Result<Vec<_>, _>>()?;
     let rs = RootSignature::new_deferred(plan::signature(&s.root_signature)?);

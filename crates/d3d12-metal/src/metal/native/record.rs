@@ -99,6 +99,7 @@ fn dxbc(b: &legacy::Binding) -> Result<ResourceAccess, String> {
         index_value: None,
         root_index: None,
         mip_guard: None,
+        inactive: None,
         nonuniform: false,
         flags: 0,
         read: b.read,
@@ -487,6 +488,11 @@ pub(in crate::metal) fn record<'a>(
                     && shader.stage != ShaderStage::Compute
                 {
                     return Err("mip projection requires a native compute entry".into());
+                }
+                if dxil_metal::native_dxil::inactive::contract(list).map_err(|e| e.to_string())?.is_some()
+                    && shader.stage != ShaderStage::Compute
+                {
+                    return Err("inactive SRVs require a native compute entry".into());
                 }
                 let atomic = list
                     .iter()

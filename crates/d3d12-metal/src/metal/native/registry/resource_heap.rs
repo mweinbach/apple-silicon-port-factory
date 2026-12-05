@@ -39,6 +39,19 @@ pub(super) struct Write {
 pub(super) type Heaps = super::slot_writes::Heaps<Write>;
 
 impl Registry {
+    // Called only after written_view has checked the class, bytes and live
+    // generation. A raw address fallback cannot authorize an excluded row.
+    pub(in crate::metal::native) fn written_cbv(
+        &self,
+        address: Option<usize>,
+        slot: Slot,
+    ) -> Result<bool, &'static str> {
+        let Some(addr) = address else { return Ok(false) };
+        Ok(self.resource_heaps.get(addr, slot.to_bytes())?.is_some_and(|w| {
+            w.class == Class::Cbv && matches!(w.origin, Origin::Address(_))
+        }))
+    }
+
     pub(in crate::metal::native) fn written_view(
         &self,
         address: Option<usize>,

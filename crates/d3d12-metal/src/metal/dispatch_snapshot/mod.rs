@@ -5,6 +5,7 @@
 mod capture;
 mod codec;
 mod execute;
+mod inactive;
 mod plan;
 mod transfer;
 mod validate;
@@ -222,7 +223,11 @@ impl Snapshot {
 
     /// Recheck even programmatically constructed snapshots before GPU work.
     pub fn validate(&self) -> Result<(), String> {
-        self.validate_metadata()?;
+        self.validated_exclusion().map(|_| ())
+    }
+
+    fn validated_exclusion(&self) -> Result<bool, String> {
+        let pending = self.validate_metadata()?;
         for (i, r) in self.resources.iter().enumerate() {
             let len = transfer::Footprint::new(&r.desc)?.packed_size;
             if r.before.len() != len || r.after.len() != len {
@@ -233,6 +238,9 @@ impl Snapshot {
                 ));
             }
         }
-        Ok(())
+        if let Some(proof) = &pending {
+            proof.verify(self)?;
+        }
+        Ok(pending.is_some())
     }
 }

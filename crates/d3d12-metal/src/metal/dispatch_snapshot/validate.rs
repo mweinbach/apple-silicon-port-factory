@@ -42,7 +42,7 @@ fn tagged_metadata(
         })
 }
 
-fn check_texture(d: ResourceDesc, v: ViewKey, metadata: u64, slot: Slot) -> Result<(), String> {
+fn check_texture(d: ResourceDesc, v: ViewKey, metadata: u64, slot: Slot, inactive: bool) -> Result<(), String> {
     let ty = match slot.psv_kind {
         2 => MTLTextureType::Type2D,
         4 => MTLTextureType::Type3D,
@@ -51,6 +51,9 @@ fn check_texture(d: ResourceDesc, v: ViewKey, metadata: u64, slot: Slot) -> Resu
         9 => MTLTextureType::TypeCubeArray,
         _ => return Err("expected a buffer or sampler, found a texture".into()),
     };
+    // Only a proved inactive row may differ. Still validate the actual
+    // physical dimension, format and complete subresource range.
+    let ty = if inactive { MTLTextureType(v.ty) } else { ty };
     let fits = |(start, n): (u32, u32), size| n > 0 && start.checked_add(n).is_some_and(|end| end <= size);
     let fmt = MTLPixelFormat(v.format);
     let info = format::typed_for_mtl(fmt).ok_or("unknown view pixel format")?;
@@ -118,7 +121,7 @@ impl Resources<'_> {
         Ok(())
     }
 
-    fn descriptor(&mut self, slot: Slot, d: &Descriptor) -> Result<(), String> {
+    fn descriptor(&mut self, slot: Slot, d: &Descriptor, inactive: bool) -> Result<(), String> {
         let (id, offset, meta, texture, origin) = match *d {
             Descriptor::Sampler(_) if slot.class == Class::Sampler => return Ok(()),
             // Only the raw buffer load path can consume these explicit nulls.
@@ -128,7 +131,7 @@ impl Resources<'_> {
                 if slot.class == Class::Srv && slot.psv_type == 4 && slot.psv_kind == 11
                     && matches!((fmt, stride, flags), (39, 0, 1) | (0, 4, 0)) => return Ok(()),
             Descriptor::Texture { resource, view, metadata, .. } => {
-                return check_texture(self.get(resource)?, view, metadata, slot)
+                return check_texture(self.get(resource)?, view, metadata, slot, inactive)
             }
             Descriptor::Buffer { resource, offset, metadata, texture, origin }
                 if matches!(slot.psv_kind, 10..=13) =>
@@ -240,7 +243,7 @@ impl Snapshot {
         Ok(())
     }
 
-    pub(super) fn validate_metadata(&self) -> Result<(), String> {
+    pub(super) fn validate_metadata(&self) -> Result<Option<inactive::Pending>, String> {
         self.kernel.validate()?;
         if self.groups.iter().any(|&n| n == 0 || n > 65535) {
             return Err(format!("invalid direct group counts {:?}", self.groups));
@@ -267,10 +270,11 @@ impl Snapshot {
             return Err("incomplete or excessive capture bindings/resources".into());
         }
         self.check_resources()?;
+        let pending = inactive::pending(self, &slots)?;
         let mut resources = Resources { images: &self.resources, used: HashSet::new() };
         let mut tables = HashMap::new();
         let mut entries = HashMap::new();
-        for (slot, binding) in slots.into_iter().zip(&self.bindings) {
+        for (i, (slot, binding)) in slots.into_iter().zip(&self.bindings).enumerate() {
             let result = match (slot.source, binding) {
                 (Source::StaticSampler(_) | Source::Constants(_), Binding::Embedded) => Ok(()),
                 (Source::Root(_), Binding::Root { resource, offset }) => {
@@ -286,7 +290,7 @@ impl Snapshot {
                     {
                         return Err(format!("{slot:?}: oversized heap or inconsistent shared table entries"));
                     }
-                    resources.descriptor(slot, descriptor)
+                    resources.descriptor(slot, descriptor, pending.as_ref().is_some_and(|p| p.rows.contains(&i)))
                 }
                 _ => Err("missing or wrong relocation kind".into()),
             };
@@ -295,7 +299,7 @@ impl Snapshot {
         if resources.used.len() != self.resources.len() {
             return Err("unreferenced resource in snapshot".into());
         }
-        Ok(())
+        Ok(pending)
     }
 }
 

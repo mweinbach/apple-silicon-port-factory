@@ -561,6 +561,7 @@ mod tests {
             count: None,
             index_value: Some(42),
             mip_guard: None,
+            inactive: None,
             root_index: Some(native_dxil::RootIndex {
                 offset: 12,
                 shift: 16,

@@ -6,6 +6,7 @@
 //! `docs/design/NATIVE_DESCRIPTOR_ADMISSION.md`.
 mod aliases;
 mod guarded;
+mod inactive;
 mod inputs;
 mod mip;
 mod ordered;
@@ -17,6 +18,9 @@ mod validate;
 mod views;
 
 pub(super) use registry::{native_sampler_layout, BufferAddress, RecordedResource};
+#[cfg(target_os = "macos")]
+pub(super) use validate::check_component;
+
 pub use registry::{AliasingBarrier, IndirectBuffer};
 
 #[cfg(target_os = "macos")]
@@ -47,6 +51,7 @@ pub(super) struct Group {
     pub(super) input_end: usize,
     pub(super) kind: GroupKind,
     pub(super) projection: Option<std::sync::Arc<mip::Arguments>>,
+    pub(super) inactive: Option<std::sync::Arc<inactive::Arguments>>,
 }
 
 pub(super) enum Step {

@@ -15,6 +15,8 @@ mod math;
 mod memory;
 pub(crate) mod mesh;
 mod metadata;
+mod guarded;
+pub mod inactive;
 pub mod mip;
 pub mod sampler;
 mod optimize;
@@ -217,14 +219,12 @@ fn translate_as(req: &CompileRequest<'_>, helper: Option<ShaderStage>) -> Result
     compile(req, Passes::default(), None, helper)
 }
 
-fn compile(
-    req: &CompileRequest<'_>,
-    passes: Passes,
-    dumps: Option<&mut (String, String)>,
-    helper: Option<ShaderStage>,
-) -> Result<Translation> {
-    let c = dxbc::Container::parse(req.dxil).map_err(|e| invalid(e.to_string()))?;
-    request::container(req.dxil, &c, req.expected_stage)?;
+fn checked_module(
+    dxil: &[u8],
+    expected_stage: Option<ShaderStage>,
+) -> Result<(dxbc::Container<'_>, dxbc::ProgramInfo, ShaderStage, &'static str, stream::Block)> {
+    let c = dxbc::Container::parse(dxil).map_err(|e| invalid(e.to_string()))?;
+    request::container(dxil, &c, expected_stage)?;
     if c.is_sm4_bytecode() {
         return Err(unsupported("legacy SHDR/SHEX bytecode"));
     }
@@ -252,7 +252,7 @@ fn compile(
         dxbc::ProgramKind::Amplification => (ShaderStage::Amplification, OBJECT_ENTRY),
         other => return Err(unsupported(format!("shader stage {other:?}"))),
     };
-    if let Some(expected) = req.expected_stage.filter(|&s| s != stage) {
+    if let Some(expected) = expected_stage.filter(|&s| s != stage) {
         return Err(invalid(format!("expected {expected:?}, got {stage:?}")));
     }
     if profile.major != 6 || profile.minor > 8 || profile.dxil_version >> 8 != 1 {
@@ -271,6 +271,16 @@ fn compile(
     let bytes =
         crate::bitcode::dxil_part_bitcode(part).ok_or_else(|| invalid("truncated DXIL bitcode"))?;
     let module = stream::module(bytes)?;
+    Ok((c, profile, stage, default_name, module))
+}
+
+fn compile(
+    req: &CompileRequest<'_>,
+    passes: Passes,
+    dumps: Option<&mut (String, String)>,
+    helper: Option<ShaderStage>,
+) -> Result<Translation> {
+    let (c, profile, stage, default_name, module) = checked_module(req.dxil, req.expected_stage)?;
     if let Some(e) = req.entry_point {
         request::entry(&module, e)?;
     }
@@ -422,6 +432,7 @@ fn compile(
     };
     if stage == ShaderStage::Compute {
         mip::derive(&ir, &mut plan);
+        inactive::derive(&ir, &mut plan);
     }
     let (msl, fragment_gradients) =
         emit::source_with_gradients(&ir, &plan, function_name, ordered_routing)?;

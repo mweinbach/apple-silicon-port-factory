@@ -376,12 +376,12 @@ pub(crate) fn get_shader(r: &mut Reader, key: u128) -> Result<CompiledShader, Er
         return Err(bad("standalone fragment adaptations require a native DXIL pixel shader"));
     }
     if matches!(&shader.native_bindings, Some(crate::native::NativeBindings::Dxil(rows))
-        if rows.iter().any(|a| a.mip_guard.is_some()))
+        if rows.iter().any(|a| a.mip_guard.is_some() || a.inactive.is_some()))
         && (shader.stage != ShaderStage::Compute
             || shader.reflection.stage != ShaderStage::Compute
             || !matches!(shader.reflection.info, StageInfo::Compute { .. }))
     {
-        return Err(bad("mip projection requires native compute reflection"));
+        return Err(bad("guarded dispatch requires native compute reflection"));
     }
     let ordered = matches!(&shader.native_bindings, Some(crate::native::NativeBindings::Dxil(rows))
         if rows.iter().any(|a| a.raster_ordered));

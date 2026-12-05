@@ -42,6 +42,8 @@ mod comparison;
 mod gather;
 #[path = "gpu_native_bindings/graphics.rs"]
 mod graphics;
+#[path = "gpu_native_bindings/inactive.rs"]
+mod inactive;
 #[path = "gpu_native_bindings/mip.rs"]
 mod mip;
 #[path = "gpu_native_bindings/ordinary_depth.rs"]
@@ -100,6 +102,7 @@ fn native_descriptor_submission() {
         anisotropy::run(&q);
         ordinary_depth::run(&q);
         mip::run(&q);
+        inactive::run(&q);
         gather::draw(&q);
         texture1d::run(&q);
         sampler_heap::run(&q);

@@ -96,8 +96,12 @@ pub(super) fn source_with_gradients(
         return Ok((s, sites));
     }
     let projection = super::mip::contract(&plan.access)?;
+    let inactive = super::inactive::contract(&plan.access)?;
     let root = if let Some((r, _)) = projection {
         super::mip::declaration(&mut s, r)?;
+        "pf_arguments"
+    } else if inactive.is_some() {
+        super::inactive::declaration(&mut s);
         "pf_arguments"
     } else {
         "root"
@@ -122,6 +126,9 @@ pub(super) fn source_with_gradients(
     if let Some((r, _)) = projection {
         super::mip::prologue(&mut s, r);
         body(&mut s, ir, plan, &super::mip::exit())?;
+    } else if let Some(g) = inactive {
+        super::inactive::prologue(&mut s, g);
+        body(&mut s, ir, plan, &super::inactive::exit())?;
     } else {
         body(&mut s, ir, plan, "return;")?;
     }
@@ -480,6 +487,9 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
     if ty == Ty::Handle {
         return Ok(());
     } // Resolved symbolically in Plan.
+    if let Some((_, operand, zero)) = plan.inactive_test.filter(|(id, ..)| i.result == Some(*id)) {
+        super::inactive::check(s, &value(ir, operand)?, zero);
+    }
     let expr = match i.op {
         Op::Vector(_) => return Err(super::invalid("unexpanded vector instruction")),
         Op::Memory(ref op) => return super::memory::emit(s, ir, &plan.memory, i, op),
