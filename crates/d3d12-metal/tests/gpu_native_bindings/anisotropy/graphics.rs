@@ -53,14 +53,21 @@ fn draw(
     let ps = pipeline.ps.as_mut().unwrap();
     assert_eq!(ps.producer, ShaderProducer::NativeDxil);
     if !matches!(expect, Outcome::Run | Outcome::Reject(_)) {
-        // Downgrade only s0 to the evidence carried by an earlier library.
+        // Simulate an older proof for s0. An image depending on that proof
+        // cannot retain a complete list of checked sampler links.
         let Some(NativeBindings::Dxil(rows)) = &mut Arc::make_mut(ps).native_bindings else {
             unreachable!()
         };
-        let uniform = rows
-            .iter_mut()
-            .find(|r| r.class == Class::Sampler && r.register == 0)
+        let index = rows
+            .iter()
+            .position(|r| r.class == Class::Sampler && r.register == 0)
             .unwrap();
+        for row in rows.iter_mut() {
+            if row.heap_lod_samplers.contains(&(index as u32)) {
+                row.heap_lod_samplers = Box::default();
+            }
+        }
+        let uniform = &mut rows[index];
         match expect {
             Outcome::MissingClampProof => {
                 assert_eq!(uniform.sampler_lod, SamplerLod::ImplicitGradient);
