@@ -1,11 +1,12 @@
-//! A shader can require a different Metal texture type at one table slot.
+//! A shader can require a different Metal texture type or format at one table slot.
 //! Reserve private root storage at recording. Only submission knows which
 //! volatile slots need a sibling view. Never rewrite a guest descriptor.
 use super::{
     cube,
     guarded::Shared,
+    r32,
     record::{Check, Source},
-    registry::{Pins, Registry},
+    registry::{Generation, Pins, Registry},
     slice,
 };
 use dxil_metal::{native_dxil::Binding, runtime::DescriptorTableEntry as Slot};
@@ -56,26 +57,73 @@ pub(super) struct Published {
     _tables: Vec<(usize, Shared)>,
 }
 
-// Root byte offset -> relative slot -> exact replacement ID. Different
+// The interpretation belongs to the slot, not the draw. A draw may use
+// both an array projection and a float view at different slots.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Projection {
+    Cube,
+    Array,
+    Float(Generation),
+}
+
+impl Projection {
+    fn accepts(self, c: &Check) -> bool {
+        match self {
+            Self::Cube => cube::eligible(c),
+            Self::Array => slice::eligible(c),
+            Self::Float(_) => c.r32 == Some(r32::Access::Sample),
+        }
+    }
+
+    fn warn(self) {
+        match self {
+            Self::Cube => {
+                static ONCE: Once = Once::new();
+                ONCE.call_once(|| log::warn!(target: "d3d",
+                    "native compute uses an exact six-face Metal cube for a one-cube array SRV. D3D does not guarantee this dimension mismatch"));
+            }
+            Self::Array => {
+                static ONCE: Once = Once::new();
+                ONCE.call_once(|| log::warn!(target: "d3d",
+                    "native draw reads a 2D SRV as a one-layer Metal array. D3D does not guarantee this dimension mismatch"));
+            }
+            Self::Float(_) => {
+                static ONCE: Once = Once::new();
+                ONCE.call_once(|| log::warn!(target: "d3d",
+                    "native draw samples R32_UINT words as R32_FLOAT while preserving unsigned loads. D3D does not guarantee this numeric mismatch"));
+            }
+        }
+    }
+}
+
+// Root byte offset -> relative slot -> exact replacement. Different
 // parameters may legitimately need different views of the same heap slot.
 #[derive(Default)]
-pub(super) struct Selection(BTreeMap<u32, BTreeMap<u32, u64>>);
+pub(super) struct Selection {
+    slots: BTreeMap<u32, BTreeMap<u32, (Projection, u64)>>,
+    pub(super) uint_loads: Vec<Generation>,
+}
 
 impl Selection {
     pub(super) fn projects(&self, binding: Binding) -> bool {
-        matches!(binding, Binding::Table { offset, .. } if self.0.contains_key(&offset))
+        matches!(binding, Binding::Table { offset, .. } if self.slots.contains_key(&offset))
     }
 
-    pub(super) fn insert(&mut self, binding: Binding, id: u64) -> Result<(), String> {
+    pub(super) fn insert(
+        &mut self,
+        binding: Binding,
+        projection: Projection,
+        id: u64,
+    ) -> Result<(), String> {
         let Binding::Table { offset, index } = binding else {
             return Err("a projected view needs a root table".into());
         };
         if self
-            .0
+            .slots
             .entry(offset)
             .or_default()
-            .insert(index, id)
-            .is_some_and(|old| old != id)
+            .insert(index, (projection, id))
+            .is_some_and(|old| old != (projection, id))
         {
             return Err("conflicting projected views at one table slot".into());
         }
@@ -90,7 +138,16 @@ impl Selection {
         keep: &mut Pins,
     ) -> Result<(), String> {
         let mut tables = Vec::new();
-        for (offset, ids) in self.0 {
+        for (&offset, ids) in &self.slots {
+            // Check after *all* ordinary rows. The load can come before
+            // or after the sample and must name the very same managed write.
+            for &(projection, _) in ids.values() {
+                if let Projection::Float(generation) = projection {
+                    if !self.uint_loads.contains(&generation) {
+                        return Err("R32_UINT float sampling requires a separate fixed unsigned load of the same tracked view".into());
+                    }
+                }
+            }
             // Indexed draw publication proved a separate live directory
             // for every guarded range sharing this parameter. Never copy
             // those sparse ranges, including unwritten slots.
@@ -107,16 +164,21 @@ impl Selection {
                     .access
                     .descriptor_range(u32::MAX)
                     .map_err(|e| e.to_string())?;
-                if ids.range(span.clone()).next().is_some()
-                    && !cube::eligible(c)
-                    && !slice::eligible(c)
-                {
-                    return Err(if c.stage == dxil_metal::ShaderStage::Compute {
-                        "another shader access requires the original cube-array slot"
-                    } else {
-                        "another shader access requires the original 2D slot"
+                for (_, &(projection, _)) in ids.range(span.clone()) {
+                    if !projection.accepts(c) {
+                        return Err(match projection {
+                            Projection::Cube => {
+                                "another shader access requires the original cube-array slot"
+                            }
+                            Projection::Array => {
+                                "another shader access requires the original 2D slot"
+                            }
+                            Projection::Float(_) => {
+                                "another shader access requires the original R32_UINT slot"
+                            }
+                        }
+                        .into());
                     }
-                    .into());
                 }
                 // An ordered argument can require storage past a narrowed selection.
                 count = count.max(span.end).max(c.required_slots);
@@ -132,7 +194,7 @@ impl Selection {
                 for (i, _, mut slot) in
                     live.slots(heap, table, &c.access, c.required_slots, keep)?
                 {
-                    if let Some(&id) = ids.get(&i) {
+                    if let Some(&(_, id)) = ids.get(&i) {
                         slot.texture_view_id = id;
                     }
                     if i >= count {
@@ -182,16 +244,8 @@ impl Selection {
         if let Some((stride, original)) = &args.ordinary {
             restore(*stride, original)?;
         }
-        if !tables.is_empty() {
-            if checks.iter().any(cube::eligible) {
-                static ONCE: Once = Once::new();
-                ONCE.call_once(|| log::warn!(target: "d3d",
-                    "native compute uses an exact six-face Metal cube for a one-cube array SRV. D3D does not guarantee this dimension mismatch"));
-            } else {
-                static ONCE: Once = Once::new();
-                ONCE.call_once(|| log::warn!(target: "d3d",
-                    "native draw reads a 2D SRV as a one-layer Metal array. D3D does not guarantee this dimension mismatch"));
-            }
+        for (projection, _) in self.slots.values().flat_map(|ids| ids.values()) {
+            projection.warn();
         }
         keep.tables.push(Published {
             _args: args.clone(),

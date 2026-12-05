@@ -313,8 +313,8 @@ pub(in crate::metal) fn note_texture(
                 && t.textureType() == Texture::Type2D
                 && swizzle == DEPTH_SRV_SWIZZLE,
             readable: t.usage().contains(Usage::ShaderRead),
-            // The separate raster-order evidence still covers only whole images.
-            whole_2d: writable
+            // Ordered UAVs and paired R32 reads both require the whole image.
+            whole_2d: (writable || super::r32::render_image(&r.desc))
                 && r.desc.Format == dxgi
                 && r.desc.Dimension == crate::types::dim::TEXTURE2D
                 && r.desc.array_size() == 1

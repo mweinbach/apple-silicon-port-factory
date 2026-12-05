@@ -1,14 +1,16 @@
 //! The final slot and its live backing must both satisfy the compiled access.
 use super::{
     aliases::{Aliases, Mode},
+    r32,
     record::{Check, Source},
     registry::{BufferAddress, Pins, Registry},
+    tables::Projection,
     views::View,
     Group, GroupKind, Plan, Step,
 };
 use crate::{
     format::{self, Num},
-    metal::resource::ViewKey,
+    metal::resource::{ViewKey, SWIZZLE_IDENTITY},
     rt::accel,
 };
 use dxil_metal::{
@@ -333,6 +335,54 @@ impl Check {
         }
         let (resource, view, source) = live.view(a.class, slot, exact, keep)?;
         let owner = std::sync::Arc::as_ptr(resource) as usize;
+        if let (
+            Some(generation),
+            Some(tables),
+            View::Texture {
+                ty,
+                dxgi,
+                depth: false,
+                plane_source: None,
+                readable: true,
+                projection_swizzle: Some(swizzle),
+                whole_2d,
+                mips,
+                slices,
+                ..
+            },
+        ) = (exact, &mut aliases.tables, view)
+        {
+            if self.r32 == Some(r32::Access::Load) {
+                tables.uint_loads.push(generation);
+            }
+            let projection = match *ty {
+                Texture::TypeCubeArray if super::cube::eligible(self) => Some(Projection::Cube),
+                Texture::Type2D if super::slice::compatible(self, *dxgi) => Some(Projection::Array),
+                Texture::Type2D if *dxgi == 42 && *whole_2d && *swizzle == SWIZZLE_IDENTITY
+                    && self.r32 == Some(r32::Access::Sample) => Some(Projection::Float(generation)),
+                _ => None,
+            };
+            if let Some(projection) = projection {
+                let effective = if matches!(projection, Projection::Float(_)) { 41 } else { *dxgi };
+                format(self, a.kind.texture_component().unwrap(), effective, false, false)?;
+                let id = keep.retype(
+                    owner,
+                    slot.texture_view_id,
+                    ViewKey {
+                        format: format::info(*dxgi).mtl.0,
+                        ty: ty.0,
+                        mips: *mips,
+                        slices: *slices,
+                        swizzle: *swizzle,
+                        min_lod_bits: slot.metadata as u32,
+                    },
+                    projection,
+                )?;
+                tables.insert(binding, projection, id)?;
+                aliases.texture(owner, *mips, *slices, Mode::Read);
+                return Ok(());
+            }
+        }
         let words = self.words(Some(&slot));
         let bytes = match (a.kind, view) {
             (Kind::Raw, View::Raw) => u64::from(slot.metadata as u32),
@@ -365,40 +415,6 @@ impl Check {
                     false,
                 )?;
                 *bytes
-            }
-            (
-                kind,
-                View::Texture {
-                    ty,
-                    dxgi,
-                    depth: false,
-                    plane_source: None,
-                    readable: true,
-                    projection_swizzle: Some(swizzle),
-                    mips,
-                    slices,
-                    ..
-                },
-            ) if exact.is_some() && aliases.tables.is_some()
-                && ((*ty == Texture::TypeCubeArray && super::cube::eligible(self))
-                    || (*ty == Texture::Type2D && super::slice::compatible(self, *dxgi))) =>
-            {
-                format(self, kind.texture_component().unwrap(), *dxgi, false, false)?;
-                let id = keep.retype(
-                    owner,
-                    slot.texture_view_id,
-                    ViewKey {
-                        format: format::info(*dxgi).mtl.0,
-                        ty: ty.0,
-                        mips: *mips,
-                        slices: *slices,
-                        swizzle: *swizzle,
-                        min_lod_bits: slot.metadata as u32,
-                    },
-                )?;
-                aliases.tables.as_mut().unwrap().insert(binding, id)?;
-                aliases.texture(owner, *mips, *slices, Mode::Read);
-                return Ok(());
             }
             (
                 kind,
