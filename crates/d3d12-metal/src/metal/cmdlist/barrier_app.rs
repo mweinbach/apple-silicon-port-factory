@@ -2102,6 +2102,10 @@ impl CommandList {
             }
             let res = unsafe { &*(r as *const Resource) };
             if let Some((tex, w, h, maxv_va)) = crate::metal::gpunan::sanitize_f16_target(res) {
+                if res.placed_in.is_some() {
+                    // The diagnostic pass has no ordered placement record.
+                    self.opaque_depth_work();
+                }
                 targets.push((r, tex, w, h, maxv_va));
             }
         }
@@ -2249,6 +2253,9 @@ impl CommandList {
                                 s1,
                             ) {
                                 scanned_any = true;
+                                if res.placed_in.is_some() {
+                                    self.opaque_depth_work();
+                                }
                             }
                         }
                     }
@@ -2267,6 +2274,9 @@ impl CommandList {
                                 0x8,
                             ) {
                                 scanned_any = true;
+                                if res.placed_in.is_some() {
+                                    self.opaque_depth_work();
+                                }
                             }
                         }
                     }

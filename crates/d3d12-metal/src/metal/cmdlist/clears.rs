@@ -1176,8 +1176,10 @@ impl CommandList {
         self.util_render_pass(&rp, &[], pt::kind::CLEAR)
             .ok_or("cannot encode deferred placed depth clear")?;
         stats::inc(&stats::c::clear_pass);
-        self.order_placements();
+        // Publish from a subsequent encoder so both tile stores have
+        // already been encoded, even for this pass with no draw commands.
         self.end_encoder();
+        self.order_placements();
         Ok(())
     }
 
@@ -1530,6 +1532,7 @@ impl CommandList {
         if clear_d
             && rects.is_empty()
             && (0.0..=1.0).contains(&depth)
+            && !depth.is_subnormal()
             && self.predication.is_none()
             && self.kind == super::ListType::Direct
             && v.flags == super::view_flags::IS_DSV

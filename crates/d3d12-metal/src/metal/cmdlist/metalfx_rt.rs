@@ -2233,6 +2233,9 @@ impl CommandList {
         &mut self,
         f: impl FnOnce(&mut crate::rt::accel::Ctx) -> Result<(), String>,
     ) -> Result<(), String> {
+        // Build, copy and postbuild operations can reach raw addresses
+        // without entering the native placement stream.
+        self.opaque_depth_work();
         let ring = self.ring.clone().ok_or("command list is not open")?;
         let keep = self.rt_keep.clone().ok_or("command list is not open")?;
         let table = self.ensure_util_table()?;
