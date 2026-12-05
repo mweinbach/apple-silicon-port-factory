@@ -45,6 +45,8 @@ pub mod view_flags {
     // Positive provenance from the original RTV, before narrowing mip
     // and plane or clamping slices. Recheck the backing at the clear.
     pub(in crate::metal::cmdlist) const EXACT_RTV_2D: u32 = 0x800;
+    // Keep the draw proof independent of placed clear and handoff proofs.
+    pub(in crate::metal::cmdlist) const EXACT_R32_RTV: u32 = 0x1000;
 }
 
 fn clamp_slices(total: u32, first: u32, size: u32) -> (u32, u32) {
@@ -153,6 +155,13 @@ impl TargetView {
             })
         {
             v.flags = view_flags::EXACT_RTV_2D;
+        }
+        if r.native.is_some()
+            && crate::metal::native::draw_copy::eligible(&r.desc)
+            && crate::metal::native::native_sampler_layout()
+            && desc.is_none_or(|d| matches!(d, [0 | 41, 4, 0, 0, _, _]))
+        {
+            v.flags |= view_flags::EXACT_R32_RTV;
         }
         let Some(d) = desc else { return Ok(v) };
         let u = &d[2..];

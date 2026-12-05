@@ -359,6 +359,8 @@ impl CommandList {
                 (&self.compute_root, None)
             }
         };
+        let target = targets.as_ref().filter(|_| direct)
+            .and_then(|(_, (rtvs, count))| self.copy_target(&rtvs[..*count]));
         let plan = self.native_checks.get_or_insert_with(Default::default);
         let checks = &mut plan.checks;
         let start = checks.len();
@@ -383,6 +385,7 @@ impl CommandList {
             draw: None,
         };
         let mut image = None;
+        let mut copy = None;
         let mut attachments = 0..0;
         if let Some((indexed, (rtvs, count))) = targets {
             image = match native::record_draw(
@@ -407,6 +410,15 @@ impl CommandList {
                     return Err(e);
                 }
             };
+            if let (Some(v), Some(tables), Some(p)) =
+                (target, &mut group.tables, self.gfx.pso.as_deref())
+            {
+                // SAFETY: The same attachment just passed graphics_inputs.
+                let r = unsafe { &*(v.resource as *const Resource) };
+                copy = native::draw_copy::prepare(
+                    &mut plan.copy_images, tables, &checks[start..], p, r, self.native_view_chunks,
+                );
+            }
         }
         if let Some(p) = self.predication {
             let address = self.named_predicate.unwrap_or_else(|| p.gpu_va.into());
@@ -419,6 +431,7 @@ impl CommandList {
         plan.steps.push(Step::Group(group));
         let checked = checks.len() != start;
         let eligible = direct
+            && copy.is_none()
             && checked
             && !attachments.is_empty()
             && checks[start..].iter().all(|c| c.read_only_draw())
@@ -439,7 +452,12 @@ impl CommandList {
         if !eligible {
             attachments = 0..0;
         }
-        if eligible && self.can_share_native_wait(attachments.clone()) {
+        if let Some((src, image)) = copy {
+            if let Err(e) = self.copy_draw_input(&src, &image.texture) {
+                self.native_checks.as_mut().unwrap().error.get_or_insert_with(|| e.clone());
+                return Err(e);
+            }
+        } else if eligible && self.can_share_native_wait(attachments.clone()) {
             // Metal orders attachment updates per fragment. The opening
             // All -> All wait covers all other inputs, even replacements
             // made after Close. Keep all per-draw roots and admission steps.

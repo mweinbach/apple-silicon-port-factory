@@ -55,8 +55,46 @@ also impose layout and access restrictions. In the single-queue
 simultaneous-access case, concurrent readers must stay outside the region
 written by the single writer. A list of possible views alone cannot establish
 that the application executed conflicting accesses or prescribe a returned
-value. The diagnostic leaves the existing refusal and all guarded
-selection rules in place.
+value. Guarded selection still requires its own proof.
+
+## Sampling a writable color image
+
+There is one bounded compatibility case. The strict native renderer can
+give a direct draw a **fresh copy of the image just before that draw**.
+The fragment shader reads the copy through a private table. All attachment
+writes still go to their original targets. Later invocations of that draw
+cannot see earlier invocations' writes through this input. D3D12 supplies
+no portable result for simultaneous sampling and rendering to this
+ordinary subresource. A warning identifies the first admitted use in the
+process. Admission alone says nothing about which fragments executed.
+
+The source must be the exact writable R32_FLOAT target at slot zero,
+single sampled, with one 2D slice and mip. The linked fragment output
+must include red and the pipeline must allow that write without blending.
+Only one fixed sampled float table binding with its original identity
+view can use the copy. A second conflicting binding, a different placed
+owner, a guarded selection without proof, a UAV, or an indirect stream
+gets no such exception. An indirect group can contain several draws.
+One copy before the group would give later draws stale data.
+
+Recording consults the managed descriptor write history only to decide
+whether to encode a copy. Ordinary disjoint draws keep their pass. An
+armed draw first drains earlier segments and clears and ends the pass.
+Metal [consumer](https://developer.apple.com/documentation/metal/synchronizing-passes-with-consumer-barriers)
+and [producer](https://developer.apple.com/documentation/metal/synchronizing-passes-with-producer-barriers)
+barriers order stores, the full blit, subsequent sampling and reuse of
+private storage. The new render pass must load and store its real attachments.
+These internal dependencies grant no guest transition or alias permission.
+
+Submission checks the live attachment, descriptors, placement and all
+other accesses again. The source ID, tracked publication and registration
+must agree. If the final input is disjoint it keeps the ordinary view,
+even though the encoded copy still runs. An overlap that first appears
+after recording without a copy boundary still fails. Retries rebuild the
+private table from the original root and current admitted slots. Only
+the private copy's read interval changes physical identity. Copies are
+local to one exclusively claimed recording and pinned through completion.
+The application remains responsible for synchronization between queues.
 
 ## Implementation and checks
 
@@ -84,4 +122,6 @@ cargo test --locked -p d3d12-metal --target aarch64-apple-darwin --lib -- \
   metal::native::aliases --test-threads=1
 cargo test --locked -p d3d12-metal --target aarch64-apple-darwin --test gpu_native_bindings -- \
   view_lod::heap::overlap::cache_replay --exact --ignored --nocapture --test-threads=1
+PORT_SHADER_COMPILER=native cargo test --locked -p d3d12-metal --target aarch64-apple-darwin \
+  --test gpu_native_bindings -- draw_feedback::physical --exact --ignored --nocapture --test-threads=1
 ```

@@ -18,6 +18,7 @@ mod clears;
 mod compute;
 mod copy;
 mod draw;
+mod draw_copy;
 mod encoder;
 mod exact_binds;
 mod indirect;
@@ -250,6 +251,7 @@ pub struct CommandList {
     pub kind: ListType,
     pub cb: Retained<MtlCommandBuffer>,
     native_checks: Option<Box<super::native::Plan>>,
+    copy_pass: Option<draw_copy::Pending>,
     native_view_chunks: usize,
     queue_temporal: bool,
     recording_allocator: Option<Retained<MtlAllocator>>,
@@ -376,6 +378,7 @@ impl CommandList {
             kind,
             cb: d.dev.newCommandBuffer()?,
             native_checks: None,
+            copy_pass: None,
             native_view_chunks: 0,
             queue_temporal: false,
             recording_allocator: None,
@@ -566,6 +569,7 @@ impl CommandList {
             }
         }
         self.native_view_chunks = super::native::begin(&mut self.cb)?;
+        self.copy_pass = None;
         self.native_checks = None;
         let mtl_alloc: &MtlAllocator = extra_alloc.as_deref().unwrap_or(&alloc.a);
         if self.queue_temporal {
