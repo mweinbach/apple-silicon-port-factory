@@ -151,6 +151,14 @@ pub(super) fn run(q: &Queue, native: bool) {
         set(1, CUBE);
         check(&record(&p, false, indirect), false);
         let Some(shared) = &shared else { continue };
+        // The vertex array sample projects the cube in the second root.
+        // Both ordinary cube readers must still see the guest descriptor.
+        check(&record(&p, true, indirect), false);
+        rejected(
+            q,
+            &record(shared, true, indirect),
+            "requires the original cube slot",
+        );
         let l = record(&p, true, indirect);
         set(1, ARRAY);
         check(&l, false);
