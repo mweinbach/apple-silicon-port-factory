@@ -104,6 +104,13 @@ fn same(actual: &Transfer, expected: &[u8]) {
     );
 }
 
+fn contact(a: &CommandAllocator, r: &Resource) -> CommandList {
+    let mut l = begin(a);
+    l.aliasing_barrier(None, Some(r));
+    l.close().unwrap();
+    l
+}
+
 fn late_origin(reuse: bool, deny: bool) {
     // A diagnosed failure quarantines this queue and the protected ranges.
     let q = &Queue::new(ListType::Direct, "growth origin").unwrap();
@@ -154,9 +161,7 @@ fn late_origin(reuse: bool, deny: bool) {
         let other = Queue::new(ListType::Direct, "quarantine check").unwrap();
         let tail = p.tail();
         for r in [&f.old, &f.dst, &f.mid, &tail] {
-            let mut read = begin(&f.a);
-            read.aliasing_barrier(None, Some(r));
-            read.close().unwrap();
+            let read = contact(&f.a, r);
             decline(&other, &read, "failed protected placement");
             decline(q, &read, "queue lost");
         }
@@ -164,6 +169,109 @@ fn late_origin(reuse: bool, deny: bool) {
         assert_eq!(q.take_submission_error(), None);
         same(&dst, &p.expected);
     }
+}
+
+fn orders(q: &Queue) {
+    let other = Queue::new(ListType::Direct, "unordered growth").unwrap();
+    // A completed foreign contact with any one of the three generations
+    // is permanent. A later local contact cannot turn it into queue order.
+    for index in 0..3 {
+        let p = Pair::seed(q, true);
+        let f = &p.f;
+        let r = [&f.old, &f.dst, &f.mid][index];
+        let mut l = p.pair();
+        l.close().unwrap();
+        for queue in [&other, q] {
+            let prior = contact(&f.a, r);
+            queue.try_submit(&[&prior.cb]).unwrap();
+            queue.wait_idle();
+            assert_eq!(queue.take_submission_error(), None);
+            decline(q, &l, "ordered contacts");
+        }
+    }
+
+    let p = Pair::seed(q, true);
+    let f = &p.f;
+    let mut l = p.pair();
+    let result = f.result(&mut l);
+    l.close().unwrap();
+    // Test the final descriptors and retry the very same recorded list.
+    f.last.srv(0, &f.old);
+    decline(q, &l, "in one operation");
+    f.last.srv(0, &f.mid);
+    let gate = Gate::hold(q);
+    let prior = contact(&f.a, &f.old);
+    q.try_submit(&[&prior.cb]).unwrap();
+    q.try_submit(&[&l.cb]).unwrap();
+    // An alias created *after* publication has no old owner ID or history.
+    let late = p.tail();
+    for r in [&late, &f.old, &f.dst, &f.mid] {
+        decline(&other, &contact(&f.a, r), "unordered submission");
+    }
+    drop(gate);
+    q.wait_idle();
+    assert_eq!(q.take_submission_error(), None);
+    same(&result, &p.expected);
+    let retired = contact(&f.a, &late);
+    other.try_submit(&[&retired.cb]).unwrap();
+    other.wait_idle();
+    assert_eq!(other.take_submission_error(), None);
+}
+
+// Even with a live third placement in the extension, an explicit switch
+// and upload may initialize every texel. The shifted write must leave the
+// first column untouched and must run without a compatibility warning.
+fn explicit_growth(q: &Queue) {
+    let p = Pair::seed(q, true);
+    let f = &p.f;
+    let _tail = p.tail();
+    let mut l = begin(&f.a);
+    f.first.run(&mut l, [20, 17, 32]);
+    l.aliasing_barrier(Some(&f.old), Some(&f.dst));
+    l.barrier_list(&[transition(&f.mid, 8, 0x40), transition(&f.dst, 0, 0x400)]);
+    let init = texels(LARGE, true);
+    let _upload = Transfer::upload(&mut l, &f.dst, &init);
+    l.barrier_list(&[transition(&f.dst, 0x400, 8)]);
+    write(&f.cb, &[0, 0, 0, 0, 0, 0, 1]);
+    f.last.run(&mut l, FULL);
+    let got = f.result(&mut l);
+    let before = WARNINGS.lock().unwrap().len();
+    execute(q, l);
+    assert_eq!(WARNINGS.lock().unwrap().len(), before);
+    let mut expected = p.expected;
+    for i in (0..init.len()).step_by(LARGE[0] as usize * 4) {
+        expected[i..i + 4].copy_from_slice(&init[i..i + 4]);
+    }
+    same(&got, &expected);
+}
+
+// Increasing the dimensions need not increase the rounded allocation.
+// Cover this case with a literal origin and distinct intermediate bytes.
+fn equal_span(q: &Queue) {
+    let (small, large) = (NEW, OLD);
+    let a = CommandAllocator::new(ListType::Direct).unwrap();
+    let dst = placed(image(26, large, UAV), None);
+    let old = placed(image(26, small, UAV), Some(&dst));
+    let mid = placed(dst.desc, None);
+    assert_eq!(
+        allocation_info(&old.desc).unwrap(),
+        allocation_info(&dst.desc).unwrap()
+    );
+    let first = Dispatch::new(FIXED, &[&old], &[&mid], None);
+    let last = Dispatch::new(FIXED, &[&mid], &[&dst], None);
+    let mut l = begin(&a);
+    let _small = Transfer::upload(&mut l, &old, &texels(small, false));
+    let _large = Transfer::upload(&mut l, &mid, &texels(large, true));
+    l.barrier_list(&[transition(&old, 0x400, 0x40), transition(&mid, 0x400, 8)]);
+    first.run(&mut l, [1; 3]);
+    l.barrier_list(&[transition(&mid, 8, 0x40), transition(&dst, 0, 8)]);
+    last.run(&mut l, GRID);
+    let src = snapshot(&mut l, &mid, 0x40);
+    let got = snapshot(&mut l, &dst, 8);
+    execute(q, l);
+    let actual = src.read();
+    assert_ne!(actual, texels(large, true));
+    same(&got, &actual);
 }
 
 fn suffix_and_retry(q: &Queue) {
@@ -192,17 +300,12 @@ fn suffix_and_retry(q: &Queue) {
         .contains(MISSING));
     // Keep just the submitted lease alive. Releasing the D3D placement
     // cannot hide its pending use, even from a retry on the same queue.
-    let mut prior = begin(&f.a);
-    prior.aliasing_barrier(None, Some(&tail));
-    prior.close().unwrap();
-    let gate = Fence::new(0).unwrap();
-    q.wait(&gate, 1);
-    let accepted = q.try_submit(&[&prior.cb]);
+    let prior = contact(&f.a, &tail);
+    let gate = Gate::hold(q);
+    q.try_submit(&[&prior.cb]).unwrap();
     drop((tail, prior, contacted, later));
-    let blocked = q.try_submit(&[&l.cb]);
-    gate.signal_cpu(1);
-    accepted.unwrap();
-    assert!(blocked.unwrap_err().contains("pending placement use"));
+    decline(q, &l, "pending placement use");
+    drop(gate);
     q.wait_idle();
     assert_eq!(q.take_submission_error(), None);
     q.try_submit(&[&l.cb]).unwrap();
@@ -218,4 +321,7 @@ pub(super) fn run(q: &Queue) {
         late_origin(reuse, true);
     }
     suffix_and_retry(q);
+    orders(q);
+    explicit_growth(q);
+    equal_span(q);
 }
