@@ -156,6 +156,25 @@ fn exercise(q: &Queue, native: bool, observe_only: Option<bool>) {
         if !native {
             continue;
         }
+        // The 2D reader sees exactly slice 1, mip 1 (blue), remapped
+        // to red. Reading slice 0, mip 0 or dropping the mapping differs.
+        set(1, &one, ARRAY);
+        let l = record(indirect, false);
+        for (first, count) in [(1, 0), (2, 1), (u32::MAX, 1)] {
+            let bad = desc(&[28, 5, 0x1688, 0, 0, 2, first, count]);
+            assert!(views::srv_entry(Some(&two), Some(&bad))
+                .unwrap_err()
+                .contains("slice range"));
+        }
+        set(0, &two, both);
+        rejected(q, &l, "incompatible live view");
+        set(0, &two, &[28, 5, 0x160a, 0, 1, u32::MAX, 1, 1]);
+        descriptor::bump_desc_heap_range(heap.cpu_base, 24);
+        rejected(q, &l, "incompatible live view");
+        assert_eq!(read::<50>(&out), EMPTY);
+        set(0, &two, &[28, 5, 0x160a, 0, 1, u32::MAX, 1, 1]);
+        check(&l, 1, false);
+        set(0, &one, IMAGE);
         let l = record(indirect, true);
         set(1, &one, IMAGE);
         check(&l, 1, false);

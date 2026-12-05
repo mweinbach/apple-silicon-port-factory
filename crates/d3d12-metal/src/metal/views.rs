@@ -714,10 +714,10 @@ fn make_srv_entry(r: Option<&Resource>, desc: Option<&[u8; 40]>) -> Result<Encod
     let (physical, slices) = texture_view_shape(r, ty, mips, slices)?;
     // Metal validates slice bounds when creating the view, before the queue
     // can reject a malformed descriptor.
-    if r.native.is_some() && r.mtl_format == MTLPixelFormat::Depth32Float_Stencil8 && ty == T::Type2DArray
+    if r.native.is_some() && ty == T::Type2DArray
         && (slices.1 == 0 || slices.0.checked_add(slices.1).is_none_or(|end| end > r.desc.array_size()))
     {
-        return Err("invalid depth/stencil SRV slice range".into());
+        return Err("invalid array SRV slice range".into());
     }
     r.note_view_kind(super::resource::view_tex_handle_kind_mask(dxgi, r.desc.Format, ty));
     let swz = if r.native.is_some() && single_depth_srv(fmt, physical, dxgi, dimension, mapping) {

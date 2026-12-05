@@ -80,6 +80,9 @@ impl Pins {
                 (Projection::Array | Projection::ArrayUav, Ty::Type2D, (0, 1)) => {
                     (source.pixelFormat(), Ty::Type2DArray)
                 }
+                (Projection::Image, Ty::Type2DArray, (_, 1)) => {
+                    (source.pixelFormat(), Ty::Type2D)
+                }
                 (Projection::Float(_), Ty::Type2D, (0, 1))
                     if source.pixelFormat() == Format::R32Uint && expected.mips == (0, 1) =>
                 {

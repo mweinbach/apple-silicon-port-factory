@@ -1,8 +1,8 @@
-//! A 2D SRV at an array binding is a D3D dimension mismatch. Interpret
-//! an exact single image as a one-layer array for fragment and compute reads.
-//! The original load still checks its integer layer against the view.
-//! Sampling rounds and clamps its floating layer to the view instead.
-use super::record::Check;
+//! A 2D/array SRV mismatch has no portable D3D result. For a single
+//! selected image, give a fixed reader the Metal type it declares. An
+//! array reader keeps its layer coordinate and a 2D reader sees exactly
+//! the selected slice at every visible mip.
+use super::{record::Check, tables::Projection};
 use crate::{
     format::{self, support1},
     format_ext::{view_cast_ok, ViewKind},
@@ -14,17 +14,22 @@ use dxil_metal::{
     DescriptorRangeType as Class, ShaderProducer, ShaderStage,
 };
 
-fn fixed(a: &ResourceAccess) -> bool {
+fn fixed_read(a: &ResourceAccess) -> bool {
     // A guarded dimension mismatch still needs the existing proof
     // that the read is inactive before any shader effects.
     a.inactive.is_none()
         && a.class == Class::Srv
-        && matches!(a.kind, ResourceKind::Texture2dArray { .. })
+        && matches!(
+            a.kind,
+            ResourceKind::Texture2d { .. } | ResourceKind::Texture2dArray { .. }
+        )
         && matches!(a.binding, Binding::Table { .. })
         && a.count == Some(1)
         && a.index_value.is_none()
         && a.root_index.is_none()
         && !a.nonuniform
+        && !a.guarded_index()
+        && a.indexed_draw.is_none()
         && a.read
         && (a.texel_load || a.sampled)
         && !a.comparison
@@ -35,21 +40,30 @@ fn fixed(a: &ResourceAccess) -> bool {
         && !a.raster_ordered
 }
 
-fn stage(c: &Check) -> bool {
-    c.producer == ShaderProducer::NativeDxil
-        && matches!(c.stage, ShaderStage::Fragment | ShaderStage::Compute)
+pub(super) fn projection(c: &Check) -> Option<Projection> {
+    if c.producer != ShaderProducer::NativeDxil || !fixed_read(&c.access) {
+        return None;
+    }
+    match (c.stage, c.access.kind) {
+        (ShaderStage::Compute, ResourceKind::Texture2d { .. }) => Some(Projection::Image),
+        (ShaderStage::Compute | ShaderStage::Fragment, ResourceKind::Texture2dArray { .. }) => {
+            Some(Projection::Array)
+        }
+        _ => None,
+    }
 }
 
-pub(super) fn eligible(c: &Check) -> bool {
-    stage(c) && fixed(&c.access)
-}
-
+#[cfg(target_os = "macos")]
 pub(in crate::metal) fn readable(a: &ResourceAccess, dxgi: u32) -> bool {
-    fixed(a) && (!a.sampled || format::support(dxgi).0 & support1::SHADER_SAMPLE != 0)
+    fixed_read(a) && sample_supported(a, dxgi)
 }
 
-pub(super) fn compatible(c: &Check, dxgi: u32) -> bool {
-    stage(c) && readable(&c.access, dxgi)
+fn sample_supported(a: &ResourceAccess, dxgi: u32) -> bool {
+    !a.sampled || format::support(dxgi).0 & support1::SHADER_SAMPLE != 0
+}
+
+pub(super) fn compatible(c: &Check, dxgi: u32) -> Option<Projection> {
+    projection(c).filter(|_| sample_supported(&c.access, dxgi))
 }
 
 // Check the original D3D description before accepting a physical 2D
@@ -67,7 +81,7 @@ pub(in crate::metal) fn mapping(
 // A clamped sample has a separate submission proof. Authenticate the
 // exact bits and the original 2D or array interval here, before discarding
 // the D3D description. The ordinary projection still requires zero.
-pub(super) fn color_mapping(
+pub(in crate::metal) fn color_mapping(
     d: ResourceDesc,
     desc: Option<&[u8; 40]>,
     dxgi: u32,

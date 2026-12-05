@@ -379,7 +379,9 @@ impl Check {
             }
             let projection = match *ty {
                 Texture::TypeCubeArray if super::cube::eligible(self) => Some(Projection::Cube),
-                Texture::Type2D if super::slice::compatible(self, *dxgi) => Some(Projection::Array),
+                Texture::Type2DArray if slices.1 == 1
+                    && super::slice::compatible(self, *dxgi) == Some(Projection::Image) => Some(Projection::Image),
+                Texture::Type2D if super::slice::compatible(self, *dxgi) == Some(Projection::Array) => Some(Projection::Array),
                 Texture::Type2D if tables.array_uav(self) => Some(Projection::ArrayUav),
                 Texture::Type2D if *dxgi == 42 && *whole_2d && *swizzle == SWIZZLE_IDENTITY
                     && self.r32 == Some(r32::Access::Sample) => Some(Projection::Float(generation)),

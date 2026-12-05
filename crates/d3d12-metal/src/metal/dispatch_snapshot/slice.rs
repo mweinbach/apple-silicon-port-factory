@@ -82,6 +82,7 @@ pub(super) fn check(s: &Snapshot, d: &Descriptor, a: &ResourceAccess) -> Result<
         || metadata != u64::from(lod)
         || transfer::depth_format(&desc).is_some()
         || native::slice::mapping(desc, raw.as_ref(), dxgi, view.mips) != Some(view.swizzle)
+        || !matches!(a.kind, dxil_metal::native_dxil::ResourceKind::Texture2dArray { .. })
         || !native::slice::readable(a, dxgi)
     {
         return Err("projected slice differs from its fixed single-image SRV contract".into());
