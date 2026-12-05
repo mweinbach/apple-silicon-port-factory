@@ -56,7 +56,6 @@ pub(super) fn projection(c: &Check) -> Option<Projection> {
     }
 }
 
-#[cfg(target_os = "macos")]
 pub(in crate::metal) fn readable(a: &ResourceAccess, dxgi: u32) -> bool {
     fixed_read(a) && sample_supported(a, dxgi)
 }

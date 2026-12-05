@@ -243,15 +243,13 @@ pub(super) fn admit(
             }
         }
         binding @ Binding::Table { .. } => {
-            // An exact type needs no sibling permission. Keep the existing
-            // per-stage restrictions on actual single-slice projections.
-            if format::support(dxgi).0 & format::support1::SHADER_SAMPLE == 0 {
+            // Keep all fixed-reader and format checks. Only an actual
+            // type change needs this stage's single-slice permission.
+            if !slice::readable(&c.access, dxgi) {
                 return Err("incompatible ResourceMinLODClamp sample".into());
             }
             let projection = (view.ty != requested.0)
-                .then(|| {
-                    slice::compatible(c, dxgi).ok_or("incompatible ResourceMinLODClamp sample")
-                })
+                .then(|| slice::projection(c).ok_or("incompatible ResourceMinLODClamp sample"))
                 .transpose()?;
             let id = keep.sampled_view(owner, slot.texture_view_id, view, requested)?;
             let legacy = c.access.heap_lod_samplers.is_empty();
