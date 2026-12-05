@@ -194,13 +194,19 @@ Reference-only processes keep the existing optional view pool behavior.
   A late edit may select a different state already available when the
   operation was encoded. Re-record if it introduces an unseen state.
   See the [visibility test](../../crates/d3d12-metal/NATIVE_SAMPLER_VISIBILITY.md).
-* Two fragment paths can honor a nonzero integral
+* Eligible fragment samples can honor a nonzero integral
   [resource minimum](../../crates/d3d12-metal/NATIVE_VIEW_LOD.md).
-  A fixed image with an exclusive sampler can raise the minimum in a
-  private sampler copy. Direct heap images may share a sampler. In that
-  case the artifact must identify every sampler used with each image.
-  At submission the queue checks those selections, the mip-zero views
-  and the limits. Each sample reads the minimum from its selected image.
+  The artifact identifies the sampler operands of each image. The queue
+  checks the selected views and all linked samplers. This lets several
+  images share a sampler while retaining separate minima. A fixed table
+  can supply a private view-relative minimum for a rebased mip range.
+  Direct heaps require a matching view starting at mip zero. Older fixed
+  entries need the separate proof for one exclusive sampler before the
+  queue can raise its minimum in a private copy.
+* For [packed cube filtering](../../crates/d3d12-metal/NATIVE_CUBE_FILTER.md),
+  check the exact format and spatial filter. Linear sampling of
+  R11G11B10_FLOAT requires the float32 texel path. A float declaration
+  alone cannot select it.
 * A D3D12 draw can test and sample the same depth image. The
   [attachment check](../../crates/d3d12-metal/NATIVE_DEPTH_ATTACHMENT.md)
   accepts matching single-sample D16 and D32 views
@@ -231,6 +237,10 @@ Reference-only processes keep the existing optional view pool behavior.
   a private table and warns on first use. The guest descriptors stay
   intact. Test these choices against matching views.
   An observed result from a mismatched D3D binding has no portable guarantee.
+  A separate [fragment heap rule](../../crates/d3d12-metal/NATIVE_HEAP_LINES.md)
+  exposes the first visible BC1 array layer to a proved line sample.
+  It preserves the selected heap index and samples at vertical coordinate
+  0.5. Other consumers must retain their own required views.
 * A [fixed compute array UAV](../../crates/d3d12-metal/NATIVE_ARRAY_UAV.md)
   can also need a private view of one 2D image. A null must come from
   a compatible tracked write. Sharing an image between ordinary and

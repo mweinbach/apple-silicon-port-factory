@@ -120,22 +120,27 @@ An empty interval reads outside the actual Metal view. This preserves absent
 components and component mapping, including a missing alpha of one. A null
 view retains its separate D3D result. An ordinary sampler without an instruction
 minimum still selects an available mip. Comparison instructions with a
-per-instruction minimum remain unsupported. For a fixed fragment array
-and an exclusive sampler, the renderer can also apply an integral
-[resource minimum](NATIVE_VIEW_LOD.md) in a private sampler table.
-Direct heap samples can share one sampler across images with different
-minimum levels. For eligible fragment samples, the compiler records all
+per-instruction minimum remain unsupported.
+
+An integral [resource minimum](NATIVE_VIEW_LOD.md) belongs to the
+image. Fixed table and direct heap samples can share a sampler across
+images with different minima. For eligible fragment samples the compiler records all
 sampler rows used with each image. The queue checks the final views and
 samplers. The shader applies each image's own minimum before splitting
-the filter across levels. This requires a matching 2D or 2D array view
-starting at mip zero. Older entries without those links still reject a
-nonzero minimum on the heap path.
+the filter across levels. A fixed table can privately adjust the minimum
+for the first visible mip. A direct heap requires a matching 2D or 2D
+array view starting at mip zero. Older entries without those links still
+reject a nonzero minimum on the heap path. A separate legacy check can
+raise the minimum on a private copy of an exclusive table sampler.
 
 ## Slots and compatibility
 
-The descriptor stays 24 bytes. Its Metal ID, zero texture ID and low 32 bits
-of metadata (the original float bias) retain their meanings. Strict native
-heaps and private native replay can additionally use the upper 32 bits.
+The descriptor stays 24 bytes. It carries the Metal sampler ID and the
+original float bias in the low 32 metadata bits. Strict native heaps and
+private native replay can additionally use the upper 32 metadata bits.
+The separate texture ID field is zero for shared samplers. Strict native
+code also checks spatial filter information there for
+[packed cube filtering](NATIVE_CUBE_FILTER.md).
 
 | Bits of the upper word | Meaning |
 | --- | --- |

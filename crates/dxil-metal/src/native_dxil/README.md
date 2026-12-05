@@ -143,8 +143,12 @@ Decline a variant if its required host contract is unavailable.
    where defined for the dimension. A null texture reads zero and drops
    writes. A bound out-of-range load retains missing component defaults.
    See the [Metal Shading Language specification](https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf).
-   Nonzero resource minimum LOD, partial volume views, multisampling and
-   residency feedback are outside this contract.
+   Nonzero resource minimum LOD requires the separate
+   [fragment sample proof](../../../d3d12-metal/NATIVE_VIEW_LOD.md).
+   The [packed cube path](../../../d3d12-metal/NATIVE_CUBE_FILTER.md)
+   also tracks sampler operands to enforce spatial filtering precision.
+   Partial volume views, multisampling and residency feedback are outside
+   this contract.
 4. Check the actual sampler, including addressing, representable border,
    min/mag/mip filters, clamps and reduction mode. The slot contains an
    opaque state ID and a separate finite mip bias. Apply the bias exactly
