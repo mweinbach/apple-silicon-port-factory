@@ -1,8 +1,14 @@
 //! Both directories are filled from final writes. The actual selectors arrive
 //! on the GPU after admission, including inside a divergent source loop.
 use super::*;
+use d3d12_metal::metal::cmdlist::Barrier;
 use descriptor::resource_heap as tracked;
 use dxil_metal::{native::NativeBindings, native_dxil::indexed};
+
+#[path = "indexed_texture/indirect.rs"]
+mod indirect;
+#[path = "indexed_texture/placement.rs"]
+mod placement;
 
 const TILES: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_texture.dxil");
@@ -55,21 +61,33 @@ struct Fixture {
 
 impl Fixture {
     fn new(q: &Queue, native: bool, mixed: bool) -> Self {
+        Self::with_shader(q, native, if mixed { MIXED } else { TILES })
+    }
+
+    fn with_shader(q: &Queue, native: bool, shader: &[u8]) -> Self {
+        let mixed = shader != TILES;
+        let mut params = vec![
+            Param::DescriptorTable(vec![
+                range(Class::Srv, 2, 0, 1, 0),
+                range(Class::Uav, 0, 0, 2, 1),
+            ]),
+            Param::DescriptorTable(vec![range(Class::Srv, 0, 3, COUNT as u32, 4)]),
+            Param::DescriptorTable(vec![range(Class::Srv, 7, 4, 9, 0)]),
+        ];
+        if shader == indirect::SHADER {
+            params.push(Param::Constants {
+                shader_register: 0,
+                register_space: 0,
+                num_32bit_values: 2,
+            });
+        }
         let rs = signature(
-            vec![
-                Param::DescriptorTable(vec![
-                    range(Class::Srv, 2, 0, 1, 0),
-                    range(Class::Uav, 0, 0, 2, 1),
-                ]),
-                Param::DescriptorTable(vec![range(Class::Srv, 0, 3, COUNT as u32, 4)]),
-                Param::DescriptorTable(vec![range(Class::Srv, 7, 4, 9, 0)]),
-            ],
+            params,
             vec![StaticSampler {
                 filter: 0,
                 ..Default::default()
             }],
         );
-        let shader = if mixed { MIXED } else { TILES };
         let pipeline =
             Arc::new(ComputePipeline::new(rs.clone(), shader, "indexed textures").unwrap());
         if native {
@@ -146,12 +164,18 @@ impl Fixture {
         unsafe { tracked::write_srv(self.slot(i), r, Some(&d)).unwrap() };
     }
 
-    fn record(&self, indirect: bool) -> CommandList {
+    fn begin(&self) -> CommandList {
         let mut l = CommandList::new(ListType::Direct).unwrap();
         l.begin(&self.alloc).unwrap();
         l.copy_buffer(&self.requests, 0, &self.upload, 0, 128)
             .unwrap();
-        l.barrier();
+        // Order the request copy without granting alias reuse to unrelated
+        // placed textures in the same submission.
+        l.barrier_list(&[Barrier::Transition(
+            &self.requests as *const Resource as usize,
+            0x400, // COPY_DEST
+            0x40,  // NON_PIXEL_SHADER_RESOURCE
+        )]);
         l.set_compute_pipeline(self.pipeline.clone());
         l.set_descriptor_heaps(self.heap.gpu_base, 0);
         l.compute_root.set_root_signature(self.rs.clone()).unwrap();
@@ -160,6 +184,11 @@ impl Fixture {
                 .set_table(param, self.heap.gpu_base + (index * STEP) as u64)
                 .unwrap();
         }
+        l
+    }
+
+    fn record(&self, indirect: bool) -> CommandList {
+        let mut l = self.begin();
         if indirect {
             let layout = IndirectLayout::new(12, &[(arg::DISPATCH, [0; 3])]).unwrap();
             l.execute_indirect(&layout, 1, self.indirect.gpu_va, None, None)
@@ -171,7 +200,17 @@ impl Fixture {
         l
     }
 
-    fn submit(&self, q: &Queue, mut list: CommandList, jobs: Jobs) -> Option<String> {
+    fn submit(&self, q: &Queue, list: CommandList, jobs: Jobs) -> Option<String> {
+        self.submit_after(q, list, jobs, || {})
+    }
+
+    fn submit_after(
+        &self,
+        q: &Queue,
+        mut list: CommandList,
+        jobs: Jobs,
+        late: impl FnOnce(),
+    ) -> Option<String> {
         write(&self.output, &EMPTY);
         write(&self.upload, &[0; 32]);
         let mut batch = q.begin_prepare(0);
@@ -185,6 +224,7 @@ impl Fixture {
         });
         q.signal(&end, 1);
         write(&self.upload, jobs.as_flattened());
+        late();
         start.signal_cpu(1);
         submitted.unwrap();
         assert!(end.wait_cpu(1, 30000));
@@ -291,7 +331,7 @@ pub(super) fn run(q: &Queue) {
     // Fail only the second loop iteration, or only the later query/load.
     f.fault(q, [31, 2, 3, 0], "texture SRV t34 space 3");
     f.fault(q, [0, 0, 0, 4], "texture SRV t5 space 3");
-    rejected(q, &f.record(true), "missing indexed texture write");
+    indirect::plain(q, &f);
     for d in [
         desc(&[42, 4, 0x1688, 0, 0, 1]),      // uint
         desc(&[2, 5, 0x1688, 0, 0, 1, 0, 1]), // array
@@ -327,6 +367,8 @@ pub(super) fn run(q: &Queue) {
     f.fault(q, [5, 1, 0, 0], "texture SRV t5");
     f.srv(5, None, null());
     f.fault(q, [0, 0, 0, 4], "raw SRV t11");
+    indirect::run(q, true);
+    placement::run(q);
 }
 
 #[test]
@@ -340,6 +382,7 @@ fn physical() {
         for mixed in [false, true] {
             Fixture::new(&q, false, mixed).positive(&q, false);
         }
+        indirect::run(&q, false);
     } else {
         run(&q);
         converters::assert_no_converters();
@@ -353,7 +396,7 @@ fn physical() {
         );
         if env::var("PORT_SHADER_BACKEND").as_deref() == Ok("cache-only") {
             assert_eq!(stats.compiles, 0);
-            assert!(stats.disk_hits >= 2);
+            assert!(stats.disk_hits >= 3);
         }
     }
 }

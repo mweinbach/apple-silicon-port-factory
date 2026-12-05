@@ -3,6 +3,7 @@ use ir::{Inst, Op};
 
 const TILES: &[u8] = include_bytes!("../fixtures/indexed_texture.dxil");
 const MIXED: &[u8] = include_bytes!("../fixtures/indexed_mixed.dxil");
+const COMMAND: &[u8] = include_bytes!("../fixtures/indexed_indirect.dxil");
 
 fn layout(count: u32) -> std::sync::Arc<RootSignature> {
     RootSignature::new_deferred(RootSignatureDesc {
@@ -32,6 +33,36 @@ fn layout(count: u32) -> std::sync::Arc<RootSignature> {
             ..Default::default()
         }],
     })
+}
+
+fn command_layout() -> std::sync::Arc<RootSignature> {
+    let mut desc = layout(65).desc().clone();
+    desc.parameters.push(RootParameter {
+        kind: Param::Constants {
+            shader_register: 0,
+            register_space: 0,
+            num_32bit_values: 2,
+        },
+        visibility: 0,
+    });
+    RootSignature::new_deferred(desc)
+}
+
+#[test]
+fn inline_words_address_the_request_and_cannot_predict_its_gpu_values() {
+    let rs = command_layout();
+    let opts = CompileOptions::default();
+    let t = translate(&CompileRequest::new(COMMAND, Some(&rs), &opts)).unwrap();
+    for rows in [&t.access, &indexed::source(COMMAND, &rs).unwrap()] {
+        assert!(indexed::contract(rows).unwrap().unwrap().guarded_raw);
+        let a = indexed::texture_range(rows).unwrap().unwrap();
+        assert!(a.texel_load && !a.sampled && a.root_index.is_none());
+        assert!(rows
+            .iter()
+            .any(|a| matches!(a.binding, Binding::Constants { .. }) && !a.guarded_index()));
+    }
+    assert!(t.msl.contains("if (denied) return;"));
+    assert!(!t.msl.contains("simd_any(denied)"));
 }
 
 #[test]
@@ -126,10 +157,11 @@ fn compile_indexed_texture_libraries() {
     use crate::spirv_metal::{MetalTarget, MetalToolchain};
     let opts = CompileOptions::default();
     let rs = layout(65);
+    let command = command_layout();
     for target in [MetalTarget::macos(27, 0), MetalTarget::ios(26, 0)] {
         let tools = MetalToolchain::discover(target).unwrap();
-        for bytes in [TILES, MIXED] {
-            let req = CompileRequest::new(bytes, Some(&rs), &opts);
+        for (bytes, root) in [(TILES, &rs), (MIXED, &rs), (COMMAND, &command)] {
+            let req = CompileRequest::new(bytes, Some(root), &opts);
             for t in [
                 translate(&req).unwrap(),
                 translate_unoptimized(&req).unwrap(),

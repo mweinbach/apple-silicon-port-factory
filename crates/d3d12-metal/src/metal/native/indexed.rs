@@ -1,4 +1,4 @@
-//! Private arguments for direct indexed SRV reads. Build once per operation
+//! Private arguments for indexed SRV reads. Build once per operation
 //! from the final managed writes. Never inspect selector data on the CPU.
 use super::{
     aliases::Aliases,
@@ -18,10 +18,15 @@ use dxil_metal::{
 use objc2_metal::MTLBuffer;
 use std::sync::Arc;
 
+mod indirect;
+pub(super) use indirect::record as record_indirect;
+pub(in crate::metal) use indirect::Expansion;
+
 pub(in crate::metal) struct Arguments {
     buffer: Shared,
     offset: usize,
     root: u64,
+    indirect: Option<indirect::Batch>,
 }
 
 // The checked compiler contract puts raw first and proves all marked
@@ -39,7 +44,7 @@ fn directories(checks: &[Check]) -> impl Iterator<Item = &Check> + Clone {
     .flatten()
 }
 
-pub(super) fn record(group: &mut Group, checks: &[Check], root: u64) -> Result<u64, String> {
+fn layout(group: &Group, checks: &[Check], root: u64) -> Result<(usize, usize), String> {
     let dirs = directories(checks);
     let check = dirs.clone().next().ok_or("missing indexed SRV table")?;
     let Binding::Table { offset, .. } = check.access.binding else {
@@ -53,13 +58,18 @@ pub(super) fn record(group: &mut Group, checks: &[Check], root: u64) -> Result<u
     {
         return Err("invalid indexed dispatch arguments".into());
     }
-    let offset = offset as usize;
-    let buffer = Shared::new(offset + dirs.count() * size_of::<Dispatch>())?;
+    Ok((offset as usize, dirs.count()))
+}
+
+pub(super) fn record(group: &mut Group, checks: &[Check], root: u64) -> Result<u64, String> {
+    let (offset, count) = layout(group, checks, root)?;
+    let buffer = Shared::new(offset + count * size_of::<Dispatch>())?;
     let address = buffer.0.gpuAddress();
     group.indexed = Some(Arc::new(Arguments {
         buffer,
         offset,
         root,
+        indirect: None,
     }));
     Ok(address)
 }
@@ -67,10 +77,10 @@ pub(super) fn record(group: &mut Group, checks: &[Check], root: u64) -> Result<u
 type Status = [u32; 2];
 
 struct Report {
-    // Both allocations stay resident through GPU completion, even if the
+    // All allocations stay resident through GPU completion, even if the
     // recording is destroyed. A failed batch drops its unpublished payload.
-    _arguments: Arc<Arguments>,
-    directory: Directory,
+    arguments: Arc<Arguments>,
+    directories: Vec<Directory>,
 }
 
 struct Directory {
@@ -88,11 +98,15 @@ struct Directory {
 
 impl guarded::Report for Report {
     fn check(&self) -> Result<(), String> {
-        let d = &self.directory;
-        if let Some(reg) = failed_register(d.status())
-            .map_err(|e| format!("native compute {:032x}: {e}", d.key))?
-        {
-            return Err(d.failure(reg));
+        if let Some(batch) = &self.arguments.indirect {
+            return batch.check(&self.directories);
+        }
+        for d in &self.directories {
+            if let Some(reg) = failed_register(d.status())
+                .map_err(|e| format!("native compute {:032x}: {e}", d.key))?
+            {
+                return Err(d.failure(reg));
+            }
         }
         Ok(())
     }
@@ -155,23 +169,28 @@ impl Arguments {
         aliases: &mut Aliases,
         keep: &mut Pins,
     ) -> Result<(), String> {
-        for (n, check) in directories(checks).enumerate() {
-            self.directory(n, check, live, aliases, keep)
-                .map_err(|e| check.diagnostic(e))?;
+        let directories = directories(checks)
+            .map(|check| {
+                Directory::build(check, live, aliases, keep, self.root)
+                    .map_err(|e| check.diagnostic(e))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if let Some(batch) = &self.indirect {
+            batch.publish(self, &directories)?;
+        } else {
+            for (n, d) in directories.iter().enumerate() {
+                self.write(0, n, d.dispatch)?;
+            }
         }
+        keep.reports.push(Box::new(Report {
+            arguments: self.clone(),
+            directories,
+        }));
         Ok(())
     }
 
-    fn directory(
-        self: &Arc<Self>,
-        n: usize,
-        check: &Check,
-        live: &Registry,
-        aliases: &mut Aliases,
-        keep: &mut Pins,
-    ) -> Result<(), String> {
-        let directory = Directory::build(check, live, aliases, keep, self.root)?;
-        let offset = self.offset + n * size_of::<Dispatch>();
+    fn write(&self, base: usize, n: usize, dispatch: Dispatch) -> Result<(), String> {
+        let offset = base + self.offset + n * size_of::<Dispatch>();
         if offset + size_of::<Dispatch>() > self.buffer.0.length() {
             return Err("inconsistent indexed dispatch directory count".into());
         }
@@ -185,12 +204,8 @@ impl Arguments {
                 .cast::<u8>()
                 .add(offset)
                 .cast::<Dispatch>()
-                .write(directory.dispatch);
+                .write(dispatch);
         }
-        keep.reports.push(Box::new(Report {
-            _arguments: self.clone(),
-            directory,
-        }));
         Ok(())
     }
 }
@@ -271,7 +286,7 @@ impl Directory {
             }
         } else {
             // An unmanaged table gets no sparse exemption. Every ordinary
-            // slot must pass. The direct GPU bounds report still applies.
+            // slot must pass. The GPU bounds report still applies.
             check.admit(live, keep, aliases)?;
         }
         let (payload, dispatch) = if a.guarded_texture {
