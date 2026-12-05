@@ -1,6 +1,6 @@
 # Reading a single 2D image through an array binding
 
-A native DXIL fragment shader can declare a fixed `Texture2DArray` SRV
+A native DXIL fragment or compute shader can declare a fixed `Texture2DArray` SRV
 and receive a tracked `Texture2D` view of one image. For ordinary color
 reads the renderer can give that shader a real Metal array with one layer.
 Other consumers keep the original descriptor.
@@ -40,6 +40,8 @@ shader apply each rule independently, including on cache hits.
   A dynamic **descriptor selection**, comparison, write,
   atomic, depth plane or multisample access cannot request this view.
   Matching array descriptors continue through ordinary admission.
+  A row with an [inactive read guard](NATIVE_INACTIVE_SRVS.md) still
+  requires its existing exclusion proof for a dimension mismatch.
 * Recording reserves a private root address. Submission resolves the
   final [volatile descriptors](https://learn.microsoft.com/en-us/windows/win32/direct3d12/root-signature-version-1-1).
   The exact managed write or copy must identify a live single-image 2D
@@ -57,6 +59,13 @@ shader apply each rule independently, including on cache hits.
   may refer to the same heap slot with different types. Incompatible
   ordinary uses of one private slot fail. Retries restore the templates
   even when a replacement disappears.
+* Compute uses the same private root for a direct dispatch and as the
+  template for [indirect or predicated dispatch](NATIVE_SINGLE_CUBE.md).
+  The GPU still determines the work and patches the specified constants.
+  A single cube can share the table. Each
+  replacement needs its own proof. A guarded indexed compute range
+  cannot share a copied table. The full projected image participates in
+  the normal overlap checks.
 * An [indexed draw](NATIVE_INDEXED_DRAW.md) keeps its directory tags,
   indirect constant patches and GPU reports. When a guarded range shares
   a projected table, require an actual sparse directory for that range.
@@ -79,7 +88,8 @@ cargo test --locked -p d3d12-metal --test gpu_native_bindings --target aarch64-a
   -- --exact native_descriptor_submission --test-threads=1 --nocapture
 ```
 
-For the focused [draw test](tests/gpu_native_bindings/slice.rs), select
+For the focused [draw](tests/gpu_native_bindings/slice.rs) and
+[dispatch](tests/gpu_native_bindings/slice/compute.rs) tests, select
 `PORT_SHADER_COMPILER=native`, `PORT_SHADER_BACKEND=inprocess` and
 `--ignored --exact slice::physical` on the same test binary. With the
 reference converter installed, select `PORT_SHADER_COMPILER=msc` in
@@ -90,3 +100,7 @@ Other draws read the original image through another parameter and a
 neighboring slot across a hole. The test also checks late copies, invalid
 publications, overlapping placements, retries, indexed faults and
 release behind a fence.
+The [compute fixture](tests/fixtures/single_slice_cs.hlsl) uses layers
+−1, 0 and 1. It checks dimensions, samples, loads and the independent
+2D binding on both direct and indirect dispatch. A rejected batch
+retries with a real two-layer array.

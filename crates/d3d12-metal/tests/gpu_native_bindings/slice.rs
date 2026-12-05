@@ -15,6 +15,9 @@ use d3d12_metal::{
 use dxil_metal::native::NativeBindings;
 use objc2_metal::MTLCullMode;
 
+#[path = "slice/compute.rs"]
+mod compute;
+
 const ARRAY: &[u32] = &[42, 5, 0x1688, 0, 0, 2, 0, 1];
 const TWO: &[u32] = &[42, 5, 0x1688, 0, 0, 2, 0, 2];
 const IMAGE: &[u32] = &[42, 4, 0x1688, 0, 0, 2];
@@ -171,6 +174,7 @@ fn pipeline(layout: Layout, native: bool) -> Arc<GraphicsPipeline> {
 }
 
 pub(super) fn run(q: &Queue, native: bool) {
+    compute::run(q, native);
     let one = image(q, 1, 37, true);
     let two = image(q, 2, 37, false);
     let neighbor = image(q, 1, 1, false);
@@ -443,7 +447,7 @@ pub(super) fn run(q: &Queue, native: bool) {
 }
 
 #[test]
-#[ignore = "focused native or matching reference draws on Metal 4"]
+#[ignore = "focused native or matching reference draws and dispatches on Metal 4"]
 fn physical() {
     let native = env::var("PORT_SHADER_COMPILER").as_deref() != Ok("msc");
     let q = Queue::new(ListType::Direct, "one-layer draw").unwrap();
