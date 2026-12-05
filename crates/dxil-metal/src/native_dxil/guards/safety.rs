@@ -32,7 +32,30 @@ impl Influence {
         for (b, block) in ir.blocks.iter().enumerate() {
             for i in &block.code {
                 if let Some(id) = i.result {
-                    g.inputs(b, i, id);
+                    // Control decides *whether* to execute every instruction.
+                    // It can change a PHI's selected arm, lane participation
+                    // or a mutable load. A pure operation on invariant inputs
+                    // has the same result each time it executes. Any choice
+                    // between such definitions has to pass through a PHI.
+                    // CBV contents and descriptors are stable for the dispatch
+                    // (the same contract used by convergence analysis).
+                    let pure = match i.op {
+                        Op::Binary { .. }
+                        | Op::Cast(_)
+                        | Op::Compare { .. }
+                        | Op::Extract(_)
+                        | Op::Select
+                        | Op::Memory(Access::Offset { .. } | Access::Bitcast) => true,
+                        Op::Dx { opcode, .. } => {
+                            matches!(opcode, 57 | 59 | 216..=218)
+                                || math::signature(opcode).is_some()
+                        }
+                        _ => false,
+                    };
+                    if !pure {
+                        g.users[g.blocks + b].push(id);
+                    }
+                    g.operands(i, id);
                 }
                 match i.op {
                     Op::Memory(Access::Load | Access::Store | Access::Atomic(_)) => {
@@ -50,7 +73,7 @@ impl Influence {
                             g.users[g.helpers].push(g.device);
                         }
                         if let Some(id) = i.result {
-                            if matches!(opcode, 59..=66 | 68 | 70 | 73 | 78 | 79 | 139) {
+                            if matches!(opcode, 60..=66 | 68 | 70 | 73 | 78 | 79 | 139) {
                                 g.users[g.device].push(id);
                             }
                             if wave::is_opcode(opcode) {
@@ -70,6 +93,10 @@ impl Influence {
 
     fn inputs(&mut self, b: usize, i: &Inst, dst: usize) {
         self.users[self.blocks + b].push(dst);
+        self.operands(i, dst);
+    }
+
+    fn operands(&mut self, i: &Inst, dst: usize) {
         for &v in &i.args {
             self.users[v].push(dst);
         }
@@ -129,6 +156,7 @@ pub(super) fn check(ir: &Shader, plan: &Plan, choices: &[PhiRefinement]) -> Resu
     let blocks = g.blocks;
     let affected = g.trace(ir, choices)?;
     let bounds = Bounds::analyze(ir);
+    let mut bases = BTreeSet::new();
     for (b, block) in ir.blocks.iter().enumerate() {
         let control = affected[blocks + b];
         for i in &block.code {
@@ -169,8 +197,15 @@ pub(super) fn check(ir: &Shader, plan: &Plan, choices: &[PhiRefinement]) -> Resu
                 | Op::Extract(_)
                 | Op::Select
                 | Op::Phi(_) => continue,
-                Op::Memory(Access::Store) if !control && !arg(0) => continue,
-                Op::Memory(Access::Lifetime) => continue,
+                // A store can change which words are initialized, even
+                // when the later load's address and execution are fixed.
+                Op::Memory(Access::Store | Access::Load) => {
+                    bases.insert(plan.memory.origins[&a[0]]);
+                    continue;
+                }
+                // These form integer offsets only. Check every eventual
+                // dereference through its allocation, including aliases.
+                Op::Memory(Access::Lifetime | Access::Offset { .. } | Access::Bitcast) => continue,
                 Op::Memory(_) => "storage address or conditional access",
                 Op::Dx { opcode, .. } => match opcode {
                     op if math::signature(op).is_some() => continue,
@@ -205,5 +240,5 @@ pub(super) fn check(ir: &Shader, plan: &Plan, choices: &[PhiRefinement]) -> Resu
             return Err(unsupported(format!("undef phi may affect {reason}")).at(i.loc));
         }
     }
-    Ok(())
+    initialized::check(ir, plan, bases)
 }

@@ -10,6 +10,7 @@ use super::{
 use std::collections::{BTreeMap, BTreeSet};
 
 mod edge;
+mod initialized;
 mod safety;
 mod shared;
 
