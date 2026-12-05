@@ -311,3 +311,22 @@ fn external_vulkan_compute_derivative_readback() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires Metal 4, Xcode Metal tools and spirv-val"]
+fn relocated_interface_readback() {
+    let gpu = Gpu::new();
+    let vs = bytes(&relocated_block(true));
+    let fs = bytes(&relocated_block(false));
+    validate_spirv(&vs);
+    validate_spirv(&fs);
+    for optimize in [false, true] {
+        let opts = ShaderOptions {
+            optimize,
+            ..Default::default()
+        };
+        let (lib, v, _) = gpu.shader(ShaderSource::Spirv(&vs), &opts);
+        let f = gpu.shader(ShaderSource::Spirv(&fs), &opts);
+        draw_texels(&gpu, (&lib, &v), &f, |_, _| [0, 255, 0, 255]);
+    }
+}
