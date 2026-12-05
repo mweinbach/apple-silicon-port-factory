@@ -608,3 +608,141 @@ fn forced_early_tests_control_fragment_side_effects() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires Metal 4 and Xcode Metal tools"]
+fn padded_block_and_matrix_readback() {
+    let gpu = Gpu::new();
+    let input = bytes(&block_layout());
+    const PAD: u32 = 0xfeed_beef;
+    let mut uniform = [PAD; 56];
+    for k in 0..2 {
+        for r in 0..3 {
+            for c in 0..2 {
+                uniform[32 + k * 12 + c * 4 + r] =
+                    (-(1000. + (100 * k + 10 * r + c) as f32)).to_bits();
+                uniform[k * 12 + r * 4 + c] = ((100 * k + 10 * r + c + 1) as f32).to_bits();
+            }
+        }
+        uniform[24 + 4 * k] = (k as f32 + 0.25).to_bits();
+    }
+    let u = gpu.buffer(&uniform);
+    for optimize in [false, true] {
+        let opts = ShaderOptions {
+            optimize,
+            ..Default::default()
+        };
+        let (lib, shader, t) = gpu.shader(ShaderSource::Spirv(&input), &opts);
+        let plan = t.bindings();
+        for (row, col, count) in [(0usize, 1usize, 3usize), (2, 0, 2)] {
+            let p = gpu.buffer(&[row as u32, 0, PAD, PAD, col as u32, 0, PAD, PAD]);
+            let output = gpu.buffer(&[PAD; 48]);
+            let sizes = gpu.buffer(&[(128 + 16 * count) as u32]);
+            let table = gpu.table();
+            let bind = |slot: u8, buf: &Buffer| unsafe {
+                table.setAddress_atIndex(buf.gpuAddress(), slot.into())
+            };
+            bind(plan.push_constants.as_ref().unwrap().buffer, &p);
+            bind(plan.sizes_buffer.unwrap(), &sizes);
+            for r in &plan.resources {
+                let buf = match (r.source.space, r.source.slot) {
+                    (1, 0) => &u,
+                    (2, 0) => &output,
+                    _ => panic!("unexpected block {r:?}"),
+                };
+                bind(r.slot.index(), buf);
+            }
+            gpu.kernel(
+                (&lib, &shader.function_name),
+                &table,
+                &[],
+                (1, 1),
+                &[&u, &p, &output, &sizes],
+                &[],
+            );
+            let actual = unsafe { *output.contents().as_ptr().cast::<[u32; 48]>() };
+            let mut expected = [PAD; 48];
+            for r in 0..3 {
+                expected[28 + r] = uniform[col * 12 + r * 4 + col];
+                for c in 0..2 {
+                    let value = if c != col {
+                        uniform[col * 12 + r * 4 + c]
+                    } else if r == row {
+                        88f32.to_bits()
+                    } else {
+                        (-4. - r as f32).to_bits()
+                    };
+                    expected[4 * r + c] = value;
+                    expected[12 + 4 * c + r] = value;
+                }
+            }
+            expected[20] = uniform[24];
+            expected[24] = uniform[28];
+            expected[31] = count as u32;
+            expected[32] = uniform[32 + col * 12 + col * 4 + row];
+            expected[32 + 4 * (count - 1)] = 88f32.to_bits();
+            for (i, (a, e)) in actual.iter().zip(expected).enumerate() {
+                // Native float3 matrix columns may overwrite their trailing
+                // lane. Check every other gap, including all scalar padding
+                // and the complete guard record beyond the descriptor range.
+                if !matches!(i, 15 | 19) {
+                    assert_eq!(*a, e, "word {i}, row {row}, column {col}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires pinned Vulkan-Samples inputs, Metal 4, Xcode Metal tools and spirv-val"]
+fn external_vulkan_row_major_grid_readback() {
+    let input = pinned_sample(
+        "dynamic_line_rasterization/hlsl/grid.vert.spv",
+        "a86a191cf0970c65be54237aa9cad559392fd9197fc75ef5a1c3adf41b2123a3",
+    );
+    let mut normalized = spv::words(&input).unwrap();
+    spv::layout::lower(&mut normalized).unwrap();
+    validate_spirv(&bytes(&normalized));
+    let gpu = Gpu::new();
+    let (fl, f, _) = gpu.shader(
+        ShaderSource::Wgsl(
+            r#"
+        @fragment fn main(@location(0) near_point:vec3<f32>,
+                          @location(1) far_point:vec3<f32>,
+                          @location(4) view_column:vec4<f32>,
+                          @location(9) projection_column:vec4<f32>)->@location(0) vec4<f32>{
+            return vec4(near_point.x,far_point.y,view_column.w,projection_column.x);
+        }
+    "#,
+        ),
+        &selected("main"),
+    );
+    // Row-major bytes. The original uses a vector times the inverse matrix
+    // at z=0 and z=1 and exports two other matrices as separate columns.
+    let mut data = [0f32; 64];
+    data[3] = 0.8125;
+    data[16 + 3 * 4 + 2] = 0.3125;
+    data[48..].copy_from_slice(&[
+        0.25, 0., 0., 0., 0., 0.25, 0., 0., 0., 0.0625, 1., 0., 0.5, 0.5, 0., 1.,
+    ]);
+    let buffer = gpu.buffer(&data.map(f32::to_bits));
+    for optimize in [false, true] {
+        let opts = ShaderOptions {
+            optimize,
+            ..Default::default()
+        };
+        let (vl, v, t) = gpu.shader(ShaderSource::Spirv(&input), &opts);
+        let slot = t.bindings().resources[0].slot.index();
+        let table = gpu.table();
+        unsafe {
+            table.setAddress_atIndex(buffer.gpuAddress(), slot.into());
+        }
+        let pixels = render_rgba(&gpu, (&vl, &v), (&fl, &f), 0..6, &table, &[&buffer], &[]);
+        for (i, actual) in pixels.into_iter().enumerate() {
+            let x = (i % 4) as f64 * 0.5 - 0.75;
+            let y = 0.75 - (i / 4) as f64 * 0.5;
+            let expected = [0.5 + 0.25 * x, 0.5625 + 0.25 * y, 0.3125, 0.8125].map(unorm);
+            assert_eq!(actual, expected, "pixel {i}");
+        }
+    }
+}
