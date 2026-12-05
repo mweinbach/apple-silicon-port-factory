@@ -2,6 +2,7 @@
 //! or cannot represent. This complements full Naga IR validation. Vulkan
 //! environment validation still belongs to SPIRV-Tools or the Vulkan caller.
 
+pub(super) mod arithmetic;
 pub(super) mod combined;
 pub(super) mod edit;
 mod features;
@@ -297,6 +298,7 @@ fn parse(
     let notes = features::lower(&mut words)?;
     let frozen = specialize::freeze(&mut words, values)?;
     logical::lower(&mut words)?;
+    arithmetic::lower(&mut words)?;
     let split = combined::lower(&mut words)?;
     let mut scalars = Scalars::default();
     let mut shader = false;
