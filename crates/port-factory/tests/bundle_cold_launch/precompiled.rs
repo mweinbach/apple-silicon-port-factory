@@ -19,7 +19,7 @@ use std::{
 const GL_VERTEX: &str =
     "#version 450 core\nlayout(location=0) in vec4 p;\nvoid main() { gl_Position = p; }\n";
 
-fn capture(dir: &Path, include_dxil: bool) {
+pub(super) fn capture(dir: &Path, include_dxil: bool) {
     fs::create_dir_all(dir.join("Game")).unwrap();
     fs::write(dir.join("Game/ColdTest.exe"), build_synthetic_pe32plus()).unwrap();
     // cs_5_0, dcl_thread_group 4 8 1, ret. Empty signatures are useful
@@ -83,7 +83,7 @@ fn capture(dir: &Path, include_dxil: bool) {
     fs::write(pso.join("records.p2m"), records).unwrap();
 }
 
-fn factory(dir: &Path, policy: &str) -> Command {
+pub(super) fn factory(dir: &Path, policy: &str) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_port-factory"));
     cmd.current_dir(workspace_root())
         .env("PORT_SHADER_COMPILER", policy)
