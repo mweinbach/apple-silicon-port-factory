@@ -98,9 +98,10 @@ impl Operation {
             .iter()
             .find(|b| b.range == c.next && b.write)
             .ok_or("conflict is not a whole write-only image")?;
+        let grows = b.image.grows_from(c.earlier.image) && c.old.hi <= c.next.hi;
         if !args.proof.destinations().contains(&b.row)
             || c.earlier.step < args.start
-            || !b.image.replaces(c.earlier.image)
+            || !(grows || b.image.replaces(c.earlier.image))
             || self.first.get(&b.range.owner) != Some(&true)
             || !keep
                 .dispatch
@@ -108,14 +109,29 @@ impl Operation {
                 .is_some_and(|s| s.sole_operand(b.range))
         {
             return Err(
-                "requires first use of one smaller, independently written tiled image".into(),
+                "requires first use of one compatible, independently written tiled image".into(),
             );
         }
         // Recheck the intact interval after *all* simultaneous operands,
         // including any other output and the indirect argument. Do not
         // create a D3D grant, initialize a peer, or use direct freshness.
-        keep.require_image_history(c.old, c.earlier.image, c.next, b.image, Scope::Ordinary)?;
-        keep.activity.initialize_image(c.old, c.next, c.earlier)?;
+        if grows {
+            keep.require_growth_bounds(c.old, c.earlier.image, c.next, b.image)?;
+            keep.demand_invalidation(c.old, c.earlier.image, c.next, b.image, Scope::Ordinary)?;
+            keep.activity.grow_image(c.old, c.next, c.earlier)?;
+            // Protect the real operands through execution and diagnosis.
+            // Only the conflicting image gets a discard. A possible peer
+            // store preserves all of that peer's unwritten bytes.
+            keep.handoffs.protected.extend(
+                self.images
+                    .iter()
+                    .filter(|p| p.range != c.next)
+                    .map(|p| p.range),
+            );
+        } else {
+            keep.require_image_history(c.old, c.earlier.image, c.next, b.image, Scope::Ordinary)?;
+            keep.activity.initialize_image(c.old, c.next, c.earlier)?;
+        }
         let r = &rows[b.row];
         let warning = format!(
             "compatibility placed image handoff without a D3D aliasing barrier. Possible whole SRV read t{read} space {space} at step {}, heap {:#x}, owner {:#x} [{:#x},{:#x}) {:?} to previously invalidated owner {:#x} [{:#x},{:#x}) {:?}, DXGI {}, u{} space {}. Metal orders both aliases. One in-bounds tile proves a write. Discard chose transparent black for unspecified contents. Unwritten texels can affect later reads and visible results",

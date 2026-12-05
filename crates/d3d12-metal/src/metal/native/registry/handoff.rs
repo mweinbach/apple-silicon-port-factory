@@ -65,8 +65,8 @@ impl Image {
     }
 
     // The format, flags and dimensionality tests are symmetric. Reverse
-    // only the strict componentwise extent comparison for direct growth.
-    fn grows_from(self, old: Self) -> bool {
+    // only the strict componentwise extent comparison for growth.
+    pub(super) fn grows_from(self, old: Self) -> bool {
         old.replaces(self)
     }
 }
@@ -122,20 +122,19 @@ impl Operation {
     // simultaneous range. No two different owners can enter here together
     // for any of these bytes. Preserve the ordinary error for every decline.
     pub(super) fn access(&mut self, activity: &mut Activity, r: Range) -> Result<(), String> {
-        let direct = !self.indirect && !self.sampled;
-        let prior = if self.candidate {
-            match activity.covering_image(r) {
-                None if direct => activity.growing_image(r),
-                other => other,
-            }
-        } else {
-            None
-        }
-        .filter(|(_, e)| match e.operand {
-            Operand::Read | Operand::Write => !self.indirect && !self.sampled,
-            Operand::IndirectRead(..) => self.indirect || self.sampled,
-            Operand::IndirectWrite(..) => self.sampled,
-        });
+        let prior = self
+            .candidate
+            .then(|| {
+                activity
+                    .covering_image(r)
+                    .or_else(|| activity.growing_image(r))
+            })
+            .flatten()
+            .filter(|(_, e)| match e.operand {
+                Operand::Read | Operand::Write => !self.indirect && !self.sampled,
+                Operand::IndirectRead(..) => self.indirect || self.sampled,
+                Operand::IndirectWrite(..) => self.sampled,
+            });
         let result = match &mut self.staged {
             Some(s) => {
                 s.ranges.push(r);
@@ -586,6 +585,7 @@ impl Pins {
         queue: Option<&QueueId>,
         gate: &mut Option<Arc<crate::metal::fence::Fence>>,
         complete: bool,
+        live: Option<&super::Registry>,
     ) -> Result<impl FnOnce(bool) + Send + 'static + use<>, String> {
         static RESERVED: Mutex<BTreeMap<usize, Weak<Reservation>>> = Mutex::new(BTreeMap::new());
         let mut active = RESERVED.lock().unwrap();
@@ -610,6 +610,7 @@ impl Pins {
             weak.upgrade()
                 .is_some_and(|r| !r.complete.load(Ordering::Acquire))
         });
+        self.check_growth(queue, live, |id| active.contains_key(&id))?;
         for (&id, weak) in active.iter() {
             if !self.allocations.contains_key(&id) {
                 continue;

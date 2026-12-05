@@ -281,6 +281,9 @@ pub(in crate::metal) fn bound_heaps(bases: [u64; 2]) -> [BoundHeap; 2] {
 #[derive(Default)]
 pub(super) struct Registry {
     heaps: HashMap<u64, HeapRecord>,
+    // One weak generation per eligible placed image, even before any
+    // view is published. The heap tracker owns the matching alias flag.
+    placed_images: HashMap<usize, RecordedResource>,
     buffers: BTreeMap<u64, Vec<(u64, Arc<Resident>)>>,
     // Bounds the backwards search for a larger enclosing placed buffer.
     // A high-water mark also works after its original owner retires.
@@ -557,6 +560,12 @@ impl Registration {
             published: Mutex::default(),
             retired: OnceLock::new(),
         });
+        if let Some(p) = owner.placement.as_ref().filter(|_| owner.history.is_some()) {
+            registry().write().unwrap().placed_images.insert(
+                Arc::as_ptr(&p.alias) as usize,
+                RecordedResource(Arc::downgrade(&owner)),
+            );
+        }
         if let Some(b) = r.buffer() {
             let bytes = r.desc.Width.min(b.length() as u64);
             let mut live = registry().write().unwrap();
@@ -615,6 +624,9 @@ impl Registration {
         {
             let mut live = registry().write().unwrap();
             live.forget_buffer(&self.owner);
+            if let Some(p) = &self.owner.placement {
+                live.placed_images.remove(&(Arc::as_ptr(&p.alias) as usize));
+            }
             for key in self.keys.into_inner().unwrap() {
                 if live.views.get_mut(&key).is_some_and(|v| v.retire(&self.owner)) {
                     live.views.remove(&key);

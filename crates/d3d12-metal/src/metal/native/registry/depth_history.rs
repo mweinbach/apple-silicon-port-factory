@@ -574,7 +574,6 @@ impl Pins {
         if !strict_native() {
             return Ok(None);
         }
-        self.check_growth(queue)?;
         let mut touched: Vec<_> = self
             .allocations
             .iter()

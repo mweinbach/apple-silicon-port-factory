@@ -216,7 +216,8 @@ pub(in crate::metal) fn admit_observed<'a>(
     } else {
         None
     };
-    let completed = hold.pins.publish_placements(errors, &mut observe, complete)?;
+    let live = registry_guard.get().map(|guard| &**guard);
+    let completed = hold.pins.publish_placements(errors, &mut observe, complete, live)?;
     drop(registry_guard);
     let joined = hold.pins.depth_watched().then(|| {
         let extra = hold.pins.depth_envelope();
