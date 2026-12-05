@@ -686,4 +686,4 @@ pub fn depth_side_effects(early: bool) -> Vec<u32> {
 }
 
 mod layout;
-pub use layout::block_layout;
+pub use layout::{block_layout, repeated_address, AddressCase};

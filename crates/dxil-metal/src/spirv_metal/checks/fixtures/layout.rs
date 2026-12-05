@@ -138,3 +138,54 @@ pub fn block_layout() -> Vec<u32> {
     e(Op::FunctionEnd, &[]);
     words
 }
+
+/// Make a second calculation of the same scalar address after its store.
+/// The last load must still read the written value. A fresh block, stronger
+/// in-bounds promise or debug name prevents sharing the two calculations.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum AddressCase {
+    Same,
+    Block,
+    InBounds,
+    Named,
+    DifferentIndex,
+}
+
+pub fn repeated_address(case: AddressCase) -> Vec<u32> {
+    let mut words = block_layout();
+    words[3] = 73;
+    let mut out = words[..5].to_vec();
+    for (_, op, w) in super::super::spv::instructions(&words) {
+        if case == AddressCase::Named && op == Some(Op::ExecutionMode) {
+            out.extend_from_slice(w);
+            out.extend([(3 << 16) | Op::Name as u32, 68, b'p' as u32]);
+        } else if op == Some(Op::Load) && w[2] == 63 {
+            if case == AddressCase::Block {
+                out.extend([
+                    (2 << 16) | Op::Branch as u32,
+                    69,
+                    (2 << 16) | Op::Label as u32,
+                    69,
+                ]);
+            }
+            let chain = if case == AddressCase::InBounds {
+                Op::InBoundsAccessChain
+            } else {
+                Op::AccessChain
+            };
+            let row = if case == AddressCase::DifferentIndex {
+                8
+            } else {
+                46
+            };
+            out.extend([(5 << 16) | chain as u32, 31, 68, 51, row]);
+            out.extend([w[0], w[1], w[2], 68]);
+            // Dead structure operations can be removed in every case.
+            out.extend([(5 << 16) | Op::CompositeExtract as u32, 6, 70, 49, 0]);
+            out.extend([(4 << 16) | Op::CopyObject as u32, 6, 71, 70]);
+        } else {
+            out.extend_from_slice(w);
+        }
+    }
+    out
+}

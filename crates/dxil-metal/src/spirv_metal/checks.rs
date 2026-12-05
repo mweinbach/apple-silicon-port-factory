@@ -1334,3 +1334,77 @@ fn writer_rejects_non_native_stride_if_ir_bypasses_normalization() {
         .unwrap();
     assert_eq!(array.stride, 16);
 }
+
+#[test]
+fn interface_offsets_never_become_ordinary_locations() {
+    use spirv::{Decoration, Op};
+    for vertex in [false, true] {
+        let mut words = interface_block(vertex);
+        let (at, _, _) = spv::instructions(&words)
+            .find(|(_, op, _)| *op == Some(Op::Decorate))
+            .unwrap();
+        words.splice(
+            at..at,
+            [
+                (5 << 16) | Op::MemberDecorate as u32,
+                10,
+                0,
+                Decoration::Offset as u32,
+                0,
+            ],
+        );
+        let input = bytes(&words);
+        assert!(prepare(ShaderSource::Spirv(&input), &selected("main"))
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("interface Offset"));
+        assert!(optimize_spirv(&input).is_err());
+    }
+}
+
+#[test]
+fn checked_cleanup_shares_addresses_only_with_exact_proof() {
+    use spirv::Op;
+    for case in [
+        AddressCase::Same,
+        AddressCase::Block,
+        AddressCase::InBounds,
+        AddressCase::Named,
+        AddressCase::DifferentIndex,
+    ] {
+        let original = repeated_address(case);
+        let shared = case == AddressCase::Same;
+        let result = optimize_spirv(&bytes(&original)).unwrap();
+        assert_eq!(result.removed_dead_instructions, 2 + usize::from(shared));
+        assert!(!optimize_spirv(&result.bytes).unwrap().changed());
+        let cleaned = spv::words(&result.bytes).unwrap();
+        assert_eq!(cleaned[..5], original[..5]);
+        let instructions = spv::instructions(&cleaned).collect::<Vec<_>>();
+        assert!(instructions
+            .iter()
+            .any(|(_, op, w)| *op == Some(Op::Store) && w[1..] == [54, 38]));
+        assert!(instructions
+            .iter()
+            .any(|(_, op, w)| *op == Some(Op::Load)
+                && w[1..] == [5, 63, if shared { 54 } else { 68 }]));
+        let be = |w: &[u32]| w.iter().flat_map(|i| i.to_be_bytes()).collect::<Vec<_>>();
+        assert_eq!(optimize_spirv(&be(&original)).unwrap().bytes, be(&cleaned));
+    }
+}
+
+#[test]
+#[ignore = "requires Khronos SPIRV-Tools spirv-val"]
+fn independent_spirv_address_cleanup() {
+    for case in [
+        AddressCase::Same,
+        AddressCase::Block,
+        AddressCase::InBounds,
+        AddressCase::Named,
+        AddressCase::DifferentIndex,
+    ] {
+        let original = bytes(&repeated_address(case));
+        validate_spirv(&original);
+        validate_spirv(&optimize_spirv(&original).unwrap().bytes);
+    }
+}

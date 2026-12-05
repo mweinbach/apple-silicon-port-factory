@@ -786,7 +786,16 @@ fn external_vulkan_specialized_nbody_readback() {
         "compute_nbody/glsl/particle_calculate.comp.spv",
         "54a59b353ddd96bc7660f8a975629b8964bf1ad98be5710d32d40d39fd4e5b40",
     );
+    let cleaned = optimize_spirv(&source).unwrap();
+    assert!(cleaned.changed());
+    validate_spirv(&cleaned.bytes);
     let gpu = Gpu::new();
+    for input in [&source, &cleaned.bytes] {
+        check_specialized_nbody(&gpu, input);
+    }
+}
+
+fn check_specialized_nbody(gpu: &Gpu, source: &[u8]) {
     // Use whole workgroups. Each thread reaches both barriers and consumes
     // exactly the initialized tile. Incomplete groups would not prove this.
     for width in [2usize, 4] {
@@ -799,7 +808,7 @@ fn external_vulkan_specialized_nbody_readback() {
             {
                 opts.constants.insert(id.to_string(), value);
             }
-            let (lib, shader, t) = gpu.shader(ShaderSource::Spirv(&source), &opts);
+            let (lib, shader, t) = gpu.shader(ShaderSource::Spirv(source), &opts);
             assert_eq!(
                 shader.reflection.threadgroup_size(),
                 Some([width as u32, 1, 1])
