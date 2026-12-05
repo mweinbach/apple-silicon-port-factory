@@ -2,15 +2,17 @@
 //! Vulkan enums, flags, formats and specialization bits retain their Vulkan
 //! values. Never persist host pointers, object handles or struct padding.
 
+use super::Failure;
 use serde::{Deserialize, Serialize};
 
 /// One compute pipeline or one complete graphics stage group, in submission
 /// order. Include unused descriptors and empty sets because they affect slots.
+/// The store uses the same structure with a digest in place of each module.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ProgramRequest {
+pub struct ProgramRequest<Module = Vec<u32>> {
     pub driver: DriverAbi,
-    pub stages: Vec<StageRequest>,
+    pub stages: Vec<StageRequest<Module>>,
     pub sets: Vec<Vec<Descriptor>>,
     pub pushes: Vec<PushRange>,
     pub graphics: Option<GraphicsState>,
@@ -28,10 +30,10 @@ pub struct DriverAbi {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct StageRequest {
+pub struct StageRequest<Module = Vec<u32>> {
     pub stage: u32,
     /// Original SPIR-V before optimization or specialization.
-    pub words: Vec<u32>,
+    pub words: Module,
     pub entry: String,
     /// Pairs of constantID and the exact 32-bit payload.
     pub specialization: Vec<(u32, u32)>,
@@ -104,4 +106,40 @@ pub struct DirectInfo {
 pub struct DirectStage {
     pub words: Vec<u32>,
     pub info: DirectInfo,
+}
+
+// MVKMSLSPIRVHeader in MoltenVK 1.4. The private compiled path forwards
+// exactly codeSize - sizeof(header) bytes to newLibraryWithData:error:.
+pub(crate) const MSL_SOURCE: u32 = 0x1996_0412;
+pub(crate) const MSL_COMPILED: u32 = 0x1998_1215;
+
+impl DirectStage {
+    /// Exact VkShaderModuleCreateInfo.codeSize for the direct driver only.
+    /// An MTLB need not end on a word boundary. The final alignment bytes
+    /// belong to our u32 backing allocation and must stay out of the payload.
+    pub fn code_size(&self) -> Result<usize, Failure> {
+        let invalid = || Failure::Invalid("malformed direct MoltenVK envelope".into());
+        let allocated = std::mem::size_of_val(self.words.as_slice());
+        match self.words.first() {
+            Some(&MSL_SOURCE) if self.words.len() > 1 && self.words.last().unwrap() >> 24 == 0 => {
+                Ok(allocated)
+            }
+            Some(&MSL_COMPILED)
+                if allocated >= 92 && self.words[1] == u32::from_le_bytes(*b"MTLB") =>
+            {
+                let len = self.words[5] as u64 | ((self.words[6] as u64) << 32);
+                let size = usize::try_from(len)
+                    .ok()
+                    .and_then(|n| n.checked_add(4))
+                    .filter(|&n| n >= 92 && n.checked_next_multiple_of(4) == Some(allocated))
+                    .ok_or_else(invalid)?;
+                let last = self.words.last().unwrap().to_le_bytes();
+                if last[4 - (allocated - size)..].iter().any(|&b| b != 0) {
+                    return Err(invalid());
+                }
+                Ok(size)
+            }
+            _ => Err(invalid()),
+        }
+    }
 }
