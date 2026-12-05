@@ -142,11 +142,10 @@ pub(super) fn run(q: &Queue, image: &Resource) {
             assert!(row[16..].iter().all(|&x| x == GUARD));
         }
     }
-    // Selecting the neighboring mixed-filter slot must hit the existing
-    // instruction clamp restriction before the packed pair check.
+    // The linked sampler check must reject the neighboring mixed filter.
     rejected(
         q,
         &record(1),
-        "instruction MinLOD needs representable sampler limits",
+        "packed cube filtering needs equal spatial filters and representable sampler limits",
     );
 }
