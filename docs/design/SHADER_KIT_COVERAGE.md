@@ -82,6 +82,17 @@ checks the actual selection. Wait for the completion result. A successful
 link, an earlier table or a CPU read of a volatile constant cannot replace
 these checks.
 
+We reopened all 1,473 and 3,405 shader cache entries produced by the two
+pipeline streams. Among their DXIL bindings, just one direct heap access
+had no finite descriptor count. It samples a 3D texture in a conditional
+compute loop. GPU data selects the slot and can also keep the sample
+from running. The compiler leaves the count unspecified. At submission
+the renderer builds a private directory from the final tracked views.
+The shader checks the selected absolute slot before fetching it. An
+explicit null, an omitted slot and a skipped operation have different
+meanings. The [volume tests](../../crates/d3d12-metal/tests/gpu_native_bindings/indexed_volume.rs)
+exercise those distinctions and check the error before fence progress.
+
 ### What the player needs
 
 Across both standalone inventories, 4,360 distinct input byte strings
@@ -364,6 +375,12 @@ on every selected store and on the independent peer. These tests used
 reconstructed inputs. The earlier reader still differed from its
 historical output at 3,250 pixels even with explicit ordering.
 
+An indirect command can also do no work. In 16 diagnostic pairs a
+later writer and reader used **different** argument buffers. Each GPU
+grid was (0, 1, 1) and all output bytes survived. Those recordings had
+additional alias barriers and discards. The original submission failed
+before execution, so the corresponding live counts were unknown.
+
 Depth provides a useful example. A whole copy reads the smaller packed
 depth and stencil image. A depth clear then names a larger overlapping
 image. A later compute shader needs stencil from the smaller image.
@@ -544,7 +561,10 @@ original verdicts intact.
 * **Triangle selection.** Independent atomic reservations can change order.
   [Partial texture capture](../../crates/d3d12-replay/TEXTURE_SUBSET.md)
   retained 1,250 slots and omitted 261,918. Two smaller captures faulted
-  when the GPU selected an omitted entry. All candidate textures in the
+  when the GPU selected an omitted entry. Different invocations can
+  report first on replay. We checked the reported shader, register and
+  heap slot against each file's omitted ranges on both runs. Both
+  captures count as execution failures. All candidate textures in the
   successful dispatch were opaque. Separate [sampler tests](../../crates/d3d12-metal/NATIVE_SAMPLER_LOD.md)
   exercise fractional bias and found reference disagreements.
 * **Packed 2D outputs.** The snapshot includes an explicitly created
