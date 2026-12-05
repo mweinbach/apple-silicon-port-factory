@@ -27,9 +27,9 @@ A one-row D3D 2D view cannot satisfy a 1D binding. An array view with one
 visible slice is still an array. Mip and slice indices are relative to the
 view. Check all candidate slots again at submission, including on cache
 hits. The [descriptor selection rules](../arrays/README.md) can narrow
-that set using a proven, initialized root word. If a wide dynamic interval
-still covers incompatible live slots, submission fails even when the
-original shaders translated and linked.
+that set using a proven, initialized root word. Ordinary interval validation
+rejects incompatible live candidates even when the shaders translated
+and linked.
 
 ## Coordinates and results
 
@@ -49,15 +49,30 @@ original shaders translated and linked.
   offset and both gradients. Explicit derivatives are `(du/dx, 0)` and
   `(du/dy, 0)`. The fragment path also accepts implicit LOD and instruction
   bias under its existing derivative checks.
-* Color sampling needs a matching float or normalized view. Samplers must
-  pass the renderer's point/linear, addressing, border and LOD checks.
-  The renderer rejects nonzero sampler bias. Explicit gradients also
-  record the zero-bias requirement. Nonzero resource minimum LOD,
-  instruction clamps, dynamic offsets and gathers remain unsupported.
+* Color sampling needs a matching float or normalized view. The
+  [native sampler contract](../../../../d3d12-metal/NATIVE_SAMPLER_LOD.md)
+  covers addressing, border, filter, bias, clamp and cache requirements.
+  A line uses isotropic LOD even with an anisotropic sampler. Both implicit
+  and explicit derivatives measure the longer spatial difference in texels
+  at the first visible mip. The compiler adds the sampler bias before any
+  instruction bias. `SampleLevel` adds the sampler bias to the given level.
+  A nonzero bias needs verified packed limits.
+* `Sample`, `SampleBias` and `SampleGrad` support an instruction minimum.
+  Intersect it with the sampler and view limits before mip rounding. An
+  empty interval reads outside the actual mapped view, preserving missing
+  components. A null view still returns zero. Nonzero resource minimum
+  LOD, dynamic offsets and gathers on lines remain unsupported.
+* Stages sampling lines or volumes mark used samplers `DimensionAware`
+  (wire kind 18, parameter 1). This proves that each lookup handles the
+  actual dimension, including in a stage that also samples 2D images.
+  Older libraries still decline effective anisotropy in such a stage.
+  Preserve any legacy `zero_bias` requirement on import and re-export.
 * `SampleCmpLevelZero` and fragment `SampleCmp` require an identity
   R32_FLOAT SRV on D32_FLOAT storage and a comparison sampler. Metal
-  performs depth comparison filtering and sampler LOD clamping. Ordinary
-  samples and loads on that same comparison view may read red only.
+  performs the depth comparisons at each filtered level. The native
+  packed path blends those comparison results. A per-instruction minimum
+  on the comparison still declines. Ordinary samples and loads on that
+  same comparison view may read red only.
   Depth bindings without the comparison contract are outside this path.
 * The existing 32-bit interlocked operations require a live matching
   R32_SINT or R32_UINT UAV with atomic usage. Check the physical view
@@ -83,8 +98,12 @@ and needs an installed Metal Shader Converter.
 
 ```sh
 export CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR="$PWD/target" MTL_DEBUG_LAYER=1
+export MTL_SHADER_VALIDATION=1 MTL_SHADER_VALIDATION_ABORT_ON_FAULT=1
+export MTL_SHADER_VALIDATION_ENABLE_ERROR_REPORTING=1 MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1
 export PORT_SHADER_CACHE="$CARGO_TARGET_DIR/line-shaders" PORT_PSO_CACHE="$CARGO_TARGET_DIR/line-psos"
-export PORT_SHADER_MANIFEST=0 PORT_PSO_MANIFEST=0 PORT_SHADER_CACHE_FALLBACK=0
+export PORT_SHADER_CACHE_FALLBACK=0 PORT_PSO_CACHE_FALLBACK=0
+export PORT_SHADER_MANIFEST=0 PORT_PSO_MANIFEST=0
+export PORT_SHADER_MANIFEST_FALLBACK=0 PORT_PSO_MANIFEST_FALLBACK=0
 cargo test --locked -p dxil-metal --lib --target aarch64-apple-darwin -- texture1d wire::bindings --test-threads=1
 cargo test --locked -p d3d12-metal --test gpu_native_bindings --target aarch64-apple-darwin -- --exact native_descriptor_submission --test-threads=1 --nocapture
 cargo test --locked -p d3d12-metal --test gpu_native_bindings --target aarch64-apple-darwin -- --ignored --exact texture1d::sealed::reload --test-threads=1 --nocapture
