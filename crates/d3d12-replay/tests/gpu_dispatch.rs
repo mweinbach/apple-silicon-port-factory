@@ -23,19 +23,27 @@ use support::{dxil, signature, GUARD, TYPED_FIRST};
 #[test]
 #[ignore = "requires Metal 4, Metal Shader Converter and the Xcode Metal tools"]
 fn anisotropic_sampler_round_trip() {
+    use support::anisotropy::Case;
     if let Ok(task) = std::env::var("D3D12_REPLAY_TEST_CASE") {
+        let case = Case::from_name(task.split_once('/').unwrap().1);
         if task.starts_with("record/") {
-            support::anisotropy::record(task.ends_with("/static"), task.contains("levels/"))
-                .unwrap();
+            support::anisotropy::record(task.ends_with("/static"), case).unwrap();
             wait_for_capture(Duration::from_secs(30)).unwrap();
         } else {
             let s = Snapshot::load(Path::new("sample.pfd")).unwrap();
             check_file(Path::new("sample.pfd"), &s);
-            support::anisotropy::verify(&s, task.contains("levels/"));
+            support::anisotropy::verify(&s, case);
         }
         return;
     }
-    for case in ["table", "static", "levels/table", "levels/static"] {
+    for case in [
+        "table",
+        "static",
+        "levels/table",
+        "levels/static",
+        "gradients/table",
+        "gradients/static",
+    ] {
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
             "aniso-{}-{}-{}",
             case.replace('/', "-"),
@@ -76,22 +84,24 @@ fn anisotropic_sampler_round_trip() {
             }
             eprintln!("{}", checked(&mut cmd));
         }
-        // The CLI intentionally fails on any difference from the capture.
-        // The library checks above also cover MSC versions that omit bias.
-        if !case.starts_with("levels/") {
-            let cached = checked(
-                cli(&dir, &file)
-                    .arg("--native")
-                    .env("PORT_SHADER_CACHE_FALLBACK", dir.join("shaders"))
-                    .env("PATH", dir.join("empty-home")),
-            );
-            assert!(cached.contains("producer=native-dxil"), "{cached}");
-            assert_eq!(
-                cached.lines().filter(|l| *l == "MATCH").count(),
-                2,
-                "{cached}"
-            );
-        }
+        // Keep the CLI's exact mismatch even when the independent source
+        // check requires a different value from this version of MSC.
+        let same = Case::from_name(case).matches_capture(&Snapshot::load(&file).unwrap());
+        let report = cli(&dir, &file)
+            .arg("--native")
+            .env("PORT_SHADER_CACHE_FALLBACK", dir.join("shaders"))
+            .env("PATH", dir.join("empty-home"))
+            .output()
+            .unwrap();
+        let cached = String::from_utf8_lossy(&report.stdout);
+        eprintln!("{case} {cached}{}", String::from_utf8_lossy(&report.stderr));
+        assert_eq!(report.status.code(), Some(if same { 0 } else { 1 }));
+        assert!(cached.contains("producer=native-dxil"), "{cached}");
+        let results = cached
+            .lines()
+            .filter(|l| matches!(*l, "MATCH" | "MISMATCH"))
+            .collect::<Vec<_>>();
+        assert_eq!(results, ["MATCH", if same { "MATCH" } else { "MISMATCH" }]);
         fs::remove_dir_all(dir).unwrap();
     }
 }
