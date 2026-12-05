@@ -356,6 +356,14 @@ pub(in crate::metal) fn note_texture(
                 && matches!((r.desc.Dimension, ty),
                     (crate::types::dim::TEXTURE2D, Texture::Type2D)
                     | (crate::types::dim::TEXTURE3D, Texture::Type3D))
+                // Require the original D3D shape as well as the Metal
+                // shape. The ordinary checks above already validate plane,
+                // mip range and the entire W extent of a volume UAV.
+                && desc.is_none_or(|d| {
+                    let word = |i: usize| u32::from_le_bytes(d[i * 4..i * 4 + 4].try_into().unwrap());
+                    word(0) == dxgi && word(1) == if ty == Texture::Type3D { 8 } else { 4 }
+                        && word(2) == if writable { 0 } else { IDENTITY_MAPPING }
+                })
                 && mips == (0, 1) && slices == (0, 1) && clamp == 0
                 && swizzle == crate::metal::resource::SWIZZLE_IDENTITY
                 && t.textureType() == ty && t.pixelFormat() == fmt
