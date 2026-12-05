@@ -23,6 +23,7 @@ pub(super) use views::sampler_fact;
 pub(super) use inputs::Input;
 pub(super) use record::record;
 pub use registry::{resource_heap, sampler_heap};
+pub(super) use registry::{bound_heaps, BoundHeap};
 pub(super) use registry::{enabled, note_counter, register_heap, unregister_heap, Generation, Registration};
 pub(super) use submission::{admit, admit_observed, attach, begin};
 pub(super) use views::{note_buffer, note_sampler, note_texture};

@@ -33,6 +33,7 @@ pub(crate) use copy::metal_pixel_format_view_compatible;
 #[cfg(target_os = "macos")]
 pub(crate) use copy::plane_option;
 pub use super::native::AliasingBarrier;
+pub use compute::DescriptorBindings;
 pub use copy::{split_subresource, CopyBox, CopyLoc};
 pub use draw::d3d12_sample_position_to_metal;
 pub use opts::{copy_queue_light, take_ios_icb_pass_splits};
@@ -285,6 +286,7 @@ pub struct CommandList {
     table: Retained<MtlArgumentTable>,
     /// GPU addresses of the bound CBV/SRV/UAV and sampler heaps.
     heaps: [u64; 2],
+    native_heaps: DescriptorBindings,
     /// Resolved `(base_gpu_va, byte_len, base_cpu_ptr)` of `heaps[0]`.
     heap0_cpu: Option<(u64, u64, usize)>,
     compute_pso: Option<Arc<ComputePipeline>>,
@@ -394,6 +396,7 @@ impl CommandList {
             ring: None,
             table: new_argument_table("aw2 command list")?,
             heaps: [0; 2],
+            native_heaps: Default::default(),
             heap0_cpu: None,
             compute_pso: None,
             compute_pso_bound: false,
@@ -606,6 +609,7 @@ impl CommandList {
         self.compute_root.dedup = self.opts.opt_fast_enc_state;
         self.gfx_root.dedup = self.opts.opt_fast_enc_state;
         self.heaps = [0; 2];
+        self.native_heaps = Default::default();
         self.heap0_cpu = None;
         self.compute_pso = None;
         self.compute_pso_bound = false;

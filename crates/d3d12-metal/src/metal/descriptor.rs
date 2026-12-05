@@ -327,6 +327,14 @@ impl DescriptorHeap {
             Storage::Host(_) => None,
         }
     }
+
+    // Use storage identity even if a Rust caller changed the public handles.
+    pub(super) fn storage_bases(&self) -> (u64, usize) {
+        match &self.storage {
+            Storage::Gpu(b) => (b.gpuAddress(), b.contents().as_ptr() as usize),
+            Storage::Host(v) => (0, v.as_ptr() as usize),
+        }
+    }
 }
 
 impl Drop for DescriptorHeap {
@@ -354,11 +362,7 @@ impl Drop for DescriptorHeap {
         if self.gpu_bytes != 0 {
             super::device::note_desc_free(self.gpu_bytes);
         }
-        // Use storage identity even if a Rust caller changed the public handles.
-        let (gpu, cpu) = match &self.storage {
-            Storage::Gpu(b) => (b.gpuAddress(), b.contents().as_ptr() as usize),
-            Storage::Host(v) => (0, v.as_ptr() as usize),
-        };
+        let (gpu, cpu) = self.storage_bases();
         let leased = super::native::unregister_heap(gpu, cpu);
         if let (Storage::Gpu(b), Some(d)) = (&self.storage, super::device()) {
             if !leased {

@@ -17,7 +17,7 @@ pub(super) use ray::admit_rays;
 use super::views::View;
 use activity::{Activity, Range};
 use crate::metal::{
-    descriptor::heap_kind,
+    descriptor::{heap_kind, DescriptorHeap},
     device,
     resource::{MtlBuffer, MtlTexture, Resource},
     view_pool::{self, PoolSlot},
@@ -31,7 +31,7 @@ use objc2_metal::{MTLAllocation, MTLBuffer, MTLTextureUsage};
 use std::{
     collections::{BTreeMap, HashMap},
     sync::{
-        atomic::AtomicBool,
+        atomic::{AtomicBool, Ordering},
         Arc, Mutex, OnceLock, RwLock, Weak,
     },
 };
@@ -62,6 +62,10 @@ pub(in crate::metal) fn enabled() -> bool {
 /// the Metal IDs, pool slots and residency until its queue timeline passes.
 pub(in crate::metal) struct Resident {
     generation: Generation,
+    // A final D3D Release can precede physical destruction by many
+    // submissions. Deferred drops and replay keep the allocation alive for
+    // old work. The registry lock orders this mark against new admissions.
+    api_released: AtomicBool,
     allocation: Retained<ProtocolObject<dyn MTLAllocation>>,
     explicit: bool,
     flags: u32,
@@ -103,7 +107,14 @@ impl Drop for Resident {
 }
 
 impl Resident {
+    fn released(&self) -> bool {
+        self.api_released.load(Ordering::Relaxed)
+    }
+
     fn pin(self: &Arc<Self>, keep: &mut Pins) -> Result<(), String> {
+        if self.released() {
+            return Err("D3D owner was released before submission".into());
+        }
         let id = Arc::as_ptr(self) as usize;
         // Repeat the placement check even for a lease acquired by an earlier
         // group. Each operation has its own set of potentially accessed slots.
@@ -157,19 +168,20 @@ struct HeapRecord {
     count: u32,
 }
 
-// Recording identifies the bound allocation without retaining it. A new
-// heap at the same GPU address cannot satisfy an earlier command list.
-#[derive(Clone, Copy)]
-pub(super) struct BoundHeap {
-    pub(super) base: u64,
+// Capture identity at SetDescriptorHeaps without retaining the allocation.
+// A replacement at the same GPU address cannot satisfy that binding, even
+// if it appeared before the draw or dispatch was recorded.
+#[derive(Clone, Copy, Default)]
+pub(in crate::metal) struct BoundHeap {
+    pub(in crate::metal) base: u64,
     generation: Option<Generation>,
 }
 
-pub(super) fn bound_heaps(bases: [u64; 2]) -> [BoundHeap; 2] {
-    let live = registry().read().unwrap();
+pub(in crate::metal) fn bound_heaps(bases: [u64; 2]) -> [BoundHeap; 2] {
+    let live = LIVE.get().map(|r| r.read().unwrap());
     bases.map(|base| BoundHeap {
         base,
-        generation: live.heaps.get(&base).map(|h| h.owner.generation),
+        generation: live.as_ref().and_then(|r| r.heaps.get(&base)).map(|h| h.owner.generation),
     })
 }
 
@@ -204,6 +216,7 @@ pub(in crate::metal) fn register_heap(b: &MtlBuffer, kind: u32, count: u32) {
     }
     let owner = Arc::new(Resident {
         generation: Generation::new(),
+        api_released: AtomicBool::new(false),
         allocation: ProtocolObject::from_ref(b).retain(),
         explicit: true,
         flags: 0,
@@ -257,7 +270,7 @@ impl RecordedResource {
 
     // The caller holds the registry read lock, excluding unregister.
     fn live(&self) -> Result<Arc<Resident>, String> {
-        self.0.upgrade().filter(|r| r.retired.get().is_none())
+        self.0.upgrade().filter(|r| r.retired.get().is_none() && !r.released())
             .ok_or_else(|| "recorded resource is no longer live".into())
     }
 
@@ -320,6 +333,32 @@ impl AliasingBarrier {
     }
 }
 
+impl Resource {
+    /// End native access at final D3D Release, before deferring the drop.
+    /// Only the last API owner should call this. In-flight leases survive.
+    pub fn retire_native_access(&self) {
+        if let Some(r) = &self.native {
+            let _exclusive = registry().write().unwrap();
+            r.owner.api_released.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+impl DescriptorHeap {
+    /// End access through this bound heap at final D3D Release. Copies in
+    /// other heaps have independent histories, even for CPU staging sources.
+    pub fn retire_native_access(&self) {
+        if let Some(live) = LIVE.get() {
+            let (gpu, cpu) = self.storage_bases();
+            let mut live = live.write().unwrap();
+            live.resource_heaps.release(cpu);
+            if let Some(h) = live.heaps.get(&gpu) {
+                h.owner.api_released.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
 impl Registration {
     pub(in crate::metal) fn recorded(&self) -> RecordedResource {
         RecordedResource(Arc::downgrade(&self.owner))
@@ -336,6 +375,7 @@ impl Registration {
         }
         let owner = Arc::new(Resident {
             generation: Generation::new(),
+            api_released: AtomicBool::new(false),
             allocation: r.allocation().retain(),
             explicit,
             flags: r.desc.Flags,
@@ -443,14 +483,7 @@ impl BufferAddress {
 }
 
 impl Registry {
-    pub(super) fn slots(
-        &self,
-        bound: BoundHeap,
-        table: u64,
-        access: &dxil_metal::native_dxil::ResourceAccess,
-        required_slots: u32,
-        keep: &mut Pins,
-    ) -> Result<impl Iterator<Item = (u32, usize, Slot)> + '_, String> {
+    fn bound_heap(&self, bound: BoundHeap, expected: u32) -> Result<&HeapRecord, String> {
         let base = bound.base;
         let heap = self
             .heaps
@@ -459,17 +492,29 @@ impl Registry {
         if Some(heap.owner.generation) != bound.generation {
             return Err(format!("no live bound heap of the recorded generation at {base:#x}"));
         }
+        if heap.kind != expected {
+            return Err("wrong descriptor heap kind".into());
+        }
+        Ok(heap)
+    }
+
+    pub(super) fn slots(
+        &self,
+        bound: BoundHeap,
+        table: u64,
+        access: &dxil_metal::native_dxil::ResourceAccess,
+        required_slots: u32,
+        keep: &mut Pins,
+    ) -> Result<impl Iterator<Item = (u32, usize, Slot)> + '_, String> {
         let expected = if access.class == Class::Sampler {
             heap_kind::SAMPLER
         } else {
             heap_kind::CBV_SRV_UAV
         };
-        if heap.kind != expected {
-            return Err("wrong descriptor heap kind".into());
-        }
+        let heap = self.bound_heap(bound, expected)?;
         let stride = size_of::<Slot>() as u64;
         let first = table
-            .checked_sub(base)
+            .checked_sub(bound.base)
             .filter(|d| d % stride == 0)
             .ok_or("misaligned or foreign descriptor table")?
             / stride;
@@ -503,7 +548,7 @@ impl Registry {
 
     fn address_generation(&self, va: u64) -> Option<Generation> {
         let (start, len, owner) = self.unique_buffer(va).ok()?;
-        (va - start < len).then_some(owner.generation)
+        (va - start < len && !owner.released()).then_some(owner.generation)
     }
 
     fn unique_buffer(&self, va: u64) -> Result<(u64, u64, &Arc<Resident>), String> {

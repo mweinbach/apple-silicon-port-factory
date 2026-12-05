@@ -3,6 +3,7 @@
 //! the ticket. A recycled address cannot authorize an older closed recording.
 use super::{DispatchRaysDesc, StateObject};
 use crate::metal::binding::UploadRing;
+use crate::metal::cmdlist::DescriptorBindings;
 use dxil_metal::native_dxil::ray::abi::Admission;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -62,7 +63,7 @@ pub(crate) struct Pending {
 pub(crate) struct DispatchCheck {
     pub(crate) desc: DispatchRaysDesc,
     pub(crate) local_addresses: bool,
-    pub(crate) heap: u64,
+    pub(crate) heaps: DescriptorBindings,
     ticket: Ticket,
 }
 
@@ -77,7 +78,7 @@ impl Status {
         state: Arc<StateObject>,
         desc: DispatchRaysDesc,
         local_addresses: bool,
-        heap: u64,
+        heaps: DescriptorBindings,
     ) -> Result<(u64, DispatchCheck), String> {
         let mut reports = self.0.lock().unwrap();
         describe(reports.completed)?;
@@ -104,7 +105,7 @@ impl Status {
             DispatchCheck {
                 desc,
                 local_addresses,
-                heap,
+                heaps,
                 ticket,
             },
         ))
