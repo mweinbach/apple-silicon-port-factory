@@ -23,7 +23,8 @@ use support::{dxil, signature, GUARD, TYPED_FIRST};
 fn anisotropic_sampler_round_trip() {
     if let Ok(task) = std::env::var("D3D12_REPLAY_TEST_CASE") {
         if task.starts_with("record/") {
-            support::anisotropy::record(task.ends_with("/static"), task.contains("levels/")).unwrap();
+            support::anisotropy::record(task.ends_with("/static"), task.contains("levels/"))
+                .unwrap();
             wait_for_capture(Duration::from_secs(30)).unwrap();
         } else {
             let s = Snapshot::load(Path::new("sample.pfd")).unwrap();
@@ -61,7 +62,10 @@ fn anisotropic_sampler_round_trip() {
             } else if action == "cached" {
                 let home = dir.join("empty-home");
                 fs::create_dir_all(&home).unwrap();
+                // Even with a strict process policy, reference and native
+                // replay must each restore their own sampler layout.
                 cmd.env("HOME", &home)
+                    .env("PORT_SHADER_COMPILER", "native")
                     .env("PORT_SHADER_BACKEND", "cache-only")
                     .env("PORT_SHADER_CACHE", home.join("shaders"))
                     .env("PORT_SHADER_CACHE_FALLBACK", dir.join("shaders"))
@@ -80,7 +84,11 @@ fn anisotropic_sampler_round_trip() {
                     .env("PATH", dir.join("empty-home")),
             );
             assert!(cached.contains("producer=native-dxil"), "{cached}");
-            assert_eq!(cached.lines().filter(|l| *l == "MATCH").count(), 2, "{cached}");
+            assert_eq!(
+                cached.lines().filter(|l| *l == "MATCH").count(),
+                2,
+                "{cached}"
+            );
         }
         fs::remove_dir_all(dir).unwrap();
     }
