@@ -402,6 +402,7 @@ pub(in crate::metal) fn note_texture(
 pub(in crate::metal) struct SamplerFact {
     pub native_words: Option<(u64, u64)>,
     pub spatial: crate::metal::views::Spatial,
+    pub linear_mips: bool,
     pub comparison: bool,
     pub anisotropic: bool,
     pub border: bool,
@@ -507,6 +508,7 @@ pub(in crate::metal) fn sampler_fact(d: &SamplerDesc) -> Result<SamplerFact, &'s
         Ok(SamplerFact {
             native_words: Some((native.texture_view_id, native.metadata)),
             spatial: crate::metal::views::Spatial::of(d),
+            linear_mips: d.filter & 1 != 0,
             comparison,
             anisotropic: aniso && d.max_anisotropy > 1,
             border: d.address.contains(&4),
@@ -540,6 +542,7 @@ pub(in crate::metal) fn note_sampler(d: &SamplerDesc, state: &ProtocolObject<dyn
                     a.spatial = crate::metal::views::Spatial::Mixed;
                 }
                 a.anisotropic |= b.anisotropic;
+                a.linear_mips |= b.linear_mips;
                 a.border |= b.border;
                 if a.limits != b.limits {
                     a.limits = None;

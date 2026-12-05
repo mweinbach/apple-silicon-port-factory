@@ -120,6 +120,7 @@ mod tests {
         let ordinary = Ok(SamplerFact {
             native_words: None,
             spatial: views::Spatial::Point,
+            linear_mips: false,
             comparison: false,
             anisotropic: false,
             border: false,
@@ -129,6 +130,7 @@ mod tests {
         let compare = Ok(SamplerFact {
             native_words: None,
             spatial: views::Spatial::Point,
+            linear_mips: false,
             comparison: true,
             anisotropic: false,
             border: false,

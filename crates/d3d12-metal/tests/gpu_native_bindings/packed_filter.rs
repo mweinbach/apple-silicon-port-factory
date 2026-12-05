@@ -11,6 +11,8 @@ mod color_order;
 mod edges;
 #[path = "packed_filter/guards.rs"]
 mod guards;
+#[path = "packed_filter/half.rs"]
+mod half;
 #[path = "packed_filter/precision.rs"]
 mod precision;
 
@@ -75,10 +77,24 @@ pub(super) fn image(
 fn upload(
     q: &Queue,
     dimension: u32,
-    [width, height, layers]: [u32; 3],
+    extent: [u32; 3],
     levels: u32,
     flags: u32,
     value: impl Fn(u32, u32, u32, u32, u32) -> u32,
+) -> Box<Resource> {
+    upload_bytes(q, dimension, extent, levels, flags, 26, |l, m, x, y, z| {
+        value(l, m, x, y, z).to_le_bytes()
+    })
+}
+
+fn upload_bytes<const N: usize>(
+    q: &Queue,
+    dimension: u32,
+    [width, height, layers]: [u32; 3],
+    levels: u32,
+    flags: u32,
+    format: u32,
+    value: impl Fn(u32, u32, u32, u32, u32) -> [u8; N],
 ) -> Box<Resource> {
     let volume = dimension == dim::TEXTURE3D;
     let tex = Box::new(
@@ -90,7 +106,7 @@ fn upload(
                 DepthOrArraySize: layers as u16,
                 MipLevels: levels as u16,
                 SampleCount: 1,
-                Format: 26,
+                Format: format,
                 Flags: flags,
                 ..Default::default()
             },
@@ -108,24 +124,29 @@ fn upload(
         for mip in 0..levels {
             let (w, h) = ((width >> mip).max(1), (height >> mip).max(1));
             let depth = if volume { (layers >> mip).max(1) } else { 1 };
-            let pitch = w.next_multiple_of(64);
-            data.resize(data.len().next_multiple_of(128), GUARD);
+            let pitch = (w as usize * N).next_multiple_of(256);
+            data.resize(data.len().next_multiple_of(512), 0xef);
             copies.push(PlacedFootprint {
-                offset: data.len() as u64 * 4,
-                format: 26,
-                row_pitch: pitch * 4,
+                offset: data.len() as u64,
+                format,
+                row_pitch: pitch as u32,
                 depth,
                 ..footprint(w, h)
             });
             for z in 0..depth {
                 for y in 0..h {
-                    data.extend((0..w).map(|x| value(layer, mip, x, y, z)));
-                    data.extend(std::iter::repeat_n(GUARD, (pitch - w) as usize));
+                    let end = data.len() + pitch;
+                    data.extend((0..w).flat_map(|x| value(layer, mip, x, y, z)));
+                    data.resize(end, 0xef);
                 }
             }
         }
     }
-    let src = buffer(&data);
+    let words = data
+        .chunks_exact(4)
+        .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+        .collect::<Vec<_>>();
+    let src = buffer(&words);
     let alloc = CommandAllocator::new(ListType::Direct).unwrap();
     let mut list = CommandList::new(ListType::Direct).unwrap();
     list.begin(&alloc).unwrap();

@@ -447,8 +447,8 @@ impl Check {
             keep.color_view(self, resource, view);
         }
         let owner = std::sync::Arc::as_ptr(resource) as usize;
-        if let View::Texture { dxgi, .. } = *view {
-            aliases.packed_filter.policy(self)?.check(dxgi, slot)?;
+        if let View::Texture { dxgi, mips, .. } = *view {
+            aliases.packed_filter.policy(self)?.check(dxgi, slot, mips.1)?;
         }
         if aliases.line_heap.is_some()
             && exact.is_some()
