@@ -369,3 +369,41 @@ fn a_second_load_after_a_write_cannot_borrow_the_first_loads_proof() {
     assert_eq!(linked[0].0, 6);
     assert_eq!(linked[0].1.predicate, inactive::Predicate::Zero);
 }
+
+const BYPASS: &[u8] = include_bytes!("../fixtures/inactive_bypass.dxil");
+
+#[test]
+fn divergent_store_uses_an_entry_check_only_for_requested_exclusions() {
+    let rs = layout();
+    let g = inactive::Guard {
+        word: 5,
+        ..expected(true)[0].1
+    };
+    let expected = [(5, g), (6, g)];
+    assert_eq!(linked(&inactive::source(BYPASS, &rs).unwrap()), expected);
+    let options = CompileOptions::default();
+    let req = CompileRequest::new(BYPASS, Some(&rs), &options);
+    for t in [
+        translate(&req).unwrap(),
+        translate_unoptimized(&req).unwrap(),
+    ] {
+        assert_eq!(linked(&t.access), expected);
+        let check = t.msl.find("if (!valid) return;").unwrap();
+        assert!(check < t.msl.find("// block 0").unwrap());
+        assert!(t.msl[..check].contains("if (pf_exclude0) {"));
+        assert!(t.msl[..check].contains("pf_entry0 = pf_load(p, size, 20ul)"));
+        assert!(t.msl[check..].contains("pf_exclude0 ? pf_entry0 : pf_load("));
+        assert!(t.msl.contains("pf_args[0].unused"));
+    }
+}
+
+#[test]
+fn a_conditional_cbv_alone_cannot_authorize_an_entry_read() {
+    let ir = imported(BYPASS);
+    let mut plan = verify::check(&ir, Some(&layout())).unwrap();
+    // The only unconditional read is no longer emitted.
+    let first = find(&ir, 59).result.unwrap();
+    plan.load_lanes.insert(first, 0);
+    inactive::derive(&ir, &mut plan);
+    assert!(linked(&plan.access).is_empty());
+}

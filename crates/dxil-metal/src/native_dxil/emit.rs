@@ -138,7 +138,7 @@ pub(super) fn source_with_gradients(
         super::mip::prologue(&mut s, r);
         body(&mut s, ir, plan, &super::mip::exit())?;
     } else if !inactive.is_empty() {
-        super::inactive::prologue(&mut s, &inactive);
+        super::inactive::prologue(&mut s, &inactive, plan)?;
         body(&mut s, ir, plan, &super::inactive::exit(&inactive))?;
     } else {
         if let Some(r) = indexed {
