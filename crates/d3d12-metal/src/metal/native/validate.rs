@@ -220,6 +220,7 @@ impl Check {
                 if fact.comparison != a.comparison {
                     return Err("sampler comparison mode disagrees with the shader".into());
                 }
+                fact.check_lod(a, self.stage, f32::from_bits(slot.metadata as u32))?;
                 if fact.anisotropic && self.requires_isotropic {
                     return Err("cannot prove isotropic filtering for a sampled 1D or 3D view".into());
                 }

@@ -139,7 +139,14 @@ pub(super) fn put(w: &mut Writer, bindings: &NativeBindings) {
                     .u32(e.count.unwrap_or(0))
                     .u32(e.index_value.unwrap_or(0))
                     .u32(e.flags)
-                    .u8(e.comparison as u8 | (e.zero_bias as u8) << 1);
+                    .u8(e.comparison as u8
+                        | (e.zero_bias as u8) << 1
+                        | match e.sampler_lod {
+                            il::SamplerLod::Unknown => 0,
+                            il::SamplerLod::Explicit => 4,
+                            il::SamplerLod::Implicit => 8,
+                            il::SamplerLod::InstructionBias => 16,
+                        });
                 if tag >= DXIL_V4 {
                     w.u8(e.counter as u8
                         | (e.globally_coherent as u8) << 1
@@ -278,8 +285,16 @@ fn dxil(r: &mut Reader<'_>, version: u8) -> Result<il::ResourceAccess, Error> {
     let zero_bias = requirements & 2 != 0;
     let sampler = class == DescriptorRangeType::Sampler && kind == K::Sampler;
     let depth = class == DescriptorRangeType::Srv && kind.supports_depth();
-    if requirements & !3 != 0
-        || comparison && !(sampler || depth)
+    // Missing bits include v1/v2 and old v3+ entries. Preserve Unknown on
+    // re-encode. Dropping a proof cannot grant permission to apply bias.
+    let sampler_lod = match requirements & !3 {
+        0 => il::SamplerLod::Unknown,
+        4 if sampler => il::SamplerLod::Explicit,
+        8 if sampler => il::SamplerLod::Implicit,
+        16 if sampler && !comparison => il::SamplerLod::InstructionBias,
+        _ => return Err(bad("DXIL sampler LOD requirement")),
+    };
+    if comparison && !(sampler || depth)
         || zero_bias && (!sampler || comparison)
     {
         return Err(bad("DXIL sampling requirements"));
@@ -318,6 +333,7 @@ fn dxil(r: &mut Reader<'_>, version: u8) -> Result<il::ResourceAccess, Error> {
         raster_ordered: uav & 4 != 0,
         comparison,
         zero_bias,
+        sampler_lod,
         class,
         space,
         register,
@@ -546,6 +562,7 @@ mod tests {
             texel_load: false,
             comparison: false,
             zero_bias: false,
+            sampler_lod: Default::default(),
             atomic: false,
             counter: false,
             globally_coherent: false,
@@ -583,6 +600,34 @@ mod tests {
             zero_bias: true,
             ..sampler.clone()
         };
+        // The positive proof survives every cache round trip. Removing it
+        // must leave a legacy sampler unknown, even after another export.
+        for (lod, bits) in [
+            (il::SamplerLod::Unknown, 0),
+            (il::SamplerLod::Explicit, 4),
+            (il::SamplerLod::Implicit, 8),
+            (il::SamplerLod::InstructionBias, 16),
+        ] {
+            let access = il::ResourceAccess {
+                comparison: false,
+                sampler_lod: lod,
+                ..sampler.clone()
+            };
+            let plan = NativeBindings::Dxil(vec![access]);
+            let mut w = Writer::default();
+            put(&mut w, &plan);
+            assert_eq!(w.buf[48], bits);
+            assert_eq!(decode(&w.buf).unwrap(), plan);
+            for bad in [4 | 8, 8 | 16, 16 | 1, 128] {
+                w.buf[48] = bad;
+                assert!(decode(&w.buf).is_err());
+            }
+            if bits == 0 {
+                w.buf.pop();
+                w.buf[0] = DXIL_V2;
+                assert_eq!(decode(&w.buf).unwrap(), plan);
+            }
+        }
         let sampling = NativeBindings::Dxil(vec![depth, sampler, gradient]);
         let mut samples = Writer::default();
         put(&mut samples, &sampling);

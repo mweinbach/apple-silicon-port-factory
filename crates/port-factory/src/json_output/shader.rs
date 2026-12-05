@@ -379,6 +379,7 @@ fn bindings(plan: &NativeBindings) -> Value {
                 .bool("texel_load", a.texel_load)
                 .bool("comparison", a.comparison)
                 .bool("zero_bias", a.zero_bias)
+                .str("sampler_lod", format!("{:?}", a.sampler_lod))
                 .bool("counter", a.counter)
                 .bool("globally_coherent", a.globally_coherent)
                 .bool("raster_ordered", a.raster_ordered)
@@ -570,6 +571,7 @@ mod tests {
             texel_load: false,
             comparison: false,
             zero_bias: false,
+            sampler_lod: Default::default(),
             counter: false,
             globally_coherent: false,
             raster_ordered: false,

@@ -2,6 +2,7 @@
 //! distinguishes linear spatial filtering from point sampling at level zero.
 use super::*;
 use descriptor::sampler_heap as managed;
+use dxil_metal::{native::NativeBindings, native_dxil::SamplerLod};
 
 fn image(q: &Queue) -> Resource {
     let tex = Resource::new_committed_default(
@@ -65,7 +66,22 @@ pub(super) fn run(q: &Queue) {
     put(&heap, 0, views::srv_entry(Some(&tex), None).unwrap());
     let cpu = managed::new(1, false, "sampler source").unwrap();
     let visible = managed::new(1, true, "sampler destination").unwrap();
-    for (immutable, limit) in [(true, 8), (false, 1), (false, 4), (false, 8)] {
+    for (immutable, limit, bias, legacy) in [
+        (true, 8, 0., false),
+        (false, 1, 0., false),
+        (false, 4, 0., false),
+        (false, 8, 0., false),
+        (false, 2, -0.4375, true),
+        (false, 2, -0.4375, false),
+        (true, 2, 0.5, false),
+    ] {
+        let levels = bias != 0.;
+        let max_lod = if bias < 0. { f32::MAX } else { 3. };
+        let cs: &[u8] = if levels {
+            include_bytes!("../fixtures/sampler_levels.cs.dxil")
+        } else {
+            include_bytes!("../fixtures/anisotropy.cs.dxil")
+        };
         let mut params = vec![
             Param::DescriptorTable(vec![range(Class::Srv, 0, 0, 1, 0)]),
             root(RootDescriptorKind::Uav, 0),
@@ -74,7 +90,8 @@ pub(super) fn run(q: &Queue) {
             vec![StaticSampler {
                 filter: 0x55,
                 max_anisotropy: limit,
-                max_lod: 3.,
+                mip_lod_bias: bias,
+                max_lod,
                 ..Default::default()
             }]
         } else {
@@ -88,24 +105,29 @@ pub(super) fn run(q: &Queue) {
             vec![]
         };
         let rs = signature(params, statics);
-        let p = Arc::new(
-            ComputePipeline::new(
-                rs.clone(),
-                include_bytes!("../fixtures/anisotropy.cs.dxil"),
-                "anisotropy",
-            )
-            .unwrap(),
-        );
+        let mut pipeline = ComputePipeline::new(rs.clone(), cs, "anisotropy").unwrap();
+        if legacy {
+            // Model a cache entry from before LOD requirements were saved.
+            let shader = Arc::make_mut(&mut pipeline.shader);
+            let Some(NativeBindings::Dxil(rows)) = &mut shader.native_bindings else {
+                unreachable!()
+            };
+            let sampler = rows.iter_mut().find(|r| r.class == Class::Sampler).unwrap();
+            assert_eq!(sampler.sampler_lod, SamplerLod::Explicit);
+            sampler.sampler_lod = SamplerLod::Unknown;
+        }
+        let p = Arc::new(pipeline);
         assert_eq!(p.shader.producer, ShaderProducer::NativeDxil);
-        let set = |filter, max_anisotropy| unsafe {
+        let set = |filter, max_anisotropy, bias| unsafe {
             managed::write(
                 cpu.cpu_base,
                 &views::SamplerDesc {
                     filter,
                     max_anisotropy,
-                    comparison: 2,
+                    comparison: if filter == 0xd5 { 2 } else { 1 },
                     address: [1; 3],
-                    max_lod: 3.,
+                    mip_lod_bias: bias,
+                    max_lod,
                     ..Default::default()
                 },
             )
@@ -114,7 +136,7 @@ pub(super) fn run(q: &Queue) {
             descriptor::bump_desc_heap_gen();
         };
         if !immutable {
-            set(0x55, limit);
+            set(0x55, limit, bias);
         }
         let out = buffer(&[GUARD; 9]);
         let alloc = CommandAllocator::new(ListType::Direct).unwrap();
@@ -130,19 +152,45 @@ pub(super) fn run(q: &Queue) {
         }
         list.dispatch(1, 1, 1).unwrap();
         list.close().unwrap();
-        if !immutable {
-            set(0xd5, limit);
-            rejected(q, &list, "sampler comparison");
-            set(0x55, 3);
-            rejected(q, &list, "MaxAnisotropy");
-            set(0x45, limit);
-            rejected(q, &list, "unsupported sampler filter");
+        if legacy {
+            rejected(q, &list, "MipLODBias");
             assert_eq!(read::<9>(&out), [GUARD; 9]);
-            set(0x55, limit);
+            continue;
+        }
+        if !immutable {
+            set(0xd5, limit, bias);
+            rejected(q, &list, "sampler comparison");
+            set(0x55, 3, bias);
+            rejected(q, &list, "MaxAnisotropy");
+            set(0x45, limit, bias);
+            rejected(q, &list, "unsupported sampler filter");
+            set(0x55, limit, 16.);
+            rejected(q, &list, "MipLODBias");
+            if !levels {
+                set(0x55, limit, 0.5);
+                rejected(q, &list, "explicit gradients");
+            }
+            assert_eq!(read::<9>(&out), [GUARD; 9]);
+            set(0x55, limit, bias);
         }
         q.try_submit(&[&list.cb]).unwrap();
         q.wait_idle();
         let words = read::<9>(&out);
+        if levels {
+            // The descriptor must retain the full signed float. Mip blending
+            // itself has finite precision. Detect missing, doubled or clamped
+            // bias at interior levels as well as both ends of the view.
+            for (bits, level) in words[..4].iter().zip([0., 1., 1.25, 9.]) {
+                let expected = 10. + (level + bias).clamp(0., max_lod.min(4.));
+                let got = f32::from_bits(*bits);
+                assert!(
+                    (got - expected).abs() <= 1. / 64.,
+                    "level={level}, bias={bias}, got={got}"
+                );
+            }
+            assert_eq!(words[4..], [GUARD; 5]);
+            continue;
+        }
         // Explicit LOD is isotropic. The 8 by 1 gradient footprint instead
         // selects log2(8 / limit) on these mip-constant red channels.
         let grad = 13. - limit.ilog2() as f32;

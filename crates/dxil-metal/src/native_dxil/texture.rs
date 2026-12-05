@@ -4,7 +4,7 @@
 //! See texture/README.md for the logical 1D and physical Metal view contract.
 //! See texture/GATHER.md for programmable offsets, the snap rule and replay.
 use super::{
-    bindings::{Binding, Plan, ResourceAccess, ResourceKind as Kind},
+    bindings::{Binding, Plan, ResourceAccess, ResourceKind as Kind, SamplerLod},
     emit::{bound_buffer, table, value},
     invalid,
     ir::*,
@@ -250,7 +250,13 @@ pub(super) fn verify(
             s.coordinates(ir, &a[2..6])?;
             plan.access[n].read = true;
             plan.access[n].sampled = true;
-            plan.access[sampler].read = true;
+            let smp = &mut plan.access[sampler];
+            smp.read = true;
+            smp.sampler_lod = smp.sampler_lod.max(match op {
+                60 => SamplerLod::Implicit,
+                61 => SamplerLod::InstructionBias,
+                _ => SamplerLod::Explicit,
+            });
         }
         66 => {
             let s = shape(r.kind)?;

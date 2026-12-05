@@ -31,7 +31,7 @@ mod verify;
 mod wave;
 
 pub use arrays::RootIndex;
-pub use bindings::{Binding, ResourceAccess, ResourceKind};
+pub use bindings::{Binding, ResourceAccess, ResourceKind, SamplerLod};
 pub use graphics::link_pixel_writes;
 pub use guards::PhiRefinement;
 pub use load_components::compute_texture_load_components;
