@@ -16,6 +16,9 @@ use d3d12_metal::{
 };
 use objc2_metal::MTLCullMode;
 
+#[path = "view_lod/heap.rs"]
+mod heap;
+
 const VS: &[u8] = include_bytes!("../fixtures/single_slice.vs.dxil");
 const PS: &[u8] = include_bytes!("../fixtures/view_lod.ps.dxil");
 const GATHER: &[u8] = include_bytes!("../fixtures/view_lod.gather_too.dxil");
@@ -188,26 +191,26 @@ impl Draw {
         }
     }
     fn sampler(&self, d: SamplerDesc) {
+        self.sampler_at(5, d);
+    }
+    fn sampler_at(&self, index: usize, d: SamplerDesc) {
+        assert!(index < self.samplers.count as usize);
         unsafe {
             sam::write(self.staged.cpu_base, &d).unwrap();
-            sam::copy(self.samplers.cpu_base + 5 * 24, self.staged.cpu_base, 1);
+            sam::copy(self.samplers.cpu_base + index * 24, self.staged.cpu_base, 1);
         }
     }
-    fn slots(&self) -> [Entry; 2] {
-        [self.heap.cpu_base, self.samplers.cpu_base + 5 * 24]
-            .map(|p| unsafe { (p as *const Entry).read_unaligned() })
+    fn slots(&self) -> [Vec<Entry>; 2] {
+        [&self.heap, &self.samplers].map(|h| {
+            (0..h.count as usize)
+                .map(|i| unsafe { (h.cpu_base as *const Entry).add(i).read_unaligned() })
+                .collect()
+        })
     }
     fn record(&self, p: &Arc<GraphicsPipeline>, scale: f32, query: u32) -> CommandList {
         self.render(p, scale, query, &self.target, false)
     }
-    fn render(
-        &self,
-        p: &Arc<GraphicsPipeline>,
-        scale: f32,
-        query: u32,
-        target: &Resource,
-        split: bool,
-    ) -> CommandList {
+    fn begin(&self, p: &Arc<GraphicsPipeline>, target: &Resource) -> CommandList {
         write(&self.out, &[GUARD; 128]);
         let mut l = CommandList::new(ListType::Direct).unwrap();
         l.begin(&self.alloc).unwrap();
@@ -217,6 +220,17 @@ impl Draw {
         l.set_viewports_raw(&[(0., 0., 4., 2., 0., 1.)]);
         l.set_descriptor_heaps(self.heap.gpu_base, self.samplers.gpu_base);
         l.gfx_root.set_root_signature(p.rs.clone()).unwrap();
+        l
+    }
+    fn render(
+        &self,
+        p: &Arc<GraphicsPipeline>,
+        scale: f32,
+        query: u32,
+        target: &Resource,
+        split: bool,
+    ) -> CommandList {
+        let mut l = self.begin(p, target);
         l.gfx_root
             .set_constants(
                 0,
@@ -238,6 +252,9 @@ impl Draw {
                 .unwrap();
             l.draw(3, 1, 0, 0).unwrap();
         }
+        self.finish(l, target)
+    }
+    fn finish(&self, mut l: CommandList, target: &Resource) -> CommandList {
         l.barrier();
         l.copy_texture_region(
             CopyLoc::Footprint(&self.out, footprint(4, 2)),
@@ -255,23 +272,28 @@ impl Draw {
         l
     }
     fn check(&self, q: &Queue, l: &CommandList, expected: [f32; 4]) {
+        self.check_pixels(q, l, [expected; 4]);
+    }
+    fn check_pixels(&self, q: &Queue, l: &CommandList, expected: [[f32; 4]; 4]) {
         let before = self.slots();
         submit(q, l);
         assert_eq!(self.slots(), before);
-        verify(&self.out, [expected; 2]);
+        verify(&self.out, expected);
     }
     fn refuse(&self, q: &Queue, l: &CommandList, reason: &str) {
+        let before = self.slots();
         rejected(q, l, reason);
+        assert_eq!(self.slots(), before);
         assert_eq!(read::<128>(&self.out), [GUARD; 128]);
     }
 }
 
-fn verify(out: &Resource, expected: [[f32; 4]; 2]) {
+fn verify(out: &Resource, expected: [[f32; 4]; 4]) {
     for row in read::<128>(out).chunks_exact(64) {
         for (x, pixel) in row[..16].chunks_exact(4).enumerate() {
             assert_eq!(
                 pixel,
-                expected[x / 2].map(f32::to_bits),
+                expected[x].map(f32::to_bits),
                 "expected {expected:?}"
             );
         }
@@ -435,7 +457,7 @@ fn sampler_changes(q: &Queue, d: &Draw, p: &Arc<GraphicsPipeline>, two: &Resourc
     let before = d.slots();
     submit(q, &pair);
     assert_eq!(d.slots(), before);
-    verify(&d.out, [[4., 1., 4., 7.], [5., 1., 4., 7.]]);
+    verify(&d.out, [4., 4., 5., 5.].map(|m| [m, 1., 4., 7.]));
 }
 
 fn ownership(
@@ -483,6 +505,18 @@ fn ownership(
     d.set(0, &one, &single(4.));
     let stale = d.record(p, SMALL, 4);
     let last = d.record(p, SMALL, 4);
+    retirement(q, d, [one, two], [stale, last], [4., 0., 4., 7.]);
+}
+
+// Both paths must keep a submitted allocation alive while rejecting a
+// later use of its retired generation. Drop the guest owners before release.
+fn retirement(
+    q: &Queue,
+    d: Draw,
+    [one, two]: [Box<Resource>; 2],
+    [stale, last]: [CommandList; 2],
+    expected: [f32; 4],
+) {
     let gate = Fence::new(0).unwrap();
     q.wait(&gate, 1);
     let accepted = q.try_submit(&[&last.cb]);
@@ -512,7 +546,7 @@ fn ownership(
     );
     q.wait_idle();
     assert_eq!(q.take_submission_error(), None);
-    verify(&out, [[4., 0., 4., 7.]; 2]);
+    verify(&out, [expected; 4]);
 }
 
 pub(super) fn run(q: &Queue) {
@@ -525,6 +559,7 @@ pub(super) fn run(q: &Queue) {
     other_users(q, &d, &two, &p);
     sampler_changes(q, &d, &p, &two);
     ownership(q, d, &p, two, one);
+    heap::run(q);
 }
 
 #[test]
@@ -546,9 +581,10 @@ fn shared_layout() {
     d.check(&q, &d.record(&p, SMALL, 4), [0., 1., 4., 7.]);
     d.set(0, &two, &array(4.));
     let before = d.slots();
-    assert_eq!(before[1][20..24], [0; 4]);
+    assert_eq!(before[1][5][20..24], [0; 4]);
     d.refuse(&q, &d.record(&p, SMALL, 4), "packed sampler limits");
     assert_eq!(d.slots(), before);
+    heap::shared_layout(&q);
 }
 
 #[test]

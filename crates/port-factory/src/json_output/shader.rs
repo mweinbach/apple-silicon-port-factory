@@ -636,6 +636,47 @@ mod tests {
     }
 
     #[test]
+    fn heap_minimum_links_use_stage_row_numbers() {
+        use dxil_metal::DescriptorRangeType as Class;
+        use native_dxil::{Binding, ResourceKind, SamplerLod};
+        let (heap, _) = example_accesses();
+        let image = native_dxil::ResourceAccess {
+            class: Class::Srv,
+            kind: ResourceKind::Texture2d { component: 9 },
+            count: Some(1),
+            index_value: None,
+            root_index: None,
+            sampled: true,
+            write: false,
+            atomic: false,
+            nonuniform: false,
+            heap_lod_samplers: Box::new([1, 2]),
+            ..heap
+        };
+        let sampler = |index| native_dxil::ResourceAccess {
+            class: Class::Sampler,
+            kind: ResourceKind::Sampler,
+            binding: Binding::Heap { index },
+            sampled: false,
+            instruction_clamp: Some(false),
+            sampler_lod: SamplerLod::ImplicitGradient,
+            heap_lod_samplers: Box::default(),
+            ..image.clone()
+        };
+        let (a, b) = (sampler(8), sampler(12));
+        let report = bindings(&NativeBindings::Dxil(vec![image, a, b]));
+        let links = |i: usize| {
+            report.as_array().unwrap()[i]
+                .get("heap_lod_sampler_rows")
+                .unwrap()
+                .as_array()
+                .unwrap()
+        };
+        assert_eq!(links(0), [Value::UInt(1), Value::UInt(2)]);
+        assert!(links(1).is_empty() && links(2).is_empty());
+    }
+
+    #[test]
     fn direct_heap_preserves_unknown_extent_dynamic_index_and_atomic_access() {
         let (heap, last) = example_accesses();
         let report = bindings(&NativeBindings::Dxil(vec![heap, last]));
