@@ -146,10 +146,10 @@ impl Audit<'_> {
                 return;
             }
         };
-        let Some(point_size) = reflection["point_size"].as_bool() else {
+        if !reflection["point_size"].is_boolean() {
             row.msl = Check::error("missing effective point-size mode");
             return;
-        };
+        }
         if reflection
             .get("requirements")
             .cloned()
@@ -193,7 +193,7 @@ impl Audit<'_> {
             "sha256": hash, "bytes": lib.metallib.len(),
         }));
         let Some(device) = self.device else { return };
-        let interface = Interface::reflect(&prepared, &shader, point_size);
+        let interface = Interface::reflect(stage, &reflection);
         match device.resolve(&lib, interface) {
             Ok(function) => {
                 row.device_function = Check::passed().with(json!({

@@ -9,13 +9,14 @@ use super::{
 };
 use dxil_metal::{
     cache::run_cache_only,
+    pso_cache::Library,
     spirv_metal::MetalToolchain,
     vulkan_shader::{
         program::{self, Group, Input},
         Failure,
     },
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -32,7 +33,7 @@ pub struct Programs {
     words: BTreeMap<String, Vec<u32>>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 pub struct Program {
     // None identifies an automatic singleton. Otherwise (manifest, array index).
     pub source: Option<(usize, usize)>,
@@ -62,6 +63,31 @@ impl Program {
             .stages
             .iter()
             .all(|i| i.specialization.is_empty())
+    }
+
+    /// The caller has loaded the exact bytes and checked all exports. Keep
+    /// the backend link separate from any optional cross-library descriptor.
+    pub fn probe(
+        &mut self,
+        index: usize,
+        device: &Device,
+        lib: Library,
+        functions: &[program::Function],
+        interface: &Value,
+    ) -> Result<Option<PatchVertex>, String> {
+        self.device_functions = Check::passed().with(json!({"count":functions.len()}));
+        self.link = match self
+            .group
+            .link_model()
+            .and_then(|model| program::link(&device.raw, &lib, model, functions, interface))
+        {
+            Ok(()) => Check::passed(),
+            Err(e) => failure(e),
+        };
+        if self.link.status != Status::Passed {
+            return Ok(None);
+        }
+        PatchVertex::from_linked(index, self, functions, interface, lib)
     }
 }
 
@@ -205,19 +231,10 @@ impl Programs {
                             return;
                         }
                     };
-                    row.device_functions = Check::passed().with(json!({"count":t.functions.len()}));
-                    row.link = match row.group.link_model().and_then(|model| {
-                        program::link(&device.raw, &lib, model, &t.functions, &t.interface)
-                    }) {
-                        Ok(()) => Check::passed(),
-                        Err(e) => failure(e),
-                    };
-                    if row.link.status == Status::Passed {
-                        match PatchVertex::from_linked(index, row, &t, lib) {
-                            Ok(Some(p)) => patches.push(p),
-                            Ok(None) => (),
-                            Err(e) => errors.push(format!("program {index} patch interface: {e}")),
-                        }
+                    match row.probe(index, device, lib, &t.functions, &t.interface) {
+                        Ok(Some(p)) => patches.push(p),
+                        Ok(None) => (),
+                        Err(e) => errors.push(format!("program {index} patch interface: {e}")),
                     }
                 })
             });

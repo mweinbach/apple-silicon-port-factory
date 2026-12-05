@@ -3,6 +3,7 @@ mod device;
 mod input;
 mod interface;
 mod programs;
+mod replay;
 mod report;
 #[cfg(test)]
 mod tests;
@@ -23,6 +24,13 @@ use std::{
 
 const USAGE: &str = "\
 vulkan-coverage [OPTIONS] FILE_OR_DIRECTORY...
+vulkan-coverage replay PACKAGE --report PRIOR_PSO_JSON --id INVENTORY_SHA256
+                       [--report-sha256 SHA256] [--json] [--strict]
+
+Replay compares fresh device links against a source report using only the
+verified package libraries. A matching unsupported request remains unsupported.
+Use --strict to require links for every packaged request.
+
 Recursively inventory SPIR-V. Explicit files are inspected regardless of name.
 Validate originals and optimizer outputs, then independently translate originals.
 
@@ -126,6 +134,14 @@ fn setup<T>(errors: &mut Vec<String>, name: &str, result: Result<T, impl ToStrin
         .ok()
 }
 
+fn untested_vulkan() -> Value {
+    json!({
+        "driver":"not_run","passthrough":"not_run","direct_moltenvk_abi":"not_checked",
+        "application_pipeline":"not_run","dispatch":"not_run","draw":"not_run",
+        "source_behavior":"not_proven",
+    })
+}
+
 fn collect(opts: &Options) -> (report::Summary, Value) {
     let mut errors = vec![];
     let args = ["--target-env".into(), opts.target_env.clone()]
@@ -212,11 +228,7 @@ fn collect(opts: &Options) -> (report::Summary, Value) {
         "device": device.as_ref().map(device::Device::identity),
         "ordinary_probes": probes,
         "program_lists":audit.programs.manifests, "programs":audit.programs.rows,
-        "vulkan": {
-            "driver": "not_run", "passthrough": "not_run", "direct_moltenvk_abi": "not_checked",
-            "application_pipeline": "not_run", "dispatch": "not_run", "draw": "not_run",
-            "source_behavior": "not_proven",
-        },
+        "vulkan": untested_vulkan(),
         "setup_errors": errors, "inventory_errors": inventory.errors, "roots": inventory.roots,
         "summary": summary, "modules": inventory.modules,
     });
@@ -224,7 +236,16 @@ fn collect(opts: &Options) -> (report::Summary, Value) {
 }
 
 pub fn run() -> Result<u8, String> {
-    let Some(opts) = parse(env::args_os().skip(1))? else {
+    let mut args = env::args_os().skip(1).peekable();
+    if args.peek().is_some_and(|s| s == "replay") {
+        args.next();
+        if args.peek().is_some_and(|s| s == "--help" || s == "-h") {
+            println!("{USAGE}");
+            return Ok(0);
+        }
+        return replay::run(args);
+    }
+    let Some(opts) = parse(args)? else {
         println!("{USAGE}");
         return Ok(0);
     };
@@ -281,11 +302,15 @@ pub fn run() -> Result<u8, String> {
     eprintln!("No Vulkan pipeline, draw or dispatch tested. Complete requested offline coverage = {}. Exit {}.",
         s.coverage_complete, s.exit_code);
     if opts.json {
-        let mut out = io::BufWriter::new(io::stdout().lock());
-        serde_json::to_writer_pretty(&mut out, &report).map_err(|e| e.to_string())?;
-        out.write_all(b"\n")
-            .and_then(|_| out.flush())
-            .map_err(|e| e.to_string())?;
+        write_report(&report)?;
     }
     Ok(s.exit_code)
+}
+
+fn write_report(report: &Value) -> Result<(), String> {
+    let mut out = io::BufWriter::new(io::stdout().lock());
+    serde_json::to_writer_pretty(&mut out, report).map_err(|e| e.to_string())?;
+    out.write_all(b"\n")
+        .and_then(|_| out.flush())
+        .map_err(|e| e.to_string())
 }

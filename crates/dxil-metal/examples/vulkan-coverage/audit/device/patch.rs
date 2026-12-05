@@ -5,12 +5,14 @@ use super::super::{interface::Ports, programs::Program};
 use super::{locality, Check, Device, Function, Interface, Key, Library, Location};
 use dxil_metal::{
     cache::run_cache_only,
-    vulkan_shader::program::{tessellation as tess, ExecutionModel, FunctionKind, Translation},
+    vulkan_shader::program::{
+        tessellation as tess, ExecutionModel, Function as Export, FunctionKind,
+    },
 };
 use objc2::rc::autoreleasepool;
 use objc2_foundation::NSString;
 use objc2_metal::*;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
 pub(super) const API: &str = "MTLDevice.newRenderPipelineStateWithDescriptor:error:";
@@ -28,7 +30,8 @@ impl PatchVertex {
     pub fn from_linked(
         index: usize,
         row: &Program,
-        t: &Translation,
+        functions: &[Export],
+        interface: &Value,
         lib: Library,
     ) -> Result<Option<Self>, String> {
         let [control, evaluation] = row.group.stages.as_slice() else {
@@ -41,13 +44,13 @@ impl PatchVertex {
         {
             return Ok(None);
         }
-        let abi = tess::Interface::parse(&t.interface).map_err(|e| e.to_string())?;
+        let abi = tess::Interface::parse(interface).map_err(|e| e.to_string())?;
         let fields = &abi
             .evaluation
             .as_ref()
             .ok_or("missing evaluation layout")?
             .outputs;
-        let [kernel, vertex] = t.functions.as_slice() else {
+        let [kernel, vertex] = functions else {
             return Err("expected two functions in the linked patch pair".into());
         };
         if kernel.kind != FunctionKind::Kernel || vertex.kind != FunctionKind::Vertex {

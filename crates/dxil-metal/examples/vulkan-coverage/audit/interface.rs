@@ -1,9 +1,10 @@
 //! Synthetic descriptors use only the specialized entry and its actual slots.
 //! A successful probe says nothing about a Vulkan vertex binding or render pass.
 
-use dxil_metal::spirv_metal::{MetalSlot, PreparedShader, ShaderTranslation};
+mod reflection;
+
 use dxil_metal::vulkan_shader::program::tessellation::{Field, Semantic};
-use naga::{Binding, BuiltIn, ScalarKind, TypeInner};
+use dxil_metal::ShaderStage;
 use objc2::rc::Retained;
 use objc2_metal::*;
 use serde::Serialize;
@@ -114,72 +115,6 @@ impl Ports {
                 .all(|(slot, shape)| self.locations.get(slot) == Some(shape)))
         .then(|| self.locations.len() - fragment.inputs.locations.len())
     }
-
-    fn add(
-        &mut self,
-        module: &naga::Module,
-        ty: naga::Handle<naga::Type>,
-        binding: Option<&Binding>,
-    ) -> Result<(), String> {
-        let inner = &module.types[ty].inner;
-        match binding {
-            None => {
-                let TypeInner::Struct { members, .. } = inner else {
-                    return Err("unbound interface value".into());
-                };
-                for member in members {
-                    self.add(module, member.ty, member.binding.as_ref())?;
-                }
-            }
-            Some(Binding::BuiltIn(b)) => {
-                self.position |= matches!(b, BuiltIn::Position { .. });
-                self.point_size |= matches!(b, BuiltIn::PointSize);
-                self.point_coord |= matches!(b, BuiltIn::PointCoord);
-                self.builtins.push(format!("{b:?}"));
-            }
-            Some(Binding::Location {
-                location,
-                interpolation,
-                blend_src,
-                per_primitive,
-                ..
-            }) => {
-                if blend_src.is_some() || *per_primitive {
-                    return Err("dual-source or per-primitive interface".into());
-                }
-                let per_vertex = *interpolation == Some(naga::Interpolation::PerVertex);
-                if let Some(&source) = self.ir_only_locations.get(location) {
-                    if per_vertex != (source == Removed::TriangleAttribute) {
-                        return Err(format!("triangle input mismatch at location {location}"));
-                    }
-                    return Ok(());
-                }
-                if per_vertex {
-                    return Err(format!("unmapped per-vertex input at location {location}"));
-                }
-                let (scalar, lanes) = match inner {
-                    TypeInner::Scalar(s) => (*s, 1),
-                    TypeInner::Vector { scalar, size } => (*scalar, *size as u8),
-                    _ => return Err(format!("non-scalar/vector at location {location}")),
-                };
-                let kind = match scalar.kind {
-                    ScalarKind::Float => Kind::Float,
-                    ScalarKind::Sint => Kind::Sint,
-                    ScalarKind::Uint => Kind::Uint,
-                    _ => return Err(format!("non-numeric location {location}")),
-                };
-                let shape = Shape {
-                    kind,
-                    width: scalar.width,
-                    lanes,
-                };
-                if self.locations.insert(*location, shape).is_some() {
-                    return Err(format!("duplicate location {location}"));
-                }
-            }
-        }
-        Ok(())
-    }
 }
 
 #[derive(Serialize)]
@@ -194,11 +129,11 @@ pub struct Interface {
 // residency or render-pass synchronization. Accept only contracts whose
 // additional obligations do not change this descriptor under default options.
 fn check_requirements(
-    stage: naga::ShaderStage,
+    stage: ShaderStage,
     requirements: &BTreeMap<String, String>,
 ) -> Result<(), String> {
     use dxil_metal::spirv_metal::extensions::{address, arrays, attachments, image, query, tensor};
-    if stage == naga::ShaderStage::Compute {
+    if stage == ShaderStage::Compute {
         return Ok(());
     }
     for (key, contract) in requirements {
@@ -210,13 +145,13 @@ fn check_requirements(
             | "formatless_storage.v1"
             | "image_exchange.v1"
             | image::SPARSE_TEXTURE => (),
-            image::FRAGMENT_REGIONS if stage == naga::ShaderStage::Fragment => {
+            image::FRAGMENT_REGIONS if stage == ShaderStage::Fragment => {
                 // Single-sample color PSO. The scaled viewport, region uniform
                 // and expansion into whole logical cells are draw obligations.
                 image::FragmentContract::parse(contract).map_err(|e| e.to_string())?;
             }
-            "triangle_table.v1" if stage == naga::ShaderStage::Fragment => (),
-            attachments::REQUIREMENT if stage == naga::ShaderStage::Fragment => {
+            "triangle_table.v1" if stage == ShaderStage::Fragment => (),
+            attachments::REQUIREMENT if stage == ShaderStage::Fragment => {
                 let value: attachments::Requirements =
                     serde_json::from_str(contract).map_err(|e| e.to_string())?;
                 if value.layered
@@ -234,69 +169,15 @@ fn check_requirements(
 }
 
 impl Interface {
-    pub fn reflect(
-        prepared: &PreparedShader<'_>,
-        shader: &ShaderTranslation,
-        point_size: bool,
-    ) -> Result<Self, String> {
-        let module = prepared.module();
-        let plan = shader.bindings();
-        let requirements = shader.requirements();
-        let [entry] = module.entry_points.as_slice() else {
-            return Err("expected exactly one specialized entry".into());
-        };
-        check_requirements(entry.stage, requirements)?;
-        let mut inputs = Ports::default();
-        let mut outputs = Ports::default();
-        // The host table replaces per-vertex arrays. When both weight forms
-        // occur, the extra IR location is also absent from the Metal varyings.
-        // This establishes which inputs the linker sees, without providing
-        // primitive order, clip W or table contents for a draw.
-        let triangle_only = shader.triangle_table().is_some();
-        if triangle_only != requirements.contains_key("triangle_table.v1") {
-            return Err("inconsistent triangle table reflection".into());
-        }
-        if let Some(table) = shader.triangle_table() {
-            for attr in &table.attributes {
-                if inputs
-                    .ir_only_locations
-                    .insert(attr.location, Removed::TriangleAttribute)
-                    .is_some()
-                {
-                    return Err("duplicate triangle table attribute".into());
-                }
-            }
-            if let Some(location) = prepared.barycentric_location() {
-                if inputs
-                    .ir_only_locations
-                    .insert(location, Removed::AffineBarycentrics)
-                    .is_some()
-                {
-                    return Err("overlapping triangle table inputs".into());
-                }
-            }
-        }
-        for arg in &entry.function.arguments {
-            inputs.add(module, arg.ty, arg.binding.as_ref())?;
-        }
-        if let Some(result) = &entry.function.result {
-            outputs.add(module, result.ty, result.binding.as_ref())?;
-        }
-        if outputs.point_size != point_size {
-            return Err("declared point size disagrees with effective emission mode".into());
-        }
+    /// Source builds and library-only replay use the same recorded interface.
+    pub fn reflect(stage: ShaderStage, reflection: &Value) -> Result<Self, String> {
+        let metadata = reflection::Metadata::parse(stage, reflection)?;
+        let (inputs, outputs, triangle_only) = metadata.ports()?;
         let mut vertex_buffer = None;
-        if entry.stage == naga::ShaderStage::Vertex && !inputs.locations.is_empty() {
+        if stage == ShaderStage::Vertex && !inputs.locations.is_empty() {
             let free = (0..31u8)
                 .rev()
-                .find(|i| {
-                    Some(*i) != plan.sizes_buffer
-                        && Some(*i) != plan.push_constants.map(|p| p.buffer)
-                        && !plan
-                            .resources
-                            .iter()
-                            .any(|r| r.slot == MetalSlot::Buffer(*i))
-                })
+                .find(|i| !metadata.uses_buffer(*i))
                 .ok_or("no free vertex buffer slot")?;
             for (&loc, shape) in &inputs.locations {
                 if loc >= 31 {
@@ -306,10 +187,10 @@ impl Interface {
             }
             vertex_buffer = Some(free.into());
         }
-        if entry.stage == naga::ShaderStage::Fragment && outputs.locations.keys().any(|&i| i >= 8) {
+        if stage == ShaderStage::Fragment && outputs.locations.keys().any(|&i| i >= 8) {
             return Err("fragment output exceeds attachment 7".into());
         }
-        if entry.stage == naga::ShaderStage::Fragment
+        if stage == ShaderStage::Fragment
             && outputs
                 .locations
                 .values()
@@ -399,8 +280,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn checked_reflection_avoids_used_buffers_and_rejects_bad_descriptors() {
+        let vertex = ShaderStage::Vertex;
+        let mut reflection = json!({
+            "stage":"Vertex","binding_abi":"direct-metal-v1","point_size":false,
+            "sizes_buffer":30,"push_constant_buffer":29,
+            "bindings":[{"metal":"buffer","index":28},{"metal":"texture","index":27}],
+            "ir_interface":{"before_extension_emission":true,
+                "inputs":[{"location":0,"scalar":"Float","lanes":3,"width_bytes":4,"per_primitive":false}],
+                "outputs":[{"builtin":"Position { invariant: true }"}]}
+        });
+        let io = Interface::reflect(vertex, &reflection).unwrap();
+        assert_eq!(io.vertex_buffer, Some(27));
+        assert!(io.outputs.position);
+        for (field, value) in [
+            ("lanes", json!(0)),
+            ("lanes", json!(5)),
+            ("location", json!(31)),
+            ("array_length", json!(3)),
+            ("per_primitive", json!(true)),
+            ("blend_src", json!(1)),
+        ] {
+            let mut bad = reflection.clone();
+            bad["ir_interface"]["inputs"][0][field] = value;
+            assert!(Interface::reflect(vertex, &bad).is_err(), "{field}");
+        }
+        reflection["point_size"] = json!(true);
+        assert!(Interface::reflect(vertex, &reflection).is_err());
+    }
+
+    #[test]
     fn unreviewed_or_layered_graphics_contracts_cannot_get_ordinary_links() {
-        let fragment = naga::ShaderStage::Fragment;
+        let fragment = ShaderStage::Fragment;
         let requirements =
             |key: &str, value: Value| BTreeMap::from([(key.to_string(), value.to_string())]);
         assert!(check_requirements(fragment, &requirements("new_interface", json!({}))).is_err());

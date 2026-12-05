@@ -84,17 +84,25 @@ impl Device {
         interface: Result<Interface, String>,
     ) -> Result<Function, String> {
         let lib = program::load_library(&self.raw, &shader.metallib).map_err(|e| e.to_string())?;
-        let name = &shader.function_name;
+        Self::resolved(lib, &shader.function_name, shader.stage, interface)
+    }
+
+    pub fn resolved(
+        lib: Library,
+        name: &str,
+        stage: ShaderStage,
+        interface: Result<Interface, String>,
+    ) -> Result<Function, String> {
         let f = lib
             .newFunctionWithName(&NSString::from_str(name))
             .ok_or_else(|| format!("missing Metal function {name:?}"))?;
-        let expected = match shader.stage {
+        let expected = match stage {
             ShaderStage::Vertex => MTLFunctionType::Vertex,
             ShaderStage::Fragment => MTLFunctionType::Fragment,
             ShaderStage::Compute => MTLFunctionType::Kernel,
             stage => return Err(format!("unexpected standalone Metal stage {stage:?}")),
         };
-        if f.name().to_string() != *name || f.functionType() != expected {
+        if f.name().to_string() != name || f.functionType() != expected {
             return Err(format!(
                 "unexpected Metal export {} {:?}",
                 f.name(),
@@ -103,8 +111,8 @@ impl Device {
         }
         Ok(Function {
             lib,
-            name: name.clone(),
-            stage: shader.stage,
+            name: name.to_owned(),
+            stage,
             interface,
         })
     }
