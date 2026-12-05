@@ -126,7 +126,12 @@ impl Activity {
     }
 
     pub(super) fn access(&mut self, r: Range) -> Result<(), String> {
-        let Range { heap, lo, hi, owner } = r;
+        let Range {
+            heap,
+            lo,
+            hi,
+            owner,
+        } = r;
         if let Some(last) = self.spans.get_mut(&(heap, lo)) {
             if last.end == hi && last.permits(owner) {
                 last.owner = owner;

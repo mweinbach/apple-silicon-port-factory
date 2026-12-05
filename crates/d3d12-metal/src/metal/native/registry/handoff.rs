@@ -527,8 +527,10 @@ impl Pins {
                 return Err("depth recovery requires a fully tracked native submission".into());
             }
             if gate.is_none() {
-                *gate = Some(Arc::new(crate::metal::fence::Fence::new(0)
-                    .ok_or("native depth completion event allocation failed")?));
+                *gate = Some(Arc::new(
+                    crate::metal::fence::Fence::new(0)
+                        .ok_or("native depth completion event allocation failed")?,
+                ));
             }
         }
         active.retain(|_, weak| {
