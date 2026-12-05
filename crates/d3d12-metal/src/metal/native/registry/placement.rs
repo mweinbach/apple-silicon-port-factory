@@ -278,6 +278,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn render_cut_records_even_an_unchanged_indexed_set_again() {
+        let old = Range { heap: 1, lo: 0, hi: 8, owner: 1 };
+        let mut p = Pins::default();
+        assert_eq!(p.render_cut(), None);
+        p.depth = super::super::depth_history::tracked_contacts();
+        p.activity.access(old).unwrap();
+        p.depth.touch(old);
+        let mut cached = IndexedPlacements {
+            slots: Arc::new(vec![(0, old)]),
+            barriers: p.activity.barriers(),
+            depth_epoch: p.depth.epoch,
+        };
+        let at = p.render_cut().unwrap();
+        assert!(p.depth.untouched_since(at, old));
+        p.with_placements(true, |p| cached.replay(0, p)).unwrap();
+        assert!(!p.depth.untouched_since(at, old));
+        let later = p.render_cut().unwrap();
+        assert!(p.depth.untouched_since(later, old));
+        p.depth.named(old);
+        assert!(!p.depth.untouched_since(later, old));
+    }
+
+    #[test]
     fn repeated_sets_match_ordered_access_and_its_first_error() {
         // Two tables share one placement. A third owner straddles the
         // boundary between adjacent placements. Also exercise another heap.

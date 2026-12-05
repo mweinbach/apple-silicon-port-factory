@@ -188,6 +188,14 @@ fn overlaps(a: Range, b: Range) -> bool {
     a.heap == b.heap && a.lo < b.hi && b.lo < a.hi
 }
 
+#[cfg(test)]
+pub(super) fn tracked_contacts() -> Contacts {
+    Contacts {
+        tracking: true,
+        ..Default::default()
+    }
+}
+
 impl Contacts {
     // The ordered contact stream includes actual uses and named endpoints
     // across all lists. A clear at a temporal cut cannot pass a later reader.

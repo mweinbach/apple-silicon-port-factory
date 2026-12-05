@@ -839,6 +839,42 @@ mod tests {
     }
 
     #[test]
+    fn render_count_needs_a_complete_observed_batch_and_both_successes() {
+        for complete in [false, true] {
+            for observed in [false, true] {
+                for (physical, reports) in [(false, true), (true, false), (true, true)] {
+                    let mut pins = Pins::default();
+                    let batch = Arc::new(Batch::new(None, true, complete));
+                    pins.invalidations.batch = Some(batch.clone());
+                    pins.invalidations.incomplete = !complete;
+                    let reads = Arc::new(AtomicU64::new(0));
+                    let seen = reads.clone();
+                    let writes = Writes(vec![Write {
+                        owner: Weak::new(),
+                        scope: Scope::Ordinary,
+                        kind: Operation::RedSample,
+                        witness: Some(Arc::new(move || {
+                            seen.fetch_add(1, Ordering::Relaxed);
+                            false
+                        })),
+                    }]);
+                    let commit = pins.commit_writes(writes, observed);
+                    assert_eq!(commit.is_some(), complete && observed);
+                    if let Some(c) = commit {
+                        c.completed(physical);
+                    }
+                    assert_eq!(reads.load(Ordering::Relaxed), 0);
+                    batch.finish(Some(reports), []);
+                    assert_eq!(
+                        reads.load(Ordering::Relaxed),
+                        u64::from(complete && observed && physical && reports)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_conditional_witness_waits_for_both_successes_in_either_order() {
         for metal_first in [false, true] {
             for (metal, reports) in [(false, true), (true, false), (true, true)] {

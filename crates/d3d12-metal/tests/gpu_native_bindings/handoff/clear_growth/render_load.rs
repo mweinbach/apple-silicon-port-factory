@@ -11,12 +11,27 @@ use d3d12_metal::{
 };
 use objc2_metal::{MTLCullMode, MTLDevice, MTLGPUFamily};
 
+#[path = "render_load/order.rs"]
+mod order;
+#[path = "render_load/writers.rs"]
+mod writers;
+
+type Size = [u32; 3];
+const RESIZES: [(Size, Size); 2] = [(OLD, NEW), (NEW, OLD)];
+
 fn pipeline(mask: u8) -> Arc<GraphicsPipeline> {
+    pipeline_with_pixel(
+        mask,
+        include_bytes!("../../../fixtures/export_bits.ps.dxil"),
+    )
+}
+
+fn pipeline_with_pixel(mask: u8, ps: &[u8]) -> Arc<GraphicsPipeline> {
     let mut blend = BlendDesc::default();
     blend.RenderTarget[0].RenderTargetWriteMask = mask;
     let d = GraphicsDesc {
         vs: include_bytes!("../../../fixtures/single_slice.vs.dxil"),
-        ps: Some(include_bytes!("../../../fixtures/export_bits.ps.dxil")),
+        ps: Some(ps),
         blend,
         sample_mask: u32::MAX,
         raster: RasterState {
@@ -55,9 +70,20 @@ fn clear(l: &mut CommandList, r: &Resource, red: f32) {
 
 impl Images {
     fn new(q: &Queue) -> Self {
-        let new = placed(image(54, NEW, RT), None);
-        let old = placed(image(54, OLD, RT), Some(&new));
-        let mirror = placed(image(10, OLD, RT | UAV), None);
+        Self::sized(q, OLD, NEW)
+    }
+
+    fn sized(q: &Queue, src: Size, dst: Size) -> Self {
+        let (a, b) = (image(54, src, RT), image(54, dst, RT));
+        let (old, new) = if allocation_info(&a).unwrap().0 > allocation_info(&b).unwrap().0 {
+            let old = placed(a, None);
+            let new = placed(b, Some(&old));
+            (old, new)
+        } else {
+            let new = placed(b, None);
+            (placed(a, Some(&new)), new)
+        };
+        let mirror = placed(image(10, src, RT | UAV), None);
         let rs = signature(
             vec![Param::DescriptorTable(vec![
                 range(Class::Srv, 0, 0, 1, 0),
@@ -91,17 +117,17 @@ impl Images {
             new,
             mirror,
             read,
-            args: buffer_with_flags(&OLD, 0),
+            args: buffer_with_flags(&src, 0),
             cb: buffer_with_flags(&[0.5f32.to_bits(); 64], 0),
             draw: pipeline(1),
         }
     }
 
-    fn draw(&self, l: &mut CommandList, r: &Resource, width: u32) {
+    fn bind_draw(&self, l: &mut CommandList, r: &Resource, view: TargetView, width: u32) {
         let (w, h) = (r.desc.Width as u32, r.desc.Height);
         l.set_graphics_pipeline(self.draw.clone());
         l.gfx.topology = 4;
-        l.set_render_targets(vec![TargetView::rtv(r, None).unwrap()], None);
+        l.set_render_targets(vec![view], None);
         l.set_viewports_raw(&[(0., 0., w as f32, h as f32, 0., 1.)]);
         l.set_scissors(vec![Rect {
             left: 0,
@@ -111,6 +137,10 @@ impl Images {
         }]);
         l.gfx_root.set_root_signature(self.draw.rs.clone()).unwrap();
         l.gfx_root.set_descriptor(0, self.cb.gpu_va).unwrap();
+    }
+
+    fn draw(&self, l: &mut CommandList, r: &Resource, width: u32) {
+        self.bind_draw(l, r, TargetView::rtv(r, None).unwrap(), width);
         l.draw(3, 1, 0, 0).unwrap();
     }
 
@@ -140,9 +170,43 @@ impl Images {
         self.reader(&mut l);
         l
     }
+
+    fn returning(&self, fx: &temporal::Temporal, width: u32) -> Return {
+        let mut l = self.start();
+        let scaled = fx.encode(&mut l, true);
+        self.draw(&mut l, &self.new, width);
+        let output = snapshot(&mut l, &self.new, 4);
+        let mirror = snapshot(&mut l, &self.mirror, 8);
+        l.close().unwrap();
+        Return {
+            l,
+            scaled,
+            output,
+            mirror,
+        }
+    }
+
+    fn refused(&self, q: &Queue, reason: &str) {
+        let fx = temporal::Temporal::new();
+        decline(q, &self.returning(&fx, 9).l, reason);
+    }
 }
 
-fn stripes([w, h, _]: [u32; 3], width: u32, right: u16, mirror: bool) -> Vec<u8> {
+struct Return {
+    l: CommandList,
+    scaled: Transfer,
+    output: Transfer,
+    mirror: Transfer,
+}
+
+fn named(a: &CommandAllocator, r: &Resource) -> CommandList {
+    let mut l = begin(a);
+    l.aliasing_barrier(None, Some(r));
+    l.close().unwrap();
+    l
+}
+
+fn stripes([w, h, _]: Size, width: u32, right: u16, mirror: bool) -> Vec<u8> {
     let mut bytes = vec![];
     for _ in 0..h {
         for x in 0..w {
@@ -155,12 +219,12 @@ fn stripes([w, h, _]: [u32; 3], width: u32, right: u16, mirror: bool) -> Vec<u8>
     bytes
 }
 
-fn compare(q: &Queue, explicit: bool) -> (Vec<u8>, Vec<u8>) {
-    let f = Images::new(q);
+fn compare(q: &Queue, src: Size, dst: Size, explicit: bool) -> (Vec<u8>, Vec<u8>) {
+    let f = Images::sized(q, src, dst);
     f.writer(q, 7);
     let mut l = f.start();
     let depth = temporal::Depth::new();
-    depth.encode(&mut l);
+    depth.encode_replacement(&mut l, explicit);
     let fx = temporal::Temporal::new();
     let scaled = fx.encode(&mut l, true);
     if explicit {
@@ -180,8 +244,8 @@ fn compare(q: &Queue, explicit: bool) -> (Vec<u8>, Vec<u8>) {
     depth.check(planes);
     temporal::Temporal::check(scaled);
     let result = (earlier.read(), output.read());
-    assert!(result.0 == stripes(OLD, 7, 0x3c00, true));
-    assert!(result.1 == stripes(NEW, 9, 0, false));
+    assert!(result.0 == stripes(src, 7, 0x3c00, true));
+    assert!(result.1 == stripes(dst, 9, 0, false));
     let messages = WARNINGS.lock().unwrap();
     assert_eq!(messages.len() - warnings, if explicit { 0 } else { 2 });
     if !explicit {
@@ -195,34 +259,48 @@ fn compare(q: &Queue, explicit: bool) -> (Vec<u8>, Vec<u8>) {
     result
 }
 
-fn rejected_writer(q: &Queue) {
-    let f = Images::new(q);
-    f.writer(q, 0);
-    let mut l = f.start();
+fn empty_dispatch_and_draw(q: &Queue, src: Size, dst: Size) {
+    let f = Images::sized(q, src, dst);
+    f.writer(q, 1);
+    write(&f.args, &[0, 1, 1]);
     let fx = temporal::Temporal::new();
-    let _scaled = fx.encode(&mut l, true);
-    f.draw(&mut l, &f.new, 9);
-    l.close().unwrap();
-    decline(q, &l, NO_WRITE);
+    let r = f.returning(&fx, 0);
+    let warnings = WARNINGS.lock().unwrap().len();
+    after_feedback(|| q.try_submit(&[&r.l.cb]));
+    q.wait_idle();
+    assert_eq!(q.take_submission_error(), None);
+    assert_eq!(WARNINGS.lock().unwrap().len() - warnings, 2);
+    temporal::Temporal::check(r.scaled);
+    assert!(r.mirror.read() == fill(&f.mirror, ClearValue::Float([2.; 4])));
+    assert!(r.output.read() == stripes(dst, 0, 0, false));
 }
 
-#[test]
-fn ordered_render_load() {
+fn supported() -> bool {
     let Some(d) = d3d12_metal::metal::device() else {
-        return;
+        return false;
     };
     if !d.dev.supportsFamily(MTLGPUFamily::Apple9)
         || d.dev.supportsFamily(MTLGPUFamily::Apple10)
         || !metalfx::is_temporal_enabled()
     {
         eprintln!("skipping ordered Load (classic temporal split unavailable)");
+        return false;
+    }
+    true
+}
+
+#[test]
+fn ordered_render_load() {
+    if !supported() {
         return;
     }
     cached_images(
         "handoff::clear_growth::render_load::ordered_render_load",
         |q| {
-            rejected_writer(q);
-            assert!(compare(q, true) == compare(q, false));
+            for (src, dst) in RESIZES {
+                empty_dispatch_and_draw(q, src, dst);
+                assert!(compare(q, src, dst, true) == compare(q, src, dst, false));
+            }
         },
     );
 }
