@@ -95,7 +95,8 @@ impl Case {
         let mut l = begin(&a);
         l.aliasing_barrier(Some(&new), Some(&old));
         let _upload = Transfer::upload(&mut l, &old, &input(&old));
-        l.barrier_list(&[transition(&old, 0x400, 0x40), transition(&mirror, 0, 8)]);
+        let _guard = Transfer::upload(&mut l, &mirror, &fill(&mirror, ClearValue::Float([0.; 4])));
+        l.barrier_list(&[transition(&old, 0x400, 0x40), transition(&mirror, 0x400, 8)]);
         execute(q, l);
         Self {
             a,
