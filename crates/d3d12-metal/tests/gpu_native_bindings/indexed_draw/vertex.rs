@@ -43,6 +43,17 @@ pub(super) fn run(q: &Queue) {
         f.expect([[-1.; 4]; 4]);
     }
 
+    // The first draw's failed vertex check must survive a later draw in
+    // the same pass. The second draw has independent status and can rasterize.
+    let mut l = f.begin(false, 4, [0, 0, 1, 0]);
+    let before = passes::draw_passes();
+    l.draw(3, 1, 0, 0).unwrap();
+    l.gfx_root.set_constants(0, 0, &WORDS).unwrap();
+    l.draw(3, 1, 0, 0).unwrap();
+    passes::check_passes(before, 2, false);
+    f.submit(q, f.end(l), [7, 9], None, Some("native vertex"));
+    f.expect(ROW);
+
     let ib = buffer(&[91, 0, 1, 2]);
     let queries = QueryHeap::try_new(query::heap_type::OCCLUSION, 2).unwrap();
     let counts = buffer(&[GUARD; 6]);
