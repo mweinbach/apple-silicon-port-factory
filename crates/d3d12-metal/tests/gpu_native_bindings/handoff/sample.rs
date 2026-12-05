@@ -7,6 +7,8 @@ use descriptor::sampler_heap as sam;
 
 #[path = "sample/order.rs"]
 mod order;
+#[path = "sample/transitions.rs"]
+mod transitions;
 
 const READ: &[u8] =
     include_bytes!("../../../../dxil-metal/tests/fixtures/image_tiles_readBack.cs.dxil");

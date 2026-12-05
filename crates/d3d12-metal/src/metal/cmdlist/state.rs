@@ -2418,6 +2418,7 @@ pub(super) struct BarrierState {
     pub(super) list_blit_unwaited_stages: MTLStages,
     pub(super) list_start_blit_explicit: Vec<(usize, MTLStages)>,
     pub(super) list_start_blit_tainted: Vec<usize>,
+    pub(super) transitions: super::transitions::TransitionHistory,
     pub(super) trail_narrow_items: Vec<(usize, MTLStages, MTLStages, [u32; 7])>,
     pub(super) opening_pre_raster_stages: MTLStages,
     pub(super) enc_pre_unwaited_stages: MTLStages,
@@ -2547,6 +2548,7 @@ impl BarrierState {
             list_blit_unwaited_stages: MTLStages::empty(),
             list_start_blit_explicit: Vec::new(),
             list_start_blit_tainted: Vec::new(),
+            transitions: Default::default(),
             trail_narrow_items: Vec::new(),
             opening_pre_raster_stages: PRE_RASTER,
             enc_pre_unwaited_stages: MTLStages::empty(),
@@ -2644,6 +2646,7 @@ impl BarrierState {
         self.list_blit_unwaited_stages = MTLStages::empty();
         self.list_start_blit_explicit.clear();
         self.list_start_blit_tainted.clear();
+        self.transitions.clear();
         self.trail_narrow_items.clear();
         self.opening_pre_raster_stages = PRE_RASTER;
         self.enc_pre_unwaited_stages = MTLStages::empty();
