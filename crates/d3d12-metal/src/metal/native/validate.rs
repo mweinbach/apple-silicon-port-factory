@@ -368,7 +368,7 @@ impl Check {
         let typed_raw = a.kind == Kind::Raw
             && slot.texture_view_id != 0
             && exact.is_some()
-            && super::typed_buffer::raw_reader(self);
+            && super::typed_buffer::raw_reader(self.producer, self.stage, a, self.raw_read_mode());
         // Non-null texture atomics require the stronger check_atomic_texture
         // below. It includes the compiler's normal slot checks.
         if !typed_raw && !check_stride

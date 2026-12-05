@@ -1,6 +1,6 @@
 //! Qualify the actual texture buffer copied to a pool slot. The two
 //! exceptions below also require the final tracked write at submission.
-use super::{aliases::Mode, record::Check};
+use super::aliases::Mode;
 use crate::metal::resource::{mtl_tex_id, unpack_swizzle, Resource, SWIZZLE_IDENTITY};
 use dxil_metal::{
     native_dxil::{Binding, ResourceAccess, ResourceKind},
@@ -102,10 +102,14 @@ pub(super) fn fixed(a: &ResourceAccess) -> bool {
 // pf_load checks each complete word. An identity RG16Sint texel spans
 // exactly one such word. The shader never reads the image ID or converts
 // its channels. Indexed directories and atomic words have different rules.
-pub(super) fn raw_reader(check: &Check) -> bool {
-    let a = &check.access;
-    check.producer == ShaderProducer::NativeDxil
-        && check.stage == ShaderStage::Vertex
+pub(super) fn raw_reader(
+    producer: ShaderProducer,
+    stage: ShaderStage,
+    a: &ResourceAccess,
+    mode: Mode,
+) -> bool {
+    producer == ShaderProducer::NativeDxil
+        && stage == ShaderStage::Vertex
         && a.class == Class::Srv
         && a.kind == ResourceKind::Raw
         && !a.write
@@ -114,7 +118,7 @@ pub(super) fn raw_reader(check: &Check) -> bool {
         && a.indexed_draw.is_none()
         && a.inactive.is_none()
         && fixed_table(a)
-        && check.raw_read_mode() == Mode::Read
+        && mode == Mode::Read
 }
 
 #[cfg(test)]
@@ -125,6 +129,79 @@ mod tests {
         CompileOptions, CompileRequest, DescriptorRange, RootParameter, RootParameterKind,
         RootSignature, RootSignatureDesc, RootSignatureVersion,
     };
+
+    #[test]
+    fn only_plain_fixed_native_vertex_reads_can_use_the_typed_source() {
+        let rs = RootSignature::new_deferred(RootSignatureDesc {
+            version: RootSignatureVersion::V1_0,
+            flags: 0,
+            parameters: vec![
+                RootParameter {
+                    visibility: 0,
+                    kind: RootParameterKind::Constants {
+                        shader_register: 0,
+                        register_space: 0,
+                        num_32bit_values: 4,
+                    },
+                },
+                RootParameter {
+                    visibility: 0,
+                    kind: RootParameterKind::DescriptorTable(vec![DescriptorRange {
+                        range_type: Class::Srv,
+                        register_space: 1,
+                        base_shader_register: 3,
+                        num_descriptors: 1,
+                        flags: 0,
+                        offset_in_descriptors_from_table_start: 0,
+                    }]),
+                },
+            ],
+            static_samplers: vec![],
+        });
+        let t = translate(&CompileRequest::new(
+            include_bytes!("../../../tests/fixtures/raw_vertex.vs.dxil"),
+            Some(&rs),
+            &CompileOptions::default(),
+        ))
+        .unwrap();
+        let raw = t
+            .access
+            .iter()
+            .find(|a| a.kind == ResourceKind::Raw)
+            .unwrap();
+        let native = ShaderProducer::NativeDxil;
+        let vs = ShaderStage::Vertex;
+        assert!(raw_reader(native, vs, raw, Mode::Read));
+        assert!(!raw_reader(ShaderProducer::NativeDxbc, vs, raw, Mode::Read));
+        for stage in [ShaderStage::Compute, ShaderStage::Fragment] {
+            assert!(!raw_reader(native, stage, raw, Mode::Read));
+        }
+        // Even an ordinary read can use atomic words because of a peer.
+        assert!(!raw_reader(native, vs, raw, Mode::AtomicRead));
+        let bad: &[fn(&mut ResourceAccess)] = &[
+            |a| a.class = Class::Uav,
+            |a| a.kind = ResourceKind::Structured { stride: 4 },
+            |a| a.binding = Binding::Heap { index: 0 },
+            |a| a.binding = Binding::Root { offset: 0 },
+            |a| a.count = Some(2),
+            |a| a.count = None,
+            // A narrowed dynamic selection still has an SSA index.
+            |a| a.index_value = Some(1),
+            |a| a.nonuniform = true,
+            |a| a.guarded_raw = true,
+            |a| a.indexed_draw = Some(ShaderStage::Vertex),
+            |a| a.read = false,
+            |a| a.write = true,
+            |a| a.atomic = true,
+            |a| a.globally_coherent = true,
+            |a| a.raster_ordered = true,
+        ];
+        for change in bad {
+            let mut other = raw.clone();
+            change(&mut other);
+            assert!(!raw_reader(native, vs, &other, Mode::Read), "{other:?}");
+        }
+    }
 
     #[test]
     fn only_fixed_unsigned_load_and_store_arguments_qualify() {

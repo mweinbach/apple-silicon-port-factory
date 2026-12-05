@@ -4,12 +4,13 @@
 use super::*;
 use d3d12_metal::{
     metal::{
-        cmdlist::TargetView,
+        cmdlist::{Barrier, TargetView},
         descriptor::resource_heap as tracked,
+        heap::Heap,
         pipeline::{GraphicsDesc, GraphicsPipeline},
     },
     state::{BlendDesc, RasterState},
-    types::Rect,
+    types::{HeapDesc, Rect},
 };
 use objc2_metal::MTLCullMode;
 
@@ -80,6 +81,18 @@ fn pipeline() -> Arc<GraphicsPipeline> {
 
 fn slots(h: &DescriptorHeap) -> [Entry; 3] {
     unsafe { (h.cpu_base as *const [Entry; 3]).read_unaligned() }
+}
+
+fn pixels(out: &Resource, bits: [u32; 4], part: u32) {
+    for row in read::<128>(out).chunks_exact(64) {
+        for pixel in row[..8].chunks_exact(4) {
+            assert_eq!(pixel, bits);
+        }
+        for pixel in row[8..16].chunks_exact(4) {
+            assert_eq!(pixel, [0xffff_fedc, 0xffff_8123, part, 77]);
+        }
+        assert_eq!(row[16..], [GUARD; 48]);
+    }
 }
 
 pub(super) fn run(q: &Queue) {
@@ -166,15 +179,7 @@ pub(super) fn run(q: &Queue) {
             assert_eq!(q.take_submission_error(), None);
             assert_eq!(slots(&heap), before);
             assert_eq!(read::<4>(&marker), [part, GUARD, GUARD, GUARD]);
-            for row in read::<128>(&out).chunks_exact(64) {
-                for pixel in row[..8].chunks_exact(4) {
-                    assert_eq!(pixel, bits);
-                }
-                for pixel in row[8..16].chunks_exact(4) {
-                    assert_eq!(pixel, [0xffff_fedc, 0xffff_8123, part, 77]);
-                }
-                assert_eq!(row[16..], [GUARD; 48]);
-            }
+            pixels(&out, bits, part);
             assert_eq!(read::<80>(&input), words);
         }
     }
@@ -186,14 +191,34 @@ pub(super) fn run(q: &Queue) {
     rejected(q, &l, "incompatible live view");
     set(&input, desc(&[38, 1, 0x1688, 0, FIRST, 0, 17]));
     rejected(q, &l, "truncated");
+    set(&input, desc(&[38, 1, 0x1688, 0, FIRST, 0, 0]));
+    rejected(q, &l, "non-null resource encoded an empty view");
+    // Adding RAW to a typed description is still an invalid creation.
+    let invalid = desc(&[38, 1, 0x1688, 0, FIRST, 0, 6, 0, 1]);
+    assert!(unsafe { tracked::write_srv(dst, Some(&input), Some(&invalid)) }.is_err());
+    rejected(q, &l, "descriptor creation failed");
+    unsafe {
+        tracked::write_uav(dst, Some(&input), None, Some(&desc(&[38, 1, FIRST, 0, 6]))).unwrap()
+    };
+    rejected(q, &l, "descriptor class");
+    let denied = buffer_with_flags(&words, resource_flags::DENY_SHADER_RESOURCE);
+    set(&denied, srv(38));
+    rejected(q, &l, "DENY_SHADER_RESOURCE");
     set(&input, srv(38));
+    // Corrupt each field separately, leaving the recorded write in place.
+    for byte in [0, 8, 16, 23] {
+        unsafe { *(dst as *mut u8).add(byte) ^= 4 };
+        rejected(q, &l, "live descriptor bytes disagree");
+        unsafe { *(dst as *mut u8).add(byte) ^= 4 };
+    }
     descriptor::bump_desc_heap_range(dst, STEP);
     rejected(q, &l, "descriptor encoding for Raw");
     // Isolate the vertex alias by moving the pixel reader to a disjoint buffer.
     let peer = buffer(&words);
     unsafe { tracked::write_srv(dst + STEP, Some(&peer), Some(&srv(38))).unwrap() };
     set(&input, srv(38));
-    output(&input, FIRST + 5);
+    // Even the unread tail of the vertex view participates in alias checks.
+    output(&input, FIRST + 4);
     rejected(q, &l, "incompatible overlapping buffer");
     output(&marker, 0);
     let stale = buffer(&words);
@@ -203,6 +228,107 @@ pub(super) fn run(q: &Queue) {
     assert_eq!(read::<80>(&input), words);
     assert_eq!(read::<128>(&out), [GUARD; 128]);
     assert_eq!(read::<4>(&marker), [GUARD; 4]);
+
+    // A disjoint writable span in the same Metal buffer remains usable.
+    set(&input, srv(38));
+    output(&input, 0);
+    q.try_submit(&[&l.cb]).unwrap();
+    q.wait_idle();
+    assert_eq!(q.take_submission_error(), None);
+    words[0] = 0xfedc;
+    assert_eq!(read::<80>(&input), words);
+    pixels(&out, DATA[..4].try_into().unwrap(), 0xfedc);
+    output(&marker, 0);
+
+    // The two placed owners cover the same heap range. Neither matching
+    // reads in one draw nor a prior copy permits switching owners implicitly.
+    let parent = Arc::new(
+        Heap::new(
+            &HeapDesc {
+                SizeInBytes: 131072,
+                Properties: HeapProperties {
+                    Type: heap_type::DEFAULT,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            "placed vertex input",
+        )
+        .unwrap(),
+    );
+    let make = || {
+        Resource::new_placed_default(&parent, 65536, &input.desc, "overlapping placement").unwrap()
+    };
+    let placed = make();
+    let other = make();
+    let draw = record(0, 1, 3);
+    set(&placed, srv(38));
+    unsafe { tracked::write_srv(dst + STEP, Some(&other), Some(&srv(38))).unwrap() };
+    rejected(q, &draw, "overlapping placed allocations in one operation");
+    unsafe { tracked::write_srv(dst + STEP, Some(&peer), Some(&srv(38))).unwrap() };
+    let upload = buffer(&[GUARD; 80]);
+    let copy = || {
+        let mut seed = CommandList::new(ListType::Direct).unwrap();
+        seed.begin(&alloc).unwrap();
+        seed.copy_buffer(&placed, 0, &upload, 0, placed.desc.Width)
+            .unwrap();
+        // COPY_DEST to NON_PIXEL_SHADER_RESOURCE. A full aliasing barrier
+        // here would already permit switching to the other placement.
+        seed.barrier_list(&[Barrier::Transition(
+            &placed as *const Resource as usize,
+            0x400,
+            0x40,
+        )]);
+        seed.close().unwrap();
+        seed
+    };
+    let seed = copy();
+    set(&other, srv(38));
+    let e = q.try_submit(&[&seed.cb, &draw.cb]).unwrap_err();
+    assert!(e.contains("without a matching aliasing barrier"), "{e}");
+    assert_eq!(read::<128>(&out), [GUARD; 128]);
+
+    // The same copy and draw work with a matching handoff. Both placed
+    // buffers have the same description and inherit the same storage.
+    let mut handoff = CommandList::new(ListType::Direct).unwrap();
+    handoff.begin(&alloc).unwrap();
+    handoff.aliasing_barrier(Some(&placed), Some(&other));
+    handoff.close().unwrap();
+    write(&upload, &words);
+    q.try_submit(&[&seed.cb, &handoff.cb, &draw.cb]).unwrap();
+    q.wait_idle();
+    assert_eq!(q.take_submission_error(), None);
+    pixels(&out, DATA[..4].try_into().unwrap(), 0x8123);
+    drop((seed, handoff, draw));
+
+    // Change the final descriptor and upload after queue preparation.
+    // Release the staging slot before submission, then retire the live
+    // resources and bound heap while a GPU wait holds up the draw.
+    let mut seed = copy();
+    let mut draw = record(0, 1, 3);
+    let mut batch = q.begin_prepare(0);
+    q.prepare_list(&mut batch, &mut seed, 0);
+    q.prepare_list(&mut batch, &mut draw, 1);
+    words[FIRST as usize] = 0x2468_ace0;
+    write(&upload, &words);
+    set(&placed, srv(38));
+    let before = slots(&heap);
+    drop(cpu);
+    let gate = Fence::new(0).unwrap();
+    q.wait(&gate, 1);
+    let result = q.try_submit_prepared(batch);
+    q.flush_timeline();
+    let unchanged = slots(&heap) == before;
+    placed.retire_native_access();
+    heap.retire_native_access();
+    drop((seed, draw, heap, placed, other, parent, peer));
+    gate.signal_cpu(1);
+    result.unwrap();
+    assert!(unchanged);
+    q.wait_idle();
+    assert_eq!(q.take_submission_error(), None);
+    assert_eq!(read::<4>(&marker), [0x2468, GUARD, GUARD, GUARD]);
+    pixels(&out, [0x2468_ace0, DATA[1], DATA[2], DATA[3]], 0x2468);
 }
 
 #[test]
