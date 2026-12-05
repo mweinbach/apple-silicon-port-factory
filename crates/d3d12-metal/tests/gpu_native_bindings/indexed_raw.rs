@@ -31,10 +31,10 @@ struct Fixture {
     heap: DescriptorHeap,
     alloc: CommandAllocator,
     upload: Resource,
-    jobs: Resource,
+    jobs: Arc<Resource>,
     indirect: Resource,
-    input: Resource,
-    output: Resource,
+    input: Arc<Resource>,
+    output: Arc<Resource>,
 }
 
 impl Fixture {
@@ -81,16 +81,18 @@ impl Fixture {
             DescriptorHeap::new(heap_kind::CBV_SRV_UAV, n, true, "ordinary table")
         }
         .unwrap();
+        // Descriptor tracking can keep Resource addresses for barrier accounting.
+        // Allocate published resources before returning the fixture by value.
         let f = Self {
             rs,
             pipeline,
             heap,
             alloc: CommandAllocator::new(ListType::Direct).unwrap(),
             upload: buffer(&[0; 32]),
-            jobs: buffer(&[0; 32]),
+            jobs: buffer(&[0; 32]).into(),
             indirect: buffer(&[1, 1, 1]),
-            input: buffer(&[GUARD, GUARD, GUARD, GUARD, 11, 12, 13, 14, 21, 22, 23, 24]),
-            output: buffer(&EMPTY),
+            input: buffer(&[GUARD, GUARD, GUARD, GUARD, 11, 12, 13, 14, 21, 22, 23, 24]).into(),
+            output: buffer(&EMPTY).into(),
         };
         unsafe {
             tracked::write_srv(f.heap.cpu_base, Some(&f.jobs), Some(&raw(0, 32))).unwrap();
