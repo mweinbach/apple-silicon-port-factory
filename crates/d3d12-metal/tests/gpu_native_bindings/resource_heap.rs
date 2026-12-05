@@ -8,6 +8,9 @@ use d3d12_metal::{
 use descriptor::{resource_heap as tracked, UavClearLookup};
 use std::collections::HashMap;
 
+#[path = "placed_views.rs"]
+mod placed_views;
+
 const STEP: usize = size_of::<Entry>();
 const SHADER: &[u8] = include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/guard.dxil");
 
@@ -91,6 +94,7 @@ pub(super) fn run(q: &Queue) {
     let heap = tracked::new(4, true, "late resource views").unwrap();
     let raw_heap = DescriptorHeap::new(heap_kind::CBV_SRV_UAV, 4, true, "raw writes").unwrap();
     let input = buffer(&[1, 3, 0, 5, 0, 7, 0, 0]);
+    placed_views::run(q, &p, &rs, &input);
     let out = buffer(&[GUARD; 20]);
     let alloc = CommandAllocator::new(ListType::Direct).unwrap();
     let encode = |base: u64, bindings: DescriptorBindings| {

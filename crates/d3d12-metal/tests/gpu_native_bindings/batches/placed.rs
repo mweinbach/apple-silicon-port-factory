@@ -74,6 +74,7 @@ pub(super) fn roots(
     // addresses are distinct, the two placed objects still cannot be used
     // together. Only compare addresses to choose the expected diagnostic.
     let mut overlapping_va = 0;
+    let mut deferred = Vec::new();
     for (offset, width) in [(stride, 128), (0, stride + 128)] {
         let alias = at(offset, width);
         let ambiguous = alias.gpu_va < input.gpu_va + input.desc.Width
@@ -84,7 +85,10 @@ pub(super) fn roots(
             rejected(q, &both, "ambiguous buffer address");
             rejected(q, &valid, "ambiguous buffer address");
             let during = record(&input, &out);
-            drop(alias);
+            // Final API release ends the competing claim even while
+            // deferred GPU destruction keeps the allocation alive.
+            alias.retire_native_access();
+            deferred.push(alias);
             rejected(q, &during, "no matching live owner");
         } else {
             rejected(q, &both, "overlapping placed allocations");
@@ -109,5 +113,6 @@ pub(super) fn roots(
     let got = read::<17>(&out);
     assert_eq!(got[..16], expected);
     assert_eq!(got[16], GUARD);
+    drop(deferred);
     eprintln!("placed fixed roots passed, address reused={reused}, overlapping GPU address cases={overlapping_va}/2");
 }

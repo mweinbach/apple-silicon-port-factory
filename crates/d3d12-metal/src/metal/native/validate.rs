@@ -236,7 +236,8 @@ impl Check {
             }
             _ => {}
         }
-        let (owner, view, source) = live.view(a.class, slot, exact, keep)?;
+        let (resource, view, source) = live.view(a.class, slot, exact, keep)?;
+        let owner = std::sync::Arc::as_ptr(resource) as usize;
         let words = self.words(Some(&slot));
         let bytes = match (a.kind, view) {
             (Kind::Raw, View::Raw) => u64::from(slot.metadata as u32),
@@ -378,7 +379,7 @@ impl Check {
             }
             _ => return Err(format!("incompatible live view {view:?}")),
         };
-        live.buffer_end(slot.gpu_va, bytes, Some(a.class), keep)?;
+        live.view_buffer(resource, exact, slot.gpu_va, bytes, a.class)?;
         let mode = self.buffer_mode(words, slot.texture_view_id, binding)?;
         aliases.buffer(slot.gpu_va, slot.gpu_va + bytes, mode);
         Ok(())
