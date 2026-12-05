@@ -1189,3 +1189,30 @@ fn one_block_type_can_occupy_two_location_ranges() {
         }
     }
 }
+
+#[test]
+fn texture_exchange_is_native_or_rejected() {
+    let input = bytes(&signed_exchange(false));
+    let source = ShaderSource::Spirv(&input);
+    let opts = selected("main");
+    let stage = prepare(source, &opts).unwrap();
+    assert!(stage.has_extensions());
+    let mut msl = MetalTarget::macos(26, 0).msl;
+    msl.naga_lang_version = (3, 0);
+    assert!(stage
+        .emit(&opts.bindings, msl)
+        .unwrap_err()
+        .to_string()
+        .contains("MSL 3.1"));
+    let t = translate_test(source, &opts).unwrap();
+    let code = &t.translation().msl_source;
+    assert!(code.contains(".atomic_exchange("));
+    assert!(!code.contains(".write(") && !code.contains(".read("));
+    assert!(t.requirements()["image_exchange.v1"].contains("R32Sint"));
+    assert!(
+        translate_test(ShaderSource::Spirv(&bytes(&signed_exchange(true))), &opts)
+            .unwrap_err()
+            .to_string()
+            .contains("device-scope relaxed")
+    );
+}
