@@ -280,10 +280,10 @@ ranges. The following checks use original dispatches. They cover particular
 inputs. The compiler and renderer tests also use authored resources to vary
 branches, descriptors, scheduling and error paths.
 
-In this targeted set, eight of twenty-eight byte comparisons matched exactly.
-Twenty differed. Each outcome repeated with a fresh cache-only player.
+In this targeted set, eight of thirty-one byte comparisons matched exactly.
+Twenty-three differed. Each outcome repeated with a fresh cache-only player.
 Two more recordings deliberately omit needed textures and fail on the
-GPU. Empty shader stores miss all thirty requests. These counts
+GPU. Empty shader stores miss all thirty-three requests. These counts
 describe the selected cases, which include known failures.
 
 | Dispatch | Exact native comparison with the recorded GPU bytes |
@@ -298,6 +298,9 @@ describe the selected cases, which include known failures.
 | Stencil mask | Matched all 145,611,008 bytes in isolation. The dispatch replaced 116,080 nonzero bytes with zero. |
 | Volume history update | Mismatch in 16,594 and 13,427 bytes in the two outputs. The original library reproduced all 148,147,200 bytes. |
 | Image history update | Mismatch in 43,813 bytes of one output. The original library reproduced all 146,487,268 bytes. |
+| Motion blur downsample | Mismatch in 427 color bytes and 373 bytes of a two-channel output. The original library reproduced all 161,795,232 bytes. |
+| Motion blur temporal update | Mismatch in 9,360 bytes in the packed color target. The original library reproduced all 144,361,568 bytes. |
+| Weather particles | Mismatch in 192 of 585,365,056 bytes, all in one buffer. The capture contains a cube view mismatch, so the checked reader skips reference execution. |
 | Three history outputs | Mismatch in 21 packed color bytes and 2 and 1,106 bytes of two masks. The original library reproduced all 140,893,708 bytes. Both paths overwrite all three images. |
 | Wind, earlier input | Mismatch in 757 red half-floats, one representable step each. |
 | Direct lighting | Mismatch in 2,823,399 of 208,679,032 bytes, across two outputs. |
