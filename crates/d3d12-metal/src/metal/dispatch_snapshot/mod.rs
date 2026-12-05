@@ -171,6 +171,9 @@ pub enum ViewDesc {
 /// this is a CBV). Native SRVs and UAVs require it for submission checks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Descriptor {
+    /// Untouched storage in a managed heap. Only executable under a native
+    /// guard that faults if any lane actually attempts this load.
+    UnwrittenRaw,
     /// A successfully created null buffer SRV. Preserve the original view
     /// description so native admission can distinguish it from a heap hole.
     NullBufferSrv([u32; 10]),
@@ -220,6 +223,22 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    /// Count declared registers that require guarded native execution.
+    pub fn unwritten_raw_slots(&self) -> usize {
+        self.bindings
+            .iter()
+            .filter(|b| {
+                matches!(
+                    b,
+                    Binding::Table {
+                        descriptor: Descriptor::UnwrittenRaw,
+                        ..
+                    }
+                )
+            })
+            .count()
+    }
+
     pub fn slots(&self) -> Result<Vec<Slot>, String> {
         binding_plan(&self.dxil, &self.root_signature)
     }

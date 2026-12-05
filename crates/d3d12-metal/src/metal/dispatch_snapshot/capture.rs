@@ -542,6 +542,8 @@ impl Graph<'_> {
                 _ => return Err("expected sampler description".into()),
             };
             Descriptor::Sampler(words)
+        } else if matches!(tag.map(|t| t.origin), Some(slots::Origin::Unwritten)) {
+            Descriptor::UnwrittenRaw
         } else if let Some(slots::Origin::NullBufferSrv(words)) = tag.map(|t| t.origin) {
             Descriptor::NullBufferSrv(words)
         } else if va == 0 {

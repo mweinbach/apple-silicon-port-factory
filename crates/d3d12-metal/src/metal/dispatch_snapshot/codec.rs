@@ -258,6 +258,7 @@ impl Wire for ViewDesc {
 impl Wire for Descriptor {
     fn put(&self, out: &mut Vec<u8>) {
         match self {
+            Self::UnwrittenRaw => 6u8.put(out),
             Self::NullBufferSrv(words) => {
                 5u8.put(out);
                 words.put(out);
@@ -306,6 +307,7 @@ impl Wire for Descriptor {
             }),
             2 => Ok(Self::Sampler(Wire::get(src)?)),
             5 => Ok(Self::NullBufferSrv(Wire::get(src)?)),
+            6 => Ok(Self::UnwrittenRaw),
             _ => Err("unknown descriptor tag".into()),
         }
     }

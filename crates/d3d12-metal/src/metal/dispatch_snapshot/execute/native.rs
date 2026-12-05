@@ -43,6 +43,62 @@ fn kind_matches(kind: Kind, psv: u32) -> bool {
     )
 }
 
+/// A recorded zero with no write is neither a null SRV nor evidence that
+/// the original never read it. The candidate must guard the exact register
+/// and root location. Ordinary overlapping users still go through queue
+/// admission. A successful completion proves non-use only on this dispatch.
+pub(super) fn check_unwritten(
+    s: &Snapshot,
+    slots: &[Slot],
+    rs: &RootSignature,
+    shader: Option<&CompiledShader>,
+) -> Result<(), String> {
+    if s.unwritten_raw_slots() == 0 {
+        return Ok(());
+    }
+    let Some(NativeBindings::Dxil(rows)) = shader.and_then(|s| s.native_bindings.as_ref()) else {
+        return Err("unwritten raw slot requires guarded native replay".into());
+    };
+    let guard = dxil_metal::native_dxil::indexed_raw::contract(rows)
+        .map_err(|e| e.to_string())?
+        .ok_or("native shader lacks an indexed raw guard")?;
+    let Location::Table {
+        offset: root,
+        index,
+    } = guard.binding
+    else {
+        return Err("expected a guarded descriptor table".into());
+    };
+    let layout = rs.layout();
+    for (slot, binding) in slots.iter().zip(&s.bindings) {
+        if !matches!(
+            binding,
+            Binding::Table {
+                descriptor: Descriptor::UnwrittenRaw,
+                ..
+            }
+        ) {
+            continue;
+        }
+        let covered = match (slot.source, slot.register.checked_sub(guard.register)) {
+            (Source::Table { parameter, offset }, Some(n)) => {
+                slot.class == guard.class
+                    && slot.space == guard.space
+                    && n < guard.count.unwrap_or(0)
+                    && layout.parameters[parameter as usize].offset == root
+                    && index.checked_add(n) == Some(offset)
+            }
+            _ => false,
+        };
+        if !covered {
+            return Err(format!(
+                "unwritten raw slot outside the native guard: {slot:?}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn coverage(slots: &[Slot], access: &[ResourceAccess]) -> Result<(), String> {
     let by_register: HashMap<_, _> = slots
         .iter()
@@ -182,6 +238,7 @@ pub(super) fn recreate(
     }
     let (resource, origin) = match desc {
         Descriptor::Sampler(_) => return Err("sampler in resource heap".into()),
+        Descriptor::UnwrittenRaw => return Err("unwritten raw slot needs a guarded table".into()),
         Descriptor::NullBufferSrv(_) => return Err("null SRV needs a managed null write".into()),
         Descriptor::Buffer {
             resource, origin, ..

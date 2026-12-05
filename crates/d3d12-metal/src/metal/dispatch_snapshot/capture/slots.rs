@@ -23,6 +23,7 @@ pub(super) fn set_tracking(enabled: bool) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Origin {
     Cbv,
+    Unwritten,
     NullBufferSrv([u32; 10]),
     View { generation: Option<u64>, uav: bool, desc: Option<ViewDesc> },
     Sampler([u32; 13]),
@@ -37,11 +38,40 @@ pub(super) struct Tagged {
 #[derive(Default)]
 pub(super) struct Table {
     entries: BTreeMap<usize, Tagged>,
+    // Disjoint byte ranges still untouched since a managed visible heap
+    // was allocated and zeroed. A failed write, copy from a hole or raw
+    // overwrite also removes bytes. Never infer this fact from zero alone.
+    fresh: BTreeMap<usize, usize>,
     live: HashMap<usize, u64>,
     next: u64,
 }
 
 impl Table {
+    fn touch(&mut self, start: usize, end: usize) {
+        while let Some((&a, &b)) = self.fresh.range(..end).next_back() {
+            if b <= start {
+                break;
+            }
+            self.fresh.remove(&a);
+            if b > end {
+                self.fresh.insert(end, b);
+            }
+            if a < start {
+                self.fresh.insert(a, start);
+                break;
+            }
+        }
+    }
+
+    fn lookup(&self, handle: usize) -> Option<Tagged> {
+        if let Some(tag) = self.entries.get(&handle) {
+            return Some(*tag);
+        }
+        let (_, &end) = self.fresh.range(..=handle).next_back()?;
+        (handle.checked_add(ENTRY)? <= end)
+            .then_some(Tagged { entry: [0; ENTRY], origin: Origin::Unwritten })
+    }
+
     pub(super) fn add(&mut self, key: usize) -> u64 {
         self.next += 1;
         self.live.insert(key, self.next);
@@ -53,6 +83,7 @@ impl Table {
     }
 
     fn put(&mut self, dst: usize, value: Option<Tagged>) {
+        self.touch(dst, dst.saturating_add(ENTRY));
         if let Some(v) = value {
             self.entries.insert(dst, v);
         } else {
@@ -79,6 +110,7 @@ impl Table {
         }
         // Also erase a slot when only its tail was overwritten.
         let range = addr.saturating_sub(ENTRY - 1)..addr.saturating_add(bytes);
+        self.touch(addr, range.end);
         while let Some((&k, _)) = self.entries.range(range.clone()).next() {
             self.entries.remove(&k);
         }
@@ -90,12 +122,13 @@ impl Table {
         bytes: views::Entry,
         class: DescriptorRangeType,
     ) -> Result<Option<Tagged>, String> {
-        let Some(&tag) = self.entries.get(&handle) else { return Ok(None) };
+        let Some(tag) = self.lookup(handle) else { return Ok(None) };
         use DescriptorRangeType as Class;
         if tag.entry != bytes
             || !matches!(
                 (tag.origin, class),
                 (Origin::Cbv, Class::Cbv)
+                    | (Origin::Unwritten, Class::Srv)
                     | (Origin::NullBufferSrv(_), Class::Srv)
                     | (Origin::Sampler(_), Class::Sampler)
                     | (Origin::View { uav: false, .. }, Class::Srv)
@@ -108,7 +141,16 @@ impl Table {
     }
 
     pub(super) fn unchanged(&self, handle: usize, expected: Option<Tagged>) -> bool {
-        self.entries.get(&handle).copied() == expected
+        self.lookup(handle) == expected
+    }
+}
+
+pub(in crate::metal) fn fresh_heap(base: usize, count: usize) {
+    if count != 0 {
+        update(|s| {
+            s.invalidate(base, count * ENTRY);
+            s.fresh.insert(base, base + count * ENTRY);
+        });
     }
 }
 
@@ -190,6 +232,29 @@ pub(in crate::metal) fn forget_heap(base: usize, count: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_untouched_managed_slots_are_holes() {
+        let mut t = Table::default();
+        t.fresh.insert(ENTRY, 6 * ENTRY);
+        let empty = Some(Tagged {
+            entry: [0; ENTRY],
+            origin: Origin::Unwritten,
+        });
+        assert!(t.unchanged(0, None));
+        assert!(t.unchanged(ENTRY, empty));
+        t.copy(2 * ENTRY, ENTRY, 1);
+        assert!(t.unchanged(2 * ENTRY, None));
+        t.put(3 * ENTRY, None);
+        assert!(t.unchanged(3 * ENTRY, None));
+        t.invalidate(5 * ENTRY - 1, 2);
+        assert!(t.unchanged(4 * ENTRY, None));
+        assert!(t.unchanged(5 * ENTRY, None));
+        assert!(t.unchanged(ENTRY, empty));
+        assert!(t.get(ENTRY, [1; ENTRY], DescriptorRangeType::Srv).is_err());
+        t.invalidate(ENTRY, 5 * ENTRY);
+        assert!(t.fresh.is_empty());
+    }
 
     #[test]
     fn raw_partial_overwrites_forget_only_touched_origins() {

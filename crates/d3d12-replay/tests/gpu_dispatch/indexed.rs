@@ -28,9 +28,37 @@ fn verify(file: &Path) {
         })
         .unwrap();
     let runner = Runner::new(&s).unwrap();
-    assert!(runner.reference().unwrap().passed());
+    let sparse = s.unwritten_raw_slots() != 0;
+    if sparse {
+        assert_eq!(s.unwritten_raw_slots(), fixture::COUNT as usize - 3);
+        assert!(runner
+            .reference()
+            .unwrap_err()
+            .contains("requires guarded native replay"));
+    } else {
+        assert!(runner.reference().unwrap().passed());
+    }
     let native = runner.compile_native().unwrap();
     assert!(runner.run_native(&native).unwrap().passed());
+    if sparse {
+        let jobs = s
+            .bindings
+            .iter()
+            .find_map(|b| match b {
+                Binding::Table {
+                    index: 0,
+                    descriptor: Descriptor::Buffer { resource, .. },
+                } => Some(*resource),
+                _ => None,
+            })
+            .unwrap();
+        // Change the second selected index from the last slot to the
+        // first unwritten one. Its GPU report must defeat comparison.
+        s.resources[jobs as usize].before[4..8].copy_from_slice(&2u32.to_le_bytes());
+        let error = Runner::new(&s).unwrap().run_native(&native).unwrap_err();
+        assert!(error.contains("no tracked"), "{error}");
+        return;
+    }
     for (i, value) in [(0, 39), (1, 2), (2, 7), (3, 1), (7, 8), (8, 1), (9, 1)] {
         let Binding::Table {
             descriptor: Descriptor::NullBufferSrv(d),
@@ -58,7 +86,7 @@ fn finite_table_round_trip() {
         }
         fixture::record(&case).unwrap();
         let result = wait_for_capture(Duration::from_secs(60));
-        if case == "record" {
+        if case == "record" || case == "sparse" {
             result.unwrap();
         } else {
             let e = result.unwrap_err();
@@ -80,36 +108,42 @@ fn finite_table_round_trip() {
             .unwrap()
             .as_nanos()
     ));
-    for case in ["unknown", "replaced", "record", "verify"] {
-        let dir = root.join(if case == "verify" { "record" } else { case });
+    for case in ["unknown", "replaced", "filled", "record", "sparse"] {
+        let dir = root.join(case);
         fs::create_dir_all(&dir).unwrap();
-        let mut cmd = isolated(std::env::current_exe().unwrap(), &dir);
-        cmd.current_dir(&dir)
-            .args([
-                "--exact",
-                "indexed::finite_table_round_trip",
-                "--ignored",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .env("D3D12_REPLAY_TEST_CASE", case);
-        if case != "verify" {
-            cmd.env("PORT_D3D12_DISPATCH_CAPTURE", dir.join("sample.pfd"))
-                .env("PORT_D3D12_DISPATCH_INDEX", "0");
+        let child = |action: &str| {
+            let mut cmd = isolated(std::env::current_exe().unwrap(), &dir);
+            cmd.current_dir(&dir)
+                .args([
+                    "--exact",
+                    "indexed::finite_table_round_trip",
+                    "--ignored",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env("D3D12_REPLAY_TEST_CASE", action);
+            if action != "verify" {
+                cmd.env("PORT_D3D12_DISPATCH_CAPTURE", dir.join("sample.pfd"))
+                    .env("PORT_D3D12_DISPATCH_INDEX", "0");
+            }
+            checked(&mut cmd);
+        };
+        child(case);
+        if !matches!(case, "record" | "sparse") {
+            continue;
         }
-        checked(&mut cmd);
+        child("verify");
+        let cached = checked(
+            cli(&dir, &dir.join("sample.pfd"))
+                .arg("--native")
+                .env("PORT_SHADER_CACHE_FALLBACK", dir.join("shaders"))
+                .env("PATH", dir.join("empty-home")),
+        );
+        assert!(cached.contains("producer=native-dxil"), "{cached}");
+        assert_eq!(
+            cached.lines().filter(|l| *l == "MATCH").count(),
+            if case == "sparse" { 1 } else { 2 },
+            "{cached}"
+        );
     }
-    let dir = root.join("record");
-    let cached = checked(
-        cli(&dir, &dir.join("sample.pfd"))
-            .arg("--native")
-            .env("PORT_SHADER_CACHE_FALLBACK", dir.join("shaders"))
-            .env("PATH", dir.join("empty-home")),
-    );
-    assert!(cached.contains("producer=native-dxil"), "{cached}");
-    assert_eq!(
-        cached.lines().filter(|l| *l == "MATCH").count(),
-        2,
-        "{cached}"
-    );
 }

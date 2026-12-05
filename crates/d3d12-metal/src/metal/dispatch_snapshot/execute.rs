@@ -139,6 +139,7 @@ fn entry(
 ) -> Result<[u8; ENTRY], String> {
     let get = |id: u32| &images[id as usize].resource;
     let e = match d {
+        Descriptor::UnwrittenRaw => return Err("unwritten raw slot requires guarded native replay".into()),
         Descriptor::NullBufferSrv(_) => return Ok([0; ENTRY]),
         Descriptor::Sampler(words) => {
             return views::sampler_entry_for(&sampler_desc(*words), native_slot.is_some())
@@ -332,6 +333,7 @@ fn compatible(
     rs: &Arc<RootSignature>,
     shader: Option<&CompiledShader>,
 ) -> Result<Arguments, String> {
+    native::check_unwritten(s, slots, rs, shader)?;
     let mut count = [0; 2];
     for (slot, b) in slots.iter().zip(&s.bindings) {
         if let Binding::Table { index, .. } = b {
@@ -367,6 +369,9 @@ fn compatible(
                 let heap = &heaps[(slot.class == Class::Sampler) as usize];
                 if shader.is_none() {
                     write_slot(heap, *index, entry(descriptor, images, None)?);
+                } else if matches!(descriptor, Descriptor::UnwrittenRaw) {
+                    // Preserve the hole in the fresh managed heap. Still set
+                    // the table base below, even for a wholly empty range.
                 } else if let Descriptor::NullBufferSrv(words) = descriptor {
                     let desc = std::array::from_fn(|i| words[i / 4].to_le_bytes()[i % 4]);
                     // The validated slot is private. A byte copy here would
@@ -483,6 +488,7 @@ fn linear(
     rs: &RootSignature,
     locations: &[ResourceLocation],
 ) -> Result<Arguments, String> {
+    native::check_unwritten(s, slots, rs, None)?;
     let offsets = linear_offsets(slots, locations)?;
     let mut flat = vec![0; offsets.iter().max().ok_or("empty linear layout")? + ENTRY];
     let mut constants = Vec::new();

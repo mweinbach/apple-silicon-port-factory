@@ -81,7 +81,9 @@ MTL_DEBUG_LAYER=1 "$replay" --dispatch "$file" --metallib "$library" --entry "$e
   pipeline with the recorded entry, threadgroup, specialization and runtime
   pipeline settings. It needs neither the original application nor a
   converter. The device and OS must support that library and its views.
-* Candidate modes require reference agreement first. `--linear-msc` uses MSC
+* For fully populated tables, candidate modes require reference agreement
+  first. A table with unwritten raw SRV slots requires the guarded native
+  path described below. `--linear-msc` uses MSC
   without the root signature and remaps bindings with its linear reflection.
   `--metallib` takes a caller-supplied compatible kernel with the same dispatch
   shape and no function constants. Only use it when you have verified the ABI.
@@ -265,6 +267,18 @@ with capture off.
   still checks actual use, including the guarded direct native path.
   Run the ignored `indexed::finite_table_round_trip` test in `gpu_dispatch`
   for a 65,536-element table, last-slot read, corruption and replay checks.
+* A raw SRV array can also include unwritten slots. Capture keeps the full
+  table extent. It records a hole only when it tracked the visible heap from
+  allocation, the slot has never been written and both GPU copies are zero.
+  A failed write, a copy without a known source or a partial overwrite loses
+  that proof. Replay leaves the corresponding slot unwritten. Only
+  `--native` can execute this capture. It requires a checked GPU guard
+  covering those exact bindings and rejects any use of a hole, including
+  failures reported at queue completion. A successful comparison checks the
+  captured output bytes for this execution. It gives no permission to rerun
+  the embedded reference library, a linear or custom kernel, or unchecked
+  timing passes. An explicit null retains its separate descriptor and can
+  return zero when selected through a supported load.
 * No indirect arguments, predication, actual direct heap indexing, other
   null or missing entries, opaque pointer graphs, ray tracing,
   sampler feedback, or legacy bytecode. Resource contents and inline numbers

@@ -50,6 +50,10 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         s.groups,
         s.kernel.threads
     );
+    let unwritten = s.unwritten_raw_slots();
+    if unwritten != 0 {
+        println!("unwritten_raw_slots={unwritten} guarded_native_required=true");
+    }
     if inspect {
         println!(
             "pin_tg={} immutable={} scheduling={:?} generation={} masks={:?} constants={:?}",
@@ -78,7 +82,13 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     let device = d3d12_metal::metal::device().context("no Metal 4 device")?;
     println!("replay_device={:?}", dxil_metal::pso_cache::device_identity(&device.dev));
     let runner = Runner::new(&s).map_err(|e| anyhow!(e))?;
-    report("recorded library", runner.reference())?;
+    if unwritten == 0 {
+        report("recorded library", runner.reference())?;
+    } else if native {
+        println!("Recorded library replay unavailable for unwritten slots. Comparing guarded native execution to captured GPU bytes.");
+    } else {
+        bail!("unwritten raw slots require --native for guarded replay against captured GPU bytes");
+    }
     if linear || native {
         let shader = if native { runner.compile_native() } else { runner.compile_linear_msc() }
             .map_err(|e| anyhow!(e))?;

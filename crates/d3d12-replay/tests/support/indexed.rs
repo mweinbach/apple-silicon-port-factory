@@ -73,7 +73,12 @@ pub fn record(case: &str) -> Result<(), String> {
         )?;
         resource_heap::write_srv(slot(0), Some(&x), Some(&raw(2)))?;
         resource_heap::write_srv(stage.cpu_base, None, Some(&words(&NULL)))?;
-        for i in 1..COUNT - 1 {
+        let end = if case == "sparse" || case == "filled" {
+            2
+        } else {
+            COUNT - 1
+        };
+        for i in 1..end {
             resource_heap::copy(slot(i), stage.cpu_base, 1);
         }
         resource_heap::write_srv(slot(COUNT - 1), Some(&y), Some(&raw(2)))?;
@@ -95,6 +100,10 @@ pub fn record(case: &str) -> Result<(), String> {
     l.barrier();
     l.copy_buffer(&read, 0, &output, 0, 128)?;
     l.close()?;
+    if case == "filled" {
+        // The bytes in the new null still match the original empty storage.
+        unsafe { resource_heap::write_srv(slot(2), None, Some(&raw(1)))? };
+    }
     if case == "replaced" {
         // Both writes are explicit nulls, with different descriptions.
         unsafe { resource_heap::write_srv(slot(1), None, Some(&raw(1)))? };

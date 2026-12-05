@@ -168,6 +168,10 @@ impl Registry {
 /// this module's writers and copies. Use DescriptorHeap::new for raw writes.
 pub fn new(count: u32, visible: bool, label: &str) -> Result<DescriptorHeap, String> {
     let h = DescriptorHeap::new(heap_kind::CBV_SRV_UAV, count, visible, label)?;
+    #[cfg(target_os = "macos")]
+    if visible {
+        crate::metal::dispatch_snapshot::slots::fresh_heap(h.cpu_base, count as usize);
+    }
     if enabled() {
         registry()
             .write()
