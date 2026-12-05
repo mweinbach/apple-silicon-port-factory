@@ -672,6 +672,8 @@ mod tests {
             atomic: false,
             nonuniform: false,
             heap_lod_samplers: Box::new([1, 2]),
+            packed_samplers: Some(Box::new([1, 2])),
+            float16_filter: true,
             ..heap
         };
         let sampler = |index| native_dxil::ResourceAccess {
@@ -682,10 +684,19 @@ mod tests {
             instruction_clamp: Some(false),
             sampler_lod: SamplerLod::ImplicitGradient,
             heap_lod_samplers: Box::default(),
+            packed_samplers: None,
+            float16_filter: false,
             ..image.clone()
         };
         let (a, b) = (sampler(8), sampler(12));
         let report = bindings(&NativeBindings::Dxil(vec![image, a, b]));
+        let rows = report.as_array().unwrap();
+        assert_eq!(rows[0].get("float16_filter"), Some(&Value::Bool(true)));
+        assert_eq!(rows[1].get("float16_filter"), Some(&Value::Bool(false)));
+        assert_eq!(
+            rows[0].get("packed_sampler_rows"),
+            rows[0].get("heap_lod_sampler_rows")
+        );
         let links = |i: usize| {
             report.as_array().unwrap()[i]
                 .get("heap_lod_sampler_rows")
@@ -695,6 +706,30 @@ mod tests {
         };
         assert_eq!(links(0), [Value::UInt(1), Value::UInt(2)]);
         assert!(links(1).is_empty() && links(2).is_empty());
+    }
+
+    #[test]
+    fn half_sample_report_distinguishes_unknown_from_no_samplers() {
+        for (filter_samplers, expected) in [
+            (None, Value::Null),
+            (Some(0), Value::UInt(0)),
+            (Some(0x8001), Value::UInt(0x8001)),
+        ] {
+            let report = bindings(&NativeBindings::Dxbc(vec![native_dxbc::Binding {
+                class: dxil_metal::DescriptorRangeType::Srv,
+                register: 2,
+                resource: native_dxbc::Resource::Texture2D(native_dxbc::Scalar::Float),
+                location: native_dxbc::Location::Table {
+                    offset: 8,
+                    index: 2,
+                },
+                read: true,
+                write: false,
+                filter_samplers,
+            }]));
+            let image = &report.as_array().unwrap()[0];
+            assert_eq!(image.get("float16_sampler_mask"), Some(&expected));
+        }
     }
 
     #[test]
