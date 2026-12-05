@@ -292,25 +292,29 @@ fn selections(q: &Queue, d: &Draw, image: &Resource) {
     d.check(q, &d.record(&ranged, 0.5, 1), [4.5, 0., 0., 0.]);
 }
 
-// A rectangular BC7 sRGB image distinguishes color conversion, independent
-// alpha, the resource minimum and blending across the next mip boundary.
-fn compressed(q: &Queue, d: &Draw, detail: &Resource) {
+// Fill each mip of a BC7 sRGB image with a single red and alpha endpoint.
+pub(super) fn bc7(
+    q: &Queue,
+    width: u32,
+    height: u32,
+    levels: u16,
+    endpoint: impl Fn(u16) -> (u8, u8),
+) -> Box<Resource> {
     let desc = ResourceDesc {
         Dimension: dim::TEXTURE2D,
-        Alignment: 4096,
-        Width: 2048,
-        Height: 512,
+        Width: width.into(),
+        Height: height,
         DepthOrArraySize: 1,
-        MipLevels: 7,
+        MipLevels: levels,
         SampleCount: 1,
         Format: 99,
         ..Default::default()
     };
     let mut words = vec![];
     let mut copies = vec![];
-    for mip in 0..7 {
-        let (w, h) = (2048 >> mip, 512 >> mip);
-        let pitch = (4u32 * w).max(256);
+    for mip in 0..levels {
+        let (w, h) = ((width >> mip).max(1), (height >> mip).max(1));
+        let pitch = (w.div_ceil(4) * 16).next_multiple_of(256);
         copies.push(PlacedFootprint {
             format: 99,
             offset: words.len() as u64 * 4,
@@ -319,17 +323,25 @@ fn compressed(q: &Queue, d: &Draw, detail: &Resource) {
         });
         // Mode 5 with zero rotation and both sets of indices zero.
         // Endpoint zero has seven red bits and eight alpha bits.
-        let (red, alpha) = match mip {
-            3 => (64u128, 255u128),
-            4 => (127, 0),
-            _ => (0, 0),
-        };
-        let block = 0x20 | (red << 8) | (alpha << 50);
-        for _ in 0..(h / 4 * pitch / 16) {
+        let (red, alpha) = endpoint(mip);
+        assert!(red < 128);
+        let block = 0x20 | (u64::from(red) << 8) | (u64::from(alpha) << 50);
+        for _ in 0..(h.div_ceil(4) * pitch / 16) {
             words.extend([block as u32, (block >> 32) as u32, 0, 0]);
         }
+        words.resize(words.len().next_multiple_of(128), 0);
     }
-    let image = upload_image(q, desc, &words, copies);
+    upload_image(q, desc, &words, copies)
+}
+
+// Distinguish color conversion, independent alpha, the resource minimum
+// and blending across the next mip boundary.
+fn compressed(q: &Queue, d: &Draw, detail: &Resource) {
+    let image = bc7(q, 2048, 512, 7, |mip| match mip {
+        3 => (64, 255),
+        4 => (127, 0),
+        _ => (0, 0),
+    });
     let p = with_root(root(false, false), VS, PAIRS);
     d.sampler(linear());
     d.sampler_at(

@@ -74,12 +74,13 @@ fn sampler(a: &ResourceAccess) -> bool {
 // returning the original dimensions is permitted. The emitted query reads
 // just that unchanged Metal view. It needs no sampler and proves nothing
 // about any other selection, even one resolving to the same slot.
-pub(super) fn heap_dimensions(c: &Check) -> bool {
+pub(super) fn heap_dimensions(shader: &CompiledShader, a: &ResourceAccess) -> bool {
     use dxil_metal::root_signature::flags::RANGE_V1_0_DEFAULT_CBV_SRV_UAV;
-    c.producer == ShaderProducer::NativeDxil
-        && c.stage == ShaderStage::Fragment
+    shader.producer == ShaderProducer::NativeDxil
+        && shader.stage == ShaderStage::Fragment
+        && shader.reflection.stage == ShaderStage::Fragment
         && matches!(
-            &c.access,
+            a,
             ResourceAccess {
                 class: Class::Srv,
                 space: u32::MAX,
@@ -114,6 +115,7 @@ pub(super) fn heap_dimensions(c: &Check) -> bool {
                 float16_filter: false,
             } if heap_lod_samplers.is_empty()
         )
+        && shader.reflection.info.fragment_summary().is_some()
 }
 
 impl SamplePair {

@@ -113,7 +113,9 @@ fn offline() {
         MetalTarget::ios_simulator(26, 0),
     ] {
         let tools = MetalToolchain::discover(target).unwrap();
-        programs(|msl| assert!(tools.compile(msl).unwrap().starts_with(b"MTLB")));
+        let compile = |msl: &str| assert!(tools.compile(msl).unwrap().starts_with(b"MTLB"));
+        programs(compile);
+        dimensions::programs(compile);
         eprintln!("compiled direct image variants for {:?}", target.platform);
     }
 }

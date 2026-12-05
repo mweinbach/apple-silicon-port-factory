@@ -11,6 +11,7 @@ then applies its own image minimum. For example, two views with minima
 | --- | --- | --- |
 | Fixed table slot | `Sample`, `SampleBias`, `SampleLevel`, `SampleGrad`, optional `GetDimensions` | Selected image metadata, adjusted in a private table when the first mip is nonzero |
 | Uniform direct heap selection | `Sample`, `SampleBias`, `SampleLevel`, `SampleGrad`, optional `GetDimensions` | Original image metadata on a matching view starting at mip zero |
+| Uniform direct heap selection in a fragment | [Only `GetDimensions`](NATIVE_HEAP_DIMENSIONS.md) | Query the unchanged view after checking the minimum and the final descriptor |
 | Older library with one exclusive fixed table pair | Implicit `Sample`, optional dimension queries, checked against the original module | Private copy of the sampler slot |
 
 The first two rows allow table, static and uniform direct heap samplers
@@ -254,7 +255,7 @@ tools. The descriptor test compiles the checked-in DXIL from the
 [public fixtures](tests/fixtures/view_lod.hlsl) and repeats the
 [draw checks](tests/gpu_native_bindings/view_lod.rs) from loose and sealed
 caches. Confirm that all three processes ran on a device. The separate
-offline tests build six fixed table and eleven direct or linked shader
+offline tests build six fixed table and fifteen direct or linked shader
 variants for macOS, iOS and iOS Simulator. The device readbacks below
 run on macOS.
 

@@ -3,6 +3,8 @@
 use super::*;
 use dxil_metal::{native::NativeBindings, root_signature::flags, CompileOptions, CompileRequest};
 
+#[path = "heap/dimensions.rs"]
+mod dimensions;
 #[path = "heap/linked.rs"]
 mod linked;
 #[path = "heap/operations.rs"]
@@ -466,6 +468,7 @@ pub(super) fn packed_floor(q: &Queue) {
 }
 
 pub(super) fn run(q: &Queue) {
+    dimensions::run(q);
     operations::run(q);
     linked::run(q);
     let d = Draw::new();

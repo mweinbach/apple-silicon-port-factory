@@ -37,6 +37,7 @@ pub(in crate::metal) struct Check {
     pub(super) published_samplers: usize,
     pub(super) needs_read_write: bool,
     pub(super) requires_isotropic: bool,
+    pub(super) heap_dimensions: bool,
     pub(super) r32: Option<super::r32::Access>,
     // Stages with interlocked or coherent word operations need the complete list
     // to identify the emitted access path for each final buffer view.
@@ -543,6 +544,7 @@ pub(in crate::metal) fn record<'a>(
                     stage: shader.stage,
                     known_index: original.index_value.is_none()
                         || original.root_index.is_some() && access.root_index.is_none(),
+                    heap_dimensions: super::view_lod::heap_dimensions(shader, &access),
                     access,
                     required_slots,
                     needs_read_write,
