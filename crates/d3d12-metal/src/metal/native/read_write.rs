@@ -2,6 +2,8 @@
 //! See the qualification procedure in docs/design/NATIVE_DESCRIPTOR_ADMISSION.md.
 //! Keep the measured exception local to native compute dispatch. The D3D
 //! format bits also cover texture buffers.
+//! The write-only interpretation in NATIVE_UNORM_STORES.md shares the
+//! single-mip view checks. It never grants read_write support.
 use super::record::Check;
 use crate::{
     format,
@@ -9,7 +11,7 @@ use crate::{
     types::{dim, resource_flags},
 };
 use dxil_metal::{
-    native_dxil::{Binding, ResourceKind},
+    native_dxil::{Binding, ResourceAccess, ResourceKind},
     DescriptorRangeType as Class, ShaderProducer, ShaderStage,
 };
 use objc2_metal::{
@@ -50,7 +52,8 @@ pub(super) fn source(
     ty: Texture,
     mip: u32,
 ) -> Option<QualifiedUav> {
-    let qualify = if dxgi == 10 && ty == Texture::Type2D
+    let qualify = if dxgi == 10
+        && ty == Texture::Type2D
         && r.desc.Flags & resource_flags::ALLOW_DEPTH_STENCIL == 0
     {
         QualifiedUav::UnormStore
@@ -115,6 +118,38 @@ pub(super) fn source(
         && view.height() == (t.height() >> mip).max(1)
         && view.depth() == (t.depth() >> mip).max(1))
     .then_some(qualify(id))
+}
+
+// D3D11.3 sections 22.3.42 and 22.4.9 require a matching declaration
+// and assign conversion to the bound UAV. For this mismatch choose the
+// latter behavior. Native DXIL verifies a full f32 store and emits
+// texture2d<float, access::write>. Even a load through another argument
+// can promote the emitted type to read_write.
+pub(super) fn unorm_store(
+    producer: ShaderProducer,
+    stage: ShaderStage,
+    read_write: bool,
+    a: &ResourceAccess,
+) -> bool {
+    producer == ShaderProducer::NativeDxil
+        && stage == ShaderStage::Compute
+        && !read_write
+        && a.class == Class::Uav
+        && matches!(a.kind, ResourceKind::Texture2d { component: 14 })
+        && matches!(a.binding, Binding::Table { .. })
+        && a.count == Some(1)
+        && a.index_value.is_none()
+        && a.root_index.is_none()
+        && !a.nonuniform
+        && a.write
+        && !a.read
+        && !a.texel_load
+        && !a.sampled
+        && !a.comparison
+        && !a.atomic
+        && !a.counter
+        && !a.globally_coherent
+        && !a.raster_ordered
 }
 
 fn verified(identity: &str, tier: Tier, producer: ShaderProducer, stage: ShaderStage) -> bool {
@@ -183,6 +218,107 @@ pub(super) fn admit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_fixed_normalized_compute_stores_can_use_the_float_view() {
+        use super::super::validate::check_component;
+        use dxil_metal::{
+            native_dxil::{translate, RootIndex},
+            CompileOptions, CompileRequest, DescriptorRange, RootParameter, RootParameterKind,
+            RootSignature, RootSignatureDesc, RootSignatureVersion,
+        };
+
+        let range = |class, first, count| DescriptorRange {
+            range_type: class,
+            num_descriptors: count,
+            base_shader_register: first,
+            register_space: 0,
+            flags: 0,
+            offset_in_descriptors_from_table_start: first,
+        };
+        let rs = RootSignature::new_deferred(RootSignatureDesc {
+            version: RootSignatureVersion::V1_1,
+            flags: 0,
+            parameters: vec![RootParameter {
+                visibility: 0,
+                kind: RootParameterKind::DescriptorTable(vec![
+                    range(Class::Srv, 0, 1),
+                    range(Class::Uav, 1, 2),
+                ]),
+            }],
+            static_samplers: vec![],
+        });
+        let shader = include_bytes!("../../../tests/fixtures/unorm_store.cs.dxil");
+        let stage = ShaderStage::Compute;
+        let dxil = ShaderProducer::NativeDxil;
+        let t = translate(
+            &CompileRequest::new(shader, Some(&rs), &CompileOptions::default()).stage(stage),
+        )
+        .unwrap();
+        let a = t
+            .access
+            .iter()
+            .find(|a| a.class == Class::Uav && a.register == 1)
+            .unwrap();
+        let eligible = |a: &ResourceAccess| unorm_store(dxil, stage, false, a);
+        assert!(eligible(a));
+        assert!(!a.needs_texture_read_write(&t.access));
+        assert!(check_component(14, 10).is_err());
+        assert!(check_component(14, 11).is_ok());
+        assert!(check_component(9, 10).is_ok());
+        assert!(!eligible(
+            t.access.iter().find(|a| a.register == 2).unwrap()
+        ));
+        assert!(!unorm_store(ShaderProducer::NativeDxbc, stage, false, a));
+        assert!(!unorm_store(dxil, ShaderStage::Fragment, false, a));
+
+        let mut reader = a.clone();
+        reader.register = 2;
+        reader.binding = Binding::Table {
+            offset: 0,
+            index: 2,
+        };
+        reader.read = true;
+        reader.texel_load = true;
+        reader.write = false;
+        let promoted = a.needs_texture_read_write(&[a.clone(), reader]);
+        assert!(promoted);
+        assert!(!unorm_store(dxil, stage, promoted, a));
+
+        let bad: &[fn(&mut ResourceAccess)] = &[
+            |a| a.kind = ResourceKind::Texture2d { component: 13 },
+            |a| a.kind = ResourceKind::Texture2dArray { component: 14 },
+            |a| a.kind = ResourceKind::TypedBuffer { component: 14 },
+            |a| a.class = Class::Srv,
+            |a| a.binding = Binding::Heap { index: 1 },
+            |a| a.count = None,
+            |a| a.count = Some(2),
+            |a| a.index_value = Some(7),
+            |a| {
+                a.root_index = Some(RootIndex {
+                    offset: 0,
+                    shift: 0,
+                    mask: 1,
+                    add: 1,
+                })
+            },
+            |a| a.nonuniform = true,
+            |a| a.write = false,
+            |a| a.read = true,
+            |a| a.texel_load = true,
+            |a| a.sampled = true,
+            |a| a.comparison = true,
+            |a| a.atomic = true,
+            |a| a.counter = true,
+            |a| a.globally_coherent = true,
+            |a| a.raster_ordered = true,
+        ];
+        for change in bad {
+            let mut other = a.clone();
+            change(&mut other);
+            assert!(!eligible(&other), "{other:?}");
+        }
+    }
 
     #[test]
     fn additional_read_write_formats_require_the_tested_device_build_and_stage() {

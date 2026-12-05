@@ -19,7 +19,8 @@ pub(super) enum Mode {
     Ordered(Binding),
     // The additional compute formats are qualified for a single writable
     // argument per subresource. Two different slots can hold the same ID.
-    SingleTexture(Binding),
+    ReadWriteTexture(Binding),
+    UnormStore(Binding),
     AtomicRead,
     AtomicUav,
     CoherentWords,
@@ -52,7 +53,7 @@ enum Space {
 pub(super) struct Aliases {
     buffers: bool,
     textures: bool,
-    pub(super) unorm_store: bool,
+    unorm_store: bool,
     spans: Vec<(Space, u64, u64, Mode)>,
     pub(super) tables: Option<super::tables::Selection>,
     pub(super) shared_arrays: Option<super::array_uav::Shared>,
@@ -99,6 +100,13 @@ impl Exclusions {
 }
 
 impl Aliases {
+    pub(super) fn unorm_store(&mut self, binding: Binding) -> Mode {
+        // A singleton can skip span collection. Still disclose the choice
+        // once its whole group has passed admission.
+        self.unorm_store = true;
+        Mode::UnormStore(binding)
+    }
+
     pub fn for_group(group: &[Check]) -> Self {
         // Only collect spans where incompatible paths could meet. For example,
         // sampling a large texture array and writing a raw output needs neither

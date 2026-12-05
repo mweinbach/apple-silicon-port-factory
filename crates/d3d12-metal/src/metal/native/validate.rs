@@ -2,7 +2,7 @@
 use super::{
     aliases::{Aliases, Mode},
     r32,
-    read_write::QualifiedUav,
+    read_write::{self, QualifiedUav},
     record::{Check, Source},
     registry::{BufferAddress, Pins, Registry},
     tables::Projection,
@@ -17,7 +17,7 @@ use crate::{
 use dxil_metal::{
     native_dxil::{Binding, ResourceKind as Kind, SamplerLod},
     runtime::DescriptorTableEntry as Slot,
-    DescriptorRangeType as Class, ShaderProducer, ShaderStage,
+    DescriptorRangeType as Class,
 };
 use objc2_metal::{MTLDevice, MTLReadWriteTextureTier as Tier, MTLTextureType as Texture};
 
@@ -380,8 +380,7 @@ impl Check {
             if let Some(projection) = projection {
                 if projection != Projection::ArrayUav {
                     let effective = if matches!(projection, Projection::Float(_)) { 41 } else { *dxgi };
-                    check_component(a.kind.texture_component().unwrap(), effective)?;
-                    check_support(self, effective, false, false)?;
+                    format(self, a.kind.texture_component().unwrap(), effective, false, false)?;
                 }
                 let id = keep.retype(
                     owner,
@@ -431,9 +430,9 @@ impl Check {
                         "atomic buffer words require an exact writable R32 integer UAV".into(),
                     );
                 }
-                check_component(component, *dxgi)?;
-                check_support(
+                format(
                     self,
+                    component,
                     *dxgi,
                     self.needs_read_write && slot.texture_view_id != 0 && !words,
                     false,
@@ -524,14 +523,12 @@ impl Check {
 
                 let exact_rw = projected_uav.is_none()
                     && *qualified_uav == Some(QualifiedUav::ReadWrite(source.texture_view_id));
-                let unorm_store = exact.is_some() && projected_uav.is_none()
+                // Only the final tracked write can identify this interpretation.
+                // Recheck the actual source of the published pool ID too.
+                let unorm_store = exact.is_some()
+                    && projected_uav.is_none()
                     && *qualified_uav == Some(QualifiedUav::UnormStore(source.texture_view_id))
-                    && self.unorm_store();
-                if unorm_store {
-                    aliases.unorm_store = true;
-                } else {
-                    check_component(kind.texture_component().unwrap(), *dxgi)?;
-                }
+                    && read_write::unorm_store(self.producer, self.stage, self.needs_read_write, a);
                 let texture_id = projected_uav.unwrap_or(slot.texture_view_id);
                 let mode = if a.globally_coherent {
                     if !self.needs_read_write {
@@ -549,8 +546,10 @@ impl Check {
                     Mode::Ordered(binding)
                 } else if a.atomic {
                     Mode::AtomicTexture(texture_id)
-                } else if unorm_store || self.needs_read_write && exact_rw {
-                    Mode::SingleTexture(binding)
+                } else if unorm_store {
+                    aliases.unorm_store(binding)
+                } else if self.needs_read_write && exact_rw {
+                    Mode::ReadWriteTexture(binding)
                 } else if a.class == Class::Uav {
                     Mode::TextureUav(texture_id, self.stage)
                 } else {
@@ -571,8 +570,12 @@ impl Check {
                 if a.raster_ordered && !readable {
                     return Err("raster-ordered read_write texture lacks ShaderRead usage".into());
                 }
-                return check_support(
+                if unorm_store {
+                    return check_support(self, *dxgi, false, false);
+                }
+                return format(
                     self,
+                    kind.texture_component().unwrap(),
                     *dxgi,
                     self.needs_read_write,
                     if a.raster_ordered { *whole_2d } else { exact_rw },
@@ -584,33 +587,6 @@ impl Check {
         let mode = self.buffer_mode(words, slot.texture_view_id, binding)?;
         aliases.buffer(slot.gpu_va, slot.gpu_va + bytes, mode);
         Ok(())
-    }
-
-    // D3D11.3 sections 22.3.42 and 22.4.9 require a matching declaration
-    // and assign conversion to the bound UAV. For this mismatch choose the
-    // latter behavior. Native DXIL verifies a full f32 store and emits
-    // texture2d<float, access::write>. No load may rely on normalization.
-    fn unorm_store(&self) -> bool {
-        let a = &self.access;
-        self.producer == ShaderProducer::NativeDxil
-            && self.stage == ShaderStage::Compute
-            && !self.needs_read_write
-            && a.class == Class::Uav
-            && matches!(a.kind, Kind::Texture2d { component: 14 })
-            && matches!(a.binding, Binding::Table { .. })
-            && a.count == Some(1)
-            && a.index_value.is_none()
-            && a.root_index.is_none()
-            && !a.nonuniform
-            && a.write
-            && !a.read
-            && !a.texel_load
-            && !a.sampled
-            && !a.comparison
-            && !a.atomic
-            && !a.counter
-            && !a.globally_coherent
-            && !a.raster_ordered
     }
 }
 
@@ -654,6 +630,17 @@ pub(in crate::metal) fn check_component(component: u32, dxgi: u32) -> Result<(),
         ));
     }
     Ok(())
+}
+
+fn format(
+    check: &Check,
+    component: u32,
+    dxgi: u32,
+    rw: bool,
+    qualified_view: bool,
+) -> Result<(), String> {
+    check_component(component, dxgi)?;
+    check_support(check, dxgi, rw, qualified_view)
 }
 
 fn check_support(
