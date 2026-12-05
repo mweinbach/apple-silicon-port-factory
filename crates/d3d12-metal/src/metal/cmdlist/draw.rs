@@ -64,6 +64,13 @@ fn sanitize_metal_sample_position(x: f32, y: f32) -> MTLSamplePosition {
     MTLSamplePosition { x: clamp(x), y: clamp(y) }
 }
 
+impl super::GfxState {
+    pub(super) fn depth_stencil_unused(&self) -> bool {
+        self.pso.as_ref().is_some_and(|p| p.depth_stencil_unused)
+            || self.mesh.as_ref().is_some_and(|p| p.depth_stencil_unused)
+    }
+}
+
 impl CommandList {
     /// Native fetches require real IA bindings. The reference path can synthesize
     /// a constant zero slot and the indirect expanders can substitute static views
@@ -261,7 +268,9 @@ impl CommandList {
         if self.gfx.pso.as_ref().is_some_and(|c| Arc::ptr_eq(c, &p)) {
             return;
         }
-        if self.gfx.pso.as_ref().is_none_or(|c| c.rtv_formats != p.rtv_formats) {
+        if self.gfx.pso.as_ref().is_none_or(|c| {
+            c.rtv_formats != p.rtv_formats || c.depth_stencil_unused != p.depth_stencil_unused
+        }) {
             self.gfx.targets_clean = false;
         }
         self.gfx.pso = Some(p);
@@ -279,7 +288,9 @@ impl CommandList {
         if self.gfx.mesh.as_ref().is_some_and(|c| Arc::ptr_eq(c, &p)) {
             return;
         }
-        if self.gfx.mesh.as_ref().is_none_or(|c| c.rtv_formats != p.rtv_formats) {
+        if self.gfx.mesh.as_ref().is_none_or(|c| {
+            c.rtv_formats != p.rtv_formats || c.depth_stencil_unused != p.depth_stencil_unused
+        }) {
             self.gfx.targets_clean = false;
         }
         self.gfx.mesh = Some(p);
@@ -676,12 +687,14 @@ impl CommandList {
             if let Some(first) = self.icb.icb_segs.first() {
                 let (first_buf, first_len) =
                     Self::mask_rtvs_for_formats(&self.gfx.rtvs, &first.pso.rtv_formats);
-                return Self::same_targets(&first_buf[..first_len], self.gfx.dsv, eff, self.gfx.dsv);
+                return first.pso.depth_stencil_unused == self.gfx.depth_stencil_unused()
+                    && Self::same_targets(&first_buf[..first_len], self.gfx.dsv, eff, self.gfx.dsv);
             }
         }
         if self.gfx.draw_pass {
             let dsv_norm = self.gfx.dsv.filter(|v| v.resource != 0);
-            return Self::same_targets(&self.gfx.open_rtvs, self.gfx.open_dsv, eff, dsv_norm);
+            return self.gfx.open_depth_unused == self.gfx.depth_stencil_unused()
+                && Self::same_targets(&self.gfx.open_rtvs, self.gfx.open_dsv, eff, dsv_norm);
         }
         true
     }
@@ -697,14 +710,14 @@ impl CommandList {
         self.draw_encoder_for_rtv_formats(opening_pre_raster_reads, None)
     }
 
-    /// Open a render pass masking `self.gfx.rtvs` against `pso_rtv_override` when provided
-    /// (used by deferred ICB prepass flushes whose captured segment PSO may differ from the
-    /// newly bound `self.gfx.pso`), or against the currently bound PSO otherwise.
+    /// A deferred ICB batch can outlive the current PSO binding. Use its
+    /// captured color mask and depth/stencil state together.
     pub(super) unsafe fn draw_encoder_for_rtv_formats(
         &mut self,
         opening_pre_raster_reads: u8,
-        pso_rtv_override: Option<&[u32]>,
+        captured: Option<&GraphicsPipeline>,
     ) -> Result<(Retained<ProtocolObject<dyn MTL4RenderCommandEncoder>>, (usize, usize)), String> {
+        let pso_rtv_override = captured.map(|p| p.rtv_formats.as_slice());
         if pso_rtv_override.is_none() && self.gfx.targets_clean {
             if let (Encoder::Render(e), true) = (&self.enc, self.gfx.draw_pass) {
                 if !self.rp_sync.rp_kept_writes.is_empty()
@@ -718,8 +731,9 @@ impl CommandList {
         let (rtv_buf, rtv_len) = self.effective_rtvs_for(pso_rtv_override);
         let rtvs = &rtv_buf[..rtv_len];
         let dsv = self.gfx.dsv.filter(|v| v.resource != 0);
+        let unused = captured.map_or_else(|| self.gfx.depth_stencil_unused(), |p| p.depth_stencil_unused);
         if let (Encoder::Render(e), true) = (&self.enc, self.gfx.draw_pass) {
-            let same_open = Self::same_targets(
+            let same_open = self.gfx.open_depth_unused == unused && Self::same_targets(
                 &self.gfx.open_rtvs,
                 self.gfx.open_dsv,
                 rtvs,
@@ -769,12 +783,17 @@ impl CommandList {
             }
         }
         let pass_layers = Self::draw_pass_layers(rtvs, dsv);
+        // The registered DSV still constrains pass dimensions, samples and
+        // layers. Its heap bytes must remain untouched when both tests and
+        // writes are disabled. An explicit clear still targets the real DSV.
+        let transient = dsv.filter(|v| unused && (*(v.resource as *const Resource)).placed_in.is_some());
         if !self.clears.pending_clears.is_empty() {
             let mut rtv_foldable = [false; 8];
             for (i, v) in rtvs.iter().enumerate().take(8) {
                 rtv_foldable[i] = self.can_fold_clear(v, false, pass_layers);
             }
-            let dsv_foldable = dsv.is_some_and(|v| self.can_fold_clear(&v, true, pass_layers));
+            let dsv_foldable = transient.is_none()
+                && dsv.is_some_and(|v| self.can_fold_clear(&v, true, pass_layers));
             let covered_by = |p: &PendingClear, v: &TargetView, is_dsv: bool, foldable: bool| {
                 foldable
                     && p.view.first_slice >= v.first_slice
@@ -850,7 +869,22 @@ impl CommandList {
             }
             ca.setStoreAction(MTLStoreAction::Store);
         }
-        if let Some(v) = dsv {
+        if let Some(v) = transient {
+            let r = &*(v.resource as *const Resource);
+            let tex = r.transient_depth(v.mip.into(), pass_layers)?;
+            fit(&tex, 0);
+            pass_sample_count.get_or_insert_with(|| tex.sampleCount());
+            let depth = rp.depthAttachment();
+            depth.setTexture(Some(&tex));
+            depth.setLoadAction(MTLLoadAction::DontCare);
+            depth.setStoreAction(MTLStoreAction::DontCare);
+            if tex.pixelFormat() == MTLPixelFormat::Depth32Float_Stencil8 {
+                let stencil = rp.stencilAttachment();
+                stencil.setTexture(Some(&tex));
+                stencil.setLoadAction(MTLLoadAction::DontCare);
+                stencil.setStoreAction(MTLStoreAction::DontCare);
+            }
+        } else if let Some(v) = dsv {
             let (tex, level, slice) = Self::target_texture_layered(&v, pass_layers)
                 .ok_or("DSV does not reference a texture")?;
             fit(&tex, level);
@@ -947,7 +981,7 @@ impl CommandList {
         // The pass consumes the discard marks of its attachments (later
         // passes load what this one stores).
         if !self.clears.discards.is_empty() {
-            let dr = dsv.map(|v| v.resource);
+            let dr = dsv.filter(|_| transient.is_none()).map(|v| v.resource);
             self.clears
                 .discards
                 .retain(|&d| !rtvs.iter().any(|v| v.resource == d) && dr != Some(d));
@@ -1010,6 +1044,7 @@ impl CommandList {
         self.gfx.open_rtvs.clear();
         self.gfx.open_rtvs.extend_from_slice(rtvs);
         self.gfx.open_dsv = dsv;
+        self.gfx.open_depth_unused = unused;
         self.gfx.had_target_rebind = false;
         self.gfx.dirty = GFX_DIRTY_ALL;
         self.gfx.pass_size = size;

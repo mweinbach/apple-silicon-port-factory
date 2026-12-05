@@ -21,7 +21,7 @@ fn graphics_inputs(
             // SAFETY: Same lifetime contract as draw_encoder_for_rtv_formats.
             // Capture the exact registration now, never a movable Resource address.
             let r = unsafe { &*(v.resource as *const Resource) };
-            out.push(Input::attachment(r, v, slot as u8, slot == 8)?);
+            out.push(Input::attachment(r, v, slot as u8, slot == 8, gfx.depth_stencil_unused())?);
         }
     }
     let mut mask = gfx.pso.as_ref().map_or(0, |p| p.vertex_slots);
