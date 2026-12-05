@@ -5,6 +5,8 @@ use super::*;
 mod depth;
 #[path = "placed_stencil/planes.rs"]
 mod planes;
+#[path = "placed_stencil/reuse.rs"]
+mod reuse;
 #[path = "placed_stencil/shape.rs"]
 mod shape;
 use d3d12_metal::metal::cmdlist::{Barrier, TargetView};
