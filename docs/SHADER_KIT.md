@@ -311,8 +311,10 @@ its producer decision with the base draw and still need a separate device key.
    Inspect each reason for refusal. Neither step submits a draw.
 3. **Capture the data.** For a supported direct compute dispatch, follow
    [the recorder guide](../crates/d3d12-replay/README.md). Use a new private
-   `PORT_D3D12_DISPATCH_CAPTURE` file, the full `PORT_D3D12_DISPATCH_RECIPE`
-   and a zero-based `PORT_D3D12_DISPATCH_INDEX`. An optional
+   `PORT_D3D12_DISPATCH_CAPTURE` file and the full `PORT_D3D12_DISPATCH_RECIPE`.
+   If the same pipeline runs at several sizes, set
+   `PORT_D3D12_DISPATCH_GROUPS` to the desired `X,Y,Z` group counts.
+   Use the zero-based `PORT_D3D12_DISPATCH_INDEX` to select among matches. An optional
    `PORT_D3D12_DISPATCH_TRIGGER` file starts counting inside the desired scene.
    Wait for completion. Keep snapshots out of the repository.
 4. **Establish correctness first.** Replay the recorded pipeline repeatedly.

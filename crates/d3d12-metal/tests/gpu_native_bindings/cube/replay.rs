@@ -69,6 +69,7 @@ fn projected_capture() {
         .env_remove("PORT_SHADER_FINGERPRINT")
         .env_remove("PORT_D3D12_DISPATCH_CAPTURE")
         .env_remove("PORT_D3D12_DISPATCH_TRIGGER")
+        .env_remove("PORT_D3D12_DISPATCH_GROUPS")
         .env_remove("PORT_D3D12_DISPATCH_RECIPE");
         if compiler == "msc" {
             cmd.env("PORT_D3D12_DISPATCH_CAPTURE", &file)

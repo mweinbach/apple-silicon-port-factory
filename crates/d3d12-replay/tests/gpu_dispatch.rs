@@ -284,6 +284,7 @@ fn isolated(exe: impl AsRef<Path>, dir: &Path) -> Command {
         .env_remove("PORT_D3D12_DISPATCH_TRIGGER")
         .env_remove("PORT_D3D12_DISPATCH_TEXTURE_SUBSET")
         .env_remove("PORT_D3D12_DISPATCH_RECIPE")
+        .env_remove("PORT_D3D12_DISPATCH_GROUPS")
         .env_remove("PORT_D3D12_DISPATCH_INDEX");
     cmd
 }
@@ -309,11 +310,17 @@ fn record(case: &str, file: &Path) {
         })
         .unwrap();
     } else {
-        support::record(if case == "disabled-offset" { "views-offset" } else { case }).unwrap();
+        let fixture = match case {
+            "disabled-offset" => "views-offset",
+            "invalid-grid" => "table",
+            _ => case,
+        };
+        support::record(fixture).unwrap();
     }
     let result = wait_for_capture(Duration::from_secs(30));
     let rejection = match case {
         "disabled" | "disabled-offset" => Some("disabled"),
+        "invalid-grid" => Some("PORT_D3D12_DISPATCH_GROUPS"),
         "native-live" => Some("reference capture needs"),
         "mutate" | "late-array" => Some("changed between recording"),
         "late-origin" | "raw-origin" => Some("D3D description changed between recording and submission"),
@@ -628,7 +635,7 @@ fn verify(case: &str, file: &Path) {
     let s = Snapshot::load(file).unwrap();
     let views = matches!(case, "views" | "views-offset");
     let stat = case == "static";
-    assert_eq!(s.identity.dispatch_index, if case == "views" { 0 } else { 1 });
+    assert_eq!(s.identity.dispatch_index, if views { 0 } else { 1 });
     if let Some(depth_case) = support::depth::Case::named(case) {
         assert_eq!(s.dxil, support::depth::shader(depth_case));
         assert_eq!(s.root_signature, support::depth::root(depth_case).to_rts0());
@@ -806,6 +813,7 @@ fn dispatch_round_trip() {
     for case in [
         "disabled",
         "disabled-offset",
+        "invalid-grid",
         "native-live",
         "table",
         "static",
@@ -839,10 +847,17 @@ fn dispatch_round_trip() {
                 cmd.env("PORT_SHADER_COMPILER", "native")
                     .env("METAL_IRCONVERTER_DYLIB", dir.join("absent.dylib"));
             }
-            if case == "views" {
-                cmd.env("PORT_D3D12_DISPATCH_TRIGGER", dir.join("start-views"))
+            if matches!(case, "views" | "views-offset") {
+                cmd.env("PORT_D3D12_DISPATCH_RECIPE", format!("{:032x}", recipe(false, true)))
                     .env("PORT_D3D12_DISPATCH_INDEX", "0");
-                cmd.env("PORT_D3D12_DISPATCH_RECIPE", format!("{:032x}", recipe(false, true)));
+                if case == "views" {
+                    cmd.env("PORT_D3D12_DISPATCH_TRIGGER", dir.join("start-views"));
+                } else {
+                    // Only the second grid and its updated root words qualify.
+                    cmd.env("PORT_D3D12_DISPATCH_GROUPS", "2,1,1");
+                }
+            } else if case == "invalid-grid" {
+                cmd.env("PORT_D3D12_DISPATCH_GROUPS", "2,1");
             }
         }
         eprintln!("{case} recording\n{}", checked(&mut cmd));

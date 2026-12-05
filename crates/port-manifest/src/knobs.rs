@@ -2076,6 +2076,15 @@ pub const KNOBS: &[KnobSpec] = &[
         crates: &["d3d12-metal", "d3d12-replay"],
     },
     KnobSpec {
+        name: "PORT_D3D12_DISPATCH_GROUPS",
+        aliases: &[],
+        kind: KnobType::String,
+        default: "",
+        description: "Restrict direct dispatch capture to exact decimal group counts X,Y,Z before counting occurrences.",
+        affects_aot_key: false,
+        crates: &["d3d12-metal", "d3d12-replay"],
+    },
+    KnobSpec {
         name: "PORT_D3D12_DISPATCH_INDEX",
         aliases: &[],
         kind: KnobType::U64,

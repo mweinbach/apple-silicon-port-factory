@@ -41,6 +41,7 @@ struct Recorder {
     dest: PathBuf,
     subset: Option<subset::Selection>,
     recipe: Option<u128>,
+    groups: Option<[u32; 3]>,
     index: u64,
     phase: AtomicU8,
     catalog: Mutex<Catalog>,
@@ -67,6 +68,26 @@ fn config() -> &'static Result<Option<Recorder>, String> {
     })
 }
 
+fn parse_groups(value: &str) -> Result<[u32; 3], &'static str> {
+    const INVALID: &str = "PORT_D3D12_DISPATCH_GROUPS needs three positive decimal counts X,Y,Z";
+    let mut parts = value.split(',');
+    let mut groups = [0; 3];
+    for axis in &mut groups {
+        let part = parts.next().ok_or(INVALID)?;
+        if !part.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(INVALID);
+        }
+        *axis = part.parse().map_err(|_| INVALID)?;
+        if *axis == 0 {
+            return Err(INVALID);
+        }
+    }
+    if parts.next().is_some() {
+        return Err(INVALID);
+    }
+    Ok(groups)
+}
+
 impl Recorder {
     fn from_env() -> Result<Option<Self>, String> {
         let Some(file) = std::env::var_os("PORT_D3D12_DISPATCH_CAPTURE").filter(|v| !v.is_empty()) else {
@@ -90,6 +111,10 @@ impl Recorder {
                 u128::from_str_radix(&s, 16).map_err(|_| "invalid PORT_D3D12_DISPATCH_RECIPE")
             })
             .transpose()?;
+        let groups = option("PORT_D3D12_DISPATCH_GROUPS")?
+            .as_deref()
+            .map(parse_groups)
+            .transpose()?;
         let index = option("PORT_D3D12_DISPATCH_INDEX")?
             .unwrap_or_else(|| "0".into())
             .parse()
@@ -109,6 +134,9 @@ impl Recorder {
                 format_args!("counting starts when {} exists", path.display()),
             );
         }
+        if let Some(grid) = groups {
+            report(log::Level::Info, format_args!("matching direct dispatch group counts {grid:?}"));
+        }
         report(
             log::Level::Info,
             format_args!("waiting for matching direct dispatch {index} -> {}", dest.display()),
@@ -118,6 +146,7 @@ impl Recorder {
             dest,
             subset,
             recipe,
+            groups,
             index,
             phase: AtomicU8::new(COLLECT),
             catalog: Mutex::new(Catalog {
@@ -845,6 +874,10 @@ pub(crate) fn begin(
     groups: [u32; 3],
 ) -> Option<Arc<Copies>> {
     let recorder = active()?;
+    // A different grid must neither arm the trigger nor consume an occurrence.
+    if recorder.groups.is_some_and(|required| groups != required) {
+        return None;
+    }
     let mut catalog = {
         let mut c = recorder.catalog.lock().unwrap();
         if recorder.phase.load(Ordering::Relaxed) != COLLECT {
@@ -1067,6 +1100,17 @@ pub(crate) fn begin(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dispatch_groups_are_exact_positive_decimal_counts() {
+        assert_eq!(parse_groups("1,23,004").unwrap(), [1, 23, 4]);
+        for bad in [
+            "", "1", "1,2", "1,2,3,4", "1,,3", "1,2,", "0,2,3", "1,+2,3", "1,2,-3",
+            "1, 2,3", "1,2,4294967296",
+        ] {
+            assert!(parse_groups(bad).is_err(), "accepted {bad:?}");
+        }
+    }
 
     #[test]
     fn address_ownership_changes_at_exact_half_open_boundaries() {

@@ -187,6 +187,7 @@ fn precision_round_trip() {
             .env("PORT_PSO_MANIFEST", "0")
             .env("PORT_SHADER_MANIFEST", "0")
             .env_remove("PORT_D3D12_DISPATCH_CAPTURE")
+            .env_remove("PORT_D3D12_DISPATCH_GROUPS")
             .env_remove("PORT_D3D12_DISPATCH_RECIPE");
         if action != "verify" {
             let file = if action == "equal" { "equal.pfd" } else { "fixture.pfd" };

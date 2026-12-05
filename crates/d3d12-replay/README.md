@@ -33,7 +33,8 @@ environment works with a built runner. Set these options **before startup**.
 | --- | --- |
 | `PORT_D3D12_DISPATCH_CAPTURE` | New output path. Unset or empty disables all recording. |
 | `PORT_D3D12_DISPATCH_RECIPE` | Optional full 32-hex-digit portable compute recipe key from the PSO manifest or pass report. |
-| `PORT_D3D12_DISPATCH_INDEX` | Zero-based occurrence **after** filtering by recipe, default 0. |
+| `PORT_D3D12_DISPATCH_GROUPS` | Optional exact dispatch size, written as three positive decimal group counts `X,Y,Z`. These are the arguments to `Dispatch`. |
+| `PORT_D3D12_DISPATCH_INDEX` | Zero-based occurrence **after** filtering by recipe and group counts, default 0. |
 | `PORT_D3D12_DISPATCH_TRIGGER` | Optional path to a separate regular file. Counting starts when a matching dispatch first sees that file. |
 | `PORT_D3D12_DISPATCH_TEXTURE_SUBSET` | Optional [explicit texture selection](TEXTURE_SUBSET.md) for one indexed Texture2D SRV declaration. Replay with omissions requires `--native` and a successful GPU guard report. |
 
@@ -53,6 +54,14 @@ Choose a different index or recipe on the next run.
 For discovery, set `RUST_LOG=info,dispatch_capture=debug` and select a large
 index during a short run. The debug log lists matching indices, recipe keys,
 entries and groups up to selection. Then record the desired occurrence.
+
+For example, a renderer can dispatch the same pipeline at several
+resolutions. To record the second call with an 8 by 8 by 32 grid, set
+`PORT_D3D12_DISPATCH_GROUPS=8,8,32` and `PORT_D3D12_DISPATCH_INDEX=1`.
+Use the recipe filter too if several pipelines have that grid. Calls that
+fail either filter leave the trigger and count alone. An empty group
+filter accepts every grid. A malformed one disables the recording and
+logs an error. The snapshot still contains the actual three counts.
 
 Wait for the new file or `[dispatch capture] wrote` in the runner log before
 stopping the process. Some guests redirect stderr. Publication follows
@@ -326,7 +335,8 @@ Xcode Metal tools. Use fresh output paths on each invocation.
 
 ```sh
 export MTL_DEBUG_LAYER=1
-unset PORT_D3D12_DISPATCH_CAPTURE PORT_D3D12_DISPATCH_RECIPE PORT_D3D12_DISPATCH_INDEX PORT_D3D12_DISPATCH_TRIGGER
+unset PORT_D3D12_DISPATCH_CAPTURE PORT_D3D12_DISPATCH_RECIPE PORT_D3D12_DISPATCH_GROUPS
+unset PORT_D3D12_DISPATCH_INDEX PORT_D3D12_DISPATCH_TRIGGER
 unset PORT_SHADER_COMPILER PORT_SHADER_BACKEND PORT_SHADER_FINGERPRINT
 export PORT_SHADER_CACHE="$CARGO_TARGET_DIR/dispatch/shaders"
 export PORT_PSO_CACHE="$CARGO_TARGET_DIR/dispatch/pso"

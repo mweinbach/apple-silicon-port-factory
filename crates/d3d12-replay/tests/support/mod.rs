@@ -338,7 +338,10 @@ pub fn record_with_trigger(case: &str, after_first: impl FnOnce()) -> Result<(),
     l.copy_buffer(&out, 0, &init, 0, n as u64).unwrap();
     l.barrier();
     l.dispatch(0, 1, 1).unwrap();
-    l.dispatch(groups, 1, 1).unwrap();
+    // The views shader bounds checks each lane. An extra group changes the
+    // grid without changing the seven writes or the counter before capture.
+    let first_groups = if case == "views-offset" { groups + 1 } else { groups };
+    l.dispatch(first_groups, 1, 1).unwrap();
     after_first();
     l.barrier();
     l.copy_buffer(&out, 0, &init, 0, n as u64).unwrap();
