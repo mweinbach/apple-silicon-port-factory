@@ -6,7 +6,7 @@ use super::record::Check;
 use crate::{
     format,
     metal::resource::{mtl_tex_id, unpack_swizzle, Resource, SWIZZLE_IDENTITY},
-    types::dim,
+    types::{dim, resource_flags},
 };
 use dxil_metal::{
     native_dxil::{Binding, ResourceKind},
@@ -31,6 +31,14 @@ fn components(dxgi: u32) -> &'static [u32] {
     }
 }
 
+// Both cases require the exact retained Metal source of a single-mip UAV.
+// Keep the two permissions separate, including for overlap checks.
+#[derive(Debug, PartialEq)]
+pub(super) enum QualifiedUav {
+    ReadWrite(u64),
+    UnormStore(u64),
+}
+
 // Called after the ordinary UAV checks, including usage, the 2D plane
 // and the 3D W range. A volume mip has one Metal slice. D3D's FirstWSlice
 // must be zero and WSize must cover its entire depth (or be UINT_MAX).
@@ -41,12 +49,17 @@ pub(super) fn source(
     dxgi: u32,
     ty: Texture,
     mip: u32,
-) -> Option<u64> {
-    if components(dxgi).is_empty()
-        || r.desc.Format != dxgi
-        || r.desc.SampleCount != 1
-        || r.desc.SampleQuality != 0
+) -> Option<QualifiedUav> {
+    let qualify = if dxgi == 10 && ty == Texture::Type2D
+        && r.desc.Flags & resource_flags::ALLOW_DEPTH_STENCIL == 0
     {
+        QualifiedUav::UnormStore
+    } else if !components(dxgi).is_empty() {
+        QualifiedUav::ReadWrite
+    } else {
+        return None;
+    };
+    if r.desc.Format != dxgi || r.desc.SampleCount != 1 || r.desc.SampleQuality != 0 {
         return None;
     }
     let dimension = match (ty, r.desc.Dimension, r.desc.DepthOrArraySize) {
@@ -101,7 +114,7 @@ pub(super) fn source(
         && view.width() == (t.width() >> mip).max(1)
         && view.height() == (t.height() >> mip).max(1)
         && view.depth() == (t.depth() >> mip).max(1))
-    .then_some(id)
+    .then_some(qualify(id))
 }
 
 fn verified(identity: &str, tier: Tier, producer: ShaderProducer, stage: ShaderStage) -> bool {
