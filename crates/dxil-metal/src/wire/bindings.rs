@@ -10,7 +10,7 @@ use crate::{
         mip, Binding as B, ResourceKind as K,
     },
     root_signature::flags,
-    DescriptorRangeType, Error, ShaderProducer,
+    DescriptorRangeType, Error, ShaderProducer, ShaderStage,
 };
 
 // Keep v1 singleton records readable. A new tag makes older consumers
@@ -85,7 +85,32 @@ const DXIL_PACKED_FILTER: u8 = 19;
 const PACKED_IMAGE: u8 = 22;
 const WITH_FLOOR: u32 = 1 << 8;
 
-fn packed_param(e: &il::ResourceAccess) -> u32 {
+// Exactly the plans outside the old wire contract must name their stage
+// above the floor bit, on every floor image and in its complemented copy.
+// Old readers reject these as unknown components. Preserve the spelling
+// (and the permissions) of all previously valid plans on re-export.
+fn floor_stage(stage: ShaderStage, rows: &[il::ResourceAccess]) -> u32 {
+    let extended = rows.iter().any(|a| {
+        !a.heap_lod_samplers.is_empty()
+            && (stage != ShaderStage::Fragment
+                || matches!(a.binding, B::Heap { .. })
+                    && a.heap_lod_samplers.iter().any(|&i| {
+                        rows.get(i as usize).is_some_and(|s| {
+                            matches!(
+                                s.sampler_lod,
+                                il::SamplerLod::Explicit | il::SamplerLod::Gradient
+                            )
+                        })
+                    }))
+    });
+    if extended {
+        stage.to_raw()
+    } else {
+        0
+    }
+}
+
+fn packed_param(e: &il::ResourceAccess, stage: u32) -> u32 {
     let shape = match e.kind {
         K::Texture1d { .. } => 1,
         K::Texture2d { .. } => 2,
@@ -106,7 +131,7 @@ fn packed_param(e: &il::ResourceAccess) -> u32 {
     if e.heap_lod_samplers.is_empty() {
         shape
     } else if e.packed_samplers.as_deref() == Some(&*e.heap_lod_samplers) {
-        shape | WITH_FLOOR
+        shape | WITH_FLOOR | (stage << 9)
     } else {
         0
     }
@@ -241,7 +266,7 @@ fn get_group(r: &mut Reader<'_>) -> Result<Option<Guard>, Error> {
     }))
 }
 
-pub(super) fn put(w: &mut Writer, bindings: &NativeBindings) {
+pub(super) fn put(w: &mut Writer, stage: ShaderStage, bindings: &NativeBindings) {
     match bindings {
         NativeBindings::Sm13(meta) => {
             w.u8(SM13_V1);
@@ -249,6 +274,7 @@ pub(super) fn put(w: &mut Writer, bindings: &NativeBindings) {
         }
         NativeBindings::OpenGl(meta) => meta.encode(w.u8(OPENGL_V1)),
         NativeBindings::Dxil(entries) => {
+            let floor_stage = floor_stage(stage, entries);
             let mut links = Writer::default();
             for (i, e) in entries.iter().enumerate() {
                 let states = e
@@ -261,7 +287,7 @@ pub(super) fn put(w: &mut Writer, bindings: &NativeBindings) {
                 if let Some(states) = states {
                     links.u64(i as u64).u64(states.len() as u64);
                     if e.packed_samplers.is_some() {
-                        links.u32(!packed_param(e));
+                        links.u32(!packed_param(e, floor_stage));
                     }
                     for &s in states {
                         // A damaged link must not redirect the proof to a
@@ -304,7 +330,9 @@ pub(super) fn put(w: &mut Writer, bindings: &NativeBindings) {
                     {
                         (0, 0)
                     }
-                    _ if e.packed_samplers.is_some() => (PACKED_IMAGE, packed_param(e)),
+                    _ if e.packed_samplers.is_some() => {
+                        (PACKED_IMAGE, packed_param(e, floor_stage))
+                    }
                     k if e.cube_samplers.is_some() && e.heap_lod_samplers.is_empty() => match k {
                         K::TextureCube { component: 9 } => (CUBE_IMAGE, 5),
                         K::TextureCubeArray { component: 9 } => (CUBE_IMAGE, 9),
@@ -468,6 +496,7 @@ fn dxil(
     row: usize,
     wrapper: Option<u8>,
     links: &mut Reader<'_>,
+    floor_stage: &mut Option<u32>,
 ) -> Result<il::ResourceAccess, Error> {
     let (class, space, register) = (class(r)?, r.u32()?, r.u32()?);
     let kind_tag = r.u8()?;
@@ -493,6 +522,12 @@ fn dxil(
                 return Err(bad("DXIL packed image shape"));
             }
             let floor = kind_tag == PACKED_IMAGE && param & WITH_FLOOR != 0;
+            let stage = param >> 9;
+            if (floor && floor_stage.replace(stage).is_some_and(|old| old != stage))
+                || (!floor && stage != 0)
+            {
+                return Err(bad("DXIL resource minimum stage"));
+            }
             if (n == 0 && (floor || !matches!(kind_tag, CUBE_IMAGE | PACKED_IMAGE)))
                 || n > links.remaining() / 8
             {
@@ -518,7 +553,7 @@ fn dxil(
                 heap_lod_samplers = states;
             }
             let component = if kind_tag == PACKED_IMAGE {
-                match (param & !WITH_FLOOR) >> 4 {
+                match (param >> 4) & 15 {
                     c @ (9 | 13 | 14) => c,
                     _ => return Err(bad("DXIL packed image component")),
                 }
@@ -779,7 +814,11 @@ fn dxbc(r: &mut Reader<'_>) -> Result<bc::Binding, Error> {
     })
 }
 
-pub(super) fn get(r: &mut Reader<'_>, producer: ShaderProducer) -> Result<NativeBindings, Error> {
+pub(super) fn get(
+    r: &mut Reader<'_>,
+    producer: ShaderProducer,
+    stage: ShaderStage,
+) -> Result<NativeBindings, Error> {
     let tag = r.u8()?;
     if tag == SM13_V1 && producer == ShaderProducer::NativeSm13 {
         return Ok(NativeBindings::Sm13(Box::new(
@@ -825,8 +864,9 @@ pub(super) fn get(r: &mut Reader<'_>, producer: ShaderProducer) -> Result<Native
         return Err(bad("binding record length"));
     }
     Ok(if tag != DXBC_V1 {
+        let mut stored_stage = None;
         let mut entries = (0..n)
-            .map(|i| dxil(r, tag, i, wrapper, &mut links))
+            .map(|i| dxil(r, tag, i, wrapper, &mut links, &mut stored_stage))
             .collect::<Result<Vec<_>, _>>()?;
         if tag == DXIL_INDEXED_RAW && !matches!(il::indexed_raw::contract(&entries), Ok(Some(_))) {
             return Err(bad("DXIL indexed raw contract"));
@@ -905,6 +945,7 @@ pub(super) fn get(r: &mut Reader<'_>, producer: ShaderProducer) -> Result<Native
         }
         if links.remaining() != 0
             || wrapper != link_tag(&entries)
+            || stored_stage.unwrap_or_default() != floor_stage(stage, &entries)
             || il::heap_lod::contract(&entries).is_err()
         {
             return Err(bad("DXIL resource minimum links"));
@@ -922,8 +963,12 @@ pub(super) fn get(r: &mut Reader<'_>, producer: ShaderProducer) -> Result<Native
 mod tests {
     use super::*;
 
+    fn put(w: &mut Writer, bindings: &NativeBindings) {
+        super::put(w, S::Fragment, bindings);
+    }
+
     fn decode(data: &[u8]) -> Result<NativeBindings, Error> {
-        get(&mut Reader::new(data), ShaderProducer::NativeDxil)
+        get(&mut Reader::new(data), ShaderProducer::NativeDxil, S::Fragment)
     }
 
     use crate::{wire, CompiledShader, ShaderReflection, ShaderStage as S, StageInfo};
@@ -1328,6 +1373,77 @@ mod tests {
         reject(bad);
         rows[2].sampler_lod = il::SamplerLod::Implicit;
         reject(rows);
+    }
+
+    #[test]
+    fn extended_minima_need_their_exact_stage_and_both_positive_links() {
+        let image = il::ResourceAccess {
+            kind: K::Texture2dArray { component: 9 },
+            binding: B::Heap { index: 0 },
+            space: u32::MAX,
+            register: u32::MAX,
+            flags: flags::RANGE_V1_0_DEFAULT_CBV_SRV_UAV,
+            nonuniform: false,
+            sampled: true,
+            ..table()
+        };
+        let sampler = il::ResourceAccess {
+            class: DescriptorRangeType::Sampler,
+            kind: K::Sampler,
+            sampled: false,
+            instruction_clamp: Some(false),
+            sampler_lod: il::SamplerLod::Gradient,
+            ..image.clone()
+        };
+        let mut rows = vec![image, sampler];
+        rows[0].packed_samplers = Some(Box::new([1]));
+        // An earlier direct gradient library can already name exactly
+        // the right sampler for packed filtering. It gains no floor.
+        let old = fragment(NativeBindings::Dxil(rows.clone()));
+        assert_eq!(round_trip(&old).unwrap(), old);
+        rows[0].heap_lod_samplers = Box::new([1]);
+        for lod in [il::SamplerLod::Gradient, il::SamplerLod::Explicit] {
+            rows[1].sampler_lod = lod;
+            let mut shader = fragment(NativeBindings::Dxil(rows.clone()));
+            assert_eq!(round_trip(&shader).unwrap(), shader);
+            shader.stage = S::Compute;
+            shader.reflection.stage = S::Compute;
+            shader.reflection.info = StageInfo::Compute {
+                threadgroup_size: [1; 3],
+            };
+            assert_eq!(round_trip(&shader).unwrap(), shader);
+            let mut w = Writer::default();
+            super::put(&mut w, S::Compute, shader.native_bindings.as_ref().unwrap());
+            assert!(decode(&w.buf).is_err(), "accepted another stage");
+            // Even removing the stage from BOTH the shape and its
+            // complement cannot make an old spelling authorize this pair.
+            let base = 9 + u64::from_le_bytes(w.buf[1..9].try_into().unwrap()) as usize;
+            for byte in [9 + 16 + 1, base + 9 + 13 + 1] {
+                w.buf[byte] ^= (S::Compute.to_raw() << 1) as u8;
+                assert!(get(
+                    &mut Reader::new(&w.buf),
+                    ShaderProducer::NativeDxil,
+                    S::Compute
+                )
+                .is_err());
+                assert!(decode(&w.buf).is_err());
+            }
+            let mut legacy = rows.clone();
+            legacy[0].packed_samplers = None;
+            assert!(round_trip(&fragment(NativeBindings::Dxil(legacy))).is_err());
+            shader.reflection.info = StageInfo::None;
+            shader.reflection.function_name = il::ray::ENTRY.into();
+            assert!(round_trip(&shader).is_err());
+        }
+        // Rebasing a second body must keep its own links even when a
+        // neighboring body happens to have identical access flags.
+        let mut joined = rows.clone();
+        il::packed_filter::append(&mut joined, rows.into_iter().map(Some)).unwrap();
+        assert_eq!(&*joined[2].heap_lod_samplers, &[3]);
+        assert_eq!(joined[2].packed_samplers.as_deref(), Some([3].as_slice()));
+        assert!(
+            il::packed_filter::append(&mut Vec::new(), [Some(joined[0].clone()), None]).is_err()
+        );
     }
 
     #[test]

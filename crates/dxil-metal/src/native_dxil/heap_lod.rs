@@ -1,4 +1,4 @@
-//! Per-image minima for ordinary pixel samples. A gather can share
+//! Per-image minima for ordinary samples. A gather can share
 //! the exact same access flags as a sample. Prove every handle use on the
 //! final IR and retain all sampler selections, even if they often coincide.
 use super::{
@@ -7,9 +7,7 @@ use super::{
     ir::{Op, Shader},
     Binding, ResourceAccess, ResourceKind as Kind, Result, SamplerLod,
 };
-use crate::{
-    root_signature::flags, DescriptorRangeType as Class, ShaderReflection, ShaderStage, StageInfo,
-};
+use crate::{root_signature::flags, DescriptorRangeType as Class, ShaderReflection, ShaderStage};
 use std::collections::BTreeSet;
 
 fn selection(a: &ResourceAccess) -> bool {
@@ -65,7 +63,9 @@ fn sampler(image: &ResourceAccess, a: &ResourceAccess) -> bool {
             | SamplerLod::BiasedGradient
             | SamplerLod::DimensionAware => true,
             SamplerLod::Explicit | SamplerLod::Gradient => {
-                matches!(image.binding, Binding::Table { .. })
+                // Before packed links, a direct image could only prove
+                // implicit samples. Preserve that restriction on reload.
+                matches!(image.binding, Binding::Table { .. }) || image.packed_samplers.is_some()
             }
             _ => false,
         }
@@ -87,11 +87,10 @@ pub(super) fn derive(ir: &Shader, plan: &mut Plan) {
             };
             let Some(states) = &mut uses[n] else { continue };
             let image = &plan.access[n];
-            let fixed = matches!(image.binding, Binding::Table { .. });
-            // Keep the original direct image contract. Fixed views retain
-            // all levels. Below the floor GetDimensions may return ordinary
-            // dimensions (D3D11.3 §22.4.14). A query supplies no link.
-            if fixed && operand == 0 && matches!(i.op, Op::Dx { opcode: 72, .. }) {
+            // Both paths retain all levels. GetDimensions must keep the
+            // view mip count and may return ordinary sizes below the floor
+            // (D3D11.3 §22.4.14). A query alone supplies no link.
+            if operand == 0 && matches!(i.op, Op::Dx { opcode: 72, .. }) {
                 continue;
             }
             // All four verified operations use texture::lod::emit. The
@@ -99,9 +98,9 @@ pub(super) fn derive(ir: &Shader, plan: &mut Plan) {
             // other consumer, including a gather on this handle, vetoes it.
             let sample = match i.op {
                 Op::Dx { opcode: 60, .. } => ir.undef(i.args[9]),
-                Op::Dx { opcode: 61, .. } => fixed && ir.undef(i.args[10]),
-                Op::Dx { opcode: 62, .. } => fixed,
-                Op::Dx { opcode: 63, .. } => fixed && ir.undef(i.args[15]),
+                Op::Dx { opcode: 61, .. } => ir.undef(i.args[10]),
+                Op::Dx { opcode: 62, .. } => true,
+                Op::Dx { opcode: 63, .. } => ir.undef(i.args[15]),
                 _ => false,
             };
             if operand == 0 && sample {
@@ -148,17 +147,26 @@ pub fn check_entry(
     if !rows.iter().any(|a| !a.heap_lod_samplers.is_empty()) {
         return Ok(());
     }
-    if stage != ShaderStage::Fragment
-        || reflection.stage != stage
-        || !matches!(
-            reflection.info,
-            StageInfo::LinkedFragment { .. }
-                | StageInfo::StandaloneFragment { .. }
-                | StageInfo::OrderedStandaloneFragment { .. }
-                | StageInfo::Fragment { .. }
-        )
-    {
-        return Err(invalid("resource minima require a fragment entry"));
+    if !super::packed_filter::ordinary_stage(stage, reflection) {
+        return Err(invalid("resource minimum entry stage mismatch"));
     }
-    contract(rows)
+    contract(rows)?;
+    if stage != ShaderStage::Fragment {
+        // No legacy pre-raster or compute library applied image floors.
+        // These stages only lower explicit levels and gradients. A stage
+        // with line or volume samples marks all samplers DimensionAware.
+        for a in rows.iter().filter(|a| !a.heap_lod_samplers.is_empty()) {
+            if a.packed_samplers.as_deref() != Some(&*a.heap_lod_samplers)
+                || !a.heap_lod_samplers.iter().all(|&i| {
+                    matches!(
+                        rows[i as usize].sampler_lod,
+                        SamplerLod::Explicit | SamplerLod::Gradient | SamplerLod::DimensionAware
+                    )
+                })
+            {
+                return Err(invalid("missing explicit resource minimum proof"));
+            }
+        }
+    }
+    Ok(())
 }

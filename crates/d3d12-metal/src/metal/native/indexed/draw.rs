@@ -33,11 +33,15 @@ pub(in crate::metal) fn record(
     image: Option<&[u8]>,
 ) -> Result<Option<u64>, String> {
     let dirs = directories(checks);
-    let project = checks
-        .iter()
-        .any(|c| cube::projection(c).is_some() || slice::projection(c).is_some())
-        || (checks.iter().any(|c| c.r32 == Some(r32::Access::Sample))
-            && checks.iter().any(|c| c.r32 == Some(r32::Access::Load)));
+    // A matching fixed view can still need a relative minimum, even in
+    // stages that cannot project a 2D view onto a different texture type.
+    let project = checks.iter().any(|c| {
+        cube::projection(c).is_some()
+            || slice::projection(c).is_some()
+            || matches!(c.access.binding, Binding::Table { .. })
+                && !c.access.heap_lod_samplers.is_empty()
+    }) || (checks.iter().any(|c| c.r32 == Some(r32::Access::Sample))
+        && checks.iter().any(|c| c.r32 == Some(r32::Access::Load)));
     if dirs.iter().all(Option::is_none) {
         if !project {
             return Ok(None);

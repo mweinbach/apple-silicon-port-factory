@@ -357,7 +357,7 @@ pub(crate) fn put_shader(w: &mut Writer, s: &CompiledShader) {
     put_reflection(w, &s.reflection);
     w.bytes(&s.metallib);
     if let Some(entries) = &s.native_bindings {
-        bindings::put(w, entries);
+        bindings::put(w, s.stage, entries);
     }
 }
 
@@ -368,7 +368,7 @@ pub(crate) fn get_shader(r: &mut Reader, key: u128) -> Result<CompiledShader, Er
     let producer = crate::ShaderProducer::decode(r.u8()?)?;
     let mut shader = get_shader_body(r, key, producer)?;
     if r.remaining() != 0 {
-        shader.native_bindings = Some(bindings::get(r, producer)?);
+        shader.native_bindings = Some(bindings::get(r, producer, shader.stage)?);
     }
     if matches!(shader.reflection.info, StageInfo::StandaloneFragment { .. })
         && (producer != crate::ShaderProducer::NativeDxil || shader.stage != ShaderStage::Fragment)

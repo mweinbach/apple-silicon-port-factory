@@ -439,10 +439,10 @@ fn compile(
     };
     if stage == ShaderStage::Compute {
         compute_guards(&ir, &mut plan);
-    } else if !ordered_routing && !opts.geometry_tessellation_emulation {
-        indexed::draw::derive(stage, &ir, &mut plan);
-    }
-    if stage == ShaderStage::Fragment {
+    } else {
+        if !ordered_routing && !opts.geometry_tessellation_emulation {
+            indexed::draw::derive(stage, &ir, &mut plan);
+        }
         heap_lod::derive(&ir, &mut plan);
     }
     let (msl, fragment_gradients) =
@@ -473,6 +473,9 @@ fn compute_guards(ir: &ir::Shader, plan: &mut bindings::Plan) {
     inactive::derive(ir, plan);
     // Preserve an existing, independently proved private argument.
     indexed::derive(ir, plan);
+    // Run after projections and guarded selections, including when
+    // reconstructing the complete plan from the original request.
+    heap_lod::derive(ir, plan);
 }
 
 // Translation (including early-return adapters) and both compute proof
