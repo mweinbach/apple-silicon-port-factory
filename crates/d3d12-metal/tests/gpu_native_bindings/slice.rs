@@ -94,11 +94,17 @@ enum Layout {
     SameSlot,
     Indexed,
     SameTable,
+    Mixed,
 }
 
 fn pipeline(layout: Layout, native: bool) -> Arc<GraphicsPipeline> {
     let indexed = matches!(layout, Layout::Indexed | Layout::SameTable);
-    let mut rows = vec![range(Class::Srv, 0, 0, 1, 2), range(Class::Srv, 2, 0, 1, 5)];
+    let mixed = matches!(layout, Layout::Mixed);
+    let mut rows = if mixed {
+        vec![range(Class::Srv, 7, 0, 1, 2)]
+    } else {
+        vec![range(Class::Srv, 0, 0, 1, 2), range(Class::Srv, 2, 0, 1, 5)]
+    };
     if matches!(layout, Layout::SameSlot) {
         rows.push(range(Class::Srv, 1, 0, 1, 2));
     }
@@ -113,7 +119,7 @@ fn pipeline(layout: Layout, native: bool) -> Arc<GraphicsPipeline> {
         },
         Param::DescriptorTable(rows),
     ];
-    if !matches!(layout, Layout::SameSlot) {
+    if !matches!(layout, Layout::SameSlot | Layout::Mixed) {
         params.push(Param::DescriptorTable(vec![range(Class::Srv, 1, 0, 1, 0)]));
     }
     if matches!(layout, Layout::Indexed) {
@@ -123,7 +129,9 @@ fn pipeline(layout: Layout, native: bool) -> Arc<GraphicsPipeline> {
     blend.RenderTarget[0].RenderTargetWriteMask = 15;
     let d = GraphicsDesc {
         vs: include_bytes!("../fixtures/single_slice.vs.dxil"),
-        ps: Some(if indexed {
+        ps: Some(if mixed {
+            include_bytes!("../fixtures/single_slice.mixed.dxil")
+        } else if indexed {
             include_bytes!("../fixtures/single_slice.checked.dxil")
         } else {
             include_bytes!("../fixtures/single_slice.ps.dxil")
@@ -142,7 +150,15 @@ fn pipeline(layout: Layout, native: bool) -> Arc<GraphicsPipeline> {
         dsv_format: 0,
         sample_count: 1,
     };
-    let p = Arc::new(GraphicsPipeline::new(signature(params, vec![]), &d, "one layer").unwrap());
+    let samplers = if mixed {
+        vec![StaticSampler {
+            filter: 0,
+            ..Default::default()
+        }]
+    } else {
+        vec![]
+    };
+    let p = Arc::new(GraphicsPipeline::new(signature(params, samplers), &d, "one layer").unwrap());
     let ps = p.ps.as_ref().unwrap();
     assert_eq!(ps.producer == ShaderProducer::NativeDxil, native);
     if native {
@@ -269,12 +285,44 @@ pub(super) fn run(q: &Queue, native: bool) {
             0,
         );
     }
+    // Same descriptor, different rules. Sampling clamps the floating layer.
+    // Loading an absent layer returns zero in all four *stored* channels.
+    let mixed = pipeline(Layout::Mixed, native);
+    let color = Box::new(colors_resource(q, [11., 22.]));
+    for layer in [0i32, 1, -1, 65536] {
+        let expected = if layer == 0 {
+            [11., 1., 22., 1.]
+        } else {
+            [11., 1., 0., 0.]
+        };
+        for project in [false, true] {
+            if project && !native {
+                continue;
+            }
+            set(2, &color, Some(&[2, 5, 0x1688, 0, 1, 1, 0, 1]));
+            let l = record(
+                &mixed,
+                [layer as u32, 0, (layer as f32).to_bits()],
+                false,
+                false,
+            );
+            if project {
+                set(2, &color, Some(&[2, 4, 0x1688, 0, 1, 1]));
+            }
+            submit(q, &l);
+            for row in read::<128>(&out).chunks_exact(64) {
+                assert_eq!(row[..16], expected.map(f32::to_bits).repeat(4));
+                assert!(row[16..].iter().all(|v| *v == GUARD));
+            }
+        }
+    }
     if !native {
         return;
     }
 
     // The first matching *2D* descriptor arrives after Close. Another
     // root must continue to see that very same heap slot as a 2D image.
+    set(2, &two, Some(TWO));
     let l = record(&p, [0, 1, 1], true, false);
     set(2, &one, None);
     check(&l, [48, 0, 0, 1], DIMS, PLAIN, 0);

@@ -1,7 +1,7 @@
 //! A 2D SRV at an array binding is a D3D dimension mismatch. Interpret
-//! an exact single image as a one-layer array for ordinary fragment loads.
-//! The shader still supplies its original integer layer. Metal read()
-//! handles out-of-range layers, including missing channels and swizzles.
+//! an exact single image as a one-layer array for ordinary fragment reads.
+//! The original load still checks its integer layer against the view.
+//! Sampling rounds and clamps its floating layer to the view instead.
 use super::record::Check;
 use crate::{
     format::{self, support1},
@@ -26,14 +26,17 @@ pub(super) fn eligible(c: &Check) -> bool {
         && a.root_index.is_none()
         && !a.nonuniform
         && a.read
-        && a.texel_load
-        && !a.sampled
+        && (a.texel_load || a.sampled)
         && !a.comparison
         && !a.write
         && !a.atomic
         && !a.counter
         && !a.globally_coherent
         && !a.raster_ordered
+}
+
+pub(super) fn compatible(c: &Check, dxgi: u32) -> bool {
+    eligible(c) && (!c.access.sampled || format::support(dxgi).0 & support1::SHADER_SAMPLE != 0)
 }
 
 // Check the original D3D description before accepting a physical 2D

@@ -381,7 +381,7 @@ impl Check {
                 },
             ) if exact.is_some() && aliases.tables.is_some()
                 && ((*ty == Texture::TypeCubeArray && super::cube::eligible(self))
-                    || (*ty == Texture::Type2D && super::slice::eligible(self))) =>
+                    || (*ty == Texture::Type2D && super::slice::compatible(self, *dxgi))) =>
             {
                 format(self, kind.texture_component().unwrap(), *dxgi, false, false)?;
                 let id = keep.retype(
