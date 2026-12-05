@@ -222,6 +222,7 @@ unsafe fn descriptor_access(info: &VkDeviceCreateInfo, whole: bool) -> Result<()
             | 1_000_207_000 // timeline semaphores
             | 1_000_221_000 // scalar block layout
             | 1_000_241_000 // separate depth/stencil layouts
+            | 1_000_267_000 | 1_000_377_000 | 1_000_381_000 // extended dynamic state, color writes
             | 1_000_314_007 // synchronization2
             | 1_000_325_000 // explicit workgroup initializers checked by compiler
             | 1_000_413_000 | 1_000_470_000 // maintenance4 and maintenance5

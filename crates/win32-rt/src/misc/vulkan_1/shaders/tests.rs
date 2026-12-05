@@ -301,6 +301,32 @@ fn replay_checks_the_exact_module_bytes_and_refuses_serialized_source() {
 }
 
 #[test]
+fn direct_dynamic_state_checks_precede_ignored_graphics_pointers() {
+    // All the other state pointers are intentionally absent. The bridge
+    // must classify the dynamic state before trying to interpret any of them.
+    for state in [1_000_267_001, 1_000_267_002, 1_000_377_001, 1_000_352_000] {
+        let dynamic = Dynamic {
+            header: Header {
+                ty: 27,
+                next: ptr::null(),
+            },
+            flags: 0,
+            count: 1,
+            states: &state,
+        };
+        let mut ci: Graphics = unsafe { std::mem::zeroed() };
+        ci.dynamic = &dynamic;
+        assert!(unsafe { render::ordinary_dynamic(&ci, false) }.is_err());
+        if state == 1_000_267_001 {
+            assert!(unsafe { render::ordinary_dynamic(&ci, true) }.is_ok());
+        } else {
+            let err = unsafe { render::graphics(0, &ci, ptr::null()) }.unwrap_err();
+            assert!(err.to_string().contains("extended dynamic state"));
+        }
+    }
+}
+
+#[test]
 fn pass_snapshots_follow_reference_indices_and_refuse_unmodeled_subpasses() {
     let header = |ty| Header {
         ty,
