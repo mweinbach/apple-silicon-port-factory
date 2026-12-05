@@ -123,6 +123,7 @@ fn env_for_guest(cmd: &mut Command, home: &Path) {
         .env("RUST_LOG", "warn,vulkan=info")
         .env("MTL_DEBUG_LAYER", "1")
         .env("MTL_SHADER_VALIDATION", "1")
+        .env("MTL_SHADER_VALIDATION_REPORT_TO_STDERR", "1")
         .env("MVK_CONFIG_LOG_LEVEL", "3")
         .env("MVK_CONFIG_PERFORMANCE_TRACKING", "1")
         .env("MVK_CONFIG_ACTIVITY_PERFORMANCE_LOGGING_STYLE", "2");
@@ -163,6 +164,7 @@ fn isolated(dir: &Path, app: &Path, home: &str, binary: &Path) -> Command {
             (regex #"/(xcrun|xcodebuild|metal|metal-tt|metallib|metal-ar|metal-shaderconverter|dxil-metald|dxil-metal|vulkan-store|dxc|spirv-[^/]+|glslangValidator|glslc)$"))
     "#).arg(binary)
         // These must never redirect or re-enable translation.
+        .env("PORT_GAME_DIR", dir.join("wrong-game"))
         .env("PORT_VULKAN_SHADER_MODE", "capture")
         .env("PORT_VULKAN_SHADER_STORE", dir.join("wrong-store"))
         .env("PORT_VULKAN_DYLIB", dir.join("missing.dylib"))
@@ -196,15 +198,17 @@ fn count(log: &str, event: &str) -> usize {
         .unwrap()
 }
 
-fn readbacks(log: &str, graphics: bool) {
+fn readbacks(log: &str, graphics: bool, gpu_validation: bool) {
     for marker in [
         "STATIC_IMPORT_OK",
         "DYNAMIC_LOAD_OK",
         "STORE_BEFORE_SHADERS",
         "Metal API Validation Enabled",
-        "Metal GPU Validation Enabled",
     ] {
         assert!(log.contains(marker), "missing {marker}");
+    }
+    if gpu_validation {
+        assert!(log.contains("Metal GPU Validation Enabled"));
     }
     for layout in 0..2 {
         for spec in 0..2 {
@@ -241,8 +245,8 @@ fn readbacks(log: &str, graphics: bool) {
     }
 }
 
-fn direct_readbacks(log: &str, graphics: bool) {
-    readbacks(log, graphics);
+fn direct_readbacks(log: &str, graphics: bool, gpu_validation: bool) {
+    readbacks(log, graphics, gpu_validation);
     assert!(log.contains("DISABLE_OPTIMIZATION_REJECTED"));
     assert!(!log.contains("DISABLE_OPTIMIZATION_FORWARDED"));
     if graphics {
@@ -271,6 +275,17 @@ enum Driver {
     Stock,
     Metadata,
     Offline,
+    OfflineArguments,
+}
+
+impl Driver {
+    fn offline(self) -> bool {
+        matches!(self, Self::Offline | Self::OfflineArguments)
+    }
+
+    fn arguments(self) -> bool {
+        self == Self::OfflineArguments
+    }
 }
 
 fn check_app(
@@ -282,7 +297,7 @@ fn check_app(
     combined: bool,
 ) {
     let graphics = driver != Driver::Stock;
-    let offline = driver == Driver::Offline;
+    let offline = driver.offline();
     let name = if combined { "combined" } else { "vulkan" };
     let evidence = dir.join(name);
     fs::create_dir(&evidence).unwrap();
@@ -291,6 +306,7 @@ fn check_app(
     let package = Package::verify(&contents, Path::new("guest.exe")).unwrap();
     assert_eq!(package.has_direct3d, combined);
     assert_eq!(package.abi.metadata_version != 0, graphics);
+    assert_eq!(package.abi.argument_buffers, driver.arguments());
     package.store.verify_capture(capture).unwrap();
     // Reproduce offline on this same builder. No compilation in any verifier
     // or player run below.
@@ -321,7 +337,14 @@ fn check_app(
     );
     assert!(verify.contains("vulkan_startup") && verify.contains(&package.id));
     let launch = launcher(app);
-    let run = |home: &str| isolated(dir, app, &format!("{name}-{home}"), &launch);
+    let run = |home: &str| {
+        let mut cmd = isolated(dir, app, &format!("{name}-{home}"), &launch);
+        cmd.env(
+            "MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS",
+            if driver.arguments() { "0" } else { "1" },
+        );
+        cmd
+    };
     let preflight = record(
         &evidence,
         "preflight",
@@ -330,8 +353,21 @@ fn check_app(
     );
     assert!(preflight.contains(&package.id));
     assert!(verify.contains(&format!("sealed_utilities_v1={offline}")));
-    let log = record(&evidence, "play", &mut run("play"), None);
-    direct_readbacks(&log, graphics);
+    assert!(preflight.contains("Metal API Validation Enabled"));
+    assert!(preflight.contains("Metal GPU Validation Enabled"));
+    // On macOS 27.3 GPU instrumentation serializes a thin device image
+    // during MTL4 archive preparation. Keep API validation and strict
+    // archive checks here, then exercise the guest with both layers below.
+    let prepare = |home: &str| {
+        let mut cmd = run(home);
+        if combined {
+            cmd.env_remove("MTL_SHADER_VALIDATION")
+                .env_remove("MTL_SHADER_VALIDATION_REPORT_TO_STDERR");
+        }
+        cmd
+    };
+    let log = record(&evidence, "play", &mut prepare("play"), None);
+    direct_readbacks(&log, graphics, !combined);
     assert!(log.contains(&format!(
         "PORT_VK_PACKAGE active package={} mode=cache-only sealed_utilities_v1={offline} driver={}",
         package.id,
@@ -365,26 +401,43 @@ fn check_app(
     assert_eq!(count(source_log, LOAD), 0);
     assert!(!dir.join("wrong-store").exists());
     if combined {
-        record(
+        let warm = record(
             &evidence,
             "warm",
-            run("d3d").args(["--prewarm-shaders", "--json"]),
+            prepare("d3d").args(["--prewarm-shaders", "--json"]),
             None,
         );
+        assert!(warm.contains("Metal API Validation Enabled") && !warm.contains("flush failed"));
+        let built = port_factory::pso_prewarm::parse_runner_prewarm_json(
+            &fs::read_to_string(evidence.join("warm.stdout")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(built.shader_backend, "cache-only");
+        assert!(built.pso_total > 0 && built.utility_pipelines > 0);
+        assert_eq!(built.pso_failed, 0);
+        assert_eq!(built.tier1_failed, 0);
+        assert_eq!(built.tier1_new_compiles, 0);
         let replay = record(
             &evidence,
             "strict",
-            run("d3d").args(["--verify-pso-cache", "--json"]),
+            prepare("d3d").args(["--verify-pso-cache", "--json"]),
             None,
         );
         let stats = port_factory::pso_prewarm::parse_runner_prewarm_json(
             &fs::read_to_string(evidence.join("strict.stdout")).unwrap(),
         )
         .unwrap();
-        assert!(replay.contains("cache-only"));
+        assert!(replay.contains("Metal API Validation Enabled"));
+        assert_eq!(stats.shader_backend, "cache-only");
         assert!(stats.verify_passed && stats.verify_pso_hits > 0 && stats.verify_archive_hits > 0);
         assert_eq!(stats.verify_compiles, 0);
         assert_eq!(stats.verify_tier1_compiles, 0);
+        let gpu = record(&evidence, "play-gpu", &mut run("d3d"), None);
+        direct_readbacks(&gpu, graphics, true);
+        package.store.verify_links(gpu.as_bytes()).unwrap();
+        for event in [CONVERT, SOURCE, LOAD, LINK, "Read MSL from pipeline cache"] {
+            assert_eq!(count(&gpu, event), count(&log, event), "{event}");
+        }
     } else {
         record(
             &evidence,
@@ -406,7 +459,7 @@ fn check_app(
         fs::write(evidence.join("events.status"), status.to_string()).unwrap();
         assert!(status.success(), "inspect {}", trace.display());
         let events = fs::read_to_string(&trace).unwrap();
-        direct_readbacks(&events, graphics);
+        direct_readbacks(&events, graphics, true);
         let (startup, guest) = events.split_once("STORE_BEFORE_SHADERS").unwrap();
         assert_eq!(startup.matches(SOURCE).count(), count(&log, SOURCE));
         assert_eq!(startup.matches(LOAD).count(), usize::from(offline));
@@ -457,6 +510,53 @@ fn controls(dir: &Path, original: &Path) {
         cmd
     };
     record(dir, "direct", &mut direct(), None);
+    // On Darwin current_exe can name the link itself. Verify both entry
+    // points still find the exact package through links outside the app.
+    let alias = dir.join("linked-launcher");
+    symlink(&launch, &alias).unwrap();
+    record(
+        dir,
+        "linked-launcher",
+        isolated(dir, app, "linked-home", &alias).arg("--verify-vulkan-package"),
+        None,
+    );
+    let alias = dir.join("linked-runner");
+    symlink(&runner, &alias).unwrap();
+    record(
+        dir,
+        "linked-runner",
+        isolated(dir, app, "linked-home", &alias)
+            .arg("--manifest")
+            .arg(contents.join("Resources/game.toml"))
+            .arg("--game-dir")
+            .arg(contents.join("Resources/Game"))
+            .arg("--verify-vulkan-package"),
+        None,
+    );
+
+    // Invoke the ad hoc binaries directly for this control. The system
+    // sandbox wrapper can strip DYLD variables before they reach the app.
+    // The launcher clears the override. A direct runner checks dladdr even
+    // if dyld substituted a second, byte-identical copy with the same ABI.
+    let alternate = dir.join("private/alternate");
+    fs::create_dir(&alternate).unwrap();
+    fs::copy(contents.join(DRIVER), alternate.join("libMoltenVK.dylib")).unwrap();
+    for (tag, exe, expected) in [
+        ("launcher-driver-path", &launch, None),
+        (
+            "direct-driver-path",
+            &runner,
+            Some("cannot load the pinned MoltenVK driver"),
+        ),
+    ] {
+        let mut cmd = Command::new(exe);
+        env_for_guest(&mut cmd, &dir.join(tag));
+        cmd.env("DYLD_LIBRARY_PATH", &alternate)
+            .arg("--game-dir")
+            .arg(contents.join("Resources/Game"))
+            .arg("--verify-vulkan-package");
+        record(dir, tag, &mut cmd, expected);
+    }
     let other_target = if Store::open(&store).unwrap().target().min_os == (26, 0) {
         "macos-27.0"
     } else {
@@ -625,7 +725,7 @@ fn package(driver: Driver) {
     eprintln!("retaining {}", dir.display());
     let private = dir.join("private");
     fs::create_dir(&private).unwrap();
-    let deploy = if driver == Driver::Offline {
+    let deploy = if driver.offline() {
         inputs.join("sealed")
     } else {
         inputs.clone()
@@ -641,7 +741,10 @@ fn package(driver: Driver) {
         cmd.arg("--pe")
             .arg(private.join("guest.exe"))
             .env("PORT_VULKAN_DYLIB", inputs.join("driver.dylib"))
-            .env("MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS", "0");
+            .env(
+                "MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS",
+                if driver.arguments() { "1" } else { "0" },
+            );
         cmd
     };
     // Positive control for both the output oracle and the driver counters.
@@ -651,7 +754,7 @@ fn package(driver: Driver) {
         launch("reference-home").env("PORT_VULKAN_SHADER_MODE", "off"),
         None,
     );
-    readbacks(&reference, graphics);
+    readbacks(&reference, graphics, true);
     assert!(reference.contains("DISABLE_OPTIMIZATION_FORWARDED"));
     assert!(count(&reference, CONVERT) > 0 && count(&reference, SOURCE) > 1);
     let source_log = record(
@@ -662,7 +765,7 @@ fn package(driver: Driver) {
             .env("PORT_VULKAN_SHADER_STORE", &capture),
         None,
     );
-    direct_readbacks(&source_log, graphics);
+    direct_readbacks(&source_log, graphics, true);
     if graphics {
         assert_eq!(frame_hashes(&reference), frame_hashes(&source_log));
     }
@@ -690,7 +793,8 @@ fn package(driver: Driver) {
         cmd
     };
     let app = dir.join("Portable Vulkan.app");
-    let mut convert = build(&app, &private);
+    let built = dir.join("Build.app");
+    let mut convert = build(&built, &private);
     if driver == Driver::Offline {
         // Also cover standalone import and a payload targeting an earlier
         // Metal deployment than the enclosing macOS 27 application.
@@ -701,6 +805,7 @@ fn package(driver: Driver) {
         convert.arg("--vulkan-capture").arg(&capture);
     }
     record(&dir, "build", &mut convert, None);
+    fs::rename(&built, &app).unwrap();
     check_app(&dir, &app, &recorded, &source_log, driver, false);
     controls(&dir, &app);
     let store = app.join("Contents").join(ROOT).join(STORE);
@@ -849,4 +954,10 @@ fn signed_metadata_graphics() {
 #[ignore = "requires a capture-capable metadata driver and the offline utility driver"]
 fn signed_offline_graphics() {
     package(Driver::Offline)
+}
+
+#[test]
+#[ignore = "requires both metadata drivers and tier-2 Metal argument buffers"]
+fn signed_offline_argument_graphics() {
+    package(Driver::OfflineArguments)
 }

@@ -7,10 +7,10 @@ The default development package and live Vulkan passthrough remain available.
 
 The portable payload contains offline Metal libraries for **recorded stage
 groups** accepted by the live Vulkan bridge. Use a direct `vulkan-store`
-inventory here. Other offline program formats have separate consumers. A checked package can still encounter a new shader, layout, entry,
-specialization or render interface. Cache-only playback fails that request.
-Exercise the paths you intend to run, including settings and content changes,
-and retain the private originals so you can rebuild.
+inventory here. A checked package can still encounter a new shader, layout,
+entry, specialization or render interface. Cache-only playback fails that
+request. Exercise the intended paths, including settings and content
+changes, and retain the private originals so you can rebuild.
 
 ## Choose and retain your driver
 
@@ -34,8 +34,9 @@ driver, copy a Vulkan SDK or search the host for a substitute.
   source-capable metadata driver first. To build the offline variant, run
   `crates/dxil-metal/tools/moltenvk/build.sh --sealed NEW_DIRECTORY` explicitly.
   The helper fetches pinned upstream sources unless supplied local archives.
-  Supply the resulting dylib when packaging. Preflight reports its `portSealedUtilitiesMVK1` declaration.
-  Measure actual compilation and readbacks independently.
+  Supply the resulting dylib when packaging. Preflight reports its
+  `portSealedUtilitiesMVK1` declaration. Measure actual compilation and
+  readbacks independently.
 * Pass one UTF-8 `--moltenvk-notices` file for **that exact binary**. Combine
   applicable licenses, attribution, notices, modification statements and
   other required materials for MoltenVK and all included dependencies.
@@ -50,7 +51,8 @@ Keep capture, build, notices and evidence directories outside the game tree.
 The application copies that tree, including its original PE files, game data
 and shipped shaders. Review inputs for private material. Never commit those
 files or the output app. Only use trusted binaries and stores. Packaging and
-verification execute native code, including the supplied driver.
+verification execute native code, including the supplied driver. Keep the
+app unchanged while running it.
 
 ## Capture and build privately
 
@@ -74,10 +76,12 @@ PORT_VULKAN_SHADER_MODE=capture PORT_VULKAN_SHADER_STORE="$capture" \
 "$bin/vulkan-store" inspect "$capture"
 ```
 
-Stop capture before building. Inspect the application's outputs. The capture
-retains original SPIR-V privately and records which batches linked. A build
-rejects unlinked groups. A capture cannot establish coverage for paths you
-did not exercise. Do not credit unspecified source results as expected values.
+Stop capture before building. Inspect the application's outputs. A capture
+retains original SPIR-V privately and records which batches linked. The
+builder rejects unlinked groups. Keep track of the exact application build
+you captured. Its requests alone cannot attest which executable made them.
+Signing binds the selected executable. A capture establishes coverage only
+for the paths exercised. Do not count unspecified results as expected values.
 
 Choose one build path. To compile all captured groups offline while packaging
 a Vulkan-only application, run
@@ -119,8 +123,9 @@ The [portable compiler guide](PORTABLE_SHADER_COMPILERS.md) describes the
 Direct3D policy and optional device archive choices. Use its required macOS
 target for combined packaging. The previous `--with-moltenvk` switch selects
 a discovered passthrough runtime for the older profile. It cannot be combined
-with direct Vulkan packaging. A Vulkan-only app needs no Direct3D manifests
-and refuses Direct3D shader compilation.
+with direct Vulkan packaging. A Vulkan-only app needs no Direct3D manifests.
+It rejects Direct3D prewarm requests and cannot open a Direct3D
+`ShaderPipeline`. Package both inventories if the application uses both APIs.
 
 ## Verify the app and an actual run
 
@@ -128,9 +133,12 @@ The factory stages a sibling directory and verifies the signed result before
 publishing it. Run `bundle-verify` on a Mac with the developer Mach-O
 inspection tools. The signed launcher can run its own preflight without them.
 Local ad hoc signing is the default. Use the usual signing
-identity options if appropriate. Preserve nested signatures because changing
-the driver or runner bytes requires a new package. Verify the origin of any
-app you receive independently. Ad hoc validity alone establishes no publisher.
+identity options if appropriate. Preserve
+[nested signatures](https://developer.apple.com/library/archive/technotes/tn2206/_index.html)
+because changing the driver or runner bytes requires a new package. Verify
+the origin of any app you receive independently. Ad hoc validity alone
+establishes no publisher. Use the intact signed app. Copying its general
+runner out of the app loses the package policy.
 
 ```sh
 "$bin/port-factory" bundle-verify "$app" --full --json
@@ -150,10 +158,15 @@ deployment override on the player must match exactly. Leave it unset normally.
   directly. It uses the app-local driver and immutable cache-only mode even
   with different inherited Vulkan paths. It checks the loaded image and ABI.
   Unsupported DLL routing, damaged files and mismatched profiles fail.
+  Prefer the app launcher. A direct runner invoked through an external link
+  may need explicit paths to its bundled manifest and game directory.
 * The closed inventory is in `Contents/Resources/VulkanShaders/Store`, with
   `MoltenVK-notices.txt` beside it. There are no loose capture modules there.
   Ordinary startup validates the inventory. The explicit preflight also opens
   every exported Metal function on the default device and checks its kind.
+* The app reuses the general runner. Development code can remain linked.
+  The package pins execution to cache-only mode. It omits separate converter
+  tools. A stock driver can still contain its own shader conversion code.
 * The destination still needs a compatible Metal device, macOS graphics
   services and writable user storage. MoltenVK creates real Vulkan pipelines
   on that machine. An offline command library can remove the driver's own
@@ -196,6 +209,7 @@ work=$(mktemp -d)
 export PORT_TEST_MOLTENVK=1 PORT_TEST_VULKAN_STORE_OUT="$work"
 export PORT_TEST_VULKAN_STOCK_DYLIB="$stock"
 export MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1
+export MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1
 unset PORT_TEST_VULKAN_REPLAY_DYLIB
 guest() {
   PORT_VULKAN_DYLIB="$1" cargo test --locked -p port-loader --test vulkan_e2e \
@@ -224,8 +238,9 @@ install_inputs "$graphics_fixture/sealed" "$offline" "$offline_notices"
 The ignored tests in [bundle_cold_launch/vulkan.rs](../crates/port-factory/tests/bundle_cold_launch/vulkan.rs)
 are the only readers of `PORT_TEST_VULKAN_PACKAGE`. They need macOS
 `sandbox-exec`, signing and build tools, and a physical Metal device. The
-`incompatible` directories enable the alternate ABI rejection check. If you
-lack the offline utility driver, omit its install step and the last gate.
+`incompatible` directories supply the alternate driver for the ABI rejection
+check. If you lack the offline utility driver, omit its install step and the
+last two tests. The last test also needs tier-2 Metal argument buffers.
 
 ```sh
 export PORT_RUNNER="$bin/port-runner"
@@ -236,10 +251,23 @@ gate() {
 gate "$compute_fixture" signed_stock_compute
 gate "$graphics_fixture" signed_metadata_graphics
 gate "$graphics_fixture" signed_offline_graphics
+gate "$graphics_fixture" signed_offline_argument_graphics
 ```
 
-Each case keeps signed apps, hashes, statuses and raw diagnostics under its
-own new directory. The tests use fresh homes, block network, app writes,
+Each test prints and retains a private evidence directory. For an independent
+check, set `result` to that directory and use the same build tools to reproduce
+the libraries. This last comparison deliberately runs the offline compiler
+outside the playback process.
+
+```sh
+inventory="$result/Portable Vulkan.app/Contents/Resources/VulkanShaders/Store"
+"$bin/vulkan-store" verify "$inventory" --capture "$result/private/capture" \
+  --links "$result/vulkan/play.log"
+"$bin/vulkan-store" reproduce "$inventory" "$result/private/capture"
+```
+
+Each case moves the signed app and keeps hashes, statuses and diagnostics.
+The tests use fresh homes, block network, app writes,
 private capture reads and shader tools during playback, and inject conflicting
 paths and modes. Passthrough first confirms that the counters detect
 conversion. A second playback records both streams in order. The guest flushes
@@ -252,8 +280,54 @@ passthrough and direct capture on the same hardware. These comparisons are
 local observations. They do not impose cross-device equality on results that
 the source or graphics API leaves unspecified.
 
-The offline graphics case imports a standalone macOS 26.0 store into the
-macOS 27 app. The stock case also imports a store alongside Direct3D, verifies
-strict archive replay and exercises a real cache miss with an incomplete set
-of otherwise valid recorded batches. These checks cover the authored fixtures
-on the test machine. Test your actual content and destination separately.
+The first offline graphics case imports a standalone macOS 26.0 store into
+the macOS 27 app. The second builds a macOS 27.0 store with argument buffers
+and plays it with the opposite inherited setting. The stock case also imports
+a store alongside Direct3D, verifies strict archive replay and exercises a real
+cache miss with an incomplete set of otherwise valid recorded batches. The
+guest deliberately handles the missing batch. Check the rejected request and
+both null pipeline handles even if the process exits successfully.
+
+## What the signed tests measured
+
+On an M3 Ultra running macOS 27.3, the relocated ad hoc signed apps reported
+the following MoltenVK totals per device. Each row used the original Win64
+test executable. All rows had zero SPIR-V conversions and zero MSL reads
+from a pipeline cache. Every successful group matched the verified store.
+
+| Driver and guest | Store target | Linked groups | MSL source compiles | Library loads | Device pipeline builds |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Stock 1.4.0, compute | macOS 27 | 4 | 1 | 4 | 4 |
+| Metadata v1, compute and graphics | macOS 27 | 6 | 1 | 10 | 6 |
+| Offline utilities, compute and graphics | macOS 26 | 6 | 0 | 11 | 6 |
+| Offline utilities with tier-2 argument buffers, compute and graphics | macOS 27 | 6 | 0 | 11 | 6 |
+
+The one ordinary source compile occurred during device startup. Separate
+device-only measurements and ordered guest logs located it before any guest
+shader. The offline driver instead loaded one command library at startup.
+Graphics prepared two extra stages in the intentional rejected batch. Neither
+pipeline in that batch linked. Live direct capture measured five source
+compiles for compute and eleven with graphics. Ordinary passthrough also
+reported two and four SPIR-V conversions respectively. These controls show
+that the counters observed conversion when it occurred.
+
+All four dispatches matched the expected words. The two frame hashes on this
+machine were `0cb7f4c2e8f2b575` and `f7aaa5dccccc0b25`. The guest also
+checked individual pixel values. User caches began empty for cold launches.
+System graphics services and their internal caches remained available.
+These measurements establish the authored paths on this device. Exercise
+your own content and deployment separately.
+
+The Vulkan-only tests and all Vulkan preflights use both Metal API and GPU
+validation. Direct3D archive preparation has a separate instrumentation
+constraint on this OS. With GPU validation enabled, the same signed combined
+app produced a thin device image during preparation. The archive reader
+rejected it. Instrumented strict replay also reported an archive miss against
+a previously usable archive. Check diagnostics and strict replay even if a
+prewarm command exits successfully. The combined test keeps API validation
+on for cold launch, archive preparation and strict verification, then runs
+the Vulkan guest with both layers using that prepared cache. This test choice
+does not change application policy. Strict verification found the one
+Direct3D pipeline in the archive and all three shader requests in the cache,
+with zero new compiles. The subsequent Vulkan launch completed all four
+dispatches again.
