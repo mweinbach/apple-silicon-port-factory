@@ -95,7 +95,7 @@ fn both_producers() {
 
 // An authored SM5 token program. No converted high-level shader is
 // involved in either admission or the actual sampled bytes.
-fn tokens(dimension: u32) -> Vec<u8> {
+pub(in crate::packed_filter) fn tokens(dimension: u32) -> Vec<u8> {
     let mut b = Vec::new();
     let mut op = |code, args: &[u32]| legacy::inst(&mut b, code, args);
     op(0x406a, &[]); // raw buffers

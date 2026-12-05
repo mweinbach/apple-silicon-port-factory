@@ -7,6 +7,8 @@ mod cases;
 mod decode;
 #[path = "decoded/replay.rs"]
 mod replay;
+#[path = "decoded/routes.rs"]
+mod routes;
 #[path = "decoded/storage.rs"]
 mod storage;
 
@@ -135,6 +137,9 @@ fn weights(q: &Queue, producer: ShaderProducer) {
             wrong += bad;
         }
     }
+    if producer == ShaderProducer::Msc {
+        cache_checks(1);
+    }
     assert_eq!(wrong, 0, "source filtering mismatch");
 }
 
@@ -195,15 +200,7 @@ fn shapes(q: &Queue) {
 #[test]
 #[ignore = "physical Metal readbacks against exact source values"]
 fn physical() {
-    let q = Queue::new(ListType::Direct, "decoded float filtering").unwrap();
-    weights(&q, ShaderProducer::NativeDxil);
-    shapes(&q);
-    decode::run(&q);
-    storage::controls(&q);
-    storage::lines(&q, ShaderProducer::NativeDxil);
-    cases::run(&q, false);
-    cache_checks(7);
-    converters::assert_no_converters();
+    verified(false);
 }
 
 #[test]
@@ -298,10 +295,45 @@ fn previous() {
 #[test]
 #[ignore = "prefer-native shared heap layout, fresh native or cache-only process"]
 fn mixed() {
-    let q = Queue::new(ListType::Direct, "shared decoded views").unwrap();
-    weights(&q, ShaderProducer::NativeDxil);
-    shapes(&q);
-    storage::lines(&q, ShaderProducer::NativeDxil);
-    cases::run(&q, true);
-    cache_checks(7);
+    verified(true);
+}
+
+fn verified(mixed: bool) {
+    let q = Queue::new(ListType::Direct, "decoded float filtering").unwrap();
+    let run = || {
+        weights(&q, ShaderProducer::NativeDxil);
+        shapes(&q);
+        if !mixed {
+            decode::run(&q);
+            storage::controls(&q);
+        }
+        storage::lines(&q, ShaderProducer::NativeDxil);
+        cases::run(&q, mixed);
+        routes::run(&q);
+    };
+    let cached = env::var("PORT_SHADER_BACKEND").as_deref() == Ok("cache-only");
+    let instrumented = env::var("MTL_SHADER_VALIDATION").as_deref() == Ok("1");
+    let cache = d3d12_metal::metal::pipeline::pso_cache().unwrap();
+    // Instrumented PSOs cannot supply reusable Metal archives. Exercise
+    // the second cache in a separate API-validation-only process pair.
+    if cached && !instrumented {
+        // This loose cache has no packaged ExecuteIndirect library. Load
+        // the runtime utility source first and require its PSO to hit the
+        // archive too. All guest pipelines run under archive-only lookup.
+        d3d12_metal::metal::indirect::kernel().unwrap();
+        assert_eq!(cache.stats().archive_hits, 1);
+        dxil_metal::pso_cache::run_archive_only(run);
+        assert_eq!(cache.stats().compiles, 0);
+        assert!(cache.stats().archive_hits >= 12);
+    } else {
+        run();
+        if !instrumented {
+            cache.flush().unwrap();
+        }
+    }
+    eprintln!("{:?}", cache.stats());
+    cache_checks(12);
+    if !mixed && !cached {
+        converters::assert_no_converters();
+    }
 }

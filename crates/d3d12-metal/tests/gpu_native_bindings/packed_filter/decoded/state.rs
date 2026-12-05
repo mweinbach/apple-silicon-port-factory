@@ -244,6 +244,15 @@ pub(super) fn run(q: &Queue, mixed: bool) {
         let list = p.record(1);
         corrupt(&p, q, &list, &p.images, 2, 20);
         corrupt(&p, q, &list, &p.samplers, 0, 8);
+        // A structurally valid word for another three-channel view still
+        // cannot name the real image or authorize a private table copy.
+        let mut forged = before[0];
+        let other = (word & !255) | if fmt == 95 { 96 } else { 95 };
+        assert!(row.check_descriptor(&Slot::texture(1, 0., other)).is_ok());
+        forged[20..].copy_from_slice(&other.to_le_bytes());
+        put(&p.images, 2, forged);
+        p.reject(q, &list, "recorded write");
+        put(&p.images, 2, before[0]);
         p.sampler(
             0,
             SamplerDesc {
@@ -253,6 +262,14 @@ pub(super) fn run(q: &Queue, mixed: bool) {
             },
         );
         p.reject(q, &list, "sampler border color");
+        // Private table selection queries the failed managed write
+        // before ordinary admission inspects the cleared sampler slot.
+        let failure = if mixed {
+            "sampler creation failed"
+        } else {
+            "slot 0"
+        };
+        reject_reduction(&p, q, &list, failure);
 
         let l = indexed.dispatch(1, Some(&args));
         indexed.image(2, Some(&tex), &view);

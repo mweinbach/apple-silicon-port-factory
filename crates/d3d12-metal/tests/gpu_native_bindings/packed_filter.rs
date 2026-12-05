@@ -427,6 +427,22 @@ fn corrupt(p: &Probe, q: &Queue, l: &CommandList, h: &DescriptorHeap, i: usize, 
     put(h, i, slot);
 }
 
+fn reject_reduction(p: &Probe, q: &Queue, l: &CommandList, failed_write: &str) {
+    for filter in [0x115, 0x195] {
+        let desc = SamplerDesc { filter, ..state() };
+        let write = unsafe { sam::write(p.samplers.cpu_base, &desc) };
+        if d3d12_metal::metal::device().unwrap().apple10 {
+            write.unwrap();
+            p.reject(q, l, "unsupported sampler filter");
+        } else {
+            assert!(write.unwrap_err().contains("reduction requires Apple10"));
+            let slot = unsafe { (p.samplers.cpu_base as *const Entry).read_unaligned() };
+            assert_eq!(slot, [0; 24]);
+            p.reject(q, l, failed_write);
+        }
+    }
+}
+
 fn pairs(q: &Queue) {
     let source = image(q, dim::TEXTURE2D, [2, 1, 1], 1, |_, _, x, _, _| {
         [LOW, HIGH][x as usize]
@@ -483,19 +499,7 @@ fn pairs(q: &Queue) {
                 },
             );
             p.reject(q, &l, "MaxAnisotropy");
-            for filter in [0x115, 0x195] {
-                let desc = SamplerDesc { filter, ..state() };
-                let write = unsafe { sam::write(p.samplers.cpu_base, &desc) };
-                if d3d12_metal::metal::device().unwrap().apple10 {
-                    write.unwrap();
-                    p.reject(q, &l, "unsupported sampler filter");
-                } else {
-                    assert!(write.unwrap_err().contains("reduction requires Apple10"));
-                    let slot = unsafe { (p.samplers.cpu_base as *const Entry).read_unaligned() };
-                    assert_eq!(slot, [0; 24]);
-                    p.reject(q, &l, "slot 0");
-                }
-            }
+            reject_reduction(&p, q, &l, "slot 0");
             p.sampler(0, mixed);
             let got = p.read(q, &l);
             assert_eq!(got[0], half);

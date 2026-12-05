@@ -6,7 +6,7 @@ mod cases;
 #[path = "half/oracle.rs"]
 mod oracle;
 #[path = "half/routes.rs"]
-mod routes;
+pub(super) mod routes;
 
 const EDGES: &[u8] = include_bytes!("../../fixtures/packed_filter.edges.dxil");
 const GRAD: &[u8] = include_bytes!("../../fixtures/packed_filter.gradient.dxil");

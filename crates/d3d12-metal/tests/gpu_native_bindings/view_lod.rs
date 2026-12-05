@@ -375,6 +375,30 @@ pub(super) fn half_floor(q: &Queue) {
     d.check(q, &late, [0.25, -0.50048828125, 0., 1.]);
 }
 
+// Pixel centers repeat at the middle of the view under wrap addressing.
+// MaxLOD pins the spatial result until a late absolute resource minimum
+// selects the next mip. Retain the original array, mapping and heap bytes.
+pub(super) fn decoded_floor(q: &Queue, image: &Resource, fmt: u32, mid: [f32; 4], next: [f32; 4]) {
+    let d = Draw::new();
+    let p = pipeline(VS, include_bytes!("../fixtures/packed_filter.bias.dxil"));
+    assert_eq!(p.ps.as_ref().unwrap().producer, ShaderProducer::NativeDxil);
+    let view = |floor: f32| [fmt, 5, 0x1681, 0, 1, 2, 0, 2, 0, floor.to_bits()];
+    d.sampler(SamplerDesc {
+        filter: 0x15,
+        address: [1; 3],
+        max_lod: 0.,
+        ..state()
+    });
+    d.set(0, image, &view(0.));
+    d.check(q, &d.record(&p, 1., 0), mid);
+    let late = d.record(&p, 1., 0);
+    d.set(0, image, &view(2.));
+    d.check(q, &late, next);
+    let late = d.record(&p, 1., 0);
+    d.set(0, image, &view(1.5));
+    d.refuse(q, &late, "ResourceMinLODClamp");
+}
+
 pub(super) fn packed_floor(q: &Queue) {
     let image = super::packed_filter::image(
         q,
