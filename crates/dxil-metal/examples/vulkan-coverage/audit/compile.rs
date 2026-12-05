@@ -6,7 +6,7 @@ use super::{
     validator::Validator,
 };
 use dxil_metal::{
-    spirv_metal::{self as sm, MetalTarget, MetalToolchain, ShaderOptions, ShaderSource},
+    spirv_metal::{self as sm, MetalTarget, MetalToolchain, ShaderOptions},
     vulkan_shader::{self as vk, Failure},
     Error, ErrorCode, ShaderProducer, ShaderStage,
 };
@@ -108,24 +108,16 @@ impl Audit<'_> {
         target: MetalTarget,
         row: &mut Entry,
     ) {
-        let mut options = ShaderOptions {
+        let options = ShaderOptions {
             entry_point: Some(row.point.name.clone()),
             stage: Some(stage),
             ..Default::default()
         };
-        let source = ShaderSource::Spirv(bytes);
-        let prepared = sm::prepare(source, &options).and_then(|p| {
-            if stage == ShaderStage::Vertex && super::interface::has_point_size(p.module()) {
-                options.point_size = true;
-                sm::prepare(source, &options)
-            } else {
-                Ok(p)
-            }
-        });
+        let prepared = vk::program::prepare_ordinary(bytes, &options);
         let prepared = match prepared {
             Ok(p) => p,
             Err(e) => {
-                row.msl = rejection("prepare", e);
+                row.msl = rejection("prepare_ordinary", e);
                 return;
             }
         };
@@ -154,14 +146,17 @@ impl Audit<'_> {
                 return;
             }
         };
-        if reflection["point_size"] != options.point_size
-            || reflection
-                .get("requirements")
-                .cloned()
-                .unwrap_or_else(|| json!({}))
-                != json!(shader.requirements())
+        let Some(point_size) = reflection["point_size"].as_bool() else {
+            row.msl = Check::error("missing effective point-size mode");
+            return;
+        };
+        if reflection
+            .get("requirements")
+            .cloned()
+            .unwrap_or_else(|| json!({}))
+            != json!(shader.requirements())
         {
-            row.msl = Check::error("reflection lost point-size mode or host requirements");
+            row.msl = Check::error("reflection lost host requirements");
             return;
         }
         let hash = sha256(t.msl_source.as_bytes());
@@ -198,8 +193,7 @@ impl Audit<'_> {
             "sha256": hash, "bytes": lib.metallib.len(),
         }));
         let Some(device) = self.device else { return };
-        let interface =
-            Interface::reflect(prepared.module(), shader.bindings(), shader.requirements());
+        let interface = Interface::reflect(&prepared, &shader, point_size);
         match device.resolve(&lib, interface) {
             Ok(function) => {
                 row.device_function = Check::passed().with(json!({

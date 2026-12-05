@@ -191,7 +191,7 @@ fn collect(opts: &Options) -> (report::Summary, Value) {
         "compiler": {
             "build": env!("PORT_SHADER_BUILD"),
             "optimizer": "dxil_metal::vulkan_shader::optimize_spirv",
-            "ordinary_msl": "dxil_metal::spirv_metal::prepare + PreparedShader::emit_vulkan",
+            "ordinary_msl": "dxil_metal::vulkan_shader::program::prepare_ordinary + PreparedShader::emit_vulkan",
             "ordinary_specialization": "module_defaults", "ordinary_bindings": "offline_direct_slots",
             "ordinary_point_size":"preserve_declared_vertex_output",
             "program_msl": "dxil_metal::vulkan_shader::program::translate",
