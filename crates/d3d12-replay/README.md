@@ -268,6 +268,15 @@ with capture off.
   entries plus all independent ordinary users. The GPU must check every
   executed use before reading through the private replay heap. Omitted
   runs, untouched slots and explicit nulls have distinct records.
+* A single Texture2D SRV can hold a [typed null](https://microsoft.github.io/DirectX-Specs/d3d/ResourceBinding.html#null-descriptors).
+  The recorder requires a successful null write or copy and preserves
+  the description in PFCDSP v1 descriptor tag 10. Capture and load check
+  the table location, shape and numeric type against every original DXIL
+  reader. The supported view is a single-plane color format with identity
+  mapping and zero minimum LOD clamp. This complete slot permits reference
+  and native replay when the remaining bindings qualify. Inspection reports
+  `fixed_null_texture_slots`. The ignored `anisotropic_sampler_round_trip`
+  test exercises explicit levels and gradients after the staging heap retires.
 * A raw buffer SRV slot can retain an explicitly written raw or stride-four
   null. The recorder requires the successful D3D write or an exact copy,
   its description at submission, and matching GPU bytes on both sides.

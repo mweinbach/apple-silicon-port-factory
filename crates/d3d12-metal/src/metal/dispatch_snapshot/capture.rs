@@ -619,10 +619,13 @@ impl Graph<'_> {
         {
             Descriptor::UnwrittenTexture
         } else if let Some(slots::Origin::NullTextureSrv(words)) = tag.map(|t| t.origin) {
-            if !self.recorder.subset.as_ref().is_some_and(|s| s.matches(slot)) {
+            if slot.fixed_texture() {
+                Descriptor::NullFixedTextureSrv(words)
+            } else if self.recorder.subset.as_ref().is_some_and(|s| s.matches(slot)) {
+                Descriptor::NullTextureSrv(words)
+            } else {
                 return Err("null texture requires explicit texture subset capture".into());
             }
-            Descriptor::NullTextureSrv(words)
         } else if matches!(tag.map(|t| t.origin), Some(slots::Origin::Unwritten)) {
             Descriptor::UnwrittenRaw
         } else if let Some(slots::Origin::NullBufferSrv(words)) = tag.map(|t| t.origin) {

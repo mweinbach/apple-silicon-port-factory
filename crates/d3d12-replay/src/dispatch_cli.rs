@@ -54,6 +54,14 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     if unwritten != 0 {
         println!("unwritten_raw_slots={unwritten} guarded_native_required=true");
     }
+    let fixed_nulls = s
+        .bindings
+        .iter()
+        .filter(|b| matches!(b, Binding::Table { descriptor: Descriptor::NullFixedTextureSrv(_), .. }))
+        .count();
+    if fixed_nulls != 0 {
+        println!("fixed_null_texture_slots={fixed_nulls}");
+    }
     let omitted = s.omitted_texture_slots();
     let holes = s.unwritten_texture_slots();
     let nulls = s

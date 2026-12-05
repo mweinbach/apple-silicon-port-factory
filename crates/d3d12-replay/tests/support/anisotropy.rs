@@ -8,13 +8,17 @@ pub enum Case {
     Unbiased,
     Levels,
     Gradients,
+    Null,
 }
+
+const NULL_2D: [u32; 10] = [87, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0];
 
 impl Case {
     pub fn from_name(name: &str) -> Self {
         match name.split('/').next().unwrap() {
             "levels" => Self::Levels,
             "gradients" => Self::Gradients,
+            "null" => Self::Null,
             "table" | "static" => Self::Unbiased,
             _ => panic!("unrecognized anisotropy case {name}"),
         }
@@ -22,7 +26,7 @@ impl Case {
 
     fn sampler(self) -> (u32, f32) {
         match self {
-            Self::Unbiased => (8, 0.),
+            Self::Unbiased | Self::Null => (8, 0.),
             Self::Levels => (8, -0.5),
             Self::Gradients => (2, -0.5),
         }
@@ -36,6 +40,7 @@ impl Case {
             Self::Unbiased => postimage(&[10., 0., 11.25, 13., 10., 0., 0., 0.]),
             Self::Levels => postimage(&[10., 10.5, 10.75, 13.]),
             Self::Gradients => postimage(&[10., 0., 10.75, 13., 11.5, 0., 0., 0.]),
+            Self::Null => postimage(&[0.; 8]),
         }
     }
 
@@ -99,12 +104,25 @@ pub fn record(immutable: bool, case: Case) -> Result<(), String> {
     let src = upload(&data);
     let dst = buffer(64, hp::DEFAULT);
     let init = upload(&[0x53; 64]);
-    let heap = DescriptorHeap::new(0, 1, true, "mip chain")?;
-    write(
-        &heap,
-        0,
-        views::srv_entry(Some(&tex), Some(&words(&[2, 4, 0x1688, 0, 0, 5])))?,
-    );
+    let heap = if case == Case::Null {
+        use descriptor::resource_heap;
+        let dst = resource_heap::new(1, true, "fixed null")?;
+        let staging = resource_heap::new(1, false, "fixed null staging")?;
+        // Both handles cover one entry. Drop staging before recording.
+        unsafe {
+            resource_heap::write_srv(staging.cpu_base, None, Some(&words(&NULL_2D)))?;
+            resource_heap::copy(dst.cpu_base, staging.cpu_base, 1);
+        }
+        dst
+    } else {
+        let heap = DescriptorHeap::new(0, 1, true, "mip chain")?;
+        write(
+            &heap,
+            0,
+            views::srv_entry(Some(&tex), Some(&words(&[2, 4, 0x1688, 0, 0, 5])))?,
+        );
+        heap
+    };
     let samplers = descriptor::sampler_heap::new(1, true, "captured sampler")?;
     let q = Queue::new(ListType::Direct, "anisotropic capture").unwrap();
     let alloc = CommandAllocator::new(ListType::Direct).unwrap();
@@ -159,6 +177,39 @@ fn postimage(pixels: &[f32]) -> Vec<u8> {
 }
 
 pub fn verify(s: &Snapshot, case: Case) {
+    if case == Case::Null {
+        assert!(!s.requires_guarded_replay());
+        assert_eq!(s.resources.len(), 1);
+        let at = s
+            .bindings
+            .iter()
+            .position(|b| {
+                matches!(
+                    b,
+                    Binding::Table {
+                        descriptor: Descriptor::NullFixedTextureSrv(NULL_2D),
+                        ..
+                    }
+                )
+            })
+            .expect("explicit fixed null survived the staging copy");
+        let reject = |replacement| {
+            let mut other = s.clone();
+            let Binding::Table { descriptor, .. } = &mut other.bindings[at] else {
+                unreachable!()
+            };
+            *descriptor = replacement;
+            assert!(other.validate().is_err());
+            assert!(other.encode().is_err());
+        };
+        reject(Descriptor::NullTextureSrv(NULL_2D));
+        reject(Descriptor::UnwrittenTexture);
+        for (i, word) in [(0, 42), (1, 5), (2, 0), (5, 0), (6, 1), (8, 1)] {
+            let mut desc = NULL_2D;
+            desc[i] = word;
+            reject(Descriptor::NullFixedTextureSrv(desc));
+        }
+    }
     let out = s.resources.iter().position(|r| r.desc.is_buffer()).unwrap();
     let output = &s.resources[out];
     assert_eq!(output.before, [0x53; 64]);
@@ -169,7 +220,7 @@ pub fn verify(s: &Snapshot, case: Case) {
     let unbiased = match case {
         Case::Levels => postimage(&[10., 11., 11.25, 13.]),
         Case::Gradients => postimage(&[10., 0., 11.25, 13., 12., 0., 0., 0.]),
-        Case::Unbiased => expected.clone(),
+        Case::Unbiased | Case::Null => expected.clone(),
     };
     let matches_capture = case.matches_capture(s);
     if !matches_capture {

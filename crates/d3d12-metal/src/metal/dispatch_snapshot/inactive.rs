@@ -72,7 +72,8 @@ fn matches_row(slot: Slot, rs: &RootSignature, a: &ResourceAccess) -> bool {
         && table(slot, rs) == Some(a.binding)
 }
 
-// Only these physical dimension mismatches can ask for an exception.
+// These entries need the exact source access. A fixed null must agree
+// with the declared numeric type, which PSV alone does not describe.
 // Structured descriptors carry their D3D stride in the original write,
 // outside PSV's kind field. Even an older relocation without that write
 // can reveal a mismatch when the extent cuts through a declared element.
@@ -84,6 +85,7 @@ fn candidate(slot: Slot, b: &Binding) -> Option<&Descriptor> {
         return None;
     };
     match descriptor {
+        Descriptor::NullFixedTextureSrv(_) => Some(descriptor),
         Descriptor::Texture { view, .. }
             if matches!(
                 (slot.psv_kind, Ty(view.ty)),
@@ -239,16 +241,31 @@ pub(super) fn pending(s: &Snapshot, slots: &[Slot]) -> Result<Option<Pending>, S
         Ok(a) => a,
         // Original reference kernels can use features outside the native
         // verifier. Keep their old buffer ABI, with no dimension exception.
-        Err(_) if !candidates().any(|(_, _, d)| matches!(d, Descriptor::Texture { .. })) => {
+        Err(_) if candidates().all(|(_, _, d)| matches!(d, Descriptor::Buffer { .. })) => {
             return Ok(None)
         }
-        Err(e) => return Err(format!("cannot prove inactive texture: {e}")),
+        Err(e) => return Err(format!("cannot verify captured texture accesses: {e}")),
     };
     let mut textures = HashSet::new();
     let mut protected = HashSet::new();
     let mut required = HashSet::new();
     for (i, slot, descriptor) in candidates() {
         let mut matched = access.iter().filter(|a| matches_row(slot, &rs, a));
+        if let Descriptor::NullFixedTextureSrv(words) = descriptor {
+            // Check every reader before permitting even reference replay.
+            // This fully captured binding needs no inactive predicate.
+            let mut readers = matched.peekable();
+            if readers.peek().is_none()
+                || !readers.all(|a| {
+                    a.count == Some(1)
+                        && !a.write
+                        && native::resource_heap::compatible_null_texture(words, a)
+                })
+            {
+                return Err(format!("incompatible fixed null Texture2D SRV for {slot:?}"));
+            }
+            continue;
+        }
         let row = matched.next();
         let Some(id) = mismatch(s, slot, descriptor, row)? else {
             continue;

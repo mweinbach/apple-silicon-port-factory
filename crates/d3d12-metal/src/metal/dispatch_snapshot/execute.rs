@@ -143,7 +143,7 @@ fn entry(
             return Err("texture subset requires guarded native replay".into())
         }
         Descriptor::UnwrittenRaw => return Err("unwritten raw slot requires guarded native replay".into()),
-        Descriptor::NullBufferSrv(_) => return Ok([0; ENTRY]),
+        Descriptor::NullBufferSrv(_) | Descriptor::NullFixedTextureSrv(_) => return Ok([0; ENTRY]),
         Descriptor::Sampler(words) => {
             return views::sampler_entry_for(&sampler_desc(*words), native_slot.is_some())
         }
@@ -382,8 +382,9 @@ fn compatible(
                 ) {
                     // Preserve the hole in the fresh managed heap. Still set
                     // the table base below, even for a wholly empty range.
-                } else if let Descriptor::NullBufferSrv(words) | Descriptor::NullTextureSrv(words) =
-                    descriptor
+                } else if let Descriptor::NullBufferSrv(words)
+                | Descriptor::NullTextureSrv(words)
+                | Descriptor::NullFixedTextureSrv(words) = descriptor
                 {
                     let desc = std::array::from_fn(|i| words[i / 4].to_le_bytes()[i % 4]);
                     // The validated slot is private. A byte copy here would

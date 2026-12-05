@@ -267,6 +267,10 @@ impl Wire for Descriptor {
                 9u8.put(out);
                 words.put(out);
             }
+            Self::NullFixedTextureSrv(words) => {
+                10u8.put(out);
+                words.put(out);
+            }
             Self::UnwrittenRaw => 6u8.put(out),
             Self::NullBufferSrv(words) => {
                 5u8.put(out);
@@ -320,6 +324,7 @@ impl Wire for Descriptor {
             7 => Ok(Self::OmittedTextures(u32::get(src)?)),
             8 => Ok(Self::UnwrittenTexture),
             9 => Ok(Self::NullTextureSrv(Wire::get(src)?)),
+            10 => Ok(Self::NullFixedTextureSrv(Wire::get(src)?)),
             _ => Err("unknown descriptor tag".into()),
         }
     }

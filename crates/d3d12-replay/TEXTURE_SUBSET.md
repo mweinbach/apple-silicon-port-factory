@@ -47,6 +47,10 @@ plane zero, a [possible mip range](https://learn.microsoft.com/en-us/windows/win
 and a zero minimum LOD clamp. Native admission also checks numeric compatibility.
 Older readers reject unknown tags. Ordinary recordings remain readable.
 
+Tag 10 records a fully captured [singleton null](README.md) with an independent
+source type check. It cannot stand in for a retained array entry. Tag 9 still
+requires guarded replay even when every selected entry was present.
+
 The [D3D binding rules](https://learn.microsoft.com/en-us/windows/win32/direct3d12/resource-binding-in-hlsl)
 allow an open shader declaration to match a finite root range. The
 [descriptor rules](https://learn.microsoft.com/en-us/windows/win32/direct3d12/creating-descriptors)

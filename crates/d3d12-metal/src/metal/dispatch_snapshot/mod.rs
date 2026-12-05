@@ -176,8 +176,11 @@ pub enum Descriptor {
     OmittedTextures(u32),
     /// Proven untouched storage retained by the texture selection.
     UnwrittenTexture,
-    /// Explicitly created null Texture2D SRV with the original description.
+    /// Explicitly created null Texture2D SRV in a partial array.
     NullTextureSrv([u32; 10]),
+    /// Fully captured, explicitly written singleton Texture2D SRV. Keep
+    /// the original D3D type even though the Metal entry is all zero.
+    NullFixedTextureSrv([u32; 10]),
     /// Untouched storage in a managed heap. Only executable under a native
     /// guard that faults if any lane actually attempts this load.
     UnwrittenRaw,

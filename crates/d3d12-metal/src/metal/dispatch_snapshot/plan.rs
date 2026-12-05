@@ -70,12 +70,19 @@ impl Source {
 }
 
 impl Slot {
-    pub(super) fn texture_array(self) -> bool {
+    fn texture_2d(self) -> bool {
         self.class == Class::Srv
             && self.psv_type == 3
             && self.psv_kind == 2
-            && self.count > 1
             && matches!(self.source, Source::Table { .. })
+    }
+
+    pub(super) fn texture_array(self) -> bool {
+        self.count > 1 && self.texture_2d()
+    }
+
+    pub(super) fn fixed_texture(self) -> bool {
+        self.count == 1 && self.texture_2d()
     }
 }
 

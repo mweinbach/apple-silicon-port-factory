@@ -102,6 +102,22 @@ fn check_texture(d: ResourceDesc, v: ViewKey, metadata: u64, slot: Slot, inactiv
     Ok(())
 }
 
+// A null still needs a possible single-plane Texture2D description.
+// A full chain at D3D's maximum 2D extent has fifteen levels.
+fn valid_null_texture(words: [u32; 10]) -> bool {
+    let [fmt, 4, 0x1688, 0, first, levels, 0, clamp, 0, 0] = words else {
+        return false;
+    };
+    let info = format::info(fmt);
+    first < 15
+        && (levels == u32::MAX || (1..=15 - first).contains(&levels))
+        && f32::from_bits(clamp) == 0.0
+        && info.mtl != MTLPixelFormat::Invalid
+        && !crate::format_ext::is_typeless(fmt)
+        && !info.is_depth_stencil()
+        && info.planes == 1
+}
+
 struct Resources<'a> {
     images: &'a [ResourceImage],
     used: HashSet<u32>,
@@ -127,19 +143,10 @@ impl Resources<'_> {
             Descriptor::OmittedTextures(_) | Descriptor::UnwrittenTexture if slot.texture_array() => {
                 return Ok(())
             }
-            // A null still needs a possible Texture2D description. A full
-            // chain at D3D's maximum 2D extent has fifteen levels. The
-            // live native publication checks component compatibility.
-            Descriptor::NullTextureSrv([fmt, 4, 0x1688, 0, first, levels, 0, clamp, 0, 0])
-                if slot.texture_array()
-                    && first < 15
-                    && (levels == u32::MAX || (1..=15 - first).contains(&levels))
-                    && f32::from_bits(clamp) == 0.0
-                    && format::info(fmt).mtl != MTLPixelFormat::Invalid
-                    && !crate::format_ext::is_typeless(fmt)
-                    && !format::info(fmt).is_depth_stencil()
-                    && format::info(fmt).planes == 1 =>
-            {
+            Descriptor::NullTextureSrv(words) if slot.texture_array() && valid_null_texture(words) => {
+                return Ok(())
+            }
+            Descriptor::NullFixedTextureSrv(words) if slot.fixed_texture() && valid_null_texture(words) => {
                 return Ok(())
             }
             Descriptor::UnwrittenRaw

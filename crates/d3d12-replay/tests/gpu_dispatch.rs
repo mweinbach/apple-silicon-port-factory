@@ -45,6 +45,7 @@ fn anisotropic_sampler_round_trip() {
         "levels/static",
         "gradients/table",
         "gradients/static",
+        "null/static",
     ] {
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
             "aniso-{}-{}-{}",
