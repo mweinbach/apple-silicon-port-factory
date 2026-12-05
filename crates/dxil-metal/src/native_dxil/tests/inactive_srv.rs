@@ -54,6 +54,40 @@ fn original_and_emitted_edges_exclude_only_the_two_loop_reads() {
     }
 }
 
+#[test]
+fn only_the_fixed_cbv_can_authorize_a_complete_physical_view() {
+    let mut rows = inactive::source(DXIL, &layout()).unwrap();
+    let g = inactive::contract(&rows).unwrap().unwrap();
+    let mut alias = rows
+        .iter()
+        .find(|a| g.source_bytes(a).is_some())
+        .unwrap()
+        .clone();
+    assert_eq!(g.source_bytes(&alias), Some(16));
+    assert!(g.covered_by(256, 256, 16));
+    for (start, size, declared) in [(4, 256, 16), (256, 16, 16), (256, 256, 260), (256, 256, 12)] {
+        assert!(!g.covered_by(start, size, declared));
+    }
+    rows.push(alias.clone());
+    assert!(inactive::contract(&rows).is_err());
+    rows.pop();
+    // Another selection can reach the same slot. Visiting it must never
+    // replace the result for the actual source, in either row order.
+    alias.count = Some(2);
+    alias.index_value = Some(1);
+    assert_eq!(g.source_bytes(&alias), None);
+    rows.push(alias);
+    assert_eq!(inactive::contract(&rows).unwrap(), Some(g));
+    let i = rows
+        .iter()
+        .position(|a| matches!(a.kind, ResourceKind::Structured { .. }))
+        .unwrap();
+    for stride in [0, 6, 2052] {
+        rows[i].kind = ResourceKind::Structured { stride };
+        assert!(inactive::contract(&rows).is_err());
+    }
+}
+
 fn find(ir: &Shader, op: u32) -> &Inst {
     ir.blocks
         .iter()

@@ -293,7 +293,7 @@ impl Snapshot {
                     {
                         return Err(format!("{slot:?}: oversized heap or inconsistent shared table entries"));
                     }
-                    resources.descriptor(slot, descriptor, pending.as_ref().is_some_and(|p| p.rows.contains(&i)))
+                    resources.descriptor(slot, descriptor, pending.as_ref().is_some_and(|p| p.textures.contains(&i)))
                 }
                 _ => Err("missing or wrong relocation kind".into()),
             };
