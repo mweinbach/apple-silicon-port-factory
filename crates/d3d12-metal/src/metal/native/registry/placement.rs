@@ -12,6 +12,9 @@ use std::{
     },
 };
 
+mod volume;
+pub(in crate::metal::native) use volume::IndexedBlock;
+
 pub(super) struct Placement {
     pub(super) heap: Arc<Heap>,
     pub(super) span: (u64, u64),

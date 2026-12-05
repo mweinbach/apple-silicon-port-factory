@@ -1,5 +1,7 @@
 use super::*;
-use d3d12_metal::{metal::heap::Heap, types::HeapDesc};
+
+#[path = "placement.rs"]
+mod placement;
 
 impl Fixture {
     fn denied(&self, q: &Queue, i: u32, why: &str) {
@@ -142,52 +144,6 @@ fn overlap(q: &Queue) {
         Some("incompatible overlapping texture access"),
     );
     f.check(q, f.record(), only(32), expected([[0.; 4]; 4]), None);
-
-    let heap = Arc::new(
-        Heap::new(
-            &HeapDesc {
-                SizeInBytes: 1 << 20,
-                Properties: HeapProperties {
-                    Type: heap_type::DEFAULT,
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-            "overlapping 3D placement",
-        )
-        .unwrap(),
-    );
-    let placed =
-        || Resource::new_placed_default(&heap, 0, &volume_desc(10), "placed volume").unwrap();
-    let (a, b) = (placed(), placed());
-    let first = Fixture::new(q, UNIFORM);
-    let next = Fixture::new(q, UNIFORM);
-    let l = first.record();
-    first.srv(2, Some(&a), mip(0x1688));
-    first.srv(3, Some(&b), mip(0x1688));
-    rejected(q, &l, "overlapping placed allocations");
-
-    first.srv(3, None, mip(0x1688));
-    next.srv(3, Some(&b), mip(0x1688));
-    let unordered = next.record();
-    let e = q.try_submit(&[&l.cb, &unordered.cb]).unwrap_err();
-    assert!(e.contains("without a matching aliasing barrier"), "{e}");
-    assert_eq!(read::<24>(&first.output), EMPTY);
-    assert_eq!(read::<24>(&next.output), EMPTY);
-    // Retry after the first directory had already been built. Unselected
-    // placed candidates still require the grant. Rebuild the selected view.
-    first.srv(64, Some(&first.a), mip(0x1681));
-    write(&first.upload, only(64).as_flattened());
-    write(&next.upload, only(31).as_flattened());
-    let mut ordered = next.begin();
-    ordered.aliasing_barrier(Some(&a), Some(&b));
-    ordered.dispatch(1, 1, 1).unwrap();
-    ordered.close().unwrap();
-    q.try_submit(&[&l.cb, &ordered.cb]).unwrap();
-    q.wait_idle();
-    assert_eq!(q.take_submission_error(), None);
-    assert_eq!(read::<24>(&first.output), expected([SWAPPED; 4]));
-    assert_eq!(read::<24>(&next.output), expected([CENTER; 4]));
 }
 
 fn dependency(q: &Queue) {
@@ -310,6 +266,7 @@ pub(super) fn run(q: &Queue) {
     rejected_slots(q);
     ordinary(q);
     overlap(q);
+    placement::run(q);
     dependency(q);
     indirect(q);
     visibility(q);
