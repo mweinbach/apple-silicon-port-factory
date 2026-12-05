@@ -19,8 +19,8 @@ static_assert(sizeof(PFRegisters) == 512, "pre-raster register ABI");
 mod codegen;
 mod legacy;
 mod ordered;
-pub(in crate::native_dxil) use ordered::vertex as ordered_vertex;
 pub(crate) use legacy::legacy;
+pub(in crate::native_dxil) use ordered::vertex as ordered_vertex;
 mod stream;
 pub(super) use stream::routed;
 
@@ -302,7 +302,9 @@ pub(super) fn translate(
 ) -> Result<Translation> {
     if let Mode::Helper(expected) = mode {
         if expected != stage {
-            return Err(invalid(format!("requested {expected:?} helper for {stage:?}")));
+            return Err(invalid(format!(
+                "requested {expected:?} helper for {stage:?}"
+            )));
         }
     }
     let entry = matches!(mode, Mode::Entry);
@@ -352,6 +354,7 @@ pub(super) fn translate(
     Ok(Translation {
         msl,
         group_refinements: vec![],
+        fragment_gradients: vec![],
         uav_ordering: Default::default(),
         reflection: ShaderReflection {
             stage,

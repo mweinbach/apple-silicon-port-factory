@@ -8,6 +8,7 @@ use super::*;
 
 mod capture;
 mod collectives;
+mod gradients;
 
 const GUARD: u32 = 0xcdcd_cdcd;
 
@@ -154,6 +155,8 @@ fn nearest(g: &Gpu) -> Retained<Obj<dyn MTLSamplerState>> {
     g.device.newSamplerStateWithDescriptor(&sd).unwrap()
 }
 
+type Library = (Retained<Obj<dyn MTLLibrary>>, ShaderReflection);
+
 fn render(
     g: &Gpu,
     rs: &RootSignature,
@@ -164,18 +167,38 @@ fn render(
     formats: &[MTLPixelFormat],
 ) -> Vec<Vec<u32>> {
     let opts = CompileOptions::default();
-    let function = |bytes: &[u8]| -> Retained<MTL4FunctionDescriptor> {
+    let libraries = stages.map(|bytes| {
         let req = CompileRequest::new(bytes, Some(rs), &opts);
-        let (lib, reflection) = if let Some(passes) = mode {
+        if let Some(passes) = mode {
             let t = translate_with_passes(&req, passes).unwrap();
             (g.native_library(&t), t.reflection)
         } else {
             let s = g.reference_shader(&req);
             (g.load_library(&s), s.reflection)
-        };
+        }
+    });
+    render_with(
+        g,
+        libraries.each_ref(),
+        root,
+        &[],
+        (buffers, textures),
+        formats,
+    )
+}
+
+fn render_with(
+    g: &Gpu,
+    stages: [&Library; 2],
+    root: &[u8],
+    heaps: &[Buffer],
+    (buffers, textures): (&[Buffer], &[Texture]),
+    formats: &[MTLPixelFormat],
+) -> Vec<Vec<u32>> {
+    let function = |(lib, reflection): &Library| -> Retained<MTL4FunctionDescriptor> {
         let f = MTL4LibraryFunctionDescriptor::new();
         f.setName(Some(&NSString::from_str(&reflection.function_name)));
-        f.setLibrary(Some(&lib));
+        f.setLibrary(Some(lib));
         if !reflection.needs_function_constants && reflection.function_constants.is_empty() {
             return Retained::into_super(f);
         }
@@ -229,12 +252,19 @@ fn render(
     let ad = MTL4ArgumentTableDescriptor::new();
     ad.setMaxBufferBindCount(3);
     let args = d.newArgumentTableWithDescriptor_error(&ad).unwrap();
-    // Slot 2 and all indirectly referenced resources stay live through completion.
-    unsafe { args.setAddress_atIndex(root.gpuAddress(), ARGUMENT_BUFFER_BIND_POINT as usize) };
+    // Direct resource and sampler heaps occupy slots 0 and 1, the root
+    // image slot 2. All allocations stay live through completion.
+    assert!(heaps.len() <= 2);
+    unsafe {
+        for (i, heap) in heaps.iter().enumerate() {
+            args.setAddress_atIndex(heap.gpuAddress(), i);
+        }
+        args.setAddress_atIndex(root.gpuAddress(), ARGUMENT_BUFFER_BIND_POINT as usize);
+    }
     let set = d
         .newResidencySetWithDescriptor_error(&MTLResidencySetDescriptor::new())
         .unwrap();
-    for b in buffers.iter().chain([&root]) {
+    for b in buffers.iter().chain(heaps).chain([&root]) {
         set.addAllocation(Obj::from_ref(&**b));
     }
     for t in textures.iter().chain(&targets) {

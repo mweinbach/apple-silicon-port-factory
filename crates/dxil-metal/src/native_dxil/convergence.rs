@@ -4,7 +4,7 @@
 //! between quads in one SIMD group, so never promote it to a wave broadcast.
 use super::{
     bindings::{Plan, ResourceKind},
-    cfg, graphics,
+    cfg,
     ir::*,
     math, unsupported, wave, Result,
 };
@@ -29,9 +29,9 @@ struct Analysis<'a> {
     sources: Vec<Source>,
 }
 
-struct Variation {
-    blocks: Vec<bool>,
-    values: Vec<bool>,
+pub(super) struct Variation {
+    pub blocks: Vec<bool>,
+    pub values: Vec<bool>,
 }
 
 impl<'a> Analysis<'a> {
@@ -300,55 +300,9 @@ fn masked_rendezvous(ir: &Shader, loops: &cfg::Loops, site: usize) -> Result<Opt
         .position(|i| matches!(i.op, Op::Dx { opcode: 80, .. }) && ir.uint(i.args[0]) == Ok(9)))
 }
 
-/// Directly reconstructed branches retain the DXIL contract for derivatives
-/// and for descriptors declared wave-uniform. For a new guarded schedule
-/// prove every derivative site. For a NonUniformResourceIndex sample, also
-/// prove that neither selection can split a quad at the emitted null test.
-/// Neither proof licenses a wave broadcast or a change in sampling order.
-pub(super) fn check_derivatives(ir: &Shader, plan: &Plan, scoped: bool) -> Result<()> {
-    if ir.graphics.is_none() || (!scoped && !plan.access.iter().any(|r| r.nonuniform)) {
-        return Ok(());
-    }
-    let mut analysis = None;
-    for (b, block) in ir.blocks.iter().enumerate() {
-        for i in block.code.iter().filter(|i| graphics::derivative(i)) {
-            let pair = if matches!(
-                i.op,
-                Op::Dx {
-                    opcode: 60 | 61 | 64,
-                    ..
-                }
-            ) {
-                Some([
-                    &plan.access[plan.handles[&i.args[0]]],
-                    &plan.access[plan.handles[&i.args[1]]],
-                ])
-            } else {
-                None
-            };
-            if !scoped && !pair.is_some_and(|p| p.iter().any(|r| r.nonuniform)) {
-                continue;
-            }
-            if analysis.is_none() {
-                analysis = Some(
-                    Analysis::new(ir, Some(plan), &BTreeSet::new())?
-                        .variation(&Graph::new(ir, None)?)?,
-                );
-            }
-            let v = analysis.as_ref().unwrap();
-            if pair.is_some_and(|p| {
-                p.iter()
-                    .any(|r| r.index_value.is_some_and(|id| v.values[id as usize]))
-            }) {
-                return Err(unsupported("nonuniform sampling with implicit derivatives").at(i.loc));
-            }
-            if v.blocks[b] {
-                return Err(unsupported(
-                    "fragment derivatives in potentially nonuniform control flow",
-                )
-                .at(i.loc));
-            }
-        }
-    }
-    Ok(())
+/// Use the complete, final binding plan. A possibly varying site needs
+/// quad-wide execution even in a directly reconstructed source branch.
+/// See emit/gradients for how we preserve the source participation mask.
+pub(super) fn fragment_variation(ir: &Shader, plan: &Plan) -> Result<Variation> {
+    Analysis::new(ir, Some(plan), &BTreeSet::new())?.variation(&Graph::new(ir, None)?)
 }

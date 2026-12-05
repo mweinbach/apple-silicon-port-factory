@@ -239,6 +239,7 @@ pub(super) fn translate(
         uav_ordering: Default::default(),
         access,
         optimizations,
+        fragment_gradients: Vec::new(),
         source_entry: ir.entry,
         phi_refinements,
         reflection: ShaderReflection {
