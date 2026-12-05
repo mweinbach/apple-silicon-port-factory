@@ -196,18 +196,18 @@ fn copied_origin(q: &Queue) {
     assert_eq!(old.read(), texels(OLD, false));
 }
 
-// The only prior operand naming dst is an ExecuteIndirect descriptor.
-// Transition barriers do not access storage. Read back only *after* the
-// retry declined so a copy cannot accidentally supply the lifetime mark.
+// The only prior operand naming dst is an ExecuteIndirect descriptor on
+// another queue. No other image in the pair visits that queue. Read back
+// only after refusal so a copy cannot supply the lifetime mark.
 fn indirect_use(q: &Queue) {
     let f = Volumes::new(q, FIXED);
-    let mut prior = begin(&f.a);
-    f.first.run(&mut prior, GRID);
-    prior.barrier_list(&[transition(&f.mid, 8, 0x40)]);
-    execute(q, prior);
+    let other = Queue::new(ListType::Direct, "prior indirect contact").unwrap();
+    let input = placed(f.mid.desc, None);
+    let write = Dispatch::new(FIXED, &[&input], &[&f.dst], None);
     let mut indirect = begin(&f.a);
-    indirect.barrier_list(&[transition(&f.dst, 0, 8)]);
-    f.last.bind(&mut indirect);
+    let _upload = Transfer::upload(&mut indirect, &input, &texels(NEW, true));
+    indirect.barrier_list(&[transition(&input, 0x400, 0x40), transition(&f.dst, 0, 8)]);
+    write.bind(&mut indirect);
     let args = buffer(&GRID);
     indirect
         .execute_indirect(
@@ -218,10 +218,10 @@ fn indirect_use(q: &Queue) {
             None,
         )
         .unwrap();
-    execute(q, indirect);
+    execute(&other, indirect);
     let mut l = f.pair();
     l.close().unwrap();
-    decline(q, &l, "prior accepted use");
+    decline(q, &l, "ordered contacts");
     let mut read = begin(&f.a);
     let value = f.result(&mut read);
     execute(q, read);

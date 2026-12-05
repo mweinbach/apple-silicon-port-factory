@@ -1,6 +1,9 @@
 use super::*;
 use d3d12_metal::metal::resource::allocation_info;
 
+#[path = "returns.rs"]
+mod returns;
+
 const SMALL: [u32; 3] = [60, 34, 64];
 const LARGE: [u32; 3] = [66, 37, 64];
 const FULL: [u32; 3] = [22, 19, 32];
@@ -324,4 +327,5 @@ pub(super) fn run(q: &Queue) {
     orders(q);
     explicit_growth(q);
     equal_span(q);
+    returns::run();
 }
