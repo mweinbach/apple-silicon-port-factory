@@ -4,6 +4,9 @@ use super::*;
 use descriptor::resource_heap as heap;
 use dxil_metal::{native::NativeBindings, native_dxil::inactive};
 
+#[path = "inactive/replay.rs"]
+mod replay;
+
 const DXIL: &[u8] = include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/inactive.dxil");
 
 fn signature_for_test() -> Arc<RootSignature> {
@@ -80,6 +83,23 @@ impl Fixture {
         unsafe { heap::write_cbv(self.slot(3), Some((r.gpu_va + 256, 256))) };
     }
 
+    fn destination_cb(&self) -> Resource {
+        let r = Resource::new_committed_default(
+            &ResourceDesc {
+                Flags: 0,
+                ..self.cb.desc
+            },
+            &HeapProperties {
+                Type: heap_type::DEFAULT,
+                ..Default::default()
+            },
+            "GPU-written predicate",
+        )
+        .unwrap();
+        self.bind_cb(&r);
+        r
+    }
+
     fn texture(&self, array: bool) {
         let (r, d) = if array {
             (&self.array, desc(&[42, 5, 0x1688, 0, 0, 1, 0, 2]))
@@ -103,8 +123,16 @@ impl Fixture {
     }
 
     fn record(&self, indirect: bool) -> CommandList {
+        self.record_with_copy(indirect, None)
+    }
+
+    fn record_with_copy(&self, indirect: bool, destination: Option<&Resource>) -> CommandList {
         let mut l = CommandList::new(ListType::Direct).unwrap();
         l.begin(&self.alloc).unwrap();
+        if let Some(dst) = destination {
+            l.copy_buffer(dst, 0, &self.cb, 0, self.cb.desc.Width)
+                .unwrap();
+        }
         for (r, i) in [(&self.one, 0), (&self.array, 0), (&self.array, 1)] {
             l.copy_texture_region(
                 CopyLoc::Subresource(r, i),
@@ -151,6 +179,31 @@ impl Fixture {
         );
         assert_eq!(read::<4>(&self.terms), [21, 31, 32, 42]);
     }
+}
+
+fn gpu_predicate(q: &Queue, f: &Fixture) {
+    f.texture(false);
+    let dst = f.destination_cb();
+    let record = || f.record_with_copy(false, Some(&dst));
+    // Every submission overwrites the last dispatch's predicate on the GPU.
+    // The second and third executions must disagree with the old value.
+    let l = record();
+    f.params(0, 2, 0);
+    f.expect(q, &l, [10, 11]);
+    let l = record();
+    f.params(0, 2, 1);
+    write(&f.out, &[GUARD; 4]);
+    q.try_submit(&[&l.cb]).unwrap();
+    q.wait_idle();
+    assert!(q
+        .take_submission_error()
+        .unwrap()
+        .contains("rejected active SRV"));
+    assert_eq!(read::<4>(&f.out), [GUARD; 4]);
+    let l = record();
+    f.params(0, 2, 0);
+    f.expect(q, &l, [10, 11]);
+    f.bind_cb(&f.cb);
 }
 
 fn late(q: &Queue, f: &Fixture, first: u32, count: u32) {
@@ -209,6 +262,7 @@ pub(super) fn run(q: &Queue) {
     assert!(g.zero);
     assert_eq!((g.offset, g.index, g.word), (8, 3, 3));
     assert_eq!(rows.iter().filter(|a| a.inactive.is_some()).count(), 2);
+    gpu_predicate(q, &f);
     for first in [0, 1] {
         late(q, &f, first, 0);
         late(q, &f, first, 2);
@@ -219,8 +273,12 @@ pub(super) fn run(q: &Queue) {
     f.expect(q, &f.record(false), [GUARD; 2]);
     f.params(0, 2, 0);
     f.texture(true);
-    f.structured(16);
-    f.expect(q, &f.record(false), [10, 11]);
+    // One 12-byte element also has an extent indivisible by the declared
+    // stride. The physical descriptor must still describe complete elements.
+    for stride in [16, 12] {
+        f.structured(stride);
+        f.expect(q, &f.record(false), [10, 11]);
+    }
     f.params(0, 2, 1);
     write(&f.out, &[GUARD; 4]);
     let l = f.record(false);
@@ -241,10 +299,15 @@ pub(super) fn run(q: &Queue) {
     let retired = buffer(&[0; 128]);
     f.bind_cb(&retired);
     drop(retired);
-    rejected(q, &l, "");
+    rejected(q, &l, "backing allocation generation is no longer live");
     unsafe { heap::write_cbv(f.slot(3), None) };
     rejected(q, &l, "requires a live, exact table CBV");
+    unsafe { heap::write_cbv(f.slot(3), Some((f.cb.gpu_va + 256, 16))) };
+    rejected(q, &l, "requires a live, exact table CBV");
     f.bind_cb(&f.cb);
+    let alias = desc(&[39, 1, 64, 0, 4, 0, 0, 0, 1]);
+    unsafe { heap::write_uav(f.slot(4), Some(&f.cb), None, Some(&alias)).unwrap() };
+    rejected(q, &l, "overlap");
     f.output(&f.terms);
     rejected(q, &l, "overlap");
     // The alias failed after publication. A repaired retry runs the full

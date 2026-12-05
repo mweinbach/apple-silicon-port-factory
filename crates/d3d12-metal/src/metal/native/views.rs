@@ -78,7 +78,7 @@ fn class(writable: bool) -> Class {
 
 const IDENTITY_MAPPING: u32 = 0x1688;
 
-fn valid_mapping(mapping: u32) -> bool {
+pub(in crate::metal) fn valid_mapping(mapping: u32) -> bool {
     mapping >> 12 == 1 && (0..4).all(|i| (mapping >> (3 * i)) & 7 <= 5)
 }
 
