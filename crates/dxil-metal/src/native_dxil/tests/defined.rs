@@ -225,6 +225,60 @@ fn affected_private_load_needs_every_word_even_if_the_chosen_index_is_zero() {
     cannot_refine(ir, "uninitialized private storage");
 }
 
+#[test]
+fn conditional_lifetime_can_invalidate_an_unconditional_load() {
+    use ir::{Scalar, Ty};
+
+    // A separate allocation has exactly one fixed store at entry and a
+    // fixed load at exit. Only the lifetime marker depends on the PHI.
+    let mut ir = imported(EDGES);
+    let Exit::Branch { yes, .. } = ir.blocks[1].exit else {
+        panic!()
+    };
+    let exit = ir.blocks.len() - 1;
+    let value = find(&mut ir, |i| matches!(i.op, Op::Memory(Access::Store))).args[1];
+    let size = ir.values.len();
+    ir.values.push(Value {
+        ty: ir::ULONG,
+        data: Data::Bits(4),
+    });
+    let ptr = |s| Ty::Pointer {
+        space: memory::PRIVATE,
+        scalar: Some(s),
+    };
+    let mut append = |block: usize, op, args, ty| {
+        let result = (ty != Ty::Void).then(|| {
+            ir.values.push(Value {
+                ty,
+                data: Data::Result,
+            });
+            ir.values.len() - 1
+        });
+        let code = &mut ir.blocks[block].code;
+        code.push(Inst {
+            loc: ir::Location {
+                block,
+                instruction: code.len(),
+            },
+            result,
+            op: Op::Memory(op),
+            args,
+        });
+        result
+    };
+    let cell = append(0, Access::Alloca { words: 1 }, vec![], ptr(Scalar::U32)).unwrap();
+    append(0, Access::Store, vec![cell, value], Ty::Void);
+    let bytes = append(yes, Access::Bitcast, vec![cell], ptr(Scalar::U8)).unwrap();
+    append(yes, Access::Lifetime, vec![size, bytes], Ty::Void);
+    append(exit, Access::Load, vec![cell], ir::UINT);
+    append(yes, Access::Store, vec![cell, value], Ty::Void);
+    let rewrite = ir.blocks[yes].code.pop().unwrap();
+    assert!(matches!(verify::prepare(&mut ir, Some(&guard_root())),
+        Err(Error::Unsupported(e)) if e.contains("uninitialized private storage")));
+    ir.blocks[yes].code.push(rewrite);
+    verify::prepare(&mut ir, Some(&guard_root())).unwrap();
+}
+
 fn edge_payload(ir: &Shader) -> usize {
     ir.blocks[1]
         .code

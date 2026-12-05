@@ -258,9 +258,15 @@ pub(super) fn check(ir: &Shader, plan: &Plan, mut roots: Vec<Id>) -> Result<()> 
                     bases.insert(plan.memory.origins[&a[0]]);
                     continue;
                 }
+                // Even with fixed stores and loads, a conditional lifetime
+                // boundary between them can invalidate the earlier writes.
+                Op::Memory(Access::Lifetime) => {
+                    bases.insert(plan.memory.origins[&a[1]]);
+                    continue;
+                }
                 // These form integer offsets only. Check every eventual
                 // dereference through its allocation, including aliases.
-                Op::Memory(Access::Lifetime | Access::Offset { .. } | Access::Bitcast) => continue,
+                Op::Memory(Access::Offset { .. } | Access::Bitcast) => continue,
                 Op::Memory(_) => "storage address or conditional access",
                 Op::Dx { opcode, .. } => match opcode {
                     op if math::signature(op).is_some() => continue,
