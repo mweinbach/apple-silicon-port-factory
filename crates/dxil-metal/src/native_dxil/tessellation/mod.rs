@@ -234,6 +234,7 @@ pub(super) fn translate(
         msl,
         access,
         optimizations,
+        fragment_gradients: Vec::new(),
         source_entry: ir.entry,
         reflection: ShaderReflection {
             stage,

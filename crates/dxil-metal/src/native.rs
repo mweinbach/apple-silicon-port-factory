@@ -26,6 +26,8 @@ pub struct NativeTranslation {
     /// Original export, before Metal naming. SM4/5 has one implicit entry.
     pub source_entry: String,
     pub bindings: NativeBindings,
+    /// DXIL fragment sites widened to preserve quad derivatives.
+    pub fragment_gradients: Vec<crate::native_dxil::FragmentGradient>,
     pub msl: String,
     pub reflection: ShaderReflection,
 }
@@ -59,6 +61,7 @@ pub fn translate_native(req: &CompileRequest<'_>) -> Result<NativeTranslation, E
             producer: ShaderProducer::NativeDxbc,
             source_entry: "main".into(),
             bindings: NativeBindings::Dxbc(out.bindings),
+            fragment_gradients: Vec::new(),
             msl: out.msl,
             reflection: out.reflection,
         }
@@ -69,6 +72,7 @@ pub fn translate_native(req: &CompileRequest<'_>) -> Result<NativeTranslation, E
             producer: ShaderProducer::NativeDxil,
             source_entry: out.source_entry,
             bindings: NativeBindings::Dxil(out.access),
+            fragment_gradients: out.fragment_gradients,
             msl: out.msl,
             reflection: out.reflection,
         }

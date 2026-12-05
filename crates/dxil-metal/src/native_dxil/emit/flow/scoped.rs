@@ -44,6 +44,65 @@ fn schedule(order: &[usize], loops: &cfg::Loops, count: usize) -> Vec<usize> {
     result
 }
 
+/// Only the gradient itself may run on a lane that skipped this block.
+/// Keep the ordinary instructions on either side in their original order.
+pub(in super::super) fn flush_active(out: &mut String, body: &mut String) {
+    if !body.is_empty() {
+        out.push_str("if (pf_live) {\n");
+        indented(out, body, 1);
+        out.push_str("}\n");
+        body.clear();
+    }
+}
+
+/// Every lane follows the same lexical loops until the last member of
+/// its quad leaves. A parked lane retains its pending destination (or
+/// the return sentinel) and can still supply pixel inputs. Only live lanes
+/// execute source transfers, including the simultaneous phi copies.
+pub(in super::super) fn write_quads(
+    out: &mut String,
+    ir: &Shader,
+    blocks: &[String],
+    exit: &str,
+) -> Result<()> {
+    let order = cfg::order(&ir.blocks)?;
+    let pred = cfg::predecessors(&ir.blocks)?;
+    let loops = cfg::natural_loops(&ir.blocks, &order, &pred)
+        .ok_or_else(|| unsupported("masked gradients require reducible, bounded loop nesting"))?;
+    check_loop_masks(ir, &loops, &cfg::joins(&ir.blocks, &pred))?;
+    let order = schedule(&order, &loops, blocks.len());
+    let mut ends = Vec::new();
+    indented(out, "uint block_id = 0u;", 1);
+    for (i, &b) in order.iter().enumerate() {
+        if let Some(members) = loops.get(&b) {
+            indented(
+                out,
+                &format!("while (quad_any(block_id == {b}u)) {{"),
+                1 + ends.len(),
+            );
+            ends.push(i + members.len());
+        }
+        let depth = 1 + ends.len();
+        indented(out, "{", depth);
+        indented(
+            out,
+            &format!("const bool pf_live = block_id == {b}u;"),
+            depth + 1,
+        );
+        indented(out, &blocks[b], depth + 1);
+        indented(out, "if (pf_live) {", depth + 1);
+        transfer(out, ir, b, "block_id = ~0u;", depth + 2)?;
+        indented(out, "}", depth + 1);
+        indented(out, "}", depth);
+        while ends.last() == Some(&(i + 1)) {
+            ends.pop();
+            indented(out, "}", 1 + ends.len());
+        }
+    }
+    indented(out, exit, 1);
+    Ok(())
+}
+
 pub(super) fn write(
     out: &mut String,
     ir: &Shader,

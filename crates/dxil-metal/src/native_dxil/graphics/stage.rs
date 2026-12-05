@@ -1,5 +1,5 @@
 //! Generate the linked Metal stage boundary around the common SSA body.
-use super::super::{bindings::Plan, convergence, emit, ir::Shader, unsupported, Result};
+use super::super::{bindings::Plan, emit, ir::Shader, unsupported, FragmentGradient, Result};
 use super::{uses, Component, Field, Interface, Semantic};
 use crate::runtime::STAGE_IN_ATTRIBUTE_START_INDEX;
 use std::fmt::Write;
@@ -46,7 +46,7 @@ impl Field {
         ))
     }
 
-    pub(super) fn load(&self, column: u32) -> String {
+    pub(in crate::native_dxil) fn load(&self, column: u32) -> String {
         use Semantic::*;
         match self.semantic {
             // Metal includes the draw bases in both IDs. Subtract in unsigned
@@ -78,7 +78,7 @@ impl Interface {
         ir: &Shader,
         plan: &Plan,
         entry: &str,
-    ) -> Result<()> {
+    ) -> Result<Vec<FragmentGradient>> {
         use Semantic::*;
         let has = |kind| self.inputs.iter().any(|f| f.semantic == kind);
         let mut args = Vec::new();
@@ -160,17 +160,13 @@ impl Interface {
             }
             "return pf_out;"
         };
-        let flow = emit::body(s, ir, plan, exit)?;
-        match flow {
-            emit::ControlFlow::Scoped => convergence::check_derivatives(ir, plan, true)?,
-            emit::ControlFlow::BlockSelector if super::uses_derivatives(ir) => {
-                return Err(unsupported(
-                    "fragment derivatives require structured control flow",
-                ));
-            }
-            _ => (),
+        let (flow, sites) = emit::body_with_gradients(s, ir, plan, exit)?;
+        if flow == emit::ControlFlow::BlockSelector && super::uses_derivatives(ir) {
+            return Err(unsupported(
+                "fragment derivatives require structured control flow",
+            ));
         }
         s.push_str("}\n");
-        Ok(())
+        Ok(sites)
     }
 }

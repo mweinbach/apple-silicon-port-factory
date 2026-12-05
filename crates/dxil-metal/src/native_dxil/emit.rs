@@ -4,11 +4,12 @@ use super::{
     bindings::{Binding, Plan, ResourceAccess, ResourceKind as Kind},
     invalid,
     ir::*,
-    unsupported, wave, Result,
+    unsupported, wave, FragmentGradient, Result,
 };
 use std::fmt::Write;
 
 mod flow;
+mod gradients;
 
 const HEADER: &str = r#"#include <metal_stdlib>
 using namespace metal;
@@ -57,16 +58,25 @@ pub(super) fn preamble_for(plan: &Plan) -> String {
     s
 }
 
+#[cfg(test)]
 pub(super) fn source(ir: &Shader, plan: &Plan, entry: &str) -> Result<String> {
+    Ok(source_with_gradients(ir, plan, entry)?.0)
+}
+
+pub(super) fn source_with_gradients(
+    ir: &Shader,
+    plan: &Plan,
+    entry: &str,
+) -> Result<(String, Vec<FragmentGradient>)> {
     let mut s = preamble_for(plan);
     super::ray_query::preamble(&mut s, ir);
     if let Some(m) = &ir.mesh {
         m.emit(&mut s, ir, plan, entry)?;
-        return Ok(s);
+        return Ok((s, Vec::new()));
     }
     if let Some(g) = &ir.graphics {
-        g.emit(&mut s, ir, plan, entry)?;
-        return Ok(s);
+        let sites = g.emit(&mut s, ir, plan, entry)?;
+        return Ok((s, sites));
     }
     // A valid external name can still be an MSL keyword or collide with a
     // helper declaration. Only the checked host name enters the string.
@@ -87,7 +97,7 @@ pub(super) fn source(ir: &Shader, plan: &Plan, entry: &str) -> Result<String> {
     wave::compute_ids(&mut s, ir)?;
     body(&mut s, ir, plan, "return;")?;
     s.push_str("}\n");
-    Ok(s)
+    Ok((s, Vec::new()))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,13 +111,27 @@ pub(super) enum ControlFlow {
 /// Common stage body. Stage wrappers supply the exit (for example a return
 /// of an output struct). Reject BlockSelector for convergence-sensitive ops.
 pub(super) fn body(s: &mut String, ir: &Shader, plan: &Plan, exit: &str) -> Result<ControlFlow> {
+    Ok(body_with_gradients(s, ir, plan, exit)?.0)
+}
+
+pub(super) fn body_with_gradients(
+    s: &mut String,
+    ir: &Shader,
+    plan: &Plan,
+    exit: &str,
+) -> Result<(ControlFlow, Vec<FragmentGradient>)> {
     super::memory::declarations(s, ir, &plan.memory);
     body_in_scope(s, ir, plan, exit)
 }
 
 /// Wrappers with cooperative epilogues declare group storage outside the
 /// scope that implements per-invocation returns.
-pub(super) fn body_in_scope(s: &mut String, ir: &Shader, plan: &Plan, exit: &str) -> Result<ControlFlow> {
+pub(super) fn body_in_scope(
+    s: &mut String,
+    ir: &Shader,
+    plan: &Plan,
+    exit: &str,
+) -> Result<(ControlFlow, Vec<FragmentGradient>)> {
     body_with(s, ir, plan, exit, |_, _, _| Ok(false))
 }
 
@@ -118,14 +142,20 @@ pub(super) fn body_with(
     plan: &Plan,
     exit: &str,
     mut stage: impl FnMut(&mut String, &mut String, &Inst) -> Result<bool>,
-) -> Result<ControlFlow> {
+) -> Result<(ControlFlow, Vec<FragmentGradient>)> {
     // Linked stages can have their own semantic verifier. Never omit an
     // undefined edge copy without the same proof on the final graph.
     let guards = super::guards::verify(ir)?;
+    let gradients = gradients::lower(ir, plan)?;
+    let masked = gradients.values().any(|site| site.info.masked);
+    let mut sites = Vec::with_capacity(gradients.len());
     super::texture::gather_declarations(s, ir, plan);
     let mut blocks = Vec::new();
     for (n, b) in ir.blocks.iter().enumerate() {
-        let mut text = format!("// block {n}\n");
+        let mut quad = String::new();
+        let mut text = String::new();
+        let comment = if masked { &mut quad } else { &mut text };
+        writeln!(comment, "// block {n}").unwrap();
         for i in &b.code {
             if stage(s, &mut text, i).map_err(|e| e.at(i.loc))? {
                 continue;
@@ -154,6 +184,16 @@ pub(super) fn body_with(
                 } else if ty != Ty::Handle {
                     writeln!(s, "  {} v{id};", msl_type(ty)?).unwrap();
                 }
+                if let Some(site) = gradients.get(&id) {
+                    sites.push(site.info);
+                    if site.info.masked {
+                        flow::flush_active(&mut quad, &mut text);
+                        quad.push_str(&site.code);
+                    } else {
+                        text.push_str(&site.code);
+                    }
+                    continue;
+                }
             }
             let guard = guards.store_condition(i);
             if let Some((flag, nonzero)) = guard {
@@ -165,7 +205,16 @@ pub(super) fn body_with(
                 text.push_str("}\n");
             }
         }
-        blocks.push(text);
+        if masked {
+            flow::flush_active(&mut quad, &mut text);
+            blocks.push(quad);
+        } else {
+            blocks.push(text);
+        }
+    }
+    if masked {
+        flow::write_quads(s, ir, &blocks, exit)?;
+        return Ok((ControlFlow::Scoped, sites));
     }
     let convergent = plan.memory.group_sync || super::graphics::uses_derivatives(ir);
     let flow = flow::write(s, ir, &blocks, exit, convergent)?;
@@ -174,7 +223,7 @@ pub(super) fn body_with(
             "group synchronization requires structured control flow",
         ));
     }
-    Ok(flow)
+    Ok((flow, sites))
 }
 
 pub(super) fn msl_type(ty: Ty) -> Result<&'static str> {

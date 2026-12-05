@@ -386,6 +386,7 @@ pub(super) fn translate(
             json: String::new(),
         },
         optimizations,
+        fragment_gradients: Vec::new(),
         access: plan.access,
         source_entry: ir.entry.clone(),
     })

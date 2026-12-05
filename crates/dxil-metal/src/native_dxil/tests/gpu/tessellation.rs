@@ -121,6 +121,7 @@ fn tessellation_pattern_against_d3d() {
         msl: format!("{source}\n{PROBE}"),
         source_entry: "probe".into(),
         optimizations: vec![],
+        fragment_gradients: vec![],
         access: vec![],
         reflection: ShaderReflection {
             stage: ShaderStage::Compute,

@@ -9,6 +9,7 @@ use std::fmt::Write;
 
 mod counted;
 mod scoped;
+pub(super) use scoped::{flush_active, write_quads};
 
 fn copies(out: &mut String, ir: &Shader, from: usize, to: usize) -> Result<()> {
     let mut ids = vec![];
@@ -34,7 +35,7 @@ fn copies(out: &mut String, ir: &Shader, from: usize, to: usize) -> Result<()> {
     Ok(())
 }
 
-fn indented(out: &mut String, body: &str, depth: usize) {
+pub(super) fn indented(out: &mut String, body: &str, depth: usize) {
     let pad = "  ".repeat(depth);
     for line in body.lines() {
         writeln!(out, "{pad}{line}").unwrap();

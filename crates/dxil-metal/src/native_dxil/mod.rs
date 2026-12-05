@@ -85,6 +85,26 @@ fn unsupported(s: impl Into<String>) -> Error {
     Error::Unsupported(s.into())
 }
 
+/// A fragment operation that needed quad-wide evaluation on the final graph.
+/// The flags describe possibilities at translation time, not observed pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FragmentGradient {
+    /// Original DXIL location and operation.
+    pub block: usize,
+    pub instruction: usize,
+    pub opcode: u32,
+    /// Some neighbors may bypass the source instruction.
+    pub masked: bool,
+    /// A masked spatial operand may be a computed temporary. D3D leaves its
+    /// gradient undefined if the quad actually splits at this instruction.
+    pub temporary: bool,
+    /// Texture or sampler selection may vary within the quad.
+    pub indexed: bool,
+    /// At least one such index lacks the nonuniform annotation. Actual
+    /// divergence of that index is outside the source guarantee.
+    pub unmarked_index: bool,
+}
+
 /// Source and metadata for the existing root-signature ABI. The Metal entry is
 /// `reflection.function_name`. Native reflection has no converter JSON.
 #[derive(Debug, Clone, PartialEq)]
@@ -95,6 +115,8 @@ pub struct Translation {
     /// non-aliasing, residency, descriptor stability or barrier elision.
     pub access: Vec<ResourceAccess>,
     pub source_entry: String,
+    /// Widened sites on the final graph, even when optional passes are off.
+    pub fragment_gradients: Vec<FragmentGradient>,
     /// Ordered explanations of the optional changes applied to checked SSA.
     pub optimizations: Vec<Optimization>,
 }
@@ -285,7 +307,7 @@ fn compile(
         },
         _ => return Err(invalid("multiple stage interfaces")),
     };
-    let msl = emit::source(&ir, &plan, function_name)?;
+    let (msl, fragment_gradients) = emit::source_with_gradients(&ir, &plan, function_name)?;
     Ok(Translation {
         msl,
         reflection: ShaderReflection {
@@ -299,6 +321,7 @@ fn compile(
         },
         access: plan.access,
         source_entry: ir.entry,
+        fragment_gradients,
         optimizations,
     })
 }

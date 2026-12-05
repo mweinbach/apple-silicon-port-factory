@@ -50,8 +50,8 @@ pub(super) fn verify(
     dim.offsets(ir, &a[6..9])?;
     if compare {
         ir.defined(a[9])?;
-        // The shared derivative verifier checks both selections after
-        // all handles are known, as for ordinary implicit samples.
+        // The fragment emitter handles both descriptor selections with
+        // the same quad rules as ordinary implicit samples.
         if op == 64 && !ir.undef(a[10]) {
             return Err(unsupported("SampleCmp with per-sample LOD clamp"));
         }
@@ -124,8 +124,11 @@ pub(in crate::native_dxil) fn check_sampling(
                 .filter(|r| r.comparison)
         };
         if let Some(r) = lookup(0) {
-            let implicit = matches!(op, 60 | 61 | 64) && shape(r.kind)?.axes == 1;
-            if !implicit && !matches!(op, 62 | 63 | 65 | 66) {
+            // Both logical lines and 2D views use Metal depth2d or
+            // depth2d_array. SampleCmp takes the real spatial footprint,
+            // an independent rounded array layer and a scalar reference.
+            let color_line = matches!(op, 60 | 61) && shape(r.kind)?.axes == 1;
+            if !color_line && !matches!(op, 62..=66) {
                 return Err(unsupported("operation on a comparison depth view").at(i.loc));
             }
             scalar[i.result.ok_or_else(|| invalid("missing depth result"))?] = true;
