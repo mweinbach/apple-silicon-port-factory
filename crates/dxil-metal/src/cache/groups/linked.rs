@@ -134,6 +134,9 @@ impl ShaderPipeline {
                 }
             };
             native = result.vertex.producer.is_native();
+            if let Some(pixel) = &result.pixel {
+                ordered::reject_other_partner(pixel)?;
+            }
             for s in result.iter() {
                 self.check_approval(recipe, s)?;
                 if s.producer.is_native() != native {

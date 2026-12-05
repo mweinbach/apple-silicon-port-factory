@@ -77,6 +77,11 @@ Use `--json` for the full report on stdout. Progress and summaries go to stderr.
   A request can have several kinds. Some describe unspecified source values,
   others describe transport or synchronization. An empty list gives no
   general guarantee of defined source behavior.
+* The report scope is `standalone_stage`. Both `translation` and `artifact`
+  carry `required_ordered_link` when a fragment needs the ordered vertex ABI.
+  `summary.requires_ordered_vertex` counts these occurrences once, including
+  in a successful cache-only replay. A null field says nothing about other
+  requirements for linking the stage.
 
 A library can still need other stages, an attachment layout, resource
 admission and device pipeline creation. A visible tessellation function is
@@ -91,8 +96,8 @@ pipelines, draw results, gameplay, Vulkan coverage or other GPUs.
   entry, `unwritten_color` identifies lanes that may lack a store on a
   surviving return. Such lanes receive a zero word only when no store executes.
   Every executed store retains its original position. Depth and coverage
-  still require stores. A linked projection still requires all live source
-  stores. No attachment or write mask is inferred.
+  still require stores. Linked projections have separate checks and metadata.
+  No attachment or write mask is inferred.
 * Apple's [Metal Shader Converter](https://developer.apple.com/metal/shader-converter/)
   API documents `IRCompilerSetIntRTMask` in `metal_irconverter.h` as requesting
   a bitcast. For an explicitly marked float color the unprojected native DXIL
@@ -108,17 +113,35 @@ pipelines, draw results, gameplay, Vulkan coverage or other GPUs.
   payload. The corresponding unnamed emulated geometry entry exports the
   native mesh function. Patch and unknown vertex topologies lack this contract.
   The renderer still verifies both stages and draw state when linking.
+* For an unnamed, unprojected DXIL pixel request with a rasterizer-ordered
+  view and a declared layer or viewport index, the compiler preserves the
+  full signature, including unused declarations. The pixel sees the leading
+  vertex's raw index even when the rasterizer selects a different destination
+  ([Direct3D 11.3, sections 8.14, 24.4 and 24.5](https://microsoft.github.io/DirectX-Specs/d3d/archive/D3D11_3_FunctionalSpec.htm)).
+  The `pf_standalone_ordered_fragment_v1` entry has a distinct reflection
+  tag. `required_ordered_link` names `pf_ordered_vertex_v1` and identifies
+  which flat indices and primitive ID offset the pixel needs.
+  `ShaderPipeline::compile_graphics` checks this partner, the shared root
+  and original packed inputs on builds and disk hits. Mesh and emulated
+  groups reject the entry. Direct Metal callers must also supply the ordered
+  [draw parameters at vertex buffer 5](../../src/native_dxil/geometry/ordered.metal),
+  including live routing limits and the correct split mode. The stage does
+  not infer these limits. The renderer requires its own linked projection.
 
 ## Focused controls
 
 ```sh
 export MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1
 cargo test --locked -p dxil-metal --example standalone-coverage --target aarch64-apple-darwin -- --include-ignored --test-threads=1
-cargo test --locked -p dxil-metal --lib --test native_dxbc --test native_dxil_graphics --target aarch64-apple-darwin -- standalone unnamed_emulated manifest::inventory native_dxil::graphics::tests wire::fragment::tests --include-ignored --test-threads=1
+cargo test --locked -p dxil-metal --lib --test native_dxbc --test native_dxil_graphics --target aarch64-apple-darwin -- standalone unnamed_emulated manifest::inventory native_dxil::graphics::tests wire::fragment::tests wire::bindings::tests::versioned_selections --include-ignored --test-threads=1
 cargo test --locked -p d3d12-metal --test gpu_native_geometry --target aarch64-apple-darwin -- --ignored --exact standalone_geometry_readback --test-threads=1
 ```
 
 The authored fragment fixture checks both branch outcomes and raw integer
-words across three attachments. The geometry control independently compiles
+words across three attachments. The ordered fixture draws two overlapping
+triangles together and separately, reopens the same stages in another process
+and checks raw indices, primitive IDs and per-pixel ordered writes. It also
+rejects an ordinary partner, a renamed ordinary partner, a missing index and
+incorrect register packing. The geometry control independently compiles
 the unnamed stages and checks their library bytes and reflection against the
-stages used in an instanced draw. Neither test requires a private capture.
+stages used in an instanced draw. These tests require no private capture.

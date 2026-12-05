@@ -116,7 +116,9 @@ impl NativeTranslation {
                 });
             }
         }
-        if let crate::StageInfo::StandaloneFragment { outputs, .. } = &self.reflection.info {
+        if let crate::StageInfo::StandaloneFragment { outputs, .. }
+        | crate::StageInfo::OrderedStandaloneFragment { outputs, .. } = &self.reflection.info
+        {
             for (slot, color) in outputs.colors.iter().enumerate() {
                 let mask = outputs.possibly_unwritten[slot];
                 if mask != 0 {

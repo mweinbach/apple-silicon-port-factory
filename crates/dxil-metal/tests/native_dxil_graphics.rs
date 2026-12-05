@@ -9,6 +9,8 @@ use dxil_metal::{
 mod capture;
 #[path = "native_dxil_graphics/standalone.rs"]
 mod standalone;
+#[path = "native_dxil_graphics/standalone_ordered.rs"]
+mod standalone_ordered;
 #[cfg(all(target_os = "macos", feature = "metal"))]
 #[path = "native_dxil_graphics/gpu.rs"]
 mod gpu;
