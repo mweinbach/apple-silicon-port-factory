@@ -1078,6 +1078,10 @@ fn layered_strip<const BYTES: usize>(format: u32) {
 }
 
 fn legacy_instances(native: bool, combined: bool, format: u32) {
+    draw_legacy_instances(native, combined, format, false)
+}
+
+fn draw_legacy_instances(native: bool, combined: bool, format: u32, verify_standalone: bool) {
     let vs = legacy::guest_vs();
     let gs = legacy::instanced_geometry(2, combined);
     let ps = legacy::solid_cyan();
@@ -1102,6 +1106,37 @@ fn legacy_instances(native: bool, combined: bool, format: u32) {
         assert_eq!(stage.producer.is_native(), native);
     }
     assert_eq!(geometry.stage_in.is_none(), native);
+    if verify_standalone {
+        use dxil_metal::{
+            CompileOptions, CompileRequest, InputTopology, ShaderPipeline, StageInMode,
+        };
+        let compiler = ShaderPipeline::global().unwrap();
+        let mesh = CompileOptions {
+            geometry_tessellation_emulation: true,
+            ..Default::default()
+        };
+        let object = CompileOptions {
+            stage_in_mode: StageInMode::SeparateFunction,
+            input_topology: Some(InputTopology::Point),
+            ..mesh.clone()
+        };
+        // Compile the original unnamed stages independently. Prove these
+        // exact bytes and contracts are the ones exercised by the checked
+        // renderer draw below. The two routes must retain distinct keys.
+        for (bytes, opts, drawn) in [(&vs, &object, &p.vs), (&gs, &mesh, &geometry.gs)] {
+            let request = CompileRequest::new(bytes, Some(&rs), opts).stage(drawn.stage);
+            let standalone = compiler.compile(&request).unwrap();
+            assert_ne!(standalone.key, drawn.key);
+            assert_eq!(standalone.producer, drawn.producer);
+            assert_eq!(standalone.reflection, drawn.reflection);
+            assert_eq!(standalone.native_bindings, drawn.native_bindings);
+            assert!(
+                standalone.metallib == drawn.metallib,
+                "different {:?} library",
+                drawn.stage
+            );
+        }
+    }
     // Draw instances move the triangles up by 0, 2 and 4 pixels. The two
     // GS instances move them up by 0 and 8, independently of the draw count.
     let mut data = [0; 12];
@@ -1133,6 +1168,47 @@ fn legacy_instances(native: bool, combined: bool, format: u32) {
             },
         );
     }
+}
+
+#[test]
+#[ignore = "requires a physical Metal 4 GPU and the Xcode Metal toolchain"]
+fn standalone_geometry_readback() {
+    if std::env::var_os("PF_GEOMETRY_TEST_CHILD").is_some() {
+        draw_legacy_instances(true, false, 2, true);
+        draw_legacy_instances(true, true, 2, true);
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("standalone-geometry-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "standalone_geometry_readback",
+            "--test-threads=1",
+            "--nocapture",
+        ])
+        .env("PF_GEOMETRY_TEST_CHILD", &dir)
+        .env("PORT_SHADER_COMPILER", "native")
+        .env("PORT_SHADER_BACKEND", "inprocess")
+        .env("PORT_SHADER_CACHE", dir.join("shaders"))
+        .env("PORT_PSO_CACHE", "off")
+        .env("PORT_SHADER_MANIFEST", "off")
+        .env("PORT_PSO_MANIFEST", "off")
+        .env("PORT_SHADER_CACHE_FALLBACK", "0")
+        .env("PORT_PSO_MANIFEST_FALLBACK", "0")
+        .env("METAL_IRCONVERTER_DYLIB", dir.join("absent"))
+        .env("AW2_DXILCONV", dir.join("absent"))
+        .env_remove("PORT_SHADER_FINGERPRINT")
+        .env_remove("PORT_SHADER_SELECTION")
+        .status()
+        .unwrap();
+    assert!(
+        status.success(),
+        "standalone geometry failed, artifacts in {}",
+        dir.display()
+    );
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 fn streams() {
