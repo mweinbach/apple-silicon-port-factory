@@ -6,6 +6,7 @@ use super::{
     bindings::{Binding, Plan, ResourceAccess, ResourceKind as Kind},
     invalid,
     ir::{Id, Inst, Op, Shader, FLOAT},
+    memory::Access,
     Result,
 };
 use crate::{runtime::DescriptorTableEntry, DescriptorRangeType as Class};
@@ -39,7 +40,7 @@ pub struct Guard {
 pub struct Dispatch {
     pub marker: u64,
     pub root: u64,
-    /// Separate writable uint2. Thread zero reports (1 = pass or 2 = fail, bits).
+    /// Separate pair of writable atomic words (status flags, raw LOD bits).
     pub report: u64,
     /// Zero selects the unmodified program and requires no report or views.
     pub allowed: u32,
@@ -48,6 +49,18 @@ pub struct Dispatch {
 }
 
 pub const MARKER: u64 = 1;
+
+// Keep the original pass/fail values. An invocation can now exit without a
+// sample, even while another invocation reports an unsafe operand.
+pub const PASSED: u32 = 1;
+pub const FAILED: u32 = 2;
+pub const SKIPPED: u32 = 4;
+
+/// Match the GPU predicate bit for bit, including under host flush-to-zero.
+pub fn exact_level(bits: u32) -> Option<u32> {
+    let bits = if bits == (-0.0f32).to_bits() { 0 } else { bits };
+    (0..LEVELS as u32).find(|&n| (n as f32).to_bits() == bits)
+}
 
 fn singleton(a: &ResourceAccess) -> bool {
     a.count == Some(1) && a.index_value.is_none() && a.root_index.is_none() && !a.nonuniform
@@ -114,23 +127,20 @@ pub fn contract(rows: &[ResourceAccess]) -> Result<Option<(&ResourceAccess, Guar
     Ok(Some((r, g)))
 }
 
-fn level(ir: &Shader, plan: &Plan, id: Id) -> Option<Level> {
+fn level(ir: &Shader, plan: &Plan, defs: &[Option<&Inst>], id: Id) -> Option<Level> {
     if ir.ty(id).ok()? != FLOAT {
         return None;
     }
     if let Ok(bits) = ir.uint(id) {
-        let x = f32::from_bits(bits);
-        let n = x as u32;
-        return (n < LEVELS as u32 && x == n as f32).then_some(Level::Fixed(n));
+        return exact_level(bits).map(Level::Fixed);
     }
-    // Require an unconditional read in the entry block. Moving a conditional,
-    // computed or lane-dependent operand into the dispatch check is unsound.
-    let def = |v| ir.blocks[0].code.iter().find(|i| i.result == Some(v));
-    let extract = def(id)?;
+    // An exact legacy vector and lane of one fixed root CBV. Its live byte
+    // extent, lifetime and lack of simultaneous writes are checked elsewhere.
+    let extract = defs[id]?;
     let Op::Extract(lane @ 0..=3) = extract.op else {
         return None;
     };
-    let load = def(extract.args[0])?;
+    let load = defs[extract.args[0]]?;
     if !matches!(load.op, Op::Dx { opcode: 59, .. }) {
         return None;
     }
@@ -146,15 +156,77 @@ fn level(ir: &Shader, plan: &Plan, id: Id) -> Option<Level> {
     Some(Level::RootCbv { offset, word })
 }
 
-fn sample(ir: &Shader, plan: &Plan, i: &Inst) -> Option<Guard> {
-    if !matches!(i.op, Op::Dx { opcode: 62, .. }) {
-        return None;
+fn uses(plan: &Plan, i: &Inst, n: usize) -> bool {
+    i.args.iter().any(|v| plan.handles.get(v) == Some(&n))
+}
+
+fn common(ir: &Shader, plan: &Plan, defs: &[Option<&Inst>], n: usize) -> Option<Guard> {
+    let mut guard = None;
+    // Check all SSA handles mapped to this row, including loop bodies,
+    // queries and accesses through another handle for the same binding.
+    for i in ir
+        .blocks
+        .iter()
+        .flat_map(|b| &b.code)
+        .filter(|i| uses(plan, i, n))
+    {
+        if !matches!(i.op, Op::Dx { opcode: 62, .. }) || plan.handles.get(&i.args[0]) != Some(&n) {
+            return None;
+        }
+        let sampler = &plan.access[*plan.handles.get(&i.args[1])?];
+        let g = Guard {
+            sampler: sampler.binding,
+            level: level(ir, plan, defs, i.args[9])?,
+        };
+        if !singleton(sampler) || guard.is_some_and(|other| other != g) {
+            return None;
+        }
+        guard = Some(g);
     }
-    let sampler = &plan.access[*plan.handles.get(&i.args[1])?];
-    singleton(sampler).then_some(Guard {
-        sampler: sampler.binding,
-        level: level(ir, plan, i.args[9])?,
-    })
+    guard
+}
+
+/// Stop each path at its first emitted sample. An invalid uniform level
+/// makes *every* such invocation return there. A path that never samples
+/// must have no effects either. In particular no thread can enter a group
+/// barrier while a peer returns on a failed check. Never hoist a CBV read
+/// from a conditional arm or assume the loop executes even once.
+fn before_effects(ir: &Shader, plan: &Plan, n: usize) -> bool {
+    // The structured emitter can widen a masked barrier to lanes that
+    // bypass it in DXIL. A walk of source edges alone would miss that
+    // rendezvous on the path of a peer that skips the checked sample.
+    if plan.memory.masked_sync.is_some() {
+        return false;
+    }
+    let mut todo = vec![0];
+    let mut seen = vec![false; ir.blocks.len()];
+    let mut found = false;
+    'path: while let Some(b) = todo.pop() {
+        if std::mem::replace(&mut seen[b], true) {
+            continue;
+        }
+        for i in &ir.blocks[b].code {
+            if i.result
+                .is_some_and(|id| plan.load_lanes.get(&id) == Some(&0))
+            {
+                continue; // omitted by the emitter
+            }
+            if uses(plan, i, n) {
+                found = true;
+                continue 'path;
+            }
+            match i.op {
+                Op::Binary { .. } | Op::Cast(_) | Op::Extract(_) | Op::Compare { .. }
+                | Op::Select | Op::Phi(_)
+                | Op::Memory(Access::Alloca { .. } | Access::Offset { .. } | Access::Bitcast | Access::Lifetime)
+                // Handle construction, legacy CBV reads and thread IDs.
+                | Op::Dx { opcode: 57 | 59 | 93..=96 | 216..=218, .. } => {}
+                _ => return false,
+            }
+        }
+        todo.extend(ir.blocks[b].exit.targets());
+    }
+    found
 }
 
 pub(super) fn derive(ir: &Shader, plan: &mut Plan) {
@@ -162,24 +234,21 @@ pub(super) fn derive(ir: &Shader, plan: &mut Plan) {
         .access
         .iter()
         .any(|r| r.write && r.kind.texture_component().is_some())
+        || !plan.access.iter().any(candidate)
     {
         return;
     }
-    // Start with a mandatory sample. Inspect every use in the final emitted
-    // body, including other SSA handles mapped to the same access record.
-    for first in &ir.blocks[0].code {
-        let Some(g) = sample(ir, plan, first) else {
-            continue;
-        };
-        let n = plan.handles[&first.args[0]];
+    let mut defs = vec![None; ir.values.len()];
+    for i in ir.blocks.iter().flat_map(|b| &b.code) {
+        if let Some(id) = i.result {
+            defs[id] = Some(i);
+        }
+    }
+    for n in 0..plan.access.len() {
         if !candidate(&plan.access[n]) {
             continue;
         }
-        let all_match = ir.blocks.iter().flat_map(|b| &b.code).all(|i| {
-            !i.args.iter().any(|v| plan.handles.get(v) == Some(&n))
-                || sample(ir, plan, i) == Some(g)
-        });
-        if all_match {
+        if let Some(g) = common(ir, plan, &defs, n).filter(|_| before_effects(ir, plan, n)) {
             plan.access[n].mip_guard = Some(g);
             if contract(&plan.access).is_ok() {
                 return;
@@ -196,7 +265,7 @@ pub(super) fn declaration(s: &mut String, r: &ResourceAccess) -> Result<()> {
         "struct PFMips {{
     ulong marker;
     constant uint* original;
-    device uint2* report;
+    device atomic_uint* report;
     uint allowed;
     uint reserved;
     {ty} views[{LEVELS}];
@@ -208,20 +277,10 @@ static_assert(sizeof(PFMips) == {}, \"mip dispatch ABI\");",
     Ok(())
 }
 
-pub(super) fn prologue(s: &mut String, r: &ResourceAccess, g: Guard) {
+pub(super) fn prologue(s: &mut String, r: &ResourceAccess) {
     let Binding::Table { offset, .. } = r.binding else {
         unreachable!()
     };
-    let bits = match g.level {
-        Level::Fixed(n) => format!("{}u", (n as f32).to_bits()),
-        Level::RootCbv { offset, word } => format!(
-            "reinterpret_cast<constant PFAddress*>(root + {})->data[{word}]",
-            offset / 4
-        ),
-    };
-    // Compare raw bits, including both zeros. No float-to-int conversion of
-    // NaN, infinity or a fractional level. The predicate is dispatch-uniform
-    // and dominates all stores, group barriers and wave operations.
     writeln!(
         s,
         "  constant uint* root = pf_arguments;
@@ -232,16 +291,32 @@ pub(super) fn prologue(s: &mut String, r: &ResourceAccess, g: Guard) {
     root = pf_mips->original;
   }}
   bool pf_project = pf_mips != nullptr && pf_mips->allowed != 0u;
-  uint pf_level = 0u;
-  if (pf_project) {{
-    uint bits = {bits};
-    uint canonical = bits == 0x80000000u ? 0u : bits;
-    while (pf_level < {LEVELS}u && as_type<uint>(float(pf_level)) != canonical) ++pf_level;
-    bool valid = pf_level < {LEVELS}u && (pf_mips->allowed & (1u << pf_level)) != 0u;
-    if (all(tid == uint3(0))) *pf_mips->report = uint2(valid ? 1u : 2u, bits);
-    if (!valid) return;
-  }}",
+  bool pf_checked = false;
+  uint pf_level = 0u;",
         offset / 4
     )
     .unwrap();
+}
+
+/// Use the actual SSA operand at its original site. All possible visits
+/// use the same uniform level. Thread zero witnesses execution, but it can
+/// skip every sample. Any invocation can set FAILED, even in that case.
+pub(super) fn check_sample(s: &mut String, operand: &str) {
+    writeln!(s,
+        "    if (pf_project && !pf_checked) {{
+      uint bits = as_type<uint>({operand});
+      uint canonical = bits == 0x80000000u ? 0u : bits;
+      while (pf_level < {LEVELS}u && as_type<uint>(float(pf_level)) != canonical) ++pf_level;
+      bool valid = pf_level < {LEVELS}u && (pf_mips->allowed & (1u << pf_level)) != 0u;
+      if (!valid || all(tid == uint3(0))) {{
+        atomic_store_explicit(pf_mips->report + 1, bits, memory_order_relaxed);
+        atomic_fetch_or_explicit(pf_mips->report, valid ? {PASSED}u : {FAILED}u, memory_order_relaxed);
+      }}
+      if (!valid) return;
+      pf_checked = true;
+    }}").unwrap();
+}
+
+pub(super) fn exit() -> String {
+    format!("{{ if (pf_project && !pf_checked && all(tid == uint3(0))) atomic_fetch_or_explicit(pf_mips->report, {SKIPPED}u, memory_order_relaxed); return; }}")
 }

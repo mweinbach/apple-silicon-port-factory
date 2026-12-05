@@ -219,6 +219,21 @@ mod tests {
     }
 
     #[test]
+    fn disjoint_mips_are_relative_and_cover_the_entire_slice_interval() {
+        let mut a = all();
+        let write = Mode::TextureUav(13, ShaderStage::Compute);
+        // Project mips 2..6 across slices 3..6 of object 1. Either end of
+        // that slice interval can disqualify an entire level.
+        a.texture(1, (2, 1), (1, 2), write);
+        a.texture(1, (2, 1), (6, 1), write);
+        a.texture(1, (3, 1), (2, 2), write);
+        a.texture(1, (4, 1), (5, 2), write);
+        a.texture(1, (5, 1), (3, 3), Mode::Read);
+        a.texture(2, (5, 1), (3, 3), write);
+        assert_eq!(a.disjoint_reads(1, (2, 4), (3, 3)), 0b1001);
+    }
+
+    #[test]
     fn texture_views_compare_actual_subresources_and_access_paths() {
         let mut views = all();
         views.texture(1, (1, 1), (0, 2), Mode::AtomicTexture(12));
