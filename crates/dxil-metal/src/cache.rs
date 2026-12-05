@@ -156,7 +156,7 @@ pub(crate) fn build_disabled() -> bool {
     cfg!(target_os = "ios")
         || is_cache_only_mode()
         || BackendKind::from_env() == Some(BackendKind::CacheOnly)
-        || crate::precompiled::active().is_some()
+        || crate::precompiled::sealed()
 }
 
 /// Check policy before discovering tools or compiling auxiliary Metal source.
@@ -969,6 +969,9 @@ impl ShaderPipeline {
     }
 
     fn open(config: CacheConfig, kind: BackendKind, requested: Option<CompilerPolicy>) -> Result<Self, Error> {
+        if crate::vulkan_bundle::active().is_some() && crate::precompiled::active().is_none() {
+            return Err(Error::Load("this Vulkan-only app has no Direct3D shader inventory".into()));
+        }
         if build_disabled() && kind != BackendKind::CacheOnly {
             return Err(Error::Load("this player requires cache-only shader execution".into()));
         }

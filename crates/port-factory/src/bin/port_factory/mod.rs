@@ -115,6 +115,7 @@ pub fn usage() -> ! {
            steam-convert <APPID_OR_NAME_OR_DIR> [--format app|aot-crate|shaders] [--out PATH] [--max-fns N] [--shader-limit N] [--no-shaders] [--pso-manifest DIR] [--no-host-pso-prewarm] [--bundle-shader-cache [DIR]] [--precompiled-shaders [--shader-manifest DIR] [--native-pipelines host|family] [--with-moltenvk]] [--sign-identity ID]\n\
                                                 One-click convert a Steam/Epic/store game or directory to macOS .app / AOT\n\
                                                 --precompiled-shaders uses PORT_SHADER_COMPILER=msc (default), native or prefer-native. With native or prefer-native, --pso-manifest alone packages only recipes. Add --shader-manifest for standalone stages\n\
+                                                For direct Vulkan app playback pass --vulkan-store DIR or --vulkan-capture DIR, plus --moltenvk FILE and --moltenvk-notices FILE. Both directories together check an imported store against the capture. PORT_SHADER_TARGET selects the exact deployment. Combine with --precompiled-shaders for Direct3D\n\
            steam-port <APPID_OR_NAME> [--qr | --user ACCOUNT] [--validate] [--skip-download] [--shader-limit N] [--no-shaders] [--out PATH.app] [--copy-to /Volumes/SSD] [--dry-run]\n\
                                                 Full end-to-end pipeline: Steam download -> .app bundle -> verify -> optional SSD copy\n\
            bundles [--json]                     List packaged .app bundles and mounted external SSDs\n\

@@ -249,12 +249,16 @@ pub fn verify_app_bundle_with_options(
     let shaderd_path = macos_dir.join("dxil-metald");
     let cache_root = resources_dir.join("ShaderCache");
     let precompiled = dxil_metal::precompiled::macos_inventory_required(&cache_root)?;
+    let has_vulkan = dxil_metal::vulkan_bundle::required(&contents)?;
+    let sealed = precompiled || has_vulkan;
     let mut profile = None;
-    if precompiled {
-        use dxil_metal::precompiled::{Bundle, Platform};
+    if sealed {
         if let Err(e) = crate::bundle_common::check_sealed_extras(app_path, &cache_root) {
             push(&mut checks, "precompiled_payload", BundleCheckStatus::Fail, e.to_string());
         }
+    }
+    if precompiled {
+        use dxil_metal::precompiled::{Bundle, Platform};
         match Bundle::verify_for(&cache_root, Platform::MacOS) {
             Ok(verified) => {
                 let bundle = verified.bundle;
@@ -281,7 +285,49 @@ pub fn verify_app_bundle_with_options(
                 e.to_string(),
             ),
         }
-        let (status, detail) = if shaderd_path.exists() {
+    }
+    let manifest_path = resources_dir.join("game.toml");
+    let manifest = GameManifest::parse(&fs::read_to_string(&manifest_path).unwrap_or_default());
+    let mut vulkan = None;
+    if has_vulkan {
+        let primary = Path::new(manifest.exe.as_deref().unwrap_or_default());
+        match dxil_metal::vulkan_bundle::Package::verify(&contents, primary) {
+            Ok(package) => {
+                let valid = has_port_runner
+                    && package.has_direct3d == precompiled
+                    && profile.as_ref().is_none_or(|b| b.moltenvk)
+                    && launcher_path.as_deref().is_some_and(|p| {
+                        p.parent() == Some(macos_dir.as_path())
+                            && is_macho_file(p)
+                            && !p.is_symlink()
+                    });
+                if valid {
+                    push(
+                        &mut checks,
+                        "vulkan_store",
+                        BundleCheckStatus::Pass,
+                        package.description(),
+                    );
+                    vulkan = Some(package);
+                } else {
+                    push(
+                        &mut checks,
+                        "vulkan_store",
+                        BundleCheckStatus::Fail,
+                        "Vulkan package requires its native launcher, renderer and matching Direct3D selection".into(),
+                    );
+                }
+            }
+            Err(e) => push(
+                &mut checks,
+                "vulkan_store",
+                BundleCheckStatus::Fail,
+                e.to_string(),
+            ),
+        }
+    }
+    if sealed {
+        let (status, detail) = if shaderd_path.exists() || shaderd_path.is_symlink() {
             (
                 BundleCheckStatus::Fail,
                 "unexpected dxil-metald in precompiled app",
@@ -307,10 +353,8 @@ pub fn verify_app_bundle_with_options(
     }
 
     // 3. Manifest & Game payload + symlink audit across Contents/
-    let manifest_path = resources_dir.join("game.toml");
     if manifest_path.is_file() {
-        let content = fs::read_to_string(&manifest_path).unwrap_or_default();
-        let parsed = GameManifest::parse(&content);
+        let parsed = manifest;
         let exe_field = parsed.exe.clone().unwrap_or_default();
         let overrides = parsed
             .builtin_overrides
@@ -494,10 +538,14 @@ pub fn verify_app_bundle_with_options(
     let msc = frameworks_dir.join("libmetalirconverter.dylib");
     let dxilconv = frameworks_dir.join("libdxilconv.dylib");
     let moltenvk = frameworks_dir.join("libMoltenVK.dylib");
-    if precompiled {
+    if sealed {
         let valid = !msc.exists()
             && !dxilconv.exists()
-            && profile.as_ref().is_some_and(|b| b.moltenvk == moltenvk.is_file());
+            && (!has_vulkan || moltenvk.is_file())
+            && (!precompiled
+                || profile
+                    .as_ref()
+                    .is_some_and(|b| b.moltenvk == moltenvk.is_file()));
         push(&mut checks, "frameworks", if valid { BundleCheckStatus::Pass } else { BundleCheckStatus::Fail },
             format!("precompiled app requires absent converters and declared Vulkan runtime (MSC={}, DXILConv={}, MoltenVK={})",
                 msc.exists(), dxilconv.exists(), moltenvk.is_file()));
@@ -581,7 +629,11 @@ pub fn verify_app_bundle_with_options(
                     for (minos, _sdk) in
                         parse_vtool_macos_versions(&String::from_utf8_lossy(&out.stdout))
                     {
-                        if version_major(&minos).is_some_and(|m| m > 15) {
+                        // A direct package preserves its driver's actual minimum.
+                        // check_driver compares it to the declared app deployment.
+                        if !(has_vulkan && macho == &moltenvk)
+                            && version_major(&minos).is_some_and(|m| m > 15)
+                        {
                             bad_arch_or_minos.push(format!("{rel}: minos={minos} (> 15.x)"));
                         }
                     }
@@ -627,7 +679,7 @@ pub fn verify_app_bundle_with_options(
                 "macho_arch_minos",
                 BundleCheckStatus::Pass,
                 format!(
-                    "all {} Mach-O file(s) include arm64 with portable minos (<= 15.x)",
+                    "all {} Mach-O file(s) include arm64 with compatible deployment",
                     macho_files.len()
                 ),
             );
@@ -831,7 +883,7 @@ pub fn verify_app_bundle_with_options(
     }
 
     // 8. Live `env_clear()` cold-launch checks
-    if !precompiled && shaderd_path.is_file() && is_macho_file(&shaderd_path) {
+    if !sealed && shaderd_path.is_file() && is_macho_file(&shaderd_path) {
         match Command::new(&shaderd_path)
             .arg("--version")
             .env_clear()
@@ -874,6 +926,49 @@ pub fn verify_app_bundle_with_options(
         }
     }
 
+    if has_vulkan {
+        // Do not execute a damaged app to learn whether its contents match.
+        let signed = checks
+            .iter()
+            .any(|c| c.name == "codesign" && c.status == BundleCheckStatus::Pass);
+        if !signed {
+            push(
+                &mut checks,
+                "vulkan_startup",
+                BundleCheckStatus::Fail,
+                "a verified app signature is required to run the launcher".into(),
+            );
+        }
+        if checks.iter().any(|c| c.status == BundleCheckStatus::Fail) {
+            return Ok(BundleVerifyReport {
+                app_path: app_path.to_owned(),
+                checks,
+            });
+        }
+        let (Some(package), Some(launcher)) = (vulkan.as_ref(), launcher_path.as_deref()) else {
+            anyhow::bail!("missing Vulkan package or launcher");
+        };
+        match super::vulkan::verify_launch(launcher, package) {
+            Ok(detail) => push(
+                &mut checks,
+                "vulkan_startup",
+                BundleCheckStatus::Pass,
+                detail,
+            ),
+            Err(e) => {
+                push(
+                    &mut checks,
+                    "vulkan_startup",
+                    BundleCheckStatus::Fail,
+                    format!("{e:#}"),
+                );
+                return Ok(BundleVerifyReport {
+                    app_path: app_path.to_owned(),
+                    checks,
+                });
+            }
+        }
+    }
     if let Some(ref launcher) = launcher_path {
         if launcher.is_file() && is_macho_file(launcher) {
             match Command::new(launcher)
@@ -885,21 +980,30 @@ pub fn verify_app_bundle_with_options(
                     let stdout = String::from_utf8_lossy(&out.stdout);
                     let msc_ok = stdout.contains("Bundled Metal IR Conv  : true");
                     let helper_ok = stdout.contains("Bundled Shader Helper  : true");
-                    if precompiled {
-                        let valid = !msc_ok
-                            && !helper_ok
-                            && stdout.contains("Shader Mode            : precompiled")
-                            && profile.as_ref().is_some_and(|b| {
+                    if sealed {
+                        let pin = stdout
+                            .lines()
+                            .find_map(|l| l.trim().strip_prefix("Vulkan Package         : "));
+                        let d3d_ok = profile.as_ref().map_or(
+                            !precompiled && !stdout.contains("Shader Namespace       : "),
+                            |b| {
                                 // Original v1 launchers only printed the namespace.
-                                let policy = stdout.lines().find_map(|l| l.trim().strip_prefix("Shader Compiler        : "));
+                                let policy = stdout.lines().find_map(|l| {
+                                    l.trim().strip_prefix("Shader Compiler        : ")
+                                });
                                 let matches_policy = policy.map_or(
                                     b.policy() == dxil_metal::CompilerPolicy::Msc,
                                     |s| s == b.policy().as_str(),
                                 );
-                                matches_policy && stdout
-                                    .lines()
-                                    .any(|l| l.trim() == format!("Shader Namespace       : {}", b.namespace))
-                            });
+                                let expected = format!("Shader Namespace       : {}", b.namespace);
+                                matches_policy && stdout.lines().any(|l| l.trim() == expected)
+                            },
+                        );
+                        let valid = !msc_ok
+                            && !helper_ok
+                            && stdout.contains("Shader Mode            : precompiled")
+                            && pin == vulkan.as_ref().map(|p| p.id.as_str())
+                            && d3d_ok;
                         push(
                             &mut checks,
                             "cold_launcher_info",
@@ -909,7 +1013,7 @@ pub fn verify_app_bundle_with_options(
                                 BundleCheckStatus::Fail
                             },
                             if valid {
-                                "launcher pins the verified shader namespace".to_owned()
+                                "launcher pins the verified shader inventories".to_owned()
                             } else {
                                 format!("launcher disagrees with precompiled profile: {}", stdout.trim())
                             },

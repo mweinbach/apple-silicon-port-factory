@@ -1141,6 +1141,8 @@ pub(crate) fn scan_shader_cache_with_xattr_mode(
 /// The index owns the whole shader cache. A copied game directory or an
 /// extra framework must not introduce a second cache or build tool.
 pub(crate) fn check_sealed_extras(app: &Path, shader_cache: &Path) -> Result<()> {
+    let contents = app.join("Contents");
+    let vulkan = contents.join(dxil_metal::vulkan_bundle::ROOT).exists();
     let mut dirs = vec![app.to_owned()];
     while let Some(dir) = dirs.pop() {
         for entry in fs::read_dir(&dir)? {
@@ -1154,6 +1156,27 @@ pub(crate) fn check_sealed_extras(app: &Path, shader_cache: &Path) -> Result<()>
                 continue;
             }
             let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if vulkan
+                && (name.ends_with(".request-v1.json")
+                    || name.ends_with(".linked-v1.json")
+                    || (name == "libmoltenvk.dylib"
+                        && file != contents.join(dxil_metal::vulkan_bundle::DRIVER))
+                    || matches!(
+                        name.as_str(),
+                        "vulkan-store"
+                            | "glslangvalidator"
+                            | "spirv-cross"
+                            | "spirv-opt"
+                            | "metal"
+                            | "metallib"
+                            | "dxc"
+                    ))
+            {
+                bail!(
+                    "unexpected Vulkan packaging input or tool: {}",
+                    file.display()
+                );
+            }
             if name.ends_with(".mtl4a")
                 || name.ends_with(".aw2s")
                 || matches!(

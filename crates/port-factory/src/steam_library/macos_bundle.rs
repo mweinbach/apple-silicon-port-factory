@@ -85,6 +85,7 @@ impl ConversionFormat {
 #[derive(Debug, Clone)]
 pub struct SteamConvertOptions {
     pub precompiled: Option<PrecompiledOptions>,
+    pub vulkan: Option<super::VulkanOptions>,
     pub target: String,
     pub format: ConversionFormat,
     pub output_path: Option<PathBuf>,
@@ -809,10 +810,10 @@ fn sanitize_launcher_cache_key(app_id: &str) -> String {
 /// via single-pass placeholder expansion so untrusted manifest fields can never inject code
 /// or trigger secondary placeholder substitution.
 pub fn generate_bundle_launcher_source(cfg: &BundleLauncherConfig<'_>) -> String {
-    launcher_source(cfg, "")
+    launcher_source(cfg, "", "")
 }
 
-fn launcher_source(cfg: &BundleLauncherConfig<'_>, namespace: &str) -> String {
+fn launcher_source(cfg: &BundleLauncherConfig<'_>, namespace: &str, vulkan: &str) -> String {
     let policy = dxil_metal::precompiled::namespace_policy(namespace)
         .map_or("", dxil_metal::CompilerPolicy::as_str);
     let is_non_steam_store = cfg
@@ -836,6 +837,7 @@ fn launcher_source(cfg: &BundleLauncherConfig<'_>, namespace: &str) -> String {
     let cache_key = sanitize_launcher_cache_key(cfg.app_id);
 
     let replacements: &[(&str, String)] = &[
+        ("__VULKAN_PACKAGE_DEBUG__", format!("{vulkan:?}")),
         ("__SHADER_NAMESPACE_DEBUG__", format!("{namespace:?}")),
         ("__SHADER_COMPILER_DEBUG__", format!("{policy:?}")),
         ("__CLEAN_TITLE_DEBUG__", format!("{:?}", cfg.clean_title)),
@@ -915,6 +917,7 @@ pub struct SteamConvertResult {
     pub aot_dylib_path: Option<PathBuf>,
     pub standalone_executable: Option<PathBuf>,
     pub staged_frameworks: StagedFrameworks,
+    pub vulkan_package: Option<String>,
     pub signing_summary: String,
     pub warnings: Vec<String>,
     pub stage_timings: BundleStageTimings,
@@ -957,21 +960,35 @@ pub fn convert_steam_game(
     workspace_root: &Path,
     opts: &SteamConvertOptions,
 ) -> Result<SteamConvertResult> {
+    let sealed = opts.precompiled.is_some() || opts.vulkan.is_some();
     if opts.format == ConversionFormat::MacOsApp
-        && opts.precompiled.is_none()
+        && !sealed
         && (dxil_metal::CompilerPolicy::from_env()? != dxil_metal::CompilerPolicy::Msc
             || std::env::var_os("PORT_SHADER_SELECTION").is_some())
     {
         bail!("development apps bundle the MSC runtime. Use --precompiled-shaders with the captured requests and recipes to package a native or mixed compiler");
     }
-    if opts.precompiled.is_some()
+    if sealed
         && (opts.format != ConversionFormat::MacOsApp
             || !opts.precompile_shaders
             || opts.shader_limit.is_some()
             || opts.bundle_shader_cache_from.is_some()
             || !opts.prewarm_host_pso_cache)
     {
-        bail!("--precompiled-shaders requires app output and full replay. Omit --no-shaders, --shader-limit, --bundle-shader-cache and --no-host-pso-prewarm");
+        bail!("precompiled packaging requires app output and full replay. Omit --no-shaders, --shader-limit, --bundle-shader-cache and --no-host-pso-prewarm");
+    }
+    if opts.vulkan.is_some() {
+        anyhow::ensure!(
+            !opts
+                .precompiled
+                .as_ref()
+                .is_some_and(|p| p.include_moltenvk),
+            "--with-moltenvk searches the host. Use only --moltenvk FILE for a Vulkan package"
+        );
+        anyhow::ensure!(
+            opts.precompiled.is_some() || opts.pso_manifest_from.is_none(),
+            "add --precompiled-shaders to include a Direct3D --pso-manifest"
+        );
     }
     let report = scan_all_steam_libraries(workspace_root)?;
     let db = Win32Database::from_workspace_src(workspace_root)?;
@@ -979,12 +996,15 @@ pub fn convert_steam_game(
     // An existing development app supplies both its game payload and exact captures.
     // Rebuild in a new destination, applying the same manifest and signing rules as a fresh port.
     let mut precompiled = opts.precompiled.clone();
+    if let Some(profile) = precompiled.as_mut() {
+        profile.include_moltenvk |= opts.vulkan.is_some();
+    }
     let mut pso_manifest_from = opts.pso_manifest_from.clone();
     let mut source_game = None;
     let mut source_name = None;
     let mut source_manifest = None;
     let mut target = opts.target.trim().to_owned();
-    if let Some(profile) = precompiled.as_mut() {
+    if sealed {
         let app = Path::new(&target);
         if app.extension().is_some_and(|s| s == "app") && app.is_dir() {
             let resources = app.canonicalize()?.join("Contents/Resources");
@@ -1002,27 +1022,30 @@ pub fn convert_steam_game(
             source_game = Some(game);
             source_name = manifest.name;
             source_manifest = Some(text);
-            let capture = resources.join("ShaderCache");
-            if dxil_metal::precompiled::macos_inventory_required(&capture)? {
-                let source = dxil_metal::precompiled::Bundle::verify(&capture)
-                    .context("verifying the source app shader inventory")?;
-                if profile.shader_manifest.is_none() {
-                    profile.shader_manifest = source.standalone_manifest();
+            if let Some(profile) = precompiled.as_mut() {
+                let capture = resources.join("ShaderCache");
+                if dxil_metal::precompiled::macos_inventory_required(&capture)? {
+                    let source = dxil_metal::precompiled::Bundle::verify(&capture)
+                        .context("verifying the source app shader inventory")?;
+                    if profile.shader_manifest.is_none() {
+                        profile.shader_manifest = source.standalone_manifest();
+                    }
+                    anyhow::ensure!(
+                        source.requests == 0 || profile.shader_manifest.is_some(),
+                        "v1 apps omit records.aw2m. Pass --shader-manifest DIR with the original capture"
+                    );
+                    eprintln!(
+                        "source inventory records {} standalone requests and {} recipes. The rebuilt app covers the supplied captures",
+                        source.requests, source.recipes
+                    );
+                } else if capture.join("manifest/records.aw2m").try_exists()? {
+                    profile
+                        .shader_manifest
+                        .get_or_insert_with(|| capture.join("manifest"));
                 }
-                anyhow::ensure!(
-                    source.requests == 0 || profile.shader_manifest.is_some(),
-                    "v1 apps omit records.aw2m. Pass --shader-manifest DIR with the original capture"
-                );
-                eprintln!(
-                    "source inventory records {} standalone requests and {} recipes. The rebuilt app covers the supplied captures",
-                    source.requests, source.recipes
-                );
-            } else if capture.join("manifest/records.aw2m").try_exists()? {
-                profile
-                    .shader_manifest
-                    .get_or_insert_with(|| capture.join("manifest"));
+                pso_manifest_from
+                    .get_or_insert_with(|| capture.join(dxil_metal::precompiled::RECIPES));
             }
-            pso_manifest_from.get_or_insert_with(|| capture.join(dxil_metal::precompiled::RECIPES));
         }
     }
     let q = target.as_str();
@@ -1249,6 +1272,7 @@ pub fn convert_steam_game(
                 aot_dylib_path: None,
                 standalone_executable: None,
                 staged_frameworks: StagedFrameworks::default(),
+                vulkan_package: None,
                 signing_summary: String::new(),
                 warnings,
                 stage_timings: BundleStageTimings::default(),
@@ -1288,6 +1312,7 @@ pub fn convert_steam_game(
                 aot_dylib_path: None,
                 standalone_executable: None,
                 staged_frameworks: StagedFrameworks::default(),
+                vulkan_package: None,
                 signing_summary: String::new(),
                 warnings,
                 stage_timings: BundleStageTimings {
@@ -1304,15 +1329,22 @@ pub fn convert_steam_game(
                     .join(format!("{clean_title}.app"))
             });
             dxil_metal::precompiled::ensure_unsealed_destination(&out_app)?;
-            let stage = if let Some(profile) = &precompiled {
+            let stage = if sealed {
                 // The staging directory is a sibling of the output. Keep it
                 // outside the tree about to be copied, including for raw PEs.
                 dxil_metal::precompiled::ensure_outside_bundle(
                     &resolved_entry.install_dir,
                     &out_app,
                 )?;
-                for src in profile.shader_manifest.iter().chain(&pso_manifest_from) {
+                for src in precompiled
+                    .iter()
+                    .flat_map(|p| &p.shader_manifest)
+                    .chain(&pso_manifest_from)
+                {
                     dxil_metal::precompiled::ensure_outside_bundle(src, &out_app)?;
+                }
+                if let Some(vulkan) = &opts.vulkan {
+                    vulkan.check_paths(&resolved_entry.install_dir, &out_app)?;
                 }
                 anyhow::ensure!(
                     !out_app.try_exists()?,
@@ -1342,6 +1374,7 @@ pub fn convert_steam_game(
                 &exec_ident,
                 &destination,
                 precompiled.as_ref(),
+                opts.vulkan.as_ref(),
                 source_manifest,
                 opts.precompile_shaders,
                 shader_limit,
@@ -1362,14 +1395,16 @@ pub fn convert_steam_game(
                     "precompiled bundle verification failed: {}",
                     super::verify::format_bundle_verify_report(&report)
                 );
-                super::precompiled::verify_launch(
-                    result
-                        .standalone_executable
-                        .as_deref()
-                        .context("missing staged launcher")?,
-                    result.pso_recipes_bundled,
-                    precompiled.as_ref().is_some_and(|p| p.native.is_some()),
-                )?;
+                if let Some(profile) = &precompiled {
+                    super::precompiled::verify_launch(
+                        result
+                            .standalone_executable
+                            .as_deref()
+                            .context("missing staged launcher")?,
+                        result.pso_recipes_bundled,
+                        profile.native.is_some(),
+                    )?;
+                }
                 fs::rename(&destination, &out_app)?;
                 for file in [
                     &mut result.standalone_executable,
@@ -1399,6 +1434,7 @@ fn package_macos_game_bundle(
     exec_ident: &str,
     out_app: &Path,
     precompiled: Option<&PrecompiledOptions>,
+    vulkan: Option<&super::VulkanOptions>,
     source_manifest: Option<String>,
     precompile_shaders: bool,
     shader_limit: usize,
@@ -1413,6 +1449,7 @@ fn package_macos_game_bundle(
     db: &Win32Database,
 ) -> Result<SteamConvertResult> {
     let t_total = Instant::now();
+    let sealed = precompiled.is_some() || vulkan.is_some();
     let mut stage_timings = BundleStageTimings::default();
     let resolved_sign_identity = resolve_macos_codesign_identity(codesign_identity)?;
     let sign_opts = MacOsSignOptions::for_identity(&resolved_sign_identity);
@@ -1458,7 +1495,7 @@ fn package_macos_game_bundle(
     }
 
     // 2. Write Info.plist
-    let min_os = if precompiled.is_some() {
+    let min_os = if sealed {
         dxil_metal::compiler::DEFAULT_MIN_MACOS
     } else {
         "14.0"
@@ -1467,14 +1504,14 @@ fn package_macos_game_bundle(
     fs::write(contents_dir.join("Info.plist"), info_plist)?;
 
     // 3. Copy or build lightweight universal `port-runner` (zero game-specific shards) and `dxil-metald`
-    let loader_bin = if precompiled.is_some() {
+    let loader_bin = if sealed {
         crate::bundle_common::build_release_binary(workspace_root, "port-runner")?
     } else {
         find_or_build_release_binary(workspace_root, "port-runner")?
     };
     let dst_runner = macos_dir.join("port-runner");
     fs::copy(&loader_bin, &dst_runner)?;
-    if precompiled.is_none() {
+    if !sealed {
         let helper = find_or_build_release_binary(workspace_root, "dxil-metald")?;
         fs::copy(helper, macos_dir.join("dxil-metald"))?;
     }
@@ -1547,7 +1584,14 @@ fn package_macos_game_bundle(
     // Copy runtime frameworks (`libmetalirconverter.dylib`, optional `libdxilconv.dylib`,
     // optional `libMoltenVK.dylib`) into `Contents/Frameworks/` so cold launch from Finder
     // works with zero developer environment variables set.
-    let staged_frameworks = if let Some(profile) = precompiled {
+    let t_bake = Instant::now();
+    let staged_vulkan = vulkan.map(|v| v.stage(out_app)).transpose()?;
+    let staged_frameworks = if staged_vulkan.is_some() {
+        StagedFrameworks {
+            moltenvk: Some(contents_dir.join(dxil_metal::vulkan_bundle::DRIVER)),
+            ..Default::default()
+        }
+    } else if let Some(profile) = precompiled {
         let mut staged = StagedFrameworks::default();
         if profile.include_moltenvk {
             let candidates = moltenvk_candidates(&FrameworkDiscoveryEnv::from_process_env());
@@ -1562,7 +1606,6 @@ fn package_macos_game_bundle(
     };
 
     // Validate captures before copying the (potentially very large) game payload.
-    let t_bake = Instant::now();
     let baked = precompiled
         .map(|profile| {
             super::precompiled::bake(
@@ -1616,7 +1659,7 @@ fn package_macos_game_bundle(
     // 5. Post-install can write steam_appid.txt in the directory it scans.
     // A precompiled source can itself be a signed, read-only app.
     let post_steam_id = resolved_steam_app_id.unwrap_or("0");
-    let post_dir = if baked.is_some() {
+    let post_dir = if sealed {
         &bundle_game_dir
     } else {
         &entry.install_dir
@@ -1631,7 +1674,7 @@ fn package_macos_game_bundle(
     let mut shaders_converted = baked.as_ref().map_or(0, |b| b.shaders);
     let mut shaders_total = shaders_converted;
     let mut shaders_failed = 0usize;
-    if precompile_shaders && baked.is_none() {
+    if precompile_shaders && !sealed {
         match precompile_shaders_for_paths(
             std::slice::from_ref(&entry.install_dir),
             Some(shader_cache_dir.clone()),
@@ -1671,15 +1714,13 @@ fn package_macos_game_bundle(
     let mut host_pso_prewarmed = baked.as_ref().map_or(0, |b| b.pipelines);
     let host_shader_root = WinFs::default_shader_cache_dir();
     let host_pso_root = default_pso_cache_root(None);
+    let development_id = manifest_app_id.as_deref().filter(|_| !sealed);
     let resolved_pso_manifest = pso_manifest_from.map(Path::to_path_buf).or_else(|| {
-        manifest_app_id
-            .as_deref()
-            .and_then(|id| discover_per_game_pso_manifest(&host_pso_root, id))
+        development_id.and_then(|id| discover_per_game_pso_manifest(&host_pso_root, id))
     });
-    let resolved_shader_manifest = manifest_app_id
-        .as_deref()
-        .and_then(|id| discover_per_game_shader_manifest(&host_shader_root, id));
-    if let Some(ref src_pso) = resolved_pso_manifest.filter(|_| baked.is_none()) {
+    let resolved_shader_manifest =
+        development_id.and_then(|id| discover_per_game_shader_manifest(&host_shader_root, id));
+    if let Some(ref src_pso) = resolved_pso_manifest.filter(|_| !sealed) {
         if src_pso
             .join(dxil_metal::pso_manifest::RECORDS_FILE)
             .is_file()
@@ -1714,7 +1755,7 @@ fn package_macos_game_bundle(
             warnings.push(msg);
         }
     }
-    if baked.is_none() && pso_recipes_bundled > 0 && precompile_shaders && prewarm_host_pso_cache {
+    if !sealed && pso_recipes_bundled > 0 && precompile_shaders && prewarm_host_pso_cache {
         let mut pso_opts = PsoPrewarmOptions::new(workspace_root.to_path_buf());
         pso_opts.manifest_path = Some(manifest_path.clone());
         pso_opts.pso_manifest_dirs = vec![shader_cache_dir.join("pso/pso_manifest")];
@@ -1773,20 +1814,24 @@ fn package_macos_game_bundle(
     };
     // The staged runner activates the same read-only inventory as the launcher.
     // A workspace runner would rediscover the host's compiler and cache here.
-    let mut prewarm_cmd = Command::new(if baked.is_some() {
-        &dst_runner
-    } else {
-        &loader_bin
-    });
+    let mut prewarm_cmd = Command::new(if sealed { &dst_runner } else { &loader_bin });
     let aot_home;
-    if let Some(baked) = &baked {
+    if vulkan.is_some() {
+        prewarm_cmd
+            .env_clear()
+            .env("PORT_SHADER_BACKEND", "cache-only");
+    }
+    if sealed {
         aot_home = TempDirGuard::create_unique("port-precompiled-aot")?;
         prewarm_cmd
             .env("HOME", aot_home.path())
             .env("TMPDIR", aot_home.path())
             .env("PORT_LOG_DIR", aot_home.path().join("logs"))
             .env("TRANSLATOR_HOME", aot_home.path().join("drive"))
-            .env("AW2_DRIVE_C", aot_home.path().join("drive"))
+            .env("AW2_DRIVE_C", aot_home.path().join("drive"));
+    }
+    if let Some(baked) = &baked {
+        prewarm_cmd
             .env("PORT_REQUIRED_SHADER_NAMESPACE", &baked.bundle.namespace)
             .env("PORT_SHADER_COMPILER", baked.bundle.policy().as_str())
             .env_remove("PORT_SHADER_SELECTION")
@@ -1804,7 +1849,7 @@ fn package_macos_game_bundle(
         .arg(&aot_cache_dir);
     // Feed any fingerprint-verified runtime callbacks & profiles from the host's default AOT
     // cache directory into the bundle's `Contents/Resources/AotCache` prewarm.
-    if std::env::var_os("PORT_AOT_FALLBACK_DIR").is_none() {
+    if vulkan.is_none() && std::env::var_os("PORT_AOT_FALLBACK_DIR").is_none() {
         if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
             let host_aot = PathBuf::from(home).join("Library/Caches/port-factory/aot");
             if host_aot.is_dir() {
@@ -1977,54 +2022,7 @@ fn package_macos_game_bundle(
         )
     };
 
-    // 8. Build lightweight native ARM64 launcher executable (`Contents/MacOS/<exec_ident>`).
-    let standalone_bin_path = macos_dir.join(exec_ident);
-    let standalone_rs_path = aot_dir.join(format!("{ident_lower}_standalone_main.rs"));
-    let launcher_cfg = BundleLauncherConfig {
-        clean_title,
-        store: store_label.as_deref(),
-        app_id: &entry.app_id,
-        steam_app_id: resolved_steam_app_id,
-        exe_rel: &exe_rel,
-        image_base,
-        size_of_image,
-        aot_fn_count: aot_functions_compiled,
-        aot_dylib_name: &aot_dylib_name,
-        extra_aot_dylibs: &extra_aot_dylibs,
-    };
-    let standalone_src = launcher_source(
-        &launcher_cfg,
-        baked.as_ref().map_or("", |b| b.bundle.namespace.as_str()),
-    );
-    fs::write(&standalone_rs_path, &standalone_src)?;
-
-    let bin_status = Command::new("rustc")
-        .args([
-            "--edition=2021",
-            "-C",
-            "opt-level=2",
-            &standalone_rs_path.to_string_lossy(),
-            "-o",
-            &standalone_bin_path.to_string_lossy(),
-        ])
-        .status()
-        .context("compiling standalone native ARM64 Mach-O executable with rustc")?;
-    if !bin_status.success() {
-        bail!(
-            "rustc failed to compile standalone Mach-O executable {}",
-            standalone_bin_path.display()
-        );
-    }
-
-    for bin in [
-        &standalone_bin_path,
-        &macos_dir.join("port-runner"),
-        &macos_dir.join("dxil-metald"),
-    ] {
-        let _ = set_executable_mode(bin);
-    }
-
-    // 9. Sign nested Mach-O binaries in Frameworks (no entitlements) and MacOS (`dxil-metald`
+    // 8. Sign nested Mach-O binaries in Frameworks (no entitlements) and MacOS (`dxil-metald`
     //    with zero entitlements; `port-runner` with minimal `com.apple.security.cs.allow-jit`),
     //    then sign the `.app` bundle ONCE (do NOT sign `standalone_bin_path` separately first,
     //    because signing `CFBundleExecutable` resolves to the enclosing `.app` bundle and hashes
@@ -2049,12 +2047,61 @@ fn package_macos_game_bundle(
     }
     let shaderd_bin_dst = macos_dir.join("dxil-metald");
     if shaderd_bin_dst.is_file() {
+        set_executable_mode(&shaderd_bin_dst)?;
         codesign_macos_target(&shaderd_bin_dst, &sign_opts, None, true)?;
     }
     let runner_bin_dst = macos_dir.join("port-runner");
     if runner_bin_dst.is_file() {
+        set_executable_mode(&runner_bin_dst)?;
         codesign_macos_target(&runner_bin_dst, &sign_opts, Some(&runtime_ent_path), true)?;
     }
+    let nested_sign_secs = t_sign.elapsed().as_secs_f64();
+    let package = staged_vulkan
+        .map(|stage| stage.install(&contents_dir, Path::new(&exe_rel)))
+        .transpose()?;
+
+    // 9. Build lightweight native ARM64 launcher executable (`Contents/MacOS/<exec_ident>`).
+    let standalone_bin_path = macos_dir.join(exec_ident);
+    let standalone_rs_path = aot_dir.join(format!("{ident_lower}_standalone_main.rs"));
+    let launcher_cfg = BundleLauncherConfig {
+        clean_title,
+        store: store_label.as_deref(),
+        app_id: &entry.app_id,
+        steam_app_id: resolved_steam_app_id,
+        exe_rel: &exe_rel,
+        image_base,
+        size_of_image,
+        aot_fn_count: aot_functions_compiled,
+        aot_dylib_name: &aot_dylib_name,
+        extra_aot_dylibs: &extra_aot_dylibs,
+    };
+    let standalone_src = launcher_source(
+        &launcher_cfg,
+        baked.as_ref().map_or("", |b| b.bundle.namespace.as_str()),
+        package.as_ref().map_or("", |p| p.id.as_str()),
+    );
+    fs::write(&standalone_rs_path, &standalone_src)?;
+
+    let bin_status = Command::new("rustc")
+        .args([
+            "--edition=2021",
+            "-C",
+            "opt-level=2",
+            &standalone_rs_path.to_string_lossy(),
+            "-o",
+            &standalone_bin_path.to_string_lossy(),
+        ])
+        .status()
+        .context("compiling standalone native ARM64 Mach-O executable with rustc")?;
+    if !bin_status.success() {
+        bail!(
+            "rustc failed to compile standalone Mach-O executable {}",
+            standalone_bin_path.display()
+        );
+    }
+
+    set_executable_mode(&standalone_bin_path)?;
+    let t_sign = Instant::now();
     codesign_macos_target(out_app, &sign_opts, Some(&runtime_ent_path), true)?;
     drop(ent_tmp);
 
@@ -2067,7 +2114,7 @@ fn package_macos_game_bundle(
         eprintln!("warning: {msg}");
         warnings.push(msg);
     }
-    stage_timings.codesign_secs = t_sign.elapsed().as_secs_f64();
+    stage_timings.codesign_secs = nested_sign_secs + t_sign.elapsed().as_secs_f64();
     stage_timings.total_secs = t_total.elapsed().as_secs_f64();
 
     Ok(SteamConvertResult {
@@ -2093,6 +2140,7 @@ fn package_macos_game_bundle(
         aot_dylib_path,
         standalone_executable: Some(standalone_bin_path),
         staged_frameworks,
+        vulkan_package: package.as_ref().map(|p| p.description()),
         signing_summary: sign_opts.describe(),
         warnings,
         stage_timings,
