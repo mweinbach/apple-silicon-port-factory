@@ -13,11 +13,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod build;
 mod capture;
 mod playback;
 #[cfg(test)]
 mod tests;
 
+pub use build::rebuild;
 pub use capture::{record_linked, record_request, Capture};
 pub use playback::{Artifact, Group, Inventory, Store};
 

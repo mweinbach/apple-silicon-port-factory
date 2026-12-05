@@ -38,7 +38,7 @@ fn stage_kind(stage: u32) -> Result<ShaderStage, Failure> {
     }
 }
 
-fn check_request(request: &ProgramRequest) -> Result<(), Failure> {
+fn check_request<M>(request: &ProgramRequest<M>) -> Result<(), Failure> {
     let d = &request.driver;
     if !matches!(
         (d.version, d.metadata_version),
@@ -240,8 +240,8 @@ pub fn compile_program(request: &ProgramRequest) -> Result<Vec<DirectStage>, Fai
 /// Validate saved metadata against the requested layout without compiling.
 /// Each row is the V1 driver's [set, binding, buffer, texture, sampler].
 /// Missing indices are UINT32_MAX, as is the reserved push descriptor set.
-pub fn driver_bindings(
-    request: &ProgramRequest,
+pub fn driver_bindings<M>(
+    request: &ProgramRequest<M>,
     index: usize,
     info: &DirectInfo,
 ) -> Result<Vec<[u32; 5]>, Failure> {
