@@ -4,6 +4,10 @@
 
 pub(super) mod combined;
 pub(super) mod edit;
+mod features;
+mod interface;
+mod interface_blocks;
+pub(super) mod logical;
 mod specialize;
 
 pub(super) use specialize::Frozen;
@@ -235,6 +239,7 @@ pub(super) struct Imported {
     pub module: naga::Module,
     pub caps: Vec<u32>,
     pub frozen: Vec<Frozen>,
+    pub notes: Vec<String>,
     pub split: SplitBindings,
     pub extensions: Vec<Box<dyn extensions::Extension>>,
 }
@@ -245,6 +250,7 @@ impl From<naga::Module> for Imported {
             module,
             caps: Vec::new(),
             frozen: Vec::new(),
+            notes: Vec::new(),
             split: SplitBindings::default(),
             extensions: Vec::new(),
         }
@@ -288,7 +294,9 @@ fn parse(
         Vec::new()
     };
     check_framing(&words)?;
+    let notes = features::lower(&mut words)?;
     let frozen = specialize::freeze(&mut words, values)?;
+    logical::lower(&mut words)?;
     let split = combined::lower(&mut words)?;
     let mut scalars = Scalars::default();
     let mut shader = false;
@@ -437,6 +445,7 @@ fn parse(
         }
         normalized.extend_from_slice(w);
     }
+    interface_blocks::for_reader(&mut normalized)?;
     let options = naga::front::spv::Options {
         adjust_coordinate_space: flip_y,
         strict_capabilities: strict,
@@ -483,7 +492,10 @@ fn parse(
     for extension in &extensions {
         extension.after_import(&mut module)?;
     }
+    interface::lower(&mut module)?;
+    features::storage(&mut module)?;
     Ok(Imported {
+        notes,
         module,
         caps,
         frozen,
