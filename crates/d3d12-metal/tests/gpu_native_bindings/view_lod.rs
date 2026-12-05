@@ -318,7 +318,7 @@ fn verify(out: &Resource, expected: [[f32; 4]; 4]) {
 pub(super) fn half_floor(q: &Queue) {
     // The array view starts at mip one. Its absolute floor wins over
     // MaxLOD before min/mag selection. The shader still sees the original
-    // dimensions. Poison the other layer and both unselected levels.
+    // dimensions. Poison the other layer and the last level.
     let image = super::packed_filter::upload_bytes(
         q,
         dim::TEXTURE2D,
@@ -328,6 +328,7 @@ pub(super) fn half_floor(q: &Queue) {
         34,
         |layer, mip, _, _, _| {
             match (layer, mip) {
+                (1, 0) => 0x3800_3c00,
                 (1, 1) => 0x3a00_b800u32,
                 (1, 2) => 0x3400_b801,
                 _ => 0x7e00_7e00,
@@ -345,6 +346,17 @@ pub(super) fn half_floor(q: &Queue) {
         max_lod: 0.,
         ..state()
     });
+    // At the corner even the smallest normal minimum selects linear
+    // minification and a quarter of the texel. Zero selects point
+    // magnification. Both read mip zero and produce normal outputs.
+    let full = |f: f32| [34, 5, 0x1681, 0, 0, 4, 0, 2, 0, f.to_bits()];
+    d.set(0, &image, &full(0.));
+    d.check(q, &d.record(&p, 0., 1), [0.5, 1., 4., 4.]);
+    let retry = d.record(&p, 0., 1);
+    d.set(0, &image, &full(f32::MIN_POSITIVE.next_down()));
+    d.refuse(q, &retry, "sampled subnormal");
+    d.set(0, &image, &full(f32::MIN_POSITIVE));
+    d.check(q, &retry, [0.125, 0.25, 4., 4.]);
     d.set(0, &image, &view(0.));
     d.check(q, &d.record(&p, 0., 1), [0.75, -0.5, 2., 3.]);
     let late = d.record(&p, 0., 1);
@@ -589,8 +601,10 @@ fn other_users(q: &Queue, d: &Draw, two: &Resource, ordinary: &GraphicsPipeline)
         d.set(0, two, &array(0.));
         d.check(q, &d.record(&p, SMALL, 4), expected);
         let l = d.record(&p, SMALL, 4);
-        d.set(0, two, &array(4.));
-        d.refuse(q, &l, "ResourceMinLODClamp");
+        for minimum in [4., 0.25] {
+            d.set(0, two, &array(minimum));
+            d.refuse(q, &l, "ResourceMinLODClamp");
+        }
     }
 
     // Two independent minima on the same sampler. Raising that sampler
@@ -704,7 +718,7 @@ fn ownership(
     one: Box<Resource>,
 ) {
     d.sampler(state());
-    d.set(0, &two, &array(4.));
+    d.set(0, &two, &array(4.25));
     let retry = d.record(p, SMALL, 4);
     descriptor::bump_desc_heap_range(d.heap.cpu_base, 24);
     d.refuse(q, &retry, "exact managed texture");
@@ -730,7 +744,7 @@ fn ownership(
     drop(alias);
     // Publish a private table with both a sibling ID and a relative floor.
     // A later failure must let a retry restore the original root pointer.
-    d.set(0, &one, &[2, 4, 0x1688, 0, 2, 4, 0, 4f32.to_bits()]);
+    d.set(0, &one, &[2, 4, 0x1688, 0, 2, 4, 0, 4.25f32.to_bits()]);
     assert!(q
         .try_submit(&[&retry.cb, &retry.cb])
         .unwrap_err()
@@ -739,10 +753,10 @@ fn ownership(
     d.set(0, &two, &array(0.));
     d.check(q, &retry, [0., 1., 4., 7.]);
 
-    d.set(0, &one, &single(4.));
+    d.set(0, &one, &single(4.25));
     let stale = d.record(p, SMALL, 4);
     let last = d.record(p, SMALL, 4);
-    retirement(q, d, [one, two], [stale, last], [4., 0., 4., 7.]);
+    retirement(q, d, [one, two], [stale, last], [4.25, 0., 4., 7.]);
 }
 
 // Both paths must keep a submitted allocation alive while rejecting a
@@ -818,11 +832,13 @@ fn shared_layout() {
     });
     d.set(0, &two, &array(0.));
     d.check(&q, &d.record(&p, SMALL, 4), [0., 1., 4., 7.]);
-    d.set(0, &two, &array(4.));
-    let before = d.slots();
-    assert_eq!(before[1][5][20..24], [0; 4]);
-    d.refuse(&q, &d.record(&p, SMALL, 4), "packed sampler limits");
-    assert_eq!(d.slots(), before);
+    for minimum in [4., 4.25] {
+        d.set(0, &two, &array(minimum));
+        let before = d.slots();
+        assert_eq!(before[1][5][20..24], [0; 4]);
+        d.refuse(&q, &d.record(&p, SMALL, 4), "packed sampler limits");
+        assert_eq!(d.slots(), before);
+    }
     let packed = super::packed_filter::image(&q, dim::TEXTURE2D, [2, 2, 2], 1, |_, _, _, y, _| {
         [0x7fc0_03ff, 0x4fde_023f][y as usize]
     });
@@ -834,6 +850,44 @@ fn shared_layout() {
         "checked native image and sampler metadata",
     );
     heap::shared_layout(&q);
+}
+
+#[test]
+#[ignore = "focused cold, loose and sealed resource minimum readbacks on Metal 4"]
+fn cache_replay() {
+    let Some(file) = env::var_os("PORT_TEST_NATIVE_CHILD") else {
+        d3d12_metal::metal::device().expect("Metal 4 device");
+        return cache_children("view_lod::cache_replay");
+    };
+    portable::activate();
+    let q = Queue::new(ListType::Direct, "resource minimum replay").unwrap();
+    run(&q);
+    packed_floor(&q);
+    half_floor(&q);
+    let p = ShaderPipeline::global().unwrap();
+    let stats = p.stats();
+    eprintln!(
+        "{:?} conversions {} disk hits {}",
+        p.backend(),
+        stats.compiles,
+        stats.disk_hits
+    );
+    if p.backend() == dxil_metal::BackendKind::CacheOnly {
+        assert_eq!(stats.compiles, 0);
+        assert!(stats.disk_hits > 0);
+        if let Some(bundle) = dxil_metal::precompiled::active() {
+            assert_eq!(p.converter_fingerprint(), bundle.namespace);
+        } else {
+            heap::cache_miss(p);
+        }
+    } else {
+        assert!(stats.compiles > 0);
+        assert_eq!(stats.disk_hits, 0);
+        let file = std::path::PathBuf::from(file);
+        portable::utility(file.parent().unwrap());
+        fs::write(file, p.converter_fingerprint()).unwrap();
+    }
+    converters::assert_no_converters();
 }
 
 #[test]

@@ -390,15 +390,23 @@ fn shared_sampler(q: &Queue, p: &Arc<GraphicsPipeline>) {
         &l,
         "ResourceMinLODClamp leaves no supported mip interval",
     );
-    neighbor[9] = 1f32.to_bits();
-    d.set(5, &r, &neighbor);
-    d.check(q, &l, |x, y| {
-        let g = 1. - green(x, y);
-        // The final top pixel lands a quarter texel into the transition
-        // on mip one, while the line still fetches solid green on mip zero.
-        let filtered = if (x, y) == (3, 0) { 0.75 } else { g };
-        [[0., g, 0.5, 1.], [SRGB, filtered, SRGB, 1.]]
-    });
+    let mut check = |l: &CommandList, floor: f32| {
+        neighbor[9] = floor.to_bits();
+        d.set(5, &r, &neighbor);
+        d.check(q, l, |x, y| {
+            let g = 1. - green(x, y);
+            // The final top pixel lands a quarter texel into the transition
+            // on mip one. Only the array blends that with solid mip zero.
+            let filtered = if (x, y) == (3, 0) {
+                1. - 0.25 * floor
+            } else {
+                g
+            };
+            [[0., g, 0.5, 1.], [SRGB, filtered, SRGB, 1.]]
+        });
+    };
+    check(&l, 1.);
+    check(&d.record(p, 2, 128., [(2, 5); 2]), 0.375);
 }
 
 fn checks(q: &Queue, p: &Arc<GraphicsPipeline>) {

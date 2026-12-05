@@ -202,6 +202,7 @@ fn cache_children(test: &str) {
         cmd.args([
             "--exact",
             test,
+            "--include-ignored",
             "--test-threads=1",
             "--nocapture",
         ])

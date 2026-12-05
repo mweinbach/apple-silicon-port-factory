@@ -22,6 +22,29 @@ fn compute_root() -> Arc<RootSignature> {
     RootSignature::new_deferred(r)
 }
 
+// The loose player has an explicit namespace and no fallback. Repeat
+// the exact successful request on an empty cache in that namespace.
+// A sealed player instead always has its verified bundle available.
+pub(in super::super) fn cache_miss(p: &ShaderPipeline) {
+    let rs = compute_root();
+    let opts = CompileOptions::default();
+    let req =
+        CompileRequest::new(COMPUTE, Some(&rs), &opts).stage(dxil_metal::ShaderStage::Compute);
+    let key = p.compile(&req).unwrap().key;
+    let empty = ShaderPipeline::new(dxil_metal::CacheConfig::memory_only()).unwrap();
+    assert_eq!(empty.converter_fingerprint(), p.converter_fingerprint());
+    let Err(e) = empty.compile(&req) else {
+        panic!("an empty cache supplied the compute shader")
+    };
+    assert!(
+        e.to_string()
+            .contains(&format!("cache miss for key {key:032x}")),
+        "{e}"
+    );
+    assert_eq!(empty.stats().compiles, 0);
+    eprintln!("expected miss: {e}");
+}
+
 fn programs(mut check: impl FnMut(&str)) {
     use SamplerLod::{BiasedGradient, DimensionAware, Explicit, Gradient};
     for (blob, mut expected, sites) in [
@@ -315,6 +338,10 @@ fn bias_and_level(q: &Queue, d: &Draw, ib: &Resource, tex: &Resource) {
     // Derivatives select level three. The sampler bias applies even to
     // explicit levels, and combines with each signed instruction bias.
     d.check(q, &draw(), [3.75, 3.5, 2.25, 0.]);
+    d.set(0, tex, &array(3.625));
+    d.set(1, tex, &array(2.037_125));
+    d.check(q, &draw(), [3.75, 3.625, 2.25, 2.037_125]);
+    d.set(1, tex, &array(0.));
     d.set(0, tex, &array(4.));
     d.check(q, &draw(), [4., 4., 2.25, 0.]);
     d.set(1, tex, &array(2.));

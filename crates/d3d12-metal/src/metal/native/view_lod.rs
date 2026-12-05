@@ -287,8 +287,15 @@ pub(super) fn admit(
     // A query only reads the original dimensions. Every sampled use,
     // even one sharing that slot, must prove its own mip split. Old
     // linked libraries folded the floor into a physical tap endpoint.
-    if absolute.fract() != 0. && !c.heap_dimensions && !c.access.fractional_lod {
-        return Err("fractional ResourceMinLODClamp requires a rebuilt native library".into());
+    if !c.heap_dimensions {
+        if absolute.fract() != 0. && !c.access.fractional_lod {
+            return Err("fractional ResourceMinLODClamp requires a rebuilt native library".into());
+        }
+        // Apple9 can flush a subnormal before the minification test.
+        // Even point mip selection can then use the wrong spatial filter.
+        if absolute.is_subnormal() {
+            return Err("sampled subnormal ResourceMinLODClamp is unsupported".into());
+        }
     }
     check_component(9, dxgi)?;
     match c.access.binding {
