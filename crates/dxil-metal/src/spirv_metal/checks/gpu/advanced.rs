@@ -330,3 +330,224 @@ fn relocated_interface_readback() {
         draw_texels(&gpu, (&lib, &v), &f, |_, _| [0, 255, 0, 255]);
     }
 }
+
+#[test]
+#[ignore = "requires pinned Vulkan-Samples inputs, Metal 4, Xcode Metal tools and spirv-val"]
+fn external_vulkan_fragment_exchange_readback() {
+    let original = pinned_sample(
+        "oit_linked_lists/gather.frag.spv",
+        "075fde26f5d9d39a95cf18f1b9dc3cb2af15c5d611bd54a6de24f5dae021a266",
+    );
+    let source = ShaderSource::Spirv(&original);
+    let mut words = spv::words(&original).unwrap();
+    spv::exchange::lower(&mut words, &mut Vec::new()).unwrap();
+    validate_spirv(&bytes(&words));
+    let mut bad = spv::words(&original).unwrap();
+    let (at, _, _) = spv::instructions(&bad)
+        .find(|(_, op, _)| *op == Some(spirv::Op::AtomicExchange))
+        .unwrap();
+    bad[at + 5] = bad[at + 4];
+    assert!(
+        translate_test(ShaderSource::Spirv(&bytes(&bad)), &selected("main"))
+            .unwrap_err()
+            .to_string()
+            .contains("device-scope relaxed")
+    );
+    let mut denied = ShaderOptions::default();
+    denied
+        .capabilities
+        .remove(ShaderCapabilities::TEXTURE_ATOMIC);
+    assert!(translate_test(source, &denied)
+        .unwrap_err()
+        .to_string()
+        .contains("texture atomics"));
+
+    let gpu = Gpu::new();
+    let (vl, v, _) = gpu.shader(
+        ShaderSource::Wgsl(
+            r#"
+        struct V { @builtin(position) p:vec4<f32>, @location(0) color:vec4<f32> }
+        @vertex fn main(@builtin(vertex_index) i:u32) -> V {
+            let xy = vec2<f32>(vec2<bool>(i%3u==1u,i%3u==2u))*4.-1.;
+            return V(vec4(xy,0.5,1.),vec4(1.,0.,1.,0.));
+        }
+    "#,
+        ),
+        &selected("main"),
+    );
+    const LAYERS: usize = 8;
+    const COUNT: usize = 16 * LAYERS;
+    const GUARD: u32 = 0xdead_beef;
+    const EMPTY: u32 = u32::MAX;
+    for optimize in [false, true] {
+        let mut opts = ShaderOptions {
+            optimize,
+            ..Default::default()
+        };
+        opts.bindings.slots.insert((0, 2), MetalSlot::Texture(4));
+        assert!(prepare(source, &opts).unwrap().has_extensions());
+        let (fl, f, t) = gpu.shader(source, &opts);
+        assert!(t.requirements()["image_exchange.v1"].contains(r#""texture":4"#));
+        assert_eq!(
+            t.translation()
+                .msl_source
+                .matches(".atomic_exchange(")
+                .count(),
+            1
+        );
+        for capacity in [COUNT, 11] {
+            let image = image_2d(
+                &gpu,
+                MTLPixelFormat::R32Uint,
+                6,
+                MTLTextureUsage::ShaderRead
+                    | MTLTextureUsage::ShaderWrite
+                    | MTLTextureUsage::ShaderAtomic,
+            );
+            let mut heads = [EMPTY; 36];
+            unsafe {
+                image.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
+                    square(6),
+                    0,
+                    NonNull::from(&heads).cast(),
+                    24,
+                );
+            }
+            let mut constants = [0; 36];
+            constants[34] = capacity as u32;
+            let uniform = gpu.buffer(&constants);
+            let counter = gpu.buffer(&[0, GUARD, GUARD, GUARD]);
+            let nodes = gpu.buffer(&[GUARD; 4 * (COUNT + 1)]);
+            let sizes = gpu.buffer(&[16 * COUNT as u32]);
+            let table = gpu.table();
+            let bind = |slot: u8, buf: &Buffer| unsafe {
+                table.setAddress_atIndex(buf.gpuAddress(), slot.into())
+            };
+            bind(t.bindings().sizes_buffer.unwrap(), &sizes);
+            for r in &t.bindings().resources {
+                let slot = r.slot.index();
+                match (r.source.space, r.source.slot) {
+                    (0, 0) => bind(slot, &uniform),
+                    (0, 2) => {
+                        assert!(r.access.contains(ResourceAccess::ATOMIC));
+                        unsafe { table.setTexture_atIndex(image.gpuResourceID(), slot.into()) }
+                    }
+                    (0, 3) => {
+                        assert_eq!(r.runtime_array.unwrap().stride, 16);
+                        bind(slot, &nodes);
+                    }
+                    (0, 4) => bind(slot, &counter),
+                    _ => panic!("unexpected gather binding {r:?}"),
+                }
+            }
+            render_rgba(
+                &gpu,
+                (&vl, &v),
+                (&fl, &f),
+                0..3 * LAYERS,
+                &table,
+                &[&uniform, &counter, &nodes, &sizes],
+                &[&image],
+            );
+            // Completion precedes all shared reads. Node order, capacity
+            // winners and the fourth padding word of each uint3 may vary.
+            let data = unsafe {
+                image.getBytes_bytesPerRow_fromRegion_mipmapLevel(
+                    NonNull::from(&mut heads).cast(),
+                    24,
+                    square(6),
+                    0,
+                );
+                assert_eq!(
+                    *counter.contents().as_ptr().cast::<[u32; 4]>(),
+                    [COUNT as u32, GUARD, GUARD, GUARD]
+                );
+                std::slice::from_raw_parts(nodes.contents().as_ptr().cast::<u32>(), 4 * (COUNT + 1))
+            };
+            assert!(data[4 * capacity..].iter().all(|&v| v == GUARD));
+            let mut seen = vec![false; capacity];
+            for (i, mut head) in heads.into_iter().enumerate() {
+                if i % 6 >= 4 || i / 6 >= 4 {
+                    assert_eq!(head, EMPTY);
+                    continue;
+                }
+                let mut length = 0;
+                while head != EMPTY {
+                    let n = head as usize;
+                    assert!(
+                        n < capacity && !seen[n],
+                        "repeated or invalid link {n} at pixel {i}"
+                    );
+                    seen[n] = true;
+                    assert_eq!(&data[n * 4 + 1..n * 4 + 3], &[0x00ff00ff, 0.5f32.to_bits()]);
+                    head = data[n * 4];
+                    length += 1;
+                }
+                assert!(length <= LAYERS);
+                if capacity == COUNT {
+                    assert_eq!(length, LAYERS);
+                }
+            }
+            assert!(seen.iter().all(|&s| s), "lost a fragment link");
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Metal 4, Xcode Metal tools and spirv-val"]
+fn signed_texture_exchange_readback() {
+    validate_spirv(&bytes(&signed_exchange(true)));
+    let input = bytes(&signed_exchange(false));
+    validate_spirv(&input);
+    let gpu = Gpu::new();
+    for bounds in [
+        BoundsCheckPolicy::Unchecked,
+        BoundsCheckPolicy::Restrict,
+        BoundsCheckPolicy::ReadZeroSkipWrite,
+    ] {
+        let opts = ShaderOptions {
+            bounds,
+            ..Default::default()
+        };
+        let (lib, shader, t) = gpu.shader(ShaderSource::Spirv(&input), &opts);
+        let image = image_2d(
+            &gpu,
+            MTLPixelFormat::R32Sint,
+            2,
+            MTLTextureUsage::ShaderRead
+                | MTLTextureUsage::ShaderWrite
+                | MTLTextureUsage::ShaderAtomic,
+        );
+        let table = gpu.table();
+        let mut data = [10i32, 20, -123, 40];
+        unsafe {
+            image.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
+                square(2),
+                0,
+                NonNull::from(&data).cast(),
+                8,
+            );
+            table.setTexture_atIndex(
+                image.gpuResourceID(),
+                t.bindings().resources[0].slot.index().into(),
+            );
+        }
+        gpu.kernel(
+            (&lib, &shader.function_name),
+            &table,
+            &[],
+            (1, 1),
+            &[],
+            &[&image],
+        );
+        unsafe {
+            image.getBytes_bytesPerRow_fromRegion_mipmapLevel(
+                NonNull::from(&mut data).cast(),
+                8,
+                square(2),
+                0,
+            );
+        }
+        assert_eq!(data, [10, -123, -7, 40]);
+    }
+}
