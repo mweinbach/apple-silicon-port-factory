@@ -3,7 +3,7 @@
 
 use super::{invalid, unsupported, Error, Op};
 
-pub(super) struct Writer(Vec<u32>);
+pub(in crate::spirv_metal) struct Writer(Vec<u32>);
 
 impl Writer {
     pub fn new(words: &[u32]) -> Self {

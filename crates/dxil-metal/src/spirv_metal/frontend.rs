@@ -448,6 +448,7 @@ pub struct PreparedShader<'a> {
     info: ModuleInfo,
     report: OptimizationReport,
     spirv_capabilities: Vec<u32>,
+    frozen: Vec<spv::Frozen>,
     split: super::bindings::SplitBindings,
     extensions: Vec<Box<dyn Extension>>,
     legacy_layout: bool,
@@ -470,6 +471,7 @@ fn prepare_inner<'a>(
     let spv::Imported {
         mut module,
         caps: spirv_capabilities,
+        frozen,
         split,
         extensions,
     } = source.import(options)?;
@@ -484,13 +486,17 @@ fn prepare_inner<'a>(
             "point_size requires a vertex entry".into(),
         ));
     }
-    check_constants(&module, &options.constants)?;
+    let mut remaining = options.constants.clone();
+    for item in &frozen {
+        remaining.remove(&item.spec_id.to_string());
+    }
+    check_constants(&module, &remaining)?;
     let selected = module.entry_points.remove(index);
     module.entry_points = vec![selected];
     // Legacy modules used one slot map and runtime-size table across entries.
     // Unresolved overrides were never accepted by that writer. For those new
     // inputs isolate the entry so another stage cannot require its own values.
-    let keep = if legacy_layout && module.overrides.is_empty() {
+    let keep = if legacy_layout && module.overrides.is_empty() && frozen.is_empty() {
         KeepUnused::Yes
     } else {
         KeepUnused::No
@@ -533,6 +539,7 @@ fn prepare_inner<'a>(
         info,
         report,
         spirv_capabilities,
+        frozen,
         split,
         extensions,
         legacy_layout: keep == KeepUnused::Yes,
@@ -701,6 +708,7 @@ impl PreparedShader<'_> {
             }
         }
         let json = metadata::reflection(metadata::Entry {
+            frozen: &self.frozen,
             requirements: &requirements,
             zero_initialize_workgroup_memory,
             source,
