@@ -724,7 +724,9 @@ impl VulkanBackend {
         let exe_dir = exe_path.as_deref().and_then(Path::parent);
         let vulkan_sdk = std::env::var("VULKAN_SDK").ok();
 
-        let candidates = if let Some(bundle) = dxil_metal::precompiled::active() {
+        let candidates = if let Some(package) = dxil_metal::vulkan_bundle::active() {
+            vec![package.driver.to_str()?.to_owned()]
+        } else if let Some(bundle) = dxil_metal::precompiled::active() {
             if !bundle.moltenvk {
                 return None;
             }
@@ -758,6 +760,13 @@ impl VulkanBackend {
                 );
                 libc::dlclose(h);
                 continue;
+            }
+            if let Some(package) = dxil_metal::vulkan_bundle::active() {
+                if !driver_owns_symbol(&package.driver, gipa_ptr) {
+                    log::error!(target: "vulkan", "vkGetInstanceProcAddr resolved outside the packaged driver");
+                    libc::dlclose(h);
+                    return None;
+                }
             }
             let get_instance_proc_addr: PfnVkGetInstanceProcAddr = std::mem::transmute(gipa_ptr);
             let gdpa_ptr = libc::dlsym(h, c"vkGetDeviceProcAddr".as_ptr());
@@ -957,6 +966,64 @@ impl VulkanBackend {
 fn vulkan_backend() -> Option<&'static VulkanBackend> {
     static BACKEND: OnceLock<Option<VulkanBackend>> = OnceLock::new();
     BACKEND.get_or_init(|| unsafe { VulkanBackend::load() }).as_ref()
+}
+
+// dyld can redirect even an absolute dlopen. Check the actual loaded image
+// before calling its exports, and again if the backend was already initialized.
+unsafe fn driver_owns_symbol(expected: &Path, ptr: *const c_void) -> bool {
+    let mut info = std::mem::MaybeUninit::<libc::Dl_info>::uninit();
+    if libc::dladdr(ptr, info.as_mut_ptr()) == 0 {
+        return false;
+    }
+    let file = info.assume_init().dli_fname;
+    !file.is_null()
+        && CStr::from_ptr(file)
+            .to_str()
+            .ok()
+            .and_then(|p| Path::new(p).canonicalize().ok())
+            .is_some_and(|p| p == expected)
+}
+
+/// Check the real MoltenVK instance-independent ABI before the first guest
+/// call. The bridge still checks each instance, pipeline layout and request.
+/// Return whether the driver also declares offline command utilities v1.
+#[cfg(target_os = "macos")]
+pub fn verify_packaged_driver() -> Result<bool, String> {
+    let package = dxil_metal::vulkan_bundle::active().ok_or("missing Vulkan package")?;
+    let vk = vulkan_backend().ok_or("cannot load the pinned MoltenVK driver")?;
+    if !unsafe { driver_owns_symbol(&package.driver, vk.get_instance_proc_addr as *const c_void) } {
+        return Err("Vulkan backend is outside the package".into());
+    }
+    let actual = unsafe { shaders::driver_abi(vk) }.map_err(|e| e.to_string())?;
+    if actual != package.abi {
+        return Err(format!(
+            "MoltenVK ABI mismatch: expected {:?}, loaded {actual:?}",
+            package.abi
+        ));
+    }
+    shaders::verify_packaged_playback().map_err(|e| e.to_string())?;
+    unsafe {
+        for name in [c"vkGetDeviceProcAddr", c"vkSetWorkgroupSizeMVK"] {
+            if !vk
+                .dlsym_ptr(name)
+                .is_some_and(|p| driver_owns_symbol(&package.driver, p))
+            {
+                return Err(format!("missing packaged MoltenVK function {name:?}"));
+            }
+        }
+        let Some(ptr) = vk.dlsym_ptr(c"portSealedUtilitiesMVK1") else {
+            return Ok(false);
+        };
+        if !driver_owns_symbol(&package.driver, ptr) {
+            return Err("external MoltenVK command utility provider".into());
+        }
+        // Optional host-only marker from the offline command library build.
+        let version: unsafe extern "C" fn() -> u32 = std::mem::transmute(ptr);
+        if version() != 1 {
+            return Err("unknown MoltenVK command utility version".into());
+        }
+        Ok(true)
+    }
 }
 
 /// Registers a native Vulkan function pointer in `VA_DISPATCH` so `x86-runtime` can invoke it.

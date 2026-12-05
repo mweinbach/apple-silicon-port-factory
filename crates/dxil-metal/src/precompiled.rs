@@ -161,6 +161,12 @@ pub fn active() -> Option<&'static Bundle> {
     ACTIVE.get()
 }
 
+/// A Vulkan-only app also forbids source conversion. It has no Direct3D
+/// namespace, utility library or pipeline manifest to return from active().
+pub fn sealed() -> bool {
+    active().is_some() || crate::vulkan_bundle::active().is_some()
+}
+
 pub fn legacy_path(root: &Path, dxbc: &[u8]) -> PathBuf {
     root.join("fxc")
         .join(format!("{:032x}.dxil", hash128(dxbc)))
@@ -715,7 +721,8 @@ pub fn ensure_unsealed_destination(destination: &Path) -> io::Result<()> {
                     .join("Contents/Resources/ShaderCache")
                     .join(INDEX)
                     .try_exists()?
-                    || dir.join("ShaderCache").join(INDEX).try_exists()?))
+                    || dir.join("ShaderCache").join(INDEX).try_exists()?
+                    || crate::vulkan_bundle::required(&dir.join("Contents"))?))
         {
             return Err(invalid(format!(
                 "refusing to write inside a sealed shader bundle at {}. Export to a new directory",

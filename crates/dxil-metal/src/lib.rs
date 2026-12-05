@@ -47,6 +47,7 @@ pub mod runtime;
 mod selection;
 pub mod signature;
 pub mod spirv_metal;
+pub mod vulkan_bundle;
 pub mod vulkan_shader;
 pub mod vulkan_store;
 mod wire;
