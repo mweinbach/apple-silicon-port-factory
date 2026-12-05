@@ -87,8 +87,8 @@ impl Operation {
             );
         }
         // Recheck the intact interval after *all* simultaneous operands,
-        // including the other output and the indirect argument. Do not
-        // create a D3D grant, initialize the peer, or use direct freshness.
+        // including any other output and the indirect argument. Do not
+        // create a D3D grant, initialize a peer, or use direct freshness.
         keep.require_invalidated_image(c.old, c.earlier.image, c.next, b.image)?;
         keep.activity.initialize_image(c.old, c.next, c.earlier)?;
         let r = &rows[b.row];
