@@ -2,7 +2,7 @@
 //! A memoryless texture provides that shape without reading or writing the
 //! placed heap. Its contents are local to one pass, even across concurrent
 //! recordings. Metal forbids adding memoryless textures to a residency set.
-use super::{device, MtlTexture, Pins, RecordedResource, Resource};
+use super::{device, MtlTexture, Resource};
 use objc2::rc::Retained;
 use objc2_metal::{
     MTLDevice, MTLStorageMode, MTLTexture, MTLTextureDescriptor, MTLTextureType, MTLTextureUsage,
@@ -12,15 +12,6 @@ use std::{collections::HashMap, sync::Mutex};
 // One parent fixes the format, base dimensions and sample count. A view
 // selects the mip dimensions and the pass supplies the rendered layer count.
 pub(super) type Attachments = Mutex<HashMap<(usize, usize), Retained<MtlTexture>>>;
-
-impl RecordedResource {
-    pub(in crate::metal::native) fn retain_attachment(
-        &self,
-        keep: &mut Pins,
-    ) -> Result<(), String> {
-        self.retain(keep).map(|_| ())
-    }
-}
 
 impl Resource {
     pub(in crate::metal) fn transient_depth(

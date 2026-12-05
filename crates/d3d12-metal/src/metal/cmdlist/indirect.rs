@@ -898,12 +898,17 @@ impl CommandList {
                         && self.occlusion.is_none()));
             self.bar.opening_pre_raster_stages = MTLStages::Vertex;
             let captured = segs.first().map(|s| s.pso.as_ref());
-            let enc_res = unsafe { self.draw_encoder_for_rtv_formats(first_eff_reads, captured) };
+            let enc_res = unsafe { self.draw_encoder_for_pipeline(first_eff_reads, captured) };
             self.bar.opening_pre_raster_stages = PRE_RASTER;
             self.bar.opening_render_split_ok = false;
             self.icb.icb_prepass_flushing = false;
             self.rp_sync.cur_draw_exact_valid = false;
-            if enc_res.is_err() {
+            if let Err(e) = enc_res {
+                // This deferred path has no immediate Result. Surface a
+                // failed attachment or encoder at Close and submission.
+                if let Some(plan) = &mut self.native_checks {
+                    plan.error.get_or_insert_with(|| format!("deferred indirect render pass: {e}"));
+                }
                 return;
             }
             for seg in &segs {
@@ -2533,7 +2538,7 @@ impl CommandList {
             IOS_ICB_PASS_SPLITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.end_encoder();
         }
-        if self.icb.icb_prepass_pending && !self.batch_rtvs_compatible() {
+        if self.icb.icb_prepass_pending && !self.batch_targets_compatible() {
             self.flush_draw_batch(false);
         }
         let p = self.gfx.pso.clone().ok_or("draw without a graphics PSO")?;

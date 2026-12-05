@@ -12,15 +12,13 @@ use objc2_metal::MTLPixelFormat;
 
 pub(in crate::metal) enum Input {
     Buffer(&'static str, BufferAddress, u64),
-    // The pass uses this DSV's shape and a memoryless Metal attachment.
-    // Keep its exact lifetime without declaring an access to heap storage.
-    TransientDepth(RecordedResource),
     Attachment {
         resource: RecordedResource,
         mip: u32,
         slices: (u32, u32),
         slot: u8,
         read_only: bool,
+        accesses_storage: bool,
     },
 }
 
@@ -37,8 +35,7 @@ impl Input {
         r: &Resource,
         view: &TargetView,
         slot: u8,
-        depth: bool,
-        unused: bool,
+        transient: bool,
     ) -> Result<Self, String> {
         let resource = r
             .native
@@ -63,16 +60,8 @@ impl Input {
         {
             return Err("invalid native attachment subresources".into());
         }
-        if depth && unused && r.placed_in.is_some() {
-            if view.format != r.mtl_format.0 as u32
-                || !matches!(r.mtl_format, MTLPixelFormat::Depth16Unorm | MTLPixelFormat::Depth32Float | MTLPixelFormat::Depth32Float_Stencil8)
-            {
-                return Err("invalid inactive depth/stencil view".into());
-            }
-            return Ok(Self::TransientDepth(resource));
-        }
         let stencil = r.mtl_format == MTLPixelFormat::Depth32Float_Stencil8;
-        let read_only = depth
+        let read_only = slot == 8
             && view.flags & view_flags::DSV_READ_ONLY_DEPTH != 0
             && (!stencil || view.flags & view_flags::DSV_READ_ONLY_STENCIL != 0);
         Ok(Self::Attachment {
@@ -85,6 +74,7 @@ impl Input {
             },
             slot,
             read_only,
+            accesses_storage: !transient,
         })
     }
 
@@ -95,7 +85,6 @@ impl Input {
         aliases: &mut Aliases,
     ) -> Result<(), String> {
         match *self {
-            Self::TransientDepth(ref resource) => resource.retain_attachment(keep)?,
             Self::Buffer(name, address, bytes) => {
                 let va = address.va();
                 live.buffer(address, bytes, keep)
@@ -108,9 +97,10 @@ impl Input {
                 slices,
                 slot,
                 read_only,
+                accesses_storage,
             } => {
                 let owner = resource
-                    .pin(keep)
+                    .bind_attachment(keep, accesses_storage)
                     .map_err(|e| format!("attachment {slot}: {e}"))?;
                 let mode = if read_only {
                     Mode::Read
