@@ -356,9 +356,119 @@ fn handle_clears(q: &Queue) {
     }
 }
 
+// On Apple family 9 this records a native prefix, two classic temporal
+// passes and two native continuations. Put an independently required
+// clear in each native part, plus ordinary lists on either side.
+fn split_recording(q: &Queue) {
+    use d3d12_metal::metal::metalfx::{self, TemporalUpscaleParams, UpscaleBackend};
+    use objc2_metal::{MTLDevice, MTLGPUFamily};
+    let device = &d3d12_metal::metal::device().unwrap().dev;
+    if !device.supportsFamily(MTLGPUFamily::Apple9)
+        || device.supportsFamily(MTLGPUFamily::Apple10)
+        || !metalfx::is_temporal_enabled()
+        || !metalfx::is_temporal_available()
+    {
+        eprintln!("skipping split recording (requires the classic temporal queue)");
+        return;
+    }
+
+    let alloc = || CommandAllocator::new(ListType::Direct).unwrap();
+    let (a, b, c) = (alloc(), alloc(), alloc());
+    let mut first = begin(&a);
+    let before = last_clear(q, &mut first);
+    first.close().unwrap();
+    let mut split = CommandList::new_for_queue(ListType::Direct).unwrap();
+    split.begin(&b).unwrap();
+    let tex = |fmt, n, flags| {
+        Resource::new_committed_default(
+            &image(fmt, [n, n, 1], flags),
+            &d3d12_metal::types::HeapProperties {
+                Type: heap_type::DEFAULT,
+                ..Default::default()
+            },
+            "temporal input",
+        )
+        .unwrap()
+    };
+    let color = tex(10, 64, RT);
+    let depth = tex(41, 64, RT);
+    let motion = tex(34, 64, RT);
+    let output = tex(10, 128, RT | UAV);
+    for (r, value) in [
+        (&color, [0., 1., 0., 1.]),
+        (&depth, [0.5; 4]),
+        (&motion, [0.; 4]),
+    ] {
+        unsafe {
+            split
+                .clear_rtv(&TargetView::rtv(r, None).unwrap(), value, &[])
+                .unwrap();
+        }
+        split.barrier_list(&[transition(r, 4, 0x40)]);
+    }
+    let mut targets = vec![last_clear(q, &mut split)];
+    let mut reads = Vec::new();
+    let mut params =
+        TemporalUpscaleParams::new(&output, &color, &depth, &motion, [64, 64], [128, 128]);
+    params.reset = true;
+    for pass in 0..2 {
+        if pass == 1 {
+            // Distinguish both outputs even if a continuation were to
+            // read the first pass again.
+            split.barrier_list(&[transition(&color, 0x40, 4)]);
+            unsafe {
+                split
+                    .clear_rtv(
+                        &TargetView::rtv(&color, None).unwrap(),
+                        [1., 0., 0., 1.],
+                        &[],
+                    )
+                    .unwrap();
+            }
+            split.barrier_list(&[transition(&color, 4, 0x40)]);
+        }
+        assert_eq!(
+            split.upscale_temporal_with_backend(&params).unwrap(),
+            UpscaleBackend::TemporalMetalFx
+        );
+        split.barrier_list(&[transition(&output, 8, 0x800)]);
+        reads.push(Transfer::download(&mut split, &output));
+        split.barrier_list(&[transition(&output, 0x800, 8)]);
+        targets.push(last_clear(q, &mut split));
+    }
+    split.close().unwrap();
+    let mut last = begin(&c);
+    let after = last_clear(q, &mut last);
+    last.close().unwrap();
+    q.try_submit(&[&first.cb, &split.cb, &last.cb]).unwrap();
+    drop((first, split, last));
+    q.wait_idle();
+    assert_eq!(q.take_submission_error(), None);
+    for (read, channel) in reads.into_iter().zip([1, 0]) {
+        let data = read.read();
+        let center = 8 * (64 * 128 + 64);
+        let component = |i: usize| {
+            let at = center + 2 * i;
+            u16::from_le_bytes(data[at..at + 2].try_into().unwrap())
+        };
+        // Finite binary16, expected channel between 0.5 and 2.
+        assert!((0x3800..0x4000).contains(&component(channel)));
+        assert!((component(1 - channel) & 0x7fff) < 0x3400);
+    }
+    for f in [&before, &after] {
+        consume(q, f, Some("encoded whole UAV clear"));
+    }
+    for f in &targets {
+        consume(q, f, Some("encoded whole UAV clear"));
+    }
+    metalfx::evict_temporal_scaler_context(params.context_id);
+    eprintln!("verified both temporal outputs and five independent clear histories");
+}
+
 pub(super) fn run(q: &Queue) {
     prior_store(q);
     publication(q);
     clears(q);
     handle_clears(q);
+    split_recording(q);
 }
