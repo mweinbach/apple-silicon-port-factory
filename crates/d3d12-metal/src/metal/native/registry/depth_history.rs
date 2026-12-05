@@ -1,6 +1,8 @@
 //! Submission history for opaque depth placements. A compatibility clear
 //! really replaces the source. A subsequent Execute starts a fresh alias
 //! interval, but that alone cannot make the old depth/stencil bytes valid.
+//! Full sampled image handoffs share only the interval reservations,
+//! queue ordering, physical diagnosis and failure lifetime below.
 use super::{
     depth_order::{Envelope, Values},
     depth_reuse::placement,
@@ -425,6 +427,11 @@ enum Lifetime {
     Ordinary(Weak<Lease>),
     Observed(Exposure),
 }
+#[derive(Clone, Copy)]
+struct Images {
+    protected: bool,
+    unbounded: bool,
+}
 struct Flight {
     lifetime: Lifetime,
     touched: Vec<Range>,
@@ -434,6 +441,7 @@ struct Flight {
     // Image growth needs no depth recovery, replay or extra command buffer.
     growth: Vec<Growth>,
     incomplete: bool,
+    images: Images,
 }
 impl Flight {
     fn outstanding(&self) -> bool {
@@ -453,11 +461,17 @@ impl Flight {
         touched: &[Range],
         protected: &[Range],
         opaque: bool,
+        images: Images,
     ) -> Result<(), String> {
+        // A global grant or missing recording cannot be localized. Apply
+        // this extra restriction only against protected image transfers.
+        let unknown = self.images.protected && images.unbounded;
         if !(intersects(&self.protected, touched)
             || intersects(protected, &self.touched)
             || self.opaque && !protected.is_empty()
-            || opaque && !self.protected.is_empty())
+            || opaque && !self.protected.is_empty()
+            || self.images.unbounded && images.protected
+            || unknown)
         {
             return Ok(());
         }
@@ -469,12 +483,10 @@ impl Flight {
                 lease
             }
             Lifetime::Observed(e) if e.lease.result() == FAILED => {
-                if self
-                    .protected
-                    .iter()
-                    .any(|r| e.live(*r) && (opaque || touched.iter().any(|t| overlaps(*r, *t))))
-                {
-                    return Err("overlap with a failed depth placement submission".into());
+                if self.protected.iter().any(|r| {
+                    e.live(*r) && (opaque || unknown || touched.iter().any(|t| overlaps(*r, *t)))
+                }) {
+                    return Err("overlap with a failed protected placement submission".into());
                 }
                 return Ok(());
             }
@@ -485,7 +497,7 @@ impl Flight {
         }
         if lease.result() == FAILED || !queue.is_some_and(|q| lease.ordered(q)) {
             return Err(
-                "overlapping depth placement reserved by a failed or unordered submission".into(),
+                "overlapping placement reserved by a failed or unordered submission".into(),
             );
         }
         Ok(())
@@ -599,9 +611,13 @@ impl Pins {
                 .map(|(_, f)| f.clone())
         });
         if fault.as_ref().is_some_and(|f| f.load(Ordering::Acquire)) {
-            return Err("native queue lost after failed depth placement execution".into());
+            return Err("native queue lost after failed protected placement execution".into());
         }
-        if touched.is_empty() && !self.invalidations.incomplete {
+        let images = Images {
+            protected: !self.handoffs.protected.is_empty(),
+            unbounded: self.handoffs.wildcard || self.invalidations.incomplete,
+        };
+        if touched.is_empty() && !self.depth.opaque && !images.unbounded {
             return Ok(None);
         }
         history.flying.retain(Flight::outstanding);
@@ -763,12 +779,16 @@ impl Pins {
                 target.generation, p.target.lo, p.target.hi, p.values.depth, p.values.stencil
             ));
         }
+        // Reserve both ways. Earlier ordinary contacts must already be
+        // ordered, and later aliases (including new owners) cannot race
+        // the initialization, the actual dispatch or its diagnosis.
+        protected.append(&mut self.handoffs.protected);
         for f in &history.flying {
-            f.check(queue, &touched, &protected, self.depth.opaque)?;
+            f.check(queue, &touched, &protected, self.depth.opaque, images)?;
             f.check_growth(queue, &touched, &self.growth, self.invalidations.incomplete)?;
         }
         if !protected.is_empty() && queue.is_none() {
-            return Err("depth placement recovery requires an observed public queue".into());
+            return Err("protected placements require an observed public queue".into());
         }
         let mut new_queue = None;
         let lifetime = if protected.is_empty() {
@@ -807,6 +827,7 @@ impl Pins {
             opaque: self.depth.opaque,
             growth: std::mem::take(&mut self.growth),
             incomplete: self.invalidations.incomplete,
+            images,
         };
         self.depth.events = Vec::new();
         self.depth.lease = Some(lease);
@@ -849,7 +870,7 @@ impl Pins {
             if let (Some(lease), Some(failed)) = (lease, failed) {
                 if failed.load(Ordering::Acquire) || deps.iter().any(|d| d.result() != SUCCESS) {
                     error.get_or_insert_with(|| {
-                        "earlier ordered depth placement did not complete successfully".into()
+                        "earlier ordered placement did not complete successfully".into()
                     });
                 }
                 if error.is_some() {

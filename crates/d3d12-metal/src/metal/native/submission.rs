@@ -267,7 +267,7 @@ pub(in crate::metal) fn admit_observed<'a>(
                 }
                 let finish = move |physical: bool| {
                     if !physical {
-                        first.get_or_insert_with(|| "failed or incomplete physical depth placement execution".into());
+                        first.get_or_insert_with(|| "failed or incomplete physical placement execution".into());
                     }
                     let first = depth_outcome(first);
                     let success = first.is_none();

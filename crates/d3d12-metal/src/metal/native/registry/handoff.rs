@@ -321,7 +321,7 @@ impl Operation {
                 keep.activity.grow_image(c.old, c.next, c.earlier)?;
             } else if renewal {
                 keep.activity.initialize_image(c.old, c.next, c.earlier)?;
-                keep.require_invalidated_image(
+                keep.require_image_history(
                     c.old,
                     c.earlier.image,
                     c.next,
@@ -569,6 +569,9 @@ struct Reservation {
 #[derive(Default)]
 pub(super) struct Publication {
     pub(super) required: Vec<usize>,
+    // Whole intervals requiring the shared placement completion check.
+    pub(super) protected: Vec<Range>,
+    pub(super) wildcard: bool,
     reservation: Option<Arc<Reservation>>,
 }
 impl Pins {
@@ -589,12 +592,12 @@ impl Pins {
         let depth = self.prepare_depth(queue)?;
         if self.depth_watched() {
             if !complete {
-                return Err("depth recovery requires a fully tracked native submission".into());
+                return Err("protected placements require a fully tracked native submission".into());
             }
             if gate.is_none() {
                 *gate = Some(Arc::new(
                     crate::metal::fence::Fence::new(0)
-                        .ok_or("native depth completion event allocation failed")?,
+                        .ok_or("native placement completion event allocation failed")?,
                 ));
             }
         }
