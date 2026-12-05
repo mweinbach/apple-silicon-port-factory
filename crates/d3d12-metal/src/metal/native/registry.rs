@@ -144,6 +144,10 @@ impl Drop for Resident {
 }
 
 impl Resident {
+    pub(super) fn placed(&self) -> bool {
+        self.placement.is_some()
+    }
+
     fn released(&self) -> bool {
         self.api_released.load(Ordering::Relaxed)
     }
@@ -219,7 +223,7 @@ struct HeapRecord {
 // Capture identity at SetDescriptorHeaps without retaining the allocation.
 // A replacement at the same GPU address cannot satisfy that binding, even
 // if it appeared before the draw or dispatch was recorded.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(in crate::metal) struct BoundHeap {
     pub(in crate::metal) base: u64,
     generation: Option<Generation>,

@@ -54,7 +54,25 @@ pub(super) struct Aliases {
     pub(super) inactive: Option<super::inactive::Selection>,
 }
 
+#[derive(PartialEq)]
+pub(super) struct Exclusions(Vec<(Space, u64, u64)>);
+
 impl Aliases {
+    // Reuse only when the exact same spans would be tested below.
+    pub(super) fn draw_exclusions(&self, texture: bool, read: Mode) -> Exclusions {
+        Exclusions(self.exclusions(texture, read).collect())
+    }
+
+    fn exclusions(&self, texture: bool, read: Mode) -> impl Iterator<Item = (Space, u64, u64)> + '_ {
+        self.spans.iter().filter_map(move |&(space, lo, hi, mode)| {
+            let conflict = match space {
+                Space::Buffer => !texture && !mode.compatible(read),
+                Space::Texture(..) => texture && mode != Mode::Read,
+            };
+            conflict.then_some((space, lo, hi))
+        })
+    }
+
     pub fn for_group(group: &[Check]) -> Self {
         // Only collect spans where incompatible paths could meet. For example,
         // sampling a large texture array and writing a raw output needs neither
@@ -148,13 +166,12 @@ impl Aliases {
     /// operands. Index the incompatible spans once, even for large tables.
     pub(super) fn disjoint_texture_reads(&self) -> impl Fn(usize, (u32, u32), (u32, u32)) -> bool {
         let mut spans: Vec<_> = self
-            .spans
-            .iter()
-            .filter_map(|&(space, lo, hi, mode)| {
+            .exclusions(true, Mode::Read)
+            .filter_map(|(space, lo, hi)| {
                 let Space::Texture(owner, mip) = space else {
                     return None;
                 };
-                (mode != Mode::Read).then_some((owner, mip, lo, hi))
+                Some((owner, mip, lo, hi))
             })
             .collect();
         spans.sort_unstable();
@@ -219,11 +236,8 @@ impl Aliases {
     pub(super) fn disjoint_buffer_reads(&self, read: Mode) -> impl Fn(u64, u64) -> bool {
         debug_assert!(matches!(read, Mode::Read | Mode::AtomicRead));
         let mut spans: Vec<_> = self
-            .spans
-            .iter()
-            .filter_map(|&(space, lo, hi, mode)| {
-                (space == Space::Buffer && !mode.compatible(read)).then_some((lo, hi))
-            })
+            .exclusions(false, read)
+            .map(|(_, lo, hi)| (lo, hi))
             .collect();
         spans.sort_unstable();
         // Prefix maximum handles nested ranges without a quadratic scan.

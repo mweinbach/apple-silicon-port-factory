@@ -95,6 +95,9 @@ struct Directory {
     count: u32,
     index: u32,
     denied: Vec<(u32, &'static str)>,
+    // Immutable draw pages may be reused, but each placed allocation
+    // must participate in the placement history of every operation.
+    placed: Vec<Arc<super::registry::Resident>>,
 }
 
 impl guarded::Report for Report {
@@ -229,6 +232,8 @@ impl Directory {
         let mut raw = Vec::new();
         let mut textures = Vec::new();
         let mut denied = Vec::new();
+        let mut placed = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         if let Some(reads) = live.indexed_reads(*heap, *table, a, keep)? {
             let buffer = aliases.disjoint_buffer_reads(check.raw_read_mode());
             let texture = aliases.disjoint_texture_reads();
@@ -280,6 +285,9 @@ impl Directory {
                 owner
                     .pin(keep)
                     .map_err(|e| format!("slot {}: {e}", index + i))?;
+                if a.indexed_draw.is_some() && owner.placed() && seen.insert(Arc::as_ptr(owner)) {
+                    placed.push(owner.clone());
+                }
                 if page.mask == 0 {
                     page.first = position as u32;
                 }
@@ -306,6 +314,7 @@ impl Directory {
             count,
             index,
             denied,
+            placed,
         })
     }
 }

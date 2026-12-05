@@ -27,6 +27,9 @@ holes and rejected views fail on use. Unmanaged tables require complete
 ordinary admission.
 
 The backing objects, private images and GPU reports survive the recording.
+Within one admission under the registry lock, repeated draws can share
+immutable pages when the stage, access, heap, table and conflicting spans
+match. Each operation still checks placement history and owns its report.
 Every retry rebuilds the inputs from final writes. An error is sticky across
 all commands in an indirect operation and is observed through ordered queue
 completion or synchronous feedback. Graphics reports signal faults only.
