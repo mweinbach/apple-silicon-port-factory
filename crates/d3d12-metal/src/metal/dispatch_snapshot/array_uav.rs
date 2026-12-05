@@ -148,8 +148,8 @@ struct Span {
     component: u32,
     coherent: bool,
     ordinary: bool,
-    single: Option<(Location, bool)>,
-    shared: Option<(u32, u32)>,
+    additional: bool,
+    agreement: live::Agreement,
 }
 
 fn overlap(
@@ -184,8 +184,7 @@ fn record(
     }
     let (first, count) = view.slices;
     let end = first + count;
-    let shared = live::shared_key(a, rw);
-    let single = Some((a.binding, a.globally_coherent));
+    let agreement = live::Agreement::new(a, rw);
     if let Some((start, prev)) = overlap(ranges, image, view.mips.0, view.slices) {
         if start != first
             || prev.end != end
@@ -195,16 +194,11 @@ fn record(
         {
             return Err("incompatible overlapping array UAV views".into());
         }
-        if prev.shared != shared {
-            prev.shared = None;
-        }
-        if prev.single != single {
-            prev.single = None;
-        }
+        prev.agreement.include(agreement);
         prev.coherent |= a.globally_coherent;
         prev.ordinary |= !a.globally_coherent;
-        if prev.shared.is_none()
-            && (prev.coherent && prev.ordinary || additional && prev.single.is_none())
+        if prev.additional != additional
+            || (additional || prev.coherent && prev.ordinary) && !prev.agreement.compatible()
         {
             return Err("incompatible overlapping array UAV accesses".into());
         }
@@ -218,8 +212,8 @@ fn record(
                 component,
                 coherent: a.globally_coherent,
                 ordinary: !a.globally_coherent,
-                single,
-                shared,
+                additional,
+                agreement,
             },
         );
     }
@@ -291,14 +285,17 @@ pub(super) fn check(
                     ViewDesc::Explicit(w) => Some(canonical(w)?),
                 };
                 let desc = s.resources[resource as usize].desc;
-                let (format, expected) = live::view_key(desc, words)
-                    .ok_or("invalid array UAV creation description")?;
+                let (format, expected) =
+                    live::view_key(desc, words).ok_or("invalid array UAV creation description")?;
                 if view != expected {
                     return Err("array UAV differs from its original D3D view".into());
                 }
                 native::check_component(component, format)?;
                 for (a, rw) in accesses {
-                    if rw && live::rg8(format, a) && desc.Format != format {
+                    if rw
+                        && live::rg8(format, a)
+                        && (desc.Format != format || words.is_some_and(|w| w[0] != format))
+                    {
                         return Err("RG8 read_write array requires matching typed storage".into());
                     }
                     record(&mut ranges, resource, view, format, component, a, rw)?;

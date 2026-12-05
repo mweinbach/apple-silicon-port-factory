@@ -1,6 +1,6 @@
-//! Interpret a single 2D UAV as a one-layer array at a fixed DXIL slot.
-//! D3D diagnoses this dimension mismatch. The shader still addresses a
-//! real array, including out-of-range layers and device-coherent accesses.
+//! Check fixed DXIL array UAV selections and shared writable views.
+//! The optional interpretation of a 2D UAV as a one-layer array has a
+//! D3D dimension mismatch. Both paths address a real Metal array.
 use super::{aliases::Mode, record::Check, registry::Generation};
 use crate::{
     format::{self, support1},
@@ -51,12 +51,40 @@ pub(in crate::metal) fn rg8(dxgi: u32, a: &ResourceAccess) -> bool {
 // The ordinary store has group scope in both languages. Device visibility
 // still requires coherent accesses and synchronization. Never infer a
 // publication edge from a shared ID, a ticket or the dispatch dimensions.
-pub(in crate::metal) fn shared_key(a: &ResourceAccess, read_write: bool) -> Option<(u32, u32)> {
-    let Binding::Table { offset, .. } = a.binding else {
-        return None;
-    };
-    (fixed(a) && read_write && (a.globally_coherent || (a.write && !a.read)))
-        .then(|| (offset, a.kind.texture_component().unwrap()))
+// A single argument can also have separate ordinary load and store rows.
+// Intersect both possibilities over the *whole* set, in capture and live.
+#[derive(Clone, Copy)]
+pub(in crate::metal) struct Agreement {
+    single: Option<(Binding, u32, bool)>,
+    shared: Option<(u32, u32)>,
+}
+
+impl Agreement {
+    // Both callers have established fixed(a).
+    pub(in crate::metal) fn new(a: &ResourceAccess, read_write: bool) -> Self {
+        let Binding::Table { offset, .. } = a.binding else {
+            unreachable!()
+        };
+        let component = a.kind.texture_component().unwrap();
+        Self {
+            single: Some((a.binding, component, a.globally_coherent)),
+            shared: (read_write && (a.globally_coherent || (a.write && !a.read)))
+                .then_some((offset, component)),
+        }
+    }
+
+    pub(in crate::metal) fn include(&mut self, other: Self) {
+        if self.single != other.single {
+            self.single = None;
+        }
+        if self.shared != other.shared {
+            self.shared = None;
+        }
+    }
+
+    pub(in crate::metal) fn compatible(self) -> bool {
+        self.single.is_some() || self.shared.is_some()
+    }
 }
 
 // Qualify every use of the actual pool ID before combining modes. A
@@ -64,30 +92,38 @@ pub(in crate::metal) fn shared_key(a: &ResourceAccess, read_write: bool) -> Opti
 // third access behind an equal or longer span.
 #[derive(Default)]
 pub(super) struct Shared {
-    images: HashMap<u64, Option<(Generation, u32, u32)>>,
+    images: HashMap<u64, Option<(Generation, Agreement)>>,
 }
 
 impl Shared {
-    pub(super) fn note(&mut self, c: &Check, id: u64, exact: Option<Generation>) {
-        let key = exact.and_then(|g| {
-            if !eligible(c) {
-                return None;
+    // The additional format needs agreement even between ordinary slots.
+    // Other formats only consult the shared key for mixed coherence below.
+    pub(super) fn note(&mut self, c: &Check, id: u64, exact: Option<Generation>) -> bool {
+        let Some(generation) = exact.filter(|_| eligible(c)) else {
+            self.images.insert(id, None);
+            return false;
+        };
+        let key = Agreement::new(&c.access, c.needs_read_write);
+        let previous = self.images.entry(id).or_insert(Some((generation, key)));
+        match previous {
+            Some((g, agreement)) if *g == generation => {
+                agreement.include(key);
+                agreement.compatible()
             }
-            shared_key(&c.access, c.needs_read_write).map(|(table, ty)| (g, table, ty))
-        });
-        let previous = self.images.entry(id).or_insert(key);
-        if *previous != key {
-            *previous = None;
+            _ => {
+                *previous = None;
+                false
+            }
         }
     }
 
     pub(super) fn mode(&self, mode: Mode) -> Mode {
-        match mode {
-            Mode::CoherentTexture(id) if matches!(self.images.get(&id), Some(Some(_))) => {
+        let Mode::CoherentTexture(id) = mode else {
+            return mode;
+        };
+        match self.images.get(&id) {
+            Some(Some((_, agreement))) if agreement.shared.is_some() => {
                 Mode::TextureUav(id, ShaderStage::Compute)
-            }
-            Mode::ArrayReadWrite(id, _) if matches!(self.images.get(&id), Some(Some(_))) => {
-                Mode::ArrayReadWrite(id, None)
             }
             _ => mode,
         }
@@ -167,6 +203,143 @@ pub(in crate::metal) fn view_key(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dxil_metal::{
+        native_dxil::{translate, RootIndex},
+        CompileOptions, CompileRequest, DescriptorRange, RootParameter, RootParameterKind,
+        RootSignature, RootSignatureDesc, RootSignatureVersion,
+    };
+
+    fn accesses(shader: &[u8]) -> Vec<ResourceAccess> {
+        let range = DescriptorRange {
+            range_type: Class::Uav,
+            num_descriptors: 6,
+            base_shader_register: 0,
+            register_space: 0,
+            flags: 0,
+            offset_in_descriptors_from_table_start: 1,
+        };
+        let rs = RootSignature::new_deferred(RootSignatureDesc {
+            version: RootSignatureVersion::V1_1,
+            flags: 0,
+            parameters: vec![RootParameter {
+                visibility: 0,
+                kind: RootParameterKind::DescriptorTable(vec![range]),
+            }],
+            static_samplers: vec![],
+        });
+        translate(
+            &CompileRequest::new(shader, Some(&rs), &CompileOptions::default())
+                .stage(ShaderStage::Compute),
+        )
+        .unwrap()
+        .access
+    }
+
+    #[test]
+    fn rg8_requires_fixed_float_or_unorm_array_texels() {
+        for (shader, component) in [
+            (
+                include_bytes!("../../../tests/fixtures/rg8_array_float.cs.dxil").as_slice(),
+                9,
+            ),
+            (
+                include_bytes!("../../../tests/fixtures/rg8_array_unorm.cs.dxil").as_slice(),
+                14,
+            ),
+        ] {
+            let rows = accesses(shader);
+            for a in &rows {
+                if a.register == 5 {
+                    assert!(!rg8(49, a));
+                    continue;
+                }
+                assert_eq!(a.kind.texture_component(), Some(component));
+                assert!(a.needs_texture_read_write(&rows));
+                assert!(rg8(49, a));
+                for dxgi in [0, 35, 48, 50, 51] {
+                    assert!(!rg8(dxgi, a));
+                }
+                assert!(null_matches([49, 5, 0, 0, 1, 0], a));
+                assert_eq!(
+                    null_matches([49, 4, 0, 0, 0, 0], a),
+                    a.write && !a.read && !a.globally_coherent
+                );
+                assert!(!null_matches([50, 5, 0, 0, 1, 0], a));
+                assert!(!null_matches([49, 5, 0, 0, 1, 1], a));
+            }
+            let load = rows
+                .iter()
+                .find(|a| a.register == 0 && a.texel_load)
+                .unwrap();
+            let bad: &[fn(&mut ResourceAccess)] = &[
+                |a| a.kind = ResourceKind::Texture2d { component: 9 },
+                |a| a.kind = ResourceKind::Texture2dArray { component: 5 },
+                |a| a.kind = ResourceKind::Texture2dArray { component: 13 },
+                |a| a.class = Class::Srv,
+                |a| a.binding = Binding::Heap { index: 1 },
+                |a| a.count = None,
+                |a| a.count = Some(2),
+                |a| a.index_value = Some(1),
+                |a| {
+                    a.root_index = Some(RootIndex {
+                        offset: 0,
+                        shift: 0,
+                        mask: 1,
+                        add: 0,
+                    })
+                },
+                |a| a.nonuniform = true,
+                |a| a.texel_load = false,
+                |a| a.sampled = true,
+                |a| a.comparison = true,
+                |a| a.atomic = true,
+                |a| a.counter = true,
+                |a| a.raster_ordered = true,
+            ];
+            for change in bad {
+                let mut a = load.clone();
+                change(&mut a);
+                assert!(!rg8(49, &a), "{a:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn sharing_requires_one_agreement_for_all_accesses() {
+        let rows = accesses(include_bytes!(
+            "../../../tests/fixtures/rg8_array_float.cs.dxil"
+        ));
+        let row = |r| rows.iter().find(|a| a.register == r).unwrap();
+        let load = row(0);
+        let store = row(2);
+        let coherent = row(3);
+        let agree = |uses: &[(&ResourceAccess, bool)]| {
+            let mut all = Agreement::new(uses[0].0, uses[0].1);
+            for &(a, rw) in &uses[1..] {
+                all.include(Agreement::new(a, rw));
+            }
+            all.compatible()
+        };
+        let mut same = load.clone();
+        same.binding = store.binding;
+        assert!(agree(&[(store, true), (&same, true)]));
+        assert!(agree(&[(store, true), (coherent, true)]));
+        // The first pair can use a single argument. The second pair can
+        // share a table. Neither rule covers all three together.
+        assert!(!agree(&[(&same, true), (store, true), (coherent, true)]));
+        assert!(!agree(&[(coherent, true), (store, true), (&same, true)]));
+        assert!(!agree(&[(load, true), (store, true)]));
+        assert!(!agree(&[(store, false), (coherent, true)]));
+        let mut other = coherent.clone();
+        other.binding = Binding::Table {
+            offset: 8,
+            index: 4,
+        };
+        assert!(!agree(&[(store, true), (&other, true)]));
+        let mut other = coherent.clone();
+        other.kind = ResourceKind::Texture2dArray { component: 14 };
+        assert!(!agree(&[(store, true), (&other, true)]));
+    }
 
     #[test]
     fn require_one_color_image_and_an_exact_writable_mip() {

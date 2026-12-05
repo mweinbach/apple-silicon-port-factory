@@ -319,7 +319,11 @@ pub(super) fn run(q: &Queue, native: bool) {
         }
     }
     exercise(q, 2, false, false, Case::Matching);
-    rg8::run(q, native);
+    if native || super::packed::verified() {
+        rg8::run(q, native);
+    } else {
+        eprintln!("Skipping RG8 reference dispatches on an unqualified device");
+    }
 }
 
 #[test]

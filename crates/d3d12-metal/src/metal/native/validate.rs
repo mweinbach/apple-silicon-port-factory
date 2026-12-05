@@ -534,10 +534,16 @@ impl Check {
                 // For a projection, retype also verified its actual sibling.
                 // Use the final ID for aliases in either case.
                 let array = matches!(kind, Kind::Texture2dArray { .. });
-                let exact_rw = *qualified_uav == Some(QualifiedUav::ReadWrite(source.texture_view_id))
-                    && (!array || exact.is_some()
+                let exact_shape = if array {
+                    (*ty == Texture::Type2DArray || projected_uav.is_some())
+                        && exact.is_some()
                         && *projection_swizzle == Some(SWIZZLE_IDENTITY)
-                        && aliases.tables.as_ref().is_some_and(|t| t.array_uav(self)));
+                        && aliases.tables.as_ref().is_some_and(|t| t.array_uav(self))
+                } else {
+                    *ty != Texture::Type2DArray
+                };
+                let exact_rw = exact_shape
+                    && *qualified_uav == Some(QualifiedUav::ReadWrite(source.texture_view_id));
                 // Only the final tracked write can identify this interpretation.
                 // Recheck the actual source of the published pool ID too.
                 let unorm_store = exact.is_some()
@@ -546,11 +552,11 @@ impl Check {
                     && read_write::unorm_store(self.producer, self.stage, self.needs_read_write, a);
                 let texture_id = projected_uav.unwrap_or(slot.texture_view_id);
                 let mode = if array && self.needs_read_write && exact_rw {
-                    aliases.shared_arrays.get_or_insert_with(Default::default)
-                        .note(self, texture_id, exact);
-                    Mode::ArrayReadWrite(texture_id, Some((
-                        binding, kind.texture_component().unwrap(), a.globally_coherent,
-                    )))
+                    let shared = aliases.shared_arrays.get_or_insert_with(Default::default);
+                    if !shared.note(self, texture_id, exact) {
+                        return Err(format!("incompatible overlapping texture mip {} array accesses", mips.0));
+                    }
+                    Mode::ArrayReadWrite(texture_id)
                 } else if a.globally_coherent {
                     if !self.needs_read_write {
                         return Err("unproved device-coherent texture access".into());

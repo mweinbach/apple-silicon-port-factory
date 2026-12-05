@@ -834,8 +834,13 @@ fn make_uav_entry(
     };
     // Metal API validation can abort while creating an out-of-range view,
     // before native submission gets a chance to reject the descriptor.
-    if matches!(ty, T::Type2D | T::Type3D) && mip >= r.desc.mip_levels() {
+    if matches!(ty, T::Type2D | T::Type2DArray | T::Type3D) && mip >= r.desc.mip_levels() {
         return Err("texture UAV mip is outside the resource".into());
+    }
+    if ty == T::Type2DArray
+        && (slices.1 == 0 || slices.0.checked_add(slices.1).is_none_or(|end| end > r.desc.array_size()))
+    {
+        return Err("texture UAV slice range is empty or outside the resource".into());
     }
     let (physical, slices) = texture_view_shape(r, ty, (mip, 1), slices)?;
     r.note_view_kind(super::resource::view_tex_handle_kind_mask(dxgi, r.desc.Format, ty));
