@@ -392,6 +392,26 @@ fn render_rgba(
     buffers: &[&Buffer],
     textures: &[&Texture],
 ) -> [[u8; 4]; 16] {
+    render_pass(
+        gpu,
+        (vlib, vertex),
+        (flib, fragment),
+        vertices,
+        table,
+        (buffers, textures),
+        None,
+    )
+}
+
+fn render_pass(
+    gpu: &Gpu,
+    (vlib, vertex): (&Library, &CompiledShader),
+    (flib, fragment): (&Library, &CompiledShader),
+    vertices: std::ops::Range<usize>,
+    table: &ProtocolObject<dyn MTL4ArgumentTable>,
+    (buffers, textures): (&[&Buffer], &[&Texture]),
+    depth: Option<(&Texture, &ProtocolObject<dyn MTLDepthStencilState>, f64)>,
+) -> [[u8; 4]; 16] {
     let desc = MTL4RenderPipelineDescriptor::new();
     desc.setVertexFunctionDescriptor(Some(&function(vlib, &vertex.function_name)));
     desc.setFragmentFunctionDescriptor(Some(&function(flib, &fragment.function_name)));
@@ -416,13 +436,26 @@ fn render_rgba(
     let dst = gpu.texture(4, MTLTextureUsage::RenderTarget);
     let mut textures = textures.to_vec();
     textures.push(&dst);
+    if let Some((image, _, _)) = depth {
+        textures.push(image);
+    }
     gpu.run(buffers, &textures, |cb| {
         let pass = MTL4RenderPassDescriptor::new();
         let color = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
         color.setTexture(Some(&dst));
         color.setLoadAction(MTLLoadAction::Clear);
         color.setStoreAction(MTLStoreAction::Store);
+        if let Some((image, _, clear)) = depth {
+            let a = pass.depthAttachment();
+            a.setTexture(Some(image));
+            a.setClearDepth(clear);
+            a.setLoadAction(MTLLoadAction::Clear);
+            a.setStoreAction(MTLStoreAction::DontCare);
+        }
         let enc = cb.renderCommandEncoderWithDescriptor(&pass).unwrap();
+        if let Some((_, state, _)) = depth {
+            enc.setDepthStencilState(Some(state));
+        }
         enc.setRenderPipelineState(&pipeline);
         enc.setArgumentTable_atStages(table, MTLRenderStages::Vertex | MTLRenderStages::Fragment);
         enc.setViewport(MTLViewport {

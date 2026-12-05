@@ -72,7 +72,8 @@ pub(super) fn describe(module: &Module, ep: &EntryPoint, has_extensions: bool) -
         leaf(module, r.ty, r.binding.as_ref(), &mut outputs);
     }
     format!(
-        r#"{{"before_extension_emission":true,"has_extensions":{has_extensions},"inputs":[{}],"outputs":[{}]}}"#,
+        r#"{{"before_extension_emission":true,"has_extensions":{has_extensions},"early_depth_test":{},"inputs":[{}],"outputs":[{}]}}"#,
+        optional(ep.early_depth_test),
         inputs.join(","),
         outputs.join(",")
     )
