@@ -143,12 +143,7 @@ fn candidate<'a>(s: &Snapshot, slot: Slot, b: &'a Binding) -> Option<&'a Descrip
     match descriptor {
         Descriptor::NullFixedTextureSrv(_) => Some(descriptor),
         Descriptor::Texture { .. } if slot.psv_kind == 5 && cube_array(b) => Some(descriptor),
-        Descriptor::Texture { view, .. }
-            if (slot.psv_kind == 2 && Ty(view.ty) == Ty::Type2DArray)
-                || (slot.psv_kind == 7 && slice::image(s, descriptor)) =>
-        {
-            Some(descriptor)
-        }
+        Descriptor::Texture { .. } if slice::mismatch(s, slot.psv_kind, descriptor) => Some(descriptor),
         Descriptor::Buffer { .. } if slot.psv_kind == 12 => Some(descriptor),
         _ => None,
     }
@@ -349,11 +344,11 @@ pub(super) fn pending(s: &Snapshot, slots: &[Slot]) -> Result<Option<Pending>, S
             projects_cube = true;
             continue;
         }
-        if let Some(a) = row.filter(|a| slot.psv_kind == 7 && a.inactive.is_none()) {
-            if slot.count != 1 || matched.next().is_some() {
-                return Err(format!("expected a single fixed array SRV for {slot:?}"));
+        if let Some(a) = row.filter(|a| matches!(slot.psv_kind, 2 | 7) && a.inactive.is_none()) {
+            if slot.psv_type != 3 || slot.count != 1 || matched.next().is_some() {
+                return Err(format!("expected a single fixed texture SRV for {slot:?}"));
             }
-            protected.insert(slice::check(s, descriptor, a)?);
+            protected.insert(slice::check(s, slot, descriptor, a)?);
             textures.insert(i);
             projected_slices.insert(i);
             continue;
@@ -386,7 +381,7 @@ pub(super) fn pending(s: &Snapshot, slots: &[Slot]) -> Result<Option<Pending>, S
         .enumerate()
         .any(|(i, slot)| !projected_slices.contains(&i) && locations.contains(&slot.source))
     {
-        return Err("another captured binding needs the original 2D slot".into());
+        return Err("another captured binding needs the original 2D or array slot".into());
     }
     let mut predicates = Vec::new();
     for guard in inactive::contract(&access).map_err(|e| e.to_string())? {

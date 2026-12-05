@@ -24,7 +24,7 @@ pub fn run(
                 let reason = if tracked {
                     "recording discarded without successful submission"
                 } else {
-                    "requires the original tracked 2D SRV write"
+                    "requires the original tracked 2D or array SRV write"
                 };
                 let err = wait().unwrap_err();
                 assert!(err.contains(reason), "{err}");
