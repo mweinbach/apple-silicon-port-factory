@@ -8,6 +8,9 @@ use objc2_foundation::NSString;
 use objc2_metal::*;
 use std::ptr::NonNull;
 
+#[path = "../extensions/arrays/gpu.rs"]
+mod descriptor_arrays;
+
 type Buffer = Retained<ProtocolObject<dyn MTLBuffer>>;
 type Texture = Retained<ProtocolObject<dyn MTLTexture>>;
 
