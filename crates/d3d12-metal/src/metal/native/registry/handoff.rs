@@ -18,6 +18,8 @@ use std::{
     },
 };
 
+mod witness;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::metal::native) struct Image {
     size: [u32; 3],
@@ -90,8 +92,6 @@ pub(super) struct Operation {
     pending: Vec<Conflict>,
 }
 impl Operation {
-    fn prepare_witness(&self, _args: &Arc<Arguments>, _keep: &mut Pins) {}
-
     // Spans has already inserted this allocation, including its whole
     // simultaneous range. No two different owners can enter here together
     // for any of these bytes. Preserve the ordinary error for every decline.
@@ -115,21 +115,24 @@ impl Operation {
         }
     }
 
-    fn qualify(&self, args: &Arc<Arguments>, keep: &mut Pins) -> Result<(), String> {
-        let rows = args.proof.bindings();
+    fn distinct_images(&self, args: &Arguments) -> bool {
         // Require ordinary, positively identified views even for inputs
         // a different, guarded rendering path could legally omit.
-        let textures = rows
+        let textures = args.proof.bindings()
             .iter()
             .filter(|r| r.kind.texture_component().is_some())
             .count();
-        if self.images.len() != textures
-            || self.images.iter().enumerate().any(|(n, b)| {
+        self.images.len() == textures
+            && self.images.iter().enumerate().all(|(n, b)| {
                 self.images[..n]
                     .iter()
-                    .any(|a| a.range.owner == b.range.owner)
+                    .all(|a| a.range.owner != b.range.owner && a.row != b.row)
             })
-        {
+    }
+
+    fn qualify(&self, args: &Arc<Arguments>, keep: &mut Pins) -> Result<(), String> {
+        let rows = args.proof.bindings();
+        if !self.distinct_images(args) {
             return Err("requires distinct tracked whole image bindings".into());
         }
         let stores = args.proof.stores();
