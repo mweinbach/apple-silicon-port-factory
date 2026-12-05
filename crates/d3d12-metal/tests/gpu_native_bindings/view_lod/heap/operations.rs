@@ -424,8 +424,8 @@ fn stages(q: &Queue, d: &Draw, ib: &Resource, tex: &Resource) {
     d.refuse(q, &draw(1), "exceeds physical sampler MaxLOD");
     d.sampler(aniso());
 
-    // Only the vertex uses this fixed array. Even without a possible
-    // type projection, the private table must carry 4 - 2 at t1. Reading
+    // Only the vertex uses this fixed array. Even with matching types
+    // the private table must carry 4 - 2 at t1. Reading
     // the absolute minimum there would select original mip six.
     let fixed = super::super::pipeline(
         include_bytes!("../../../fixtures/view_lod.share_vs.dxil"),
@@ -440,10 +440,16 @@ fn stages(q: &Queue, d: &Draw, ib: &Resource, tex: &Resource) {
     view[9] = 4f32.to_bits();
     d.set(1, tex, &view);
     d.check(q, &late, [4., 0., 0., 1.]);
-    // The new exact-type case grants no additional sibling permission.
+    // A late 2D view can supply a real one-layer sibling only with
+    // zero resource minimum. Retry the same draw at a distinct mip.
     let one = image(q, 1, false);
+    let retry = draw();
     d.set(1, &one, &single(3.));
-    d.refuse(q, &draw(), "incompatible ResourceMinLODClamp sample");
+    d.refuse(q, &retry, "incompatible ResourceMinLODClamp sample");
+    let mut image = single(0.);
+    image[4..6].copy_from_slice(&[5, 2]);
+    d.set(1, &one, &image);
+    d.check(q, &retry, [5., 0., 0., 1.]);
 }
 
 fn compute(q: &Queue, d: &Draw, tex: &Resource) {

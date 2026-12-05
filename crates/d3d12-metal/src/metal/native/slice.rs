@@ -41,19 +41,26 @@ fn fixed_read(a: &ResourceAccess) -> bool {
 }
 
 pub(super) fn projection(c: &Check) -> Option<Projection> {
-    if c.producer != ShaderProducer::NativeDxil || !fixed_read(&c.access) {
+    if c.producer != ShaderProducer::NativeDxil
+        || !matches!(
+            c.stage,
+            ShaderStage::Compute | ShaderStage::Vertex | ShaderStage::Fragment
+        )
+        || !fixed_read(&c.access)
+    {
         return None;
     }
-    match (c.stage, c.access.kind) {
-        (
-            ShaderStage::Compute | ShaderStage::Vertex | ShaderStage::Fragment,
-            ResourceKind::Texture2d { .. },
-        ) => Some(Projection::Image),
-        (ShaderStage::Compute | ShaderStage::Fragment, ResourceKind::Texture2dArray { .. }) => {
-            Some(Projection::Array)
-        }
+    match c.access.kind {
+        ResourceKind::Texture2d { .. } => Some(Projection::Image),
+        ResourceKind::Texture2dArray { .. } => Some(Projection::Array),
         _ => None,
     }
+}
+
+// The vertex array interpretation uses the ordinary zero-minimum sibling.
+// Keep the separate clamped sample contract and matching array views unchanged.
+pub(super) fn clamped_projection(c: &Check) -> Option<Projection> {
+    projection(c).filter(|p| c.stage != ShaderStage::Vertex || *p != Projection::Array)
 }
 
 pub(in crate::metal) fn readable(a: &ResourceAccess, dxgi: u32) -> bool {

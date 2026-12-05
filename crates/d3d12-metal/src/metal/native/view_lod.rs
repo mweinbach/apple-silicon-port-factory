@@ -317,7 +317,9 @@ pub(super) fn admit(
                 return Err("incompatible ResourceMinLODClamp sample".into());
             }
             let projection = (view.ty != requested.0)
-                .then(|| slice::projection(c).ok_or("incompatible ResourceMinLODClamp sample"))
+                .then(|| {
+                    slice::clamped_projection(c).ok_or("incompatible ResourceMinLODClamp sample")
+                })
                 .transpose()?;
             let id = keep.sampled_view(owner, slot.texture_view_id, view, requested)?;
             let legacy = c.access.heap_lod_samplers.is_empty();

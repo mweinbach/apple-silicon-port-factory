@@ -329,6 +329,10 @@ impl Selection {
             let patch = pair.publish(minimum, checks, live, keep)?;
             keep.tables.patches.push(patch);
         }
+        // A prior compute or fragment warning must not hide a vertex
+        // mismatch. Report only readers of an actually published sibling.
+        let mut vertex_array = None;
+        let mut other_array = false;
         for (&offset, slots) in &self.slots {
             // Check after *all* ordinary rows. The load can come before
             // or after the sample and must name the very same managed write.
@@ -392,6 +396,13 @@ impl Selection {
                             }
                         }
                         .into());
+                    }
+                    if projection == Projection::Array {
+                        if c.stage == dxil_metal::ShaderStage::Vertex {
+                            vertex_array.get_or_insert(c);
+                        } else {
+                            other_array = true;
+                        }
                     }
                 }
                 // An ordered argument can require storage past a narrowed selection.
@@ -479,13 +490,21 @@ impl Selection {
         if let Some((stride, original)) = ordinary {
             restore(stride, original)?;
         }
+        if let Some(c) = vertex_array {
+            static ONCE: Once = Once::new();
+            ONCE.call_once(|| log::warn!(target: "d3d",
+                "native vertex shader {:032x} uses a 2D SRV at t{} space {} as a one-layer Metal array if read. D3D does not guarantee this dimension mismatch",
+                c.key, c.access.register, c.access.space));
+        }
         for (projection, _) in self
             .slots
             .values()
             .flat_map(|slots| slots.values())
             .filter_map(|s| s.view)
         {
-            projection.warn();
+            if projection != Projection::Array || other_array {
+                projection.warn();
+            }
         }
         args.buffer.pin(&mut keep.tables.roots);
         Ok(())
