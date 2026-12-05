@@ -463,6 +463,35 @@ fn guard_root() -> std::sync::Arc<RootSignature> {
     ])])
 }
 
+const SELF_COMPARE: &[u8] = include_bytes!("fixtures/self_compare.dxil");
+
+#[test]
+fn standalone_integer_self_comparisons_follow_operand_identity() {
+    assert!(crate::dxbc::verify_checksum(SELF_COMPARE));
+    let rs = guard_root();
+    let opts = CompileOptions::default();
+    let req = CompileRequest::new(SELF_COMPARE, Some(&rs), &opts);
+    let baseline = translate_unoptimized(&req).unwrap();
+    let optimized = translate(&req).unwrap();
+    // The two XORs have distinct IDs until the optimizer merges them.
+    let folded = |msl: &str| {
+        msl.lines()
+            .filter_map(|line| match line.trim().split_once(" = ")? {
+                (v, "true;") if v.starts_with('v') => Some(true),
+                (v, "false;") if v.starts_with('v') => Some(false),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(folded(&baseline.msl).is_empty());
+    // eq ne ugt uge ult ule sgt sge slt sle, followed by a distinct integer
+    // comparison and two floating comparisons which must all remain dynamic.
+    assert_eq!(
+        folded(&optimized.msl),
+        [true, false, false, true, false, true, false, true, false, true]
+    );
+}
+
 #[test]
 fn only_omit_a_proven_unobserved_phi_input() {
     use ir::{Exit, Op};

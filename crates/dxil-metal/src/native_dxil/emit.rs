@@ -477,6 +477,13 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
         Op::Vector(_) => return Err(super::invalid("unexpanded vector instruction")),
         Op::Memory(ref op) => return super::memory::emit(s, ir, &plan.memory, i, op),
         Op::Phi(_) => return Ok(()),
+        // Common subexpression elimination can give icmp the same verified
+        // SSA value twice. Only equality and inclusive bounds then hold.
+        // Keep fcmp separate since a value can be unordered with itself.
+        Op::Compare {
+            predicate: p @ 32..=41,
+            ..
+        } if a[0] == a[1] => matches!(p, 32 | 35 | 37 | 39 | 41).to_string(),
         Op::Compare { predicate, .. } => compare(predicate, &v(0)?, &v(1)?),
         Op::Select => format!("({} ? {} : {})", v(0)?, v(1)?, v(2)?),
         Op::Binary { code, .. } => binary(ty, code, &v(0)?, &v(1)?)?,

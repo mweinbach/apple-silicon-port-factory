@@ -44,6 +44,54 @@ fn dispatch(
     }
 }
 
+#[test]
+#[ignore = "requires physical Metal 4 and Xcode Metal tools"]
+fn standalone_integer_self_comparisons_preserve_distinct_operands_and_nan() {
+    use crate::{BackendKind, CacheConfig, CompilerPolicy, ShaderPipeline, ShaderProducer};
+
+    let g = Gpu::new();
+    let rs = guard_root();
+    let mut kernels = g.kernels(SELF_COMPARE, &rs, false);
+    let writer = ShaderPipeline::with_policy(
+        CacheConfig::memory_only(),
+        BackendKind::InProcess,
+        CompilerPolicy::Native,
+    )
+    .unwrap();
+    let shader = writer
+        .compile(&CompileRequest::new(
+            SELF_COMPARE,
+            Some(&rs),
+            &CompileOptions::default(),
+        ))
+        .unwrap();
+    assert_eq!(shader.producer, ShaderProducer::NativeDxil);
+    kernels.push(g.metallib(&shader));
+
+    let input = [
+        0,
+        0x8000_0000,
+        1.0f32.to_bits(),
+        (-1.0f32).to_bits(),
+        f32::INFINITY.to_bits(),
+        f32::NEG_INFINITY.to_bits(),
+        0x7fc0_0001,
+        0xffc0_0002,
+    ];
+    let expected = std::array::from_fn::<_, 8, _>(|lane| {
+        let bits = input[lane];
+        let less = (bits as i32) < lane as i32;
+        let floating = if f32::from_bits(bits).is_nan() {
+            1 << 11
+        } else {
+            1 << 12
+        };
+        // eq, uge, ule, sge and sle hold for identical integers.
+        0x2a9 | (u32::from(less) << 10) | floating
+    });
+    dispatch(&g, kernels, 1, &input, &expected);
+}
+
 fn open_cases(exceptional: bool, mut run: impl FnMut(&[u8], &[u32], &[u32])) {
     let mut modes = [0., 1., 2., 1., 2., 0., 1., 2.];
     if exceptional {

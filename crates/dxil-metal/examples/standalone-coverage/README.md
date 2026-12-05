@@ -144,4 +144,15 @@ and checks raw indices, primitive IDs and per-pixel ordered writes. It also
 rejects an ordinary partner, a renamed ordinary partner, a missing index and
 incorrect register packing. The geometry control independently compiles
 the unnamed stages and checks their library bytes and reflection against the
-stages used in an instanced draw. These tests require no private capture.
+stages used in an instanced draw.
+
+The [comparison fixture](../../src/native_dxil/fixtures/self_compare.ll)
+keeps two identical integer expressions until common subexpression
+elimination. Assemble it with DXC's `IDxcAssembler::AssembleToContainer`
+and validate with `IDxcValidator::Validate`. The test checks all ten
+[integer predicates](https://releases.llvm.org/3.7.0/docs/LangRef.html#icmp-instruction)
+after their operands become the same value. GPU readback also checks
+distinct operands and [floating comparisons](https://releases.llvm.org/3.7.0/docs/LangRef.html#fcmp-instruction)
+on NaNs across unoptimized, optimized and offline builds.
+
+These tests require no private capture.
