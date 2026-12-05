@@ -171,6 +171,13 @@ pub enum ViewDesc {
 /// this is a CBV). Native SRVs and UAVs require it for submission checks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Descriptor {
+    /// Consecutive logical and physical entries deliberately not captured.
+    /// Makes no claim about the contents or use of any of those entries.
+    OmittedTextures(u32),
+    /// Proven untouched storage retained by the texture selection.
+    UnwrittenTexture,
+    /// Explicitly created null Texture2D SRV with the original description.
+    NullTextureSrv([u32; 10]),
     /// Untouched storage in a managed heap. Only executable under a native
     /// guard that faults if any lane actually attempts this load.
     UnwrittenRaw,
@@ -193,7 +200,7 @@ pub enum Descriptor {
     Sampler([u32; 13]),
 }
 
-/// One relocation per declared register, in [binding_plan] order.
+/// Relocations in [binding_plan] order. An omission covers its whole run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Binding {
     /// Inline constants or an immutable sampler in the original root signature.
@@ -223,6 +230,41 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    /// Sum lengths, not relocation records. Validation bounds this by the heap.
+    pub fn omitted_texture_slots(&self) -> u64 {
+        self.bindings
+            .iter()
+            .map(|b| match b {
+                Binding::Table { descriptor: Descriptor::OmittedTextures(n), .. } => u64::from(*n),
+                _ => 0,
+            })
+            .sum()
+    }
+
+    pub fn unwritten_texture_slots(&self) -> usize {
+        self.bindings
+            .iter()
+            .filter(|b| matches!(b, Binding::Table { descriptor: Descriptor::UnwrittenTexture, .. }))
+            .count()
+    }
+
+    fn require_complete_textures(&self) -> Result<(), String> {
+        if self.bindings.iter().any(|b| {
+            matches!(
+                b,
+                Binding::Table {
+                    descriptor: Descriptor::OmittedTextures(_)
+                        | Descriptor::UnwrittenTexture
+                        | Descriptor::NullTextureSrv(_),
+                    ..
+                }
+            )
+        }) {
+            return Err("texture subset requires guarded native replay, currently capture only".into());
+        }
+        Ok(())
+    }
+
     /// Count declared registers that require guarded native execution.
     pub fn unwritten_raw_slots(&self) -> usize {
         self.bindings
@@ -239,8 +281,26 @@ impl Snapshot {
             .count()
     }
 
+    /// One location per binding. For an omission this is the first register.
+    /// Slot::count always describes the complete declaration.
     pub fn slots(&self) -> Result<Vec<Slot>, String> {
-        binding_plan(&self.dxil, &self.root_signature)
+        let ranges = plan::ranges(&self.dxil, &self.root_signature)?;
+        let mut subset = None;
+        let slots = plan::expand(&ranges, |slot, i| {
+            let b = self.bindings.get(i).ok_or("incomplete capture bindings")?;
+            if let Binding::Table { descriptor: Descriptor::OmittedTextures(n), .. } = b {
+                let range = (slot.space, slot.first_register);
+                if !slot.texture_array() || *subset.get_or_insert(range) != range {
+                    return Err("omissions require a single Texture2D SRV array".into());
+                }
+                return Ok(*n);
+            }
+            Ok(1)
+        })?;
+        if slots.len() != self.bindings.len() {
+            return Err("excess capture bindings".into());
+        }
+        Ok(slots)
     }
 
     /// Recheck even programmatically constructed snapshots before GPU work.

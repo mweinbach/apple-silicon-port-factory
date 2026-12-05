@@ -1,5 +1,5 @@
 use anyhow::{anyhow, bail, Context, Result};
-use d3d12_replay::dispatch::{Comparison, Kernel, Layout, Runner, Snapshot};
+use d3d12_replay::dispatch::{Binding, Comparison, Descriptor, Kernel, Layout, Runner, Snapshot};
 use dxil_metal::hash::hash128;
 
 fn report(name: &str, result: Result<Comparison, String>) -> Result<()> {
@@ -54,6 +54,16 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     if unwritten != 0 {
         println!("unwritten_raw_slots={unwritten} guarded_native_required=true");
     }
+    let omitted = s.omitted_texture_slots();
+    let holes = s.unwritten_texture_slots();
+    let nulls = s
+        .bindings
+        .iter()
+        .filter(|b| matches!(b, Binding::Table { descriptor: Descriptor::NullTextureSrv(_), .. }))
+        .count();
+    if omitted != 0 || holes != 0 || nulls != 0 {
+        println!("omitted_texture_slots={omitted} unwritten_texture_slots={holes} explicit_null_texture_slots={nulls} capture_only=true");
+    }
     if inspect {
         println!(
             "pin_tg={} immutable={} scheduling={:?} generation={} masks={:?} constants={:?}",
@@ -78,6 +88,9 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             );
         }
         return Ok(());
+    }
+    if omitted != 0 || holes != 0 || nulls != 0 {
+        bail!("texture subset requires guarded native replay, currently capture only");
     }
     let device = d3d12_metal::metal::device().context("no Metal 4 device")?;
     println!("replay_device={:?}", dxil_metal::pso_cache::device_identity(&device.dev));

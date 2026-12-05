@@ -11,6 +11,9 @@ pub mod depth;
 #[cfg(test)]
 #[allow(dead_code)]
 pub mod indexed;
+#[cfg(test)]
+#[allow(dead_code)]
+pub mod subset;
 pub mod volume;
 use d3d12_metal::{
     layout::copyable_footprints,

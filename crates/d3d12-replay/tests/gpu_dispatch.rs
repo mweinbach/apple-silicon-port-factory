@@ -6,6 +6,8 @@
 mod indexed;
 #[path = "gpu_dispatch/stencil.rs"]
 mod stencil;
+#[path = "gpu_dispatch/subset.rs"]
+mod subset;
 mod support;
 
 use d3d12_replay::dispatch::*;
@@ -243,6 +245,7 @@ fn isolated(exe: impl AsRef<Path>, dir: &Path) -> Command {
         .env("PORT_SHADER_BACKEND", "inprocess")
         .env_remove("PORT_D3D12_DISPATCH_CAPTURE")
         .env_remove("PORT_D3D12_DISPATCH_TRIGGER")
+        .env_remove("PORT_D3D12_DISPATCH_TEXTURE_SUBSET")
         .env_remove("PORT_D3D12_DISPATCH_RECIPE")
         .env_remove("PORT_D3D12_DISPATCH_INDEX");
     cmd

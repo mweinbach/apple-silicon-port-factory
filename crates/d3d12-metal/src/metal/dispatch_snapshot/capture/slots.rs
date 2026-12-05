@@ -25,6 +25,7 @@ pub(super) enum Origin {
     Cbv,
     Unwritten,
     NullBufferSrv([u32; 10]),
+    NullTextureSrv([u32; 10]),
     View { generation: Option<u64>, uav: bool, desc: Option<ViewDesc> },
     Sampler([u32; 13]),
 }
@@ -130,6 +131,7 @@ impl Table {
                 (Origin::Cbv, Class::Cbv)
                     | (Origin::Unwritten, Class::Srv)
                     | (Origin::NullBufferSrv(_), Class::Srv)
+                    | (Origin::NullTextureSrv(_), Class::Srv)
                     | (Origin::Sampler(_), Class::Sampler)
                     | (Origin::View { uav: false, .. }, Class::Srv)
                     | (Origin::View { uav: true, .. }, Class::Uav)
@@ -192,6 +194,9 @@ pub fn view(
             let origin = match (resource, uav, desc) {
                 (None, false, Some(ViewDesc::Explicit(words))) if words[1] == 1 && entry == [0; ENTRY] => {
                     Origin::NullBufferSrv(words)
+                }
+                (None, false, Some(ViewDesc::Explicit(words))) if words[1] == 4 && entry == [0; ENTRY] => {
+                    Origin::NullTextureSrv(words)
                 }
                 _ => Origin::View {
                     generation: resource.and_then(|r| s.live.get(&key(&r.backing)).copied()),

@@ -26,6 +26,7 @@ use std::time::Duration;
 
 pub mod slots;
 mod submission;
+mod subset;
 pub(super) use submission::replay_feedback;
 pub(crate) use submission::{clear_recording, commit};
 
@@ -38,6 +39,7 @@ const STOP: u8 = 2;
 
 struct Recorder {
     dest: PathBuf,
+    subset: Option<subset::Selection>,
     recipe: Option<u128>,
     index: u64,
     phase: AtomicU8,
@@ -92,6 +94,9 @@ impl Recorder {
             .unwrap_or_else(|| "0".into())
             .parse()
             .map_err(|_| "invalid zero-based PORT_D3D12_DISPATCH_INDEX")?;
+        let subset = std::env::var_os("PORT_D3D12_DISPATCH_TEXTURE_SUBSET")
+            .map(|s| subset::Selection::parse(s.to_str().ok_or("non-UTF8 texture subset")?))
+            .transpose()?;
         let trigger = std::env::var_os("PORT_D3D12_DISPATCH_TRIGGER")
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
@@ -111,6 +116,7 @@ impl Recorder {
         slots::set_tracking(true);
         Ok(Some(Self {
             dest,
+            subset,
             recipe,
             index,
             phase: AtomicU8::new(COLLECT),
@@ -453,6 +459,7 @@ struct Graph<'a> {
     heaps: [u64; 2],
     ids: HashMap<usize, u32>,
     heap_ids: HashMap<usize, u32>,
+    views: OnceLock<HashMap<u64, Option<(usize, LiveView)>>>,
     images: Vec<ResourceImage>,
     backing: Vec<Backing>,
     checks: Vec<Check>,
@@ -490,15 +497,26 @@ impl Graph<'_> {
     }
 
     fn view(&mut self, id: u64) -> Result<(u32, LiveView), String> {
-        let mut matching = self.catalog.resources.iter().filter_map(|(&k, a)| Some((k, *a.views.get(&id)?)));
-        let (k, v) = matching.next().ok_or_else(|| format!("unidentified or null texture ID {id:#x}"))?;
-        if matching.next().is_some() {
-            return Err(format!("ambiguous texture ID {id:#x}"));
-        }
+        // Invert once. A large retained set must not rescan every live
+        // resource for every texture. Ambiguous IDs still fail closed.
+        let views = self.views.get_or_init(|| {
+            let mut views = HashMap::new();
+            for (&key, allocation) in &self.catalog.resources {
+                for (&id, &view) in &allocation.views {
+                    views.entry(id).and_modify(|owner| *owner = None).or_insert(Some((key, view)));
+                }
+            }
+            views
+        });
+        let (k, v) = views
+            .get(&id)
+            .ok_or_else(|| format!("unidentified or null texture ID {id:#x}"))?
+            .ok_or_else(|| format!("ambiguous texture ID {id:#x}"))?;
         Ok((self.id(k), v))
     }
 
-    fn table(&mut self, base: u64, offset: u32, slot: Slot) -> Result<Binding, String> {
+    fn location(&self, base: u64, slot: Slot, count: u32) -> Result<(u32, &Retained<MtlBuffer>), String> {
+        let Source::Table { offset, .. } = slot.source else { return Err("expected table".into()) };
         let sampler = slot.class == DescriptorRangeType::Sampler;
         let heap = self.heaps[sampler as usize];
         let (kind, b) =
@@ -511,10 +529,23 @@ impl Graph<'_> {
             .checked_add(offset as u64)
             .filter(|&i| i < MAX_HEAP_ENTRIES as u64)
             .ok_or("table index outside supported range")? as u32;
-        let off = index as usize * ENTRY;
-        if off + ENTRY > b.length() {
+        let end = index
+            .checked_add(count)
+            .filter(|&n| n <= MAX_HEAP_ENTRIES)
+            .ok_or("descriptor extent exceeds heap limit")?;
+        if end as usize * ENTRY > b.length() {
             return Err("descriptor outside bound heap".into());
         }
+        Ok((index, b))
+    }
+
+    fn table(&mut self, base: u64, slot: Slot, omitted: Option<u32>) -> Result<Binding, String> {
+        let (index, b) = self.location(base, slot, omitted.unwrap_or(1))?;
+        if let Some(n) = omitted {
+            return Ok(Binding::Table { index, descriptor: Descriptor::OmittedTextures(n) });
+        }
+        let sampler = slot.class == DescriptorRangeType::Sampler;
+        let off = index as usize * ENTRY;
         // Same application synchronization as the runtime's descriptor resolver.
         // The retained shared heap owns this in-bounds, potentially unaligned entry.
         let entry =
@@ -542,6 +573,15 @@ impl Graph<'_> {
                 _ => return Err("expected sampler description".into()),
             };
             Descriptor::Sampler(words)
+        } else if self.recorder.subset.as_ref().is_some_and(|s| s.matches(slot))
+            && matches!(tag.map(|t| t.origin), Some(slots::Origin::Unwritten))
+        {
+            Descriptor::UnwrittenTexture
+        } else if let Some(slots::Origin::NullTextureSrv(words)) = tag.map(|t| t.origin) {
+            if !self.recorder.subset.as_ref().is_some_and(|s| s.matches(slot)) {
+                return Err("null texture requires explicit texture subset capture".into());
+            }
+            Descriptor::NullTextureSrv(words)
         } else if matches!(tag.map(|t| t.origin), Some(slots::Origin::Unwritten)) {
             Descriptor::UnwrittenRaw
         } else if let Some(slots::Origin::NullBufferSrv(words)) = tag.map(|t| t.origin) {
@@ -837,6 +877,7 @@ pub(crate) fn begin(
             heaps,
             ids: HashMap::new(),
             heap_ids: HashMap::new(),
+            views: OnceLock::new(),
             images: vec![],
             backing: vec![],
             checks: vec![Check {
@@ -865,7 +906,17 @@ pub(crate) fn begin(
         }
         let address = |i: usize| word(bytes, layout.parameters[i].offset as usize);
         let mut bindings = vec![];
-        for slot in binding_plan(&p.dxil, &rts0)? {
+        let (slots, selection) = if let Some(request) = &recorder.subset {
+            let ranges = plan::ranges(&p.dxil, &rts0)?;
+            let keep = request.resolve(&ranges, &p.dxil, &pso.rs, |slot, parameter| {
+                graph.location(address(parameter), slot, slot.count).map(|(i, _)| i)
+            })?;
+            let slots = plan::expand(&ranges, |slot, _| Ok(keep.omitted(slot).unwrap_or(1)))?;
+            (slots, Some(keep))
+        } else {
+            (binding_plan(&p.dxil, &rts0)?, None)
+        };
+        for slot in slots {
             let b = match slot.source {
                 Source::Constants(_) | Source::StaticSampler(_) => Binding::Embedded,
                 Source::Root(i) => {
@@ -873,8 +924,9 @@ pub(crate) fn begin(
                         graph.address(address(i)).map_err(|e| format!("{slot:?}: {e}"))?;
                     Binding::Root { resource, offset }
                 }
-                Source::Table { parameter, offset } => {
-                    graph.table(address(parameter), offset, slot).map_err(|e| format!("{slot:?}: {e}"))?
+                Source::Table { parameter, .. } => {
+                    let omitted = selection.as_ref().and_then(|s| s.omitted(slot));
+                    graph.table(address(parameter), slot, omitted).map_err(|e| format!("{slot:?}: {e}"))?
                 }
             };
             bindings.push(b);
@@ -903,6 +955,17 @@ pub(crate) fn begin(
         // A conditional exception is provisional until the GPU has copied
         // the predicate bytes. write_new runs full validation before saving.
         let _pending = snapshot.validate_metadata()?;
+        if selection.is_some() {
+            report(
+                log::Level::Info,
+                format_args!(
+                    "texture subset omitted_texture_slots={} unwritten_texture_slots={} retained_resources={}",
+                    snapshot.omitted_texture_slots(),
+                    snapshot.unwritten_texture_slots(),
+                    snapshot.resources.len()
+                ),
+            );
+        }
         let copies = Copies::new(graph.backing, &snapshot, graph.checks)?;
         Ok((snapshot, copies))
     };
