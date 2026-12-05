@@ -31,12 +31,15 @@ pub(in crate::metal) fn note_counter(
     count: u32,
     stride: u32,
     offset: u64,
-    view: CounterView,
+    view: Option<CounterView>,
 ) -> Option<Generation> {
     let (Some(d), Some(c)) = (&data.native, &counter.native) else {
         return None;
     };
     let fact = (|| {
+        // A reference-only encoding still needs exact ownership and a
+        // clear range. It cannot supply an atomic counter to a native PSO.
+        let view = view.ok_or("no matching live atomic UAV counter view")?;
         let start = first.checked_mul(u64::from(stride));
         let len = u64::from(count) * u64::from(stride);
         if len != u64::from(slot.metadata as u32)

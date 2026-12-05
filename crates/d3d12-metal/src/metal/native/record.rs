@@ -1,5 +1,5 @@
 //! Capture immutable facts. Never read mutable descriptor memory here.
-use super::registry::{bound_heaps, BoundHeap};
+use super::registry::BoundHeap;
 use crate::metal::{
     binding::{self, RootState},
     indirect::RootPatch,
@@ -404,13 +404,13 @@ fn patches(rs: &RootSignature, patches: &[RootPatch]) -> Result<(), String> {
 pub(in crate::metal) fn record<'a>(
     out: &mut Vec<Check>,
     root: &RootState,
-    heaps: [u64; 2],
+    heaps: [BoundHeap; 2],
     rs: &RootSignature,
     shaders: impl IntoIterator<Item = &'a CompiledShader>,
     changes: &[RootPatch],
 ) -> Result<(), String> {
     patches(rs, changes)?;
-    let args = Arguments { rs, root, heaps: bound_heaps(heaps) };
+    let args = Arguments { rs, root, heaps };
     let bound = root.rs.as_ref().is_some_and(|r| r.hash() == rs.hash());
     if !changes.is_empty() && !bound {
         return Err("native indirect patches require the pipeline root signature".into());

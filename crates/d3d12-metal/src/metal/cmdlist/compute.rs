@@ -16,14 +16,33 @@ use crate::metal::resource;
 use objc2_metal::{MTL4ComputeCommandEncoder, MTLSize, MTLStages};
 use std::sync::Arc;
 
+/// The heaps selected by SetDescriptorHeaps. Capture identity on the
+/// calling thread, before a deferred encoder can see a recycled address.
+/// This neither retains a heap nor snapshots its volatile contents.
+#[derive(Clone, Copy, Default)]
+pub struct DescriptorBindings(pub(in crate::metal) [crate::metal::native::BoundHeap; 2]);
+
+impl DescriptorBindings {
+    pub fn capture(resource: u64, sampler: u64) -> Self {
+        Self(crate::metal::native::bound_heaps([resource, sampler]))
+    }
+}
+
 impl CommandList {
     /// `SetDescriptorHeaps`: GPU addresses of the shader-visible heaps
     /// (0 = none of that type).
     pub fn set_descriptor_heaps(&mut self, resource: u64, sampler: u64) {
+        self.set_bound_descriptor_heaps(DescriptorBindings::capture(resource, sampler));
+    }
+
+    /// Encode a binding captured on the D3D thread.
+    pub fn set_bound_descriptor_heaps(&mut self, bindings: DescriptorBindings) {
+        let [resource, sampler] = bindings.0.map(|h| h.base);
         if self.heaps != [resource, sampler] {
             self.compute_root.linear_heap_change();
         }
         self.heaps = [resource, sampler];
+        self.native_heaps = bindings;
         self.heap0_cpu = (resource != 0)
             .then(|| descriptor::resolve_shader_heap(resource))
             .flatten();

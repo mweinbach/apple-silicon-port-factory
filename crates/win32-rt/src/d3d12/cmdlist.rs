@@ -17,7 +17,7 @@ use super::resource;
 use super::tr::{self, tr};
 use super::vtables::*;
 use crate::types::*;
-use d3d12_metal::metal::cmdlist::CommandList as MtlList;
+use d3d12_metal::metal::cmdlist::{CommandList as MtlList, DescriptorBindings};
 use d3d12_metal::metal::queue::ListType;
 use d3d12_metal::types::{Rect, ResourceBarrier};
 use std::ffi::c_void;
@@ -787,7 +787,7 @@ unsafe extern "win64" fn set_descriptor_heaps(this: PL, n: u32, heaps: *const *m
         invalid(this, "SetDescriptorHeaps: null heap array");
     }
     let n = if heaps.is_null() { 0 } else { n as usize };
-    let resolve = |hs: &[usize]| -> [u64; 2] {
+    let resolve = |hs: &[usize]| {
         let mut addr = [0u64; 2];
         for &h in hs {
             match super::descheap::from_ptr(h as *mut c_void) {
@@ -802,7 +802,7 @@ unsafe extern "win64" fn set_descriptor_heaps(this: PL, n: u32, heaps: *const *m
                 None => invalid(this, format!("SetDescriptorHeaps: foreign heap {h:#x}")),
             }
         }
-        addr
+        DescriptorBindings::capture(addr[0], addr[1])
     };
     if n <= 2 {
         let mut inline = [0usize; 2];
@@ -813,10 +813,10 @@ unsafe extern "win64" fn set_descriptor_heaps(this: PL, n: u32, heaps: *const *m
             let ids = [inline[0] as u64, inline[1] as u64];
             Call::SetDescriptorHeaps { list: this as u64, heaps: U64s::from_slice(&ids[..n]) }
         );
-        let addr = resolve(&inline[..n]);
+        let bindings = resolve(&inline[..n]);
         let len = n as u8;
         rec(this, move |s| {
-            s.l.set_descriptor_heaps(addr[0], addr[1]);
+            s.l.set_bound_descriptor_heaps(bindings);
             s.gfx.heaps.clear();
             s.gfx.heaps.extend_from_slice(&inline[..len as usize]);
         });
@@ -829,9 +829,9 @@ unsafe extern "win64" fn set_descriptor_heaps(this: PL, n: u32, heaps: *const *m
             let ids: Vec<u64> = hs.iter().map(|&h| h as u64).collect();
             Call::SetDescriptorHeaps { list: this as u64, heaps: U64s::from_slice(&ids) }
         );
-        let addr = resolve(&hs);
+        let bindings = resolve(&hs);
         rec(this, move |s| {
-            s.l.set_descriptor_heaps(addr[0], addr[1]);
+            s.l.set_bound_descriptor_heaps(bindings);
             s.gfx.heaps = hs;
         });
     }

@@ -148,7 +148,7 @@ impl CommandList {
         let plan = self.native_checks.get_or_insert_with(Default::default);
         let checks = &mut plan.checks;
         let start = checks.len();
-        if let Err(e) = native::record(checks, root, self.heaps, rs, shaders, patches) {
+        if let Err(e) = native::record(checks, root, self.native_heaps.0, rs, shaders, patches) {
             checks.truncate(start);
             return Err(e);
         }

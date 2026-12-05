@@ -2328,7 +2328,7 @@ impl CommandList {
             // Pin the ranges at submission and check live records in the kernel.
             self.barrier();
             let (address, check) = native.status.begin(
-                &mut ring.lock().unwrap(), so.clone(), *desc, native.local_addresses, self.heaps[0],
+                &mut ring.lock().unwrap(), so.clone(), *desc, native.local_addresses, self.native_heaps,
             )?;
             self.native_checks.get_or_insert_with(Default::default).rays.push(check);
             address
