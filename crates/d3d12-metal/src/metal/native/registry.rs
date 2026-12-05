@@ -172,6 +172,10 @@ impl Resident {
     /// the implicit ID only for checking the Metal object whose default
     /// view was copied. Shader bytes and alias comparisons use the pool ID.
     fn source(&self, slot: Slot, keep: &Pins) -> Result<Slot, String> {
+        self.visible_source(slot, keep.visible_chunks)
+    }
+
+    fn visible_source(&self, slot: Slot, visible_chunks: usize) -> Result<Slot, String> {
         if slot.texture_view_id == 0 {
             return Ok(slot);
         }
@@ -179,7 +183,7 @@ impl Resident {
         let view = published
             .get(&slot.texture_view_id)
             .ok_or("texture ID has no live native publication")?;
-        if view.chunk as usize >= keep.visible_chunks {
+        if view.chunk as usize >= visible_chunks {
             return Err(format!(
                 "texture view pool {} was created after recording began. \
                  Record the list again with the new view available",

@@ -9,6 +9,7 @@ mod emit;
 pub mod geometry;
 mod graphics;
 mod guards;
+pub mod indexed;
 pub mod indexed_raw;
 mod ir;
 mod inspect;
@@ -432,10 +433,7 @@ fn compile(
         _ => return Err(invalid("multiple stage interfaces")),
     };
     if stage == ShaderStage::Compute {
-        mip::derive(&ir, &mut plan);
-        inactive::derive(&ir, &mut plan);
-        // Preserve an existing, independently proved private argument.
-        indexed_raw::derive(&ir, &mut plan);
+        compute_guards(&ir, &mut plan);
     }
     let (msl, fragment_gradients) =
         emit::source_with_gradients(&ir, &plan, function_name, ordered_routing)?;
@@ -458,6 +456,13 @@ fn compile(
         fragment_gradients,
         optimizations,
     })
+}
+
+fn compute_guards(ir: &ir::Shader, plan: &mut bindings::Plan) {
+    mip::derive(ir, plan);
+    inactive::derive(ir, plan);
+    // Preserve an existing, independently proved private argument.
+    indexed::derive(ir, plan);
 }
 
 /// Hull and patch share a module but have independent SSA and binding plans.
