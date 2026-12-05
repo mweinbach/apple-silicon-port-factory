@@ -598,6 +598,36 @@ impl PreparedShader<'_> {
         &self.module
     }
 
+    /// An offline stage has no input assembly state yet. Keep an existing
+    /// point size export so a future point-list link can consume it. The
+    /// writer option only affects emission and the reported configuration.
+    pub(crate) fn preserve_point_size(mut self) -> Self {
+        fn writes(
+            m: &naga::Module,
+            ty: naga::Handle<naga::Type>,
+            binding: Option<&naga::Binding>,
+        ) -> bool {
+            match binding {
+                Some(naga::Binding::BuiltIn(naga::BuiltIn::PointSize)) => true,
+                None => match &m.types[ty].inner {
+                    naga::TypeInner::Struct { members, .. } => members
+                        .iter()
+                        .any(|field| writes(m, field.ty, field.binding.as_ref())),
+                    _ => false,
+                },
+                _ => false,
+            }
+        }
+        let entry = &self.module.entry_points[0];
+        self.options.point_size |= entry.stage == naga::ShaderStage::Vertex
+            && entry
+                .function
+                .result
+                .as_ref()
+                .is_some_and(|r| writes(&self.module, r.ty, r.binding.as_ref()));
+        self
+    }
+
     /// Use `get_entry_point(0)` for transitive resource usage.
     pub fn info(&self) -> &ModuleInfo {
         &self.info

@@ -18,7 +18,7 @@ mod translate;
 #[cfg(feature = "metal")]
 pub use device::{check_functions, link, load_library};
 pub use group::{Group, Input};
-pub use translate::translate;
+pub use translate::{prepare_ordinary, translate};
 
 /// A Vulkan-validated original module and the entry requested by the caller.
 /// Graph entries have no SPIR-V execution model. Specialization pairs hold
