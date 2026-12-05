@@ -7,7 +7,7 @@ annotation. Admission never inspects resource contents to predict it.
 The application's [HLSL indexing and derivative obligations](https://learn.microsoft.com/en-us/windows/win32/direct3d12/resource-binding-in-hlsl)
 still apply.
 
-## Direct compute
+## Compute
 
 The [compiler](../dxil-metal/src/native_dxil/indexed.rs) can guard one
 finite table interval of ordinary Texture2D SRVs. It checks every use of
@@ -59,10 +59,28 @@ the matching directory membership bits. Mixed dispatches use two private
 argument records, raw first. Earlier raw-only entries retain their tag 10
 and single record. Rebuild native libraries to obtain the new checks.
 The private arguments leave the guest root and descriptor heap intact.
-Unmanaged heaps retain their ordinary full-interval contract. Indirect
-and predicated execution with the original root also require full admission.
-The marked code still checks bounds there, but the original ABI has no
-per-selection completion report.
+Unmanaged heaps retain their ordinary full-interval contract.
+
+## Indirect and predicated dispatch
+
+For tag 11 the [indirect path](src/metal/native/indexed/indirect.rs)
+uses the existing GPU expansion kernel even for an unpatched list.
+The GPU applies the count, predicate and permitted inline root patches.
+Each command has its own private arguments pointing to that command's
+original root and its own reports. The immutable directory and packed
+views are shared. The ordinary [ExecuteIndirect](https://learn.microsoft.com/en-us/windows/win32/direct3d12/indirect-drawing)
+root reset still applies. GPU patches cannot replace an admitted resource
+address. Earlier raw-only, mip and inactive-branch entries retain their
+existing indirect restrictions.
+
+Completion reads the private dimensions Metal actually consumed. The
+caller may already have overwritten the input arguments. Each command
+stores three DWORDs of dimensions and two DWORDs of status per directory.
+Only a zero dimension with untouched status can prove skipped work. For
+nonempty commands every directory must report execution. Before commit
+each dimension starts outside the [D3D dispatch limits](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12graphicscommandlist-dispatch)
+so a missing expansion cannot masquerade as a skip. Reports are checked
+in command order. This does not impose an execution order on lanes.
 
 ## Reproduction
 
@@ -70,8 +88,11 @@ The [authored shader](../dxil-metal/src/native_dxil/fixtures/indexed_texture.hls
 includes both DXC commands. Run the focused compiler and wire checks with
 the macOS and iOS Metal SDKs installed. The [physical tests](tests/gpu_native_bindings/indexed_texture.rs)
 use delayed GPU requests, late staged writes, a divergent loop, wave prefix
-results and two UAV readbacks. The ordinary descriptor test also runs them
-in fresh loose and sealed cache-only processes.
+results and two UAV readbacks. The [indirect shader](../dxil-metal/src/native_dxil/fixtures/indexed_indirect.hlsl)
+tests GPU-patched constants, count clipping, overwritten arguments and
+predication. Placement tests check disjoint mips, alias barriers and retry
+after a failed submission. The ordinary descriptor test also runs these
+cases in fresh loose and sealed cache-only processes.
 
 ```sh
 export CARGO_BUILD_JOBS=2 MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1

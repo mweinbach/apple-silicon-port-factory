@@ -1,4 +1,4 @@
-//! Checked direct compute descriptor selection. Raw loads and ordinary
+//! Checked compute descriptor selection. Raw loads and ordinary
 //! 2D texture reads can each use one directory. The original root stays
 //! usable by callers that admit every slot. Never use CPU selector data.
 use super::{

@@ -54,9 +54,11 @@ cannot use it.
 
 The application must still obey [descriptor and data lifetime rules](https://microsoft.github.io/DirectX-Specs/d3d/ResourceBinding.html).
 An unmanaged direct table requires ordinary admission of every slot and
-still gets a GPU bounds report. Indirect and predicated work keep the
+still gets a GPU bounds report. Raw-only indirect and predicated work keep the
 original root and require full admission. The marked kernel also stops an
 out-of-range selection there, but that ABI carries no per-selection report.
+Entries with a [checked texture interval](NATIVE_INDEXED_TEXTURE.md) use
+per-command reports for both directories.
 
 ## Failed loads and wave participation
 

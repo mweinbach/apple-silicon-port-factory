@@ -1429,7 +1429,15 @@ impl CommandList {
         } else {
             None
         };
-        let expanded = l.needs_expansion(count.is_some()) || pred.is_some();
+        // A checked texture dispatch needs the effective dimensions even
+        // without patches or a count. Only the GPU knows if a command ran.
+        let checked_dispatch = native_compute
+            && self.native_checks.as_mut().ok_or("missing native indirect checks")?
+                .needs_indexed_expansion()?;
+        if checked_dispatch && (l.ib_offset.is_some() || !l.vb_offsets.is_empty()) {
+            return Err("indexed compute cannot carry indirect vertex or index views".into());
+        }
+        let expanded = checked_dispatch || l.needs_expansion(count.is_some()) || pred.is_some();
         let ei_cs_exact = compute && !native_compute && self.opts.opt_ei_dispatch_exact && self.ib_tight_active();
         let (work_addr, work_stride, tlabs) = if expanded {
             let (tlab_size, patches) = if l.patches.is_empty() {
@@ -1444,7 +1452,7 @@ impl CommandList {
             let ts = indirect::tlab_stride(tlab_size);
             let ring = self.ring.clone().ok_or("command list is not open")?;
             let out_slots = if gpu_ib.is_some() { 2usize } else { 1usize };
-            let (out, tout, params) = {
+            let (out, roots, params) = {
                 let mut r = ring.lock().unwrap();
                 let root_state = if compute { &mut self.compute_root } else { &mut self.gfx_root };
                 let template = if root_state.rs.is_some() {
@@ -1456,11 +1464,26 @@ impl CommandList {
                 } else {
                     0
                 };
-                let (out, _) = r.alloc(ws as usize * max_count as usize * out_slots, 16)?;
+                let ordinary = if checked_dispatch {
+                    None
+                } else {
+                    Some(r.alloc(ws as usize * max_count as usize * out_slots, 16)?.0)
+                };
                 let tout = if patches.is_empty() {
                     0
                 } else {
                     r.alloc(ts as usize * max_count as usize, 256)?.0
+                };
+                let patched = (tout != 0).then_some((tout, ts as u64));
+                let (out, roots) = if let Some(out) = ordinary {
+                    (out, patched)
+                } else {
+                    // The normal expansion kernel still writes the original
+                    // patched roots. Each private record points to its own
+                    // root and reports against that exact command's sizes.
+                    let batch = self.native_checks.as_mut().ok_or("missing native indirect checks")?
+                        .indexed_dispatches(max_count, template, patched)?;
+                    (batch.work, Some(batch.roots))
                 };
                 let (zero_word, zero_n) = l.work.zero();
                 let mut p = KernelParams {
@@ -1486,7 +1509,7 @@ impl CommandList {
                     ..Default::default()
                 };
                 p.patches[..patches.len()].copy_from_slice(&patches);
-                (out, tout, r.upload(p.bytes(), 256)?)
+                (out, roots, r.upload(p.bytes(), 256)?)
             };
             let k = indirect::kernel()?;
             let e = if ei_cs_exact {
@@ -1661,7 +1684,7 @@ impl CommandList {
                         | MTLStages::Dispatch,
                 );
             }
-            (out, ws as u64, (tout != 0).then_some((tout, ts as u64)))
+            (out, ws as u64, roots)
         } else {
             (args + l.work_offset as u64, l.stride as u64, None)
         };
