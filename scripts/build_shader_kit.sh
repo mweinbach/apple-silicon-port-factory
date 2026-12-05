@@ -1,21 +1,36 @@
 #!/bin/sh
 # Build the Apple Silicon host tools together. The review and packaging
-# commands still use the source checkout. No game or converter is copied.
+# commands still use the source checkout. Optional Vulkan builds stay in a
+# separate directory. Only their signed drivers and notices join the kit.
 set -eu
 
 usage() {
-    echo "Usage: scripts/build_shader_kit.sh NEW_DIRECTORY"
+    echo "Usage: scripts/build_shader_kit.sh [--moltenvk NEW_BUILD_ROOT [--archives PREVIOUS_DOWNLOADS]] NEW_DIRECTORY"
 }
 
 if [ "$#" = 1 ] && [ "$1" = --help ]; then
     usage
     exit 0
 fi
+drivers=
+archives=
+if [ "${1:-}" = --moltenvk ] && [ "$#" -ge 3 ] && [ -n "$2" ]; then
+    case "$2" in
+        /*) drivers=$2 ;;
+        *) drivers=$PWD/$2 ;;
+    esac
+    shift 2
+    if [ "${1:-}" = --archives ] && [ "$#" -ge 3 ] && [ -n "$2" ]; then
+        archives=$(CDPATH='' cd "$2" && pwd)
+        shift 2
+    fi
+fi
 if [ "$#" != 1 ] || [ -z "$1" ]; then
     usage >&2
     exit 2
 fi
 case "$1" in
+    --*) usage >&2; exit 2 ;;
     /*) dest=$1 ;;
     *) dest=$PWD/$1 ;;
 esac
@@ -25,6 +40,17 @@ if [ -e "$dest" ] || [ -L "$dest" ]; then
 fi
 
 CDPATH='' cd "$(dirname "$0")/.."
+if [ -n "$drivers" ]; then
+    mkdir -p "$(dirname "$drivers")"
+    mkdir "$drivers"
+    build=crates/dxil-metal/tools/moltenvk/build.sh
+    if [ -n "$archives" ]; then
+        "$build" --archives "$archives" "$drivers/capture"
+    else
+        "$build" "$drivers/capture"
+    fi
+    "$build" --sealed --archives "$drivers/capture/downloads" "$drivers/sealed"
+fi
 host=aarch64-apple-darwin
 target=${CARGO_TARGET_DIR:-"$PWD/target"}
 programs="port-factory port-runner dxil-metald d3d12-replay vulkan-program vulkan-store"
@@ -47,8 +73,22 @@ done
 for tool in $examples; do
     cp "$release/examples/$tool" "$dest/"
 done
+set -- $programs $examples
+if [ -n "$drivers" ]; then
+    for kind in capture sealed; do
+        (cd "$drivers/$kind" && shasum -a 256 -c SHA256SUMS)
+        # Keep notice generation outside the driver build. Its script digest
+        # participates in MoltenVK's pipeline cache identity.
+        python3 crates/dxil-metal/tools/moltenvk/notices.py "$drivers/$kind"
+        mkdir -p "$dest/moltenvk/$kind"
+        for file in libMoltenVK.dylib MoltenVK-notices.txt; do
+            cp "$drivers/$kind/$file" "$dest/moltenvk/$kind/"
+            set -- "$@" "moltenvk/$kind/$file"
+        done
+    done
+fi
 (
     cd "$dest"
-    shasum -a 256 $programs $examples > SHA256SUMS
+    shasum -a 256 "$@" > SHA256SUMS
 )
 printf 'Built the shader kit in %s\n' "$dest"

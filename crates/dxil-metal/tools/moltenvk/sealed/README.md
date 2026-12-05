@@ -35,7 +35,11 @@ versions, flags, entry names and the library hash in `utilities/manifest.json`.
 Its digest gives this driver a distinct MoltenVK pipeline cache UUID. To check
 reproducibility on the same toolchain, rebuild in another directory and compare
 the manifest, `utilities/commands.metallib` and `libMoltenVK.dylib` with `cmp`.
-The build also writes `SHA256SUMS` for the signed driver.
+The build also writes `SHA256SUMS` for the signed driver. From the same
+checkout, run `python3 "$tools/notices.py" "$work/sealed"` to collect
+`MoltenVK-notices.txt`. It records the driver digest before any app signing,
+the changes, source archive hashes and attribution from the pinned inputs.
+Review it when preparing a distribution.
 
 The only driver payload is `libMoltenVK.dylib`. It is ad hoc signed for local
 use. Sign it with the containing application's identity when distributing.

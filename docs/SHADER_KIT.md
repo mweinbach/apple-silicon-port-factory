@@ -44,6 +44,42 @@ use `scripts/check_vulkan_samples.py` with the pinned original binaries. It
 validates each input, builds Metal libraries, checks device links and repeats
 those links from a verified package in a separate process. It preserves
 invalid inputs and incomplete groups in the reports.
+Add `--recovery` with the pinned alternate directory to repeat the full
+process on prepared and optimized inputs under separate names.
+
+### Include the Vulkan drivers
+
+The normal kit already contains the Vulkan compiler and package tools.
+For Windows guest playback, you can also build both modified MoltenVK 1.4.0
+drivers. Use separate new directories for the Xcode work and the kit.
+
+```sh
+scripts/build_shader_kit.sh --moltenvk out/driver-builds out/kit-with-vulkan
+bin="$PWD/out/kit-with-vulkan"
+(cd "$bin" && shasum -a 256 -c SHA256SUMS)
+python3 scripts/check_shader_kit.py "$bin" --spirv-val "$(command -v spirv-val)"
+```
+
+The first build downloads pinned archives. To reuse verified inputs, put
+`--archives /path/to/previous/capture/downloads` before the kit path.
+The script never installs or selects a system driver. Each directory below
+contains `libMoltenVK.dylib` and its own `MoltenVK-notices.txt`. The check
+compares signatures, exported host entry points and the driver digest in
+each notice file. Review the attribution for the actual distribution.
+
+* Use `$bin/moltenvk/capture` for [Windows pipeline capture](VULKAN_STORE.md).
+  It can compile MSL. Build and reproduce the store offline.
+* Use `$bin/moltenvk/sealed` for [signed playback](VULKAN_PACKAGING.md)
+  on compatible Macs. This build also embeds the driver's command libraries.
+  Missing guest programs or unsupported helpers fail. The destination still
+  creates Metal pipelines. Use the matching notices when packaging.
+
+The [direct Metal program format](VULKAN_PROGRAMS.md) also supports custom
+hosts for advanced stages. A Windows store needs the original Vulkan
+pipeline request and the bridge's binding layout. Keep the two packages
+separate.
+
+### Kit contents
 
 | Tool | Use |
 | --- | --- |

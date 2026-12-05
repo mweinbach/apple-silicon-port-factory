@@ -37,6 +37,11 @@ driver, copy a Vulkan SDK or search the host for a substitute.
   Supply the resulting dylib when packaging. Preflight reports its
   `portSealedUtilitiesMVK1` declaration. Measure actual compilation and
   readbacks independently.
+* The [paired kit build](SHADER_KIT.md#include-the-vulkan-drivers) collects a
+  separate `MoltenVK-notices.txt` for each signed driver. For a fresh
+  standalone build, run `python3 crates/dxil-metal/tools/moltenvk/notices.py BUILD_DIRECTORY`
+  with the same checkout. Review the collected materials and include any
+  additional notices for your build.
 * Pass one UTF-8 `--moltenvk-notices` file for **that exact binary**. Combine
   applicable licenses, attribution, notices, modification statements and
   other required materials for MoltenVK and all included dependencies.

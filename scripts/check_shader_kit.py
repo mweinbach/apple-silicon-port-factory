@@ -2,6 +2,7 @@
 """Exercise the built CLI and its fixtures without a game or destination GPU."""
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -129,6 +130,23 @@ def check_program(tool, validator, src, work, env, target):
     print(f"{target} reproduced and verified a standalone Vulkan program")
 
 
+def check_drivers(kit):
+    for kind in ("capture", "sealed"):
+        directory = kit / "moltenvk" / kind
+        driver = directory / "libMoltenVK.dylib"
+        notices = (directory / "MoltenVK-notices.txt").read_text(encoding="utf-8")
+        digest = hashlib.sha256(driver.read_bytes()).hexdigest()
+        if f"Driver SHA-256 before application signing {digest}\n" not in notices:
+            raise SystemExit(f"Vulkan driver and notices disagree in {directory}")
+        subprocess.run(["codesign", "--verify", "--strict", driver], check=True)
+        symbols = subprocess.check_output(["nm", "-gU", driver], text=True).split()
+        if "_portSetShaderMetadataMVK1" not in symbols or (
+            ("_portSealedUtilitiesMVK1" in symbols) != (kind == "sealed")
+        ):
+            raise SystemExit(f"Unexpected Vulkan driver exports in {directory}")
+    print("Verified both Vulkan driver signatures, host exports and notice digests")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("kit", type=Path, help="directory written by build_shader_kit.sh")
@@ -140,6 +158,8 @@ def main():
     )
     args = parser.parse_args()
     kit = args.kit.resolve()
+    if (kit / "moltenvk").exists():
+        check_drivers(kit)
     targets = [("macosx", "macos-27.0")]
     if args.include_ios:
         targets.extend([("iphoneos", "ios-26.0"), ("iphonesimulator", "ios-simulator-26.0")])
