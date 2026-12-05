@@ -1069,7 +1069,9 @@ pub fn texture_descriptor(desc: &ResourceDesc, extra_usage: MTLTextureUsage) -> 
     let fi = format::info(desc.Format);
     // PixelFormatView can disable lossless compression. Ordinary sRGB
     // casts do not need it. Keep it for depth planes, typeless compressed
-    // formats and the native numeric casts below. Metal checks usage when
+    // formats, BC6H signedness views and the native numeric casts below.
+    // D3D12 permits either float interpretation of a typed BC6H resource
+    // under CastingFullyTypedFormatSupported. Metal checks usage when
     // creating the view, before submission can validate the final binding.
     // Placement sizing and allocation must use this same descriptor.
     let native_pair_cast = matches!(desc.Format, 15 | 33 | 48)
@@ -1084,6 +1086,7 @@ pub fn texture_descriptor(desc: &ResourceDesc, extra_usage: MTLTextureUsage) -> 
         || fi.has_stencil()
         || fmt == MTLPixelFormat::Depth32Float_Stencil8
         || (fi.block_w > 1 && fi.num == format::Num::Typeless)
+        || matches!(desc.Format, 95 | 96)
         || (super::native::r32_render_image(desc) && super::native::enabled()
             && super::device().is_some_and(|d| d.dev.supports32BitFloatFiltering()))
     {

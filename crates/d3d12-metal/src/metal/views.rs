@@ -447,19 +447,13 @@ fn texture_entry(id: Option<u64>, min_lod: f32) -> Result<Entry, String> {
     Ok(DescriptorTableEntry::texture(id, min_lod, 0).to_bytes())
 }
 
-/// The renderer allocates BC6H_TYPELESS with PixelFormatView, so either
-/// signedness can be selected by the SRV. A typed allocation lacks that
-/// usage. Equal byte sizes alone also cannot authorize a shared-exponent
-/// view. Check before asking Metal to create a view, including on replay.
+/// The BC6H allocation supports both float interpretations. Conversely,
+/// equal byte sizes cannot authorize a shared-exponent view. Apply the
+/// same D3D family check to live SRVs and relocated physical views.
 pub(super) fn decoded_rgb_cast(resource: u32, view: u32) -> Option<bool> {
-    if !matches!(resource, 67 | 94..=96) && !matches!(view, 67 | 94..=96) {
-        return None;
-    }
-    Some(match resource {
-        94 => matches!(view, 95 | 96),
-        67 | 95 | 96 => view == 0 || view == resource,
-        _ => false,
-    })
+    use crate::format_ext::{view_cast_ok, ViewKind};
+    (matches!(resource, 67 | 94..=96) || matches!(view, 67 | 94..=96))
+        .then(|| view_cast_ok(resource, view, ViewKind::Srv))
 }
 
 /// Resolve an explicit D3D view against the allocation. A one-row D3D 2D
@@ -784,6 +778,9 @@ fn make_srv_entry(r: Option<&Resource>, desc: Option<&[u8; 40]>) -> Result<Encod
         if r.desc.is_buffer() {
             return Err("SRV of a buffer without a desc".into());
         }
+        if r.desc.Format == 94 {
+            return Err("BC6H_TYPELESS requires a typed SRV".into());
+        }
         let t = r.texture().ok_or("no texture")?;
         let fmt = r.mtl_format;
         let ty = t.textureType();
@@ -801,13 +798,13 @@ fn make_srv_entry(r: Option<&Resource>, desc: Option<&[u8; 40]>) -> Result<Encod
     if dimension == 1 {
         return buffer_entry(r, dxgi, mapping, u64at(u, 0), u32s(u, 2), u32s(u, 3), u32s(u, 4), false, None);
     }
-    if r.texture().is_none() {
-        return Err(format!("texture SRV (dimension {dimension}) of a buffer"));
-    }
-    if r.native.is_some() && decoded_rgb_cast(r.desc.Format, dxgi) == Some(false) {
-        return Err("unsupported BC6H or RGB9E5 texture view cast".into());
-    }
+    let texture = r.texture().ok_or_else(|| format!("texture SRV (dimension {dimension}) of a buffer"))?;
     let fmt = format::view_format(dxgi, r.mtl_format);
+    if let Some(ok) = decoded_rgb_cast(r.desc.Format, dxgi) {
+        if !ok || (texture.pixelFormat() != fmt && !texture.usage().contains(MTLTextureUsage::PixelFormatView)) {
+            return Err("unsupported BC6H or RGB9E5 texture view cast".into());
+        }
+    }
     let swz = if mapping == DEFAULT_MAPPING && !matches!(dxgi, 47 | 22 | 88 | 93) { SWIZZLE_IDENTITY } else { swizzle(mapping, dxgi) };
     use MTLTextureType as T;
     let (ty, mips, slices, min_lod) = match dimension {

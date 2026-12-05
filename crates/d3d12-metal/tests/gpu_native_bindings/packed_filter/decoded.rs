@@ -53,6 +53,10 @@ fn endpoints(fmt: u32) -> [[f64; 4]; 2] {
     }
 }
 
+fn unsigned_block(side: usize) -> [u8; 16] {
+    mode11([[495, 0, 494], [496, 495, 495]][side])
+}
+
 fn signed_block(side: usize) -> [u8; 16] {
     mode14(
         [
@@ -72,7 +76,7 @@ fn ramp(
 ) -> Box<Resource> {
     match fmt {
         95 => upload_bytes(q, dimension, extent, levels, 0, fmt, |l, m, x, y, z| {
-            mode11([[495, 0, 494], [496, 495, 495]][side(l, m, x * 4, y * 4, z)])
+            unsigned_block(side(l, m, x * 4, y * 4, z))
         }),
         96 => upload_bytes(q, dimension, extent, levels, 0, fmt, |l, m, x, y, z| {
             signed_block(side(l, m, x * 4, y * 4, z))

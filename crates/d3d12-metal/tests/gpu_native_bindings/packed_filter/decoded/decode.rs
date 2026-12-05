@@ -81,6 +81,10 @@ fn ranges(q: &Queue) {
         94,
         |_, _, x, y, _| mode14(codes(x + y * 256)),
     );
+    assert!(views::srv_entry(Some(&bc), None).is_err());
+    for fmt in [0, 94, 98] {
+        assert!(views::srv_entry(Some(&bc), Some(&desc(&[fmt, 4, ID, 0, 0, 1]))).is_err());
+    }
     for fmt in [95, 96] {
         sweep(q, &bc, fmt, 256, 4, |i| {
             rgb(codes(i).map(|n| {

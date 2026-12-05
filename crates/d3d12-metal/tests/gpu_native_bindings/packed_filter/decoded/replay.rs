@@ -2,6 +2,10 @@
 //! typeless volume and sub-block mips. Keep the recorded output intact.
 use super::*;
 use d3d12_metal::metal::dispatch_snapshot::*;
+use d3d12_metal::{
+    metal::{heap::Heap, resource::allocation_info},
+    types::HeapDesc,
+};
 use dxil_metal::{BackendKind, CompiledShader};
 use std::{path::Path, time::Duration};
 
@@ -12,11 +16,43 @@ const INPUT: [[f32; 4]; 4] = [
     [0.5625, 0.5, 1., 3.],
 ];
 
+fn placed(q: &Queue, src: &Resource) -> (Arc<Heap>, Box<Resource>) {
+    let heap = Arc::new(
+        Heap::new(
+            &HeapDesc {
+                SizeInBytes: allocation_info(&src.desc).unwrap().0,
+                Properties: HeapProperties {
+                    Type: heap_type::DEFAULT,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            "placed BC6H",
+        )
+        .unwrap(),
+    );
+    let dst = Box::new(Resource::new_placed_default(&heap, 0, &src.desc, "placed cube").unwrap());
+    let alloc = CommandAllocator::new(ListType::Direct).unwrap();
+    let mut l = CommandList::new(ListType::Direct).unwrap();
+    l.begin(&alloc).unwrap();
+    l.copy_resource(&dst, src).unwrap();
+    l.close().unwrap();
+    submit(q, &l);
+    (heap, dst)
+}
+
 fn record(q: &Queue) {
     let p = Probe::with_producer(SHAPES, &INPUT, 5 * INPUT.len(), ShaderProducer::Msc);
     let side = |_: u32, m, x, _, _| usize::from(m != 0 || x >= 4);
-    let cube = ramp(q, 95, dim::TEXTURE2D, [8, 8, 6], 4, side);
-    let cubes = ramp(q, 96, dim::TEXTURE2D, [8, 8, 6], 4, side);
+    // D3D12 relaxed casting permits both float interpretations. The
+    // actual SRV determines the decode, even for placed storage.
+    let src = upload_bytes(q, dim::TEXTURE2D, [8, 8, 6], 4, 0, 96, |_, m, x, _, _| {
+        unsigned_block(usize::from(m != 0 || x != 0))
+    });
+    let (_heap, cube) = placed(q, &src);
+    let cubes = upload_bytes(q, dim::TEXTURE2D, [8, 8, 6], 4, 0, 95, |_, m, x, _, _| {
+        signed_block(usize::from(m != 0 || x != 0))
+    });
     let plane = ramp(q, 67, dim::TEXTURE2D, [8, 8, 1], 4, side);
     let planes = ramp(q, 95, dim::TEXTURE2D, [8, 8, 2], 4, side);
     let volume = upload_bytes(q, dim::TEXTURE3D, [8, 8, 2], 4, 0, 94, |_, m, x, _, z| {
@@ -102,6 +138,21 @@ fn check(s: &Snapshot, shader: &CompiledShader, expected: Vec<u8>) -> (usize, Ve
 
 fn replay(mut s: Snapshot, shader: &CompiledShader) {
     assert_eq!(s.dxil, SHAPES);
+    for (i, storage, typed) in [(0, 96, 95), (1, 95, 96)] {
+        let Descriptor::Texture {
+            resource,
+            origin: Some(ViewDesc::Explicit(w)),
+            ..
+        } = *texture(&mut s, i)
+        else {
+            panic!()
+        };
+        let image = &s.resources[resource as usize];
+        assert_eq!(
+            (image.desc.Format, w[0], image.placement.is_some()),
+            (storage, typed, i == 0)
+        );
+    }
     let (dst, mut source) = check(&s, shader, expected(false));
     // PFCDSP carries original physical facts. No serialized extension
     // word can grant filtering permission, and no alternate signedness,
@@ -122,7 +173,7 @@ fn replay(mut s: Snapshot, shader: &CompiledShader) {
             resource,
             metadata,
             origin,
-            ..
+            view,
         } = texture(&mut bad, 4)
         else {
             panic!()
@@ -138,7 +189,7 @@ fn replay(mut s: Snapshot, shader: &CompiledShader) {
             1 => w[0] = 95,
             2 => w[2] = 0x1a80,
             3 => *origin = None,
-            4 => bad.resources[r].desc.Format = 95,
+            4 => view.format = d3d12_metal::format::info(98).mtl.0,
             5 => {
                 bad.resources[r].before.pop();
             }

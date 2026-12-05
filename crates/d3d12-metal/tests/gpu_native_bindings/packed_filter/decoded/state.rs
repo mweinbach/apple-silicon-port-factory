@@ -177,7 +177,7 @@ fn bad_views(q: &Queue) {
     }
     let p = Probe::new(TAPS, &[[0.5, 0.5, 0., 0.]], 2);
     p.sampler(0, state());
-    for (fmt, bad) in [(95, 96), (96, 95), (67, 26), (95, 94)] {
+    for (fmt, bad) in [(95, 98), (96, 67), (67, 26), (95, 94)] {
         let tex = plane(q, fmt, 1);
         let e = views::srv_entry(Some(&tex), Some(&desc(&[bad, 4, ID, 0, 0, 1]))).unwrap_err();
         assert!(e.contains("view cast"), "{e}");
