@@ -175,8 +175,14 @@ pub fn sampler_state(d: &SamplerDesc) -> Result<Retained<ProtocolObject<dyn MTLS
         return Ok(s.clone());
     }
     let dev = super::device().ok_or("no device")?;
-    let sd = MTLSamplerDescriptor::new();
     let f = d.filter;
+    // The selector is available on Metal 4 but min/max reduction starts
+    // at Apple10 (Metal Feature Set Tables). Validation aborts during
+    // state creation on earlier families, before descriptor admission.
+    if f & 0x100 != 0 && !dev.apple10 {
+        return Err("sampler minimum or maximum reduction requires Apple10".into());
+    }
+    let sd = MTLSamplerDescriptor::new();
     let lin = |b: u32| if b & 1 != 0 { MTLSamplerMinMagFilter::Linear } else { MTLSamplerMinMagFilter::Nearest };
     sd.setMinFilter(lin(f >> 4));
     sd.setMagFilter(lin(f >> 2));
