@@ -55,6 +55,8 @@ pub(super) enum View {
         // Implicit ID of the exact D32S8 view copied to the native pool.
         plane_source: Option<u64>,
         ordinary_depth: bool,
+        // Only an explicit, exact one-cube array can supply a sibling cube.
+        cube_swizzle: Option<u32>,
         readable: bool,
         whole_2d: bool,
         mips: (u32, u32),
@@ -279,10 +281,23 @@ pub(in crate::metal) fn note_texture(
         } else {
             None
         };
+        let cube_swizzle = if !writable && ty == Texture::TypeCubeArray {
+            desc.and_then(|d| {
+                let words = std::array::from_fn(|i| {
+                    u32::from_le_bytes(d[i * 4..i * 4 + 4].try_into().unwrap())
+                });
+                let key = super::cube::single_view(r.desc, words)?;
+                (key.format == fmt.0 && key.mips == mips && key.slices == slices
+                    && key.swizzle == swizzle).then_some(swizzle)
+            })
+        } else {
+            None
+        };
         Ok(View::Texture {
             ty,
             dxgi,
             depth,
+            cube_swizzle,
             plane_source,
             // The exact retained source has this swizzle before the pool
             // copy. A bare depth view cannot supply the missing channels

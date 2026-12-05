@@ -5,6 +5,7 @@
 //! actual backing objects through the queue timeline. See
 //! `docs/design/NATIVE_DESCRIPTOR_ADMISSION.md`.
 mod aliases;
+pub(super) mod cube;
 mod guarded;
 mod inactive;
 mod indexed;
@@ -52,6 +53,7 @@ pub(super) struct Group {
     pub(super) end: usize,
     pub(super) input_end: usize,
     pub(super) kind: GroupKind,
+    pub(super) cubes: Option<std::sync::Arc<cube::Arguments>>,
     pub(super) projection: Option<std::sync::Arc<mip::Arguments>>,
     pub(super) inactive: Option<std::sync::Arc<inactive::Arguments>>,
     pub(super) indexed: Option<std::sync::Arc<indexed::Arguments>>,

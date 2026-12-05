@@ -117,7 +117,7 @@ struct PublishedView {
     // The default view of the backing texture uses the existing membership.
     separate: bool,
     source: Retained<MtlTexture>,
-    levels: Vec<projections::Level>,
+    projections: Vec<projections::View>,
 }
 
 // Metal allocations and views may be retained/released on any thread. No
@@ -207,6 +207,7 @@ pub(super) struct Pins {
     activity: Activity,
     allocations: HashMap<usize, Arc<Resident>>,
     pub(super) visible_chunks: usize,
+    pub(super) cubes: Vec<super::cube::Published>,
     pub(super) roots: Vec<Arc<super::mip::Arguments>>,
     pub(super) inactive: Vec<Arc<super::inactive::Arguments>>,
     pub(super) reports: Vec<Box<dyn super::guarded::Report>>,
@@ -531,7 +532,7 @@ impl Registration {
         }
         self.owner.published.lock().unwrap().insert(
             p.id,
-            PublishedView { chunk: p.slot.chunk, source_id: id, separate, source: view.retain(), levels: Vec::new() },
+            PublishedView { chunk: p.slot.chunk, source_id: id, separate, source: view.retain(), projections: Vec::new() },
         );
     }
 

@@ -872,7 +872,7 @@ impl CommandList {
                 self.compute_pso_tbuf_gen = Some(gen);
             }
             self.pt_record_work(pso.active_contrib_id(), pso.shader.key as u64, 0, 1, 0);
-            let bound = if native { self.native_dispatch_root(root)? } else { root };
+            let bound = if native { self.native_dispatch_root(root, false)? } else { root };
             self.bind_table(bound);
         }
         let tg = pso.threadgroup;
