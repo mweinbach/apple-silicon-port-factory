@@ -393,12 +393,18 @@ fn late(q: &Queue, f: &Fixture, lod: f32, target: u32, pass: bool) {
 // Pair a real earlier write with a failing GPU report in the same Execute.
 // The caller checks whether the earlier work was credited as lifetime proof.
 pub(super) fn reject_after(q: &Queue, first: &CommandList) {
+    reject_with(q, |fault| {
+        q.try_submit(&[&first.cb, &fault.cb]).unwrap();
+    });
+}
+
+pub(super) fn reject_with(q: &Queue, submit: impl FnOnce(&CommandList)) {
     let f = Fixture::new(CBV, false);
     f.level(1.5);
     // Scope the same Metal dependency to this committed texture. A global
     // alias grant would obscure which interval a later failure protects.
     let fault = f.record_with(false, |l| l.aliasing_barrier(Some(&f.texture), None));
-    q.try_submit(&[&first.cb, &fault.cb]).unwrap();
+    submit(&fault);
     q.wait_idle();
     let error = q.take_submission_error().expect("missing mip failure");
     assert!(error.contains("rejected SampleLevel LOD 1.5"), "{error}");

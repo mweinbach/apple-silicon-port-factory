@@ -1,5 +1,5 @@
 //! A possible indirect read of the old placement feeds a full SampleLevel
-//! copy into its smaller alias. A separate confirmed write bounds the
+//! copy into a resized alias. A separate confirmed write bounds the
 //! accepted histories. An empty indirect grid is legal here.
 use super::*;
 use d3d12_metal::metal::cmdlist::IndirectBuffer;
@@ -91,6 +91,8 @@ fn indirect(l: &mut CommandList, args: &Resource) {
 }
 
 struct Case {
+    old_size: [u32; 3],
+    new_size: [u32; 3],
     a: CommandAllocator,
     seed: Box<Resource>,
     old: Box<Resource>,
@@ -105,10 +107,26 @@ struct Case {
 }
 impl Case {
     fn new(q: &Queue) -> Self {
+        Self::sized(q, OLD, NEW)
+    }
+
+    fn sized(q: &Queue, old_size: [u32; 3], new_size: [u32; 3]) -> Self {
+        use d3d12_metal::metal::resource::allocation_info;
         let a = CommandAllocator::new(ListType::Direct).unwrap();
         let make = |size| placed(image(10, size, RT | UAV), None);
-        let (seed, old, mid) = (make(INPUT), make(OLD), make(INPUT));
-        let new = placed(image(10, NEW, RT | UAV), Some(&old));
+        let (seed, mid) = (make(INPUT), make(INPUT));
+        let before = image(10, old_size, RT | UAV);
+        let after = image(10, new_size, RT | UAV);
+        let (old, new) =
+            if allocation_info(&before).unwrap().0 >= allocation_info(&after).unwrap().0 {
+                let old = placed(before, None);
+                let new = placed(after, Some(&old));
+                (old, new)
+            } else {
+                let new = placed(after, None);
+                let old = placed(before, Some(&new));
+                (old, new)
+            };
         let sampler = sam::new(1, true, "sample level zero").unwrap();
         let point = views::SamplerDesc {
             filter: 0,
@@ -122,12 +140,12 @@ impl Case {
         // Initialize the incoming placement, then the others in a separate
         // Execute. Upload copies alone are not admissible write evidence.
         let mut l = begin(&a);
-        let _first = Transfer::upload(&mut l, &new, &pixels(NEW, |_, _| 5));
+        let _first = Transfer::upload(&mut l, &new, &pixels(new_size, |_, _| 5));
         execute(q, l);
         let mut l = begin(&a);
         let _held = [
             Transfer::upload(&mut l, &seed, &pixels(INPUT, |_, _| 1)),
-            Transfer::upload(&mut l, &old, &pixels(OLD, |_, _| 2)),
+            Transfer::upload(&mut l, &old, &pixels(old_size, |_, _| 2)),
             Transfer::upload(&mut l, &mid, &pixels(INPUT, |_, _| 3)),
         ];
         l.barrier_list(&[
@@ -137,6 +155,8 @@ impl Case {
         ]);
         execute(q, l);
         Self {
+            old_size,
+            new_size,
             a,
             history: dispatch(FULL, true, &seed, &old),
             reader: dispatch(READ, false, &old, &mid),
@@ -170,11 +190,11 @@ impl Case {
     }
 
     fn seed(&self, q: &Queue) {
-        let (l, t) = self.write_old(grid(OLD));
+        let (l, t) = self.write_old(grid(self.old_size));
         q.try_submit(&[&l.cb]).unwrap();
         q.wait_idle();
         assert_eq!(q.take_submission_error(), None);
-        check(&t, OLD, |_, _| 1);
+        check(&t, self.old_size, |_, _| 1);
     }
 
     fn read(&self, l: &mut CommandList, live: bool) {
@@ -192,15 +212,15 @@ impl Case {
     fn pair(&self) -> CommandList {
         let mut l = begin(&self.a);
         self.read(&mut l, true);
-        self.store(&mut l, &self.copy, grid(NEW));
+        self.store(&mut l, &self.copy, grid(self.new_size));
         l.close().unwrap();
         l
     }
 }
 
-fn readback(q: &Queue, live: bool, explicit: bool) {
-    eprintln!("sampled handoff live={live} explicit={explicit}");
-    let f = Case::new(q);
+fn readback(q: &Queue, old_size: [u32; 3], new_size: [u32; 3], live: bool, explicit: bool) {
+    eprintln!("sampled handoff {old_size:?} to {new_size:?} live={live} explicit={explicit}");
+    let f = Case::sized(q, old_size, new_size);
     let mut l = begin(&f.a);
     if live {
         // On this path the second operation also has the ordinary private
@@ -212,14 +232,14 @@ fn readback(q: &Queue, live: bool, explicit: bool) {
     f.read(&mut l, live);
     let _init = explicit.then(|| {
         l.aliasing_barrier(Some(&f.old), Some(&f.new));
-        Transfer::upload(&mut l, &f.new, &pixels(NEW, |_, _| 4))
+        Transfer::upload(&mut l, &f.new, &pixels(new_size, |_, _| 4))
     });
-    f.store(&mut l, &f.copy, grid(NEW));
+    f.store(&mut l, &f.copy, grid(new_size));
     let mid = snapshot(&mut l, &f.mid, 0x40);
     let dst = snapshot(&mut l, &f.new, 8);
     l.close().unwrap();
 
-    let (write, old) = f.write_old(grid(OLD));
+    let (write, old) = f.write_old(grid(old_size));
     let gate = Gate::hold(q);
     q.try_submit(&[&write.cb]).unwrap();
     if !explicit {
@@ -228,7 +248,7 @@ fn readback(q: &Queue, live: bool, explicit: bool) {
     drop(gate);
     q.wait_idle();
     assert_eq!(q.take_submission_error(), None);
-    check(&old, OLD, |_, _| 1);
+    check(&old, old_size, |_, _| 1);
     let before = WARNINGS.lock().unwrap().len();
     if !explicit {
         // The closed lists read final descriptors. A different input,
@@ -250,7 +270,7 @@ fn readback(q: &Queue, live: bool, explicit: bool) {
         }
     };
     check(&mid, INPUT, expected);
-    check(&dst, NEW, expected);
+    check(&dst, new_size, expected);
     {
         let warnings = WARNINGS.lock().unwrap();
         let added = &warnings[before..];
@@ -291,11 +311,9 @@ fn partial_history(q: &Queue) {
     decline(q, &f.pair(), NO_WRITE);
 }
 
-fn refusal(q: &Queue) {
-    let f = Case::new(q);
-    f.seed(q);
+fn refusal(q: &Queue, f: &Case, live: bool) {
     let partial = dispatch(PARTIAL, true, &f.mid, &f.new);
-    let [x, y, z] = grid(NEW);
+    let [x, y, z] = grid(f.new_size);
     for (d, groups, why) in [
         (&f.copy, [x - 1, y, z], "does not cover"),
         (&f.copy, [x, y - 1, z], "does not cover"),
@@ -303,7 +321,7 @@ fn refusal(q: &Queue) {
         (&partial, [x, y, z], MISSING),
     ] {
         let mut l = begin(&f.a);
-        f.read(&mut l, true);
+        f.read(&mut l, live);
         f.store(&mut l, d, groups);
         l.close().unwrap();
         decline(q, &l, why);
@@ -313,9 +331,9 @@ fn refusal(q: &Queue) {
     // allocation must also stay inaccessible after a successful transfer.
     for (r, why) in [(&f.mid, NO_LINK), (&f.old, MISSING)] {
         let mut l = begin(&f.a);
-        f.read(&mut l, true);
+        f.read(&mut l, live);
         let _intervening = snapshot(&mut l, r, 0x40);
-        f.store(&mut l, &f.copy, grid(NEW));
+        f.store(&mut l, &f.copy, grid(f.new_size));
         l.close().unwrap();
         decline(q, &l, why);
     }
@@ -323,48 +341,50 @@ fn refusal(q: &Queue) {
     // steps. Neither the register numbers nor the shader identity suffice.
     let unrelated = dispatch(READ, false, &f.seed, &f.mid);
     let mut l = begin(&f.a);
-    f.read(&mut l, true);
+    f.read(&mut l, live);
     l.barrier_list(&[transition(&f.mid, 0x40, 8)]);
     unrelated.bind(&mut l);
     indirect(&mut l, &f.quiet);
     l.barrier_list(&[transition(&f.mid, 8, 0x40)]);
-    f.store(&mut l, &f.copy, grid(NEW));
+    f.store(&mut l, &f.copy, grid(f.new_size));
     l.close().unwrap();
     decline(q, &l, NO_LINK);
 
     let mut first = begin(&f.a);
-    f.read(&mut first, true);
+    f.read(&mut first, live);
     first.close().unwrap();
     let mut last = begin(&f.a);
-    f.store(&mut last, &f.copy, grid(NEW));
+    f.store(&mut last, &f.copy, grid(f.new_size));
     last.close().unwrap();
     let e = q.try_submit(&[&first.cb, &last.cb]).unwrap_err();
     assert!(e.contains(MISSING), "{e}");
 
     let mut l = begin(&f.a);
-    f.read(&mut l, true);
-    f.store(&mut l, &f.copy, grid(NEW));
+    f.read(&mut l, live);
+    f.store(&mut l, &f.copy, grid(f.new_size));
     let _tail = snapshot(&mut l, &f.old, 0x40);
     l.close().unwrap();
     decline(q, &l, MISSING);
 
     let predicate = buffer(&[1, 0]);
     let mut l = begin(&f.a);
-    f.read(&mut l, true);
+    f.read(&mut l, live);
     l.set_predication_buffer(IndirectBuffer::new(&predicate, 0).unwrap(), 1)
         .unwrap();
-    f.store(&mut l, &f.copy, grid(NEW));
+    f.store(&mut l, &f.copy, grid(f.new_size));
     l.close().unwrap();
     decline(q, &l, MISSING);
 }
 
 pub(super) fn run(q: &Queue) {
     for live in [true, false] {
-        readback(q, live, true);
-        readback(q, live, false);
+        readback(q, OLD, NEW, live, true);
+        readback(q, OLD, NEW, live, false);
     }
     failed_history(q);
     partial_history(q);
-    refusal(q);
+    let f = Case::new(q);
+    f.seed(q);
+    refusal(q, &f, true);
     order::run(q);
 }
