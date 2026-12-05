@@ -6,6 +6,8 @@ use descriptor::resource_heap as heap;
 use io::{placed, shared, Transfer};
 use std::time::{Duration, Instant};
 
+#[path = "handoff/clear_growth.rs"]
+mod clear_growth;
 #[path = "handoff/color.rs"]
 mod color;
 #[path = "handoff/io.rs"]
@@ -36,7 +38,9 @@ impl log::Log for Diagnostics {
         }
         let text = r.args().to_string();
         eprintln!("{} {text}", r.level());
-        if text.contains("compatibility placed image ") {
+        if text.contains("compatibility placed image ")
+            || text.contains("compatibility placed color clear ")
+        {
             WARNINGS.lock().unwrap().push(text);
         }
     }
