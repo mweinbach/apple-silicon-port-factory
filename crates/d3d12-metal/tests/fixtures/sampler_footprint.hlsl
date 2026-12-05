@@ -22,4 +22,13 @@ void CS()
         image.SampleGrad(state, uv, 8 * x, y, int2(0, 0), 1.25).x,
         image.SampleGrad(state, uv, 8 * x, y, int2(0, 0), 4.01).x,
         image.SampleLevel(state, uv, 1).x);
+    // Perpendicular unit diagonals land exactly at the first mip midpoint.
+    // The unequal parallel pair has major length 35/4. Normalizing by its
+    // largest component can destroy parallelism before the ellipse test.
+    float2 d = 0.25 * (3*x + 4*y);
+    report[5] = float4(
+        image.SampleGrad(state, uv, x+y, x-y).x,
+        image.SampleGrad(state, uv, d, 7*d).x,
+        image.SampleGrad(state, uv, -7*d, d).x,
+        image.SampleGrad(state, uv, x/1024, y/2048).x);
 }
