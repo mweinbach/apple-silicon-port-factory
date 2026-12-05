@@ -244,7 +244,7 @@ impl Plan {
         // All following checks, including ordinary simultaneous inputs,
         // still run. Nothing in the reusable recording changes on refusal.
         keep.allocations.insert(next.owner, owner);
-        keep.require_render_growth(read.range, read.indirect.unwrap(), next, draw.image)
+        keep.require_render_resize(read.range, read.indirect.unwrap(), next, draw.image)
             .map_err(|e| format!("{error} ({e})"))?;
         keep.loads.staged.push(Staged {
             point: point.clone(),
