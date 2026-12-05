@@ -41,10 +41,13 @@ impl Image {
         } else {
             flags::ALLOW_UNORDERED_ACCESS | flags::ALLOW_RENDER_TARGET
         };
-        self.volume==old.volume && self.size!=old.size && self.format==old.format
-            && self.flags==expected && old.flags==expected
+        self.volume == old.volume
+            && self.size != old.size
+            && self.size.iter().zip(old.size).all(|(&new, old)| new <= old)
+            && self.format == old.format
+            && self.flags == expected && old.flags == expected
             // Whole, directly shader-writable float color or R8_UNORM.
-            && matches!(self.format,10|26|34|54|61)
+            && matches!(self.format, 10 | 26 | 34 | 54 | 61)
     }
 }
 
@@ -66,7 +69,7 @@ struct Bound {
 
 struct Conflict {
     next: Range,
-    old: usize,
+    old: Range,
     earlier: Earlier,
     error: String,
 }
@@ -85,13 +88,13 @@ impl Operation {
     // simultaneous range. No two different owners can enter here together
     // for any of these bytes. Preserve the ordinary error for every decline.
     pub(super) fn access(&mut self, activity: &mut Activity, r: Range) -> Result<(), String> {
-        let prior = self.candidate.then(|| activity.earlier(r)).flatten();
+        let prior = self.candidate.then(|| activity.covering_image(r)).flatten();
         match (activity.access(r), prior) {
-            (Ok(()), Some((owner, e))) if owner == r.owner && e.write => {
-                self.writers.insert(owner, e);
+            (Ok(()), Some((old, e))) if old == r && e.write => {
+                self.writers.insert(old.owner, e);
                 Ok(())
             }
-            (Err(error), Some((old, earlier))) if old != r.owner && !earlier.write => {
+            (Err(error), Some((old, earlier))) if old.owner != r.owner && !earlier.write => {
                 self.pending.push(Conflict {
                     next: r,
                     old,
@@ -166,7 +169,7 @@ impl Operation {
                 .find(|b| b.range == c.next && b.write)
                 .ok_or("conflict is not a whole write-only destination")?;
             if self.first.get(&c.next.owner) != Some(&true) || !b.image.replaces(c.earlier.image) {
-                return Err("requires first use of a distinct-size compatible owner".into());
+                return Err("requires first use of a smaller compatible owner".into());
             }
             let (n, store) = stores
                 .iter()
@@ -209,13 +212,13 @@ impl Operation {
                     "fresh render-target discard to transparent black. This consumes the previous alias even if all conditional stores skip. Unwritten texels are undefined in the source and may differ"
                 }
             };
-            keep.activity.initialized(c.next, c.old, c.earlier)?;
+            keep.activity.initialize_image(c.old, c.next, c.earlier)?;
             keep.handoffs.required.push(c.next.owner);
             let r = &rows[b.row];
             keep.handoff_warnings.push(format!(
-                "compatibility placed image handoff without a D3D aliasing barrier: possible SRV read at step {}, heap {:#x} [{:#x},{:#x}), owner {:#x} {:?} to fresh owner {:#x} {:?}, DXGI {}, u{} space {}. Metal orders both aliases. No contents inherited. {action}",
-                c.earlier.step,b.range.heap,b.range.lo,b.range.hi,c.old,c.earlier.image.size,
-                b.range.owner,b.image.size,b.image.format,r.register,r.space));
+                "compatibility placed image handoff without a D3D aliasing barrier. Possible SRV read at step {}, heap {:#x}, owner {:#x} [{:#x},{:#x}) {:?} to fresh owner {:#x} [{:#x},{:#x}) {:?}, DXGI {}, u{} space {}. Metal orders both aliases. No contents inherited. {action}",
+                c.earlier.step, b.range.heap, c.old.owner, c.old.lo, c.old.hi, c.earlier.image.size,
+                b.range.owner, b.range.lo, b.range.hi, b.image.size, b.image.format, r.register, r.space));
         }
         if stores[0].volume_source.is_some() {
             args.guard(words, keep)?;
@@ -412,7 +415,9 @@ impl Pins {
                     .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
                     && r.enqueued.load(Ordering::Acquire);
                 if !ordered && !r.complete.load(Ordering::Acquire) {
-                    return Err("fresh placed image is reserved by an unordered submission".into());
+                    return Err(format!(
+                        "fresh placed image {id:#x} is reserved by an unordered submission"
+                    ));
                 }
             }
         }
@@ -423,7 +428,7 @@ impl Pins {
                     .get(id)
                     .ok_or("fresh placed image was not pinned")?;
                 if owner.submitted.load(Ordering::Relaxed) {
-                    return Err("overlapping placed allocations without a matching aliasing barrier in this submission (destination has a prior accepted use)".into());
+                    return Err(format!("overlapping placed allocations without a matching aliasing barrier in this submission (destination {id:#x} has a prior accepted use)"));
                 }
             }
             let lease = Arc::new(Reservation {
@@ -451,6 +456,98 @@ impl Pins {
     pub(in crate::metal::native) fn enqueued(&self) {
         if let Some(r) = &self.handoffs.reservation {
             r.enqueued.store(true, Ordering::Release);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_evidence_never_outlives_its_exact_ordinary_interval() {
+        let old = Range {
+            heap: 1,
+            lo: 4,
+            hi: 12,
+            owner: 1,
+        };
+        let new = Range { owner: 2, ..old };
+        let third = Range { owner: 3, ..old };
+        let other = Range { heap: 2, ..old };
+        let left = Range { hi: 8, ..old };
+        let right = Range { lo: 8, ..old };
+        let e = Earlier {
+            step: 1,
+            image: Image {
+                size: [2, 2, 1],
+                format: 10,
+                flags: 5,
+                volume: false,
+            },
+            write: false,
+        };
+        let start = || {
+            let mut a = Activity::default();
+            a.access(old).unwrap();
+            let epoch = a.barriers();
+            a.remember(old, e);
+            // A previously cached indexed set must recheck and consume
+            // this record if it names old. Even a read ends the evidence.
+            assert!(a.barriers() > epoch);
+            assert_eq!(a.earlier(new), Some((old.owner, e)));
+            assert_eq!(a.earlier(left), None);
+            a
+        };
+        let mut a = start();
+        a.access(other).unwrap();
+        assert!(a.access(new).is_err());
+        let epoch = a.barriers();
+        a.initialized(new, old.owner, e).unwrap();
+        assert!(a.barriers() > epoch);
+        assert!(a.access(old).is_err());
+        assert!(a.access(third).is_err());
+        a.access(new).unwrap();
+
+        let prefix = Range { hi: left.hi, ..new };
+        let mut a = start();
+        assert_eq!(a.covering_image(prefix), Some((old, e)));
+        for outside in [Range { lo: 5, ..new }, Range { hi: 13, ..new }, other] {
+            assert_eq!(a.covering_image(outside), None);
+            assert!(a.initialize_image(old, outside, e).is_err());
+        }
+        a.initialize_image(old, prefix, e).unwrap();
+        assert_eq!(a.covering_image(right), None);
+        assert!(a.access(old).is_err());
+        assert!(a.access(new).is_err());
+        assert!(a
+            .access(Range {
+                owner: third.owner,
+                ..right
+            })
+            .is_err());
+        a.access(prefix).unwrap();
+        a.barrier(Some(prefix), Some(old));
+        a.access(old).unwrap();
+
+        for action in 0..5 {
+            let mut a = start();
+            match action {
+                0 => a.begin_list(),
+                1 => a.access(old).unwrap(),
+                2 => a.barrier(Some(old), Some(other)),
+                3 => a.barrier(Some(old), Some(third)),
+                _ => a.barrier(Some(left), None),
+            }
+            assert_eq!(a.earlier(new), None);
+            assert_eq!(a.earlier(right), None);
+            assert!(a.initialized(new, old.owner, e).is_err());
+            assert!(a.access(new).is_err());
+            if action == 3 {
+                // A rejected guess leaves an actual, differently named
+                // D3D grant available to precisely its intended owner.
+                a.access(third).unwrap();
+            }
         }
     }
 }

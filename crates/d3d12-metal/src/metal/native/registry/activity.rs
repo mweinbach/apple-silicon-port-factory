@@ -70,6 +70,10 @@ impl Activity {
         let keys: Vec<_> = self.overlaps(heap, lo, hi).map(|(&key, _)| key).collect();
         for key in keys {
             let mut last = self.spans.remove(&key).unwrap();
+            // A surviving subinterval is no longer the exact allocation
+            // seen by the earlier dispatch. Never copy that evidence onto
+            // either fragment when editing ordinary D3D grants.
+            last.earlier = None;
             if key.1 < lo {
                 self.spans.insert(
                     key,
@@ -128,7 +132,25 @@ impl Activity {
         Ok(())
     }
 
+    // Even an endpoint paired with a committed or disjoint resource
+    // ends the implicit case for the named bytes. Leave all explicit
+    // grants alone. Only the actual intersection can change those.
+    pub(super) fn forget_images(&mut self, r: Range) {
+        if !self.tagged || r.lo >= r.hi {
+            return;
+        }
+        let Some((&start, _)) = self.overlaps(r.heap, r.lo, r.hi).next() else {
+            return;
+        };
+        for (_, last) in self.spans.range_mut(start..(r.heap, r.hi)) {
+            last.earlier = None;
+        }
+    }
+
     pub(super) fn barrier(&mut self, before: Option<Range>, after: Option<Range>) {
+        for r in before.into_iter().chain(after) {
+            self.forget_images(r);
+        }
         // Bounded by the number of recorded steps in this submission.
         self.barriers += 1;
         let r = match (before, after) {
@@ -142,7 +164,6 @@ impl Activity {
             _ => return,
         };
         self.edit(r.heap, r.lo, r.hi, |last| {
-            last.earlier = None;
             if before.is_some_and(|b| !last.permits(b.owner)) {
                 return true;
             }
@@ -178,6 +199,38 @@ impl Activity {
         let last = self.spans.get(&(r.heap, r.lo))?;
         (last.end == r.hi && last.allowed.is_empty()).then_some(())?;
         Some((last.owner, last.earlier?))
+    }
+
+    // The tag belongs to an entire earlier allocation. A smaller new
+    // allocation may cover its prefix, but may neither start midway nor
+    // extend into bytes with another history.
+    pub(super) fn covering_image(&self, r: Range) -> Option<(Range, Earlier)> {
+        let last = self.spans.get(&(r.heap, r.lo))?;
+        (r.lo < r.hi && r.hi <= last.end && last.allowed.is_empty()).then_some(())?;
+        Some((Range { hi: last.end, owner: last.owner, ..r }, last.earlier?))
+    }
+
+    pub(super) fn initialize_image(
+        &mut self,
+        before: Range,
+        after: Range,
+        earlier: Earlier,
+    ) -> Result<(), String> {
+        if before.owner == after.owner || self.covering_image(after) != Some((before, earlier)) {
+            return Err("placed image predecessor changed during admission".into());
+        }
+        if before.hi == after.hi {
+            return self.initialized(after, before.owner, earlier);
+        }
+        // Keep the unused tail occupied. edit clears the whole-image tag
+        // on both pieces. No grant or promise of surviving contents is
+        // attached to the suffix. Crossing back still needs a real grant.
+        self.edit(after.heap, after.lo, after.hi, |last| {
+            last.owner = after.owner;
+            true
+        });
+        self.barriers += 1;
+        Ok(())
     }
 
     /// Consume exactly one rejected interval, only after independently

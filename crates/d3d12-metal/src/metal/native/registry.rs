@@ -445,6 +445,8 @@ impl AliasingBarrier {
         // accidentally release another resource as a null endpoint would.
         if !matches!(before, Some(None)) && !matches!(after, Some(None)) {
             keep.activity.barrier(before.flatten(), after.flatten());
+        } else if let Some(r) = before.flatten().or(after.flatten()) {
+            keep.activity.forget_images(r);
         }
         Ok(())
     }
