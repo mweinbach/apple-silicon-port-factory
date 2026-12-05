@@ -9,6 +9,8 @@ mod dimensions;
 mod linked;
 #[path = "heap/operations.rs"]
 mod operations;
+#[path = "heap/overlap.rs"]
+mod overlap;
 pub(super) use operations::cache_miss;
 
 const SAMPLES: &[u8] = include_bytes!("../../fixtures/heap_lod.samples.dxil");
