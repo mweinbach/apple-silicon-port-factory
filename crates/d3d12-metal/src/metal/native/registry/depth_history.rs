@@ -437,10 +437,6 @@ struct Flight {
     touched: Vec<Range>,
     protected: Vec<Range>,
     opaque: bool,
-    // Reuse the complete submitted placement set and its actual lease.
-    // Image growth needs no depth recovery, replay or extra command buffer.
-    growth: Vec<Growth>,
-    incomplete: bool,
     images: Images,
 }
 impl Flight {
@@ -503,47 +499,30 @@ impl Flight {
         Ok(())
     }
 
-    fn check_growth(
-        &self,
-        queue: Option<&QueueId>,
-        touched: &[Range],
-        growth: &[Growth],
-        incomplete: bool,
-    ) -> Result<(), String> {
-        if self.growth.is_empty() && growth.is_empty() {
-            return Ok(());
-        }
-        let lease = match &self.lifetime {
-            Lifetime::Ordinary(w) => {
-                let Some(l) = w.upgrade() else { return Ok(()) };
-                l
-            }
-            Lifetime::Observed(e) => e.lease.clone(),
-        };
-        if lease.result() == SUCCESS {
-            return Ok(());
-        }
-        let ordered = lease.result() != FAILED && queue.is_some_and(|q| lease.ordered(q));
-        for g in growth {
-            // The preceding frame can still be using the exact prefix
-            // in queue order. Never acquire another pending interval,
-            // including one whose D3D resource has already been released.
-            if self.incomplete
-                || self
-                    .touched
-                    .iter()
-                    .any(|&r| g.overlaps(r) && !(ordered && r == g.before))
-            {
-                return Err("pending placement use conflicts with growing image".into());
-            }
-        }
-        if !ordered
-            && self
-                .growth
-                .iter()
-                .any(|g| incomplete || touched.iter().any(|&r| g.overlaps(r)))
+    // check() already requires queue order for every protected overlap
+    // and quarantines failures. Growth also needs an empty extension.
+    // Even on this queue, allow only the exact active predecessor while
+    // earlier work is pending. Its D3D handle may already have retired.
+    fn check_growth(&self, growth: &[Growth]) -> Result<(), String> {
+        if growth.is_empty()
+            || matches!(&self.lifetime, Lifetime::Observed(e) if e.lease.result() != PENDING)
         {
-            return Err("growing image range is reserved by an unordered submission".into());
+            return Ok(());
+        }
+        if self.images.unbounded {
+            return Err("unbounded pending placement use conflicts with growing image".into());
+        }
+        for g in growth {
+            if let Some(r) = self
+                .touched
+                .iter()
+                .find(|&&r| g.overlaps(r) && r != g.before)
+            {
+                return Err(format!(
+                    "pending placement use conflicts with growing image on heap {:#x}, owner {:#x} [{:#x},{:#x})",
+                    r.heap, r.owner, r.lo, r.hi
+                ));
+            }
         }
         Ok(())
     }
@@ -785,7 +764,7 @@ impl Pins {
         protected.append(&mut self.handoffs.protected);
         for f in &history.flying {
             f.check(queue, &touched, &protected, self.depth.opaque, images)?;
-            f.check_growth(queue, &touched, &self.growth, self.invalidations.incomplete)?;
+            f.check_growth(&self.growth)?;
         }
         if !protected.is_empty() && queue.is_none() {
             return Err("protected placements require an observed public queue".into());
@@ -825,8 +804,6 @@ impl Pins {
             touched,
             protected,
             opaque: self.depth.opaque,
-            growth: std::mem::take(&mut self.growth),
-            incomplete: self.invalidations.incomplete,
             images,
         };
         self.depth.events = Vec::new();

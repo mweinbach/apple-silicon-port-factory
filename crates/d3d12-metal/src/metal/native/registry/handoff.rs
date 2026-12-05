@@ -29,7 +29,7 @@ pub(in crate::metal::native) struct Image {
     size: [u32; 3],
     format: u32,
     flags: u32,
-    volume: bool,
+    pub(super) volume: bool,
 }
 impl Image {
     pub(in crate::metal::native) fn new(d: ResourceDesc) -> Self {
@@ -122,21 +122,20 @@ impl Operation {
     // simultaneous range. No two different owners can enter here together
     // for any of these bytes. Preserve the ordinary error for every decline.
     pub(super) fn access(&mut self, activity: &mut Activity, r: Range) -> Result<(), String> {
-        let prior = self
-            .candidate
-            .then(|| {
-                activity.covering_image(r).or_else(|| {
-                    (!self.indirect && !self.sampled)
-                        .then(|| activity.growing_image(r))
-                        .flatten()
-                })
-            })
-            .flatten()
-            .filter(|(_, e)| match e.operand {
-                Operand::Read | Operand::Write => !self.indirect && !self.sampled,
-                Operand::IndirectRead(..) => self.indirect || self.sampled,
-                Operand::IndirectWrite(..) => self.sampled,
-            });
+        let direct = !self.indirect && !self.sampled;
+        let prior = if self.candidate {
+            match activity.covering_image(r) {
+                None if direct => activity.growing_image(r),
+                other => other,
+            }
+        } else {
+            None
+        }
+        .filter(|(_, e)| match e.operand {
+            Operand::Read | Operand::Write => !self.indirect && !self.sampled,
+            Operand::IndirectRead(..) => self.indirect || self.sampled,
+            Operand::IndirectWrite(..) => self.sampled,
+        });
         let result = match &mut self.staged {
             Some(s) => {
                 s.ranges.push(r);
@@ -215,7 +214,7 @@ impl Operation {
         let stores = args.proof.stores();
         // Do not introduce an initialization solely for a branch that
         // might never execute. Require a definite store to an independently
-        // fresh conflicting owner in this dispatch. A conditional sibling
+        // qualified conflicting owner in this dispatch. A conditional sibling
         // consumes its old allocation even if all its stores are skipped.
         let mut definite = false;
         for s in stores {
@@ -274,7 +273,7 @@ impl Operation {
             // produced an input that is still active. Volumes require the
             // exact load feeding this store. A 2D shader may filter and
             // combine several inputs. Its initialization is independent.
-            let linked = self.images.iter().any(|input| {
+            let linked = self.images.iter().find(|input| {
                 !input.write
                     && store.volume_source.is_none_or(|r| {
                         r == input.row
@@ -286,12 +285,9 @@ impl Operation {
                         .get(&input.range.owner)
                         .is_some_and(|w| w.step == c.earlier.step && w.image == input.image)
             });
-            if !linked {
-                return Err("no still-active input from the preceding possible reader".into());
-            }
-            // Only an explicitly requested invalidation may replace the
-            // lifetime check. A new use racing this observation is caught
-            // at publication. Never infer a conditional store from binding.
+            let input = linked.ok_or("no still-active input from the preceding possible reader")?;
+            // A previously submitted color target needs independent
+            // invalidation. Publication rechecks after the final operand.
             let renewal = !b.image.volume
                 && keep.allocations[&c.next.owner]
                     .submitted
@@ -317,7 +313,14 @@ impl Operation {
                 }
             };
             if grows {
-                keep.require_growth(c.old, c.earlier.image, c.next, b.image, renewal)?;
+                keep.require_growth(
+                    c.old,
+                    c.earlier.image,
+                    c.next,
+                    b.image,
+                    input.range,
+                    renewal,
+                )?;
                 keep.activity.grow_image(c.old, c.next, c.earlier)?;
             } else {
                 keep.activity.initialize_image(c.old, c.next, c.earlier)?;
@@ -577,7 +580,7 @@ pub(super) struct Publication {
 }
 impl Pins {
     pub(in crate::metal::native) fn has_handoffs(&self) -> bool {
-        !self.handoffs.required.is_empty()
+        !self.handoffs.required.is_empty() || !self.growth.is_empty()
     }
     pub(in crate::metal::native) fn publish_placements(
         &mut self,
@@ -593,7 +596,9 @@ impl Pins {
         let depth = self.prepare_depth(queue)?;
         if self.depth_watched() {
             if !complete {
-                return Err("protected placements require a fully tracked native submission".into());
+                return Err(
+                    "protected placements require a fully tracked native submission".into(),
+                );
             }
             if gate.is_none() {
                 *gate = Some(Arc::new(
@@ -655,6 +660,11 @@ impl Pins {
                 .iter()
                 .copied()
                 .chain(self.invalidations.predecessors())
+                .chain(
+                    self.growth
+                        .iter()
+                        .flat_map(|g| [g.before.owner, g.after.owner]),
+                )
             {
                 active.insert(id, Arc::downgrade(&lease));
             }
