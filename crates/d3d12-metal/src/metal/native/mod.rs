@@ -102,6 +102,7 @@ pub(super) struct Plan {
     pub(super) temporal_passes: usize,
     pub(super) has_direct: bool,
     pub(super) has_plain_indirect: bool,
+    pub(super) has_indirect_image_reader: bool,
     pub(super) checks_indirect_images: bool,
     // A possible color reader must follow the last opaque scaler pass,
     // including any split into a new Metal command buffer.

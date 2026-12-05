@@ -1,7 +1,21 @@
 //! Only a complete, tracked indirect operation can supply the last possible
-//! reader. Only the tiled proof can consume it, and only for one destination.
+//! reader. A transfer also needs a tiled proof for the specific destination.
 use super::{Check, Class, Earlier, Kind, Operation, Pins, TileArguments};
 use std::sync::Arc;
+
+impl Check {
+    pub(in crate::metal::native) fn possible_indirect_reader(&self) -> bool {
+        let a = &self.access;
+        a.class == Class::Srv
+            && a.read
+            && !a.write
+            && (a.sampled || a.texel_load)
+            && matches!(a.kind, Kind::Texture2d { component: 9 | 14 })
+            && a.inactive.is_none()
+            && a.mip_guard.is_none()
+            && !a.raster_ordered
+    }
+}
 
 impl Pins {
     // Do not use a guest descriptor as evidence when a private table
@@ -26,13 +40,10 @@ impl Pins {
             let Some(c) = group.iter().find(|c| c.row == b.row) else {
                 continue;
             };
-            let a = &c.access;
-            if !matches!(a.kind, Kind::Texture2d { component: 9 | 14 })
-                || a.inactive.is_some()
-                || a.raster_ordered
-            {
+            if !c.possible_indirect_reader() {
                 continue;
             }
+            let a = &c.access;
             self.activity.remember(
                 b.range,
                 Earlier {

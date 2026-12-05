@@ -142,7 +142,9 @@ fn library(source: Source) -> Result<&'static pipeline::MtlLibrary, String> {
 // An ordinary plain dispatch needs no expansion. Keep it available with
 // older sealed libraries that predate the optional use of this kernel.
 pub(in crate::metal) fn optional_expand() -> Result<Option<&'static super::MtlComputePso>, String> {
-    if pso_cache::utility_library_path().is_some() && bundled()?.is_none() {
+    if bundled()?.is_none()
+        && (precompiled::active().is_some() || pso_cache::is_archive_only_mode())
+    {
         return Ok(None);
     }
     Kernel::Expand.get().map(Some)

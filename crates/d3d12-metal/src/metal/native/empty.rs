@@ -9,15 +9,12 @@ use super::{
     GroupKind, Input, Plan,
 };
 use crate::metal::indirect::{self, KernelParams};
-use dxil_metal::{
-    native_dxil::{Binding, ResourceKind as Kind},
-    DescriptorRangeType as Class, ShaderProducer, ShaderStage,
-};
+use dxil_metal::{native_dxil::ResourceKind as Kind, DescriptorRangeType as Class};
 use objc2_metal::MTLBuffer;
 use std::{mem::offset_of, sync::Arc};
 
 #[repr(C)]
-struct Copy {
+struct Grids {
     params: KernelParams,
     launch: [u32; 3],
     observed: [u32; 3],
@@ -34,14 +31,14 @@ impl Arguments {
         self.buffer.0.gpuAddress() + offset as u64
     }
 
-    fn record(&self) -> *mut Copy {
-        self.buffer.0.contents().cast::<Copy>().as_ptr()
+    fn record(&self) -> *mut Grids {
+        self.buffer.0.contents().cast::<Grids>().as_ptr()
     }
 
     fn copy_to(&self, offset: usize) {
         // Only the current admission owns this private record. Reset both
         // slots on every attempt. A missing or partial copy cannot prove zero.
-        let record = Copy {
+        let record = Grids {
             params: KernelParams {
                 args: self.source,
                 args_out: self.address(offset),
@@ -65,13 +62,13 @@ impl Arguments {
         if !matches!(inputs, [Input::Buffer(_, address, 12)] if address.va() == self.source) {
             return Err("plain dispatch lost its recorded grid".into());
         }
-        self.copy_to(offset_of!(Copy, launch));
+        self.copy_to(offset_of!(Grids, launch));
         keep.empty_arguments.push(self.clone());
         Ok(())
     }
 
     pub(super) fn require_empty(self: &Arc<Self>, keep: &mut Pins, context: String) {
-        self.copy_to(offset_of!(Copy, observed));
+        self.copy_to(offset_of!(Grids, observed));
         keep.reports.push(Box::new(Empty {
             args: self.clone(),
             context,
@@ -96,7 +93,7 @@ impl Report for Empty {
         let context = &self.context;
         let source = self.args.source;
         if p.params.args != source
-            || p.params.args_out != self.args.address(offset_of!(Copy, observed))
+            || p.params.args_out != self.args.address(offset_of!(Grids, observed))
             || p.launch != [0; 3]
             || !no_groups(p.observed)
         {
@@ -116,26 +113,13 @@ impl Report for Empty {
 // later placement walk still checks every original operand and exact view.
 // No shader instruction, payload, grid shape or register predicts emptiness.
 fn candidate(group: &[Check]) -> bool {
+    if !Pins::tracks_images(group, true, true) {
+        return false;
+    }
     let (mut read, mut write, mut list) = (false, false, false);
     for c in group {
         let a = &c.access;
-        if c.producer != ShaderProducer::NativeDxil
-            || c.stage != ShaderStage::Compute
-            || c.axis != super::axis::Use::Ordinary
-            || !matches!(a.binding, Binding::Table { .. })
-            || !c.known_index
-            || a.count != Some(1)
-            || a.index_value.is_some()
-            || a.root_index.is_some()
-            || a.nonuniform
-            || a.atomic
-            || a.counter
-            || a.globally_coherent
-            || a.raster_ordered
-            || a.guarded_index()
-            || a.inactive.is_some()
-            || a.mip_guard.is_some()
-        {
+        if a.raster_ordered || a.inactive.is_some() {
             return false;
         }
         match (a.class, a.kind, a.read, a.write) {
@@ -155,7 +139,7 @@ impl Plan {
         &mut self,
         source: u64,
     ) -> Result<Option<(&'static indirect::MtlComputePso, u64, u64)>, String> {
-        if !self.has_plain_indirect || !self.rays.is_empty() || !registry::strict_native() {
+        if !self.has_indirect_image_reader || !self.rays.is_empty() || !registry::strict_native() {
             return Ok(None);
         }
         let start = self.color_start;
@@ -173,10 +157,10 @@ impl Plan {
         let args = Arc::new(Arguments {
             start,
             source,
-            buffer: Shared::new(size_of::<Copy>())?,
+            buffer: Shared::new(size_of::<Grids>())?,
         });
         let params = args.address(0);
-        let launch = args.address(offset_of!(Copy, launch));
+        let launch = args.address(offset_of!(Grids, launch));
         g.empty = Some(args);
         self.checks_indirect_images = true;
         Ok(Some((kernel, params, launch)))
