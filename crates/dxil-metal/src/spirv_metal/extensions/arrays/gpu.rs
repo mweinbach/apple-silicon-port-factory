@@ -88,29 +88,30 @@ fn checked(cmd: &mut Command) {
     );
 }
 
-fn independent(gpu: &Gpu) -> Vec<u8> {
-    let hlsl = gpu.files.0.join("independent.hlsl");
-    let file = gpu.files.0.join("independent.spv");
-    std::fs::write(&hlsl, include_str!("independent.hlsl")).unwrap();
+fn authored(gpu: &Gpu, source: &str, scalar: bool) -> Vec<u8> {
+    let hlsl = gpu.files.0.join("test.hlsl");
+    let file = gpu.files.0.join("test.spv");
+    std::fs::write(&hlsl, source).unwrap();
+    let mut dxc = Command::new("dxc");
+    let mut val = Command::new("spirv-val");
+    if scalar {
+        dxc.arg("-fvk-use-scalar-layout");
+        val.arg("--scalar-block-layout");
+    }
     checked(
-        Command::new("dxc")
-            .args([
-                "-spirv",
-                "-fspv-target-env=vulkan1.3",
-                "-T",
-                "cs_6_6",
-                "-E",
-                "main",
-            ])
-            .arg(hlsl)
-            .arg("-Fo")
-            .arg(&file),
+        dxc.args([
+            "-spirv",
+            "-fspv-target-env=vulkan1.3",
+            "-T",
+            "cs_6_6",
+            "-E",
+            "main",
+        ])
+        .arg(hlsl)
+        .arg("-Fo")
+        .arg(&file),
     );
-    checked(
-        Command::new("spirv-val")
-            .args(["--target-env", "vulkan1.3"])
-            .arg(&file),
-    );
+    checked(val.args(["--target-env", "vulkan1.3"]).arg(&file));
     std::fs::read(file).unwrap()
 }
 
@@ -132,7 +133,7 @@ fn independent_indices_and_cached_tables() {
         return;
     }
     let gpu = Gpu::new();
-    let spv = independent(&gpu);
+    let spv = authored(&gpu, include_str!("independent.hlsl"), false);
     for optimize in [false, true] {
         let mut opts = selected("main");
         opts.optimize = optimize;
@@ -278,5 +279,140 @@ fn independent_indices_and_cached_tables() {
         }
         assert_eq!(words[32..], [GUARD; 4]);
         eprintln!("8 independent selectors, guarded output, late replacement and fresh cache-only replay passed (optimize {optimize})");
+    }
+}
+
+#[test]
+#[ignore = "DXC, spirv-val, offline Metal tools and a physical Metal 4 device"]
+fn scalar_records_and_per_descriptor_lengths() {
+    use BoundsCheckPolicy::*;
+    let gpu = Gpu::new();
+    let spv = authored(&gpu, include_str!("records.hlsl"), true);
+    for (policy, probe) in [
+        (ReadZeroSkipWrite, false),
+        (Restrict, false),
+        (Unchecked, false),
+        (ReadZeroSkipWrite, true),
+        (Restrict, true),
+    ] {
+        // The final two dispatches probe the selected Metal data bounds
+        // policy alone. They make no claim about unguarded Vulkan OOB data.
+        let mut opts = selected("main");
+        opts.bounds = policy;
+        opts.bindings.slots.insert((1, 0), MetalSlot::Buffer(12));
+        opts.bindings.sizes_buffer = 17;
+        let (lib, shader, t) = gpu.shader(ShaderSource::Spirv(&spv), &opts);
+        let abi = DescriptorArrays::from_reflection(&shader.reflection).unwrap();
+        let packed = abi.tables.iter().find(|t| t.binding == 0).unwrap();
+        assert_eq!(packed.lengths.unwrap().stride, 20);
+        let plan = t.bindings();
+        let direct = plan
+            .resources
+            .iter()
+            .find(|r| r.descriptor_array.is_none())
+            .unwrap();
+        let record = |d: usize, j: usize| {
+            [
+                (d as f32 * 100. + j as f32 + 1.).to_bits(),
+                (-31. - j as f32).to_bits(),
+            ]
+        };
+        let make = |d| {
+            let mut words = vec![GUARD; 4];
+            for j in 0..6 {
+                words.extend([GUARD; 3]);
+                words.extend(record(d, j));
+            }
+            gpu.buffer(&words)
+        };
+        let records = [make(0), make(1)];
+        let index = [[1, 0, 1, if probe { 2 } else { 0 }], [4, 2, 1, 3]];
+        let indices = [gpu.buffer(&index[0]), gpu.buffer(&index[1])];
+        let writes = [gpu.buffer(&[GUARD; 5]), gpu.buffer(&[GUARD; 5])];
+        let output = gpu.buffer(&[GUARD; 36]);
+        let old = [buf(&records[1], 16, 20), buf(&records[0], 16, 20)];
+        // Include a trailing partial record and real allocation canaries.
+        let new = [buf(&records[0], 16, 56), buf(&records[1], 16, 100)];
+        let reads = [buf(&indices[0], 0, 16), buf(&indices[1], 0, 16)];
+        let short = probe && policy == ReadZeroSkipWrite;
+        let stores = [
+            buf(&writes[0], 0, 16),
+            buf(&writes[1], 0, if short { 12 } else { 16 }),
+        ];
+        let bindings = |views| {
+            [
+                binding(1, 0, 6, views),
+                binding(1, 1, 2, &reads),
+                binding(1, 2, 2, &stores),
+            ]
+        };
+        let mut snap = abi.snapshot(&gpu.device, &bindings(&old)).unwrap();
+        let bad = [buf(&records[0], 16, 19), new[1]];
+        assert!(abi.snapshot(&gpu.device, &bindings(&bad)).is_err());
+        assert!(snap.write_sizes(&mut [0]).is_err());
+        let mut words = vec![GUARD; plan.sizes_word_count as usize];
+        let direct_word = direct.runtime_array.unwrap().size_index as usize;
+        words[direct_word] = 128;
+        snap.write_sizes(&mut words).unwrap();
+        assert_eq!(words[direct_word], 128);
+        let sizes = gpu.buffer(&words);
+        let table = gpu.table();
+        unsafe {
+            table.setAddress_atIndex(output.gpuAddress(), direct.slot.index().into());
+            table.setAddress_atIndex(sizes.gpuAddress(), plan.sizes_buffer.unwrap().into());
+            snap.bind(&table);
+        }
+        let resident = gpu
+            .device
+            .newResidencySetWithDescriptor_error(&MTLResidencySetDescriptor::new())
+            .unwrap();
+        let pso = gpu
+            .pipelines
+            .compute_pipeline_from_function(None, &lib, &shader.function_name)
+            .unwrap();
+        gpu.run(&[&output, &sizes], &[], |cb| {
+            let enc = cb.computeCommandEncoder().unwrap();
+            enc.setComputePipelineState(&pso);
+            enc.setArgumentTable(Some(&table));
+            enc.dispatchThreadgroups_threadsPerThreadgroup(line(1), line(8));
+            enc.endEncoding();
+            unsafe { snap.refresh(&gpu.device, &bindings(&new)).unwrap() }
+            snap.add_residency(&resident);
+            resident.commit();
+            cb.useResidencySet(&resident);
+        });
+        let actual =
+            unsafe { std::slice::from_raw_parts(output.contents().as_ptr().cast::<u32>(), 36) };
+        for d in 0..2 {
+            let count = [2, 5][d];
+            let updated = unsafe {
+                std::slice::from_raw_parts(writes[d].contents().as_ptr().cast::<u32>(), 5)
+            };
+            for k in 0..4 {
+                let i = 2 * k + d;
+                let j = index[d][k];
+                let v = if j >= count && policy == ReadZeroSkipWrite {
+                    [0, 0]
+                } else {
+                    record(d, j.min(count - 1) as usize)
+                };
+                assert_eq!(
+                    actual[4 * i..4 * i + 4],
+                    [v[0], v[1], count, j],
+                    "lane {i}, {policy:?}, probe {probe}"
+                );
+                assert_eq!(
+                    updated[k],
+                    if short && i == 7 {
+                        GUARD
+                    } else {
+                        37 + i as u32
+                    }
+                );
+            }
+            assert_eq!(updated[4], GUARD);
+        }
+        assert_eq!(actual[32..], [GUARD; 4]);
+        eprintln!("packed loads, stores, array length and late range updates passed ({policy:?}, data policy probe {probe})");
     }
 }

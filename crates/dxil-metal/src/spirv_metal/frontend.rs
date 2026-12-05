@@ -689,8 +689,18 @@ impl PreparedShader<'_> {
                 ep.name
             ))
         };
-        let (mut msl_source, names) =
-            msl::write_string(module, info, &writer, &pipeline).map_err(|e| fail(e.to_string()))?;
+        let adjusted = if arrays {
+            super::extensions::arrays::writer_module(module)?
+        } else {
+            None
+        };
+        let (mut msl_source, names) = if let Some(ref adjusted) = adjusted {
+            let checked = source.validate(adjusted, options.effective_capabilities(), true)?;
+            msl::write_string(adjusted, &checked, &writer, &pipeline)
+        } else {
+            msl::write_string(module, info, &writer, &pipeline)
+        }
+        .map_err(|e| fail(e.to_string()))?;
         let metal_function_name = match names.entry_point_names.as_slice() {
             [Ok(name)] if !name.is_empty() => name.clone(),
             [Err(e)] => return Err(fail(e.to_string())),

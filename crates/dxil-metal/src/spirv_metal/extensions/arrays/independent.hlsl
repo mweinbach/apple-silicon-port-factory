@@ -6,6 +6,7 @@ struct Params { float4 bias; };
 [[vk::binding(5, 4)]] ConstantBuffer<Params> params[];
 [[vk::binding(0, 0)]] RWStructuredBuffer<float4> output;
 
+[[vk::ext_capability(5306)]] // UniformBufferArrayNonUniformIndexing
 [numthreads(8, 1, 1)]
 void main(uint i : SV_GroupIndex) {
     float4 color = images[NonUniformResourceIndex((i & 1) * 4)].SampleLevel(

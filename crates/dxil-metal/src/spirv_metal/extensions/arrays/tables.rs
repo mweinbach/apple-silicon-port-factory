@@ -30,6 +30,19 @@ pub struct Table {
     pub count: DescriptorCount,
     pub combined: bool,
     pub element: Element,
+    /// For a block ending in a runtime array, the stage size buffer holds
+    /// a device pointer to one visible byte length per descriptor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lengths: Option<Lengths>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Lengths {
+    /// First of two aligned u32 words holding the Metal GPU address.
+    pub size_word: u32,
+    pub offset: u32,
+    pub stride: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,6 +109,11 @@ impl Table {
             count,
             combined: r.combined,
             element,
+            lengths: r.runtime_array.map(|a| Lengths {
+                size_word: a.size_index,
+                offset: a.offset,
+                stride: a.stride,
+            }),
         })
     }
 }
@@ -103,8 +121,18 @@ impl Table {
 impl DescriptorArrays {
     pub(super) fn check_tables(&self) -> Result<(), Error> {
         let mut slots = BTreeSet::new();
+        let mut lengths = BTreeSet::new();
         let mut sources = BTreeMap::new();
         for t in &self.tables {
+            if let Some(a) = t.lengths {
+                if !matches!(t.element, Element::Storage { .. })
+                    || a.stride == 0
+                    || a.size_word % 2 != 0
+                    || !lengths.insert(a.size_word)
+                {
+                    return Err(invalid("invalid descriptor length table"));
+                }
+            }
             if t.buffer >= 31 || !slots.insert(t.buffer) {
                 return Err(invalid("invalid or duplicate argument buffer slot"));
             }
@@ -160,6 +188,18 @@ impl DescriptorArrays {
                     && r["set"] == t.set
                     && r["binding"] == t.binding
                     && r["combined"].as_bool().unwrap_or(false) == t.combined
+                    && match t.lengths {
+                        Some(a) => {
+                            r["size_index"] == a.size_word
+                                && r["array_offset"] == a.offset
+                                && r["array_stride"] == a.stride
+                                && json["sizes_word_count"]
+                                    .as_u64()
+                                    .is_some_and(|n| u64::from(a.size_word) + 2 <= n)
+                                && json["sizes_buffer"].is_u64()
+                        }
+                        None => r["size_index"].is_null(),
+                    }
             }) {
                 return Err(invalid("descriptor table disagrees with reflection"));
             }
