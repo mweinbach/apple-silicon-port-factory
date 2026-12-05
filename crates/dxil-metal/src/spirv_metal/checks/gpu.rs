@@ -822,3 +822,40 @@ fn external_vulkan_draw_parameters_and_nonsemantic_debug() {
             .contains("Omitted non-semantic instruction set NonSemantic.DebugPrintf"));
     }
 }
+
+#[test]
+#[ignore = "requires Metal 4, Xcode Metal tools and spirv-val"]
+fn aggregate_interface_readback() {
+    let gpu = Gpu::new();
+    let vs = bytes(&interface_block(true));
+    let fs = bytes(&interface_block(false));
+    validate_spirv(&vs);
+    validate_spirv(&fs);
+    let mut logical = logical_fragment();
+    let original = bytes(&logical);
+    validate_spirv(&original);
+    spv::logical::lower(&mut logical).unwrap();
+    validate_spirv(&bytes(&logical));
+    let explicit = r#"@fragment fn main(
+        @location(3) a: vec2<f32>, @location(4) b: vec2<f32>,
+        @location(5) c: vec2<f32>, @location(6) d: vec2<f32>,
+        @location(7) @interpolate(flat) e: u32) -> @location(0) vec4<f32> {
+        return vec4(a.x, b.y, c.y * d.x, f32(e));
+    }"#;
+    for optimize in [false, true] {
+        let opts = ShaderOptions {
+            optimize,
+            ..Default::default()
+        };
+        let (lib, v, _) = gpu.shader(ShaderSource::Spirv(&vs), &opts);
+        // Also link against an independently declared scalar/vector consumer.
+        for source in [
+            ShaderSource::Spirv(&fs),
+            ShaderSource::Spirv(&original),
+            ShaderSource::Wgsl(explicit),
+        ] {
+            let f = gpu.shader(source, &opts);
+            draw_texels(&gpu, (&lib, &v), &f, |_, _| [255, 0, 255, 255]);
+        }
+    }
+}
