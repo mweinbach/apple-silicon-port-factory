@@ -199,15 +199,19 @@ pub(super) fn value(ir: &Shader, id: Id) -> Result<String> {
     if matches!(v.data, Data::Result) {
         return Ok(format!("v{id}"));
     }
-    if v.ty == ULONG {
-        return Ok(format!("0x{:016x}ul", ir.bits(id)?));
+    literal(v.ty, ir.bits(id)?)
+}
+
+fn literal(ty: Ty, bits: u64) -> Result<String> {
+    if ty == ULONG {
+        return Ok(format!("0x{bits:016x}ul"));
     }
-    let bits = ir.uint(id)?;
-    Ok(match v.ty {
+    let bits = u32::try_from(bits).map_err(|_| invalid("literal exceeds u32"))?;
+    Ok(match ty {
         BOOL => (bits != 0).to_string(),
         UINT => format!("{bits}u"),
         FLOAT => format!("as_type<float>(0x{bits:08x}u)"),
-        _ => return Err(unsupported(format!("literal {:?}", v.ty))),
+        _ => return Err(unsupported(format!("literal {ty:?}"))),
     })
 }
 

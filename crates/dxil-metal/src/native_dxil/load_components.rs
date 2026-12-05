@@ -22,8 +22,8 @@ pub fn compute_texture_load_components(
         .part(dxbc::FOURCC_DXIL)
         .and_then(crate::bitcode::dxil_part_bitcode)
         .ok_or_else(|| invalid("missing DXIL bitcode"))?;
-    let ir = decode::import(&stream::module(bytes)?, &c, profile)?;
-    let plan = verify::check(&ir, Some(root))?;
+    let mut ir = decode::import(&stream::module(bytes)?, &c, profile)?;
+    let plan = verify::prepare(&mut ir, Some(root))?;
     let mut selected = vec![false; plan.access.len()];
     for (i, a) in plan
         .access

@@ -25,6 +25,9 @@ pub struct NativeTranslation {
     pub producer: ShaderProducer,
     /// Original export, before Metal naming. SM4/5 has one implicit entry.
     pub source_entry: String,
+    /// Source diagnostics for DXIL, including linked functions. Empty for
+    /// other formats. These are independent of the live binding contract.
+    pub phi_refinements: Vec<crate::native_dxil::PhiRefinement>,
     pub bindings: NativeBindings,
     pub msl: String,
     pub reflection: ShaderReflection,
@@ -58,6 +61,7 @@ pub fn translate_native(req: &CompileRequest<'_>) -> Result<NativeTranslation, E
         NativeTranslation {
             producer: ShaderProducer::NativeDxbc,
             source_entry: "main".into(),
+            phi_refinements: vec![],
             bindings: NativeBindings::Dxbc(out.bindings),
             msl: out.msl,
             reflection: out.reflection,
@@ -68,6 +72,7 @@ pub fn translate_native(req: &CompileRequest<'_>) -> Result<NativeTranslation, E
         NativeTranslation {
             producer: ShaderProducer::NativeDxil,
             source_entry: out.source_entry,
+            phi_refinements: out.phi_refinements,
             bindings: NativeBindings::Dxil(out.access),
             msl: out.msl,
             reflection: out.reflection,

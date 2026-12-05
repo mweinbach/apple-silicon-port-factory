@@ -201,12 +201,14 @@ pub(super) fn translate(
     let (plan, mut optimizations) = super::lower(&mut ir, req, passes, dumps.as_deref_mut())?;
     let t = ir.tessellation.as_ref().unwrap();
     let mut access = plan.access.clone();
+    let mut phi_refinements: Vec<_> = ir.refined.values().cloned().collect();
     let mut resources = plan.locations();
     let (stage, msl, info) = if let Some(mut pc) = patch {
         decode::check_profile(&pc, module, c, profile, flags)
             .map_err(|e| e.at("patch constant"))?;
         let (pc_plan, changes) =
             super::lower(&mut pc, req, passes, dumps).map_err(|e| e.at("patch constant"))?;
+        phi_refinements.extend(pc.refined.values().cloned());
         optimizations.extend(changes.into_iter().map(|mut change| {
             change.reason = format!("patch constant {}: {}", pc.entry, change.reason);
             change
@@ -235,6 +237,7 @@ pub(super) fn translate(
         access,
         optimizations,
         source_entry: ir.entry,
+        phi_refinements,
         reflection: ShaderReflection {
             stage,
             function_name: name.to_owned(),

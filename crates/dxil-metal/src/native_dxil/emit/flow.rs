@@ -21,11 +21,19 @@ fn copies(out: &mut String, ir: &Shader, from: usize, to: usize) -> Result<()> {
             .position(|&b| b == from)
             .ok_or_else(|| invalid("missing phi edge"))?;
         let id = i.result.unwrap();
-        if ir.undef(i.args[index]) {
+        let input = i.args[index];
+        let rhs = if let Some(choice) = ir.refined.get(&input) {
+            // Snapshot along with the other incoming operands, including on
+            // back edges. A sibling may still need this destination's old bits.
+            writeln!(out, "// Explicit undef for v{id} on edge {from} -> {to}.").unwrap();
+            super::literal(ir.ty(input)?, choice.bits)?
+        } else if ir.undef(input) {
             writeln!(out, "// v{id} is unobserved on this edge (verified undef).").unwrap();
             continue;
-        }
-        writeln!(out, "const auto next{id} = {};", value(ir, i.args[index])?).unwrap();
+        } else {
+            value(ir, input)?
+        };
+        writeln!(out, "const auto next{id} = {rhs};").unwrap();
         ids.push(id);
     }
     for id in ids {

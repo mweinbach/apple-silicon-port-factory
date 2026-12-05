@@ -1,15 +1,32 @@
 //! Compare both native paths and the compatibility producer independently
 //! against every expected word, including skipped groups and trailing guards.
-use super::super::defined::{CARRY, PICK, PUBLISH, TINT};
+use super::super::defined::{CARRY, OPEN_FLAGS, OPEN_SELECTOR, PICK, PUBLISH, TINT};
 use super::*;
 
 const SENTINEL: u32 = 0xcdcd_cdcd;
 
 fn check(g: &Gpu, shader: &[u8], groups: u32, input: &[u32], expected: &[u32], reference: bool) {
     let rs = guard_root();
+    dispatch(
+        g,
+        g.kernels(shader, &rs, reference),
+        groups,
+        input,
+        expected,
+    );
+}
+
+fn dispatch(
+    g: &Gpu,
+    kernels: impl IntoIterator<Item = Kernel>,
+    groups: u32,
+    input: &[u32],
+    expected: &[u32],
+) {
+    let rs = guard_root();
     let l = rs.layout();
     let src = g.buffer(&bytes(input));
-    for k in g.kernels(shader, &rs, reference) {
+    for k in kernels {
         let out = g.buffer(&bytes(&vec![SENTINEL; expected.len() + 8]));
         let table = g.table(&[
             Slot::buffer(src.gpuAddress(), src.length() as u64),
@@ -23,6 +40,63 @@ fn check(g: &Gpu, shader: &[u8], groups: u32, input: &[u32], expected: &[u32], r
         assert_eq!(&got[..expected.len()], expected);
         assert_eq!(got[expected.len()..], [SENTINEL; 8]);
     }
+}
+
+fn open_cases(exceptional: bool, mut run: impl FnMut(&[u8], &[u32], &[u32])) {
+    let mut modes = [0., 1., 2., 1., 2., 0., 1., 2.];
+    if exceptional {
+        modes[3..].copy_from_slice(&[3., -1., f32::INFINITY, f32::NAN, -0.]);
+    }
+    let mut input = modes.map(f32::to_bits).to_vec();
+    input.extend([10., -6., 17.].map(f32::to_bits));
+    let expected = modes.map(|x| {
+        let v = if x == 0. {
+            5.
+        } else if x == 1. {
+            -3.
+        } else if x == 2. {
+            8.5
+        } else {
+            0.
+        };
+        f32::to_bits(v)
+    });
+    run(OPEN_SELECTOR, &input, &expected);
+
+    let mut flags = [0, 1, 2, 5, 8, 9, 10, 13];
+    if exceptional {
+        flags[3] = 3;
+        flags[7] = u32::MAX;
+    }
+    let mut input = flags.to_vec();
+    input.extend((0..8).map(|n| ((n + 1) as f32 * 2.).to_bits()));
+    let expected = std::array::from_fn::<_, 8, _>(|n| match flags[n] & 3 {
+        1 => ((n + 1) as f32).to_bits(),
+        3 => 0.0f32.to_bits(), // still a store, distinct from the sentinel
+        _ => SENTINEL,
+    });
+    run(OPEN_FLAGS, &input, &expected);
+}
+
+#[test]
+#[ignore = "requires physical Metal 4 and Xcode Metal tools"]
+fn refined_selectors_and_disk_cache() {
+    let g = Gpu::new();
+    open_cases(true, |shader, input, expected| {
+        check(&g, shader, 1, input, expected, false);
+        super::super::selections::replay_cache(&[(shader, guard_root())], |hit| {
+            dispatch(&g, [g.metallib(hit)], 1, input, expected);
+        });
+    });
+}
+
+#[test]
+#[ignore = "requires physical Metal 4 and the compatibility producer"]
+fn compare_only_defined_selector_paths() {
+    let g = Gpu::new();
+    open_cases(false, |shader, input, expected| {
+        check(&g, shader, 1, input, expected, true);
+    });
 }
 
 fn run(reference: bool) {

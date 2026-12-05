@@ -1,13 +1,35 @@
-//! A missing phi input is legal only if it cannot affect an observation.
+//! Prove unobserved phi inputs first. For legal scalar inputs that may be
+//! observed, record a choice only on the original incoming edge.
 //! Follow copies on their actual incoming edges, including back edges. Each
 //! new phi starts an independent proof. Facts about one dynamic instance of
 //! an SSA definition must never leak into a later iteration.
 //! See docs/design/NATIVE_DXIL_DEFINEDNESS.md for the limits and test cases.
-use super::{arrays::Bounds, cfg, ir::*, memory::Access, unsupported, Result};
+use super::{
+    arrays::Bounds, bindings::Plan, cfg, invalid, ir::*, memory::Access, unsupported, Result,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod edge;
+mod safety;
 mod shared;
+
+/// One explicit LLVM undef operand for which non-observation was not
+/// proved. Locations and IDs refer to the imported scalar SSA before
+/// optional passes. Repeated switch edges share one choice. The reason
+/// names a conservative observation, which a given invocation may avoid.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PhiRefinement {
+    pub entry: String,
+    pub block: usize,
+    pub instruction: usize,
+    pub phi: usize,
+    pub predecessor: usize,
+    /// LLVM scalar spelling (i1, i32, i64 or float).
+    pub ty: &'static str,
+    /// Exact bits assigned when taking this edge.
+    pub bits: u64,
+    pub reason: String,
+}
 
 #[derive(Default)]
 pub(super) struct Proof {
@@ -90,25 +112,39 @@ fn transports(i: &Inst) -> bool {
     )
 }
 
-pub(super) fn verify(ir: &Shader) -> Result<Proof> {
+/// A transfer is identified by the predecessor and the destination SSA
+/// result. Several missing inputs may reach a shared suffix, even a cycle.
+/// Propagate failures backwards to *all* roots. A visited suffix alone is
+/// never proof of non-observation.
+type Edge = (usize, Id);
+
+fn analyze(ir: &Shader) -> Result<(Proof, Vec<PhiRefinement>)> {
     let mut proof = Proof::default();
-    let mut edges = vec![];
+    let mut roots = Vec::new();
+    let mut unique = BTreeSet::new();
     for (b, block) in ir.blocks.iter().enumerate() {
         for i in &block.code {
             let Op::Phi(pred) = &i.op else { break };
             for (&p, &v) in pred.iter().zip(&i.args) {
-                if ir.undef(v) {
-                    edges.push((p, b, i));
+                if !ir.undef(v) {
+                    continue;
+                }
+                let id = i.result.ok_or_else(|| invalid("void phi").at(i.loc))?;
+                if let Some(choice) = ir.refined.get(&v) {
+                    // Block numbers can change after pruning. Result IDs cannot.
+                    if choice.phi != id || ir.ty(v)? != ir.ty(id)? {
+                        return Err(invalid("misplaced phi refinement").at(i.loc));
+                    }
+                } else if unique.insert((p, id)) {
+                    roots.push((p, b, i));
                 }
             }
         }
     }
-    if edges.is_empty() {
-        return Ok(proof);
+    if roots.is_empty() {
+        return Ok((proof, vec![]));
     }
-    // Charge every new transfer, not just explicit undef operands. A cycle
-    // needs one visit per (incoming edge, result). A finite observation
-    // would be reachable from at least one of those visits.
+    // Charge every distinct transfer, including loop-carried uses.
     let mut work = ir.values.len().saturating_add(ir.blocks.len());
     for block in &ir.blocks {
         work = work.saturating_add(block.exit.targets().len());
@@ -117,49 +153,139 @@ pub(super) fn verify(ir: &Shader) -> Result<Proof> {
         }
     }
     let mut remaining = 16_000_000 / work;
-    if edges.len() > remaining {
+    if roots.len() > remaining {
         return Err(unsupported("guarded phi analysis budget"));
     }
     let graph = Graph::new(ir)?;
-    let mut checked = BTreeSet::new();
-    for (p, b, i) in edges {
+    let mut pending = vec![];
+    for &(p, b, i) in &roots {
         let id = i.result.unwrap();
         if graph.position[p] == usize::MAX {
             continue;
         }
         if super::wave::leader_input(ir, &graph.defs, p, b, i) {
             proof.leader_only.insert(id);
+        } else {
+            pending.push((p, b, id));
+        }
+    }
+    let mut checked = BTreeSet::new();
+    let mut parents = BTreeMap::<Edge, Vec<Edge>>::new();
+    let mut observations = Vec::new();
+    while let Some((from, to, value)) = pending.pop() {
+        let edge = (from, value);
+        if !checked.insert(edge) {
             continue;
         }
-        let mut pending = vec![(p, b, id)];
-        while let Some((from, to, value)) = pending.pop() {
-            if !checked.insert((from, value)) {
-                continue;
-            }
-            remaining = remaining
-                .checked_sub(1)
-                .ok_or_else(|| unsupported("guarded phi analysis budget").at(i.loc))?;
-            let flow = edge::Flow::new(&graph, from, to);
-            let copied = flow
-                .follow(&graph, value, &mut pending, &mut proof)
-                .map_err(|why| {
-                    let via = if value == id && from == p {
-                        String::new()
-                    } else {
-                        format!(" via phi %{value} from block {from}")
-                    };
-                    unsupported(format!(
-                        "possibly live undef for phi %{id} from block {p} (may reach {why}{via})"
-                    ))
-                    .at(i.loc)
-                })?;
-            // Only the explicit undef edge omits a copy. Every subsequent
-            // transfer in this chain reads a real SSA operand and assigns
-            // its destination, including on a back edge.
-            if copied && (from, value) == (p, id) {
+        remaining = remaining
+            .checked_sub(1)
+            .ok_or_else(|| unsupported("guarded phi analysis budget"))?;
+        let first = pending.len();
+        match edge::Flow::new(&graph, from, to).follow(&graph, value, &mut pending, &mut proof) {
+            Ok(true) if unique.contains(&edge) => {
                 proof.carried.insert(value);
+            }
+            Ok(_) => (),
+            Err(why) => observations.push((edge, why)),
+        }
+        for &(p, _, id) in &pending[first..] {
+            parents.entry((p, id)).or_default().push(edge);
+        }
+    }
+    let mut reaches = BTreeMap::new();
+    for (index, &(edge, _)) in observations.iter().enumerate() {
+        let mut stack = vec![edge];
+        while let Some(e) = stack.pop() {
+            if let std::collections::btree_map::Entry::Vacant(slot) = reaches.entry(e) {
+                slot.insert(index);
+                stack.extend(parents.remove(&e).unwrap_or_default());
             }
         }
     }
+    let mut choices = vec![];
+    for (p, b, i) in roots {
+        let id = i.result.unwrap();
+        let Some(&n) = reaches.get(&(p, id)) else {
+            continue;
+        };
+        let ((from, value), why) = &observations[n];
+        let via = if (*from, *value) == (p, id) {
+            String::new()
+        } else {
+            format!(" via phi %{value} from block {from}")
+        };
+        let ty = match ir.ty(id)? {
+            BOOL => "i1",
+            UINT => "i32",
+            ULONG => "i64",
+            FLOAT => "float",
+            _ => return Err(unsupported("non-scalar undef phi input").at(i.loc)),
+        };
+        choices.push(PhiRefinement {
+            entry: ir.entry.clone(),
+            block: b,
+            instruction: i.loc.instruction,
+            phi: id,
+            predecessor: p,
+            ty,
+            bits: 0,
+            reason: format!(
+                "{}: possibly live undef for phi %{id} from block {p} (may reach {why}{via})",
+                i.loc
+            ),
+        });
+    }
+    Ok((proof, choices))
+}
+
+pub(super) fn verify(ir: &Shader) -> Result<Proof> {
+    let (proof, choices) = analyze(ir)?;
+    if let Some(edge) = choices.first() {
+        return Err(unsupported(&edge.reason));
+    }
     Ok(proof)
+}
+
+/// LLVM 3.7 allows a particular bit pattern at a use of undef. DXC permits
+/// this operand on PHIs. Never mutate a shared constant (it can also denote
+/// absent intrinsic operands), or feed the choice to any proof as a fact.
+pub(super) fn refine(ir: &mut Shader, plan: &Plan) -> Result<()> {
+    let (_, choices) = analyze(ir)?;
+    if choices.is_empty() {
+        return Ok(());
+    }
+    safety::check(ir, plan, &choices)?;
+    for choice in choices {
+        let ty = ir.ty(choice.phi)?;
+        let i = ir.blocks[choice.block]
+            .code
+            .get_mut(choice.instruction)
+            .ok_or_else(|| invalid("missing instruction for refinement"))?;
+        let Op::Phi(pred) = &i.op else {
+            return Err(invalid("missing phi for refinement"));
+        };
+        let fresh = ir.values.len();
+        let mut found = false;
+        for (&p, v) in pred.iter().zip(&mut i.args) {
+            if p == choice.predecessor {
+                if i.result != Some(choice.phi)
+                    || ir.values[*v].ty != ty
+                    || !matches!(ir.values[*v].data, Data::Undef)
+                {
+                    return Err(invalid("expected explicit typed undef phi operand").at(i.loc));
+                }
+                *v = fresh;
+                found = true;
+            }
+        }
+        if !found {
+            return Err(invalid("missing predecessor for refinement").at(i.loc));
+        }
+        ir.values.push(Value {
+            ty,
+            data: Data::Undef,
+        });
+        ir.refined.insert(fresh, choice);
+    }
+    Ok(())
 }
