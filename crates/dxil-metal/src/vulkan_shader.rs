@@ -12,8 +12,10 @@ use spirv::{ExecutionModel, Op};
 use std::collections::{HashMap, HashSet};
 
 mod msl;
+mod direct;
 mod request;
 pub use msl::{compile_moltenvk_msl, Buffer, BufferKind, MoltenVkLayout, MoltenVkMsl};
+pub use direct::{compile_program, driver_bindings};
 pub use request::*;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
