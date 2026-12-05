@@ -108,9 +108,11 @@ fn capture(phase: &str) {
                 "recording discarded without successful submission",
             ),
             "hole" => (Case::Hole, "disagree with the recorded write"),
-            "failed" => (Case::Failed, "null texture ID"),
+            // A tracked failed write is rejected before texture lookup.
+            // A successfully created null UAV has its own passing case.
+            "failed" => (Case::Failed, "D3D descriptor creation failed"),
             "hole-gap" => (Case::HoleGap, "disagree with the recorded write"),
-            "failed-gap" => (Case::FailedGap, "null texture ID"),
+            "failed-gap" => (Case::FailedGap, "D3D descriptor creation failed"),
             "untracked" => (Case::Untracked, "original tracked writes"),
             "changed" => (Case::ReplaceNull, "D3D description changed"),
             "changed-gap" => (Case::ReplaceGap, "D3D description changed"),
@@ -127,6 +129,11 @@ fn capture(phase: &str) {
     } else {
         let e = capture.unwrap_err();
         assert!(e.contains(error), "{phase}: {e}");
+        if matches!(phase, "failed" | "failed-gap") {
+            let register = if phase == "failed" { 4 } else { 1 };
+            let slot = format!("class: Uav, space: 0, register: {register},");
+            assert!(e.contains(&slot), "{phase}: {e}");
+        }
         assert!(!file.exists());
     }
 }
