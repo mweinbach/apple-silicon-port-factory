@@ -1124,6 +1124,26 @@ fn metal_backend_indirect_args_remap_embedded_gpu_vas() {
 }
 
 #[test]
+fn bench_checks_each_submitted_timestamp_pair() {
+    use crate::metal_backend::checked_bench_pair;
+
+    assert_eq!(checked_bench_pair((2, 3), 42, 42, 51).unwrap(), (42, 51));
+    assert_eq!(checked_bench_pair((2, 3), 42, 42, 42).unwrap(), (42, 42));
+    for (early, start, end) in [
+        (100, 100, 9), // Reversed by 91 ticks on a failing physical run.
+        (0, 0, 0),
+        (0, 0, 42),
+        (42, 42, 0),
+        (42, 42, u64::MAX),
+        (0, 42, 51),
+        (41, 42, 51),
+    ] {
+        let err = checked_bench_pair((2, 3), early, start, end).unwrap_err();
+        assert!(err.contains("slots (2, 3)") && err.contains(&format!("end={end}")), "{err}");
+    }
+}
+
+#[test]
 fn metal_backend_bench_recycles_timestamp_batches_and_reports_overflow() {
     if !metal_ready() {
         return;
@@ -1153,6 +1173,27 @@ fn metal_backend_bench_recycles_timestamp_batches_and_reports_overflow() {
         msg.contains("timestamp") && (msg.contains("overflow") || msg.contains("capacity")),
         "unexpected error message: {msg}"
     );
+
+    // Occupy the direct heap budget so both markers use the pooled scratch
+    // and shared backing buffer path, including reuse across batch boundaries.
+    use d3d12_metal::metal::query::{heap_type::TIMESTAMP, QueryHeap};
+    let mut held = Vec::new();
+    while held.len() < 32 {
+        let heap = QueryHeap::new(TIMESTAMP, 2).unwrap();
+        let staged = heap.is_staged_timestamp();
+        held.push(heap);
+        if staged {
+            break;
+        }
+    }
+    assert!(held.last().unwrap().is_staged_timestamp());
+    let (staged, mut backend) = bench::run_bench_with_timer_capacity(&trace, &opts, 6).unwrap();
+    assert!(staged.failures.is_empty(), "{staged}");
+    assert_eq!(staged.gpu_busy.samples.len(), opts.iterations);
+    assert!(staged.gpu_busy.min_ms > 0.0, "{staged}");
+    backend.invalidate_first_bench_start();
+    let err = backend.resolve_bench_gpu_busy_ms(&[(0, 1)]).unwrap_err();
+    assert!(err.contains("start=0"), "{err}");
 }
 
 #[test]
@@ -1707,7 +1748,7 @@ fn metal_backend_bench_instruments_already_open_list_with_zero_warmup() {
 
     let trace = w.into_inner();
     let opts = bench::BenchOptions { iterations: 1, warmup: 0, until: None };
-    let (rep, _backend) = bench::run_bench(&trace, &opts).unwrap();
+    let (rep, mut backend) = bench::run_bench(&trace, &opts).unwrap();
     assert!(rep.failures.is_empty(), "{rep}");
     assert_eq!(rep.gpu_busy.samples.len(), 1);
     assert!(
@@ -1715,6 +1756,9 @@ fn metal_backend_bench_instruments_already_open_list_with_zero_warmup() {
         "expected positive gpu_busy_ms for already-open list with warmup=0, got {}:\n{rep}",
         rep.gpu_busy.samples[0]
     );
+    // The only work here is a whole-target clear, which can be deferred to Close.
+    let img = backend.capture_frame().unwrap();
+    assert_eq!(pixel_at(&img, 64, 64), [51, 102, 153]);
 }
 
 #[test]
@@ -1912,6 +1956,7 @@ fn metal_backend_bench_measures_copy_queue_work() {
         return;
     }
     use crate::bench;
+    use d3d12_metal::metal::query::{heap_type::COPY_QUEUE_TIMESTAMP, query_type::TIMESTAMP};
     use d3d12_metal::types::{dim, heap_type, CommandQueueDesc, HeapProperties, ResourceDesc};
 
     fn bytes_of<T: Copy>(v: &T) -> &[u8] {
@@ -1924,6 +1969,7 @@ fn metal_backend_bench_measures_copy_queue_work() {
     const L_COPY: u64 = 0xd300;
     const SRC: u64 = 0xd400;
     const DST: u64 = 0xd401;
+    const QUERIES: u64 = 0xd500;
     const SZ: usize = 8 * 1024 * 1024;
 
     let qd_copy = CommandQueueDesc { Type: 3, ..Default::default() }; // D3D12_COMMAND_LIST_TYPE_COPY
@@ -1940,34 +1986,58 @@ fn metal_backend_bench_measures_copy_queue_work() {
         ..Default::default()
     };
     let payload = vec![0x7Eu8; SZ];
+    let dst_desc = ResourceDesc { Width: SZ as u64 + 16, ..bdesc };
     let lists = [L_COPY];
 
     let mut w = Writer::new(Vec::new()).unwrap();
     w.write(&Call::CreateDevice { device: D, feature_level: 0xc200 }, 0).unwrap();
     w.write(&Call::CreateCommandQueue { device: D, queue: Q_COPY, desc: bytes_of(&qd_copy) }, 0).unwrap();
     w.write(&Call::CreateCommandAllocator { device: D, allocator: A_COPY, list_type: 3 }, 0).unwrap();
-    w.write(&Call::CreateCommittedResource { device: D, resource: SRC, heap_properties: bytes_of(&hp_up), heap_flags: 0, desc: bytes_of(&bdesc), initial_state: 0, clear_value: None, gpu_va: 0x4_e000_0000 }, 0).unwrap();
-    w.write(&Call::CreateCommittedResource { device: D, resource: DST, heap_properties: bytes_of(&hp_rb), heap_flags: 0, desc: bytes_of(&bdesc), initial_state: 0, clear_value: None, gpu_va: 0x4_e100_0000 }, 0).unwrap();
+    w.write(&Call::CreateCommittedResource { device: D, resource: SRC, heap_properties: bytes_of(&hp_up), heap_flags: 0, desc: bytes_of(&bdesc), initial_state: 0xac3, clear_value: None, gpu_va: 0x4_e000_0000 }, 0).unwrap();
+    w.write(&Call::CreateCommittedResource { device: D, resource: DST, heap_properties: bytes_of(&hp_rb), heap_flags: 0, desc: bytes_of(&dst_desc), initial_state: 0x400, clear_value: None, gpu_va: 0x4_e100_0000 }, 0).unwrap();
+    w.write(&Call::CreateQueryHeap { device: D, heap: QUERIES, desc: bytes_of(&[COPY_QUEUE_TIMESTAMP, 2, 0]) }, 0).unwrap();
     w.write(&Call::WriteResource { resource: SRC, subresource: 0, offset: 0, data: &payload }, 0).unwrap();
     w.write(&Call::CreateCommandList { device: D, list: L_COPY, list_type: 3, allocator: 0, initial_pso: 0 }, 0).unwrap();
     // Copy-queue-only frame body (16 x 8 MiB = 128 MiB so every iteration spans many GPU ticks):
     w.write(&Call::Reset { list: L_COPY, allocator: A_COPY, pso: 0 }, 0).unwrap();
-    for _ in 0..16 {
+    for i in 0..16 {
         w.write(&Call::CopyBufferRegion { list: L_COPY, dst: DST, dst_offset: 0, src: SRC, src_offset: 0, size: SZ as u64 }, 0).unwrap();
+        if i == 0 || i == 15 {
+            let index = if i == 0 { 0 } else { 1 };
+            w.write(&Call::EndQuery { list: L_COPY, heap: QUERIES, query_type: TIMESTAMP, index }, 0).unwrap();
+        }
     }
+    w.write(&Call::ResolveQueryData { list: L_COPY, heap: QUERIES, query_type: TIMESTAMP, start: 0, count: 2, dst: DST, dst_offset: SZ as u64 }, 0).unwrap();
     w.write(&Call::Close { list: L_COPY }, 0).unwrap();
     w.write(&Call::ExecuteCommandLists { queue: Q_COPY, lists: U64s::from_slice(&lists) }, 0).unwrap();
     w.write(&Call::FrameEnd { frame: 0 }, 0).unwrap();
 
     let trace = w.into_inner();
     let opts = bench::BenchOptions { iterations: 4, warmup: 2, until: None };
-    let (rep, backend) = bench::run_bench(&trace, &opts).unwrap();
+    let (rep, mut backend) = bench::run_bench(&trace, &opts).unwrap();
     assert!(rep.failures.is_empty(), "{rep}");
     assert_eq!(rep.gpu_busy.samples.len(), 4);
     assert_eq!(backend.gpu_timer_pair_count(), 4, "Copy queue command lists must register timestamp pairs");
-    assert!(rep.gpu_busy.max_ms > 0.0, "expected positive copy-queue gpu_busy_ms:\n{rep}");
-    let dst = backend.resource(DST).unwrap().shared_slice(0, SZ).unwrap();
-    assert!(dst.iter().all(|&b| b == 0x7E));
+    assert!(rep.gpu_busy.min_ms > 0.0, "expected positive copy-queue gpu_busy_ms:\n{rep}");
+
+    // A released queue must not turn previously submitted measurements into zeros.
+    let release = Record { index: 0, thread: 0, t_ns: 0, call: Call::Release { object: Q_COPY } };
+    backend.call(&release, &Objects::default()).unwrap();
+    assert!(backend.primary_queue().is_none());
+    let again = backend.resolve_bench_gpu_busy_ms(&[(0, 1), (1, 2), (2, 3), (3, 4)]).unwrap();
+    assert_eq!(again, rep.gpu_busy.samples);
+
+    // The last iteration overwrote the two guest queries. Relaxed timestamps
+    // can coincide, but both must lie inside the measured list interval.
+    let pairs = backend.resolved_gpu_timer_pairs().unwrap();
+    let (start, end) = pairs[3];
+    let dst = backend.resource(DST).unwrap().shared_slice(0, SZ + 16).unwrap();
+    assert_eq!(dst.len(), SZ + 16);
+    assert!(dst[..SZ].iter().all(|&b| b == 0x7E));
+    for bytes in dst[SZ..].chunks_exact(8) {
+        let tick = u64::from_ne_bytes(bytes.try_into().unwrap());
+        assert!((start..=end).contains(&tick), "guest tick {tick} outside [{start}, {end}]");
+    }
 }
 
 #[test]
@@ -1990,6 +2060,9 @@ fn metal_backend_bench_ignores_unsubmitted_closed_command_list() {
     const SRC: u64 = 0xe400;
     const DST: u64 = 0xe401;
     const SZ: usize = 4 * 1024 * 1024;
+    const COPIES: usize = 8;
+    const MARKER: u64 = (COPIES * SZ) as u64;
+    const UNTOUCHED: [u8; 8] = [0xa5; 8];
 
     let qd = CommandQueueDesc { Type: 0, ..Default::default() };
     let hp_up = HeapProperties { Type: heap_type::UPLOAD, ..Default::default() };
@@ -2005,36 +2078,81 @@ fn metal_backend_bench_ignores_unsubmitted_closed_command_list() {
         ..Default::default()
     };
     let payload = vec![0x42u8; SZ];
+    let dst_desc = ResourceDesc { Width: MARKER + SZ as u64, ..bdesc };
     let used = [L_USED];
 
     let mut w = Writer::new(Vec::new()).unwrap();
     w.write(&Call::CreateDevice { device: D, feature_level: 0xc200 }, 0).unwrap();
     w.write(&Call::CreateCommandQueue { device: D, queue: Q, desc: bytes_of(&qd) }, 0).unwrap();
     w.write(&Call::CreateCommandAllocator { device: D, allocator: A, list_type: 0 }, 0).unwrap();
-    w.write(&Call::CreateCommittedResource { device: D, resource: SRC, heap_properties: bytes_of(&hp_up), heap_flags: 0, desc: bytes_of(&bdesc), initial_state: 0, clear_value: None, gpu_va: 0x4_f000_0000 }, 0).unwrap();
-    w.write(&Call::CreateCommittedResource { device: D, resource: DST, heap_properties: bytes_of(&hp_rb), heap_flags: 0, desc: bytes_of(&bdesc), initial_state: 0, clear_value: None, gpu_va: 0x4_f100_0000 }, 0).unwrap();
+    w.write(&Call::CreateCommittedResource { device: D, resource: SRC, heap_properties: bytes_of(&hp_up), heap_flags: 0, desc: bytes_of(&bdesc), initial_state: 0xac3, clear_value: None, gpu_va: 0x4_f000_0000 }, 0).unwrap();
+    w.write(&Call::CreateCommittedResource { device: D, resource: DST, heap_properties: bytes_of(&hp_rb), heap_flags: 0, desc: bytes_of(&dst_desc), initial_state: 0x400, clear_value: None, gpu_va: 0x4_f100_0000 }, 0).unwrap();
     w.write(&Call::WriteResource { resource: SRC, subresource: 0, offset: 0, data: &payload }, 0).unwrap();
+    for offset in [0, MARKER] {
+        w.write(&Call::WriteResource { resource: DST, subresource: 0, offset, data: &UNTOUCHED }, 0).unwrap();
+    }
     w.write(&Call::CreateCommandList { device: D, list: L_USED, list_type: 0, allocator: 0, initial_pso: 0 }, 0).unwrap();
     w.write(&Call::CreateCommandList { device: D, list: L_DISCARDED, list_type: 0, allocator: 0, initial_pso: 0 }, 0).unwrap();
     // Frame records L_DISCARDED and closes it without ever submitting it, plus submits L_USED.
     w.write(&Call::Reset { list: L_DISCARDED, allocator: A, pso: 0 }, 0).unwrap();
-    w.write(&Call::CopyBufferRegion { list: L_DISCARDED, dst: DST, dst_offset: 0, src: SRC, src_offset: 0, size: SZ as u64 }, 0).unwrap();
+    w.write(&Call::CopyBufferRegion { list: L_DISCARDED, dst: DST, dst_offset: MARKER, src: SRC, src_offset: 0, size: SZ as u64 }, 0).unwrap();
     w.write(&Call::Close { list: L_DISCARDED }, 0).unwrap();
     w.write(&Call::Reset { list: L_USED, allocator: A, pso: 0 }, 0).unwrap();
-    for _ in 0..8 {
-        w.write(&Call::CopyBufferRegion { list: L_USED, dst: DST, dst_offset: 0, src: SRC, src_offset: 0, size: SZ as u64 }, 0).unwrap();
+    for i in 0..COPIES {
+        w.write(&Call::CopyBufferRegion { list: L_USED, dst: DST, dst_offset: (i * SZ) as u64, src: SRC, src_offset: 0, size: SZ as u64 }, 0).unwrap();
     }
     w.write(&Call::Close { list: L_USED }, 0).unwrap();
+    let before_submit = w.records() - 1;
     w.write(&Call::ExecuteCommandLists { queue: Q, lists: U64s::from_slice(&used) }, 0).unwrap();
     w.write(&Call::FrameEnd { frame: 0 }, 0).unwrap();
 
     let trace = w.into_inner();
     let opts = bench::BenchOptions { iterations: 3, warmup: 1, until: None };
-    let (rep, backend) = bench::run_bench(&trace, &opts).unwrap();
+    let (rep, mut backend) = bench::run_bench(&trace, &opts).unwrap();
     assert!(rep.failures.is_empty(), "{rep}");
-    // Only the 3 submitted L_USED recordings should be counted as timestamp pairs (not L_DISCARDED).
     assert_eq!(backend.gpu_timer_pair_count(), 3);
-    assert!(rep.gpu_busy.max_ms > 0.0 && rep.gpu_busy.max_ms < 1000.0, "{rep}");
+    let pairs = backend.resolved_gpu_timer_pairs().unwrap();
+    assert_eq!(rep.gpu_busy.samples.len(), 3);
+    let hz = d3d12_metal::metal::query::hardware_timestamp_frequency().unwrap() as f64;
+    for (&ms, &(start, end)) in rep.gpu_busy.samples.iter().zip(&pairs) {
+        assert!(end > start && ms > 0.0 && ms < 1000.0, "ticks {pairs:?}, {rep}");
+        assert_eq!(ms, (end - start) as f64 / hz * 1000.0);
+    }
+    let dst = backend.resource(DST).unwrap();
+    for i in 0..COPIES {
+        assert!(dst.shared_slice((i * SZ) as u64, SZ).unwrap() == payload, "copy {i}");
+    }
+    assert_eq!(dst.shared_slice(MARKER, 8).unwrap(), UNTOUCHED);
+
+    // Invalidate through the first submitted start. Its end and the two later
+    // pairs remain valid. One missing counter must still fail the whole batch.
+    backend.invalidate_first_bench_start();
+    let err = backend.resolve_bench_gpu_busy_ms(&[(0, 3)]).unwrap_err();
+    assert!(err.contains(&format!("start=0, end={}", pairs[0].1)), "{err}");
+
+    // Stop at Close on both lists. Neither the copies nor their timestamps may run.
+    let opts = bench::BenchOptions { iterations: 1, warmup: 0, until: Some(before_submit) };
+    let (empty, mut backend) = bench::run_bench(&trace, &opts).unwrap();
+    assert!(empty.failures.is_empty(), "{empty}");
+    assert_eq!(backend.gpu_timer_used_slots(), 4);
+    assert_eq!(backend.gpu_timer_pair_count(), 0);
+    assert_eq!(empty.gpu_busy.samples, [0.0]);
+    let dst = backend.resource(DST).unwrap();
+    for offset in [0, MARKER] {
+        assert_eq!(dst.shared_slice(offset, 8).unwrap(), UNTOUCHED);
+    }
+
+    // Recycling the heap also retires the baked slot ownership of discarded lists.
+    backend.reset_gpu_timer().unwrap();
+    let stale = Record {
+        index: 0, thread: 0, t_ns: 0,
+        call: Call::ExecuteCommandLists { queue: Q, lists: U64s::from_slice(&used) },
+    };
+    for armed in [false, true] {
+        backend.enable_gpu_timing(armed).unwrap();
+        let err = backend.call(&stale, &Objects::default()).unwrap_err();
+        assert!(err.contains("timestamp pair"), "{err}");
+    }
 }
 
 #[test]

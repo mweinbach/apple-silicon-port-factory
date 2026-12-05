@@ -80,7 +80,9 @@ use super::binding::{new_argument_table, MtlArgumentTable, RootState, UploadRing
 use super::encstats as stats;
 use super::passtiming as pt;
 use super::pipeline::ComputePipeline;
+use super::query::QueryHeap;
 use super::queue::{ListType, MtlCommandBuffer};
+use super::resource::Resource;
 use objc2::rc::Retained;
 use objc2::Message;
 use objc2::runtime::ProtocolObject;
@@ -669,12 +671,56 @@ impl CommandList {
         Ok(())
     }
 
+    /// Start a measurement on a freshly opened list. Metal allows later work to
+    /// start before a command-buffer timestamp. Resolve the opening slot into
+    /// `readback[slot]` now and make all subsequent stages wait for that blit.
+    /// The caller must keep both objects live and verify the resolved value against
+    /// the same slot after completion. The interval includes this synchronization.
+    pub fn write_timing_start(
+        &mut self,
+        heap: &QueryHeap,
+        slot: u32,
+        readback: &Resource,
+    ) -> Result<(), String> {
+        if !self.open || !matches!(self.enc, Encoder::None) || self.has_gpu_work_recorded() {
+            return Err("timing must start on a freshly opened command list".into());
+        }
+        self.write_timestamp(heap, slot)?;
+        self.timing_barrier(MTLStages::All, MTLStages::Blit)?;
+        self.resolve_timestamps(heap, slot, 1, readback, u64::from(slot) * 8)?;
+        self.end_encoder(); // Staged timestamp heaps finish the resolve with a buffer copy.
+        self.timing_barrier(MTLStages::Blit, MTLStages::All)
+    }
+
+    // The resolve is real Blit work between the two barriers. Keep the measurement
+    // ordering independent of the guest's barrier and timestamp precision options.
+    fn timing_barrier(&self, after: MTLStages, before: MTLStages) -> Result<(), String> {
+        let e = self.cb.computeCommandEncoder().ok_or("timestamp barrier encoder")?;
+        e.barrierAfterQueueStages_beforeStages_visibilityOptions(
+            after,
+            before,
+            MTL4VisibilityOptions::Device,
+        );
+        e.endEncoding();
+        Ok(())
+    }
+
     /// `Close`.
     pub fn close(&mut self) -> Result<(), String> {
+        self.close_inner(None)
+    }
+
+    /// Finish a list measurement after all deferred work and the final encoder.
+    /// As with `write_timestamp`, the caller owns the heap through completion.
+    pub fn close_with_timestamp(&mut self, heap: &QueryHeap, slot: u32) -> Result<(), String> {
+        self.close_inner(Some((heap, slot)))
+    }
+
+    fn close_inner(&mut self, timing: Option<(&QueryHeap, u32)>) -> Result<(), String> {
         if !self.open {
             return Err("command list is not open".into());
         }
-        let flushed = self.flush_clears(&stats::c::cf_close, |_| true)
+        let mut result = self.flush_clears(&stats::c::cf_close, |_| true)
             .and_then(|()| self.flush_depth_handoff());
         self.flush_pending_mfx_wait_fence_on_close();
         if !self.pending_staged_ts.is_empty() {
@@ -697,6 +743,18 @@ impl CommandList {
             self.order_placements();
         }
         self.end_encoder();
+        if let Some((heap, slot)) = timing {
+            // No encoder is open, so this samples completion of the whole command
+            // buffer, including clears and indirect batches emitted during Close.
+            result = result.and_then(|()| {
+                self.write_timestamp(heap, slot)?;
+                if heap.is_staged_timestamp() {
+                    self.timing_barrier(MTLStages::All, MTLStages::Blit)?;
+                    self.flush_staged_timestamps();
+                }
+                Ok(())
+            });
+        }
         if let Some(lease) = self.ts_scratch_lease.take() {
             self.ts_scratch_cursor = 0;
             if let Some(keep) = &self.ts_scratch_keep {
@@ -715,7 +773,6 @@ impl CommandList {
             }
             super::temporal_queue::attach_recording(&self.cb, std::mem::take(&mut self.temporal_segments));
         }
-        let mut result = flushed;
         if let Some(mut checks) = self.native_checks.take() {
             if let Some(e) = &checks.error {
                 result = Err(e.clone());

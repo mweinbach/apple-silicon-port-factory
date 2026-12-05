@@ -2,7 +2,8 @@
 //!
 //! Splits a trace into its one-time object setup prefix and its repeatable frame
 //! body, warms up GPU/PSO caches, and measures `gpu_busy_ms` (hardware Metal 4
-//! `MTL4CounterHeap` timestamps across executed command buffers) and `frame_ms`
+//! `MTL4CounterHeap` intervals summed over submitted command lists, including
+//! opening resolve and barrier overhead and any overlap) and `frame_ms`
 //! (wall-clock iteration duration) over `N` steady-state iterations.
 
 use std::collections::HashSet;
@@ -414,7 +415,7 @@ pub(crate) fn run_bench_with_timer_capacity(
         .map_err(|e| anyhow::anyhow!(e))?;
     let mut max_slots_per_iter = 2u32;
     for iter in 0..opts.warmup {
-        backend.reset_gpu_timer();
+        backend.reset_gpu_timer().map_err(anyhow::Error::msg)?;
         objc2::rc::autoreleasepool(|_| -> anyhow::Result<()> {
             backend
                 .prepare_bench_iteration(&reopen_lists, &swapchain_indices, &fence_values)
@@ -448,12 +449,11 @@ pub(crate) fn run_bench_with_timer_capacity(
         max_slots_per_iter = max_slots_per_iter.max(backend.gpu_timer_used_slots());
     }
 
-    // 3. Measured steady-state iterations: accumulate hardware GPU timestamps across
-    //    iterations and flush/recycle in bounded batches only if the counter heap would
-    //    otherwise run out of slots, so normal runs resolve once at the end while huge
-    //    multi-list traces never drop timestamps or report silent 0 ms samples.
+    // 3. Read the submitted intervals in bounded batches. Each list resolves its
+    //    start on the GPU. The final CPU read checks those starts against the
+    //    heap before the next batch can reuse the slots.
     let measured = opts.iterations.max(1);
-    backend.reset_gpu_timer();
+    backend.reset_gpu_timer().map_err(anyhow::Error::msg)?;
     let mut frame_samples = Vec::with_capacity(measured);
     let mut gpu_samples = Vec::with_capacity(measured);
     let mut pair_ranges = Vec::with_capacity(measured);
@@ -465,7 +465,7 @@ pub(crate) fn run_bench_with_timer_capacity(
                 .map_err(|e| anyhow::anyhow!("resolve gpu timestamps batch: {e}"))?;
             gpu_samples.extend(batch);
             pair_ranges.clear();
-            backend.reset_gpu_timer();
+            backend.reset_gpu_timer().map_err(anyhow::Error::msg)?;
         }
         let slots_before = backend.gpu_timer_used_slots();
         let (wall_ms, pair_lo, pair_hi) = objc2::rc::autoreleasepool(|_| -> anyhow::Result<(f64, usize, usize)> {
