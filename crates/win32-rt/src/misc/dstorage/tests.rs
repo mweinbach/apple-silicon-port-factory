@@ -864,6 +864,125 @@ fn queue_memory_file_sync_cancel_and_error_records() {
 }
 
 #[test]
+fn error_record_retrieval_preserves_the_next_notification() {
+    check_error_notification_race(true);
+}
+
+#[test]
+fn error_record_retrieval_clears_coalesced_notifications() {
+    check_error_notification_race(false);
+}
+
+fn check_error_notification_race(pause_reader: bool) {
+    use super::queue::schedule::{arm, Point};
+    use crate::kernel32::threads::{CloseHandle, WaitForSingleObject};
+    use std::time::Duration;
+
+    unsafe {
+        let mut factory = 0;
+        assert_eq!(DStorageGetFactory(0, &mut factory), S_OK);
+        let desc = DSTORAGE_QUEUE_DESC {
+            source_type: DSTORAGE_REQUEST_SOURCE_MEMORY as u64,
+            capacity: DSTORAGE_MIN_QUEUE_CAPACITY,
+            priority: 0,
+            _pad0: [0; 5],
+            name: std::ptr::null(),
+            device: 0,
+        };
+        let mut q = 0;
+        let mut status = 0;
+        assert_eq!(factory_create_queue(factory, &desc, 0, &mut q), S_OK);
+        assert_eq!(
+            factory_create_status_array(factory, 2, 0, &mut status),
+            S_OK
+        );
+        let event = queue_get_error_event(q);
+        assert!(!event.is_null());
+        assert_eq!(WaitForSingleObject(event, 0), WAIT_TIMEOUT);
+        let mut dst = [[0xcc; 4]; 2];
+        let _queue = crate::com::ComPtr::from_raw(q as *mut c_void).unwrap();
+        let mut fail = |index: u32| {
+            // A truncated GDeflate header fails on the worker. The tag identifies the request.
+            let req = make_mem_to_mem_request(
+                DSTORAGE_COMPRESSION_FORMAT_GDEFLATE,
+                b"fail",
+                &mut dst[index as usize],
+                4,
+                u64::from(index) + 1,
+                None,
+            );
+            queue_enqueue_request(q, &req);
+            queue_enqueue_status(q, status, index);
+            queue_submit(q);
+        };
+        let take = || {
+            let record = queue_retrieve_error_record(q);
+            assert_eq!(
+                record.first_failure.command_type,
+                DSTORAGE_COMMAND_TYPE_REQUEST
+            );
+            assert_eq!(record.first_failure.hresult, E_DSTORAGE_DECOMPRESSION_ERROR);
+            (
+                record.failure_count,
+                record.first_failure.params.request.request.cancellation_tag,
+            )
+        };
+
+        fail(0);
+        assert_eq!(WaitForSingleObject(event, 5000), WAIT_OBJECT_0);
+        wait_status_complete(status, 0, 5000);
+        assert_eq!(
+            status_get_hresult(status, 0),
+            E_DSTORAGE_DECOMPRESSION_ERROR
+        );
+        assert_eq!(WaitForSingleObject(event, 0), WAIT_OBJECT_0);
+
+        if pause_reader {
+            // The first snapshot owns only failure 1. Publish failure 2 before
+            // the reader returns, then require another notification and record.
+            std::thread::scope(|scope| {
+                let (taken, resume) = arm(q, Point::ErrorsTaken);
+                let reader = scope.spawn(take);
+                taken.recv_timeout(Duration::from_secs(5)).unwrap();
+                fail(1);
+                wait_status_complete(status, 1, 5000);
+                resume.send(()).unwrap();
+                assert_eq!(reader.join().unwrap(), (1, 1));
+            });
+            assert_eq!(
+                WaitForSingleObject(event, 0),
+                WAIT_OBJECT_0,
+                "lost second failure"
+            );
+            assert_eq!(take(), (1, 2));
+        } else {
+            // The reader observes both failures before the worker continues.
+            // No delayed signal may re-arm the event for an empty record.
+            let (recorded, resume) = arm(q, Point::ErrorRecorded);
+            fail(1);
+            recorded.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(take(), (2, 1));
+            resume.send(()).unwrap();
+            wait_status_complete(status, 1, 5000);
+        }
+
+        assert_eq!(
+            status_get_hresult(status, 1),
+            E_DSTORAGE_DECOMPRESSION_ERROR
+        );
+        assert_eq!(
+            WaitForSingleObject(event, 0),
+            WAIT_TIMEOUT,
+            "stale error notification"
+        );
+        assert_eq!(dst, [[0xcc; 4]; 2]);
+        CloseHandle(event);
+        com_release(status);
+        com_release(factory);
+    }
+}
+
+#[test]
 fn dstorage_gpu_buffer_texture_and_fence_upload() {
     let Some(device) = d3d12_metal::metal::device() else {
         return;
@@ -1473,7 +1592,7 @@ fn custom_submit_between_dispatch_scan_and_front_selection() {
 
             // Drain a first submission. Hold just this worker after it scans an empty
             // queue, with the lock released so Submit can install a new front.
-            let (scanned, resume) = queue::pause_after_empty_scan(q);
+            let (scanned, resume) = queue::schedule::arm(q, queue::schedule::Point::EmptyScan);
             let raw = DSTORAGE_COMPRESSION_FORMAT_NONE;
             queue_enqueue_request(
                 q,
