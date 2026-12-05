@@ -187,11 +187,43 @@ impl Pair {
 // Public queue retirement can precede delivery of Metal commit feedback.
 // Only that exact delay is retryable. No admission may consume pending bits.
 fn submit(q: &Queue, l: &CommandList) {
+    after_feedback(|| q.try_submit(&[&l.cb]));
+}
+
+fn after_feedback(mut send: impl FnMut() -> Result<u64, String>) {
     let end = Instant::now() + Duration::from_secs(5);
-    while let Err(e) = q.try_submit(&[&l.cb]) {
+    while let Err(e) = send() {
         assert!(e.contains(NO_WRITE) && Instant::now() < end, "{e}");
         std::thread::yield_now();
     }
+}
+
+fn failed_batch(q: &Queue) {
+    let f = Pair::new(q);
+    controls(&f.cb, [1.; 4]);
+    let written = f.old_write(4);
+    let denied = Pair::new(q);
+    denied.seed(q);
+    let (fail, _mask) = denied.pair(0);
+    after_feedback(|| q.try_submit(&[&written.cb, &fail.cb]));
+    q.wait_idle();
+    assert!(q
+        .take_submission_error()
+        .unwrap()
+        .contains("GPU conditional store check"));
+    // The first recording really wrote the image. A later failed report
+    // in the same Execute must nevertheless suppress that evidence.
+    assert_eq!(read(q, &f.a, &f.old[0], 0x40), pixels(OLD, color));
+    let (next, _upload) = f.pair(ONE);
+    decline(q, &next, NO_WRITE);
+    // The same proposed transfer qualifies after an independent success.
+    let good = f.old_write(0x40);
+    q.try_submit(&[&good.cb]).unwrap();
+    q.wait_idle();
+    assert_eq!(q.take_submission_error(), None);
+    submit(q, &next);
+    q.wait_idle();
+    assert_eq!(q.take_submission_error(), None);
 }
 
 fn history_and_renewal(q: &Queue) {
@@ -335,6 +367,7 @@ fn retry_as_ordinary(q: &Queue) {
 pub(super) fn run(q: &Queue) {
     eprintln!("conditional image store readbacks");
     history_and_renewal(q);
+    failed_batch(q);
     retry_as_ordinary(q);
     many::run(q);
     // A short-circuited branch must not inspect dormant bad inputs.
