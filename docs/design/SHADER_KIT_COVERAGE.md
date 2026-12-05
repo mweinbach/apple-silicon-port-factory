@@ -202,7 +202,12 @@ records separate when reporting the original 7,750.
 
 We used private copies of the games and save data. The Alan Wake 2
 forest rendered, responded to movement and camera input and displayed
-the movement tutorial. One pass sampled the floating-point bits of a
+the movement tutorial. With conversion tools unavailable, the signed
+app presented 3,152 frames, loaded 1,487 shader libraries from disk
+and reused 1,635 archived pipelines. It built no shaders or pipelines
+during playback. We prepared its device archive before launch.
+
+One pass sampled the floating-point bits of a
 single R32_UINT image while also reading its integers. The
 [paired view](../../crates/d3d12-metal/NATIVE_PAIRED_R32.md) preserves
 the integer load and gives only the sample a float view. The observed
@@ -265,6 +270,17 @@ pipelines. Each run allowed compilation, built zero shaders and built
 camera paths and resolution changes. Other runs stopped at descriptor
 or placement checks. One successful route cannot establish that all
 those paths work.
+
+The same executable and controller plan can also complete at the menu.
+We saw this on a repeat after the first launch refused to reuse an image
+without a confirmed intervening write. Two later instrumented runs
+stopped at different checks. One had a one-dimensional view in heap
+slot 83 where a fragment shader expected a two-dimensional array. The
+other reached gameplay, then tried to clear a larger render target
+overlapping an earlier image. Two compute bindings and three fragment
+bindings in that list referenced the earlier image. All three fragment
+bindings used the same descriptor slot. Both lists were refused before
+submission, so the bindings establish no shader execution.
 
 The city draws include a [minimum mip level of four](../../crates/d3d12-metal/NATIVE_VIEW_LOD.md)
 on a sampled array. This GPU rejects the hardware view clamp. The compiler
@@ -644,6 +660,20 @@ Changing the explicit fill to 0.75 changed 1,024 downstream color bytes
 and 128 single-channel bytes in each case. The choice of fill can
 therefore affect later output. These controls cannot recover the list
 contents of either failed submission.
+
+Across two later instrumented runs we observed three pairs with
+(0, 1, 1) at distinct addresses for both commands. All six checks and
+their physical submissions succeeded. These observations exercise the
+empty path only. They give no evidence of a nonempty transfer at either
+of the earlier failures.
+
+The second run then returned from 528 × 296 to 484 × 272. We confirmed
+a whole clear of the larger image after the last use of the smaller
+one. The first implementation only allowed a nonempty pair during
+growth. Its empty check observed 405 × 1 × 1, kept the launch at zero
+and reported device removal. All three physical parts of the submission
+completed successfully. The ordered check still failed. Neither the
+actual tile list nor the following grid is known for this instance.
 
 Depth provides a useful example. A whole copy reads the smaller packed
 depth and stencil image. A depth clear then names a larger overlapping
