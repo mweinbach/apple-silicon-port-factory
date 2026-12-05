@@ -15,7 +15,9 @@ mod ordered;
 mod read_write;
 mod record;
 mod registry;
+mod slice;
 mod submission;
+mod tables;
 mod validate;
 mod views;
 
@@ -53,7 +55,7 @@ pub(super) struct Group {
     pub(super) end: usize,
     pub(super) input_end: usize,
     pub(super) kind: GroupKind,
-    pub(super) cubes: Option<std::sync::Arc<cube::Arguments>>,
+    pub(super) tables: Option<std::sync::Arc<tables::Arguments>>,
     pub(super) projection: Option<std::sync::Arc<mip::Arguments>>,
     pub(super) inactive: Option<std::sync::Arc<inactive::Arguments>>,
     pub(super) indexed: Option<std::sync::Arc<indexed::Arguments>>,

@@ -55,8 +55,8 @@ pub(super) enum View {
         // Implicit ID of the exact D32S8 view copied to the native pool.
         plane_source: Option<u64>,
         ordinary_depth: bool,
-        // Only an explicit, exact one-cube array can supply a sibling cube.
-        cube_swizzle: Option<u32>,
+        // The original SRV qualifies for an exact sibling of another type.
+        projection_swizzle: Option<u32>,
         readable: bool,
         whole_2d: bool,
         // Implicit ID of the single-mip view qualified for extra compute formats.
@@ -283,7 +283,7 @@ pub(in crate::metal) fn note_texture(
         } else {
             None
         };
-        let cube_swizzle = if !writable && ty == Texture::TypeCubeArray {
+        let projection_swizzle = if !writable && ty == Texture::TypeCubeArray {
             desc.and_then(|d| {
                 let words = std::array::from_fn(|i| {
                     u32::from_le_bytes(d[i * 4..i * 4 + 4].try_into().unwrap())
@@ -292,6 +292,10 @@ pub(in crate::metal) fn note_texture(
                 (key.format == fmt.0 && key.mips == mips && key.slices == slices
                     && key.swizzle == swizzle).then_some(swizzle)
             })
+        } else if !writable && ty == Texture::Type2D && !depth && !combined
+            && t.textureType() == Texture::Type2D && slices == (0, 1)
+        {
+            super::slice::mapping(r.desc, desc, dxgi, mips).filter(|s| *s == swizzle)
         } else {
             None
         };
@@ -299,7 +303,7 @@ pub(in crate::metal) fn note_texture(
             ty,
             dxgi,
             depth,
-            cube_swizzle,
+            projection_swizzle,
             plane_source,
             // The exact retained source has this swizzle before the pool
             // copy. A bare depth view cannot supply the missing channels

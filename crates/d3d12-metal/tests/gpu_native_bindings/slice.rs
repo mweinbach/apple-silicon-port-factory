@@ -1,0 +1,366 @@
+//! One draw reads a layer, the view dimensions, the original 2D image
+//! through a separate root, and a neighbor beyond a hole in the same table.
+use super::*;
+use d3d12_metal::{
+    metal::{
+        cmdlist::TargetView,
+        descriptor::resource_heap as srv,
+        heap::Heap,
+        pipeline::{GraphicsDesc, GraphicsPipeline},
+        resource::allocation_info,
+    },
+    state::{BlendDesc, DepthStencilState, RasterState},
+    types::{HeapDesc, Rect},
+};
+use dxil_metal::native::NativeBindings;
+use objc2_metal::MTLCullMode;
+
+const ARRAY: &[u32] = &[42, 5, 0x1688, 0, 0, 2, 0, 1];
+const TWO: &[u32] = &[42, 5, 0x1688, 0, 0, 2, 0, 2];
+const IMAGE: &[u32] = &[42, 4, 0x1688, 0, 0, 2];
+// Force one, default alpha, force zero, red. Rebase to mip 1.
+const MAPPED: &[u32] = &[42, 4, 0x111d, 0, 1, u32::MAX];
+const ZERO: [u32; 4] = [0, 0, 0, 1];
+const DIMS: [u32; 4] = [4, 2, 1, 2];
+const PLAIN: [u32; 4] = [37, 0, 0, 1];
+
+fn submit(q: &Queue, l: &CommandList) {
+    q.try_submit(&[&l.cb]).unwrap();
+    q.wait_idle();
+    assert_eq!(q.take_submission_error(), None);
+}
+
+fn image(q: &Queue, layers: u16, first: u32, placed: bool) -> Box<Resource> {
+    let d = ResourceDesc {
+        Dimension: dim::TEXTURE2D,
+        Width: 4,
+        Height: 2,
+        DepthOrArraySize: layers,
+        MipLevels: 2,
+        SampleCount: 1,
+        Format: 42,
+        ..Default::default()
+    };
+    let r = Box::new(if placed {
+        let h = Arc::new(
+            Heap::new(
+                &HeapDesc {
+                    SizeInBytes: allocation_info(&d).unwrap().0,
+                    Properties: HeapProperties {
+                        Type: heap_type::DEFAULT,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                "one placed image",
+            )
+            .unwrap(),
+        );
+        Resource::new_placed_default(&h, 0, &d, "placed image").unwrap()
+    } else {
+        texture(42, layers, 2, 0)
+    });
+    let n = u32::from(layers) * 2;
+    let mut data = vec![0; n as usize * 128];
+    for i in 0..n {
+        data[i as usize * 128..][..4].copy_from_slice(&[first + 10 * i, first + 10 * i + 1, 7, 8]);
+    }
+    let upload = buffer(&data);
+    let alloc = CommandAllocator::new(ListType::Direct).unwrap();
+    let mut l = CommandList::new(ListType::Direct).unwrap();
+    l.begin(&alloc).unwrap();
+    for i in 0..n {
+        let fp = PlacedFootprint {
+            format: 42,
+            offset: u64::from(i) * 512,
+            ..footprint(4 >> (i % 2), 2 >> (i % 2))
+        };
+        l.copy_texture_region(
+            CopyLoc::Subresource(&r, i),
+            [0; 3],
+            CopyLoc::Footprint(&upload, fp),
+            None,
+        )
+        .unwrap();
+    }
+    l.close().unwrap();
+    submit(q, &l);
+    r
+}
+
+#[derive(Clone, Copy)]
+enum Layout {
+    Ordinary,
+    SameSlot,
+    Indexed,
+    SameTable,
+}
+
+fn pipeline(layout: Layout, native: bool) -> Arc<GraphicsPipeline> {
+    let indexed = matches!(layout, Layout::Indexed | Layout::SameTable);
+    let mut rows = vec![range(Class::Srv, 0, 0, 1, 2), range(Class::Srv, 2, 0, 1, 5)];
+    if matches!(layout, Layout::SameSlot) {
+        rows.push(range(Class::Srv, 1, 0, 1, 2));
+    }
+    if matches!(layout, Layout::SameTable) {
+        rows.push(range(Class::Srv, 3, 0, 4, 6));
+    }
+    let mut params = vec![
+        Param::Constants {
+            shader_register: 0,
+            register_space: 0,
+            num_32bit_values: 4,
+        },
+        Param::DescriptorTable(rows),
+    ];
+    if !matches!(layout, Layout::SameSlot) {
+        params.push(Param::DescriptorTable(vec![range(Class::Srv, 1, 0, 1, 0)]));
+    }
+    if matches!(layout, Layout::Indexed) {
+        params.push(Param::DescriptorTable(vec![range(Class::Srv, 3, 0, 4, 0)]));
+    }
+    let mut blend = BlendDesc::default();
+    blend.RenderTarget[0].RenderTargetWriteMask = 15;
+    let d = GraphicsDesc {
+        vs: include_bytes!("../fixtures/single_slice.vs.dxil"),
+        ps: Some(if indexed {
+            include_bytes!("../fixtures/single_slice.checked.dxil")
+        } else {
+            include_bytes!("../fixtures/single_slice.ps.dxil")
+        }),
+        blend,
+        sample_mask: u32::MAX,
+        raster: RasterState {
+            cull: MTLCullMode::None,
+            ..Default::default()
+        },
+        depth_stencil: DepthStencilState::default(),
+        input_layout: vec![],
+        strip_cut: 0,
+        topology_type: 3,
+        rtv_formats: vec![3],
+        dsv_format: 0,
+        sample_count: 1,
+    };
+    let p = Arc::new(GraphicsPipeline::new(signature(params, vec![]), &d, "one layer").unwrap());
+    let ps = p.ps.as_ref().unwrap();
+    assert_eq!(ps.producer == ShaderProducer::NativeDxil, native);
+    if native {
+        let Some(NativeBindings::Dxil(access)) = &ps.native_bindings else {
+            panic!()
+        };
+        assert_eq!(access.iter().any(|a| a.indexed_draw.is_some()), indexed);
+    }
+    p
+}
+
+pub(super) fn run(q: &Queue, native: bool) {
+    let one = image(q, 1, 37, true);
+    let two = image(q, 2, 37, false);
+    let neighbor = image(q, 1, 1, false);
+    let target = Box::new(texture(3, 1, 1, resource_flags::ALLOW_RENDER_TARGET));
+    let out = buffer(&[GUARD; 128]);
+    let stream = Box::new(buffer(&[19]));
+    let heap = srv::new(10, true, "volatile layers").unwrap();
+    let cpu = srv::new(1, false, "staged layer").unwrap();
+    let set = |i: usize, r: &Resource, w: Option<&[u32]>| unsafe {
+        srv::write_srv(cpu.cpu_base, Some(r), w.map(desc).as_ref()).unwrap();
+        srv::copy(heap.cpu_base + i * 24, cpu.cpu_base, 1);
+    };
+    set(0, &one, Some(IMAGE));
+    set(2, &one, Some(ARRAY));
+    set(5, &neighbor, None);
+    set(7, &stream, Some(&[39, 1, 0x1688, 0, 0, 0, 1, 0, 1]));
+    let alloc = CommandAllocator::new(ListType::Direct).unwrap();
+    let args = buffer(&[1, 3, 1, 0, 0]);
+    let p = pipeline(Layout::Ordinary, native);
+    let record = |p: &Arc<GraphicsPipeline>, words: [u32; 3], same: bool, indirect: bool| {
+        write(&out, &[GUARD; 128]);
+        let mut l = CommandList::new(ListType::Direct).unwrap();
+        l.begin(&alloc).unwrap();
+        l.set_graphics_pipeline(p.clone());
+        l.gfx.topology = 4;
+        l.set_render_targets(vec![TargetView::rtv(&target, None).unwrap()], None);
+        l.set_viewports_raw(&[(0., 0., 4., 2., 0., 1.)]);
+        l.set_scissors(vec![Rect {
+            left: 0,
+            top: 0,
+            right: 4,
+            bottom: 2,
+        }]);
+        l.set_descriptor_heaps(heap.gpu_base, 0);
+        l.gfx_root.set_root_signature(p.rs.clone()).unwrap();
+        l.gfx_root
+            .set_constants(0, 0, &[words[0], words[1], words[2], 0])
+            .unwrap();
+        l.gfx_root.set_table(1, heap.gpu_base).unwrap();
+        if p.rs.desc().parameters.len() >= 3 {
+            l.gfx_root
+                .set_table(2, heap.gpu_base + if same { 2 * 24 } else { 0 })
+                .unwrap();
+        }
+        if p.rs.desc().parameters.len() == 4 {
+            l.gfx_root.set_table(3, heap.gpu_base + 6 * 24).unwrap();
+        }
+        if indirect {
+            let layout =
+                IndirectLayout::new(20, &[(arg::CONSTANT, [0, 0, 1]), (arg::DRAW, [0; 3])])
+                    .unwrap();
+            l.execute_indirect(&layout, 1, args.gpu_va, None, None)
+                .unwrap();
+        } else {
+            l.draw(3, 1, 0, 0).unwrap();
+        }
+        l.barrier();
+        l.copy_texture_region(
+            CopyLoc::Footprint(
+                &out,
+                PlacedFootprint {
+                    format: 3,
+                    ..footprint(4, 2)
+                },
+            ),
+            [0; 3],
+            CopyLoc::Subresource(&target, 0),
+            None,
+        )
+        .unwrap();
+        l.close().unwrap();
+        l
+    };
+    let verify = |value, dims, plain, bias: u32| {
+        let mut pixels = [value, dims, plain, [1, 0, 0, 1]];
+        for px in &mut pixels {
+            px[3] += bias;
+        }
+        let output = read::<128>(&out);
+        for row in output.chunks_exact(64) {
+            assert_eq!(row[..16], pixels.concat());
+            assert!(row[16..].iter().all(|v| *v == GUARD));
+        }
+    };
+    let check = |l: &CommandList, value, dims, plain, bias| {
+        let slot = || unsafe { ((heap.cpu_base + 48) as *const Entry).read_unaligned() };
+        let before = slot();
+        submit(q, l);
+        assert_eq!(slot(), before, "guest slot changed");
+        verify(value, dims, plain, bias);
+    };
+    // Both producers see a real one-layer view, then a two-layer positive control.
+    check(&record(&p, [1, 0, 0], false, false), ZERO, DIMS, PLAIN, 0);
+    set(2, &two, Some(TWO));
+    check(
+        &record(&p, [1, 0, 0], false, false),
+        [57, 0, 0, 1],
+        [4, 2, 2, 2],
+        PLAIN,
+        0,
+    );
+    if !native {
+        return;
+    }
+
+    // The first matching *2D* descriptor arrives after Close. Another
+    // root must continue to see that very same heap slot as a 2D image.
+    let l = record(&p, [0, 1, 1], true, false);
+    set(2, &one, None);
+    check(&l, [48, 0, 0, 1], DIMS, PLAIN, 0);
+    for words in [
+        [1, 0, 0],
+        [u32::MAX, 0, 0],
+        [65536, 0, 0],
+        [0, 2, 0],
+        [0, 0, 4],
+    ] {
+        check(&record(&p, words, true, false), ZERO, DIMS, PLAIN, 0);
+    }
+    let mapped = [1, 1, 0, 47];
+    let l = record(&p, [0, 0, 0], true, false);
+    set(2, &one, Some(MAPPED));
+    check(&l, mapped, [2, 1, 1, 1], mapped, 0);
+    check(
+        &record(&p, [0, 0, 0], true, true),
+        [1, 1, 0, 0],
+        [2, 1, 1, 1],
+        mapped,
+        0,
+    );
+
+    let l = record(&p, [1, 0, 0], false, false);
+    set(2, &two, Some(IMAGE));
+    rejected(q, &l, "incompatible live view");
+    set(2, &target, None);
+    rejected(q, &l, "overlap");
+    set(2, &one, Some(IMAGE));
+    descriptor::bump_desc_heap_range(heap.cpu_base + 48, 24);
+    rejected(q, &l, "incompatible live view");
+    set(2, &one, Some(IMAGE));
+    assert!(q
+        .try_submit(&[&l.cb, &l.cb])
+        .unwrap_err()
+        .contains("repeated"));
+    assert_eq!(read::<128>(&out), [GUARD; 128]);
+    // Restore the ordinary template after a later rejection of the batch.
+    set(2, &two, Some(TWO));
+    check(&l, [57, 0, 0, 1], [4, 2, 2, 2], PLAIN, 0);
+    set(2, &one, Some(IMAGE));
+    rejected(
+        q,
+        &record(&pipeline(Layout::SameSlot, true), [0; 3], false, false),
+        "requires the original 2D slot",
+    );
+    rejected(
+        q,
+        &record(&pipeline(Layout::SameTable, true), [0; 3], false, false),
+        "guarded indexed range",
+    );
+    let indexed = pipeline(Layout::Indexed, true);
+    check(&record(&indexed, [0; 3], true, true), ZERO, DIMS, PLAIN, 19);
+    let l = record(&indexed, [0; 3], true, false);
+    // Change the neighbor *inside* the copied table. Its new value selects
+    // an unwritten slot. The actual GPU report must still reach the queue.
+    let missing = image(q, 1, 2, false);
+    set(5, &missing, None);
+    q.try_submit(&[&l.cb]).unwrap();
+    q.wait_idle();
+    assert!(q
+        .take_submission_error()
+        .unwrap()
+        .contains("no tracked compatible write"));
+    set(5, &neighbor, None);
+
+    let last = record(&p, [0; 3], true, false);
+    let gate = Fence::new(0).unwrap();
+    q.wait(&gate, 1);
+    let accepted = q.try_submit(&[&last.cb]);
+    q.flush_timeline();
+    drop((last, one, two, neighbor, stream, heap, cpu));
+    gate.signal_cpu(1);
+    accepted.unwrap();
+    q.wait_idle();
+    assert_eq!(q.take_submission_error(), None);
+    verify(PLAIN, DIMS, PLAIN, 0);
+}
+
+#[test]
+#[ignore = "focused native or matching reference draws on Metal 4"]
+fn physical() {
+    let native = env::var("PORT_SHADER_COMPILER").as_deref() != Ok("msc");
+    let q = Queue::new(ListType::Direct, "one-layer draw").unwrap();
+    run(&q, native);
+    if native {
+        converters::assert_no_converters();
+        let pipeline = ShaderPipeline::global().unwrap();
+        let stats = pipeline.stats();
+        eprintln!(
+            "namespace {} conversions {} disk hits {}",
+            pipeline.converter_fingerprint(),
+            stats.compiles,
+            stats.disk_hits
+        );
+        if env::var("PORT_SHADER_BACKEND").as_deref() == Ok("cache-only") {
+            assert_eq!(stats.compiles, 0);
+            assert!(stats.disk_hits > 0);
+        }
+    }
+}

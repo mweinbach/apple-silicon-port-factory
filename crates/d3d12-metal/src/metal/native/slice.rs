@@ -1,0 +1,155 @@
+//! A 2D SRV at an array binding is a D3D dimension mismatch. Interpret
+//! an exact single image as a one-layer array for ordinary fragment loads.
+//! The shader still supplies its original integer layer. Metal read()
+//! handles out-of-range layers, including missing channels and swizzles.
+use super::record::Check;
+use crate::{
+    format::{self, support1},
+    format_ext::{view_cast_ok, ViewKind},
+    metal::views::swizzle,
+    types::{dim, resource_flags, ResourceDesc},
+};
+use dxil_metal::{
+    native_dxil::{Binding, ResourceKind},
+    DescriptorRangeType as Class, ShaderProducer, ShaderStage,
+};
+
+pub(super) fn eligible(c: &Check) -> bool {
+    let a = &c.access;
+    c.producer == ShaderProducer::NativeDxil
+        && c.stage == ShaderStage::Fragment
+        && a.class == Class::Srv
+        && matches!(a.kind, ResourceKind::Texture2dArray { .. })
+        && matches!(a.binding, Binding::Table { .. })
+        && a.count == Some(1)
+        && a.index_value.is_none()
+        && a.root_index.is_none()
+        && !a.nonuniform
+        && a.read
+        && a.texel_load
+        && !a.sampled
+        && !a.comparison
+        && !a.write
+        && !a.atomic
+        && !a.counter
+        && !a.globally_coherent
+        && !a.raster_ordered
+}
+
+// Check the original D3D description before accepting a physical 2D
+// publication. In particular, a one-row emulated 1D texture and the
+// first slice of a larger allocation cannot supply this proof.
+pub(super) fn mapping(
+    d: ResourceDesc,
+    desc: Option<&[u8; 40]>,
+    dxgi: u32,
+    mips: (u32, u32),
+) -> Option<u32> {
+    let need = support1::TEXTURE2D | support1::SHADER_LOAD;
+    let info = format::info(dxgi);
+    if d.Dimension != dim::TEXTURE2D
+        || d.DepthOrArraySize != 1
+        || d.SampleCount != 1
+        || d.Flags & resource_flags::DENY_SHADER_RESOURCE != 0
+        || !view_cast_ok(d.Format, dxgi, ViewKind::Srv)
+        || info.planes != 1
+        || info.is_depth_stencil()
+        || format::support(dxgi).0 & need != need
+    {
+        return None;
+    }
+    let mapping = if let Some(raw) = desc {
+        let [fmt, 4, mapping, _, first, count, 0, clamp, _, _] =
+            std::array::from_fn(|i| u32::from_le_bytes(raw[4 * i..4 * i + 4].try_into().unwrap()))
+        else {
+            return None;
+        };
+        let remaining = d.mip_levels().checked_sub(first)?;
+        let count = if count == u32::MAX { remaining } else { count };
+        if (if fmt == 0 { d.Format } else { fmt }) != dxgi
+            || !super::views::valid_mapping(mapping)
+            || f32::from_bits(clamp) != 0.
+            || count == 0
+            || count > remaining
+            || (first, count) != mips
+        {
+            return None;
+        }
+        mapping
+    } else {
+        if dxgi != d.Format || mips != (0, d.mip_levels()) {
+            return None;
+        }
+        0x1688
+    };
+    Some(swizzle(mapping, dxgi))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::metal::resource::SWIZZLE_IDENTITY;
+
+    #[test]
+    fn only_an_exact_color_image_can_supply_an_array_view() {
+        let d = ResourceDesc {
+            Dimension: dim::TEXTURE2D,
+            Width: 8,
+            Height: 4,
+            DepthOrArraySize: 1,
+            MipLevels: 4,
+            SampleCount: 1,
+            Format: 42,
+            ..Default::default()
+        };
+        assert_eq!(mapping(d, None, 42, (0, 4)), Some(SWIZZLE_IDENTITY));
+        assert_eq!(mapping(d, None, 42, (0, 1)), None);
+        let w = [42, 4, 0x1688, 0, 1, u32::MAX, 0, 0, 0, 0];
+        let raw = |words: [u32; 10]| std::array::from_fn(|i| words[i / 4].to_le_bytes()[i % 4]);
+        let typeless = ResourceDesc { Format: 39, ..d };
+        assert_eq!(
+            mapping(typeless, Some(&raw(w)), 42, (1, 3)),
+            Some(SWIZZLE_IDENTITY)
+        );
+        assert_eq!(mapping(typeless, None, 39, (0, 4)), None);
+        for (i, value) in [
+            (0, 41),
+            (1, 5),
+            (2, 0x168f),
+            (4, 0),
+            (4, u32::MAX),
+            (5, 0),
+            (5, 1),
+            (5, 4),
+            (6, 1),
+            (7, 1f32.to_bits()),
+            (7, f32::NAN.to_bits()),
+        ] {
+            let mut bad = w;
+            bad[i] = value;
+            assert_eq!(mapping(d, Some(&raw(bad)), 42, (1, 3)), None, "{bad:?}");
+        }
+        for bad in [
+            ResourceDesc {
+                Dimension: dim::TEXTURE1D,
+                Height: 1,
+                ..d
+            },
+            ResourceDesc {
+                DepthOrArraySize: 2,
+                ..d
+            },
+            ResourceDesc {
+                SampleCount: 4,
+                ..d
+            },
+            ResourceDesc {
+                Flags: resource_flags::DENY_SHADER_RESOURCE,
+                ..d
+            },
+            ResourceDesc { Format: 28, ..d },
+        ] {
+            assert_eq!(mapping(bad, Some(&raw(w)), 42, (1, 3)), None);
+        }
+    }
+}

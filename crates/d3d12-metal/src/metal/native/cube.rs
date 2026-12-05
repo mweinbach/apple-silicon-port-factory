@@ -2,12 +2,7 @@
 //! of faces. Give the native shader a real cube over exactly those faces.
 //! D3D does not promise this interpretation of mismatched view dimensions.
 //! The guest descriptor stays an array for every other consumer.
-use super::{
-    guarded::Shared,
-    record::{Check, Source},
-    registry::{Pins, Registry},
-    Group, GroupKind,
-};
+use super::{record::Check, tables, Group, GroupKind};
 use crate::{
     format::{self, support1},
     format_ext::{view_cast_ok, ViewKind},
@@ -16,14 +11,9 @@ use crate::{
 };
 use dxil_metal::{
     native_dxil::{Binding, ResourceAccess, ResourceKind},
-    runtime::DescriptorTableEntry as Slot,
     DescriptorRangeType as Class, ShaderProducer, ShaderStage,
 };
-use objc2_metal::{MTLBuffer, MTLTextureType};
-use std::{
-    collections::BTreeMap,
-    sync::{Arc, Once},
-};
+use objc2_metal::MTLTextureType;
 
 // Rebuild the physical key from the *original* SRV. A clamped interval,
 // clamped LOD, or overflowing NumCubes must never qualify as one cube.
@@ -88,11 +78,6 @@ pub(super) fn eligible(check: &Check) -> bool {
         && sampled(&check.access)
 }
 
-pub(in crate::metal) struct Arguments {
-    original: Box<[u8]>,
-    root: Shared,
-}
-
 pub(super) fn record(
     group: &mut Group,
     checks: &[Check],
@@ -102,127 +87,15 @@ pub(super) fn record(
     if !checks.iter().any(eligible) {
         return Ok(root);
     }
-    if root == 0 || group.kind != GroupKind::Compute || group.cubes.is_some() {
+    if root == 0 || group.kind != GroupKind::Compute || group.tables.is_some() {
         return Err("invalid native cube dispatch arguments".into());
     }
     // The final heap contents can change after Close. Reserve a private
     // address now, without inspecting a single volatile descriptor.
-    let original = image.ok_or("missing native cube root image")?;
-    let buffer = Shared::new(original.len())?;
-    let address = buffer.0.gpuAddress();
-    group.cubes = Some(Arc::new(Arguments {
-        original: original.into(),
-        root: buffer,
-    }));
+    let args = tables::Arguments::new(image.ok_or("missing native cube root image")?)?;
+    let address = args.address();
+    group.tables = Some(args);
     Ok(address)
-}
-
-pub(super) struct Published {
-    _args: Arc<Arguments>,
-    _tables: Vec<Shared>,
-}
-
-// Root byte offset -> relative slot -> exact cube ID. Two root parameters
-// can point into the same heap and still need different views.
-#[derive(Default)]
-pub(super) struct Selection(BTreeMap<u32, BTreeMap<u32, u64>>);
-
-impl Selection {
-    pub(super) fn insert(&mut self, binding: Binding, id: u64) -> Result<(), String> {
-        let Binding::Table { offset, index } = binding else {
-            return Err("a projected cube needs a root table".into());
-        };
-        if self
-            .0
-            .entry(offset)
-            .or_default()
-            .insert(index, id)
-            .is_some_and(|old| old != id)
-        {
-            return Err("conflicting cube views at one table slot".into());
-        }
-        Ok(())
-    }
-
-    pub(super) fn publish(
-        self,
-        args: &Arc<Arguments>,
-        checks: &[Check],
-        live: &Registry,
-        keep: &mut Pins,
-    ) -> Result<(), String> {
-        // The exclusive submission claim protects these bytes. Restore the
-        // entire original image even on retry after a later group rejected
-        // the batch. Its old private tables may already have been released.
-        let image = unsafe {
-            std::slice::from_raw_parts_mut(
-                args.root.0.contents().as_ptr().cast::<u8>(),
-                args.original.len(),
-            )
-        };
-        image.copy_from_slice(&args.original);
-        let mut tables = Vec::new();
-        for (offset, ids) in self.0 {
-            let rows = checks.iter().filter(|c| {
-                matches!(c.access.binding,
-                Binding::Table { offset: o, .. } if o == offset)
-            });
-            let mut count = 0;
-            for c in rows.clone() {
-                if c.access.guarded_index() {
-                    return Err("cannot copy a guarded indexed range into a cube table".into());
-                }
-                let span = c
-                    .access
-                    .descriptor_range(u32::MAX)
-                    .map_err(|e| e.to_string())?;
-                if !eligible(c) && ids.range(span.clone()).next().is_some() {
-                    return Err(
-                        "another shader access requires the original cube-array slot".into(),
-                    );
-                }
-                count = count.max(span.end);
-            }
-            let copy = Shared::new(count as usize * size_of::<Slot>())?;
-            let dst = copy.0.contents().as_ptr().cast::<Slot>();
-            // Still under the registry read lock. Copy only slots actually
-            // admitted above. Holes between ranges can be concurrently
-            // modified, so a memcpy of the entire table would be incorrect.
-            for c in rows {
-                let Source::Table { heap, table } = c.source else {
-                    return Err("missing original cube table".into());
-                };
-                for (i, _, mut slot) in
-                    live.slots(heap, table, &c.access, c.required_slots, keep)?
-                {
-                    if let Some(&id) = ids.get(&i) {
-                        slot.texture_view_id = id;
-                    }
-                    if i >= count {
-                        return Err("cube table index outside the admitted ranges".into());
-                    }
-                    // Fresh exclusive shared allocation with room for count slots.
-                    unsafe { dst.add(i as usize).write(slot) };
-                }
-            }
-            let at = offset as usize;
-            image
-                .get_mut(at..at + 8)
-                .ok_or("cube table outside root image")?
-                .copy_from_slice(&copy.0.gpuAddress().to_le_bytes());
-            tables.push(copy);
-        }
-        if !tables.is_empty() {
-            static ONCE: Once = Once::new();
-            ONCE.call_once(|| log::warn!(target: "d3d",
-                "native compute uses an exact six-face Metal cube for a one-cube array SRV. D3D does not guarantee this dimension mismatch"));
-        }
-        keep.cubes.push(Published {
-            _args: args.clone(),
-            _tables: tables,
-        });
-        Ok(())
-    }
 }
 
 #[cfg(test)]

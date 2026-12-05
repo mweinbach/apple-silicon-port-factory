@@ -207,7 +207,7 @@ pub(super) struct Pins {
     activity: Activity,
     allocations: HashMap<usize, Arc<Resident>>,
     pub(super) visible_chunks: usize,
-    pub(super) cubes: Vec<super::cube::Published>,
+    pub(super) tables: Vec<super::tables::Published>,
     pub(super) roots: Vec<Arc<super::mip::Arguments>>,
     pub(super) inactive: Vec<Arc<super::inactive::Arguments>>,
     pub(super) reports: Vec<Box<dyn super::guarded::Report>>,

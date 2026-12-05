@@ -30,7 +30,7 @@ impl Plan {
                 end,
                 input_end,
                 kind,
-                ref cubes,
+                ref tables,
                 ref projection,
                 ref inactive,
                 ref indexed,
@@ -54,7 +54,7 @@ impl Plan {
                 && group.iter().all(|c| c.access.kind != Kind::AccelerationStructure);
             keep.with_placements(complete, |keep| {
                 let mut aliases = Aliases::for_group(group);
-                aliases.cubes = cubes.as_ref().map(|_| Default::default());
+                aliases.tables = tables.as_ref().map(|_| Default::default());
                 aliases.indexed_slots = live.indexed_ranges(group, keep)?;
                 aliases.projection = projection.as_ref().map(super::mip::Selection::new);
                 aliases.inactive = inactive.as_deref().map(super::inactive::Selection::new);
@@ -73,8 +73,8 @@ impl Plan {
                         .admit(live, keep, &mut aliases)
                         .map_err(|e| check.diagnostic(e))?;
                 }
-                if let Some(args) = cubes {
-                    aliases.cubes.take().ok_or("missing cube selection")?
+                if let Some(args) = tables {
+                    aliases.tables.take().ok_or("missing private table selection")?
                         .publish(args, group, live, keep)
                         .map_err(|e| format!("native descriptor admission: {e}"))?;
                 }
@@ -364,29 +364,33 @@ impl Check {
                 *bytes
             }
             (
-                Kind::TextureCube { component },
+                kind,
                 View::Texture {
-                    ty: Texture::TypeCubeArray,
+                    ty,
                     dxgi,
                     depth: false,
                     plane_source: None,
                     readable: true,
-                    cube_swizzle: Some(swizzle),
+                    projection_swizzle: Some(swizzle),
                     mips,
                     slices,
                     ..
                 },
-            ) if exact.is_some() && super::cube::eligible(self) && aliases.cubes.is_some() => {
-                format(self, component, *dxgi, false, false)?;
-                let id = keep.cube(
+            ) if exact.is_some() && aliases.tables.is_some()
+                && ((*ty == Texture::TypeCubeArray && super::cube::eligible(self))
+                    || (*ty == Texture::Type2D && super::slice::eligible(self))) =>
+            {
+                format(self, kind.texture_component().unwrap(), *dxgi, false, false)?;
+                let id = keep.retype(
                     owner,
                     slot.texture_view_id,
                     *mips,
                     *slices,
                     format::info(*dxgi).mtl,
                     *swizzle,
+                    *ty,
                 )?;
-                aliases.cubes.as_mut().unwrap().insert(binding, id)?;
+                aliases.tables.as_mut().unwrap().insert(binding, id)?;
                 aliases.texture(owner, *mips, *slices, Mode::Read);
                 return Ok(());
             }
