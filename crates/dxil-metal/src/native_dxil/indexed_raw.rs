@@ -56,8 +56,10 @@ fn candidate(a: &ResourceAccess) -> bool {
         && a.index_value.is_some()
         && a.root_index.is_none()
         && matches!(a.binding, Binding::Table { offset, .. } if offset % 8 == 0)
+        // A root range can intersect a dynamic selection in a single slot.
+        // Its actual GPU operand still needs a bounds check.
         && a.count
-            .is_some_and(|n| n > 1 && a.register.checked_add(n - 1).is_some())
+            .is_some_and(|n| n != 0 && a.register.checked_add(n - 1).is_some())
         && a.descriptor_range(u32::MAX).is_ok()
 }
 
@@ -96,7 +98,14 @@ pub fn contract(rows: &[ResourceAccess]) -> Result<Option<&ResourceAccess>> {
 }
 
 pub(super) fn derive(ir: &Shader, plan: &mut Plan) {
-    let Some(first) = plan.access.iter().find(|a| candidate(a)) else {
+    // One directory per kernel. Prefer the widest interval when more than
+    // one is eligible. Other intervals keep full admission.
+    let Some(first) = plan
+        .access
+        .iter()
+        .filter(|a| candidate(a))
+        .max_by_key(|a| a.count)
+    else {
         return;
     };
     // A failed lane returns at this instruction. Exclude shared storage,

@@ -32,14 +32,18 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new(native: bool) -> Self {
+    fn new(native: bool, managed: bool) -> Self {
+        Self::with_count(native, managed, COUNT as u32)
+    }
+
+    fn with_count(native: bool, managed: bool, count: u32) -> Self {
         let rs = signature(
             vec![
                 Param::DescriptorTable(vec![
                     range(Class::Srv, 2, 0, 1, 0),
                     range(Class::Uav, 0, 0, 1, 1),
                 ]),
-                Param::DescriptorTable(vec![range(Class::Srv, 7, 3, COUNT as u32, 4)]),
+                Param::DescriptorTable(vec![range(Class::Srv, 7, 3, count, 4)]),
             ],
             vec![],
         );
@@ -50,14 +54,26 @@ impl Fixture {
             let Some(NativeBindings::Dxil(rows)) = &pipeline.shader.native_bindings else {
                 panic!()
             };
-            assert!(indexed_raw::contract(rows).unwrap().is_some());
+            assert_eq!(
+                indexed_raw::contract(rows).unwrap().unwrap().count,
+                Some(count)
+            );
         } else {
             assert_eq!(pipeline.shader.producer, ShaderProducer::Msc);
         }
+        // The heap has a real, readable slot just past the finite range.
+        // Its presence must never enlarge the shader's selection.
+        let n = (BASE + COUNT + 1) as u32;
+        let heap = if managed {
+            tracked::new(n, true, "indexed table")
+        } else {
+            DescriptorHeap::new(heap_kind::CBV_SRV_UAV, n, true, "ordinary table")
+        }
+        .unwrap();
         let f = Self {
             rs,
             pipeline,
-            heap: tracked::new((BASE + COUNT) as u32, true, "indexed table").unwrap(),
+            heap,
             alloc: CommandAllocator::new(ListType::Direct).unwrap(),
             upload: buffer(&[0; 32]),
             jobs: buffer(&[0; 32]),
@@ -75,11 +91,12 @@ impl Fixture {
             )
             .unwrap();
         }
+        f.srv(COUNT, Some(&f.input), raw(4, 4));
         f
     }
 
     fn slot(&self, i: usize) -> usize {
-        assert!(i < COUNT);
+        assert!(i <= COUNT);
         self.heap.cpu_base + (BASE + i) * STEP
     }
 
@@ -211,8 +228,96 @@ impl Fixture {
     }
 }
 
+fn singleton(q: &Queue) {
+    let f = Fixture::with_count(true, true, 1);
+    f.srv(0, Some(&f.input), raw(4, 4));
+    f.srv(1, Some(&f.input), raw(8, 4));
+    let mut jobs = [[0; 4]; 8];
+    jobs[3] = [0, 1, 2, 0];
+    jobs[6] = [0, 0, 1, 4];
+    let error = f
+        .submit(q, f.record(false, 0), jobs)
+        .expect("one-slot bound");
+    assert!(
+        error.contains("t8 space 3, outside the checked range"),
+        "{error}"
+    );
+    let mut expected = EMPTY;
+    expected[16..18].copy_from_slice(&[11, 12]);
+    expected[28..30].copy_from_slice(&[12, 13]);
+    assert_eq!(read::<40>(&f.output), expected);
+    eprintln!("{error}");
+}
+
+fn ordinary(q: &Queue) {
+    // Without tracked writes the direct path must still admit the whole
+    // range. ExecuteIndirect uses the original root and does the same.
+    let f = Fixture::new(true, false);
+    for i in 0..COUNT {
+        f.srv(i, Some(&f.input), raw(4, 4));
+    }
+    f.srv(31, Some(&f.input), raw(8, 4));
+    f.srv(64, Some(&f.output), raw(4, 4));
+    for indirect in [false, true] {
+        rejected(q, &f.record(indirect, 0), "overlapping buffer");
+    }
+    f.srv(64, Some(&f.input), raw(4, 4));
+    f.fault(q, COUNT as u32, "outside the checked range");
+    f.fault(q, u32::MAX, "outside the checked range");
+    // The original indirect ABI has no completion report. Even there an
+    // undefined index must stop the lane before fetching a heap-tail view.
+    let mut jobs = [[0; 4]; 8];
+    jobs[1] = [64, 1, 2, 0];
+    jobs[2] = [31, 0, 1, 0];
+    assert_eq!(f.submit(q, f.record(true, 0), jobs), None);
+    let mut expected = EMPTY;
+    expected[8..10].copy_from_slice(&[11, 12]);
+    expected[12..14].copy_from_slice(&[21, 22]);
+    assert_eq!(read::<40>(&f.output), expected);
+}
+
+fn placed(q: &Queue, f: &Fixture) {
+    use d3d12_metal::{metal::heap::Heap, types::HeapDesc};
+    let heap = Arc::new(
+        Heap::new(
+            &HeapDesc {
+                SizeInBytes: 65536,
+                Properties: HeapProperties {
+                    Type: heap_type::DEFAULT,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            "indexed placements",
+        )
+        .unwrap(),
+    );
+    let make = || Resource::new_placed_default(&heap, 0, &f.input.desc, "same placement").unwrap();
+    let a = make();
+    let b = make();
+    f.srv(3, Some(&a), raw(0, 4));
+    f.srv(4, Some(&b), raw(0, 4));
+    // Both are otherwise readable. They cannot be resident as simultaneous
+    // candidates in the same placement, even if their Metal addresses differ.
+    rejected(q, &f.record(false, 0), "overlapping placed allocations");
+    let same_address = a.gpu_va == b.gpu_va;
+    drop(a);
+    // The surviving allocation cannot revive a descriptor from its peer.
+    f.fault(
+        q,
+        3,
+        if same_address {
+            "generation is no longer live"
+        } else {
+            "no live SRV publication"
+        },
+    );
+}
+
 pub(super) fn run(q: &Queue) {
-    let f = Fixture::new(true);
+    singleton(q);
+    ordinary(q);
+    let f = Fixture::new(true, true);
     // No candidate is valid. A dispatch that executes no load is legal.
     assert_eq!(f.submit(q, f.record(false, 0), [[0; 4]; 8]), None);
     assert_eq!(read::<40>(&f.output), EMPTY);
@@ -223,8 +328,11 @@ pub(super) fn run(q: &Queue) {
     f.fault(q, 1, "incompatible overlapping buffer");
     f.fault(q, 2, "incompatible live view");
     f.fault(q, 3, "no tracked");
-    f.fault(q, 65, "outside the checked range");
-    f.fault(q, u32::MAX - 3, "outside the checked range");
+    // The first slot beyond the span, and selectors producing absolute
+    // registers UINT_MAX, zero and one below the base after DXIL arithmetic.
+    for index in [COUNT as u32, u32::MAX - 7, u32::MAX - 6, u32::MAX] {
+        f.fault(q, index, "outside the checked range");
+    }
     unsafe { tracked::failed_view(f.slot(3), false) };
     f.fault(q, 3, "creation failed");
     f.srv(3, None, structured(0, 1, 8));
@@ -238,11 +346,17 @@ pub(super) fn run(q: &Queue) {
     f.srv(3, Some(&f.input), raw(4, 3));
     unsafe { (f.slot(3) as *mut Entry).write_unaligned(NULL) };
     f.fault(q, 3, "bytes disagree");
+    let denied = buffer_with_flags(&[0; 4], resource_flags::DENY_SHADER_RESOURCE);
+    f.srv(3, Some(&denied), raw(0, 4));
+    f.fault(q, 3, "resource flags");
+    unsafe { tracked::write_cbv(f.slot(3), None) };
+    f.fault(q, 3, "not an SRV");
+    placed(q, &f);
     let stale = buffer(&[123; 4]);
     f.srv(3, Some(&stale), raw(0, 4));
     stale.retire_native_access();
     f.fault(q, 3, "released");
-    rejected(q, &f.record(false, 1), "exceeds");
+    rejected(q, &f.record(false, 2), "exceeds");
     rejected(
         q,
         &f.record(true, 0),
@@ -260,6 +374,10 @@ pub(super) fn run(q: &Queue) {
     jobs[1] = [0, 0, 1, 0];
     assert!(f.submit(q, l, jobs).unwrap().contains("overlapping"));
     assert_eq!(read::<40>(&f.output), EMPTY);
+
+    let l = f.record(false, 0);
+    f.heap.retire_native_access();
+    rejected(q, &l, "released");
 }
 
 #[test]
@@ -267,7 +385,7 @@ pub(super) fn run(q: &Queue) {
 fn physical() {
     let q = Queue::new(ListType::Direct, "indexed raw checks").unwrap();
     if env::var("PORT_SHADER_COMPILER").as_deref() == Ok("msc") {
-        let f = Fixture::new(false);
+        let f = Fixture::new(false, true);
         // Compare in-bounds loads. MSC 4.0.1 reads past a short raw view
         // into its backing here. The native short test checks the D3D
         // per-word result independently, including the untouched guards.

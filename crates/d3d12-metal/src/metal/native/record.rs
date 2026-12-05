@@ -485,7 +485,9 @@ pub(in crate::metal) fn record<'a>(
         };
         match (shader.producer, &shader.native_bindings) {
             (ShaderProducer::NativeDxil, Some(NativeBindings::Dxil(list))) => {
-                if dxil_metal::native_dxil::indexed_raw::contract(list).map_err(|e| e.to_string())?.is_some()
+                if dxil_metal::native_dxil::indexed_raw::contract(list)
+                    .map_err(|e| e.to_string())?
+                    .is_some()
                     && shader.stage != ShaderStage::Compute
                 {
                     return Err("indexed raw guard requires a native compute entry".into());
