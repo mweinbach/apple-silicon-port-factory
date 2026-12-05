@@ -4,7 +4,7 @@
 use super::*;
 use crate::{
     spirv_metal::MetalTarget,
-    vulkan_shader::{DirectInfo, DirectStage, MSL_COMPILED},
+    vulkan_shader::{driver_bindings, DirectInfo, DirectStage, MSL_COMPILED},
     ShaderStage,
 };
 use serde::Deserialize;
@@ -65,65 +65,13 @@ pub(super) fn target_name(target: MetalTarget) -> String {
     )
 }
 
-fn check_info(recipe: &Recipe, stage: u32, info: &DirectInfo) -> io::Result<ShaderStage> {
+fn library(root: &Path, target: MetalTarget, stage: u32, artifact: &Artifact) -> io::Result<()> {
     let kind = match stage {
         1 => ShaderStage::Vertex,
         16 => ShaderStage::Fragment,
         32 => ShaderStage::Compute,
         _ => return Err(invalid("unknown Vulkan stage")),
     };
-    if info.metal_entry.is_empty()
-        || info.metal_entry.contains('\0')
-        || (stage == 32) != info.workgroup.is_some()
-        || info.workgroup.is_some_and(|dims| dims.contains(&0))
-        || info
-            .sizes_buffer
-            .is_some_and(|b| b >= 31 || recipe.driver.metadata_version == 0)
-    {
-        return Err(invalid(
-            "invalid direct stage name, workgroup or implicit buffer",
-        ));
-    }
-    let mut used = BTreeSet::new();
-    for &(set, binding) in &info.used_bindings {
-        if !used.insert((set, binding))
-            || !recipe.sets.get(set as usize).is_some_and(|bindings| {
-                bindings
-                    .iter()
-                    .any(|b| b.binding == binding && b.stages & stage != 0 && b.count > 0)
-            })
-        {
-            return Err(invalid(
-                "direct binding absent from the requested stage layout or repeated",
-            ));
-        }
-    }
-    let mut attributes = BTreeSet::new();
-    for &location in &info.used_attributes {
-        if stage != 1
-            || !attributes.insert(location)
-            || !recipe
-                .graphics
-                .as_ref()
-                .is_some_and(|g| g.attributes.iter().any(|a| a.location == location))
-        {
-            return Err(invalid(
-                "direct attribute absent from vertex input or repeated",
-            ));
-        }
-    }
-    Ok(kind)
-}
-
-fn library(
-    root: &Path,
-    target: MetalTarget,
-    recipe: &Recipe,
-    stage: u32,
-    artifact: &Artifact,
-) -> io::Result<Vec<u8>> {
-    let kind = check_info(recipe, stage, &artifact.info)?;
-    check_digest(&artifact.msl_sha256)?;
     let data = read_blob(root, &artifact.metallib_sha256, "metallib")?;
     target.check_deployment(&data).map_err(invalid)?;
     if data[10] != 0 {
@@ -131,7 +79,7 @@ fn library(
     }
     crate::formats::check_single_export(&data, kind, &artifact.info.metal_entry)
         .map_err(invalid)?;
-    Ok(data)
+    Ok(())
 }
 
 fn compiled(data: &[u8], info: &DirectInfo) -> io::Result<DirectStage> {
@@ -168,16 +116,7 @@ impl Store {
             ));
         }
         let target = crate::native::parse_target(&inv.target).map_err(invalid)?;
-        let flags = inv
-            .toolchain
-            .rsplit_once(" flags=")
-            .map_or("", |(_, flags)| flags);
-        if inv.target != target_name(target)
-            || !target.matches_offline_identity(&inv.toolchain)
-            || !flags.split_whitespace().any(|f| f == "-fno-fast-math")
-            || !flags.split_whitespace().any(|f| f == "-ffp-contract=off")
-            || flags.contains("-fmetal-rtz-fp-conversion")
-        {
+        if inv.target != target_name(target) || !target.matches_compile_profile(&inv.toolchain) {
             return Err(invalid("wrong Vulkan offline deployment or Metal profile"));
         }
         let linked = linked_keys(&inv.groups, &inv.source_batches)?;
@@ -185,15 +124,24 @@ impl Store {
             return Err(invalid("empty or incompletely linked Vulkan inventory"));
         }
         let mut expected = BTreeSet::from([INDEX.to_owned()]);
+        let mut checked = BTreeSet::new();
         for (key, group) in &inv.groups {
             check_recipe(key, &group.request)?;
             if group.stages.len() != group.request.stages.len() {
                 return Err(invalid(format!("{key}: incomplete Vulkan group")));
             }
-            for (stage, artifact) in group.request.stages.iter().zip(&group.stages) {
-                library(root, target, &group.request, stage.stage, artifact)
+            for (index, artifact) in group.stages.iter().enumerate() {
+                // Use the same layout and ABI checks as the bridge. This needs
+                // only the interface, never the original words or a compiler.
+                driver_bindings(&group.request, index, &artifact.info)
                     .map_err(|e| invalid(format!("{key}: {e}")))?;
-                expected.insert(format!("{}.metallib", artifact.metallib_sha256));
+                check_digest(&artifact.msl_sha256)?;
+                let stage = group.request.stages[index].stage;
+                if checked.insert((&artifact.metallib_sha256, stage, &artifact.info.metal_entry)) {
+                    library(root, target, stage, artifact)
+                        .map_err(|e| invalid(format!("{key}: {e}")))?;
+                    expected.insert(format!("{}.metallib", artifact.metallib_sha256));
+                }
             }
         }
         if files != expected {
@@ -249,6 +197,26 @@ impl Store {
         Ok(())
     }
 
+    /// Explicit offline provenance check. Regenerate from private originals
+    /// with the same tools and compare every byte, including the exact index.
+    /// Normal verification and playback never invoke this operation.
+    pub fn verify_rebuild(&self, capture: &Capture) -> io::Result<()> {
+        self.verify_capture(capture)?;
+        build::check_inputs(capture, self.target)?;
+        let rebuilt = build::inventory(capture, self.target, |id, data| {
+            if read_blob(&self.root, id, "metallib")? != data {
+                return Err(invalid(format!("rebuilt Vulkan library differs: {id}")));
+            }
+            Ok(())
+        })?;
+        if digest(&json(&rebuilt)?) != self.id() {
+            return Err(invalid(
+                "rebuilt Vulkan inventory differs, check toolchain and stage metadata",
+            ));
+        }
+        Ok(())
+    }
+
     /// All stages or an error. Recheck actual bytes on every read so a replaced
     /// library cannot use an earlier verification. No alternate roots or modes.
     pub fn load(&self, request: &ProgramRequest) -> io::Result<Vec<DirectStage>> {
@@ -260,12 +228,13 @@ impl Store {
             .get(&key)
             .filter(|g| g.request == requested)
             .ok_or_else(|| invalid(format!("missing Vulkan group {key} in {}", self.id())))?;
-        requested
+        // The index is immutable and open() checked each library's deployment
+        // and exports. Compare content hashes again on the actual bytes used.
+        group
             .stages
             .iter()
-            .zip(&group.stages)
-            .map(|(stage, artifact)| {
-                let data = library(&self.root, self.target, &requested, stage.stage, artifact)?;
+            .map(|artifact| {
+                let data = read_blob(&self.root, &artifact.metallib_sha256, "metallib")?;
                 compiled(&data, &artifact.info)
             })
             .collect()
