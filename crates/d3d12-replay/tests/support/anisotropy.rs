@@ -3,13 +3,55 @@
 use super::*;
 use d3d12_replay::dispatch::{Binding, Descriptor, Runner, Snapshot};
 
-pub fn record(immutable: bool, levels: bool) -> Result<(), String> {
-    let bias = if levels { -0.5 } else { 0. };
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Case {
+    Unbiased,
+    Levels,
+    Gradients,
+}
+
+impl Case {
+    pub fn from_name(name: &str) -> Self {
+        match name.split('/').next().unwrap() {
+            "levels" => Self::Levels,
+            "gradients" => Self::Gradients,
+            "table" | "static" => Self::Unbiased,
+            _ => panic!("unrecognized anisotropy case {name}"),
+        }
+    }
+
+    fn sampler(self) -> (u32, f32) {
+        match self {
+            Self::Unbiased => (8, 0.),
+            Self::Levels => (8, -0.5),
+            Self::Gradients => (2, -0.5),
+        }
+    }
+
+    // A constant red of 10+m at each mip m. For the 8 by 1 gradient
+    // the 2:1 cap gives minor length 4, hence LOD 2 before bias. The
+    // explicit levels also honor bias and the maximum of 3.
+    fn expected(self) -> Vec<u8> {
+        match self {
+            Self::Unbiased => postimage(&[10., 0., 11.25, 13., 10., 0., 0., 0.]),
+            Self::Levels => postimage(&[10., 10.5, 10.75, 13.]),
+            Self::Gradients => postimage(&[10., 0., 10.75, 13., 11.5, 0., 0., 0.]),
+        }
+    }
+
+    pub fn matches_capture(self, s: &Snapshot) -> bool {
+        let output = s.resources.iter().find(|r| r.desc.is_buffer()).unwrap();
+        output.after == self.expected()
+    }
+}
+
+pub fn record(immutable: bool, case: Case) -> Result<(), String> {
+    let (limit, bias) = case.sampler();
     let mut desc = signature(immutable, false);
     if immutable {
         desc.static_samplers = vec![StaticSampler {
             filter: 0x55,
-            max_anisotropy: 8,
+            max_anisotropy: limit,
             mip_lod_bias: bias,
             max_lod: 3.,
             ..Default::default()
@@ -18,7 +60,7 @@ pub fn record(immutable: bool, levels: bool) -> Result<(), String> {
         desc.parameters[2].kind = Param::DescriptorTable(vec![range(Class::Sampler, 1, 0)]);
     }
     let rs = RootSignature::new_deferred(desc);
-    let mut dxil = if levels {
+    let mut dxil = if case == Case::Levels {
         include_bytes!("../../../d3d12-metal/tests/fixtures/sampler_levels.cs.dxil").to_vec()
     } else {
         include_bytes!("../../../d3d12-metal/tests/fixtures/anisotropy.cs.dxil").to_vec()
@@ -77,7 +119,7 @@ pub fn record(immutable: bool, levels: bool) -> Result<(), String> {
         let d = SamplerDesc {
             filter: 0x55,
             address: [1; 3],
-            max_anisotropy: 8,
+            max_anisotropy: limit,
             comparison: 2,
             mip_lod_bias: bias,
             max_lod: 3.,
@@ -116,24 +158,29 @@ fn postimage(pixels: &[f32]) -> Vec<u8> {
     expected
 }
 
-pub fn verify(s: &Snapshot, levels: bool) {
+pub fn verify(s: &Snapshot, case: Case) {
     let out = s.resources.iter().position(|r| r.desc.is_buffer()).unwrap();
     let output = &s.resources[out];
     assert_eq!(output.before, [0x53; 64]);
-    // D3D11.3 §22.4.18 honors the sampler bias on SampleLevel. Some MSC
-    // versions ignore it. Preserve the real capture, including that mismatch,
-    // and check the native result independently, byte for byte.
-    let expected = if levels {
-        postimage(&[10., 10.5, 10.75, 13.])
-    } else {
-        postimage(&[10., 0., 11.25, 13., 10., 0., 0., 0.])
+    // D3D11.3 §§7.18.11 and 22.4.17–18 honor sampler bias. Recognize
+    // only exact reference results with or without each operation's
+    // sampler bias. Never rewrite those bytes or relax native comparisons.
+    let expected = case.expected();
+    let unbiased = match case {
+        Case::Levels => postimage(&[10., 11., 11.25, 13.]),
+        Case::Gradients => postimage(&[10., 0., 11.25, 13., 12., 0., 0., 0.]),
+        Case::Unbiased => expected.clone(),
     };
-    let unbiased = postimage(&[10., 11., 11.25, 13.]);
-    let matches_capture = output.after == expected;
+    let matches_capture = case.matches_capture(s);
     if !matches_capture {
-        assert!(levels);
-        assert_eq!(output.after, unbiased);
-        eprintln!("MSC ignored SampleLevel bias. Native must differ from these captured bytes.");
+        for (op, range) in [("levels", 0..16), ("gradients", 16..64)] {
+            if output.after[range.clone()] != expected[range.clone()] {
+                assert_eq!(output.after[range.clone()], unbiased[range]);
+                eprintln!(
+                    "MSC returned the unbiased {op} result. Native must differ from this capture."
+                );
+            }
+        }
     }
     let check = |actual: &[Vec<u8>], native: bool| {
         assert_eq!(actual.len(), s.resources.len());
@@ -182,19 +229,35 @@ pub fn verify(s: &Snapshot, levels: bool) {
             else {
                 unreachable!()
             };
-            assert_eq!((d[0], d[5]), (0x55, 8));
+            let (limit, bias) = case.sampler();
+            assert_eq!((d[0], d[5], d[4]), (0x55, limit, bias.to_bits()));
             assert_ne!(d[word], value);
             d[word] = value;
             other
         };
-        let wrong = if levels { replace(4, 0) } else { replace(5, 1) };
+        let wrong = if case == Case::Unbiased {
+            replace(5, 1)
+        } else {
+            replace(4, 0)
+        };
         let control = Runner::new(&wrong).unwrap();
         let actual = control.readback_native(&shader).unwrap();
         assert_ne!(actual[out], expected);
-        if levels {
+        if case != Case::Unbiased {
             assert_eq!(actual[out], unbiased);
         } else {
             assert!(!control.reference().unwrap().passed());
+        }
+        if case == Case::Gradients {
+            let changed = replace(5, 4);
+            let actual = Runner::new(&changed)
+                .unwrap()
+                .readback_native(&shader)
+                .unwrap();
+            assert_eq!(
+                actual[out],
+                postimage(&[10., 0., 10.75, 13., 10.5, 0., 0., 0.])
+            );
         }
         for (bad, reason) in [
             (replace(5, 3), "MaxAnisotropy"),

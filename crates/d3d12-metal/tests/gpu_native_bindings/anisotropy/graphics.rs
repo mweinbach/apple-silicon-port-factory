@@ -16,6 +16,7 @@ enum Outcome {
     Run,
     Reject(&'static str),
     MissingClampProof,
+    MissingFootprintProof(&'static str),
     MissingDimensionProof,
 }
 
@@ -51,19 +52,8 @@ fn draw(
     let mut pipeline = GraphicsPipeline::new(rs.clone(), &desc, "sampler LOD").unwrap();
     let ps = pipeline.ps.as_mut().unwrap();
     assert_eq!(ps.producer, ShaderProducer::NativeDxil);
-    if matches!(expect, Outcome::MissingDimensionProof) {
-        // Even a footprint-aware library may still treat a logical line
-        // as a 2D image or derive a volume LOD from an anisotropic sampler.
-        let Some(NativeBindings::Dxil(rows)) = &mut Arc::make_mut(ps).native_bindings else {
-            unreachable!()
-        };
-        let sampler = rows.iter_mut().find(|r| r.class == Class::Sampler).unwrap();
-        assert_eq!(sampler.sampler_lod, SamplerLod::DimensionAware);
-        sampler.sampler_lod = SamplerLod::BiasedGradient;
-    }
-    if matches!(expect, Outcome::MissingClampProof) {
-        // Model an earlier cached uniform fragment program. Even positive
-        // knowledge of the operation does not prove empty-interval handling.
+    if !matches!(expect, Outcome::Run | Outcome::Reject(_)) {
+        // Downgrade only s0 to the evidence carried by an earlier library.
         let Some(NativeBindings::Dxil(rows)) = &mut Arc::make_mut(ps).native_bindings else {
             unreachable!()
         };
@@ -71,8 +61,25 @@ fn draw(
             .iter_mut()
             .find(|r| r.class == Class::Sampler && r.register == 0)
             .unwrap();
-        assert_eq!(uniform.sampler_lod, SamplerLod::ImplicitGradient);
-        assert_eq!(uniform.instruction_clamp.take(), Some(true));
+        match expect {
+            Outcome::MissingClampProof => {
+                assert_eq!(uniform.sampler_lod, SamplerLod::ImplicitGradient);
+                uniform.sampler_lod = SamplerLod::Implicit;
+                assert_eq!(uniform.instruction_clamp.take(), Some(true));
+            }
+            Outcome::MissingFootprintProof(_) => {
+                uniform.sampler_lod = match uniform.sampler_lod {
+                    SamplerLod::ImplicitGradient => SamplerLod::Implicit,
+                    SamplerLod::BiasedGradient => SamplerLod::InstructionBias,
+                    other => panic!("expected an implicit lookup, got {other:?}"),
+                };
+            }
+            Outcome::MissingDimensionProof => {
+                assert_eq!(uniform.sampler_lod, SamplerLod::DimensionAware);
+                uniform.sampler_lod = SamplerLod::BiasedGradient;
+            }
+            _ => unreachable!(),
+        }
     }
     let p = Arc::new(pipeline);
     let targets = [(); 2].map(|_| texture(2, 1, 1, resource_flags::ALLOW_RENDER_TARGET));
@@ -116,7 +123,7 @@ fn draw(
     list.close().unwrap();
     if let Some(reason) = match expect {
         Outcome::Run => None,
-        Outcome::Reject(reason) => Some(reason),
+        Outcome::Reject(reason) | Outcome::MissingFootprintProof(reason) => Some(reason),
         Outcome::MissingClampProof => Some("legacy fragment sampler"),
         Outcome::MissingDimensionProof => Some("isotropic filtering"),
     } {
@@ -230,9 +237,26 @@ pub(super) fn run(q: &Queue, tex: &Resource) {
         } else {
             include_bytes!("../../fixtures/sampler_lod.ps.dxil")
         };
+        let rs = signature(params, statics);
+        if filter == 0x55 && limit > 1 && (!plain || bias != 0.) {
+            let reason = if plain {
+                "implicit anisotropic filtering"
+            } else {
+                "implicit instruction bias"
+            };
+            draw(
+                q,
+                rs.clone(),
+                shader,
+                &heap,
+                &samplers,
+                dynamic,
+                Outcome::MissingFootprintProof(reason),
+            );
+        }
         let Some(result) = draw(
             q,
-            signature(params, statics),
+            rs,
             shader,
             &heap,
             &samplers,
@@ -337,6 +361,15 @@ fn clamp(q: &Queue, heap: &DescriptorHeap, samplers: &DescriptorHeap) {
                 Outcome::Reject("instruction MinLOD"),
             );
             put(samplers, 0, state(0x55, 2., 0.));
+            draw(
+                q,
+                rs.clone(),
+                shader,
+                heap,
+                samplers,
+                true,
+                Outcome::MissingFootprintProof("instruction MinLOD"),
+            );
             let [pixels, _] =
                 draw(q, rs.clone(), shader, heap, samplers, true, Outcome::Run).unwrap();
             assert_eq!(pixels[0][0], 12.);

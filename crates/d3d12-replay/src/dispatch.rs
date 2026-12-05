@@ -158,6 +158,9 @@ impl<'a> Runner<'a> {
     /// Optional automatic linear-layout control, respecting the configured
     /// conversion backend (including cache-only misses).
     pub fn compile_linear_msc(&self) -> Result<Arc<CompiledShader>, String> {
+        if self.snapshot.requires_guarded_replay() {
+            return Err("this snapshot requires guarded native replay".into());
+        }
         let opts = CompileOptions { ignore_embedded_root_signature: true, ..Default::default() };
         let pipe = ShaderPipeline::global().map_err(|e| format!("compiling linear control: {e}"))?;
         if pipe.policy() != CompilerPolicy::Msc {

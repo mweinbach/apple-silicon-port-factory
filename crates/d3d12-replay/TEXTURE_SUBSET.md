@@ -21,15 +21,18 @@ original dispatch with its original tables. Use `d3d12-replay --dispatch FILE
 --inspect` to see the actual omissions and retained bindings. For discovery,
 inspect the ordinary GPU preimages in `Snapshot::resources` and choose
 candidates for a fresh capture. A list cannot establish what the GPU read.
+Even two occurrences of the same recipe can use different registers.
 Never combine images from two dispatches.
 
-The recorder derives the full declaration from the DXIL and root signature,
-checks its entire extent against the bound heap, keeps independent declarations,
-all ordinary users of the same array and physical aliases, and copies whole retained
-allocations on both sides. It checks the root bytes and retained descriptors on
-both sides and rechecks write provenance at submission. Ordinary size, placement
-and staging checks still apply. The list accepts at most 65,536 candidates.
-The file has at most 131,072 relocations including runs and ordinary bindings.
+The recorder requires a guardable selection in the original DXIL. It derives
+the full declaration from the shader and root signature and checks the entire
+extent against the bound heap. It keeps independent declarations, all ordinary
+users of the same array and physical aliases. It copies whole retained
+allocations and checks the root bytes and retained descriptors before and
+after the dispatch. It rechecks write provenance at submission. Ordinary
+size, placement and staging checks still apply. The list accepts at most
+65,536 candidates. The file has at most 131,072 relocations including runs
+and ordinary bindings.
 
 PFCDSP v1 retains its existing tags. A table descriptor with tag 7 stores a
 nonzero little-endian u32 count of consecutive omitted logical and physical
@@ -93,9 +96,9 @@ Discard a failed execution even if earlier instructions wrote data.
 
 Inspection prints counts for omissions, proven holes and explicit nulls.
 A successful guard report applies only to that replay. The reference may
-have followed a different path. A byte match
-covers every retained allocation, including read-only data, untouched
-bytes, and all recorded subresources. It makes no claim about the contents
+have followed a different path. A byte match covers every retained
+allocation, including read-only data, untouched bytes and all recorded
+subresources. It makes no claim about the contents
 of omitted entries or a later dispatch. The CLI reports any byte mismatch
 and exits nonzero, including when a source permits several output orders.
 Analyze such differences separately against the original operations.
@@ -105,12 +108,21 @@ Analyze such differences separately against the original operations.
 Run this check on a Mac with Metal 4, the reference converter and Xcode
 Metal tools. It records the full original dispatch with both an empty
 and a populated candidate list. The first replay faults on an omitted read.
-The second checks both selected values, including the final slot. The test also exercises a fixed reader,
-a physical alias, a selected explicit null, an unwritten slot, bounds,
-forged requirements and library bytes, timed failures and cache-only
-hits and misses with the converter and build tools unavailable.
+The second checks both selected values, including the final slot. The test
+also exercises a fixed reader, a physical alias, a selected explicit null,
+an unwritten slot, bounds, forged requirements and library bytes, timed
+failures and cache-only hits and misses with the converter and build tools
+unavailable. The mixed fixture has two texture selectors with different
+lower bounds and a separate raw SRV selection. One control omits a member
+used only by the second selector. Another selects a raw hole while keeping
+all texture operands. Both must report the corresponding register.
+Deleting just the second texture requirement leaves the same combined
+range and must still fail admission.
 
 ```sh
+export MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1
+export MTL_SHADER_VALIDATION_ENABLE_ERROR_REPORTING=1
+export MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1 MTL_SHADER_VALIDATION_ABORT_ON_FAULT=1
 CARGO_BUILD_JOBS=2 cargo test --locked -p d3d12-replay \
   --test gpu_dispatch --target aarch64-apple-darwin -- \
   subset:: --include-ignored --nocapture --test-threads=1

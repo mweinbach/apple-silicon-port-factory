@@ -200,6 +200,18 @@ pub enum Descriptor {
     Sampler([u32; 13]),
 }
 
+impl Descriptor {
+    // All three texture subset tags belong to the same declaration, even
+    // in a file that retained every member but includes a hole or null.
+    fn texture_subset_span(&self) -> Option<u32> {
+        match self {
+            Self::OmittedTextures(n) => Some(*n),
+            Self::UnwrittenTexture | Self::NullTextureSrv(_) => Some(1),
+            _ => None,
+        }
+    }
+}
+
 /// Relocations in [binding_plan] order. An omission covers its whole run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Binding {
@@ -251,17 +263,11 @@ impl Snapshot {
     /// These files need the exact native shader, checked argument layout and
     /// a successful GPU report on every submission, including timed samples.
     pub fn requires_guarded_replay(&self) -> bool {
-        self.bindings.iter().any(|b| {
-            matches!(
-                b,
-                Binding::Table {
-                    descriptor: Descriptor::OmittedTextures(_)
-                        | Descriptor::UnwrittenTexture
-                        | Descriptor::NullTextureSrv(_)
-                        | Descriptor::UnwrittenRaw,
-                    ..
-                }
-            )
+        self.bindings.iter().any(|b| match b {
+            Binding::Table { descriptor, .. } => {
+                descriptor.texture_subset_span().is_some() || matches!(descriptor, Descriptor::UnwrittenRaw)
+            }
+            _ => false,
         })
     }
 
@@ -295,14 +301,13 @@ impl Snapshot {
         let mut subset = None;
         let slots = plan::expand(&ranges, |slot, i| {
             let b = self.bindings.get(i).ok_or("incomplete capture bindings")?;
-            if let Binding::Table { descriptor: Descriptor::OmittedTextures(n), .. } = b {
-                let range = (slot.space, slot.first_register);
-                if !slot.texture_array() || *subset.get_or_insert(range) != range {
-                    return Err("omissions require a single Texture2D SRV array".into());
-                }
-                return Ok(*n);
+            let Binding::Table { descriptor, .. } = b else { return Ok(1) };
+            let Some(n) = descriptor.texture_subset_span() else { return Ok(1) };
+            let range = (slot.space, slot.first_register);
+            if !slot.texture_array() || *subset.get_or_insert(range) != range {
+                return Err("texture subset records require a single Texture2D SRV array".into());
             }
-            Ok(1)
+            Ok(n)
         })?;
         if slots.len() != self.bindings.len() {
             return Err("excess capture bindings".into());

@@ -115,7 +115,7 @@ impl Fixture {
         unsafe { tracked::write_srv(self.slot(i), r, Some(&d)).unwrap() };
     }
 
-    fn record(&self, indirect: bool, shift: usize) -> CommandList {
+    fn begin(&self, shift: usize) -> CommandList {
         let mut l = CommandList::new(ListType::Direct).unwrap();
         l.begin(&self.alloc).unwrap();
         l.copy_buffer(&self.jobs, 0, &self.upload, 0, 128).unwrap();
@@ -127,6 +127,11 @@ impl Fixture {
         l.compute_root
             .set_table(1, self.heap.gpu_base + ((3 + shift) * STEP) as u64)
             .unwrap();
+        l
+    }
+
+    fn record(&self, indirect: bool, shift: usize) -> CommandList {
+        let mut l = self.begin(shift);
         if indirect {
             let layout = IndirectLayout::new(12, &[(arg::DISPATCH, [0; 3])]).unwrap();
             l.execute_indirect(&layout, 1, self.indirect.gpu_va, None, None)
@@ -164,8 +169,8 @@ impl Fixture {
         fault
     }
 
-    fn positive(&self, q: &Queue, stride_four: bool, short: bool) {
-        let l = self.record(false, 0);
+    fn positive(&self, q: &Queue, stride_four: bool, short: bool, indirect: bool) {
+        let l = self.record(indirect, 0);
         // Copy a late exact view from a staging heap. Both descriptions
         // have the same first byte and length. In the short case three
         // components lie outside this volatile view but inside its backing.
@@ -214,7 +219,7 @@ impl Fixture {
         expected[28..30].copy_from_slice(&[0, 0]);
         expected[32..36].copy_from_slice(&[21, 22, 11, 12]);
         assert_eq!(read::<40>(&self.output), expected);
-        eprintln!("indexed raw stride_four={stride_four} short={short}, all 40 words match");
+        eprintln!("indexed raw indirect={indirect} stride_four={stride_four} short={short}, all 40 words match");
     }
 
     fn fault(&self, q: &Queue, index: u32, reason: &str) {
@@ -368,8 +373,7 @@ fn nested(q: &Queue, native: bool) {
 }
 
 fn ordinary(q: &Queue) {
-    // Without tracked writes the direct path must still admit the whole
-    // range. ExecuteIndirect uses the original root and does the same.
+    // Without tracked writes both paths must still admit the whole range.
     let f = Fixture::new(true, false);
     for i in 0..COUNT {
         f.srv(i, Some(&f.input), raw(4, 4));
@@ -382,16 +386,59 @@ fn ordinary(q: &Queue) {
     f.srv(64, Some(&f.input), raw(4, 4));
     f.fault(q, COUNT as u32, "outside the checked range");
     f.fault(q, u32::MAX, "outside the checked range");
-    // The original indirect ABI has no completion report. Even there an
-    // undefined index must stop the lane before fetching a heap-tail view.
+    // The private arguments also report a heap-tail selection here.
     let mut jobs = [[0; 4]; 8];
     jobs[1] = [64, 1, 2, 0];
     jobs[2] = [31, 0, 1, 0];
-    assert_eq!(f.submit(q, f.record(true, 0), jobs), None);
+    let e = f.submit(q, f.record(true, 0), jobs).unwrap();
+    assert!(
+        e.contains("indirect command 0") && e.contains("outside the checked range"),
+        "{e}"
+    );
     let mut expected = EMPTY;
     expected[8..10].copy_from_slice(&[11, 12]);
     expected[12..14].copy_from_slice(&[21, 22]);
     assert_eq!(read::<40>(&f.output), expected);
+}
+
+fn skipped_and_faulted(q: &Queue, f: &Fixture) {
+    let mut jobs = [[0; 4]; 8];
+    jobs[3] = [0, 3, 2, 0]; // valid stride-four view followed by a hole
+    jobs[6] = [31, 0, 1, 0];
+    let mut partial = EMPTY;
+    partial[16..18].copy_from_slice(&[11, 12]);
+    partial[28..30].copy_from_slice(&[21, 22]);
+    let pred = buffer(&[0; 2]);
+    for predicated in [false, true] {
+        for active in [false, true] {
+            let list = if predicated {
+                let mut l = f.begin(0);
+                l.set_predication(Some((pred.gpu_va, 0)));
+                l.dispatch(1, 1, 1).unwrap();
+                l.close().unwrap();
+                write(&pred, &[0, u32::from(active)]);
+                l
+            } else {
+                let l = f.record(true, 0);
+                write(&f.indirect, &[1, u32::from(active), 1]);
+                l
+            };
+            let fault = f.submit(q, list, jobs);
+            if active {
+                let e = fault.expect("raw hole must fault before the fence");
+                assert!(
+                    e.contains("indirect command 0")
+                        && e.contains("raw SRV t10 ")
+                        && e.contains("no tracked"),
+                    "{e}"
+                );
+                assert_eq!(read::<40>(&f.output), partial);
+            } else {
+                assert_eq!(fault, None);
+                assert_eq!(read::<40>(&f.output), EMPTY);
+            }
+        }
+    }
 }
 
 fn placed(q: &Queue, f: &Fixture) {
@@ -441,10 +488,13 @@ pub(super) fn run(q: &Queue) {
     // No candidate is valid. A dispatch that executes no load is legal.
     assert_eq!(f.submit(q, f.record(false, 0), [[0; 4]; 8]), None);
     assert_eq!(read::<40>(&f.output), EMPTY);
-    for short in [false, true] {
-        f.positive(q, false, short);
-        f.positive(q, true, short);
+    for indirect in [false, true] {
+        for short in [false, true] {
+            f.positive(q, false, short, indirect);
+            f.positive(q, true, short, indirect);
+        }
     }
+    skipped_and_faulted(q, &f);
     f.fault(q, 1, "incompatible overlapping buffer");
     f.fault(q, 2, "incompatible live view");
     f.fault(q, 3, "no tracked");
@@ -477,11 +527,7 @@ pub(super) fn run(q: &Queue) {
     stale.retire_native_access();
     f.fault(q, 3, "released");
     rejected(q, &f.record(false, 2), "exceeds");
-    rejected(
-        q,
-        &f.record(true, 0),
-        "incompatible live view Structured(4)",
-    );
+    rejected(q, &f.record(true, 2), "exceeds");
     // Fail after populating the arguments, then change the selected slot.
     // Retry must recompute the packed views and the original write set.
     let l = f.record(false, 0);
@@ -511,10 +557,24 @@ fn physical() {
         // Compare in-bounds loads. MSC 4.0.1 reads past a short raw view
         // into its backing here. The native short test checks the D3D
         // per-word result independently, including the untouched guards.
-        f.positive(&q, false, false);
-        f.positive(&q, true, false);
+        for indirect in [false, true] {
+            f.positive(&q, false, false, indirect);
+            f.positive(&q, true, false, indirect);
+        }
     } else {
         run(&q);
         converters::assert_no_converters();
+        let p = ShaderPipeline::global().unwrap();
+        let stats = p.stats();
+        eprintln!(
+            "namespace {} conversions {} disk hits {}",
+            p.converter_fingerprint(),
+            stats.compiles,
+            stats.disk_hits
+        );
+        if env::var("PORT_SHADER_BACKEND").as_deref() == Ok("cache-only") {
+            assert_eq!(stats.compiles, 0);
+            assert!(stats.disk_hits > 0);
+        }
     }
 }

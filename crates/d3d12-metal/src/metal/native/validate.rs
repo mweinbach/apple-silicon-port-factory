@@ -91,7 +91,10 @@ impl Plan {
                     args.publish(group, live, &mut aliases, keep)?;
                 }
                 aliases.finish().map_err(|e| match group.first() {
-                    Some(check) => check.diagnostic(e),
+                    Some(check) => format!(
+                        "native descriptor admission for group containing {:?} {:032x}: {e}",
+                        check.stage, check.key
+                    ),
                     None => format!("native descriptor admission: {e}"),
                 })
             })?;
@@ -200,6 +203,14 @@ impl Check {
             (false, false) => Mode::Read,
             (false, true) => Mode::AtomicRead,
             (true, false) if texture != 0 => Mode::TextureUav(texture, self.stage),
+            (true, false)
+                if matches!(self.access.kind, Kind::Raw | Kind::Structured { .. })
+                    && self.access.read
+                    && !self.access.write
+                    && !self.access.counter =>
+            {
+                Mode::ReadUav
+            }
             (true, false) => Mode::Uav,
             (true, true) => Mode::AtomicUav,
         })

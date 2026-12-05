@@ -11,6 +11,8 @@ use dxil_metal::{
 pub(super) enum Mode {
     Read,
     Attachment(u8),
+    // Ordinary raw/structured device words reached through a load-only UAV.
+    ReadUav,
     Uav,
     // Even if two writable arguments name the same Metal view, only
     // repeated accesses through the very same argument may overlap.
@@ -25,6 +27,16 @@ pub(super) enum Mode {
     // Physical slot address. The same slot may be used many times, but
     // two distinct UAVs cannot name the same word in a dispatch.
     Counter(u64),
+}
+
+impl Mode {
+    fn compatible(self, other: Self) -> bool {
+        self == other
+            || matches!(
+                (self, other),
+                (Self::ReadUav, Self::Read | Self::Uav) | (Self::Read | Self::Uav, Self::ReadUav)
+            )
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -156,19 +168,24 @@ impl Aliases {
     }
 
     pub fn finish(mut self) -> Result<(), String> {
-        // Sorting avoids quadratic work on indexed arrays. Equal modes may
-        // overlap. Track the entire union, including nested shorter ranges.
+        // A load-only UAV can share bytes with another ordinary UAV or
+        // with a read (including an indirect argument). A writer and the
+        // argument must still be disjoint. Keep the longest remaining span
+        // for load-only UAVs separately. All other simultaneously live
+        // spans must have the same mode, so one more span suffices.
         self.spans
             .sort_unstable_by_key(|&(space, start, _, _)| (space, start));
         let mut previous = Space::Buffer;
-        let mut end = 0;
-        let mut mode = Mode::Read;
+        let mut active: [Option<(u64, u64, Mode)>; 2] = [None; 2];
         for (space, lo, hi, next) in self.spans {
             if previous != space {
                 previous = space;
-                end = 0;
+                active = [None; 2];
             }
-            if lo < end && mode != next {
+            for &(start, end, mode) in active.iter().flatten() {
+                if lo >= end || mode.compatible(next) {
+                    continue;
+                }
                 match (mode, next) {
                     (Mode::Counter(_), Mode::Counter(_)) => {
                         return Err("distinct UAV slots share a counter word".into())
@@ -185,11 +202,13 @@ impl Aliases {
                     Space::Texture(_, mip) => format!("texture mip {mip} slice {lo}"),
                 };
                 return Err(format!(
-                    "incompatible overlapping {location} ({mode:?}, {next:?})"
+                    "incompatible overlapping {location} ({mode:?} [{start:#x}, {end:#x}), {next:?} [{lo:#x}, {hi:#x}))"
                 ));
             }
-            mode = next;
-            end = end.max(hi);
+            let span = &mut active[usize::from(next == Mode::ReadUav)];
+            if span.is_none_or(|(_, end, _)| end < hi) {
+                *span = Some((lo, hi, next));
+            }
         }
         Ok(())
     }
@@ -203,7 +222,7 @@ impl Aliases {
             .spans
             .iter()
             .filter_map(|&(space, lo, hi, mode)| {
-                (space == Space::Buffer && mode != read).then_some((lo, hi))
+                (space == Space::Buffer && !mode.compatible(read)).then_some((lo, hi))
             })
             .collect();
         spans.sort_unstable();
@@ -229,6 +248,51 @@ mod tests {
             buffers: true,
             textures: true,
             ..Aliases::default()
+        }
+    }
+
+    #[test]
+    fn load_only_uav_does_not_hide_a_writer_or_an_incompatible_view() {
+        let mut a = all();
+        a.buffer(0, 128, Mode::ReadUav);
+        a.input_buffer(80, 92);
+        a.buffer(92, 96, Mode::Uav);
+        let readable = a.disjoint_buffer_reads(Mode::Read);
+        assert!(readable(80, 92) && !readable(80, 93));
+        assert!(!a.disjoint_buffer_reads(Mode::AtomicRead)(0, 4));
+        a.finish().unwrap();
+
+        // Exercise both sweep orders, including equal starts, short nested
+        // spans and a load-only UAV that bridges two disjoint accesses.
+        for (lo, hi) in [(0, 128), (20, 24), (8, 80), (32, 40)] {
+            for (start, end) in [(0, 8), (8, 32), (16, 24), (24, 48), (36, 128)] {
+                for flip in [false, true] {
+                    let mut a = all();
+                    let (first, second) = if flip {
+                        (Mode::Read, Mode::Uav)
+                    } else {
+                        (Mode::Uav, Mode::Read)
+                    };
+                    a.buffer(8, 100, Mode::ReadUav);
+                    a.buffer(lo, hi, first);
+                    a.buffer(32, 36, Mode::ReadUav);
+                    a.buffer(start, end, second);
+                    assert_eq!(a.finish().is_ok(), hi <= start || end <= lo);
+                }
+            }
+        }
+        for mode in [
+            Mode::AtomicRead,
+            Mode::AtomicUav,
+            Mode::CoherentWords,
+            Mode::Counter(1),
+            Mode::TextureUav(3, ShaderStage::Compute),
+        ] {
+            let mut a = all();
+            a.buffer(0, 128, Mode::ReadUav);
+            a.buffer(8, 12, Mode::Read);
+            a.buffer(64, 68, mode);
+            assert!(a.finish().is_err(), "{mode:?}");
         }
     }
 

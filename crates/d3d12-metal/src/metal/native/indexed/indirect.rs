@@ -34,8 +34,8 @@ pub(in super::super) fn record(
 ) -> Result<Expansion, String> {
     let (root, original_stride) = patched.unwrap_or((template, 0));
     let (offset, directories) = layout(group, checks, root)?;
-    if count == 0 || !checks.iter().any(|c| c.access.guarded_texture) {
-        return Err("missing checked indirect texture selection".into());
+    if count == 0 {
+        return Err("empty checked indirect batch".into());
     }
     if patched.is_some() && original_stride == 0
         || u64::from(count - 1)
