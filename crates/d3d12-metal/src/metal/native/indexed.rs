@@ -70,7 +70,13 @@ struct Report {
     // Both allocations stay resident through GPU completion, even if the
     // recording is destroyed. A failed batch drops its unpublished payload.
     _arguments: Arc<Arguments>,
+    directory: Directory,
+}
+
+struct Directory {
     payload: Shared,
+    dispatch: Dispatch,
+    stage: dxil_metal::ShaderStage,
     kind: &'static str,
     key: u128,
     space: u32,
@@ -82,20 +88,30 @@ struct Report {
 
 impl guarded::Report for Report {
     fn check(&self) -> Result<(), String> {
+        let d = &self.directory;
+        if let Some(reg) = failed_register(d.status())
+            .map_err(|e| format!("native compute {:032x}: {e}", d.key))?
+        {
+            return Err(d.failure(reg));
+        }
+        Ok(())
+    }
+}
+
+impl Directory {
+    fn status(&self) -> Status {
         // Only after ordered queue completion or synchronous timing feedback.
-        let status = unsafe {
+        unsafe {
             self.payload
                 .0
                 .contents()
                 .as_ptr()
                 .cast::<Status>()
                 .read_volatile()
-        };
-        let Some(reg) = failed_register(status)
-            .map_err(|e| format!("native compute {:032x}: {e}", self.key))?
-        else {
-            return Ok(());
-        };
+        }
+    }
+
+    fn failure(&self, reg: u32) -> String {
         let location = match reg.checked_sub(self.register).filter(|&i| i < self.count) {
             Some(i) => {
                 let why = self
@@ -109,10 +125,13 @@ impl guarded::Report for Report {
                 self.register, self.count
             ),
         };
-        Err(format!(
-            "native compute {:032x} rejected indexed {} SRV t{reg} space {}, {location}",
-            self.key, self.kind, self.space
-        ))
+        format!(
+            "native {} {:032x} rejected indexed {} SRV t{reg} space {}, {location}",
+            format!("{:?}", self.stage).to_ascii_lowercase(),
+            self.key,
+            self.kind,
+            self.space
+        )
     }
 }
 
@@ -151,6 +170,39 @@ impl Arguments {
         aliases: &mut Aliases,
         keep: &mut Pins,
     ) -> Result<(), String> {
+        let directory = Directory::build(check, live, aliases, keep, self.root)?;
+        let offset = self.offset + n * size_of::<Dispatch>();
+        if offset + size_of::<Dispatch>() > self.buffer.0.length() {
+            return Err("inconsistent indexed dispatch directory count".into());
+        }
+        // Exclusive recording claim. Rewrite every argument on each retry.
+        // No GPU can see it before every group in the batch passes.
+        unsafe {
+            self.buffer
+                .0
+                .contents()
+                .as_ptr()
+                .cast::<u8>()
+                .add(offset)
+                .cast::<Dispatch>()
+                .write(directory.dispatch);
+        }
+        keep.reports.push(Box::new(Report {
+            _arguments: self.clone(),
+            directory,
+        }));
+        Ok(())
+    }
+}
+
+impl Directory {
+    fn build(
+        check: &Check,
+        live: &Registry,
+        aliases: &mut Aliases,
+        keep: &mut Pins,
+        root: u64,
+    ) -> Result<Self, String> {
         let a = &check.access;
         let (Binding::Table { index, .. }, Source::Table { heap, table }, Some(count)) =
             (a.binding, &check.source, a.count)
@@ -223,28 +275,13 @@ impl Arguments {
             check.admit(live, keep, aliases)?;
         }
         let (payload, dispatch) = if a.guarded_texture {
-            pack(self.root, &pages, &textures)?
+            pack(root, &pages, &textures)?
         } else {
-            pack(self.root, &pages, &raw)?
+            pack(root, &pages, &raw)?
         };
-        let offset = self.offset + n * size_of::<Dispatch>();
-        if offset + size_of::<Dispatch>() > self.buffer.0.length() {
-            return Err("inconsistent indexed dispatch directory count".into());
-        }
-        // Exclusive recording claim. Rewrite every argument on each retry.
-        // No GPU can see it before every group in the batch passes.
-        unsafe {
-            self.buffer
-                .0
-                .contents()
-                .as_ptr()
-                .cast::<u8>()
-                .add(offset)
-                .cast::<Dispatch>()
-                .write(dispatch);
-        }
-        keep.reports.push(Box::new(Report {
-            _arguments: self.clone(),
+        Ok(Self {
+            dispatch,
+            stage: check.stage,
             payload,
             kind: if a.guarded_texture { "texture" } else { "raw" },
             key: check.key,
@@ -253,8 +290,7 @@ impl Arguments {
             count,
             index,
             denied,
-        }));
-        Ok(())
+        })
     }
 }
 
