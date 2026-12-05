@@ -1,4 +1,4 @@
-// dxc -T cs_6_6 -E main -validator-version 1.7 -Qstrip_debug -Qstrip_reflect -Fo array_uav.cs.dxil array_uav.hlsl
+// dxc -T cs_6_6 -E main -validator-version 1.7 -res-may-alias -Qstrip_debug -Qstrip_reflect -Fo array_uav.cs.dxil array_uav.hlsl
 // Sign unsigned DXC output with dxil_metal::dxbc::sign_container.
 // Only two fixed registers of this range are accessed. The middle
 // descriptor can name the same mip as exchange without another access.
