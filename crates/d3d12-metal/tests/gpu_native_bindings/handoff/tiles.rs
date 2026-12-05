@@ -90,14 +90,29 @@ impl Case {
         size: [u32; 3],
         parent: Option<&Resource>,
     ) -> Self {
+        Self::with_sizes(q, shader, clear, source, OLD, size, parent)
+    }
+
+    fn with_sizes(
+        q: &Queue,
+        shader: &[u8],
+        clear: bool,
+        source: Option<&Resource>,
+        prior: [u32; 3],
+        size: [u32; 3],
+        parent: Option<&Resource>,
+    ) -> Self {
+        use d3d12_metal::metal::resource::allocation_info;
+
         let a = CommandAllocator::new(ListType::Direct).unwrap();
-        let small = image(10, OLD, RT | UAV);
+        let previous = image(10, prior, RT | UAV);
         let incoming = image(10, size, RT | UAV);
-        let (old, new) = if size == LARGER {
+        let bytes = |d| allocation_info(d).unwrap().0;
+        let (old, new) = if bytes(&incoming) > bytes(&previous) {
             let new = placed(incoming, parent);
-            (placed(small, Some(&new)), new)
+            (placed(previous, Some(&new)), new)
         } else {
-            let old = placed(small, parent);
+            let old = placed(previous, parent);
             let new = placed(incoming, Some(&old));
             (old, new)
         };
@@ -155,7 +170,7 @@ impl Case {
             init.barrier_list(&[transition(&old, 8, 0x40)]);
             execute(q, init);
         } else {
-            let _copy = Transfer::upload(&mut init, &old, &[0x34; 8].repeat(count(OLD)));
+            let _copy = Transfer::upload(&mut init, &old, &[0x34; 8].repeat(count(prior)));
             init.barrier_list(&[transition(&old, 0x400, 0x40)]);
             execute(q, init);
         }
@@ -167,7 +182,7 @@ impl Case {
             mirror,
             read,
             paint,
-            prior: buffer(&OLD),
+            prior: buffer(&prior),
             upload: buffer(&[0; CAP + 10]),
             args: shared(32, heap_type::DEFAULT),
             list: shared(4 * (CAP + 2), heap_type::DEFAULT),

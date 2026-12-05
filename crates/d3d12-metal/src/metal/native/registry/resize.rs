@@ -399,3 +399,50 @@ impl Pins {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::depth_history::tracked_contacts;
+    use super::*;
+
+    // Real placements are aligned. Isolate the suffix and pending checks
+    // from live registration (which would also reject a shifted alias).
+    #[test]
+    fn returning_pair_includes_the_last_byte() {
+        let before = Range {
+            heap: 1,
+            lo: 8,
+            hi: 32,
+            owner: 1,
+        };
+        let after = Range {
+            hi: 16,
+            owner: 2,
+            ..before
+        };
+        let resize = Resize {
+            before,
+            after,
+            growing: false,
+            initialization: Initialization::GatherPair,
+        };
+        assert!(!resize.pending_conflict(before));
+        assert!(resize.pending_conflict(after));
+        for (lo, hit) in [(7, false), (8, true), (16, true), (31, true), (32, false)] {
+            let alias = Range {
+                lo,
+                hi: lo + 1,
+                owner: 3,
+                ..before
+            };
+            assert_eq!(resize.pending_conflict(alias), hit);
+            let mut contacts = tracked_contacts();
+            let cut = contacts.render_cut().unwrap();
+            contacts.touch(alias);
+            assert_eq!(contacts.pair_suffix(cut, resize, &[after]), !hit);
+            let cut = contacts.render_cut().unwrap();
+            contacts.named(alias);
+            assert_eq!(contacts.pair_suffix(cut, resize, &[after]), !hit);
+        }
+    }
+}
