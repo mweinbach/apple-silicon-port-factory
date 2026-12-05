@@ -61,14 +61,6 @@ pub struct TimedReplay<'a> {
     variants: Vec<Variant>,
 }
 
-impl Drop for TimedReplay<'_> {
-    fn drop(&mut self) {
-        // DescriptorHeap::drop consults the same thread-local registration
-        // switch as creation. Remove both private heaps even in an MSC host.
-        native::registered(|| drop(self.compatible.take()));
-    }
-}
-
 impl<'a> TimedReplay<'a> {
     /// The recorded compatible kernel always has index zero.
     pub const RECORDED: usize = 0;
@@ -110,7 +102,7 @@ impl<'a> TimedReplay<'a> {
         // Check every candidate's requirements using the ordinary relocation
         // path. The source of every descriptor is the same snapshot and set
         // of images. Reuse one relocated root, then admit its *actual* contents
-        // at each commit. Drop any temporary heaps inside the registration scope.
+        // at each commit.
         native::registered(|| {
             let s = self.snapshot;
             let args = compatible(s, &self.images, &s.slots()?, &self.rs, Some(&shader))?;
@@ -152,8 +144,11 @@ impl<'a> TimedReplay<'a> {
             self.started = true;
             let bound = v.linear.as_mut().or(self.compatible.as_mut()).expect("live replay arguments");
             for d in &bound.args.depth_slots {
-                let bytes = if v.native.is_some() { d.native } else { d.recorded };
-                write_slot(&bound.args.heaps[0], d.index, bytes);
+                if v.native.is_some() {
+                    write_native(&bound.args.heaps[0], d.index, Class::Srv, d.native)?;
+                } else {
+                    write_slot(&bound.args.heaps[0], d.index, d.recorded);
+                }
             }
             submit(&self.queue, None, |e| {
                 for i in &self.images {

@@ -260,6 +260,22 @@ unsafe fn store(
     tracked
 }
 
+// The isolated dispatch replayer has already re-encoded the captured D3D
+// view on its new resources and checked every relocated byte. Keep that
+// exact result through timing switches in an otherwise reference process.
+// The caller owns a private live slot with no outstanding GPU access.
+#[cfg(target_os = "macos")]
+pub(in crate::metal) unsafe fn write_recreated(
+    dst: usize,
+    class: Class,
+    entry: Encoded,
+) -> Result<(), String> {
+    if !unsafe { store(dst, class, Some(entry), class == Class::Cbv, None) } {
+        return Err("native replay requires a tracked resource heap".into());
+    }
+    Ok(())
+}
+
 /// Write a CBV. None writes a null descriptor.
 ///
 /// # Safety

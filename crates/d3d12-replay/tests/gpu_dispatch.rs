@@ -588,22 +588,38 @@ fn verify(case: &str, file: &Path) {
         } else if case == "words" {
             check_atomic_words(&s, &native);
         } else if case == "arrays" {
-            // The final indexed SRV's plane is absent from the 24-byte
-            // Metal entry. A valid first slot cannot admit this second one.
-            let mut bad = s.clone();
-            let i =
-                bad.slots().unwrap().iter().position(|p| p.class == Class::Srv && p.register == 5).unwrap();
-            let Binding::Table {
-                descriptor: Descriptor::Texture { origin: Some(ViewDesc::Explicit(words)), .. },
-                ..
-            } = &mut bad.bindings[i]
-            else {
+            // Rebuild two slots for the very same slice. An invalid plane
+            // has identical Metal bytes. It must fail on the second slot
+            // without making the first slot ambiguous.
+            let mut shared = s.clone();
+            let slots = shared.slots().unwrap();
+            let at = |reg| slots.iter().position(|p| p.class == Class::Srv && p.register == reg).unwrap();
+            let Binding::Table { descriptor: first, .. } = shared.bindings[at(4)].clone() else {
+                unreachable!()
+            };
+            let Binding::Table { descriptor, .. } = &mut shared.bindings[at(5)] else {
+                unreachable!()
+            };
+            let Descriptor::Texture { origin: Some(ViewDesc::Explicit(words)), .. } = descriptor else {
                 unreachable!()
             };
             assert_eq!(words[5], 1, "copy used the explicit one-mip SRV");
+            *descriptor = first;
+            let output = slots.iter().position(|p| p.class == Class::Uav).unwrap();
+            let Binding::Root { resource, .. } = shared.bindings[output] else { unreachable!() };
+            shared.resources[resource as usize].after = support::arrays::expected(true);
+            assert!(Runner::new(&shared).unwrap().run_native(&native).unwrap().passed());
+            let mut bad = shared;
+            let Binding::Table {
+                descriptor: Descriptor::Texture { origin: Some(ViewDesc::Explicit(words)), .. },
+                ..
+            } = &mut bad.bindings[at(5)]
+            else {
+                unreachable!()
+            };
             words[8] = 1;
             let err = Runner::new(&bad).unwrap().run_native(&native).unwrap_err();
-            assert!(err.contains("command buffer 0") && err.contains("unsupported SRV plane"), "{err}");
+            assert!(err.contains("command buffer 0") && err.contains("slot 2: unsupported SRV plane"), "{err}");
         }
     }
     assert_eq!(reference, r.reference().unwrap());
