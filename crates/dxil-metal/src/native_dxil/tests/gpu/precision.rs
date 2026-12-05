@@ -142,6 +142,7 @@ fn minimum(g: &Gpu, k: &Kernel) {
         }
     }
     let actual = run_words(g, k, &input, GROUPS as u32);
+    assert_eq!(actual.len(), expected.len());
     for (i, (a, b)) in actual.iter().zip(expected).enumerate() {
         assert_eq!(*a, b, "minimum-precision word {i}");
     }
@@ -217,12 +218,19 @@ fn cached_precision() {
         let req = CompileRequest::new(dxil, Some(&rs), &opts);
         let s = p.compile(&req).unwrap();
         assert_eq!(s.producer, ShaderProducer::NativeDxil);
-        assert_eq!(
-            s.native_bindings,
-            Some(crate::native::NativeBindings::Dxil(
-                translate(&req).unwrap().access
-            ))
-        );
+        assert_eq!(s.key, req.cache_key(p.converter_fingerprint()));
+        // The player uses only the serialized contract. Check it against
+        // the authored root layout without invoking the translator again.
+        let Some(crate::native::NativeBindings::Dxil(access)) = &s.native_bindings else {
+            panic!("missing DXIL binding contract");
+        };
+        let [a] = access.as_slice() else {
+            panic!("expected a single raw UAV");
+        };
+        assert_eq!((a.class, a.space, a.register), (Class::Uav, 0, 0));
+        assert_eq!(a.kind, ResourceKind::Raw);
+        assert_eq!(a.binding, Binding::Root { offset: 0 });
+        assert!(a.read && a.write);
         check(&g, &g.metallib(&s));
         if player {
             let other = CompileOptions {

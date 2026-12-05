@@ -49,7 +49,9 @@ Metal tools installed. Commands at the top of the authored HLSL fixtures
 rebuild their DXIL. The readbacks use both native translation modes and a
 production offline library. A fresh process reopens that library with
 converter search paths absent, host fallback disabled and no tools on PATH.
-It checks a deliberate cache miss as well as the successful dispatch.
+It checks the stored binding contract directly against the authored root
+layout and dispatches without translating again. A deliberate cache miss
+must fail.
 The iOS check builds libraries only.
 
 ```sh
