@@ -3,20 +3,27 @@
 use super::*;
 use d3d12_metal::{metal::heap::Heap, types::HeapDesc};
 
-fn named(f: &Case, r: &Resource) -> CommandList {
+pub(super) fn named(f: &Case, r: &Resource) -> CommandList {
     let mut l = begin(&f.a);
     l.aliasing_barrier(None, Some(r));
     l.close().unwrap();
     l
 }
 
-fn tail(f: &Case) -> Resource {
-    let offset = allocation_info(&f.old.desc).unwrap().0;
+pub(super) fn tail(f: &Case) -> Resource {
+    let a = allocation_info(&f.old.desc).unwrap().0;
+    let b = allocation_info(&f.new.desc).unwrap().0;
+    let tiny = image(10, [1; 3], RT | UAV);
+    let offset = a.max(b) - allocation_info(&tiny).unwrap().0;
+    assert!(offset >= a.min(b));
+    if a > b {
+        assert!(offset > b, "leave a gap before the predecessor's last page");
+    }
     Resource::new_placed_default(
         f.new.placed_in.as_ref().unwrap(),
         offset,
-        &f.old.desc,
-        "rounded extension",
+        &tiny,
+        "last page of the larger allocation",
     )
     .unwrap()
 }
@@ -39,14 +46,25 @@ fn placed_buffer(d: &ResourceDesc) -> Box<Resource> {
     Box::new(Resource::new_placed_default(&heap, 0, d, "placed pair input").unwrap())
 }
 
-fn protected() {
+fn protected(shrink: bool) {
     let q = &Queue::new(ListType::Direct, "joined protection").unwrap();
     let other = &Queue::new(ListType::Direct, "overlap probes").unwrap();
-    let mut p = Pair::new(q, LARGER, true);
+    let mut p = if shrink {
+        Pair::with_sizes(q, WIDE, NEW, true)
+    } else {
+        Pair::new(q, LARGER, true)
+    };
     p.f.args = placed_buffer(&p.f.args.desc);
     p.f.list = placed_buffer(&p.f.list.desc);
     list(&p.writer, &p.f.list, CAP);
-    let idle = placed(p.f.new.desc, Some(&p.f.new));
+    let idle = placed(
+        if shrink {
+            image(10, OLD, RT | UAV)
+        } else {
+            p.f.new.desc
+        },
+        Some(&p.f.new),
+    );
     let prior = named(&p.f, &idle);
     q.try_submit(&[&prior.cb]).unwrap();
     q.wait_idle();
@@ -57,12 +75,13 @@ fn protected() {
     let before = warnings();
     q.try_submit(&[&l.cb]).unwrap();
     // Allocate the tail alias only after publication. It overlaps none
-    // of the old bytes. Every input and output is reserved in both orders.
+    // of the smaller placement. Both complete spans must be reserved.
     let late = tail(&p.f);
     for r in [
         &late,
         &*idle,
         &*p.f.old,
+        &*p.f.new,
         &*p.f.mirror,
         &*p.f.args,
         &*p.f.list,
@@ -105,12 +124,20 @@ enum Restriction {
     PendingRetired,
     Unordered,
     Gap,
+    NamedOld,
+    NamedTail,
+    EmptyLater,
+    ReleasedSibling,
+    EquivalentSibling,
+    ForeignSibling,
+    PendingSibling,
+    PendingPeer,
 }
 
-fn restricted(why: Restriction, work: bool) {
+fn restricted(why: Restriction, work: bool, prior: [u32; 3], size: [u32; 3]) {
     let q = &Queue::new(ListType::Direct, "independent checks").unwrap();
     let other = &Queue::new(ListType::Direct, "earlier contacts").unwrap();
-    let p = Pair::new(q, LARGER, !matches!(why, Restriction::NoWrite));
+    let p = Pair::with_sizes(q, prior, size, !matches!(why, Restriction::NoWrite));
     let f = &p.f;
     let mut earlier = None;
     let mut later = None;
@@ -161,6 +188,28 @@ fn restricted(why: Restriction, work: bool) {
             earlier = Some(touching);
             drop(alias);
         }
+        Restriction::PendingPeer => {
+            // A named endpoint in an unordered pending batch needs
+            // protection even when it touches only a side output.
+            let touch = named(f, &f.peer);
+            gate = Some(Gate::hold(other));
+            other.try_submit(&[&touch.cb]).unwrap();
+            earlier = Some(touch);
+        }
+        Restriction::ForeignSibling | Restriction::PendingSibling => {
+            let alias = placed(image(10, OLD, RT | UAV), Some(&f.old));
+            let touch = named(f, &alias);
+            if matches!(why, Restriction::PendingSibling) {
+                gate = Some(Gate::hold(q));
+                q.try_submit(&[&touch.cb]).unwrap();
+            } else {
+                other.try_submit(&[&touch.cb]).unwrap();
+                other.wait_idle();
+                assert_eq!(other.take_submission_error(), None);
+            }
+            earlier = Some(touch);
+            extra = Some(alias);
+        }
         _ => (),
     }
     p.start(&mut l, None);
@@ -174,6 +223,27 @@ fn restricted(why: Restriction, work: bool) {
         Restriction::OldAgain => Some(snapshot(&mut l, &f.old, 0x40)),
         Restriction::NamedTarget => {
             later = Some(named(f, &f.new));
+            None
+        }
+        Restriction::NamedOld => {
+            later = Some(named(f, &f.old));
+            None
+        }
+        Restriction::NamedTail => {
+            let alias = Box::new(tail(f));
+            later = Some(named(f, &alias));
+            extra = Some(alias);
+            None
+        }
+        Restriction::EmptyLater => {
+            // The old read is only possible, even in the later list.
+            // A CPU guess about either argument cannot retire its span.
+            write(&f.prior, &[0, 1, 1]);
+            let mut next = begin(&f.a);
+            next.barrier_list(&[transition(&f.mirror, 0x40, 8)]);
+            f.reader(&mut next);
+            next.close().unwrap();
+            later = Some(next);
             None
         }
         Restriction::InputGrant => {
@@ -194,6 +264,17 @@ fn restricted(why: Restriction, work: bool) {
     };
     let peer = snapshot(&mut l, &f.peer, 8);
     l.close().unwrap();
+    // Change only the live registrations after recording. A released
+    // API owner can still have its physical backing and registry entry.
+    match why {
+        Restriction::ReleasedSibling => {
+            let alias = placed(image(10, OLD, RT | UAV), Some(&f.old));
+            alias.retire_native_access();
+            extra = Some(alias);
+        }
+        Restriction::EquivalentSibling => extra = Some(placed(f.new.desc, Some(&f.new))),
+        _ => (),
+    }
     p.set(if work { [1; 3] } else { [0, 5, 1] }, &[0], [3, 0, 1]);
     let before = warnings();
     let mut cbs = vec![&*l.cb];
@@ -202,6 +283,8 @@ fn restricted(why: Restriction, work: bool) {
     }
     q.try_submit(&cbs).unwrap();
     drop(gate);
+    other.wait_idle();
+    assert_eq!(other.take_submission_error(), None);
     q.wait_idle();
     let error = q.take_submission_error();
     if work {
@@ -211,6 +294,19 @@ fn restricted(why: Restriction, work: bool) {
                 && e.contains("observed [1, 1, 1], launch [0, 0, 0]"),
             "{why:?}: {e}"
         );
+        let reason = match why {
+            Restriction::NamedOld | Restriction::EmptyLater => "later contact",
+            Restriction::NamedTail => "another placement already contacted",
+            Restriction::ReleasedSibling => "no longer live",
+            Restriction::EquivalentSibling => "equivalent placement",
+            Restriction::ForeignSibling => "idle history",
+            Restriction::PendingSibling => "pending placement use",
+            Restriction::PendingPeer => "unordered submission",
+            Restriction::PendingRetired if prior == WIDE => "retired placement",
+            Restriction::Tail if prior == WIDE => "protected gather range",
+            _ => "Required an empty GPU dispatch",
+        };
+        assert!(e.contains(reason), "{why:?}: {e}");
         assert_eq!(warnings(), before);
     } else {
         assert_eq!(error, None, "{why:?}");
@@ -222,7 +318,7 @@ fn restricted(why: Restriction, work: bool) {
     }
     check_equal(&peer.read(), &peer_bytes());
     if let Some(t) = old {
-        check_equal(&t.read(), &pixel(CLEAR).repeat(count(OLD)));
+        check_equal(&t.read(), &pixel(CLEAR).repeat(count(prior)));
     }
     drop((extra, earlier));
 }
@@ -474,7 +570,8 @@ fn later_failure() {
 }
 
 pub(super) fn run(q: &Queue) {
-    protected();
+    protected(false);
+    protected(true);
     repaired(q);
     retry_after_publication_check(q);
     conditional_link(false);
@@ -497,8 +594,29 @@ pub(super) fn run(q: &Queue) {
         Restriction::Unordered,
         Restriction::Gap,
     ] {
-        restricted(why, false);
-        restricted(why, true);
+        for work in [false, true] {
+            restricted(why, work, OLD, LARGER);
+            restricted(why, work, WIDE, NEW);
+        }
+    }
+    for why in [
+        Restriction::NamedOld,
+        Restriction::NamedTail,
+        Restriction::EmptyLater,
+        Restriction::ReleasedSibling,
+        Restriction::EquivalentSibling,
+        Restriction::ForeignSibling,
+        Restriction::PendingSibling,
+        Restriction::PendingPeer,
+    ] {
+        for work in [false, true] {
+            restricted(why, work, WIDE, NEW);
+        }
+    }
+    // With equal rounded sizes there is no extension to inspect. Shrink
+    // still requires the complete live set, including equivalent aliases.
+    for work in [false, true] {
+        restricted(Restriction::EquivalentSibling, work, OLD, NEW);
     }
     neighbors(false);
     neighbors(true);

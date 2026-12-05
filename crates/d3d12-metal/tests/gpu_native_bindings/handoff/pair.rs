@@ -6,12 +6,17 @@ use descriptor::sampler_heap as sam;
 
 #[path = "pair/guards.rs"]
 mod guards;
+#[path = "pair/returning.rs"]
+mod returning;
 
 const WRITE: &[u8] =
     include_bytes!("../../../../dxil-metal/tests/fixtures/tiled_gather_writeTile.cs.dxil");
 const SAMPLE: &[u8] =
     include_bytes!("../../../../dxil-metal/tests/fixtures/tiled_gather_readTile.cs.dxil");
 const SMALL: [u32; 3] = [25, 17, 1];
+// Enough space between the incoming end and the last rounded page to
+// distinguish a whole predecessor check from a check at the boundary.
+const WIDE: [u32; 3] = [65, 257, 1];
 const BLACK: ClearValue = ClearValue::Float([0.; 4]);
 const SEED: ClearValue = ClearValue::Float([2., 4., 8., 16.]);
 const READ_WORDS: [u32; 3] = [0, 1, EDGE];
@@ -77,14 +82,19 @@ fn initialize(l: &mut CommandList, r: &Resource, state: u32, value: ClearValue) 
 
 impl Pair {
     fn new(q: &Queue, size: [u32; 3], history: bool) -> Self {
+        Self::with_sizes(q, OLD, size, history)
+    }
+
+    fn with_sizes(q: &Queue, prior: [u32; 3], size: [u32; 3], history: bool) -> Self {
         // Both aliases start with independent whole copies. Only the
         // additional UAV clear below qualifies as ordered invalidation.
-        let f = Case::sized(q, STAMP, false, None, size);
+        let f = Case::with_sizes(q, STAMP, false, None, prior, size, None);
         let bytes = |r: &Resource| allocation_info(&r.desc).unwrap().0;
-        if size == LARGER {
+        if prior == WIDE {
+            assert!(bytes(&f.old) > bytes(&f.new))
+        } else if size == LARGER {
             assert!(bytes(&f.new) > bytes(&f.old))
-        }
-        if size == SMALL {
+        } else {
             assert_eq!(bytes(&f.new), bytes(&f.old))
         }
         let color = placed(image(10, PEER, RT | UAV), None);
@@ -151,8 +161,12 @@ impl Pair {
     }
 
     fn start(&self, l: &mut CommandList, explicit: Option<ClearValue>) {
+        self.f.reader(l);
+        self.after_reader(l, explicit);
+    }
+
+    fn after_reader(&self, l: &mut CommandList, explicit: Option<ClearValue>) {
         let f = &self.f;
-        f.reader(l);
         l.barrier_list(&[transition(&f.mirror, 8, 0x40)]);
         f.inputs(l);
         if let Some(value) = explicit {
@@ -215,11 +229,12 @@ fn pixels([w, h, _]: [u32; 3], mut value: impl FnMut(u32, u32) -> ClearValue) ->
 
 fn positive(
     q: &Queue,
+    prior: [u32; 3],
     size: [u32; 3],
     explicit: Option<ClearValue>,
     consume: bool,
 ) -> Vec<Vec<u8>> {
-    let p = Pair::new(q, size, true);
+    let p = Pair::with_sizes(q, prior, size, true);
     // Only the final word of the *executed* prefix is a hit. The
     // independent consumer covers that tile and holes on both sides.
     let mut list = [u32::MAX; CAP];
@@ -292,12 +307,12 @@ fn positive(
         }
     }
     check_equal(&got[2], &peer);
-    check_equal(&got[3], &pixel(CLEAR).repeat(count(OLD)));
+    check_equal(&got[3], &pixel(CLEAR).repeat(count(prior)));
     got
 }
 
-fn empty(q: &Queue, size: [u32; 3], history: bool) {
-    let p = Pair::new(q, size, history);
+fn empty(q: &Queue, prior: [u32; 3], size: [u32; 3], history: bool) {
+    let p = Pair::with_sizes(q, prior, size, history);
     p.set([23, 0, 1], &[0], [65535, 7, 0]);
     let before = warnings();
     execute(q, p.record(None));
@@ -313,9 +328,9 @@ fn empty(q: &Queue, size: [u32; 3], history: bool) {
     }
     let got = p.read(q, false);
     let old = if history {
-        pixel(CLEAR).repeat(count(OLD))
+        pixel(CLEAR).repeat(count(prior))
     } else {
-        vec![0x34; 8 * count(OLD)]
+        vec![0x34; 8 * count(prior)]
     };
     check_equal(&got[0], &old);
     check_equal(&got[1], &pixel(SEED).repeat(count(PEER)));
@@ -361,6 +376,7 @@ fn fault(grid: [u32; 3], words: &[u32], next: [u32; 3], expected: &str) {
 fn gather_pair_submission() {
     cached_images("handoff::tiles::pair::gather_pair_submission", |q| {
         guards::run(q);
+        returning::run(q);
         fault([1; 3], &[u32::MAX, 0], [1; 3], "status 3");
         fault([0, 1, 1], &[0], [1; 3], "predecessor permits work false");
         fault([1; 3], &[0], [4, 1, 1], "capacity 3");
@@ -369,14 +385,14 @@ fn gather_pair_submission() {
         fault([1, 2, 1], &[0], [1; 3], "status 2");
         fault([CAP as u32 + 1, 1, 1], &[0], [1; 3], "status 2");
         fault([65536, 0, 1], &[0], [0; 3], "status 2");
-        for size in [SMALL, LARGER, NEW] {
-            empty(q, size, true);
-            empty(q, size, false);
-            let legal = positive(q, size, Some(BLACK), true);
-            assert!(positive(q, size, None, true) == legal);
-            let changed = positive(q, size, Some(SEED), true);
+        for (prior, size) in [(OLD, SMALL), (OLD, LARGER), (OLD, NEW), (WIDE, NEW)] {
+            empty(q, prior, size, true);
+            empty(q, prior, size, false);
+            let legal = positive(q, prior, size, Some(BLACK), true);
+            assert!(positive(q, prior, size, None, true) == legal);
+            let changed = positive(q, prior, size, Some(SEED), true);
             assert_ne!(changed[1][..8], legal[1][..8]);
-            positive(q, size, None, false);
+            positive(q, prior, size, None, false);
         }
     });
 }
