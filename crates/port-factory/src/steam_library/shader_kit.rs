@@ -7,7 +7,7 @@ use crate::bundle_common::{build_release_binary, TempDirGuard};
 use anyhow::{ensure, Context, Result};
 use port_manifest::GameManifest;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
 };
@@ -71,6 +71,7 @@ pub(super) struct ShaderKit {
 
 fn inventory(text: &str) -> Result<BTreeMap<String, String>> {
     let mut hashes = BTreeMap::new();
+    let mut names = BTreeSet::new();
     for (i, line) in text.lines().enumerate() {
         let (digest, name) = line
             .split_once("  ")
@@ -85,12 +86,13 @@ fn inventory(text: &str) -> Result<BTreeMap<String, String>> {
             "invalid SHA256SUMS line {}",
             i + 1
         );
+        // The same entry can have more than one spelling on a case-insensitive
+        // volume. Still require the exact release name for each file we use.
         ensure!(
-            hashes
-                .insert(name.to_owned(), digest.to_ascii_lowercase())
-                .is_none(),
+            names.insert(name.to_ascii_lowercase()),
             "duplicate SHA256SUMS entry for {name}"
         );
+        hashes.insert(name.to_owned(), digest.to_ascii_lowercase());
     }
     Ok(hashes)
 }
@@ -122,6 +124,10 @@ impl ShaderKit {
             kit.verify("port-factory", &factory)?;
         }
         Ok(kit)
+    }
+
+    pub fn input_dirs(&self) -> [&Path; 2] {
+        [&self.root, self.work.path()]
     }
 
     fn verify(&self, name: &str, file: &Path) -> Result<()> {
@@ -156,48 +162,60 @@ impl ShaderKit {
         Ok(dst)
     }
 
+    // Resolve aliases of the kit directory itself, but retain the selected
+    // names below it. Even from inside the kit, a symlink must not silently
+    // change builds or turn a kit file into an unchecked external input.
+    fn member(&self, file: &Path) -> Result<Option<PathBuf>> {
+        let mut file = std::path::absolute(file)?;
+        // An explicit ../external path from the kit can still name an
+        // independent build. Resolve navigation before testing membership.
+        if let Some(base) = file.ancestors().find(|p| p.ends_with("..")) {
+            file = base.canonicalize()?.join(file.strip_prefix(base)?);
+        }
+        let mut inside = false;
+        for parent in file.ancestors() {
+            let resolved = parent.canonicalize()?;
+            if resolved == self.root {
+                return Ok(Some(file.strip_prefix(parent)?.to_owned()));
+            }
+            inside |= resolved.starts_with(&self.root);
+        }
+        ensure!(!inside, "select MoltenVK files directly under --shader-kit");
+        Ok(None)
+    }
+
     /// An external driver and its notices remain explicit caller inputs.
     /// If using either kit file, require the matching inventoried pair.
     pub fn vulkan(&self, input: &VulkanOptions) -> Result<VulkanOptions> {
-        // Also catch links *out* of the kit, including through a directory
-        // symlink. They must not turn kit inputs into unchecked external ones.
-        let in_kit = |file: &Path| {
-            file.ancestors()
-                .any(|p| p.canonicalize().is_ok_and(|p| p.starts_with(&self.root)))
-        };
-        let mut result = input.clone();
-        if in_kit(&input.moltenvk) || in_kit(&input.notices) {
-            let driver = input.moltenvk.canonicalize()?;
-            let notices = input.notices.canonicalize()?;
-            let dir = driver.parent().context("missing driver directory")?;
-            ensure!(
-                ["capture", "sealed"]
-                    .iter()
-                    .any(|kind| dir == self.root.join("moltenvk").join(kind))
-                    && driver == dir.join("libMoltenVK.dylib")
-                    && notices == dir.join("MoltenVK-notices.txt"),
-                "use the driver and notices from the same shader kit MoltenVK build"
-            );
-            let copy = |file: &Path| {
-                self.copy_verified(
-                    file.strip_prefix(&self.root)?
-                        .to_str()
-                        .context("invalid kit path")?,
-                    false,
-                )
-            };
-            result.moltenvk = copy(&driver)?;
-            result.notices = copy(&notices)?;
-            let digest = hex_encode(&sha256_file(&result.moltenvk)?);
-            let text = fs::read_to_string(&result.notices)?;
-            let mut ids = text
-                .lines()
-                .filter_map(|line| line.strip_prefix("Driver SHA-256 before application signing "));
-            ensure!(
-                ids.next() == Some(digest.as_str()) && ids.next().is_none(),
-                "shader kit MoltenVK notices must identify the supplied driver"
-            );
+        let driver = self.member(&input.moltenvk)?;
+        let notices = self.member(&input.notices)?;
+        if driver.is_none() && notices.is_none() {
+            return Ok(input.clone());
         }
+        let (driver, notices) = ["capture", "sealed"]
+            .map(|kind| {
+                (
+                    format!("moltenvk/{kind}/libMoltenVK.dylib"),
+                    format!("moltenvk/{kind}/MoltenVK-notices.txt"),
+                )
+            })
+            .into_iter()
+            .find(|(lib, text)| {
+                driver.as_deref() == Some(Path::new(lib))
+                    && notices.as_deref() == Some(Path::new(text))
+            })
+            .context("use the driver and notices from the same shader kit MoltenVK build")?;
+        let mut result = input.clone();
+        result.moltenvk = self.copy_verified(&driver, false)?;
+        result.notices = self.copy_verified(&notices, false)?;
+        let text = fs::read_to_string(&result.notices)?;
+        let mut ids = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("Driver SHA-256 before application signing "));
+        ensure!(
+            ids.next() == Some(self.hashes[&driver].as_str()) && ids.next().is_none(),
+            "shader kit MoltenVK notices must identify the supplied driver"
+        );
         Ok(result)
     }
 }
@@ -221,6 +239,7 @@ mod tests {
         assert_eq!(inventory(&inputs).unwrap().len(), 2);
         for bad in [
             format!("{entry}{entry}"),
+            format!("{entry}{}", row("Port-Runner", b"other")),
             entry.replacen("  ", " ", 1),
             entry[1..].to_owned(),
             format!("g{}", &entry[1..]),
@@ -315,6 +334,19 @@ mod tests {
         };
         let prepared = kit.vulkan(&input).unwrap();
         assert_eq!(fs::read_to_string(prepared.notices).unwrap(), text);
+        #[cfg(unix)]
+        {
+            // The two names still select capture, even if both resolve to
+            // a valid, inventoried sealed pair.
+            let alias = root.join("moltenvk/capture");
+            std::os::unix::fs::symlink(&dir, &alias).unwrap();
+            let redirected = VulkanOptions {
+                moltenvk: alias.join("libMoltenVK.dylib"),
+                notices: alias.join("MoltenVK-notices.txt"),
+                ..input.clone()
+            };
+            assert!(kit.vulkan(&redirected).is_err());
+        }
         fs::write(&notices, "unrelated").unwrap();
         assert!(kit
             .vulkan(&input)

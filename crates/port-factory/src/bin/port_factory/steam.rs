@@ -377,12 +377,16 @@ To package without a checkout or Cargo, use a trusted scripts/build_shader_kit.s
   steam-convert PE|DIR|APP --shader-kit DIR --out NEW.app [--manifest FILE] <sealed options>
   Run the matching port-factory. SHA256SUMS checks consistency only. The kit supplies
   port-runner and, for msc or prefer-native, dxil-metald. Install any required converter
-  libraries separately. Xcode tools, Metal and rustc for the app launcher are still required.
+  libraries separately. For Vulkan, select both files from one inventoried moltenvk/
+  build or supply your own driver and notices outside the kit.
+  Xcode tools, Metal and rustc for the app launcher are still required.
   Only --max-fns 0 is supported (the kit default). Block cache prewarming still runs.
   For PE or DIR, supply --pso-manifest for Direct3D and --shader-manifest for standalone
   stages. There is no checkout profile or host capture discovery. A PE copies its parent.
-  Use DIR and --manifest game.toml to select a nested exe. The supplied file is copied
-  verbatim and must name the game-relative exe. Otherwise settings are generated.
+  DIR uses normal executable discovery. To choose a nested exe, pass DIR and
+  --manifest game.toml. Set exe to a game-relative path using / separators.
+  Review the file for portability. It is copied verbatim. Omit --manifest to generate
+  settings for a PE or directory.
   An input .app supplies its own game.toml and can supply Direct3D captures.
   Keep tools and captures outside the copied game. Package only material you may use.
   Signing defaults to ad hoc unless PORT_CODESIGN_IDENTITY is set. Use --sign-identity - to force it.";
@@ -417,11 +421,11 @@ pub fn cmd_steam_convert(args: &[String]) -> Result<i32> {
                 format = ConversionFormat::parse(cur.next_or_err("--format requires FORMAT")?)
                     .map_err(|e| usage_err(format!("{e:#}")))?;
             }
-            "--out" | "-o" => {
-                output_path = Some(cur.next_path_or_err("--out requires PATH")?);
-            }
             "--max-fns" => {
                 let raw = cur.next_or_err("--max-fns requires N")?;
+                if max_aot_functions.is_some() {
+                    return Err(usage_err("duplicate --max-fns"));
+                }
                 max_aot_functions = Some(
                     raw.parse()
                         .map_err(|_| usage_err(format!("invalid --max-fns value {raw:?}")))?,
@@ -433,11 +437,15 @@ pub fn cmd_steam_convert(args: &[String]) -> Result<i32> {
             "--no-shaders" => precompile_shaders = false,
             "--precompiled-shaders" => precompiled = true,
             "--with-moltenvk" => release.include_moltenvk = true,
-            "--shader-kit" | "--manifest" | "--vulkan-store" | "--vulkan-capture"
-            | "--moltenvk" | "--moltenvk-notices" => {
+            "--out" | "-o" | "--shader-kit" | "--manifest" | "--shader-manifest"
+            | "--pso-manifest" | "--vulkan-store" | "--vulkan-capture" | "--moltenvk"
+            | "--moltenvk-notices" => {
                 let slot = match a {
+                    "--out" | "-o" => &mut output_path,
                     "--shader-kit" => &mut shader_kit,
                     "--manifest" => &mut manifest,
+                    "--shader-manifest" => &mut release.shader_manifest,
+                    "--pso-manifest" => &mut pso_manifest_from,
                     "--vulkan-store" => &mut store,
                     "--vulkan-capture" => &mut capture,
                     "--moltenvk" => &mut driver,
@@ -464,18 +472,17 @@ pub fn cmd_steam_convert(args: &[String]) -> Result<i32> {
                     },
                 );
             }
-            "--shader-manifest" => {
-                release.shader_manifest = Some(cur.next_path_or_err("--shader-manifest requires DIR")?);
-            }
-            "--pso-manifest" => {
-                pso_manifest_from = Some(cur.next_path_or_err("--pso-manifest requires DIR")?);
-            }
             "--no-host-pso-prewarm" => prewarm_host_pso_cache = false,
             "--sign-identity" => {
-                codesign_identity = Some(
-                    cur.next_or_err("--sign-identity requires a macOS codesign identity (or '-')")?
-                        .to_string(),
-                );
+                let value = cur
+                    .next()
+                    .filter(|s| *s == "-" || (!s.is_empty() && !s.starts_with('-')))
+                    .ok_or_else(|| {
+                        usage_err("--sign-identity requires a macOS codesign identity (or '-')")
+                    })?;
+                if codesign_identity.replace(value.to_owned()).is_some() {
+                    return Err(usage_err("duplicate --sign-identity"));
+                }
             }
             "--shader-limit" | "--limit" => {
                 let raw = cur.next_or_err("--shader-limit requires N")?;
