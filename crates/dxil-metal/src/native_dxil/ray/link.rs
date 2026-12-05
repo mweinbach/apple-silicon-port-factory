@@ -99,6 +99,7 @@ pub struct Stage {
     pub kind: ProgramKind,
     pub payload_bytes: u32,
     pub attribute_bytes: u32,
+    /// Sampler links are relative to this export's global rows.
     pub global: Vec<ResourceAccess>,
     pub local: Vec<ResourceAccess>,
     /// Checked changes in this entry, with original DXIL positions.
@@ -348,13 +349,20 @@ pub fn translate_with_passes(p: &Pipeline<'_>, passes: Passes) -> Result<Transla
             local: vec![],
             optimizations: stage.optimizations,
         };
-        for (access, local) in stage.plan.access.into_iter().zip(stage.local) {
-            if local {
-                report.local.push(access)
-            } else {
-                report.global.push(access)
-            }
-        }
+        let globals = stage
+            .plan
+            .access
+            .into_iter()
+            .zip(stage.local)
+            .map(|(access, local)| {
+                if local {
+                    report.local.push(access);
+                    None
+                } else {
+                    Some(access)
+                }
+            });
+        super::super::packed_filter::append(&mut report.global, globals)?;
         stages.push(report);
     }
     let msl = super::emit::source(p, &layout, &bodies);

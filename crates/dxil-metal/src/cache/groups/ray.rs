@@ -37,7 +37,11 @@ fn import(e: native_dxil::Error) -> Error {
 impl ShaderPipeline {
     fn build_native_ray(&self, key: u128, t: ray::Translation) -> Result<CompiledShader, Error> {
         let compiler = self.matching_local_compiler()?;
-        let globals = t.stages.into_iter().flat_map(|s| s.global).collect();
+        let mut globals = Vec::new();
+        for s in t.stages {
+            native_dxil::packed_filter::append(&mut globals, s.global.into_iter().map(Some))
+                .map_err(import)?;
+        }
         let shader = CompiledShader {
             producer: ShaderProducer::NativeDxil,
             native_bindings: Some(NativeBindings::Dxil(globals)),

@@ -533,6 +533,7 @@ pub(super) fn read(
     };
     let mut plan = check(&ir)?;
     let optimizations = optimize::run_with(&mut ir, &mut plan, passes, check)?;
+    super::super::packed_filter::derive(&ir, &mut plan);
     Ok(Checked {
         ir,
         optimizations,
