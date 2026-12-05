@@ -21,6 +21,7 @@ impl Plan {
     pub(super) fn admit_groups(&self, live: &Registry, keep: &mut Pins) -> Result<(), String> {
         let mut start = 0;
         let mut input_start = 0;
+        let mut pages = super::indexed::draw::Cache::default();
         if let Some(e) = &self.error {
             return Err(e.clone());
         }
@@ -88,7 +89,7 @@ impl Plan {
                     args.publish(group, live, &mut aliases, keep)?;
                 }
                 if let Some(args) = draw {
-                    args.publish(group, live, &mut aliases, keep)?;
+                    args.publish(group, live, &mut aliases, keep, &mut pages)?;
                 }
                 aliases.finish().map_err(|e| match group.first() {
                     Some(check) => format!(

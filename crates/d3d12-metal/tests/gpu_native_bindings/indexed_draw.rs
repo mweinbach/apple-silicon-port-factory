@@ -14,6 +14,9 @@ use d3d12_metal::{
 use dxil_metal::{native::NativeBindings, ShaderStage};
 use objc2_metal::MTLCullMode;
 
+#[path = "indexed_draw/reuse.rs"]
+mod reuse;
+
 const MS: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.ms.dxil");
 const VS: &[u8] =
@@ -397,6 +400,7 @@ pub(super) fn run(q: &Queue) {
     let l = f.direct(true, 4, [0, 1, 0, 0]);
     retired.retire_native_access();
     f.submit(q, l, jobs, None, Some("released"));
+    reuse::run(q, &f);
 }
 
 #[test]
