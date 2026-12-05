@@ -1,5 +1,5 @@
-//! The last directory can be reused only under identical read exclusions.
-//! Placement history and each draw's result remain independent.
+//! Recheck changed attachments, placement history and each draw's result
+//! even when the final descriptor bytes are identical.
 use super::*;
 use d3d12_metal::{metal::heap::Heap, types::HeapDesc};
 
@@ -40,6 +40,33 @@ pub(super) fn run(q: &Queue, f: &Draw) {
         l.barrier();
     }
     f.submit(q, f.end(l), jobs, None, Some("overlapping texture"));
+
+    // Reverse the transition. The first draw avoids the denied slot and
+    // writes alternating red 33 and 0 to the target. The next reads that
+    // same mip through slot 32, both by Load at x=0 and by point sampling
+    // at odd x. The full triangle keeps both horizontal neighbors covered.
+    let mut l = f.begin(true, 4, [0, 32, 0, 0]);
+    l.dispatch_mesh(1, 1, 1).unwrap();
+    l.barrier();
+    l.set_render_targets(vec![TargetView::rtv(&other, None).unwrap()], None);
+    l.gfx_root.set_constants(0, 1, &[0]).unwrap();
+    l.dispatch_mesh(1, 1, 1).unwrap();
+    l.barrier();
+    l.copy_texture_region(
+        CopyLoc::Footprint(&f.pixels, footprint(4, 2)),
+        [0; 3],
+        CopyLoc::Subresource(&other, 0),
+        None,
+    )
+    .unwrap();
+    l.close().unwrap();
+    f.submit(q, l, jobs, None, None);
+    f.expect([
+        [11., 22., 11., 2.],
+        [33., 22., 0., 4.],
+        [11., 22., 22., 2.],
+        [33., 22., 0., 4.],
+    ]);
 
     // Two faults in one list. The first draw's fault must be reported
     // before the later one, even with a shared directory.

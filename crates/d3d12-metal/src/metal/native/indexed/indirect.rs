@@ -20,7 +20,6 @@ pub(super) struct Batch {
     work: Shared,
     reports: Shared,
     count: usize,
-    directories: usize,
     stride: usize,
     original_stride: u64,
 }
@@ -68,12 +67,12 @@ pub(in super::super) fn record(
     group.indexed = Some(Arc::new(Arguments {
         buffer,
         offset,
+        count: directories,
         root,
         indirect: Some(Batch {
             work,
             reports,
             count,
-            directories,
             stride,
             original_stride,
         }),
@@ -83,9 +82,6 @@ pub(in super::super) fn record(
 
 impl Batch {
     pub(super) fn publish(&self, args: &Arguments, dirs: &[Directory]) -> Result<(), String> {
-        if dirs.len() != self.directories {
-            return Err("changed indirect directory count".into());
-        }
         // Exclusive claim, before commit. A missing or partial expansion
         // must never look like a legitimate zero-sized command.
         unsafe {
@@ -105,17 +101,9 @@ impl Batch {
         for i in 0..self.count {
             let root = args.root + i as u64 * self.original_stride;
             for (n, d) in dirs.iter().enumerate() {
-                let offset = (i * self.directories + n) * size_of::<Status>();
+                let offset = (i * dirs.len() + n) * size_of::<Status>();
                 let report = self.reports.0.gpuAddress() + offset as u64;
-                args.write(
-                    i * self.stride,
-                    n,
-                    Dispatch {
-                        root,
-                        report,
-                        ..d.dispatch
-                    },
-                )?;
+                args.write(i * self.stride, n, d.dispatch(root, report))?;
             }
         }
         Ok(())
@@ -130,7 +118,7 @@ impl Batch {
         for i in 0..self.count {
             let dimensions = unsafe { sizes.add(i).read_volatile() };
             for (n, d) in dirs.iter().enumerate() {
-                let status = unsafe { reports.add(i * self.directories + n).read_volatile() };
+                let status = unsafe { reports.add(i * dirs.len() + n).read_volatile() };
                 let reg = result(dimensions, status).map_err(|e| {
                     format!("native compute {:032x} indirect command {i}: {e}", d.key)
                 })?;

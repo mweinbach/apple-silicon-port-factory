@@ -11,6 +11,8 @@ mod indirect;
 mod ordinary;
 #[path = "indexed_texture/placement.rs"]
 mod placement;
+#[path = "indexed_texture/reuse.rs"]
+mod reuse;
 
 const TILES: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_texture.dxil");
@@ -378,6 +380,7 @@ pub(super) fn run(q: &Queue) {
     f.fault(q, [0, 0, 0, 4], "raw SRV t11");
     indirect::run(q, true);
     placement::run(q);
+    reuse::run(q);
     ordinary::run(q);
 }
 

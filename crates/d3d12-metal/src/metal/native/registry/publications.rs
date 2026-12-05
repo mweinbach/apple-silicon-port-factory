@@ -9,7 +9,7 @@ use std::sync::{
     Arc,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(in crate::metal) struct Generation(NonZeroU64);
 
 impl Generation {
