@@ -272,11 +272,12 @@ original verdicts intact.
 * **[Single cube](../../crates/d3d12-metal/NATIVE_SINGLE_CUBE.md).**
   The native implementation exposes the six selected faces as one cube
   in a private table. A separate GPU predicate excludes an inactive
-  array read. On an earlier capture, correcting either or both view shapes
-  left every native byte unchanged. Changing the selected BC6H data
-  affected 514,080 texels. With matching view shapes on both backends,
-  the two images still differed at 445 and 17 texels respectively, by
-  one packed code per differing channel.
+  array read. With matching views on both backends, the two images in
+  the listed capture still differed by 459 and 38 bytes, at 427 and 14
+  texels respectively. Each differing channel moved by one packed code.
+  On an earlier input, correcting either or both view shapes left every
+  native byte unchanged. Changing the selected BC6H data affected
+  514,080 texels on that earlier input.
 * **[Fog](../../crates/d3d12-metal/NATIVE_SINGLE_SLICE.md).**
   Two additional recordings of the larger 30 × 17 × 32 dispatch also
   differed from the recorded output. Set `PORT_D3D12_DISPATCH_GROUPS=8,8,32`
@@ -287,6 +288,17 @@ original verdicts intact.
   converter's output changed by 194,641 bytes in the first volume.
   The two backends still differed by 324 and 28 bytes. Each differing
   finite channel was one packed code apart.
+
+  We also evaluated the original DXIL for both this dispatch and the
+  single cube above. A CPU model reproduced all 755 disputed native
+  words with matching views. Using isolated Metal operations for
+  sampling and math reproduced all 3,526,656 native RGB components
+  before packing. Truncating each backend's wider results reproduced
+  its own packed stores. Some differences are sensitive to contraction
+  and reciprocal rounding, but the experiments do not identify every
+  converter arithmetic choice. The first depth slice reaches nonfinite
+  directions after normalizing zero. Treat its results as observations
+  on this device.
 * **[Array mip stores](../../crates/d3d12-metal/NATIVE_ARRAY_UAV.md).**
   The capture retains the original single-image
   views and four explicitly written null UAVs. Native uses private
