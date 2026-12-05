@@ -186,7 +186,7 @@ fn table_and_direct_samplers_keep_distinct_requirements() {
     let t = translated(DEPTH_HEAP, &rs).unwrap();
     assert_eq!(t.access.len(), 5);
     for r in &t.access {
-        let (start, comparison, zero_bias) = match (r.class, r.binding) {
+        let (start, comparison, gradient) = match (r.class, r.binding) {
             (Class::Uav, Binding::Heap { index: 0 }) => continue,
             (Class::Srv, Binding::Heap { index: 2 }) => (2, true, false),
             (Class::Sampler, Binding::Heap { index: 4 }) => (4, true, false),
@@ -199,14 +199,15 @@ fn table_and_direct_samplers_keep_distinct_requirements() {
         };
         assert!(r.nonuniform && r.read && !r.write);
         assert_eq!(r.descriptor_range(8).unwrap(), start..start + 2);
-        assert_eq!((r.comparison, r.zero_bias), (comparison, zero_bias));
+        assert!(!r.zero_bias);
+        assert_eq!(
+            (r.comparison, r.sampler_lod == SamplerLod::Gradient),
+            (comparison, gradient)
+        );
         if r.class == Class::Sampler {
             assert!(r.check_descriptor(&Slot::NULL).is_err());
             r.check_descriptor(&Slot::sampler(7, -0.)).unwrap();
-            assert_eq!(
-                r.check_descriptor(&Slot::sampler(7, 1.)).is_err(),
-                zero_bias
-            );
+            assert_eq!(r.check_descriptor(&Slot::sampler(7, 1.)).is_err(), gradient);
         }
     }
 

@@ -59,7 +59,7 @@ fn compare(q: &Queue, immutable: bool, filter: u32, limit: u32) {
         })
         .unwrap()
     };
-    let entries = (!immutable).then(|| (sampler(0, 0.), sampler(filter, 0.), sampler(0, -0.25)));
+    let entries = (!immutable).then(|| (sampler(0, 0.), sampler(filter, 0.), sampler(0, 16.)));
     let out = buffer(&[GUARD; 65]);
     let alloc = CommandAllocator::new(ListType::Direct).unwrap();
     let mut list = CommandList::new(ListType::Direct).unwrap();
@@ -92,8 +92,8 @@ fn compare(q: &Queue, immutable: bool, filter: u32, limit: u32) {
         rejected(q, &list, "sampler comparison");
         put(&samplers, 0, comparison);
         put(&samplers, 1, biased);
-        rejected(q, &list, "bias");
-        put(&samplers, 1, ordinary);
+        rejected(q, &list, "MipLODBias");
+        put(&samplers, 1, sampler(0, -0.25));
     }
     put(&heap, 0, srv(&color));
     rejected(q, &list, "D32");

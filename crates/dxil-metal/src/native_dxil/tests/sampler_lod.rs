@@ -24,7 +24,7 @@ fn instruction_clamp_covers_each_view_and_only_the_selected_sampler() {
         assert_eq!(
             samplers,
             [
-                (0, Some(true), SamplerLod::InstructionBias, true),
+                (0, Some(true), SamplerLod::BiasedGradient, false),
                 (1, Some(false), SamplerLod::Explicit, false),
             ]
         );

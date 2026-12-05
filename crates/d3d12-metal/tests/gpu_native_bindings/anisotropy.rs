@@ -81,6 +81,7 @@ fn image(q: &Queue, format: u32) -> Resource {
 
 pub(super) fn run(q: &Queue) {
     let tex = image(q, 2);
+    footprints(q, &tex);
     graphics::run(q, &tex);
     clamped_gradients(q, &tex);
     let heap = DescriptorHeap::new(heap_kind::CBV_SRV_UAV, 1, true, "sampled mips").unwrap();
@@ -199,8 +200,8 @@ pub(super) fn run(q: &Queue) {
                 set(0x55, limit, 16.);
                 rejected(q, &list, "MipLODBias");
             } else {
-                set(0x55, limit, 0.5);
-                rejected(q, &list, "explicit gradients");
+                set(0x11, limit, 0.5);
+                rejected(q, &list, "native sampler limits");
             }
             assert_eq!(read::<9>(&out), [GUARD; 9]);
             set(0x55, limit, bias);
@@ -311,8 +312,8 @@ fn clamped_gradients(q: &Queue, tex: &Resource) {
         list.close().unwrap();
         if filter == 0x15 {
             // Bias lives in the entry. The state itself was already visible.
-            set(0.25);
-            rejected(q, &list, "explicit gradients");
+            set(16.);
+            rejected(q, &list, "MipLODBias");
             assert_eq!(read::<9>(&out), [GUARD; 9]);
             set(0.);
         }
@@ -321,5 +322,134 @@ fn clamped_gradients(q: &Queue, tex: &Resource) {
         let words = read::<9>(&out);
         assert_eq!(words[..8], expected.map(f32::to_bits));
         assert_eq!(words[8], GUARD);
+    }
+}
+
+// Also run by native_descriptor_submission in both cache-only players.
+#[test]
+#[ignore = "requires Metal 4, Xcode Metal tools and PORT_SHADER_COMPILER=native"]
+fn sampler_gradients() {
+    let q = Queue::new(ListType::Direct, "gradient filtering").unwrap();
+    run(&q);
+}
+
+fn footprints(q: &Queue, tex: &Resource) {
+    let heap = DescriptorHeap::new(heap_kind::CBV_SRV_UAV, 1, true, "gradient view").unwrap();
+    put(&heap, 0, views::srv_entry(Some(tex), None).unwrap());
+    let samplers = managed::new(1, true, "gradient state").unwrap();
+    let set = |bias| unsafe {
+        managed::write(
+            samplers.cpu_base,
+            &views::SamplerDesc {
+                filter: 0x55,
+                max_anisotropy: 2,
+                comparison: 1,
+                address: [1; 3],
+                mip_lod_bias: bias,
+                max_lod: f32::MAX,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        descriptor::bump_desc_heap_gen();
+    };
+    for (immutable, legacy, bias) in [
+        (false, true, -0.4375),
+        (false, false, -0.4375),
+        (true, false, -2.),
+        (false, false, 1. / 256.),
+        (false, false, 1.5),
+    ] {
+        let mut params = vec![
+            Param::DescriptorTable(vec![range(Class::Srv, 0, 0, 1, 0)]),
+            root(RootDescriptorKind::Uav, 0),
+        ];
+        let statics = if immutable {
+            vec![StaticSampler {
+                filter: 0x55,
+                max_anisotropy: 2,
+                mip_lod_bias: bias,
+                ..Default::default()
+            }]
+        } else {
+            params.push(Param::DescriptorTable(vec![range(
+                Class::Sampler,
+                0,
+                0,
+                1,
+                0,
+            )]));
+            set(bias);
+            set(0.);
+            vec![]
+        };
+        let rs = signature(params, statics);
+        let mut p = ComputePipeline::new(
+            rs.clone(),
+            include_bytes!("../fixtures/sampler_footprint.cs.dxil"),
+            "gradient footprint",
+        )
+        .unwrap();
+        assert_eq!(p.shader.producer, ShaderProducer::NativeDxil);
+        let Some(NativeBindings::Dxil(rows)) = &mut Arc::make_mut(&mut p.shader).native_bindings
+        else {
+            unreachable!()
+        };
+        let row = rows.iter_mut().find(|r| r.class == Class::Sampler).unwrap();
+        assert_eq!(row.sampler_lod, SamplerLod::Gradient);
+        assert!(!row.zero_bias && row.instruction_clamp == Some(true));
+        if legacy {
+            // A kind-17 gradient library has a clamp proof but no biased footprint.
+            row.sampler_lod = SamplerLod::Explicit;
+            row.zero_bias = true;
+        }
+        let out = buffer(&[GUARD; 21]);
+        let alloc = CommandAllocator::new(ListType::Direct).unwrap();
+        let mut list = CommandList::new(ListType::Direct).unwrap();
+        list.begin(&alloc).unwrap();
+        list.set_compute_pipeline(Arc::new(p));
+        list.set_descriptor_heaps(heap.gpu_base, samplers.gpu_base);
+        list.compute_root.set_root_signature(rs).unwrap();
+        list.compute_root.set_table(0, heap.gpu_base).unwrap();
+        list.compute_root.set_descriptor(1, out.gpu_va).unwrap();
+        if !immutable {
+            list.compute_root.set_table(2, samplers.gpu_base).unwrap();
+        }
+        list.dispatch(1, 1, 1).unwrap();
+        list.close().unwrap();
+        if !immutable {
+            set(bias);
+        }
+        if legacy {
+            rejected(q, &list, "explicit gradients");
+            assert_eq!(read::<21>(&out), [GUARD; 21]);
+            continue;
+        }
+        q.try_submit(&[&list.cb]).unwrap();
+        q.wait_idle();
+        let words = read::<21>(&out);
+        assert_eq!(words[20], GUARD);
+        let actual = words.map(f32::from_bits);
+        eprintln!(
+            "gradient static={immutable} bias={bias} {:?}",
+            &actual[..20]
+        );
+        let red = |lod: f32| 10. + (lod + bias).clamp(0., 4.);
+        // The 8 by 1 footprint is limited to 2:1, giving minor 4.
+        // Rotating or using parallel differences preserves that result.
+        // (4,1) and (4,-1) instead have principal lengths sqrt(32) and
+        // sqrt(2), so limiting to 2:1 gives log2(sqrt(8)) = 1.5.
+        for pixel in actual[..12].chunks_exact(4) {
+            assert_eq!(pixel[0], red(2.));
+            assert_eq!(pixel[2..], [-1., 1.]);
+        }
+        assert_eq!(actual[12..16], [red(1.), red(2.), red(1.5), red(-1.)]);
+        assert_eq!(actual[16..20], [10., red(2.).max(11.25), 0., red(1.)]);
+        if bias == -2. {
+            // At mip zero, horizontal taps centered on texels 4 and 8
+            // straddle the step. A center fetch or bias-scaled footprint
+            // would miss it. A vertical line stays on texel 6 (8 with offset).
+            assert_eq!([actual[1], actual[5], actual[9]], [1., 0., 2.]);
+        }
     }
 }
