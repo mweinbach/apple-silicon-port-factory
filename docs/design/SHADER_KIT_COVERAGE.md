@@ -225,10 +225,10 @@ ranges. The following checks use original dispatches. They cover particular
 inputs. The compiler and renderer tests also use authored resources to vary
 branches, descriptors, scheduling and error paths.
 
-In this targeted set, four of twenty-one byte comparisons matched exactly.
+In this targeted set, five of twenty-two byte comparisons matched exactly.
 Seventeen differed. Each outcome repeated with a fresh cache-only player.
 Two more recordings deliberately omit needed textures and fail on the
-GPU. Empty shader stores miss all twenty-three requests. These counts
+GPU. Empty shader stores miss all twenty-four requests. These counts
 describe the selected cases, which include known failures.
 
 | Dispatch | Exact native comparison with the recorded GPU bytes |
@@ -237,14 +237,15 @@ describe the selected cases, which include known failures.
 | Wind, both predicates zero | Matched all 145,753,216 bytes, including 476,255 changed bytes. |
 | Two-channel half-float blend | Matched all 10,819,482 bytes. The 553 changed bytes only affect signs of zero. A separate nonzero control checks the rounded pairs and their dependent mask. |
 | [Unsigned pair sort](NATIVE_RG32_BUFFER.md) | Matched all 142,606,336 bytes, including the 49 changed bytes in an 8 MiB typed buffer. An independent sort reproduced all 26 pairs, including the order of equal keys. |
+| Single-plane compression | Matched all 139,838,557 bytes. The output changed by 8,192 bytes. Five unused texture slots held typed buffers. |
 | Wind, earlier input | Mismatch in 757 red half-floats, one representable step each. |
-| Direct lighting | Mismatch in 2,364,915 of 208,679,032 bytes, across two outputs. |
-| Shading | Mismatch in 27,403 of 586,316,824 bytes, across two outputs. |
+| Direct lighting | Mismatch in 2,823,399 of 208,679,032 bytes, across two outputs. |
+| Shading | Mismatch in 83,639 of 586,316,824 bytes, across two outputs. |
 | Skinning | Mismatch in 1,799 bytes. Each changed packed field moved by one code across 1,785 affected vertices. |
 | Bounds | Mismatch in 31,236 bytes, affecting 19,209 of 27,154 records. |
 | Triangle selection | Mismatch in the output order. All 1,159 members, counters, guards and the order inside each of 68 wave reservations agreed. |
 | Packed 2D outputs | Mismatch in values and membership. Native returned 833,749 records and the original library returned 841,235. Even the original library changes the output order on replay. |
-| Packed volumes | Mismatch in 258 and 1,755 bytes in two images. The original replay matched all 637,302,024 captured bytes. Both native runs produced identical images. |
+| Packed volumes | Mismatch in 18,701 and 147,079 bytes in two images. The original replay matched all 637,302,024 captured bytes. |
 | Single cube | Mismatch in 1,898,719 of 590,892,544 bytes. The shader declares a cube and receives a one-cube array. |
 | Fog with a cube and a single-layer view | Mismatch in 194,741 of 570,099,264 bytes on the 8 × 8 × 32 dispatch. The two output volumes differed in 194,713 and 28 bytes. |
 | Array mip stores | Mismatch in the texture. The recording left all 134,916,800 bytes unchanged. Native wrote lower levels. |
@@ -289,11 +290,49 @@ original verdicts intact.
   9,375 half-float pixels and 266 low bytes in a second output. The CLI
   reports both comparisons when the reference completes with different
   bytes and the user requests native replay. Repeating the 2D and volume
-  dispatches with wider outputs isolated differences before the packed
-  stores. Narrowing each producer's own values reproduced its stored bits.
-  An independent evaluation of the DXIL with measured Metal operations
-  reproduced the native images and record membership. Some lanes had
-  nonfinite intermediate values, so this observation is device-specific.
+  dispatches with wider outputs in the earlier build isolated differences
+  before the packed stores. Narrowing each producer's own values reproduced
+  its stored bits. An independent evaluation of the DXIL with measured
+  Metal operations reproduced the earlier native images and record
+  membership. Some lanes had nonfinite intermediate values. Changing
+  packed spatial filtering left the first dispatch's image differences
+  unchanged and increased the volume differences from 258 and 1,755 bytes.
+  For the volume shader a separate evaluation decoded the original texels
+  and reproduced all 27,083,934 sampled RGB components, both wide outputs
+  and both packed outputs. Substituting measured hardware samples at the
+  six relevant sites reproduced the earlier native bytes.
+* **[Single-plane compression](NATIVE_DISPATCH_BOUNDS.md).**
+  This dispatch has one thread along Z in
+  each group and one group along Z. The switch on that coordinate can
+  only select the first image. Both the original and optimized control
+  flow must prove the exclusion. Replay retains the original buffers.
+  Flipping each unused buffer left the output unchanged. Editing one
+  4 × 4 patch of the selected image changed exactly its 16-byte block.
+  The original image was uniform, so normalization can encounter 0/0.
+  The exact match describes this device. A separate nonuniform input
+  avoided the zero denominators and matched all 1,024 independently
+  predicted blocks on both paths. Two earlier captures had null
+  views in those buffer slots. One changed no bytes. Neither is counted.
+* **Lighting and shading.** The two original converter replays reproduced
+  the captures. The byte disagreement increased when native filtering
+  retained more precision. With only the cube correction, the two
+  comparisons differed by 2,364,915 and 27,403 bytes. Applying the
+  [packed filter](../../crates/d3d12-metal/NATIVE_PACKED_FILTER.md)
+  to the 2D and volume samples changed all four
+  outputs. A CPU model checked 1,053,889 reflectance samples, 1,531,540
+  volume samples and 1,130,773 cube samples against GPU readbacks bit for
+  bit. Combining those samples with measured intermediate terms and
+  packing the results reproduced all four native images.
+* **Distance and color can change together.** In the shading comparison,
+  22,593 of 831,746 written distances differ from the capture. The shader
+  took a different branch at 68 pixels. At 59 of them, filtering changed
+  which of two colors had the larger squared length. Nine crossed a later
+  threshold. Eleven stored distances switched between zero and 4,272.
+  All 52 differences above 1,000 coincided with color changes. A separate
+  double-precision sum on the same spatial grid agreed with every native
+  branch decision. Finer coordinates can change those decisions again.
+  These intermediate images show a risk of visible differences. Neither
+  capture passes exact comparison.
 * **[Single cube](../../crates/d3d12-metal/NATIVE_SINGLE_CUBE.md).**
   The native implementation exposes the six selected faces as one cube
   in a private table. A separate GPU predicate excludes an inactive
@@ -392,14 +431,24 @@ original verdicts intact.
   exact red and blue averages are 0.99993896484375 and 0.999755859375.
   The hardware cube sample returned 1 for both on this device. The
   [native cube filter](../../crates/d3d12-metal/NATIVE_CUBE_FILTER.md)
-  reads the individual texels, handles neighboring faces and blends
-  in float32. The resulting R11G11B10 codes are 959, 896 and 479,
+  reads the individual texels, includes neighboring faces and rounds
+  the spatial sum once. The resulting R11G11B10 codes are 959, 896 and 479,
   as predicted independently. The compiler records the sampler uses
   and the renderer checks the final format and filter. This correction
   changes 154 packed pixels in the array recording. The earlier
   comparison against matching converter output differed at 1,481
   pixels. The two-texel control distinguishes the results even when
   the two converters share the same rounding error.
+* **Monotonicity.** A second control traverses a checkerboard halfway
+  between two rows. The filtered red value should be constant. Rounding
+  the two horizontal blends separately made the result dip by one
+  float step at six of 257 positions on a cube face and across an edge.
+  The [Direct3D sampling invariants](https://microsoft.github.io/DirectX-Specs/d3d/archive/D3D11_3_FunctionalSpec.htm)
+  require a monotone bilinear result in either weight (§7.18.16.3).
+  For finite packed samples, native accumulates exact integer products
+  on its chosen spatial grid. It rounds to float before blending mip
+  levels. Other permitted coordinate or cube corner choices can still
+  produce different colors.
 * **[Half-resolution normals](../../crates/d3d12-metal/NATIVE_UNORM_STORES.md).**
   The shader declares normalized stores
   and the application binds RGBA16_FLOAT. The native path follows the
@@ -424,6 +473,31 @@ See [indexed buffers](../../crates/d3d12-metal/NATIVE_INDEXED_RAW.md),
 [textures](../../crates/d3d12-metal/NATIVE_INDEXED_TEXTURE.md),
 [draws](../../crates/d3d12-metal/NATIVE_INDEXED_DRAW.md) and
 [placed allocations](NATIVE_PLACED_RESOURCES.md) for the admission rules.
+
+### Cost of packed filtering
+
+The precision controls above expose a substantial GPU cost. The two
+lighting dispatches give these medians on the M3 Ultra. The ratio column
+uses the median of paired ratios. Both dispatches fail byte comparison.
+
+| Dispatch | Recorded library | Native with one spatial rounding | Native / recorded |
+| --- | ---: | ---: | ---: |
+| Direct lighting | 0.149 ms | 2.373 ms | 15.82× |
+| Shading | 0.171 ms | 2.322 ms | 14.43× |
+
+Each of two runs discarded five warmup blocks and kept 40. Within each
+block we randomized the recorded library, a repeat of that library and
+two native builds. We restored the inputs and checked full readbacks.
+Metal command feedback excludes CPU resets and comparison. API validation
+was on and shader instrumentation was off. Machine load varied. Repeating
+the recorded library gave paired ratios of 1.002 and 0.998.
+
+Most of the cost was already present with separate rounding after each
+spatial interpolation. Switching from that implementation to one rounding
+per footprint gave paired ratios of 0.95 and 1.25 on these two dispatches.
+The simpler hardware sample loses precision on the controlled inputs.
+Keep the exact output failures and the time measurements separate from
+any estimate of gameplay speed.
 
 ## Vulkan
 

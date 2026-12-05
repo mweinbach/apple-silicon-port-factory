@@ -26,6 +26,19 @@ elide a clear or barrier. The final check runs at the renderer queue boundary,
 after list preparation and before any part of the batch can reach Metal or an
 asynchronous commit worker.
 
+When a shader may need a private view, recording saves the original root
+image and reserves a separate range for each operation. The
+[allocator](../../crates/d3d12-metal/src/metal/native/storage.rs) packs
+small ranges into 64 KiB pages at 256-byte boundaries. Submission starts
+from the saved bytes, validates the current descriptors and applies any
+view changes to private copies. The queue holds the backing storage until
+completion. This keeps a retry independent of an earlier failed attempt
+and leaves the guest's tables intact.
+
+Consecutive [read-only draws](NATIVE_DRAW_PASSES.md) can share an initial
+wait and a render pass when their attachments and access agree. Each draw
+still has its own admission checks and any GPU fault report it needs.
+
 | Queue API | Result on native rejection |
 | --- | --- |
 | `try_submit`, `try_submit_immediate_list` | `Err(String)` instead of a timeline value |
@@ -203,10 +216,11 @@ Reference-only processes keep the existing optional view pool behavior.
   Direct heaps require a matching view starting at mip zero. Older fixed
   entries need the separate proof for one exclusive sampler before the
   queue can raise its minimum in a private copy.
-* For [packed cube filtering](../../crates/d3d12-metal/NATIVE_CUBE_FILTER.md),
-  check the exact format and spatial filter. Linear sampling of
+* For [packed float filtering](../../crates/d3d12-metal/NATIVE_PACKED_FILTER.md),
+  check the exact format and every linked sampler. Linear sampling of
   R11G11B10_FLOAT requires the float32 texel path. A float declaration
-  alone cannot select it.
+  alone cannot select it. The [cube implementation](../../crates/d3d12-metal/NATIVE_CUBE_FILTER.md)
+  also maps taps across face boundaries.
 * A D3D12 draw can test and sample the same depth image. The
   [attachment check](../../crates/d3d12-metal/NATIVE_DEPTH_ATTACHMENT.md)
   accepts matching single-sample D16 and D32 views

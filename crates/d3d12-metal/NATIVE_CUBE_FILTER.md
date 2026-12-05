@@ -131,8 +131,8 @@ its compiled arithmetic even when its binding metadata is valid.
    alone. An absent list supplies no proof. The
    [wire decoder](../dxil-metal/src/wire/bindings.rs) distinguishes
    earlier cube links (tag 17, also carried with view minima under
-   tag 18) from the current packed sampler links (tag 19). It checks
-   row kinds, references and stage reflection.
+   tag 18) from the current [packed sampler links](NATIVE_PACKED_FILTER.md)
+   (tag 19). It checks row kinds, references and stage reflection.
 2. Strict native keeps the 24-byte slots. The physical RG11B10Float cube
    or array sets the high image metadata word to 26. The low word retains
    the resource floor, whose existing cube restrictions still apply. The

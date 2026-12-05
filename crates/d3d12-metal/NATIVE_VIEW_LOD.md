@@ -106,8 +106,13 @@ The ordinals start at zero within the original stage and count inline
 constants. An empty list confers no per-lookup permission.
 
 The [binding encoding](../dxil-metal/src/wire/bindings.rs) keeps one
-stream in stage row order. The following tags cover plans with image
-minima and cube links, including interleaved rows.
+stream in stage row order. Plans with [packed filter links](NATIVE_PACKED_FILTER.md)
+use wrapper 19. On an image of kind 22 the shape parameter includes a
+bit that makes the same checked sampler list apply to the resource
+minimum. Without that bit a filtering link grants no minimum. The
+decoder checks the parameter and its complement.
+
+The following earlier encodings keep their original restrictions.
 
 | Contents of the stream | Wrapper tag | Kind of every image carrying a minimum | Cube kind |
 | --- | --- | --- | --- |
