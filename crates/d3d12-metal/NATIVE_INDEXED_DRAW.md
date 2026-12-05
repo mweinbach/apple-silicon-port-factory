@@ -26,12 +26,37 @@ Only a compatible explicit null can select the null record. The remaining
 holes and rejected views fail on use. Unmanaged tables require complete
 ordinary admission.
 
+## Reuse during submission
+
+The [queue](src/metal/native/indexed/cache.rs) keeps a bounded set of
+recent managed ranges while it holds the registry read lock for one
+submission attempt. Draws and dispatches in different lists can share
+immutable pages. Each use must resolve the same pinned heap generation
+and physical interval, match the view checks and see the same texture
+pool chunks. The queue checks each tracked destination against its final
+bytes and creation result. Copies with the same generation and bytes can
+then share the live publication check. A retry starts over.
+
+Each operation supplies its own ordinary accesses. When the conflicting
+spans change, the queue checks every candidate view again, including
+previously excluded views. It can keep the packed pages if the resulting
+mask is identical. Shader keys, register numbers, table offsets, roots
+and fault words belong to the consumer. Resource contents and GPU
+ordering still follow the commands, including writes read by later draws.
+
+The queue pins admitted owners and checks whole
+[placed allocations](src/metal/native/registry/placement.rs) in first-slot
+order. A successful storage access consumes any earlier alias permissions
+for those bytes. Until another [aliasing barrier](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12device-createplacedresource#advanced-model),
+the same set remains active. The queue retains it for simultaneous checks
+against later operands. After a barrier it applies the ordered checks
+again, even for identical pages. Memoryless attachments still participate
+in overlap checks. Incomplete operations retain the conservative check
+at every binding.
+
 The backing objects, private images and GPU reports survive the recording.
-Within one admission under the registry lock, repeated draws can share
-immutable pages when the stage, access, heap, table and conflicting spans
-match. Each operation still checks placement history and owns its report.
-Every retry rebuilds the inputs from final writes. An error is sticky across
-all commands in an indirect operation and is observed through ordered queue
+A draw error is sticky across all commands in an indirect operation.
+The queue observes it through ordered
 completion or synchronous feedback. A report identifies a denied register.
 If multiple invocations fail, their order is unspecified.
 A zero count, culling or early tests can leave a stage completely idle.
@@ -105,6 +130,8 @@ the DXC commands in `indexed_draw.hlsl`. The focused test exercises dynamic
 managed tables, different commands in one indirect operation, late writes,
 helper derivatives, GPU copies into argument and index buffers, strip cuts,
 occlusion and fault delivery before a fence signal on a Metal 4 device.
+It also changes the attachment between draws, rejects feedback and checks
+a read of the previous draw's pixels after a transition.
 
 ```sh
 MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 \

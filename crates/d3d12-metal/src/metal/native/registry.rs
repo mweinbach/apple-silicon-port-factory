@@ -14,6 +14,7 @@ pub mod resource_heap;
 pub mod sampler_heap;
 mod slot_writes;
 pub(in crate::metal) use counters::note_counter;
+pub(super) use placement::IndexedPlacements;
 pub(in crate::metal) use publications::Generation;
 use publications::{Fact, Publications};
 pub(super) use ray::admit_rays;
@@ -144,10 +145,6 @@ impl Drop for Resident {
 }
 
 impl Resident {
-    pub(super) fn placed(&self) -> bool {
-        self.placement.is_some()
-    }
-
     fn released(&self) -> bool {
         self.api_released.load(Ordering::Relaxed)
     }
@@ -161,8 +158,7 @@ impl Resident {
             return Err("D3D owner was released before submission".into());
         }
         let id = Arc::as_ptr(self) as usize;
-        // Repeat the placement check even for a lease acquired by an earlier
-        // group. Each operation has its own set of potentially accessed slots.
+        // A lease alone says nothing about simultaneous or ordered accesses.
         if let Some(placement) = &self.placement {
             placement.check(id, keep, accesses_storage)?;
         }

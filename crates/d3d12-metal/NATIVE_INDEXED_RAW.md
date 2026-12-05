@@ -48,8 +48,11 @@ Other strides, typed data and component remaps cannot use it.
    written compatible null can read as zero without backing. A hole,
    damaged copy, failed write, stale view or excluded alias has neither bit.
    The directory costs 12 bytes per 32 slots plus 16 bytes per admitted
-   non-null view. The queue rebuilds it on retry and retains it with the
-   report. The guest heap and root arguments remain unchanged.
+   non-null view, plus alignment. An empty directory reserves space for
+   one view so its pointer stays inside the allocation. The queue can
+   [reuse immutable pages](NATIVE_INDEXED_DRAW.md#reuse-during-submission)
+   across operations in this attempt. It rebuilds them on retry.
+   The guest heap and root arguments remain unchanged.
 
 The application must still obey [descriptor and data lifetime rules](https://microsoft.github.io/DirectX-Specs/d3d/ResourceBinding.html).
 An unmanaged table requires ordinary admission of every slot and still
@@ -58,8 +61,9 @@ null in a checked range. An ordinary reader of the same physical slot
 still needs that evidence, even through a different root table or
 [graphics stage](NATIVE_INDEXED_DRAW.md).
 
-[Indirect and predicated dispatch](NATIVE_INDEXED_TEXTURE.md#indirect-and-predicated-dispatch)
-use the same private record for each command. The queue retains the
+Each direct dispatch keeps two private status words per directory after
+its argument records. For [indirect and predicated dispatch](NATIVE_INDEXED_TEXTURE.md#indirect-and-predicated-dispatch),
+each expanded command has its own reports. The queue retains the
 GPU-expanded dimensions to distinguish skipped work from a missing
 report. A mixed entry also reports its checked texture selections.
 Unmarked entries retain ordinary admission.

@@ -1,7 +1,10 @@
 //! Recheck changed attachments, placement history and each draw's result
 //! even when the final descriptor bytes are identical.
 use super::*;
-use d3d12_metal::{metal::heap::Heap, types::HeapDesc};
+use d3d12_metal::{
+    metal::{cmdlist::Barrier, heap::Heap},
+    types::HeapDesc,
+};
 
 pub(super) fn run(q: &Queue, f: &Draw) {
     let jobs = [7, 8];
@@ -47,7 +50,11 @@ pub(super) fn run(q: &Queue, f: &Draw) {
     // at odd x. The full triangle keeps both horizontal neighbors covered.
     let mut l = f.begin(true, 4, [0, 32, 0, 0]);
     l.dispatch_mesh(1, 1, 1).unwrap();
-    l.barrier();
+    l.barrier_list(&[Barrier::Transition(
+        &f.target as *const Resource as usize,
+        0x4,  // RENDER_TARGET
+        0x80, // PIXEL_SHADER_RESOURCE
+    )]);
     l.set_render_targets(vec![TargetView::rtv(&other, None).unwrap()], None);
     l.gfx_root.set_constants(0, 1, &[0]).unwrap();
     l.dispatch_mesh(1, 1, 1).unwrap();
@@ -118,7 +125,11 @@ fn placement(q: &Queue, f: &Draw) {
         l.dispatch_mesh(1, 1, 1).unwrap();
         f.end(l)
     };
-    rejected(q, &record(false), "without a matching aliasing barrier");
+    rejected(
+        q,
+        &record(false),
+        "slot 9: overlapping placed allocations without a matching aliasing barrier",
+    );
     f.submit(q, record(true), [7, 8], None, None);
     f.expect([
         [11., 22., 11., 2.],

@@ -16,6 +16,7 @@ pub(super) struct Range {
 // before the next real access. That access consumes all earlier permissions
 // for its bytes. A barrier is not itself an access.
 #[derive(Clone)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 struct Last {
     end: u64,
     owner: usize,
@@ -29,9 +30,19 @@ impl Last {
 }
 
 #[derive(Default)]
-pub(super) struct Activity(BTreeMap<(usize, u64), Last>);
+#[cfg_attr(test, derive(Debug, PartialEq))]
+pub(super) struct Activity {
+    spans: BTreeMap<(usize, u64), Last>,
+    barriers: usize,
+}
 
 impl Activity {
+    /// After a successful access only a barrier can let another owner
+    /// use any of its bytes. Count even partial grants and wildcards.
+    pub(super) fn barriers(&self) -> usize {
+        self.barriers
+    }
+
     fn overlaps(
         &self,
         heap: usize,
@@ -39,12 +50,12 @@ impl Activity {
         hi: u64,
     ) -> impl Iterator<Item = (&(usize, u64), &Last)> {
         let start = self
-            .0
+            .spans
             .range((heap, 0)..(heap, lo))
             .next_back()
             .filter(|(_, last)| last.end > lo)
             .map_or(lo, |(&(_, start), _)| start);
-        self.0.range((heap, start)..(heap, hi))
+        self.spans.range((heap, start)..(heap, hi))
     }
 
     // Split only the affected bytes. For example two adjacent resources
@@ -55,9 +66,9 @@ impl Activity {
         }
         let keys: Vec<_> = self.overlaps(heap, lo, hi).map(|(&key, _)| key).collect();
         for key in keys {
-            let mut last = self.0.remove(&key).unwrap();
+            let mut last = self.spans.remove(&key).unwrap();
             if key.1 < lo {
-                self.0.insert(
+                self.spans.insert(
                     key,
                     Last {
                         end: lo,
@@ -66,11 +77,11 @@ impl Activity {
                 );
             }
             if last.end > hi {
-                self.0.insert((heap, hi), last.clone());
+                self.spans.insert((heap, hi), last.clone());
                 last.end = hi;
             }
             if keep(&mut last) {
-                self.0.insert((heap, key.1.max(lo)), last);
+                self.spans.insert((heap, key.1.max(lo)), last);
             }
         }
     }
@@ -85,7 +96,7 @@ impl Activity {
         if lo >= hi {
             return Err("empty placed allocation span".into());
         }
-        if let Some(last) = self.0.get_mut(&(heap, lo)) {
+        if let Some(last) = self.spans.get_mut(&(heap, lo)) {
             if last.end == hi && last.permits(owner) {
                 last.owner = owner;
                 last.allowed.clear();
@@ -101,7 +112,7 @@ impl Activity {
             ));
         }
         self.edit(heap, lo, hi, |_| false);
-        self.0.insert(
+        self.spans.insert(
             (heap, lo),
             Last {
                 end: hi,
@@ -113,8 +124,10 @@ impl Activity {
     }
 
     pub(super) fn barrier(&mut self, before: Option<Range>, after: Option<Range>) {
+        // Bounded by the number of recorded steps in this submission.
+        self.barriers += 1;
         let r = match (before, after) {
-            (None, None) => return self.0.clear(),
+            (None, None) => return self.spans.clear(),
             (Some(r), None) | (None, Some(r)) => r,
             (Some(a), Some(b)) if a.heap == b.heap => Range {
                 lo: a.lo.max(b.lo),

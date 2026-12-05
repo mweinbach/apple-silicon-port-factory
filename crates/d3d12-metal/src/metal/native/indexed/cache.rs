@@ -5,7 +5,7 @@ use super::super::{
     aliases::Exclusions,
     registry::{
         resource_heap::{IndexedRange, Read},
-        BoundHeap, Resident,
+        BoundHeap, IndexedPlacements,
     },
 };
 use super::{
@@ -41,15 +41,14 @@ struct Table<'a> {
     rows: Vec<(u32, u32)>,
     denied: Arc<Vec<(u32, &'static str)>>,
     views: Vec<(u32, Read<'a>)>,
-    last: Option<Selection<'a>>,
+    last: Option<Selection>,
 }
 
-struct Selection<'a> {
+struct Selection {
     excluded: Exclusions,
     allowed: Vec<bool>,
     packed: Arc<Packed>,
-    // First admitted occurrence of each placed owner, in descriptor order.
-    placed: Vec<(u32, &'a Arc<Resident>)>,
+    placed: IndexedPlacements,
 }
 
 impl<'a> Cache<'a> {
@@ -215,14 +214,8 @@ impl<'a> Table<'a> {
                 return Ok(packed);
             }
         }
-        let last = self.last.as_ref().unwrap();
-        // The batch still owns all the leases. Placement admission is
-        // ordered across operations, including intervening alias barriers.
-        for &(i, owner) in &last.placed {
-            owner
-                .pin(keep)
-                .map_err(|e| format!("slot {}: {e}", index + i))?;
-        }
+        let last = self.last.as_mut().unwrap();
+        last.placed.replay(index, keep)?;
         Ok(last.packed.clone())
     }
 
@@ -233,7 +226,7 @@ impl<'a> Table<'a> {
         keep: &mut Pins,
         excluded: Exclusions,
         allowed: Vec<bool>,
-    ) -> Result<Selection<'a>, String> {
+    ) -> Result<Selection, String> {
         let mut pages = vec![Page::default(); self.page_count];
         for &(page, mask) in &self.nulls {
             pages[page as usize].nulls = mask;
@@ -241,7 +234,7 @@ impl<'a> Table<'a> {
         let mut raw = Vec::new();
         let mut textures = Vec::new();
         let mut denied = self.denied.clone();
-        let mut placed = Vec::new();
+        let mut placed = IndexedPlacements::default();
         let mut seen = HashSet::new();
         if texture {
             // Only proven explicit nulls select this record.
@@ -274,13 +267,14 @@ impl<'a> Table<'a> {
             };
             // Only admitted slots participate, in first-use order. Multiple
             // views of one allocation have exactly the same placement.
-            if !keep.complete_placements() || (i == first && seen.insert(Arc::as_ptr(owner))) {
+            if !keep.complete_placements() {
                 owner
                     .pin(keep)
                     .map_err(|e| format!("slot {}: {e}", index + i))?;
-                if owner.placed() {
-                    placed.push((i, owner));
-                }
+            } else if i == first && seen.insert(Arc::as_ptr(owner)) {
+                placed
+                    .pin(i, owner, keep)
+                    .map_err(|e| format!("slot {}: {e}", index + i))?;
             }
             let page = &mut pages[(i / 32) as usize];
             if page.mask == 0 {

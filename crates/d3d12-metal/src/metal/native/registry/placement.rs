@@ -2,7 +2,7 @@
 //! same bytes for use on the other side of a D3D aliasing barrier. For a
 //! draw or dispatch we check the complete set of reachable placements.
 //! The ordered activity check then compares successive operations.
-use super::{Pins, Range};
+use super::{Activity, Pins, Range, Resident};
 use crate::metal::heap::Heap;
 use std::{
     collections::BTreeMap,
@@ -45,12 +45,65 @@ impl Placement {
             return Err("overlapping placed allocation".into());
         }
         if let Some(spans) = &mut keep.dispatch {
-            let r = self.range(owner);
-            if spans.add(r, accesses_storage)? {
-                // Check at the exact operand for its slot diagnostic. A
-                // failure drops the complete batch and its private history.
-                keep.activity.access(r)?;
+            spans.access(self.range(owner), accesses_storage, &mut keep.activity)?;
+        }
+        Ok(())
+    }
+}
+
+// The batch pins the owners and their parent heaps until completion.
+// These are the exact whole allocations reached by one admitted mask,
+// in first-slot order, relative to the consuming table.
+type Slots = Arc<Vec<(u32, Range)>>;
+
+#[derive(Default)]
+pub(in crate::metal::native) struct IndexedPlacements {
+    slots: Slots,
+    barriers: usize,
+}
+
+impl IndexedPlacements {
+    pub(in crate::metal::native) fn pin(
+        &mut self,
+        slot: u32,
+        owner: &Arc<Resident>,
+        keep: &mut Pins,
+    ) -> Result<(), String> {
+        owner.pin(keep)?;
+        if let Some(p) = &owner.placement {
+            let r = p.range(Arc::as_ptr(owner) as usize);
+            Arc::make_mut(&mut self.slots).push((slot, r));
+            self.barriers = keep.activity.barriers();
+        }
+        Ok(())
+    }
+
+    pub(in crate::metal::native) fn replay(
+        &mut self,
+        index: u32,
+        keep: &mut Pins,
+    ) -> Result<(), String> {
+        if self.slots.is_empty() {
+            return Ok(());
+        }
+        let spans = keep
+            .dispatch
+            .as_mut()
+            .ok_or("incomplete indexed placement set")?;
+        // A successful storage access consumes all grants for its bytes.
+        // Until a barrier, every subsequent successful storage access must
+        // be disjoint or name the same whole allocation. This also holds
+        // for other such sets in this operation. A memoryless attachment
+        // participates in simultaneous checks without entering Activity.
+        if self.barriers == keep.activity.barriers() && !spans.has_nonstorage {
+            spans.active.push(self.slots.clone());
+        } else {
+            for &(i, r) in self.slots.iter() {
+                spans
+                    .access(r, true, &mut keep.activity)
+                    .map_err(|e| format!("slot {}: {e}", index + i))?;
             }
+            self.barriers = keep.activity.barriers();
         }
         Ok(())
     }
@@ -90,7 +143,11 @@ pub(super) fn unique_address<T>(
 /// pinned while these pointer identities are in use. Never infer disjointness
 /// from texel coordinates, a subview, or a filtered subset of a dynamic range.
 #[derive(Default)]
-pub(super) struct Spans(BTreeMap<(usize, u64), Bound>);
+pub(super) struct Spans {
+    bounds: BTreeMap<(usize, u64), Bound>,
+    active: Vec<Slots>,
+    has_nonstorage: bool,
+}
 
 struct Bound {
     end: u64,
@@ -99,10 +156,32 @@ struct Bound {
 }
 
 impl Spans {
+    fn access(&mut self, r: Range, accessed: bool, activity: &mut Activity) -> Result<(), String> {
+        if self.add(r, accessed)? {
+            // Check at the exact operand for its slot diagnostic. A
+            // failure drops the complete batch and its private history.
+            activity.access(r)?;
+        }
+        Ok(())
+    }
+
+    fn add(&mut self, range: Range, accessed: bool) -> Result<bool, String> {
+        // A later explicit operand still needs the exact simultaneous
+        // conflict check and diagnostic. Materialize preceding sets in
+        // order before that operand. Their storage is already active.
+        for slots in std::mem::take(&mut self.active) {
+            for &(_, r) in slots.iter() {
+                self.insert(r, true)?;
+            }
+        }
+        self.has_nonstorage |= !accessed;
+        self.insert(range, accessed)
+    }
+
     // Every D3D binding participates in simultaneous conflicts, even a
     // depth view backed by a memoryless Metal attachment. Advance the
     // ordered history exactly once, at the first use of real heap storage.
-    fn add(&mut self, range: Range, accessed: bool) -> Result<bool, String> {
+    fn insert(&mut self, range: Range, accessed: bool) -> Result<bool, String> {
         let Range {
             heap,
             lo,
@@ -114,7 +193,8 @@ impl Spans {
         }
         // Among previously accepted intervals starting below hi, only the
         // last one can reach lo without another overlapping it first.
-        if let Some((&(_, start), bound)) = self.0.range_mut((heap, 0)..(heap, hi)).next_back() {
+        if let Some((&(_, start), bound)) = self.bounds.range_mut((heap, 0)..(heap, hi)).next_back()
+        {
             let end = bound.end;
             if start == lo && end == hi && bound.owner == owner {
                 let first_access = accessed && !bound.accessed;
@@ -127,7 +207,7 @@ impl Spans {
                 ));
             }
         }
-        self.0.insert(
+        self.bounds.insert(
             (heap, lo),
             Bound {
                 end: hi,
@@ -166,6 +246,117 @@ impl Pins {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_sets_match_ordered_access_and_its_first_error() {
+        // Two tables share one placement. A third owner straddles the
+        // boundary between adjacent placements. Also exercise another heap.
+        let a = Range {
+            heap: 1,
+            lo: 0,
+            hi: 8,
+            owner: 1,
+        };
+        let b = Range {
+            lo: 8,
+            hi: 16,
+            owner: 2,
+            ..a
+        };
+        let cross = Range {
+            lo: 4,
+            hi: 12,
+            owner: 3,
+            ..a
+        };
+        let other = Range {
+            heap: 2,
+            owner: 4,
+            ..a
+        };
+        let operands = [
+            None,
+            Some((a, true)),
+            Some((a, false)),
+            Some((cross, true)),
+            Some((cross, false)),
+            Some((other, false)),
+        ];
+        let barriers = [
+            None,
+            Some((None, None)),
+            Some((Some(a), None)),
+            Some((None, Some(cross))),
+            Some((Some(b), Some(cross))),
+        ];
+        let access = |p: &mut Pins, r, storage| {
+            p.dispatch
+                .as_mut()
+                .unwrap()
+                .access(r, storage, &mut p.activity)
+        };
+        let run = |reuse,
+                   barrier: Option<(Option<Range>, Option<Range>)>,
+                   intervening: Option<Range>,
+                   before: Option<(Range, bool)>,
+                   after: Option<(Range, bool)>|
+         -> Result<Activity, String> {
+            let mut p = Pins::default();
+            let mut sets =
+                [vec![(3, a), (7, b)], vec![(0, b), (2, other)]].map(|slots| IndexedPlacements {
+                    slots: Arc::new(slots),
+                    barriers: 0,
+                });
+            let scalar = |p: &mut Pins, set: &IndexedPlacements| {
+                for &(i, r) in set.slots.iter() {
+                    access(p, r, true).map_err(|e| format!("slot {}: {e}", 4 + i))?;
+                }
+                Ok::<_, String>(())
+            };
+            p.with_placements(true, |p| {
+                for set in &sets {
+                    scalar(p, set)?;
+                }
+                Ok(())
+            })?;
+            if let Some((from, to)) = barrier {
+                p.activity.barrier(from, to);
+            }
+            if let Some(r) = intervening {
+                p.activity.access(r)?;
+            }
+            p.with_placements(true, |p| {
+                if let Some((r, storage)) = before {
+                    access(p, r, storage)?;
+                }
+                for set in &mut sets {
+                    if reuse {
+                        set.replay(4, p)?;
+                    } else {
+                        scalar(p, set)?;
+                    }
+                }
+                if let Some((r, storage)) = after {
+                    access(p, r, storage)?;
+                }
+                Ok(())
+            })?;
+            Ok(p.activity)
+        };
+        for barrier in barriers {
+            for intervening in [None, Some(a), Some(cross), Some(other)] {
+                for before in operands {
+                    for after in operands {
+                        assert_eq!(
+                            run(true, barrier, intervening, before, after),
+                            run(false, barrier, intervening, before, after),
+                            "{barrier:?} {intervening:?} {before:?} {after:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn buffer_addresses_exclude_duplicate_and_nested_owners_until_retirement() {
