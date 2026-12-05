@@ -62,6 +62,8 @@ mod ordinary_depth;
 mod packed;
 #[path = "gpu_native_bindings/portable.rs"]
 mod portable;
+#[path = "gpu_native_bindings/projection_capture.rs"]
+mod projection_capture;
 #[path = "gpu_native_bindings/r32.rs"]
 mod r32;
 #[path = "gpu_native_bindings/root_words.rs"]

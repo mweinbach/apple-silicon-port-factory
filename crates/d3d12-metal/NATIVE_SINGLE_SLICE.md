@@ -72,6 +72,24 @@ shader apply each rule independently, including on cache hits.
   Its lookups still use the original live publications. Leave the range
   out of the ordinary copy so no unwritten slot needs to be read.
 
+## Direct dispatch capture and replay
+
+The recorder keeps the original D3D write, view, slot and image. A
+projection requires a tracked source write. On load, validate the D3D and
+physical descriptions against each other and reconstruct the fixed access
+from the original DXIL. A cube and a one-layer SRV can both require private
+views. A separate inactive read still needs its own predicate, checked
+against the captured bytes.
+
+`d3d12-replay --dispatch FILE --inspect` reports
+`single_slice_projection=true` when the array read requires a one-layer
+view. Use `--native` for comparison. Readback and repeated timing require
+the exact checked native artifact in this case. Recorded, linear and
+substitute kernels cannot consume the mismatch. A capture with only a
+proven inactive read retains its existing replay choices. Bytes recorded
+from a mismatched dispatch are observations. A matching reference view
+provides an independent control for the chosen interpretation.
+
 ## Public checks
 
 On a Metal 4 Mac with the offline tools, run these from the repository root.
@@ -104,3 +122,15 @@ The [compute fixture](tests/fixtures/single_slice_cs.hlsl) uses layers
 −1, 0 and 1. It checks dimensions, samples, loads and the independent
 2D binding on both direct and indirect dispatch. A rejected batch
 retries with a real two-layer array.
+
+With the reference converter available, run the [capture test](tests/gpu_native_bindings/slice/compute/replay.rs)
+in a fresh process. It observes the mismatched recording and discards it
+before submission. A legal one-layer dispatch supplies the expected bytes.
+The test restores the original 2D description on the same image for native
+replay and timing. It checks shared and conflicting slots, missing tracking
+and disagreement between the two descriptions.
+
+```sh
+cargo test --locked -p d3d12-metal --test gpu_native_bindings --target aarch64-apple-darwin \
+  -- --ignored --exact slice::compute::replay::projected_capture --test-threads=1 --nocapture
+```
