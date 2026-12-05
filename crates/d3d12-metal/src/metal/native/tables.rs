@@ -131,6 +131,8 @@ impl Projection {
 #[derive(Default)]
 pub(super) struct Selection {
     direct_compute: bool,
+    pub(super) sample_pair: Option<super::SamplePair>,
+    pub(super) minimum: Option<u32>,
     slots: BTreeMap<u32, BTreeMap<u32, (Projection, u64)>>,
     pub(super) uint_loads: Vec<Generation>,
 }
@@ -139,6 +141,10 @@ impl Selection {
     pub(super) fn new(kind: GroupKind) -> Self {
         Self {
             direct_compute: kind == GroupKind::Compute,
+            sample_pair: match kind {
+                GroupKind::Graphics { view_lod, .. } => view_lod,
+                _ => None,
+            },
             ..Self::default()
         }
     }
@@ -182,6 +188,10 @@ impl Selection {
         keep: &mut Pins,
     ) -> Result<(), String> {
         let mut tables = Vec::new();
+        if let Some(minimum) = self.minimum {
+            let pair = self.sample_pair.ok_or("missing ResourceMinLODClamp proof")?;
+            tables.push(pair.publish(minimum, checks, live, keep)?);
+        }
         for (&offset, ids) in &self.slots {
             // Check after *all* ordinary rows. The load can come before
             // or after the sample and must name the very same managed write.

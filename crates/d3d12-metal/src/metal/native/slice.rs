@@ -51,10 +51,26 @@ pub(super) fn mapping(
     dxgi: u32,
     mips: (u32, u32),
 ) -> Option<u32> {
+    color_mapping(d, desc, dxgi, mips, None, 0)
+}
+
+// A clamped sample has a separate submission proof. Authenticate the
+// exact bits and the original 2D or array interval here, before discarding
+// the D3D description. The ordinary projection still requires zero.
+pub(super) fn color_mapping(
+    d: ResourceDesc,
+    desc: Option<&[u8; 40]>,
+    dxgi: u32,
+    mips: (u32, u32),
+    array: Option<(u32, u32)>,
+    clamp_bits: u32,
+) -> Option<u32> {
     let need = support1::TEXTURE2D | support1::SHADER_LOAD;
     let info = format::info(dxgi);
     if d.Dimension != dim::TEXTURE2D
-        || d.DepthOrArraySize != 1
+        || array.map_or(d.DepthOrArraySize != 1, |(first, count)| {
+            count == 0 || first.checked_add(count).is_none_or(|n| n > d.array_size())
+        })
         || d.SampleCount != 1
         || d.Flags & resource_flags::DENY_SHADER_RESOURCE != 0
         || !view_cast_ok(d.Format, dxgi, ViewKind::Srv)
@@ -65,16 +81,18 @@ pub(super) fn mapping(
         return None;
     }
     let mapping = if let Some(raw) = desc {
-        let [fmt, 4, mapping, _, first, count, 0, clamp, _, _] =
-            std::array::from_fn(|i| u32::from_le_bytes(raw[4 * i..4 * i + 4].try_into().unwrap()))
-        else {
-            return None;
+        let [fmt, dimension, mapping, _, first, count, a, b, c, e] =
+            std::array::from_fn(|i| u32::from_le_bytes(raw[4 * i..4 * i + 4].try_into().unwrap()));
+        let clamp = match (dimension, array) {
+            (4, None) if a == 0 => b,
+            (5, Some(slices)) if (a, b) == slices && c == 0 => e,
+            _ => return None,
         };
         let remaining = d.mip_levels().checked_sub(first)?;
         let count = if count == u32::MAX { remaining } else { count };
         if (if fmt == 0 { d.Format } else { fmt }) != dxgi
             || !super::views::valid_mapping(mapping)
-            || f32::from_bits(clamp) != 0.
+            || f32::from_bits(clamp) != f32::from_bits(clamp_bits)
             || count == 0
             || count > remaining
             || (first, count) != mips
@@ -83,7 +101,7 @@ pub(super) fn mapping(
         }
         mapping
     } else {
-        if dxgi != d.Format || mips != (0, d.mip_levels()) {
+        if array.is_some() || clamp_bits != 0 || dxgi != d.Format || mips != (0, d.mip_levels()) {
             return None;
         }
         0x1688

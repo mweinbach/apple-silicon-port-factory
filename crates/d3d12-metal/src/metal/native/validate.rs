@@ -287,6 +287,11 @@ impl Check {
     ) -> Result<(), String> {
         let a = &self.access;
         let exact = live.written_view(address, a, slot, &aliases.indexed_slots)?;
+        if let Some(pair) = aliases.tables.as_ref().and_then(|t| t.sample_pair)
+            .filter(|p| p.applies(self, slot))
+        {
+            return pair.admit(self, slot, exact, live, keep, aliases);
+        }
         if a.kind == Kind::Sampler {
             let shared = a.instruction_clamp == Some(true) && slot.metadata >> 32 == 0;
             if !shared {

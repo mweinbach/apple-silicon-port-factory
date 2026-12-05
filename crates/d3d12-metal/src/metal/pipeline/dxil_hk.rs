@@ -571,13 +571,36 @@ fn dxil_handle_kinds_detail_from_part(
     psv_opt: Option<&[PsvResource]>,
 ) -> Option<DxilHkDetail> {
     use dxil_metal::bitcode::dxil_part_bitcode;
-    dxil_handle_kinds_detail_inner(dxil_part_bitcode(dxil_part)?, psv_opt)
+    match inspect_module(dxil_part_bitcode(dxil_part)?, Query::Kinds(psv_opt))? {
+        Evidence::Kinds(kinds) => Some(kinds),
+        Evidence::Samples => None,
+    }
 }
 
-fn dxil_handle_kinds_detail_inner(
-    bitcode: &[u8],
-    psv_opt: Option<&[PsvResource]>,
-) -> Option<DxilHkDetail> {
+// A cached native binding's "sampled" bit includes gathers. Read the original
+// module at PSO creation, including on archive hits. The native verifier
+// checks call signatures, intrinsic names and opcodes together. Require a
+// closed set of handle consumers even for declarations left unused by DXC.
+pub(super) fn only_ordinary_samples(container: &[u8]) -> bool {
+    use dxil_metal::{bitcode::dxil_part_bitcode, dxbc};
+    let Some(bc) = dxbc::Container::parse(container).ok()
+        .and_then(|c| c.part(dxbc::FOURCC_DXIL))
+        .and_then(dxil_part_bitcode)
+    else { return false };
+    matches!(inspect_module(bc, Query::Samples), Some(Evidence::Samples))
+}
+
+enum Query<'a> {
+    Kinds(Option<&'a [PsvResource]>),
+    Samples,
+}
+
+enum Evidence {
+    Kinds(DxilHkDetail),
+    Samples,
+}
+
+fn inspect_module(bitcode: &[u8], query: Query<'_>) -> Option<Evidence> {
     const BLOCKINFO: u64 = 0;
     const MODULE_BLOCK: u64 = 8;
     const CONSTANTS_BLOCK: u64 = 11;
@@ -899,6 +922,9 @@ fn dxil_handle_kinds_detail_inner(
                                 if nm == "dx.types.ResourceProperties" {
                                     res_props_ty = Some(tid);
                                 } else if nm == "dx.types.Handle" {
+                                    if handle_ty.is_some() && matches!(query, Query::Samples) {
+                                        return None;
+                                    }
                                     handle_ty = Some(tid);
                                 }
                             }
@@ -984,6 +1010,31 @@ fn dxil_handle_kinds_detail_inner(
             return None;
         }
         Some((rops[1], &rops[2..]))
+    };
+
+    let Query::Kinds(psv_opt) = query else {
+        let handle = handle_ty?;
+        let mut sampled = false;
+        for &(id, ty, prototype) in &mod_fns {
+            let (_, params) = get_fn_sig(ty)?;
+            if !params.contains(&handle) {
+                continue;
+            }
+            if !prototype {
+                return None;
+            }
+            let name = names.get(&id)?.strip_prefix("dx.op.")?;
+            match name {
+                "sample.f32" => sampled = true,
+                // Admission excludes loads on the sampled row. A dimensions
+                // query retains the full view, including its original count.
+                "annotateHandle" | "getDimensions" => {}
+                _ if matches!(name.split('.').next()?,
+                    "textureLoad" | "bufferLoad" | "rawBufferLoad" | "cbufferLoadLegacy") => {}
+                _ => return None,
+            }
+        }
+        return sampled.then_some(Evidence::Samples);
     };
 
     let mut has_annotate = false;
@@ -1292,5 +1343,5 @@ fn dxil_handle_kinds_detail_inner(
         uav_mask |= pu;
     }
 
-    Some(DxilHkDetail { srv_mask, uav_mask, srv_ranges })
+    Some(Evidence::Kinds(DxilHkDetail { srv_mask, uav_mask, srv_ranges }))
 }

@@ -78,6 +78,8 @@ mod uav;
 mod unorm_store;
 #[path = "gpu_native_bindings/texture1d.rs"]
 mod texture1d;
+#[path = "gpu_native_bindings/view_lod.rs"]
+mod view_lod;
 // The shared fixture also has helpers gated by the sibling crate metal feature.
 #[allow(dead_code, unexpected_cfgs)]
 #[path = "../../dxil-metal/tests/native_dxbc/fixtures.rs"]
@@ -124,6 +126,7 @@ fn native_descriptor_submission() {
         ordinary_depth::run(&q);
         cube::run(&q, true);
         slice::run(&q, true);
+        view_lod::run(&q);
         r32::run(&q, true);
         mip::run(&q);
         inactive::run(&q);

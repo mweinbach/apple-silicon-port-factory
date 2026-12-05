@@ -21,6 +21,7 @@ mod slice;
 mod submission;
 mod tables;
 mod validate;
+mod view_lod;
 mod views;
 
 pub(super) use registry::{native_sampler_layout, BufferAddress, RecordedResource};
@@ -36,6 +37,7 @@ pub(super) use inputs::Input;
 pub(super) use indexed::draw::record as record_draw;
 pub(super) use r32::render_image as r32_render_image;
 pub(super) use record::record;
+pub(super) use view_lod::SamplePair;
 pub(super) use registry::{bound_heaps, BoundHeap};
 pub(super) use registry::{
     enabled, note_counter, register_heap, unregister_heap, Generation, Registration,
@@ -48,7 +50,7 @@ pub(super) use views::{note_buffer, note_sampler, note_texture};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum GroupKind {
-    Graphics { indexed: bool },
+    Graphics { indexed: bool, view_lod: Option<SamplePair> },
     Compute,
     IndirectCompute,
     // Shader tables and acceleration structures can reach other resources.
