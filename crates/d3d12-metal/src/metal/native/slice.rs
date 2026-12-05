@@ -148,6 +148,34 @@ mod tests {
     use crate::metal::resource::SWIZZLE_IDENTITY;
 
     #[test]
+    fn selected_image_checks_the_typed_view_and_absolute_subresources() {
+        let d = ResourceDesc {
+            Dimension: dim::TEXTURE2D,
+            Width: 16,
+            Height: 8,
+            DepthOrArraySize: 4,
+            MipLevels: 4,
+            SampleCount: 1,
+            Format: 27, // R8G8B8A8_TYPELESS
+            ..Default::default()
+        };
+        let words = [29u32, 5, 0x160a, 0, 1, u32::MAX, 3, 1, 0, 0];
+        let raw = std::array::from_fn(|i| words[i / 4].to_le_bytes()[i % 4]);
+        let check =
+            |d, format, mips, slices| color_mapping(d, Some(&raw), format, mips, Some(slices), 0);
+        assert_eq!(check(d, 29, (1, 3), (3, 1)), Some(swizzle(0x160a, 29)));
+        assert_eq!(check(d, 28, (1, 3), (3, 1)), None); // linear sibling
+        assert_eq!(check(d, 29, (0, 3), (3, 1)), None);
+        assert_eq!(check(d, 29, (1, 3), (0, 1)), None);
+        let shorter = ResourceDesc {
+            DepthOrArraySize: 3,
+            ..d
+        };
+        assert_eq!(check(shorter, 29, (1, 3), (3, 1)), None);
+        assert_eq!(color_mapping(d, None, 29, (1, 3), Some((3, 1)), 0), None);
+    }
+
+    #[test]
     fn clamped_array_authenticates_both_ranges_plane_and_floor() {
         let d = ResourceDesc {
             Dimension: dim::TEXTURE2D,
