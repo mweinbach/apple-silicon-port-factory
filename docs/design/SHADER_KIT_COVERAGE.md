@@ -203,7 +203,7 @@ records separate when reporting the original 7,750.
 We used private copies of the games and save data. The Alan Wake 2
 forest rendered, responded to movement and camera input and displayed
 the movement tutorial. With conversion tools unavailable, the signed
-app presented 3,152 frames, loaded 1,487 shader libraries from disk
+app presented 3,137 frames, loaded 1,479 shader libraries from disk
 and reused 1,635 archived pipelines. It built no shaders or pipelines
 during playback. We prepared its device archive before launch.
 
@@ -700,6 +700,14 @@ ownership. A later, unrelated submission failed the ordered completion
 check after 4,570 frames. Metal reported success for its command buffer,
 but the renderer withheld all five write confirmations. The trace lacks
 the callback timestamps needed to explain the failure.
+
+We repeated the route with timestamps for callback arrival, processing
+and completion. All 39 sampled checks passed, including eleven empty
+pairs on the way to a smaller image. The longest sampled wait from
+the ordered report to the final decision was 2.96 ms. This measures
+callback timing on the instrumented run. The earlier failure remains
+unexplained. The repeat stopped at the incompatible view in slot 83
+after 4,836 frames.
 
 Depth provides a useful example. A whole copy reads the smaller packed
 depth and stencil image. A depth clear then names a larger overlapping

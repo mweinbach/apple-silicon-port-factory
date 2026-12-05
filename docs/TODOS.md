@@ -146,6 +146,11 @@ Related docs: [What's Next](WHATS_NEXT.md) Â· [What's Needed](WHATS_NEEDED.md) Â
 - [x] Link all 7,750 original Direct3D recipes on M3 Ultra and check every independently
       valid Vulkan sample entry with scalar layout. Preserve the [input pins, declines
       and separate recovery results](design/SHADER_KIT_COVERAGE.md).
+- [x] [Merge the additional Direct3D recordings](SHADER_KIT.md#combine-direct3d-captures-from-several-runs)
+      and verify the combined inventory of 7,763 recipes and 25,471 standalone requests.
+- [x] Repeat device links for all 592 prepared Vulkan sample paths before and after
+      optimization. Keep the five alternate inputs and the separately composed group
+      identified in the [recovery procedure](../crates/dxil-metal/tools/spirv-reference/RECOVERY.md).
 - [ ] Qualify execution on more real inputs. Track submission, readback, rendering and
       timing separately. Keep mismatches and unsupported inputs visible.
 - [ ] Qualify individual optimizations with controlled output checks and repeated frame runs on
