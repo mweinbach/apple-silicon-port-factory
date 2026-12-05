@@ -551,3 +551,46 @@ pub fn paired_weights() -> Vec<u32> {
     op(Op::FunctionEnd, &[]);
     w.finish()
 }
+
+/// Two variables share the same logical block, including its member Flat
+/// decoration, but occupy disjoint location ranges. Reverse the second pair
+/// of matrices so a read of the first variable cannot satisfy the oracle.
+pub fn relocated_block(vertex: bool) -> Vec<u32> {
+    use super::super::spv::{edit::Writer, instructions};
+    let words = interface_block(vertex);
+    let mut out = Writer::new(&words);
+    for (_, op, w) in instructions(&words) {
+        match op {
+            Some(Op::EntryPoint) => {
+                let mut args = w[1..].to_vec();
+                args.push(44);
+                out.push(Op::EntryPoint, &args).unwrap();
+                continue;
+            }
+            Some(Op::TypeVoid) => out
+                .push(Op::Decorate, &[44, D::Location as u32, 8])
+                .unwrap(),
+            Some(Op::Function) => {
+                let space = if vertex { Space::Output } else { Space::Input };
+                out.push(Op::Variable, &[11, 44, space as u32]).unwrap();
+                if vertex {
+                    out.push(Op::ConstantComposite, &[9, 45, 28, 27]).unwrap();
+                    out.push(Op::ConstantComposite, &[10, 46, 45, 22]).unwrap();
+                }
+            }
+            Some(Op::Store) if vertex && w[1] == 15 => out.push(Op::Store, &[44, 46]).unwrap(),
+            Some(Op::Load) if !vertex => {
+                out.push(Op::Load, &[10, 47, 15]).unwrap();
+                out.push(Op::Load, &[10, 32, 44]).unwrap();
+                continue;
+            }
+            Some(Op::CompositeExtract) if !vertex && w[2] == 38 => {
+                out.push(Op::CompositeExtract, &[8, 38, 47, 1]).unwrap();
+                continue;
+            }
+            _ => {}
+        }
+        out.copy(w);
+    }
+    out.finish()
+}
