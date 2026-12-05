@@ -13,6 +13,12 @@ pub enum SourceNote {
     UndefPhi(PhiRefinement),
     /// Returning lanes also participate in this shared barrier.
     PaddedBarrier { block: usize, instruction: usize },
+    /// Potential paths in the source. The emitted Metal code adds ordering.
+    /// Either direction may be infeasible for a particular dispatch.
+    UavOrdering {
+        may_signal_without_device_fence: bool,
+        may_observe_without_device_fence: bool,
+    },
     /// Plain stores to the same shared word use atomic storage.
     SerializedStores { allocation: usize },
     /// The source did not initialize this shared word.
@@ -40,6 +46,7 @@ impl SourceNote {
         match self {
             Self::UndefPhi(_) => "undef_phi",
             Self::PaddedBarrier { .. } => "padded_barrier",
+            Self::UavOrdering { .. } => "uav_ordering",
             Self::SerializedStores { .. } => "serialized_stores",
             Self::UnspecifiedSharedWord { .. } => "unspecified_shared_word",
             Self::UnspecifiedBlendAlpha { .. } => "unspecified_blend_alpha",
@@ -81,6 +88,13 @@ impl NativeTranslation {
             .map(SourceNote::UndefPhi)
             .collect();
         notes.extend(self.group_refinements.iter().copied().map(SourceNote::from));
+        let ordering = self.uav_ordering;
+        if ordering.may_signal_without_device_fence || ordering.may_observe_without_device_fence {
+            notes.push(SourceNote::UavOrdering {
+                may_signal_without_device_fence: ordering.may_signal_without_device_fence,
+                may_observe_without_device_fence: ordering.may_observe_without_device_fence,
+            });
+        }
         if let crate::StageInfo::LinkedFragment { outputs, .. } = &self.reflection.info {
             if outputs.unspecified_alpha != 0 {
                 notes.push(SourceNote::UnspecifiedBlendAlpha {
