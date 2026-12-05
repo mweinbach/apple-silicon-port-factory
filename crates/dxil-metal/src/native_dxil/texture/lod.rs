@@ -159,9 +159,33 @@ pub(super) fn emit(
         // within both maxima. Raising the lower endpoint before splitting
         // cannot cut a fractional tap interval. Keep the original extent,
         // tap line, bias and sampler, including any fractional endpoints.
-        writeln!(s, "        pf_lo = max(pf_lo, as_type<float>(uint(t.meta)));").unwrap();
+        writeln!(
+            s,
+            "        pf_lo = max(pf_lo, as_type<float>(uint(t.meta)));"
+        )
+        .unwrap();
     }
-    let filtered = "pf_filter_lod(pf_sampler_limits, pf_lo, pf_hi, pf_requested, pf_fetch)";
+    let hardware = "pf_filter_lod(pf_sampler_limits, pf_lo, pf_hi, pf_requested, pf_fetch)";
+    // Branch after derivatives. The same compiled operation can see
+    // different exact or projected views and samplers on successive draws.
+    let filtered = if r.cube_samplers.is_some() {
+        use super::super::cube_filter::{LINEAR, PACKED};
+        writeln!(s, "        float3 pf_ray = {spatial};").unwrap();
+        writeln!(
+            s,
+            "        bool pf_spatial = (t.meta >> 32) == {PACKED}ul && smp.spatial == {LINEAR}ul;"
+        )
+        .unwrap();
+        writeln!(
+            s,
+            "        auto pf_width = [&](uint m) {{ return t.tex.get_width(m); }};"
+        )
+        .unwrap();
+        writeln!(s, "        auto pf_read_cube = [&](uint2 p, uint f, uint m) {{ return t.tex.read(p, f{extra}, m); }};").unwrap();
+        format!("(pf_spatial ? pf_cube_filter(pf_ray, pf_sampler_limits, pf_lo, pf_hi, pf_requested, pf_width, pf_read_cube) : {hardware})")
+    } else {
+        hardware.into()
+    };
     if let Some(minimum) = minimum {
         // Intersect before mip rounding. Only the physical sampler
         // shortens the interpolation interval. Read the actual view for

@@ -207,7 +207,7 @@ fn entry(
 // Compatible timing reuses the heaps. Restore reference depth mappings
 // and sampler words before every reference submission.
 enum VariantSlot {
-    Depth {
+    Srv {
         index: u32,
         recorded: [u8; ENTRY],
         native: views::Encoded,
@@ -224,7 +224,7 @@ impl VariantSlot {
     // The previous dispatch has completed before either heap is changed.
     fn restore(&self, heaps: &[DescriptorHeap; 2], use_native: bool) -> Result<(), String> {
         match *self {
-            Self::Depth {
+            Self::Srv {
                 index,
                 recorded,
                 native,
@@ -413,15 +413,25 @@ fn compatible(
                 } else {
                     let recorded = entry(descriptor, images, Some(slot))?;
                     let depth = native::single_depth(slot, descriptor);
-                    let expected = match &depth {
+                    let mut expected = match &depth {
                         Some(d) => entry(d, images, Some(slot))?,
                         None => recorded,
                     };
+                    if let Descriptor::Texture { view, metadata, .. } = descriptor {
+                        let bits = views::cube_metadata(MTLPixelFormat(view.format), MTLTextureType(view.ty),
+                            slot.class == Class::Srv);
+                        if bits != 0 {
+                            if metadata >> 32 != 0 {
+                                return Err("unexpected captured cube metadata".into());
+                            }
+                            expected[16..].copy_from_slice(&(metadata | bits).to_le_bytes());
+                        }
+                    }
                     let native = native::recreate(s, rs, slot, descriptor, images, expected)
                         .map_err(|e| format!("{slot:?}: {e}"))?;
                     write_native(heap, *index, slot.class, native)?;
-                    if depth.is_some() {
-                        variant_slots.push(VariantSlot::Depth {
+                    if native.bytes != recorded {
+                        variant_slots.push(VariantSlot::Srv {
                             index: *index,
                             recorded,
                             native,

@@ -59,6 +59,7 @@ pub(super) struct Aliases {
     unorm_store: bool,
     spans: Vec<(Space, u64, u64, Mode)>,
     pub(super) tables: Option<super::tables::Selection>,
+    pub(super) cube_filter: super::cube_filter::Uses,
     pub(super) line_heap: Option<std::sync::Arc<super::line::Heap>>,
     pub(super) heap_lod: super::view_lod::HeapLimits,
     pub(super) shared_arrays: Option<super::array_uav::Shared>,

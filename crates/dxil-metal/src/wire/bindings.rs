@@ -68,6 +68,10 @@ const DXIL_INDEXED_DRAW: u8 = 15;
 // silently promote a legacy library. Keep all existing row widths.
 const DXIL_HEAP_LOD: u8 = 16;
 const HEAP_LOD_IMAGE: u8 = 19;
+// A stage may use both extensions. Tag 17 shares the row-ordered link
+// stream with tag 16, including a positive zero count for gather-only cubes.
+const DXIL_CUBE_FILTER: u8 = 17;
+const CUBE_IMAGE: u8 = 20;
 
 fn scalar(s: Scalar) -> u32 {
     match s {
@@ -175,9 +179,12 @@ pub(super) fn put(w: &mut Writer, bindings: &NativeBindings) {
         NativeBindings::Dxil(entries) => {
             let mut links = Writer::default();
             for (i, e) in entries.iter().enumerate() {
-                if !e.heap_lod_samplers.is_empty() {
-                    links.u64(i as u64).u64(e.heap_lod_samplers.len() as u64);
-                    for &s in &e.heap_lod_samplers {
+                let states = e.cube_samplers.as_deref().or_else(|| {
+                    (!e.heap_lod_samplers.is_empty()).then_some(e.heap_lod_samplers.as_ref())
+                });
+                if let Some(states) = states {
+                    links.u64(i as u64).u64(states.len() as u64);
+                    for &s in states {
                         // A damaged link must not redirect the proof to a
                         // different, otherwise compatible sampler row.
                         links.u32(s).u32(!s);
@@ -185,7 +192,12 @@ pub(super) fn put(w: &mut Writer, bindings: &NativeBindings) {
                 }
             }
             if !links.buf.is_empty() {
-                w.u8(DXIL_HEAP_LOD).bytes(&links.buf);
+                let tag = if entries.iter().any(|e| e.cube_samplers.is_some()) {
+                    DXIL_CUBE_FILTER
+                } else {
+                    DXIL_HEAP_LOD
+                };
+                w.u8(tag).bytes(&links.buf);
             }
             let tag = if entries.iter().any(|e| e.indexed_draw.is_some()) {
                 DXIL_INDEXED_DRAW
@@ -217,6 +229,12 @@ pub(super) fn put(w: &mut Writer, bindings: &NativeBindings) {
                     {
                         (0, 0)
                     }
+                    k if e.cube_samplers.is_some() && e.heap_lod_samplers.is_empty() => match k {
+                        K::TextureCube { component: 9 } => (CUBE_IMAGE, 5),
+                        K::TextureCubeArray { component: 9 } => (CUBE_IMAGE, 9),
+                        _ => (0, 0),
+                    },
+                    _ if e.cube_samplers.is_some() => (0, 0),
                     k if !e.heap_lod_samplers.is_empty() => match k {
                         K::Texture2d { component: 9 } => (HEAP_LOD_IMAGE, 2),
                         K::Texture2dArray { component: 9 } => (HEAP_LOD_IMAGE, 7),
@@ -378,28 +396,35 @@ fn dxil(
     let kind_tag = r.u8()?;
     let param = r.u32()?;
     let mut heap_lod_samplers = Box::default();
+    let mut cube_samplers = None;
     let kind = match (kind_tag, param) {
-        (HEAP_LOD_IMAGE, 2 | 7) if version >= DXIL_V3 => {
+        (HEAP_LOD_IMAGE, 2 | 7) | (CUBE_IMAGE, 5 | 9) if version >= DXIL_V3 => {
             if links.u64()? != row as u64 {
-                return Err(bad("DXIL resource minimum image row"));
+                return Err(bad("DXIL linked image row"));
             }
-            let n = usize::try_from(links.u64()?).map_err(|_| bad("DXIL resource minimum count"))?;
-            if n == 0 || n > links.remaining() / 8 {
-                return Err(bad("DXIL resource minimum count"));
+            let n = usize::try_from(links.u64()?).map_err(|_| bad("DXIL sampler link count"))?;
+            if (n == 0 && kind_tag == HEAP_LOD_IMAGE) || n > links.remaining() / 8 {
+                return Err(bad("DXIL sampler link count"));
             }
-            heap_lod_samplers = (0..n)
+            let states = (0..n)
                 .map(|_| {
                     let s = links.u32()?;
                     if links.u32()? != !s {
-                        return Err(bad("DXIL resource minimum sampler row"));
+                        return Err(bad("DXIL sampler link row"));
                     }
                     Ok(s)
                 })
                 .collect::<Result<_, Error>>()?;
-            if param == 2 {
-                K::Texture2d { component: 9 }
+            if kind_tag == CUBE_IMAGE {
+                cube_samplers = Some(states);
             } else {
-                K::Texture2dArray { component: 9 }
+                heap_lod_samplers = states;
+            }
+            match param {
+                2 => K::Texture2d { component: 9 },
+                7 => K::Texture2dArray { component: 9 },
+                5 => K::TextureCube { component: 9 },
+                _ => K::TextureCubeArray { component: 9 },
             }
         }
         // Previously unassigned tags. Old readers reject them as unknown.
@@ -580,6 +605,7 @@ fn dxil(
         sampler_lod,
         instruction_clamp,
         heap_lod_samplers,
+        cube_samplers,
         class,
         space,
         register,
@@ -654,10 +680,11 @@ pub(super) fn get(r: &mut Reader<'_>, producer: ShaderProducer) -> Result<Native
         return crate::spirv_metal::opengl::StageMetadata::decode(r)
             .map(Box::new).map(NativeBindings::OpenGl);
     }
-    let (tag, mut links) = if tag == DXIL_HEAP_LOD && producer == ShaderProducer::NativeDxil {
+    let cubes = tag == DXIL_CUBE_FILTER;
+    let (tag, mut links) = if (tag == DXIL_HEAP_LOD || cubes) && producer == ShaderProducer::NativeDxil {
         let bytes = r.bytes()?;
         if bytes.is_empty() {
-            return Err(bad("empty DXIL resource minimum links"));
+            return Err(bad("empty DXIL sampler links"));
         }
         (r.u8()?, Reader::new(bytes))
     } else {
@@ -764,6 +791,11 @@ pub(super) fn get(r: &mut Reader<'_>, producer: ShaderProducer) -> Result<Native
         }
         if links.remaining() != 0 || il::heap_lod::contract(&entries).is_err() {
             return Err(bad("DXIL resource minimum links"));
+        }
+        if cubes != entries.iter().any(|e| e.cube_samplers.is_some())
+            || il::cube_filter::contract(&entries).is_err()
+        {
+            return Err(bad("DXIL packed cube filter links"));
         }
         NativeBindings::Dxil(entries)
     } else {
@@ -879,11 +911,94 @@ mod tests {
             sampler_lod: Default::default(),
             instruction_clamp: None,
             heap_lod_samplers: Box::default(),
+            cube_samplers: None,
             atomic: false,
             counter: false,
             globally_coherent: false,
             raster_ordered: false,
         }
+    }
+
+    #[test]
+    fn packed_cube_links_are_stage_local_and_survive_other_extensions() {
+        let cube = il::ResourceAccess {
+            kind: K::TextureCube { component: 9 },
+            sampled: true,
+            ..table()
+        };
+        let sampler = il::ResourceAccess {
+            class: DescriptorRangeType::Sampler,
+            kind: K::Sampler,
+            sampled: false,
+            instruction_clamp: Some(false),
+            sampler_lod: il::SamplerLod::ImplicitGradient,
+            ..table()
+        };
+        let heap = il::ResourceAccess {
+            binding: B::Heap { index: 0 },
+            space: u32::MAX,
+            register: u32::MAX,
+            flags: flags::RANGE_V1_0_DEFAULT_CBV_SRV_UAV,
+            nonuniform: false,
+            ..sampler.clone()
+        };
+        let mut rows = vec![cube.clone(), sampler, heap, cube];
+        rows[3].kind = K::TextureCubeArray { component: 9 };
+        let old = fragment(NativeBindings::Dxil(rows.clone()));
+        assert_eq!(round_trip(&old).unwrap(), old);
+
+        rows[0].cube_samplers = Some(Box::new([1, 2]));
+        rows[3].cube_samplers = Some(Box::default());
+        let bindings = NativeBindings::Dxil(rows.clone());
+        let new = fragment(bindings.clone());
+        assert_eq!(round_trip(&new).unwrap(), new);
+        let mut w = Writer::default();
+        put(&mut w, &bindings);
+        assert_eq!(w.buf[0], DXIL_CUBE_FILTER);
+        let base = 9 + u64::from_le_bytes(w.buf[1..9].try_into().unwrap()) as usize;
+        assert!(decode(&w.buf[base..]).is_err());
+        let mut legacy = Writer::default();
+        put(&mut legacy, old.native_bindings.as_ref().unwrap());
+        assert!(decode(&[&w.buf[..base], &legacy.buf].concat()).is_err());
+        for i in 0..base {
+            let mut bytes = w.buf.clone();
+            bytes[i] ^= 1;
+            assert!(decode(&bytes).is_err(), "accepted changed cube link byte {i}");
+        }
+        let mut compute = new;
+        compute.stage = S::Compute;
+        assert!(round_trip(&compute).is_err());
+        compute.reflection.stage = S::Compute;
+        assert!(round_trip(&compute).is_err());
+        compute.reflection.info = StageInfo::Compute { threadgroup_size: [1; 3] };
+        assert_eq!(round_trip(&compute).unwrap(), compute);
+
+        let reject = |bad| assert!(round_trip(&fragment(NativeBindings::Dxil(bad))).is_err());
+        for links in [vec![0], vec![4], vec![1, 1], vec![2, 1]] {
+            let mut bad = rows.clone();
+            bad[0].cube_samplers = Some(links.into());
+            reject(bad);
+        }
+        let mut bad = rows.clone();
+        bad[0].sampled = false;
+        reject(bad);
+        let mut bad = rows.clone();
+        bad[1].comparison = true;
+        reject(bad);
+        let mut bad = rows.clone();
+        bad[0].heap_lod_samplers = Box::new([2]);
+        reject(bad);
+        rows.push(il::ResourceAccess {
+            class: DescriptorRangeType::Srv,
+            kind: K::Texture2d { component: 9 },
+            sampled: true,
+            instruction_clamp: None,
+            sampler_lod: il::SamplerLod::Unknown,
+            heap_lod_samplers: Box::new([2]),
+            ..rows[2].clone()
+        });
+        let both = fragment(NativeBindings::Dxil(rows));
+        assert_eq!(round_trip(&both).unwrap(), both);
     }
 
     #[test]

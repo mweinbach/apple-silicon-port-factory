@@ -9,6 +9,7 @@ mod emit;
 pub mod geometry;
 mod graphics;
 mod guards;
+pub mod cube_filter;
 pub mod heap_lod;
 pub mod indexed;
 pub mod indexed_raw;
@@ -435,8 +436,11 @@ fn compile(
     };
     if stage == ShaderStage::Compute {
         compute_guards(&ir, &mut plan);
-    } else if !ordered_routing && !opts.geometry_tessellation_emulation {
-        indexed::draw::derive(stage, &ir, &mut plan);
+    } else {
+        cube_filter::derive(&ir, &mut plan);
+        if !ordered_routing && !opts.geometry_tessellation_emulation {
+            indexed::draw::derive(stage, &ir, &mut plan);
+        }
     }
     if stage == ShaderStage::Fragment {
         heap_lod::derive(&ir, &mut plan);
@@ -465,6 +469,7 @@ fn compile(
 }
 
 fn compute_guards(ir: &ir::Shader, plan: &mut bindings::Plan) {
+    cube_filter::derive(ir, plan);
     mip::derive(ir, plan);
     inactive::derive(ir, plan);
     // Preserve an existing, independently proved private argument.

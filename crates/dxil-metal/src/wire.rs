@@ -381,6 +381,8 @@ pub(crate) fn get_shader(r: &mut Reader, key: u128) -> Result<CompiledShader, Er
         }
         crate::native_dxil::indexed::check_entry(shader.stage, &shader.reflection.info, rows)
             .map_err(|_| bad("indexed SRV entry"))?;
+        crate::native_dxil::cube_filter::check_entry(shader.stage, &shader.reflection, rows)
+            .map_err(|_| bad("packed cube filter entry"))?;
         crate::native_dxil::heap_lod::check_entry(shader.stage, &shader.reflection, rows)
             .map_err(|_| bad("direct heap resource minimum entry"))?;
     }
