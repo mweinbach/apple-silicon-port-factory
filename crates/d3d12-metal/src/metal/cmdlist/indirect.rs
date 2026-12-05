@@ -1429,7 +1429,7 @@ impl CommandList {
         } else {
             None
         };
-        // A checked texture dispatch needs the effective dimensions even
+        // A checked indexed dispatch needs the effective dimensions even
         // without patches or a count. Only the GPU knows if a command ran.
         let checked_dispatch = native_compute
             && self.native_checks.as_mut().ok_or("missing native indirect checks")?
