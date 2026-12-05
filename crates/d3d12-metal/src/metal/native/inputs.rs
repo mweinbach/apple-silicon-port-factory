@@ -25,8 +25,12 @@ pub(in crate::metal) enum Input {
 }
 
 impl Input {
-    pub(in crate::metal) fn buffer(name: &'static str, va: u64, bytes: u64) -> Self {
-        Self::Buffer(name, BufferAddress::capture(va), bytes)
+    pub(in crate::metal) fn buffer(
+        name: &'static str,
+        address: impl Into<BufferAddress>,
+        bytes: u64,
+    ) -> Self {
+        Self::Buffer(name, address.into().fixed(), bytes)
     }
 
     pub(in crate::metal) fn attachment(

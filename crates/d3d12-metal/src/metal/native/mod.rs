@@ -15,8 +15,8 @@ mod submission;
 mod validate;
 mod views;
 
-pub use registry::AliasingBarrier;
-pub(super) use registry::RecordedResource;
+pub use registry::{AliasingBarrier, IndirectBuffer};
+pub(super) use registry::{BufferAddress, RecordedResource};
 
 #[cfg(target_os = "macos")]
 pub(super) use views::sampler_fact;

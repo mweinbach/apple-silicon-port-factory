@@ -1,7 +1,7 @@
 use super::{CommandList, GfxState, TargetView};
 use crate::metal::{
     indirect::{IndirectLayout, RootPatch, Work, MAX_PATCHES},
-    native::{self, Input, RecordedResource, Step},
+    native::{self, BufferAddress, Input, RecordedResource, Step},
     resource::Resource,
 };
 use dxil_metal::{CompiledShader, RootSignature};
@@ -95,8 +95,8 @@ impl CommandList {
         &mut self,
         l: &IndirectLayout,
         max_count: u32,
-        args: u64,
-        count: Option<u64>,
+        args: BufferAddress,
+        count: Option<BufferAddress>,
     ) -> Result<bool, String> {
         let compute = match l.work {
             Work::Dispatch
@@ -126,8 +126,8 @@ impl CommandList {
         if end > l.stride
             || l.stride % 4 != 0
             || l.work_offset % 4 != 0
-            || args % 4 != 0
-            || count.is_some_and(|v| v % 4 != 0)
+            || args.va() % 4 != 0
+            || count.is_some_and(|v| v.va() % 4 != 0)
             || self.predication.is_some_and(|p| p.gpu_va % 8 != 0)
             || l.patches.len() > MAX_PATCHES
         {
@@ -163,11 +163,12 @@ impl CommandList {
             self.record_native_graphics(l.work == Work::DrawIndexed, &l.patches)?;
         }
         let bytes = u64::from(max_count - 1) * u64::from(l.stride) + u64::from(end);
-        let uploaded = self.predication.is_some()
+        let uploaded = matches!(args, BufferAddress::Volatile(_))
+            && self.predication.is_some()
             && self
                 .ring
                 .as_ref()
-                .is_some_and(|r| r.lock().unwrap().contains_upload(args, bytes));
+                .is_some_and(|r| r.lock().unwrap().contains_upload(args.va(), bytes));
         let plan = self.native_checks.as_mut().unwrap();
         if !uploaded {
             plan.inputs
@@ -220,8 +221,9 @@ impl CommandList {
             }
         }
         if let Some(p) = self.predication {
+            let address = self.named_predicate.unwrap_or_else(|| p.gpu_va.into());
             plan.inputs
-                .push(Input::buffer("indirect predicate", p.gpu_va, 8));
+                .push(Input::buffer("indirect predicate", address, 8));
         }
         // Even with no shader descriptors an attachment, IA or indirect
         // operand may use placed storage. The caller adds any indirect inputs.

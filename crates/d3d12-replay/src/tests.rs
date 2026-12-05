@@ -1107,6 +1107,20 @@ fn metal_backend_indirect_args_remap_embedded_gpu_vas() {
             floats[i * 4 + 3]
         );
     }
+
+    // A fresh, aligned relocation buffer must never legitimize a bad
+    // offset in the capture. Reject it before attempting any relocation.
+    let mut call = d3d12_metal::trace::Reader::new(&trace).unwrap()
+        .map(Result::unwrap)
+        .find(|r| matches!(r.call, Call::ExecuteIndirect { .. }))
+        .unwrap();
+    for offset in [2, args_desc.Width - 4, u64::MAX] {
+        if let Call::ExecuteIndirect { args_offset, .. } = &mut call.call {
+            *args_offset = offset;
+        }
+        let err = backend.call(&call, &Objects::default()).unwrap_err();
+        assert!(err.contains("invalid argument buffer range or alignment"), "{err}");
+    }
 }
 
 #[test]

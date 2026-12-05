@@ -515,6 +515,49 @@ impl Registration {
     }
 }
 
+/// D3D supplies the resource for indirect arguments, counts and predicates.
+/// Keep its generation through deferred recording. A bare GPU address could
+/// name several live placed buffers, even when the bytes are identical.
+#[derive(Clone, Copy)]
+pub struct IndirectBuffer {
+    va: u64,
+    base: u64,
+    remaining: u64,
+    generation: Option<Generation>,
+}
+
+impl IndirectBuffer {
+    pub fn new(r: &Resource, offset: u64) -> Option<Self> {
+        if !r.desc.is_buffer() {
+            return None;
+        }
+        Some(Self {
+            va: r.gpu_va.checked_add(offset)?,
+            base: r.gpu_va,
+            remaining: r.desc.Width.checked_sub(offset)?,
+            generation: r.native.as_ref().map(|n| n.owner.generation),
+        })
+    }
+
+    /// Check the D3D offset, the address read by Metal and the full extent
+    /// in this buffer before accessing CPU shadows or encoding commands.
+    pub fn covers(self, bytes: u64, alignment: u64) -> bool {
+        alignment != 0
+            && (self.va - self.base) % alignment == 0
+            && self.va % alignment == 0
+            && bytes <= self.remaining
+            && self.va.checked_add(bytes).is_some()
+    }
+
+    pub(in crate::metal) fn address(self) -> BufferAddress {
+        BufferAddress::Named {
+            va: self.va,
+            base: self.base,
+            generation: self.generation,
+        }
+    }
+}
+
 /// Only a volatile descriptor may select a new address at submission.
 /// A fixed IA, predicate, indirect or root binding must still name its
 /// recording-time allocation, even if the same VA has since been reused.
@@ -522,6 +565,11 @@ impl Registration {
 pub(in crate::metal) enum BufferAddress {
     Volatile(u64),
     Recorded(u64, Option<Generation>),
+    Named {
+        va: u64,
+        base: u64,
+        generation: Option<Generation>,
+    },
 }
 
 impl From<u64> for BufferAddress {
@@ -535,9 +583,16 @@ impl BufferAddress {
         Self::Recorded(va, registry().read().unwrap().address_generation(va))
     }
 
-    pub(super) fn va(self) -> u64 {
+    pub(super) fn fixed(self) -> Self {
         match self {
-            Self::Volatile(va) | Self::Recorded(va, _) => va,
+            Self::Volatile(va) => Self::capture(va),
+            other => other,
+        }
+    }
+
+    pub(in crate::metal) fn va(self) -> u64 {
+        match self {
+            Self::Volatile(va) | Self::Recorded(va, _) | Self::Named { va, .. } => va,
         }
     }
 }
@@ -638,7 +693,13 @@ impl Registry {
     ) -> Result<u64, String> {
         let address = address.into();
         let va = address.va();
-        let (start, len, owner) = self.unique_buffer(va)?;
+        let (start, len, owner) = match address {
+            BufferAddress::Named { base, generation, .. } => {
+                let (len, owner) = self.named_buffer(base, generation)?;
+                (base, *len, owner)
+            }
+            _ => self.unique_buffer(va)?,
+        };
         if let BufferAddress::Recorded(_, generation) = address {
             if generation != Some(owner.generation) {
                 return Err("recorded buffer address has no matching live owner".into());
@@ -647,6 +708,17 @@ impl Registry {
         let end = Self::check_buffer(owner, start, len, va, bytes, class)?;
         owner.pin(keep)?;
         Ok(end)
+    }
+
+    fn named_buffer(
+        &self,
+        base: u64,
+        generation: Option<Generation>,
+    ) -> Result<&(u64, Arc<Resident>), String> {
+        self.buffers
+            .get(&base)
+            .and_then(|entries| entries.iter().find(|(_, r)| Some(r.generation) == generation))
+            .ok_or_else(|| "named buffer has no matching live owner".into())
     }
 
     // The caller already pinned this publication under the registry lock.
@@ -663,9 +735,7 @@ impl Registry {
         if exact.is_none() && self.address_generation(va) != Some(owner.generation) {
             return Err("view address no longer identifies its backing allocation".into());
         }
-        let (len, _) = self.buffers.get(&owner.base)
-            .and_then(|entries| entries.iter().find(|(_, candidate)| Arc::ptr_eq(owner, candidate)))
-            .ok_or("view has no live backing buffer")?;
+        let (len, _) = self.named_buffer(owner.base, Some(owner.generation))?;
         Self::check_buffer(owner, owner.base, *len, va, bytes, Some(class)).map(|_| ())
     }
 
@@ -677,7 +747,8 @@ impl Registry {
         bytes: u64,
         class: Option<Class>,
     ) -> Result<u64, String> {
-        if bytes == 0 || va.checked_sub(start).and_then(|n| n.checked_add(bytes)).is_none_or(|end| end > len) {
+        let end = va.checked_sub(start).and_then(|n| n.checked_add(bytes));
+        if bytes == 0 || end.is_none_or(|end| end > len) {
             return Err(format!(
                 "buffer range {va:#x} + {bytes} is outside a live allocation"
             ));
@@ -711,7 +782,8 @@ impl Registry {
         let owner = &p.owner;
         owner.pin(keep)?;
         let view = fact.as_ref().map_err(|e| e.to_string())?;
-        if matches!(view, View::Texture { .. }) && slot.gpu_va != 0
+        if matches!(view, View::Texture { .. })
+            && slot.gpu_va != 0
             && self.address_generation(slot.gpu_va) != Some(owner.generation)
         {
             return Err("view address no longer identifies its backing allocation".into());

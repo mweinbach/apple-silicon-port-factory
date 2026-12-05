@@ -17,7 +17,7 @@ use super::resource;
 use super::tr::{self, tr};
 use super::vtables::*;
 use crate::types::*;
-use d3d12_metal::metal::cmdlist::{AliasingBarrier, CommandList as MtlList, DescriptorBindings};
+use d3d12_metal::metal::cmdlist::{AliasingBarrier, CommandList as MtlList, DescriptorBindings, IndirectBuffer};
 use d3d12_metal::metal::queue::ListType;
 use d3d12_metal::types::{Rect, ResourceBarrier};
 use std::ffi::c_void;
@@ -806,15 +806,6 @@ unsafe extern "win64" fn om_set_front_and_back_stencil_ref(this: PL, front: u32,
     rec(this, move |s| s.l.set_front_and_back_stencil_ref(front, back));
 }
 
-// Check the named D3D resource before reducing the binding to a GPU
-// address. An out-of-range offset can otherwise land in a valid neighbor.
-fn buffer_address(r: &Res, offset: u64, bytes: u64, alignment: u64) -> Option<u64> {
-    if !r.desc.is_buffer() || offset % alignment != 0 || offset.checked_add(bytes)? > r.desc.Width {
-        return None;
-    }
-    r.gpu_va.checked_add(offset)
-}
-
 unsafe extern "win64" fn set_predication(this: PL, buffer: *mut c_void, aligned_offset: u64, op: u32) {
     tr!(Call::SetPredication { list: this as u64, buffer: buffer as u64, aligned_offset, operation: op });
     if buffer.is_null() {
@@ -826,11 +817,15 @@ unsafe extern "win64" fn set_predication(this: PL, buffer: *mut c_void, aligned_
         return;
     };
     note_placement(this, &r.r);
-    let Some(va) = buffer_address(&r.r, aligned_offset, 8, 8) else {
-        invalid(this, "SetPredication: invalid predicate buffer range or alignment");
+    let Some(binding) = IndirectBuffer::new(&r.r, aligned_offset) else {
+        invalid(this, "SetPredication: invalid predicate buffer");
         return;
     };
-    rec(this, move |s| s.l.set_predication(Some((va, op))));
+    rec(this, move |s| {
+        if let Err(e) = s.l.set_predication_buffer(binding, op) {
+            s.error(E_INVALIDARG, format_args!("SetPredication: {e}"));
+        }
+    });
 }
 
 unsafe extern "win64" fn set_descriptor_heaps(this: PL, n: u32, heaps: *const *mut c_void) {
@@ -1755,7 +1750,7 @@ unsafe extern "win64" fn execute_indirect(this: PL, sig: *mut c_void, max_count:
         return;
     };
     let bytes = u64::from(max_count) * u64::from(l.stride);
-    let Some(args_va) = buffer_address(&*a.0, args_off, bytes, 4) else {
+    let Some(binding) = IndirectBuffer::new(&*a.0, args_off).filter(|b| b.covers(bytes, 4)) else {
         invalid(this, "ExecuteIndirect: invalid argument buffer range or alignment");
         return;
     };
@@ -1765,11 +1760,11 @@ unsafe extern "win64" fn execute_indirect(this: PL, sig: *mut c_void, max_count:
         match resource::from_ptr(count) {
             Some(c) => {
                 note_placement(this, &c.r);
-                let Some(va) = buffer_address(&c.r, count_off, 4, 4) else {
+                let Some(binding) = IndirectBuffer::new(&c.r, count_off).filter(|b| b.covers(4, 4)) else {
                     invalid(this, "ExecuteIndirect: invalid count buffer range or alignment");
                     return;
                 };
-                Some(va)
+                Some(binding)
             }
             None => {
                 invalid(this, format!("ExecuteIndirect: foreign count buffer {count:?}"));
@@ -1792,7 +1787,7 @@ unsafe extern "win64" fn execute_indirect(this: PL, sig: *mut c_void, max_count:
         } else {
             None
         };
-        if let Err(e) = s.l.execute_indirect(l, max_count, args_va, args_cpu, c) {
+        if let Err(e) = s.l.execute_indirect_buffers(l, max_count, binding, args_cpu, c) {
             s.error(E_FAIL, format_args!("ExecuteIndirect({:?} x{max_count}): {e}", l.work));
         }
     });
