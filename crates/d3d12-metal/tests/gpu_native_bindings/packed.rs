@@ -1,5 +1,5 @@
-//! Independent known answers for a packed UAV load, store and same-lane
-//! reload. Compare both decoded floats and the packed allocation on the GPU.
+//! Exercise the additional compute read_write formats. Check both decoded
+//! floats and the underlying texels after a load, store and same-lane reload.
 use super::*;
 use objc2_metal::{MTLDevice, MTLReadWriteTextureTier as Tier};
 
@@ -20,11 +20,13 @@ fn reference() {
 
 pub(super) fn run(q: &Queue, native: bool) {
     for edges in [false, true] {
-        exercise(q, native, edges);
+        exercise(q, native, 26, edges);
     }
+    exercise(q, native, 16, false);
 }
 
-fn exercise(q: &Queue, native: bool, edges: bool) {
+fn exercise(q: &Queue, native: bool, format: u32, edges: bool) {
+    let name = d3d12_metal::format::info(format).name;
     let d = d3d12_metal::metal::device().unwrap();
     let identity = dxil_metal::pso_cache::device_identity(&d.dev);
     let verified = cfg!(target_arch = "aarch64")
@@ -54,23 +56,39 @@ fn exercise(q: &Queue, native: bool, edges: bool) {
     let heap = DescriptorHeap::new(heap_kind::CBV_SRV_UAV, 1, true, "packed table").unwrap();
     let alloc = CommandAllocator::new(ListType::Direct).unwrap();
     let mut list = CommandList::new(ListType::Direct).unwrap();
-    let tex = texture(26, 1, 1, resource_flags::ALLOW_UNORDERED_ACCESS);
-    let good = views::uav_entry(Some(&tex), Some(&desc(&[26, 4, 0, 0]))).unwrap();
+    let tex = texture(format, 1, 1, resource_flags::ALLOW_UNORDERED_ACCESS);
+    let good = views::uav_entry(Some(&tex), Some(&desc(&[format, 4, 0, 0]))).unwrap();
     put(&heap, 0, good);
 
     // Two pitched rows, with untouched pixels on both sides.
     let mut source = [GUARD; 128];
     let mut expected = source;
-    let vectors = vectors(edges);
-    for (i, (before, after, _)) in [1, 2, 65, 66].into_iter().zip(vectors) {
-        source[i] = before;
-        expected[i] = after;
-    }
+    let (row_words, values) = match format {
+        26 => {
+            let vectors = vectors(edges);
+            for (i, (before, after, _)) in [1, 2, 65, 66].into_iter().zip(vectors) {
+                source[i] = before;
+                expected[i] = after;
+            }
+            (4, vectors.map(|(_, _, values)| values))
+        }
+        16 => {
+            // RG32Float reads fill B with 0 and A with 1. The shader stores
+            // (2*G, B/2, ..., 42). Only R and G have storage in this view.
+            let pairs = [[-5., 0.5], [1.25, -3.], [65537., 1. / 131072.], [-1., 19.]];
+            for (i, [r, g]) in [2, 4, 66, 68].into_iter().zip(pairs) {
+                source[i..i + 2].copy_from_slice(&[r, g].map(f32::to_bits));
+                expected[i..i + 2].copy_from_slice(&[2. * g, 0.].map(f32::to_bits));
+            }
+            (8, pairs.map(|[r, g]| [r, g, 0., 2. * g, 0., 0.]))
+        }
+        _ => unreachable!(),
+    };
     let upload = buffer(&source);
     let pixels = buffer(&[GUARD; 128]);
     let report = buffer(&[GUARD; 33]);
     let fp = PlacedFootprint {
-        format: 26,
+        format,
         ..footprint(4, 2)
     };
     list.begin(&alloc).unwrap();
@@ -99,21 +117,21 @@ fn exercise(q: &Queue, native: bool, edges: bool) {
     list.close().unwrap();
 
     if native {
-        let mip = texture(26, 1, 2, resource_flags::ALLOW_UNORDERED_ACCESS);
+        let mip = texture(format, 1, 2, resource_flags::ALLOW_UNORDERED_ACCESS);
         put(&heap, 0, views::uav_entry(Some(&mip), None).unwrap());
-        rejected(q, &list, "unverified R11G11B10_FLOAT");
+        rejected(q, &list, &format!("unverified {name}"));
         let other = texture(24, 1, 1, resource_flags::ALLOW_UNORDERED_ACCESS);
         put(&heap, 0, views::uav_entry(Some(&other), None).unwrap());
         rejected(q, &list, "read_write");
         put(&heap, 0, good);
         if !verified {
-            rejected(q, &list, "unverified R11G11B10_FLOAT read_write device");
+            rejected(q, &list, &format!("unverified {name} read_write device"));
         }
         q.wait_idle();
         assert_eq!(read::<33>(&report), [GUARD; 33]);
         assert_eq!(read::<128>(&pixels), [GUARD; 128]);
         if !verified {
-            eprintln!("verified packed rejection on {identity}");
+            eprintln!("verified {name} rejection on {identity}");
             return;
         }
     }
@@ -129,9 +147,12 @@ fn exercise(q: &Queue, native: bool, edges: bool) {
     }
     // Row padding is outside the copied image.
     for row in [0, 64] {
-        assert_eq!(&actual[row..row + 4], &expected[row..row + 4]);
+        assert_eq!(
+            &actual[row..row + row_words],
+            &expected[row..row + row_words]
+        );
     }
-    for (lane, (_, _, values)) in vectors.into_iter().enumerate() {
+    for (lane, values) in values.into_iter().enumerate() {
         let [r, g, b, x, y, z] = values;
         for (i, v) in [r, g, b, 1., x, y, z, 1.].into_iter().enumerate() {
             let bits = got[8 * lane + i];
@@ -143,7 +164,7 @@ fn exercise(q: &Queue, native: bool, edges: bool) {
         }
     }
     assert_eq!(got[32], GUARD);
-    eprintln!("packed load, store and reload passed on {identity}, edges={edges}");
+    eprintln!("{name} load, store and reload passed on {identity}, edges={edges}");
 }
 
 // Packed input, packed output, and exact floats from the shader's two reads.

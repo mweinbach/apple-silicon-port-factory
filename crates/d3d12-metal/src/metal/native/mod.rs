@@ -6,7 +6,7 @@
 //! `docs/design/NATIVE_DESCRIPTOR_ADMISSION.md`.
 mod aliases;
 mod ordered;
-mod packed;
+mod read_write;
 mod record;
 mod registry;
 mod submission;
