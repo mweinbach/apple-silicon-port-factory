@@ -331,6 +331,24 @@ covered the predicted 41 pixels. Changing one word raised the count to
 44 through both views. The separate draw with 288 indices lacks an index
 capture, so its exact range remains unknown.
 
+One rejected city draw exposed a different problem. The guest copied a
+descriptor twice before binding it to a 168-index draw. Both copies,
+the final fragment input and writable color target zero referred to
+the same 968 × 544 R32_FLOAT image, mip and slice. The five other
+texture inputs had different owners. The pixel shader takes 16
+displaced samples before its discard. The guest had transitioned that
+image to render-target state. The [D3D12 state rules](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ne-d3d12-d3d12_resource_states)
+do not define simultaneous sampling in that state. Other runs bound a
+different input to the same shader.
+
+For a [checked direct draw](../../crates/d3d12-metal/NATIVE_TEXTURE_OVERLAP.md)
+the renderer can warn, end the pass, copy the actual image on the GPU
+and publish that copy through a private table. The draw writes to the
+original attachments. Each such draw sees preceding writes but cannot
+sample its own writes. A later descriptor change still has to pass
+admission. This costs a pass break, storage and a full image copy.
+The rejected recording gives no reference pixels for this choice.
+
 During city loading, [successive draws can share a render pass](NATIVE_DRAW_PASSES.md)
 when their attachments and read-only inputs allow it. In a controlled
 512-draw test, sharing reduced both the pass count and full waits from
@@ -369,17 +387,25 @@ of write matters.
   the [growth check](../../crates/d3d12-metal/NATIVE_IMAGE_GROWTH.md)
   covers the extension through the end of the allocation,
   including padding. Pending work, an occupied range or an outstanding
-  grant there can rule out reuse. A previously used larger volume also
-  needs a verified complete replacement and ordered queue history.
-* One occlusion pass samples an intermediate image and overwrites every
-  channel of a smaller destination. An earlier indirect pass may read the
+  grant there can rule out reuse. A registered image at the same base
+  can be idle. The renderer checks its identity and history before
+  allowing growth past it. A return to a previously used smaller
+  volume also requires a complete replacement and ordered queue
+  history. The larger owner still occupies the suffix.
+* An [occlusion pass](../../crates/d3d12-metal/NATIVE_SAMPLED_HANDOFF.md)
+  samples an intermediate image and overwrites every channel of a
+  differently sized destination. An earlier indirect pass may read the
   old owner and write that intermediate. The renderer checks the live
   link even if the indirect dispatch ends up empty. It requires a
   confirmed earlier write to the old owner and ordered histories on the
   same queue. For this complete overwrite, the incoming image may have
   been used more recently. Its previous bytes cannot contribute through
   the destination. This gives no guarantee about the intermediate if
-  the earlier pass read undefined bytes.
+  the earlier pass read undefined bytes. Across two city traces we
+  joined four such transfers to the prior write, the live operands
+  and successful completion. Three had a more recent use of the
+  incoming image. All four reduced the resolution. The GPU tests also
+  exercise growth, including two sizes with the same allocation size.
 * A [full color clear](NATIVE_PLACED_COLOR_CLEAR.md) supplies its own
   replacement value. The renderer
   can apply that requested clear after a qualified read of a different
