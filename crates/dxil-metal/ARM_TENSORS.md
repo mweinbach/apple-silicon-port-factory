@@ -77,6 +77,20 @@ The ordered export names include a digest of the plan. Check library bytes
 against the stored artifact digest before loading. The names alone do not
 authenticate the artifact.
 
+### Optimize a graph before export
+
+The [program tool](../../docs/VULKAN_PROGRAMS.md#export-optimized-spir-v)
+can share repeated scalar and composite constants in a supported
+[ARM graph](https://github.khronos.org/SPIRV-Registry/extensions/ARM/SPV_ARM_graph.html).
+It compares the type and all operand bits. It rewrites only known ID
+positions, including the inputs of the supported
+[TOSA instructions](https://raw.githubusercontent.com/KhronosGroup/SPIRV-Headers/main/include/spirv/unified1/extinst.tosa.001000.1.grammar.json).
+Literal words, external graph constants and host tensor identities keep
+their meanings. Import must produce the same checked execution description
+apart from the input digest. The device tests below build and replay both
+forms of the three sample graphs with the same model inputs and CPU checks.
+The same integer domain restrictions apply after optimization.
+
 ### Supplying a graph to Metal
 
 1. Read `Interface::parse(&interface, &functions)`. The `tensors` keys are

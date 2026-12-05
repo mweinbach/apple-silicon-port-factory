@@ -83,44 +83,6 @@ fn instructions(words: &[u32]) -> Result<Vec<Instruction<'_>>, Failure> {
     Ok(result)
 }
 
-fn check_entry(insts: &[Instruction<'_>], stage: ShaderStage, name: &str) -> Result<(), Failure> {
-    let model = match stage {
-        ShaderStage::Compute => ExecutionModel::GLCompute,
-        ShaderStage::Vertex => ExecutionModel::Vertex,
-        ShaderStage::Fragment => ExecutionModel::Fragment,
-        _ => return Err(Failure::Unsupported(format!("{stage:?} stage"))),
-    };
-    let mut found = None;
-    for inst in insts.iter().filter(|i| i.op == Some(Op::EntryPoint)) {
-        let [execution, id, tail @ ..] = inst.args() else {
-            return Err(Failure::Invalid("short OpEntryPoint".into()));
-        };
-        let bytes: Vec<_> = tail
-            .iter()
-            .flat_map(|w| w.to_le_bytes())
-            .take_while(|&b| b != 0)
-            .collect();
-        if bytes.len() == tail.len() * 4 {
-            return Err(Failure::Invalid("unterminated OpEntryPoint".into()));
-        }
-        if *execution == model as u32 && bytes == name.as_bytes() && found.replace(*id).is_some() {
-            return Err(Failure::Invalid("duplicate entry point".into()));
-        }
-    }
-    if !found.is_some_and(|id| {
-        insts
-            .iter()
-            .any(|i| i.op == Some(Op::Function) && i.args().get(1) == Some(&id))
-    }) || !insts.iter().any(|i| i.op == Some(Op::MemoryModel))
-        || !insts.iter().any(|i| i.op == Some(Op::FunctionEnd))
-    {
-        return Err(Failure::Invalid(format!(
-            "missing module or {stage:?} entry {name:?}"
-        )));
-    }
-    Ok(())
-}
-
 fn opcode(op: Op, words: u32) -> u32 {
     (words << 16) | op as u32
 }
@@ -215,7 +177,7 @@ fn private_locals(insts: &[Instruction<'_>]) -> HashSet<u32> {
 /// Reuse identical reads of non-escaping function locals within a basic block,
 /// fold exact scalar u32 arithmetic and reduce power-of-two operations. Assume
 /// Vulkan-valid input. Check framing and entry identity, not full validity.
-/// Result IDs stay in place. Unknown operands, debug references, other entries,
+/// Function result IDs stay in place. Unknown operands, debug references, other entries,
 /// externally visible memory and synchronization survive. The default value
 /// of an OpSpecConstant is never treated as a known constant.
 pub fn optimize_spirv(
@@ -223,8 +185,101 @@ pub fn optimize_spirv(
     stage: ShaderStage,
     entry: &str,
 ) -> Result<OptimizedSpirv, Failure> {
+    // The bridge only supplies layouts for these stages. Offline optimization
+    // has no such restriction and grants no permission to dispatch a module.
+    let model = match stage {
+        ShaderStage::Compute => ExecutionModel::GLCompute,
+        ShaderStage::Vertex => ExecutionModel::Vertex,
+        ShaderStage::Fragment => ExecutionModel::Fragment,
+        _ => return Err(Failure::Unsupported(format!("{stage:?} stage"))),
+    };
+    optimize_entry(words, Some(model), entry)
+}
+
+/// Check the requested declaration, then optimize the whole Vulkan module.
+/// Pass `None` for an ARM graph. As with [`optimize_spirv`], validate the
+/// input and output separately under the application's Vulkan features.
+pub fn optimize_entry(
+    words: &[u32],
+    model: Option<ExecutionModel>,
+    entry: &str,
+) -> Result<OptimizedSpirv, Failure> {
+    optimize(words, Some((model, entry)))
+}
+
+/// Optimize all declared functions together or intern equal constants in
+/// one supported ARM graph. The output retains the original entry list.
+pub fn optimize_module(words: &[u32]) -> Result<OptimizedSpirv, Failure> {
+    optimize(words, None)
+}
+
+fn optimize(
+    words: &[u32],
+    requested: Option<(Option<ExecutionModel>, &str)>,
+) -> Result<OptimizedSpirv, Failure> {
     let insts = instructions(words)?;
-    check_entry(&insts, stage, entry)?;
+    let entries = program::declarations(&insts, words[3])?;
+    if let Some((model, name)) = requested {
+        if !entries.iter().any(|(m, _, n)| *m == model && n == name) {
+            return Err(Failure::Invalid(format!(
+                "missing {model:?} entry {name:?}"
+            )));
+        }
+    }
+    if let [(None, _, name)] = entries.as_slice() {
+        return program::tensor::optimize(words, &insts, name);
+    }
+    if entries.is_empty()
+        || !insts.iter().any(|i| i.op == Some(Op::MemoryModel))
+        || !insts.iter().any(|i| i.op == Some(Op::FunctionEnd))
+    {
+        return Err(Failure::Invalid("missing module or entry".into()));
+    }
+    let functions: HashSet<u32> = insts
+        .iter()
+        .filter_map(|i| match (i.op, i.args()) {
+            (Some(Op::Function), [_, id, _, _]) => Some(*id),
+            _ => None,
+        })
+        .collect();
+    for (model, id, name) in entries {
+        use ExecutionModel::*;
+        if !matches!(
+            model,
+            Some(
+                Vertex
+                    | TessellationControl
+                    | TessellationEvaluation
+                    | Geometry
+                    | Fragment
+                    | GLCompute
+                    | TaskEXT
+                    | MeshEXT
+                    | TaskNV
+                    | MeshNV
+                    | RayGenerationKHR
+                    | IntersectionKHR
+                    | AnyHitKHR
+                    | ClosestHitKHR
+                    | MissKHR
+                    | CallableKHR
+            )
+        ) {
+            return Err(Failure::Unsupported(format!("execution model {model:?}")));
+        }
+        if !functions.contains(&id) {
+            return Err(Failure::Invalid(format!(
+                "missing function for {model:?} entry {name:?}"
+            )));
+        }
+    }
+    optimize_functions(words, insts)
+}
+
+fn optimize_functions(
+    words: &[u32],
+    insts: Vec<Instruction<'_>>,
+) -> Result<OptimizedSpirv, Failure> {
     let locals = private_locals(&insts);
     let mut decorated = HashSet::new();
     let mut uint = HashSet::new();

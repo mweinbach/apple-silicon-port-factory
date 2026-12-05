@@ -93,9 +93,19 @@ pub(crate) fn check_interface(interface: &serde_json::Value) -> Result<(), Failu
 /// Enumerate by instruction, including ARM graph programs without an
 /// OpEntryPoint. Do not infer an execution model from a filename.
 pub fn entries(words: &[u32]) -> Result<Vec<(Option<ExecutionModel>, String)>, Failure> {
+    Ok(declarations(&instructions(words)?, words[3])?
+        .into_iter()
+        .map(|(model, _, name)| (model, name))
+        .collect())
+}
+
+pub(super) fn declarations(
+    insts: &[super::Instruction<'_>],
+    bound: u32,
+) -> Result<Vec<(Option<ExecutionModel>, u32, String)>, Failure> {
     let mut names = BTreeSet::new();
     let mut result = Vec::new();
-    for inst in instructions(words)? {
+    for inst in insts {
         let (model, id, tail) = match (inst.op, inst.args()) {
             (Some(Op::EntryPoint), [tag, id, tail @ ..]) => {
                 let model = ExecutionModel::from_u32(*tag)
@@ -108,7 +118,7 @@ pub fn entries(words: &[u32]) -> Result<Vec<(Option<ExecutionModel>, String)>, F
             }
             _ => continue,
         };
-        if id == 0 || id >= words[3] {
+        if id == 0 || id >= bound {
             return Err(Failure::Invalid("SPIR-V entry ID outside bound".into()));
         }
         let mut bytes = Vec::new();
@@ -133,7 +143,7 @@ pub fn entries(words: &[u32]) -> Result<Vec<(Option<ExecutionModel>, String)>, F
         if !names.insert((model, name.clone())) {
             return Err(Failure::Invalid(format!("duplicate SPIR-V entry {name:?}")));
         }
-        result.push((model, name));
+        result.push((model, id, name));
     }
     Ok(result)
 }

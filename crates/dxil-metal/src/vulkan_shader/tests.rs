@@ -165,6 +165,52 @@ fn edit_kernel(mut edit: impl FnMut(Instruction<'_>, &mut Vec<u32>)) -> Vec<u32>
 }
 
 #[test]
+fn optimizer_checks_actual_function_ids_and_keeps_the_bridge_stage_filter() {
+    let all = optimize_module(COMPUTE).unwrap();
+    assert_eq!(
+        all.words,
+        optimize_spirv(COMPUTE, ShaderStage::Compute, "main")
+            .unwrap()
+            .words
+    );
+    assert!(optimize_entry(COMPUTE, None, "main").is_err());
+    assert!(optimize_spirv(COMPUTE, ShaderStage::Geometry, "main").is_err());
+
+    // Add a second declaration with the same name in a different model,
+    // pointing at a non-function. Even selecting the first entry must fail.
+    let bad = edit_kernel(|i, out| {
+        out.extend_from_slice(i.words);
+        if i.op == Some(Op::EntryPoint) {
+            out.extend([
+                opcode(Op::EntryPoint, 5),
+                ExecutionModel::Geometry as u32,
+                COMPUTE[3],
+                u32::from_le_bytes(*b"main"),
+                0,
+            ]);
+            out[3] += 1;
+        }
+    });
+    assert_eq!(program::entries(&bad).unwrap().len(), 2);
+    for model in [ExecutionModel::GLCompute, ExecutionModel::Geometry] {
+        assert!(
+            matches!(optimize_entry(&bad, Some(model), "main"), Err(Failure::Invalid(e)) if e.contains("missing function"))
+        );
+    }
+    let kernel = edit_kernel(|i, out| {
+        let start = out.len();
+        out.extend_from_slice(i.words);
+        if i.op == Some(Op::EntryPoint) {
+            out[start + 1] = ExecutionModel::Kernel as u32;
+        }
+    });
+    assert!(matches!(
+        optimize_module(&kernel),
+        Err(Failure::Unsupported(_))
+    ));
+}
+
+#[test]
 fn wraps_unsigned_folds_but_leaves_zero_divisors_and_specialization() {
     let words = edit_kernel(|i, out| match (i.op, i.args()) {
         // %18 = 0u, %12 = 1u. Fold 0 - 1 to a fresh UINT_MAX literal.

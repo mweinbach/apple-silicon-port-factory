@@ -7,6 +7,9 @@ mod device;
 mod import;
 mod msl;
 mod ops;
+mod optimize;
+
+pub(in crate::vulkan_shader) use optimize::optimize;
 
 use super::{Failure, Function, FunctionKind, Stage, Translation};
 use crate::vulkan_store::digest;

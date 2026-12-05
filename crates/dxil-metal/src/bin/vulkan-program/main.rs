@@ -2,6 +2,7 @@
 //! interface. See docs/VULKAN_PROGRAMS.md. The Windows bridge uses vulkan-store.
 
 mod build;
+mod optimize;
 
 use dxil_metal::{native::parse_target, vulkan_store::programs::Package};
 use serde_json::{json, Value};
@@ -10,6 +11,8 @@ use std::{collections::BTreeSet, ffi::OsString, path::Path};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 const HELP: &str = "\
+vulkan-program optimize FILE --out NEW_FILE
+    [--spirv-val PATH] [--target-env vulkan1.3] [--scalar-block-layout]
 vulkan-program build INPUT --target TARGET --out NEW_DIR
     [--programs GROUPS.json [--label EXACT]...] [--emit-msl NEW_DIR]
     [--spirv-val PATH] [--target-env vulkan1.3] [--scalar-block-layout]
@@ -17,6 +20,8 @@ vulkan-program verify DIR [--target TARGET] [--id SHA256] [--load | --link]
 vulkan-program reproduce DIR INPUT [--spirv-val PATH]
 
 INPUT is one SPIR-V file, or a tree of .spv files with an explicit group list.
+Optimize writes a separately validated SPIR-V module in the input byte order.
+It reports both hashes and the number of rewrites. Build uses the bytes supplied.
 Build validates each selected original before translation. TARGET is a Metal
 deployment such as macos-26.0, ios-26.0 or ios-simulator-26.0. Verification
 needs no shader source or build tools. Pin the inventory ID to authenticate it.
@@ -121,6 +126,7 @@ fn run() -> Result<()> {
         return Err(HELP.into());
     };
     let result = match text(action)? {
+        "optimize" => optimize::run(Path::new(root), rest)?,
         "build" => build::run(Path::new(root), rest)?,
         "verify" => verify(Path::new(root), rest)?,
         "reproduce" => build::reproduce(Path::new(root), rest)?,

@@ -15,6 +15,61 @@ fn stage(words: &[u32]) -> program::Stage<'_> {
 }
 
 #[test]
+fn graph_optimization_preserves_external_ids_and_kernel_contracts() {
+    use dxil_metal::vulkan_shader::{optimize_entry, optimize_module};
+    let mut removed = 0;
+    for original in [
+        fixture::convolution(),
+        fixture::rescale(),
+        fixture::widening(),
+    ] {
+        let optimized = optimize_entry(&original, None, "test_graph").unwrap();
+        assert!(optimize_entry(&original, None, "missing").is_err());
+        assert!(optimize_entry(
+            &original,
+            Some(program::ExecutionModel::GLCompute),
+            "test_graph"
+        )
+        .is_err());
+        assert_eq!(optimized.words[..5], original[..5]);
+        assert_eq!(
+            program::entries(&optimized.words),
+            program::entries(&original)
+        );
+        assert_eq!(
+            optimized.rewrites > 0,
+            optimized.words.len() < original.len()
+        );
+        removed += optimized.rewrites;
+        let again = optimize_module(&optimized.words).unwrap();
+        assert_eq!(again.rewrites, 0);
+        assert_eq!(again.words, optimized.words);
+        let before = translate(&[stage(&original)]).unwrap();
+        let after = translate(&[stage(&optimized.words)]).unwrap();
+        let mut old = Interface::parse(&before.interface, &before.functions).unwrap();
+        let new = Interface::parse(&after.interface, &after.functions).unwrap();
+        assert_eq!(
+            old.source_sha256 != new.source_sha256,
+            optimized.rewrites > 0
+        );
+        // The sealed function names authenticate the entire plan, including
+        // source identity. Both were checked by Interface::parse above.
+        if optimized.rewrites > 0 {
+            assert!(Interface::parse(&after.interface, &before.functions).is_err());
+        }
+        let mut renamed = before.msl;
+        for (a, b) in old.dispatches.iter_mut().zip(&new.dispatches) {
+            renamed = renamed.replace(&a.function, &b.function);
+            a.function.clone_from(&b.function);
+        }
+        assert_eq!(renamed, after.msl);
+        old.source_sha256.clone_from(&new.source_sha256);
+        assert_eq!(old, new);
+    }
+    assert!(removed > 0);
+}
+
+#[test]
 fn graph_links_by_descriptor_and_constant_identity() {
     let words = fixture::convolution();
     let tr = translate(&[stage(&words)]).unwrap();
