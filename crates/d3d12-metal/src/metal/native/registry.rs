@@ -26,7 +26,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     sync::{
         atomic::AtomicBool,
-        Arc, Mutex, OnceLock, RwLock,
+        Arc, Mutex, OnceLock, RwLock, Weak,
     },
 };
 
@@ -211,7 +211,26 @@ pub(in crate::metal) struct Registration {
     pub(super) creation_usage: MTLTextureUsage,
 }
 
+/// Captured from the actual resource during encoding, when the caller
+/// guarantees it is alive. A command list is not itself a residency lease.
+/// Never follow the recording-time D3D pointer at submission.
+pub(in crate::metal) struct RecordedResource(Weak<Resident>);
+
+impl RecordedResource {
+    // The caller holds the registry read lock, excluding unregister.
+    pub(super) fn pin(&self, keep: &mut Pins) -> Result<usize, String> {
+        let owner = self.0.upgrade().filter(|r| r.retired.get().is_none())
+            .ok_or("recorded resource is no longer live")?;
+        owner.pin(keep)?;
+        Ok(Arc::as_ptr(&owner) as usize)
+    }
+}
+
 impl Registration {
+    pub(in crate::metal) fn recorded(&self) -> RecordedResource {
+        RecordedResource(Arc::downgrade(&self.owner))
+    }
+
     pub(in crate::metal) fn new(
         r: &Resource,
         explicit: bool,
@@ -316,14 +335,14 @@ impl Registration {
                     live.counters.remove(&key);
                 }
             }
-        }
-        // No new pins are possible after unregistering. Only copy classic
-        // view retains when this resource actually outlives its D3D owner.
-        if Arc::strong_count(&self.owner) > 1 {
-            let _ = self
-                .owner
-                .retired
-                .set((views.cloned().collect(), std::mem::take(slots)));
+            // Mark retirement before unlocking. A later submission must
+            // reject even if an earlier GPU lease still owns the allocation.
+            if Arc::strong_count(&self.owner) > 1 || Arc::weak_count(&self.owner) != 0 {
+                let _ = self
+                    .owner
+                    .retired
+                    .set((views.cloned().collect(), std::mem::take(slots)));
+            }
         }
     }
 }

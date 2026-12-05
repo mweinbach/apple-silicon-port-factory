@@ -1,9 +1,41 @@
-use super::CommandList;
+use super::{CommandList, GfxState, TargetView};
 use crate::metal::{
     indirect::{IndirectLayout, RootPatch, Work, MAX_PATCHES},
-    native,
+    native::{self, Input},
+    resource::Resource,
 };
 use dxil_metal::{CompiledShader, RootSignature};
+
+fn graphics_inputs(
+    out: &mut Vec<Input>,
+    gfx: &GfxState,
+    rtvs: &[TargetView],
+    indexed: bool,
+) -> Result<(), String> {
+    for (slot, v) in rtvs
+        .iter()
+        .enumerate()
+        .chain(gfx.dsv.iter().map(|v| (8, v)))
+    {
+        if v.resource != 0 {
+            // SAFETY: Same lifetime contract as draw_encoder_for_rtv_formats.
+            // Capture the exact registration now, never a movable Resource address.
+            let r = unsafe { &*(v.resource as *const Resource) };
+            out.push(Input::attachment(r, v, slot as u8, slot == 8)?);
+        }
+    }
+    let mut mask = gfx.pso.as_ref().map_or(0, |p| p.vertex_slots);
+    while mask != 0 {
+        let (va, bytes, _) = gfx.vbs[mask.trailing_zeros() as usize];
+        out.push(Input::Buffer("vertex buffer", va, bytes.into()));
+        mask &= mask - 1;
+    }
+    if indexed {
+        let (va, bytes, _) = gfx.ib.ok_or("native indexed draw needs an index buffer")?;
+        out.push(Input::Buffer("index buffer", va, bytes.into()));
+    }
+    Ok(())
+}
 
 impl CommandList {
     #[inline]
@@ -18,7 +50,11 @@ impl CommandList {
     /// The IA validators are specific to ordinary draws. Descriptor admission
     /// covers the full group, including object/mesh emulation of VS + GS.
     #[inline]
-    pub(super) fn record_native_graphics(&mut self, patches: &[RootPatch]) -> Result<(), String> {
+    pub(super) fn record_native_graphics(
+        &mut self,
+        indexed: bool,
+        patches: &[RootPatch],
+    ) -> Result<(), String> {
         if !self.native_graphics() {
             return Ok(());
         }
@@ -32,7 +68,12 @@ impl CommandList {
             .chain(tess.and_then(|t| t.gs.as_deref()))
             .chain(p.gs_emu.as_ref().map(|g| g.gs.as_ref()))
             .chain(p.ps.as_deref());
-        self.record_native_bindings(native::GroupKind::Graphics, &p.rs, stages, patches)
+        self.record_native_bindings(
+            native::GroupKind::Graphics { indexed },
+            &p.rs,
+            stages,
+            patches,
+        )
     }
 
     /// The expander can read all max_count records even when the GPU count
@@ -99,7 +140,7 @@ impl CommandList {
         if compute {
             let p = self.compute_pso.clone().unwrap();
             self.record_native_bindings(
-                native::GroupKind::OtherCompute,
+                native::GroupKind::Compute,
                 &p.rs,
                 [p.shader.as_ref()],
                 &l.patches,
@@ -107,7 +148,7 @@ impl CommandList {
         } else if l.work == Work::DispatchMesh {
             self.record_native_mesh(&l.patches)?;
         } else {
-            self.record_native_graphics(&l.patches)?;
+            self.record_native_graphics(l.work == Work::DrawIndexed, &l.patches)?;
         }
         let bytes = u64::from(max_count - 1) * u64::from(l.stride) + u64::from(end);
         let uploaded = self.predication.is_some()
@@ -115,16 +156,15 @@ impl CommandList {
                 .ring
                 .as_ref()
                 .is_some_and(|r| r.lock().unwrap().contains_upload(args, bytes));
-        let inputs = &mut self.native_checks.as_mut().unwrap().indirect;
+        let plan = self.native_checks.as_mut().unwrap();
         if !uploaded {
-            inputs.push(("arguments", args, bytes));
+            plan.inputs
+                .push(Input::Buffer("indirect arguments", args, bytes));
         }
         if let Some(v) = count {
-            inputs.push(("count", v, 4));
+            plan.inputs.push(Input::Buffer("indirect count", v, 4));
         }
-        if let Some(p) = self.predication {
-            inputs.push(("predicate", p.gpu_va, 8));
-        }
+        plan.groups.last_mut().unwrap().input_end = plan.inputs.len();
         Ok(compute)
     }
 
@@ -141,9 +181,13 @@ impl CommandList {
         if !self.open {
             return Err("native work requires an open command list".into());
         }
-        let root = match kind {
-            native::GroupKind::Graphics => &self.gfx_root,
-            native::GroupKind::DirectCompute | native::GroupKind::OtherCompute => &self.compute_root,
+        let (root, targets) = match kind {
+            native::GroupKind::Graphics { indexed } => {
+                (&self.gfx_root, Some((indexed, self.effective_rtvs())))
+            }
+            native::GroupKind::Compute | native::GroupKind::OtherCompute => {
+                (&self.compute_root, None)
+            }
         };
         let plan = self.native_checks.get_or_insert_with(Default::default);
         let checks = &mut plan.checks;
@@ -152,11 +196,26 @@ impl CommandList {
             checks.truncate(start);
             return Err(e);
         }
+        if let Some((indexed, (rtvs, count))) = targets {
+            let old = plan.inputs.len();
+            if let Err(e) = graphics_inputs(&mut plan.inputs, &self.gfx, &rtvs[..count], indexed) {
+                plan.inputs.truncate(old);
+                checks.truncate(start);
+                return Err(e);
+            }
+        }
+        if let Some(p) = self.predication {
+            plan.inputs
+                .push(Input::Buffer("indirect predicate", p.gpu_va, 8));
+        }
+        // Even with no shader descriptors an attachment, IA or indirect
+        // operand may use placed storage. The caller adds any indirect inputs.
+        plan.groups.push(native::Group {
+            end: checks.len(),
+            input_end: plan.inputs.len(),
+            kind,
+        });
         if checks.len() != start {
-            plan.groups.push(native::Group {
-                end: checks.len(),
-                kind,
-            });
             // A deferred clear or a dependency must not be elided by inspecting
             // an early descriptor that can still be replaced before submission.
             self.barrier();

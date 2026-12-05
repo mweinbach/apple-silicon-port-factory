@@ -13,6 +13,8 @@ use objc2_metal::MTLCullMode;
 
 #[path = "gather/capture.rs"]
 mod capture;
+#[path = "gather/placed.rs"]
+mod placed;
 #[path = "gather/portable.rs"]
 mod portable;
 
@@ -48,6 +50,7 @@ pub(super) fn draw(q: &Queue) {
     let p = Arc::new(GraphicsPipeline::new(rs.clone(), &d, "fragment gather").unwrap());
     assert_eq!(p.vs.producer, ShaderProducer::NativeDxil);
     assert_eq!(p.ps.as_ref().unwrap().producer, ShaderProducer::NativeDxil);
+    placed::draw(q, &p, &rs);
 
     let image = texture(2, 1, 2, 0);
     let target = texture(2, 1, 1, resource_flags::ALLOW_RENDER_TARGET);

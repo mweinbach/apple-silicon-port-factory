@@ -20,24 +20,34 @@ use objc2_metal::{MTLDevice, MTLReadWriteTextureTier as Tier, MTLTextureType as 
 impl Plan {
     pub(super) fn admit_groups(&self, live: &Registry, keep: &mut Pins) -> Result<(), String> {
         let mut start = 0;
-        for &Group { end, kind } in &self.groups {
+        let mut input_start = 0;
+        for &Group { end, input_end, kind } in &self.groups {
             let group = &self.checks[start..end];
+            let inputs = &self.inputs[input_start..input_end];
             // Acceleration structures can reach additional allocations. Keep
             // the conservative rule for those, including inline ray queries.
-            let complete = kind == GroupKind::DirectCompute
+            let complete = kind != GroupKind::OtherCompute
                 && group.iter().all(|c| c.access.kind != Kind::AccelerationStructure);
             keep.with_placements(complete, |keep| {
                 let mut aliases = Aliases::for_group(group);
+                for input in inputs {
+                    input.admit(live, keep, &mut aliases)
+                        .map_err(|e| format!("native descriptor admission: {e}"))?;
+                }
                 for check in group {
                     check
                         .admit(live, keep, &mut aliases)
                         .map_err(|e| check.diagnostic(e))?;
                 }
-                aliases.finish().map_err(|e| group[0].diagnostic(e))
+                aliases.finish().map_err(|e| match group.first() {
+                    Some(check) => check.diagnostic(e),
+                    None => format!("native descriptor admission: {e}"),
+                })
             })?;
             start = end;
+            input_start = input_end;
         }
-        if start != self.checks.len() {
+        if start != self.checks.len() || input_start != self.inputs.len() {
             return Err("incomplete native descriptor admission group".into());
         }
         Ok(())
