@@ -23,6 +23,34 @@ operation to refresh an indirect sampler ID for work already encoded.
 take allocations. [Sampler states](https://developer.apple.com/documentation/metal/mtlsamplerstate)
 do not implement that protocol.
 
+### Direct Metal control
+
+An offline Metal 4 kernel reproduced this without the translation runtime.
+It sampled a shared 2-by-1 RGBA32Float texture with red values 8 and 24 at
+normalized (0.375, 0.5), explicit level zero. It wrote one result using a
+sampler read through a buffer and one using a direct argument-table slot.
+Point filtering gives 8 and linear filtering gives 12.
+
+1. Start with both bindings set to point. Encode the first dispatch.
+2. Replace the buffer's sampler ID with the linear ID. Update the direct
+   slot with `setSamplerState:atIndex:`, move the output to a separate
+   address, rebind the table and encode a second dispatch on the same
+   encoder. Commit both together, with the buffers and texture in a
+   residency set attached to the queue and command buffer.
+3. In separate processes create the linear state either before recording
+   or between dispatches. In both cases create 160 other distinct states
+   immediately before it. Keep every state alive.
+
+| Linear state created | First indirect | Second indirect | First direct | Second direct |
+|---|---:|---:|---:|---:|
+| Before recording | 12 | 12 | 8 | 12 |
+| Between dispatches | 8 | 12 | 8 | 12 |
+
+Both validator configurations gave these M3 Ultra results. The early case
+shows that the first dispatch saw the edited buffer. Explicit rebinding
+and residency did not make the later ID reliable for the first dispatch.
+The observed fallback value has no role in admission.
+
 ## Admission
 
 * The process sampler cache keeps states alive. Under the native registry
