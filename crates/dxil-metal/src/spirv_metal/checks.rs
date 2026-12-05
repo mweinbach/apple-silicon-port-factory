@@ -1266,3 +1266,71 @@ fn forced_early_tests_are_explicit_and_reject_depth_writes() {
         .msl_source
         .contains("[[early_fragment_tests]]"));
 }
+
+#[test]
+fn block_layout_tracks_physical_strides_and_rejects_short_rows() {
+    let mut words = block_layout();
+    let t = translate_test(ShaderSource::Spirv(&bytes(&words)), &selected("main")).unwrap();
+    let plan = t.bindings();
+    assert_eq!(plan.push_constants.as_ref().unwrap().size, 32);
+    assert_eq!(plan.sizes_word_count, 1);
+    let array = plan.resources.iter().find_map(|r| r.runtime_array).unwrap();
+    assert_eq!((array.offset, array.stride), (128, 16));
+    let (at, _, _) = spv::instructions(&words)
+        .find(|(_, op, w)| {
+            *op == Some(spirv::Op::MemberDecorate) && w[3] == spirv::Decoration::MatrixStride as u32
+        })
+        .unwrap();
+    words[at + 4] = 4;
+    assert!(
+        translate_test(ShaderSource::Spirv(&bytes(&words)), &selected("main"))
+            .unwrap_err()
+            .to_string()
+            .contains("non-native block stride")
+    );
+}
+
+#[test]
+#[ignore = "requires Khronos SPIRV-Tools spirv-val"]
+fn independent_spirv_block_layout() {
+    let mut words = block_layout();
+    validate_spirv(&bytes(&words));
+    spv::layout::lower(&mut words).unwrap();
+    validate_spirv(&bytes(&words));
+}
+
+#[test]
+fn writer_rejects_non_native_stride_if_ir_bypasses_normalization() {
+    let mut words = compute_spirv();
+    let (at, _, _) = spv::instructions(&words)
+        .find(|(_, op, w)| {
+            *op == Some(spirv::Op::Decorate) && w[2] == spirv::Decoration::ArrayStride as u32
+        })
+        .unwrap();
+    words[at + 3] = 16;
+    let input = bytes(&words);
+    let source = ShaderSource::Spirv(&input);
+    let imported = spv::inspect(&input).unwrap();
+    let mut validator = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        ShaderCapabilities::all(),
+    );
+    let info = validator.validate(&imported.module).unwrap();
+    let opts = ShaderOptions::default();
+    let mut layouts = naga::proc::Layouter::default();
+    layouts.update(imported.module.to_ctx()).unwrap();
+    assert!(
+        bindings::layout::check(&imported.module, info.get_entry_point(0), &layouts)
+            .unwrap_err()
+            .to_string()
+            .contains("Metal array stride")
+    );
+    let t = translate_test(source, &opts).unwrap();
+    let array = t
+        .bindings()
+        .resources
+        .iter()
+        .find_map(|r| r.runtime_array)
+        .unwrap();
+    assert_eq!(array.stride, 16);
+}

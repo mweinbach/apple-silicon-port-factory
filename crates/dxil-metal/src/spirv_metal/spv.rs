@@ -12,6 +12,7 @@ mod features;
 mod formatless;
 mod interface;
 mod interface_blocks;
+pub(super) mod layout;
 pub(super) mod logical;
 pub(super) mod push;
 mod specialize;
@@ -475,6 +476,9 @@ fn parse(
             check_image(op, w, at, &zero_lod)?;
         }
         normalized.extend_from_slice(w);
+    }
+    if strict {
+        layout::lower(&mut normalized)?;
     }
     interface_blocks::for_reader(&mut normalized)?;
     let options = naga::front::spv::Options {

@@ -1,6 +1,8 @@
 //! Direct Metal slots for one fully specialized entry. The same decisions feed
 //! both the MSL writer and the encoder-facing reflection.
 
+pub(super) mod layout;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 pub use naga::valid::GlobalUse as ResourceAccess;
@@ -311,6 +313,7 @@ impl BindingPlan {
         layouts
             .update(module.to_ctx())
             .map_err(|e| Error::InvalidInput(format!("buffer layout: {e}")))?;
+        layout::check(module, info, &layouts)?;
         let mut plan = Self::default();
         let atomic = atomic_types(module);
         let mut used = BTreeSet::new();
