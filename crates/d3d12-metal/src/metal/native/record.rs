@@ -26,6 +26,7 @@ pub(in crate::metal) struct Check {
     // Original stage ordinal, including inline constants that need no
     // submission check. Heap sample links use this before and after narrowing.
     pub(super) row: usize,
+    pub(super) axis: super::axis::Use,
     pub(super) producer: ShaderProducer,
     pub(super) stage: ShaderStage,
     pub(super) access: ResourceAccess,
@@ -476,6 +477,7 @@ pub(in crate::metal) fn record<'a>(
                 out.push(Check {
                     key: shader.key,
                     row,
+                    axis: super::axis::Use::Ordinary,
                     published_samplers: if access.kind == Kind::Sampler {
                         *published_samplers
                             .get_or_insert_with(super::registry::published_sampler_count)

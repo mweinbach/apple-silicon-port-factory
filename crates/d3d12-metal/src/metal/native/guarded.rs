@@ -47,7 +47,7 @@ impl Drop for Shared {
 }
 
 impl Plan {
-    fn current_dispatch(&mut self) -> Result<(&mut Group, &[Check]), String> {
+    pub(super) fn current_dispatch(&mut self) -> Result<(&mut Group, &mut [Check]), String> {
         let Some((Step::Group(group), previous)) = self.steps.split_last_mut() else {
             return Err("missing native dispatch".into());
         };
@@ -59,7 +59,7 @@ impl Plan {
                 _ => None,
             })
             .unwrap_or(0);
-        let checks = &self.checks[start..group.end];
+        let checks = &mut self.checks[start..group.end];
         Ok((group, checks))
     }
 

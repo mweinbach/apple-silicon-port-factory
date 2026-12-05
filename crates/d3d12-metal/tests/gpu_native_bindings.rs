@@ -34,6 +34,8 @@ mod arrays;
 mod array_uav;
 #[path = "gpu_native_bindings/atomics.rs"]
 mod atomics;
+#[path = "gpu_native_bindings/axis.rs"]
+mod axis;
 #[path = "gpu_native_bindings/batches.rs"]
 mod batches;
 #[path = "gpu_native_bindings/capture.rs"]
@@ -163,6 +165,10 @@ fn native_descriptor_submission() {
         }
         return;
     }
+    cache_children("native_descriptor_submission");
+}
+
+fn cache_children(test: &str) {
     if d3d12_metal::metal::device().is_none() {
         eprintln!("skipping native descriptor tests (requires Metal 4)");
         return;
@@ -185,7 +191,7 @@ fn native_descriptor_submission() {
         });
         cmd.args([
             "--exact",
-            "native_descriptor_submission",
+            test,
             "--test-threads=1",
             "--nocapture",
         ])

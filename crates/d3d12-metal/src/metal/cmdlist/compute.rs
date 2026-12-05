@@ -137,6 +137,7 @@ impl CommandList {
                 [pso.shader.as_ref()],
                 &[],
             )?;
+            self.record_dispatch_uses(&pso, Some([x, y, z]))?;
         }
         self.flush_icb_prepass_if_pending();
         self.pt_split();

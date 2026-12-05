@@ -2432,6 +2432,7 @@ fn g43_stage_a_sm66_cs_stage_exact_narrows_dead_ro_classes_without_cs_end_after_
     // (`msc_refined = false`), while `exact_classes_from_metallib` proved `msc_exact_classes == READS_TEX`
     // (zero buffer SRV/CBV reads!).
     let pso_sm66 = Arc::new(ComputePipeline {
+        axis: None,
         linear: None,
         tbuf_spec: None,
         uid: crate::metal::pipeline::next_pso_uid(),

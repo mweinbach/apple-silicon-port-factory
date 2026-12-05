@@ -181,6 +181,7 @@ pub struct ComputePipeline {
     pub(crate) slot_plans: super::StageSlotPlans,
     pub hk_profile: HandleKindProfile,
     pub(crate) tbuf_spec: Option<Arc<ComputeTbufSpec>>,
+    pub(in crate::metal) axis: Option<Box<crate::metal::native::axis::Pipeline>>,
     // Only attached to opt-in runtime PSOs. Prewarm and expected keys stay compatible.
     pub(crate) linear: Option<Arc<LinearTrial>>,
 }
@@ -592,6 +593,7 @@ impl ComputePipeline {
             });
         let slot_plans = super::StageSlotPlans::from_access(&access);
         Ok(ComputePipeline {
+            axis: crate::metal::native::axis::Pipeline::new(dxil, &rs, &shader, &pso)?,
             uid,
             contrib_id: AtomicU32::new(contrib_id),
             pso,
@@ -667,6 +669,7 @@ impl ComputePipeline {
         let access = ComputeAccess::opaque();
         let slot_plans = super::StageSlotPlans::from_access(&access);
         Ok(ComputePipeline {
+            axis: None,
             uid,
             contrib_id: AtomicU32::new(contrib_id),
             pso,
@@ -788,6 +791,7 @@ impl ComputePipeline {
         let access = ComputeAccess::opaque();
         let slot_plans = super::StageSlotPlans::from_access(&access);
         Ok(ComputePipeline {
+            axis: None,
             uid,
             contrib_id: AtomicU32::new(contrib_id),
             pso,
