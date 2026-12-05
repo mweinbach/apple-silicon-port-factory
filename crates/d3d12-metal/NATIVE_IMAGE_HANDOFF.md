@@ -163,12 +163,21 @@ writes. It can decline a transfer while a completion callback is pending,
 even after the GPU has reached a timeline value. A late callback cannot
 overwrite newer evidence or erase a later contact.
 
-The actual [Metal commit feedback](https://developer.apple.com/documentation/metal/mtl4commitfeedback)
-must report success. Any ordered GPU reports must also succeed. The two
-callbacks can arrive in either order. Classic temporal scaling can split
-a logical recording into multiple physical commits. Feedback attached
-to its prefix cannot certify continuation work, so that recording
-supplies no positive writes. It still publishes contacts.
+The actual [Metal commit feedback](https://developer.apple.com/documentation/metal/mtl4commitfeedback/error)
+must report success. Any ordered GPU reports in this Execute must also
+succeed. Either check can finish first.
+
+Classic temporal scaling can split a logical recording into multiple
+physical commits. For a recording with `n` such passes and candidate
+writes, the [completion check](src/metal/native/submission/feedback.rs)
+requires all `1 + 2n` results. The native prefix and each continuation
+need error-free Metal 4 feedback. Each intervening classic command
+buffer must reach [completed status](https://developer.apple.com/documentation/metal/mtlcommandbufferstatus/completed)
+without error. Each callback identifies one part, even when the queue
+combines lists in the prefix or a dispatch capture handles the commit.
+A duplicate callback cannot fill a missing part. If the recorded and
+submitted counts disagree, a result fails or a callback never arrives,
+the recording supplies no positive writes. It still publishes contacts.
 
 Until GPU completion and report delivery, a different queue cannot admit
 a reserved destination. A transfer relying on invalidation also reserves
@@ -237,7 +246,10 @@ The reuse tests include delayed execution, earlier real clears and stores,
 replacement under predication, a late GPU descriptor change, a foreign
 queue and reservations of both generations. An independent last clear
 in the same commit proves that earlier clear observations have finished
-before testing negative cases.
+before testing negative cases. On devices using the classic temporal
+queue, the test also reads back two distinct temporal outputs and checks
+clears from all three native parts and both neighboring lists. The unit
+test covers missing, failed, duplicate and reordered completions.
 Check stderr for Metal validation failures even when the process succeeds.
 The deliberate origin failures report zero dispatched groups.
 
@@ -246,7 +258,7 @@ export CARGO_BUILD_JOBS=2 MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1
 export MTL_SHADER_VALIDATION_ENABLE_ERROR_REPORTING=1 MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1
 export MTL_SHADER_VALIDATION_ABORT_ON_FAULT=1
 cargo test --locked -p dxil-metal --test image_stores --target aarch64-apple-darwin -- --test-threads=1
-cargo test --locked -p d3d12-metal --lib --target aarch64-apple-darwin -- native::registry:: --test-threads=1
+cargo test --locked -p d3d12-metal --lib --target aarch64-apple-darwin -- native::registry:: native::submission::feedback:: --test-threads=1
 cargo test --locked -p d3d12-metal --test gpu_native_bindings --target aarch64-apple-darwin -- handoff::placed_image_submission --test-threads=1 --nocapture
 cargo test --locked -p win32-rt --lib --target aarch64-apple-darwin -- d3d12::fence:: --test-threads=1
 ```
