@@ -10,6 +10,7 @@ mod convergence;
 mod corpus;
 mod gather;
 mod defined;
+mod inactive_srv;
 mod mip_projection;
 mod precision;
 mod raster_order;
