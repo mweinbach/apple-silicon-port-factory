@@ -81,7 +81,7 @@ pub(super) enum Step {
 /// Allocated only once a list records native work or placement dependencies.
 #[derive(Default)]
 pub(super) struct Plan {
-    line_cache: line::Cache,
+    line_cache: Option<line::Layout>,
     pub(super) rays: Vec<crate::rt::native::DispatchCheck>,
     pub(super) checks: Vec<record::Check>,
     pub(super) steps: Vec<Step>,

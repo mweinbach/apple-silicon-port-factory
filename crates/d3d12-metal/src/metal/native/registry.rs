@@ -230,7 +230,8 @@ pub(in crate::metal) struct BoundHeap {
 impl BoundHeap {
     // Only the immutable allocation size. Never inspect volatile slots at Close.
     pub(super) fn resource_count(self) -> Option<u32> {
-        Some(registry().read().unwrap().bound_heap(self, heap_kind::CBV_SRV_UAV).ok()?.count)
+        let live = registry().read().unwrap();
+        Some(live.bound_heap(self, heap_kind::CBV_SRV_UAV).ok()?.count)
     }
 }
 
