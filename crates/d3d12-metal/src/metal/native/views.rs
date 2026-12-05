@@ -59,6 +59,8 @@ pub(super) enum View {
         cube_swizzle: Option<u32>,
         readable: bool,
         whole_2d: bool,
+        // Implicit ID of the single-mip view qualified for extra compute formats.
+        read_write_source: Option<u64>,
         mips: (u32, u32),
         slices: (u32, u32),
         atomic: Option<Box<AtomicView>>,
@@ -307,8 +309,7 @@ pub(in crate::metal) fn note_texture(
                 && t.textureType() == Texture::Type2D
                 && swizzle == DEPTH_SRV_SWIZZLE,
             readable: t.usage().contains(Usage::ShaderRead),
-            // Extra read/write evidence (packed or ordered) covers only
-            // whole, single-level 2D allocations with no reinterpretation.
+            // The separate raster-order evidence still covers only whole images.
             whole_2d: writable
                 && r.desc.Format == dxgi
                 && r.desc.Dimension == crate::types::dim::TEXTURE2D
@@ -319,6 +320,11 @@ pub(in crate::metal) fn note_texture(
                 && t.pixelFormat() == fmt
                 && t.mipmapLevelCount() == 1
                 && t.usage().contains(Usage::ShaderRead),
+            read_write_source: if writable && ty == Texture::Type2D && slices == (0, 1) {
+                super::read_write::source(r, desc, dxgi, mips.0)
+            } else {
+                None
+            },
             mips,
             slices,
             atomic,

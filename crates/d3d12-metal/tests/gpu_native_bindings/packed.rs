@@ -4,6 +4,8 @@ use super::*;
 use objc2_metal::{MTLDevice, MTLReadWriteTextureTier as Tier};
 
 const CS: &[u8] = include_bytes!("../fixtures/packed_rw.cs.dxil");
+#[path = "packed/split.rs"]
+mod split;
 
 fn pack(r: u32, g: u32, b: u32) -> u32 {
     r | (g << 11) | (b << 22)
@@ -18,20 +20,54 @@ fn reference() {
     );
 }
 
+#[test]
+#[ignore = "focused native build or cache-only archive replay on Metal 4"]
+fn native() {
+    let q = Queue::new(ListType::Direct, "packed native").unwrap();
+    let cache = d3d12_metal::metal::pipeline::pso_cache().unwrap();
+    if env::var("PORT_SHADER_BACKEND").as_deref() == Ok("cache-only") {
+        dxil_metal::pso_cache::run_archive_only(|| run(&q, true));
+        let shaders = ShaderPipeline::global().unwrap().stats();
+        assert_eq!(shaders.compiles, 0);
+        assert!(shaders.disk_hits >= 2);
+        assert_eq!(cache.stats().compiles, 0);
+        assert!(cache.stats().archive_hits >= 2);
+        eprintln!("{} shader disk hits, zero conversions", shaders.disk_hits);
+    } else {
+        run(&q, true);
+        // Instrumented pipelines cannot supply a reusable Metal archive.
+        if env::var("MTL_SHADER_VALIDATION").as_deref() != Ok("1") {
+            cache.flush().unwrap();
+        }
+    }
+    eprintln!("{:?}", cache.stats());
+    converters::assert_no_converters();
+}
+
 pub(super) fn run(q: &Queue, native: bool) {
     for edges in [false, true] {
         exercise(q, native, 26, edges);
     }
     exercise(q, native, 16, false);
+    for format in [26, 16] {
+        split::run(q, native, format, false);
+        split::run(q, native, format, true);
+    }
+}
+
+fn verified() -> bool {
+    let d = d3d12_metal::metal::device().unwrap();
+    cfg!(target_arch = "aarch64")
+        && dxil_metal::pso_cache::device_identity(&d.dev)
+            == "Apple M3 Ultra | Version 27.3 (Build 26C5047e)"
+        && d.dev.readWriteTextureSupport() == Tier::Tier2
 }
 
 fn exercise(q: &Queue, native: bool, format: u32, edges: bool) {
     let name = d3d12_metal::format::info(format).name;
     let d = d3d12_metal::metal::device().unwrap();
     let identity = dxil_metal::pso_cache::device_identity(&d.dev);
-    let verified = cfg!(target_arch = "aarch64")
-        && identity == "Apple M3 Ultra | Version 27.3 (Build 26C5047e)"
-        && d.dev.readWriteTextureSupport() == Tier::Tier2;
+    let verified = verified();
     // An explicit reference run can collect independent evidence on another
     // Tier 2 device. It has no effect on native admission.
     if !native {
@@ -117,8 +153,14 @@ fn exercise(q: &Queue, native: bool, format: u32, edges: bool) {
     list.close().unwrap();
 
     if native {
-        let mip = texture(format, 1, 2, resource_flags::ALLOW_UNORDERED_ACCESS);
-        put(&heap, 0, views::uav_entry(Some(&mip), None).unwrap());
+        // Metal can form a 2D view of one slice, but this D3D UAV cannot
+        // qualify an array allocation as an ordinary non-array texture.
+        let array = texture(format, 2, 1, resource_flags::ALLOW_UNORDERED_ACCESS);
+        put(
+            &heap,
+            0,
+            views::uav_entry(Some(&array), Some(&desc(&[format, 4, 0, 0]))).unwrap(),
+        );
         rejected(q, &list, &format!("unverified {name}"));
         let other = texture(24, 1, 1, resource_flags::ALLOW_UNORDERED_ACCESS);
         put(&heap, 0, views::uav_entry(Some(&other), None).unwrap());
