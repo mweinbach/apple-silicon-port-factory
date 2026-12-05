@@ -215,6 +215,17 @@ matched the predicted pixels and padding. Another 34 cases failed
 admission as expected. Reopening the eleven device pipelines required
 zero builds.
 
+Two other city pipelines use explicit gradients on three BC4 arrays.
+Their observed minimum levels were 3, 0 and 3. One array also supplies
+the mip count and the layer count at the last level. The compiler
+preserves both queries. A controlled draw matched all 16 pixels on
+both targets for seven input variants per recipe. Removing the first
+minimum changed the output word. Removing the third suppressed writes.
+Reopening both shader libraries and both device pipelines reproduced
+the pixels with zero builds. Queries for dimensions below the minimum
+remain unspecified.
+
+
 One [fragment](../../crates/d3d12-metal/NATIVE_HEAP_LINES.md) selects
 a 128 × 16 BC1 sRGB array through the direct heap
 and samples it as a one-dimensional texture. Direct3D gives no portable
@@ -269,10 +280,10 @@ ranges. The following checks use original dispatches. They cover particular
 inputs. The compiler and renderer tests also use authored resources to vary
 branches, descriptors, scheduling and error paths.
 
-In this targeted set, five of twenty-two byte comparisons matched exactly.
-Seventeen differed. Each outcome repeated with a fresh cache-only player.
+In this targeted set, seven of twenty-seven byte comparisons matched exactly.
+Twenty differed. Each outcome repeated with a fresh cache-only player.
 Two more recordings deliberately omit needed textures and fail on the
-GPU. Empty shader stores miss all twenty-four requests. These counts
+GPU. Empty shader stores miss all twenty-nine requests. These counts
 describe the selected cases, which include known failures.
 
 | Dispatch | Exact native comparison with the recorded GPU bytes |
@@ -282,6 +293,11 @@ describe the selected cases, which include known failures.
 | Two-channel half-float blend | Matched all 10,819,482 bytes. The 553 changed bytes only affect signs of zero. A separate nonzero control checks the rounded pairs and their dependent mask. |
 | [Unsigned pair sort](NATIVE_RG32_BUFFER.md) | Matched all 142,606,336 bytes, including the 49 changed bytes in an 8 MiB typed buffer. An independent sort reproduced all 26 pairs, including the order of equal keys. |
 | Single-plane compression | Matched all 139,838,557 bytes. The output changed by 8,192 bytes. Five unused texture slots held typed buffers. |
+| Volume history copy after a resolution change | Matched all 141,872,128 bytes in isolation. The two destinations changed by 2,448,173 bytes and matched the corresponding sources. This test starts from the recorded inputs and omits the preceding use of the same heap memory. |
+| Image history copy | Matched all 143,003,876 bytes in isolation, including the original contents of pixels the shader left unwritten. |
+| Volume history update | Mismatch in 16,594 and 13,427 bytes in the two outputs. The original library reproduced all 148,147,200 bytes. |
+| Image history update | Mismatch in 43,813 bytes of one output. The original library reproduced all 146,487,268 bytes. |
+| Three history outputs | Mismatch in 21 packed color bytes and 2 and 1,106 bytes of two masks. The original library reproduced all 140,893,708 bytes. Both paths overwrite all three images. |
 | Wind, earlier input | Mismatch in 757 red half-floats, one representable step each. |
 | Direct lighting | Mismatch in 2,823,399 of 208,679,032 bytes, across two outputs. |
 | Shading | Mismatch in 83,639 of 586,316,824 bytes, across two outputs. |
@@ -306,6 +322,27 @@ Both a completed mismatch and an execution error fail the command.
 The following controls help explain the differences. They leave the
 original verdicts intact.
 
+* **Volume history.** The update reads two 120 × 68 × 64 histories.
+  Replacing either one changed all 478,400 voxels of the corresponding
+  115 × 65 × 64 output on both backends. The other output stayed
+  unchanged. Changing only the columns and rows outside the new extent
+  still affected 41,920 voxels. Setting the blend weight to zero removed
+  both dependencies. Every differing packed component in the original
+  comparison moved by one representable step.
+* **Image history.** The copy writes depth at every pixel. A tile test
+  skips color at 267,488 of 474,720 pixels, as two different starting
+  colors confirmed. Starting the color target at transparent black
+  changes 8,900 retained pixels on both backends. The update samples
+  depth at a point and blends neighboring colors. Changing only the
+  colors at negative depth in the old history changed 42 stored pixels
+  with the converter and 43 with native. A negative depth marker alone
+  cannot prove that a color has no effect. Each dispatch was recorded
+  separately. These checks cannot identify which changes reach a frame.
+* **Three outputs.** Complementing each destination before dispatch
+  left the results unchanged. Setting motion to zero produced three
+  zero images. On the recorded input the packed color differences
+  affected 19 pixels. Every differing mask byte was zero with the
+  converter and one with native.
 * **Wind.** The [inactive view checks](../../crates/d3d12-metal/NATIVE_INACTIVE_SRVS.md)
   read the actual uniform on the GPU. Supplying compatible views preserved
   each backend's result. On finite controls, separate and contracted
