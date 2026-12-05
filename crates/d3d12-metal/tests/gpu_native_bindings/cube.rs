@@ -27,22 +27,10 @@ fn expected(i: u32, bgr: bool) -> [u32; 4] {
     }
 }
 
-fn image(q: &Queue) -> Resource {
+fn placed(d: ResourceDesc, label: &str) -> Resource {
     use d3d12_metal::{
         metal::{heap::Heap, resource::allocation_info},
         types::HeapDesc,
-    };
-    // Exercise placed backing in the live queue. Snapshot replay rebuilds
-    // the same subresources as a committed texture.
-    let d = ResourceDesc {
-        Dimension: dim::TEXTURE2D,
-        Width: 32,
-        Height: 32,
-        DepthOrArraySize: 12,
-        MipLevels: 6,
-        SampleCount: 1,
-        Format: 95,
-        ..Default::default()
     };
     let heap = Arc::new(
         Heap::new(
@@ -58,7 +46,23 @@ fn image(q: &Queue) -> Resource {
         )
         .unwrap(),
     );
-    let r = Resource::new_placed_default(&heap, 0, &d, "two BC6H cubes").unwrap();
+    Resource::new_placed_default(&heap, 0, &d, label).unwrap()
+}
+
+fn image(q: &Queue) -> Resource {
+    // Exercise placed backing in the live queue. Snapshot replay rebuilds
+    // the same subresources as a committed texture.
+    let d = ResourceDesc {
+        Dimension: dim::TEXTURE2D,
+        Width: 32,
+        Height: 32,
+        DepthOrArraySize: 12,
+        MipLevels: 6,
+        SampleCount: 1,
+        Format: 95,
+        ..Default::default()
+    };
+    let r = placed(d, "two BC6H cubes");
     let alloc = CommandAllocator::new(ListType::Direct).unwrap();
     let mut l = CommandList::new(ListType::Direct).unwrap();
     l.begin(&alloc).unwrap();
@@ -123,6 +127,7 @@ pub(super) fn run(q: &Queue, native: bool) {
     );
     draw::run(q, native);
     indexed::run(q, native);
+    array::run(q, native);
 }
 
 fn exercise(q: &Queue, case: Case) {
@@ -435,6 +440,8 @@ fn physical() {
     }
 }
 
+#[path = "cube/array.rs"]
+mod array;
 #[path = "cube/draw.rs"]
 mod draw;
 #[path = "cube/indexed.rs"]

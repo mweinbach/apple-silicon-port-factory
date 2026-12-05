@@ -60,6 +60,21 @@ fn replay_array(mut s: Snapshot) {
 
     // Keep the slots separate so these errors cannot be explained by
     // disagreement between two descriptions of a shared heap entry.
+    let mut bad = separate.clone();
+    let Descriptor::Texture { resource: src, .. } = *descriptor(&mut bad, 0) else {
+        panic!()
+    };
+    let Descriptor::Buffer { resource, .. } = descriptor(&mut bad, 4) else {
+        panic!()
+    };
+    let dst = *resource;
+    *resource = src;
+    assert!(bad.encode().unwrap_err().contains("writable alias"));
+    let mut bad = separate.clone();
+    let placement = bad.resources[src as usize].placement.unwrap();
+    bad.resources[dst as usize].placement = Some(placement);
+    assert!(bad.encode().unwrap_err().contains("overlapping placed"));
+
     for n in 0..13 {
         let mut bad = separate.clone();
         let Descriptor::Texture {
