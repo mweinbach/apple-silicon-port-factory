@@ -257,9 +257,22 @@ on a BC7 array selected from the heap. A clamp on that view can coexist
 with queries for the mip count and the layer count at the last level.
 The sampled view still needs its own permission. With controlled inputs
 the original shaders returned 0, 16 and 0 visible samples at floors 0,
-2 and 4. All depth values matched. A fractional floor and an incompatible
-sampler limit each failed before submission. Restoring the descriptors
-let the same recorded draws run.
+2 and 4. All depth values matched. An incompatible sampler limit failed
+before submission. Restoring the descriptors let the same recorded draws
+run.
+
+The city streams textures with fractional minima too. In two runs the
+bound BC5 array had seven levels and a minimum near 0.04121 or 0.07980.
+The earlier renderer refused both. The [current sampler path](../../crates/d3d12-metal/NATIVE_VIEW_LOD.md)
+clamps the request before splitting it into mip taps. This keeps the
+interpolation endpoints on physical levels. Sampled views require proof
+that the compiled shader does this. Reopening an older library still
+refused both values. Two rebuilt pipelines passed controlled draws with
+both minima, including fresh cache replay. A later city trace showed
+successful admission of two arrays near 0.02772 in that fragment. This
+establishes the bound descriptors. The trace cannot tell which lanes
+sampled them. Positive subnormal sampled limits still decline because
+the device can flush them to zero before choosing the filter.
 
 One [fragment](../../crates/d3d12-metal/NATIVE_HEAP_LINES.md) selects
 a 128 × 16 BC1 sRGB array through the direct heap
@@ -277,6 +290,18 @@ affected draws among the first 1,000 inspected. Other draws in those two
 command buffers recorded 333,687 passing samples. A fragment can still
 sample before discard. These observations cannot establish a pixel value
 for the mismatched view.
+
+The vertex stage can also request an array while the game binds an
+ordinary 4 × 4 RGBA8 image. After checking the final descriptor the
+renderer warns and exposes [one array layer](../../crates/d3d12-metal/NATIVE_VERTEX_ARRAY.md)
+over the same storage. It still refuses this conversion on a view with
+a nonzero minimum. A city run reached the warning. Either sample in
+that vertex shader can be conditional. In controlled draws with eight
+original pipeline recipes, changing the image changed 344 of 1,024
+depth words per recipe. All 52 output planes matched draws using an
+explicit one-layer view. A two-layer control separated the two reads.
+The matching results support this choice on Metal. The mismatched
+Direct3D binding has no portable expected value.
 
 A different [binding mismatch](../../crates/d3d12-metal/NATIVE_RAW_VERTEX.md)
 affects vertex data that the shader actually reads.
