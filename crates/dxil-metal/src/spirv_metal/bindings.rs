@@ -297,7 +297,7 @@ fn atomic_types(module: &naga::Module) -> Vec<bool> {
 }
 
 impl BindingPlan {
-    pub(super) fn for_entry(
+    pub(crate) fn for_entry(
         module: &naga::Module,
         info: &FunctionInfo,
         options: &BindingOptions,
@@ -508,7 +508,7 @@ impl BindingPlan {
         Ok(plan)
     }
 
-    pub(super) fn naga_resources(&self) -> msl::EntryPointResources {
+    pub(crate) fn naga_resources(&self) -> msl::EntryPointResources {
         let resources = self
             .resources
             .iter()
