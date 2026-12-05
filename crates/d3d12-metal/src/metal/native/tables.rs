@@ -145,7 +145,7 @@ impl Projection {
 
     fn warn(self) {
         match self {
-            Self::DrawCopy => {}, // Warn only after admitting the entire batch.
+            Self::DrawCopy => {} // Warn only after admitting the entire batch.
             Self::Cube => {
                 static ONCE: Once = Once::new();
                 ONCE.call_once(|| log::warn!(target: "d3d",
@@ -253,18 +253,6 @@ impl Selection {
     // different index publishes a private copy of this root parameter.
     pub(super) fn projects(&self, binding: Binding) -> bool {
         matches!(binding, Binding::Table { offset, .. } if self.slots.contains_key(&offset))
-    }
-
-    // A second distinct input of the attachment must keep its original
-    // span. The ordinary overlap check then rejects the entire draw, in
-    // either traversal order. Duplicate reads of one slot share its view.
-    pub(super) fn single_copy_binding(&self, binding: Binding) -> bool {
-        self.slots.iter().all(|(&offset, slots)| {
-            slots.iter().all(|(&index, r)| {
-                !matches!(r.view, Some((Projection::DrawCopy, _)))
-                    || binding == Binding::Table { offset, index }
-            })
-        })
     }
 
     fn replacement(&mut self, binding: Binding) -> Result<&mut Replacement, String> {
@@ -409,7 +397,9 @@ impl Selection {
                             Projection::Array | Projection::ArrayUav => {
                                 "another shader access requires the original 2D slot"
                             }
-                            Projection::DrawCopy => "another access requires the original color image",
+                            Projection::DrawCopy => {
+                                "another access requires the original color image"
+                            }
                             Projection::Float(_) => {
                                 "another shader access requires the original R32_UINT slot"
                             }

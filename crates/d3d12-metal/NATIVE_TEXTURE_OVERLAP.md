@@ -72,10 +72,14 @@ The source must be the exact writable R32_FLOAT target at slot zero,
 single sampled, with one 2D slice and mip. The linked fragment output
 must include red and the pipeline must allow that write without blending.
 Only one fixed sampled float table binding with its original identity
-view can use the copy. A second conflicting binding, a different placed
-owner, a guarded selection without proof, a UAV, or an indirect stream
-gets no such exception. An indirect group can contain several draws.
-One copy before the group would give later draws stale data.
+view can use the copy. All checked vertex and fragment accesses must be
+read-only shader inputs. Record every candidate on the original image
+until both stages have been checked. A second conflicting binding,
+another reader that needs the original view, a different placed owner,
+a guarded selection without proof, or a UAV gets no such exception.
+Predicated and indirect commands also stay outside this case. An indirect
+group can contain several draws. One copy before the group would give
+later draws stale data.
 
 Recording consults the managed descriptor write history only to decide
 whether to encode a copy. Ordinary disjoint draws keep their pass. An
@@ -83,8 +87,11 @@ armed draw first drains earlier segments and clears and ends the pass.
 Metal [consumer](https://developer.apple.com/documentation/metal/synchronizing-passes-with-consumer-barriers)
 and [producer](https://developer.apple.com/documentation/metal/synchronizing-passes-with-producer-barriers)
 barriers order stores, the full blit, subsequent sampling and reuse of
-private storage. The new render pass must load and store its real attachments.
-These internal dependencies grant no guest transition or alias permission.
+private storage. The new render pass must load and store its real attachments,
+including depth and stencil when present. The renderer declines to arm
+this path for pending discards, transient depth substitutions and active
+query state that could depend on the pass boundary. These internal
+dependencies grant no guest transition or alias permission.
 
 Submission checks the live attachment, descriptors, placement and all
 other accesses again. The source ID, tracked publication and registration
@@ -95,16 +102,21 @@ private table from the original root and current admitted slots. Only
 the private copy's read interval changes physical identity. Copies are
 local to one exclusively claimed recording and pinned through completion.
 The application remains responsible for synchronization between queues.
+Each armed draw costs a pass boundary, queue dependencies and a full
+read and write of four bytes per pixel. Equal extents in one recording
+reuse storage and one view slot. Every draw refreshes the contents.
+Separate in-flight recordings need separate storage.
 
 ## Implementation and checks
 
 [The interval sweep](src/metal/native/aliases.rs) keeps the original mode and
 range checks. [Each texture span](src/metal/native/aliases/span.rs) uses
 32-bit slice bounds and carries the group check number and concrete slot.
-A compile-time size check prevents growth of the sorted records. Only the
-failure path joins them to the group's immutable checks and the submission's
-pinned allocation. It does no second descriptor read, shader translation,
-GPU work or additional resource retention. A retry constructs fresh intervals.
+A compile-time size check prevents growth of the sorted records. The
+diagnostic joins them to the group's immutable checks and the submission's
+pinned allocation only on failure. It does no second descriptor read,
+shader translation, GPU work or additional resource retention. A retry
+constructs fresh intervals.
 
 The [Metal regression](tests/gpu_native_bindings/view_lod/heap/overlap.rs)
 moves a late conflict between two shader stages and then repairs it. A second
@@ -113,6 +125,19 @@ draw can prove the narrower selection. The test checks rejection guards,
 descriptor contents, a released input and corrected pixels. It runs again in
 fresh loose and sealed cache-only processes, including a deliberately absent
 shader.
+
+The [draw test](tests/gpu_native_bindings/draw_feedback.rs) compares every
+pixel with a CPU model that mirrors coordinates and reads the previous
+draw's completed color. A second attachment exposes the sampled value.
+It covers queued clears and indirect producers, overlapping scissors,
+depth and stencil, and writes before and after explicit queue fences.
+Negative cases include two candidate inputs, a vertex consumer of the
+same slot, changed or released descriptors, an unproved placement change
+and a duplicate submission. Repairs reuse the rejected recording where
+possible. The isolated replay also checks view allocation and recycling,
+the warning after admission, and a real cache miss in each player.
+These checks establish the stated Metal behavior. They supply no D3D12
+reference value for simultaneous feedback.
 
 ```sh
 export CARGO_BUILD_JOBS=2 MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1
@@ -124,4 +149,6 @@ cargo test --locked -p d3d12-metal --target aarch64-apple-darwin --test gpu_nati
   view_lod::heap::overlap::cache_replay --exact --ignored --nocapture --test-threads=1
 PORT_SHADER_COMPILER=native cargo test --locked -p d3d12-metal --target aarch64-apple-darwin \
   --test gpu_native_bindings -- draw_feedback::physical --exact --ignored --nocapture --test-threads=1
+cargo test --locked -p d3d12-metal --target aarch64-apple-darwin --test gpu_native_bindings -- \
+  draw_feedback::cache::replay --exact --ignored --nocapture --test-threads=1
 ```

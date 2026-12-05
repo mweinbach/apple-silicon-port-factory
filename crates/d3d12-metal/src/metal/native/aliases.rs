@@ -197,6 +197,48 @@ impl Aliases {
         }
     }
 
+    /// Keep the original read intervals until every stage has contributed.
+    /// Only a single proved binding and its writable attachment may name
+    /// the source. Otherwise the ordinary sweep diagnoses the original
+    /// operands, independent of which descriptor was visited first.
+    pub(super) fn copy_read<'a>(
+        &mut self,
+        group: &'a [Check],
+        source: usize,
+        private: usize,
+    ) -> Option<&'a Check> {
+        let mut target = false;
+        let mut selected: Option<&Check> = None;
+        for &(region, mode) in &self.spans {
+            let Region::Texture { owner, origin, .. } = region else {
+                continue;
+            };
+            if owner != source {
+                continue;
+            }
+            match (mode, origin) {
+                (Mode::Attachment(0), Origin::Attachment) if !target => target = true,
+                (Mode::Read, Origin::CopyCandidate { check, .. }) => {
+                    let c = group.get(check as usize)?;
+                    if selected.is_some_and(|s| s.access.binding != c.access.binding) {
+                        return None;
+                    }
+                    selected = Some(c);
+                }
+                _ => return None,
+            }
+        }
+        let c = selected.filter(|_| target)?;
+        for (region, _) in &mut self.spans {
+            if let Region::Texture { owner, origin: Origin::CopyCandidate { .. }, .. } = region {
+                if *owner == source {
+                    *owner = private;
+                }
+            }
+        }
+        Some(c)
+    }
+
     /// Candidate levels for a guarded read. Include every incompatible access
     /// whose slice range intersects, even one reaching only part of the array.
     pub(super) fn disjoint_reads(

@@ -12,6 +12,7 @@ pub(in crate::metal::native) enum Origin {
     Other,
     Attachment,
     Descriptor { check: u32, slot: u32 },
+    CopyCandidate { check: u32, slot: u32 },
 }
 
 impl Origin {
@@ -26,13 +27,20 @@ impl Origin {
         }
     }
 
+    pub(in crate::metal::native) fn copy_candidate(self) -> Self {
+        match self {
+            Self::Descriptor { check, slot } => Self::CopyCandidate { check, slot },
+            other => other,
+        }
+    }
+
     fn describe(self, mode: Mode, group: &[Check]) -> String {
         let (check, slot) = match self {
             Self::Attachment if mode == Mode::Read => {
                 return "read-only depth/stencil attachment 8".into()
             }
             Self::Attachment => return format!("{mode:?}"),
-            Self::Descriptor { check, slot } => (check, slot),
+            Self::Descriptor { check, slot } | Self::CopyCandidate { check, slot } => (check, slot),
             Self::Other => return format!("{mode:?} (binding unavailable)"),
         };
         let Some(c) = group.get(check as usize) else {
