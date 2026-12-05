@@ -16,6 +16,7 @@ pub(crate) mod mesh;
 mod memory;
 mod metadata;
 mod optimize;
+mod precision;
 mod raster_order;
 pub mod ray;
 mod ray_query;

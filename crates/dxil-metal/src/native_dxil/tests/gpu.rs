@@ -19,6 +19,7 @@ mod atomics;
 mod defined;
 mod descriptors;
 mod memory_cases;
+mod precision;
 mod storage;
 mod subgroup_captures;
 mod tessellation;

@@ -14,6 +14,7 @@ pub(super) enum Scalar {
     U32,
     U64,
     F32,
+    F64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,6 +38,8 @@ pub(super) enum Ty {
     Mask,
     /// LLVM cmpxchg returns the old bits and a success predicate.
     CompareExchange,
+    /// dx.op.splitDouble returns the low and high words, in that order.
+    SplitDouble,
     /// An opaque declaration or metadata-only type. Cannot be executed.
     Other,
 }
@@ -46,6 +49,7 @@ pub(super) const BYTE: Ty = Ty::Scalar(Scalar::U8);
 pub(super) const UINT: Ty = Ty::Scalar(Scalar::U32);
 pub(super) const ULONG: Ty = Ty::Scalar(Scalar::U64);
 pub(super) const FLOAT: Ty = Ty::Scalar(Scalar::F32);
+pub(super) const DOUBLE: Ty = Ty::Scalar(Scalar::F64);
 
 #[derive(Debug)]
 pub(super) enum Data {
