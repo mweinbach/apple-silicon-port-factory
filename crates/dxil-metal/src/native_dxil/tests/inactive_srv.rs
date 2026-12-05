@@ -263,15 +263,16 @@ fn independent_arms_check_the_same_loaded_bits_before_effects() {
 fn float_proof_requires_an_exact_zero_literal_and_the_correct_edge() {
     for op in [1, 6, 9, 14] {
         let mut ir = imported(INDEPENDENT);
-        let b = ir
+        let branch = ir
             .blocks
-            .iter_mut()
-            .find(|b| {
+            .iter()
+            .position(|b| {
                 b.code
                     .iter()
                     .any(|i| matches!(i.op, Op::Compare { predicate: 14, .. }))
             })
             .unwrap();
+        let b = &mut ir.blocks[branch];
         let cmp = b
             .code
             .iter_mut()
@@ -295,6 +296,20 @@ fn float_proof_requires_an_exact_zero_literal_and_the_correct_edge() {
             ir.values[literal].data = ir::Data::Bits(bits);
             assert!(rows(&ir).iter().all(|(r, _)| *r != 5));
         }
+        ir.values[literal].data = ir::Data::Zero;
+        let Exit::Branch { yes, no, .. } = &mut ir.blocks[branch].exit else {
+            unreachable!()
+        };
+        std::mem::swap(yes, no);
+        assert!(rows(&ir).iter().all(|(r, _)| *r != 5));
+    }
+}
+
+fn move_last_to(code: &mut Vec<Inst>, index: usize) {
+    let op = code.pop().unwrap();
+    code.insert(index, op);
+    for (instruction, op) in code.iter_mut().enumerate() {
+        op.loc.instruction = instruction;
     }
 }
 
@@ -312,10 +327,45 @@ fn a_write_before_the_float_load_prevents_early_rejection() {
         .iter()
         .position(|i| matches!(i.op, Op::Dx { opcode: 59, .. }))
         .unwrap();
-    let store = code.pop().unwrap();
-    code.insert(i, store);
-    for (instruction, op) in code.iter_mut().enumerate() {
-        op.loc.instruction = instruction;
-    }
+    move_last_to(code, i);
     assert!(rows(&ir).is_empty());
+}
+
+#[test]
+fn a_second_load_after_a_write_cannot_borrow_the_first_loads_proof() {
+    let mut ir = imported(INDEPENDENT);
+    let load = find(&ir, 59);
+    let vector = load.result.unwrap();
+    let args = load.args.clone();
+    let extract = ir
+        .blocks
+        .iter()
+        .flat_map(|b| &b.code)
+        .find(|i| matches!(i.op, Op::Extract(1)) && i.args == [vector])
+        .unwrap()
+        .loc;
+    let b = extract.block;
+    let zero = test(&mut ir).args[1];
+    let mut store = find(&ir, 140).args.clone();
+    store[1] = zero;
+    store[3] = zero;
+    append(&mut ir, b, 140, store, None);
+    move_last_to(&mut ir.blocks[b].code, extract.instruction);
+    // The original load precedes the write and supplies the tested bits.
+    assert_eq!(rows(&ir).len(), 2);
+
+    let second = ir.values.len();
+    ir.values.push(ir::Value {
+        ty: ir.values[vector].ty,
+        data: ir::Data::Result,
+    });
+    append(&mut ir, b, 59, args, Some(second));
+    let code = &mut ir.blocks[b].code;
+    code[extract.instruction + 1].args[0] = second;
+    move_last_to(code, extract.instruction + 1);
+    // Same address, different definition. The integer loop proof survives.
+    let linked = rows(&ir);
+    assert_eq!(linked.len(), 1);
+    assert_eq!(linked[0].0, 6);
+    assert_eq!(linked[0].1.predicate, inactive::Predicate::Zero);
 }
