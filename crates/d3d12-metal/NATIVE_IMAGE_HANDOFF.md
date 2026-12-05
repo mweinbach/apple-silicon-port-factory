@@ -1,4 +1,4 @@
-# Ordered reuse of fresh placed images
+# Ordered reuse of placed images
 
 ## What the application promises
 
@@ -6,8 +6,8 @@ The legacy [placed resource rules](https://learn.microsoft.com/en-us/windows/win
 distinguish two models. Simple activation names the incoming alias. The
 advanced model instead considers actual GPU accesses to overlapping bytes.
 Inside one ExecuteCommandLists, switching resources over those bytes needs
-an intervening aliasing barrier. Separate Execute calls provide that boundary
-on an ordered queue. Different queues still need synchronization. A list
+an intervening aliasing barrier. Separate [ExecuteCommandLists calls](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12commandqueue-executecommandlists)
+provide that boundary on one queue. Different queues still need synchronization. A list
 boundary within the same Execute does not suffice. A transition or UAV
 barrier, implicit state promotion, a dependent read of a third resource and
 a shader that happens to copy texels do not establish the missing grant.
@@ -18,31 +18,33 @@ alone cannot prove that a guest executed both accesses or that a particular
 texel was read. The runtime retains the complete simultaneous checks.
 
 There is a separate [initialization and inheritance rule](https://microsoft.github.io/DirectX-Specs/d3d/ResourceHeaps.html#placed-resource-memory-aliasing-and-initialization).
-Writing a non-equivalent overlapping opaque texture can invalidate the
-whole old texture. The cases here involve different extents and nonshared
+Writing one non-equivalent overlapping opaque texture invalidates the
+other as a whole. The cases here involve different extents and nonshared
 heaps with unknown D3D layout. They carry no promise of inherited texels.
 Fresh renderable subresources need initialization before ordinary use.
-The legacy API provides whole clear, full copy and discard operations. A
-compute dispatch is still a dispatch even when all its threads store.
+The legacy API provides whole clear, full copy and
+[discard](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12graphicscommandlist-discardresource)
+operations with their own state requirements. A compute dispatch is still
+a dispatch even when all its threads store.
 [Enhanced barriers](https://microsoft.github.io/DirectX-Specs/d3d/D3D12EnhancedBarriers.html#resource-aliasing)
 have distinct synchronization, access, layout and discard rules. This
 implementation consumes the recorded legacy operations.
 
-## Compatibility decision
+## Direct compute
 
 An accepted exceptional transfer logs a warning for each conflicting
 destination. It identifies the possible earlier read, heap interval,
 owners, sizes, format, binding and selected initialization. It assumes the
 application gives up the old allocation at this point. This assumption
 can change the result of an invalid program. No game identity, recipe
-key, reference conversion, sampled value or state transition selects it.
+key, reference conversion or state transition selects it.
 
-1. Only a direct native compute pair in one recorded list can participate.
-   The earlier operation has an exact singleton SRV read and writes an
-   input that remains active until the consumer. Unrelated work can
-   intervene. A separately guarded mip row still runs its own checks and
-   cannot serve as either endpoint. Indirect or predicated dispatches
-   cannot establish this evidence.
+1. This path requires two direct native compute operations in one recorded
+   list. The earlier operation has an exact singleton SRV that it may
+   read and a possible write to an input that remains active until the
+   consumer. Unrelated work can intervene. A separately guarded mip row
+   still runs its own checks and cannot serve as either endpoint.
+   Indirect or predicated dispatches cannot establish this evidence.
 2. The ordinary ordered check must have failed on one intact, ungranted
    allocation. The new owner starts at the same heap offset and fits
    completely inside that allocation. At least one dimension shrinks
@@ -61,22 +63,11 @@ key, reference conversion, sampled value or state transition selects it.
    by its old owner. Neither fragment carries the old evidence. No texels
    of the opaque old image are guaranteed to survive. An access crossing
    back still needs an ordinary grant.
-4. Each conflicting destination must be fresh in the current admission
-   and in every accepted submission of that exact allocation. Even a
-   possible use or named alias endpoint counts against freshness. Reads,
-   copies, clears, discards, attachments and indirect work use the ordinary
-   retained owner set. Recording, closing, failed admission and retries
-   alone do not publish a use. All queues check and publish under one lock
-   after the last fallible admission step. Until GPU completion and report
-   delivery, a different queue cannot admit the reserved owner. The same
-   queue can reuse it after enqueue establishes order. Usual guest
-   synchronization obligations still apply to the heap.
-5. The mark belongs to the retained allocation and survives retirement of
-   a batch. This direct path refuses a later resize reusing the same owner.
-   Supporting reuse would require an ordered invalidating write that
-   actually occurred, complete interval and layout information, and proof
-   of no intervening defined contents on any queue. A possible sample
-   cannot establish that invalidation.
+4. The conflicting use must be the first contact with the destination in
+   this entire Execute. Normally this must also be the first accepted use
+   of the allocation in its lifetime. The sole exception here is a 2D
+   renderable destination with independently proven invalidation, as
+   described below. Volumes still require lifetime freshness.
 
 The compiler checks the source and optimized graphs against the complete
 binding plan, including on a cache hit. The renderer checks pipeline,
@@ -92,17 +83,99 @@ root, thread shape, dispatch extents and the current views separately.
   stable while the GPU consumes it.
 * For render-target plus UAV color images, store coordinates must be the
   direct dispatch XY, with one Z invocation. The forward control flow must
-  demonstrate an unconditional store to at least one conflicting fresh
-  target. A second store may be conditional on the data. After the old
+  demonstrate an unconditional store to at least one conflicting
+  target. Another store may be conditional on the data. After the old
   use, a typed Metal kernel writes transparent black (positive zero in all
-  stored channels) over **every texel of each qualifying fresh target**.
-  This is the implementation's discard choice. It also consumes the old
-  alias if a conditional sibling skips all stores. The original shader
-  runs normally. Skipped texels have no defined source value and can
-  differ from other implementations or from explicit nonzero
-  initialization. Explicitly activated and independent destinations keep
-  their own contents where the shader skips a write. No guest clear,
-  copy or binding is synthesized.
+  stored channels) over **every texel of each qualifying target**.
+  This is the implementation's discard choice. For a fresh conditional
+  sibling the discard consumes the old alias even if all its stores skip.
+  Reusing a previously submitted conditional target additionally requires
+  a [GPU store witness](NATIVE_IMAGE_WITNESS.md) for that target. On a
+  required miss the GPU suppresses every discard in the operation and
+  the original dispatch. On success the original shader runs normally.
+  The source leaves the skipped texels of these discarded aliases
+  undefined. Explicit nonzero initialization can produce different
+  values. A later operation, even in another Execute, can sample them
+  and change values the application observes. The proof never assumes those
+  texels are dead. On the ordinary explicitly activated path and on
+  independent destinations this implementation adds no initialization.
+  Their defined texels survive a skipped store. No guest clear, copy or
+  binding is synthesized.
+
+## Evidence for a previously used color image
+
+Consider a smaller image S and a larger image L at the same heap offset.
+S might have been cleared long ago. An earlier **possible** read of L
+cannot establish that the contents of S have become invalid. The lifetime
+check instead requires this sequence on one queue.
+
+| Order | Required evidence |
+| --- | --- |
+| Earlier submissions | Every possible contact with S has already been enqueued. Even a named alias endpoint counts. |
+| A later submission | L actually receives a qualifying write. No contact with S occurs in that submission or afterward before the proposed transfer. |
+| Current Execute | S first appears at the proposed transfer. The ordered and simultaneous checks must still pass. The earlier write to L must already have successful completion evidence. |
+
+The write to L establishes that S lost its prior contents. The runtime
+still needs a separate decision about consuming L now, synchronization,
+and real initialization of S. No permission is granted to adjacent
+allocations or to an independently valid output. The
+[tiled dispatch path](NATIVE_TILED_HANDOFF.md) shares this lifetime check
+and has its own consumer and GPU requirements.
+
+The [lifetime implementation](src/metal/native/registry/invalidation.rs)
+accepts the following positive evidence for L.
+
+* An eligible nonempty direct dispatch with an exact whole destination,
+  checked XY coverage and an unconditional store. For a conditional
+  store, a successful witness for that particular submission establishes
+  a real write. One proven write suffices to invalidate the overlapping
+  opaque image. It makes no claim about values at the remaining texels.
+* An unpredicated whole
+  [render-target clear](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12graphicscommandlist-clearrendertargetview)
+  on the exact backing, emitted by a supported render clear or deferred
+  typed compute batch. The predicate belongs to the request. A deferred
+  request that is replaced, dropped or folded into another pass supplies
+  no evidence through this path.
+* An unpredicated typed
+  [UAV clear](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12graphicscommandlist-clearunorderedaccessviewuint)
+  that actually encodes a full dispatch on that backing. The direct
+  renderer API supplies the resource and view. For guest calls, the
+  bridge authenticates the CPU staging descriptor at the call, before
+  command-stream deferral or CPU slot reuse. Admission independently
+  checks the final GPU slot in the captured shader-visible heap generation.
+  Both tracked views must describe the same exact whole typed image.
+  A legacy descriptor fallback cannot prove a write. A UAV clear has
+  compute ordering requirements. This check supplies no missing ordering
+  for guest operations surrounding that clear.
+
+Copies, discards, render attachments, indirect work and other possible
+uses still count as contacts. A request, binding, transition, possible
+access or equal bytes in a readback alone cannot establish invalidation.
+The explicit alias barrier path retains its original rules.
+
+All queues check and publish contacts under one lock after the last
+fallible admission step. Recording, closing, failed admission and retries
+alone publish nothing. The mark belongs to the retained allocation
+generation and survives retirement of a batch. A released address cannot
+pass evidence to a replacement. The proof refuses mixed queues, ambiguous
+enqueue order on either generation, late contact with S and unconfirmed
+writes. It can decline a transfer while a completion callback is pending,
+even after the GPU has reached a timeline value. A late callback cannot
+overwrite newer evidence or erase a later contact.
+
+The actual [Metal commit feedback](https://developer.apple.com/documentation/metal/mtl4commitfeedback)
+must report success. Any ordered GPU reports must also succeed. The two
+callbacks can arrive in either order. Classic temporal scaling can split
+a logical recording into multiple physical commits. Feedback attached
+to its prefix cannot certify continuation work, so that recording
+supplies no positive writes. It still publishes contacts.
+
+Until GPU completion and report delivery, a different queue cannot admit
+a reserved destination. A transfer relying on invalidation also reserves
+the predecessor. The same queue can reuse a reserved owner after enqueue
+establishes order. Usual guest synchronization obligations still apply
+to the heap. An accepted batch that later fails its GPU check consumes
+its contact marks and contributes no positive evidence.
 
 ## Ordering, faults and cost
 
@@ -119,17 +192,21 @@ The last lease removes it. An ordinary small volume copy on Metal 4 with
 heap membership alone produced a nonresident texture validation error
 even with an explicit alias barrier.
 
-Recording precedes volatile descriptor resolution. Consequently candidate
-dispatches following direct compute can incur encoder splits, a small
-resident argument allocation and utility dispatches even when final
-bindings do not conflict. Disabled color records launch no threads.
+Recording precedes volatile descriptor resolution. Candidate dispatches
+can incur encoder splits, resident argument storage and utility dispatches
+even when final bindings do not conflict. Disabled color records launch
+no threads. Eligible first direct dispatches can contribute observations
+without discarding anything. A conditional observation may add an ordered
+report. The lifetime check keeps per-owner state for eligible placed
+images and requests commit feedback where a write could supply evidence.
 Ordinary translated-origin records retain the original grid without reading
-the candidate CBV. The two utility PSOs also participate in bundled
-prewarming. A legacy utility library without either entry keeps the
-explicit-only path. No public selector or compiler policy changes.
+the candidate CBV. The origin and discard utility PSOs participate in
+bundled prewarming. A legacy utility library without those entries keeps
+the explicit-only direct path. No public selector or compiler policy changes.
 
 Synchronous rejection commits none of the batch and publishes no warning.
-Once accepted, a bad live origin leaves zero groups for the original
+An admission warning describes an intended direct transfer. A bad live
+origin or missing required GPU witness leaves zero groups for the original
 dispatch and produces an **asynchronous failure**. This is ordered GPU
 execution with no rollback. Earlier work and independently validated later
 commands may have side effects. Outputs of a failed batch cannot be used
@@ -156,6 +233,11 @@ grid, late origin changes and a GPU-written origin. They verify skipped
 color texels with two independent fills, black and a previously defined
 nonconflicting target. They also cover split ranges, recrossing, descriptor
 edits, retries, release, actual indirect use and competing queue admissions.
+The reuse tests include delayed execution, earlier real clears and stores,
+replacement under predication, a late GPU descriptor change, a foreign
+queue and reservations of both generations. An independent last clear
+in the same commit proves that earlier clear observations have finished
+before testing negative cases.
 Check stderr for Metal validation failures even when the process succeeds.
 The deliberate origin failures report zero dispatched groups.
 
