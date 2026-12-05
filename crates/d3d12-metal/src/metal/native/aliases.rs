@@ -61,25 +61,42 @@ pub(super) struct Aliases {
     pub(super) inactive: Option<super::inactive::Selection>,
 }
 
+// Build the exact predicate used by a checked directory after admitting
+// ordinary operands. Equal predicates always select the same views.
 #[derive(PartialEq)]
-pub(super) struct Exclusions(Vec<(Space, u64, u64)>);
+pub(super) enum Exclusions {
+    Buffers(Vec<(u64, u64)>),
+    Textures(Vec<(usize, u32, u64, u64)>),
+}
+
+impl Exclusions {
+    pub(super) fn allows_buffer(&self, lo: u64, hi: u64) -> bool {
+        let Self::Buffers(spans) = self else {
+            unreachable!()
+        };
+        let n = spans.partition_point(|&(start, _)| start < hi);
+        n == 0 || spans[n - 1].1 <= lo
+    }
+
+    // Check all slices of every mip, including partial overlaps.
+    pub(super) fn allows_texture(
+        &self,
+        owner: usize,
+        (mip, levels): (u32, u32),
+        (slice, count): (u32, u32),
+    ) -> bool {
+        let Self::Textures(spans) = self else {
+            unreachable!()
+        };
+        let start = spans.partition_point(|&(id, m, _, _)| (id, m) < (owner, mip));
+        spans[start..]
+            .iter()
+            .take_while(|&&(id, m, _, _)| id == owner && m < mip + levels)
+            .all(|&(_, _, lo, hi)| hi <= u64::from(slice) || u64::from(slice + count) <= lo)
+    }
+}
 
 impl Aliases {
-    // Reuse only when the exact same spans would be tested below.
-    pub(super) fn draw_exclusions(&self, texture: bool, read: Mode) -> Exclusions {
-        Exclusions(self.exclusions(texture, read).collect())
-    }
-
-    fn exclusions(&self, texture: bool, read: Mode) -> impl Iterator<Item = (Space, u64, u64)> + '_ {
-        self.spans.iter().filter_map(move |&(space, lo, hi, mode)| {
-            let conflict = match space {
-                Space::Buffer => !texture && !mode.compatible(read),
-                Space::Texture(..) => texture && mode != Mode::Read,
-            };
-            conflict.then_some((space, lo, hi))
-        })
-    }
-
     pub fn for_group(group: &[Check]) -> Self {
         // Only collect spans where incompatible paths could meet. For example,
         // sampling a large texture array and writing a raw output needs neither
@@ -169,26 +186,19 @@ impl Aliases {
         mask
     }
 
-    /// Check all slices of every mip of a candidate against the ordinary
-    /// operands. Index the incompatible spans once, even for large tables.
-    pub(super) fn disjoint_texture_reads(&self) -> impl Fn(usize, (u32, u32), (u32, u32)) -> bool {
+    pub(super) fn disjoint_texture_reads(&self) -> Exclusions {
         let mut spans: Vec<_> = self
-            .exclusions(true, Mode::Read)
-            .filter_map(|(space, lo, hi)| {
+            .spans
+            .iter()
+            .filter_map(|&(space, lo, hi, mode)| {
                 let Space::Texture(owner, mip) = space else {
                     return None;
                 };
-                Some((owner, mip, lo, hi))
+                (mode != Mode::Read).then_some((owner, mip, lo, hi))
             })
             .collect();
         spans.sort_unstable();
-        move |owner, (mip, levels), (slice, count)| {
-            let start = spans.partition_point(|&(id, m, _, _)| (id, m) < (owner, mip));
-            spans[start..]
-                .iter()
-                .take_while(|&&(id, m, _, _)| id == owner && m < mip + levels)
-                .all(|&(_, _, lo, hi)| hi <= u64::from(slice) || u64::from(slice + count) <= lo)
-        }
+        Exclusions::Textures(spans)
     }
 
     pub fn finish(mut self) -> Result<(), String> {
@@ -240,11 +250,14 @@ impl Aliases {
     /// Called last, after admitting every ordinary operand. All projected
     /// reads are mutually compatible. Exclude any that would conflict with
     /// an earlier mode, including partial overlap with a writable root tail.
-    pub(super) fn disjoint_buffer_reads(&self, read: Mode) -> impl Fn(u64, u64) -> bool {
+    pub(super) fn disjoint_buffer_reads(&self, read: Mode) -> Exclusions {
         debug_assert!(matches!(read, Mode::Read | Mode::AtomicRead));
         let mut spans: Vec<_> = self
-            .exclusions(false, read)
-            .map(|(_, lo, hi)| (lo, hi))
+            .spans
+            .iter()
+            .filter_map(|&(space, lo, hi, mode)| {
+                (space == Space::Buffer && !mode.compatible(read)).then_some((lo, hi))
+            })
             .collect();
         spans.sort_unstable();
         // Prefix maximum handles nested ranges without a quadratic scan.
@@ -253,10 +266,7 @@ impl Aliases {
             end = end.max(*hi);
             *hi = end;
         }
-        move |lo, hi| {
-            let n = spans.partition_point(|&(start, _)| start < hi);
-            n == 0 || spans[n - 1].1 <= lo
-        }
+        Exclusions::Buffers(spans)
     }
 }
 
@@ -279,8 +289,10 @@ mod tests {
         a.input_buffer(80, 92);
         a.buffer(92, 96, Mode::Uav);
         let readable = a.disjoint_buffer_reads(Mode::Read);
-        assert!(readable(80, 92) && !readable(80, 93));
-        assert!(!a.disjoint_buffer_reads(Mode::AtomicRead)(0, 4));
+        assert!(readable.allows_buffer(80, 92) && !readable.allows_buffer(80, 93));
+        assert!(!a
+            .disjoint_buffer_reads(Mode::AtomicRead)
+            .allows_buffer(0, 4));
         a.finish().unwrap();
 
         // Exercise both sweep orders, including equal starts, short nested
@@ -325,8 +337,16 @@ mod tests {
         a.buffer(12, 64, Mode::Uav);
         a.buffer(72, 80, Mode::Uav);
         let disjoint = a.disjoint_buffer_reads(Mode::Read);
-        assert!(disjoint(8, 12) && disjoint(64, 72) && disjoint(80, 96));
-        assert!(!disjoint(8, 16) && !disjoint(32, 40) && !disjoint(76, 84));
+        assert!(
+            disjoint.allows_buffer(8, 12)
+                && disjoint.allows_buffer(64, 72)
+                && disjoint.allows_buffer(80, 96)
+        );
+        assert!(
+            !disjoint.allows_buffer(8, 16)
+                && !disjoint.allows_buffer(32, 40)
+                && !disjoint.allows_buffer(76, 84)
+        );
     }
 
     #[test]
@@ -336,9 +356,9 @@ mod tests {
         a.buffer(12, 16, Mode::AtomicRead);
         a.buffer(16, 20, Mode::AtomicUav);
         let disjoint = a.disjoint_buffer_reads(Mode::AtomicRead);
-        assert!(disjoint(12, 16));
-        assert!(!disjoint(8, 16) && !disjoint(12, 20));
-        assert!(!a.disjoint_buffer_reads(Mode::Read)(12, 16));
+        assert!(disjoint.allows_buffer(12, 16));
+        assert!(!disjoint.allows_buffer(8, 16) && !disjoint.allows_buffer(12, 20));
+        assert!(!a.disjoint_buffer_reads(Mode::Read).allows_buffer(12, 16));
     }
 
     #[test]
@@ -390,12 +410,12 @@ mod tests {
         a.texture(2, (5, 1), (3, 3), write);
         assert_eq!(a.disjoint_reads(1, (2, 4), (3, 3)), 0b1001);
         let disjoint = a.disjoint_texture_reads();
-        assert!(disjoint(1, (2, 1), (3, 3)));
-        assert!(!disjoint(1, (2, 2), (3, 3)));
-        assert!(!disjoint(1, (2, 1), (3, 4)));
-        assert!(disjoint(1, (5, 1), (3, 3)));
-        assert!(!disjoint(2, (5, 1), (3, 3)));
-        assert!(disjoint(3, (2, 4), (0, 8)));
+        assert!(disjoint.allows_texture(1, (2, 1), (3, 3)));
+        assert!(!disjoint.allows_texture(1, (2, 2), (3, 3)));
+        assert!(!disjoint.allows_texture(1, (2, 1), (3, 4)));
+        assert!(disjoint.allows_texture(1, (5, 1), (3, 3)));
+        assert!(!disjoint.allows_texture(2, (5, 1), (3, 3)));
+        assert!(disjoint.allows_texture(3, (2, 4), (0, 8)));
     }
 
     #[test]

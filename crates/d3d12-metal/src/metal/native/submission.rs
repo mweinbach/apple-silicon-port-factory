@@ -10,6 +10,7 @@ use objc2::{
     define_class, ffi, msg_send, rc::Retained, runtime::AnyObject, AnyThread, DefinedClass,
 };
 use objc2_foundation::NSObject;
+use std::cell::OnceCell;
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc, Mutex,
@@ -154,7 +155,10 @@ pub(in crate::metal) fn admit_observed<'a>(
     let mut claims = Claims::default();
     // Keep a single live owner set from the first native recording to the
     // last. A concurrent retirement cannot split a named handoff in two.
-    let mut registry_guard = None;
+    let registry_guard = OnceCell::new();
+    // The cache borrows publications from this admission only. A retry
+    // must walk the final writes again, even for identical recordings.
+    let mut pages = super::indexed::Cache::default();
     for (i, cb) in cbs.into_iter().enumerate() {
         let Some(recording) = recording(cb) else {
             continue;
@@ -167,14 +171,15 @@ pub(in crate::metal) fn admit_observed<'a>(
         hold.pins.visible_chunks = recorded.visible_chunks;
         hold.rings.push(recorded.ring.clone());
         hold.rings.extend(recorded.scratch.iter().cloned());
-        let live = registry_guard.get_or_insert_with(|| registry().read().unwrap());
+        let live = registry_guard.get_or_init(|| registry().read().unwrap());
         recorded
             .plan
-            .admit_groups(live, &mut hold.pins)
+            .admit_groups(live, &mut hold.pins, &mut pages)
             .map_err(|e| format!("command buffer {i}, {e}"))?;
         admit_rays(&recorded.plan.rays, live, &mut hold.pins, &recorded.ring)
             .map_err(|e| format!("command buffer {i}, {e}"))?;
     }
+    drop(pages);
     drop(registry_guard);
     hold.pins.finish_batch();
     // Finish every fallible step before taking ownership of any completion.

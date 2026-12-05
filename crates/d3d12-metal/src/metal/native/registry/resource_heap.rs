@@ -53,13 +53,18 @@ pub(super) struct Write {
 
 pub(super) type Heaps = super::slot_writes::Heaps<Write>;
 
+#[derive(Clone, Copy)]
 pub(in crate::metal::native) enum Read<'a> {
-    Null,
     Raw(&'a Arc<Resident>, Slot),
     Texture(&'a Arc<Resident>, Slot, (u32, u32), (u32, u32)),
 }
 
 type IndexedRead<'a> = Result<Read<'a>, &'static str>;
+type IndexedWrite = Result<Option<(Generation, Slot)>, &'static str>;
+
+// Only a pinned, bounds-checked managed heap can supply these CPU addresses.
+#[derive(PartialEq)]
+pub(in crate::metal::native) struct IndexedRange(Range<usize>);
 
 impl Registry {
     /// Also protect ordinary consumers of these slots. The same slot can
@@ -166,16 +171,13 @@ impl Registry {
         }
     }
 
-    /// A managed write must still name the exact live publication. Byte equality
-    /// alone cannot distinguish a retired generation, failed write or remap.
-    /// Defer pinning until after checking the type, extent and write aliases.
-    fn indexed_read(
-        &self,
+    // Check *each destination*, even for repeated copies of a publication.
+    // Only a positively identified compatible null can omit the generation.
+    fn indexed_write(
         access: &ResourceAccess,
         addr: usize,
         write: Result<(&Write, Entry), &'static str>,
-        visible_chunks: usize,
-    ) -> IndexedRead<'_> {
+    ) -> IndexedWrite {
         let (w, bytes) = write?;
         if w.class != Class::Srv {
             return Err("not an SRV");
@@ -186,15 +188,28 @@ impl Registry {
         if slot.to_bytes() != bytes {
             return Err("live descriptor bytes disagree with the recorded write");
         }
-        let generation = match w.origin {
+        match w.origin {
             Origin::Null(null) if slot == Slot::NULL && access.guarded_texture && null.texture(access) => {
-                return Ok(Read::Null);
+                Ok(None)
             }
-            Origin::Null(Null::Raw) if slot == Slot::NULL && access.guarded_raw => return Ok(Read::Null),
-            Origin::View(g) => Some(g),
-            _ if access.guarded_texture => return Err("not a texture view or compatible null"),
-            _ => return Err("not a raw buffer view or compatible null"),
-        };
+            Origin::Null(Null::Raw) if slot == Slot::NULL && access.guarded_raw => Ok(None),
+            Origin::View(g) => Ok(Some((g, slot))),
+            _ if access.guarded_texture => Err("not a texture view or compatible null"),
+            _ => Err("not a raw buffer view or compatible null"),
+        }
+    }
+
+    /// Under the admission read lock, the remaining proof is identical for
+    /// every occurrence of this generation and these bytes in this range.
+    /// Defer pinning until after checking the operation's write aliases.
+    pub(in crate::metal::native) fn indexed_view(
+        &self,
+        access: &ResourceAccess,
+        generation: Generation,
+        slot: Slot,
+        visible_chunks: usize,
+    ) -> IndexedRead<'_> {
+        let generation = Some(generation);
         let p = self.publication((Class::Srv, slot), generation, "no live SRV publication")?;
         if p.owner.released() {
             return Err("D3D owner was released before submission");
@@ -220,26 +235,29 @@ impl Registry {
 
     /// Only a managed heap can supply the per-slot proof. None requires
     /// ordinary admission of the complete interval, including holes.
-    pub(in crate::metal::native) fn indexed_reads<'a>(
-        &'a self,
+    pub(in crate::metal::native) fn indexed_range(
+        &self,
         bound: BoundHeap,
         table: u64,
-        access: &'a ResourceAccess,
+        access: &ResourceAccess,
         keep: &mut Pins,
-    ) -> Result<Option<impl Iterator<Item = (u32, IndexedRead<'a>)> + 'a>, String> {
+    ) -> Result<Option<IndexedRange>, String> {
         let (base, indices) = self.slot_range(bound, table, access, 0, keep)?;
         let start = base + indices.start as usize * STRIDE;
         let end = base + indices.end as usize * STRIDE;
-        if !self.resource_heaps.contains(start) {
-            return Ok(None);
-        }
-        let visible_chunks = keep.visible_chunks;
-        Ok(Some(self.resource_heaps.written(start, end).map(
-            move |(addr, w)| {
-                let index = ((addr - start) / STRIDE) as u32;
-                (index, self.indexed_read(access, addr, w, visible_chunks))
-            },
-        )))
+        Ok(self.resource_heaps.contains(start).then_some(IndexedRange(start..end)))
+    }
+
+    pub(in crate::metal::native) fn indexed_writes<'a>(
+        &'a self,
+        range: &IndexedRange,
+        access: &'a ResourceAccess,
+    ) -> impl Iterator<Item = (u32, IndexedWrite)> + 'a {
+        let start = range.0.start;
+        self.resource_heaps.written(start, range.0.end).map(move |(addr, w)| {
+            let index = ((addr - start) / STRIDE) as u32;
+            (index, Self::indexed_write(access, addr, w))
+        })
     }
 }
 

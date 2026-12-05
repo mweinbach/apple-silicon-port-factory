@@ -21,10 +21,14 @@ use dxil_metal::{
 use objc2_metal::{MTLDevice, MTLReadWriteTextureTier as Tier, MTLTextureType as Texture};
 
 impl Plan {
-    pub(super) fn admit_groups(&self, live: &Registry, keep: &mut Pins) -> Result<(), String> {
+    pub(super) fn admit_groups<'a>(
+        &self,
+        live: &'a Registry,
+        keep: &mut Pins,
+        pages: &mut super::indexed::Cache<'a>,
+    ) -> Result<(), String> {
         let mut start = 0;
         let mut input_start = 0;
-        let mut pages = super::indexed::draw::Cache::default();
         if let Some(e) = &self.error {
             return Err(e.clone());
         }
@@ -79,7 +83,7 @@ impl Plan {
                 // A projected table can omit indexed draw ranges only after
                 // proving the shader will use their separate directories.
                 if let Some(args) = draw {
-                    args.publish(group, live, &mut aliases, keep, &mut pages)?;
+                    args.publish(group, live, &mut aliases, keep, pages)?;
                 }
                 if let Some(args) = tables {
                     aliases.tables.take().ok_or("missing private table selection")?
@@ -102,7 +106,7 @@ impl Plan {
                 if let Some(args) = indexed {
                     // Resolve all marked ranges after collecting the complete
                     // ordinary write set, including overlapping selections.
-                    args.publish(group, live, &mut aliases, keep)?;
+                    args.publish(group, live, &mut aliases, keep, pages)?;
                 }
                 aliases.finish().map_err(|e| match group.first() {
                     Some(check) => format!(

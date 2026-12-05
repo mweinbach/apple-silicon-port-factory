@@ -1,0 +1,306 @@
+//! Borrow final publications only while one submission holds the registry
+//! read lock. Each recording can see a different set of texture pool chunks.
+//! Only the immutable packed bytes and fault reasons survive in GPU reports.
+use super::super::{
+    aliases::Exclusions,
+    registry::{
+        resource_heap::{IndexedRange, Read},
+        BoundHeap, Resident,
+    },
+};
+use super::{
+    pack, Aliases, Binding, Check, Directory, Packed, Page, Pins, Registry, Slot, Source, View,
+};
+use dxil_metal::native_dxil::ResourceAccess;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
+
+// At most one full draw's and dispatch's worth of recent ranges. Evicting
+// scratch never invalidates packed bytes already referenced by a report.
+const LIMIT: usize = dxil_metal::native_dxil::indexed::draw::SLOTS + 2;
+
+#[derive(Default)]
+pub(in crate::metal::native) struct Cache<'a>(Vec<Table<'a>>);
+
+#[derive(PartialEq)]
+struct Key {
+    heap: BoundHeap,
+    slots: IndexedRange,
+    visible_chunks: usize,
+    access: ResourceAccess,
+}
+
+struct Table<'a> {
+    key: Key,
+    page_count: usize,
+    nulls: Vec<(u32, u32)>,
+    // Ordered relative slots. A successful row names one distinct proven
+    // publication. Holes never enter this list and never acquire a null bit.
+    rows: Vec<(u32, u32)>,
+    denied: Arc<Vec<(u32, &'static str)>>,
+    views: Vec<(u32, Read<'a>)>,
+    last: Option<Selection<'a>>,
+}
+
+struct Selection<'a> {
+    excluded: Exclusions,
+    allowed: Vec<bool>,
+    packed: Arc<Packed>,
+    // First admitted occurrence of each placed owner, in descriptor order.
+    placed: Vec<(u32, &'a Arc<Resident>)>,
+}
+
+impl<'a> Cache<'a> {
+    pub(super) fn get(
+        &mut self,
+        check: &Check,
+        live: &'a Registry,
+        aliases: &mut Aliases,
+        keep: &mut Pins,
+    ) -> Result<Directory, String> {
+        let a = &check.access;
+        let (Binding::Table { index, .. }, Source::Table { heap, table }, Some(count)) =
+            (a.binding, &check.source, a.count)
+        else {
+            if a.indexed_draw.is_some() && !matches!(check.source, Source::Table { .. }) {
+                return Err("missing indexed draw table".into());
+            }
+            return Err("expected a finite indexed SRV table".into());
+        };
+        // Always check and pin this exact recorded heap generation and
+        // resolve the complete physical interval before considering reuse.
+        let packed = if let Some(slots) = live.indexed_range(*heap, *table, a, keep)? {
+            // Recording proved each logical mapping. These coordinates,
+            // shader-local SSA number and reporting stage do not participate
+            // in indexed_write or indexed_view. Keep every other access fact.
+            let key = Key {
+                heap: *heap,
+                slots,
+                visible_chunks: keep.visible_chunks,
+                access: ResourceAccess {
+                    binding: Binding::Table {
+                        offset: 0,
+                        index: 0,
+                    },
+                    register: 0,
+                    space: 0,
+                    index_value: None,
+                    indexed_draw: None,
+                    ..a.clone()
+                },
+            };
+            if let Some(n) = self.0.iter().position(|t| t.key == key) {
+                self.0[n..].rotate_left(1);
+            } else {
+                if self.0.len() == LIMIT {
+                    self.0.remove(0);
+                }
+                self.0.push(Table::resolve(key, live, a, count));
+            }
+            Some(
+                self.0
+                    .last_mut()
+                    .unwrap()
+                    .select(check, index, aliases, keep)?,
+            )
+        } else {
+            // Ordinary admission can itself add spans for subsequent checks.
+            // An unmanaged table never gets a sparse exemption.
+            check.admit(live, keep, aliases)?;
+            None
+        };
+        Ok(Directory {
+            packed,
+            stage: check.stage,
+            kind: if a.guarded_texture { "texture" } else { "raw" },
+            key: check.key,
+            space: a.space,
+            register: a.register,
+            count,
+            index,
+        })
+    }
+}
+
+impl<'a> Table<'a> {
+    fn resolve(key: Key, live: &'a Registry, access: &ResourceAccess, count: u32) -> Self {
+        let mut nulls: Vec<(u32, u32)> = Vec::new();
+        let mut rows = Vec::new();
+        let mut denied = Vec::new();
+        let mut views = Vec::new();
+        let mut proofs = HashMap::new();
+        for (i, write) in live.indexed_writes(&key.slots, access) {
+            let view = match write {
+                Err(e) => Err(e),
+                Ok(None) => {
+                    if nulls.last().is_none_or(|&(page, _)| page != i / 32) {
+                        nulls.push((i / 32, 0));
+                    }
+                    nulls.last_mut().unwrap().1 |= 1 << (i % 32);
+                    continue;
+                }
+                Ok(Some((generation, slot))) => {
+                    *proofs.entry((generation, slot)).or_insert_with(|| {
+                        let read =
+                            live.indexed_view(access, generation, slot, key.visible_chunks)?;
+                        views.push((i, read));
+                        Ok(views.len() - 1)
+                    })
+                }
+            };
+            match view {
+                Ok(n) => rows.push((i, n as u32)),
+                Err(e) => denied.push((i, e)),
+            }
+        }
+        Self {
+            key,
+            page_count: count.div_ceil(32) as usize,
+            nulls,
+            rows,
+            denied: Arc::new(denied),
+            views,
+            last: None,
+        }
+    }
+
+    fn select(
+        &mut self,
+        check: &Check,
+        index: u32,
+        aliases: &Aliases,
+        keep: &mut Pins,
+    ) -> Result<Arc<Packed>, String> {
+        // These spans include this operation's complete ordinary operands.
+        // A different output can change the decision for some or no views.
+        let texture = check.access.guarded_texture;
+        let excluded = if texture {
+            aliases.disjoint_texture_reads()
+        } else {
+            aliases.disjoint_buffer_reads(check.raw_read_mode())
+        };
+        // Incomplete operations consult the mutable may-alias flag at
+        // each binding. Never skip or coalesce those placement checks.
+        let complete = keep.complete_placements();
+        if !complete {
+            self.last = None;
+        }
+        if self
+            .last
+            .as_ref()
+            .is_none_or(|last| last.excluded != excluded)
+        {
+            let mut allowed = Vec::with_capacity(self.views.len());
+            for &(_, read) in &self.views {
+                allowed.push(match read {
+                    Read::Raw(_, slot) => excluded.allows_buffer(
+                        slot.gpu_va,
+                        slot.gpu_va
+                            .checked_add(slot.metadata)
+                            .ok_or("raw SRV end overflow")?,
+                    ),
+                    Read::Texture(owner, _, mips, slices) => {
+                        excluded.allows_texture(Arc::as_ptr(owner) as usize, mips, slices)
+                    }
+                });
+            }
+            if let Some(last) = self.last.as_mut().filter(|last| last.allowed == allowed) {
+                last.excluded = excluded;
+            } else {
+                let selection = self.build(texture, index, keep, excluded, allowed)?;
+                let packed = selection.packed.clone();
+                self.last = complete.then_some(selection);
+                return Ok(packed);
+            }
+        }
+        let last = self.last.as_ref().unwrap();
+        // The batch still owns all the leases. Placement admission is
+        // ordered across operations, including intervening alias barriers.
+        for &(i, owner) in &last.placed {
+            owner
+                .pin(keep)
+                .map_err(|e| format!("slot {}: {e}", index + i))?;
+        }
+        Ok(last.packed.clone())
+    }
+
+    fn build(
+        &self,
+        texture: bool,
+        index: u32,
+        keep: &mut Pins,
+        excluded: Exclusions,
+        allowed: Vec<bool>,
+    ) -> Result<Selection<'a>, String> {
+        let mut pages = vec![Page::default(); self.page_count];
+        for &(page, mask) in &self.nulls {
+            pages[page as usize].nulls = mask;
+        }
+        let mut raw = Vec::new();
+        let mut textures = Vec::new();
+        let mut denied = self.denied.clone();
+        let mut placed = Vec::new();
+        let mut seen = HashSet::new();
+        if texture {
+            // Only proven explicit nulls select this record.
+            textures.push(Slot::NULL);
+        }
+        for &(i, n) in &self.rows {
+            let n = n as usize;
+            if !allowed[n] {
+                let reason = if texture {
+                    "incompatible overlapping texture access"
+                } else {
+                    "incompatible overlapping buffer access"
+                };
+                Arc::make_mut(&mut denied).push((i, reason));
+                continue;
+            }
+            let (first, read) = self.views[n];
+            let (owner, position) = match read {
+                Read::Raw(owner, slot) => {
+                    raw.push(View {
+                        address: slot.gpu_va,
+                        bytes: slot.metadata,
+                    });
+                    (owner, raw.len() - 1)
+                }
+                Read::Texture(owner, slot, ..) => {
+                    textures.push(slot);
+                    (owner, textures.len() - 1)
+                }
+            };
+            // Only admitted slots participate, in first-use order. Multiple
+            // views of one allocation have exactly the same placement.
+            if !keep.complete_placements() || (i == first && seen.insert(Arc::as_ptr(owner))) {
+                owner
+                    .pin(keep)
+                    .map_err(|e| format!("slot {}: {e}", index + i))?;
+                if owner.placed() {
+                    placed.push((i, owner));
+                }
+            }
+            let page = &mut pages[(i / 32) as usize];
+            if page.mask == 0 {
+                page.first = position as u32;
+            }
+            page.mask |= 1 << (i % 32);
+        }
+        if !self.denied.is_empty() && denied.len() != self.denied.len() {
+            Arc::make_mut(&mut denied).sort_unstable_by_key(|&(i, _)| i);
+        }
+        let packed = Arc::new(if texture {
+            pack(&pages, &textures, denied)?
+        } else {
+            pack(&pages, &raw, denied)?
+        });
+        Ok(Selection {
+            excluded,
+            allowed,
+            packed,
+            placed,
+        })
+    }
+}

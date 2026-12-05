@@ -140,6 +140,10 @@ impl Spans {
 }
 
 impl Pins {
+    pub(in crate::metal::native) fn complete_placements(&self) -> bool {
+        self.dispatch.is_some()
+    }
+
     pub(in crate::metal::native) fn with_placements<T>(
         &mut self,
         complete: bool,
