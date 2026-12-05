@@ -14,6 +14,22 @@ fn shapes(passes: Passes) -> Translation {
 fn instruction_clamp_covers_each_view_and_only_the_selected_sampler() {
     for passes in [Passes::NONE, Passes::default()] {
         let t = shapes(passes);
+        let state = t
+            .access
+            .iter()
+            .position(|a| a.kind == ResourceKind::Sampler && !a.comparison)
+            .unwrap() as u32;
+        assert_eq!(
+            t.access
+                .iter()
+                .filter(|a| a.packed_samplers.is_some())
+                .count(),
+            7
+        );
+        for a in &t.access {
+            let expected = (a.sampled && !a.comparison).then_some(std::slice::from_ref(&state));
+            assert_eq!(a.packed_samplers.as_deref(), expected);
+        }
         assert_eq!(t.msl.matches("bool pf_empty =").count(), 11);
         assert!(t.msl.contains("pf_isotropic_lod(dfdx("));
         assert!(t

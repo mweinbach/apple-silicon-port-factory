@@ -92,6 +92,7 @@ fn check_report(key: u128, allowed: u32, status: u32, bits: u32) -> Result<(), S
 struct View {
     owner: usize,
     id: u64,
+    metadata: u64,
     mips: (u32, u32),
     slices: (u32, u32),
 }
@@ -121,6 +122,7 @@ impl Selection {
         &mut self,
         owner: usize,
         id: u64,
+        metadata: u64,
         mips: (u32, u32),
         slices: (u32, u32),
     ) -> Result<(), String> {
@@ -130,6 +132,7 @@ impl Selection {
         self.view = Some(View {
             owner,
             id,
+            metadata,
             mips,
             slices,
         });
@@ -172,6 +175,9 @@ impl Selection {
                     if data.allowed & (1 << n) != 0 {
                         data.views[n as usize].texture_view_id =
                             keep.project(v.owner, v.id, v.mips, v.slices, n)?;
+                        // The sibling changes only the accessible level.
+                        // Its channel mapping and packed format are identical.
+                        data.views[n as usize].metadata = v.metadata;
                         // Feed every reachable physical view back through the
                         // ordinary overlap check, including the entire slice range.
                         aliases.texture(v.owner, (v.mips.0 + n, 1), v.slices, Mode::Read);

@@ -3,6 +3,7 @@
 //! Only the immutable packed bytes and fault reasons survive in GPU reports.
 use super::super::{
     aliases::Exclusions,
+    packed_filter::Policy,
     registry::{
         resource_heap::{IndexedRange, Read},
         BoundHeap, Generation, IndexedPlacements,
@@ -31,6 +32,16 @@ struct Key {
     slots: IndexedRange,
     visible_chunks: usize,
     access: ResourceAccess,
+    // The compiler proves a common end. Each later starting register
+    // adds all of its own sample operands to the reachable suffix.
+    policies: Vec<(u32, Policy)>,
+}
+
+impl Key {
+    fn policy(&self, index: u32) -> Policy {
+        let n = self.policies.partition_point(|&(start, _)| start <= index);
+        self.policies[..n].last().map(|p| p.1).unwrap_or_default()
+    }
 }
 
 struct Table<'a> {
@@ -46,13 +57,14 @@ struct Table<'a> {
 }
 
 #[derive(PartialEq, Eq)]
-struct ProofKey(Generation, Slot);
+struct ProofKey(Generation, Slot, Policy);
 
 impl Hash for ProofKey {
     fn hash<H: Hasher>(&self, state: &mut H) {
         // Registration allocates a generation per distinct publication.
-        // Use it to find the bucket. Equality still compares all 24 bytes.
+        // Equality also compares all 24 bytes and the applicable policy.
         self.0.hash(state);
+        self.2.hash(state);
     }
 }
 
@@ -67,11 +79,18 @@ impl<'a> Cache<'a> {
     pub(super) fn get(
         &mut self,
         check: &Check,
+        checks: &[Check],
         live: &'a Registry,
         aliases: &mut Aliases,
         keep: &mut Pins,
     ) -> Result<Directory, String> {
         let a = &check.access;
+        let images = checks.iter().filter(|c| {
+            a.guarded_texture
+                && c.access.guarded_texture
+                && c.key == check.key
+                && c.stage == check.stage
+        });
         let (Binding::Table { index, .. }, Source::Table { heap, table }, Some(count)) =
             (a.binding, &check.source, a.count)
         else {
@@ -83,6 +102,24 @@ impl<'a> Cache<'a> {
         // Always check and pin this exact recorded heap generation and
         // resolve the complete physical interval before considering reuse.
         let packed = if let Some(slots) = live.indexed_range(*heap, *table, a, keep)? {
+            let mut policies = Vec::new();
+            for c in images {
+                let start = c
+                    .access
+                    .register
+                    .checked_sub(a.register)
+                    .ok_or("invalid indexed texture register order")?;
+                let policy = aliases.packed_filter.policy(c)?;
+                if policy != Policy::default() {
+                    policies.push((start, policy));
+                }
+            }
+            policies.sort_by_key(|p| p.0);
+            let mut prior = Policy::default();
+            for (_, policy) in &mut policies {
+                prior.include(*policy);
+                *policy = prior;
+            }
             // Recording proved each logical mapping. These coordinates,
             // shader-local SSA number and reporting stage do not participate
             // in indexed_write or indexed_view. Keep every other access fact.
@@ -90,6 +127,7 @@ impl<'a> Cache<'a> {
                 heap: *heap,
                 slots,
                 visible_chunks: keep.visible_chunks,
+                policies,
                 access: ResourceAccess {
                     binding: Binding::Table {
                         offset: 0,
@@ -119,7 +157,13 @@ impl<'a> Cache<'a> {
         } else {
             // Ordinary admission can itself add spans for subsequent checks.
             // An unmanaged table never gets a sparse exemption.
-            check.admit(live, keep, aliases)?;
+            if a.guarded_texture {
+                for c in images {
+                    c.admit(live, keep, aliases)?;
+                }
+            } else {
+                check.admit(live, keep, aliases)?;
+            }
             None
         };
         Ok(Directory {
@@ -153,12 +197,20 @@ impl<'a> Table<'a> {
                     continue;
                 }
                 Ok(Some((generation, slot))) => {
-                    *proofs.entry(ProofKey(generation, slot)).or_insert_with(|| {
-                        let read =
-                            live.indexed_view(access, generation, slot, key.visible_chunks)?;
-                        views.push((i, read));
-                        Ok(views.len() - 1)
-                    })
+                    let policy = key.policy(i);
+                    *proofs
+                        .entry(ProofKey(generation, slot, policy))
+                        .or_insert_with(|| {
+                            let read = live.indexed_view(
+                                access,
+                                generation,
+                                slot,
+                                key.visible_chunks,
+                                policy,
+                            )?;
+                            views.push((i, read));
+                            Ok(views.len() - 1)
+                        })
                 }
             };
             match view {

@@ -118,6 +118,7 @@ mod tests {
         let at = |i: usize| base + i * size_of::<Entry>();
         live.sampler_heaps.register(base, 4);
         let ordinary = Ok(SamplerFact {
+            native_words: None,
             spatial: views::Spatial::Point,
             comparison: false,
             anisotropic: false,
@@ -126,6 +127,7 @@ mod tests {
             projectable: 3,
         });
         let compare = Ok(SamplerFact {
+            native_words: None,
             spatial: views::Spatial::Point,
             comparison: true,
             anisotropic: false,

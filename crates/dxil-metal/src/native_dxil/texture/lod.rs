@@ -54,17 +54,37 @@ pub(super) fn emit(
     } else {
         "sample"
     };
-    let suffix = if dim.cube {
-        String::new()
+    let (offset, suffix) = if dim.cube {
+        (String::new(), String::new())
     } else {
-        format!(", {}", dim.sample_offset(&dim.offsets(ir, &a[6..9])?))
+        let offset = dim.sample_offset(&dim.offsets(ir, &a[6..9])?);
+        let suffix = format!(", {offset}");
+        (offset, suffix)
     };
     let fetch = |uv: &str, option: &str| {
         format!("t.tex.{method}(smp.state, {uv}{extra}, {option}{suffix})")
     };
     let field = if r.comparison { ".x" } else { "" };
     let dest = format!("v{}{field}", i.result.unwrap());
-    writeln!(s, "      uint pf_sampler_limits = uint(smp.meta >> 32);").unwrap();
+    let can_be_packed = r.packed_samplers.is_some() && r.kind.texture_component() == Some(9);
+    let packed = can_be_packed && !dim.cube;
+    if packed {
+        writeln!(s, "      uint pf_image = uint(t.meta >> 32);").unwrap();
+        writeln!(s, "      bool pf_packed = (pf_image & 255u) == 26u;").unwrap();
+    }
+    // Extended bounds are useful only for integer reads. All other images
+    // retain their original zero-word hardware path and its live checks.
+    let extended = if packed {
+        "pf_packed ? (pf_word & 0xff0000u) << 8 : 0u"
+    } else {
+        "0u"
+    };
+    writeln!(s, "      uint pf_word = uint(smp.meta >> 32);").unwrap();
+    writeln!(
+        s,
+        "      uint pf_sampler_limits = (pf_word >> 24) == 0x4eu ? ({extended}) : pf_word;"
+    )
+    .unwrap();
     writeln!(s, "      float pf_bias = as_type<float>(uint(smp.meta));").unwrap();
     let bias = match &op {
         Operation::Implicit { bias: Some(b) } => format!("pf_bias + {b}"),
@@ -144,6 +164,20 @@ pub(super) fn emit(
         "        float pf_last = float(t.tex.get_num_mip_levels() - 1u);"
     )
     .unwrap();
+    if packed {
+        let floor = if r.heap_lod_samplers.is_empty() {
+            "0.0f"
+        } else {
+            "as_type<float>(uint(t.meta))"
+        };
+        let (has_min, min) = minimum
+            .as_deref()
+            .map_or(("false", "0.0f"), |m| ("true", m));
+        writeln!(s, "        if (pf_packed) {{").unwrap();
+        dim.packed_fetch(s, &spatial, &offset, &extra, filter_line);
+        writeln!(s, "          {dest} = pf_packed_filter(smp.spatial, pf_word, pf_image, pf_last, {floor}, pf_requested, {has_min}, {min}, pf_level_color);").unwrap();
+        writeln!(s, "        }} else {{").unwrap();
+    }
     writeln!(
         s,
         "        float pf_hi = pf_last_lod(pf_sampler_limits, pf_last);"
@@ -168,12 +202,12 @@ pub(super) fn emit(
     let hardware = "pf_filter_lod(pf_sampler_limits, pf_lo, pf_hi, pf_requested, pf_fetch)";
     // Branch after derivatives. The same compiled operation can see
     // different exact or projected views and samplers on successive draws.
-    let filtered = if r.cube_samplers.is_some() {
-        use super::super::cube_filter::{LINEAR, PACKED};
+    let filtered = if dim.cube && can_be_packed {
+        use super::super::packed_filter::{LINEAR, PACKED};
         writeln!(s, "        float3 pf_ray = {spatial};").unwrap();
         writeln!(
             s,
-            "        bool pf_spatial = (t.meta >> 32) == {PACKED}ul && smp.spatial == {LINEAR}ul;"
+            "        bool pf_spatial = (t.meta >> 32) == {PACKED}ul && (smp.spatial & 3ul) == {LINEAR}ul;"
         )
         .unwrap();
         writeln!(
@@ -186,7 +220,7 @@ pub(super) fn emit(
     } else {
         hardware.into()
     };
-    if let Some(minimum) = minimum {
+    if let Some(minimum) = &minimum {
         // Intersect before mip rounding. Only the physical sampler
         // shortens the interpolation interval. Read the actual view for
         // absent components and mapping when the intersection is empty.
@@ -205,7 +239,65 @@ pub(super) fn emit(
         .unwrap();
     } else {
         writeln!(s, "        {dest} = {filtered};").unwrap();
+    }
+    if packed {
+        writeln!(s, "        }}").unwrap();
+    }
+    if minimum.is_none() {
         writeln!(s, "      }}").unwrap();
     }
     Ok(())
+}
+
+impl Shape {
+    /// Fetch one view-relative mip. The original footprint, rounded array
+    /// layer and immediate offset apply independently at each chosen level.
+    fn packed_fetch(self, s: &mut String, spatial: &str, offset: &str, extra: &str, line: bool) {
+        let (depth, coord, uv, delta) = if self.axes == 3 {
+            (
+                "t.tex.get_depth(m)",
+                "p",
+                spatial.to_owned(),
+                offset.to_owned(),
+            )
+        } else {
+            (
+                "1u",
+                "p.xy",
+                format!("float3({spatial}, 0.5f)"),
+                format!("int3({offset}, 0)"),
+            )
+        };
+        writeln!(
+            s,
+            "          auto pf_level_color = [&](uint m, bool linear, float4 border) {{"
+        )
+        .unwrap();
+        let height = if self.axes == 1 {
+            "1u"
+        } else {
+            "t.tex.get_height(m)"
+        };
+        writeln!(
+            s,
+            "            int3 extent(t.tex.get_width(m), {height}, {depth});"
+        )
+        .unwrap();
+        writeln!(s, "            auto read_texel = [&](uint3 p) {{ return t.tex.read({coord}{extra}, m); }};").unwrap();
+        let args = format!(
+            "extent, {delta}, {}u, uint(smp.spatial), linear, border, read_texel",
+            self.axes
+        );
+        if line {
+            writeln!(s, "            auto tap = [&](float2 uv, float) {{ return pf_packed_spatial(float3(uv, 0.5f), {args}); }};").unwrap();
+            writeln!(
+                s,
+                "            return pf_filter_line(pf_fp, {spatial}, float(m), tap);"
+            )
+            .unwrap();
+        } else {
+            writeln!(s, "            return pf_packed_spatial({uv}, {args});").unwrap();
+        }
+        writeln!(s, "          }};").unwrap();
+    }
 }

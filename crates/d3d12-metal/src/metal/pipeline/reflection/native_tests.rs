@@ -252,6 +252,7 @@ fn native_dxil_requires_the_entire_array_and_matching_texture_kind() {
             instruction_clamp: None,
             heap_lod_samplers: Box::default(),
             cube_samplers: None,
+            packed_samplers: None,
             counter: false,
             globally_coherent: false,
             raster_ordered: false,

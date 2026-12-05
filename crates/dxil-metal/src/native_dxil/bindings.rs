@@ -258,11 +258,14 @@ pub struct ResourceAccess {
     /// linked selections and supply a view-relative floor. Direct heap
     /// images must start at mip zero. Fixed tables can use a private copy.
     pub heap_lod_samplers: Box<[u32]>,
-    /// Some identifies a library that can filter packed float cubes from
-    /// individual texels. These are all ordinary sample operands, by sampler
-    /// row in this stage before narrowing. An empty proof covers gathers
-    /// alone. None includes old libraries with no spatial precision proof.
+    /// Legacy cubes test the entire sampler word for equality to one.
+    /// Do not upgrade this proof when re-exporting an older library.
     pub cube_samplers: Option<Box<[u32]>>,
+    /// Ordinary sample operands of a library with packed texel filtering.
+    /// Each number names a sampler row in this stage before narrowing. An
+    /// empty list proves that only gathers set the sampled bit. When the
+    /// view floor also has a proof it must name precisely these samplers.
+    pub packed_samplers: Option<Box<[u32]>>,
 }
 
 impl ResourceAccess {
@@ -364,6 +367,7 @@ impl ResourceAccess {
             instruction_clamp: (r.kind == ResourceKind::Sampler).then_some(false),
             heap_lod_samplers: Box::default(),
             cube_samplers: None,
+            packed_samplers: None,
             sampler_lod: if r.kind == ResourceKind::Sampler {
                 SamplerLod::Explicit
             } else {
@@ -403,9 +407,9 @@ impl ResourceAccess {
     /// LOD clamp and byte bounds. Call on the final, stable descriptor at
     /// submission, also for static sampler slots. The caller must separately
     /// establish matching view type, format/stride, sampler support, lifetime
-    /// and residency. For a packed cube sample, authenticate both markers
-    /// against the live views and filters, and check every linked sampler
-    /// row in this stage. Without these proofs require spatial point filtering.
+    /// and residency. Authenticate the packed format, mapping and sampler
+    /// words against live descriptions and every linked row in this stage.
+    /// Extended limits require a current library and a checked image pair.
     /// For ordered fragments also check the execution device,
     /// typed argument extents and aliases across every reachable binding.
     /// Root addresses and inline constants have no slot.
@@ -506,9 +510,7 @@ impl ResourceAccess {
                 }
                 slot.gpu_va == 0
                     && slot.texture_view_id != 0
-                    && (high == 0
-                        || (high == super::cube_filter::PACKED
-                            && super::cube_filter::float_cube(self)))
+                    && (high == 0 || super::packed_filter::valid_image(self, high))
             }
             ResourceKind::Sampler => {
                 if self.zero_bias && f32::from_bits(low) != 0.0 {
@@ -520,11 +522,7 @@ impl ResourceAccess {
                     ));
                 }
                 slot.gpu_va != 0
-                    && (slot.texture_view_id == 0
-                        || (slot.texture_view_id == super::cube_filter::LINEAR
-                            && !self.comparison
-                            && high != 0))
-                    && (high == 0 || super::sampler::valid(high as u32))
+                    && super::sampler::valid_slot(slot.texture_view_id, high as u32, self.comparison)
                     && f32::from_bits(low).is_finite()
             }
             kind => {

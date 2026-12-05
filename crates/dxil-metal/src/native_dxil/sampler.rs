@@ -8,9 +8,9 @@
 //! for mip selection. Negative sampler maxima are deliberately excluded
 //! because an instruction minimum can still distinguish them.
 //!
-//! Apple9 filters explicit mip levels on a 1/64 grid. Only pack endpoints
-//! that the physical sampler can represent. MSL interpolates between
-//! neighboring mips, shortened to those endpoints when necessary.
+//! Apple9 filters explicit mip levels on a 1/64 grid. Only use the old
+//! limits word for endpoints the physical sampler can represent. Packed
+//! integer reads can also use exact endpoints independent of that grid.
 
 const LINEAR: u32 = 0xa1;
 // The old a2 tag said only that anisotropy was enabled. Never infer a
@@ -60,6 +60,103 @@ pub(super) fn valid(word: u32) -> bool {
         }
 }
 
+// A strict sampler's second word stores the two spatial filter bits
+// (point, linear, mag only, min only), then three 3-bit address modes
+// and a white-border bit. XOR clamp so old all-clamp cube samplers keep
+// their original 0/1 encoding. Alpha defaults to one on RG11B10_FLOAT.
+// Comparison samplers never take this path.
+const EXACT: u32 = 0x4e00_0000;
+
+/// Return the second slot word and the high half of metadata. If hardware
+/// limits are unavailable, split the two original f32 bounds across the
+/// spare 48 bits and the low 16 bits of the extended word. Its next byte
+/// carries the same mip and anisotropy code as an ordinary limits word.
+pub fn native_words(
+    filter: u32,
+    anisotropy: u32,
+    min: f32,
+    max: f32,
+    address: [u32; 3],
+    white: bool,
+) -> (u64, u32) {
+    let limits = limits(filter, anisotropy, min, max);
+    if filter & 0x80 != 0 {
+        return (0, limits.unwrap_or(0));
+    }
+    let mode = match filter {
+        0 | 4 | 0x10 | 0x14 => NEAREST,
+        1 | 5 | 0x11 | 0x15 => LINEAR,
+        0x55 if anisotropy == 1 => LINEAR,
+        0x55 if matches!(anisotropy, 2 | 4 | 8 | 16) => ANISOTROPIC_BASE + anisotropy,
+        _ => return (0, 0),
+    };
+    if !min.is_finite()
+        || !max.is_finite()
+        || min > max
+        || address.iter().any(|a| !(1..=5).contains(a))
+    {
+        return (0, 0);
+    }
+    let mut spatial = match filter & 0x14 {
+        0 => 0,
+        0x14 => 1,
+        4 => 2,
+        _ => 3,
+    };
+    for (i, a) in address.into_iter().enumerate() {
+        spatial |= u64::from(a ^ 3) << (2 + 3 * i);
+    }
+    spatial |= u64::from(white && address.contains(&4)) << 11;
+    if let Some(limits) = limits {
+        return (spatial, limits);
+    }
+    let bounds = u64::from(min.to_bits()) << 16 | u64::from(max.to_bits()) << 48;
+    (
+        spatial | bounds,
+        EXACT | (mode << 16) | (max.to_bits() >> 16),
+    )
+}
+
+/// This tag is meaningful only for freshly linked sampler operands. Other
+/// shapes still have to satisfy their original hardware-only restrictions.
+pub fn exact(word: u32) -> bool {
+    word & 0xff00_0000 == EXACT
+}
+
+pub(super) fn valid_slot(spatial: u64, word: u32, comparison: bool) -> bool {
+    if word == 0 || comparison {
+        return spatial == 0 && (word == 0 || valid(word));
+    }
+    if spatial & 0xf000 != 0 {
+        return false;
+    }
+    let address: [u32; 3] = std::array::from_fn(|i| (((spatial >> (2 + i * 3)) & 7) as u32) ^ 3);
+    if address.iter().any(|a| !(1..=5).contains(a))
+        || (spatial & 0x800 != 0 && !address.contains(&4))
+    {
+        return false;
+    }
+    if !exact(word) {
+        return spatial < 4096 && spatial & 3 <= 1 && valid(word);
+    }
+    let min = f32::from_bits((spatial >> 16) as u32);
+    let max = f32::from_bits((word << 16) | (spatial >> 48) as u32);
+    let mode = (word >> 16) & 255;
+    let filter = match spatial & 3 {
+        0 => 0,
+        1 => 0x14,
+        2 => 4,
+        _ => 0x10,
+    };
+    let (filter, ratio) = match mode {
+        NEAREST => (filter, 1),
+        LINEAR => (filter | 1, 1),
+        m if filter == 0x14 && m > ANISOTROPIC_BASE => (0x55, m - ANISOTROPIC_BASE),
+        _ => return false,
+    };
+    native_words(filter, ratio, min, max, address, spatial & 0x800 != 0) == (spatial, word)
+}
+
 /// A legacy table is sufficient for a clamped instruction only if the
 /// description proves the exact isotropic, unrestricted linear-mip case.
 pub(super) fn full_linear(word: Option<u32>) -> bool {
@@ -69,6 +166,34 @@ pub(super) fn full_linear(word: Option<u32>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_addressing_and_exact_endpoints_are_independent_of_hardware_clamps() {
+        for filter in [0, 1, 4, 5, 0x10, 0x11, 0x14, 0x15, 0x55] {
+            for address in [[3; 3], [1, 2, 5], [4, 3, 4]] {
+                for (lo, hi) in [
+                    (-f32::MAX, f32::MAX),
+                    (0.125, 1.75),
+                    (0.123, 1.123),
+                    (-2., -1.),
+                ] {
+                    let (spatial, word) = native_words(filter, 8, lo, hi, address, true);
+                    assert!(valid_slot(spatial, word, false));
+                    assert_eq!(exact(word), limits(filter, 8, lo, hi).is_none());
+                    for (i, a) in address.iter().enumerate() {
+                        assert_eq!(((spatial >> (2 + 3 * i)) & 7) ^ 3, u64::from(*a));
+                    }
+                    assert_eq!(spatial & 2048 != 0, address.contains(&4));
+                    assert!(!valid_slot(spatial | 4096, word, false));
+                    if exact(word) {
+                        assert_eq!((spatial >> 16) as u32, lo.to_bits());
+                        assert_eq!((word << 16) | (spatial >> 48) as u32, hi.to_bits());
+                        assert!(!valid_slot(spatial, word, true));
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn sampler_limits_do_not_round_or_infer_missing_bits() {
