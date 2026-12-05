@@ -19,7 +19,9 @@ type Texture = Retained<ProtocolObject<dyn MTLTexture>>;
 struct Gpu {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     pipelines: PipelineCache,
-    tools: MetalToolchain,
+    // A cache-only readback can create the device and submit work without
+    // discovering the offline producer.
+    tools: std::sync::LazyLock<MetalToolchain>,
     files: toolchain::Scratch,
 }
 
@@ -39,7 +41,9 @@ impl Gpu {
         Self {
             device,
             pipelines,
-            tools: MetalToolchain::discover(MetalTarget::macos(26, 0)).unwrap(),
+            tools: std::sync::LazyLock::new(|| {
+                MetalToolchain::discover(MetalTarget::macos(26, 0)).unwrap()
+            }),
             files: toolchain::Scratch::new().unwrap(),
         }
     }
