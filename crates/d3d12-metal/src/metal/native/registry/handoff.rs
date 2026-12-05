@@ -247,7 +247,10 @@ impl Pins {
                 && !a.counter
                 && !a.globally_coherent
                 && !a.guarded_index()
-                && a.mip_guard.is_none()
+                // An unrelated SRV in the earlier dispatch can have
+                // its own mip proof. Its normal validation and failure
+                // reporting still run. It cannot supply either endpoint.
+                && (a.mip_guard.is_none() || (!candidate && a.class == Class::Srv))
                 && c.axis == super::super::axis::Use::Ordinary
                 && matches!(
                     a.kind,
@@ -294,6 +297,9 @@ impl Pins {
         let Some(op) = self.dispatch.as_mut().and_then(|s| s.images.as_mut()) else {
             return;
         };
+        if c.access.mip_guard.is_some() {
+            return;
+        }
         let View::Texture {
             whole_image: Some(image),
             depth: false,
