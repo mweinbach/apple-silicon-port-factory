@@ -65,8 +65,8 @@ fn schedule(order: &[usize], loops: &cfg::Loops, count: usize) -> Vec<usize> {
     result
 }
 
-/// Only the gradient itself may run on a lane that skipped this block.
-/// Keep the ordinary instructions on either side in their original order.
+/// Only the collective itself runs outside the source block mask. Keep
+/// the ordinary instructions on either side in their original order.
 pub(in super::super) fn flush_active(out: &mut String, body: &mut String) {
     if !body.is_empty() {
         out.push_str("if (pf_live) {\n");
@@ -101,23 +101,42 @@ fn lane_loop(
     (regions.emitted == *members).then_some((regions.text, exit))
 }
 
-/// Every lane reaches the widened sites with its quad. A parked lane
-/// retains its pending destination (or the return sentinel) and can still
-/// supply pixel inputs. Only live lanes execute source transfers, including
-/// the simultaneous phi copies.
-pub(in super::super) fn write_quads(
+pub(in super::super) struct MaskedSchedule {
+    order: Vec<usize>,
+    loops: cfg::Loops,
+    joins: Vec<Option<usize>>,
+}
+
+pub(in super::super) fn masked_schedule(ir: &Shader) -> Result<MaskedSchedule> {
+    let order = cfg::order(&ir.blocks)?;
+    let pred = cfg::predecessors(&ir.blocks)?;
+    let loops = cfg::natural_loops(&ir.blocks, &order, &pred)
+        .ok_or_else(|| unsupported("masked operations require reducible, bounded loop nesting"))?;
+    let joins = cfg::joins(&ir.blocks, &pred);
+    check_loop_masks(ir, &loops, &joins)?;
+    Ok(MaskedSchedule {
+        order: schedule(&order, &loops, ir.blocks.len()),
+        loops,
+        joins,
+    })
+}
+
+/// Every lane follows the same lexical loops until the last member of
+/// its collective leaves. A parked lane retains its destination (or the
+/// return sentinel) and can still supply pixel inputs or vote on a fault.
+/// Only live lanes execute source transfers, including simultaneous phis.
+pub(in super::super) fn write_masked(
     out: &mut String,
     ir: &Shader,
     blocks: &[String],
     exit: &str,
+    vote: Option<crate::native_dxil::indexed_raw::Vote>,
 ) -> Result<()> {
-    let order = cfg::order(&ir.blocks)?;
-    let pred = cfg::predecessors(&ir.blocks)?;
-    let loops = cfg::natural_loops(&ir.blocks, &order, &pred)
-        .ok_or_else(|| unsupported("masked gradients require reducible, bounded loop nesting"))?;
-    let joins = cfg::joins(&ir.blocks, &pred);
-    check_loop_masks(ir, &loops, &joins)?;
-    let order = schedule(&order, &loops, blocks.len());
+    let MaskedSchedule {
+        order,
+        loops,
+        joins,
+    } = masked_schedule(ir)?;
     let mut ends = Vec::new();
     indented(out, "uint block_id = 0u;", 1);
     let mut i = 0;
@@ -125,15 +144,20 @@ pub(in super::super) fn write_quads(
         let mut next = i + 1;
         let mut local = None;
         if let Some(members) = loops.get(&b) {
-            local = lane_loop(ir, blocks, &joins, &loops, b);
+            // A compute guard may insert a collective even at an ordinary
+            // buffer load. Keep its lexical loop and every parked voter.
+            if vote.is_none() {
+                local = lane_loop(ir, blocks, &joins, &loops, b);
+            }
             if local.is_some() {
                 next = i + members.len();
             } else {
-                indented(
-                    out,
-                    &format!("while (quad_any(block_id == {b}u)) {{"),
-                    1 + ends.len(),
-                );
+                let test = format!("block_id == {b}u");
+                let running = match vote {
+                    Some(v) => v.any(&test),
+                    None => format!("quad_any({test})"),
+                };
+                indented(out, &format!("while ({running}) {{"), 1 + ends.len());
                 ends.push(i + members.len());
             }
         }
@@ -282,7 +306,7 @@ mod tests {
             .collect();
         let check = |ir: &Shader, guarded| -> Result<()> {
             let mut msl = String::new();
-            write_quads(&mut msl, ir, &blocks, "return;")?;
+            write_masked(&mut msl, ir, &blocks, "return;", None)?;
             for block in &blocks {
                 assert_eq!(msl.matches(block).count(), 1, "{msl}");
             }

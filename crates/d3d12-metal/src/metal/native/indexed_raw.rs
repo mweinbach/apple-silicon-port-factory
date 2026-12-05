@@ -126,7 +126,7 @@ impl Arguments {
         let mut views = Vec::new();
         let mut denied = Vec::new();
         if let Some(reads) = live.raw_reads(*heap, *table, a, keep)? {
-            let disjoint = aliases.disjoint_buffer_reads();
+            let disjoint = aliases.disjoint_buffer_reads(check.raw_read_mode());
             pages.resize(count.div_ceil(32) as usize, Page::default());
             for (i, read) in reads {
                 let page = &mut pages[(i / 32) as usize];

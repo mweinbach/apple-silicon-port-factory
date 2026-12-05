@@ -3,6 +3,8 @@ use super::*;
 use ir::{Inst, Op};
 
 const SHADER: &[u8] = include_bytes!("../fixtures/indexed_raw.dxil");
+const WAVE: &[u8] = include_bytes!("../fixtures/indexed_wave.dxil");
+const GROUP: &[u8] = include_bytes!("../fixtures/indexed_group.dxil");
 
 fn layout(count: u32) -> std::sync::Arc<RootSignature> {
     root(vec![
@@ -51,7 +53,7 @@ fn retain_the_interval_and_check_the_actual_load() {
                 assert!(
                     bounds
                         < t.msl
-                            .find("if (!pf_raw_view(pf_raw, relative, view))")
+                            .find("denied = !pf_raw_view(pf_raw, relative, pf_selected)")
                             .unwrap()
                 );
                 assert!(bounds < t.msl.find(&format!("4ul + ulong(v{v} - 7u)")).unwrap());
@@ -61,8 +63,8 @@ fn retain_the_interval_and_check_the_actual_load() {
 }
 
 #[test]
-fn query_barrier_and_wave_consumers_keep_full_admission() {
-    for op in [72, 80, 110] {
+fn query_barrier_and_quad_consumers_keep_full_admission() {
+    for op in [72, 80, 122, 244, 245, 246] {
         let mut ir = imported(SHADER);
         let mut plan = verify::check(&ir, Some(&layout(65))).unwrap();
         // Exercise the proof on the checked handle map, changing only the
@@ -88,6 +90,48 @@ fn query_barrier_and_wave_consumers_keep_full_admission() {
     }
 }
 
+#[test]
+fn parked_lanes_vote_in_loops_before_the_next_source_instruction() {
+    let opts = CompileOptions::default();
+    let rs = layout(65);
+    for (bytes, any) in [
+        (WAVE, "simd_any("),
+        (GROUP, "pf_group_any(&pf_vote, local_index, "),
+    ] {
+        let req = CompileRequest::new(bytes, Some(&rs), &opts);
+        for t in [
+            translate(&req).unwrap(),
+            translate_unoptimized(&req).unwrap(),
+        ] {
+            assert!(guard::contract(&t.access).unwrap().is_some());
+            let s = &t.msl;
+            assert!(s.contains(&format!("while ({any}block_id == ")));
+            let check = s.find("denied = !pf_raw_view").unwrap();
+            let stop = s.find(&format!("if ({any}denied)) return;")).unwrap();
+            let load = s.find("device uint* p = pf_selected.data").unwrap();
+            assert!(check < stop && stop < load);
+            assert!(s[stop..load].contains("if (pf_live)"));
+        }
+    }
+}
+
+#[test]
+fn group_synchronization_and_exhausted_shared_storage_keep_full_admission() {
+    let mut ir = imported(GROUP);
+    let mut plan = verify::check(&ir, Some(&layout(65))).unwrap();
+    plan.memory.group_sync = true;
+    guard::derive(&ir, &mut plan);
+    assert!(plan.access.iter().all(|a| !a.guarded_raw));
+    plan.memory.group_sync = false;
+    ir.globals
+        .values_mut()
+        .find(|g| g.initial.is_none())
+        .unwrap()
+        .words = 8192;
+    guard::derive(&ir, &mut plan);
+    assert!(plan.access.iter().all(|a| !a.guarded_raw));
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 #[ignore = "requires the Xcode Metal tools and both SDKs"]
@@ -97,9 +141,9 @@ fn compile_indexed_raw_libraries() {
     let opts = CompileOptions::default();
     for target in [MetalTarget::macos(27, 0), MetalTarget::ios(26, 0)] {
         let tools = MetalToolchain::discover(target).unwrap();
-        for count in [1, 65] {
+        for (bytes, count) in [(SHADER, 1), (SHADER, 65), (WAVE, 65), (GROUP, 65)] {
             let rs = layout(count);
-            let t = translate(&CompileRequest::new(SHADER, Some(&rs), &opts)).unwrap();
+            let t = translate(&CompileRequest::new(bytes, Some(&rs), &opts)).unwrap();
             assert!(guard::contract(&t.access).unwrap().is_some());
             tools.compile(&t.msl).unwrap();
         }

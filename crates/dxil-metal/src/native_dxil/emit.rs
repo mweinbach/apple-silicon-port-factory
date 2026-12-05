@@ -11,6 +11,10 @@ use std::fmt::Write;
 mod flow;
 mod gradients;
 
+pub(super) fn can_mask(ir: &Shader) -> bool {
+    flow::masked_schedule(ir).is_ok()
+}
+
 const HEADER: &str = r#"#include <metal_stdlib>
 using namespace metal;
 #pragma clang fp contract(off)
@@ -102,7 +106,7 @@ pub(super) fn source_with_gradients(
         super::mip::declaration(&mut s, r)?;
         "pf_arguments"
     } else if indexed_raw.is_some() {
-        super::indexed_raw::declaration(&mut s);
+        super::indexed_raw::declaration(&mut s, ir);
         "pf_arguments"
     } else if inactive.is_some() {
         super::inactive::declaration(&mut s);
@@ -135,7 +139,7 @@ pub(super) fn source_with_gradients(
         body(&mut s, ir, plan, &super::inactive::exit())?;
     } else {
         if let Some(r) = indexed_raw {
-            super::indexed_raw::prologue(&mut s, r);
+            super::indexed_raw::prologue(&mut s, ir, r);
         }
         body(&mut s, ir, plan, "return;")?;
     }
@@ -190,15 +194,17 @@ pub(super) fn body_with(
     // undefined edge copy without the same proof on the final graph.
     let guards = super::guards::verify(ir)?;
     let gradients = gradients::lower(ir, plan)?;
-    let masked = gradients.values().any(|site| site.info.masked);
+    let indexed = plan.access.iter().any(|a| a.guarded_raw);
+    let vote = indexed.then(|| super::indexed_raw::Vote::for_shader(ir)).flatten();
+    let masked = vote.is_some() || gradients.values().any(|site| site.info.masked);
     let mut sites = Vec::with_capacity(gradients.len());
     super::texture::gather_declarations(s, ir, plan);
     let mut blocks = Vec::new();
     let mut split = None;
     for (n, b) in ir.blocks.iter().enumerate() {
-        let mut quad = String::new();
+        let mut collective = String::new();
         let mut text = String::new();
-        let comment = if masked { &mut quad } else { &mut text };
+        let comment = if masked { &mut collective } else { &mut text };
         writeln!(comment, "// block {n}").unwrap();
         for (index, i) in b.code.iter().enumerate() {
             if plan.memory.masked_sync == Some((n, index)) {
@@ -247,12 +253,23 @@ pub(super) fn body_with(
                 if let Some(site) = gradients.get(&id) {
                     sites.push(site.info);
                     if site.info.masked {
-                        flow::flush_active(&mut quad, &mut text);
-                        quad.push_str(&site.code);
+                        flow::flush_active(&mut collective, &mut text);
+                        collective.push_str(&site.code);
                     } else {
                         text.push_str(&site.code);
                     }
                     continue;
+                }
+            }
+            if indexed {
+                if let Some(a) = super::indexed_raw::selection(plan, i) {
+                    let dst = if vote.is_some() {
+                        flow::flush_active(&mut collective, &mut text);
+                        &mut collective
+                    } else {
+                        &mut text
+                    };
+                    super::indexed_raw::select(dst, a, vote)?;
                 }
             }
             let guard = guards.store_condition(i);
@@ -266,14 +283,14 @@ pub(super) fn body_with(
             }
         }
         if masked {
-            flow::flush_active(&mut quad, &mut text);
-            blocks.push(quad);
+            flow::flush_active(&mut collective, &mut text);
+            blocks.push(collective);
         } else {
             blocks.push(text);
         }
     }
     if masked {
-        flow::write_quads(s, ir, &blocks, exit)?;
+        flow::write_masked(s, ir, &blocks, exit, vote)?;
         return Ok((ControlFlow::Scoped, sites));
     }
     let convergent = plan.memory.group_sync || super::graphics::uses_derivatives(ir);
@@ -590,7 +607,7 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
             let r = resource(0);
             writeln!(s, "  {{ // {} buffer", i.loc).unwrap();
             if r.guarded_raw {
-                super::indexed_raw::load(s, r)?;
+                s.push_str("    device uint* p = pf_selected.data;\n    ulong size = pf_selected.bytes;\n");
             } else {
                 bound_buffer(s, plan, r)?;
             }
