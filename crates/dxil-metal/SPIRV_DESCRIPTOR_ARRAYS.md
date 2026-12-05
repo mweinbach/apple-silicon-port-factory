@@ -27,6 +27,12 @@ usual meaning. The array lowering needs no hidden vertex slots.
   resource IDs. Create samplers with argument buffer support. Both halves of
   a combined descriptor use the same logical table of pairs. Distinct image
   and sampler operands retain their own indices.
+* A `storage_texture` table requires the reflected view dimension, array
+  shape, exact typed pixel format and read/write usage. Bind a compatible
+  view for every element. Tables sharing a Metal image type can require
+  the union of their access flags. Formatless storage arrays, storage image
+  atomics and arbitrary storage image function parameters are outside this
+  contract. The encoder checks a defined subset of Metal pixel formats.
 * Provide every active source binding once. Fixed tables require at least the
   specialized count. Runtime tables use the actual allocation, bounded by
   the declared layout count. Every accessible entry must be valid, including
@@ -63,6 +69,11 @@ It checks all replacements and keeps the recorded addresses stable. Add
 the latest allocations with `add_residency`, commit and use the residency
 set, and keep all resources, heaps and the snapshot alive through GPU
 completion. Allocate separate snapshots for overlapping submissions.
+For texture views the encoder follows the parent chain to the backing
+allocation. The table still contains the resource ID of the selected view.
+Use trusted artifacts. The reader cross-checks stage identity, slots,
+resource shapes and length fields with binding reflection. The requirement
+itself supplies the counts and the source decoration IDs.
 These helpers operate on already resolved Metal resources. They do not
 intercept Vulkan descriptor writes, resolve dynamic offsets, implement
 updates racing execution, or certify compatibility with other requirements.
@@ -78,6 +89,13 @@ inside a descriptor array uses the member subscript as a descriptor index.
 The lowering checks the generated size layout, selected entry's actual
 buffer slot, pointee, guard and access chain before using the descriptor's
 own byte length for this check. Ordinary buffer bounds policy is unchanged.
+
+For indexed fetches, reads and stores the SPIR-V reader needs the selected
+image type. The lowering passes operands through typed helpers, including
+the original image operand mask. After import it checks the caller's
+selection against the source binding and reconnects the helper to that
+global array in the validated IR. This preserves the address of stores
+and lets the Metal writer recover the storage access qualifier.
 
 ## Specifications
 
@@ -102,7 +120,8 @@ run the authored cases from the repository root.
 ```sh
 CARGO_BUILD_JOBS=2 MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 \
 cargo test --locked -p dxil-metal --lib --target aarch64-apple-darwin -- \
-  extensions::arrays::tests independent_indices_and_cached_tables scalar_records_and_per_descriptor_lengths \
+  extensions::arrays::tests independent_indices_and_cached_tables \
+  scalar_records_and_per_descriptor_lengths indexed_fetch_storage_read_and_write \
   --include-ignored --nocapture --test-threads=1
 ```
 
@@ -121,6 +140,12 @@ Additional out-of-range **data** probes check the explicit Metal policies
 ReadZeroSkipWrite and Restrict. They establish no Vulkan result for an
 undefined source access. The tests never dispatch an invalid descriptor
 index.
+
+The image test selects a constant and a lane-dependent sampled image,
+reads a different storage image, queries dimensions and writes a result
+row. Both optimization settings check every texel in both images on the
+M3 Ultra, including untouched rows. A texture view exercises residency.
+Wrong usage and format are rejected before encoding.
 
 ## Original stage readbacks
 

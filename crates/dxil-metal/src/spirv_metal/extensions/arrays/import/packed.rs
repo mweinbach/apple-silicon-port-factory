@@ -143,22 +143,7 @@ pub(super) fn lower(
     let mut emitted = BTreeSet::new();
     let mut accesses = BTreeMap::new();
     for (_, op, w) in instructions(words) {
-        if !annotated
-            && matches!(
-                op,
-                Some(
-                    Op::TypeVoid
-                        | Op::TypeInt
-                        | Op::TypeFloat
-                        | Op::TypeBool
-                        | Op::TypeStruct
-                        | Op::TypeSampler
-                        | Op::TypeFunction
-                        | Op::TypeAccelerationStructureKHR
-                        | Op::TypeRayQueryKHR
-                )
-            )
-        {
+        if !annotated && op.is_some_and(Op::is_type) {
             for f in fields.values() {
                 for i in 0..f.lanes {
                     out.push(Op::MemberDecorate, &[f.repr, i, D::Offset as u32, 4 * i])?;

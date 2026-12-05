@@ -62,9 +62,77 @@ pub enum Element {
         sample: String,
         multisampled: bool,
     },
+    StorageTexture {
+        dimension: String,
+        arrayed: bool,
+        format: String,
+        read: bool,
+        write: bool,
+    },
     Sampler {
         comparison: bool,
     },
+}
+
+impl Element {
+    fn matches_binding(&self, r: &serde_json::Value) -> bool {
+        match self {
+            Self::Uniform {
+                min_bytes,
+                alignment,
+            }
+            | Self::Storage {
+                min_bytes,
+                alignment,
+            } => {
+                let class = if matches!(self, Self::Uniform { .. }) {
+                    r["class"] == "Cbv" && r["write"] == false && r["atomic"] == false
+                } else {
+                    r["class"] == "Srv" || r["class"] == "Uav"
+                };
+                class
+                    && r["image"].is_null()
+                    && r["min_bytes"] == *min_bytes
+                    && r["alignment"] == *alignment
+                    && alignment.is_power_of_two()
+            }
+            Self::Sampler { comparison } => {
+                r["class"] == "Sampler" && r["comparison"] == *comparison
+            }
+            Self::Texture {
+                dimension,
+                arrayed,
+                sample,
+                multisampled,
+            } => {
+                r["class"] == "Srv"
+                    && r["dimension"] == *dimension
+                    && r["arrayed"] == *arrayed
+                    && r["multisampled"] == *multisampled
+                    && if sample == "Depth" {
+                        r["image"] == "depth"
+                    } else {
+                        r["image"] == "sampled" && r["sample_type"] == *sample
+                    }
+            }
+            Self::StorageTexture {
+                dimension,
+                arrayed,
+                format,
+                read,
+                write,
+            } => {
+                r["class"] == (if *write { "Uav" } else { "Srv" })
+                    && r["image"] == "storage"
+                    && r["dimension"] == *dimension
+                    && r["arrayed"] == *arrayed
+                    && r["format"] == *format
+                    && r["loadable"] == *read
+                    && r["storable"] == *write
+                    && r["atomic_capable"] == false
+            }
+        }
+    }
 }
 
 impl Table {
@@ -86,12 +154,23 @@ impl Table {
             MetalBindingType::Texture {
                 dimension,
                 arrayed,
+                class: ImageClass::Storage { format, access },
+            } => Element::StorageTexture {
+                dimension: format!("{dimension:?}"),
+                arrayed,
+                format: format!("{format:?}"),
+                read: access.contains(naga::StorageAccess::LOAD),
+                write: access.contains(naga::StorageAccess::STORE),
+            },
+            MetalBindingType::Texture {
+                dimension,
+                arrayed,
                 class,
             } => {
                 let (sample, multisampled) = match class {
                     ImageClass::Sampled { kind, multi } => (format!("{kind:?}"), multi),
                     ImageClass::Depth { multi } => ("Depth".into(), multi),
-                    ImageClass::Storage { format, .. } => (format!("{format:?}"), false),
+                    ImageClass::Storage { .. } => unreachable!(),
                     ImageClass::External => return Err(invalid("external texture")),
                 };
                 Element::Texture {
@@ -162,6 +241,8 @@ impl DescriptorArrays {
     }
 
     /// Also works on a library reopened by artifact key, without source or tools.
+    /// Check agreement with the stage interface. The artifact must be trusted,
+    /// including the descriptor counts, and other requirements still apply.
     pub fn from_reflection(reflection: &ShaderReflection) -> Result<Self, Error> {
         let json: serde_json::Value = serde_json::from_str(&reflection.json).map_err(invalid)?;
         let value = json["requirements"][REQUIREMENT]
@@ -169,9 +250,46 @@ impl DescriptorArrays {
             .ok_or_else(|| invalid("missing descriptor array contract"))?;
         let result: Self = serde_json::from_str(value).map_err(invalid)?;
         result.check_tables()?;
+        if json["stage"] != format!("{:?}", reflection.stage)
+            || json["metal_function"] != reflection.function_name
+            || (!result.tables.is_empty() && json["binding_abi"] != "direct-metal-arrays-v1")
+        {
+            return Err(invalid("descriptor array stage or ABI mismatch"));
+        }
         let active = json["bindings"]
             .as_array()
             .ok_or_else(|| invalid("missing reflected bindings"))?;
+        let mut buffers = BTreeSet::new();
+        for slot in [&json["push_constant_buffer"], &json["sizes_buffer"]]
+            .into_iter()
+            .filter(|s| !s.is_null())
+            .chain(
+                active
+                    .iter()
+                    .filter(|r| r["metal"] == "buffer")
+                    .map(|r| &r["index"]),
+            )
+        {
+            if !slot.as_u64().is_some_and(|n| n < 31 && buffers.insert(n)) {
+                return Err(invalid("invalid or overlapping reflected buffer slots"));
+            }
+        }
+        let mut sizes = BTreeSet::new();
+        for r in active.iter().filter(|r| !r["size_index"].is_null()) {
+            let i = r["size_index"]
+                .as_u64()
+                .ok_or_else(|| invalid("invalid size index"))?;
+            let count = if r["descriptor_array"] == true { 2 } else { 1 };
+            let end = i
+                .checked_add(count)
+                .ok_or_else(|| invalid("size index overflow"))?;
+            if json["sizes_buffer"].is_null()
+                || json["sizes_word_count"].as_u64().is_none_or(|n| end > n)
+                || !(i..end).all(|k| sizes.insert(k))
+            {
+                return Err(invalid("overlapping or out-of-range buffer size fields"));
+            }
+        }
         if active
             .iter()
             .filter(|r| r["descriptor_array"] == true)
@@ -188,15 +306,12 @@ impl DescriptorArrays {
                     && r["set"] == t.set
                     && r["binding"] == t.binding
                     && r["combined"].as_bool().unwrap_or(false) == t.combined
+                    && t.element.matches_binding(r)
                     && match t.lengths {
                         Some(a) => {
                             r["size_index"] == a.size_word
                                 && r["array_offset"] == a.offset
                                 && r["array_stride"] == a.stride
-                                && json["sizes_word_count"]
-                                    .as_u64()
-                                    .is_some_and(|n| u64::from(a.size_word) + 2 <= n)
-                                && json["sizes_buffer"].is_u64()
                         }
                         None => r["size_index"].is_null(),
                     }
