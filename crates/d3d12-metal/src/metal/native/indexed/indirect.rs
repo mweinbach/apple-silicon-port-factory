@@ -119,7 +119,7 @@ impl Batch {
             let dimensions = unsafe { sizes.add(i).read_volatile() };
             for (n, d) in dirs.iter().enumerate() {
                 let status = unsafe { reports.add(i * dirs.len() + n).read_volatile() };
-                let reg = result(dimensions, status).map_err(|e| {
+                let reg = result(dimensions, status, d.reads()).map_err(|e| {
                     format!("native compute {:032x} indirect command {i}: {e}", d.key)
                 })?;
                 if let Some(reg) = reg {
@@ -131,7 +131,7 @@ impl Batch {
     }
 }
 
-fn result(dimensions: Dimensions, status: Status) -> Result<Option<u32>, String> {
+fn result(dimensions: Dimensions, status: Status, reads: u32) -> Result<Option<u32>, String> {
     // D3D12 Dispatch permits at most 65535 groups on each axis.
     if dimensions.iter().any(|&n| n > 65535) {
         return Err(format!(
@@ -147,24 +147,30 @@ fn result(dimensions: Dimensions, status: Status) -> Result<Option<u32>, String>
             ))
         };
     }
-    failed_register(status)
+    failed_register(status, reads)
 }
 
 #[test]
 fn only_proved_empty_work_can_lack_a_report() {
     use super::{FAILED, STARTED};
+    use dxil_metal::native_dxil::indexed::heap::LIVE_READ;
+    assert!(result([0; 3], [LIVE_READ, 0], LIVE_READ).is_err());
+    assert_eq!(
+        result([1; 3], [STARTED | LIVE_READ, 0], LIVE_READ).unwrap(),
+        None
+    );
     for empty in [[0; 3], [0, 1, 1], [65535, 0, 1], [1, 1, 0]] {
-        assert_eq!(result(empty, [0; 2]).unwrap(), None);
+        assert_eq!(result(empty, [0; 2], 0).unwrap(), None);
         for status in [[STARTED, 0], [STARTED | FAILED, 0], [0, 1]] {
-            assert!(result(empty, status).is_err());
+            assert!(result(empty, status, 0).is_err());
         }
     }
     for missing in [[u32::MAX; 3], [0, u32::MAX, 0], [1, 65536, 1]] {
         for status in [[0; 2], [STARTED, 0]] {
-            assert!(result(missing, status).is_err());
+            assert!(result(missing, status, 0).is_err());
         }
     }
-    assert!(result([1; 3], [0; 2]).is_err());
-    assert_eq!(result([1; 3], [STARTED, 0]).unwrap(), None);
-    assert_eq!(result([1; 3], [STARTED | FAILED, 19]).unwrap(), Some(19));
+    assert!(result([1; 3], [0; 2], 0).is_err());
+    assert_eq!(result([1; 3], [STARTED, 0], 0).unwrap(), None);
+    assert_eq!(result([1; 3], [STARTED | FAILED, 19], 0).unwrap(), Some(19));
 }

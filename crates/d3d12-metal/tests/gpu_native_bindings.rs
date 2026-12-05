@@ -56,6 +56,8 @@ mod inactive;
 mod indexed_raw;
 #[path = "gpu_native_bindings/indexed_texture.rs"]
 mod indexed_texture;
+#[path = "gpu_native_bindings/indexed_volume.rs"]
+mod indexed_volume;
 #[path = "gpu_native_bindings/indexed_draw.rs"]
 mod indexed_draw;
 #[path = "gpu_native_bindings/mip.rs"]

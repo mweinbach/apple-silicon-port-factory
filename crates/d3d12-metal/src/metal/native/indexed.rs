@@ -34,8 +34,8 @@ pub(in crate::metal) struct Arguments {
 }
 
 // The checked compiler contract puts raw first and proves all marked
-// texture rows share a table, rebasing, kind and upper bound. The lowest
-// register covers them all. Recording checks each original root mapping.
+// texture rows share the same table and rebasing or the direct heap.
+// Recording checks each original root mapping.
 fn directories(checks: &[Check]) -> impl Iterator<Item = &Check> + Clone {
     [
         checks.iter().find(|c| c.access.guarded_raw),
@@ -51,8 +51,10 @@ fn directories(checks: &[Check]) -> impl Iterator<Item = &Check> + Clone {
 fn layout(group: &Group, checks: &[Check], root: u64) -> Result<(usize, usize), String> {
     let dirs = directories(checks);
     let check = dirs.clone().next().ok_or("missing indexed SRV table")?;
-    let Binding::Table { offset, .. } = check.access.binding else {
-        return Err("expected an indexed SRV table".into());
+    let offset = match check.access.binding {
+        Binding::Table { offset, .. } => offset,
+        Binding::Heap { .. } if check.access.guarded_heap() => 0,
+        _ => return Err("expected an indexed SRV table or checked heap".into()),
     };
     if root == 0
         || !matches!(group.kind, GroupKind::Compute | GroupKind::IndirectCompute)
@@ -96,16 +98,24 @@ struct Directory {
     stage: dxil_metal::ShaderStage,
     kind: &'static str,
     key: u128,
-    space: u32,
-    register: u32,
+    location: Location,
     count: u32,
-    index: u32,
+}
+
+enum Location {
+    Table {
+        space: u32,
+        register: u32,
+        index: u32,
+    },
+    Heap,
 }
 
 struct Packed {
     buffer: Shared,
     views: u64,
     denied: Arc<Vec<(u32, &'static str)>>,
+    reads: u32,
 }
 
 // The queue exclusively owns the recording claim while publishing. A
@@ -147,7 +157,7 @@ impl guarded::Report for Report {
         }
         for (i, d) in self.directories.iter().enumerate() {
             let report = status(&self.arguments.buffer, self.arguments.status_offset(i));
-            if let Some(reg) = failed_register(report)
+            if let Some(reg) = failed_register(report, d.reads())
                 .map_err(|e| format!("native compute {:032x}: {e}", d.key))?
             {
                 return Err(d.failure(reg));
@@ -158,13 +168,23 @@ impl guarded::Report for Report {
 }
 
 impl Directory {
+    fn reads(&self) -> u32 {
+        match self.location {
+            Location::Heap => self.packed.as_ref().expect("managed heap directory").reads,
+            Location::Table { .. } => 0,
+        }
+    }
+
     fn dispatch(&self, root: u64, report: u64) -> Dispatch {
         let (pages, views) = self
             .packed
             .as_ref()
             .map_or((0, 0), |p| (p.buffer.0.gpuAddress(), p.views));
         Dispatch {
-            marker: MARKER,
+            marker: match self.location {
+                Location::Heap => u64::from(self.count),
+                Location::Table { .. } => MARKER,
+            },
             root,
             pages,
             views,
@@ -172,22 +192,40 @@ impl Directory {
         }
     }
 
+    fn reason(&self, i: u32) -> &'static str {
+        self.packed
+            .as_ref()
+            .and_then(|p| {
+                let n = p.denied.binary_search_by_key(&i, |&(n, _)| n).ok()?;
+                Some(p.denied[n].1)
+            })
+            .unwrap_or("no tracked compatible write")
+    }
+
     fn failure(&self, reg: u32) -> String {
-        let location = match reg.checked_sub(self.register).filter(|&i| i < self.count) {
+        let Location::Table {
+            space,
+            register,
+            index,
+        } = self.location
+        else {
+            let why = if reg < self.count {
+                self.reason(reg)
+            } else {
+                "outside the bound heap"
+            };
+            return format!(
+                "native compute {:032x} rejected indexed texture SRV heap slot {reg} ({} entries): {why}",
+                self.key, self.count
+            );
+        };
+        let location = match reg.checked_sub(register).filter(|&i| i < self.count) {
             Some(i) => {
-                let why = self
-                    .packed
-                    .as_ref()
-                    .and_then(|p| {
-                        let n = p.denied.binary_search_by_key(&i, |&(n, _)| n).ok()?;
-                        Some(p.denied[n].1)
-                    })
-                    .unwrap_or("no tracked compatible write");
-                format!("table slot {}: {why}", self.index + i)
+                format!("table slot {}: {}", index + i, self.reason(i))
             }
             None => format!(
                 "outside the checked range starting at t{} ({} entries)",
-                self.register, self.count
+                register, self.count
             ),
         };
         format!(
@@ -195,15 +233,16 @@ impl Directory {
             format!("{:?}", self.stage).to_ascii_lowercase(),
             self.key,
             self.kind,
-            self.space
+            space
         )
     }
 }
 
-fn failed_register([flags, register]: Status) -> Result<Option<u32>, String> {
-    if flags == STARTED && register == 0 {
+fn failed_register([flags, register]: Status, reads: u32) -> Result<Option<u32>, String> {
+    // Only accept observations the published directory could have made.
+    if flags & !reads == STARTED && register == 0 {
         Ok(None)
-    } else if flags == (STARTED | FAILED) {
+    } else if flags & !reads == (STARTED | FAILED) {
         Ok(Some(register))
     } else {
         Err(format!(
@@ -282,6 +321,7 @@ fn pack<T: Copy>(
     pages: &[Page],
     views: &[T],
     denied: Arc<Vec<(u32, &'static str)>>,
+    reads: u32,
 ) -> Result<Packed, String> {
     let data = size_of_val(pages).next_multiple_of(align_of::<T>());
     let buffer = Shared::new(data + views.len().max(1) * size_of::<T>())?;
@@ -297,19 +337,25 @@ fn pack<T: Copy>(
         views: buffer.0.gpuAddress() + data as u64,
         buffer,
         denied,
+        reads,
     })
 }
 
 #[test]
 fn no_missing_or_ambiguous_report_can_pass() {
-    assert_eq!(failed_register([STARTED, 0]).unwrap(), None);
+    use dxil_metal::native_dxil::indexed::heap::{LIVE_READ, NULL_READ};
+    let both = LIVE_READ | NULL_READ;
+    assert_eq!(failed_register([STARTED, 0], 0).unwrap(), None);
+    assert_eq!(failed_register([STARTED | both, 0], both).unwrap(), None);
+    assert!(failed_register([STARTED | LIVE_READ, 0], NULL_READ).is_err());
+    assert!(failed_register([STARTED | NULL_READ, 0], 0).is_err());
     for register in [0, u32::MAX] {
         assert_eq!(
-            failed_register([STARTED | FAILED, register]).unwrap(),
+            failed_register([STARTED | FAILED | both, register], both).unwrap(),
             Some(register)
         );
     }
     for invalid in [[0, 0], [FAILED, 1], [STARTED, 7], [8, 0]] {
-        assert!(failed_register(invalid).is_err());
+        assert!(failed_register(invalid, both).is_err());
     }
 }

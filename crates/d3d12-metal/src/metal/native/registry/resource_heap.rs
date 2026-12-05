@@ -69,6 +69,13 @@ type IndexedWrite = Result<Option<(Generation, Slot)>, &'static str>;
 #[derive(PartialEq)]
 pub(in crate::metal::native) struct IndexedRange(Range<usize>);
 
+impl IndexedRange {
+    pub(in crate::metal::native) fn count(&self) -> u32 {
+        // The pinned heap has a u32 slot count in both cases.
+        (self.0.len() / STRIDE) as u32
+    }
+}
+
 impl Registry {
     pub(in crate::metal::native) fn managed_texture_null(
         &self,
@@ -158,11 +165,10 @@ impl Registry {
             let Source::Table { heap, table } = c.source else {
                 return Err(c.diagnostic("missing indexed SRV table".into()));
             };
-            let (base, slots) = self
-                .slot_range(heap, table, &c.access, c.required_slots, keep)
+            let slots = self
+                .indexed_bounds(heap, table, &c.access, c.required_slots, keep)
                 .map_err(|e| c.diagnostic(e))?;
-            let start = base + slots.start as usize * STRIDE;
-            let end = base + slots.end as usize * STRIDE;
+            let (start, end) = (slots.start, slots.end);
             // All rows sharing one directory have a common physical end.
             if let Some(r) = ranges.iter_mut().find(|r| r.end == end) {
                 r.start = r.start.min(start);
@@ -217,7 +223,9 @@ impl Registry {
             Origin::Null(null) => {
                 if covered && access.class == Class::Srv {
                     match access.kind {
-                        ResourceKind::Texture2d { .. } if !null.texture(access) => {
+                        ResourceKind::Texture2d { .. } | ResourceKind::Texture3d { .. }
+                            if !null.texture(access) =>
+                        {
                             return Err("incompatible indexed texture null");
                         }
                         ResourceKind::Raw if !matches!(null, Null::Raw) => {
@@ -325,6 +333,35 @@ impl Registry {
         Ok(Read::Raw(&p.owner, slot))
     }
 
+    // These bounds determine directory storage and which ordinary slots
+    // also need provenance. They never grant access to the interval.
+    fn indexed_bounds(
+        &self,
+        bound: BoundHeap,
+        table: u64,
+        access: &ResourceAccess,
+        required: u32,
+        keep: &mut Pins,
+    ) -> Result<Range<usize>, String> {
+        if access.guarded_heap() {
+            let heap = self.bound_heap(bound, heap_kind::CBV_SRV_UAV)?;
+            if table != bound.base || required != 0 || heap.count == 0 {
+                return Err("invalid direct directory extent".into());
+            }
+            heap.owner.pin(keep)?;
+            if !self.resource_heaps.contains(heap.cpu) {
+                return Err("direct directory requires a managed heap".into());
+            }
+            let end = (heap.count as usize)
+                .checked_mul(STRIDE)
+                .and_then(|bytes| heap.cpu.checked_add(bytes))
+                .ok_or("direct heap extent overflow")?;
+            return Ok(heap.cpu..end);
+        }
+        let (base, indices) = self.slot_range(bound, table, access, required, keep)?;
+        Ok(base + indices.start as usize * STRIDE..base + indices.end as usize * STRIDE)
+    }
+
     /// Only a managed heap can supply the per-slot proof. None requires
     /// ordinary admission of the complete interval, including holes.
     pub(in crate::metal::native) fn indexed_range(
@@ -334,13 +371,46 @@ impl Registry {
         access: &ResourceAccess,
         keep: &mut Pins,
     ) -> Result<Option<IndexedRange>, String> {
-        let (base, indices) = self.slot_range(bound, table, access, 0, keep)?;
-        let start = base + indices.start as usize * STRIDE;
-        let end = base + indices.end as usize * STRIDE;
+        let range = self.indexed_bounds(bound, table, access, 0, keep)?;
         Ok(self
             .resource_heaps
-            .contains(start)
-            .then_some(IndexedRange(start..end)))
+            .contains(range.start)
+            .then_some(IndexedRange(range)))
+    }
+
+    // A direct heap can contain unrelated, volatile descriptors of every
+    // class. Filter the sparse write log using only immutable facts under
+    // the registry lock. Read destination bytes only for volume candidates.
+    // Missing, failed, retired and unrelated publications stay holes.
+    fn volume_candidate(&self, write: Result<(&Write, &Entry), &'static str>) -> bool {
+        let Ok((
+            Write {
+                class: Class::Srv,
+                origin,
+                ..
+            },
+            bytes,
+        )) = write
+        else {
+            return false;
+        };
+        match *origin {
+            Origin::Null(Null::Texture3d(_)) => true,
+            Origin::View(generation) => {
+                let key = (Class::Srv, super::super::views::slot(*bytes));
+                self.publication(key, Some(generation), "missing volume")
+                    .is_ok_and(|p| {
+                        matches!(
+                            p.fact,
+                            Fact::View(Ok(View::Texture {
+                                ty: objc2_metal::MTLTextureType::Type3D,
+                                ..
+                            }))
+                        )
+                    })
+            }
+            _ => false,
+        }
     }
 
     pub(in crate::metal::native) fn indexed_writes<'a>(
@@ -352,6 +422,7 @@ impl Registry {
         let mut last_texture_null = None;
         self.resource_heaps
             .written(start, range.0.end)
+            .filter(move |&(_, w)| !access.guarded_heap() || self.volume_candidate(w))
             .map(move |(addr, w)| {
                 let index = ((addr - start) / STRIDE) as u32;
                 (

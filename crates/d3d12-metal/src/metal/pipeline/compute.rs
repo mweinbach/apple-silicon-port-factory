@@ -259,6 +259,7 @@ impl ComputePipeline {
     /// returned Metal PSO for per-encoder bind tracking across shared pipelines.
     #[inline(always)]
     pub fn active_pso_with_gen(&self) -> Result<(PsoRef<'_, MtlComputePipeline>, u64), String> {
+        crate::metal::native::axis::check_heap_pipeline(self)?;
         let Some(ref spec) = self.tbuf_spec else {
             return Ok((PsoRef::Borrowed(&self.pso), 0));
         };
