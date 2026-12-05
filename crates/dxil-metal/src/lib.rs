@@ -51,7 +51,7 @@ pub mod vulkan_shader;
 mod wire;
 
 pub use cache::{BackendKind, CacheConfig, CacheStats, LinkedStages, MeshStages, ShaderCache, ShaderPipeline, StageVariants};
-pub use fragment::{FragmentComponent, FragmentDepth, FragmentOutputs, FragmentTarget, FragmentTargets};
+pub use fragment::{FragmentComponent, FragmentDepth, FragmentOutputs, FragmentProjection, FragmentTarget, FragmentTargets};
 pub use native::{translate_native, NativeTranslation};
 pub use producer::{CompilerPolicy, ShaderProducer};
 pub use compiler::{

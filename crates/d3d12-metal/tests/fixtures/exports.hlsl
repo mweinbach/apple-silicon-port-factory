@@ -20,11 +20,25 @@ Pixel PS(float4 pos : SV_Position) {
     return result;
 }
 
-// Exercise only the reference converter's documented integer bitcast.
+// Probe the exact register bits delivered to R32_UINT.
 // dxc -T ps_6_0 -E Bits -validator-version 1.6 -Fo export_bits.ps.dxil exports.hlsl
 cbuffer Params : register(b0) { float4 probe; };
 float4 Bits(float4 pos : SV_Position) : SV_Target0 {
     return probe[uint(pos.x) & 3].xxxx;
+}
+
+// Both slots carry the same red. Only the second supplies a blend alpha.
+// dxc -T ps_6_0 -E Pair -validator-version 1.6 -Fo export_pair.ps.dxil exports.hlsl
+struct BlendPair {
+    float red : SV_Target0;
+    float4 full : SV_Target1;
+};
+BlendPair Pair(float4 pos : SV_Position) {
+    BlendPair result;
+    float r = pos.y < 4 ? 0.125 : 0.875;
+    result.red = r;
+    result.full = float4(r, 0.75, 0, probe[uint(pos.x) & 3]);
+    return result;
 }
 
 // Only the buffer and depth remain observable when the PSO binds no colors.

@@ -6,11 +6,16 @@ use std::fmt::Write;
 
 impl Field {
     pub(in crate::native_dxil) fn declaration(&self, fragment_input: bool) -> Result<String> {
-        self.declaration_with_width(fragment_input, self.width)
+        self.declaration_as(fragment_input, self.component, self.width)
     }
 
-    fn declaration_with_width(&self, fragment_input: bool, width: u32) -> Result<String> {
-        let scalar = match self.component {
+    fn declaration_as(
+        &self,
+        fragment_input: bool,
+        component: Component,
+        width: u32,
+    ) -> Result<String> {
+        let scalar = match component {
             Component::Float => "float",
             Component::Int => "int",
             Component::Uint => "uint",
@@ -130,7 +135,12 @@ impl Interface {
             for f in &self.outputs {
                 let width = self.output_width(f);
                 if width != 0 {
-                    s.push_str(&f.declaration_with_width(false, width)?);
+                    let component = if self.exports_float_bits(f) {
+                        Component::Uint
+                    } else {
+                        f.component
+                    };
+                    s.push_str(&f.declaration_as(false, component, width)?);
                 }
             }
             s.push_str("};\n");
@@ -151,10 +161,22 @@ impl Interface {
         let exit = if !has_outputs {
             "return;"
         } else {
-            if self.targets.is_some() || super::uses(ir, 82) {
-                // Only discarded lanes and unobservable vector padding may still
-                // contain this initializer. check_writes proves every live store.
+            if self.linked.is_some() || super::uses(ir, 82) {
+                // Initialize padding and discarded lanes. check_writes still
+                // proves all observable source stores independently.
                 s.push_str("  PFOutput pf_out = {};\n");
+                if let Some(linked) = &self.linked {
+                    for f in &self.outputs {
+                        if f.semantic == Target && linked.unspecified_alpha & (1 << f.index) != 0 {
+                            writeln!(
+                                s,
+                                "  pf_out.{}.w = 0.0f; // unspecified blend alpha",
+                                f.member()
+                            )
+                            .unwrap();
+                        }
+                    }
+                }
             } else {
                 s.push_str("  PFOutput pf_out;\n");
             }

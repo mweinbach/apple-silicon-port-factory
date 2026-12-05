@@ -214,21 +214,15 @@ fn fragment_outputs(
         if format == 0 {
             continue;
         }
-        let slot = slots[i].ok_or_else(|| format!("unsupported render target format {format}"))?;
-        if stage.producer == ShaderProducer::NativeDxil && p.component_type == FLOAT && format == 42
-        {
-            // The reference integer export path preserves the float bits for
-            // R32_UINT. A native float export is not interchangeable with it.
-            limits.decline("float SV_Target to R32_UINT requires the reference integer export");
-            continue;
-        }
+        let slot =
+            slots.colors[i].ok_or_else(|| format!("unsupported render target format {format}"))?;
         let component = match p.component_type {
             FLOAT => FragmentComponent::Float,
             UINT => FragmentComponent::Uint,
             super::SINT => FragmentComponent::Sint,
             _ => return Err(format!("invalid fragment component for {p:?}")),
         };
-        if component != slot.component {
+        if !slots.accepts(i, component) {
             return Err(format!("incompatible render target {format} for {p:?}"));
         }
         let rt =
@@ -253,9 +247,10 @@ fn fragment_outputs(
         {
             limits.decline(format!("destination alpha blending on BGRX render target {i}"));
         }
-        match slot.export(p.semantic_index, component, p.mask & !p.read_write_mask) {
-            Ok(export) => outputs.colors[i] = export,
-            Err(reason) => limits.decline(reason),
+        if let Err(reason) =
+            slots.link_color(&mut outputs, i, component, p.mask, p.mask & !p.read_write_mask)
+        {
+            limits.decline(reason);
         }
     }
     Ok(outputs)
@@ -351,6 +346,7 @@ mod tests {
             Some(FragmentTarget { component: FragmentComponent::Float, mask: 7, width: 4 })
         );
         assert!(outputs.colors[1..].iter().all(Option::is_none));
+        assert_eq!(outputs.unspecified_alpha, 0, "padding is unobservable");
         d.RenderTarget[0].RenderTargetWriteMask = 15;
         assert!(matches!(check(&d), Err(NativeGraphicsError::Unsupported(_))));
         for factor in [blend::SRC_ALPHA, blend::INV_SRC_ALPHA, blend::SRC_ALPHA_SAT] {
@@ -361,14 +357,23 @@ mod tests {
                 } else {
                     d.RenderTarget[0].DestBlend = factor;
                 }
-                assert!(matches!(check(&d), Err(NativeGraphicsError::Unsupported(_))));
+                let (_, outputs) = check(&d).unwrap().stage.unwrap();
+                assert_eq!(outputs.unspecified_alpha, 1);
+                assert_eq!(outputs.colors[0].unwrap().mask, 15);
+                d.RenderTarget[0].RenderTargetWriteMask = 15;
+                assert!(
+                    matches!(check(&d), Err(NativeGraphicsError::Unsupported(_))),
+                    "missing stored alpha must not be treated as blend-only"
+                );
                 d.RenderTarget[0].RenderTargetWriteMask = 0;
-                assert_eq!(check(&d).unwrap().stage.unwrap().1.colors, [None; 8]);
+                let (_, outputs) = check(&d).unwrap().stage.unwrap();
+                assert_eq!(outputs.colors, [None; 8]);
+                assert_eq!(outputs.unspecified_alpha, 0);
                 d.RenderTarget[0].RenderTargetWriteMask = 7;
                 for op in [4, 5] {
                     // MIN/MAX ignore both factors.
                     d.RenderTarget[0].BlendOp = op;
-                    check(&d).unwrap();
+                    assert_eq!(check(&d).unwrap().stage.unwrap().1.unspecified_alpha, 0);
                 }
             }
         }
@@ -381,6 +386,58 @@ mod tests {
         d = additive();
         d.RenderTarget[0].SrcBlendAlpha = blend::SRC_COLOR;
         assert!(matches!(check(&d), Err(NativeGraphicsError::Invalid(_))));
+    }
+
+    #[test]
+    fn blend_only_alpha_requires_a_missing_declaration_and_all_stored_lanes() {
+        let ps = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/export_pair.ps.dxil"
+        ));
+        let mut d = additive();
+        d.RenderTarget[0].DestBlend = blend::INV_SRC_ALPHA;
+        d.RenderTarget[0].RenderTargetWriteMask = 15;
+        let check = |formats: &[u32]| preflight_native_fragment(Some(ps), &d, formats, 0, 1, !0);
+        let (_, outputs) = check(&[54, 34, 54]).unwrap().stage.unwrap();
+        assert_eq!(outputs.unspecified_alpha, 1);
+        assert_eq!(outputs.colors[0].unwrap().mask, 9);
+        assert_eq!(outputs.colors[1].unwrap().mask, 11);
+        assert_eq!(outputs.colors[2], None);
+        assert!(matches!(check(&[34]), Err(NativeGraphicsError::Unsupported(_))));
+        let mut limits = Limits::default();
+        let mut stage = stage(ps, ProgramKind::Pixel, &mut limits).unwrap();
+        stage.outputs[1].read_write_mask |= 8;
+        let b = portable_blend(&d, &[54, 34], 1).unwrap();
+        NativeFragment::new(Some(&stage), &d, &b, &[54, 34], 0, 1, &mut limits).unwrap();
+        assert!(matches!(limits.finish(()), Err(NativeGraphicsError::Unsupported(_))));
+    }
+
+    #[test]
+    fn raw_float_export_requires_exact_r32_uint_and_an_unblended_slot() {
+        let check = |d: &BlendDesc, format| {
+            preflight_native_fragment(Some(EXPORTS), d, &[0, format], 40, 1, !0)
+        };
+        let mut d = additive();
+        assert!(matches!(check(&d, 42), Err(NativeGraphicsError::Unsupported(_))));
+        d.RenderTarget[0].BlendEnable = 0;
+        let (_, outputs) = check(&d, 42).unwrap().stage.unwrap();
+        assert_eq!(outputs.float_bits_to_uint, 2);
+        assert_eq!(
+            outputs.colors[1],
+            Some(FragmentTarget { component: FragmentComponent::Uint, mask: 1, width: 1 })
+        );
+        for mask in [1, 0] {
+            d.RenderTarget[0].RenderTargetWriteMask = mask;
+            for format in [3, 17, 43, 57, 62] {
+                assert!(
+                    matches!(check(&d, format), Err(NativeGraphicsError::Invalid(_))),
+                    "format {format} mask {mask}"
+                );
+            }
+        }
+        let (_, outputs) = check(&d, 42).unwrap().stage.unwrap();
+        assert_eq!(outputs.float_bits_to_uint, 0);
+        assert_eq!(outputs.colors[1], None);
     }
 
     #[test]

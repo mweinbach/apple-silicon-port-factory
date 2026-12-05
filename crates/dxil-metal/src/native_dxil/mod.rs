@@ -253,7 +253,7 @@ fn compile(
         ir.graphics
             .as_mut()
             .ok_or_else(|| invalid("missing pixel interface"))?
-            .targets = Some(targets);
+            .project_outputs(&targets)?;
     }
     let (plan, optimizations) = lower(&mut ir, req, passes, dumps)?;
     if ordered && !plan.access.iter().any(|a| a.raster_ordered) {

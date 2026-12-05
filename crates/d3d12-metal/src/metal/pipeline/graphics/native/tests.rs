@@ -72,7 +72,6 @@ fn layout_and_state_declines_are_distinct_from_invalid_recipes() {
         check(|d| d.input_layout[0].format = 17), // integer data for a float input
         check(|d| d.blend.AlphaToCoverageEnable = 1),
         check(|d| d.sample_mask = 0),
-        check(|d| d.rtv_formats[0] = 42), // MSC integer export compatibility
         check(|d| {
             d.blend.RenderTarget[0].LogicOpEnable = 1;
             d.blend.RenderTarget[0].LogicOp = 6;
@@ -90,6 +89,7 @@ fn layout_and_state_declines_are_distinct_from_invalid_recipes() {
         check(|d| d.input_layout[0].semantic_index = 10),
         check(|d| d.input_layout.push(d.input_layout[0].clone())),
         check(|d| d.rtv_formats[0] = 4),
+        check(|d| d.rtv_formats[0] = 57), // R16_UINT cannot preserve a float32 word
         check(|d| d.sample_count = 3),
         check(|d| d.blend.RenderTarget[0].RenderTargetWriteMask = 16),
         check(|d| d.ps = Some(d.vs)),
@@ -114,7 +114,7 @@ fn link_checks_physical_packing_written_components_and_system_outputs() {
     inputs[i].semantic_name = "cOLor";
     validate_link(&vs.outputs, &inputs, &mut limits).unwrap();
     limits.finish(()).unwrap();
-    for change in 0..5 {
+    for change in 0..6 {
         let mut inputs = ps.inputs.clone();
         let mut outputs = vs.outputs.clone();
         match change {
@@ -246,13 +246,14 @@ fn sparse_integer_targets_require_exact_reflection() {
         Some(FragmentTarget { component: FragmentComponent::Uint, mask: 1, width: 1 });
     shader.reflection.info = StageInfo::LinkedFragment { outputs, discards: false };
     fragment.validate(Some(&shader)).unwrap();
-    for change in 0..5 {
+    for change in 0..6 {
         let mut wrong = outputs;
         match change {
             0 => wrong.colors.swap(1, 2),
             1 => wrong.colors[2].as_mut().unwrap().component = FragmentComponent::Sint,
             2 => wrong.colors[2].as_mut().unwrap().width = 4,
             3 => wrong.depth = FragmentDepth::Any,
+            4 => wrong.float_bits_to_uint = 4,
             _ => wrong.coverage = true,
         }
         shader.reflection.info = StageInfo::LinkedFragment { outputs: wrong, discards: false };

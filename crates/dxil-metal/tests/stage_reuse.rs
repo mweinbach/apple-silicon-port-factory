@@ -289,7 +289,7 @@ fn exercise(dir: &Path, backend: BackendKind, selected: bool) -> String {
         mask: 1,
     });
     let projected = CompileOptions {
-        native_fragment: Some(colors),
+        native_fragment: Some(colors.into()),
         ..options.clone()
     };
     let pixel = CompileRequest {

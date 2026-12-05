@@ -226,7 +226,7 @@ fn linked_sparse_options() -> CompileOptions {
     });
     CompileOptions {
         int_rt_mask: 8,
-        native_fragment: Some(colors),
+        native_fragment: Some(colors.into()),
         ..Default::default()
     }
 }
@@ -234,7 +234,7 @@ fn linked_sparse_options() -> CompileOptions {
 #[test]
 fn linked_sparse_exports_keep_depth_coverage_and_exact_signed_lanes() {
     let mut opts = linked_sparse_options();
-    let mut colors = opts.native_fragment.unwrap();
+    let mut colors = opts.native_fragment.unwrap().colors;
     let compile =
         |opts: &CompileOptions| native_dxil::translate(&CompileRequest::new(SPARSE_PS, None, opts));
     let ps = compile(&opts).unwrap();
@@ -244,7 +244,8 @@ fn linked_sparse_exports_keep_depth_coverage_and_exact_signed_lanes() {
             outputs: FragmentOutputs {
                 colors,
                 depth: FragmentDepth::LessEqual,
-                coverage: true
+                coverage: true,
+                ..Default::default()
             },
             discards: false,
         }
@@ -256,7 +257,7 @@ fn linked_sparse_exports_keep_depth_coverage_and_exact_signed_lanes() {
 
     // The same sparse output can be entirely unused. The system outputs stay.
     opts.int_rt_mask = 0;
-    opts.native_fragment = Some([None; 8]);
+    opts.native_fragment = Some([None; 8].into());
     let ps = compile(&opts).unwrap();
     assert!(!ps.msl.contains("[[color("));
     assert_eq!(
@@ -265,7 +266,8 @@ fn linked_sparse_exports_keep_depth_coverage_and_exact_signed_lanes() {
             outputs: FragmentOutputs {
                 colors: [None; 8],
                 depth: FragmentDepth::LessEqual,
-                coverage: true
+                coverage: true,
+                ..Default::default()
             },
             discards: false,
         }
@@ -278,7 +280,7 @@ fn linked_sparse_exports_keep_depth_coverage_and_exact_signed_lanes() {
             mask,
             width: 4,
         });
-        opts.native_fragment = Some(colors);
+        opts.native_fragment = Some(colors.into());
         assert!(matches!(
             compile(&opts),
             Err(native_dxil::Error::Unsupported(_))
@@ -299,7 +301,7 @@ fn linked_sparse_exports_keep_depth_coverage_and_exact_signed_lanes() {
 fn dropping_all_colors_keeps_the_fragment_and_its_discard() {
     let root = RootSignature::new_deferred(root_desc());
     let opts = CompileOptions {
-        native_fragment: Some([None; 8]),
+        native_fragment: Some([None; 8].into()),
         ..Default::default()
     };
     let ps = native_dxil::translate(&CompileRequest::new(PS, Some(&root), &opts)).unwrap();
@@ -373,7 +375,7 @@ fn offline_graphics_targets() {
     use spirv_metal::{MetalTarget, MetalToolchain};
     let opts = CompileOptions::default();
     let linked = linked_sparse_options();
-    let no_colors = CompileOptions { native_fragment: Some([None; 8]), ..Default::default() };
+    let no_colors = CompileOptions { native_fragment: Some([None; 8].into()), ..Default::default() };
     let root = RootSignature::new_deferred(root_desc());
     let images = RootSignature::new_deferred(RootSignatureDesc::covering_dxil(IMAGES).unwrap());
     let stages = [

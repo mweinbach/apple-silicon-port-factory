@@ -222,14 +222,14 @@ fn sparse_targets_depth_and_discard_have_native_reflection() {
     // Drop o0, widen scalar o3 without observing its spare lanes and keep depth.
     let mut colors = [None; 8];
     colors[3] = Some(FragmentTarget { component: FragmentComponent::Uint, mask: 1, width: 4 });
-    opts.native_fragment = Some(colors);
+    opts.native_fragment = Some(colors.into());
     opts.int_rt_mask = 8;
     opts.sample_mask = None;
     let t = translate(&CompileRequest::new(&bytes, None, &opts)).unwrap();
     assert_eq!(
         t.reflection.info,
         StageInfo::LinkedFragment {
-            outputs: FragmentOutputs { colors, depth: FragmentDepth::Any, coverage: false },
+            outputs: FragmentOutputs { colors, depth: FragmentDepth::Any, ..Default::default() },
             discards: true,
         }
     );
@@ -238,7 +238,7 @@ fn sparse_targets_depth_and_discard_have_native_reflection() {
     #[cfg(all(target_os = "macos", feature = "metal"))]
     gpu::check_source(&t);
     colors[3].as_mut().unwrap().mask = 3;
-    opts.native_fragment = Some(colors);
+    opts.native_fragment = Some(colors.into());
     assert!(translate(&CompileRequest::new(&bytes, None, &opts)).unwrap_err().is_unsupported());
 }
 
@@ -257,13 +257,45 @@ fn pixel_register_writes_are_required_on_every_path_only_for_observable_lanes() 
     let compile = |mask| {
         let mut targets = [None; 8];
         targets[0] = Some(FragmentTarget { component: FragmentComponent::Float, mask, width: 4 });
-        let opts = CompileOptions { native_fragment: Some(targets), ..Default::default() };
+        let opts = CompileOptions { native_fragment: Some(targets.into()), ..Default::default() };
         translate(&CompileRequest::new(&bytes, None, &opts))
     };
     assert!(compile(1).unwrap().msl.contains("[[color(0)]]"));
     assert!(!compile(0).unwrap().msl.contains("[[color("));
     let e = compile(3).unwrap_err();
     assert!(e.is_unsupported() && e.to_string().contains("incomplete SV_Target0"), "{e}");
+}
+
+#[test]
+fn blend_alpha_may_be_absent_from_the_signature_but_never_partially_written() {
+    let mut projection = FragmentProjection::default();
+    projection.colors[0] = Some(FragmentTarget { component: FragmentComponent::Float, mask: 9, width: 4 });
+    projection.blend_alpha_only = 1;
+    let opts = CompileOptions { native_fragment: Some(projection), ..Default::default() };
+    for declared in [1u8, 15] {
+        let mut b = vec![];
+        inst(&mut b, 101, &[0x102002 | u32::from(declared) << 4, 0]);
+        inst(&mut b, 54, &[0x102012, 0, 0x4001, 1]); // mov o0.x
+        if declared == 15 {
+            inst(&mut b, 31, &[0x4001, 1]); // if_z
+            inst(&mut b, 54, &[0x1020e2, 0, 0x4001, 2]); // mov o0.yzw
+            inst(&mut b, 21, &[]);
+        }
+        inst(&mut b, 62, &[]);
+        let mut row = COLOR;
+        row.5 = declared;
+        let bytes = shader(0x50, &[], &[row], &b);
+        let result = translate(&CompileRequest::new(&bytes, None, &opts));
+        if declared == 1 {
+            let t = result.unwrap();
+            let StageInfo::LinkedFragment { outputs, .. } = t.reflection.info else { panic!() };
+            assert_eq!(outputs.unspecified_alpha, 1);
+            assert!(t.msl.contains("float4(as_type<float>(o0.x), 0.0f, 0.0f, 0.0f)"));
+        } else {
+            let e = result.unwrap_err();
+            assert!(e.is_unsupported() && e.to_string().contains("incomplete SV_Target0"), "{e}");
+        }
+    }
 }
 
 #[test]

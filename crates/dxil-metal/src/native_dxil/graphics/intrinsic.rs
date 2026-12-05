@@ -15,7 +15,6 @@ impl Interface {
         if ir.globals.values().any(|g| g.initial.is_none()) || super::uses(ir, 80) {
             return Err(unsupported("threadgroup storage or barrier in graphics"));
         }
-        self.linked_outputs()?;
         self.check_writes(ir)
     }
 
@@ -217,7 +216,11 @@ pub(in crate::native_dxil) fn instruction(
                 return Ok(());
             }
             let mut rhs = v(3)?;
-            if f.component == Component::Int {
+            if g.exports_float_bits(f) {
+                // Preserve the final register word, including signed zero and
+                // NaN payloads. All original SSA and store types remain float.
+                rhs = format!("as_type<uint>({rhs})");
+            } else if f.component == Component::Int {
                 rhs = format!("as_type<int>({rhs})");
             }
             writeln!(s, "pf_out.{} = {rhs};", f.lane(col, g.output_width(f))).unwrap();

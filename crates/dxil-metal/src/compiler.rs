@@ -130,7 +130,7 @@ pub struct CompileOptions {
     pub int_rt_mask: u8,
     /// Native pixel output contract for a linked pipeline. Standalone translation
     /// leaves this unset and exports every declaration. MSC ignores this field.
-    pub native_fragment: Option<crate::FragmentTargets>,
+    pub native_fragment: Option<crate::FragmentProjection>,
     /// Fragment output sample mask (`None` = all samples).
     pub sample_mask: Option<u32>,
     /// Rename the emitted Metal entry point.
@@ -315,7 +315,11 @@ impl<'a> CompileRequest<'a> {
                 || crate::CompilerPolicy::from_namespace(converter_fingerprint).is_some()
             {
                 k.bytes(b"native-fragment/v1")
-                    .bytes(&crate::fragment::encode(targets));
+                    .bytes(&crate::fragment::encode(&targets.colors));
+                if targets.blend_alpha_only != 0 || targets.r32_uint != 0 {
+                    k.bytes(b"native-fragment/inputs/v1")
+                        .bytes(&[targets.blend_alpha_only, targets.r32_uint]);
+                }
             }
         }
         k.bytes(converter_fingerprint.as_bytes());

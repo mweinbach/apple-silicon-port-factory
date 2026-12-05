@@ -179,7 +179,12 @@ pub(crate) fn put_reflection(w: &mut Writer, s: &ShaderReflection) {
             w.u8(3).i32(*num_render_targets).u8(*rt_index_int).bool(*discards);
         }
         StageInfo::LinkedFragment { outputs, discards } => {
-            w.u8(10);
+            // Tag 10 predates per-slot specialization diagnostics.
+            if outputs.unspecified_alpha != 0 || outputs.float_bits_to_uint != 0 {
+                w.u8(11).u8(outputs.unspecified_alpha).u8(outputs.float_bits_to_uint);
+            } else {
+                w.u8(10);
+            }
             w.buf
                 .extend_from_slice(&crate::fragment::encode(&outputs.colors));
             w.u8(outputs.depth as u8)
@@ -323,7 +328,7 @@ pub(crate) fn get_reflection(r: &mut Reader) -> Result<ShaderReflection, Error> 
         },
         8 => StageInfo::Amplification { threadgroup_size: r.u32x3()?, max_payload_size_in_bytes: r.u32()? },
         9 => StageInfo::RayTracing { is_indirect_intersection_function: r.bool()? },
-        10 => fragment::reflection(r)?,
+        tag @ (10 | 11) => fragment::reflection(r, tag == 11)?,
         _ => return Err(bad("stage info tag")),
     };
     let json = r.string()?;
@@ -417,8 +422,7 @@ pub(crate) fn put_options(w: &mut Writer, o: &CompileOptions) {
     // A versioned prefix outside the GPU family enum lets old readers reject
     // an extended request. Ordinary MSC records keep their exact encoding.
     if let Some(targets) = &o.native_fragment {
-        w.u32(fragment::OPTIONS_V1);
-        w.buf.extend_from_slice(&crate::fragment::encode(targets));
+        fragment::put_projection(w, targets);
     }
     w.u32(o.min_gpu_family as u32).opt_str(o.min_macos.as_deref());
     w.u32(o.compatibility_flags).u32(o.validation_flags).u32(o.stage_in_mode as u32);
@@ -442,11 +446,7 @@ pub(crate) fn put_options(w: &mut Writer, o: &CompileOptions) {
 
 pub(crate) fn get_options(r: &mut Reader) -> Result<CompileOptions, Error> {
     let first = r.u32()?;
-    let (native_fragment, family) = if first == fragment::OPTIONS_V1 {
-        (Some(fragment::targets(r)?), r.u32()?)
-    } else {
-        (None, first)
-    };
+    let (native_fragment, family) = fragment::projection(r, first)?;
     let min_gpu_family = match family {
         1006 => GpuFamily::Apple6,
         1007 => GpuFamily::Apple7,

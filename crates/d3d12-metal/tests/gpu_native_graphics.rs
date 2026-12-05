@@ -35,7 +35,7 @@ use d3d12_metal::{
         queue::{ListType, Queue},
         resource::Resource,
     },
-    state::{BlendDesc, DepthStencilState, RasterState},
+    state::{blend, BlendDesc, DepthStencilState, RasterState},
     topology::{d3d, topology_type},
     types::{dim, heap_type, resource_flags, HeapProperties, Rect, ResourceDesc},
 };
@@ -150,6 +150,10 @@ fn seed_control(dir: &Path, vs: &[u8], ps: &[u8], mode: &str) {
     if mode == "bad-target" {
         // Same key, library, color count and integer mask. Only the slot is stale.
         outputs.colors.swap(0, 1);
+    } else if mode == "bad-alpha" {
+        // The library, slot, class and width are all correct. Its original
+        // shader supplies alpha, so it cannot carry this specialization flag.
+        outputs.unspecified_alpha = 1;
     }
     let fragment = StageInfo::LinkedFragment { outputs, discards: false };
     for (bytes, stage, entry, info) in [
@@ -271,29 +275,20 @@ fn strict_declines(vs: &[u8], ps: &[u8]) {
     d.sample_mask = 0;
     rejection(&d, "partial sample mask");
     d.sample_mask = u32::MAX;
-    d.rtv_formats[0] = R32_UINT;
-    rejection(&d, "reference integer export");
+    d.rtv_formats[0] = 57; // R16_UINT
+    rejection(&d, "incompatible render target");
     d.rtv_formats[0] = RGBA32_FLOAT;
     d.input_layout.remove(0);
     rejection(&d, "missing IA element");
     assert_eq!(ShaderPipeline::global().unwrap().stats().compiles, before);
 }
 
-fn reference_integer_export(vs: &[u8], ps: &[u8]) {
+fn specialized_exports(dir: &Path, replay: bool, vs: &[u8], ps: &[u8], producer: ShaderProducer) {
     let mut d = desc(vs, ps);
     d.rtv_formats[0] = R32_UINT;
-    let p = GraphicsPipeline::new_with_pso_opts(
-        root(),
-        &d,
-        "reference integer export",
-        true,
-        true,
-        false,
-    )
-    .unwrap();
-    assert_eq!(p.vs.producer, ShaderProducer::Msc);
-    assert_eq!(p.ps.as_ref().unwrap().producer, ShaderProducer::Msc);
-    render(Arc::new(p), Draw::Direct, Vertices::Linked);
+    exercise(&d, producer, Vertices::Linked);
+    exports::bits(dir, replay, vs, producer);
+    exports::pair(dir, replay, vs, producer);
 }
 
 // Approve just the primary lazy recipe, and one deliberately unsupported
@@ -337,8 +332,7 @@ fn selected(dir: &Path, replay: bool, vs: &[u8], ps: &[u8]) {
 fn mixed(dir: &Path, replay: bool, vs: &[u8], ps: &[u8]) {
     exercise(&desc(vs, ps), ShaderProducer::NativeDxil, Vertices::Linked);
     exports::run(dir, replay, vs);
-    reference_integer_export(vs, ps);
-    exports::reference_bits(vs);
+    specialized_exports(dir, replay, vs, ps, ShaderProducer::NativeDxil);
     if !replay {
         write_selection(dir, vs, ps);
     }
@@ -394,13 +388,12 @@ fn run_child(dir: &Path, mode: &str, replay: bool, vs: &[u8], ps: &[u8]) {
         // Require the missing varying in Metal's link diagnostic. An unrelated
         // failure to build or load the pipeline must fail this test.
         "bad-link" => rejection(&desc(vs, ps), "pf_color_1"),
-        "bad-target" => {
+        "bad-target" | "bad-alpha" => {
             rejection(&desc(vs, ps), "fragment reflection does not match linked outputs")
         }
         "reference" => {
             exports::capture(dir, vs, ps, false);
-            reference_integer_export(vs, ps);
-            exports::reference_bits(vs);
+            specialized_exports(dir, replay, vs, ps, ShaderProducer::Msc);
             exercise(&desc(vs, ps), ShaderProducer::Msc, Vertices::Linked);
             archive_round_trip(dir, &desc(vs, ps));
         }
@@ -413,6 +406,7 @@ fn run_child(dir: &Path, mode: &str, replay: bool, vs: &[u8], ps: &[u8]) {
                 exports::capture(dir, vs, ps, true);
             }
             exercise(&desc(vs, ps), ShaderProducer::NativeDxil, Vertices::Linked);
+            specialized_exports(dir, replay, vs, ps, ShaderProducer::NativeDxil);
             exports::run(dir, replay, vs);
             layered::run(ShaderProducer::NativeDxil);
             multisample(vs);
@@ -436,6 +430,20 @@ fn run_child(dir: &Path, mode: &str, replay: bool, vs: &[u8], ps: &[u8]) {
             let mut d = legacy::desc(&v, &p, 2);
             rejection(&d, "needs lanes");
             d.blend.RenderTarget[0].RenderTargetWriteMask = 7;
+            exercise(&d, ShaderProducer::NativeDxbc, Vertices::LegacyRgb);
+            // ONE * src + SRC_ALPHA * dst keeps the same expected RGB only
+            // for our chosen +0. The nonzero destination alpha stays masked.
+            let a = &mut d.blend.RenderTarget[0];
+            a.BlendEnable = 1;
+            a.SrcBlend = blend::ONE;
+            a.DestBlend = blend::SRC_ALPHA;
+            a.BlendOp = 1;
+            a.SrcBlendAlpha = blend::ONE;
+            a.DestBlendAlpha = blend::ZERO;
+            a.BlendOpAlpha = 1;
+            exercise(&d, ShaderProducer::NativeDxbc, Vertices::LegacyRgb);
+            d.blend.RenderTarget[0].BlendEnable = 0;
+            d.rtv_formats[0] = R32_UINT;
             exercise(&d, ShaderProducer::NativeDxbc, Vertices::LegacyRgb);
             strict_declines(vs, ps);
         }
@@ -533,7 +541,7 @@ fn linked_graphics_control() {
         std::process::id(),
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
     ));
-    for mode in ["authored", "bad-link", "bad-target"] {
+    for mode in ["authored", "bad-link", "bad-target", "bad-alpha"] {
         let dir = tmp.join(mode);
         std::fs::create_dir_all(&dir).unwrap();
         seed_control(&dir, &vs, &ps, mode);

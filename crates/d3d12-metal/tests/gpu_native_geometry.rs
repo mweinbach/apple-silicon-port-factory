@@ -1262,7 +1262,7 @@ fn routing_preserves_the_group_pixel_options() {
     assert_eq!(reference_options.sample_mask, Some(5));
     assert_eq!(native_options.sample_mask, Some(5));
     assert_eq!(reference_options.native_fragment, None);
-    assert_eq!(native_options.native_fragment.unwrap()[0].unwrap().mask, 15);
+    assert_eq!(native_options.native_fragment.unwrap().colors[0].unwrap().mask, 15);
     native_options.geometry_tessellation_emulation = true;
     native_options.metal_function_name = Some(ROUTED_FRAGMENT_ENTRY.into());
 
