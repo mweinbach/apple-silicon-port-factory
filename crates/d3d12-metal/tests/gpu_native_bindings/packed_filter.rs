@@ -7,6 +7,8 @@ use views::SamplerDesc;
 
 #[path = "packed_filter/color_order.rs"]
 mod color_order;
+#[path = "packed_filter/decoded.rs"]
+mod decoded;
 #[path = "packed_filter/edges.rs"]
 mod edges;
 #[path = "packed_filter/guards.rs"]
@@ -120,11 +122,17 @@ pub(super) fn upload_bytes<const N: usize>(
     );
     let mut data = Vec::new();
     let mut copies = Vec::new();
+    // The callback supplies one storage block. Footprints still describe
+    // texel dimensions, including the sub-block mips of compressed images.
+    let info = d3d12_metal::format::info(format);
+    assert_eq!(N, info.bytes as usize);
     for layer in 0..if volume { 1 } else { layers } {
         for mip in 0..levels {
             let (w, h) = ((width >> mip).max(1), (height >> mip).max(1));
             let depth = if volume { (layers >> mip).max(1) } else { 1 };
-            let pitch = (w as usize * N).next_multiple_of(256);
+            let columns = w.div_ceil(info.block_w);
+            let rows = h.div_ceil(info.block_h);
+            let pitch = (columns as usize * N).next_multiple_of(256);
             data.resize(data.len().next_multiple_of(512), 0xef);
             copies.push(PlacedFootprint {
                 offset: data.len() as u64,
@@ -134,9 +142,9 @@ pub(super) fn upload_bytes<const N: usize>(
                 ..footprint(w, h)
             });
             for z in 0..depth {
-                for y in 0..h {
+                for y in 0..rows {
                     let end = data.len() + pitch;
-                    data.extend((0..w).flat_map(|x| value(layer, mip, x, y, z)));
+                    data.extend((0..columns).flat_map(|x| value(layer, mip, x, y, z)));
                     data.resize(end, 0xef);
                 }
             }
