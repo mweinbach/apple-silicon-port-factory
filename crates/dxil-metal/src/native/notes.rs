@@ -11,6 +11,8 @@ use crate::native_dxil::{GroupRefinement, PhiRefinement};
 pub enum SourceNote {
     /// The source leaves this incoming value unspecified and it may be read.
     UndefPhi(PhiRefinement),
+    /// A derivative or implicit sample evaluated across a wider quad.
+    FragmentGradient(crate::native_dxil::FragmentGradient),
     /// Returning lanes also participate in this shared barrier.
     PaddedBarrier { block: usize, instruction: usize },
     /// Potential paths in the source. The emitted Metal code adds ordering.
@@ -45,6 +47,7 @@ impl SourceNote {
     pub fn kind(&self) -> &'static str {
         match self {
             Self::UndefPhi(_) => "undef_phi",
+            Self::FragmentGradient(_) => "fragment_gradient",
             Self::PaddedBarrier { .. } => "padded_barrier",
             Self::UavOrdering { .. } => "uav_ordering",
             Self::SerializedStores { .. } => "serialized_stores",
@@ -88,6 +91,12 @@ impl NativeTranslation {
             .map(SourceNote::UndefPhi)
             .collect();
         notes.extend(self.group_refinements.iter().copied().map(SourceNote::from));
+        notes.extend(
+            self.fragment_gradients
+                .iter()
+                .copied()
+                .map(SourceNote::FragmentGradient),
+        );
         let ordering = self.uav_ordering;
         if ordering.may_signal_without_device_fence || ordering.may_observe_without_device_fence {
             notes.push(SourceNote::UavOrdering {

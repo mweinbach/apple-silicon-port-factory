@@ -1,0 +1,131 @@
+# Pixel gradients in the native DXIL compiler
+
+The unit of differentiation is one rasterized 2×2 quad of one primitive.
+It includes helper lanes at primitive boundaries and lanes demoted by an
+earlier discard. Two quads in one wave can take different paths.
+
+## Source guarantees
+
+| Operation or operand | What the compiler must preserve |
+| --- | --- |
+| Fine X or Y | The corresponding horizontal or vertical pair at this pixel |
+| Coarse X or Y | A permitted pair shared by the quad. The emitter broadcasts the first lane's corresponding fine difference |
+| Direct pixel input | The actual interpolant of each neighbor, even if its path bypasses the operation. This includes flat inputs and position |
+| Literal or statically addressed constant | The same value at each neighbor. A skipped lane needs no extra constant buffer read |
+| Computed spatial temporary | All four lanes' actual values when the quad executes the operation together. A partial quad leaves this gradient undefined in D3D, even if the expression was computed earlier |
+| Implicit `Sample`, `SampleBias`, `SampleCmp` | The spatial footprint for the selected texture and sampler. Array layer, offset, comparison reference, bias and clamp are separate operands |
+| Explicit level, explicit gradients, level-zero comparison, fixed-level gather or load | No implicit quad difference at this instruction. Computing a gradient supplied to a later explicit operation may independently need one |
+
+See the [D3D11.3 functional specification](https://microsoft.github.io/DirectX-Specs/d3d/archive/D3D11_3_FunctionalSpec.htm)
+§§16.8, 16.13 and 22.5, the direct-input and temporary examples in
+[Shader Model 6.7](https://microsoft.github.io/DirectX-Specs/d3d/HLSL_SM_6_7_QuadAny_QuadAll.html),
+and [SampleCmp](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/dx-graphics-hlsl-to-samplecmp).
+
+The [D3D12 binding specification](https://microsoft.github.io/DirectX-Specs/d3d/ResourceBinding.html#shader-derivatives-and-divergent-indexing)
+describes independent LOD and sampling for each selected resource. The
+[SM 5.1 programming guidance](https://learn.microsoft.com/en-us/windows/win32/direct3d12/resource-binding-in-hlsl#divergence-and-derivatives)
+also warns that divergent indices can leave derivatives undefined and
+requires marking potentially divergent indices. We implement the per-pair
+interpretation. We make no claim of bit parity for behavior left open by the
+source or for a divergent unmarked index. Marking an index cannot establish
+that all four lanes computed a temporary coordinate.
+
+## Lowering
+
+The emitter analyzes the final verified graph with its final binding plan,
+including when optional optimizations are off. The analysis asks separately
+whether all four lanes reach a site together and whether they select the same
+texture **and** sampler. A proven uniform site keeps its existing code. A flat
+attribute can prove agreement within one primitive's quad. This proof never
+licenses a wave broadcast.
+
+* If participation can split, the emitter schedules each block once per
+  enclosing source iteration. A natural loop continues while any lane of the
+  quad still targets its header. A lane leaving early retains its destination,
+  including a parked return. Source branches, simultaneous phi copies, reads,
+  writes, atomics, discards and wave operations retain their participation
+  masks. Only the gradient operation is widened. An empty mask does no lookup.
+* A direct input loaded inside a skipped block can be read from the raster
+  argument. A dominating quad-wide definition is already available unless
+  its phi can omit a copy. For an unavailable temporary the emitter borrows
+  the first participating lane's value only for missing neighbors. This
+  choice gives Metal defined operands without guessing a shader expression,
+  reading an unset slot or running arbitrary code on the skipped path.
+* For differing descriptors, elect a pending lane, broadcast its exact
+  subscripts within the quad, execute the checked lookup and commit only to
+  lanes requesting that pair. Repeat until the mask is empty. Each iteration
+  consumes at least one lane, so there are at most four lookups per lane.
+  Every iteration sees the full spatial coordinates, including those of
+  previously served lanes. Only a participating lane can supply an address.
+  The ordinary null test is now quad-wide too. Descriptor bounds, residency,
+  view compatibility and the root layout retain their usual checks.
+* The lookup uses the existing texture emitter. Keeping implicit sampling
+  preserves the hardware footprint and filtering, including sampler bias.
+  For comparison sampling the supported float line and 2D views, including
+  arrays, use Metal depth views and a scalar result.
+
+Sampler LOD clamps remain part of the actual sampler. Widened samples
+decline an additional **instruction** minimum LOD. D3D11.3 §5.9.4.5.4
+requires an out-of-bounds value if the permitted interval becomes empty.
+For example, on an M3 Ultra, Metal sampled mip 0 with sampler maximum 0
+and instruction minimum 2. The descriptor slot carries no sampler maximum
+to detect this case. The pre-existing uniform `Sample` and `SampleBias`
+path still forwards that operand to Metal. Its empty-range case remains
+outside this work.
+
+The lowering uses Metal quad votes, broadcasts, derivatives, depth sampling and
+post-discard helper execution as described in the
+[Metal Shading Language specification](https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf),
+especially §§6.10.3 and 6.11.1. Metal leaves derivatives undefined in
+nonuniform control flow. We interpret uniformity here at the quad scope
+that Apple describes for gradient helpers. The device tests exercise
+neighboring quads taking different branches. The implementation makes no
+draw-wide uniform assertion. Earlier effects survive discard. Subsequent
+helper stores cannot update visible memory. Existing wave checks still apply,
+including restrictions on repeated or deferred wave operations. Irreducible
+gradient control flow and genuinely live undefined operands still decline.
+
+## Inspecting a translation
+
+Both `native_dxil::Translation` and `native::NativeTranslation` expose
+`fragment_gradients`. Each widened site on the final graph records its
+original DXIL block, instruction and opcode. For example, if an optional
+pass removes an identity select, the remaining operand can be a direct
+input. The emitted MSL also has a `PF_QUAD_GRADIENT`
+comment. These are static possibilities, so counting sites cannot count
+executions with undefined results.
+
+* `masked` means the source may execute on a partial quad.
+* `temporary` means such a split may affect a computed spatial operand.
+  A quad that stays together still has defined gradients.
+* `indexed` means one or both descriptor subscripts may differ within a quad.
+* `unmarked_index` means at least one such subscript lacks the nonuniform
+  annotation. This diagnostic is scoped to the quad analysis. The source
+  must independently meet wave-level indexing requirements.
+
+These records describe compilation and do not change the cache format,
+backend selection or runtime defaults.
+
+## Reproduction
+
+The adjacent `fixtures/masked_gradients.hlsl` lists the DXC commands for the
+four authored stages. From the workspace root on an Apple Silicon Mac with
+Metal 4 and both offline SDKs, run
+
+```sh
+CARGO_BUILD_JOBS=2 MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 \
+  cargo test --locked -p dxil-metal --lib --target aarch64-apple-darwin -- \
+  native_dxil::tests::convergence::gradients:: \
+  native_dxil::tests::gpu::convergence::gradients:: \
+  --include-ignored --test-threads=1 --nocapture
+```
+
+The 8×8 draws use different slopes on adjacent triangles, spatially varying
+mip texels, independently selected textures and samplers, null views, depth
+comparisons and guard words around counted effects. CPU expectations distinguish
+fine pairs, the chosen coarse pair, discarded helpers and differing iteration
+counts. A checked IR variant places interpolant reads inside the loop and
+has two returns. The single-participant temporary case checks our documented
+choice only. A fresh cache-only child matches request keys and library hashes,
+rejects a changed request and draws again. It creates local device pipelines.
+A sealed device archive replay is a separate check.

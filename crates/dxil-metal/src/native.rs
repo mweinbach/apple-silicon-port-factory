@@ -36,6 +36,8 @@ pub struct NativeTranslation {
     pub bindings: NativeBindings,
     /// DXIL coherent UAV ordering diagnostics. Empty for other producers.
     pub uav_ordering: crate::native_dxil::UavOrdering,
+    /// DXIL fragment sites widened to preserve quad derivatives.
+    pub fragment_gradients: Vec<crate::native_dxil::FragmentGradient>,
     pub msl: String,
     pub reflection: ShaderReflection,
 }
@@ -72,6 +74,7 @@ pub fn translate_native(req: &CompileRequest<'_>) -> Result<NativeTranslation, E
             phi_refinements: vec![],
             bindings: NativeBindings::Dxbc(out.bindings),
             uav_ordering: Default::default(),
+            fragment_gradients: Vec::new(),
             msl: out.msl,
             reflection: out.reflection,
         }
@@ -85,6 +88,7 @@ pub fn translate_native(req: &CompileRequest<'_>) -> Result<NativeTranslation, E
             phi_refinements: out.phi_refinements,
             bindings: NativeBindings::Dxil(out.access),
             uav_ordering: out.uav_ordering,
+            fragment_gradients: out.fragment_gradients,
             msl: out.msl,
             reflection: out.reflection,
         }

@@ -319,8 +319,23 @@ fn compare_fragment_capture() {
         tex.push(t);
         slot
     };
+    let l = rs.layout();
+    let mut args = l.new_argument_buffer();
+    let param = |offset| {
+        l.parameters
+            .iter()
+            .position(|p| p.offset == offset)
+            .unwrap()
+    };
     for r in &opt.access {
         assert!(!r.write);
+        let file = dir.join(format!("{:?}-{}-{}", r.class, r.space, r.register));
+        if let Binding::Root { offset } = r.binding {
+            let slot = buffer_slot(&g, r.kind, &fs::read(file).unwrap(), &mut buffers);
+            assert_ne!(slot.gpu_va, 0);
+            args.set_root_descriptor(l, param(offset), slot.gpu_va);
+            continue;
+        }
         let Binding::Table { offset, index } = r.binding else {
             panic!("expected table")
         };
@@ -330,7 +345,6 @@ fn compare_fragment_capture() {
         slots.resize(slots.len().max(first + count), Slot::NULL);
         let slots = &mut slots[first..first + count];
         assert!(slots.iter().all(|s| *s == Slot::NULL));
-        let file = dir.join(format!("{:?}-{}-{}", r.class, r.space, r.register));
         if r.kind == (ResourceKind::Texture2d { component: 9 }) {
             // A 16x16 float mip chain with an optional distinct slot.
             let spec: Vec<u32> = fs::read_to_string(file)
@@ -359,16 +373,9 @@ fn compare_fragment_capture() {
             r.check_descriptor(slot).unwrap();
         }
     }
-    let l = rs.layout();
-    let mut args = l.new_argument_buffer();
     for (offset, slots) in tables {
         let table = g.table(&slots);
-        let p = l
-            .parameters
-            .iter()
-            .position(|p| p.offset == offset)
-            .unwrap();
-        args.set_descriptor_table(l, p, table.gpuAddress());
+        args.set_descriptor_table(l, param(offset), table.gpuAddress());
         buffers.push(table);
     }
     let formats: Vec<_> = text("targets")

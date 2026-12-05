@@ -141,7 +141,7 @@ fn annotations_cannot_substitute_an_equivalent_metal_shape() {
 }
 
 #[test]
-fn implicit_comparison_requires_uniform_handles_and_scalar_depth() {
+fn implicit_comparison_groups_varying_handles_and_requires_scalar_depth() {
     let mut desc = selections::direct_root().desc().clone();
     desc.parameters.push(RootParameter {
         visibility: 5,
@@ -159,10 +159,13 @@ fn implicit_comparison_requires_uniform_handles_and_scalar_depth() {
         .iter()
         .rposition(|i| matches!(i.op, Op::Dx { opcode: 218, .. }))
         .unwrap();
-    // A NonUniformResourceIndex annotation on a provably uniform
-    // comparison sampler is fine. Selecting by pixel position is not.
+    // A provably uniform comparison sampler needs no grouping. Selecting
+    // by pixel position must still compare with the actual sampler.
     code[sampler].args[2] = code[sampler].args[1];
-    verify::check(&shader, Some(&rs)).unwrap();
+    let plan = verify::check(&shader, Some(&rs)).unwrap();
+    assert!(!emit::source(&shader, &plan, "lines")
+        .unwrap()
+        .contains("indexed=1"));
     let position = operation(&mut shader, 4).result.unwrap();
     let index = shader.values.len();
     shader.values.push(ir::Value {
@@ -180,9 +183,10 @@ fn implicit_comparison_requires_uniform_handles_and_scalar_depth() {
             args: vec![position],
         },
     );
-    assert!(
-        matches!(verify::check(&shader, Some(&rs)), Err(Error::Unsupported(s)) if s.contains("implicit derivatives"))
-    );
+    let plan = verify::check(&shader, Some(&rs)).unwrap();
+    let source = emit::source(&shader, &plan, "lines").unwrap();
+    assert!(source.contains("indexed=1") && source.contains(".sample_compare("));
+    assert!(source.contains(&format!("key{index} == pick{index}")));
 
     for (opcode, clamp, value) in [(60, 9, 2), (61, 10, 9), (64, 10, 9)] {
         let mut shader = imported(FRAGMENT);

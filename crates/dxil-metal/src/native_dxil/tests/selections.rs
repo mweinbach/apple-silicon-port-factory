@@ -411,15 +411,17 @@ fn descriptor_promises_are_checked_without_strengthening_defaults() {
 
 #[test]
 fn root_requirements_volatility_and_diagnostics() {
-    let e = translated(
+    let t = translated(
         include_bytes!("../fixtures/implicit66.dxil"),
         &direct_root(),
     )
-    .unwrap_err();
-    assert!(
-        e.is_unsupported() && e.to_string().contains("implicit derivatives"),
-        "{e}"
-    );
+    .unwrap();
+    assert!(t
+        .msl
+        .contains("PF_QUAD_GRADIENT masked=0 temporary=0 indexed=1"));
+    assert!(t.msl.contains("quad_broadcast(key"));
+    assert!(t.msl.contains("pf_resources") && t.msl.contains("pf_samplers"));
+    assert!(t.access.iter().any(|a| a.nonuniform && a.sampled));
     for missing in [
         flags::CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED,
         flags::SAMPLER_HEAP_DIRECTLY_INDEXED,

@@ -3,6 +3,7 @@ use super::*;
 use ir::{Data, Exit, Op, Value, UINT};
 
 pub(super) mod collectives;
+pub(super) mod gradients;
 
 pub(super) const RENDEZVOUS: &[u8] = include_bytes!("../fixtures/rendezvous.dxil");
 pub(super) const PUBLISHED: &[u8] = include_bytes!("../fixtures/published.dxil");
@@ -282,10 +283,12 @@ fn a_shared_publication_needs_initialization_visibility_and_no_later_writer() {
 }
 
 #[test]
-fn reject_mutable_or_lane_indexed_descriptor_sources() {
+fn mutable_or_lane_indexed_sources_cannot_use_the_uniform_fast_path() {
     let rs = pixel_root();
     let mut ir = imported(GRADIENTS);
     let mut plan = verify::check(&ir, Some(&rs)).unwrap();
+    let direct = emit::source(&ir, &plan, "gradients").unwrap();
+    assert!(!direct.contains("PF_QUAD_GRADIENT"));
     // Even a flat address is insufficient when a writable buffer could
     // alias the selected read. Do not infer disjointness from registers.
     let mut writer = plan
@@ -297,8 +300,8 @@ fn reject_mutable_or_lane_indexed_descriptor_sources() {
     writer.class = Class::Uav;
     writer.write = true;
     plan.access.push(writer);
-    let e = super::super::convergence::check_derivatives(&ir, &plan, false).unwrap_err();
-    assert!(e.is_unsupported() && e.to_string().contains("implicit derivatives"));
+    let guarded = emit::source(&ir, &plan, "gradients").unwrap();
+    assert_eq!(guarded.matches("indexed=1").count(), 2);
 
     // Use the pixel X coordinate for the buffer address instead of the
     // flat primitive ID. The descriptor index still has exactly two slots.
@@ -314,7 +317,11 @@ fn reject_mutable_or_lane_indexed_descriptor_sources() {
         .unwrap();
     code[shift].args[0] = x.result.unwrap();
     code.insert(shift, x);
-    rejected(&ir, &rs, "implicit derivatives");
+    let plan = verify::check(&ir, Some(&rs)).unwrap();
+    let guarded = emit::source(&ir, &plan, "gradients").unwrap();
+    assert_eq!(guarded.matches("indexed=1").count(), 2);
+    assert_eq!(guarded.matches("quad_broadcast(key").count(), 2);
+    assert_eq!(guarded.matches("is_null_texture(").count(), 2);
 }
 
 #[test]
@@ -357,19 +364,29 @@ fn implicit_samples_check_the_sampler_index_too() {
     sampler.args[3] = marked;
     entry.code.push(sampler);
     let plan = verify::check(&ir, Some(&rs)).unwrap();
-    emit::source(&ir, &plan, "gradients").unwrap();
+    assert!(!emit::source(&ir, &plan, "gradients")
+        .unwrap()
+        .contains("indexed=1"));
     // The texture remains marked. Neither spelling of the sampler flag
     // proves quad agreement at a varying sampler index.
     for flag in [marked, unmarked] {
         let sampler = ir.blocks[0].code.last_mut().unwrap();
         sampler.args[2] = lane;
         sampler.args[3] = flag;
-        rejected(&ir, &rs, "implicit derivatives");
+        let plan = verify::check(&ir, Some(&rs)).unwrap();
+        let (text, sites) = emit::source_with_gradients(&ir, &plan, "gradients", false).unwrap();
+        assert!(sites
+            .iter()
+            .any(|s| s.indexed && s.unmarked_index == (flag == unmarked)));
+        let tex = plan.access[plan.handles[&texture]].index_value.unwrap();
+        assert!(text.contains("indexed=1"));
+        assert!(text.contains(&format!("key{lane} == pick{lane}")));
+        assert!(text.contains(&format!("key{tex} == pick{tex}")));
     }
 }
 
 #[test]
-fn reject_a_derivative_in_one_arm_of_the_guarded_schedule() {
+fn widen_only_the_derivative_in_one_arm_of_the_guarded_schedule() {
     let rs = pixel_root();
     // Move the first explicit derivative into just the discard arm.
     // Keep its operand available and its users valid by using the second
@@ -406,14 +423,16 @@ fn reject_a_derivative_in_one_arm_of_the_guarded_schedule() {
     }
     ir.blocks[arm].code.push(dx);
     let plan = verify::check(&ir, Some(&rs)).unwrap();
-    let err = emit::source(&ir, &plan, "divergent").unwrap_err();
-    assert!(
-        err.is_unsupported()
-            && err
-                .to_string()
-                .contains("derivatives in potentially nonuniform"),
-        "{err}"
+    let text = emit::source(&ir, &plan, "divergent").unwrap();
+    assert_eq!(
+        text.matches("PF_QUAD_GRADIENT masked=1 temporary=1")
+            .count(),
+        1
     );
+    assert!(text.contains("if (quad_any(pf_live))"));
+    assert!(text.contains("if (pf_take)"));
+    assert_eq!(text.matches("discard_fragment(").count(), 1);
+    assert_eq!(text.matches("return pf_out;").count(), 1);
 }
 
 #[test]

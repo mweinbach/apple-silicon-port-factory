@@ -79,6 +79,10 @@ fn absent(ir: &Shader, id: Id) -> Result<()> {
 }
 
 impl Shape {
+    pub(super) fn spatial_axes(self) -> usize {
+        self.axes
+    }
+
     /// Supply the synthetic row only after checking all logical operands.
     /// Sample at its center even with linear filtering and V border mode.
     /// Integer coordinates, offsets and both derivatives use zero for Y.
@@ -210,9 +214,6 @@ pub(super) fn verify(
     let srv = r.class == Class::Srv;
     match op {
         // Graphics validates the stage before forwarding implicit LOD (60, 61, 64).
-        64 if !matches!(r.kind, Kind::Texture1d { .. } | Kind::Texture1dArray { .. }) => {
-            return Err(unsupported("implicit SampleCmp outside 1D textures"));
-        }
         63..=65 => return explicit::verify(ir, plan, i, op, signature),
         73 => return gather::verify(ir, plan, i, n, signature),
         60..=62 => {
@@ -244,14 +245,8 @@ pub(super) fn verify(
             if !srv || plan.access[sampler].kind != Kind::Sampler {
                 return Err(invalid("sampling requires an SRV and sampler"));
             }
-            // Implicit Sample and SampleBias check quad convergence once
-            // the whole binding plan is known. Keep the gather restriction.
-            if ir.graphics.is_some()
-                && op == 73
-                && (r.nonuniform || plan.access[sampler].nonuniform)
-            {
-                return Err(unsupported("nonuniform sampling with implicit derivatives"));
-            }
+            // Implicit samples use the final binding plan for quad execution.
+            // The separate fixed-level gather checks live in gather::verify.
             s.coordinates(ir, &a[2..6])?;
             plan.access[n].read = true;
             plan.access[n].sampled = true;

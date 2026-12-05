@@ -4,11 +4,12 @@ use super::{
     bindings::{Binding, Plan, ResourceAccess, ResourceKind as Kind},
     invalid,
     ir::*,
-    unsupported, wave, Result,
+    unsupported, wave, FragmentGradient, Result,
 };
 use std::fmt::Write;
 
 mod flow;
+mod gradients;
 
 const HEADER: &str = r#"#include <metal_stdlib>
 using namespace metal;
@@ -43,7 +44,11 @@ pub(super) fn preamble() -> String {
 }
 
 pub(super) fn preamble_for(plan: &Plan) -> String {
-    let mut s = if plan.access.iter().any(|r| matches!(r.kind, Kind::TypedBuffer { .. })) {
+    let mut s = if plan
+        .access
+        .iter()
+        .any(|r| matches!(r.kind, Kind::TypedBuffer { .. }))
+    {
         preamble()
     } else {
         common_preamble()
@@ -57,31 +62,33 @@ pub(super) fn preamble_for(plan: &Plan) -> String {
     s
 }
 
+#[cfg(test)]
 pub(super) fn source(ir: &Shader, plan: &Plan, entry: &str) -> Result<String> {
-    source_with_routing(ir, plan, entry, false)
+    Ok(source_with_gradients(ir, plan, entry, false)?.0)
 }
 
-pub(super) fn source_with_routing(
+pub(super) fn source_with_gradients(
     ir: &Shader,
     plan: &Plan,
     entry: &str,
     ordered_routing: bool,
-) -> Result<String> {
+) -> Result<(String, Vec<FragmentGradient>)> {
     let mut s = preamble_for(plan);
     if ir.values.iter().any(|v| v.ty == DOUBLE) {
         s.push_str(include_str!("binary64.metal"));
     }
     super::ray_query::preamble(&mut s, ir);
-    if let Some(g) = &ir.graphics {
-        if ordered_routing && g.vertex {
-            return super::geometry::ordered_vertex(s, ir, plan, entry);
-        }
-        g.emit(&mut s, ir, plan, entry, ordered_routing)?;
-        return Ok(s);
-    }
     if let Some(m) = &ir.mesh {
         m.emit(&mut s, ir, plan, entry)?;
-        return Ok(s);
+        return Ok((s, Vec::new()));
+    }
+    if let Some(g) = &ir.graphics {
+        if ordered_routing && g.vertex {
+            let msl = super::geometry::ordered_vertex(s, ir, plan, entry)?;
+            return Ok((msl, Vec::new()));
+        }
+        let sites = g.emit(&mut s, ir, plan, entry, ordered_routing)?;
+        return Ok((s, sites));
     }
     // A valid external name can still be an MSL keyword or collide with a
     // helper declaration. Only the checked host name enters the string.
@@ -102,7 +109,7 @@ pub(super) fn source_with_routing(
     wave::compute_ids(&mut s, ir)?;
     body(&mut s, ir, plan, "return;")?;
     s.push_str("}\n");
-    Ok(s)
+    Ok((s, Vec::new()))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,13 +123,27 @@ pub(super) enum ControlFlow {
 /// Common stage body. Stage wrappers supply the exit (for example a return
 /// of an output struct). Reject BlockSelector for convergence-sensitive ops.
 pub(super) fn body(s: &mut String, ir: &Shader, plan: &Plan, exit: &str) -> Result<ControlFlow> {
+    Ok(body_with_gradients(s, ir, plan, exit)?.0)
+}
+
+pub(super) fn body_with_gradients(
+    s: &mut String,
+    ir: &Shader,
+    plan: &Plan,
+    exit: &str,
+) -> Result<(ControlFlow, Vec<FragmentGradient>)> {
     super::memory::declarations(s, ir, &plan.memory);
     body_in_scope(s, ir, plan, exit)
 }
 
 /// Wrappers with cooperative epilogues declare group storage outside the
 /// scope that implements per-invocation returns.
-pub(super) fn body_in_scope(s: &mut String, ir: &Shader, plan: &Plan, exit: &str) -> Result<ControlFlow> {
+pub(super) fn body_in_scope(
+    s: &mut String,
+    ir: &Shader,
+    plan: &Plan,
+    exit: &str,
+) -> Result<(ControlFlow, Vec<FragmentGradient>)> {
     body_with(s, ir, plan, exit, |_, _, _| Ok(false))
 }
 
@@ -133,15 +154,21 @@ pub(super) fn body_with(
     plan: &Plan,
     exit: &str,
     mut stage: impl FnMut(&mut String, &mut String, &Inst) -> Result<bool>,
-) -> Result<ControlFlow> {
+) -> Result<(ControlFlow, Vec<FragmentGradient>)> {
     // Linked stages can have their own semantic verifier. Never omit an
     // undefined edge copy without the same proof on the final graph.
     let guards = super::guards::verify(ir)?;
+    let gradients = gradients::lower(ir, plan)?;
+    let masked = gradients.values().any(|site| site.info.masked);
+    let mut sites = Vec::with_capacity(gradients.len());
     super::texture::gather_declarations(s, ir, plan);
     let mut blocks = Vec::new();
     let mut split = None;
     for (n, b) in ir.blocks.iter().enumerate() {
-        let mut text = format!("// block {n}\n");
+        let mut quad = String::new();
+        let mut text = String::new();
+        let comment = if masked { &mut quad } else { &mut text };
+        writeln!(comment, "// block {n}").unwrap();
         for (index, i) in b.code.iter().enumerate() {
             if plan.memory.masked_sync == Some((n, index)) {
                 let mut barrier = String::new();
@@ -161,7 +188,13 @@ pub(super) fn body_with(
                     continue;
                 }
                 let ty = ir.ty(id)?;
-                if matches!(i.op, Op::Dx { opcode: super::ray_query::ALLOCATE, .. }) {
+                if matches!(
+                    i.op,
+                    Op::Dx {
+                        opcode: super::ray_query::ALLOCATE,
+                        ..
+                    }
+                ) {
                     writeln!(s, "  PFIntersectionQuery q{id};").unwrap();
                     writeln!(s, "  PFRayQuery<{}u> v{id};", ir.uint(i.args[0])?).unwrap();
                 } else if guards.leader_only.contains(&id) {
@@ -180,6 +213,16 @@ pub(super) fn body_with(
                 } else if ty != Ty::Handle {
                     writeln!(s, "  {} v{id};", msl_type(ty)?).unwrap();
                 }
+                if let Some(site) = gradients.get(&id) {
+                    sites.push(site.info);
+                    if site.info.masked {
+                        flow::flush_active(&mut quad, &mut text);
+                        quad.push_str(&site.code);
+                    } else {
+                        text.push_str(&site.code);
+                    }
+                    continue;
+                }
             }
             let guard = guards.store_condition(i);
             if let Some((flag, nonzero)) = guard {
@@ -191,7 +234,16 @@ pub(super) fn body_with(
                 text.push_str("}\n");
             }
         }
-        blocks.push(text);
+        if masked {
+            flow::flush_active(&mut quad, &mut text);
+            blocks.push(quad);
+        } else {
+            blocks.push(text);
+        }
+    }
+    if masked {
+        flow::write_quads(s, ir, &blocks, exit)?;
+        return Ok((ControlFlow::Scoped, sites));
     }
     let convergent = plan.memory.group_sync || super::graphics::uses_derivatives(ir);
     let flow = flow::write(s, ir, &blocks, exit, convergent, split)?;
@@ -200,7 +252,7 @@ pub(super) fn body_with(
             "group synchronization requires structured control flow",
         ));
     }
-    Ok(flow)
+    Ok((flow, sites))
 }
 
 pub(super) fn msl_type(ty: Ty) -> Result<&'static str> {
@@ -309,7 +361,11 @@ fn buffer_argument(
                 Kind::ConstantBuffer { bytes } => format!("{bytes}ul"),
                 _ => "~0ul".into(), // D3D root SRV/UAV carries only a GPU address.
             };
-            writeln!(s, "    {qualifier}device uint* p = {ptr};\n    ulong size = {size};").unwrap();
+            writeln!(
+                s,
+                "    {qualifier}device uint* p = {ptr};\n    ulong size = {size};"
+            )
+            .unwrap();
         }
         _ => {
             let (ty, slot) = match layout {
@@ -434,8 +490,14 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
                 .unwrap()
                 .instruction(s, ir, i, opcode);
         }
-        Op::Dx { opcode: op @ 168..=173, .. } => {
-            return ir.mesh.as_ref().ok_or_else(|| invalid("missing mesh stage"))?
+        Op::Dx {
+            opcode: op @ 168..=173,
+            ..
+        } => {
+            return ir
+                .mesh
+                .as_ref()
+                .ok_or_else(|| invalid("missing mesh stage"))?
                 .instruction(s, ir, i, op);
         }
         Op::Dx { opcode, .. } if wave::is_opcode(opcode) => return wave::emit(s, ir, i, opcode),
