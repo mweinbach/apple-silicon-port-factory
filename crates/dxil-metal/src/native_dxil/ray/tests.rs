@@ -558,7 +558,7 @@ fn relative_library_indices_and_linked_texture_effects() {
                 .iter()
                 .find(|a| a.class == crate::DescriptorRangeType::Sampler)
                 .unwrap();
-            assert!(sampler.zero_bias);
+            assert!(!sampler.zero_bias && sampler.sampler_lod.has_footprint());
             assert!(t.msl.contains("gradient2d("));
             assert!(t.msl.contains("access::read_write"));
             assert!(t.msl.contains(".fence()"));
