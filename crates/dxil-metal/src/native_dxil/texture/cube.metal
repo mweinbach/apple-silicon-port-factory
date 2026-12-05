@@ -1,7 +1,7 @@
 
-// D3D11.3 §§7.18.12–13, 7.18.16.2. On Apple9 a hardware linear
+// D3D11.3 §§7.18.12–13, 7.18.16.2–3. On Apple9 a hardware linear
 // sample of RG11B10Float can round a half-weight sum to half precision.
-// Read the unchanged view at integer centers and filter in float.
+// Separately rounding the rows to float can still break monotonicity.
 
 // Face order is +X, -X, +Y, -Y, +Z, -Z. Each row gives the neighbors
 // across left, right, top and bottom. Each entry describes the neighbor
@@ -42,34 +42,47 @@ inline float4 pf_cube_spatial(uint face, float2 uv, int side, Fetch fetch) {
     p = select(p, float2(0.0f), isnan(p));
     p = rint(p * 256.0f) * (1.0f / 256.0f);
     int2 xy = int2(floor(p));
-    float2 f = p - float2(xy);
+    uint2 f = uint2((p - float2(xy)) * 256.0f);
 
     int last = side - 1;
     bool x = xy.x < 0 || xy.x >= last;
     bool y = xy.y < 0 || xy.y >= last;
     int2 home = clamp(xy, int2(0), int2(last));
-    float4 a = fetch(uint2(home), face);
-
-    // Use the primary-face tap as the origin. Interior reads advance by
-    // one column or row. Crossing an edge also rotates the diagonal.
-    int3 right(home + int2(1, 0), face);
-    int3 down(home + int2(0, 1), face);
-    int3 diagonal(home + 1, face);
     bool left = xy.x < 0;
     bool top = xy.y < 0;
-    if (x) right = pf_cube_edge(pf_cube_edges[face][left ? 0 : 1], home.y, last, diagonal);
-    float4 b = fetch(uint2(right.xy), uint(right.z));
-    if (y) down = pf_cube_edge(pf_cube_edges[face][top ? 2 : 3], home.x, last, diagonal);
-    float4 c = fetch(uint2(down.xy), uint(down.z));
 
-    // At a corner the next along-edge position is unused. Share its
-    // weight by thirds in primary, X neighbor, Y neighbor order.
-    float4 d = x && y ? ((a + b) + c) / 3.0f : fetch(uint2(diagonal.xy), uint(diagonal.z));
+    // Measure both distances from the tap on the primary face. A
+    // left/top crossing extends at most half a texel, so f stays below
+    // 256 on both axes and the primary tap always has positive weight.
+    f = select(f, 256u - f, xy < 0);
+    uint2 near = 256u - f;
+    uint diagonal_weight = f.x * f.y;
+    bool corner = x && y;
+    // Keep the missing corner tap's thirds exact. With a common
+    // denominator 3 * 65536 each real tap gets 3*w + w_missing.
+    uint scale = corner ? 3u : 1u;
+    uint extra = corner ? diagonal_weight : 0u;
+    PFPackedSum sum = {};
+    pf_packed_add(sum, fetch(uint2(home), face), scale * near.x * near.y + extra);
 
-    // Put left and top neighbors first without complementing a weight.
-    float4 u = pf_cube_blend(left ? b : a, left ? a : b, f.x);
-    float4 v = pf_cube_blend(left ? d : c, left ? c : d, f.x);
-    return pf_cube_blend(top ? v : u, top ? u : v, f.y);
+    // Crossing an edge rotates the diagonal. Never read a zero-weight
+    // neighbor, which might contain an infinity or NaN.
+    int3 diagonal(home + 1, face);
+    if (f.x != 0u) {
+        int3 b(home + int2(1, 0), face);
+        if (x) b = pf_cube_edge(pf_cube_edges[face][left ? 0 : 1], home.y, last, diagonal);
+        pf_packed_add(sum, fetch(uint2(b.xy), uint(b.z)), scale * f.x * near.y + extra);
+    }
+    if (f.y != 0u) {
+        int3 c(home + int2(0, 1), face);
+        if (y) c = pf_cube_edge(pf_cube_edges[face][top ? 2 : 3], home.x, last, diagonal);
+        pf_packed_add(sum, fetch(uint2(c.xy), uint(c.z)), scale * near.x * f.y + extra);
+    }
+    if (corner) return pf_packed_thirds(sum);
+    if (diagonal_weight != 0u) {
+        pf_packed_add(sum, fetch(uint2(diagonal.xy), uint(diagonal.z)), diagonal_weight);
+    }
+    return pf_packed_result(sum, 0x1p-36f);
 }
 
 template<class Width, class Read>
