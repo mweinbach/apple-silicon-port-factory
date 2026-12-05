@@ -361,9 +361,25 @@ impl Registry {
             })
     }
 
-    // This only selects possible sampler copies. Actual directory
-    // admission still checks each generation, format, visibility and
-    // alias, retaining all denied entries as ordered GPU faults.
+    // Only a hint for selecting private copies under the submission lock.
+    // Leave pinning, diagnostics and acceptance to the original admission
+    // of the slot. Indexed admission retains denied entries as GPU faults.
+    pub(in crate::metal::native) fn half_metadata(
+        &self,
+        slot: Slot,
+        exact: Option<Generation>,
+    ) -> Option<u64> {
+        let p = self
+            .publication((Class::Srv, slot), exact, "missing view")
+            .ok()?;
+        match &p.fact {
+            Fact::View(Ok(View::Texture { half_metadata, .. })) if *half_metadata != 0 => {
+                Some(*half_metadata)
+            }
+            _ => None,
+        }
+    }
+
     pub(in crate::metal::native) fn indexed_half(
         &self,
         range: &IndexedRange,
@@ -371,10 +387,7 @@ impl Registry {
     ) -> bool {
         self.indexed_writes(range, access).any(|(_, write)| {
             let Ok(Some((generation, slot))) = write else { return false };
-            let Ok(p) = self.publication((Class::Srv, slot), Some(generation), "missing view") else {
-                return false;
-            };
-            matches!(&p.fact, Fact::View(Ok(View::Texture { half_metadata, .. })) if *half_metadata != 0)
+            self.half_metadata(slot, Some(generation)).is_some()
         })
     }
 }

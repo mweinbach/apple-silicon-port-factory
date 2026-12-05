@@ -84,9 +84,19 @@ fn physical() {
 fn shared() {
     let q = Queue::new(ListType::Direct, "shared half samples").unwrap();
     routes::run(&q, true);
+    let pipeline = ShaderPipeline::global().unwrap();
+    let stats = pipeline.stats();
+    eprintln!(
+        "{} conversions, {} disk hits, {}",
+        stats.compiles,
+        stats.disk_hits,
+        pipeline.converter_fingerprint()
+    );
     // Each pipeline asserts the actual producer. Mixed discovery also
     // opens the reference compiler to identify its cache namespace.
     if std::env::var("PORT_SHADER_BACKEND").as_deref() == Ok("cache-only") {
+        assert_eq!(stats.compiles, 0);
+        assert!(stats.disk_hits > 0);
         converters::assert_no_converters();
     } else {
         assert_eq!(

@@ -81,9 +81,7 @@ impl Plan {
                 // The indexed directory and any rebased mip below also
                 // need the filter words from the selected private pair.
                 if let Some(tables) = &mut aliases.tables {
-                    tables
-                        .select_filters(group, &aliases.indexed_slots, live, keep)
-                        .map_err(|e| format!("native descriptor admission: {e}"))?;
+                    tables.select_filters(group, &aliases.indexed_slots, live, keep)?;
                 }
                 aliases.projection = projection.as_ref().map(super::mip::Selection::new);
                 aliases.inactive = inactive.as_deref().map(super::inactive::Selection::new);
