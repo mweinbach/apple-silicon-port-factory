@@ -243,6 +243,12 @@ impl Selection {
         Ok(())
     }
 
+    // The tile proof needs the original table. Even a replacement at a
+    // different index publishes a private copy of this root parameter.
+    pub(super) fn projects(&self, binding: Binding) -> bool {
+        matches!(binding, Binding::Table { offset, .. } if self.slots.contains_key(&offset))
+    }
+
     fn replacement(&mut self, binding: Binding) -> Result<&mut Replacement, String> {
         let Binding::Table { offset, index } = binding else {
             return Err("a projected view needs a root table".into());
