@@ -15,6 +15,7 @@ mod device;
 pub mod geometry;
 mod group;
 pub mod tensor;
+pub mod tessellation;
 mod translate;
 #[cfg(feature = "metal")]
 pub use device::{check_functions, link, load_library};

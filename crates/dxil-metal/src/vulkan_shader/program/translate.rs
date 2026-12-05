@@ -23,6 +23,9 @@ pub fn translate(stages: &[Stage<'_>]) -> Result<Translation, Failure> {
     let model = group::select(stages.iter().map(|s| s.model))?;
     let result = match (model, stages) {
         (None, _) => super::tensor::translate(stages),
+        (Some(ExecutionModel::TessellationControl | ExecutionModel::TessellationEvaluation), _) => {
+            super::tessellation::translate(stages)
+        }
         (Some(ExecutionModel::Geometry), _) => super::geometry::translate(stages),
         (Some(ExecutionModel::GLCompute), [s]) => {
             ordinary(s, ShaderStage::Compute, FunctionKind::Kernel)
