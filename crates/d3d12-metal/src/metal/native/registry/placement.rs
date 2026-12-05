@@ -148,6 +148,7 @@ pub(super) fn unique_address<T>(
 #[derive(Default)]
 pub(super) struct Spans {
     pub(super) images: Option<Box<super::handoff::Operation>>,
+    pub(super) colors: Option<Box<super::color::Readers>>,
     bounds: BTreeMap<(usize, u64), Bound>,
     active: Vec<Slots>,
     has_nonstorage: bool,
@@ -157,9 +158,16 @@ struct Bound {
     end: u64,
     owner: usize,
     accessed: bool,
+    repeated: bool,
 }
 
 impl Spans {
+    pub(super) fn sole_operand(&self, r: Range) -> bool {
+        self.bounds.get(&(r.heap, r.lo)).is_some_and(|b| {
+            b.owner == r.owner && b.end == r.hi && b.accessed && !b.repeated
+        })
+    }
+
     fn access(&mut self, r: Range, accessed: bool, activity: &mut Activity) -> Result<(), String> {
         if self.add(r, accessed)? {
             // Check at the exact operand for its slot diagnostic. A
@@ -204,6 +212,7 @@ impl Spans {
         {
             let end = bound.end;
             if start == lo && end == hi && bound.owner == owner {
+                bound.repeated = true;
                 let first_access = accessed && !bound.accessed;
                 bound.accessed |= accessed;
                 return Ok(first_access);
@@ -220,6 +229,7 @@ impl Spans {
                 end: hi,
                 owner,
                 accessed,
+                repeated: false,
             },
         );
         Ok(accessed)

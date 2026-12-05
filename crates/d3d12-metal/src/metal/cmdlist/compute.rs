@@ -190,6 +190,8 @@ impl CommandList {
                 &[],
             )?;
             self.record_dispatch_uses(&pso, Some([x, y, z]))?;
+        } else {
+            self.opaque_depth_work();
         }
         self.flush_icb_prepass_if_pending();
         let indirect = if native {

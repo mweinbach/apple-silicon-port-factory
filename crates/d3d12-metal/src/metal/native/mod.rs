@@ -30,7 +30,7 @@ mod validate;
 mod view_lod;
 mod views;
 
-pub(super) use registry::{native_sampler_layout, BufferAddress, RecordedResource};
+pub(super) use registry::{native_sampler_layout, BufferAddress, ColorClear, RecordedResource};
 #[cfg(target_os = "macos")]
 pub(super) use validate::check_component;
 
@@ -79,14 +79,19 @@ pub(super) struct Group {
 
 pub(super) enum Step {
     Group(Group),
+    ColorClear(ColorClear),
     Access(RecordedResource),
     Alias(AliasingBarrier),
+    DepthHandoff(Box<registry::DepthHandoff>),
 }
 
 /// Allocated only once a list records native work or placement dependencies.
 #[derive(Default)]
 pub(super) struct Plan {
     pub(super) has_direct: bool,
+    // A possible color reader must follow the last opaque scaler pass,
+    // including any split into a new Metal command buffer.
+    pub(super) color_start: usize,
     pub(super) roots: tables::Roots,
     line_cache: Option<line::Layout>,
     pub(super) rays: Vec<crate::rt::native::DispatchCheck>,
@@ -96,4 +101,5 @@ pub(super) struct Plan {
     // Flat storage for non-descriptor operands. The same allocation can
     // legitimately appear on opposite sides of a barrier in different groups.
     pub(super) inputs: Vec<Input>,
+    depth_order: Option<Box<registry::DepthOrder>>,
 }

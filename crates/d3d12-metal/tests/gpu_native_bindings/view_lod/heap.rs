@@ -3,6 +3,11 @@
 use super::*;
 use dxil_metal::{native::NativeBindings, root_signature::flags, CompileOptions, CompileRequest};
 
+#[path = "heap/linked.rs"]
+mod linked;
+#[path = "heap/operations.rs"]
+mod operations;
+
 const SAMPLES: &[u8] = include_bytes!("../../fixtures/heap_lod.samples.dxil");
 const GATHER_TOO: &[u8] = include_bytes!("../../fixtures/heap_lod.gather_too.dxil");
 const QUERY_TOO: &[u8] = include_bytes!("../../fixtures/heap_lod.query_too.dxil");
@@ -461,6 +466,8 @@ pub(super) fn packed_floor(q: &Queue) {
 }
 
 pub(super) fn run(q: &Queue) {
+    operations::run(q);
+    linked::run(q);
     let d = Draw::new();
     let ib = buffer(&[0, 1, 2]);
     let two = image(q, 2, false);

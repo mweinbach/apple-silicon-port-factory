@@ -208,6 +208,7 @@ impl CommandList {
         use crate::metal::metalfx::UpscaleBackend;
 
         self.flush_icb_prepass_if_pending();
+        self.flush_depth_handoff()?;
         let mut touch = Vec::with_capacity(6);
         for r in [params.output, params.color, params.depth, params.motion] {
             self.placed_access(r);
@@ -1575,6 +1576,9 @@ impl CommandList {
         self.bar.has_gpu_work = true;
         self.bar.uav_passthrough.clear();
         self.bar.cs_disp_passthrough.clear();
+        if let Some(plan) = &mut self.native_checks {
+            plan.color_start = plan.steps.len();
+        }
         let policy = metalfx_post_sync_policy(
             output_usage,
             has_fence,
@@ -2303,6 +2307,7 @@ impl CommandList {
         if desc.Width == 0 || desc.Height == 0 || desc.Depth == 0 {
             return Ok(());
         }
+        self.opaque_depth_work();
         let so = self
             .rt_pso
             .clone()

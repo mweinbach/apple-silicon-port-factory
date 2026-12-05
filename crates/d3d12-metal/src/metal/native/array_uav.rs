@@ -151,6 +151,7 @@ fn null_support(w: [u32; 6], component: u32) -> Option<u32> {
     .then_some(extra)
 }
 
+#[cfg(any(target_os = "macos", test))]
 pub(in crate::metal) fn unselected_null(w: [u32; 6], component: u32) -> bool {
     null_support(w, component).is_some_and(|bits| bits & format::support2::UAV_TYPED_STORE != 0)
 }

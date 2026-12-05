@@ -2,7 +2,7 @@
 //! Walk their *submitted* operands in order. In D3D's advanced model the
 //! first use needs no activation, but two distinct uses of the same bytes
 //! need an intervening alias barrier. A new Execute call starts fresh.
-use super::handoff::Earlier;
+use super::{color::Read, handoff::Earlier};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,7 +22,16 @@ struct Last {
     end: u64,
     owner: usize,
     allowed: Vec<usize>,
-    earlier: Option<Earlier>,
+    earlier: Option<Box<Evidence>>,
+}
+
+// Both proofs expire on precisely the same storage access. A possible
+// reader for an actual RTV clear alone cannot justify a compute discard.
+#[derive(Clone, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
+struct Evidence {
+    compute: Option<Earlier>,
+    color: Option<Read>,
 }
 
 impl Last {
@@ -185,20 +194,26 @@ impl Activity {
         }
     }
 
+    fn evidence(&mut self, r: Range) -> Option<&mut Evidence> {
+        let last = self.spans.get_mut(&(r.heap, r.lo))?;
+        if last.owner != r.owner || last.end != r.hi || !last.allowed.is_empty() {
+            return None;
+        }
+        self.tagged = true;
+        self.barriers += 1;
+        Some(last.earlier.get_or_insert_with(Default::default))
+    }
+
     pub(super) fn remember(&mut self, r: Range, earlier: Earlier) {
-        if let Some(last) = self.spans.get_mut(&(r.heap, r.lo)) {
-            if last.owner == r.owner && last.end == r.hi && last.allowed.is_empty() {
-                last.earlier = Some(earlier);
-                self.tagged = true;
-                self.barriers += 1;
-            }
+        if let Some(e) = self.evidence(r) {
+            e.compute = Some(earlier);
         }
     }
 
     pub(super) fn earlier(&self, r: Range) -> Option<(usize, Earlier)> {
         let last = self.spans.get(&(r.heap, r.lo))?;
         (last.end == r.hi && last.allowed.is_empty()).then_some(())?;
-        Some((last.owner, last.earlier?))
+        Some((last.owner, last.earlier.as_ref()?.compute?))
     }
 
     // The tag belongs to an entire earlier allocation. A smaller new
@@ -207,7 +222,8 @@ impl Activity {
     pub(super) fn covering_image(&self, r: Range) -> Option<(Range, Earlier)> {
         let last = self.spans.get(&(r.heap, r.lo))?;
         (r.lo < r.hi && r.hi <= last.end && last.allowed.is_empty()).then_some(())?;
-        Some((Range { hi: last.end, owner: last.owner, ..r }, last.earlier?))
+        let earlier = last.earlier.as_ref()?.compute?;
+        Some((Range { hi: last.end, owner: last.owner, ..r }, earlier))
     }
 
     pub(super) fn initialize_image(
@@ -250,6 +266,55 @@ impl Activity {
         self.barriers += 1;
         Ok(())
     }
+
+    pub(super) fn remember_color(&mut self, read: Read) {
+        if let Some(e) = self.evidence(read.range) {
+            e.color = Some(read);
+        }
+    }
+
+    // A split remainder must never masquerade as the whole old placement.
+    // Consume the exact interval without granting any later switches back.
+    pub(super) fn clear_after_read(
+        &mut self,
+        next: Range,
+        size: [u32; 2],
+        start: usize,
+    ) -> Option<Read> {
+        let last = self.spans.get_mut(&(next.heap, next.lo))?;
+        let read = last.earlier.as_ref()?.color?;
+        if last.end != next.hi || !last.allowed.is_empty() || last.owner == next.owner
+            || read.range != (Range { owner: last.owner, ..next })
+            || read.size == size || read.step < start
+        {
+            return None;
+        }
+        last.owner = next.owner;
+        last.earlier = None;
+        self.barriers += 1;
+        Some(read)
+    }
+}
+
+impl Activity {
+    /// The copy consumed all grants on its source. A larger clear must
+    /// not also acquire an adjacent live interval. On shrink, leave the
+    /// source suffix for the normal barrier and access checks.
+    pub(super) fn sole_depth_source(&self, before: Range, after: Range) -> bool {
+        if before.heap != after.heap
+            || before.lo != after.lo
+            || before.owner == after.owner
+            || before.lo >= before.hi
+            || after.lo >= after.hi
+        {
+            return false;
+        }
+        let mut overlaps = self.overlaps(after.heap, after.lo, after.hi);
+        matches!(overlaps.next(), Some(((_, start), last))
+            if *start == before.lo && last.end == before.hi && last.owner == before.owner
+                && last.allowed.is_empty())
+            && overlaps.next().is_none()
+    }
 }
 
 #[cfg(test)]
@@ -274,6 +339,31 @@ mod tests {
         hi: 16,
         ..A
     };
+
+    #[test]
+    fn depth_resize_requires_one_exact_active_source() {
+        let mut s = Activity::default();
+        let small = Range { owner: 2, hi: 8, ..A };
+        let large = Range { hi: 16, ..small };
+        assert!(!s.sole_depth_source(A, small));
+        s.access(A).unwrap();
+        assert!(s.sole_depth_source(A, small));
+        assert!(s.sole_depth_source(A, large));
+        for other in [A, B, C, Range { heap: 2, ..small }, Range { hi: A.lo, ..small }] {
+            assert!(!s.sole_depth_source(A, other));
+        }
+        assert!(!s.sole_depth_source(Range { hi: 10, ..A }, small));
+        let tail = Range { lo: A.hi, ..C };
+        s.access(tail).unwrap();
+        assert!(!s.sole_depth_source(A, large));
+        assert!(s.sole_depth_source(A, small));
+        s.barrier(Some(A), Some(small));
+        assert!(!s.sole_depth_source(A, small));
+        s.access(small).unwrap();
+        assert!(s.access(A).is_err());
+        assert!(s.access(Range { lo: small.hi, hi: A.hi, ..C }).is_err());
+        s.access(tail).unwrap();
+    }
 
     #[test]
     fn partial_transfers_leave_the_rest_active() {
