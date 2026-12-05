@@ -11,7 +11,7 @@ use d3d12_metal::layout::PlacedFootprint;
 use d3d12_metal::mesh::{MeshDesc, MeshPipeline};
 use d3d12_metal::metal::clear::ClearValue;
 use d3d12_metal::metal::cmdlist::{AliasingBarrier, Barrier, CommandAllocator, CommandList, CopyBox, CopyLoc, TargetView};
-use d3d12_metal::metal::descriptor::{self, heap_kind, DescriptorHeap};
+use d3d12_metal::metal::descriptor::{self, heap_kind, resource_heap, sampler_heap, DescriptorHeap};
 use d3d12_metal::metal::fence::Fence;
 use d3d12_metal::metal::heap::Heap;
 use d3d12_metal::metal::indirect::{arg as indirect_arg, ArgumentDesc, IndirectLayout};
@@ -20,7 +20,7 @@ use d3d12_metal::metal::query::{self, QueryHeap};
 use d3d12_metal::metal::queue::{ListType, Queue};
 use d3d12_metal::metal::resource::Resource;
 use d3d12_metal::metal::swapchain::Swapchain;
-use d3d12_metal::metal::views::{self, SamplerDesc};
+use d3d12_metal::metal::views::SamplerDesc;
 use d3d12_metal::state::{
     self, BlendDesc, DepthStencilDesc, DepthStencilDesc1, DepthStencilDesc2, RasterizerDesc,
     RasterizerDesc1, RasterizerDesc2,
@@ -84,30 +84,14 @@ impl LiveDescHeap {
         self.heap.gpu_base + idx * self.heap.descriptor_size() as u64
     }
 
-    /// Write a 24-byte `IRDescriptorTableEntry` into slot `idx` with bounds checks.
-    fn write_entry(&mut self, idx: usize, entry: &[u8; 24]) -> Result<(), String> {
+    fn entry_addr(&self, idx: usize, kind: u32) -> Result<usize, String> {
         if idx >= self.heap.count as usize {
             return Err(format!("descriptor slot {idx} out of range ({})", self.heap.count));
         }
-        if self.heap.descriptor_size() != 24 {
-            return Err("attempted to write 24-byte descriptor into RTV/DSV heap".into());
+        if self.heap.kind != kind || !matches!(kind, heap_kind::CBV_SRV_UAV | heap_kind::SAMPLER) {
+            return Err("descriptor heap type mismatch".into());
         }
-        let dst = self.live_cpu_addr(idx) as *mut u8;
-        unsafe { std::ptr::copy_nonoverlapping(entry.as_ptr(), dst, 24) };
-        Ok(())
-    }
-
-    fn read_entry(&self, idx: usize) -> Result<[u8; 24], String> {
-        if idx >= self.heap.count as usize {
-            return Err(format!("descriptor slot {idx} out of range ({})", self.heap.count));
-        }
-        if self.heap.descriptor_size() != 24 {
-            return Err("attempted to read 24-byte descriptor from RTV/DSV heap".into());
-        }
-        let mut out = [0u8; 24];
-        let src = self.live_cpu_addr(idx) as *const u8;
-        unsafe { std::ptr::copy_nonoverlapping(src, out.as_mut_ptr(), 24) };
-        Ok(out)
+        Ok(self.live_cpu_addr(idx))
     }
 }
 
@@ -292,6 +276,9 @@ pub struct MetalBackend {
     /// Queues released during replay, kept in the synchronization set until drained so
     /// `drain_unblocked_queues()` and `wait_all_idle()` still wait on their submitted GPU work.
     retired_queues: Vec<(u64, Arc<Queue>)>,
+    /// A GPU-selected descriptor can fail after CPU admission. Keep the first
+    /// diagnostic even across intermediate drains and final queue Release.
+    execution_error: Option<String>,
     /// Fences released during replay, kept reachable for `Drop` unblock signaling until drained.
     retired_fences: Vec<(u64, Arc<Fence>)>,
     /// Most recently presented swapchain back buffer (primary target for `--golden`).
@@ -335,6 +322,7 @@ impl MetalBackend {
             swapchain_queues: HashMap::new(),
             retired: Vec::new(),
             retired_queues: Vec::new(),
+            execution_error: None,
             retired_fences: Vec::new(),
             last_presented: None,
             last_rtv: None,
@@ -365,18 +353,33 @@ impl MetalBackend {
         Ok(())
     }
 
-    pub fn wait_all_idle(&mut self) {
-        for q in self.queues.values() {
-            q.wait_idle();
+    fn drain_queue(error: &mut Option<String>, id: u64, q: &Queue) {
+        q.wait_idle();
+        if let Some(e) = q.take_submission_error() {
+            error.get_or_insert_with(|| format!("queue {id:#x} execution failed: {e}"));
         }
-        for (_, q) in &self.retired_queues {
-            q.wait_idle();
+    }
+
+    pub fn wait_all_idle(&mut self) {
+        for (&id, q) in &self.queues {
+            Self::drain_queue(&mut self.execution_error, id, q);
+        }
+        for (id, q) in &self.retired_queues {
+            Self::drain_queue(&mut self.execution_error, *id, q);
         }
         self.queue_busy.clear();
         self.queue_waits.clear();
         self.retired_queues.clear();
         self.retired_fences.clear();
         self.retired.clear();
+    }
+
+    fn checked_idle(&mut self) -> Result<(), String> {
+        self.wait_all_idle();
+        match &self.execution_error {
+            Some(e) => Err(e.clone()),
+            None => Ok(()),
+        }
     }
 
     /// Return IDs of any queues (including wait-only queues without submitted command lists)
@@ -427,7 +430,7 @@ impl MetalBackend {
             .collect();
         for qid in &drainable {
             if let Some(q) = self.queues.get(qid) {
-                q.wait_idle();
+                Self::drain_queue(&mut self.execution_error, *qid, q);
             }
             self.queue_busy.remove(qid);
             self.queue_waits.remove(qid);
@@ -437,7 +440,7 @@ impl MetalBackend {
             if blocked.contains(&qid) {
                 still_retired.push((qid, q));
             } else {
-                q.wait_idle();
+                Self::drain_queue(&mut self.execution_error, qid, &q);
                 self.queue_busy.remove(&qid);
                 self.queue_waits.remove(&qid);
             }
@@ -498,7 +501,7 @@ impl MetalBackend {
         swapchain_indices: &[(u64, usize)],
         fence_values: &[(u64, u64)],
     ) -> Result<(), String> {
-        self.wait_all_idle();
+        self.checked_idle()?;
         for &(id, idx) in swapchain_indices {
             if let Some(sc) = self.swapchains.get_mut(&id) {
                 if idx < sc.buffers.len() {
@@ -576,7 +579,7 @@ impl MetalBackend {
 
     /// Resolve accumulated hardware `gpu_busy` durations (ms) for each `(pair_lo, pair_hi)` slice.
     pub fn resolve_bench_gpu_busy_ms(&mut self, ranges: &[(usize, usize)]) -> Result<Vec<f64>, String> {
-        self.wait_all_idle();
+        self.checked_idle()?;
         let Some(q) = self.primary_queue() else {
             return Ok(vec![0.0; ranges.len()]);
         };
@@ -594,7 +597,7 @@ impl MetalBackend {
                 "cannot capture frame: queue(s) {blocked:?} remain blocked on unsignaled fence waits"
             ));
         }
-        self.wait_all_idle();
+        self.checked_idle()?;
         let queue = self.primary_queue().ok_or("no command queue available for frame readback")?;
         let target = self
             .last_presented
@@ -641,6 +644,29 @@ impl MetalBackend {
             }
         }
         rec_va
+    }
+
+    // A descriptor address must come from a recorded live allocation.
+    // Passing the original number through could accidentally name some
+    // unrelated buffer in the replay process. Check enclosing ranges too.
+    fn descriptor_va(&self, recorded: u64) -> Result<u64, String> {
+        if recorded == 0 {
+            return Ok(0);
+        }
+        let mut relocated = None;
+        for (&base, entries) in self.va_map.range(..=recorded) {
+            let offset = recorded - base;
+            for &(_, size, live) in entries {
+                if offset < size {
+                    let va = live.checked_add(offset).ok_or("descriptor address overflow")?;
+                    if relocated.is_some() {
+                        return Err(format!("ambiguous recorded descriptor address {recorded:#x}"));
+                    }
+                    relocated = Some(va);
+                }
+            }
+        }
+        relocated.ok_or_else(|| format!("unknown recorded descriptor address {recorded:#x}"))
     }
 
     /// Copy `src_bytes` into a fresh `UPLOAD` buffer and relocate every 64-bit GPU virtual
@@ -703,24 +729,29 @@ impl MetalBackend {
         if rec_cpu == 0 {
             return None;
         }
-        for (&id, h) in &self.desc_heaps {
-            if let Some(idx) = h.cpu_index(rec_cpu) {
-                return Some((id, idx));
-            }
-        }
-        None
+        let mut found = self.desc_heaps.iter().filter_map(|(&id, h)| Some((id, h.cpu_index(rec_cpu)?)));
+        let slot = found.next()?;
+        found.next().is_none().then_some(slot)
+    }
+
+    fn clear_handle(&self, recorded: u64) -> Result<usize, String> {
+        // A missing CPU slot cannot establish a clear range. In particular,
+        // do not turn it into handle zero and fall back to a whole texture.
+        let (id, idx) = self.find_cpu_slot(recorded)
+            .ok_or_else(|| format!("unknown or ambiguous UAV clear handle {recorded:#x}"))?;
+        self.desc_heaps[&id].entry_addr(idx, heap_kind::CBV_SRV_UAV)
     }
 
     fn translate_gpu_handle(&self, rec_gpu: u64) -> Result<u64, String> {
         if rec_gpu == 0 {
             return Ok(0);
         }
-        for h in self.desc_heaps.values() {
-            if let Some(idx) = h.gpu_index(rec_gpu) {
-                return Ok(h.live_gpu_addr(idx));
-            }
+        let mut found = self.desc_heaps.values().filter_map(|h| Some(h.live_gpu_addr(h.gpu_index(rec_gpu)?)));
+        let slot = found.next().ok_or_else(|| format!("unknown GPU descriptor handle {rec_gpu:#x}"))?;
+        if found.next().is_some() {
+            return Err(format!("ambiguous GPU descriptor handle {rec_gpu:#x}"));
         }
-        Err(format!("unknown GPU descriptor handle {rec_gpu:#x}"))
+        Ok(slot)
     }
 
     fn resolve_target_view(&self, rec_cpu: u64) -> Result<(TargetView, Option<Arc<Resource>>), String> {
@@ -757,11 +788,12 @@ impl MetalBackend {
                 .cloned()
                 .ok_or_else(|| format!("unknown root signature {id:#x}"));
         }
-        RootSignature::from_blob(embedded_shader)
+        dxil_metal::ShaderPipeline::global()
+            .and_then(|p| p.root_signature(embedded_shader))
             .map_err(|e| format!("embedded root signature: {e}"))
     }
 
-    fn write_desc_entry(&mut self, heap_id: u64, idx: usize, entry: &[u8; 24]) -> Result<usize, String> {
+    fn prepare_desc_write(&mut self, heap_id: u64, idx: usize, kind: u32) -> Result<usize, String> {
         if self.desc_heaps.get(&heap_id).is_some_and(|h| h.heap.shader_visible) {
             // Captured traces do not record CPU fence waits (`SetEventOnCompletion`), while
             // shader-visible `DescriptorHeap`s live in GPU-visible shared memory bound directly
@@ -769,40 +801,50 @@ impl MetalBackend {
             // prior submissions never observe a later submission's descriptors.
             self.drain_unblocked_queues();
         }
-        let h = self
-            .desc_heaps
-            .get_mut(&heap_id)
-            .ok_or_else(|| format!("unknown descriptor heap {heap_id:#x}"))?;
-        h.write_entry(idx, entry)?;
-        Ok(h.live_cpu_addr(idx))
+        self.desc_heaps
+            .get(&heap_id)
+            .ok_or_else(|| format!("unknown descriptor heap {heap_id:#x}"))?
+            .entry_addr(idx, kind)
     }
 
-    fn copy_single_descriptor(&mut self, dst_cpu: u64, src_cpu: u64, heap_type: u32) -> Result<(), String> {
-        let (dst_id, dst_idx) = self
-            .find_cpu_slot(dst_cpu)
-            .ok_or_else(|| format!("CopyDescriptors dest handle {dst_cpu:#x} not in any descriptor heap"))?;
-        let (src_id, src_idx) = self
-            .find_cpu_slot(src_cpu)
-            .ok_or_else(|| format!("CopyDescriptors src handle {src_cpu:#x} not in any descriptor heap"))?;
-        if matches!(heap_type, heap_kind::RTV | heap_kind::DSV) {
-            let tv = *self.desc_heaps[&src_id]
-                .targets
-                .get(src_idx)
-                .ok_or("src target view out of range")?;
-            let dst_h = self.desc_heaps.get_mut(&dst_id).unwrap();
-            let slot = dst_h.targets.get_mut(dst_idx).ok_or("dst target view out of range")?;
-            *slot = tv;
+    // Preserve the device's contiguous copies, including movement within
+    // CPU staging heaps. Check both complete ranges before touching memory.
+    fn copy_descriptors(&mut self, dst: u64, src: u64, count: u64, kind: u32) -> Result<(), String> {
+        if count == 0 {
             return Ok(());
         }
-        let entry = self.desc_heaps[&src_id].read_entry(src_idx)?;
-        let src_live_cpu = self.desc_heaps[&src_id].live_cpu_addr(src_idx);
-        let dst_live_cpu = self.write_desc_entry(dst_id, dst_idx, &entry)?;
-        if heap_type == heap_kind::CBV_SRV_UAV {
-            if let Some((res_ptr, desc)) = descriptor::uav_at(src_live_cpu) {
-                let res = self.resources.values().find(|r| Arc::as_ptr(r) as usize == res_ptr);
-                descriptor::record_uav(dst_live_cpu, res.map(|r| r.as_ref()), desc.as_ref());
+        let locate = |addr| {
+            let (id, i) = self.find_cpu_slot(addr)
+                .ok_or_else(|| format!("unknown or ambiguous descriptor handle {addr:#x}"))?;
+            let h = &self.desc_heaps[&id].heap;
+            if h.kind != kind || count > u64::from(h.count) - i as u64 {
+                return Err("CopyDescriptors range exceeds heap or has wrong type".to_string());
             }
-            descriptor::bump_desc_heap_gen();
+            Ok((id, i))
+        };
+        let (d, di) = locate(dst)?;
+        let (s, si) = locate(src)?;
+        let n = count as usize;
+        if matches!(kind, heap_kind::RTV | heap_kind::DSV) {
+            let copy = self.desc_heaps[&s].targets[si..si + n].to_vec();
+            self.desc_heaps.get_mut(&d).unwrap().targets[di..di + n].copy_from_slice(&copy);
+            return Ok(());
+        }
+        let src = self.desc_heaps[&s].entry_addr(si, kind)?;
+        let dst = self.prepare_desc_write(d, di, kind)?;
+        if kind == heap_kind::SAMPLER {
+            unsafe { sampler_heap::copy(dst, src, n) };
+        } else {
+            unsafe { resource_heap::copy(dst, src, n) };
+            // Legacy clear metadata for reference-only runs. Use the same
+            // order as memmove when the ranges overlap.
+            for i in 0..n {
+                let off = (if dst > src { n - 1 - i } else { i }) * descriptor::RESOURCE_DESCRIPTOR_SIZE as usize;
+                if let Some((ptr, desc)) = descriptor::uav_at(src + off) {
+                    let res = self.resources.values().find(|r| Arc::as_ptr(r) as usize == ptr);
+                    descriptor::record_uav(dst + off, res.map(|r| r.as_ref()), desc.as_ref());
+                }
+            }
         }
         Ok(())
     }
@@ -923,12 +965,12 @@ impl Backend for MetalBackend {
                 }
                 let d = read_copy::<DescriptorHeapDesc>(desc)?;
                 let shader_visible = (d.Flags & 1) != 0;
-                let dh = DescriptorHeap::new(
-                    d.Type,
-                    d.NumDescriptors,
-                    shader_visible,
-                    &format!("replay desc heap {heap:#x}"),
-                )?;
+                let label = format!("replay desc heap {heap:#x}");
+                let dh = match d.Type {
+                    heap_kind::CBV_SRV_UAV => resource_heap::new(d.NumDescriptors, shader_visible, &label),
+                    heap_kind::SAMPLER => sampler_heap::new(d.NumDescriptors, shader_visible, &label),
+                    _ => DescriptorHeap::new(d.Type, d.NumDescriptors, shader_visible, &label),
+                }?;
                 let stride = dh.descriptor_size() as u64;
                 let targets = if matches!(d.Type, heap_kind::RTV | heap_kind::DSV) {
                     vec![TargetView::NULL; d.NumDescriptors.max(1) as usize]
@@ -1002,7 +1044,11 @@ impl Backend for MetalBackend {
                 if self.root_sigs.contains_key(root_signature) {
                     return Err(format!("CreateRootSignature: duplicate still-live root signature id {root_signature:#x}"));
                 }
-                let rs = RootSignature::from_blob(blob).map_err(|e| format!("RootSignature: {e}"))?;
+                // Use the same validation and compiler policy as the COM
+                // device. A native or cache-only replay may have no converter.
+                let rs = dxil_metal::ShaderPipeline::global()
+                    .and_then(|p| p.root_signature(blob))
+                    .map_err(|e| format!("RootSignature: {e}"))?;
                 self.root_sigs.insert(*root_signature, rs);
                 Ok(Handled::Done)
             }
@@ -1100,10 +1146,17 @@ impl Backend for MetalBackend {
             Call::Release { object } => {
                 if let Some(r) = self.resources.remove(object) {
                     self.unregister_va(*object);
+                    // Deferred drops and closed lists can retain old backing
+                    // storage. Only the swapchain can still own a D3D buffer
+                    // that the trace may reacquire with GetSwapChainBuffer.
+                    if !self.swapchains.values().any(|s| s.buffers.iter().any(|b| Arc::ptr_eq(b, &r))) {
+                        r.retire_native_access();
+                    }
                     self.retired.push(Box::new(r));
                 } else if let Some(h) = self.heaps.remove(object) {
                     self.retired.push(Box::new(h));
                 } else if let Some(dh) = self.desc_heaps.remove(object) {
+                    dh.heap.retire_native_access();
                     self.retired.push(Box::new(dh));
                 } else if let Some(p) = self.psos.remove(object) {
                     self.retired.push(Box::new(p));
@@ -1126,83 +1179,43 @@ impl Backend for MetalBackend {
                 }
                 Ok(Handled::Done)
             }
-            Call::CreateShaderResourceView { resource, desc, dest } => {
+            Call::CreateShaderResourceView { resource, desc, dest }
+            | Call::CreateUnorderedAccessView { resource, desc, dest, .. } => {
                 let (heap_id, idx) = self
                     .find_cpu_slot(*dest)
-                    .ok_or_else(|| format!("CreateShaderResourceView unknown CPU handle {dest:#x}"))?;
-                let res = if *resource != 0 {
-                    Some(
-                        self.resources
-                            .get(resource)
-                            .ok_or_else(|| format!("CreateShaderResourceView unknown resource {resource:#x}"))?
-                            .as_ref(),
-                    )
-                } else {
-                    None
+                    .ok_or_else(|| format!("{} unknown CPU handle {dest:#x}", rec.call.name()))?;
+                let dst = self.prepare_desc_write(heap_id, idx, heap_kind::CBV_SRV_UAV)?;
+                let (uav, counter) = match &rec.call {
+                    Call::CreateUnorderedAccessView { counter, .. } => (true, *counter),
+                    _ => (false, 0),
                 };
-                let mut desc_arr = [0u8; 40];
-                let d_opt = match desc {
-                    Some(b) => {
-                        if b.len() < 40 {
-                            return Err(format!("SRV desc too short ({} bytes)", b.len()));
-                        }
-                        desc_arr.copy_from_slice(&b[..40]);
-                        // Acceleration structure SRV (dimension == 11) stores GPU VA at offset 16.
-                        if u32::from_le_bytes(desc_arr[4..8].try_into().unwrap()) == 11 {
-                            let va = u64::from_le_bytes(desc_arr[16..24].try_into().unwrap());
-                            let live = self.translate_gpu_va(va);
-                            desc_arr[16..24].copy_from_slice(&live.to_le_bytes());
-                        }
-                        Some(&desc_arr)
+                let resolve = |id: u64| {
+                    if id == 0 {
+                        Ok(None)
+                    } else {
+                        self.resources.get(&id).map(|r| Some(r.as_ref()))
+                            .ok_or_else(|| format!("{} unknown resource {id:#x}", rec.call.name()))
                     }
-                    None => None,
                 };
-                let entry = views::srv_entry(res, d_opt)?;
-                self.write_desc_entry(heap_id, idx, &entry)?;
-                descriptor::bump_desc_heap_gen();
-                Ok(Handled::Done)
-            }
-            Call::CreateUnorderedAccessView { resource, counter, desc, dest } => {
-                let (heap_id, idx) = self
-                    .find_cpu_slot(*dest)
-                    .ok_or_else(|| format!("CreateUnorderedAccessView unknown CPU handle {dest:#x}"))?;
-                let res = if *resource != 0 {
-                    Some(
-                        self.resources
-                            .get(resource)
-                            .ok_or_else(|| format!("CreateUnorderedAccessView unknown resource {resource:#x}"))?
-                            .as_ref(),
-                    )
-                } else {
-                    None
-                };
-                let ctr = if *counter != 0 {
-                    Some((
-                        self.resources
-                            .get(counter)
-                            .ok_or_else(|| format!("CreateUnorderedAccessView unknown counter {counter:#x}"))?
-                            .as_ref(),
-                        0u64,
-                    ))
-                } else {
-                    None
-                };
-                let mut desc_arr = [0u8; 40];
-                let d_opt = match desc {
-                    Some(b) => {
-                        if b.len() < 40 {
-                            return Err(format!("UAV desc too short ({} bytes)", b.len()));
+                let decode = || {
+                    let mut d = desc.map(read_copy_prefix::<[u8; 40]>).transpose()?;
+                    if let Some(words) = &mut d {
+                        // Acceleration structure SRVs store the GPU address at offset 16.
+                        if !uav && u32::from_le_bytes(words[4..8].try_into().unwrap()) == 11 {
+                            let va = u64::from_le_bytes(words[16..24].try_into().unwrap());
+                            words[16..24].copy_from_slice(&self.descriptor_va(va)?.to_le_bytes());
                         }
-                        desc_arr.copy_from_slice(&b[..40]);
-                        Some(&desc_arr)
                     }
-                    None => None,
+                    Ok::<_, String>((resolve(*resource)?, resolve(counter)?, d))
                 };
-                let entry = views::uav_entry_with_counter(res, ctr, d_opt)?;
-                let live_cpu = self.write_desc_entry(heap_id, idx, &entry)?;
-                let res_ref = if *resource != 0 { self.resources.get(resource).map(|r| r.as_ref()) } else { None };
-                descriptor::record_uav(live_cpu, res_ref, d_opt);
-                descriptor::bump_desc_heap_gen();
+                // Replay continues collecting diagnostics after a failed call.
+                // Never leave a previously valid descriptor at that destination.
+                let (r, c, d) = decode().inspect_err(|_| unsafe { resource_heap::failed_view(dst, uav) })?;
+                if uav {
+                    unsafe { resource_heap::write_uav(dst, r, c.map(|c| (c, 0)), d.as_ref())? };
+                } else {
+                    unsafe { resource_heap::write_srv(dst, r, d.as_ref())? };
+                }
                 Ok(Handled::Done)
             }
             Call::CreateRenderTargetView { resource, desc, dest } => {
@@ -1247,49 +1260,67 @@ impl Backend for MetalBackend {
                 let (heap_id, idx) = self
                     .find_cpu_slot(*dest)
                     .ok_or_else(|| format!("CreateConstantBufferView unknown CPU handle {dest:#x}"))?;
-                let live_va = self.translate_gpu_va(*buffer_location);
-                let entry = views::cbv_entry(live_va, *size);
-                self.write_desc_entry(heap_id, idx, &entry)?;
-                descriptor::bump_desc_heap_gen();
+                let dst = self.prepare_desc_write(heap_id, idx, heap_kind::CBV_SRV_UAV)?;
+                let live_va = self.descriptor_va(*buffer_location)
+                    .inspect_err(|_| unsafe { resource_heap::failed_view(dst, false) })?;
+                unsafe { resource_heap::write_cbv(dst, Some((live_va, *size))) };
                 Ok(Handled::Done)
             }
             Call::CreateSampler { desc, dest } => {
                 let (heap_id, idx) = self
                     .find_cpu_slot(*dest)
                     .ok_or_else(|| format!("CreateSampler unknown CPU handle {dest:#x}"))?;
+                let dst = self.prepare_desc_write(heap_id, idx, heap_kind::SAMPLER)?;
                 let sd = read_copy::<SamplerDesc>(desc)?;
-                let entry = views::sampler_entry(&sd)?;
-                self.write_desc_entry(heap_id, idx, &entry)?;
+                unsafe { sampler_heap::write(dst, &sd)? };
                 Ok(Handled::Done)
             }
             Call::CopyDescriptorsSimple { count, dest, src, heap_type } => {
-                let stride = descriptor::descriptor_size(*heap_type)
-                    .ok_or_else(|| format!("invalid heap_type {heap_type}"))? as u64;
-                for i in 0..(*count as u64) {
-                    self.copy_single_descriptor(dest + i * stride, src + i * stride, *heap_type)?;
-                }
+                self.copy_descriptors(*dest, *src, u64::from(*count), *heap_type)?;
                 Ok(Handled::Done)
             }
             Call::CopyDescriptors { dest_ranges, src_ranges, heap_type } => {
                 let stride = descriptor::descriptor_size(*heap_type)
                     .ok_or_else(|| format!("invalid heap_type {heap_type}"))? as u64;
-                let expand = |ranges: &d3d12_metal::trace::U64s| -> Result<Vec<u64>, String> {
-                    if !ranges.len().is_multiple_of(2) {
-                        return Err("CopyDescriptors range list must have even length".into());
+                // Zip the ranges just as the CPU writer does. Never expand
+                // an unchecked trace count into an array of individual slots.
+                let ranges = |raw: &d3d12_metal::trace::U64s| {
+                    if !raw.len().is_multiple_of(2) {
+                        return Err("CopyDescriptors range list must have even length");
                     }
-                    let mut out = Vec::new();
-                    let raw = ranges.to_vec();
-                    for pair in raw.chunks_exact(2) {
-                        for k in 0..pair[1] {
-                            out.push(pair[0] + k * stride);
+                    let mut total = 0u64;
+                    let mut spans = vec![];
+                    for i in (0..raw.len()).step_by(2) {
+                        let (start, count) = (raw.get(i), raw.get(i + 1));
+                        if count == 0 {
+                            continue;
                         }
+                        total = total.checked_add(count).ok_or("descriptor count overflow")?;
+                        start.checked_add(count.checked_mul(stride).ok_or("descriptor range overflow")?)
+                            .ok_or("descriptor handle overflow")?;
+                        spans.push((start, count));
                     }
-                    Ok(out)
+                    Ok((total, spans))
                 };
-                let dsts = expand(dest_ranges)?;
-                let srcs = expand(src_ranges)?;
-                for (d, s) in dsts.into_iter().zip(srcs) {
-                    self.copy_single_descriptor(d, s, *heap_type)?;
+                let (nd, dst) = ranges(dest_ranges)?;
+                let (ns, src) = ranges(src_ranges)?;
+                if nd != ns {
+                    return Err("CopyDescriptors source and destination counts differ".into());
+                }
+                let mut dests = dst.into_iter();
+                let (mut d, mut left) = (0, 0);
+                for (mut s, mut remaining) in src {
+                    while remaining != 0 {
+                        if left == 0 {
+                            (d, left) = dests.next().ok_or("missing descriptor destination")?;
+                        }
+                        let n = remaining.min(left);
+                        self.copy_descriptors(d, s, n, *heap_type)?;
+                        d += n * stride;
+                        s += n * stride;
+                        left -= n;
+                        remaining -= n;
+                    }
                 }
                 Ok(Handled::Done)
             }
@@ -1483,30 +1514,28 @@ impl Backend for MetalBackend {
                 bind_pso(&mut l.cl, live_pso);
                 Ok(Handled::Done)
             }
-            Call::SetGraphicsRootSignature { list, root_signature } => {
-                let rs = self
-                    .root_sigs
-                    .get(root_signature)
-                    .cloned()
-                    .ok_or_else(|| format!("SetGraphicsRootSignature unknown RS {root_signature:#x}"))?;
+            Call::SetGraphicsRootSignature { list, root_signature }
+            | Call::SetComputeRootSignature { list, root_signature } => {
                 let l = self
                     .lists
                     .get_mut(list)
                     .ok_or_else(|| format!("unknown command list {list:#x}"))?;
-                l.cl.gfx_root.set_root_signature(rs)?;
-                Ok(Handled::Done)
-            }
-            Call::SetComputeRootSignature { list, root_signature } => {
-                let rs = self
-                    .root_sigs
-                    .get(root_signature)
-                    .cloned()
-                    .ok_or_else(|| format!("SetComputeRootSignature unknown RS {root_signature:#x}"))?;
-                let l = self
-                    .lists
-                    .get_mut(list)
-                    .ok_or_else(|| format!("unknown command list {list:#x}"))?;
-                l.cl.compute_root.set_root_signature(rs)?;
+                let root = if matches!(rec.call, Call::SetComputeRootSignature { .. }) {
+                    &mut l.cl.compute_root
+                } else {
+                    &mut l.cl.gfx_root
+                };
+                if *root_signature == 0 {
+                    // Match the bridge's NULL setter, including cached table
+                    // invalidation before the next binding.
+                    let next = root.bind_gen.wrapping_add(1);
+                    *root = Default::default();
+                    root.bind_gen = next;
+                } else {
+                    let rs = self.root_sigs.get(root_signature)
+                        .ok_or_else(|| format!("{} unknown RS {root_signature:#x}", rec.call.name()))?;
+                    root.set_root_signature(rs.clone())?;
+                }
                 Ok(Handled::Done)
             }
             Call::SetDescriptorHeaps { list, heaps } => {
@@ -1559,7 +1588,7 @@ impl Backend for MetalBackend {
                 Ok(Handled::Done)
             }
             Call::SetRootView { list, compute, param, gpu_va, .. } => {
-                let live_va = self.translate_gpu_va(*gpu_va);
+                let live_va = self.descriptor_va(*gpu_va)?;
                 let l = self
                     .lists
                     .get_mut(list)
@@ -1740,10 +1769,7 @@ impl Backend for MetalBackend {
                     .get(resource)
                     .cloned()
                     .ok_or_else(|| format!("ClearUAVUint unknown resource {resource:#x}"))?;
-                let live_cpu = self
-                    .find_cpu_slot(*cpu_handle)
-                    .map(|(hid, idx)| self.desc_heaps[&hid].live_cpu_addr(idx))
-                    .unwrap_or(0);
+                let live_cpu = self.clear_handle(*cpu_handle)?;
                 let mut v = [0u32; 4];
                 for (i, x) in values.iter().take(4).enumerate() {
                     v[i] = x;
@@ -1763,10 +1789,7 @@ impl Backend for MetalBackend {
                     .get(resource)
                     .cloned()
                     .ok_or_else(|| format!("ClearUAVFloat unknown resource {resource:#x}"))?;
-                let live_cpu = self
-                    .find_cpu_slot(*cpu_handle)
-                    .map(|(hid, idx)| self.desc_heaps[&hid].live_cpu_addr(idx))
-                    .unwrap_or(0);
+                let live_cpu = self.clear_handle(*cpu_handle)?;
                 let rs = read_copy_array::<Rect>(rects)?;
                 let l = self
                     .lists
@@ -2109,7 +2132,10 @@ impl Backend for MetalBackend {
                 }
                 {
                     let mut refs: Vec<&mut CommandList> = taken.iter_mut().map(|(_, l)| &mut l.cl).collect();
-                    q.execute_command_lists(&mut refs);
+                    if let Err(e) = q.try_execute_command_lists(&mut refs) {
+                        self.lists.extend(taken);
+                        return Err(format!("ExecuteCommandLists rejected batch: {e}"));
+                    }
                 }
                 self.queue_busy.insert(*queue);
                 for (id, mut l) in taken {
@@ -2244,8 +2270,7 @@ impl Backend for MetalBackend {
                 "cannot finish GPU replay: queue(s) {blocked:?} remain blocked on unsignaled fence waits"
             ));
         }
-        self.wait_all_idle();
-        Ok(())
+        self.checked_idle()
     }
 }
 

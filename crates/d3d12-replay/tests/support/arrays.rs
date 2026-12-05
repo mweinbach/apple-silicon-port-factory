@@ -2,7 +2,7 @@
 //! Build the pipeline before creating that nonvolatile SRV to exercise lazy
 //! respecialization on devices using the software RGB32 path.
 use super::*;
-use d3d12_metal::metal::dispatch_snapshot::slots;
+use d3d12_metal::metal::descriptor::resource_heap;
 
 pub fn shader() -> Vec<u8> {
     let mut bytes = include_bytes!("../fixtures/arrays.cs.dxil").to_vec();
@@ -69,7 +69,7 @@ pub fn record(case: &str) -> Result<(), String> {
     l.begin(&a).unwrap();
     l.set_compute_pipeline(pso);
     l.compute_root.set_root_signature(rs)?;
-    let heap = DescriptorHeap::new(0, 8, true, "array inputs").unwrap();
+    let heap = resource_heap::new(8, true, "array inputs")?;
     l.set_descriptor_heaps(heap.gpu_base, 0);
     let texture = resource(
         ResourceDesc {
@@ -104,22 +104,17 @@ pub fn record(case: &str) -> Result<(), String> {
     }
     // Both one mip and all remaining mips produce the same Metal entry
     // here. Only following the CPU descriptor copy identifies the D3D view.
-    let cpu = DescriptorHeap::new(0, 3, false, "array source descriptions")?;
-    let mut entries = vec![];
+    let cpu = resource_heap::new(3, false, "array source descriptions")?;
     for (i, (slice, mips)) in [(1, 1), (2, 1), (2, u32::MAX)].into_iter().enumerate() {
         let d = words(&[42, 5, 0x1688, 0, 0, mips, slice, 1]);
-        let e = views::srv_entry(Some(&texture), Some(&d))?;
-        write(&cpu, i, e);
-        slots::view(cpu.cpu_base + i * 24, Some(&texture), false, Some(&d), Some(&e));
-        entries.push(e);
+        unsafe { resource_heap::write_srv(cpu.cpu_base + i * 24, Some(&texture), Some(&d))? };
     }
+    let entries = unsafe { (cpu.cpu_base as *const [[u8; 24]; 3]).read_unaligned() };
     assert_eq!(entries[1], entries[2]);
     let copy = |dst: usize, src: usize, count: usize| {
         let dst = heap.cpu_base + 24 * dst;
         let src = cpu.cpu_base + 24 * src;
-        unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, 24 * count) };
-        slots::copy(dst, src, count);
-        descriptor::bump_desc_heap_range(dst, 24 * count);
+        unsafe { resource_heap::copy(dst, src, count) };
     };
     copy(3, 0, 2);
     let mut input = vec![0; 768];
@@ -130,8 +125,11 @@ pub fn record(case: &str) -> Result<(), String> {
     input[256] = 7;
     input[512] = 23;
     let src = upload(&input);
-    write(&heap, 5, views::cbv_entry(src.gpu_va + 512, 256));
-    write(&heap, 6, views::srv_entry(Some(&src), Some(&words(&[7, 1, 0x1688, 0, 0, 0, 4])))?);
+    unsafe {
+        resource_heap::write_cbv(heap.cpu_base + 5 * 24, Some((src.gpu_va + 512, 256)));
+        let d = words(&[7, 1, 0x1688, 0, 0, 0, 4]);
+        resource_heap::write_srv(heap.cpu_base + 6 * 24, Some(&src), Some(&d))?;
+    }
     let dst = buffer(128, hp::DEFAULT);
     let initial = upload(&[0x5b; 128]);
     let result = buffer(128, hp::READBACK);

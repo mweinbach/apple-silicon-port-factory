@@ -170,12 +170,12 @@ pub(super) fn recreate(
     desc: &Descriptor,
     images: &[Image],
     expected: [u8; ENTRY],
-) -> Result<(), String> {
+) -> Result<views::Encoded, String> {
     if slot.class == Class::Cbv {
-        return Ok(());
+        return Ok(views::Encoded::plain(expected));
     }
     let (resource, origin) = match desc {
-        Descriptor::Sampler(_) => return Ok(()),
+        Descriptor::Sampler(_) => return Err("sampler in resource heap".into()),
         Descriptor::Buffer {
             resource, origin, ..
         }
@@ -212,9 +212,9 @@ pub(super) fn recreate(
         }
         let counter = &images[t.resource as usize].resource;
         // A zero override makes the encoder use CounterOffsetInBytes.
-        views::uav_entry_with_counter(r, Some((counter, 0)), bytes.as_ref())?
+        views::encode_uav(r, Some((counter, 0)), bytes.as_ref())?
     } else if uav {
-        views::uav_entry(r, bytes.as_ref())?
+        views::encode_uav(r, None, bytes.as_ref())?
     } else if matches!((desc, origin),
         (Descriptor::Texture { view, .. }, ViewDesc::Explicit([22, _, 0x1688, ..]))
             if view.format == MTLPixelFormat::X32_Stencil8.0 && view.swizzle == 0x0000_0200
@@ -239,12 +239,12 @@ pub(super) fn recreate(
             "dispatch replay preserving legacy stencil zero alpha for t{} space {} (verified component mask {mask:#x})",
             slot.register, slot.space,
         );
-        views::srv_entry(r, Some(&legacy))?
+        views::encode_srv(r, Some(&legacy))?
     } else {
-        views::srv_entry(r, bytes.as_ref())?
+        views::encode_srv(r, bytes.as_ref())?
     };
-    if entry != expected {
+    if entry.bytes != expected {
         return Err("recreated D3D view differs from relocated Metal descriptor".into());
     }
-    Ok(())
+    Ok(entry)
 }

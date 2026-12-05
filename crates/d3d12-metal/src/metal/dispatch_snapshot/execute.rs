@@ -7,7 +7,7 @@ use super::*;
 use crate::metal::{
     binding,
     cmdlist::{CommandAllocator, CommandList},
-    descriptor::{heap_kind, DescriptorHeap},
+    descriptor::{heap_kind, resource_heap, sampler_heap, DescriptorHeap},
     device, pipeline,
     queue::{ListType, Queue},
     resource::Resource,
@@ -121,15 +121,16 @@ impl Image {
     }
 }
 
+fn sampler_desc(words: [u32; 13]) -> views::SamplerDesc {
+    // SamplerDesc is repr(C), exactly thirteen 32-bit integer/float
+    // words, the same bit-preserving key used in views::sampler_state.
+    unsafe { std::mem::transmute(words) }
+}
+
 fn entry(d: &Descriptor, images: &[Image], native_counter: bool) -> Result<[u8; ENTRY], String> {
     let get = |id: u32| &images[id as usize].resource;
     let e = match d {
-        Descriptor::Sampler(words) => {
-            // SamplerDesc is repr(C), exactly thirteen 32-bit integer/float
-            // words, the same bit-preserving key used in views::sampler_state.
-            let desc = unsafe { std::mem::transmute::<[u32; 13], views::SamplerDesc>(*words) };
-            return views::sampler_entry(&desc);
-        }
+        Descriptor::Sampler(words) => return views::sampler_entry(&sampler_desc(*words)),
         Descriptor::Texture { resource, view: v, metadata, .. } => {
             let id = get(*resource)
                 .texture_view_id_swizzled(
@@ -186,13 +187,26 @@ fn entry(d: &Descriptor, images: &[Image], native_counter: bool) -> Result<[u8; 
 struct DepthSlot {
     index: u32,
     recorded: [u8; ENTRY],
-    native: [u8; ENTRY],
+    native: views::Encoded,
+}
+
+fn slot_address(heap: &DescriptorHeap, index: u32) -> usize {
+    assert!(index < heap.count);
+    heap.cpu_base + index as usize * ENTRY
 }
 
 fn write_slot(heap: &DescriptorHeap, index: u32, bytes: [u8; ENTRY]) {
-    assert!(index < heap.count);
+    let dst = slot_address(heap, index);
     // Private heap, populated before submission or between completed runs.
-    unsafe { (heap.cpu_base as *mut [u8; ENTRY]).add(index as usize).write(bytes) };
+    unsafe { (dst as *mut [u8; ENTRY]).write(bytes) };
+    if heap.kind == heap_kind::CBV_SRV_UAV {
+        resource_heap::invalidate(dst, ENTRY);
+    }
+}
+
+fn write_native(heap: &DescriptorHeap, index: u32, class: Class, entry: views::Encoded) -> Result<(), String> {
+    // Same private ownership and bounds as write_slot.
+    unsafe { resource_heap::write_recreated(slot_address(heap, index), class, entry) }
 }
 
 struct Arguments {
@@ -240,11 +254,19 @@ impl Arguments {
     }
 }
 
-fn heaps(count: [u32; 2]) -> Result<[DescriptorHeap; 2], String> {
-    Ok([
-        DescriptorHeap::new(heap_kind::CBV_SRV_UAV, count[0].max(1), true, "replay resources")?,
-        DescriptorHeap::new(heap_kind::SAMPLER, count[1].max(1), true, "replay samplers")?,
-    ])
+fn heaps(count: [u32; 2], native: bool) -> Result<[DescriptorHeap; 2], String> {
+    let [n, m] = count.map(|n| n.max(1));
+    if native {
+        Ok([
+            resource_heap::new(n, true, "replay resources")?,
+            sampler_heap::new(m, true, "replay samplers")?,
+        ])
+    } else {
+        Ok([
+            DescriptorHeap::new(heap_kind::CBV_SRV_UAV, n, true, "replay resources")?,
+            DescriptorHeap::new(heap_kind::SAMPLER, m, true, "replay samplers")?,
+        ])
+    }
 }
 
 fn compatible(
@@ -261,7 +283,7 @@ fn compatible(
             *n = (*n).max(index + 1);
         }
     }
-    let heaps = heaps(count)?;
+    let heaps = heaps(count, shader.is_some())?;
     let mut depth_slots = vec![];
     let mut state = binding::RootState::default();
     if let Some(shader) = shader {
@@ -287,17 +309,26 @@ fn compatible(
             }
             (Source::Table { parameter, offset }, Binding::Table { index, descriptor }) => {
                 let heap = &heaps[(slot.class == Class::Sampler) as usize];
-                let mut bytes = entry(descriptor, images, shader.is_some() && slot.psv_type == 9)?;
-                if shader.is_some() {
-                    if let Some(d) = native::single_depth(slot, descriptor) {
-                        let recorded = bytes;
-                        bytes = entry(&d, images, false)?;
-                        depth_slots.push(DepthSlot { index: *index, recorded, native: bytes });
-                    }
-                    native::recreate(s, rs, slot, descriptor, images, bytes)
+                if shader.is_none() {
+                    write_slot(heap, *index, entry(descriptor, images, false)?);
+                } else if let Descriptor::Sampler(words) = descriptor {
+                    // Validation proved the descriptor class. Keep this
+                    // exact sampler even when Metal interns its ID.
+                    unsafe { sampler_heap::write(slot_address(heap, *index), &sampler_desc(*words))? };
+                } else {
+                    let recorded = entry(descriptor, images, slot.psv_type == 9)?;
+                    let depth = native::single_depth(slot, descriptor);
+                    let expected = match &depth {
+                        Some(d) => entry(d, images, false)?,
+                        None => recorded,
+                    };
+                    let native = native::recreate(s, rs, slot, descriptor, images, expected)
                         .map_err(|e| format!("{slot:?}: {e}"))?;
+                    write_native(heap, *index, slot.class, native)?;
+                    if depth.is_some() {
+                        depth_slots.push(DepthSlot { index: *index, recorded, native });
+                    }
                 }
-                write_slot(heap, *index, bytes);
                 state
                     .set_table(parameter as u32, heap.gpu_base + u64::from(index - offset) * ENTRY as u64)?;
             }
@@ -393,7 +424,7 @@ fn linear(
         flat[off..off + ENTRY].copy_from_slice(&bytes);
     }
     Ok(Arguments {
-        heaps: heaps([1, 1])?,
+        heaps: heaps([1, 1], false)?,
         depth_slots: vec![],
         state: binding::RootState::default(),
         root: Shared::upload(&flat)?,

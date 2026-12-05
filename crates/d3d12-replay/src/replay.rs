@@ -460,7 +460,7 @@ impl Tracker {
             }
             Call::SetGraphicsRootSignature { list, root_signature } | Call::SetComputeRootSignature { list, root_signature } => {
                 let compute = matches!(rec.call, Call::SetComputeRootSignature { .. });
-                self.expect(i, rec.call.name(), *root_signature, &[K::RootSignature], false);
+                self.expect(i, rec.call.name(), *root_signature, &[K::RootSignature], true);
                 if let Some(st) = self.command(i, rec.call.name(), *list) {
                     if compute {
                         st.compute_root_signature = *root_signature;

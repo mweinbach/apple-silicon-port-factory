@@ -33,6 +33,9 @@ use dxil_metal::{
     RootParameterKind, RootSignatureDesc, RootSignatureVersion,
 };
 
+#[cfg(test)]
+mod slots;
+
 const MESH_AS: &[u8] = include_bytes!("../../d3d12-metal/tests/fixtures/mesh.as.dxil");
 const MESH_MS: &[u8] = include_bytes!("../../d3d12-metal/tests/fixtures/mesh.ms.dxil");
 const MESH_DIRECT_MS: &[u8] = include_bytes!("../../d3d12-metal/tests/fixtures/mesh_direct.ms.dxil");
