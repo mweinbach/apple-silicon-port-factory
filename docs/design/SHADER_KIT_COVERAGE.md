@@ -297,7 +297,8 @@ of write matters.
   buffer, the GPU checks the actual origin. Failure suppresses the copy
   and fails the queue. The source and destination must also pass the
   ordinary checks for simultaneous accesses.
-* A full color clear supplies its own replacement value. The renderer
+* A [full color clear](NATIVE_PLACED_COLOR_CLEAR.md) supplies its own
+  replacement value. The renderer
   can apply that requested clear after a qualified read of a different
   image at the same placement. No previous color needs to survive.
 * A conditional store is harder. For the supported fresh 2D history
@@ -310,6 +311,18 @@ of write matters.
 See the [image ordering checks](../../crates/d3d12-metal/NATIVE_IMAGE_HANDOFF.md)
 for the allocation and queue requirements. The image history experiment
 below shows how the choice of black can affect later sampling.
+
+A sparse dispatch illustrates the danger of assuming a complete write.
+In the original stream the queue refused an overlap before submission.
+We then requested explicit ordering and discards for selected histories
+in two diagnostic runs. Both ran 5,827 groups from a GPU tile list.
+Of those tiles, 41 fell completely outside the image and 84 crossed an
+edge. The shader covered 367,616 of 474,720 pixels. In both outputs all
+107,104 pixels outside that set kept their prior bytes. Eight retained
+color pixels were nonzero. A separate earlier clear still defined the
+other output. Each transfer therefore needs evidence for its own target.
+The changed runs cannot tell us what the refused submission would have
+written.
 
 Depth provides a useful example. A whole copy reads the smaller packed
 depth and stencil image. A depth clear then names a larger overlapping
@@ -333,6 +346,16 @@ heap and offset. We kept extra barriers for other images so the queue
 could run. Again, both planes agreed at the copy and the shader. This
 time eight pixels had bit 7 set. The shader returned 77 at exactly
 those pixels and zero elsewhere. The runs used different frame inputs.
+
+Two further shared-placement checks joined both actual GPU addresses,
+the final descriptors, the constant buffer and the order of the clear.
+The selected dispatches read zero and nine set bits respectively.
+Both masks matched at every pixel. In the latter run we also read all
+10,368,000 bytes of the replacement planes after the clear. Both were
+zero. These checks cover the selected order within one recording. In
+58 of 629 traced transfers the old stencil read appeared in a later
+submission. Those reads require separate investigation because the
+renderer scheduled the overlapping clear first.
 
 ### What the captured dispatches returned
 
@@ -370,9 +393,9 @@ describe the selected cases, which include known failures.
 | Skinning | Mismatch in 1,799 bytes. Each changed packed field moved by one code across 1,785 affected vertices. |
 | Bounds | Mismatch in 31,236 bytes, affecting 19,209 of 27,154 records. |
 | Triangle selection | Mismatch in the output order. All 1,159 members, counters, guards and the order inside each of 68 wave reservations agreed. |
-| Packed 2D outputs | Mismatch in values and membership. Native returned 833,749 records and the original library returned 841,235. Even the original library changes the output order on replay. |
+| Packed 2D outputs | Mismatch in values and membership. Native returned 833,768 records and the original library returned 841,235. Even the original library changes the output order on replay. |
 | Packed volumes | Mismatch in 18,701 and 147,079 bytes in two images. The original replay matched all 637,302,024 captured bytes. |
-| Single cube | Mismatch in 1,898,726 of 590,892,544 bytes. The shader declares a cube and receives a one-cube array. |
+| Single cube | Mismatch in 1,898,748 of 590,892,544 bytes. The shader declares a cube and receives a one-cube array. |
 | Fog with a cube and a single-layer view | Mismatch in 194,741 of 570,099,264 bytes on the 8 × 8 × 32 dispatch. The two output volumes differed in 194,713 and 28 bytes. |
 | Array mip stores | Mismatch in the texture. The recording left all 134,916,800 bytes unchanged. Native wrote lower levels. |
 | Two-channel array mip stores | Mismatch. The same kernel on an RG8 image left all 145,402,562 captured bytes unchanged. One native run differed in 2,794,154 bytes of the lower levels. |
@@ -421,6 +444,15 @@ original verdicts intact.
   on the tested grid lost precision. The current native filter reproduces
   those weights and the independently calculated history image, while
   increasing the byte count in the table. We retain the strict failure.
+* **Weather particles.** The cube and the overlapping color history
+  feed a different output from the buffer that failed comparison. Of
+  the 192 differing bytes, 188 come from threads that index past a
+  256-byte constant buffer view. Changing the next 96 backing bytes
+  left the native result unchanged. Moving those bytes into a valid
+  cell in separate controls reproduced the corresponding recorded
+  values. This is evidence about the observations. It gives no reason
+  to let the native reader escape the view. Four low bytes still differ
+  for accesses inside the view but beyond the declared two cells.
 * **Three outputs.** Complementing each destination before dispatch
   left the results unchanged. Setting motion to zero produced three
   zero images. On the recorded input the packed color differences
@@ -450,8 +482,11 @@ original verdicts intact.
   exercise fractional bias and found reference disagreements.
 * **Packed 2D outputs.** The snapshot includes an explicitly created
   null Texture2D input. The original replay matched all resources apart
-  from the allocation order in the index buffer. Native also differed in
-  9,375 half-float pixels and 266 low bytes in a second output. The CLI
+  from the order of the records in the index buffer. Native also differed
+  in 13,311 and 1,757 bytes in two images. Applying the current coordinate
+  grid to the R16 point samples affected 2,594 pixel coordinates relative
+  to the earlier native run. The resulting list lost 122 records, gained
+  141 and changed the weight of 1,054. The CLI
   reports both comparisons when the reference completes with different
   bytes and the user requests native replay. Repeating the 2D and volume
   dispatches with wider outputs in the earlier build isolated differences
@@ -515,11 +550,13 @@ original verdicts intact.
   Correcting all three view shapes, including an inactive input, left
   every native byte unchanged. With those matching shapes the original
   converter's output changed by 194,641 bytes in the first volume.
-  The two backends still differed by 324 and 28 bytes. Each differing
-  finite channel was one packed code apart.
+  Before the half and BC6H changes, the two backends still differed by
+  324 and 28 bytes. Each differing finite channel was one packed code
+  apart.
 
   We also evaluated the original DXIL for both this dispatch and the
-  single cube above. A CPU model reproduced all 755 disputed native
+  single cube above on that earlier build. A CPU model reproduced all
+  755 disputed native
   words with matching views. Using isolated Metal operations for
   sampling and math reproduced all 3,526,656 native RGB components
   before packing. Truncating each backend's wider results reproduced
@@ -528,6 +565,17 @@ original verdicts intact.
   converter arithmetic choice. The first depth slice reaches nonfinite
   directions after normalizing zero. Treat its results as observations
   on this device.
+
+  BC6H decodes to half precision. Filtering those decoded values in
+  hardware lost precision even on a single face at one mip. A ramp
+  between two constant blocks disagreed with float interpolation at
+  all 255 interior weights. Filtering the decoded taps in the shader
+  matched the ramp. On both captured dispatches it also reproduced the
+  result of expanding the input to RGBA16 float. With matching views,
+  the current native and converter results differ by 10,808 and 45 bytes
+  in the single cube outputs and 900 and 28 bytes in the fog outputs.
+  The independent finite calculation predicted 1,157,184 packed words
+  across these inputs. Both comparisons still fail.
 * **[Array mip stores](../../crates/d3d12-metal/NATIVE_ARRAY_UAV.md).**
   The capture retains the original single-image
   views and four explicitly written null UAVs. Native uses private
