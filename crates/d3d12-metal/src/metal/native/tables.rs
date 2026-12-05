@@ -2,12 +2,12 @@
 //! Reserve private root storage at recording. Only submission knows which
 //! volatile slots need a sibling view. Never rewrite a guest descriptor.
 use super::{
-    cube,
+    array_uav, cube,
     guarded::Shared,
     r32,
     record::{Check, Source},
     registry::{Generation, Pins, Registry},
-    slice,
+    slice, Group, GroupKind,
 };
 use dxil_metal::{native_dxil::Binding, runtime::DescriptorTableEntry as Slot};
 use objc2_metal::MTLBuffer;
@@ -52,6 +52,26 @@ impl Arguments {
     }
 }
 
+pub(super) fn record_dispatch(
+    group: &mut Group,
+    checks: &[Check],
+    root: u64,
+    image: Option<&[u8]>,
+) -> Result<u64, String> {
+    if !checks.iter().any(|c| cube::eligible(c) || array_uav::eligible(c)) {
+        return Ok(root);
+    }
+    if root == 0 || group.kind != GroupKind::Compute || group.tables.is_some() {
+        return Err("invalid private dispatch arguments".into());
+    }
+    // The final heap contents can change after Close. Reserve a private
+    // address now, without inspecting a single volatile descriptor.
+    let args = Arguments::new(image.ok_or("missing native dispatch root image")?)?;
+    let address = args.address();
+    group.tables = Some(args);
+    Ok(address)
+}
+
 pub(super) struct Published {
     _args: Arc<Arguments>,
     _tables: Vec<(usize, Shared)>,
@@ -63,6 +83,7 @@ pub(super) struct Published {
 pub(super) enum Projection {
     Cube,
     Array,
+    ArrayUav,
     Float(Generation),
 }
 
@@ -71,6 +92,7 @@ impl Projection {
         match self {
             Self::Cube => cube::eligible(c),
             Self::Array => slice::eligible(c),
+            Self::ArrayUav => array_uav::eligible(c),
             Self::Float(_) => c.r32 == Some(r32::Access::Sample),
         }
     }
@@ -86,6 +108,11 @@ impl Projection {
                 static ONCE: Once = Once::new();
                 ONCE.call_once(|| log::warn!(target: "d3d",
                     "native draw reads a 2D SRV as a one-layer Metal array. D3D does not guarantee this dimension mismatch"));
+            }
+            Self::ArrayUav => {
+                static ONCE: Once = Once::new();
+                ONCE.call_once(|| log::warn!(target: "d3d",
+                    "native compute uses a 2D UAV as a one-layer Metal array. D3D does not guarantee this dimension mismatch"));
             }
             Self::Float(_) => {
                 static ONCE: Once = Once::new();
@@ -170,7 +197,7 @@ impl Selection {
                             Projection::Cube => {
                                 "another shader access requires the original cube-array slot"
                             }
-                            Projection::Array => {
+                            Projection::Array | Projection::ArrayUav => {
                                 "another shader access requires the original 2D slot"
                             }
                             Projection::Float(_) => {

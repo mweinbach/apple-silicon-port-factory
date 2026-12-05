@@ -30,6 +30,8 @@ mod converters;
 mod anisotropy;
 #[path = "gpu_native_bindings/arrays.rs"]
 mod arrays;
+#[path = "gpu_native_bindings/array_uav.rs"]
+mod array_uav;
 #[path = "gpu_native_bindings/atomics.rs"]
 mod atomics;
 #[path = "gpu_native_bindings/batches.rs"]
@@ -104,6 +106,7 @@ fn native_descriptor_submission() {
         batches::run(&q);
         arrays::tables(&q);
         arrays::direct(&q);
+        array_uav::run(&q, true);
         indexed_raw::run(&q);
         indexed_texture::run(&q);
         indexed_draw::run(&q);

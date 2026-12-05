@@ -2,7 +2,7 @@
 //! of faces. Give the native shader a real cube over exactly those faces.
 //! D3D does not promise this interpretation of mismatched view dimensions.
 //! The guest descriptor stays an array for every other consumer.
-use super::{record::Check, tables, Group, GroupKind};
+use super::record::Check;
 use crate::{
     format::{self, support1},
     format_ext::{view_cast_ok, ViewKind},
@@ -76,26 +76,6 @@ pub(super) fn eligible(check: &Check) -> bool {
     check.stage == ShaderStage::Compute
         && check.producer == ShaderProducer::NativeDxil
         && sampled(&check.access)
-}
-
-pub(super) fn record(
-    group: &mut Group,
-    checks: &[Check],
-    root: u64,
-    image: Option<&[u8]>,
-) -> Result<u64, String> {
-    if !checks.iter().any(eligible) {
-        return Ok(root);
-    }
-    if root == 0 || group.kind != GroupKind::Compute || group.tables.is_some() {
-        return Err("invalid native cube dispatch arguments".into());
-    }
-    // The final heap contents can change after Close. Reserve a private
-    // address now, without inspecting a single volatile descriptor.
-    let args = tables::Arguments::new(image.ok_or("missing native cube root image")?)?;
-    let address = args.address();
-    group.tables = Some(args);
-    Ok(address)
 }
 
 #[cfg(test)]

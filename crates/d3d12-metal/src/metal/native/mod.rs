@@ -5,6 +5,7 @@
 //! actual backing objects through the queue timeline. See
 //! `docs/design/NATIVE_DESCRIPTOR_ADMISSION.md`.
 mod aliases;
+pub(super) mod array_uav;
 pub(super) mod cube;
 mod guarded;
 mod inactive;

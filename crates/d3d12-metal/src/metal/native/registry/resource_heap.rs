@@ -62,6 +62,30 @@ pub(in crate::metal::native) enum Read<'a> {
 type IndexedRead<'a> = Result<Read<'a>, &'static str>;
 
 impl Registry {
+    // Only a successful null write can stand in for a texture in a
+    // managed array table. Fresh zeroes and invalidated copies are holes.
+    pub(in crate::metal::native) fn check_array_null(
+        &self,
+        address: Option<usize>,
+        access: &ResourceAccess,
+    ) -> Result<(), &'static str> {
+        let addr = address.ok_or("missing array UAV slot")?;
+        if !self.resource_heaps.contains(addr) {
+            // Raw heaps cannot request a projection or share coherent IDs.
+            return Ok(());
+        }
+        let Some(Write { class: Class::Uav, origin: Origin::Null(_), uav: Some(d) }) =
+            self.resource_heaps.get(addr, Slot::NULL.to_bytes())?
+        else {
+            return Err("missing explicit array UAV null write");
+        };
+        let w = std::array::from_fn(|i| u32::from_le_bytes(d[i * 4..i * 4 + 4].try_into().unwrap()));
+        if !super::super::array_uav::null_matches(w, access) {
+            return Err("incompatible array UAV null description");
+        }
+        Ok(())
+    }
+
     /// Also protect ordinary consumers of these slots. The same slot can
     /// have different registers, table starts and argument offsets. Resolve
     /// each range on the pinned heap without walking any unwritten memory.
