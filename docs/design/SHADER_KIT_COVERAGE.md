@@ -176,9 +176,11 @@ that time to a compute program. Retained examples can differ from the
 full window, and the independent medians do not sum to a frame interval.
 
 The Spider-Man 2 city draws include a [minimum mip level of four](../../crates/d3d12-metal/NATIVE_VIEW_LOD.md)
-on a sampled array. This GPU rejects the hardware view clamp. The renderer
-can apply the integral minimum to a private sampler when the original
-shader proves all its uses are compatible. Controlled draws with the two
+on a sampled array. This GPU rejects the hardware view clamp. The compiler
+records the sampler rows used with each eligible image. At submission the
+renderer checks the actual image, its mip range and all those samplers.
+An older library can use a private sampler copy when the original shader
+proves exclusive use of the pair. Controlled draws with the two
 original pipelines matched all 46 independently predicted results.
 The default converter gave the zero-minimum control for the observed
 descriptor. Each fragment shader retains six gradient qualifications.
@@ -191,8 +193,12 @@ minimum changes the footprint used for anisotropic filtering. In a
 two-tap control the expected value was 0.875. Dropping levels gave
 1.0 and ignoring the minimum gave zero. The compiler keeps the full
 view and applies the selected image's minimum before choosing the
-levels for each tap. The cache records which sampler rows must pass
-the live checks for that image.
+levels for each tap. The same rule applies when fixed table images use
+independent samplers. A shared Metal sampler ID cannot identify the
+original biases. Across eleven original recipes, 105 controlled draws
+matched the predicted pixels and padding. Another 34 cases failed
+admission as expected. Reopening the eleven device pipelines required
+zero builds.
 
 One [fragment](../../crates/d3d12-metal/NATIVE_HEAP_LINES.md) selects
 a 128 × 16 BC1 sRGB array through the direct heap

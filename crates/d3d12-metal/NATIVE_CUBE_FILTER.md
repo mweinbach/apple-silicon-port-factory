@@ -173,20 +173,29 @@ Two controls distinguish the remaining effects.
 
 ## Cost and checks
 
-There is no expanded copy of the texture. Each sampled level can require
-four reads, or three at a corner, plus projection, edge handling and
-float interpolation. Trilinear can evaluate two levels. Eligible code
-also carries the branch and metadata checks. This dispatch's native
-library grew from 9,778 to 16,210 bytes.
+The filter reads the original texture. It projects the direction, maps
+up to four taps to the appropriate faces and interpolates in float.
+Trilinear filtering can evaluate two levels. Sharing reads between edge
+and corner cases reduced the cost while keeping the order of additions.
+All 32 wide and packed results in 16 cases stayed byte-identical between
+the two versions of the explicit filter.
 
-On one shared M3 Ultra, cache-only median GPU dispatch time rose from
-**450 to 1,660 µs (3.69×)**. The 10th–90th percentiles were 342–457 and
-1,644–1,685 µs. Four interleaved batches per build retained 20 samples
-each after five warmups. Each result matched its own saved image.
-Uploads and readback were outside the interval. API validation was on.
-Only this timing series disabled shader instrumentation. With both
-validators on, one batch per build measured 461 and 1,662 µs. These are
-single-dispatch costs on one device. Frame impact is unmeasured.
+On the matching-view dispatch we interleaved three cache-only processes
+on a shared M3 Ultra. We rotated through all six orders, discarded six
+warmups per build and kept 96 intervals per build. Upload and readback
+were outside the GPU interval. Each result matched its own saved image.
+
+| Filter in the measured build | Library bytes | Median µs | 10th–90th percentile µs |
+| --- | ---: | ---: | ---: |
+| Hardware spatial interpolation | 9,778 | 446 | 443–449 |
+| First explicit float filter | 16,210 | 1,652 | 1,638–1,674 |
+| Shared reads | 14,930 | 933 | 930–938 |
+
+Sharing reads was faster in all 96 pairs. It still cost about 487 µs
+over the hardware path on this dispatch. The table used API validation.
+With GPU instrumentation also on, the two explicit filters measured
+1,652 and 930 µs. These measurements precede the general packed image
+filter changes. They do not measure frame rate.
 
 The [public physical test](tests/gpu_native_bindings/cube/precision.rs)
 uses [authored DXIL fixtures](tests/fixtures/cube_precision.hlsl).
