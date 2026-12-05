@@ -1,5 +1,5 @@
 #![cfg(target_os = "macos")]
-//! Run the captured VS, PS, root signature and both PSO variants on generated
+//! Run captured VS, PS, root signatures and original PSO variants on generated
 //! inputs. See docs/design/NATIVE_RASTER_ORDER.md for the capture and commands.
 //! All offsets below refer to those exact blobs. Keep them out of the renderer.
 use d3d12_metal::{
@@ -26,6 +26,9 @@ use dxil_metal::{
     BackendKind, ShaderPipeline, ShaderProducer,
 };
 use std::{env, fs, path::Path, process::Command, sync::Arc};
+
+#[path = "ordered_routing.rs"]
+mod routing;
 
 const W: u32 = 16;
 const ROW: u32 = 256;
@@ -132,7 +135,7 @@ fn clip_w(i: u32, reverse: bool) -> u32 {
 }
 // All three helpers append the owners named by live descriptors. Each
 // resource needs a stable address for the renderer through GPU completion.
-fn bind_constants(h: &DescriptorHeap, keep: &mut Vec<Box<Resource>>) {
+fn projection() -> ([u32; 192], [u32; 320]) {
     // Root parameter 3 starts at b0. All matrices are identity except
     // the two projections below. Fix the viewport and disable jitter.
     let mut cb0 = [0u32; 192];
@@ -169,6 +172,11 @@ fn bind_constants(h: &DescriptorHeap, keep: &mut Vec<Box<Resource>>) {
     let mut cb6 = [0u32; 320];
     cb6[232] = 1;
     cb6[257] = ONE;
+    (cb0, cb6)
+}
+
+fn bind_constants(h: &DescriptorHeap, keep: &mut Vec<Box<Resource>>) {
+    let (cb0, cb6) = projection();
     for (reg, src) in [(0, &cb0[..]), (6, &cb6[..]), (1, &[0; 64])] {
         let b = upload(src);
         put(
@@ -468,12 +476,38 @@ fn check_pixels(planes: &[(Box<Resource>, Box<Resource>)], reverse: bool) {
     assert_eq!(errors, 0);
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Selection {
+    Fixed,
+    Routed,
+    // Request an extra lazy variant at draw time. No such demand is recorded
+    // in the three routed recipes. Account for it separately.
+    Counted,
+}
+
+impl Selection {
+    fn keys(self) -> &'static [u128] {
+        match self {
+            Self::Fixed => &KEYS,
+            Self::Routed | Self::Counted => &routing::KEYS,
+        }
+    }
+
+    fn libraries(self) -> usize {
+        match self {
+            Self::Fixed => 2,                  // one VS and one PS
+            Self::Routed | Self::Counted => 3, // one VS and two PS
+        }
+    }
+}
+
 // Start with only the original recipes. This makes the archive consumed by
 // the live draw come from the offline prewarmer, which has no draw state.
-fn prewarm(m: &PortablePsoManifest, dir: &Path) {
+fn prewarm(m: &PortablePsoManifest, dir: &Path, selection: Selection) {
+    let keys = selection.keys();
     let subset = dir.join("recipes");
     let mut records = Vec::new();
-    for entry in m.entries.iter().filter(|e| KEYS.contains(&e.key)) {
+    for entry in m.entries.iter().filter(|e| keys.contains(&e.key)) {
         for hash in entry.recipe.blob_hashes() {
             write_atomic_once(&blob_path(&subset, hash), &m.read_blob(hash).unwrap()).unwrap();
         }
@@ -482,12 +516,22 @@ fn prewarm(m: &PortablePsoManifest, dir: &Path) {
     fs::write(subset.join(RECORDS_FILE), records).unwrap();
     let report = prewarm_into_cache(pipeline::pso_cache().unwrap(), &[subset], 1).unwrap();
     assert_eq!(report.tier1_failed + report.pso_failed, 0);
-    assert_eq!(report.tier1_new_compiles, 2);
-    assert_eq!(report.pso_new_compiles, 2);
+    assert_eq!(report.tier1_new_compiles, selection.libraries());
+    assert_eq!(report.pso_new_compiles, keys.len());
 }
 
-fn run(m: &PortablePsoManifest) {
-    for key in KEYS {
+struct Captured<'a> {
+    root: Vec<u8>,
+    desc: GraphicsDesc<'a>,
+    lazy_icb: bool,
+    immutable: bool,
+    opt_v2: bool,
+}
+
+fn with_recipes(m: &PortablePsoManifest, selection: Selection, mut test: impl FnMut(Captured<'_>)) {
+    let keys = selection.keys();
+    let routed = selection != Selection::Fixed;
+    for &key in keys {
         let e = m
             .entries
             .iter()
@@ -514,14 +558,17 @@ fn run(m: &PortablePsoManifest) {
             panic!()
         };
         assert!(!with_icb);
-        assert_eq!(vs_hash, 0xc6449e92628e7bbdeaa2279ffa72ba8e);
-        assert_eq!(ps_hash, 0xdd20f86c2aa8fe661ea9bfce18356440);
-        assert_eq!(pso_opt_v2, key == KEYS[0]);
+        if routed {
+            routing::check_recipe(key, vs_hash, ps_hash);
+            assert!(lazy_icb && immut_opt && input_layout.is_empty());
+            assert_eq!((topology_type, strip_cut, sample_mask), (3, 0, u32::MAX));
+            assert!(rtv_formats.is_empty() && dsv_format == 40 && sample_count == 1);
+        } else {
+            assert_eq!(vs_hash, 0xc6449e92628e7bbdeaa2279ffa72ba8e);
+            assert_eq!(ps_hash, 0xdd20f86c2aa8fe661ea9bfce18356440);
+        }
+        assert_eq!(pso_opt_v2, key == keys[0]);
         let (vs, ps) = (m.read_blob(vs_hash).unwrap(), m.read_blob(ps_hash).unwrap());
-        let shaders = ShaderPipeline::global().unwrap();
-        let rs = shaders
-            .root_signature(&m.read_blob(rs_hash).unwrap())
-            .unwrap();
         // Fill, cull and depth-test state are live inputs absent from the recipe.
         let d = GraphicsDesc {
             vs: &vs,
@@ -540,24 +587,54 @@ fn run(m: &PortablePsoManifest) {
                 DepthClipEnable: 1,
                 ..Default::default()
             }),
-            depth_stencil: DepthStencilState {
-                depth_write: false,
-                ..Default::default()
+            depth_stencil: if routed {
+                DepthStencilState {
+                    depth_write: true,
+                    ..DepthStencilState::without_depth_stencil()
+                }
+            } else {
+                DepthStencilState {
+                    depth_write: false,
+                    ..Default::default()
+                }
             },
         };
+        eprintln!("recipe {key:032x} VS {vs_hash:032x} PS {ps_hash:032x}");
+        test(Captured {
+            root: m.read_blob(rs_hash).unwrap(),
+            desc: d,
+            lazy_icb,
+            immutable: immut_opt,
+            opt_v2: pso_opt_v2,
+        });
+    }
+}
+
+fn run(m: &PortablePsoManifest, selection: Selection) {
+    with_recipes(m, selection, |c| {
+        let rs = ShaderPipeline::global()
+            .unwrap()
+            .root_signature(&c.root)
+            .unwrap();
         let p = Arc::new(
             GraphicsPipeline::new_with_pso_opts(
-                rs, &d, "original", lazy_icb, immut_opt, pso_opt_v2,
+                rs,
+                &c.desc,
+                "original",
+                c.lazy_icb,
+                c.immutable,
+                c.opt_v2,
             )
             .unwrap(),
         );
-        eprintln!(
-            "recipe {key:032x} VS {vs_hash:032x} PS {ps_hash:032x} {:?} MSC slot {}",
-            p.vs.producer, p.ps_uses_rov
-        );
+        eprintln!("{:?} MSC slot {}", p.vs.producer, p.ps_uses_rov);
         let native = env::var("PORT_SHADER_COMPILER").unwrap() == "native";
         let producer = if native {
             ShaderProducer::NativeDxil
+        } else if dxil_metal::precompiled::active().is_some() {
+            // These original v1 entries predate producer tags. Keep their
+            // provenance distinct from the fresh reference conversion.
+            ShaderProducer::Unrecorded
         } else {
             ShaderProducer::Msc
         };
@@ -569,33 +646,43 @@ fn run(m: &PortablePsoManifest) {
             let Some(NativeBindings::Dxil(rows)) = &p.ps.as_ref().unwrap().native_bindings else {
                 panic!("missing DXIL resource contract")
             };
-            assert_eq!(rows.iter().filter(|a| a.raster_ordered).count(), 5);
+            assert_eq!(
+                rows.iter().filter(|a| a.raster_ordered).count(),
+                if selection == Selection::Fixed { 5 } else { 2 }
+            );
         }
-        draw(p.clone(), false);
-        draw(p, true);
-    }
+        match selection {
+            Selection::Routed => routing::exercise(p, native),
+            Selection::Counted => routing::counted(p),
+            Selection::Fixed => {
+                draw(p.clone(), false);
+                draw(p, true);
+            }
+        }
+    });
 }
 
-fn exercise(dir: &Path, sealed: bool, instrumented: bool) {
+fn exercise(dir: &Path, sealed: bool, instrumented: bool, selection: Selection) {
+    let keys = selection.keys();
     let m = PortablePsoManifest::load(env::var_os("PORT_TEST_GRAPHICS_MANIFEST").unwrap()).unwrap();
     assert!(m.clean_tail);
     let shaders = ShaderPipeline::global().unwrap();
     let cache = pipeline::pso_cache().unwrap();
     assert_eq!(shaders.backend() == BackendKind::CacheOnly, sealed);
     if sealed {
-        dxil_metal::pso_cache::run_archive_only(|| run(&m));
+        dxil_metal::pso_cache::run_archive_only(|| run(&m, selection));
         assert_eq!(shaders.stats().compiles, 0);
-        assert_eq!(shaders.stats().disk_hits, 2);
+        assert_eq!(shaders.stats().disk_hits as usize, selection.libraries());
         assert_eq!(cache.stats().compiles, 0);
-        assert_eq!(cache.stats().archive_hits, 2);
+        assert_eq!(cache.stats().archive_hits as usize, keys.len());
     } else {
         if !instrumented && env::var("PORT_SHADER_COMPILER").unwrap() == "native" {
-            prewarm(&m, dir);
+            prewarm(&m, dir, selection);
         }
-        run(&m);
-        assert_eq!(shaders.stats().compiles, 2);
+        run(&m, selection);
+        assert_eq!(shaders.stats().compiles as usize, selection.libraries());
         if !instrumented {
-            assert_eq!(cache.stats().compiles, 2);
+            assert_eq!(cache.stats().compiles as usize, keys.len());
             cache.flush().unwrap();
         }
         fs::write(dir.join("namespace"), shaders.converter_fingerprint()).unwrap();
@@ -610,13 +697,17 @@ fn exercise(dir: &Path, sealed: bool, instrumented: bool) {
 
 // Shader and archive policy are process globals. Always open the sealed
 // cache in a fresh process so in-memory hits cannot satisfy the replay.
-fn isolated(name: &str, policy: &str, instrumented: bool) {
+fn isolated(name: &str, policy: &str, instrumented: bool, selection: Selection) {
     const CHILD: &str = "PF_ORIGINAL_DRAW_DIR";
     if let Some(dir) = env::var_os(CHILD) {
+        if routing::bundle::player(Path::new(&dir)) {
+            return;
+        }
         exercise(
             Path::new(&dir),
             env::var("PORT_SHADER_BACKEND").unwrap() == "cache-only",
             instrumented,
+            selection,
         );
         return;
     }
@@ -670,6 +761,9 @@ fn isolated(name: &str, policy: &str, instrumented: bool) {
             .env("PATH", &absent)
             .env("PORT_SHADERD", &absent);
         assert!(cmd.status().unwrap().success());
+        if selection == Selection::Routed {
+            routing::bundle::demand(&dir, &mut cmd);
+        }
     }
     fs::remove_dir_all(dir).unwrap();
 }
@@ -677,17 +771,22 @@ fn isolated(name: &str, policy: &str, instrumented: bool) {
 #[test]
 #[ignore = "requires the original capture and a qualified two-channel ROV device"]
 fn original_ordered_draw() {
-    isolated("original_ordered_draw", "native", false)
+    isolated("original_ordered_draw", "native", false, Selection::Fixed)
 }
 
 #[test]
 #[ignore = "requires the capture and Metal Shader Validation on a qualified device"]
 fn original_ordered_validation() {
-    isolated("original_ordered_validation", "native", true)
+    isolated(
+        "original_ordered_validation",
+        "native",
+        true,
+        Selection::Fixed,
+    )
 }
 
 #[test]
 #[ignore = "independent comparison requiring the original capture and Metal Shader Converter"]
 fn original_ordered_reference() {
-    isolated("original_ordered_reference", "msc", false)
+    isolated("original_ordered_reference", "msc", false, Selection::Fixed)
 }
