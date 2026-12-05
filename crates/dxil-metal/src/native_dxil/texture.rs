@@ -400,7 +400,11 @@ pub(super) fn emit(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst, op: u32) 
         "float4"
     };
     let read_write = r.needs_texture_read_write(&plan.access);
-    let slot = if plan.ordered.typed(r) {
+    let slot = if r.guarded_texture {
+        // Only the checked site may select a typed slot. This also covers
+        // size queries and repeated uses of the same handle in a loop.
+        format!("*reinterpret_cast<constant {}*>(pf_texture_slot)", descriptor_type(r, false)?)
+    } else if plan.ordered.typed(r) {
         plan.ordered.slot(r)?
     } else {
         table(r, &descriptor_type(r, read_write)?)?

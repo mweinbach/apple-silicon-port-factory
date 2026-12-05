@@ -236,7 +236,7 @@ impl CommandList {
             kind,
             projection: None,
             inactive: None,
-            raw: None,
+            indexed: None,
         }));
         if checks.len() != start {
             // A deferred clear or a dependency must not be elided by inspecting

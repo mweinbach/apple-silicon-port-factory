@@ -132,6 +132,29 @@ impl Aliases {
         mask
     }
 
+    /// Check all slices of every mip of a candidate against the ordinary
+    /// operands. Index the incompatible spans once, even for large tables.
+    pub(super) fn disjoint_texture_reads(&self) -> impl Fn(usize, (u32, u32), (u32, u32)) -> bool {
+        let mut spans: Vec<_> = self
+            .spans
+            .iter()
+            .filter_map(|&(space, lo, hi, mode)| {
+                let Space::Texture(owner, mip) = space else {
+                    return None;
+                };
+                (mode != Mode::Read).then_some((owner, mip, lo, hi))
+            })
+            .collect();
+        spans.sort_unstable();
+        move |owner, (mip, levels), (slice, count)| {
+            let start = spans.partition_point(|&(id, m, _, _)| (id, m) < (owner, mip));
+            spans[start..]
+                .iter()
+                .take_while(|&&(id, m, _, _)| id == owner && m < mip + levels)
+                .all(|&(_, _, lo, hi)| hi <= u64::from(slice) || u64::from(slice + count) <= lo)
+        }
+    }
+
     pub fn finish(mut self) -> Result<(), String> {
         // Sorting avoids quadratic work on indexed arrays. Equal modes may
         // overlap. Track the entire union, including nested shorter ranges.
@@ -281,6 +304,13 @@ mod tests {
         a.texture(1, (5, 1), (3, 3), Mode::Read);
         a.texture(2, (5, 1), (3, 3), write);
         assert_eq!(a.disjoint_reads(1, (2, 4), (3, 3)), 0b1001);
+        let disjoint = a.disjoint_texture_reads();
+        assert!(disjoint(1, (2, 1), (3, 3)));
+        assert!(!disjoint(1, (2, 2), (3, 3)));
+        assert!(!disjoint(1, (2, 1), (3, 4)));
+        assert!(disjoint(1, (5, 1), (3, 3)));
+        assert!(!disjoint(2, (5, 1), (3, 3)));
+        assert!(disjoint(3, (2, 4), (0, 8)));
     }
 
     #[test]

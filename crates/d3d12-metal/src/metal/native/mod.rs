@@ -7,7 +7,7 @@
 mod aliases;
 mod guarded;
 mod inactive;
-mod indexed_raw;
+mod indexed;
 mod inputs;
 mod mip;
 mod ordered;
@@ -53,7 +53,7 @@ pub(super) struct Group {
     pub(super) kind: GroupKind,
     pub(super) projection: Option<std::sync::Arc<mip::Arguments>>,
     pub(super) inactive: Option<std::sync::Arc<inactive::Arguments>>,
-    pub(super) raw: Option<std::sync::Arc<indexed_raw::Arguments>>,
+    pub(super) indexed: Option<std::sync::Arc<indexed::Arguments>>,
 }
 
 pub(super) enum Step {

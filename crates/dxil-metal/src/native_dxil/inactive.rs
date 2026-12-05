@@ -95,7 +95,7 @@ pub fn contract(rows: &[ResourceAccess]) -> Result<Option<Guard>> {
         || rows.iter().filter_map(|a| g.source_bytes(a)).count() != 1
         || rows.iter().any(|a| {
             a.mip_guard.is_some()
-                || a.guarded_raw
+                || a.guarded_index()
                 || a.raster_ordered
                 || a.inactive.is_some_and(|h| h != g || !eligible(a))
         })
@@ -174,10 +174,7 @@ fn reachable_uses(ir: &Shader, plan: &Plan, edge: Option<(usize, usize)>) -> Vec
 }
 
 pub(super) fn derive(ir: &Shader, plan: &mut Plan) {
-    if plan
-        .access
-        .iter()
-        .any(|a| a.mip_guard.is_some() || a.guarded_raw)
+    if plan.access.iter().any(|a| a.mip_guard.is_some() || a.guarded_index())
         || !plan.access.iter().any(eligible)
         || !ir
             .blocks

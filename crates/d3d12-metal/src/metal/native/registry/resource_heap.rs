@@ -20,11 +20,14 @@ use crate::metal::{
 use dxil_metal::native_dxil::{ResourceAccess, ResourceKind};
 use std::sync::Arc;
 
+mod texture;
+use texture::Null;
+
 const STRIDE: usize = size_of::<Entry>();
 
 #[derive(Clone, Copy)]
 enum Origin {
-    Null { raw: bool },
+    Null(Null),
     View(Generation),
     // CBVs and acceleration structure SRVs are created from GPU addresses.
     Address(Generation),
@@ -41,7 +44,13 @@ pub(super) struct Write {
 
 pub(super) type Heaps = super::slot_writes::Heaps<Write>;
 
-type RawRead<'a> = Result<Option<(&'a Arc<Resident>, Slot)>, &'static str>;
+pub(in crate::metal::native) enum Read<'a> {
+    Null,
+    Raw(&'a Arc<Resident>, Slot),
+    Texture(&'a Arc<Resident>, Slot, (u32, u32), (u32, u32)),
+}
+
+type IndexedRead<'a> = Result<Read<'a>, &'static str>;
 
 impl Registry {
     // Called only after written_view has checked the class, bytes and live
@@ -65,13 +74,23 @@ impl Registry {
     ) -> Result<Option<Generation>, &'static str> {
         let Some(addr) = address else { return Ok(None) };
         let Some(w) = self.resource_heaps.get(addr, slot.to_bytes())? else {
+            // Full admission (e.g. an indirect operation) cannot use the
+            // private directory. Still require every managed write.
+            if access.guarded_texture && self.resource_heaps.contains(addr) {
+                return Err("missing indexed texture write");
+            }
             return Ok(None);
         };
         if w.class != access.class {
             return Err("descriptor class disagrees with the recorded write");
         }
         match w.origin {
-            Origin::Null { .. } => Ok(None),
+            Origin::Null(null) => {
+                if access.guarded_texture && !null.texture(access) {
+                    return Err("incompatible indexed texture null");
+                }
+                Ok(None)
+            }
             Origin::View(generation) => {
                 if matches!(
                     access.kind,
@@ -99,12 +118,13 @@ impl Registry {
     /// A managed write must still name the exact live publication. Byte equality
     /// alone cannot distinguish a retired generation, failed write or remap.
     /// Defer pinning until after checking the type, extent and write aliases.
-    fn raw_read(
+    fn indexed_read(
         &self,
         access: &ResourceAccess,
         addr: usize,
         write: Result<(&Write, Entry), &'static str>,
-    ) -> RawRead<'_> {
+        visible_chunks: usize,
+    ) -> IndexedRead<'_> {
         let (w, bytes) = write?;
         if w.class != Class::Srv {
             return Err("not an SRV");
@@ -116,14 +136,24 @@ impl Registry {
             return Err("live descriptor bytes disagree with the recorded write");
         }
         let generation = match w.origin {
-            Origin::Null { raw: true } if slot == Slot::NULL => return Ok(None),
+            Origin::Null(null) if slot == Slot::NULL && access.guarded_texture && null.texture(access) => {
+                return Ok(Read::Null);
+            }
+            Origin::Null(Null::Raw) if slot == Slot::NULL && access.guarded_raw => return Ok(Read::Null),
             Origin::View(g) => Some(g),
+            _ if access.guarded_texture => return Err("not a texture view or compatible null"),
             _ => return Err("not a raw buffer view or compatible null"),
         };
+        let p = self.publication((Class::Srv, slot), generation, "no live SRV publication")?;
+        if p.owner.released() {
+            return Err("D3D owner was released before submission");
+        }
+        if access.guarded_texture {
+            return texture::read(access, slot, p, visible_chunks);
+        }
         access
             .check_descriptor(&slot)
             .map_err(|_| "invalid raw buffer encoding")?;
-        let p = self.publication((Class::Srv, slot), generation, "no live SRV publication")?;
         match &p.fact {
             // The compiler proves ordinary DWORD loads only. A four-byte
             // structured SRV has the same checked address, byte extent and
@@ -132,33 +162,31 @@ impl Registry {
             Fact::View(Err(e)) => return Err(e),
             _ => return Err("incompatible live view for indexed raw loads"),
         }
-        if p.owner.released() {
-            return Err("D3D owner was released before submission");
-        }
         self.view_buffer(&p.owner, generation, slot.gpu_va, slot.metadata, Class::Srv)
             .map_err(|_| "invalid live SRV backing, range or resource flags")?;
-        Ok(Some((&p.owner, slot)))
+        Ok(Read::Raw(&p.owner, slot))
     }
 
     /// Only a managed heap can supply the per-slot proof. None requires
     /// ordinary admission of the complete interval, including holes.
-    pub(in crate::metal::native) fn raw_reads<'a>(
+    pub(in crate::metal::native) fn indexed_reads<'a>(
         &'a self,
         bound: BoundHeap,
         table: u64,
         access: &'a ResourceAccess,
         keep: &mut Pins,
-    ) -> Result<Option<impl Iterator<Item = (u32, RawRead<'a>)> + 'a>, String> {
+    ) -> Result<Option<impl Iterator<Item = (u32, IndexedRead<'a>)> + 'a>, String> {
         let (base, indices) = self.slot_range(bound, table, access, 0, keep)?;
         let start = base + indices.start as usize * STRIDE;
         let end = base + indices.end as usize * STRIDE;
         if !self.resource_heaps.contains(start) {
             return Ok(None);
         }
+        let visible_chunks = keep.visible_chunks;
         Ok(Some(self.resource_heaps.written(start, end).map(
             move |(addr, w)| {
                 let index = ((addr - start) / STRIDE) as u32;
-                (index, self.raw_read(access, addr, w))
+                (index, self.indexed_read(access, addr, w, visible_chunks))
             },
         )))
     }
@@ -250,9 +278,9 @@ unsafe fn store(
         if tracked {
             let origin = match encoded {
                 None => Err("descriptor creation failed"),
-                Some(_) if address_or_null && bytes == [0; STRIDE] => Ok(Origin::Null {
-                    raw: class == Class::Srv && desc.is_some_and(raw_null),
-                }),
+                Some(_) if address_or_null && bytes == [0; STRIDE] => {
+                    Ok(Origin::Null(Null::from_desc(class, desc)))
+                }
                 Some(e) if address_or_null => live
                     .address_generation(e.gpu_va())
                     .map(Origin::Address)

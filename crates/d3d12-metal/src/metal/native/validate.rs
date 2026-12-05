@@ -31,7 +31,7 @@ impl Plan {
                 kind,
                 ref projection,
                 ref inactive,
-                ref raw,
+                ref indexed,
             } = match step {
                 Step::Group(g) => g,
                 Step::Access(r) => {
@@ -58,7 +58,7 @@ impl Plan {
                         .map_err(|e| format!("native descriptor admission: {e}"))?;
                 }
                 for check in group {
-                    if raw.is_some() && check.access.guarded_raw {
+                    if indexed.is_some() && check.access.guarded_index() {
                         continue;
                     }
                     check
@@ -78,15 +78,10 @@ impl Plan {
                         .publish(args, keep)
                         .map_err(|e| format!("native descriptor admission: {e}"))?;
                 }
-                if let Some(args) = raw {
-                    // One checked interval covers every marked selector.
-                    // Resolve it last, after collecting the complete write set.
-                    let check = group
-                        .iter()
-                        .find(|c| c.access.guarded_raw)
-                        .ok_or("missing indexed raw selection")?;
-                    args.publish(check, live, &mut aliases, keep)
-                        .map_err(|e| check.diagnostic(e))?;
+                if let Some(args) = indexed {
+                    // Resolve all marked ranges after collecting the complete
+                    // ordinary write set, including overlapping selections.
+                    args.publish(group, live, &mut aliases, keep)?;
                 }
                 aliases.finish().map_err(|e| match group.first() {
                     Some(check) => check.diagnostic(e),

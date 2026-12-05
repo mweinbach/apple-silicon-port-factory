@@ -61,8 +61,8 @@ impl Plan {
         if checks.iter().any(|c| c.access.inactive.is_some()) {
             return super::inactive::record(group, checks, root);
         }
-        if let Some(check) = checks.iter().find(|c| c.access.guarded_raw) {
-            return super::indexed_raw::record(group, check, root);
+        if checks.iter().any(|c| c.access.guarded_index()) {
+            return super::indexed::record(group, checks, root);
         }
         Ok(root)
     }

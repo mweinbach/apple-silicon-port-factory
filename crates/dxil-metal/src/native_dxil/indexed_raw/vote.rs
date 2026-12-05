@@ -41,7 +41,7 @@ impl Vote {
     }
 }
 
-pub(super) fn supported(ir: &Shader, plan: &Plan) -> bool {
+pub(in super::super) fn supported(ir: &Shader, plan: &Plan) -> bool {
     if plan.memory.group_sync || plan.memory.masked_sync.is_some() {
         return false;
     }
@@ -65,7 +65,7 @@ pub(super) fn supported(ir: &Shader, plan: &Plan) -> bool {
 
 // Every call is outside the source mask. Order reset, publication, and
 // observation. All threads must finish reading before the next reset.
-pub(super) const GROUP_ANY: &str = r#"
+pub(in super::super) const GROUP_ANY: &str = r#"
 inline bool pf_group_any(threadgroup atomic_uint* flag, uint lane, bool value) {
     if (lane == 0u) atomic_store_explicit(flag, 0u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
