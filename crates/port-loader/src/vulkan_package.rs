@@ -10,6 +10,32 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Darwin can return the invocation symlink from current_exe. Check both
+/// locations so a link to the runner outside Contents/MacOS cannot select
+/// ordinary development mode. Preserve other profiles' existing discovery.
+pub(super) fn activate(
+    pin: Option<&str>,
+    manifest: Option<&Path>,
+    primary: Option<&str>,
+) -> Result<PathBuf> {
+    use dxil_metal::vulkan_bundle;
+    let activate = |exe: &Path| {
+        vulkan_bundle::activate_for_executable(exe, pin, manifest, primary)
+            .map_err(|e| anyhow::anyhow!("Vulkan package: {e}"))
+    };
+    let exe = env::current_exe()?;
+    let resolved = exe.canonicalize()?;
+    activate(&exe)?;
+    if resolved != exe && vulkan_bundle::active().is_none() {
+        activate(&resolved)?;
+    }
+    Ok(if vulkan_bundle::active().is_some() {
+        resolved
+    } else {
+        exe
+    })
+}
+
 fn check_routes(manifest: &GameManifest, overrides: Option<&str>) -> Result<()> {
     let routing = manifest.routing_table(&[], overrides);
     ensure!(

@@ -369,7 +369,8 @@ fn implicit_sampling_uses_the_shared_view_contract() {
         );
     }
     assert!(t.msl.contains("int3(1, 0, -1)"));
-    assert!(t.msl.contains("min_lod_clamp("));
+    assert!(t.access.iter().any(|r| r.instruction_clamp == Some(true)));
+    assert!(t.msl.contains("pf_empty") && t.msl.contains("calculate_unclamped_lod"));
 }
 
 #[cfg(target_os = "macos")]

@@ -27,6 +27,9 @@ pub use plan::{binding_plan, Slot, Source};
 /// Combined staging budget, including pitched texture rows and the two images.
 const MAX_STAGING: usize = 512 << 20;
 const MAX_SLOTS: usize = 65536;
+// Allow a full 16-bit selector plus the dispatch's other bindings. Keep
+// separate limits for resource images, constants and compact linear roots.
+const MAX_BINDINGS: usize = 2 * MAX_SLOTS;
 const MAX_HEAP_ENTRIES: u32 = 1 << 20;
 const ENTRY: usize = dxil_metal::runtime::DESCRIPTOR_TABLE_ENTRY_SIZE;
 
@@ -165,6 +168,9 @@ pub enum ViewDesc {
 /// this is a CBV). Native SRVs and UAVs require it for submission checks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Descriptor {
+    /// A successfully created null buffer SRV. Preserve the original view
+    /// description so native admission can distinguish it from a heap hole.
+    NullBufferSrv([u32; 10]),
     Buffer {
         resource: u32,
         offset: u64,

@@ -124,6 +124,12 @@ impl Resources<'_> {
     fn descriptor(&mut self, slot: Slot, d: &Descriptor, inactive: bool) -> Result<(), String> {
         let (id, offset, meta, texture, origin) = match *d {
             Descriptor::Sampler(_) if slot.class == Class::Sampler => return Ok(()),
+            // Only the raw buffer load path can consume these explicit nulls.
+            // Require BUFFER, identity mapping, canonical padding and either
+            // R32_TYPELESS/RAW or UNKNOWN with a four-byte structured stride.
+            Descriptor::NullBufferSrv([fmt, 1, 0 | 0x1688, 0, _, _, _, stride, flags, 0])
+                if slot.class == Class::Srv && slot.psv_type == 4 && slot.psv_kind == 11
+                    && matches!((fmt, stride, flags), (39, 0, 1) | (0, 4, 0)) => return Ok(()),
             Descriptor::Texture { resource, view, metadata, .. } => {
                 return check_texture(self.get(resource)?, view, metadata, slot, inactive)
             }

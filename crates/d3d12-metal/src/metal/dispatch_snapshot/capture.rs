@@ -542,6 +542,8 @@ impl Graph<'_> {
                 _ => return Err("expected sampler description".into()),
             };
             Descriptor::Sampler(words)
+        } else if let Some(slots::Origin::NullBufferSrv(words)) = tag.map(|t| t.origin) {
+            Descriptor::NullBufferSrv(words)
         } else if va == 0 {
             let (resource, LiveView::Texture(view)) = self.view(tex)? else {
                 return Err("texture references buffer view".into());

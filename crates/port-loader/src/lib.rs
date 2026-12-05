@@ -1748,14 +1748,11 @@ fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
     )?;
     #[cfg(target_os = "macos")]
     if !embedded_host {
-        let exe = std::env::current_exe()?;
-        dxil_metal::vulkan_bundle::activate_for_executable(
-            &exe,
+        let exe = vulkan_package::activate(
             args.required_vulkan_package.as_deref(),
             manifest_path.as_deref(),
             manifest.as_ref().and_then(|m| m.exe.as_deref()),
-        )
-        .map_err(|e| anyhow::anyhow!("Vulkan package: {e}"))?;
+        )?;
         dxil_metal::precompiled::activate_for_executable(&exe)
             .map_err(|e| anyhow::anyhow!("precompiled shader bundle: {e}"))?;
         if let Some(package) = dxil_metal::vulkan_bundle::active() {

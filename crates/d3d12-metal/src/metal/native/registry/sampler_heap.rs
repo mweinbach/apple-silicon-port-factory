@@ -2,7 +2,8 @@
 //!
 //! Metal can intern distinct D3D samplers, even an ordinary sampler and
 //! one with an unsupported description. Keep the admission result of the
-//! actual write. Raw heaps retain the conservative lookup by encoded value.
+//! actual write alongside its 24 encoded bytes. Raw heaps retain the
+//! conservative lookup by encoded value.
 
 use super::{enabled, registry, Registry, Slot, LIVE};
 use crate::metal::{
@@ -119,11 +120,13 @@ mod tests {
         let ordinary = Ok(SamplerFact {
             comparison: false,
             anisotropic: false,
+            limits: None,
             projectable: 3,
         });
         let compare = Ok(SamplerFact {
             comparison: true,
             anisotropic: false,
+            limits: None,
             projectable: 0,
         });
         live.sampler_heaps.put(at(0), bytes, ordinary);

@@ -246,6 +246,7 @@ fn native_dxil_requires_the_entire_array_and_matching_texture_kind() {
             comparison: false,
             zero_bias: false,
             sampler_lod: Default::default(),
+            instruction_clamp: None,
             counter: false,
             globally_coherent: false,
             raster_ordered: false,

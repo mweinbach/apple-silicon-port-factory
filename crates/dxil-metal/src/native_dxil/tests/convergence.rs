@@ -109,7 +109,9 @@ fn both_modes_preserve_effects_at_the_source_sites() {
                     .any(|r| r.nonuniform && r.index_value.is_some() && r.count == Some(2)));
                 assert!(s.contains("block_id") && s.contains("switch ("));
                 assert_eq!(s.matches("is_null_texture(").count(), 2);
-                assert_eq!(s.matches(".sample(").count(), 2);
+                // Each source site has a hardware and an explicit-level arm.
+                assert_eq!(s.matches(".sample(").count(), 4);
+                assert_eq!(s.matches("auto pf_fetch =").count(), 2);
                 assert!(s.contains("bias("));
                 let sites = [
                     s.find("discard_fragment("),

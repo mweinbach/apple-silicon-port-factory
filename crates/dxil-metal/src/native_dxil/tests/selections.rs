@@ -103,6 +103,22 @@ fn translated(bytes: &[u8], rs: &RootSignature) -> Result<Translation> {
 }
 
 #[test]
+fn capture_extents_require_the_original_unclipped_selector() {
+    for bytes in TABLES {
+        // Space 2 starts at t7. Both handle encodings select t7 through
+        // t13, irrespective of how many additional slots the root offers.
+        for tail in [9, u32::MAX] {
+            let limits = compute_descriptor_limits(bytes, &tables_root(tail)).unwrap();
+            assert_eq!(limits.len(), 1);
+            assert_eq!(limits[&(Class::Srv, 2, 7)], 13);
+        }
+        // A shorter root intersects the selection but cannot prove it.
+        assert!(compute_descriptor_limits(bytes, &tables_root(6)).is_err());
+    }
+    assert!(compute_descriptor_limits(BOUNDS, &bounds_root()).is_err());
+}
+
+#[test]
 fn both_handle_encodings_rebase_registers_and_keep_effects_separate() {
     for bytes in TABLES {
         for tail in [9, u32::MAX] {

@@ -67,7 +67,10 @@ fn masked_sites_keep_effects_and_report_only_partial_temporary_gradients() {
                 assert_eq!(s.matches("quad_broadcast(key").count(), 4);
                 assert!(s.contains("while (quad_any(block_id == "));
                 assert!(s.contains("int2(1, -1)"));
-                assert_eq!(s.matches(".sample(").count(), 2);
+                // Each lookup retains its hardware path and one explicit
+                // fetch lambda for the checked native sampler layout.
+                assert_eq!(s.matches(".sample(").count(), 4);
+                assert_eq!(s.matches("auto pf_fetch =").count(), 2);
                 assert_eq!(s.matches("is_null_texture(").count(), 2);
                 assert_eq!(t.access.iter().filter(|a| a.nonuniform).count(), 2);
                 assert!(t.access.iter().any(|a| a.atomic && a.write));
@@ -161,13 +164,9 @@ fn a_widened_sample_needs_sampler_limits_for_an_instruction_clamp() {
             .unwrap();
         *sample.args.last_mut().unwrap() = sample.args[2];
         let plan = verify::check(&ir, Some(&rs)).unwrap();
-        let e = emit::source(&ir, &plan, "clamped").unwrap_err();
-        assert!(
-            e.is_unsupported()
-                && e.to_string()
-                    .contains("per-sample LOD clamp requires sampler limits"),
-            "{e}"
-        );
+        let source = emit::source(&ir, &plan, "clamped").unwrap();
+        assert!(plan.access.iter().any(|r| r.instruction_clamp == Some(true)));
+        assert!(source.contains("pf_empty") && source.contains("pf_filter_lod("));
     }
 }
 

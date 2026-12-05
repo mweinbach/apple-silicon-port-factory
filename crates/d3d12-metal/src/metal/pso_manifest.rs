@@ -2144,35 +2144,28 @@ fn execute_prewarm_plan(
     report.pso_new_compiles = pso_after.compiles.saturating_sub(pso_before.compiles) as usize;
     report.record_shader_work(t1_before, t1_after);
 
-    let mut flush_ok = true;
+    // Explicit prewarm promises a reusable archive. A successful link in
+    // this process cannot satisfy that promise when publication fails.
     if replayed_ok > 0 {
-        match cache.flush() {
-            Ok(p) => report.archive_written = p,
-            Err(e) => {
-                flush_ok = false;
-                log::warn!(target: "d3d", "pso prewarm: flush failed: {e}");
-            }
-        }
+        report.archive_written = cache.flush().map_err(|e| format!("PSO prewarm archive flush failed: {e}"))?;
     }
-    if flush_ok {
-        let failed = failed_keys.lock().unwrap();
-        for m in &plan.manifests {
-            let digest = m.content_digest();
-            if digest == 0 {
-                continue;
+    let failed = failed_keys.lock().unwrap();
+    for m in &plan.manifests {
+        let digest = m.content_digest();
+        if digest == 0 {
+            continue;
+        }
+        let manifest_failures = m.entries.iter().filter(|e| failed.contains(&e.key)).count();
+        if manifest_failures == 0 {
+            if let Err(e) = mark_prewarmed(cache, digest) {
+                log::warn!(target: "d3d", "pso prewarm: mark ledger failed: {e}");
             }
-            let manifest_failures = m.entries.iter().filter(|e| failed.contains(&e.key)).count();
-            if manifest_failures == 0 {
-                if let Err(e) = mark_prewarmed(cache, digest) {
-                    log::warn!(target: "d3d", "pso prewarm: mark ledger failed: {e}");
-                }
-            } else {
-                log::warn!(
-                    target: "d3d",
-                    "pso prewarm: skipping prewarmed ledger for {} ({manifest_failures} failed recipe(s)); will retry on next launch",
-                    m.dir().display()
-                );
-            }
+        } else {
+            log::warn!(
+                target: "d3d",
+                "pso prewarm: skipping prewarmed ledger for {} ({manifest_failures} failed recipe(s)); will retry on next launch",
+                m.dir().display()
+            );
         }
     }
     report.elapsed_ms = t0.elapsed().as_millis() as u64;
@@ -3131,6 +3124,22 @@ mod tests {
         drop(writer);
         let manifest_digest = manifest_dir_digest(&manifest_dir).unwrap();
         assert_ne!(manifest_digest, 0);
+
+        // Make the archive destination unusable after opening it. The
+        // device can still link the recipe, but the caller must see the
+        // publication error and the manifest must remain eligible for retry.
+        let blocked_dir = root.join("blocked");
+        let blocked = PipelineCache::open(&dev.dev, &PipelineCacheConfig {
+            dir: Some(blocked_dir.clone()),
+            max_archives: 16,
+            flush_on_drop: false,
+        }).unwrap();
+        std::fs::rename(&blocked_dir, root.join("moved")).unwrap();
+        std::fs::write(&blocked_dir, b"not a directory").unwrap();
+        let error = prewarm_into_cache(&blocked, std::slice::from_ref(&manifest_dir), 2).unwrap_err();
+        assert!(error.contains("archive flush failed"), "{error}");
+        assert!(!blocked.is_manifest_prewarmed(manifest_digest));
+        drop(blocked);
 
         // Device B starts completely cold (0 archives for this GPU/OS directory).
         let cfg = PipelineCacheConfig {

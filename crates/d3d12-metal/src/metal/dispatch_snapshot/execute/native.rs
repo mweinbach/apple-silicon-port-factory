@@ -129,8 +129,12 @@ pub(super) fn samplers(
                     "{slot:?}: sampler filter or bias disagrees with native access"
                 ));
             }
-            fact.check_lod(a, dxil_metal::ShaderStage::Compute, d.mip_lod_bias)
-                .map_err(|e| format!("{slot:?}: {e}"))?;
+            fact.check_lod(
+                a,
+                dxil_metal::ShaderStage::Compute,
+                dxil_metal::ShaderProducer::NativeDxil,
+                views::sampler_metadata(&d, true),
+            ).map_err(|e| format!("{slot:?}: {e}"))?;
         }
         checked.push(d);
     }
@@ -178,6 +182,7 @@ pub(super) fn recreate(
     }
     let (resource, origin) = match desc {
         Descriptor::Sampler(_) => return Err("sampler in resource heap".into()),
+        Descriptor::NullBufferSrv(_) => return Err("null SRV needs a managed null write".into()),
         Descriptor::Buffer {
             resource, origin, ..
         }

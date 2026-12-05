@@ -122,7 +122,7 @@ impl Wire for String {
 }
 
 macro_rules! list {
-    ($($t:ty),*) => {$(
+    ($($t:ty => $limit:expr),*) => {$(
         impl Wire for Vec<$t> {
             fn put(&self,out:&mut Vec<u8>) {
                 self.len().put(out);
@@ -130,13 +130,13 @@ macro_rules! list {
             }
             fn get(src:&mut &[u8]) -> Result<Self,String> {
                 let n=usize::get(src)?;
-                if n>MAX_SLOTS {return Err("excessive snapshot count".into());}
+                if n>$limit {return Err("excessive snapshot count".into());}
                 (0..n).map(|_|Wire::get(src)).collect()
             }
         }
     )*};
 }
-list!(FunctionConstant, Binding, ResourceImage);
+list!(FunctionConstant => MAX_SLOTS, Binding => MAX_BINDINGS, ResourceImage => MAX_SLOTS);
 
 macro_rules! fields {
     ($t:ty, $($f:ident),+) => {
@@ -258,6 +258,10 @@ impl Wire for ViewDesc {
 impl Wire for Descriptor {
     fn put(&self, out: &mut Vec<u8>) {
         match self {
+            Self::NullBufferSrv(words) => {
+                5u8.put(out);
+                words.put(out);
+            }
             Self::Buffer { resource, offset, metadata, texture, origin } => {
                 // The shorter tags remain readable for exact reference replay
                 // even when there is no unique D3D view for native admission.
@@ -301,6 +305,7 @@ impl Wire for Descriptor {
                 origin: (tag == 4).then(|| ViewDesc::get(src)).transpose()?,
             }),
             2 => Ok(Self::Sampler(Wire::get(src)?)),
+            5 => Ok(Self::NullBufferSrv(Wire::get(src)?)),
             _ => Err("unknown descriptor tag".into()),
         }
     }
@@ -368,6 +373,19 @@ impl Snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_selector_and_explicit_null_descriptions_round_trip() {
+        let null = Descriptor::NullBufferSrv([0, 1, 0x1688, 0, 0, 0, 0, 4, 0, 0]);
+        let mut bindings = vec![Binding::Embedded];
+        bindings.extend((0..65536).map(|index| Binding::Table { index, descriptor: null.clone() }));
+        let mut bytes = vec![];
+        bindings.put(&mut bytes);
+        let mut src = bytes.as_slice();
+        assert_eq!(Vec::<Binding>::get(&mut src).unwrap(), bindings);
+        assert!(src.is_empty());
+        assert!(Vec::<Binding>::get(&mut &bytes[..bytes.len() - 1]).is_err());
+    }
 
     #[test]
     fn wire_rejects_partial_unknown_and_oversized_records() {

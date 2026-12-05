@@ -4,7 +4,11 @@ use super::*;
 use descriptor::sampler_heap as managed;
 use dxil_metal::{native::NativeBindings, native_dxil::SamplerLod};
 
-fn image(q: &Queue) -> Resource {
+#[path = "anisotropy/graphics.rs"]
+mod graphics;
+
+fn image(q: &Queue, format: u32) -> Resource {
+    let depth = format == 39;
     let tex = Resource::new_committed_default(
         &ResourceDesc {
             Dimension: dim::TEXTURE2D,
@@ -13,7 +17,12 @@ fn image(q: &Queue) -> Resource {
             DepthOrArraySize: 1,
             MipLevels: 5,
             SampleCount: 1,
-            Format: 2,
+            Format: format,
+            Flags: if depth {
+                resource_flags::ALLOW_DEPTH_STENCIL
+            } else {
+                0
+            },
             ..Default::default()
         },
         &HeapProperties {
@@ -28,7 +37,16 @@ fn image(q: &Queue) -> Resource {
         let side = 16 >> mip;
         for y in 0..side {
             for x in 0..side {
-                let i = (16 * mip + y) * 64 + 4 * x;
+                let row = (16 * mip + y) * 64;
+                if depth {
+                    data[row + x] = if mip % 2 == 0 { 0.25f32 } else { 0.75f32 }.to_bits();
+                    continue;
+                }
+                if format == 41 {
+                    data[row + x] = (10. + mip as f32).to_bits();
+                    continue;
+                }
+                let i = row + 4 * x;
                 let green = if x < side / 2 { 0. } else { 2. };
                 data[i..i + 4]
                     .copy_from_slice(&[10. + mip as f32, green, -1., 1.].map(f32::to_bits));
@@ -47,6 +65,7 @@ fn image(q: &Queue) -> Resource {
                 &src,
                 PlacedFootprint {
                     offset: u64::from(mip) * 4096,
+                    format: if depth { 41 } else { format },
                     ..footprint(16 >> mip, 16 >> mip)
                 },
             ),
@@ -61,7 +80,9 @@ fn image(q: &Queue) -> Resource {
 }
 
 pub(super) fn run(q: &Queue) {
-    let tex = image(q);
+    let tex = image(q, 2);
+    graphics::run(q, &tex);
+    clamped_gradients(q, &tex);
     let heap = DescriptorHeap::new(heap_kind::CBV_SRV_UAV, 1, true, "sampled mips").unwrap();
     put(&heap, 0, views::srv_entry(Some(&tex), None).unwrap());
     let cpu = managed::new(1, false, "sampler source").unwrap();
@@ -73,6 +94,7 @@ pub(super) fn run(q: &Queue) {
         (false, 8, 0., false),
         (false, 2, -0.4375, true),
         (false, 2, -0.4375, false),
+        (false, 2, 1. / 256., false),
         (true, 2, 0.5, false),
     ] {
         let levels = bias != 0.;
@@ -115,6 +137,7 @@ pub(super) fn run(q: &Queue) {
             let sampler = rows.iter_mut().find(|r| r.class == Class::Sampler).unwrap();
             assert_eq!(sampler.sampler_lod, SamplerLod::Explicit);
             sampler.sampler_lod = SamplerLod::Unknown;
+            sampler.instruction_clamp = None;
         }
         let p = Arc::new(pipeline);
         assert_eq!(p.shader.producer, ShaderProducer::NativeDxil);
@@ -185,7 +208,7 @@ pub(super) fn run(q: &Queue) {
                 let expected = 10. + (level + bias).clamp(0., max_lod.min(4.));
                 let got = f32::from_bits(*bits);
                 assert!(
-                    (got - expected).abs() <= 1. / 64.,
+                    (got - expected).abs() <= 1e-5,
                     "level={level}, bias={bias}, got={got}"
                 );
             }
@@ -202,5 +225,62 @@ pub(super) fn run(q: &Queue) {
             "limit {limit}, static {immutable}"
         );
         assert_eq!(words[6..], [(-1f32).to_bits(), 1f32.to_bits(), GUARD]);
+    }
+}
+
+fn clamped_gradients(q: &Queue, tex: &Resource) {
+    let heap = DescriptorHeap::new(heap_kind::CBV_SRV_UAV, 1, true, "gradient view").unwrap();
+    put(&heap, 0, views::srv_entry(Some(tex), Some(&desc(&[2, 4, 0x1688, 0, 1, 3]))).unwrap());
+    let samplers = managed::new(1, true, "gradient sampler").unwrap();
+    let rs = signature(vec![
+        Param::DescriptorTable(vec![range(Class::Srv, 0, 0, 1, 0)]),
+        root(RootDescriptorKind::Uav, 0),
+        Param::DescriptorTable(vec![range(Class::Sampler, 0, 0, 1, 0)]),
+    ], vec![]);
+    let p = Arc::new(ComputePipeline::new(rs.clone(),
+        include_bytes!("../fixtures/sampler_clamp_grad.cs.dxil"), "gradient clamp").unwrap());
+    assert_eq!(p.shader.producer, ShaderProducer::NativeDxil);
+    for (filter, min_lod, max_lod, expected) in [
+        // Exact sampler maximum and its next larger float differ. The
+        // 1/256 step also discriminates hardware mip weight truncation.
+        (0x15, 0., 1.25, [11., 11.5, 11. + 1. / 256., 12.25, 0., 0., 0., 12.]),
+        // The D3D nearest-mip midpoint rounds up. A minimum just beyond
+        // the last view mip is already empty before rounding.
+        (0x14, 0., 2., [11., 12., 11., 12., 12., 13., 0., 12.]),
+        (0x15, 0.75, 1.25, [11.75, 11.75, 11.75, 12.25, 0., 0., 0., 12.]),
+        (0x15, 3., 4., [0.; 8]),
+    ] {
+        let set = |bias| unsafe {
+            managed::write(samplers.cpu_base, &views::SamplerDesc {
+                filter, min_lod, max_lod, address: [1; 3], mip_lod_bias: bias,
+                ..Default::default()
+            }).unwrap();
+            descriptor::bump_desc_heap_gen();
+        };
+        set(0.);
+        let out = buffer(&[GUARD; 9]);
+        let alloc = CommandAllocator::new(ListType::Direct).unwrap();
+        let mut list = CommandList::new(ListType::Direct).unwrap();
+        list.begin(&alloc).unwrap();
+        list.set_compute_pipeline(p.clone());
+        list.set_descriptor_heaps(heap.gpu_base, samplers.gpu_base);
+        list.compute_root.set_root_signature(rs.clone()).unwrap();
+        list.compute_root.set_table(0, heap.gpu_base).unwrap();
+        list.compute_root.set_descriptor(1, out.gpu_va).unwrap();
+        list.compute_root.set_table(2, samplers.gpu_base).unwrap();
+        list.dispatch(1, 1, 1).unwrap();
+        list.close().unwrap();
+        if filter == 0x15 {
+            // Bias lives in the entry. The state itself was already visible.
+            set(0.25);
+            rejected(q, &list, "explicit gradients");
+            assert_eq!(read::<9>(&out), [GUARD; 9]);
+            set(0.);
+        }
+        q.try_submit(&[&list.cb]).unwrap();
+        q.wait_idle();
+        let words = read::<9>(&out);
+        assert_eq!(words[..8], expected.map(f32::to_bits));
+        assert_eq!(words[8], GUARD);
     }
 }

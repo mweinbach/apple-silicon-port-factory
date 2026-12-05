@@ -1,6 +1,7 @@
 //! Derive the complete relocation list twice, when recording and when loading.
 //! A broad signature can contain unbounded tables that this shader never uses.
-//! Bound the actual DXIL declarations, including every element of an array.
+//! Include every element of a finite declaration. For an unbounded one,
+//! require a finite prefix proved by every original DXIL handle selection.
 
 use super::*;
 use dxil_metal::dxbc::{Container, ProgramKind};
@@ -23,7 +24,7 @@ pub struct Slot {
     pub class: Class,
     pub space: u32,
     pub register: u32,
-    /// First register and length of this (possibly dynamically indexed) PSV range.
+    /// First register and length of the relocated prefix of this PSV range.
     pub first_register: u32,
     pub count: u32,
     pub psv_type: u32,
@@ -74,7 +75,18 @@ pub fn binding_plan(dxil: &[u8], rts0: &[u8]) -> Result<Vec<Slot>, String> {
     let layout = rs.layout();
     let mut slots = Vec::new();
     let mut seen = HashSet::new();
-    for r in c.psv_resources().ok_or("missing or invalid DXIL PSV0 bindings")? {
+    let resources = c.psv_resources().ok_or("missing or invalid DXIL PSV0 bindings")?;
+    // Keep bounded reference captures independent of the native importer.
+    // An unbounded capture must establish its limit from the same original
+    // program again on load. Never trust a file count or the current heap.
+    let limits = if resources.iter().any(|r| r.upper_bound == u32::MAX) {
+        let root = dxil_metal::RootSignature::new_deferred(rs.clone());
+        dxil_metal::native_dxil::compute_descriptor_limits(dxil, &root)
+            .map_err(|e| format!("unbounded PSV selection: {e}"))?
+    } else {
+        Default::default()
+    };
+    for mut r in resources {
         let class = match (r.res_type, r.kind) {
             (1, 14) => Class::Sampler,
             (2, 13) => Class::Cbv,
@@ -82,9 +94,13 @@ pub fn binding_plan(dxil: &[u8], rts0: &[u8]) -> Result<Vec<Slot>, String> {
             (6, 2 | 4 | 7 | 10) | (7, 11) | (8 | 9, 12) => Class::Uav,
             _ => return Err(format!("unsupported or unknown PSV resource {r:?}")),
         };
+        if r.upper_bound == u32::MAX {
+            r.upper_bound = *limits.get(&(class, r.space, r.lower_bound))
+                .ok_or_else(|| format!("unbounded PSV range without a selector proof {r:?}"))?;
+        }
         if r.upper_bound == u32::MAX
             || r.lower_bound > r.upper_bound
-            || (r.upper_bound - r.lower_bound) as usize >= MAX_SLOTS - slots.len()
+            || (r.upper_bound - r.lower_bound) as usize >= MAX_BINDINGS - slots.len()
         {
             return Err(format!("unbounded, invalid or oversized PSV range {r:?}"));
         }

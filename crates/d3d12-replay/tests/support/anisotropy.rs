@@ -3,12 +3,14 @@
 use super::*;
 use d3d12_replay::dispatch::{Binding, Descriptor, Runner, Snapshot};
 
-pub fn record(immutable: bool) -> Result<(), String> {
+pub fn record(immutable: bool, levels: bool) -> Result<(), String> {
+    let bias = if levels { -0.5 } else { 0. };
     let mut desc = signature(immutable, false);
     if immutable {
         desc.static_samplers = vec![StaticSampler {
             filter: 0x55,
             max_anisotropy: 8,
+            mip_lod_bias: bias,
             max_lod: 3.,
             ..Default::default()
         }];
@@ -16,8 +18,11 @@ pub fn record(immutable: bool) -> Result<(), String> {
         desc.parameters[2].kind = Param::DescriptorTable(vec![range(Class::Sampler, 1, 0)]);
     }
     let rs = RootSignature::new_deferred(desc);
-    let mut dxil =
-        include_bytes!("../../../d3d12-metal/tests/fixtures/anisotropy.cs.dxil").to_vec();
+    let mut dxil = if levels {
+        include_bytes!("../../../d3d12-metal/tests/fixtures/sampler_levels.cs.dxil").to_vec()
+    } else {
+        include_bytes!("../../../d3d12-metal/tests/fixtures/anisotropy.cs.dxil").to_vec()
+    };
     dxil_metal::dxbc::sign_container(&mut dxil).unwrap();
     let p = Arc::new(ComputePipeline::new(
         rs.clone(),
@@ -74,6 +79,7 @@ pub fn record(immutable: bool) -> Result<(), String> {
             address: [1; 3],
             max_anisotropy: 8,
             comparison: 2,
+            mip_lod_bias: bias,
             max_lod: 3.,
             ..Default::default()
         };
@@ -100,19 +106,64 @@ pub fn record(immutable: bool) -> Result<(), String> {
     Ok(())
 }
 
-pub fn verify(s: &Snapshot) {
-    let output = s.resources.iter().find(|r| r.desc.is_buffer()).unwrap();
-    let mut expected = [10., 0., 11.25, 13., 10., 0., 0., 0.]
-        .into_iter()
+fn postimage(pixels: &[f32]) -> Vec<u8> {
+    let mut expected = pixels
+        .iter()
+        .copied()
         .flat_map(f32::to_le_bytes)
         .collect::<Vec<_>>();
-    expected.extend([0x53; 32]);
+    expected.resize(64, 0x53);
+    expected
+}
+
+pub fn verify(s: &Snapshot, levels: bool) {
+    let out = s.resources.iter().position(|r| r.desc.is_buffer()).unwrap();
+    let output = &s.resources[out];
     assert_eq!(output.before, [0x53; 64]);
-    assert_eq!(output.after, expected);
+    // D3D11.3 §22.4.18 honors the sampler bias on SampleLevel. Some MSC
+    // versions ignore it. Preserve the real capture, including that mismatch,
+    // and check the native result independently, byte for byte.
+    let expected = if levels {
+        postimage(&[10., 10.5, 10.75, 13.])
+    } else {
+        postimage(&[10., 0., 11.25, 13., 10., 0., 0., 0.])
+    };
+    let unbiased = postimage(&[10., 11., 11.25, 13.]);
+    let matches_capture = output.after == expected;
+    if !matches_capture {
+        assert!(levels);
+        assert_eq!(output.after, unbiased);
+        eprintln!("MSC ignored SampleLevel bias. Native must differ from these captured bytes.");
+    }
+    let check = |actual: &[Vec<u8>], native: bool| {
+        assert_eq!(actual.len(), s.resources.len());
+        for (i, r) in s.resources.iter().enumerate() {
+            assert_eq!(
+                &actual[i],
+                if native && i == out {
+                    &expected
+                } else {
+                    &r.after
+                }
+            );
+        }
+        assert_eq!(
+            d3d12_replay::dispatch::compare(s, actual).unwrap().passed(),
+            !native || matches_capture
+        );
+    };
     let runner = Runner::new(s).unwrap();
     let shader = runner.compile_native().unwrap();
     assert!(runner.reference().unwrap().passed());
-    assert!(runner.run_native(&shader).unwrap().passed());
+    check(&runner.readback_native(&shader).unwrap(), true);
+    // Both static roots and volatile tables must survive repeated switches
+    // between the original and native sampler metadata in a shared heap.
+    let mut timed = d3d12_metal::metal::dispatch_snapshot::TimedReplay::new(s).unwrap();
+    let candidate = timed.prepare_native(shader.clone()).unwrap();
+    for variant in [candidate, 0, candidate, 0] {
+        let (_, actual) = timed.sample(variant).unwrap();
+        check(&actual, variant == candidate);
+    }
     if let Some(index) = s.bindings.iter().position(|b| {
         matches!(
             b,
@@ -122,7 +173,7 @@ pub fn verify(s: &Snapshot) {
             }
         )
     }) {
-        let replace = |filter, limit| {
+        let replace = |word: usize, value| {
             let mut other = s.clone();
             let Binding::Table {
                 descriptor: Descriptor::Sampler(d),
@@ -132,19 +183,26 @@ pub fn verify(s: &Snapshot) {
                 unreachable!()
             };
             assert_eq!((d[0], d[5]), (0x55, 8));
-            d[0] = filter;
-            d[5] = limit;
+            assert_ne!(d[word], value);
+            d[word] = value;
             other
         };
-        let wrong = replace(0x55, 1);
+        let wrong = if levels { replace(4, 0) } else { replace(5, 1) };
         let control = Runner::new(&wrong).unwrap();
-        assert!(!control.reference().unwrap().passed());
-        assert!(!control.run_native(&shader).unwrap().passed());
-        for (filter, limit, reason) in [(0x55, 3, "MaxAnisotropy"), (0xd5, 8, "sampler filter")] {
-            let bad = replace(filter, limit);
+        let actual = control.readback_native(&shader).unwrap();
+        assert_ne!(actual[out], expected);
+        if levels {
+            assert_eq!(actual[out], unbiased);
+        } else {
+            assert!(!control.reference().unwrap().passed());
+        }
+        for (bad, reason) in [
+            (replace(5, 3), "MaxAnisotropy"),
+            (replace(0, 0xd5), "sampler filter"),
+        ] {
             let err = Runner::new(&bad).unwrap().run_native(&shader).unwrap_err();
             assert!(err.contains(reason), "{err}");
         }
-        assert!(runner.run_native(&shader).unwrap().passed());
+        check(&runner.readback_native(&shader).unwrap(), true);
     }
 }
