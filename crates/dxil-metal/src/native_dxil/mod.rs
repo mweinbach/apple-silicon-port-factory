@@ -433,8 +433,9 @@ fn compile(
     };
     if stage == ShaderStage::Compute {
         mip::derive(&ir, &mut plan);
-        indexed_raw::derive(&ir, &mut plan);
         inactive::derive(&ir, &mut plan);
+        // Preserve an existing, independently proved private argument.
+        indexed_raw::derive(&ir, &mut plan);
     }
     let (msl, fragment_gradients) =
         emit::source_with_gradients(&ir, &plan, function_name, ordered_routing)?;

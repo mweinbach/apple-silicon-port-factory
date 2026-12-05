@@ -144,9 +144,10 @@ pub enum Binding {
     },
 }
 
-/// Strongest LOD operation on this sampler. Explicit also covers gathers
-/// (fixed level) and SampleGrad, which independently requires zero_bias.
-/// No evidence is available for older cached plans and other frontends.
+/// Strongest LOD operation on this sampler. Keep the old operations
+/// distinct on cache import. Their libraries cannot apply anisotropic
+/// bias after computing the footprint. Explicit also covers fixed gathers
+/// and, on old plans only, gradients with the separate zero_bias constraint.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SamplerLod {
     #[default]
@@ -154,6 +155,20 @@ pub enum SamplerLod {
     Explicit,
     Implicit,
     InstructionBias,
+    Gradient,
+    ImplicitGradient,
+    BiasedGradient,
+}
+
+impl SamplerLod {
+    /// Positive evidence that all derivative lookups use the checked
+    /// footprint implementation when bias or an instruction clamp needs it.
+    pub fn has_footprint(self) -> bool {
+        matches!(
+            self,
+            Self::Gradient | Self::ImplicitGradient | Self::BiasedGradient
+        )
+    }
 }
 
 /// Possible access through one selection. Multiple selections may overlap
@@ -220,7 +235,7 @@ pub struct ResourceAccess {
     /// On an SRV require an identity-mapped Depth32Float view. The 24-byte
     /// slot cannot prove either property. Check the actual view and state.
     pub comparison: bool,
-    /// The explicit gradient path requires a zero sampler LOD bias.
+    /// Legacy explicit gradient libraries require a zero sampler LOD bias.
     /// Check the final sampler slot with `check_descriptor` before submission.
     pub zero_bias: bool,
     pub sampler_lod: SamplerLod,
@@ -451,6 +466,11 @@ impl ResourceAccess {
             ResourceKind::Sampler => {
                 if self.zero_bias && f32::from_bits(low) != 0.0 {
                     return Err(unsupported("nonzero sampler bias with explicit gradients"));
+                }
+                if self.sampler_lod.has_footprint() && high == 0 && f32::from_bits(low) != 0.0 {
+                    return Err(unsupported(
+                        "MipLODBias requires representable native sampler limits",
+                    ));
                 }
                 slot.gpu_va != 0
                     && slot.texture_view_id == 0

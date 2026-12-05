@@ -5,10 +5,16 @@ use ir::{Inst, Op};
 const SHADER: &[u8] = include_bytes!("../fixtures/indexed_raw.dxil");
 const WAVE: &[u8] = include_bytes!("../fixtures/indexed_wave.dxil");
 const GROUP: &[u8] = include_bytes!("../fixtures/indexed_group.dxil");
+const NESTED: &[u8] = include_bytes!("../fixtures/indexed_nested.dxil");
 
 fn layout(count: u32) -> std::sync::Arc<RootSignature> {
     root(vec![
-        Param::DescriptorTable(vec![range(Class::Srv, 2, 1, 0), range(Class::Uav, 0, 1, 1)]),
+        Param::DescriptorTable(vec![
+            range(Class::Srv, 2, 1, 0),
+            range(Class::Uav, 0, 1, 1),
+            range(Class::Srv, 3, 1, 2),
+            range(Class::Uav, 1, 1, 3),
+        ]),
         Param::DescriptorTable(vec![DescriptorRange {
             register_space: 3,
             flags: 3,
@@ -96,6 +102,7 @@ fn parked_lanes_vote_in_loops_before_the_next_source_instruction() {
     let rs = layout(65);
     for (bytes, any) in [
         (WAVE, "simd_any("),
+        (NESTED, "simd_any("),
         (GROUP, "pf_group_any(&pf_vote, local_index, "),
     ] {
         let req = CompileRequest::new(bytes, Some(&rs), &opts);
@@ -113,6 +120,43 @@ fn parked_lanes_vote_in_loops_before_the_next_source_instruction() {
             assert!(s[stop..load].contains("if (pf_live)"));
         }
     }
+}
+
+#[test]
+fn an_extra_exit_from_the_inner_loop_invalidates_the_nested_mask_proof() {
+    use super::super::{cfg, emit};
+    use ir::Exit;
+
+    let mut ir = imported(NESTED);
+    let mut plan = verify::check(&ir, Some(&layout(65))).unwrap();
+    assert!(emit::can_mask(&ir));
+    let order = cfg::order(&ir.blocks).unwrap();
+    let pred = cfg::predecessors(&ir.blocks).unwrap();
+    let loops = cfg::natural_loops(&ir.blocks, &order, &pred).unwrap();
+    assert_eq!(loops.len(), 2);
+    let inner = loops.values().min_by_key(|m| m.len()).unwrap();
+    let ret = ir
+        .blocks
+        .iter()
+        .position(|b| matches!(b.exit, Exit::Return))
+        .unwrap();
+    // Change just the graph inspected by the mask proof. One edge now
+    // bypasses the enclosing wave operation from inside the nested loop.
+    let (from, yes) = inner
+        .iter()
+        .find_map(|&b| match ir.blocks[b].exit {
+            Exit::Jump(to) if inner.contains(&to) => Some((b, to)),
+            _ => None,
+        })
+        .unwrap();
+    ir.blocks[from].exit = Exit::Branch {
+        cond: 0,
+        yes,
+        no: ret,
+    };
+    assert!(!emit::can_mask(&ir));
+    guard::derive(&ir, &mut plan);
+    assert!(plan.access.iter().all(|a| !a.guarded_raw));
 }
 
 #[test]
@@ -141,7 +185,13 @@ fn compile_indexed_raw_libraries() {
     let opts = CompileOptions::default();
     for target in [MetalTarget::macos(27, 0), MetalTarget::ios(26, 0)] {
         let tools = MetalToolchain::discover(target).unwrap();
-        for (bytes, count) in [(SHADER, 1), (SHADER, 65), (WAVE, 65), (GROUP, 65)] {
+        for (bytes, count) in [
+            (SHADER, 1),
+            (SHADER, 65),
+            (WAVE, 65),
+            (GROUP, 65),
+            (NESTED, 65),
+        ] {
             let rs = layout(count);
             let t = translate(&CompileRequest::new(bytes, Some(&rs), &opts)).unwrap();
             assert!(guard::contract(&t.access).unwrap().is_some());

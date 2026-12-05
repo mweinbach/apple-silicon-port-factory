@@ -652,15 +652,19 @@ fn explicit_sampling_contracts() {
             r.comparison,
             r.class == Class::Srv || (r.class == Class::Sampler && r.register == 0)
         );
-        assert_eq!(r.zero_bias, r.class == Class::Sampler && r.register == 1);
+        assert!(!r.zero_bias);
+        if r.class == Class::Sampler && r.register == 1 {
+            assert_eq!(r.sampler_lod, SamplerLod::Gradient);
+        }
     }
     assert!(t.msl.contains("depth2d_array<float") && t.msl.contains(".sample_compare("));
     let t = translate(&CompileRequest::new(GRADIENTS, Some(&rs), &opts)).unwrap();
     assert!(t.msl.contains("gradient2d("));
     for r in &t.access {
         assert!(!r.comparison);
-        assert_eq!(r.zero_bias, r.class == Class::Sampler);
-        if r.zero_bias {
+        assert!(!r.zero_bias);
+        if r.class == Class::Sampler {
+            assert_eq!(r.sampler_lod, SamplerLod::Gradient);
             r.check_descriptor(&Slot::sampler(1, -0.0)).unwrap();
             assert!(r
                 .check_descriptor(&Slot::sampler(1, -0.25))
@@ -682,11 +686,7 @@ fn explicit_sampling_contracts() {
         ..Default::default()
     });
     let static_rs = RootSignature::new_deferred(desc.clone());
-    assert!(
-        translate(&CompileRequest::new(GRADIENTS, Some(&static_rs), &opts))
-            .unwrap_err()
-            .is_unsupported()
-    );
+    translate(&CompileRequest::new(GRADIENTS, Some(&static_rs), &opts)).unwrap();
     assert!(
         matches!(translate(&CompileRequest::new(COMPARE, Some(&static_rs), &opts)), Err(Error::Invalid(s)) if s.contains("comparison filter"))
     );
@@ -708,7 +708,7 @@ fn explicit_sampling_contracts() {
         .iter()
         .find(|r| r.instruction_clamp == Some(true))
         .unwrap();
-    assert!(sampler.zero_bias);
+    assert!(!sampler.zero_bias && sampler.sampler_lod == SamplerLod::Gradient);
     assert!(sampler.check_descriptor(&Slot::sampler(7, 0.)).is_err());
     let slot = Slot::sampler(7, 0.);
     assert!(sampler.check_shared_sampler(&slot, None).is_err());

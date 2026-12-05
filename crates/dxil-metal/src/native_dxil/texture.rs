@@ -258,8 +258,8 @@ pub(super) fn verify(
                 smp.instruction_clamp = Some(true);
             }
             smp.sampler_lod = smp.sampler_lod.max(match op {
-                60 => SamplerLod::Implicit,
-                61 => SamplerLod::InstructionBias,
+                60 => SamplerLod::ImplicitGradient,
+                61 => SamplerLod::BiasedGradient,
                 _ => SamplerLod::Explicit,
             });
         }
@@ -433,38 +433,25 @@ pub(super) fn emit(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst, op: u32) 
                 sampler(plan, resource(1))?
             )
             .unwrap();
-            let coords = dim.sample_coords(ir, &a[2..6])?;
-            let suffix = if dim.cube {
-                ")".into()
-            } else {
-                format!(", {})", dim.sample_offset(&dim.offsets(ir, &a[6..9])?))
-            };
-            let id = i.result.unwrap();
-            let sample = lod::Sample {
-                dim,
-                dest: if r.comparison { format!("v{id}.x") } else { format!("v{id}") },
-                prefix: format!("t.tex.sample(smp.state, {coords}, "),
-                suffix,
-            };
             if op == 62 {
-                writeln!(s, "      float lod = {} + as_type<float>(uint(smp.meta));", v(9)?).unwrap();
-                let level = if r.mip_guard.is_some() { "pf_project ? 0.0f : lod" } else { "lod" };
-                sample.emit(s, level, lod::Operation::Level(&format!("level({level})")));
+                let mut level = format!("{} + pf_bias", v(9)?);
+                if r.mip_guard.is_some() {
+                    level = format!("pf_project ? 0.0f : {level}");
+                }
+                lod::emit(s, ir, i, r, None, lod::Operation::Level(level), None)?;
             } else {
-                let spatial = dim.sample_spatial(ir, &a[2..6])?;
-                let mut bias = "as_type<float>(uint(smp.meta))".to_owned();
-                if op == 61 {
-                    write!(bias, " + {}", v(9)?).unwrap();
-                }
-                let lod = format!("t.tex.calculate_unclamped_lod(smp.state, {spatial}) + {bias}");
-                let clamp = a.len() - 1;
-                if ir.undef(a[clamp]) {
-                    let option = format!("bias({bias})");
-                    let op = if op == 60 { lod::Operation::Implicit(&option) } else { lod::Operation::Bias(&option) };
-                    sample.emit(s, &lod, op);
-                } else {
-                    sample.emit(s, &lod, lod::Operation::Clamped(v(clamp)?));
-                }
+                let bias = (op == 61).then(|| v(9)).transpose()?;
+                let last = a.len() - 1;
+                let minimum = (!ir.undef(a[last])).then(|| v(last)).transpose()?;
+                lod::emit(
+                    s,
+                    ir,
+                    i,
+                    r,
+                    None,
+                    lod::Operation::Implicit { bias },
+                    minimum,
+                )?;
             }
         }
         66 => {

@@ -29,6 +29,11 @@ const DXIL_V7: u8 = 8;
 // an explicit yes/no instruction-clamp proof. Clearing a requirement on a
 // new row cannot make it look like a legacy sampler to any reader.
 const SAMPLER_WITH_LIMITS: u8 = 17;
+// Derivative libraries that apply bias after limiting anisotropy. Require
+// both the kind and the operation bit so neither a changed tag nor a lost
+// constraint can grant an old library the new submission contract.
+const SAMPLER_WITH_FOOTPRINT: u8 = 18;
+const FOOTPRINT: u8 = 128;
 const MIP_BYTES: usize = 4 + 9 + 9;
 // V6 rows followed by a table CBV predicate and one membership byte per row.
 // Older libraries and unguarded stages must never select the private arguments.
@@ -133,6 +138,7 @@ pub(super) fn put(w: &mut Writer, bindings: &NativeBindings) {
                     K::Raw => (11, u32::from(e.guarded_raw)),
                     K::Structured { stride } => (12, stride),
                     K::ConstantBuffer { bytes } => (13, bytes),
+                    K::Sampler if e.sampler_lod.has_footprint() => (SAMPLER_WITH_FOOTPRINT, 0),
                     K::Sampler if e.instruction_clamp.is_some() => (SAMPLER_WITH_LIMITS, 0),
                     K::Sampler => (14, 0),
                     K::AccelerationStructure => (16, 0),
@@ -175,6 +181,9 @@ pub(super) fn put(w: &mut Writer, bindings: &NativeBindings) {
                             il::SamplerLod::Explicit => 4,
                             il::SamplerLod::Implicit => 8,
                             il::SamplerLod::InstructionBias => 16,
+                            il::SamplerLod::Gradient => FOOTPRINT | 4,
+                            il::SamplerLod::ImplicitGradient => FOOTPRINT | 8,
+                            il::SamplerLod::BiasedGradient => FOOTPRINT | 16,
                         });
                 if tag >= DXIL_V4 {
                     w.u8(e.counter as u8
@@ -262,7 +271,7 @@ fn dxil(r: &mut Reader<'_>, version: u8) -> Result<il::ResourceAccess, Error> {
         (12, stride) => K::Structured { stride },
         (13, bytes) => K::ConstantBuffer { bytes },
         (14, 0) => K::Sampler,
-        (SAMPLER_WITH_LIMITS, 0) if version >= DXIL_V3 => K::Sampler,
+        (SAMPLER_WITH_LIMITS | SAMPLER_WITH_FOOTPRINT, 0) if version >= DXIL_V3 => K::Sampler,
         (16, 0) => K::AccelerationStructure,
         _ => return Err(bad("DXIL binding kind")),
     };
@@ -332,14 +341,17 @@ fn dxil(r: &mut Reader<'_>, version: u8) -> Result<il::ResourceAccess, Error> {
     let depth = class == DescriptorRangeType::Srv && kind.supports_depth();
     // Missing bits include v1/v2 and old v3+ entries. Preserve Unknown on
     // re-encode. Dropping a proof cannot grant permission to apply bias.
-    let sampler_lod = match requirements & 28 {
-        0 => il::SamplerLod::Unknown,
-        4 if sampler => il::SamplerLod::Explicit,
-        8 if sampler => il::SamplerLod::Implicit,
-        16 if sampler && !comparison => il::SamplerLod::InstructionBias,
+    let sampler_lod = match (requirements & FOOTPRINT != 0, requirements & 28) {
+        (false, 0) => il::SamplerLod::Unknown,
+        (false, 4) if sampler => il::SamplerLod::Explicit,
+        (false, 8) if sampler => il::SamplerLod::Implicit,
+        (false, 16) if sampler && !comparison => il::SamplerLod::InstructionBias,
+        (true, 4) if sampler && !comparison => il::SamplerLod::Gradient,
+        (true, 8) if sampler => il::SamplerLod::ImplicitGradient,
+        (true, 16) if sampler && !comparison => il::SamplerLod::BiasedGradient,
         _ => return Err(bad("DXIL sampler LOD requirement")),
     };
-    let instruction_clamp = match requirements & !31 {
+    let instruction_clamp = match requirements & 96 {
         0 => None,
         32 if sampler_lod != il::SamplerLod::Unknown => Some(false),
         64 if sampler_lod != il::SamplerLod::Unknown
@@ -350,9 +362,11 @@ fn dxil(r: &mut Reader<'_>, version: u8) -> Result<il::ResourceAccess, Error> {
         }
         _ => return Err(bad("DXIL instruction clamp requirement")),
     };
-    if (kind_tag == SAMPLER_WITH_LIMITS) != instruction_clamp.is_some()
+    if matches!(kind_tag, SAMPLER_WITH_LIMITS | SAMPLER_WITH_FOOTPRINT)
+        != instruction_clamp.is_some()
+        || (kind_tag == SAMPLER_WITH_FOOTPRINT) != sampler_lod.has_footprint()
         || comparison && !(sampler || depth)
-        || zero_bias && (!sampler || comparison)
+        || zero_bias && (!sampler || comparison || sampler_lod.has_footprint())
     {
         return Err(bad("DXIL sampling requirements"));
     }
@@ -964,6 +978,38 @@ mod tests {
             w.buf[48] = bits;
             w.buf[21] = 14;
             assert!(decode(&w.buf).is_err(), "downgraded sampler kind");
+        }
+        for (lod, op, comparison, clamp) in [
+            (il::SamplerLod::Gradient, 4, false, true),
+            (il::SamplerLod::ImplicitGradient, 8, true, false),
+            (il::SamplerLod::BiasedGradient, 16, false, false),
+        ] {
+            let plan = NativeBindings::Dxil(vec![il::ResourceAccess {
+                comparison,
+                sampler_lod: lod,
+                instruction_clamp: Some(clamp),
+                ..sampler.clone()
+            }]);
+            let mut w = Writer::default();
+            put(&mut w, &plan);
+            let bits = FOOTPRINT | op | u8::from(comparison) | if clamp { 64 } else { 32 };
+            assert_eq!((w.buf[21], w.buf[48]), (SAMPLER_WITH_FOOTPRINT, bits));
+            assert_eq!(decode(&w.buf).unwrap(), plan);
+            for bad in [
+                bits & !FOOTPRINT,
+                bits & !28,
+                bits & !96,
+                bits | 96,
+                bits | 2,
+            ] {
+                w.buf[48] = bad;
+                assert!(decode(&w.buf).is_err(), "requirements {bad}");
+            }
+            w.buf[48] = bits;
+            for old_kind in [14, SAMPLER_WITH_LIMITS] {
+                w.buf[21] = old_kind;
+                assert!(decode(&w.buf).is_err());
+            }
         }
         let sampling = NativeBindings::Dxil(vec![depth, sampler, gradient]);
         let mut samples = Writer::default();

@@ -597,7 +597,8 @@ fn actual_libraries_and_all_cache_versions_work_without_tools_after_export() {
     assert_eq!(field(sampler(0), "comparison"), &Value::Bool(true));
     assert_eq!(field(sampler(0), "zero_bias"), &Value::Bool(false));
     assert_eq!(field(sampler(1), "comparison"), &Value::Bool(false));
-    assert_eq!(field(sampler(1), "zero_bias"), &Value::Bool(true));
+    assert_eq!(field(sampler(1), "zero_bias"), &Value::Bool(false));
+    assert_eq!(text(sampler(1), "sampler_lod"), "Gradient");
     let warm = k.convert(&args);
     assert_eq!(text(&warm, "action"), "cache-hit");
     assert_eq!(

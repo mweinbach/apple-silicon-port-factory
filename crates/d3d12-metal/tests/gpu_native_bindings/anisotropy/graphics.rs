@@ -57,7 +57,7 @@ fn draw(
             .iter_mut()
             .find(|r| r.class == Class::Sampler && r.register == 0)
             .unwrap();
-        assert_eq!(uniform.sampler_lod, SamplerLod::Implicit);
+        assert_eq!(uniform.sampler_lod, SamplerLod::ImplicitGradient);
         assert_eq!(uniform.instruction_clamp.take(), Some(true));
     }
     let p = Arc::new(pipeline);
@@ -159,17 +159,9 @@ pub(super) fn run(q: &Queue, tex: &Resource) {
         (true, false, 0x14, 1, 0.5, full, full, None),
         (false, false, 0, 1, -0.5, full, full, None),
         (false, false, 1, 1, 1. / 256., full, full, None),
-        (
-            true,
-            false,
-            0x55,
-            2,
-            0.,
-            full,
-            full,
-            Some("instruction bias"),
-        ),
-        (false, true, 0x55, 2, 1., full, full, Some("MipLODBias")),
+        (true, false, 0x55, 2, 0., full, full, None),
+        (false, true, 0x55, 2, 1., full, full, None),
+        (true, false, 0x55, 2, -0.4375, full, full, None),
     ] {
         let mut params = vec![Param::DescriptorTable(vec![range(Class::Srv, 0, 0, 2, 0)])];
         let mut statics = vec![];
@@ -329,15 +321,10 @@ fn clamp(q: &Queue, heap: &DescriptorHeap, samplers: &DescriptorHeap) {
                 Outcome::Reject("instruction MinLOD"),
             );
             put(samplers, 0, state(0x55, 2., 0.));
-            draw(
-                q,
-                rs.clone(),
-                shader,
-                heap,
-                samplers,
-                true,
-                Outcome::Reject("isotropic sampler limits"),
-            );
+            let [pixels, _] =
+                draw(q, rs.clone(), shader, heap, samplers, true, Outcome::Run).unwrap();
+            assert_eq!(pixels[0][0], 12.);
+            assert_eq!(pixels[6], [0.; 4]);
             put(samplers, 0, limited);
         }
         let [rgba, r] = draw(q, rs, shader, heap, samplers, true, Outcome::Run).unwrap();
