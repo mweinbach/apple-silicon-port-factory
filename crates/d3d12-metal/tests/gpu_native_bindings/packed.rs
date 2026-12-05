@@ -72,7 +72,7 @@ pub(super) fn run(q: &Queue, native: bool) {
     pairs::run(q, native);
 }
 
-fn verified() -> bool {
+pub(super) fn verified() -> bool {
     let d = d3d12_metal::metal::device().unwrap();
     cfg!(target_arch = "aarch64")
         && dxil_metal::pso_cache::device_identity(&d.dev)
