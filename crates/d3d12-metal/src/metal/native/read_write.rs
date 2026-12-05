@@ -33,6 +33,15 @@ fn components(dxgi: u32) -> &'static [u32] {
     }
 }
 
+// Array views have a separate device readback qualification. Reuse the
+// numeric declarations for each tested format without promoting the rest.
+pub(in crate::metal) fn array_components(dxgi: u32) -> &'static [u32] {
+    match dxgi {
+        26 | 49 => components(dxgi),
+        _ => &[],
+    }
+}
+
 // Both cases require the exact retained Metal source of a single-mip UAV.
 // Keep the two permissions separate, including for overlap checks.
 #[derive(Debug, PartialEq)]
@@ -68,7 +77,7 @@ pub(super) fn source(
     }
     let (dimension, parent_ty) = match (ty, r.desc.Dimension, r.desc.DepthOrArraySize) {
         (Texture::Type2D, dim::TEXTURE2D, 1) => (4, ty),
-        (Texture::Type2DArray, dim::TEXTURE2D, 1..) if dxgi == 49 => (
+        (Texture::Type2DArray, dim::TEXTURE2D, 1..) if !array_components(dxgi).is_empty() => (
             5,
             if r.desc.array_size() == 1 {
                 Texture::Type2D
@@ -195,8 +204,8 @@ pub(super) fn admit(
     let format = format::info(dxgi).name;
     let a = &check.access;
     if matches!(a.kind, ResourceKind::Texture2dArray { .. }) {
-        if !exact_view || !check.needs_read_write || !array_uav::rg8(dxgi, a) {
-            return Err(format!("unverified {format} read_write array (requires a tracked, exact RG8_UNORM mip and fixed direct compute access)"));
+        if !exact_view || !check.needs_read_write || !array_uav::additional(dxgi, a) {
+            return Err(format!("unverified {format} read_write array (requires a tracked, qualified typed mip and fixed direct compute access)"));
         }
         require_device(check, format, tier)?;
         return Ok(true);

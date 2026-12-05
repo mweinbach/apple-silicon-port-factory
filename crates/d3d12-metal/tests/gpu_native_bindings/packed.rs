@@ -11,7 +11,7 @@ mod pairs;
 #[path = "packed/split.rs"]
 mod split;
 
-fn pack(r: u32, g: u32, b: u32) -> u32 {
+pub(super) fn pack(r: u32, g: u32, b: u32) -> u32 {
     r | (g << 11) | (b << 22)
 }
 
@@ -310,7 +310,7 @@ fn exercise(q: &Queue, native: bool, format: u32, mip: u32, edges: bool) {
 }
 
 // Packed input, packed output, and exact floats from the shader's two reads.
-fn vectors(edges: bool) -> [(u32, u32, [f32; 6]); 4] {
+pub(super) fn vectors(edges: bool) -> [(u32, u32, [f32; 6]); 4] {
     if edges {
         let inf = f32::INFINITY;
         let sub = 1.0 / 1048576.0;

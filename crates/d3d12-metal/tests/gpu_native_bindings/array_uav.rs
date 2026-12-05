@@ -11,6 +11,8 @@ use descriptor::resource_heap as tracked;
 mod replay;
 #[path = "array_uav/rg8.rs"]
 mod rg8;
+#[path = "array_uav/r11.rs"]
+mod r11;
 
 const SHADER: &[u8] = include_bytes!("../fixtures/array_uav.cs.dxil");
 const WORDS: usize = 2 + 3 * 8 * 8;
