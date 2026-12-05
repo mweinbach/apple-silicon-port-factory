@@ -24,38 +24,48 @@ fn root() -> Result<&'static PathBuf, Failure> {
     .map_err(Clone::clone)
 }
 
-fn player() -> Result<&'static Store, Failure> {
+pub(super) fn check_target(store: &Store) -> Result<(), Failure> {
+    let platform = if cfg!(all(target_os = "ios", target_abi = "sim")) {
+        ApplePlatform::IosSimulator
+    } else if cfg!(all(target_os = "ios", not(target_abi = "macabi"))) {
+        ApplePlatform::Ios
+    } else if cfg!(target_os = "macos") {
+        ApplePlatform::MacOS
+    } else {
+        return Err(failed("unsupported Vulkan playback platform"));
+    };
+    let os = objc2_foundation::NSProcessInfo::processInfo().operatingSystemVersion();
+    let target = store.target();
+    let (major, minor) = target.min_os;
+    if target.platform != platform
+        || (major as isize, minor as isize) > (os.majorVersion, os.minorVersion)
+    {
+        return Err(failed(format!(
+            "{} cannot run on {platform:?} {}.{}",
+            store.inventory().target,
+            os.majorVersion,
+            os.minorVersion
+        )));
+    }
+    if std::env::var_os("PORT_SHADER_TARGET").is_some() {
+        store
+            .require_target(dxil_metal::native::native_target().map_err(failed)?)
+            .map_err(failed)?;
+    }
+    Ok(())
+}
+
+pub(super) fn player() -> Result<&'static Store, Failure> {
+    if let Some(package) = dxil_metal::vulkan_bundle::active() {
+        // Startup verifies the deployment before any guest call. The package
+        // owns the immutable Store for the entire lifetime of the process.
+        return Ok(&package.store);
+    }
     static STORE: OnceLock<Result<Store, Failure>> = OnceLock::new();
     STORE
         .get_or_init(|| {
             let store = Store::open(root()?).map_err(failed)?;
-            let platform = if cfg!(all(target_os = "ios", target_abi = "sim")) {
-                ApplePlatform::IosSimulator
-            } else if cfg!(all(target_os = "ios", not(target_abi = "macabi"))) {
-                ApplePlatform::Ios
-            } else if cfg!(target_os = "macos") {
-                ApplePlatform::MacOS
-            } else {
-                return Err(failed("unsupported Vulkan playback platform"));
-            };
-            let os = objc2_foundation::NSProcessInfo::processInfo().operatingSystemVersion();
-            let target = store.target();
-            let (major, minor) = target.min_os;
-            if target.platform != platform
-                || (major as isize, minor as isize) > (os.majorVersion, os.minorVersion)
-            {
-                return Err(failed(format!(
-                    "{} cannot run on {platform:?} {}.{}",
-                    store.inventory().target,
-                    os.majorVersion,
-                    os.minorVersion
-                )));
-            }
-            if std::env::var_os("PORT_SHADER_TARGET").is_some() {
-                store
-                    .require_target(dxil_metal::native::native_target().map_err(failed)?)
-                    .map_err(failed)?;
-            }
+            check_target(&store)?;
             Ok(store)
         })
         .as_ref()

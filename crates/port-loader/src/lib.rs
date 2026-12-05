@@ -27,6 +27,8 @@ pub mod ios_host;
 mod pspc;
 pub mod run_limits;
 mod shader_prewarm;
+#[cfg(target_os = "macos")]
+mod vulkan_package;
 
 #[derive(Debug)]
 struct CliUsageError(String);
@@ -209,6 +211,10 @@ struct Args {
     prewarm_shaders: bool,
     pso_manifest_dirs: Vec<std::path::PathBuf>,
     verify_pso_cache: bool,
+    #[cfg(target_os = "macos")]
+    verify_vulkan_package: bool,
+    #[cfg(target_os = "macos")]
+    required_vulkan_package: Option<String>,
     prewarm_jobs: Option<usize>,
     emit_static_o: Option<std::path::PathBuf>,
     aot_to_o: Option<std::path::PathBuf>,
@@ -247,6 +253,7 @@ fn usage() -> ! {
            --prewarm-shaders       precompile recorded Tier-1 shaders & Metal 4 PSOs for this GPU/OS build and exit\n\
            --pso-manifest DIR      explicit portable PSO manifest directory (records.p2m + blobs/) for prewarm/verify\n\
            --verify-pso-cache      validate 100% archive-only cache hits on a fresh PipelineCache (exit 4 on miss)\n\
+           --verify-vulkan-package verify the macOS app's pinned driver and open every Vulkan Metal entry, then exit\n\
            --prewarm-jobs N        worker thread count for --prewarm-shaders / --verify-pso-cache\n\
            --emit-static-o DIR     offline-compile all mapped PEs into signed-ready ARM64 Mach-O .aot.o objects in DIR and exit\n\
            --aot-to-o FILE.aot     convert an existing v5 .aot cache file into an ARM64 Mach-O .o (use with --out FILE.o)\n\
@@ -340,6 +347,10 @@ fn try_parse_args_from<I: IntoIterator<Item = String>>(iter: I) -> anyhow::Resul
         prewarm_shaders: false,
         pso_manifest_dirs: Vec::new(),
         verify_pso_cache: false,
+        #[cfg(target_os = "macos")]
+        verify_vulkan_package: false,
+        #[cfg(target_os = "macos")]
+        required_vulkan_package: None,
         prewarm_jobs: None,
         emit_static_o: None,
         aot_to_o: None,
@@ -413,6 +424,15 @@ fn try_parse_args_from<I: IntoIterator<Item = String>>(iter: I) -> anyhow::Resul
                     .push(std::path::PathBuf::from(next_val(&mut it, "--pso-manifest")?));
             }
             "--verify-pso-cache" => a.verify_pso_cache = true,
+            #[cfg(target_os = "macos")]
+            "--verify-vulkan-package" => a.verify_vulkan_package = true,
+            #[cfg(target_os = "macos")]
+            "--require-vulkan-package" => {
+                let id = next_val(&mut it, "--require-vulkan-package")?;
+                if a.required_vulkan_package.replace(id).is_some() {
+                    return Err(usage_err("duplicate --require-vulkan-package"));
+                }
+            }
             "--prewarm-jobs" | "--jobs" => {
                 let raw = next_val(&mut it, "--prewarm-jobs")?;
                 let n: usize = raw
@@ -524,6 +544,19 @@ fn try_parse_args_from<I: IntoIterator<Item = String>>(iter: I) -> anyhow::Resul
                 return Err(usage_err(format!("unknown argument {other:?}")));
             }
         }
+    }
+    #[cfg(target_os = "macos")]
+    if a.verify_vulkan_package
+        && (a.knobs
+            || a.prewarm_shaders
+            || a.verify_pso_cache
+            || a.prewarm_aot
+            || a.aot_to_o.is_some()
+            || a.emit_static_o.is_some())
+    {
+        return Err(usage_err(
+            "run --verify-vulkan-package separately from other preparation or verification",
+        ));
     }
     Ok(a)
 }
@@ -773,6 +806,7 @@ fn show_startup_error_alert(msg: &str) {
                     | "--diff-test"
                     | "--prewarm-aot"
                     | "--prewarm-shaders"
+                    | "--verify-vulkan-package"
                     | "--emit-static-o"
                     | "--aot-to-o"
                     | "--list-exports"
@@ -1082,6 +1116,7 @@ fn init_boot_log() {
             a.as_str(),
             "--prewarm-aot"
                 | "--prewarm-shaders"
+                | "--verify-vulkan-package"
                 | "--emit-static-o"
                 | "--aot-to-o"
                 | "--list-exports"
@@ -1552,6 +1587,17 @@ fn apply_startup_manifest_knobs(
     Ok(temp_static_aot_stage)
 }
 
+fn builtin_override_spec(args: &Args) -> Option<String> {
+    if args.no_builtin_overrides {
+        Some("0".to_string())
+    } else {
+        std::env::var("PORT_BUILTIN_OVERRIDES")
+            .or_else(|_| std::env::var("AW2_BUILTIN_OVERRIDES"))
+            .ok()
+            .filter(|v| !v.is_empty())
+    }
+}
+
 fn route_authorizes_native_module(
     routing: &port_manifest::DllRoutingTable,
     guest_dll: &str,
@@ -1702,8 +1748,23 @@ fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
     )?;
     #[cfg(target_os = "macos")]
     if !embedded_host {
-        dxil_metal::precompiled::activate_for_executable(&std::env::current_exe()?)
+        let exe = vulkan_package::activate(
+            args.required_vulkan_package.as_deref(),
+            manifest_path.as_deref(),
+            manifest.as_ref().and_then(|m| m.exe.as_deref()),
+        )?;
+        dxil_metal::precompiled::activate_for_executable(&exe)
             .map_err(|e| anyhow::anyhow!("precompiled shader bundle: {e}"))?;
+        if let Some(package) = dxil_metal::vulkan_bundle::active() {
+            let sealed_utilities =
+                vulkan_package::check(&args, manifest.as_ref(), &exe, child_process_mode, package)?;
+            if args.verify_vulkan_package {
+                vulkan_package::verify_libraries(package, sealed_utilities, args.json)?;
+                return Ok(());
+            }
+        } else if args.verify_vulkan_package {
+            bail!("--verify-vulkan-package requires a packaged Vulkan store");
+        }
         if (args.prewarm_shaders || args.verify_pso_cache)
             && dxil_metal::precompiled::active().is_none()
         {
@@ -2167,14 +2228,7 @@ fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
         legacy_remedy_migration,
         upscaler,
     });
-    let env_override: Option<String> = if args.no_builtin_overrides {
-        Some("0".to_string())
-    } else {
-        std::env::var("PORT_BUILTIN_OVERRIDES")
-            .or_else(|_| std::env::var("AW2_BUILTIN_OVERRIDES"))
-            .ok()
-            .filter(|v| !v.is_empty())
-    };
+    let env_override = builtin_override_spec(&args);
     let plugin_dll_routes = plugin_defaults.map_or(&[][..], |d| d.dll_routes);
     let routing = match &manifest {
         Some(m) => m.routing_table(plugin_dll_routes, env_override.as_deref()),

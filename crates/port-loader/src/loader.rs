@@ -481,6 +481,26 @@ struct LoadOptions {
     prewarm: bool,
 }
 
+impl LoadOptions {
+    fn modern_search_mask(&self, cfg: &w::kernel32::module::DllSearchConfig) -> Option<u32> {
+        use w::kernel32::module::*;
+        let explicit = self.flags & LOAD_LIBRARY_SEARCH_FLAGS_MASK;
+        let mut mask = if explicit != 0 {
+            explicit
+        } else if self.flags & LOAD_WITH_ALTERED_SEARCH_PATH == 0 {
+            cfg.default_dirs_mask?
+        } else {
+            return None;
+        };
+        if mask & LOAD_LIBRARY_SEARCH_DEFAULT_DIRS != 0 {
+            mask |= LOAD_LIBRARY_SEARCH_APPLICATION_DIR
+                | LOAD_LIBRARY_SEARCH_USER_DIRS
+                | LOAD_LIBRARY_SEARCH_SYSTEM32;
+        }
+        Some(mask)
+    }
+}
+
 fn find_in_dir_ci(dir: &Path, base_name: &str) -> Option<PathBuf> {
     if !dir.is_dir() {
         return None;
@@ -788,21 +808,7 @@ impl Loader {
             }
         }
 
-        let explicit_search = opts.flags & LOAD_LIBRARY_SEARCH_FLAGS_MASK;
-        let use_modern_mask = explicit_search != 0
-            || ((opts.flags & LOAD_WITH_ALTERED_SEARCH_PATH) == 0 && cfg.default_dirs_mask.is_some());
-
-        if use_modern_mask {
-            let mut mask = if explicit_search != 0 {
-                explicit_search
-            } else {
-                cfg.default_dirs_mask.unwrap_or(0)
-            };
-            if mask & LOAD_LIBRARY_SEARCH_DEFAULT_DIRS != 0 {
-                mask |= LOAD_LIBRARY_SEARCH_APPLICATION_DIR
-                    | LOAD_LIBRARY_SEARCH_USER_DIRS
-                    | LOAD_LIBRARY_SEARCH_SYSTEM32;
-            }
+        if let Some(mask) = opts.modern_search_mask(cfg) {
             if (mask & LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR != 0) || opts.prewarm {
                 if let Some(ref d) = opts.dll_load_dir {
                     if let Some(p) = find_valid(d) {
@@ -942,6 +948,28 @@ impl Loader {
         }
         let has_sep = name.contains('\\') || name.contains('/');
         let is_datafile = (opts.flags & w::kernel32::module::DATAFILE_LOAD_FLAGS_MASK) != 0;
+
+        // A packaged direct store is only meaningful through our Vulkan
+        // bridge. Never run a second loader from a game or DLL search path.
+        // Preserve data-file lookups and fail searches that exclude System32.
+        if !is_datafile
+            && matches!(norm.as_str(), "vulkan-1.dll" | "vulkan_1.dll")
+            && dxil_metal::vulkan_bundle::active().is_some()
+        {
+            let allowed = if has_sep {
+                let absolute = w::path::absolute(name).to_ascii_uppercase();
+                matches!(
+                    absolute.rsplit_once('\\'),
+                    Some(("C:\\WINDOWS\\SYSTEM32" | "C:\\WINDOWS\\SYSWOW64", _))
+                )
+            } else {
+                let cfg = w::kernel32::module::dll_search_config();
+                opts.modern_search_mask(&cfg)
+                    .is_none_or(|m| m & w::kernel32::module::LOAD_LIBRARY_SEARCH_SYSTEM32 != 0)
+            };
+            return (allowed && canon_norm == "vulkan_1.dll")
+                .then_some(Source::Builtin(canon_norm));
+        }
 
         match self.routing.route(&norm) {
             port_manifest::DllRoute::Disabled => {

@@ -94,7 +94,7 @@ static LOCK: Mutex<()> = Mutex::new(());
 
 fn lib() -> Result<&'static Lib, Error> {
     crate::producer::require_reference_allowed("DXILConv")?;
-    if crate::precompiled::active().is_some() {
+    if crate::precompiled::sealed() {
         return Err(Error::Load(
             "DXBC conversion is disabled in this precompiled app".into(),
         ));

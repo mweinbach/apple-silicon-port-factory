@@ -518,7 +518,7 @@ mod dxc_backend {
         target: &str,
         flags1: u32,
     ) -> Result<CompileOutcome, String> {
-        if dxil_metal::precompiled::active().is_some() {
+        if dxil_metal::precompiled::sealed() {
             return Err(format!(
                 "runtime HLSL compilation is unavailable in this precompiled app ({entrypoint}, {target}). Use a development build for this shader path"
             ));
