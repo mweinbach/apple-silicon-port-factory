@@ -331,9 +331,9 @@ struct VulkanBackend {
 unsafe impl Send for VulkanBackend {}
 unsafe impl Sync for VulkanBackend {}
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct InstanceProcs {
-    discrete_descriptors: bool,
+    shader_abi: Option<dxil_metal::vulkan_shader::DriverAbi>,
     create_metal_surface_ext: Option<PfnVkCreateMetalSurfaceEXT>,
     create_macos_surface_mvk: Option<PfnVkCreateMacOSSurfaceMVK>,
     destroy_surface_khr: Option<PfnVkDestroySurfaceKHR>,
@@ -1457,6 +1457,9 @@ pub unsafe extern "win64" fn vkGetInstanceProcAddr(
     let c_name = CStr::from_ptr(p_name);
     let name = c_name.to_str().unwrap_or("");
 
+    if shaders::hidden_proc(name) {
+        return std::ptr::null();
+    }
     if name == "vkGetInstanceProcAddr" {
         return register_fn(vkGetInstanceProcAddr as *const ());
     }
@@ -1551,6 +1554,9 @@ pub unsafe extern "win64" fn vkGetDeviceProcAddr(
         return std::ptr::null();
     }
     let name = CStr::from_ptr(p_name).to_str().unwrap_or("");
+    if shaders::hidden_proc(name) || (name == "vkGetInstanceProcAddr" && shaders::replay()) {
+        return std::ptr::null();
+    }
     if name == "vkGetDeviceProcAddr" {
         return register_fn(vkGetDeviceProcAddr as *const ());
     }
@@ -1763,12 +1769,12 @@ pub unsafe extern "win64" fn vkCreateInstance(
                 FALLBACK_GDPA.store(p as usize, Ordering::Release);
             }
         }
-        let discrete_descriptors =
-            shaders::discrete_instance(vk, req_refs.contains(&"VK_EXT_layer_settings"));
+        let shader_abi =
+            shaders::instance_abi(vk, req_refs.contains(&"VK_EXT_layer_settings"));
         live_instances().lock().unwrap().insert(
             out_inst,
             InstanceProcs {
-                discrete_descriptors,
+                shader_abi,
                 create_metal_surface_ext,
                 create_macos_surface_mvk,
                 destroy_surface_khr,
@@ -1845,8 +1851,8 @@ pub unsafe extern "win64" fn vkCreateWin32SurfaceKHR(
     };
     let layer = resolved.layer;
 
-    let cached = live_instances().lock().unwrap().get(&instance).copied();
-    let create_metal = cached
+    let cached = live_instances().lock().unwrap().get(&instance).cloned();
+    let create_metal = cached.as_ref()
         .and_then(|p| p.create_metal_surface_ext)
         .or_else(|| unsafe {
             vk.instance_proc_ptr(instance, c"vkCreateMetalSurfaceEXT")
@@ -2168,7 +2174,20 @@ pub unsafe extern "win64" fn vkCreateShaderModule(
         return VK_ERROR_INCOMPATIBLE_DRIVER;
     };
     let f: PfnVkCreateShaderModule = std::mem::transmute(ptr);
-    let info = std::ptr::read_unaligned(create_info);
+    let mut info = std::ptr::read_unaligned(create_info);
+    let saved;
+    if shaders::replay() {
+        // A direct MSL envelope can compile inside the driver's module
+        // constructor. Only pass the exact checked SPIR-V bytes through.
+        saved = match shaders::replay_module(&info) {
+            Ok(words) => words,
+            Err(e) => {
+                log::error!(target: "vulkan", "PORT_VK_SHADER cache-only rejected shader module: {e}");
+                return shaders::VK_ERROR_UNKNOWN;
+            }
+        };
+        info.p_code = saved.as_ptr();
+    }
     let mut out_mod = 0u64;
     let res = f(device, &info, sanitize_allocator(allocator), &mut out_mod);
     if res == VK_SUCCESS {
@@ -4260,6 +4279,10 @@ unsafe fn forward_device_create_u64(
     if device == 0 || create_info.is_null() || out_handle.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
+    if name == c"vkCreatePipelineCache" && shaders::replay() && !shaders::empty_cache(create_info) {
+        log::error!(target: "vulkan", "PORT_VK_SHADER cache-only rejected pipeline cache initial data or chain");
+        return shaders::VK_ERROR_UNKNOWN;
+    }
     let Some(vk) = vulkan_backend() else {
         return VK_ERROR_INCOMPATIBLE_DRIVER;
     };
@@ -4270,6 +4293,9 @@ unsafe fn forward_device_create_u64(
         std::mem::transmute(ptr);
     let mut out = 0u64;
     let res = f(device, create_info, sanitize_allocator(allocator), &mut out);
+    if res == VK_SUCCESS && (name == c"vkCreateRenderPass2" || name == c"vkCreateRenderPass2KHR") {
+        shaders::created(device, out, shaders::Object::RenderPass, create_info);
+    }
     std::ptr::write_unaligned(out_handle, out);
     res
 }

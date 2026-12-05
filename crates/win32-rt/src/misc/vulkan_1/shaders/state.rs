@@ -4,8 +4,8 @@
 
 use super::super::VkDeviceCreateInfo;
 use super::abi::*;
-use super::{mode, read, unsupported, words, Failure, VkShaderModuleCreateInfo};
-use dxil_metal::vulkan_shader::{Buffer, BufferKind, MoltenVkLayout};
+use super::{mode, read, render, unsupported, words, Failure, VkShaderModuleCreateInfo};
+use dxil_metal::vulkan_shader::{Buffer, BufferKind, Descriptor, MoltenVkLayout, PushRange};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -60,12 +60,56 @@ impl<T> Handles<T> {
 
 #[derive(Default)]
 pub(super) struct Layout {
-    pub compute: MoltenVkLayout,
-    pub fragment: MoltenVkLayout,
-    pub has_sets: bool,
+    pub sets: Vec<Vec<Descriptor>>,
+    pub pushes: Vec<PushRange>,
 }
 
-type Set = Vec<(u32, BufferKind, u32)>;
+impl Layout {
+    // Preserve the narrower mixed-msl contract, including refusal when
+    // another stage has an unsupported layout.
+    pub fn mixed(&self) -> Result<[MoltenVkLayout; 2], Failure> {
+        let mut plans = [MoltenVkLayout::default(), MoltenVkLayout::default()];
+        for (set, descs) in self.sets.iter().enumerate() {
+            if descs.len() > 31 {
+                return Err(unsupported("mixed descriptor count"));
+            }
+            for d in descs {
+                let kind = match (d.kind, d.count) {
+                    (6, 1) => BufferKind::Uniform,
+                    (7, 1) => BufferKind::Storage,
+                    _ => {
+                        return Err(unsupported(format!(
+                            "descriptor type={} count={}",
+                            d.kind, d.count
+                        )))
+                    }
+                };
+                for (stage, plan) in [COMPUTE, FRAGMENT].into_iter().zip(&mut plans) {
+                    if d.stages & stage != 0 {
+                        plan.buffers.push(Buffer {
+                            set: set as u32,
+                            binding: d.binding,
+                            kind,
+                        });
+                    }
+                }
+            }
+        }
+        for push in &self.pushes {
+            for (stage, plan) in [COMPUTE, FRAGMENT].into_iter().zip(&mut plans) {
+                if push.stages & stage != 0 {
+                    if push.offset != 0 || plan.push_bytes != 0 {
+                        return Err(unsupported("nonzero or overlapping push constant ranges"));
+                    }
+                    plan.push_bytes = push.size;
+                }
+            }
+        }
+        Ok(plans)
+    }
+}
+
+type Set = Vec<Descriptor>;
 
 #[derive(Default)]
 struct State {
@@ -73,7 +117,7 @@ struct State {
     shaders: Handles<Vec<u32>>,
     sets: Handles<Set>,
     layouts: Handles<Layout>,
-    passes: Handles<()>,
+    passes: Handles<render::Pass>,
 }
 
 fn live() -> &'static Mutex<State> {
@@ -105,13 +149,12 @@ pub(super) fn layout(device: usize, handle: u64) -> Result<Arc<Layout>, Failure>
         .get((device, handle), "pipeline layout")
 }
 
-pub(super) fn render_pass(device: usize, handle: u64) -> Result<(), Failure> {
+pub(super) fn render_pass(device: usize, handle: u64) -> Result<Arc<render::Pass>, Failure> {
     live()
         .lock()
         .unwrap()
         .passes
-        .get((device, handle), "simple render pass")
-        .map(|_| ())
+        .get((device, handle), "render pass")
 }
 
 pub(crate) unsafe fn created(device: usize, handle: u64, kind: Object, info: *const c_void) {
@@ -130,7 +173,7 @@ pub(crate) unsafe fn created(device: usize, handle: u64, kind: Object, info: *co
             let layout = state.pipeline_layout(device, info.cast());
             state.layouts.insert(key, layout);
         }
-        Object::RenderPass => state.passes.insert(key, simple_pass(info.cast())),
+        Object::RenderPass => state.passes.insert(key, render::pass(info)),
     }
 }
 
@@ -215,27 +258,24 @@ pub(crate) fn forget_device(device: usize) {
 
 unsafe fn set_info(ptr: *const SetInfo) -> Result<Set, Failure> {
     let info = read(ptr, "descriptor set layout")?;
-    if info.header.ty != 32 || !info.header.next.is_null() || info.flags != 0 || info.count > 31 {
-        return Err(unsupported(
-            "descriptor set layout flags, chain or binding count",
-        ));
+    if info.header.ty != 32 || !info.header.next.is_null() || info.flags != 0 {
+        return Err(unsupported("descriptor set layout flags or chain"));
     }
     let mut result = Vec::new();
     for i in 0..info.count as usize {
         let b = read(info.bindings.wrapping_add(i), "descriptor binding")?;
-        let kind = match (b.kind, b.count) {
-            (6, 1) => BufferKind::Uniform,
-            (7, 1) => BufferKind::Storage,
-            _ => {
-                return Err(unsupported(format!(
-                    "descriptor type={} count={}",
-                    b.kind, b.count
-                )))
-            }
-        };
-        result.push((b.binding, kind, b.stages));
+        // pImmutableSamplers is ignored for other descriptor types.
+        if matches!(b.kind, 0 | 1) && b.count != 0 && !b.immutable_samplers.is_null() {
+            return Err(unsupported("immutable samplers"));
+        }
+        result.push(Descriptor {
+            binding: b.binding,
+            kind: b.kind,
+            count: b.count,
+            stages: b.stages,
+        });
     }
-    result.sort_unstable_by_key(|b| b.0);
+    result.sort_unstable_by_key(|b| b.binding);
     Ok(result)
 }
 
@@ -249,38 +289,23 @@ impl State {
         if info.header.ty != 30 || !info.header.next.is_null() || info.flags != 0 {
             return Err(unsupported("pipeline layout flags or chain"));
         }
-        let mut layout = Layout {
-            has_sets: info.count != 0,
-            ..Default::default()
-        };
+        let mut layout = Layout::default();
         for set in 0..info.count {
             let handle = read(info.sets.wrapping_add(set as usize), "set layout")?;
             let bindings = self.sets.get((device, handle), "descriptor set layout")?;
-            for &(binding, kind, stages) in bindings.iter() {
-                for (stage, plan) in [
-                    (COMPUTE, &mut layout.compute),
-                    (FRAGMENT, &mut layout.fragment),
-                ] {
-                    if stages & stage != 0 {
-                        plan.buffers.push(Buffer { set, binding, kind });
-                    }
-                }
-            }
+            layout.sets.push((*bindings).clone());
         }
         for i in 0..info.push_count as usize {
-            let push = read(info.pushes.wrapping_add(i), "push range")?;
-            for (stage, plan) in [
-                (COMPUTE, &mut layout.compute),
-                (FRAGMENT, &mut layout.fragment),
-            ] {
-                if push.stages & stage != 0 {
-                    if push.offset != 0 || plan.push_bytes != 0 {
-                        return Err(unsupported("nonzero or overlapping push constant ranges"));
-                    }
-                    plan.push_bytes = push.size;
-                }
-            }
+            let p = read(info.pushes.wrapping_add(i), "push range")?;
+            layout.pushes.push(PushRange {
+                stages: p.stages,
+                offset: p.offset,
+                size: p.size,
+            });
         }
+        layout
+            .pushes
+            .sort_unstable_by_key(|p| (p.stages, p.offset, p.size));
         Ok(layout)
     }
 }
@@ -288,35 +313,6 @@ impl State {
 pub(super) fn color_format(format: u32) -> bool {
     // RGBA8/BGRA8 linear or sRGB and RGBA16F.
     matches!(format, 37 | 43 | 44 | 50 | 97)
-}
-
-unsafe fn simple_pass(ptr: *const RenderPassInfo) -> Result<(), Failure> {
-    let info = read(ptr, "render pass")?;
-    if info.header.ty != 38
-        || !info.header.next.is_null()
-        || info.flags != 0
-        || info.count != 1
-        || info.subpass_count != 1
-    {
-        return Err(unsupported(
-            "direct fragment requires one ordinary color subpass",
-        ));
-    }
-    let attachment = read(info.attachments, "color attachment")?;
-    let sub = read(info.subpasses, "subpass")?;
-    if !color_format(attachment.format)
-        || attachment.samples != 1
-        || sub.flags != 0
-        || sub.bind_point != 0
-        || sub.input_count != 0
-        || sub.color_count != 1
-        || read(sub.colors, "attachment reference")? != 0
-        || !sub.resolves.is_null()
-        || !sub.depth.is_null()
-    {
-        return Err(unsupported("direct fragment render pass attachments"));
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -388,22 +384,24 @@ mod tests {
         let saved = unsafe { state.pipeline_layout(1, &info) }.unwrap();
         state.sets.remove((1, 42));
         assert!(unsafe { state.pipeline_layout(1, &info) }.is_err());
-        assert_eq!(saved.compute.push_bytes, 8);
-        assert_eq!(saved.fragment.push_bytes, 0);
+        assert_eq!(saved.sets.len(), 2);
+        assert_eq!(saved.sets[0][0].stages, 1);
+        let [compute, fragment] = saved.mixed().unwrap();
+        assert_eq!(compute.push_bytes, 8);
+        assert_eq!(fragment.push_bytes, 0);
         assert_eq!(
-            saved
-                .compute
+            compute
                 .buffers
                 .iter()
                 .map(|b| (b.set, b.binding))
                 .collect::<Vec<_>>(),
             [(0, 3), (0, 8), (1, 3), (1, 8)]
         );
-        assert_eq!(
-            saved.fragment.buffers,
-            [saved.compute.buffers[0], saved.compute.buffers[2]]
-        );
-        let bad = binding(9, 1, COMPUTE);
+        assert_eq!(fragment.buffers, [compute.buffers[0], compute.buffers[2]]);
+        let bad = SetBinding {
+            immutable_samplers: sets.as_ptr(),
+            ..binding(9, 1, COMPUTE)
+        };
         assert!(unsafe {
             set_info(&SetInfo {
                 count: 1,
