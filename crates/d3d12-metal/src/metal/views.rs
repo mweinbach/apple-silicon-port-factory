@@ -346,6 +346,9 @@ pub(super) fn texture_view_shape(
     if line != (r.desc.Dimension == crate::types::dim::TEXTURE1D) {
         return Err("1D view and resource dimensions disagree".into());
     }
+    if (ty == T::Type3D) != (r.desc.Dimension == crate::types::dim::TEXTURE3D) {
+        return Err("3D view and resource dimensions disagree".into());
+    }
     if !line {
         return Ok((ty, slices));
     }
@@ -810,8 +813,8 @@ fn make_uav_entry(
     };
     // Metal API validation can abort while creating an out-of-range view,
     // before native submission gets a chance to reject the descriptor.
-    if ty == T::Type2D && mip >= r.desc.mip_levels() {
-        return Err("2D UAV mip is outside the resource".into());
+    if matches!(ty, T::Type2D | T::Type3D) && mip >= r.desc.mip_levels() {
+        return Err("texture UAV mip is outside the resource".into());
     }
     let (physical, slices) = texture_view_shape(r, ty, (mip, 1), slices)?;
     r.note_view_kind(super::resource::view_tex_handle_kind_mask(dxgi, r.desc.Format, ty));
