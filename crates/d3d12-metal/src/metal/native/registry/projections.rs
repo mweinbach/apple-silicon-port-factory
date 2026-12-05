@@ -110,14 +110,15 @@ impl Pins {
         })
     }
 
-    // The private sampler applies an integral minimum before selecting
-    // either tap. An identical hardware minimum is then redundant. A
-    // one-image sibling needs the original mip interval and swizzle only.
-    pub(in crate::metal::native) fn sampled_array(
+    // Both clamped paths apply an integral minimum before selecting either
+    // tap. An identical hardware minimum is then redundant. Only the fixed
+    // table path can ask for a different texture type.
+    pub(in crate::metal::native) fn sampled_view(
         &self,
         owner: usize,
         id: u64,
         expected: ViewKey,
+        requested: Ty,
     ) -> Result<u64, String> {
         let usage = MTLTextureUsage::ShaderRead;
         self.sibling(owner, id, expected.mips, expected.slices, usage, |source| {
@@ -141,14 +142,14 @@ impl Pins {
                     return Err("unexpected hardware minimum on clamped SRV".into());
                 }
             }
-            match source.textureType() {
-                Ty::Type2DArray => Ok(None),
-                Ty::Type2D if expected.slices == (0, 1) => {
+            match (source.textureType(), requested) {
+                (Ty::Type2DArray, Ty::Type2DArray) | (Ty::Type2D, Ty::Type2D) => Ok(None),
+                (Ty::Type2D, Ty::Type2DArray) if expected.slices == (0, 1) => {
                     let (first, count) = expected.mips;
                     Ok(Some((source.pixelFormat(), Ty::Type2DArray,
                         NSRange::new(first as usize, count as usize))))
                 }
-                _ => Err("invalid clamped array source".into()),
+                _ => Err("invalid clamped texture source".into()),
             }
         })
     }

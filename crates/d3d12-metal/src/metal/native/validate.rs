@@ -86,6 +86,7 @@ impl Plan {
                         .admit(live, keep, &mut aliases)
                         .map_err(|e| check.diagnostic(e))?;
                 }
+                aliases.heap_lod.check(group, live, keep)?;
                 // A projected table can omit indexed draw ranges only after
                 // proving the shader will use their separate directories.
                 if let Some(args) = draw {
@@ -287,6 +288,9 @@ impl Check {
     ) -> Result<(), String> {
         let a = &self.access;
         let exact = live.written_view(address, a, slot, &aliases.indexed_slots)?;
+        if !a.heap_lod_samplers.is_empty() && f32::from_bits(slot.metadata as u32) != 0. {
+            return super::view_lod::admit_heap(self, slot, exact, live, keep, aliases);
+        }
         if let Some(pair) = aliases
             .tables
             .as_ref()

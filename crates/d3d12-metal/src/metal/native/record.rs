@@ -23,6 +23,9 @@ pub(super) enum Source {
 
 pub(in crate::metal) struct Check {
     pub(super) key: u128,
+    // Original stage ordinal, including inline constants that need no
+    // submission check. Heap sample links use this before and after narrowing.
+    pub(super) row: usize,
     pub(super) producer: ShaderProducer,
     pub(super) stage: ShaderStage,
     pub(super) access: ResourceAccess,
@@ -435,7 +438,8 @@ pub(in crate::metal) fn record<'a>(
         let mut limits = matches!(&shader.native_bindings, Some(NativeBindings::Dxil(rows))
             if shader.stage == ShaderStage::Fragment && rows.iter().any(|a| a.raster_ordered))
         .then(super::ordered::Limits::default);
-        let mut add = |original: &ResourceAccess,
+        let mut add = |row: usize,
+                       original: &ResourceAccess,
                        list: &[ResourceAccess],
                        needs_read_write: bool,
                        atomic_stage: Option<Arc<[ResourceAccess]>>|
@@ -466,6 +470,7 @@ pub(in crate::metal) fn record<'a>(
                 };
                 out.push(Check {
                     key: shader.key,
+                    row,
                     published_samplers: if access.kind == Kind::Sampler {
                         *published_samplers
                             .get_or_insert_with(super::registry::published_sampler_count)
@@ -492,6 +497,8 @@ pub(in crate::metal) fn record<'a>(
                 }
                 dxil_metal::native_dxil::indexed::check_entry(shader.stage, &shader.reflection.info, list)
                     .map_err(|e| e.to_string())?;
+                dxil_metal::native_dxil::heap_lod::check_entry(shader.stage, &shader.reflection, list)
+                    .map_err(|e| e.to_string())?;
                 if dxil_metal::native_dxil::mip::contract(list).map_err(|e| e.to_string())?.is_some()
                     && shader.stage != ShaderStage::Compute
                 {
@@ -508,13 +515,13 @@ pub(in crate::metal) fn record<'a>(
                     .iter()
                     .any(|a| a.atomic || a.globally_coherent)
                     .then(|| Arc::from(list.as_slice()));
-                for a in list {
-                    add(a, list, a.needs_texture_read_write(list), atomic.clone())?;
+                for (row, a) in list.iter().enumerate() {
+                    add(row, a, list, a.needs_texture_read_write(list), atomic.clone())?;
                 }
             }
             (ShaderProducer::NativeDxbc, Some(NativeBindings::Dxbc(list))) => {
-                for b in list {
-                    add(&dxbc(b)?, &[], b.read && b.write, None)?;
+                for (row, b) in list.iter().enumerate() {
+                    add(row, &dxbc(b)?, &[], b.read && b.write, None)?;
                 }
             }
             _ => {

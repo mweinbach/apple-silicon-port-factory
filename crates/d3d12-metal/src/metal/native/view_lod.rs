@@ -1,6 +1,6 @@
-//! A fixed array SRV used only by ordinary fragment samples can move an
-//! integral resource minimum into the private sampler limits. Keep the
-//! original view extent for gradients, dimensions, offsets and array layers.
+//! Direct heap samples read each image minimum at the operation. An
+//! exclusive fixed array/sampler pair can instead raise its private sampler
+//! minimum. Both retain the original extent for gradients and offsets.
 //! D3D11.3 §§5.8, 7.18, 22.4.14. See native_dxil/texture/lod.metal.
 use super::{
     aliases::{Aliases, Mode},
@@ -20,7 +20,7 @@ use dxil_metal::{
     CompiledShader, DescriptorRangeType as Class, ShaderProducer, ShaderStage,
 };
 use objc2_metal::{MTLBuffer, MTLTextureType as Texture};
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::metal) struct SamplePair {
@@ -109,48 +109,12 @@ impl SamplePair {
         keep: &mut Pins,
         aliases: &mut Aliases,
     ) -> Result<(), String> {
-        // Match every field of the ordinary texture encoding except the
-        // minimum itself. Look up the full, unchanged slot and its write.
-        if exact.is_none()
-            || slot.gpu_va != 0
-            || slot.texture_view_id == 0
-            || slot.metadata >> 32 != 0
-        {
-            return Err("ResourceMinLODClamp requires an exact managed texture SRV".into());
-        }
-        let (resource, view, _) = live.view(Class::Srv, slot, exact, keep)?;
-        let View::Texture {
-            ty,
-            dxgi,
-            depth: false,
-            plane_source: None,
-            readable: true,
-            projection_swizzle: Some(swizzle),
-            mips,
-            slices,
-            ..
-        } = *view
-        else {
-            return Err("ResourceMinLODClamp needs an exact readable color view".into());
-        };
+        let (owner, dxgi, view) = clamped_view(slot, exact, live, keep)?;
         if slice::compatible(c, dxgi) != Some(Projection::Array) {
             return Err("incompatible ResourceMinLODClamp sample".into());
         }
-        check_component(9, dxgi)?;
-        let minimum = relative_minimum(mips, f32::from_bits(slot.metadata as u32))?;
-        let owner = Arc::as_ptr(resource) as usize;
-        let id = keep.sampled_array(
-            owner,
-            slot.texture_view_id,
-            ViewKey {
-                format: format::info(dxgi).mtl.0,
-                ty: ty.0,
-                mips,
-                slices,
-                swizzle,
-                min_lod_bits: slot.metadata as u32,
-            },
-        )?;
+        let minimum = relative_minimum(view.mips, f32::from_bits(slot.metadata as u32))?;
+        let id = keep.sampled_view(owner, slot.texture_view_id, view, Texture::Type2DArray)?;
         let tables = aliases
             .tables
             .as_mut()
@@ -158,12 +122,12 @@ impl SamplePair {
         if tables.minimum.replace(minimum).is_some() {
             return Err("multiple clamped sample selections".into());
         }
-        if ty == Texture::Type2D {
+        if view.ty == Texture::Type2D.0 {
             tables.insert(self.texture, Projection::Array, id)?;
         }
         // Keep the original allocation and the whole subresource interval
         // in alias and placement checks, including on a projected image.
-        aliases.texture(owner, mips, slices, Mode::Read);
+        aliases.texture(owner, view.mips, view.slices, Mode::Read);
         Ok(())
     }
 
@@ -207,13 +171,7 @@ impl SamplePair {
         if selected != index {
             return Err("unexpected sampler selection for ResourceMinLODClamp".into());
         }
-        let fact = live.sampler(slot, Some(address))?;
-        if fact.border || slot.metadata >> 32 == 0 {
-            return Err(
-                "ResourceMinLODClamp needs packed sampler limits without border addressing".into(),
-            );
-        }
-        slot.metadata = raise_minimum(slot.metadata, minimum)?;
+        slot.metadata = checked_limits(live, slot, address, minimum)?;
         c.access
             .check_descriptor(&slot)
             .map_err(|e| e.to_string())?;
@@ -231,6 +189,143 @@ impl SamplePair {
         };
         Ok((offset as usize, copy))
     }
+}
+
+// Match every field of the ordinary texture encoding except the minimum
+// itself. Look up the full, unchanged slot and its final managed write.
+fn clamped_view(
+    slot: Slot,
+    exact: Option<Generation>,
+    live: &Registry,
+    keep: &mut Pins,
+) -> Result<(usize, u32, ViewKey), String> {
+    if exact.is_none() || slot.gpu_va != 0 || slot.texture_view_id == 0 || slot.metadata >> 32 != 0
+    {
+        return Err("ResourceMinLODClamp requires an exact managed texture SRV".into());
+    }
+    let (resource, view, _) = live.view(Class::Srv, slot, exact, keep)?;
+    let View::Texture {
+        ty,
+        dxgi,
+        depth: false,
+        plane_source: None,
+        readable: true,
+        projection_swizzle: Some(swizzle),
+        mips,
+        slices,
+        ..
+    } = *view
+    else {
+        return Err("ResourceMinLODClamp needs an exact readable color view".into());
+    };
+    check_component(9, dxgi)?;
+    let key = ViewKey {
+        format: format::info(dxgi).mtl.0,
+        ty: ty.0,
+        mips,
+        slices,
+        swizzle,
+        min_lod_bits: slot.metadata as u32,
+    };
+    Ok((Arc::as_ptr(resource) as usize, dxgi, key))
+}
+
+// Only the greatest required floor matters when checking a sampler's
+// reach. The shader applies the individual image minimum at each sample.
+#[derive(Default)]
+pub(super) struct HeapLimits(BTreeMap<(u128, usize), u32>);
+
+pub(super) fn admit_heap(
+    c: &Check,
+    slot: Slot,
+    exact: Option<Generation>,
+    live: &Registry,
+    keep: &mut Pins,
+    aliases: &mut Aliases,
+) -> Result<(), String> {
+    let (owner, dxgi, view) = clamped_view(slot, exact, live, keep)?;
+    let requested = match c.access.kind {
+        Kind::Texture2d { component: 9 } => Texture::Type2D,
+        Kind::Texture2dArray { component: 9 } => Texture::Type2DArray,
+        _ => return Err("invalid direct heap resource minimum type".into()),
+    };
+    // The 24-byte slot contains the absolute minimum but no view offset.
+    // Never reinterpret it in a different mip space or project this heap.
+    if view.mips.0 != 0
+        || view.ty != requested.0
+        || format::support(dxgi).0 & format::support1::SHADER_SAMPLE == 0
+    {
+        return Err(
+            "direct heap ResourceMinLODClamp requires a matching sampleable mip-zero view".into(),
+        );
+    }
+    let minimum = relative_minimum(view.mips, f32::from_bits(slot.metadata as u32))?;
+    if keep.sampled_view(owner, slot.texture_view_id, view, requested)? != slot.texture_view_id {
+        return Err("direct heap sample cannot change the published texture ID".into());
+    }
+    for &row in &c.access.heap_lod_samplers {
+        let floor = aliases.heap_lod.0.entry((c.key, row as usize)).or_default();
+        *floor = (*floor).max(minimum);
+    }
+    aliases.texture(owner, view.mips, view.slices, Mode::Read);
+    Ok(())
+}
+
+impl HeapLimits {
+    // Every sampler has already passed ordinary live validation, including
+    // ID visibility and the physical description. Resolve the same final
+    // ranges under the same lock. Never infer a selector from CBV contents.
+    pub(super) fn check(
+        &self,
+        checks: &[Check],
+        live: &Registry,
+        keep: &mut Pins,
+    ) -> Result<(), String> {
+        for (&(key, row), &minimum) in &self.0 {
+            let mut selected = checks.iter().filter(|c| {
+                c.stage == ShaderStage::Fragment
+                    && c.producer == ShaderProducer::NativeDxil
+                    && c.key == key
+                    && c.row == row
+            });
+            let c = selected
+                .next()
+                .ok_or("missing direct heap resource minimum sampler")?;
+            if selected.next().is_some()
+                || c.access.kind != Kind::Sampler
+                || !matches!(c.access.binding, Binding::Heap { .. })
+            {
+                return Err("ambiguous direct heap resource minimum sampler".into());
+            }
+            let Source::Table { heap, table } = &c.source else {
+                return Err("missing direct sampler heap".into());
+            };
+            for (index, address, slot) in
+                live.slots(*heap, *table, &c.access, c.required_slots, keep)?
+            {
+                // Only the fixed pair needs an edited copy. The heap sampler
+                // is shared, so check reach without publishing new limits.
+                checked_limits(live, slot, address, minimum)
+                    .map_err(|e| c.diagnostic(format!("sampler slot {index}: {e}")))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn checked_limits(
+    live: &Registry,
+    slot: Slot,
+    address: usize,
+    minimum: u32,
+) -> Result<u64, String> {
+    let fact = live.sampler(slot, Some(address))?;
+    if fact.border || slot.metadata >> 32 == 0 {
+        return Err(
+            "ResourceMinLODClamp needs packed sampler limits without border addressing".into(),
+        );
+    }
+    Ok(raise_minimum(slot.metadata, minimum)?)
 }
 
 fn relative_minimum((first, count): (u32, u32), absolute: f32) -> Result<u32, &'static str> {
