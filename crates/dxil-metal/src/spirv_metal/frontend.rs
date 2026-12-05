@@ -415,7 +415,7 @@ pub fn translate(
     options: &ShaderOptions,
     msl: MslCompileOptions,
 ) -> Result<ShaderTranslation, Error> {
-    translate_inner(source, options, msl, false)
+    prepare(source, options)?.emit(&options.bindings, msl)
 }
 
 pub(crate) fn legacy(
@@ -428,15 +428,37 @@ pub(crate) fn legacy(
         bounds: BoundsCheckPolicy::Unchecked,
         ..Default::default()
     };
-    translate_inner(source, &options, msl, true)
+    prepare_inner(source, &options, true)?.emit(&options.bindings, msl)
 }
 
-fn translate_inner(
-    source: ShaderSource<'_>,
-    options: &ShaderOptions,
-    msl: MslCompileOptions,
+/// An immutable, fully specialized entry and its validation results. Inspect
+/// this exact IR when assigning device slots or checking a pipeline interface.
+/// Preparation alone does not establish that Metal can emit or link the entry.
+pub struct PreparedShader<'a> {
+    source: ShaderSource<'a>,
+    options: ShaderOptions,
+    module: naga::Module,
+    info: ModuleInfo,
+    report: OptimizationReport,
+    spirv_capabilities: Vec<u32>,
+    split: super::bindings::SplitBindings,
     legacy_layout: bool,
-) -> Result<ShaderTranslation, Error> {
+}
+
+/// Select, specialize and optimize one entry. Bindings are assigned by
+/// [PreparedShader::emit], which can be repeated with different layouts.
+pub fn prepare<'a>(
+    source: ShaderSource<'a>,
+    options: &ShaderOptions,
+) -> Result<PreparedShader<'a>, Error> {
+    prepare_inner(source, options, false)
+}
+
+fn prepare_inner<'a>(
+    source: ShaderSource<'a>,
+    options: &ShaderOptions,
+    legacy_layout: bool,
+) -> Result<PreparedShader<'a>, Error> {
     let (mut module, spirv_capabilities) = source.import(options)?;
     // Validate the whole source before compaction. Apply target capabilities to
     // the selected entry so unrelated stages need not fit the destination.
@@ -489,95 +511,151 @@ fn translate_inner(
     }
 
     let ep = &module.entry_points[0];
-    let uses = info.get_entry_point(0);
     check_image_levels(source, &module, &info)?;
     options.limits.check(stage, ep.workgroup_size)?;
-    let legacy_bindings;
-    let layout = if keep == KeepUnused::Yes {
-        legacy_bindings = BindingOptions::legacy(&module, uses);
-        &legacy_bindings
-    } else {
-        &options.bindings
-    };
-    let bindings = BindingPlan::for_entry(&module, uses, layout, options.limits)?;
-    let stage_info = stage_info(&module, uses)?;
-    let bounds = options.bounds;
-    let writer = msl::Options {
-        lang_version: msl.naga_lang_version,
-        per_entry_point_map: [(ep.name.clone(), bindings.naga_resources())].into(),
-        fake_missing_bindings: false,
-        bounds_check_policies: BoundsCheckPolicies {
-            index: bounds,
-            buffer: bounds,
-            image_load: bounds,
-            binding_array: bounds,
-        },
-        force_loop_bounding: false,
-        ..Default::default()
-    };
-    let pipeline = msl::PipelineOptions {
-        entry_point: Some((ep.stage, ep.name.clone())),
-        allow_and_force_point_size: options.point_size,
-        vertex_pulling_transform: false,
-        vertex_buffer_mappings: Vec::new(),
-        binding_array_length_map: Default::default(),
-    };
-    let fail = |why: String| {
-        unsupported(format!(
-            "{} {stage:?} '{}' to MSL: {why}",
-            source.kind(),
-            ep.name
-        ))
-    };
-    let (msl_source, names) =
-        msl::write_string(&module, &info, &writer, &pipeline).map_err(|e| fail(e.to_string()))?;
-    let metal_function_name = match names.entry_point_names.as_slice() {
-        [Ok(name)] if !name.is_empty() => name.clone(),
-        [Err(e)] => return Err(fail(e.to_string())),
-        _ => return Err(fail("writer did not emit exactly one named entry".into())),
-    };
-
-    let json = metadata::reflection(metadata::Entry {
+    Ok(PreparedShader {
         source,
-        ep,
-        metal: &metal_function_name,
-        options,
-        plan: &bindings,
-        spirv_caps: &spirv_capabilities,
-        report,
-        msl,
-    });
-    let request_key = KeyHasher::new("dxil-metal/naga-request/v3")
-        .bytes(source.kind().as_bytes())
-        .bytes(source.bytes())
-        .bytes(json.as_bytes())
-        .finish();
-    let reflection = ShaderReflection {
-        stage,
-        function_name: metal_function_name.clone(),
-        resources: bindings
-            .resources
-            .iter()
-            .map(|b| b.source.clone())
-            .collect(),
-        needs_function_constants: false,
-        function_constants: Vec::new(),
-        info: stage_info,
-        json,
-    };
-    let output = MslTranslation {
-        msl_source,
-        entry_point_name: ep.name.clone(),
-        metal_function_name,
-        stage,
-        reflection,
-    };
-    Ok(ShaderTranslation {
-        output,
-        bindings,
+        options: options.clone(),
+        module,
+        info,
         report,
         spirv_capabilities,
-        msl,
-        request_key,
+        split: Default::default(),
+        legacy_layout: keep == KeepUnused::Yes,
     })
+}
+
+impl PreparedShader<'_> {
+    /// Entry zero is the sole selected entry.
+    pub fn module(&self) -> &naga::Module {
+        &self.module
+    }
+
+    /// Use `get_entry_point(0)` for transitive resource usage.
+    pub fn info(&self) -> &ModuleInfo {
+        &self.info
+    }
+
+    /// Recover the original descriptor set and binding for an IR resource.
+    pub fn original_binding(&self, rb: naga::ResourceBinding) -> naga::ResourceBinding {
+        self.split.original(rb)
+    }
+
+    /// True for either IR resource from a combined image sampler.
+    pub fn is_combined(&self, rb: naga::ResourceBinding) -> bool {
+        self.split.0.contains_key(&rb)
+    }
+
+    /// Assign slots using original descriptor numbers and emit this entry.
+    pub fn emit(
+        &self,
+        layout: &BindingOptions,
+        msl: MslCompileOptions,
+    ) -> Result<ShaderTranslation, Error> {
+        let source = self.source;
+        let options = &self.options;
+        let report = self.report;
+        let module = &self.module;
+        let info = &self.info;
+        let ep = &module.entry_points[0];
+        let stage = map_naga_stage(ep.stage);
+        let uses = info.get_entry_point(0);
+        let layout = if self.legacy_layout {
+            BindingOptions::legacy(module, uses)
+        } else {
+            self.split.remap(layout)?
+        };
+        let mut bindings = BindingPlan::for_entry(module, uses, &layout, options.limits)?;
+        let resources = bindings.naga_resources();
+        for r in &mut bindings.resources {
+            let internal = naga::ResourceBinding {
+                group: r.source.space,
+                binding: r.source.slot,
+            };
+            let original = self.original_binding(internal);
+            r.combined = self.is_combined(internal);
+            r.source.space = original.group;
+            r.source.slot = original.binding;
+        }
+        let stage_info = stage_info(module, uses)?;
+        let bounds = options.bounds;
+        let writer = msl::Options {
+            lang_version: msl.naga_lang_version,
+            per_entry_point_map: [(ep.name.clone(), resources)].into(),
+            fake_missing_bindings: false,
+            bounds_check_policies: BoundsCheckPolicies {
+                index: bounds,
+                buffer: bounds,
+                image_load: bounds,
+                binding_array: bounds,
+            },
+            force_loop_bounding: false,
+            ..Default::default()
+        };
+        let pipeline = msl::PipelineOptions {
+            entry_point: Some((ep.stage, ep.name.clone())),
+            allow_and_force_point_size: options.point_size,
+            vertex_pulling_transform: false,
+            vertex_buffer_mappings: Vec::new(),
+            binding_array_length_map: Default::default(),
+        };
+        let fail = |why: String| {
+            unsupported(format!(
+                "{} {stage:?} '{}' to MSL: {why}",
+                source.kind(),
+                ep.name
+            ))
+        };
+        let (msl_source, names) =
+            msl::write_string(module, info, &writer, &pipeline).map_err(|e| fail(e.to_string()))?;
+        let metal_function_name = match names.entry_point_names.as_slice() {
+            [Ok(name)] if !name.is_empty() => name.clone(),
+            [Err(e)] => return Err(fail(e.to_string())),
+            _ => return Err(fail("writer did not emit exactly one named entry".into())),
+        };
+
+        let json = metadata::reflection(metadata::Entry {
+            source,
+            ep,
+            metal: &metal_function_name,
+            options,
+            plan: &bindings,
+            spirv_caps: &self.spirv_capabilities,
+            report,
+            msl,
+        });
+        let request_key = KeyHasher::new("dxil-metal/naga-request/v3")
+            .bytes(source.kind().as_bytes())
+            .bytes(source.bytes())
+            .bytes(json.as_bytes())
+            .finish();
+        let reflection = ShaderReflection {
+            stage,
+            function_name: metal_function_name.clone(),
+            resources: bindings
+                .resources
+                .iter()
+                .map(|b| b.source.clone())
+                .collect(),
+            needs_function_constants: false,
+            function_constants: Vec::new(),
+            info: stage_info,
+            json,
+        };
+        let output = MslTranslation {
+            msl_source,
+            entry_point_name: ep.name.clone(),
+            metal_function_name,
+            stage,
+            reflection,
+        };
+        Ok(ShaderTranslation {
+            output,
+            bindings,
+            report,
+            spirv_capabilities: self.spirv_capabilities.clone(),
+            msl,
+            request_key,
+        })
+    }
 }
