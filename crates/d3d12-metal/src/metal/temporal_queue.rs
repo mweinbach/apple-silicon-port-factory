@@ -3,6 +3,7 @@
 //! GPU events order the same temporal reconstruction between the two Metal 4 segments.
 
 use super::metalfx::{RetainedTemporalInputs, TemporalScaler};
+use super::native::{self, WriteFeedback};
 use super::queue::{GpuFeedbackHook, ListType, MtlCommandBuffer, MtlQueue};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
@@ -120,7 +121,14 @@ impl Companion {
         }
     }
 
-    fn submit(&self, q: &MtlQueue, pass: &Segment, kind: ListType, hook: Option<GpuFeedbackHook>) {
+    fn submit(
+        &self,
+        q: &MtlQueue,
+        pass: &Segment,
+        kind: ListType,
+        hook: Option<GpuFeedbackHook>,
+        writes: Option<WriteFeedback>,
+    ) {
         let input_ready = self.next.fetch_add(2, Ordering::Relaxed);
         let output_ready = input_ready + 1;
         let cb = self
@@ -133,18 +141,23 @@ impl Companion {
             .unwrap()
             .encode_object((&*cb).as_ref(), &pass.inputs.borrowed());
         cb.encodeSignalEvent_value(&self.event, output_ready);
-        if let Some(hook) = hook {
+        if hook.is_some() || writes.is_some() {
             let committed = super::queue::now_uptime_ns();
             let handler =
                 block2::RcBlock::new(move |cb: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
                     let cb = unsafe { cb.as_ref() };
-                    hook(
-                        kind as u32,
-                        1,
-                        committed,
-                        (cb.GPUStartTime() * 1e9) as u64,
-                        (cb.GPUEndTime() * 1e9) as u64,
-                    );
+                    if let Some(writes) = &writes {
+                        writes.completed(cb.status() == MTLCommandBufferStatus::Completed && cb.error().is_none());
+                    }
+                    if let Some(hook) = hook {
+                        hook(
+                            kind as u32,
+                            1,
+                            committed,
+                            (cb.GPUStartTime() * 1e9) as u64,
+                            (cb.GPUEndTime() * 1e9) as u64,
+                        );
+                    }
                 });
             unsafe { cb.addCompletedHandler(&*handler as *const _ as *mut _) };
         }
@@ -165,25 +178,32 @@ impl TemporalQueue {
         cbs: &[&MtlCommandBuffer],
         kind: ListType,
         hook: Option<GpuFeedbackHook>,
-        commit_native: impl Fn(&[&MtlCommandBuffer]),
+        commit_native: impl Fn(&[&MtlCommandBuffer], Vec<WriteFeedback>),
     ) {
         if RECORDINGS.load(Ordering::Acquire) == 0 {
-            return commit_native(cbs);
+            return commit_native(cbs, native::write_feedback(cbs));
         }
         let mut start = 0;
         for (i, cb) in cbs.iter().enumerate() {
             if let Some(recording) = recording(cb) {
                 let companion = self.native.get_or_init(Companion::new);
-                commit_native(&cbs[start..=i]);
+                // One vote for the prefix, one for each companion and
+                // one for each continuation. Other lists in the prefix
+                // retain their independent, single-commit feedback.
+                let mut parts = native::split_feedback(cb, recording.ivars().len());
+                let mut next = || parts.as_mut()?.next();
+                let mut prefix = native::write_feedback(&cbs[start..i]);
+                prefix.extend(next());
+                commit_native(&cbs[start..=i], prefix);
                 for pass in recording.ivars() {
-                    companion.submit(q, pass, kind, hook);
-                    commit_native(&[&pass.cb]);
+                    companion.submit(q, pass, kind, hook, next());
+                    commit_native(&[&pass.cb], next().into_iter().collect());
                 }
                 start = i + 1;
             }
         }
         if start < cbs.len() {
-            commit_native(&cbs[start..]);
+            commit_native(&cbs[start..], native::write_feedback(&cbs[start..]));
         }
     }
 }

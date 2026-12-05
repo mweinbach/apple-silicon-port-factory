@@ -64,14 +64,8 @@ fn recording(cb: &MtlCommandBuffer) -> Option<Retained<Recording>> {
     }
 }
 
-// A command buffer has exactly one accepted recording. Attach feedback to
-// the actual Metal commit, including when the queue coalesces submissions.
-pub(in crate::metal) fn write_feedback(cbs: &[&MtlCommandBuffer]) -> Vec<Arc<super::ConfirmedWrites>> {
-    if RECORDINGS.load(Ordering::Acquire) == 0 {
-        return Vec::new();
-    }
-    cbs.iter().filter_map(|cb| recording(cb)?.ivars().writes.get().cloned()).collect()
-}
+mod feedback;
+pub(in crate::metal) use feedback::{split_feedback, write_feedback, WriteFeedback};
 
 /// A prepared batch may still hold the old logical buffer after list locks
 /// have been released. Keep its checks, bytes and one-commit identity intact.

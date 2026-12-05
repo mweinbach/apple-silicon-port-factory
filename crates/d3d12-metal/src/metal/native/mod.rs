@@ -52,7 +52,7 @@ pub(super) use registry::{
 pub use registry::{resource_heap, sampler_heap};
 #[cfg(target_os = "macos")]
 pub(super) use submission::admit;
-pub(super) use submission::{admit_observed, attach, begin, write_feedback};
+pub(super) use submission::{admit_observed, attach, begin, split_feedback, write_feedback, WriteFeedback};
 pub(super) use registry::{ClearWrite, ConfirmedWrites};
 pub(super) use views::{note_buffer, note_sampler, note_texture};
 
@@ -97,7 +97,7 @@ pub(super) struct Plan {
     pub(super) encoded_clears: Vec<ClearWrite>,
     // Feedback for the original command buffer covers only the prefix
     // when a classic temporal pass splits a logical recording.
-    pub(super) split_commits: bool,
+    pub(super) temporal_passes: usize,
     pub(super) has_direct: bool,
     pub(super) has_plain_indirect: bool,
     pub(super) has_tiles: bool,
