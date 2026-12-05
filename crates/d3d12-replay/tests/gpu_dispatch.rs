@@ -137,10 +137,17 @@ fn anisotropic_sampler_round_trip() {
             assert_eq!(report["candidate"]["matched"], !same);
             if same {
                 assert_eq!(report["recorded"]["total_mismatches"], 1);
-                let first = report["recorded"]["resources"].as_array().unwrap()
-                    .iter().find_map(|r| r["first"].as_object()).unwrap();
+                let first = report["recorded"]["resources"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find_map(|r| r["first"].as_object())
+                    .unwrap();
                 assert_eq!(first["offset"], 0);
-                assert_eq!(first["expected"].as_u64().unwrap() ^ first["actual"].as_u64().unwrap(), 1);
+                assert_eq!(
+                    first["expected"].as_u64().unwrap() ^ first["actual"].as_u64().unwrap(),
+                    1
+                );
             }
             let stdout = String::from_utf8_lossy(&result.stdout);
             let comparisons: Vec<_> =
@@ -320,13 +327,53 @@ fn cli(dir: &Path, file: &Path) -> Command {
 fn json_report(cmd: &mut Command, status: &str) -> serde_json::Value {
     let out = cmd.arg("--json").output().unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(out.status.code(), Some(i32::from(status != "match")), "{stderr}");
+    assert_eq!(
+        out.status.code(),
+        Some(i32::from(status != "match")),
+        "{stderr}"
+    );
     let report: serde_json::Value = serde_json::from_slice(&out.stdout)
         .unwrap_or_else(|e| panic!("{e}: {}\n{stderr}", String::from_utf8_lossy(&out.stdout)));
     assert_eq!(report["schema"], "dispatch-comparison.v1");
     assert_eq!(report["status"], status, "{report}");
     assert_eq!(report["error"].is_string(), status == "error");
     report
+}
+
+#[test]
+fn dispatch_json_distinguishes_invalid_input_from_invalid_arguments() {
+    // An empty input fails before device creation. Exercise the public CLI
+    // even on hosts without a GPU, a converter or the Metal tools.
+    let dispatch = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_d3d12-replay"));
+        cmd.args(["--dispatch", "/dev/null"]);
+        cmd
+    };
+    for (args, mode) in [
+        (&[][..], "recorded"),
+        (&["--native"], "native"),
+        (&["--linear-msc"], "linear-msc"),
+        (&["--entry", "main", "--metallib", "/dev/null"], "metallib"),
+    ] {
+        let report = json_report(dispatch().args(args), "error");
+        assert_eq!(report["mode"], mode);
+        assert!(report["capture"].is_null());
+        assert!(report["recorded"].is_null());
+        assert!(report["candidate"].is_null());
+        assert!(report["error"].as_str().unwrap().contains("/dev/null"));
+    }
+    for args in [
+        &["--inspect"][..],
+        &["--json"],
+        &["--native", "--linear-msc"],
+        &["--entry", "main"],
+        &["--native", "--metallib", "/dev/null", "--entry", "main"],
+    ] {
+        let out = dispatch().arg("--json").args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        assert!(!out.stderr.is_empty());
+    }
 }
 
 fn record(case: &str, file: &Path) {
@@ -713,16 +760,20 @@ fn verify(case: &str, file: &Path) {
     assert!(String::from_utf8_lossy(&miss.stderr).contains("compiling strict native candidate"));
     if case == "views" {
         let report = json_report(cli(dir, file).arg("--native"), "error");
-        assert_eq!(report["capture"]["recipe"], format!("{:032x}", s.identity.recipe));
+        assert_eq!(
+            report["capture"]["recipe"],
+            format!("{:032x}", s.identity.recipe)
+        );
         assert_eq!(report["capture"]["groups"], serde_json::json!(s.groups));
         assert_eq!(report["recorded_skipped"], false);
         assert_eq!(report["recorded"]["matched"], true);
         assert!(report["recorded"]["changed_in_capture"].as_u64().unwrap() > 0);
         assert!(report["candidate"].is_null());
         assert!(report["candidate_artifact"].is_null());
-        assert!(report["error"].as_str().unwrap().contains("compiling strict native candidate"));
-        let missing = json_report(&mut cli(dir, &dir.join("absent.pfd")), "error");
-        assert!(missing["capture"].is_null() && missing["recorded"].is_null());
+        assert!(report["error"]
+            .as_str()
+            .unwrap()
+            .contains("compiling strict native candidate"));
     }
     let r = Runner::new(&s).unwrap();
     let reference = r.reference().unwrap();
