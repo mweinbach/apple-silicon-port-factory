@@ -1,0 +1,94 @@
+# Native Metal descriptor arrays
+
+The Rust SPIR-V importer can emit Metal pointer tables for one-dimensional
+Vulkan descriptor arrays. This requires a cooperating encoder. It confers no
+MoltenVK compatibility or application execution credit. Upstream MoltenVK
+remains the Vulkan runtime. The compiler changes no runtime selection policy.
+
+## Stage contract
+
+Read every entry in the stage's requirements, including
+`descriptor_arrays.v1`. Its value is JSON. The typed reader is
+`spirv_metal::extensions::arrays::DescriptorArrays::from_reflection`. It
+works on the reflection reopened from an offline cache entry. Stages with
+active tables use `binding_abi = direct-metal-arrays-v1`. Ordinary direct
+slots, push constants, vertex locations and attachment state retain their
+usual meaning. The array lowering needs no hidden vertex slots.
+
+* Each table describes its original set and binding, element class, count
+  (fixed after specialization or runtime), combined status and stage-local
+  Metal **buffer** index. Explicit slot assignments use `MetalSlot::Buffer`.
+  For combined descriptors, `combined_samplers` assigns the sampler half's
+  buffer index. Reserve all returned slots when laying out vertex streams.
+* Bind a dense table starting at byte zero, with one native 64-bit word per
+  element and eight-byte stride. Use Metal tier 2 and the direct argument
+  buffer layout on supported devices. Buffer words are GPU addresses plus
+  the effective descriptor offsets. Image and sampler words are their Metal
+  resource IDs. Create samplers with argument buffer support. Both halves of
+  a combined descriptor use the same logical table of pairs. Distinct image
+  and sampler operands retain their own indices.
+* Provide every active source binding once. Fixed tables require at least the
+  specialized count. Runtime tables use the actual allocation, bounded by
+  the declared layout count. Every accessible entry must be valid, including
+  device, class, alignment, range, view and sampler compatibility. The host
+  helper declines holes, null descriptors and unknown view formats. It
+  cannot implement Vulkan null-descriptor behavior or partially bound holes.
+* Establish valid indices for **all** dynamically accessed descriptors.
+  `Snapshot::check_index` checks a known index against the visible count.
+  The submitting renderer must establish bounds for GPU-computed selectors.
+  There is no shader-side descriptor fault recovery. The selected payload's
+  data indices still use the requested compiler bounds policy.
+* Preserve Vulkan feature, layout, addressing, sampler, synchronization,
+  image state and aliasing rules. Respect device limits across all stages
+  and live allocations. Review implicit derivatives separately for
+  quad-divergent selection. The original NonUniform result IDs in the
+  requirement describe decorations. They cannot establish that the source
+  decorated every required operand, or that derivatives were defined.
+  Metal uses each invocation's own selector, with no uniformity promise.
+
+With the `metal` feature, `DescriptorArrays::snapshot` builds these tables
+from the final writes. Bind with `Snapshot::bind` on the stage's Metal 4
+argument table. For legal updates after encoding, call `refresh` before
+submission while no GPU work or concurrent CPU access uses the tables.
+It checks all replacements and keeps the recorded addresses stable. Add
+the latest allocations with `add_residency`, commit and use the residency
+set, and keep all resources, heaps and the snapshot alive through GPU
+completion. Allocate separate snapshots for overlapping submissions.
+These helpers operate on already resolved Metal resources. They do not
+intercept Vulkan descriptor writes, resolve dynamic offsets, implement
+updates racing execution, or certify compatibility with other requirements.
+
+## Specifications
+
+* [Vulkan shader resource interface](https://docs.vulkan.org/spec/latest/chapters/interfaces.html#interfaces-resources)
+  and [descriptor indexing](https://docs.vulkan.org/refpages/latest/refpages/source/VK_EXT_descriptor_indexing.html)
+  cover source binding identity, counts, validity and late writes.
+* [SPIR-V](https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html)
+  defines the access chains, block decorations and NonUniform operands.
+  [Descriptor indexing properties](https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceDescriptorIndexingProperties.html)
+  distinguish quad-divergent implicit LOD support.
+* [Metal Shading Language specification](https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf)
+  sections 2.13 and 2.14 describe argument buffers and uniformity.
+  [Apple's argument buffer encoding example](https://developer.apple.com/videos/play/wwdc2022/10101/)
+  uses GPU addresses and resource IDs. See also
+  [sampler argument buffer support](https://developer.apple.com/documentation/metal/mtlsamplerdescriptor/supportargumentbuffers).
+
+## Focused checks
+
+On a Metal 4 Mac with offline Metal tools, DXC and SPIRV-Tools on PATH,
+run the authored cases from the repository root.
+
+```sh
+CARGO_BUILD_JOBS=2 MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 \
+cargo test --locked -p dxil-metal --lib --target aarch64-apple-darwin -- \
+  extensions::arrays::tests independent_indices_and_cached_tables \
+  --include-ignored --nocapture --test-threads=1
+```
+
+The compute test validates its authored SPIR-V, builds an offline library,
+reopens the library and requirement in a fresh cache-only process with an
+empty tool search path, and runs those bytes. It checks a miss, zero replay
+compiles, independent per-lane texture, sampler and uniform-buffer selection,
+a late replacement after dispatch encoding, invalid counts and views, and
+the output guard. It covers both compiler optimization settings. It does
+not certify a signed package or a Vulkan pipeline.

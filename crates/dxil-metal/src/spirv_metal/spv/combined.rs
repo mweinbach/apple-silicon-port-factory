@@ -31,6 +31,7 @@ pub(in crate::spirv_metal) fn lower(words: &mut Vec<u32>) -> Result<SplitBinding
     let mut images = BTreeSet::new();
     let mut sampler_ty = None;
     let mut pointers = BTreeMap::new();
+    let mut arrays = BTreeMap::new();
     let mut sets = BTreeMap::new();
     let mut bindings = BTreeMap::new();
     let mut variables = Vec::new();
@@ -43,6 +44,9 @@ pub(in crate::spirv_metal) fn lower(words: &mut Vec<u32>) -> Result<SplitBinding
                 images.insert(*id);
             }
             (Some(Op::TypeSampler), [_, id]) => sampler_ty = Some(*id),
+            (Some(Op::TypeArray | Op::TypeRuntimeArray), [_, id, base, ..]) => {
+                arrays.insert(*id, *base);
+            }
             (Some(Op::TypePointer), [_, id, UNIFORM, base]) => {
                 pointers.insert(*id, *base);
             }
@@ -86,11 +90,14 @@ pub(in crate::spirv_metal) fn lower(words: &mut Vec<u32>) -> Result<SplitBinding
         let d = descriptors
             .entry(ResourceBinding { group, binding })
             .or_default();
+        // The descriptor-array pass has already split sampled-image arrays.
+        // Pair co-bound halves using the same source identity as scalar pairs.
+        let element = arrays.get(&base).copied().unwrap_or(base);
         let field = if sampled.contains_key(&base) {
             &mut d.combined
-        } else if images.contains(&base) {
+        } else if images.contains(&element) {
             &mut d.image
-        } else if Some(base) == sampler_ty {
+        } else if Some(element) == sampler_ty {
             &mut d.sampler
         } else {
             continue;

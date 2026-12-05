@@ -2,6 +2,7 @@
 //! reflection and Apple producer as ordinary modules. An extension must
 //! describe every extra host contract in its emitted requirements.
 
+pub mod arrays;
 pub mod attachments;
 
 use std::collections::BTreeMap;
@@ -47,5 +48,6 @@ pub(super) fn lower(
     let mut extensions = Vec::new();
     attachments::lower(words, inputs, &mut extensions)?;
     tensor::lower(words, values, &mut extensions)?;
+    arrays::lower(words, values, &mut extensions)?;
     Ok(extensions)
 }

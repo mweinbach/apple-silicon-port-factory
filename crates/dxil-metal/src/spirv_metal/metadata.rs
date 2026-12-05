@@ -107,8 +107,13 @@ pub(super) fn reflection(entry: Entry<'_>) -> String {
     } = entry;
     let push = plan.push_constants;
     let limits = options.limits;
+    let abi = if plan.resources.iter().any(|r| r.descriptor_array.is_some()) {
+        "direct-metal-arrays-v1"
+    } else {
+        BINDING_ABI
+    };
     let mut json = format!(
-        r#"{{"producer":"{PRODUCER}","binding_abi":"{BINDING_ABI}","source_format":"{}","entry_point":{},"metal_function":{},"stage":"{:?}","workgroup_size":{:?},"resources":{}"#,
+        r#"{{"producer":"{PRODUCER}","binding_abi":"{abi}","source_format":"{}","entry_point":{},"metal_function":{},"stage":"{:?}","workgroup_size":{:?},"resources":{}"#,
         source.kind(),
         string(&ep.name),
         string(metal),
@@ -133,6 +138,9 @@ pub(super) fn reflection(entry: Entry<'_>) -> String {
         ).unwrap();
         if r.combined {
             json.push_str(r#","combined":true"#);
+        }
+        if r.descriptor_array.is_some() {
+            json.push_str(r#","descriptor_array":true"#);
         }
         binding_type(&mut json, r.ty).unwrap();
         if let Some(a) = r.runtime_array {
