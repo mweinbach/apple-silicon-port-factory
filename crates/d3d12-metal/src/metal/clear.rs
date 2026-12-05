@@ -862,6 +862,8 @@ pub fn source() -> String {
 pub fn bundled_source() -> String {
     let mut src = source();
     src.push_str(crate::rt::kernels::SOURCE);
+    src.push_str(super::indirect::SRC);
+    src.push_str(super::indirect_icb::SRC);
     src
 }
 
@@ -966,8 +968,8 @@ fn kernels() -> &'static Kernels {
     })
 }
 
-/// Capture or verify both descriptors used by each runtime utility kernel. The
-/// ordinary descriptors are created in kernels(), the pinned variants on dispatch.
+/// Capture or verify the ordinary and pinned clear descriptors, then the
+/// dispatch descriptors present in the bundled DXR and indirect utility sets.
 pub fn prewarm_compute_variants() -> Result<usize, String> {
     let ordinary = kernels().compute.as_ref().map_err(Clone::clone)?;
     let mut names: Vec<_> = ordinary.keys().collect();
@@ -975,8 +977,11 @@ pub fn prewarm_compute_variants() -> Result<usize, String> {
     for name in names {
         kernel_for_dispatch(name, true)?;
     }
-    // The bundled DXR acceleration-structure kernels use one descriptor each.
-    Ok(ordinary.len() * 2 + crate::rt::kernels::prewarm_bundled()?)
+    // DXR and indirect compute each use their normal dispatch descriptors.
+    // Indirect render expanders also require the live formats and sample count.
+    Ok(ordinary.len() * 2
+        + crate::rt::kernels::prewarm_bundled()?
+        + super::indirect::utility::prewarm_compute()?)
 }
 
 /// A clear kernel by name (`port_fill`, `port_clear_<2d|2da|1d|1da|3d>_<f|u|i>`).
