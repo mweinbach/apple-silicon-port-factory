@@ -97,8 +97,12 @@ pub(super) fn source_with_gradients(
     }
     let projection = super::mip::contract(&plan.access)?;
     let inactive = super::inactive::contract(&plan.access)?;
+    let indexed_raw = super::indexed_raw::contract(&plan.access)?;
     let root = if let Some((r, _)) = projection {
         super::mip::declaration(&mut s, r)?;
+        "pf_arguments"
+    } else if indexed_raw.is_some() {
+        super::indexed_raw::declaration(&mut s);
         "pf_arguments"
     } else if inactive.is_some() {
         super::inactive::declaration(&mut s);
@@ -130,6 +134,9 @@ pub(super) fn source_with_gradients(
         super::inactive::prologue(&mut s, g);
         body(&mut s, ir, plan, &super::inactive::exit())?;
     } else {
+        if let Some(r) = indexed_raw {
+            super::indexed_raw::prologue(&mut s, r);
+        }
         body(&mut s, ir, plan, "return;")?;
     }
     s.push_str("}\n");
@@ -582,7 +589,11 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
         } => {
             let r = resource(0);
             writeln!(s, "  {{ // {} buffer", i.loc).unwrap();
-            bound_buffer(s, plan, r)?;
+            if r.guarded_raw {
+                super::indexed_raw::load(s, r)?;
+            } else {
+                bound_buffer(s, plan, r)?;
+            }
             let prefix = if r.globally_coherent {
                 "pf_coherent"
             } else if super::memory::atomic::may_alias(&plan.access, r) {

@@ -372,6 +372,7 @@ fn bindings(plan: &NativeBindings) -> Value {
                     }),
                 )
                 .bool("nonuniform", a.nonuniform)
+                .bool("guarded_raw", a.guarded_raw)
                 .u64("flags", a.flags.into())
                 .bool("read", a.read)
                 .bool("write", a.write)
@@ -562,6 +563,7 @@ mod tests {
             index_value: Some(42),
             mip_guard: None,
             inactive: None,
+            guarded_raw: false,
             root_index: Some(native_dxil::RootIndex {
                 offset: 12,
                 shift: 16,

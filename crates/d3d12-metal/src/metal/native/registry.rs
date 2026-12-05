@@ -148,7 +148,7 @@ impl Resident {
         self.api_released.load(Ordering::Relaxed)
     }
 
-    fn pin(self: &Arc<Self>, keep: &mut Pins) -> Result<(), String> {
+    pub(super) fn pin(self: &Arc<Self>, keep: &mut Pins) -> Result<(), String> {
         self.bind(keep, true)
     }
 
@@ -650,14 +650,16 @@ impl Registry {
         Ok(heap)
     }
 
-    pub(super) fn slots(
+    // Check the whole recorded interval even if the entry can exclude
+    // individual views at execution. No unrelated heap tail is accessible.
+    fn slot_range(
         &self,
         bound: BoundHeap,
         table: u64,
         access: &dxil_metal::native_dxil::ResourceAccess,
         required_slots: u32,
         keep: &mut Pins,
-    ) -> Result<impl Iterator<Item = (u32, usize, Slot)> + '_, String> {
+    ) -> Result<(usize, std::ops::Range<u32>), String> {
         let expected = if access.class == Class::Sampler {
             heap_kind::SAMPLER
         } else {
@@ -682,12 +684,23 @@ impl Registry {
             .descriptor_range(remaining as u32)
             .map_err(|e| e.to_string())?;
         heap.owner.pin(keep)?;
+        Ok((heap.cpu + (first * stride) as usize, indices))
+    }
+
+    pub(super) fn slots(
+        &self,
+        bound: BoundHeap,
+        table: u64,
+        access: &dxil_metal::native_dxil::ResourceAccess,
+        required_slots: u32,
+        keep: &mut Pins,
+    ) -> Result<impl Iterator<Item = (u32, usize, Slot)> + '_, String> {
+        let (base, indices) = self.slot_range(bound, table, access, required_slots, keep)?;
         // The iterator borrows the registry, excluding heap destruction.
         // D3D writers must leave candidate slots stable from submission to
         // GPU completion. Never form a slice over unrelated mutable entries.
         Ok(indices.map(move |index| {
-            let offset = (first + u64::from(index)) * stride;
-            let ptr = (heap.cpu + offset as usize) as *const Slot;
+            let ptr = (base + index as usize * size_of::<Slot>()) as *const Slot;
             (index, ptr as usize, unsafe { ptr.read_unaligned() })
         }))
     }

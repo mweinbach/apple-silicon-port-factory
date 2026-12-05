@@ -11,6 +11,7 @@ mod corpus;
 mod gather;
 mod defined;
 mod inactive_srv;
+mod indexed_raw;
 mod mip_projection;
 mod precision;
 mod raster_order;

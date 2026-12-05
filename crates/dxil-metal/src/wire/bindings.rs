@@ -34,6 +34,9 @@ const MIP_BYTES: usize = 4 + 9 + 9;
 // Older libraries and unguarded stages must never select the private arguments.
 const DXIL_V8: u8 = 9;
 const INACTIVE_BYTES: usize = 4 + 4 + 4 + 1;
+// Only this tag accepts raw kind parameter 1. Changing a legacy tag alone
+// cannot grant use of a private root to a library without the load checks.
+const DXIL_INDEXED_RAW: u8 = 10;
 const SM13_V1: u8 = 13;
 const OPENGL_V1: u8 = 14;
 
@@ -96,6 +99,8 @@ pub(super) fn put(w: &mut Writer, bindings: &NativeBindings) {
             let inactive = entries.iter().find_map(|e| e.inactive);
             let tag = if inactive.is_some() {
                 DXIL_V8
+            } else if entries.iter().any(|e| e.guarded_raw) {
+                DXIL_INDEXED_RAW
             } else if entries.iter().any(|e| e.mip_guard.is_some()) {
                 DXIL_V7
             } else if entries.iter().any(|e| e.raster_ordered) {
@@ -118,7 +123,7 @@ pub(super) fn put(w: &mut Writer, bindings: &NativeBindings) {
                     K::Texture2dArray { component } => (7, component),
                     K::TextureCubeArray { component } => (9, component),
                     K::TypedBuffer { component } => (10, component),
-                    K::Raw => (11, 0),
+                    K::Raw => (11, u32::from(e.guarded_raw)),
                     K::Structured { stride } => (12, stride),
                     K::ConstantBuffer { bytes } => (13, bytes),
                     K::Sampler if e.instruction_clamp.is_some() => (SAMPLER_WITH_LIMITS, 0),
@@ -234,7 +239,8 @@ fn class(r: &mut Reader<'_>) -> Result<DescriptorRangeType, Error> {
 fn dxil(r: &mut Reader<'_>, version: u8) -> Result<il::ResourceAccess, Error> {
     let (class, space, register) = (class(r)?, r.u32()?, r.u32()?);
     let kind_tag = r.u8()?;
-    let kind = match (kind_tag, r.u32()?) {
+    let param = r.u32()?;
+    let kind = match (kind_tag, param) {
         // Previously unassigned tags. Old readers reject them as unknown.
         (1, component) if version >= DXIL_V3 => K::Texture1d { component },
         (2, component) => K::Texture2d { component },
@@ -245,6 +251,7 @@ fn dxil(r: &mut Reader<'_>, version: u8) -> Result<il::ResourceAccess, Error> {
         (9, component) => K::TextureCubeArray { component },
         (10, component) => K::TypedBuffer { component },
         (11, 0) => K::Raw,
+        (11, 1) if version == DXIL_INDEXED_RAW => K::Raw,
         (12, stride) => K::Structured { stride },
         (13, bytes) => K::ConstantBuffer { bytes },
         (14, 0) => K::Sampler,
@@ -372,6 +379,7 @@ fn dxil(r: &mut Reader<'_>, version: u8) -> Result<il::ResourceAccess, Error> {
         root_index,
         mip_guard: None,
         inactive: None,
+        guarded_raw: (kind_tag, param) == (11, 1),
         counter: uav & 1 != 0,
         globally_coherent: uav & 2 != 0,
         raster_ordered: uav & 4 != 0,
@@ -459,7 +467,7 @@ pub(super) fn get(r: &mut Reader<'_>, producer: ShaderProducer) -> Result<Native
         (DXIL_V2, ShaderProducer::NativeDxil) => 39,
         (DXIL_V3, ShaderProducer::NativeDxil) => 40,
         (DXIL_V4, ShaderProducer::NativeDxil) => 41,
-        (DXIL_V5 | DXIL_V6 | DXIL_V7, ShaderProducer::NativeDxil) => 54,
+        (DXIL_V5 | DXIL_V6 | DXIL_V7 | DXIL_INDEXED_RAW, ShaderProducer::NativeDxil) => 54,
         (DXIL_V8, ShaderProducer::NativeDxil) => 55,
         (DXBC_V1, ShaderProducer::NativeDxbc) => 23,
         _ => return Err(bad("binding producer")),
@@ -476,6 +484,11 @@ pub(super) fn get(r: &mut Reader<'_>, producer: ShaderProducer) -> Result<Native
         let mut entries = (0..n)
             .map(|_| dxil(r, tag))
             .collect::<Result<Vec<_>, _>>()?;
+        if tag == DXIL_INDEXED_RAW
+            && !matches!(il::indexed_raw::contract(&entries), Ok(Some(_)))
+        {
+            return Err(bad("DXIL indexed raw contract"));
+        }
         if tag == DXIL_V7 {
             let row = r.u32()? as usize;
             let sampler = match read_location(r)? {
@@ -632,6 +645,7 @@ mod tests {
             root_index: None,
             mip_guard: None,
             inactive: None,
+            guarded_raw: false,
             nonuniform: true,
             flags: 0x10000,
             read: true,
@@ -693,6 +707,46 @@ mod tests {
         shader.reflection.stage = S::Compute;
         assert!(round_trip(&shader).is_err());
         shader.reflection.info = StageInfo::Compute { threadgroup_size: [2, 1, 1] };
+        assert_eq!(round_trip(&shader).unwrap(), shader);
+    }
+
+    #[test]
+    fn indexed_raw_requires_the_tag_rows_and_compute_entry_together() {
+        let mut a = table();
+        let encode = |rows| {
+            let mut w = Writer::default();
+            put(&mut w, &NativeBindings::Dxil(rows));
+            w.buf
+        };
+        let mut legacy = encode(vec![a.clone()]);
+        let NativeBindings::Dxil(old) = decode(&legacy).unwrap() else { panic!() };
+        assert!(!old[0].guarded_raw);
+        legacy[0] = DXIL_INDEXED_RAW;
+        assert!(decode(&legacy).is_err());
+
+        a.guarded_raw = true;
+        let b = il::ResourceAccess { index_value: Some(13), ..a.clone() };
+        let mut bytes = encode(vec![a.clone(), b.clone()]);
+        assert_eq!(bytes[0], DXIL_INDEXED_RAW);
+        let rows = decode(&bytes).unwrap();
+        assert_eq!(rows, NativeBindings::Dxil(vec![a.clone(), b.clone()]));
+        bytes[0] = DXIL_V5;
+        assert!(decode(&bytes).is_err());
+        for bad in [
+            il::ResourceAccess { register: 0, ..b.clone() },
+            il::ResourceAccess { count: None, ..b.clone() },
+            il::ResourceAccess { write: true, ..b.clone() },
+            il::ResourceAccess { class: DescriptorRangeType::Uav, ..b.clone() },
+            il::ResourceAccess { binding: B::Table { offset: 8, index: 5 }, ..b },
+        ] {
+            assert!(decode(&encode(vec![a.clone(), bad])).is_err());
+        }
+        let mut shader = fragment(rows);
+        assert!(round_trip(&shader).is_err());
+        shader.stage = S::Compute;
+        shader.reflection.stage = S::Compute;
+        assert!(round_trip(&shader).is_err());
+        shader.reflection.info = StageInfo::Compute { threadgroup_size: [8, 1, 1] };
         assert_eq!(round_trip(&shader).unwrap(), shader);
     }
 

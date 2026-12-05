@@ -185,6 +185,9 @@ pub struct ResourceAccess {
     /// This fixed SRV is unreachable on the specified uniform branch.
     /// Ordinary and indirect arguments still require its full contract.
     pub inactive: Option<super::inactive::Guard>,
+    /// Every load through this selection supports the optional direct compute
+    /// argument in `indexed_raw`. Ordinary roots still require the whole range.
+    pub guarded_raw: bool,
     /// DXIL permits a lane-varying selection. A false bit is no proof of a
     /// constant slot, even for a single dispatch.
     pub nonuniform: bool,
@@ -292,6 +295,7 @@ impl ResourceAccess {
             root_index: None,
             mip_guard: None,
             inactive: None,
+            guarded_raw: false,
             nonuniform: false,
             flags,
             read: false,

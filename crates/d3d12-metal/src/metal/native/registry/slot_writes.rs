@@ -107,6 +107,18 @@ impl<T> Heaps<T> {
         Ok(Some(fact))
     }
 
+    // Caller holds the registry read lock and pins the live heap. Visit
+    // only recorded writes, in slot order. Unwritten memory has no proof.
+    pub(super) fn written(
+        &self,
+        start: usize,
+        end: usize,
+    ) -> impl Iterator<Item = (usize, Result<(&T, Entry), &'static str>)> {
+        self.writes.range(start..end).map(|(&addr, w)| {
+            (addr, w.fact.as_ref().map(|fact| (fact, w.bytes)).map_err(|&e| e))
+        })
+    }
+
     // Move in memmove order. Check the actual source while it is still
     // readable, so a damaged copy can never recover its old provenance.
     pub(super) unsafe fn copy(&mut self, dst: usize, src: usize, count: usize) {
