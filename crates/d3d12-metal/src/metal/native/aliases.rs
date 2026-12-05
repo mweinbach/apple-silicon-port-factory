@@ -502,4 +502,37 @@ mod tests {
             assert!(views.finish().is_err());
         }
     }
+
+    #[test]
+    fn conflict_names_the_interval_still_active_after_a_nested_read() {
+        let mut views = all();
+        views.attachment(17, 3, (0, 7), Mode::Read);
+        views.texture(17, (3, 1), (1, 2), Mode::Read);
+        views.attachment(17, 3, (6, 1), Mode::Attachment(2));
+        // Only the long read reaches slice 6. Mix in other owners and
+        // levels to exercise sorting before resolving the conflicting pair.
+        for owner in (18..64).rev() {
+            views.texture(owner, (2, 2), (0, 7), Mode::Read);
+        }
+        let error = views.finish().unwrap_err();
+        assert!(
+            error.starts_with("incompatible overlapping texture mip 3 slice 6 (Read [0x0, 0x7), Attachment(2) [0x6, 0x7))"),
+            "{error}"
+        );
+        assert!(error.contains("texture owner=0x11"), "{error}");
+        assert!(error.contains("read-only depth/stencil attachment 8"), "{error}");
+        assert!(!error.contains("binding unavailable"), "{error}");
+    }
+
+    #[test]
+    fn buffer_intervals_keep_full_addresses_and_the_original_error() {
+        let mut views = all();
+        let base = 1u64 << 40;
+        views.buffer(base, base + 32, Mode::Read);
+        views.buffer(base + 8, base + 16, Mode::Uav);
+        assert_eq!(
+            views.finish().unwrap_err(),
+            "incompatible overlapping buffer at 0x10000000008 (Read [0x10000000000, 0x10000000020), Uav [0x10000000008, 0x10000000010))"
+        );
+    }
 }
