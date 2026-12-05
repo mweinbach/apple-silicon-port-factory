@@ -1,7 +1,7 @@
 //! Reconstruct diamonds, switches and natural loops with a single exit. For
 //! crossing regions and multiple loop exits, use a guarded block selector.
-//! Both paths execute identical SSA edge copies. A wave call in the selector
-//! must be outside every repeated interval. Deferred exits also need a mask proof.
+//! Both paths execute identical SSA edge copies. A wave in a repeated region
+//! needs an iteration-preserving schedule. Deferred exits need a separate proof.
 use super::super::cfg;
 use super::{invalid, value, Exit, Op, Result, Shader};
 use std::collections::{BTreeMap, BTreeSet};
@@ -9,6 +9,12 @@ use std::fmt::Write;
 
 mod counted;
 mod scoped;
+
+pub(super) struct Split {
+    pub block: usize,
+    pub prefix: String,
+    pub barrier: String,
+}
 
 fn copies(out: &mut String, ir: &Shader, from: usize, to: usize) -> Result<()> {
     let mut ids = vec![];
@@ -145,10 +151,10 @@ fn intervals(ir: &Shader, order: &[usize]) -> (Vec<Option<usize>>, Vec<usize>) {
 fn check_exit_masks<F: Fn(usize) -> bool>(
     ir: &Shader,
     joins: &[Option<usize>],
-    loops: impl Iterator<Item = (usize, F)>,
+    loops: impl Iterator<Item = (usize, F, bool)>,
 ) -> Result<()> {
     let mut seen = vec![None; ir.blocks.len()];
-    for (header, contains) in loops {
+    for (header, contains, iteration_preserved) in loops {
         let mut stop = joins[header];
         while let Some(b) = stop.filter(|b| *b < ir.blocks.len() && contains(*b)) {
             stop = joins[b];
@@ -160,15 +166,17 @@ fn check_exit_masks<F: Fn(usize) -> bool>(
                 continue;
             }
             seen[b] = Some(header);
-            if let Err(e) = super::wave::reject_repeated_selector(&ir.blocks[b]) {
+            if let Some(loc) = super::wave::call_site(&ir.blocks[b]) {
                 // A counted loop can lose lanes to a function return while
                 // every survivor leaves on the same visit. This says nothing
                 // about sites in the loop or about group rendezvous.
-                if contains(b)
-                    || !*counted
-                        .get_or_insert_with(|| counted::same_iteration(ir, header, &contains))
-                {
-                    return Err(e);
+                let safe = if contains(b) {
+                    iteration_preserved
+                } else {
+                    *counted.get_or_insert_with(|| counted::same_iteration(ir, header, &contains))
+                };
+                if !safe {
+                    return Err(super::wave::unstructured(loc));
                 }
             }
             pending.extend(ir.blocks[b].exit.targets());
@@ -196,9 +204,11 @@ fn dispatch(
         let pos = &pos;
         let loops = end.iter().enumerate().filter_map(|(first, last)| {
             let last = (*last)?;
-            Some((order[first], move |b: usize| {
-                (first..=last).contains(&pos[b])
-            }))
+            Some((
+                order[first],
+                move |b: usize| (first..=last).contains(&pos[b]),
+                false,
+            ))
         });
         check_exit_masks(ir, joins, loops)?;
     }
@@ -217,7 +227,9 @@ fn dispatch(
         // predecessors. Inside a repeated interval, separate visits can
         // split or merge active masks. A flat sweep repeats every block.
         if flat || depth != 0 {
-            super::wave::reject_repeated_selector(&ir.blocks[b])?;
+            if let Some(loc) = super::wave::call_site(&ir.blocks[b]) {
+                return Err(super::wave::unstructured(loc));
+            }
         }
         indented(&mut s, &format!("if (block_id == {b}u) {{"), depth);
         indented(&mut s, &blocks[b], depth + 1);
@@ -387,12 +399,13 @@ pub(super) fn write(
     blocks: &[String],
     exit: &str,
     convergent: bool,
+    split: Option<Split>,
 ) -> Result<super::ControlFlow> {
     let order = cfg::order(&ir.blocks)?;
     let pred = cfg::predecessors(&ir.blocks)?;
     let joins = cfg::joins(&ir.blocks, &pred);
     if let Some(natural) = cfg::natural_loops(&ir.blocks, &order, &pred) {
-        if let Some(loops) = single_exits(ir, &natural) {
+        if let Some(loops) = single_exits(ir, &natural).filter(|_| split.is_none()) {
             let mut regions = Regions {
                 ir,
                 blocks,
@@ -409,11 +422,19 @@ pub(super) fn write(
                 return Ok(super::ControlFlow::Structured);
             }
         }
-        if convergent {
+        let loop_wave = super::wave::is_compute(ir)
+            && natural
+                .values()
+                .flatten()
+                .any(|&b| super::wave::call_site(&ir.blocks[b]).is_some());
+        if convergent || loop_wave {
             scoped::check_loop_masks(ir, &natural, &joins)?;
-            scoped::write(out, ir, blocks, exit, &order, &natural)?;
+            scoped::write(out, ir, blocks, exit, &order, &natural, split)?;
             return Ok(super::ControlFlow::Scoped);
         }
+    }
+    if split.is_some() {
+        return Err(invalid("masked rendezvous requires a scoped schedule"));
     }
     indented(out, &dispatch(ir, blocks, exit, &order, &joins)?, 1);
     Ok(super::ControlFlow::BlockSelector)

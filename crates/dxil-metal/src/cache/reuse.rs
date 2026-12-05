@@ -267,7 +267,9 @@ fn probe_bytes(t: &NativeTranslation) -> u64 {
         // Other frontends have their own caches. Never retain an unbudgeted payload.
         _ => return u64::MAX,
     };
-    (t.msl.capacity() + t.source_entry.capacity() + reflection.buf.len() + bindings) as u64
+    let groups =
+        t.group_refinements.capacity() * std::mem::size_of::<crate::native_dxil::GroupRefinement>();
+    (t.msl.capacity() + t.source_entry.capacity() + reflection.buf.len() + bindings + groups) as u64
 }
 
 impl ShaderPipeline {

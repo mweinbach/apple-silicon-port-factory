@@ -9,6 +9,8 @@ use std::{
     fmt::Write,
 };
 
+mod publication;
+
 struct Barrier {
     sync: bool,
     shared: bool,
@@ -206,7 +208,7 @@ fn published_word(
     true
 }
 
-pub(in super::super) fn check_convergence(ir: &Shader, plan: &Plan) -> Result<bool> {
+pub(in super::super) fn check_convergence(ir: &Shader, plan: &mut Plan) -> Result<bool> {
     let mut sync = Vec::new();
     let mut candidates = BTreeMap::<_, Vec<Id>>::new();
     for (b, block) in ir.blocks.iter().enumerate() {
@@ -257,6 +259,16 @@ pub(in super::super) fn check_convergence(ir: &Shader, plan: &Plan) -> Result<bo
             }
         }
     }
-    convergence::check_group(ir, plan, published, &sync)?;
+    plan.memory.masked_sync = match convergence::check_group(ir, plan, &published, &sync) {
+        Ok(mask) => mask,
+        Err(e) => {
+            if !publication::extend(ir, plan, &mut published)? {
+                return Err(e);
+            }
+            // Every rendezvous used for publication or reuse must itself
+            // pass the group control proof, including the loop checks.
+            convergence::check_group(ir, plan, &published, &sync)?
+        }
+    };
     Ok(true)
 }

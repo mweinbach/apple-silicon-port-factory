@@ -376,6 +376,7 @@ pub(super) fn translate(
     }
     Ok(Translation {
         msl,
+        group_refinements: vec![],
         reflection: ShaderReflection {
             stage,
             function_name: if entry { name } else { inline_name }.into(),

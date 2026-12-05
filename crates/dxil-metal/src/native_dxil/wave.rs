@@ -71,15 +71,16 @@ fn calls(ir: &Shader) -> impl Iterator<Item = (&Inst, u32)> {
         })
 }
 
-pub(super) fn reject_repeated_selector(block: &Block) -> Result<()> {
-    if let Some(i) = block
+pub(super) fn call_site(block: &Block) -> Option<Location> {
+    block
         .code
         .iter()
         .find(|i| matches!(i.op, Op::Dx { opcode, .. } if is_opcode(opcode)))
-    {
-        return Err(unsupported("wave or quad operation needs structured control flow").at(i.loc));
-    }
-    Ok(())
+        .map(|i| i.loc)
+}
+
+pub(super) fn unstructured(loc: Location) -> super::Error {
+    unsupported("wave or quad operation needs structured control flow").at(loc)
 }
 
 /// Append to an entry parameter list after its first argument. Never derive

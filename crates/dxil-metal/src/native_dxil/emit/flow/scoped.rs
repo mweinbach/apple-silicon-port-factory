@@ -3,16 +3,37 @@
 //! all its forward predecessors. A lane leaving a loop carries its exact
 //! destination through the remaining guards and rejoins outside the loop.
 use super::{cfg, indented, transfer, Result, Shader};
-use crate::native_dxil::unsupported;
+use crate::native_dxil::{unsupported, wave};
 
 pub(super) fn check_loop_masks(
     ir: &Shader,
     loops: &cfg::Loops,
     joins: &[Option<usize>],
 ) -> Result<()> {
-    let regions = loops
-        .iter()
-        .map(|(&h, members)| (h, move |b| members.contains(&b)));
+    let regions = loops.iter().map(|(&h, members)| {
+        // In a simple natural loop each lane can enter only at the header.
+        // Removing the one back edge leaves a DAG. The schedule below visits
+        // every forward destination after *all* its incoming edges in this
+        // iteration, with precisely their union as its active mask. The one
+        // break leaves no side exit to defer past another iteration. Neither
+        // flat sweeps nor interleaved RPO intervals have this property.
+        let mut latches = 0;
+        let mut exits = 0;
+        let simple = wave::is_compute(ir)
+            && members.iter().all(|&b| {
+                if b != h && loops.contains_key(&b) {
+                    return false;
+                }
+                for to in ir.blocks[b].exit.targets() {
+                    latches += usize::from(to == h);
+                    exits += usize::from(!members.contains(&to));
+                }
+                true
+            })
+            && latches == 1
+            && exits == 1;
+        (h, move |b| members.contains(&b), simple)
+    });
     super::check_exit_masks(ir, joins, regions)
 }
 
@@ -51,6 +72,7 @@ pub(super) fn write(
     exit: &str,
     order: &[usize],
     loops: &cfg::Loops,
+    split: Option<super::Split>,
 ) -> Result<()> {
     let order = schedule(order, loops, blocks.len());
     let mut pos = vec![0; blocks.len()];
@@ -64,6 +86,20 @@ pub(super) fn write(
     let mut skip_until = 0;
     for (i, &b) in order.iter().enumerate() {
         let depth = 1 + 2 * active.len();
+        if let Some(site) = split.as_ref().filter(|site| site.block == b) {
+            // Bypassing lanes carry the common return's block ID. They do
+            // no memory work and copy no phis for this block. Rendezvous
+            // between the prefix guard and the original suffix guard.
+            if !active.is_empty() || loops.contains_key(&b) || i >= skip_until {
+                return Err(super::invalid(
+                    "masked rendezvous inside a loop or missing bypass guard",
+                ));
+            }
+            indented(out, &format!("if (block_id == {b}u) {{"), depth);
+            indented(out, &site.prefix, depth + 1);
+            indented(out, "}", depth);
+            indented(out, site.barrier.trim_start(), depth);
+        }
         if i < skip_until {
             indented(out, &format!("if (block_id == {b}u) {{"), depth);
         } else {

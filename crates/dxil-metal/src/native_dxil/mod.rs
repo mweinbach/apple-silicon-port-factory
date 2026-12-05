@@ -85,11 +85,30 @@ fn unsupported(s: impl Into<String>) -> Error {
     Error::Unsupported(s.into())
 }
 
+/// How a compute translation handles potentially ambiguous source behavior.
+/// These describe emitted code. Actual participation, collisions and use of
+/// unspecified bits can depend on dispatch inputs. An empty list is not a
+/// general proof that every execution is defined.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroupRefinement {
+    /// Lanes taking an empty return also attend this shared rendezvous.
+    /// A partially participating source group would have undefined behavior.
+    /// Coordinates refer to the original instruction within the entry.
+    PaddedBarrier { block: usize, instruction: usize },
+    /// Plain stores that may coincide use one atomic word. Allocation IDs
+    /// are local to this entry's imported SSA.
+    SerializedStores { allocation: usize },
+    /// The source supplies no initial bits. Metal chooses zero for this
+    /// word of a checked shared append. Word offsets are zero-based.
+    UnspecifiedSharedWord { allocation: usize, word: u32 },
+}
+
 /// Source and metadata for the existing root-signature ABI. The Metal entry is
 /// `reflection.function_name`. Native reflection has no converter JSON.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Translation {
     pub msl: String,
+    pub group_refinements: Vec<GroupRefinement>,
     pub reflection: ShaderReflection,
     /// Logical resources and possible accesses. These do not establish
     /// non-aliasing, residency, descriptor stability or barrier elision.
@@ -288,6 +307,7 @@ fn compile(
     let msl = emit::source(&ir, &plan, function_name)?;
     Ok(Translation {
         msl,
+        group_refinements: plan.memory.refinements(&ir),
         reflection: ShaderReflection {
             stage,
             function_name: function_name.to_owned(),

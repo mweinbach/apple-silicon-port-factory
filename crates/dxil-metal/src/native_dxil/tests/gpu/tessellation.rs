@@ -118,6 +118,7 @@ fn tessellation_pattern_against_d3d() {
         include_str!("../../tessellation/pattern.metal")
     );
     let k = g.native(&Translation {
+        group_refinements: vec![],
         msl: format!("{source}\n{PROBE}"),
         source_entry: "probe".into(),
         optimizations: vec![],
