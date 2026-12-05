@@ -1174,3 +1174,18 @@ fn triangle_records_are_bounded_and_outside_the_descriptor_namespace() {
     opts.limits.buffers = 1;
     assert!(translate_test(ShaderSource::Spirv(&source), &opts).is_err());
 }
+
+#[test]
+fn one_block_type_can_occupy_two_location_ranges() {
+    for vertex in [false, true] {
+        let words = relocated_block(vertex);
+        let t = translate_test(ShaderSource::Spirv(&bytes(&words)), &selected("main")).unwrap();
+        for location in 3..=12 {
+            assert!(t
+                .translation()
+                .reflection
+                .json
+                .contains(&format!(r#""location":{location},"#)));
+        }
+    }
+}
