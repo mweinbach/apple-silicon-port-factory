@@ -13,6 +13,8 @@ const RG16_FLOAT: u32 = 34;
 const D32_FLOAT: u32 = 40;
 const A8_UNORM: u32 = 65;
 const PROBE: [u32; 4] = [0x8000_0000, 0x7f80_0000, 0x7fc1_2345, 0xbfc0_0000];
+const CONDITIONAL: &[u8] =
+    include_bytes!("../../../dxil-metal/tests/fixtures/standalone_outputs.ps.dxil");
 
 #[derive(Clone, Copy)]
 enum Case {
@@ -22,6 +24,7 @@ enum Case {
     DepthOnly,
     Bits,
     Pair { blended: bool },
+    Conditional { mask: u8, blend: bool },
     MissingAlpha,
     Effects,
 }
@@ -48,16 +51,24 @@ fn offline_fragment_exports() {
     let vs = signed(include_bytes!("../fixtures/linked.vs.dxil"));
     let pair = signed(include_bytes!("../fixtures/export_pair.ps.dxil"));
     let bits = signed(include_bytes!("../fixtures/export_bits.ps.dxil"));
+    let conditional = signed(CONDITIONAL);
     let mut integer = desc(&vs, &bits);
     integer.rtv_formats = vec![R32_UINT];
     let rs = root();
-    for (d, expected) in [(pair_desc(&vs, &pair), (1, 0)), (integer, (0, 1))] {
+    for (d, expected) in [
+        (pair_desc(&vs, &pair), (1, 0, 0)),
+        (integer, (0, 1, 0)),
+        (conditional_desc(&vs, &conditional, 5, true), (0, 0, 8)),
+    ] {
         let opts = portable_pixel_options(&d.blend, &d.rtv_formats, d.sample_count, d.sample_mask)
             .unwrap();
         let req = CompileRequest::new(d.ps.unwrap(), Some(&rs), &opts).stage(ShaderStage::Fragment);
         let t = dxil_metal::translate_native(&req).unwrap();
         let StageInfo::LinkedFragment { outputs, .. } = t.reflection.info else { panic!() };
-        assert_eq!((outputs.unspecified_alpha, outputs.float_bits_to_uint), expected);
+        assert_eq!(
+            (outputs.unspecified_alpha, outputs.float_bits_to_uint, outputs.possibly_unwritten[2]),
+            expected
+        );
         for target in
             [MetalTarget::macos(26, 0), MetalTarget::ios(26, 0), MetalTarget::ios_simulator(26, 0)]
         {
@@ -233,6 +244,48 @@ pub(super) fn run(dir: &Path, replay: bool, vs: &[u8]) {
     d.blend.RenderTarget[0].RenderTargetWriteMask = 8;
     check("alpha-only", Case::Alpha, &d, &[(1, C::Float, 8, 4)]);
     effects(vs);
+    conditional(dir, replay, vs);
+}
+
+fn conditional_desc<'a>(vs: &'a [u8], ps: &'a [u8], mask: u8, blend: bool) -> GraphicsDesc<'a> {
+    let mut d = desc(vs, ps);
+    d.rtv_formats = vec![RGBA32_FLOAT, 0, RGBA32_FLOAT];
+    d.blend.IndependentBlendEnable = 1;
+    let a = &mut d.blend.RenderTarget[2];
+    a.RenderTargetWriteMask = mask;
+    if blend {
+        a.BlendEnable = 1;
+        a.SrcBlend = blend::ONE;
+        a.DestBlend = blend::SRC_ALPHA;
+        a.BlendOp = 1;
+        a.SrcBlendAlpha = blend::ONE;
+        a.DestBlendAlpha = blend::ZERO;
+        a.BlendOpAlpha = 1;
+    }
+    d
+}
+
+fn conditional(dir: &Path, replay: bool, vs: &[u8]) {
+    let ps = signed(CONDITIONAL);
+    for (name, mask, blend, missing) in [
+        ("conditional", 15, false, 10),
+        ("conditional-masked", 5, false, 0),
+        ("conditional-factor", 5, true, 8),
+    ] {
+        let d = conditional_desc(vs, &ps, mask, blend);
+        let p = GraphicsPipeline::new_with_pso_opts(root(), &d, name, true, true, false).unwrap();
+        let ps = p.ps.as_ref().unwrap();
+        assert_eq!(ps.producer, ShaderProducer::NativeDxil);
+        let StageInfo::LinkedFragment { outputs, .. } = ps.reflection.info else {
+            panic!()
+        };
+        assert_eq!(outputs.possibly_unwritten, [0, 0, missing, 0, 0, 0, 0, 0]);
+        assert_eq!(outputs.unspecified_alpha, 0);
+        draw_and_compare(Arc::new(p), Case::Conditional { mask, blend });
+        if !replay {
+            archive_round_trip(&dir.join(name), &d);
+        }
+    }
 }
 
 fn effects(vs: &[u8]) {
@@ -387,6 +440,29 @@ fn draw_and_compare(p: Arc<GraphicsPipeline>, case: Case) {
         for y in 0..N {
             for x in 0..N {
                 let live = x >= 4;
+                if let Case::Conditional { mask, blend } = case {
+                    // Only odd columns store target 2 Y and W. A masked W can
+                    // still weight the nonzero destination in the RGB blend.
+                    let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+                    let odd = x & 1 != 0;
+                    let green = if odd { px + 13.0 } else { 0.0 };
+                    let alpha = if odd { py + 17.0 } else { 0.0 };
+                    let weight = if blend { alpha * 0.5 } else { 0.0 };
+                    let expected = match *slot {
+                        0 => [px, py, if odd { 5.0 } else { 5.0 + px }, 7.0],
+                        2 => [
+                            11.0 + weight,
+                            if mask & 2 == 0 { 0.5 } else { green },
+                            py + weight,
+                            if mask & 8 == 0 { 0.5 } else { alpha },
+                        ],
+                        _ => unreachable!(),
+                    };
+                    let index = (i * size as usize + (y * PITCH) as usize) / 4 + x as usize * 4;
+                    let got = unsafe { std::slice::from_raw_parts(src.add(index), 4) };
+                    assert_eq!(got, expected.map(f32::to_bits), "slot {slot} ({x},{y})");
+                    continue;
+                }
                 if let Case::Pair { blended } = case {
                     let lanes = slot + 1;
                     let index = (i * size as usize + (y * PITCH) as usize) / 2 + x as usize * lanes;
