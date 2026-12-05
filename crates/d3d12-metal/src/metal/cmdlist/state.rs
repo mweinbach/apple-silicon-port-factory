@@ -140,11 +140,16 @@ impl TargetView {
         if r.texture().is_none() {
             return Err("RTV of a buffer is not supported".into());
         }
-        let fmt = desc.map_or(r.mtl_format, |d| crate::format::view_format(d[0], r.mtl_format));
+        let fmt = desc.map_or(r.mtl_format, |d| {
+            crate::format::view_format(d[0], r.mtl_format)
+        });
         let mut v = Self::whole(r, fmt);
-        if r.placed_in.is_some() && r.desc.Format == 26 && desc.is_none_or(|d| {
-            matches!(d[0], 0 | 26) && matches!(d, [_, 4, 0, 0, _, _])
-        }) {
+        if r.native.is_some()
+            && r.placed_in.is_some()
+            && r.desc.Format == 26
+            && desc.is_none_or(|d| matches!(d, [0 | 26, 4, 0, 0, _, _]))
+            && crate::metal::native::native_sampler_layout()
+        {
             v.flags = view_flags::EXACT_RTV_2D;
         }
         let Some(d) = desc else { return Ok(v) };

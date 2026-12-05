@@ -11,8 +11,8 @@ use super::CommandList;
 use crate::metal::clear::{self, Class, ClearValue, FillParams, RectClearParams, TexParams};
 use crate::metal::descriptor::{resolve_uav_for_clear, UavClearLookup};
 use crate::metal::encstats as stats;
-use crate::metal::passtiming as pt;
 use crate::metal::native::{ColorClear, Step};
+use crate::metal::passtiming as pt;
 use crate::metal::pipeline::READS_TEX;
 use crate::metal::resource::{MtlTexture, Resource};
 use crate::types::Rect;
@@ -1316,16 +1316,20 @@ impl CommandList {
         let (tex, level, first_slice) =
             Self::target_texture(v).ok_or("RTV does not reference a texture")?;
         let r = &*(v.resource as *const Resource);
-        if rects.is_empty() && self.predication.is_none()
+        if rects.is_empty()
+            && self.predication.is_none()
             && matches!(self.kind, super::ListType::Direct)
             && v.flags == super::view_flags::EXACT_RTV_2D
-            && v.ty == MTLTextureType::Type2D.0 as u32 && v.format == r.mtl_format.0 as u32
+            && v.ty == MTLTextureType::Type2D.0 as u32
+            && v.format == r.mtl_format.0 as u32
             && (level, v.plane, first_slice, v.slices) == (0, 0, 0, 1)
             && color.iter().all(|v| v.is_finite() && !v.is_subnormal())
         {
-            let clear = self.native_checks.as_ref()
+            let clear = self
+                .native_checks
+                .as_ref()
                 .filter(|p| p.has_direct)
-                .and_then(|p| ColorClear::capture(r, &tex, p.color_start));
+                .and_then(|p| ColorClear::capture(p, r, &tex));
             if let Some(clear) = clear {
                 // Volatile descriptors are resolved at Execute. Make the
                 // requested initialization unconditional on real backing
