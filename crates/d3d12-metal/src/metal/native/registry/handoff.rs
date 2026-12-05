@@ -50,6 +50,14 @@ impl Image {
             .then_some([self.size[0], self.size[1]])
     }
 
+    // These images cannot participate in the compute or requested-clear
+    // rules. Only an observed render write can invalidate a returning Load.
+    pub(in crate::metal::native) fn render_size(self) -> Option<[u32; 2]> {
+        (!self.volume && self.format == 54 && self.size[2] == 1
+            && self.flags == flags::ALLOW_RENDER_TARGET)
+            .then_some([self.size[0], self.size[1]])
+    }
+
     pub(super) fn replaces(self, old: Self) -> bool {
         let expected = if self.volume {
             flags::ALLOW_UNORDERED_ACCESS
@@ -608,6 +616,8 @@ impl Pins {
                 .and_then(Weak::upgrade)
                 .is_some_and(|r| !r.complete.load(Ordering::Acquire))
         });
+        // prepare_depth consumes the ordered contacts across the Execute.
+        self.check_loads()?;
         let depth = self.prepare_depth(queue)?;
         if self.depth_watched() {
             if !complete {
@@ -672,6 +682,7 @@ impl Pins {
                     }
                 }
             }
+            self.prepare_loads()?;
             let lease = Arc::new(Reservation {
                 queue: queue.cloned(),
                 enqueued: AtomicBool::new(false),

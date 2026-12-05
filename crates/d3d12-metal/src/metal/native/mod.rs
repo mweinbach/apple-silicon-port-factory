@@ -34,6 +34,7 @@ mod views;
 
 pub(super) use registry::{native_sampler_layout, BufferAddress, ColorClear, RecordedResource};
 pub(super) use registry::draw_copy;
+pub(super) use registry::render_load;
 #[cfg(target_os = "macos")]
 pub(super) use validate::check_component;
 
@@ -99,6 +100,8 @@ pub(super) struct Plan {
     // Only successfully encoded whole clears may enter this list. These
     // observations never replace ordered Step::Access validation.
     pub(super) encoded_clears: Vec<ClearWrite>,
+    render_draws: Vec<render_load::Draw>,
+    load_point: Option<std::sync::Arc<render_load::Point>>,
     // Feedback for the original command buffer covers only the prefix
     // when a classic temporal pass splits a logical recording.
     pub(super) temporal_passes: usize,

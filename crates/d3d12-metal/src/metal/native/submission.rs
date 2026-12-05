@@ -206,7 +206,7 @@ pub(in crate::metal) fn admit_observed<'a>(
         let live = registry_guard.get_or_init(|| registry().read().unwrap());
         recorded
             .plan
-            .admit_groups(live, &mut hold.pins, &mut pages)
+            .admit_groups(live, &mut hold.pins, &mut pages, cb)
             .map_err(|e| format!("command buffer {i}, {e}"))?;
         admit_rays(&recorded.plan.rays, live, &mut hold.pins, &recorded.ring)
             .map_err(|e| format!("command buffer {i}, {e}"))?;
@@ -245,13 +245,14 @@ pub(in crate::metal) fn admit_observed<'a>(
         join
     });
     for (recording, writes) in claims.recordings.iter().zip(writes) {
-        if let Some(writes) = hold.pins.commit_writes(writes) {
+        if let Some(writes) = hold.pins.commit_writes(writes, claims.recordings.len() == 1 || joined.is_some()) {
             recording.ivars().writes.set(writes).unwrap_or_else(|_| unreachable!("one admission per recording"));
         }
         hold.rays
             .extend(recording.ivars().plan.rays.iter().map(|r| r.completion()));
     }
     claims.accepted = true;
+    hold.pins.publish_loads();
     hold.pins.warn_copy();
     for warning in hold.pins.handoff_warnings.drain(..) {
         log::warn!(target: "d3d", "{warning}");

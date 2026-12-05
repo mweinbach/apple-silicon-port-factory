@@ -18,6 +18,7 @@ mod placement;
 mod projections;
 mod publications;
 mod resize;
+pub(in crate::metal) mod render_load;
 pub mod resource_heap;
 pub mod sampler_heap;
 mod slot_writes;
@@ -250,6 +251,7 @@ pub(super) struct Pins {
     pub(super) handoff_warnings: Vec<String>,
     handoffs: handoff::Publication,
     resizes: Vec<resize::Resize>,
+    loads: render_load::Pending,
     invalidations: invalidation::Pending,
     depth: depth_history::Contacts,
 }

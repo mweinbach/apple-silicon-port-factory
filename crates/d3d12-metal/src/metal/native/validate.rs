@@ -27,6 +27,7 @@ impl Plan {
         live: &'a Registry,
         keep: &mut Pins,
         pages: &mut super::indexed::Cache<'a>,
+        cb: &crate::metal::queue::MtlCommandBuffer,
     ) -> Result<(), String> {
         let mut start = 0;
         let mut input_start = 0;
@@ -36,13 +37,18 @@ impl Plan {
         keep.begin_image_list();
         keep.copy_images.extend(self.copy_images.iter().cloned());
         keep.begin_depth_list(self);
-        let trace_colors = self.steps.iter().any(|s| matches!(s, Step::ColorClear(_)));
+        let point = self.render_load_point(cb);
+        let mut cut = None;
+        let trace_colors = point.is_some() || self.steps.iter().any(|s| matches!(s, Step::ColorClear(_)));
         let trace_images = trace_colors
             || self.steps.iter().any(|s| matches!(s, Step::Group(g) if g.handoff.is_some()));
         let trace_samples = self.steps.iter().any(|s| matches!(s, Step::Group(g)
             if g.handoff.as_ref().is_some_and(|a| a.sample_start.is_some() && a.orders_placements())));
         let mut trace_indirect = (self.checks_indirect_images || trace_samples) && self.rays.is_empty();
         for (ordinal, step) in self.steps.iter().enumerate() {
+            if point.is_some_and(|p| p.at == ordinal) {
+                cut = keep.render_cut();
+            }
             let recorded @ &Group {
                 direct,
                 ref handoff,
@@ -159,6 +165,12 @@ impl Plan {
                 aliases.projection = projection.as_ref().map(super::mip::Selection::new);
                 aliases.inactive = inactive.as_deref().map(super::inactive::Selection::new);
                 for (i, input) in inputs.iter().enumerate() {
+                    if i == 0 {
+                        if let (Some(point), Some(cut)) = (point, cut) {
+                            self.admit_render_load(keep, point, cut, ordinal, input)
+                                .map_err(|e| format!("native descriptor admission: {e}"))?;
+                        }
+                    }
                     input.admit(live, keep, &mut aliases)
                         .map_err(|e| format!("native descriptor admission: {e}"))?;
                     keep.depth_input(self, input_start + i, input);

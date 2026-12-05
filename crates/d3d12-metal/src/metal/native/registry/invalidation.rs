@@ -46,6 +46,7 @@ impl ClearWrite {
 
     pub(in crate::metal) fn eligible(r: &Resource) -> bool {
         r.desc.Dimension == dim::TEXTURE2D
+            && r.desc.Flags != flags::ALLOW_RENDER_TARGET
             && r.native
                 .as_ref()
                 .is_some_and(|reg| reg.owner.history.is_some())
@@ -99,12 +100,14 @@ struct Write {
 enum Operation {
     Clear(&'static str),
     Store(&'static str),
+    RedSample,
 }
 
 impl Operation {
     fn name(self) -> &'static str {
         match self {
             Self::Clear(name) | Self::Store(name) => name,
+            Self::RedSample => "witnessed render write to red",
         }
     }
 }
@@ -295,18 +298,26 @@ pub(super) struct History {
     image: Image,
     state: Mutex<State>,
     tracked: Weak<()>,
+    // Retain the typed parent with the registration, never with a weak
+    // recording. Submission needs the original object for initialization.
+    pub(super) render_target: Option<objc2::rc::Retained<MtlTexture>>,
 }
 
 impl History {
+    pub(super) fn continuous(&self) -> bool {
+        self.tracked.strong_count() != 0
+    }
+
     pub(super) fn capture(r: &Resource) -> Option<Box<Self>> {
         let heap = r.placed_in.as_ref()?;
         let d = r.desc;
         // Volumes track queue contacts for direct growth. A volume
         // contact is never a clear or color invalidation witness.
+        let render = Image::new(d).render_size().is_some() && super::strict_native();
         let (ty, allowed, usage) = match d.Dimension {
             dim::TEXTURE2D
                 if d.DepthOrArraySize == 1
-                    && d.Flags == flags::ALLOW_RENDER_TARGET | flags::ALLOW_UNORDERED_ACCESS =>
+                    && (render || d.Flags == flags::ALLOW_RENDER_TARGET | flags::ALLOW_UNORDERED_ACCESS) =>
             {
                 (MTLTextureType::Type2D, 0x84, MTLTextureUsage::RenderTarget)
             }
@@ -336,14 +347,14 @@ impl History {
             || t.mipmapLevelCount() != 1
             || t.arrayLength() != 1
             || t.sampleCount() != 1
-            || !t
-                .usage()
-                .contains(usage | MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite)
+            || !t.usage().contains(usage | MTLTextureUsage::ShaderRead)
+            || (!render && !t.usage().contains(MTLTextureUsage::ShaderWrite))
         {
             return None;
         }
         Some(Box::new(Self {
             image: Image::new(d),
+            render_target: render.then(|| objc2::Message::retain(t)),
             state: Mutex::default(),
             tracked: if d.Dimension == dim::TEXTURE2D && super::strict_native() {
                 sibling::registration()
@@ -477,6 +488,16 @@ impl Pins {
 
     pub(in crate::metal::native) fn take_writes(&mut self, live: &Registry, plan: &Plan) -> Writes {
         let mut writes = std::mem::take(&mut self.invalidations.writes);
+        for draw in &plan.render_draws {
+            if let Some((owner, witness)) = self.render_witness(draw) {
+                writes.push(Write {
+                    owner: owner.0.clone(),
+                    scope: Scope::Ordinary,
+                    kind: Operation::RedSample,
+                    witness: Some(witness),
+                });
+            }
+        }
         for c in &plan.encoded_clears {
             let Some(o) = c.owner.0.upgrade() else {
                 continue;
@@ -500,7 +521,13 @@ impl Pins {
     pub(in crate::metal::native) fn commit_writes(
         &self,
         mut writes: Writes,
+        all_parts_observed: bool,
     ) -> Option<Arc<ConfirmedWrites>> {
+        // Without a protected join, the feedback covers just this logical
+        // recording. Never count a draw in an incomplete or partially observed batch.
+        if !all_parts_observed || self.invalidations.incomplete {
+            writes.0.retain(|w| w.kind != Operation::RedSample);
+        }
         if self.invalidations.incomplete {
             writes.0.retain(|w| w.scope == Scope::Ordinary);
         }
@@ -586,6 +613,11 @@ impl Pending {
             )));
         }
         let w = old.invalidates(&new, queue, d.scope).ok_or_else(missing)?;
+        if d.after.history.as_ref().unwrap().render_target.is_some()
+            && (w.kind != Operation::RedSample || !w.complete)
+        {
+            return Err(missing());
+        }
         Ok(Some(format!(
             "compatibility placed image reuse of owner {id:#x}. Confirmed {} on non-equivalent owner {:#x} after all prior contacts on this queue (admission {}). Prior contents are invalid. No data inheritance or alias grant",
             w.kind, Arc::as_ptr(&d.before) as usize, w.begin,

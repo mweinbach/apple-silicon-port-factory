@@ -11,6 +11,8 @@ use d3d12_metal::metal::{
 mod guards;
 #[path = "clear_growth/lifetime.rs"]
 mod lifetime;
+#[path = "clear_growth/render_load.rs"]
+mod render_load;
 #[path = "clear_growth/temporal.rs"]
 mod temporal;
 

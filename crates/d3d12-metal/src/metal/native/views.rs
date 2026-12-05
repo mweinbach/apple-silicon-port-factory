@@ -378,7 +378,9 @@ pub(in crate::metal) fn note_texture(
                 && t.width() as u64 == r.desc.Width && t.height() == r.desc.Height as usize
                 && t.depth() == r.desc.depth() as usize && t.mipmapLevelCount() == 1
                 && t.arrayLength() == 1 && t.sampleCount() == 1
-                && t.usage().contains(Usage::ShaderRead | Usage::ShaderWrite)
+                && t.usage().contains(Usage::ShaderRead)
+                && (t.usage().contains(Usage::ShaderWrite)
+                    || (!writable && registry::Image::new(r.desc).render_size().is_some()))
                 && (r.desc.Flags & resource_flags::ALLOW_RENDER_TARGET == 0
                     || t.usage().contains(Usage::RenderTarget)))
                 .then(|| registry::Image::new(r.desc)),

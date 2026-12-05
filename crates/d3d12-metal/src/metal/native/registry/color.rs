@@ -17,7 +17,7 @@ use std::sync::Arc;
 // Both owners are different extents of the same typed RT/UAV.
 // Restrict heap flags to the placement class
 // restrictions compatible with an RT. Exclude shared and custom heaps.
-fn placement(owner: &Arc<Resident>) -> Option<Range> {
+pub(super) fn placement(owner: &Arc<Resident>) -> Option<Range> {
     let p = owner.placement.as_ref()?;
     (p.heap.desc.Properties.Type == heap_type::DEFAULT
         && p.heap.desc.Flags & !(0x4 | 0x80) == 0
@@ -309,11 +309,11 @@ pub(super) struct Read {
     pub(super) range: Range,
     pub(super) size: [u32; 2],
     pub(super) step: usize,
-    register: u32,
-    space: u32,
+    pub(super) register: u32,
+    pub(super) space: u32,
     // Only a plain indirect read may enter the protected resize path.
     // The original direct packed-color decision remains independent.
-    indirect: Option<Image>,
+    pub(super) indirect: Option<Image>,
 }
 
 pub(super) struct Readers {
@@ -375,7 +375,12 @@ impl Pins {
         else {
             return;
         };
-        let Some(size) = image.clear_size(if readers.indirect { *dxgi } else { 26 }) else {
+        let size = if readers.indirect {
+            image.clear_size(*dxgi).or_else(|| image.render_size())
+        } else {
+            image.clear_size(26)
+        };
+        let Some(size) = size else {
             return;
         };
         let Some(range) = placement(owner) else {
