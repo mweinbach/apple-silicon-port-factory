@@ -1,0 +1,89 @@
+use super::*;
+
+const VS: &[u8] = include_bytes!("../fixtures/indexed_draw.checked.dxil");
+const UNSTABLE: &[u8] = include_bytes!("../fixtures/indexed_draw.unstable.dxil");
+const MS: &[u8] = include_bytes!("../fixtures/indexed_draw.ms.dxil");
+const PS: &[u8] = include_bytes!("../fixtures/indexed_draw.ps.dxil");
+const TAIL: &[u8] = include_bytes!("../fixtures/indexed_draw.tail.dxil");
+
+fn layout() -> std::sync::Arc<RootSignature> {
+    root(vec![
+        Param::Constants {
+            shader_register: 0,
+            register_space: 0,
+            num_32bit_values: 4,
+        },
+        Param::DescriptorTable(vec![range(Class::Srv, 0, 1, 0)]),
+        Param::DescriptorTable(vec![DescriptorRange {
+            register_space: 2,
+            ..range(Class::Srv, 0, 65, 2)
+        }]),
+        Param::DescriptorTable(vec![DescriptorRange {
+            register_space: 1,
+            ..range(Class::Srv, 0, 65, 1)
+        }]),
+        Param::DescriptorTable(vec![range(Class::Sampler, 0, 1, 0)]),
+    ])
+}
+
+#[test]
+fn only_repeatable_vertex_lookups_get_a_reporting_entry() {
+    let rs = layout();
+    let opts = CompileOptions::default();
+    for passes in [Passes::NONE, Passes::default()] {
+        for (bytes, expected) in [(VS, true), (UNSTABLE, false)] {
+            let req = CompileRequest::new(bytes, Some(&rs), &opts);
+            let t = translate_with_passes(&req, passes).unwrap();
+            let a = t.access.iter().find(|a| a.space == 2).unwrap();
+            assert!(a.index_value.is_some() && a.root_index.is_none());
+            assert_eq!(a.guarded_raw, expected);
+            assert_eq!(a.indexed_draw, expected.then_some(ShaderStage::Vertex));
+            indexed::check_entry(ShaderStage::Vertex, &t.reflection.info, &t.access).unwrap();
+            let check = indexed::draw::vertex_check_name(&t.reflection.function_name);
+            assert_eq!(t.msl.contains(&check), expected);
+            assert_eq!(t.msl.contains("vertex void pf_vertex_check"), expected);
+            assert!(t.msl.contains("vertex PFOutput pf_vertex_main"));
+        }
+    }
+}
+
+#[test]
+fn terminal_selection_retains_coordinates_without_electing_outputless_pairs() {
+    let rs = layout();
+    let opts = CompileOptions::default();
+    let req = CompileRequest::new(TAIL, Some(&rs), &opts);
+    for passes in [Passes::NONE, Passes::default()] {
+        let t = translate_with_passes(&req, passes).unwrap();
+        assert!(t.msl.contains("pf_output_lane = !quad_is_helper_thread()"));
+        assert!(t.msl.contains("pf_output_lane = false; discard_fragment()"));
+        assert!(t.msl.contains("quad_any(pf_pending)"));
+        assert!(indexed::texture_range(&t.access).unwrap().unwrap().sampled);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires the Xcode macOS and iPhoneOS Metal toolchains"]
+fn offline_indexed_draw_libraries() {
+    use crate::spirv_metal::{MetalTarget, MetalToolchain};
+    let rs = layout();
+    let opts = CompileOptions::default();
+    for target in [
+        MetalTarget::macos(26, 0),
+        MetalTarget::macos(27, 0),
+        MetalTarget::ios(26, 0),
+    ] {
+        let tools = MetalToolchain::discover(target).unwrap();
+        for bytes in [MS, VS, PS, TAIL] {
+            let req = CompileRequest::new(bytes, Some(&rs), &opts);
+            for passes in [Passes::NONE, Passes::default()] {
+                let t = translate_with_passes(&req, passes).unwrap();
+                assert!(indexed::contract(&t.access).unwrap().is_some());
+                let lib = tools
+                    .compile(&t.msl)
+                    .unwrap_or_else(|e| panic!("{target:?} {}: {e}", t.source_entry));
+                assert!(lib.starts_with(b"MTLB"));
+            }
+        }
+    }
+}

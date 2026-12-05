@@ -1395,6 +1395,9 @@ impl CommandList {
         if !compute
             && !mesh
             && !gfx_rov
+            // The checked vertex pair needs a device barrier between
+            // entries for every GPU-expanded command.
+            && !self.gfx.pso.as_ref().is_some_and(|p| p.vertex_check.is_some())
             && (l.needs_expansion(count.is_some()) || pred.is_some())
             && l.vb_offsets.len() <= indirect_icb::MAX_VBO
             && indirect_icb::use_for_expansion(l)?
@@ -2128,15 +2131,17 @@ impl CommandList {
                                 );
                             }
                         }
-                        e.drawIndexedPrimitives_indexType_indexBuffer_indexBufferLength_indirectBuffer(
-                            prim,
-                            f.mtl,
-                            addr,
-                            size as usize,
-                            a,
-                        );
+                        Self::vertex_draw(&e, &p, || {
+                            e.drawIndexedPrimitives_indexType_indexBuffer_indexBufferLength_indirectBuffer(
+                                prim,
+                                f.mtl,
+                                addr,
+                                size as usize,
+                                a,
+                            )
+                        })?;
                     }
-                    None => e.drawPrimitives_indirectBuffer(prim, a),
+                    None => Self::vertex_draw(&e, &p, || e.drawPrimitives_indirectBuffer(prim, a))?,
                 }
             }
         }

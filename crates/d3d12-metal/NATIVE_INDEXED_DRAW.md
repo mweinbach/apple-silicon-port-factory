@@ -39,6 +39,23 @@ have earlier writes, just as a failed dispatch can.
 
 ## Participating lanes
 
+Metal requires a void vertex function for buffer writes. A read-only vertex
+entry can therefore use sparse raw SRVs only when the compiler proves a
+repeatable sequence of checked reads. Selectors and branches that change
+the sequence must come from exact integer inputs and computations. Paths
+that rejoin before the next check may still compute ordinary floating
+outputs. Loops, dependencies on unproved values and effects stay outside
+this vertex proof.
+
+Both entries in the same library use the original body and arguments.
+The first runs without rasterization and reports denied selections. The
+renderer issues the same draw, including the same GPU count, root patches,
+vertex fetches and index offsets, for the rasterizing entry. Vertex barriers
+order the report. A failed check clips all vertices, and the real entry
+also checks each lookup before dereferencing it. The visibility query stays
+bound. Only the rasterizing draw produces samples. The extra device PSO is
+part of the recipe's required archive keys even with lazy ICB creation.
+
 Mesh admission requires independent invocations up to cooperative export.
 A failed lookup exits the invocation body, marks the group and still reaches
 the export barrier. The group publishes no primitives on failure.

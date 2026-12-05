@@ -99,6 +99,36 @@ impl super::GfxState {
 }
 
 impl CommandList {
+    /// Issue the identical command with the same argument table and IA.
+    /// Metal requires the reporting vertex function to return void. Its
+    /// pipeline disables rasterization, so leave the active visibility
+    /// slot alone. Rebinding that slot can reset its accumulated count.
+    pub(super) fn vertex_draw(
+        e: &ProtocolObject<dyn MTL4RenderCommandEncoder>,
+        p: &GraphicsPipeline,
+        issue: impl Fn(),
+    ) -> Result<(), String> {
+        if let Some(check) = &p.vertex_check {
+            let raster = p.active_pso()?;
+            let order = || {
+                e.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(
+                    MTLStages::Vertex,
+                    MTLStages::Vertex,
+                    MTL4VisibilityOptions::Device,
+                )
+            };
+            // Expanded commands share one sticky report. Complete any
+            // earlier read before this write, then publish to rasterization.
+            order();
+            e.setRenderPipelineState(check);
+            issue();
+            order();
+            e.setRenderPipelineState(&raster);
+        }
+        issue();
+        Ok(())
+    }
+
     /// Native fetches require real IA bindings. The reference path can synthesize
     /// a constant zero slot and the indirect expanders can substitute static views
     /// for a null per-command view. Neither is a validated native input contract.
@@ -2057,7 +2087,9 @@ impl CommandList {
         if !self.icb.icb_segs.is_empty()
             && self.batch_targets_compatible()
             && !self.check_batched_draw_uav_hazard(false)
-            && !self.gfx.pso.as_ref().is_some_and(|p| p.ps_uses_rov || p.ordered_route.is_some())
+            && !self.gfx.pso.as_ref().is_some_and(|p| {
+                p.ps_uses_rov || p.ordered_route.is_some() || p.vertex_check.is_some()
+            })
         {
             let (pso, prim, dyn_idx, bind, deferred_meta) =
                 self.begin_draw_batched(None, &args.to_bytes())?;
@@ -2077,8 +2109,8 @@ impl CommandList {
             self.note_pipeline_stats_draw(vertices, instances);
             return Ok(());
         }
-        let (e, _p, prim) = self.begin_draw(None, &args.to_bytes())?;
-        unsafe {
+        let (e, p, prim) = self.begin_draw(None, &args.to_bytes())?;
+        Self::vertex_draw(&e, &p, || unsafe {
             e.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
                 prim,
                 first_vertex as usize,
@@ -2086,7 +2118,7 @@ impl CommandList {
                 instances as usize,
                 first_instance as usize,
             )
-        };
+        })?;
         self.note_pipeline_stats_draw(vertices, instances);
         Ok(())
     }
@@ -2182,7 +2214,9 @@ impl CommandList {
         if !self.icb.icb_segs.is_empty()
             && self.batch_targets_compatible()
             && !self.check_batched_draw_uav_hazard(true)
-            && !self.gfx.pso.as_ref().is_some_and(|p| p.ps_uses_rov || p.ordered_route.is_some())
+            && !self.gfx.pso.as_ref().is_some_and(|p| {
+                p.ps_uses_rov || p.ordered_route.is_some() || p.vertex_check.is_some()
+            })
         {
             let (pso, prim, dyn_idx, bind, deferred_meta) =
                 self.begin_draw_batched(Some(f.ir), &args.to_bytes())?;
@@ -2222,7 +2256,7 @@ impl CommandList {
                 self.gfx.topology
             );
         }
-        unsafe {
+        Self::vertex_draw(&e, &p, || unsafe {
             e.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferLength_instanceCount_baseVertex_baseInstance(
                 prim,
                 indices as usize,
@@ -2233,7 +2267,7 @@ impl CommandList {
                 base_vertex as isize,
                 first_instance as usize,
             )
-        };
+        })?;
         self.note_pipeline_stats_draw(indices, instances);
         Ok(())
     }

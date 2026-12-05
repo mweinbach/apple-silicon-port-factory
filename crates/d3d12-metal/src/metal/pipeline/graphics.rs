@@ -5,6 +5,7 @@ mod geometry;
 mod native;
 mod prepare;
 mod tessellation;
+mod vertex_check;
 
 pub use tessellation::{preflight_native_tessellation, NativeTessellation, TessellationRequests};
 
@@ -423,6 +424,8 @@ pub struct GraphicsPipeline {
     pub ps_hk_profile: Option<HandleKindProfile>,
     /// Native ROV pair with a pulled input layout and per-primitive array indices.
     pub(crate) ordered_route: Option<Box<native::OrderedRoute>>,
+    /// Non-rasterizing companion for a repeatable indexed vertex entry.
+    pub(crate) vertex_check: Option<Retained<MtlRenderPipeline>>,
     /// Present when this pipeline emulates a D3D11/D3D12 geometry shader on a Metal 4
     /// mesh render pipeline (object = VS + linked stage-in, mesh = GS, fragment = PS).
     pub gs_emu: Option<GeometryEmulation>,
@@ -951,6 +954,7 @@ impl GraphicsPipeline {
             vs,
             ps,
             ordered_route: None,
+            vertex_check: None,
             gs_emu: Some(GeometryEmulation {
                 native_fetch,
                 gs,
@@ -1278,6 +1282,7 @@ impl GraphicsPipeline {
             vs,
             ps,
             ordered_route: None,
+            vertex_check: None,
             gs_emu: None,
             tess_emu: Some(emulation),
             icb_desc: None,
@@ -1353,6 +1358,7 @@ impl GraphicsPipeline {
         if with_icb && lazy_icb {
             keys.push(p.icb_key);
         }
+        keys.extend(vertex_check::key(&p.vs, p.primary_key));
         Ok(keys)
     }
 
@@ -1440,6 +1446,7 @@ impl GraphicsPipeline {
             MTL4AlphaToCoverageState::Disabled
         });
         desc.setInputPrimitiveTopology(crate::topology::topology_class(d.topology_type));
+        let vertex_check = vertex_check::build(cache, &vs, &vlib, primary_key, &desc)?;
         let build_tok = lifecycle::begin_build();
         let (pso, build_meta) = cache
             .render_pipeline_with_meta(Some(primary_key), &desc)
@@ -1592,6 +1599,7 @@ impl GraphicsPipeline {
             vs,
             ps,
             ordered_route,
+            vertex_check,
             gs_emu: None,
             tess_emu: None,
             icb_desc,
@@ -2080,6 +2088,7 @@ impl GraphicsPipeline {
             vs: dummy_vs,
             ps: Some(dummy_ps),
             ordered_route: None,
+            vertex_check: None,
             gs_emu: None,
             tess_emu: None,
             icb_desc: None,
@@ -2276,6 +2285,7 @@ impl GraphicsPipeline {
             vs,
             ps: Some(ps),
             ordered_route: None,
+            vertex_check: None,
             gs_emu: None,
             tess_emu: None,
             icb_desc,
