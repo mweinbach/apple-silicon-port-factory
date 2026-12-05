@@ -95,21 +95,26 @@ pub(super) unsafe fn direct(
     create_module: *const c_void,
     create_pipelines: *const c_void,
     has_sets: bool,
+    whole: bool,
 ) -> Result<(DriverAbi, SetWorkgroup), Failure> {
     let owner = image(vk.get_instance_proc_addr as *const c_void)?;
     if image(create_module)? != owner || image(create_pipelines)? != owner {
         return Err(unsupported("direct MSL through loader/layers"));
     }
     let abi = driver_abi(vk)?;
-    if has_sets && abi.argument_buffers {
+    if has_sets && abi.argument_buffers && (!whole || abi.metadata_version != 1) {
         return Err(unsupported("Metal argument buffers (direct descriptors require MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS=0)"));
     }
-    if has_sets || abi.metadata_version != 0 {
+    if has_sets || (whole && abi.metadata_version != 0) {
         let instances = live_instances().lock().unwrap();
         if instances.is_empty()
-            || instances
-                .values()
-                .any(|p| p.shader_abi.as_ref() != Some(&abi))
+            || instances.values().any(|p| match &p.shader_abi {
+                None => true,
+                Some(saved) if whole => saved != &abi,
+                // The legacy path converts its vertex with MoltenVK itself.
+                // It only needs confirmation of discrete descriptors.
+                Some(saved) => saved.argument_buffers,
+            })
         {
             return Err(unsupported(
                 "unconfirmed instance binding mode (layer settings or configuration change)",
