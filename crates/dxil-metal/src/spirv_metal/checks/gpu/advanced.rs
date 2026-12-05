@@ -170,3 +170,144 @@ fn external_vulkan_paired_barycentric_readback() {
 fn unorm(v: f64) -> u8 {
     (255. * v.clamp(0., 1.)).round() as u8
 }
+
+fn derivative_reference(x: usize, y: usize, size: usize, linear: bool) -> [f64; 4] {
+    let value = |x: usize, y: usize| {
+        let coord = |p: usize| p as f64 / (size - 1) as f64 - 0.5;
+        let r = coord(x).hypot(coord(y));
+        let t = (r / 0.7).clamp(0., 1.);
+        ((10. * r).sin() * 0.5 + 0.5) * (1. - t * t * (3. - 2. * t))
+    };
+    let dx = value(x | 1, y) - value(x & !1, y);
+    let dy = if linear {
+        value(x | 2, y) - value(x & !2, y)
+    } else {
+        value(x, y | 1) - value(x, y & !1)
+    };
+    let strength = (10. * dx.hypot(dy)).min(1.);
+    [strength, strength * 0.5, value(x, y) * (1. - strength), 1.]
+}
+
+#[test]
+#[ignore = "requires pinned Vulkan-Samples inputs, Metal 4, Xcode Metal tools and spirv-val"]
+fn external_vulkan_compute_derivative_readback() {
+    let gpu = Gpu::new();
+    for (linear, file, sha) in [
+        (
+            true,
+            "compute_shader_derivatives/slang/derivatives_linear.comp.spv",
+            "e67d1d7e187fe9bf88ca369f26bf892d43a03503cdc1a42199782ed67f4f1005",
+        ),
+        (
+            false,
+            "compute_shader_derivatives/slang/derivatives_quad.comp.spv",
+            "966b746876bf928884f59861c38a6c75ff5973ba7280c82e9dd4f9f9b58464f2",
+        ),
+    ] {
+        let input = pinned_sample(file, sha);
+        let source = ShaderSource::Spirv(&input);
+        let mut bad = spv::words(&input).unwrap();
+        let (at, _, _) = spv::instructions(&bad)
+            .find(|(_, op, w)| *op == Some(spirv::Op::ExecutionMode) && w.len() == 6)
+            .unwrap();
+        bad[at + 3] = 3;
+        bad[at + 4] = 3;
+        assert!(
+            translate_test(ShaderSource::Spirv(&bytes(&bad)), &selected("main"))
+                .unwrap_err()
+                .to_string()
+                .contains("complete quads")
+        );
+        let mut denied = ShaderOptions::default();
+        denied.capabilities.remove(ShaderCapabilities::SUBGROUP);
+        assert!(prepare(source, &denied).is_err());
+        for optimize in [false, true] {
+            let opts = ShaderOptions {
+                optimize,
+                ..Default::default()
+            };
+            assert!(prepare(source, &opts).unwrap().has_extensions());
+            let (lib, shader, t) = gpu.shader(source, &opts);
+            assert_eq!(
+                t.translation()
+                    .msl_source
+                    .matches("metal::quad_broadcast(")
+                    .count(),
+                4
+            );
+            assert!(t.requirements().contains_key("compute_derivatives.v1"));
+            assert!(t.requirements().contains_key("formatless_storage.v1"));
+            assert!(shader
+                .reflection
+                .json
+                .contains(r#""format":null,"sample_type":"Float""#));
+            let r = &t.bindings().resources[0];
+            assert!(r.formatless);
+            for (size, format) in [
+                (16, MTLPixelFormat::RGBA32Float),
+                (12, MTLPixelFormat::RGBA8Unorm),
+            ] {
+                // Launch full groups. At 12x12 the early exits remove only
+                // complete quads in both modes. No partially active quad is
+                // assigned a defined derivative by the reference.
+                let image = image_2d(
+                    &gpu,
+                    format,
+                    size,
+                    MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite,
+                );
+                let table = gpu.table();
+                unsafe {
+                    table.setTexture_atIndex(image.gpuResourceID(), r.slot.index().into());
+                }
+                gpu.grid(
+                    (&lib, &shader.function_name),
+                    &table,
+                    &[],
+                    (extent(2, 2), extent(8, 8)),
+                    &[],
+                    &[&image],
+                );
+                let mut different = 0;
+                let mut pixels = vec![[0u32; 4]; size * size];
+                let stride = if format == MTLPixelFormat::RGBA32Float {
+                    16
+                } else {
+                    4
+                };
+                unsafe {
+                    image.getBytes_bytesPerRow_fromRegion_mipmapLevel(
+                        NonNull::new(pixels.as_mut_ptr()).unwrap().cast(),
+                        size * stride,
+                        square(size),
+                        0,
+                    );
+                }
+                for i in 0..size * size {
+                    let oracle = |mode| derivative_reference(i % size, i / size, size, mode);
+                    let expected = oracle(linear);
+                    if (expected[0] - oracle(!linear)[0]).abs() > 0.05 {
+                        different += 1;
+                    }
+                    for c in 0..4 {
+                        if stride == 16 {
+                            let actual = f32::from_bits(pixels[i][c]) as f64;
+                            assert!(
+                                (actual - expected[c]).abs() < 5e-5,
+                                "{file} pixel {i} channel {c}: {actual} vs {}",
+                                expected[c]
+                            );
+                        } else {
+                            let actual = pixels[i / 4][i % 4].to_le_bytes()[c];
+                            assert!(
+                                actual.abs_diff(unorm(expected[c])) <= 1,
+                                "{file} pixel {i} channel {c}"
+                            );
+                        }
+                    }
+                }
+                assert!(different > size);
+            }
+        }
+    }
+}
