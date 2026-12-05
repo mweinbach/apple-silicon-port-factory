@@ -104,7 +104,7 @@ pub(in crate::metal) struct Resident {
     // old work. The registry lock orders this mark against new admissions.
     api_released: AtomicBool,
     allocation: Retained<ProtocolObject<dyn MTLAllocation>>,
-    explicit: bool,
+    explicit: OnceLock<()>,
     flags: u32,
     placement: Option<placement::Placement>,
     submitted: AtomicBool,
@@ -140,7 +140,7 @@ impl Drop for Resident {
                     d.remove_resident(ProtocolObject::from_ref(&*view.source));
                 }
             }
-            if self.explicit {
+            if self.explicit.get().is_some() {
                 d.remove_resident(&self.allocation);
             }
         }
@@ -327,7 +327,7 @@ pub(in crate::metal) fn register_heap(b: &MtlBuffer, kind: u32, count: u32) {
         base: 0,
         api_released: AtomicBool::new(false),
         allocation: ProtocolObject::from_ref(b).retain(),
-        explicit: true,
+        explicit: OnceLock::from(()),
         flags: 0,
         placement: None,
         transient_depth: OnceLock::new(),
@@ -506,7 +506,7 @@ impl Registration {
             base: r.gpu_va,
             api_released: AtomicBool::new(false),
             allocation: r.allocation().retain(),
-            explicit,
+            explicit: if explicit { OnceLock::from(()) } else { OnceLock::new() },
             flags: r.desc.Flags,
             placement: r.placed_in.as_ref().map(|heap| placement::Placement {
                 heap: heap.clone(),
@@ -552,6 +552,14 @@ impl Registration {
             // before returning its ID to the descriptor writer. The last
             // submission lease removes it together with the parent.
             device().expect("native view pool device").add_resident(source);
+        } else if self.owner.placement.is_some() {
+            // A resident heap suffices for ordinary blits. A pooled copy
+            // of a placed texture's default view can still fail Metal 4
+            // shader validation and lose stores with heap-only membership.
+            // Register its actual source once, until the last GPU lease.
+            self.owner.explicit.get_or_init(|| {
+                device().expect("native view pool device").add_resident(source);
+            });
         }
         self.owner.published.lock().unwrap().insert(
             p.id,

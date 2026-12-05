@@ -1232,11 +1232,13 @@ fn note_rt_uav(desc: &ResourceDesc, t: &MtlTexture, label: &str, placed: bool) {
     }
 }
 
-/// True when a heap-placed texture must also be registered explicitly in
+/// True when a heap-placed texture must be registered explicitly at creation in
 /// `Device::residency` in addition to its already-resident parent `MTLHeap`.
 ///
-/// Metal 4 makes all sub-allocated resources inside a resident `MTLHeap` resident
-/// for shader reads/writes and blit/copy commands, and `Resource::placed_in` holds
+/// A resident `MTLHeap` covers its sub-allocations for ordinary blits and
+/// shader accesses. Independently, publishing a default view in a native
+/// texture view pool registers that exact source (see `Registration::publish`).
+/// `Resource::placed_in` holds
 /// an `Arc<Heap>` keeping the parent heap alive and resident for the resource's
 /// entire lifetime. However, Metal 4's attachment residency validation can reject
 /// placed render-pass attachment textures (`MTLTextureUsage::RenderTarget`, i.e.,
