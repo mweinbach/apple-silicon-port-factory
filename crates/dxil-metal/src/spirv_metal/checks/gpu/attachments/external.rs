@@ -7,7 +7,6 @@ use crate::spirv_metal::extensions::arrays::{
     metal::{Binding, Descriptor},
     DescriptorArrays,
 };
-use crate::spirv_metal::extensions::attachments::REQUIREMENT;
 
 type Float4 = [f32; 4];
 
@@ -44,6 +43,7 @@ struct Scene<'a> {
     opts: ShaderOptions,
     vertex: &'static str,
     instances: usize,
+    ordered_color_access: bool,
     output: Texture,
     views: BTreeMap<(u32, u32), PassView>,
     textures: BTreeMap<u32, Texture>,
@@ -58,6 +58,7 @@ impl<'a> Scene<'a> {
             opts: ShaderOptions::default(),
             vertex,
             instances: 1,
+            ordered_color_access: false,
             output: h.image(F, 1, 1, true),
             views: BTreeMap::new(),
             textures: BTreeMap::new(),
@@ -93,13 +94,16 @@ impl<'a> Scene<'a> {
         )
         .unwrap();
         let mut colors = vec![(0, &self.output, false)];
-        if self.views.is_empty() {
+        let inputs = if self.views.is_empty() {
             assert!(!t.requirements().contains_key(REQUIREMENT));
+            None
         } else {
             let req = authored::requirements(&t);
             assert_eq!(req.inputs.len(), self.views.len());
             let pass = Pass {
                 layers: 1,
+                raster_samples: 1,
+                ordered_color_access: self.ordered_color_access,
                 ordinary_pixel_coordinates: true,
                 views: self.views.clone(),
             };
@@ -109,6 +113,9 @@ impl<'a> Scene<'a> {
                 if let Source::FramebufferColor(slot) = input.source {
                     let tex = &self.textures[&binding];
                     if slot == 0 {
+                        let mut unordered = pass.clone();
+                        unordered.ordered_color_access = false;
+                        assert!(req.check_pass(&unordered).is_err());
                         assert_eq!(tex.gpuResourceID(), self.output.gpuResourceID());
                     } else {
                         colors.push((slot.into(), tex, true));
@@ -120,7 +127,16 @@ impl<'a> Scene<'a> {
                     assert!(req.check_pass(&alias).is_err());
                 }
             }
-        }
+            Some(Inputs {
+                req,
+                pass,
+                textures: self
+                    .textures
+                    .iter()
+                    .map(|(&b, t)| ((0, b), t.clone()))
+                    .collect(),
+            })
+        };
         let (lib, name) = h.library(&t);
         let sd = MTLSamplerDescriptor::new();
         sd.setSupportArgumentBuffers(true);
@@ -140,6 +156,7 @@ impl<'a> Scene<'a> {
             assert_eq!(r.source.space, 0);
             let binding = r.source.slot;
             match r.slot {
+                MetalSlot::Texture(_) if self.views.contains_key(&(0, binding)) => continue,
                 MetalSlot::Texture(i) => {
                     let tex = &self.textures[&binding];
                     unsafe { table.setTexture_atIndex(tex.gpuResourceID(), i.into()) };
@@ -206,6 +223,7 @@ impl<'a> Scene<'a> {
             snapshot = Some(snap);
         }
         h.draw(Draw {
+            inputs,
             vertex: self.vertex,
             fragment: (&lib, &name),
             colors: &colors,
@@ -282,6 +300,7 @@ fn composition_and_ordered_feedback() {
     s.instances = 3;
     s.input(3, 0, Source::StoredColor, h.floats(|_| [0.; 4]));
     s.check(blend, |_| [0., 0., 0.75, 1.]);
+    s.ordered_color_access = true;
     s.input(3, 0, Source::FramebufferColor(0), s.output.clone());
     s.check(blend, |_| [0.03125, 0.125, 0.75, 1.]);
 }
@@ -508,4 +527,45 @@ fn mobile_network() {
 #[ignore = "requires pinned Vulkan-Samples, descriptor array lowering, a physical GPU and spirv-val"]
 fn mobile_network_with_descriptor_array() {
     network(true)
+}
+
+#[test]
+#[ignore = "requires pinned Vulkan-Samples, spirv-val and both iOS Metal SDKs"]
+fn offline_ios_libraries() {
+    for target in [MetalTarget::ios(26, 0), MetalTarget::ios_simulator(26, 0)] {
+        let tools = MetalToolchain::discover(target).unwrap();
+        for &(relative, sha) in SAMPLES {
+            let bytes = pinned_sample(relative, sha);
+            let mut opts = ShaderOptions::default();
+            match relative {
+                "deferred/lighting.frag.spv" => {
+                    opts.input_attachments
+                        .sources
+                        .insert((0, 0), Source::StoredDepth);
+                    opts.constants.insert("1".into(), 1.);
+                }
+                "rasterization_order_attachment_access/glsl/blend.frag.spv" => {
+                    opts.input_attachments
+                        .sources
+                        .insert((0, 3), Source::FramebufferColor(0));
+                }
+                _ => {}
+            }
+            let t = translate(ShaderSource::Spirv(&bytes), &opts, tools.msl_options()).unwrap();
+            let lib = t.compile(&tools).unwrap();
+            target.check_deployment(&lib.metallib).unwrap();
+            if t.requirements().contains_key(REQUIREMENT) {
+                assert_eq!(
+                    Requirements::from_reflection(&lib.reflection).unwrap(),
+                    authored::requirements(&t)
+                );
+            }
+            eprintln!(
+                "offline {:?} {relative} {:032x} {} bytes",
+                target.platform,
+                lib.key,
+                lib.metallib.len()
+            );
+        }
+    }
 }
