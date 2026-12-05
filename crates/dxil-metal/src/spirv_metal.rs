@@ -2,6 +2,8 @@
 #![doc = include_str!("../SPIRV_METAL.md")]
 
 mod bindings;
+#[doc(hidden)]
+pub mod extensions;
 mod frontend;
 mod metadata;
 pub mod opengl;
