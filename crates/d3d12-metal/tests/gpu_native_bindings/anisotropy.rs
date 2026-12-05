@@ -137,6 +137,7 @@ pub(super) fn run(q: &Queue) {
             };
             for row in rows.iter_mut() {
                 row.packed_samplers = None;
+                row.heap_lod_samplers = Box::default();
             }
             let sampler = rows.iter_mut().find(|r| r.class == Class::Sampler).unwrap();
             assert_eq!(sampler.sampler_lod, SamplerLod::Explicit);

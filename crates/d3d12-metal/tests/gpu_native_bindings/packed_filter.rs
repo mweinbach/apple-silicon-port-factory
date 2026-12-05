@@ -478,8 +478,9 @@ fn pairs(q: &Queue) {
             assert_eq!(p.read(q, &l), got);
         }
 
-        // An older stage has no spatial links. Even a single known state
-        // cannot make its precompiled library perform the new filtering.
+        // Older compute libraries lack both spatial links and image
+        // minima. Keeping just the minima would fail plan validation
+        // before the live packed view reaches its compatibility check.
         let mut legacy = ComputePipeline::new(p.rs.clone(), code, "older sample plan").unwrap();
         let shader = Arc::make_mut(&mut legacy.shader);
         let Some(NativeBindings::Dxil(rows)) = &mut shader.native_bindings else {
@@ -487,6 +488,7 @@ fn pairs(q: &Queue) {
         };
         for row in rows {
             row.packed_samplers = None;
+            row.heap_lod_samplers = Box::default();
         }
         p.pso = Arc::new(legacy);
         p.reject(q, &p.record(1), "rebuilt native DXIL library");
