@@ -172,6 +172,7 @@ pub(super) fn recreate(
         Descriptor::NullBufferSrv(_) | Descriptor::NullFixedTextureSrv(_) => {
             return Err("null SRV needs a managed null write".into())
         }
+        Descriptor::NullTextureUav(_) => return Err("null UAV needs a managed null write".into()),
         Descriptor::Buffer {
             resource, origin, ..
         }

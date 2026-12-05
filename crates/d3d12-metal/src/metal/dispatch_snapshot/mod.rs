@@ -2,6 +2,7 @@
 //! runs with PORT_D3D12_DISPATCH_CAPTURE set before device creation. See the
 //! d3d12-replay README for the file contract, CLI and supported subset.
 
+mod array_uav;
 mod capture;
 mod codec;
 mod execute;
@@ -181,6 +182,9 @@ pub enum Descriptor {
     /// Fully captured, explicitly written singleton Texture2D SRV. Keep
     /// the original D3D type even though the Metal entry is all zero.
     NullFixedTextureSrv([u32; 10]),
+    /// Positive null creation at a fixed array UAV selection. Preserve
+    /// the D3D dimension and numeric type even though no resource exists.
+    NullTextureUav([u32; 10]),
     /// Untouched storage in a managed heap. Only executable under a native
     /// guard that faults if any lane actually attempts this load.
     UnwrittenRaw,
@@ -267,7 +271,10 @@ impl Snapshot {
     /// every submission. Indexed omissions also need a successful GPU
     /// report. Keep ordinary execution closed if the layout is malformed.
     pub fn requires_guarded_replay(&self) -> bool {
-        self.requires_indexed_replay() || self.requires_cube_projection().unwrap_or(true)
+        self.requires_indexed_replay()
+            || self.requires_cube_projection().unwrap_or(true)
+            || self.null_texture_uavs() != 0
+            || self.requires_array_uav_projection().unwrap_or(true)
     }
 
     fn requires_indexed_replay(&self) -> bool {

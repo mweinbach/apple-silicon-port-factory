@@ -70,6 +70,13 @@ impl Source {
 }
 
 impl Slot {
+    pub(super) fn array_uav(self) -> bool {
+        self.class == Class::Uav
+            && self.psv_type == 6
+            && self.psv_kind == 7
+            && matches!(self.source, Source::Table { .. })
+    }
+
     fn texture_2d(self) -> bool {
         self.class == Class::Srv
             && self.psv_type == 3
