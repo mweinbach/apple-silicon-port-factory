@@ -1,13 +1,15 @@
 //! Exercise the additional compute read_write formats. Check both decoded
-//! floats and the underlying texels after a load, store and same-lane reload.
+//! channels and the underlying texels after a load, store and same-lane reload.
 use super::*;
 use objc2_metal::{MTLDevice, MTLReadWriteTextureTier as Tier};
 
 const CS: &[u8] = include_bytes!("../fixtures/packed_rw.cs.dxil");
+#[path = "packed/mips.rs"]
+mod mips;
+#[path = "packed/pairs.rs"]
+mod pairs;
 #[path = "packed/split.rs"]
 mod split;
-#[path = "packed/volume.rs"]
-mod volume;
 
 fn pack(r: u32, g: u32, b: u32) -> u32 {
     r | (g << 11) | (b << 22)
@@ -37,7 +39,7 @@ fn native() {
     if cached && !instrumented {
         dxil_metal::pso_cache::run_archive_only(|| run(&q, true));
         assert_eq!(cache.stats().compiles, 0);
-        assert!(cache.stats().archive_hits >= 3);
+        assert!(cache.stats().archive_hits >= 9);
     } else {
         run(&q, true);
         if !instrumented {
@@ -47,7 +49,7 @@ fn native() {
     if cached {
         let shaders = ShaderPipeline::global().unwrap().stats();
         assert_eq!(shaders.compiles, 0);
-        assert!(shaders.disk_hits >= 3);
+        assert!(shaders.disk_hits >= 9);
         eprintln!("{} shader disk hits, zero conversions", shaders.disk_hits);
     }
     eprintln!("{:?}", cache.stats());
@@ -65,8 +67,9 @@ pub(super) fn run(q: &Queue, native: bool) {
     for format in [26, 16, 34] {
         split::run(q, native, format, false);
         split::run(q, native, format, true);
-        volume::run(q, native, format);
+        mips::float_volume(q, native, format);
     }
+    pairs::run(q, native);
 }
 
 fn verified() -> bool {
@@ -117,7 +120,7 @@ fn placed_overlap(q: &Queue, list: &CommandList, d: ResourceDesc, dst: usize, sr
                 },
                 ..Default::default()
             },
-            "overlapping float UAVs",
+            "overlapping typed UAVs",
         )
         .unwrap(),
     );

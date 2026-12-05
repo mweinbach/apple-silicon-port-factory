@@ -1,14 +1,35 @@
-//! One D3D volume mip spans every W plane. Exercise two fixed elements
-//! of an HLSL UAV array, including a nonzero mip and a whole allocation.
+//! Exercise fixed slots of an HLSL UAV array on a nonzero mip and a whole
+//! allocation. Both shapes use the same row offsets, sized for the volume.
 use super::*;
 use descriptor::resource_heap as tracked;
 use dxil_metal::native::NativeBindings;
 
 const SHADER: &[u8] = include_bytes!("../../fixtures/packed_volume.cs.dxil");
 const FLAGS: u32 = resource_flags::ALLOW_UNORDERED_ACCESS | resource_flags::ALLOW_RENDER_TARGET;
-const ROW: usize = 64;
-const WORDS: usize = 42 * ROW;
-const REPORT: usize = 24 * 12 + 1;
+pub(super) const ROW: usize = 64;
+pub(super) const WORDS: usize = 42 * ROW;
+pub(super) const REPORT: usize = 24 * 12 + 1;
+pub(super) type Expected = ([u32; WORDS], [u32; WORDS], [u32; REPORT]);
+
+// Row ranges for the largest case are 0..28, 28..34, 34..35 and 36..42.
+// Keep every footprint aligned to 512 bytes.
+const MIP_ONE: usize = 28;
+pub(super) const GUIDE: usize = 34;
+const WHOLE: usize = 36;
+
+pub(super) fn output_rows(subview: bool) -> (usize, usize) {
+    if subview {
+        (MIP_ONE, WHOLE)
+    } else {
+        (WHOLE, MIP_ONE)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Shape {
+    Plane,
+    Volume,
+}
 
 fn volume(format: u32, chain: bool, flags: u32) -> Resource {
     let (w, h, d, levels) = if chain { (8, 4, 7, 3) } else { (4, 2, 3, 1) };
@@ -33,7 +54,33 @@ fn volume(format: u32, chain: bool, flags: u32) -> Resource {
     .unwrap()
 }
 
-pub(super) fn run(q: &Queue, native: bool, format: u32) {
+pub(super) fn float_volume(q: &Queue, native: bool, format: u32) {
+    run(q, native, Shape::Volume, format, SHADER, 9, |subview| {
+        oracle(format, subview)
+    });
+}
+
+pub(super) fn run(
+    q: &Queue,
+    native: bool,
+    shape: Shape,
+    format: u32,
+    shader: &[u8],
+    component: u32,
+    oracle: impl Fn(bool) -> Expected,
+) {
+    let (dimension, parent_depth, depth) = match shape {
+        Shape::Plane => (4, 1, 1),
+        Shape::Volume => (8, 7, 3),
+    };
+    let whole_image = |format, flags| match shape {
+        Shape::Plane => texture(format, 1, 1, flags),
+        Shape::Volume => volume(format, false, flags),
+    };
+    let view = |mip, count| match shape {
+        Shape::Plane => desc(&[format, 4, mip, 0]),
+        Shape::Volume => desc(&[format, 8, mip, 0, count]),
+    };
     let rs = signature(
         vec![
             Param::DescriptorTable(vec![
@@ -44,7 +91,7 @@ pub(super) fn run(q: &Queue, native: bool, format: u32) {
         ],
         vec![],
     );
-    let p = Arc::new(ComputePipeline::new(rs.clone(), SHADER, "packed volume").unwrap());
+    let p = Arc::new(ComputePipeline::new(rs.clone(), shader, "typed mip views").unwrap());
     if native {
         assert_eq!(p.shader.producer, ShaderProducer::NativeDxil);
         let Some(NativeBindings::Dxil(rows)) = &p.shader.native_bindings else {
@@ -57,62 +104,55 @@ pub(super) fn run(q: &Queue, native: bool, format: u32) {
                 .unwrap();
             // Constant selections of the declared array become individual slots.
             assert_eq!((a.count, a.texel_load, a.write), (Some(1), load, store));
+            assert_eq!(a.kind.texture_component(), Some(component));
             assert!(a.needs_texture_read_write(rows));
         }
     } else {
         assert_eq!(p.shader.producer, ShaderProducer::Msc);
     }
     for subview in [false, true] {
-        let chain = volume(format, true, FLAGS);
-        let whole = volume(format, false, FLAGS);
+        let chain = match shape {
+            Shape::Plane => chain(format),
+            Shape::Volume => volume(format, true, FLAGS),
+        };
+        let whole = whole_image(format, FLAGS);
         let (dst, mip, rw, rw_mip) = if subview {
             (&chain, 1, &whole, 0)
         } else {
             (&whole, 0, &chain, 1)
         };
         let copies = [
-            (&chain, 0, 0, 8, 4, 7),
-            (&chain, 1, 28, 4, 2, 3),
-            (&chain, 2, 34, 2, 1, 1),
-            (&whole, 0, 36, 4, 2, 3),
+            (&chain, 0, 0, 8, 4, parent_depth),
+            (&chain, 1, MIP_ONE, 4, 2, depth),
+            (&chain, 2, GUIDE, 2, 1, 1),
+            (&whole, 0, WHOLE, 4, 2, depth),
         ]
         .map(|(r, level, row, w, h, depth)| {
             (
                 r,
                 level,
                 PlacedFootprint {
-                    offset: row * 256,
+                    offset: row as u64 * 256,
                     format,
                     depth,
                     ..footprint(w, h)
                 },
             )
         });
-        let (input, expected, report) = oracle(format, subview);
+        let (input, expected, report) = oracle(subview);
         let up = buffer(&input);
         let down = buffer(&[GUARD; WORDS]);
         let result = buffer(&[GUARD; REPORT]);
-        let heap = tracked::new(4, true, "packed volume slots").unwrap();
-        let saved = tracked::new(1, false, "full volume mip").unwrap();
+        let heap = tracked::new(4, true, "typed mip slots").unwrap();
+        let saved = tracked::new(1, false, "exact mip").unwrap();
         let slot = |i: usize| heap.cpu_base + i * size_of::<Entry>();
-        let guide = desc(&[format, 8, 0x1688, 0, 2, 1]);
+        let guide = desc(&[format, dimension, 0x1688, 0, 2, 1]);
         unsafe {
             tracked::write_srv(slot(0), Some(&chain), Some(&guide)).unwrap();
-            tracked::write_uav(
-                saved.cpu_base,
-                Some(dst),
-                None,
-                Some(&desc(&[format, 8, mip, 0, u32::MAX])),
-            )
-            .unwrap();
+            tracked::write_uav(saved.cpu_base, Some(dst), None, Some(&view(mip, u32::MAX)))
+                .unwrap();
             tracked::copy(slot(1), saved.cpu_base, 1);
-            tracked::write_uav(
-                slot(2),
-                Some(rw),
-                None,
-                Some(&desc(&[format, 8, rw_mip, 0, 3])),
-            )
-            .unwrap();
+            tracked::write_uav(slot(2), Some(rw), None, Some(&view(rw_mip, depth))).unwrap();
             tracked::write_uav(slot(3), Some(&chain), None, None).unwrap();
         }
         let alloc = CommandAllocator::new(ListType::Direct).unwrap();
@@ -133,7 +173,7 @@ pub(super) fn run(q: &Queue, native: bool, format: u32) {
         list.compute_root.set_root_signature(rs.clone()).unwrap();
         list.compute_root.set_table(0, heap.gpu_base).unwrap();
         list.compute_root.set_descriptor(1, result.gpu_va).unwrap();
-        list.dispatch(1, 1, 3).unwrap();
+        list.dispatch(1, 1, depth).unwrap();
         list.barrier();
         for (r, level, fp) in copies {
             list.copy_texture_region(
@@ -150,27 +190,73 @@ pub(super) fn run(q: &Queue, native: bool, format: u32) {
             continue;
         }
         if native {
-            // These W ranges all encode the same Metal ID. None describes
-            // the retained full-depth mip (depth three, including at mip one).
-            for (first, count) in [(1, u32::MAX), (0, 0), (0, 2), (0, 7), (u32::MAX, 2)] {
-                let bad = desc(&[format, 8, mip, first, count]);
-                unsafe { tracked::write_uav(slot(1), Some(dst), None, Some(&bad)).unwrap() };
-                rejected(q, &list, "partial 3D UAV W range");
-            }
+            let wrong_dimension = match shape {
+                Shape::Plane => {
+                    let bad = desc(&[format, 4, mip, 1]);
+                    unsafe { tracked::write_uav(slot(1), Some(dst), None, Some(&bad)).unwrap() };
+                    rejected(q, &list, "unsupported UAV plane");
+                    8
+                }
+                Shape::Volume => {
+                    // These ranges encode the same Metal ID. None covers the selected mip.
+                    for (first, count) in [(1, u32::MAX), (0, 0), (0, 2), (0, 7), (u32::MAX, 2)] {
+                        let bad = desc(&[format, 8, mip, first, count]);
+                        unsafe {
+                            tracked::write_uav(slot(1), Some(dst), None, Some(&bad)).unwrap()
+                        };
+                        rejected(q, &list, "partial 3D UAV W range");
+                    }
+                    4
+                }
+            };
             for bad in [
-                desc(&[format, 8, dst.desc.mip_levels(), 0, 1]),
-                desc(&[format, 8, u32::MAX, 0, 1]),
-                desc(&[format, 4, mip, 0]),
+                view(dst.desc.mip_levels(), 1),
+                view(u32::MAX, 1),
+                desc(&[format, wrong_dimension, mip, 0, 1]),
             ] {
                 assert!(
                     unsafe { tracked::write_uav(slot(1), Some(dst), None, Some(&bad)) }.is_err()
                 );
                 rejected(q, &list, "descriptor creation failed");
             }
-            let readonly = volume(format, false, 0);
+            // Both numeric families qualify on this device, but exchanging
+            // the final float and integer slots must still fail.
+            let wrong = whole_image(if component == 5 { 35 } else { 36 }, FLAGS);
+            unsafe { tracked::write_uav(slot(1), Some(&wrong), None, None).unwrap() };
+            rejected(q, &list, "incompatible numeric format");
+            let parent_format = match format {
+                16 | 17 => Some(15),
+                34..=36 => Some(33),
+                49 | 50 => Some(48),
+                _ => None,
+            };
+            if let Some(parent_format) = parent_format {
+                // Allow Metal to create the reinterpretation so this tests
+                // the D3D allocation proof at submission.
+                let typeless = Resource::new_committed(
+                    &ResourceDesc {
+                        Format: parent_format,
+                        ..whole.desc
+                    },
+                    &HeapProperties {
+                        Type: heap_type::DEFAULT,
+                        ..Default::default()
+                    },
+                    objc2_metal::MTLTextureUsage::PixelFormatView,
+                    "typeless parent",
+                )
+                .unwrap();
+                unsafe {
+                    tracked::write_uav(slot(1), Some(&typeless), None, Some(&view(0, depth)))
+                        .unwrap()
+                };
+                let name = d3d12_metal::format::info(format).name;
+                rejected(q, &list, &format!("unverified {name}"));
+            }
+            let readonly = whole_image(format, 0);
             unsafe { tracked::write_uav(slot(1), Some(&readonly), None, None).unwrap() };
             rejected(q, &list, "not a writable single-mip UAV");
-            let stale = volume(format, false, FLAGS);
+            let stale = whole_image(format, FLAGS);
             unsafe { tracked::write_uav(slot(1), Some(&stale), None, None).unwrap() };
             stale.retire_native_access();
             rejected(q, &list, "released before submission");
@@ -182,7 +268,7 @@ pub(super) fn run(q: &Queue, native: bool, format: u32) {
             rejected(q, &list, "incompatible overlapping texture mip");
             unsafe {
                 tracked::copy(slot(1), saved.cpu_base, 1);
-                let overlap = desc(&[format, 8, 0x1688, 0, 0, mip + 1]);
+                let overlap = desc(&[format, dimension, 0x1688, 0, 0, mip + 1]);
                 tracked::write_srv(slot(0), Some(dst), Some(&overlap)).unwrap();
             }
             rejected(q, &list, "incompatible overlapping texture mip");
@@ -196,7 +282,9 @@ pub(super) fn run(q: &Queue, native: bool, format: u32) {
         assert_eq!(read::<REPORT>(&result), report);
         let got = read::<WORDS>(&down);
         for (_, level, fp) in copies {
-            let n = fp.width as usize * if format == 16 { 2 } else { 1 };
+            let row_bytes = fp.width * d3d12_metal::format::info(format).bytes;
+            assert_eq!(row_bytes % 4, 0);
+            let n = (row_bytes / 4) as usize;
             for y in 0..(fp.height * fp.depth) as usize {
                 let i = fp.offset as usize / 4 + y * ROW;
                 assert_eq!(
@@ -206,15 +294,17 @@ pub(super) fn run(q: &Queue, native: bool, format: u32) {
                 );
             }
         }
-        eprintln!("volume passed, format {format}, destination mip {mip}");
+        eprintln!(
+            "{shape:?} passed, format {format}, component {component}, destination mip {mip}"
+        );
     }
 }
 
-fn oracle(format: u32, subview: bool) -> ([u32; WORDS], [u32; WORDS], [u32; REPORT]) {
-    let (dst, rw) = if subview { (28, 36) } else { (36, 28) };
+fn oracle(format: u32, subview: bool) -> Expected {
+    let (dst, rw) = output_rows(subview);
     let mut input = [0x12345678; WORDS];
     let mut report = [GUARD; REPORT];
-    input[34 * ROW] = match format {
+    input[GUIDE * ROW] = match format {
         26 => 0x3c0,
         16 => 1f32.to_bits(),
         34 => rg16(0x3c00, 0),
