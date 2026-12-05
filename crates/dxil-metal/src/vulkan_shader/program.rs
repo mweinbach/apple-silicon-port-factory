@@ -5,10 +5,19 @@
 //! must never be sent to the ordinary Vulkan module bridge on its own.
 
 use super::{instructions, Failure};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 pub use spirv::ExecutionModel;
 use spirv::Op;
 use std::collections::BTreeSet;
+
+#[cfg(feature = "metal")]
+mod device;
+mod group;
+mod translate;
+#[cfg(feature = "metal")]
+pub use device::{check_functions, link, load_library};
+pub use group::{Group, Input};
+pub use translate::translate;
 
 /// A Vulkan-validated original module and the entry requested by the caller.
 /// Graph entries have no SPIR-V execution model. Specialization pairs hold
@@ -21,7 +30,7 @@ pub struct Stage<'a> {
     pub specialization: &'a [(u32, u32)],
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FunctionKind {
     Vertex,
@@ -33,7 +42,8 @@ pub enum FunctionKind {
     Intersection,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Function {
     pub name: String,
     pub kind: FunctionKind,
@@ -46,6 +56,33 @@ pub struct Translation {
     pub msl: String,
     pub functions: Vec<Function>,
     pub interface: serde_json::Value,
+}
+
+fn check_names(functions: &[Function]) -> Result<(), Failure> {
+    if functions.is_empty() {
+        return Err(Failure::Invalid("program has no exported functions".into()));
+    }
+    let mut names = BTreeSet::new();
+    for f in functions {
+        if f.name.is_empty() || f.name.contains('\0') || !names.insert(&f.name) {
+            return Err(Failure::Invalid(format!(
+                "invalid or duplicate Metal export {:?}",
+                f.name
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn check_interface(interface: &serde_json::Value) -> Result<(), Failure> {
+    let valid = interface
+        .get("schema")
+        .and_then(|s| s.as_str())
+        .is_some_and(|name| !name.trim().is_empty());
+    if !valid {
+        return Err(Failure::Invalid("missing program interface schema".into()));
+    }
+    Ok(())
 }
 
 /// Enumerate by instruction, including ARM graph programs without an

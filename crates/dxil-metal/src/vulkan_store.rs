@@ -33,7 +33,8 @@ fn invalid(reason: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason.to_string())
 }
 
-fn digest(bytes: &[u8]) -> String {
+/// Lowercase SHA-256 used for original modules, libraries and inventories.
+pub fn digest(bytes: &[u8]) -> String {
     use std::fmt::Write;
     let mut out = String::with_capacity(64);
     for byte in crate::air_tbuf::sha256(bytes) {
@@ -42,7 +43,7 @@ fn digest(bytes: &[u8]) -> String {
     out
 }
 
-fn check_digest(id: &str) -> io::Result<()> {
+pub(crate) fn check_digest(id: &str) -> io::Result<()> {
     if id.len() != 64
         || !id
             .bytes()
