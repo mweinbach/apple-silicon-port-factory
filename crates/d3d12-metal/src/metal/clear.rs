@@ -835,6 +835,7 @@ kernel void port_diag_tex_scan_2d_b2(
 /// written out (no MSL macros: template commas break preprocessor argument lists).
 pub fn source() -> String {
     let mut s = SRC_HEAD.to_string();
+    s.push_str(include_str!("image_handoff.metal"));
     for (cls, t, val) in [("f", "float", "p.f"), ("u", "uint", "p.u"), ("i", "int", "as_type<int4>(p.u)")] {
         for (name, tex, coord) in [
             ("1d", "texture1d", "x"),
@@ -875,6 +876,7 @@ pub type MtlDepthStencil = ProtocolObject<dyn MTLDepthStencilState>;
 struct Kernels {
     lib: Result<Retained<ProtocolObject<dyn MTLLibrary>>, String>,
     compute: Result<HashMap<String, Retained<MtlComputePso>>, String>,
+    handoff: OnceLock<Result<Option<[Retained<MtlComputePso>; 2]>, String>>,
     fast_compute: std::sync::Mutex<HashMap<String, Retained<MtlComputePso>>>,
     rtv_pso: std::sync::Mutex<HashMap<(usize, usize), Retained<MtlRenderPso>>>,
     dsv_pso: std::sync::Mutex<HashMap<(usize, usize), Retained<MtlRenderPso>>>,
@@ -961,12 +963,31 @@ fn kernels() -> &'static Kernels {
         Kernels {
             lib,
             compute,
+            handoff: OnceLock::new(),
             fast_compute: std::sync::Mutex::new(HashMap::new()),
             rtv_pso: std::sync::Mutex::new(HashMap::new()),
             dsv_pso: std::sync::Mutex::new(HashMap::new()),
             dsv_dss: std::sync::Mutex::new(HashMap::new()),
         }
     })
+}
+
+/// Legacy sealed libraries can lack both entries. In that case keep all
+/// ordinary operations available and decline the optional handoff proof.
+pub(super) fn handoff_kernels() -> Result<Option<&'static [Retained<MtlComputePso>; 2]>, String> {
+    let k = kernels();
+    k.handoff.get_or_init(|| {
+        let lib = k.lib.as_ref().map_err(Clone::clone)?;
+        let names = lib.functionNames();
+        let entries = ["port_check_image_origin_v1", "port_discard_image_2d_v1"];
+        if dxil_metal::pso_cache::utility_library_path().is_some()
+            && entries.iter().all(|n| !names.containsObject(&objc2_foundation::NSString::from_str(n)))
+        {
+            return Ok(None);
+        }
+        let [origin, discard] = entries.map(|n| super::pipeline::compute_pipeline_from_function(lib, n));
+        Ok(Some([origin?, discard?]))
+    }).as_ref().map(Option::as_ref).map_err(Clone::clone)
 }
 
 /// Capture or verify the ordinary and pinned clear descriptors, then the
@@ -981,6 +1002,7 @@ pub fn prewarm_compute_variants() -> Result<usize, String> {
     // DXR and indirect compute each use their normal dispatch descriptors.
     // Indirect render expanders also require the live formats and sample count.
     Ok(ordinary.len() * 2
+        + handoff_kernels()?.map_or(0, |p| p.len())
         + crate::rt::kernels::prewarm_bundled()?
         + super::indirect::utility::prewarm_compute()?)
 }
