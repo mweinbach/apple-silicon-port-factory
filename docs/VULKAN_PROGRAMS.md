@@ -85,6 +85,37 @@ The list also exercises incomplete or incompatible inputs. Build stops on a
 failed selected group and never silently substitutes a companion. File names
 do not establish identity or validity.
 
+### Select ray records explicitly
+
+Ray programs normally assign records by stage order. For a custom shader
+binding table add `ray_groups` to that program. Its `miss` and `callable`
+arrays contain zero-based stage indices. Each `hit` entry has `closest`,
+`any` and `intersection` indices or explicit nulls. Stage zero must be ray
+generation. Records can share stages. The table travels with the request
+through export, lookup and reproduction.
+
+The [zero-hit example](../crates/dxil-metal/examples/vulkan-coverage/samples-zero-hit.json)
+selects the original reflection ray generator and primary miss. Its one
+triangle hit record explicitly has three nulls. Traversal can still hit.
+On a hit the shader keeps its incoming payload. A miss executes the selected
+miss body. Leaving out the table does **not** request this behavior.
+
+```sh
+zero=crates/dxil-metal/examples/vulkan-coverage/samples-zero-hit.json
+"$tool" build "$SHADERS" --programs "$zero" --spirv-val "$validator" \
+  --target macos-26.0 --out "$work/zero"
+"$tool" verify "$work/zero" --link
+cargo build --locked -p dxil-metal --example vulkan_ray --target aarch64-apple-darwin
+PORT_SHADER_BACKEND=cache-only target/aarch64-apple-darwin/debug/examples/vulkan_ray \
+  replay-zero-hit "$work/zero"
+```
+
+This independent composition tests the ray generator under ordinary Vulkan
+validation. Keep it separate from the original reflection program. The
+original closest-hit stage requires scalar block layout. See the
+[ray host contract](../crates/dxil-metal/src/vulkan_shader/program/ray/README.md)
+for scene, record and launch requirements.
+
 ## Use a verified library in a Metal host
 
 [Package](../crates/dxil-metal/src/vulkan_store/programs.rs) holds the verified

@@ -11,7 +11,7 @@ use dxil_metal::{
     cache::run_cache_only,
     spirv_metal::MetalToolchain,
     vulkan_shader::{
-        program::{self, Group, Input, Stage},
+        program::{self, Group, Input},
         Failure,
     },
 };
@@ -83,7 +83,10 @@ impl Programs {
                     out.selected
                         .extend(group.stages.iter().map(|i| i.sha256.clone()));
                     if let [i] = group.stages.as_slice() {
-                        if i.specialization.is_empty() && group.validate().is_ok() {
+                        if group.ray_groups.is_none()
+                            && i.specialization.is_empty()
+                            && group.validate().is_ok()
+                        {
                             out.singletons
                                 .insert((i.sha256.clone(), i.model, i.entry.clone()));
                         }
@@ -114,6 +117,7 @@ impl Programs {
             let key = (digest.to_owned(), p.execution_model, p.name.clone());
             if !self.singletons.contains(&key) {
                 let group = Group {
+                    ray_groups: None,
                     label: format!("{} {:?} ({digest})", p.model, p.name),
                     stages: vec![Input {
                         sha256: key.0,
@@ -148,23 +152,9 @@ impl Programs {
             if row.inputs.status != Status::Passed {
                 continue;
             }
-            let stages = row
+            let translation = row
                 .group
-                .stages
-                .iter()
-                .map(|i| {
-                    Ok(Stage {
-                        words: self
-                            .words
-                            .get(&i.sha256)
-                            .ok_or_else(|| Failure::Compiler("lost validated input".into()))?,
-                        model: i.execution_model()?,
-                        entry: &i.entry,
-                        specialization: &i.specialization,
-                    })
-                })
-                .collect::<Result<Vec<_>, Failure>>();
-            let translation = stages.and_then(|stages| program::translate(&stages));
+                .translate(|id| self.words.get(id).map(Vec::as_slice));
             let t = match translation {
                 Ok(t) => t,
                 // A group can be invalid even when each original passes

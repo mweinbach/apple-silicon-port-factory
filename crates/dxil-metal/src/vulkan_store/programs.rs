@@ -10,7 +10,7 @@ use super::{
 };
 use crate::{
     spirv_metal::{normalize_spirv_le, MetalTarget, MetalToolchain},
-    vulkan_shader::program::{self, Function, FunctionKind, Group, Stage},
+    vulkan_shader::program::{self, Function, FunctionKind, Group},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -86,6 +86,10 @@ fn check_library(target: MetalTarget, program: &Program, bytes: &[u8]) -> io::Re
     }
     program::check_names(&program.functions).map_err(invalid)?;
     program::check_interface(&program.interface).map_err(invalid)?;
+    program
+        .request
+        .check_ray_interface(&program.interface, &program.functions)
+        .map_err(invalid)?;
     let expected = program
         .functions
         .iter()
@@ -126,6 +130,7 @@ pub fn single(raw: &[u8]) -> io::Result<Group> {
     }
     let (model, entry) = entries.pop().unwrap();
     Ok(Group {
+        ray_groups: None,
         label: "main".into(),
         stages: vec![program::Input {
             sha256: digest(raw),
@@ -187,19 +192,8 @@ impl Package {
         let mut compiled = BTreeMap::new();
         let mut libraries = BTreeMap::new();
         for group in groups {
-            let stages = group
-                .stages
-                .iter()
-                .map(|s| {
-                    Ok(Stage {
-                        words: &modules[&s.sha256],
-                        entry: &s.entry,
-                        model: s.execution_model().map_err(invalid)?,
-                        specialization: &s.specialization,
-                    })
-                })
-                .collect::<io::Result<Vec<_>>>()?;
-            let t = program::translate(&stages)
+            let t = group
+                .translate(|id| modules.get(id).map(Vec::as_slice))
                 .map_err(|e| invalid(format!("{}: {e}", group.label)))?;
             let src = digest(t.msl.as_bytes());
             if !compiled.contains_key(&src) {

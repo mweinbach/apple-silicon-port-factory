@@ -47,12 +47,24 @@ fn ensure(ok: bool, s: impl Into<String>) -> Result<()> {
 
 /// A hit table record. An intersection stage selects AABB geometry.
 /// Indices refer to the original stage slice, starting at zero.
+/// Three explicit nulls select a zero shader group for triangles.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HitGroup {
+    #[serde(deserialize_with = "record_index")]
     pub closest: Option<usize>,
+    #[serde(deserialize_with = "record_index")]
     pub any: Option<usize>,
+    #[serde(deserialize_with = "record_index")]
     pub intersection: Option<usize>,
+}
+
+// A missing field must not silently opt into skipping a shader. The exported
+// interface has always serialized all three keys, including unused stages.
+fn record_index<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<usize>, D::Error> {
+    Option::deserialize(d)
 }
 
 /// A fixed shader binding table. The first input is ray generation. Repeated
@@ -70,15 +82,18 @@ pub struct Groups {
 /// hit. Use [translate_groups] for shared stages or omitted closest-hit.
 /// A lone self-contained non-raygen stage uses the invocation buffer ABI.
 pub fn translate(stages: &[Stage<'_>]) -> Result<Translation> {
-    if let [stage] = stages {
-        if stage.model != Some(RayGenerationKHR) {
-            return compile(stages, None);
-        }
+    let groups = positional_groups(&stages.iter().map(|s| s.model).collect::<Vec<_>>())?;
+    compile(stages, groups.as_ref())
+}
+
+pub(crate) fn positional_groups(models: &[Option<Model>]) -> Result<Option<Groups>> {
+    if models.len() == 1 && models[0] != Some(RayGenerationKHR) {
+        return Ok(None);
     }
     let mut groups = Groups::default();
     let mut i = 1;
-    while i < stages.len() {
-        match stages[i].model {
+    while i < models.len() {
+        match models[i] {
             Some(MissKHR) => groups.miss.push(i),
             Some(CallableKHR) => groups.callable.push(i),
             Some(ClosestHitKHR) => {
@@ -86,11 +101,11 @@ pub fn translate(stages: &[Stage<'_>]) -> Result<Translation> {
                     closest: Some(i),
                     ..Default::default()
                 };
-                if stages.get(i + 1).and_then(|s| s.model) == Some(AnyHitKHR) {
+                if models.get(i + 1) == Some(&Some(AnyHitKHR)) {
                     i += 1;
                     h.any = Some(i);
                 }
-                if stages.get(i + 1).and_then(|s| s.model) == Some(IntersectionKHR) {
+                if models.get(i + 1) == Some(&Some(IntersectionKHR)) {
                     i += 1;
                     h.intersection = Some(i);
                 }
@@ -104,7 +119,7 @@ pub fn translate(stages: &[Stage<'_>]) -> Result<Translation> {
         }
         i += 1;
     }
-    translate_groups(stages, &groups)
+    Ok(Some(groups))
 }
 
 pub fn translate_groups(stages: &[Stage<'_>], groups: &Groups) -> Result<Translation> {

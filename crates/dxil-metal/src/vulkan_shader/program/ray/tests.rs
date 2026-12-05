@@ -224,6 +224,33 @@ fn refuses_group_roles_and_indices_that_cannot_link() {
         .is_some());
     assert!(translate(&[miss, ray]).is_err());
     assert!(translate(&[ray, ray]).is_err());
+    let explicit = Groups {
+        miss: vec![1, 1],
+        hit: vec![HitGroup::default()],
+        callable: vec![],
+    };
+    // No call in this entry can consume even the explicitly supplied records.
+    assert!(translate_groups(&[ray, miss], &explicit).is_err());
+    let mut request = super::super::Group {
+        label: "self-contained ray".into(),
+        stages: vec![super::super::Input {
+            sha256: "0".repeat(64),
+            model: Some(RayGenerationKHR as u32),
+            entry: ray.entry.into(),
+            specialization: vec![],
+        }],
+        ray_groups: None,
+    };
+    request
+        .check_ray_interface(&t.interface, &t.functions)
+        .unwrap();
+    request.ray_groups = Some(explicit);
+    assert!(request
+        .check_ray_interface(&t.interface, &t.functions)
+        .is_err());
+    for incomplete in ["{}", r#"{"closest":null,"any":null}"#] {
+        assert!(serde_json::from_str::<HitGroup>(incomplete).is_err());
+    }
     for groups in [
         Groups::default(), // unreferenced module
         Groups {

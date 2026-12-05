@@ -209,6 +209,9 @@ struct Program {
 pub fn run() {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
+        [cmd, package] if cmd == "replay-zero-hit" => {
+            samples::zero_hit(Path::new(package));
+        }
         [cmd, root, out, validator] if cmd == "samples" => {
             fs::create_dir_all(out).unwrap();
             let tools = MetalToolchain::discover(MetalTarget::macos(26, 0)).unwrap();
@@ -284,7 +287,7 @@ pub fn run() {
             println!("verified {count} libraries");
         }
         _ => panic!(
-            "samples SHADERS OUT SPIRV_VAL | authored SPV_DIR OUT SPIRV_VAL | replay OUT [PREFIX]"
+            "samples SHADERS OUT SPIRV_VAL | authored SPV_DIR OUT SPIRV_VAL | replay OUT [PREFIX] | replay-zero-hit PACKAGE"
         ),
     }
 }

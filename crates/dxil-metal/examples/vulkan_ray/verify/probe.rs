@@ -56,6 +56,21 @@ pub fn build(root: &Path, out: &Path, validator: &str, tools: &MetalToolchain) {
         ray::translate(&triangle).unwrap(),
         tools,
     );
+    // The caller selects one triangle record with all shader slots unused.
+    // Still require an actual record and preserve every incoming payload word.
+    let no_hit_shader = [stages[0], stages[1], stages[5]];
+    assert!(ray::translate(&no_hit_shader).is_err());
+    let zero = ray::Groups {
+        miss: vec![1],
+        hit: vec![ray::HitGroup::default()],
+        callable: vec![2],
+    };
+    save(
+        out,
+        "probe-zero",
+        ray::translate_groups(&no_hit_shader, &zero).unwrap(),
+        tools,
+    );
     let groups = ray::Groups {
         miss: vec![1, 1],
         hit: vec![
@@ -119,10 +134,10 @@ pub fn check(gpu: &Gpu, p: &Program, name: &str) {
         "probe-depth" => return depth(gpu, p),
         "probe-mixed" => return mixed(gpu, p),
         "probe-any" | "probe-call" => return single(gpu, p, name),
-        "probe-triangle" | "probe-box" | "probe-records" => {}
+        "probe-zero" | "probe-triangle" | "probe-box" | "probe-records" => {}
         _ => panic!("unknown control {name}"),
     }
-    let boxes = name != "probe-triangle";
+    let boxes = name != "probe-triangle" && name != "probe-zero";
     let repeated = name == "probe-records";
     let scene = gpu.scene(boxes, false, 0., 9);
     let opaque = gpu.scene(boxes, true, 0., 9);
@@ -210,6 +225,14 @@ pub fn check(gpu: &Gpu, p: &Program, name: &str) {
     run(&scene, 0, 1, 0, 0., 9., 0, 0, 0, Some(miss));
     run(&scene, 0, 0x15a, 9, 0., 9., 0, 0, 0, None);
     run(&scene, 0, 0x5a, 0, 0., 9., 0, 9, 0, None);
+    if name == "probe-zero" {
+        // Two real hits leave (13,5,7,11) intact before the callable adds
+        // its record bias and lane index. The masked miss above still runs.
+        for s in [&scene, &opaque] {
+            run(s, 0, 0x5a, 0, 0., 9., 0, 0, 0, Some([0, 5, 7, 11]));
+        }
+        return;
+    }
     if repeated {
         run(
             &scene,

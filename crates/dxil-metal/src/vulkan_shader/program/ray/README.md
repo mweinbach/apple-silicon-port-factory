@@ -34,6 +34,16 @@ Respect the source pipeline's own recursion and stack limits too.
 | `translate(&[stage])` for an independent non-raygen stage | The host provides one invocation frame per thread. | A kernel that executes that body and preserves its incoming state. Stages needing traversal, deferred execution, callable dispatch or reported intersections require a complete group. |
 | `translate(&[raygen])` | The entry makes no calls that need other records. | A normal ray launch. |
 
+The portable [program request](../../../../../../docs/VULKAN_PROGRAMS.md#select-ray-records-explicitly)
+also accepts `ray_groups`. Three explicit nulls in one hit record select a
+triangle group without hit shaders. This corresponds to a
+[zero shader group](https://docs.vulkan.org/spec/latest/chapters/raytracing.html#shader-binding-table)
+for triangle traversal. An accepted hit still suppresses the miss shader.
+There is no closest-hit invocation to overwrite the payload. The table
+must still contain the indexed record. Positional grouping never invents
+one for a missing stage. The example host exercises this arrangement with
+the original reflection generator and primary miss under a separate label.
+
 Keep the returned MSL, `functions` and JSON `interface` together during
 offline production. Compile MSL 4 with safe math and contraction disabled.
 The kit's `MetalToolchain::discover(MetalTarget::macos(26, 0))` supplies
@@ -249,11 +259,12 @@ of seeded miss fields independently. The reorder binaries initialize
 that color and their miss pixels are checked. The position-fetch HLSL
 normal path normalizes a zero vector and earns no position-fetch proof.
 
-The replay checks 52 offline libraries on the physical Apple M3 Ultra.
+The replay checks 53 offline libraries on the physical Apple M3 Ultra.
 They comprise 28 independent originals, 11 same-directory groups, one
-explicit composition, five specialization variants and seven authored
+explicit composition, five specialization variants and eight authored
 programs. The authored cases cover procedural reporting, any-hit exits
-through helpers, payload effects, callable recursion, repeated records,
+through helpers, nonzero payload preservation on a zero hit record,
+callable recursion, repeated records,
 geometry stride, instance identity, facing, masks, opacity, endpoints,
 mixed triangle and box traversal, and explicit failures. Floating-point
 comparisons use an absolute tolerance of 0.0002 where needed. Integer

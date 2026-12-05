@@ -1,7 +1,7 @@
 //! Source identities shared by offline builds and coverage. Stages are ordered
 //! because some hosts assign records by position, e.g. a ray miss table.
 
-use super::{ExecutionModel, Failure};
+use super::{ray, ExecutionModel, Failure, Stage, Translation};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeSet;
 
@@ -10,6 +10,10 @@ use std::collections::BTreeSet;
 pub struct Group {
     pub label: String,
     pub stages: Vec<Input>,
+    /// Explicit ray shader binding table, including shared or unused records.
+    /// Omission preserves the original positional convention.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ray_groups: Option<ray::Groups>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -64,8 +68,40 @@ impl Group {
             }
             check_constants(&input.specialization)?;
         }
-        self.link_model()?;
+        let model = self.link_model()?;
+        if self.ray_groups.is_some()
+            && (model != Some(ExecutionModel::RayGenerationKHR)
+                || self.stages[0].execution_model()? != Some(ExecutionModel::RayGenerationKHR))
+        {
+            return Err(Failure::Invalid(
+                "ray_groups requires ray generation first".into(),
+            ));
+        }
         Ok(())
+    }
+
+    /// Resolve by the SHA-256 of each original. The caller verifies the digest
+    /// and Vulkan validity before supplying its native-endian words.
+    pub fn translate<'a>(
+        &self,
+        mut words: impl FnMut(&str) -> Option<&'a [u32]>,
+    ) -> Result<Translation, Failure> {
+        self.validate()?;
+        let stages = self
+            .stages
+            .iter()
+            .map(|i| {
+                Ok(Stage {
+                    words: words(&i.sha256).ok_or_else(|| {
+                        Failure::Invalid(format!("missing validated input {}", i.sha256))
+                    })?,
+                    model: i.execution_model()?,
+                    entry: &i.entry,
+                    specialization: &i.specialization,
+                })
+            })
+            .collect::<Result<Vec<_>, Failure>>()?;
+        super::translate::translate_with_records(&stages, self.ray_groups.as_ref())
     }
 
     pub fn link_model(&self) -> Result<Option<ExecutionModel>, Failure> {
@@ -75,6 +111,57 @@ impl Group {
             .map(Input::execution_model)
             .collect::<Result<Vec<_>, _>>()?;
         select(models.into_iter())
+    }
+
+    // The function name commits to the emitted ray interface. On replay,
+    // also bind that interface to the requested stage order and record table.
+    pub(crate) fn check_ray_interface(
+        &self,
+        interface: &serde_json::Value,
+        functions: &[super::Function],
+    ) -> Result<(), Failure> {
+        use ExecutionModel::*;
+        let is_ray = matches!(
+            self.link_model()?,
+            Some(
+                RayGenerationKHR
+                    | MissKHR
+                    | ClosestHitKHR
+                    | AnyHitKHR
+                    | IntersectionKHR
+                    | CallableKHR
+            )
+        );
+        if !is_ray && interface["schema"] != ray::SCHEMA {
+            return Ok(());
+        }
+        let plan = ray::Interface::decode(interface, functions)?;
+        let models = self
+            .stages
+            .iter()
+            .map(Input::execution_model)
+            .collect::<Result<Vec<_>, _>>()?;
+        let expected = match &self.ray_groups {
+            Some(groups) => Some(groups.clone()),
+            None => ray::positional_groups(&models)?,
+        };
+        if !is_ray
+            || plan.groups != expected
+            || plan.stages.len() != self.stages.len()
+            || self.stages.iter().zip(&plan.stages).any(|(input, stage)| {
+                input.model != Some(stage.model)
+                    || input.entry != stage.entry
+                    || input
+                        .specialization
+                        .iter()
+                        .any(|(id, bits)| stage.specialization.get(id) != Some(bits))
+            })
+        {
+            return Err(Failure::Invalid(
+                "ray stage or record table mismatch".into(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -104,7 +191,13 @@ mod tests {
         let mut group = Group {
             label: "linked".into(),
             stages: vec![input.clone()],
+            ray_groups: None,
         };
+        let positional = serde_json::to_value(&group).unwrap();
+        assert!(positional.get("ray_groups").is_none());
+        group.ray_groups = Some(ray::Groups::default());
+        assert!(group.validate().is_err());
+        group.ray_groups = None;
         input.model = Some(3);
         group.stages.push(input);
         group.validate().unwrap();

@@ -77,7 +77,7 @@ if isolated /usr/bin/xcrun --version >"$work/tool-denied.log" 2>&1; then
 fi
 grep -q 'Operation not permitted' "$work/tool-denied.log"
 isolated "$PWD/vulkan_ray" replay "$PWD" 2>"$work/metal.stderr" | tee "$work/readback.log"
-grep -qx 'verified 52 libraries' "$work/readback.log"
+grep -qx 'verified 53 libraries' "$work/readback.log"
 grep -q 'Metal API Validation Enabled' "$work/metal.stderr"
 grep -q 'Metal GPU Validation Enabled' "$work/metal.stderr"
 awk '/Metal (API|GPU) Validation Enabled$/ {next} NF {print; bad=1} END {exit bad}' "$work/metal.stderr"

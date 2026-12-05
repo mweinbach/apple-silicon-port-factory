@@ -13,6 +13,71 @@ const BARY: [f32; 3] = [0.1875, 0.3125, 0.5];
 const CUSTOM: u32 = 2;
 const SELECTED: usize = 19;
 
+/// Separate dispatch using the original reflection raygen and primary miss.
+/// The caller supplies one explicit zero triangle record. A hit preserves the
+/// initial black payload through the bounded loop. A miss writes gray once.
+pub fn zero_hit(root: &Path) {
+    let [request]: [program::Group; 1] =
+        serde_json::from_str(include_str!("../../vulkan-coverage/samples-zero-hit.json")).unwrap();
+    let package = dxil_metal::vulkan_store::programs::Package::open(root).unwrap();
+    let mut absent = request.clone();
+    absent.ray_groups = None;
+    assert!(package.lookup(&absent).is_err());
+    let (record, _) = package.lookup(&request).unwrap();
+    let gpu = Gpu::new();
+    let library = package.load(&gpu.d, &request).unwrap();
+    let functions: [Function; 1] = record.functions.clone().try_into().unwrap();
+    let interface = record.interface.clone();
+    let p = Program {
+        pipeline: ray::pipeline(&gpu.d, &library, &functions, &interface).unwrap(),
+        plan: ray::Interface::decode(&interface, &functions).unwrap(),
+        functions,
+        interface,
+    };
+    assert_eq!(p.plan.groups, request.ray_groups);
+    assert_eq!(p.plan.record_min_bytes, [0; 3]);
+    let cam = gpu.buffer(&camera(0, 0));
+    for (x, center_hit) in [(0.5, true), (100., false)] {
+        let scene = gpu.scene(false, true, x, CUSTOM);
+        let output = gpu.texture(4, GUARD, true);
+        let bindings = p
+            .plan
+            .bindings
+            .iter()
+            .map(|b| match (b.kind, b.set, b.binding) {
+                (Kind::Scene, Some(0), Some(0)) => R::Scene {
+                    top: &scene.top,
+                    bases: &[0],
+                    has_boxes: false,
+                    has_position_data: true,
+                },
+                (Kind::StorageImage, Some(0), Some(1)) => R::Images(vec![&output]),
+                (Kind::Uniform, Some(0), Some(2)) => R::Buffer(View::whole(&cam)),
+                _ => panic!("unexpected reflection binding {b:?}"),
+            })
+            .collect();
+        gpu.dispatch(
+            &p,
+            Some(&scene),
+            ray::Launch {
+                grid: [3, 1, 1],
+                bindings,
+                physical: vec![],
+                records: vec![],
+                invocations: None,
+            },
+        )
+        .unwrap();
+        let actual = pixels(&output);
+        let gray = [0.3, 0.3, 0.3, 0.];
+        close(&actual[0], &gray);
+        close(&actual[1], if center_hit { &[0.; 4] } else { &gray });
+        close(&actual[2], &gray);
+        assert_eq!(actual[3], GUARD);
+        println!("zero triangle record, translation {x}, pixels {actual:?}");
+    }
+}
+
 fn camera(mode: u32, hint: u32) -> [u32; 35] {
     let mut w = [0; 35];
     for i in [0, 5, 10, 15, 21, 26, 31] {

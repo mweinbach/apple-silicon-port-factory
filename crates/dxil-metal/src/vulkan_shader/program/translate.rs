@@ -8,6 +8,13 @@ use crate::{spirv_metal as sm, ShaderStage};
 /// names its required host interface. Always pass the whole set to the backend
 /// so that no companion stage can be silently omitted.
 pub fn translate(stages: &[Stage<'_>]) -> Result<Translation, Failure> {
+    translate_with_records(stages, None)
+}
+
+pub(super) fn translate_with_records(
+    stages: &[Stage<'_>],
+    records: Option<&super::ray::Groups>,
+) -> Result<Translation, Failure> {
     for stage in stages {
         group::check_constants(stage.specialization)?;
         if !entries(stage.words)?
@@ -33,7 +40,10 @@ pub fn translate(stages: &[Stage<'_>]) -> Result<Translation, Failure> {
                 | ExecutionModel::CallableKHR,
             ),
             _,
-        ) => super::ray::translate(stages),
+        ) => match records {
+            Some(groups) => super::ray::translate_groups(stages, groups),
+            None => super::ray::translate(stages),
+        },
         (Some(ExecutionModel::TaskEXT | ExecutionModel::MeshEXT), _) => {
             super::mesh::translate(stages)
         }

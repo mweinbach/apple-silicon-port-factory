@@ -444,10 +444,9 @@ impl Interface {
                     ensure(!positions, "position fetch requires a triangle-only scene")?;
                     size = entries[i].record_size()?;
                 }
-                ensure(
-                    h.closest.is_some() || h.any.is_some() || h.intersection.is_some(),
-                    "empty hit group",
-                )?;
+                // An explicit zero shader group still occupies a real record.
+                // Traversal accepts triangle hits and leaves the payload intact.
+                // The positional API never invents this record for a missing hit.
                 for (id, model) in [(h.any, AnyHitKHR), (h.closest, ClosestHitKHR)] {
                     let Some(i) = id else { continue };
                     mark(i, model)?;
