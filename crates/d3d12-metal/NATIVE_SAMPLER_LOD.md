@@ -122,16 +122,18 @@ view retains its separate D3D result. An ordinary sampler without an instruction
 minimum still selects an available mip. Comparison instructions with a
 per-instruction minimum remain unsupported.
 
-An integral [resource minimum](NATIVE_VIEW_LOD.md) belongs to the
+A [resource minimum](NATIVE_VIEW_LOD.md) belongs to the
 image. Fixed table and direct heap samples can share a sampler across
-images with different minima. For eligible fragment samples the compiler records all
+images with different minima. For eligible samples the compiler records all
 sampler rows used with each image. The queue checks the final views and
 samplers. The shader applies each image's own minimum before splitting
 the filter across levels. A fixed table can privately adjust the minimum
 for the first visible mip. A direct heap requires a matching 2D or 2D
-array view starting at mip zero. Older entries without those links still
-reject a nonzero minimum on the heap path. A separate legacy check can
-raise the minimum on a private copy of an exclusive table sampler.
+array view starting at mip zero. Fractional minima require a library that
+preserves the floating request separately from physical tap endpoints.
+Older entries without sampler links still reject a nonzero minimum on
+the heap path. A separate legacy check can raise the minimum on a
+private copy of an exclusive table sampler to an integral resource floor.
 
 ## Slots and compatibility
 
