@@ -256,10 +256,12 @@ zero compiles. The same sampling windows and shared-machine limitations
 apply. These are still long frame intervals.
 
 In Spider-Man 2 a development player reached the city, swung between
-buildings and landed in traffic. It completed the 4,225-frame route
-with 3,277 disk shader hits, zero shader builds, 3,235 device archive
-hits and 48 device builds. This run allowed compilation and had no
-diagnostic patches. The same controller inputs can produce different
+buildings and landed in traffic. Two builds completed the 4,225-frame
+route without diagnostic patches. The first loaded 3,277 shaders from
+disk and reused 3,235 archived pipelines. The build with the additional
+fragment read checks loaded 3,221 shaders and reused 3,177 archived
+pipelines. Each run allowed compilation, built zero shaders and built
+48 device pipelines. The same controller inputs can produce different
 camera paths and resolution changes. Other runs stopped at descriptor
 or placement checks. One successful route cannot establish that all
 those paths work.
@@ -487,8 +489,18 @@ of write matters.
   both clear descriptors, the actual submission, successful completion
   and the resulting write history. We did not read back those pixels.
   Two other clears in a rejected submission established no writes.
-* A [returning R16_FLOAT attachment](NATIVE_RENDER_LOAD.md) can request a load even though
-  another image at the same address has invalidated its contents.
+* A [fragment shader](NATIVE_PLACED_FRAGMENT_CLEAR.md) can also sample
+  a packed color image before a whole render-target clear replaces it.
+  In a city trace two draws bound the same image at t32. A request to
+  clear a larger image at that placement stopped the submission. The
+  renderer now checks the issued draw, its linked stages and the final
+  whole view. It orders the actual clear after the possible read. A
+  controlled draw with an empty scissor passed no samples and left its
+  output intact. The clear still had to run. Neither a binding nor a
+  later clear establishes the values returned by an earlier sample.
+* A [returning R16_FLOAT attachment](NATIVE_RENDER_LOAD.md) can request
+  a load even though another image at the same address has invalidated
+  its contents.
   For a narrowly checked direct triangle, the renderer can count
   passing samples. It checks that the original shaders and draw state
   require a red write for a passing sample. A positive count proves
@@ -498,8 +510,12 @@ of write matters.
   the returning image, the renderer can choose zero for its unspecified
   contents at an ordered temporal pass boundary. It issues an actual
   clear before the original load, warns and protects the larger placement
-  in either resize direction. A possible indirect read alone supplies
-  no such proof.
+  in either resize direction. Two instrumented city runs each grew
+  from 484 × 272 to 528 × 296 and shrank back. For all four switches
+  we joined the last use of the returning image to a later witnessed
+  write, the initialization before the load and successful completion
+  of all three parts. The traces do not establish which pixels changed
+  or how many groups the intervening indirect dispatch launched.
 * A [conditional store](../../crates/d3d12-metal/NATIVE_IMAGE_WITNESS.md)
   may skip most of the image. The renderer can initialize discarded
   storage to transparent black for a fresh target or one whose contents
