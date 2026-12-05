@@ -1,7 +1,7 @@
 // D3D11.3 §§3.2.4.1, 7.18.5–11 and 7.18.16. Apple9 can round
 // RG11B10Float spatial samples at half precision. Read the actual mapped
-// view and do every spatial and mip blend in float. Never fetch an unused
-// neighbor, including at exact mip and texel centers.
+// view, round each spatial result once and blend mips in float. Never
+// fetch an unused neighbor, including at exact mip and texel centers.
 inline float4 pf_mapped_color(uint mask) {
     return float4((uint4(mask) >> uint4(0, 1, 2, 3)) & 1u);
 }
@@ -44,15 +44,15 @@ inline int pf_address(int i, int n, uint mode) {
     return clamp(i, 0, n - 1);
 }
 
-struct PFAxis { int2 p; float f; };
+struct PFAxis { int2 p; uint f; };
 inline PFAxis pf_axis(float u, int n, int offset, uint encoded, bool linear) {
     uint mode = (encoded & 7u) ^ 3u;
     int fixed = pf_fixed_texel(u, n, mode, linear);
     int i = (fixed >> 8) + offset;
-    float f = linear ? float(fixed & 255) * (1.0f / 256.0f) : 0.0f;
+    uint f = linear ? uint(fixed & 255) : 0u;
     int a = pf_address(i, n, mode);
-    int b = f == 0.0f ? a : pf_address(i + 1, n, mode);
-    return {int2(a, b), a == b ? 0.0f : f};
+    int b = f == 0u ? a : pf_address(i + 1, n, mode);
+    return {int2(a, b), a == b ? 0u : f};
 }
 
 template<class Read>
@@ -60,24 +60,28 @@ inline float4 pf_packed_spatial(float3 uv, int3 extent, int3 offset, uint axes,
                                 uint state, bool linear, float4 border, Read read_texel) {
     PFAxis x = pf_axis(uv.x, extent.x, offset.x, state >> 2, linear);
     PFAxis y = axes >= 2u ? pf_axis(uv.y, extent.y, offset.y, state >> 5, linear)
-                          : PFAxis{int2(0), 0.0f};
+                          : PFAxis{int2(0), 0u};
     PFAxis z = axes == 3u ? pf_axis(uv.z, extent.z, offset.z, state >> 8, linear)
-                          : PFAxis{int2(0), 0.0f};
-    float4 volume;
-    for (uint k = 0; k <= uint(z.f != 0.0f); ++k) {
-        float4 plane;
-        for (uint j = 0; j <= uint(y.f != 0.0f); ++j) {
-            float4 row;
-            for (uint i = 0; i <= uint(x.f != 0.0f); ++i) {
+                          : PFAxis{int2(0), 0u};
+    if ((x.f | y.f | z.f) == 0u) {
+        int3 p(x.p.x, y.p.x, z.p.x);
+        return any(p < 0) ? border : read_texel(uint3(p));
+    }
+    // Inactive and collapsed axes contribute weight 256 to one tap.
+    // Each tap weight has denominator 2^24. Texel units add 20 bits.
+    PFPackedSum sum = {};
+    for (uint k = 0; k <= uint(z.f != 0u); ++k) {
+        uint wz = k ? z.f : 256u - z.f;
+        for (uint j = 0; j <= uint(y.f != 0u); ++j) {
+            uint wyz = wz * (j ? y.f : 256u - y.f);
+            for (uint i = 0; i <= uint(x.f != 0u); ++i) {
                 int3 p(x.p[i], y.p[j], z.p[k]);
                 float4 t = any(p < 0) ? border : read_texel(uint3(p));
-                row = i == 0 ? t : pf_weighted(row, t, x.f);
+                pf_packed_add(sum, t, wyz * (i ? x.f : 256u - x.f));
             }
-            plane = j == 0 ? row : pf_weighted(plane, row, y.f);
         }
-        volume = k == 0 ? plane : pf_weighted(volume, plane, z.f);
     }
-    return volume;
+    return pf_packed_result(sum, 0x1p-44f);
 }
 
 // Integer reads bypass hardware sampler clamps. Keep their original
