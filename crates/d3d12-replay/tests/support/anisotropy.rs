@@ -9,6 +9,7 @@ pub enum Case {
     Levels,
     Gradients,
     Null,
+    Half,
 }
 
 const NULL_2D: [u32; 10] = [87, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0];
@@ -19,6 +20,7 @@ impl Case {
             "levels" => Self::Levels,
             "gradients" => Self::Gradients,
             "null" => Self::Null,
+            "half" => Self::Half,
             "table" | "static" => Self::Unbiased,
             _ => panic!("unrecognized anisotropy case {name}"),
         }
@@ -29,6 +31,7 @@ impl Case {
             Self::Unbiased | Self::Null => (8, 0.),
             Self::Levels => (8, -0.5),
             Self::Gradients => (2, -0.5),
+            Self::Half => (1, 0.),
         }
     }
 
@@ -41,6 +44,13 @@ impl Case {
             Self::Levels => postimage(&[10., 10.5, 10.75, 13.]),
             Self::Gradients => postimage(&[10., 0., 10.75, 13., 11.5, 0., 0., 0.]),
             Self::Null => postimage(&[0.; 8]),
+            Self::Half => {
+                // Every reachable level has even width. Its two center
+                // columns are adjacent halves. With a 1:1 limit the
+                // explicit gradient reaches mip three, identified by G.
+                let m = 0.500244140625;
+                postimage(&[m, 10., m, m, m, 13., 0., 1.])
+            }
         }
     }
 
@@ -84,7 +94,7 @@ pub fn record(immutable: bool, case: Case) -> Result<(), String> {
             Height: 16,
             DepthOrArraySize: 1,
             MipLevels: 5,
-            Format: 2,
+            Format: if case == Case::Half { 34 } else { 2 },
             SampleCount: 1,
             ..Default::default()
         },
@@ -96,8 +106,16 @@ pub fn record(immutable: bool, case: Case) -> Result<(), String> {
         let f = level.footprint;
         for y in 0..f.height {
             for x in 0..f.width {
-                let i = f.offset as usize + (y * f.row_pitch + x * 16) as usize;
-                data[i..i + 4].copy_from_slice(&(10. + mip as f32).to_le_bytes());
+                let row = f.offset as usize + (y * f.row_pitch) as usize;
+                if case == Case::Half {
+                    let i = row + x as usize * 4;
+                    data[i..i + 2].copy_from_slice(&(0x3800u16 + (x & 1) as u16).to_le_bytes());
+                    data[i + 2..i + 4]
+                        .copy_from_slice(&(0x4900u16 + mip as u16 * 128).to_le_bytes());
+                } else {
+                    let i = row + x as usize * 16;
+                    data[i..i + 4].copy_from_slice(&(10. + mip as f32).to_le_bytes());
+                }
             }
         }
     }
@@ -119,7 +137,10 @@ pub fn record(immutable: bool, case: Case) -> Result<(), String> {
         write(
             &heap,
             0,
-            views::srv_entry(Some(&tex), Some(&words(&[2, 4, 0x1688, 0, 0, 5])))?,
+            views::srv_entry(
+                Some(&tex),
+                Some(&words(&[tex.desc.Format, 4, 0x1688, 0, 0, 5])),
+            )?,
         );
         heap
     };
@@ -220,10 +241,33 @@ pub fn verify(s: &Snapshot, case: Case) {
     let unbiased = match case {
         Case::Levels => postimage(&[10., 11., 11.25, 13.]),
         Case::Gradients => postimage(&[10., 0., 11.25, 13., 12., 0., 0., 0.]),
-        Case::Unbiased | Case::Null => expected.clone(),
+        Case::Unbiased | Case::Null | Case::Half => expected.clone(),
     };
     let matches_capture = case.matches_capture(s);
-    if !matches_capture {
+    if case == Case::Half {
+        // The reference implementation can round back to storage
+        // precision. Retain its real postimage and compare it strictly.
+        assert_eq!(&output.after[4..8], &10f32.to_le_bytes());
+        assert_eq!(&output.after[32..], &[0x53; 32]);
+        let mut tagged = s.clone();
+        let metadata = tagged
+            .bindings
+            .iter_mut()
+            .find_map(|b| match b {
+                Binding::Table {
+                    descriptor: Descriptor::Texture { metadata, .. },
+                    ..
+                } => Some(metadata),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(*metadata, 0);
+        // Even the correct private word cannot come from the file.
+        *metadata =
+            dxil_metal::native_dxil::packed_filter::half_image(34, [2, 3, 4, 5]).unwrap() << 32;
+        assert!(tagged.validate().unwrap_err().contains("texture view"));
+        assert!(tagged.encode().is_err());
+    } else if !matches_capture {
         for (op, range) in [("levels", 0..16), ("gradients", 16..64)] {
             if output.after[range.clone()] != expected[range.clone()] {
                 assert_eq!(output.after[range.clone()], unbiased[range]);
@@ -286,7 +330,9 @@ pub fn verify(s: &Snapshot, case: Case) {
             d[word] = value;
             other
         };
-        let wrong = if case == Case::Unbiased {
+        let wrong = if case == Case::Half {
+            replace(0, 0)
+        } else if case == Case::Unbiased {
             replace(5, 1)
         } else {
             replace(4, 0)
@@ -294,10 +340,10 @@ pub fn verify(s: &Snapshot, case: Case) {
         let control = Runner::new(&wrong).unwrap();
         let actual = control.readback_native(&shader).unwrap();
         assert_ne!(actual[out], expected);
-        if case != Case::Unbiased {
-            assert_eq!(actual[out], unbiased);
-        } else {
-            assert!(!control.reference().unwrap().passed());
+        match case {
+            Case::Half => assert_eq!(&actual[out][..4], &0.5f32.to_le_bytes()),
+            Case::Unbiased => assert!(!control.reference().unwrap().passed()),
+            _ => assert_eq!(actual[out], unbiased),
         }
         if case == Case::Gradients {
             let changed = replace(5, 4);
