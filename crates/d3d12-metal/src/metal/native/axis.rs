@@ -67,6 +67,7 @@ pub(in crate::metal) struct Pipeline {
     pub(in crate::metal) proof: Option<DispatchUses>,
     pub(in crate::metal) stores: Option<Arc<dxil_metal::native_dxil::ImageStores>>,
     pub(in crate::metal) tiles: Option<Arc<dxil_metal::native_dxil::TiledStores>>,
+    heap_directory: bool,
     shader: Arc<CompiledShader>,
     pso: Retained<MtlComputePipeline>,
     root: u128,
@@ -81,6 +82,21 @@ impl Pipeline {
         let proof = checked(dxil, rs, shader)?;
         let stores = super::handoff::checked(dxil, rs, shader)?;
         let tiles = super::tiles::checked(dxil, rs, shader)?;
+        // The direct heap entry has no ordinary argument layout. Recheck
+        // the exact consumers from the recipe even on a cache hit. This
+        // parses DXIL without building a new library or reading live data.
+        let heap_directory = if let Some(rows) = heap_rows(shader) {
+            use dxil_metal::native_dxil::indexed;
+            if shader.producer != ShaderProducer::NativeDxil
+                || shader.stage != ShaderStage::Compute
+                || !indexed::matches_optimized_access(dxil, rs, rows).map_err(|e| e.to_string())?
+            {
+                return Err("direct heap directory disagrees with the compute recipe".into());
+            }
+            true
+        } else {
+            false
+        };
         // A possible earlier reader needs no coordinate proof. Keep its
         // original PSO, root and shader together for the late alias check.
         let reader = matches!(&shader.native_bindings, Some(NativeBindings::Dxil(rows))
@@ -88,18 +104,19 @@ impl Pipeline {
                 && rows.iter().any(eligible)
                 && rows.iter().any(|a| a.class == Class::Uav && a.write)
                 && super::registry::strict_native());
-        Ok(
-            (proof.is_some() || stores.is_some() || tiles.is_some() || reader).then(|| {
-                Box::new(Self {
-                    proof,
-                    stores,
-                    tiles,
-                    shader: shader.clone(),
-                    pso: pso.clone(),
-                    root: rs.hash(),
-                })
-            }),
-        )
+        let keep =
+            proof.is_some() || stores.is_some() || tiles.is_some() || reader || heap_directory;
+        Ok(keep.then(|| {
+            Box::new(Self {
+                proof,
+                stores,
+                tiles,
+                heap_directory,
+                shader: shader.clone(),
+                pso: pso.clone(),
+                root: rs.hash(),
+            })
+        }))
     }
 
     fn identifies(&self, p: &ComputePipeline) -> bool {
@@ -124,6 +141,28 @@ impl Pipeline {
         }
         Ok(())
     }
+}
+
+fn heap_rows(shader: &CompiledShader) -> Option<&[ResourceAccess]> {
+    match &shader.native_bindings {
+        Some(NativeBindings::Dxil(rows)) if rows.iter().any(ResourceAccess::guarded_heap) => {
+            Some(rows)
+        }
+        _ => None,
+    }
+}
+
+// Check both directions when binding the Metal PSO. Neither adding a
+// directory to an old shader nor stripping one from a new shader is safe.
+pub(in crate::metal) fn check_heap_pipeline(p: &ComputePipeline) -> Result<(), String> {
+    if let Some(saved) = p.axis.as_ref().filter(|s| s.heap_directory) {
+        if saved.plain_image_dispatch(p) && p.linear_trial().is_none() {
+            return Ok(());
+        }
+    } else if heap_rows(&p.shader).is_none() {
+        return Ok(());
+    }
+    Err("direct heap directory no longer identifies this compute pipeline".into())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

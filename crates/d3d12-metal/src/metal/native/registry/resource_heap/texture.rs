@@ -11,6 +11,7 @@ pub(super) enum Null {
     Other,
     Raw,
     Texture2d(u32),
+    Texture3d(u32),
 }
 
 impl Null {
@@ -22,38 +23,42 @@ impl Null {
             return Self::Raw;
         }
         let word = |i: usize| u32::from_le_bytes(d[4 * i..4 * i + 4].try_into().unwrap());
-        // Identity mapping, a possible single-plane 2D view, no minimum
-        // LOD clamp. D3D12's largest 2D resource has 15 mip levels.
+        // Identity mapping, a possible single-plane view, no minimum LOD
+        // clamp. D3D12 permits 16384 on a 2D axis and 2048 on a 3D axis.
         let (first, levels) = (word(4), word(5));
         let info = format::info(word(0));
-        if word(1) == 4
-            && word(2) == 0x1688
-            && info.planes == 1
-            && !info.is_depth_stencil()
-            && first < 15
-            && (levels == u32::MAX || (1..=15 - first).contains(&levels))
-            && word(6) == 0
-            && f32::from_bits(word(7)) == 0.0
-        {
-            Self::Texture2d(word(0))
-        } else {
-            Self::Other
+        if word(2) != 0x1688 || info.planes != 1 || info.is_depth_stencil() {
+            return Self::Other;
+        }
+        let fits = |n| first < n && (levels == u32::MAX || (1..=n - first).contains(&levels));
+        match word(1) {
+            4 if fits(15) && word(6) == 0 && f32::from_bits(word(7)) == 0.0 => {
+                Self::Texture2d(word(0))
+            }
+            8 if fits(12) && f32::from_bits(word(6)) == 0.0 => Self::Texture3d(word(0)),
+            _ => Self::Other,
         }
     }
 
     pub(super) fn texture(self, a: &ResourceAccess) -> bool {
-        matches!(self, Self::Texture2d(dxgi) if compatible(a, dxgi))
+        match self {
+            Self::Texture2d(dxgi) => compatible(a, MTLTextureType::Type2D, dxgi),
+            Self::Texture3d(dxgi) => compatible(a, MTLTextureType::Type3D, dxgi),
+            _ => false,
+        }
     }
 }
 
 // All marked rows have the same kind. Check every allowed use of that
 // kind, even if the widest row is just a dimensions query.
-fn compatible(a: &ResourceAccess, dxgi: u32) -> bool {
-    let ResourceKind::Texture2d { component } = a.kind else {
-        return false;
+fn compatible(a: &ResourceAccess, ty: MTLTextureType, dxgi: u32) -> bool {
+    use format::support1::{SHADER_LOAD, SHADER_SAMPLE, TEXTURE2D, TEXTURE3D};
+    let (dimension, component) = match (ty, a.kind) {
+        (MTLTextureType::Type2D, ResourceKind::Texture2d { component }) => (TEXTURE2D, component),
+        (MTLTextureType::Type3D, ResourceKind::Texture3d { component }) => (TEXTURE3D, component),
+        _ => return false,
     };
-    use format::support1::{SHADER_LOAD, SHADER_SAMPLE, TEXTURE2D};
-    let need = TEXTURE2D
+    let need = dimension
         | SHADER_LOAD
         | if matches!(component, 4 | 5) {
             0
@@ -71,7 +76,7 @@ pub(super) fn read<'a>(
     policy: crate::metal::native::packed_filter::Policy,
 ) -> IndexedRead<'a> {
     // In particular, the texture encoding must have no buffer address or
-    // unrepresented ResourceMinLODClamp. Only ordinary 2D reads qualify.
+    // unrepresented ResourceMinLODClamp.
     a.check_descriptor(&slot)
         .map_err(|_| "invalid indexed texture encoding or LOD clamp")?;
     let view = match &p.fact {
@@ -80,7 +85,7 @@ pub(super) fn read<'a>(
         _ => return Err("not a texture publication"),
     };
     let View::Texture {
-        ty: MTLTextureType::Type2D,
+        ty,
         dxgi,
         depth,
         plane_source: None,
@@ -94,7 +99,7 @@ pub(super) fn read<'a>(
     else {
         return Err("incompatible live view for indexed texture reads");
     };
-    if !compatible(a, dxgi)
+    if !compatible(a, ty, dxgi)
         || depth && !(ordinary_depth && a.kind == (ResourceKind::Texture2d { component: 9 }))
     {
         return Err("incompatible indexed texture format or depth mapping");

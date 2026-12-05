@@ -10,7 +10,8 @@ use super::super::{
     },
 };
 use super::{
-    pack, Aliases, Binding, Check, Directory, Packed, Page, Pins, Registry, Slot, Source, View,
+    pack, Aliases, Binding, Check, Directory, Location, Packed, Page, Pins, Registry, Slot, Source,
+    View,
 };
 use dxil_metal::native_dxil::ResourceAccess;
 use std::{
@@ -87,17 +88,34 @@ impl<'a> Cache<'a> {
                 && c.key == check.key
                 && c.stage == check.stage
         });
-        let (Binding::Table { index, .. }, Source::Table { heap, table }, Some(count)) =
-            (a.binding, &check.source, a.count)
-        else {
-            if a.indexed_draw.is_some() && !matches!(check.source, Source::Table { .. }) {
+        let Source::Table { heap, table } = &check.source else {
+            if a.indexed_draw.is_some() {
                 return Err("missing indexed draw table".into());
             }
-            return Err("expected a finite indexed SRV table".into());
+            return Err("missing indexed SRV source".into());
         };
         // Always check and pin this exact recorded heap generation and
         // resolve the complete physical interval before considering reuse.
-        let packed = if let Some(slots) = live.indexed_range(*heap, *table, a, keep)? {
+        let slots = live.indexed_range(*heap, *table, a, keep)?;
+        let (location, index, count) = match (a.binding, a.count) {
+            (Binding::Table { index, .. }, Some(count)) => (
+                Location::Table {
+                    space: a.space,
+                    register: a.register,
+                    index,
+                },
+                index,
+                count,
+            ),
+            (Binding::Heap { index: 0 }, None) if a.guarded_heap() => {
+                let slots = slots
+                    .as_ref()
+                    .ok_or("direct directory requires a managed heap")?;
+                (Location::Heap, 0, slots.count())
+            }
+            _ => return Err("invalid indexed SRV extent".into()),
+        };
+        let packed = if let Some(slots) = slots {
             let mut policies = Vec::new();
             for c in consumers.clone().filter(|c| c.access.guarded_texture) {
                 let start = c
@@ -105,7 +123,12 @@ impl<'a> Cache<'a> {
                     .register
                     .checked_sub(a.register)
                     .ok_or("invalid indexed texture register order")?;
-                let policy = aliases.packed_filter.policy(c)?;
+                let mut policy = aliases.packed_filter.policy(c)?;
+                // A private table may supply sampler metadata for an
+                // ordinary sibling. It cannot promote shared heap views.
+                if a.guarded_heap() {
+                    policy.copy_half = false;
+                }
                 if policy != Policy::default() {
                     policies.push((start, policy));
                 }
@@ -121,9 +144,13 @@ impl<'a> Cache<'a> {
                 visible_chunks: keep.visible_chunks,
                 policies: Policy::suffixes(policies),
                 access: ResourceAccess {
-                    binding: Binding::Table {
-                        offset: 0,
-                        index: 0,
+                    binding: if a.guarded_heap() {
+                        a.binding
+                    } else {
+                        Binding::Table {
+                            offset: 0,
+                            index: 0,
+                        }
                     },
                     register: 0,
                     space: 0,
@@ -167,10 +194,8 @@ impl<'a> Cache<'a> {
             stage: check.stage,
             kind: if a.guarded_texture { "texture" } else { "raw" },
             key: check.key,
-            space: a.space,
-            register: a.register,
+            location,
             count,
-            index,
         })
     }
 }
@@ -347,9 +372,17 @@ impl<'a> Table<'a> {
             Arc::make_mut(&mut denied).sort_unstable_by_key(|&(i, _)| i);
         }
         let packed = Arc::new(if texture {
-            pack(&pages, &textures, denied)?
+            use dxil_metal::native_dxil::indexed::heap::{LIVE_READ, NULL_READ};
+            let mut reads = 0;
+            if textures.len() > 1 {
+                reads |= LIVE_READ;
+            }
+            if !self.nulls.is_empty() {
+                reads |= NULL_READ;
+            }
+            pack(&pages, &textures, denied, reads)?
         } else {
-            pack(&pages, &raw, denied)?
+            pack(&pages, &raw, denied, 0)?
         });
         Ok(Selection {
             excluded,

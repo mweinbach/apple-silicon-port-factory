@@ -319,8 +319,8 @@ impl Arguments<'_> {
         let layout = self.rs.layout();
         // Match the original base against one logical range. For an
         // unbounded table require coverage through the selected register.
-        // Direct heap records keep the same sentinel register. Only the
-        // selected physical span is passed on for live heap validation.
+        // Only the checked compute directory can defer the entire extent
+        // to a live, pinned heap. Its sentinel register stays unchanged.
         let count = match (a.count, selected.count) {
             (None, Some(1)) => selected
                 .register
@@ -329,7 +329,7 @@ impl Arguments<'_> {
             (count, _) => count,
         }
         .filter(|&n| n != 0)
-        .ok_or("empty or unbounded native descriptor selection has no provable stable extent")?;
+        .ok_or("empty or unbounded native descriptor selection has no provable stable extent");
         let value = |off| {
             self.root
                 .argument_u64(off)
@@ -355,6 +355,9 @@ impl Arguments<'_> {
         }
         let offset = match a.binding {
             Binding::Heap { .. } => {
+                if !a.guarded_heap() {
+                    count?;
+                }
                 let flag = if sampler {
                     flags::SAMPLER_HEAP_DIRECTLY_INDEXED
                 } else {
@@ -373,7 +376,7 @@ impl Arguments<'_> {
                     .get(index as usize)
                     .ok_or("static sampler index outside root signature")?;
                 if !sampler
-                    || count != 1
+                    || count? != 1
                     || layout.static_samplers.is_none_or(|t| t.offset != offset)
                     || !matches(s.shader_register, s.register_space)
                     || !visible(s.visibility)
@@ -390,6 +393,7 @@ impl Arguments<'_> {
             | Binding::Root { offset }
             | Binding::Table { offset, .. } => offset,
         };
+        let count = count?;
         let p = layout
             .parameters
             .iter()
