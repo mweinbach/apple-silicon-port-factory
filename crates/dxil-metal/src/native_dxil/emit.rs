@@ -61,6 +61,9 @@ pub(super) fn preamble_for(plan: &Plan) -> String {
     }
     if plan.access.iter().any(|r| r.kind == Kind::Sampler) {
         s.push_str(include_str!("texture/lod.metal"));
+        if plan.rgb_words {
+            s.push_str(include_str!("texture/rgb.metal"));
+        }
         if plan
             .access
             .iter()

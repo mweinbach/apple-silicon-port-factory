@@ -500,6 +500,9 @@ fn link_access(
         None => Vec::new(),
     };
     packed_filter::derive(ir, plan);
+    if passes.is_some_and(|p| p.rgb_words) {
+        optimize::rgb_words(ir, plan, &mut changes);
+    }
     if passes.is_some_and(|p| p.direct_zero_lod) {
         optimize::direct_zero_lod(ir, plan, &mut changes);
     }

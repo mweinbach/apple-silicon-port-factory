@@ -46,5 +46,8 @@ fn main() {
     if cfg!(feature = "experimental-branch-regions") {
         key.bytes(b"experimental-branch-regions");
     }
+    if cfg!(feature = "experimental-rgb-words") {
+        key.bytes(b"experimental-rgb-words");
+    }
     println!("cargo:rustc-env=PORT_SHADER_BUILD={:032x}", key.finish());
 }

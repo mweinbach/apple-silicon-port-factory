@@ -80,6 +80,72 @@ fn offline_clamp_shapes() {
     }
 }
 
+const RGB_WORDS: Passes = Passes {
+    rgb_words: true,
+    ..Passes::NONE
+};
+
+#[test]
+fn unsigned_accumulation_checks_the_live_image_and_leaves_gathers_alone() {
+    let opts = CompileOptions::default();
+    for (code, outputs, sites, filter) in [
+        (LAYERS, 3, 1, "pf_packed_spatial"),
+        (CUBES, 1, 2, "pf_cube_spatial"),
+    ] {
+        let rs = image_root(outputs);
+        let req = CompileRequest::new(code, Some(&rs), &opts);
+        let mut base = translate_unoptimized(&req).unwrap();
+        let mut t = translate_with_passes(&req, RGB_WORDS).unwrap();
+        assert!(!base.msl.contains("PFRgbSum"));
+        assert_eq!(t.optimizations.len(), sites);
+        assert!(t.optimizations.iter().all(|o| o.pass == "rgb_words"));
+        let guard = format!("if ((pf_image & 255u) == 26u) return {filter}<PFRgbSum<36>");
+        assert_eq!(t.msl.matches(&guard).count(), sites);
+        assert_eq!(t.msl.matches(&format!("return {filter}(")).count(), sites);
+        t.optimizations.clear();
+        t.msl.clear();
+        base.msl.clear();
+        assert_eq!(t, base);
+
+        let mut ir = imported(code);
+        ir.disable_optimizations = true;
+        let mut plan = verify::prepare(&mut ir, Some(&rs)).unwrap();
+        assert!(link_access(&mut ir, Some(&rs), &mut plan, Some(RGB_WORDS))
+            .unwrap()
+            .is_empty());
+        assert!(!plan.rgb_words);
+    }
+    assert_eq!(shapes(RGB_WORDS), shapes(Passes::NONE));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires the macOS, iOS and Simulator Metal 4 SDKs"]
+fn offline_rgb_with_and_without_direct_zero_lod() {
+    use crate::spirv_metal::{MetalTarget, MetalToolchain};
+    let opts = CompileOptions::default();
+    for target in [
+        MetalTarget::macos(26, 0),
+        MetalTarget::ios(26, 0),
+        MetalTarget::ios_simulator(26, 0),
+    ] {
+        let tools = MetalToolchain::discover(target).unwrap();
+        for (code, outputs) in [(LAYERS, 3), (CUBES, 1)] {
+            let rs = image_root(outputs);
+            let req = CompileRequest::new(code, Some(&rs), &opts);
+            for direct_zero_lod in [false, true] {
+                let passes = Passes {
+                    direct_zero_lod,
+                    ..RGB_WORDS
+                };
+                let t = translate_with_passes(&req, passes).unwrap();
+                assert!(t.msl.contains("PFRgbSum<36>"));
+                assert!(tools.compile(&t.msl).unwrap().starts_with(b"MTLB"));
+            }
+        }
+    }
+}
+
 const ZERO_LOD: Passes = Passes {
     direct_zero_lod: true,
     ..Passes::NONE

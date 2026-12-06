@@ -26,7 +26,7 @@ inline int3 pf_cube_edge(uchar4 edge, int along, int last, thread int3& next) {
     return p;
 }
 
-template<class Fetch>
+template<class Sum = PFPlaneSum, class Fetch>
 inline float4 pf_cube_spatial(uint face, float2 uv, int side, bool linear, Fetch fetch) {
     // Snap to 8 fractional texel bits before choosing the four neighbors.
     float2 p = fma(uv, float2(0.5f * side), float2(0.5f * (side - 1)));
@@ -59,7 +59,7 @@ inline float4 pf_cube_spatial(uint face, float2 uv, int side, bool linear, Fetch
     // denominator 3 * 65536 each real tap gets 3*w + w_missing.
     uint scale = corner ? 3u : 1u;
     uint extra = corner ? diagonal_weight : 0u;
-    PFPlaneSum sum = {};
+    Sum sum = {};
     pf_packed_add(sum, fetch(uint2(home), face), scale * near.x * near.y + extra);
 
     // Crossing an edge rotates the diagonal. Never read a zero-weight

@@ -83,6 +83,7 @@ pub(super) fn emit(
     // Explicit levels have no footprint. A logical line has no derivative
     // in its synthetic Metal row. A volume includes its depth derivative.
     let filter_line = dim.axes == 2 && !matches!(op, Operation::Level(_));
+    let rgb_words = plan.rgb_words && matches!(op, Operation::Level(_));
     let emit_level = |s: &mut String| {
         if dim.cube {
             writeln!(s, "          auto pf_tex = t.tex;").unwrap();
@@ -93,7 +94,7 @@ pub(super) fn emit(
             )
             .unwrap();
         }
-        dim.packed_fetch(s, &spatial, &offset, &extra, filter_line);
+        dim.packed_fetch(s, &spatial, &offset, &extra, filter_line, rgb_words);
     };
     let packed = r.float16_filter;
     if packed {
@@ -332,6 +333,7 @@ impl Shape {
         offset: &str,
         extra: &str,
         line: bool,
+        rgb_words: bool,
     ) {
         if self.cube {
             writeln!(s, "          auto pf_cube = pf_cube_project({spatial});").unwrap();
@@ -341,7 +343,11 @@ impl Shape {
             )
             .unwrap();
             writeln!(s, "            auto read_texel = [&](uint2 p, uint f) {{ return pf_tex.read(p, f{extra}, m); }};").unwrap();
-            writeln!(s, "            return pf_cube_spatial(pf_cube.face, pf_cube.uv, int(pf_tex.get_width(m)), linear, read_texel);").unwrap();
+            let args = "pf_cube.face, pf_cube.uv, int(pf_tex.get_width(m)), linear, read_texel";
+            if rgb_words {
+                writeln!(s, "            if ((pf_image & 255u) == 26u) return pf_cube_spatial<PFRgbSum<36>>({args});").unwrap();
+            }
+            writeln!(s, "            return pf_cube_spatial({args});").unwrap();
             writeln!(s, "          }};").unwrap();
             return;
         }
@@ -388,6 +394,9 @@ impl Shape {
             )
             .unwrap();
         } else {
+            if rgb_words {
+                writeln!(s, "            if ((pf_image & 255u) == 26u) return pf_packed_spatial<PFRgbSum<36>, PFRgbSum<44>>({uv}, {args});").unwrap();
+            }
             writeln!(s, "            return pf_packed_spatial({uv}, {args});").unwrap();
         }
         writeln!(s, "          }};").unwrap();

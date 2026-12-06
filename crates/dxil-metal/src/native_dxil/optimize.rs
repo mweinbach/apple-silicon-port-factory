@@ -25,6 +25,8 @@ pub struct Passes {
     pub terminal_texture_writes: bool,
     /// Guard a direct level-zero sample with the actual texture and sampler metadata.
     pub direct_zero_lod: bool,
+    /// Specialize explicit compute samples for unsigned narrow-float formats.
+    pub rgb_words: bool,
 }
 
 impl Passes {
@@ -39,6 +41,7 @@ impl Passes {
         narrow_reads: false,
         terminal_texture_writes: false,
         direct_zero_lod: false,
+        rgb_words: false,
     };
 }
 
@@ -55,6 +58,7 @@ impl Default for Passes {
             narrow_reads: true,
             terminal_texture_writes: true,
             direct_zero_lod: cfg!(feature = "experimental-sample-lod"),
+            rgb_words: cfg!(feature = "experimental-rgb-words"),
         }
     }
 }
@@ -184,6 +188,27 @@ pub(super) fn run_with(
         terminal_texture_writes(ir, plan, &mut changes)?;
     }
     Ok(changes)
+}
+
+/// Record only sites with both a linked narrow-float filter and an
+/// explicit level. An image may still be rebound to a different format,
+/// so MSL must check the authenticated live tag before specializing.
+pub(super) fn rgb_words(ir: &Shader, plan: &mut Plan, changes: &mut Vec<Optimization>) {
+    if ir.disable_optimizations || !super::wave::is_compute(ir) {
+        return;
+    }
+    for i in ir.blocks.iter().flat_map(|b| &b.code) {
+        if matches!(i.op, Op::Dx { opcode: 62, .. })
+            && plan.access[plan.handles[&i.args[0]]].float16_filter
+        {
+            plan.rgb_words = true;
+            changes.push(Optimization::inst(
+                "rgb_words",
+                i,
+                "accumulate R11G11B10 spatial samples in paired uints",
+            ));
+        }
+    }
 }
 
 /// Outlining can speed up a small compute kernel when the live bindings

@@ -53,6 +53,10 @@ inline PFAxis pf_axis(float u, int n, int offset, uint encoded, bool linear) {
 }
 
 template<class Read>
+inline float4 pf_volume_taps(PFVolumeSum sum, PFAxis x, PFAxis y, PFAxis z,
+                             float4 border, Read read_texel);
+
+template<class Plane = PFPlaneSum, class Volume = PFVolumeSum, class Read>
 inline float4 pf_packed_spatial(float3 uv, int3 extent, int3 offset, uint axes,
                                 uint state, bool linear, float4 border, Read read_texel) {
     PFAxis x = pf_axis(uv.x, extent.x, offset.x, state >> 2, linear);
@@ -71,16 +75,21 @@ inline float4 pf_packed_spatial(float3 uv, int3 extent, int3 offset, uint axes,
             return any(p < 0) ? border : read_texel(uint3(uint2(p), 0u));
         };
         uint a = 256u - x.f, b = 256u - y.f;
-        PFPlaneSum sum = {};
+        Plane sum = {};
         pf_packed_add(sum, tap(int2(x.p.x, y.p.x)), a * b);
         if (x.f) pf_packed_add(sum, tap(int2(x.p.y, y.p.x)), x.f * b);
         if (y.f) pf_packed_add(sum, tap(int2(x.p.x, y.p.y)), a * y.f);
         if (x.f && y.f) pf_packed_add(sum, tap(int2(x.p.y, y.p.y)), x.f * y.f);
         return pf_packed_result(sum);
     }
+    return pf_volume_taps(Volume{}, x, y, z, border, read_texel);
+}
+
+template<class Read>
+inline float4 pf_volume_taps(PFVolumeSum sum, PFAxis x, PFAxis y, PFAxis z,
+                             float4 border, Read read_texel) {
     // Inactive and collapsed axes contribute weight 256 to one tap.
     // Each tap weight has denominator 2^24. Texel units add 24 bits.
-    PFVolumeSum sum = {};
     for (uint k = 0; k <= uint(z.f != 0u); ++k) {
         uint wz = k ? z.f : 256u - z.f;
         for (uint j = 0; j <= uint(y.f != 0u); ++j) {
