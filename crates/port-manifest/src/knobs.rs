@@ -903,7 +903,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "",
         description: "Override path to libdxcompiler.dylib for runtime HLSL compilation.",
         affects_aot_key: false,
-        crates: &["win32-rt"],
+        crates: &["port-loader", "win32-rt"],
     },
     KnobSpec {
         name: "METAL_IRCONVERTER_DYLIB",
@@ -4080,7 +4080,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "1",
         description: "Background archive-only warm PSO hydration into memory on macOS warm launches (0/off disables).",
         affects_aot_key: false,
-        crates: &["d3d12-metal"],
+        crates: &["d3d12-metal", "port-loader"],
     },
     KnobSpec {
         name: "PORT_PSO_MANIFEST",
@@ -5018,6 +5018,7 @@ mod tests {
         // Optional inputs supplied by developers to the indicated test suites.
         // Some switches check presence, others require exactly "1". Do not
         // normalize these through the manifest's boolean conversion.
+        ("PORT_D3D11_SDL_SOURCE", TestInput, &["port-loader"]),
         ("PORT_DXBC_COMPARE_SHIFTED", TestInput, &["dxil-metal"]),
         ("PORT_DXBC_PSO_MANIFEST", TestInput, &["dxil-metal"]),
         ("PORT_GEOMETRY_MANIFEST", TestInput, &["d3d12-metal"]),
