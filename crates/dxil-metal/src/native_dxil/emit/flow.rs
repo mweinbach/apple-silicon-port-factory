@@ -96,12 +96,25 @@ fn cases(
 }
 
 fn transfer(s: &mut String, ir: &Shader, b: usize, exit: &str, depth: usize) -> Result<()> {
-    let edge = |s: &mut String, to: usize, depth: usize| -> Result<()> {
+    transfer_with(s, ir, b, exit, depth, |_, _, _| Ok(()))
+}
+
+/// An edge body observes the simultaneous phi copies and the new selector.
+/// In a switch this runs inside the case scope, before its break.
+fn transfer_with(
+    s: &mut String,
+    ir: &Shader,
+    b: usize,
+    exit: &str,
+    depth: usize,
+    mut after: impl FnMut(&mut String, usize, usize) -> Result<()>,
+) -> Result<()> {
+    let mut edge = |s: &mut String, to: usize, depth: usize| -> Result<()> {
         let mut t = String::new();
         copies(&mut t, ir, b, to)?;
         writeln!(t, "block_id = {to}u;").unwrap();
         indented(s, &t, depth);
-        Ok(())
+        after(s, to, depth)
     };
     match ir.blocks[b].exit {
         Exit::Return => indented(s, exit, depth),
@@ -424,7 +437,7 @@ pub(super) fn write(
     exit: &str,
     convergent: bool,
     split: Option<Split>,
-    group_guards: bool,
+    plan: &super::Plan,
 ) -> Result<super::ControlFlow> {
     let order = cfg::order(&ir.blocks)?;
     let pred = cfg::predecessors(&ir.blocks)?;
@@ -449,7 +462,8 @@ pub(super) fn write(
             scoped::check_loop_masks(ir, &natural, &joins)?;
             let mode = match split {
                 Some(site) => scoped::GuardMode::Split(site),
-                None if group_guards => scoped::GuardMode::Group,
+                None if plan.branch_regions => scoped::GuardMode::Branches,
+                None if plan.group_guards => scoped::GuardMode::Group,
                 None => scoped::GuardMode::Separate,
             };
             scoped::write(out, ir, blocks, exit, &order, &natural, mode)?;

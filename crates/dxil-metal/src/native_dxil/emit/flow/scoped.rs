@@ -6,6 +6,8 @@ use super::{cfg, indented, transfer, Regions, Result, Shader};
 use crate::native_dxil::{graphics, unsupported, wave};
 use std::collections::BTreeSet;
 
+mod branches;
+
 fn single_latch_and_exit(ir: &Shader, h: usize, members: &BTreeSet<usize>) -> bool {
     let mut latches = 0;
     let mut exits = 0;
@@ -115,9 +117,19 @@ impl MaskedSchedule {
     /// outer nest because a different lane can start another iteration.
     pub(in super::super) fn before_last_gradient(&self, ir: &Shader) -> BTreeSet<usize> {
         let Some((last, site)) = self.order.iter().rev().find_map(|&b| {
-            ir.blocks[b].code.iter().rposition(graphics::derivative).map(|i| (b, i))
-        }) else { return BTreeSet::new() };
-        let outer = self.loops.values().filter(|m| m.contains(&last)).max_by_key(|m| m.len());
+            ir.blocks[b]
+                .code
+                .iter()
+                .rposition(graphics::derivative)
+                .map(|i| (b, i))
+        }) else {
+            return BTreeSet::new();
+        };
+        let outer = self
+            .loops
+            .values()
+            .filter(|m| m.contains(&last))
+            .max_by_key(|m| m.len());
         let mut ids = BTreeSet::new();
         let mut passed = false;
         for &b in &self.order {
@@ -125,7 +137,11 @@ impl MaskedSchedule {
                 break;
             }
             let code = &ir.blocks[b].code;
-            let end = if b == last && outer.is_none() { site } else { code.len() };
+            let end = if b == last && outer.is_none() {
+                site
+            } else {
+                code.len()
+            };
             ids.extend(code[..end].iter().filter_map(|i| i.result));
             passed |= b == last;
         }
@@ -254,6 +270,7 @@ fn entry_limits(ir: &Shader, order: &[usize], pos: &[usize]) -> Vec<usize> {
 pub(super) enum GuardMode {
     Separate,
     Group,
+    Branches,
     Split(super::Split),
 }
 
@@ -283,7 +300,12 @@ pub(super) fn write(
     // those guards and all helper-lane schedules exactly as planned.
     let (limits, split) = match mode {
         GuardMode::Separate => (None, None),
-        GuardMode::Group => (Some(entry_limits(ir, &order, &pos)), None),
+        GuardMode::Branches if branches::bounded(loops, blocks.len()) => {
+            branches::write(out, ir, blocks, exit, &order, loops, &pos)?;
+            indented(out, "__builtin_unreachable();", 1);
+            return Ok(());
+        }
+        GuardMode::Group | GuardMode::Branches => (Some(entry_limits(ir, &order, &pos)), None),
         GuardMode::Split(site) => (None, Some(site)),
     };
     let mut guards = Vec::<Guard>::new();
@@ -490,6 +512,17 @@ mod tests {
     }
 
     fn render_guards(ir: &Shader, group: bool) -> String {
+        render_mode(
+            ir,
+            if group {
+                GuardMode::Group
+            } else {
+                GuardMode::Separate
+            },
+        )
+    }
+
+    fn render_mode(ir: &Shader, mode: GuardMode) -> String {
         let order = cfg::order(&ir.blocks).unwrap();
         let loops = cfg::natural_loops(&ir.blocks, &order, &cfg::predecessors(&ir.blocks).unwrap())
             .unwrap();
@@ -497,11 +530,6 @@ mod tests {
             .map(|i| format!("visit_{i}();"))
             .collect();
         let mut text = String::new();
-        let mode = if group {
-            GuardMode::Group
-        } else {
-            GuardMode::Separate
-        };
         write(&mut text, ir, &blocks, "return;", &order, &loops, mode).unwrap();
         assert_eq!(
             text.matches('{').count(),
@@ -512,6 +540,173 @@ mod tests {
             assert_eq!(text.matches(block).count(), 1, "{text}");
         }
         text
+    }
+
+    #[test]
+    fn edge_regions_follow_every_path_through_crossing_diamonds() {
+        // Enumerate every DAG on six ordered blocks with a mandatory
+        // successor edge to the next block and one arbitrary forward edge.
+        // Interpret the actual emitted selector tests, varying the outcomes
+        // of the source predicates independently for every graph.
+        for mut graph in 0..120 {
+            let mut exits = Vec::new();
+            for i in 0..5 {
+                let no = i + 1 + graph % (5 - i);
+                graph /= 5 - i;
+                exits.push(Exit::Branch {
+                    cond: 0,
+                    yes: i + 1,
+                    no,
+                });
+            }
+            exits.push(Exit::Return);
+            let ir = guarded_graph(exits);
+            let text = render_mode(&ir, GuardMode::Branches);
+            for votes in 0..32u32 {
+                let choose = |b: usize| votes & (1u32 << b) != 0;
+                let mut seen = Vec::new();
+                let mut stack = Vec::new();
+                let mut live = true;
+                let mut id = 0;
+                // Source predicates below are deliberately independent of
+                // the fixture's constant operand. Only the graph matters.
+                for line in text.lines().map(str::trim) {
+                    if line == "}" {
+                        live = stack.pop().unwrap();
+                    } else if line == "} else {" {
+                        live = *stack.last().unwrap() && !live;
+                    } else if line.ends_with('{') {
+                        stack.push(live);
+                        if let Some(s) = line.strip_prefix("if (block_id == ") {
+                            live &= id == s.strip_suffix("u) {").unwrap().parse::<usize>().unwrap();
+                        } else if line.starts_with("if (") && live {
+                            live = choose(*seen.last().unwrap());
+                        } else {
+                            assert!(line == "{" || !live, "{line}");
+                        }
+                    } else if live {
+                        if let Some(s) = line.strip_prefix("visit_") {
+                            let b = s.strip_suffix("();").unwrap().parse::<usize>().unwrap();
+                            assert_eq!(b, id, "{text}");
+                            seen.push(b);
+                        } else if let Some(s) = line.strip_prefix("block_id = ") {
+                            id = s.strip_suffix("u;").unwrap().parse().unwrap();
+                        } else if line == "return;" {
+                            break;
+                        } else {
+                            assert_eq!(line, "uint block_id = 0u;");
+                        }
+                    }
+                }
+                let mut expected = vec![0];
+                while let Exit::Branch { yes, no, .. } = ir.blocks[*expected.last().unwrap()].exit {
+                    expected.push(if choose(*expected.last().unwrap()) {
+                        yes
+                    } else {
+                        no
+                    });
+                }
+                assert_eq!(seen, expected, "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn switch_labels_share_one_edge_and_a_phi_copy_before_its_body() {
+        let mut ir = guarded_graph(vec![
+            Exit::Switch {
+                selector: 1,
+                default: 2,
+                cases: vec![(1, 1), (2, 2), (3, 2)],
+            },
+            Exit::Jump(3),
+            Exit::Jump(3),
+            Exit::Return,
+        ]);
+        ir.values.push(Value {
+            ty: UINT,
+            data: Data::Bits(11),
+        });
+        ir.blocks[2].code.push(Inst {
+            loc: Location {
+                block: 2,
+                instruction: 0,
+            },
+            result: Some(2),
+            op: Op::Phi(vec![0]),
+            args: vec![1],
+        });
+        let text = render_mode(&ir, GuardMode::Branches);
+        assert_eq!(text.matches("block_id = 2u;").count(), 1, "{text}");
+        assert_eq!(text.matches("const auto next2 = ").count(), 1, "{text}");
+        let (_, arm) = text.split_once("default:").unwrap();
+        let (body, tail) = arm.split_once("break;").unwrap();
+        let mut last = 0;
+        for token in [
+            "v2 = next2;",
+            "block_id = 2u;",
+            "visit_2();",
+            "block_id = 3u;",
+        ] {
+            let p = body.find(token).unwrap_or_else(|| panic!("{text}"));
+            assert!(last < p, "{text}");
+            last = p;
+        }
+        assert!(tail.contains("visit_3();"));
+        assert!(!text.contains("if (block_id =="), "{text}");
+    }
+
+    #[test]
+    fn branches_bound_optional_nesting_and_fall_back_for_deep_loops() {
+        let mut chain: Vec<_> = (1..256).map(Exit::Jump).collect();
+        chain.push(Exit::Return);
+        let text = render_mode(&guarded_graph(chain), GuardMode::Branches);
+        assert!(text.lines().all(|l| l.len() - l.trim_start().len() <= 70));
+        let mut exits: Vec<_> = (1..=24).map(Exit::Jump).collect();
+        for i in 0..24 {
+            exits.push(Exit::Branch {
+                cond: 0,
+                yes: 23 - i,
+                no: 25 + i,
+            });
+        }
+        exits.push(Exit::Return);
+        let ir = guarded_graph(exits);
+        let expected = render_mode(&ir, GuardMode::Group);
+        assert_eq!(expected.matches("do {").count(), 24);
+        assert_eq!(render_mode(&ir, GuardMode::Branches), expected);
+    }
+
+    #[test]
+    fn branches_leave_multiple_exit_loops_at_their_original_frontier() {
+        let branch = |yes, no| Exit::Branch { cond: 0, yes, no };
+        let ir = guarded_graph(vec![
+            branch(1, 7),
+            branch(2, 6),
+            branch(3, 6),
+            branch(4, 5),
+            Exit::Jump(3),
+            branch(1, 7),
+            Exit::Jump(7),
+            Exit::Return,
+        ]);
+        let text = render_mode(&ir, GuardMode::Branches);
+        let transfers = |s: &str| {
+            let mut items: Vec<_> = s
+                .lines()
+                .map(str::trim)
+                .filter(|l| l.starts_with("block_id = ") || l.starts_with("} while"))
+                .map(str::to_owned)
+                .collect();
+            items.sort();
+            items
+        };
+        assert_eq!(transfers(&text), transfers(&render_guards(&ir, false)));
+        assert_eq!(text.matches("do {").count(), 2);
+        let (_, after_inner) = text.split_once("} while (block_id == 3u);").unwrap();
+        let (_, after_outer) = after_inner.split_once("} while (block_id == 1u);").unwrap();
+        assert!(after_outer.contains("if (block_id == 6u)"), "{text}");
+        assert!(after_outer.contains("visit_7();"), "{text}");
     }
 
     #[test]

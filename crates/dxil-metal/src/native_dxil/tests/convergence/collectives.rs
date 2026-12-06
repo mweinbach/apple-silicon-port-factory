@@ -25,12 +25,24 @@ fn group_only_single_entry_intervals_in_the_checked_iteration() {
             },
         )
         .unwrap();
+        let branches = translate_with_passes(
+            &req,
+            Passes {
+                branch_regions: true,
+                ..Passes::NONE
+            },
+        )
+        .unwrap();
+        assert_eq!(plain.access, branches.access);
+        assert_eq!(plain.reflection, branches.reflection);
+        assert_eq!(plain.group_refinements, branches.group_refinements);
         assert_eq!(plain.access, grouped.access);
         assert_eq!(plain.reflection, grouped.reflection);
         assert_eq!(plain.group_refinements, grouped.group_refinements);
         if dxil == BYPASS {
             // The padded barrier must stay outside its original pair of guards.
             assert_eq!(plain.msl, grouped.msl);
+            assert_eq!(plain.msl, branches.msl);
         } else {
             let guards = |t: &Translation| t.msl.matches("if (block_id ==").count();
             assert!(guards(&grouped) < guards(&plain), "{}", grouped.msl);
@@ -45,6 +57,12 @@ fn group_only_single_entry_intervals_in_the_checked_iteration() {
                     .collect::<Vec<_>>()
             };
             assert_eq!(sites(&grouped), sites(&plain));
+            let mut original = sites(&plain);
+            let mut nested = sites(&branches);
+            original.sort();
+            nested.sort();
+            assert_eq!(original, nested);
+            assert!(guards(&branches) <= guards(&grouped));
             let mut ir = imported(ITERATION);
             ir.disable_optimizations = true;
             let mut plan = verify::check(&ir, Some(&rs)).unwrap();
@@ -54,11 +72,13 @@ fn group_only_single_entry_intervals_in_the_checked_iteration() {
                 &mut plan,
                 Passes {
                     group_guards: true,
+                    branch_regions: true,
                     ..Passes::NONE
                 },
             )
             .unwrap();
             assert!(!plan.group_guards);
+            assert!(!plan.branch_regions);
         }
     }
 }

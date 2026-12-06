@@ -13,6 +13,8 @@ pub struct Passes {
     pub prune_control_flow: bool,
     /// Shorten live ranges by grouping single-entry regions at emission.
     pub group_guards: bool,
+    /// Emit single-predecessor intervals on their incoming edge in a checked compute loop.
+    pub branch_regions: bool,
     pub common_expressions: bool,
     pub dead_values: bool,
     /// Omit unobserved words of ordinary read-only table and inline loads.
@@ -28,6 +30,7 @@ impl Passes {
         simplify: false,
         prune_control_flow: false,
         group_guards: false,
+        branch_regions: false,
         common_expressions: false,
         dead_values: false,
         narrow_reads: false,
@@ -42,6 +45,7 @@ impl Default for Passes {
             simplify: true,
             prune_control_flow: true,
             group_guards: cfg!(feature = "experimental-scope-guards"),
+            branch_regions: cfg!(feature = "experimental-branch-regions"),
             common_expressions: true,
             dead_values: true,
             narrow_reads: true,
@@ -143,6 +147,7 @@ pub(super) fn run_with(
         }
     }
     plan.group_guards = passes.group_guards && super::wave::is_compute(ir);
+    plan.branch_regions = passes.branch_regions && super::wave::is_compute(ir);
     if passes.narrow_reads {
         select_lanes(ir, plan, true, &mut changes)?;
     }

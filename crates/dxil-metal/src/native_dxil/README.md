@@ -104,6 +104,18 @@ operation or memory access. Split barriers and masked schedules retain
 their original guards. Compare the emitted MSL for this scheduling choice.
 It does not rewrite the SSA or add an instruction rewrite record.
 
+The separate `experimental-branch-regions` feature sets
+`Passes::branch_regions` for compute. In a scoped schedule, a forward
+destination with a single incoming arm can run immediately after the
+edge copies and selector assignment. That arm ends at the first pending
+external entry or enclosing boundary. Switch labels sharing a target
+use one arm. A later join still observes the union of incoming lanes.
+Loop latches keep their selector through the entire iteration. The
+scheduler limits optional nesting to 32 levels and uses the iterative
+writer for deep natural loops. Masked and split schedules take precedence,
+then branch regions, then grouped guards. The tests exercise crossing
+diamonds, loop exits, switch phis, duplicate edges and convergence.
+
 Build a separate player and cache for each feature set. Rebuilding without
 the feature restores the ordinary emitter. `Passes::NONE` and the DXIL
 disable-optimization flag also suppress grouping. The feature is a test

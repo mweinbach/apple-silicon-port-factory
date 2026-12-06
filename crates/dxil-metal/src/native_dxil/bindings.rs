@@ -573,6 +573,8 @@ pub(super) struct Plan {
     pub inactive_tests: Vec<(super::inactive::Site, super::inactive::Guard)>,
     /// Allow single-entry groups in the checked compute schedule.
     pub group_guards: bool,
+    /// Place mutually exclusive single-entry regions inside the original edge.
+    pub branch_regions: bool,
     pub memory: super::memory::Layout,
     pub ordered: super::raster_order::Layout,
     pub access: Vec<ResourceAccess>,
@@ -607,6 +609,7 @@ impl Plan {
         let mut plan = Self {
             inactive_tests: Vec::new(),
             group_guards: false,
+            branch_regions: false,
             memory: Default::default(),
             ordered: Default::default(),
             access: vec![],
