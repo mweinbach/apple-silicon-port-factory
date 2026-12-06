@@ -149,8 +149,63 @@ fn minimum(g: &Gpu, k: &Kernel) {
     eprintln!("checked 320 lanes of private storage and cross-SIMD exchange, inputs and guards");
 }
 
+const FLOAT_THRESHOLDS: &[u8] = include_bytes!("../../fixtures/float_thresholds.dxil");
+
+fn float_thresholds(g: &Gpu, k: &Kernel) {
+    // Each row observes the arithmetic and the decision or encoding it feeds.
+    // The fixture requests precise operations. The nearest sqrt is the native
+    // regression target on this device, even when DXIL permits another result.
+    let e = 1.0f32 / 16384.0;
+    let planes = [
+        // Rounding 4097² before the subtraction gives 2. Fusing gives 3.
+        ([4097., 4097., -16785406., 4.], 0x4000),
+        // Separate operations give 1. Fusing gives its predecessor, which
+        // truncates to the lower half word checked directly in the next row.
+        ([1. + 12. * e, 1. - e, -11. * e, 1.], 0x3c00),
+        ([f32::from_bits(0x3f7f_ffff), 1., 0., 1.], 0x3bff),
+        // One float step above the nearest sqrt(51) changes the plane test.
+        ([f32::from_bits(0x40e4_8696), 1., 0., 51.], 0x4724),
+    ];
+    let mut words = vec![0xcdcd_cdcd; 32 * 12 + 7];
+    let mut expected = words.clone();
+    for lane in 0..32 {
+        let (p, half) = planes[lane / 8];
+        // Exercise both sides of the signed 16-bit wrap for both signs.
+        // At 0x3f804100, moving the scale into the numerator changes
+        // the truncated positive value from 32768 to 32767.
+        let x = f32::from_bits(0x3f80_40fe + (lane % 4) as u32);
+        let x = if lane & 4 == 0 { x } else { -x };
+        let y = f32::from_bits(0x3f80_4000);
+        let i = lane * 12;
+        words[i..i + 4].copy_from_slice(&p.map(f32::to_bits));
+        words[i + 4..i + 6].copy_from_slice(&[x.to_bits(), y.to_bits()]);
+        let distance = p[0] * p[1] + p[2];
+        let radius = p[3].sqrt();
+        let value = (x / y) * 32767.;
+        expected[i..i + 6].copy_from_slice(&words[i..i + 6]);
+        expected[i + 6..i + 12].copy_from_slice(&[
+            distance.to_bits(),
+            radius.to_bits(),
+            u32::from(distance <= radius),
+            value.to_bits(),
+            (value as i32 as u32) & 0xffff,
+            half,
+        ]);
+    }
+    let got = run_words(g, k, &words, 1);
+    assert_eq!(got.len(), expected.len());
+    for (i, (a, b)) in got.iter().zip(&expected).enumerate() {
+        assert_eq!(a, b, "float threshold lane {}, word {}", i / 12, i % 12);
+    }
+    eprintln!("checked 32 lanes of plane comparisons, signed packing, half conversion and guards");
+}
+
 type Oracle = fn(&Gpu, &Kernel);
-const CASES: &[(&[u8], Oracle)] = &[(BINARY64, binary64), (MINIMUM, minimum)];
+const CASES: &[(&[u8], Oracle)] = &[
+    (BINARY64, binary64),
+    (MINIMUM, minimum),
+    (FLOAT_THRESHOLDS, float_thresholds),
+];
 
 #[test]
 #[ignore = "requires a physical Metal 4 device"]
