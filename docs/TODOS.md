@@ -58,6 +58,14 @@ Related docs: [What's Next](WHATS_NEXT.md) Â· [What's Needed](WHATS_NEEDED.md) Â
 
 ## CPU & Runtime (`crates/x86-runtime`, `crates/port-loader`)
 
+- [x] Build the first [optimizing AOT compiler](OPTIMIZING_AOT.md) with bounded multi-block
+      regions, constant and liveness passes, layout scheduling and bounded parallel assembly.
+      Verify original guest paths, interior entries, hooks, PC maps and both budget modes.
+- [x] Add independently selectable ARM64 atomic, plain-call, SIMD and indirect-cache code
+      generation plus a static interpreter kernel for eligible register operations.
+- [ ] Measure the optional paths on representative frame captures and a physical iOS device
+      before considering changes to their defaults.
+
 - [x] Check finished JIT instruction words against Arm's encoding diagrams and independently
       assembled operands. [Run the A64 emitter test](DIAGNOSTICS.md#check-the-a64-words-emitted-by-the-jit)
 - [x] Check in the complete A64 encoding catalog and precompute the encoding form for each
