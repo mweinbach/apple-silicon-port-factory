@@ -710,6 +710,62 @@ mod tests {
     }
 
     #[test]
+    fn optional_lane_schedule_preserves_the_selector_for_observable_masks() {
+        use crate::native_dxil::{bindings::Plan, emit::ControlFlow};
+
+        let branch = |yes, no| Exit::Branch { cond: 0, yes, no };
+        let mut ir = guarded_graph(vec![
+            branch(1, 5),
+            branch(2, 4),
+            branch(1, 3),
+            Exit::Jump(5),
+            Exit::Jump(5),
+            Exit::Return,
+        ]);
+        let emit = |ir: &Shader, regions| {
+            let mut p = Plan::new(&[], None, 0).unwrap();
+            p.branch_regions = regions;
+            let blocks: Vec<_> = (0..ir.blocks.len())
+                .map(|i| format!("visit_{i}();"))
+                .collect();
+            let mut text = String::new();
+            let kind = super::super::write(&mut text, ir, &blocks, "return;", false, None, &p)?;
+            Ok::<_, crate::native_dxil::Error>((kind, text))
+        };
+        let (before, old) = emit(&ir, false).unwrap();
+        let (after, new) = emit(&ir, true).unwrap();
+        assert_eq!(before, ControlFlow::BlockSelector);
+        assert_eq!(after, ControlFlow::Scoped);
+        assert!(new.matches("if (block_id").count() < old.matches("if (block_id").count());
+        assert!(new.contains("} while (block_id == 1u);"), "{new}");
+        for b in 0..ir.blocks.len() {
+            assert_eq!(new.matches(&format!("visit_{b}();")).count(), 1);
+        }
+
+        // Observe the merged lanes, then move the site to the earlier
+        // side exit. Both acceptance and rejection must match the old path.
+        let site = |block| Inst {
+            loc: Location {
+                block,
+                instruction: 0,
+            },
+            result: None,
+            op: Op::Dx {
+                opcode: 117,
+                callee: 0,
+            },
+            args: vec![],
+        };
+        ir.blocks[5].code.push(site(5));
+        assert_eq!(emit(&ir, false).unwrap(), emit(&ir, true).unwrap());
+        ir.blocks[5].code.clear();
+        ir.blocks[3].code.push(site(3));
+        let old = emit(&ir, false).unwrap_err().to_string();
+        assert!(old.contains("wave or quad"), "{old}");
+        assert_eq!(old, emit(&ir, true).unwrap_err().to_string());
+    }
+
+    #[test]
     fn limit_is_the_first_entry_from_any_earlier_block() {
         // Dense overlapping intervals, repeated targets, latches and more
         // nesting than we are prepared to expose to Metal. Check the

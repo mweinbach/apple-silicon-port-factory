@@ -458,7 +458,17 @@ pub(super) fn write(
                 .values()
                 .flatten()
                 .any(|&b| super::wave::call_site(&ir.blocks[b]).is_some());
-        if convergent || loop_wave {
+        // For other reducible compute shaders, replace the repeated
+        // selector only when no instruction observes lane membership.
+        // In particular a wave on a side exit may execute on different
+        // iterations even when the loop contains no wave operation.
+        let independent = plan.branch_regions
+            && split.is_none()
+            && ir
+                .blocks
+                .iter()
+                .all(|b| super::wave::call_site(b).is_none());
+        if convergent || loop_wave || independent {
             scoped::check_loop_masks(ir, &natural, &joins)?;
             let mode = match split {
                 Some(site) => scoped::GuardMode::Split(site),

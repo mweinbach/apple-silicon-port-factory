@@ -115,6 +115,10 @@ scheduler limits optional nesting to 32 levels and uses the iterative
 writer for deep natural loops. Masked and split schedules take precedence,
 then branch regions, then grouped guards. The tests exercise crossing
 diamonds, loop exits, switch phis, duplicate edges and convergence.
+For a reducible compute graph that otherwise needs a repeated block
+selector, the feature can also choose this schedule when the whole
+shader is free of wave and quad calls. This includes the side exits.
+Irreducible graphs retain the original selector and admission rules.
 
 Build a separate player and cache for each feature set. Rebuilding without
 the feature restores the ordinary emitter. `Passes::NONE` and the DXIL
