@@ -1199,6 +1199,50 @@ fn aot_jump_table_discovery_handles_cmp_u64_max_without_overflow() {
 }
 
 #[test]
+fn aot_regions_require_unambiguous_executable_sections() {
+    let mut buf = vec![0u8; 0x4000];
+    let base = buf.as_ptr() as usize;
+    init_synth_pe(&mut buf, base as u64, 0x1000, 0x1000, 0x1000, 0x2000, 0x1000, None, None);
+    let text = 0x58 + 240;
+    let data = text + 40;
+    let write = |buf: &mut [u8], off: usize, word: u32| {
+        buf[off..off + 4].copy_from_slice(&word.to_le_bytes());
+    };
+    jit::test_set_knobs(jit::TestKnobs { aot_opt: Some(true), ..jit::TestKnobs::NONE });
+    let permitted = || unsafe { region_text(base, 0x4000) };
+    let expected = vec![(base + 0x1000, base + 0x2000)];
+    assert_eq!(permitted(), expected);
+    for flags in [
+        0x2000_0020, // execute only
+        0x4000_0020, // code without execute permission
+        0xe000_0020, // writable
+        0x6200_0020, // discardable
+    ] {
+        write(&mut buf, text + 36, flags);
+        assert!(permitted().is_empty());
+    }
+    write(&mut buf, text + 36, 0x6000_0020);
+    write(&mut buf, data + 36, 0xc000_0040); // writable, non-code
+    // Adjacent sections are fine. Even one aliased byte removes the proof.
+    assert_eq!(permitted(), expected);
+    write(&mut buf, data + 12, 0x1fff);
+    assert!(permitted().is_empty());
+    assert_eq!(unsafe { super::format::exec_sections(base, 0x4000) }, expected);
+    // Check raw-backed data extents even if their VirtualSize is zero.
+    write(&mut buf, data + 8, 0);
+    write(&mut buf, data + 16, 0x40);
+    assert!(permitted().is_empty());
+    write(&mut buf, data + 12, 0x2000);
+    assert_eq!(permitted(), expected);
+    // A PE need not list the two nonoverlapping sections in RVA order.
+    for i in 0..40 {
+        buf.swap(text + i, data + i);
+    }
+    assert_eq!(permitted(), expected);
+    jit::test_set_knobs(jit::TestKnobs::NONE);
+}
+
+#[test]
 fn aot_region_install_tracks_hooks_permissions_and_pc_spans() {
     let mut pe = TestMappedBuf::alloc(0x4000, 0x2_3580_0000);
     let base = pe.base();

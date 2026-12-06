@@ -269,10 +269,21 @@ unsafe fn code_sections(base: usize, size: usize, immutable: bool) -> Vec<(usize
     if table + nsec * 40 > size {
         return out;
     }
+    // Record every mapped extent, including data sections. An overlapping
+    // writable alias invalidates a read-only promise on the same bytes. The
+    // ordinary discovery path still accepts its original set of code ranges.
+    let mut extents = Vec::new();
     for i in 0..nsec {
         let e = table + i * 40;
         let vsize = rd32(e + 8) as usize;
         let va = rd32(e + 12) as usize;
+        if immutable {
+            let mapped = vsize.max(rd32(e + 16) as usize);
+            let end = va.saturating_add(mapped).min(size);
+            if va < end {
+                extents.push((va, end));
+            }
+        }
         let ch = rd32(e + 36);
         const MEM_READ: u32 = 0x4000_0000;
         const MEM_WRITE: u32 = 0x8000_0000;
@@ -286,6 +297,12 @@ unsafe fn code_sections(base: usize, size: usize, immutable: bool) -> Vec<(usize
         let end = va.saturating_add(vsize).min(size);
         if va < end {
             out.push((base + va, base + end));
+        }
+    }
+    if immutable {
+        extents.sort_unstable();
+        if extents.windows(2).any(|w| w[1].0 < w[0].1) {
+            return Vec::new();
         }
     }
     out

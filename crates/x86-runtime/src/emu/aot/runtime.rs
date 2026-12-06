@@ -1768,6 +1768,9 @@ unsafe fn revalidate_dir(d: &mut Dir, cur_sg: u32, delta: &crate::exe::VaDelta) 
         let mut vbc: Option<Box<BlockCache>> = None;
         let mut scratch = Vec::new();
         let mut tr_scratch = jit::TrScratch::new();
+        // Reuse the permission proof for consecutive blocks of one module.
+        // Revalidation holds the module directory across this entire pass.
+        let mut text_module = None;
         for (mi, bi, rw) in revive {
             for &(slot, h) in &rw {
                 (*(slot as *const AtomicU64)).store(h, Ordering::Relaxed);
@@ -1775,7 +1778,10 @@ unsafe fn revalidate_dir(d: &mut Dir, cur_sg: u32, delta: &crate::exe::VaDelta) 
             let m = &d.modules[mi];
             let b = m.img.blocks[bi];
             if verify_mode() != 0 && !m.slot_held[bi] {
-                tr_scratch.aot_text = unsafe { super::format::region_text(m.base, m.size) };
+                if text_module != Some(mi) {
+                    tr_scratch.aot_text = unsafe { super::format::region_text(m.base, m.size) };
+                    text_module = Some(mi);
+                }
                 let bc = vbc.get_or_insert_with(|| Box::new(BlockCache::new()));
                 let bcp: *mut BlockCache = &mut **bc;
                 let bank_vbase = m.host_addr(m.img.bank_of_off(b.code_off));
