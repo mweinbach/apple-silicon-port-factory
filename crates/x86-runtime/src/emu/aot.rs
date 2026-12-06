@@ -6,6 +6,7 @@
 //! - `cfg_discover`: PE32+ root discovery (`.pdata`, EntryPoint, Exports, TLS, CFG, DIR64 relocs) & parallel static CFG closure
 //! - `jumptable`: RIP-relative switch / jump-table abstract interpretation
 //! - `builder`: parallel block assembly, multi-bank chunk packing, `aot_prewarm_all_mapped`, `VerifyAotBatch`
+//! - `layout`: bounded block chaining within the hot section of an AOT chunk
 //! - `runtime`: live AOT module directory, lock-free shared probe table, linking/revalidation/revival, `activate`
 //! - `bg`: crash-loop guard, LRU cache eviction, background rebuild worker, JIT block profiling
 
@@ -15,6 +16,7 @@ pub mod callbacks;
 mod cfg_discover;
 mod format;
 mod jumptable;
+mod layout;
 pub(crate) mod pc_map;
 mod runtime;
 mod volatile;

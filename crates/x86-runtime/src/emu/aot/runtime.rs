@@ -3125,23 +3125,8 @@ fn resolve_host_pc_detail(pc: usize) -> Option<(String, usize, u64, u32)> {
                 return Some((m.name.clone(), m.base, 0, (off - bo64) as u32));
             }
         }
-        let bs = &m.img.blocks;
-        let i = bs.partition_point(|b| b.code_off as u64 <= off);
-        if let Some(b) = i.checked_sub(1).map(|j| &bs[j]) {
-            if off < b.code_off as u64 + b.main as u64 * 4 {
-                return Some((m.name.clone(), m.base, b.ip, (off - b.code_off as u64) as u32));
-            }
-        }
-        let ci = bs.partition_point(|b| b.cold_off as u64 <= off);
-        if let Some(b) = ci.checked_sub(1).map(|j| &bs[j]) {
-            if b.words > b.main && off < b.cold_off as u64 + (b.words - b.main) as u64 * 4 {
-                return Some((
-                    m.name.clone(),
-                    m.base,
-                    b.ip,
-                    0x8000_0000 | (off - b.cold_off as u64) as u32,
-                ));
-            }
+        if let Some((ip, sub_off)) = m.img.block_at_offset(off) {
+            return Some((m.name.clone(), m.base, ip, sub_off));
         }
         return Some((m.name.clone(), m.base, 0, 0x2000_0000 | (off as u32 & 0x1FFF_FFFF)));
     }

@@ -5043,3 +5043,145 @@ fn aot_bg_job_not_diluted_by_cached_replayed_callbacks() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn aot_layout_rebases_hot_entries_retains_fallbacks_and_replays() {
+    use crate::emu::{jit::JitCache, Cpu};
+    let mut pe = TestMappedBuf::alloc(0x4000, 0x2_3588_0000);
+    let base = pe.base();
+    let root = base as u64 + 0x1000;
+    let buf = pe.as_slice_mut();
+    init_synth_pe(
+        buf,
+        base as u64,
+        0x1000,
+        0x1000,
+        0x1000,
+        0x2000,
+        0x1000,
+        None,
+        None,
+    );
+    // Interleave two paths. A memory operation in each root prevents merging.
+    // Both final jumps leave the batch. An independently callable middle
+    // block and an unaligned read exercise the layout and conservative loads.
+    for (off, bytes) in [
+        (0x1000, &[0x8b, 0x01, 0xeb, 0x1c][..]), // mov eax,[rcx] / jmp +0x20
+        (0x1010, &[0x8b, 0x41, 4, 0xeb, 0x1b][..]), // mov eax,[rcx+4] / jmp +0x30
+        (0x1020, &[0x83, 0xc0, 9, 0xeb, 0x1b][..]), // add eax,9 / jmp +0x40
+        (0x1030, &[0x83, 0xc0, 11, 0xeb, 0x0b][..]), // add eax,11 / jmp +0x40
+    ] {
+        buf[off..off + bytes.len()].copy_from_slice(bytes);
+    }
+    buf[0x1040] = 0xcc;
+    let ips = [root, root + 16, root + 32, root + 48];
+    let name = "hot-order-test.dll";
+    let key = unsafe { module_key(base, 0x4000) };
+    let build = |on, workers, spans| {
+        jit::test_set_knobs(jit::TestKnobs {
+            aot_opt: Some(on),
+            backend: Some(15),
+            ..jit::TestKnobs::NONE
+        });
+        let mut pool = WorkerCaches::new();
+        pool.text = unsafe { region_text(base, 0x4000) };
+        unsafe {
+            super::builder::build_image_with_threads_pcmap(
+                &mut pool,
+                &ips,
+                BUILD_VBASE,
+                super::format::AOT_BANK_SPAN,
+                MAX_CODE,
+                workers,
+                None,
+                spans,
+            )
+            .unwrap()
+        }
+    };
+    let baseline = build(false, 1, false).0;
+    let (image, spans) = build(true, 1, true);
+    assert_eq!(baseline.code_bytes(), image.code_bytes());
+    assert_eq!(image.opt.joins, 0);
+    assert!(image.valid() && image.blocks_sorted);
+    assert_eq!(image.scheduled_edges, 2);
+    assert!(image.blocks[1].code_off > image.blocks[2].code_off);
+    assert_eq!(spans.iter().map(|s| s.0).collect::<Vec<_>>(), ips);
+    let bytes = encode(name, &key, &image, 0);
+    for n in [1, 2, 4] {
+        for map in [false, true] {
+            let (next, next_spans) = build(true, n, map);
+            assert_eq!(encode(name, &key, &next, 0), bytes);
+            if map {
+                assert_eq!(spans, next_spans);
+            }
+        }
+    }
+    let (_, _, image, _) = decode(&bytes).unwrap();
+    for (i, b) in image.blocks.iter().enumerate() {
+        assert_eq!(b.ip, ips[i]);
+        for w in 0..b.main {
+            let off = b.code_off + w * 4;
+            assert_eq!(image.block_at_offset(off.into()), Some((b.ip, w * 4)));
+        }
+        for w in 0..b.words - b.main {
+            let off = b.cold_off + w * 4;
+            assert_eq!(
+                image.block_at_offset(off.into()),
+                Some((b.ip, 0x8000_0000 | w * 4))
+            );
+        }
+    }
+    assert_eq!(image.block_at_offset(0), None);
+    assert_eq!(
+        image.block_at_offset((image.code_bytes() + AOT_STUBS_BYTES) as u64),
+        None
+    );
+    let mut batch = unsafe { VerifyAotBatch::build(&ips, 1) }.unwrap();
+    let mut cache = JitCache::new();
+    let mut blocks = Box::new(BlockCache::new());
+    let inputs = [0u8, 13, 0, 0, 0, 37, 0, 0, 0];
+    let mut run = |batch: &VerifyAotBatch, i: usize| {
+        let (enter, code) = batch.block_entry(ips[i]).unwrap();
+        let mut cpu = Cpu::new_zeroed();
+        cpu.rip = ips[i];
+        cpu.gpr[0] = 100;
+        cpu.gpr[1] = inputs.as_ptr() as u64 + 1;
+        unsafe { cache.run_code_for_verify(&mut cpu, &mut *blocks, Some(enter), code, 128) };
+        (cpu.rip, cpu.gpr[0])
+    };
+    assert_eq!(run(&batch, 0), (root + 32, 13));
+    assert_eq!(run(&batch, 1), (root + 48, 37));
+    assert_eq!(unsafe { batch.apply_intra_links() }, (2, 2, 0));
+    for (i, value) in [22, 48, 109, 111].into_iter().enumerate() {
+        assert_eq!(run(&batch, i), (root + 64, value));
+    }
+
+    // Repeat with production linking. Invalidate and revive one target,
+    // checking that the independent chain keeps its own linked NOP.
+    TEST_AOT.with(|c| c.set(true));
+    TEST_VERIFY.with(|c| c.set(Some(1)));
+    let installed = unsafe { install_image(name, base, 0x4000, image, Verify::All, true) }.unwrap();
+    assert_eq!(
+        (installed.live, installed.verified, installed.mismatches),
+        (4, 4, 0)
+    );
+    let is_nop = |i: usize| {
+        let Some((code, _)) = find(ips[i]) else {
+            return false;
+        };
+        let pos = (baseline.blocks[i].main - 1) as usize;
+        unsafe { (code as *const u32).add(pos).read() == 0xd503_201f }
+    };
+    assert!(is_nop(0) && is_nop(1));
+    crate::exe::register_native_va(ips[2], win32_rt::msvcrt::memset as *const () as usize);
+    revalidate(crate::exe::va_gen());
+    let independent = !is_nop(0) && is_nop(1);
+    crate::exe::unregister_native_va(ips[2]);
+    revalidate(crate::exe::va_gen());
+    let revived = is_nop(0) && is_nop(1);
+    test_uninstall();
+    TEST_VERIFY.with(|c| c.set(None));
+    jit::test_set_knobs(jit::TestKnobs::NONE);
+    assert!(independent && revived);
+}

@@ -379,10 +379,14 @@ pub(super) unsafe fn build_image_with_threads_and_limits_qos(
             let text = &text;
             let chunks_ref = &chunks;
             let next_ref = &next_chunk;
+            #[cfg(test)]
+            let knobs = jit::test_knobs();
             let h = std::thread::Builder::new()
                 .name(format!("port-aot-w{wi}"))
                 .stack_size(PARALLEL_WORKER_STACK)
                 .spawn_scoped(scope, move || {
+                    #[cfg(test)]
+                    jit::test_set_knobs(knobs);
                     if let Some(q) = worker_qos {
                         super::set_qos(q);
                     }
@@ -508,10 +512,14 @@ pub(super) unsafe fn build_image_with_threads_pcmap(
             let text = &text;
             let chunks_ref = &chunks;
             let next_ref = &next_chunk;
+            #[cfg(test)]
+            let knobs = jit::test_knobs();
             let h = std::thread::Builder::new()
                 .name(format!("port-aot-pm{wi}"))
                 .stack_size(PARALLEL_WORKER_STACK)
                 .spawn_scoped(scope, move || {
+                    #[cfg(test)]
+                    jit::test_set_knobs(knobs);
                     if let Some(q) = worker_qos {
                         super::set_qos(q);
                     }
@@ -758,8 +766,9 @@ pub fn aot_prewarm_all_mapped(max_roots_per_module: usize) -> Vec<AotPrewarmRepo
         }
         if jit::aot_opt_enabled() {
             log::info!(
-                "emu aot: prewarm {name}: {} regions, {} joined edges, {} constants folded, {} dead operations removed, {} branches resolved",
+                "emu aot: prewarm {name}: {} regions, {} joined edges, {} constants folded, {} dead operations removed, {} branches resolved, {} additional adjacent targets",
                 img.opt.regions, img.opt.joins, img.opt.folded, img.opt.removed, img.opt.branches,
+                img.scheduled_edges,
             );
         }
         let path = cache_file(&name, &key);

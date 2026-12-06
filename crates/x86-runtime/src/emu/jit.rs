@@ -539,6 +539,11 @@ std::thread_local! {
 }
 
 #[cfg(test)]
+pub(super) fn test_knobs() -> TestKnobs {
+    TEST_KNOBS.with(|c| c.get())
+}
+
+#[cfg(test)]
 pub(super) fn test_set_knobs(k: TestKnobs) {
     TEST_KNOBS.with(|c| c.set(k));
 }

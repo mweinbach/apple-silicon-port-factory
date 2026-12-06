@@ -143,6 +143,9 @@ pub(in crate::emu) fn codegen_hash() -> u64 {
             include_bytes!("../generic_ops.rs"),
             include_bytes!("../mem.rs"),
             include_bytes!("volatile.rs"),
+            include_bytes!("layout.rs"),
+            include_bytes!("builder.rs"),
+            include_bytes!("format.rs"),
             include_bytes!("../simd_kernels.rs"),
             include_bytes!("../simd_mov.rs"),
             include_bytes!("../simd_fp.rs"),
@@ -455,6 +458,8 @@ impl RelocEnt {
 pub(in crate::emu) struct Image {
     /// Build diagnostics. Never serialized or consulted when installing a cache.
     pub(super) opt: jit::OptStats,
+    /// Newly adjacent local branch targets, before any runtime invalidation.
+    pub(super) scheduled_edges: usize,
     pub(in crate::emu) stubs: AotStubOffs,
     /// Region byte offsets of every `AOT_STUBS_BYTES` stub bank (16-byte aligned, strictly
     /// ascending, always starting at `0`). Bank `0` lives at `[0..AOT_STUBS_BYTES)`; each
@@ -481,6 +486,7 @@ impl Default for Image {
     fn default() -> Self {
         Self {
             opt: jit::OptStats::default(),
+            scheduled_edges: 0,
             stubs: AotStubOffs::default(),
             stub_banks: vec![0],
             blocks: Vec::new(),
@@ -591,11 +597,27 @@ impl Image {
         }
         // 1. Lay out all hot main paths back-to-back (4-byte aligned, zero wasted NOPs).
         let base_word = AOT_STUBS_BYTES / 4 + self.code.len();
+        // Reorder only the hot bytes. Keep block records, cold offsets, links,
+        // relocations and PC spans in stable guest order for all consumers.
+        let schedule = if jit::aot_opt_enabled() {
+            super::layout::schedule(&chunk)
+        } else {
+            None
+        };
         let mut hot_words = Vec::with_capacity(chunk.len());
         let mut cur_w = base_word;
-        for &(_, _, ref b) in &chunk {
-            hot_words.push(cur_w);
-            cur_w += b.main as usize;
+        if let Some((order, extra)) = &schedule {
+            self.scheduled_edges += *extra;
+            hot_words.resize(chunk.len(), 0);
+            for &i in order {
+                hot_words[i] = cur_w;
+                cur_w += chunk[i].2.main as usize;
+            }
+        } else {
+            for &(_, _, ref b) in &chunk {
+                hot_words.push(cur_w);
+                cur_w += b.main as usize;
+            }
         }
         // 2. Lay out cold tails immediately after the chunk's hot section, matching each
         //    block's `main % 4` mod-16 alignment so 8B reloc slots and 16B vector literals
@@ -661,8 +683,17 @@ impl Image {
             }));
             self.relocs.extend(b.relocs.iter().map(|r| RelocEnt::of_split(hot_off, cold_off, main, r)));
             self.assume.extend_from_slice(&b.assume);
-            self.code.extend_from_slice(&b.words[..main as usize]);
+            if schedule.is_none() {
+                self.code.extend_from_slice(&b.words[..main as usize]);
+            }
             cold_tail.push((cold_pads[i], b));
+        }
+        if let Some((order, _)) = schedule {
+            for i in order {
+                let b = &cold_tail[i].1;
+                debug_assert_eq!(AOT_STUBS_BYTES / 4 + self.code.len(), hot_words[i]);
+                self.code.extend_from_slice(&b.words[..b.main as usize]);
+            }
         }
         for (pad, b) in cold_tail {
             for _ in 0..pad {
@@ -674,6 +705,30 @@ impl Image {
         while self.code.len() % 4 != 0 {
             self.code.push(0xD503_201F);
         }
+    }
+
+    /// Reverse-map an image offset without requiring hot offsets to be sorted.
+    /// Cold offsets are monotone, including zero-length tails. For a hot PC
+    /// the first cold offset above it identifies the start of its chunk.
+    /// Search only that chunk (at most 12 KiB of hot code for multiple blocks).
+    pub(super) fn block_at_offset(&self, off: u64) -> Option<(u64, u32)> {
+        let bs = &self.blocks;
+        let i = bs.partition_point(|b| u64::from(b.cold_off) <= off);
+        if let Some(b) = i.checked_sub(1).map(|j| &bs[j]) {
+            let delta = off - u64::from(b.cold_off);
+            if delta < u64::from(b.words - b.main) * 4 {
+                return Some((b.ip, 0x8000_0000 | delta as u32));
+            }
+        }
+        let end = bs.get(i)?.cold_off;
+        for b in bs[i..].iter().take_while(|b| b.code_off < end) {
+            if let Some(delta) = off.checked_sub(u64::from(b.code_off)) {
+                if delta < u64::from(b.main) * 4 {
+                    return Some((b.ip, delta as u32));
+                }
+            }
+        }
+        None
     }
 
     pub(in crate::emu) fn links_of(&self, b: &BlockEnt) -> &[LinkEnt] {
