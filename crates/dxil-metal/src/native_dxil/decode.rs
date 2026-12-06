@@ -660,7 +660,9 @@ pub(super) fn import(
     };
     let flags = metadata::Metadata::parse(module)?.entry(&mut reader.ir, profile, function)?;
     metadata::check_container(c, &reader.ir)?;
-    let ir = reader.read_void(module, function)?;
+    let mut ir = reader.read_void(module, function)?;
+    ir.can_fuse_products = profile.kind == dxbc::ProgramKind::Compute
+        && super::fused::allowed(module, flags);
     check_profile(&ir, module, c, profile, flags)?;
     Ok(ir)
 }

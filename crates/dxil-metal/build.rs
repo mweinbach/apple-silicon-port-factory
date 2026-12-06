@@ -89,6 +89,9 @@ fn main() {
     if cfg!(feature = "experimental-branch-regions") {
         key.bytes(b"experimental-branch-regions");
     }
+    if cfg!(feature = "experimental-fused-products") {
+        key.bytes(b"experimental-fused-products");
+    }
     if cfg!(feature = "experimental-sample-runs") {
         key.bytes(b"experimental-sample-runs");
     }

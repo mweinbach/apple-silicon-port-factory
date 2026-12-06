@@ -314,7 +314,9 @@ pub(super) fn body_with(
                 continue;
             }
             if let Some(id) = i.result {
-                if plan.load_lanes.get(&id) == Some(&0) {
+                if plan.load_lanes.get(&id) == Some(&0)
+                    || matches!(plan.fusions.get(&id), Some(super::fused::Action::Product))
+                {
                     continue;
                 }
                 let ty = ir.ty(id)?;
@@ -633,7 +635,13 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
         } if a[0] == a[1] => matches!(p, 32 | 35 | 37 | 39 | 41).to_string(),
         Op::Compare { predicate, .. } => compare(predicate, &v(0)?, &v(1)?),
         Op::Select => format!("({} ? {} : {})", v(0)?, v(1)?, v(2)?),
-        Op::Binary { code, .. } => binary(ty, code, &v(0)?, &v(1)?)?,
+        Op::Binary { code, .. } => match i.result.and_then(|id| plan.fusions.get(&id)) {
+            Some(super::fused::Action::Sum(sum)) => sum.expression(ir)?,
+            Some(super::fused::Action::Product) => {
+                return Err(invalid("unexpected standalone contracted product"));
+            }
+            None => binary(ty, code, &v(0)?, &v(1)?)?,
+        },
         Op::Cast(code) => cast(ir.ty(a[0])?, ty, code, &v(0)?)?,
         Op::Extract(1) if ir.ty(a[0])? == Ty::CompareExchange => format!("({}.y != 0u)", v(0)?),
         Op::Extract(index) => format!("{}[{index}]", v(0)?),

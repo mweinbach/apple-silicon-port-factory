@@ -17,6 +17,7 @@ mod numeric;
 
 mod atomics;
 mod defined;
+mod fused;
 mod descriptors;
 mod memory_cases;
 mod precision;

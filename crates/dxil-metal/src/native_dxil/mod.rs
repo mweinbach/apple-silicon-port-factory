@@ -7,6 +7,7 @@ mod convergence;
 mod decode;
 mod dispatch;
 mod emit;
+mod fused;
 pub mod geometry;
 mod graphics;
 mod guards;
@@ -486,6 +487,9 @@ fn plan_emission(
 ) {
     if stage == ShaderStage::Compute {
         compute_guards(ir, plan);
+        if passes.fuse_products {
+            plan.fusions = fused::derive(ir, optimizations);
+        }
         if passes.sample_runs {
             ir.sample_runs = emit::SampleRuns::derive(ir, plan, optimizations);
         }

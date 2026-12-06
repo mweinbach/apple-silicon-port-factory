@@ -192,7 +192,9 @@ fn division_and_multiply_add_at_half_texture_boundaries() {
 
     let mut input = [GUARD; N * 8];
     let mut words = input;
+    let mut fused_words = input;
     let mut pixels = [GUARD; N * 2];
+    let mut fused_pixels = pixels;
     for (lane, pixel) in pixels[..N].iter_mut().enumerate() {
         // Move either result across the threshold and vary each sign.
         let (p, bias) = match lane % 4 {
@@ -213,16 +215,48 @@ fn division_and_multiply_add_at_half_texture_boundaries() {
         words[i..i + 5].copy_from_slice(&input[i..i + 5]);
         words[i + 5..i + 7].copy_from_slice(&[q.to_bits(), sum.to_bits()]);
         *pixel = pack(q) | (pack(sum) << 16);
+        let fused = x.mul_add(y, bias);
+        fused_words[i..i + 6].copy_from_slice(&words[i..i + 6]);
+        fused_words[i + 6] = fused.to_bits();
+        fused_pixels[lane] = pack(q) | (pack(fused) << 16);
     }
     assert_eq!(pixels[0], 0x3c00_3c00);
     assert_eq!(pixels[1], 0x3c00_3bff);
     assert_eq!(pixels[2], 0x3bff_3c00);
+    assert_eq!(fused_pixels[0], 0x3bff_3c00);
 
     let g = Gpu::new();
     let uavs = range(Class::Uav, 0, 2, 0);
     let rs = root(vec![Param::DescriptorTable(vec![uavs])]);
     let layout = rs.layout();
-    for k in g.kernels(DXIL, &rs, false) {
+    let opts = CompileOptions::default();
+    let req = CompileRequest::new(DXIL, Some(&rs), &opts);
+    // Keep the original unoptimized and optimized split checks, then
+    // require the distinct exact CPU result when contraction is requested.
+    for passes in [
+        Passes::NONE,
+        Passes {
+            fuse_products: false,
+            ..Passes::default()
+        },
+        Passes {
+            fuse_products: true,
+            ..Passes::default()
+        },
+    ] {
+        let t = translate_with_passes(&req, passes).unwrap();
+        let fused = t
+            .optimizations
+            .iter()
+            .filter(|o| o.pass == "fuse_products")
+            .count();
+        assert_eq!(fused, usize::from(passes.fuse_products));
+        let k = g.native(&t);
+        let (words, pixels) = if passes.fuse_products {
+            (fused_words, fused_pixels)
+        } else {
+            (words, pixels)
+        };
         let rows = g.buffer(&bytes(&input));
         let image = g.texture(
             MTLPixelFormat::RG16Float,

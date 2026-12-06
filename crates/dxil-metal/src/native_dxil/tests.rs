@@ -7,6 +7,7 @@ use crate::{
 
 mod atomics;
 mod convergence;
+mod fused;
 mod corpus;
 mod gather;
 mod defined;

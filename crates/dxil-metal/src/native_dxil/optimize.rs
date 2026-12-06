@@ -37,6 +37,8 @@ pub struct Passes {
     pub sample_join: bool,
     /// Share identical coordinate work in consecutive fixed volume samples.
     pub sample_runs: bool,
+    /// Contract a single-use fast multiply and fast add or subtract.
+    pub fuse_products: bool,
 }
 
 impl Passes {
@@ -57,6 +59,7 @@ impl Passes {
         volume_weights: false,
         sample_join: false,
         sample_runs: false,
+        fuse_products: false,
     };
 }
 
@@ -79,6 +82,7 @@ impl Default for Passes {
             volume_weights: cfg!(feature = "experimental-volume-weights"),
             sample_join: cfg!(feature = "experimental-sample-join"),
             sample_runs: cfg!(feature = "experimental-sample-runs"),
+            fuse_products: cfg!(feature = "experimental-fused-products"),
         }
     }
 }

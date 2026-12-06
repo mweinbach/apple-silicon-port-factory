@@ -6,7 +6,7 @@ mod pixel;
 
 const GUARD: u32 = 0xcdcd_cdcd;
 
-fn dispatch(
+pub(super) fn dispatch(
     g: &Gpu,
     k: &Kernel,
     rs: &RootSignature,
