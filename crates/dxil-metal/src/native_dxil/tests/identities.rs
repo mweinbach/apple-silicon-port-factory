@@ -15,6 +15,7 @@ fn retain_inputs_stores_and_one_saturation_per_component() {
                     &req,
                     Passes {
                         scalar_identities,
+                        native_saturate: false,
                         ..base
                     },
                 )
@@ -40,6 +41,48 @@ fn retain_inputs_stores_and_one_saturation_per_component() {
                 .retain(|o| o.pass != "scalar_identities");
             simple.msl = direct.msl.clone();
             assert_eq!(simple, direct);
+        }
+    }
+}
+
+#[test]
+fn narrow_only_saturate_to_the_precise_metal_operation() {
+    let opts = CompileOptions::default();
+    let rs = waves::two_buffers(RootDescriptorKind::Srv);
+    for code in [SAT, PRECISE] {
+        for scalar_identities in [false, true] {
+            let req = CompileRequest::new(code, Some(&rs), &opts);
+            let lower = |native_saturate| {
+                translate_with_passes(
+                    &req,
+                    Passes {
+                        scalar_identities,
+                        native_saturate,
+                        ..Passes::default()
+                    },
+                )
+                .unwrap()
+            };
+            let control = lower(false);
+            let mut scoped = lower(true);
+            let count = if scalar_identities { 4 } else { 5 };
+            assert_eq!(
+                scoped
+                    .optimizations
+                    .iter()
+                    .filter(|x| x.pass == "native_saturate")
+                    .count(),
+                count
+            );
+            assert_eq!(
+                scoped.msl.matches("metal::precise::saturate(").count(),
+                count
+            );
+            assert!(!scoped.msl.contains("fast::saturate"));
+            assert!(!scoped.msl.contains("pf_min(1.0f, pf_max(0.0f, "));
+            scoped.optimizations.retain(|x| x.pass != "native_saturate");
+            scoped.msl = control.msl.clone();
+            assert_eq!(control, scoped);
         }
     }
 }

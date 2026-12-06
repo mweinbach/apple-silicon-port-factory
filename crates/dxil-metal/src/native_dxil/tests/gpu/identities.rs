@@ -46,11 +46,14 @@ fn run(reference: bool) {
     };
     for code in [SAT, PRECISE] {
         let req = CompileRequest::new(code, Some(&rs), &opts);
-        for scalar_identities in [false, true] {
+        for (scalar_identities, native_saturate) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
             let t = translate_with_passes(
                 &req,
                 Passes {
                     scalar_identities,
+                    native_saturate,
                     ..Passes::default()
                 },
             )

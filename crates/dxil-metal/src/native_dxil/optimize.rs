@@ -14,6 +14,8 @@ pub struct Passes {
     pub simplify: bool,
     /// Eliminate inverse bit operations and redundant saturation without reassociation.
     pub scalar_identities: bool,
+    /// Use precise Metal saturation for surviving scalar clamps.
+    pub native_saturate: bool,
     pub prune_control_flow: bool,
     /// Shorten live ranges by grouping single-entry regions at emission.
     pub group_guards: bool,
@@ -53,6 +55,7 @@ impl Passes {
     pub const NONE: Self = Self {
         simplify: false,
         scalar_identities: false,
+        native_saturate: false,
         prune_control_flow: false,
         group_guards: false,
         branch_regions: false,
@@ -79,6 +82,7 @@ impl Default for Passes {
         Self {
             simplify: true,
             scalar_identities: cfg!(feature = "experimental-scalar-identities"),
+            native_saturate: cfg!(feature = "experimental-native-saturate"),
             prune_control_flow: true,
             group_guards: cfg!(feature = "experimental-scope-guards"),
             branch_regions: cfg!(feature = "experimental-branch-regions"),
@@ -219,6 +223,18 @@ pub(super) fn run_with(
                         "discard the unobserved result of an atomic update",
                     ));
                 }
+            }
+        }
+    }
+    if passes.native_saturate {
+        for i in ir.blocks.iter().flat_map(|b| &b.code) {
+            if matches!(i.op, Op::Dx { opcode: 7, .. }) {
+                plan.native_saturate = true;
+                changes.push(Optimization::inst(
+                    "native_saturate",
+                    i,
+                    "use the precise binary32 saturate intrinsic",
+                ));
             }
         }
     }
