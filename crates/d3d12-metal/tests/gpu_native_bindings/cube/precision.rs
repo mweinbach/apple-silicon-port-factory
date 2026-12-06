@@ -1,5 +1,5 @@
-//! Source oracles for packed float cube sampling. No converter is the
-//! expected-value provider. Every comparison includes output guard words.
+//! Source oracles for packed float and BC6H cube sampling. No converter is
+//! the expected-value provider. Every comparison includes output guard words.
 use super::*;
 use descriptor::sampler_heap;
 use dxil_metal::native::NativeBindings;
@@ -380,6 +380,29 @@ fn tables(q: &Queue, halves: &Resource) {
             set(0, Some(&ramp), view);
             check(&record(&queries, true), &want);
         }
+    }
+
+    // Switch the same slot to BC6H. At mip 3 each face is 4x4 and
+    // constant. The last ray lies 1/256 texel inside the +X/+Z seam
+    // on +X, so +Z contributes 127/256. These weighted sums of decoded
+    // half values are exact in f32 and the seam result needs those bits.
+    let bc = super::image(q);
+    let face = |f: u32| super::expected(6 * f + 3, false).map(f32::from_bits);
+    let [x, y, z] = [0, 2, 4].map(face);
+    let corner = std::array::from_fn(|i| (x[i] + y[i] + z[i]) / 3.);
+    let seam = mix(x, z, 127. / 256.);
+    let rays = [
+        [1., 0., 0., 0., 3.],
+        [0., 0., 1., 0., 3.],
+        [1., 1., 1., 0., 3.],
+        [1., 0., 1. - 1. / 512., 0., 3.],
+    ];
+    for view in [CUBE, ARRAY] {
+        set(0, Some(&bc), view);
+        check(
+            &record(&rays, true),
+            &[x, x, z, z, corner, corner, seam, seam],
+        );
     }
 
     monotone::run(q, |texture, rays, want| {
