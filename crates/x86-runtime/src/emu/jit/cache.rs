@@ -2463,6 +2463,7 @@ pub(super) fn new_tr<'a>(
         zmm_clean: 0,
         ymm_dirty_pending: 0,
         xmm_reload_cold: None,
+        plain_spill_cold: None,
         ymm_colds,
         tsc_colds,
         sys_colds,

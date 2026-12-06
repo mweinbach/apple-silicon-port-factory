@@ -4,7 +4,7 @@
 
 use super::*;
 
-const N: u32 = 500_000;
+const N: u32 = 2_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Case {

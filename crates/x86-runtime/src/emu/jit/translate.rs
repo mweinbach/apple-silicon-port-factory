@@ -424,6 +424,8 @@ pub(super) struct Tr<'a> {
     /// Deferred cold call to `reload_xmm` when `xpin` is active and this block executes vector/XMM
     /// instructions while `XBUD` bit 2 (`xmm_spilled`) may be 1: `Some((tbnz_site, resume_pos))`.
     pub(super) xmm_reload_cold: Option<(usize, usize)>,
+    /// First integer host call after vector work. Later calls fall through.
+    pub(super) plain_spill_cold: Option<(usize, usize)>,
     /// Deferred cold calls to `clear_ymm_hi`: `(tbnz_site, resume_pos, (zmm_mask << 16) | ymm_mask)`.
     pub(super) ymm_colds: Vec<(usize, usize, u32)>,
     /// (branch to fallback, resume after counter sample, ordered read).
@@ -876,6 +878,16 @@ impl Tr<'_> {
             self.exit_side(self.ops[0].ip);
             if record_pc {
                 push_cold_span(&mut self.pc_map, self.ops, NativeSpanKind::ColdPath, c0, self.a.pos, 0, 1);
+            }
+        }
+        if let Some((fix, back)) = self.plain_spill_cold.take() {
+            let c0 = self.a.pos;
+            self.a.bind(fix);
+            self.a.bl_to(self.spill_xmm);
+            let resume = self.a.b();
+            self.a.patch(resume, back);
+            if record_pc {
+                push_cold_span(&mut self.pc_map, self.ops, NativeSpanKind::ColdPath, c0, self.a.pos, n - 1, 0);
             }
         }
         if let Some((fix, back)) = self.xmm_reload_cold.take() {
@@ -1862,12 +1874,13 @@ impl Tr<'_> {
         // so pinned XMM registers must always be spilled before `blr` and reloaded afterward.
         let compact = self.opt & OPT_PLAIN != 0;
         if self.xpin {
-            // A second integer call can skip both the call and return from
-            // spill_xmm. A vector-using block still reloads on entry.
-            let skip = compact.then(|| self.a.tbnz(XBUD, 2));
-            self.a.bl_to(self.spill_xmm);
-            if let Some(fix) = skip {
-                self.a.bind(fix);
+            // Fall through when the previous plain call already spilled XMM.
+            // Blocks using vectors reload on entry, so they always need a spill.
+            if compact && !needs_xmm && self.xmm_reload_cold.is_none() && self.plain_spill_cold.is_none() {
+                let fix = self.a.tbz(XBUD, 2);
+                self.plain_spill_cold = Some((fix, self.a.pos));
+            } else {
+                self.a.bl_to(self.spill_xmm);
             }
         }
         // Preserve x7 before marshalling the eighth argument, and restore it
@@ -1875,14 +1888,26 @@ impl Tr<'_> {
         // this is valid only for a non-reentrant plain leaf. The final 8 bytes
         // of the 16-byte aligned frame are reserved for the guest FPCR.
         let save_ras = self.ras_miss != 0;
+        // An unconditional plain call replaces RAX. Borrow its callee-saved
+        // host register for XCPU and preserve only the other eight registers.
+        // A guarded call can bail out and still needs the original RAX.
+        let borrow_rax = compact && save_ras && bail.is_none() && !needs_xmm;
         if compact {
-            let start = if save_ras { XRAS } else { XBUD };
-            self.a.stp_pre(start, start + 1, 31, -80);
-            for i in [2, 4, 6] {
-                self.a.stp_x(start + i, start + i + 1, 31, (i * 8) as i32);
-            }
-            if save_ras {
-                self.a.str(64, XCPU, 31, 64);
+            self.mov_host_lit(XA, h, hva, bail.is_some(), src);
+            if borrow_rax {
+                self.a.mov_rr(true, g(0), XCPU);
+                self.a.stp_pre(XRAS, XBUD, 31, -64);
+                self.a.stp_x(9, 10, 31, 16);
+                self.a.stp_x(11, 12, 31, 32);
+                self.a.stp_x(13, 14, 31, 48);
+            } else {
+                self.a.stp_pre(14, XCPU, 31, -80);
+                self.a.stp_x(XBUD, 9, 31, 16);
+                self.a.stp_x(10, 11, 31, 32);
+                self.a.stp_x(12, 13, 31, 48);
+                if save_ras {
+                    self.a.str(64, XRAS, 31, 64);
+                }
             }
         } else if save_ras {
             self.a.str(64, XRAS, XCPU, OFF_RAS);
@@ -1911,22 +1936,29 @@ impl Tr<'_> {
             self.a.stp_x(10, 11, 31, 16);
             self.a.stp_x(12, 13, 31, 32);
             self.a.stp_x(14, 15, 31, 48);
+            self.mov_host_lit(XA, h, hva, bail.is_some(), src);
         }
-        self.mov_host_lit(XA, h, hva, bail.is_some(), src);
         if needs_xmm {
             self.a.call_with_host_fpcr(if compact { 72 } else { 64 });
         } else {
             self.a.blr(XA);
         }
-        if compact {
-            let start = if save_ras { XRAS } else { XBUD };
+        if borrow_rax {
+            self.a.mov_rr(true, XCPU, g(0));
+            self.a.ldp_x(9, 10, 31, 16);
+            self.a.ldp_x(11, 12, 31, 32);
+            self.a.ldp_x(13, 14, 31, 48);
+            self.a.ldp_post(XRAS, XBUD, 31, 64);
+        } else if compact {
+            // Start the budget load early. It feeds the following block and
+            // the next spill decision on successive calls.
+            self.a.ldp_x(XBUD, 9, 31, 16);
             if save_ras {
-                self.a.ldr(64, XCPU, 31, 64);
+                self.a.ldr(64, XRAS, 31, 64);
             }
-            for i in [6, 4, 2] {
-                self.a.ldp_x(start + i, start + i + 1, 31, (i * 8) as i32);
-            }
-            self.a.ldp_post(start, start + 1, 31, 80);
+            self.a.ldp_x(10, 11, 31, 32);
+            self.a.ldp_x(12, 13, 31, 48);
+            self.a.ldp_post(14, XCPU, 31, 80);
         } else {
             self.a.ldp_x(8, 9, 31, 0);
             self.a.ldp_x(10, 11, 31, 16);
