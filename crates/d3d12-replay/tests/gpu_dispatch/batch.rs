@@ -101,10 +101,26 @@ fn compare_distinct_files() {
     assert_eq!(success["distinct"], 1);
     assert_eq!(success["counts"], json!({"match": 1}));
     assert_eq!(success["captures"][0]["miss_verified"], true);
+    assert_eq!(success["matches_with_changed_bytes"], 1);
+    assert_eq!(success["matches_without_changed_bytes"], 0);
     assert_ne!(
         success["captures"][0]["artifact"]["key"],
         clean["candidate_artifact"]["key"]
     );
+
+    // Null-texture reads write zero. Initializing the destination to its
+    // final value makes a real dispatch indistinguishable from doing nothing.
+    let unchanged = dir.join("unchanged.pfd");
+    let mut control = Snapshot::load(&file).unwrap();
+    for r in &mut control.resources {
+        r.before.clone_from(&r.after);
+    }
+    control.write_new(&unchanged).unwrap();
+    let weak = check("unchanged", &[&file, &unchanged], 1);
+    assert_eq!(weak["counts"], json!({"match": 2}));
+    assert_eq!(weak["matches_with_changed_bytes"], 1);
+    assert_eq!(weak["matches_without_changed_bytes"], 1);
+    assert_eq!(weak["captures"][1]["miss_verified"], true);
 
     // A failed import and a completed mismatch must both survive a later match.
     let all = check("mixed", &[&invalid, &different, &file], 1);

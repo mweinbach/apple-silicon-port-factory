@@ -6,6 +6,7 @@ from collections import Counter
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -24,6 +25,68 @@ def require(condition, message):
         raise ValueError(message)
 
 
+def validate_result(result):
+    """Validate byte accounting before the report can contribute a match."""
+    resources = result["resources"]
+    require(isinstance(resources, list) and resources, "empty resource comparison")
+    for i, resource in enumerate(resources):
+        size = resource["bytes"]
+        changed = resource["changed_in_capture"]
+        different = resource["mismatches"]
+        require(
+            resource["id"] == i
+            and all(type(x) is int for x in (size, changed, different))
+            and 0 <= changed <= size
+            and 0 <= different <= size,
+            "invalid resource counts or order",
+        )
+        first = resource["first"]
+        require((first is None) == (different == 0), "missing or spurious difference")
+        if first is not None:
+            require(
+                0 <= first["offset"] <= size - different
+                and 0 <= first["expected"] <= 255
+                and 0 <= first["actual"] <= 255
+                and first["expected"] != first["actual"],
+                "invalid first difference",
+            )
+        # Older v1 players lack extents. When supplied, both summaries must
+        # agree with their counts and with the original first difference.
+        if "capture_extent" in resource or "mismatch_extent" in resource:
+            for key, count in (("capture_extent", changed), ("mismatch_extent", different)):
+                span = resource[key]
+                require((span is None) == (count == 0), "invalid empty extent")
+                if span is None:
+                    continue
+                width = span["end"] - span["start"]
+                runs = span["runs"]
+                require(
+                    0 <= span["start"] < span["end"] <= size
+                    and 1 <= runs <= count
+                    and count + runs - 1 <= width
+                    and (runs == 1) == (count == width),
+                    "invalid byte extent",
+                )
+            unchanged = resource["mismatches_at_unchanged_bytes"]
+            require(
+                0 <= unchanged <= size - changed and 0 <= different - unchanged <= changed,
+                "inconsistent unchanged byte count",
+            )
+            if different:
+                require(
+                    resource["mismatch_extent"]["start"] == first["offset"],
+                    "first difference disagrees with extent",
+                )
+    count = sum(r["mismatches"] for r in resources)
+    require(
+        count == result["total_mismatches"]
+        and result["matched"] is (count == 0)
+        and sum(r["bytes"] for r in resources) == result["retained_bytes"]
+        and sum(r["changed_in_capture"] for r in resources) == result["changed_in_capture"],
+        "inconsistent byte counts",
+    )
+
+
 def compare(exe, source, directory, env, player=()):
     directory.mkdir()
     cmd = [*player, exe, "--dispatch", source, "--native", "--json"]
@@ -39,24 +102,34 @@ def compare(exe, source, directory, env, player=()):
     (directory / "exit").write_text(f"{rc}\n")
     label = directory.name
     require(report.stat().st_size, f"{label} exited {rc} without a report")
+    with (directory / "stderr").open("rb") as stream:
+        for line in stream:
+            require(
+                not re.search(
+                    rb"validation (?:error|failed)|MTLCommandBufferErrorDomain|failed assertion",
+                    line, re.I,
+                ),
+                f"{label} reported a Metal validation or command buffer error",
+            )
     doc = json.loads(report.read_bytes())
     require(doc["schema"] == "dispatch-comparison.v1", "unknown replay report")
     status = doc["status"]
     require(status in ("match", "mismatch", "error"), f"unknown status {status}")
     require(rc == int(status != "match"), f"{label} reported {status} but exited {rc}")
+    require(doc["mode"] == "native", "expected strict native replay")
+    require((status == "error") == bool(doc["error"]), "inconsistent error diagnostic")
+    for name in ("recorded", "candidate"):
+        if doc[name] is not None:
+            validate_result(doc[name])
     if status != "error":
         recorded = doc["recorded"]
         require(
-            (recorded is None) == doc["recorded_skipped"], "missing reference result"
+            (recorded is None) == doc["recorded_skipped"]
+            and doc["recorded_skipped"] == doc["capture"]["guarded_native_required"],
+            "inconsistent reference selection",
         )
+        require(doc["candidate"] is not None, "missing native result")
         results = [doc["candidate"]] + ([] if recorded is None else [recorded])
-        for result in results:
-            count = sum(r["mismatches"] for r in result["resources"])
-            require(
-                count == result["total_mismatches"]
-                and (count == 0) == result["matched"],
-                "inconsistent byte counts",
-            )
         require(
             (status == "match") == all(r["matched"] for r in results),
             "inconsistent comparison status",
@@ -166,6 +239,18 @@ def check(exe, out, row):
     require(
         all(digest(Path(p)) == row["sha256"] for p in row["files"]), "input changed"
     )
+    # The postimage used for each comparison must describe the same capture,
+    # including in a reference run that precedes an expected shader cache miss.
+    layout = None
+    for doc in (cold, warm, missing):
+        for name in ("recorded", "candidate"):
+            if doc[name] is not None:
+                current = [
+                    (r["bytes"], r["changed_in_capture"], r.get("capture_extent"))
+                    for r in doc[name]["resources"]
+                ]
+                require(layout is None or layout == current, "capture byte counts changed")
+                layout = current
     # A repeat may differ even when both attempts fail. Keep both full
     # comparisons. Agreement between two wrong results earns no match.
     statuses = {cold["status"], warm["status"]}
@@ -198,12 +283,18 @@ def main():
     for row in rows.values():
         try:
             row["status"] = check(exe, out, row)
-        except (OSError, ValueError, KeyError, TypeError) as exc:
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
             row.update(status="error", diagnostic=str(exc))
         print(row["status"], row["files"][0], flush=True, file=sys.stderr)
     counts = Counter(row["status"] for row in rows.values())
+    changed_matches = sum(
+        row["status"] == "match" and row["build"]["candidate"]["changed_in_capture"] > 0
+        for row in rows.values()
+    )
     summary = dict(
         schema="dispatch-checks.v1",
+        matches_with_changed_bytes=changed_matches,
+        matches_without_changed_bytes=counts["match"] - changed_matches,
         replay_sha256=binary,
         files=len(args.files),
         distinct=len(rows),
@@ -213,7 +304,9 @@ def main():
     report = json.dumps(summary, indent=2) + "\n"
     (out / "summary.json").write_text(report)
     sys.stdout.write(report)
-    return int(counts["match"] != len(rows))
+    # Preserve the strict byte verdict. A no-op could match an unchanged
+    # postimage, so that input cannot qualify a batch on its own or in a mix.
+    return int(changed_matches != len(rows))
 
 
 if __name__ == "__main__":

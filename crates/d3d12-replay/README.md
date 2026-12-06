@@ -169,8 +169,11 @@ Python 3 and the Metal tools. Each distinct SHA-256 gets its own native
 build, a second process denied the compiler tools, and an empty-cache
 control. The player must reopen the same artifact. The empty store must
 refuse its exact key. The script enables API and GPU validation. It
-returns success only if both comparisons pass for every input and every
-cache check succeeds.
+returns success only if both comparisons pass for every input, every
+cache check succeeds and every input has a changed byte in the recording.
+The summary separates `matches_with_changed_bytes` from
+`matches_without_changed_bytes`. Both count as raw byte matches. The
+second group cannot distinguish correct execution from a no-op.
 
 ```sh
 python3 scripts/check_dispatches.py "$bin" out/dispatch-check first.pfd second.pfd

@@ -498,7 +498,9 @@ python3 scripts/check_dispatches.py "$bin" out/dispatch-check captures/*.pfd
 Keep `out/dispatch-check/summary.json` even when the command fails.
 It counts duplicate files once and separates completed mismatches from
 errors. The per-file reports retain both runs and the first differing
-byte of each resource. A match with zero changed bytes is weak evidence.
+byte of each resource. The batch preserves every raw match. Only inputs
+with a changed byte contribute to `matches_with_changed_bytes`. An unchanged
+match increments `matches_without_changed_bytes` and fails qualification.
 The check runs captured GPU programs, so use only files you trust.
 
 ## Prepare another machine
