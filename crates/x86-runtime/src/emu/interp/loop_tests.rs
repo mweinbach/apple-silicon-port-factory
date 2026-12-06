@@ -145,3 +145,40 @@ fn warm_interpreter_loop_invalidated_by_mode_and_hook_changes() {
     loops::FORCE.with(|c| c.set(None));
     jit::force(0);
 }
+
+#[test]
+fn byte_recurrences_match_at_every_budget_cut() {
+    let data: [u8; 1248] = core::array::from_fn(|i| (137 * i + i / 17) as u8);
+    for lookup in [false, true] {
+        let ip = guest(|a| {
+            let mut top = a.create_label();
+            a.set_label(&mut top).unwrap();
+            if lookup {
+                a.movzx(r9d, al).unwrap();
+                a.movzx(edx, byte_ptr(rcx)).unwrap();
+                a.xor(r9, rdx).unwrap();
+                a.shr(eax, 7).unwrap();
+                a.xor(eax, dword_ptr(r8 + r9 * 4 + 3)).unwrap();
+                a.lea(rcx, qword_ptr(rcx + 1)).unwrap();
+                a.sub(r10, 1).unwrap();
+            } else {
+                a.movsx(edx, byte_ptr(rcx)).unwrap();
+                a.or(edx, 0x20).unwrap();
+                a.xor(edx, eax).unwrap();
+                a.imul_3(eax, edx, -1237).unwrap();
+                a.inc(rcx).unwrap();
+                a.cmp(rcx, r11).unwrap();
+            }
+            a.jne(top).unwrap();
+        });
+        let mut cpu = Cpu::new_zeroed();
+        cpu.gpr[0] = 0x8234_5161_9988_3421;
+        cpu.gpr[1] = data.as_ptr() as u64;
+        cpu.gpr[8] = cpu.gpr[1] + 129;
+        cpu.gpr[10] = 19;
+        cpu.gpr[11] = cpu.gpr[1] + 19;
+        cpu.jx.lb_on = 1;
+        cpu.last_bits.fill(16);
+        compare_budgets(ip, &cpu, 155, None);
+    }
+}

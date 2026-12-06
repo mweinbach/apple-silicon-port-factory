@@ -15,13 +15,17 @@ use crate::emu::{mem, regfile_ext::is_valid_guest_range, Cpu, BLK_MAX_INSNS};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
+mod control;
+mod hash;
 mod scan;
 #[cfg(test)]
 mod tests;
 
 pub(in crate::emu) const MODE_BIT: u64 = 1 << 32;
 pub(in crate::emu) const TAG: u8 = u8::MAX;
-const MAX_PLANS: usize = 4096;
+// Bound the auxiliary allocation on worker-heavy games. Round the slot
+// size up so the table can grow geometrically without exceeding the cap.
+const MAX_PLANS: usize = (256 << 10) / core::mem::size_of::<Slot>().next_power_of_two();
 const _: () = assert!(BLK_MAX_INSNS < TAG as usize && MAX_PLANS <= u16::MAX as usize);
 
 #[cfg(test)]
@@ -54,9 +58,11 @@ impl Counter {
 }
 
 static SCAN: Counter = Counter::new("scan");
+static MULTIPLY: Counter = Counter::new("multiply");
+static TABLE: Counter = Counter::new("table");
 
 fn report() {
-    for counter in [&SCAN] {
+    for counter in [&SCAN, &MULTIPLY, &TABLE] {
         let ops = counter.guest_ops.load(Ordering::Relaxed);
         if ops != 0 {
             log::info!("emu: loop-kernel {} guest_ops={ops}", counter.name);
@@ -88,6 +94,8 @@ struct Slot {
 
 enum Kernel {
     Scan(scan::Scan),
+    Multiply(hash::Multiply),
+    Table(hash::Table),
 }
 
 impl Kernel {
@@ -96,7 +104,10 @@ impl Kernel {
         if body.is_empty() || branch.kind != K_JCC || branch.imm != body[0].ip {
             return None;
         }
-        scan::Scan::compile(body, branch.x).map(Self::Scan)
+        scan::Scan::compile(body, branch.x)
+            .map(Self::Scan)
+            .or_else(|| hash::Multiply::compile(body, branch.x).map(Self::Multiply))
+            .or_else(|| hash::Table::compile(body, branch.x).map(Self::Table))
     }
 }
 
@@ -147,6 +158,8 @@ impl Plans {
         }
         let (trips, counter) = match &slot.kernel {
             Kernel::Scan(s) => (unsafe { s.run(cpu, limit) }, &SCAN),
+            Kernel::Multiply(m) => (unsafe { m.run(cpu, limit) }, &MULTIPLY),
+            Kernel::Table(t) => (unsafe { t.run(cpu, limit) }, &TABLE),
         };
         debug_assert!(trips <= limit);
         if trips != 0 {
@@ -200,4 +213,23 @@ impl Address {
     fn scale(&self, r: u8) -> u64 {
         u64::from(self.base == r) + (u64::from(self.index == r) << self.shift)
     }
+}
+
+fn distinct(regs: &[u8]) -> bool {
+    let mut seen = 0u16;
+    for &reg in regs {
+        if !writable(reg) || seen & (1 << reg) != 0 {
+            return false;
+        }
+        seen |= 1 << reg;
+    }
+    true
+}
+
+/// Numeric range proof only. Does not issue a speculative read or write.
+/// Steps are bounded at preparation and trips by the enclosing burst.
+#[inline]
+fn span(first: u64, stride: u64, bytes: usize, n: u32) -> bool {
+    debug_assert!(n != 0 && stride <= 9 * u64::from(u16::MAX));
+    is_valid_guest_range(first, stride as usize * (n as usize - 1) + bytes)
 }

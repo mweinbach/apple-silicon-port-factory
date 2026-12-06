@@ -221,3 +221,6 @@ fn scan_stops_at_last_byte_before_inaccessible_page() {
         assert!(cpu.zf);
     }
 }
+
+#[path = "hash_tests.rs"]
+mod hash_tests;
