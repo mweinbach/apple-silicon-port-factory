@@ -38,7 +38,7 @@ fn native_guest_errors() {
         } else {
             eprintln!("skipping DXR cases (requires Metal ray tracing)");
         }
-        if env::var_os(dsv::CHECK_TRACE).is_some() {
+        if env::var_os("PORT_D3D12_TRACE_RECIPES").is_some() {
             assert_eq!(pipeline.policy(), CompilerPolicy::Native, "DSV trace child skipped");
         }
         if pipeline.policy() == CompilerPolicy::Native {
@@ -130,7 +130,6 @@ fn exercise(root: &Path, selected: bool) {
         .env("PORT_PSO_CACHE", root.join("psos"))
         .env("PORT_PSO_MANIFEST", root.join("recipes"))
         .env("PORT_SHADER_MANIFEST", root.join("requests"))
-        .env_remove(dsv::CHECK_TRACE)
         .env_remove("PORT_D3D12_TRACE_RECIPES")
         .env("PORT_D3D12_DSV_TRACE", cs)
         .env_remove("PORT_SHADER_SELECTION")
@@ -141,8 +140,7 @@ fn exercise(root: &Path, selected: bool) {
         }
         if backend == "cache-only" {
             if !selected {
-                let key = dsv::compatible_recipe(root);
-                cmd.env("PORT_D3D12_TRACE_RECIPES", &key).env(dsv::CHECK_TRACE, key);
+                cmd.env("PORT_D3D12_TRACE_RECIPES", dsv::compatible_recipe(root));
             }
             cmd.env_remove("PORT_SHADER_COMPILER")
                 .env("PORT_SHADER_FINGERPRINT", fs::read_to_string(&namespace).unwrap());

@@ -17,8 +17,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(super) const CHECK_TRACE: &str = "PORT_TEST_DSV_TRACE_KEY";
-
 // Select one compatible recipe from the cold child's own portable manifest.
 // The other PSO shares its shaders but has a different DSV format.
 pub(super) fn compatible_recipe(root: &Path) -> String {
@@ -200,7 +198,7 @@ fn handles(d: &Com, kind: u32) -> (Com, usize, usize) {
     (h, cpu, cpu + stride as usize)
 }
 
-fn draw(pipeline_format: u32, view_format: u32) {
+fn draw(pipeline_format: u32, view_format: u32, tracing: bool) {
     let d = device();
     let q = d.queue();
     let a = d.alloc();
@@ -357,7 +355,7 @@ fn draw(pipeline_format: u32, view_format: u32) {
             "{e}"
         );
         if depth_trace_enabled() {
-            if std::env::var_os(CHECK_TRACE).is_some() {
+            if tracing {
                 assert!(
                     e.contains("recorded_tickets=[") && !e.contains("recorded_tickets=[]"),
                     "{e}"
@@ -393,8 +391,7 @@ fn draw(pipeline_format: u32, view_format: u32) {
     assert_eq!(l.close(), S_OK);
     // On one replay, put the only traced list past the queue's inline array.
     // Its completion must still be attached to its own native recording.
-    let overflow = std::env::var_os(CHECK_TRACE).is_some()
-        && std::env::var("PORT_ASYNC_COMMIT").as_deref() == Ok("1");
+    let overflow = tracing && std::env::var("PORT_ASYNC_COMMIT").as_deref() == Ok("1");
     let mut prefix = Vec::new();
     if overflow {
         for _ in 0..8 {
@@ -423,7 +420,12 @@ fn draw(pipeline_format: u32, view_format: u32) {
 }
 
 pub(super) fn run() {
-    let key = std::env::var(CHECK_TRACE).ok();
+    let key = std::env::var("PORT_D3D12_TRACE_RECIPES").ok();
+    assert_eq!(
+        key.is_some(),
+        std::env::var("PORT_SHADER_BACKEND").as_deref() == Ok("cache-only"),
+        "each native cache-only child must trace the compatible recipe"
+    );
     if key.is_some() {
         log::set_logger(&Trace).unwrap();
         log::set_max_level(log::LevelFilter::Warn);
@@ -433,7 +435,7 @@ pub(super) fn run() {
         (20, 45), // Inexact DXGI view with identical normalized Metal storage.
         (40, 20), // Exact view, incompatible pipeline.
     ] {
-        draw(pso, view);
+        draw(pso, view, key.is_some());
         if let Some(key) = &key {
             check_events(key, (pso, view) == (20, 20));
         }
