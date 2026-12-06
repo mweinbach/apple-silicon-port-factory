@@ -211,11 +211,56 @@ fn float_thresholds(g: &Gpu, k: &Kernel) {
     eprintln!("checked 32 lanes of plane comparisons, signed packing, half conversion and guards");
 }
 
+const AFFINE_ROUND: &[u8] = include_bytes!("../../fixtures/affine_round.dxil");
+
+fn affine_round(g: &Gpu, k: &Kernel) {
+    // A translation cancels the largest product. The two orders retain
+    // different small terms. Interpolation moves those terms across a
+    // signed nearest-even packing boundary, including ties on either side.
+    const STRIDE: usize = 16;
+    let mut input = vec![0xcdcd_cdcd; 32 * STRIDE + 7];
+    let mut expected = input.clone();
+    let mut distinct = 0;
+    let mut ties = 0;
+    for lane in 0..32 {
+        let sign = if lane & 1 == 0 { 1.0f32 } else { -1.0f32 };
+        let base = sign * 4096.0;
+        let point = [base, sign / 8192.0, sign / 16384.0, sign / 16.0];
+        let axis = [1.0, 1.0, 1.0 + (lane >> 3) as f32, -base];
+        let alpha = [0.0f32, 0.25, 0.5, 0.75][(lane >> 1) & 3];
+        let scale = 8192.0f32;
+        let i = lane * STRIDE;
+        input[i..i + 4].copy_from_slice(&point.map(f32::to_bits));
+        input[i + 4..i + 8].copy_from_slice(&axis.map(f32::to_bits));
+        input[i + 8..i + 10].copy_from_slice(&[alpha.to_bits(), scale.to_bits()]);
+        let x = point[0] * axis[0];
+        let y = point[1] * axis[1];
+        let z = point[2] * axis[2];
+        let a = ((x + y) + z) + axis[3];
+        let b = ((axis[3] + x) + y) + z;
+        let [p, q] = [a, b].map(|v| (v + (point[3] - v) * alpha) * scale);
+        let packed = [p, q].map(|v| v.round_ties_even() as i32 as u32 & 65535);
+        distinct += usize::from(packed[0] != packed[1]);
+        ties += usize::from(q.fract().abs() == 0.5);
+        expected[i..i + 10].copy_from_slice(&input[i..i + 10]);
+        expected[i + 10..i + 14].copy_from_slice(&[a, b, p, q].map(f32::to_bits));
+        expected[i + 14..i + 16].copy_from_slice(&packed);
+    }
+    assert!(distinct > 0 && ties > 0);
+    let actual = run_words(g, k, &input, 1);
+    assert_eq!(actual.len(), expected.len());
+    for (i, (x, y)) in actual.iter().zip(&expected).enumerate() {
+        assert_eq!(x, y, "affine lane {} word {}", i / STRIDE, i % STRIDE);
+    }
+    eprintln!("checked 32 affine rows with {distinct} distinct encodings and {ties} ties");
+}
+
 type Oracle = fn(&Gpu, &Kernel);
 const CASES: &[(&[u8], Oracle)] = &[
     (BINARY64, binary64),
     (MINIMUM, minimum),
     (FLOAT_THRESHOLDS, float_thresholds),
+    (AFFINE_ROUND, affine_round),
 ];
 
 #[test]
