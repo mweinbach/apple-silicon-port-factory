@@ -371,7 +371,7 @@ unsafe fn aot_translate_rec(
 /// Codegen knob vector for the AOT key: every input of the translation / `emit_stubs`
 /// that is not guest memory or host-callable state (those are hashed / assumed).
 pub(in crate::emu) fn aot_knob_bits() -> u64 {
-    let bits: [(u32, u64); 26] = [
+    let bits: [(u32, u64); 27] = [
         (0, ras_enabled() as u64),
         (1, flags_dead_mask() as u64), // 2 bits
         (3, ro_plain_enabled() as u64),
@@ -389,7 +389,8 @@ pub(in crate::emu) fn aot_knob_bits() -> u64 {
         (18, crate::emu::fast_enabled() as u64),
         (19, u64::from(crate::emu::features::host().bits())), // 8 bits; block length is in codegen_hash
         (27, aot_probe_enabled() as u64),
-        (28, 3u64), // codegen rev 3 (2 bits: 28..29)
+        (AOT_COMPACT_PLAIN_BIT, u64::from(backend_opt() & OPT_PLAIN != 0)),
+        (29, 1u64), // remaining codegen revision marker
         (30, xmm_pin_enabled() as u64),
         (31, fast_nan_enabled() as u64),
         (32, last_bits_enabled() as u64),
@@ -419,6 +420,41 @@ pub(in crate::emu) fn aot_knob_bits() -> u64 {
 #[cfg(test)]
 mod jit_aot_tests {
     use super::*;
+
+    #[test]
+    fn compact_plain_static_layout_uses_recorded_knobs() {
+        const VBASE: usize = 0x2000_0000_0000;
+        for ras in [false, true] {
+            for xmm_pin in [false, true] {
+                let mut sizes = [0; 2];
+                for (i, backend) in [0, OPT_PLAIN].into_iter().enumerate() {
+                    let ctx = TestKnobs {
+                        backend: Some(backend),
+                        ras: Some(ras),
+                        xmm_pin: Some(xmm_pin),
+                        ..TestKnobs::NONE
+                    };
+                    test_set_knobs(ctx);
+                    let knobs = aot_knob_bits();
+                    assert_eq!((knobs >> AOT_COMPACT_PLAIN_BIT) & 1, i as u64);
+                    let mut buf = vec![0u32; AOT_STUBS_BYTES / 4];
+                    let want = unsafe { aot_emit_stubs(buf.as_mut_ptr(), VBASE) }.unwrap();
+                    // A static packager may have the opposite settings from the producer.
+                    test_set_knobs(TestKnobs { backend: Some(backend ^ OPT_PLAIN), ..ctx });
+                    let (got, _) = unsafe {
+                        emit_static_stubs_with_veneer(buf.as_mut_ptr(), VBASE, knobs, &want)
+                    }.unwrap();
+                    assert_eq!(got, want);
+                    let (words, _) = unsafe {
+                        test_emit_stubs_and_veneer_for_knobs(knobs, true, true)
+                    }.unwrap();
+                    sizes[i] = words;
+                }
+                assert!(sizes[1] < sizes[0], "compact plain frame: {sizes:?}");
+            }
+        }
+        test_set_knobs(TestKnobs::NONE);
+    }
 
     #[test]
     fn static_stub_veneer_layout_and_bl_target() {

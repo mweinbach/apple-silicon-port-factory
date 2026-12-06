@@ -34,6 +34,7 @@ pub(super) struct StubCfg {
     pub(super) hx: bool,
     pub(super) count_probe_hits: bool,
     pub(super) count_plain_hits: bool,
+    pub(super) compact_plain: bool,
     /// When true, emit a relocatable `bl 0` (`ARM64_RELOC_BRANCH26 -> _port_static_aot_host_xfer`)
     /// instead of a baked 64-bit host pointer, and pad before `ras_miss` to match `target_ras_miss`.
     pub(super) static_pic: bool,
@@ -54,6 +55,7 @@ impl StubCfg {
             hx: hostcall_enabled(),
             count_probe_hits: cfg!(test) || crate::emu::jit_stats::enabled(),
             count_plain_hits: true,
+            compact_plain: backend_opt() & OPT_PLAIN != 0,
             static_pic: false,
             target_ras_miss: None,
         }
@@ -78,6 +80,7 @@ impl StubCfg {
             hx: bit(13),
             count_probe_hits,
             count_plain_hits,
+            compact_plain: bit(AOT_COMPACT_PLAIN_BIT),
             static_pic: true,
             target_ras_miss: want_ras_miss,
         }
@@ -624,13 +627,27 @@ pub(super) fn emit_stubs_cfg(a: &mut Asm, cfg: StubCfg) -> (Stubs, Option<usize>
     // Saving `XRAS` (`x7`) directly in the stack frame (instead of `[XCPU, OFF_RAS]`) removes the
     // serial `sp -> XCPU -> XRAS -> [XRAS]` pointer-chase from the post-call return critical path.
     let plain_int_shared = a.pos;
-    a.addsub_ri(true, true, false, 31, 31, 96, false); // sub sp, sp, #96
-    a.stp_x(7, 8, 31, 0);   // XRAS (x7), XBUD (x8)
-    a.stp_x(9, 10, 31, 16);
-    a.stp_x(11, 12, 31, 32);
-    a.stp_x(13, 14, 31, 48);
-    a.stp_x(15, 30, 31, 64); // XCPU (x15), x30
-    a.str(64, T3, 31, 80);
+    // Only unconditional, non-reentrant integer calls enter here. Guest
+    // RAX will be replaced on return, so its callee-saved register can hold
+    // the return VA (T3), including across the cold first-spill helper.
+    let ras_off = if cfg.compact_plain {
+        a.mov_rr(true, g(0), T3);
+        a.stp_pre(13, 14, 31, -80);
+        16
+    } else {
+        a.addsub_ri(true, true, false, 31, 31, 96, false);
+        0
+    };
+    a.stp_x(XRAS, XBUD, 31, ras_off);
+    a.stp_x(9, 10, 31, ras_off + 16);
+    a.stp_x(11, 12, 31, ras_off + 32);
+    if !cfg.compact_plain {
+        a.stp_x(13, 14, 31, 48);
+    }
+    a.stp_x(XCPU, 30, 31, 64);
+    if !cfg.compact_plain {
+        a.str(64, T3, 31, 80);
+    }
     a.ldp_x(4, 5, g(4), 0x20);
     a.ldp_x(6, 7, g(4), 0x30);
     let (plain_need_spill, plain_after_spill) = if xpin {
@@ -643,19 +660,26 @@ pub(super) fn emit_stubs_cfg(a: &mut Asm, cfg: StubCfg) -> (Stubs, Option<usize>
         a.mov_rr(true, j as u32, g(gi));
     }
     a.blr(XA);
-    // Capture `x0` into callee-saved `g(0)` immediately and issue all return-critical loads
-    // (`XRAS`, `XBUD`, `XCPU`, `x30`, `T3`) first in parallel from `sp`.
+    if cfg.compact_plain {
+        a.mov_rr(true, T3, g(0));
+    }
     a.mov_rr(true, g(0), 0);
-    a.ldp_x(7, 8, 31, 0);    // XRAS, XBUD
-    a.ldp_x(15, 30, 31, 64); // XCPU, x30
-    a.ldr(64, T3, 31, 80);
-    a.ldp_x(9, 10, 31, 16);
+    a.ldp_x(XRAS, XBUD, 31, ras_off);
+    a.ldp_x(XCPU, 30, 31, 64);
+    if !cfg.compact_plain {
+        a.ldr(64, T3, 31, 80);
+    }
+    a.ldp_x(9, 10, 31, ras_off + 16);
     if cfg.count_plain_hits {
         a.ldr(64, 2, XCPU, OFF_PLAINHITS);
     }
-    a.ldp_x(11, 12, 31, 32);
-    a.ldp_x(13, 14, 31, 48);
-    a.addsub_ri(true, false, false, 31, 31, 96, false); // add sp, sp, #96
+    a.ldp_x(11, 12, 31, ras_off + 32);
+    if cfg.compact_plain {
+        a.ldp_post(13, 14, 31, 80);
+    } else {
+        a.ldp_x(13, 14, 31, 48);
+        a.addsub_ri(true, false, false, 31, 31, 96, false);
+    }
     if cfg.count_plain_hits {
         a.addsub_ri(true, false, false, 2, 2, 1, false);
         a.str(64, 2, XCPU, OFF_PLAINHITS);
@@ -709,12 +733,12 @@ pub(super) fn emit_stubs_cfg(a: &mut Asm, cfg: StubCfg) -> (Stubs, Option<usize>
 
     // Cold first-spill path for `plain_int_shared` (taken only when `XBUD` bit 2 == 0):
     // spills `v16..v31` (+ `v8..v15` if `XBUD` bit 0 == 1), sets `XBUD` bit 2 = 1, and updates
-    // `[sp, #8]` so the post-call `ldp x7, x8` restores `XBUD` with bit 2 == 1.
+    // the saved budget so the post-call `ldp x7, x8` restores bit 2 == 1.
     if let (Some(f), Some(sp_pos)) = (plain_need_spill, spill_xmm) {
         a.bind(f);
         let addr = a.addr_of(sp_pos);
         a.bl_to(addr);
-        a.str(64, XBUD, 31, 8);
+        a.str(64, XBUD, 31, ras_off as u32 + 8);
         let b_res = a.b();
         a.patch(b_res, plain_after_spill);
     }

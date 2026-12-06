@@ -555,6 +555,9 @@ pub(super) fn test_set_ro(ranges: Vec<(u64, u64)>) {
 
 pub(super) const OPT_ATOMIC: u8 = 1;
 pub(super) const OPT_PLAIN: u8 = 2;
+/// Bit 28 was a constant revision marker. The source hash rejects old
+/// compilers. Static images now use it to reproduce the exact stub layout.
+const AOT_COMPACT_PLAIN_BIT: u32 = 28;
 pub(super) const OPT_SHUFFLE: u8 = 4;
 pub(super) const OPT_IC: u8 = 8;
 

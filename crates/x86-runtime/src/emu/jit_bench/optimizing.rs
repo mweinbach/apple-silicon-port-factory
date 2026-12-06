@@ -10,6 +10,7 @@ const N: u32 = 2_000_000;
 enum Case {
     Cas,
     Plain,
+    PlainIndirect,
     Shuffle,
     MemoryShuffle,
     Indirect,
@@ -21,7 +22,7 @@ impl Case {
     fn backend(self) -> Option<u8> {
         match self {
             Self::Cas => Some(jit::OPT_ATOMIC),
-            Self::Plain => Some(jit::OPT_PLAIN),
+            Self::Plain | Self::PlainIndirect => Some(jit::OPT_PLAIN),
             Self::Shuffle | Self::MemoryShuffle => Some(jit::OPT_SHUFFLE),
             Self::Indirect => Some(jit::OPT_IC),
             Self::Registers | Self::Memory => None,
@@ -36,9 +37,12 @@ impl Case {
         a.xor(eax, eax)?;
         match self {
             Self::Cas => a.mov(edx, 1)?,
-            Self::Plain => {
+            Self::Plain | Self::PlainIndirect => {
                 a.sub(rsp, 0x48)?;
                 a.mov(ecx, 7)?;
+                if self == Self::PlainIndirect {
+                    a.mov(r11, host)?;
+                }
             }
             Self::Shuffle => {
                 a.vmovdqu(ymm0, ymmword_ptr(rcx))?;
@@ -59,8 +63,12 @@ impl Case {
                 a.lock().cmpxchg(qword_ptr(rcx), rdx)?;
                 a.add(edx, 1)?;
             }
-            Self::Plain => {
-                a.call(host)?;
+            Self::Plain | Self::PlainIndirect => {
+                if self == Self::PlainIndirect {
+                    a.call(r11)?;
+                } else {
+                    a.call(host)?;
+                }
                 a.mov(rcx, rax)?;
             }
             Self::Shuffle => {
@@ -96,7 +104,7 @@ impl Case {
         a.sub(r9d, 1)?;
         a.jnz(top)?;
         match self {
-            Self::Plain => a.add(rsp, 0x48)?,
+            Self::Plain | Self::PlainIndirect => a.add(rsp, 0x48)?,
             Self::Shuffle => {
                 a.vmovdqu(ymmword_ptr(rcx), ymm0)?;
                 a.vmovdqu(ymmword_ptr(rcx + 32), ymm1)?;
@@ -147,6 +155,7 @@ fn measure(case: Case, ip: u64, data: usize, opt: bool) -> ResultRow {
         let blocks = jit::test_dump_take();
         reset();
         let initial = jit::test_executed();
+        let initial_hits = jit::test_stub_plain_hits();
         fast::arm64::EXECUTED.with(|n| n.set(0));
         let start = Instant::now();
         let result = call();
@@ -162,7 +171,10 @@ fn measure(case: Case, ip: u64, data: usize, opt: bool) -> ResultRow {
         if case == Case::Indirect {
             assert_eq!(result.0, u64::from(N));
         }
-        if case == Case::Plain {
+        if case == Case::PlainIndirect {
+            assert_eq!(jit::test_stub_plain_hits() - initial_hits, u64::from(N));
+        }
+        if matches!(case, Case::Plain | Case::PlainIndirect) {
             assert_eq!(result.0, 7 + u64::from(N));
         }
         ResultRow {
@@ -190,6 +202,7 @@ fn bench_optimization_switches() {
     for case in [
         Case::Cas,
         Case::Plain,
+        Case::PlainIndirect,
         Case::Shuffle,
         Case::MemoryShuffle,
         Case::Indirect,
@@ -200,7 +213,7 @@ fn bench_optimization_switches() {
         let data = arena_alloc(64, 64) as usize;
         let host = ip + 0x1000;
         let f = plus_one as *const () as usize;
-        if case == Case::Plain {
+        if matches!(case, Case::Plain | Case::PlainIndirect) {
             routes::test_set_extra_plain_flags(f, DF_PLAIN);
             crate::exe::register_native_va(host, f);
         }
@@ -218,7 +231,7 @@ fn bench_optimization_switches() {
             eprintln!("opt case={case:?} sample={i} ns_baseline={:.4} ns_opt={:.4} hot_words={}->{} translated={} kernel={}",
                 a.ns, b.ns, a.hot_words, b.hot_words, b.translated, b.arm_ops);
         }
-        if case == Case::Plain {
+        if matches!(case, Case::Plain | Case::PlainIndirect) {
             crate::exe::unregister_native_va(host);
             routes::test_set_extra_plain_flags(f, 0);
         }
