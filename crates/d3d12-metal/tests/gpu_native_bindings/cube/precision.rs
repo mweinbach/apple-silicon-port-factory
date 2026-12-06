@@ -44,6 +44,9 @@ fn label(layer: u32, face: u32, mip: u32, x: u32, y: u32) -> [f32; 4] {
 
 fn packed([r, g, b, _]: [f32; 4]) -> u32 {
     let code = |x: f32, bits: u32| {
+        if x == 0. {
+            return 0;
+        }
         assert!(x.is_normal() && x > 0.);
         let lost = 23 - bits;
         assert_eq!(x.to_bits() & ((1 << lost) - 1), 0);
@@ -348,6 +351,35 @@ fn tables(q: &Queue, halves: &Resource) {
             want.extend([a, sample(u32::from(r[3] > 0.5))]);
         }
         check(&l, &want);
+    }
+
+    // A cube projected to one array element and the reverse projection
+    // must preserve both the requested direction and fractional mip.
+    // Red is the upper mip weight. Green is its complement. The blue
+    // labels at the positive corner average to (3 + 9 + 15) / 3.
+    let ramp = upload_with(q, |_, face, mip, _, _| {
+        let blue = 3. * (face + 1) as f32;
+        packed(match mip {
+            1 => [0., 1., blue, 1.],
+            2 => [1., 0., blue, 1.],
+            _ => [2.; 4],
+        })
+    });
+    for (direction, blue) in [([1., 0., 0.], 3.), ([1., 1., 1.], 9.)] {
+        let [x, y, z] = direction;
+        let mut queries = vec![];
+        let mut want = vec![];
+        let half = 0.5_f32;
+        let ramp_lods = (0..=256).map(|i| i as f32 / 256.);
+        for lod in ramp_lods.chain([half.next_down(), half.next_up(), -1., 2.]) {
+            queries.push([x, y, z, 0., lod]);
+            let f = lod.clamp(0., 1.);
+            want.extend([[f, 1. - f, blue, 1.]; 2]);
+        }
+        for view in [SINGLE, ONE] {
+            set(0, Some(&ramp), view);
+            check(&record(&queries, true), &want);
+        }
     }
 
     monotone::run(q, |texture, rays, want| {
