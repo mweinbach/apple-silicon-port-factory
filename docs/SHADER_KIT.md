@@ -368,6 +368,41 @@ interface seen by a pixel shader. Reusing a standalone pixel stage solely by
 bytecode hash can give the wrong interface. A lazy indirect pipeline can share
 its producer decision with the base draw and still need a separate device key.
 
+### Prepare a local Direct3D utility library on macOS
+
+The runner has its own Metal functions for clears, fills, presentation,
+indirect commands and other device work. For development outside a bundle,
+select a fresh utility directory alongside the guest libraries and the
+device cache. Use a pipeline manifest with the original shader inputs.
+Set the same compiler, deployment target and rounding mode in each process.
+
+```sh
+export PORT_SHADER_COMPILER=native PORT_SHADER_TARGET=macos-27.0
+export PORT_SHADER_CACHE="$work/shaders" PORT_PSO_CACHE="$work/device"
+export PORT_SHADER_CACHE_FALLBACK=0 PORT_METAL_UTILITY_DIR="$work/utilities"
+PORT_SHADER_BACKEND=inprocess "$bin/port-runner" --prewarm-shaders \
+  --pso-manifest "$recipes" --json
+export PORT_SHADER_BACKEND=cache-only
+"$bin/port-runner" --verify-pso-cache --pso-manifest "$recipes" --json
+"$bin/port-runner" --pe "$guest"
+```
+
+The first command needs the Apple Metal toolchain. It compiles the runtime
+library for macOS and stores a receipt covering the utility source, target,
+rounding, binary length and content hash. It also publishes utility pipelines
+when every guest recipe was already warm. Verification checks archive hits
+in a fresh process. Keep shader validation off for this archive check and run
+instrumented execution separately. Check the live guest's build counters as
+well. Cache-only shader playback still allows the driver to create a device
+pipeline for a previously unseen descriptor.
+
+A missing entry during playback, a stale receipt or a damaged library stops
+startup. Preserve a damaged directory for diagnosis and prepare into a fresh
+one. This local checksum protects against accidental corruption. Use a
+signed package for distribution. A sealed app always uses its own inventory.
+Unset `PORT_METAL_UTILITY_DIR` to return to the ordinary development path or
+before exporting a package. Keep device archives local to the GPU and OS.
+
 ## Check what a program actually needs
 
 * The [descriptor contract](design/NATIVE_DESCRIPTOR_ADMISSION.md) survives a

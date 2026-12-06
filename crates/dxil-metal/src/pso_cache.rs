@@ -903,6 +903,25 @@ pub fn export_dir() -> Option<&'static Path> {
     .as_deref()
 }
 
+static LOOSE_UTILITY: OnceLock<PathBuf> = OnceLock::new();
+
+/// Install the verified utility library before the first device lookup.
+/// A sealed or exporting player must always use its own library.
+pub fn install_loose_utility_library(file: PathBuf) -> Result<(), Error> {
+    if crate::precompiled::sealed()
+        || export_dir().is_some()
+        || !file.is_absolute()
+        || !file.is_file()
+    {
+        return Err(Error::InvalidInput(
+            "invalid loose Metal utility library or active package".into(),
+        ));
+    }
+    LOOSE_UTILITY
+        .set(file)
+        .map_err(|_| Error::InvalidInput("utility library already installed".into()))
+}
+
 /// During capture and in precompiled releases the runtime uses the same file-backed
 /// Metal library. This keeps the utility function identities stable for archive lookup.
 pub fn utility_library_path() -> Option<PathBuf> {
@@ -910,7 +929,10 @@ pub fn utility_library_path() -> Option<PathBuf> {
         let name = crate::precompiled::utility_library(rtz_fp_conversion_enabled());
         return Some(root.join(name));
     }
-    crate::precompiled::active()?.utility_path()
+    if crate::precompiled::sealed() {
+        return crate::precompiled::active()?.utility_path();
+    }
+    LOOSE_UTILITY.get().cloned()
 }
 
 pub fn library_from_file(device: &ProtocolObject<dyn MTLDevice>, file: &Path) -> Result<Library, Error> {
@@ -1783,6 +1805,11 @@ impl PipelineCache {
         source: &str,
         compile_opts: SourceCompileOptions,
     ) -> Result<Library, Error> {
+        if LOOSE_UTILITY.get().is_some() && crate::cache::source_compilation_disabled() {
+            return Err(Error::Load(format!(
+                "{name}: runtime MSL compilation forbidden with prepared utilities"
+            )));
+        }
         let try_compile = |ver: Option<MTLLanguageVersion>| -> Result<Library, Error> {
             let _permit = self.compile_limiter.acquire();
             retry_on_xpc_interrupt(name, &self.xpc_retry_gate, XPC_RETRY_BACKOFFS_MS, || {

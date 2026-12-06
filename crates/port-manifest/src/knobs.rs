@@ -3777,6 +3777,15 @@ pub const KNOBS: &[KnobSpec] = &[
         crates: &["d3d12-metal", "dxil-metal", "port-factory"],
     },
     KnobSpec {
+        name: "PORT_METAL_UTILITY_DIR",
+        aliases: &[],
+        kind: KnobType::Path,
+        default: "",
+        description: "Local macOS utility library cache. Populate with --prewarm-shaders and require a matching entry during loose playback.",
+        affects_aot_key: false,
+        crates: &["port-loader"],
+    },
+    KnobSpec {
         name: "PORT_METAL_UTILITY_EXPORT",
         aliases: &[],
         kind: KnobType::Path,

@@ -2,6 +2,11 @@
 
 use win32_rt as w;
 
+#[cfg(all(feature = "cli", target_os = "macos"))]
+mod loose;
+#[cfg(all(feature = "cli", target_os = "macos"))]
+pub(crate) use loose::select as select_loose_utilities;
+
 /// Include the runtime's own clear, fill, upscale and presentation kernels when
 /// baking a portable library or native archive. Verification uses the dispatch descriptors
 /// with compiler fallback disabled, even for the variants first used during play.

@@ -1781,6 +1781,8 @@ fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
         if dxil_metal::precompiled::active().is_some() && !args.pso_manifest_dirs.is_empty() {
             bail!("a precompiled app uses its bundled pipeline manifest");
         }
+        #[cfg(feature = "cli")]
+        shader_prewarm::select_loose_utilities(args.prewarm_shaders)?;
     }
     #[cfg(target_os = "ios")]
     dxil_metal::precompiled::activate_for_ios_executable(&std::env::current_exe()?)
@@ -1812,6 +1814,17 @@ fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
         } else {
             d3d12_metal::metal::pso_manifest::PrewarmReport::default()
         };
+        // A manifest can be completely warm while the newly selected
+        // utility library is cold. Selective replay skips its normal flush
+        // in that case. Publish those descriptors before strict verification
+        // and report the actual archive path even on a utility-only build.
+        #[cfg(feature = "cli")]
+        if args.prewarm_shaders && utility_pipelines != 0 && rep.archive_written.is_none() {
+            rep.archive_written = d3d12_metal::metal::pipeline::pso_cache()
+                .map_err(anyhow::Error::msg)?
+                .flush()
+                .map_err(|e| anyhow::anyhow!("publishing Metal utility pipelines: {e}"))?;
+        }
         if args.verify_pso_cache {
             let ver = d3d12_metal::metal::pso_manifest::verify_cache_hits_for_current_device(
                 explicit_dirs,
