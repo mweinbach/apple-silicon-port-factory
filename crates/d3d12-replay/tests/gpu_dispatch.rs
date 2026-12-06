@@ -80,6 +80,32 @@ fn anisotropic_sampler_round_trip() {
             if action == "record" {
                 cmd.env("PORT_D3D12_DISPATCH_CAPTURE", &file)
                     .env("PORT_D3D12_DISPATCH_INDEX", "0");
+                if checked_null {
+                    // The recording pipeline now really is instrumented too.
+                    // A typed D3D null can fault in the original MSC shader
+                    // before there is even a snapshot to replay. Pin that
+                    // negative control independently of both replay paths.
+                    let reference = cmd
+                        .env("MTL_SHADER_VALIDATION_ABORT_ON_FAULT", "1")
+                        .env("MTL_SHADER_VALIDATION_REPORT_TO_STDERR", "1")
+                        .output()
+                        .unwrap();
+                    let log = String::from_utf8_lossy(&reference.stderr);
+                    if reference.status.success() {
+                        assert!(!log.contains("Invalid Metal usage"), "{log}");
+                        assert!(file.is_file(), "{log}");
+                        continue;
+                    }
+                    assert!(reference.status.code().is_none(), "{log}");
+                    assert!(log.contains("Invalid Metal usage: Null texture access"), "{log}");
+                    assert!(log.contains("pipeline: \"anisotropic capture\""), "{log}");
+                    assert!(!file.exists(), "{log}");
+                    eprintln!("MSC null capture failed shader validation\n{log}");
+                    // Record the ordinary reference bytes in a fresh process.
+                    // Both native runs and the separate faulting reference
+                    // replay below still require instrumented pipelines.
+                    cmd.env("MTL_SHADER_VALIDATION", "0");
+                }
             } else if action == "cached" {
                 let home = dir.join("empty-home");
                 fs::create_dir_all(&home).unwrap();

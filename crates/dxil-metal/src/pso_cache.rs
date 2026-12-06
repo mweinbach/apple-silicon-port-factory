@@ -43,14 +43,14 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use objc2::rc::Retained;
-use objc2::runtime::ProtocolObject;
+use objc2::runtime::{AnyClass, AnyObject, ProtocolObject};
 use objc2_foundation::{NSArray, NSError, NSProcessInfo, NSString, NSURL};
 use objc2_metal::{
     MTL4Archive, MTL4Compiler, MTL4CompilerDescriptor, MTL4CompilerTaskOptions, MTL4ComputePipelineDescriptor,
     MTL4LibraryDescriptor, MTL4LibraryFunctionDescriptor, MTL4PipelineDataSetSerializer,
     MTL4PipelineDataSetSerializerConfiguration, MTL4PipelineDataSetSerializerDescriptor, MTL4PipelineDescriptor,
     MTLCompileOptions, MTLComputePipelineState, MTLDevice, MTLLanguageVersion, MTLLibrary,
-    MTLMathFloatingPointFunctions, MTLMathMode, MTLRenderPipelineState,
+    MTLMathFloatingPointFunctions, MTLMathMode, MTLRenderPipelineState, MTLShaderValidation,
 };
 
 use crate::Error;
@@ -864,6 +864,8 @@ fn scan_on_disk_verified_keys(dir: &Path, exclude_path: Option<&Path>) -> HashSe
 
 /// Pipeline-state cache; see the [module docs](self). Thread-safe.
 pub struct PipelineCache {
+    // Fixed at open. An instrumented cache never loads or publishes device archives.
+    validate_shaders: bool,
     flush_core: Arc<FlushCore>,
     bg_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     compile_limiter: CompileLimiter,
@@ -1038,6 +1040,47 @@ fn nanos(t: Instant) -> u64 {
     t.elapsed().as_nanos() as u64
 }
 
+/// Walk Apple `MTLToolsObject.baseObject` wrappers (e.g. `MTLDebugDevice` ->
+/// `MTLGPUDebugDevice` -> `AGXDevice`) to detect active Metal GPU Shader Validation
+/// even when layered underneath API validation or GPU capture wrappers.
+fn has_gpu_debug_wrapper(obj: &AnyObject) -> bool {
+    let mut cur: *const AnyObject = obj as *const _;
+    for _ in 0..8 {
+        if cur.is_null() {
+            break;
+        }
+        let cls: &AnyClass = unsafe { objc2::msg_send![cur, class] };
+        if cls.name().to_str().is_ok_and(|s| s.contains("GPUDebug")) {
+            return true;
+        }
+        let has_base: bool =
+            unsafe { objc2::msg_send![cur, respondsToSelector: objc2::sel!(baseObject)] };
+        if !has_base {
+            break;
+        }
+        let next: *const AnyObject = unsafe { objc2::msg_send![cur, baseObject] };
+        if next.is_null() || next == cur {
+            break;
+        }
+        cur = next;
+    }
+    false
+}
+
+/// Detect an explicit validation request or a GPU validation layer attached
+/// by the debugger. Both the descriptor and the device cache must agree. A
+/// wrapper by itself does not prove the returned PSO is instrumented.
+pub fn shader_validation_requested(device: &ProtocolObject<dyn MTLDevice>) -> bool {
+    if std::env::var_os("MTL_SHADER_VALIDATION").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        return true;
+    }
+    // SAFETY: Objective-C protocol references point at live Objective-C objects.
+    has_gpu_debug_wrapper(unsafe { &*(device as *const _ as *const AnyObject) })
+        || device.newCommandBuffer().is_some_and(|cb| {
+            has_gpu_debug_wrapper(unsafe { &*(Retained::as_ptr(&cb) as *const AnyObject) })
+        })
+}
+
 /// Identity that pipeline binaries are valid for: GPU name + OS version/build.
 pub fn device_identity(device: &ProtocolObject<dyn MTLDevice>) -> String {
     let os = NSProcessInfo::processInfo().operatingSystemVersionString();
@@ -1115,7 +1158,22 @@ impl PipelineCache {
     pub fn open(device: &ProtocolObject<dyn MTLDevice>, config: &PipelineCacheConfig) -> Result<Self, Error> {
         let device_id_str = device_identity(device);
         log::info!("pso cache: opening for device {device_id_str}");
-        let mut device_dir = config.dir.as_ref().map(|d| d.join(device_dir_name(device)));
+        let validate_shaders = shader_validation_requested(device);
+        if validate_shaders && export_dir().is_some() {
+            return Err(Error::InvalidInput(
+                "Metal descriptor export requires uninstrumented production pipelines".into(),
+            ));
+        }
+        // The archive key describes the production descriptor. A debug
+        // pipeline is a different GPU program. Do not probe, serialize or
+        // mark a manifest prewarmed against a production store in this mode.
+        // Archive-only lookups still refuse to compile on a miss.
+        let mut device_dir = if validate_shaders {
+            log::info!("pso cache: shader validation requested, using memory only");
+            None
+        } else {
+            config.dir.as_ref().map(|d| d.join(device_dir_name(device)))
+        };
         if let Some(d) = &device_dir {
             if let Err(e) = std::fs::create_dir_all(d) {
                 log::warn!("pso cache: cannot create {}: {e}; disk caching off", d.display());
@@ -1319,6 +1377,7 @@ impl PipelineCache {
             fail_point: Mutex::new(None),
         });
         Ok(Self {
+            validate_shaders,
             flush_core,
             bg_thread: Mutex::new(None),
             compile_limiter: CompileLimiter::from_env(),
@@ -1477,6 +1536,7 @@ impl PipelineCache {
         in_flight: &InFlightTable,
         from_archive: impl Fn(&ProtocolObject<dyn MTL4Archive>) -> Result<P, Retained<NSError>>,
         compile: impl Fn(&ProtocolObject<dyn MTL4Compiler>, Option<&MTL4CompilerTaskOptions>) -> Result<P, Retained<NSError>>,
+        validation: impl Fn(&P) -> MTLShaderValidation,
         what: &str,
     ) -> Result<(P, CacheBuildMeta), Error> {
         // 1. Fast path + per-key singleflight deduplication so concurrent requests for
@@ -1618,7 +1678,16 @@ impl PipelineCache {
                 let _compile_guard = self.flush_core.compile_lock.read().unwrap();
                 let compiler = self.flush_core.compiler.read().unwrap();
                 let res = guarded(what, || compile(&*compiler, opts.as_deref()))
-                    .and_then(|r| r.map_err(|e| ns_err(what, &e)));
+                    .and_then(|r| r.map_err(|e| ns_err(what, &e)))
+                    .and_then(|p| {
+                        // A banner or a descriptor can disagree with the returned state.
+                        // Refuse the result before crediting the build or waking waiters
+                        // with an uninstrumented entry under this key.
+                        if self.validate_shaders && guarded(what, || validation(&p))? != MTLShaderValidation::Enabled {
+                            return Err(Error::Metal(format!("shader validation requested but inactive for {what}")));
+                        }
+                        Ok(p)
+                    });
                 drop(compiler);
                 if res.is_ok() {
                     if let Some(k) = key {
@@ -1781,6 +1850,20 @@ impl PipelineCache {
         self.compute_pipeline(key, &desc)
     }
 
+    // Check for a contradictory explicit override before consulting an
+    // in-memory hit. A driver may ignore Disabled in an instrumented process.
+    // Default still needs the returned-state check after compilation.
+    fn check_validation_options(&self, desc: &MTL4PipelineDescriptor) -> Result<(), Error> {
+        if self.validate_shaders
+            && guarded("pipeline options", || desc.options())?
+                .is_some_and(|o| o.shaderValidation() == MTLShaderValidation::Disabled)
+        {
+            self.flush_core.counters.failures.fetch_add(1, Ordering::Relaxed);
+            return Err(Error::InvalidInput("shader validation requested but disabled by descriptor".into()));
+        }
+        Ok(())
+    }
+
     /// `CreateComputePipelineState`. `key` enables in-memory dedup.
     pub fn compute_pipeline(&self, key: Option<u128>, desc: &MTL4ComputePipelineDescriptor) -> Result<ComputePipeline, Error> {
         self.compute_pipeline_with_meta(key, desc).map(|(p, _)| p)
@@ -1792,6 +1875,7 @@ impl PipelineCache {
         key: Option<u128>,
         desc: &MTL4ComputePipelineDescriptor,
     ) -> Result<(ComputePipeline, CacheBuildMeta), Error> {
+        self.check_validation_options(desc)?;
         self.build(
             KIND_COMPUTE,
             key,
@@ -1799,6 +1883,8 @@ impl PipelineCache {
             &self.in_flight_compute,
             |a| a.newComputePipelineStateWithDescriptor_error(desc),
             |c, o| c.newComputePipelineStateWithDescriptor_compilerTaskOptions_error(desc, o),
+            // SAFETY: The returned PSO is live on this Metal 4 device.
+            |p| unsafe { p.shaderValidation() },
             "compute pipeline",
         )
     }
@@ -1815,6 +1901,7 @@ impl PipelineCache {
         key: Option<u128>,
         desc: &MTL4PipelineDescriptor,
     ) -> Result<(RenderPipeline, CacheBuildMeta), Error> {
+        self.check_validation_options(desc)?;
         self.build(
             KIND_RENDER,
             key,
@@ -1822,6 +1909,8 @@ impl PipelineCache {
             &self.in_flight_render,
             |a| a.newRenderPipelineStateWithDescriptor_error(desc),
             |c, o| c.newRenderPipelineStateWithDescriptor_compilerTaskOptions_error(desc, o),
+            // SAFETY: The returned PSO is live on this Metal 4 device.
+            |p| unsafe { p.shaderValidation() },
             "render pipeline",
         )
     }

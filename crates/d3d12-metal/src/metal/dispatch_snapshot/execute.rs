@@ -93,12 +93,10 @@ fn pipeline_state(s: &Snapshot, k: &Kernel) -> Result<Retained<pipeline::MtlComp
         desc.setSupportIndirectCommandBuffers(MTL4IndirectCommandBufferSupportState::Disabled);
     }
     pipeline::apply_compute_scheduling_options(&desc, &s.identity.scheduling);
-    // The captured immutable option explicitly disables shader validation.
-    // Override just that field for diagnostic replay. Keep the specialization,
-    // scheduling, reflection and indirect-command settings of the capture.
-    let validate = d.shader_validation
-        || std::env::var_os("MTL_SHADER_VALIDATION").as_deref() == Some(std::ffi::OsStr::new("1"));
-    if validate {
+    // The immutable options already include the device's validation request.
+    // Override only that field on other descriptors, retaining captured options.
+    let validate = d.shader_validation;
+    if validate && !s.identity.immutable {
         let options = desc.options().unwrap_or_else(MTL4PipelineOptions::new);
         options.setShaderValidation(MTLShaderValidation::Enabled);
         desc.setOptions(Some(&options));

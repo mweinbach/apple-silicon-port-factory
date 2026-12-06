@@ -1,7 +1,7 @@
 //! The Metal device behind the single DXGI adapter / D3D12 device.
 
 use objc2::rc::Retained;
-use objc2::runtime::{AnyClass, AnyObject, ProtocolObject};
+use objc2::runtime::ProtocolObject;
 use objc2::Message;
 use objc2_metal::*;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -202,33 +202,6 @@ extern "C" {}
 #[link(name = "QuartzCore", kind = "framework")]
 extern "C" {}
 
-/// Walk Apple `MTLToolsObject.baseObject` wrappers (e.g. `MTLDebugDevice` ->
-/// `MTLGPUDebugDevice` -> `AGXDevice`) to detect active Metal GPU Shader Validation
-/// even when layered underneath API validation or GPU capture wrappers.
-fn has_gpu_debug_wrapper(obj: &AnyObject) -> bool {
-    let mut cur: *const AnyObject = obj as *const _;
-    for _ in 0..8 {
-        if cur.is_null() {
-            break;
-        }
-        let cls: &AnyClass = unsafe { objc2::msg_send![cur, class] };
-        if cls.name().to_str().is_ok_and(|s| s.contains("GPUDebug")) {
-            return true;
-        }
-        let has_base: bool =
-            unsafe { objc2::msg_send![cur, respondsToSelector: objc2::sel!(baseObject)] };
-        if !has_base {
-            break;
-        }
-        let next: *const AnyObject = unsafe { objc2::msg_send![cur, baseObject] };
-        if next.is_null() || next == cur {
-            break;
-        }
-        cur = next;
-    }
-    false
-}
-
 /// The system default Metal device, or `None` (no GPU / no Metal 4).
 pub fn device() -> Option<&'static Device> {
     static D: OnceLock<Option<Device>> = OnceLock::new();
@@ -255,14 +228,7 @@ pub fn device() -> Option<&'static Device> {
                     return None;
                 }
             };
-            let dev_obj: &AnyObject =
-                unsafe { &*(Retained::as_ptr(&dev) as *const AnyObject) };
-            let shader_validation = has_gpu_debug_wrapper(dev_obj)
-                || dev.newCommandBuffer().is_some_and(|cb| {
-                    let cb_obj: &AnyObject =
-                        unsafe { &*(Retained::as_ptr(&cb) as *const AnyObject) };
-                    has_gpu_debug_wrapper(cb_obj)
-                });
+            let shader_validation = dxil_metal::pso_cache::shader_validation_requested(&dev);
             let dev_name = dev.name().to_string();
             super::gpunan::probe_f16_overflow_for_device(&dev, &dev_name);
             let m = Device {

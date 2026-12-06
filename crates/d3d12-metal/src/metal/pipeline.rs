@@ -370,7 +370,11 @@ pub fn library_from_source_with_opts(
 /// Applies `AW2_SHADER_IMMUTABLE_OPT=1` compile-time options to any `MTL4PipelineDescriptor`.
 pub fn apply_immutable_pipeline_options(desc: &MTL4PipelineDescriptor) {
     let opts = MTL4PipelineOptions::new();
-    opts.setShaderValidation(MTLShaderValidation::Disabled);
+    opts.setShaderValidation(if super::device::shader_validation_enabled() {
+        MTLShaderValidation::Enabled
+    } else {
+        MTLShaderValidation::Disabled
+    });
     opts.setShaderReflection(MTL4ShaderReflection::None);
     desc.setOptions(Some(&opts));
 }

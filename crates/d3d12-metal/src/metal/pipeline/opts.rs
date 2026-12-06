@@ -36,7 +36,7 @@ pso_default_on_opt!(
 
 pso_default_on_opt!(
     /// `AW2_SHADER_IMMUTABLE_OPT`: specialize Metal 4 compute/graphics/mesh PSO descriptors
-    /// (`MTLShaderValidation::Disabled`, `MTL4ShaderReflection::None`, `support*BinaryLinking = false`,
+    /// (respect shader validation, `MTL4ShaderReflection::None`, `support*BinaryLinking = false`,
     /// compute/mesh `MTL4IndirectCommandBufferSupportState::Disabled`, explicit `Identity` color
     /// attachment mapping, mesh SIMD32 execution-width hints) and force `MTLMathMode::Fast` on
     /// internal MSL helper libraries, while keeping `.aw2s` DXIL->metallib disk cache keys untouched.
