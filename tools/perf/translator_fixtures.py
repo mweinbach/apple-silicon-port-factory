@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Generate no-CRT Windows x86-64 programs for AOT replay and SIMD verification.
 
-Requires Zig on PATH. All three programs are standalone, have no imports and
-return zero on success. Only optbench and layout time a loop. The individual
+Requires Zig on PATH. All programs are standalone and have no imports.
+The loop and backend guests check their results before returning. The individual
 SIMD cases are discoverable through .pdata for x86-verify and its oracle.
 """
 
@@ -62,6 +62,65 @@ tail:
     movzx eax, al
     add rsp, 16
     ret
+"""
+
+
+# On-stack aligned CAS (both outcomes), unaligned, indexed AVX2 loads and
+# stores with both 128-bit halves checked, and a hot indirect guest call.
+BACKEND = """    sub rsp, 104
+    xor eax, eax
+    mov qword ptr [rsp + 32], rax
+    mov edx, 37
+    lock cmpxchg qword ptr [rsp + 32], rdx
+    jne fail
+    cmp qword ptr [rsp + 32], 37
+    jne fail
+    mov edx, 7
+    lock cmpxchg qword ptr [rsp + 32], rdx
+    je fail
+    cmp eax, 37
+    jne fail
+    cmp qword ptr [rsp + 32], 37
+    jne fail
+
+    vmovdqu ymm0, ymmword ptr [rip + lanes]
+    mov ecx, 1
+    lea r10, [rsp + 40]
+    vmovdqu ymmword ptr [r10 + rcx], ymm0
+    vpshufd ymm2, ymmword ptr [r10 + rcx], 0x1b
+    vmovdqu ymmword ptr [rsp + 41], ymm2
+""" + "".join(
+    f"    cmp dword ptr [rsp + {41 + 4 * i}], {value}\n    jne fail\n"
+    for i, value in enumerate((4, 3, 2, 1, 8, 7, 6, 5))
+) + """    vzeroupper
+    lea r11, [rip + increment]
+    mov ecx, 1000000
+    xor eax, eax
+again:
+    call r11
+    sub ecx, 1
+    jne again
+    cmp eax, 1000000
+    jne fail
+    xor eax, eax
+    add rsp, 104
+    ret
+fail:
+    mov eax, 1
+    add rsp, 104
+    ret
+
+.seh_proc increment
+increment:
+.seh_endprologue
+    lea eax, [rax + 1]
+    ret
+.seh_endproc
+
+.section .rdata,"dr"
+.p2align 5
+lanes:
+    .long 1, 2, 3, 4, 5, 6, 7, 8
 """
 
 
@@ -128,13 +187,18 @@ def build(folder: Path, name: str, body: str) -> None:
     print(folder / f"{name}.exe")
 
 
+def generate(out_dir: Path) -> None:
+    build(out_dir / "regions", "optbench", LOOP + "".join(map(region_case, range(12000))))
+    build(out_dir / "layout", "layout", LAYOUT)
+    build(out_dir / "backend", "backend", BACKEND)
+    build(out_dir / "simd", "shuffles", "    xor eax, eax\n    ret\n" + simd_cases())
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out-dir", type=Path, default=Path("out/translator-fixtures"))
     args = parser.parse_args()
-    build(args.out_dir / "regions", "optbench", LOOP + "".join(map(region_case, range(12000))))
-    build(args.out_dir / "layout", "layout", LAYOUT)
-    build(args.out_dir / "simd", "shuffles", "    xor eax, eax\n    ret\n" + simd_cases())
+    generate(args.out_dir)
 
 
 if __name__ == "__main__":
