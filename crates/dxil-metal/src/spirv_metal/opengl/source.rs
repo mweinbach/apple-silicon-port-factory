@@ -235,9 +235,42 @@ struct Adapter<'a> {
     version: u32,
     out: Lowered,
     edits: Vec<(Range<usize>, String)>,
+    input_edits: Vec<usize>,
+    output_edits: Vec<usize>,
     samplers: BTreeMap<&'a str, usize>,
     members: BTreeMap<&'a str, BTreeMap<&'a str, String>>,
     local_size: bool,
+}
+
+// An explicit location reserves its slot even when declared after an
+// implicit variable. Assign each interface independently, then use the
+// same locations for the generated GLSL and the guest-visible metadata.
+fn assign_locations(
+    vars: &mut [Variable],
+    indices: &[usize],
+    edits: &mut [(Range<usize>, String)],
+) -> Result<(), Error> {
+    let mut used = BTreeSet::new();
+    for v in vars.iter().filter(|v| v.explicit) {
+        if v.location >= MAX_ATTRIBUTES || !used.insert(v.location) {
+            return Err(invalid(format!(
+                "invalid or duplicate location {}",
+                v.location
+            )));
+        }
+    }
+    let mut available = (0..MAX_ATTRIBUTES).filter(|n| !used.contains(n));
+    for (v, &index) in vars.iter_mut().zip(indices) {
+        if !v.explicit {
+            v.location = available
+                .next()
+                .ok_or_else(|| invalid("no free interface location"))?;
+        }
+        edits[index]
+            .1
+            .insert_str(0, &format!("layout(location={}) ", v.location));
+    }
+    Ok(())
 }
 
 impl<'a> Adapter<'a> {
@@ -286,27 +319,20 @@ impl<'a> Adapter<'a> {
             let width = lanes(c.name()?)?;
             let name = c.name()?;
             c.need(";")?;
-            let vars = if input {
-                &mut self.out.inputs
+            let (vars, indices) = if input {
+                (&mut self.out.inputs, &mut self.input_edits)
             } else {
-                &mut self.out.outputs
+                (&mut self.out.outputs, &mut self.output_edits)
             };
-            let location = explicit.unwrap_or_else(|| {
-                (0..MAX_ATTRIBUTES)
-                    .find(|&i| !vars.iter().any(|v| v.location == i))
-                    .unwrap_or(MAX_ATTRIBUTES)
-            });
+            indices.push(self.edits.len());
             vars.push(Variable {
                 name: name.into(),
-                location,
+                location: explicit.unwrap_or_default(),
                 explicit: explicit.is_some(),
                 lanes: width,
                 noperspective: qualifier == "noperspective",
             });
-            replacement = Some(format!(
-                "layout(location={location}) {qualifier} {}",
-                &self.src[decl..c.t[c.i - 1].end]
-            ));
+            replacement = Some(format!("{qualifier} {}", &self.src[decl..c.t[c.i - 1].end]));
         } else if matches!(storage, "uniform" | "buffer") {
             let ty = c.name()?;
             let binding = q.remove("binding");
@@ -439,6 +465,8 @@ pub(super) fn lower(src: &str, stage: ShaderStage) -> Result<Lowered, Error> {
         version,
         out: Lowered::default(),
         edits: vec![(tokens[0].start..version_end, "#version 450 core".into())],
+        input_edits: Vec::new(),
+        output_edits: Vec::new(),
         samplers: BTreeMap::new(),
         members: BTreeMap::new(),
         local_size: false,
@@ -587,6 +615,8 @@ pub(super) fn lower(src: &str, stage: ShaderStage) -> Result<Lowered, Error> {
     if stage == ShaderStage::Compute && !a.local_size {
         return Err(invalid("missing compute local size"));
     }
+    assign_locations(&mut a.out.inputs, &a.input_edits, &mut a.edits)?;
+    assign_locations(&mut a.out.outputs, &a.output_edits, &mut a.edits)?;
     let mut end = 0;
     for (span, text) in a.edits {
         a.out.text.push_str(&src[end..span.start]);

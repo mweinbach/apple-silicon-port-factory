@@ -136,6 +136,49 @@ fn original_interfaces_link_and_round_trip() {
 }
 
 #[test]
+fn later_explicit_locations_reserve_their_slots_before_implicit_assignment() {
+    let vs = "#version 450\n\
+        in vec2 pos; layout(location=0) in vec4 tint; in float z;\n\
+        noperspective out vec2 uv; layout(location=0) out vec4 color;\n\
+        void main(){gl_Position=vec4(pos,z,1); uv=pos; color=tint;}";
+    let fs = "#version 450\n\
+        noperspective in vec2 uv; layout(location=0) in vec4 color; out vec4 c;\n\
+        void main(){c=vec4(uv,color.ba);}";
+    let v = interface(vs, Vertex);
+    let f = interface(fs, Fragment);
+    let layout = link(&[&v, &f]).unwrap();
+    let slots = |vars: &[Variable]| {
+        vars.iter()
+            .map(|v| (v.location, v.explicit))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        slots(&layout.attributes),
+        [(1, false), (0, true), (2, false)]
+    );
+    assert_eq!(
+        slots(&metadata(&v).unwrap().outputs),
+        [(1, false), (0, true)]
+    );
+    assert_eq!(
+        slots(&metadata(&f).unwrap().inputs),
+        [(1, false), (0, true)]
+    );
+    assert_eq!(slots(&metadata(&f).unwrap().outputs), [(0, false)]);
+    assert!(trans(
+        &vs.replace("in vec2 pos", "layout(location=0) in vec2 pos"),
+        Vertex
+    )
+    .is_err());
+    let full = (0..MAX_ATTRIBUTES)
+        .map(|n| format!("layout(location={n}) in float a{n};\n"))
+        .collect::<String>();
+    let overflow =
+        format!("#version 450\nin vec2 pos; {full}void main(){{gl_Position=vec4(pos,0,1);}}");
+    assert!(trans(&overflow, Vertex).is_err());
+}
+
+#[test]
 fn rejects_vulkan_conventions_and_unsupported_interfaces() {
     for (src, stage, why) in [
         (
