@@ -4,6 +4,7 @@ const VS: &[u8] = include_bytes!("../fixtures/indexed_draw.checked.dxil");
 const UNSTABLE: &[u8] = include_bytes!("../fixtures/indexed_draw.unstable.dxil");
 const MS: &[u8] = include_bytes!("../fixtures/indexed_draw.ms.dxil");
 const PS: &[u8] = include_bytes!("../fixtures/indexed_draw.ps.dxil");
+const REPEATED: &[u8] = include_bytes!("../fixtures/indexed_draw.repeated.dxil");
 const TAIL: &[u8] = include_bytes!("../fixtures/indexed_draw.tail.dxil");
 
 fn layout() -> std::sync::Arc<RootSignature> {
@@ -63,6 +64,58 @@ fn terminal_selection_retains_coordinates_without_electing_outputless_pairs() {
     }
 }
 
+#[test]
+fn checked_slots_cover_only_the_same_uninterrupted_handle() {
+    let rs = layout();
+    let opts = CompileOptions::default();
+    let req = CompileRequest::new(REPEATED, Some(&rs), &opts);
+    for base in [Passes::NONE, Passes::default()] {
+        let lower = |reuse_texture_slots| {
+            translate_with_passes(
+                &req,
+                Passes {
+                    reuse_texture_slots,
+                    ..base
+                },
+            )
+            .unwrap()
+        };
+        let a = lower(false);
+        let b = lower(true);
+        assert_eq!(a.access, b.access);
+        assert_eq!(a.fragment_gradients, b.fragment_gradients);
+        let count = |msl: &str, pattern: &str| msl.matches(pattern).count();
+        let lookups = "pf_indexed_slot(pf_textures,";
+        assert_eq!(count(&a.msl, lookups), 5);
+        assert_eq!(count(&b.msl, lookups), 3);
+        assert_eq!(count(&a.msl, "quad_any(denied)"), 3);
+        assert_eq!(count(&b.msl, "quad_any(denied)"), 1);
+        for pat in ["!is_null_texture(", ".read(", ".get_width(", "dfdx("] {
+            assert!(a.msl.contains(pat));
+            assert_eq!(count(&a.msl, pat), count(&b.msl, pat), "{pat}");
+        }
+        assert_eq!(
+            b.optimizations
+                .iter()
+                .filter(|c| c.pass == "reuse_texture_slots")
+                .count(),
+            2
+        );
+    }
+    for bytes in [PS, TAIL, VS, MS] {
+        let req = CompileRequest::new(bytes, Some(&rs), &opts);
+        let t = translate_with_passes(
+            &req,
+            Passes {
+                reuse_texture_slots: true,
+                ..Passes::NONE
+            },
+        )
+        .unwrap();
+        assert!(t.optimizations.is_empty());
+    }
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 #[ignore = "requires the Xcode macOS and iPhoneOS Metal toolchains"]
@@ -76,7 +129,7 @@ fn offline_indexed_draw_libraries() {
         MetalTarget::ios(26, 0),
     ] {
         let tools = MetalToolchain::discover(target).unwrap();
-        for bytes in [MS, VS, PS, TAIL] {
+        for bytes in [MS, VS, PS, TAIL, REPEATED] {
             let req = CompileRequest::new(bytes, Some(&rs), &opts);
             for passes in [Passes::NONE, Passes::default()] {
                 let t = translate_with_passes(&req, passes).unwrap();

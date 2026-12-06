@@ -298,7 +298,7 @@ pub(super) fn body_with(
                     continue;
                 }
             }
-            if indexed {
+            if indexed && !i.result.is_some_and(|id| plan.reused_texture_slots.contains(&id)) {
                 if let Some(a) = super::indexed::selection(plan, i) {
                     let draw = plan.indexed_draw().is_some();
                     let quad = helpers.as_ref().is_some_and(|ids|

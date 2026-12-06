@@ -125,6 +125,17 @@ the feature restores the ordinary emitter. `Passes::NONE` and the DXIL
 disable-optimization flag also suppress grouping. The feature is a test
 configuration and has no whole-frame promotion evidence.
 
+The opt-in `experimental-indexed-reuse` feature enables
+`Passes::reuse_texture_slots` in fragment shaders. A checked directory
+entry can supply another explicit sample, load or size query in the same
+block when both use the same verified binding row and SSA index. The
+first check retains its quad rejection vote when helpers are required.
+Each instruction keeps its own null test and actual texture read. An
+implicit sample, derivative, different selection, discard, effect or block
+boundary invalidates the proof. `indexed_draw::physical` covers divergent
+indices, uncovered neighbors, nulls and unwritten slots in both vertex and
+mesh pipelines, including cache-only playback.
+
 For compute, `terminal_texture_writes` can omit the per-thread fence after
 an ordinary texture store. [MSL §6.13.17](https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf)
 defines the fence in terms of later reads by that thread. The pass walks

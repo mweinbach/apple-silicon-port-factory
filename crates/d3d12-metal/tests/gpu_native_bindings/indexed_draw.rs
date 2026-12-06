@@ -29,6 +29,8 @@ const PS: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.ps.dxil");
 const TAIL: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.tail.dxil");
+const REPEATED: &[u8] =
+    include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.repeated.dxil");
 const RAW: usize = 3;
 const TILE: usize = 73;
 const WORDS: [u32; 4] = [0; 4];
@@ -475,6 +477,7 @@ pub(super) fn run(q: &Queue) {
     reuse::run(q, &f);
     passes::run(q);
     terminal(q);
+    repeated_reads(q);
     vertex::run(q);
 }
 
@@ -534,6 +537,37 @@ pub(super) fn half(q: &Queue, tex: &Resource) {
             f.expect(std::array::from_fn(|i| {
                 [0.5, 0., values[i], if i < 2 { 3. } else { 4. }]
             }));
+        }
+    }
+}
+
+fn repeated_reads(q: &Queue) {
+    let f = Draw::with(q, VS, REPEATED);
+    f.sampler();
+    f.write(TILE + 32, Some(&f.b), mip(1));
+    let jobs = [7, 8];
+    let clear = [-1.; 4];
+    for mesh in [false, true] {
+        // Repeated reads before a derivative, then a different descriptor
+        // and a return to the original. The right neighbor may be a null.
+        f.submit(q, f.direct(mesh, 4, [0, 0, 32, 1]), jobs, None, None);
+        let a = [11., 22., 22., 57.];
+        let b = [33., 44., 22., 46.];
+        f.expect([a, b, a, b]);
+        f.submit(q, f.direct(mesh, 1, [0, 0, 32, 1]), jobs, None, None);
+        f.expect([a, clear, clear, clear]);
+        f.submit(q, f.direct(mesh, 4, [0, 32, 0, 0]), jobs, None, None);
+        let c = [33., 44., -33., 68.];
+        let null = [0., 0., -33., 0.];
+        f.expect([c, null, c, null]);
+        for words in [[0, 1, 0, 0], [0, 0, 1, 1]] {
+            f.submit(
+                q,
+                f.direct(mesh, 4, words),
+                jobs,
+                None,
+                Some("texture SRV t33"),
+            );
         }
     }
 }

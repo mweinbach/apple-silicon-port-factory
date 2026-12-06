@@ -575,6 +575,8 @@ pub(super) struct Plan {
     pub group_guards: bool,
     /// Place mutually exclusive single-entry regions inside the original edge.
     pub branch_regions: bool,
+    /// Pixel texture accesses covered by the same block's prior selection.
+    pub reused_texture_slots: std::collections::BTreeSet<super::ir::Id>,
     pub memory: super::memory::Layout,
     pub ordered: super::raster_order::Layout,
     pub access: Vec<ResourceAccess>,
@@ -610,6 +612,7 @@ impl Plan {
             inactive_tests: Vec::new(),
             group_guards: false,
             branch_regions: false,
+            reused_texture_slots: Default::default(),
             memory: Default::default(),
             ordered: Default::default(),
             access: vec![],

@@ -72,6 +72,23 @@ float4 tail(Vertex v) : SV_Target {
     return tiles[NonUniformResourceIndex(index)].Sample(pointSampler, v.uv * float2(2, 1));
 }
 
+// dxc -T ps_6_6 -E repeated -validator-version 1.7 -Qstrip_debug -Qstrip_reflect -Fo indexed_draw.repeated.dxil indexed_draw.hlsl
+float4 repeated(Vertex v) : SV_Target {
+    uint odd = uint(v.position.x) & 1;
+    uint index = 24 + v.stream + bias + odd;
+    Texture2D<float4> t = tiles[NonUniformResourceIndex(index)];
+    uint w, h;
+    t.GetDimensions(w, h);
+    float l = t.Load(int3(0, 0, 0)).r;
+    float r = t.Load(int3(1, 0, 0)).r;
+    float dx = ddx_fine(l);
+    // The new selection can point at a different resource, a null or a
+    // missing view. The subsequent read must reselect the original handle.
+    float other = tiles[NonUniformResourceIndex(index + mode)].Load(int3(0, 0, 0)).r;
+    float again = t.Load(int3(side, 0, 0)).r;
+    return float4(l, r, dx, w + other + again);
+}
+
 Vertex checked(uint i : SV_VertexID, uint instance : SV_InstanceID) {
     // Distinct vertices of a triangle can use distinct registers. Keep
     // the original vertex and instance offsets visible in the result.

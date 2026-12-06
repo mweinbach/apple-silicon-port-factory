@@ -40,6 +40,9 @@ fn main() {
     if cfg!(feature = "experimental-scope-guards") {
         key.bytes(b"experimental-scope-guards");
     }
+    if cfg!(feature = "experimental-indexed-reuse") {
+        key.bytes(b"experimental-indexed-reuse");
+    }
     if cfg!(feature = "experimental-branch-regions") {
         key.bytes(b"experimental-branch-regions");
     }

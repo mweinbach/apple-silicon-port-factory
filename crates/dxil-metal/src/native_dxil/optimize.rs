@@ -15,6 +15,8 @@ pub struct Passes {
     pub group_guards: bool,
     /// Emit single-predecessor intervals on their incoming edge in a checked compute loop.
     pub branch_regions: bool,
+    /// Reuse a checked pixel texture slot for repeated reads of one handle.
+    pub reuse_texture_slots: bool,
     pub common_expressions: bool,
     pub dead_values: bool,
     /// Omit unobserved words of ordinary read-only table and inline loads.
@@ -31,6 +33,7 @@ impl Passes {
         prune_control_flow: false,
         group_guards: false,
         branch_regions: false,
+        reuse_texture_slots: false,
         common_expressions: false,
         dead_values: false,
         narrow_reads: false,
@@ -46,6 +49,7 @@ impl Default for Passes {
             prune_control_flow: true,
             group_guards: cfg!(feature = "experimental-scope-guards"),
             branch_regions: cfg!(feature = "experimental-branch-regions"),
+            reuse_texture_slots: cfg!(feature = "experimental-indexed-reuse"),
             common_expressions: true,
             dead_values: true,
             narrow_reads: true,
@@ -292,6 +296,63 @@ fn terminal_texture_writes(
         }
     }
     Ok(())
+}
+
+/// An indexed draw directory and the original table are immutable for a draw.
+/// In one straight-line run of a pixel block the exact same handle resolves to
+/// the exact same slot. Every participating lane either passed the first check
+/// or already took its rejection exit. A derivative (including any elected
+/// lookup), an effect, an unknown instruction or a new block ends that proof.
+/// Never reuse a texel value, skip the null test or change the access contract.
+pub(super) fn reuse_texture_slots(ir: &Shader, plan: &mut Plan, changes: &mut Vec<Optimization>) {
+    use super::{graphics, indexed};
+    if ir.disable_optimizations || plan.indexed_draw() != Some(crate::ShaderStage::Fragment) {
+        return;
+    }
+    for b in &ir.blocks {
+        let mut selected = None;
+        for i in &b.code {
+            if graphics::derivative(i) {
+                selected = None;
+                continue;
+            }
+            if !matches!(
+                i.op,
+                Op::Dx {
+                    opcode: 62 | 63 | 66 | 72,
+                    ..
+                }
+            ) {
+                // AnnotateHandle checks the binding's type at translation
+                // time. It never selects or mutates a slot in MSL.
+                if !pure(i) && !matches!(i.op, Op::Dx { opcode: 216, .. }) {
+                    selected = None;
+                }
+                continue;
+            }
+            let Some(id) = i.result else {
+                selected = None;
+                continue;
+            };
+            if plan.load_lanes.get(&id) == Some(&0)
+                || !indexed::selection(plan, i).is_some_and(|a| a.guarded_texture)
+            {
+                selected = None;
+                continue;
+            }
+            // Multiple annotations of one createHandleFromBinding point
+            // to the same verified row, including the exact SSA index.
+            let row = plan.handles[&i.args[0]];
+            if selected.replace(row) == Some(row) {
+                plan.reused_texture_slots.insert(id);
+                changes.push(Optimization::inst(
+                    "reuse_texture_slots",
+                    i,
+                    "reuse the checked slot of the same pixel texture handle in this block",
+                ));
+            }
+        }
+    }
 }
 
 fn pure(i: &Inst) -> bool {

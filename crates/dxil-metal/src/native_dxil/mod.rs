@@ -409,7 +409,7 @@ fn compile(
             .ok_or_else(|| invalid("missing pixel interface"))?
             .standalone_outputs(opts.int_rt_mask)?;
     }
-    let (mut plan, optimizations) = lower(&mut ir, req, passes, dumps)?;
+    let (mut plan, mut optimizations) = lower(&mut ir, req, passes, dumps)?;
     if stage == ShaderStage::Fragment && opts.native_fragment.is_none() {
         graphics::Interface::finish_standalone(&mut ir)?;
     }
@@ -447,6 +447,9 @@ fn compile(
     } else {
         if !ordered_routing && !opts.geometry_tessellation_emulation {
             indexed::draw::derive(stage, &ir, &mut plan);
+            if passes.reuse_texture_slots {
+                optimize::reuse_texture_slots(&ir, &mut plan, &mut optimizations);
+            }
         }
         heap_lod::derive(&ir, &mut plan);
     }
