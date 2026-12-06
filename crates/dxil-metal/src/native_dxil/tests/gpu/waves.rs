@@ -461,6 +461,51 @@ fn dispatch_leader_append_against_reference() {
     append(true);
 }
 
+// A single wave has one reservation order. Index the input and payload by
+// wave lane so the mapping of dispatch IDs to lanes does not affect the bytes.
+fn weighted_append(reference: bool) {
+    let g = Gpu::new();
+    let rs = wave_root();
+    let layout = rs.layout();
+    let dxil = include_bytes!("../../fixtures/weighted_append.dxil");
+    for k in g.kernels(dxil, &rs, reference) {
+        assert_eq!(k.pso.threadExecutionWidth(), 32);
+        let mut data = [1.0f32.to_bits(); 32];
+        // The first surviving lane has a positive weight of 2^-24. It reserves
+        // a slot even though its stored eight-bit weight rounds to zero.
+        data[3] -= 1;
+        data[7] = 0.5f32.to_bits();
+        data[15] = 0.0f32.to_bits();
+        data[18] = 2.0f32.to_bits();
+        data[31] = 0.75f32.to_bits();
+        let src = g.buffer(&bytes(&data));
+        let mut expected = [GUARD; 40];
+        expected[0] = 2;
+        let dst = g.buffer(&bytes(&expected));
+        let mut root = layout.new_argument_buffer();
+        root.set_root_descriptor(layout, 0, src.gpuAddress());
+        root.set_root_descriptor(layout, 1, dst.gpuAddress());
+        g.dispatch(&k, &root.bytes, &[&src, &dst], &[], [1, 1, 1]);
+
+        expected[0] = 6;
+        expected[3..7].copy_from_slice(&[3 << 8, (7 << 8) | 128, (15 << 8) | 255, (31 << 8) | 64]);
+        assert_eq!(read(&src), data);
+        assert_eq!(read(&dst), expected, "reference {}", k.reference);
+    }
+}
+
+#[test]
+#[ignore = "requires a physical Metal 4 device"]
+fn dispatch_weighted_append() {
+    weighted_append(false);
+}
+
+#[test]
+#[ignore = "requires a physical Metal 4 device and the reference converter"]
+fn dispatch_weighted_append_against_reference() {
+    weighted_append(true);
+}
+
 #[test]
 #[ignore = "requires a physical Metal 4 device"]
 fn dispatch_converged_group_barriers() {
