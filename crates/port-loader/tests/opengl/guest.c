@@ -121,6 +121,23 @@ static const char *compute =
     " if(i<uint(b.data.length())) { if(false) b.data[i]=0u;\n"
     " else b.data[i]=b.data[i]*p.mul.x+b.bias+addend+i; }}\n";
 
+static const char unmatched[] =
+    "layout(location=1) in vec3 coord; out vec4 c; void main(){ c=vec4(coord,1); }";
+static const char alternate[] =
+    "layout(location=1) in vec2 coord; out vec4 c; void main(){ c=vec4(coord.x,0.5,0.75,1); }";
+static const char strip_compute[] =
+    "layout(local_size_x=2) in;\n"
+    "layout(std430,binding=7) buffer Corners { vec4 data[]; } b;\n"
+    "void main(){uint i=gl_GlobalInvocationID.x; if(i<uint(b.data.length()))\n"
+    " b.data[i]=vec4((i&1u)==0u?-1.0:1.0,(i&2u)==0u?-1.0:1.0,0,1);}\n";
+static const char strip_vertex[] =
+    "in vec2 pos; layout(location=0) in vec4 tint;\n"
+    "noperspective out vec2 uv; layout(location=0) out vec4 color;\n"
+    "void main(){gl_Position=vec4(pos,0,1); uv=pos*0.5+0.5; color=tint;}\n";
+static const char strip_fragment[] =
+    "noperspective in vec2 uv; layout(location=0) in vec4 color; out vec4 c;\n"
+    "void main(){c=vec4(uv.x<0.5?color.r:0.0,uv.y<0.5?color.g:0.0,color.ba);}\n";
+
 static U stage(U type,const char *body,int want) {
     const char *parts[2]={"#version 450 core\nignored",body};
     int lengths[2]={18,-1}, status=-1;
@@ -199,6 +216,15 @@ static void graphics(void) {
     CHECK(contains(log_text,"archive-only"));
     UseProgram(p); BAD();
     say("WGL_ARCHIVE_MISS_OK\n");
+    // Shader objects still load even when sealed linking correctly refuses
+    // the missing device archive. Exercise the other six original requests.
+    DeleteShader(stage(FS,unmatched,1));
+    DeleteShader(stage(FS,alternate,1));
+    DeleteShader(stage(CS,compute,1));
+    DeleteShader(stage(CS,strip_compute,1));
+    DeleteShader(stage(VS,strip_vertex,1));
+    DeleteShader(stage(FS,strip_fragment,1)); OK();
+    say("WGL_STAGES_OK\n");
     return;
 #else
     link_status(p,1);
@@ -260,7 +286,7 @@ static void graphics(void) {
     pixel(17,17,128,64,255,191);
     pixel(2,2,0,0,0,0);
 
-    U bad=stage(FS,"layout(location=1) in vec3 coord; out vec4 c; void main(){ c=vec4(coord,1); }",1);
+    U bad=stage(FS,unmatched,1);
     DetachShader(p,f); AttachShader(p,bad);
     link_status(p,0);
     CHECK(contains(log_text,"unmatched fragment input"));
@@ -277,7 +303,7 @@ static void graphics(void) {
 
     // A different guest fragment body must change the output and form a
     // different prewarm recipe. The matrix defaults to zero after relinking.
-    U other=stage(FS,"layout(location=1) in vec2 coord; out vec4 c; void main(){ c=vec4(coord.x,0.5,0.75,1); }",1);
+    U other=stage(FS,alternate,1);
     DetachShader(p,bad); AttachShader(p,other); link_status(p,1);
     UniformMatrix4fv(GetUniformLocation(p,"transform"),1,0,identity);
     glDrawArrays(4,1,3); OK();
@@ -329,11 +355,7 @@ static void dispatch(void) {
 // implicit location before explicitly reserving slot zero. Check every BGRA
 // byte, including the untouched framebuffer, row padding and skipped rows.
 static void generated_strip(void) {
-    U cs=stage(CS,
-        "layout(local_size_x=2) in;\n"
-        "layout(std430,binding=7) buffer Corners { vec4 data[]; } b;\n"
-        "void main(){uint i=gl_GlobalInvocationID.x; if(i<uint(b.data.length()))\n"
-        " b.data[i]=vec4((i&1u)==0u?-1.0:1.0,(i&2u)==0u?-1.0:1.0,0,1);}\n",1);
+    U cs=stage(CS,strip_compute,1);
     U compute_program=CreateProgram();
     AttachShader(compute_program,cs); link_status(compute_program,1); UseProgram(compute_program);
     U buffers[3],words[84],result[84];
@@ -351,13 +373,8 @@ static void generated_strip(void) {
     }
     for(U i=0;i<84;++i) CHECK(result[i]==words[i]);
 
-    U vs=stage(VS,
-        "in vec2 pos; layout(location=0) in vec4 tint;\n"
-        "noperspective out vec2 uv; layout(location=0) out vec4 color;\n"
-        "void main(){gl_Position=vec4(pos,0,1); uv=pos*0.5+0.5; color=tint;}\n",1);
-    U fs=stage(FS,
-        "noperspective in vec2 uv; layout(location=0) in vec4 color; out vec4 c;\n"
-        "void main(){c=vec4(uv.x<0.5?color.r:0.0,uv.y<0.5?color.g:0.0,color.ba);}\n",1);
+    U vs=stage(VS,strip_vertex,1);
+    U fs=stage(FS,strip_fragment,1);
     U p=CreateProgram(),vao;
     AttachShader(p,vs); AttachShader(p,fs); link_status(p,1); UseProgram(p);
     DeleteProgram(compute_program); DeleteShader(cs);

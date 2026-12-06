@@ -182,11 +182,15 @@ fn verify_gl_loads(log: &str, manifest: &Manifest) {
     );
 }
 
-#[test]
-#[ignore = "requires a macOS 27 Metal 4 device, Xcode Metal tools, codesign and zig cc"]
-fn programmable_wgl_guest_and_sealed_replay() {
-    let root = std::env::temp_dir().join(format!("wgl-guest-{}", std::process::id()));
-    let dir = root.as_path();
+const DRAW_PROOF: &[&str] = &[
+    "WGL_DRAW_OK",
+    "WGL_COMPUTE_OK",
+    "WGL_STRIP_OK",
+    "WGL_FIXED_OK",
+    "WGL_REPLAYABLE_OK",
+];
+
+fn capture(dir: &Path) -> (PathBuf, Manifest) {
     fs::create_dir(dir).unwrap();
     shader_playback::verify_sandbox(dir);
     for sub in [
@@ -217,19 +221,8 @@ fn programmable_wgl_guest_and_sealed_replay() {
         .env_remove("PORT_SHADER_COMPILER")
         .env("PORT_SHADER_MANIFEST", &stages)
         .env("PORT_PSO_MANIFEST", &recipes);
-    let proof = [
-        "WGL_DRAW_OK",
-        "WGL_COMPUTE_OK",
-        "WGL_STRIP_OK",
-        "WGL_FIXED_OK",
-        "WGL_REPLAYABLE_OK",
-    ];
-    run(capture, &proof);
-
-    // Export only original inputs. Recreate all libraries from scratch, then
-    // build another device archive from those libraries with the tools absent.
+    run(capture, DRAW_PROOF);
     let sources = dir.join("portable-stages");
-    let links = dir.join("portable-recipes");
     assert_eq!(
         Manifest::export_portable(&[stages], &sources).unwrap(),
         (8, 8)
@@ -242,7 +235,45 @@ fn programmable_wgl_guest_and_sealed_replay() {
             .unwrap()
             .starts_with(b"#version 450 core\n"));
     }
-    let export = export_portable_manifests(&[recipes], &links).unwrap();
+    (exe, manifest)
+}
+
+// Keep a separate check that can run with Metal shader validation. A sealed
+// WGL program must refuse to link without an archive even when every shader
+// object loads. Only the full replay below can prove sealed guest draws.
+#[test]
+#[ignore = "requires a macOS 27 Metal 4 device, Xcode Metal tools and zig cc"]
+fn programmable_wgl_live_and_cached_shader_objects() {
+    let dir = std::env::temp_dir().join(format!("wgl-stages-{}", std::process::id()));
+    let (_, manifest) = capture(&dir);
+    let logs = dir.join("stage-logs");
+    fs::create_dir(&logs).unwrap();
+    let mut miss = runner(&dir, &guest(&dir, 2), "live", "cold", true);
+    miss.env_remove("PORT_SHADER_COMPILER");
+    run(miss, &["WGL_STAGE_MISS_OK"]);
+    let mut load = runner(&dir, &guest(&dir, 3), "live", "cold", true);
+    load.env_remove("PORT_SHADER_COMPILER")
+        .env("PORT_LOG_DIR", &logs)
+        .env("RUST_LOG", "info,opengl_shader=debug");
+    run(load, &["WGL_ARCHIVE_MISS_OK", "WGL_STAGES_OK"]);
+    verify_gl_loads(
+        &fs::read_to_string(logs.join("port-runner.log")).unwrap(),
+        &manifest,
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+#[ignore = "requires a macOS 27 Metal 4 device, Xcode Metal tools, codesign and zig cc"]
+fn programmable_wgl_guest_and_sealed_replay() {
+    let root = std::env::temp_dir().join(format!("wgl-guest-{}", std::process::id()));
+    let dir = root.as_path();
+    let (exe, manifest) = capture(dir);
+    // Export only original inputs. Recreate all libraries from scratch, then
+    // build another device archive from those libraries with the tools absent.
+    let sources = dir.join("portable-stages");
+    let links = dir.join("portable-recipes");
+    let export = export_portable_manifests(&[dir.join("recipes")], &links).unwrap();
     assert_eq!(export.recipes_written, 5);
     assert_eq!(export.blobs_copied, 7);
     let portable = PortablePsoManifest::load(&links).unwrap();
@@ -324,7 +355,7 @@ fn programmable_wgl_guest_and_sealed_replay() {
     );
     let mut cold = runner(dir, &guest(dir, 3), "rebuilt", "cold", true);
     cold.env("PORT_PSO_MANIFEST", &links);
-    run(cold, &["WGL_ARCHIVE_MISS_OK"]);
+    run(cold, &["WGL_ARCHIVE_MISS_OK", "WGL_STAGES_OK"]);
     let namespace = prepare("destination", true, false);
     let replay = guest(dir, 4);
     let play = |mut cmd: Command, file: &str| {
@@ -335,7 +366,7 @@ fn programmable_wgl_guest_and_sealed_replay() {
             .arg(&report)
             .env("PORT_LOG_DIR", &logs)
             .env("RUST_LOG", "info,opengl_shader=debug");
-        run(cmd, &proof);
+        run(cmd, DRAW_PROOF);
         verify_gl_loads(
             &fs::read_to_string(logs.join("port-runner.log")).unwrap(),
             &manifest,
