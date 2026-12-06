@@ -3921,6 +3921,15 @@ pub const KNOBS: &[KnobSpec] = &[
         crates: &["d3d12-metal"],
     },
     KnobSpec {
+        name: "PORT_PASS_TIMING_MAX_SLICES",
+        aliases: &[],
+        kind: KnobType::U32,
+        default: "1",
+        description: "Limit each command list to 1–8 timestamp slices from the shared pool when pass timing is enabled.",
+        affects_aot_key: false,
+        crates: &["d3d12-metal"],
+    },
+    KnobSpec {
         name: "PORT_PC_MAP",
         aliases: &[],
         kind: KnobType::Bool,
