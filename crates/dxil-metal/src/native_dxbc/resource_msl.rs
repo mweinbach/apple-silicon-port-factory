@@ -27,8 +27,8 @@ pub(super) fn declarations(bindings: &[Binding], types: &mut String, init: &mut 
             "inline float pf_min(float a, float b) { return isnan(b) || a < b ? a : b; }\n",
         );
         types.push_str(include_str!("../native_dxil/texture/lod.metal"));
-        types.push_str(include_str!("../native_dxil/texture/packed.metal"));
-        types.push_str(include_str!("../native_dxil/texture/cube.metal"));
+        types.push_str(crate::native_dxil::packed_filter::PACKED_MSL);
+        types.push_str(crate::native_dxil::packed_filter::CUBE_MSL);
     }
     if bindings.iter().any(|b| matches!(b.resource, Resource::TypedBuffer(_))) {
         super::typed::helpers(types);

@@ -15,6 +15,11 @@ use super::{
 use crate::DescriptorRangeType as Class;
 use std::collections::BTreeSet;
 
+pub(crate) const PACKED_MSL: &str = include_str!(concat!(env!("OUT_DIR"), "/packed.metal"));
+pub(crate) const CUBE_MSL: &str = include_str!(concat!(env!("OUT_DIR"), "/cube.metal"));
+pub(super) const PACKED_RGB: &str = include_str!(concat!(env!("OUT_DIR"), "/packed_rgb.metal"));
+pub(super) const CUBE_RGB: &str = include_str!(concat!(env!("OUT_DIR"), "/cube_rgb.metal"));
+
 /// DXGI_FORMAT_R11G11B10_FLOAT. The low word remains ResourceMinLODClamp.
 pub const PACKED: u64 = 26;
 /// Equal linear spatial filters. Legacy cube libraries compare the whole

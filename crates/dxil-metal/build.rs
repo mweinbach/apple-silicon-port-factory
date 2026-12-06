@@ -25,7 +25,44 @@ fn fingerprint(path: &Path, key: &mut hash::KeyHasher) {
     }
 }
 
+// Only the RGB variant needs parameterized accumulators. Even an unused
+// default template argument changes some Metal inlining decisions. Resolve
+// these small conditional sections once per build so ordinary DXBC and DXIL
+// programs keep the original helper signatures, bodies and source keys.
+fn filter_headers(name: &str) {
+    let source = fs::read_to_string(format!("src/native_dxil/texture/{name}.metal")).unwrap();
+    let out = std::env::var_os("OUT_DIR").unwrap();
+    for (rgb, suffix) in [(false, ""), (true, "_rgb")] {
+        let mut text = String::with_capacity(source.len());
+        let mut selected = None;
+        for line in source.split_inclusive('\n') {
+            match line.trim() {
+                "#if defined(PF_RGB_WORDS)" => {
+                    assert_eq!(selected, None, "nested filter variant in {name}");
+                    selected = Some(true);
+                }
+                "#else" => {
+                    assert_eq!(selected, Some(true), "unexpected #else in {name}");
+                    selected = Some(false);
+                }
+                "#endif" => {
+                    assert!(selected.take().is_some(), "unexpected #endif in {name}");
+                }
+                directive if directive.starts_with('#') => {
+                    panic!("unexpected directive in {name}: {directive}");
+                }
+                _ if selected.is_none() || selected == Some(rgb) => text.push_str(line),
+                _ => {}
+            }
+        }
+        assert!(selected.is_none(), "unterminated filter variant in {name}");
+        fs::write(Path::new(&out).join(format!("{name}{suffix}.metal")), text).unwrap();
+    }
+}
+
 fn main() {
+    filter_headers("cube");
+    filter_headers("packed");
     let mut key = hash::KeyHasher::new("port-factory/native-compiler/v1");
     for name in ["Cargo.toml", "build.rs", "src"] {
         println!("cargo:rerun-if-changed={name}");

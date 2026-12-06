@@ -108,6 +108,19 @@ fn unsigned_accumulation_checks_the_live_image_and_leaves_gathers_alone() {
             .unwrap()
         );
         assert!(!base.msl.contains("PFRgbSum"));
+        // The ordinary shader must not instantiate a template variant
+        // or contain a separate function for the volume tap loop.
+        let parameter = if filter == "pf_cube_spatial" {
+            "class Sum = PFPlaneSum"
+        } else {
+            "class Plane = PFPlaneSum"
+        };
+        assert!(!base.msl.contains(parameter));
+        assert!(!base.msl.contains("pf_volume_taps("));
+        assert!(t.msl.contains(parameter));
+        for src in [&base.msl, &t.msl] {
+            assert!(!src.contains("PF_RGB_WORDS"));
+        }
         assert_eq!(t.optimizations.len(), sites);
         assert!(t.optimizations.iter().all(|o| o.pass == "rgb_words"));
         let guard = format!("if ((pf_image & 255u) == 26u) return {filter}<PFRgbSum<36>");
