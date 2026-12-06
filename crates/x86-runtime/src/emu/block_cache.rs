@@ -34,7 +34,10 @@ pub(super) const BLK_MAX_INSNS: usize = 32;
 pub(super) struct BlkEntry {
     pub(super) ip: u64,
     pub(super) off: u32,
-    pub(super) len: u32,
+    pub(super) len: u8,
+    // Prefix proof shares the old length word. It is valid only with fast_gen.
+    pub(super) arm_count: u8,
+    pub(super) arm_writes: u16,
     /// 0 for blocks outside run-time generated code (never revalidated); otherwise the
     /// [`mem::code_gen`] the block was decoded or last revalidated in.
     pub(super) gen: u32,
@@ -48,7 +51,7 @@ pub(super) struct BlkEntry {
     /// Always validated against `(ip, fast_gen)` before use.
     pub(super) fall_slot: u32,
 }
-const _: () = assert!(core::mem::size_of::<BlkEntry>() == 32);
+const _: () = assert!(BLK_MAX_INSNS <= u8::MAX as usize && core::mem::size_of::<BlkEntry>() == 32);
 
 /// Per-thread decoded basic-block cache.
 ///
@@ -62,6 +65,8 @@ const _: () = assert!(core::mem::size_of::<BlkEntry>() == 32);
 pub(super) struct BlockCache {
     pub(super) arena: Box<[Instruction]>,
     pub(super) ops: Box<[fast::FastOp]>,
+    #[cfg(target_arch = "aarch64")]
+    pub(super) arm_tokens: Box<[u16]>,
     pub(super) index: Box<[BlkEntry]>,
     cursor: usize,
     rcache: Box<[RcEntry]>,
@@ -135,6 +140,8 @@ impl BlockCache {
             Self {
                 arena: zeroed_slice::<Instruction>(BLK_ARENA_LEN),
                 ops: zeroed_slice::<fast::FastOp>(BLK_ARENA_LEN),
+                #[cfg(target_arch = "aarch64")]
+                arm_tokens: Box::default(),
                 index: zeroed_slice::<BlkEntry>(BLK_INDEX_LEN),
                 cursor: 0,
                 rcache: zeroed_slice::<RcEntry>(RC_LEN),
@@ -312,7 +319,9 @@ impl BlockCache {
         *bc.index.get_unchecked_mut(Self::slot(ip)) = BlkEntry {
             ip,
             off: start as u32,
-            len: n as u32,
+            len: n as u8,
+            arm_count: 0,
+            arm_writes: 0,
             gen,
             fast_gen: 0,
             taken_slot: 0,

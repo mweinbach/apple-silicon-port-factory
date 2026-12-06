@@ -400,6 +400,10 @@ fn fast_last_bits_on(verify: bool) -> bool {
 /// Compute the loop-invariant portion of the mode-flags word for [`BlockCache::sync_fast_gen`].
 #[inline(always)]
 fn burst_base_mode_flags(jit_on: bool, dll_gate: (u64, u64)) -> u32 {
+    #[cfg(target_arch = "aarch64")]
+    let arm = if fast::arm64::enabled() { fast::arm64::MODE_BIT } else { 0 };
+    #[cfg(not(target_arch = "aarch64"))]
+    let arm = 0;
     let gate_hash = (((dll_gate.0 >> 12) ^ (dll_gate.1 >> 12)) as u32) << 16;
     #[cfg(not(test))]
     let fast_bit = u32::from(fast_enabled()) << 11;
@@ -412,6 +416,7 @@ fn burst_base_mode_flags(jit_on: bool, dll_gate: (u64, u64)) -> u32 {
         | (u32::from(dll_chkstk_enabled()) << 8)
         | (u32::from(dll_stack_pos_enabled()) << 9)
         | fast_bit
+        | arm
         | gate_hash
 }
 
@@ -470,6 +475,31 @@ unsafe fn interp_burst(
     let mut op = blk_start;
     let mut left = cur_len - 1;
     let mut n = 0u32;
+
+    // The token allocation cannot change during a burst. No guest callbacks
+    // or new decodes occur until we return to the outer interpreter.
+    #[cfg(target_arch = "aarch64")]
+    let arm_tokens = (*blocks_ptr).arm_tokens.as_ptr();
+    macro_rules! start_block {
+        () => {{
+            #[cfg(target_arch = "aarch64")]
+            {
+                let entry = &*index_base.add(cur_slot);
+                let count = entry.arm_count;
+                // A tight budget must observe exactly the same intermediate
+                // flags, register widths, last IP and resume slot as FastOp.
+                if count != 0 && n + u32::from(count) < budget {
+                    debug_assert_eq!(entry.fast_gen, fast_gen);
+                    debug_assert!(usize::from(count) <= left);
+                    fast::arm64::run(cpu, op, arm_tokens.add(entry.off as usize), count, entry.arm_writes);
+                    op = op.add(usize::from(count));
+                    left -= usize::from(count);
+                    n += u32::from(count);
+                }
+            }
+        }};
+    }
+    start_block!();
 
     macro_rules! resolve_chain {
         ($target:expr, $is_fall:expr) => {{
@@ -564,6 +594,7 @@ unsafe fn interp_burst(
                     blk_len = len;
                     op = ptr;
                     left = len - 1;
+                    start_block!();
                     continue;
                 }
                 return BurstExit {
@@ -586,6 +617,7 @@ unsafe fn interp_burst(
                         blk_len = len;
                         op = ptr;
                         left = len - 1;
+                        start_block!();
                         continue;
                     }
                 }
@@ -613,6 +645,7 @@ unsafe fn interp_burst(
                             blk_len = len;
                             op = ptr;
                             left = len - 1;
+                            start_block!();
                             continue;
                         }
                     }
@@ -1097,6 +1130,16 @@ unsafe fn emu_run_region(
                                         && !is_routed_dll_stub(cur_ip)
                                         && BlockCache::resolve(blocks_ptr, cur_ip).is_none();
                                     if safe {
+                                        #[cfg(target_arch = "aarch64")]
+                                        {
+                                            (ent.arm_count, ent.arm_writes) = if mflags & fast::arm64::MODE_BIT != 0 {
+                                                fast::arm64::prepare(
+                                                    &(*blocks_ptr).ops, &mut (*blocks_ptr).arm_tokens, cur_off, blk_len,
+                                                )
+                                            } else {
+                                                (0, 0)
+                                            };
+                                        }
                                         ent.fast_gen = fast_gen;
                                     }
                                     safe
@@ -1495,4 +1538,66 @@ unsafe fn emu_run_region(
         note_null_call();
     }
     (cpu.abi_gpr(0), cpu.xmm[0])
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
+#[test]
+fn arm64_interpreter_budget_and_resume_match_for_every_cut() {
+    use super::jit_tests::arena_alloc;
+    let bytes = [
+        0xb8u8, 0xff, 0xff, 0xff, 0x8f, // mov eax, imm32
+        0x48, 0x01, 0xd0,                // add rax, rdx
+        0x41, 0x31, 0xc0,                // xor r8d, eax
+        0x48, 0x83, 0xc2, 5,             // add rdx, 5
+        0x48, 0x83, 0xe0, 0xf7,          // and rax, -9
+        0x83, 0xe9, 1,                   // sub ecx, 1 (flags live)
+        0x75, 0xe8, 0xc3,                // jnz start / ret
+    ];
+    let mem = arena_alloc(1024, 64);
+    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), mem, bytes.len()) };
+    let ip = mem as u64;
+    let slot = BlockCache::slot(ip);
+    let mut bc = Box::new(BlockCache::new());
+    let (off, len) = unsafe { BlockCache::get(&mut *bc, ip, &mut 0) }.ok().unwrap();
+    let epoch = bc.sync_fast_gen(fast::arm64::MODE_BIT);
+    bc.index[slot].fast_gen = epoch;
+    let (count, writes) = fast::arm64::prepare(&bc.ops, &mut bc.arm_tokens, off, len);
+    assert_eq!((len, count), (7, 5));
+    for budget in 1..=51 {
+        let mut execute = |enabled: bool| {
+            bc.index[slot].arm_count = if enabled { count } else { 0 };
+            bc.index[slot].arm_writes = writes;
+            let mut cpu = Cpu::new_zeroed();
+            cpu.rip = ip;
+            cpu.jx.lb_on = 1;
+            cpu.last_bits.fill(8);
+            cpu.gpr[1] = 7;
+            cpu.gpr[2] = u64::MAX;
+            cpu.of = true;
+            cpu.cf = true;
+            let exit = unsafe { interp_burst(&mut cpu, &mut *bc, slot, off, len, epoch, budget) };
+            let restart = (exit.steps, exit.last_ip, exit.next_off, exit.next_left, core::mem::discriminant(&exit.fx));
+            let flags = (cpu.cf, cpu.of, cpu.sf, cpu.zf, cpu.pfv);
+            (cpu.gpr, cpu.rip, flags, cpu.last_bits, restart)
+        };
+        fast::arm64::EXECUTED.with(|c| c.set(0));
+        assert_eq!(execute(false), execute(true), "budget={budget}");
+        assert_eq!(fast::arm64::EXECUTED.with(|c| c.get() != 0), budget > 5);
+    }
+
+    // A mode change invalidates the warm chain. Test the real entry and its
+    // stamping path without relying on manually initialized metadata.
+    jit::force(2);
+    for enabled in [false, true, false] {
+        fast::arm64::FORCE.with(|f| f.set(Some(enabled)));
+        fast::arm64::EXECUTED.with(|c| c.set(0));
+        let (return_value, _) = unsafe {
+            super::emu_run_full(ip, [7, u64::MAX, 0, 0, 0, 0, 0, 0], [0; 4], [0; 8])
+        };
+        assert_eq!(return_value, (0x8fff_ffffu64 + 29) & !8);
+        assert_eq!(super::test_last_steps(), 50);
+        assert_eq!(fast::arm64::EXECUTED.with(|c| c.get()), if enabled { 35 } else { 0 });
+    }
+    fast::arm64::FORCE.with(|f| f.set(None));
+    jit::force(0);
 }

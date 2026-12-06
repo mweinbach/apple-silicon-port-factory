@@ -20,6 +20,8 @@
 //! eligible fast op on a shadow CPU and compares it (GPRs, flags, xmm/ymm) against the
 //! generic result; `emu_tests.rs` checks both paths against Rosetta-captured vectors.
 
+#[cfg(target_arch = "aarch64")]
+pub(super) mod arm64;
 mod avx512;
 mod decode;
 mod exec;
