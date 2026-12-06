@@ -5,11 +5,15 @@ use super::{bindings::Plan, cfg, invalid, ir::*, verify, Result};
 use crate::RootSignature;
 use std::collections::BTreeMap;
 
+mod identities;
+
 /// Passes run in field order. Repeated rounds expose simplifications after
 /// constant branches and phi edges disappear. Each changed pass is verified.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Passes {
     pub simplify: bool,
+    /// Eliminate inverse bit operations and redundant saturation without reassociation.
+    pub scalar_identities: bool,
     pub prune_control_flow: bool,
     /// Shorten live ranges by grouping single-entry regions at emission.
     pub group_guards: bool,
@@ -48,6 +52,7 @@ pub struct Passes {
 impl Passes {
     pub const NONE: Self = Self {
         simplify: false,
+        scalar_identities: false,
         prune_control_flow: false,
         group_guards: false,
         branch_regions: false,
@@ -73,6 +78,7 @@ impl Default for Passes {
     fn default() -> Self {
         Self {
             simplify: true,
+            scalar_identities: cfg!(feature = "experimental-scalar-identities"),
             prune_control_flow: true,
             group_guards: cfg!(feature = "experimental-scope-guards"),
             branch_regions: cfg!(feature = "experimental-branch-regions"),
@@ -168,15 +174,20 @@ pub(super) fn run_with(
             Ok(())
         };
         if passes.simplify {
-            rewrite(ir, false, &mut changes)?;
+            rewrite(ir, Rewrite::Simplify, &mut changes)?;
             validate("simplify", ir, &changes)?;
+        }
+        if passes.scalar_identities {
+            let facts = vec![None; ir.values.len()];
+            rewrite(ir, Rewrite::Identities(facts), &mut changes)?;
+            validate("scalar_identities", ir, &changes)?;
         }
         if passes.prune_control_flow {
             prune(ir, &mut original, &mut changes)?;
             validate("prune_control_flow", ir, &changes)?;
         }
         if passes.common_expressions {
-            rewrite(ir, true, &mut changes)?;
+            rewrite(ir, Rewrite::CommonExpressions, &mut changes)?;
             validate("common_expressions", ir, &changes)?;
         }
         if passes.dead_values {
@@ -680,7 +691,13 @@ fn canonical(aliases: &mut [Id], mut id: Id) -> Id {
     id
 }
 
-fn rewrite(ir: &mut Shader, cse: bool, changes: &mut Vec<Optimization>) -> Result<()> {
+enum Rewrite {
+    Simplify,
+    Identities(Vec<Option<identities::Fact>>),
+    CommonExpressions,
+}
+
+fn rewrite(ir: &mut Shader, mut mode: Rewrite, changes: &mut Vec<Optimization>) -> Result<()> {
     let mut aliases: Vec<_> = (0..ir.values.len()).collect();
     let mut replaced = false;
     for b in cfg::order(&ir.blocks)? {
@@ -694,7 +711,12 @@ fn rewrite(ir: &mut Shader, cse: bool, changes: &mut Vec<Optimization>) -> Resul
                 return true;
             }
             let Some(id) = i.result else { return true };
-            let (pass, other) = if cse {
+            let (pass, other) = if let Rewrite::Identities(facts) = &mut mode {
+                let Some(other) = identities::observe(facts, &ir.values, id, i) else {
+                    return true;
+                };
+                ("scalar_identities", other)
+            } else if matches!(mode, Rewrite::CommonExpressions) {
                 let Some(key) = key(&ir.values, id, i) else {
                     return true;
                 };
