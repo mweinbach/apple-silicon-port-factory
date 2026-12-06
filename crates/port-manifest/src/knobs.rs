@@ -2379,7 +2379,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "1",
         description: "Execute D3D12 ExecuteIndirect via GPU Metal Indirect Command Buffers.",
         affects_aot_key: false,
-        crates: &["d3d12-metal"],
+        crates: &["d3d12-metal", "port-loader"],
     },
     KnobSpec {
         name: "PORT_EI_INPASS",
@@ -4188,7 +4188,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "0",
         description: "Expose DXR 1.1 ray tracing tier support on Metal 4.",
         affects_aot_key: false,
-        crates: &["d3d12-metal", "win32-rt"],
+        crates: &["d3d12-metal", "port-loader", "win32-rt"],
     },
     KnobSpec {
         name: "PORT_REFRESH_HZ",
@@ -5048,6 +5048,7 @@ mod tests {
         ("PORT_SM13_ANGLE_DIR", TestInput, &["port-loader"]),
         ("PORT_SM13_SDL_SOURCE", TestInput, &["port-loader"]),
         ("PORT_TESS_REFERENCE", TestInput, &["dxil-metal"]),
+        ("PORT_TEST_ADVANCED_OUT", TestInput, &["port-loader"]),
         ("PORT_TEST_COUNTER_CS", TestInput, &["d3d12-replay", "dxil-metal"]),
         ("PORT_TEST_COUNTER_PIXEL_WORD", TestInput, &["d3d12-replay"]),
         ("PORT_TEST_GATHER_CASES", TestInput, &["d3d12-metal"]),
