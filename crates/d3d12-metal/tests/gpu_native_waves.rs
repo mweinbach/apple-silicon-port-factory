@@ -137,6 +137,7 @@ fn native_wave_pipelines() {
             pipeline(RootSignature::new_deferred(desc), bytes, true, false);
         }
         dispatch::synchronized_groups();
+        dispatch::crossing_wave_arms();
         let opts = CompileOptions::default();
         let root = RootSignature::new_deferred(RootSignatureDesc::covering(&[]));
         let pixel = p
@@ -152,7 +153,7 @@ fn native_wave_pipelines() {
         eprintln!("{:?} shader cache {:?}", p.backend(), p.stats());
         assert_eq!(p.stats().compile_failures, 0);
         assert_eq!(p.stats().disk_errors, 0);
-        let minimum = COMPUTE.len() as u64 + 2;
+        let minimum = COMPUTE.len() as u64 + 3;
         if p.backend() == BackendKind::CacheOnly {
             assert_eq!(p.stats().compiles, 0);
             assert!(p.stats().disk_hits >= minimum);
