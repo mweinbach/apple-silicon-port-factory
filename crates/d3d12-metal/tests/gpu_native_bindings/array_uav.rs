@@ -407,6 +407,20 @@ pub(super) fn run(q: &Queue, native: bool) {
     }
 }
 
+// Keep the residency proof independent of the reference converter's
+// treatment of typed null writes. Every descriptor here names a real
+// placed texture, including the cases with repeated mip bindings.
+#[test]
+#[ignore = "placed texture readback with a native or reference Metal 4 pipeline"]
+fn placed_nonnull() {
+    let q = Queue::new(ListType::Direct, "placed array UAVs").unwrap();
+    for layers in [1, 2] {
+        for shared in [false, true] {
+            exercise(&q, layers, shared, false, Case::Matching);
+        }
+    }
+}
+
 #[test]
 #[ignore = "focused physical check with the native or reference compiler"]
 fn physical() {

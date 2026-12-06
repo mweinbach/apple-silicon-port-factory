@@ -971,9 +971,9 @@ pub struct Resource {
     committed_bytes: u64,
     /// True when this resource's own `MTLAllocation` was explicitly added to
     /// `Device::residency` and must be removed on `Drop`. Always true for committed
-    /// resources and for placed render-target/depth-stencil textures; false for
-    /// placed buffers and placed non-attachment textures whose residency is covered
-    /// by their already-resident parent `MTLHeap` (`placed_in`).
+    /// resources and placed attachments. Shader validation also needs placed
+    /// shader-only textures here. Otherwise those and placed buffers inherit
+    /// residency from the parent `MTLHeap` (`placed_in`).
     explicit_resident: bool,
     /// Heap of a placed resource (kept alive by the resource, as in D3D12;
     /// residency is the heap's).
@@ -1238,7 +1238,7 @@ fn note_rt_uav(desc: &ResourceDesc, t: &MtlTexture, label: &str, placed: bool) {
     }
 }
 
-/// True when a heap-placed texture must be registered explicitly at creation in
+/// True when a heap-placed texture needs production registration at creation in
 /// `Device::residency` in addition to its already-resident parent `MTLHeap`.
 ///
 /// A resident `MTLHeap` covers its sub-allocations for ordinary blits and
@@ -1478,8 +1478,12 @@ impl Resource {
             tr.live.push((uid, lo, hi, flag.clone()));
             (uid, flag)
         };
+        // Shader validation checks the named texture even for an access
+        // covered by a resident heap. Register its actual allocation for
+        // the full lease, including utility kernels and reference shaders
+        // that do not publish a default view through the native pool.
         let explicit_resident = matches!(backing, Backing::Texture(_))
-            && placed_texture_needs_explicit_residency(&norm_desc, extra_usage);
+            && (d.shader_validation || placed_texture_needs_explicit_residency(&norm_desc, extra_usage));
         let mut r = Resource {
             desc: norm_desc,
             heap: hp,
@@ -1507,12 +1511,6 @@ impl Resource {
             placed_in: Some(heap.clone()),
         };
         r.set_label(label);
-        // Explicitly register only placed attachment textures (`RenderTarget` /
-        // `DepthStencil`) in the device residency set in addition to their parent
-        // `MTLHeap`: Metal 4's attachment residency validation can reject placed
-        // attachment textures when only the heap is registered, while placed
-        // non-attachment SRV/UAV textures and buffers inherit residency from the
-        // already-resident parent `MTLHeap` retained in `r.placed_in`.
         if r.explicit_resident {
             d.add_resident(r.allocation());
         }
@@ -2671,22 +2669,20 @@ mod tests {
             "parent MTLHeap must be registered in Device::residency"
         );
 
-        // 1. Placed non-attachment SRV texture (`Flags == 0`) skips explicit residency add.
+        // 1. Only the shader validator requires the SRV's own registration.
+        let diagnostic = dev.shader_validation;
         let adds_before = super::super::encstats::c::res_add.load(Ordering::Relaxed);
         let placed_srv = Resource::new_placed_default(&heap, 0, &tex_desc(0), "placed-srv").unwrap();
-        assert!(!placed_srv.explicit_resident);
+        assert_eq!(placed_srv.explicit_resident, diagnostic);
         dev.commit_residency();
         assert_eq!(
             super::super::encstats::c::res_add.load(Ordering::Relaxed),
-            adds_before,
-            "placed SRV-only texture must not increment res_add"
+            adds_before + u64::from(diagnostic && super::super::encstats::active())
         );
-        assert!(
-            !dev.residency.containsAllocation(placed_srv.allocation()),
-            "placed SRV-only texture must not bloat Device::residency"
-        );
+        assert_eq!(dev.residency.containsAllocation(placed_srv.allocation()), diagnostic);
+        let srv_alloc = placed_srv.allocation().retain();
 
-        // 2. Placed UAV-only texture (`ALLOW_UNORDERED_ACCESS`) also skips explicit residency add.
+        // 2. The same rule applies to UAV-only textures.
         let placed_uav = Resource::new_placed_default(
             &heap,
             256 << 10,
@@ -2694,9 +2690,10 @@ mod tests {
             "placed-uav",
         )
         .unwrap();
-        assert!(!placed_uav.explicit_resident);
+        assert_eq!(placed_uav.explicit_resident, diagnostic);
         dev.commit_residency();
-        assert!(!dev.residency.containsAllocation(placed_uav.allocation()));
+        assert_eq!(dev.residency.containsAllocation(placed_uav.allocation()), diagnostic);
+        let uav_alloc = placed_uav.allocation().retain();
 
         // 3. Placed RT, placed DSV, and extra_usage=RenderTarget textures MUST be explicitly resident.
         let placed_rt = Resource::new_placed_default(
@@ -2743,6 +2740,8 @@ mod tests {
         assert!(!dev.residency.containsAllocation(&*rt_alloc));
         assert!(!dev.residency.containsAllocation(&*dsv_alloc));
         assert!(!dev.residency.containsAllocation(&*extra_alloc));
+        assert!(!dev.residency.containsAllocation(&*uav_alloc));
+        assert_eq!(dev.residency.containsAllocation(&*srv_alloc), diagnostic);
 
         // 4. Heap lifetime invariant: dropping the caller's `Arc<Heap>` while `placed_srv`
         //    is still alive MUST keep the parent `MTLHeap` alive and resident until `placed_srv` drops.
@@ -2754,6 +2753,7 @@ mod tests {
         );
         drop(placed_srv);
         dev.commit_residency();
+        assert!(!dev.residency.containsAllocation(&*srv_alloc));
         assert!(
             !dev.residency.containsAllocation(&*heap_alloc),
             "parent MTLHeap must be removed from residency once last placed resource drops"
@@ -2806,7 +2806,7 @@ mod tests {
         };
 
         // Placed SRV-only textures (`Flags == 0`, NOT explicitly in `Device::residency`),
-        // plus a placed UAV-only texture (`ALLOW_UNORDERED_ACCESS`, NOT explicitly in residency),
+        // plus a placed UAV-only texture (`ALLOW_UNORDERED_ACCESS`),
         // plus a placed MSAA RT resolved into a placed `Flags == 0` texture.
         let src_srv = Resource::new_placed_default(&heap_a, 0, &tex_desc(0, 1), "placed-src-srv").unwrap();
         let mid_srv = Resource::new_placed_default(&heap_b, 0, &tex_desc(0, 1), "placed-mid-srv").unwrap();
@@ -2829,11 +2829,11 @@ mod tests {
         .unwrap();
         let resolve_dst = Resource::new_placed_default(&heap_b, 256 << 10, &tex_desc(0, 1), "placed-resolve-dst").unwrap();
 
-        assert!(!src_srv.explicit_resident);
-        assert!(!mid_srv.explicit_resident);
-        assert!(!dst_uav.explicit_resident);
+        assert_eq!(src_srv.explicit_resident, dev.shader_validation);
+        assert_eq!(mid_srv.explicit_resident, dev.shader_validation);
+        assert_eq!(dst_uav.explicit_resident, dev.shader_validation);
         assert!(msaa_rt.explicit_resident);
-        assert!(!resolve_dst.explicit_resident);
+        assert_eq!(resolve_dst.explicit_resident, dev.shader_validation);
 
         // Drop external `heap_b` handle immediately: `mid_srv` and `resolve_dst` must
         // keep `heap_b` alive and resident via `placed_in`.
@@ -3091,8 +3091,8 @@ kernel void copy_placed_srv_to_uav(
         assert!(color.explicit_resident);
         assert!(depth.explicit_resident);
         assert!(motion.explicit_resident);
-        assert!(!reactive_srv.explicit_resident);
-        assert!(!out_uav.explicit_resident);
+        assert_eq!(reactive_srv.explicit_resident, super::super::device::shader_validation_enabled());
+        assert_eq!(out_uav.explicit_resident, super::super::device::shader_validation_enabled());
 
         let rb = Resource::new_committed_default(
             &ResourceDesc {
