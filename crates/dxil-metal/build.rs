@@ -31,5 +31,11 @@ fn main() {
         println!("cargo:rerun-if-changed={name}");
         fingerprint(Path::new(name), &mut key);
     }
+    // Cargo features can select different lowering for identical source files.
+    // Keep CLI and archive support orthogonal so tools and players can share
+    // artifacts. Only features that change translation belong in this list.
+    if cfg!(feature = "experimental-sample-lod") {
+        key.bytes(b"experimental-sample-lod");
+    }
     println!("cargo:rustc-env=PORT_SHADER_BUILD={:032x}", key.finish());
 }
