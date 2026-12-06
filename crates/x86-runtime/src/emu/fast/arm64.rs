@@ -166,9 +166,11 @@ pub(in crate::emu) unsafe fn run(
     writes: u16,
 ) {
     debug_assert!((MIN_RUN..BLK_MAX_INSNS).contains(&usize::from(count)));
-    debug_assert!(unsafe { core::slice::from_raw_parts(tokens, count as usize) }
-        .iter()
-        .all(|v| v >> 8 < 24));
+    debug_assert!(
+        unsafe { core::slice::from_raw_parts(tokens, count as usize) }
+            .iter()
+            .all(|v| v >> 8 < 24)
+    );
     // No guest address is ever dereferenced here. The register indices are
     // masked to 0..15, and the dispatch offset selects only a local row.
     // SAFETY: the stamped streams contain count tokens and matching FastOps.
