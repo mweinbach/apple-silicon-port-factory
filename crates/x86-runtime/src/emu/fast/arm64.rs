@@ -166,43 +166,46 @@ pub(in crate::emu) unsafe fn run(
     writes: u16,
 ) {
     debug_assert!((MIN_RUN..BLK_MAX_INSNS).contains(&usize::from(count)));
-    debug_assert!(core::slice::from_raw_parts(tokens, count as usize)
+    debug_assert!(unsafe { core::slice::from_raw_parts(tokens, count as usize) }
         .iter()
         .all(|v| v >> 8 < 24));
     // No guest address is ever dereferenced here. The register indices are
     // masked to 0..15, and the dispatch offset selects only a local row.
-    core::arch::asm!(
-        "adr {base}, 3f",
-        "2:",
-        "ldrh {token:w}, [{stream}], #2",
-        "and {dst:w}, {token:w}, #15",
-        "ubfx {src:w}, {token:w}, #4, #4",
-        "ubfx {target}, {token}, #8, #5",
-        "add {target}, {base}, {target}, lsl #4",
-        "ldr {lhs}, [{gpr}, {dst}, lsl #3]",
-        "br {target}",
-        "3:",
-        group!("ldr {rhs}, [{gpr}, {src}, lsl #3]", "w"),
-        group!("ldr {rhs}, [{gpr}, {src}, lsl #3]", "x"),
-        group!("ldr {rhs:w}, [{imm}]", "w"),
-        group!("ldr {rhs}, [{imm}]", "x"),
-        // Keep even a corrupt selector inside this function. These reserved
-        // rows are unreachable from the encoder and cannot fall into data.
-        ".rept 32",
-        "brk #0",
-        ".endr",
-        "4:",
-        "add {imm}, {imm}, #32",
-        "subs {left:w}, {left:w}, #1",
-        "b.ne 2b",
-        gpr = in(reg) cpu.gpr.as_mut_ptr(),
-        stream = inout(reg) tokens => _,
-        imm = inout(reg) core::ptr::addr_of!((*ops).imm) => _,
-        left = inout(reg) u32::from(count) => _,
-        token = out(reg) _, dst = out(reg) _, src = out(reg) _,
-        lhs = out(reg) _, rhs = out(reg) _, target = out(reg) _, base = out(reg) _,
-        options(nostack),
-    );
+    // SAFETY: the stamped streams contain count tokens and matching FastOps.
+    unsafe {
+        core::arch::asm!(
+            "adr {base}, 3f",
+            "2:",
+            "ldrh {token:w}, [{stream}], #2",
+            "and {dst:w}, {token:w}, #15",
+            "ubfx {src:w}, {token:w}, #4, #4",
+            "ubfx {target}, {token}, #8, #5",
+            "add {target}, {base}, {target}, lsl #4",
+            "ldr {lhs}, [{gpr}, {dst}, lsl #3]",
+            "br {target}",
+            "3:",
+            group!("ldr {rhs}, [{gpr}, {src}, lsl #3]", "w"),
+            group!("ldr {rhs}, [{gpr}, {src}, lsl #3]", "x"),
+            group!("ldr {rhs:w}, [{imm}]", "w"),
+            group!("ldr {rhs}, [{imm}]", "x"),
+            // Keep even a corrupt selector inside this function. These reserved
+            // rows are unreachable from the encoder and cannot fall into data.
+            ".rept 32",
+            "brk #0",
+            ".endr",
+            "4:",
+            "add {imm}, {imm}, #32",
+            "subs {left:w}, {left:w}, #1",
+            "b.ne 2b",
+            gpr = in(reg) cpu.gpr.as_mut_ptr(),
+            stream = inout(reg) tokens => _,
+            imm = inout(reg) core::ptr::addr_of!((*ops).imm) => _,
+            left = inout(reg) u32::from(count) => _,
+            token = out(reg) _, dst = out(reg) _, src = out(reg) _,
+            lhs = out(reg) _, rhs = out(reg) _, target = out(reg) _, base = out(reg) _,
+            options(nostack),
+        );
+    }
     if cpu.jx.lb_on != 0 {
         let mut mask = writes;
         while mask != 0 {

@@ -239,14 +239,14 @@ pub(super) unsafe fn validate_mapped_pe32_plus(base: usize, size: usize) -> Resu
 /// Executable sections `[start, end)` of the PE32+ AMD64 image mapped at `[base, base + size)`
 /// (empty if the headers are not a valid AMD64 PE32+ image).
 pub(super) unsafe fn exec_sections(base: usize, size: usize) -> Vec<(usize, usize)> {
-    code_sections(base, size, false)
+    unsafe { code_sections(base, size, false) }
 }
 
 /// Only explicitly readable, executable, non-writable, non-discardable PE sections
 /// can supply bytes beyond an AOT block's original boundary.
 pub(in crate::emu) unsafe fn region_text(base: usize, size: usize) -> Vec<(usize, usize)> {
     if jit::aot_opt_enabled() {
-        code_sections(base, size, true)
+        unsafe { code_sections(base, size, true) }
     } else {
         Vec::new()
     }
@@ -256,11 +256,13 @@ unsafe fn code_sections(base: usize, size: usize, immutable: bool) -> Vec<(usize
     const CNT_CODE: u32 = 0x20;
     const MEM_EXECUTE: u32 = 0x2000_0000;
     let mut out = Vec::new();
-    if validate_mapped_pe32_plus(base, size).is_err() {
+    if unsafe { validate_mapped_pe32_plus(base, size) }.is_err() {
         return out;
     }
-    let rd16 = |off: usize| core::ptr::read_unaligned((base + off) as *const u16);
-    let rd32 = |off: usize| core::ptr::read_unaligned((base + off) as *const u32);
+    // SAFETY: the validated PE prefix covers all fixed header reads. The
+    // section table is checked against the mapped size before reading entries.
+    let rd16 = |off: usize| unsafe { core::ptr::read_unaligned((base + off) as *const u16) };
+    let rd32 = |off: usize| unsafe { core::ptr::read_unaligned((base + off) as *const u32) };
     let nt = rd32(0x3C) as usize;
     let nsec = rd16(nt + 6) as usize;
     let table = nt + 24 + rd16(nt + 20) as usize;
@@ -346,7 +348,7 @@ pub(super) unsafe fn image_hash(base: usize, size: usize) -> [u64; 2] {
     // Bind eligibility to the key, using RVAs so rebasing does not change the digest.
     if jit::aot_opt_enabled() {
         h.word(u64::from_le_bytes(*b"REGION01"));
-        for (s, e) in region_text(base, size) {
+        for (s, e) in unsafe { region_text(base, size) } {
             h.word((s - base) as u64);
             h.word((e - base) as u64);
         }

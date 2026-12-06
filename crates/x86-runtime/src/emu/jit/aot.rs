@@ -301,9 +301,11 @@ unsafe fn aot_translate_rec(
     tr_scratch: &mut TrScratch,
     record_spans: bool,
 ) -> Option<(AotBlock, Vec<super::translate::NativeInsnSpan>)> {
-    let mut p = prep_block_with(bc, ip, &mut tr_scratch.info_factory)?;
+    let mut p = unsafe { prep_block_with(bc, ip, &mut tr_scratch.info_factory) }?;
     let opt = if aot_opt_enabled() {
-        region::optimize(bc, &mut p, &tr_scratch.aot_text, &mut tr_scratch.info_factory)
+        // SAFETY: the worker holds the exclusive cache and module mapping
+        // throughout translation. The region pass checks each additional read.
+        unsafe { region::optimize(bc, &mut p, &tr_scratch.aot_text, &mut tr_scratch.info_factory) }
     } else {
         OptStats::default()
     };

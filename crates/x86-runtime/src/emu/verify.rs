@@ -1489,11 +1489,11 @@ unsafe fn reference_tail(
         }) {
             return Err(format!("AOT region leaves executable text at {t:#x}"));
         }
-        let q = jit::prep_block(bc, t).ok_or_else(|| format!("bad AOT successor {t:#x}"))?;
+        let q = unsafe { jit::prep_block(bc, t) }.ok_or_else(|| format!("bad AOT successor {t:#x}"))?;
         if q.k + first + insns.len() > count {
             return Err(format!("AOT region stops inside a block at {t:#x}"));
         }
-        insns.extend(decode_block_insns(&q.ops[..q.k]).ok_or("AOT successor decode failed")?);
+        insns.extend(unsafe { decode_block_insns(&q.ops[..q.k]) }.ok_or("AOT successor decode failed")?);
         term = q.term;
         live = q.edge.live;
     }

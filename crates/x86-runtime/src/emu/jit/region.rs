@@ -117,7 +117,7 @@ unsafe fn join(
         }
         // prep_block_with records host resolution in RESOLVE_REC, including the
         // internal entry. A later hook on that address invalidates the whole region.
-        let Some(q) = prep_block_with(bc, t, factory) else {
+        let Some(q) = (unsafe { prep_block_with(bc, t, factory) }) else {
             break;
         };
         if q.host || q.k + p.k > max_len || !pure_body(&q) || q.target_host {
@@ -353,7 +353,7 @@ unsafe fn fold_branch(bc: *mut BlockCache, p: &mut Prep, stats: &mut OptStats<u8
     cpu.cmp_or_test(sub, a & m, b & m, u32::from(cmp.w));
     let taken = cpu.eval_cc_u8(cc);
     let dst = if taken { target } else { fall };
-    if dst == 0 || super::is_chkstk(dst) || resolved_host(bc, dst) {
+    if dst == 0 || super::is_chkstk(dst) || unsafe { resolved_host(bc, dst) } {
         return;
     }
     let edge = usize::from(!taken);
@@ -378,8 +378,12 @@ pub(super) unsafe fn optimize(
 ) -> OptStats<u8> {
     let mut stats = OptStats::default();
     simplify_runs(p, &mut stats);
-    join(bc, p, text, factory, &mut stats);
-    fold_branch(bc, p, &mut stats);
+    // SAFETY: both passes borrow the caller's cache sequentially. Any
+    // references into the decode arena are copied before the next lookup.
+    unsafe {
+        join(bc, p, text, factory, &mut stats);
+        fold_branch(bc, p, &mut stats);
+    }
     stats
 }
 

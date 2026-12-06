@@ -479,20 +479,24 @@ unsafe fn interp_burst(
     // The token allocation cannot change during a burst. No guest callbacks
     // or new decodes occur until we return to the outer interpreter.
     #[cfg(target_arch = "aarch64")]
-    let arm_tokens = (*blocks_ptr).arm_tokens.as_ptr();
+    let arm_tokens = unsafe { (*blocks_ptr).arm_tokens.as_ptr() };
     macro_rules! start_block {
         () => {{
             #[cfg(target_arch = "aarch64")]
             {
-                let entry = &*index_base.add(cur_slot);
+                let entry = unsafe { &*index_base.add(cur_slot) };
                 let count = entry.arm_count;
                 // A tight budget must observe exactly the same intermediate
                 // flags, register widths, last IP and resume slot as FastOp.
                 if count != 0 && n + u32::from(count) < budget {
                     debug_assert_eq!(entry.fast_gen, fast_gen);
                     debug_assert!(usize::from(count) <= left);
-                    fast::arm64::run(cpu, op, arm_tokens.add(entry.off as usize), count, entry.arm_writes);
-                    op = op.add(usize::from(count));
+                    // SAFETY: the stamp ties this head to both arena offsets.
+                    // The guard leaves the following instruction for Rust.
+                    unsafe {
+                        fast::arm64::run(cpu, op, arm_tokens.add(entry.off as usize), count, entry.arm_writes);
+                        op = op.add(usize::from(count));
+                    }
                     left -= usize::from(count);
                     n += u32::from(count);
                 }
@@ -1133,9 +1137,14 @@ unsafe fn emu_run_region(
                                         #[cfg(target_arch = "aarch64")]
                                         {
                                             (ent.arm_count, ent.arm_writes) = if mflags & fast::arm64::MODE_BIT != 0 {
-                                                fast::arm64::prepare(
-                                                    &(*blocks_ptr).ops, &mut (*blocks_ptr).arm_tokens, cur_off, blk_len,
-                                                )
+                                                // SAFETY: this thread owns the cache. Its decode,
+                                                // token and index arrays are disjoint allocations.
+                                                unsafe {
+                                                    fast::arm64::prepare(
+                                                        &(*blocks_ptr).ops, &mut (*blocks_ptr).arm_tokens,
+                                                        cur_off, blk_len,
+                                                    )
+                                                }
                                             } else {
                                                 (0, 0)
                                             };

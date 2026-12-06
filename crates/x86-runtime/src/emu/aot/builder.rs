@@ -244,7 +244,7 @@ impl ChunkAssembler {
 /// region at `vbase`. Blocks the translator rejects are skipped (the JIT handles them).
 #[cfg_attr(not(test), allow(dead_code))]
 pub(super) unsafe fn build_image(bc: *mut BlockCache, ips: &[u64], vbase: usize) -> Option<Image> {
-    build_image_with_limits(bc, ips, vbase, AOT_BANK_SPAN, MAX_CODE, &[])
+    unsafe { build_image_with_limits(bc, ips, vbase, AOT_BANK_SPAN, MAX_CODE, &[]) }
 }
 
 pub(super) unsafe fn build_image_with_limits(
@@ -354,9 +354,12 @@ pub(super) unsafe fn build_image_with_threads_and_limits_qos(
     max_code: usize,
     worker_qos: Option<u32>,
 ) -> Option<Image> {
-    build_image_with_threads_pcmap(
-        pool, ips, vbase, bank_span, max_code, threads, worker_qos, false,
-    ).map(|(img, _)| img)
+    // SAFETY: forward the same mapped IPs and exclusive pool to the common builder.
+    unsafe {
+        build_image_with_threads_pcmap(
+            pool, ips, vbase, bank_span, max_code, threads, worker_qos, false,
+        )
+    }.map(|(img, _)| img)
 }
 
 /// Translate `ips` into an AOT image and optionally collect per-block native PC
@@ -373,8 +376,10 @@ pub(super) unsafe fn build_image_with_threads_pcmap(
 ) -> Option<(Image, Vec<(u64, u32, u32, u32, Vec<jit::NativeInsnSpan>)>)> {
     let workers = threads.clamp(1, ips.len().max(1));
     if workers == 1 && !emit_spans {
-        return build_image_with_limits(pool.get_one(), ips, vbase, bank_span, max_code, &pool.text)
-            .map(|img| (img, Vec::new()));
+        // SAFETY: the worker cache belongs exclusively to this single-threaded build.
+        return unsafe {
+            build_image_with_limits(pool.get_one(), ips, vbase, bank_span, max_code, &pool.text)
+        }.map(|img| (img, Vec::new()));
     }
     let mut stub_buf = vec![0u32; AOT_STUBS_BYTES / 4];
     let offs = jit::aot_emit_stubs(stub_buf.as_mut_ptr(), vbase)?;
@@ -455,16 +460,20 @@ pub(super) unsafe fn build_image_with_threads_pcmap(
                             };
                             let mut out = Vec::with_capacity(slice.len());
                             for &ip in slice {
-                                let block = if emit_spans {
-                                    jit::aot_translate_with_spans(
-                                        bcp, ip, vbase + PARALLEL_VOFF, vbase,
-                                        &offs, &mut scratch, &mut tr_scratch,
-                                    )
-                                } else {
-                                    jit::aot_translate(
-                                        bcp, ip, vbase + PARALLEL_VOFF, vbase,
-                                        &offs, &mut scratch, &mut tr_scratch,
-                                    ).map(|b| (b, Vec::new()))
+                                // SAFETY: each scoped worker owns one cache and scratch pair.
+                                // The caller keeps the guest mapping alive through the join.
+                                let block = unsafe {
+                                    if emit_spans {
+                                        jit::aot_translate_with_spans(
+                                            bcp, ip, vbase + PARALLEL_VOFF, vbase,
+                                            &offs, &mut scratch, &mut tr_scratch,
+                                        )
+                                    } else {
+                                        jit::aot_translate(
+                                            bcp, ip, vbase + PARALLEL_VOFF, vbase,
+                                            &offs, &mut scratch, &mut tr_scratch,
+                                        ).map(|b| (b, Vec::new()))
+                                    }
                                 };
                                 if let Some((b, spans)) = block {
                                     out.push((ip, b, spans));
