@@ -10,8 +10,38 @@ use std::{collections::HashMap, ffi::c_void};
 mod geometry;
 pub use geometry::{Draw, Indices, Source, Vertices};
 
-pub fn enabled() -> bool {
-    if std::env::var("PORT_SHADER_COMPILER").is_ok_and(|s| s.trim().eq_ignore_ascii_case("native")) {
+// Match the shim's bounded CPU storage for snapshots of guest arrays.
+const MAX_BYTES: usize = 64 * 1024 * 1024;
+
+fn guest(ptr: *const c_void, offset: u64, size: usize) -> Result<Vec<u8>, String> {
+    if ptr.is_null() || size == 0 || size > MAX_BYTES {
+        return Err("invalid guest array or upload size".into());
+    }
+    let addr = (ptr as u64)
+        .checked_add(offset)
+        .ok_or("guest address overflow")?;
+    addr.checked_add(size as u64)
+        .ok_or("guest range overflow")?;
+    let mut data = vec![0; size];
+    if !crate::crash::safe_read(addr, &mut data) {
+        return Err(format!("unreadable {size}-byte guest range"));
+    }
+    Ok(data)
+}
+
+/// These devices never create a D3D11 or D3D12 device. Install the same
+/// deduplicated final flush so a short guest can reuse its device pipelines.
+pub fn enable_device() -> bool {
+    if !enabled() {
+        return false;
+    }
+    crate::process::register_exit_hook(d3d12_metal::metal::pipeline::flush_pso_cache_if_initialized);
+    true
+}
+
+fn enabled() -> bool {
+    if std::env::var("PORT_SHADER_COMPILER").is_ok_and(|s| s.trim().eq_ignore_ascii_case("native"))
+    {
         return true;
     }
     // A sealed player inherits its compiler policy from the package. Decide
@@ -127,6 +157,85 @@ pub fn full_viewport(width: u32, height: u32) -> D3DVIEWPORT9 {
     }
 }
 
+/// Clear operates in target coordinates. The viewport and enabled D3D9
+/// scissor clip even a null rectangle list. Draw write masks do not apply.
+/// Snapshot the whole list before modifying any bytes, including when the
+/// guest supplies unaligned D3DRECTs (four LONGs, the same layout as RECT).
+pub fn clear_color(
+    target: gpu::Target<'_>,
+    vp: D3DVIEWPORT9,
+    scissor: Option<RECT>,
+    count: u32,
+    rects: *const c_void,
+    color: u32,
+) -> Result<(), String> {
+    let color = match target.format {
+        super::D3DFMT_A8R8G8B8 => color,
+        super::D3DFMT_X8R8G8B8 => color | 0xff00_0000,
+        _ => return Err("expected A8R8G8B8 or X8R8G8B8 target".into()),
+    }
+    .to_le_bytes();
+    let width = i32::try_from(target.width).map_err(|_| "target width overflow")?;
+    let height = i32::try_from(target.height).map_err(|_| "target height overflow")?;
+    let stride = width as usize * 4;
+    if stride.checked_mul(height as usize) != Some(target.pixels.len()) {
+        return Err("incomplete target storage".into());
+    }
+    let right =
+        vp.x.checked_add(vp.width)
+            .ok_or("viewport width overflow")?;
+    let bottom =
+        vp.y.checked_add(vp.height)
+            .ok_or("viewport height overflow")?;
+    if vp.width == 0 || vp.height == 0 || right > target.width || bottom > target.height {
+        return Err("viewport outside target".into());
+    }
+    let viewport = RECT::new(vp.x as i32, vp.y as i32, right as i32, bottom as i32);
+    let clip = match scissor {
+        Some(s)
+            if s.left < 0
+                || s.top < 0
+                || s.right > width
+                || s.bottom > height
+                || s.left > s.right
+                || s.top > s.bottom =>
+        {
+            return Err("invalid scissor".into())
+        }
+        Some(s) => viewport.intersect(&s),
+        None => Some(viewport),
+    };
+    if (count == 0) != rects.is_null() {
+        return Err("rectangle count and pointer disagree".into());
+    }
+    let mut fill = |r: RECT| {
+        for y in r.top as usize..r.bottom as usize {
+            let row = y * stride;
+            let start = row + r.left as usize * 4;
+            let end = row + r.right as usize * 4;
+            for pixel in target.pixels[start..end].chunks_exact_mut(4) {
+                pixel.copy_from_slice(&color);
+            }
+        }
+    };
+    if count == 0 {
+        if let Some(area) = clip {
+            fill(area);
+        }
+    } else {
+        const SIZE: usize = std::mem::size_of::<RECT>();
+        let bytes = guest(rects, 0, count as usize * SIZE)?;
+        for raw in bytes.chunks_exact(SIZE) {
+            // RECT contains only four i32 fields and all bit patterns are valid.
+            let r = unsafe { raw.as_ptr().cast::<RECT>().read_unaligned() };
+            if let Some(area) = clip.and_then(|c| c.intersect(&r)) {
+                fill(area);
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn raster(
     states: &HashMap<u32, u32>,
     vp: D3DVIEWPORT9,
@@ -238,6 +347,66 @@ pub fn check_legacy_coords(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clear_clips_unaligned_rectangles_and_rejects_bad_lists_before_writes() {
+        let mut pixels = [0u8; 4 * 4 * 4];
+        let vp = D3DVIEWPORT9 {
+            x: 1,
+            y: 1,
+            ..full_viewport(3, 3)
+        };
+        let scissor = Some(RECT::new(0, 0, 3, 3));
+        let clear = |dst: &mut [u8], count, ptr| {
+            clear_color(
+                gpu::Target {
+                    width: 4,
+                    height: 4,
+                    format: super::super::D3DFMT_X8R8G8B8,
+                    pixels: dst,
+                },
+                vp,
+                scissor,
+                count,
+                ptr,
+                0x0012_3456,
+            )
+        };
+        let mut list = vec![0];
+        for v in [-1i32, -1, 2, 2, 2, 2, 4, 4] {
+            list.extend(v.to_le_bytes());
+        }
+        let unaligned = list[1..].as_ptr().cast();
+        assert!(clear(&mut pixels, 0, unaligned).is_err());
+        assert!(clear(&mut pixels, 1, std::ptr::null()).is_err());
+        assert!(clear(&mut pixels, 2, usize::MAX as *const c_void).is_err());
+        assert!(clear(&mut pixels, u32::MAX, unaligned).is_err());
+        assert!(clear(&mut pixels[..63], 2, unaligned).is_err());
+        assert_eq!(pixels, [0; 64]);
+        clear(&mut pixels, 2, unaligned).unwrap();
+        for (i, p) in pixels.chunks_exact(4).enumerate() {
+            assert_eq!(
+                p,
+                if matches!(i, 5 | 10) {
+                    [0x56, 0x34, 0x12, 255]
+                } else {
+                    [0; 4]
+                }
+            );
+        }
+        clear(&mut pixels, 0, std::ptr::null()).unwrap();
+        for (i, p) in pixels.chunks_exact(4).enumerate() {
+            assert_eq!(
+                p,
+                if matches!(i, 5 | 6 | 9 | 10) {
+                    [0x56, 0x34, 0x12, 255]
+                } else {
+                    [0; 4]
+                }
+            );
+        }
+    }
+
     #[test]
     fn original_function_round_trip_includes_embedded_end_and_unaligned_size() {
         let mut input = vec![9];

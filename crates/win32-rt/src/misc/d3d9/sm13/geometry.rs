@@ -1,11 +1,7 @@
 //! Normalize Draw[Indexed]Primitive[UP] to a checked, zero-based window.
 //! No guest address survives this call, including addresses passed to UP.
-use super::{c_void, gpu};
+use super::{c_void, gpu, guest, MAX_BYTES};
 use std::{collections::BTreeMap, sync::Mutex};
-
-// Match the shim's bounded CPU storage and reject arithmetic overflow or
-// excessive UP snapshots before allocating or touching guest memory.
-const MAX_BYTES: usize = 64 * 1024 * 1024;
 
 pub struct Vertices<'a> {
     pub bytes: &'a Mutex<Vec<u8>>,
@@ -46,21 +42,6 @@ pub struct Draw {
     pub primitive: u32,
     pub count: u32,
     pub source: Source,
-}
-
-fn guest(ptr: *const c_void, offset: u64, size: usize) -> Result<Vec<u8>, String> {
-    if ptr.is_null() || size == 0 || size > MAX_BYTES {
-        return Err("invalid UP data or upload size".into());
-    }
-    let addr = (ptr as u64)
-        .checked_add(offset)
-        .ok_or("UP address overflow")?;
-    addr.checked_add(size as u64).ok_or("UP range overflow")?;
-    let mut data = vec![0; size];
-    if !crate::crash::safe_read(addr, &mut data) {
-        return Err(format!("unreadable {size}-byte UP range"));
-    }
-    Ok(data)
 }
 
 fn bound(bytes: &Mutex<Vec<u8>>, offset: u64, size: usize) -> Result<Vec<u8>, String> {

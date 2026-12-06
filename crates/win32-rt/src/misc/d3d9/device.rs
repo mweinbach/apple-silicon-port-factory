@@ -1822,7 +1822,7 @@ pub(super) unsafe fn create_device9_obj(
     let dev = ComObj::new(
         device9_vtbl(),
         D3d9Device {
-            native: sm13::enabled(),
+            native: sm13::enable_device(),
             d3d9,
             is_ex,
             creation: D3DDEVICE_CREATION_PARAMETERS {
@@ -2748,8 +2748,8 @@ unsafe extern "win64" fn dev_end_scene(this: PDevice9) -> HRESULT {
 
 unsafe extern "win64" fn dev_clear_impl(
     this: PDevice9,
-    _count: u32,
-    _rects: *const c_void,
+    count: u32,
+    rects: *const c_void,
     flags: u32,
     color: u32,
     _z: f32,
@@ -2757,6 +2757,10 @@ unsafe extern "win64" fn dev_clear_impl(
 ) -> HRESULT {
     if this.is_null() {
         return D3DERR_INVALIDCALL;
+    }
+    if ComObj::inner(this).native {
+        return native::clear(this, count, rects, flags, color)
+            .map_or_else(|e| sm13::fail("D3D9 Clear", e), |_| D3D_OK);
     }
     if (flags & 1) != 0 {
         let rt0 = ComObj::inner(this)

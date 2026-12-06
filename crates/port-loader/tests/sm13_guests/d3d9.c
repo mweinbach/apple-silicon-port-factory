@@ -71,6 +71,37 @@ static void verify(IDirect3DDevice9 *d, int model, int back) {
     CALL(cpu, Release);
 }
 
+// Clear only the intersection of the current viewport, scissor and two
+// target-space rectangles. The additive draw changes just the blue channel.
+static void redraw(IDirect3DDevice9 *d) {
+    const D3DRECT rects[] = {{0, 0, 3, 4}, {4, 5, SIDE, SIDE}};
+    OK(CALL(d, SetRenderState, D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_BLUE));
+    OK(CALL(d, Clear, 2, rects, D3DCLEAR_TARGET, 0x375fa120, 1.0f, 0));
+    OK(CALL(d, SetRenderState, D3DRS_SRCBLEND, D3DBLEND_ONE));
+    OK(CALL(d, SetRenderState, D3DRS_DESTBLEND, D3DBLEND_ONE));
+    OK(CALL(d, SetRenderState, D3DRS_ALPHABLENDENABLE, TRUE));
+    OK(CALL(d, BeginScene));
+    OK(CALL(d, DrawPrimitiveUP, D3DPT_TRIANGLELIST, 1, vertices + 2, sizeof(struct Vertex)));
+    OK(CALL(d, EndScene));
+    D3DLOCKED_RECT lock;
+    IDirect3DSurface9 *cpu = readback(d, &lock);
+    for (int y = 0; y < SIDE; ++y) {
+        for (int x = 0; x < SIDE; ++x) {
+            DWORD want = CLEAR_COLOR;
+            if (x >= 1 && x < 7 && y >= 2 && y < 6) {
+                int cleared = (x < 3 && y < 4) || (x >= 4 && y >= 5);
+                want = cleared ? 0x375fa130 : D3DCOLOR_ARGB(255, 32 * x, 16 * y, 32);
+            }
+            pixel(&lock, x, y, want);
+        }
+    }
+    OK(CALL(cpu, UnlockRect));
+    CALL(cpu, Release);
+    OK(CALL(d, SetRenderState, D3DRS_ALPHABLENDENABLE, FALSE));
+    OK(CALL(d, SetRenderState, D3DRS_COLORWRITEENABLE, 15));
+    puts("SM13 D3D9 clipped clears and additive redraw verified");
+}
+
 // D3D9 VS 1.1 carries the input declarations inside the function. Render
 // into a smaller texture, then sample it through PS 1.1 on the backbuffer.
 static void legacy_multipass(IDirect3DDevice9 *d) {
@@ -196,6 +227,7 @@ int main(void) {
     OK(CALL(d, SetFVF, D3DFVF_XYZ | D3DFVF_DIFFUSE));
     OK(CALL(d, SetStreamSource, 0, vb, stride, stride));
     OK(CALL(d, SetRenderState, D3DRS_CULLMODE, D3DCULL_NONE));
+    OK(CALL(d, Clear, 0, NULL, D3DCLEAR_TARGET, CLEAR_COLOR, 1.0f, 0));
     const D3DVIEWPORT9 vp = {1, 1, 6, 6, 0, 1};
     const RECT scissor = {1, 2, 7, 6};
     OK(CALL(d, SetViewport, &vp));
@@ -225,6 +257,7 @@ int main(void) {
         }
         OK(CALL(d, EndScene));
         verify(d, 3, back);
+        if (!back) redraw(d);
     }
     OK(CALL(d, BeginScene));
     CHECK(CALL(d, ProcessVertices, 0, 0, 1, vb, decl, 0) == D3DERR_INVALIDCALL);
@@ -241,6 +274,8 @@ int main(void) {
     OK(CALL(d, SetVertexShader, v2));
     CHECK(CALL(d, DrawPrimitiveUP, D3DPT_TRIANGLELIST, 1, vertices + 2, stride) == D3DERR_INVALIDCALL);
     OK(CALL(d, EndScene));
+    CHECK(CALL(d, Clear, 1, NULL, D3DCLEAR_TARGET, 0, 1.0f, 0) == D3DERR_INVALIDCALL);
+    CHECK(CALL(d, Clear, 0, NULL, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0, 1.0f, 0) == D3DERR_INVALIDCALL);
     verify(d, 3, 1);
     OK(CALL(d, SetVertexShader, NULL));
     OK(CALL(d, SetPixelShader, NULL));

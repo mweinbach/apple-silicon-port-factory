@@ -57,12 +57,57 @@ pub(super) unsafe fn submit(this: PDevice9, draw: Draw) -> HRESULT {
     )
 }
 
+unsafe fn color_target(this: PDevice9, st: &Device9State) -> Result<&D3d9Surface, String> {
+    if st.render_targets[1..].iter().any(|p| !p.is_null()) {
+        return Err("multiple render targets".into());
+    }
+    let rt = &ComObj::<D3d9Surface>::from_iface(st.render_targets[0], surface9_vtbl())
+        .ok_or("missing render target")?
+        .inner;
+    if rt.device != this
+        || rt.desc.multi_sample_type != 0
+        || rt.desc.usage & D3DUSAGE_RENDERTARGET == 0
+    {
+        return Err("expected this device's single-sample render target".into());
+    }
+    Ok(rt)
+}
+
+pub(super) unsafe fn clear(
+    this: PDevice9,
+    count: u32,
+    rects: *const c_void,
+    flags: u32,
+    color: u32,
+) -> Result<(), String> {
+    if flags != 1 {
+        return Err("native Clear supports D3DCLEAR_TARGET only".into());
+    }
+    let st = ComObj::inner(this)
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let rt = color_target(this, &st)?;
+    let scissor = (st.render_states.get(&174).copied().unwrap_or(0) != 0).then_some(st.scissor);
+    let mut pixels = rt.pixels.lock().unwrap_or_else(|e| e.into_inner());
+    sm13::clear_color(
+        gpu::Target {
+            width: rt.desc.width,
+            height: rt.desc.height,
+            format: rt.desc.format,
+            pixels: &mut pixels,
+        },
+        st.viewport,
+        scissor,
+        count,
+        rects,
+        color,
+    )
+}
+
 unsafe fn render(this: PDevice9, st: &Device9State, draw: &Draw) -> Result<(), String> {
     if st.vs.is_null() || st.ps.is_null() {
         return Err("native drawing requires both programmable stages".into());
-    }
-    if st.render_targets[1..].iter().any(|p| !p.is_null()) {
-        return Err("multiple render targets".into());
     }
     if st.npatch_mode != 0.0 {
         return Err("N-patch tessellation".into());
@@ -86,15 +131,7 @@ unsafe fn render(this: PDevice9, st: &Device9State, draw: &Draw) -> Result<(), S
     };
     let vs = shader(st.vs, false)?;
     let ps = shader(st.ps, true)?;
-    let rt = &ComObj::<D3d9Surface>::from_iface(st.render_targets[0], surface9_vtbl())
-        .ok_or("missing render target")?
-        .inner;
-    if rt.device != this
-        || rt.desc.multi_sample_type != 0
-        || rt.desc.usage & D3DUSAGE_RENDERTARGET == 0
-    {
-        return Err("expected this device's single-sample render target".into());
-    }
+    let rt = color_target(this, st)?;
     let raster = sm13::raster(
         &st.render_states,
         st.viewport,

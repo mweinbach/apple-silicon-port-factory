@@ -173,6 +173,50 @@ pub(super) unsafe fn submit(this: PDevice8, draw: Draw) -> HRESULT {
     )
 }
 
+unsafe fn color_target(this: PDevice8, st: &Device8State) -> Result<&D3d8Surface, String> {
+    let rt = &ComObj::<D3d8Surface>::from_iface(st.rt, surface8_vtbl())
+        .ok_or("missing render target")?
+        .inner;
+    if rt.device != this
+        || rt.desc.multi_sample_type != 0
+        || rt.desc.usage & D3DUSAGE_RENDERTARGET == 0
+    {
+        return Err("expected this device's single-sample render target".into());
+    }
+    Ok(rt)
+}
+
+pub(super) unsafe fn clear(
+    this: PDevice8,
+    count: u32,
+    rects: *const c_void,
+    flags: u32,
+    color: u32,
+) -> Result<(), String> {
+    if flags != 1 {
+        return Err("native Clear supports D3DCLEAR_TARGET only".into());
+    }
+    let st = ComObj::inner(this)
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let rt = color_target(this, &st)?;
+    let mut pixels = rt.pixels.lock().unwrap_or_else(|e| e.into_inner());
+    sm13::clear_color(
+        gpu::Target {
+            width: rt.desc.width,
+            height: rt.desc.height,
+            format: rt.desc.format,
+            pixels: &mut pixels,
+        },
+        st.viewport,
+        None,
+        count,
+        rects,
+        color,
+    )
+}
+
 unsafe fn render(this: PDevice8, st: &Device8State, draw: &Draw) -> Result<(), String> {
     let rec = st
         .vs_shaders
@@ -192,15 +236,7 @@ unsafe fn render(this: PDevice8, st: &Device8State, draw: &Draw) -> Result<(), S
         .get(&st.current_ps)
         .and_then(|f| f.shader.as_ref())
         .ok_or("native draw needs a live programmable pixel shader handle")?;
-    let rt = &ComObj::<D3d8Surface>::from_iface(st.rt, surface8_vtbl())
-        .ok_or("missing render target")?
-        .inner;
-    if rt.device != this
-        || rt.desc.multi_sample_type != 0
-        || rt.desc.usage & D3DUSAGE_RENDERTARGET == 0
-    {
-        return Err("expected this device's single-sample render target".into());
-    }
+    let rt = color_target(this, st)?;
     let raster = sm13::raster(&st.render_states, st.viewport, None, !st.ds.is_null())?;
     let geometry = draw.geometry(
         layout.attributes(vs.translation())?,

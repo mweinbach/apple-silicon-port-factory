@@ -1507,14 +1507,18 @@ unsafe extern "win64" fn dev8_end_scene(this: PDevice8) -> HRESULT {
 }
 unsafe extern "win64" fn dev8_clear_impl(
     this: PDevice8,
-    _count: u32,
-    _rects: *const c_void,
+    count: u32,
+    rects: *const c_void,
     flags: u32,
     color: u32,
     _z: f32,
     _stencil: u32,
 ) -> HRESULT {
     if this.is_null() { return D3DERR_INVALIDCALL; }
+    if ComObj::inner(this).native {
+        return native::clear(this, count, rects, flags, color)
+            .map_or_else(|e| sm13::fail("D3D8 Clear", e), |_| D3D_OK);
+    }
     if (flags & 1) != 0 {
         let rt = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner()).rt;
         if let Some(s) = ComObj::<D3d8Surface>::from_iface(rt, surface8_vtbl()) {
@@ -2293,7 +2297,7 @@ unsafe extern "win64" fn d3d8_create_device(
     let dev = ComObj::new(
         device8_vtbl(),
         D3d8Device {
-            native: sm13::enabled(),
+            native: sm13::enable_device(),
             d3d8: this as *mut c_void,
             creation: D3DDEVICE_CREATION_PARAMETERS {
                 adapter_ordinal: adapter,

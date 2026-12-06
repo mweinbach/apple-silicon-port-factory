@@ -52,6 +52,39 @@ static void verify(IDirect3DDevice8 *d, int minor) {
     CALL(rt, Release);
 }
 
+// Preserve the PS 1.3 output between two disjoint clears, then replace only
+// red. The clears are in target coordinates and clipped to the viewport.
+static void redraw(IDirect3DDevice8 *d) {
+    const D3DRECT rects[] = {{0, 0, 3, 3}, {4, 4, SIDE, SIDE}};
+    const float tint[] = {0.25f, 0, 0, 0};
+    OK(CALL(d, SetRenderState, D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_RED));
+    OK(CALL(d, Clear, 2, rects, D3DCLEAR_TARGET, 0x375fa1be, 1.0f, 0));
+    OK(CALL(d, SetPixelShaderConstant, 0, tint, 1));
+    OK(CALL(d, BeginScene));
+    OK(CALL(d, DrawPrimitiveUP, D3DPT_TRIANGLELIST, 1, vertices + 1, sizeof(struct Vertex)));
+    OK(CALL(d, EndScene));
+    IDirect3DSurface8 *rt;
+    D3DLOCKED_RECT lock;
+    OK(CALL(d, GetRenderTarget, &rt));
+    OK(CALL(rt, LockRect, &lock, NULL, D3DLOCK_READONLY));
+    for (int y = 0; y < SIDE; ++y) {
+        for (int x = 0; x < SIDE; ++x) {
+            DWORD want = CLEAR_COLOR;
+            if (x >= 2 && x < 6 && y >= 1 && y < 5) {
+                DWORD t = texels[(x == 5) + 2 * (y == 4)];
+                int cleared = (x < 3 && y < 3) || (x >= 4 && y >= 4);
+                want = (cleared ? 0x3700a1be : ((t & 255) << 24) | (t & 0xff00))
+                     | ((t & 0xff0000) >> 2);
+            }
+            pixel(&lock, x, y, want);
+        }
+    }
+    OK(CALL(rt, UnlockRect));
+    CALL(rt, Release);
+    OK(CALL(d, SetRenderState, D3DRS_COLORWRITEENABLE, 15));
+    puts("SM13 D3D8 clipped clears and masked redraw verified");
+}
+
 int main(void) {
     // Some MinGW SDKs ship the header without an import library for d3d8.
     HMODULE dll = LoadLibraryA("d3d8.dll");
@@ -88,6 +121,7 @@ int main(void) {
     OK(CALL(d, SetVertexShader, vs));
     const float zero[4] = {0};
     OK(CALL(d, SetVertexShaderConstant, 1, zero, 1));
+    OK(CALL(d, Clear, 0, NULL, D3DCLEAR_TARGET, CLEAR_COLOR, 1.0f, 0));
     const D3DVIEWPORT8 vp = {2, 1, 4, 4, 0, 1};
     OK(CALL(d, SetViewport, &vp));
     OK(CALL(d, SetRenderState, D3DRS_CULLMODE, D3DCULL_NONE));
@@ -148,6 +182,7 @@ int main(void) {
         }
         OK(CALL(d, EndScene));
         verify(d, minor);
+        if (minor == 3) redraw(d);
         OK(CALL(d, SetPixelShader, 0));
         OK(CALL(d, DeletePixelShader, ps));
     }
@@ -161,6 +196,8 @@ int main(void) {
     CHECK(CALL(d, DrawPrimitiveUP, D3DPT_TRIANGLELIST, 1, vertices + 1,
                sizeof(struct Vertex)) == D3DERR_INVALIDCALL);
     OK(CALL(d, EndScene));
+    CHECK(CALL(d, Clear, 1, NULL, D3DCLEAR_TARGET, 0, 1.0f, 0) == D3DERR_INVALIDCALL);
+    CHECK(CALL(d, Clear, 0, NULL, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0, 1.0f, 0) == D3DERR_INVALIDCALL);
     verify(d, 4);
     DWORD fixed;
     OK(CALL(d, CreateVertexShader, decl, NULL, &fixed, 0));
