@@ -21,6 +21,7 @@ mod precision;
 mod raster_order;
 mod sample_join;
 mod sample_run;
+mod shared_zero;
 mod sampler_lod;
 mod selections;
 mod texture1d;

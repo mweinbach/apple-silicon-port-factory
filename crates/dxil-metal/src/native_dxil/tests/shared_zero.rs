@@ -1,0 +1,95 @@
+use super::*;
+pub(super) const CODE: &[u8] = include_bytes!("../fixtures/shared_zero.dxil");
+
+#[test]
+fn share_four_lookups_and_preserve_offsets_levels_and_guards() {
+    let opts = CompileOptions::default();
+    let root = sample_run::layout();
+    let req = CompileRequest::new(CODE, Some(&root), &opts);
+    for base in [Passes::NONE, Passes::default()] {
+        for rgb_words in [false, true] {
+            let tr = |share_zero_lod| {
+                translate_with_passes(
+                    &req,
+                    Passes {
+                        share_zero_lod,
+                        rgb_words,
+                        ..base
+                    },
+                )
+                .unwrap()
+            };
+            let original = tr(false);
+            let mut after = tr(true);
+            assert_eq!(after, tr(true));
+            let src = &after.msl;
+            assert_eq!(src.matches("float4 pf_zero_view(").count(), 1);
+            assert_eq!(src.matches("= pf_zero_view(t, smp, ").count(), 4);
+            assert_eq!(src.matches(" dx.op 62").count(), 6);
+            assert_eq!(src.matches("if (!is_null_texture(t.tex))").count(), 6);
+            assert!(src.contains("if (t.meta == 0ul && (smp.meta & ((1ul << 44) - 1ul)) == 0ul)"));
+            assert!(src.contains("int2(1, -1)"));
+            assert!(src.contains("level(as_type<float>(0x3f800000u) + pf_bias)"));
+            assert!(
+                src.contains("pf_max(as_type<float>(uint(t.meta)), pf_min(pf_hi, pf_requested))")
+            );
+            assert_eq!(
+                after
+                    .optimizations
+                    .iter()
+                    .filter(|c| c.pass == "share_zero_lod")
+                    .count(),
+                4
+            );
+            after.optimizations.retain(|c| c.pass != "share_zero_lod");
+            after.msl = original.msl.clone();
+            assert_eq!(after, original);
+        }
+    }
+    assert_eq!(
+        translate(&req).unwrap().msl.contains("= pf_zero_view("),
+        cfg!(feature = "experimental-shared-zero-lod")
+    );
+}
+
+#[test]
+fn separate_floor_contracts_and_keep_short_groups_inline() {
+    let root = sample_run::layout();
+    let mut ir = imported(CODE);
+    let mut plan = verify::prepare(&mut ir, Some(&root)).unwrap();
+    link_access(&mut ir, Some(&root), &mut plan, Some(Passes::NONE)).unwrap();
+    compute_guards(&ir, &mut plan);
+    let mut rows: Vec<_> = ir
+        .blocks
+        .iter()
+        .flat_map(|b| &b.code)
+        .filter(|i| optimize::zero_lod_shape(&ir, &plan, i) == Some(true))
+        .map(|i| plan.handles[&i.args[0]])
+        .collect();
+    rows.sort();
+    rows.dedup();
+    assert_eq!(rows.len(), 4);
+    let mut changes = Vec::new();
+    ir.disable_optimizations = true;
+    optimize::share_zero_lod(&ir, &mut plan, &mut changes);
+    assert!(changes.is_empty());
+    ir.disable_optimizations = false;
+    // A single unlinked image splits the eligible calls into groups of
+    // three and one. Neither reaches the static call threshold.
+    plan.access[rows[0]].heap_lod_samplers = Box::default();
+    optimize::share_zero_lod(&ir, &mut plan, &mut changes);
+    assert!(changes.is_empty());
+    assert!(plan.shared_zero_lod.is_empty());
+    for row in &rows {
+        plan.access[*row].heap_lod_samplers = Box::default();
+    }
+    optimize::share_zero_lod(&ir, &mut plan, &mut changes);
+    assert_eq!(changes.len(), 4);
+    assert!(plan.shared_zero_lod.values().all(|v| !v));
+    let source = emit::source(&ir, &plan, "planes").unwrap();
+    assert_eq!(source.matches("= pf_zero_plane(t, smp, ").count(), 4);
+    assert!(!source.contains("pf_zero_view("));
+    // A stale plan must be rejected before emitting an incompatible body.
+    plan.access[rows[0]].globally_coherent = true;
+    assert!(emit::source(&ir, &plan, "planes").is_err());
+}

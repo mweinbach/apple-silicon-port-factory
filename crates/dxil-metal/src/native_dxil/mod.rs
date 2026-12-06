@@ -500,6 +500,9 @@ fn plan_emission(
         if passes.sample_join {
             ir.sample_joins = emit::SampleJoins::derive(ir, plan, optimizations);
         }
+        if passes.share_zero_lod {
+            optimize::share_zero_lod(ir, plan, optimizations);
+        }
     } else {
         if ordinary_draw {
             indexed::draw::derive(stage, ir, plan);

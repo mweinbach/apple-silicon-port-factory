@@ -37,6 +37,8 @@ pub struct Passes {
     pub sample_join: bool,
     /// Share identical coordinate work in consecutive fixed volume samples.
     pub sample_runs: bool,
+    /// Outline repeated guarded 2D level-zero samples in compute.
+    pub share_zero_lod: bool,
     /// Contract a single-use fast multiply and fast add or subtract.
     pub fuse_products: bool,
     /// Use a scoped reciprocal with a guarded denominator for eligible fast fdiv.
@@ -61,6 +63,7 @@ impl Passes {
         volume_weights: false,
         sample_join: false,
         sample_runs: false,
+        share_zero_lod: false,
         fuse_products: false,
         reciprocal: false,
     };
@@ -85,6 +88,7 @@ impl Default for Passes {
             volume_weights: cfg!(feature = "experimental-volume-weights"),
             sample_join: cfg!(feature = "experimental-sample-join"),
             sample_runs: cfg!(feature = "experimental-sample-runs"),
+            share_zero_lod: cfg!(feature = "experimental-shared-zero-lod"),
             fuse_products: cfg!(feature = "experimental-fused-products"),
             reciprocal: cfg!(feature = "experimental-reciprocal"),
         }
@@ -304,6 +308,62 @@ pub(super) fn direct_zero_lod(ir: &Shader, plan: &mut Plan, changes: &mut Vec<Op
         i,
         "guard a direct level-zero sample and outline the full filter",
     ));
+}
+
+/// Group only surviving sites with the same view-floor contract. Keep
+/// descriptor selection, null initialization and the sample on their
+/// original control edges. A call is expensive for an isolated lookup.
+pub(super) fn share_zero_lod(ir: &Shader, plan: &mut Plan, changes: &mut Vec<Optimization>) {
+    if ir.disable_optimizations || !super::wave::is_compute(ir) {
+        return;
+    }
+    let mut calls = [Vec::new(), Vec::new()];
+    for (b, block) in ir.blocks.iter().enumerate() {
+        // A scheduled join can collapse several syntactic calls into one.
+        if ir.sample_joins.skip_arm(b) {
+            continue;
+        }
+        for i in &block.code {
+            if let Some(floor) = zero_lod_shape(ir, plan, i) {
+                calls[usize::from(floor)].push(i);
+            }
+        }
+    }
+    // Four independent copies of the full 2D filter are costly in code
+    // size. Leave short sequences inline, including the single-site pass.
+    for (floor, sites) in calls.iter().enumerate() {
+        if sites.len() < 4 {
+            continue;
+        }
+        for i in sites {
+            plan.shared_zero_lod.insert(i.result.unwrap(), floor != 0);
+            changes.push(Optimization::inst(
+                "share_zero_lod",
+                i,
+                "share the guarded zero-level 2D filter across repeated samples",
+            ));
+        }
+    }
+}
+
+/// Return whether this specialization must read the view-relative minimum.
+pub(super) fn zero_lod_shape(ir: &Shader, plan: &Plan, i: &Inst) -> Option<bool> {
+    use super::bindings::ResourceKind;
+    if !matches!(i.op, Op::Dx { opcode: 62, .. })
+        || bits(&ir.values, i.args[9]) != Some(0)
+        || !i.args[6..9]
+            .iter()
+            .all(|&v| ir.undef(v) || bits(&ir.values, v) == Some(0))
+    {
+        return None;
+    }
+    let r = &plan.access[plan.handles[&i.args[0]]];
+    (matches!(r.kind, ResourceKind::Texture2d { component: 9 })
+        && r.float16_filter
+        && !r.comparison
+        && !r.globally_coherent
+        && r.mip_guard.is_none())
+    .then_some(!r.heap_lod_samplers.is_empty())
 }
 
 // MSL section 6.13.17 defines texture.fence() in terms of subsequent reads

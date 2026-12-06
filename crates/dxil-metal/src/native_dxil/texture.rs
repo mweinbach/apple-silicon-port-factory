@@ -18,7 +18,7 @@ use std::fmt::Write;
 mod explicit;
 mod gather;
 mod lod;
-pub(super) use lod::shared_filters;
+pub(super) use lod::{shared_filters, shared_zero_lod};
 pub(super) use explicit::check_sampling;
 pub(super) use gather::declarations as gather_declarations;
 

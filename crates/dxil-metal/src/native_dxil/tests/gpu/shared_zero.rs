@@ -1,0 +1,193 @@
+//! Keep the independent texture, sampler and null checks at every call.
+//! The field and coordinates are dyadic so the CPU oracle needs no tolerance.
+use super::super::{sample_run::layout, shared_zero::CODE};
+use super::*;
+
+const BYTES: usize = 32 * 6 * 16;
+const PACKED: MTLPixelFormat = MTLPixelFormat::RG11B10Float;
+
+fn texture(g: &Gpu, slot: usize) -> Texture {
+    let packed = slot % 2 == 0;
+    let d = MTLTextureDescriptor::new();
+    d.setTextureType(MTLTextureType::Type2D);
+    d.setPixelFormat(if packed {
+        PACKED
+    } else {
+        MTLPixelFormat::RGBA32Float
+    });
+    d.setStorageMode(MTLStorageMode::Shared);
+    d.setUsage(MTLTextureUsage::ShaderRead);
+    // Two complete levels, with a different affine field at each level.
+    unsafe {
+        d.setWidth(2);
+        d.setHeight(2);
+        d.setMipmapLevelCount(2);
+    }
+    let t = g.device.newTextureWithDescriptor(&d).unwrap();
+    for level in 0..2 {
+        let width = 2 >> level;
+        let mut bytes = Vec::new();
+        for i in 0..width * width {
+            let k = (slot * 6 + level * 5 + i) as u32;
+            if packed {
+                // e5m6, e5m6 and e5m5, with values in the binade [1,2).
+                let r = (15 << 6) + k * 2;
+                let green = (15 << 6) + k;
+                let b = (15 << 5) + k;
+                bytes.push(r | green << 11 | b << 22);
+            } else {
+                let v = k as f32;
+                bytes.extend([v, 3. * v, 20. - v, 2.].map(f32::to_bits));
+            }
+        }
+        // One complete shared image at this mip, tightly packed and
+        // initialized before the texture becomes resident in a dispatch.
+        unsafe {
+            t.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
+                region(width, width),
+                level,
+                NonNull::new(bytes.as_ptr().cast_mut().cast()).unwrap(),
+                bytes.len() * 4 / width,
+            );
+        }
+    }
+    t
+}
+
+fn check(g: &Gpu, k: &Kernel, rs: &RootSignature) {
+    let textures: Vec<_> = (0..4).map(|j| texture(g, j)).collect();
+    // The sampler and views vary without relinking the pipeline. Null
+    // accesses and fractional view floors require native descriptor checks.
+    for (linear, bias, min_lod, floor, missing) in [
+        (true, 0., 0., 0., None),
+        (false, 0., 0., 0., None),
+        (true, 0., 1., 0., None),
+        (true, 0.5, 0., 0., None),
+        (true, 0., 0., 0.5, None),
+        (true, 0., 0., 0., Some(0)),
+        (false, 0., 0., 0., Some(3)),
+    ] {
+        if k.reference && (missing.is_some() || floor != 0. || bias != 0.) {
+            continue;
+        }
+        let d = MTLSamplerDescriptor::new();
+        d.setSupportArgumentBuffers(true);
+        d.setSAddressMode(MTLSamplerAddressMode::ClampToEdge);
+        d.setTAddressMode(MTLSamplerAddressMode::ClampToEdge);
+        d.setLodMinClamp(min_lod);
+        if linear {
+            d.setMinFilter(MTLSamplerMinMagFilter::Linear);
+            d.setMagFilter(MTLSamplerMinMagFilter::Linear);
+            d.setMipFilter(MTLSamplerMipFilter::Linear);
+        } else {
+            d.setMipFilter(MTLSamplerMipFilter::Nearest);
+        }
+        let sampler = g.device.newSamplerStateWithDescriptor(&d).unwrap();
+        let mut state = Slot::sampler(rid(sampler.gpuResourceID()), bias);
+        if !k.reference {
+            let filter = if linear { 0x15 } else { 0 };
+            let limits = sampler::limits(filter, 1, min_lod, f32::MAX).unwrap();
+            state.texture_view_id = if linear { packed_filter::LINEAR } else { 0 };
+            state.metadata |= u64::from(limits) << 32;
+        }
+        let samplers = g.table(&[state]);
+        let report = g.buffer(&[0xcd; BYTES + 16]);
+        let mut slots = [Slot::NULL; 7];
+        for (j, t) in textures.iter().enumerate() {
+            if missing == Some(j) {
+                continue;
+            }
+            let tag = if !k.reference && t.pixelFormat() == PACKED {
+                packed_filter::mapped_image(8, 15) as u32
+            } else {
+                0
+            };
+            slots[j + 2] = Slot::texture(rid(t.gpuResourceID()), floor, tag);
+        }
+        slots[6] = Slot::buffer(report.gpuAddress(), BYTES as u64);
+        let heap = g.table(&slots);
+        let layout = rs.layout();
+        let mut root = layout.new_argument_buffer();
+        root.set_descriptor_table(layout, 0, heap.gpuAddress());
+        root.set_descriptor_table(layout, 1, samplers.gpuAddress());
+        let resident = textures.iter().collect::<Vec<_>>();
+        g.dispatch(
+            k,
+            &root.bytes,
+            &[&report, &heap, &samplers],
+            &resident,
+            [1, 1, 1],
+        );
+        let words = read(&report);
+        assert_eq!(&words[BYTES / 4..], &[0xcdcd_cdcd; 4]);
+        for lane in 0..32 {
+            let u = ((lane & 7) as f32 - 2.) * 0.25 + 0.125;
+            let v = ((lane >> 3) as f32 - 1.) * 0.25 + 0.125;
+            let axis = |pos: f32, offset: f32| {
+                let loc = if linear {
+                    pos * 2. - 0.5
+                } else {
+                    (pos * 2.).floor()
+                };
+                (loc + offset).clamp(0., 1.)
+            };
+            for (sample, (j, x, y, offset, lod)) in [
+                (0, u, v, 0., 0.),
+                (1, v, u, 0., 0.),
+                (2, u, v, 0., 0.),
+                (3, 1. - u, 1. - v, 0., 0.),
+                (0, u, v, 1., 0.),
+                (1, u, v, 0., 1.),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let fraction = (lod + bias).clamp(min_lod.max(floor), 1.);
+                let base = axis(x, offset) + 2. * axis(y, -offset);
+                let value = 6. * j as f32 + (1. - fraction) * base + 5. * fraction;
+                let expected = if missing == Some(j) {
+                    [0.; 4]
+                } else if j % 2 == 0 {
+                    [1. + value / 32., 1. + value / 64., 1. + value / 32., 1.]
+                } else {
+                    [value, 3. * value, 20. - value, 2.]
+                };
+                let first = 4 * (lane * 6 + sample);
+                assert_eq!(&words[first..first+4],&expected.map(f32::to_bits),
+                    "lane {lane} sample {sample} linear={linear} bias={bias} min={min_lod} floor={floor} null={missing:?}");
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a physical Metal 4 device"]
+fn repeated_planes() {
+    let g = Gpu::new();
+    let opts = CompileOptions::default();
+    let root = layout();
+    let req = CompileRequest::new(CODE, Some(&root), &opts);
+    for (share_zero_lod, rgb_words) in [(false, false), (true, false), (true, true)] {
+        let tr = translate_with_passes(
+            &req,
+            Passes {
+                share_zero_lod,
+                rgb_words,
+                ..Passes::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(tr.msl.contains("= pf_zero_view("), share_zero_lod);
+        check(&g, &g.native(&tr), &root);
+    }
+}
+
+#[test]
+#[ignore = "requires a physical Metal 4 device and the reference converter"]
+fn reference_repeated_planes() {
+    let g = Gpu::new();
+    let opts = CompileOptions::default();
+    let root = layout();
+    let req = CompileRequest::new(CODE, Some(&root), &opts);
+    check(&g, &g.reference(&req), &root);
+}

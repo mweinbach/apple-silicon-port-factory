@@ -95,6 +95,9 @@ fn main() {
     if cfg!(feature = "experimental-fused-products") {
         key.bytes(b"experimental-fused-products");
     }
+    if cfg!(feature = "experimental-shared-zero-lod") {
+        key.bytes(b"experimental-shared-zero-lod");
+    }
     if cfg!(feature = "experimental-sample-runs") {
         key.bytes(b"experimental-sample-runs");
     }

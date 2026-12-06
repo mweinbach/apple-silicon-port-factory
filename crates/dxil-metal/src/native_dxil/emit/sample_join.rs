@@ -147,7 +147,7 @@ impl SampleJoins {
         true
     }
 
-    pub(super) fn skip_arm(&self, b: usize) -> bool {
+    pub(in crate::native_dxil) fn skip_arm(&self, b: usize) -> bool {
         self.arms.contains_key(&b)
     }
 

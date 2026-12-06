@@ -579,6 +579,8 @@ pub(super) struct Plan {
     pub fragment_tail: std::collections::BTreeSet<usize>,
     /// Result to the packed plane helper kind (line or single location).
     pub shared_filters: BTreeMap<super::ir::Id, bool>,
+    /// Result to whether the 2D explicit-zero helper must apply a view floor.
+    pub shared_zero_lod: BTreeMap<super::ir::Id, bool>,
     /// Use paired 32-bit words on an authenticated unsigned view.
     pub rgb_words: bool,
     /// Specialize the unsigned volume accumulator when its eight taps fit.
@@ -624,6 +626,7 @@ impl Plan {
             branch_regions: false,
             fragment_tail: Default::default(),
             shared_filters: Default::default(),
+            shared_zero_lod: Default::default(),
             rgb_words: false,
             volume_weights: false,
             reused_texture_slots: Default::default(),

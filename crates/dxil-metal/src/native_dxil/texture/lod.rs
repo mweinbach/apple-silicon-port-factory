@@ -65,6 +65,79 @@ pub(super) enum Operation {
     Implicit { bias: Option<String> },
 }
 
+fn zero_name(floor: bool) -> &'static str {
+    if floor {
+        "pf_zero_view"
+    } else {
+        "pf_zero_plane"
+    }
+}
+
+/// Only the final lookup moves into a common body. The caller still
+/// validates the descriptor and returns zero for a null texture. A zero
+/// metadata word excludes every tagged packed format and every view
+/// minimum. The ordinary sampler's +0 bias and minimum then select mip
+/// zero. An extended word already takes the untagged hardware path.
+pub(in crate::native_dxil) fn shared_zero_lod(
+    s: &mut String,
+    ir: &Shader,
+    plan: &Plan,
+) -> Result<()> {
+    if plan.shared_zero_lod.is_empty() {
+        return Ok(());
+    }
+    let mut emitted = [false; 2];
+    for i in ir.blocks.iter().flat_map(|b| &b.code) {
+        let Some(&floor) = i.result.and_then(|id| plan.shared_zero_lod.get(&id)) else {
+            continue;
+        };
+        if crate::native_dxil::optimize::zero_lod_shape(ir, plan, i) != Some(floor)
+            || plan.direct_zero_lod == i.result
+        {
+            return Err(invalid(
+                "shared zero-level filter shape changed after verification",
+            ));
+        }
+        if std::mem::replace(&mut emitted[usize::from(floor)], true) {
+            continue;
+        }
+        let name = zero_name(floor);
+        writeln!(
+            s,
+            "
+static __attribute__((noinline)) float4 {name}(
+    constant PFTexture<texture2d<float, access::sample>>& t,
+    constant PFSampler& smp, float2 pf_pos) {{
+  if (t.meta == 0ul && {ZERO_BIAS_AND_MIN}) {{
+    return t.tex.sample(smp.state, pf_pos, level(0.0f), int2(0, 0));
+  }}
+  float4 pf_out;"
+        )
+        .unwrap();
+        let level = format!("{} + pf_bias", value(ir, i.args[9])?);
+        lower(
+            s,
+            ir,
+            i,
+            plan,
+            Sample {
+                reference: None,
+                op: Operation::Level(level),
+                minimum: None,
+            },
+            true,
+        )?;
+        s.push_str("  return pf_out;\n}\n");
+    }
+    Ok(())
+}
+
+struct Sample {
+    reference: Option<String>,
+    op: Operation,
+    minimum: Option<String>,
+}
+
 /// Keep the offset literal, the layer independent of the footprint and
 /// the comparison reference inside every spatial fetch.
 pub(super) fn emit(
@@ -76,10 +149,49 @@ pub(super) fn emit(
     op: Operation,
     minimum: Option<String>,
 ) -> Result<()> {
+    if let Some(&floor) = i.result.and_then(|id| plan.shared_zero_lod.get(&id)) {
+        let id = i.result.unwrap();
+        let r = &plan.access[plan.handles[&i.args[0]]];
+        let spatial = shape(r.kind)?.sample_spatial(ir, &i.args[2..6])?;
+        let name = zero_name(floor);
+        writeln!(output, "      v{id} = {name}(t, smp, {spatial});").unwrap();
+        return Ok(());
+    }
+    lower(
+        output,
+        ir,
+        i,
+        plan,
+        Sample {
+            reference,
+            op,
+            minimum,
+        },
+        false,
+    )
+}
+
+fn lower(
+    output: &mut String,
+    ir: &Shader,
+    i: &Inst,
+    plan: &Plan,
+    sample: Sample,
+    helper: bool,
+) -> Result<()> {
+    let Sample {
+        reference,
+        op,
+        minimum,
+    } = sample;
     let a = &i.args;
     let r = &plan.access[plan.handles[&a[0]]];
     let dim = shape(r.kind)?;
-    let spatial = dim.sample_spatial(ir, &a[2..6])?;
+    let spatial = if helper {
+        "pf_pos".into()
+    } else {
+        dim.sample_spatial(ir, &a[2..6])?
+    };
     let mut extra = String::new();
     dim.append_layer(&mut extra, ir, &a[2..6])?;
     let method = if let Some(reference) = reference {
@@ -101,7 +213,9 @@ pub(super) fn emit(
     let field = if r.comparison { ".x" } else { "" };
     let id = i.result.unwrap();
     let direct = plan.direct_zero_lod == Some(id);
-    let dest = if direct {
+    let dest = if helper {
+        "pf_out".into()
+    } else if direct {
         "pf_result".into()
     } else {
         format!("v{id}{field}")
