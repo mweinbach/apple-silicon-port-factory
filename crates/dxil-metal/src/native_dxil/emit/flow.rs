@@ -424,6 +424,7 @@ pub(super) fn write(
     exit: &str,
     convergent: bool,
     split: Option<Split>,
+    group_guards: bool,
 ) -> Result<super::ControlFlow> {
     let order = cfg::order(&ir.blocks)?;
     let pred = cfg::predecessors(&ir.blocks)?;
@@ -446,7 +447,12 @@ pub(super) fn write(
                 .any(|&b| super::wave::call_site(&ir.blocks[b]).is_some());
         if convergent || loop_wave {
             scoped::check_loop_masks(ir, &natural, &joins)?;
-            scoped::write(out, ir, blocks, exit, &order, &natural, split)?;
+            let mode = match split {
+                Some(site) => scoped::GuardMode::Split(site),
+                None if group_guards => scoped::GuardMode::Group,
+                None => scoped::GuardMode::Separate,
+            };
+            scoped::write(out, ir, blocks, exit, &order, &natural, mode)?;
             return Ok(super::ControlFlow::Scoped);
         }
     }

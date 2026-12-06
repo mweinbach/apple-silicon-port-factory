@@ -93,6 +93,22 @@ respect observed lanes because no descriptor limit protects extra reads.
 The DXIL disable-optimization flag suppresses all optional changes. A small
 allowlist keeps new memory, stage and subgroup operations ordered and live.
 
+The off-by-default Cargo feature `experimental-scope-guards` sets
+`Passes::group_guards` for compute. It changes only the scoped emitter.
+In the verified loop schedule, the first pending forward destination
+beyond a block bounds a region that can only be entered at that block.
+One outer test can guard this region. A fresh frontier inside the test
+retains all internal skips and restores the enclosing frontier at the
+join. The emitter never splits a nested loop or moves a phi copy, wave
+operation or memory access. Split barriers and masked schedules retain
+their original guards. Compare the emitted MSL for this scheduling choice.
+It does not rewrite the SSA or add an instruction rewrite record.
+
+Build a separate player and cache for each feature set. Rebuilding without
+the feature restores the ordinary emitter. `Passes::NONE` and the DXIL
+disable-optimization flag also suppress grouping. The feature is a test
+configuration and has no whole-frame promotion evidence.
+
 For compute, `terminal_texture_writes` can omit the per-thread fence after
 an ordinary texture store. [MSL §6.13.17](https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf)
 defines the fence in terms of later reads by that thread. The pass walks

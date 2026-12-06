@@ -571,6 +571,8 @@ impl ResourceAccess {
 pub(super) struct Plan {
     /// Executed SSA sites for the inactive proofs. Local to final emission.
     pub inactive_tests: Vec<(super::inactive::Site, super::inactive::Guard)>,
+    /// Allow single-entry groups in the checked compute schedule.
+    pub group_guards: bool,
     pub memory: super::memory::Layout,
     pub ordered: super::raster_order::Layout,
     pub access: Vec<ResourceAccess>,
@@ -602,6 +604,7 @@ impl Plan {
     ) -> Result<Self> {
         let mut plan = Self {
             inactive_tests: Vec::new(),
+            group_guards: false,
             memory: Default::default(),
             ordered: Default::default(),
             access: vec![],

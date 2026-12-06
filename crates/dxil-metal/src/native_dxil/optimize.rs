@@ -11,6 +11,8 @@ use std::collections::BTreeMap;
 pub struct Passes {
     pub simplify: bool,
     pub prune_control_flow: bool,
+    /// Shorten live ranges by grouping single-entry regions at emission.
+    pub group_guards: bool,
     pub common_expressions: bool,
     pub dead_values: bool,
     /// Omit unobserved words of ordinary read-only table and inline loads.
@@ -23,6 +25,7 @@ impl Passes {
     pub const NONE: Self = Self {
         simplify: false,
         prune_control_flow: false,
+        group_guards: false,
         common_expressions: false,
         dead_values: false,
         narrow_reads: false,
@@ -35,6 +38,7 @@ impl Default for Passes {
         Self {
             simplify: true,
             prune_control_flow: true,
+            group_guards: cfg!(feature = "experimental-scope-guards"),
             common_expressions: true,
             dead_values: true,
             narrow_reads: true,
@@ -134,6 +138,7 @@ pub(super) fn run_with(
             break;
         }
     }
+    plan.group_guards = passes.group_guards && super::wave::is_compute(ir);
     if passes.narrow_reads {
         select_lanes(ir, plan, true, &mut changes)?;
     }

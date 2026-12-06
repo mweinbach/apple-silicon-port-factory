@@ -231,6 +231,38 @@ pub(in super::super) fn write_masked(
     Ok(())
 }
 
+/// At position i the smallest still-pending forward destination beyond i
+/// is the first possible entry from outside the range beginning here.
+/// A lane that bypasses i therefore cannot visit anything before that
+/// boundary. Back edges have a separate lifetime in the enclosing loop.
+fn entry_limits(ir: &Shader, order: &[usize], pos: &[usize]) -> Vec<usize> {
+    let mut pending = BTreeSet::new();
+    let mut limits = Vec::with_capacity(order.len());
+    for (i, &b) in order.iter().enumerate() {
+        pending.remove(&i);
+        limits.push(pending.first().copied().unwrap_or(order.len()));
+        for to in ir.blocks[b].exit.targets() {
+            if pos[to] > i {
+                pending.insert(pos[to]);
+            }
+        }
+    }
+    limits
+}
+
+/// A split rendezvous is a distinct schedule, never an optional group.
+pub(super) enum GuardMode {
+    Separate,
+    Group,
+    Split(super::Split),
+}
+
+struct Guard {
+    end: usize,
+    loop_depth: usize,
+    outer_skip: usize,
+}
+
 pub(super) fn write(
     out: &mut String,
     ir: &Shader,
@@ -238,7 +270,7 @@ pub(super) fn write(
     exit: &str,
     order: &[usize],
     loops: &cfg::Loops,
-    split: Option<super::Split>,
+    mode: GuardMode,
 ) -> Result<()> {
     let order = schedule(order, loops, blocks.len());
     let mut pos = vec![0; blocks.len()];
@@ -246,12 +278,20 @@ pub(super) fn write(
         pos[b] = i;
     }
     indented(out, "uint block_id = 0u;", 1);
-    let mut active = vec![];
+    let mut active = Vec::<(usize, usize)>::new();
+    // A split rendezvous has two guards around a common barrier. Keep
+    // those guards and all helper-lane schedules exactly as planned.
+    let (limits, split) = match mode {
+        GuardMode::Separate => (None, None),
+        GuardMode::Group => (Some(entry_limits(ir, &order, &pos)), None),
+        GuardMode::Split(site) => (None, Some(site)),
+    };
+    let mut guards = Vec::<Guard>::new();
     // At a mandatory join every lane still in the function is transferring
     // here. Emit the block unconditionally, including any synchronization.
     let mut skip_until = 0;
     for (i, &b) in order.iter().enumerate() {
-        let depth = 1 + 2 * active.len();
+        let mut depth = 1 + 2 * active.len() + guards.len();
         if let Some(site) = split.as_ref().filter(|site| site.block == b) {
             // Bypassing lanes carry the common return's block ID. They do
             // no memory work and copy no phis for this block. Rendezvous
@@ -266,13 +306,37 @@ pub(super) fn write(
             indented(out, "}", depth);
             indented(out, site.barrier.trim_start(), depth);
         }
+        let header = loops.get(&b);
+        if let Some(limits) = limits.as_ref().filter(|_| i < skip_until && depth < 32) {
+            // Do not cross any enclosing lexical scope. The natural-loop
+            // proof guarantees that an earlier edge cannot enter the middle
+            // of a child loop, so each child fits wholly within the group.
+            let mut end = limits[i];
+            if let Some(outer) = guards.last() {
+                end = end.min(outer.end);
+            }
+            if let Some(&(_, last)) = active.last() {
+                end = end.min(last);
+            }
+            if end > i + header.map_or(1, BTreeSet::len) {
+                indented(out, &format!("if (block_id == {b}u) {{"), depth);
+                guards.push(Guard {
+                    end,
+                    loop_depth: active.len(),
+                    outer_skip: skip_until,
+                });
+                // Only edges inside the group can skip an interior block.
+                // Restore the outer frontier before considering the join.
+                skip_until = i;
+                depth += 1;
+            }
+        }
         if i < skip_until {
             indented(out, &format!("if (block_id == {b}u) {{"), depth);
         } else {
             // Scope parallel-copy temporaries even without a guard.
             indented(out, "{", depth);
         }
-        let header = loops.get(&b);
         if let Some(members) = header {
             indented(out, "do {", depth + 1);
             active.push((b, i + members.len()));
@@ -296,11 +360,24 @@ pub(super) fn write(
         if header.is_none() {
             indented(out, "}", depth);
         }
-        while active.last().is_some_and(|&(_, end)| end == i + 1) {
-            let (h, _) = active.pop().unwrap();
-            let depth = 1 + 2 * active.len();
-            indented(out, &format!("}} while (block_id == {h}u);"), depth + 1);
-            indented(out, "}", depth);
+        // A group and one or more loops may end at the same position.
+        // Close them from the inside out, including the single-entry guard
+        // around a complete nested loop.
+        loop {
+            if guards
+                .last()
+                .is_some_and(|g| g.end == i + 1 && g.loop_depth == active.len())
+            {
+                skip_until = skip_until.max(guards.pop().unwrap().outer_skip);
+                indented(out, "}", 1 + 2 * active.len() + guards.len());
+            } else if active.last().is_some_and(|&(_, end)| end == i + 1) {
+                let (h, _) = active.pop().unwrap();
+                let depth = 1 + 2 * active.len() + guards.len();
+                indented(out, &format!("}} while (block_id == {h}u);"), depth + 1);
+                indented(out, "}", depth);
+            } else {
+                break;
+            }
         }
     }
     indented(out, "__builtin_unreachable();", 1);
@@ -393,6 +470,139 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("wave or quad"));
+    }
+
+    fn guarded_graph(exits: Vec<Exit>) -> Shader {
+        Shader {
+            values: vec![Value {
+                ty: BOOL,
+                data: Data::Bits(1),
+            }],
+            blocks: exits
+                .into_iter()
+                .map(|exit| Block {
+                    exit,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    fn render_guards(ir: &Shader, group: bool) -> String {
+        let order = cfg::order(&ir.blocks).unwrap();
+        let loops = cfg::natural_loops(&ir.blocks, &order, &cfg::predecessors(&ir.blocks).unwrap())
+            .unwrap();
+        let blocks: Vec<_> = (0..ir.blocks.len())
+            .map(|i| format!("visit_{i}();"))
+            .collect();
+        let mut text = String::new();
+        let mode = if group {
+            GuardMode::Group
+        } else {
+            GuardMode::Separate
+        };
+        write(&mut text, ir, &blocks, "return;", &order, &loops, mode).unwrap();
+        assert_eq!(
+            text.matches('{').count(),
+            text.matches('}').count(),
+            "{text}"
+        );
+        for block in &blocks {
+            assert_eq!(text.matches(block).count(), 1, "{text}");
+        }
+        text
+    }
+
+    #[test]
+    fn limit_is_the_first_entry_from_any_earlier_block() {
+        // Dense overlapping intervals, repeated targets, latches and more
+        // nesting than we are prepared to expose to Metal. Check the
+        // incremental frontier against every earlier edge in schedule order.
+        for n in [3, 17, 67, 129] {
+            let order: Vec<_> = (0..n).map(|i| 2 * i % n).collect();
+            let mut pos = vec![0; n];
+            for (i, &b) in order.iter().enumerate() {
+                pos[b] = i;
+            }
+            let ir = guarded_graph(
+                (0..n)
+                    .map(|b| Exit::Switch {
+                        selector: 0,
+                        default: order[(pos[b] + 1) % n],
+                        cases: vec![(1, b), (2, (b + 3) % n), (3, (b * 7) % n)],
+                    })
+                    .collect(),
+            );
+            for (i, limit) in entry_limits(&ir, &order, &pos).into_iter().enumerate() {
+                let first = order[..i]
+                    .iter()
+                    .flat_map(|&b| ir.blocks[b].exit.targets())
+                    .map(|to| pos[to])
+                    .filter(|&to| to > i)
+                    .min()
+                    .unwrap_or(n);
+                assert_eq!(limit, first);
+            }
+        }
+    }
+
+    #[test]
+    fn crossing_join_keeps_the_external_entry_outside_the_group() {
+        // Block 3 is mandatory after 1. Block 4 can also be entered
+        // directly from 0, and 3 can skip it. Both guards matter there.
+        let branch = |yes, no| Exit::Branch { cond: 0, yes, no };
+        let ir = guarded_graph(vec![
+            branch(1, 4),
+            branch(2, 3),
+            Exit::Jump(3),
+            branch(4, 5),
+            Exit::Jump(5),
+            Exit::Return,
+        ]);
+        let raw = render_guards(&ir, false);
+        let grouped = render_guards(&ir, true);
+        assert!(raw.contains("if (block_id == 3u)"));
+        assert!(!grouped.contains("if (block_id == 3u)"));
+        assert!(grouped.contains("\n  if (block_id == 1u) {"));
+        assert!(grouped.contains("\n    if (block_id == 2u) {"));
+        assert!(grouped.contains("\n  if (block_id == 4u) {"));
+        assert_eq!(grouped.matches("block_id = 3u;").count(), 2);
+        assert_eq!(grouped.matches("block_id = 4u;").count(), 2);
+    }
+
+    #[test]
+    fn shared_scope_end_preserves_loop_latches_and_forward_transfers() {
+        // 0 skips both loops. 2 skips a complete inner loop. The branch
+        // at 5 may leave both at once. A back edge must not enter a
+        // lexical guard in a different iteration.
+        let branch = |yes, no| Exit::Branch { cond: 0, yes, no };
+        let ir = guarded_graph(vec![
+            branch(1, 7),
+            branch(2, 6),
+            branch(3, 6),
+            branch(4, 5),
+            Exit::Jump(3),
+            branch(1, 7),
+            Exit::Jump(7),
+            Exit::Return,
+        ]);
+        let raw = render_guards(&ir, false);
+        let grouped = render_guards(&ir, true);
+        let effects = |s: &str| {
+            s.lines()
+                .map(str::trim)
+                .filter(|l| *l != "}" && *l != "{" && !l.starts_with("if (block_id =="))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(effects(&raw), effects(&grouped));
+        assert_eq!(grouped.matches("do {").count(), 2);
+        assert!(grouped.contains("while (block_id == 3u);"));
+        assert!(grouped.contains("while (block_id == 1u);"));
+        assert!(grouped.contains("if (block_id == 6u) {"), "{grouped}");
+        assert!(!grouped.contains("if (block_id == 7u) {"));
+        assert_ne!(raw, grouped);
     }
 
     #[test]

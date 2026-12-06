@@ -338,7 +338,7 @@ pub(super) fn body_with(
         return Ok((ControlFlow::Scoped, sites));
     }
     let convergent = plan.memory.group_sync || super::graphics::uses_derivatives(ir);
-    let flow = flow::write(s, ir, &blocks, exit, convergent, split)?;
+    let flow = flow::write(s, ir, &blocks, exit, convergent, split, plan.group_guards)?;
     if flow == ControlFlow::BlockSelector && plan.memory.group_sync {
         return Err(unsupported(
             "group synchronization requires structured control flow",

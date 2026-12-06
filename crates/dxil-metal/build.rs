@@ -37,5 +37,8 @@ fn main() {
     if cfg!(feature = "experimental-sample-lod") {
         key.bytes(b"experimental-sample-lod");
     }
+    if cfg!(feature = "experimental-scope-guards") {
+        key.bytes(b"experimental-scope-guards");
+    }
     println!("cargo:rustc-env=PORT_SHADER_BUILD={:032x}", key.finish());
 }

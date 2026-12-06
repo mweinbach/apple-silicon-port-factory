@@ -11,6 +11,59 @@ pub(in super::super) const INITIALIZED: &[u8] =
     include_bytes!("../../fixtures/collective_initialized.dxil");
 
 #[test]
+fn group_only_single_entry_intervals_in_the_checked_iteration() {
+    let rs = waves::wave_root();
+    let opts = CompileOptions::default();
+    for dxil in [ITERATION, BYPASS] {
+        let req = CompileRequest::new(dxil, Some(&rs), &opts);
+        let plain = translate_unoptimized(&req).unwrap();
+        let grouped = translate_with_passes(
+            &req,
+            Passes {
+                group_guards: true,
+                ..Passes::NONE
+            },
+        )
+        .unwrap();
+        assert_eq!(plain.access, grouped.access);
+        assert_eq!(plain.reflection, grouped.reflection);
+        assert_eq!(plain.group_refinements, grouped.group_refinements);
+        if dxil == BYPASS {
+            // The padded barrier must stay outside its original pair of guards.
+            assert_eq!(plain.msl, grouped.msl);
+        } else {
+            let guards = |t: &Translation| t.msl.matches("if (block_id ==").count();
+            assert!(guards(&grouped) < guards(&plain), "{}", grouped.msl);
+            // Count the original transfers and loop boundaries too, including
+            // parallel copies for phis and the switch's fall-through target.
+            let sites = |t: &Translation| {
+                t.msl
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| *l != "}" && *l != "{" && !l.starts_with("if (block_id =="))
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(sites(&grouped), sites(&plain));
+            let mut ir = imported(ITERATION);
+            ir.disable_optimizations = true;
+            let mut plan = verify::check(&ir, Some(&rs)).unwrap();
+            optimize::run(
+                &mut ir,
+                Some(&rs),
+                &mut plan,
+                Passes {
+                    group_guards: true,
+                    ..Passes::NONE
+                },
+            )
+            .unwrap();
+            assert!(!plan.group_guards);
+        }
+    }
+}
+
+#[test]
 fn schedules_preserve_the_original_sites_in_both_modes() {
     let rs = waves::wave_root();
     let opts = CompileOptions::default();
