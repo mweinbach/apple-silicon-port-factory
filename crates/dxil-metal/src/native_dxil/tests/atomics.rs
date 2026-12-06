@@ -36,8 +36,15 @@ fn preserves_interlocked_updates_even_with_dead_results() {
         assert_eq!(r.atomic, r.register != 2);
         assert_eq!(r.read, r.atomic);
     }
-    for s in [original.msl, optimized.msl] {
+    // The first add returns a ticket. The last add never uses its
+    // original value, including when the short view rejects the access.
+    for (s, destinations) in [(original.msl, 2), (optimized.msl, 1)] {
         assert_eq!(s.matches(" interlocked\n").count(), 12);
+        assert_eq!(s.matches("atomic_fetch_add_explicit(cell,").count(), 2);
+        assert_eq!(
+            s.matches(" = atomic_fetch_add_explicit(cell,").count(),
+            destinations
+        );
         assert!(s.contains("pf_atomic_load(p, size"));
         assert!(s.contains("pf_atomic_store(p, size"));
         assert!(s.contains("while (!ok && old =="));
@@ -62,6 +69,75 @@ fn llvm_atomics_keep_order_and_all_aliases_use_the_atomic_allocation() {
         assert_eq!(t.msl.matches("threadgroup_barrier(").count(), 2);
         assert!(t.msl.contains("uint2(old, uint(ok))"));
     }
+}
+
+#[test]
+fn unobserved_shared_results_keep_the_operation_and_its_fences() {
+    let rs = root(vec![storage::uav(0)]);
+    let opts = CompileOptions::default();
+    let req = CompileRequest::new(SHARED, Some(&rs), &opts);
+    let original = translate_unoptimized(&req).unwrap();
+    let optimized = translate_with_passes(
+        &req,
+        Passes {
+            dead_values: true,
+            ..Passes::NONE
+        },
+    )
+    .unwrap();
+    assert_eq!(original.access, optimized.access);
+    let updates = |msl: &str| {
+        msl.lines()
+            .filter_map(|line| {
+                let (_, op) = line.split_once("atomic_")?;
+                (op.contains("_explicit(cell,") || op.starts_with("thread_fence("))
+                    .then(|| op.to_owned())
+            })
+            .collect::<Vec<_>>()
+    };
+    let before = updates(&original.msl);
+    assert!(!before.is_empty());
+    assert_eq!(updates(&optimized.msl), before);
+    assert_eq!(
+        original
+            .msl
+            .matches(" = atomic_fetch_add_explicit(cell,")
+            .count(),
+        2
+    );
+    assert_eq!(
+        optimized
+            .msl
+            .matches(" = atomic_fetch_add_explicit(cell,")
+            .count(),
+        1
+    );
+    assert_eq!(
+        optimized
+            .msl
+            .matches(" = atomic_fetch_min_explicit(cell,")
+            .count(),
+        0
+    );
+    assert_eq!(
+        optimized
+            .msl
+            .matches(" = atomic_exchange_explicit(cell,")
+            .count(),
+        1
+    );
+    assert_eq!(optimized.msl.matches("uint2(old, uint(ok))").count(), 2);
+    assert_eq!(optimized.msl.matches("memory_order_seq_cst").count(), 24);
+    assert_eq!(optimized.msl.matches("threadgroup_barrier(").count(), 2);
+    // The signed extrema still need the CAS loop's old value internally.
+    assert_eq!(
+        optimized
+            .msl
+            .matches("while (!atomic_compare_exchange_weak_explicit(cell")
+            .count(),
+        2
+    );
+    assert_eq!(optimized.msl.matches(" = old;").count(), 0);
 }
 
 #[test]
@@ -193,6 +269,19 @@ fn texture_atomics_require_live_view_proof_even_for_write_only_source() {
     let opts = CompileOptions::default();
     let req = CompileRequest::new(TEXTURE, Some(&rs), &opts);
     let t = translate(&req).unwrap();
+    let original = translate_unoptimized(&req).unwrap();
+    assert_eq!(t.access, original.access);
+    // One add returns a ticket. Its out-of-bounds sibling retains the
+    // same guard and update, without copying the unused previous value.
+    for (msl, destinations) in [(&original.msl, 2), (&t.msl, 1)] {
+        assert_eq!(msl.matches("t.tex.atomic_fetch_add(").count(), 2);
+        assert_eq!(
+            msl.matches(" = as_type<uint>(t.tex.atomic_fetch_add(")
+                .count(),
+            destinations
+        );
+        assert_eq!(msl.matches("if (in_range) {").count(), 11);
+    }
     assert!(crate::translate_native(&req).is_ok());
     let dispatch = crate::native::translate_for_dispatch(&req).unwrap();
     assert_eq!(

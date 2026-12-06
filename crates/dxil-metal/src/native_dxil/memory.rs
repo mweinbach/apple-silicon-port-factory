@@ -133,9 +133,17 @@ pub(super) struct Layout {
     /// An allocation with even one atomic alias must use the same atomic
     /// word type for every access, including initialization and final reads.
     pub atomics: BTreeSet<Id>,
+    /// Result IDs whose updates and memory ordering must still be emitted.
+    pub discarded_atomics: BTreeSet<Id>,
 }
 
 impl Layout {
+    /// Discard only the return value of an update with no live consumer.
+    pub(super) fn atomic_destination(&self, i: &Inst) -> Result<Option<Id>> {
+        let id = i.result.ok_or_else(|| invalid("missing atomic result"))?;
+        Ok((!self.discarded_atomics.contains(&id)).then_some(id))
+    }
+
     /// SSA allocation IDs survive optimization. Even if a dependent branch
     /// disappears, keep the storage choices already made for this entry.
     /// Reprove all publication, mask and convergence facts on the new CFG.
@@ -396,7 +404,10 @@ pub(super) fn emit(s: &mut String, ir: &Shader, l: &Layout, i: &Inst, op: &Acces
                     }
                     return Ok(());
                 }
-                Access::Atomic(a) => return a.emit(s, ir, i, &cell, &valid),
+                Access::Atomic(a) => {
+                    let dest = l.atomic_destination(i)?;
+                    return a.emit(s, ir, i, dest, &cell, &valid);
+                }
                 _ => unreachable!(),
             }
         }

@@ -108,6 +108,7 @@ pub(super) fn run_with(
     if ir.disable_optimizations || passes == Passes::NONE {
         return Ok(changes);
     }
+    let mut live = None;
     let mut original: Vec<_> = (0..ir.blocks.len()).collect();
     // Bound work on chains of loop-carried phis. Stopping short of a fixed
     // point can leave work for Metal, without changing the result.
@@ -139,11 +140,35 @@ pub(super) fn run_with(
             validate("common_expressions", ir, &changes)?;
         }
         if passes.dead_values {
-            dead_values(ir, &mut changes);
+            live = Some(dead_values(ir, &mut changes));
             validate("dead_values", ir, &changes)?;
         }
         if changes.len() == start {
             break;
+        }
+    }
+    // The graph still contains every atomic update. Use the last
+    // liveness walk, including phi and terminator operands, only to
+    // decide whether the previous value needs a destination in MSL.
+    if let Some(live) = live {
+        for i in ir.blocks.iter().flat_map(|b| &b.code) {
+            if matches!(
+                i.op,
+                Op::Memory(super::memory::Access::Atomic(_))
+                    | Op::Dx {
+                        opcode: 70 | 78 | 79,
+                        ..
+                    }
+            ) {
+                if let Some(id) = i.result.filter(|&id| !live[id]) {
+                    plan.memory.discarded_atomics.insert(id);
+                    changes.push(Optimization::inst(
+                        "dead_values",
+                        i,
+                        "discard the unobserved result of an atomic update",
+                    ));
+                }
+            }
         }
     }
     plan.group_guards = passes.group_guards && super::wave::is_compute(ir);
@@ -605,7 +630,7 @@ fn prune(
 
 /// Trace uses backwards from effects and terminators. This can remove dead
 /// cycles of loop phis. Unknown effects retain every operand.
-fn dead_values(ir: &mut Shader, changes: &mut Vec<Optimization>) {
+fn dead_values(ir: &mut Shader, changes: &mut Vec<Optimization>) -> Vec<bool> {
     let mut defs = vec![None; ir.values.len()];
     let mut stack = vec![];
     for b in &ir.blocks {
@@ -640,6 +665,7 @@ fn dead_values(ir: &mut Shader, changes: &mut Vec<Optimization>) {
             }
         });
     }
+    live
 }
 
 /// Direct projections select one component. Any other use of a resource

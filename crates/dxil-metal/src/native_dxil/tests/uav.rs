@@ -34,7 +34,13 @@ fn table_and_heap_counters_are_effectful_and_require_live_proof() {
         let original = translate_unoptimized(&req).unwrap();
         let optimized = translate(&req).unwrap();
         assert_eq!(original.access, optimized.access);
-        for t in [original, optimized] {
+        // The increment in the last conditional has no consumer. It
+        // must still execute independently of the two returned tickets.
+        for (t, destinations) in [(original, 3), (optimized, 2)] {
+            assert_eq!(
+                t.msl.matches(" = slot.counter.atomic_fetch_add(").count(),
+                destinations
+            );
             assert_eq!(t.access.len(), 5);
             for r in &t.access[..4] {
                 assert!(r.counter && !r.globally_coherent && r.read && r.write && !r.atomic);

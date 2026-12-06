@@ -86,7 +86,7 @@ impl Operation {
     pub(in crate::native_dxil) fn word(
         self,
         s: &mut String,
-        id: Id,
+        dest: Option<Id>,
         new: &str,
         compare: Option<&str>,
         pair: bool,
@@ -96,10 +96,9 @@ impl Operation {
                 let expected = compare.unwrap();
                 writeln!(s, "    uint old = {expected};\n    bool ok;").unwrap();
                 writeln!(s, "    do {{\n      ok = atomic_compare_exchange_weak_explicit(cell, &old, {new}, memory_order_relaxed, memory_order_relaxed);\n    }} while (!ok && old == {expected});").unwrap();
-                if pair {
-                    writeln!(s, "    v{id} = uint2(old, uint(ok));").unwrap();
-                } else {
-                    writeln!(s, "    v{id} = old;").unwrap();
+                if let Some(id) = dest {
+                    let value = if pair { "uint2(old, uint(ok))" } else { "old" };
+                    writeln!(s, "    v{id} = {value};").unwrap();
                 }
             }
             Self::Min | Self::Max => {
@@ -114,15 +113,17 @@ impl Operation {
                 )
                 .unwrap();
                 s.push_str("    } while (!atomic_compare_exchange_weak_explicit(cell, &old, next, memory_order_relaxed, memory_order_relaxed));\n");
-                writeln!(s, "    v{id} = old;").unwrap();
+                if let Some(id) = dest {
+                    writeln!(s, "    v{id} = old;").unwrap();
+                }
             }
             op => {
                 let f = op.function();
-                writeln!(
-                    s,
-                    "    v{id} = atomic_{f}_explicit(cell, {new}, memory_order_relaxed);"
-                )
-                .unwrap();
+                s.push_str("    ");
+                if let Some(id) = dest {
+                    write!(s, "v{id} = ").unwrap();
+                }
+                writeln!(s, "atomic_{f}_explicit(cell, {new}, memory_order_relaxed);").unwrap();
             }
         }
     }
@@ -191,6 +192,7 @@ impl Shared {
         s: &mut String,
         ir: &Shader,
         i: &Inst,
+        dest: Option<Id>,
         cell: &str,
         valid: &str,
     ) -> Result<()> {
@@ -201,24 +203,26 @@ impl Shared {
         // All possible observers of an AS3 location are in this group.
         // There is no execution rendezvous, so this also works in a branch.
         const FENCE: &str = "    atomic_thread_fence(mem_flags::mem_threadgroup | mem_flags::mem_device | mem_flags::mem_texture, memory_order_seq_cst, thread_scope_threadgroup);\n";
-        let id = i.result.unwrap();
         let compare = if self.op == Operation::CompareExchange {
             Some(value(ir, i.args[1])?)
         } else {
             None
         };
         let new = value(ir, *i.args.last().unwrap())?;
-        let zero = if compare.is_some() { "uint2(0u)" } else { "0u" };
+        if let Some(id) = dest {
+            let zero = if compare.is_some() { "uint2(0u)" } else { "0u" };
+            writeln!(s, "  v{id} = {zero};").unwrap();
+        }
         writeln!(
             s,
-            "  v{id} = {zero};\n  if ({valid}) {{\n    threadgroup atomic_uint* cell = &{cell};"
+            "  if ({valid}) {{\n    threadgroup atomic_uint* cell = &{cell};"
         )
         .unwrap();
         if matches!(self.order, Order::Release | Order::AcqRel | Order::SeqCst) {
             s.push_str(FENCE);
         }
         self.op
-            .word(s, id, &new, compare.as_deref(), compare.is_some());
+            .word(s, dest, &new, compare.as_deref(), compare.is_some());
         if matches!(self.order, Order::Acquire | Order::AcqRel | Order::SeqCst) {
             s.push_str(FENCE);
         }
@@ -359,6 +363,7 @@ pub(in super::super) fn emit(
     i: &Inst,
     opcode: u32,
     r: &ResourceAccess,
+    dest: Option<Id>,
 ) -> Result<()> {
     let a = Interlocked::decode(ir, i, opcode)?;
     // DXIL interlocked operations only require atomicity. On coherent
@@ -371,9 +376,9 @@ pub(in super::super) fn emit(
         s.push_str(super::barrier::DEVICE_FENCE);
     }
     if r.kind.texture_component().is_some() {
-        texture::emit(s, ir, i, r, &a)?;
+        texture::emit(s, ir, r, &a, dest)?;
     } else {
-        emit_buffer(s, ir, i, r, &a)?;
+        emit_buffer(s, ir, i, r, &a, dest)?;
     }
     if r.globally_coherent {
         s.push_str(super::barrier::DEVICE_FENCE);
@@ -387,12 +392,15 @@ fn emit_buffer(
     i: &Inst,
     r: &ResourceAccess,
     a: &Interlocked,
+    dest: Option<Id>,
 ) -> Result<()> {
-    let id = i.result.unwrap();
     let index = value(ir, a.coordinates[0])?;
     let compare = a.compare.map(|v| value(ir, v)).transpose()?;
     let new = value(ir, a.new)?;
-    writeln!(s, "  {{ // {} interlocked\n    v{id} = 0u;", i.loc).unwrap();
+    writeln!(s, "  {{ // {} interlocked", i.loc).unwrap();
+    if let Some(id) = dest {
+        writeln!(s, "    v{id} = 0u;").unwrap();
+    }
     buffer(s, r)?;
     match r.kind {
         Kind::Raw => writeln!(s, "    ulong offset = ulong({index});").unwrap(),
@@ -416,7 +424,7 @@ fn emit_buffer(
         ""
     };
     writeln!(s, "    if (p != nullptr && (offset & 3ul) == 0ul && offset + 4ul <= size) {{\n    {q}device atomic_uint* cell = reinterpret_cast<{q}device atomic_uint*>(p) + (offset >> 2);").unwrap();
-    a.op.word(s, id, &new, compare.as_deref(), false);
+    a.op.word(s, dest, &new, compare.as_deref(), false);
     s.push_str("    }\n  }\n");
     Ok(())
 }

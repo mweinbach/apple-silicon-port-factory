@@ -284,7 +284,7 @@ pub(super) fn body_with(
                         msl_type(ty)?
                     )
                     .unwrap();
-                } else if ty != Ty::Handle {
+                } else if ty != Ty::Handle && !plan.memory.discarded_atomics.contains(&id) {
                     writeln!(s, "  {} v{id};", msl_type(ty)?).unwrap();
                 }
                 if let Some(site) = gradients.get(&id) {
@@ -607,13 +607,15 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
             return super::graphics::instruction(s, ir, plan, i, opcode);
         }
         Op::Dx { opcode: 70, .. } => {
-            return super::memory::uav::update(s, ir, i, resource(0));
+            let dest = plan.memory.atomic_destination(i)?;
+            return super::memory::uav::update(s, ir, i, resource(0), dest);
         }
         Op::Dx {
             opcode: op @ (78 | 79),
             ..
         } => {
-            return super::memory::atomic::emit(s, ir, i, op, resource(0));
+            let dest = plan.memory.atomic_destination(i)?;
+            return super::memory::atomic::emit(s, ir, i, op, resource(0), dest);
         }
         Op::Dx {
             opcode: op @ (80 | 244 | 245),

@@ -117,13 +117,14 @@ fn begin(s: &mut String, ir: &Shader, r: &ResourceAccess, coords: &[Id]) -> Resu
 pub(super) fn emit(
     s: &mut String,
     ir: &Shader,
-    i: &Inst,
     r: &ResourceAccess,
     a: &Interlocked,
+    dest: Option<Id>,
 ) -> Result<()> {
     let ty = scalar(r)?;
-    let id = i.result.unwrap();
-    writeln!(s, "  v{id} = 0u;").unwrap();
+    if let Some(id) = dest {
+        writeln!(s, "  v{id} = 0u;").unwrap();
+    }
     let args = begin(s, ir, r, &a.coordinates)?;
     let new = value(ir, a.new)?;
     writeln!(
@@ -133,14 +134,21 @@ pub(super) fn emit(
     .unwrap();
     if let Some(compare) = a.compare {
         let expected = value(ir, compare)?;
-        writeln!(s, "        {ty}4 old(as_type<{ty}>({expected}), 0, 0, 1);\n        bool ok;\n        do {{\n          ok = t.tex.atomic_compare_exchange_weak({args}, &old, desired);\n        }} while (!ok && as_type<uint>(old.x) == {expected});\n        v{id} = as_type<uint>(old.x);").unwrap();
+        writeln!(s, "        {ty}4 old(as_type<{ty}>({expected}), 0, 0, 1);\n        bool ok;\n        do {{\n          ok = t.tex.atomic_compare_exchange_weak({args}, &old, desired);\n        }} while (!ok && as_type<uint>(old.x) == {expected});").unwrap();
+        if let Some(id) = dest {
+            writeln!(s, "        v{id} = as_type<uint>(old.x);").unwrap();
+        }
     } else {
         let f = a.op.function();
-        writeln!(
-            s,
-            "        v{id} = as_type<uint>(t.tex.atomic_{f}({args}, desired).x);"
-        )
-        .unwrap();
+        if let Some(id) = dest {
+            writeln!(
+                s,
+                "        v{id} = as_type<uint>(t.tex.atomic_{f}({args}, desired).x);"
+            )
+            .unwrap();
+        } else {
+            writeln!(s, "        t.tex.atomic_{f}({args}, desired);").unwrap();
+        }
     }
     s.push_str("      }\n    }\n  }\n");
     Ok(())

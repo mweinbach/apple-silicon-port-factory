@@ -129,8 +129,8 @@ pub(in super::super) fn update(
     ir: &Shader,
     i: &Inst,
     r: &ResourceAccess,
+    dest: Option<Id>,
 ) -> Result<()> {
-    let id = i.result.ok_or_else(|| invalid("missing counter result"))?;
     let slot = table(r, "PFCounter")?;
     // Increment/append returns the old ticket. Decrement/consume returns
     // the new one, including unsigned wrap. A missing counter is a binding
@@ -149,11 +149,13 @@ pub(in super::super) fn update(
         runtime::TEX_VIEW_MASK
     )
     .unwrap();
-    writeln!(
-        s,
-        "    v{id} = slot.counter.atomic_fetch_{op}(index, uint4(1u, 0u, 0u, 0u)).x{adjust};\n  }}"
-    )
-    .unwrap();
+    let update = format!("slot.counter.atomic_fetch_{op}(index, uint4(1u, 0u, 0u, 0u))");
+    if let Some(id) = dest {
+        writeln!(s, "    v{id} = {update}.x{adjust};").unwrap();
+    } else {
+        writeln!(s, "    {update};").unwrap();
+    }
+    s.push_str("  }\n");
     Ok(())
 }
 
