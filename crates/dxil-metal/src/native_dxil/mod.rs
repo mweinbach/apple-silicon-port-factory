@@ -488,6 +488,9 @@ fn plan_emission(
 ) {
     if stage == ShaderStage::Compute {
         compute_guards(ir, plan);
+        if passes.reciprocal {
+            refactor::plan_reciprocals(ir, plan, optimizations);
+        }
         if passes.fuse_products {
             plan.fusions = fused::derive(ir, optimizations);
         }

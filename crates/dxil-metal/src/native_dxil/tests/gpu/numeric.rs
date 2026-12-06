@@ -237,10 +237,12 @@ fn division_and_multiply_add_at_half_texture_boundaries() {
         Passes::NONE,
         Passes {
             fuse_products: false,
+            reciprocal: false,
             ..Passes::default()
         },
         Passes {
             fuse_products: true,
+            reciprocal: false,
             ..Passes::default()
         },
     ] {

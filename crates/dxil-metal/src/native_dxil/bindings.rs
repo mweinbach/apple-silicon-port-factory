@@ -600,6 +600,7 @@ pub(super) struct Plan {
     /// A single explicit level-zero result eligible for a live descriptor check.
     pub direct_zero_lod: Option<super::ir::Id>,
     pub fusions: BTreeMap<super::ir::Id, super::fused::Action>,
+    pub reciprocals: std::collections::BTreeSet<super::ir::Id>,
     locations: BTreeMap<u32, ResourceLocation>,
 }
 
@@ -635,6 +636,7 @@ impl Plan {
             terminal_texture_writes: Default::default(),
             direct_zero_lod: None,
             fusions: BTreeMap::new(),
+            reciprocals: Default::default(),
             locations: BTreeMap::new(),
         };
         if let Some(rs) = rs {

@@ -96,6 +96,41 @@ fn branch_hints(
     Some(())
 }
 
+/// D3D11.3 §3.1.3 permits separate reciprocal and multiply. Only
+/// consider refactorable scalar operations with dynamic divisors. Leave
+/// constants to Metal and keep the operation at its original SSA site.
+pub(super) fn plan_reciprocals(
+    ir: &Shader,
+    plan: &mut super::bindings::Plan,
+    changes: &mut Vec<super::Optimization>,
+) {
+    if !ir.can_refactor_float || ir.disable_optimizations {
+        return;
+    }
+    for i in ir.blocks.iter().flat_map(|b| &b.code) {
+        let (Some(id), Op::Binary { code: 4, flags }) = (i.result, &i.op) else {
+            continue;
+        };
+        if ir.values[id].ty != FLOAT
+            || !fast(*flags)
+            || !matches!(ir.values[i.args[1]].data, Data::Result)
+        {
+            continue;
+        }
+        plan.reciprocals.insert(id);
+        changes.push(super::Optimization {
+            pass: "reciprocal",
+            block: i.loc.block,
+            instruction: Some(i.loc.instruction),
+            value: Some(id),
+            reason: format!(
+                "guard a fast reciprocal of v{} before a strict multiply",
+                i.args[1]
+            ),
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{decode, stream::Record};

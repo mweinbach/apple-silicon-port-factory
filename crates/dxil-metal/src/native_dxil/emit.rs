@@ -83,6 +83,9 @@ pub(super) fn preamble() -> String {
 
 pub(super) fn preamble_for(plan: &Plan) -> String {
     let mut s = common_preamble();
+    if !plan.reciprocals.is_empty() {
+        s.push_str(include_str!("reciprocal.metal"));
+    }
     if plan
         .access
         .iter()
@@ -639,6 +642,9 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
             Some(super::fused::Action::Sum(sum)) => sum.expression(ir)?,
             Some(super::fused::Action::Product) => {
                 return Err(invalid("unexpected standalone contracted product"));
+            }
+            None if i.result.is_some_and(|id| plan.reciprocals.contains(&id)) => {
+                format!("pf_ratio({}, {})", v(0)?, v(1)?)
             }
             None => binary(ty, code, &v(0)?, &v(1)?)?,
         },

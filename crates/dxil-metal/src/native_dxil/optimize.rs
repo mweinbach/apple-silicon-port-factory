@@ -39,6 +39,8 @@ pub struct Passes {
     pub sample_runs: bool,
     /// Contract a single-use fast multiply and fast add or subtract.
     pub fuse_products: bool,
+    /// Use a scoped reciprocal with a guarded denominator for eligible fast fdiv.
+    pub reciprocal: bool,
 }
 
 impl Passes {
@@ -60,6 +62,7 @@ impl Passes {
         sample_join: false,
         sample_runs: false,
         fuse_products: false,
+        reciprocal: false,
     };
 }
 
@@ -83,6 +86,7 @@ impl Default for Passes {
             sample_join: cfg!(feature = "experimental-sample-join"),
             sample_runs: cfg!(feature = "experimental-sample-runs"),
             fuse_products: cfg!(feature = "experimental-fused-products"),
+            reciprocal: cfg!(feature = "experimental-reciprocal"),
         }
     }
 }
