@@ -326,35 +326,54 @@ fn dispatch_texture_atomics_reference() {
 #[ignore = "requires Metal 4 tools, the reference converter and no recipe selection"]
 fn automatic_atomic_admission_reference() {
     use super::super::atomics::{texture_root, TEXTURE};
+    use crate::{native::NativeBindings, runtime::DescriptorTableEntry as Slot};
     use crate::{BackendKind, CacheConfig, CompilerPolicy, ShaderPipeline, ShaderProducer};
-    // The exploratory producer decision must be visible. A lack of live
-    // texture proof must not redirect unrelated buffer operations.
-    let pipeline = ShaderPipeline::with_policy(
-        CacheConfig {
-            disk_dir: None,
-            memory_limit_bytes: 1 << 20,
-        },
-        BackendKind::InProcess,
-        CompilerPolicy::PreferNative,
-    )
-    .unwrap();
+    // Selection and compilation carry the atomic view contract. Only
+    // submission can validate the allocation usage of a live texture.
+    let pipeline = |policy| {
+        ShaderPipeline::with_policy(
+            CacheConfig {
+                disk_dir: None,
+                memory_limit_bytes: 1 << 20,
+            },
+            BackendKind::InProcess,
+            policy,
+        )
+        .unwrap()
+    };
     let opts = CompileOptions {
         min_macos: None,
         ..Default::default()
     };
-    let build = |input: &[u8], rs: &RootSignature| {
+    let build = |pipeline: &ShaderPipeline, input: &[u8], rs: &RootSignature| {
         let mut signed = input.to_vec();
         dxbc::sign_container(&mut signed).unwrap();
         pipeline
             .compile(&CompileRequest::new(&signed, Some(rs), &opts))
             .unwrap()
     };
-    let buffer = build(UAV, &uav_root());
+    let mixed = pipeline(CompilerPolicy::PreferNative);
+    let buffer = build(&mixed, UAV, &uav_root());
     assert_eq!(buffer.producer, ShaderProducer::NativeDxil);
     assert!(buffer.native_bindings.is_some());
-    let texture = build(TEXTURE, &texture_root());
-    assert_eq!(texture.producer, ShaderProducer::Msc);
-    assert!(texture.native_bindings.is_none());
+    let rs = texture_root();
+    let texture = build(&mixed, TEXTURE, &rs);
+    assert_eq!(texture.producer, ShaderProducer::NativeDxil);
+    let Some(NativeBindings::Dxil(rows)) = &texture.native_bindings else {
+        panic!("missing DXIL binding contract");
+    };
+    let mut checked = 0;
+    for row in rows.iter().filter(|r| r.register < 2) {
+        assert!(row.atomic && row.read && row.write);
+        row.check_descriptor(&Slot::NULL).unwrap();
+        let error = row.check_descriptor(&Slot::texture(7, 0., 0)).unwrap_err();
+        assert!(error.is_unsupported() && error.to_string().contains("ShaderAtomic"));
+        checked += 1;
+    }
+    assert_eq!(checked, 2);
+    let reference = build(&pipeline(CompilerPolicy::Msc), TEXTURE, &rs);
+    assert_eq!(reference.producer, ShaderProducer::Msc);
+    assert!(reference.native_bindings.is_none());
 }
 
 #[test]
@@ -403,7 +422,9 @@ fn dispatch_cached_memory() {
     assert_eq!(c.producer, ShaderProducer::NativeDxil);
     assert_eq!(
         c.native_bindings,
-        Some(crate::native::NativeBindings::Dxil(translate(&req).unwrap().access))
+        Some(crate::native::NativeBindings::Dxil(
+            translate(&req).unwrap().access
+        ))
     );
     drop(build);
 
