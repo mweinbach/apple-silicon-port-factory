@@ -300,11 +300,12 @@ pub fn finish_build(
 }
 
 /// Candidates belong to one command-list recording until the queue accepts it.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct PendingFirstUses {
     uses: HashMap<u32, EncodedUse>,
 }
 
+#[derive(Clone)]
 struct EncodedUse {
     event_index: usize,
     frame: u64,

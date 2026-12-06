@@ -5,6 +5,7 @@
 //! with [`Queue::defer_release`] until the timeline passes.
 
 use super::fence::{Fence, MtlEvent};
+use super::pipeline::lifecycle::PendingFirstUses;
 use super::temporal_queue::TemporalQueue;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -609,6 +610,13 @@ fn reap_deferred_async(mut expired: Vec<Deferred>) {
 /// without heap allocation).
 const PREPARED_INLINE_CAP: usize = 8;
 
+// Keep candidates with the exact prepared recording. Admission can still
+// fail, and a new recording can replace the list before this batch submits.
+struct PreparedObservation {
+    log: Option<Arc<Mutex<Option<super::passtiming::PassLog>>>>,
+    uses: Option<PendingFirstUses>,
+}
+
 /// Command buffers and pass-timing metadata extracted from closed [`CommandList`]s
 /// so callers can release per-list locks before committing to Metal.
 pub struct PreparedSubmit {
@@ -620,7 +628,7 @@ pub struct PreparedSubmit {
     t_ecl: u64,
     coalesce: bool,
     pt_on: bool,
-    wait_sampled: Option<u8>,
+    observations: Vec<PreparedObservation>,
 }
 
 impl PreparedSubmit {
@@ -1801,7 +1809,7 @@ impl Queue {
                     let wait = self.pending_wait.swap(0, Ordering::Relaxed);
                     p.submitted(super::passtiming::mach_now(), self.kind as u8, wait);
                 }
-                self.trace_list_submission(list, log.as_ref());
+                self.trace_list_submission(&mut list.first_uses, log.as_ref());
                 log.into_iter().collect()
             },
             RawSubmit::Immediate,
@@ -1811,7 +1819,7 @@ impl Queue {
     #[inline]
     fn trace_list_submission(
         &self,
-        list: &mut super::cmdlist::CommandList,
+        uses: &mut PendingFirstUses,
         log: Option<&super::passtiming::PassLog>,
     ) {
         if super::pipeline::lifecycle::enabled() {
@@ -1820,7 +1828,7 @@ impl Queue {
                 super::passtiming::next_list_submission,
                 super::passtiming::PassLog::submission,
             );
-            list.first_uses.submitted(frame, self.kind as u8, ord);
+            uses.submitted(frame, self.kind as u8, ord);
         }
     }
 
@@ -2142,7 +2150,7 @@ impl Queue {
             coalesce: self.kind == ListType::Direct
                 && self.opt_submit_coalesce.load(Ordering::Relaxed),
             pt_on: super::passtiming::enabled(),
-            wait_sampled: None,
+            observations: Vec::new(),
         }
     }
 
@@ -2166,24 +2174,15 @@ impl Queue {
             super::encstats::inc(&super::encstats::c::submit_coalesced);
             return;
         }
-        let mut log = if batch.pt_on { list.take_pass_log() } else { None };
-        if let Some(p) = &mut log {
-            let wait = *batch
-                .wait_sampled
-                .get_or_insert_with(|| self.pending_wait.swap(0, Ordering::Relaxed));
-            if batch.coalesce && list.has_commands() {
-                p.submitted_deferred(batch.t_ecl, self.kind as u8, wait);
-            } else {
-                p.submitted(batch.t_ecl, self.kind as u8, wait);
-            }
+        if batch.pt_on || super::pipeline::lifecycle::enabled() {
+            let log = list.prepare_pass_log();
+            // Keep the original candidates on the list for a repaired retry.
+            let uses = list.has_commands().then(|| list.first_uses.clone());
+            batch.observations.push(PreparedObservation { log, uses });
         }
         if list.has_commands() {
-            self.trace_list_submission(list, log.as_ref());
             batch.any_ml_work |= list.has_ml_work_recorded();
             batch.push_cb(list.cb.retain(), list.alloc_key());
-        }
-        if let Some(p) = log {
-            batch.pass_logs.push(p);
         }
     }
 
@@ -2226,13 +2225,34 @@ impl Queue {
 
     fn try_submit_observed(
         &self,
-        batch: PreparedSubmit,
+        mut batch: PreparedSubmit,
         on_fault: Option<impl FnOnce(String) + Send + 'static>,
     ) -> Result<ExecuteResult, String> {
         let cbs = batch.inline[..batch.inline_len].iter().flatten().chain(&batch.overflow);
         let (hold, gate) = super::native::admit_observed(
             cbs.map(|(cb, _)| &**cb), on_fault, Some(&self.admission_error), false,
         )?;
+        // Only an accepted batch may consume the pending wait, the frame's
+        // list ordinals or a contributor's first use. Preserve list order
+        // even if counter exhaustion left some lists without pass logs.
+        let mut wait = None;
+        for observation in batch.observations.drain(..) {
+            let mut log = observation.log.and_then(|slot| slot.lock().unwrap().take());
+            if let Some(p) = &mut log {
+                let wait = *wait.get_or_insert_with(|| self.pending_wait.swap(0, Ordering::Relaxed));
+                if batch.coalesce && observation.uses.is_some() {
+                    p.submitted_deferred(batch.t_ecl, self.kind as u8, wait);
+                } else {
+                    p.submitted(batch.t_ecl, self.kind as u8, wait);
+                }
+            }
+            if let Some(mut uses) = observation.uses {
+                self.trace_list_submission(&mut uses, log.as_ref());
+            }
+            if let Some(p) = log {
+                batch.pass_logs.push(p);
+            }
+        }
         let gate = gate.as_deref().map(|g| (g, hold.as_ref().and_then(|h| h.depth_boundary())));
         let result = if let Some((before, after)) = hold.as_ref().and_then(|h| h.depth_commands()) {
             // Keep private encoders inside the single ordered submission,

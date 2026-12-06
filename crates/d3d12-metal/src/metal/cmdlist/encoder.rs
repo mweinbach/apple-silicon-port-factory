@@ -13,6 +13,7 @@ use crate::metal::resource::{
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::*;
+use std::sync::{Arc, Mutex};
 
 impl CommandList {
     #[inline]
@@ -786,6 +787,14 @@ impl CommandList {
 
     pub(in crate::metal) fn has_pass_log(&self) -> bool {
         self.pt.is_some()
+            || self.prepared_log.as_ref().is_some_and(|slot| slot.lock().unwrap().is_some())
+    }
+
+    pub(in crate::metal) fn prepare_pass_log(&mut self) -> Option<Arc<Mutex<Option<pt::PassLog>>>> {
+        if let Some(log) = self.pt.take() {
+            self.prepared_log = Some(Arc::new(Mutex::new(Some(log))));
+        }
+        self.prepared_log.clone()
     }
 
     /// The pass timing log of the closed recording (moved to the submission).
@@ -793,7 +802,7 @@ impl CommandList {
         if self.open {
             None
         } else {
-            self.pt.take()
+            self.pt.take().or_else(|| self.prepared_log.as_ref()?.lock().unwrap().take())
         }
     }
 

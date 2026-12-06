@@ -3614,7 +3614,24 @@ fn pipeline_first_use_matches_the_submitted_list() {
         let encoded_after = pt::host_now_ns();
         second.pt_record_work(cid, shader, 0, 1, 0);
         let encoded_by = pt::host_now_ns();
+        // A repeated native recording poisons the entire batch at admission,
+        // after both lists have been prepared. A legitimate retry must still
+        // own its first use, with the retry's submission frame and ordinal.
+        second.native_checks.get_or_insert_with(Default::default);
         second.close().unwrap();
+        if !eager {
+            let had_log = second.has_pass_log();
+            let mut rejected = queue.begin_prepare(0);
+            queue.prepare_list(&mut rejected, &mut second, 0);
+            queue.prepare_list(&mut rejected, &mut second, 1);
+            let error = queue.try_submit_prepared(rejected).unwrap_err();
+            assert!(error.contains("repeated in batch"), "{error}");
+            trace::configure_window(encoded_frame, None);
+            let snapshot = trace::take_window_snapshot().unwrap();
+            let event = snapshot.events.iter().find(|e| e.contrib_id == cid).unwrap();
+            assert!(event.first_use.is_none(), "rejected batch claimed first use");
+            assert_eq!(second.has_pass_log(), had_log, "rejected batch lost its counter slots");
+        }
         pt::frame_mark();
         let submit_frame = pt::current_submit_frame();
         trace::configure_window(submit_frame, Some(submit_frame + 1));
