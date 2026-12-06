@@ -182,7 +182,7 @@ pub(super) struct JitScratch {
     pub sys_helpers: usize,
     /// Pointer to this thread's `X87State::cw` field for inline `fldcw`/`fnstcw`/`fstcw`.
     pub x87_cw: usize,
-    /// Per-thread 2-way polymorphic indirect-branch inline cache (`IcSet[IC_SETS]`, 32 KiB).
+    /// Per-thread 2-way polymorphic indirect-branch inline cache (`IcSet[IC_SETS]`, 64 KiB aligned).
     pub ic_table: usize,
     /// Per-thread spin-yield counter for inline `SwitchToThread` / `_Thrd_yield` fast thunks
     /// (every 64th call yields to the OS scheduler via `sched_yield`).
@@ -551,6 +551,7 @@ pub(super) fn test_set_ro(ranges: Vec<(u64, u64)>) {
 pub(super) const OPT_ATOMIC: u8 = 1;
 pub(super) const OPT_PLAIN: u8 = 2;
 pub(super) const OPT_SHUFFLE: u8 = 4;
+pub(super) const OPT_IC: u8 = 8;
 
 /// Read once per translation. Both the live and AOT emitters use these bits,
 /// and the manifest registry includes the whole mask in the cache identity.

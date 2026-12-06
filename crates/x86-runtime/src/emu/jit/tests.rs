@@ -753,3 +753,24 @@ fn compact_plain_frame_preserves_all_eight_arguments_and_pinned_state() {
     test_set_extra_plain_flags(host, 0);
     test_set_knobs(TestKnobs::NONE);
 }
+
+#[test]
+fn compact_ic_site_uses_one_offset_word_without_a_pointer_literal() {
+    use crate::emu::jit_tests::arena_alloc;
+    let mut blocks = Box::new(BlockCache::new());
+    let mem = arena_alloc(4096, 64);
+    // Use a nonzero site near the end of the table. JMP RAX also bypasses
+    // stack checks, so exactly one addressing instruction must disappear.
+    let ip = (0..2048u64).map(|i| mem as u64 + i).find(|&p| cache::ic_slot_idx(p) >= 2040).unwrap();
+    let bytes = [0xffu8, 0xe0];
+    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), ip as *mut u8, bytes.len()) };
+    let mut emit = |backend| {
+        test_set_knobs(TestKnobs { backend: Some(backend), ic: Some(true), ..TestKnobs::NONE });
+        unsafe { test_translate_live_words(ip, &mut *blocks) }.unwrap()
+    };
+    let (before, after) = (emit(0), emit(OPT_IC));
+    test_set_knobs(TestKnobs::NONE);
+    assert_eq!(before.len(), after.len() + 1);
+    let movk = 0xf280_0000 | (cache::ic_slot_idx(ip) << 10) | XA;
+    assert!(after.contains(&movk), "missing MOVK slot address: {after:x?}");
+}

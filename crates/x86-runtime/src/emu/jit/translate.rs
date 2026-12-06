@@ -1080,6 +1080,22 @@ impl Tr<'_> {
         }
     }
 
+    fn load_ic_slot(&mut self, dst: u32, idx: u32) {
+        debug_assert!((idx as usize) < super::cache::IC_SETS);
+        self.a.ldr(64, dst, XCPU, OFF_IC_TABLE);
+        if idx == 0 {
+            return;
+        }
+        if self.opt & OPT_IC != 0 {
+            // AlignedIc has 16 zero low address bits. MOVK installs the
+            // 32-byte set offset in one instruction, preserving the high bits.
+            self.a.movk(true, dst, idx << 5, 0);
+        } else {
+            self.a.movz(true, XS, idx, 0);
+            self.a.addsub_rr(true, false, false, dst, dst, XS, 5);
+        }
+    }
+
     /// Indirect guest call (`T0` = dynamic target, `fall` = return address) with a per-site
     /// 2-way polymorphic inline cache backed by `Cpu::jx.ic_table` (W^X & shifted-base safe).
     /// Way 0 is checked inline in the hot path (with same-cache-line `plain_call_ic` dispatch so
@@ -1091,11 +1107,7 @@ impl Tr<'_> {
         }
         self.mov_lit(T3, fall);
         let idx = super::cache::ic_slot_idx(op_ip);
-        self.a.ldr(64, XA, XCPU, OFF_IC_TABLE);
-        if idx != 0 {
-            self.a.movz(true, XS, idx, 0);
-            self.a.addsub_rr(true, false, false, XA, XA, XS, 5);
-        }
+        self.load_ic_slot(XA, idx);
         // Load `ip0` into `T2` and `code0` directly into `T1` (the input register expected by
         // `plain_call_ic`), eliminating `mov T1, T2` on cached plain/fast hits.
         self.a.ldp_x(T2, T1, XA, 0);
@@ -1188,11 +1200,7 @@ impl Tr<'_> {
         rip_bud_light: bool,
     ) {
         let idx = super::cache::ic_slot_idx(op_ip);
-        self.a.ldr(64, XA, XCPU, OFF_IC_TABLE);
-        if idx != 0 {
-            self.a.movz(true, XS, idx, 0);
-            self.a.addsub_rr(true, false, false, XA, XA, XS, 5);
-        }
+        self.load_ic_slot(XA, idx);
         // Load `ip0` into `T2` and `code0` directly into `T1` (`plain_jmp_ic`'s input register).
         self.a.ldp_x(T2, T1, XA, 0);
         self.a.addsub_rr(true, true, true, ZR, T2, T0, 0); // cmp x2, x0
@@ -1297,11 +1305,7 @@ impl Tr<'_> {
                 }
                 IcCold::RetRasMiss { miss_fix, slot_idx } => {
                     self.a.bind(miss_fix);
-                    self.a.ldr(64, T4, XCPU, OFF_IC_TABLE);
-                    if slot_idx != 0 {
-                        self.a.movz(true, XS, slot_idx, 0);
-                        self.a.addsub_rr(true, false, false, T4, T4, XS, 5);
-                    }
+                    self.load_ic_slot(T4, slot_idx);
                     self.a.b_to(self.ras_miss_ic);
                 }
             }
