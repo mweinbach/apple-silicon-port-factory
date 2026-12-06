@@ -372,6 +372,120 @@ codesign --verify --deep --strict "$app"
 printf 'Retained results in %s\n' "$root"
 ```
 
+## Check compute, presentation and resize in one Win64 guest
+
+The [timeline test](../crates/port-loader/tests/vulkan/timeline.rs) embeds ten
+unmodified [Khronos sample modules](https://github.com/KhronosGroup/Vulkan-Samples/tree/65d2ec562c5d34ab025e208b4588be102b9f86b7/shaders/timeline_semaphore)
+in a project-owned x86-64 Windows executable. It checks their SHA-256 values
+and runs `spirv-val` for Vulkan 1.3 on the originals and the driver's SPIR-V
+dumps. Keep the inputs, guest and app archives private with the upstream
+license and notices.
+
+The [guest](../crates/port-loader/tests/vulkan/timeline.h) runs both the GLSL
+and Slang versions of three compute stages and one vertex/fragment pair.
+It initializes a board, computes one generation with wraparound, then alternates
+two storage images through four mutations. A decreasing push constant checks
+that live cells keep their previous alpha. Every mutation feeds a draw into a
+real headless swapchain. The Win32 resize replaces the 256 × 192 swapchain
+with a 384 × 256 one and the board grows from 32 × 16 to 64 × 32. The same
+pipelines run on both sizes.
+
+Compute and draw use [separate submissions](https://docs.vulkan.org/refpages/latest/refpages/source/vkQueueSubmit2.html)
+on one queue. The guest checks timeouts and completed timeline values across
+2³², uses the upper bits of the [synchronization2 stage and access masks](https://docs.vulkan.org/refpages/latest/refpages/source/VkImageMemoryBarrier2.html)
+and follows the [per-image presentation semaphore rule](https://docs.vulkan.org/guide/latest/swapchain_semaphore_reuse.html).
+A fence protects host reuse. The [integer reference](../crates/port-loader/tests/vulkan/timeline/oracle.rs)
+checks every channel of 30,720 intermediate texels and 1,179,648 swapchain
+pixels per run. It also checks all 16 present records in order. Readback
+precedes presentation, so this covers the rendered bytes up to that point.
+
+Use the same absolute `bin` and `samples` paths as above, both matching
+MoltenVK 1.4.0 drivers, an Apple GPU with tier-2 argument buffers, the
+macOS 27 Metal tools, Zig and `spirv-val`. Run serially from the checkout.
+The hardware tests fail on missing prerequisites when selected explicitly.
+
+```bash
+set -euo pipefail
+root=$(mktemp -d)
+export PORT_TEST_MOLTENVK=1 PORT_TEST_VULKAN_SAMPLES="$samples"
+export PORT_TEST_SPIRV_VAL
+PORT_TEST_SPIRV_VAL=$(command -v spirv-val)
+export PORT_TEST_VULKAN_KIT="$bin" PORT_FACTORY_WORKSPACE="$PWD"
+export PORT_VULKAN_DYLIB="$bin/moltenvk/capture/libMoltenVK.dylib"
+export PORT_TEST_VULKAN_REPLAY_DYLIB="$bin/moltenvk/sealed/libMoltenVK.dylib"
+export PORT_TEST_VULKAN_STORE_OUT="$root"
+export MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1
+export MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1
+testcmd=(cargo test --locked -p port-loader --test vulkan_e2e --target aarch64-apple-darwin --)
+"${testcmd[@]}" timeline::oracle --test-threads=1
+"${testcmd[@]}" --exact timeline::compute_to_present_discrete --ignored --test-threads=1 --nocapture
+"${testcmd[@]}" --exact timeline::compute_to_present_arguments --ignored --test-threads=1 --nocapture
+"${testcmd[@]}" --exact timeline::package::signed_playback --ignored --test-threads=1 --nocapture
+printf 'Retained captures, stores, logs and archived apps in %s\n' "$root"
+```
+
+Each descriptor configuration must reproduce the same bytes across all
+successful modes, including a fresh rollback with the mode unset. The
+sealed driver must reject a changed layout, changed Y convention, damaged
+library and missing library before submitting any stage. The [signed test](../crates/port-loader/tests/vulkan/timeline/package.rs)
+rebuilds each store, signs the app ad hoc, archives it with `ditto`, extracts
+and renames it, verifies the bundle and runs it with conflicting driver and
+store settings. The [per-process sandbox](../crates/port-loader/tests/vulkan/timeline/sandbox.rs)
+denies network access, external compiler execution and writes to the store
+or app. Signed playback also loses access to the kit, capture and builder
+directory. macOS Metal services remain available.
+
+The test checks these MoltenVK totals per process for both descriptor layouts.
+Every row creates eight device pipelines. Device-only controls isolate
+the command library included in the counts.
+
+| Guest path | SPIR-V conversions | MSL source compiles | Binary library loads |
+| --- | ---: | ---: | ---: |
+| Passthrough, optimized SPIR-V or rollback | 10 | 11 | 0 |
+| Required direct MSL or capture | 0 | 11 | 0 |
+| Guest store with the ordinary metadata driver | 0 | 1 | 10 |
+| Guest store with sealed command utilities, loose or signed | 0 | 0 | 11 |
+
+On an M3 Ultra running macOS 27.3, both layouts produced the same 4,841,920
+bytes with RGBA8 boards and a BGRA8 swapchain. The stream, including frame
+headers, had SHA-256
+`e47bef161b3fbc8657d46d3de213655686891acf3a0554169b9372af43117f80`.
+The optimized driver inputs differed in just two modules. GLSL initialization
+and update each replaced one repeated function-local `OpLoad` with an
+`OpCopyObject` of the earlier value. The other eight modules arrived unchanged.
+
+The [Win32 bridge](../crates/win32-rt/src/misc/vulkan_1.rs) supplies the guest
+entry points and maps the window surface. MoltenVK handles Vulkan commands,
+resources, synchronization and presentation in every row. Passthrough and
+optimized SPIR-V use its SPIRV-Cross translation.
+The [direct compiler](../crates/dxil-metal/src/vulkan_shader/direct.rs)
+uses the project optimizer, Naga and the project's Metal interface code.
+[Offline preparation](../crates/dxil-metal/src/vulkan_store/build.rs) compiles
+the emitted MSL with Apple's `metal` and `metallib` tools. Sealed playback
+retains the original guest SPIR-V and loads ten guest libraries plus one
+command library. The [sealed driver](../crates/dxil-metal/tools/moltenvk/sealed/README.md)
+still contains SPIRV-Cross code and supports reflection.
+
+For loose playback set `PORT_VULKAN_SHADER_MODE=cache-only` and
+`PORT_VULKAN_SHADER_STORE` as well as `PORT_SHADER_BACKEND=cache-only`.
+The shared backend setting disables a separate Direct3D half-precision
+startup probe, whose source compile sits outside the driver totals. Used
+alone, that setting leaves Vulkan passthrough active. A packaged launch
+selects its own store and driver. The tests check that both loose and signed
+playback report the disabled probe.
+
+In separate loose runs the [Metal test observer](../crates/dxil-metal/tools/moltenvk/sealed/tests/observe.mm)
+counted 12 public source calls during capture, including the startup probe.
+It counted one with the ordinary store driver and zero with the sealed driver.
+All eleven sealed binary loads matched the expected library sizes. The signed
+test uses the packaged binaries, driver counts and verified store links. It
+keeps the observer outside the app.
+
+Zig 0.16.0 also links a `KERNEL32.dll!__C_specific_handler` import into this
+guest. The static `--no-run` audit reported this unresolved symbol. The live
+runs completed without calling its trap thunk. These checks cover the
+specified guest and layouts on macOS. They establish no game or speed result.
+
 ## What the signed tests measured
 
 On an M3 Ultra running macOS 27.3, the relocated ad hoc signed apps reported

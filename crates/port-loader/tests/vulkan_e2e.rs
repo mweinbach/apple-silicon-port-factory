@@ -18,8 +18,9 @@
 //!   (`vkGetPhysicalDeviceSurfaceCapabilitiesKHR` / `2KHR`) -> swapchain recreation passing
 //!   `oldSwapchain` -> 3 post-resize frames presented -> post-resize GPU pixel readback
 //!
-//! Gated behind `PORT_TEST_MOLTENVK=1` (skips cleanly if unset, if `zig` is not installed, or if
-//! no `libMoltenVK.dylib` is found — never fakes success and never commits `.exe` binaries).
+//! Set `PORT_TEST_MOLTENVK=1` for live runs. Ordinary smoke tests skip when prerequisites
+//! are missing. The ignored store and timeline tests require their fixtures explicitly.
+//! See docs/VULKAN_PACKAGING.md for the timeline guest and its signed playback test.
 
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 
@@ -37,6 +38,8 @@ mod fixture;
 mod fragment;
 #[path = "vulkan/store.rs"]
 mod store;
+#[path = "vulkan/timeline.rs"]
+mod timeline;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -132,7 +135,9 @@ const VULKAN_E2E_C: &str = r##"#define WIN32_LEAN_AND_MEAN
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "shader_words.h"
 
+#ifndef TIMELINE_PROGRAMS
 /* SPIR-V 1.0 Vertex Shader: centered triangle (-0.6,-0.6), (0.6,-0.6), (0.0,0.6) via (uint(gl_VertexIndex) * 4u) / 4u */
 static const uint32_t VERT_SPV[] = {
     0x07230203u, 0x00010000u, 0x00000000u, 0x00000025u, 0x00000000u, 0x00020011u, 0x00000001u, 0x0003000Eu,
@@ -164,7 +169,7 @@ static const uint32_t VERT_SPV[] = {
     0x00000020u, 0x0000001Fu, 0x000100FDu, 0x00010038u,
 };
 
-#include "shader_words.h"
+#endif
 
 /* ---- Self-contained Vulkan 1.0-1.3 + Win32 + Swapchain ABI ---- */
 typedef uint32_t VkBool32;
@@ -558,6 +563,11 @@ static void create_swap_bundle(
     }
 }
 
+#include "compute.h"
+
+#ifdef TIMELINE_PROGRAMS
+#include "timeline.h"
+#else
 static void check_rgba(const char* label, const uint8_t* px, int is_bgra,
                        uint8_t exp_r, uint8_t exp_g, uint8_t exp_b, uint8_t exp_a) {
     uint8_t r = is_bgra ? px[2] : px[0];
@@ -577,14 +587,13 @@ static void check_rgba(const char* label, const uint8_t* px, int is_bgra,
     }
 }
 
-#include "compute.h"
-
 static void frame_hash(const char* label, const uint8_t* data, size_t len) {
     uint64_t hash = 14695981039346656037ull;
     for (size_t i = 0; i < len; ++i) hash = (hash ^ data[i]) * 1099511628211ull;
     printf("FRAME_HASH %s %016llx\n", label, (unsigned long long)hash);
 }
 
+#endif
 #ifdef DIRECT_PROGRAMS
 #include "direct.h"
 #else
@@ -791,6 +800,15 @@ int main(void) {
     dci.pQueueCreateInfos = &dqci;
     dci.enabledExtensionCount = 1;
     dci.ppEnabledExtensionNames = dev_exts;
+#ifdef TIMELINE_PROGRAMS
+    CHECK_COND(app.apiVersion >= VK_MAKE_API_VERSION(0,1,3,0) &&
+               pprops.apiVersion >= VK_MAKE_API_VERSION(0,1,3,0), "Vulkan 1.3");
+    // The Slang vertex module declares DrawParameters.
+    FeatureFlag draw = {1000063000,NULL,1};
+    FeatureFlag sync2 = {1000314007,&draw,1};
+    FeatureFlag timeline = {1000207000,&sync2,1};
+    dci.pNext = &timeline;
+#endif
 
     VkDevice device = NULL;
     CHECK_VK(p_vkCreateDevice(phys, &dci, NULL, &device));
@@ -939,6 +957,10 @@ int main(void) {
     VkRenderPass render_pass = VK_NULL_HANDLE;
     CHECK_VK(p_vkCreateRenderPass(device, &rpci, NULL, &render_pass));
 
+#ifdef TIMELINE_PROGRAMS
+    timeline_frames(instance, phys, device, queue, gfx_qf, hwnd, surface, render_pass, chosen_fmt,
+                    chosen_pm, p_vkGetPhysicalDeviceSurfaceCapabilities2KHR);
+#else
     VkShaderModuleCreateInfo vsci = { 16u, NULL, 0u, sizeof(VERT_SPV), VERT_SPV };
     VkShaderModuleCreateInfo fsci = { 16u, NULL, 0u, sizeof(FRAG_SPV), FRAG_SPV };
     VkShaderModule vert_mod = VK_NULL_HANDLE, frag_mod = VK_NULL_HANDLE;
@@ -1500,6 +1522,7 @@ int main(void) {
     p_vkDestroyShaderModule(device, vert_mod, NULL);
     destroy_swap_views_fbs(device, &sb2, p_vkDestroyFramebuffer, p_vkDestroyImageView);
     p_vkDestroySwapchainKHR(device, sb2.swapchain, NULL);
+#endif
     p_vkDestroyRenderPass(device, render_pass, NULL);
     p_vkDestroyDevice(device, NULL);
     p_vkDestroySurfaceKHR(instance, surface, NULL);
@@ -1518,6 +1541,7 @@ fn compile_windows_vulkan_exe(zig: &Path, work_dir: &Path) -> PathBuf {
 }
 
 enum Guest<'a> {
+    Timeline(&'a [(&'a str, Vec<u32>)]),
     Programs {
         inputs: &'a [(&'a str, Vec<u32>)],
         keep_set_bound: bool,
@@ -1548,8 +1572,30 @@ fn compile_guest_with_header(
 
     std::fs::write(&def_file, VULKAN_DEF).expect("write vulkan-1.def");
     let mut header = String::new();
-    let mut inputs = vec![("COMPUTE", compute)];
-    if let Guest::Programs {
+    let mut inputs = Vec::new();
+    if !matches!(guest, Guest::Timeline(_)) {
+        inputs.push(("COMPUTE", compute));
+    }
+    if matches!(guest, Guest::Programs { .. } | Guest::Timeline(_)) {
+        std::fs::write(
+            work_dir.join("resources.h"),
+            include_str!("vulkan/resources.h"),
+        )
+        .unwrap();
+    }
+    if let Guest::Timeline(shaders) = guest {
+        header.push_str("#define TIMELINE_PROGRAMS 1\n#define STORE_TRACE 1\n");
+        inputs.extend(
+            shaders
+                .iter()
+                .map(|(name, words)| (*name, words.as_slice())),
+        );
+        std::fs::write(
+            work_dir.join("timeline.h"),
+            include_str!("vulkan/timeline.h"),
+        )
+        .unwrap();
+    } else if let Guest::Programs {
         inputs: inputs_for_guest,
         keep_set_bound,
     } = guest
@@ -1648,6 +1694,21 @@ fn run_configured(
     shaders: Option<ShaderRun<'_>>,
     configure: impl FnOnce(&mut Command),
 ) -> (Option<i32>, String, PathBuf) {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_port-runner"));
+    cmd.arg("--pe").arg(exe);
+    run_guest(cmd, moltenvk, work_dir, headless, limit, shaders, configure)
+}
+
+// A cache-only test may put the same runner inside a macOS sandbox.
+fn run_guest(
+    mut cmd: Command,
+    moltenvk: &Path,
+    work_dir: &Path,
+    headless: bool,
+    limit: Duration,
+    shaders: Option<ShaderRun<'_>>,
+    configure: impl FnOnce(&mut Command),
+) -> (Option<i32>, String, PathBuf) {
     let drive_c = work_dir.join("drive_c");
     let log_dir = work_dir.join("logs");
     let aot_dir = work_dir.join("aot");
@@ -1658,10 +1719,7 @@ fn run_configured(
     std::fs::create_dir_all(&ctl_dir).expect("create ctl_dir");
     std::fs::write(ctl_dir.join("cmd.txt"), "shot vk_frame.png\n").expect("write ctl cmd.txt");
 
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_port-runner"));
-    cmd.arg("--pe")
-        .arg(exe)
-        .arg("--drive-c")
+    cmd.arg("--drive-c")
         .arg(&drive_c)
         .env("PORT_VULKAN_DYLIB", moltenvk)
         .env("PORT_LOG_DIR", &log_dir)
@@ -1675,9 +1733,7 @@ fn run_configured(
         .env("AW2_NO_ACTIVATE", "1")
         .env("RUST_LOG", "info")
         .env_remove("PORT_LOG_APPEND")
-        .env_remove("AW2_LOG_APPEND")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .env_remove("AW2_LOG_APPEND");
 
     if let Some(ShaderRun {
         mode,
@@ -1716,23 +1772,36 @@ fn run_configured(
     }
 
     configure(&mut cmd);
-    let mut child = cmd.spawn().expect("spawn port-runner");
-    let mut out_pipe = child.stdout.take().unwrap();
-    let mut err_pipe = child.stderr.take().unwrap();
-    let out_reader = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = out_pipe.read_to_string(&mut s);
-        s
-    });
-    let err_reader = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = err_pipe.read_to_string(&mut s);
-        s
-    });
+    let (code, mut combined) = output_with_limit(&mut cmd, limit);
+    if let Ok(log_file) = std::fs::read_to_string(log_dir.join("port-runner.log")) {
+        if !combined.is_empty() {
+            combined.push('\n');
+        }
+        combined.push_str(&log_file);
+    }
+    (code, combined, ctl_dir)
+}
+
+fn output_with_limit(cmd: &mut Command, limit: Duration) -> (Option<i32>, String) {
+    fn read(mut pipe: impl Read) -> String {
+        let mut text = String::new();
+        pipe.read_to_string(&mut text).expect("read test output");
+        text
+    }
+
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("spawn {:?}: {e}", cmd.get_program()));
+    let out_pipe = child.stdout.take().unwrap();
+    let err_pipe = child.stderr.take().unwrap();
+    let out_reader = std::thread::spawn(move || read(out_pipe));
+    let err_reader = std::thread::spawn(move || read(err_pipe));
 
     let t0 = Instant::now();
     let code = loop {
-        if let Some(st) = child.try_wait().expect("try_wait port-runner") {
+        if let Some(st) = child.try_wait().expect("wait for test process") {
             break st.code();
         }
         if t0.elapsed() > limit {
@@ -1743,16 +1812,10 @@ fn run_configured(
         std::thread::sleep(Duration::from_millis(25));
     };
 
-    let mut combined = String::new();
-    combined.push_str(&out_reader.join().unwrap_or_default());
-    combined.push_str(&err_reader.join().unwrap_or_default());
-    if let Ok(log_file) = std::fs::read_to_string(log_dir.join("port-runner.log")) {
-        if !combined.is_empty() {
-            combined.push('\n');
-        }
-        combined.push_str(&log_file);
-    }
-    (code, combined, ctl_dir)
+    let mut combined = out_reader.join().unwrap();
+    combined.push('\n');
+    combined.push_str(&err_reader.join().unwrap());
+    (code, combined)
 }
 
 fn assert_vulkan_control_channel_answered(ctl_dir: &Path, mode: &str, log: &str) {

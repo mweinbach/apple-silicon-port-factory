@@ -36,6 +36,8 @@ typedef void (*PFN_vkCmdDispatch)(VkCommandBuffer, uint32_t, uint32_t, uint32_t)
 typedef VkResult (*PFN_vkCreatePipelineCache)(VkDevice, const CacheInfo*, const void*, VkPipelineCache*);
 typedef void (*PFN_vkDestroyPipelineCache)(VkDevice, VkPipelineCache, const void*);
 
+// The timeline guest shares the ABI declarations above and records its own dispatches.
+#ifndef TIMELINE_PROGRAMS
 #define GET(name) PFN_##name p_##name = (PFN_##name)vkGetDeviceProcAddr(device, #name); CHECK_COND(p_##name, #name)
 
 static void dispatch_compute(VkDevice device, VkQueue queue, VkCommandBuffer cmd, VkFence fence,
@@ -327,3 +329,4 @@ static void compute_readback(VkInstance instance, VkDevice device, VkQueue queue
     p_vkDestroyBuffer(device, buffer, NULL);
     p_vkFreeMemory(device, memory, NULL);
 }
+#endif

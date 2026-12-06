@@ -31,6 +31,10 @@ fn count(log: &str, description: &str) -> usize {
     n
 }
 
+pub(super) fn imports(log: &str) -> usize {
+    count(log, IMPORT)
+}
+
 pub(super) fn counters(label: &str, log: &str) -> [usize; 4] {
     let counts = [CONVERT, COMPILE, LOAD, LINK].map(|description| count(log, description));
     let [converted, compiled, loaded, pipelines] = counts;
@@ -266,7 +270,7 @@ impl Work {
             let (internal_sources, internal_loads) = self.startup(mode == "cache-only");
             if mode == "cache-only" {
                 assert_eq!(compiled, internal_sources, "{log}");
-                assert_eq!(count(&log, IMPORT), 0, "{log}");
+                assert_eq!(imports(&log), 0, "{log}");
                 assert!(!log.contains("PORT_VK_STORE captured group="), "{log}");
                 assert!(!log.contains("backend=msl"), "{log}");
                 if log.contains("PORT_VK_STORE linked inventory=") {
@@ -395,7 +399,7 @@ fn import_probe(work: &Work, capture: &Capture, store: &Store) -> PathBuf {
     let [converted, compiled, _, pipelines] = counters("import only", &log);
     let startup = fs::read_to_string(work.dir.join("startup/combined.log")).unwrap();
     assert!(compiled > count(&startup, COMPILE), "{log}");
-    assert!(count(&log, IMPORT) > 0, "{log}");
+    assert!(imports(&log) > 0, "{log}");
     assert_eq!((converted, pipelines), (0, 0));
 
     let key = capture.requests().keys().next().unwrap();
