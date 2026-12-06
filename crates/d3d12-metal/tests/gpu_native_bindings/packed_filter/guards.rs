@@ -117,7 +117,104 @@ fn projected(q: &Queue) {
     p.reject(q, &l, "overlapping texture mip");
 }
 
+// SampleLevel(..., 0) can use a single hardware fetch only on some
+// submissions. Rebind the very same shader after Close. The base level
+// averages to 2 and the next level is 258, so one 1/256 step changes red.
+fn explicit_zero_lod(q: &Queue) {
+    let p = Probe::new(
+        include_bytes!("../../fixtures/packed_filter.direct.dxil"),
+        &[],
+        1,
+    );
+    let ordinary = upload_bytes(q, dim::TEXTURE2D, [2, 1, 1], 2, 0, 41, |_, m, x, _, _| {
+        let value = if m == 0 { 1.0 + 2.0 * x as f32 } else { 258.0 };
+        value.to_le_bytes()
+    });
+    let view = |floor: f32| [41, 4, ID, 0, 0, 2, 0, floor.to_bits()];
+    p.image(2, Some(&ordinary), &view(0.0));
+    p.sampler(0, state());
+    let check = |tex: &Resource, desc: &[u32], sampler, expected| {
+        // Publish the state before recording. Only the live slots change later.
+        p.sampler(1, sampler);
+        let list = p.record(1);
+        p.image(2, Some(tex), desc);
+        p.sampler(0, sampler);
+        assert_eq!(p.read(q, &list), [bits(expected)]);
+    };
+    for (filter, mip_lod_bias, min_lod, floor, red) in [
+        (0x15, 0., 0., 0., 2.),
+        (0x15, 1. / 256., 0., 0., 3.),
+        (0x15, 0., 1. / 64., 0., 6.),
+        (0x15, 0., 0., 1. / 256., 3.),
+        (0x14, 0.5, 0., 0., 258.),
+        (0x14, 0., 0., 0., 2.),
+    ] {
+        let sampler = SamplerDesc {
+            filter,
+            mip_lod_bias,
+            min_lod,
+            ..state()
+        };
+        check(&ordinary, &view(floor), sampler, [red, 0., 0., 1.]);
+    }
+
+    // Keep the exact midpoint on a packed view. A point fetch at the same
+    // coordinate selects HIGH, then a positive LOD can mix in LOW from mip 1.
+    let packed = image(q, dim::TEXTURE2D, [2, 1, 1], 2, |_, _, x, _, _| {
+        if x == 0 {
+            LOW
+        } else {
+            HIGH
+        }
+    });
+    let (lo, hi) = (color(LOW), color(HIGH));
+    for (filter, mip_lod_bias, min_lod, floor, expected) in [
+        (0x14, 0., 0., 0., blend(lo, hi, 0.5)),
+        (0x04, 0., 0., 0., blend(lo, hi, 0.5)),
+        (0x10, 0., 0., 0., hi),
+        (0, 0., 0., 0., hi),
+        (0, 0.5, 0., 0., lo),
+        (1, 0.25, 0., 0., blend(hi, lo, 0.25)),
+        (1, 0., 1. / 256., 0., blend(hi, lo, 1. / 256.)),
+        (1, 0., 0., 1. / 256., blend(hi, lo, 1. / 256.)),
+    ] {
+        // For extended bounds the low twelve bits come from the maximum.
+        // Here they are zero even when the minimum is 1/256.
+        let sampler = SamplerDesc {
+            filter,
+            mip_lod_bias,
+            min_lod,
+            max_lod: 2.,
+            ..state()
+        };
+        let desc = [26, 4, ID, 0, 0, 2, 0, f32::to_bits(floor)];
+        check(&packed, &desc, sampler, expected);
+    }
+
+    // The point path must keep the selected view's mapping and sign bits.
+    let half = upload_bytes(q, dim::TEXTURE2D, [2, 1, 1], 1, 0, 54, |_, _, x, _, _| {
+        [0x7e00u16, 0x8000][x as usize].to_le_bytes()
+    });
+    check(
+        &half,
+        &[54, 4, 0x1681, 0, 0, 1],
+        SamplerDesc {
+            filter: 0,
+            ..state()
+        },
+        [0., -0., 0., 1.],
+    );
+    p.sampler(0, state());
+    let list = p.record(1);
+    p.image(2, Some(&ordinary), &view(1f32.next_up()));
+    p.reject(q, &list, "ResourceMinLODClamp");
+    let list = p.record(1);
+    p.image(2, None, &view(0.));
+    assert_eq!(p.read(q, &list), [[0; 4]]);
+}
+
 pub(super) fn run(q: &Queue) {
+    explicit_zero_lod(q);
     indexed(q);
     projected(q);
 }

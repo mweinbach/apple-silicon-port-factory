@@ -442,7 +442,7 @@ pub(super) fn emit(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst, op: u32) 
                 if r.mip_guard.is_some() {
                     level = format!("pf_project ? 0.0f : {level}");
                 }
-                lod::emit(s, ir, i, r, None, lod::Operation::Level(level), None)?;
+                lod::emit(s, ir, i, plan, None, lod::Operation::Level(level), None)?;
             } else {
                 let bias = (op == 61).then(|| v(9)).transpose()?;
                 let last = a.len() - 1;
@@ -451,7 +451,7 @@ pub(super) fn emit(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst, op: u32) 
                     s,
                     ir,
                     i,
-                    r,
+                    plan,
                     None,
                     lod::Operation::Implicit { bias },
                     minimum,

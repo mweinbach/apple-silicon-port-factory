@@ -179,7 +179,7 @@ pub(super) fn emit(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst, op: u32) 
         } else {
             lod::Operation::Level("pf_bias".into())
         };
-        lod::emit(s, ir, i, r, Some(v(9)?), operation, None)
+        lod::emit(s, ir, i, plan, Some(v(9)?), operation, None)
     } else {
         let gradient = |j| -> Result<String> {
             let values = (j..j + dim.axes)
@@ -193,6 +193,6 @@ pub(super) fn emit(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst, op: u32) 
             dy: gradient(12)?,
         };
         let minimum = (!ir.undef(a[15])).then(|| v(15)).transpose()?;
-        lod::emit(s, ir, i, r, None, op, minimum)
+        lod::emit(s, ir, i, plan, None, op, minimum)
     }
 }

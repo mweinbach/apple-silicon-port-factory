@@ -492,11 +492,14 @@ fn link_access(
     plan: &mut bindings::Plan,
     passes: Option<Passes>,
 ) -> Result<Vec<Optimization>> {
-    let changes = match passes {
+    let mut changes = match passes {
         Some(passes) => optimize::run(ir, root, plan, passes)?,
         None => Vec::new(),
     };
     packed_filter::derive(ir, plan);
+    if passes.is_some_and(|p| p.direct_zero_lod) {
+        optimize::direct_zero_lod(ir, plan, &mut changes);
+    }
     Ok(changes)
 }
 

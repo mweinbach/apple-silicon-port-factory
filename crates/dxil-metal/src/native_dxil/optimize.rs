@@ -19,6 +19,8 @@ pub struct Passes {
     pub narrow_reads: bool,
     /// Omit a per-thread texture fence when no later operation can observe the write.
     pub terminal_texture_writes: bool,
+    /// Guard a direct level-zero sample with the actual texture and sampler metadata.
+    pub direct_zero_lod: bool,
 }
 
 impl Passes {
@@ -30,6 +32,7 @@ impl Passes {
         dead_values: false,
         narrow_reads: false,
         terminal_texture_writes: false,
+        direct_zero_lod: false,
     };
 }
 
@@ -43,6 +46,7 @@ impl Default for Passes {
             dead_values: true,
             narrow_reads: true,
             terminal_texture_writes: true,
+            direct_zero_lod: cfg!(feature = "experimental-sample-lod"),
         }
     }
 }
@@ -146,6 +150,55 @@ pub(super) fn run_with(
         terminal_texture_writes(ir, plan, &mut changes)?;
     }
     Ok(changes)
+}
+
+/// Outlining can speed up a small compute kernel when the live bindings
+/// allow a direct sample. Calling a separate filter repeatedly can cost
+/// more than inlining it. Limit the pass to a single sampling instruction
+/// outside any cycle, so the fallback runs at most once per invocation.
+pub(super) fn direct_zero_lod(ir: &Shader, plan: &mut Plan, changes: &mut Vec<Optimization>) {
+    if ir.disable_optimizations || !super::wave::is_compute(ir) {
+        return;
+    }
+    let mut samples = ir.blocks.iter().enumerate().flat_map(|(b, block)| {
+        block.code.iter().filter_map(move |i| {
+            matches!(
+                i.op,
+                Op::Dx {
+                    opcode: 60..=65,
+                    ..
+                }
+            )
+            .then_some((b, i))
+        })
+    });
+    let Some((site, i)) = samples.next() else {
+        return;
+    };
+    if samples.next().is_some()
+        || !matches!(i.op, Op::Dx { opcode: 62, .. })
+        || bits(&ir.values, i.args[9]) != Some(0)
+        || !plan.access[plan.handles[&i.args[0]]].float16_filter
+    {
+        return;
+    }
+    // Follow the final graph, whose block indices can differ from source locations.
+    let mut pending = ir.blocks[site].exit.targets();
+    let mut seen = vec![false; ir.blocks.len()];
+    while let Some(b) = pending.pop() {
+        if b == site {
+            return;
+        }
+        if !std::mem::replace(&mut seen[b], true) {
+            pending.extend(ir.blocks[b].exit.targets());
+        }
+    }
+    plan.direct_zero_lod = i.result;
+    changes.push(Optimization::inst(
+        "direct_zero_lod",
+        i,
+        "guard a direct level-zero sample and outline the full filter",
+    ));
 }
 
 // MSL section 6.13.17 defines texture.fence() in terms of subsequent reads

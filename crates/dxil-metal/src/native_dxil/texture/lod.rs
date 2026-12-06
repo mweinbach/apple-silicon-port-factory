@@ -26,6 +26,10 @@ impl Shape {
     }
 }
 
+// In an ordinary limits word these bits cover the complete bias and
+// lower endpoint. An extended word has a different layout.
+const ZERO_BIAS_AND_MIN: &str = "(smp.meta & ((1ul << 44) - 1ul)) == 0ul";
+
 pub(super) enum Operation {
     Level(String),
     Gradient { dx: String, dy: String },
@@ -35,15 +39,16 @@ pub(super) enum Operation {
 /// Keep the offset literal, the layer independent of the footprint and
 /// the comparison reference inside every spatial fetch.
 pub(super) fn emit(
-    s: &mut String,
+    output: &mut String,
     ir: &Shader,
     i: &Inst,
-    r: &ResourceAccess,
+    plan: &Plan,
     reference: Option<String>,
     op: Operation,
     minimum: Option<String>,
 ) -> Result<()> {
     let a = &i.args;
+    let r = &plan.access[plan.handles[&a[0]]];
     let dim = shape(r.kind)?;
     let spatial = dim.sample_spatial(ir, &a[2..6])?;
     let mut extra = String::new();
@@ -65,7 +70,27 @@ pub(super) fn emit(
         format!("t.tex.{method}(smp.state, {uv}{extra}, {option}{suffix})")
     };
     let field = if r.comparison { ".x" } else { "" };
-    let dest = format!("v{}{field}", i.result.unwrap());
+    let id = i.result.unwrap();
+    let direct = plan.direct_zero_lod == Some(id);
+    let dest = if direct {
+        "pf_result".into()
+    } else {
+        format!("v{id}{field}")
+    };
+    let mut fallback = String::new();
+    let s = if direct { &mut fallback } else { &mut *output };
+    // Only a 2D image (including an array layer) needs a line of taps.
+    // Explicit levels have no footprint. A logical line has no derivative
+    // in its synthetic Metal row. A volume includes its depth derivative.
+    let filter_line = dim.axes == 2 && !matches!(op, Operation::Level(_));
+    let emit_level = |s: &mut String| {
+        writeln!(
+            s,
+            "          auto pf_tex = t.tex; ulong pf_state = smp.spatial;"
+        )
+        .unwrap();
+        dim.packed_fetch(s, &spatial, &offset, &extra, filter_line);
+    };
     let packed = r.float16_filter;
     if packed {
         writeln!(s, "      uint pf_image = uint(t.meta >> 32);").unwrap();
@@ -86,6 +111,26 @@ pub(super) fn emit(
         "0u"
     };
     writeln!(s, "      uint pf_word = uint(smp.meta >> 32);").unwrap();
+    if direct && !dim.cube {
+        // Avoid paying for the full filter on a tagged point sample.
+        // With ordinary nonzero limits, no view floor, +0 bias and
+        // minimum zero, pf_packed_filter calls this same reader once
+        // at mip zero. Preserve its mapped border, offsets and layer.
+        // Keep legacy, extended and cube handling in the original path.
+        writeln!(
+            s,
+            "      if (pf_packed && uint(t.meta) == 0u && {ZERO_BIAS_AND_MIN} &&"
+        )
+        .unwrap();
+        writeln!(
+            s,
+            "          pf_word != 0u && (pf_word >> 24) != 0x4eu && (smp.spatial & 3ul) == 0ul) {{"
+        )
+        .unwrap();
+        emit_level(s);
+        writeln!(s, "          return pf_level_color(0u, false, pf_mapped_color(pf_image, uint(smp.spatial >> 11) & 31u));").unwrap();
+        writeln!(s, "      }}").unwrap();
+    }
     writeln!(
         s,
         "      uint pf_sampler_limits = (pf_word >> 24) == 0x4eu ? ({extended}) : pf_word;"
@@ -111,10 +156,6 @@ pub(super) fn emit(
         writeln!(s, "      }} else {{").unwrap();
     }
 
-    // Only a 2D image (including an array layer) needs a line of taps.
-    // Explicit levels have no footprint. A logical line has no derivative
-    // in its synthetic Metal row. A volume includes its depth derivative.
-    let filter_line = dim.axes == 2 && !matches!(op, Operation::Level(_));
     let mut derivative_lod = |dx: &str, dy: &str| {
         let lod = if dim.cube {
             format!("pf_cube_lod({spatial}, {dx}, {dy}, float(t.tex.get_width()))")
@@ -180,12 +221,7 @@ pub(super) fn emit(
             .as_deref()
             .map_or(("false", "0.0f"), |m| ("true", m));
         writeln!(s, "        if (pf_packed) {{").unwrap();
-        writeln!(
-            s,
-            "          auto pf_tex = t.tex; ulong pf_state = smp.spatial;"
-        )
-        .unwrap();
-        dim.packed_fetch(s, &spatial, &offset, &extra, filter_line);
+        emit_level(s);
         let empty = if dim.cube && minimum.is_some() {
             // The original packed cube tag has no component mapping.
             format!(
@@ -248,6 +284,36 @@ pub(super) fn emit(
     }
     if minimum.is_none() {
         writeln!(s, "      }}").unwrap();
+    }
+    if direct {
+        // Zero texture metadata excludes both software spatial filtering and
+        // a view minimum. Require +0 bias and a zero low 12-bit minimum in
+        // the ordinary limits word. Nearest, linear and clamped mips then
+        // all fetch exactly level zero. With an extended (0x4e) sampler,
+        // these bits belong to another field, but an untagged texture already
+        // takes the zero-limits hardware path in the original code.
+        writeln!(output, "      if (t.meta == 0ul && {ZERO_BIAS_AND_MIN}) {{").unwrap();
+        writeln!(
+            output,
+            "        v{id} = {};",
+            fetch(&spatial, "level(0.0f)")
+        )
+        .unwrap();
+        // Keep the full filter out of the common path. Capture the operands
+        // by value so the call needs no pointers to private SSA temporaries.
+        writeln!(output, "      }} else {{").unwrap();
+        writeln!(
+            output,
+            "        v{id} = [=]() __attribute__((noinline)) -> float4 {{"
+        )
+        .unwrap();
+        writeln!(output, "          float4 pf_result;").unwrap();
+        for line in fallback.lines() {
+            writeln!(output, "    {line}").unwrap();
+        }
+        writeln!(output, "          return pf_result;").unwrap();
+        writeln!(output, "        }}();").unwrap();
+        writeln!(output, "      }}").unwrap();
     }
     Ok(())
 }

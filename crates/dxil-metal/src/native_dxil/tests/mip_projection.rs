@@ -36,6 +36,16 @@ fn final_operand_controls_the_optional_entry() {
     ] {
         let rs = layout(table_cbv);
         let req = CompileRequest::new(input, Some(&rs), &opts);
+        // A variable operand can be zero at execution, and a projected
+        // nonzero level can become zero. Neither is a source literal zero.
+        let only = Passes {
+            direct_zero_lod: true,
+            ..Passes::NONE
+        };
+        assert_eq!(
+            translate_with_passes(&req, only).unwrap(),
+            translate_unoptimized(&req).unwrap()
+        );
         for t in [
             translate(&req).unwrap(),
             translate_unoptimized(&req).unwrap(),
@@ -89,6 +99,46 @@ fn guard(ir: &Shader) -> Option<Guard> {
     let mut plan = verify::check(ir, Some(&layout(false))).unwrap();
     mip::derive(ir, &mut plan);
     mip::contract(&plan.access).unwrap().map(|(_, g)| g)
+}
+
+#[test]
+fn direct_sampling_needs_positive_zero_and_a_nonrepeating_site() {
+    let rs = layout(false);
+    let passes = Passes {
+        direct_zero_lod: true,
+        ..Passes::NONE
+    };
+    for (input, lod, eligible) in [
+        (FIXED, 0.0f32, true),
+        (FIXED, -0.0, false),
+        (FIXED, f32::from_bits(1), false),
+        (LOOP, 0.0, false),
+    ] {
+        let mut ir = imported(input);
+        let id = ir.values.len();
+        ir.values.push(ir::Value {
+            ty: ir::Ty::Scalar(ir::Scalar::F32),
+            data: ir::Data::Bits(lod.to_bits().into()),
+        });
+        let i = ir
+            .blocks
+            .iter_mut()
+            .flat_map(|b| &mut b.code)
+            .find(|i| matches!(i.op, Op::Dx { opcode: 62, .. }))
+            .unwrap();
+        i.args[9] = id;
+        let mut plan = verify::prepare(&mut ir, Some(&rs)).unwrap();
+        let changes = link_access(&mut ir, Some(&rs), &mut plan, Some(passes)).unwrap();
+        assert_eq!(changes.len(), usize::from(eligible));
+        assert_eq!(plan.direct_zero_lod.is_some(), eligible);
+        if eligible {
+            compute_guards(&ir, &mut plan);
+            let (msl, _) = emit::source_with_gradients(&ir, &plan, "test", false).unwrap();
+            let direct = msl.find("level(0.0f), int2(1, -1)").unwrap();
+            assert!(msl.find("pf_project ? pf_mips->views[pf_level]").unwrap() < direct);
+            assert!(msl.find("if (!is_null_texture(t.tex))").unwrap() < direct);
+        }
+    }
 }
 
 #[test]

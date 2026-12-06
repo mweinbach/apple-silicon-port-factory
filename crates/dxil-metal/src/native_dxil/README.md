@@ -119,6 +119,21 @@ stores retain their ordering. Resource declarations, submission checks and
 command barriers are unchanged. The `terminal_store.hlsl` fixture checks
 the retained loop fence and the final store against an integer CPU result.
 
+The experimental `direct_zero_lod` pass applies to a compute entry with
+one ordinary `SampleLevel` outside any loop and a verified positive-zero
+level. The `experimental-sample-lod` build feature opts the default pass
+list into this experiment. The generated code checks the live texture
+and sampler inside the original guards. It issues one level-zero fetch
+only when the full filter would do the same. Other bindings enter a
+separate function. A point sample of a tagged noncube image can reuse
+the exact per-level reader there when both floors and bias are zero
+and the sampler has ordinary nonzero limits. All other cases keep
+the full filter. Restricting the pass to one site outside loops bounds
+the number of calls to one per invocation. The
+`packed_filter::physical` test rebinds both descriptors after recording
+and checks the returned words, null behavior and rejection of an invalid
+view minimum.
+
 ## Binding and submission contract
 
 Use the existing `RootSignatureLayout` and `runtime::DescriptorTableEntry`.

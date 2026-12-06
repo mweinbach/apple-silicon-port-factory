@@ -73,3 +73,80 @@ fn offline_clamp_shapes() {
         eprintln!("compiled both clamp variants for {target:?}");
     }
 }
+
+const ZERO_LOD: Passes = Passes {
+    direct_zero_lod: true,
+    ..Passes::NONE
+};
+
+#[test]
+fn direct_zero_lod_is_local_to_explicit_compute_samples() {
+    let opts = CompileOptions::default();
+    let rs = image_root(3);
+    let req = CompileRequest::new(LAYERS, Some(&rs), &opts);
+    let base = translate_unoptimized(&req).unwrap();
+    let t = translate_with_passes(&req, ZERO_LOD).unwrap();
+    assert_eq!(t.access, base.access);
+    assert_eq!(t.reflection, base.reflection);
+    assert_eq!(t.optimizations.len(), 1);
+    assert_eq!(t.optimizations[0].pass, "direct_zero_lod");
+    assert_eq!(t.msl.matches("level(0.0f)").count(), 1);
+    let id = t.optimizations[0].value.unwrap();
+    let call = format!("v{id} = [=]() __attribute__((noinline)) -> float4");
+    let (_, full) = t.msl.split_once(&call).unwrap();
+    assert!(full.contains("pf_word != 0u && (pf_word >> 24) != 0x4eu"));
+    assert!(full.contains("return pf_level_color(0u, false, pf_mapped_color("));
+    assert!(full.contains("= pf_packed_filter("));
+    assert!(t.msl.contains("= pf_filter_lod("));
+    assert!(!base.msl.contains(&call));
+    assert_eq!(
+        translate(&req)
+            .unwrap()
+            .optimizations
+            .iter()
+            .any(|c| c.pass == "direct_zero_lod"),
+        cfg!(feature = "experimental-sample-lod")
+    );
+
+    let mut ir = imported(LAYERS);
+    ir.disable_optimizations = true;
+    let mut plan = verify::prepare(&mut ir, Some(&rs)).unwrap();
+    assert!(link_access(&mut ir, Some(&rs), &mut plan, Some(ZERO_LOD))
+        .unwrap()
+        .is_empty());
+    assert_eq!(plan.direct_zero_lod, None);
+}
+
+#[test]
+fn keep_repeated_samples_inline_and_leave_fragment_derivatives_alone() {
+    let opts = CompileOptions::default();
+    for statics in [false, true] {
+        let rs = sampler_root(statics);
+        let req = CompileRequest::new(SAMPLERS, Some(&rs), &opts);
+        assert_eq!(
+            translate_with_passes(&req, ZERO_LOD).unwrap(),
+            translate_unoptimized(&req).unwrap()
+        );
+    }
+    assert_eq!(shapes(ZERO_LOD), shapes(Passes::NONE));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires the Xcode macOS, iOS and Simulator Metal toolchains"]
+fn offline_direct_zero_lod() {
+    use crate::spirv_metal::{MetalTarget, MetalToolchain};
+    let opts = CompileOptions::default();
+    let rs = image_root(3);
+    let req = CompileRequest::new(LAYERS, Some(&rs), &opts);
+    let t = translate_with_passes(&req, ZERO_LOD).unwrap();
+    assert!(t.optimizations.iter().any(|c| c.pass == "direct_zero_lod"));
+    for target in [
+        MetalTarget::macos(26, 0),
+        MetalTarget::ios(26, 0),
+        MetalTarget::ios_simulator(26, 0),
+    ] {
+        let tools = MetalToolchain::discover(target).unwrap();
+        assert!(tools.compile(&t.msl).unwrap().starts_with(b"MTLB"));
+    }
+}
