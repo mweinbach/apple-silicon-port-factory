@@ -207,6 +207,7 @@ pub(super) struct Shader {
     pub refined_control_points: bool,
     /// Optional edge schedule, derived only after all bindings are final.
     pub sample_joins: super::emit::SampleJoins,
+    pub sample_runs: super::emit::SampleRuns,
     pub blocks: Vec<Block>,
 }
 

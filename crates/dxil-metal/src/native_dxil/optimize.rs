@@ -31,6 +31,8 @@ pub struct Passes {
     pub rgb_words: bool,
     /// Share explicit sampling code on mutually exclusive table edges.
     pub sample_join: bool,
+    /// Share identical coordinate work in consecutive fixed volume samples.
+    pub sample_runs: bool,
 }
 
 impl Passes {
@@ -48,6 +50,7 @@ impl Passes {
         direct_zero_lod: false,
         rgb_words: false,
         sample_join: false,
+        sample_runs: false,
     };
 }
 
@@ -67,6 +70,7 @@ impl Default for Passes {
             direct_zero_lod: cfg!(feature = "experimental-sample-lod"),
             rgb_words: cfg!(feature = "experimental-rgb-words"),
             sample_join: cfg!(feature = "experimental-sample-join"),
+            sample_runs: cfg!(feature = "experimental-sample-runs"),
         }
     }
 }

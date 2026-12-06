@@ -8,10 +8,13 @@ use super::{
 };
 use std::fmt::Write;
 
+mod fixed_level;
 mod flow;
 mod gradients;
 mod sample_join;
+mod sample_run;
 pub(super) use sample_join::SampleJoins;
+pub(super) use sample_run::SampleRuns;
 
 pub(super) fn can_mask(ir: &Shader) -> bool {
     flow::masked_schedule(ir).is_ok()
@@ -298,6 +301,9 @@ pub(super) fn body_with(
                     .unwrap();
                 } else if ty != Ty::Handle && !plan.memory.discarded_atomics.contains(&id) {
                     writeln!(s, "  {} v{id};", msl_type(ty)?).unwrap();
+                }
+                if ir.sample_runs.emit(&mut text, ir, plan, i).map_err(|e| e.at(i.loc))? {
+                    continue;
                 }
                 if let Some(site) = gradients.get(&id) {
                     sites.push(site.info);

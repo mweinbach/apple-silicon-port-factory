@@ -21,6 +21,7 @@ mod descriptors;
 mod memory_cases;
 mod precision;
 mod sample_join;
+mod sample_run;
 mod storage;
 mod subgroup_captures;
 mod tessellation;

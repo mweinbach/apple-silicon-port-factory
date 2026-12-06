@@ -444,6 +444,9 @@ fn compile(
     };
     if stage == ShaderStage::Compute {
         compute_guards(&ir, &mut plan);
+        if passes.sample_runs {
+            ir.sample_runs = emit::SampleRuns::derive(&ir, &plan, &mut optimizations);
+        }
         if passes.sample_join {
             ir.sample_joins = emit::SampleJoins::derive(&ir, &plan, &mut optimizations);
         }
