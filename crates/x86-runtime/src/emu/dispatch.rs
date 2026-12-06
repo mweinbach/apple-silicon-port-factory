@@ -178,6 +178,7 @@ fn drain_stub_plain_hits(cpu: &mut Cpu) {
         record_stub_plain_hits(pl);
         #[cfg(test)]
         {
+            #[cfg(target_arch = "aarch64")]
             jit::note_test_stub_plain_hits(pl);
             TEST_XFER_PLAIN.with(|c| c.set(c.get() + pl));
         }
