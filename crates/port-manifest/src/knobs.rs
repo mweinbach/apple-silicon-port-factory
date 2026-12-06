@@ -4305,7 +4305,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "",
         description: "Override path to host port-runner binary used by port-factory.",
         affects_aot_key: false,
-        crates: &["port-factory"],
+        crates: &["port-factory", "port-loader"],
     },
     KnobSpec {
         name: "PORT_RUNNER_EXE",
@@ -5085,6 +5085,7 @@ mod tests {
         ("PORT_TEST_UAV_MANIFEST", TestInput, &["d3d12-metal", "win32-rt"]),
         ("PORT_TEST_UAV_WORDS", TestInput, &["d3d12-metal", "win32-rt"]),
         ("PORT_TEST_TENSOR_DIR", TestInput, &["dxil-metal"]),
+        ("PORT_TEST_VULKAN_KIT", TestInput, &["port-loader"]),
         ("PORT_TEST_VULKAN_PACKAGE", TestInput, &["port-factory"]),
         ("PORT_TEST_VULKAN_RECOVERY", TestInput, &["dxil-metal"]),
         ("PORT_TEST_VULKAN_REPLAY_DYLIB", TestInput, &["port-loader"]),
@@ -5098,6 +5099,7 @@ mod tests {
 
         // Private subprocess arguments set by the test harness itself.
         ("D3D12_REPLAY_TEST_CASE", TestChild, &["d3d12-replay"]),
+        ("D3D12_VALIDATION_CASE", TestChild, &["d3d12-metal"]),
         ("DXIL_METALD_TEST_ROLE", TestChild, &["dxil-metal"]),
         ("PF_GEOMETRY_TEST_CHILD", TestChild, &["d3d12-metal"]),
         ("PF_LINKED_CONTROL_CHILD", TestChild, &["d3d12-metal"]),
