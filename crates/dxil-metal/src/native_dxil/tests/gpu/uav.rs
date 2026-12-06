@@ -6,6 +6,7 @@ use super::*;
 use crate::runtime::BufferView;
 mod capture;
 mod coherence;
+mod mip;
 
 const GUARD: u32 = 0xdad0_fade;
 const N: usize = 128;

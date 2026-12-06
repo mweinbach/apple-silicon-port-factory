@@ -11,6 +11,8 @@ pub(in crate::native_dxil::tests) const GROUP_ONLY: &[u8] =
     include_bytes!("../../fixtures/group_only66.dxil");
 pub(in crate::native_dxil::tests) const TICKET: &[u8] =
     include_bytes!("../../fixtures/coherent_ticket.dxil");
+pub(in crate::native_dxil::tests) const MIP: &[u8] =
+    include_bytes!("../../fixtures/coherent_mip.dxil");
 
 pub(in crate::native_dxil::tests) fn ticket_root() -> std::sync::Arc<RootSignature> {
     root(vec![
@@ -125,6 +127,36 @@ fn strengthen_at_the_update_even_on_conditional_and_repeated_paths() {
             assert!(release.lines().nth(1).unwrap().ends_with(" interlocked"));
             // Only the bounds check and the update's local scope may close.
             assert!(acquire.trim().lines().skip(1).map(str::trim).eq(["}", "}"]));
+        }
+    }
+}
+
+#[test]
+fn mip_handoff_has_a_device_fence_on_both_sides_of_the_ticket() {
+    let rs = table_root(4);
+    let opts = CompileOptions::default();
+    let req = CompileRequest::new(MIP, Some(&rs), &opts);
+    for t in [
+        translate_unoptimized(&req).unwrap(),
+        translate(&req).unwrap(),
+    ] {
+        assert_eq!(t.uav_ordering, UavOrdering::default());
+        let mip = t.access.iter().find(|a| a.register == 1).unwrap();
+        assert!(mip.read && mip.write && mip.globally_coherent);
+        let counter = t.access.iter().find(|a| a.register == 2).unwrap();
+        assert!(counter.atomic && counter.globally_coherent);
+        let mut tail = t.msl.as_str();
+        for part in [
+            ".write(",
+            "threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_texture, thread_scope_device)",
+            "atomic_fetch_add_explicit(cell",
+            SYNC,
+            ".read(",
+        ] {
+            tail = tail
+                .split_once(part)
+                .unwrap_or_else(|| panic!("missing {part}"))
+                .1;
         }
     }
 }
