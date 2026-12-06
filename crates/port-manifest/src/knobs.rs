@@ -2994,6 +2994,15 @@ pub const KNOBS: &[KnobSpec] = &[
         crates: &["win32-rt"],
     },
     KnobSpec {
+        name: "PORT_INTERP_ARM64",
+        aliases: &[],
+        kind: KnobType::Bool,
+        default: "0",
+        description: "Enable the bounded ARM64 register interpreter for eligible FastOp bursts.",
+        affects_aot_key: false,
+        crates: &["x86-runtime"],
+    },
+    KnobSpec {
         name: "PORT_IOS_GPU_BUDGET_CAP_MB",
         aliases: &[],
         kind: KnobType::U64,
@@ -3278,6 +3287,15 @@ pub const KNOBS: &[KnobSpec] = &[
         kind: KnobType::U32,
         default: "15",
         description: "Bitmask enabling cheaper guest memory range and alignment checks.",
+        affects_aot_key: true,
+        crates: &["x86-runtime"],
+    },
+    KnobSpec {
+        name: "PORT_JIT_OPT",
+        aliases: &[],
+        kind: KnobType::U32,
+        default: "0",
+        description: "ARM64 backend bitmask. 1 atomics, 2 plain calls, 4 SIMD shuffles, 8 indirect cache addressing.",
         affects_aot_key: true,
         crates: &["x86-runtime"],
     },
@@ -5865,6 +5883,9 @@ mod tests {
         assert!(aot_names.contains("PORT_JIT_RAS"));
         assert!(aot_names.contains("PORT_JIT_TSO"));
         assert!(aot_names.contains("PORT_AOT_PROBE"));
+        assert!(aot_names.contains("PORT_AOT_OPT"));
+        assert!(aot_names.contains("PORT_JIT_OPT"));
+        assert!(!aot_names.contains("PORT_INTERP_ARM64"));
     }
 
     #[test]
