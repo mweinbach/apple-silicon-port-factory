@@ -207,11 +207,20 @@ pub(super) unsafe extern "win64" fn compile(id: u32) {
             .map_err(|e| e.to_string())
             .and_then(|src| {
                 dxil_metal::ShaderPipeline::opengl_global()
-                    .and_then(|p| p.compile_opengl(src, s.stage, true))
+                    .and_then(|p| p.compile_opengl(src, s.stage, true).map(|shader| (p, shader)))
                     .map_err(|e| e.to_string())
             });
         match result {
-            Ok(shader) => {
+            Ok((pipeline, shader)) => {
+                // The WGL reader can be separate from the global Direct3D
+                // pipeline. Report the reader that supplied this object.
+                if log::log_enabled!(target: "opengl_shader", log::Level::Debug) {
+                    let stats = pipeline.stats();
+                    log::debug!(target: "opengl_shader",
+                        "GL_SHADER stage={:?} producer={} key={:032x} backend={:?} namespace={} disk_hits={} compiles={}",
+                        shader.stage, shader.producer.as_str(), shader.key, pipeline.backend(),
+                        pipeline.converter_fingerprint(), stats.disk_hits, stats.compiles);
+                }
                 s.compiled = Some((shader, s.source.clone()));
                 s.log.clear();
             }

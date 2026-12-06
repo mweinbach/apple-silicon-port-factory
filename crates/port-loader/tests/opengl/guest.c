@@ -31,6 +31,7 @@ DLL void glTexImage2D(U,int,int,int,int,int,U,U,const void *);
 DLL void glDrawArrays(U,int,int);
 DLL void glDrawElements(U,int,U,const void *);
 DLL void glReadPixels(int,int,int,int,U,U,void *);
+DLL void glPixelStorei(U,int);
 DLL void glBegin(U);
 DLL void glVertex2f(float,float);
 DLL void glColor3f(float,float,float);
@@ -324,6 +325,81 @@ static void dispatch(void) {
     say("WGL_COMPUTE_OK\n");
 }
 
+// Reuse the compute output as a vertex stream. Both shaders declare an
+// implicit location before explicitly reserving slot zero. Check every BGRA
+// byte, including the untouched framebuffer, row padding and skipped rows.
+static void generated_strip(void) {
+    U cs=stage(CS,
+        "layout(local_size_x=2) in;\n"
+        "layout(std430,binding=7) buffer Corners { vec4 data[]; } b;\n"
+        "void main(){uint i=gl_GlobalInvocationID.x; if(i<uint(b.data.length()))\n"
+        " b.data[i]=vec4((i&1u)==0u?-1.0:1.0,(i&2u)==0u?-1.0:1.0,0,1);}\n",1);
+    U compute_program=CreateProgram();
+    AttachShader(compute_program,cs); link_status(compute_program,1); UseProgram(compute_program);
+    U buffers[3],words[84],result[84];
+    for(U i=0;i<84;++i) words[i]=0xdead0000u+i;
+    GenBuffers(3,buffers);
+    BindBuffer(SSBO,buffers[0]); BufferData(SSBO,sizeof(words),words,STATIC);
+    BindBufferRange(SSBO,7,buffers[0],256,64);
+    DispatchCompute(3,1,1);
+    MemoryBarrier(0x201); // vertex attribute array and buffer update
+    GetBufferSubData(SSBO,0,sizeof(result),result); OK();
+    for(U i=0;i<4;++i) {
+        words[64+4*i]=(i&1)?0x3f800000:0xbf800000;
+        words[65+4*i]=(i&2)?0x3f800000:0xbf800000;
+        words[66+4*i]=0; words[67+4*i]=0x3f800000;
+    }
+    for(U i=0;i<84;++i) CHECK(result[i]==words[i]);
+
+    U vs=stage(VS,
+        "in vec2 pos; layout(location=0) in vec4 tint;\n"
+        "noperspective out vec2 uv; layout(location=0) out vec4 color;\n"
+        "void main(){gl_Position=vec4(pos,0,1); uv=pos*0.5+0.5; color=tint;}\n",1);
+    U fs=stage(FS,
+        "noperspective in vec2 uv; layout(location=0) in vec4 color; out vec4 c;\n"
+        "void main(){c=vec4(uv.x<0.5?color.r:0.0,uv.y<0.5?color.g:0.0,color.ba);}\n",1);
+    U p=CreateProgram(),vao;
+    AttachShader(p,vs); AttachShader(p,fs); link_status(p,1); UseProgram(p);
+    DeleteProgram(compute_program); DeleteShader(cs);
+    int pos=GetAttribLocation(p,"pos");
+    CHECK(pos>0 && GetAttribLocation(p,"tint")==0);
+    GenVertexArrays(1,&vao); BindVertexArray(vao);
+    BindBuffer(ARRAY,buffers[0]); VertexAttribPointer(pos,2,0x1406,0,16,(void *)256);
+    EnableVertexAttribArray(pos);
+    const Byte tint[]={17,65,139,221, 17,65,139,221, 17,65,139,221, 17,65,139,221};
+    BindBuffer(ARRAY,buffers[1]); BufferData(ARRAY,sizeof(tint),tint,STATIC);
+    VertexAttribPointer(0,4,U8,1,0,0); EnableVertexAttribArray(0);
+    const Byte ix[]={99,0,1,2,3};
+    BindBuffer(ELEMENT,buffers[2]); BufferData(ELEMENT,sizeof(ix),ix,STATIC);
+    glViewport(4,6,12,10);
+    glClearColor(0,0,0,1); glClear(0x4000);
+    glEnable(0x0c11); glScissor(7,8,20,20);
+    glDrawElements(5,4,U8,(void *)1); OK();
+    glDisable(0x0c11);
+
+    // 35 pixels per row at 8-byte alignment takes 144 bytes.
+    static Byte packed[34][144];
+    for(int j=0;j<34;++j) for(int k=0;k<144;++k) packed[j][k]=0xa5;
+    glPixelStorei(0x0d02,35); glPixelStorei(0x0d03,1);
+    glPixelStorei(0x0d04,2); glPixelStorei(0x0d05,8);
+    glReadPixels(0,0,32,32,0x80e1,U8,packed); OK();
+    for(int j=0;j<34;++j) for(int k=0;k<144;++k) {
+        int x=k/4-2,y=j-1;
+        Byte want=0xa5;
+        if(x>=0 && x<32 && y>=0 && y<32) {
+            int drawn=x>=7 && x<16 && y>=8 && y<16;
+            Byte bgra[]={drawn?139:0,drawn && y<11?65:0,drawn && x<10?17:0,drawn?221:255};
+            want=bgra[k%4];
+        }
+        CHECK(packed[j][k]==want);
+    }
+    glPixelStorei(0x0d02,0); glPixelStorei(0x0d03,0);
+    glPixelStorei(0x0d04,0); glPixelStorei(0x0d05,4);
+    BindVertexArray(0); UseProgram(0); DeleteProgram(p); DeleteShader(vs); DeleteShader(fs);
+    OK();
+    say("WGL_STRIP_OK 84 words and 1024 pixels with packing guards\n");
+}
+
 // CASE selects a control in a fresh process. No test-only entry points in
 // the runtime, no window, and no precompiled shader or Windows binary assets.
 void mainCRTStartup(void) {
@@ -360,6 +436,7 @@ void mainCRTStartup(void) {
     graphics();
 #if CASE != 3
     dispatch();
+    generated_strip();
     fixed();
     say("WGL_REPLAYABLE_OK\n");
 #endif

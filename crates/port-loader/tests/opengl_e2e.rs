@@ -1,12 +1,18 @@
 //! A Windows guest performs all GL assertions after WGL lookup. Each playback
 //! uses a new runner process. Nothing from a previously opened device survives.
 #![cfg(all(target_os = "macos", target_arch = "aarch64", feature = "cli"))]
+#[path = "shader_playback/package.rs"]
+mod package;
+mod shader_playback;
+
 use dxil_metal::{
     manifest::{Manifest, ManifestKind},
     pso_manifest::{export_portable_manifests, PortablePsoManifest, PsoRecipe},
 };
 use port_factory::json_output::{parse_json, JsonValue};
+use shader_playback::Tools;
 use std::{
+    collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
     process::Command,
@@ -39,8 +45,25 @@ fn guest(dir: &Path, case: u8) -> PathBuf {
     exe
 }
 
-fn runner(dir: &Path, exe: &Path, shaders: &str, pso: &str, sealed: bool) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_port-runner"));
+fn runner(dir: &Path, exe: &Path, shaders: &str, pso: &str, cache_only: bool) -> Command {
+    let host = Path::new(env!("CARGO_BIN_EXE_port-runner"));
+    runner_at(host, dir, exe, shaders, pso, cache_only)
+}
+
+fn runner_at(
+    host: &Path,
+    dir: &Path,
+    exe: &Path,
+    shaders: &str,
+    pso: &str,
+    cache_only: bool,
+) -> Command {
+    let tools = if cache_only {
+        Tools::None
+    } else {
+        Tools::Metal
+    };
+    let mut cmd = shader_playback::command(host, tools);
     for (key, _) in std::env::vars_os() {
         if key.to_string_lossy().starts_with("PORT_") || key.to_string_lossy().starts_with("AW2_") {
             cmd.env_remove(key);
@@ -59,6 +82,7 @@ fn runner(dir: &Path, exe: &Path, shaders: &str, pso: &str, sealed: bool) -> Com
         // Only the two explicit preparation runs may create device archives
         // outside the live capture. Do not let launch-time prewarm mask misses.
         .env("PORT_PREWARM_SHADERS", "off")
+        .env("PORT_PSO_HYDRATE", "0")
         .env("PORT_PREWARM_SHADER_THREADS", "1")
         .env("AW2_NO_ACTIVATE", "1")
         .env("PORT_GL_PROGRAMMABLE", "1")
@@ -78,7 +102,7 @@ fn runner(dir: &Path, exe: &Path, shaders: &str, pso: &str, sealed: bool) -> Com
         .env("METAL_IRCONVERTER_DYLIB", dir.join("absent"))
         .env("MTL_DEBUG_LAYER", "1")
         .env("RUST_LOG", "info");
-    if sealed {
+    if cache_only {
         cmd.env("PORT_SHADER_BACKEND", "cache-only")
             .env("PORT_SHADERD", dir.join("absent"))
             .env("HOME", dir.join("home"))
@@ -108,21 +132,63 @@ fn run(mut cmd: Command, markers: &[&str]) -> String {
             cmd.get_args()
         );
     }
-    for line in text
-        .lines()
-        .filter(|s| s.contains("WGL_") || s.contains("Metal API Validation Enabled"))
-    {
+    shader_playback::check_metal(&text);
+    for line in text.lines().filter(|s| s.contains("WGL_")) {
         eprintln!("{line}");
     }
     String::from_utf8_lossy(&result.stdout).into_owned()
 }
 
+// A WGL-only reader owns its own counters. Match its actual successful
+// loads to every original guest request, even when the global Direct3D
+// stage cache in the boot report was never initialized.
+fn verify_gl_loads(log: &str, manifest: &Manifest) {
+    let mut namespace = None;
+    let mut loads = BTreeSet::new();
+    let mut disk_hits = 0;
+    for line in log
+        .lines()
+        .filter_map(|l| l.split_once(" GL_SHADER ").map(|(_, r)| r))
+    {
+        let field = |prefix: &str| {
+            line.split_whitespace()
+                .find_map(|w| w.strip_prefix(prefix))
+                .unwrap()
+        };
+        assert_eq!(field("producer="), "naga", "{line}");
+        assert_eq!(field("backend="), "CacheOnly", "{line}");
+        assert_eq!(field("compiles="), "0", "{line}");
+        let ns = field("namespace=");
+        assert_eq!(*namespace.get_or_insert(ns), ns);
+        disk_hits = field("disk_hits=").parse::<usize>().unwrap();
+        loads.insert((field("stage=").to_owned(), field("key=").to_owned()));
+    }
+    let namespace = namespace.unwrap_or_else(|| panic!("missing GL stage loads\n{log}"));
+    let expected = manifest
+        .entries
+        .iter()
+        .map(|e| {
+            let stage = e.expected_stage.unwrap();
+            let key =
+                dxil_metal::spirv_metal::opengl::request_key(namespace, e.dxil_hash, stage, true);
+            (format!("{stage:?}"), format!("{key:032x}"))
+        })
+        .collect::<BTreeSet<_>>();
+    assert_eq!(loads, expected);
+    assert!(disk_hits >= expected.len());
+    eprintln!(
+        "WGL loaded {} original Naga stages in {namespace}, {disk_hits} disk hits, zero compiles",
+        loads.len()
+    );
+}
+
 #[test]
-#[ignore = "requires an Apple Metal 4 device, Xcode Metal tools and zig cc"]
+#[ignore = "requires a macOS 27 Metal 4 device, Xcode Metal tools, codesign and zig cc"]
 fn programmable_wgl_guest_and_sealed_replay() {
     let root = std::env::temp_dir().join(format!("wgl-guest-{}", std::process::id()));
     let dir = root.as_path();
     fs::create_dir(dir).unwrap();
+    shader_playback::verify_sandbox(dir);
     for sub in [
         "drive",
         "logs",
@@ -154,6 +220,7 @@ fn programmable_wgl_guest_and_sealed_replay() {
     let proof = [
         "WGL_DRAW_OK",
         "WGL_COMPUTE_OK",
+        "WGL_STRIP_OK",
         "WGL_FIXED_OK",
         "WGL_REPLAYABLE_OK",
     ];
@@ -165,7 +232,7 @@ fn programmable_wgl_guest_and_sealed_replay() {
     let links = dir.join("portable-recipes");
     assert_eq!(
         Manifest::export_portable(&[stages], &sources).unwrap(),
-        (5, 5)
+        (8, 8)
     );
     let manifest = Manifest::load_strict(&sources).unwrap();
     for e in &manifest.entries {
@@ -176,10 +243,10 @@ fn programmable_wgl_guest_and_sealed_replay() {
             .starts_with(b"#version 450 core\n"));
     }
     let export = export_portable_manifests(&[recipes], &links).unwrap();
-    assert_eq!(export.recipes_written, 3);
-    assert_eq!(export.blobs_copied, 4);
+    assert_eq!(export.recipes_written, 5);
+    assert_eq!(export.blobs_copied, 7);
     let portable = PortablePsoManifest::load(&links).unwrap();
-    assert_eq!(portable.inspect(true).opengl, 3);
+    assert_eq!(portable.inspect(true).opengl, 5);
     for e in &portable.entries {
         let PsoRecipe::OpenGl { state } = &e.recipe else {
             panic!("unexpected recipe")
@@ -192,8 +259,8 @@ fn programmable_wgl_guest_and_sealed_replay() {
             );
         }
     }
-    let prepare = |pso: &str, sealed: bool, include_stages: bool| {
-        let mut cmd = runner(dir, &exe, "rebuilt", pso, sealed);
+    let prepare = |pso: &str, cache_only: bool, include_stages: bool| {
+        let mut cmd = runner(dir, &exe, "rebuilt", pso, cache_only);
         cmd.env("PORT_PSO_MANIFEST", &links).args([
             "--prewarm-shaders",
             "--verify-pso-cache",
@@ -214,13 +281,13 @@ fn programmable_wgl_guest_and_sealed_replay() {
             "{out}"
         );
         for (field, count) in [
-            ("pso_total", 3),
-            ("pso_hits", 3),
+            ("pso_total", 5),
+            ("pso_hits", 5),
             ("pso_misses", 0),
             ("compiles", 0),
             ("tier1_compiles", 0),
             ("tier1_misses", 0),
-            ("tier1_hits", if include_stages { 5 } else { 0 }),
+            ("tier1_hits", if include_stages { 8 } else { 0 }),
         ] {
             assert_eq!(
                 verify.get(field).and_then(JsonValue::as_u64),
@@ -230,10 +297,25 @@ fn programmable_wgl_guest_and_sealed_replay() {
         }
         assert_eq!(
             data.get("tier1_new_compiles").and_then(JsonValue::as_u64),
-            Some(if sealed { 0 } else { 5 }),
+            Some(if cache_only { 0 } else { 8 }),
             "{out}"
         );
-        eprintln!("{pso} verification {}", verify.to_json_compact());
+        assert_eq!(
+            verify.get("archive_hits").and_then(JsonValue::as_u64),
+            Some(5),
+            "{out}"
+        );
+        assert_eq!(
+            verify.get("memory_hits").and_then(JsonValue::as_u64),
+            Some(0),
+            "{out}"
+        );
+        eprintln!("{pso} verified five archived pipelines");
+        data.get("shader_namespace")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_owned()
     };
     prepare("offline-pso", false, true);
     run(
@@ -243,10 +325,131 @@ fn programmable_wgl_guest_and_sealed_replay() {
     let mut cold = runner(dir, &guest(dir, 3), "rebuilt", "cold", true);
     cold.env("PORT_PSO_MANIFEST", &links);
     run(cold, &["WGL_ARCHIVE_MISS_OK"]);
-    prepare("destination", true, false);
-    run(
-        runner(dir, &guest(dir, 4), "rebuilt", "destination", true),
-        &proof,
+    let namespace = prepare("destination", true, false);
+    let replay = guest(dir, 4);
+    let play = |mut cmd: Command, file: &str| {
+        let report = dir.join(file);
+        let logs = report.with_extension("logs");
+        fs::create_dir(&logs).unwrap();
+        cmd.arg("--report-json")
+            .arg(&report)
+            .env("PORT_LOG_DIR", &logs)
+            .env("RUST_LOG", "info,opengl_shader=debug");
+        run(cmd, &proof);
+        verify_gl_loads(
+            &fs::read_to_string(logs.join("port-runner.log")).unwrap(),
+            &manifest,
+        );
+        shader_playback::verify_playback(&report, 0, 5);
+    };
+    play(
+        runner(dir, &replay, "rebuilt", "destination", true),
+        "playback.json",
+    );
+
+    // This independent replay gets the capture's original namespace and
+    // device cache. No prewarm ran against either of these directories.
+    let mut live = runner(dir, &replay, "live", "live-pso", true);
+    live.env_remove("PORT_SHADER_COMPILER");
+    play(live, "capture-playback.json");
+
+    // Package only the portable inputs and their exact compiled libraries.
+    // The player must discover these after relocation and prepare its own
+    // device archive without access to the build tools or the loose caches.
+    let root = dir.join("package");
+    fs::create_dir(&root).unwrap();
+    Manifest::export_portable(&[sources], &root.join("manifest")).unwrap();
+    export_portable_manifests(&[links], &root.join(dxil_metal::precompiled::RECIPES)).unwrap();
+    let rebuilt = dir.join("rebuilt");
+    let cache = dxil_metal::ShaderCache::new(
+        dxil_metal::CacheConfig {
+            disk_dir: Some(rebuilt.clone()),
+            memory_limit_bytes: 0,
+        },
+        &namespace,
+    );
+    let mut files = Vec::new();
+    for e in &manifest.entries {
+        let key = dxil_metal::spirv_metal::opengl::request_key(
+            &namespace,
+            e.dxil_hash,
+            e.expected_stage.unwrap(),
+            true,
+        );
+        let source = cache.entry_path(key).unwrap();
+        let rel = source.strip_prefix(&rebuilt).unwrap().to_owned();
+        let dest = root.join(&rel);
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        fs::copy(source, dest).unwrap();
+        files.push(rel);
+    }
+    let signed = package::sign(
+        dir,
+        &root,
+        replay.file_name().unwrap().to_str().unwrap(),
+        &namespace,
+        manifest.entries.len(),
+        portable.entries.len(),
+    );
+    let home = dir.join("player-home");
+    fs::create_dir(&home).unwrap();
+    let player = || {
+        let mut cmd = runner_at(&signed.exe, dir, &replay, "unused", "unused", true);
+        for key in [
+            "PORT_SHADER_COMPILER",
+            "PORT_SHADER_BACKEND",
+            "PORT_SHADER_TARGET",
+            "PORT_SHADER_CACHE",
+            "PORT_PSO_CACHE",
+            "PORT_SHADER_MANIFEST",
+            "PORT_PSO_MANIFEST",
+        ] {
+            cmd.env_remove(key);
+        }
+        cmd.env("PORT_REQUIRED_SHADER_NAMESPACE", &namespace)
+            .env("HOME", &home)
+            .env("CFFIXED_USER_HOME", &home)
+            .env("XDG_CACHE_HOME", home.join("cache"));
+        cmd
+    };
+    let mut bake = player();
+    bake.args([
+        "--prewarm-shaders",
+        "--verify-pso-cache",
+        "--prewarm-jobs",
+        "1",
+        "--json",
+    ]);
+    let json = run(bake, &[]);
+    let stats = port_factory::pso_prewarm::parse_runner_prewarm_json(&json).unwrap();
+    assert_eq!(stats.shader_namespace, namespace);
+    assert_eq!(stats.shader_backend, "cache-only");
+    assert_eq!(stats.tier1_new_compiles, 0);
+    assert!(stats.verify_passed, "{json}");
+    assert_eq!(stats.verify_tier1_total, 8);
+    assert_eq!(stats.verify_tier1_compiles, 0);
+    assert_eq!(stats.verify_pso_total, 5);
+    assert_eq!(stats.verify_archive_hits, 5);
+    assert_eq!(stats.verify_compiles, 0);
+    play(player(), "signed-playback.json");
+    signed.verify();
+
+    // A warm archive cannot authorize a missing signed stage.
+    fs::remove_file(signed.cache.join(&files[0])).unwrap();
+    let out = player()
+        .args(["--verify-pso-cache", "--json"])
+        .output()
+        .unwrap();
+    let error = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.status.code(), Some(1), "{error}");
+    assert!(error.contains("precompiled shader bundle"), "{error}");
+    assert!(
+        error.contains(files[0].file_name().unwrap().to_str().unwrap()),
+        "{error}"
     );
     fs::remove_dir_all(dir).unwrap();
 }

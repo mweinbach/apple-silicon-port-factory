@@ -852,7 +852,14 @@ impl GlContext {
             hdc,
             _layer_plane: layer_plane,
             pixel_format,
-            programmable: super::programmable::opted_in().then(Default::default),
+            programmable: super::programmable::opted_in().then(|| {
+                // A WGL-only process never creates the D3D device that would
+                // otherwise register the final device archive flush.
+                crate::process::register_exit_hook(
+                    d3d12_metal::metal::pipeline::flush_pso_cache_if_initialized,
+                );
+                Default::default()
+            }),
             shared: Arc::new(Mutex::new(SharedObjects::new())),
             error: GL_NO_ERROR,
             swap_interval: 1,
