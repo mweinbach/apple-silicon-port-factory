@@ -40,6 +40,32 @@ fn compare_distinct_files() {
     let invalid = dir.join("invalid.pfd");
     fs::write(&invalid, b"incomplete").unwrap();
 
+    // A reference mismatch must not suppress the independent no-pass control.
+    let unoptimized = |input: &Path, status| {
+        super::json_report(
+            isolated(env!("CARGO_BIN_EXE_d3d12-replay"), &dir)
+                .arg("--dispatch")
+                .arg(input)
+                .arg("--native-unoptimized"),
+            status,
+        )
+    };
+    let clean = unoptimized(&file, "match");
+    let wrong = unoptimized(&different, "mismatch");
+    assert_eq!(clean["mode"], "native-unoptimized");
+    assert_eq!(clean["candidate_artifact"]["producer"], "native-dxil");
+    assert_eq!(clean["candidate_artifact"], wrong["candidate_artifact"]);
+    for side in ["recorded", "candidate"] {
+        assert_eq!(wrong[side]["total_mismatches"], 1);
+    }
+    let denied = super::json_report(
+        super::cli(&dir, &file).arg("--native-unoptimized"),
+        "error",
+    );
+    assert_eq!(denied["recorded"]["matched"], true);
+    assert!(denied["candidate_artifact"].is_null());
+    assert!(denied["error"].as_str().unwrap().contains("cache-only"));
+
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/check_dispatches.py");
     let bin = Path::new(env!("CARGO_BIN_EXE_d3d12-replay"))
         .parent()
@@ -67,6 +93,10 @@ fn compare_distinct_files() {
     assert_eq!(success["distinct"], 1);
     assert_eq!(success["counts"], json!({"match": 1}));
     assert_eq!(success["captures"][0]["miss_verified"], true);
+    assert_ne!(
+        success["captures"][0]["artifact"]["key"],
+        clean["candidate_artifact"]["key"]
+    );
 
     // A failed import and a completed mismatch must both survive a later match.
     let all = check("mixed", &[&invalid, &different, &file], 1);

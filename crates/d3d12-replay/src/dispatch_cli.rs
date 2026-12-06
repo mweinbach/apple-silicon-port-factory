@@ -10,6 +10,7 @@ enum Mode {
     Inspect,
     Recorded,
     Native,
+    Unoptimized,
     Linear,
     Library(String, String),
 }
@@ -20,6 +21,7 @@ impl Mode {
             Self::Inspect => "inspect",
             Self::Recorded => "recorded",
             Self::Native => "native",
+            Self::Unoptimized => "native-unoptimized",
             Self::Linear => "linear-msc",
             Self::Library(..) => "metallib",
         }
@@ -38,6 +40,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             "--inspect" if selected.is_none() => selected = Some(Mode::Inspect),
             "--linear-msc" if selected.is_none() => selected = Some(Mode::Linear),
             "--native" if selected.is_none() => selected = Some(Mode::Native),
+            "--native-unoptimized" if selected.is_none() => selected = Some(Mode::Unoptimized),
             "--metallib" if library.is_none() => {
                 library = Some(args.next().context("--metallib needs a file")?)
             }
@@ -91,9 +94,9 @@ fn execute(file: &str, mode: Mode, output: &mut Report) -> Result<()> {
         }
         return Ok(());
     }
-    let native = matches!(mode, Mode::Native);
+    let native = matches!(mode, Mode::Native | Mode::Unoptimized);
     let guarded = s.requires_guarded_replay();
-    if guarded && !native {
+    if guarded && !matches!(mode, Mode::Native) {
         bail!("this snapshot requires --native for guarded replay against captured GPU bytes");
     }
     let device = d3d12_metal::metal::device().context("no Metal 4 device")?;
@@ -117,8 +120,10 @@ fn execute(file: &str, mode: Mode, output: &mut Report) -> Result<()> {
     }
     match mode {
         Mode::Recorded => Ok(()),
-        Mode::Native | Mode::Linear => {
-            let shader = if native {
+        Mode::Native | Mode::Unoptimized | Mode::Linear => {
+            let shader = if matches!(mode, Mode::Unoptimized) {
+                d3d12_replay::measure::unoptimized_control(&s)
+            } else if native {
                 runner.compile_native()
             } else {
                 runner.compile_linear_msc()

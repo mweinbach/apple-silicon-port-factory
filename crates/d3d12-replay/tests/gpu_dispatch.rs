@@ -356,6 +356,7 @@ fn dispatch_json_distinguishes_invalid_input_from_invalid_arguments() {
     for (args, mode) in [
         (&[][..], "recorded"),
         (&["--native"], "native"),
+        (&["--native-unoptimized"], "native-unoptimized"),
         (&["--linear-msc"], "linear-msc"),
         (&["--entry", "main", "--metallib", "/dev/null"], "metallib"),
     ] {
@@ -370,6 +371,8 @@ fn dispatch_json_distinguishes_invalid_input_from_invalid_arguments() {
         &["--inspect"][..],
         &["--json"],
         &["--native", "--linear-msc"],
+        &["--native", "--native-unoptimized"],
+        &["--native-unoptimized", "--native-unoptimized"],
         &["--entry", "main"],
         &["--native", "--metallib", "/dev/null", "--entry", "main"],
     ] {

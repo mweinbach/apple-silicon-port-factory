@@ -83,6 +83,18 @@ pub struct Report {
     pub cautions: Vec<String>,
 }
 
+/// Compile the private, non-persistent, no-pass control used in measurements,
+/// even when a strict mismatch would disqualify timing. Guarded captures
+/// authorize only the original production artifact.
+pub fn unoptimized_control(
+    snapshot: &Snapshot,
+) -> Result<std::sync::Arc<dxil_metal::CompiledShader>, String> {
+    if snapshot.requires_guarded_replay() {
+        return Err("guarded replay requires the exact native artifact".into());
+    }
+    Candidate::unoptimized(snapshot).map(|candidate| candidate.shader)
+}
+
 /// Measure the recorded library, a second run of that same PSO (A/A), strict
 /// native, no optional native passes, optionally linear MSC, and a copy control.
 /// Setup errors return Err. Once a report exists, operational failures and

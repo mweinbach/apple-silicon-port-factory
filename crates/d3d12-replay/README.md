@@ -155,6 +155,14 @@ Guarded replay requires `--native` and sets `recorded_skipped` when it skips
 the original library. On ordinary inputs a completed reference mismatch
 still permits an independent native comparison. Both outcomes are retained.
 
+For an ordinary input, run `--dispatch <file> --native-unoptimized --json`
+in a separate in-process build to isolate optional DXIL passes. This uses
+the measurement tool's private key and never publishes the control to the
+production cache. It checks every byte even after a recorded mismatch.
+Guarded recordings still require the exact `--native` artifact. Cache-only
+players and helper backends refuse to compile the control. A matching
+control cannot turn a production mismatch into a passing comparison.
+
 To compare multiple trusted captures, use
 [`check_dispatches.py`](../../scripts/check_dispatches.py) on macOS with
 Python 3 and the Metal tools. Each distinct SHA-256 gets its own native

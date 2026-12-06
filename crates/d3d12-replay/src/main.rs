@@ -25,7 +25,7 @@ const USAGE: &str = "\
 usage: d3d12-replay <trace> [modes] [options]
        d3d12-replay --generate <name> --out <file>
        d3d12-replay --dispatch <snapshot> --inspect
-       d3d12-replay --dispatch <snapshot> [--linear-msc | --native | --metallib <file> --entry <name>] [--json]
+       d3d12-replay --dispatch <snapshot> [--linear-msc | --native | --native-unoptimized | --metallib <file> --entry <name>] [--json]
        d3d12-replay --measure-dispatch <snapshot> [--linear-msc] [--warmup N] [--trials N] [--seed N] [--label TEXT]
 
 dispatch snapshots:
@@ -33,6 +33,7 @@ dispatch snapshots:
   --inspect             validate and print the snapshot without GPU execution
   --linear-msc          also compile the original DXIL with automatic linear bindings
   --native              run strict native DXIL with checked bindings. Guarded snapshots skip recorded replay
+  --native-unoptimized  compare the original DXIL with optional passes off (in-process, ordinary inputs)
   --metallib <file>     also run a compatible candidate with --entry (no function constants)
   --json                emit one dispatch comparison report, including mismatches and execution errors
   --measure-dispatch    paired Metal GPU replay of recorded, strict native and no-pass native
