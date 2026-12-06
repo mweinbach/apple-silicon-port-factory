@@ -2083,6 +2083,7 @@ pub(super) struct StubAddrs {
 
 /// Decoded, analysed block (everything [`Tr`] needs besides the stubs and the emission
 /// mode): shared by the JIT and AOT builds so both translate a block identically.
+#[derive(Clone)]
 pub(in crate::emu) struct Prep {
     pub(in crate::emu) ops: [FastOp; BLK_MAX_INSNS],
     /// Translated prefix length (supported ops).

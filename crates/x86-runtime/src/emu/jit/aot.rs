@@ -60,7 +60,7 @@ pub(in crate::emu) struct AotReloc {
 /// One block translated in AOT emission mode (word positions are block-relative).
 pub(in crate::emu) struct AotBlock {
     /// Build-time accounting only. No mutable counters in executable code.
-    pub opt: OptStats,
+    pub opt: OptStats<u8>,
     pub words: Vec<u32>,
     /// Words on the main path.
     pub main: u32,
@@ -320,7 +320,7 @@ unsafe fn aot_translate_rec(
     // Light accounting only charged the final block before joining. Earlier
     // operations cannot side-exit. Full accounting charges every original slot.
     if opt.joins != 0 && budget_light_enabled() {
-        tr.budget_len -= opt.forward_slots;
+        tr.budget_len -= usize::from(opt.forward_slots);
     }
     if record_spans {
         tr.pc_map = Some(Vec::with_capacity(p.k + 8));

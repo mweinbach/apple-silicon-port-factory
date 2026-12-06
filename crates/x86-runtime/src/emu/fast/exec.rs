@@ -82,7 +82,7 @@ impl Cpu {
 
     /// Direct `cmp`/`test` flag update for fused `K_CMPJ_*` ops (avoids general 9-way `alu` match).
     #[inline(always)]
-    fn cmp_or_test(&mut self, sub: u8, a: u64, b: u64, w: u32) {
+    pub(in crate::emu) fn cmp_or_test(&mut self, sub: u8, a: u64, b: u64, w: u32) {
         if sub == A_CMP {
             let _ = self.update_flags_sub(a, b, w);
         } else {
@@ -91,7 +91,7 @@ impl Cpu {
     }
 
     #[inline(always)]
-    pub(super) fn eval_cc_u8(&self, cc: u8) -> bool {
+    pub(in crate::emu) fn eval_cc_u8(&self, cc: u8) -> bool {
         match cc & 0x3F {
             1 => self.of,
             2 => !self.of,

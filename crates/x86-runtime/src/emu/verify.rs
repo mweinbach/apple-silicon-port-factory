@@ -2196,7 +2196,7 @@ mod tests {
             0x83, 0xc0, 0x02,             // add eax, 2 (wrap to 1)
             0x89, 0xc2,                   // mov edx, eax
             0xeb, 0x01, 0xcc,             // jmp last
-            0x01, 0xca,                   // add edx, ecx (nonconstant input)
+            0x89, 0xca,                   // mov edx, ecx (kills the previous copy)
             0x85, 0xd2,                   // test edx, edx
             0x74, 0x01,                   // jz second_ret
             0xc3, 0xc3,

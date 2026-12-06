@@ -2,7 +2,7 @@
 //! jumps keep their original slot (IP, length and budget) but emit no transfer.
 //! No guest memory access, call, fault or flag user is moved across an edge.
 
-use super::cache::{prep_block_with, Prep};
+use super::cache::{prep_block_with, resolved_host, Prep, RESOLVE_REC};
 use super::translate::{op_flags, Term};
 use super::{budget_backedge_enabled, A_ADD, A_AND, A_CMP, A_OR, A_SUB, A_TEST, A_XOR, FALL};
 use crate::emu::fast::{self, FastOp};
@@ -13,22 +13,25 @@ const MAX_BLOCKS: usize = 4;
 const MAX_CLONED_OPS: usize = 12;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(in crate::emu) struct OptStats {
-    pub regions: usize,
-    pub joins: usize,
+pub(in crate::emu) struct OptStats<T = usize> {
+    pub regions: T,
+    pub joins: T,
     /// Guest slots in forward-only predecessors, uncharged in light-budget mode.
-    pub forward_slots: usize,
-    pub folded: usize,
-    pub removed: usize,
+    pub forward_slots: T,
+    pub folded: T,
+    pub removed: T,
+    pub branches: T,
 }
 
+// Only six bytes per translated block, even when millions are waiting for assembly.
 impl OptStats {
-    pub(in crate::emu) fn add(&mut self, b: Self) {
-        self.regions += b.regions;
-        self.joins += b.joins;
-        self.forward_slots += b.forward_slots;
-        self.folded += b.folded;
-        self.removed += b.removed;
+    pub(in crate::emu) fn add(&mut self, b: OptStats<u8>) {
+        self.regions += usize::from(b.regions);
+        self.joins += usize::from(b.joins);
+        self.forward_slots += usize::from(b.forward_slots);
+        self.folded += usize::from(b.folded);
+        self.removed += usize::from(b.removed);
+        self.branches += usize::from(b.branches);
     }
 }
 
@@ -73,7 +76,7 @@ unsafe fn join(
     p: &mut Prep,
     text: &[(usize, usize)],
     factory: &mut iced_x86::InstructionInfoFactory,
-    stats: &mut OptStats,
+    stats: &mut OptStats<u8>,
 ) {
     if !budget_backedge_enabled()
         || p.host
@@ -92,6 +95,10 @@ unsafe fn join(
         return;
     };
     let max_len = BLK_MAX_INSNS.min(p.k + MAX_CLONED_OPS);
+    // An unprofitable speculative tail must not introduce dependencies on host
+    // hooks that the final region never consults.
+    let assumption_count = || RESOLVE_REC.with(|r| r.borrow().as_ref().map_or(0, Vec::len));
+    let mut accepted = assumption_count();
     for _ in 1..MAX_BLOCKS {
         let Term::Jmp(t) = p.term else { break };
         // A forward edge has no budget exit. Backward edges, overlaps and wraps
@@ -122,18 +129,58 @@ unsafe fn join(
         {
             break;
         }
-        p.ops[p.k - 1].kind = fast::K_NOP;
-        p.ops[p.k..p.k + q.k].copy_from_slice(&q.ops[..q.k]);
-        p.wr[p.k..p.k + q.k].copy_from_slice(&q.wr[..q.k]);
-        stats.forward_slots = p.k;
-        p.k += q.k;
-        p.term = q.term;
-        p.target_host = q.target_host;
-        p.edge = q.edge;
-        p.live_out = q.live_out;
+        // Share conditional backedges by default. A small tail which closes a
+        // simplified loop at its own entry saves a taken branch on every trip.
+        // Interior entries still link to the shared tail, bounding duplication
+        // to one additional copy per loop header.
+        let closes_loop = matches!(q.term, Term::Jcc { target, .. } if target == root)
+            && stats.removed != 0
+            && q.k <= 4;
+        if !closes_loop && matches!(q.term, Term::Jcc { target, .. } if target <= t) {
+            break;
+        }
+        let mut candidate = p.clone();
+        candidate.ops[p.k - 1].kind = fast::K_NOP;
+        candidate.ops[p.k..p.k + q.k].copy_from_slice(&q.ops[..q.k]);
+        candidate.wr[p.k..p.k + q.k].copy_from_slice(&q.wr[..q.k]);
+        candidate.k += q.k;
+        candidate.term = q.term;
+        candidate.target_host = q.target_host;
+        candidate.edge = q.edge;
+        candidate.live_out = q.live_out;
+        let mut delta = OptStats::default();
+        simplify_runs(&mut candidate, &mut delta);
+
+        // Charge a second link for Jcc and a return dispatch for RET. Permit a
+        // short jump trampoline, otherwise require useful work to disappear.
+        let extra = match q.term {
+            Term::Jmp(_) => 0,
+            Term::Jcc { .. } => 1,
+            _ => 2,
+        };
+        let cloned = q.ops[..q.k - 1]
+            .iter()
+            .filter(|op| op.kind != fast::K_NOP)
+            .count();
+        if !closes_loop
+            && (cloned + extra > usize::from(delta.removed) + 2
+                || (delta.removed == 0 && (extra != 0 || cloned > 1)))
+        {
+            break;
+        }
+        stats.forward_slots = p.k as u8;
+        stats.removed += delta.removed;
+        stats.folded += delta.folded;
         stats.joins += 1;
+        *p = candidate;
+        accepted = assumption_count();
     }
-    stats.regions = usize::from(stats.joins != 0);
+    RESOLVE_REC.with(|r| {
+        if let Some(a) = r.borrow_mut().as_mut() {
+            a.truncate(accepted);
+        }
+    });
+    stats.regions = u8::from(stats.joins != 0);
 }
 
 fn mask(w: u8) -> u64 {
@@ -189,13 +236,12 @@ fn result(op: &FastOp, known: &[Option<u64>; 16]) -> Option<u64> {
 /// A register-only run is bounded by fully observable state on both sides. First
 /// prove flag kills, then fold cheap constants and remove overwritten definitions.
 /// A 32-bit write zeroes the high half, so even MOV r32,r32 cannot just disappear.
-fn simplify(ops: &mut [FastOp], wr: &mut [u16], stats: &mut OptStats) {
+fn simplify(ops: &mut [FastOp], wr: &mut [u16], mut live: u8, stats: &mut OptStats<u8>) {
     use fast::*;
     if ops.len() < 2 {
         return;
     }
     let mut flags_needed = [true; BLK_MAX_INSNS];
-    let mut live = FALL;
     for (i, op) in ops.iter().enumerate().rev() {
         let (reads, kills) = op_flags(op);
         flags_needed[i] = live & kills != 0;
@@ -242,21 +288,98 @@ fn simplify(ops: &mut [FastOp], wr: &mut [u16], stats: &mut OptStats) {
     }
 }
 
+fn simplify_runs(p: &mut Prep, stats: &mut OptStats<u8>) {
+    let mut start = 0;
+    for i in 0..=p.k {
+        if i == p.k || !pure(&p.ops[i]) {
+            // At an unconditional forward transfer, use the liveness proof already
+            // used by the emitter. Keep all flags observable at unsupported operations,
+            // conditional edges, faults, host calls and possible budget exits.
+            let live = if i + 1 == p.k
+                && !p.target_host
+                && matches!(p.term, Term::Jmp(t) if t > p.ops[0].ip)
+            {
+                p.live_out
+            } else {
+                FALL
+            };
+            simplify(&mut p.ops[start..i], &mut p.wr[start..i], live, stats);
+            start = i + 1;
+        }
+    }
+}
+
+/// Fold only proven forward conditional transfers. Keep the original compare if
+/// the selected successor observes its flags. No successor bytes are speculated here.
+unsafe fn fold_branch(bc: *mut BlockCache, p: &mut Prep, stats: &mut OptStats<u8>) {
+    use fast::*;
+    let Term::Jcc {
+        cc, target, fall, ..
+    } = p.term
+    else {
+        return;
+    };
+    if p.k < 2 || p.host || p.target_host || target <= p.ops[0].ip || !(1..=16).contains(&cc) {
+        return;
+    }
+    let cmp = p.ops[p.k - 2];
+    if !matches!(cmp.kind, K_CMPJ_RR | K_CMPJ_RI) || !pure(&cmp) {
+        return;
+    }
+    let mut known = [None; 16];
+    for op in p.ops[..p.k - 2].iter().rev().take_while(|op| pure(op)) {
+        // Read only the last definition of each operand. The constant pass has
+        // already reduced cheap derived constants to MOV-immediate operations.
+        if writes(op) && known[op.r0 as usize].is_none() {
+            known[op.r0 as usize] = Some((op.kind == K_MOV_RI).then_some(op.imm));
+        }
+    }
+    let a = known[cmp.r0 as usize].flatten();
+    let b = if cmp.kind == K_CMPJ_RR {
+        known[cmp.r1 as usize].flatten()
+    } else {
+        Some(cmp.imm)
+    };
+    let sub = cmp.x & 63;
+    let (a, b) = match (a, b) {
+        (Some(a), Some(b)) => (a, b),
+        _ if sub == A_CMP && cmp.kind == K_CMPJ_RR && cmp.r0 == cmp.r1 => (0, 0),
+        _ if sub == A_TEST && (a == Some(0) || b == Some(0)) => (0, 0),
+        _ => return,
+    };
+    // Share the interpreter's flag and condition definitions, including parity.
+    let mut cpu = crate::emu::Cpu::new_zeroed();
+    let m = mask(cmp.w);
+    cpu.cmp_or_test(sub, a & m, b & m, u32::from(cmp.w));
+    let taken = cpu.eval_cc_u8(cc);
+    let dst = if taken { target } else { fall };
+    if dst == 0 || super::is_chkstk(dst) || resolved_host(bc, dst) {
+        return;
+    }
+    let edge = usize::from(!taken);
+    p.live_out = p.edge.live[edge];
+    p.edge.live = [p.live_out; 2];
+    p.edge.kill = [p.edge.kill[edge]; 2];
+    p.term = Term::Jmp(dst);
+    p.ops[p.k - 1].kind = K_JMP;
+    p.ops[p.k - 1].imm = dst;
+    if p.live_out == 0 {
+        p.ops[p.k - 2].kind = K_NOP;
+        stats.removed += 1;
+    }
+    stats.branches += 1;
+}
+
 pub(super) unsafe fn optimize(
     bc: *mut BlockCache,
     p: &mut Prep,
     text: &[(usize, usize)],
     factory: &mut iced_x86::InstructionInfoFactory,
-) -> OptStats {
+) -> OptStats<u8> {
     let mut stats = OptStats::default();
+    simplify_runs(p, &mut stats);
     join(bc, p, text, factory, &mut stats);
-    let mut start = 0;
-    for i in 0..=p.k {
-        if i == p.k || !pure(&p.ops[i]) {
-            simplify(&mut p.ops[start..i], &mut p.wr[start..i], &mut stats);
-            start = i + 1;
-        }
-    }
+    fold_branch(bc, p, &mut stats);
     stats
 }
 
@@ -307,7 +430,9 @@ mod tests {
                     fast::exec(&mut a, op);
                 }
             }
-            simplify(ops, &mut [0; BLK_MAX_INSNS], &mut stats);
+            let mut delta = OptStats::default();
+            simplify(ops, &mut [0; BLK_MAX_INSNS], FALL, &mut delta);
+            stats.add(delta);
             for op in ops {
                 unsafe {
                     fast::exec(&mut b, op);
@@ -321,7 +446,7 @@ mod tests {
         assert!(stats.folded > 1000 && stats.removed > 1000, "{stats:?}");
     }
 
-    fn build(bytes: &[u8], len: usize, budget: bool) -> (Prep, OptStats) {
+    fn build(bytes: &[u8], len: usize, budget: bool) -> (Prep, OptStats<u8>) {
         let mut mem = [0xccu8; 1024];
         mem[..bytes.len()].copy_from_slice(bytes);
         let ip = mem.as_ptr() as usize;
@@ -335,6 +460,72 @@ mod tests {
         let stats = unsafe { optimize(&mut *bc, &mut p, &[(ip, ip + len)], &mut f) };
         jit::test_set_knobs(TestKnobs::NONE);
         (p, stats)
+    }
+
+    #[test]
+    fn constant_condition_folding_keeps_both_edge_semantics() {
+        // MOV eax, a / CMP eax, b / Jcc +1 / RET / RET. Check all predicates
+        // against independent arithmetic, including signed overflow and parity.
+        for (a, b) in [
+            (0u32, 0u32),
+            (0, 1),
+            (0x8000_0000, 1),
+            (0x7fff_ffff, 0xffff_ffff),
+            (3, 1),
+        ] {
+            let d = a.wrapping_sub(b);
+            let c = a < b;
+            let z = d == 0;
+            let s = d >> 31 != 0;
+            let o = ((a ^ b) & (a ^ d)) >> 31 != 0;
+            let even = (d as u8).count_ones() & 1 == 0;
+            for (cc, taken) in [
+                o,
+                !o,
+                c,
+                !c,
+                z,
+                !z,
+                c || z,
+                !c && !z,
+                s,
+                !s,
+                even,
+                !even,
+                s != o,
+                s == o,
+                z || s != o,
+                !z && s == o,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let mut code = vec![0xb8];
+                code.extend(a.to_le_bytes());
+                code.push(0x3d);
+                code.extend(b.to_le_bytes());
+                code.extend([0x70 + cc as u8, 1, 0xc3, 0xc3]);
+                let (p, stats) = build(&code, 1024, true);
+                assert_eq!(stats.branches, 1, "{code:x?}");
+                let expected = p.ops[0].ip + 12 + u64::from(taken);
+                assert!(matches!(p.term, Term::Jmp(t) if t == expected), "{code:x?}");
+            }
+        }
+        let (p, stats) = build(&[0x48, 0x39, 0xc9, 0x75, 1, 0xc3, 0xc3], 1024, true);
+        assert_eq!(stats.branches, 1);
+        assert!(matches!(p.term, Term::Jmp(t) if t==p.ops[0].ip+5));
+        for code in [
+            &[0x85, 0xc9, 0x74, 1, 0xc3, 0xc3][..], // unknown input
+            &[0x39, 0xc9, 0x74, 0xfc],              // would remove a backedge
+            &[
+                0xb8, 0, 0, 0, 0, 0x89, 0xc8, 0x85, 0xc0, 0x74, 1, 0xc3, 0xc3,
+            ], // clobber
+            &[
+                0xb8, 0, 0, 0, 0, 0x8b, 0x0a, 0x85, 0xc0, 0x74, 1, 0xc3, 0xc3,
+            ], // memory fence
+        ] {
+            assert_eq!(build(code, 1024, true).1.branches, 0, "{code:x?}");
+        }
     }
 
     #[test]
@@ -354,7 +545,8 @@ mod tests {
                 joins: 1,
                 forward_slots: 2,
                 folded: 1,
-                removed: 1
+                removed: 1,
+                branches: 0,
             }
         );
         assert_eq!(p.k, 5);

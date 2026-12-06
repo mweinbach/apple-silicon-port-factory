@@ -758,8 +758,8 @@ pub fn aot_prewarm_all_mapped(max_roots_per_module: usize) -> Vec<AotPrewarmRepo
         }
         if jit::aot_opt_enabled() {
             log::info!(
-                "emu aot: prewarm {name}: {} regions, {} joined edges, {} constants folded, {} dead operations removed",
-                img.opt.regions, img.opt.joins, img.opt.folded, img.opt.removed,
+                "emu aot: prewarm {name}: {} regions, {} joined edges, {} constants folded, {} dead operations removed, {} branches resolved",
+                img.opt.regions, img.opt.joins, img.opt.folded, img.opt.removed, img.opt.branches,
             );
         }
         let path = cache_file(&name, &key);
