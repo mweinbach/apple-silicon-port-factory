@@ -699,11 +699,8 @@ fn jit_bench_dll() {
     println!("asm listing in {}", out_dir().display());
 }
 
-/// Same three entry points with and without region formation. Build and link before
-/// timing, alternate the order of samples and check every iteration's architectural result.
-#[test]
-#[ignore = "release-mode linked AOT execution diagnostic"]
-fn bench_linked_aot_regions() {
+/// Three entries. Only the first goes through the entire joined loop body.
+fn region_loop(light: bool) -> (u64, aot::VerifyAotBatch, aot::VerifyAotBatch) {
     let bytes = [
         0xba, 12, 0, 0, 0,       // mov edx, 12
         0x83, 0xc2, 9,           // add edx, 9
@@ -722,7 +719,12 @@ fn bench_linked_aot_regions() {
     let ips = [ip, ip + 11, ip + 20];
     let text = [(ptr as usize, ptr as usize + 0x1000)];
     let build = |enabled| {
-        jit::test_set_knobs(jit::TestKnobs { aot_opt: Some(enabled), ..KNOBS_DEFAULT });
+        jit::test_set_knobs(jit::TestKnobs {
+            aot_opt: Some(enabled),
+            budget_be: Some(true),
+            budget_light: Some(light),
+            ..KNOBS_DEFAULT
+        });
         let mut batch = unsafe { aot::VerifyAotBatch::build_for_text(&ips, 1, &text) }.unwrap();
         assert_eq!(batch.guest_count(ip), Some(if enabled { 9 } else { 3 }));
         assert!(unsafe { batch.apply_intra_links() }.0 >= 3);
@@ -731,6 +733,52 @@ fn bench_linked_aot_regions() {
     let baseline = build(false);
     let optimized = build(true);
     jit::test_set_knobs(KNOBS_DEFAULT);
+    (ip, baseline, optimized)
+}
+
+/// The backedge must restart at the same x86 branch, with the same CPU state
+/// and the same charge, even when the budget runs out in an elided block.
+#[test]
+fn joined_aot_budget_exits_match_unmodified_blocks() {
+    for light in [false, true] {
+        let (ip, baseline, optimized) = region_loop(light);
+        let mut bc = Box::new(BlockCache::new());
+        let mut cache = jit::JitCache::new();
+        let mut run = |batch: &aot::VerifyAotBatch, entry: u64, budget: i64| {
+            let (enter, code) = batch.block_entry(entry).unwrap();
+            let mut cpu = Cpu::new_zeroed();
+            cpu.rip = entry;
+            cpu.gpr[1] = 11;
+            cpu.gpr[2] = 21;
+            cpu.gpr[8] = 24;
+            let result = unsafe {
+                cache.run_code_for_verify(&mut cpu, &mut *bc, Some(enter), code, budget)
+            };
+            (result, cpu.rip, cpu.gpr, cpu.rflags(), cpu.last_bits)
+        };
+        let charge = if light { 3 } else { 9 };
+        for entry in [ip, ip + 11, ip + 20] {
+            for budget in 0..=11 * charge + 1 {
+                let original = run(&baseline, entry, budget);
+                let actual = run(&optimized, entry, budget);
+                assert_eq!(actual, original, "light={light}, offset={}, budget={budget}", entry - ip);
+                if entry == ip {
+                    let trips = (budget / charge + 1).min(11);
+                    let exhausted = budget < 11 * charge;
+                    assert_eq!(actual.1, ip + if exhausted { 26 } else { 28 });
+                    assert_eq!(actual.0.1, charge * trips - i64::from(exhausted));
+                    assert_eq!(actual.2[0], 24 * trips as u64);
+                }
+            }
+        }
+    }
+}
+
+/// Build and link before timing. Alternate the order of samples.
+#[test]
+#[ignore = "release-mode linked AOT execution diagnostic"]
+fn bench_linked_aot_regions() {
+    let (ip, baseline, optimized) = region_loop(false);
     let mut bc = Box::new(BlockCache::new());
     let mut cache = jit::JitCache::new();
     let mut run = |batch: &aot::VerifyAotBatch, count: usize| {
@@ -760,5 +808,65 @@ fn bench_linked_aot_regions() {
             (run(&baseline, N), opt)
         };
         eprintln!("linked AOT ns/iteration baseline={before:.3} region={after:.3}");
+    }
+}
+
+/// Keep a real memory read on the hot path to fence off region cloning.
+/// The only difference here is placement of an independently callable block.
+#[test]
+#[ignore = "release-mode linked AOT layout diagnostic"]
+fn bench_linked_aot_layout() {
+    let bytes = [
+        0x03, 0x02, 0xeb, 6,             // head: add eax,[rdx] / jmp tail
+        0xb8, 11, 0, 0, 0, 0xc3,         // other: mov eax,11 / ret
+        0x83, 0xe9, 1, 0x75, 0xf1, 0xcc, // tail: sub ecx,1 / jne head / int3
+    ];
+    let ptr = arena_alloc(0x1000, 64);
+    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len()) };
+    let ip = ptr as u64;
+    let ips = [ip, ip + 4, ip + 10];
+    let text = [(ptr as usize, ptr as usize + 0x1000)];
+    let build = |enabled| {
+        jit::test_set_knobs(jit::TestKnobs { aot_opt: Some(enabled), ..KNOBS_DEFAULT });
+        let mut batch = unsafe { aot::VerifyAotBatch::build_for_text(&ips, 1, &text) }.unwrap();
+        assert_eq!(batch.guest_count(ip), Some(2));
+        let (linked, nops, _) = unsafe { batch.apply_intra_links() };
+        assert_eq!((linked, nops), (2, usize::from(enabled)));
+        batch
+    };
+    let baseline = build(false);
+    let optimized = build(true);
+    jit::test_set_knobs(KNOBS_DEFAULT);
+    let mut bc = Box::new(BlockCache::new());
+    let mut cache = jit::JitCache::new();
+    let data = arena_alloc(16, 8);
+    unsafe { core::ptr::write_unaligned(data.cast::<u32>(), 7) };
+    let mut run = |batch: &aot::VerifyAotBatch, count: i64| {
+        let (enter, code) = batch.block_entry(ip).unwrap();
+        let mut cpu = Cpu::new_zeroed();
+        cpu.rip = ip;
+        cpu.gpr[1] = count as u64;
+        cpu.gpr[2] = data as u64;
+        let begin = Instant::now();
+        let (_, steps) = unsafe {
+            cache.run_code_for_verify(&mut cpu, &mut *bc, Some(enter), code, count * 4 + 100)
+        };
+        let ns = begin.elapsed().as_nanos() as f64;
+        assert_eq!((cpu.gpr[0], cpu.gpr[1]), (count as u64 * 7, 0));
+        assert_eq!(cpu.rip, ip + 15);
+        assert_eq!(steps, count * 4);
+        ns / count as f64
+    };
+    run(&baseline, 4096);
+    run(&optimized, 4096);
+    const N: i64 = 10_000_000;
+    for i in 0..10 {
+        let (before, after) = if i % 2 == 0 {
+            (run(&baseline, N), run(&optimized, N))
+        } else {
+            let opt = run(&optimized, N);
+            (run(&baseline, N), opt)
+        };
+        eprintln!("linked layout ns/iteration baseline={before:.3} layout={after:.3}");
     }
 }

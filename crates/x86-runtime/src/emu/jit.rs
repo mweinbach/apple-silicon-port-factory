@@ -480,6 +480,7 @@ pub(super) struct TestKnobs {
     pub memchk: Option<u8>,
     pub pushpop: Option<bool>,
     pub budget_be: Option<bool>,
+    pub budget_light: Option<bool>,
     /// Cap on the instruction budget handed to translated code (forces budget exits).
     pub budget_cap: Option<i64>,
     /// `AW2_JIT_XMMREG` ([`xmmreg_enabled`]).
@@ -516,6 +517,7 @@ impl TestKnobs {
         memchk: None,
         pushpop: None,
         budget_be: None,
+        budget_light: None,
         budget_cap: None,
         xmmreg: None,
         retlit: None,
@@ -724,7 +726,7 @@ pub(super) fn budget_light_enabled() -> bool {
     }
     #[cfg(test)]
     {
-        return false;
+        return TEST_KNOBS.with(|c| c.get().budget_light.unwrap_or(false));
     }
     #[cfg(not(test))]
     {
