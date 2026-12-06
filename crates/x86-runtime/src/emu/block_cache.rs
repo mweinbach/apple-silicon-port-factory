@@ -35,9 +35,10 @@ pub(super) struct BlkEntry {
     pub(super) ip: u64,
     pub(super) off: u32,
     pub(super) len: u8,
-    // Prefix proof shares the old length word. It is valid only with fast_gen.
-    pub(super) arm_count: u8,
-    pub(super) arm_writes: u16,
+    // Valid only with fast_gen. A prefix length uses a GPR write mask. A
+    // loop tag uses a checked index into the epoch-local plan table.
+    pub(super) burst_tag: u8,
+    pub(super) burst_data: u16,
     /// 0 for blocks outside run-time generated code (never revalidated); otherwise the
     /// [`mem::code_gen`] the block was decoded or last revalidated in.
     pub(super) gen: u32,
@@ -67,13 +68,15 @@ pub(super) struct BlockCache {
     pub(super) ops: Box<[fast::FastOp]>,
     #[cfg(target_arch = "aarch64")]
     pub(super) arm_tokens: Box<[u16]>,
+    #[cfg(target_arch = "aarch64")]
+    pub(super) loops: fast::loops::Plans,
     pub(super) index: Box<[BlkEntry]>,
     cursor: usize,
     rcache: Box<[RcEntry]>,
     /// Current fast-chain epoch (never 0 once synchronized); bumped whenever `fast_key` changes.
     pub(super) fast_gen: u32,
     /// Epoch key `(va_gen, static_aot_gen, code_gen, aot_epoch, mode_flags)` for `fast_gen`.
-    fast_key: (u32, u32, u32, u32, u32),
+    fast_key: (u32, u32, u32, u32, u64),
     /// Last [`mem::jit_regions_gen`] observed by this cache: when a new guest SMC/JIT region
     /// is registered or expanded, previously cached `gen == 0` blocks inside it are flushed.
     jit_regions_gen: u32,
@@ -142,6 +145,8 @@ impl BlockCache {
                 ops: zeroed_slice::<fast::FastOp>(BLK_ARENA_LEN),
                 #[cfg(target_arch = "aarch64")]
                 arm_tokens: Box::default(),
+                #[cfg(target_arch = "aarch64")]
+                loops: fast::loops::Plans::default(),
                 index: zeroed_slice::<BlkEntry>(BLK_INDEX_LEN),
                 cursor: 0,
                 rcache: zeroed_slice::<RcEntry>(RC_LEN),
@@ -157,7 +162,7 @@ impl BlockCache {
     /// Returns a non-zero epoch token; any change to the 5-tuple bumps `fast_gen`, invalidating
     /// all previously stamped [`BlkEntry::fast_gen`] entries in O(1).
     #[inline(always)]
-    pub(super) fn sync_fast_gen(&mut self, mode_flags: u32) -> u32 {
+    pub(super) fn sync_fast_gen(&mut self, mode_flags: u64) -> u32 {
         #[cfg(target_arch = "aarch64")]
         let aot_ep = aot::epoch();
         #[cfg(not(target_arch = "aarch64"))]
@@ -177,8 +182,10 @@ impl BlockCache {
 
     #[cold]
     #[inline(never)]
-    fn bump_fast_gen(&mut self, key: (u32, u32, u32, u32, u32)) {
+    fn bump_fast_gen(&mut self, key: (u32, u32, u32, u32, u64)) {
         self.fast_key = key;
+        #[cfg(target_arch = "aarch64")]
+        self.loops.clear();
         let next = self.fast_gen.wrapping_add(1);
         if next == 0 {
             for e in self.index.iter_mut() {
@@ -217,6 +224,8 @@ impl BlockCache {
         self.jit_regions_gen = jrgen;
         self.cursor = 0;
         self.index.fill(BlkEntry::default());
+        #[cfg(target_arch = "aarch64")]
+        self.loops.clear();
     }
 
     /// Return the block starting at `ip` as `(arena offset, length >= 1)`.
@@ -260,6 +269,8 @@ impl BlockCache {
         if bc.cursor + BLK_MAX_INSNS > BLK_ARENA_LEN {
             bc.cursor = 0;
             bc.index.fill(BlkEntry::default());
+            #[cfg(target_arch = "aarch64")]
+            bc.loops.clear();
         }
         let start = bc.cursor;
         let mapped = to_mapped_addr(ip);
@@ -320,8 +331,8 @@ impl BlockCache {
             ip,
             off: start as u32,
             len: n as u8,
-            arm_count: 0,
-            arm_writes: 0,
+            burst_tag: 0,
+            burst_data: 0,
             gen,
             fast_gen: 0,
             taken_slot: 0,

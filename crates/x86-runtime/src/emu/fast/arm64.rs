@@ -7,7 +7,7 @@
 use super::*;
 use crate::emu::{block_cache::zeroed_slice, Cpu, BLK_MAX_INSNS};
 
-pub(in crate::emu) const MODE_BIT: u32 = 1 << 15;
+pub(in crate::emu) const MODE_BIT: u64 = 1 << 15;
 const MIN_RUN: usize = 3;
 
 #[cfg(test)]

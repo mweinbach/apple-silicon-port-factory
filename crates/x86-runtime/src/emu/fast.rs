@@ -26,6 +26,8 @@ mod avx512;
 mod decode;
 mod exec;
 mod ext;
+#[cfg(target_arch = "aarch64")]
+pub(super) mod loops;
 mod mmx_gather;
 mod more;
 mod x87;

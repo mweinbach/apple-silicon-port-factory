@@ -3003,6 +3003,24 @@ pub const KNOBS: &[KnobSpec] = &[
         crates: &["x86-runtime"],
     },
     KnobSpec {
+        name: "PORT_INTERP_LOOPS",
+        aliases: &[],
+        kind: KnobType::Bool,
+        default: "0",
+        description: "Run eligible interpreter loops in bounded, statically compiled kernels.",
+        affects_aot_key: false,
+        crates: &["x86-runtime"],
+    },
+    KnobSpec {
+        name: "PORT_INTERP_LOOP_STATS",
+        aliases: &[],
+        kind: KnobType::Bool,
+        default: "0",
+        description: "Report actual guest instruction counts per interpreter loop kernel at exit.",
+        affects_aot_key: false,
+        crates: &["x86-runtime"],
+    },
+    KnobSpec {
         name: "PORT_IOS_GPU_BUDGET_CAP_MB",
         aliases: &[],
         kind: KnobType::U64,
@@ -5886,6 +5904,8 @@ mod tests {
         assert!(aot_names.contains("PORT_AOT_OPT"));
         assert!(aot_names.contains("PORT_JIT_OPT"));
         assert!(!aot_names.contains("PORT_INTERP_ARM64"));
+        assert!(!aot_names.contains("PORT_INTERP_LOOPS"));
+        assert!(!aot_names.contains("PORT_INTERP_LOOP_STATS"));
     }
 
     #[test]

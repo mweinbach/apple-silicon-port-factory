@@ -1,0 +1,147 @@
+//! Exercise loop plans through the real burst, with both short and near Jcc.
+
+use super::*;
+use crate::emu::{fast::loops, jit_tests::arena_alloc};
+use iced_x86::code_asm::*;
+
+fn guest(assemble: impl FnOnce(&mut CodeAssembler)) -> u64 {
+    let mut a = CodeAssembler::new(64).unwrap();
+    assemble(&mut a);
+    a.ret().unwrap();
+    let ptr = arena_alloc(1024, 64);
+    // The default block encoder may shorten an explicitly near backedge.
+    let bytes = a
+        .assemble_options(ptr as u64, iced_x86::BlockEncoderOptions::DONT_FIX_BRANCHES)
+        .unwrap()
+        .inner
+        .code_buffer;
+    assert!(bytes.len() < 512);
+    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len()) };
+    ptr as u64
+}
+
+fn compare_budgets(ip: u64, initial: &Cpu, max: u32, mut bytes: Option<&mut [u8]>) {
+    let mut bc = Box::new(BlockCache::new());
+    let slot = BlockCache::slot(ip);
+    let (off, len) = unsafe { BlockCache::get(&mut *bc, ip, &mut 0) }
+        .ok()
+        .unwrap();
+    let epoch = bc.sync_fast_gen(loops::MODE_BIT);
+    bc.index[slot].fast_gen = epoch;
+    let id = bc
+        .loops
+        .prepare(&bc.ops[off..off + len], off as u32)
+        .unwrap();
+    let saved = bytes.as_deref().map(<[u8]>::to_vec);
+    let mut run = |enabled, budget| {
+        if let (Some(dst), Some(src)) = (bytes.as_deref_mut(), &saved) {
+            dst.copy_from_slice(src);
+        }
+        bc.index[slot].burst_tag = if enabled { loops::TAG } else { 0 };
+        bc.index[slot].burst_data = id;
+        let mut cpu = initial.clone();
+        cpu.rip = ip;
+        TEST_INTERP_BURST_CHAINS.with(|c| c.set(0));
+        let exit = unsafe { interp_burst(&mut cpu, &mut *bc, slot, off, len, epoch, budget) };
+        let fx = match exit.fx {
+            fast::Fx::JccNear(t) => Some(t),
+            fast::Fx::Done => None,
+            _ => panic!("unexpected loop exit"),
+        };
+        let resume = (exit.steps, exit.last_ip, exit.next_off, exit.next_left, fx);
+        let state = (
+            cpu.gpr,
+            cpu.last_bits,
+            cpu.rip,
+            cpu.rflags(),
+            cpu.pfv,
+            cpu.xmm,
+            cpu.ymm_hi,
+        );
+        let chains = TEST_INTERP_BURST_CHAINS.with(|c| c.get());
+        (state, resume, chains, bytes.as_deref().map(<[u8]>::to_vec))
+    };
+    for budget in 1..=max {
+        loops::EXECUTED.with(|c| c.set(0));
+        let original = run(false, budget);
+        assert_eq!(run(true, budget), original, "budget={budget}");
+        let used = loops::EXECUTED.with(|c| c.get());
+        assert_eq!(used != 0, budget >= len as u32, "budget={budget}");
+    }
+}
+
+#[test]
+fn scan_budget_and_resume_match_at_every_cut() {
+    for near in [true, false] {
+        let ip = guest(|a| {
+            a.set_prefer_short_branch(!near);
+            let mut top = a.create_label();
+            a.set_label(&mut top).unwrap();
+            a.inc(rax).unwrap();
+            a.cmp(byte_ptr(rcx + rax), 0).unwrap();
+            a.jne(top).unwrap();
+        });
+        let bytes = unsafe { core::slice::from_raw_parts(ip as *const u8, 16) };
+        let branch = iced_x86::Decoder::with_ip(64, bytes, ip, iced_x86::DecoderOptions::NONE)
+            .into_iter()
+            .nth(2)
+            .unwrap();
+        assert_eq!(branch.len(), if near { 6 } else { 2 });
+        assert_eq!(branch.near_branch_target(), ip);
+        let mut bytes = [0x80u8; 39];
+        bytes[38] = 0;
+        let mut cpu = Cpu::new_zeroed();
+        cpu.gpr[0] = u64::MAX;
+        cpu.gpr[1] = bytes.as_ptr() as u64;
+        cpu.cf = true;
+        cpu.df = true;
+        cpu.jx.lb_on = 1;
+        cpu.last_bits.fill(8);
+        compare_budgets(ip, &cpu, 122, None);
+    }
+}
+
+#[test]
+fn warm_interpreter_loop_invalidated_by_mode_and_hook_changes() {
+    unsafe extern "win64" fn hook() -> u64 {
+        9001
+    }
+    let ip = guest(|a| {
+        a.mov(rax, -1i64).unwrap();
+        let mut top = a.create_label();
+        a.call(top).unwrap();
+        a.ret().unwrap();
+        a.set_label(&mut top).unwrap();
+        a.inc(rax).unwrap();
+        a.cmp(byte_ptr(rcx + rax), 0).unwrap();
+        a.jne(top).unwrap();
+    });
+    let mut bytes = vec![0x80u8; 12289];
+    bytes[12288] = 0;
+    let call = |enabled| {
+        loops::FORCE.with(|c| c.set(Some(enabled)));
+        loops::EXECUTED.with(|c| c.set(0));
+        let result = unsafe { emu_run(ip, [bytes.as_ptr() as u64, 0, 0, 0, 0, 0, 0, 0]) };
+        (result, loops::EXECUTED.with(|c| c.get()))
+    };
+    jit::force(2);
+    for on in [false, true, false, true] {
+        let (result, used) = call(on);
+        assert_eq!(result, 12288);
+        assert_eq!(test_last_steps(), 2 + 3 * 12289 + 2);
+        assert_eq!(used > 36000, on);
+    }
+    // A host hook replaces the CALL target. A local short branch does
+    // not itself route through the host-call dispatch table.
+    let first = unsafe { core::slice::from_raw_parts(ip as *const u8, 32) };
+    let mut decoder = iced_x86::Decoder::with_ip(64, first, ip, iced_x86::DecoderOptions::NONE);
+    let _ = decoder.decode();
+    let head = decoder.decode().near_branch_target();
+    crate::exe::register_native_va(head, hook as *const () as usize);
+    let hooked = call(true);
+    crate::exe::unregister_native_va(head);
+    assert_eq!(hooked, (9001, 0));
+    assert!(call(true).1 > 36000);
+    loops::FORCE.with(|c| c.set(None));
+    jit::force(0);
+}

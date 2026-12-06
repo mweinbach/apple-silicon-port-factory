@@ -1,0 +1,203 @@
+//! Data-only loop specialization for the ARM64 interpreter.
+//!
+//! A plan describes a complete, decoded, single-entry basic block ending
+//! in a conditional branch to its own head. The preparation pass proves
+//! all register dependencies. A kernel must execute the original ordered
+//! accesses, preserve the final flag producer and commit only complete
+//! iterations. Zero trips means no state or memory was changed.
+//!
+//! The outer burst owns the final Jcc, including its precise guest IP,
+//! near-branch exit policy and successor lookup. No generated instructions,
+//! executable mappings, guest pointers or function addresses are cached.
+
+use super::*;
+use crate::emu::{mem, regfile_ext::is_valid_guest_range, Cpu, BLK_MAX_INSNS};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+
+mod scan;
+#[cfg(test)]
+mod tests;
+
+pub(in crate::emu) const MODE_BIT: u64 = 1 << 32;
+pub(in crate::emu) const TAG: u8 = u8::MAX;
+const MAX_PLANS: usize = 4096;
+const _: () = assert!(BLK_MAX_INSNS < TAG as usize && MAX_PLANS <= u16::MAX as usize);
+
+#[cfg(test)]
+std::thread_local! {
+    pub(in crate::emu) static FORCE: core::cell::Cell<Option<bool>> = const { core::cell::Cell::new(None) };
+    pub(in crate::emu) static EXECUTED: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+}
+
+pub(in crate::emu) fn enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = FORCE.with(|f| f.get()) {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| port_manifest::knobs::get_bool("PORT_INTERP_LOOPS"))
+}
+
+struct Counter {
+    name: &'static str,
+    guest_ops: AtomicU64,
+}
+
+impl Counter {
+    const fn new(name: &'static str) -> Self {
+        Self {
+            name,
+            guest_ops: AtomicU64::new(0),
+        }
+    }
+}
+
+static SCAN: Counter = Counter::new("scan");
+
+fn report() {
+    for counter in [&SCAN] {
+        let ops = counter.guest_ops.load(Ordering::Relaxed);
+        if ops != 0 {
+            log::info!("emu: loop-kernel {} guest_ops={ops}", counter.name);
+        }
+    }
+}
+
+fn stats() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = port_manifest::knobs::get_bool("PORT_INTERP_LOOP_STATS");
+        if on {
+            win32_rt::process::register_exit_hook(report);
+        }
+        on
+    })
+}
+
+#[derive(Default)]
+pub(in crate::emu) struct Plans {
+    slots: Vec<Slot>,
+}
+
+struct Slot {
+    off: u32,
+    len: u8,
+    kernel: Kernel,
+}
+
+enum Kernel {
+    Scan(scan::Scan),
+}
+
+impl Kernel {
+    fn compile(ops: &[FastOp]) -> Option<Self> {
+        let (branch, body) = ops.split_last()?;
+        if body.is_empty() || branch.kind != K_JCC || branch.imm != body[0].ip {
+            return None;
+        }
+        scan::Scan::compile(body, branch.x).map(Self::Scan)
+    }
+}
+
+impl Plans {
+    pub(in crate::emu) fn clear(&mut self) {
+        self.slots.clear();
+    }
+
+    /// Prepared only after the normal sticky-interpreter and routing checks.
+    /// Exhaustion leaves the original interpreter (and any prefix) available.
+    pub(in crate::emu) fn prepare(&mut self, ops: &[FastOp], off: u32) -> Option<u16> {
+        let id = self.slots.len();
+        if id >= MAX_PLANS || ops.len() > BLK_MAX_INSNS {
+            return None;
+        }
+        let kernel = Kernel::compile(ops)?;
+        self.slots.push(Slot {
+            off,
+            len: ops.len() as u8,
+            kernel,
+        });
+        Some(id as u16)
+    }
+
+    /// # Safety
+    /// The caller owns the current epoch and has the same guest memory
+    /// guarantees as fast::exec. Precise fault and single-step modes are off.
+    #[inline(never)]
+    pub(in crate::emu) unsafe fn run(
+        &self,
+        cpu: &mut Cpu,
+        id: u16,
+        off: u32,
+        len: usize,
+        budget: u32,
+    ) -> u32 {
+        let Some(slot) = self.slots.get(usize::from(id)) else {
+            return 0;
+        };
+        if slot.off != off || usize::from(slot.len) != len || budget < len as u32 {
+            return 0;
+        }
+        let limit = budget / len as u32;
+        // The ARM64 memory kernels use the same acquire/release helpers
+        // as FastOp. Respect an explicit request for the plain memory path.
+        if !mem::tso() {
+            return 0;
+        }
+        let (trips, counter) = match &slot.kernel {
+            Kernel::Scan(s) => (unsafe { s.run(cpu, limit) }, &SCAN),
+        };
+        debug_assert!(trips <= limit);
+        if trips != 0 {
+            let ops = u64::from(trips * len as u32 - 1);
+            if stats() {
+                counter.guest_ops.fetch_add(ops, Ordering::Relaxed);
+            }
+            #[cfg(test)]
+            EXECUTED.with(|n| n.set(n.get().wrapping_add(ops)));
+        }
+        trips
+    }
+}
+
+#[inline]
+fn writable(reg: u8) -> bool {
+    reg < 16 && reg != 4
+}
+
+/// An ordinary 64-bit effective address, with no GS or address-size override.
+#[derive(Clone, Copy)]
+struct Address {
+    disp: u64,
+    base: u8,
+    index: u8,
+    shift: u8,
+}
+
+impl Address {
+    fn new(op: &FastOp) -> Option<Self> {
+        if op.base > RNONE || op.index > RNONE {
+            return None;
+        }
+        Some(Self {
+            disp: op.disp as u64,
+            base: op.base,
+            index: op.index,
+            shift: op.x >> 6,
+        })
+    }
+
+    #[inline]
+    fn at(&self, cpu: &Cpu) -> u64 {
+        let read = |r| if r == RNONE { 0 } else { cpu.gpr[r as usize] };
+        self.disp
+            .wrapping_add(read(self.base))
+            .wrapping_add(read(self.index) << self.shift)
+    }
+
+    /// Change in this address per unit increment of register r.
+    fn scale(&self, r: u8) -> u64 {
+        u64::from(self.base == r) + (u64::from(self.index == r) << self.shift)
+    }
+}

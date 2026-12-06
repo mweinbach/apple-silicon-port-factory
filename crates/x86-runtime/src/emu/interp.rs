@@ -399,9 +399,10 @@ fn fast_last_bits_on(verify: bool) -> bool {
 
 /// Compute the loop-invariant portion of the mode-flags word for [`BlockCache::sync_fast_gen`].
 #[inline(always)]
-fn burst_base_mode_flags(jit_on: bool, dll_gate: (u64, u64)) -> u32 {
+fn burst_base_mode_flags(jit_on: bool, dll_gate: (u64, u64)) -> u64 {
     #[cfg(target_arch = "aarch64")]
-    let arm = if fast::arm64::enabled() { fast::arm64::MODE_BIT } else { 0 };
+    let arm = (if fast::arm64::enabled() { fast::arm64::MODE_BIT } else { 0 })
+        | (if fast::loops::enabled() { fast::loops::MODE_BIT } else { 0 });
     #[cfg(not(target_arch = "aarch64"))]
     let arm = 0;
     let gate_hash = (((dll_gate.0 >> 12) ^ (dll_gate.1 >> 12)) as u32) << 16;
@@ -409,20 +410,19 @@ fn burst_base_mode_flags(jit_on: bool, dll_gate: (u64, u64)) -> u32 {
     let fast_bit = u32::from(fast_enabled()) << 11;
     #[cfg(test)]
     let fast_bit = 0u32;
-    (u32::from(jit_on) << 4)
+    u64::from((u32::from(jit_on) << 4)
         | (u32::from(crate::exe::aw2_registry_active()) << 5)
         | (u32::from(exe_route_off()) << 6)
         | (u32::from(dll_route_enabled()) << 7)
         | (u32::from(dll_chkstk_enabled()) << 8)
         | (u32::from(dll_stack_pos_enabled()) << 9)
         | fast_bit
-        | arm
-        | gate_hash
+        | gate_hash) | arm
 }
 
 /// Combine [`burst_base_mode_flags`] with per-burst dynamic bits (`jit_tag`, `aot`, test overrides).
 #[inline(always)]
-fn burst_mode_flags_from_base(base: u32, jit_ptr: *const jit::JitCache) -> u32 {
+fn burst_mode_flags_from_base(base: u64, jit_ptr: *const jit::JitCache) -> u64 {
     #[cfg(target_arch = "aarch64")]
     let jit_tag = unsafe { (*jit_ptr).mode_tag() as u32 };
     #[cfg(not(target_arch = "aarch64"))]
@@ -441,7 +441,7 @@ fn burst_mode_flags_from_base(base: u32, jit_ptr: *const jit::JitCache) -> u32 {
         | (u32::from(regfile::test_off()) << 14);
     #[cfg(not(test))]
     let test_bits = 0u32;
-    base | (jit_tag & 0xF) | (aot_on << 10) | test_bits
+    base | u64::from((jit_tag & 0xF) | (aot_on << 10) | test_bits)
 }
 
 /// Compact out-of-line interpreter burst loop: executes pre-decoded [`fast::FastOp`] blocks
@@ -485,16 +485,30 @@ unsafe fn interp_burst(
             #[cfg(target_arch = "aarch64")]
             {
                 let entry = unsafe { &*index_base.add(cur_slot) };
-                let count = entry.arm_count;
+                let count = entry.burst_tag;
                 // A tight budget must observe exactly the same intermediate
                 // flags, register widths, last IP and resume slot as FastOp.
-                if count != 0 && n + u32::from(count) < budget {
+                if count == fast::loops::TAG {
+                    debug_assert_eq!(entry.fast_gen, fast_gen);
+                    // Execute only whole trips. Leave the last Jcc to the
+                    // normal dispatcher for short/near exits and chain lookup.
+                    let trips = unsafe {
+                        (*blocks_ptr).loops.run(cpu, entry.burst_data, entry.off, blk_len, budget - n)
+                    };
+                    if trips != 0 {
+                        #[cfg(test)]
+                        TEST_INTERP_BURST_CHAINS.with(|c| c.set(c.get() + u64::from(trips - 1)));
+                        n += trips * blk_len as u32 - 1;
+                        op = unsafe { op.add(left) };
+                        left = 0;
+                    }
+                } else if count != 0 && n + u32::from(count) < budget {
                     debug_assert_eq!(entry.fast_gen, fast_gen);
                     debug_assert!(usize::from(count) <= left);
                     // SAFETY: the stamp ties this head to both arena offsets.
                     // The guard leaves the following instruction for Rust.
                     unsafe {
-                        fast::arm64::run(cpu, op, arm_tokens.add(entry.off as usize), count, entry.arm_writes);
+                        fast::arm64::run(cpu, op, arm_tokens.add(entry.off as usize), count, entry.burst_data);
                         op = op.add(usize::from(count));
                     }
                     left -= usize::from(count);
@@ -1136,15 +1150,23 @@ unsafe fn emu_run_region(
                                     if safe {
                                         #[cfg(target_arch = "aarch64")]
                                         {
-                                            (ent.arm_count, ent.arm_writes) = if mflags & fast::arm64::MODE_BIT != 0 {
-                                                // SAFETY: this thread owns the cache. Its decode,
-                                                // token and index arrays are disjoint allocations.
-                                                unsafe {
-                                                    fast::arm64::prepare(
-                                                        &(*blocks_ptr).ops, &mut (*blocks_ptr).arm_tokens,
-                                                        cur_off, blk_len,
-                                                    )
-                                                }
+                                            // The index, decode arena and optional side
+                                            // tables are disjoint allocations on this thread.
+                                            let ops = unsafe { &(*blocks_ptr).ops };
+                                            let plan = if mflags & fast::loops::MODE_BIT != 0 {
+                                                unsafe { &mut (*blocks_ptr).loops }.prepare(
+                                                    &ops[cur_off..cur_off + blk_len], ent.off,
+                                                )
+                                            } else {
+                                                None
+                                            };
+                                            (ent.burst_tag, ent.burst_data) = if let Some(id) = plan {
+                                                (fast::loops::TAG, id)
+                                            } else if mflags & fast::arm64::MODE_BIT != 0 {
+                                                fast::arm64::prepare(
+                                                    ops, unsafe { &mut (*blocks_ptr).arm_tokens },
+                                                    cur_off, blk_len,
+                                                )
                                             } else {
                                                 (0, 0)
                                             };
@@ -1574,8 +1596,8 @@ fn arm64_interpreter_budget_and_resume_match_for_every_cut() {
     assert_eq!((len, count), (7, 5));
     for budget in 1..=51 {
         let mut execute = |enabled: bool| {
-            bc.index[slot].arm_count = if enabled { count } else { 0 };
-            bc.index[slot].arm_writes = writes;
+            bc.index[slot].burst_tag = if enabled { count } else { 0 };
+            bc.index[slot].burst_data = writes;
             let mut cpu = Cpu::new_zeroed();
             cpu.rip = ip;
             cpu.jx.lb_on = 1;
@@ -1610,3 +1632,6 @@ fn arm64_interpreter_budget_and_resume_match_for_every_cut() {
     fast::arm64::FORCE.with(|f| f.set(None));
     jit::force(0);
 }
+
+#[cfg(all(test, target_arch = "aarch64"))]
+mod loop_tests;
