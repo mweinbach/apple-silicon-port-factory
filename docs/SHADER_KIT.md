@@ -16,11 +16,14 @@ record failures. A successful compile alone says little about a frame.
 The [coverage report](design/SHADER_KIT_COVERAGE.md) records native links
 for all 7,750 original Direct3D recipes and all 587 valid Vulkan sample
 paths with scalar layout enabled. Combining captures from later gameplay
-raised the Direct3D total to 7,763 linked recipes. The report explains
-the five rejected Vulkan inputs, the host requirements and the readbacks
-that differ. The
-[earlier comparison](design/SHADER_KIT_RESULTS.md) includes GPU timings
-for an older compiler. Measure again before selecting a faster path.
+raised the Direct3D total to 7,763 linked recipes. A repeat exposed
+[five further graphics recipes](design/SHADER_KIT_COVERAGE.md#five-more-fragment-programs).
+We verified those separately against the input, pipeline and cache keys
+from the failed run. The report also explains the five rejected Vulkan
+inputs, the host requirements and the readbacks that differ.
+Check the [latest paired measurements](design/SHADER_KIT_COVERAGE.md#timings-on-matching-outputs)
+and the [earlier study](design/SHADER_KIT_RESULTS.md) before selecting a
+compiler. Repeat the measurements on your target hardware and inputs.
 
 ## Build the tools together
 
@@ -143,6 +146,39 @@ and pipeline libraries, repeats each standalone disk lookup with the tools
 blocked and checks that an empty cache misses. The summary has no device,
 no reopened functions and zero linked pipelines. Without `--libraries-only`
 the script still requires real function loads and pipeline links.
+
+### Check a missing fragment shader
+
+A signed player can pass every startup check and still encounter an
+unrecorded draw. For an ordinary graphics pipeline, keep the whole
+`CreateGraphicsPipelineState` failure line. It identifies the compiler
+namespace, the graphics recipe, the missing shader cache key and the
+hash of its input bytes. Repeated attempts can report the same miss.
+
+Use a development player with recording enabled to exercise the missing
+route. Keep the failed build intact. Merge the new captures into a fresh
+directory and repeat the Direct3D check above. With the same compiler
+build, target and settings, use the values from the log to check the new
+report. This example requires `jq`.
+
+```sh
+jq -e --arg ns "$namespace" --arg recipe "$recipe" \
+   --arg input "$input_hash" --arg key "$cache_key" '
+  select(.native_compiler == $ns)
+  | .recipes[]
+  | select(.renderer_recipe_key == $recipe and .inputs_verified
+           and .linked_pso == "passed")
+  | .stages[]
+  | select(.stage == "ps" and .shader_hash == $input and .artifact_key == $key)
+  | {source_entry, artifact_key, source_notes}
+' out/d3d-check/pipelines.json
+```
+
+If the compiler or settings changed, use the original build to identify
+the missing input first. A new build can assign a different cache key.
+Rebuild the package from the expanded inventory, verify it in a fresh
+process and keep the next playback result separate. A linked pipeline
+can still fail resource checks at the draw.
 
 ### Include the Vulkan drivers
 

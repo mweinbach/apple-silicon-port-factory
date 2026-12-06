@@ -11,7 +11,10 @@ Combining the two original Direct3D captures with later gameplay
 recordings grew the inventory to **7,763 recipes and 25,471 standalone
 requests**. All 7,763 linked and all 25,471 requests opened from cache.
 The larger counts include the originals. They describe those particular
-recordings. A new route can still introduce a new shader or pipeline.
+recordings. A later route needed [five more fragment programs](#five-more-fragment-programs).
+We recovered five matching recipes and linked all five on the same GPU.
+We report them separately because the failed player logged their keys
+without recording the complete pipeline descriptions.
 
 **Execution still has gaps.** Of [50 distinct Direct3D recordings](#what-the-captured-dispatches-returned),
 21 matched the saved bytes, 27 differed and two triggered the expected
@@ -30,7 +33,7 @@ different bytes. Keep the checks in that order when qualifying a new title.
 | What can I ship to another Mac? | [Portable libraries and device preparation](#what-the-player-needs) |
 | What ran in the games? | [Forest and city runs](#interactive-checks) and [resource reuse during resizing](#what-happens-when-the-resolution-changes) |
 | Which results differed? | [Dispatch readbacks, rejected bindings and reproduction](#what-the-captured-dispatches-returned) |
-| Did the changes improve speed? | [Measured filtering costs](#cost-of-texture-filtering) and [paired timings](SHADER_KIT_RESULTS.md) for the earlier compiler |
+| Did the changes improve speed? | [Paired timings on matching outputs](#timings-on-matching-outputs), [filtering costs](#cost-of-texture-filtering) and [the earlier study](SHADER_KIT_RESULTS.md) |
 | What does Vulkan support? | [Original and prepared inputs](#vulkan), [host choices](#which-vulkan-path-to-use) and [Windows playback](#what-ran-through-the-windows-bridge) |
 
 ## Direct3D
@@ -198,6 +201,46 @@ draws and preparing the archive again gave three device hits per process,
 including the compute helper, with zero compiles. Keep these additional
 records separate when reporting the original 7,750.
 
+### Five more fragment programs
+
+The expanded signed city package passed its start-up checks. One run
+completed 11,775 frames. Another reached a different area and made
+232 failed requests for five distinct fragment programs. The run ended
+at frame 10,821 when an indexed draw failed the check for an inactive
+depth/stencil view. The log does not identify the active pipeline or
+the exact view on the rejected draw, so the cause remains open.
+
+We matched each input hash and length to original program bytes in the
+local game files. We then looked for a previously recorded pipeline with
+the same vertex stage and state. For each miss, exactly one distinct
+serialized description using the recovered fragment program reproduced
+the full recipe key. All five linked on the M3 Ultra and reproduced the
+exact missing shader keys in the same compiler namespace. Four recipes
+have 52 source notes in total for undefined inputs to PHI nodes.
+`--deny-source-notes` rejected the set.
+
+We checked the five recipes against the same device archive twice,
+with the build tools unavailable. The previous shader cache supplied
+all four vertex programs but missed all five fragments. No pipeline
+passed. A fresh process using the recovered libraries reopened all
+nine stages and all five pipelines with zero compiles. An empty cache
+missed all nine stages. The [capture check](../SHADER_KIT.md#check-a-missing-fragment-shader)
+shows how to compare a new recording to a reported miss.
+
+The four vertex requests were already in the combined recordings.
+Adding the five new requests and recipes brings the two-game inventory
+to **25,476 standalone requests and 7,768 linked recipes**. This includes
+the five descriptions recovered by key. These checks establish which
+libraries were missing. They cannot establish raster coverage, pixel
+values or the result of the rejected draw.
+
+We also built the libraries for all 7,768 recipes for iOS 26 and iOS
+Simulator 26. Each target used its own cache. The replay opened every
+standalone request from disk with zero compiles, and the empty cache
+rejected every request. Each set of checks included the four repeated
+vertex requests, which we counted only once in the total of 25,476.
+Neither check linked device pipelines or ran the shaders on iOS.
+
 ### Interactive checks
 
 We used private copies of the games and save data. The Alan Wake 2
@@ -270,6 +313,43 @@ pipelines. Each run allowed compilation, built zero shaders and built
 camera paths and resolution changes. Other runs stopped at descriptor
 or placement checks. One successful route cannot establish that all
 those paths work.
+
+With the original 6,286 recipes in a signed app, we repeated the
+4,225-frame route in strict cache-only mode. Screenshots showed the
+city, a swing over the rooftops and a landing at street level. The
+player loaded 3,460 shader libraries from disk and reused 6,121 archived
+pipelines. It built no shaders or pipelines during playback. We prepared
+the device archive before launch, as in the forest test. In all eleven
+reported Gather pairs, the GPU read two independent empty grids.
+Those pairs required no change in image ownership.
+
+The expanded signed app completed 11,775 frames. We saw the swing,
+pedestrians and traffic at street level, and a return to the rooftops.
+It recorded 3,470 shader disk hits and 6,133 pipeline archive hits with
+zero builds. All 19 reported Gather pairs had two empty grids. The
+frame report covering frames 11,200 through 11,699 retained none of
+the 12 added recipes. The cache totals alone cannot tell us which
+recipes contributed to a draw.
+
+The [repeat that stopped at frame 10,821](#five-more-fragment-programs)
+completed twelve pairs of empty dispatches and one nonempty pair
+before the first cache miss. The image grew from 484 × 272 to 528 × 296.
+The GPU read 258 writer groups. The first list word selected the tile
+at (0, 64). The reader used its own argument buffer and launched 468
+groups. The ordered checks succeeded. The run did not record the full
+tile list, the preceding dispatch count or the values read from holes.
+
+We repeated the controller sequence with a development player that
+could record and compile shaders. It took a different route and finished
+11,775 frames. All 3,321 shader records and 3,386 pipeline records were
+already in the expanded capture. None matched the five recovered
+programs. The player built 11 shaders and 60 pipelines during the run.
+
+For frames 4,000 through 11,699, we checked the device keys, both stage
+keys and their producers against the twelve added city recipes. The
+recorded events showed a first submission for three of them. Two also
+appeared among the highest-ranked GPU contributors. A submission alone
+does not tell us whether a fragment shader ran or what it wrote.
 
 The same executable and controller plan can also complete at the menu.
 We saw this on a repeat after the first launch refused to reuse an image
@@ -674,6 +754,18 @@ growth. Its empty check observed 405 × 1 × 1, kept the launch at zero
 and reported device removal. All three physical parts of the submission
 completed successfully. The ordered check still failed. Neither the
 actual tile list nor the following grid is known for this instance.
+
+We also observed a nonempty pair in a signed city build with the
+growth-only implementation. The image grew from 484 × 272 to 528 × 296.
+The GPU saw four writer groups. The first list entry selected the tile
+at (520, 0), inside the destination. The reader fetched its own grid
+at a different address and launched 48 groups. Both checks completed.
+The two shader libraries matched the release inventory byte for byte.
+A later command on a different heap required an empty grid and
+reported 154 groups.
+The renderer withheld that launch and stopped playback. The earlier
+success tells us nothing about the later list or the values of pixels
+outside the tiles.
 
 The renderer now checks returns to a smaller destination as well.
 It checks the entire larger allocation, including padding and the part
@@ -1143,6 +1235,52 @@ See [indexed buffers](../../crates/d3d12-metal/NATIVE_INDEXED_RAW.md),
 [textures](../../crates/d3d12-metal/NATIVE_INDEXED_TEXTURE.md),
 [draws](../../crates/d3d12-metal/NATIVE_INDEXED_DRAW.md) and
 [placed allocations](NATIVE_PLACED_RESOURCES.md) for the admission rules.
+
+### Timings on matching outputs
+
+Only forest composition took less GPU time in both runs with both
+intervals above zero. Its median saving was about 0.2 µs per submission.
+The depth dispatch took almost 60% longer. These results give no reason
+to change the default compiler for a game.
+
+We repeated the [earlier experiment](SHADER_KIT_RESULTS.md#paired-dispatch-measurements)
+with the release replay tool. Of the same 17 distinct recordings, seven
+changed memory and matched every expected byte in all four configurations.
+We checked the recorded library, the converter with a linear resource
+layout, native and native with optional passes disabled. Six other inputs
+had no observable changes. Two failed on the reference itself. Both
+native variants differed on the lookup table and the city fog shader.
+Those ten inputs are excluded below.
+
+Each timing cell gives the median GPU duration of one submission in
+microseconds for runs 1 and 2. For each pair, we divided the time saved
+by the recorded time. The last two columns give the median of those
+percentages and its 95% order-statistic interval. Negative means slower.
+
+| Entry | Recorded (µs) | Native (µs) | Saved %, run 1 | Saved %, run 2 |
+| --- | ---: | ---: | ---: | ---: |
+| `composeSceneAndUICS` | 46.35 / 46.37 | 46.17 / 46.17 | +0.5 [+0.2, +0.7] | +0.5 [+0.1, +0.8] |
+| `darknessFadeAwayDepthCS` | 7.48 / 7.46 | 11.88 / 11.94 | −58.8 [−63.6, −55.7] | −60.6 [−62.6, −60.1] |
+| `convertBuffers` | 183.00 / 183.67 | 184.62 / 185.19 | −0.7 [−1.0, −0.5] | −0.7 [−0.9, −0.5] |
+| `CS_AverageLumFinalize` | 10.19 / 8.35 | 13.44 / 11.79 | −30.5 [−34.2, −27.2] | −36.9 [−44.3, −31.5] |
+| `CS_ProxyLightInitFreeOffsets` | 23.19 / 20.02 | 25.15 / 20.71 | −8.3 [−9.4, −7.6] | −6.2 [−7.8, −4.2] |
+| `CS_WindReadbackDownsample` | 10.62 / 13.12 | 11.65 / 14.54 | −9.7 [−14.3, −6.2] | −13.0 [−14.0, −9.0] |
+| `CS_GenerateReactiveMask` | 17.50 / 17.06 | 17.75 / 17.37 | −0.3 [−2.1, +1.7] | −1.9 [−5.1, −0.2] |
+
+We used [the same measurement settings](SHADER_KIT_RESULTS.md#repeat-the-checks),
+including five warm-up blocks, 40 measured blocks and seeds 42 and 2026.
+The second run reversed the input order. We validated the outputs first
+with both Metal validators enabled and timed with both off. A separate
+calculation verified all 3,836 sample durations, 84 distributions and
+84 paired comparisons, including the controls.
+
+Small differences can come from scheduling. Repeating the recorded
+composition shader against itself gave a median change of −0.2% in
+the second run, with an interval of −0.5% to −0.1%. For five entries,
+the two native builds produced identical library bytes. Even so, the
+luminance results for those identical bytes differed by 3.8% and 8.4%
+in the two runs. We cannot attribute the small composition saving to a
+particular compiler pass or extrapolate it to frame time.
 
 ### Cost of texture filtering
 

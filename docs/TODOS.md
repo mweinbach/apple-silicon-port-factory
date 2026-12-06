@@ -148,6 +148,12 @@ Related docs: [What's Next](WHATS_NEXT.md) Â· [What's Needed](WHATS_NEEDED.md) Â
       and separate recovery results](design/SHADER_KIT_COVERAGE.md).
 - [x] [Merge the additional Direct3D recordings](SHADER_KIT.md#combine-direct3d-captures-from-several-runs)
       and verify the combined inventory of 7,763 recipes and 25,471 standalone requests.
+- [x] [Match the five missing fragment programs](design/SHADER_KIT_COVERAGE.md#five-more-fragment-programs)
+      from a later signed run. Reproduce the misses with the old libraries and check
+      all five links and nine stages with the recovered inputs.
+- [ ] Establish which pipeline and view led to the later inactive depth/stencil
+      refusal. Keep the draw check in place and distinguish that result from
+      a successful shader lookup.
 - [x] Repeat device links for all 592 prepared Vulkan sample paths before and after
       optimization. Keep the five alternate inputs and the separately composed group
       identified in the [recovery procedure](../crates/dxil-metal/tools/spirv-reference/RECOVERY.md).
