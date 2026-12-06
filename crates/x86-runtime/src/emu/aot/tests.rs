@@ -1198,6 +1198,72 @@ fn aot_jump_table_discovery_handles_cmp_u64_max_without_overflow() {
     assert_eq!(clos.jt_tables, 0);
 }
 
+#[test]
+fn aot_region_install_tracks_hooks_permissions_and_pc_spans() {
+    let mut pe = TestMappedBuf::alloc(0x4000, 0x2_3580_0000);
+    let base = pe.base();
+    let root = base as u64 + 0x1000;
+    let tail = root + 8;
+    let bytes = [
+        0xb8, 0x10, 0, 0, 0, 0xeb, 1, 0xcc, // mov eax, 16 / jmp tail / int3
+        0x83, 0xc0, 2, 0x85, 0xc9, 0x74, 1, 0xc3, 0xc3, // add / test / jz / ret / ret
+    ];
+    let buf = pe.as_slice_mut();
+    init_synth_pe(buf, base as u64, 0x1000, 0x1000, 0x1000, 0x2000, 0x1000, None, None);
+    buf[0x1000..0x1000 + bytes.len()].copy_from_slice(&bytes);
+    let ips = [root, tail, root + 15, root + 16];
+    jit::test_set_knobs(jit::TestKnobs { aot_opt: Some(true), budget_be: Some(true), ..jit::TestKnobs::NONE });
+    TEST_AOT.with(|c| c.set(true));
+    TEST_VERIFY.with(|c| c.set(Some(1)));
+    let build = |map| {
+        let mut pool = WorkerCaches::new();
+        let (found, _) = unsafe { discover_with_threads(&mut pool, base, 0x4000, &[0x1000], 4, 1) };
+        assert_eq!(found, ips);
+        unsafe {
+            super::builder::build_image_with_threads_pcmap(
+                &mut pool, &ips, BUILD_VBASE, super::format::AOT_BANK_SPAN, MAX_CODE, 1, None, map,
+            ).unwrap()
+        }
+    };
+    let key = unsafe { module_key(base, 0x4000) };
+    let (img, spans) = build(true);
+    assert_eq!(img.opt.regions, 1);
+    assert_eq!(img.opt.joins, 1);
+    assert_eq!(img.opt.folded, 1);
+    assert_eq!(img.opt.removed, 1);
+    assert_eq!(img.blocks[0].guest, 5);
+    assert!(img.assume_of(&img.blocks[0]).contains(&(tail, false)));
+    assert!(spans[0].4.iter().any(|s| s.guest_ip == tail && s.op_index == 2));
+    assert!(!spans[0].4.iter().any(|s| s.guest_ip == root + 7));
+    let name = "region-test.dll";
+    let encoded = encode(name, &key, &img, 0);
+    assert_eq!(encoded, encode(name, &key, &build(false).0, 0));
+
+    // The key must change even though .text bytes are identical.
+    let section_flags_hi = 0x58 + 240 + 39;
+    buf[section_flags_hi] |= 0x80;
+    assert!(unsafe { region_text(base, 0x4000) }.is_empty());
+    assert_ne!(unsafe { module_key(base, 0x4000) }.image_hash, key.image_hash);
+    assert_eq!(build(false).0.opt.joins, 0);
+    buf[section_flags_hi] &= 0x7f;
+
+    let (_, _, image, _) = decode(&encoded).unwrap();
+    let installed = unsafe { install_image(name, base, 0x4000, image, Verify::All, true) }.unwrap();
+    assert_eq!((installed.live, installed.verified, installed.mismatches), (4, 4, 0));
+    assert!(find(root).is_some() && find(tail).is_some());
+    crate::exe::register_native_va(tail, win32_rt::msvcrt::memset as *const () as usize);
+    revalidate(crate::exe::va_gen());
+    let killed = was_killed_at(root);
+    let unrelated = find(root + 15).is_some();
+    crate::exe::unregister_native_va(tail);
+    revalidate(crate::exe::va_gen());
+    let revived = find(root).is_some();
+    test_uninstall();
+    TEST_VERIFY.with(|c| c.set(None));
+    jit::test_set_knobs(jit::TestKnobs::NONE);
+    assert!(killed && unrelated && revived, "killed={killed} unrelated={unrelated} revived={revived}");
+}
+
 /// Parallel `.aot` prewarming produces bit-for-bit identical `.aot` images across 1, 2, 4,
 /// and 8 worker threads, passes `Verify::All` with 0 mismatches, and benchmarks wall-clock
 /// speedup on a multi-thousand-block synthetic PE image.

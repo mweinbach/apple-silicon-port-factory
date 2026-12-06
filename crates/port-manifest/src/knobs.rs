@@ -1158,6 +1158,15 @@ pub const KNOBS: &[KnobSpec] = &[
         crates: &["x86-runtime"],
     },
     KnobSpec {
+        name: "PORT_AOT_OPT",
+        aliases: &[],
+        kind: KnobType::Bool,
+        default: "0",
+        description: "Optimize register runs and bounded direct-jump regions during AOT translation.",
+        affects_aot_key: true,
+        crates: &["x86-runtime"],
+    },
+    KnobSpec {
         name: "PORT_AOT_PCMAP",
         aliases: &[],
         kind: KnobType::Bool,

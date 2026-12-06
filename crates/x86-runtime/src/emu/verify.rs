@@ -374,6 +374,8 @@ pub struct BinaryVerifyReport {
     pub fast_mismatches: usize,
     pub jit_mismatches: usize,
     pub aot_mismatches: usize,
+    /// Unlinked AOT comparisons that actually ran across at least one interior jump.
+    pub aot_region_trials: usize,
     pub linked_traces_tested: usize,
     pub linked_aot_mismatches: usize,
     pub aot_links_patched: usize,
@@ -1448,6 +1450,56 @@ unsafe fn decode_block_insns(ops: &[fast::FastOp]) -> Option<Vec<Instruction>> {
     Some(out)
 }
 
+struct ReferenceTail {
+    insns: Vec<Instruction>,
+    term: Term,
+    live: [u8; 2],
+}
+
+impl ReferenceTail {
+    fn flag_mask(&self, rip: u64) -> u8 {
+        let fall = matches!(self.term, Term::Jcc { target, .. } if rip != target);
+        self.live[usize::from(fall)]
+    }
+}
+
+/// The oracle follows original jumps, independently of the optimizer's rewritten operations.
+/// Only the number of guest slots comes from the installed block. Reject unexpected shapes.
+unsafe fn reference_tail(
+    bc: *mut BlockCache,
+    text: &[(usize, usize)],
+    mut term: Term,
+    first: usize,
+    count: usize,
+) -> Result<Option<ReferenceTail>, String> {
+    if count == first {
+        return Ok(None);
+    }
+    if count < first || count > super::BLK_MAX_INSNS {
+        return Err(format!("invalid AOT guest count {count} for {first} instructions"));
+    }
+    let mut insns = Vec::with_capacity(count - first);
+    let mut live = [FALL; 2];
+    while first + insns.len() < count {
+        let Term::Jmp(t) = term else {
+            return Err("AOT region crossed a non-jump terminator".into());
+        };
+        if !text.iter().any(|&(lo, hi)| {
+            t >= lo as u64 && (hi as u64).saturating_sub(t) >= (super::BLK_MAX_INSNS * 15) as u64
+        }) {
+            return Err(format!("AOT region leaves executable text at {t:#x}"));
+        }
+        let q = jit::prep_block(bc, t).ok_or_else(|| format!("bad AOT successor {t:#x}"))?;
+        if q.k + first + insns.len() > count {
+            return Err(format!("AOT region stops inside a block at {t:#x}"));
+        }
+        insns.extend(decode_block_insns(&q.ops[..q.k]).ok_or("AOT successor decode failed")?);
+        term = q.term;
+        live = q.edge.live;
+    }
+    Ok(Some(ReferenceTail { insns, term, live }))
+}
+
 fn format_block_disasm(insns: &[Instruction]) -> String {
     insns
         .iter()
@@ -1530,10 +1582,11 @@ fn verify_with_frozen_clock(pe: &MappedPe, cfg: &VerifyConfig) -> Result<BinaryV
     // Process in AOT chunks of up to 4096 blocks so we bound MAP_JIT memory even for 100 MiB EXEs
     // while exercising real multi-block `ChunkAssembler` hot/cold splitting and intra-chunk linking!
     const CHUNK_BLOCKS: usize = 4096;
+    let text = unsafe { aot::region_text(pe.base, pe.size) };
     for chunk in ips.chunks(CHUNK_BLOCKS) {
         // Build unlinked AOT region for this chunk (if AOT checking requested).
         let mut aot_batch = if cfg.check_aot || cfg.check_linked_aot {
-            unsafe { VerifyAotBatch::build(chunk, cfg.threads) }
+            unsafe { VerifyAotBatch::build_for_text(chunk, cfg.threads, &text) }
         } else {
             None
         };
@@ -1585,6 +1638,12 @@ fn verify_with_frozen_clock(pe: &MappedPe, cfg: &VerifyConfig) -> Result<BinaryV
                 None
             };
 
+            let aot_tail = if aot_entry.is_some() {
+                let count = aot_batch.as_ref().and_then(|b| b.guest_count(ip)).unwrap();
+                unsafe { reference_tail(bcp, &text, prep.term, prep.k, count) }?
+            } else {
+                None
+            };
             let mut block_ran_any = false;
             for trial in 0..cfg.trials.max(1) {
                 let mut init_cpu = seed_trial(&mut sb, ip, trial);
@@ -1793,6 +1852,23 @@ fn verify_with_frozen_clock(pe: &MappedPe, cfg: &VerifyConfig) -> Result<BinaryV
                         super::x87::x87_reset();
                         super::avx512::avx512_restore(init_avx512);
                         unsafe { sb.load_snapshot() };
+                        // Joined regions contain only register operations and a final
+                        // transfer. No memory writes, SIMD, FP or x87 changes in the tail.
+                        let mut reference;
+                        let (aot_ref, aot_mask) = if let Some(tail) = &aot_tail {
+                            reference = clone_cpu(&gen_cpu);
+                            for ins in &tail.insns {
+                                if reference.rip != ins.ip()
+                                    || unsafe { step_generic_one(&mut reference, ins, &sb, pe, &mut factory) }
+                                        != StepStatus::Ok
+                                {
+                                    return Err(format!("invalid reference path at {:#x}", ins.ip()));
+                                }
+                            }
+                            (&reference, tail.flag_mask(reference.rip))
+                        } else {
+                            (&gen_cpu, jit_flag_mask)
+                        };
                         let mut acpu = clone_cpu(&init_cpu);
                         let run_res = unsafe { run_guarded(|| jit_cache.run_code_for_verify(&mut acpu, bcp, Some(enter), code, 256)) };
                         match run_res {
@@ -1803,6 +1879,7 @@ fn verify_with_frozen_clock(pe: &MappedPe, cfg: &VerifyConfig) -> Result<BinaryV
                             }
                             Ok((ex, _)) => {
                                 if unsafe { normalize_jit_exit(&mut acpu, ex, &sb) } {
+                                    rep.aot_region_trials += usize::from(aot_tail.is_some());
                                     let amem = unsafe { sb.capture() };
                                     let ax87 = super::x87::x87_snapshot();
                                     let aavx512 = super::avx512::avx512_snapshot();
@@ -1810,10 +1887,10 @@ fn verify_with_frozen_clock(pe: &MappedPe, cfg: &VerifyConfig) -> Result<BinaryV
                                         merge_diff(
                                             compare_states(
                                                 &acpu,
-                                                &gen_cpu,
+                                                aot_ref,
                                                 &amem,
                                                 &gen_mem,
-                                                jit_flag_mask,
+                                                aot_mask,
                                                 has_approx,
                                                 cfg.strict_nan_payload,
                                             ),
@@ -1875,15 +1952,22 @@ fn verify_with_frozen_clock(pe: &MappedPe, cfg: &VerifyConfig) -> Result<BinaryV
                             trace_ok = false;
                             break;
                         }
-                        let Some(prep) = (unsafe { jit::prep_block(bcp, cur_ip) }) else {
+                        let Some(mut prep) = (unsafe { jit::prep_block(bcp, cur_ip) }) else {
                             trace_ok = false;
                             break;
                         };
                         let ops = &prep.ops[..prep.k];
-                        let Some(insns) = (unsafe { decode_block_insns(ops) }) else {
+                        let Some(mut insns) = (unsafe { decode_block_insns(ops) }) else {
                             trace_ok = false;
                             break;
                         };
+                        let count = batch.guest_count(cur_ip).unwrap();
+                        if let Some(tail) = unsafe { reference_tail(bcp, &text, prep.term, prep.k, count) }? {
+                            insns.extend(tail.insns);
+                            prep.term = tail.term;
+                            prep.edge.live = tail.live;
+                            prep.live_out = tail.live[0] | tail.live[1];
+                        }
                         if insns.iter().any(|ins| is_approx_fp_mnemonic(ins.mnemonic())) {
                             trace_approx = true;
                         }
@@ -2102,6 +2186,38 @@ mod tests {
         pe[0x2000..0x2004].copy_from_slice(&0x1000u32.to_le_bytes());
         pe[0x2004..0x2008].copy_from_slice(&(0x1000u32 + code.len() as u32).to_le_bytes());
         pe
+    }
+
+    #[test]
+    fn verify_optimized_forward_regions_and_independent_tail_entries() {
+        let code = [
+            0xb8, 0xff, 0xff, 0xff, 0xff, // mov eax, -1
+            0xeb, 0x01, 0xcc,             // jmp next, skipping int3
+            0x83, 0xc0, 0x02,             // add eax, 2 (wrap to 1)
+            0x89, 0xc2,                   // mov edx, eax
+            0xeb, 0x01, 0xcc,             // jmp last
+            0x01, 0xca,                   // add edx, ecx (nonconstant input)
+            0x85, 0xd2,                   // test edx, edx
+            0x74, 0x01,                   // jz second_ret
+            0xc3, 0xc3,
+        ];
+        let mapped = MappedPe::from_bytes("regions.dll", &synth_pe(&code)).unwrap();
+        let cfg = VerifyConfig {
+            trials: 12, threads: 1,
+            rva_filter: Some((0x1000, 0x1000 + code.len() as u32)),
+            ..VerifyConfig::default()
+        };
+        // This small batch is translated on the calling thread. Exercise the optimized
+        // path even when the process-wide switch is at its production default.
+        jit::test_set_knobs(jit::TestKnobs { aot_opt: Some(true), ..jit::TestKnobs::NONE });
+        let rep = verify_mapped_pe(&mapped, &cfg).unwrap();
+        jit::test_set_knobs(jit::TestKnobs::NONE);
+        assert_eq!(rep.blocks_tested, 5, "{rep:?}");
+        assert_eq!(rep.trials_executed, 60, "{rep:?}");
+        assert_eq!(rep.total_critical_mismatches(), 0, "{rep:?}");
+        assert!(rep.linked_traces_tested > 0, "{rep:?}");
+        let joined = jit::budget_backedge_enabled();
+        assert_eq!(rep.aot_region_trials, if joined { 24 } else { 0 }, "{rep:?}");
     }
 
     #[test]

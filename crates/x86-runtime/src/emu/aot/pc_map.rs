@@ -718,6 +718,7 @@ pub(super) fn resolve_live_block_site(
             let built = unsafe {
                 let LiveBlockSpanCache { ref mut bc, ref mut scratch, ref mut tr_scratch, .. } =
                     *cache;
+                tr_scratch.aot_text = super::format::region_text(base, size);
                 let bcp: *mut BlockCache = &mut **bc;
                 let ho = block.code_off;
                 let co = block.cold_off;
@@ -969,6 +970,9 @@ pub fn inspect_aot_file_sites(
     let bcp: *mut BlockCache = &mut *bc;
     let mut scratch = Vec::new();
     let mut tr_scratch = jit::TrScratch::new();
+    if let Some(pe) = &mapped_pe {
+        tr_scratch.aot_text = unsafe { super::format::region_text(pe.base, pe.size) };
+    }
     let mut re_cache: HashMap<u64, Option<(Vec<NativeInsnSpan>, bool)>> = HashMap::new();
 
     let mut out = Vec::with_capacity(queries.len());

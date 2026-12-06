@@ -696,3 +696,67 @@ fn jit_bench_dll() {
     write_asm(&format!("dll_{:x}{}_jit5", first_root, if tso { "" } else { "_plain" }), &blocks5);
     println!("asm listing in {}", out_dir().display());
 }
+
+/// Same three entry points with and without region formation. Build and link before
+/// timing, alternate the order of samples and check every iteration's architectural result.
+#[test]
+#[ignore = "release-mode linked AOT execution diagnostic"]
+fn bench_linked_aot_regions() {
+    let bytes = [
+        0xba, 12, 0, 0, 0,       // mov edx, 12
+        0x83, 0xc2, 9,           // add edx, 9
+        0xeb, 1, 0xcc,           // jmp next / int3
+        0x83, 0xc2, 3,           // next: add edx, 3
+        0x41, 0x89, 0xd0,        // mov r8d, edx
+        0xeb, 1, 0xcc,           // jmp tail / int3
+        0x44, 0x01, 0xc0,        // tail: add eax, r8d
+        0x83, 0xe9, 1,           // sub ecx, 1
+        0x75, 0xe4,              // jne entry
+        0xcc,                    // unlinked exit
+    ];
+    let ptr = arena_alloc(0x1000, 64);
+    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len()) };
+    let ip = ptr as u64;
+    let ips = [ip, ip + 11, ip + 20];
+    let text = [(ptr as usize, ptr as usize + 0x1000)];
+    let build = |enabled| {
+        jit::test_set_knobs(jit::TestKnobs { aot_opt: Some(enabled), ..KNOBS_DEFAULT });
+        let mut batch = unsafe { aot::VerifyAotBatch::build_for_text(&ips, 1, &text) }.unwrap();
+        assert_eq!(batch.guest_count(ip), Some(if enabled { 9 } else { 3 }));
+        assert!(unsafe { batch.apply_intra_links() }.0 >= 3);
+        batch
+    };
+    let baseline = build(false);
+    let optimized = build(true);
+    jit::test_set_knobs(KNOBS_DEFAULT);
+    let mut bc = Box::new(BlockCache::new());
+    let mut cache = jit::JitCache::new();
+    let mut run = |batch: &aot::VerifyAotBatch, count: usize| {
+        let (enter, code) = batch.block_entry(ip).unwrap();
+        let mut cpu = Cpu::new_zeroed();
+        cpu.rip = ip;
+        cpu.gpr[1] = count as u64;
+        let begin = Instant::now();
+        let (_, steps) = unsafe {
+            cache.run_code_for_verify(&mut cpu, &mut *bc, Some(enter), code, 9 * count as i64 + 100)
+        };
+        let ns = begin.elapsed().as_nanos() as f64;
+        assert_eq!(cpu.gpr[0], count as u64 * 24);
+        assert_eq!((cpu.gpr[1], cpu.gpr[2], cpu.gpr[8]), (0, 24, 24));
+        assert_eq!(cpu.rip, ip + 28);
+        assert_eq!(steps, count as i64 * 9);
+        ns / count as f64
+    };
+    run(&baseline, 4096);
+    run(&optimized, 4096);
+    const N: usize = 10_000_000;
+    for i in 0..10 {
+        let (before, after) = if i % 2 == 0 {
+            (run(&baseline, N), run(&optimized, N))
+        } else {
+            let opt = run(&optimized, N);
+            (run(&baseline, N), opt)
+        };
+        eprintln!("linked AOT ns/iteration baseline={before:.3} region={after:.3}");
+    }
+}

@@ -453,6 +453,8 @@ pub(super) struct Tr<'a> {
     pub(super) term_live_out: u8,
     /// Whether this block decremented `XBUD` at entry (`PORT_JIT_BUDGET_LIGHT`).
     pub(super) bud_dec: bool,
+    /// Guest instructions charged by this block under the active budget policy.
+    pub(super) budget_len: usize,
     /// `PORT_JIT_FAST_NAN`: native IEEE-754 ARM64 FP without per-op x86 NaN checks.
     pub(super) fast_nan: bool,
     /// `PORT_JIT_LAST_BITS`: maintain `Cpu::last_bits` for `DF_GAME_REPL` hooks.
@@ -695,7 +697,7 @@ impl Tr<'_> {
             && !(bud_be && self.term_tests_budget(&term));
         self.zero_branch = None;
         if bud_dec {
-            self.a.addsub_ri(true, true, false, XBUD, XBUD, (8 * n) as u32, false);
+            self.a.addsub_ri(true, true, false, XBUD, XBUD, (8 * self.budget_len) as u32, false);
         }
         let bfix = (!bud_be).then(|| self.a.tbnz(XBUD, 63));
 
@@ -954,6 +956,7 @@ impl Tr<'_> {
             self.flush_ymm_dirty_mask(se.ymm_dirty_pending);
             self.flush_x87_top_for_exit(se.x87_top_known, se.x87_top_dirty, se.x87_sw_top_dirty);
             if self.bud_dec {
+                debug_assert!(n - se.k <= self.budget_len);
                 self.a.addsub_ri(true, false, false, XBUD, XBUD, (8 * (n - se.k)) as u32, false);
             }
             self.exit_side(self.ops[se.k].ip);

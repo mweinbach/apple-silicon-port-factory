@@ -1,8 +1,8 @@
 //! AOT translation cache, translator side (`AW2_DLL_AOT`; directory, file format and
 //! loading live in [`crate::emu::aot`]).
 //!
-//! An AOT block is the JIT's translation of the same block (`prep_block` + `Tr`, identical
-//! analysis) emitted in AOT mode:
+//! AOT uses the JIT's block analysis and emitter, with optional bounded region
+//! optimization between the two stages. AOT code is emitted:
 //! - into a scratch buffer, as if placed at its final address in an AOT region whose shared
 //!   stubs sit at offset 0 (`Asm::vbase`; stub branches are PC-relative, so the code is
 //!   valid wherever the region lands);
@@ -59,6 +59,8 @@ pub(in crate::emu) struct AotReloc {
 
 /// One block translated in AOT emission mode (word positions are block-relative).
 pub(in crate::emu) struct AotBlock {
+    /// Build-time accounting only. No mutable counters in executable code.
+    pub opt: OptStats,
     pub words: Vec<u32>,
     /// Words on the main path.
     pub main: u32,
@@ -299,7 +301,12 @@ unsafe fn aot_translate_rec(
     tr_scratch: &mut TrScratch,
     record_spans: bool,
 ) -> Option<(AotBlock, Vec<super::translate::NativeInsnSpan>)> {
-    let p = prep_block_with(bc, ip, &mut tr_scratch.info_factory)?;
+    let mut p = prep_block_with(bc, ip, &mut tr_scratch.info_factory)?;
+    let opt = if aot_opt_enabled() {
+        region::optimize(bc, &mut p, &tr_scratch.aot_text, &mut tr_scratch.info_factory)
+    } else {
+        OptStats::default()
+    };
     let cap = MAX_BLOCK_BYTES / 4;
     // Asm::emit initializes every word below pos. Fixups only read previously emitted
     // words and the copy below ends at pos, so leave the unused tail alone between blocks.
@@ -310,6 +317,11 @@ unsafe fn aot_translate_rec(
     let st = aot_stub_addrs(vbase, offs);
     let ops = &p.ops[..p.k];
     let mut tr = new_tr(Asm::new(scratch.as_mut_ptr(), vaddr, cap), ops, &p, &st, true, tr_scratch);
+    // Light accounting only charged the final block before joining. Earlier
+    // operations cannot side-exit. Full accounting charges every original slot.
+    if opt.joins != 0 && budget_light_enabled() {
+        tr.budget_len -= opt.forward_slots;
+    }
     if record_spans {
         tr.pc_map = Some(Vec::with_capacity(p.k + 8));
     }
@@ -342,6 +354,7 @@ unsafe fn aot_translate_rec(
     tr.return_scratch(tr_scratch);
     Some((
         AotBlock {
+            opt,
             words,
             main: main as u32,
             cold_code_end,

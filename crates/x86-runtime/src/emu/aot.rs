@@ -37,6 +37,7 @@ pub use callbacks::{
 };
 pub(super) use cfg_discover::discover_blocks_for_verify;
 pub use format::aot_cached_preferred_base;
+pub(super) use format::region_text;
 #[cfg_attr(not(test), allow(unused_imports))]
 pub(super) use format::{codegen_hash, decode, AotKey};
 #[cfg(test)]

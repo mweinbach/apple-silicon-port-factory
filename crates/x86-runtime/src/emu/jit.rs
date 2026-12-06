@@ -41,6 +41,8 @@ mod lazy;
 mod mmx_gather;
 mod more;
 mod ops;
+mod region;
+pub(super) use region::OptStats;
 mod stubs;
 mod translate;
 mod vec;
@@ -470,6 +472,7 @@ fn hot_threshold() -> u32 {
 #[cfg(test)]
 #[derive(Clone, Copy, Default)]
 pub(super) struct TestKnobs {
+    pub aot_opt: Option<bool>,
     pub ras: Option<bool>,
     pub flags_dead: Option<u8>,
     pub ro_plain: Option<bool>,
@@ -504,6 +507,7 @@ pub(super) struct TestKnobs {
 impl TestKnobs {
     /// Every knob from the environment.
     pub const NONE: Self = Self {
+        aot_opt: None,
         ras: None,
         flags_dead: None,
         ro_plain: None,
@@ -540,6 +544,16 @@ pub(super) fn test_set_knobs(k: TestKnobs) {
 #[cfg(test)]
 pub(super) fn test_set_ro(ranges: Vec<(u64, u64)>) {
     TEST_RO.with(|c| *c.borrow_mut() = ranges);
+}
+
+/// Resolve through the same registry (including manifest overrides) as the AOT key.
+pub(super) fn aot_opt_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_KNOBS.with(|c| c.get().aot_opt) {
+        return v;
+    }
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| port_manifest::knobs::get_bool("PORT_AOT_OPT"))
 }
 
 fn env_knob(name: &str, default: u32) -> u32 {

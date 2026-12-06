@@ -34,23 +34,26 @@ pub(super) const PARALLEL_WORKER_STACK: usize = 8 << 20;
 /// Each [`BlockCache`] reserves ~74 MiB of lazily-committed virtual memory; reusing one
 /// pool across BFS levels, translation, and all mapped modules avoids repeated `mmap`/
 /// `munmap` TLB shootdowns while giving every worker exclusive `&mut BlockCache` ownership.
-pub(super) struct WorkerCaches(Vec<Box<BlockCache>>);
+pub(super) struct WorkerCaches {
+    caches: Vec<Box<BlockCache>>,
+    pub(super) text: Vec<(usize, usize)>,
+}
 
 impl WorkerCaches {
     pub(super) fn new() -> Self {
-        Self(Vec::new())
+        Self { caches: Vec::new(), text: Vec::new() }
     }
     pub(super) fn get_one(&mut self) -> *mut BlockCache {
-        if self.0.is_empty() {
-            self.0.push(Box::new(BlockCache::new()));
+        if self.caches.is_empty() {
+            self.caches.push(Box::new(BlockCache::new()));
         }
-        &mut *self.0[0]
+        &mut *self.caches[0]
     }
     pub(super) fn ensure(&mut self, n: usize) -> &mut [Box<BlockCache>] {
-        while self.0.len() < n {
-            self.0.push(Box::new(BlockCache::new()));
+        while self.caches.len() < n {
+            self.caches.push(Box::new(BlockCache::new()));
         }
-        &mut self.0[..n]
+        &mut self.caches[..n]
     }
 }
 
@@ -222,6 +225,7 @@ impl ChunkAssembler {
         }
         self.hot_w += main;
         self.cold_w += cold;
+        img.opt.add(b.opt);
         self.pending.push((ip, from_off, b));
         true
     }
@@ -240,7 +244,7 @@ impl ChunkAssembler {
 /// region at `vbase`. Blocks the translator rejects are skipped (the JIT handles them).
 #[cfg_attr(not(test), allow(dead_code))]
 pub(super) unsafe fn build_image(bc: *mut BlockCache, ips: &[u64], vbase: usize) -> Option<Image> {
-    build_image_with_limits(bc, ips, vbase, AOT_BANK_SPAN, MAX_CODE)
+    build_image_with_limits(bc, ips, vbase, AOT_BANK_SPAN, MAX_CODE, &[])
 }
 
 pub(super) unsafe fn build_image_with_limits(
@@ -249,6 +253,7 @@ pub(super) unsafe fn build_image_with_limits(
     vbase: usize,
     bank_span: usize,
     max_code: usize,
+    text: &[(usize, usize)],
 ) -> Option<Image> {
     let mut stub_buf = vec![0u32; AOT_STUBS_BYTES / 4];
     let offs = jit::aot_emit_stubs(stub_buf.as_mut_ptr(), vbase)?;
@@ -256,6 +261,7 @@ pub(super) unsafe fn build_image_with_limits(
     let mut asm = ChunkAssembler::with_limits(bank_span, max_code);
     let mut scratch = Vec::new();
     let mut tr_scratch = jit::TrScratch::new();
+    tr_scratch.aot_text.extend_from_slice(text);
     for &ip in ips {
         if let Some(b) = jit::aot_translate(
             bc,
@@ -287,7 +293,7 @@ pub(in crate::emu) unsafe fn build_image_for_test_with_limits(
     bank_span: usize,
     max_code: usize,
 ) -> Option<Image> {
-    build_image_with_limits(bc, ips, BUILD_VBASE, bank_span, max_code)
+    build_image_with_limits(bc, ips, BUILD_VBASE, bank_span, max_code, &[])
 }
 
 /// Translate `ips` (sorted, deduplicated) in AOT emission mode using up to `threads` worker
@@ -349,7 +355,7 @@ pub(super) unsafe fn build_image_with_threads_and_limits_qos(
     worker_qos: Option<u32>,
 ) -> Option<Image> {
     if threads <= 1 || ips.len() < 2 {
-        return build_image_with_limits(pool.get_one(), ips, vbase, bank_span, max_code);
+        return build_image_with_limits(pool.get_one(), ips, vbase, bank_span, max_code, &pool.text);
     }
 
     let mut stub_buf = vec![0u32; AOT_STUBS_BYTES / 4];
@@ -363,12 +369,14 @@ pub(super) unsafe fn build_image_with_threads_and_limits_qos(
     let chunks: Vec<&[u64]> = ips.chunks(chunk_len).collect();
     let n_chunks = chunks.len();
     let next_chunk = AtomicUsize::new(0);
+    let text = pool.text.clone();
     let worker_bcs = pool.ensure(workers);
 
     let mut all_chunks: Vec<(usize, Vec<(u64, jit::AotBlock)>)> = Vec::with_capacity(n_chunks);
     std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(workers);
         for (wi, local_bc) in worker_bcs.iter_mut().enumerate() {
+            let text = &text;
             let chunks_ref = &chunks;
             let next_ref = &next_chunk;
             let h = std::thread::Builder::new()
@@ -381,6 +389,7 @@ pub(super) unsafe fn build_image_with_threads_and_limits_qos(
                     let bcp: *mut BlockCache = &mut **local_bc;
                     let mut scratch = Vec::with_capacity(jit::AOT_MAX_BLOCK_BYTES / 4);
                     let mut tr_scratch = jit::TrScratch::new();
+                    tr_scratch.aot_text.clone_from(text);
                     let mut done: Vec<(usize, Vec<(u64, jit::AotBlock)>)> = Vec::new();
                     loop {
                         let ci = next_ref.fetch_add(1, Ordering::Relaxed);
@@ -461,6 +470,7 @@ pub(super) unsafe fn build_image_with_threads_pcmap(
         let bcp = pool.get_one();
         let mut scratch = Vec::new();
         let mut tr_scratch = jit::TrScratch::new();
+        tr_scratch.aot_text.clone_from(&pool.text);
         for &ip in ips {
             if let Some((b, spans)) = jit::aot_translate_with_spans(
                 bcp,
@@ -488,12 +498,14 @@ pub(super) unsafe fn build_image_with_threads_pcmap(
     let chunks: Vec<&[u64]> = ips.chunks(chunk_len).collect();
     let n_chunks = chunks.len();
     let next_chunk = AtomicUsize::new(0);
+    let text = pool.text.clone();
     let worker_bcs = pool.ensure(workers);
     type ChunkOut = Vec<(u64, jit::AotBlock, Vec<jit::NativeInsnSpan>)>;
     let mut all_chunks: Vec<(usize, ChunkOut)> = Vec::with_capacity(n_chunks);
     std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(workers);
         for (wi, local_bc) in worker_bcs.iter_mut().enumerate() {
+            let text = &text;
             let chunks_ref = &chunks;
             let next_ref = &next_chunk;
             let h = std::thread::Builder::new()
@@ -506,6 +518,7 @@ pub(super) unsafe fn build_image_with_threads_pcmap(
                     let bcp: *mut BlockCache = &mut **local_bc;
                     let mut scratch = Vec::with_capacity(jit::AOT_MAX_BLOCK_BYTES / 4);
                     let mut tr_scratch = jit::TrScratch::new();
+                    tr_scratch.aot_text.clone_from(text);
                     let mut done: Vec<(usize, ChunkOut)> = Vec::new();
                     loop {
                         let ci = next_ref.fetch_add(1, Ordering::Relaxed);
@@ -743,6 +756,12 @@ pub fn aot_prewarm_all_mapped(max_roots_per_module: usize) -> Vec<AotPrewarmRepo
             });
             continue;
         }
+        if jit::aot_opt_enabled() {
+            log::info!(
+                "emu aot: prewarm {name}: {} regions, {} joined edges, {} constants folded, {} dead operations removed",
+                img.opt.regions, img.opt.joins, img.opt.folded, img.opt.removed,
+            );
+        }
         let path = cache_file(&name, &key);
         match write_atomic(&path, &encode(&name, &key, &img, 0)) {
             Ok(()) => {
@@ -897,7 +916,14 @@ pub(in crate::emu) struct VerifyAotBatch {
 }
 
 impl VerifyAotBatch {
+    #[cfg(test)]
     pub(in crate::emu) unsafe fn build(ips: &[u64], threads: usize) -> Option<Self> {
+        Self::build_for_text(ips, threads, &[])
+    }
+
+    pub(in crate::emu) unsafe fn build_for_text(
+        ips: &[u64], threads: usize, text: &[(usize, usize)],
+    ) -> Option<Self> {
         if ips.is_empty() || !jit_writable() {
             return None;
         }
@@ -905,6 +931,7 @@ impl VerifyAotBatch {
         sorted.sort_unstable();
         sorted.dedup();
         let mut pool = WorkerCaches::new();
+        pool.text.extend_from_slice(text);
         let build_threads = if sorted.len() >= PARALLEL_MIN_BLOCKS {
             threads.max(1)
         } else {
@@ -977,6 +1004,11 @@ impl VerifyAotBatch {
     #[inline]
     pub(in crate::emu) fn block_entry(&self, ip: u64) -> Option<(usize, usize)> {
         self.blocks.get(&ip).map(|&(enter, code, _)| (enter, code))
+    }
+
+    #[inline]
+    pub(in crate::emu) fn guest_count(&self, ip: u64) -> Option<usize> {
+        self.blocks.get(&ip).map(|&(_, _, i)| self.img.blocks[i].guest as usize)
     }
 
     #[inline]

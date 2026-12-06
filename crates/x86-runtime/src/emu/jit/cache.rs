@@ -2255,6 +2255,8 @@ pub(super) unsafe fn prep_block_with(
 /// translation (`JitCache::translate_jit` and `aot_translate`), avoiding ~13 fresh heap
 /// allocations per translated block.
 pub(in crate::emu) struct TrScratch {
+    /// Immutable executable sections of the current mapped PE, empty for live JIT.
+    pub(in crate::emu) aot_text: Vec<(usize, usize)>,
     pub(super) info_factory: iced_x86::InstructionInfoFactory,
     pub(super) side_exits: Vec<SideExit>,
     pub(super) slow: Vec<SlowMem>,
@@ -2282,6 +2284,7 @@ pub(in crate::emu) struct TrScratch {
 impl TrScratch {
     pub(in crate::emu) fn new() -> Self {
         Self {
+            aot_text: Vec::new(),
             info_factory: iced_x86::InstructionInfoFactory::new(),
             side_exits: Vec::new(),
             slow: Vec::new(),
@@ -2431,6 +2434,7 @@ pub(super) fn new_tr<'a>(
         zero_branch: None,
         term_live_out: 0,
         bud_dec: true,
+        budget_len: ops.len(),
         fast_nan: fast_nan_enabled(),
         lb_on: last_bits_enabled(),
         xv: if xmm_pin_enabled() { 0xFFFF } else { 0 },

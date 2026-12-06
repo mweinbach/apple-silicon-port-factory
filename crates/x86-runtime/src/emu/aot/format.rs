@@ -124,6 +124,7 @@ pub(in crate::emu) fn codegen_hash() -> u64 {
             include_bytes!("../jit/xmm.rs"),
             include_bytes!("../jit/lazy.rs"),
             include_bytes!("../jit/aot.rs"),
+            include_bytes!("../jit/region.rs"),
             include_bytes!("../fast.rs"),
             include_bytes!("../fast/x87.rs"),
             include_bytes!("../fast/avx512.rs"),
@@ -235,6 +236,20 @@ pub(super) unsafe fn validate_mapped_pe32_plus(base: usize, size: usize) -> Resu
 /// Executable sections `[start, end)` of the PE32+ AMD64 image mapped at `[base, base + size)`
 /// (empty if the headers are not a valid AMD64 PE32+ image).
 pub(super) unsafe fn exec_sections(base: usize, size: usize) -> Vec<(usize, usize)> {
+    code_sections(base, size, false)
+}
+
+/// Only explicitly readable, executable, non-writable, non-discardable PE sections
+/// can supply bytes beyond an AOT block's original boundary.
+pub(in crate::emu) unsafe fn region_text(base: usize, size: usize) -> Vec<(usize, usize)> {
+    if jit::aot_opt_enabled() {
+        code_sections(base, size, true)
+    } else {
+        Vec::new()
+    }
+}
+
+unsafe fn code_sections(base: usize, size: usize, immutable: bool) -> Vec<(usize, usize)> {
     const CNT_CODE: u32 = 0x20;
     const MEM_EXECUTE: u32 = 0x2000_0000;
     let mut out = Vec::new();
@@ -254,6 +269,12 @@ pub(super) unsafe fn exec_sections(base: usize, size: usize) -> Vec<(usize, usiz
         let vsize = rd32(e + 8) as usize;
         let va = rd32(e + 12) as usize;
         let ch = rd32(e + 36);
+        const MEM_READ: u32 = 0x4000_0000;
+        const MEM_WRITE: u32 = 0x8000_0000;
+        const DISCARDABLE: u32 = 0x0200_0000;
+        if immutable && ch & (MEM_EXECUTE | MEM_READ | MEM_WRITE | DISCARDABLE) != MEM_EXECUTE | MEM_READ {
+            continue;
+        }
         if ch & (MEM_EXECUTE | CNT_CODE) == 0 || vsize == 0 {
             continue;
         }
@@ -317,6 +338,15 @@ pub(super) unsafe fn image_hash(base: usize, size: usize) -> [u64; 2] {
     for (s, e) in exec_sections(base, size) {
         h.word((s - base) as u64);
         h.bytes(core::slice::from_raw_parts(s as *const u8, e - s));
+    }
+    // The same instruction bytes can be mapped with different section permissions.
+    // Bind eligibility to the key, using RVAs so rebasing does not change the digest.
+    if jit::aot_opt_enabled() {
+        h.word(u64::from_le_bytes(*b"REGION01"));
+        for (s, e) in region_text(base, size) {
+            h.word((s - base) as u64);
+            h.word((e - base) as u64);
+        }
     }
     if let Some(vm) = super::volatile::parse_mapped_volatile_metadata(base, size) {
         h.word(0x564F_4C4D_4554_4131u64); // "VOLMETA1" domain separator
@@ -423,6 +453,8 @@ impl RelocEnt {
 }
 
 pub(in crate::emu) struct Image {
+    /// Build diagnostics. Never serialized or consulted when installing a cache.
+    pub(super) opt: jit::OptStats,
     pub(in crate::emu) stubs: AotStubOffs,
     /// Region byte offsets of every `AOT_STUBS_BYTES` stub bank (16-byte aligned, strictly
     /// ascending, always starting at `0`). Bank `0` lives at `[0..AOT_STUBS_BYTES)`; each
@@ -448,6 +480,7 @@ pub(in crate::emu) struct Image {
 impl Default for Image {
     fn default() -> Self {
         Self {
+            opt: jit::OptStats::default(),
             stubs: AotStubOffs::default(),
             stub_banks: vec![0],
             blocks: Vec::new(),

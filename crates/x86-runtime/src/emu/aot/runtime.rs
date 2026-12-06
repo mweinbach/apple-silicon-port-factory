@@ -1775,6 +1775,7 @@ unsafe fn revalidate_dir(d: &mut Dir, cur_sg: u32, delta: &crate::exe::VaDelta) 
             let m = &d.modules[mi];
             let b = m.img.blocks[bi];
             if verify_mode() != 0 && !m.slot_held[bi] {
+                tr_scratch.aot_text = super::format::region_text(m.base, m.size);
                 let bc = vbc.get_or_insert_with(|| Box::new(BlockCache::new()));
                 let bcp: *mut BlockCache = &mut **bc;
                 let bank_vbase = m.host_addr(m.img.bank_of_off(b.code_off));
@@ -2388,6 +2389,7 @@ unsafe fn install_image_opts(
         let bcp: *mut BlockCache = &mut *bc;
         let mut scratch = Vec::new();
         let mut tr_scratch = jit::TrScratch::new();
+        tr_scratch.aot_text = super::format::region_text(m.base, m.size);
         for bi in 0..n {
             let b = m.img.blocks[bi];
             if m.dead[bi].load(Ordering::Relaxed) != 0 || m.slot_held[bi] || !verify.picks(b.ip) {
