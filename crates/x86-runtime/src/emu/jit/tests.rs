@@ -680,3 +680,75 @@ fn compact_cas_keeps_ordering_accumulator_aliases_and_boundary_semantics() {
     }
     test_set_knobs(TestKnobs::NONE);
 }
+
+#[test]
+fn compact_plain_frame_preserves_all_eight_arguments_and_pinned_state() {
+    use crate::emu::{jit_tests::arena_alloc, routes::test_set_extra_plain_flags, DF_PLAIN, DF_PLAIN_XMM};
+    if !plaincall_enabled() {
+        return;
+    }
+
+    unsafe extern "win64" fn leaf(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, h: u64, i: u64) -> u64 {
+        let result = a + 2 * b + 3 * c + 4 * d + 5 * e + 6 * f + 7 * h + 8 * i;
+        core::arch::asm!(
+            "mov x7, #0", "mov x8, #0", "mov x9, #0", "mov x10, #0", "mov x11, #0",
+            "mov x12, #0", "mov x13, #0", "mov x14, #0", "mov x15, #0",
+            "movi v0.16b, #0x77", "movi v16.16b, #0xcc",
+            out("x7") _, out("x8") _, out("x9") _, out("x10") _, out("x11") _,
+            out("x12") _, out("x13") _, out("x14") _, out("x15") _, out("v0") _, out("v16") _,
+            options(nomem, nostack, preserves_flags)
+        );
+        result
+    }
+
+    let host = leaf as *const () as usize;
+    let ip = arena_alloc(1024, 64);
+    let sp = arena_alloc(512, 64);
+    let target = ip as u64 + 128;
+    // CALL rel32, unlinked fallthrough. Keep the host inside rel32 reach.
+    unsafe {
+        let bytes = [0xe8u8, 123, 0, 0, 0, 0xcc];
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), ip, bytes.len());
+        for i in 4..8 {
+            sp.add(i * 8).cast::<u64>().write_unaligned(i as u64 + 1);
+        }
+    }
+    crate::exe::register_native_va(target, host);
+    for xmm in [false, true] {
+        test_set_extra_plain_flags(host, DF_PLAIN | if xmm { DF_PLAIN_XMM } else { 0 });
+        for ras in [false, true] {
+            let mut baseline = 0;
+            for backend in [0, OPT_PLAIN] {
+                test_set_knobs(TestKnobs { backend: Some(backend), ras: Some(ras), ..TestKnobs::NONE });
+                let mut cache = JitCache::new();
+                let mut blocks = Box::new(BlockCache::new());
+                let words = unsafe { test_translate_live_words(ip as u64, &mut *blocks) }.unwrap();
+                if backend == 0 {
+                    baseline = words.len();
+                } else {
+                    assert!(words.len() < baseline, "plain frame: {baseline} -> {}", words.len());
+                }
+                let code = unsafe { cache.compile_single_for_verify(ip as u64, &mut *blocks) }.unwrap();
+                let mut cpu = Cpu::new_zeroed();
+                cpu.rip = ip as u64;
+                cpu.gpr = core::array::from_fn(|i| i as u64 + 999);
+                cpu.gpr[4] = sp as u64;
+                cpu.xmm[0] = u128::MAX;
+                cpu.ymm_hi[0] = 0x88776655;
+                for (i, r) in [1, 2, 8, 9].into_iter().enumerate() {
+                    cpu.gpr[r] = i as u64 + 1;
+                }
+                let mut expected = cpu.gpr;
+                expected[0] = 204;
+                unsafe { cache.run_code_for_verify(&mut cpu, &mut *blocks, None, code, 16) };
+                assert_eq!(cpu.rip, ip as u64 + 5);
+                assert_eq!(cpu.gpr, expected, "ras={ras} xmm={xmm}");
+                assert_eq!(cpu.xmm[0], if xmm { u128::from_le_bytes([0x77; 16]) } else { u128::MAX });
+                assert_eq!(cpu.ymm_hi[0], 0x88776655);
+            }
+        }
+    }
+    crate::exe::unregister_native_va(target);
+    test_set_extra_plain_flags(host, 0);
+    test_set_knobs(TestKnobs::NONE);
+}

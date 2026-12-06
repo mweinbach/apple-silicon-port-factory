@@ -1856,10 +1856,31 @@ impl Tr<'_> {
         // AAPCS64 designates `v16..v31` as caller-saved; even integer-only `DF_PLAIN` builtins
         // (e.g. NEON `memcpy`/`memset` or LLVM auto-vectorized Rust) can clobber `v16..v31`,
         // so pinned XMM registers must always be spilled before `blr` and reloaded afterward.
+        let compact = self.opt & OPT_PLAIN != 0;
         if self.xpin {
+            // A second integer call can skip both the call and return from
+            // spill_xmm. A vector-using block still reloads on entry.
+            let skip = compact.then(|| self.a.tbnz(XBUD, 2));
             self.a.bl_to(self.spill_xmm);
+            if let Some(fix) = skip {
+                self.a.bind(fix);
+            }
         }
-        if self.ras_miss != 0 {
+        // Preserve x7 before marshalling the eighth argument, and restore it
+        // independently of the XCPU load. Like the shared indirect-call stub,
+        // this is valid only for a non-reentrant plain leaf. The final 8 bytes
+        // of the 16-byte aligned frame are reserved for the guest FPCR.
+        let save_ras = self.ras_miss != 0;
+        if compact {
+            let start = if save_ras { XRAS } else { XBUD };
+            self.a.stp_pre(start, start + 1, 31, -80);
+            for i in [2, 4, 6] {
+                self.a.stp_x(start + i, start + i + 1, 31, (i * 8) as i32);
+            }
+            if save_ras {
+                self.a.str(64, XCPU, 31, 64);
+            }
+        } else if save_ras {
             self.a.str(64, XRAS, XCPU, OFF_RAS);
         }
         // `DF_PLAIN` builtins are real Win32/CRT `extern "win64"` functions (never `DF_GAME_REPL`),
@@ -1871,29 +1892,46 @@ impl Tr<'_> {
         self.a.ldp_x(6, 7, g(4), 0x30);
         // q0..q3 = xmm0..3 only when the callee takes/returns float values (`inline_variant`).
         if needs_xmm {
-            for q in 0..4 {
-                self.a.ldr(128, q, XCPU, OFF_XMM + 16 * q);
+            if compact {
+                self.a.ldp_q(0, 1, XCPU, OFF_XMM as i32);
+                self.a.ldp_q(2, 3, XCPU, (OFF_XMM + 32) as i32);
+            } else {
+                for q in 0..4 {
+                    self.a.ldr(128, q, XCPU, OFF_XMM + 16 * q);
+                }
             }
         }
-        // Save the caller-saved pinned registers (r10..r15, Cpu pointer, budget) and guest FPCR.
-        self.a.addsub_ri(true, true, false, 31, 31, 80, false); // sub sp, sp, #80
-        self.a.stp_x(8, 9, 31, 0);
-        self.a.stp_x(10, 11, 31, 16);
-        self.a.stp_x(12, 13, 31, 32);
-        self.a.stp_x(14, 15, 31, 48);
+        if !compact {
+            self.a.addsub_ri(true, true, false, 31, 31, 80, false);
+            self.a.stp_x(8, 9, 31, 0);
+            self.a.stp_x(10, 11, 31, 16);
+            self.a.stp_x(12, 13, 31, 32);
+            self.a.stp_x(14, 15, 31, 48);
+        }
         self.mov_host_lit(XA, h, hva, bail.is_some(), src);
         if needs_xmm {
-            self.a.call_with_host_fpcr(64);
+            self.a.call_with_host_fpcr(if compact { 72 } else { 64 });
         } else {
             self.a.blr(XA);
         }
-        self.a.ldp_x(8, 9, 31, 0);
-        self.a.ldp_x(10, 11, 31, 16);
-        self.a.ldp_x(12, 13, 31, 32);
-        self.a.ldp_x(14, 15, 31, 48);
-        self.a.addsub_ri(true, false, false, 31, 31, 80, false); // add sp, sp, #80
-        if self.ras_miss != 0 {
-            self.a.ldr(64, XRAS, XCPU, OFF_RAS);
+        if compact {
+            let start = if save_ras { XRAS } else { XBUD };
+            if save_ras {
+                self.a.ldr(64, XCPU, 31, 64);
+            }
+            for i in [6, 4, 2] {
+                self.a.ldp_x(start + i, start + i + 1, 31, (i * 8) as i32);
+            }
+            self.a.ldp_post(start, start + 1, 31, 80);
+        } else {
+            self.a.ldp_x(8, 9, 31, 0);
+            self.a.ldp_x(10, 11, 31, 16);
+            self.a.ldp_x(12, 13, 31, 32);
+            self.a.ldp_x(14, 15, 31, 48);
+            self.a.addsub_ri(true, false, false, 31, 31, 80, false);
+            if save_ras {
+                self.a.ldr(64, XRAS, XCPU, OFF_RAS);
+            }
         }
         if let Some((target, fall)) = bail {
             let ok = self.a.cbnz(true, 0);
