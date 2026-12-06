@@ -9,6 +9,8 @@ const N: u32 = 2_000_000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Case {
     Cas,
+    Cas32,
+    Xadd32,
     Plain,
     PlainIndirect,
     Shuffle,
@@ -21,7 +23,7 @@ enum Case {
 impl Case {
     fn backend(self) -> Option<u8> {
         match self {
-            Self::Cas => Some(jit::OPT_ATOMIC),
+            Self::Cas | Self::Cas32 | Self::Xadd32 => Some(jit::OPT_ATOMIC),
             Self::Plain | Self::PlainIndirect => Some(jit::OPT_PLAIN),
             Self::Shuffle | Self::MemoryShuffle => Some(jit::OPT_SHUFFLE),
             Self::Indirect => Some(jit::OPT_IC),
@@ -36,7 +38,8 @@ impl Case {
         a.mov(r9d, N)?;
         a.xor(eax, eax)?;
         match self {
-            Self::Cas => a.mov(edx, 1)?,
+            Self::Cas | Self::Cas32 => a.mov(edx, 1)?,
+            Self::Xadd32 => {}
             Self::Plain | Self::PlainIndirect => {
                 a.sub(rsp, 0x48)?;
                 a.mov(ecx, 7)?;
@@ -58,10 +61,20 @@ impl Case {
         a.jmp(top)?;
         a.set_label(&mut top)?;
         match self {
-            Self::Cas => {
+            Self::Cas | Self::Cas32 => {
                 // Alternating success and failure, old value carried in RAX.
-                a.lock().cmpxchg(qword_ptr(rcx), rdx)?;
+                if self == Self::Cas32 {
+                    a.lock().cmpxchg(dword_ptr(rcx), edx)?;
+                } else {
+                    a.lock().cmpxchg(qword_ptr(rcx), rdx)?;
+                }
                 a.add(edx, 1)?;
+            }
+            Self::Xadd32 => {
+                // A displaced reference count. The loop counter kills the
+                // flags and EAX receives the previous count on every trip.
+                a.mov(eax, 1)?;
+                a.lock().xadd(dword_ptr(rcx + 24), eax)?;
             }
             Self::Plain | Self::PlainIndirect => {
                 if self == Self::PlainIndirect {
@@ -145,8 +158,11 @@ fn measure(case: Case, ip: u64, data: usize, opt: bool) -> ResultRow {
         mem::TEST_NO_TSO.with(|v| v.set(false));
         fast::arm64::FORCE.with(|f| f.set(Some(!jit_on && opt)));
         jit::force(if jit_on { 1 } else { 2 });
-        let init: [u8; 64] =
-            core::array::from_fn(|i| if case == Case::Cas { 0 } else { i as u8 + 1 });
+        let init: [u8; 64] = if matches!(case, Case::Cas | Case::Cas32 | Case::Xadd32) {
+            [0; 64]
+        } else {
+            core::array::from_fn(|i| i as u8 + 1)
+        };
         let reset = || core::ptr::copy_nonoverlapping(init.as_ptr(), data as *mut u8, init.len());
         let call = || emu_run_full(ip, [data as u64, 0, 0, 0, 0, 0, 0, 0], [0; 4], [0; 8]);
         reset();
@@ -165,8 +181,13 @@ fn measure(case: Case, ip: u64, data: usize, opt: bool) -> ResultRow {
         let arm_ops = fast::arm64::EXECUTED.with(|n| n.get());
         assert_eq!(translated > 0, jit_on);
         assert_eq!(arm_ops >= u64::from(N), opt && case == Case::Registers);
-        if case == Case::Cas {
+        if matches!(case, Case::Cas | Case::Cas32 | Case::Xadd32) {
             assert_eq!(result.0, u64::from(N - 1));
+            let offset = if case == Case::Xadd32 { 24 } else { 0 };
+            assert_eq!(
+                ((data + offset) as *const u32).read_unaligned(),
+                N - u32::from(case != Case::Xadd32)
+            );
         }
         if case == Case::Indirect {
             assert_eq!(result.0, u64::from(N));
@@ -201,6 +222,8 @@ fn bench_optimization_switches() {
     }
     for case in [
         Case::Cas,
+        Case::Cas32,
+        Case::Xadd32,
         Case::Plain,
         Case::PlainIndirect,
         Case::Shuffle,
