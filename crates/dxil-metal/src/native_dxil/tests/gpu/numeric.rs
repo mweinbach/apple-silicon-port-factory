@@ -172,3 +172,77 @@ pub(super) fn run(g: &Gpu, reference: bool) {
         }
     }
 }
+
+#[test]
+#[ignore = "requires a physical Metal 4 device"]
+fn division_and_multiply_add_at_half_texture_boundaries() {
+    const DXIL: &[u8] = include_bytes!("../../fixtures/half_store.dxil");
+    const N: usize = 16;
+    const GUARD: u32 = 0xcdcd_cdcd;
+
+    // Pin the native arithmetic on this device. The source allows contraction.
+    // Both direct division and the split sum give exactly 1. Multiplying by a
+    // rounded reciprocal or fusing the sum gives the preceding float instead.
+    // The two adjacent floats truncate to different halves on a texture write.
+    let a = 41f32;
+    let e = 1f32 / 4096.;
+    // x*y is halfway between adjacent floats. The even one plus z is 1.
+    let (x, y, z) = (1. + e, 1.5 - e, -0.5 - e / 2.);
+    assert_eq!([a * a.recip(), x.mul_add(y, z)], [1f32.next_down(); 2]);
+
+    let mut input = [GUARD; N * 8];
+    let mut words = input;
+    let mut pixels = [GUARD; N * 2];
+    for (lane, pixel) in pixels[..N].iter_mut().enumerate() {
+        // Move either result across the threshold and vary each sign.
+        let (p, bias) = match lane % 4 {
+            0 => (a, z),
+            1 => (a.next_down(), z),
+            2 => (a, z.next_down()),
+            _ => (a.next_up(), z.next_up()),
+        };
+        let p = if lane & 4 == 0 { p } else { -p };
+        let (x, bias) = if lane & 8 == 0 {
+            (x, bias)
+        } else {
+            (-x, -bias)
+        };
+        let (q, sum) = (p / a, x * y + bias);
+        let i = lane * 8;
+        input[i..i + 5].copy_from_slice(&[p, a, x, y, bias].map(f32::to_bits));
+        words[i..i + 5].copy_from_slice(&input[i..i + 5]);
+        words[i + 5..i + 7].copy_from_slice(&[q.to_bits(), sum.to_bits()]);
+        *pixel = pack(q) | (pack(sum) << 16);
+    }
+    assert_eq!(pixels[0], 0x3c00_3c00);
+    assert_eq!(pixels[1], 0x3c00_3bff);
+    assert_eq!(pixels[2], 0x3bff_3c00);
+
+    let g = Gpu::new();
+    let uavs = range(Class::Uav, 0, 2, 0);
+    let rs = root(vec![Param::DescriptorTable(vec![uavs])]);
+    let layout = rs.layout();
+    for k in g.kernels(DXIL, &rs, false) {
+        let rows = g.buffer(&bytes(&input));
+        let image = g.texture(
+            MTLPixelFormat::RG16Float,
+            N,
+            2,
+            MTLTextureUsage::ShaderWrite,
+        );
+        upload(&image, &[GUARD; N * 2]);
+        let table = g.table(&[
+            Slot::buffer(rows.gpuAddress(), rows.length() as u64),
+            Slot::texture(rid(image.gpuResourceID()), 0., 0),
+        ]);
+        let mut args = layout.new_argument_buffer();
+        args.set_descriptor_table(layout, 0, table.gpuAddress());
+        g.dispatch(&k, &args.bytes, &[&rows, &table], &[&image], [2, 1, 1]);
+        assert_eq!(read(&rows), words, "float results, inputs and padding");
+        assert_eq!(
+            read_texture(&image),
+            pixels,
+            "half results and untouched row"
+        );
+    }
+}
