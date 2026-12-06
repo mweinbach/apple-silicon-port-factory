@@ -803,6 +803,21 @@ fn verify(case: &str, file: &Path) {
     let before: Vec<_> = unchanged.resources.iter().map(|r| r.before.clone()).collect();
     let trivial = compare(&unchanged, &before).unwrap();
     assert!(trivial.passed() && trivial.to_string().contains("no bytes changed"));
+    assert!(trivial.resources.iter().all(|r| r.capture_extent.is_none() && r.mismatch_extent.is_none()));
+    let mut altered = before.clone();
+    let index = altered.iter().position(|v| v.len() >= 5).unwrap();
+    for offset in [1, 2, 4] {
+        altered[index][offset] ^= 1;
+    }
+    let diff = compare(&unchanged, &altered).unwrap();
+    assert!(!diff.passed());
+    let row = &diff.resources[index];
+    assert_eq!(row.mismatches, 3);
+    assert_eq!(row.mismatches_at_unchanged_bytes, 3);
+    assert_eq!(row.first.as_ref().unwrap().offset, 1);
+    let span = row.mismatch_extent.as_ref().unwrap();
+    assert_eq!((span.start, span.end, span.runs), (1, 5, 2));
+    assert!(row.capture_extent.is_none());
     let linear = r.linear_msc().unwrap();
     assert!(linear.passed(), "{linear}");
     if views || matches!(case, "volume" | "arrays" | "words" | "compare" | "planes" | "stencil") {

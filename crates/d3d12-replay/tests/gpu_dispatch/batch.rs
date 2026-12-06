@@ -57,6 +57,14 @@ fn compare_distinct_files() {
     assert_eq!(clean["candidate_artifact"], wrong["candidate_artifact"]);
     for side in ["recorded", "candidate"] {
         assert_eq!(wrong[side]["total_mismatches"], 1);
+        for resource in clean[side]["resources"].as_array().unwrap() {
+            assert_eq!(resource["mismatches_at_unchanged_bytes"], 0);
+            assert!(resource["mismatch_extent"].is_null());
+            assert_eq!(resource["capture_extent"].is_null(), resource["changed_in_capture"] == 0);
+        }
+        let failure = wrong[side]["resources"].as_array().unwrap()
+            .iter().find(|r| r["mismatches"] == 1).unwrap();
+        assert_eq!(failure["mismatch_extent"], json!({"start": 0, "end": 1, "runs": 1}));
     }
     let denied = super::json_report(
         super::cli(&dir, &file).arg("--native-unoptimized"),

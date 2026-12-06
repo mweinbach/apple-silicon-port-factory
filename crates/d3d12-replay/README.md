@@ -191,6 +191,14 @@ images. A difference in replay is counted separately under `mismatches`.
 within that resource and the expected and actual byte values. No tolerance,
 sorting or special treatment of untouched bytes applies.
 
+Each resource also reports `capture_extent` and `mismatch_extent`. A null
+extent means the corresponding count is zero. Otherwise `[start, end)`
+spans the first through last affected byte and `runs` counts disjoint
+contiguous ranges. This keeps the report bounded for large, interleaved
+images. `mismatches_at_unchanged_bytes` counts failing offsets where the
+recorded bytes agreed before and after dispatch. Those bytes may still
+have been written.
+
 ## Use the runner from another compiler
 
 The macOS API is [`d3d12_replay::dispatch`](src/dispatch.rs). This example

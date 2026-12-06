@@ -25,11 +25,36 @@ pub struct Difference {
     pub actual: u8,
 }
 
+/// Small, bounded summary of a set of byte offsets in one resource.
+/// The half-open interval can contain gaps. `runs` counts maximal contiguous
+/// ranges, including an isolated byte as one range.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ByteExtent {
+    pub start: usize,
+    pub end: usize,
+    pub runs: usize,
+}
+
+impl ByteExtent {
+    /// Called once per selected byte, in strictly increasing offset order.
+    fn include(extent: &mut Option<Self>, offset: usize) {
+        let span = extent.get_or_insert(Self { start: offset, end: offset, runs: 1 });
+        debug_assert!(offset >= span.end);
+        span.runs += usize::from(offset != span.end);
+        span.end = offset + 1;
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResourceComparison {
     pub bytes: usize,
     pub changed_in_capture: usize,
+    pub capture_extent: Option<ByteExtent>,
     pub mismatches: usize,
+    pub mismatch_extent: Option<ByteExtent>,
+    /// Mismatches at offsets where the saved preimage equals the postimage.
+    /// Equality at such an offset does not prove absence of a write.
+    pub mismatches_at_unchanged_bytes: usize,
     pub first: Option<Difference>,
     pub actual_hash: u128,
 }
@@ -88,21 +113,46 @@ pub fn compare(snapshot: &Snapshot, actual: &[Vec<u8>]) -> Result<Comparison, St
         let mut result = ResourceComparison {
             bytes: bytes.len(),
             changed_in_capture: 0,
+            capture_extent: None,
             mismatches: 0,
+            mismatch_extent: None,
+            mismatches_at_unchanged_bytes: 0,
             first: None,
             actual_hash: hash128(bytes),
         };
         for (offset, ((&before, &expected), &actual)) in r.before.iter().zip(&r.after).zip(bytes).enumerate()
         {
-            result.changed_in_capture += usize::from(before != expected);
+            if before != expected {
+                result.changed_in_capture += 1;
+                ByteExtent::include(&mut result.capture_extent, offset);
+            }
             if expected != actual {
                 result.mismatches += 1;
+                result.mismatches_at_unchanged_bytes += usize::from(before == expected);
+                ByteExtent::include(&mut result.mismatch_extent, offset);
                 result.first.get_or_insert(Difference { offset, expected, actual });
             }
         }
         resources.push(result);
     }
     Ok(Comparison { resources })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ByteExtent;
+
+    #[test]
+    fn extents_count_runs_without_storing_per_byte_ranges() {
+        let mut extent = None;
+        for (i, (offset, runs)) in [(0, 1), (1, 1), (4, 2), (6, 3), (7, 3)].into_iter().enumerate() {
+            ByteExtent::include(&mut extent, offset);
+            assert_eq!(extent, Some(ByteExtent { start: 0, end: offset + 1, runs }), "step {i}");
+        }
+        let mut last = None;
+        ByteExtent::include(&mut last, 255);
+        assert_eq!(last, Some(ByteExtent { start: 255, end: 256, runs: 1 }));
+    }
 }
 
 pub struct Runner<'a> {

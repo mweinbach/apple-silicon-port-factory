@@ -74,7 +74,10 @@ impl Report {
                         "id": i,
                         "bytes": r.bytes,
                         "changed_in_capture": r.changed_in_capture,
+                        "capture_extent": r.capture_extent,
                         "mismatches": r.mismatches,
+                        "mismatch_extent": r.mismatch_extent,
+                        "mismatches_at_unchanged_bytes": r.mismatches_at_unchanged_bytes,
                         "actual_hash": format!("{:032x}", r.actual_hash),
                         "first": r.first.as_ref().map(|d| json!({
                             "offset": d.offset, "expected": d.expected, "actual": d.actual
