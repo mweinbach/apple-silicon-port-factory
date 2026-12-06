@@ -1706,7 +1706,10 @@ impl Tr<'_> {
             K_PINSR | K_PEXTR | K_VBROADCAST | K_PMOVX | K_VCVT_PD | K_VCVT_PH => {
                 (op.x & 0x20) == 0
             }
-            K_YMM_LANE => (op.x & 0x1F) == 5 || (op.x & 0x20) == 0,
+            // Lane ops store the memory discriminator in w, unlike the
+            // families above. A memory extract has no vector destination,
+            // and all memory forms end the non-faulting prefix.
+            K_YMM_LANE => (op.x & 0x3F) == 5 || op.w == 0,
             _ => false,
         }
     }
