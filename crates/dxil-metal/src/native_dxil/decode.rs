@@ -658,11 +658,12 @@ pub(super) fn import(
     let &[function] = reader.definitions.as_slice() else {
         return Err(unsupported("multiple function bodies"));
     };
-    let flags = metadata::Metadata::parse(module)?.entry(&mut reader.ir, profile, function)?;
+    let md = metadata::Metadata::parse(module)?;
+    let flags = md.entry(&mut reader.ir, profile, function)?;
     metadata::check_container(c, &reader.ir)?;
     let mut ir = reader.read_void(module, function)?;
-    ir.can_fuse_products = profile.kind == dxbc::ProgramKind::Compute
-        && super::fused::allowed(module, flags);
+    ir.can_refactor_float = profile.kind == dxbc::ProgramKind::Compute
+        && super::refactor::allowed(module, &md, flags, &ir);
     check_profile(&ir, module, c, profile, flags)?;
     Ok(ir)
 }

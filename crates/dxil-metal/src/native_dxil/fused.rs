@@ -1,26 +1,8 @@
 //! Fuse a single-use, same-block fast fmul into one fast fadd or fsub.
 //! Keep the verified SSA and its original locations for all analyses. Only
 //! emission omits the temporary. Nothing speculates a memory operation.
-use super::{emit::value, ir::*, optimize::Optimization, stream, Result};
+use super::{emit::value, ir::*, optimize::Optimization, refactor::fast, Result};
 use std::collections::BTreeMap;
-
-// DXIL.rst, "Precise qualifier" and "Shader Flags". The DXC bitcode
-// dialect encodes UnsafeAlgebra alone (HLSL) or with the other four fast
-// flags. A subset such as NoNaNs does not grant refactoring permission.
-fn fast(flags: u32) -> bool {
-    matches!(flags, 1 | 31)
-}
-
-pub(super) fn allowed(module: &stream::Block, flags: u64) -> bool {
-    const ATTACHMENTS: u64 = 16;
-    // Until the importer preserves per-instruction attachments, decline
-    // the entire function if it carries any, including dx.precise.
-    flags & 3 == 0
-        && module.children(ATTACHMENTS).next().is_none()
-        && module
-            .children(crate::bitcode::FUNCTION_BLOCK)
-            .all(|body| body.children(ATTACHMENTS).next().is_none())
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Sign {
@@ -58,7 +40,7 @@ pub(super) enum Action {
 
 pub(super) fn derive(ir: &Shader, changes: &mut Vec<Optimization>) -> BTreeMap<Id, Action> {
     let mut actions = BTreeMap::new();
-    if !ir.can_fuse_products || ir.disable_optimizations {
+    if !ir.can_refactor_float || ir.disable_optimizations {
         return actions;
     }
     let mut uses = vec![0u8; ir.values.len()];
@@ -133,7 +115,7 @@ mod tests {
                         data: Data::Result,
                     })
                     .collect(),
-                can_fuse_products: true,
+                can_refactor_float: true,
                 blocks: vec![Block::default()],
                 ..Default::default()
             };
@@ -173,22 +155,17 @@ mod tests {
         ir.disable_optimizations = true;
         assert_eq!(n(&ir), 0);
         ir.disable_optimizations = false;
-        ir.can_fuse_products = false;
+        ir.can_refactor_float = false;
         assert_eq!(n(&ir), 0);
-        ir.can_fuse_products = true;
+        ir.can_refactor_float = true;
         ir.values[3].ty = MIN_FLOAT;
         assert_eq!(n(&ir), 0);
     }
 
     #[test]
-    fn refactoring_needs_both_permissions() {
-        let module = stream::Block::default();
+    fn require_complete_fast_flags() {
         for flags in 0..32 {
             assert_eq!(fast(flags), flags == 1 || flags == 31);
-        }
-        assert!(allowed(&module, 16));
-        for flags in 1..=3 {
-            assert!(!allowed(&module, 16 | flags));
         }
     }
 }

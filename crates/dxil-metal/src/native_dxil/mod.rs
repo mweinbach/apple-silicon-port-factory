@@ -8,6 +8,7 @@ mod decode;
 mod dispatch;
 mod emit;
 mod fused;
+mod refactor;
 pub mod geometry;
 mod graphics;
 mod guards;

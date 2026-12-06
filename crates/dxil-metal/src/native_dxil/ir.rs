@@ -193,7 +193,7 @@ pub(super) struct Shader {
     /// DXIL's DisableOptimizations flag also gates optional middle-end passes.
     pub disable_optimizations: bool,
     /// False unless the importer has proved compute refactoring is allowed.
-    pub can_fuse_products: bool,
+    pub can_refactor_float: bool,
     pub geometry: Option<super::geometry::State>,
     pub tessellation: Option<super::tessellation::Interface>,
     pub threads: [u32; 3],

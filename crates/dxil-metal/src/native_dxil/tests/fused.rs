@@ -4,15 +4,16 @@ pub(super) const FAST: &[u8] = include_bytes!("../fixtures/fused.dxil");
 pub(super) const STRICT: &[u8] = include_bytes!("../fixtures/fused.precise.dxil");
 
 #[test]
-fn attached_metadata_keeps_the_function_on_the_original_path() {
+fn loop_metadata_keeps_the_function_on_the_original_path() {
     fn permits(bytes: &[u8]) -> bool {
         let c = dxbc::Container::parse(bytes).unwrap();
         let bits = crate::bitcode::dxil_part_bitcode(c.part(dxbc::FOURCC_DXIL).unwrap()).unwrap();
-        super::super::fused::allowed(&super::super::stream::module(bits).unwrap(), 0)
+        let module = super::super::stream::module(bits).unwrap();
+        let md = super::super::metadata::Metadata::parse(&module).unwrap();
+        super::super::refactor::allowed(&module, &md, 0, &super::super::ir::Shader::default())
     }
     assert!(permits(FAST));
-    // This fixture has two loop attachments. Until their meaning is
-    // available to the emitter, the conservative veto covers all kinds.
+    // Both loop attachments remain outside the branch-hint whitelist.
     assert!(!permits(include_bytes!("../fixtures/paths.dxil")));
 }
 
