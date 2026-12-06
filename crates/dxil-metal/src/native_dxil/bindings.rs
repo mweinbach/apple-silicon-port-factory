@@ -575,6 +575,8 @@ pub(super) struct Plan {
     pub group_guards: bool,
     /// Place mutually exclusive single-entry regions inside the original edge.
     pub branch_regions: bool,
+    /// Whole blocks scheduled after the last fragment collective.
+    pub fragment_tail: std::collections::BTreeSet<usize>,
     /// Result to the packed plane helper kind (line or single location).
     pub shared_filters: BTreeMap<super::ir::Id, bool>,
     /// Use paired 32-bit words on an authenticated unsigned view.
@@ -618,6 +620,7 @@ impl Plan {
             inactive_tests: Vec::new(),
             group_guards: false,
             branch_regions: false,
+            fragment_tail: Default::default(),
             shared_filters: Default::default(),
             rgb_words: false,
             volume_weights: false,

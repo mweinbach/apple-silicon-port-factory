@@ -31,6 +31,8 @@ const TAIL: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.tail.dxil");
 const REPEATED: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.repeated.dxil");
+const INDEPENDENT: &[u8] =
+    include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.independent.dxil");
 const FILTERED: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.filtered.dxil");
 const RAW: usize = 3;
@@ -480,6 +482,7 @@ pub(super) fn run(q: &Queue) {
     passes::run(q);
     terminal(q);
     repeated_reads(q);
+    independent_loops(q);
     vertex::run(q);
 }
 
@@ -591,6 +594,69 @@ pub(super) fn half(q: &Queue, tex: &Resource) {
             f.expect(std::array::from_fn(|i| {
                 [0.5, 0., values[i], if i < 2 { 3. } else { 4. }]
             }));
+        }
+    }
+}
+
+fn independent_loops(q: &Queue) {
+    let f = Draw::with(q, VS, INDEPENDENT);
+    f.sampler();
+    f.write(TILE + 32, Some(&f.b), mip(1));
+    let jobs = [7, 8];
+    for mesh in [false, true] {
+        let check = |width, bias, mode, side, row| {
+            f.submit(
+                q,
+                f.direct(mesh, width, [0, bias, mode, side]),
+                jobs,
+                None,
+                None,
+            );
+            f.expect(row);
+        };
+        let clear = [-1.; 4];
+        let a = [11., 22., 11., 1.];
+        let b = [33., 22., 77., 2.];
+        check(
+            4,
+            0,
+            0,
+            0,
+            [a, b, [11., 22., 44., 3.], [33., 22., 154., 4.]],
+        );
+        check(4, 0, 2, 0, [a, b, [11., 22., 33., 2.], b]);
+        // The scissored neighbor is required for ddx, never for output.
+        check(1, 0, 0, 0, [a, clear, clear, clear]);
+        let bypass = [33., 22., -2., -3.];
+        // A bypassed lane must not consult the unbound post-derivative slot.
+        check(
+            4,
+            0,
+            1,
+            1,
+            [[11., 22., 33., 1.], bypass, [11., 22., 110., 3.], bypass],
+        );
+        // A bound null is distinct from a missing descriptor.
+        check(
+            4,
+            32,
+            0,
+            0,
+            [
+                [33., -33., 33., 1.],
+                [0., -33., 0., 2.],
+                [33., -33., 110., 3.],
+                [0., -33., 0., 4.],
+            ],
+        );
+        for words in [[0, 0, 0, 1], [0, 1, 1, 0]] {
+            f.submit(
+                q,
+                f.direct(mesh, 4, words),
+                jobs,
+                None,
+                Some("texture SRV t33"),
+            );
         }
     }
 }

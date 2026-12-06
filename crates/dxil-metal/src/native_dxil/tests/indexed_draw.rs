@@ -6,6 +6,7 @@ const MS: &[u8] = include_bytes!("../fixtures/indexed_draw.ms.dxil");
 const PS: &[u8] = include_bytes!("../fixtures/indexed_draw.ps.dxil");
 const FILTERED: &[u8] = include_bytes!("../fixtures/indexed_draw.filtered.dxil");
 const REPEATED: &[u8] = include_bytes!("../fixtures/indexed_draw.repeated.dxil");
+const INDEPENDENT: &[u8] = include_bytes!("../fixtures/indexed_draw.independent.dxil");
 const TAIL: &[u8] = include_bytes!("../fixtures/indexed_draw.tail.dxil");
 
 fn layout() -> std::sync::Arc<RootSignature> {
@@ -166,6 +167,56 @@ fn shared_plane_calls_keep_their_own_offsets_and_texture_checks() {
     }
 }
 
+#[test]
+fn independent_loops_keep_helper_inputs_and_faults() {
+    let rs = layout();
+    let opts = CompileOptions::default();
+    for code in [INDEPENDENT, REPEATED, FILTERED, TAIL] {
+        let req = CompileRequest::new(code, Some(&rs), &opts);
+        for base in [Passes::NONE, Passes::default()] {
+            let lower = |fragment_tail| {
+                translate_with_passes(
+                    &req,
+                    Passes {
+                        fragment_tail,
+                        ..base
+                    },
+                )
+                .unwrap()
+            };
+            let before = lower(false);
+            let mut after = lower(true);
+            if code != INDEPENDENT {
+                assert_eq!(before, after);
+                continue;
+            }
+            let pass = |p: &Optimization| p.pass == "fragment_tail";
+            assert_eq!(after.optimizations.iter().filter(|p| pass(p)).count(), 1);
+            assert!(before.msl.contains("while (quad_any(block_id"));
+            assert!(!after.msl.contains("while (quad_any(block_id"));
+            assert!(after.msl.contains("while (block_id =="));
+            for key in [
+                "quad_any(denied)",
+                "quad_broadcast(",
+                "dfdx(",
+                "if (denied)",
+                "!is_null_texture(",
+                ".read(",
+            ] {
+                assert!(before.msl.contains(key), "{key}");
+                assert_eq!(
+                    before.msl.matches(key).count(),
+                    after.msl.matches(key).count(),
+                    "{key}"
+                );
+            }
+            after.optimizations.retain(|p| !pass(p));
+            after.msl = before.msl.clone();
+            assert_eq!(before, after);
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 #[ignore = "requires the Xcode macOS and iPhoneOS Metal toolchains"]
@@ -179,7 +230,7 @@ fn offline_indexed_draw_libraries() {
         MetalTarget::ios(26, 0),
     ] {
         let tools = MetalToolchain::discover(target).unwrap();
-        for bytes in [MS, VS, PS, TAIL, REPEATED, FILTERED] {
+        for bytes in [MS, VS, PS, TAIL, REPEATED, FILTERED, INDEPENDENT] {
             let req = CompileRequest::new(bytes, Some(&rs), &opts);
             for passes in [Passes::NONE, Passes::default()] {
                 let t = translate_with_passes(&req, passes).unwrap();

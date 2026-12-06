@@ -15,6 +15,8 @@ pub struct Passes {
     pub group_guards: bool,
     /// Emit single-predecessor intervals on their incoming edge in a checked compute loop.
     pub branch_regions: bool,
+    /// Emit independent fragment loops after all derivative and quad votes.
+    pub fragment_tail: bool,
     /// Share packed-texture fallback code in repeated plane samples.
     pub share_filters: bool,
     /// Reuse a checked pixel texture slot for repeated reads of one handle.
@@ -43,6 +45,7 @@ impl Passes {
         prune_control_flow: false,
         group_guards: false,
         branch_regions: false,
+        fragment_tail: false,
         share_filters: false,
         reuse_texture_slots: false,
         common_expressions: false,
@@ -64,6 +67,7 @@ impl Default for Passes {
             prune_control_flow: true,
             group_guards: cfg!(feature = "experimental-scope-guards"),
             branch_regions: cfg!(feature = "experimental-branch-regions"),
+            fragment_tail: cfg!(feature = "experimental-fragment-tail"),
             share_filters: cfg!(feature = "experimental-shared-filters"),
             reuse_texture_slots: cfg!(feature = "experimental-indexed-reuse"),
             common_expressions: true,

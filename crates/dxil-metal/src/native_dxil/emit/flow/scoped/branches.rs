@@ -33,22 +33,37 @@ struct Schedule<'a> {
     skip: Vec<usize>,
 }
 
+pub(super) enum Entry<'a> {
+    Start(&'a str),
+    /// The first active block may be anywhere in the suffix. A lane
+    /// that returned in the masked prefix skips the suffix altogether.
+    Tail(usize),
+}
+
 pub(super) fn write(
     out: &mut String,
     ir: &Shader,
     blocks: &[String],
-    exit: &str,
+    entry: Entry<'_>,
     order: &[usize],
     loops: &cfg::Loops,
     pos: &[usize],
 ) -> Result<()> {
     let n = order.len();
+    let (start, exit) = match entry {
+        Entry::Start(exit) => (0, exit),
+        Entry::Tail(pos) => (pos, "block_id = ~0u;"),
+    };
     let mut owner = vec![None; n];
     let mut skip = vec![0; n];
     let mut loop_end = vec![None; n];
     for (i, &b) in order.iter().enumerate() {
         loop_end[i] = loops.get(&b).map(|members| i + members.len());
         let edge = &ir.blocks[b].exit;
+        if start != 0 && matches!(edge, Exit::Return) {
+            // Source returns join the common epilogue after the schedule.
+            skip[i] = n;
+        }
         for to in edge.targets() {
             let t = pos[to];
             let until = if t > i {
@@ -80,12 +95,12 @@ pub(super) fn write(
         owner,
         skip,
     }
-    .region(out, 0, n, 1, false)?;
+    .region(out, start, n, 1, false, if start == 0 { 0 } else { n })?;
     Ok(())
 }
 
 impl Schedule<'_> {
-    /// The first block is guaranteed live at entry. Return the farthest
+    /// A nonzero initial frontier guards external entries. Return the farthest
     /// destination that a lane can carry out of this interval. Every call
     /// consumes disjoint children, so no block or edge code is duplicated.
     fn region(
@@ -95,9 +110,9 @@ impl Schedule<'_> {
         end: usize,
         depth: usize,
         inside_header: bool,
+        mut skip: usize,
     ) -> Result<usize> {
         let mut i = start;
-        let mut skip = 0;
         while i < end {
             let b = self.order[i];
             let upper = end.min(self.limit[i]);
@@ -115,11 +130,11 @@ impl Schedule<'_> {
             if guard && depth < MAX_DEPTH && upper > next {
                 // An earlier edge can skip this entire interval, but can
                 // never enter it in the middle. Start a local frontier.
-                skip = skip.max(self.region(out, i, upper, depth + 1, false)?);
+                skip = skip.max(self.region(out, i, upper, depth + 1, false, 0)?);
                 next = upper;
             } else if header.is_some() {
                 indented(out, "do {", depth + 1);
-                skip = skip.max(self.region(out, i, next, depth + 2, true)?);
+                skip = skip.max(self.region(out, i, next, depth + 2, true, 0)?);
                 indented(out, &format!("}} while (block_id == {b}u);"), depth + 1);
             } else {
                 // A single incoming arm is also the unique entry for
@@ -135,7 +150,7 @@ impl Schedule<'_> {
                 indented(out, &self.blocks[b], depth + 1);
                 transfer_with(out, self.ir, b, self.exit, depth + 1, |s, to, d| {
                     if let Some((a, z)) = arms.remove(&to) {
-                        skip = skip.max(self.region(s, a, z, d, false)?);
+                        skip = skip.max(self.region(s, a, z, d, false, 0)?);
                     }
                     Ok(())
                 })?;

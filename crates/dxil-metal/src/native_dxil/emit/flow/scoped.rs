@@ -111,6 +111,32 @@ pub(in super::super) struct MaskedSchedule {
 }
 
 impl MaskedSchedule {
+    /// A fragment vote may still consume helper lanes through the final
+    /// derivative's complete outer nest. After that point every indexed
+    /// access uses the ordinary per-lane fault path. Keep the prefix in
+    /// exactly its original order, including bypasses and parked returns.
+    pub(in super::super) fn fragment_tail(&self, ir: &Shader) -> Option<(usize, BTreeSet<usize>)> {
+        if !branches::bounded(&self.loops, self.order.len()) {
+            return None;
+        }
+        let last = self
+            .order
+            .iter()
+            .rposition(|&b| ir.blocks[b].code.iter().any(graphics::derivative))?;
+        let mut cut = last + 1;
+        for (pos, b) in self.order[..=last].iter().enumerate() {
+            if let Some(members) = self.loops.get(b) {
+                cut = cut.max(pos + members.len());
+            }
+        }
+        let suffix = &self.order[cut..];
+        // Prefer the old guards for short straight-line tails.
+        if !suffix.iter().any(|b| self.loops.contains_key(b)) {
+            return None;
+        }
+        Some((suffix[0], suffix.iter().copied().collect()))
+    }
+
     /// Results evaluated while a later derivative can still consume a
     /// neighbor. Use the actual masked order, including parked paths.
     /// If the last site is in a loop, retain helpers through its entire
@@ -185,6 +211,7 @@ pub(in super::super) fn write_masked(
     blocks: &[String],
     exit: &str,
     vote: Option<crate::native_dxil::indexed::Vote>,
+    tail: &BTreeSet<usize>,
 ) -> Result<()> {
     let MaskedSchedule {
         order,
@@ -195,6 +222,29 @@ pub(in super::super) fn write_masked(
     indented(out, "uint block_id = 0u;", 1);
     let mut i = 0;
     while let Some(&b) = order.get(i) {
+        if tail.contains(&b) {
+            if !ends.is_empty()
+                || vote != Some(crate::native_dxil::indexed::Vote::Quad)
+                || tail.len() != order.len() - i
+                || order[i..].iter().any(|block| !tail.contains(block))
+            {
+                return Err(super::invalid("invalid fragment schedule boundary"));
+            }
+            let mut pos = vec![0; blocks.len()];
+            for (j, &block) in order.iter().enumerate() {
+                pos[block] = j;
+            }
+            branches::write(
+                out,
+                ir,
+                blocks,
+                branches::Entry::Tail(i),
+                &order,
+                &loops,
+                &pos,
+            )?;
+            break;
+        }
         let mut next = i + 1;
         let mut local = None;
         if let Some(members) = loops.get(&b) {
@@ -301,7 +351,15 @@ pub(super) fn write(
     let (limits, split) = match mode {
         GuardMode::Separate => (None, None),
         GuardMode::Branches if branches::bounded(loops, blocks.len()) => {
-            branches::write(out, ir, blocks, exit, &order, loops, &pos)?;
+            branches::write(
+                out,
+                ir,
+                blocks,
+                branches::Entry::Start(exit),
+                &order,
+                loops,
+                &pos,
+            )?;
             indented(out, "__builtin_unreachable();", 1);
             return Ok(());
         }
@@ -443,7 +501,7 @@ mod tests {
             .collect();
         let check = |ir: &Shader, guarded| -> Result<()> {
             let mut msl = String::new();
-            write_masked(&mut msl, ir, &blocks, "return;", None)?;
+            write_masked(&mut msl, ir, &blocks, "return;", None, &BTreeSet::new())?;
             for block in &blocks {
                 assert_eq!(msl.matches(block).count(), 1, "{msl}");
             }
@@ -492,6 +550,72 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("wave or quad"));
+    }
+
+    #[test]
+    fn quad_prefix_ends_after_the_complete_outer_loop() {
+        use crate::native_dxil::indexed::Vote;
+        let branch = |yes, no| Exit::Branch { cond: 0, yes, no };
+        // 0 may bypass both nests. The inner derivative in the first
+        // outer loop must retain both quad votes. 6 can skip to 9 and
+        // 7 can return before 9, even when one lane is still looping.
+        let mut ir = guarded_graph(vec![
+            branch(1, 9),
+            Exit::Jump(2),
+            branch(3, 4),
+            branch(2, 4),
+            branch(1, 5),
+            branch(6, 8),
+            branch(7, 9),
+            Exit::Return,
+            branch(5, 9),
+            Exit::Return,
+        ]);
+        let op = Inst {
+            loc: Location {
+                block: 3,
+                instruction: 0,
+            },
+            result: None,
+            op: Op::Dx {
+                opcode: 60,
+                callee: 0,
+            },
+            args: vec![],
+        };
+        ir.blocks[3].code.push(op);
+        let schedule = masked_schedule(&ir).unwrap();
+        let (start, tail) = schedule.fragment_tail(&ir).unwrap();
+        assert_eq!(start, 5);
+        assert_eq!(tail, BTreeSet::from([5, 6, 7, 8, 9]));
+        let blocks: Vec<_> = (0..ir.blocks.len())
+            .map(|b| format!("visit_{b}();"))
+            .collect();
+        let mut s = String::new();
+        write_masked(&mut s, &ir, &blocks, "finish();", Some(Vote::Quad), &tail).unwrap();
+        assert_eq!(s.matches("while (quad_any(").count(), 2, "{s}");
+        assert_eq!(s.matches("while (block_id == 5u);").count(), 1, "{s}");
+        assert_eq!(s.matches("finish();").count(), 1);
+        for block in &blocks {
+            assert_eq!(s.matches(block).count(), 1, "{s}");
+        }
+        assert!(s.find("if (block_id == 9u)").unwrap() < s.find("visit_9();").unwrap());
+        assert_eq!(s.matches("block_id = ~0u;").count(), 2, "{s}");
+        let mut broken = tail;
+        broken.remove(&9);
+        assert!(write_masked(
+            &mut String::new(),
+            &ir,
+            &blocks,
+            "finish();",
+            Some(Vote::Quad),
+            &broken
+        )
+        .is_err());
+        // Moving the derivative into the last loop removes the opportunity.
+        let last = ir.blocks[3].code.pop().unwrap();
+        ir.blocks[8].code.push(last);
+        assert!(masked_schedule(&ir).unwrap().fragment_tail(&ir).is_none());
     }
 
     fn guarded_graph(exits: Vec<Exit>) -> Shader {

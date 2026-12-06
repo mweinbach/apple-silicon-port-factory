@@ -16,6 +16,32 @@ mod sample_run;
 pub(super) use sample_join::SampleJoins;
 pub(super) use sample_run::SampleRuns;
 
+pub(super) fn plan_fragment_tail(
+    ir: &Shader,
+    plan: &mut Plan,
+    changes: &mut Vec<super::Optimization>,
+) {
+    if ir.disable_optimizations
+        || plan.indexed_draw() != Some(crate::ShaderStage::Fragment)
+        || !super::graphics::uses_derivatives(ir)
+        || ir.blocks.iter().any(|b| wave::call_site(b).is_some())
+    {
+        return;
+    }
+    if let Ok(schedule) = flow::masked_schedule(ir) {
+        if let Some((start, blocks)) = schedule.fragment_tail(ir) {
+            changes.push(super::Optimization {
+                pass: "fragment_tail",
+                block: start,
+                instruction: None,
+                value: None,
+                reason: format!("{} blocks follow the final quad operation", blocks.len()),
+            });
+            plan.fragment_tail = blocks;
+        }
+    }
+}
+
 pub(super) fn can_mask(ir: &Shader) -> bool {
     flow::masked_schedule(ir).is_ok()
 }
@@ -260,7 +286,8 @@ pub(super) fn body_with(
     for (n, b) in ir.blocks.iter().enumerate() {
         let mut collective = String::new();
         let mut text = String::new();
-        let comment = if masked { &mut collective } else { &mut text };
+        let needs_mask = masked && !plan.fragment_tail.contains(&n);
+        let comment = if needs_mask { &mut collective } else { &mut text };
         writeln!(comment, "// block {n}").unwrap();
         if ir.sample_joins.skip_arm(n) {
             blocks.push(text);
@@ -358,15 +385,18 @@ pub(super) fn body_with(
                 text.push_str("}\n");
             }
         }
-        if masked {
+        if needs_mask {
             flow::flush_active(&mut collective, &mut text);
             blocks.push(collective);
         } else {
+            if !collective.is_empty() {
+                return Err(invalid("unexpected collective in an independent block"));
+            }
             blocks.push(text);
         }
     }
     if masked {
-        flow::write_masked(s, ir, &blocks, exit, vote)?;
+        flow::write_masked(s, ir, &blocks, exit, vote, &plan.fragment_tail)?;
         return Ok((ControlFlow::Scoped, sites));
     }
     let convergent = plan.memory.group_sync || super::graphics::uses_derivatives(ir);

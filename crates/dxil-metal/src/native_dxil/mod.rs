@@ -453,6 +453,9 @@ fn compile(
     } else {
         if !ordered_routing && !opts.geometry_tessellation_emulation {
             indexed::draw::derive(stage, &ir, &mut plan);
+            if passes.fragment_tail {
+                emit::plan_fragment_tail(&ir, &mut plan, &mut optimizations);
+            }
             if passes.reuse_texture_slots {
                 optimize::reuse_texture_slots(&ir, &mut plan, &mut optimizations);
             }

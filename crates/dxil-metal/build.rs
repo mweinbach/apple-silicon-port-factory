@@ -83,6 +83,9 @@ fn main() {
     if cfg!(feature = "experimental-indexed-reuse") {
         key.bytes(b"experimental-indexed-reuse");
     }
+    if cfg!(feature = "experimental-fragment-tail") {
+        key.bytes(b"experimental-fragment-tail");
+    }
     if cfg!(feature = "experimental-branch-regions") {
         key.bytes(b"experimental-branch-regions");
     }
