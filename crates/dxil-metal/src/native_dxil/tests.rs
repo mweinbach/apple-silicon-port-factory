@@ -17,6 +17,7 @@ mod indexed_texture;
 mod mip_projection;
 mod precision;
 mod raster_order;
+mod sample_join;
 mod sampler_lod;
 mod selections;
 mod texture1d;

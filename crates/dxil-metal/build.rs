@@ -46,6 +46,9 @@ fn main() {
     if cfg!(feature = "experimental-branch-regions") {
         key.bytes(b"experimental-branch-regions");
     }
+    if cfg!(feature = "experimental-sample-join") {
+        key.bytes(b"experimental-sample-join");
+    }
     if cfg!(feature = "experimental-rgb-words") {
         key.bytes(b"experimental-rgb-words");
     }

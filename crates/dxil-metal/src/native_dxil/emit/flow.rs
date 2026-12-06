@@ -18,6 +18,13 @@ pub(super) struct Split {
 }
 
 fn copies(out: &mut String, ir: &Shader, from: usize, to: usize) -> Result<()> {
+    if ir.sample_joins.select(out, from, to) {
+        return Ok(());
+    }
+    copy_values(out, ir, from, to)
+}
+
+pub(super) fn copy_values(out: &mut String, ir: &Shader, from: usize, to: usize) -> Result<()> {
     let mut ids = vec![];
     for i in &ir.blocks[to].code {
         let Op::Phi(pred) = &i.op else {

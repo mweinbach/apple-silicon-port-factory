@@ -20,6 +20,7 @@ mod defined;
 mod descriptors;
 mod memory_cases;
 mod precision;
+mod sample_join;
 mod storage;
 mod subgroup_captures;
 mod tessellation;

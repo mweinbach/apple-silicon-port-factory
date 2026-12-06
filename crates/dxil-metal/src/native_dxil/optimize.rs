@@ -27,6 +27,8 @@ pub struct Passes {
     pub direct_zero_lod: bool,
     /// Specialize explicit compute samples for unsigned narrow-float formats.
     pub rgb_words: bool,
+    /// Share explicit sampling code on mutually exclusive table edges.
+    pub sample_join: bool,
 }
 
 impl Passes {
@@ -42,6 +44,7 @@ impl Passes {
         terminal_texture_writes: false,
         direct_zero_lod: false,
         rgb_words: false,
+        sample_join: false,
     };
 }
 
@@ -59,6 +62,7 @@ impl Default for Passes {
             terminal_texture_writes: true,
             direct_zero_lod: cfg!(feature = "experimental-sample-lod"),
             rgb_words: cfg!(feature = "experimental-rgb-words"),
+            sample_join: cfg!(feature = "experimental-sample-join"),
         }
     }
 }

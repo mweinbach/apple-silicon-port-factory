@@ -369,6 +369,27 @@ fn sampler(plan: &Plan, r: &ResourceAccess) -> Result<String> {
 }
 
 pub(super) fn emit(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst, op: u32) -> Result<()> {
+    emit_slot(s, ir, plan, i, op, None)
+}
+
+pub(super) fn emit_joined_level(
+    s: &mut String,
+    ir: &Shader,
+    plan: &Plan,
+    i: &Inst,
+    to: usize,
+) -> Result<()> {
+    emit_slot(s, ir, plan, i, 62, Some(to))
+}
+
+fn emit_slot(
+    s: &mut String,
+    ir: &Shader,
+    plan: &Plan,
+    i: &Inst,
+    op: u32,
+    joined: Option<usize>,
+) -> Result<()> {
     let a = &i.args;
     let v = |j: usize| value(ir, a[j]);
     let resource = |j: usize| &plan.access[plan.handles[&a[j]]];
@@ -406,6 +427,11 @@ pub(super) fn emit(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst, op: u32) 
         format!("*reinterpret_cast<constant {}*>(pf_texture_slot)", descriptor_type(r, false)?)
     } else if plan.ordered.typed(r) {
         plan.ordered.slot(r)?
+    } else if let Some(to) = joined {
+        let Binding::Table { offset, .. } = r.binding else {
+            return Err(invalid("joined sample requires a descriptor table"));
+        };
+        super::arrays::table_slot(offset, &descriptor_type(r, false)?, &format!("pf_slot{to}"))
     } else {
         table(r, &descriptor_type(r, read_write)?)?
     };

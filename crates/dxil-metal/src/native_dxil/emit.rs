@@ -10,6 +10,8 @@ use std::fmt::Write;
 
 mod flow;
 mod gradients;
+mod sample_join;
+pub(super) use sample_join::SampleJoins;
 
 pub(super) fn can_mask(ir: &Shader) -> bool {
     flow::masked_schedule(ir).is_ok()
@@ -234,6 +236,7 @@ pub(super) fn body_with(
     let masked = vote.is_some() || gradients.values().any(|site| site.info.masked);
     let mut sites = Vec::with_capacity(gradients.len());
     super::texture::gather_declarations(s, ir, plan);
+    ir.sample_joins.declarations(s);
     let mut blocks = Vec::new();
     let mut split = None;
     for (n, b) in ir.blocks.iter().enumerate() {
@@ -241,6 +244,11 @@ pub(super) fn body_with(
         let mut text = String::new();
         let comment = if masked { &mut collective } else { &mut text };
         writeln!(comment, "// block {n}").unwrap();
+        if ir.sample_joins.skip_arm(n) {
+            blocks.push(text);
+            continue;
+        }
+        ir.sample_joins.prefix(&mut text, ir, plan, n)?;
         for (index, i) in b.code.iter().enumerate() {
             if plan.memory.masked_sync == Some((n, index)) {
                 let mut barrier = String::new();

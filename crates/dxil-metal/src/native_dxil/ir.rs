@@ -205,6 +205,8 @@ pub(super) struct Shader {
     /// The separately lowered patch function can read the hull body's
     /// output control points. Include those reads in its access checks.
     pub refined_control_points: bool,
+    /// Optional edge schedule, derived only after all bindings are final.
+    pub sample_joins: super::emit::SampleJoins,
     pub blocks: Vec<Block>,
 }
 

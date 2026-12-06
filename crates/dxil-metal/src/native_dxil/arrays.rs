@@ -467,6 +467,13 @@ pub(super) fn parameters(plan: &Plan) -> Vec<String> {
         .collect()
 }
 
+pub(super) fn table_slot(offset: u32, ty: &str, subscript: &str) -> String {
+    format!(
+        "reinterpret_cast<constant PFTable<{ty}>*>(root + {})->slots[{subscript}]",
+        offset / 4
+    )
+}
+
 pub(super) fn table(r: &ResourceAccess, ty: &str) -> Result<String> {
     match r.binding {
         Binding::Table { offset, index } | Binding::StaticSampler { offset, index } => {
@@ -476,10 +483,7 @@ pub(super) fn table(r: &ResourceAccess, ty: &str) -> Result<String> {
                 Some(v) => format!("{index}ul + ulong(v{v} - {}u)", r.register),
                 None => format!("{index}u"),
             };
-            let slot = format!(
-                "reinterpret_cast<constant PFTable<{ty}>*>(root + {})->slots[{subscript}]",
-                offset / 4
-            );
+            let slot = table_slot(offset, ty, &subscript);
             if let Some(g) = r.inactive {
                 // Select the address before loading any typed descriptor. An
                 // excluded arm must never fetch the mismatched Metal object.

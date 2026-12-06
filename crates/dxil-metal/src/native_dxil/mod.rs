@@ -444,6 +444,9 @@ fn compile(
     };
     if stage == ShaderStage::Compute {
         compute_guards(&ir, &mut plan);
+        if passes.sample_join {
+            ir.sample_joins = emit::SampleJoins::derive(&ir, &plan, &mut optimizations);
+        }
     } else {
         if !ordered_routing && !opts.geometry_tessellation_emulation {
             indexed::draw::derive(stage, &ir, &mut plan);
