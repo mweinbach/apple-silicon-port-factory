@@ -29,9 +29,30 @@ fn texel(_: u32, _: u32, x: u32, y: u32, z: u32) -> u32 {
     r | (g << 11) | (b << 22)
 }
 
+// Exercise the common-scale path on either side of its nine-bit limit.
+// Within a tile the first value sets the unit. Its seven neighbors
+// alternate the largest and smallest mantissas at the high exponent.
+fn boundary(_: u32, _: u32, x: u32, y: u32, z: u32) -> u32 {
+    let tile = ((x / 2) + (WIDTH / 2) * (y / 2)) % TILES;
+    let tap = (x & 1) + 2 * (y & 1) + 4 * z;
+    let gap = [8, 9, 10][(tile % 3) as usize];
+    let component = |bits: u32, salt: u32| {
+        let base = (tile / 3 + salt) % (31 - gap);
+        let mask = (1u32 << bits) - 1;
+        if tap == 0 {
+            (base << bits) | ((tile / 17 + salt) & mask)
+        } else {
+            ((base.max(1) + gap) << bits) | if (tap + salt) & 1 == 0 { mask } else { 0 }
+        }
+    };
+    component(6, 0) | (component(6, 7) << 11) | (component(5, 13) << 22)
+}
+
+type Texel = fn(u32, u32, u32, u32, u32) -> u32;
+
 // The inputs below are exactly representable in normalized and texel space.
 // Keep all sums in units of 2^-20 / 256^axes until the final conversion.
-fn reference(tile: u32, f: [u32; 3], axes: usize, delta: [i32; 3]) -> [u32; 4] {
+fn reference(texel: Texel, tile: u32, f: [u32; 3], axes: usize, delta: [i32; 3]) -> [u32; 4] {
     let origin = [2 * (tile % (WIDTH / 2)), 2 * (tile / (WIDTH / 2)), 0];
     let mut sum = [0u64; 4];
     for tap in 0..(1 << axes) {
@@ -53,6 +74,11 @@ fn reference(tile: u32, f: [u32; 3], axes: usize, delta: [i32; 3]) -> [u32; 4] {
 }
 
 pub(super) fn run(q: &Queue) {
+    check(q, texel);
+    check(q, boundary);
+}
+
+fn check(q: &Queue, texel: Texel) {
     let plane = image(q, dim::TEXTURE2D, [WIDTH, HEIGHT, 1], 1, texel);
     let volume = image(q, dim::TEXTURE3D, [WIDTH, HEIGHT, 2], 1, texel);
     let mut inputs = Vec::new();
@@ -73,7 +99,7 @@ pub(super) fn run(q: &Queue) {
                 0.,
             ]);
             for (axes, delta) in [(2, [0; 3]), (2, [-8, 7, 0]), (3, [0; 3]), (3, [7, -8, -3])] {
-                expected.push(reference(tile, f, axes, delta));
+                expected.push(reference(texel, tile, f, axes, delta));
             }
         }
     }

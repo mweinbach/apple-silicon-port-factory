@@ -55,6 +55,9 @@ fn main() {
     if cfg!(feature = "experimental-sample-join") {
         key.bytes(b"experimental-sample-join");
     }
+    if cfg!(feature = "experimental-volume-weights") {
+        key.bytes(b"experimental-volume-weights");
+    }
     if cfg!(feature = "experimental-rgb-words") {
         key.bytes(b"experimental-rgb-words");
     }

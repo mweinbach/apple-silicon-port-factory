@@ -579,6 +579,8 @@ pub(super) struct Plan {
     pub shared_filters: BTreeMap<super::ir::Id, bool>,
     /// Use paired 32-bit words on an authenticated unsigned view.
     pub rgb_words: bool,
+    /// Specialize the unsigned volume accumulator when its eight taps fit.
+    pub volume_weights: bool,
     /// Pixel texture accesses covered by the same block's prior selection.
     pub reused_texture_slots: std::collections::BTreeSet<super::ir::Id>,
     pub memory: super::memory::Layout,
@@ -618,6 +620,7 @@ impl Plan {
             branch_regions: false,
             shared_filters: Default::default(),
             rgb_words: false,
+            volume_weights: false,
             reused_texture_slots: Default::default(),
             memory: Default::default(),
             ordered: Default::default(),

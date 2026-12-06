@@ -96,6 +96,17 @@ fn unsigned_accumulation_checks_the_live_image_and_leaves_gathers_alone() {
         let req = CompileRequest::new(code, Some(&rs), &opts);
         let mut base = translate_unoptimized(&req).unwrap();
         let mut t = translate_with_passes(&req, RGB_WORDS).unwrap();
+        assert_eq!(
+            t,
+            translate_with_passes(
+                &req,
+                Passes {
+                    volume_weights: true,
+                    ..RGB_WORDS
+                }
+            )
+            .unwrap()
+        );
         assert!(!base.msl.contains("PFRgbSum"));
         assert_eq!(t.optimizations.len(), sites);
         assert!(t.optimizations.iter().all(|o| o.pass == "rgb_words"));

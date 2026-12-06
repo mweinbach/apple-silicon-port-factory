@@ -29,6 +29,8 @@ pub struct Passes {
     pub direct_zero_lod: bool,
     /// Specialize explicit compute samples for unsigned narrow-float formats.
     pub rgb_words: bool,
+    /// Use a common exact scale per channel for bounded RGB volume samples.
+    pub volume_weights: bool,
     /// Share explicit sampling code on mutually exclusive table edges.
     pub sample_join: bool,
     /// Share identical coordinate work in consecutive fixed volume samples.
@@ -49,6 +51,7 @@ impl Passes {
         terminal_texture_writes: false,
         direct_zero_lod: false,
         rgb_words: false,
+        volume_weights: false,
         sample_join: false,
         sample_runs: false,
     };
@@ -69,6 +72,7 @@ impl Default for Passes {
             terminal_texture_writes: true,
             direct_zero_lod: cfg!(feature = "experimental-sample-lod"),
             rgb_words: cfg!(feature = "experimental-rgb-words"),
+            volume_weights: cfg!(feature = "experimental-volume-weights"),
             sample_join: cfg!(feature = "experimental-sample-join"),
             sample_runs: cfg!(feature = "experimental-sample-runs"),
         }
@@ -205,7 +209,12 @@ pub(super) fn run_with(
 /// Record only sites with both a linked narrow-float filter and an
 /// explicit level. An image may still be rebound to a different format,
 /// so MSL must check the authenticated live tag before specializing.
-pub(super) fn rgb_words(ir: &Shader, plan: &mut Plan, changes: &mut Vec<Optimization>) {
+pub(super) fn rgb_words(
+    ir: &Shader,
+    plan: &mut Plan,
+    changes: &mut Vec<Optimization>,
+    volume_weights: bool,
+) {
     if ir.disable_optimizations || !super::wave::is_compute(ir) {
         return;
     }
@@ -219,6 +228,19 @@ pub(super) fn rgb_words(ir: &Shader, plan: &mut Plan, changes: &mut Vec<Optimiza
                 i,
                 "accumulate R11G11B10 spatial samples in paired uints",
             ));
+            if volume_weights
+                && matches!(
+                    plan.access[plan.handles[&i.args[0]]].kind,
+                    super::ResourceKind::Texture3d { component: 9 }
+                )
+            {
+                plan.volume_weights = true;
+                changes.push(Optimization::inst(
+                    "volume_weights",
+                    i,
+                    "share an exact fixed-point scale across narrow RGB volume taps",
+                ));
+            }
         }
     }
 }

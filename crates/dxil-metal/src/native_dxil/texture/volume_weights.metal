@@ -1,0 +1,62 @@
+template<class Axis, class Read>
+inline float4 pf_volume_taps(PFRgbSum<44> sum, Axis x, Axis y, Axis z, float4 border, Read read_texel) {
+    uint2 wx(256u - x.f, x.f), wy(256u - y.f, y.f), wz(256u - z.f, z.f);
+    auto tap = [&](uint i, uint j, uint k) {
+        int3 p(x.p[i], y.p[j], z.p[k]);
+        return any(p < 0) ? border : read_texel(uint3(p));
+    };
+    // Inactive taps use the first positive-weight value for the range test.
+    // Fetch a neighbor only when its original weight is positive.
+    float4 t000 = tap(0, 0, 0);
+    float4 t100 = x.f ? tap(1, 0, 0) : t000;
+    float4 t010 = y.f ? tap(0, 1, 0) : t000;
+    float4 t110 = x.f && y.f ? tap(1, 1, 0) : t000;
+    float4 t001 = z.f ? tap(0, 0, 1) : t000;
+    float4 t101 = x.f && z.f ? tap(1, 0, 1) : t000;
+    float4 t011 = y.f && z.f ? tap(0, 1, 1) : t000;
+    float4 t111 = x.f && y.f && z.f ? tap(1, 1, 1) : t000;
+    // Only DXGI 26 reaches this overload. For each channel choose units of
+    // 2^(e-127-6). E5M6 subnormals and E5M5 are exact at the floor e=113.
+    // Infinity, NaN and wide exponent gaps take the full accumulator below.
+    uint4 smallest = min(
+        min(min(as_type<uint4>(t000), as_type<uint4>(t100)), min(as_type<uint4>(t010), as_type<uint4>(t110))),
+        min(min(as_type<uint4>(t001), as_type<uint4>(t101)), min(as_type<uint4>(t011), as_type<uint4>(t111))));
+    uint4 largest = max(
+        max(max(as_type<uint4>(t000), as_type<uint4>(t100)), max(as_type<uint4>(t010), as_type<uint4>(t110))),
+        max(max(as_type<uint4>(t001), as_type<uint4>(t101)), max(as_type<uint4>(t011), as_type<uint4>(t111))));
+    uint4 e = max(smallest >> 23, 113u);
+    if (all((largest >> 23) <= min(e + 9u, 142u))) {
+        // Each significand needs at most 7 + 9 bits in these units.
+        // Adding 2^23 units puts that integer in the low bits, exactly.
+        // The offset bits cancel modulo 2^32 because xy sums to 2^16.
+        // Each unbiased plane sum fits in one uint.
+        float4 offset = as_type<float4>((e + 17u) << 23);
+        uint4 xy(wx.x * wy.x, wx.y * wy.x, wx.x * wy.y, wx.y * wy.y);
+        uint4 a0 = as_type<uint4>(t000 + offset) * xy[0] +
+                 as_type<uint4>(t100 + offset) * xy[1] +
+                 as_type<uint4>(t010 + offset) * xy[2] +
+                 as_type<uint4>(t110 + offset) * xy[3];
+        uint4 a1 = as_type<uint4>(t001 + offset) * xy[0] +
+                 as_type<uint4>(t101 + offset) * xy[1] +
+                 as_type<uint4>(t011 + offset) * xy[2] +
+                 as_type<uint4>(t111 + offset) * xy[3];
+
+        // Each weighted half is <= 65535 * 256, so both conversions are
+        // exact. Only the final addition rounds. The power of two restores
+        // the original scale and removes all 24 spatial weight bits.
+        uint4 low = (a0 & 65535u) * wz.x + (a1 & 65535u) * wz.y;
+        uint4 high = (a0 >> 16u) * wz.x + (a1 >> 16u) * wz.y;
+        return (float4(high) * 65536.0f + float4(low)) * as_type<float4>((e - 30u) << 23);
+    }
+
+    // Reuse the same reads, including the original mapped border values.
+    pf_packed_add(sum, t000, wx[0] * wy[0] * wz[0]);
+    if (x.f) pf_packed_add(sum, t100, wx[1] * wy[0] * wz[0]);
+    if (y.f) pf_packed_add(sum, t010, wx[0] * wy[1] * wz[0]);
+    if (x.f && y.f) pf_packed_add(sum, t110, wx[1] * wy[1] * wz[0]);
+    if (z.f) pf_packed_add(sum, t001, wx[0] * wy[0] * wz[1]);
+    if (x.f && z.f) pf_packed_add(sum, t101, wx[1] * wy[0] * wz[1]);
+    if (y.f && z.f) pf_packed_add(sum, t011, wx[0] * wy[1] * wz[1]);
+    if (x.f && y.f && z.f) pf_packed_add(sum, t111, wx[1] * wy[1] * wz[1]);
+    return pf_packed_result(sum);
+}

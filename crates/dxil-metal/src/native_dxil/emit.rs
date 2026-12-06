@@ -68,6 +68,12 @@ pub(super) fn preamble_for(plan: &Plan) -> String {
         s.push_str(include_str!("texture/lod.metal"));
         if plan.rgb_words {
             s.push_str(include_str!("texture/rgb.metal"));
+            s.push('\n');
+            s.push_str(if plan.volume_weights {
+                include_str!("texture/volume_weights.metal")
+            } else {
+                include_str!("texture/rgb_taps.metal")
+            });
         }
         if plan
             .access

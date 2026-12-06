@@ -55,6 +55,51 @@ fn limits_the_loop_to_verified_table_slots() {
     }
 }
 
+#[test]
+fn weight_specialization_requires_an_explicit_unsigned_volume_path() {
+    let opts = CompileOptions::default();
+    let rs = layout();
+    let req = CompileRequest::new(CODE, Some(&rs), &opts);
+    for sample_runs in [false, true] {
+        for rgb_words in [false, true] {
+            let tr = |volume_weights| {
+                translate_with_passes(
+                    &req,
+                    Passes {
+                        sample_runs,
+                        rgb_words,
+                        volume_weights,
+                        ..Passes::NONE
+                    },
+                )
+                .unwrap()
+            };
+            let before = tr(false);
+            let mut after = tr(true);
+            assert_eq!(after.msl.contains("uint4 smallest ="), rgb_words);
+            assert_eq!(
+                after
+                    .optimizations
+                    .iter()
+                    .filter(|o| o.pass == "volume_weights")
+                    .count(),
+                if rgb_words { 4 } else { 0 }
+            );
+            if rgb_words {
+                assert!(after.msl.contains("min(e + 9u, 142u)"));
+                assert!(after.msl.contains("pf_packed_add(sum, t111,"));
+                assert_eq!(
+                    after.msl.matches("as_type<uint4>(t111 + offset)").count(),
+                    1
+                );
+                after.msl = before.msl.clone();
+                after.optimizations.retain(|o| o.pass != "volume_weights");
+            }
+            assert_eq!(after, before);
+        }
+    }
+}
+
 fn planned(edit: impl FnOnce(&mut ir::Shader, &mut bindings::Plan, usize, usize)) -> usize {
     let root = layout();
     let mut ir = imported(CODE);
