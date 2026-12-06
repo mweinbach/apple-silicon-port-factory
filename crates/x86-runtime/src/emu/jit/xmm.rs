@@ -421,7 +421,7 @@ impl Tr<'_> {
             K_VSHUF_RR if v256 && matches!(sub, VS_MOV | VS_XOR | VS_OR | VS_AND | VS_ANDN) => {
                 self.x_move_256(op, sub)
             }
-            K_VSHUF_RR if !v256 && self.x_shuf_rr(op, sub) => {}
+            K_VSHUF_RR if self.x_shuf_rr(op, sub) => {}
             K_VFMA_RR | K_VFMA_RM => self.emit_vfma_op(k, op),
             // Everything else: the generic NEON path (operands via `xsrc`, result written
             // through to `Cpu::xmm` by `vstore_dst`, which drops the cached copy).
@@ -1228,95 +1228,107 @@ impl Tr<'_> {
         }
     }
 
-    /// Direct 1-instruction register-to-register NEON shuffles/unpacks directly into `xh(d)`
-    /// (zero `v0`/`v1` bounces and zero `tbl` literal pool). Returns `true` if handled.
+    /// Keep common lane-wise shuffles on the cached guest registers. For 256-bit
+    /// operations each half has the same selector, including the TBL index vector.
     pub(super) fn x_shuf_rr(&mut self, op: &FastOp, sub: u8) -> bool {
         use fast::*;
+        #[derive(Clone, Copy)]
+        enum Lane {
+            Copy,
+            Dup(u32),
+            Ext(u32),
+            Rev,
+            Zip(u32, bool),
+            Unzip(bool),
+            Table(u8),
+        }
+
+        let wide = op.w & 3 == VM_V256;
+        let opt = self.opt & OPT_SHUFFLE != 0;
+        if wide && !opt {
+            return false;
+        }
         let d = op.r0 & 15;
-        let s1 = (op.imm >> 8) as u8 & 15;
-        let s2 = op.r1 & 15;
-        let imm8 = (op.imm & 0xFF) as u8;
-        let vd = xh(d);
-        match sub {
-            VS_PSHUFD => {
-                let vb = self.xget(s2);
-                match imm8 {
-                    0x00 => self.a.v_dup_lane_s(vd, vb, 0),
-                    0x55 => self.a.v_dup_lane_s(vd, vb, 1),
-                    0xAA => self.a.v_dup_lane_s(vd, vb, 2),
-                    0xFF => self.a.v_dup_lane_s(vd, vb, 3),
-                    0xE4 => self.a.v_mov(vd, vb),
-                    0x4E => self.a.v_ext(vd, vb, vb, 8),
-                    0xB1 => self.a.v_rev64_4s(vd, vb),
-                    _ => return false,
-                }
-            }
-            VS_SHUFPS if s1 == s2 => {
-                // `shufps(a, a, imm8)` is identical to `pshufd(a, imm8)`.
-                let va = self.xget(s1);
-                match imm8 {
-                    0x00 => self.a.v_dup_lane_s(vd, va, 0),
-                    0x55 => self.a.v_dup_lane_s(vd, va, 1),
-                    0xAA => self.a.v_dup_lane_s(vd, va, 2),
-                    0xFF => self.a.v_dup_lane_s(vd, va, 3),
-                    0xE4 => self.a.v_mov(vd, va),
-                    0x4E => self.a.v_ext(vd, va, va, 8),
-                    0xB1 => self.a.v_rev64_4s(vd, va),
-                    _ => return false,
-                }
-            }
-            VS_SHUFPS => {
-                let va = self.xget(s1);
-                let vb = self.xget(s2);
-                match imm8 {
-                    0x44 => self.a.v_zip1(3, vd, va, vb),
-                    0xEE => self.a.v_zip2(3, vd, va, vb),
-                    0x88 => self.a.v_uzp1(2, vd, va, vb),
-                    0xDD => self.a.v_uzp2(2, vd, va, vb),
-                    0x4E => self.a.v_ext(vd, va, vb, 8),
-                    _ => return false,
-                }
-            }
-            VS_UNPCKLBW => {
-                let (va, vb) = (self.xget(s1), self.xget(s2));
-                self.a.v_zip1(0, vd, va, vb);
-            }
-            VS_UNPCKLWD => {
-                let (va, vb) = (self.xget(s1), self.xget(s2));
-                self.a.v_zip1(1, vd, va, vb);
-            }
-            VS_UNPCKLDQ => {
-                let (va, vb) = (self.xget(s1), self.xget(s2));
-                self.a.v_zip1(2, vd, va, vb);
-            }
-            VS_UNPCKLQDQ => {
-                let (va, vb) = (self.xget(s1), self.xget(s2));
-                self.a.v_zip1(3, vd, va, vb);
-            }
-            VS_UNPCKHBW => {
-                let (va, vb) = (self.xget(s1), self.xget(s2));
-                self.a.v_zip2(0, vd, va, vb);
-            }
-            VS_UNPCKHWD => {
-                let (va, vb) = (self.xget(s1), self.xget(s2));
-                self.a.v_zip2(1, vd, va, vb);
-            }
-            VS_UNPCKHDQ => {
-                let (va, vb) = (self.xget(s1), self.xget(s2));
-                self.a.v_zip2(2, vd, va, vb);
-            }
-            VS_UNPCKHQDQ => {
-                let (va, vb) = (self.xget(s1), self.xget(s2));
-                self.a.v_zip2(3, vd, va, vb);
-            }
-            VS_DDUP => {
-                let vb = self.xget(s2);
-                self.a.v_zip1(3, vd, vb, vb);
-            }
+        let b = op.r1 & 15;
+        let a = match sub {
+            VS_PSHUFD | VS_PSHUFLW | VS_PSHUFHW | VS_DDUP => b,
+            _ => (op.imm >> 8) as u8 & 15,
+        };
+        let imm = op.imm as u8;
+        let lane = match sub {
+            VS_PSHUFD | VS_SHUFPS if a == b => match imm {
+                0x00 | 0x55 | 0xaa | 0xff => Lane::Dup(u32::from(imm & 3)),
+                0xe4 => Lane::Copy,
+                0x4e => Lane::Ext(8),
+                0xb1 => Lane::Rev,
+                0x39 if opt => Lane::Ext(4),
+                0x93 if opt => Lane::Ext(12),
+                0x88 | 0xdd if opt => Lane::Unzip(imm == 0xdd),
+                0x50 | 0xfa if opt => Lane::Zip(2, imm == 0xfa),
+                0x44 | 0xee if opt => Lane::Zip(3, imm == 0xee),
+                _ if opt => Lane::Table(VS_PSHUFD),
+                _ => return false,
+            },
+            VS_SHUFPS => match imm {
+                0x44 | 0xee => Lane::Zip(3, imm == 0xee),
+                0x88 | 0xdd => Lane::Unzip(imm == 0xdd),
+                0x4e => Lane::Ext(8),
+                _ if opt => Lane::Table(VS_SHUFPS),
+                _ => return false,
+            },
+            VS_PSHUFLW | VS_PSHUFHW if opt => Lane::Table(sub),
+            VS_UNPCKLBW..=VS_UNPCKLQDQ => Lane::Zip(u32::from(sub - VS_UNPCKLBW), false),
+            VS_UNPCKHBW..=VS_UNPCKHQDQ => Lane::Zip(u32::from(sub - VS_UNPCKHBW), true),
+            VS_DDUP => Lane::Zip(3, false),
             _ => return false,
+        };
+        let al = self.xget(a);
+        let bl = if a == b { al } else { self.xget(b) };
+        let dst_hi = self.yh_reg(d);
+        // Capture both old source halves before an aliased destination is changed.
+        // v0/v1 are temporary high halves, v2 holds the shared byte indices, and
+        // v4/v5 provide an adjacent pair only when the source table needs one.
+        let high = wide.then(|| {
+            let ah = self.yget(a, 0);
+            let bh = if a == b { ah } else { self.yget(b, 1) };
+            (dst_hi.unwrap_or(0), ah, bh)
+        });
+        if let Lane::Table(kind) = lane {
+            let (lo, hi) = super::vec::shuf_tbl_mask(kind, imm);
+            self.mov_lit128(2, lo, hi);
+        }
+        for (vd, va, vb) in core::iter::once((xh(d), al, bl)).chain(high) {
+            match lane {
+                Lane::Copy if opt && vd == va => {}
+                Lane::Copy => self.a.v_mov(vd, va),
+                Lane::Dup(i) => self.a.v_dup_lane_s(vd, va, i),
+                Lane::Ext(bytes) => self.a.v_ext(vd, va, vb, bytes),
+                Lane::Rev => self.a.v_rev64_4s(vd, va),
+                Lane::Zip(size, false) => self.a.v_zip1(size, vd, va, vb),
+                Lane::Zip(size, true) => self.a.v_zip2(size, vd, va, vb),
+                Lane::Unzip(false) => self.a.v_uzp1(2, vd, va, vb),
+                Lane::Unzip(true) => self.a.v_uzp2(2, vd, va, vb),
+                Lane::Table(VS_SHUFPS) => {
+                    let pair = if vb == va + 1 {
+                        va
+                    } else {
+                        self.a.v_mov(4, va);
+                        self.a.v_mov(5, vb);
+                        4
+                    };
+                    self.a.v_tbl2(vd, pair, 2);
+                }
+                Lane::Table(_) => self.a.v_tbl1(vd, va, 2),
+            }
         }
         self.xdef(d);
-        if op.w & 3 == VM_V128 {
+        if let Some((vd, _, _)) = high {
+            if dst_hi.is_some() {
+                self.mark_ymm_hi_written(d);
+            } else {
+                self.write_ymm_hi(d, vd);
+            }
+        } else if op.w & 3 == VM_V128 {
             self.clear_ymm_hi(d);
         }
         true

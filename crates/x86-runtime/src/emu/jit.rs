@@ -550,6 +550,7 @@ pub(super) fn test_set_ro(ranges: Vec<(u64, u64)>) {
 
 pub(super) const OPT_ATOMIC: u8 = 1;
 pub(super) const OPT_PLAIN: u8 = 2;
+pub(super) const OPT_SHUFFLE: u8 = 4;
 
 /// Read once per translation. Both the live and AOT emitters use these bits,
 /// and the manifest registry includes the whole mask in the cache identity.
