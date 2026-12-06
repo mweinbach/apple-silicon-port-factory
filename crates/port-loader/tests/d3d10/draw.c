@@ -178,7 +178,7 @@ static int draw(int minor, const unsigned char *vs, size_t vs_len, const unsigne
     D3D10_SHADER_DESC shader;
     OK(ID3D10ShaderReflection_GetDesc(reflection, &shader));
     CHECK(shader.Version == (HLSL ? 0x10060u : 0x10040u + minor));
-    CHECK(shader.InputParameters == 1 && shader.OutputParameters == 1);
+    CHECK(shader.InputParameters == 1 + INSTANCED && shader.OutputParameters == 1);
     D3D10_SIGNATURE_PARAMETER_DESC input;
     OK(ID3D10ShaderReflection_GetInputParameterDesc(reflection, 0, &input));
     CHECK(!strcmp(input.SemanticName, "POSITION") && input.Mask == 15);
@@ -187,10 +187,11 @@ static int draw(int minor, const unsigned char *vs, size_t vs_len, const unsigne
     OK(D3D10GetInputSignatureBlob(vs, vs_len, &sig));
     // Exercise the larger input-slot range on a 10.1 device.
     const UINT slot = STREAM_OUT ? 0 : (minor && SAMPLE ? 17 : 1);
-    D3D10_INPUT_ELEMENT_DESC elem = {
-        "POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, slot, 0, D3D10_INPUT_PER_VERTEX_DATA, 0};
+    D3D10_INPUT_ELEMENT_DESC elem[] = {
+        {"POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, slot, 0, D3D10_INPUT_PER_VERTEX_DATA, 0},
+        {"OFFSET", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 2, 0, D3D10_INPUT_PER_INSTANCE_DATA, 1}};
     ID3D10InputLayout *il = NULL;
-    OK(ID3D10Device_CreateInputLayout(dev, &elem, 1, ID3D10Blob_GetBufferPointer(sig),
+    OK(ID3D10Device_CreateInputLayout(dev, elem, 1 + INSTANCED, ID3D10Blob_GetBufferPointer(sig),
                                       ID3D10Blob_GetBufferSize(sig), &il));
     ID3D10Blob_Release(sig);
     ID3D10Device_IASetInputLayout(dev, il);
@@ -232,9 +233,15 @@ static int draw(int minor, const unsigned char *vs, size_t vs_len, const unsigne
     ID3D10Device_GSSetShader(dev, geom);
 #endif
 
-    // Two dummy vertices exercise VB offset plus start/base vertex. The large
-    // triangle covers each viewport exactly, apart from the scissored guard.
+    // Two dummy vertices exercise VB offset plus start/base vertex.
+#if INSTANCED
+    // Each instance covers half the viewport. Starting one instance too
+    // early or too late moves one half offscreen and leaves a magenta stripe.
+    const float vertices[][4] = {{0}, {0}, {-1, 1, 0, 1}, {0, 1, 0, 1}, {-1, -1, 0, 1}, {0, -1, 0, 1}};
+    ID3D10Device_IASetPrimitiveTopology(dev, D3D10_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+#else
     const float vertices[][4] = {{0}, {0}, {-1, 1, 0, 1}, {3, 1, 0, 1}, {-1, -3, 0, 1}};
+#endif
     D3D10_BUFFER_DESC bd = {sizeof(vertices), D3D10_USAGE_DYNAMIC, D3D10_BIND_VERTEX_BUFFER,
                             D3D10_CPU_ACCESS_WRITE, 0};
     ID3D10Buffer *vb = NULL, *ib = NULL, *cb = NULL;
@@ -249,8 +256,17 @@ static int draw(int minor, const unsigned char *vs, size_t vs_len, const unsigne
     ID3D10Buffer *captured = NULL;
     CHECK(capture(dev, minor, vs, vs_len, &captured) == 0);
 #endif
-    const unsigned short indices[] = {0, 0, 1, 2};
+    const unsigned short indices[] = {0, 0, 1, 2, 3};
     D3D10_SUBRESOURCE_DATA init = {indices, 0, 0};
+#if INSTANCED
+    const float offsets[][4] = {{-4}, {0}, {1}, {4}};
+    D3D10_SUBRESOURCE_DATA instances = {offsets, 0, 0};
+    ID3D10Buffer *instance = NULL;
+    UINT start = 0;
+    bd = (D3D10_BUFFER_DESC){sizeof(offsets), D3D10_USAGE_IMMUTABLE, D3D10_BIND_VERTEX_BUFFER, 0, 0};
+    OK(ID3D10Device_CreateBuffer(dev, &bd, &instances, &instance));
+    ID3D10Device_IASetVertexBuffers(dev, 2, 1, &instance, &stride, &start);
+#endif
     bd = (D3D10_BUFFER_DESC){sizeof(indices), D3D10_USAGE_IMMUTABLE, D3D10_BIND_INDEX_BUFFER, 0, 0};
     OK(ID3D10Device_CreateBuffer(dev, &bd, &init, &ib));
     ID3D10Device_IASetIndexBuffer(dev, ib, DXGI_FORMAT_R16_UINT, 0);
@@ -324,6 +340,13 @@ static int draw(int minor, const unsigned char *vs, size_t vs_len, const unsigne
             ID3D10Device_DrawAuto(dev);
             continue;
         }
+        if (INSTANCED) {
+            if (i & 1)
+                ID3D10Device_DrawIndexedInstanced(dev, 4, 2, 1, 1, 1);
+            else
+                ID3D10Device_DrawInstanced(dev, 4, 2, 1, 1);
+            continue;
+        }
         UINT count = GEOMETRY ? 1 : 3;
         switch (i) {
         case 0:
@@ -381,8 +404,8 @@ static int draw(int minor, const unsigned char *vs, size_t vs_len, const unsigne
     ID3D10PixelShader *bad = frag;
     CHECK(ID3D10Device_CreatePixelShader(dev, vs, vs_len, &bad) == E_INVALIDARG && !bad);
     CHECK(ID3D10Device_CreateVertexShader(dev, vs, vs_len - 1, NULL) == E_INVALIDARG);
-    elem.SemanticName = "TEXCOORD";
-    CHECK(ID3D10Device_CreateInputLayout(dev, &elem, 1, vs, vs_len, NULL) == E_INVALIDARG);
+    elem[0].SemanticName = "TEXCOORD";
+    CHECK(ID3D10Device_CreateInputLayout(dev, elem, 1 + INSTANCED, vs, vs_len, NULL) == E_INVALIDARG);
 #if !HLSL
     if (!minor) CHECK(FAILED(ID3D10Device_CreateVertexShader(dev, vs1, sizeof(vs1), NULL)));
 #endif
@@ -396,6 +419,9 @@ release:
     ID3D10Buffer_Release(cb);
     ID3D10Buffer_Release(ib);
     ID3D10Buffer_Release(vb);
+#if INSTANCED
+    ID3D10Buffer_Release(instance);
+#endif
 #if STREAM_OUT
     ID3D10Buffer_Release(captured);
 #endif

@@ -2,11 +2,16 @@
 //! The SHDR cases also replay in a fresh process with just the shader cache.
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 
+#[path = "shader_playback/dxbc.rs"]
+mod dxbc_evidence;
 mod guest_corpus_common;
+mod shader_playback;
 
-use dxil_metal::dxbc::build_container;
+use dxbc_evidence::{check_entries, evidence, guest_policy, Evidence};
 use dxil_metal::pso_manifest::{PortablePsoManifest, PsoRecipe};
+use dxil_metal::{dxbc::build_container, BackendKind};
 use guest_corpus_common::{compile_c_guest, find_zig, wait_with_timeout, TempDir};
+use shader_playback::Tools;
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -44,6 +49,7 @@ enum Case {
     Sample,
     Geometry,
     Stream,
+    Instanced,
 }
 
 // Project-authored SM4 token streams. Keep SHDR and the original signature
@@ -51,13 +57,24 @@ enum Case {
 fn shaders(minor: u32, case: Case) -> Vec<Vec<u8>> {
     let model = 0x40 | minor;
     #[rustfmt::skip]
-    let vs = words(&[
-        0x0001_0000 | model, 15,
-        0x0300_005f, 0x0010_10f2, 0,                   // dcl_input v0
-        0x0400_0067, 0x0010_20f2, 0, 1,                // dcl_output_siv o0, position
-        0x0500_0036, 0x0010_20f2, 0, 0x0010_1e46, 0, // mov o0, v0
-        0x0100_003e,                                   // ret
-    ]);
+    let vs = if case == Case::Instanced {
+        words(&[
+            0x0001_0000 | model, 20,
+            0x0300_005f, 0x0010_10f2, 0,                   // dcl_input v0
+            0x0300_005f, 0x0010_10f2, 1,                   // dcl_input v1
+            0x0400_0067, 0x0010_20f2, 0, 1,                // dcl_output_siv o0, position
+            0x0700_0000, 0x0010_20f2, 0, 0x0010_1e46, 0, 0x0010_1e46, 1, // add o0, v0, v1
+            0x0100_003e,
+        ])
+    } else {
+        words(&[
+            0x0001_0000 | model, 15,
+            0x0300_005f, 0x0010_10f2, 0,                   // dcl_input v0
+            0x0400_0067, 0x0010_20f2, 0, 1,                // dcl_output_siv o0, position
+            0x0500_0036, 0x0010_20f2, 0, 0x0010_1e46, 0, // mov o0, v0
+            0x0100_003e,                                   // ret
+        ])
+    };
     #[rustfmt::skip]
     let ps = if case == Case::Sample {
         words(&[
@@ -91,9 +108,16 @@ fn shaders(minor: u32, case: Case) -> Vec<Vec<u8>> {
         (*b"OSGN", &target),
         (*b"SHDR", &ps),
     ]);
+    let input = if case == Case::Instanced {
+        let mut s = words(&[2, 8, 56, 0, 0, 3, 0, 0xf0f, 65, 0, 0, 3, 1, 0xf0f]);
+        s.extend_from_slice(b"POSITION\0OFFSET\0");
+        s
+    } else {
+        signature("POSITION", 0, 0xf0f)
+    };
     let mut stages = vec![
         build_container(&[
-            (*b"ISGN", &signature("POSITION", 0, 0xf0f)),
+            (*b"ISGN", &input),
             (*b"OSGN", &signature("SV_Position", 1, 0xf)),
             (*b"SHDR", &vs),
         ]),
@@ -138,7 +162,7 @@ fn shaders(minor: u32, case: Case) -> Vec<Vec<u8>> {
     stages
 }
 
-fn run(root: &Path, exe: &Path, mode: &str) -> guest_corpus_common::RunResult {
+fn run(root: &Path, exe: &Path, mode: &str, needs_dxc: bool) -> guest_corpus_common::RunResult {
     let dir = root.join(mode);
     let cache = if mode == "miss" { &dir } else { root };
     for name in ["logs", "drive", "aot", "ctl", "home"] {
@@ -154,11 +178,21 @@ fn run(root: &Path, exe: &Path, mode: &str) -> guest_corpus_common::RunResult {
             }
         }
     }
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_port-runner"));
+    let runner = env!("CARGO_BIN_EXE_port-runner");
+    let mut cmd = if mode != "compile" {
+        shader_playback::command(runner, Tools::None)
+    } else if !needs_dxc && guest_policy() == dxil_metal::CompilerPolicy::Native {
+        shader_playback::command(runner, Tools::Metal)
+    } else {
+        Command::new(runner)
+    };
     cmd.arg("--pe")
         .arg(exe)
+        .arg("--report-json")
+        .arg(dir.join("report.json"))
         .env("PORT_HEADLESS", "1")
         .env("PORT_D3D11", "0")
+        .env("PORT_SHADER_COMPILER", guest_policy().as_str())
         .env("PORT_AOT", "0")
         .env("PORT_AOT_DIR", dir.join("aot"))
         .env("PORT_LOG_DIR", dir.join("logs"))
@@ -166,14 +200,22 @@ fn run(root: &Path, exe: &Path, mode: &str) -> guest_corpus_common::RunResult {
         .env("TRANSLATOR_HOME", dir.join("drive"))
         .env("AW2_DRIVE_C", dir.join("drive"))
         .env("PORT_PREWARM_SHADERS", "0")
+        .env("PORT_PSO_HYDRATE", "0")
         .env("PORT_SHADER_CACHE", cache.join("shaders"))
         .env("PORT_SHADER_CACHE_FALLBACK", "0")
         .env("PORT_SHADER_MANIFEST", dir.join("manifest"))
         .env("PORT_SHADER_MANIFEST_FALLBACK", "0")
-        .env("PORT_PSO_CACHE", dir.join("pso"))
+        .env(
+            "PORT_PSO_CACHE",
+            if mode == "prepared" {
+                root.join("cache/pso")
+            } else {
+                dir.join("pso")
+            },
+        )
         .env("PORT_PSO_MANIFEST", dir.join("recipes"))
         .env("PORT_PSO_MANIFEST_FALLBACK", "0")
-        .env("RUST_LOG", "info")
+        .env("RUST_LOG", "info,d3d11_shader=debug")
         .env("MTL_DEBUG_LAYER", "1")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -181,13 +223,16 @@ fn run(root: &Path, exe: &Path, mode: &str) -> guest_corpus_common::RunResult {
     // Keep the D3D warnings required by the negative cases.
     let trace = std::env::var("RUST_LOG").ok();
     if let Some(filters) = &trace {
-        cmd.env("RUST_LOG", format!("info,{filters},d3d=info"));
+        cmd.env(
+            "RUST_LOG",
+            format!("info,{filters},d3d=info,d3d11_shader=debug"),
+        );
     }
     if mode != "compile" {
         cmd.env("PORT_SHADER_BACKEND", "cache-only")
             .env("HOME", dir.join("home"))
-            .env_remove("METAL_IRCONVERTER_DYLIB")
-            .env_remove("AW2_DXILCONV");
+            .env("PATH", dir.join("home"))
+            .env("PORT_SHADERD", dir.join("absent"));
     }
     let mut result = wait_with_timeout(cmd.spawn().unwrap(), Duration::from_secs(90));
     result
@@ -196,18 +241,12 @@ fn run(root: &Path, exe: &Path, mode: &str) -> guest_corpus_common::RunResult {
     if trace.is_some() {
         eprintln!("{mode} runner log\n{}", result.log);
     }
-    for forbidden in [
-        "failed assertion",
-        "MTLDebugRenderCommandEncoder",
-        "MTLDebugComputeCommandEncoder",
-        "panicked at",
-    ] {
-        assert!(
-            !result.log.contains(forbidden),
-            "{mode} {forbidden}\n{}",
-            result.log
-        );
-    }
+    shader_playback::check_metal(&result.log);
+    assert!(
+        !result.log.contains("panicked at"),
+        "{mode}\n{}",
+        result.log
+    );
     // draw.c deliberately draws again after dropping the last guest references.
     // Check the unbinding diagnostics independently of the final Map result.
     for expected in [
@@ -234,14 +273,16 @@ fn compile_guest(root: &Path, header: &str) -> std::path::PathBuf {
     )
 }
 
-fn exercise(case: Case) {
+fn exercise(case: Case, prepared: bool) {
     let tmp = TempDir::new("d3d10");
     let root = tmp.path();
+    shader_playback::verify_sandbox(root);
     let mut header = format!(
-        "#define HLSL 0\n#define SAMPLE {}\n#define GEOMETRY {}\n#define STREAM_OUT {}\n",
+        "#define HLSL 0\n#define SAMPLE {}\n#define GEOMETRY {}\n#define STREAM_OUT {}\n#define INSTANCED {}\n",
         u8::from(case == Case::Sample),
         u8::from(case == Case::Geometry),
-        u8::from(case == Case::Stream)
+        u8::from(case == Case::Stream),
+        u8::from(case == Case::Instanced)
     );
     let originals = [shaders(0, case), shaders(1, case)];
     for (minor, stages) in originals.iter().enumerate() {
@@ -257,9 +298,18 @@ fn exercise(case: Case) {
         }
     }
     let exe = compile_guest(root, &header);
-    let policy = dxil_metal::CompilerPolicy::from_env().unwrap();
-    for mode in ["compile", "cache", "miss"] {
-        let result = run(root, &exe, mode);
+    let policy = guest_policy();
+    let expected: &[&str] = if case == Case::Geometry {
+        &["vs", "ps", "gs", "vs", "ps", "gs"]
+    } else {
+        &["vs", "ps", "vs", "ps"]
+    };
+    let mut cold: Option<Evidence> = None;
+    for mode in ["compile", "cache", "miss"]
+        .into_iter()
+        .chain(prepared.then_some("prepared"))
+    {
+        let result = run(root, &exe, mode, false);
         let log = &result.log;
         if case == Case::Stream {
             for marker in ["D3D10 STREAM sm4.0", "D3D10 STREAM sm4.1"] {
@@ -290,7 +340,28 @@ fn exercise(case: Case) {
             for marker in ["D3D10 PASS sm4.0", "D3D10 PASS sm4.1"] {
                 assert!(log.contains(marker), "{mode} missing {marker}\n{log}");
             }
+            let backend = (mode != "compile").then_some(BackendKind::CacheOnly);
+            let actual = evidence(log, policy, backend, expected)
+                .unwrap_or_else(|e| panic!("{mode}: {e}\\n{log}"));
+            check_entries(&root.join("shaders"), &actual);
+            if let Some(first) = &cold {
+                assert_eq!(&actual, first, "replay changed installed stages");
+            } else {
+                cold = Some(actual);
+            }
             eprintln!("{mode} passed SM4.0 and SM4.1 readback");
+            if mode == "cache" {
+                shader_playback::verify_stage_cache(
+                    &root.join("cache/report.json"),
+                    expected.len() as u64,
+                );
+            } else if mode == "prepared" {
+                shader_playback::verify_playback(
+                    &root.join("prepared/report.json"),
+                    expected.len() as u64,
+                    2,
+                );
+            }
         }
     }
     // The shared SM4 interpreter executes stream capture. Only the later
@@ -306,7 +377,10 @@ fn exercise(case: Case) {
     if policy == dxil_metal::CompilerPolicy::PreferNative {
         // Selection is for the whole linked program. Replaying an independent
         // stage would use a different key. Check every original below.
-        assert!(manifest.entries.is_empty(), "mixed stages escaped their group");
+        assert!(
+            manifest.entries.is_empty(),
+            "mixed stages escaped their group"
+        );
     } else {
         let recorded: Vec<_> = manifest
             .entries
@@ -351,9 +425,14 @@ fn exercise(case: Case) {
                 recipes.read_blob(vs).unwrap() == stages[0]
                     && recipes.read_blob(ps).unwrap() == stages[1]
                     && gs.map(|h| recipes.read_blob(h).unwrap()).as_ref() == stages.get(2)
-                    && layout.len() == 1
+                    && layout.len() == if case == Case::Instanced { 2 } else { 1 }
                     && layout[0].semantic_name == "POSITION"
                     && layout[0].input_slot == slot
+                    && (case != Case::Instanced
+                        || (layout[1].semantic_name == "OFFSET"
+                            && layout[1].input_slot == 2
+                            && layout[1].input_slot_class == 1
+                            && layout[1].instance_data_step_rate == 1))
             }),
             "missing original stages and input layout in PSO manifest"
         );
@@ -363,25 +442,45 @@ fn exercise(case: Case) {
 #[test]
 #[ignore = "requires Zig, a Metal 4 GPU and a configured shader producer"]
 fn sm4_draw_readback() {
-    exercise(Case::Color);
+    exercise(Case::Color, false);
 }
 
 #[test]
 #[ignore = "requires Zig, a Metal 4 GPU and a configured shader producer with texture sampling"]
 fn sm4_sample_readback() {
-    exercise(Case::Sample);
+    exercise(Case::Sample, false);
 }
 
 #[test]
 #[ignore = "requires Zig, a Metal 4 GPU and a shader producer with geometry emulation"]
 fn sm4_geometry_readback() {
-    exercise(Case::Geometry);
+    exercise(Case::Geometry, false);
 }
 
 #[test]
 #[ignore = "requires Zig, a Metal 4 GPU and a configured shader producer"]
 fn sm4_stream_output_readback() {
-    exercise(Case::Stream);
+    exercise(Case::Stream, false);
+}
+
+#[test]
+#[ignore = "requires Zig, a Metal 4 GPU and a configured shader producer"]
+fn sm4_instanced_readback() {
+    exercise(Case::Instanced, false);
+}
+
+#[test]
+#[ignore = "requires Zig and reusable Metal 4 device archives"]
+fn sm4_prepared_playback() {
+    for case in [
+        Case::Color,
+        Case::Sample,
+        Case::Geometry,
+        Case::Stream,
+        Case::Instanced,
+    ] {
+        exercise(case, true);
+    }
 }
 
 #[test]
@@ -390,9 +489,9 @@ fn d3d10_compile_shader_readback() {
     let tmp = TempDir::new("d3d10-hlsl");
     let exe = compile_guest(
         tmp.path(),
-        "#define HLSL 1\n#define SAMPLE 0\n#define GEOMETRY 0\n#define STREAM_OUT 0\n",
+        "#define HLSL 1\n#define SAMPLE 0\n#define GEOMETRY 0\n#define STREAM_OUT 0\n#define INSTANCED 0\n",
     );
-    let result = run(tmp.path(), &exe, "compile");
+    let result = run(tmp.path(), &exe, "compile", true);
     assert_eq!(result.exit_code, Some(0), "{}", result.log);
     assert!(result.log.contains("D3D10 PASS HLSL"), "{}", result.log);
     assert!(!result.log.contains("D3D10 draw failed"), "{}", result.log);
