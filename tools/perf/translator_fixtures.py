@@ -65,6 +65,31 @@ tail:
 """
 
 
+# Cross a 32-bit wrap on the first iteration. The XOR of 0..999999 is zero.
+# SUB supplies the only flags observed by the branch. The register prefix is
+# eligible for the static interpreter, including the zero extension in EAX.
+INTERPRETER = """    mov ecx, 1000000
+    mov rax, -1
+    xor edx, edx
+head:
+    mov r8d, eax
+    add r8, 1
+    mov eax, r8d
+    xor edx, eax
+    sub ecx, 1
+    jne head
+    cmp rax, 999999
+    jne fail
+    test edx, edx
+    jne fail
+    xor eax, eax
+    ret
+fail:
+    mov eax, 1
+    ret
+"""
+
+
 # On-stack aligned CAS (both outcomes), unaligned, indexed AVX2 loads and
 # stores with both 128-bit halves checked, and a hot indirect guest call.
 BACKEND = """    sub rsp, 104
@@ -191,6 +216,7 @@ def generate(out_dir: Path) -> None:
     build(out_dir / "regions", "optbench", LOOP + "".join(map(region_case, range(12000))))
     build(out_dir / "layout", "layout", LAYOUT)
     build(out_dir / "backend", "backend", BACKEND)
+    build(out_dir / "interpreter", "registers", INTERPRETER)
     build(out_dir / "simd", "shuffles", "    xor eax, eax\n    ret\n" + simd_cases())
 
 

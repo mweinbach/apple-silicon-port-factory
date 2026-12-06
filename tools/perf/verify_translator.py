@@ -75,16 +75,36 @@ def replay(runner: Path, guest: Path, folder: Path, mode: int, mask: int, steps:
     # Change only one codegen input at a time. A falsely accepted stale image
     # or an ineffective fail-mode check would return 0 instead of exit 87.
     if mode and mask and guest.stem == "layout":
-        for key in ("PORT_AOT_OPT", "PORT_JIT_OPT"):
-            log = launch(f"miss-{key}", "fail", expected=87, **{key: "0"})
+        mismatches = [("PORT_AOT_OPT", 0)]
+        mismatches.extend(("PORT_JIT_OPT", mask ^ bit) for bit in (1, 2, 4, 8))
+        for key, value in mismatches:
+            log = launch(f"miss-{key}-{value}", "fail", expected=87, **{key: str(value)})
             require("no cache for this build/knobs" in log and "aot-strict: FAIL" in log,
-                    f"{folder}: no cache miss and fallback rejection for {key}")
+                    f"{folder}: no cache miss and fallback rejection for {key}={value}")
         # The interpreter-only switch must leave the compiled cache reusable.
         log = launch("interp-off", "fail", PORT_INTERP_ARM64="0")
         require(f"{blocks}/{blocks} blocks live" in log and "entry point returned 0" in log,
                 f"{folder}: interpreter setting changed cache eligibility")
     print(f"{folder.name} verified {blocks} blocks and {steps} guest instructions", flush=True)
     return {"blocks": blocks, "steps": steps}
+
+
+def interpreter(runner: Path, guest: Path, folder: Path) -> dict:
+    """Check the standalone interpreter in actual runner processes without JIT or AOT."""
+    folder.mkdir()
+    for enabled in (0, 1):
+        dest = folder / f"arm64-{enabled}"
+        dest.mkdir()
+        env = environment(dest)
+        env.update(AW2_JIT="0", PORT_AOT="0", PORT_AOT_VERIFY="0", PORT_AOT_PCMAP="0",
+                   PORT_INTERP_ARM64=str(enabled), PORT_LOG_DIR=str(dest))
+        run([runner, "--pe", guest], env, dest / "stdout.log")
+        log = (dest / "port-runner.log").read_text()
+        require("block translator disabled (AW2_JIT=0)" in log and "entry point returned 0" in log,
+                f"{dest}: expected successful interpreter-only execution")
+        require(not any((dest / "cache").glob("*.aot")), f"{dest}: unexpected compiled cache")
+    print("Interpreter guest passed with both kernel settings and translation disabled", flush=True)
+    return {"jit": False, "aot": False, "settings_tested": [0, 1]}
 
 
 def simd(verifier: Path, guest: Path, folder: Path, oracle: bool) -> dict:
@@ -143,10 +163,12 @@ def main() -> None:
     for case, name, steps in (("layout", "layout", 40_000_009),
                               ("regions", "optbench", 90_000_006),
                               ("backend", "backend", 5_000_046)):
-        for mode, mask in [(0, 0), (1, 0), (1, 15)]:
+        for mode, mask in [(0, 0), (1, 0), (1, 13), (1, 15)]:
             dest = root / f"{case}-{mode}-{mask}"
             results[dest.name] = replay(args.runner.resolve(), root / case / f"{name}.exe",
                                         dest, mode, mask, steps)
+    results["interpreter"] = interpreter(args.runner.resolve(), root / "interpreter/registers.exe",
+                                         root / "check-interpreter")
     results["simd"] = simd(args.verifier.resolve(), root / "simd/shuffles.exe",
                            root / "check-simd", args.oracle)
     (root / "results.json").write_text(json.dumps(results, indent=2) + "\n")
