@@ -21,8 +21,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
-/// Heap entries per list recording (two per encoder; split mode needs one
-/// encoder per dispatch/draw).
+mod slices;
+
+/// Heap entries per slice. A recording starts with one slice, using
+/// two entries per encoder. Split mode can use one encoder per dispatch.
 const SLICE: usize = 512;
 /// Entries per counter heap (`8` slices of `512` timestamps = `4096` entries).
 const HEAP_ENTRIES: usize = 4096;
@@ -578,26 +580,26 @@ pub(crate) fn dedicated_heap_pool_counts() -> Option<(usize, usize)> {
 
 /// The timestamp log of one list recording.
 pub struct PassLog {
-    slice: u32,
+    slices: slices::Slices,
     metas: Vec<PassMeta>,
-    /// Start-slot offset within the slice (`0, 2, 4, ...`) for each entry in
+    /// Logical start-slot offset within the recording (`0, 2, 4, ...`) for each entry in
     /// `metas`; decoupled from `metas.len()` so discarded ML timestamp slots are
     /// never reused within the same recording.
     slots: Vec<u16>,
     cur: PassMeta,
-    /// Start-slot offset within the slice reserved for the currently open encoder.
+    /// Logical start-slot offset reserved for the currently open encoder.
     cur_slot: u16,
     /// The open encoder has a start timestamp.
     open: bool,
     /// Opaque MetalFX / ML pass bracketed between the pre-sync encoder's end
     /// timestamp and the next encoder's opening timestamp (zero extra encoders),
-    /// paired with its reserved start-slot offset within the slice.
+    /// paired with its reserved logical start-slot offset.
     pending_ml: Option<(PassMeta, u16)>,
     /// True if an ML pass was discarded with no intervening timed encoder yet;
     /// prevents a back-to-back scaler on `Encoder::None` from falsely bracketing
     /// back across the discarded scaler to `st.last_end`.
     prev_discarded_ml: bool,
-    /// Monotonically advancing counter-heap slot cursor within this slice (always
+    /// Monotonically advancing slot cursor across all owned slices (always
     /// a multiple of 2). Never rolled back on `discard_ml()`, preventing unordered
     /// GPU writes from racing on a reused slot and tracking the dirty range for `Drop`.
     next_slot: usize,
@@ -764,7 +766,7 @@ impl PassLog {
             return None;
         };
         Some(PassLog {
-            slice,
+            slices: slices::Slices::new(slice, slices::configured_limit()),
             metas: Vec::with_capacity(64),
             slots: Vec::with_capacity(64),
             cur: PassMeta::default(),
@@ -795,13 +797,40 @@ impl PassLog {
         (self.frame, self.ord)
     }
 
+    /// Heap for the index returned by the most recent open or close.
     pub fn heap(&self) -> &'static MtlCounterHeap {
-        &shared().expect("pass log without heap").heaps[self.slice as usize / PER_HEAP]
+        &shared().expect("pass log without heap").heaps[self.slices.heap()]
     }
 
-    /// First heap index of the slice.
-    fn base(&self) -> usize {
-        self.slice as usize % PER_HEAP * SLICE
+    fn reserve_pair(&mut self) -> Option<usize> {
+        let slot = self.next_slot;
+        if !self.slices.reserve(slot, || shared()?.pool.lock().unwrap().acquire_slice()) {
+            self.overflow += 1;
+            return None;
+        }
+        self.next_slot += 2;
+        Some(slot)
+    }
+
+    fn timestamps(&self) -> Option<Vec<u64>> {
+        if self.metas.is_empty() {
+            return None;
+        }
+        let heaps = &shared()?.heaps;
+        let mut raw = Vec::with_capacity(self.next_slot);
+        for (slice, used) in self.slices.spans(self.next_slot) {
+            let heap = &heaps[slice as usize / PER_HEAP];
+            let base = slice as usize % PER_HEAP * SLICE;
+            // The complete range belongs to this recording and stays
+            // reserved until resolution finishes and the log drops.
+            let data = unsafe { heap.resolveCounterRange(NSRange::new(base, used)) }?;
+            let bytes = data.to_vec();
+            if bytes.len() != used * 8 {
+                return None;
+            }
+            raw.extend(bytes.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())));
+        }
+        Some(pack_pass_timestamps(&self.slots, &raw))
     }
 
     /// The list is being submitted (assigns its ordinal within the frame).
@@ -852,16 +881,13 @@ impl PassLog {
     pub fn open(&mut self, kind: u8, sync: u8) -> Option<usize> {
         self.prev_discarded_ml = false;
         self.cur = PassMeta { kind, sync, ..PassMeta::default() };
-        if self.next_slot + 2 > SLICE {
+        let Some(slot) = self.reserve_pair() else {
             self.open = false;
-            self.overflow += 1;
             return None;
-        }
-        let slot = self.next_slot;
-        self.next_slot += 2;
+        };
         self.cur_slot = slot as u16;
         self.open = true;
-        Some(self.base() + slot)
+        Some(self.slices.select(slot))
     }
 
     pub fn cur(&mut self) -> &mut PassMeta {
@@ -901,7 +927,7 @@ impl PassLog {
         }
         self.metas.push(std::mem::take(&mut self.cur));
         self.slots.push(self.cur_slot);
-        Some(self.base() + self.cur_slot as usize + 1)
+        Some(self.slices.select(self.cur_slot as usize + 1))
     }
 
     /// Begin timing an opaque MetalFX / ML pass encoded directly on the command buffer:
@@ -913,12 +939,7 @@ impl PassLog {
         if self.open || self.pending_ml.is_some() || self.prev_discarded_ml {
             return None;
         }
-        if self.next_slot + 2 > SLICE {
-            self.overflow += 1;
-            return None;
-        }
-        let slot = self.next_slot;
-        self.next_slot += 2;
+        let slot = self.reserve_pair()?;
         let cid = synth_contrib_id(shader);
         let contributors = if cid != 0 {
             vec![PassContribCount { contrib_id: cid, draws: 0, dispatches: 1, icb: 0 }]
@@ -938,7 +959,7 @@ impl PassLog {
             },
             slot as u16,
         ));
-        Some(self.base() + slot)
+        Some(self.slices.select(slot))
     }
 
     /// True when an opaque MetalFX / ML pass is currently open and awaiting a
@@ -966,7 +987,7 @@ impl PassLog {
         let (meta, slot) = self.pending_ml.take()?;
         self.metas.push(meta);
         self.slots.push(slot);
-        Some(self.base() + slot as usize + 1)
+        Some(self.slices.select(slot as usize + 1))
     }
 }
 
@@ -984,10 +1005,11 @@ impl Drop for PassLog {
             }
         }
         if let Some(s) = shared() {
-            let used = self.next_slot.min(SLICE);
             let mut pool = s.pool.lock().unwrap();
-            if let Some(h) = pool.release_slice(self.slice, used) {
-                unsafe { s.heaps[h].invalidateCounterRange(NSRange::new(0, HEAP_ENTRIES)) };
+            for (slice, used) in self.slices.spans(self.next_slot) {
+                if let Some(h) = pool.release_slice(slice, used) {
+                    unsafe { s.heaps[h].invalidateCounterRange(NSRange::new(0, HEAP_ENTRIES)) };
+                }
             }
         }
     }
@@ -1585,15 +1607,10 @@ fn resolve_into(st: &mut State, logs: &[PassLog], copy_light: bool) {
     let freq = super::query::timestamp_frequency().max(1) as u128;
     for log in logs {
         st.agg.overflow += log.overflow as u64;
-        let n = log.metas.len();
-        let n_slots = log.next_slot.min(SLICE);
-        if n == 0 || n_slots == 0 {
+        let Some(ts) = log.timestamps() else {
+            st.agg.bad += log.metas.len() as u64;
             continue;
-        }
-        let Some(data) = (unsafe { log.heap().resolveCounterRange(NSRange::new(log.base(), n_slots)) }) else { continue };
-        let bytes = data.to_vec();
-        let raw_ts: Vec<u64> = bytes.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
-        let ts = pack_pass_timestamps(&log.slots, &raw_ts);
+        };
         resolve_slice_into(st, log.ord, log.queue, log.wait, log.t_ecl, log.t_commit, &log.metas, &ts, copy_light, freq);
     }
 }
@@ -1606,23 +1623,7 @@ pub fn resolve(mut logs: Vec<PassLog>) {
     }
     let freq = super::query::timestamp_frequency().max(1) as u128;
     let copy_light = super::cmdlist::copy_queue_light();
-    let resolved_ts: Vec<Option<Vec<u64>>> = logs
-        .iter()
-        .map(|log| {
-            let n = log.metas.len();
-            let n_slots = log.next_slot.min(SLICE);
-            if n == 0 || n_slots == 0 {
-                return None;
-            }
-            let data = unsafe { log.heap().resolveCounterRange(NSRange::new(log.base(), n_slots)) }?;
-            let bytes = data.to_vec();
-            let raw_ts: Vec<u64> = bytes
-                .chunks_exact(8)
-                .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
-                .collect();
-            Some(pack_pass_timestamps(&log.slots, &raw_ts))
-        })
-        .collect();
+    let resolved_ts: Vec<_> = logs.iter().map(PassLog::timestamps).collect();
 
     {
         let mut g = STATE.lock().unwrap();
@@ -1642,6 +1643,8 @@ pub fn resolve(mut logs: Vec<PassLog>) {
                     copy_light,
                     freq,
                 );
+            } else {
+                st.agg.bad += log.metas.len() as u64;
             }
         }
     }
@@ -1673,6 +1676,8 @@ pub fn resolve(mut logs: Vec<PassLog>) {
                                     freq,
                                     Some((&mut w.submits, log.frame, log.submit_seq)),
                                 );
+                            } else {
+                                w.state.agg.bad += log.metas.len() as u64;
                             }
                         }
                         if w.finish_submission(log.window_gen, log.frame) {
@@ -1709,17 +1714,8 @@ pub(crate) fn resolve_for_test(logs: Vec<PassLog>) -> TestPassSummary {
 pub(crate) fn resolve_for_test_with(logs: Vec<PassLog>, copy_light: bool) -> TestPassSummary {
     let mut raw_ts = Vec::new();
     for log in &logs {
-        let n = log.metas.len();
-        if n > 0 {
-            if let Some(data) = unsafe { log.heap().resolveCounterRange(NSRange::new(log.base(), 2 * n)) } {
-                let bytes = data.to_vec();
-                let ts: Vec<u64> = bytes.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
-                for i in 0..n {
-                    if 2 * i + 1 < ts.len() {
-                        raw_ts.push((ts[2 * i], ts[2 * i + 1]));
-                    }
-                }
-            }
+        if let Some(ts) = log.timestamps() {
+            raw_ts.extend(ts.chunks_exact(2).map(|pair| (pair[0], pair[1])));
         }
     }
     let mut st = State { agg: Agg::default(), last_end: 0, last_end_by_q: [0; 4] };

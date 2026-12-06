@@ -54,6 +54,18 @@ resource contents and expected outputs for replay. For ambiguous timings, record
 a short `PORT_FRAME_BREAKDOWN` window with `PORT_PASS_TIMING=2` and full contributor
 IDs. Splitting can change overlap. Confirm with normal scheduling.
 
+When `gpu_passes.overflow` is nonzero, retry a diagnostic window with
+`PORT_PASS_TIMING_MAX_SLICES=3`. A list normally has 256 timestamp pairs.
+The setting accepts 1 through 8 and limits how many slices one list can
+borrow from the existing pool. Extra slices are reserved on demand and
+stay live until the submitted list finishes. The pool still has eight
+heaps with 4,096 entries each. Large lists can leave fewer slots for
+concurrent recordings. Inspect `no_slice`, `overflow` and `bad` on every
+run. Increasing capacity cannot repair missing timestamps on empty work.
+Use the same instrumentation for both arms of a measurement and retain
+the original incomplete run. Unset the variable to restore the one-slice
+limit.
+
 ## Identity and verification
 
 The loader checks record framing, version and checksums and hash-verifies **every**

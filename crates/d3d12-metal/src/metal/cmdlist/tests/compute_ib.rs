@@ -2285,6 +2285,79 @@ fn g42_ib_substage_narrow_isolates_dispatch_and_blit_intra_encoder_barriers_on_g
 }
 
 #[test]
+fn passtiming_grows_long_lists_without_reusing_live_counter_heaps_on_gpu() {
+    const CHILD: &str = "D3D12_METAL_TEST_LONG_COUNTER_LIST";
+    let Some(limit) = std::env::var_os(CHILD) else {
+        // The setting and the heap pool both live for the process lifetime.
+        for n in ["1", "2", "3"] {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg(std::thread::current().name().unwrap())
+                .env(CHILD, n)
+                .env("PORT_PASS_TIMING_MAX_SLICES", n)
+                .status()
+                .unwrap();
+            assert!(status.success(), "counter slice limit {n}");
+        }
+        return;
+    };
+    if crate::metal::device().is_none() {
+        return;
+    }
+    let limit = limit.to_str().unwrap().parse::<usize>().unwrap();
+    let (heaps, per_heap) = pt::dedicated_heap_pool_counts().unwrap();
+    assert_eq!((heaps, per_heap), (8, 8));
+    const PASSES: usize = 520;
+    const WORDS: usize = PASSES * 16;
+    let q = Queue::new(ListType::Direct, "counter slice rollover").unwrap();
+    let src = test_buffer((WORDS * 4) as u64, heap_type::UPLOAD, 0);
+    let dst = test_buffer((WORDS * 4) as u64, heap_type::READBACK, 0);
+    src.register_ptr();
+    dst.register_ptr();
+    for run in 0..2 {
+        let expected: Vec<u32> = (0..WORDS).map(|i| i as u32 ^ (0xfeed_c0de + run)).collect();
+        unsafe {
+            src.buffer()
+                .unwrap()
+                .contents()
+                .as_ptr()
+                .cast::<u32>()
+                .copy_from_nonoverlapping(expected.as_ptr(), WORDS);
+        }
+        let alloc = CommandAllocator::new(ListType::Direct).unwrap();
+        let mut list = CommandList::new(ListType::Direct).unwrap();
+        list.begin(&alloc).unwrap();
+        list.pt_armed = true;
+        // Leave a single free slice on this heap so the first extension must cross heaps.
+        let siblings: Vec<_> = (1..per_heap)
+            .map(|_| pt::PassLog::acquire().unwrap())
+            .collect();
+        for i in 0..PASSES {
+            let offset = (i * 64) as u64;
+            list.copy_buffer(&dst, offset, &src, offset, 64).unwrap();
+            list.end_encoder();
+        }
+        list.close().unwrap();
+        let mut log = list.take_pass_log().unwrap();
+        assert_eq!(std::ptr::eq(siblings[0].heap(), log.heap()), limit == 1);
+        log.submitted(pt::mach_now(), 0, 0);
+        q.submit(&[&list.cb]);
+        q.wait_idle();
+        drop(siblings);
+        assert_eq!(buf_words(&dst, WORDS), expected);
+        let summary = pt::resolve_for_test(vec![log]);
+        let recorded = PASSES.min(limit * 256);
+        assert_eq!(summary.bad, 0);
+        assert_eq!(summary.raw_ts.len(), recorded);
+        assert!(summary
+            .raw_ts
+            .iter()
+            .all(|&(a, b)| a != 0 && a <= b && b < u64::MAX - 1));
+        assert_eq!(summary.snapshot.overflow, (PASSES - recorded) as u64);
+    }
+}
+
+#[test]
 fn g43_passtiming_per_heap_isolation_lazy_empty_list_and_zero_work_coalesce_on_gpu() {
     if crate::metal::device().is_none() {
         return;
