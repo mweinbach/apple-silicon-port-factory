@@ -21,8 +21,16 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[path = "shader_playback/dxbc.rs"]
+mod dxbc_evidence;
+#[path = "d3d11_e2e/input.rs"]
+mod input;
 #[path = "d3d11_e2e/runner.rs"]
 mod runner;
+#[path = "d3d11_e2e/sdl.rs"]
+mod sdl;
+mod shader_playback;
+use dxbc_evidence::guest_policy;
 use runner::run_guest;
 
 struct TempDir(PathBuf);
@@ -105,19 +113,6 @@ fn has_metal_irconverter() -> bool {
     }
     Path::new("/usr/local/lib/libmetalirconverter.dylib").is_file()
         || Path::new("/opt/metal-shaderconverter/lib/libmetalirconverter.dylib").is_file()
-}
-
-fn guest_policy() -> CompilerPolicy {
-    let policy = CompilerPolicy::from_env().expect("shader compiler policy");
-    if std::env::var_os("PORT_REQUIRE_NATIVE_TESTS").is_some() {
-        assert!(
-            std::env::var_os("PORT_SHADER_COMPILER").is_none() || policy == CompilerPolicy::Native,
-            "PORT_REQUIRE_NATIVE_TESTS conflicts with PORT_SHADER_COMPILER={}",
-            policy.as_str()
-        );
-        return CompilerPolicy::Native;
-    }
-    policy
 }
 
 fn check_prerequisites() -> Option<PathBuf> {
@@ -334,6 +329,10 @@ fn d3d11_e2e_sparse_compute() {
     let Some(zig) = check_prerequisites() else {
         return;
     };
+    sparse_compute(&zig, false);
+}
+
+fn sparse_compute(zig: &Path, prepared: bool) {
     let mut src = with_shader(
         "kShader",
         &sparse_compute_dxbc(2),
@@ -356,8 +355,8 @@ fn d3d11_e2e_sparse_compute() {
         src = with_shader("kBadBody", &bad, &src);
     }
     let tmp = TempDir::new("sparse");
-    let exe = compile_c_source(&zig, tmp.path(), "d3d11_sparse", &src);
-    run_guest(tmp.path(), &exe, true, &["cs"], |log, _| {
+    let exe = compile_c_source(zig, tmp.path(), "d3d11_sparse", &src);
+    let report = run_guest(tmp.path(), &exe, true, &["cs"], |log, _| {
         if strict {
             assert!(
                 log.contains("D3D11_SPARSE: rejected b14 and invalid body during validation and creation"),
@@ -381,6 +380,9 @@ fn d3d11_e2e_sparse_compute() {
             "{log}"
         );
     });
+    if prepared {
+        shader_playback::verify_playback(&report, 1, 1);
+    }
 }
 
 #[test]
@@ -388,9 +390,13 @@ fn d3d11_e2e_headless_offscreen() {
     let Some(zig) = check_prerequisites() else {
         return;
     };
+    headless_offscreen(&zig, false);
+}
+
+fn headless_offscreen(zig: &Path, prepared: bool) {
     let tmp = TempDir::new("headless");
-    let exe = compile_guest_exe(&zig, tmp.path());
-    run_guest(
+    let exe = compile_guest_exe(zig, tmp.path());
+    let report = run_guest(
         tmp.path(),
         &exe,
         true,
@@ -405,6 +411,74 @@ fn d3d11_e2e_headless_offscreen() {
             );
         },
     );
+    if prepared {
+        shader_playback::verify_playback(&report, 4, 3);
+    }
+}
+
+// ps_5_0 writing independent colors from b2 to SV_Target0 and SV_Target1.
+fn mrt_pixel_dxbc() -> Vec<u8> {
+    let mut output = words(&[2, 8, 56, 0, 0, 3, 0, 15, 56, 1, 0, 3, 1, 15]);
+    output.extend_from_slice(b"SV_Target\0\0\0");
+    #[rustfmt::skip]
+    let program = words(&[
+        0x50, 25,
+        0x04000059, 0x00208e46, 2, 2, // dcl_constantbuffer cb2[2]
+        0x03000065, 0x001020f2, 0,    // dcl_output o0.xyzw
+        0x03000065, 0x001020f2, 1,    // dcl_output o1.xyzw
+        0x06000036, 0x001020f2, 0, 0x00208e46, 2, 0, // mov o0, cb2[0]
+        0x06000036, 0x001020f2, 1, 0x00208e46, 2, 1, // mov o1, cb2[1]
+        0x0100003e,
+    ]);
+    dxil_metal::dxbc::build_container(&[
+        (*b"ISGN", &words(&[0, 8])),
+        (*b"OSGN", &output),
+        (*b"SHEX", &program),
+    ])
+}
+
+fn compute_to_mrt(zig: &Path, prepared: bool) {
+    let src = with_shader(
+        "kCs",
+        &sparse_compute_dxbc(2),
+        include_str!("d3d11_e2e/mrt.c"),
+    );
+    let src = with_shader("kVs", &scale_vertex_dxbc(), &src);
+    let src = with_shader("kPs", &mrt_pixel_dxbc(), &src);
+    let tmp = TempDir::new("mrt");
+    let exe = compile_c_source(zig, tmp.path(), "d3d11_mrt", &src);
+    let report = run_guest(tmp.path(), &exe, true, &["cs", "vs", "ps"], |log, _| {
+        assert!(
+            log.contains("D3D11_MRT: verified 11 stream words including guards"),
+            "{log}"
+        );
+        assert!(
+            log.contains(
+                "D3D11_MRT: verified 24 buffer words and 2340 pixels across eight subresources"
+            ),
+            "{log}"
+        );
+    });
+    if prepared {
+        shader_playback::verify_playback(&report, 3, 2);
+    }
+}
+
+#[test]
+fn d3d11_e2e_compute_to_mrt() {
+    if let Some(zig) = check_prerequisites() {
+        compute_to_mrt(&zig, false);
+    }
+}
+
+#[test]
+#[ignore = "requires physical Metal 4 archive creation and reuse"]
+fn d3d11_prepared_playback() {
+    let zig = check_prerequisites().expect("D3D11 guest prerequisites");
+    compute_to_mrt(&zig, true);
+    input::exercise(&zig, true);
+    headless_offscreen(&zig, true);
+    sparse_compute(&zig, true);
 }
 
 #[test]
