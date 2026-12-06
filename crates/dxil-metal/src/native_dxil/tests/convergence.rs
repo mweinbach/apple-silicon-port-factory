@@ -39,7 +39,29 @@ pub(super) fn check_sites(req: &CompileRequest<'_>, raw: &Translation, opt: &Tra
     };
     let mut ir = imported(req.dxil);
     let mut expected = sites(&ir);
-    let (_, changes) = lower(&mut ir, req, Passes::default(), None).unwrap();
+    // These ordinary, standalone requests also run the stage-specific
+    // emission passes. Compare the entire report, including every site
+    // added after SSA lowering, before checking the surviving effects.
+    assert!(!req.options.native_ordered_routing);
+    assert!(!req.options.geometry_tessellation_emulation);
+    assert!(req.options.native_fragment.is_none());
+    let passes = Passes::default();
+    let stage = raw.reflection.stage;
+    assert_eq!(stage, opt.reflection.stage);
+    if stage == ShaderStage::Fragment {
+        assert!(!crate::native_dxil::raster_order::requested(&ir).unwrap());
+        ir.graphics
+            .as_mut()
+            .unwrap()
+            .standalone_outputs(req.options.int_rt_mask)
+            .unwrap();
+    }
+    let (mut plan, mut changes) = lower(&mut ir, req, passes, None).unwrap();
+    if stage == ShaderStage::Fragment {
+        graphics::Interface::finish_standalone(&mut ir).unwrap();
+    }
+    plan_emission(&mut ir, &mut plan, stage, true, passes, &mut changes);
+    assert_eq!(plan.access, opt.access);
     assert_eq!(changes, opt.optimizations);
     let removed: std::collections::BTreeSet<_> = changes
         .iter()

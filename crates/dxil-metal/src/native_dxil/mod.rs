@@ -442,29 +442,14 @@ fn compile(
         },
         _ => return Err(invalid("multiple stage interfaces")),
     };
-    if stage == ShaderStage::Compute {
-        compute_guards(&ir, &mut plan);
-        if passes.sample_runs {
-            ir.sample_runs = emit::SampleRuns::derive(&ir, &plan, &mut optimizations);
-        }
-        if passes.sample_join {
-            ir.sample_joins = emit::SampleJoins::derive(&ir, &plan, &mut optimizations);
-        }
-    } else {
-        if !ordered_routing && !opts.geometry_tessellation_emulation {
-            indexed::draw::derive(stage, &ir, &mut plan);
-            if passes.fragment_tail {
-                emit::plan_fragment_tail(&ir, &mut plan, &mut optimizations);
-            }
-            if passes.reuse_texture_slots {
-                optimize::reuse_texture_slots(&ir, &mut plan, &mut optimizations);
-            }
-        }
-        heap_lod::derive(&ir, &mut plan);
-    }
-    if stage == ShaderStage::Fragment && passes.share_filters && !ordered_routing && !opts.geometry_tessellation_emulation {
-        optimize::share_filters(&ir, &mut plan, &mut optimizations);
-    }
+    plan_emission(
+        &mut ir,
+        &mut plan,
+        stage,
+        !ordered_routing && !opts.geometry_tessellation_emulation,
+        passes,
+        &mut optimizations,
+    );
     let (msl, fragment_gradients) =
         emit::source_with_gradients(&ir, &plan, function_name, ordered_routing)?;
     Ok(Translation {
@@ -486,6 +471,42 @@ fn compile(
         fragment_gradients,
         optimizations,
     })
+}
+
+/// Complete the stage-specific proofs and scheduling after lowering.
+/// These decisions can append sites to the optimization report without
+/// changing the verified SSA instructions.
+fn plan_emission(
+    ir: &mut ir::Shader,
+    plan: &mut bindings::Plan,
+    stage: ShaderStage,
+    ordinary_draw: bool,
+    passes: Passes,
+    optimizations: &mut Vec<Optimization>,
+) {
+    if stage == ShaderStage::Compute {
+        compute_guards(ir, plan);
+        if passes.sample_runs {
+            ir.sample_runs = emit::SampleRuns::derive(ir, plan, optimizations);
+        }
+        if passes.sample_join {
+            ir.sample_joins = emit::SampleJoins::derive(ir, plan, optimizations);
+        }
+    } else {
+        if ordinary_draw {
+            indexed::draw::derive(stage, ir, plan);
+            if passes.fragment_tail {
+                emit::plan_fragment_tail(ir, plan, optimizations);
+            }
+            if passes.reuse_texture_slots {
+                optimize::reuse_texture_slots(ir, plan, optimizations);
+            }
+        }
+        heap_lod::derive(ir, plan);
+    }
+    if stage == ShaderStage::Fragment && passes.share_filters && ordinary_draw {
+        optimize::share_filters(ir, plan, optimizations);
+    }
 }
 
 fn compute_guards(ir: &ir::Shader, plan: &mut bindings::Plan) {
