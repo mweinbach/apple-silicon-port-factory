@@ -743,7 +743,20 @@ pub struct CbSlot {
     pub com: ComRef,
     pub res: Option<Arc<ResourceCore>>,
     pub first_constant: u32,
+    // A whole binding has no explicit count. Zero is a valid *empty*
+    // SetConstantBuffers1 window, so these two states need distinct keys.
     pub num_constants: u32,
+}
+
+const WHOLE_CONSTANT_BUFFER: u32 = u32::MAX;
+const MAX_VISIBLE_CONSTANTS: u32 = 4096;
+
+impl CbSlot {
+    fn byte_window(&self, total: u64) -> (u64, u32) {
+        let offset = (u64::from(self.first_constant) * 16).min(total);
+        let bytes = u64::from(self.num_constants.min(MAX_VISIBLE_CONSTANTS)) * 16;
+        (offset, bytes.min(total - offset) as u32)
+    }
 }
 
 #[derive(Clone, Default)]
@@ -1209,16 +1222,17 @@ unsafe fn populate_stage_table_masked(
         let cb = &bind.cbs[i];
         let entry = if let Some(res) = &cb.res {
             let b = res.current_backing();
-            let off = (cb.first_constant as u64) * 16;
             let total = (res.kind.buffer_width() as u64).min(b.mtl.desc.Width.saturating_sub(b.offset));
-            let len = if cb.num_constants == 0 {
-                total.saturating_sub(off)
+            let (off, len) = cb.byte_window(total);
+            if len == 0 {
+                // Keep the COM binding for GetConstantBuffers1, but give the
+                // shader null reads and never form an address past the buffer.
+                [0u8; 24]
             } else {
-                ((cb.num_constants as u64) * 16).min(total.saturating_sub(off))
-            };
-            let e = views::cbv_entry(b.mtl.gpu_va + b.offset + off, len.min(u32::MAX as u64) as u32);
-            exec.keep_mtl(&b.mtl);
-            e
+                let e = views::cbv_entry(b.mtl.gpu_va + b.offset + off, len);
+                exec.keep_mtl(&b.mtl);
+                e
+            }
         } else {
             [0u8; 24]
         };
@@ -2922,9 +2936,9 @@ unsafe fn stage_vm_resources(
     let mut cbs: Vec<Option<(Vec<u8>, u32)>> = Vec::with_capacity(bind.cbs.len());
     for slot in &bind.cbs {
         if let Some(ref buf) = slot.res {
-            let w = buf.kind.buffer_width() as usize;
-            let bytes = read_gpu_buffer_slice(device, exec, buf, 0, w)?;
-            cbs.push(Some((bytes, slot.first_constant)));
+            let (off, len) = slot.byte_window(u64::from(buf.kind.buffer_width()));
+            let bytes = read_gpu_buffer_slice(device, exec, buf, off, len as usize)?;
+            cbs.push(Some((bytes, 0)));
         } else {
             cbs.push(None);
         }
@@ -4463,6 +4477,29 @@ pub type PCtx = *mut Obj<D3d11Context>;
 // Binding helpers
 // ---------------------------------------------------------------------------
 
+// D3D11.1 drops the entire SetConstantBuffers1 call on a bad window.
+// Snapshot all ranges before replacing any COM references. Offsets are
+// measured in 16-byte constants and may extend beyond the actual buffer.
+unsafe fn cb_windows(
+    count: usize,
+    firsts: *const u32,
+    nums: *const u32,
+) -> Option<[(u32, u32); D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT]> {
+    if firsts.is_null() || nums.is_null() {
+        return None;
+    }
+    let mut ranges = [(0, 0); D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT];
+    for (i, slot) in ranges.get_mut(..count)?.iter_mut().enumerate() {
+        let first = firsts.add(i).read_unaligned();
+        let num = nums.add(i).read_unaligned();
+        if first % 16 != 0 || num % 16 != 0 || num > MAX_VISIBLE_CONSTANTS {
+            return None;
+        }
+        *slot = (first, num);
+    }
+    Some(ranges)
+}
+
 unsafe fn set_cbs(
     bind: &mut StageBindings,
     start: u32,
@@ -4471,15 +4508,28 @@ unsafe fn set_cbs(
     firsts: *const u32,
     nums: *const u32,
 ) {
+    if start as usize > bind.cbs.len() || n as usize > bind.cbs.len() - start as usize {
+        log::warn!(target: "d3d", "D3D11 SetConstantBuffers: invalid slot range {start}+{n}");
+        return;
+    }
+    let ranges = if firsts.is_null() && nums.is_null() {
+        None
+    } else {
+        let Some(ranges) = cb_windows(n as usize, firsts, nums) else {
+            log::warn!(target: "d3d", "D3D11 SetConstantBuffers1: invalid constant buffer range");
+            return;
+        };
+        Some(ranges)
+    };
     let mut changed = false;
     for i in 0..n as usize {
         let idx = start as usize + i;
-        if idx >= bind.cbs.len() {
-            break;
-        }
         let p = if bufs.is_null() { std::ptr::null_mut() } else { std::ptr::read_unaligned(bufs.add(i)) };
-        let fc = if firsts.is_null() { 0 } else { std::ptr::read_unaligned(firsts.add(i)) };
-        let nc = if nums.is_null() { 0 } else { std::ptr::read_unaligned(nums.add(i)) };
+        let (fc, nc) = if p.is_null() {
+            (0, 0)
+        } else {
+            ranges.as_ref().map_or((0, WHOLE_CONSTANT_BUFFER), |r| r[i])
+        };
         let cur = &bind.cbs[idx];
         if cur.com.as_ptr() == p && cur.first_constant == fc && cur.num_constants == nc {
             continue;
@@ -4510,7 +4560,8 @@ unsafe fn get_cbs(
                 std::ptr::write_unaligned(firsts.add(i), s.first_constant);
             }
             if !nums.is_null() {
-                std::ptr::write_unaligned(nums.add(i), s.num_constants);
+                let n = if s.num_constants == WHOLE_CONSTANT_BUFFER { 0 } else { s.num_constants };
+                std::ptr::write_unaligned(nums.add(i), n);
             }
         } else {
             if !bufs.is_null() { std::ptr::write_unaligned(bufs.add(i), std::ptr::null_mut()); }
@@ -6515,4 +6566,60 @@ pub(crate) fn plain_fns() -> &'static [usize] {
             discard_view1 as *const () as usize,
         ]
     })
+}
+
+#[cfg(test)]
+mod constant_buffer_tests {
+    use super::*;
+
+    #[test]
+    fn explicit_empty_clipped_and_whole_constant_buffer_windows() {
+        let mut slot = CbSlot::default();
+        assert_eq!(slot.byte_window(512), (0, 0));
+        slot.num_constants = WHOLE_CONSTANT_BUFFER;
+        assert_eq!(slot.byte_window(131072), (0, 65536));
+        slot.first_constant = 16;
+        slot.num_constants = 16;
+        assert_eq!(slot.byte_window(320), (256, 64));
+        slot.first_constant = u32::MAX - 15;
+        assert_eq!(slot.byte_window(320), (320, 0));
+    }
+
+    #[test]
+    fn unaligned_windows_are_validated_before_mutating_any_slot() {
+        let mut bytes = vec![0];
+        for word in [16u32, 8192, 16, 4096] {
+            bytes.extend(word.to_le_bytes());
+        }
+        let firsts = bytes[1..].as_ptr().cast::<u32>();
+        let nums = bytes[9..].as_ptr().cast::<u32>();
+        unsafe {
+            let valid = cb_windows(2, firsts, nums).unwrap();
+            assert_eq!(&valid[..2], &[(16, 16), (8192, 4096)]);
+            let null = std::ptr::null();
+            assert!(cb_windows(2, null, nums).is_none());
+            assert!(cb_windows(2, firsts, null).is_none());
+            assert!(cb_windows(15, firsts, nums).is_none());
+
+            let mut stage = StageBindings::default();
+            stage.cbs[2].first_constant = 32;
+            stage.cbs[2].num_constants = 64;
+            let generation = stage.res_gen;
+            for (first, num) in [(16, 4112), (17, 16), (16, 17)] {
+                let starts = [16, first];
+                let sizes = [16, num];
+                set_cbs(
+                    &mut stage,
+                    2,
+                    2,
+                    std::ptr::null(),
+                    starts.as_ptr(),
+                    sizes.as_ptr(),
+                );
+                assert_eq!(stage.cbs[2].first_constant, 32);
+                assert_eq!(stage.cbs[2].num_constants, 64);
+                assert_eq!(stage.res_gen, generation);
+            }
+        }
+    }
 }
