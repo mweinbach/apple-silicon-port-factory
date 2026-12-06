@@ -59,6 +59,9 @@ pub(super) enum View {
         ordinary_depth: bool,
         // Exact source shape and mapping for a sibling, clamped SRV or shared array UAV.
         projection_swizzle: Option<u32>,
+        // A clamped 2D publication of layer zero in a 2D array.
+        // This witness never authorizes a texture-type change.
+        first_slice_swizzle: Option<u32>,
         // Derived from the same physical view as the publication. A mixed
         // heap keeps this out of the slot visible to the reference library.
         half_metadata: u64,
@@ -307,6 +310,16 @@ pub(in crate::metal) fn note_texture(
             None
         };
         let clamp = slot(bytes).metadata as u32;
+        let first_slice_swizzle = if clamp != 0 && !writable && !depth && !combined
+            && ty == Texture::Type2D && slices == (0, 1)
+            && t.textureType() == Texture::Type2DArray
+            && t.arrayLength() == usize::from(r.desc.DepthOrArraySize)
+        {
+            desc.and_then(|raw| super::slice::clamped_first_slice(r.desc, raw, dxgi, mips, clamp))
+                .filter(|s| *s == swizzle)
+        } else {
+            None
+        };
         let projection_swizzle = if !writable && !depth && !combined
             && (f32::from_bits(clamp) != 0.
                 || ty == Texture::Type2DArray && (slices.1 == 1 || super::line::color_format(dxgi)))
@@ -370,6 +383,7 @@ pub(in crate::metal) fn note_texture(
             dxgi,
             depth,
             projection_swizzle,
+            first_slice_swizzle,
             half_metadata: if !writable && dxil_metal::native_dxil::packed_filter::half_channels(dxgi).is_some() {
                 crate::metal::views::packed_metadata(fmt, metal_type, swizzle, true)
             } else {

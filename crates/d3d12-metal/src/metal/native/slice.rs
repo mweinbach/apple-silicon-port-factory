@@ -98,12 +98,56 @@ pub(in crate::metal) fn color_mapping(
     array: Option<(u32, u32)>,
     clamp_bits: u32,
 ) -> Option<u32> {
+    let shape = array.map_or(Shape::Image, Shape::Array);
+    checked_mapping(d, desc, dxgi, mips, shape, clamp_bits)
+}
+
+// A Texture2D SRV names plane zero and has no array selector. On an
+// array-backed allocation its explicit view reads just the first slice.
+// This is a same-type proof, never permission to project a sibling.
+pub(super) fn clamped_first_slice(
+    d: ResourceDesc,
+    desc: &[u8; 40],
+    dxgi: u32,
+    mips: (u32, u32),
+    clamp_bits: u32,
+) -> Option<u32> {
+    let floor = f32::from_bits(clamp_bits);
+    if !floor.is_finite() || floor <= 0. {
+        return None;
+    }
+    checked_mapping(d, Some(desc), dxgi, mips, Shape::FirstSlice, clamp_bits)
+}
+
+#[derive(Clone, Copy)]
+enum Shape {
+    Image,
+    FirstSlice,
+    Array((u32, u32)),
+}
+
+fn checked_mapping(
+    d: ResourceDesc,
+    desc: Option<&[u8; 40]>,
+    dxgi: u32,
+    mips: (u32, u32),
+    shape: Shape,
+    clamp_bits: u32,
+) -> Option<u32> {
     let need = support1::TEXTURE2D | support1::SHADER_LOAD;
     let info = format::info(dxgi);
+    let valid_shape = match shape {
+        Shape::Image => d.DepthOrArraySize == 1,
+        Shape::FirstSlice => d.DepthOrArraySize > 1,
+        Shape::Array((first, count)) => {
+            count != 0
+                && first
+                    .checked_add(count)
+                    .is_some_and(|n| n <= d.array_size())
+        }
+    };
     if d.Dimension != dim::TEXTURE2D
-        || array.map_or(d.DepthOrArraySize != 1, |(first, count)| {
-            count == 0 || first.checked_add(count).is_none_or(|n| n > d.array_size())
-        })
+        || !valid_shape
         || d.SampleCount != 1
         || d.Flags & resource_flags::DENY_SHADER_RESOURCE != 0
         || !view_cast_ok(d.Format, dxgi, ViewKind::Srv)
@@ -116,11 +160,12 @@ pub(in crate::metal) fn color_mapping(
     let mapping = if let Some(raw) = desc {
         let words =
             std::array::from_fn(|i| u32::from_le_bytes(raw[4 * i..4 * i + 4].try_into().unwrap()));
-        let (fmt, mapping, first, count, clamp) = match (array, words) {
-            (None, [fmt, 4, mapping, _, first, count, 0, clamp, _, _]) => {
-                (fmt, mapping, first, count, clamp)
-            }
-            (Some(slices), [fmt, 5, mapping, _, first, count, start, len, 0, clamp])
+        let (fmt, mapping, first, count, clamp) = match (shape, words) {
+            (
+                Shape::Image | Shape::FirstSlice,
+                [fmt, 4, mapping, _, first, count, 0, clamp, _, _],
+            ) => (fmt, mapping, first, count, clamp),
+            (Shape::Array(slices), [fmt, 5, mapping, _, first, count, start, len, 0, clamp])
                 if (start, len) == slices =>
             {
                 (fmt, mapping, first, count, clamp)
@@ -140,7 +185,11 @@ pub(in crate::metal) fn color_mapping(
         }
         mapping
     } else {
-        if array.is_some() || clamp_bits != 0 || dxgi != d.Format || mips != (0, d.mip_levels()) {
+        if !matches!(shape, Shape::Image)
+            || clamp_bits != 0
+            || dxgi != d.Format
+            || mips != (0, d.mip_levels())
+        {
             return None;
         }
         0x1688
@@ -204,6 +253,59 @@ mod tests {
             let mut bad = words;
             bad[i] = value;
             assert_eq!(check(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn clamped_first_slice_is_not_an_array_projection() {
+        let d = ResourceDesc {
+            Dimension: dim::TEXTURE2D,
+            Width: 4096,
+            Height: 4096,
+            DepthOrArraySize: 3,
+            MipLevels: 10,
+            SampleCount: 1,
+            Format: 72,
+            ..Default::default()
+        };
+        let floor = 4f32.to_bits();
+        let words = [72, 4, 0x1688, 0, 0, 10, 0, floor, 0, 0];
+        let raw = |w: [u32; 10]| std::array::from_fn(|i| w[i / 4].to_le_bytes()[i % 4]);
+        let check = |d, w| clamped_first_slice(d, &raw(w), 72, (0, 10), floor);
+        assert_eq!(check(d, words), Some(SWIZZLE_IDENTITY));
+        assert_eq!(
+            color_mapping(d, Some(&raw(words)), 72, (0, 10), None, floor),
+            None
+        );
+        for (i, x) in [(0, 80), (1, 5), (2, 0x168f), (4, 1), (5, 9), (6, 1), (7, 0)] {
+            let mut bad = words;
+            bad[i] = x;
+            assert_eq!(check(d, bad), None, "{bad:?}");
+        }
+        for desc in [
+            ResourceDesc {
+                DepthOrArraySize: 1,
+                ..d
+            },
+            ResourceDesc {
+                Dimension: dim::TEXTURE1D,
+                ..d
+            },
+            ResourceDesc {
+                SampleCount: 4,
+                ..d
+            },
+            ResourceDesc {
+                Flags: resource_flags::DENY_SHADER_RESOURCE,
+                ..d
+            },
+        ] {
+            assert_eq!(check(desc, words), None);
+        }
+        for value in [0., -0., -1., f32::NAN, f32::INFINITY] {
+            let mut bad = words;
+            bad[7] = value.to_bits();
+            assert_eq!(clamped_first_slice(d, &raw(bad), 72, (0, 10), bad[7]), None);
         }
     }
 

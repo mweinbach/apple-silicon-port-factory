@@ -557,6 +557,31 @@ fn image_levels(q: &Queue, d: &Draw, two: &Resource, one: &Resource) {
     // A 16-texel footprint and bias -0.5 blend mips 3 and 4.
     d.check(q, &d.record(&p, 0.25, 0), [3.5, 0., 0., 0.]);
 
+    // The explicit Texture2D descriptor always selects layer zero. Its
+    // parent can be an array, but the published view and shader must
+    // agree. Stage through a CPU heap and rebind after recording.
+    let bc = image(q, 2, true);
+    let layer = d.record(&p, 1. / 256., 0);
+    let mut first = single(4.);
+    first[0] = 72;
+    d.set(0, &bc, &first);
+    // In BC1 mip four is red, layer one is green and alpha is opaque.
+    d.check(q, &layer, [1., 0., 0., 1.]);
+    let layer = d.record(&p, 1. / 256., 0);
+    d.set(0, &bc, &[72, 5, 0x1688, 0, 0, 7, 1, 1, 0, 4f32.to_bits()]);
+    d.check(q, &layer, [1., 1., 0., 1.]);
+    let layer = d.record(&p, 1. / 256., 0);
+    let mixed = d.record(&gather, 1. / 256., 0);
+    d.set(0, &bc, &first);
+    d.refuse(q, &mixed, "ResourceMinLODClamp");
+    d.check(q, &layer, [1., 0., 0., 1.]);
+    let layer = d.record(&p, SMALL, 0);
+    d.set(0, two, &single(4.));
+    d.check(q, &layer, [4., 0., 0., 0.]);
+    let layer = d.record(&p, SMALL, 0);
+    d.set(0, two, &[2, 4, 0x1681, 0, 2, 4, 0, 4.125f32.to_bits()]);
+    d.check(q, &layer, [0., 4.125, 0., 0.]);
+
     // A dimension mismatch has no portable D3D result. Accept only the
     // selected single slice, preserving its mip origin and channel map.
     let retry = d.record(&p, SMALL, 0);
@@ -729,7 +754,7 @@ fn ownership(
     d.refuse(q, &retry, "mip range was clamped");
     // A 2D view on a larger array cannot request the single-image rule.
     d.set(0, &two, &single(4.));
-    d.refuse(q, &retry, "exact readable color view");
+    d.refuse(q, &retry, "exact readable color view (minimum=4.0, id=");
     d.set(0, &one, &single(4.));
     d.refuse(q, &d.render(p, SMALL, 4, &one, false), "overlap");
     let alias =

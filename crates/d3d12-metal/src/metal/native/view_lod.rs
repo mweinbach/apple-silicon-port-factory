@@ -218,6 +218,7 @@ impl SamplePair {
 // Match every field of the ordinary texture encoding except the minimum
 // itself. Look up the full, unchanged slot and its final managed write.
 fn clamped_view(
+    requested: Texture,
     slot: Slot,
     exact: Option<Generation>,
     live: &Registry,
@@ -233,13 +234,28 @@ fn clamped_view(
         depth: false,
         plane_source: None,
         readable: true,
-        projection_swizzle: Some(swizzle),
+        projection_swizzle,
+        first_slice_swizzle,
         mips,
         slices,
         ..
     } = *view
     else {
-        return Err("ResourceMinLODClamp needs an exact readable color view".into());
+        return Err("ResourceMinLODClamp requires a readable color SRV".into());
+    };
+    // This is the final managed publication. The CPU descriptor may have
+    // been copied or rebound before admission. An array-backed 2D view
+    // must use that exact Metal object and cannot become an array again.
+    let direct = (requested == Texture::Type2D && ty == requested && slices == (0, 1))
+        .then_some(first_slice_swizzle)
+        .flatten();
+    let Some(swizzle) = projection_swizzle.or(direct) else {
+        return Err(format!(
+            "ResourceMinLODClamp needs an exact readable color view \
+             (minimum={:?}, id={:#x}, publication={exact:?}, view={view:?})",
+            f32::from_bits(slot.metadata as u32),
+            slot.texture_view_id,
+        ));
     };
     let marker = crate::metal::views::packed_metadata(format::info(dxgi).mtl, ty, swizzle, true);
     if slot.metadata >> 32 != 0 && slot.metadata >> 32 != marker >> 32 {
@@ -273,16 +289,16 @@ pub(super) fn admit(
     aliases: &mut Aliases,
     origin: super::aliases::Origin,
 ) -> Result<(), String> {
-    let (owner, dxgi, view, marker) = clamped_view(slot, exact, live, keep)?;
-    aliases
-        .packed_filter
-        .policy(c)?
-        .check_view(dxgi, filter_slot, view.mips.1, marker)?;
     let requested = match c.access.kind {
         Kind::Texture2d { component: 9 } => Texture::Type2D,
         Kind::Texture2dArray { component: 9 } => Texture::Type2DArray,
         _ => return Err("invalid resource minimum type".into()),
     };
+    let (owner, dxgi, view, marker) = clamped_view(requested, slot, exact, live, keep)?;
+    aliases
+        .packed_filter
+        .policy(c)?
+        .check_view(dxgi, filter_slot, view.mips.1, marker)?;
     let absolute = f32::from_bits(view.min_lod_bits);
     let minimum = relative_minimum(view.mips, absolute)?;
     // A query only reads the original dimensions. Every sampled use,

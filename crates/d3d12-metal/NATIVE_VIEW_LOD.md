@@ -217,6 +217,19 @@ The guest slot remains 24 bytes. No new setting is required.
    ranges](src/metal/native/tables.rs) into private storage and write
    `r` into that slot's low metadata word, preserving the upper word.
    Distinct slots in the same table can require different adjustments.
+
+   An explicit [Texture2D descriptor](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_tex2d_srv)
+   has no array selector. For an array-backed 2D resource the runtime
+   recognizes the existing view of layer zero only when the shader also
+   asks for 2D. This follows the one-layer interpretation used by
+   [vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton/blob/master/libs/vkd3d/resource.c).
+   The creation proof checks the backing array length, plane, mip interval,
+   format, mapping and positive clamp. Submission checks the exact live
+   publication, Metal parent, level and slice origins, swizzle and view ID.
+   A separate witness keeps this case out of the single-image projection
+   rule. The same view still fails when an array shader asks to reinterpret
+   it. The physical test distinguishes the first two layers of a BC1 sRGB
+   mip ramp and checks a shifted, swizzled fractional floor on RGBA32Float.
 5. A fixed view can also use the existing
    [single-slice interpretation](NATIVE_SINGLE_SLICE.md). A 2D view can
    supply a one-layer array, or an array view selecting exactly one slice
