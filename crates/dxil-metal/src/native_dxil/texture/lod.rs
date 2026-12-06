@@ -84,11 +84,15 @@ pub(super) fn emit(
     // in its synthetic Metal row. A volume includes its depth derivative.
     let filter_line = dim.axes == 2 && !matches!(op, Operation::Level(_));
     let emit_level = |s: &mut String| {
-        writeln!(
-            s,
-            "          auto pf_tex = t.tex; ulong pf_state = smp.spatial;"
-        )
-        .unwrap();
+        if dim.cube {
+            writeln!(s, "          auto pf_tex = t.tex;").unwrap();
+        } else {
+            writeln!(
+                s,
+                "          auto pf_tex = t.tex; ulong pf_state = smp.spatial;"
+            )
+            .unwrap();
+        }
         dim.packed_fetch(s, &spatial, &offset, &extra, filter_line);
     };
     let packed = r.float16_filter;

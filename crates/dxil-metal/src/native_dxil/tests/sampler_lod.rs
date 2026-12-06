@@ -39,6 +39,12 @@ fn instruction_clamp_covers_each_view_and_only_the_selected_sampler() {
             t.msl.matches("float pf_requested = pf_cube_lod(").count(),
             4
         );
+        // Cube face selection supplies its own addressing. Only the
+        // ordinary packed helper consumes the sampler address word.
+        assert_eq!(
+            t.msl.matches("ulong pf_state = smp.spatial;").count(),
+            t.msl.matches("uint(pf_state)").count()
+        );
         let samplers = t
             .access
             .iter()
