@@ -2363,6 +2363,7 @@ pub(super) fn new_tr<'a>(
     rlits.clear();
     relocs.clear();
     Tr {
+        opt: backend_opt(),
         a,
         ops,
         live: [0; BLK_MAX_INSNS + 1],

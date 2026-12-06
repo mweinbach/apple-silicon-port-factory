@@ -473,6 +473,7 @@ fn hot_threshold() -> u32 {
 #[derive(Clone, Copy, Default)]
 pub(super) struct TestKnobs {
     pub aot_opt: Option<bool>,
+    pub backend: Option<u8>,
     pub ras: Option<bool>,
     pub flags_dead: Option<u8>,
     pub ro_plain: Option<bool>,
@@ -508,6 +509,7 @@ impl TestKnobs {
     /// Every knob from the environment.
     pub const NONE: Self = Self {
         aot_opt: None,
+        backend: None,
         ras: None,
         flags_dead: None,
         ro_plain: None,
@@ -544,6 +546,19 @@ pub(super) fn test_set_knobs(k: TestKnobs) {
 #[cfg(test)]
 pub(super) fn test_set_ro(ranges: Vec<(u64, u64)>) {
     TEST_RO.with(|c| *c.borrow_mut() = ranges);
+}
+
+pub(super) const OPT_ATOMIC: u8 = 1;
+
+/// Read once per translation. Both the live and AOT emitters use these bits,
+/// and the manifest registry includes the whole mask in the cache identity.
+fn backend_opt() -> u8 {
+    #[cfg(test)]
+    if let Some(v) = TEST_KNOBS.with(|c| c.get().backend) {
+        return v;
+    }
+    static V: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *V.get_or_init(|| (port_manifest::knobs::get_u32("PORT_JIT_OPT") & 15) as u8)
 }
 
 /// Resolve through the same registry (including manifest overrides) as the AOT key.

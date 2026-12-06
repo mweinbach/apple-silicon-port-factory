@@ -621,3 +621,62 @@ fn rotated_smc_entry_revalidates_with_authoritative_meta() {
         assert_ne!(code3, code1, "modified SMC block must retranslate to new code");
     }
 }
+
+#[test]
+fn compact_cas_keeps_ordering_accumulator_aliases_and_boundary_semantics() {
+    use crate::emu::jit_tests::arena_alloc;
+    let mut blocks = Box::new(BlockCache::new());
+    let data = arena_alloc(64, 64);
+    for wide in [true, false] {
+        for alias in [true, false] {
+            // LOCK CMPXCHG [rcx], {rax,rdx} / JE success / two distinct exits.
+            let mut bytes = vec![0xf0];
+            if wide {
+                bytes.push(0x48);
+            }
+            bytes.extend([0x0f, 0xb1, if alias { 1 } else { 0x11 }, 0x74, 1, 0xcc, 0xcc]);
+            let ip = arena_alloc(64, 16);
+            unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), ip, bytes.len()) };
+            let mut before = 0;
+            for backend in [0, OPT_ATOMIC] {
+                test_set_knobs(TestKnobs { backend: Some(backend), last_bits: Some(false), ..TestKnobs::NONE });
+                let words = unsafe { test_translate_live_words(ip as u64, &mut *blocks) }.unwrap();
+                assert_eq!(words.iter().filter(|&&w| w == 0xd503_3bbf).count(), 1, "DMB ISH");
+                if backend == 0 {
+                    before = words.len();
+                } else {
+                    assert!(words.len() + 2 <= before, "CAS hot path: {before} -> {}", words.len());
+                }
+                let mut cache = JitCache::new();
+                let code = unsafe { cache.compile_single_for_verify(ip as u64, &mut *blocks) }.unwrap();
+                for offset in 0..16 {
+                    for success in [true, false] {
+                        let mut cpu = Cpu::new_zeroed();
+                        let expected = 0xfedc_ba98_7654_3210u64;
+                        let desired = if alias { expected } else { 0x0bad_cafe_0000_0001 };
+                        let old = if success { expected } else { expected ^ 0x1234_5678 };
+                        let width = if wide { 8 } else { 4 };
+                        let mut memory = [0x5au8; 32];
+                        memory[offset..offset + width].copy_from_slice(&old.to_le_bytes()[..width]);
+                        cpu.rip = ip as u64;
+                        cpu.gpr[0] = expected;
+                        cpu.gpr[1] = data as u64 + offset as u64;
+                        cpu.gpr[2] = desired;
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(memory.as_ptr(), data, memory.len());
+                            cache.run_code_for_verify(&mut cpu, &mut *blocks, None, code, 16);
+                        }
+                        assert_eq!(cpu.rip, ip as u64 + bytes.len() as u64 - if success { 1 } else { 2 });
+                        assert_eq!(cpu.gpr[0], if success || wide { old } else { old as u32 as u64 });
+                        assert_eq!(cpu.gpr[2], desired);
+                        if success {
+                            memory[offset..offset + width].copy_from_slice(&desired.to_le_bytes()[..width]);
+                        }
+                        assert_eq!(unsafe { core::slice::from_raw_parts(data, memory.len()) }, &memory);
+                    }
+                }
+            }
+        }
+    }
+    test_set_knobs(TestKnobs::NONE);
+}

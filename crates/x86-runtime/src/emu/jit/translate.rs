@@ -215,6 +215,8 @@ pub(super) struct AtomicCold {
     pub(super) back: usize,
     pub(super) sub: u8,
     pub(super) wb: u32,
+    /// LSE source, still live at the split before either path writes the result.
+    pub(super) src: u32,
 }
 
 pub(super) struct SideExit {
@@ -347,6 +349,7 @@ pub struct NativeInsnSpan {
 }
 
 pub(super) struct Tr<'a> {
+    pub(super) opt: u8,
     pub(super) a: Asm,
     pub(super) ops: &'a [FastOp],
     /// `live[k]`: flags live before op `k`; `live[ops.len()]` = live-out.
