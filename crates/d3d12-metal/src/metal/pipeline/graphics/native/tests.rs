@@ -59,6 +59,50 @@ fn append_tracks_each_slot_and_the_next_formats_alignment() {
 }
 
 #[test]
+fn dxbc_float2_can_supply_xyz_without_widening_the_fetch() {
+    use ShaderProducer::{NativeDxbc, NativeDxil};
+    let check = |producer, format, component_type, mask| {
+        let vs = Stage {
+            bytes: &[],
+            producer,
+            raster_ordered: false,
+            inputs: vec![Param {
+                semantic_name: "Position",
+                semantic_index: 0,
+                system_value_type: 0,
+                component_type,
+                register: 0,
+                mask,
+                read_write_mask: mask,
+                stream: 0,
+                min_precision: 0,
+            }],
+            outputs: vec![],
+        };
+        let mut limits = Limits::default();
+        let attrs = vertex_inputs(&[element("POSITION", 0, format, 0)], &vs, &mut limits).unwrap();
+        limits.finish(attrs[0].1.format)
+    };
+    assert_eq!(check(NativeDxbc, 16, FLOAT, 7).unwrap(), 16);
+    for producer in [NativeDxbc, NativeDxil] {
+        assert_eq!(check(producer, 16, FLOAT, 15).unwrap(), 16);
+        assert_eq!(check(producer, 6, FLOAT, 15).unwrap(), 6);
+    }
+    for result in [
+        check(NativeDxil, 16, FLOAT, 7),
+        check(NativeDxbc, 16, UINT, 7),
+        check(NativeDxbc, 17, UINT, 7),   // R32G32_UINT
+        check(NativeDxbc, 18, SINT, 7),   // R32G32_SINT
+        check(NativeDxbc, 49, FLOAT, 7),  // R8G8_UNORM
+        check(NativeDxbc, 51, FLOAT, 7),  // R8G8_SNORM
+        check(NativeDxbc, 34, FLOAT, 7),  // R16G16_FLOAT
+        check(NativeDxbc, 16, FLOAT, 11), // xyw
+    ] {
+        assert!(matches!(result, Err(NativeGraphicsError::Unsupported(_))));
+    }
+}
+
+#[test]
 fn layout_and_state_declines_are_distinct_from_invalid_recipes() {
     let valid = desc();
     preflight_native_graphics(&valid).unwrap();

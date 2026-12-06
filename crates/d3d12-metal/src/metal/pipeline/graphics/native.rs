@@ -341,13 +341,13 @@ fn resolve_layout(layout: &mut [InputElement], limits: &mut Limits) -> Result<()
 
 fn vertex_inputs(
     layout: &[InputElement],
-    inputs: &[Param<'_>],
+    vs: &Stage<'_>,
     limits: &mut Limits,
 ) -> Result<Vec<(String, InputElement)>, String> {
     let mut layout = layout.to_vec();
     resolve_layout(&mut layout, limits)?;
     let mut bindings: Vec<(String, InputElement)> = Vec::new();
-    for p in inputs {
+    for p in &vs.inputs {
         if p.register >= 32 {
             return Err(format!("invalid vertex register for {p:?}"));
         }
@@ -369,10 +369,12 @@ fn vertex_inputs(
             .iter()
             .find(|e| p.matches(&e.semantic_name, e.semantic_index))
             .ok_or_else(|| format!("missing IA element {name}"))?;
-        // A float2/float3 fetch into a float4 supplies D3D's missing z=0, w=1
-        // on Metal. Keep other conversions explicit until they have draw coverage.
+        // Metal stage-in supplies the same missing float components as the IA
+        // (z=0, w=1). The float2 -> float3 case has draw coverage for DXBC.
+        // Leave the element format intact so the fetch still reads eight bytes.
         let width_matches = p.mask == (1 << info(e.format).channels) - 1;
-        let expands_float = p.mask == 15 && matches!(e.format, 6 | 16);
+        let expands_float = (p.mask == 15 && matches!(e.format, 6 | 16))
+            || (vs.producer == ShaderProducer::NativeDxbc && p.mask == 7 && e.format == 16);
         if component(e.format) != Some(p.component_type) || !(width_matches || expands_float) {
             limits.decline(format!(
                 "vertex format {} requires conversion for {p:?}",
@@ -469,7 +471,7 @@ fn inspect_stages(
         limits,
     )?;
     let vs = stage(d.vs, ProgramKind::Vertex, limits)?;
-    let inputs = vertex_inputs(&d.input_layout, &vs.inputs, limits)?;
+    let inputs = vertex_inputs(&d.input_layout, &vs, limits)?;
     let ps = d.ps.map(|b| stage(b, ProgramKind::Pixel, limits)).transpose()?;
     if ps.as_ref().is_some_and(|ps| ps.producer != vs.producer) {
         limits.decline("mixed DXIL and DXBC stages");
