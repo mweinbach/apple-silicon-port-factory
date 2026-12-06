@@ -52,7 +52,7 @@ fn register_translated_instructions(cases: &mut Cases) {
         live_out: 0,
     };
     let mut scratch = TrScratch::new();
-    let mut check = |name: &str, guest: &[u8], expected: &[(&str, &str)]| {
+    let mut check = |backend: u8, name: &str, guest: &[u8], expected: &[(&str, &str)]| {
         let mut decoder = Decoder::new(64, guest, DecoderOptions::NONE);
         let ins = decoder.decode();
         assert!(!ins.is_invalid() && !decoder.can_decode());
@@ -60,6 +60,7 @@ fn register_translated_instructions(cases: &mut Cases) {
         let mut buf = [0u32; 64];
         let a = Asm::new(buf.as_mut_ptr(), 0x1000, buf.len());
         let mut tr = new_tr(a, &prep.ops[..1], &prep, &stubs, false, &mut scratch);
+        tr.opt = backend;
         tr.op(0);
         let main = tr.a.pos;
         tr.emit_timestamp_fallbacks(main);
@@ -69,6 +70,7 @@ fn register_translated_instructions(cases: &mut Cases) {
         tr.return_scratch(&mut scratch);
     };
     check(
+        0,
         "not_bl",
         &[0xf6, 0xd3],
         &[
@@ -77,6 +79,7 @@ fn register_translated_instructions(cases: &mut Cases) {
         ],
     );
     check(
+        0,
         "not_bx",
         &[0x66, 0xf7, 0xd3],
         &[
@@ -85,16 +88,19 @@ fn register_translated_instructions(cases: &mut Cases) {
         ],
     );
     check(
+        0,
         "not_ebx",
         &[0xf7, 0xd3],
         &[("mvn_orn_log_shift", "mvn w22, w22")],
     );
     check(
+        0,
         "not_rbx",
         &[0x48, 0xf7, 0xd3],
         &[("mvn_orn_log_shift", "mvn x22, x22")],
     );
     check(
+        0,
         "not_bh",
         &[0xf6, 0xd7],
         &[
@@ -104,6 +110,7 @@ fn register_translated_instructions(cases: &mut Cases) {
         ],
     );
     check(
+        0,
         "lock_not_byte_rsp",
         &[0xf0, 0xf6, 0x14, 0x24],
         &[
@@ -115,6 +122,7 @@ fn register_translated_instructions(cases: &mut Cases) {
     );
     let load_locks = format!("ldr x17, [x15, #{}]", crate::emu::jit::OFF_ATOMIC_LOCKS);
     check(
+        0,
         "lock_not_qword_rsp",
         &[0xf0, 0x48, 0xf7, 0x14, 0x24],
         &[
@@ -144,6 +152,7 @@ fn register_translated_instructions(cases: &mut Cases) {
         ],
     );
     check(
+        0,
         "lock_and_dword_rsp",
         &[0xf0, 0x21, 0x04, 0x24],
         &[
@@ -173,8 +182,38 @@ fn register_translated_instructions(cases: &mut Cases) {
             ("b_uncond", "b #-60"),
         ],
     );
+    check(
+        crate::emu::jit::OPT_ATOMIC,
+        "compact_lock_and_dword_rsp",
+        &[0xf0, 0x21, 0x04, 0x24],
+        &[
+            ("mov_orr_log_shift", "mov x16, x23"),
+            ("and_log_imm", "and w17, w16, #15"),
+            ("cmp_subs_addsub_imm", "cmp w17, #12"),
+            ("b_cond", "b.hi #16"),
+            ("mvn_orn_log_shift", "mvn w2, w19"),
+            ("ldclr", "ldclral w2, w0, [x16]"),
+            ("dmb", "dmb ish"),
+            ("ubfx_ubfm", "ubfx x5, x16, #4, #6"),
+            ("ldr_imm_gen", &load_locks),
+            ("add_addsub_shift", "add x17, x17, x5, lsl #7"),
+            ("movz", "movz w6, #1"),
+            ("swp", "swpal w6, w5, [x17]"),
+            ("cbz", "cbz w5, #20"),
+            ("yield", "yield"),
+            ("ldr_imm_gen", "ldr w5, [x17]"),
+            ("cbnz", "cbnz w5, #-8"),
+            ("b_uncond", "b #-20"),
+            ("ldr_imm_gen", "ldr w0, [x16]"),
+            ("and_log_shift", "and w2, w0, w19"),
+            ("str_imm_gen", "str w2, [x16]"),
+            ("stlr", "stlr wzr, [x17]"),
+            ("b_uncond", "b #-60"),
+        ],
+    );
     let load_mode = format!("ldrb w1, [x15, #{}]", crate::emu::jit::OFF_TSC_MODE);
     check(
+        0,
         "rdtsc",
         &[0x0f, 0x31],
         &[
@@ -198,6 +237,7 @@ fn register_translated_instructions(cases: &mut Cases) {
         ],
     );
     check(
+        0,
         "rdtscp",
         &[0x0f, 0x01, 0xf9],
         &[
