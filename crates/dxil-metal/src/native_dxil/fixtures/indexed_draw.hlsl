@@ -89,6 +89,19 @@ float4 repeated(Vertex v) : SV_Target {
     return float4(l, r, dx, w + other + again);
 }
 
+// dxc -T ps_6_6 -E filtered -validator-version 1.7 -Qstrip_debug -Qstrip_reflect -Fo indexed_draw.filtered.dxil indexed_draw.hlsl
+float4 filtered(Vertex v) : SV_Target {
+    uint odd = uint(v.position.x) & 1;
+    uint index = 24 + v.stream + bias + odd;
+    Texture2D<float4> t = tiles[NonUniformResourceIndex(index)];
+    float2 gx = float2(0.125, 0);
+    float2 gy = float2(0, 0.125);
+    return float4(t.SampleLevel(pointSampler, v.uv, 0).r,
+                  t.SampleLevel(pointSampler, 1.0 - v.uv, 0).r,
+                  t.SampleGrad(pointSampler, v.uv, gx, gy, int2(1, 0)).r,
+                  t.SampleGrad(pointSampler, v.uv, gx, gy, int2(-1, 0)).r);
+}
+
 Vertex checked(uint i : SV_VertexID, uint instance : SV_InstanceID) {
     // Distinct vertices of a triangle can use distinct registers. Keep
     // the original vertex and instance offsets visible in the result.

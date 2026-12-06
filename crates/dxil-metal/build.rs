@@ -40,6 +40,9 @@ fn main() {
     if cfg!(feature = "experimental-scope-guards") {
         key.bytes(b"experimental-scope-guards");
     }
+    if cfg!(feature = "experimental-shared-filters") {
+        key.bytes(b"experimental-shared-filters");
+    }
     if cfg!(feature = "experimental-indexed-reuse") {
         key.bytes(b"experimental-indexed-reuse");
     }

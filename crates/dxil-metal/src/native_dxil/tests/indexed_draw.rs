@@ -4,6 +4,7 @@ const VS: &[u8] = include_bytes!("../fixtures/indexed_draw.checked.dxil");
 const UNSTABLE: &[u8] = include_bytes!("../fixtures/indexed_draw.unstable.dxil");
 const MS: &[u8] = include_bytes!("../fixtures/indexed_draw.ms.dxil");
 const PS: &[u8] = include_bytes!("../fixtures/indexed_draw.ps.dxil");
+const FILTERED: &[u8] = include_bytes!("../fixtures/indexed_draw.filtered.dxil");
 const REPEATED: &[u8] = include_bytes!("../fixtures/indexed_draw.repeated.dxil");
 const TAIL: &[u8] = include_bytes!("../fixtures/indexed_draw.tail.dxil");
 
@@ -116,6 +117,55 @@ fn checked_slots_cover_only_the_same_uninterrupted_handle() {
     }
 }
 
+#[test]
+fn shared_plane_calls_keep_their_own_offsets_and_texture_checks() {
+    let rs = layout();
+    let opts = CompileOptions::default();
+    let req = CompileRequest::new(FILTERED, Some(&rs), &opts);
+    for passes in [Passes::NONE, Passes::default()] {
+        let t = |share_filters| {
+            translate_with_passes(
+                &req,
+                Passes {
+                    share_filters,
+                    ..passes
+                },
+            )
+            .unwrap()
+        };
+        let a = t(false);
+        let b = t(true);
+        assert_eq!(a.access, b.access);
+        assert_eq!(a.fragment_gradients, b.fragment_gradients);
+        assert_eq!(
+            b.optimizations
+                .iter()
+                .filter(|o| o.pass == "share_filters")
+                .count(),
+            4
+        );
+        for name in ["pf_plane_line", "pf_plane_level"] {
+            assert!(!a.msl.contains(name));
+            assert_eq!(b.msl.matches(&format!("float4 {name}(")).count(), 1);
+            assert_eq!(b.msl.matches(&format!("= {name}(t.tex,")).count(), 2);
+        }
+        for needle in [
+            "!is_null_texture(",
+            "pf_indexed_slot(pf_textures,",
+            "int2(1, 0)",
+            "int2(-1, 0)",
+            "gradient2d(",
+        ] {
+            assert!(a.msl.contains(needle), "{needle}");
+            assert_eq!(
+                a.msl.matches(needle).count(),
+                b.msl.matches(needle).count(),
+                "{needle}"
+            );
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 #[ignore = "requires the Xcode macOS and iPhoneOS Metal toolchains"]
@@ -129,7 +179,7 @@ fn offline_indexed_draw_libraries() {
         MetalTarget::ios(26, 0),
     ] {
         let tools = MetalToolchain::discover(target).unwrap();
-        for bytes in [MS, VS, PS, TAIL, REPEATED] {
+        for bytes in [MS, VS, PS, TAIL, REPEATED, FILTERED] {
             let req = CompileRequest::new(bytes, Some(&rs), &opts);
             for passes in [Passes::NONE, Passes::default()] {
                 let t = translate_with_passes(&req, passes).unwrap();

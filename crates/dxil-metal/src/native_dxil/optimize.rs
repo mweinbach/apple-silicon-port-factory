@@ -15,6 +15,8 @@ pub struct Passes {
     pub group_guards: bool,
     /// Emit single-predecessor intervals on their incoming edge in a checked compute loop.
     pub branch_regions: bool,
+    /// Share packed-texture fallback code in repeated plane samples.
+    pub share_filters: bool,
     /// Reuse a checked pixel texture slot for repeated reads of one handle.
     pub reuse_texture_slots: bool,
     pub common_expressions: bool,
@@ -37,6 +39,7 @@ impl Passes {
         prune_control_flow: false,
         group_guards: false,
         branch_regions: false,
+        share_filters: false,
         reuse_texture_slots: false,
         common_expressions: false,
         dead_values: false,
@@ -55,6 +58,7 @@ impl Default for Passes {
             prune_control_flow: true,
             group_guards: cfg!(feature = "experimental-scope-guards"),
             branch_regions: cfg!(feature = "experimental-branch-regions"),
+            share_filters: cfg!(feature = "experimental-shared-filters"),
             reuse_texture_slots: cfg!(feature = "experimental-indexed-reuse"),
             common_expressions: true,
             dead_values: true,
@@ -380,6 +384,49 @@ pub(super) fn reuse_texture_slots(ir: &Shader, plan: &mut Plan, changes: &mut Ve
                     "reuse the checked slot of the same pixel texture handle in this block",
                 ));
             }
+        }
+    }
+}
+
+/// Keep the expensive packed-texture fallback out of the ordinary
+/// hardware sampling path. Share only repeated calls of the same shape.
+/// The caller still computes all derivatives, limits, and mip choices.
+pub(super) fn share_filters(ir: &Shader, plan: &mut Plan, changes: &mut Vec<Optimization>) {
+    use super::bindings::ResourceKind;
+    if ir.disable_optimizations {
+        return;
+    }
+    let mut calls = [Vec::new(), Vec::new()];
+    for i in ir.blocks.iter().flat_map(|b| &b.code) {
+        let Op::Dx {
+            opcode: op @ 60..=63,
+            ..
+        } = i.op
+        else {
+            continue;
+        };
+        let r = &plan.access[plan.handles[&i.args[0]]];
+        if matches!(r.kind, ResourceKind::Texture2d { component: 9 })
+            && r.float16_filter
+            && !r.comparison
+            && !r.globally_coherent
+            && r.heap_lod_samplers.is_empty()
+            && (op == 62 || ir.undef(*i.args.last().unwrap()))
+        {
+            calls[usize::from(op != 62)].push(i);
+        }
+    }
+    for (line, sites) in calls.iter().enumerate() {
+        if sites.len() < 2 {
+            continue;
+        }
+        for i in sites {
+            plan.shared_filters.insert(i.result.unwrap(), line != 0);
+            changes.push(Optimization::inst(
+                "share_filters",
+                i,
+                "share a repeated 2D packed filter after the original footprint",
+            ));
         }
     }
 }

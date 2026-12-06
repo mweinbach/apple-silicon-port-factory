@@ -26,6 +26,35 @@ impl Shape {
     }
 }
 
+/// Code for the slow arm of a repeated plane lookup. Only explicit reads
+/// occur here. The caller supplies the original lane's footprint, texture,
+/// address modes, mapped border metadata and immediate offset.
+pub(in crate::native_dxil) fn shared_filters(s: &mut String, plan: &Plan) {
+    for line in [false, true] {
+        if !plan.shared_filters.values().any(|&v| v == line) {
+            continue;
+        }
+        let name = if line {
+            "pf_plane_line"
+        } else {
+            "pf_plane_level"
+        };
+        let footprint = if line { ", PFFootprint pf_fp" } else { "" };
+        writeln!(
+            s,
+            "
+static __attribute__((noinline)) float4 {name}(
+    texture2d<float, access::sample> pf_tex, ulong pf_state,
+    uint pf_word, uint pf_image, float pf_last, float pf_requested,
+    float2 pf_uv, int2 pf_offset{footprint}) {{"
+        )
+        .unwrap();
+        let dim = shape(Kind::Texture2d { component: 9 }).unwrap();
+        dim.packed_fetch(s, "pf_uv", "pf_offset", "", line, false);
+        s.push_str("    return pf_packed_filter(pf_state, pf_word, pf_image, pf_last, 0.0f, pf_requested, false, 0.0f, pf_level_color, [&]() { return pf_mapped_color(pf_image, 0u); });\n}\n");
+    }
+}
+
 // In an ordinary limits word these bits cover the complete bias and
 // lower endpoint. An extended word has a different layout.
 const ZERO_BIAS_AND_MIN: &str = "(smp.meta & ((1ul << 44) - 1ul)) == 0ul";
@@ -226,17 +255,38 @@ pub(super) fn emit(
             .as_deref()
             .map_or(("false", "0.0f"), |m| ("true", m));
         writeln!(s, "        if (pf_packed) {{").unwrap();
-        emit_level(s);
-        let empty = if dim.cube && minimum.is_some() {
-            // The original packed cube tag has no component mapping.
-            format!(
-                "pf_image == 26u ? {} : pf_mapped_color(pf_image, 0u)",
-                dim.outside()
-            )
+        if let Some(&line) = plan.shared_filters.get(&id) {
+            if line != filter_line
+                || minimum.is_some()
+                || !r.heap_lod_samplers.is_empty()
+                || dim.axes != 2
+                || dim.array
+                || dim.cube
+                || r.comparison
+            {
+                return Err(invalid(
+                    "shared packed sample shape changed after verification",
+                ));
+            }
+            let (name, fp) = if line {
+                ("pf_plane_line", ", pf_fp")
+            } else {
+                ("pf_plane_level", "")
+            };
+            writeln!(s, "          {dest} = {name}(t.tex, smp.spatial, pf_word, pf_image, pf_last, pf_requested, {spatial}, {offset}{fp});").unwrap();
         } else {
-            "pf_mapped_color(pf_image, 0u)".into()
-        };
-        writeln!(s, "          {dest} = pf_packed_filter(smp.spatial, pf_word, pf_image, pf_last, {floor}, pf_requested, {has_min}, {min}, pf_level_color, [&]() {{ return {empty}; }});").unwrap();
+            emit_level(s);
+            let empty = if dim.cube && minimum.is_some() {
+                // The original packed cube tag has no component mapping.
+                format!(
+                    "pf_image == 26u ? {} : pf_mapped_color(pf_image, 0u)",
+                    dim.outside()
+                )
+            } else {
+                "pf_mapped_color(pf_image, 0u)".into()
+            };
+            writeln!(s, "          {dest} = pf_packed_filter(smp.spatial, pf_word, pf_image, pf_last, {floor}, pf_requested, {has_min}, {min}, pf_level_color, [&]() {{ return {empty}; }});").unwrap();
+        }
         writeln!(s, "        }} else {{").unwrap();
     }
     writeln!(

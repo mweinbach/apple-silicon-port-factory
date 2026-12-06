@@ -102,6 +102,7 @@ pub(super) fn source_with_gradients(
     ordered_routing: bool,
 ) -> Result<(String, Vec<FragmentGradient>)> {
     let mut s = preamble_for(plan);
+    super::texture::shared_filters(&mut s, plan);
     if ir.values.iter().any(|v| v.ty == DOUBLE) {
         s.push_str(include_str!("binary64.metal"));
     }

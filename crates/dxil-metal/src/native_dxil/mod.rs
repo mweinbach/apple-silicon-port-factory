@@ -456,6 +456,9 @@ fn compile(
         }
         heap_lod::derive(&ir, &mut plan);
     }
+    if stage == ShaderStage::Fragment && passes.share_filters && !ordered_routing && !opts.geometry_tessellation_emulation {
+        optimize::share_filters(&ir, &mut plan, &mut optimizations);
+    }
     let (msl, fragment_gradients) =
         emit::source_with_gradients(&ir, &plan, function_name, ordered_routing)?;
     Ok(Translation {

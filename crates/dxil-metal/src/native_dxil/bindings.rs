@@ -575,6 +575,8 @@ pub(super) struct Plan {
     pub group_guards: bool,
     /// Place mutually exclusive single-entry regions inside the original edge.
     pub branch_regions: bool,
+    /// Result to the packed plane helper kind (line or single location).
+    pub shared_filters: BTreeMap<super::ir::Id, bool>,
     /// Use paired 32-bit words on an authenticated unsigned view.
     pub rgb_words: bool,
     /// Pixel texture accesses covered by the same block's prior selection.
@@ -614,6 +616,7 @@ impl Plan {
             inactive_tests: Vec::new(),
             group_guards: false,
             branch_regions: false,
+            shared_filters: Default::default(),
             rgb_words: false,
             reused_texture_slots: Default::default(),
             memory: Default::default(),

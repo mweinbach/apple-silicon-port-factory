@@ -31,6 +31,8 @@ const TAIL: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.tail.dxil");
 const REPEATED: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.repeated.dxil");
+const FILTERED: &[u8] =
+    include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.filtered.dxil");
 const RAW: usize = 3;
 const TILE: usize = 73;
 const WORDS: [u32; 4] = [0; 4];
@@ -481,7 +483,59 @@ pub(super) fn run(q: &Queue) {
     vertex::run(q);
 }
 
+fn filtered(q: &Queue, tex: &Resource) {
+    let f = Draw::with(q, VS, FILTERED);
+    unsafe {
+        samplers::write(
+            f.samplers.cpu_base,
+            &views::SamplerDesc {
+                filter: 0x15,
+                address: [3; 3],
+                max_anisotropy: 1,
+                comparison: 1,
+                max_lod: f32::MAX,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+    let jobs = [7, 8];
+    let half = desc(&[10, 4, 0x1688, 0, 0, 1]);
+    let expected = |lo: f32, hi: f32| {
+        // Four pixel centers across a two-texel row, clamped before
+        // and after the two signed gradient offsets.
+        let a = lo + (hi - lo) * 0.25;
+        let b = lo + (hi - lo) * 0.75;
+        [
+            [lo, hi, b, lo],
+            [a, b, hi, lo],
+            [b, a, hi, lo],
+            [hi, lo, hi, a],
+        ]
+    };
+    let packed = expected(0.5, 0.50048828125);
+    let ordinary = expected(11., 22.);
+    for mesh in [false, true] {
+        let list = f.direct(mesh, 4, WORDS);
+        f.write(TILE + 31, Some(tex), half);
+        f.write(TILE + 32, Some(tex), half);
+        f.submit(q, list, jobs, None, None);
+        f.expect(packed);
+        // The same instruction sites now see both payload types, then
+        // a written null. All accesses use the final descriptors.
+        let list = f.direct(mesh, 4, WORDS);
+        f.write(TILE + 32, Some(&f.a), mip(1));
+        f.submit(q, list, jobs, None, None);
+        f.expect([packed[0], ordinary[1], packed[2], ordinary[3]]);
+        let list = f.direct(mesh, 4, WORDS);
+        f.write(TILE + 32, None, half);
+        f.submit(q, list, jobs, None, None);
+        f.expect([packed[0], [0.; 4], packed[2], [0.; 4]]);
+    }
+}
+
 pub(super) fn half(q: &Queue, tex: &Resource) {
+    filtered(q, tex);
     let mut f = Draw::new(q);
     unsafe {
         samplers::write(
