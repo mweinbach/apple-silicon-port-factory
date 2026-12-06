@@ -153,8 +153,10 @@ const FLOAT_THRESHOLDS: &[u8] = include_bytes!("../../fixtures/float_thresholds.
 
 fn float_thresholds(g: &Gpu, k: &Kernel) {
     // Each row observes the arithmetic and the decision or encoding it feeds.
-    // The fixture requests precise operations. The nearest sqrt is the native
-    // regression target on this device, even when DXIL permits another result.
+    // The native regression targets on this device are separately rounded
+    // products in both scalar arithmetic and dot2, and the nearest sqrt.
+    // Other implementations can make different precision choices.
+    const STRIDE: usize = 14;
     let e = 1.0f32 / 16384.0;
     let planes = [
         // Rounding 4097² before the subtraction gives 2. Fusing gives 3.
@@ -166,7 +168,7 @@ fn float_thresholds(g: &Gpu, k: &Kernel) {
         // One float step above the nearest sqrt(51) changes the plane test.
         ([f32::from_bits(0x40e4_8696), 1., 0., 51.], 0x4724),
     ];
-    let mut words = vec![0xcdcd_cdcd; 32 * 12 + 7];
+    let mut words = vec![0xcdcd_cdcd; 32 * STRIDE + 7];
     let mut expected = words.clone();
     for lane in 0..32 {
         let (p, half) = planes[lane / 8];
@@ -176,26 +178,35 @@ fn float_thresholds(g: &Gpu, k: &Kernel) {
         let x = f32::from_bits(0x3f80_40fe + (lane % 4) as u32);
         let x = if lane & 4 == 0 { x } else { -x };
         let y = f32::from_bits(0x3f80_4000);
-        let i = lane * 12;
+        let i = lane * STRIDE;
         words[i..i + 4].copy_from_slice(&p.map(f32::to_bits));
         words[i + 4..i + 6].copy_from_slice(&[x.to_bits(), y.to_bits()]);
         let distance = p[0] * p[1] + p[2];
         let radius = p[3].sqrt();
         let value = (x / y) * 32767.;
         expected[i..i + 6].copy_from_slice(&words[i..i + 6]);
-        expected[i + 6..i + 12].copy_from_slice(&[
+        expected[i + 6..i + STRIDE].copy_from_slice(&[
             distance.to_bits(),
             radius.to_bits(),
             u32::from(distance <= radius),
             value.to_bits(),
             (value as i32 as u32) & 0xffff,
             half,
+            // The same projection expressed with a precise dot2 intrinsic.
+            distance.to_bits(),
+            u32::from(distance <= radius),
         ]);
     }
     let got = run_words(g, k, &words, 1);
     assert_eq!(got.len(), expected.len());
     for (i, (a, b)) in got.iter().zip(&expected).enumerate() {
-        assert_eq!(a, b, "float threshold lane {}, word {}", i / 12, i % 12);
+        assert_eq!(
+            a,
+            b,
+            "float threshold lane {}, word {}",
+            i / STRIDE,
+            i % STRIDE
+        );
     }
     eprintln!("checked 32 lanes of plane comparisons, signed packing, half conversion and guards");
 }
