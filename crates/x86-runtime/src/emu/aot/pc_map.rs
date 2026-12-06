@@ -1152,6 +1152,45 @@ mod tests {
         0x75, 0xF5, // jne +0x00
     ];
 
+    /// Same code, stubs, decoder cache and allocator. Alternate the order to expose
+    /// the isolated cost of zeroing an entire emission buffer before a small block.
+    #[test]
+    #[ignore = "release-mode AOT throughput diagnostic"]
+    fn bench_aot_worker_scratch() {
+        let pe = crate::emu::verify::MappedPe::from_bytes(
+            "scratch.dll", &build_synthetic_pe(MULTI_INSN_BLOCK),
+        ).unwrap();
+        let ip = (pe.base + 0x1000) as u64;
+        let mut stubs = vec![0; AOT_STUBS_BYTES / 4];
+        let offs = unsafe { jit::aot_emit_stubs(stubs.as_mut_ptr(), BUILD_VBASE) }.unwrap();
+        let mut bc = Box::new(BlockCache::new());
+        let mut sc = Vec::new();
+        let mut tr = jit::TrScratch::new();
+        let mut run = |reset: bool, n: usize| {
+            let start = std::time::Instant::now();
+            let mut words = 0;
+            for _ in 0..n {
+                if reset {
+                    sc.clear();
+                }
+                let b = unsafe {
+                    jit::aot_translate(&mut *bc, ip, BUILD_VBASE + 0x1000,
+                        BUILD_VBASE, &offs, &mut sc, &mut tr)
+                }.unwrap();
+                words += std::hint::black_box(b).words.len();
+            }
+            (start.elapsed().as_nanos() as f64 / n as f64, words)
+        };
+        run(false, 128);
+        for reset_first in [true, false, true, false, true, false] {
+            let a = run(reset_first, 20_000);
+            let b = run(!reset_first, 20_000);
+            assert_eq!(a.1, b.1);
+            let (old, new) = if reset_first { (a, b) } else { (b, a) };
+            eprintln!("scratch  ns/block  clear={:.1}  reuse={:.1}  words={}", old.0, new.0, new.1 / 20_000);
+        }
+    }
+
     #[test]
     fn multi_instruction_block_spans_preserve_exact_codegen_and_cover_every_word() {
         let pe = crate::emu::verify::MappedPe::from_bytes(
@@ -1165,7 +1204,9 @@ mod tests {
         let mut bc = Box::new(BlockCache::new());
         let bcp: *mut BlockCache = &mut *bc;
         let mut sc1 = Vec::new();
-        let mut sc2 = Vec::new();
+        // The second translation reuses a buffer containing arbitrary earlier output.
+        // Poison both the used prefix and the tail to catch stale padding and fixups.
+        let mut sc2 = vec![0xBAD0_F00D; jit::AOT_MAX_BLOCK_BYTES / 4];
         let mut tr1 = jit::TrScratch::new();
         let mut tr2 = jit::TrScratch::new();
 
@@ -1187,6 +1228,7 @@ mod tests {
         .expect("aot_translate_with_spans");
 
         // Zero codegen drift: recording spans MUST produce bit-for-bit identical machine code.
+        assert_eq!(sc2[with_map.words.len()], 0xBAD0_F00D);
         assert_eq!(plain.words, with_map.words);
         assert_eq!(plain.main, with_map.main);
         assert_eq!(plain.cold_code_end, with_map.cold_code_end);

@@ -301,8 +301,12 @@ unsafe fn aot_translate_rec(
 ) -> Option<(AotBlock, Vec<super::translate::NativeInsnSpan>)> {
     let p = prep_block_with(bc, ip, &mut tr_scratch.info_factory)?;
     let cap = MAX_BLOCK_BYTES / 4;
-    scratch.clear();
-    scratch.resize(cap, 0);
+    // Asm::emit initializes every word below pos. Fixups only read previously emitted
+    // words and the copy below ends at pos, so leave the unused tail alone between blocks.
+    // Clearing this 256 KiB buffer on every translation swamps small blocks.
+    if scratch.len() < cap {
+        scratch.resize(cap, 0);
+    }
     let st = aot_stub_addrs(vbase, offs);
     let ops = &p.ops[..p.k];
     let mut tr = new_tr(Asm::new(scratch.as_mut_ptr(), vaddr, cap), ops, &p, &st, true, tr_scratch);
