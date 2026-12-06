@@ -5185,3 +5185,74 @@ fn aot_layout_rebases_hot_entries_retains_fallbacks_and_replays() {
     jit::test_set_knobs(jit::TestKnobs::NONE);
     assert!(independent && revived);
 }
+
+#[test]
+fn aot_parallel_stream_stops_at_code_limit_and_keeps_order() {
+    // More batches than the workers can buffer, including empty batches.
+    // A tiny limit must stop senders even when later batches are in flight.
+    let mut pe = TestMappedBuf::alloc(0x4_4000, 0x2_35a0_0000);
+    let base = pe.base();
+    let size = pe.len;
+    let buf = pe.as_slice_mut();
+    init_synth_pe(
+        buf,
+        base as u64,
+        0x1000,
+        0x1000,
+        0x4_0000,
+        0x4_1000,
+        0x1000,
+        None,
+        None,
+    );
+    let ips: Vec<_> = (0..16_384)
+        .map(|i| {
+            let off = 0x1000 + i * 16;
+            if i / 256 % 3 == 1 {
+                buf[off] = 0xcc; // unsupported translated prefix
+            } else {
+                buf[off] = 0xb8; // mov eax, i / ret
+                buf[off + 1..off + 5].copy_from_slice(&(i as u32).to_le_bytes());
+                buf[off + 5] = 0xc3;
+            }
+            (base + off) as u64
+        })
+        .collect();
+    let key = unsafe { module_key(base, size) };
+    let mut pool = WorkerCaches::new();
+    for limit in [AOT_STUBS_BYTES + 4096, MAX_CODE] {
+        let mut build = |workers, map| unsafe {
+            super::builder::build_image_with_threads_pcmap(
+                &mut pool,
+                &ips,
+                BUILD_VBASE,
+                super::format::AOT_BANK_SPAN,
+                limit,
+                workers,
+                None,
+                map,
+            )
+            .unwrap()
+        };
+        let (serial, spans) = build(1, true);
+        assert!(serial.valid() && !serial.blocks.is_empty() && serial.blocks_sorted);
+        assert_eq!(serial.blocks.len(), spans.len());
+        if limit != MAX_CODE {
+            assert!(serial.blocks.len() < 256);
+            assert!(serial.code_bytes() + AOT_STUBS_BYTES <= limit);
+        } else {
+            assert!(serial.blocks.len() > 8192 && serial.blocks.len() < ips.len());
+        }
+        let expected = encode("ordered.dll", &key, &serial, 0);
+        for (workers, map) in [(1, false), (2, false), (4, true), (8, false)] {
+            let (next, other_spans) = build(workers, map);
+            assert_eq!(next.blocks.len(), serial.blocks.len());
+            assert!(encode("ordered.dll", &key, &next, 0) == expected);
+            if map {
+                assert!(other_spans == spans);
+            } else {
+                assert!(other_spans.is_empty());
+            }
+        }
+    }
+}
