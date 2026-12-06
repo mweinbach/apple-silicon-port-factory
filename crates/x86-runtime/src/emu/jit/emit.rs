@@ -387,6 +387,11 @@ impl Asm {
         let s = if scaled { 0x0000_1000 } else { 0 };
         self.emit(0x3820_6800 | size << 30 | opc | m << 16 | s | n << 5 | t);
     }
+    /// `ldr qt, [xn, xm]` or `str qt, [xn, xm]`. Ordering and range
+    /// checks remain the responsibility of the vector memory emitter.
+    pub(super) fn ldst_q_reg(&mut self, ld: bool, t: u32, n: u32, m: u32) {
+        self.emit(0x3ca0_6800 | (ld as u32) << 22 | m << 16 | n << 5 | t);
+    }
     /// `ldapur{b,h,}`/`stlur{b,h,}` (FEAT_LRCPC2): RCpc load-acquire / store-release with a
     /// signed 9-bit unscaled offset.
     pub(super) fn ldapur_stlur(&mut self, ld: bool, bits: u32, t: u32, n: u32, off: i32) {

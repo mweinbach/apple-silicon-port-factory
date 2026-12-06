@@ -3295,7 +3295,7 @@ pub const KNOBS: &[KnobSpec] = &[
         aliases: &[],
         kind: KnobType::U32,
         default: "0",
-        description: "ARM64 backend bitmask. 1 atomics, 2 plain calls, 4 SIMD shuffles, 8 indirect cache addressing.",
+        description: "ARM64 backend bitmask. 1 atomics, 2 plain calls, 4 SIMD shuffles and indexed loads/stores, 8 indirect cache addressing.",
         affects_aot_key: true,
         crates: &["x86-runtime"],
     },

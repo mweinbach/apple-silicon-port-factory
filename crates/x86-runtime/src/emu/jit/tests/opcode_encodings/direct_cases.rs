@@ -354,4 +354,8 @@ fn register_stubs(cases: &mut Cases) {
             a.addsub_rx(true, true, true, 7, 8, 9, 6, 3);
         },
     );
+    check_words!(cases, "ldst_q_reg";
+        ldst_q_reg(true, 5, 20, 21) => "ldr_reg_fpsimd", "ldr q5, [x20, x21]";
+        ldst_q_reg(false, 19, 21, 9) => "str_reg_fpsimd", "str q19, [x21, x9]";
+    );
 }

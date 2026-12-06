@@ -421,7 +421,7 @@ impl Tr<'_> {
             K_VSHUF_RR if v256 && matches!(sub, VS_MOV | VS_XOR | VS_OR | VS_AND | VS_ANDN) => {
                 self.x_move_256(op, sub)
             }
-            K_VSHUF_RR if self.x_shuf_rr(op, sub) => {}
+            K_VSHUF_RR | K_VSHUF_RM if self.x_shuffle(k, op, sub) => {}
             K_VFMA_RR | K_VFMA_RM => self.emit_vfma_op(k, op),
             // Everything else: the generic NEON path (operands via `xsrc`, result written
             // through to `Cpu::xmm` by `vstore_dst`, which drops the cached copy).
@@ -984,6 +984,22 @@ impl Tr<'_> {
             return;
         }
         let tso = self.vec_tso(k, chk, ld);
+        // A64 Q-register offsets support an unscaled byte index. Preserve
+        // both barriers and fall back for software-checked, GS, addr32,
+        // scaled or displaced operands. The folded address never touches XA.
+        if self.opt & OPT_SHUFFLE != 0
+            && op.base < RNONE && op.index < RNONE && op.x >> 6 == 0 && op.disp == 0
+            && (chk != Chk::Full || hw_range_enabled())
+        {
+            if !ld && tso {
+                self.a.dmb_ishst();
+            }
+            self.a.ldst_q_reg(ld, v, g(op.base), g(op.index));
+            if ld && tso {
+                self.a.dmb_ishld();
+            }
+            return;
+        }
         if op.base < RNONE && op.index == RNONE {
             let b = g(op.base);
             let d = op.disp;
@@ -1228,9 +1244,9 @@ impl Tr<'_> {
         }
     }
 
-    /// Keep common lane-wise shuffles on the cached guest registers. For 256-bit
-    /// operations each half has the same selector, including the TBL index vector.
-    pub(super) fn x_shuf_rr(&mut self, op: &FastOp, sub: u8) -> bool {
+    /// Shuffle directly into the cached destination. The memory path must
+    /// read the entire source before any write, even for a constant lane.
+    pub(super) fn x_shuffle(&mut self, k: usize, op: &FastOp, sub: u8) -> bool {
         use fast::*;
         #[derive(Clone, Copy)]
         enum Lane {
@@ -1240,23 +1256,29 @@ impl Tr<'_> {
             Rev,
             Zip(u32, bool),
             Unzip(bool),
+            PairDup,
+            Double,
             Table(u8),
         }
 
         let wide = op.w & 3 == VM_V256;
         let opt = self.opt & OPT_SHUFFLE != 0;
-        if wide && !opt {
+        let memory = op.kind == K_VSHUF_RM;
+        if (wide || memory) && !opt {
+            return false;
+        }
+        // MOVDDUP m64 and other narrow forms must never overread.
+        if memory && op.w >> 4 != if wide { 5 } else { 4 } {
             return false;
         }
         let d = op.r0 & 15;
         let b = op.r1 & 15;
-        let a = match sub {
-            VS_PSHUFD | VS_PSHUFLW | VS_PSHUFHW | VS_DDUP => b,
-            _ => (op.imm >> 8) as u8 & 15,
-        };
+        let a = (op.imm >> 8) as u8 & 15;
+        let unary = matches!(sub, VS_PSHUFD | VS_PSHUFLW | VS_PSHUFHW | VS_DDUP);
+        let same = unary || (!memory && a == b);
         let imm = op.imm as u8;
         let lane = match sub {
-            VS_PSHUFD | VS_SHUFPS if a == b => match imm {
+            VS_PSHUFD | VS_SHUFPS if same => match imm {
                 0x00 | 0x55 | 0xaa | 0xff => Lane::Dup(u32::from(imm & 3)),
                 0xe4 => Lane::Copy,
                 0x4e => Lane::Ext(8),
@@ -1269,7 +1291,9 @@ impl Tr<'_> {
                 _ if opt => Lane::Table(VS_PSHUFD),
                 _ => return false,
             },
+            VS_SHUFPD if opt => Lane::Double,
             VS_SHUFPS => match imm {
+                0x00 | 0x55 | 0xaa | 0xff if opt => Lane::PairDup,
                 0x44 | 0xee => Lane::Zip(3, imm == 0xee),
                 0x88 | 0xdd => Lane::Unzip(imm == 0xdd),
                 0x4e => Lane::Ext(8),
@@ -1282,22 +1306,32 @@ impl Tr<'_> {
             VS_DDUP => Lane::Zip(3, false),
             _ => return false,
         };
-        let al = self.xget(a);
-        let bl = if a == b { al } else { self.xget(b) };
+        // Use v5 and v7 for memory so the low half can be the second
+        // register of a two-register table without an extra move. Never
+        // read op.r1 as a guest register for a memory operand.
+        let bl = if memory {
+            if wide {
+                self.vec256_mem_op(k, op, true, 5, 7);
+            } else {
+                self.vec128_mem_op(k, op, true, 5);
+            }
+            5
+        } else {
+            self.xget(b)
+        };
+        let al = if same { bl } else { self.xget(a) };
         let dst_hi = self.yh_reg(d);
         // Capture both old source halves before an aliased destination is changed.
-        // v0/v1 are temporary high halves, v2 holds the shared byte indices, and
-        // v4/v5 provide an adjacent pair only when the source table needs one.
         let high = wide.then(|| {
-            let ah = self.yget(a, 0);
-            let bh = if a == b { ah } else { self.yget(b, 1) };
+            let bh = if memory { 7 } else { self.yget(b, 1) };
+            let ah = if same { bh } else { self.yget(a, 0) };
             (dst_hi.unwrap_or(0), ah, bh)
         });
         if let Lane::Table(kind) = lane {
             let (lo, hi) = super::vec::shuf_tbl_mask(kind, imm);
             self.mov_lit128(2, lo, hi);
         }
-        for (vd, va, vb) in core::iter::once((xh(d), al, bl)).chain(high) {
+        for (half, (vd, va, vb)) in core::iter::once((xh(d), al, bl)).chain(high).enumerate() {
             match lane {
                 Lane::Copy if opt && vd == va => {}
                 Lane::Copy => self.a.v_mov(vd, va),
@@ -1308,12 +1342,40 @@ impl Tr<'_> {
                 Lane::Zip(size, true) => self.a.v_zip2(size, vd, va, vb),
                 Lane::Unzip(false) => self.a.v_uzp1(2, vd, va, vb),
                 Lane::Unzip(true) => self.a.v_uzp2(2, vd, va, vb),
+                Lane::PairDup => {
+                    // Select [a0,b0,a1,b1] or [a2,b2,a3,b3], then
+                    // duplicate the requested pair to [ai,ai,bi,bi].
+                    if imm & 2 == 0 {
+                        self.a.v_zip1(2, vd, va, vb);
+                    } else {
+                        self.a.v_zip2(2, vd, va, vb);
+                    }
+                    if imm & 1 == 0 {
+                        self.a.v_zip1(2, vd, vd, vd);
+                    } else {
+                        self.a.v_zip2(2, vd, vd, vd);
+                    }
+                }
+                Lane::Double => match (imm >> (half * 2)) & 3 {
+                    0 => self.a.v_zip1(3, vd, va, vb),
+                    1 => self.a.v_ext(vd, va, vb, 8),
+                    2 if vd == vb => self.a.v_ins_lane(3, vd, 0, va, 0),
+                    2 => {
+                        if vd != va {
+                            self.a.v_mov(vd, va);
+                        }
+                        self.a.v_ins_lane(3, vd, 1, vb, 1);
+                    }
+                    _ => self.a.v_zip2(3, vd, va, vb),
+                },
                 Lane::Table(VS_SHUFPS) => {
                     let pair = if vb == va + 1 {
                         va
                     } else {
                         self.a.v_mov(4, va);
-                        self.a.v_mov(5, vb);
+                        if vb != 5 {
+                            self.a.v_mov(5, vb);
+                        }
                         4
                     };
                     self.a.v_tbl2(vd, pair, 2);

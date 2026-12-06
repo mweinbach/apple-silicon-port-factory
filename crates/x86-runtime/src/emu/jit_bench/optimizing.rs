@@ -11,6 +11,7 @@ enum Case {
     Cas,
     Plain,
     Shuffle,
+    MemoryShuffle,
     Indirect,
     Registers,
     Memory,
@@ -21,7 +22,7 @@ impl Case {
         match self {
             Self::Cas => Some(jit::OPT_ATOMIC),
             Self::Plain => Some(jit::OPT_PLAIN),
-            Self::Shuffle => Some(jit::OPT_SHUFFLE),
+            Self::Shuffle | Self::MemoryShuffle => Some(jit::OPT_SHUFFLE),
             Self::Indirect => Some(jit::OPT_IC),
             Self::Registers | Self::Memory => None,
         }
@@ -43,6 +44,10 @@ impl Case {
                 a.vmovdqu(ymm0, ymmword_ptr(rcx))?;
                 a.vmovdqu(ymm1, ymmword_ptr(rcx + 32))?;
             }
+            Self::MemoryShuffle => {
+                a.mov(edx, 3)?;
+                a.lea(r8, ptr(rcx + 32))?;
+            }
             Self::Indirect => a.lea(r11, ptr(leaf))?,
             Self::Registers | Self::Memory => a.mov(edx, 17)?,
         }
@@ -63,6 +68,12 @@ impl Case {
                 a.vshufps(ymm1, ymm0, ymm1, 0x4e)?;
                 a.vpshufd(ymm0, ymm0, 0x1b)?;
                 a.vpunpckhdq(ymm1, ymm1, ymm0)?;
+            }
+            Self::MemoryShuffle => {
+                a.vmovups(xmm2, xmmword_ptr(rcx + rdx))?;
+                a.vshufps(xmm3, xmm2, xmmword_ptr(rcx + rdx), 0xaa)?;
+                a.vshufpd(xmm4, xmm3, xmmword_ptr(rcx + rdx), 2)?;
+                a.vmovups(xmmword_ptr(r8 + rdx), xmm4)?;
             }
             Self::Indirect => a.call(r11)?,
             Self::Registers => {
@@ -180,6 +191,7 @@ fn bench_optimization_switches() {
         Case::Cas,
         Case::Plain,
         Case::Shuffle,
+        Case::MemoryShuffle,
         Case::Indirect,
         Case::Registers,
         Case::Memory,
