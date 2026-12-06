@@ -144,7 +144,9 @@ unsafe extern "win64" fn execute_command_lists(this: PQ, n: u32, lists: *const *
             log::error!(target: "d3d", "ExecuteCommandLists dropped entire batch: foreign list {i}");
             return;
         };
-        let Some(observe) = Obj::get(l).can_submit(&queue.health, i) else { return };
+        let Some(observe) = Obj::get(l).can_submit(
+            &queue.health, i, p as usize, this as usize, queue.q.kind,
+        ) else { return };
         native |= observe;
         *slot = cs::SendPtr(l);
     }

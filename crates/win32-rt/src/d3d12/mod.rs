@@ -17,6 +17,7 @@ pub mod com;
 pub mod cs;
 pub mod descheap;
 pub mod device;
+mod dsv_trace;
 pub mod fence;
 pub mod heap;
 pub mod mtl;

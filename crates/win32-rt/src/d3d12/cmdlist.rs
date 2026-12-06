@@ -11,7 +11,7 @@ use super::com::*;
 use super::cs;
 use super::descheap::read_target;
 use super::device::{current_health, Health};
-use super::failed;
+use super::{dsv_trace, failed};
 use super::queue;
 use super::resource;
 use super::tr::{self, tr};
@@ -48,6 +48,14 @@ impl ListState {
         self.error.get_or_insert_with(|| (hr, detail.to_string()));
     }
 
+    fn draw_error(&mut self, detail: std::fmt::Arguments<'_>) {
+        if dsv_trace::enabled() {
+            self.error(E_FAIL, format_args!("{detail} {}", self.l.depth_diagnostic()));
+        } else {
+            self.error(E_FAIL, detail);
+        }
+    }
+
     fn finish(&mut self, native: bool) {
         // Always end any open Metal encoders, even on a poisoned recording.
         self.close_hr = match self.l.close() {
@@ -58,7 +66,12 @@ impl ListState {
             }
         };
         if native {
-            if let Some((hr, detail)) = &self.error {
+            if let Some((hr, detail)) = &mut self.error {
+                if dsv_trace::enabled() {
+                    // The guest may have rebound the output merger after the
+                    // rejected draw. Preserve both snapshots through Execute.
+                    detail.push_str(&format!(" final_close_dsv={:?} [{}]", self.l.gfx.dsv, self.l.depth_diagnostic()));
+                }
                 self.close_hr = failed!(*hr, "Close rejected native recording: {detail}");
             }
         }
@@ -91,15 +104,20 @@ pub struct CommandList {
 impl CommandList {
     /// None drops the whole call. An unclosed list is a dropped call under
     /// D3D12, whereas stale allocator storage requires device removal.
-    pub(super) fn can_submit(&self, health: &Arc<Health>, i: usize) -> Option<bool> {
+    pub(super) fn can_submit(
+        &self, health: &Arc<Health>, i: usize, list: usize, queue: usize, kind: ListType,
+    ) -> Option<bool> {
         let r = self.recording.lock().unwrap();
         if !Arc::ptr_eq(health, &self.health) {
             log::error!(target: "d3d", "ExecuteCommandLists dropped entire batch: list {i} belongs to another device");
             return None;
         }
         if r.failed != S_OK {
-            let detail = self.state.lock().unwrap().error.as_ref()
+            let mut detail = self.state.lock().unwrap().error.as_ref()
                 .map(|(_, e)| format!(": {e}")).unwrap_or_default();
+            if dsv_trace::enabled() {
+                detail.push_str(&format!(" execute_list={list:#x} queue_handle={queue:#x} queue_kind={kind:?}"));
+            }
             let hr = r.failed;
             drop(r);
             health.remove(
@@ -617,6 +635,13 @@ unsafe extern "win64" fn resource_barrier(this: PL, n: u32, b: *const ResourceBa
         }
         rec(this, move |s| s.l.barrier_list_scoped(&items, aliases));
     }
+    // Only inspect endpoints after normal parsing accepted the entire array.
+    if dsv_trace::enabled() {
+        let events = dsv_trace::barriers(this as usize, b, n);
+        if !events.is_empty() {
+            rec(this, move |_| dsv_trace::record(events));
+        }
+    }
 }
 
 unsafe extern "win64" fn clear_render_target_view(this: PL, rtv: usize, color: *const [f32; 4], n: u32, rects: *const Rect) {
@@ -682,6 +707,11 @@ unsafe extern "win64" fn clear_depth_stencil_view(this: PL, dsv: usize, flags: u
     if v.resource == 0 {
         invalid(this, format!("ClearDepthStencilView: null DSV {dsv:#x}"));
         return;
+    }
+    if dsv_trace::enabled() {
+        let detail = format!("flags={flags:#x} depth={depth} stencil={stencil} rects={n} view={v:?}");
+        let event = dsv_trace::clear(this as usize, dsv, detail);
+        rec(this, move |_| dsv_trace::record(event));
     }
     note_clear(this, &v);
     let clear_depth = flags & 1 != 0;
@@ -750,7 +780,16 @@ unsafe extern "win64" fn om_set_render_targets(this: PL, n: u32, rtvs: *const us
             .collect();
         Call::OMSetRenderTargets { list: this as u64, rtvs: U64s::from_slice(&hs), dsv: dsv_h as u64 }
     );
-    rec(this, move |s| s.l.set_render_targets(v, d));
+    if dsv_trace::enabled() {
+        // Both the CPU descriptor and its heap may disappear before replay.
+        let origin = dsv_trace::binding(this as usize, dsv_h, d.map_or(0, |v| v.resource));
+        rec(this, move |s| {
+            s.l.set_render_targets(v, d);
+            s.l.set_depth_origin(origin);
+        });
+    } else {
+        rec(this, move |s| s.l.set_render_targets(v, d));
+    }
 }
 
 unsafe extern "win64" fn copy_buffer_region(this: PL, dst: *mut c_void, dst_off: u64, src: *mut c_void, src_off: u64, bytes: u64) {
@@ -1735,7 +1774,7 @@ unsafe extern "win64" fn draw_instanced(this: PL, vertices: u32, instances: u32,
     tr!(Call::DrawInstanced { list: this as u64, vertex_count: vertices, instance_count: instances, start_vertex: first_vertex, start_instance: first_instance });
     rec(this, move |s| {
         if let Err(e) = s.l.draw(vertices, instances, first_vertex, first_instance) {
-            s.error(E_FAIL, format_args!("DrawInstanced({vertices}, {instances}, {first_vertex}, {first_instance}): {e}"));
+            s.draw_error(format_args!("DrawInstanced({vertices}, {instances}, {first_vertex}, {first_instance}): {e}"));
         }
     });
 }
@@ -1744,7 +1783,7 @@ unsafe extern "win64" fn draw_indexed_instanced(this: PL, indices: u32, instance
     tr!(Call::DrawIndexedInstanced { list: this as u64, index_count: indices, instance_count: instances, start_index: first_index, base_vertex, start_instance: first_instance });
     rec(this, move |s| {
         if let Err(e) = s.l.draw_indexed(indices, instances, first_index, base_vertex, first_instance) {
-            s.error(E_FAIL, format_args!("DrawIndexedInstanced({indices}, {instances}, {first_index}, {base_vertex}, {first_instance}): {e}"));
+            s.draw_error(format_args!("DrawIndexedInstanced({indices}, {instances}, {first_index}, {base_vertex}, {first_instance}): {e}"));
         }
     });
 }
@@ -1806,7 +1845,7 @@ unsafe extern "win64" fn execute_indirect(this: PL, sig: *mut c_void, max_count:
             None
         };
         if let Err(e) = s.l.execute_indirect_buffers(l, max_count, binding, args_cpu, c) {
-            s.error(E_FAIL, format_args!("ExecuteIndirect({:?} x{max_count}): {e}", l.work));
+            s.draw_error(format_args!("ExecuteIndirect({:?} x{max_count}): {e}", l.work));
         }
     });
 }
@@ -1890,7 +1929,15 @@ unsafe extern "win64" fn discard_resource(this: PL, res: *mut c_void, region: *c
     let Some(r) = res_ptr(this, res) else {
         return;
     };
-    let region = region.as_ref().map(|g| (g.num_rects, g.first, g.count));
+    let region = (!region.is_null()).then(|| {
+        let g = std::ptr::read_unaligned(region);
+        (g.num_rects, g.first, g.count)
+    });
+    if dsv_trace::enabled() {
+        if let Some(event) = resource::from_ptr(res).and_then(|r| dsv_trace::discard(this as usize, r, region)) {
+            rec(this, move |_| dsv_trace::record([event]));
+        }
+    }
     rec(this, move |s| s.l.discard_resource(&*r.0, region));
 }
 
@@ -1911,7 +1958,7 @@ unsafe extern "win64" fn dispatch_mesh(this: PL, x: u32, y: u32, z: u32) {
     tr!(Call::DispatchMesh { list: this as u64, x, y, z });
     rec(this, move |s| {
         if let Err(e) = s.l.dispatch_mesh(x, y, z) {
-            s.error(E_FAIL, format_args!("DispatchMesh({x}, {y}, {z}): {e}"));
+            s.draw_error(format_args!("DispatchMesh({x}, {y}, {z}): {e}"));
         }
     });
 }

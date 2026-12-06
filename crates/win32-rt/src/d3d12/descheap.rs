@@ -3,7 +3,7 @@
 
 use super::com::*;
 use super::tr::{self, tr};
-use super::failed;
+use super::{dsv_trace, failed};
 use super::resource;
 use super::vtables::*;
 use crate::types::*;
@@ -41,6 +41,9 @@ impl ComClass for DescriptorHeap {
     }
 
     fn final_release(&self) {
+        if self.desc.Type == heap_kind::DSV && dsv_trace::enabled() {
+            dsv_trace::forget(self.h.cpu_base, self.desc.NumDescriptors as usize);
+        }
         self.h.retire_native_access();
         super::cs::defer_gpu_drop(self.h.clone());
     }
@@ -142,14 +145,25 @@ pub unsafe extern "win64" fn create_depth_stencil_view(_dev: *mut c_void, res: *
     }
     let Some(r) = resource::from_ptr(res) else {
         write_target(handle, TargetView::NULL);
+        if dsv_trace::enabled() {
+            dsv_trace::forget(handle, 1);
+        }
         return;
     };
     let d = if desc.is_null() { None } else { Some(std::ptr::read_unaligned(desc)) };
     match TargetView::dsv(&r.r, d.as_ref()) {
-        Ok(v) => write_target(handle, v),
+        Ok(v) => {
+            write_target(handle, v);
+            if dsv_trace::enabled() {
+                dsv_trace::created(handle, res as usize, r, d);
+            }
+        }
         Err(e) => {
             log::warn!(target: "d3d", "CreateDepthStencilView({:?}, {d:?}): {e}", r.r.desc);
             write_target(handle, TargetView::NULL);
+            if dsv_trace::enabled() {
+                dsv_trace::forget(handle, 1);
+            }
         }
     }
 }
@@ -251,7 +265,12 @@ unsafe fn copy_range(dst: usize, src: usize, count: usize, ty: u32) {
     match ty {
         heap_kind::CBV_SRV_UAV => resource_heap::copy(dst, src, count),
         heap_kind::SAMPLER => sampler_heap::copy(dst, src, count),
-        _ => std::ptr::copy(src as *const u8, dst as *mut u8, count * descriptor_size(ty)),
+        _ => {
+            std::ptr::copy(src as *const u8, dst as *mut u8, count * descriptor_size(ty));
+            if ty == heap_kind::DSV && dsv_trace::enabled() {
+                dsv_trace::copied(dst, src, count);
+            }
+        }
     }
 }
 

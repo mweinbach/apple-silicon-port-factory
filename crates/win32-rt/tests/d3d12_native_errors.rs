@@ -6,6 +6,8 @@
 mod com;
 #[path = "d3d12_native_errors/compute.rs"]
 mod compute;
+#[path = "d3d12_native_errors/dsv.rs"]
+mod dsv;
 #[path = "d3d12_native_errors/rays.rs"]
 mod rays;
 
@@ -36,7 +38,11 @@ fn native_guest_errors() {
         } else {
             eprintln!("skipping DXR cases (requires Metal ray tracing)");
         }
+        if env::var_os(dsv::CHECK_TRACE).is_some() {
+            assert_eq!(pipeline.policy(), CompilerPolicy::Native, "DSV trace child skipped");
+        }
         if pipeline.policy() == CompilerPolicy::Native {
+            dsv::run();
             compute::image_handoff::run();
         }
         let stats = pipeline.stats();
@@ -124,6 +130,9 @@ fn exercise(root: &Path, selected: bool) {
         .env("PORT_PSO_CACHE", root.join("psos"))
         .env("PORT_PSO_MANIFEST", root.join("recipes"))
         .env("PORT_SHADER_MANIFEST", root.join("requests"))
+        .env_remove(dsv::CHECK_TRACE)
+        .env_remove("PORT_D3D12_TRACE_RECIPES")
+        .env("PORT_D3D12_DSV_TRACE", cs)
         .env_remove("PORT_SHADER_SELECTION")
         .env_remove("AW2_SHADER_FINGERPRINT")
         .env_remove("PORT_SHADER_FINGERPRINT");
@@ -131,6 +140,10 @@ fn exercise(root: &Path, selected: bool) {
             cmd.env("METAL_IRCONVERTER_DYLIB", root.join("absent.dylib"));
         }
         if backend == "cache-only" {
+            if !selected {
+                let key = dsv::compatible_recipe(root);
+                cmd.env("PORT_D3D12_TRACE_RECIPES", &key).env(dsv::CHECK_TRACE, key);
+            }
             cmd.env_remove("PORT_SHADER_COMPILER")
                 .env("PORT_SHADER_FINGERPRINT", fs::read_to_string(&namespace).unwrap());
         } else if selected {
