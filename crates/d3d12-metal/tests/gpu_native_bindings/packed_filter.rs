@@ -11,6 +11,8 @@ mod color_order;
 mod decoded;
 #[path = "packed_filter/edges.rs"]
 mod edges;
+#[path = "packed_filter/finite.rs"]
+mod finite;
 #[path = "packed_filter/guards.rs"]
 mod guards;
 #[path = "packed_filter/half.rs"]
@@ -602,6 +604,7 @@ pub(super) fn run(q: &Queue) {
     compare(q, ShaderProducer::NativeDxil);
     sweep(q);
     precision::run(q);
+    finite::run(q);
     pairs(q);
     edges::run(q);
     gradient(q);
