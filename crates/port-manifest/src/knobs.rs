@@ -5007,7 +5007,7 @@ mod tests {
         ("MTL_DEBUG_LAYER", Host, &["d3d12-metal", "d3d12-replay", "dxil-metal", "port-factory", "port-loader"]),
         ("MTL_SHADER_COMPILER_CACHE_DIR", Host, &["port-loader"]),
         ("MTL_SHADER_VALIDATION", Host, &["d3d12-metal", "d3d12-replay", "dxil-metal", "port-factory", "port-loader"]),
-        ("MTL_SHADER_VALIDATION_REPORT_TO_STDERR", Host, &["d3d12-metal", "dxil-metal", "port-factory", "port-loader"]),
+        ("MTL_SHADER_VALIDATION_REPORT_TO_STDERR", Host, &["d3d12-metal", "d3d12-replay", "dxil-metal", "port-factory", "port-loader"]),
         // pso-prewarm passes a verified inventory root, an optional writable
         // cache base, or a destination for legacy reflection to its runner.
         ("PORT_PRECOMPILED_IOS_STAGE_REPLAY", Internal, &["d3d12-metal", "port-factory"]),

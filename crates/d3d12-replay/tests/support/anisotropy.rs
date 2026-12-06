@@ -296,6 +296,15 @@ pub fn verify(s: &Snapshot, case: Case) {
     };
     let runner = Runner::new(s).unwrap();
     let shader = runner.compile_native().unwrap();
+    if case == Case::Null && std::env::var("MTL_SHADER_VALIDATION").as_deref() == Ok("1") {
+        // The unguarded MSC sample can abort under the shader validator.
+        // The parent checks that library in its own process. Require the
+        // guarded native shader to write every zero and preserve the tail
+        // on cold compilation and again in a fresh cache-only child.
+        assert!(matches_capture);
+        check(&runner.readback_native(&shader).unwrap(), true);
+        return;
+    }
     assert!(runner.reference().unwrap().passed());
     check(&runner.readback_native(&shader).unwrap(), true);
     // Both static roots and volatile tables must survive repeated switches

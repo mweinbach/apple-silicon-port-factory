@@ -93,6 +93,16 @@ fn pipeline_state(s: &Snapshot, k: &Kernel) -> Result<Retained<pipeline::MtlComp
         desc.setSupportIndirectCommandBuffers(MTL4IndirectCommandBufferSupportState::Disabled);
     }
     pipeline::apply_compute_scheduling_options(&desc, &s.identity.scheduling);
+    // The captured immutable option explicitly disables shader validation.
+    // Override just that field for diagnostic replay. Keep the specialization,
+    // scheduling, reflection and indirect-command settings of the capture.
+    let validate = d.shader_validation
+        || std::env::var_os("MTL_SHADER_VALIDATION").as_deref() == Some(std::ffi::OsStr::new("1"));
+    if validate {
+        let options = desc.options().unwrap_or_else(MTL4PipelineOptions::new);
+        options.setShaderValidation(MTLShaderValidation::Enabled);
+        desc.setOptions(Some(&options));
+    }
     let compiler = d
         .dev
         .newCompilerWithDescriptor_error(&MTL4CompilerDescriptor::new())
@@ -100,6 +110,15 @@ fn pipeline_state(s: &Snapshot, k: &Kernel) -> Result<Retained<pipeline::MtlComp
     let pso = compiler
         .newComputePipelineStateWithDescriptor_compilerTaskOptions_error(&desc, None)
         .map_err(|e| format!("building replay pipeline for {}: {e}", k.entry))?;
+    if validate {
+        // SAFETY: This is a live MTLComputePipelineState on a Metal 4 device.
+        // Query the compiled state. A debug device or descriptor alone is
+        // insufficient evidence that this particular library is instrumented.
+        if unsafe { pso.shaderValidation() } != MTLShaderValidation::Enabled {
+            return Err(format!("shader validation requested but inactive for {}", k.entry));
+        }
+        eprintln!("dispatch replay: verified Metal shader validation on compute pipeline");
+    }
     if total > pso.maxTotalThreadsPerThreadgroup() {
         return Err("candidate cannot run captured threadgroup size".into());
     }

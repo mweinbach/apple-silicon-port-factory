@@ -22,7 +22,9 @@ fn compare_distinct_files() {
                 "--test-threads=1",
             ])
             .current_dir(&dir)
-            .env("D3D12_REPLAY_TEST_CASE", "record/null/static")
+            // Use a real, populated texture. The recorded null sample has
+            // its own negative validation control in the anisotropy test.
+            .env("D3D12_REPLAY_TEST_CASE", "record/static")
             .env("PORT_D3D12_DISPATCH_CAPTURE", &file)
             .env("PORT_D3D12_DISPATCH_INDEX", "0"),
     );
@@ -108,8 +110,10 @@ fn compare_distinct_files() {
         clean["candidate_artifact"]["key"]
     );
 
-    // Null-texture reads write zero. Initializing the destination to its
-    // final value makes a real dispatch indistinguishable from doing nothing.
+    assert_eq!(success["captures"][0]["validated"]["status"], "match");
+    assert_eq!(success["captures"][0]["validated"]["candidate"]["matched"], true);
+    // The shader writes its samples independently of the old destination.
+    // An identical preimage makes the dispatch indistinguishable from a no-op.
     let unchanged = dir.join("unchanged.pfd");
     let mut control = Snapshot::load(&file).unwrap();
     for r in &mut control.resources {
@@ -130,7 +134,7 @@ fn compare_distinct_files() {
     );
     let row = &all["captures"][1];
     assert_eq!(row["miss_verified"], true);
-    for mode in ["build", "replay"] {
+    for mode in ["build", "replay", "validated"] {
         for producer in ["recorded", "candidate"] {
             assert_eq!(row[mode][producer]["total_mismatches"], 1);
         }

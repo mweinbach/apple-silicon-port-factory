@@ -488,8 +488,9 @@ Successful compilation or a cache hit alone cannot establish output equality.
 For several trusted dispatch files, run the [batch check](../scripts/check_dispatches.py)
 with the directory containing `d3d12-replay` and a new private output
 directory. Each distinct file gets an empty shader cache, a fresh
-cache-only player and a separate test that the same key fails to load
-from an empty store.
+cache-only player, a second player that verifies Metal shader validation
+on each compute pipeline and a separate test that the same key fails
+to load from an empty store.
 
 ```sh
 python3 scripts/check_dispatches.py "$bin" out/dispatch-check captures/*.pfd
@@ -497,8 +498,9 @@ python3 scripts/check_dispatches.py "$bin" out/dispatch-check captures/*.pfd
 
 Keep `out/dispatch-check/summary.json` even when the command fails.
 It counts duplicate files once and separates completed mismatches from
-errors. The per-file reports retain both runs and the first differing
-byte of each resource. The batch preserves every raw match. Only inputs
+errors. The per-file reports keep the build, playback and instrumented
+results separate, including the first differing byte of each resource.
+The batch requires all three comparisons to match. Only inputs
 with a changed byte contribute to `matches_with_changed_bytes`. An unchanged
 match increments `matches_without_changed_bytes` and fails qualification.
 The check runs captured GPU programs, so use only files you trust.

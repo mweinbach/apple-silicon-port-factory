@@ -24,6 +24,8 @@ use dxil_metal::{
 use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command, time::Duration};
 use support::{dxil, signature, GUARD, TYPED_FIRST};
 
+const VALIDATED_PSO: &str = "dispatch replay: verified Metal shader validation on compute pipeline";
+
 #[test]
 #[ignore = "requires Metal 4, Metal Shader Converter and the Xcode Metal tools"]
 fn anisotropic_sampler_round_trip() {
@@ -62,6 +64,8 @@ fn anisotropic_sampler_round_trip() {
         ));
         fs::create_dir_all(&dir).unwrap();
         let file = dir.join("sample.pfd");
+        let checked_null = case == "null/static"
+            && std::env::var("MTL_SHADER_VALIDATION").as_deref() == Ok("1");
         for action in ["record", "verify", "cached"] {
             let mut cmd = isolated(std::env::current_exe().unwrap(), &dir);
             cmd.args([
@@ -89,7 +93,38 @@ fn anisotropic_sampler_round_trip() {
                     .env("METAL_IRCONVERTER_DYLIB", home.join("missing.dylib"))
                     .env("PATH", &home);
             }
-            eprintln!("{}", checked(&mut cmd));
+            let result = checked(&mut cmd);
+            if checked_null && action != "record" {
+                assert_eq!(result.matches(VALIDATED_PSO).count(), 1, "{result}");
+                assert!(!result.contains("Invalid Metal usage"), "{result}");
+            }
+            eprintln!("{result}");
+        }
+        if checked_null {
+            // Run just the original library in a separate process. MSC can
+            // issue a Metal sample on the typed D3D null. Report this as a
+            // reference fault, never as a validated byte match. A converter
+            // with a null guard must instead pass the full strict comparison.
+            let reference = cli(&dir, &file)
+                .env("MTL_SHADER_VALIDATION_ABORT_ON_FAULT", "1")
+                .env("MTL_SHADER_VALIDATION_REPORT_TO_STDERR", "1")
+                .arg("--json")
+                .output()
+                .unwrap();
+            let log = String::from_utf8_lossy(&reference.stderr);
+            assert_eq!(log.matches(VALIDATED_PSO).count(), 1, "{log}");
+            if !reference.status.success() {
+                assert!(reference.status.code().is_none(), "{log}");
+                assert!(log.contains("Invalid Metal usage: Null texture access"), "{log}");
+                assert!(reference.stdout.is_empty(), "{log}");
+                eprintln!("Recorded null sample failed shader validation\n{log}");
+                fs::remove_dir_all(dir).unwrap();
+                continue;
+            }
+            assert!(!log.contains("Invalid Metal usage"), "{log}");
+            let doc: serde_json::Value = serde_json::from_slice(&reference.stdout).unwrap();
+            assert_eq!(doc["status"], "match");
+            assert_eq!(doc["recorded"]["matched"], true);
         }
         // Keep the CLI's exact mismatch even when the independent source
         // check requires a different value from this version of MSC.
@@ -768,6 +803,33 @@ fn verify(case: &str, file: &Path) {
     check_file(file, &s);
     assert!(checked(cli(dir, file).arg("--inspect")).contains("recipe="));
     assert!(checked(&mut cli(dir, file)).contains("MATCH\n"));
+    if case == "views" {
+        assert!(s.identity.immutable);
+        // Check both the recorded pipeline and the native pipeline. The
+        // immutable capture used to suppress both, even with Metal's startup
+        // banner present. Use a fresh process for each device configuration.
+        for enabled in [false, true] {
+            let out = cli(dir, file)
+                .env("PORT_SHADER_CACHE", dir.join("validation-shaders"))
+                .env("PORT_SHADER_BACKEND", "inprocess")
+                .env("MTL_SHADER_VALIDATION", if enabled { "1" } else { "0" })
+                .env("MTL_SHADER_VALIDATION_ABORT_ON_FAULT", "1")
+                .args(["--native", "--json"])
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{stderr}");
+            let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(doc["recorded"]["matched"], true);
+            assert_eq!(doc["candidate"]["matched"], true);
+            assert!(doc["candidate"]["changed_in_capture"].as_u64().unwrap() > 0);
+            assert_eq!(
+                stderr.matches(VALIDATED_PSO).count(),
+                if enabled { 2 } else { 0 },
+                "{stderr}"
+            );
+        }
+    }
     // A cache-only linear miss must not substitute the recorded shader.
     let miss = cli(dir, file).arg("--linear-msc").output().unwrap();
     assert!(!miss.status.success());

@@ -34,7 +34,7 @@ def validate_result(result):
         changed = resource["changed_in_capture"]
         different = resource["mismatches"]
         require(
-            resource["id"] == i
+            type(resource["id"]) is int and resource["id"] == i
             and all(type(x) is int for x in (size, changed, different))
             and 0 <= changed <= size
             and 0 <= different <= size,
@@ -44,7 +44,8 @@ def validate_result(result):
         require((first is None) == (different == 0), "missing or spurious difference")
         if first is not None:
             require(
-                0 <= first["offset"] <= size - different
+                all(type(first[k]) is int for k in ("offset", "expected", "actual"))
+                and 0 <= first["offset"] <= size - different
                 and 0 <= first["expected"] <= 255
                 and 0 <= first["actual"] <= 255
                 and first["expected"] != first["actual"],
@@ -61,7 +62,8 @@ def validate_result(result):
                 width = span["end"] - span["start"]
                 runs = span["runs"]
                 require(
-                    0 <= span["start"] < span["end"] <= size
+                    all(type(span[k]) is int for k in ("start", "end", "runs"))
+                    and 0 <= span["start"] < span["end"] <= size
                     and 1 <= runs <= count
                     and count + runs - 1 <= width
                     and (runs == 1) == (count == width),
@@ -69,7 +71,8 @@ def validate_result(result):
                 )
             unchanged = resource["mismatches_at_unchanged_bytes"]
             require(
-                0 <= unchanged <= size - changed and 0 <= different - unchanged <= changed,
+                type(unchanged) is int and 0 <= unchanged <= size - changed
+                and 0 <= different - unchanged <= changed,
                 "inconsistent unchanged byte count",
             )
             if different:
@@ -79,7 +82,8 @@ def validate_result(result):
                 )
     count = sum(r["mismatches"] for r in resources)
     require(
-        count == result["total_mismatches"]
+        all(type(result[k]) is int for k in ("total_mismatches", "retained_bytes", "changed_in_capture"))
+        and count == result["total_mismatches"]
         and result["matched"] is (count == 0)
         and sum(r["bytes"] for r in resources) == result["retained_bytes"]
         and sum(r["changed_in_capture"] for r in resources) == result["changed_in_capture"],
@@ -100,32 +104,53 @@ def compare(exe, source, directory, env, player=()):
             stderr=stderr,
         ).returncode
     (directory / "exit").write_text(f"{rc}\n")
+    return read_comparison(directory, rc, env["MTL_SHADER_VALIDATION"] == "1")
+
+
+def read_comparison(directory, rc, instrumented):
+    """Check the process result against the PSOs and comparisons it completed."""
+    report = directory / "report.json"
     label = directory.name
-    require(report.stat().st_size, f"{label} exited {rc} without a report")
+    validated = 0
     with (directory / "stderr").open("rb") as stream:
         for line in stream:
+            if line.rstrip() == b"dispatch replay: verified Metal shader validation on compute pipeline":
+                validated += 1
             require(
                 not re.search(
-                    rb"validation (?:error|failed)|MTLCommandBufferErrorDomain|failed assertion",
+                    rb"validation (?:error|failed)|MTLCommandBufferErrorDomain|"
+                    rb"failed assertion|Invalid Metal usage|Error detected in dispatch",
                     line, re.I,
                 ),
                 f"{label} reported a Metal validation or command buffer error",
             )
+    require(report.stat().st_size, f"{label} exited {rc} without a report")
     doc = json.loads(report.read_bytes())
     require(doc["schema"] == "dispatch-comparison.v1", "unknown replay report")
     status = doc["status"]
     require(status in ("match", "mismatch", "error"), f"unknown status {status}")
     require(rc == int(status != "match"), f"{label} reported {status} but exited {rc}")
     require(doc["mode"] == "native", "expected strict native replay")
+    require(type(doc["recorded_skipped"]) is bool, "invalid reference flag")
     require((status == "error") == bool(doc["error"]), "inconsistent error diagnostic")
     for name in ("recorded", "candidate"):
         if doc[name] is not None:
             validate_result(doc[name])
+    if instrumented:
+        # Failed admission can stop after PSO creation. Every completed
+        # comparison still needs a checked, instrumented compute pipeline.
+        completed = sum(doc[k] is not None for k in ("recorded", "candidate"))
+        require(
+            completed <= validated <= 2 if status == "error" else validated == completed,
+            f"{label} lacks per-pipeline shader validation evidence",
+        )
+    else:
+        require(not validated, f"{label} unexpectedly used shader validation")
     if status != "error":
         recorded = doc["recorded"]
         require(
             (recorded is None) == doc["recorded_skipped"]
-            and doc["recorded_skipped"] == doc["capture"]["guarded_native_required"],
+            and doc["recorded_skipped"] is doc["capture"]["guarded_native_required"],
             "inconsistent reference selection",
         )
         require(doc["candidate"] is not None, "missing native result")
@@ -134,6 +159,8 @@ def compare(exe, source, directory, env, player=()):
             (status == "match") == all(r["matched"] for r in results),
             "inconsistent comparison status",
         )
+    # Derived from the process log, independent of the executable's JSON.
+    doc["verified_pipelines"] = validated
     return doc
 
 
@@ -142,6 +169,7 @@ def outcome(doc):
         status=doc["status"],
         error=doc["error"],
         recorded_skipped=doc["recorded_skipped"],
+        verified_pipelines=doc["verified_pipelines"],
     )
     for name in ("recorded", "candidate"):
         comparison = doc[name]
@@ -176,9 +204,7 @@ def check(exe, out, row):
         METAL_IRCONVERTER_DYLIB=str(empty / "msc"),
         AW2_DXILCONV=str(empty / "dxilconv"),
         MTL_DEBUG_LAYER="1",
-        MTL_SHADER_VALIDATION="1",
-        MTL_SHADER_VALIDATION_REPORT_TO_STDERR="1",
-        MTL_SHADER_VALIDATION_ABORT_ON_FAULT="1",
+        MTL_SHADER_VALIDATION="0",
     )
     cold = compare(exe, source, directory / "build", env)
     row["build"] = outcome(cold)
@@ -192,7 +218,7 @@ def check(exe, out, row):
     require(len(entries) == 1, "expected one native cache entry for the reported key")
     namespace = row["namespace"] = entries[0].parents[1].name
 
-    # Keep device caches separate. Deny both players write access to the
+    # Keep device caches separate. Deny all players write access to the
     # shader stores and access to the tools used to produce the library.
     policy = r"""(version 1) (allow default)
         (deny network-outbound (remote ip "*:*"))
@@ -215,8 +241,21 @@ def check(exe, out, row):
     )
     warm = compare(exe, source, directory / "replay", env, player)
     row["replay"] = outcome(warm)
-    env["PORT_SHADER_CACHE"] = str(empty)
-    missing = compare(exe, source, directory / "missing", env, player)
+    # Instrumentation can change floating-point lowering. Preserve a pair
+    # with the original descriptor and repeat in a separate debug process
+    # against the exact same persisted library and original postimages.
+    debug_env = dict(
+        env,
+        MTL_SHADER_VALIDATION="1",
+        MTL_SHADER_VALIDATION_ENABLE_ERROR_REPORTING="1",
+        MTL_SHADER_VALIDATION_REPORT_TO_STDERR="1",
+        MTL_SHADER_VALIDATION_ABORT_ON_FAULT="1",
+    )
+    # Preserve the independent miss check even if Metal rejects or aborts
+    # an instrumented kernel before the diagnostic player can print JSON.
+    missing = compare(
+        exe, source, directory / "missing", dict(env, PORT_SHADER_CACHE=str(empty)), player
+    )
     row["missing"] = outcome(missing)
     row["miss_verified"] = (
         missing["status"] == "error"
@@ -224,16 +263,19 @@ def check(exe, out, row):
         and missing["candidate"] is None
         and f"precompiled shader cache miss for key {key}" in (missing["error"] or "")
     )
+    debug = compare(exe, source, directory / "validated", debug_env, player)
+    row["validated"] = outcome(debug)
     require(row["miss_verified"], "empty store did not reject the exact shader key")
     require(
-        warm["candidate_artifact"] == artifact, "player artifact differs from the build"
+        warm["candidate_artifact"] == debug["candidate_artifact"] == artifact,
+        "player artifact differs from the build",
     )
     require(
-        cold["capture"] == warm["capture"] == missing["capture"],
+        cold["capture"] == warm["capture"] == debug["capture"] == missing["capture"],
         "capture identity changed",
     )
     require(
-        cold["recorded_skipped"] == warm["recorded_skipped"],
+        cold["recorded_skipped"] == warm["recorded_skipped"] == debug["recorded_skipped"],
         "reference selection changed",
     )
     require(
@@ -242,7 +284,7 @@ def check(exe, out, row):
     # The postimage used for each comparison must describe the same capture,
     # including in a reference run that precedes an expected shader cache miss.
     layout = None
-    for doc in (cold, warm, missing):
+    for doc in (cold, warm, debug, missing):
         for name in ("recorded", "candidate"):
             if doc[name] is not None:
                 current = [
@@ -251,11 +293,19 @@ def check(exe, out, row):
                 ]
                 require(layout is None or layout == current, "capture byte counts changed")
                 layout = current
-    # A repeat may differ even when both attempts fail. Keep both full
-    # comparisons. Agreement between two wrong results earns no match.
-    statuses = {cold["status"], warm["status"]}
+    # Preserve all strict results, including instrumented-only differences.
+    statuses = {cold["status"], warm["status"], debug["status"]}
     if "error" in statuses:
         return "error"
+    # This player still executes the recorded reference when available.
+    # A bad readback remains a mismatch even beside an expected cache miss.
+    require(
+        (missing["recorded"] is None) == cold["recorded_skipped"]
+        and missing["recorded_skipped"] == cold["recorded_skipped"],
+        "empty store changed reference selection",
+    )
+    if missing["recorded"] is not None and not missing["recorded"]["matched"]:
+        return "mismatch"
     return "mismatch" if "mismatch" in statuses else "match"
 
 

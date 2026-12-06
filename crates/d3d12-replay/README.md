@@ -166,10 +166,13 @@ control cannot turn a production mismatch into a passing comparison.
 To compare multiple trusted captures, use
 [`check_dispatches.py`](../../scripts/check_dispatches.py) on macOS with
 Python 3 and the Metal tools. Each distinct SHA-256 gets its own native
-build, a second process denied the compiler tools, and an empty-cache
-control. The player must reopen the same artifact. The empty store must
-refuse its exact key. The script enables API and GPU validation. It
-returns success only if both comparisons pass for every input, every
+build, two cache-only players denied the compiler tools, and an empty-cache
+control. Both players must reopen the same artifact. The empty store must
+refuse its exact key. All four processes use API validation. The build and
+first player preserve the captured shader validation settings with the
+Metal GPU validation layer off. The second player enables that layer and
+checks the effective validation state of each compute pipeline before use.
+The batch returns success only if all three comparisons pass for every input, every
 cache check succeeds and every input has a changed byte in the recording.
 The summary separates `matches_with_changed_bytes` from
 `matches_without_changed_bytes`. Both count as raw byte matches. The
@@ -180,11 +183,18 @@ python3 scripts/check_dispatches.py "$bin" out/dispatch-check first.pfd second.p
 ```
 
 Use a new output directory. Its `summary.json` lists the original paths
-for each digest. Under that digest, `build`, `replay` and `missing` keep
-the raw JSON, exit status and stderr. An input that fails before producing
-a shader cannot exercise its cache. It counts as an error. Check the
-two comparisons independently for output variation. Treat this directory
-as private because it contains paths and compiled libraries.
+for each digest. Under that digest, `build`, `replay`, `validated` and
+`missing` keep the raw JSON, exit status and stderr. An input that fails
+before producing a shader cannot exercise its cache. It counts as an error.
+Compare the first two results for run-to-run variation and check the
+instrumented result separately. Instrumentation can change arithmetic.
+Treat this directory as private because it contains paths and compiled libraries.
+
+For standalone diagnostic replay, set `MTL_SHADER_VALIDATION=1`. Immutable
+PSOs normally disable instrumentation. Replay overrides that option only for
+diagnostics and refuses a pipeline if Metal does not confirm instrumentation.
+A startup banner alone cannot establish that the kernel was validated. Keep
+both Metal validation layers off for timing.
 
 Each completed comparison gives `matched`, `retained_bytes`,
 `changed_in_capture`, `total_mismatches` and per-resource counts and hashes.
@@ -371,6 +381,13 @@ with capture off.
   and native replay when the remaining bindings qualify. Inspection reports
   `fixed_null_texture_slots`. The ignored `anisotropic_sampler_round_trip`
   test exercises explicit levels and gradients after the staging heap retires.
+  Run the serial test once with API validation alone for alternating recorded
+  and native samples, then with both validators. On an M3 Ultra the
+  recorded converter library can issue an unguarded Metal sample on the
+  typed null. The second run isolates that reference fault in a child
+  process and still requires native zeroes and unchanged padding in both
+  fresh and cache-only processes. The batch checker treats a validator
+  fault as an error even when ordinary playback returned zeroes.
 * A raw buffer SRV slot can retain an explicitly written raw or stride-four
   null. The recorder requires the successful D3D write or an exact copy,
   its description at submission, and matching GPU bytes on both sides.
