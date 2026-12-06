@@ -149,6 +149,9 @@ impl Companion {
             .encode_object((&*cb).as_ref(), &pass.inputs.borrowed());
         cb.encodeSignalEvent_value(&self.event, output_ready);
         if hook.is_some() || writes.is_some() {
+            if let Some(write) = &writes {
+                write.committing(1);
+            }
             let committed = super::queue::now_uptime_ns();
             let handler =
                 block2::RcBlock::new(move |cb: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {

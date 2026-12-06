@@ -17,6 +17,7 @@ mod barrier_sync;
 mod clears;
 mod compute;
 mod copy;
+mod depth_trace;
 mod draw;
 mod draw_copy;
 mod encoder;
@@ -38,6 +39,7 @@ pub use super::native::{AliasingBarrier, IndirectBuffer};
 use super::native::BufferAddress;
 pub use compute::DescriptorBindings;
 pub use copy::{split_subresource, CopyBox, CopyLoc};
+pub use depth_trace::depth_trace_enabled;
 pub use draw::d3d12_sample_position_to_metal;
 pub use opts::{copy_queue_light, take_ios_icb_pass_splits};
 #[allow(unused_imports)]
@@ -354,6 +356,9 @@ pub struct CommandList {
     prepared_log: Option<Arc<Mutex<Option<pt::PassLog>>>>,
     pub(super) first_uses: super::pipeline::lifecycle::PendingFirstUses,
     pt_armed: bool,
+    // Opt-in snapshots only. Keep CPU descriptor handles out of the encoding path.
+    depth_origin: Option<Box<dyn Fn() -> String + Send>>,
+    last_depth_pass: Option<String>,
     /// Last shader recorded on this list (for `PORT_DIAG_GPU_NAN` pass attribution; zero overhead when off).
     diag_last_kind: &'static str,
     diag_last_key: u64,
@@ -439,6 +444,8 @@ impl CommandList {
             prepared_log: None,
             first_uses: Default::default(),
             pt_armed: false,
+            depth_origin: None,
+            last_depth_pass: None,
             diag_last_kind: "none",
             diag_last_key: 0,
             diag_last_vs_key: 0,
@@ -590,6 +597,8 @@ impl CommandList {
         self.pt = None;
         self.prepared_log = None;
         self.first_uses.clear();
+        self.depth_origin = None;
+        self.last_depth_pass = None;
         self.pt_armed = pt::enabled();
         stats::inc(&stats::c::lists);
         self.open = true;
@@ -660,6 +669,7 @@ impl CommandList {
         self.compute_pso_bound = false;
         self.rt_pso = None;
         self.gfx = GfxState::default();
+        self.depth_origin = None;
         self.rp_sync.last_draw_params_len = 0;
         self.rp_sync.last_draw_params_va = 0;
     }
@@ -794,6 +804,7 @@ impl CommandList {
             let ring = self.ring.clone().ok_or("native recording lost its upload ring")?;
             super::native::attach(&self.cb, self.native_view_chunks, checks, ring, self.icb.icb_scratch.clone());
         }
+        self.first_uses.recipes.final_bindings(self);
         self.recording_allocator = None;
         self.open = false;
         self.pt_armed = false;

@@ -332,7 +332,11 @@ pub fn intern_contributor(key: ContributorKey) -> u32 {
 
 /// A pipeline only needs a process-lifetime identity while a consumer is recording.
 pub(crate) fn intern_pipeline_contributor(key: &ContributorKey) -> u32 {
-    if enabled() || super::pipeline::lifecycle::enabled() {
+    if enabled()
+        || super::pipeline::lifecycle::collect_window()
+        || super::cmdlist::depth_trace_enabled()
+        || super::recipe_trace::selected(key)
+    {
         intern_contributor(key.clone())
     } else {
         0
@@ -349,6 +353,15 @@ pub fn lookup_contributor(id: u32) -> Option<ContributorKey> {
     }
     let idx = id.checked_sub(FIRST_DYNAMIC_CONTRIB_ID)? as usize;
     contrib_registry().read().unwrap().entries.get(idx).cloned()
+}
+
+// Most draws miss a narrow recipe filter. Check the interned identity
+// under the registry read lock and clone only on a hit.
+pub(super) fn traced_contributor(id: u32) -> Option<ContributorKey> {
+    let idx = id.checked_sub(FIRST_DYNAMIC_CONTRIB_ID)? as usize;
+    let reg = contrib_registry().read().unwrap();
+    let key = reg.entries.get(idx)?;
+    super::recipe_trace::selected(key).then(|| key.clone())
 }
 
 fn intern_legacy_shader_contributor(enc_kind: u8, shader_key: u64) -> u32 {

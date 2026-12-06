@@ -20,6 +20,7 @@ struct Recorded {
     claimed: AtomicBool,
     writes: OnceLock<Arc<super::ConfirmedWrites>>,
     depth: OnceLock<Arc<depth::Vote>>,
+    trace: OnceLock<Arc<crate::metal::recipe_trace::Completion>>,
     visible_chunks: usize,
     plan: Box<Plan>,
     ring: Arc<Mutex<UploadRing>>,
@@ -65,6 +66,15 @@ fn recording(cb: &MtlCommandBuffer) -> Option<Retained<Recording>> {
     }
 }
 
+// Called only after the whole native batch wins admission and before it
+// can reach the commit worker. The single-use recording owns the callback.
+pub(in crate::metal) fn trace_completion(
+    cb: &MtlCommandBuffer,
+    trace: Arc<crate::metal::recipe_trace::Completion>,
+) -> bool {
+    recording(cb).is_some_and(|r| r.ivars().trace.set(trace).is_ok())
+}
+
 mod depth;
 mod feedback;
 pub(in crate::metal) use feedback::{split_feedback, write_feedback, WriteFeedback};
@@ -96,6 +106,7 @@ pub(in crate::metal) fn attach(
         claimed: AtomicBool::new(false),
         writes: OnceLock::new(),
         depth: OnceLock::new(),
+        trace: OnceLock::new(),
         visible_chunks,
         plan,
         ring,

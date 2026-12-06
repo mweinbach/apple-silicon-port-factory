@@ -28,6 +28,7 @@ pub mod present_thread;
 pub mod pso_manifest;
 pub mod query;
 pub mod queue;
+mod recipe_trace;
 pub mod resource;
 pub mod sm13;
 pub mod swapchain;

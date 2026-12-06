@@ -614,7 +614,7 @@ const PREPARED_INLINE_CAP: usize = 8;
 // fail, and a new recording can replace the list before this batch submits.
 struct PreparedObservation {
     log: Option<Arc<Mutex<Option<super::passtiming::PassLog>>>>,
-    uses: Option<PendingFirstUses>,
+    uses: Option<(usize, PendingFirstUses)>,
 }
 
 /// Command buffers and pass-timing metadata extracted from closed [`CommandList`]s
@@ -890,6 +890,9 @@ fn commit_native(
     writes: Vec<super::native::WriteFeedback>,
 ) {
     let run = || {
+        for write in &writes {
+            write.committing(cbs.len());
+        }
         #[cfg(target_os = "macos")]
         if super::dispatch_snapshot::commit(q, cbs, kind, feedback, &writes) {
             return;
@@ -1797,7 +1800,7 @@ impl Queue {
     /// Like [`Self::try_submit`] for an immediate list. Only consume its pass
     /// log and trace first uses once the entire recording passes admission.
     pub fn try_submit_immediate_list(&self, list: &mut super::cmdlist::CommandList) -> Result<u64, String> {
-        if !list.has_pass_log() && !super::pipeline::lifecycle::enabled() {
+        if !list.has_pass_log() && !super::pipeline::lifecycle::track_submissions() {
             return self.try_submit(&[&list.cb]);
         }
         let cb = list.cb.clone();
@@ -1809,7 +1812,7 @@ impl Queue {
                     let wait = self.pending_wait.swap(0, Ordering::Relaxed);
                     p.submitted(super::passtiming::mach_now(), self.kind as u8, wait);
                 }
-                self.trace_list_submission(&mut list.first_uses, log.as_ref());
+                self.trace_list_submission(&cb, &mut list.first_uses, log.as_ref());
                 log.into_iter().collect()
             },
             RawSubmit::Immediate,
@@ -1819,16 +1822,18 @@ impl Queue {
     #[inline]
     fn trace_list_submission(
         &self,
+        cb: &MtlCommandBuffer,
         uses: &mut PendingFirstUses,
         log: Option<&super::passtiming::PassLog>,
     ) {
-        if super::pipeline::lifecycle::enabled() {
+        if super::pipeline::lifecycle::track_submissions() {
             // Standalone lifecycle tracing and exhausted counter heaps still get real ordinals.
             let (frame, ord) = log.map_or_else(
                 super::passtiming::next_list_submission,
                 super::passtiming::PassLog::submission,
             );
             uses.submitted(frame, self.kind as u8, ord);
+            uses.recipes.admitted(cb, frame, self as *const _ as usize, self.kind, ord);
         }
     }
 
@@ -2174,10 +2179,10 @@ impl Queue {
             super::encstats::inc(&super::encstats::c::submit_coalesced);
             return;
         }
-        if batch.pt_on || super::pipeline::lifecycle::enabled() {
+        if batch.pt_on || super::pipeline::lifecycle::track_submissions() {
             let log = list.prepare_pass_log();
             // Keep the original candidates on the list for a repaired retry.
-            let uses = list.has_commands().then(|| list.first_uses.clone());
+            let uses = list.has_commands().then(|| (batch.len(), list.first_uses.clone()));
             batch.observations.push(PreparedObservation { log, uses });
         }
         if list.has_commands() {
@@ -2246,8 +2251,13 @@ impl Queue {
                     p.submitted(batch.t_ecl, self.kind as u8, wait);
                 }
             }
-            if let Some(mut uses) = observation.uses {
-                self.trace_list_submission(&mut uses, log.as_ref());
+            if let Some((index, mut uses)) = observation.uses {
+                let (cb, _) = if batch.overflow.is_empty() {
+                    batch.inline[index].as_ref().expect("prepared inline buffer")
+                } else {
+                    &batch.overflow[index]
+                };
+                self.trace_list_submission(cb, &mut uses, log.as_ref());
             }
             if let Some(p) = log {
                 batch.pass_logs.push(p);

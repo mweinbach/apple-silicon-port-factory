@@ -70,12 +70,31 @@ impl TargetView {
     }
 
     pub(super) fn matches_depth(&self, r: &Resource, format: u32, samples: u32) -> bool {
-        self.flags & (view_flags::IS_DSV | view_flags::INEXACT_DSV) == view_flags::IS_DSV
-            && r.desc.Flags & crate::types::resource_flags::ALLOW_DEPTH_STENCIL != 0
-            && Self::depth_format(r.desc.Format) == Some(format)
-            && r.desc.SampleCount.max(1) == samples
-            && self.format == r.mtl_format.0 as u32
-            && crate::format::info(format).mtl == r.mtl_format
+        self.check_depth(r, format, samples).is_ok()
+    }
+
+    pub(super) fn check_depth(
+        &self, r: &Resource, format: u32, samples: u32,
+    ) -> Result<(), &'static str> {
+        if self.flags & view_flags::IS_DSV == 0 {
+            return Err("descriptor is not a DSV");
+        }
+        if self.flags & view_flags::INEXACT_DSV != 0 {
+            return Err("inexact DSV descriptor");
+        }
+        if r.desc.Flags & crate::types::resource_flags::ALLOW_DEPTH_STENCIL == 0 {
+            return Err("resource lacks ALLOW_DEPTH_STENCIL");
+        }
+        if Self::depth_format(r.desc.Format) != Some(format) {
+            return Err("pipeline DSV format differs from resource family");
+        }
+        if r.desc.SampleCount.max(1) != samples {
+            return Err("pipeline sample count differs from resource");
+        }
+        if self.format != r.mtl_format.0 as u32 || crate::format::info(format).mtl != r.mtl_format {
+            return Err("Metal depth format mismatch");
+        }
+        Ok(())
     }
 
     fn exact_dsv(&self, r: &Resource, d: &[u32; 6]) -> bool {

@@ -93,11 +93,13 @@ impl super::GfxState {
             return Ok(None);
         };
         let r = &*(v.resource as *const Resource);
-        if r.placed_in.is_none() {
-            return Ok(None);
-        }
-        if !v.matches_depth(r, format, samples) {
-            return Err("invalid inactive depth/stencil view for native pipeline".into());
+        let Some(heap) = r.placed_in.as_ref() else { return Ok(None) };
+        if let Err(reason) = v.check_depth(r, format, samples) {
+            return Err(format!(
+                "invalid inactive depth/stencil view for native pipeline ({reason}) {} pipeline_format={format} samples={samples} draw_dsv={v:?} resource={r:p} desc={:?} metal_format={} heap={:p} span={:#x}..{:#x} rejected_draw_actions=none",
+                self.depth_identity(captured), r.desc, r.mtl_format.0, Arc::as_ptr(heap),
+                r.placed_span.0, r.placed_span.1,
+            ));
         }
         Ok(Some(v))
     }
@@ -336,6 +338,7 @@ impl CommandList {
         if !same && !self.icb.icb_segs.is_empty() {
             self.flush_draw_batch(true);
         }
+        self.depth_origin = None;
         self.gfx.rtvs = rtvs;
         self.gfx.dsv = dsv;
         if !same {
@@ -1101,6 +1104,9 @@ impl CommandList {
         let e = self
             .render_pass_with_sync(&rp, &sync_targets, &write_targets, opening_pre_raster_reads)
             .ok_or("render encoder")?;
+        if super::depth_trace_enabled() {
+            self.note_depth_pass(&rp, dsv, transient.is_some(), pass_layers, rtvs.len());
+        }
         if let (Some(v), None, Some(plan)) = (dsv, &transient, &mut self.native_checks) {
             let r = &*(v.resource as *const Resource);
             plan.depth_pass(r, &rp, depth == NativeDepth::TestOnly && self.predication.is_none());

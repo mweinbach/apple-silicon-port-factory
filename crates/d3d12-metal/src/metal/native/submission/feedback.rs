@@ -12,10 +12,17 @@ use std::sync::{atomic::Ordering, Arc, Mutex};
 pub(crate) struct WriteFeedback {
     writes: Option<Arc<ConfirmedWrites>>,
     depth: Option<Arc<super::depth::Delivery>>,
+    trace: Option<Arc<crate::metal::recipe_trace::Completion>>,
     part: Option<(Arc<Mutex<Parts>>, usize)>,
 }
 
 impl WriteFeedback {
+    pub(in crate::metal) fn committing(&self, buffers: usize) {
+        if let Some(trace) = &self.trace {
+            trace.committing(self.part.as_ref().map_or(0, |(_, index)| *index), buffers);
+        }
+    }
+
     pub(in crate::metal) fn completed(&self, success: bool) {
         let result = match &self.part {
             None => Some(success),
@@ -26,6 +33,9 @@ impl WriteFeedback {
         }
         if let Some(depth) = &self.depth {
             depth.received(result);
+        }
+        if let (Some(trace), Some(success)) = (&self.trace, result) {
+            trace.completed(success);
         }
     }
 }
@@ -48,12 +58,14 @@ pub(in crate::metal) fn write_feedback(cbs: &[&MtlCommandBuffer]) -> Vec<WriteFe
             }
             let writes = r.writes.get().cloned();
             let depth = r.depth.get().map(|v| v.delivery());
-            if writes.is_none() && depth.is_none() {
+            let trace = r.trace.get().cloned();
+            if writes.is_none() && depth.is_none() && trace.is_none() {
                 return None;
             }
             Some(WriteFeedback {
                 writes,
                 depth,
+                trace,
                 part: None,
             })
         })
@@ -68,7 +80,8 @@ pub(in crate::metal) fn split_feedback(
     let r = r.ivars();
     let writes = r.writes.get().cloned();
     let depth = r.depth.get().cloned();
-    if writes.is_none() && depth.is_none() {
+    let trace = r.trace.get().cloned();
+    if writes.is_none() && depth.is_none() && trace.is_none() {
         return None;
     }
     let Some(parts) = Parts::new(r.plan.temporal_passes, passes) else {
@@ -82,6 +95,7 @@ pub(in crate::metal) fn split_feedback(
     Some((0..count).map(move |i| WriteFeedback {
         writes: writes.clone(),
         depth: depth.as_ref().map(|v| v.delivery()),
+        trace: trace.clone(),
         part: Some((parts.clone(), i)),
     }))
 }

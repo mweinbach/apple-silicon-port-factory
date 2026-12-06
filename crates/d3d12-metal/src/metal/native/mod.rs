@@ -55,7 +55,7 @@ pub(super) use registry::{
 pub use registry::{resource_heap, sampler_heap};
 #[cfg(target_os = "macos")]
 pub(super) use submission::admit;
-pub(super) use submission::{admit_observed, attach, begin, split_feedback, write_feedback, WriteFeedback};
+pub(super) use submission::{admit_observed, attach, begin, split_feedback, trace_completion, write_feedback, WriteFeedback};
 pub(super) use registry::{ClearWrite, ConfirmedWrites};
 pub(super) use views::{note_buffer, note_sampler, note_texture};
 

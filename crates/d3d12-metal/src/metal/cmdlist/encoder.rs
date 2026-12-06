@@ -755,6 +755,11 @@ impl CommandList {
             p.record_work(contrib_id, shader_key, draws, dispatches, icb);
         }
         self.first_uses.record(contrib_id);
+        if let Some(ticket) = self.first_uses.recipes.record(contrib_id, [draws, dispatches, icb]) {
+            if super::depth_trace_enabled() {
+                log::warn!(target: "d3d", "recipe trace event=attachments ticket={ticket} {}", self.depth_diagnostic());
+            }
+        }
     }
 
     /// Pass timing: attribute utility/internal work in the open encoder alongside any

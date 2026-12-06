@@ -6,9 +6,8 @@
 //! [`ContributorKey`] stage/recipe/device/variant inputs so critical-path stalls can be separated
 //! cleanly from background worker compilation.
 //!
-//! Zero overhead when disabled: every hook checks a single relaxed `AtomicBool`. Even when enabled,
-//! steady-state draw/dispatch checks a lock-free atomic bit for each previously submitted
-//! `contrib_id`.
+//! Attachment and selected-recipe diagnostics also need pipeline identities.
+//! Neither turns on collection of the full lifecycle window.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -38,9 +37,18 @@ pub fn enable_programmatic() {
     FORCE_ENABLED.store(true, Ordering::Release);
 }
 
-/// Whether opt-in pipeline lifecycle tracing is active.
+/// Whether a consumer needs portable keys and the Present frame counter.
 #[inline(always)]
 pub fn enabled() -> bool {
+    track_submissions() || crate::metal::cmdlist::depth_trace_enabled()
+}
+
+pub(in crate::metal) fn track_submissions() -> bool {
+    collect_window() || crate::metal::recipe_trace::enabled()
+}
+
+#[inline(always)]
+pub(in crate::metal) fn collect_window() -> bool {
     FORCE_ENABLED.load(Ordering::Relaxed) || env_enabled()
 }
 
@@ -216,7 +224,7 @@ pub fn try_close_window(end_exclusive: u64) {
 
 /// Snapshot the active window's pipeline lifecycle events.
 pub fn take_window_snapshot() -> Option<PipelineLifecycleSnapshot> {
-    if !enabled() {
+    if !collect_window() {
         return None;
     }
     let mut g = state().lock().ok()?;
@@ -226,7 +234,7 @@ pub fn take_window_snapshot() -> Option<PipelineLifecycleSnapshot> {
 
 /// Non-blocking snapshot safe for watchdog/crash paths.
 pub fn try_peek_window_snapshot() -> Option<PipelineLifecycleSnapshot> {
-    if !enabled() {
+    if !collect_window() {
         return None;
     }
     let g = state().try_lock().ok()?;
@@ -242,7 +250,7 @@ pub struct BuildStartToken {
 
 #[inline(always)]
 pub fn begin_build() -> Option<BuildStartToken> {
-    if !enabled() {
+    if !collect_window() {
         return None;
     }
     Some(BuildStartToken {
@@ -262,6 +270,7 @@ pub fn finish_build(
     reason: PipelineBuildReason,
     meta: CacheBuildMeta,
 ) {
+    crate::metal::recipe_trace::ready(&contributor);
     let Some(start) = start else {
         return;
     };
@@ -303,6 +312,7 @@ pub fn finish_build(
 #[derive(Clone, Default)]
 pub(crate) struct PendingFirstUses {
     uses: HashMap<u32, EncodedUse>,
+    pub(in crate::metal) recipes: crate::metal::recipe_trace::Pending,
 }
 
 #[derive(Clone)]
@@ -316,7 +326,7 @@ struct EncodedUse {
 impl PendingFirstUses {
     #[inline]
     pub(crate) fn record(&mut self, id: u32) {
-        if id == 0 || !enabled() {
+        if id == 0 || !collect_window() {
             return;
         }
         let word = id as usize / 64;
@@ -349,6 +359,7 @@ impl PendingFirstUses {
 
     pub(crate) fn clear(&mut self) {
         self.uses.clear();
+        self.recipes.clear();
     }
 
     pub(crate) fn submitted(&mut self, submit_frame: u64, queue: u8, list_ord: u32) {
