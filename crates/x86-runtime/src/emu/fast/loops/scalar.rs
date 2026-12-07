@@ -230,6 +230,31 @@ fn size(w: u8) -> Option<u8> {
 // Fuse only already encodable rows. The original token stream remains
 // available to track completed writes, including on a declined lookup.
 fn fuse_lookups(ops: &[FastOp], rows: &mut [u16]) {
+    // Extract a variable-width field with a negated bit position. CL is
+    // overwritten by the width. Both shifted registers remain observable.
+    for (row, window) in rows.iter_mut().zip(ops.windows(9)) {
+        let [pos, neg, bits, right, ones, width, left, invert, keep] = window else {
+            unreachable!()
+        };
+        let (temp, mask) = (bits.r0, ones.r0);
+        if (pos.kind, pos.w, pos.r0) == (K_MOV_RR, 32, 1)
+            && (neg.kind, neg.w, neg.r0) == (K_NEG_R, 8, 1)
+            && (bits.kind, bits.w) == (K_MOV_RR, 64)
+            && bits.r1 != 1
+            && temp != 1
+            && mask != 1
+            && temp != mask
+            && (right.kind, right.w, right.r0, right.x) == (K_SHIFT_RCL, 64, temp, S_SHR)
+            && (ones.kind, ones.w, ones.imm) == (K_MOV_RI, 64, u64::MAX)
+            && (width.kind, width.w, width.r0) == (K_MOV_RR, 32, 1)
+            && ![1, temp, mask].contains(&width.r1)
+            && (left.kind, left.w, left.r0, left.x) == (K_SHIFT_RCL, 64, mask, S_SHL)
+            && (invert.kind, invert.w, invert.r0) == (K_NOT_R, 64, mask)
+            && (keep.kind, keep.w, keep.r0, keep.r1, keep.x) == (K_ALU_RR, 64, mask, temp, A_AND)
+        {
+            *row = u16::from_le_bytes([90 | VARIANT, pos.r1 | (bits.r1 << 4)]);
+        }
+    }
     for (row, window) in rows.iter_mut().zip(ops.windows(3)) {
         let [base, load, add] = window else {
             unreachable!()

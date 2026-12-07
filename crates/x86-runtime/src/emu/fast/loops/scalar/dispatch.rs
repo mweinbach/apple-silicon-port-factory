@@ -378,6 +378,29 @@ macro_rules! refill {
     };
 }
 
+// Variable shifts use the low six bits, so negating the position in a
+// full register gives exactly the count from NEG CL. The final AND owns
+// all arithmetic flags. Its two inputs must survive a later side exit.
+macro_rules! extract {
+    () => {
+        concat!(
+            "120: ldr {tmp}, [{regs}, {d}, lsl #3]\nldr {v}, [{regs}, {s}, lsl #3]\n",
+            "ldrb {d:w}, [{op}, #91]\nldrb {s:w}, [{op}, #188]\n",
+            "neg {tmp}, {tmp}\nand {d:w}, {d:w}, #15\nand {s:w}, {s:w}, #15\n",
+            "lsr {pb}, {v}, {tmp}\nldr {tmp}, [{regs}, {s}, lsl #3]\n",
+            "str {pb}, [{regs}, {d}, lsl #3]\nldrb {d:w}, [{op}, #155]\n",
+            "mov {tmp:w}, {tmp:w}\nmov {pa}, #1\nlsl {pa}, {pa}, {tmp}\n",
+            "sub {pa}, {pa}, #1\nand {d:w}, {d:w}, #15\n",
+            "str {tmp}, [{regs}, #8]\nand {v}, {pa}, {pb}\n",
+            put!(),
+            "\n",
+            "add {pending}, {op}, #256\nadd {stream}, {stream}, #16\nadd {op}, {op}, #288\n",
+            "subs {left}, {left}, #9\nb.eq 9f\n",
+            select!()
+        )
+    };
+}
+
 // A 32-bit table read supplies both the 16-bit store and shift count.
 // The two guards can retire two or three instructions. Preserve the
 // index in tok until both checks succeed. A zero effective count leaves
@@ -475,6 +498,9 @@ pub(super) unsafe fn run(
             // Decline the entire prefix if a linker lost the table alignment.
             "tst {table}, #0x3fff", "b.ne 9f",
             select!(),
+            // The initial dispatch jumps over this handler. Reuse space
+            // before the table's alignment boundary.
+            extract!(),
             ".p2align 14",
             "3:",
             alu!("w", rr!(), put_integer!()), unary!("w", put_integer!(), "", ""),
@@ -521,7 +547,7 @@ pub(super) unsafe fn run(
             read_lhs!(ri!()),
             read_lhs!(memory_rhs!()),
             // 90..95. Sign extension through 64 bits.
-            row!(guard!(), "ldarb {v:w}, [{addr}]", "sxtb {v:w}, {v:w}", put!()),
+            row!("tbnz {tok:w}, #7, 120b", guard!(), "ldarb {v:w}, [{addr}]", "sxtb {v:w}, {v:w}", put!()),
             row!(ordered_load!(1, "h", "{v:w}"), "sxth {v:w}, {v:w}", put!()),
             row!(guard!(), "ldarb {v:w}, [{addr}]", "sxtb {v}, {v:w}", put!()),
             row!(ordered_load!(1, "h", "{v:w}"), "sxth {v}, {v:w}", put!()),

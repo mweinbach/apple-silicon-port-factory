@@ -783,6 +783,100 @@ fn scalar_cursor_refill_requires_the_exact_memory_and_register_dependencies() {
 }
 
 #[test]
+fn scalar_extract_keeps_the_shifted_source_and_variable_width_mask() {
+    // The position or stream can reuse an output. Both are consumed
+    // before the first write to either result.
+    for (position, stream) in [(r13d, r15), (r9d, r15), (r13d, r9), (r14d, r14)] {
+        let ops = assemble(|a| {
+            a.mov(ecx, position).unwrap();
+            a.neg(cl).unwrap();
+            a.mov(r9, stream).unwrap();
+            a.shr(r9, cl).unwrap();
+            a.mov(r14, -1i64).unwrap();
+            a.mov(ecx, eax).unwrap();
+            a.shl(r14, cl).unwrap();
+            a.not(r14).unwrap();
+            a.and(r14, r9).unwrap();
+            a.adc(ebx, 1).unwrap();
+        });
+        let mut tokens = Box::default();
+        let (tag, _) = scalar::prepare(&ops, &mut tokens, 0, ops.len()).unwrap();
+        assert_eq!(scalar::count(tag), 9);
+        assert_eq!(tokens[0] as u8, 90 | 128);
+        for track in [0, 1] {
+            for pos in 0..=255u64 {
+                for width in [0, 1, 7, 15, 31, 32, 63, 64, 65, 127, 255, u32::MAX as u64] {
+                    let mut cpu = input();
+                    cpu.jx.lb_on = track;
+                    cpu.gpr[0] = 0xcafe_0000_0000_0000 | width;
+                    cpu.gpr[ops[2].r1 as usize] =
+                        0x91af_0420_56f9_7214u64.rotate_left(width as u32);
+                    cpu.gpr[ops[0].r1 as usize] = 0x8765_1234_abcd_9800 | pos;
+                    check(&ops, &cpu, 9, &mut []);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn scalar_extract_rejects_modified_counts_masks_and_aliases() {
+    let ops = assemble(|a| {
+        a.mov(ecx, r13d).unwrap();
+        a.neg(cl).unwrap();
+        a.mov(r9, r15).unwrap();
+        a.shr(r9, cl).unwrap();
+        a.mov(r14, -1i64).unwrap();
+        a.mov(ecx, eax).unwrap();
+        a.shl(r14, cl).unwrap();
+        a.not(r14).unwrap();
+        a.and(r14, r9).unwrap();
+        a.adc(ebx, 1).unwrap();
+    });
+    let fused = |ops: &[FastOp]| {
+        let mut tokens = Box::default();
+        scalar::prepare(ops, &mut tokens, 0, ops.len()).is_some() && tokens[0] as u8 == 90 | 128
+    };
+    assert!(fused(&ops));
+    for n in 2..ops.len() {
+        assert!(!fused(&ops[..n]));
+    }
+    for edit in 0..23 {
+        let mut other = ops.clone();
+        match edit {
+            0 => other[0].w = 64,
+            1 => other[0].r0 = 12,
+            2 => other[1].kind = K_NOT_R,
+            3 => other[1].w = 16,
+            4 => other[2].r1 = 1,
+            5 => other[2].w = 32,
+            6 => other[3].x = S_SAR,
+            7 => other[3].r0 = 2,
+            8 => other[4].imm = 0xffff_ffff,
+            9 => other[4].w = 32,
+            10 => other[5].r1 = 1,
+            11 => other[5].r1 = 9,
+            12 => other[5].r1 = 14,
+            13 => other[5].r0 = 8,
+            14 => other[5].w = 64,
+            15 => other[6].x = S_SHR,
+            16 => other[6].w = 32,
+            17 => other[7].kind = K_NEG_R,
+            18 => other[7].r0 = 9,
+            19 => other[8].x = A_OR,
+            20 => other[8].r1 = 2,
+            21 | 22 => {
+                for i in [4, 6, 7, 8] {
+                    other[i].r0 = if edit == 21 { 1 } else { 9 };
+                }
+            }
+            _ => unreachable!(),
+        }
+        assert!(!fused(&other), "edit={edit}");
+    }
+}
+
+#[test]
 fn scalar_table_emit_preserves_aliased_words_and_retires_each_guard_once() {
     let ops = assemble(|a| {
         a.cmp(rax, rax).unwrap();
