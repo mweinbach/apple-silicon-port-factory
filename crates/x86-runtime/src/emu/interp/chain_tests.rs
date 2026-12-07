@@ -46,6 +46,7 @@ fn stamp<const N: usize>(head: u64) -> (Box<BlockCache>, [u64; N], u32) {
         entry.burst_tag = tag;
         entry.burst_data = writes;
         let end = bc.ops[off + len - 1];
+        scalar::prepare_edges(entry, &end);
         next = end.ip + u64::from(end.len);
     }
     for ip in ips {
@@ -237,7 +238,7 @@ fn scalar_calls_and_returns_follow_real_guest_stack_at_every_cut() {
                 let slots = ips.map(BlockCache::slot);
                 let entries = slots.map(|s| bc.index[s]);
                 let first = entries[0];
-                for change in 0..5 {
+                for (change, track) in (0..5).flat_map(|change| [(change, 0), (change, 1)]) {
                     for misalign in [0, 1, 7] {
                         let mut stack = [0x85u64; 8];
                         let mut initial = Cpu::new_zeroed();
@@ -247,7 +248,7 @@ fn scalar_calls_and_returns_follow_real_guest_stack_at_every_cut() {
                         initial.gpr[10] = 0x10; // replacement return destination, never dereferenced
                         initial.gpr[11] = ips[2];
                         initial.last_bits.fill(8);
-                        initial.jx.lb_on = 1;
+                        initial.jx.lb_on = track;
                         initial.df = true;
                         for budget in 1..=11 {
                             let mut run = |enabled: bool| {
@@ -305,7 +306,7 @@ fn scalar_calls_and_returns_follow_real_guest_stack_at_every_cut() {
                             };
                             assert_eq!(
                                 run(false), run(true),
-                                "call_reg={indirect} pop={pop} change={change} overwrite={rewrite} misalign={misalign} budget={budget}"
+                                "call_reg={indirect} pop={pop} track={track} change={change} overwrite={rewrite} misalign={misalign} budget={budget}"
                             );
                         }
                     }
@@ -321,8 +322,9 @@ fn scalar_chain_checks_target_stamp_and_budget_before_charging_the_branch() {
     let start = BlockCache::slot(ips[0]);
     let target = BlockCache::slot(ips[2]);
     let good = bc.index[target];
-    for bad in 0..8 {
+    for (bad, track) in (0..9).flat_map(|bad| [(bad, 0), (bad, 1)]) {
         bc.index[target] = good;
+        bc.index[start].len = 3;
         let mut budget = 6;
         match bad {
             0 => bc.index[target].ip ^= 1,
@@ -332,11 +334,14 @@ fn scalar_chain_checks_target_stamp_and_budget_before_charging_the_branch() {
             4 => bc.index[target].off = bc.index[start].off,
             5 => bc.index[target].len = 1,
             6 => budget -= 1,
+            8 => bc.index[start].len += 1,
             _ => {}
         }
         let mut cpu = Cpu::new_zeroed();
         cpu.rip = ips[0];
+        cpu.jx.lb_on = track;
         let result = unsafe { scalar::run_chain(&mut cpu, &bc, start, epoch, budget) };
+        assert_eq!(result.table_chains, u32::from(bad == 7 && track == 0));
         if bad == 7 {
             assert_eq!(
                 (result.slot, result.steps, result.done, result.chains),
@@ -349,6 +354,186 @@ fn scalar_chain_checks_target_stamp_and_budget_before_charging_the_branch() {
                 (start, 2, 2, 0)
             );
             assert_eq!(cpu.gpr[8], 0);
+        }
+    }
+}
+
+#[test]
+fn scalar_table_links_choose_the_same_successor_for_every_width_and_condition() {
+    let (mut bc, ips, epoch) = graph(false);
+    let [start, fall, taken, tail] = ips.map(BlockCache::slot);
+    let off = bc.index[start].off as usize;
+    let mut reference = Cpu::new_zeroed();
+    assert_eq!(bc.ops[off + 2].kind, fast::K_JCC);
+    let test = bc.ops[off + 1].x;
+    let cmp = bc.ops[bc.index[tail].off as usize + 2].x;
+    assert_ne!(test, cmp);
+    for track in [0, 1] {
+        for sub in [test, cmp] {
+            for w in [8, 16, 32, 64] {
+                let sign = 1u64 << (w - 1);
+                let cases = [
+                    0,
+                    1,
+                    3,
+                    129,
+                    sign - 1,
+                    sign,
+                    sign + 1,
+                    u64::MAX,
+                    0xb608_421f_8694_1242,
+                ];
+                let cmp = &mut bc.ops[off + 1];
+                cmp.kind = fast::K_CMPJ_RR;
+                cmp.w = w;
+                cmp.x = sub;
+                cmp.r1 = 2;
+                for cc in 1..=16 {
+                    bc.ops[off + 2].x = cc;
+                    let (tag, mask) = scalar::prepare(&bc.ops, &mut bc.arm_tokens, off, 3).unwrap();
+                    assert_eq!(
+                        (tag, mask),
+                        (bc.index[start].burst_tag, bc.index[start].burst_data)
+                    );
+                    for a in cases {
+                        for b in cases {
+                            reference.cmp_or_test(sub, a, b, w as u32);
+                            let target = if reference.eval_cc_u8(cc) {
+                                taken
+                            } else {
+                                fall
+                            };
+                            let mut cpu = Cpu::new_zeroed();
+                            cpu.jx.lb_on = track;
+                            cpu.gpr[0] = a.wrapping_sub(1);
+                            cpu.gpr[2] = b;
+                            cpu.rip = ips[0];
+                            let r = unsafe { scalar::run_chain(&mut cpu, &bc, start, epoch, 6) };
+                            assert_eq!(
+                                (r.slot, r.steps, r.done, r.chains),
+                                (target, 5, 2, 1),
+                                "track={track} sub={sub} w={w} cc={cc} a={a:x} b={b:x}"
+                            );
+                            assert_eq!(
+                                r.table_chains,
+                                u32::from(track == 0 && !matches!(cc, 11 | 12))
+                            );
+                            assert_eq!(cpu.rip, bc.index[target].ip);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn scalar_table_links_require_a_proven_final_flag_producer() {
+    for form in 0..10 {
+        let head = guest(|a| {
+            let mut taken = a.create_label();
+            match form {
+                0 => a.cmp(qword_ptr(rdi), rax),
+                1 => a.test(qword_ptr(rdi), rax),
+                2 => a.sub(eax, edx),
+                3 => a.and(eax, edx),
+                4 => a.cmp(rax, rdx),
+                5 => a.cmp(word_ptr(rdi), 0x101),
+                6 => a.sub(qword_ptr(rdi), 1),
+                7 => a.and(byte_ptr(rdi), 15),
+                8 => {
+                    a.cmp(rax, rdx).unwrap();
+                    a.shl(rdx, cl)
+                }
+                _ => {
+                    a.cmp(rax, rdx).unwrap();
+                    a.imul_2(rax, rdx)
+                }
+            }
+            .unwrap();
+            // Overwrite the old operands. Branching must use the snapshots.
+            a.mov(eax, 6).unwrap();
+            a.mov(edx, 7).unwrap();
+            a.jbe(taken).unwrap();
+            a.mov(r9d, 1).unwrap();
+            a.jmp(r10).unwrap();
+            a.set_label(&mut taken).unwrap();
+            a.mov(r9d, 2).unwrap();
+            a.jmp(r10).unwrap();
+        });
+        let (bc, ips, epoch) = stamp::<3>(head);
+        let [first, fall, taken] = ips.map(BlockCache::slot);
+        let e = bc.index[first];
+        let off = e.off as usize;
+        let len = e.len as usize;
+        for x in [0u64, 1, 2, 0x8000_0000, 0xffff_ffff_ffff_fffc, u64::MAX] {
+            for y in [0u64, 1, 63, 64, 0x8000_0001, u64::MAX] {
+                let mut word = y;
+                let mut cpu = Cpu::new_zeroed();
+                cpu.jx.lb_on = 0;
+                cpu.rip = head;
+                cpu.gpr[0] = x;
+                cpu.gpr[1] = y;
+                cpu.gpr[2] = y;
+                cpu.gpr[7] = core::ptr::addr_of_mut!(word) as u64;
+                let mut reference = cpu.clone();
+                for op in &bc.ops[off..off + len - 1] {
+                    assert!(matches!(
+                        unsafe { fast::exec(&mut reference, op) },
+                        fast::Fx::Done
+                    ));
+                }
+                let target = if reference.eval_cc_u8(bc.ops[off + len - 1].x) {
+                    taken
+                } else {
+                    fall
+                };
+                let expected = word;
+                word = y;
+                let r = unsafe { scalar::run_chain(&mut cpu, &bc, first, epoch, len as u32 + 2) };
+                assert_eq!(
+                    (r.slot, r.done, r.steps, r.chains),
+                    (target, 1, len as u32 + 1, 1),
+                    "form={form} x={x:x} y={y:x}"
+                );
+                assert_eq!(r.table_chains, u32::from(form < 8), "form={form}");
+                assert_eq!(cpu.rflags(), reference.rflags());
+                assert_eq!(cpu.gpr[9], if target == taken { 2 } else { 1 });
+                assert_eq!(word, expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn scalar_table_links_validate_a_register_target_on_each_taken_arm() {
+    let (mut bc, ips, epoch) = graph(true);
+    let [first, _, via, tail] = ips.map(BlockCache::slot);
+    let saved = bc.index[tail];
+    let mut word = 0u64;
+    for bad in 0..6 {
+        bc.index[tail] = saved;
+        let mut cpu = Cpu::new_zeroed();
+        cpu.jx.lb_on = 0;
+        cpu.rip = ips[0];
+        cpu.gpr[7] = core::ptr::addr_of_mut!(word) as u64;
+        cpu.gpr[10] = ips[3];
+        match bad {
+            0 => cpu.gpr[10] = 0x10,
+            1 => bc.index[tail].ip ^= 1,
+            2 => bc.index[tail].fast_gen = 0,
+            3 => bc.index[tail].gen = 1,
+            4 => bc.index[tail].off = bc.index[via].off,
+            _ => {}
+        }
+        word = u64::MAX;
+        let r = unsafe { scalar::run_chain(&mut cpu, &bc, first, epoch, 10) };
+        if bad == 5 {
+            assert_eq!((r.slot, r.steps, r.done, r.table_chains), (tail, 9, 3, 2));
+            assert_eq!(word, 1);
+        } else {
+            assert_eq!((r.slot, r.steps, r.done, r.table_chains), (via, 5, 2, 1));
+            assert_eq!(word, u64::MAX);
         }
     }
 }

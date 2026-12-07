@@ -213,9 +213,12 @@ impl BlockCache {
         r
     }
 
+    pub(super) const SLOT_FACTOR: u64 = 0x9E37_79B9_7F4A_7C15;
+    pub(super) const SLOT_SHIFT: usize = 64 - BLK_INDEX_BITS;
+
     #[inline(always)]
     pub(super) fn slot(ip: u64) -> usize {
-        ((ip as usize).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - BLK_INDEX_BITS)) & (BLK_INDEX_LEN - 1)
+        (ip.wrapping_mul(Self::SLOT_FACTOR) >> Self::SLOT_SHIFT) as usize
     }
 
     #[cold]

@@ -1,0 +1,194 @@
+//! Conditional and direct transfers inside the signed dispatch table.
+//! The final, unexecuted token in a complete block describes its tail.
+//! The token names a condition only when the prefix proves which saved
+//! operands are live. No branch is charged until the next prefix passes
+//! every check.
+
+use super::*;
+
+pub(in super::super) fn tail(prefix: &[FastOp], branch: &FastOp) -> u16 {
+    if branch.kind == K_JMP {
+        return 0x8000;
+    }
+    if branch.kind == K_JMP_R {
+        return 0xc000 | u16::from(branch.r0 & 15);
+    }
+    let cc = branch.x & 63;
+    if branch.kind != K_JCC || !matches!(cc, 1..=10 | 13..=16) {
+        return 0;
+    }
+    // Restrict the search to rows known to preserve both saved operands.
+    // An intervening variable shift or partial flag write ends the proof.
+    // A failed memory guard exits before reading this token.
+    let Some(previous) = prefix.iter().rev().find(|op| {
+        !matches!(
+            op.kind,
+            K_NOP
+                | K_CMOV_RR
+                | K_MOV_RR
+                | K_MOV_RI
+                | K_MOV_RM
+                | K_MOV_MR
+                | K_MOV_MI
+                | K_MOVSX_RR
+                | K_MOVSX_RM
+                | K_MOVZX_RR
+                | K_MOVZX_RM
+                | K_LEA
+                | K_HI8
+                | K_PUSH_R
+                | K_POP_R
+                | K_NOT_R
+        )
+    }) else {
+        return 0;
+    };
+    if !matches!(
+        previous.kind,
+        K_CMPJ_RR | K_CMPJ_RI | K_CMPJ_RM | K_ALU_RR | K_ALU_RI | K_ALU_MR | K_ALU_MI | K_ALU_RM
+    ) {
+        return 0;
+    }
+    let test = match previous.x & 63 {
+        A_SUB | A_CMP => 0,
+        A_TEST | A_AND => 1,
+        _ => return 0,
+    };
+    // A nonzero compare token packs one bit for each reachable NZCV
+    // state, the byte shift to align the operands and the TEST selector.
+    CONDITIONS[usize::from(cc - 1)] | (u16::from((64 - previous.w) / 8) << 11) | (test << 14)
+}
+
+// After a subtraction NZCV never exceeds 0b1010. A zero result
+// can't be negative, and a negative result with signed overflow
+// requires a positive minuend and negative subtrahend (unsigned
+// borrow, C=0). TEST uses CMP of the bitwise result against zero.
+const CONDITIONS: [u16; 16] = {
+    let mut table = [0; 16];
+    let mut bits = 0;
+    while bits <= 10 {
+        let (s, z, c, o) = (bits & 8 != 0, bits & 4 != 0, bits & 2 == 0, bits & 1 != 0);
+        let less = s != o;
+        let conds = [
+            o,
+            !o,
+            c,
+            !c,
+            z,
+            !z,
+            c || z,
+            !c && !z,
+            s,
+            !s,
+            false,
+            false,
+            less,
+            !less,
+            less || z,
+            !less && !z,
+        ];
+        let mut i = 0;
+        while i < 16 {
+            table[i] |= (conds[i] as u16) << bits;
+            i += 1;
+        }
+        bits += 1;
+    }
+    table
+};
+
+#[repr(C)]
+pub(in super::super) struct Graph {
+    index: *const BlkEntry,
+    ops: *const FastOp,
+    stream: *const u16,
+    slots: u32,
+    capacity: u32,
+    stamp: u64,
+    factor: u64,
+}
+
+impl Graph {
+    pub(in super::super) fn new(cache: &BlockCache, epoch: u32) -> Self {
+        Self {
+            index: cache.index.as_ptr(),
+            ops: cache.ops.as_ptr(),
+            stream: cache.arm_tokens.as_ptr(),
+            slots: cache.index.len() as u32,
+            capacity: cache.ops.len().min(cache.arm_tokens.len()) as u32,
+            stamp: u64::from(epoch) << 32,
+            factor: BlockCache::SLOT_FACTOR,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(in super::super) struct Cursor {
+    pub entry: *const BlkEntry,
+    pub budget: u32,
+    pub links: u32,
+}
+
+const _: () = {
+    use core::mem::{offset_of, size_of};
+    assert!(size_of::<BlkEntry>() == 32);
+    assert!(offset_of!(BlkEntry, ip) == 0 && offset_of!(BlkEntry, off) == 8);
+    assert!(offset_of!(BlkEntry, len) == 12 && offset_of!(BlkEntry, burst_tag) == 13);
+    assert!(offset_of!(BlkEntry, gen) == 16 && offset_of!(BlkEntry, fast_gen) == 20);
+    assert!(offset_of!(BlkEntry, taken_slot) == 24 && offset_of!(BlkEntry, fall_slot) == 28);
+    assert!(offset_of!(FastOp, ip) == 0 && offset_of!(FastOp, len) == 25);
+    assert!(offset_of!(Graph, index) == 0 && offset_of!(Graph, ops) == 8);
+    assert!(offset_of!(Graph, stream) == 16 && offset_of!(Graph, slots) == 24);
+    assert!(offset_of!(Graph, capacity) == 28 && offset_of!(Graph, stamp) == 32);
+    assert!(offset_of!(Graph, factor) == 40);
+    assert!(FIRST == 32 && LAST == 127 && cfg!(target_endian = "little"));
+};
+
+// Only scratch registers change on a miss. Parity uses Rust.
+macro_rules! follow {
+    () => {
+        concat!(
+            "cbnz {left}, 119f\ncbz {graph}, 119f\n",
+            "ldrh {tok:w}, [{stream}]\ncbz {tok:w}, 119f\n",
+            "tbnz {tok:w}, #15, 110f\n",
+            "ubfx {tmp}, {tok}, #11, #3\nlsl {tmp}, {tmp}, #3\n",
+            "lsl {d}, {pa}, {tmp}\nlsl {s}, {pb}, {tmp}\n",
+            "tbz {tok:w}, #14, 105f\nand {d}, {d}, {s}\nmov {s}, xzr\n",
+            "105: cmp {d}, {s}\nmrs {tmp}, nzcv\nlsr {tmp}, {tmp}, #28\n",
+            "lsr {tmp}, {tok}, {tmp}\ntbnz {tmp:w}, #0, 107f\n",
+            "ldr {tmp:w}, [{current}, #28]\nldr {target}, [{op}]\n",
+            "ldrb {d:w}, [{op}, #25]\nadd {target}, {target}, {d}\nb 112f\n",
+            "110: tbz {tok:w}, #14, 107f\n",
+            "and {tmp}, {tok}, #15\nldr {target}, [{regs}, {tmp}, lsl #3]\n",
+            "ldr {tmp}, [{graph}, #40]\nmul {tmp}, {tmp}, {target}\n",
+            "lsr {tmp}, {tmp}, #{slot_shift}\nb 113f\n",
+            "107: ldr {tmp:w}, [{current}, #24]\nldr {target}, [{op}, #16]\n",
+            // A zero hint becomes an out-of-range index.
+            "112: sub {tmp:w}, {tmp:w}, #1\n113: ldr {v:w}, [{graph}, #24]\n",
+            "cmp {tmp:w}, {v:w}\nb.hs 119f\n",
+            "ldr {addr}, [{graph}]\nadd {addr}, {addr}, {tmp}, lsl #5\n",
+            "ldr {d}, [{addr}]\ncmp {d}, {target}\nb.ne 119f\n",
+            "ldr {d}, [{addr}, #16]\nldr {s}, [{graph}, #32]\n",
+            "cmp {d}, {s}\nb.ne 119f\n",
+            "ldrb {tok:w}, [{addr}, #13]\ntbz {tok:w}, #5, 119f\n",
+            "tbnz {tok:w}, #7, 119f\nands {tok:w}, {tok:w}, #31\nb.eq 119f\n",
+            "ldrb {d:w}, [{addr}, #12]\ncmp {tok:w}, {d:w}\nb.hs 119f\n",
+            // Charge the current block only if the successor fits,
+            // including at least one unexecuted instruction.
+            "ldrh {d:w}, [{current}, #12]\nubfx {tmp:w}, {d:w}, #8, #5\n",
+            "and {d:w}, {d:w}, #255\nadd {tmp:w}, {tmp:w}, #1\n",
+            "cmp {d:w}, {tmp:w}\nb.ne 119f\nsub {d:w}, {budget:w}, {d:w}\n",
+            "cmp {d:w}, {tok:w}\nb.ls 119f\n",
+            "ldr {tmp:w}, [{addr}, #8]\nldr {s:w}, [{graph}, #28]\n",
+            "add {v}, {tmp}, {tok}\ncmp {v}, {s}\nb.hs 119f\n",
+            "ldr {s}, [{graph}, #8]\nadd {s}, {s}, {tmp}, lsl #5\n",
+            "ldr {v}, [{s}]\ncmp {v}, {target}\nb.ne 119f\n",
+            "ldr {v}, [{graph}, #16]\nadd {stream}, {v}, {tmp}, lsl #1\n",
+            "mov {op}, {s}\nmov {left}, {tok}\nmov {current}, {addr}\n",
+            "mov {budget:w}, {d:w}\nadd {links:w}, {links:w}, #1\n",
+            select!(),
+            "119:"
+        )
+    };
+}
+pub(super) use follow;

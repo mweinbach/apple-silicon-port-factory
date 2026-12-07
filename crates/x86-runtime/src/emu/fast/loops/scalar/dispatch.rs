@@ -4,6 +4,8 @@
 
 use super::*;
 
+pub(super) mod links;
+
 const _: () = {
     assert!(core::mem::size_of::<FastOp>() == 32);
     assert!(core::mem::align_of::<FastOp>() >= 4);
@@ -335,6 +337,15 @@ macro_rules! lookup_shift {
     };
 }
 
+/// Returns the remaining rows in the final prefix. Conditional writes
+/// matter only when tracking widths for a single prefix.
+///
+/// # Safety
+/// The first block owns `n` encoded rows and a tail token. A non-null
+/// graph and cursor must describe the same live, immutable decode arena
+/// throughout this call, with a current stamp and width tracking off.
+/// Every admitted successor owns its own encoded rows and following
+/// token. Only scratch registers may change on a declined transfer.
 #[inline(always)]
 pub(super) unsafe fn run(
     regs: &mut [u64; 16],
@@ -342,6 +353,8 @@ pub(super) unsafe fn run(
     tokens: *const u16,
     n: usize,
     flags: &mut Pending,
+    graph: *const links::Graph,
+    cursor: &mut links::Cursor,
 ) -> (usize, u16) {
     debug_assert!((1..BLK_MAX_INSNS).contains(&n));
     let mut left = n;
@@ -497,6 +510,12 @@ pub(super) unsafe fn run(
             "add {op}, {op}, #32", "subs {left}, {left}, #1", "b.eq 9f",
             select!(),
             "9:",
+            links::follow!(),
+            graph = in(reg) graph,
+            slot_shift = const BlockCache::SLOT_SHIFT,
+            current = inout(reg) cursor.entry,
+            budget = inout(reg) cursor.budget,
+            links = inout(reg) cursor.links,
             regs = in(reg) regs.as_mut_ptr(),
             stream = inout(reg) tokens => _,
             op = inout(reg) ops => _,
@@ -510,5 +529,5 @@ pub(super) unsafe fn run(
             options(nostack),
         );
     }
-    (n - left, written as u16)
+    (left, written as u16)
 }

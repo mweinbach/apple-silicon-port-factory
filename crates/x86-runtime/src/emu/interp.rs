@@ -1310,6 +1310,7 @@ unsafe fn emu_run_region(
                                             } else {
                                                 (0, 0)
                                             };
+                                            fast::loops::scalar::prepare_edges(ent, &block[blk_len - 1]);
                                         }
                                         (*(*blocks_ptr).index.as_mut_ptr().add(slot)).fast_gen = fast_gen;
                                         #[cfg(target_arch = "aarch64")]

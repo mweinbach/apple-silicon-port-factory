@@ -9,7 +9,7 @@ use crate::emu::block_cache::zeroed_slice;
 mod chain;
 mod dispatch;
 mod pending;
-pub(in crate::emu) use chain::run_chain;
+pub(in crate::emu) use chain::{prepare_edges, run_chain};
 use pending::Pending;
 
 // Bits 0..4 give the count. Bit 5 distinguishes a scalar prefix from the
@@ -312,6 +312,11 @@ pub(in crate::emu) fn prepare(
         *tokens = unsafe { zeroed_slice(arena.len()) };
     }
     tokens[off..off + n].copy_from_slice(&rows[..n]);
+    tokens[off + n] = if complete {
+        dispatch::links::tail(&block[..n], &block[n])
+    } else {
+        0
+    };
     let dead = kills_flags(&block[n]);
     Some((FIRST | n as u8 | if dead { KILLED } else { 0 }, mask))
 }
@@ -348,16 +353,16 @@ fn flags(cpu: &mut Cpu, op: &FastOp, lhs: u64, rhs: u64) {
 /// The caller must have validated the arena, matching token span and
 /// following instruction in this epoch, with sufficient step budget.
 #[inline(always)]
-unsafe fn one(
+unsafe fn finish(
     cpu: &mut Cpu,
     ops: *const FastOp,
-    tokens: *const u16,
     tag: u8,
     mut writes: u16,
     pending: &mut Pending,
+    (left, conditional): (usize, u16),
 ) -> usize {
     let n = count(tag);
-    let (done, conditional) = unsafe { dispatch::run(&mut cpu.gpr, ops, tokens, n, pending) };
+    let done = n - left;
     if cpu.jx.lb_on != 0 {
         if done < n || writes & MIXED_WIDTHS != 0 {
             // Replay metadata only, never guest operations. A narrow
@@ -390,7 +395,18 @@ pub(in crate::emu) unsafe fn run(
     writes: u16,
 ) -> usize {
     let mut pending = Pending::default();
-    let done = unsafe { one(cpu, ops, tokens, tag, writes, &mut pending) };
+    let progress = unsafe {
+        dispatch::run(
+            &mut cpu.gpr,
+            ops,
+            tokens,
+            count(tag),
+            &mut pending,
+            core::ptr::null(),
+            &mut dispatch::links::Cursor::default(),
+        )
+    };
+    let done = unsafe { finish(cpu, ops, tag, writes, &mut pending, progress) };
     unsafe { pending.commit(cpu) };
     done
 }
