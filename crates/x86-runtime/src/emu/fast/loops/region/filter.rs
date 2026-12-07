@@ -99,7 +99,9 @@ struct Filter {
 }
 
 impl Filter {
-    #[inline(always)]
+    // Keep the validated stream parameters local to the row loop.
+    // The block recognizer has a much larger working set.
+    #[inline(never)]
     unsafe fn apply<const N: usize>(
         &self,
         cpu: &mut Cpu,
@@ -120,18 +122,20 @@ impl Filter {
         let mut seen = 0;
         let mut last = [0u32; 3];
         let mut extent = 0;
+        let tests = self.tests;
         let mut rows = 0;
         while rows < self.rows && budget - steps >= worst {
             index = index.wrapping_add(self.step.delta as u32);
             let mut accepted = true;
             for (j, value) in last[..N].iter_mut().enumerate() {
-                let test = &self.tests[j];
-                *value = test.probe.wrapping_sub(unsafe { test.low.read(rows) });
+                let test = tests[j];
+                let delta = test.probe.wrapping_sub(unsafe { test.low.read(rows) });
                 extent = unsafe { test.size.read(rows) };
+                *value = delta;
                 seen = seen.max(j + 1);
                 steps += 6;
                 chains += 1;
-                if *value >= extent {
+                if delta >= extent {
                     accepted = false;
                     break;
                 }
