@@ -157,10 +157,13 @@ unsafe fn join(
         candidate.live_out = q.live_out;
         let mut delta = OptStats::default();
         simplify_runs(&mut candidate, &mut delta);
+        // Values from a predecessor can prove the next conditional even if
+        // the independently compiled entry still needs both successors.
+        unsafe { fold_branch(bc, &mut candidate, &mut delta) };
 
         // Charge a second link for Jcc and a return dispatch for RET. Permit a
         // short jump trampoline, otherwise require useful work to disappear.
-        let extra = match q.term {
+        let extra = match candidate.term {
             Term::Jmp(_) => 0,
             Term::Jcc { .. } => 1,
             _ => 2,
@@ -178,6 +181,7 @@ unsafe fn join(
         stats.forward_slots = p.k as u8;
         stats.removed += delta.removed;
         stats.folded += delta.folded;
+        stats.branches += delta.branches;
         stats.joins += 1;
         *p = candidate;
         accepted = assumption_count();
@@ -450,8 +454,8 @@ pub(super) unsafe fn optimize(
     // SAFETY: both passes borrow the caller's cache sequentially. Any
     // references into the decode arena are copied before the next lookup.
     unsafe {
-        join(bc, p, text, factory, &mut stats);
         fold_branch(bc, p, &mut stats);
+        join(bc, p, text, factory, &mut stats);
     }
     stats
 }
@@ -686,6 +690,34 @@ mod tests {
             ], // memory fence
         ] {
             assert_eq!(build(code, 1024, true).1.branches, 0, "{code:x?}");
+        }
+    }
+
+    #[test]
+    fn a_proved_taken_edge_can_feed_a_proved_fallthrough() {
+        let code = [
+            0xb8, 1, 0, 0, 0, 0x83, 0xf8, 1, 0x74, 1, 0xc3, // eax=1, cmp 1, je add, ret
+            0x83, 0xc0, 1, 0x83, 0xf8, 2, 0x75, 7, // add 1, cmp 2, jne ret
+            0x8d, 0x40, 1, 0x85, 0xc9, 0x74, 1, 0xc3,
+            0xc3, // lea eax,[rax+1], test ecx,ecx, jz
+        ];
+        let (p, stats) = build(&code, 1024, true);
+        assert_eq!((stats.joins, stats.branches), (2, 2), "{stats:?}");
+        assert_eq!((stats.forward_slots, p.k), (6, 9));
+        assert!(p.ops[..6].iter().all(|op| op.kind == K_NOP));
+        assert_eq!((p.ops[6].kind, p.ops[6].imm), (K_MOV_RI, 3));
+        assert_eq!(p.ops[3].ip, p.ops[0].ip + 11);
+        assert_eq!(p.ops[6].ip, p.ops[0].ip + 19);
+        assert!(matches!(p.term, Term::Jcc { .. }));
+        // Independent entries have no proof about EAX. The same bytes must
+        // still take either branch when entered directly.
+        let (q, independent) = build(&code[11..], 1024, true);
+        assert_eq!((independent.joins, independent.branches), (0, 0));
+        assert!(matches!(q.term, Term::Jcc { .. }));
+        for (len, budget) in [(11, true), (1024, false)] {
+            let (p, stats) = build(&code, len, budget);
+            assert_eq!((stats.joins, stats.branches), (0, 1));
+            assert!(matches!(p.term, Term::Jmp(dst) if dst == p.ops[0].ip + 11));
         }
     }
 

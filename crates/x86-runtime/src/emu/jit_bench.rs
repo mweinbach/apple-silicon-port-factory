@@ -700,8 +700,20 @@ fn jit_bench_dll() {
 }
 
 /// Three entries. Only the first goes through the entire joined loop body.
-fn region_loop(light: bool) -> (u64, aot::VerifyAotBatch, aot::VerifyAotBatch) {
-    let bytes = [
+fn region_loop(light: bool, conditional: bool) -> (u64, aot::VerifyAotBatch, aot::VerifyAotBatch) {
+    let branches = [
+        0xba, 12, 0, 0, 0,       // mov edx, 12
+        0x83, 0xfa, 12,          // cmp edx, 12
+        0x74, 1, 0xcc,           // je next / int3
+        0x83, 0xc2, 12,          // next: add edx, 12
+        0x83, 0xfa, 24,          // cmp edx, 24
+        0x75, 9,                 // jne other (only proved at the first entry)
+        0x48, 0x01, 0xd0,        // tail: add rax, rdx
+        0x83, 0xe9, 1,           // sub ecx, 1
+        0x75, 0xe5,              // jne entry
+        0xcc, 0xcc,              // exit / other
+    ];
+    let jumps = [
         0xba, 12, 0, 0, 0,       // mov edx, 12
         0x83, 0xc2, 9,           // add edx, 9
         0xeb, 1, 0xcc,           // jmp next / int3
@@ -713,10 +725,11 @@ fn region_loop(light: bool) -> (u64, aot::VerifyAotBatch, aot::VerifyAotBatch) {
         0x75, 0xe4,              // jne entry
         0xcc,                    // unlinked exit
     ];
+    let bytes = if conditional { &branches[..] } else { &jumps[..] };
     let ptr = arena_alloc(0x1000, 64);
     unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len()) };
     let ip = ptr as u64;
-    let ips = [ip, ip + 11, ip + 20];
+    let ips = [ip, ip + 11, ip + if conditional { 19 } else { 20 }];
     let text = [(ptr as usize, ptr as usize + 0x1000)];
     let build = |enabled| {
         jit::test_set_knobs(jit::TestKnobs {
@@ -740,8 +753,9 @@ fn region_loop(light: bool) -> (u64, aot::VerifyAotBatch, aot::VerifyAotBatch) {
 /// and the same charge, even when the budget runs out in an elided block.
 #[test]
 fn joined_aot_budget_exits_match_unmodified_blocks() {
-    for light in [false, true] {
-        let (ip, baseline, optimized) = region_loop(light);
+    for (light, conditional) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (ip, baseline, optimized) = region_loop(light, conditional);
+        let tail = if conditional { 19 } else { 20 };
         let mut bc = Box::new(BlockCache::new());
         let mut cache = jit::JitCache::new();
         let mut run = |batch: &aot::VerifyAotBatch, entry: u64, budget: i64| {
@@ -757,15 +771,16 @@ fn joined_aot_budget_exits_match_unmodified_blocks() {
             (result, cpu.rip, cpu.gpr, cpu.rflags(), cpu.last_bits)
         };
         let charge = if light { 3 } else { 9 };
-        for entry in [ip, ip + 11, ip + 20] {
+        for entry in [ip, ip + 11, ip + tail] {
             for budget in 0..=11 * charge + 1 {
                 let original = run(&baseline, entry, budget);
                 let actual = run(&optimized, entry, budget);
-                assert_eq!(actual, original, "light={light}, offset={}, budget={budget}", entry - ip);
+                assert_eq!(actual, original,
+                    "light={light}, conditional={conditional}, offset={}, budget={budget}", entry - ip);
                 if entry == ip {
                     let trips = (budget / charge + 1).min(11);
                     let exhausted = budget < 11 * charge;
-                    assert_eq!(actual.1, ip + if exhausted { 26 } else { 28 });
+                    assert_eq!(actual.1, ip + tail + if exhausted { 6 } else { 8 });
                     assert_eq!(actual.0.1, charge * trips - i64::from(exhausted));
                     assert_eq!(actual.2[0], 24 * trips as u64);
                 }
@@ -778,7 +793,12 @@ fn joined_aot_budget_exits_match_unmodified_blocks() {
 #[test]
 #[ignore = "release-mode linked AOT execution diagnostic"]
 fn bench_linked_aot_regions() {
-    let (ip, baseline, optimized) = region_loop(false);
+    bench_region_loop(false);
+    bench_region_loop(true);
+}
+
+fn bench_region_loop(conditional: bool) {
+    let (ip, baseline, optimized) = region_loop(false, conditional);
     let mut bc = Box::new(BlockCache::new());
     let mut cache = jit::JitCache::new();
     let mut run = |batch: &aot::VerifyAotBatch, count: usize| {
@@ -792,8 +812,8 @@ fn bench_linked_aot_regions() {
         };
         let ns = begin.elapsed().as_nanos() as f64;
         assert_eq!(cpu.gpr[0], count as u64 * 24);
-        assert_eq!((cpu.gpr[1], cpu.gpr[2], cpu.gpr[8]), (0, 24, 24));
-        assert_eq!(cpu.rip, ip + 28);
+        assert_eq!((cpu.gpr[1], cpu.gpr[2], cpu.gpr[8]), (0, 24, if conditional { 0 } else { 24 }));
+        assert_eq!(cpu.rip, ip + if conditional { 27 } else { 28 });
         assert_eq!(steps, count as i64 * 9);
         ns / count as f64
     };
@@ -807,7 +827,8 @@ fn bench_linked_aot_regions() {
             let opt = run(&optimized, N);
             (run(&baseline, N), opt)
         };
-        eprintln!("linked AOT ns/iteration baseline={before:.3} region={after:.3}");
+        let label = if conditional { "linked conditional AOT" } else { "linked AOT" };
+        eprintln!("{label} ns/iteration baseline={before:.3} region={after:.3}");
     }
 }
 

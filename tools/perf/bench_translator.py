@@ -12,7 +12,7 @@ from collections import defaultdict
 from pathlib import Path
 
 
-CASES = ("Regions", "Layout", "Cas", "Cas32", "Xadd32", "Plain", "PlainIndirect",
+CASES = ("Regions", "CondRegions", "Layout", "Cas", "Cas32", "Xadd32", "Plain", "PlainIndirect",
          "Shuffle", "MemoryShuffle", "Indirect", "Registers", "Memory", "Scratch")
 
 
@@ -24,6 +24,7 @@ def parse(log: str) -> dict:
         rows[name].append((float(before), float(after)))
     for name, pattern in (
         ("Regions", r"linked AOT ns/iteration baseline=([\d.]+) region=([\d.]+)"),
+        ("CondRegions", r"linked conditional AOT ns/iteration baseline=([\d.]+) region=([\d.]+)"),
         ("Layout", r"linked layout ns/iteration baseline=([\d.]+) layout=([\d.]+)"),
         ("Scratch", r"scratch\s+ns/block\s+clear=([\d.]+)\s+reuse=([\d.]+)"),
     ):

@@ -1483,27 +1483,29 @@ impl ReferenceTail {
     }
 }
 
-/// The oracle follows original jumps, independently of the optimizer's rewritten operations.
-/// Only the number of guest slots comes from the installed block. Reject unexpected shapes.
+/// Follow the original direct edges selected by the generic CPU, including any
+/// conditions proved by the optimizer. Only the slot count comes from AOT.
 unsafe fn reference_tail(
     bc: *mut BlockCache,
     text: &[(usize, usize)],
     mut term: Term,
     first: usize,
     count: usize,
-) -> Result<Option<ReferenceTail>, String> {
-    if count == first {
-        return Ok(None);
-    }
-    if count < first || count > super::BLK_MAX_INSNS {
+    cpu: &mut Cpu,
+    mut step: impl FnMut(&mut Cpu, &Instruction) -> StepStatus,
+) -> Result<ReferenceTail, String> {
+    if count <= first || count > super::BLK_MAX_INSNS {
         return Err(format!("invalid AOT guest count {count} for {first} instructions"));
     }
     let mut insns = Vec::with_capacity(count - first);
     let mut live = [FALL; 2];
     while first + insns.len() < count {
-        let Term::Jmp(t) = term else {
-            return Err("AOT region crossed a non-jump terminator".into());
-        };
+        let t = cpu.rip;
+        match term {
+            Term::Jmp(dst) if dst == t => {}
+            Term::Jcc { target, fall, .. } if t == target || t == fall => {}
+            _ => return Err(format!("invalid AOT region edge to {t:#x}")),
+        }
         if !text.iter().any(|&(lo, hi)| {
             t >= lo as u64 && (hi as u64).saturating_sub(t) >= (super::BLK_MAX_INSNS * 15) as u64
         }) {
@@ -1513,11 +1515,17 @@ unsafe fn reference_tail(
         if q.k + first + insns.len() > count {
             return Err(format!("AOT region stops inside a block at {t:#x}"));
         }
-        insns.extend(unsafe { decode_block_insns(&q.ops[..q.k]) }.ok_or("AOT successor decode failed")?);
+        let next = unsafe { decode_block_insns(&q.ops[..q.k]) }.ok_or("AOT successor decode failed")?;
+        for ins in &next {
+            if cpu.rip != ins.ip() || step(cpu, ins) != StepStatus::Ok {
+                return Err(format!("invalid AOT reference path at {:#x}", ins.ip()));
+            }
+        }
+        insns.extend(next);
         term = q.term;
         live = q.edge.live;
     }
-    Ok(Some(ReferenceTail { insns, term, live }))
+    Ok(ReferenceTail { insns, term, live })
 }
 
 fn format_block_disasm(insns: &[Instruction]) -> String {
@@ -1663,11 +1671,10 @@ fn verify_with_frozen_clock(pe: &MappedPe, cfg: &VerifyConfig) -> Result<BinaryV
                 None
             };
 
-            let aot_tail = if aot_entry.is_some() {
-                let count = aot_batch.as_ref().and_then(|b| b.guest_count(ip)).unwrap();
-                unsafe { reference_tail(bcp, &text, prep.term, prep.k, count) }?
+            let aot_count = if aot_entry.is_some() {
+                aot_batch.as_ref().and_then(|b| b.guest_count(ip)).unwrap()
             } else {
-                None
+                prep.k
             };
             let mut block_ran_any = false;
             for trial in 0..cfg.trials.max(1) {
@@ -1880,16 +1887,12 @@ fn verify_with_frozen_clock(pe: &MappedPe, cfg: &VerifyConfig) -> Result<BinaryV
                         // Joined regions contain only register operations and a final
                         // transfer. No memory writes, SIMD, FP or x87 changes in the tail.
                         let mut reference;
-                        let (aot_ref, aot_mask) = if let Some(tail) = &aot_tail {
+                        let (aot_ref, aot_mask) = if aot_count != prep.k {
                             reference = clone_cpu(&gen_cpu);
-                            for ins in &tail.insns {
-                                if reference.rip != ins.ip()
-                                    || unsafe { step_generic_one(&mut reference, ins, &sb, pe, &mut factory) }
-                                        != StepStatus::Ok
-                                {
-                                    return Err(format!("invalid reference path at {:#x}", ins.ip()));
-                                }
-                            }
+                            let tail = unsafe {
+                                reference_tail(bcp, &text, prep.term, prep.k, aot_count, &mut reference,
+                                    |cpu, ins| step_generic_one(cpu, ins, &sb, pe, &mut factory))
+                            }?;
                             (&reference, tail.flag_mask(reference.rip))
                         } else {
                             (&gen_cpu, jit_flag_mask)
@@ -1904,7 +1907,7 @@ fn verify_with_frozen_clock(pe: &MappedPe, cfg: &VerifyConfig) -> Result<BinaryV
                             }
                             Ok((ex, _)) => {
                                 if unsafe { normalize_jit_exit(&mut acpu, ex, &sb) } {
-                                    rep.aot_region_trials += usize::from(aot_tail.is_some());
+                                    rep.aot_region_trials += usize::from(aot_count != prep.k);
                                     let amem = unsafe { sb.capture() };
                                     let ax87 = super::x87::x87_snapshot();
                                     let aavx512 = super::avx512::avx512_snapshot();
@@ -1986,18 +1989,8 @@ fn verify_with_frozen_clock(pe: &MappedPe, cfg: &VerifyConfig) -> Result<BinaryV
                             trace_ok = false;
                             break;
                         };
-                        let count = batch.guest_count(cur_ip).unwrap();
-                        if let Some(tail) = unsafe { reference_tail(bcp, &text, prep.term, prep.k, count) }? {
-                            insns.extend(tail.insns);
-                            prep.term = tail.term;
-                            prep.edge.live = tail.live;
-                            prep.live_out = tail.live[0] | tail.live[1];
-                        }
                         if insns.iter().any(|ins| is_approx_fp_mnemonic(ins.mnemonic())) {
                             trace_approx = true;
-                        }
-                        if trace_disasm.len() < 12 {
-                            trace_disasm.push(format_block_disasm(&insns));
                         }
                         for ins in &insns {
                             match unsafe { step_generic_one(&mut gen_cpu, ins, &sb, pe, &mut factory) } {
@@ -2010,6 +2003,20 @@ fn verify_with_frozen_clock(pe: &MappedPe, cfg: &VerifyConfig) -> Result<BinaryV
                         }
                         if !trace_ok {
                             break;
+                        }
+                        let count = batch.guest_count(cur_ip).unwrap();
+                        if count != prep.k {
+                            let tail = unsafe {
+                                reference_tail(bcp, &text, prep.term, prep.k, count, &mut gen_cpu,
+                                    |cpu, ins| step_generic_one(cpu, ins, &sb, pe, &mut factory))
+                            }?;
+                            insns.extend(tail.insns);
+                            prep.term = tail.term;
+                            prep.edge.live = tail.live;
+                            prep.live_out = tail.live[0] | tail.live[1];
+                        }
+                        if trace_disasm.len() < 12 {
+                            trace_disasm.push(format_block_disasm(&insns));
                         }
                         if let Term::JccPair { .. } = prep.term {
                             let f1 = ops[prep.k - 1].ip.wrapping_add(ops[prep.k - 1].len as u64);
@@ -2323,6 +2330,33 @@ mod tests {
         assert!(rep.linked_traces_tested > 0, "{rep:?}");
         let joined = jit::budget_backedge_enabled();
         assert_eq!(rep.aot_region_trials, if joined { 24 } else { 0 }, "{rep:?}");
+    }
+
+    #[test]
+    fn verify_regions_follow_the_generic_predicates_at_each_original_entry() {
+        for (first, second) in [(1, 2), (1, 3), (2, 2)] {
+            let code = [
+                0xb8, 1, 0, 0, 0, 0x83, 0xf8, first, 0x74, 1, 0xc3, // eax=1, cmp, je add, ret
+                0x83, 0xc0, 1, 0x83, 0xf8, second, 0x75, 7, // add 1, cmp, jne ret
+                0x8d, 0x40, 1, 0x85, 0xc9, 0x74, 1, 0xc3, 0xc3, // eax++, test ecx,ecx, jz
+            ];
+            let mapped = MappedPe::from_bytes("conditions.dll", &synth_pe(&code)).unwrap();
+            let cfg = VerifyConfig {
+                trials: 24, threads: 1,
+                rva_filter: Some((0x1000, 0x1000 + code.len() as u32)),
+                ..VerifyConfig::default()
+            };
+            jit::test_set_knobs(jit::TestKnobs { aot_opt: Some(true), ..jit::TestKnobs::NONE });
+            let result = verify_mapped_pe(&mapped, &cfg);
+            jit::test_set_knobs(jit::TestKnobs::NONE);
+            let rep = result.unwrap();
+            assert_eq!(rep.blocks_tested, 6, "{rep:?}");
+            assert_eq!(rep.trials_executed, 144, "{rep:?}");
+            assert_eq!(rep.total_critical_mismatches(), 0, "{rep:?}");
+            assert!(rep.linked_traces_tested > 0, "{rep:?}");
+            let joined = first == 1 && jit::budget_backedge_enabled();
+            assert_eq!(rep.aot_region_trials, if joined { 24 } else { 0 }, "{rep:?}");
+        }
     }
 
     #[test]
