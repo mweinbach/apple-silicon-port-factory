@@ -260,3 +260,6 @@ mod predicate_tests;
 
 #[path = "mapped_tests.rs"]
 mod mapped_tests;
+
+#[path = "coupled_tests.rs"]
+mod coupled_tests;

@@ -19,6 +19,7 @@ use std::sync::OnceLock;
 
 mod aggregate;
 mod control;
+mod coupled;
 mod fold;
 mod hash;
 mod indexed;
@@ -225,6 +226,7 @@ kernels! {
     Mapped(mapped::Mapped) => MAPPED("mapped") heap split;
     VectorTransfer(vector::VectorTransfer) => VECTOR_TRANSFER("vector_transfer") heap;
     Fold(fold::Fold) => FOLD("fold") heap;
+    Coupled(coupled::Coupled) => COUPLED("coupled") heap split;
 }
 
 impl Plans {
