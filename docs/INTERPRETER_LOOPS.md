@@ -51,7 +51,9 @@ guest counts, so they cannot measure the fraction of wall time saved.
    through the previous stamp. Each thread has a 256 KiB slot budget and a separate
    256 KiB variable-data budget. A clock eviction pass gives recently executed plans
    a second chance. These bounds exclude the existing decode arena and a lazy shared
-   table of two bytes per arena instruction for scalar handlers.
+   table of two bytes per arena instruction for scalar handlers. A thread that
+   uses scalar plans can also allocate 128 KiB on macOS or 32 KiB on iOS for
+   [direct branch destinations](../crates/x86-runtime/src/emu/fast/loops/scalar/edges.rs).
 3. [Multi-block execution](../crates/x86-runtime/src/emu/fast/loops/region.rs)
    requires a current stamp for every participating block. Supported shapes include
    a conditional update with a common successor, predicated field access, row scans,
@@ -64,7 +66,13 @@ guest counts, so they cannot measure the fraction of wall time saved.
    [bit-stream pass](../crates/x86-runtime/src/emu/fast/loops/region/streams.rs)
    handles up to six blocks and 192 instructions. Its four sites share the slot budget.
    The pass folds constant shifts into their consumers and assigns a new value to
-   every load, including a reload after a store to the same address.
+   every load, including a reload after a store to the same address. A
+   [continuation](../crates/x86-runtime/src/emu/fast/loops/region/streams/cycle.rs)
+   can cross the branches that count zeros, adjust cursors and refill bit buffers.
+   It checks the identity of each additional block. A shared cursor update requires
+   both arms to converge. A one-sided plan exits at the original branch if the
+   low word takes the other arm. When a cursor store succeeds and the next read
+   fails its guard, execution resumes at that read without repeating the store.
 4. Each plan checks its dynamic assumptions and remaining instruction budget. The
    dispatcher caps a burst at 8,192 guest instructions. A short budget can execute
    complete trips and then resume at any remaining instruction. Even when FastOp
@@ -86,7 +94,13 @@ The pass reconstructs live registers from the last row's actual reads.
 Other handlers recognize a bounded counter table, a scan of packed fields,
 and multiply-add loops with a final clamp or a horizontal reduction. Floating-point
 handlers check the runtime mode and retain the original order of operations.
-A call to an external library still executes its guest code.
+The [paired scatter handler](../crates/x86-runtime/src/emu/fast/loops/scatter.rs)
+loads two bytes or two 16-bit words per trip and writes two masked table entries.
+The first store can change the second input. Every access retains its original
+width and order, even with overlapping buffers. Variable-length table readers
+reuse temporary storage for one invocation. Each pass takes a fresh register
+snapshot and assigns a new value to each memory read. A call to an external
+library still executes its guest code.
 
 The [ordered table pass](../crates/x86-runtime/src/emu/fast/loops/bit_tables.rs)
 assigns a new value to each load, even a reload of a word just written. With
@@ -104,6 +118,20 @@ a row and operands. It contains no function pointer. Each prefix also owns
 a final token. A row can load it while advancing the instruction pointer.
 [Branch chaining](../crates/x86-runtime/src/emu/fast/loops/scalar/chain.rs)
 checks the target, its routing epoch, decode slot and remaining budget before continuing.
+It can remember the validated destination for each arm of a direct branch.
+A cache entry holds a decode offset, slot, prefix length and first selector.
+It is valid only for that terminator and generation. A block fill, reset, mode
+change or new plan invalidates the previous generation. A hit still checks the
+live budget. Register jumps and calls resolve their target on every execution.
+
+Common register comparisons and self-tests choose a branch directly while keeping
+the original operands for a cut before the jump. A call through a register
+reads its target before changing RSP. A call must validate the callee, budget
+and stack slot before writing the return address, even on a cache hit.
+Base-plus-displacement loads and stores skip index decoding. Mixed chains
+can include ordered 16-byte moves that preserve the upper lanes. Moves that
+clear those lanes continue to use the existing vector paths.
+
 The handler carries pending flag operands across branches and materializes the flags
 when needed. Bit tests update carry alone. Bit scans and multiplication can override
 individual flags while retaining earlier values for the others. Unsigned division
@@ -168,6 +196,11 @@ PORT_INTERP_BENCH_PE="$pe" PORT_INTERP_LOOPS=1 PORT_AOT=0 AW2_JIT=0 \
 
 [The batch verifier](../tools/perf/verify_pe_loops.py) runs both checks on each distinct
 input. With `--links` it also follows direct edges through two real decoded blocks.
+After each successful transfer inside the ARM64 table, it removes the ordinary
+slot hints, restores the input state and runs the warmed path again. The
+instruction count, exit, registers and memory must match the first execution.
+The completed path also has to agree with the generic interpreter. This second
+check of the same transfer does not increase the reported coverage count.
 It checks the guest and verifier hashes, requires the configured trial counts to
 balance and separates modules with no executable loops. Prefix and link checks use
 four trials per candidate. To reuse the same build across input groups, pass
@@ -219,7 +252,10 @@ Zstandard `lib` directory or a SQLite amalgamation containing `sqlite3.c` and
 `sqlite3.h`. Zstandard also requires the `zstd` CLI. The SQLite test uses an
 in-memory database with the MEMSYS5 allocator. It times scans, joins and grouping.
 The generated fixtures check results against independent controls and the x86-64 builds.
-Keep these library calls separate from the loop suites.
+Keep these library calls separate from the loop suites. The library workloads
+default to `-O2`. Use `--library-opt O3` or `--library-opt Os` on a fresh build
+to change both the guest and its x86 control. The level is recorded with the
+results. A replay takes its settings from the saved run.
 
 ```sh
 for bytes in 4096 16384; do
@@ -230,6 +266,14 @@ for bytes in 4096 16384; do
 done
 python3 -B tools/perf/bench_nojit.py --suite sqlite --oracle --elements 4096 \
   --sqlite-source /path/to/sqlite-amalgamation
+
+# Repeat the two alternate builds from the checkpoint below.
+for opt in O3 Os; do
+  python3 -B tools/perf/bench_nojit.py --suite sqlite --oracle --elements 8192 \
+    --library-opt "$opt" --sqlite-source /path/to/sqlite-amalgamation
+  python3 -B tools/perf/bench_nojit.py --suite zstd --oracle --elements 8192 \
+    --library-opt "$opt" --zstd-lib /path/to/zstd/lib
+done
 ```
 
 To repeat all five modes on the same Windows program, use a completed run.
@@ -251,7 +295,9 @@ the candidate process median divided by the baseline process median. Each round
 weights the cases equally using a geometric mean. A ratio of 0.80 means 20% less
 elapsed time. The report gives the median across rounds and, with at least six
 pairs, an order-statistic interval for that median. The nominal 95% coverage
-assumes independent rounds. Check the raw pairs for drift.
+assumes independent rounds. Check the raw pairs for drift. Repeat the command
+with `--mode jit` to compare warm JIT time across the same builds. This mode
+requires JIT execution of every guest instruction in both audits.
 
 ```sh
 python3 -B tools/perf/compare_nojit.py --runs 20 \
@@ -280,33 +326,141 @@ physical iOS device before considering changes to defaults.
 
 ## Performance checkpoint
 
-At commit `8f7661e8b` on an M3 Ultra running macOS 27.3, the optimized interpreter
-beat the FastOp interpreter on all 91 kernels. Of those, 89 finished within twice
-the JIT time. The library calls below spend much more time moving between short
-blocks. Each row gives a geometric mean with equal weight per case. The last two
-columns divide elapsed time by warm JIT time, so lower is better.
+The optimized interpreter at `5680eee4b` took **13.7% less time on SQLite**
+at 4,096 rows and **35.2% and 31.5% less time on Zstd** at 4 and 16 KiB
+than `cf7f1a9d7`. Both release builds ran the same Windows x86-64 guests on an
+Apple M3 Ultra with macOS 27.3. Zig 0.16.0 compiled SQLite 3.53.2 and Zstd 1.6.0
+at `-O2`. Each input used 20 alternating pairs with five timed samples per case
+in each process. The intervals assume independent rounds.
 
-| Workload | Cases | Speedup over FastOp | Optimized interpreter / JIT | Disk AOT / JIT |
-| --- | ---: | ---: | ---: | ---: |
-| Isolated kernels | 91 | 20.93× | 1.171× | 0.997× |
-| zlib, 4 KiB | 3 | 9.09× | 3.403× | 1.069× |
-| zlib, 16 KiB | 3 | 10.94× | 2.846× | 0.964× |
-| Zstd, 4 KiB | 2 | 4.37× | 9.646× | 0.972× |
-| Zstd, 16 KiB | 2 | 4.90× | 9.811× | 0.984× |
-| SQLite, 4,096 rows | 3 | 2.07× | 13.730× | 0.979× |
+| Workload | Interpreter time saved | Nominal 95% interval | Time saved by case |
+| --- | ---: | ---: | --- |
+| SQLite, 1,024 rows | 13.4% | 13.1–13.9% | Scan 17.8%, join 12.1%, grouping 10.5% |
+| SQLite, 4,096 rows | 13.7% | 13.4–14.0% | Scan 17.1%, join 12.6%, grouping 10.9% |
+| SQLite, 16,384 rows | 13.2% | 12.6–13.5% | Scan 17.1%, join 12.0%, grouping 10.6% |
+| Zstd, 1 KiB | 25.7% | 25.1–26.3% | Periodic 30.0%, 32 symbols 21.0% |
+| Zstd, 4 KiB | 35.2% | 34.3–36.0% | Periodic 29.0%, 32 symbols 40.6% |
+| Zstd, 8 KiB | 28.2% | 27.1–28.7% | Periodic 28.6%, 32 symbols 27.3% |
+| Zstd, 16 KiB | 31.5% | 30.7–31.9% | Periodic 28.0%, 32 symbols 34.7% |
+| Zstd, 64 KiB | 31.4% | 30.5–32.8% | Periodic 21.5%, 32 symbols 40.4% |
 
-Separately, 2,864 of 3,132 candidate loops across 37 PE modules qualified for
-timing. The median interpreter time was 0.976× JIT time and the 90th percentile
-was 1.454×. The selection criteria above exclude many kinds of control flow.
+The new build took less time in all 160 paired rounds across the eight inputs.
+All nine query cases and all ten decompression cases improved. Each SQLite
+sample ran the prepared query 16 times at 1,024 rows, four times at 4,096
+rows and once at 16,384 rows. Each Zstd sample decoded 1 MiB in frames of
+the indicated size.
 
-A later 12-round comparison of `d8665d563` with `49a06c574` rotated the same
-guest workloads between builds. Interpreter time fell by 24–28% for zlib CRC,
-8–9% for inflate, 1–5% for the Zstd cases and 3–4% for the SQLite queries.
-These are incremental changes against the earlier interpreter. Rerun all four
-modes together before updating the JIT ratios.
+In the separate execution audits, specialized handlers already covered 97.0%
+of SQLite instructions at 4,096 rows. The new build covered 97.7%. Zstd shifted
+more work into bit-stream handlers. Their share of all guest instructions rose
+from 31.6% to 49.0% at 4 KiB and from 37.5% to 60.2% at 16 KiB. These counts
+describe where the guest instructions ran. The timing pairs measure the gains.
 
-The next priority is reducing the cost of calls, returns and indirect branches.
-An instrumented SQLite run accelerated 97% of guest instructions, yet entered
-the scalar handlers almost 16 million times. Measure those transitions on fresh
-workloads. Any new chain must preserve the order and number of guest memory
-accesses, observable stack state, invalidation checks and exact budget exits.
+### How much slower is the interpreter than warm JIT?
+
+The next table uses separate five-mode measurements. We ran five rotations
+per build and input, with each mode first once. Each ratio is the median of
+the five within-rotation geometric means. We measured the original build on
+the three primary inputs. The last three columns divide elapsed time by warm
+JIT time.
+**1× means parity and lower is faster.**
+
+| Workload | Cases | FastOp / new interpreter | Original interpreter / JIT | New interpreter / JIT | Disk AOT / JIT |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| SQLite, 4,096 rows | 3 | 2.47× | 13.188× | 11.516× | 0.975× |
+| Zstd, 4 KiB | 2 | 6.67× | 9.420× | 6.221× | 0.965× |
+| Zstd, 16 KiB | 2 | 7.23× | 9.492× | 6.515× | 0.999× |
+| zlib, 4 KiB | 3 | 10.29× | — | 2.922× | 0.997× |
+| zlib, 16 KiB | 3 | 12.52× | — | 2.473× | 0.991× |
+| Isolated kernels | 91 | 20.98× | — | 1.168× | 0.997× |
+
+All five modes matched the saved x86 results and the guest instruction counts
+across 21 programs and 146 cases. In total, each mode executed 6,283,677,375
+guest instructions during the audits. Every disk AOT audit verified
+its blocks and reported zero runtime compilations.
+
+All 91 isolated kernels beat FastOp and finished within twice the JIT time.
+The 30 additional mixed cases used three other input sizes. At 256 elements,
+6 of 10 cases ran within twice JIT time. All 10 met that threshold at both
+4,096 and 16,384 elements. These cases are excluded from the kernel aggregate.
+
+As a control, a separate 20-pair comparison ran both release builds in JIT
+mode. New JIT time divided by original JIT time was 0.998×, 0.994× and 0.999×
+for SQLite at 4,096 rows and Zstd at 4 and 16 KiB, respectively. All three
+nominal 95% intervals included 1×.
+
+### Sensitivity to guest compiler settings
+
+To check different code generation, we also compiled the same sources at
+`-O3` and `-Os` with 8,192 rows for SQLite and 8 KiB for Zstd. Each new guest
+had its own x86 control and independent expected values. We used the same
+20-pair comparison and five rotations per build. These four additional guests
+are separate from the primary matrix.
+
+We built the alternate guests by changing the optimization flag in a private
+copy of the fixture generator. To verify the new CLI, we rebuilt both libraries
+at all three levels. Every byte outside the PE timestamp and build ID matched
+the corresponding timed guest. For timing, each pair used the same saved
+binary, including its metadata.
+
+| Guest | Flags | Interpreter time saved | Nominal 95% interval | Original / JIT | New / JIT | Disk AOT / JIT |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| SQLite | `-O3` | 13.5% | 13.2–13.7% | 12.59× | 10.97× | 0.979× |
+| SQLite | `-Os` | 5.3% | 5.0–5.4% | 16.96× | 16.14× | 0.959× |
+| Zstd | `-O3` | 28.0% | 27.3–29.1% | 10.70× | 7.82× | 0.991× |
+| Zstd | `-Os` | 50.0% | 49.5–50.1% | 33.81× | 16.93× | 0.987× |
+
+Both size-optimized guests still took more than 16 times as long as warm
+JIT. On the SQLite input, specialized handler coverage was 97.7% at `-O3`
+and 84.3% at `-Os`. For Zstd the corresponding shares were 98.1% and 86.0%.
+The size-optimized Zstd symbol stream used 66.3% less interpreter time than
+the original build, while the periodic stream used 25.6% less.
+
+### zlib control
+
+These entries show the **change in elapsed time**. Positive means slower.
+The first number comes from 20 pairs. The second comes from 40 additional
+pairs with the other build going first in the initial round.
+
+| Workload | Adler-32 | CRC-32 | Inflate |
+| --- | ---: | ---: | ---: |
+| zlib, 4 KiB | +1.4% / +2.4% | +0.04% / +0.9% | -7.8% / -8.2% |
+| zlib, 16 KiB | +1.5% / +1.1% | +0.6% / +0.8% | -6.6% / -6.6% |
+
+The Adler-32 slowdown and inflate improvement repeated at both sizes.
+For CRC-32, the 4 KiB repeat was slower, with a nominal 95% interval of
+0.2% to 1.8% more time. The other three CRC-32 intervals included zero. Both builds
+reported identical aggregate handler counts for each zlib guest.
+
+### Remaining costs
+
+In a separate instrumented build at `4dfe9c9cf`, the ARM64 scalar chain accounted
+for 89% of sampled host instruction pointers for SQLite at 4,096 rows and
+76% and 71% for periodic Zstd at 4 and 16 KiB. For the 16 KiB symbol stream,
+35% landed in projected table reads and 21% in the guarded refill. These
+samples include useful work inside the handlers. The sampling binary was
+excluded from timing.
+
+Of 33,792 SQLite samples, 24.5% fell in the branch handler and 17.6% in
+the common instruction sequence that advances and selects the next row.
+These are shares of all samples, including the work required to validate a
+transfer. Focus on common instruction pairs and redundant checks. For symbol
+streams, look for temporary reads and writes that can be eliminated inside a
+validated cycle. Keep the exact instruction budget, stack state, flags,
+memory order and resume position on every exit.
+
+### Verification beyond timing
+
+A separate verifier run covered all ten library programs and the four
+additional compiler builds above. With 64 trials per candidate, it executed
+62,644 loop trials with no mismatches and excluded 780 for memory access.
+It checked 1,042,887 scalar and vector prefixes. It also replayed 698,092
+ARM64 transfers with both slot hints cleared. Warm and cold runs agreed
+on the instruction charge, exit, registers and memory. Completed paths
+matched generic execution. Transfer counts exclude 310,570 unsafe memory
+trials and 62,784 refused paths. A branch can occur in multiple trials.
+
+An earlier, separate timing study measured 2,864 eligible self-loops
+out of 3,132 candidates from 37 PE modules. Its median interpreter time was
+0.976× JIT time and its 90th percentile was 1.454×. Those prepared inputs
+do not predict the frequency or cost of short blocks in a real application.

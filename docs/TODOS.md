@@ -66,6 +66,9 @@ Related docs: [What's Next](WHATS_NEXT.md) Â· [What's Needed](WHATS_NEEDED.md) Â
 - [x] [Specialize interpreter loops and straight-line code](INTERPRETER_LOOPS.md) with
       JIT and AOT disabled. Check full state against the generic interpreter, test budget
       cuts and cache invalidation, and compare with verified JIT and AOT execution.
+- [x] Recheck warmed scalar branches against generic execution and measure the
+      [SQLite and Zstd workloads](INTERPRETER_LOOPS.md#performance-checkpoint) on identical
+      guest binaries, including calls, ordered mixed-width moves and bit-buffer refills.
 - [ ] Measure the optional paths on representative frame captures and a physical iOS device
       before considering changes to their defaults.
 

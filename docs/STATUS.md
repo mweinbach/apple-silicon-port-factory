@@ -106,8 +106,12 @@ fallthroughs separately and checks both independently callable entries.
 
 On ARM64, the opt-in [interpreter optimizer](INTERPRETER_LOOPS.md) recognizes loops,
 short control-flow regions and integer or vector sequences. It runs fixed handlers
-without allocating executable memory. The benchmarks separate selected loops from
-whole compression library calls. Frame timing and physical iOS measurements remain open.
+without allocating executable memory. Scalar chains reuse validated direct branches
+and keep eligible calls inside the ARM64 handler. Bit-stream plans can follow
+guarded cursor refills across blocks. The benchmarks now replay the same Windows
+guest across five execution modes and compare two interpreter builds in alternating
+pairs. [SQLite and Zstd results](INTERPRETER_LOOPS.md#performance-checkpoint)
+are separate from selected loops. Frame timing and physical iOS measurements remain open.
 
 The A64 emitter-match test re-emits the registered cases and checks each word against the
 committed matches and Arm form. The optional assembler check also compares operands with
