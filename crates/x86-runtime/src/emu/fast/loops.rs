@@ -53,7 +53,7 @@ pub(in crate::emu) const TAG: u8 = u8::MAX;
 pub(in crate::emu) const SPLIT_TAG: u8 = region::TAG - 1;
 pub(in crate::emu) const ENTRY_TAG: u8 = SPLIT_TAG - 1;
 pub(in crate::emu) const VECTOR_TAG: u8 = ENTRY_TAG - 1;
-pub(in crate::emu) const MAX_LOOP_INSNS: usize = 2 * BLK_MAX_INSNS;
+pub(in crate::emu) const MAX_LOOP_INSNS: usize = 3 * BLK_MAX_INSNS;
 // Bound the auxiliary allocation on worker-heavy games. Round the slot
 // size up so the table can grow geometrically without exceeding the cap.
 const TABLE_BYTES: usize = 256 << 10;
@@ -155,6 +155,7 @@ pub(in crate::emu) struct Plans {
 
 struct Slot {
     off: u32,
+    middle_off: u32,
     tail_off: u32,
     len: u8,
     recent: Cell<bool>,
@@ -162,8 +163,8 @@ struct Slot {
 }
 
 // A plan's proof, executor, counter and heap accounting must stay in sync.
-// The order here is the admission order. Only kernels explicitly marked
-// "split" have audited their bounds for two full decoder blocks.
+// The order here is the admission order. The last option limits each
+// compiler to the number of decoder blocks its bounds have been audited for.
 macro_rules! kernels {
     ($($name:ident($ty:ty) => $counter:ident($label:literal) $($option:ident)*;)*) => {
         $(static $counter: Counter = Counter::new($label);)*
@@ -179,9 +180,9 @@ macro_rules! kernels {
                 if body.is_empty() || branch.kind != K_JCC || branch.imm != body[0].ip {
                     return None;
                 }
-                let split = ops.len() > BLK_MAX_INSNS;
+                let blocks = ops.len().div_ceil(BLK_MAX_INSNS);
                 $(
-                    if !split || kernels!(@split $($option)*) {
+                    if blocks <= kernels!(@blocks $($option)*) {
                         if let Some(plan) = <$ty>::compile(body, branch.x) {
                             return Some(Self::$name(plan));
                         }
@@ -213,9 +214,10 @@ macro_rules! kernels {
             }
         }
     };
-    (@split heap split) => { true };
-    (@split heap) => { false };
-    (@split) => { false };
+    (@blocks heap triple) => { 3 };
+    (@blocks heap split) => { 2 };
+    (@blocks heap) => { 1 };
+    (@blocks) => { 1 };
     (@bytes $plan:ident heap $($option:ident)*) => { $plan.heap_bytes() };
     (@bytes $plan:ident) => {{ let _ = $plan; 0 }};
 }
@@ -234,7 +236,7 @@ kernels! {
     Predicate(predicate::Predicate) => PREDICATE("predicate");
     Runs(predicate::Runs) => RUNS("runs");
     Product(product::Product) => PRODUCT("product") heap;
-    Aggregate(aggregate::Aggregate) => AGGREGATE("aggregate") heap split;
+    Aggregate(aggregate::Aggregate) => AGGREGATE("aggregate") heap triple;
     Poll(scan::Poll) => POLL("poll");
     Advance(control::Advance) => ADVANCE("advance");
     Records(records::Records) => RECORDS("records") heap;
@@ -350,6 +352,7 @@ impl Plans {
         self.heap_bytes += bytes;
         self.slots[usize::from(id)] = Some(Slot {
             off,
+            middle_off: u32::MAX,
             tail_off: u32::MAX,
             len: ops.len() as u8,
             recent: Cell::new(false),

@@ -1,6 +1,6 @@
 //! Join straight-line blocks separated only by the decoder's length limit.
-//! Either half may be stamped first. A plan records both arena offsets, so
-//! eviction or re-decoding of the suffix forces a miss even in the same epoch.
+//! Any of the two or three entries may be stamped last. A plan records all
+//! arena offsets, so eviction or re-decoding forces a miss in the same epoch.
 //! Only immutable, independently admitted entries can participate.
 
 use super::*;
@@ -28,7 +28,14 @@ impl Plans {
         let head = if last.kind == K_JCC && last.imm < ip {
             last.imm
         } else if ops.len() == BLK_MAX_INSNS {
-            ip
+            // The newly stamped block may be in the middle of a loop.
+            let (_, after) = blocks.get(next(last))?;
+            let end = after.last()?;
+            if end.kind == K_JCC && end.imm < ip {
+                end.imm
+            } else {
+                ip
+            }
         } else {
             return None;
         };
@@ -41,19 +48,33 @@ impl Plans {
         {
             return None;
         }
-        let (tail, second) = blocks.get(next(first.last()?))?;
-        let branch = second.last()?;
+        let (mut tail, second) = blocks.get(next(first.last()?))?;
+        let mut joined = [FastOp::default(); MAX_LOOP_INSNS];
+        let mut len = first.len() + second.len();
+        joined[..first.len()].copy_from_slice(first);
+        joined[first.len()..len].copy_from_slice(second);
+        let mut middle_off = u32::MAX;
+        let mut branch = second.last()?;
+        if second.len() == BLK_MAX_INSNS && branch.kind != K_JCC {
+            let (third_slot, third) = blocks.get(next(branch))?;
+            if slot == tail || tail == third_slot {
+                return None;
+            }
+            middle_off = index[tail].off;
+            tail = third_slot;
+            joined[len..len + third.len()].copy_from_slice(third);
+            len += third.len();
+            branch = third.last()?;
+        }
         if slot == tail || branch.kind != K_JCC || branch.imm != head {
             return None;
         }
-        let mut joined = [FastOp::default(); MAX_LOOP_INSNS];
-        let len = first.len() + second.len();
-        joined[..first.len()].copy_from_slice(first);
-        joined[first.len()..len].copy_from_slice(second);
-        // Preserve both blocks' existing FastOps. Fusing across the boundary
+        // Preserve all blocks' existing FastOps. Fusing across the boundary
         // would change the baseline interpreter's budget and resume behavior.
         let id = self.prepare_cached(&joined[..len], index[slot].off, arena, index, epoch)?;
-        self.slots[usize::from(id)].as_mut()?.tail_off = index[tail].off;
+        let plan = self.slots[usize::from(id)].as_mut()?;
+        plan.middle_off = middle_off;
+        plan.tail_off = index[tail].off;
         index[slot].burst_tag = SPLIT_TAG;
         index[slot].burst_data = id;
         Some(())
@@ -85,11 +106,22 @@ impl Plans {
         if entry.burst_tag != SPLIT_TAG || first.len() != BLK_MAX_INSNS {
             return None;
         }
-        let (tail, second) = blocks.get(next(first.last()?))?;
         let id = entry.burst_data;
         let plan = self.slots.get(usize::from(id))?.as_ref()?;
-        let len = first.len() + second.len();
-        if plan.tail_off != index[tail].off || second.last()?.imm != head {
+        if budget < u32::from(plan.len) {
+            return None;
+        }
+        let (mut tail, mut suffix) = blocks.get(next(first.last()?))?;
+        let mut len = first.len();
+        if plan.middle_off != u32::MAX {
+            if suffix.len() != BLK_MAX_INSNS || plan.middle_off != index[tail].off {
+                return None;
+            }
+            len += suffix.len();
+            (tail, suffix) = blocks.get(next(suffix.last()?))?;
+        }
+        len += suffix.len();
+        if plan.tail_off != index[tail].off || suffix.last()?.imm != head {
             return None;
         }
         let trips = unsafe { self.run(cpu, id, entry.off, len, budget) };
@@ -99,7 +131,7 @@ impl Plans {
         Some(Progress {
             steps: trips * len as u32 - 1,
             #[cfg(test)]
-            chains: trips * 2 - 1,
+            chains: trips * len.div_ceil(BLK_MAX_INSNS) as u32 - 1,
             resume: Resume::Branch(tail),
         })
     }

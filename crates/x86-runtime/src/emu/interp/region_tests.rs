@@ -691,3 +691,113 @@ fn first_range_rejection_skips_protected_second_stream() {
         assert!(cpu.zf);
     }
 }
+
+#[test]
+fn three_blocks_require_all_stamps_in_every_warm_order_and_at_every_cut() {
+    let head = guest(|a| {
+        a.set_prefer_short_branch(false);
+        let mut top = a.create_label();
+        a.set_label(&mut top).unwrap();
+        for i in 0..24 {
+            a.movzx(r9d, byte_ptr(rcx + rdx + i)).unwrap();
+            a.add(r8d, r9d).unwrap();
+            a.add(eax, r8d).unwrap();
+        }
+        a.add(rdx, 24).unwrap();
+        a.cmp(rdx, 72).unwrap();
+        a.jne(top).unwrap();
+    });
+    let mut bc = Box::new(BlockCache::new());
+    let mut ip = head;
+    let mut slots = [0; 3];
+    let mut full = 0;
+    for slot in &mut slots {
+        *slot = BlockCache::slot(ip);
+        let (off, len) = unsafe { BlockCache::get(&mut *bc, ip, &mut 0) }
+            .ok()
+            .unwrap();
+        let last = &bc.ops[off + len - 1];
+        ip = last.ip + u64::from(last.len);
+        full += len as u32;
+    }
+    assert_eq!(full, 75);
+    let data: [u8; 80] = core::array::from_fn(|i| (i * 151 + i / 7) as u8);
+    let mut init = Cpu::new_zeroed();
+    init.rip = head;
+    init.jx.lb_on = 1;
+    init.gpr[1] = data.as_ptr() as u64 + 1;
+    init.gpr[8] = u64::MAX - 123;
+    init.last_bits.fill(16);
+    for (i, order) in [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let epoch = bc.sync_fast_gen(loops::MODE_BIT | (i as u64 + 1));
+        for (j, k) in order.into_iter().enumerate() {
+            let slot = slots[k];
+            bc.index[slot].fast_gen = epoch;
+            let plan = bc.loops.attach_split(&mut bc.index, &bc.ops, slot, epoch);
+            assert_eq!(plan.is_some(), j == 2, "order={order:?} step={j}");
+        }
+        let slot = slots[0];
+        let off = bc.index[slot].off as usize;
+        assert_eq!(bc.index[slot].burst_tag, loops::SPLIT_TAG);
+        for budget in 1..=3 * full + 1 {
+            let mut run = |tag| {
+                bc.index[slot].burst_tag = tag;
+                let mut cpu = init.clone();
+                loops::EXECUTED.with(|c| c.set(0));
+                TEST_INTERP_BURST_CHAINS.with(|c| c.set(0));
+                let e = unsafe {
+                    interp_burst(&mut cpu, &mut *bc, slot, off, BLK_MAX_INSNS, epoch, budget)
+                };
+                let fx = match e.fx {
+                    fast::Fx::Done => None,
+                    fast::Fx::JccNear(t) => Some(t),
+                    _ => panic!("unexpected split exit"),
+                };
+                (
+                    (e.steps, e.last_ip, e.next_off, e.next_left, fx),
+                    (cpu.gpr, cpu.last_bits, cpu.rip, cpu.rflags(), cpu.pfv),
+                    TEST_INTERP_BURST_CHAINS.with(|c| c.get()),
+                )
+            };
+            assert_eq!(
+                run(0),
+                run(loops::SPLIT_TAG),
+                "order={order:?} budget={budget}"
+            );
+            assert_eq!(loops::EXECUTED.with(|c| c.get()) > 0, budget >= full);
+        }
+        for s in slots {
+            let saved = bc.index[s];
+            for corruption in 0..4 {
+                match corruption {
+                    0 => bc.index[s].gen = 1,
+                    1 => bc.index[s].fast_gen = epoch + 1,
+                    2 => bc.index[s].len -= 1,
+                    _ => {
+                        let start = saved.off as usize;
+                        bc.ops.copy_within(start..start + saved.len as usize, 3000);
+                        bc.index[s].off = 3000;
+                    }
+                }
+                let mut cpu = init.clone();
+                let run = unsafe {
+                    bc.loops
+                        .run_split(&mut cpu, &bc.index, &bc.ops, head, epoch, 1024)
+                };
+                assert!(run.is_none());
+                assert_eq!(cpu.gpr, init.gpr);
+                bc.index[s] = saved;
+            }
+        }
+    }
+}

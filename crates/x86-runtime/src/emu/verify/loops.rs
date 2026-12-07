@@ -6,7 +6,7 @@ use super::*;
 use crate::emu::{avx512, fast::loops::Plans, BLK_MAX_INSNS};
 
 /// Decode a straight-line loop within its mapped section. The verifier
-/// admits two blocks. The timing harness also needs a single linked JIT
+/// admits up to three blocks. The timing harness also needs a single linked JIT
 /// and AOT block, so it supplies the normal decoder limit.
 fn decode_loop(pe: &MappedPe, ip: u64, insns: &mut Vec<Instruction>, max: usize) -> bool {
     insns.clear();
