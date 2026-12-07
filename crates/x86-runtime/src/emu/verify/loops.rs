@@ -504,4 +504,6 @@ pub(super) fn verify(
 #[cfg(test)]
 mod bench;
 #[cfg(test)]
+mod links;
+#[cfg(test)]
 mod prefixes;

@@ -15,7 +15,7 @@ from loop_fixtures import SUITES, body, cases, float_bytes, payload_bytes, windo
 import sqlite_fixture
 import zstd_fixture
 from summarize_nojit import combine
-from verify_pe_loops import parse_loops, parse_prefixes
+from verify_pe_loops import parse_links, parse_loops, parse_prefixes
 
 
 class TimingPackets(unittest.TestCase):
@@ -367,6 +367,18 @@ class DifferentialReports(unittest.TestCase):
                     line.replace("skipped=8", "skipped=7") + success):
             with self.assertRaises(RuntimeError):
                 parse_prefixes(log, 0)
+
+    def test_links_distinguish_completed_transfers_guard_exits_and_skips(self):
+        line = ("links heads=4 table=5 rust=2 guard=3 partial=7 refused=4 "
+                "unsafe_mem=1 unsupported=1\n")
+        success = "test result: ok. 1 passed; 0 failed\n"
+        self.assertEqual(parse_links(line + success, 0)["table"], 5)
+        for log, status in ((line, 0), (line + success, 1), (2 * line + success, 0),
+                            (line + 2 * success, 0), (line.replace("partial=7", "partial=8") + success, 0),
+                            (line.replace("guard=3", "guard=4") + success, 0),
+                            (line.replace("table=5", "table=4") + success, 0)):
+            with self.assertRaises(RuntimeError):
+                parse_links(log, status)
 
 
 if __name__ == "__main__":

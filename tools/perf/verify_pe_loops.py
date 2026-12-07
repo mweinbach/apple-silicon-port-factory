@@ -20,6 +20,7 @@ from bench_nojit import digest, require
 from bench_pe_loops import TARGET, build
 
 PREFIX_TEST = "emu::verify::loops::prefixes::verify_pe_prefixes"
+LINK_TEST = "emu::verify::loops::links::verify_pe_links"
 COUNTS = ("discovered_blocks", "loop_heads", "loop_candidates", "blocks_tested", "trials_executed",
           "loop_iterations", "loop_multi_trip_trials", "loop_declined", "trials_skipped_mem",
           "trials_skipped_unsup", "loop_mismatches")
@@ -67,7 +68,21 @@ def parse_prefixes(log, status):
     return dict(sampled=sampled, scalar=scalar, vector=vector, partial=partial, skipped=skipped)
 
 
-def verify(pair, root, verifier, tests, trials):
+def parse_links(log, status):
+    keys = ("heads", "table", "rust", "guard", "partial", "refused", "unsafe_mem", "unsupported")
+    pattern = "links " + " ".join(rf"{k}=(\d+)" for k in keys) + "$"
+    rows = re.findall(pattern, log, re.MULTILINE)
+    require(status == 0 and log.count("test result: ok. 1 passed") == 1
+            and len(rows) == log.count("links heads=") == 1, "link test failed or missing")
+    data = dict(zip(keys, map(int, rows[0])))
+    completed = data["table"] + data["rust"]
+    skipped = data["refused"] + data["unsafe_mem"] + data["unsupported"]
+    require(data["partial"] <= completed and 4 * data["heads"] == completed + data["guard"] + skipped,
+            "inconsistent link coverage")
+    return data
+
+
+def verify(pair, root, verifier, tests, trials, check_links):
     i, (pe, sha) = pair
     dest = root / f"module-{i:03}"
     dest.mkdir()
@@ -83,11 +98,18 @@ def verify(pair, root, verifier, tests, trials):
     with (dest / "prefixes.log").open("w") as out:
         result = subprocess.run(cmd, stdout=out, stderr=subprocess.STDOUT, env=env, timeout=900)
     prefixes = parse_prefixes((dest / "prefixes.log").read_text(), result.returncode)
+    row = dict(module=dest.name, sha256=sha, loops=loops, prefixes=prefixes)
+    if check_links:
+        cmd = [tests, "--exact", LINK_TEST, "--ignored", "--nocapture", "--test-threads=1"]
+        with (dest / "links.log").open("w") as out:
+            result = subprocess.run(cmd, stdout=out, stderr=subprocess.STDOUT, env=env, timeout=900)
+        row["links"] = parse_links((dest / "links.log").read_text(), result.returncode)
     require(digest(pe) == sha, f"{dest.name} changed during verification")
     count = loops["trials_executed"] or "no coverage"
-    print(f"{dest.name} loop trials {count}, prefix trials {prefixes['scalar'] + prefixes['vector']}",
+    suffix = f", ARM64 links {row['links']['table']}" if check_links else ""
+    print(f"{dest.name} loop trials {count}, prefix trials {prefixes['scalar'] + prefixes['vector']}{suffix}",
           flush=True)
-    return dict(module=dest.name, sha256=sha, loops=loops, prefixes=prefixes)
+    return row
 
 
 def main():
@@ -98,6 +120,8 @@ def main():
     parser.add_argument("--out-root", type=Path, default=Path("out/pe-loop-checks"))
     parser.add_argument("--trials", type=int, default=4, help="loop trials per candidate, prefixes always use four")
     parser.add_argument("--jobs", type=int, default=1, help="concurrent modules, four verifier threads each")
+    parser.add_argument("--links", action="store_true",
+                        help="also check direct transfers between decoded prefixes, four trials per head")
     args = parser.parse_args()
     if args.jobs < 1 or args.trials < 1:
         parser.error("jobs and trials must be positive")
@@ -110,11 +134,12 @@ def main():
     tests = build(root)
     hashes = dict(verifier=digest(verifier), tests=digest(tests))
     with ThreadPoolExecutor(max_workers=args.jobs) as workers:
-        pending = [workers.submit(verify, pair, root, verifier, tests, args.trials) for pair in enumerate(files)]
+        pending = [workers.submit(verify, pair, root, verifier, tests, args.trials, args.links)
+                   for pair in enumerate(files)]
         modules = [p.result() for p in pending]
     require(hashes == dict(verifier=digest(verifier), tests=digest(tests)), "host binary changed")
     totals = dict(modules=len(files), modules_with_loops=sum(bool(m["loops"]["trials_executed"]) for m in modules))
-    for key in ("loops", "prefixes"):
+    for key in (("loops", "prefixes", "links") if args.links else ("loops", "prefixes")):
         combined = Counter()
         for module in modules:
             combined.update(module[key])
@@ -123,6 +148,8 @@ def main():
     (root / "results.json").write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(totals, indent=2))
     require(totals["modules_with_loops"], "no executable loop trials in this set")
+    if args.links:
+        require(totals["links"]["table"] > 0, "no ARM64 table links executed in this set")
 
 
 if __name__ == "__main__":
