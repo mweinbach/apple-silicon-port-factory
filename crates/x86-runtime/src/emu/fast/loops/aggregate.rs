@@ -267,24 +267,22 @@ impl Aggregate {
     #[inline(always)]
     unsafe fn reduce<const W: u32>(&self, cpu: &mut Cpu, first: usize, count: u32) {
         let bytes = W as usize / 8;
-        let addresses = (0..count as usize).map(|i| first + i * bytes);
+        let count = count as usize;
         // Consecutive elements have the same alignment, including when
         // the first one starts at a non-native offset in a packed record.
         if first % bytes == 0 {
-            self.combine(
-                cpu,
-                addresses.map(|p| unsafe { mem::load_acq_aligned(p, W) }),
-            );
+            self.combine(cpu, count, |i| unsafe {
+                mem::load_acq_aligned(first + i * bytes, W)
+            });
         } else {
-            self.combine(
-                cpu,
-                addresses.map(|p| unsafe { mem::load_acq_misaligned(p, W) }),
-            );
+            self.combine(cpu, count, |i| unsafe {
+                mem::load_acq_misaligned(first + i * bytes, W)
+            });
         }
     }
 
     #[inline(always)]
-    fn combine(&self, cpu: &mut Cpu, mut words: impl ExactSizeIterator<Item = u64>) {
+    fn combine(&self, cpu: &mut Cpu, count: usize, load: impl Fn(usize) -> u64) {
         let Lane {
             source,
             dest,
@@ -299,14 +297,19 @@ impl Aggregate {
                 // truncations to the architectural register writes.
                 let mut sum = cpu.rget(source, width);
                 let mut total = initial;
-                let prefix = words.len() - self.writes.len();
-                for value in words.by_ref().take(prefix) {
+                // The last iteration's write list has no more entries
+                // than one unrolled trip. Split the bounds before the hot
+                // loop so it needs only one exit test per input.
+                let prefix = count - self.writes.len();
+                for i in 0..prefix {
+                    let value = load(i);
                     sum = sum.wrapping_add(value);
                     total = total.wrapping_add(sum);
                 }
                 // Retain all outputs of the final unrolled iteration,
                 // including unused load temporaries and their ABI widths.
-                for (write, value) in self.writes.iter().zip(words) {
+                for (i, write) in self.writes.iter().enumerate() {
+                    let value = load(prefix + i);
                     cpu.rset(write.load, write.width, value);
                     sum = sum.wrapping_add(value);
                     total = total.wrapping_add(sum);
@@ -318,7 +321,8 @@ impl Aggregate {
             Op::Select { flip, inclusive } => {
                 let mut last = 0;
                 let mut best = 0;
-                for value in words {
+                for i in 0..count {
+                    let value = load(i);
                     last = value;
                     best = best.max(value ^ flip);
                 }
