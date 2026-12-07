@@ -171,3 +171,137 @@ impl Predicate {
         n
     }
 }
+
+/// A conditional running counter followed by a signed or unsigned extremum.
+/// Prove each unrolled stage uses the same condition, reset and accumulator.
+pub(super) struct Runs {
+    addr: Address,
+    step: Step,
+    stop: Stop,
+    test: Test,
+    input: u8,
+    state: u8,
+    best: u8,
+    reset: u8,
+    delta: u32,
+    unroll: u32,
+    signed: bool,
+    maximum: bool,
+}
+
+impl Runs {
+    pub(super) fn compile(body: &[FastOp], cc: u8) -> Option<Self> {
+        let [ops @ .., update, end] = body else {
+            return None;
+        };
+        let step = Step::parse(update)?;
+        let stop = Stop::parse(end, cc, step)?;
+        let [load, change, cmp, select, compare, record, ..] = ops else {
+            return None;
+        };
+        let (input, state, best) = (load.r0, change.r0, record.r0);
+        let mutable = [input, state, best, step.reg];
+        let reversed = cmp.r1 == input;
+        let threshold = if reversed { cmp.r0 } else { cmp.r1 };
+        let reset = select.r1;
+        let addr = Address::new(load)?;
+        let unroll = (ops.len() / 6) as u32;
+        if ops.len() % 6 != 0
+            || !distinct(&mutable)
+            || mutable.contains(&stop.other())
+            || [threshold, reset]
+                .iter()
+                .any(|&r| r >= 16 || mutable.contains(&r) || stop.changed(r))
+            || [input, state, best].iter().any(|&r| addr.scale(r) != 0)
+            || stop.changed(addr.base)
+            || stop.changed(addr.index)
+            || addr.scale(step.reg) * step.delta != u64::from(unroll)
+            || load.kind != K_MOVZX_RM
+            || load.x & 63 != 8
+            || cmp.kind != K_ALU_RR
+            || cmp.x != A_CMP
+            || (!reversed && cmp.r0 != input)
+            || select.kind != K_CMOV_RR
+            || select.r0 != state
+            || !matches!(select.x, 3..=8 | 13..=16)
+            || compare.kind != K_ALU_RR
+            || compare.x != A_CMP
+            || ![(state, best), (best, state)].contains(&(compare.r0, compare.r1))
+            || record.kind != K_CMOV_RR
+            || record.r1 != state
+            || !matches!(record.x, 3 | 4 | 7 | 8 | 13..=16)
+        {
+            return None;
+        }
+        let delta = match change.kind {
+            K_INC_R => 1,
+            K_DEC_R => u32::MAX,
+            K_ALU_RI if change.x == A_ADD => change.imm as u32,
+            K_ALU_RI if change.x == A_SUB => (change.imm as u32).wrapping_neg(),
+            _ => return None,
+        };
+        for (i, stage) in ops.chunks_exact(6).enumerate() {
+            if !Address::new(&stage[0])?.follows(&addr, i as u64) {
+                return None;
+            }
+            for (actual, pattern) in stage.iter().zip(ops) {
+                if actual.w != 32
+                    || (actual.kind, actual.x, actual.r0, actual.r1, actual.imm)
+                        != (pattern.kind, pattern.x, pattern.r0, pattern.r1, pattern.imm)
+                {
+                    return None;
+                }
+            }
+        }
+        Some(Self {
+            addr,
+            step,
+            stop,
+            input,
+            state,
+            best,
+            reset,
+            delta,
+            unroll,
+            test: Test {
+                cc: select.x,
+                threshold,
+                reversed,
+            },
+            signed: record.x >= 13,
+            // On a tie either value is identical, including the 32-bit write.
+            maximum: matches!(record.x, 4 | 8 | 14 | 16) ^ (compare.r0 == best),
+        })
+    }
+
+    pub(super) unsafe fn run(&self, cpu: &mut Cpu, limit: u32) -> u32 {
+        let n = self.stop.trips(cpu, self.step, limit);
+        let start = self.addr.at(cpu);
+        let len = (n * self.unroll) as usize;
+        if n == 0 || !is_valid_guest_range(start, len) {
+            return 0;
+        }
+        let (bias, bound, invert) = self.test.bind(cpu);
+        let reset = cpu.rget(self.reset, 32) as u32;
+        let mut value = cpu.rget(self.state, 32) as u32;
+        // Transform each ordering to an unsigned maximum.
+        let order =
+            (if self.signed { 1 << 31 } else { 0 }) ^ (if self.maximum { 0 } else { u32::MAX });
+        let mut best = cpu.rget(self.best, 32) as u32 ^ order;
+        let mut last = 0;
+        for i in 0..len {
+            last = unsafe { mem::load_acq_aligned(start as usize + i, 8) };
+            value = if (last.wrapping_add(bias) < bound) ^ invert {
+                reset
+            } else {
+                value.wrapping_add(self.delta)
+            };
+            best = best.max(value ^ order);
+        }
+        cpu.rset(self.input, 32, last);
+        cpu.rset(self.state, 32, u64::from(value));
+        cpu.rset(self.best, 32, u64::from(best ^ order));
+        self.stop.finish(cpu, self.step, n);
+        n
+    }
+}

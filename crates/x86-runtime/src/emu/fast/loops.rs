@@ -211,6 +211,7 @@ kernels! {
     Nodes(nodes::Nodes) => NODES("nodes");
     Masks(masks::Masks) => MASKS("masks") heap split;
     Predicate(predicate::Predicate) => PREDICATE("predicate");
+    Runs(predicate::Runs) => RUNS("runs");
     Product(product::Product) => PRODUCT("product") heap;
     Aggregate(aggregate::Aggregate) => AGGREGATE("aggregate");
     Poll(scan::Poll) => POLL("poll");
