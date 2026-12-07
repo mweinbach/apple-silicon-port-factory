@@ -722,3 +722,72 @@ fn repeated_vector_stores_preserve_width_gaps_order_and_duplicate_destinations()
         }
     });
 }
+
+#[test]
+fn independent_reductions_consume_each_shared_load_once_per_result() {
+    with_upper_state(|mut cpu| {
+        for flavor in 0..3 {
+            let ops = assemble(|a| {
+                let mut top = a.create_label();
+                a.set_label(&mut top).unwrap();
+                for (r, d) in [(xmm4, 0), (xmm5, 16), (xmm6, 32), (xmm7, 48)] {
+                    if flavor == 2 {
+                        a.vmovdqu(r, xmmword_ptr(rcx + rdx + d)).unwrap();
+                    } else {
+                        a.movdqu(r, xmmword_ptr(rcx + rdx + d)).unwrap();
+                    }
+                }
+                for (min, max, src) in [
+                    (xmm1, xmm0, xmm4),
+                    (xmm3, xmm2, xmm5),
+                    (xmm1, xmm0, xmm6),
+                    (xmm3, xmm2, xmm7),
+                ] {
+                    match flavor {
+                        0 => {
+                            a.pminud(min, src).unwrap();
+                            a.pmaxud(max, src).unwrap();
+                        }
+                        1 => {
+                            a.paddb(min, src).unwrap();
+                            a.pxor(max, src).unwrap();
+                        }
+                        _ => {
+                            a.vpmaxud(min, src, min).unwrap();
+                            a.vpminud(max, max, src).unwrap();
+                        }
+                    }
+                }
+                a.add(rdx, 64).unwrap();
+                a.cmp(rdx, 1024).unwrap();
+                a.jne(top).unwrap();
+            });
+            assert!(matches!(Kernel::compile(&ops), Some(Kernel::Packed(_))));
+            let mut bytes: [u8; 1088] = core::array::from_fn(|i| (i ^ (i >> 2) ^ (i * 99)) as u8);
+            for skew in [0, 1, 2, 3, 9, 15] {
+                cpu.gpr[1] = bytes.as_ptr() as u64 + skew;
+                cpu.gpr[2] = 0;
+                for limit in [0, 1, 2, 9, 15, 16, 19] {
+                    compare(&ops, &cpu, limit, &mut bytes);
+                }
+            }
+            if flavor == 0 {
+                for change in 0..6 {
+                    let mut bad = ops.clone();
+                    match change {
+                        0 => bad[4].r1 = 7,
+                        1 => bad[5].r1 = 6,
+                        2 => bad[6].x = VI_PSUBD,
+                        3 => bad[7].x = VI_PMAXSW,
+                        4 => {
+                            bad.remove(10);
+                            bad.remove(6);
+                        }
+                        _ => bad[11].imm = 1 << 8,
+                    }
+                    assert!(Kernel::compile(&bad).is_none(), "change {change}");
+                }
+            }
+        }
+    });
+}

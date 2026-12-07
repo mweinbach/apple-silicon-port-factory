@@ -11,17 +11,23 @@ use crate::emu::simd_kernels as sk;
 struct Value {
     origin: u16,
     inputs: u64,
+    kind: Option<Binary>,
 }
 
 impl Value {
-    fn combine(self, rhs: Self) -> Option<Self> {
+    fn combine(self, rhs: Self, kind: Binary) -> Option<Self> {
         // Bitsets represent terms with multiplicity one, including for XOR.
-        if self.origin & rhs.origin != 0 || self.inputs & rhs.inputs != 0 {
+        if self.origin & rhs.origin != 0
+            || self.inputs & rhs.inputs != 0
+            || self.kind.is_some_and(|k| k != kind)
+            || rhs.kind.is_some_and(|k| k != kind)
+        {
             return None;
         }
         Some(Self {
             origin: self.origin | rhs.origin,
             inputs: self.inputs | rhs.inputs,
+            kind: Some(kind),
         })
     }
 }
@@ -147,6 +153,7 @@ pub(super) struct Packed {
     mode: u8,
     loads: u32,
     regs: [u8; 4],
+    second: Option<(Binary, [u8; 4])>,
     count: u32,
     tail: Box<[FastOp]>,
 }
@@ -162,10 +169,10 @@ impl Packed {
         if mode > VM_V256 || !cursor.valid_address(addr) {
             return None;
         }
-        let kind = arithmetic.iter().find_map(Binary::parse)?;
         let mut regs: [Value; 16] = core::array::from_fn(|r| Value {
             origin: 1 << r,
             inputs: 0,
+            kind: None,
         });
         let (mut loads, mut writes, mut live) = (0u32, 0u16, 0u16);
         for op in arithmetic {
@@ -190,20 +197,24 @@ impl Packed {
                 Value {
                     origin: 0,
                     inputs: 1 << (loads - 1),
+                    kind: None,
                 }
             };
             let value = if op.kind == K_PMOVX || op.kind == K_VSHUF_RM && op.x & 63 == VS_MOV {
                 src
-            } else if Binary::parse(op)? == kind {
-                read(((op.imm >> 8) & 15) as u8)?.combine(src)?
             } else {
-                return None;
+                read(((op.imm >> 8) & 15) as u8)?.combine(src, Binary::parse(op)?)?
             };
             writes |= 1 << op.r0;
             regs[op.r0 as usize] = value;
         }
         let carry = live & writes;
-        let count = carry.count_ones();
+        let kind = regs.get(carry.trailing_zeros() as usize)?.kind?;
+        let count = regs
+            .iter()
+            .enumerate()
+            .filter(|(r, v)| carry & (1 << r) != 0 && v.kind == Some(kind))
+            .count() as u32;
         if !matches!(count, 1 | 2 | 4)
             || loads % count != 0
             || addr.scale(step.reg) * step.delta != u64::from(loads) * u64::from(input.bytes)
@@ -212,12 +223,25 @@ impl Packed {
         }
         // Prove that a round-robin pass consumes every term in each output
         // once and sends it back to the same register across the backedge.
-        let mut order = [RNONE; 4];
+        let mut primary = [RNONE; 4];
+        let mut second = None;
         for (r, value) in regs
             .iter()
             .enumerate()
             .filter(|(r, _)| carry & (1 << r) != 0)
         {
+            // A second operation on the same loads (for example min and
+            // max) must independently cover exactly the same input stream.
+            let k = value.kind?;
+            let order = if k == kind {
+                &mut primary
+            } else {
+                let (other, order) = second.get_or_insert((k, [RNONE; 4]));
+                if k != *other || mode == VM_V256 || input.extend.is_some() {
+                    return None;
+                }
+                order
+            };
             let lane = value.inputs.trailing_zeros();
             if value.origin != 1 << r || lane >= count || order[lane as usize] != RNONE {
                 return None;
@@ -230,6 +254,9 @@ impl Packed {
             }
             order[lane as usize] = r as u8;
         }
+        if second.is_some_and(|(_, order)| order[..count as usize].contains(&RNONE)) {
+            return None;
+        }
         Some(Self {
             addr,
             cursor,
@@ -237,7 +264,8 @@ impl Packed {
             input,
             mode,
             loads,
-            regs: order,
+            regs: primary,
+            second,
             count,
             // With no temporary destinations, the reduced accumulators
             // already describe every architectural vector write. Avoid a
@@ -287,6 +315,33 @@ impl Packed {
     }
 
     unsafe fn reduce<const N: usize>(&self, cpu: &mut Cpu, p: usize, groups: u32) {
+        if let Some((other, regs)) = self.second {
+            let mut a: [u128; N] = core::array::from_fn(|i| cpu.xmm[self.regs[i] as usize]);
+            let mut b: [u128; N] = core::array::from_fn(|i| cpu.xmm[regs[i] as usize]);
+            let mut reduce = |first: Binary, second: Binary| {
+                let mut p = p;
+                for _ in 0..groups {
+                    for i in 0..N {
+                        let v = unsafe { mem::load128_acq(p) };
+                        p += 16;
+                        a[i] = first.combine(a[i], v);
+                        b[i] = second.combine(b[i], v);
+                    }
+                }
+            };
+            // Keep the hot min/max pair free of per-element opcode dispatch.
+            use Binary::Int;
+            match (self.kind, other) {
+                (Int(VI_PMINUD), Int(VI_PMAXUD)) => reduce(Int(VI_PMINUD), Int(VI_PMAXUD)),
+                (Int(VI_PMAXUD), Int(VI_PMINUD)) => reduce(Int(VI_PMAXUD), Int(VI_PMINUD)),
+                (first, second) => reduce(first, second),
+            }
+            for i in 0..N {
+                vector::put(cpu, self.regs[i], self.mode, a[i], 0);
+                vector::put(cpu, regs[i], self.mode, b[i], 0);
+            }
+            return;
+        }
         let wide = self.mode == VM_V256;
         let mut sums: [(u128, u128); N] = core::array::from_fn(|i| {
             let r = usize::from(self.regs[i]);
