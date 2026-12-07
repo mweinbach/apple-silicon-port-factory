@@ -7,8 +7,36 @@ use super::*;
 use crate::emu::{fast::loops, interp::test_loop_burst, jit_tests::arena_alloc};
 
 const TRIPS: u32 = 256;
-const SAMPLES: usize = 21;
+// A closed-form loop can finish in less than a host clock tick. Use
+// the median of seven sums of nine timings. Resets and state comparisons
+// stay outside the timer for every individual run, including zero ticks.
+const GROUPS: usize = 7;
+const PER_GROUP: usize = 9;
+const SAMPLES: usize = GROUPS * PER_GROUP;
 const MODES: [&str; 4] = ["fast", "loops", "jit", "aot"];
+
+fn ns_per_trip(times: &[u64]) -> f64 {
+    assert_eq!(times.len(), SAMPLES);
+    let mut totals: [u64; GROUPS] =
+        core::array::from_fn(|i| times[i * PER_GROUP..(i + 1) * PER_GROUP].iter().sum());
+    totals.sort_unstable();
+    let ns = totals[GROUPS / 2];
+    assert!(ns > 0, "fragment timing below clock resolution");
+    ns as f64 / (PER_GROUP as f64 * f64::from(TRIPS))
+}
+
+#[test]
+fn sub_tick_timings_include_zeroes_and_resist_outliers() {
+    let mut samples = [0u64; SAMPLES];
+    for group in samples.chunks_exact_mut(PER_GROUP) {
+        group[..3].copy_from_slice(&[41, 42, 42]);
+    }
+    samples[0] = 1_000_000;
+    assert_eq!(
+        ns_per_trip(&samples),
+        125.0 / (PER_GROUP as f64 * f64::from(TRIPS))
+    );
+}
 
 fn set_end(sb: &mut Sandbox, cpu: &mut Cpu, ins: &Instruction, value: u64) -> Option<()> {
     match ins.op1_kind() {
@@ -273,10 +301,7 @@ impl Bench {
                 }
             }
         }
-        Some(times.map(|mut v| {
-            v.sort_unstable();
-            v[SAMPLES / 2] as f64 / f64::from(TRIPS)
-        }))
+        Some(times.map(|v| ns_per_trip(&v)))
     }
 }
 
