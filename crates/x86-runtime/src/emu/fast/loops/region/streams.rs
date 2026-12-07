@@ -1,4 +1,4 @@
-//! Unrolled, interleaved table decoders. Each lane consumes the high
+//! Unrolled, interleaved table decoders. The fixed-width path consumes the high
 //! bits of a register, shifts by CL from the loaded word, and emits CH.
 //! Keep the actual table reads and byte stores in program order, including
 //! when an output aliases a later input. The final compare kills all flags
@@ -6,13 +6,19 @@
 
 use super::*;
 
+mod projected;
+
 pub(in crate::emu) const TAG: u8 = prefix::FIRST - 1;
-const BLOCKS: usize = 4;
+const BLOCKS: usize = 6;
+const SITES: usize = 4;
 const _: () = assert!(BLOCKS * BLK_MAX_INSNS <= u8::MAX as usize);
 const LANES: usize = 4;
 const _: () = {
     assert!(TAG > scalar::LAST);
-    assert!(SLOT_BYTES * MAX_PLANS + core::mem::size_of::<Cache>() <= TABLE_BYTES);
+    assert!(
+        SLOT_BYTES * MAX_PLANS + core::mem::size_of::<Cache>() + SITES * projected::MAX_BYTES
+            <= TABLE_BYTES
+    );
 };
 
 fn copy(op: &FastOp) -> bool {
@@ -50,7 +56,8 @@ pub(in crate::emu) fn candidate(ops: &[FastOp]) -> bool {
     }
     let start = ops.iter().take(8).take_while(|op| copy(op)).count();
     let body = &ops[start..];
-    lookup(body) && output(&body[4]) && lookup(&body[5..]) && output(&body[9])
+    (lookup(body) && output(&body[4]) && lookup(&body[5..]) && output(&body[9]))
+        || projected::candidate(ops)
 }
 
 #[derive(Clone, Copy, Default)]
@@ -93,27 +100,7 @@ impl Recipe {
         Some(ops)
     }
 
-    #[cold]
-    fn compile(parts: &[&[FastOp]]) -> Option<Self> {
-        let mut joined = [FastOp::default(); BLOCKS * BLK_MAX_INSNS];
-        let mut n = 0;
-        for part in parts {
-            joined.get_mut(n..n + part.len())?.copy_from_slice(part);
-            n += part.len();
-        }
-        let [body @ .., test, branch] = &joined[..n] else {
-            return None;
-        };
-        if !matches!(test.kind, K_CMPJ_RR | K_CMPJ_RI)
-            || !matches!(test.x, A_TEST | A_CMP)
-            || !matches!(test.w, 8 | 16 | 32 | 64)
-            || test.r0 >= 16
-            || (test.kind == K_CMPJ_RR && test.r1 >= 16)
-            || branch.kind != K_JCC
-        {
-            return None;
-        }
-        let mut body = body;
+    fn compile(mut body: &[FastOp]) -> Option<Self> {
         let mut recipe = Self::default();
         let mut sources: [u8; 16] = core::array::from_fn(|i| i as u8);
         let mut live = 0u16;
@@ -224,6 +211,38 @@ impl Recipe {
     }
 }
 
+enum Plan {
+    Fixed(Recipe),
+    Projected(projected::Program),
+}
+
+impl Plan {
+    #[cold]
+    fn compile(parts: &[&[FastOp]]) -> Option<Self> {
+        let mut joined = [FastOp::default(); BLOCKS * BLK_MAX_INSNS];
+        let mut n = 0;
+        for part in parts {
+            joined.get_mut(n..n + part.len())?.copy_from_slice(part);
+            n += part.len();
+        }
+        let [body @ .., test, branch] = &joined[..n] else {
+            return None;
+        };
+        if !matches!(test.kind, K_CMPJ_RR | K_CMPJ_RI)
+            || !matches!(test.x, A_TEST | A_CMP)
+            || !matches!(test.w, 8 | 16 | 32 | 64)
+            || test.r0 >= 16
+            || (test.kind == K_CMPJ_RR && test.r1 >= 16)
+            || branch.kind != K_JCC
+        {
+            return None;
+        }
+        Recipe::compile(body)
+            .map(Self::Fixed)
+            .or_else(|| projected::Program::compile(body).map(Self::Projected))
+    }
+}
+
 #[derive(PartialEq, Eq)]
 struct Identity {
     head: u64,
@@ -236,7 +255,7 @@ struct Identity {
 // the other plans. A missing proof always falls back to normal execution.
 #[derive(Default)]
 pub(in crate::emu) struct Cache {
-    entries: [Option<(Identity, Option<Recipe>)>; 4],
+    entries: [Option<(Identity, Option<Plan>)>; SITES],
 }
 
 impl Cache {
@@ -297,23 +316,33 @@ impl Cache {
             ip = next(end);
             i += 1;
         };
-        let entry = &mut self.entries[BlockCache::slot(head) & 3];
+        let entry = &mut self.entries[BlockCache::slot(head) % SITES];
         if !matches!(entry, Some((old, _)) if *old == key) {
-            *entry = Some((key, Recipe::compile(&parts[..=i])));
+            *entry = Some((key, Plan::compile(&parts[..=i])));
         }
         let (key, recipe) = entry.as_ref()?;
         let plan = recipe.as_ref()?;
         unsafe {
-            match plan.count {
-                1 => plan.execute::<1>(cpu),
-                2 => plan.execute::<2>(cpu),
-                3 => plan.execute::<3>(cpu),
-                4 => plan.execute::<4>(cpu),
-                _ => return None,
+            match plan {
+                Plan::Projected(program) => program.execute(cpu, &parts[..=i]),
+                Plan::Fixed(plan) => match plan.count {
+                    1 => plan.execute::<1>(cpu),
+                    2 => plan.execute::<2>(cpu),
+                    3 => plan.execute::<3>(cpu),
+                    4 => plan.execute::<4>(cpu),
+                    _ => return None,
+                },
             }?;
-            let fx = exec(cpu, test);
-            debug_assert!(matches!(fx, Fx::FuseJcc));
         }
+        // Plan::compile admitted only a fused register/immediate CMP or
+        // TEST. All saved registers now hold their architected values.
+        debug_assert!(matches!(test.kind, K_CMPJ_RR | K_CMPJ_RI));
+        let rhs = if test.kind == K_CMPJ_RR {
+            cpu.rget(test.r1, test.w)
+        } else {
+            test.imm
+        };
+        cpu.cmp_or_test(test.x, cpu.rget(test.r0, test.w), rhs, u32::from(test.w));
         Some(progress(
             &STREAMS,
             u32::from(key.len) - 1,

@@ -8,14 +8,17 @@ fn guest(assemble: impl FnOnce(&mut CodeAssembler)) -> u64 {
     let mut a = CodeAssembler::new(64).unwrap();
     assemble(&mut a);
     a.ret().unwrap();
-    let ptr = arena_alloc(1024, 64);
+    // A six-block stream can exceed 512 encoded bytes. Leave a full
+    // decoder window after every possible final instruction boundary.
+    const ALLOC: usize = 2048;
+    let ptr = arena_alloc(ALLOC, 64);
     // The default block encoder may shorten an explicitly near backedge.
     let bytes = a
         .assemble_options(ptr as u64, iced_x86::BlockEncoderOptions::DONT_FIX_BRANCHES)
         .unwrap()
         .inner
         .code_buffer;
-    assert!(bytes.len() < 512);
+    assert!(bytes.len() + BLK_MAX_INSNS * 15 <= ALLOC);
     unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len()) };
     ptr as u64
 }

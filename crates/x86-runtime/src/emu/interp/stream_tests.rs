@@ -35,6 +35,10 @@ fn warm(lanes: usize, rounds: i32, near: bool) -> (Box<BlockCache>, Vec<usize>, 
         a.nop().unwrap();
         a.set_label(&mut exit).unwrap();
     });
+    warm_head(head)
+}
+
+fn warm_head(head: u64) -> (Box<BlockCache>, Vec<usize>, u32, u32) {
     let mut bc = Box::new(BlockCache::new());
     let epoch = bc.sync_fast_gen(loops::MODE_BIT);
     let mut slots = Vec::new();
@@ -83,6 +87,59 @@ fn input(base: u64, alias: bool) -> Cpu {
     cpu
 }
 
+fn check_cuts<T: Copy + Eq + core::fmt::Debug>(
+    bc: &mut BlockCache,
+    init: &Cpu,
+    epoch: u32,
+    full: u32,
+    words: &mut [T],
+) {
+    let first = BlockCache::slot(init.rip);
+    let e = bc.index[first];
+    let saved = words.to_vec();
+    for budget in 1..=full + 1 {
+        let mut run = |tag| {
+            words.copy_from_slice(&saved);
+            bc.index[first].burst_tag = tag;
+            let mut cpu = init.clone();
+            TEST_INTERP_BURST_CHAINS.with(|c| c.set(0));
+            loops::EXECUTED.with(|c| c.set(0));
+            let exit = unsafe {
+                interp_burst(
+                    &mut cpu,
+                    &mut *bc,
+                    first,
+                    e.off as usize,
+                    e.len as usize,
+                    epoch,
+                    budget,
+                )
+            };
+            let fx = match exit.fx {
+                fast::Fx::Done => None,
+                fast::Fx::JccNear(t) => Some(t),
+                _ => panic!("unexpected stream exit"),
+            };
+            (
+                (exit.steps, exit.last_ip, exit.next_off, exit.next_left, fx),
+                (cpu.gpr, cpu.last_bits, cpu.rflags(), cpu.pfv, cpu.rip),
+                TEST_INTERP_BURST_CHAINS.with(|c| c.get()),
+                words.to_vec(),
+            )
+        };
+        assert_eq!(run(0), run(streams::TAG), "length={full} budget={budget}");
+        let accelerated = loops::EXECUTED.with(|c| c.get());
+        assert_eq!(
+            accelerated,
+            if budget >= full {
+                u64::from(full - 1)
+            } else {
+                0
+            }
+        );
+    }
+}
+
 #[test]
 fn interleaved_streams_match_all_cuts_lane_counts_aliases_and_shift_widths() {
     for (lanes, rounds) in [(1, 7), (2, 5), (3, 6), (4, 5), (4, 6)] {
@@ -106,53 +163,10 @@ fn interleaved_streams_match_all_cuts_lane_counts_aliases_and_shift_widths() {
                 if count == 64 {
                     init.gpr[8] = if near { 3 } else { 0 };
                 }
-                for budget in 1..=full + 1 {
-                    let mut run = |tag| {
-                        for (i, word) in words.iter_mut().enumerate() {
-                            *word = ((i as u16 * 37 + 19) << 8) | count;
-                        }
-                        bc.index[first].burst_tag = tag;
-                        let mut cpu = init.clone();
-                        TEST_INTERP_BURST_CHAINS.with(|c| c.set(0));
-                        loops::EXECUTED.with(|c| c.set(0));
-                        let exit = unsafe {
-                            interp_burst(
-                                &mut cpu,
-                                &mut *bc,
-                                first,
-                                e.off as usize,
-                                e.len as usize,
-                                epoch,
-                                budget,
-                            )
-                        };
-                        let fx = match exit.fx {
-                            fast::Fx::Done => None,
-                            fast::Fx::JccNear(t) => Some(t),
-                            _ => panic!("unexpected stream exit"),
-                        };
-                        (
-                            (exit.steps, exit.last_ip, exit.next_off, exit.next_left, fx),
-                            (cpu.gpr, cpu.last_bits, cpu.rflags(), cpu.pfv, cpu.rip),
-                            TEST_INTERP_BURST_CHAINS.with(|c| c.get()),
-                            words,
-                        )
-                    };
-                    assert_eq!(
-                        run(0),
-                        run(streams::TAG),
-                        "lanes={lanes} rounds={rounds} budget={budget}"
-                    );
-                    let accelerated = loops::EXECUTED.with(|c| c.get());
-                    assert_eq!(
-                        accelerated,
-                        if budget >= full {
-                            u64::from(full - 1)
-                        } else {
-                            0
-                        }
-                    );
+                for (i, word) in words.iter_mut().enumerate() {
+                    *word = ((i as u16 * 37 + 19) << 8) | count;
                 }
+                check_cuts(&mut bc, &init, epoch, full, &mut words);
             }
         }
     }
@@ -299,5 +313,214 @@ fn interleaved_streams_reject_unproved_dataflow_and_keep_the_original_memory_ord
         assert_eq!(got.rflags(), original.rflags());
         assert_eq!(data, saved);
         bc.ops[raw + at] = old;
+    }
+}
+
+fn projected(groups: usize, indirect: bool) -> (Box<BlockCache>, Vec<usize>, u32, u32) {
+    let head = guest(|a| {
+        let mut exit = a.create_label();
+        a.mov(qword_ptr(rbp - 16), r14).unwrap();
+        for i in 0..groups {
+            let stream = [rbx, r10, r11][i % 3];
+            a.mov(rax, stream).unwrap();
+            a.shr(rax, 60).unwrap();
+            a.mov(r8d, dword_ptr(r12 + rax * 4 + 4)).unwrap();
+            a.mov(ecx, r8d).unwrap();
+            a.shr(ecx, 16).unwrap();
+            a.shl(stream, cl).unwrap();
+            a.mov(word_ptr(r14), r8w).unwrap();
+            a.shr(r8d, 24).unwrap();
+            a.lea(r9, ptr(r14 + r8)).unwrap();
+            a.mov(qword_ptr(rbp + 8), r9).unwrap();
+            a.mov(
+                r14,
+                qword_ptr(rbp + if indirect && i + 2 == groups { 24 } else { 8 }),
+            )
+            .unwrap();
+        }
+        a.test(r8d, r8d).unwrap();
+        a.je(exit).unwrap();
+        a.nop().unwrap();
+        a.set_label(&mut exit).unwrap();
+    });
+    warm_head(head)
+}
+
+#[test]
+fn projected_streams_keep_live_values_spills_and_effective_shift_counts_at_every_cut() {
+    for groups in [3, 5, 7, 10, 13, 15] {
+        let (mut bc, slots, epoch, full) = projected(groups, false);
+        assert!((2..=6).contains(&slots.len()));
+        for skew in 0..8 {
+            let mut data: [u32; 1200] = core::array::from_fn(|i| {
+                let count = [0, 1, 63, 64, 65, 127, 128, 255][skew];
+                ((1 + i as u32 % 4) << 24) | (count << 16) | (0xabcd ^ i as u32)
+            });
+            let base = data.as_mut_ptr() as u64;
+            let mut init = input(base, false);
+            init.rip = bc.index[slots[0]].ip;
+            init.gpr[5] = base + 4400 + skew as u64;
+            init.gpr[14] = base + if skew < 4 { 4 } else { 96 } + skew as u64;
+            init.jx.lb_on = u8::from(skew != 7);
+            check_cuts(&mut bc, &init, epoch, full, &mut data);
+        }
+    }
+}
+
+#[test]
+fn projected_streams_resume_after_an_invalid_reloaded_destination_without_repeating_memory() {
+    let (mut bc, slots, epoch, full) = projected(4, true);
+    let mut data = [0x0102_6543u32; 1200];
+    let base = data.as_mut_ptr() as u64;
+    let mut init = input(base, false);
+    init.rip = bc.index[slots[0]].ip;
+    init.gpr[5] = base + 4400;
+    init.gpr[14] = base + 6;
+    // The first store overwrites the upper bits of the first entry,
+    // which would corrupt an attempted second execution of that load.
+    init.gpr[3] = 1;
+    for p in [base + 201, base + 3, 0, u64::MAX, 0x7fff_ffff_ffff] {
+        data.fill(0x0102_6543);
+        data[1106] = p as u32;
+        data[1107] = (p >> 32) as u32;
+        check_cuts(&mut bc, &init, epoch, full, &mut data);
+    }
+}
+
+#[test]
+fn projected_lookup_keeps_old_and_new_values_live_across_intervening_memory() {
+    let head = guest(|a| {
+        let mut exit = a.create_label();
+        a.mov(qword_ptr(rbp - 8), r14).unwrap();
+        for i in 0..9 {
+            a.mov(rax, rbx).unwrap();
+            a.shr(rax, 60).unwrap();
+            a.mov(r8d, dword_ptr(r12 + rax * 4 + 4)).unwrap();
+            a.mov(ecx, r8d).unwrap();
+            a.shr(ecx, if i == 3 { 17 } else { 16 }).unwrap();
+            if i % 2 == 0 {
+                // The code generator may place both the output store and
+                // another consumption of the old stream before the shift.
+                a.mov(word_ptr(r14 + i * 2), r8w).unwrap();
+                a.mov(qword_ptr(rbp + i * 8), rbx).unwrap();
+            } else {
+                a.mov(qword_ptr(rbp + i * 8), r8).unwrap();
+            }
+            a.shl(rbx, cl).unwrap();
+            if i % 2 != 0 {
+                a.mov(word_ptr(r14 + i * 2), r8w).unwrap();
+            }
+            a.mov(r10, rbx).unwrap();
+            a.shr(r10, 51).unwrap();
+            a.shr(r10d, 20).unwrap();
+            a.mov(qword_ptr(rbp + i * 8 + 100), r10).unwrap();
+        }
+        a.cmp(rbx, -1).unwrap();
+        a.jb(exit).unwrap();
+        a.nop().unwrap();
+        a.set_label(&mut exit).unwrap();
+    });
+    let (mut bc, _, epoch, full) = warm_head(head);
+    for skew in 0..8u64 {
+        let mut data: [u32; 192] =
+            core::array::from_fn(|i| (i as u32).wrapping_mul(0x9746_6789) ^ 0x003f_1298);
+        let base = data.as_mut_ptr() as u64;
+        let mut init = input(base, false);
+        init.rip = head;
+        init.gpr[5] = base + 400 + skew;
+        // Include an overlapping table, unaligned stores and a refused
+        // store before the shift. No memory operation may be duplicated.
+        init.gpr[14] = if skew == 7 { 0 } else { base + skew + 4 };
+        check_cuts(&mut bc, &init, epoch, full, &mut data);
+    }
+}
+
+#[test]
+fn projected_streams_decline_bad_ranges_and_unsupported_operand_changes_atomically() {
+    let (mut bc, slots, epoch, full) = projected(5, false);
+    let first = bc.index[slots[0]];
+    let mut data = [0x0101_0081u32; 192];
+    let base = data.as_mut_ptr() as u64;
+    let original = data;
+    let mut init = input(base, false);
+    init.gpr[5] = base + 400;
+    init.gpr[14] = base + 64;
+    let decline = |bc: &mut BlockCache, mut cpu: Cpu| {
+        let before = (cpu.gpr, cpu.last_bits, cpu.rflags(), cpu.rip, cpu.pfv);
+        let result = unsafe {
+            bc.loops
+                .streams
+                .run(&mut cpu, &bc.index, &bc.ops, first.ip, epoch, full)
+        };
+        assert!(result.is_none());
+        assert_eq!(
+            before,
+            (cpu.gpr, cpu.last_bits, cpu.rflags(), cpu.rip, cpu.pfv)
+        );
+        assert_eq!(data, original);
+    };
+    for (r, bad) in [
+        (5, 1),
+        (5, 0x7fff_ffff_fff8),
+        (12, base + 1),
+        (12, 0),
+        (12, 0x7fff_ffff_fff8),
+    ] {
+        let mut cpu = init.clone();
+        cpu.gpr[r] = bad;
+        decline(&mut bc, cpu);
+    }
+    for (edit, at) in [0, 1, 2, 3, 3, 6, 7, 7, 7, 9, 10, 11, 14, 14]
+        .into_iter()
+        .enumerate()
+    {
+        let item = first.off as usize + at;
+        let old = bc.ops[item];
+        let op = &mut bc.ops[item];
+        match edit {
+            0 => op.index = 8,
+            1 => op.r0 = 4,
+            2 => op.imm = 47,
+            3 => op.base = 0x90,
+            4 => op.index = 9,
+            5 => op.w = 32,
+            6 => op.w = 8,
+            7 => op.base = 0x80,
+            8 => op.x = 1 << 6,
+            9 => op.x = 2 << 6,
+            10 => op.base = 9,
+            11 => op.base = 0x90,
+            12 => op.disp += 4,
+            _ => op.base = 7,
+        }
+        bc.loops.clear();
+        decline(&mut bc, init.clone());
+        bc.ops[item] = old;
+    }
+}
+
+#[test]
+fn projected_region_refuses_excess_values_and_excess_blocks_before_effects() {
+    for (groups, blocks) in [(16, 6), (18, 7)] {
+        let (mut bc, slots, epoch, full) = projected(groups, false);
+        assert_eq!(slots.len(), blocks);
+        let head = bc.index[slots[0]].ip;
+        let mut data = [0x0100_9988u32; 192];
+        let saved = data;
+        let base = data.as_mut_ptr() as u64;
+        let mut cpu = input(base, false);
+        cpu.gpr[5] = base + 400;
+        cpu.gpr[14] = base + 64;
+        let original = cpu.clone();
+        let result = unsafe {
+            bc.loops
+                .streams
+                .run(&mut cpu, &bc.index, &bc.ops, head, epoch, full)
+        };
+        assert!(result.is_none());
+        assert_eq!(cpu.gpr, original.gpr);
+        assert_eq!(cpu.last_bits, original.last_bits);
+        assert_eq!(cpu.rflags(), original.rflags());
+        assert_eq!(data, saved);
     }
 }
