@@ -260,7 +260,7 @@ fn usage() -> ! {
            --aot-to-o FILE.aot     convert an existing v5 .aot cache file into an ARM64 Mach-O .o (use with --out FILE.o)\n\
            --out PATH              output path for --aot-to-o\n\
            --static-platform PLAT  Mach-O platform for --emit-static-o / --aot-to-o: ios (default), ios-sim, macos\n\
-           --static-exe-base HEX   exact 64 KiB-aligned guest EXE base for --emit-static-o --static-platform macos\n\
+           --static-exe-base HEX   macOS object build: exact 64 KiB-aligned EXE base, pack movable DLLs after high EXEs\n\
            --aot-max-funcs N       cap discovered PE function roots per module during --prewarm-aot (0 = all)\n\
            --aot-dir DIR           override AOT block-cache directory ($PORT_AOT_DIR / $AW2_DLL_AOT_DIR)\n\
            --aot-pcmap             emit separate opt-in .pcmap sidecar files mapping native AOT PCs to guest ops ($PORT_AOT_PCMAP=1)\n\

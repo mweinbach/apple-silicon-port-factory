@@ -346,6 +346,8 @@ pub struct Loader {
     pub unresolved: Mutex<std::collections::BTreeSet<String>>,
     /// Keep EXE placement across startup and plugin placement until LoadLibrary.
     reserved_aot_slots: Mutex<HashMap<String, ImageReservation>>,
+    /// Next guest address for movable DLLs in an explicit macOS object build.
+    static_layout: OnceLock<Mutex<usize>>,
 }
 
 static LOADER: OnceLock<Loader> = OnceLock::new();
@@ -385,6 +387,7 @@ impl Loader {
             traps: AtomicU32::new(0),
             unresolved: Mutex::new(Default::default()),
             reserved_aot_slots: Mutex::new(HashMap::new()),
+            static_layout: OnceLock::new(),
         }
     }
 }
@@ -517,6 +520,19 @@ enum Placement {
     StaticExe(usize),
 }
 
+fn can_move_for_static_layout(pe: &Pe<'_>) -> Result<bool> {
+    const LARGE_ADDRESS_AWARE: u16 = 0x0020;
+    let h = &pe.headers;
+    if h.relocs_stripped()
+        || h.characteristics & LARGE_ADDRESS_AWARE == 0
+        || h.dll_characteristics & IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE == 0
+    {
+        return Ok(false);
+    }
+    let relocs = pe.relocations()?;
+    Ok(!relocs.is_empty() && relocs.iter().all(|r| r.kind == IMAGE_REL_BASED_DIR64))
+}
+
 fn validate_static_exe(pe: &Pe<'_>, base: usize, size: usize) -> Result<()> {
     let h = &pe.headers;
     if h.is_dll() {
@@ -527,14 +543,8 @@ fn validate_static_exe(pe: &Pe<'_>, base: usize, size: usize) -> Result<()> {
     {
         bail!("invalid --static-exe-base image range 0x{base:x}+0x{size:x}");
     }
-    if base as u64 != h.image_base {
-        if h.relocs_stripped() || h.dll_characteristics & IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE == 0 {
-            bail!("--static-exe-base requires a relocatable DYNAMIC_BASE executable");
-        }
-        let relocs = pe.relocations()?;
-        if relocs.is_empty() || relocs.iter().any(|r| r.kind != IMAGE_REL_BASED_DIR64) {
-            bail!("--static-exe-base requires a nonempty, exclusively DIR64 relocation table");
-        }
+    if base as u64 != h.image_base && !can_move_for_static_layout(pe)? {
+        bail!("--static-exe-base requires a large-address-aware DYNAMIC_BASE executable with DIR64 fixups");
     }
     Ok(())
 }
@@ -1371,6 +1381,19 @@ impl Loader {
         self.load_pe_with_opts(host, norm, win_path, Placement::StaticExe(base), false, &LoadOptions::default())
     }
 
+    fn next_static_dll(&self, pe: &Pe<'_>, size: usize) -> Result<Option<usize>> {
+        let Some(cursor) = self.static_layout.get() else { return Ok(None) };
+        if !pe.headers.is_dll() || !can_move_for_static_layout(pe)? {
+            return Ok(None);
+        }
+        let mut next = cursor.lock().unwrap();
+        let base = (*next + 0xffff) & !0xffff;
+        *next = base.checked_add(size)
+            .filter(|&end| size != 0 && end <= 1 << 47)
+            .ok_or_else(|| anyhow!("static DLL layout exceeds the guest address range"))?;
+        Ok(Some(base))
+    }
+
     /// Discover and map bundled x86-64 PE32+ plugins (`.dll`, `.pyd`, `.node`, `.ocx`)
     /// from `self.game_dir` and any manifest-declared `plugin_dirs` / `bundled_plugins`
     /// so offline `--prewarm-aot` / `--emit-static-o` precompiles them.
@@ -1678,17 +1701,27 @@ impl Loader {
                 (base, false)
             }
             Placement::Preferred(force_base) => {
-                let pref = force_base
-                    .or_else(|| x86_runtime::emu::exec_mem::static_aot_preferred_base(norm))
-                    .or_else(|| x86_runtime::emu::aot_cached_preferred_base(norm, size))
-                    .unwrap_or(h.image_base as usize);
-                (pref, !h.relocs_stripped())
+                let pinned = force_base.or_else(|| x86_runtime::emu::exec_mem::static_aot_preferred_base(norm));
+                if let Some(base) = pinned {
+                    (base, !h.relocs_stripped())
+                } else if let Some(base) = self.next_static_dll(&pe, size)? {
+                    (base, false)
+                } else {
+                    let base = x86_runtime::emu::aot_cached_preferred_base(norm, size)
+                        .unwrap_or(h.image_base as usize);
+                    (base, !h.relocs_stripped())
+                }
             }
         };
         let base = self
             .take_reserved_aot_slot(norm, pref, size)
             .or_else(|| unsafe { map_image_memory(pref, size, may_move) })
             .ok_or_else(|| anyhow!("{norm}: cannot map 0x{size:x} bytes (preferred 0x{pref:x})"))?;
+        if matches!(placement, Placement::StaticExe(_)) && base >= 0x1_8000_0000 {
+            // Keep movable imports near this high macOS image. Large linked
+            // runners and early host allocations can consume the low DLL slots.
+            let _ = self.static_layout.set(Mutex::new(base + size));
+        }
         let img = unsafe { std::slice::from_raw_parts_mut(base as *mut u8, size) };
         // Headers + sections.
         let hdr = (h.size_of_headers as usize).min(data.len()).min(size);
@@ -3567,7 +3600,7 @@ plugin_dirs = ["plugins/py"]
         for addr in [0, target + 1, 1 << 47, usize::MAX] {
             assert!(check(&img, addr).is_err());
         }
-        for (offset, byte) in [(0x80 + 23, 0x20), (0x80 + 22, 0x23), (OPT + 70, 0), (0x949, 0x30)] {
+        for (offset, byte) in [(0x80 + 23, 0x20), (0x80 + 22, 0x23), (0x80 + 22, 0x02), (OPT + 70, 0), (0x949, 0x30)] {
             let mut invalid = img.clone();
             invalid[offset] = byte;
             assert!(check(&invalid, target).is_err(), "offset {offset:x}");
@@ -3575,7 +3608,7 @@ plugin_dirs = ["plugins/py"]
         let root = std::env::temp_dir().join(format!("port-static-exe-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let file = root.join("app.exe");
-        std::fs::write(&file, img).unwrap();
+        std::fs::write(&file, &img).unwrap();
         let l = Loader::new_instance(
             root.clone(), "C:\\Layout".into(), false, port_manifest::DllRoutingTable::default(), false,
         );
@@ -3585,6 +3618,19 @@ plugin_dirs = ["plugins/py"]
         let m = load().unwrap();
         assert_eq!(m.base, target);
         assert_eq!(unsafe { std::ptr::read_unaligned((m.base + 0x3060) as *const u64) }, target as u64 + 0x1000);
+        // Only movable DLLs advance the cursor. Preserve Win64 alignment
+        // even when the previous image ended on a 4 KiB boundary.
+        assert_eq!(l.next_static_dll(&Pe::parse(&img).unwrap(), SIZE).unwrap(), None);
+        img[0x80 + 23] = 0x20;
+        img[OPT + 70] = 0;
+        assert_eq!(l.next_static_dll(&Pe::parse(&img).unwrap(), SIZE).unwrap(), None);
+        img[OPT + 70] = 0x40;
+        let dll = Pe::parse(&img).unwrap();
+        assert_eq!(l.next_static_dll(&dll, SIZE).unwrap(), Some(target + 0x10000));
+        assert_eq!(l.next_static_dll(&dll, 0x14000).unwrap(), Some(target + 0x20000));
+        assert_eq!(l.next_static_dll(&dll, SIZE).unwrap(), Some(target + 0x40000));
+        *l.static_layout.get().unwrap().lock().unwrap() = (1 << 47) - 1;
+        assert!(l.next_static_dll(&dll, SIZE).is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
 
