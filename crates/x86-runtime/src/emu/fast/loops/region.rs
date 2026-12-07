@@ -12,6 +12,21 @@ mod split;
 
 pub(in crate::emu) const TAG: u8 = super::TAG - 1;
 
+/// A caller can enter a loop by falling through a straight-line setup
+/// in the same decoder block. Remember just the instruction boundary.
+/// The burst must find the independently stamped loop at execution time.
+pub(in crate::emu) fn entry_prefix(ops: &[FastOp]) -> Option<u16> {
+    let (branch, body) = ops.split_last()?;
+    if branch.kind != K_JCC || branch.imm <= body.first()?.ip || branch.imm >= branch.ip {
+        return None;
+    }
+    let prefix = body.iter().position(|op| op.ip == branch.imm)?;
+    if body.len() - prefix < 2 || body[..prefix].iter().any(|op| op.kind == K_GENERIC) {
+        return None;
+    }
+    Some(prefix as u16)
+}
+
 pub(in crate::emu) fn candidate(ops: &[FastOp]) -> bool {
     match ops {
         [call] => matches!(call.kind, K_CALL | K_CALL_R),

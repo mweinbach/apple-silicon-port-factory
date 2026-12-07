@@ -42,12 +42,13 @@ mod vector;
 pub(in crate::emu) const MODE_BIT: u64 = 1 << 32;
 pub(in crate::emu) const TAG: u8 = u8::MAX;
 pub(in crate::emu) const SPLIT_TAG: u8 = region::TAG - 1;
+pub(in crate::emu) const ENTRY_TAG: u8 = SPLIT_TAG - 1;
 pub(in crate::emu) const MAX_LOOP_INSNS: usize = 2 * BLK_MAX_INSNS;
 // Bound the auxiliary allocation on worker-heavy games. Round the slot
 // size up so the table can grow geometrically without exceeding the cap.
 const TABLE_BYTES: usize = 256 << 10;
 const MAX_PLANS: usize = TABLE_BYTES / core::mem::size_of::<Slot>().next_power_of_two();
-const _: () = assert!(MAX_LOOP_INSNS < SPLIT_TAG as usize && MAX_PLANS <= u16::MAX as usize);
+const _: () = assert!(MAX_LOOP_INSNS < ENTRY_TAG as usize && MAX_PLANS <= u16::MAX as usize);
 
 #[cfg(test)]
 std::thread_local! {

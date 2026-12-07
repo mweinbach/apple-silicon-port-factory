@@ -504,6 +504,23 @@ unsafe fn interp_burst(
                         op = unsafe { op.add(left) };
                         left = 0;
                     }
+                } else if count == fast::loops::ENTRY_TAG {
+                    // Keep the original block at a partial cut. For a full
+                    // trip, end the setup at the already-warm inner head and
+                    // let normal fallthrough dispatch select its plan. This
+                    // also preserves the ordinary path on an index collision.
+                    let prefix = usize::from(entry.burst_data);
+                    if budget - n >= blk_len as u32 && (1..blk_len).contains(&prefix) {
+                        let head = (*op.add(prefix)).ip;
+                        let inner = &*index_base.add(BlockCache::slot(head));
+                        if inner.ip == head && inner.fast_gen == fast_gen && inner.gen == 0
+                            && inner.burst_tag == fast::loops::TAG
+                            && usize::from(inner.len) == blk_len - prefix
+                            && (*ops_base.add(inner.off as usize)).ip == head
+                        {
+                            left = prefix - 1;
+                        }
+                    }
                 } else if matches!(count, fast::loops::region::TAG | fast::loops::SPLIT_TAG) {
                     // Interior blocks must be independently stamped in this
                     // epoch. The region never fills the cache or invokes a host.
@@ -1188,19 +1205,21 @@ unsafe fn emu_run_region(
                                             // The index, decode arena and optional side
                                             // tables are disjoint allocations on this thread.
                                             let ops = unsafe { &(*blocks_ptr).ops };
+                                            let block = &ops[cur_off..cur_off + blk_len];
                                             let plan = if mflags & fast::loops::MODE_BIT != 0 {
-                                                unsafe { &mut (*blocks_ptr).loops }.prepare(
-                                                    &ops[cur_off..cur_off + blk_len], ent.off,
-                                                )
+                                                if let Some(id) = (*blocks_ptr).loops.prepare(block, ent.off) {
+                                                    Some((fast::loops::TAG, id))
+                                                } else if fast::loops::region::candidate(block) {
+                                                    Some((fast::loops::region::TAG, 0))
+                                                } else {
+                                                    fast::loops::region::entry_prefix(block)
+                                                        .map(|n| (fast::loops::ENTRY_TAG, n))
+                                                }
                                             } else {
                                                 None
                                             };
-                                            (ent.burst_tag, ent.burst_data) = if let Some(id) = plan {
-                                                (fast::loops::TAG, id)
-                                            } else if mflags & fast::loops::MODE_BIT != 0
-                                                && fast::loops::region::candidate(&ops[cur_off..cur_off + blk_len])
-                                            {
-                                                (fast::loops::region::TAG, 0)
+                                            (ent.burst_tag, ent.burst_data) = if let Some(tag) = plan {
+                                                tag
                                             } else if mflags & fast::arm64::MODE_BIT != 0 {
                                                 fast::arm64::prepare(
                                                     ops, unsafe { &mut (*blocks_ptr).arm_tokens },

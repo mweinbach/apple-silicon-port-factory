@@ -431,3 +431,77 @@ fn split_reduction_requires_both_stamps_and_matches_all_budget_cuts() {
         }
     }
 }
+
+#[test]
+fn fallthrough_setup_enters_only_a_warm_matching_loop_with_a_full_budget() {
+    for near in [false, true] {
+        let setup = guest(|a| {
+            a.set_prefer_short_branch(!near);
+            let mut top = a.create_label();
+            a.mov(rax, 7u64).unwrap();
+            a.mov(r8d, 9).unwrap();
+            a.set_label(&mut top).unwrap();
+            a.add(rax, r10).unwrap();
+            a.xor(rax, r9).unwrap();
+            a.sub(r8d, 1).unwrap();
+            a.jne(top).unwrap();
+        });
+        let head = instructions(setup)[2].ip();
+        let (mut bc, epoch) = warm(setup, [head, head]);
+        let outer = BlockCache::slot(setup);
+        let inner = BlockCache::slot(head);
+        let entry = bc.index[outer];
+        let (off, len) = (entry.off as usize, entry.len as usize);
+        let prefix = region::entry_prefix(&bc.ops[off..off + len]).unwrap();
+        assert_eq!(prefix, 2);
+        let saved = bc.index[inner];
+        let start = saved.off as usize;
+        let id = bc
+            .loops
+            .prepare(&bc.ops[start..start + saved.len as usize], saved.off)
+            .unwrap();
+        bc.index[outer].burst_data = prefix;
+        for changed in 0..5 {
+            bc.index[inner] = saved;
+            bc.index[inner].burst_data = id;
+            bc.index[inner].burst_tag = loops::TAG;
+            match changed {
+                0 => (),
+                1 => bc.index[inner].ip ^= 8,
+                2 => bc.index[inner].fast_gen += 1,
+                3 => bc.index[inner].burst_tag = 0,
+                _ => bc.index[inner].fast_gen = 0,
+            }
+            for budget in 1..=44 {
+                let mut run = |tag| {
+                    bc.index[outer].burst_tag = tag;
+                    let mut cpu = Cpu::new_zeroed();
+                    cpu.rip = setup;
+                    cpu.gpr[9] = 0x651a_7d28_7eb4_2217;
+                    cpu.gpr[10] = 90193;
+                    cpu.jx.lb_on = 1;
+                    loops::EXECUTED.with(|c| c.set(0));
+                    let e =
+                        unsafe { interp_burst(&mut cpu, &mut *bc, outer, off, len, epoch, budget) };
+                    let branch = match e.fx {
+                        fast::Fx::Done => None,
+                        fast::Fx::JccNear(t) => Some(t),
+                        _ => panic!("unexpected exit"),
+                    };
+                    (
+                        (e.steps, e.last_ip, e.next_off, e.next_left, branch),
+                        (cpu.gpr, cpu.last_bits, cpu.rip, cpu.rflags(), cpu.pfv),
+                    )
+                };
+                assert_eq!(
+                    run(0),
+                    run(loops::ENTRY_TAG),
+                    "changed={changed} budget={budget}"
+                );
+                if budget == len as u32 {
+                    assert_eq!(loops::EXECUTED.with(|c| c.get()) > 0, changed == 0);
+                }
+            }
+        }
+    }
+}

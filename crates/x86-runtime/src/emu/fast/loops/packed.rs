@@ -239,7 +239,14 @@ impl Packed {
             loads,
             regs: order,
             count,
-            tail: arithmetic.into(),
+            // With no temporary destinations, the reduced accumulators
+            // already describe every architectural vector write. Avoid a
+            // full extra pass through FastOp for this common memory form.
+            tail: if writes == carry {
+                Box::default()
+            } else {
+                arithmetic.into()
+            },
         })
     }
 
@@ -254,8 +261,9 @@ impl Packed {
         if n == 0 || !mem::tso_vec() || !is_valid_guest_range(start, bytes) {
             return 0;
         }
-        if n > 1 {
-            let groups = (n - 1) * self.loads / self.count;
+        let folded = n - u32::from(!self.tail.is_empty());
+        if folded != 0 {
+            let groups = folded * self.loads / self.count;
             unsafe {
                 match self.count {
                     1 => self.reduce::<1>(cpu, start as usize, groups),
@@ -264,7 +272,10 @@ impl Packed {
                     _ => unreachable!(),
                 }
             }
-            self.cursor.finish(cpu, n - 1);
+            self.cursor.finish(cpu, folded);
+            if folded == n {
+                return n;
+            }
         }
         // Preserve every last temporary and the original VEX upper-lane mode.
         for op in &self.tail {
