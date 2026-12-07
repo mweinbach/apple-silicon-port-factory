@@ -124,10 +124,10 @@ impl VectorTransfer {
         if !body.iter().any(|op| op.kind == K_VST) {
             return None;
         }
-        let cursors = Cursors::parse(body, cc)?;
+        let (cursors, body) = Cursors::split(body, cc)?;
         let mut advanced = 0;
         let mut ops = Vec::new();
-        for op in &body[..body.len() - 1] {
+        for op in body {
             if let Some(s) = Step::parse(op) {
                 advanced |= 1 << s.reg;
                 continue;

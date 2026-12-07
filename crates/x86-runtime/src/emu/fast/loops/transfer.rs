@@ -20,7 +20,7 @@ pub(super) struct Cursors {
 impl Cursors {
     /// The update responsible for the exit comparison can occur anywhere
     /// amongst the accesses. The two updates must be independent.
-    pub(super) fn parse(body: &[FastOp], cc: u8) -> Option<Self> {
+    pub(super) fn split(body: &[FastOp], cc: u8) -> Option<(Self, &[FastOp])> {
         let (test, body) = body.split_last()?;
         let mut steps = body.iter().filter_map(Step::parse);
         let mut step = steps.next()?;
@@ -37,11 +37,24 @@ impl Cursors {
                 step = other;
             }
         }
-        let stop = Stop::parse(test, cc, step)?;
+        let (stop, actions) = if let Some(stop) = Stop::parse(test, cc, step) {
+            (stop, body)
+        } else {
+            // One cursor and an independent remaining element count.
+            // Both updates follow every access and may occur in either order.
+            let [actions @ .., a, b] = body else {
+                return None;
+            };
+            if second.is_some() || actions.iter().any(|op| Step::parse(op).is_some()) {
+                return None;
+            }
+            let dec = if Step::parse(a).is_some() { b } else { a };
+            (Stop::remaining(dec, test, cc, step)?, actions)
+        };
         if second.is_some_and(|s| s.reg == stop.other()) {
             return None;
         }
-        Some(Self { step, second, stop })
+        Some((Self { step, second, stop }, actions))
     }
 
     fn updates(&self) -> impl Iterator<Item = Step> {
@@ -156,8 +169,7 @@ impl Transfer {
         if !body.iter().any(|op| matches!(op.kind, K_MOV_MR | K_MOV_MI)) {
             return None;
         }
-        let cursors = Cursors::parse(body, cc)?;
-        let body = &body[..body.len() - 1];
+        let (cursors, body) = Cursors::split(body, cc)?;
         let mut temps = 0u16;
         for op in body {
             if matches!(op.kind, K_MOV_RM | K_MOVZX_RM | K_MOVSX_RM) {

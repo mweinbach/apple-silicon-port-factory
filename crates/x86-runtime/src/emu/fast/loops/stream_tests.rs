@@ -987,3 +987,65 @@ fn reversed_compare_must_not_turn_a_second_cursor_write_into_an_invariant_endpoi
     });
     assert!(Kernel::compile(&ops).is_none());
 }
+
+#[test]
+fn chunked_transfers_consume_only_whole_records_with_ordered_overlap() {
+    for vector in [false, true] {
+        for before in [false, true] {
+            let chunk = if vector { 32 } else { 3 };
+            let ops = assemble(|a| {
+                let mut top = a.create_label();
+                a.set_label(&mut top).unwrap();
+                if vector {
+                    a.vmovdqu(ymm5, ymmword_ptr(r8 + rcx - 2)).unwrap();
+                    a.vmovdqu(ymmword_ptr(r15 + rcx), ymm5).unwrap();
+                } else {
+                    for i in 0..chunk {
+                        a.movzx(edi, byte_ptr(r8 + rcx + i - 2)).unwrap();
+                        a.mov(byte_ptr(r15 + rcx + i), dil).unwrap();
+                    }
+                }
+                if before {
+                    a.add(rcx, chunk).unwrap();
+                }
+                a.add(r9d, -chunk).unwrap();
+                if !before {
+                    a.add(rcx, chunk).unwrap();
+                }
+                a.cmp(r9d, chunk - 1).unwrap();
+                a.ja(top).unwrap();
+            });
+            assert!(matches!(
+                Kernel::compile(&ops),
+                Some(Kernel::Transfer(_) | Kernel::VectorTransfer(_))
+            ));
+            for delta in [-32i64, -3, -1, 0, 1, 2, 4, 33, 301] {
+                for count in [0, chunk - 1, chunk, chunk + 1, 2 * chunk - 1, 7 * chunk + 2] {
+                    let mut data = buffer::<1024>();
+                    let mut cpu = input();
+                    cpu.gpr[1] = 0;
+                    cpu.gpr[8] = data.as_mut_ptr() as u64 + 69;
+                    cpu.gpr[9] = 0x1234_5678_0000_0000 | count as u64;
+                    cpu.gpr[15] = (cpu.gpr[8] - 2).wrapping_add_signed(delta);
+                    for limit in [0, 1, 2, 4, 8, 13] {
+                        compare(&ops, &cpu, limit, &mut data);
+                    }
+                }
+            }
+            for i in 0..4 {
+                let mut bad = ops.clone();
+                let len = bad.len();
+                match i {
+                    0 => bad[0].base = 9,
+                    1 => bad[len - 2].imm = 1,
+                    2 => bad[len - 2].r0 = 1,
+                    _ => bad[1].index = 9,
+                }
+                assert!(
+                    Kernel::compile(&bad).is_none(),
+                    "change={i} vector={vector}"
+                );
+            }
+        }
+    }
+}
