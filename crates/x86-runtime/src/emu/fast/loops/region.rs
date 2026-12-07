@@ -57,6 +57,9 @@ fn next(op: &FastOp) -> u64 {
 /// return has already consumed the return address and must not reload it.
 pub(in crate::emu) enum Resume {
     Branch(usize),
+    /// Resume in a stamped block after an observable cursor store.
+    /// The second field counts instructions after the pending load.
+    Before(usize, usize),
     Returned(u64),
 }
 

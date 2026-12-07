@@ -6,6 +6,7 @@
 
 use super::*;
 
+mod cycle;
 mod projected;
 
 pub(in crate::emu) const TAG: u8 = prefix::FIRST - 1;
@@ -243,7 +244,7 @@ impl Plan {
     }
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Identity {
     head: u64,
     epoch: u32,
@@ -256,6 +257,7 @@ struct Identity {
 #[derive(Default)]
 pub(in crate::emu) struct Cache {
     entries: [Option<(Identity, Option<Plan>)>; SITES],
+    cycle: Option<(Identity, cycle::Cycle)>,
 }
 
 impl Cache {
@@ -322,6 +324,22 @@ impl Cache {
         }
         let (key, recipe) = entry.as_ref()?;
         let plan = recipe.as_ref()?;
+        if let Plan::Fixed(fixed) = plan {
+            // Only immutable, independently stamped blocks can be reused.
+            // A side entry can have a different set of moves and live inputs.
+            if !matches!(&self.cycle, Some((owner, cycle)) if owner == key && cycle.valid(&blocks))
+            {
+                self.cycle = cycle::Cycle::compile(&blocks, head, test, parts[i].last()?)
+                    .map(|cycle| (*key, cycle));
+            }
+            if let Some((_, cycle)) = &self.cycle {
+                if let Some(done) =
+                    unsafe { cycle.run(cpu, fixed, u32::from(key.len), i as u32, tail, budget) }
+                {
+                    return Some(done);
+                }
+            }
+        }
         unsafe {
             match plan {
                 Plan::Projected(program) => program.execute(cpu, &parts[..=i]),

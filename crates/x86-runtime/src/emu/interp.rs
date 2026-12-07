@@ -576,14 +576,21 @@ unsafe fn interp_burst(
                         #[cfg(test)]
                         TEST_INTERP_BURST_CHAINS.with(|c| c.set(c.get() + u64::from(done.chains)));
                         match done.resume {
-                            fast::loops::region::Resume::Branch(slot) => {
+                            fast::loops::region::Resume::Branch(slot)
+                            | fast::loops::region::Resume::Before(slot, _) => {
                                 let last = *index_base.add(slot);
                                 cur_slot = slot;
                                 blk_ip = last.ip;
                                 blk_start = ops_base.add(last.off as usize);
                                 blk_len = last.len as usize;
-                                op = blk_start.add(blk_len - 1);
-                                left = 0;
+                                left = match done.resume {
+                                    fast::loops::region::Resume::Before(_, rest) => {
+                                        cpu.rip = blk_ip;
+                                        rest
+                                    }
+                                    _ => 0,
+                                };
+                                op = blk_start.add(blk_len - left - 1);
                             }
                             fast::loops::region::Resume::Returned(last_ip) => {
                                 return BurstExit {

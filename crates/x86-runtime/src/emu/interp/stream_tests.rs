@@ -3,6 +3,9 @@
 use super::*;
 use loops::region::streams;
 
+#[path = "cycle_tests.rs"]
+mod cycle_tests;
+
 fn warm(lanes: usize, rounds: i32, near: bool) -> (Box<BlockCache>, Vec<usize>, u32, u32) {
     let head = guest(|a| {
         a.set_prefer_short_branch(!near);
