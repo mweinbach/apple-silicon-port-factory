@@ -23,6 +23,7 @@ mod fold;
 mod hash;
 mod indexed;
 mod packed;
+mod predicate;
 mod product;
 mod records;
 pub(in crate::emu) mod region;
@@ -89,6 +90,7 @@ static TRANSFER: Counter = Counter::new("transfer");
 static REDUCTION: Counter = Counter::new("reduction");
 static CHASE: Counter = Counter::new("chase");
 static REGISTERS: Counter = Counter::new("registers");
+static PREDICATE: Counter = Counter::new("predicate");
 static PRODUCT: Counter = Counter::new("product");
 static AGGREGATE: Counter = Counter::new("aggregate");
 static POLL: Counter = Counter::new("poll");
@@ -119,6 +121,7 @@ fn report() {
         REGION_OPS.load(Ordering::Relaxed)
     );
     for counter in [
+        &PREDICATE,
         &PRODUCT,
         &AGGREGATE,
         &POLL,
@@ -178,6 +181,7 @@ enum Kernel {
     Reduction(stream::Reduction),
     Chase(stream::Chase),
     Registers(registers::Registers),
+    Predicate(predicate::Predicate),
     Product(product::Product),
     Aggregate(aggregate::Aggregate),
     Poll(scan::Poll),
@@ -205,6 +209,7 @@ impl Kernel {
             .or_else(|| stream::Chase::compile(body, branch.x).map(Self::Chase))
             .or_else(|| transfer::Transfer::compile(body, branch.x).map(Self::Transfer))
             .or_else(|| registers::Registers::compile(body, branch.x).map(Self::Registers))
+            .or_else(|| predicate::Predicate::compile(body, branch.x).map(Self::Predicate))
             .or_else(|| product::Product::compile(body, branch.x).map(Self::Product))
             .or_else(|| aggregate::Aggregate::compile(body, branch.x).map(Self::Aggregate))
             .or_else(|| scan::Poll::compile(body, branch.x).map(Self::Poll))
@@ -227,6 +232,7 @@ impl Kernel {
             Self::Reduction(_) => &REDUCTION,
             Self::Chase(_) => &CHASE,
             Self::Registers(_) => &REGISTERS,
+            Self::Predicate(_) => &PREDICATE,
             Self::Product(_) => &PRODUCT,
             Self::Aggregate(_) => &AGGREGATE,
             Self::Poll(_) => &POLL,
@@ -320,6 +326,7 @@ impl Plans {
             Kernel::Reduction(r) => unsafe { r.run(cpu, limit) },
             Kernel::Chase(c) => unsafe { c.run(cpu, limit) },
             Kernel::Registers(r) => r.run(cpu, limit),
+            Kernel::Predicate(k) => unsafe { k.run(cpu, limit) },
             Kernel::Product(k) => unsafe { k.run(cpu, limit) },
             Kernel::Aggregate(k) => unsafe { k.run(cpu, limit) },
             Kernel::Poll(k) => unsafe { k.run(cpu, limit) },
