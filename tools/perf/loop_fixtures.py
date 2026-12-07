@@ -10,6 +10,7 @@ import re
 import struct
 import subprocess
 import zlib
+import sqlite_fixture
 import zstd_fixture
 
 # Each call visits the same number of elements, even for the short scans.
@@ -18,12 +19,14 @@ import zstd_fixture
 # of two also keep the fixed 16-element short scan's work exact.
 ELEMENT_COUNTS = tuple(1 << shift for shift in range(8, 17))
 DEFAULT_ELEMENTS = 1024
-SUITES = ("assembly", "compiled", "scalar", "compact", "avx2", "mixed", "general", "float", "zlib", "zstd")
+SUITES = ("assembly", "compiled", "scalar", "compact", "avx2", "mixed", "general", "float",
+          "zlib", "zstd", "sqlite")
 
 
 def c_source(suite: str) -> Path:
     sources = {"mixed": "loop_mixed.c", "general": "loop_general.c",
-               "float": "loop_float.c", "zlib": "loop_zlib.c", "zstd": "loop_zstd.c"}
+               "float": "loop_float.c", "zlib": "loop_zlib.c", "zstd": "loop_zstd.c",
+               "sqlite": "loop_sqlite.c"}
     return Path(__file__).with_name(sources.get(suite, "loop_workloads.c"))
 
 
@@ -290,10 +293,11 @@ def windows(iterations: int, samples: int, suite: str, elements=DEFAULT_ELEMENTS
             add r12, 24
         """)
     count = 1 + 3 * (samples + 1) * len(calls)
+    entry = "main" if suite == "sqlite" else "mainCRTStartup"
     return f""".intel_syntax noprefix
     .text
-    .globl mainCRTStartup
-    mainCRTStartup:
+    .globl {entry}
+    {entry}:
         push r12
         push r13
         sub rsp, 56
@@ -306,6 +310,7 @@ def windows(iterations: int, samples: int, suite: str, elements=DEFAULT_ELEMENTS
         {''.join(calls)}
         sub r13d, 1
         jne next_round
+        {"call bench_sqlite_close" if suite == "sqlite" else ""}
         lea r10, [rip + stamps]
         lea r11, [rip + digits]
         mov r8d, {count}
@@ -353,7 +358,7 @@ def windows(iterations: int, samples: int, suite: str, elements=DEFAULT_ELEMENTS
 
 
 def build(root: Path, iterations: int, samples: int, oracle: bool, suite="assembly",
-          elements=DEFAULT_ELEMENTS, zlib_source=None, zstd_lib=None) -> Path:
+          elements=DEFAULT_ELEMENTS, zlib_source=None, zstd_lib=None, sqlite_source=None) -> Path:
     root.mkdir(parents=True, exist_ok=True)
     (root / "loops.S").write_text(windows(iterations, samples, suite, elements), encoding="ascii")
     extra = []
@@ -370,18 +375,28 @@ def build(root: Path, iterations: int, samples: int, oracle: bool, suite="assemb
             extra.append("workloads.c")
         if suite == "zlib":
             extra.extend(zlib_flags(root, elements, zlib_source))
+        if suite == "sqlite":
+            c, header = sqlite_fixture.files(sqlite_source)
+            extra.extend(["-DSQLITE_THREADSAFE=0", "-DSQLITE_OMIT_LOAD_EXTENSION", "-DSQLITE_TEMP_STORE=3",
+                          "-DSQLITE_DEFAULT_MEMSTATUS=0", "-DSQLITE_ENABLE_MEMSYS5",
+                          "-I", str(header.parent), str(c)])
         if suite == "scalar":
             extra.extend(["-fno-vectorize", "-fno-slp-vectorize", "-fno-unroll-loops"])
         if suite == "float":
             extra.append("-ffp-contract=off")
     if suite != "zstd":
-        subprocess.run(["zig", "cc", "-target", "x86_64-windows-gnu", "-nostdlib",
-                        "-Wl,--entry,mainCRTStartup", "-Wl,--subsystem,console",
+        # SQLite uses CRT imports. Enter the timing wrapper directly so the
+        # translated call returns to the runner before shutdown accounting.
+        entry = ["-Wl,--entry,main"] if suite == "sqlite" else ["-nostdlib", "-Wl,--entry,mainCRTStartup"]
+        subprocess.run(["zig", "cc", "-target", "x86_64-windows-gnu", *entry, "-Wl,--subsystem,console",
                         "-o", "loops.exe", "loops.S", *extra, "-lkernel32"], cwd=root, check=True)
     if oracle:
         (root / "control.S").write_text(body(iterations, True, suite, elements), encoding="ascii")
         decls = [f"extern unsigned long long bench_{n}(void);" for n in cases(suite)]
         calls = [f'printf("{n} %llu\\n", bench_{n}());' for n in cases(suite)]
+        if suite == "sqlite":
+            decls.append("extern void bench_sqlite_close(void);")
+            calls.append("bench_sqlite_close();")
         (root / "control.c").write_text(
             "#include <stdio.h>\n" + "\n".join(decls)
             + "\nint main(void) {\n" + "\n".join(calls) + "\nreturn 0;\n}\n", encoding="ascii")

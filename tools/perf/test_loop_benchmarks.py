@@ -6,7 +6,8 @@ import unittest
 
 from bench_nojit import MODES, comparison, live_blocks, read_control, read_times
 from bench_pe_loops import TEST, aggregate, parse
-from loop_fixtures import SUITES, body, cases, float_bytes, payload_bytes, zlib_control, zlib_files
+from loop_fixtures import SUITES, body, cases, float_bytes, payload_bytes, windows, zlib_control, zlib_files
+import sqlite_fixture
 import zstd_fixture
 from summarize_nojit import combine
 from verify_pe_loops import parse_loops, parse_prefixes
@@ -60,6 +61,22 @@ class TimingPackets(unittest.TestCase):
             "zstd_symbols": 13678022339631688441,
         })
         self.assertNotEqual(zstd_fixture.control(data, 131072), zstd_fixture.control(data, 65536))
+
+    def test_sqlite_reference_and_returning_entry(self):
+        with self.assertRaises(ValueError):
+            sqlite_fixture.files(None)
+        # Cross-checked against the x86 builds of SQLite on Darwin and Windows.
+        self.assertEqual(sqlite_fixture.control(4096, 16384), {
+            "sql_scan": 6057286437530308893,
+            "sql_join": 15370914043633342073,
+            "sql_group": 519042002158008630,
+        })
+        self.assertNotEqual(sqlite_fixture.control(4096, 16384), sqlite_fixture.control(4096, 8192))
+        for suite in ("sqlite", "compiled"):
+            code = windows(16384, 2, suite, 4096)
+            self.assertEqual(".globl main\n" in code, suite == "sqlite")
+            self.assertEqual(".globl mainCRTStartup\n" in code, suite != "sqlite")
+            self.assertEqual(code.count("call bench_sqlite_close"), int(suite == "sqlite"))
 
     def test_guest_and_oracle_coverage(self):
         for suite in SUITES:

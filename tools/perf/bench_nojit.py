@@ -19,6 +19,7 @@ import tempfile
 
 from loop_fixtures import (DEFAULT_ELEMENTS, ELEMENT_COUNTS, SUITES, build, cases, payload_bytes,
                            zlib_control, zlib_files)
+import sqlite_fixture
 import zstd_fixture
 
 
@@ -185,8 +186,9 @@ def main():
     parser.add_argument("--suite", choices=SUITES, default="assembly")
     parser.add_argument("--zlib-source", type=Path, help="unmodified zlib source directory for --suite zlib")
     parser.add_argument("--zstd-lib", type=Path, help="unmodified Zstandard lib directory for --suite zstd")
+    parser.add_argument("--sqlite-source", type=Path, help="SQLite amalgamation directory for --suite sqlite")
     parser.add_argument("--runner", type=Path, default=release / "port-runner")
-    parser.add_argument("--iterations", type=int, default=1 << 20)
+    parser.add_argument("--iterations", type=int, help="iterations per sample (default 1048576, SQLite at least 16384)")
     parser.add_argument("--elements", type=int, choices=ELEMENT_COUNTS, default=DEFAULT_ELEMENTS,
                         help="elements per call, except the fixed 16-byte short scan")
     parser.add_argument("--samples", type=int, default=5)
@@ -194,10 +196,14 @@ def main():
     parser.add_argument("--out-root", type=Path, default=Path("out/bench-nojit"))
     parser.add_argument("--oracle", action="store_true", help="check every result with Rosetta")
     args = parser.parse_args()
+    if args.iterations is None:
+        args.iterations = max(args.elements, 16384) if args.suite == "sqlite" else 1 << 20
     if (args.suite == "zlib") != (args.zlib_source is not None):
         parser.error("--suite zlib and --zlib-source must be specified together")
     if (args.suite == "zstd") != (args.zstd_lib is not None):
         parser.error("--suite zstd and --zstd-lib must be specified together")
+    if (args.suite == "sqlite") != (args.sqlite_source is not None):
+        parser.error("--suite sqlite and --sqlite-source must be specified together")
     if args.runs < 1 or not 1 <= args.samples <= 64 or not 0 < args.iterations <= 2**31 or args.iterations % args.elements:
         parser.error(f"need positive runs, 1..64 samples, and a positive multiple of {args.elements} iterations up to 2**31")
     args.out_root.mkdir(parents=True, exist_ok=True)
@@ -212,19 +218,23 @@ def main():
         lib = args.zstd_lib.resolve()
         headers = [f for d in (lib, lib / "common", lib / "decompress") for f in sorted(d.glob("*.h"))]
         inputs = {str(f.relative_to(lib)): f for f in zstd_fixture.files(lib) + headers}
+    if args.sqlite_source:
+        inputs = {f.name: f for f in sqlite_fixture.files(args.sqlite_source)}
     sources = {name: digest(f) for name, f in inputs.items()}
     guest = build(root / "guest", args.iterations, args.samples, args.oracle,
-                  args.suite, args.elements, args.zlib_source, args.zstd_lib)
+                  args.suite, args.elements, args.zlib_source, args.zstd_lib, args.sqlite_source)
     if sources:
-        require(sources == {name: digest(f) for name, f in inputs.items()}, "codec source changed during compilation")
+        require(sources == {name: digest(f) for name, f in inputs.items()}, "external source changed during compilation")
     names = cases(args.suite)
     hashes = {"runner": digest(runner), "guest": digest(guest)}
     control = zlib_control(args.elements, args.iterations) if args.suite == "zlib" else {}
     if args.suite == "zstd":
         control = zstd_fixture.control(payload_bytes(args.elements)[:args.elements], args.iterations)
+    if args.suite == "sqlite":
+        control = sqlite_fixture.control(args.elements, args.iterations)
     if args.oracle:
         native = read_control((guest.parent / "control.txt").read_text(), names)
-        require(not control or control == native, "codec reference and independent x86 build disagree")
+        require(not control or control == native, "reference and independent x86 build disagree")
         control = native
     pre = launch(runner, guest, root / "prewarm", "aot", root / "cache", prewarm=True)
     coverage = audit_modes(root, runner, guest, args, control)
