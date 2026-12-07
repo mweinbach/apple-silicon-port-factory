@@ -198,7 +198,17 @@ impl Inst {
         match self.op {
             Op::Binary(op) => op.apply(&self, bank),
             Op::Move => bank[self.dst as usize] = bank[self.b as usize],
-            Op::Extend(code) => self.map(bank, |_, b| sk::pmovsx_zx(b, code, false).0),
+            Op::Extend(code) => {
+                macro_rules! extend {
+                    ($($k:literal),*) => {
+                        match code {
+                            $($k => self.map(bank, |_, b| sk::pmovsx_zx(b, $k, false).0),)*
+                            _ => unreachable!(),
+                        }
+                    }
+                }
+                extend!(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11)
+            }
             Op::Shuffle(imm) => self.map(bank, |_, b| sk::pshufd(b, imm)),
             Op::Blend(imm) => self.map(bank, |a, b| sk::pblendw_imm(a, b, imm)),
             Op::Shift(kind, imm) => {
@@ -303,6 +313,26 @@ impl Batch {
         core::mem::size_of_val(&*self.reads) + core::mem::size_of_val(&*self.ops)
     }
 
+    // Resolve width and alignment for uniform groups before starting
+    // the program. The nested loops still visit each scalar read in
+    // original order, including repeated and overlapping addresses.
+    #[inline(always)]
+    unsafe fn gather<const N: usize, const W: u32>(
+        &self,
+        bank: &mut Bank,
+        addresses: &mut [u64; READS],
+        active: usize,
+    ) {
+        debug_assert_eq!(self.reads.len(), N);
+        for i in 0..active {
+            for r in 0..N {
+                bank[16 + r][i] =
+                    unsafe { mem::load_acq_aligned(addresses[r] as usize, W) as u128 };
+                addresses[r] += self.reads[r].stride;
+            }
+        }
+    }
+
     #[inline(never)]
     pub(super) unsafe fn run(&self, cpu: &mut Cpu, limit: u32) -> u32 {
         let n = self.cursor.trips(cpu, limit);
@@ -317,6 +347,14 @@ impl Batch {
             }
         }
 
+        let bits = self.reads[0].bits;
+        let mask = u64::from(bits / 8 - 1);
+        let uniform = self
+            .reads
+            .iter()
+            .zip(addresses)
+            .all(|(r, addr)| r.bits == bits && (addr | r.stride) & mask == 0);
+        let group = (if uniform { bits } else { 0 }, self.reads.len());
         let mut bank: Bank = [[0; TRIPS]; ZERO as usize + 1];
         let mut pending = self.invariant;
         while pending != 0 {
@@ -328,15 +366,23 @@ impl Batch {
         let mut left = n as usize;
         while left != 0 {
             let active = left.min(TRIPS);
-            for i in 0..active {
-                for (r, read) in self.reads.iter().enumerate() {
-                    let p = addresses[r] as usize;
-                    bank[r + 16][i] = if read.bits == 128 {
-                        unsafe { mem::load128_acq(p) }
-                    } else {
-                        unsafe { mem::load_acq(p, u32::from(read.bits)) as u128 }
-                    };
-                    addresses[r] += read.stride;
+            match group {
+                (32, 2) => unsafe { self.gather::<2, 32>(&mut bank, &mut addresses, active) },
+                (32, 4) => unsafe { self.gather::<4, 32>(&mut bank, &mut addresses, active) },
+                (64, 2) => unsafe { self.gather::<2, 64>(&mut bank, &mut addresses, active) },
+                (64, 4) => unsafe { self.gather::<4, 64>(&mut bank, &mut addresses, active) },
+                _ => {
+                    for i in 0..active {
+                        for (r, read) in self.reads.iter().enumerate() {
+                            let p = addresses[r] as usize;
+                            bank[r + 16][i] = if read.bits == 128 {
+                                unsafe { mem::load128_acq(p) }
+                            } else {
+                                unsafe { mem::load_acq(p, u32::from(read.bits)) as u128 }
+                            };
+                            addresses[r] += read.stride;
+                        }
+                    }
                 }
             }
             // Inactive rows are initialized scratch. Only register-only

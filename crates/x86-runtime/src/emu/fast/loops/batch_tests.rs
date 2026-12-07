@@ -120,3 +120,45 @@ fn batches_reject_hidden_dependencies_stores_and_unchecked_accesses() {
     );
     same(&actual, &cpu);
 }
+
+#[test]
+fn grouped_acquires_keep_unequal_offsets_and_partial_rows_in_order() {
+    for wide in [false, true] {
+        for four in [false, true] {
+            let ops = assemble(|a| {
+                let mut top = a.create_label();
+                a.set_label(&mut top).unwrap();
+                for (r, d) in [(xmm1, 32), (xmm2, 0), (xmm3, 24), (xmm4, 0)] {
+                    if wide {
+                        a.movq(r, qword_ptr(rcx + rdx + d)).unwrap();
+                    } else {
+                        a.pmovzxbd(r, dword_ptr(rcx + rdx + d)).unwrap();
+                    }
+                    if !four && r == xmm2 {
+                        break;
+                    }
+                }
+                a.psubd(xmm2, xmm1).unwrap();
+                if four {
+                    a.pmaddwd(xmm3, xmm4).unwrap();
+                    a.paddd(xmm2, xmm3).unwrap();
+                }
+                a.pmulld(xmm2, xmm2).unwrap();
+                a.paddd(xmm0, xmm2).unwrap();
+                a.add(rdx, 8).unwrap();
+                a.cmp(rdx, 312).unwrap();
+                a.jne(top).unwrap();
+            });
+            assert!(matches!(Kernel::compile(&ops), Some(Kernel::Batch(_))));
+            let mut data: [u8; 512] = core::array::from_fn(|i| (i * 29 + i / 3) as u8);
+            let mut cpu = input();
+            for skew in 0..8 {
+                cpu.gpr[1] = ((data.as_ptr() as u64 + 7) & !7) + skew;
+                cpu.gpr[2] = 0;
+                for limit in [1, 11, 16, 17, 39, 40] {
+                    compare(&ops, &cpu, limit, &mut data);
+                }
+            }
+        }
+    }
+}
