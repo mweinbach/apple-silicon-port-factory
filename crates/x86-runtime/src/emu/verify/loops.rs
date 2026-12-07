@@ -316,3 +316,6 @@ pub(super) fn verify(
         rep.blocks_tested += usize::from(tested);
     }
 }
+
+#[cfg(test)]
+mod bench;

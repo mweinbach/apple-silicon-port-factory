@@ -1672,3 +1672,13 @@ fn arm64_interpreter_budget_and_resume_match_for_every_cut() {
 
 #[cfg(all(test, target_arch = "aarch64"))]
 mod loop_tests;
+
+/// Time the real interpreter burst with an already decoded, independently
+/// stamped, single-block loop. The bench verifies the exact charge and exit.
+#[cfg(all(test, target_arch = "aarch64"))]
+pub(super) unsafe fn test_loop_burst(cpu: &mut Cpu, bc: &mut BlockCache, slot: usize, budget: u32) -> u32 {
+    let e = bc.index[slot];
+    let exit = interp_burst(cpu, bc, slot, e.off as usize, e.len as usize, e.fast_gen, budget);
+    assert!(matches!(exit.fx, fast::Fx::Done));
+    exit.steps
+}
