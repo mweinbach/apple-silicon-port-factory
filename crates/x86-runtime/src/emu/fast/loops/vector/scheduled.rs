@@ -151,7 +151,7 @@ unsafe fn save_tail(src: Range, dst: Range, trips: u32, wide: usize, narrow: usi
 // The same ordered transfers as narrow/wide, with explicit Q-register
 // operands so that an intervening load can stay live across a store.
 #[inline(always)]
-unsafe fn read(p: usize) -> Lane {
+pub(in crate::emu::fast::loops) unsafe fn read(p: usize) -> Lane {
     let lane;
     unsafe {
         asm!("ldr {lane:q}, [{p}]", "dmb ishld", lane = out(vreg) lane,
@@ -161,7 +161,7 @@ unsafe fn read(p: usize) -> Lane {
 }
 
 #[inline(always)]
-pub(super) unsafe fn write(p: usize, lane: Lane) {
+pub(in crate::emu::fast::loops) unsafe fn write(p: usize, lane: Lane) {
     unsafe {
         asm!("dmb ishst", "str {lane:q}, [{p}]", lane = in(vreg) lane,
             p = in(reg) p, options(nostack, preserves_flags));

@@ -7,6 +7,7 @@ use super::transfer::{Cursors, Range, Stream};
 use super::*;
 
 mod scheduled;
+pub(super) use scheduled::{read as load_lane, write as store_lane};
 
 const MAX_ACCESSES: usize = 20;
 

@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::emu::{cpu, denorm};
+use core::arch::aarch64::uint8x16_t;
 
 pub(super) trait Element: Copy {
     const BYTES: usize;
@@ -11,14 +12,7 @@ pub(super) trait Element: Copy {
     fn unpack(value: u128) -> Self;
     fn bits(self) -> u128;
     unsafe fn load(p: usize) -> Self;
-    #[inline(always)]
-    unsafe fn store(self, p: usize) {
-        if Self::BYTES == 16 {
-            unsafe { mem::store128_rel(p, self.bits()) }
-        } else {
-            unsafe { mem::store_rel(p, (Self::BYTES * 8) as u32, self.bits() as u64) }
-        }
-    }
+    unsafe fn store(self, p: usize);
     fn binary(self, op: u8, b: Self, flush: bool) -> Self;
 }
 
@@ -41,6 +35,11 @@ macro_rules! scalar {
             #[inline(always)]
             unsafe fn load(p: usize) -> Self {
                 Self::from_bits(unsafe { mem::load_acq(p, <$bits>::BITS) } as $bits)
+            }
+
+            #[inline(always)]
+            unsafe fn store(self, p: usize) {
+                unsafe { mem::store_rel(p, <$bits>::BITS, self.to_bits() as u64) }
             }
 
             #[inline(always)]
@@ -96,7 +95,7 @@ scalar!(f32, u32, false, cpu::x86_nan32, "s");
 scalar!(f64, u64, true, cpu::x86_nan64, "d");
 
 #[derive(Clone, Copy)]
-pub(super) struct Packed<const DOUBLE: bool>(u128);
+pub(super) struct Packed<const DOUBLE: bool>(uint8x16_t);
 
 impl<const DOUBLE: bool> Element for Packed<DOUBLE> {
     const BYTES: usize = 16;
@@ -104,25 +103,32 @@ impl<const DOUBLE: bool> Element for Packed<DOUBLE> {
 
     #[inline(always)]
     fn unpack(value: u128) -> Self {
-        Self(value)
+        Self(unsafe { core::mem::transmute::<u128, uint8x16_t>(value) })
     }
 
     #[inline(always)]
     fn bits(self) -> u128 {
-        self.0
+        unsafe { core::mem::transmute::<uint8x16_t, u128>(self.0) }
     }
 
     #[inline(always)]
     unsafe fn load(p: usize) -> Self {
-        Self(unsafe { mem::load128_acq(p) })
+        Self(unsafe { vector::load_lane(p) })
+    }
+
+    #[inline(always)]
+    unsafe fn store(self, p: usize) {
+        // Every row begins with ordered Q loads. Each load has its own
+        // ISHLD, and the existing vector store path issues ISHST per store.
+        unsafe { vector::store_lane(p, self.0) }
     }
 
     #[inline(always)]
     fn binary(self, op: u8, b: Self, _flush: bool) -> Self {
-        Self(if DOUBLE {
-            sk::fp_bin_pd(op, self.0, b.0)
+        Self::unpack(if DOUBLE {
+            sk::fp_bin_pd(op, self.bits(), b.bits())
         } else {
-            sk::fp_bin_ps(op, self.0, b.0)
+            sk::fp_bin_ps(op, self.bits(), b.bits())
         })
     }
 }

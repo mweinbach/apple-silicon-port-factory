@@ -211,6 +211,19 @@ impl Rows {
     unsafe fn apply<T: Element>(&self, cpu: &Cpu, transform: Transform) {
         let k = |r: u8| T::unpack(cpu.xmm[usize::from(r)]);
         match transform {
+            Transform::Binary {
+                op: 2,
+                fixed: Some(kreg),
+                reverse,
+            } => {
+                let factor = k(kreg);
+                unsafe {
+                    self.map::<T, false>(|x, _| {
+                        let (a, b) = order(x, factor, reverse);
+                        a.binary(2, b, false)
+                    })
+                }
+            }
             Transform::Binary { op, fixed, reverse } => {
                 let rhs = fixed.map(k);
                 let flush = op >= 4 && crate::emu::denorm::minmax_flush();
@@ -218,7 +231,11 @@ impl Rows {
                     let (a, b) = order(x, rhs.unwrap_or(y), reverse);
                     a.binary(op, b, flush)
                 };
-                unsafe { self.map::<T>(binary) }
+                if fixed.is_some() {
+                    unsafe { self.map::<T, false>(binary) }
+                } else {
+                    unsafe { self.map::<T, true>(binary) }
+                }
             }
             Transform::ScaleAdd {
                 scale,
@@ -229,20 +246,23 @@ impl Rows {
             } => {
                 let factor = k(scale);
                 let bias = bias.map(k);
-                unsafe {
-                    self.map::<T>(|x, y| {
-                        let (v, term) = order(x, y, second);
-                        let (a, b) = order(v, factor, scale_left);
-                        let p = a.binary(2, b, false);
-                        let (a, b) = order(p, bias.unwrap_or(term), sum_left);
-                        a.binary(0, b, false)
-                    })
+                let calculate = |x: T, y: T| {
+                    let (v, term) = order(x, y, second);
+                    let (a, b) = order(v, factor, scale_left);
+                    let p = a.binary(2, b, false);
+                    let (a, b) = order(p, bias.unwrap_or(term), sum_left);
+                    a.binary(0, b, false)
+                };
+                if bias.is_some() {
+                    unsafe { self.map::<T, false>(calculate) }
+                } else {
+                    unsafe { self.map::<T, true>(calculate) }
                 }
             }
             Transform::Clip { scale, low, high } => {
                 let (factor, lo, hi) = (k(scale), k(low), k(high));
                 unsafe {
-                    self.map::<T>(|x, _| {
+                    self.map::<T, false>(|x, _| {
                         let p = x.binary(2, factor, false);
                         let upper = hi.binary(4, p, false);
                         let mask = sk::cmp_ps(p.bits(), lo.bits(), 1);
@@ -254,7 +274,13 @@ impl Rows {
     }
 
     #[inline(always)]
-    unsafe fn map<T: Element>(&self, f: impl Fn(T, T) -> T) {
+    unsafe fn map<T: Element, const PAIR: bool>(&self, f: impl Fn(T, T) -> T) {
+        let b = if PAIR {
+            self.b.expect("proved second stream")
+        } else {
+            self.a
+        };
+        debug_assert_eq!(PAIR, self.b.is_some());
         macro_rules! row {
             ($k:literal) => {
                 for i in 0..self.n {
@@ -262,7 +288,7 @@ impl Rows {
                         core::array::from_fn(|j| unsafe { T::load(s.at(i) + j * T::BYTES) })
                     };
                     let lhs = read(self.a);
-                    let rhs = self.b.map_or(lhs, read);
+                    let rhs = if PAIR { read(b) } else { lhs };
                     for j in 0..$k {
                         let r = f(lhs[j], rhs[j]);
                         unsafe { r.store(self.out.at(i) + j * T::BYTES) };
