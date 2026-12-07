@@ -12,7 +12,7 @@ from pathlib import Path
 from statistics import geometric_mean, median
 import tempfile
 
-from bench_nojit import (compiled_coverage, digest, interpreter_coverage, launch, read_times,
+from bench_nojit import (compiled_coverage, digest, image_layout, interpreter_coverage, launch, read_times,
                          require, saved_workload)
 from loop_fixtures import cases
 
@@ -86,32 +86,36 @@ def compare(folder, baseline, candidate, count, out, *, mode="loops"):
     else:
         arms = {key: (runner, mode) for key, runner in runners.items()}
 
-    def measure(key, label, audit=False):
+    def measure(key, label, layouts, *, audit=False):
         runner, tier = arms[key]
         d = root / f"{label}-{key}"
         log = launch(runner, guest, d, tier, d / "cache", audit=audit)
+        layouts[key] = image_layout(log)
         times = read_times(log, report["iterations"], report["samples"], control, suite)
         if audit:
             coverage[key] = compiled_coverage(log, tier) if tier == "jit" else interpreter_coverage(log, tier, suite)
             require(coverage[key]["steps"] == expected, f"{key} instruction count changed")
         return times
 
+    audit_layouts = {}
     for key in arms:
-        measure(key, "audit", True)
-    runs = []
+        measure(key, "audit", audit_layouts, audit=True)
+    runs, layouts = [], []
     keys = list(arms)
     for i in range(count):
         if mode == "gap":
             order = [keys[j] for j in GAP_ORDER[i % 4]]
         else:
             order = reversed(keys) if i % 2 else keys
-        runs.append({key: measure(key, i) for key in order})
+        layouts.append({})
+        runs.append({key: measure(key, i, layouts[-1]) for key in order})
         (root / "samples.json").write_text(json.dumps(runs, indent=2) + "\n")
     require(hashes == {key: digest(file) for key, file in files.items()}, "runner or guest changed during timing")
     result = {k: report[k] for k in ("suite", "elements", "iterations", "samples", "oracle", "results")}
     if "library_opt" in report:
         result["library_opt"] = report["library_opt"]
-    result.update(mode=mode, runs=count, sha256=hashes, coverage=coverage)
+    result.update(mode=mode, runs=count, sha256=hashes, coverage=coverage,
+                  image_layouts={"audit": audit_layouts, "runs": layouts})
     if mode == "gap":
         result["comparisons"] = gap_summary(runs, names)
         summary = {k: v["overall"] for k, v in result["comparisons"].items()}

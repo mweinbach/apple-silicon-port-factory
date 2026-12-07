@@ -24,6 +24,15 @@ from verify_pe_loops import parse_links, parse_loops, parse_prefixes
 
 
 class TimingPackets(unittest.TestCase):
+    def test_image_layout_distinguishes_relocation_from_missing_or_ambiguous_data(self):
+        moved = "module loops.exe (base=0x150000000, preferred=0x140000000): running"
+        self.assertEqual(bench_nojit.image_layout(moved), {"base": "0x150000000", "preferred": "0x140000000"})
+        self.assertIsNone(bench_nojit.image_layout("no loader record"))
+        for bad in (moved + "\n" + moved, moved.replace("preferred=", "other="),
+                    moved.replace("0x150000000", "0x0"), moved.replace("0x140000000", "0x10000000000000000")):
+            with self.assertRaisesRegex(RuntimeError, "guest image address"):
+                bench_nojit.image_layout(bad)
+
     def test_float_inputs_use_two_distinct_single_streams_and_one_double(self):
         for n in (256, 1024, 65536):
             data = float_bytes(n)
@@ -200,6 +209,18 @@ class CombinedReports(unittest.TestCase):
 
 
 class SavedWorkloads(unittest.TestCase):
+    def test_rotating_audits_track_guest_placement_for_each_mode(self):
+        control = {"work": 101}
+        args = argparse.Namespace(iterations=1, samples=1, suite="compiled")
+        logs = [f"module loops.exe (base={hex((i + 1) << 32)}, preferred=0x140000000)"
+                for i in range(len(MODES))]
+        with patch("bench_nojit.launch", side_effect=logs), patch("bench_nojit.read_times"), \
+                patch("bench_nojit.interpreter_coverage", return_value={"steps": 41}), \
+                patch("bench_nojit.compiled_coverage", return_value={"steps": 41}):
+            coverage, layouts = bench_nojit.audit_modes(Path(), None, None, args, control)
+        self.assertEqual(coverage, dict.fromkeys(MODES, {"steps": 41}))
+        self.assertEqual(layouts, dict(zip(MODES, map(bench_nojit.image_layout, logs))))
+
     @staticmethod
     def fixture(root):
         report, _ = CombinedReports.record("zstd", 2)
@@ -268,7 +289,7 @@ class SavedWorkloads(unittest.TestCase):
             argv = ["bench_nojit", "--replay", str(root), "--out-root", str(root), "--runner", str(guest)]
             with patch("sys.argv", argv), patch("bench_nojit.build") as build, \
                     patch("bench_nojit.launch", return_value="built 2 blocks") as launch, \
-                    patch("bench_nojit.audit_modes", return_value=coverage):
+                    patch("bench_nojit.audit_modes", return_value=(coverage, {})):
                 with self.assertRaisesRegex(RuntimeError, "instruction count"):
                     bench_nojit.main()
                 build.assert_not_called()
@@ -348,12 +369,22 @@ class RunnerComparisons(unittest.TestCase):
                 for i in range(2 * len(cases("zstd"))):
                     fields.extend([32 * i, 32 * i + clocks[runner, tier], 123])
                 packet = "TIMING01" + "".join(f"{v:016X}" for v in fields) + "\n"
-                return packet + (receipts[tier] if audit else "")
+                base = "0x150000000" if runner == candidate and not audit else "0x140000000"
+                image = f"module loops.exe (base={base}, preferred=0x140000000)\n"
+                return image + packet + (receipts[tier] if audit else "")
 
             with patch("compare_nojit.launch", side_effect=run) as launch:
                 data = compare_nojit.compare(root, guest, candidate, 8, root, mode="gap")
             self.assertEqual(data["mode"], "gap")
             self.assertEqual(len(data["coverage"]), 4)
+            layouts = data["image_layouts"]
+            self.assertEqual(set(layouts["audit"]), set(data["coverage"]))
+            self.assertTrue(all(row["base"] == row["preferred"] for row in layouts["audit"].values()))
+            self.assertEqual(len(layouts["runs"]), 8)
+            for row in layouts["runs"]:
+                self.assertEqual(set(row), set(layouts["audit"]))
+                for key, image in row.items():
+                    self.assertEqual(image["base"] != image["preferred"], key.startswith("candidate_"))
             self.assertEqual([c.kwargs["audit"] for c in launch.call_args_list], [True] * 4 + [False] * 32)
             timed = [(c.args[0], c.args[3]) for c in launch.call_args_list[4:]]
             for start in (0, 16):
@@ -411,6 +442,7 @@ class RunnerComparisons(unittest.TestCase):
                                  [True, True, False, False, False, False])
                 self.assertEqual(result["candidate_over_baseline"]["overall"]["ratio"], 1)
                 self.assertEqual(result["sha256"]["candidate"], digest(candidate))
+                self.assertEqual(result["image_layouts"]["audit"], {"baseline": None, "candidate": None})
             for bad in (good * 2, good.replace("42", "41"), good.replace("17", "43")):
                 with patch("compare_nojit.launch", side_effect=[packet + good, packet + bad]):
                     with self.assertRaises(RuntimeError):

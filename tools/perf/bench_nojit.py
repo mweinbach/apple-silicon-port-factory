@@ -126,6 +126,20 @@ def launch(runner, guest, folder, mode, cache, *, prewarm=False, audit=False):
     return log
 
 
+def image_layout(log):
+    """Record PE placement separately from correctness and instruction counts."""
+    # Older runners can omit the load record. Missing evidence is not
+    # proof that a guest ran at its preferred address.
+    marker = "module loops.exe ("
+    if marker not in log:
+        return None
+    rows = re.findall(r"module loops\.exe \(base=(0x[\da-fA-F]+), preferred=(0x[\da-fA-F]+)\)", log)
+    require(len(rows) == log.count(marker) == 1, "missing or duplicate guest image addresses")
+    base, preferred = (int(value, 16) for value in rows[0])
+    require(0 < base < 2**64 and 0 <= preferred < 2**64, "invalid guest image address")
+    return {"base": hex(base), "preferred": hex(preferred)}
+
+
 def interpreter_coverage(log, mode, suite):
     rows = re.findall(r"loop-profile region_guest_ops=(\d+)", log)
     require(len(rows) == 1 and int(rows[0]) > 0, f"missing or duplicate {mode} step count")
@@ -171,16 +185,17 @@ def compiled_coverage(log, mode):
 
 
 def audit_modes(root, runner, guest, args, control):
-    coverage = {}
+    coverage, layouts = {}, {}
     for mode in MODES:
         log = launch(runner, guest, root / f"audit-{mode}", mode, root / "cache", audit=True)
         read_times(log, args.iterations, args.samples, control, args.suite)
+        layouts[mode] = image_layout(log)
         if mode in ("fast", "prefix", "loops"):
             coverage[mode] = interpreter_coverage(log, mode, args.suite)
         else:
             coverage[mode] = compiled_coverage(log, mode)
     require(len({row["steps"] for row in coverage.values()}) == 1, f"guest step counts differ {coverage}")
-    return coverage
+    return coverage, layouts
 
 
 def comparison(summary, runs, coverage):
@@ -336,7 +351,7 @@ def main():
     names = cases(args.suite)
     hashes = {"runner": digest(runner), "guest": digest(guest)}
     pre = launch(runner, guest, root / "prewarm", "aot", root / "cache", prewarm=True)
-    coverage = audit_modes(root, runner, guest, args, control)
+    coverage, audit_layouts = audit_modes(root, runner, guest, args, control)
     if reference is not None:
         require(coverage["loops"]["steps"] == reference["coverage"]["loops"]["steps"],
                 "replayed instruction count changed")
@@ -344,17 +359,19 @@ def main():
     require(re.findall(r"built (\d+) blocks", pre) == [str(blocks)], "prewarm and replay block counts differ")
     print(f"Audit {coverage}", flush=True)
     timings = defaultdict(list)
-    runs = []
+    runs, layouts = [], []
     modes = list(MODES)
     for i in range(args.runs):
         order = modes[i % len(modes):] + modes[:i % len(modes)]
         runs.append({})
+        layouts.append({})
         for mode in order:
             print(f"Round {i + 1}/{args.runs} {mode}", flush=True)
             log = launch(runner, guest, root / f"run-{i}-{mode}", mode, root / "cache")
             if mode == "aot":
                 require(live_blocks(log) == blocks, "timed run has a different AOT block count")
             run = read_times(log, args.iterations, args.samples, control, args.suite)
+            layouts[-1][mode] = image_layout(log)
             timings[mode].append(run)
             runs[-1][mode] = run
         (root / "samples.json").write_text(json.dumps(runs, indent=2) + "\n")
@@ -378,6 +395,7 @@ def main():
     print("Median paired geometric means", stats["median_paired_geomeans"])
     report = dict(suite=args.suite, elements=args.elements, iterations=args.iterations,
                   samples=args.samples, runs=args.runs, oracle=args.oracle,
+                  image_layouts={"audit": audit_layouts, "runs": layouts},
                   results=control, coverage=coverage, median_ns_per_iteration=summary, comparison=stats, sha256=hashes)
     if args.library_opt:
         report["library_opt"] = args.library_opt
