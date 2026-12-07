@@ -1,0 +1,309 @@
+"""Standalone x86-64 loops for jitted, precompiled, and interpreter-only runners.
+
+Every kernel returns an observable result. All data, code and table values are
+generated here. The same kernel text also assembles as a native x86-64 macOS
+control, without the Windows timing and reporting wrapper.
+"""
+
+from pathlib import Path
+import re
+import subprocess
+
+# Each call visits the same number of elements, even for the short scans.
+# Keep the control-flow and memory cases independent of the optimizer.
+STRIDE = 1024
+SUITES = ("assembly", "compiled", "scalar")
+C_SOURCE = Path(__file__).with_name("loop_workloads.c")
+
+
+def cases(suite: str) -> list:
+    if suite == "assembly":
+        return list(kernels())
+    return re.findall(r"^WORKLOAD\((\w+)\)$", C_SOURCE.read_text(), flags=re.MULTILINE)
+
+
+def kernels() -> dict:
+    return {
+        # The counter starts at -1. Neither the prefix nor the byte following
+        # the terminator belongs to this scan.
+        "scan": ("mov rax, -1", """
+            inc rax
+            cmp byte ptr [rcx + rax], 0
+            jne @loop
+        """, "", STRIDE),
+        "short_scan": ("mov rax, -1", """
+            inc rax
+            cmp byte ptr [rcx + rax], 0
+            jne @loop
+        """, "", 16),
+        "wide_scan": ("mov rdx, -1\n mov r8d, 0x54", """
+            inc rdx
+            cmp word ptr [rcx + rdx*2], r8w
+            jne @loop
+        """, "mov rax, rdx", STRIDE),
+        "hash64": ("""
+            lea r8, [rcx + @length]
+            mov rax, 0xcbf29ce484222325
+            mov r9, 0x100000001b3
+        """, """
+            movsx rdx, byte ptr [rcx]
+            xor rax, rdx
+            imul rax, r9
+            inc rcx
+            cmp rcx, r8
+            jne @loop
+        """, "", STRIDE),
+        "hash32": ("lea r8, [rcx + @length]\n mov eax, 0x811c9dc5", """
+            movsx edx, byte ptr [rcx]
+            inc rcx
+            or edx, 32
+            xor edx, eax
+            imul eax, edx, 0x1000193
+            cmp rcx, r8
+            jne @loop
+        """, "", STRIDE),
+        "table": ("lea r8, [rip + lookup_table]\n mov eax, 0xd054a21c", """
+            movzx edx, byte ptr [rcx]
+            lea rcx, [rcx + 1]
+            movzx r9d, al
+            xor r9, rdx
+            shr eax, 8
+            xor eax, dword ptr [r8 + r9*4]
+            sub r10, 1
+            jne @loop
+        """, "", STRIDE),
+        "sum": ("xor eax, eax", """
+            add rax, qword ptr [rcx]
+            lea rcx, [rcx + 8]
+            sub r10, 1
+            jne @loop
+        """, "", STRIDE),
+        "chase": ("lea rax, [rip + links]", """
+            mov rax, qword ptr [rax]
+            sub r10d, 1
+            jne @loop
+        """, "lea rdx, [rip + links]\n sub rax, rdx", STRIDE),
+        "copy": ("lea r8, [rip + output]\n sub r8, rcx", """
+            mov eax, dword ptr [rcx]
+            mov dword ptr [r8 + rcx], eax
+            lea rcx, [rcx + 4]
+            sub r10, 1
+            jne @loop
+        """, "xor rax, qword ptr [rip + output + 132]", STRIDE),
+        "fill": ("lea rdx, [rip + output]\n lea r8, [rdx + 8*@length]\n mov rax, 0xbadc0de", """
+            mov qword ptr [rdx], rax
+            add rdx, 8
+            cmp rdx, r8
+            jne @loop
+        """, "mov rax, qword ptr [rdx - 16]", STRIDE),
+        "alu": ("mov eax, 25\n mov edx, 1", """
+            add rax, rdx
+            xor rdx, rax
+            shl rax, 3
+            lea rdx, [rdx + rax*2 + 7]
+            sub r10d, 1
+            jne @loop
+        """, "xor rax, rdx", STRIDE),
+        "registers": ("mov eax, 19\n mov edx, 17", """
+            add rax, rdx
+            xor rdx, rax
+            add edx, 0x55
+            sub rax, 9
+            and eax, 0x7fffffff
+            or rax, rdx
+            xor rax, 0x5a
+            mov r8, rax
+            add rdx, r8
+            sub r10d, 1
+            jne @loop
+        """, "xor rax, rdx", STRIDE),
+        "indexed": ("xor edx, edx\n lea r8, [rip + output]", """
+            mov rax, qword ptr [rcx + rdx*8]
+            add rax, r10
+            mov qword ptr [r8 + rdx*8], rax
+            add edx, 1
+            and edx, 1023
+            sub r10d, 1
+            jne @loop
+        """, "xor rax, qword ptr [r8 + 80]", STRIDE),
+        "branch": ("mov eax, 71", """
+            test r10d, 1
+            jz @skip
+            add rax, 3
+        @skip:
+            sub r10d, 1
+            jne @loop
+        """, "", STRIDE),
+        "call": ("mov eax, 19", """
+            call leaf
+            sub r10d, 1
+            jne @loop
+        """, "", STRIDE),
+        "packed": ("pxor xmm0, xmm0", """
+            movdqu xmm1, xmmword ptr [rcx]
+            paddd xmm0, xmm1
+            lea rcx, [rcx + 16]
+            sub r10d, 1
+            jne @loop
+        """, "movq rax, xmm0", STRIDE),
+    }
+
+
+def body(iterations: int, native: bool, suite: str) -> str:
+    assert iterations > 0 and iterations % STRIDE == 0
+    code = [".intel_syntax noprefix", ".text"]
+    functions = kernels() if suite == "assembly" else {}
+    for name, (setup, loop, finish, length) in functions.items():
+        prefix = f"bench_{name}"
+        label = "_" + prefix if native else prefix
+        entry = f".globl {label}\n{label}:" if native else f".seh_proc {label}\n{label}:\n.seh_endprologue"
+        data = {"short_scan": "short_data", "wide_scan": "wide_data"}.get(name, "source")
+        kernel = f"""
+        .p2align 5
+        {entry}
+            mov r11d, {iterations // length}
+        @repeat:
+            lea rcx, [rip + {data}]
+            mov r10d, {length}
+            {setup}
+        @loop:
+            {loop}
+            {finish}
+            sub r11d, 1
+            jne @repeat
+            ret
+        """
+        code.append(kernel.replace("@length", str(length)).replace("@", prefix + "_"))
+        if not native:
+            code.append(".seh_endproc")
+    code.extend([".p2align 4", "leaf:", "lea rax, [rax + 1]", "ret", ".data", ".p2align 6"])
+    # Nonzero byte payload for scanning, including high-bit bytes. One zero at
+    # the final byte of the first 1,024. No uninitialized data is consumed.
+    payload = [1 + (i * 187 + i // 11 + 77) % 255 for i in range(STRIDE * 16)]
+    payload[STRIDE - 1] = 0
+    if suite != "assembly":
+        symbol = "_source" if native else "source"
+        code.extend([f".globl {symbol}", f"{symbol}:"])
+    else:
+        code.append("source:")
+    for i in range(0, len(payload), 64):
+        code.append(".byte " + ",".join(map(str, payload[i:i + 64])))
+    if suite != "assembly":
+        return "\n".join(code) + "\n"
+    code.extend(["short_data:", ".fill 15, 1, 0x80", ".byte 0", ".p2align 4",
+                 "wide_data:", f".fill {STRIDE - 1}, 2, 0x1254", ".short 0x54",
+                 ".p2align 6", "lookup_table:"])
+    for i in range(256):
+        n = i
+        for _ in range(8):
+            n = (n >> 1) ^ (0xedb88320 if n & 1 else 0)
+        code.append(f".long {n}")
+    code.extend([".p2align 6", "links:"])
+    for i in range(509):
+        code.append(f".quad links + {8 * ((i + 41) % 509)}")
+    code.extend([".p2align 6", "output:", f".zero {STRIDE * 8}"])
+    return "\n".join(code) + "\n"
+
+
+def windows(iterations: int, samples: int, suite: str) -> str:
+    # Two QPC readings and the return value of each kernel, printed as ASCII
+    # outside the timed region. Calls follow Win64 stack and shadow-space rules.
+    calls = []
+    for name in cases(suite):
+        calls.append(f"""
+            mov rcx, r12
+            call qword ptr [rip + __imp_QueryPerformanceCounter]
+            call bench_{name}
+            mov [r12 + 16], rax
+            lea rcx, [r12 + 8]
+            call qword ptr [rip + __imp_QueryPerformanceCounter]
+            add r12, 24
+        """)
+    count = 1 + 3 * (samples + 1) * len(calls)
+    return f""".intel_syntax noprefix
+    .text
+    .globl mainCRTStartup
+    mainCRTStartup:
+        push r12
+        push r13
+        sub rsp, 56
+        lea r12, [rip + stamps]
+        mov rcx, r12
+        call qword ptr [rip + __imp_QueryPerformanceFrequency]
+        add r12, 8
+        mov r13d, {samples + 1}
+    next_round:
+        {''.join(calls)}
+        sub r13d, 1
+        jne next_round
+        lea r10, [rip + stamps]
+        lea r11, [rip + digits]
+        mov r8d, {count}
+    next_word:
+        mov rax, [r10]
+        add r10, 8
+        mov edx, 16
+    next_digit:
+        rol rax, 4
+        mov ecx, eax
+        and ecx, 15
+        // Constant instruction count regardless of measured timestamp digits.
+        cmp ecx, 10
+        sbb r9d, r9d
+        not r9d
+        and r9d, 7
+        add ecx, r9d
+        add ecx, 48
+        mov byte ptr [r11], cl
+        inc r11
+        dec edx
+        jne next_digit
+        dec r8d
+        jne next_word
+        mov ecx, -11
+        call qword ptr [rip + __imp_GetStdHandle]
+        mov rcx, rax
+        lea rdx, [rip + packet]
+        mov r8d, {9 + count * 16}
+        lea r9, [rsp + 48]
+        mov qword ptr [rsp + 32], 0
+        call qword ptr [rip + __imp_WriteFile]
+        xor eax, 1
+        add rsp, 56
+        pop r13
+        pop r12
+        ret
+    .data
+    .p2align 4
+    stamps: .zero {count * 8}
+    packet: .ascii "TIMING01"
+    digits: .zero {count * 16}
+    .byte 10
+""" + body(iterations, False, suite)
+
+
+def build(root: Path, iterations: int, samples: int, oracle: bool, suite="assembly") -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "loops.S").write_text(windows(iterations, samples, suite), encoding="ascii")
+    extra = []
+    if suite != "assembly":
+        (root / "workloads.c").write_bytes(C_SOURCE.read_bytes())
+        extra = ["-O2", "-fno-stack-protector", "-msse4.2", f"-DELEMENTS={STRIDE}",
+                 f"-DREPEATS={iterations // STRIDE}", "workloads.c"]
+        if suite == "scalar":
+            extra.extend(["-fno-vectorize", "-fno-slp-vectorize", "-fno-unroll-loops"])
+    subprocess.run(["zig", "cc", "-target", "x86_64-windows-gnu", "-nostdlib",
+                    "-Wl,--entry,mainCRTStartup", "-Wl,--subsystem,console",
+                    "-o", "loops.exe", "loops.S", *extra, "-lkernel32"], cwd=root, check=True)
+    if oracle:
+        (root / "control.S").write_text(body(iterations, True, suite), encoding="ascii")
+        decls = [f"extern unsigned long long bench_{n}(void);" for n in cases(suite)]
+        calls = [f'printf("{n} %llu\\n", bench_{n}());' for n in cases(suite)]
+        (root / "control.c").write_text(
+            "#include <stdio.h>\n" + "\n".join(decls)
+            + "\nint main(void) {\n" + "\n".join(calls) + "\n}\n", encoding="ascii")
+        subprocess.run(["xcrun", "clang", "-arch", "x86_64", "control.c", "control.S", *extra,
+                        "-o", "control"], cwd=root, check=True)
+        with (root / "control.txt").open("w") as out:
+            subprocess.run([str((root / "control").resolve())], cwd=root, stdout=out, check=True)
+    return root / "loops.exe"
