@@ -488,7 +488,7 @@ pub unsafe fn install(name: &str, base: usize, size: usize) -> usize {
     if let Ok(mut s) = LIFTED_VAS.write() {
         s.get_or_insert_with(HashSet::new).extend(regs.iter().map(|&(va, _)| va));
     }
-    crate::exe::register_native_vas(regs);
+    crate::exe::register_native_addresses(regs);
     register_regfile_vas(&rf_regs);
     let nkept = kept.len();
     if let Ok(mut s) = STATE.lock() {

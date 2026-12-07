@@ -255,7 +255,7 @@ pub fn build(dll_name: &str, base: usize, exports: &[ImageExport]) -> BuiltImage
                     }
                     #[cfg(not(target_arch = "x86_64"))]
                     {
-                        // On ARM64, direct calls dispatch via `register_native_va(thunk_va, host_fn)`.
+                        // On ARM64, direct calls dispatch via `register_native_address(thunk_va, host_fn)`.
                         // Avoid `FF 25 <rip+0> <host_arm64_ptr>` here: guest import-forwarder /
                         // hook scanners follow `jmp [rip+disp32]` thunks and try to resolve the
                         // target inside PEB->Ldr, crashing on the non-PE Mach-O host pointer.
@@ -278,7 +278,7 @@ pub fn build(dll_name: &str, base: usize, exports: &[ImageExport]) -> BuiltImage
                 }
                 #[cfg(not(target_arch = "x86_64"))]
                 if base != 0 {
-                    x86_runtime::exe::register_native_va(a as u64, e.target);
+                    x86_runtime::exe::register_native_address(a as u64, e.target);
                 }
                 a
             } else {
@@ -469,7 +469,7 @@ pub fn build_fixed_thunk_page(entries: &[(&'static str, usize)]) -> FixedThunkPa
                     0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC,
                 ];
                 std::ptr::copy_nonoverlapping(stub.as_ptr(), thunk_va as *mut u8, THUNK_SIZE);
-                x86_runtime::exe::register_native_va(thunk_va as u64, target);
+                x86_runtime::exe::register_native_address(thunk_va as u64, target);
             }
             thunks.push((thunk_va, name));
         }
