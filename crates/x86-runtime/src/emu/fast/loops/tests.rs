@@ -334,17 +334,13 @@ fn scan_requires_a_valid_plan_epoch_and_ordinary_addresses() {
 }
 
 #[cfg(target_vendor = "apple")]
-#[test]
-fn scan_stops_at_last_byte_before_inaccessible_page() {
+fn before_guard_page<T>(run: impl FnOnce(*mut u8) -> T) -> T {
     unsafe extern "C" {
         fn getpagesize() -> i32;
         fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
         fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
         fn munmap(addr: *mut u8, len: usize) -> i32;
     }
-    let ops = decode(SCAN_BYTES);
-    let mut plans = Plans::default();
-    let id = plans.prepare(&ops, 0).unwrap();
     // SAFETY: two new private anonymous pages, only the first writable.
     // No Rust references into the mapping survive munmap.
     unsafe {
@@ -352,16 +348,28 @@ fn scan_stops_at_last_byte_before_inaccessible_page() {
         let p = mmap(core::ptr::null_mut(), 2 * size, 3, 0x1002, -1, 0);
         assert!(!p.is_null() && p as isize != -1);
         assert_eq!(mprotect(p.add(size), size, 0), 0);
-        let start = p.add(size - 17);
+        let result = run(p.add(size));
+        assert_eq!(munmap(p, 2 * size), 0);
+        result
+    }
+}
+
+#[cfg(target_vendor = "apple")]
+#[test]
+fn scan_stops_at_last_byte_before_inaccessible_page() {
+    let ops = decode(SCAN_BYTES);
+    let mut plans = Plans::default();
+    let id = plans.prepare(&ops, 0).unwrap();
+    before_guard_page(|end| unsafe {
+        let start = end.sub(17);
         core::ptr::write_bytes(start, 0x41, 16);
         let mut cpu = input();
         cpu.gpr[1] = start as u64;
         let result = crate::emu::verify::run_guarded(|| plans.run(&mut cpu, id, 0, 3, 8192));
-        assert_eq!(munmap(p, 2 * size), 0);
         assert_eq!(result, Ok(17));
         assert_eq!(cpu.gpr[0], 16);
         assert!(cpu.zf);
-    }
+    });
 }
 
 #[path = "hash_tests.rs"]

@@ -164,8 +164,8 @@ fn scalar_partial_guards_retain_conditional_widths_and_high_byte_sources() {
             cpu.gpr[1] = 0xffff_ffff_ffff_f300 | count;
             for rhs in [0, u64::MAX] {
                 cpu.gpr[3] = rhs;
-                for (offset, done) in [(0, 7), (1, 6)] {
-                    cpu.gpr[7] = cpu.gpr[6] + offset;
+                for (p, done) in [(cpu.gpr[6], 7), (cpu.gpr[6] + 1, 7), (0, 6)] {
+                    cpu.gpr[7] = p;
                     check(&ops, &cpu, done, &mut words);
                 }
             }
@@ -207,7 +207,7 @@ fn scalar_guard_restores_flags_and_only_completed_widths_before_fallback() {
     let mut cpu = input();
     cpu.gpr[6] = words.as_mut_ptr() as u64;
     for kind in [K_MOV_RM, K_MOV_MR, K_ALU_RM] {
-        for bad in [0, 0xffff, 0x7fff_ffff_fffc, u64::MAX, cpu.gpr[6] + 1] {
+        for bad in [0, 0xffff, 0x7fff_ffff_fffc, u64::MAX] {
             for count in [0, 1, 31, 64] {
                 let mut ops = assemble(|a| {
                     a.add(eax, ebx).unwrap();
@@ -385,8 +385,9 @@ fn scalar_byte_and_word_updates_supersede_only_earlier_conditional_writes() {
             cpu.gpr[9] = first;
             for count in [0, 1, 7, 30, 31, 32, 63, 64, 255] {
                 cpu.gpr[1] = 0x9876_ffff_ffff_ab00 | count;
-                for (off, done) in [(0, 12), (1, 11)] {
-                    cpu.gpr[6] = words.as_mut_ptr() as u64 + off;
+                let base = words.as_mut_ptr() as u64;
+                for (p, done) in [(base, 12), (base + 1, 12), (0, 11)] {
+                    cpu.gpr[6] = p;
                     check(&ops, &cpu, done, &mut words);
                 }
             }
@@ -438,4 +439,55 @@ fn scalar_bit_scans_require_proved_flag_overwrites_and_keep_zero_input_widths() 
         }
         assert!(scalar::prepare(&invalid, &mut Box::default(), 0, invalid.len()).is_none());
     }
+}
+
+#[test]
+fn scalar_loads_cover_every_alignment_and_crossing_with_live_flags() {
+    let mut words =
+        core::array::from_fn::<_, 16, _>(|i| 0x81fa_73ac_6def_1234u64.rotate_left(i as u32 * 13));
+    let mut cpu = input();
+    let mut ops = assemble(|a| {
+        a.movzx(eax, word_ptr(rsi)).unwrap();
+        a.movsx(rdx, word_ptr(rsi + 1)).unwrap();
+        a.movsxd(r9, dword_ptr(rsi + 2)).unwrap();
+        a.mov(r10d, dword_ptr(rsi)).unwrap();
+        a.mov(r11, qword_ptr(rsi + 1)).unwrap();
+        a.add(r11, qword_ptr(rsi)).unwrap();
+        a.xor(eax, dword_ptr(rsi)).unwrap();
+        a.cmp(r11, qword_ptr(rsi)).unwrap();
+        a.adc(eax, edx).unwrap();
+    });
+    for skew in 0..32 {
+        cpu.gpr[6] = words.as_mut_ptr() as u64 + skew;
+        for bits in [16, 32, 64] {
+            ops[7].w = bits;
+            check(&ops, &cpu, 8, &mut words);
+        }
+    }
+}
+
+#[cfg(target_vendor = "apple")]
+#[test]
+fn scalar_narrow_load_never_touches_the_next_page() {
+    let ops = assemble(|a| {
+        a.movzx(ebx, word_ptr(rsi - 3)).unwrap();
+        a.movsx(r10, word_ptr(rsi - 3)).unwrap();
+        a.movsxd(r11, dword_ptr(rsi - 5)).unwrap();
+        a.add(ebx, dword_ptr(rsi - 5)).unwrap();
+        a.adc(eax, 1).unwrap();
+    });
+    let mut tokens = Box::default();
+    let (tag, mask) = scalar::prepare(&ops, &mut tokens, 0, ops.len()).unwrap();
+    let mut cpu = input();
+    let result = before_guard_page(|end| unsafe {
+        core::ptr::write_bytes(end.sub(5), 0xfc, 5);
+        cpu.gpr[6] = end as u64;
+        crate::emu::verify::run_guarded(|| {
+            scalar::run(&mut cpu, ops.as_ptr(), tokens.as_ptr(), tag, mask)
+        })
+    });
+    assert_eq!(result, Ok(4));
+    assert_eq!(cpu.gpr[3], 0xfcfc_fcfcu32.wrapping_add(0xfcfc) as u64);
+    assert_eq!(cpu.gpr[10], 0xfcfcu16 as i16 as u64);
+    assert_eq!(cpu.gpr[11], 0xfcfc_fcfcu32 as i32 as u64);
 }

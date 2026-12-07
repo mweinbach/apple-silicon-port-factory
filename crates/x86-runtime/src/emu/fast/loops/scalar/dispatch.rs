@@ -187,6 +187,30 @@ macro_rules! guard {
     };
 }
 
+// Mirror mem::load_acq. Never form an unaligned reference or issue an
+// unaligned LDAR. One width-matched ordinary load and an acquire barrier
+// cover both intra-granule and crossing accesses on the slow arm.
+macro_rules! ordered_load {
+    ($mask:literal, $size:literal, $dst:literal) => {
+        concat!(
+            guard!(),
+            "tst {addr}, #",
+            $mask,
+            "\nb.ne 6f\n",
+            "ldar",
+            $size,
+            " ",
+            $dst,
+            ", [{addr}]\nb 8f\n",
+            "6: ldr",
+            $size,
+            " ",
+            $dst,
+            ", [{addr}]\ndmb ishld\n8:\n"
+        )
+    };
+}
+
 macro_rules! compare {
     ($rhs:expr) => {
         row!(
@@ -298,8 +322,8 @@ pub(super) unsafe fn run(
     let mut left = n;
     let (pending, a, b, written): (_, _, _, u64);
     // SAFETY: every row fits within its 32-instruction alignment.
-    // Acquire/release accesses require the natural alignment and a numeric
-    // guard for eight bytes. Anything else resumes at the original op.
+    // All accesses have a numeric guard for eight bytes. Acquire and
+    // release instructions also require natural alignment.
     // A guard precedes every mutation of the pending producer for that op.
     unsafe {
         core::arch::asm!(
@@ -320,24 +344,24 @@ pub(super) unsafe fn run(
             row!(address!(), "mov {v:w}, {addr:w}", put!()),
             row!(address!(), "str {addr}, [{regs}, {d}, lsl #3]"),
             row!(guard!(), "ldarb {v:w}, [{addr}]", put!()),
-            row!(guard!(1), "ldarh {v:w}, [{addr}]", put!()),
-            row!(guard!(3), "ldar {v:w}, [{addr}]", put!()),
-            row!(guard!(7), "ldar {v}, [{addr}]", put!()),
+            row!(ordered_load!(1, "h", "{v:w}"), put!()),
+            row!(ordered_load!(3, "", "{v:w}"), put!()),
+            row!(ordered_load!(7, "", "{v}"), put!()),
             row!("mov {target}, {tok}", guard!(), "ldr {v}, [{regs}, {d}, lsl #3]",
                  "tbz {target:w}, #15, 6f", "lsr {v}, {v}, #8", "6: stlrb {v:w}, [{addr}]"),
             row!(guard!(1), "ldr {v}, [{regs}, {d}, lsl #3]", "stlrh {v:w}, [{addr}]"),
             row!(guard!(3), "ldr {v}, [{regs}, {d}, lsl #3]", "stlr {v:w}, [{addr}]"),
             row!(guard!(7), "ldr {v}, [{regs}, {d}, lsl #3]", "stlr {v}, [{addr}]"),
-            alu!("w", concat!(guard!(3), "ldar {pb:w}, [{addr}]"), put!()),
-            alu!("x", concat!(guard!(7), "ldar {pb}, [{addr}]"), put!()),
+            alu!("w", ordered_load!(3, "", "{pb:w}"), put!()),
+            alu!("x", ordered_load!(7, "", "{pb}"), put!()),
             extend!("sxtb", "w"), extend!("sxth", "w"),
             extend!("sxtb", "x"), extend!("sxth", "x"),
             // 64..69. CMP and TEST, register first operand.
             compare!(rr!()), compare!(ri!()),
             compare!(concat!(guard!(), "ldarb {pb:w}, [{addr}]")),
-            compare!(concat!(guard!(1), "ldarh {pb:w}, [{addr}]")),
-            compare!(concat!(guard!(3), "ldar {pb:w}, [{addr}]")),
-            compare!(concat!(guard!(7), "ldar {pb}, [{addr}]")),
+            compare!(ordered_load!(1, "h", "{pb:w}")),
+            compare!(ordered_load!(3, "", "{pb:w}")),
+            compare!(ordered_load!(7, "", "{pb}")),
             // 70..89. Immediate stores and ordinary (unlocked) memory ALU.
             row!(guard!(), "ldr {v:w}, [{op}, #16]", "stlrb {v:w}, [{addr}]"),
             row!(guard!(1), "ldr {v:w}, [{op}, #16]", "stlrh {v:w}, [{addr}]"),
@@ -349,11 +373,11 @@ pub(super) unsafe fn run(
             read_lhs!(memory_rhs!()),
             // 90..95. Sign extension through 64 bits.
             row!(guard!(), "ldarb {v:w}, [{addr}]", "sxtb {v:w}, {v:w}", put!()),
-            row!(guard!(1), "ldarh {v:w}, [{addr}]", "sxth {v:w}, {v:w}", put!()),
+            row!(ordered_load!(1, "h", "{v:w}"), "sxth {v:w}, {v:w}", put!()),
             row!(guard!(), "ldarb {v:w}, [{addr}]", "sxtb {v}, {v:w}", put!()),
-            row!(guard!(1), "ldarh {v:w}, [{addr}]", "sxth {v}, {v:w}", put!()),
+            row!(ordered_load!(1, "h", "{v:w}"), "sxth {v}, {v:w}", put!()),
             extend!("sxtw", "x"),
-            row!(guard!(3), "ldar {v:w}, [{addr}]", "sxtw {v}, {v:w}", put!()),
+            row!(ordered_load!(3, "", "{v:w}"), "sxtw {v}, {v:w}", put!()),
             // 96..123. CMOV following a proved 32- or 64-bit comparison.
             conditions!("w"), conditions!("x"),
             // 124..127. Unlocked ADD with a register source.
