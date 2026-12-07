@@ -241,6 +241,13 @@ pub(super) unsafe fn load_acq(p: usize, bits: u32) -> u64 {
 #[cold]
 #[inline(never)]
 unsafe fn store_rel_unaligned(p: usize, bits: u32, v: u64) {
+    store_rel_misaligned(p, bits, v)
+}
+
+/// Same ordering as the cold path, for streams with provably misaligned stores.
+#[inline(always)]
+pub(super) unsafe fn store_rel_misaligned(p: usize, bits: u32, v: u64) {
+    debug_assert!(matches!(bits, 16 | 32 | 64) && p % (bits / 8) as usize != 0);
     fence(Ordering::Release);
     match bits {
         16 => core::ptr::write_unaligned(p as *mut u16, v as u16),

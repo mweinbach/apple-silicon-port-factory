@@ -267,7 +267,12 @@ impl Transfer {
                 };
                 *b = bound;
             }
-            for i in 0..n {
+            let start = if n > 1 && unsafe { copy_fields(ready, n - 1) } {
+                n - 1
+            } else {
+                0
+            };
+            for i in start..n {
                 for m in &mut *ready {
                     unsafe { m.perform(i, m.bits) };
                 }
@@ -287,6 +292,125 @@ struct Bound {
     target: Range,
     value: u64,
     bits: u32,
+}
+
+// A complete load/store pair per field lets us omit temporary register
+// writes until the final record. Neither stream has to be contiguous, and
+// the original load/store order matters for overlapping ranges.
+unsafe fn copy_fields(ops: &[Bound], n: u32) -> bool {
+    let bits = ops[0].bits;
+    if !matches!(bits, 32 | 64) || ops.iter().any(|m| m.source.is_none()) {
+        return false;
+    }
+    let (src, dst) = (ops[0].source.unwrap(), ops[0].target);
+    let mut bytes = 0;
+    let mut previous = bits;
+    let packed = ops.iter().all(|m| {
+        let r = m.source.unwrap();
+        // Equal-size words followed by at most one of each smaller
+        // width, e.g. two qwords, one word and one byte. Both streams
+        // must follow the same displacement at every pair.
+        let ok = (m.bits < previous || m.bits == previous && m.bits == bits)
+            && r.stride == src.stride
+            && m.target.stride == dst.stride
+            && r.first == src.first + bytes
+            && m.target.first == dst.first + bytes;
+        previous = m.bits;
+        bytes += u64::from(m.bits / 8);
+        ok
+    });
+    if packed && previous == bits && src.stride == bytes && dst.stride == bytes {
+        // A fully contiguous run can use the scalar stream kernel. Its
+        // alignment proof applies even when one endpoint is misaligned.
+        let mut flat = ops[0];
+        flat.source.as_mut().unwrap().stride = u64::from(bits / 8);
+        flat.target.stride = u64::from(bits / 8);
+        let count = n * ops.len() as u32;
+        unsafe {
+            match bits {
+                32 => flat.repeat::<32>(count),
+                64 => flat.repeat::<64>(count),
+                _ => unreachable!(),
+            }
+        }
+        return true;
+    }
+    if !ops
+        .iter()
+        .all(|m| m.target.aligned(m.bits) && m.source.unwrap().aligned(m.bits))
+    {
+        return false;
+    }
+    if packed && previous != bits {
+        unsafe {
+            if bits == 64 {
+                packed_rows::<64>(src, dst, n, bytes as usize);
+            } else {
+                packed_rows::<32>(src, dst, n, bytes as usize);
+            }
+        }
+        return true;
+    }
+    if !ops.iter().all(|m| m.bits == bits) {
+        return false;
+    }
+    #[inline(never)]
+    unsafe fn copy<const N: usize, const W: u32>(ops: &[Bound], n: u32) {
+        let pairs: [(Range, Range); N] =
+            core::array::from_fn(|i| (ops[i].source.unwrap(), ops[i].target));
+        for i in 0..n {
+            for (src, dst) in &pairs {
+                let v = unsafe { mem::load_acq_aligned(src.at(i), W) };
+                unsafe { mem::store_rel_aligned(dst.at(i), W, v) };
+            }
+        }
+    }
+    macro_rules! group {
+        ($w:literal) => {
+            match ops.len() {
+                2 => copy::<2, $w>(ops, n),
+                3 => copy::<3, $w>(ops, n),
+                4 => copy::<4, $w>(ops, n),
+                5 => copy::<5, $w>(ops, n),
+                6 => copy::<6, $w>(ops, n),
+                7 => copy::<7, $w>(ops, n),
+                8 => copy::<8, $w>(ops, n),
+                _ => return false,
+            }
+        };
+    }
+    unsafe {
+        if bits == 32 {
+            group!(32);
+        } else {
+            group!(64);
+        }
+    }
+    true
+}
+
+/// The remainder encodes the proved descending tail without rounding
+/// any access up. Each constituent was checked for natural alignment.
+unsafe fn packed_rows<const W: u32>(src: Range, dst: Range, n: u32, bytes: usize) {
+    let word = W as usize / 8;
+    let tail = bytes % word;
+    for i in 0..n {
+        let (a, b) = (src.at(i), dst.at(i));
+        let mut off = 0;
+        let mut pair = |bits| {
+            let value = unsafe { mem::load_acq_aligned(a + off, bits) };
+            unsafe { mem::store_rel_aligned(b + off, bits, value) };
+            off += bits as usize / 8;
+        };
+        for _ in 0..bytes / word {
+            pair(W);
+        }
+        for part in [4, 2, 1] {
+            if tail & part != 0 {
+                pair(part as u32 * 8);
+            }
+        }
+    }
 }
 
 impl Move {
@@ -333,27 +457,41 @@ impl Bound {
         unsafe { mem::store_rel(self.target.at(i), bits, self.value) };
     }
 
-    #[inline(always)]
+    #[inline(never)]
     unsafe fn repeat<const W: u32>(&mut self, n: u32) {
-        // Both first and stride must be aligned. This keeps the common
-        // copy/fill loop free of per-element alignment and kind checks.
-        if self.target.aligned(W) {
-            match self.source {
-                None => {
+        // A multiple-of-width stride proves that each stream has one
+        // alignment class for every trip. Retain the original acquire or
+        // release fence when one or both endpoints are unaligned.
+        let mask = u64::from(W / 8 - 1);
+        if self.target.stride & mask == 0 && self.source.is_none_or(|r| r.stride & mask == 0) {
+            let aligned = self.target.first & mask == 0;
+            if let Some(src) = self.source {
+                macro_rules! stream {
+                    ($load:ident, $store:ident) => {{
+                        for i in 0..n {
+                            self.value = unsafe { mem::$load(src.at(i), W) };
+                            unsafe { mem::$store(self.target.at(i), W, self.value) };
+                        }
+                    }};
+                }
+                match (src.first & mask == 0, aligned) {
+                    (true, true) => stream!(load_acq_aligned, store_rel_aligned),
+                    (false, true) => stream!(load_acq_misaligned, store_rel_aligned),
+                    (true, false) => stream!(load_acq_aligned, store_rel_misaligned),
+                    (false, false) => stream!(load_acq_misaligned, store_rel_misaligned),
+                }
+            } else {
+                if aligned {
                     for i in 0..n {
                         unsafe { mem::store_rel_aligned(self.target.at(i), W, self.value) };
                     }
-                    return;
-                }
-                Some(src) if src.aligned(W) => {
+                } else {
                     for i in 0..n {
-                        self.value = unsafe { mem::load_acq_aligned(src.at(i), W) };
-                        unsafe { mem::store_rel_aligned(self.target.at(i), W, self.value) };
+                        unsafe { mem::store_rel_misaligned(self.target.at(i), W, self.value) };
                     }
-                    return;
                 }
-                _ => {}
             }
+            return;
         }
         for i in 0..n {
             unsafe { self.perform(i, W) };

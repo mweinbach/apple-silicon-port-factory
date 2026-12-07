@@ -114,6 +114,45 @@ fn streams_preserve_order_for_overlap_and_invariant_sources() {
 }
 
 #[test]
+fn record_copies_preserve_aliases_and_last_temporary_for_every_field_count() {
+    for n in 2..=8 {
+        for wide in [false, true] {
+            let ops = assemble(|a| {
+                let mut top = a.create_label();
+                a.set_label(&mut top).unwrap();
+                for i in 0..n {
+                    let off = (i * 3 % 8) * 8;
+                    if wide {
+                        a.mov(rax, qword_ptr(rdx + off)).unwrap();
+                        a.mov(qword_ptr(rcx + off), rax).unwrap();
+                    } else {
+                        a.mov(r9d, dword_ptr(rdx + off)).unwrap();
+                        a.mov(dword_ptr(rcx + off), r9d).unwrap();
+                    }
+                }
+                a.add(rcx, 64).unwrap();
+                a.add(rdx, 64).unwrap();
+                a.sub(r10, 1).unwrap();
+                a.jne(top).unwrap();
+            });
+            assert!(matches!(Kernel::compile(&ops), Some(Kernel::Transfer(_))));
+            for skew in [0, 1, 4] {
+                for shift in [-24i64, 0, 1, 8, 24, 64] {
+                    let mut data = buffer::<1664>();
+                    let mut cpu = input();
+                    cpu.gpr[1] = ((data.as_mut_ptr() as u64 + 71) & !7) + skew;
+                    cpu.gpr[2] = cpu.gpr[1].wrapping_add_signed(shift);
+                    cpu.gpr[10] = 19;
+                    for limit in [1, 2, 7, 21] {
+                        compare(&ops, &cpu, limit, &mut data);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn interleaved_addresses_use_the_right_side_of_each_update() {
     let ops = assemble(|a| {
         let mut top = a.create_label();
@@ -419,6 +458,60 @@ fn conditional_extrema_preserve_comparison_order_equality_and_abi_widths() {
                     _ => bad[4].r0 = 8,
                 }
                 assert!(Kernel::compile(&bad).is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn packed_scalar_rows_keep_original_widths_and_aliased_bytes() {
+    for wide in [true, false] {
+        let word = if wide { 8 } else { 4 };
+        for tail in 0..word {
+            let ops = assemble(|a| {
+                let mut top = a.create_label();
+                a.set_label(&mut top).unwrap();
+                for j in 0..3 {
+                    if wide {
+                        a.mov(r9, qword_ptr(rdx + j * word)).unwrap();
+                        a.mov(qword_ptr(rcx + j * word), r9).unwrap();
+                    } else {
+                        a.mov(r9d, dword_ptr(rdx + j * word)).unwrap();
+                        a.mov(dword_ptr(rcx + j * word), r9d).unwrap();
+                    }
+                }
+                let mut off = word * 3;
+                if tail & 4 != 0 {
+                    a.mov(eax, dword_ptr(rdx + off)).unwrap();
+                    a.mov(dword_ptr(rcx + off), eax).unwrap();
+                    off += 4;
+                }
+                if tail & 2 != 0 {
+                    a.movsx(r11, word_ptr(rdx + off)).unwrap();
+                    a.mov(word_ptr(rcx + off), r11w).unwrap();
+                    off += 2;
+                }
+                if tail & 1 != 0 {
+                    a.movzx(eax, byte_ptr(rdx + off)).unwrap();
+                    a.mov(byte_ptr(rcx + off), al).unwrap();
+                }
+                let stride = if tail == 0 { 3 * word } else { 4 * word };
+                a.add(rcx, stride).unwrap();
+                a.add(rdx, stride).unwrap();
+                a.sub(r10, 1).unwrap();
+                a.jne(top).unwrap();
+            });
+            assert!(matches!(Kernel::compile(&ops), Some(Kernel::Transfer(_))));
+            for (src, dst) in [(0, 0), (0, 1), (1, 0), (3, 1), (0, 8), (16, 0), (0, 128)] {
+                let mut data = buffer::<2048>();
+                let mut cpu = input();
+                let base = (data.as_mut_ptr() as u64 + 7) & !7;
+                cpu.gpr[1] = base + dst;
+                cpu.gpr[2] = base + src;
+                cpu.gpr[10] = 39;
+                for limit in [1, 2, 5, 38, 41] {
+                    compare(&ops, &cpu, limit, &mut data);
+                }
             }
         }
     }

@@ -160,7 +160,7 @@ fn shared_flag_loops_take_one_ordered_read_per_test() {
 #[test]
 fn ordered_fill_groups_preserve_duplicate_fields_and_reread_every_bound() {
     for size in 1..=8 {
-        for narrow in 0..if size == 2 { 4 } else { 1 } {
+        for narrow in (0..if size == 2 { 3 } else { 1 }).chain([0xff]) {
             for indexed in [true, false] {
                 let ops = assemble(|a| {
                     let mut top = a.create_label();
