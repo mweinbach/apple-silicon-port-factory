@@ -596,6 +596,18 @@ impl Fold {
                     addresses.map(|p| unsafe { mem::load_acq_aligned(p, W) }),
                 );
             } else {
+                if k == 1 && self.formula.rounding.is_none() && self.formula.rotate == 0 {
+                    let op = match self.formula.op {
+                        Op::Add => A_ADD,
+                        Op::Xor => A_XOR,
+                        _ => unreachable!(),
+                    };
+                    if let Some(v) =
+                        unsafe { stream::packed_words::<W>(start, self.stride, len, acc, op) }
+                    {
+                        return v;
+                    }
+                }
                 return self.combine(
                     acc,
                     k,

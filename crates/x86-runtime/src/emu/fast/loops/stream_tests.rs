@@ -768,3 +768,64 @@ fn signed_step_crosses_zero_but_never_assumes_no_signed_overflow() {
     assert_eq!(unsafe { plans.run(&mut cpu, id, 0, ops.len(), 500) }, 0);
     same(&expected, &cpu);
 }
+
+#[test]
+fn misaligned_acquires_cover_every_granule_position_and_feature_fallback() {
+    use crate::emu::features::{host, without_features, HostFeatures};
+    fn check<const W: u32>() {
+        let data = buffer::<4096>();
+        let aligned = (data.as_ptr() as u64 + 15) & !15;
+        let bytes = u64::from(W / 8);
+        let available = host().has(HostFeatures::LSE2);
+        let seed = 0xefff_ffff_ffff_a55a;
+        for skew in 0..16 {
+            if skew % bytes == 0 {
+                continue;
+            }
+            let first = aligned + skew;
+            for stride in [bytes, 2 * bytes, 3 * bytes, 5 * bytes, 64] {
+                for n in [0, 1, 7, 8, 9, 15, 16, 17, 31, 32, 47] {
+                    for op in [A_ADD, A_SUB, A_XOR, A_AND] {
+                        let got = unsafe { stream::packed_words::<W>(first, stride, n, seed, op) };
+                        if !available || n < 8 || op == A_AND {
+                            assert!(got.is_none());
+                            continue;
+                        }
+                        let mut expected = seed;
+                        for i in 0..n {
+                            let offset =
+                                (first - data.as_ptr() as u64 + u64::from(i) * stride) as usize;
+                            let mut word = [0u8; 8];
+                            word[..bytes as usize]
+                                .copy_from_slice(&data[offset..offset + bytes as usize]);
+                            let v = u64::from_le_bytes(word);
+                            expected = match op {
+                                A_ADD => expected.wrapping_add(v),
+                                A_SUB => expected.wrapping_sub(v),
+                                _ => expected ^ v,
+                            };
+                        }
+                        assert_eq!(
+                            got,
+                            Some(expected),
+                            "width={W} skew={skew} stride={stride} length={n} op={op}"
+                        );
+                    }
+                }
+            }
+            without_features(HostFeatures::LSE2, || {
+                assert_eq!(
+                    unsafe { stream::packed_words::<W>(first, bytes, 15, seed, A_ADD) },
+                    None
+                );
+            });
+        }
+    }
+    check::<16>();
+    check::<32>();
+    check::<64>();
+    without_features(
+        HostFeatures::LSE2,
+        scalar_reductions_keep_partial_writes_and_final_flags,
+    );
+}

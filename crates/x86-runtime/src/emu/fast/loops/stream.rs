@@ -4,6 +4,75 @@
 
 use super::control::{Count, Step, Stop};
 use super::*;
+use crate::emu::features::{host, HostFeatures};
+
+// FEAT_LSE2 permits an unaligned non-exclusive acquire within one aligned
+// 16-byte granule. A crossing load must still use the ordinary read + DMB.
+// These are addresses, never unaligned Rust references. The asm has a
+// compiler memory clobber as well as the architectural acquire.
+#[inline(always)]
+unsafe fn load_inside_granule<const W: u32>(p: usize) -> u64 {
+    debug_assert!(matches!(W, 16 | 32 | 64) && host().has(HostFeatures::LSE2));
+    debug_assert_ne!(p % (W as usize / 8), 0);
+    if (p & 15) + W as usize / 8 > 16 {
+        return unsafe { mem::load_acq_misaligned(p, W) };
+    }
+    let v: u64;
+    unsafe {
+        use core::arch::asm;
+        match W {
+            16 => {
+                asm!("ldarh {v:w}, [{p}]", v = out(reg) v, p = in(reg) p, options(nostack, preserves_flags))
+            }
+            32 => {
+                asm!("ldar {v:w}, [{p}]", v = out(reg) v, p = in(reg) p, options(nostack, preserves_flags))
+            }
+            64 => {
+                asm!("ldar {v}, [{p}]", v = out(reg) v, p = in(reg) p, options(nostack, preserves_flags))
+            }
+            _ => unreachable!(),
+        }
+    }
+    v
+}
+
+/// The caller has proved the entire span readable by the guest and all
+/// addresses misaligned by the same amount. Unroll the granule check so
+/// a periodic crossing falls on a predictable branch. No read is widened,
+/// merged, reordered or performed after the last requested element.
+pub(super) unsafe fn packed_words<const W: u32>(
+    first: u64,
+    stride: u64,
+    n: u32,
+    seed: u64,
+    op: u8,
+) -> Option<u64> {
+    if W == 8 || n < 8 || !host().has(HostFeatures::LSE2) {
+        return None;
+    }
+    debug_assert!(first % u64::from(W / 8) != 0 && stride % u64::from(W / 8) == 0);
+    let reduce = |mut acc: u64, f: fn(u64, u64) -> u64| {
+        let mut p = first as usize;
+        for _ in 0..n / 8 {
+            for i in 0..8 {
+                let value = unsafe { load_inside_granule::<W>(p + i * stride as usize) };
+                acc = f(acc, value);
+            }
+            p += 8 * stride as usize;
+        }
+        for _ in 0..n % 8 {
+            acc = f(acc, unsafe { load_inside_granule::<W>(p) });
+            p += stride as usize;
+        }
+        acc
+    };
+    match op {
+        A_ADD => Some(reduce(seed, u64::wrapping_add)),
+        A_SUB => Some(seed.wrapping_sub(reduce(0, u64::wrapping_add))),
+        A_XOR => Some(reduce(seed, |a, b| a ^ b)),
+        _ => None,
+    }
+}
 
 pub(super) struct Reduction {
     addr: Address,
@@ -130,6 +199,9 @@ impl Reduction {
         if stride & mask != 0 {
             self.fold(value, addresses.map(|p| unsafe { mem::load_acq(p, W) }))
         } else if first & mask != 0 {
+            if let Some(v) = unsafe { packed_words::<W>(first, stride, n, value, self.op) } {
+                return v;
+            }
             self.fold(
                 value,
                 addresses.map(|p| unsafe { mem::load_acq_misaligned(p, W) }),
