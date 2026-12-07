@@ -636,3 +636,103 @@ fn interleaved_fills_and_copies_preserve_reused_temporaries_and_partial_writes()
         }
     }
 }
+
+#[test]
+fn scan_preserves_pre_and_post_increment_addresses_and_compare_flags() {
+    for post in [false, true] {
+        for repeat in [false, true] {
+            let ops = assemble(|a| {
+                let mut top = a.create_label();
+                a.set_label(&mut top).unwrap();
+                if !post {
+                    a.lea(rdx, ptr(rdx + 1)).unwrap();
+                }
+                a.cmp(dword_ptr(rcx + rdx * 4 + 3), -1).unwrap();
+                if post {
+                    a.lea(rdx, ptr(rdx + 1)).unwrap();
+                }
+                if repeat { a.je(top) } else { a.jne(top) }.unwrap();
+            });
+            assert!(matches!(Kernel::compile(&ops), Some(Kernel::Scan(_))));
+            for skew in 0..4 {
+                for trip in [1, 2, 11, 32] {
+                    let mut bytes = [if repeat { 0xff } else { 0 }; 192];
+                    let marker = 3 + skew + 4 * (trip - 1);
+                    bytes[marker..marker + 4].fill(if repeat { 0 } else { 0xff });
+                    let mut cpu = input();
+                    cpu.gpr[1] = bytes.as_ptr() as u64 + skew as u64;
+                    cpu.gpr[2] = if post { 0 } else { u64::MAX };
+                    for limit in [1, 2, 17, 38] {
+                        assert_eq!(
+                            compare(&ops, &cpu, limit, &mut bytes),
+                            limit.min(trip as u32)
+                        );
+                    }
+                }
+            }
+            if post {
+                for change in 0..4 {
+                    let mut bad = ops.clone();
+                    match change {
+                        0 => bad[1].kind = K_INC_R,
+                        1 => bad[1].base = 8,
+                        2 => bad[1].index = 2,
+                        _ => bad[1].disp = 2,
+                    }
+                    assert!(Kernel::compile(&bad).is_none());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn reduction_hoists_only_invariant_bounds_and_commits_after_range_checks() {
+    for early in [false, true] {
+        let ops = assemble(|a| {
+            let mut top = a.create_label();
+            a.set_label(&mut top).unwrap();
+            a.or(r9d, dword_ptr(rax)).unwrap();
+            if early {
+                a.add(rax, 4).unwrap();
+            }
+            a.lea(r8, ptr(rcx + rdx * 2 + 12)).unwrap();
+            if !early {
+                a.add(rax, 4).unwrap();
+            }
+            a.cmp(rax, r8).unwrap();
+            a.jne(top).unwrap();
+        });
+        assert!(matches!(Kernel::compile(&ops), Some(Kernel::Reduction(_))));
+        let mut bytes = buffer::<200>();
+        for skew in 0..4 {
+            let mut cpu = input();
+            cpu.gpr[0] = bytes.as_ptr() as u64 + skew;
+            cpu.gpr[1] = cpu.gpr[0];
+            cpu.gpr[2] = 58;
+            cpu.gpr[8] = 0;
+            for limit in [0, 1, 3, 7, 31, 36] {
+                assert_eq!(compare(&ops, &cpu, limit, &mut bytes), limit.min(32));
+            }
+            cpu.gpr[0] = u64::MAX;
+            let mut actual = cpu.clone();
+            let mut plans = Plans::default();
+            let id = plans.prepare(&ops, 0).unwrap();
+            assert_eq!(unsafe { plans.run(&mut actual, id, 0, ops.len(), 123) }, 0);
+            same(&cpu, &actual);
+        }
+        for change in 0..6 {
+            let mut bad = ops.clone();
+            let bound = 1 + usize::from(early);
+            match change {
+                0 => bad[bound].base = 9,
+                1 => bad[bound].base = 8,
+                2 => bad[bound].index = 0,
+                3 => bad[bound].r0 = 1,
+                4 => bad[bound].w = 32,
+                _ => bad[0].index = 8,
+            }
+            assert!(Kernel::compile(&bad).is_none(), "change {change}");
+        }
+    }
+}

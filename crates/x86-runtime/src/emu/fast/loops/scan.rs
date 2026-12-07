@@ -15,11 +15,18 @@ pub(super) struct Scan {
 
 impl Scan {
     pub(super) fn compile(body: &[FastOp], cc: u8) -> Option<Self> {
-        let [inc, cmp] = body else { return None };
+        let [a, b] = body else { return None };
+        // A post-increment must preserve the flags from the memory
+        // compare. ADD and INC are only eligible before that compare.
+        let post = b.kind == K_LEA;
+        let (inc, cmp) = if post { (b, a) } else { (a, b) };
+        let lea = inc.kind == K_LEA && inc.base == inc.r0 && inc.index == RNONE && inc.disp == 1;
         if !matches!(cc, 5 | 6)
             || inc.w != 64
             || !writable(inc.r0)
-            || !(inc.kind == K_INC_R || (inc.kind == K_ALU_RI && inc.x == A_ADD && inc.imm == 1))
+            || !(lea
+                || inc.kind == K_INC_R
+                || (inc.kind == K_ALU_RI && inc.x == A_ADD && inc.imm == 1))
             || !matches!(cmp.w, 8 | 16 | 32 | 64)
             || cmp.x & 63 != A_CMP
         {
@@ -30,15 +37,18 @@ impl Scan {
             K_ALU_MR if cmp.r1 < 16 && cmp.r1 != inc.r0 => cmp.r1,
             _ => return None,
         };
-        let addr = Address::new(cmp)?;
+        let mut addr = Address::new(cmp)?;
         let step = addr.scale(inc.r0);
         if step == 0 {
             return None;
         }
+        if post {
+            addr.disp = addr.disp.wrapping_sub(step);
+        }
         Some(Self {
             addr,
             step,
-            needle: cmp.imm,
+            needle: cmp.imm & W_MASK[(cmp.w >> 4) as usize],
             source,
             cursor: inc.r0,
             width: cmp.w,

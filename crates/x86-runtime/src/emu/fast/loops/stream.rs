@@ -9,6 +9,7 @@ pub(super) struct Reduction {
     addr: Address,
     step: Step,
     stop: Stop,
+    endpoint: Option<Address>,
     dst: u8,
     width: u8,
     op: u8,
@@ -16,8 +17,24 @@ pub(super) struct Reduction {
 
 impl Reduction {
     pub(super) fn compile(body: &[FastOp], cc: u8) -> Option<Self> {
-        let [first, second, test] = body else {
-            return None;
+        let (first, second, test, endpoint) = match body {
+            [a, b, test] => (a, b, test, None),
+            [load, a, b, test] if load.kind == K_ALU_RM && test.kind == K_CMPJ_RR => {
+                let (bound, update) = if a.kind == K_LEA && a.r0 == test.r1 {
+                    (a, b)
+                } else {
+                    (b, a)
+                };
+                if bound.kind != K_LEA
+                    || bound.w != 64
+                    || bound.r0 != test.r1
+                    || !writable(bound.r0)
+                {
+                    return None;
+                }
+                (load, update, test, Some(Address::new(bound)?))
+            }
+            _ => return None,
         };
         let (load, update) = if first.kind == K_ALU_RM {
             (first, second)
@@ -38,6 +55,15 @@ impl Reduction {
             return None;
         }
         let mut addr = Address::new(load)?;
+        if let Some(bound) = endpoint {
+            if addr.scale(stop.other()) != 0
+                || [dst, step.reg, stop.other()]
+                    .into_iter()
+                    .any(|r| bound.scale(r) != 0)
+            {
+                return None;
+            }
+        }
         let stride = addr.scale(step.reg) * step.delta;
         if stride == 0
             || addr.scale(dst) != 0
@@ -53,6 +79,7 @@ impl Reduction {
             addr,
             step,
             stop,
+            endpoint,
             dst,
             width: load.w,
             op,
@@ -60,7 +87,17 @@ impl Reduction {
     }
 
     pub(super) unsafe fn run(&self, cpu: &mut Cpu, limit: u32) -> u32 {
-        let n = self.stop.trips(cpu, self.step, limit);
+        // The endpoint may be recalculated from invariant registers on
+        // every trip. Bind it without changing state before the range check.
+        let stop = match (self.endpoint, self.stop) {
+            (Some(addr), Stop::Compare { below, .. }) => Stop::Compare {
+                end: RNONE,
+                imm: addr.at(cpu),
+                below,
+            },
+            _ => self.stop,
+        };
+        let n = stop.trips(cpu, self.step, limit);
         let first = self.addr.at(cpu);
         let stride = self.addr.scale(self.step.reg) * self.step.delta;
         if n == 0 || !span(first, stride, usize::from(self.width / 8), n) {
@@ -79,7 +116,10 @@ impl Reduction {
             }
         };
         cpu.rset(self.dst, self.width, result);
-        self.stop.finish(cpu, self.step, n);
+        if let Some(bound) = self.endpoint {
+            cpu.rset(self.stop.other(), 64, bound.at(cpu));
+        }
+        stop.finish(cpu, self.step, n);
         n
     }
 

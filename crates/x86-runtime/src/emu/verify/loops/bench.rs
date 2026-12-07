@@ -94,7 +94,13 @@ fn prepare(sb: &mut Sandbox, code: &[Instruction], rva: u32, family: &str) -> Op
     }
     if family == "scan" {
         let mut cursor = init.clone();
-        let reg = body.first()?.op0_register();
+        let post = test.mnemonic() == Mnemonic::Lea;
+        let (inc, test) = if post {
+            (test, body.first()?)
+        } else {
+            (body.first()?, test)
+        };
+        let reg = inc.op0_register();
         let width = test.memory_size().size();
         if !(1..=8).contains(&width) {
             return None;
@@ -102,7 +108,11 @@ fn prepare(sb: &mut Sandbox, code: &[Instruction], rva: u32, family: &str) -> Op
         let equal = branch.condition_code() == ConditionCode::e;
         let rhs = unsafe { init.read_op(test, 1, width as u32 * 8) };
         for i in 1..=TRIPS {
-            cursor.set_reg(reg, cursor.get_reg(reg).wrapping_add(1));
+            cursor.set_reg(
+                reg,
+                init.get_reg(reg)
+                    .wrapping_add(u64::from(i - u32::from(post))),
+            );
             let addr = eff_addr_at_next_ip(&cursor, test);
             if !sb.contains(addr, width as u64) {
                 return None;
@@ -142,10 +152,19 @@ fn prepare(sb: &mut Sandbox, code: &[Instruction], rva: u32, family: &str) -> Op
             },
             _ => return None,
         };
-        let end = init
-            .get_reg(r)
-            .wrapping_add(delta.wrapping_mul(u64::from(TRIPS)));
-        set_end(sb, &mut init, test, end)?;
+        let span = delta.wrapping_mul(u64::from(TRIPS));
+        if let Some(bound) = body.iter().find(|op| {
+            family == "reduction"
+                && test.op1_kind() == OpKind::Register
+                && op.mnemonic() == Mnemonic::Lea
+                && op.op0_register() == test.op1_register()
+        }) {
+            let end = eff_addr_at_next_ip(&init, bound);
+            init.set_reg(r, end.wrapping_sub(span));
+        } else {
+            let end = init.get_reg(r).wrapping_add(span);
+            set_end(sb, &mut init, test, end)?;
+        }
     } else if family != "chase" || test.mnemonic() != Mnemonic::Test {
         return None;
     }
