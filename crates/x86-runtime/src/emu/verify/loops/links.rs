@@ -124,12 +124,14 @@ fn verify_pe_links() {
             // requires the candidate to leave every original byte intact.
             reference.last_bits = init.last_bits;
             unsafe { sb.load_snapshot() };
-            let mut got = init;
+            let mut got = init.clone();
             epoch = epoch.checked_add(1).expect("link trial stamp exhausted");
             entry.fast_gen = epoch;
             successor.fast_gen = epoch;
             cache.index[start] = entry;
             cache.index[next] = successor;
+            cache.fast_gen = epoch;
+            cache.scalar_edges.publish(entry.burst_tag);
             // Exactly one transfer fits. Leave the same extra instruction
             // the real burst reserves for the outer dispatcher.
             let budget = (first.len() + k + 1) as u32;
@@ -137,6 +139,49 @@ fn verify_pe_links() {
                 run_guarded(|| scalar::run_chain(&mut got, &cache, start, epoch, budget))
             }
             .unwrap_or_else(|e| panic!("link {rva:x} trial {trial} fault {e:?}"));
+            if progress.table_chains == 1 {
+                // Replay the exact approved path with its slot hints
+                // removed. A cold ARM transfer would now have to stop.
+                // The warmed proof still has to match the cold run's
+                // charge, partial progress, CPU state and memory image.
+                let cold = unsafe { sb.capture() };
+                unsafe { sb.load_snapshot() };
+                cache.index[start].taken_slot = 0;
+                cache.index[start].fall_slot = 0;
+                let mut replay = init;
+                let warm = unsafe {
+                    run_guarded(|| scalar::run_chain(&mut replay, &cache, start, epoch, budget))
+                }
+                .unwrap_or_else(|e| panic!("warm link {rva:x} trial {trial} fault {e:?}"));
+                assert_eq!(
+                    (
+                        warm.table_chains,
+                        warm.chains,
+                        warm.slot,
+                        warm.done,
+                        warm.steps
+                    ),
+                    (
+                        1,
+                        progress.chains,
+                        progress.slot,
+                        progress.done,
+                        progress.steps
+                    ),
+                    "warm link {rva:x} trial {trial} lost or changed the transfer"
+                );
+                assert_eq!(replay.rip, got.rip, "warm link {rva:x} trial {trial} RIP");
+                match compare_interpreter_state(&replay, &got, unsafe { sb.slice() }, &cold) {
+                    DiffResult::Match => {}
+                    DiffResult::Critical(kind, info) => {
+                        panic!("warm link {rva:x} trial {trial} {kind} {info}")
+                    }
+                    DiffResult::NanPayloadOnly => {
+                        panic!("warm link {rva:x} trial {trial} bit mismatch")
+                    }
+                }
+                got = replay;
+            }
             let done = if progress.chains == 0 {
                 assert!(
                     progress.done < n
