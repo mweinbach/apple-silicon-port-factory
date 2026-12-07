@@ -1,6 +1,6 @@
 //! Data-only loop specialization for the ARM64 interpreter.
 //!
-//! A cached plan describes a complete, decoded, single-entry basic block ending
+//! A cached plan describes a complete, decoded, single-entry loop ending
 //! in a conditional branch to its own head. The preparation pass proves
 //! all register dependencies. A kernel must execute the original ordered
 //! accesses, preserve the final flag producer and commit only complete
@@ -41,11 +41,13 @@ mod vector;
 
 pub(in crate::emu) const MODE_BIT: u64 = 1 << 32;
 pub(in crate::emu) const TAG: u8 = u8::MAX;
+pub(in crate::emu) const SPLIT_TAG: u8 = region::TAG - 1;
+pub(in crate::emu) const MAX_LOOP_INSNS: usize = 2 * BLK_MAX_INSNS;
 // Bound the auxiliary allocation on worker-heavy games. Round the slot
 // size up so the table can grow geometrically without exceeding the cap.
 const TABLE_BYTES: usize = 256 << 10;
 const MAX_PLANS: usize = TABLE_BYTES / core::mem::size_of::<Slot>().next_power_of_two();
-const _: () = assert!(BLK_MAX_INSNS < region::TAG as usize && MAX_PLANS <= u16::MAX as usize);
+const _: () = assert!(MAX_LOOP_INSNS < SPLIT_TAG as usize && MAX_PLANS <= u16::MAX as usize);
 
 #[cfg(test)]
 std::thread_local! {
@@ -179,6 +181,7 @@ pub(in crate::emu) struct Plans {
 
 struct Slot {
     off: u32,
+    tail_off: u32,
     len: u8,
     kernel: Kernel,
 }
@@ -213,6 +216,13 @@ impl Kernel {
         let (branch, body) = ops.split_last()?;
         if body.is_empty() || branch.kind != K_JCC || branch.imm != body[0].ip {
             return None;
+        }
+        if ops.len() > BLK_MAX_INSNS {
+            // Only these proofs admit the larger instruction budget. They
+            // explicitly bound their input sets independently of block size.
+            return masks::Masks::compile(body, branch.x)
+                .map(Self::Masks)
+                .or_else(|| packed::Packed::compile(body, branch.x).map(Self::Packed));
         }
         scan::Scan::compile(body, branch.x)
             .map(Self::Scan)
@@ -295,7 +305,7 @@ impl Plans {
     /// Exhaustion leaves the original interpreter (and any prefix) available.
     pub(in crate::emu) fn prepare(&mut self, ops: &[FastOp], off: u32) -> Option<u16> {
         let id = self.slots.len();
-        if id >= MAX_PLANS || ops.len() > BLK_MAX_INSNS {
+        if id >= MAX_PLANS || ops.len() > MAX_LOOP_INSNS {
             return None;
         }
         let kernel = Kernel::compile(ops)?;
@@ -306,6 +316,7 @@ impl Plans {
         self.heap_bytes = bytes;
         self.slots.push(Slot {
             off,
+            tail_off: u32::MAX,
             len: ops.len() as u8,
             kernel,
         });

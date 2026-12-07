@@ -8,6 +8,7 @@ use super::*;
 use crate::emu::block_cache::{BlkEntry, BlockCache};
 
 mod rows;
+mod split;
 
 pub(in crate::emu) const TAG: u8 = super::TAG - 1;
 

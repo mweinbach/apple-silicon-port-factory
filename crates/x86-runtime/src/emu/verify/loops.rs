@@ -5,21 +5,22 @@
 use super::*;
 use crate::emu::{avx512, fast::loops::Plans, BLK_MAX_INSNS};
 
-/// Decode one normal basic block, within its mapped section. Only blocks
-/// whose final conditional edge returns to the head are candidates.
-fn decode_loop(pe: &MappedPe, ip: u64, insns: &mut Vec<Instruction>) -> bool {
+/// Decode a straight-line loop within its mapped section. The verifier
+/// admits two blocks. The timing harness also needs a single linked JIT
+/// and AOT block, so it supplies the normal decoder limit.
+fn decode_loop(pe: &MappedPe, ip: u64, insns: &mut Vec<Instruction>, max: usize) -> bool {
     insns.clear();
     let Some(&(_, end)) = pe.readable.iter().find(|&&(lo, hi)| lo <= ip && ip < hi) else {
         return false;
     };
-    let size = (end - ip).min((15 * BLK_MAX_INSNS) as u64);
+    let size = (end - ip).min((15 * max) as u64);
     if ip < pe.base as u64 || ip + size > (pe.base + pe.size) as u64 {
         return false;
     }
     let bytes = unsafe { core::slice::from_raw_parts(ip as *const u8, size as usize) };
     for ins in Decoder::with_ip(64, bytes, ip, DecoderOptions::NONE)
         .into_iter()
-        .take(BLK_MAX_INSNS)
+        .take(max)
     {
         if ins.is_invalid() {
             break;
@@ -291,7 +292,7 @@ pub(super) fn verify(
     let mut insns = Vec::with_capacity(BLK_MAX_INSNS);
     let mut ops = Vec::with_capacity(BLK_MAX_INSNS);
     for &ip in ips {
-        if !decode_loop(pe, ip, &mut insns)
+        if !decode_loop(pe, ip, &mut insns, fast::loops::MAX_LOOP_INSNS)
             || cfg.fp_only
                 && !insns
                     .iter()
@@ -303,7 +304,9 @@ pub(super) fn verify(
         let rva = ip.wrapping_sub(pe.base as u64) as u32;
         ops.clear();
         ops.extend(insns.iter().map(fast::lower));
-        fast::fuse(&mut ops);
+        for block in ops.chunks_mut(BLK_MAX_INSNS) {
+            fast::fuse(block);
+        }
         plans.clear();
         let Some(id) = plans.prepare(&ops, 0) else {
             continue;

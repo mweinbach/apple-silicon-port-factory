@@ -504,12 +504,19 @@ unsafe fn interp_burst(
                         op = unsafe { op.add(left) };
                         left = 0;
                     }
-                } else if count == fast::loops::region::TAG {
+                } else if matches!(count, fast::loops::region::TAG | fast::loops::SPLIT_TAG) {
                     // Interior blocks must be independently stamped in this
                     // epoch. The region never fills the cache or invokes a host.
-                    if let Some(done) = fast::loops::region::run(
-                        cpu, &(*blocks_ptr).index, &(*blocks_ptr).ops, blk_ip, fast_gen, budget - n,
-                    ) {
+                    let progress = if count == fast::loops::SPLIT_TAG {
+                        (*blocks_ptr).loops.run_split(
+                            cpu, &(*blocks_ptr).index, &(*blocks_ptr).ops, blk_ip, fast_gen, budget - n,
+                        )
+                    } else {
+                        fast::loops::region::run(
+                            cpu, &(*blocks_ptr).index, &(*blocks_ptr).ops, blk_ip, fast_gen, budget - n,
+                        )
+                    };
+                    if let Some(done) = progress {
                         n += done.steps;
                         #[cfg(test)]
                         TEST_INTERP_BURST_CHAINS.with(|c| c.set(c.get() + u64::from(done.chains)));
@@ -1204,6 +1211,17 @@ unsafe fn emu_run_region(
                                             };
                                         }
                                         ent.fast_gen = fast_gen;
+                                        #[cfg(target_arch = "aarch64")]
+                                        if mflags & fast::loops::MODE_BIT != 0 {
+                                            let last = &*ops_base.add(cur_off + blk_len - 1);
+                                            if blk_len == BLK_MAX_INSNS
+                                                || (last.kind == fast::K_JCC && last.imm < cur_ip)
+                                            {
+                                                let _ = (*blocks_ptr).loops.attach_split(
+                                                    &mut (*blocks_ptr).index, &(*blocks_ptr).ops, slot, fast_gen,
+                                                );
+                                            }
+                                        }
                                     }
                                     safe
                                 };

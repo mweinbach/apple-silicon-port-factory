@@ -329,7 +329,7 @@ fn bench_pe_loops() {
     let mut plans = Plans::default();
     let mut insns = Vec::new();
     for ip in ips {
-        if !decode_loop(&pe, ip, &mut insns)
+        if !decode_loop(&pe, ip, &mut insns, BLK_MAX_INSNS)
             || insns.iter().any(|i| {
                 is_forbidden_ins(i) || i.is_ip_rel_memory_operand() || i.has_segment_prefix()
             })
@@ -369,7 +369,7 @@ fn bench_pe_loops() {
         ips.sort_unstable_by_key(|ip| (ip - pe.base as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
         let (mut accepted, mut tried) = (0, 0);
         for &ip in ips.iter().take(256) {
-            assert!(decode_loop(&pe, ip, &mut insns));
+            assert!(decode_loop(&pe, ip, &mut insns, BLK_MAX_INSNS));
             tried += 1;
             if let Some([fast, loops, jit, aot]) = bench.measure(&pe, &insns, family) {
                 let rva = ip - pe.base as u64;

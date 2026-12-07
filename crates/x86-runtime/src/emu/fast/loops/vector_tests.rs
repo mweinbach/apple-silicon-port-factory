@@ -591,3 +591,87 @@ fn probe_rejects_changing_masks_stale_vector_results_and_oversized_tables() {
     );
     same(&cpu, &actual);
 }
+
+fn wide_masks(lanes: usize, shift: u32, align: u32, mask_first: bool) -> Vec<FastOp> {
+    assemble(|a| {
+        let mut top = a.create_label();
+        a.set_label(&mut top).unwrap();
+        let masks = [ymm7, ymm8, ymm9, ymm10];
+        let bits = [ymm11, ymm12, ymm13, ymm14];
+        let sums = [ymm0, ymm3, ymm4, ymm5];
+        for i in 0..lanes {
+            a.vpmovzxbd(masks[i], qword_ptr(rcx + rax + i as i32 * 8))
+                .unwrap();
+            a.vpcmpgtd(masks[i], masks[i], ymm1).unwrap();
+            a.vpsrld(bits[i], masks[i], shift).unwrap();
+        }
+        for i in 0..lanes {
+            let prev = if i == 0 { ymm6 } else { bits[i - 1] };
+            if i != 0 && mask_first {
+                a.vperm2i128(ymm15, masks[i - 1], masks[i], 0x21).unwrap();
+                a.vpsrld(ymm15, ymm15, shift).unwrap();
+            } else {
+                a.vperm2i128(ymm15, prev, bits[i], 0x21).unwrap();
+            }
+            a.vpalignr(ymm15, bits[i], ymm15, align).unwrap();
+            a.vpxor(ymm15, ymm15, ymm2).unwrap();
+            a.vpand(ymm15, masks[i], ymm15).unwrap();
+            a.vpaddd(sums[i], ymm15, sums[i]).unwrap();
+        }
+        a.add(rax, 8 * lanes as i32).unwrap();
+        a.vmovdqa(ymm6, bits[lanes - 1]).unwrap();
+        a.cmp(rax, r8).unwrap();
+        a.jb(top).unwrap();
+    })
+}
+
+#[test]
+fn wide_adjacent_masks_preserve_intermediate_halves_and_asymmetric_thresholds() {
+    with_upper_state(|mut cpu| {
+        let mut data: [u8; 1024] = core::array::from_fn(|i| (i * 71 + i / 3) as u8);
+        for lanes in [1, 2, 4] {
+            for offset in 0..16 {
+                let ops = wide_masks(
+                    lanes,
+                    if offset == 12 { 31 } else { offset * 2 },
+                    offset,
+                    offset & 2 == 0,
+                );
+                assert!(
+                    matches!(Kernel::compile(&ops), Some(Kernel::Masks(_))),
+                    "lanes={lanes}, offset={offset}"
+                );
+                cpu.gpr[0] = 0;
+                cpu.gpr[1] = data.as_ptr() as u64 + u64::from(offset);
+                cpu.gpr[8] = 251;
+                cpu.xmm[1] = 0xffff_ffff_0000_0041_0000_00b2_0000_005d;
+                cpu.ymm_hi[1] = 0x0000_0020_0000_00bf_0000_0062_0000_0000;
+                cpu.xmm[2] = 0x1357_9bdf_0000_0001_ffff_ffff_0101_0101;
+                cpu.ymm_hi[2] = 0x0000_0001_0000_0000_f0f0_f0f0_1010_1010;
+                cpu.ymm_hi[6] = 0x9e37_79b9_7f4a_7c15_1234_5678_0fed_cba9;
+                for limit in [0, 1, 2, 7, 11, 53] {
+                    compare(&ops, &cpu, limit, &mut data);
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn cross_lane_alignment_requires_register_sources_correct_selector_and_chained_carry() {
+    let ops = wide_masks(4, 31, 12, true);
+    assert_eq!(ops.len(), 39);
+    for i in 0..7 {
+        let mut bad = ops.clone();
+        match i {
+            0 => bad[12].imm ^= 1,
+            1 => bad[12].w = 1,
+            2 => bad[12].x = 3,
+            3 => bad[12].r1 = 13,
+            4 => bad[13].r1 = 6,
+            5 => bad[17].imm = (7 << 8) | 0x22,
+            _ => bad[18].imm ^= 1,
+        }
+        assert!(Kernel::compile(&bad).is_none(), "case {i}");
+    }
+}

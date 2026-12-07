@@ -322,3 +322,112 @@ fn leaf_hook_install_and_remove_invalidate_the_warm_region() {
     }
     assert_eq!(hooked, (9001, 0));
 }
+
+#[test]
+fn split_reduction_requires_both_stamps_and_matches_all_budget_cuts() {
+    // Include a Jcc in a one-instruction tail and a separate trip count
+    // update in the tail. Each block is decoded in its real arena slot.
+    let data: Vec<u8> = (0..8192).map(|i| (i * 29 + i / 11) as u8).collect();
+    for loads in [31, 32, 36] {
+        let stride = loads * 32;
+        let head = guest(|a| {
+            a.set_prefer_short_branch(false);
+            let mut top = a.create_label();
+            a.set_label(&mut top).unwrap();
+            for i in 0..loads {
+                a.vpaddq(ymm2, ymm2, ymmword_ptr(rcx + rax + i * 32))
+                    .unwrap();
+            }
+            a.add(rax, stride).unwrap();
+            a.jne(top).unwrap();
+        });
+        let mut bc = Box::new(BlockCache::new());
+        let (off, len) = unsafe { BlockCache::get(&mut *bc, head, &mut 0) }
+            .ok()
+            .unwrap();
+        assert_eq!(len, BLK_MAX_INSNS);
+        let last = bc.ops[off + len - 1];
+        let tail = last.ip + u64::from(last.len);
+        let (_, end_len) = unsafe { BlockCache::get(&mut *bc, tail, &mut 0) }
+            .ok()
+            .unwrap();
+        let full = (len + end_len) as u32;
+        let a = BlockCache::slot(head);
+        let b = BlockCache::slot(tail);
+        assert_ne!(a, b);
+        let mut initial = Cpu::new_zeroed();
+        initial.rip = head;
+        initial.gpr[0] = (4 * stride as u64).wrapping_neg();
+        initial.gpr[1] = data.as_ptr() as u64 + 4 * stride as u64 + 3;
+        initial.xmm[2] = u128::MAX - 23;
+        initial.set_ymm_hi(2, u128::MAX - 42);
+        initial.jx.lb_on = 1;
+        for (first, second) in [(a, b), (b, a)] {
+            let epoch = bc.sync_fast_gen(loops::MODE_BIT | first as u64);
+            bc.index[first].fast_gen = epoch;
+            assert!(bc
+                .loops
+                .attach_split(&mut bc.index, &bc.ops, first, epoch)
+                .is_none());
+            bc.index[second].fast_gen = epoch;
+            bc.loops
+                .attach_split(&mut bc.index, &bc.ops, second, epoch)
+                .unwrap();
+            assert_eq!(bc.index[a].burst_tag, loops::SPLIT_TAG);
+            assert_eq!(bc.loops.name(bc.index[a].burst_data), "packed");
+            for budget in 1..=4 * full + 1 {
+                let mut run = |tag| {
+                    bc.index[a].burst_tag = tag;
+                    let mut cpu = initial.clone();
+                    loops::EXECUTED.with(|c| c.set(0));
+                    TEST_INTERP_BURST_CHAINS.with(|c| c.set(0));
+                    let e = unsafe { interp_burst(&mut cpu, &mut *bc, a, off, len, epoch, budget) };
+                    let fx = match e.fx {
+                        fast::Fx::Done => None,
+                        fast::Fx::JccNear(t) => Some(t),
+                        _ => panic!("unexpected exit"),
+                    };
+                    (
+                        (e.steps, e.last_ip, e.next_off, e.next_left, fx),
+                        (cpu.gpr, cpu.last_bits, cpu.rip, cpu.rflags(), cpu.pfv),
+                        (cpu.xmm, cpu.ymm_hi, cpu.jx.ymm_dirty),
+                        TEST_INTERP_BURST_CHAINS.with(|c| c.get()),
+                    )
+                };
+                assert_eq!(
+                    run(0),
+                    run(loops::SPLIT_TAG),
+                    "loads={loads}, budget={budget}"
+                );
+                assert_eq!(loops::EXECUTED.with(|c| c.get()) > 0, budget >= full);
+            }
+            for idx in [a, b] {
+                let saved = bc.index[idx];
+                for corrupt in 0..5 {
+                    match corrupt {
+                        0 => bc.index[idx].ip ^= 4,
+                        1 => bc.index[idx].gen = 1,
+                        2 => bc.index[idx].fast_gen = epoch + 1,
+                        3 => bc.index[idx].len -= 1,
+                        _ => {
+                            // Same IP and instructions, different arena allocation.
+                            let start = saved.off as usize;
+                            bc.ops.copy_within(start..start + saved.len as usize, 2048);
+                            bc.index[idx].off = 2048;
+                        }
+                    }
+                    let mut cpu = initial.clone();
+                    let result = unsafe {
+                        bc.loops
+                            .run_split(&mut cpu, &bc.index, &bc.ops, head, epoch, 1024)
+                    };
+                    assert!(result.is_none(), "corruption {corrupt}");
+                    assert_eq!(cpu.gpr, initial.gpr);
+                    assert_eq!(cpu.xmm, initial.xmm);
+                    assert_eq!(cpu.ymm_hi, initial.ymm_hi);
+                    bc.index[idx] = saved;
+                }
+            }
+        }
+    }
+}

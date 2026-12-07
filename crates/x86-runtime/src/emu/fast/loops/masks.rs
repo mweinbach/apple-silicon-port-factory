@@ -30,6 +30,10 @@ enum Value {
     Data(u8),
     Mask(u8),
     Bits(u8),
+    // VPERM2I128 0x21 constructs [previous.high, current.low]
+    // before the two independent 128-bit PALIGNR operations.
+    WindowMask(u8),
+    WindowBits(u8),
     Aligned(u8),
     Mixed(u8),
     Gated(u8),
@@ -61,7 +65,7 @@ fn consistent<T: Copy + Eq>(slot: &mut Option<T>, next: T) -> Option<()> {
 }
 
 impl Proof {
-    fn compute(&mut self, op: &FastOp, a: Value, b: Value) -> Option<Value> {
+    fn compute(&mut self, op: &FastOp, a: Value, b: Value, wide: bool) -> Option<Value> {
         use Value::*;
         let imm = op.imm as u8;
         match (op.kind, op.x, a, b) {
@@ -82,10 +86,21 @@ impl Proof {
                 consistent(&mut self.shift, imm)?;
                 Some(Bits(i))
             }
+            (K_YMM_LANE, 2, Mask(j), Mask(i)) if imm == 0x21 && i == j + 1 => Some(WindowMask(i)),
+            (K_YMM_LANE, 2, Bits(j), Bits(i)) if imm == 0x21 && i == j + 1 => Some(WindowBits(i)),
+            (K_YMM_LANE, 2, Entry(reg), Bits(0)) if imm == 0x21 => {
+                consistent(&mut self.carry, reg)?;
+                Some(WindowBits(0))
+            }
+            (K_VSHUF_RR, VS_PSRLD_I, _, WindowMask(i)) if imm < 32 => {
+                consistent(&mut self.shift, imm)?;
+                Some(WindowBits(i))
+            }
             (K_VSHUF_RR, VS_PALIGNR, Bits(i), prior) if imm < 16 => {
                 match prior {
-                    Entry(reg) if i == 0 => consistent(&mut self.carry, reg)?,
-                    Bits(j) if i == j + 1 => {}
+                    WindowBits(j) if wide && j == i => {}
+                    Entry(reg) if !wide && i == 0 => consistent(&mut self.carry, reg)?,
+                    Bits(j) if !wide && i == j + 1 => {}
                     _ => return None,
                 }
                 consistent(&mut self.align, imm)?;
@@ -120,7 +135,7 @@ pub(super) struct Masks {
     carry: u8,
     shift: u8,
     align: u8,
-    sums: [u8; 2],
+    sums: [u8; 4],
     lanes: u8,
     tail: Box<[FastOp]>,
 }
@@ -143,7 +158,7 @@ impl Masks {
         let addr = Address::new(first)?;
         let input = Input::parse(first)?;
         let mode = first.w & 3;
-        if mode > VM_V128 || stop.changed(addr.base) || stop.changed(addr.index) {
+        if mode > VM_V256 || stop.changed(addr.base) || stop.changed(addr.index) {
             return None;
         }
         let mut proof = Proof::default();
@@ -153,12 +168,14 @@ impl Masks {
             if pos == at {
                 continue;
             }
-            if op.w & 3 != mode || op.r0 >= 16 {
+            // The lane permute format uses w for register vs memory.
+            let permute = op.kind == K_YMM_LANE && op.x == 2 && op.w == 0 && mode == VM_V256;
+            if (!permute && op.w & 3 != mode) || op.r0 >= 16 {
                 return None;
             }
             let value = if op.kind == K_PMOVX || op.kind == K_VSHUF_RM && op.x & 63 == VS_MOV {
                 if pos > at
-                    || lanes >= 2
+                    || lanes >= 4
                     || Input::parse(op)? != input
                     || !Address::new(op)?.follows(&addr, u64::from(lanes) * u64::from(input.bytes))
                 {
@@ -167,7 +184,7 @@ impl Masks {
                 lanes += 1;
                 Value::Data(lanes - 1)
             } else {
-                if !matches!(op.kind, K_VINT_RR | K_VSHUF_RR) || op.r1 >= 16 {
+                if (!permute && !matches!(op.kind, K_VINT_RR | K_VSHUF_RR)) || op.r1 >= 16 {
                     return None;
                 }
                 let left = (op.imm >> 8) as usize & 15;
@@ -175,21 +192,21 @@ impl Masks {
                 if !(op.kind == K_VSHUF_RR && matches!(op.x, VS_MOV | VS_PSRLD_I)) {
                     live |= (1 << left) & !writes;
                 }
-                proof.compute(op, regs[left], regs[op.r1 as usize])?
+                proof.compute(op, regs[left], regs[op.r1 as usize], mode == VM_V256)?
             };
             writes |= 1 << op.r0;
             regs[op.r0 as usize] = value;
         }
         let (relation, threshold) = proof.relation?;
         let (xor, carry) = (proof.xor?, proof.carry?);
-        if lanes == 0
+        if !matches!(lanes, 1 | 2 | 4)
             || addr.scale(step.reg) * step.delta != u64::from(input.bytes * lanes)
             || writes & ((1 << threshold) | (1 << xor)) != 0
             || !matches!(regs[carry as usize], Value::Bits(i) if i + 1 == lanes)
         {
             return None;
         }
-        let mut sums = [RNONE; 2];
+        let mut sums = [RNONE; 4];
         let mut carried = 1u16 << carry;
         for (r, &value) in regs.iter().enumerate() {
             if let Value::Sum(reg, i) = value {
@@ -241,10 +258,17 @@ impl Masks {
             return 0;
         }
         if n > 1 {
-            if self.lanes == 2 {
-                unsafe { self.reduce::<2>(cpu, start as usize, n - 1) }
-            } else {
-                unsafe { self.reduce::<1>(cpu, start as usize, n - 1) }
+            let start = start as usize;
+            unsafe {
+                match (self.mode == VM_V256, self.lanes) {
+                    (false, 1) => self.reduce::<1, false>(cpu, start, n - 1),
+                    (false, 2) => self.reduce::<2, false>(cpu, start, n - 1),
+                    (false, 4) => self.reduce::<4, false>(cpu, start, n - 1),
+                    (true, 1) => self.reduce::<1, true>(cpu, start, n - 1),
+                    (true, 2) => self.reduce::<2, true>(cpu, start, n - 1),
+                    (true, 4) => self.reduce::<4, true>(cpu, start, n - 1),
+                    _ => unreachable!(),
+                }
             }
             self.stop.finish(cpu, self.step, n - 1);
         }
@@ -256,53 +280,58 @@ impl Masks {
         n
     }
 
-    unsafe fn reduce<const N: usize>(&self, cpu: &mut Cpu, mut p: usize, trips: u32) {
-        let threshold = cpu.xmm[self.threshold as usize];
-        let xor = cpu.xmm[self.xor as usize];
-        let mut carry = cpu.xmm[self.carry as usize];
-        let mut sums: [u128; N] = core::array::from_fn(|i| cpu.xmm[self.sums[i] as usize]);
+    unsafe fn reduce<const N: usize, const WIDE: bool>(
+        &self,
+        cpu: &mut Cpu,
+        mut p: usize,
+        trips: u32,
+    ) {
+        let pair = |reg: u8| (cpu.xmm[reg as usize], cpu.ymm_hi[reg as usize]);
+        let threshold = pair(self.threshold);
+        let xor = pair(self.xor);
+        let mut carry = pair(self.carry);
+        let mut sums: [(u128, u128); N] = core::array::from_fn(|i| pair(self.sums[i]));
         let mut run = |input: Input, relation: Relation, shift: u8, align: u8| {
+            let half = |sum: &mut u128, data, threshold, prior, xor| {
+                let mask = match relation {
+                    Relation::Greater => sk::pcmpgtd(data, threshold),
+                    Relation::Less => sk::pcmpgtd(threshold, data),
+                    Relation::Equal => sk::pcmpeqd(data, threshold),
+                };
+                let bits = sk::pshift_d(mask, u64::from(shift), 1);
+                *sum = sk::paddd(*sum, gated(bits, prior, align, xor, mask));
+                bits
+            };
             for _ in 0..trips {
                 for sum in &mut sums {
-                    let (data, _) = unsafe { input.read(p, false) };
+                    let (lo, hi) = unsafe { input.read(p, WIDE) };
                     p += usize::from(input.bytes);
-                    let mask = match relation {
-                        Relation::Greater => sk::pcmpgtd(data, threshold),
-                        Relation::Less => sk::pcmpgtd(threshold, data),
-                        Relation::Equal => sk::pcmpeqd(data, threshold),
-                    };
-                    let bits = sk::pshift_d(mask, u64::from(shift), 1);
-                    *sum = sk::paddd(*sum, gated(bits, carry, align, xor, mask));
-                    carry = bits;
+                    let prior = if WIDE { carry.1 } else { carry.0 };
+                    carry.0 = half(&mut sum.0, lo, threshold.0, prior, xor.0);
+                    if WIDE {
+                        carry.1 = half(&mut sum.1, hi, threshold.1, carry.0, xor.1);
+                    }
                 }
             }
         };
         // A one-dword window over the sign bits of unsigned byte compares
         // maps directly to constant NEON lane shifts and extract.
-        match (self.input, self.shift, self.align) {
-            (
-                Input {
-                    bytes: 4,
-                    extend: Some(3),
-                },
-                31,
-                12,
-            ) => {
-                let input = Input {
-                    bytes: 4,
-                    extend: Some(3),
-                };
-                match self.relation {
-                    Relation::Greater => run(input, Relation::Greater, 31, 12),
-                    Relation::Less => run(input, Relation::Less, 31, 12),
-                    Relation::Equal => run(input, Relation::Equal, 31, 12),
-                }
+        let bytes = Input {
+            bytes: if WIDE { 8 } else { 4 },
+            extend: Some(3),
+        };
+        if self.input == bytes && self.shift == 31 && self.align == 12 {
+            match self.relation {
+                Relation::Greater => run(bytes, Relation::Greater, 31, 12),
+                Relation::Less => run(bytes, Relation::Less, 31, 12),
+                Relation::Equal => run(bytes, Relation::Equal, 31, 12),
             }
-            _ => run(self.input, self.relation, self.shift, self.align),
+        } else {
+            run(self.input, self.relation, self.shift, self.align);
         }
-        vector::put(cpu, self.carry, self.mode, carry, 0);
-        for (&reg, sum) in self.sums.iter().zip(sums) {
-            vector::put(cpu, reg, self.mode, sum, 0);
+        vector::put(cpu, self.carry, self.mode, carry.0, carry.1);
+        for (&reg, (lo, hi)) in self.sums.iter().zip(sums) {
+            vector::put(cpu, reg, self.mode, lo, hi);
         }
     }
 }
