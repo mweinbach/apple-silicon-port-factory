@@ -204,32 +204,28 @@ unsafe fn load_acq_unaligned(p: usize, bits: u32) -> u64 {
     v
 }
 
+/// Acquire load from an address already proven naturally aligned for
+/// `bits`. The loop interpreter can prove alignment once for a whole stream.
+#[inline(always)]
+pub(super) unsafe fn load_acq_aligned(p: usize, bits: u32) -> u64 {
+    debug_assert!(matches!(bits, 8 | 16 | 32 | 64) && p % (bits / 8) as usize == 0);
+    match bits {
+        8 => (*(p as *const AtomicU8)).load(Ordering::Acquire) as u64,
+        16 => (*(p as *const AtomicU16)).load(Ordering::Acquire) as u64,
+        32 => (*(p as *const AtomicU32)).load(Ordering::Acquire) as u64,
+        64 => (*(p as *const AtomicU64)).load(Ordering::Acquire),
+        _ => unreachable!(),
+    }
+}
+
 /// Acquire load of `bits` (8/16/32/64) at `p`.
 #[inline(always)]
 pub(super) unsafe fn load_acq(p: usize, bits: u32) -> u64 {
     match bits {
-        8 => (*(p as *const AtomicU8)).load(Ordering::Acquire) as u64,
-        16 => {
-            if (p & 1) == 0 {
-                (*(p as *const AtomicU16)).load(Ordering::Acquire) as u64
-            } else {
-                load_acq_unaligned(p, 16)
-            }
-        }
-        32 => {
-            if (p & 3) == 0 {
-                (*(p as *const AtomicU32)).load(Ordering::Acquire) as u64
-            } else {
-                load_acq_unaligned(p, 32)
-            }
-        }
-        64 => {
-            if (p & 7) == 0 {
-                (*(p as *const AtomicU64)).load(Ordering::Acquire)
-            } else {
-                load_acq_unaligned(p, 64)
-            }
-        }
+        8 => load_acq_aligned(p, 8),
+        16 if p & 1 == 0 => load_acq_aligned(p, 16),
+        32 if p & 3 == 0 => load_acq_aligned(p, 32),
+        64 if p & 7 == 0 => load_acq_aligned(p, 64),
         _ => load_acq_unaligned(p, bits),
     }
 }
@@ -245,32 +241,27 @@ unsafe fn store_rel_unaligned(p: usize, bits: u32, v: u64) {
     }
 }
 
+/// Release store to an address proven naturally aligned for `bits`.
+#[inline(always)]
+pub(super) unsafe fn store_rel_aligned(p: usize, bits: u32, v: u64) {
+    debug_assert!(matches!(bits, 8 | 16 | 32 | 64) && p % (bits / 8) as usize == 0);
+    match bits {
+        8 => (*(p as *const AtomicU8)).store(v as u8, Ordering::Release),
+        16 => (*(p as *const AtomicU16)).store(v as u16, Ordering::Release),
+        32 => (*(p as *const AtomicU32)).store(v as u32, Ordering::Release),
+        64 => (*(p as *const AtomicU64)).store(v, Ordering::Release),
+        _ => unreachable!(),
+    }
+}
+
 /// Release store of the low `bits` (8/16/32/64) of `v` at `p`.
 #[inline(always)]
 pub(super) unsafe fn store_rel(p: usize, bits: u32, v: u64) {
     match bits {
-        8 => (*(p as *const AtomicU8)).store(v as u8, Ordering::Release),
-        16 => {
-            if (p & 1) == 0 {
-                (*(p as *const AtomicU16)).store(v as u16, Ordering::Release);
-            } else {
-                store_rel_unaligned(p, 16, v);
-            }
-        }
-        32 => {
-            if (p & 3) == 0 {
-                (*(p as *const AtomicU32)).store(v as u32, Ordering::Release);
-            } else {
-                store_rel_unaligned(p, 32, v);
-            }
-        }
-        64 => {
-            if (p & 7) == 0 {
-                (*(p as *const AtomicU64)).store(v, Ordering::Release);
-            } else {
-                store_rel_unaligned(p, 64, v);
-            }
-        }
+        8 => store_rel_aligned(p, 8, v),
+        16 if p & 1 == 0 => store_rel_aligned(p, 16, v),
+        32 if p & 3 == 0 => store_rel_aligned(p, 32, v),
+        64 if p & 7 == 0 => store_rel_aligned(p, 64, v),
         _ => store_rel_unaligned(p, bits, v),
     }
 }

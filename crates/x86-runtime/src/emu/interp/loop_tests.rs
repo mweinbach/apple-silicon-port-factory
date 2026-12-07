@@ -182,3 +182,30 @@ fn byte_recurrences_match_at_every_budget_cut() {
         compare_budgets(ip, &cpu, 155, None);
     }
 }
+
+#[test]
+fn memory_and_register_state_match_across_partial_copy_loops() {
+    for near in [false, true] {
+        let ip = guest(|a| {
+            a.set_prefer_short_branch(!near);
+            let mut top = a.create_label();
+            a.set_label(&mut top).unwrap();
+            a.mov(eax, dword_ptr(rcx)).unwrap();
+            a.mov(dword_ptr(rdx), eax).unwrap();
+            a.lea(rcx, qword_ptr(rcx + 4)).unwrap();
+            a.add(rdx, 4).unwrap();
+            a.cmp(rcx, r8).unwrap();
+            a.jb(top).unwrap();
+        });
+        let mut bytes: [u8; 224] = core::array::from_fn(|i| (123 * i + 7) as u8);
+        let mut cpu = Cpu::new_zeroed();
+        cpu.gpr[0] = u64::MAX;
+        cpu.gpr[1] = bytes.as_mut_ptr() as u64;
+        cpu.gpr[2] = cpu.gpr[1] + if near { 4 } else { 3 };
+        cpu.gpr[8] = cpu.gpr[1] + 87;
+        cpu.jx.lb_on = 1;
+        cpu.last_bits.fill(16);
+        cpu.pfv = 0x88;
+        compare_budgets(ip, &cpu, 140, Some(&mut bytes));
+    }
+}

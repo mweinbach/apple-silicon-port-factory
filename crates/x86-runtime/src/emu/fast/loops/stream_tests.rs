@@ -1,0 +1,319 @@
+use super::*;
+
+fn buffer<const N: usize>() -> [u8; N] {
+    core::array::from_fn(|i| (137 * i + 127 + i / 31) as u8)
+}
+
+#[test]
+fn scalar_reductions_keep_partial_writes_and_final_flags() {
+    for width in [8, 16, 32, 64] {
+        for op in 0..5 {
+            for before in [false, true] {
+                let ops = assemble(|a| {
+                    let mut top = a.create_label();
+                    a.set_label(&mut top).unwrap();
+                    if before {
+                        a.inc(rdx).unwrap();
+                    }
+                    macro_rules! alu {
+                        ($dst:expr, $src:expr) => {
+                            match op {
+                                0 => a.add($dst, $src),
+                                1 => a.sub($dst, $src),
+                                2 => a.xor($dst, $src),
+                                3 => a.and($dst, $src),
+                                _ => a.or($dst, $src),
+                            }
+                            .unwrap()
+                        };
+                    }
+                    match width {
+                        8 => alu!(al, byte_ptr(rcx + rdx)),
+                        16 => alu!(ax, word_ptr(rcx + rdx * 2)),
+                        32 => alu!(eax, dword_ptr(rcx + rdx * 4)),
+                        _ => alu!(rax, qword_ptr(rcx + rdx * 8)),
+                    }
+                    if !before {
+                        a.inc(rdx).unwrap();
+                    }
+                    a.cmp(rdx, r8).unwrap();
+                    a.jb(top).unwrap();
+                });
+                for skew in 0..8 {
+                    let mut data = buffer::<611>();
+                    let mut cpu = input();
+                    cpu.gpr[1] = data.as_ptr() as u64 + skew;
+                    cpu.gpr[2] = 0;
+                    cpu.gpr[8] = 71;
+                    cpu.jx.lb_on = (skew & 1) as u8;
+                    for limit in [1, 3, 4, 5, 6, 7, 8, 33, 80] {
+                        compare(&ops, &cpu, limit, &mut data);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn streams_preserve_order_for_overlap_and_invariant_sources() {
+    for variant in 0..6 {
+        let ops = assemble(|a| {
+            let mut top = a.create_label();
+            a.set_label(&mut top).unwrap();
+            match variant {
+                0 => {
+                    a.mov(al, byte_ptr(rdx)).unwrap();
+                    a.mov(byte_ptr(rcx), al).unwrap();
+                }
+                1 => {
+                    a.movzx(eax, word_ptr(rdx)).unwrap();
+                    a.mov(word_ptr(rcx), ax).unwrap();
+                }
+                2 => {
+                    a.mov(eax, dword_ptr(rdx)).unwrap();
+                    a.mov(dword_ptr(rcx), eax).unwrap();
+                }
+                3 => {
+                    a.mov(rax, qword_ptr(rdx)).unwrap();
+                    a.mov(qword_ptr(rcx), rax).unwrap();
+                }
+                4 => {
+                    a.movsx(rax, byte_ptr(rdx)).unwrap();
+                    a.mov(byte_ptr(rcx), al).unwrap();
+                }
+                _ => {
+                    a.mov(ax, word_ptr(rdx)).unwrap();
+                    a.mov(word_ptr(rcx), ax).unwrap();
+                }
+            }
+            if variant != 2 {
+                a.add(rdx, 3).unwrap();
+            }
+            a.lea(rcx, qword_ptr(rcx + 3)).unwrap();
+            if variant & 1 == 1 {
+                a.add(r10d, -1).unwrap();
+            } else {
+                a.sub(r10, 1).unwrap();
+            }
+            a.jne(top).unwrap();
+        });
+        for disp in -11..=11 {
+            for count in [0, 1, 17, 0x8000_0000u64, u64::MAX] {
+                let mut data = buffer::<448>();
+                let mut cpu = input();
+                cpu.gpr[1] = data.as_mut_ptr() as u64 + 32;
+                cpu.gpr[2] = cpu.gpr[1].wrapping_add_signed(disp);
+                cpu.gpr[10] = count;
+                for limit in [1, 7, 128] {
+                    compare(&ops, &cpu, limit, &mut data);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn interleaved_addresses_use_the_right_side_of_each_update() {
+    let ops = assemble(|a| {
+        let mut top = a.create_label();
+        a.set_label(&mut top).unwrap();
+        a.mov(eax, dword_ptr(rcx + r8 * 2)).unwrap();
+        a.inc(rcx).unwrap();
+        a.mov(dword_ptr(rdx - 3), eax).unwrap();
+        a.mov(byte_ptr(rdx + 1), r9b).unwrap();
+        a.lea(rdx, qword_ptr(rdx + 8)).unwrap();
+        a.movzx(eax, byte_ptr(rcx + 5)).unwrap();
+        a.mov(byte_ptr(rdx - 6), al).unwrap();
+        a.mov(word_ptr(rdx - 5), -259).unwrap();
+        a.mov(ax, word_ptr(rcx + 17)).unwrap();
+        a.mov(word_ptr(rdx - 2), ax).unwrap();
+        a.cmp(rdx, r11).unwrap();
+        a.jb(top).unwrap();
+    });
+    for skew in 0..8 {
+        for distance in [0, 1, 8, 9, 133, 256, 499] {
+            let mut data = buffer::<604>();
+            let mut cpu = input();
+            cpu.gpr[1] = data.as_mut_ptr() as u64 + 10;
+            cpu.gpr[2] = data.as_mut_ptr() as u64 + 17 + skew;
+            cpu.gpr[8] = 1;
+            cpu.gpr[11] = cpu.gpr[2] + distance;
+            for limit in [1, 7, 63] {
+                compare(&ops, &cpu, limit, &mut data);
+            }
+        }
+    }
+}
+
+fn mixed_fill() -> Vec<FastOp> {
+    assemble(|a| {
+        let mut top = a.create_label();
+        a.set_label(&mut top).unwrap();
+        a.mov(qword_ptr(rcx), r8).unwrap();
+        a.mov(dword_ptr(rdx), -123).unwrap();
+        a.lea(rcx, qword_ptr(rcx + 8)).unwrap();
+        a.lea(rdx, qword_ptr(rdx + 4)).unwrap();
+        a.sub(r9d, 1).unwrap();
+        a.jne(top).unwrap();
+    })
+}
+
+#[test]
+fn mixed_fill_preflights_every_range_and_bounds_plan_storage() {
+    let ops = mixed_fill();
+    let mut data = buffer::<312>();
+    let mut cpu = input();
+    cpu.gpr[1] = data.as_mut_ptr() as u64 + 3;
+    cpu.gpr[2] = cpu.gpr[1] + 27;
+    cpu.gpr[9] = 36;
+    compare(&ops, &cpu, 37, &mut data);
+    let mut plans = Plans::default();
+    let id = plans.prepare(&ops, 20).unwrap();
+    for addr in [0u64, 0xffff, 0x7fff_ffff_fffc, u64::MAX] {
+        let before = data;
+        cpu.gpr[2] = addr;
+        let mut actual = cpu.clone();
+        assert_eq!(unsafe { plans.run(&mut actual, id, 20, ops.len(), 160) }, 0);
+        same(&actual, &cpu);
+        assert_eq!(before, data);
+    }
+    while plans.prepare(&ops, 21).is_some() {}
+    assert!(plans.heap_bytes > 0 && plans.heap_bytes <= TABLE_BYTES);
+    plans.clear();
+    assert_eq!(plans.heap_bytes, 0);
+}
+
+#[test]
+fn pointer_walk_preserves_null_count_and_partial_progress() {
+    for do_count in [false, true] {
+        let ops = assemble(|a| {
+            let mut top = a.create_label();
+            a.set_label(&mut top).unwrap();
+            a.mov(rax, qword_ptr(rax + rdx + 3)).unwrap();
+            if do_count {
+                a.sub(r10, 1).unwrap();
+            } else {
+                a.inc(ecx).unwrap();
+                a.test(rax, rax).unwrap();
+            }
+            a.jne(top).unwrap();
+        });
+        for skew in 0..8 {
+            let mut bytes = [0u8; 1032];
+            let mut cpu = input();
+            let start = bytes.as_mut_ptr() as u64 + skew as u64;
+            cpu.gpr[0] = start;
+            cpu.gpr[2] = 2;
+            cpu.gpr[10] = 63;
+            for i in 0..62 {
+                let off = i * 16 + skew + 5;
+                bytes[off..off + 8].copy_from_slice(&(start + (i as u64 + 1) * 16).to_le_bytes());
+            }
+            for limit in [0, 1, 31, 62, 63, 70] {
+                compare(&ops, &cpu, limit, &mut bytes);
+            }
+            if do_count {
+                let mut plans = Plans::default();
+                let id = plans.prepare(&ops, 20).unwrap();
+                cpu.gpr[10] = 72;
+                assert_eq!(unsafe { plans.run(&mut cpu, id, 20, ops.len(), 241) }, 63);
+                assert_eq!(cpu.gpr[10], 9);
+                assert_eq!(cpu.gpr[0], 0);
+                let before = cpu.clone();
+                assert_eq!(unsafe { plans.run(&mut cpu, id, 20, ops.len(), 241) }, 0);
+                same(&before, &cpu);
+            }
+        }
+    }
+}
+
+#[test]
+fn streams_refuse_hidden_writes_and_data_dependent_addresses() {
+    for change in 0..11 {
+        let mut bad = mixed_fill();
+        match change {
+            0 => bad[0].r1 = 1,
+            1 => bad[0].r1 = 2,
+            2 => bad[0].r1 = 9,
+            3 => bad[1].base = 9,
+            4 => bad[1].index = 9,
+            5 => bad[1].base |= B_GS,
+            6 => bad[2].base |= B_ADDR32,
+            7 => bad[3].kind = K_GENERIC,
+            8 => bad[4].r0 = 2,
+            9 => bad[4].r0 = 1,
+            _ => bad[4].kind = K_DEC_R,
+        }
+        assert!(Kernel::compile(&bad).is_none(), "change={change}");
+    }
+    let ops = assemble(|a| {
+        let mut top = a.create_label();
+        a.set_label(&mut top).unwrap();
+        a.mov(rax, qword_ptr(rcx)).unwrap();
+        a.mov(qword_ptr(r8 + rcx), rax).unwrap();
+        a.add(rcx, 8).unwrap();
+        a.cmp(rcx, r9).unwrap();
+        a.jne(top).unwrap();
+    });
+    for change in 0..9 {
+        let mut bad = ops.clone();
+        match change {
+            0 => bad[0].index = 0,
+            1 => bad[1].index = 0,
+            2 => bad[1].r1 = 3,
+            3 => bad[1].w = 16,
+            4 => bad[0].r0 = 4,
+            5 => bad[2].imm = 0,
+            6 => bad[2].imm = 65536,
+            7 => bad[3].r1 = 0,
+            _ => bad[3].r1 = 1,
+        }
+        assert!(Kernel::compile(&bad).is_none(), "change={change}");
+    }
+}
+
+#[test]
+fn aligned_constant_stride_copies_and_fills_keep_element_order() {
+    for width in [8, 16, 32, 64] {
+        for copy in [false, true] {
+            let ops = assemble(|a| {
+                let mut top = a.create_label();
+                a.set_label(&mut top).unwrap();
+                if copy {
+                    match width {
+                        8 => a.mov(al, byte_ptr(rdx)),
+                        16 => a.mov(ax, word_ptr(rdx)),
+                        32 => a.mov(eax, dword_ptr(rdx)),
+                        _ => a.mov(rax, qword_ptr(rdx)),
+                    }
+                    .unwrap();
+                }
+                match width {
+                    8 => a.mov(byte_ptr(rcx), al),
+                    16 => a.mov(word_ptr(rcx), ax),
+                    32 => a.mov(dword_ptr(rcx), eax),
+                    _ => a.mov(qword_ptr(rcx), rax),
+                }
+                .unwrap();
+                if copy {
+                    a.add(rdx, width / 8).unwrap();
+                }
+                a.add(rcx, width / 8).unwrap();
+                a.sub(r9d, 1).unwrap();
+                a.jne(top).unwrap();
+            });
+            for skew in [0, 1] {
+                for distance in [0, 8, 48, 268] {
+                    let mut bytes = buffer::<800>();
+                    let mut cpu = input();
+                    cpu.gpr[2] = ((bytes.as_mut_ptr() as u64 + 7) & !7) + skew;
+                    cpu.gpr[1] = cpu.gpr[2] + distance;
+                    cpu.gpr[0] = 0x1234_5678_9876_5432;
+                    cpu.gpr[9] = 61;
+                    compare(&ops, &cpu, 75, &mut bytes);
+                }
+            }
+        }
+    }
+}

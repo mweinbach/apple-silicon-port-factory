@@ -38,19 +38,27 @@ impl Step {
 pub(super) struct Down {
     pub reg: u8,
     pub width: u8,
+    add: bool,
 }
 
 impl Down {
     pub fn parse(op: &FastOp, cc: u8) -> Option<Self> {
         (cc == 6
             && op.kind == K_ALU_RI
-            && op.x == A_SUB
-            && op.imm == 1
+            && ((op.x == A_SUB && op.imm == 1)
+                || (op.x == A_ADD
+                    && op.imm
+                        == if op.w == 32 {
+                            u32::MAX as u64
+                        } else {
+                            u64::MAX
+                        }))
             && matches!(op.w, 32 | 64)
             && writable(op.r0))
         .then_some(Self {
             reg: op.r0,
             width: op.w,
+            add: op.x == A_ADD,
         })
     }
 
@@ -70,7 +78,12 @@ impl Down {
         let penultimate = cpu
             .rget(self.reg, self.width)
             .wrapping_sub(u64::from(trips - 1));
-        let value = cpu.update_flags_sub(penultimate, 1, u32::from(self.width));
+        // ADD -1 and SUB 1 disagree on CF even when the result is identical.
+        let value = if self.add {
+            cpu.update_flags_add(penultimate, u64::MAX, u32::from(self.width))
+        } else {
+            cpu.update_flags_sub(penultimate, 1, u32::from(self.width))
+        };
         cpu.rset(self.reg, self.width, value);
     }
 }

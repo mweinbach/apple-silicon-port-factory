@@ -224,3 +224,6 @@ fn scan_stops_at_last_byte_before_inaccessible_page() {
 
 #[path = "hash_tests.rs"]
 mod hash_tests;
+
+#[path = "stream_tests.rs"]
+mod stream_tests;

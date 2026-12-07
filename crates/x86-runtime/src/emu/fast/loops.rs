@@ -18,14 +18,17 @@ use std::sync::OnceLock;
 mod control;
 mod hash;
 mod scan;
+mod stream;
 #[cfg(test)]
 mod tests;
+mod transfer;
 
 pub(in crate::emu) const MODE_BIT: u64 = 1 << 32;
 pub(in crate::emu) const TAG: u8 = u8::MAX;
 // Bound the auxiliary allocation on worker-heavy games. Round the slot
 // size up so the table can grow geometrically without exceeding the cap.
-const MAX_PLANS: usize = (256 << 10) / core::mem::size_of::<Slot>().next_power_of_two();
+const TABLE_BYTES: usize = 256 << 10;
+const MAX_PLANS: usize = TABLE_BYTES / core::mem::size_of::<Slot>().next_power_of_two();
 const _: () = assert!(BLK_MAX_INSNS < TAG as usize && MAX_PLANS <= u16::MAX as usize);
 
 #[cfg(test)]
@@ -60,9 +63,12 @@ impl Counter {
 static SCAN: Counter = Counter::new("scan");
 static MULTIPLY: Counter = Counter::new("multiply");
 static TABLE: Counter = Counter::new("table");
+static TRANSFER: Counter = Counter::new("transfer");
+static REDUCTION: Counter = Counter::new("reduction");
+static CHASE: Counter = Counter::new("chase");
 
 fn report() {
-    for counter in [&SCAN, &MULTIPLY, &TABLE] {
+    for counter in [&SCAN, &MULTIPLY, &TABLE, &TRANSFER, &REDUCTION, &CHASE] {
         let ops = counter.guest_ops.load(Ordering::Relaxed);
         if ops != 0 {
             log::info!("emu: loop-kernel {} guest_ops={ops}", counter.name);
@@ -84,6 +90,7 @@ fn stats() -> bool {
 #[derive(Default)]
 pub(in crate::emu) struct Plans {
     slots: Vec<Slot>,
+    heap_bytes: usize,
 }
 
 struct Slot {
@@ -96,6 +103,9 @@ enum Kernel {
     Scan(scan::Scan),
     Multiply(hash::Multiply),
     Table(hash::Table),
+    Transfer(transfer::Transfer),
+    Reduction(stream::Reduction),
+    Chase(stream::Chase),
 }
 
 impl Kernel {
@@ -108,12 +118,23 @@ impl Kernel {
             .map(Self::Scan)
             .or_else(|| hash::Multiply::compile(body, branch.x).map(Self::Multiply))
             .or_else(|| hash::Table::compile(body, branch.x).map(Self::Table))
+            .or_else(|| stream::Reduction::compile(body, branch.x).map(Self::Reduction))
+            .or_else(|| stream::Chase::compile(body, branch.x).map(Self::Chase))
+            .or_else(|| transfer::Transfer::compile(body, branch.x).map(Self::Transfer))
+    }
+
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Transfer(t) => t.heap_bytes(),
+            _ => 0,
+        }
     }
 }
 
 impl Plans {
     pub(in crate::emu) fn clear(&mut self) {
         self.slots.clear();
+        self.heap_bytes = 0;
     }
 
     /// Prepared only after the normal sticky-interpreter and routing checks.
@@ -124,6 +145,11 @@ impl Plans {
             return None;
         }
         let kernel = Kernel::compile(ops)?;
+        let bytes = self.heap_bytes + kernel.heap_bytes();
+        if bytes > TABLE_BYTES {
+            return None;
+        }
+        self.heap_bytes = bytes;
         self.slots.push(Slot {
             off,
             len: ops.len() as u8,
@@ -160,6 +186,9 @@ impl Plans {
             Kernel::Scan(s) => (unsafe { s.run(cpu, limit) }, &SCAN),
             Kernel::Multiply(m) => (unsafe { m.run(cpu, limit) }, &MULTIPLY),
             Kernel::Table(t) => (unsafe { t.run(cpu, limit) }, &TABLE),
+            Kernel::Transfer(t) => (unsafe { t.run(cpu, limit) }, &TRANSFER),
+            Kernel::Reduction(r) => (unsafe { r.run(cpu, limit) }, &REDUCTION),
+            Kernel::Chase(c) => (unsafe { c.run(cpu, limit) }, &CHASE),
         };
         debug_assert!(trips <= limit);
         if trips != 0 {
