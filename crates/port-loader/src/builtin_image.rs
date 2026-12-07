@@ -395,7 +395,8 @@ fn is_image_code(addr: usize) -> bool {
 
 /// Base address of the host loader binary (its Mach-O header).
 pub fn host_binary_base() -> usize {
-    unsafe {
+    static BASE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BASE.get_or_init(|| unsafe {
         let mut info: libc::Dl_info = std::mem::zeroed();
         let f = host_binary_base as *const () as usize;
         if libc::dladdr(f as *const libc::c_void, &mut info) != 0 {
@@ -403,7 +404,7 @@ pub fn host_binary_base() -> usize {
         } else {
             0
         }
-    }
+    })
 }
 
 /// `[start, end)` address range of the host loader binary's `__TEXT,__text` section.
@@ -492,12 +493,25 @@ pub fn build_fixed_thunk_page(entries: &[(&'static str, usize)]) -> FixedThunkPa
 pub unsafe fn map_near_host(size: usize) -> usize {
     let rw = libc::PROT_READ | libc::PROT_WRITE;
     let flags = libc::MAP_PRIVATE | libc::MAP_ANON;
-    // With the loader's 64 KB __PAGEZERO the host binary itself sits low
-    // (e.g. 0x4ca6000), so search downwards from just below it.
+    // On a native Apple Silicon executable most of the traditional search
+    // window is in __PAGEZERO. Probing down through it in 64 KiB steps can
+    // cost tens of thousands of mmap/munmap pairs for every builtin DLL.
+    // Try the near end and the bottom of the possible gap. Keep the full
+    // search for a separately loaded library or a small-pagezero x86 host.
     let host = host_binary_base();
     if host > size + 0x2_0000 {
         let mut hint = (host - size - 0x1_0000) & !0xFFFF;
         let lowest = host.saturating_sub(0xC000_0000).max(0x1_0000);
+        #[cfg(target_arch = "aarch64")]
+        let native_main = {
+            const MH_EXECUTE: u32 = 2;
+            // dladdr returned the live Mach-O header. Its filetype is the
+            // fourth 32-bit field on both supported 64-bit targets.
+            host >= 1usize << 32 && std::ptr::read_unaligned((host + 12) as *const u32) == MH_EXECUTE
+        };
+        #[cfg(not(target_arch = "aarch64"))]
+        let native_main = false;
+        let lowest = if native_main { lowest.max(1usize << 32) } else { lowest };
         while hint >= lowest {
             let p = libc::mmap(hint as *mut libc::c_void, size, rw, flags, -1, 0);
             if p != libc::MAP_FAILED {
@@ -507,10 +521,10 @@ pub unsafe fn map_near_host(size: usize) -> usize {
                 }
                 libc::munmap(p as *mut libc::c_void, size);
             }
-            if hint < lowest + 0x1_0000 {
+            if hint <= lowest {
                 break;
             }
-            hint -= 0x1_0000;
+            hint = if native_main { lowest } else { hint - 0x1_0000 };
         }
     }
     let p = libc::mmap(std::ptr::null_mut(), size, rw, flags, -1, 0);
