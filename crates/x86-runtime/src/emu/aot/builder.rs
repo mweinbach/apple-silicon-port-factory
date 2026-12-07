@@ -696,9 +696,9 @@ pub fn aot_prewarm_all_mapped(max_roots_per_module: usize) -> Vec<AotPrewarmRepo
         }
         if jit::aot_opt_enabled() {
             log::info!(
-                "emu aot: prewarm {name}: {} regions, {} joined edges, {} constants folded, {} dead operations removed, {} branches resolved, {} additional adjacent targets",
+                "emu aot: prewarm {name}: {} regions, {} joined edges, {} constants folded, {} dead operations removed, {} branches resolved, {} additional adjacent targets, {} conditional joins",
                 img.opt.regions, img.opt.joins, img.opt.folded, img.opt.removed, img.opt.branches,
-                img.scheduled_edges,
+                img.scheduled_edges, img.opt.decisions,
             );
         }
         let path = cache_file(&name, &key);
@@ -965,6 +965,19 @@ impl VerifyAotBatch {
     #[inline]
     pub(in crate::emu) fn guest_count(&self, ip: u64) -> Option<usize> {
         self.blocks.get(&ip).map(|&(_, _, i)| self.img.blocks[i].guest as usize)
+    }
+
+    #[cfg(test)]
+    pub(in crate::emu) fn hot_words(&self, ip: u64) -> &[u32] {
+        let (_, _, i) = self.blocks[&ip];
+        self.img.hot_words_of(&self.img.blocks[i])
+    }
+
+    #[inline]
+    pub(in crate::emu) fn has_conditional_tail(&self, ip: u64) -> bool {
+        self.blocks.get(&ip).is_some_and(|&(_, _, i)| {
+            self.img.decisions.binary_search(&(i as u32)).is_ok()
+        })
     }
 
     #[inline]

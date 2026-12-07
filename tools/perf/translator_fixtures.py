@@ -38,6 +38,34 @@ finish:
     ret
 """
 
+# Two independent comparisons share a reject path. The accepted interval
+# sums to 375000375000. The final low value exercises the early exit.
+DECISIONS = """    mov ecx, 1000000
+    mov r8d, 125001
+    mov r9d, 875000
+    xor eax, eax
+    jmp decide
+decide:
+    cmp ecx, r8d
+    jb reject
+    cmp ecx, r9d
+    ja reject
+    add rax, rcx
+    sub ecx, 1
+    jne decide
+    jmp result
+reject:
+    sub ecx, 1
+    jne decide
+result:
+    mov r8, 375000375000
+    cmp rax, r8
+    setne al
+    movzx eax, al
+    ret
+    .space 512, 0xcc
+"""
+
 LAYOUT = """    sub rsp, 16
     mov dword ptr [rsp], 3
     mov ecx, 10000000
@@ -278,6 +306,7 @@ def build(folder: Path, name: str, body: str, *libraries: str) -> None:
 def generate(out_dir: Path) -> None:
     build(out_dir / "regions", "optbench", LOOP + "".join(map(region_case, range(12000))))
     build(out_dir / "layout", "layout", LAYOUT)
+    build(out_dir / "decisions", "decisions", DECISIONS)
     build(out_dir / "guarded", "guarded", GUARDED)
     build(out_dir / "backend", "backend", BACKEND)
     build(out_dir / "interpreter", "registers", INTERPRETER)

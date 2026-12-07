@@ -650,6 +650,23 @@ pub(super) fn op_flags(op: &FastOp) -> (u8, u8) {
     }
 }
 
+const N: u32 = u32::MAX;
+const SUBMAP: [u32; 17] = [N, VS, VC, LO, HS, EQ, NE, LS, HI, MI, PL, N, N, LT, GE, LE, GT];
+
+/// A direct, non-parity condition after a guest comparison or logic op.
+pub(super) fn compare_condition(logic: bool, cc: u8) -> Cond {
+    debug_assert!(matches!(cc, 1..=10 | 13..=16));
+    match (logic, cc) {
+        (true, 1 | 3) => Cond::Const(false),
+        (true, 2 | 4) => Cond::Const(true),
+        (true, 7) => Cond::Host(EQ),
+        (true, 8) => Cond::Host(NE),
+        (true, 13) => Cond::Host(MI),
+        (true, 14) => Cond::Host(PL),
+        _ => Cond::Host(SUBMAP[cc as usize]),
+    }
+}
+
 impl Tr<'_> {
     /// Map one emitted stub to the hot instruction that branches to it. Shared
     /// trampolines have no single guest owner.
@@ -685,8 +702,26 @@ impl Tr<'_> {
         self.translate_with_guards(term, live_out, None)
     }
 
+    /// CCMP executes the second comparison on fallthrough and selects
+    /// the first branch's result on the short path. The final Jcc then
+    /// consumes the only flags that can be observed on either path.
+    fn decision(&mut self, d: region::Decision) {
+        let cmp = self.ops[d.slot + 1];
+        let cc = self.ops[d.slot + 2].x & 63;
+        debug_assert!(!self.bud_dec && self.term_live_out == 0);
+        debug_assert_eq!(self.live[d.slot + 1], 0);
+        debug_assert_eq!(self.fs.host & self.live[d.slot], self.live[d.slot]);
+        self.flush_lb_edge(d.kill);
+        let rhs = d.immediate.unwrap_or_else(|| g(cmp.r1));
+        self.a.ccmp(cmp.w == 64, g(cmp.r0), rhs, d.immediate.is_some(), d.nzcv, d.condition);
+        self.fs = FlagState { src: Src::Sub, host: cc_reads(cc), mem: 0 };
+        self.pf = PF_NONE;
+        self.skip = 1;
+    }
+
     pub(super) fn translate_with_guards(&mut self, term: Term, live_out: u8, guards: Option<&region::GuardPlan>) -> usize {
         let starts = guards.map_or(0, |g| g.starts);
+        let decision = guards.and_then(|g| g.decision);
         let n = self.ops.len();
         self.live[n] = live_out;
         self.term_live_out = live_out;
@@ -768,7 +803,11 @@ impl Tr<'_> {
                 if self.pf != PF_NONE {
                     self.pf_before_op(k);
                 }
-                self.op(k);
+                if let Some(d) = decision.filter(|d| d.slot == k) {
+                    self.decision(d);
+                } else {
+                    self.op(k);
+                }
                 if (starts >> 1) & (1 << k) != 0 {
                     // Usually empty. Only values a later guard could observe
                     // and a subsequent instruction would clobber need saving.
@@ -3495,24 +3534,13 @@ impl Tr<'_> {
             }
         }
         if need & FP == 0 && need & !self.fs.host == 0 {
-            const N: u32 = u32::MAX;
-            const SUBMAP: [u32; 17] = [N, VS, VC, LO, HS, EQ, NE, LS, HI, MI, PL, N, N, LT, GE, LE, GT];
             let m = match self.fs.src {
                 Src::None | Src::Fcmp => None,
-                Src::Sub => Some(Cond::Host(SUBMAP[cc as usize])),
+                Src::Sub | Src::Logic => Some(compare_condition(self.fs.src == Src::Logic, cc)),
                 Src::Add => match cc {
                     3 => Some(Cond::Host(HS)),
                     4 => Some(Cond::Host(LO)),
                     7 | 8 => None,
-                    _ => Some(Cond::Host(SUBMAP[cc as usize])),
-                },
-                Src::Logic => match cc {
-                    1 | 3 => Some(Cond::Const(false)),
-                    2 | 4 => Some(Cond::Const(true)),
-                    7 => Some(Cond::Host(EQ)),
-                    8 => Some(Cond::Host(NE)),
-                    13 => Some(Cond::Host(MI)),
-                    14 => Some(Cond::Host(PL)),
                     _ => Some(Cond::Host(SUBMAP[cc as usize])),
                 },
                 Src::IncDec => match cc {

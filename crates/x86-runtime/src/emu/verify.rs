@@ -396,6 +396,9 @@ pub struct BinaryVerifyReport {
     pub aot_mismatches: usize,
     /// Unlinked AOT comparisons that actually ran across at least one interior jump.
     pub aot_region_trials: usize,
+    /// Actual paths chosen by the generic first branch of a conditional region.
+    pub aot_conditional_taken: usize,
+    pub aot_conditional_fallthrough: usize,
     /// Unsafe reference accesses in a cloned tail. The original block was still tested.
     pub aot_region_skipped_mem: usize,
     pub linked_region_skipped_mem: usize,
@@ -1486,6 +1489,26 @@ impl ReferenceTail {
     }
 }
 
+/// A conditional region advertises its maximum length. The generic CPU,
+/// never the translated exit, determines whether the second block ran.
+fn follow_tail(term: Term, rip: u64, first: usize, count: usize, conditional: bool) -> Result<bool, String> {
+    if !conditional {
+        return Ok(count != first);
+    }
+    match term {
+        Term::Jcc { target, fall, .. } if count == first + 2 && target > fall => {
+            if rip == target {
+                return Ok(false);
+            }
+            if rip == fall {
+                return Ok(true);
+            }
+        }
+        _ => {}
+    }
+    Err(format!("invalid conditional AOT region of {first}/{count} slots exiting at {rip:#x}"))
+}
+
 /// Follow the original direct edges selected by the generic CPU, including any
 /// conditions proved by the optimizer. Only the slot count comes from AOT.
 /// None means this input would access memory outside the sandbox in a successor.
@@ -1691,6 +1714,7 @@ fn verify_with_frozen_clock(pe: &MappedPe, cfg: &VerifyConfig) -> Result<BinaryV
             } else {
                 prep.k
             };
+            let conditional_tail = aot_count != prep.k && aot_batch.as_ref().unwrap().has_conditional_tail(ip);
             let mut block_ran_any = false;
             for trial in 0..cfg.trials.max(1) {
                 let mut init_cpu = seed_trial(&mut sb, ip, trial);
@@ -1900,7 +1924,8 @@ fn verify_with_frozen_clock(pe: &MappedPe, cfg: &VerifyConfig) -> Result<BinaryV
                         super::avx512::avx512_restore(init_avx512);
                         let mut aot_ref = gen_cpu;
                         let mut aot_mem = gen_mem;
-                        let aot_mask = if aot_count != prep.k {
+                        let continued = follow_tail(prep.term, aot_ref.rip, prep.k, aot_count, conditional_tail)?;
+                        let aot_mask = if continued {
                             // Continue from the generic predecessor, including any stores.
                             // The native run below must start from the original snapshot.
                             unsafe { core::ptr::copy_nonoverlapping(aot_mem.as_ptr(), sb.ptr, SANDBOX_SIZE) };
@@ -1927,7 +1952,9 @@ fn verify_with_frozen_clock(pe: &MappedPe, cfg: &VerifyConfig) -> Result<BinaryV
                             }
                             Ok((ex, _)) => {
                                 if unsafe { normalize_jit_exit(&mut acpu, ex, &sb) } {
-                                    rep.aot_region_trials += usize::from(aot_count != prep.k);
+                                    rep.aot_region_trials += usize::from(continued);
+                                    rep.aot_conditional_taken += usize::from(conditional_tail && !continued);
+                                    rep.aot_conditional_fallthrough += usize::from(conditional_tail && continued);
                                     let amem = unsafe { sb.capture() };
                                     let ax87 = super::x87::x87_snapshot();
                                     let aavx512 = super::avx512::avx512_snapshot();
@@ -2025,7 +2052,8 @@ fn verify_with_frozen_clock(pe: &MappedPe, cfg: &VerifyConfig) -> Result<BinaryV
                             break;
                         }
                         let count = batch.guest_count(cur_ip).unwrap();
-                        if count != prep.k {
+                        if follow_tail(prep.term, gen_cpu.rip, prep.k, count,
+                            count != prep.k && batch.has_conditional_tail(cur_ip))? {
                             let Some(tail) = unsafe {
                                 reference_tail(bcp, &text, prep.term, prep.k, count, &mut gen_cpu,
                                     |cpu, ins| step_generic_one(cpu, ins, &sb, pe, &mut factory))
@@ -2458,6 +2486,46 @@ mod tests {
         assert!(rep.linked_traces_tested > 0, "{rep:?}");
         let joined = jit::budget_backedge_enabled();
         assert_eq!(rep.aot_region_trials, if joined { 24 } else { 0 }, "{rep:?}");
+    }
+
+    #[test]
+    fn verify_conditional_tails_count_only_the_generic_fallthroughs() {
+        let mut taken = 0;
+        let mut extended = 0;
+        for branch in [0x72, 0x73] {
+            let code = [
+                0x39, 0xd1, branch, 8,       // cmp ecx,edx / jb (or jae) high
+                0x83, 0xf8, 3, 0x75, 3,     // cmp eax,3 / jne high
+                0x39, 0xf6, 0xc3,            // cmp esi,esi / ret
+                0x39, 0xf6, 0xc3,            // high: cmp esi,esi / ret
+            ];
+            let mapped = MappedPe::from_bytes("decisions.dll", &synth_pe(&code)).unwrap();
+            let cfg = VerifyConfig {
+                trials: 24, threads: 1,
+                rva_filter: Some((0x1000, 0x1000 + code.len() as u32)),
+                ..VerifyConfig::default()
+            };
+            jit::test_set_knobs(jit::TestKnobs {
+                aot_opt: Some(true), budget_be: Some(true), budget_light: Some(true), ..jit::TestKnobs::NONE
+            });
+            let result = verify_mapped_pe(&mapped, &cfg);
+            jit::test_set_knobs(jit::TestKnobs::NONE);
+            let rep = result.unwrap();
+            assert_eq!((rep.blocks_tested, rep.trials_executed), (4, 96), "{rep:?}");
+            assert_eq!(rep.total_critical_mismatches(), 0, "{rep:?}");
+            assert_eq!(rep.aot_region_skipped_mem + rep.linked_region_skipped_mem, 0);
+            assert_eq!(rep.aot_conditional_fallthrough, rep.aot_region_trials, "{rep:?}");
+            assert_eq!(rep.aot_conditional_taken + rep.aot_region_trials, 24, "{rep:?}");
+            assert!(rep.linked_traces_tested > 0);
+            taken += rep.aot_conditional_taken;
+            extended += rep.aot_conditional_fallthrough;
+        }
+        assert!(taken > 0 && extended > 0);
+        let term = Term::Jcc { cc: 5, target: 12, fall: 4, near: false };
+        assert!(follow_tail(term, 11, 2, 4, true).is_err());
+        assert!(follow_tail(term, 12, 2, 5, true).is_err());
+        assert!(follow_tail(Term::Jmp(12), 12, 2, 4, true).is_err());
+        assert_eq!(follow_tail(term, 12, 2, 4, false), Ok(true));
     }
 
     #[test]

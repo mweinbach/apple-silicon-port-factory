@@ -34,7 +34,10 @@ and linked multi-block CFG traces, including `MXCSR` parity).
 
 With [optimizing AOT](OPTIMIZING_AOT.md) enabled, the generic reference follows the
 original x86 jumps across each joined region. The JSON field `aot_region_trials` counts
-the unlinked comparisons that actually covered those jumps. `linked_traces_tested`
+the unlinked comparisons that actually covered those jumps. In a conditional
+region, `aot_conditional_taken` counts exits at the first branch, while
+`aot_conditional_fallthrough` counts executions of the second comparison.
+Only the latter contribute to `aot_region_trials`. `linked_traces_tested`
 counts a separate pass after link patching. Neither count measures live game coverage.
 
 Pass `--oracle` to also export passing FP/SIMD snapshots and validate them bit-for-bit on real

@@ -41,10 +41,12 @@ def environment(folder: Path) -> dict:
     return env
 
 
-def replay(runner: Path, guest: Path, folder: Path, mode: int, mask: int, steps: int) -> dict:
+def replay(runner: Path, guest: Path, folder: Path, mode: int, mask: int, steps: int,
+           *, light: bool = False) -> dict:
     folder.mkdir()
     env = environment(folder)
-    env.update(PORT_AOT_OPT=str(mode), PORT_JIT_OPT=str(mask), PORT_INTERP_ARM64="1", PORT_INTERP_LOOPS="0")
+    env.update(PORT_AOT_OPT=str(mode), PORT_JIT_OPT=str(mask), PORT_INTERP_ARM64="1",
+               PORT_INTERP_LOOPS="0", PORT_JIT_BUDGET_LIGHT=str(int(light)))
     cmd = [runner, "--pe", guest]
 
     def launch(name, strict, *args, expected=0, **overrides):
@@ -59,6 +61,9 @@ def replay(runner: Path, guest: Path, folder: Path, mode: int, mask: int, steps:
     require(found and int(found[1]) > 0, f"{folder}: no blocks built")
     blocks = int(found[1])
     require(any((folder / "cache/pcmap").glob("*.pcmap")), f"{folder}: no PC map")
+    if guest.stem == "decisions" and mode:
+        joined = re.search(r"\b(\d+) conditional joins", pre)
+        require(joined and int(joined[1]) == int(light), f"{folder}: unexpected conditional join count")
     if mode and guest.stem == "optbench":
         require(re.search(r"\b[1-9]\d* joined edges", pre), f"{folder}: no region formed")
     if mode and guest.stem == "layout":
@@ -93,6 +98,14 @@ def replay(runner: Path, guest: Path, folder: Path, mode: int, mask: int, steps:
             require(live_blocks(log) == blocks and "entry point returned 0\n" in log
                     and "PORT_AOT_STRICT=fail" in log,
                     f"{folder}: {key} changed cache eligibility")
+    if light:
+        # Under light accounting only the loop's backedge blocks are charged.
+        # A full-accounting process must reject this image, even on the same PE.
+        log = launch("miss-budget", "fail", expected=87, PORT_JIT_BUDGET_LIGHT="0")
+        require("no cache for this build/knobs" in log and "aot-strict: FAIL" in log,
+                f"{folder}: stale light-budget cache accepted")
+        print(f"{folder.name} verified {blocks} blocks and {steps} charged slots", flush=True)
+        return {"blocks": blocks, "charged_slots": steps}
     print(f"{folder.name} verified {blocks} blocks and {steps} guest instructions", flush=True)
     return {"blocks": blocks, "steps": steps}
 
@@ -201,6 +214,12 @@ def main() -> None:
             dest = root / f"{case}-{mode}-{mask}"
             results[dest.name] = replay(args.runner.resolve(), root / case / f"{name}.exe",
                                         dest, mode, mask, steps)
+    # 125k below, 750k inside, 125k above the interval. Rebuild and
+    # replay in both modes with separate caches and the same guest bytes.
+    for light, steps in [(False, 6_500_010), (True, 2_750_000)]:
+        dest = root / ("decisions-light" if light else "decisions-full")
+        results[dest.name] = replay(args.runner.resolve(), root / "decisions/decisions.exe",
+                                    dest, 1, 13, steps, light=light)
     results["interpreter"] = interpreter(args.runner.resolve(), root / "interpreter/registers.exe",
                                          root / "check-interpreter")
     results["simd"] = simd(args.verifier.resolve(), root / "simd/shuffles.exe",

@@ -1365,16 +1365,27 @@ fn aot_regions_require_unambiguous_executable_sections() {
 
 #[test]
 fn aot_region_install_tracks_hooks_permissions_and_pc_spans() {
-    check_region_install(false);
-    check_region_install(true);
+    for edge in [Interior::Jump, Interior::Proved, Interior::Conditional] {
+        check_region_install(edge);
+    }
 }
 
-fn check_region_install(conditional: bool) {
+enum Interior {
+    Jump,
+    Proved,
+    Conditional,
+}
+
+fn check_region_install(edge: Interior) {
+    let conditional = matches!(edge, Interior::Proved);
+    let dynamic = matches!(edge, Interior::Conditional);
     let mut pe = TestMappedBuf::alloc(0x4000, 0x2_3580_0000);
     let base = pe.base();
     let root = base as u64 + 0x1000;
     let mut bytes = vec![0xb8, 0x10, 0, 0, 0]; // mov eax, 16
-    if conditional {
+    if dynamic {
+        bytes = vec![0x83, 0xf9, 3, 0x74, 8]; // cmp ecx,3 / je high
+    } else if conditional {
         // The never-taken target is the second RET. The actual fallthrough
         // is independently hookable even after the conditional disappears.
         bytes.extend([0x83, 0xf8, 16, 0x75, 8]); // cmp eax, 16 / jne ret
@@ -1382,14 +1393,25 @@ fn check_region_install(conditional: bool) {
         bytes.extend([0xeb, 1, 0xcc]); // jmp tail / int3
     }
     let tail = root + bytes.len() as u64;
-    bytes.extend([
-        0x83, 0xc0, 2, 0x85, 0xc9, 0x74, 1, 0xc3, 0xc3, // add / test / jz / ret / ret
-    ]);
+    if dynamic {
+        bytes.extend([
+            0x83, 0xfa, 7, 0x75, 3, // cmp edx,7 / jne high
+            0x39, 0xf6, 0xc3,       // cmp esi,esi / ret
+            0x39, 0xf6, 0xc3,       // high: cmp esi,esi / ret
+        ]);
+    } else {
+        bytes.extend([
+            0x83, 0xc0, 2, 0x85, 0xc9, 0x74, 1, 0xc3, 0xc3, // add / test / jz / ret / ret
+        ]);
+    }
     let buf = pe.as_slice_mut();
     init_synth_pe(buf, base as u64, 0x1000, 0x1000, 0x1000, 0x2000, 0x1000, None, None);
     buf[0x1000..0x1000 + bytes.len()].copy_from_slice(&bytes);
-    let ips = [root, tail, tail + 7, tail + 8];
-    jit::test_set_knobs(jit::TestKnobs { aot_opt: Some(true), budget_be: Some(true), ..jit::TestKnobs::NONE });
+    let low = tail + if dynamic { 5 } else { 7 };
+    let ips = [root, tail, low, tail + 8];
+    jit::test_set_knobs(jit::TestKnobs {
+        aot_opt: Some(true), budget_be: Some(true), budget_light: Some(dynamic), ..jit::TestKnobs::NONE
+    });
     TEST_AOT.with(|c| c.set(true));
     TEST_VERIFY.with(|c| c.set(Some(1)));
     let build = |map| {
@@ -1406,13 +1428,23 @@ fn check_region_install(conditional: bool) {
     let (img, spans) = build(true);
     assert_eq!(img.opt.regions, 1);
     assert_eq!(img.opt.joins, 1);
-    assert_eq!(img.opt.folded, 1);
-    assert_eq!(img.opt.removed, 1 + usize::from(conditional));
+    assert_eq!(img.opt.decisions, usize::from(dynamic));
+    assert_eq!(img.opt.folded, usize::from(!dynamic));
+    assert_eq!(img.opt.removed, usize::from(!dynamic) + usize::from(conditional));
     assert_eq!(img.opt.branches, usize::from(conditional));
-    assert_eq!(img.blocks[0].guest, if conditional { 6 } else { 5 });
+    assert_eq!(img.blocks[0].guest, if dynamic { 4 } else if conditional { 6 } else { 5 });
     assert!(img.assume_of(&img.blocks[0]).contains(&(tail, false)));
     let tail_slot = if conditional { 3 } else { 2 };
-    assert!(spans[0].4.iter().any(|s| s.guest_ip == tail && s.op_index == tail_slot));
+    if dynamic {
+        // A single native CCMP may represent the interior branch and
+        // following comparison. The span must include both guest slots.
+        assert!(spans[0].4.iter().any(|s| {
+            (s.guest_ip == tail && s.op_index == tail_slot)
+                || (s.guest_ip == tail - 2 && s.op_index == tail_slot - 1 && s.guest_count == 2)
+        }));
+    } else {
+        assert!(spans[0].4.iter().any(|s| s.guest_ip == tail && s.op_index == tail_slot));
+    }
     assert!(!spans[0].4.iter().any(|s| s.guest_ip == tail - 1));
     let name = "region-test.dll";
     let encoded = encode(name, &key, &img, 0);
@@ -1433,7 +1465,7 @@ fn check_region_install(conditional: bool) {
     crate::exe::register_native_va(tail, win32_rt::msvcrt::memset as *const () as usize);
     revalidate(crate::exe::va_gen());
     let killed = was_killed_at(root);
-    let unrelated = find(tail + 7).is_some();
+    let unrelated = find(low).is_some();
     crate::exe::unregister_native_va(tail);
     revalidate(crate::exe::va_gen());
     let revived = find(root).is_some();

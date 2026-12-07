@@ -18,6 +18,8 @@ const MAX_CLONED_OPS: usize = 12;
 pub(in crate::emu) struct OptStats<T = usize> {
     pub regions: T,
     pub joins: T,
+    /// Joins whose second comparison executes only on fallthrough.
+    pub decisions: T,
     /// Guest slots in forward-only predecessors, uncharged in light-budget mode.
     pub forward_slots: T,
     pub folded: T,
@@ -25,11 +27,12 @@ pub(in crate::emu) struct OptStats<T = usize> {
     pub branches: T,
 }
 
-// Only six bytes per translated block, even when millions are waiting for assembly.
+// Only seven bytes per translated block, even when millions are waiting for assembly.
 impl OptStats {
     pub(in crate::emu) fn add(&mut self, b: OptStats<u8>) {
         self.regions += usize::from(b.regions);
         self.joins += usize::from(b.joins);
+        self.decisions += usize::from(b.decisions);
         self.forward_slots += usize::from(b.forward_slots);
         self.folded += usize::from(b.folded);
         self.removed += usize::from(b.removed);
@@ -192,6 +195,7 @@ fn region_op(op: &FastOp) -> bool {
 pub(super) struct GuardPlan {
     pub(super) defer: [u16; BLK_MAX_INSNS],
     pub(super) starts: u32,
+    pub(super) decision: Option<Decision>,
     /// Initially the standalone live-out set at each removed jump. After
     /// finish_flags, extra demands at guards and any unavoidable edge stores.
     pub(super) flags: [u8; BLK_MAX_INSNS],
@@ -261,6 +265,117 @@ impl GuardPlan {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Decision {
+    pub(super) slot: usize,
+    pub(super) kill: u16,
+    /// ARM condition under which the second comparison must run.
+    pub(super) condition: u32,
+    /// Flags to select when the first branch already decided the result.
+    pub(super) nzcv: u32,
+    /// None selects the guest register in the second comparison.
+    pub(super) immediate: Option<u32>,
+}
+
+/// Forward edges are uncharged only in light mode. Full accounting
+/// would need an extra conditional debit on the critical path. Neither
+/// successor may observe the first comparison's flags. Both edges must
+/// also agree on every pending argument-width write.
+fn decision_head(p: &Prep) -> bool {
+    use fast::*;
+    if !super::budget_light_enabled()
+        || p.k < 2
+        || p.k + 2 > BLK_MAX_INSNS
+        || p.live_out != 0
+        || !matches!(p.term, Term::Jcc {cc: 1..=10 | 13..=16, target, fall, ..} if target > fall)
+    {
+        return false;
+    }
+    let split = p.edge.kill[0] ^ p.edge.kill[1];
+    if split != 0
+        && p.ops[..p.k - 2]
+            .iter()
+            .any(|op| writes(op) && (op.r0 >= 16 || split & (1 << op.r0) != 0))
+    {
+        return false;
+    }
+    let cmp = p.ops[p.k - 2];
+    (matches!(cmp.kind, K_CMPJ_RR | K_CMPJ_RI)
+        && matches!(cmp.x & 63, A_CMP | A_TEST)
+        && p.ops[..p.k - 1].iter().all(joinable))
+        || memory_comparison(p)
+}
+
+/// Admit only a shared exit and a register-only comparison that CCMP
+/// can encode directly. Keep the independent entry and both successors.
+/// The second comparison may neither fault nor publish any flags.
+fn decision_tail(p: &Prep, q: &Prep) -> Option<Decision> {
+    use super::translate::{compare_condition, Cond};
+    let Term::Jcc {
+        cc: first,
+        target,
+        fall,
+        ..
+    } = p.term
+    else {
+        return None;
+    };
+    let Term::Jcc {
+        cc,
+        target: dst,
+        fall: end,
+        ..
+    } = q.term
+    else {
+        return None;
+    };
+    let cmp = q.ops[0];
+    if q.k != 2
+        || q.live_out != 0
+        || cmp.ip != fall
+        || end <= fall
+        || dst < end
+        || !matches!(cc,1..=10|13..=16)
+        || !matches!(cmp.w, 32 | 64)
+        || !pure(&cmp)
+    {
+        return None;
+    }
+    let Cond::Host(cond) = compare_condition(p.ops[p.k - 2].x & 63 == A_TEST, first) else {
+        return None;
+    };
+    let immediate = match (cmp.kind, cmp.x & 63) {
+        (fast::K_CMPJ_RR, A_CMP) => None,
+        (fast::K_CMPJ_RI, A_CMP) if cmp.imm <= 31 => Some(cmp.imm as u32),
+        // TEST r,r and CMP r,0 agree on every non-parity condition.
+        (fast::K_CMPJ_RR, A_TEST) if cmp.r0 == cmp.r1 => Some(0),
+        _ => return None,
+    };
+    let taken = if target == dst {
+        cc
+    } else if target == end {
+        ((cc - 1) ^ 1) + 1
+    } else {
+        return None;
+    };
+    // Pick NZCV for a true x86 condition after SUB (C is inverse borrow).
+    let nzcv = match taken {
+        1 => 1,      // overflow
+        4 | 8 => 2,  // no borrow and a nonzero result
+        5 | 15 => 4, // equal
+        9 | 13 => 8, // negative without overflow
+        2 | 3 | 6 | 7 | 10 | 14 | 16 => 0,
+        _ => return None,
+    };
+    Some(Decision {
+        slot: p.k - 1,
+        kill: p.edge.kill[0],
+        condition: cond ^ 1,
+        nzcv,
+        immediate,
+    })
+}
+
 fn end_ip(p: &Prep) -> Option<u64> {
     let end = p.ops[p.k - 1];
     end.ip.checked_add(end.len as u64)
@@ -279,8 +394,11 @@ unsafe fn join(
     if !budget_backedge_enabled()
         || p.host
         || p.target_host
-        || !matches!(p.term, Term::Jmp(_))
-        || !p.ops[..p.k - 1].iter().all(joinable)
+        || !match p.term {
+            Term::Jmp(_) => p.ops[..p.k - 1].iter().all(joinable),
+            Term::Jcc { .. } => decision_head(p),
+            _ => false,
+        }
     {
         return;
     }
@@ -298,7 +416,11 @@ unsafe fn join(
     let assumption_count = || RESOLVE_REC.with(|r| r.borrow().as_ref().map_or(0, Vec::len));
     let mut accepted = assumption_count();
     for _ in 1..MAX_BLOCKS {
-        let Term::Jmp(t) = p.term else { break };
+        let t = match p.term {
+            Term::Jmp(t) => t,
+            Term::Jcc { fall, .. } if stats.joins == 0 => fall,
+            _ => break,
+        };
         // A forward edge has no budget exit. Backward edges, overlaps and wraps
         // must retain their original budget check and exact restart point.
         if p.target_host || p.k == max_len || !end_ip(p).is_some_and(|end| end <= t) || t >= limit {
@@ -319,6 +441,25 @@ unsafe fn join(
             break;
         };
         if q.host || q.k + p.k > max_len || !region_body(&q) || q.target_host {
+            break;
+        }
+        if matches!(p.term, Term::Jcc { .. }) {
+            let Some(decision) = decision_tail(p, &q) else {
+                break;
+            };
+            // Preserve the first Jcc as a flag reader. Its guest slot emits
+            // CCMP, consuming the next comparison without moving a guard.
+            guards.decision = Some(decision);
+            stats.forward_slots = p.k as u8;
+            stats.joins = 1;
+            stats.decisions = 1;
+            p.ops[p.k..p.k + q.k].copy_from_slice(&q.ops[..q.k]);
+            p.wr[p.k..p.k + q.k].copy_from_slice(&q.wr[..q.k]);
+            p.k += q.k;
+            p.term = q.term;
+            p.edge = q.edge;
+            p.live_out = q.live_out;
+            accepted = assumption_count();
             break;
         }
         // term_tests_budget compares against the region's entry. Do not move the
@@ -417,7 +558,7 @@ unsafe fn join(
         }
     });
     stats.regions = u8::from(stats.joins != 0);
-    if stats.joins != 0 {
+    if stats.joins != 0 && guards.decision.is_none() {
         guards.finish_flags(p);
         // Drop provisional demands that no guard can observe.
         simplify_runs(p, stats, &guards.flags);
@@ -1555,6 +1696,7 @@ mod tests {
             OptStats {
                 regions: 1,
                 joins: 1,
+                decisions: 0,
                 forward_slots: 2,
                 folded: 1,
                 removed: 1,

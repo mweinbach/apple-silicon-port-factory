@@ -245,6 +245,8 @@ fn main() -> std::process::ExitCode {
     let mut grand_trials = 0usize;
     let mut grand_linked = 0usize;
     let mut grand_regions = 0usize;
+    let mut conditional_taken = 0usize;
+    let mut conditional_fallthrough = 0usize;
     let mut skipped_regions = 0usize;
     let mut skipped_linked_regions = 0usize;
     let mut verification_errors = 0usize;
@@ -265,6 +267,8 @@ fn main() -> std::process::ExitCode {
                 grand_trials += rep.trials_executed;
                 grand_linked += rep.linked_traces_tested;
                 grand_regions += rep.aot_region_trials;
+                conditional_taken += rep.aot_conditional_taken;
+                conditional_fallthrough += rep.aot_conditional_fallthrough;
                 skipped_regions += rep.aot_region_skipped_mem;
                 skipped_linked_regions += rep.linked_region_skipped_mem;
                 grand_mismatches += crit;
@@ -357,6 +361,8 @@ fn main() -> std::process::ExitCode {
         let _ = writeln!(out, "    \"blocks_tested\": {grand_blocks},");
         let _ = writeln!(out, "    \"trials_executed\": {grand_trials},");
         let _ = writeln!(out, "    \"aot_region_trials\": {grand_regions},");
+        let _ = writeln!(out, "    \"aot_conditional_taken\": {conditional_taken},");
+        let _ = writeln!(out, "    \"aot_conditional_fallthrough\": {conditional_fallthrough},");
         let _ = writeln!(out, "    \"aot_region_skipped_mem\": {skipped_regions},");
         let _ = writeln!(out, "    \"linked_region_skipped_mem\": {skipped_linked_regions},");
         let _ = writeln!(out, "    \"verification_errors\": {verification_errors},");
@@ -413,6 +419,8 @@ fn main() -> std::process::ExitCode {
                 }
             }
             let _ = writeln!(out, "        \"aot_region_trials\": {},", rep.aot_region_trials);
+            let _ = writeln!(out, "        \"aot_conditional_taken\": {},", rep.aot_conditional_taken);
+            let _ = writeln!(out, "        \"aot_conditional_fallthrough\": {},", rep.aot_conditional_fallthrough);
             let _ = writeln!(out, "        \"aot_region_skipped_mem\": {},", rep.aot_region_skipped_mem);
             let _ = writeln!(out, "        \"linked_region_skipped_mem\": {},", rep.linked_region_skipped_mem);
             let _ = writeln!(
@@ -498,6 +506,9 @@ fn main() -> std::process::ExitCode {
 
     if let Some(err) = error {
         eprintln!("{err}");
+    }
+    if conditional_taken != 0 || conditional_fallthrough != 0 {
+        println!("Conditional AOT trials took {conditional_taken} early exits and {conditional_fallthrough} fallthroughs.");
     }
     if skipped_regions != 0 || skipped_linked_regions != 0 {
         println!("Unsafe successor reads excluded {skipped_regions} unlinked region trials and {skipped_linked_regions} linked traces.");

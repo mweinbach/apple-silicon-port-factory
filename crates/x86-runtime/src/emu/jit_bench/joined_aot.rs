@@ -35,7 +35,7 @@ impl Pair {
             assert_eq!(
                 batch.guest_count(base),
                 Some(counts[usize::from(enabled)]),
-                "{code:x?}"
+                "{code:x?} enabled={enabled} lazy={lazy} light={light}"
             );
             unsafe { batch.apply_intra_links() };
             batch
@@ -223,6 +223,344 @@ fn frame_adjustments_keep_stack_aliases_flags_and_the_successors_guard() {
                                 assert_eq!(bytes, before);
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// p taken skips a second conditional comparison. Both successors of q
+/// and a distinct p exit overwrite flags before any read. Leave the exit
+/// blocks unlinked so we can see the exact destination and remaining debit.
+fn decision_bytes(head: &[u8], j1: u8, cmp: &[u8], j2: u8, exit: usize) -> (Vec<u8>, usize, usize) {
+    let mut code = head.to_vec();
+    code.extend([j1, (cmp.len() + 2 + 3 * exit) as u8]);
+    let next = code.len();
+    code.extend(cmp);
+    code.extend([j2, 3]);
+    let end = code.len();
+    for _ in 0..3 {
+        code.extend([0x39, 0xf6, 0xcc]); // cmp esi,esi / int3
+    }
+    (code, next, end)
+}
+
+#[test]
+fn conditional_regions_keep_each_exit_and_charge_only_executed_slots() {
+    let mut bc = Box::new(BlockCache::new());
+    let mut cache = jit::JitCache::new();
+    let first = [0x83, 0xf9, 3]; // cmp ecx,3
+    let inputs = [
+        (0, 0),
+        (3, 7),
+        (3, 2),
+        (0xffff_ffff, 7),
+        (2, 8),
+        (0x8000_0000, 0x8000_0000),
+        (0x7fff_ffff, 0x7fff_ffff),
+    ];
+    for j in 0x70..=0x7f {
+        for exit in 0..=2 {
+            let (code, next, _) = decision_bytes(&first, j ^ 1, &[0x83, 0xfa, 7], j, exit);
+            for light in [false, true] {
+                for lazy in [false, true] {
+                    let fused = light && exit != 2 && !matches!(j, 0x7a | 0x7b);
+                    let pair = Pair::build(
+                        &code,
+                        &[0, next],
+                        [2, if fused { 4 } else { 2 }],
+                        light,
+                        lazy,
+                    );
+                    assert_eq!(ccmp_count(&pair), usize::from(fused), "{code:x?}");
+                    assert!(!pair.baseline.has_conditional_tail(pair.base));
+                    assert_eq!(pair.optimized.has_conditional_tail(pair.base), fused);
+                    assert!(!pair.optimized.has_conditional_tail(pair.base + next as u64));
+                    for (left, right) in inputs {
+                        let mut cpu = Cpu::new_zeroed();
+                        cpu.jx.lb_on = 1;
+                        cpu.last_bits.fill(8);
+                        cpu.gpr[1] = left;
+                        cpu.gpr[2] = right;
+                        cpu.cf = true;
+                        cpu.zf = true;
+                        cpu.pfv = 0xa5;
+                        for entry in [0, next] {
+                            cpu.rip = pair.base + entry as u64;
+                            for budget in [0, 1, 2, 3, 4, 100] {
+                                pair.check(&mut bc, &mut cache, &cpu, budget);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn guarded_conditional_regions_refund_before_the_first_comparison() {
+    let mut bc = Box::new(BlockCache::new());
+    let mut cache = jit::JitCache::new();
+    // mov ecx,r8d / mov eax,[r9] / cmp eax,ecx
+    let (code, next, end) = decision_bytes(
+        &[0x44, 0x89, 0xc1, 0x41, 0x8b, 0x01, 0x39, 0xc8],
+        0x74,
+        &[0x85, 0xd2],
+        0x75,
+        1,
+    );
+    for light in [false, true] {
+        for lazy in [false, true] {
+            let pair = Pair::build(
+                &code,
+                &[0, next],
+                [4, if light { 6 } else { 4 }],
+                light,
+                lazy,
+            );
+            for input in [None, Some(1u32), Some(2u32)] {
+                for right in [0, 1] {
+                    let mut cpu = Cpu::new_zeroed();
+                    cpu.jx.lb_on = 1;
+                    cpu.last_bits.fill(8);
+                    cpu.gpr[1] = u64::MAX;
+                    cpu.gpr[2] = right;
+                    cpu.gpr[8] = 1;
+                    cpu.gpr[9] = input.as_ref().map_or(1, |v| core::ptr::from_ref(v) as u64);
+                    cpu.rip = pair.base;
+                    for budget in 0..=7 {
+                        let out = pair.check(&mut bc, &mut cache, &cpu, budget);
+                        let offset = match input {
+                            None => 3,
+                            Some(1) => end + 3,
+                            _ => end + 3 * right as usize,
+                        };
+                        assert_eq!(out.rip, pair.base + offset as u64);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn time_decision(
+    pair: &Pair,
+    label: &str,
+    warm: i64,
+    reps: i64,
+    mut run: impl FnMut(&aot::VerifyAotBatch, i64) -> f64,
+) {
+    run(&pair.baseline, warm);
+    run(&pair.optimized, warm);
+    for sample in 0..10 {
+        let (before, after) = if sample % 2 == 0 {
+            (run(&pair.baseline, reps), run(&pair.optimized, reps))
+        } else {
+            let opt = run(&pair.optimized, reps);
+            (run(&pair.baseline, reps), opt)
+        };
+        eprintln!("linked {label} AOT ns/iteration baseline={before:.3} region={after:.3}");
+    }
+}
+
+/// An unsigned range check in a linked countdown. The two boundary values
+/// each take one exit, the remaining values take the common path. Check
+/// path lengths and the independently accumulated sum outside each timing.
+#[test]
+#[ignore = "release-mode linked AOT execution diagnostic"]
+fn bench_linked_aot_decisions() {
+    let code = [
+        0x44, 0x39, 0xc1, 0x72, 14, // cmp ecx,r8d / jb skip
+        0x44, 0x39, 0xc9, 0x77, 9, // cmp ecx,r9d / ja skip
+        0x48, 0x01, 0xc8, // add rax,rcx
+        0x83, 0xe9, 1, 0x75, 0xee, 0xcc, // sub ecx,1 / jne top / int3
+        0x83, 0xe9, 1, 0x75, 0xe8, 0xcc, // skip: sub ecx,1 / jne top / int3
+    ];
+    let mut bc = Box::new(BlockCache::new());
+    let mut cache = jit::JitCache::new();
+    let pair = Pair::build(&code, &[0, 5, 10, 19], [2, 4], true, true);
+    assert_eq!(ccmp_count(&pair), 1);
+    let run = |batch: &aot::VerifyAotBatch, n: i64| {
+        let (enter, code) = batch.block_entry(pair.base).unwrap();
+        let mut cpu = Cpu::new_zeroed();
+        cpu.rip = pair.base;
+        cpu.gpr[1] = n as u64;
+        cpu.gpr[8] = 2;
+        cpu.gpr[9] = n as u64 - 1;
+        let begin = Instant::now();
+        let (_, steps) = unsafe {
+            cache.run_code_for_verify(&mut cpu, &mut *bc, Some(enter), code, 7 * n + 100)
+        };
+        let ns = begin.elapsed().as_nanos() as f64;
+        assert_eq!(cpu.rip, pair.base + 24);
+        assert_eq!(cpu.gpr[0], (n * (n - 1) / 2 - 1) as u64);
+        assert_eq!(cpu.gpr[1], 0);
+        assert_eq!(steps, 3 * n - 2);
+        ns / n as f64
+    };
+    time_decision(&pair, "decision", 4096, 10_000_000, run);
+}
+
+fn ccmp_count(pair: &Pair) -> usize {
+    // ARM CCMP (both immediate and register, both operand widths).
+    pair.optimized
+        .hot_words(pair.base)
+        .iter()
+        .filter(|&&w| w & 0x7fe0_0410 == 0x7a40_0000)
+        .count()
+}
+
+#[test]
+fn conditional_compare_uses_only_dead_flags_and_representable_operands() {
+    let mut bc = Box::new(BlockCache::new());
+    let mut cache = jit::JitCache::new();
+    let head = [0x48, 0x39, 0xd9]; // cmp rcx,rbx
+    for (cmp, eligible) in [
+        (&[0x48, 0x39, 0xf2][..], true),  // cmp rdx,rsi
+        (&[0x48, 0x83, 0xfa, 31], true),  // cmp rdx,31
+        (&[0x48, 0x85, 0xd2], true),      // test rdx,rdx
+        (&[0x48, 0x83, 0xfa, 32], false), // cmp rdx,32
+        (&[0x48, 0x85, 0xf2], false),     // test rdx,rsi
+        (&[0x66, 0x39, 0xf2], false),     // cmp dx,si
+        (&[0x38, 0xca], false),           // cmp dl,cl
+    ] {
+        for j in 0x70..=0x7f {
+            let (mut code, next, end) = decision_bytes(&head, 0x73, cmp, j, 1);
+            for live in [false, true] {
+                if live {
+                    // Only q falls through to this flag reader. p still
+                    // exits independently when its condition is true.
+                    code[end..end + 2].copy_from_slice(&[0x11, 0xd0]); // adc eax,edx
+                }
+                let expected = eligible && !live && !matches!(j, 0x7a | 0x7b);
+                let pair = Pair::build(
+                    &code,
+                    &[0, next],
+                    [2, if expected { 4 } else { 2 }],
+                    true,
+                    true,
+                );
+                assert_eq!(ccmp_count(&pair), usize::from(expected), "{code:x?}");
+                for n in [0, 1, 30, 31, 32, 0x8000_0000, 1 << 63, u64::MAX] {
+                    for left in [0, u64::MAX] {
+                        let mut cpu = Cpu::new_zeroed();
+                        cpu.rip = pair.base;
+                        cpu.gpr[1] = left;
+                        cpu.gpr[2] = n;
+                        cpu.gpr[3] = 0xff;
+                        cpu.gpr[6] = n.rotate_right(1);
+                        cpu.pfv = 0xde;
+                        cpu.cf = true;
+                        pair.check(&mut bc, &mut cache, &cpu, 3);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Use the same distribution of values for both images. The low and high
+/// quarters take different exits and the middle half is accumulated.
+#[test]
+#[ignore = "release-mode linked AOT execution diagnostic"]
+fn bench_linked_aot_mixed_decisions() {
+    const LEN: usize = 8192;
+    let mut seed = 0x76fe_43d1u32;
+    let values: Vec<u32> = (0..LEN)
+        .map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        })
+        .collect();
+    let lo = 1u32 << 30;
+    let hi = 3 * lo - 1;
+    let pass = values.iter().copied().filter(|v| (lo..=hi).contains(v));
+    let count = pass.clone().count() as i64;
+    let sum: u64 = pass.map(u64::from).sum();
+    let code = [
+        0x89, 0xca, // mov edx,ecx
+        0x81, 0xe2, 0xff, 0x1f, 0, 0, // and edx,8191
+        0x41, 0x8b, 0x1c, 0x90, // mov ebx,[r8+rdx*4]
+        0x44, 0x39, 0xcb, 0x72, 14, // cmp ebx,r9d / jb skip
+        0x44, 0x39, 0xd3, 0x77, 9, // cmp ebx,r10d / ja skip
+        0x48, 0x01, 0xd8, // add rax,rbx
+        0x83, 0xe9, 1, 0x75, 0xe2, 0xcc, // sub ecx,1 / jne top / int3
+        0x83, 0xe9, 1, 0x75, 0xdc, 0xcc, // skip: sub ecx,1 / jne top / int3
+    ];
+    let mut bc = Box::new(BlockCache::new());
+    let mut cache = jit::JitCache::new();
+    let pair = Pair::build(&code, &[0, 17, 22, 31], [5, 7], true, true);
+    assert_eq!(ccmp_count(&pair), 1);
+    let run = |batch: &aot::VerifyAotBatch, passes: i64| {
+        let (enter, code) = batch.block_entry(pair.base).unwrap();
+        let mut cpu = Cpu::new_zeroed();
+        cpu.rip = pair.base;
+        let n = passes * LEN as i64;
+        cpu.gpr[1] = n as u64;
+        cpu.gpr[8] = values.as_ptr() as u64;
+        cpu.gpr[9] = lo as u64;
+        cpu.gpr[10] = hi as u64;
+        let begin = Instant::now();
+        let (_, steps) = unsafe {
+            cache.run_code_for_verify(&mut cpu, &mut *bc, Some(enter), code, 10 * n + 100)
+        };
+        let ns = begin.elapsed().as_nanos() as f64;
+        let last = if (lo..=hi).contains(&values[1]) {
+            30
+        } else {
+            36
+        };
+        assert_eq!(cpu.rip, pair.base + last);
+        assert_eq!((cpu.gpr[0], cpu.gpr[1]), (sum * passes as u64, 0));
+        assert_eq!(steps, 2 * n + count * passes);
+        ns / n as f64
+    };
+    time_decision(&pair, "mixed decision", 1, 256, run);
+}
+
+#[test]
+fn conditional_tests_keep_low_byte_flags_and_memory_guards() {
+    let mut bc = Box::new(BlockCache::new());
+    let mut cache = jit::JitCache::new();
+    for (head, memory) in [
+        (&[0x84, 0xc9][..], false),        // test cl,cl
+        (&[0x66, 0x85, 0xc9], false),      // test cx,cx
+        (&[0x41, 0xf6, 0x01, 0x81], true), // test byte ptr [r9],0x81
+        (&[0x41, 0x83, 0x39, 1], true),    // cmp dword ptr [r9],1
+    ] {
+        // TEST clears carry and overflow. The existing constant-branch
+        // pass handles those cases before a dynamic pair is considered.
+        let start = if head[1] == 0x83 { 0x70 } else { 0x74 };
+        for j in start..=0x7f {
+            let (code, next, _) = decision_bytes(head, j, &[0x83, 0xfa, 7], 0x75, 1);
+            let fused = !matches!(j, 0x7a | 0x7b);
+            let pair = Pair::build(
+                &code,
+                &[0, next],
+                [2, if fused { 4 } else { 2 }],
+                true,
+                true,
+            );
+            assert_eq!(ccmp_count(&pair), usize::from(fused), "{code:x?}");
+            for val in [0u32, 1, 0x7f, 0x80, 0x8000, 0x8000_0000, u32::MAX] {
+                for right in [7, 9] {
+                    let mut cpu = Cpu::new_zeroed();
+                    cpu.rip = pair.base;
+                    cpu.gpr[1] = u64::from(val);
+                    cpu.gpr[2] = right;
+                    cpu.gpr[9] = core::ptr::from_ref(&val) as u64;
+                    cpu.pfv = 0x5a;
+                    cpu.cf = true;
+                    cpu.of = true;
+                    pair.check(&mut bc, &mut cache, &cpu, 1);
+                    if memory {
+                        cpu.gpr[9] = 1;
+                        let out = pair.check(&mut bc, &mut cache, &cpu, 1);
+                        assert_eq!(out.rip, pair.base);
                     }
                 }
             }

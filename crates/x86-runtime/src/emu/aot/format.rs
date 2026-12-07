@@ -504,6 +504,9 @@ impl RelocEnt {
 pub(in crate::emu) struct Image {
     /// Build diagnostics. Never serialized or consulted when installing a cache.
     pub(super) opt: jit::OptStats,
+    /// Build-order indices of blocks with an early conditional exit.
+    /// Used only by the in-memory differential verifier.
+    pub(super) decisions: Vec<u32>,
     /// Newly adjacent local branch targets, before any runtime invalidation.
     pub(super) scheduled_edges: usize,
     pub(in crate::emu) stubs: AotStubOffs,
@@ -532,6 +535,7 @@ impl Default for Image {
     fn default() -> Self {
         Self {
             opt: jit::OptStats::default(),
+            decisions: Vec::new(),
             scheduled_edges: 0,
             stubs: AotStubOffs::default(),
             stub_banks: vec![0],
@@ -701,6 +705,9 @@ impl Image {
             let main = b.main;
             if self.blocks.last().is_some_and(|prev| prev.ip > ip) {
                 self.blocks_sorted = false;
+            }
+            if b.opt.decisions != 0 {
+                self.decisions.push(self.blocks.len() as u32);
             }
             self.blocks.push(BlockEnt {
                 ip,
