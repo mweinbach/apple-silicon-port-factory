@@ -1,6 +1,6 @@
 //! A fixed ARM64 path for records containing stores and load/store pairs
-//! of different widths. All fields must advance by the same stride with
-//! a constant alignment class. Never merge stores or move a load before
+//! of different widths. Inputs and outputs can advance by different
+//! strides. Each access needs a constant alignment class. Never merge stores or move a load before
 //! the preceding store, including when a field points into a later record.
 //!
 //! Each column has a bounded selector, a destination, and either a value
@@ -18,9 +18,10 @@ struct Packet {
     stride: u64,
     // Source or value, destination, and a small integer selector.
     fields: [[u64; 3]; MAX_MOVES],
+    source_stride: u64,
 }
 
-const _: () = assert!(MAX_MOVES == 8 && core::mem::size_of::<Packet>() == 200);
+const _: () = assert!(MAX_MOVES == 8 && core::mem::size_of::<Packet>() == 208);
 
 impl Packet {
     fn prepare(ops: &[Bound]) -> Option<Self> {
@@ -28,6 +29,11 @@ impl Packet {
         let mut packet = Self {
             stride,
             fields: [[0, 0, END]; MAX_MOVES],
+            source_stride: ops
+                .iter()
+                .filter_map(|b| b.source)
+                .find(|s| s.stride != 0)
+                .map_or(0, |s| s.stride),
         };
         for (i, op) in ops.iter().enumerate() {
             let mask = u64::from(op.bits / 8 - 1);
@@ -38,11 +44,16 @@ impl Packet {
             let width = u64::from(op.bits.trailing_zeros() - 3);
             let mis = u64::from(dst & mask != 0);
             let (src, code) = if let Some(from) = op.source {
-                if from.stride != stride {
+                if from.stride == packet.source_stride && from.stride & mask == 0 {
+                    let unaligned = u64::from(from.first & mask != 0);
+                    (from.first, 8 + width + 4 * unaligned + 8 * mis)
+                } else if from.stride == 0 && (from.first | dst) & mask == 0 {
+                    // A fixed address is still loaded once per record. It
+                    // may have been changed by a preceding store.
+                    (from.first, 25 + width)
+                } else {
                     return None;
                 }
-                let unaligned = u64::from(from.first & mask != 0);
-                (from.first, 8 + width + 4 * unaligned + 8 * mis)
             } else {
                 (op.value, width + 4 * mis)
             };
@@ -87,12 +98,20 @@ macro_rules! copy {
             $src,
             ", x",
             $src,
-            ", x27\nadd x",
+            ", x26, lsr #16\nadd x",
             $dst,
             ", x",
             $dst,
             ", x27\n",
             $next
+        )
+    };
+}
+macro_rules! fixed {
+    ($dst:literal, $src:literal, $next:literal, $load:literal, $store:literal) => {
+        row!(
+            $load, ", [x", $src, "]\n", $store, ", [x", $dst, "]\n", "add x", $dst, ", x", $dst,
+            ", x27\n", $next
         )
     };
 }
@@ -149,7 +168,11 @@ macro_rules! column {
                 "str x28"
             ),
             row!("b 40f"),
-            ".rept 56\nbrk #0\n.endr\n",
+            fixed!($dst, $src, $next, "ldarb w28", "stlrb w28"),
+            fixed!($dst, $src, $next, "ldarh w28", "stlrh w28"),
+            fixed!($dst, $src, $next, "ldar w28", "stlr w28"),
+            fixed!($dst, $src, $next, "ldar x28", "stlr x28"),
+            ".rept 24\nbrk #0\n.endr\n",
             ".if (. - ",
             $label,
             "b) != 1024\n.error \"wrong field column length\"\n.endif\n",
@@ -199,8 +222,14 @@ pub(super) unsafe fn repeat(ops: &[Bound], n: u32) -> bool {
     if n == 0 {
         return true;
     }
+    // The low 16 bits count down to zero without borrowing from the
+    // advancing source stride. The stride itself was bounded by span().
+    if n > u32::from(u16::MAX) || packet.source_stride > u64::MAX >> 16 {
+        return false;
+    }
+    let control = (packet.source_stride << 16) | u64::from(n);
     // x0..7 local row addresses, x8..15 destinations, x16..17 and
-    // x20..25 sources or values, x26 count, x27 stride, x28 scratch.
+    // x20..25 sources or values, x26 control, x27 destination stride, x28 scratch.
     unsafe {
         asm!(
             bind!("0", "8", "16", "30"), bind!("1", "9", "17", "31"),
@@ -218,11 +247,12 @@ pub(super) unsafe fn repeat(ops: &[Bound], n: u32) -> bool {
             column!("36", "14", "24", "br x7"),
             column!("37", "15", "25", "b 40f"),
             "40:",
-            "subs w26, w26, #1",
+            "sub x26, x26, #1",
+            "tst w26, #0xffff",
             "b.eq 41f",
             "br x0",
             "41:",
-            inout("x26") n => _,
+            inout("x26") control => _,
             inout("x28") &packet => _,
             out("x0") _, out("x1") _, out("x2") _, out("x3") _,
             out("x4") _, out("x5") _, out("x6") _, out("x7") _,
@@ -299,6 +329,48 @@ mod tests {
     }
 
     #[test]
+    fn separate_steps_and_reloaded_fixed_sources_match_overlapping_records() {
+        let mut data = vec![0u8; 4096];
+        let base = (data.as_mut_ptr() as u64 + 7) & !7;
+        for fixed in 0..8 {
+            for bits in [8, 16, 32, 64] {
+                for stride in [8, 16, 48] {
+                    for (i, v) in data.iter_mut().enumerate() {
+                        *v = (i * 59 + fixed + i / 11) as u8;
+                    }
+                    let original = data.clone();
+                    let ops: [Bound; 8] = core::array::from_fn(|i| Bound {
+                        source: Some(Range {
+                            first: base + 8 * i as u64 + 128,
+                            stride: if fixed == i { 0 } else { stride },
+                        }),
+                        target: Range {
+                            first: base + 8 * i as u64,
+                            stride: 64,
+                        },
+                        value: 0,
+                        bits,
+                    });
+                    let mut reference = ops;
+                    for i in 0..51 {
+                        for op in &mut reference {
+                            unsafe { op.perform(i, op.bits) };
+                        }
+                    }
+                    let expected = data.clone();
+                    data.copy_from_slice(&original);
+                    assert!(!unsafe { repeat(&ops, 65536) });
+                    assert!(unsafe { repeat(&ops, 51) });
+                    assert!(
+                        data == expected,
+                        "fixed={fixed}, width={bits}, stride={stride}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn dynamic_alignment_or_stride_mismatch_declines_before_access() {
         let mut ops = [Bound {
             source: None,
@@ -317,7 +389,12 @@ mod tests {
             first: 0,
             stride: 8,
         });
+        ops[4].source = Some(Range {
+            first: 8,
+            stride: 16,
+        });
         assert!(!unsafe { repeat(&ops, 7) });
+        ops[4].source = None;
         ops[2].source = None;
         for op in &mut ops {
             op.target.stride = 20;

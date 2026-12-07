@@ -303,7 +303,7 @@ struct Bound {
 // the original load/store order matters for overlapping ranges.
 unsafe fn copy_fields(ops: &[Bound], n: u32) -> bool {
     let bits = ops[0].bits;
-    if !matches!(bits, 32 | 64) || ops.iter().any(|m| m.source.is_none()) {
+    if ops.iter().any(|m| m.source.is_none()) {
         return false;
     }
     let (src, dst) = (ops[0].source.unwrap(), ops[0].target);
@@ -332,6 +332,8 @@ unsafe fn copy_fields(ops: &[Bound], n: u32) -> bool {
         let count = n * ops.len() as u32;
         unsafe {
             match bits {
+                8 => flat.repeat::<8>(count),
+                16 => flat.repeat::<16>(count),
                 32 => flat.repeat::<32>(count),
                 64 => flat.repeat::<64>(count),
                 _ => unreachable!(),
@@ -345,7 +347,7 @@ unsafe fn copy_fields(ops: &[Bound], n: u32) -> bool {
     {
         return false;
     }
-    if packed && previous != bits {
+    if packed && bits >= 32 && previous != bits {
         unsafe {
             if bits == 64 {
                 packed_rows::<64>(src, dst, n, bytes as usize);
@@ -384,10 +386,12 @@ unsafe fn copy_fields(ops: &[Bound], n: u32) -> bool {
         };
     }
     unsafe {
-        if bits == 32 {
-            group!(32);
-        } else {
-            group!(64);
+        match bits {
+            8 => group!(8),
+            16 => group!(16),
+            32 => group!(32),
+            64 => group!(64),
+            _ => unreachable!(),
         }
     }
     true
