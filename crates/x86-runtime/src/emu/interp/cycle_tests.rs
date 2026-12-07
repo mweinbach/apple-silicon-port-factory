@@ -223,7 +223,7 @@ fn cached_refills_require_all_arms_and_stop_at_the_exact_refused_load() {
             bc.index[slot] = e;
             match change {
                 0 => bc.index[slot].fast_gen = 0,
-                1 => bc.index[slot].gen = 1,
+                1 => bc.index[slot].r#gen = 1,
                 2 => bc.index[slot].ip ^= 8,
                 3 => bc.index[slot].off = bc.index[slots[0]].off,
                 _ => bc.index[slot].len = 1,

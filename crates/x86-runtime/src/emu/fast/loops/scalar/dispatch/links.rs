@@ -204,7 +204,7 @@ pub(super) use push_return;
 // Both banks use the same proof. Give each outcome its own final
 // indirect branch so the host predictor can distinguish the next rows.
 macro_rules! cached {
-    ($bank:literal $(, $commit:expr)?) => {
+    ($bank:literal $(, $commit:expr_2021)?) => {
         concat!(
             "ldp {memo}, {key}, [{graph}, #",
             $bank,

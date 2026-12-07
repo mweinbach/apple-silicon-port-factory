@@ -256,7 +256,7 @@ macro_rules! load_row {
     ($mask:literal, $size:literal, $dst:literal) => {
         load_row!($mask, $size, $dst, guard!())
     };
-    ($mask:literal, $size:literal, $dst:literal, $guard:expr) => {
+    ($mask:literal, $size:literal, $dst:literal, $guard:expr_2021) => {
         concat!(
             row!(
                 $guard,
@@ -283,7 +283,7 @@ macro_rules! ordered_store {
     ($mask:literal, $size:literal, $src:literal, $load:literal) => {
         ordered_store!($mask, $size, $src, $load, guard!())
     };
-    ($mask:literal, $size:literal, $src:literal, $load:literal, $guard:expr) => {
+    ($mask:literal, $size:literal, $src:literal, $load:literal, $guard:expr_2021) => {
         concat!(
             row!(
                 $guard,

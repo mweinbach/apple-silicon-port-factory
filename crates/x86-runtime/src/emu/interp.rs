@@ -590,7 +590,9 @@ unsafe fn interp_burst(
                                     }
                                     _ => 0,
                                 };
-                                op = blk_start.add(blk_len - left - 1);
+                                // SAFETY: the region validated this block. The resume
+                                // point has exactly `left` operations after it.
+                                op = unsafe { blk_start.add(blk_len - left - 1) };
                             }
                             fast::loops::region::Resume::Returned(last_ip) => {
                                 return BurstExit {
@@ -1339,7 +1341,12 @@ unsafe fn emu_run_region(
                                                 (0, 0)
                                             };
                                             fast::loops::scalar::prepare_edges(ent, &block[blk_len - 1]);
-                                            (*blocks_ptr).scalar_edges.publish(ent.burst_tag);
+                                            // SAFETY: this thread owns the cache. The
+                                            // edge table is disjoint from the borrowed
+                                            // decode arena and index entry.
+                                            unsafe {
+                                                (*blocks_ptr).scalar_edges.publish(ent.burst_tag);
+                                            }
                                         }
                                         (*(*blocks_ptr).index.as_mut_ptr().add(slot)).fast_gen = fast_gen;
                                         #[cfg(target_arch = "aarch64")]

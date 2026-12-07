@@ -224,7 +224,7 @@ fn only_the_executed_arm_can_extend_a_cached_table_pass() {
         match bad {
             0 => e.ip ^= 1,
             1 => e.fast_gen = epoch.wrapping_add(1),
-            2 => e.gen = 1,
+            2 => e.r#gen = 1,
             3 => e.len = 3,
             _ => e.off = head_off,
         }
