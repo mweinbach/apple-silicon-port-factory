@@ -699,8 +699,27 @@ fn jit_bench_dll() {
     println!("asm listing in {}", out_dir().display());
 }
 
+#[derive(Clone, Copy, Debug)]
+enum RegionCase {
+    Jumps,
+    Constants,
+    Bounds,
+}
+
+impl RegionCase {
+    const ALL: [Self; 3] = [Self::Jumps, Self::Constants, Self::Bounds];
+
+    fn tail(self) -> u64 {
+        match self {
+            Self::Jumps => 20,
+            Self::Constants => 19,
+            Self::Bounds => 22,
+        }
+    }
+}
+
 /// Three entries. Only the first goes through the entire joined loop body.
-fn region_loop(light: bool, conditional: bool) -> (u64, aot::VerifyAotBatch, aot::VerifyAotBatch) {
+fn region_loop(light: bool, case: RegionCase) -> (u64, aot::VerifyAotBatch, aot::VerifyAotBatch) {
     let branches = [
         0xba, 12, 0, 0, 0,       // mov edx, 12
         0x83, 0xfa, 12,          // cmp edx, 12
@@ -725,11 +744,27 @@ fn region_loop(light: bool, conditional: bool) -> (u64, aot::VerifyAotBatch, aot
         0x75, 0xe4,              // jne entry
         0xcc,                    // unlinked exit
     ];
-    let bytes = if conditional { &branches[..] } else { &jumps[..] };
+    let bounds = [
+        0x0f, 0xb6, 0xd3,        // movzx edx, bl
+        0x81, 0xfa, 0, 1, 0, 0,  // cmp edx, 256
+        0x73, 20,                // jae other
+        0x83, 0xc2, 1,           // next: add edx, 1
+        0x81, 0xfa, 0, 2, 0, 0,  // cmp edx, 512 (only proved from the first entry)
+        0x73, 9,                 // jae other
+        0x48, 0x01, 0xd0,        // tail: add rax, rdx
+        0x83, 0xe9, 1,           // sub ecx, 1
+        0x75, 0xe2,              // jne entry
+        0xcc, 0xcc,              // exit / other
+    ];
+    let bytes = match case {
+        RegionCase::Jumps => &jumps[..],
+        RegionCase::Constants => &branches[..],
+        RegionCase::Bounds => &bounds[..],
+    };
     let ptr = arena_alloc(0x1000, 64);
     unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len()) };
     let ip = ptr as u64;
-    let ips = [ip, ip + 11, ip + if conditional { 19 } else { 20 }];
+    let ips = [ip, ip + 11, ip + case.tail()];
     let text = [(ptr as usize, ptr as usize + 0x1000)];
     let build = |enabled| {
         jit::test_set_knobs(jit::TestKnobs {
@@ -753,9 +788,9 @@ fn region_loop(light: bool, conditional: bool) -> (u64, aot::VerifyAotBatch, aot
 /// and the same charge, even when the budget runs out in an elided block.
 #[test]
 fn joined_aot_budget_exits_match_unmodified_blocks() {
-    for (light, conditional) in [(false, false), (true, false), (false, true), (true, true)] {
-        let (ip, baseline, optimized) = region_loop(light, conditional);
-        let tail = if conditional { 19 } else { 20 };
+    for (light, case) in [false, true].into_iter().flat_map(|b| RegionCase::ALL.map(|c| (b, c))) {
+        let (ip, baseline, optimized) = region_loop(light, case);
+        let tail = case.tail();
         let mut bc = Box::new(BlockCache::new());
         let mut cache = jit::JitCache::new();
         let mut run = |batch: &aot::VerifyAotBatch, entry: u64, budget: i64| {
@@ -764,6 +799,7 @@ fn joined_aot_budget_exits_match_unmodified_blocks() {
             cpu.rip = entry;
             cpu.gpr[1] = 11;
             cpu.gpr[2] = 21;
+            cpu.gpr[3] = 23;
             cpu.gpr[8] = 24;
             let result = unsafe {
                 cache.run_code_for_verify(&mut cpu, &mut *bc, Some(enter), code, budget)
@@ -776,7 +812,7 @@ fn joined_aot_budget_exits_match_unmodified_blocks() {
                 let original = run(&baseline, entry, budget);
                 let actual = run(&optimized, entry, budget);
                 assert_eq!(actual, original,
-                    "light={light}, conditional={conditional}, offset={}, budget={budget}", entry - ip);
+                    "light={light}, case={case:?}, offset={}, budget={budget}", entry - ip);
                 if entry == ip {
                     let trips = (budget / charge + 1).min(11);
                     let exhausted = budget < 11 * charge;
@@ -786,6 +822,36 @@ fn joined_aot_budget_exits_match_unmodified_blocks() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn joined_aot_bounds_are_local_to_the_entry_that_proved_them() {
+    let (ip, baseline, optimized) = region_loop(false, RegionCase::Bounds);
+    let mut bc = Box::new(BlockCache::new());
+    let mut cache = jit::JitCache::new();
+    for (offset, input) in (0..256u64).map(|v| (0, v))
+        .chain([0, 255, 510, 511, 512, u32::MAX as u64].map(|v| (11, v)))
+    {
+        let entry = ip + offset;
+        let mut run = |batch: &aot::VerifyAotBatch| {
+            let (enter, code) = batch.block_entry(entry).unwrap();
+            let mut cpu = Cpu::new_zeroed();
+            cpu.rip = entry;
+            cpu.gpr[1] = 1;
+            cpu.gpr[2] = input | 0xfeed_face_0000_0000;
+            cpu.gpr[3] = input | 0xfeed_face_0bad_ff00;
+            let result = unsafe {
+                cache.run_code_for_verify(&mut cpu, &mut *bc, Some(enter), code, 64)
+            };
+            (result, cpu.rip, cpu.gpr, cpu.rflags(), cpu.last_bits)
+        };
+        let actual = run(&optimized);
+        assert_eq!(actual, run(&baseline), "offset={offset} input={input}");
+        let value = u64::from((input as u32).wrapping_add(1));
+        let rejected = value >= 512;
+        assert_eq!(actual.1, ip + 30 + u64::from(rejected));
+        assert_eq!(actual.2[0], if rejected { 0 } else { value });
     }
 }
 
@@ -1164,12 +1230,13 @@ fn bench_linked_aot_loaded_regions() {
 #[test]
 #[ignore = "release-mode linked AOT execution diagnostic"]
 fn bench_linked_aot_regions() {
-    bench_region_loop(false);
-    bench_region_loop(true);
+    for case in RegionCase::ALL {
+        bench_region_loop(case);
+    }
 }
 
-fn bench_region_loop(conditional: bool) {
-    let (ip, baseline, optimized) = region_loop(false, conditional);
+fn bench_region_loop(case: RegionCase) {
+    let (ip, baseline, optimized) = region_loop(false, case);
     let mut bc = Box::new(BlockCache::new());
     let mut cache = jit::JitCache::new();
     let mut run = |batch: &aot::VerifyAotBatch, count: usize| {
@@ -1177,14 +1244,16 @@ fn bench_region_loop(conditional: bool) {
         let mut cpu = Cpu::new_zeroed();
         cpu.rip = ip;
         cpu.gpr[1] = count as u64;
+        cpu.gpr[3] = 23;
         let begin = Instant::now();
         let (_, steps) = unsafe {
             cache.run_code_for_verify(&mut cpu, &mut *bc, Some(enter), code, 9 * count as i64 + 100)
         };
         let ns = begin.elapsed().as_nanos() as f64;
         assert_eq!(cpu.gpr[0], count as u64 * 24);
-        assert_eq!((cpu.gpr[1], cpu.gpr[2], cpu.gpr[8]), (0, 24, if conditional { 0 } else { 24 }));
-        assert_eq!(cpu.rip, ip + if conditional { 27 } else { 28 });
+        let expected_r8 = if matches!(case, RegionCase::Jumps) { 24 } else { 0 };
+        assert_eq!((cpu.gpr[1], cpu.gpr[2], cpu.gpr[8]), (0, 24, expected_r8));
+        assert_eq!(cpu.rip, ip + case.tail() + 8);
         assert_eq!(steps, count as i64 * 9);
         ns / count as f64
     };
@@ -1198,7 +1267,11 @@ fn bench_region_loop(conditional: bool) {
             let opt = run(&optimized, N);
             (run(&baseline, N), opt)
         };
-        let label = if conditional { "linked conditional AOT" } else { "linked AOT" };
+        let label = match case {
+            RegionCase::Jumps => "linked AOT",
+            RegionCase::Constants => "linked conditional AOT",
+            RegionCase::Bounds => "linked bounds AOT",
+        };
         eprintln!("{label} ns/iteration baseline={before:.3} region={after:.3}");
     }
 }

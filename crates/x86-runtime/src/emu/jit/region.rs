@@ -747,6 +747,38 @@ mod tests {
         for (body, taken) in [
             // movzx eax,cl / cmp eax,256 / jb
             (&[0x0f, 0xb6, 0xc1, 0x3d, 0, 1, 0, 0, 0x72][..], Some(true)),
+            // Adding 256 after a byte extension cannot carry into bit 9.
+            (
+                &[0x0f, 0xb6, 0xc1, 0x05, 0, 1, 0, 0, 0x3d, 0, 2, 0, 0, 0x72],
+                Some(true),
+            ),
+            // A one-byte change to the constant makes the carry possible.
+            (
+                &[0x0f, 0xb6, 0xc1, 0x05, 1, 1, 0, 0, 0x3d, 0, 2, 0, 0, 0x72],
+                None,
+            ),
+            // Scaled LEA includes both the shift and the displacement.
+            (
+                &[
+                    0x0f, 0xb6, 0xc1, 0x8d, 4, 0x85, 0, 4, 0, 0, 0x3d, 0, 8, 0, 0, 0x72,
+                ],
+                Some(true),
+            ),
+            // A guaranteed borrow sets the high bits of the difference.
+            (
+                &[0x83, 0xe0, 0x7f, 0x2d, 0x80, 0, 0, 0, 0x85, 0xc0, 0x78],
+                Some(true),
+            ),
+            (
+                &[0x83, 0xe0, 0x7f, 0x2d, 0x7f, 0, 0, 0, 0x85, 0xc0, 0x78],
+                None,
+            ),
+            // CMP sets SF, PF and OF from the truncated subtraction.
+            (&[0x83, 0xe0, 0x7f, 0x3d, 0x80, 0, 0, 0, 0x78], Some(true)),
+            (&[0xc1, 0xe0, 8, 0x83, 0xf8, 1, 0x7a], Some(true)),
+            (&[0xc1, 0xe0, 7, 0x83, 0xf8, 1, 0x7a], None),
+            (&[0x83, 0xe0, 0x7f, 0x3d, 0, 0, 0, 0x80, 0x70], Some(true)),
+            (&[0x83, 0xe0, 0x7f, 0x3d, 0x80, 0, 0, 0, 0x70], Some(false)),
             // movsx may introduce a negative value, which is unsigned above 256.
             (&[0x0f, 0xbe, 0xc1, 0x3d, 0, 1, 0, 0, 0x72], None),
             // A byte load only exposes the high zeros of its successful result.

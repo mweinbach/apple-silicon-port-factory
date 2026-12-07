@@ -54,6 +54,31 @@ impl Bits {
         self.and(rhs.invert()).or(self.invert().and(rhs))
     }
 
+    /// The carry entering bit k is monotone in both low k-bit operands.
+    /// Adding the lower and upper completions gives both extremes of
+    /// every carry at once. A sum bit is fixed when both input bits and
+    /// its incoming carry agree. The top carry is deliberately discarded.
+    fn sum(self, rhs: Self, carry: u64) -> Self {
+        let low = self.ones.wrapping_add(rhs.ones).wrapping_add(carry);
+        let high = self.possible.wrapping_add(rhs.possible).wrapping_add(carry);
+        let carry_low = low ^ self.ones ^ rhs.ones;
+        let carry_high = high ^ self.possible ^ rhs.possible;
+        let unknown =
+            (self.ones ^ self.possible) | (rhs.ones ^ rhs.possible) | (carry_low ^ carry_high);
+        Self {
+            ones: low & !unknown,
+            possible: low | unknown,
+        }
+    }
+
+    fn add(self, rhs: Self) -> Self {
+        self.sum(rhs, 0)
+    }
+
+    fn sub(self, rhs: Self) -> Self {
+        self.sum(rhs.invert(), 1)
+    }
+
     fn restrict(self, m: u64) -> Self {
         self.and(Self::constant(m))
     }
@@ -148,7 +173,6 @@ impl Values {
         let origin = 16 + slot as u8;
         let fresh = |bits| Value { bits, origin };
         let constant = |v| fresh(Bits::constant(v));
-        let arithmetic = |v: Option<u64>| v.map_or(fresh(Bits::UNKNOWN), constant);
         let v = match op.kind {
             // Every read gets its own identity even at the same address. Only
             // the upper zero bits of the completed load are predictable.
@@ -156,26 +180,23 @@ impl Values {
             K_MOVZX_RM => fresh(Bits::UNKNOWN.restrict((1 << (op.x & 63)) - 1)),
             K_MOV_RI => constant(op.imm),
             K_MOV_RR => self.get(op.r1),
-            K_MOVZX_RR => fresh(self.get(op.r1).bits.restrict((1 << (op.x & 63)) - 1)),
+            K_MOVZX_RR => self.get(op.r1).narrow((1 << (op.x & 63)) - 1),
             K_MOVSX_RR => fresh(self.get(op.r1).bits.project(|x| sext(x, op.x & 63))),
             K_LEA => {
-                if op.index == RNONE && op.disp == 0 && op.base != RNONE {
-                    self.get(op.base)
+                let term = |r| if r == RNONE { constant(0) } else { self.get(r) };
+                let base = term(op.base);
+                let index = term(op.index);
+                let shift = op.x >> 6;
+                if op.disp == 0 && index.bits.possible == 0 {
+                    base
+                } else if op.disp == 0 && base.bits.possible == 0 && shift == 0 {
+                    index
                 } else {
-                    let value = |r| {
-                        if r == RNONE {
-                            Some(0)
-                        } else {
-                            self.get(r).bits.exact()
-                        }
-                    };
-                    arithmetic(value(op.base).zip(value(op.index)).map(|(base, index)| {
-                        base.wrapping_add(index << (op.x >> 6))
-                            .wrapping_add_signed(op.disp)
-                    }))
+                    let scaled = index.bits.project(|x| x << shift);
+                    fresh(base.bits.add(scaled).add(Bits::constant(op.disp as u64)))
                 }
             }
-            K_NEG_R => arithmetic(a.bits.exact().map(u64::wrapping_neg)),
+            K_NEG_R => fresh(Bits::constant(0).sub(a.bits)),
             K_NOT_R => fresh(a.bits.invert()),
             K_BSWAP_R => fresh(a.bits.project(|x| {
                 if op.w == 32 {
@@ -199,14 +220,18 @@ impl Values {
                 }
                 .narrow(m);
                 let sub = op.x & 63;
-                let exact = || a.bits.exact().zip(b.bits.exact());
                 match sub {
                     A_SUB | A_XOR if a.same(b) => constant(0),
                     A_AND | A_OR if a.same(b) => a,
-                    A_SUB | A_ADD | A_OR | A_XOR if b.bits.possible == 0 => a,
-                    A_AND if b.bits.ones == m => a,
-                    A_ADD => arithmetic(exact().map(|(x, y)| x.wrapping_add(y))),
-                    A_SUB => arithmetic(exact().map(|(x, y)| x.wrapping_sub(y))),
+                    A_SUB | A_ADD | A_XOR if b.bits.possible == 0 => a,
+                    A_ADD | A_XOR if a.bits.possible == 0 => b,
+                    A_AND if a.bits.possible & !b.bits.ones == 0 => a,
+                    A_AND if b.bits.possible & !a.bits.ones == 0 => b,
+                    A_OR if b.bits.possible & !a.bits.ones == 0 => a,
+                    A_OR if a.bits.possible & !b.bits.ones == 0 => b,
+                    A_ADD if a.same(b) => fresh(a.bits.project(|x| x << 1)),
+                    A_ADD => fresh(a.bits.add(b.bits)),
+                    A_SUB => fresh(a.bits.sub(b.bits)),
                     A_AND => fresh(a.bits.and(b.bits)),
                     A_OR => fresh(a.bits.or(b.bits)),
                     A_XOR => fresh(a.bits.xor(b.bits)),
@@ -288,10 +313,14 @@ fn prove(sub: u8, a: Bits, b: Bits, same: bool, w: u8, cc: u8) -> Option<bool> {
     } else {
         // Flipping the sign bit maps signed order to unsigned order without
         // relying on the sign of a possibly overflowing subtraction.
+        let difference = || a.sub(b);
         match odd {
+            1 => a.xor(b).and(a.xor(difference())).and(sign).equal(sign)?,
             3 => a.less(b)?,
             5 => a.equal(b)?,
             7 => !b.less(a)?,
+            9 => difference().and(sign).equal(sign)?,
+            11 => difference().restrict(255).exact()?.count_ones() & 1 == 0,
             13 => a.xor(sign).less(b.xor(sign))?,
             15 => !b.xor(sign).less(a.xor(sign))?,
             _ => return None,
@@ -330,6 +359,43 @@ mod tests {
             classes.push((bits, values));
         }
         classes
+    }
+
+    #[test]
+    fn sum_and_difference_match_all_completions_across_long_carries() {
+        for width in [32, 64] {
+            let mut states = classes(width);
+            let m = mask(width);
+            // Also fill the gaps with ones. A change to bit zero can
+            // propagate all the way to either sign bit or wrap to zero.
+            for (bits, choices) in states.clone() {
+                states.push((
+                    bits.invert().restrict(m),
+                    choices.into_iter().map(|v| !v & m).collect(),
+                ));
+            }
+            for (a, xs) in &states {
+                for (b, ys) in &states {
+                    let mut sums = Bits {
+                        ones: m,
+                        possible: 0,
+                    };
+                    let mut differences = sums;
+                    for &x in xs {
+                        for &y in ys {
+                            let sum = x.wrapping_add(y) & m;
+                            let diff = x.wrapping_sub(y) & m;
+                            sums.ones &= sum;
+                            sums.possible |= sum;
+                            differences.ones &= diff;
+                            differences.possible |= diff;
+                        }
+                    }
+                    assert_eq!(a.add(*b).restrict(m), sums, "{a:?} + {b:?}");
+                    assert_eq!(a.sub(*b).restrict(m), differences, "{a:?} - {b:?}");
+                }
+            }
+        }
     }
 
     #[test]
