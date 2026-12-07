@@ -370,7 +370,7 @@ fn scalar_table_links_choose_the_same_successor_for_every_width_and_condition() 
     let cmp = bc.ops[bc.index[tail].off as usize + 2].x;
     assert_ne!(test, cmp);
     for track in [0, 1] {
-        for sub in [test, cmp, add] {
+        for (sub, same) in [(test, false), (test, true), (cmp, false), (add, false)] {
             for w in [8, 16, 32, 64] {
                 let sign = 1u64 << (w - 1);
                 let cases = [
@@ -392,7 +392,7 @@ fn scalar_table_links_choose_the_same_successor_for_every_width_and_condition() 
                 };
                 cmp.w = w;
                 cmp.x = sub;
-                cmp.r1 = 2;
+                cmp.r1 = if same { cmp.r0 } else { 2 };
                 for cc in 1..=16 {
                     bc.ops[off + 2].x = cc;
                     let (tag, mask) = scalar::prepare(&bc.ops, &mut bc.arm_tokens, off, 3).unwrap();
@@ -403,7 +403,7 @@ fn scalar_table_links_choose_the_same_successor_for_every_width_and_condition() 
                             if sub == add {
                                 reference.update_flags_add(a, b, w as u32);
                             } else {
-                                reference.cmp_or_test(sub, a, b, w as u32);
+                                reference.cmp_or_test(sub, a, if same { a } else { b }, w as u32);
                             }
                             let target = if reference.eval_cc_u8(cc) {
                                 taken
@@ -426,6 +426,19 @@ fn scalar_table_links_choose_the_same_successor_for_every_width_and_condition() 
                                 u32::from(track == 0 && !matches!(cc, 11 | 12))
                             );
                             assert_eq!(cpu.rip, bc.index[target].ip);
+                            // A cut after the condition must retain the real
+                            // operands, including unused upper GPR bits.
+                            if same && b == 0 {
+                                let mut cut = Cpu::new_zeroed();
+                                cut.jx.lb_on = track;
+                                cut.rip = ips[0];
+                                cut.gpr[0] = a.wrapping_sub(1);
+                                let r =
+                                    unsafe { scalar::run_chain(&mut cut, &bc, start, epoch, 3) };
+                                assert_eq!((r.steps, r.done, r.chains), (2, 2, 0));
+                                assert_eq!(cut.rflags(), reference.rflags());
+                                assert_eq!(cut.pfv, reference.pfv);
+                            }
                         }
                     }
                 }
