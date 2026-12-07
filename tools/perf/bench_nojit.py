@@ -59,7 +59,10 @@ def read_control(text, names):
 
 
 def read_times(log: str, iterations: int, samples: int, control: dict, suite="assembly") -> dict:
-    names = cases(suite)
+    return read_kernel_times(log, iterations, samples, control, cases(suite))
+
+
+def read_kernel_times(log, iterations, samples, control, names):
     packets = re.findall(r"^TIMING01([0-9A-F]+)\r?$", log, re.MULTILINE)
     require(len(packets) == log.count("TIMING01") == 1, "invalid or duplicated guest timing packet")
     packet = packets[0]

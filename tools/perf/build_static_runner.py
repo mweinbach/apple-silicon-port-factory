@@ -92,7 +92,62 @@ def check_layout(log, guest, base):
             f"expected {guest.name} at {base:#x}, got {mapped}")
 
 
-def build(guest, root, build_root=BUILD_ROOT, threads=1, exe_base=None):
+def read_replay(source):
+    """Read only the runtime's typed, module-relative callback manifests."""
+    folder = source / "callbacks"
+    require(folder.is_dir() and not folder.is_symlink(), f"{folder}: missing callback directory or symlink")
+    files = {}
+    for item in sorted(folder.glob("*.tsv")):
+        require(not item.is_symlink() and item.is_file(), f"{item}: expected regular callback file")
+        lines = item.read_text(encoding="utf-8").splitlines()
+        header, entries = tuple(lines[:6]), lines[6:]
+        require(entries and header[0] == "# port-factory-callbacks v1" and header[1].startswith("# module=")
+                and re.fullmatch(r"# fp=[0-9a-f]{32}", header[2])
+                and all(re.fullmatch(fr"# {key}=0x[0-9a-f]+", row)
+                        for key, row in zip(("size", "timestamp", "entry"), header[3:])),
+                f"{item}: empty or invalid callback manifest")
+        name, fp = header[1][9:], header[2][5:]
+        require(name and item.name == f"{name}-{fp}.tsv" and len(set(entries)) == len(entries)
+                and all(re.fullmatch(r"0x[0-9a-f]{8}\t[a-z_]+", row) for row in entries),
+                f"{item}: invalid identity, duplicated or malformed callback")
+        files[item.name] = (header, set(entries))
+    require(files, f"{folder}: no runtime callbacks recorded")
+    return files
+
+
+def stage_replay(sources, cache):
+    # Use a fresh build cache. Never copy code, paths, addresses, or untyped
+    # profile rows from a training run into the offline compiler.
+    merged = {}
+    for source in sources:
+        for file, (header, entries) in read_replay(source).items():
+            previous, rows = merged.setdefault(file, (header, set()))
+            require(header == previous, f"{file}: inconsistent callback headers")
+            rows.update(entries)
+    folder = cache / "callbacks"
+    folder.mkdir(parents=True)
+    for file, (header, entries) in merged.items():
+        (folder / file).write_text("\n".join((*header, *sorted(entries))) + "\n", encoding="utf-8")
+    return merged
+
+
+def check_replay(cache, expected):
+    # The compiler repeats fingerprint, executable-range and code-entry
+    # checks. It reports only roots with their own emitted ARM64 entry.
+    require(read_replay(cache) == expected, "staged callbacks changed during prewarm")
+    require((cache / "replayed/callbacks").is_dir(), "no matching executable replay entries in this build")
+    emitted = read_replay(cache / "replayed")
+    for file, (header, rows) in expected.items():
+        require(file in emitted, f"{file}: no matching executable replay entries in this build")
+        actual_header, actual = emitted[file]
+        require(header == actual_header and rows == actual,
+                f"{file}: mismatched replay, {len(rows - actual)} omitted and {len(actual - rows)} unexpected")
+    require(expected.keys() == emitted.keys(), "unexpected modules in replay report")
+    return {file: dict(roots=len(rows), sha256=digest(cache / "callbacks" / file))
+            for file, (_, rows) in expected.items()}
+
+
+def build(guest, root, build_root=BUILD_ROOT, threads=1, exe_base=None, replay_from=()):
     require(not root.resolve().is_relative_to(guest.resolve().parent),
             "choose an output directory outside the PE directory to avoid scanning generated DLLs")
     target = build_root.resolve() / "target-linked"
@@ -107,10 +162,17 @@ def build(guest, root, build_root=BUILD_ROOT, threads=1, exe_base=None):
     env["PORT_AOT_THREADS"] = str(threads)
     output = stage / "output.log"
     cmd = [compiler, "--pe", guest, "--emit-static-o", stage / "objects", "--static-platform", "macos"]
+    if replay_from:
+        cache = stage / "cache"
+        replay = stage_replay(replay_from, cache)
+        env["PORT_AOT_REPLAY_REPORT"] = "1"
+        cmd.extend(["--aot-dir", cache])  # --emit-static-o normally creates a temporary cache.
     if exe_base is not None:
         cmd.extend(["--static-exe-base", hex(exe_base)])
     run(cmd, env, output)
     report = emission(output.read_text())
+    if replay_from:
+        report["replay"] = check_replay(cache, replay)
     if exe_base is not None:
         check_layout((stage / "port-runner.log").read_text(), guest, exe_base)
         report["exe_base"] = hex(exe_base)
@@ -132,6 +194,8 @@ def main():
     parser.add_argument("--out-root", type=Path, default=BUILD_ROOT)
     parser.add_argument("--threads", type=int, default=1)
     parser.add_argument("--exe-base", type=parse_base, help="exact guest EXE address for large macOS runners")
+    parser.add_argument("--replay-from", type=Path, action="append", default=[], metavar="CACHE",
+                        help="require every recorded callback and static miss from CACHE (repeatable)")
     args = parser.parse_args()
     if args.threads < 1 or not args.pe.is_file():
         parser.error("need an existing local PE and a positive thread count")
@@ -139,9 +203,12 @@ def main():
     root = Path(tempfile.mkdtemp(prefix="build-", dir=args.out_root.resolve()))
     print(f"Build and logs in {root}", flush=True)
     guest = args.pe.resolve()
-    report = build(guest, root, args.out_root, args.threads, args.exe_base)
+    report = build(guest, root, args.out_root, args.threads, args.exe_base, args.replay_from)
     print(f"Linked {report['blocks']} blocks in {report['objects']} objects. Keep the runner private.")
+    if "replay" in report:
+        print(f"Verified {sum(info['roots'] for info in report['replay'].values())} replayed callback entries.")
     print(shlex.join(["env", *(f"{k}={v}" for k, v in RUN_SETTINGS.items()),
+                      f"PORT_AOT_DIR={root / 'training-cache'}",
                       str(root / "static-runner"), "--pe", str(guest)]))
 
 

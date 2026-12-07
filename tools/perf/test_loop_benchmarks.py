@@ -4,12 +4,13 @@ import argparse
 import math
 from pathlib import Path
 import struct
+import tempfile
 import unittest
 
 from bench_nojit import MODES, comparison, live_blocks, read_control, read_times
 from bench_pe_loops import TEST, aggregate, parse
 from bench_static_aot import audit, changed_entry, check_static
-from build_static_runner import check_layout, emission, parse_base
+from build_static_runner import check_layout, check_replay, emission, parse_base, read_replay, stage_replay
 from loop_fixtures import SUITES, body, cases, float_bytes, payload_bytes, windows, zlib_control, zlib_files
 import sqlite_fixture
 import zstd_fixture
@@ -185,6 +186,38 @@ class CombinedReports(unittest.TestCase):
 
 
 class StaticReports(unittest.TestCase):
+    def test_replay_uses_only_typed_entries_and_requires_exact_emitted_set(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b, cache = (Path(tmp) / name for name in ("a", "b", "cache"))
+            fp = "01" * 16
+            file = f"probe.exe-{fp}.tsv"
+            hdr = (f"# port-factory-callbacks v1\n# module=probe.exe\n# fp={fp}\n"
+                   "# size=0x4000\n# timestamp=0x1\n# entry=0x1000\n")
+            worker, eh = "0x00001000\tworker\n", "0x00001000\teh_continuation\n"
+            for dest, rows in ((a, worker), (b, worker + eh)):
+                (dest / "callbacks").mkdir(parents=True)
+                (dest / "callbacks" / file).write_text(hdr + rows)
+                (dest / "guest.aot").write_bytes(b"ignored")
+            merged = stage_replay([a, b], cache)
+            self.assertFalse((cache / "guest.aot").exists())
+            self.assertEqual(merged, read_replay(cache))
+            emitted = cache / "replayed" / "callbacks" / file
+            emitted.parent.mkdir(parents=True)
+            emitted.write_text(hdr + worker + eh)
+            self.assertEqual(check_replay(cache, merged)[file]["roots"], 2)
+            for bad in (hdr, hdr + worker, hdr + worker * 2, hdr + worker + eh + "0x00001010\ttimer\n",
+                        hdr.replace(fp, "02" * 16) + worker + eh, hdr + worker + "0x1000\ttimer\n",
+                        hdr.replace("timestamp=0x1", "timestamp=0x2") + worker + eh):
+                emitted.write_text(bad)
+                with self.subTest(bad=bad), self.assertRaises(RuntimeError):
+                    check_replay(cache, merged)
+            emitted.unlink()
+            emitted.symlink_to(b / "callbacks" / file)
+            with self.assertRaises(RuntimeError):
+                check_replay(cache, merged)
+            with self.assertRaises(RuntimeError):
+                stage_replay([Path(tmp) / "empty"], Path(tmp) / "out")
+
     def test_explicit_image_layout_requires_a_unique_exact_mapping(self):
         base = parse_base("0x8140000000")
         self.assertEqual(base, 0x8140000000)
@@ -254,6 +287,10 @@ class StaticReports(unittest.TestCase):
         self.assertEqual(audit(positive, "static", 42)["aot"], 42)
         self.assertEqual(audit(summary(0, 42, 0, 4), "jit", 42)["compiles"], 4)
         self.assertEqual(audit(summary(0, 0, 42, 0), "changed", 99)["interp_fast"], 42)
+        self.assertEqual(audit(summary(5, 0, 37, 0), "partial", 42)["interp_fast"], 37)
+        for bad in (positive, summary(0, 0, 42, 0), summary(0, 1, 41, 1), summary(5, 0, 37, 1)):
+            with self.assertRaises(RuntimeError):
+                audit(bad, "partial", 42)
         for bad in (positive * 2, summary(42, 0, 0, 1), summary(41, 0, 1, 0), summary(42, 1, 0, 0),
                     positive.replace("traps", "missing"), positive.replace("ops=0", "ops=1")):
             with self.assertRaises(RuntimeError):

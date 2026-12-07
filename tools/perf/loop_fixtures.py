@@ -279,10 +279,14 @@ def body(iterations: int, native: bool, suite: str, elements=DEFAULT_ELEMENTS) -
 
 
 def windows(iterations: int, samples: int, suite: str, elements=DEFAULT_ELEMENTS) -> str:
+    return timing_driver(cases(suite), samples, sqlite=suite == "sqlite") + body(iterations, False, suite, elements)
+
+
+def timing_driver(names, samples, *, sqlite=False):
     # Two QPC readings and the return value of each kernel, printed as ASCII
     # outside the timed region. Calls follow Win64 stack and shadow-space rules.
     calls = []
-    for name in cases(suite):
+    for name in names:
         calls.append(f"""
             mov rcx, r12
             call qword ptr [rip + __imp_QueryPerformanceCounter]
@@ -293,7 +297,7 @@ def windows(iterations: int, samples: int, suite: str, elements=DEFAULT_ELEMENTS
             add r12, 24
         """)
     count = 1 + 3 * (samples + 1) * len(calls)
-    entry = "main" if suite == "sqlite" else "mainCRTStartup"
+    entry = "main" if sqlite else "mainCRTStartup"
     return f""".intel_syntax noprefix
     .text
     .globl {entry}
@@ -310,7 +314,7 @@ def windows(iterations: int, samples: int, suite: str, elements=DEFAULT_ELEMENTS
         {''.join(calls)}
         sub r13d, 1
         jne next_round
-        {"call bench_sqlite_close" if suite == "sqlite" else ""}
+        {"call bench_sqlite_close" if sqlite else ""}
         lea r10, [rip + stamps]
         lea r11, [rip + digits]
         mov r8d, {count}
@@ -354,7 +358,7 @@ def windows(iterations: int, samples: int, suite: str, elements=DEFAULT_ELEMENTS
     packet: .ascii "TIMING01"
     digits: .zero {count * 16}
     .byte 10
-""" + body(iterations, False, suite, elements)
+"""
 
 
 def build(root: Path, iterations: int, samples: int, oracle: bool, suite="assembly",

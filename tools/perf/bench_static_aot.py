@@ -81,16 +81,20 @@ def audit(log, mode, expected_steps):
     counters = {name: int(n) for name, n in values}
     require(sum(counters.values()) == total, "execution counts do not balance")
     compiled = int(compiles[0])
+    interpreted = counters["interp_fast"] + counters["interp_generic"]
     if mode == "changed":
         # Some fixtures run guest TLS callbacks before the two-instruction entry point.
-        require(total >= 2 and counters["interp_fast"] + counters["interp_generic"] == total,
+        require(total >= 2 and interpreted == total,
                 "changed PE did not run in the interpreter")
+    elif mode == "partial":
+        require(0 < interpreted < total and total == expected_steps == interpreted + counters["aot"],
+                "expected both signed AOT execution and an interpreter miss")
     else:
         require(total == expected_steps == counters[{"jit": "runtime_jit", "static": "aot"}[mode]],
                 f"{mode}: wrong tier or guest step count")
     require((compiled > 0) == (mode == "jit"), f"{mode}: unexpected compile count")
     if mode != "jit":
-        require(re.findall(r"loop-profile region_guest_ops=(\d+)", log) == [str(total if mode == "changed" else 0)],
+        require(re.findall(r"loop-profile region_guest_ops=(\d+)", log) == [str(interpreted)],
                 f"{mode}: inconsistent interpreter total")
     return dict(steps=total, compiles=compiled, **counters)
 
