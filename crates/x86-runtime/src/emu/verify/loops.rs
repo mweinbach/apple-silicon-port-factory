@@ -172,6 +172,69 @@ fn seed_nodes(
     Some(())
 }
 
+// Place one stop marker at the requested triangular probe. Compute its
+// location from the x86 increment rather than following the candidate.
+fn seed_probe(
+    sb: &mut Sandbox,
+    code: &[Instruction],
+    init: &mut Cpu,
+    trips: u32,
+    skew: usize,
+) -> Option<()> {
+    let [step, advance, and, vector, _, _, branch] = code else {
+        return None;
+    };
+    let width = vector.memory_size().size();
+    if !matches!(width, 16 | 32)
+        || vector.memory_index_scale() != 1
+        || and.op1_kind() != OpKind::Register
+        || step.immediate(1) != width as u64
+    {
+        return None;
+    }
+    let index = advance.op0_register();
+    let pointer = if vector.memory_base() == index {
+        vector.memory_index()
+    } else if vector.memory_index() == index {
+        vector.memory_base()
+    } else {
+        return None;
+    };
+    Cpu::reg_idx(pointer)?;
+    let hit = match vector.mnemonic() {
+        Mnemonic::Vpcmpgtb | Mnemonic::Vpcmpeqb => {
+            let i = Cpu::xmm_idx(vector.op1_register())?;
+            init.xmm[i] = 0;
+            init.clear_ymm_hi_reg_only(i);
+            if vector.mnemonic() == Mnemonic::Vpcmpgtb {
+                0x80
+            } else {
+                0
+            }
+        }
+        _ => 0x80,
+    };
+    let span = width * 512;
+    let start = 0x4000 + skew;
+    let data = sb.snapshot.get_mut(start..start + span)?;
+    let (miss, stop) = if branch.mnemonic() == Mnemonic::Je {
+        (1, hit)
+    } else {
+        (hit, 1)
+    };
+    data.fill(miss);
+    let end = (trips * (trips + 1) / 2) as usize * width % span;
+    data[end..end + width].fill(stop);
+    init.set_reg(
+        pointer,
+        (sb.base + start as u64).wrapping_sub(vector.memory_displacement64()),
+    );
+    init.set_reg(step.op0_register(), 0);
+    init.set_reg(index, 0);
+    init.set_reg(and.op1_register(), (span - 1) as u64);
+    Some(())
+}
+
 fn compare_loop(
     got: &Cpu,
     want: &Cpu,
@@ -255,6 +318,9 @@ pub(super) fn verify(
             if name == "nodes" {
                 let length = [1, 4, 19, 33][trial % 4];
                 let _ = seed_nodes(sb, &insns, &mut init, length, (trial % 4) as u64);
+            } else if name == "probe" {
+                let length = [1, 4, 19, 33][trial % 4];
+                let _ = seed_probe(sb, &insns, &mut init, length, trial % 4);
             }
             // A VEX write must also clear corresponding upper ZMM bits. Seed
             // the separate thread-local register bank for both executions.

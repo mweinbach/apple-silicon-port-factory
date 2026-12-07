@@ -64,6 +64,10 @@ fn prepare(sb: &mut Sandbox, code: &[Instruction], rva: u32, family: &str) -> Op
         seed_nodes(sb, code, &mut init, TRIPS, 3)?;
         return Some(init);
     }
+    if family == "probe" {
+        seed_probe(sb, code, &mut init, TRIPS, 3)?;
+        return Some(init);
+    }
     if family == "chase" {
         // Lay out a chain of TRIPS distinct unaligned link fields. Recover
         // the invariant address term from the decoded operand, including

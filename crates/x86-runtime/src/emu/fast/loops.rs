@@ -92,6 +92,7 @@ static TRANSFER: Counter = Counter::new("transfer");
 static REDUCTION: Counter = Counter::new("reduction");
 static CHASE: Counter = Counter::new("chase");
 static REGISTERS: Counter = Counter::new("registers");
+static PROBE: Counter = Counter::new("probe");
 static NODES: Counter = Counter::new("nodes");
 static MASKS: Counter = Counter::new("masks");
 static PREDICATE: Counter = Counter::new("predicate");
@@ -126,6 +127,7 @@ fn report() {
         REGION_OPS.load(Ordering::Relaxed)
     );
     for counter in [
+        &PROBE,
         &NODES,
         &MASKS,
         &PREDICATE,
@@ -189,6 +191,7 @@ enum Kernel {
     Reduction(stream::Reduction),
     Chase(stream::Chase),
     Registers(registers::Registers),
+    Probe(indexed::Probe),
     Nodes(nodes::Nodes),
     Masks(masks::Masks),
     Predicate(predicate::Predicate),
@@ -219,6 +222,7 @@ impl Kernel {
             .or_else(|| stream::Chase::compile(body, branch.x).map(Self::Chase))
             .or_else(|| transfer::Transfer::compile(body, branch.x).map(Self::Transfer))
             .or_else(|| registers::Registers::compile(body, branch.x).map(Self::Registers))
+            .or_else(|| indexed::Probe::compile(body, branch.x).map(Self::Probe))
             .or_else(|| nodes::Nodes::compile(body, branch.x).map(Self::Nodes))
             .or_else(|| masks::Masks::compile(body, branch.x).map(Self::Masks))
             .or_else(|| predicate::Predicate::compile(body, branch.x).map(Self::Predicate))
@@ -244,6 +248,7 @@ impl Kernel {
             Self::Reduction(_) => &REDUCTION,
             Self::Chase(_) => &CHASE,
             Self::Registers(_) => &REGISTERS,
+            Self::Probe(_) => &PROBE,
             Self::Nodes(_) => &NODES,
             Self::Masks(_) => &MASKS,
             Self::Predicate(_) => &PREDICATE,
@@ -341,6 +346,7 @@ impl Plans {
             Kernel::Reduction(r) => unsafe { r.run(cpu, limit) },
             Kernel::Chase(c) => unsafe { c.run(cpu, limit) },
             Kernel::Registers(r) => r.run(cpu, limit),
+            Kernel::Probe(k) => unsafe { k.run(cpu, limit) },
             Kernel::Nodes(k) => unsafe { k.run(cpu, limit) },
             Kernel::Masks(k) => unsafe { k.run(cpu, limit) },
             Kernel::Predicate(k) => unsafe { k.run(cpu, limit) },

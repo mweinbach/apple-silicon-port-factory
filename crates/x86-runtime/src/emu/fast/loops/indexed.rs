@@ -323,3 +323,134 @@ impl Ring {
         n
     }
 }
+
+// A triangular probe advances its stride, wraps the index with a mask and
+// tests the high bits of one vector (optionally after a byte comparison).
+// Keep the original vector loads. Only the final mask is live outside the
+// loop, so the inner branch can test for any high bit directly.
+pub(super) struct Probe {
+    data: Table,
+    delta: u64,
+    index: u8,
+    stride: u8,
+    width: u8,
+    mask: Operand,
+    mode: u8,
+    compare: Option<(u8, u8)>,
+    vector: u8,
+    dest: u8,
+    dest_width: u8,
+    test_width: u8,
+    repeat_zero: bool,
+}
+
+impl Probe {
+    pub(super) fn compile(body: &[FastOp], cc: u8) -> Option<Self> {
+        let [step, advance, and, load, mov, test] = body else {
+            return None;
+        };
+        let (index, stride) = (advance.r0, step.r0);
+        let changed = [index, stride, mov.r0];
+        let mode = load.w & 3;
+        if !matches!(cc, 5 | 6)
+            || !distinct(&changed)
+            || !matches!(step.w, 32 | 64)
+            || step.kind != K_ALU_RI
+            || step.x != A_ADD
+            || advance.kind != K_ALU_RR
+            || advance.w != step.w
+            || advance.x != A_ADD
+            || advance.r1 != stride
+            || and.r0 != index
+            || and.w != step.w
+            || and.x != A_AND
+            || !vector::full_width(load)
+            || load.r0 >= 16
+            || mov.kind != K_MOVMSK
+            || mov.x != u8::from(mode == VM_V256)
+            || mov.r1 != load.r0
+            || !matches!(mov.w, 32 | 64)
+            || test.kind != K_CMPJ_RR
+            || test.x != A_TEST
+            || !matches!(test.w, 32 | 64)
+            || test.r0 != mov.r0
+            || test.r1 != mov.r0
+        {
+            return None;
+        }
+        let mask = Operand::parse(and)?;
+        if matches!(mask, Operand::Reg(r) if changed.contains(&r)) {
+            return None;
+        }
+        let lhs = ((load.imm >> 8) & 15) as u8;
+        let compare = match (load.kind, load.x & 63) {
+            (K_VSHUF_RM, VS_MOV) => None,
+            (K_VINT_RM, op @ (VI_PCMPEQB | VI_PCMPGTB)) if lhs != load.r0 => Some((op, lhs)),
+            _ => return None,
+        };
+        Some(Self {
+            data: Table::parse(load, index, &changed)?,
+            delta: step.imm,
+            index,
+            stride,
+            width: step.w,
+            mask,
+            mode,
+            compare,
+            vector: load.r0,
+            dest: mov.r0,
+            dest_width: mov.w,
+            test_width: test.w,
+            repeat_zero: cc == 5,
+        })
+    }
+
+    pub(super) unsafe fn run(&self, cpu: &mut Cpu, limit: u32) -> u32 {
+        use crate::emu::simd_kernels as sk;
+        if !mem::tso_vec() {
+            return 0;
+        }
+        let mask = self.mask.get(cpu, self.width);
+        let wide = self.mode == VM_V256;
+        let Some(data) = self.data.bind(cpu, mask, if wide { 32 } else { 16 }) else {
+            return 0;
+        };
+        let mut index = cpu.rget(self.index, self.width);
+        let mut stride = cpu.rget(self.stride, self.width);
+        let (op, reg) = self.compare.unwrap_or((u8::MAX, 0));
+        let lhs = (cpu.xmm[reg as usize], cpu.ymm_hi[reg as usize]);
+        let transform = |x, y| match op {
+            VI_PCMPGTB => sk::pcmpgtb(x, y),
+            VI_PCMPEQB => sk::pcmpeqb(x, y),
+            _ => y,
+        };
+        let (mut lo, mut hi, mut n) = (0, 0, 0);
+        let sign = u128::from_le_bytes([0x80; 16]);
+        while n < limit {
+            // A 32-bit stride write discards high bits. Only the low
+            // part feeds the masked 32-bit sum or the final register.
+            stride = stride.wrapping_add(self.delta);
+            index = index.wrapping_add(stride) & mask;
+            let p = data.at(index);
+            lo = transform(lhs.0, unsafe { mem::load128_acq(p) });
+            if wide {
+                hi = transform(lhs.1, unsafe { mem::load128_acq(p + 16) });
+            }
+            n += 1;
+            if ((lo | hi) & sign == 0) != self.repeat_zero {
+                break;
+            }
+        }
+        let result = if wide {
+            sk::pmovmskb_ymm(lo, hi)
+        } else {
+            sk::pmovmskb(lo)
+        };
+        cpu.rset(self.stride, self.width, stride);
+        cpu.rset(self.index, self.width, index);
+        vector::put(cpu, self.vector, self.mode, lo, hi);
+        cpu.rset(self.dest, self.dest_width, result);
+        cpu.update_flags_logic(result, u32::from(self.test_width));
+        n
+    }
+}

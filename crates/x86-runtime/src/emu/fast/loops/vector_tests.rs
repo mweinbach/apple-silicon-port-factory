@@ -470,3 +470,109 @@ fn scheduled_vector_moves_keep_lookahead_and_tail_values_for_overlaps() {
         }
     });
 }
+
+fn probe(wide: bool, mode: u8, zero: bool) -> Vec<FastOp> {
+    assemble(|a| {
+        let mut top = a.create_label();
+        a.set_label(&mut top).unwrap();
+        if wide {
+            a.add(r8d, 32).unwrap();
+            a.add(edx, r8d).unwrap();
+            a.and(edx, 511).unwrap();
+            let mem = ymmword_ptr(rdx + rcx + 3);
+            match mode {
+                0 => a.vmovdqu(ymm7, mem),
+                1 => a.vpcmpeqb(ymm7, ymm2, mem),
+                _ => a.vpcmpgtb(ymm7, ymm2, mem),
+            }
+            .unwrap();
+            a.vpmovmskb(r9d, ymm7).unwrap();
+            a.test(r9d, r9d).unwrap();
+        } else {
+            a.add(r8, 16).unwrap();
+            a.add(rdx, r8).unwrap();
+            a.and(rdx, r11).unwrap();
+            let mem = xmmword_ptr(rcx + rdx + 3);
+            match mode {
+                0 => a.vmovdqu(xmm7, mem),
+                1 => a.vpcmpeqb(xmm7, xmm2, mem),
+                _ => a.vpcmpgtb(xmm7, xmm2, mem),
+            }
+            .unwrap();
+            a.vpmovmskb(r9d, xmm7).unwrap();
+            a.test(r9, r9).unwrap();
+        }
+        if zero { a.je(top) } else { a.jne(top) }.unwrap();
+    })
+}
+
+#[test]
+fn masked_vector_search_preserves_first_match_lane_and_partial_budget() {
+    with_upper_state(|mut cpu| {
+        for wide in [true, false] {
+            for mode in 0..3 {
+                for zero in [true, false] {
+                    let ops = probe(wide, mode, zero);
+                    assert!(matches!(Kernel::compile(&ops), Some(Kernel::Probe(_))));
+                    let width = if wide { 32 } else { 16 };
+                    for stop in [1, 3, 6, 13] {
+                        let hit = if mode == 1 { 0 } else { 0x80 };
+                        let mut data = [if zero { 1 } else { hit }; 640];
+                        let last = 3 + (width * stop * (stop + 1) / 2) % 512;
+                        if zero {
+                            data[last + width - 1] = hit;
+                        } else {
+                            data[last..last + width].fill(1);
+                        }
+                        cpu.gpr[1] = data.as_ptr() as u64;
+                        cpu.gpr[2] = if wide { 0xffff_ffff_0000_0000 } else { 0 };
+                        cpu.gpr[8] = cpu.gpr[2];
+                        cpu.gpr[11] = 511;
+                        cpu.xmm[2] = 0;
+                        cpu.set_ymm_hi_only(2, 0);
+                        for limit in [0, 1, 2, 4, 9, 31] {
+                            assert_eq!(
+                                compare(&ops, &cpu, limit, &mut data),
+                                limit.min(stop as u32)
+                            );
+                        }
+                        cpu.gpr[8] = u64::MAX - 67;
+                        cpu.gpr[2] = 0x789a_1234_0000_00f1;
+                        cpu.xmm[2] = 0x00ff_00ff_00ff_1234_8000_0000_0123_fedc;
+                        cpu.set_ymm_hi_only(2, 0x80ff_00fd_a5ff_1234_8000_0000_0123_fedc);
+                        compare(&ops, &cpu, 17, &mut data);
+                    }
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn probe_rejects_changing_masks_stale_vector_results_and_oversized_tables() {
+    let ops = probe(false, 2, true);
+    for variant in 0..6 {
+        let mut bad = ops.clone();
+        match variant {
+            0 => bad[2].r1 = 9,
+            1 => bad[3].imm = 7 << 8,
+            2 => bad[3].base = 8,
+            3 => bad[4].x = 1,
+            4 => bad[4].r1 = 2,
+            _ => bad[5].w = 16,
+        }
+        assert!(Kernel::compile(&bad).is_none(), "change {variant}");
+    }
+    let mut plans = Plans::default();
+    let id = plans.prepare(&ops, 111).unwrap();
+    let mut cpu = input();
+    let data = [0u8; 256];
+    cpu.gpr[1] = data.as_ptr() as u64;
+    cpu.gpr[11] = u64::MAX;
+    let mut actual = cpu.clone();
+    assert_eq!(
+        unsafe { plans.run(&mut actual, id, 111, ops.len(), 1024) },
+        0
+    );
+    same(&cpu, &actual);
+}
