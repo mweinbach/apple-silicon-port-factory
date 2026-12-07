@@ -936,3 +936,6 @@ fn three_blocks_require_all_stamps_in_every_warm_order_and_at_every_cut() {
         }
     }
 }
+
+#[path = "expand_tests.rs"]
+mod expand_tests;

@@ -7,6 +7,7 @@ use super::control::Count;
 use super::*;
 use crate::emu::block_cache::{BlkEntry, BlockCache};
 
+mod expand;
 mod filter;
 mod rows;
 mod split;
@@ -44,7 +45,7 @@ pub(in crate::emu) fn candidate(ops: &[FastOp]) -> bool {
                 && (1..=15).contains(&branch.imm.wrapping_sub(next(branch)))
         }
         [_, _, _] => filter::candidate(ops),
-        _ => rows::candidate(ops),
+        _ => rows::candidate(ops) || expand::candidate(ops),
     }
 }
 
@@ -310,6 +311,9 @@ pub(in crate::emu) unsafe fn run(
             calls(cpu, &blocks, call, limit, |p| mem::load_acq(p, 64))
         },
         [_, _, _] => unsafe { filter::run(cpu, &blocks, slot, ops, budget) },
+        [_, _, _, _, ..] if expand::candidate(ops) => unsafe {
+            expand::run(cpu, &blocks, ops, budget)
+        },
         [_, _, _, _, ..] => unsafe { rows::run(cpu, &blocks, slot, ops, budget) },
         _ => None,
     }
