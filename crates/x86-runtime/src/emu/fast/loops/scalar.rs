@@ -273,6 +273,7 @@ pub(in crate::emu) fn prepare(
     let mut compare = Comparison::None;
     let mut has_scan = false;
     let mut rows = [0; BLK_MAX_INSNS];
+    let mut stack_start = 0;
     for pair in block.windows(2) {
         if pair[1].kind == K_GENERIC {
             break;
@@ -287,6 +288,17 @@ pub(in crate::emu) fn prepare(
             has_scan = true;
         }
         rows[n] = token;
+        if matches!(pair[0].kind, K_PUSH_R | K_POP_R) {
+            // Stack rows have no second register. The first row names up to
+            // fifteen further identical operations. Preserve every row for
+            // exact restart if only the beginning of the span is accessible.
+            rows[n] &= !0xf0;
+            if n != 0 && n - stack_start < 16 && block[n - 1].kind == pair[0].kind {
+                rows[stack_start] += 1 << 4;
+            } else {
+                stack_start = n;
+            }
+        }
         compare = comparison(&pair[0], compare);
         mask |= writes;
         n += 1;

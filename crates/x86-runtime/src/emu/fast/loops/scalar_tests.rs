@@ -83,6 +83,44 @@ fn scalar_frames_preserve_stack_order_widths_and_resolved_addresses() {
 }
 
 #[test]
+fn scalar_stack_runs_preserve_each_slot_and_restart_at_all_lengths() {
+    let mut words = std::array::from_fn::<_, 80, _>(|i| 0xcafe_0000_0000_0000 + i as u64);
+    let mut cpu = input();
+    let stack = words.as_mut_ptr() as u64 + 40 * 8;
+    for pop in [false, true] {
+        let mut ops = [FastOp::default(); BLK_MAX_INSNS];
+        for n in 1..BLK_MAX_INSNS {
+            // Include duplicate destinations, mixed low/high registers and
+            // PUSH RSP both in the middle of a run and at a group boundary.
+            let r = [4, 6, 7, 15, 4, 13, 1, 1, 12, 2, 9, 10, 4, 0, 5, 4][(n - 1) % 16];
+            ops[n - 1] = FastOp {
+                kind: if pop { K_POP_R } else { K_PUSH_R },
+                r0: if pop && r == 4 { 3 } else { r },
+                w: 64,
+                ..FastOp::default()
+            };
+            ops[n].kind = K_JMP;
+            let mut tokens = Box::default();
+            let (tag, _) = scalar::prepare(&ops, &mut tokens, 0, n + 1).unwrap();
+            assert_eq!(scalar::count(tag), n);
+            for (i, &token) in tokens[..n].iter().enumerate() {
+                let extra = if i % 16 == 0 { 15.min(n - i - 1) } else { 0 };
+                assert_eq!((token >> 4) & 15, extra as u16);
+            }
+            for track in [0, 1] {
+                cpu.jx.lb_on = track;
+                cpu.gpr[4] = stack;
+                check(&ops[..=n], &cpu, n, &mut words);
+                for rejected in [0, 8, stack + 1, 1 << 48, u64::MAX] {
+                    cpu.gpr[4] = rejected;
+                    check(&ops[..=n], &cpu, 0, &mut words);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn scalar_stack_guards_leave_the_declined_access_unexecuted() {
     let mut words = [0u64; 8];
     let mut cpu = input();
