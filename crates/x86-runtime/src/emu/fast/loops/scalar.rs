@@ -23,13 +23,13 @@ const LOAD: u8 = MEMORY + 2;
 // to the indirect branch address. Conditional writes are tracked by the
 // dispatcher itself, so a guard also returns their exact completed subset.
 const VARIANT: u8 = 128;
-// RSP is excluded by writable(). Its mask bit says the width history
-// contains byte or word writes and must be read in program order.
+// RSP's mask bit selects ordered width replay. It covers narrow writes
+// and explicit frame adjustments. Implicit stack updates leave it alone.
 const MIXED_WIDTHS: u16 = 1 << 4;
 
 fn writes_register(op: &FastOp) -> bool {
     match op.kind {
-        K_NOP | K_MOV_MR | K_MOV_MI | K_ALU_MI | K_ALU_MR => false,
+        K_NOP | K_PUSH_R | K_MOV_MR | K_MOV_MI | K_ALU_MI | K_ALU_MR => false,
         K_SHIFT_RCL | K_CMOV_RR if op.w == 64 => false,
         K_BSR_RR | K_BSF_RR | K_TZCNT_RR | K_LZCNT_RR => false,
         K_HI8 => op.r0 != 0x40,
@@ -62,6 +62,9 @@ fn encode(op: &FastOp, compare: u8) -> Option<(u16, u16)> {
     let writes = writes_register(op);
     let id = match op.kind {
         K_NOP => 39,
+        K_PUSH_R if op.w == 64 => 27 | VARIANT,
+        K_POP_R if op.w == 64 && writable(dst) => 94 | VARIANT,
+        K_ALU_RI if dst == 4 && op.w == 64 && matches!(sub, A_ADD | A_SUB) => 22 + sub,
         K_MOV_MR => {
             dst = op.r1;
             46 + size(op.w)?
@@ -123,6 +126,10 @@ fn encode(op: &FastOp, compare: u8) -> Option<(u16, u16)> {
                 };
             38 | VARIANT
         }
+        K_LEA if wide != 0 && op.base == RNONE && op.index == RNONE => {
+            // The decoder has already resolved an IP-relative displacement.
+            41 | VARIANT
+        }
         K_LEA => MEMORY + wide,
         K_MOVZX_RM if matches!(sub, 8 | 16) => LOAD + size(sub)?,
         K_MOV_RM => LOAD + 2 + wide,
@@ -147,7 +154,7 @@ fn encode(op: &FastOp, compare: u8) -> Option<(u16, u16)> {
         if op.index > RNONE {
             return None;
         }
-        src = op.base;
+        src = if id == (41 | VARIANT) { 0 } else { op.base };
     }
     if dst >= 16 || src >= 16 {
         return None;

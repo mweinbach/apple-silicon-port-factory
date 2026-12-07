@@ -19,6 +19,66 @@ fn check(ops: &[FastOp], cpu: &Cpu, expected: usize, bytes: &mut [u64]) -> u8 {
 }
 
 #[test]
+fn scalar_frames_preserve_stack_order_widths_and_resolved_addresses() {
+    let mut words = [0x4142_4344_4546_4748u64; 16];
+    let mut cpu = input();
+    cpu.gpr[4] = words.as_mut_ptr() as u64 + 112;
+    let mut ops = assemble(|a| {
+        a.push(rsp).unwrap();
+        a.push(rdi).unwrap();
+        a.sub(rsp, 40).unwrap();
+        a.lea(rbp, qword_ptr(rsp + 32)).unwrap();
+        a.mov(qword_ptr(rbp + 8), rsi).unwrap();
+        a.add(rsp, 40).unwrap();
+        a.pop(rax).unwrap();
+        a.pop(rdx).unwrap();
+        a.lea(rbx, qword_ptr(rax)).unwrap();
+        a.adc(ecx, 0).unwrap();
+    });
+    ops[8].base = RNONE;
+    ops[8].disp = i64::MIN + 0x100;
+    assert_eq!(ops[8].index, RNONE);
+    for track in [0, 1] {
+        cpu.jx.lb_on = track;
+        check(&ops, &cpu, 9, &mut words);
+        let implicit = [ops[0], ops[1], ops[6], ops[7], ops[9]];
+        check(&implicit, &cpu, 4, &mut words);
+        let mut pivot = implicit;
+        pivot[2].r0 = 4;
+        assert!(scalar::prepare(&pivot, &mut Box::default(), 0, pivot.len()).is_none());
+    }
+}
+
+#[test]
+fn scalar_stack_guards_leave_the_declined_access_unexecuted() {
+    let mut words = [0u64; 8];
+    let mut cpu = input();
+    for pop in [false, true] {
+        let ops = assemble(|a| {
+            a.add(ebx, 5).unwrap();
+            a.mov(ax, cx).unwrap();
+            a.mov(r8, rsp).unwrap();
+            if pop {
+                a.pop(rdx).unwrap();
+            } else {
+                a.push(rdx).unwrap();
+            }
+            a.adc(eax, edx).unwrap();
+        });
+        for stack_pointer in [
+            0,
+            8,
+            0x7fff_ffff_ffff,
+            u64::MAX,
+            words.as_mut_ptr() as u64 + 17,
+        ] {
+            cpu.gpr[4] = stack_pointer;
+            check(&ops, &cpu, 3, &mut words);
+        }
+    }
+}
+
+#[test]
 fn scalar_native_dispatch_covers_every_row_and_live_flag_producer() {
     let nop = FastOp {
         kind: K_NOP,
