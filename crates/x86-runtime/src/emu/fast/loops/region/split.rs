@@ -3,9 +3,112 @@
 //! arena offsets, so eviction or re-decoding forces a miss in the same epoch.
 //! Only immutable, independently admitted entries can participate.
 
+use super::super::TAG as LOOP_TAG;
 use super::*;
 
+// On the first trip, an initialization sequence and the first part of a
+// loop can fill one decoder block. The branch may therefore be in a later
+// block even when the loop would fit by itself. Adjacent arena allocations
+// are only a discovery hint. Both layouts must have live routing stamps.
+#[cold]
+fn remember_setup(index: &mut [BlkEntry], arena: &[FastOp], tail: usize, epoch: u32) -> Option<()> {
+    let blocks = Blocks {
+        index,
+        arena,
+        epoch,
+    };
+    let end = *index.get(tail)?;
+    let (_, suffix) = blocks.get(end.ip)?;
+    let branch = suffix.last()?;
+    if branch.kind != K_JCC || branch.imm >= end.ip {
+        return None;
+    }
+    let off = (end.off as usize).checked_sub(BLK_MAX_INSNS)?;
+    let (slot, first) = blocks.get(arena.get(off)?.ip)?;
+    if index[slot].off as usize != off
+        || first.len() != BLK_MAX_INSNS
+        || next(first.last()?) != end.ip
+        || matches!(index[slot].burst_tag, LOOP_TAG | SPLIT_TAG)
+    {
+        return None;
+    }
+    let prefix = first.iter().position(|op| op.ip == branch.imm)?;
+    if prefix == 0 || first[..prefix].iter().any(|op| op.kind == K_GENERIC) {
+        return None;
+    }
+    let combined = arena.get(off..end.off as usize + suffix.len())?;
+    Kernel::compile(&combined[prefix..])?;
+    index[slot].burst_tag = ENTRY_TAG;
+    index[slot].burst_data = u16::from_le_bytes([prefix as u8, end.len]);
+    Some(())
+}
+
 impl Plans {
+    // Verify the original fallthrough edge as well as the independently
+    // decoded loop. An old stamp, a replaced tail or an insufficient budget
+    // must retain the ordinary layout and its exact partial resume slot.
+    #[inline(never)]
+    pub(in crate::emu) fn setup_boundary(
+        &self,
+        index: &[BlkEntry],
+        arena: &[FastOp],
+        start: u64,
+        epoch: u32,
+        budget: u32,
+    ) -> Option<usize> {
+        let blocks = Blocks {
+            index,
+            arena,
+            epoch,
+        };
+        let (outer, first) = blocks.get(start)?;
+        if epoch == 0 || index[outer].burst_tag != ENTRY_TAG {
+            return None;
+        }
+        let [prefix, rest] = index[outer].burst_data.to_le_bytes();
+        let prefix = usize::from(prefix);
+        let total = BLK_MAX_INSNS + usize::from(rest);
+        if first.len() != BLK_MAX_INSNS || prefix == 0 || rest == 0 || budget < total as u32 {
+            return None;
+        }
+        let head = first.get(prefix)?.ip;
+        let (old, suffix) = blocks.get(next(first.last()?))?;
+        let branch = suffix.last()?;
+        if suffix.len() != usize::from(rest)
+            || branch.kind != K_JCC
+            || branch.imm != head
+            || index[old].off != index[outer].off.checked_add(BLK_MAX_INSNS as u32)?
+        {
+            return None;
+        }
+        let (main, body) = blocks.get(head)?;
+        let entry = index[main];
+        let plan = self.slots.get(usize::from(entry.burst_data))?.as_ref()?;
+        let len = total - prefix;
+        if plan.off != entry.off || usize::from(plan.len) != len {
+            return None;
+        }
+        let end = if len <= BLK_MAX_INSNS {
+            if entry.burst_tag != LOOP_TAG || body.len() != len {
+                return None;
+            }
+            body.last()?
+        } else {
+            if entry.burst_tag != SPLIT_TAG || body.len() != BLK_MAX_INSNS {
+                return None;
+            }
+            let (tail, part) = blocks.get(next(body.last()?))?;
+            if plan.middle_off != u32::MAX
+                || plan.tail_off != index[tail].off
+                || part.len() + BLK_MAX_INSNS != len
+            {
+                return None;
+            }
+            part.last()?
+        };
+        (end.ip == branch.ip && end.kind == K_JCC && end.imm == head).then_some(prefix)
+    }
+
     #[cold]
     pub(in crate::emu) fn attach_split(
         &mut self,
@@ -17,6 +120,7 @@ impl Plans {
         if epoch == 0 {
             return None;
         }
+        let _ = remember_setup(index, arena, stamped, epoch);
         let blocks = Blocks {
             index,
             arena,

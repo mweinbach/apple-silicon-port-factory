@@ -445,6 +445,129 @@ fn split_reduction_requires_both_stamps_and_matches_all_budget_cuts() {
 }
 
 #[test]
+fn setup_across_a_decode_boundary_requires_both_layouts_and_a_full_first_trip() {
+    let data: Vec<u8> = (0..8192).map(|i| (i * 41 + i / 13) as u8).collect();
+    for loads in [28, 30, 31, 36] {
+        let stride = loads * 32;
+        let start = guest(|a| {
+            a.set_prefer_short_branch(false);
+            let mut top = a.create_label();
+            a.mov(r8, r9).unwrap();
+            a.mov(edx, 7).unwrap();
+            a.mov(r10d, 42).unwrap();
+            a.nop().unwrap();
+            a.set_label(&mut top).unwrap();
+            for i in 0..loads {
+                a.vpaddq(ymm2, ymm2, ymmword_ptr(rcx + rax + i * 32))
+                    .unwrap();
+            }
+            a.add(rax, stride).unwrap();
+            a.jne(top).unwrap();
+        });
+        let mut bc = Box::new(BlockCache::new());
+        let epoch = bc.sync_fast_gen(loops::MODE_BIT);
+        let stamp = |bc: &mut BlockCache, ip: u64| {
+            let (off, len) = unsafe { BlockCache::get(bc, ip, &mut 0) }.ok().unwrap();
+            let slot = BlockCache::slot(ip);
+            bc.index[slot].fast_gen = epoch;
+            let last = bc.ops[off + len - 1];
+            (slot, off, len, last.ip + u64::from(last.len))
+        };
+        let (outer, off, len, rest) = stamp(&mut bc, start);
+        assert_eq!(len, BLK_MAX_INSNS);
+        let head = bc.ops[off + 4].ip;
+        let (old_tail, _, _, _) = stamp(&mut bc, rest);
+        assert!(bc
+            .loops
+            .attach_split(&mut bc.index, &bc.ops, old_tail, epoch)
+            .is_none());
+        assert_eq!(bc.index[outer].burst_tag, loops::ENTRY_TAG);
+        assert_eq!(
+            bc.loops
+                .setup_boundary(&bc.index, &bc.ops, start, epoch, 100),
+            None
+        );
+        let (main, at, body, end) = stamp(&mut bc, head);
+        let mut sites = vec![outer, old_tail, main];
+        if loads + 2 > BLK_MAX_INSNS as i32 {
+            let (tail, _, _, _) = stamp(&mut bc, end);
+            sites.push(tail);
+            bc.loops
+                .attach_split(&mut bc.index, &bc.ops, tail, epoch)
+                .unwrap();
+        } else {
+            let id = bc.loops.prepare(&bc.ops[at..at + body], at as u32).unwrap();
+            bc.index[main].burst_tag = loops::TAG;
+            bc.index[main].burst_data = id;
+        }
+        let first_trip = (loads + 6) as u32;
+        assert_eq!(
+            bc.loops
+                .setup_boundary(&bc.index, &bc.ops, start, epoch, first_trip),
+            Some(4)
+        );
+        assert_eq!(
+            bc.loops
+                .setup_boundary(&bc.index, &bc.ops, start, epoch, first_trip - 1),
+            None
+        );
+        for slot in sites {
+            let saved = bc.index[slot];
+            for change in 0..5 {
+                bc.index[slot] = saved;
+                match change {
+                    0 => bc.index[slot].fast_gen ^= 1,
+                    1 => bc.index[slot].gen = 1,
+                    2 => bc.index[slot].ip ^= 1,
+                    3 => bc.index[slot].len -= 1,
+                    _ => {
+                        let from = saved.off as usize;
+                        bc.ops.copy_within(from..from + saved.len as usize, 4096);
+                        bc.index[slot].off = 4096;
+                    }
+                }
+                assert_eq!(
+                    bc.loops
+                        .setup_boundary(&bc.index, &bc.ops, start, epoch, 1024),
+                    None
+                );
+            }
+            bc.index[slot] = saved;
+        }
+        let tag = bc.index[main].burst_tag;
+        for budget in 1..=4 * first_trip {
+            let mut run = |enabled| {
+                bc.index[outer].burst_tag = if enabled { loops::ENTRY_TAG } else { 0 };
+                bc.index[main].burst_tag = if enabled { tag } else { 0 };
+                let mut cpu = Cpu::new_zeroed();
+                cpu.rip = start;
+                cpu.gpr[0] = (4 * stride as u64).wrapping_neg();
+                cpu.gpr[1] = data.as_ptr() as u64 + 4 * stride as u64 + 3;
+                cpu.xmm[2] = u128::MAX - 23;
+                cpu.set_ymm_hi(2, u128::MAX - 42);
+                cpu.jx.lb_on = 1;
+                loops::EXECUTED.with(|c| c.set(0));
+                let e = unsafe { interp_burst(&mut cpu, &mut *bc, outer, off, len, epoch, budget) };
+                let branch = match e.fx {
+                    fast::Fx::Done => None,
+                    fast::Fx::JccNear(t) => Some(t),
+                    _ => panic!("unexpected loop exit"),
+                };
+                (
+                    (e.steps, e.last_ip, e.next_off, e.next_left, branch),
+                    (cpu.gpr, cpu.last_bits, cpu.rip, cpu.rflags(), cpu.pfv),
+                    (cpu.xmm, cpu.ymm_hi, cpu.jx.ymm_dirty),
+                )
+            };
+            assert_eq!(run(false), run(true), "loads={loads} budget={budget}");
+            if budget <= first_trip {
+                assert_eq!(loops::EXECUTED.with(|c| c.get()) > 0, budget == first_trip);
+            }
+        }
+    }
+}
+
+#[test]
 fn fallthrough_setup_enters_only_a_warm_matching_loop_with_a_full_budget() {
     for near in [false, true] {
         let setup = guest(|a| {

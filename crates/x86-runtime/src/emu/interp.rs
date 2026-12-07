@@ -508,7 +508,13 @@ unsafe fn interp_burst(
                     // let normal fallthrough dispatch select its plan. This
                     // also preserves the ordinary path on an index collision.
                     let prefix = usize::from(entry.burst_data);
-                    if budget - n >= blk_len as u32 && (1..blk_len).contains(&prefix) {
+                    if prefix > BLK_MAX_INSNS {
+                        if let Some(boundary) = (*blocks_ptr).loops.setup_boundary(
+                            &(*blocks_ptr).index, &(*blocks_ptr).ops, blk_ip, fast_gen, budget - n,
+                        ) {
+                            left = boundary - 1;
+                        }
+                    } else if budget - n >= blk_len as u32 && (1..blk_len).contains(&prefix) {
                         let head = (*op.add(prefix)).ip;
                         let inner = &*index_base.add(BlockCache::slot(head));
                         if inner.ip == head && inner.fast_gen == fast_gen && inner.gen == 0
