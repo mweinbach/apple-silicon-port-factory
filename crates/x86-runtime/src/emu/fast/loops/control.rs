@@ -189,15 +189,23 @@ impl Stop {
         if let Some(count) = Count::parse(op, cc) {
             return (count.reg != step.reg).then_some(Self::Count(count));
         }
-        if op.x != A_CMP || !matches!(cc, 3 | 6 | 13) || (op.w != 64 && !(op.w == 32 && cc == 6)) {
+        if op.x != A_CMP || (op.w != 64 && !(op.w == 32 && cc == 6)) {
             return None;
         }
         let (end, reverse) = match op.kind {
             K_CMPJ_RI if op.r0 == step.reg => (RNONE, false),
             K_CMPJ_RR if op.r0 == step.reg && op.r1 < 16 && op.r1 != step.reg => (op.r1, false),
-            K_CMPJ_RR if cc == 6 && op.r1 == step.reg && op.r0 < 16 && op.r0 != step.reg => {
-                (op.r0, true)
-            }
+            K_CMPJ_RR if op.r1 == step.reg && op.r0 < 16 && op.r0 != step.reg => (op.r0, true),
+            _ => return None,
+        };
+        // Normalize the trip calculation to cursor <[=] end. Retain the
+        // original operand order for the guest's final arithmetic flags.
+        let cc = match (reverse, cc) {
+            (_, 6) | (false, 3 | 7 | 13 | 15) => cc,
+            (true, 8) => 3,
+            (true, 4) => 7,
+            (true, 16) => 13,
+            (true, 14) => 15,
             _ => return None,
         };
         Some(Self::Compare {
@@ -267,13 +275,20 @@ impl Stop {
                 if cc != 6 {
                     // Map JL to the same order as JB. Check for wrap in
                     // that order, including signed overflow at i64::MAX.
-                    let sign = if cc == 13 { 1 << 63 } else { 0 };
+                    let sign = if matches!(cc, 13 | 15) { 1 << 63 } else { 0 };
                     let (start, end) = (start ^ sign, end ^ sign);
                     if start.checked_add(step.delta * u64::from(limit)).is_none() {
                         return 0;
                     }
                     let distance = end.saturating_sub(start);
-                    distance.div_ceil(step.delta).max(1).min(u64::from(limit)) as u32
+                    let trips = if matches!(cc, 7 | 15) {
+                        // An exact hit still takes the branch. A maximum
+                        // endpoint may have no representable successor.
+                        (distance / step.delta).saturating_add(1)
+                    } else {
+                        distance.div_ceil(step.delta).max(1)
+                    };
+                    trips.min(u64::from(limit)) as u32
                 } else {
                     trips_to(
                         end.wrapping_sub(start) & W_MASK[(width >> 4) as usize],

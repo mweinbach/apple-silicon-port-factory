@@ -770,6 +770,58 @@ fn signed_step_crosses_zero_but_never_assumes_no_signed_overflow() {
 }
 
 #[test]
+fn ordered_pointer_stops_handle_inclusive_endpoints_and_both_operand_orders() {
+    for (forward, reverse, sign) in [
+        (3, 8, 0),
+        (7, 4, 0),
+        (13, 16, 1u64 << 63),
+        (15, 14, 1u64 << 63),
+    ] {
+        for delta in [1, 3, 32] {
+            let mut ops = assemble(|a| {
+                let mut top = a.create_label();
+                a.set_label(&mut top).unwrap();
+                a.add(rax, delta).unwrap();
+                a.cmp(rax, rcx).unwrap();
+                a.jbe(top).unwrap();
+            });
+            for reversed in [false, true] {
+                if reversed {
+                    ops[1].r0 = 1;
+                    ops[1].r1 = 0;
+                }
+                ops[2].x = if reversed { reverse } else { forward };
+                for (start, end) in [
+                    (0, 0),
+                    (0, u64::MAX),
+                    (1, 0),
+                    (43, 43),
+                    (1, 2),
+                    (1, 4),
+                    (0, 32),
+                    (0, 65),
+                ] {
+                    let mut cpu = input();
+                    cpu.gpr[0] = start ^ sign;
+                    cpu.gpr[1] = end ^ sign;
+                    for n in [1, 2, 7, 35, 71] {
+                        compare(&ops, &cpu, n, &mut []);
+                    }
+                }
+                let mut cpu = input();
+                cpu.gpr[0] = u64::MAX ^ sign;
+                cpu.gpr[1] = u64::MAX ^ sign;
+                let orig = cpu.clone();
+                let mut plans = Plans::default();
+                let id = plans.prepare(&ops, 0).unwrap();
+                assert_eq!(unsafe { plans.run(&mut cpu, id, 0, ops.len(), 64) }, 0);
+                same(&orig, &cpu);
+            }
+        }
+    }
+}
+
+#[test]
 fn misaligned_acquires_cover_every_granule_position_and_feature_fallback() {
     use crate::emu::features::{host, without_features, HostFeatures};
     fn check<const W: u32>() {
