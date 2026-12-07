@@ -12,7 +12,7 @@ use crate::emu::{
 const TRIALS: usize = 4;
 
 fn prepare(cache: &mut BlockCache, code: &[Instruction], off: usize) -> Option<BlkEntry> {
-    if code.len() < 2 {
+    if code.is_empty() {
         return None;
     }
     let ops = &mut cache.ops[off..off + code.len()];
@@ -31,6 +31,68 @@ fn prepare(cache: &mut BlockCache, code: &[Instruction], off: usize) -> Option<B
     };
     scalar::prepare_edges(&mut entry, &cache.ops[off + code.len() - 1]);
     Some(entry)
+}
+
+// A fresh run_chain has CPU flags but no pending ARM64 operands. A
+// condition using incoming flags must therefore take the Rust path,
+// even when its token can use a comparison from a linked predecessor.
+// Derive this independently from the original x86 instructions.
+fn can_link_at_entry(code: &[Instruction], tail: u16) -> bool {
+    let (branch, prefix) = code.split_last().unwrap();
+    let mut incoming = branch.rflags_read();
+    for ins in prefix {
+        incoming &= !ins.rflags_modified();
+    }
+    tail != 0 && incoming == 0
+}
+
+#[test]
+fn fresh_link_requires_local_flags_and_can_stop_before_a_jump_only_successor() {
+    let mut cache = Box::new(BlockCache::new());
+    // MOV RSI,RDX / JG and CMP RAX,RDX / MOV RSI,RDX / JG.
+    // Both branches fall through to a standalone jump. Only the second
+    // can evaluate JG from a comparison in the table.
+    for (bytes, local) in [
+        (&[0x48, 0x89, 0xd6, 0x7f, 0x1b][..], false),
+        (&[0x48, 0x39, 0xd0, 0x48, 0x89, 0xd6, 0x7f, 0x1b][..], true),
+    ] {
+        let first: Vec<_> = Decoder::with_ip(64, bytes, 0x10000, DecoderOptions::NONE)
+            .into_iter()
+            .collect();
+        let target = first.last().unwrap().next_ip();
+        let jump = Decoder::with_ip(64, &[0xeb, 4], target, DecoderOptions::NONE).decode();
+        let mut head = prepare(&mut cache, &first, 0).unwrap();
+        let mut next = prepare(&mut cache, &[jump], BLK_MAX_INSNS).unwrap();
+        let tail = cache.arm_tokens[first.len() - 1];
+        assert_ne!(tail, 0);
+        assert_eq!(can_link_at_entry(&first, tail), local);
+        assert_eq!(scalar::count(next.burst_tag), 0);
+        let start = BlockCache::slot(head.ip);
+        let end = BlockCache::slot(target);
+        assert_ne!(start, end);
+        cache.fast_gen = 1;
+        head.fast_gen = 1;
+        next.fast_gen = 1;
+        cache.index[start] = head;
+        cache.index[end] = next;
+        cache.scalar_edges.publish(head.burst_tag);
+        for _ in 0..2 {
+            let mut cpu = Cpu::new_zeroed();
+            cpu.jx.lb_on = 0;
+            cpu.rip = head.ip;
+            cpu.zf = true;
+            cpu.gpr[0] = 3;
+            cpu.gpr[2] = 3;
+            let p =
+                unsafe { scalar::run_chain(&mut cpu, &cache, start, 1, first.len() as u32 + 2) };
+            assert_eq!(p.table_chains, u32::from(local));
+            assert_eq!(
+                (p.chains, p.slot, p.steps, p.done),
+                (1, end, first.len() as u32, 0)
+            );
+            assert_eq!((cpu.rip, cpu.gpr[6], cpu.zf), (target, 3, true));
+        }
+    }
 }
 
 #[derive(Default)]
@@ -61,7 +123,11 @@ fn verify_pe_links() {
 
     for ip in ips {
         let _ = decode_loop(&pe, ip, &mut first, BLK_MAX_INSNS);
-        let Some(last) = first.last() else { continue };
+        // Jump-only blocks are successors, never initial prefixes.
+        if first.len() < 2 {
+            continue;
+        }
+        let last = first.last().unwrap();
         // A self edge could otherwise send an incorrect condition back
         // into a second iteration whose memory has not been validated.
         if !matches!(
@@ -82,6 +148,7 @@ fn verify_pe_links() {
         }
         let start = BlockCache::slot(ip);
         let rva = (ip - pe.base as u64) as u32;
+        let table_at_entry = can_link_at_entry(&first, cache.arm_tokens[n]);
         stats.heads += 1;
 
         for trial in 0..TRIALS {
@@ -134,7 +201,9 @@ fn verify_pe_links() {
             cache.scalar_edges.publish(entry.burst_tag);
             // Exactly one transfer fits. Leave the same extra instruction
             // the real burst reserves for the outer dispatcher.
-            let budget = (first.len() + k + 1) as u32;
+            // A jump-only marker needs two remaining steps on entry.
+            // With exactly two it cannot take another checked link.
+            let budget = (first.len() + k.max(1) + 1) as u32;
             let progress = unsafe {
                 run_guarded(|| scalar::run_chain(&mut got, &cache, start, epoch, budget))
             }
@@ -209,8 +278,9 @@ fn verify_pe_links() {
                 );
                 assert_eq!(
                     progress.table_chains,
-                    u32::from(cache.arm_tokens[n] != 0),
-                    "link {rva:x} trial {trial} unexpected handler"
+                    u32::from(table_at_entry),
+                    "link {rva:x} trial {trial} unexpected handler for tail {:#06x}",
+                    cache.arm_tokens[n]
                 );
                 match progress.table_chains {
                     0 => stats.rust += 1,
