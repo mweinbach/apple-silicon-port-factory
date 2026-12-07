@@ -15,6 +15,7 @@ const _: () = {
     assert!(RNONE == 16 && MEMORY == 40 && LOAD == 42);
     assert!(W_LAST[2] == 64 && W_LAST[4] == 64);
     assert!(A_ADD == 0 && A_SUB == 1 && A_AND == 2 && A_OR == 3 && A_XOR == 4);
+    assert!(A_TEST == 6);
     assert!(S_SHL == 0 && S_SHR == 1 && S_SAR == 2);
 };
 
@@ -220,12 +221,32 @@ macro_rules! compare {
         )
     };
 }
+// Subtraction after left alignment preserves signed and unsigned ordering
+// and overflow at every guest width. TEST compares (lhs & rhs) with zero.
+// Keep the raw snapshots untouched for later CMOVs and exit flag recovery.
+macro_rules! compare_cc {
+    (word) => {
+        "cmp {pa:w}, {pb:w}"
+    };
+    (general) => {
+        concat!(
+            "ldrb {tmp:w}, [{pending}, #26]\nneg {tmp:w}, {tmp:w}\n",
+            "lsl {addr}, {pa}, {tmp}\nlsl {target}, {pb}, {tmp}\n",
+            "ldrb {tmp:w}, [{pending}, #31]\nand {tmp:w}, {tmp:w}, #63\n",
+            "cmp {tmp:w}, #6\nand {tmp}, {addr}, {target}\n",
+            "csel {addr}, {tmp}, {addr}, eq\ncsel {target}, xzr, {target}, eq\n",
+            "cmp {addr}, {target}"
+        )
+    };
+}
 macro_rules! select_cc {
-    ($w:literal, $cc:literal) => {
+    ($w:ident, $cc:literal) => {
         row!(
+            // Normalize before loading the source into the same scratch
+            // register. Ordinary LDRs preserve the condition flags.
+            compare_cc!($w),
             "ldr {tmp}, [{regs}, {s}, lsl #3]",
             "ldr {v}, [{regs}, {d}, lsl #3]",
-            concat!("cmp {pa:", $w, "}, {pb:", $w, "}"),
             "tbnz {tok:w}, #15, 6f",
             concat!("csel {v:w}, {tmp:w}, {v:w}, ", $cc),
             "b 5f",
@@ -243,7 +264,7 @@ macro_rules! select_cc {
 // Subtraction inverts the sense of carry compared with x86. Parity is
 // excluded when encoding. The operand snapshots survive consecutive CMOVs.
 macro_rules! conditions {
-    ($w:literal) => {
+    ($w:ident) => {
         concat!(
             select_cc!($w, "vs"),
             select_cc!($w, "vc"),
@@ -380,8 +401,8 @@ pub(super) unsafe fn run(
             row!(ordered_load!(1, "h", "{v:w}"), "sxth {v}, {v:w}", put!()),
             row!("tbnz {tok:w}, #15, 61f", "ldr {v}, [{regs}, {s}, lsl #3]", "sxtw {v}, {v:w}", put!()),
             row!(ordered_load!(3, "", "{v:w}"), "sxtw {v}, {v:w}", put!()),
-            // 96..123. CMOV following a proved 32- or 64-bit comparison.
-            conditions!("w"), conditions!("x"),
+            // 96..123. CMOV following a proved CMP, SUB or TEST.
+            conditions!(word), conditions!(general),
             // 124..127. Unlocked ADD with a register source.
             read_lhs!(memory_rhs!(), "add {v}, {pa}, {pb}\nstlr"),
             lookup_shift!(),

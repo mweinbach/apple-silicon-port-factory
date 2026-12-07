@@ -153,7 +153,7 @@ fn scalar_native_dispatch_covers_every_row_and_live_flag_producer() {
             }
         }
     }
-    for width in [32, 64] {
+    for width in [8, 16, 32, 64] {
         let sign = 1u64 << (width - 1);
         for cc in (1..=10).chain(13..=16) {
             let mut ops = assemble(|a| {
@@ -171,7 +171,7 @@ fn scalar_native_dispatch_covers_every_row_and_live_flag_producer() {
             let mut tokens = Box::default();
             scalar::prepare(&ops, &mut tokens, 0, ops.len()).unwrap();
             visited |= 1 << (tokens[3] >> 8);
-            for producer in [A_SUB, A_CMP] {
+            for producer in [A_SUB, A_CMP, A_TEST] {
                 ops[0].x = producer;
                 for (a, b) in [
                     (0, 0),
@@ -180,6 +180,7 @@ fn scalar_native_dispatch_covers_every_row_and_live_flag_producer() {
                     (sign, 1),
                     (sign - 1, sign),
                     (u64::MAX, sign),
+                    (!sign, u64::MAX),
                 ] {
                     cpu.gpr[0] = a;
                     cpu.gpr[3] = b;
@@ -248,8 +249,8 @@ fn scalar_cmov_requires_a_proved_compare_and_a_full_width_destination() {
     for i in 0..8 {
         let mut changed = ops.clone();
         match i {
-            0 => changed[0].x = A_TEST,
-            1 => changed[0].w = 16,
+            0 => changed[0].x = A_ADD,
+            1 => changed[0].w = 24,
             2 => changed[3].w = 16,
             3 => changed[3].x = 12,
             4 => changed[3].x = 11,
@@ -258,6 +259,33 @@ fn scalar_cmov_requires_a_proved_compare_and_a_full_width_destination() {
             _ => changed[0].kind = K_MOV_RR,
         }
         assert!(!accepts(&changed));
+    }
+}
+
+#[test]
+fn scalar_cmov_uses_original_narrow_memory_operands_across_overwrites() {
+    for test in [false, true] {
+        let ops = assemble(|a| {
+            if test {
+                a.test(word_ptr(rsi + rdi * 2), 0x8001)
+            } else {
+                a.cmp(byte_ptr(rsi + rdi * 2), -1)
+            }
+            .unwrap();
+            a.mov(dword_ptr(rsi + rdi * 2), 0).unwrap();
+            a.cmovl(rax, r11).unwrap();
+            a.cmove(ebx, r12d).unwrap();
+            a.cmova(rdx, r13).unwrap();
+            a.adc(r8d, 1).unwrap();
+        });
+        for value in [0, 1, 0x007f, 0x00ff, 0x8080, 0xffff] {
+            let mut words = [0u64; 3];
+            words[1] = value;
+            let mut cpu = input();
+            cpu.gpr[6] = words.as_mut_ptr() as u64;
+            cpu.gpr[7] = 4;
+            check(&ops, &cpu, 5, &mut words);
+        }
     }
 }
 

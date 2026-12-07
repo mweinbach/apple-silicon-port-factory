@@ -43,23 +43,34 @@ fn writes_register(op: &FastOp) -> bool {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Comparison {
+    None,
+    Sub32,
+    General,
+}
+
 /// CMOV can use saved compare operands only while the last producer is
 /// known. Nothing after a variable shift can depend on this proof because
 /// a zero shift preserves whichever flags were previously live.
-fn compare_width(op: &FastOp, previous: u8) -> u8 {
+fn comparison(op: &FastOp, previous: Comparison) -> Comparison {
     match op.kind {
         K_ALU_RR | K_ALU_RI | K_ALU_RM | K_ALU_MI | K_ALU_MR
-            if matches!(op.x & 63, A_CMP | A_SUB) =>
+            if matches!(op.x & 63, A_CMP | A_SUB | A_TEST) && matches!(op.w, 8 | 16 | 32 | 64) =>
         {
-            op.w
+            if op.w == 32 && op.x & 63 != A_TEST {
+                Comparison::Sub32
+            } else {
+                Comparison::General
+            }
         }
         K_ALU_RR | K_ALU_RI | K_ALU_RM | K_ALU_MI | K_ALU_MR | K_SHIFT_RI | K_SHIFT_RCL
-        | K_NEG_R | K_BSR_RR | K_BSF_RR | K_TZCNT_RR | K_LZCNT_RR => 0,
+        | K_NEG_R | K_BSR_RR | K_BSF_RR | K_TZCNT_RR | K_LZCNT_RR => Comparison::None,
         _ => previous,
     }
 }
 
-fn encode(op: &FastOp, compare: u8) -> Option<(u16, u16)> {
+fn encode(op: &FastOp, compare: Comparison) -> Option<(u16, u16)> {
     let sub = op.x & 63;
     let wide = u8::from(op.w == 64);
     let mut dst = op.r0;
@@ -147,13 +158,13 @@ fn encode(op: &FastOp, compare: u8) -> Option<(u16, u16)> {
         K_MOVSX_RM if sub == 32 && wide != 0 => 95,
         // A 32-bit conditional move always zero-extends the result and
         // updates last_bits, including when the condition is false.
-        K_CMOV_RR if matches!(compare, 32 | 64) => {
+        K_CMOV_RR if compare != Comparison::None => {
             let cc = match sub {
                 1..=10 => sub - 1,
                 13..=16 => sub - 3,
                 _ => return None,
             };
-            (96 + u8::from(compare == 64) * 14 + cc) | (wide << 7)
+            (96 + u8::from(compare == Comparison::General) * 14 + cc) | (wide << 7)
         }
         _ => return None,
     };
@@ -224,7 +235,7 @@ fn discarded_before_exit(ops: &[FastOp]) -> bool {
         if !matches!(
             op.kind,
             K_NOP | K_MOV_RR | K_MOV_RI | K_MOVZX_RR | K_MOVSX_RR | K_NOT_R
-        ) || encode(op, 0).is_none()
+        ) || encode(op, Comparison::None).is_none()
         {
             return false;
         }
@@ -244,7 +255,7 @@ pub(in crate::emu) fn prepare(
     let block = &arena[off..off + len];
     let mut mask = 0;
     let mut n = 0;
-    let mut compare = 0;
+    let mut compare = Comparison::None;
     let mut has_scan = false;
     let mut rows = [0; BLK_MAX_INSNS];
     for pair in block.windows(2) {
@@ -261,7 +272,7 @@ pub(in crate::emu) fn prepare(
             has_scan = true;
         }
         rows[n] = token;
-        compare = compare_width(&pair[0], compare);
+        compare = comparison(&pair[0], compare);
         mask |= writes;
         n += 1;
     }
