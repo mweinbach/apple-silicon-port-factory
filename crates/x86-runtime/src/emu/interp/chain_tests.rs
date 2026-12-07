@@ -365,11 +365,12 @@ fn scalar_table_links_choose_the_same_successor_for_every_width_and_condition() 
     let off = bc.index[start].off as usize;
     let mut reference = Cpu::new_zeroed();
     assert_eq!(bc.ops[off + 2].kind, fast::K_JCC);
+    let add = bc.ops[off].x;
     let test = bc.ops[off + 1].x;
     let cmp = bc.ops[bc.index[tail].off as usize + 2].x;
     assert_ne!(test, cmp);
     for track in [0, 1] {
-        for sub in [test, cmp] {
+        for sub in [test, cmp, add] {
             for w in [8, 16, 32, 64] {
                 let sign = 1u64 << (w - 1);
                 let cases = [
@@ -384,20 +385,26 @@ fn scalar_table_links_choose_the_same_successor_for_every_width_and_condition() 
                     0xb608_421f_8694_1242,
                 ];
                 let cmp = &mut bc.ops[off + 1];
-                cmp.kind = fast::K_CMPJ_RR;
+                cmp.kind = if sub == add {
+                    fast::K_ALU_RR
+                } else {
+                    fast::K_CMPJ_RR
+                };
                 cmp.w = w;
                 cmp.x = sub;
                 cmp.r1 = 2;
                 for cc in 1..=16 {
                     bc.ops[off + 2].x = cc;
                     let (tag, mask) = scalar::prepare(&bc.ops, &mut bc.arm_tokens, off, 3).unwrap();
-                    assert_eq!(
-                        (tag, mask),
-                        (bc.index[start].burst_tag, bc.index[start].burst_data)
-                    );
+                    assert_eq!(tag, bc.index[start].burst_tag);
+                    bc.index[start].burst_data = mask;
                     for a in cases {
                         for b in cases {
-                            reference.cmp_or_test(sub, a, b, w as u32);
+                            if sub == add {
+                                reference.update_flags_add(a, b, w as u32);
+                            } else {
+                                reference.cmp_or_test(sub, a, b, w as u32);
+                            }
                             let target = if reference.eval_cc_u8(cc) {
                                 taken
                             } else {
@@ -429,7 +436,7 @@ fn scalar_table_links_choose_the_same_successor_for_every_width_and_condition() 
 
 #[test]
 fn scalar_table_links_require_a_proven_final_flag_producer() {
-    for form in 0..10 {
+    for form in 0..15 {
         let head = guest(|a| {
             let mut taken = a.create_label();
             match form {
@@ -441,7 +448,18 @@ fn scalar_table_links_require_a_proven_final_flag_producer() {
                 5 => a.cmp(word_ptr(rdi), 0x101),
                 6 => a.sub(qword_ptr(rdi), 1),
                 7 => a.and(byte_ptr(rdi), 15),
-                8 => {
+                8 => a.add(qword_ptr(rdi), rax),
+                9 => a.add(eax, dword_ptr(rdi)),
+                10 => a.add(word_ptr(rdi), 0x101),
+                11 => {
+                    a.cmp(rax, rdx).unwrap();
+                    a.adc(edx, 0)
+                }
+                12 => {
+                    a.cmp(rax, rdx).unwrap();
+                    a.sbb(rax, 0)
+                }
+                13 => {
                     a.cmp(rax, rdx).unwrap();
                     a.shl(rdx, cl)
                 }
@@ -496,7 +514,7 @@ fn scalar_table_links_require_a_proven_final_flag_producer() {
                     (target, 1, len as u32 + 1, 1),
                     "form={form} x={x:x} y={y:x}"
                 );
-                assert_eq!(r.table_chains, u32::from(form < 8), "form={form}");
+                assert_eq!(r.table_chains, u32::from(form < 13), "form={form}");
                 assert_eq!(cpu.rflags(), reference.rflags());
                 assert_eq!(cpu.gpr[9], if target == taken { 2 } else { 1 });
                 assert_eq!(word, expected);

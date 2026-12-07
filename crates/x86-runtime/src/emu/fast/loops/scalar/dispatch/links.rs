@@ -8,7 +8,7 @@ use super::*;
 
 pub(in super::super) fn tail(prefix: &[FastOp], branch: &FastOp) -> u16 {
     if branch.kind == K_JMP {
-        return 0x8000;
+        return 0xc010;
     }
     if branch.kind == K_JMP_R {
         return 0xc000 | u16::from(branch.r0 & 15);
@@ -49,25 +49,30 @@ pub(in super::super) fn tail(prefix: &[FastOp], branch: &FastOp) -> u16 {
     ) {
         return 0;
     }
-    let test = match previous.x & 63 {
-        A_SUB | A_CMP => 0,
+    let operation = match previous.x & 63 {
+        A_SUB | A_CMP | A_SBB => 0,
         A_TEST | A_AND => 1,
+        A_ADD | A_ADC => 2,
         _ => return 0,
     };
-    // A nonzero compare token packs one bit for each reachable NZCV
-    // state, the byte shift to align the operands and the TEST selector.
-    CONDITIONS[usize::from(cc - 1)] | (u16::from((64 - previous.w) / 8) << 11) | (test << 14)
+    // For ADC/SBB with immediate zero the saved RHS is the input carry.
+    // Only this form is admitted by encode(). Bits 15:14 select SUB, TEST,
+    // ADD or an unconditional transfer. The low 11 bits are a truth table.
+    let table = if operation == 2 { &ADD } else { &SUB };
+    table[usize::from(cc - 1)] | (u16::from((64 - previous.w) / 8) << 11) | (operation << 14)
 }
 
-// After a subtraction NZCV never exceeds 0b1010. A zero result
-// can't be negative, and a negative result with signed overflow
-// requires a positive minuend and negative subtrahend (unsigned
-// borrow, C=0). TEST uses CMP of the bitwise result against zero.
-const CONDITIONS: [u16; 16] = {
+// NZCV never exceeds 0b1010. N and Z are disjoint. Negative signed
+// overflow from a positive minuend minus a negative operand or two
+// positive addends has C=0. TEST compares its result against zero.
+const SUB: [u16; 16] = conditions(false);
+const ADD: [u16; 16] = conditions(true);
+const fn conditions(adding: bool) -> [u16; 16] {
     let mut table = [0; 16];
     let mut bits = 0;
     while bits <= 10 {
-        let (s, z, c, o) = (bits & 8 != 0, bits & 4 != 0, bits & 2 == 0, bits & 1 != 0);
+        let (s, z, o) = (bits & 8 != 0, bits & 4 != 0, bits & 1 != 0);
+        let c = (bits & 2 != 0) == adding;
         let less = s != o;
         let conds = [
             o,
@@ -95,7 +100,7 @@ const CONDITIONS: [u16; 16] = {
         bits += 1;
     }
     table
-};
+}
 
 #[repr(C)]
 pub(in super::super) struct Graph {
@@ -154,11 +159,14 @@ macro_rules! follow {
             "ubfx {tmp}, {tok}, #11, #3\nlsl {tmp}, {tmp}, #3\n",
             "lsl {d}, {pa}, {tmp}\nlsl {s}, {pb}, {tmp}\n",
             "tbz {tok:w}, #14, 105f\nand {d}, {d}, {s}\nmov {s}, xzr\n",
-            "105: cmp {d}, {s}\nmrs {tmp}, nzcv\nlsr {tmp}, {tmp}, #28\n",
+            "105: cmp {d}, {s}\n106: mrs {tmp}, nzcv\nlsr {tmp}, {tmp}, #28\n",
             "lsr {tmp}, {tok}, {tmp}\ntbnz {tmp:w}, #0, 107f\n",
             "ldr {tmp:w}, [{current}, #28]\nldr {target}, [{op}]\n",
             "ldrb {d:w}, [{op}, #25]\nadd {target}, {target}, {d}\nb 112f\n",
-            "110: tbz {tok:w}, #14, 107f\n",
+            "110: tbnz {tok:w}, #14, 111f\n",
+            "ubfx {tmp}, {tok}, #11, #3\nlsl {tmp}, {tmp}, #3\n",
+            "lsl {d}, {pa}, {tmp}\nlsl {s}, {pb}, {tmp}\ncmn {d}, {s}\nb 106b\n",
+            "111: tbnz {tok:w}, #4, 107f\n",
             "and {tmp}, {tok}, #15\nldr {target}, [{regs}, {tmp}, lsl #3]\n",
             "ldr {tmp}, [{graph}, #40]\nmul {tmp}, {tmp}, {target}\n",
             "lsr {tmp}, {tmp}, #{slot_shift}\nb 113f\n",
