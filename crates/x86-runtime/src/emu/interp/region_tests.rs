@@ -585,11 +585,15 @@ fn setup_across_a_decode_boundary_requires_both_layouts_and_a_full_first_trip() 
 
 #[test]
 fn fallthrough_setup_enters_only_a_warm_matching_loop_with_a_full_budget() {
-    for near in [false, true] {
+    for (near, stop) in [(false, false), (true, false), (false, true), (true, true)] {
         let setup = guest(|a| {
             a.set_prefer_short_branch(!near);
             let mut top = a.create_label();
             a.mov(rax, 7u64).unwrap();
+            if stop {
+                // Stop the frame handler after its first operation.
+                a.imul_3(rax, rax, 3).unwrap();
+            }
             a.mov(r8d, 9).unwrap();
             a.set_label(&mut top).unwrap();
             a.add(rax, r10).unwrap();
@@ -597,14 +601,14 @@ fn fallthrough_setup_enters_only_a_warm_matching_loop_with_a_full_budget() {
             a.sub(r8d, 1).unwrap();
             a.jne(top).unwrap();
         });
-        let head = instructions(setup)[2].ip();
+        let head = instructions(setup)[2 + usize::from(stop)].ip();
         let (mut bc, epoch) = warm(setup, [head, head]);
         let outer = BlockCache::slot(setup);
         let inner = BlockCache::slot(head);
         let entry = bc.index[outer];
         let (off, len) = (entry.off as usize, entry.len as usize);
         let prefix = region::entry_prefix(&bc.ops[off..off + len]).unwrap();
-        assert_eq!(prefix, 2);
+        assert_eq!(prefix, 2 + u16::from(stop));
         let saved = bc.index[inner];
         let start = saved.off as usize;
         let id = bc
@@ -623,7 +627,8 @@ fn fallthrough_setup_enters_only_a_warm_matching_loop_with_a_full_budget() {
                 3 => bc.index[inner].burst_tag = 0,
                 _ => bc.index[inner].fast_gen = 0,
             }
-            for budget in 1..=44 {
+            // Even a very large budget must never interpret a setup tag as a prefix length.
+            for budget in (1..=44).chain([8192]) {
                 let mut run = |tag| {
                     bc.index[outer].burst_tag = tag;
                     let mut cpu = Cpu::new_zeroed();
