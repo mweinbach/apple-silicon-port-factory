@@ -505,3 +505,189 @@ fn fallthrough_setup_enters_only_a_warm_matching_loop_with_a_full_budget() {
         }
     }
 }
+
+fn filter_graph(dims: usize, near: bool, bias: bool) -> (Box<BlockCache>, u32, Vec<u64>) {
+    let head = guest(|a| {
+        a.set_prefer_short_branch(!near);
+        let mut top = a.create_label();
+        let mut done = a.create_label();
+        a.set_label(&mut top).unwrap();
+        a.add(rdx, 1).unwrap();
+        a.cmp(rdx, r12).unwrap();
+        a.je(done).unwrap();
+        for i in 0..dims {
+            let base = [r8, r13, r8][i];
+            let d = [r11d, esi, edi][i];
+            a.movzx(r10d, byte_ptr(base + rdx * 8 + i as i32)).unwrap();
+            a.mov(d, [eax, ecx, ebx][i]).unwrap();
+            a.sub(d, r10d).unwrap();
+            a.movzx(r10d, byte_ptr(base + rdx * 8 + i as i32 + 4))
+                .unwrap();
+            a.cmp(d, r10d).unwrap();
+            a.jae(top).unwrap();
+        }
+        a.add(r9d, edx).unwrap();
+        if bias {
+            a.add(r9d, -5).unwrap();
+        }
+        a.jmp(top).unwrap();
+        a.set_label(&mut done).unwrap();
+        a.nop().unwrap();
+    });
+    let mut bc = Box::new(BlockCache::new());
+    let epoch = bc.sync_fast_gen(loops::MODE_BIT);
+    let mut ips = Vec::new();
+    let mut ip = head;
+    for _ in 0..dims + 2 {
+        ips.push(ip);
+        let (off, len) = unsafe { BlockCache::get(&mut *bc, ip, &mut 0) }
+            .ok()
+            .unwrap();
+        bc.index[BlockCache::slot(ip)].fast_gen = epoch;
+        let branch = &bc.ops[off + len - 1];
+        ip = branch.ip + u64::from(branch.len);
+    }
+    (bc, epoch, ips)
+}
+
+fn filter_input(head: u64, bytes: &[u8]) -> Cpu {
+    let mut cpu = Cpu::new_zeroed();
+    cpu.rip = head;
+    cpu.jx.lb_on = 1;
+    cpu.gpr.fill(0xa123_4567_ffff_ffff);
+    cpu.last_bits.fill(8);
+    cpu.cf = true;
+    cpu.df = true;
+    cpu.pfv = 0x92;
+    cpu.gpr[2] = u64::MAX;
+    cpu.gpr[8] = bytes.as_ptr() as u64;
+    cpu.gpr[13] = cpu.gpr[8];
+    cpu.gpr[12] = (bytes.len() / 8) as u64;
+    cpu
+}
+
+#[test]
+fn range_filters_match_all_paths_and_budget_cuts() {
+    let bytes: [u8; 8 * 9] = core::array::from_fn(|i| {
+        if i % 8 >= 4 {
+            (48 + i % 8) as u8
+        } else {
+            (i * 3) as u8
+        }
+    });
+    for dims in 1..=3 {
+        for (near, bias) in [(false, false), (true, true)] {
+            let (mut bc, epoch, ips) = filter_graph(dims, near, bias);
+            let slot = BlockCache::slot(ips[0]);
+            let off = bc.index[slot].off as usize;
+            assert!(region::candidate(&bc.ops[off..off + 3]));
+            for (x, y, z) in [
+                (0, 0, 0),
+                (100, 210, 100),
+                (101, 85, 82),
+                (51, 53, 59),
+                (251, 253, 255),
+            ] {
+                let mut init = filter_input(ips[0], &bytes);
+                init.gpr[0] = x;
+                init.gpr[1] = y;
+                init.gpr[3] = z;
+                for budget in 1..=239 {
+                    let mut run = |on| {
+                        bc.index[slot].burst_tag = if on { region::TAG } else { 0 };
+                        let mut cpu = init.clone();
+                        loops::EXECUTED.with(|c| c.set(0));
+                        TEST_INTERP_BURST_CHAINS.with(|c| c.set(0));
+                        let e = unsafe {
+                            interp_burst(&mut cpu, &mut *bc, slot, off, 3, epoch, budget)
+                        };
+                        let fx = match e.fx {
+                            fast::Fx::Done => (0, 0),
+                            fast::Fx::Jmp(t) => (1, t),
+                            fast::Fx::JccNear(t) => (2, t),
+                            _ => panic!("unexpected filter exit"),
+                        };
+                        let control = (
+                            e.steps,
+                            fx,
+                            e.last_ip,
+                            e.next_off,
+                            e.next_left,
+                            TEST_INTERP_BURST_CHAINS.with(|c| c.get()),
+                        );
+                        let state = (cpu.gpr, cpu.rip, cpu.rflags(), cpu.pfv, cpu.last_bits);
+                        (control, state)
+                    };
+                    let before = run(false);
+                    assert_eq!(run(true), before, "dims={dims} budget={budget}");
+                    let used = loops::EXECUTED.with(|c| c.get());
+                    assert_eq!(used > 0, budget >= 8 + 6 * dims as u32 + u32::from(bias));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn range_filters_require_each_stamp_and_invariant_before_access() {
+    let (mut bc, epoch, ips) = filter_graph(2, false, true);
+    let bytes = [17u8; 64];
+    let init = filter_input(ips[0], &bytes);
+    let saved = bc.ops.clone();
+    let offsets: Vec<_> = ips
+        .iter()
+        .map(|&ip| bc.index[BlockCache::slot(ip)].off as usize)
+        .collect();
+    for change in 0..14 {
+        let mut cpu = init.clone();
+        let entry = BlockCache::slot(ips[change % ips.len()]);
+        let stamp = bc.index[entry];
+        match change {
+            0..=3 => bc.index[entry].gen = 1,
+            4 => bc.ops[offsets[1]].base = 9,
+            5 => bc.ops[offsets[1] + 1].r1 = 6,
+            6 => bc.ops[offsets[2] + 1].r1 = 2,
+            7 => bc.ops[offsets[2] + 5].imm += 1,
+            8 => bc.ops[offsets[2] + 4].x ^= 1,
+            9 => bc.ops[offsets[3]].r0 = 12,
+            10 => bc.ops[offsets[3] + 1].r0 = 2,
+            11 => bc.ops[offsets[3] + 2].imm += 3,
+            12 => cpu.gpr[13] = 0,
+            _ => cpu.gpr[12] = 0,
+        }
+        let before = cpu.clone();
+        let result = unsafe { region::run(&mut cpu, &bc.index, &bc.ops, ips[0], epoch, 8192) };
+        assert!(result.is_none(), "change={change}");
+        assert_eq!(cpu.gpr, before.gpr);
+        assert_eq!(cpu.rflags(), before.rflags());
+        bc.ops.copy_from_slice(&saved);
+        bc.index[entry] = stamp;
+    }
+}
+
+#[test]
+fn first_range_rejection_skips_protected_second_stream() {
+    unsafe extern "C" {
+        fn getpagesize() -> i32;
+        fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
+        fn munmap(addr: *mut u8, len: usize) -> i32;
+    }
+    let (bc, epoch, ips) = filter_graph(2, false, true);
+    let bytes = [0u8; 64];
+    let mut cpu = filter_input(ips[0], &bytes);
+    // A zero extent rejects every first test. The second stream has a
+    // valid numeric range but no read permissions.
+    unsafe {
+        let len = getpagesize() as usize;
+        let p = mmap(core::ptr::null_mut(), len, 0, 0x1002, -1, 0);
+        assert!(!p.is_null() && p as isize != -1);
+        cpu.gpr[13] = p as u64;
+        let result = crate::emu::verify::run_guarded(|| {
+            region::run(&mut cpu, &bc.index, &bc.ops, ips[0], epoch, 8192).map(|p| p.steps)
+        });
+        assert_eq!(munmap(p, len), 0);
+        assert_eq!(result, Ok(Some(8 * 9 + 2)));
+        assert_eq!(cpu.gpr[2], 8);
+        assert!(cpu.zf);
+    }
+}
