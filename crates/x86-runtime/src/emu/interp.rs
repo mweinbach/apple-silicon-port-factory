@@ -484,8 +484,58 @@ unsafe fn interp_burst(
         () => {{
             #[cfg(target_arch = "aarch64")]
             {
-                let entry = unsafe { &*index_base.add(cur_slot) };
-                let count = entry.burst_tag;
+                let mut entry = unsafe { &*index_base.add(cur_slot) };
+                let mut count = entry.burst_tag;
+                if count == fast::loops::ENTRY_TAG {
+                    count = 0;
+                    let prefix = fast::loops::frame::length(entry.burst_data);
+                    if prefix > BLK_MAX_INSNS {
+                        if let Some(boundary) = (*blocks_ptr).loops.setup_boundary(
+                            &(*blocks_ptr).index, &(*blocks_ptr).ops, blk_ip, fast_gen, budget - n,
+                        ) {
+                            left = boundary - 1;
+                            if left >= 3 {
+                                let setup = core::slice::from_raw_parts(op, boundary);
+                                let done = fast::loops::frame::run(cpu, setup);
+                                op = op.add(done);
+                                left -= done;
+                                n += done as u32;
+                            }
+                        }
+                    } else if budget - n >= blk_len as u32 && (1..blk_len).contains(&prefix) {
+                        let head = (*op.add(prefix)).ip;
+                        let slot = BlockCache::slot(head);
+                        let inner = &*index_base.add(slot);
+                        if inner.ip == head && inner.fast_gen == fast_gen && inner.gen == 0
+                            && inner.burst_tag == fast::loops::TAG
+                            && usize::from(inner.len) == blk_len - prefix
+                            && (*ops_base.add(inner.off as usize)).ip == head
+                        {
+                            // The first loop instruction is the sentinel for
+                            // frame dispatch. When the setup completes, enter
+                            // the independently stamped head directly.
+                            let setup = core::slice::from_raw_parts(op, prefix + 1);
+                            let done = fast::loops::frame::enter(cpu, setup, entry.burst_data);
+                            n += done as u32;
+                            if done == prefix {
+                                #[cfg(test)]
+                                TEST_INTERP_BURST_CHAINS.with(|c| c.set(c.get().wrapping_add(1)));
+                                cpu.rip = head;
+                                cur_slot = slot;
+                                blk_ip = head;
+                                blk_start = ops_base.add(inner.off as usize);
+                                blk_len = inner.len as usize;
+                                op = blk_start;
+                                left = blk_len - 1;
+                                entry = inner;
+                                count = inner.burst_tag;
+                            } else {
+                                op = op.add(done);
+                                left = prefix - done - 1;
+                            }
+                        }
+                    }
+                }
                 // A tight budget must observe exactly the same intermediate
                 // flags, register widths, last IP and resume slot as FastOp.
                 if count == fast::loops::TAG {
@@ -501,36 +551,6 @@ unsafe fn interp_burst(
                         n += trips * blk_len as u32 - 1;
                         op = unsafe { op.add(left) };
                         left = 0;
-                    }
-                } else if count == fast::loops::ENTRY_TAG {
-                    // Keep the original block at a partial cut. For a full
-                    // trip, end the setup at the already-warm inner head and
-                    // let normal fallthrough dispatch select its plan. This
-                    // also preserves the ordinary path on an index collision.
-                    let prefix = usize::from(entry.burst_data);
-                    if prefix > BLK_MAX_INSNS {
-                        if let Some(boundary) = (*blocks_ptr).loops.setup_boundary(
-                            &(*blocks_ptr).index, &(*blocks_ptr).ops, blk_ip, fast_gen, budget - n,
-                        ) {
-                            left = boundary - 1;
-                        }
-                    } else if budget - n >= blk_len as u32 && (1..blk_len).contains(&prefix) {
-                        let head = (*op.add(prefix)).ip;
-                        let inner = &*index_base.add(BlockCache::slot(head));
-                        if inner.ip == head && inner.fast_gen == fast_gen && inner.gen == 0
-                            && inner.burst_tag == fast::loops::TAG
-                            && usize::from(inner.len) == blk_len - prefix
-                            && (*ops_base.add(inner.off as usize)).ip == head
-                        {
-                            left = prefix - 1;
-                        }
-                    }
-                    if left + 1 < blk_len && left >= 3 {
-                        let setup = core::slice::from_raw_parts(op, left + 1);
-                        let done = fast::loops::frame::run(cpu, setup);
-                        op = op.add(done);
-                        left -= done;
-                        n += done as u32;
                     }
                 } else if matches!(
                     count,
@@ -1288,7 +1308,8 @@ unsafe fn emu_run_region(
                                                 } else if fast::loops::region::candidate(block) {
                                                     Some((fast::loops::region::TAG, 0))
                                                 } else if let Some(n) = fast::loops::region::entry_prefix(block) {
-                                                    Some((fast::loops::ENTRY_TAG, n))
+                                                    let setup = &block[..usize::from(n)];
+                                                    Some((fast::loops::ENTRY_TAG, fast::loops::frame::prepare(setup).unwrap_or(n)))
                                                 } else {
                                                     fast::loops::prefix::plan(block)
                                                         .or_else(|| fast::loops::scalar::prepare(

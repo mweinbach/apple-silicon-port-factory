@@ -335,6 +335,21 @@ fn vector_horizontal_preserves_all_registers_on_trees_chains_and_renames() {
             assert_eq!(avx512_snapshot(), state);
             true
         };
+        let mut twin = horizontal_ops(false, true, false);
+        twin.pop();
+        twin.extend(horizontal_ops(false, true, false));
+        // The second tree consumes the first tree's outputs and clobbers
+        // some of its temporaries. Execute both in guest order.
+        for op in &mut twin[6..] {
+            if op.kind == K_VINT_RR {
+                op.x = VI_PMAXUD;
+            }
+        }
+        let (tag, data) = prefix::plan(&twin).unwrap();
+        assert_eq!(prefix::count(tag, data), 12);
+        assert!(check(&twin));
+        twin[7].imm ^= 1;
+        assert!(!check(&twin));
         for (wide, serial) in [(false, false), (true, false), (true, true)] {
             for long in [false, true] {
                 let mut ops = horizontal_ops(wide, long, serial);
@@ -1229,7 +1244,7 @@ fn contiguous_vector_prefixes_allow_shared_seeds_and_incomplete_final_groups() {
                     cpu.gpr[2] = 5;
                     assert_eq!(
                         compare_memory_prefix(&cpu, &ops, n + 2),
-                        (prefix::FIRST + 1, n + 2)
+                        (prefix::LINEAR, n + 2)
                     );
                 }
                 let mut bad = ops.clone();

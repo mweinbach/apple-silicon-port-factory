@@ -97,3 +97,125 @@ fn frame_memory_guards_and_generic_boundaries_do_not_repeat_a_push() {
     assert_eq!(unsafe { frame::run(&mut cpu, &prior) }, 0);
     assert_eq!(cpu.gpr[4], base + 99);
 }
+
+#[test]
+fn prepared_broadcast_retains_the_input_when_the_address_read_fails() {
+    vector_tests::with_upper_state(|mut cpu| {
+        let before = avx512_snapshot();
+        for wide in [false, true] {
+            for prologue in [false, true] {
+                let mut ops = assemble(|a| {
+                    if prologue {
+                        a.push(rbp).unwrap();
+                        a.mov(rbp, rsp).unwrap();
+                    }
+                    a.vmovd(xmm11, r10d).unwrap();
+                    if wide {
+                        a.vpbroadcastd(ymm11, xmm11).unwrap();
+                    } else {
+                        a.pshufd(xmm11, xmm11, 0).unwrap();
+                    }
+                    a.xor(r10d, r10d).unwrap();
+                    a.mov(r9, qword_ptr(rsi + 1)).unwrap();
+                    if wide {
+                        a.vmovdqa(ymm13, ymm11).unwrap();
+                        a.vmovdqa(ymm8, ymm11).unwrap();
+                    } else {
+                        a.movdqa(xmm13, xmm11).unwrap();
+                        a.movdqa(xmm8, xmm11).unwrap();
+                    }
+                    a.nop().unwrap();
+                    a.add(r8, rcx).unwrap(); // sentinel
+                });
+                let start = if prologue { 2 } else { 0 };
+                let len = ops.len() - 1;
+                let mut storage = [0u8; 48];
+                let base = storage.as_mut_ptr() as u64;
+                for different in [false, true] {
+                    ops[start].r0 = if different { 5 } else { 11 };
+                    ops[start + 1].r1 = ops[start].r0;
+                    let plan = frame::prepare(&ops[..len]).unwrap();
+                    assert_eq!(frame::length(plan), len);
+                    for track in [0, 1] {
+                        cpu.jx.lb_on = track;
+                        // The unaligned read can observe the just-pushed
+                        // frame pointer. Fail before the first or second access.
+                        for (stack_top, src, end) in [
+                            (base + 27, base + 18, len),
+                            (base + 27, 2, start + 3),
+                            (2, base, len),
+                        ] {
+                            if stack_top == 2 && !prologue {
+                                continue;
+                            }
+                            let end = if stack_top == 2 { 0 } else { end };
+                            cpu.gpr[4] = stack_top;
+                            cpu.gpr[6] = src;
+                            cpu.gpr[10] = 0xfabc_4189_0123_dead;
+                            let mut want = cpu.clone();
+                            let mut got = cpu.clone();
+                            storage.fill(0xc7);
+                            avx512_restore(before);
+                            for op in &ops[..end] {
+                                assert!(matches!(unsafe { exec(&mut want, op) }, Fx::Done));
+                            }
+                            let bytes = storage;
+                            let upper = avx512_snapshot();
+                            storage.fill(0xc7);
+                            avx512_restore(before);
+                            assert_eq!(unsafe { frame::enter(&mut got, &ops, plan) }, end);
+                            same(&got, &want);
+                            assert_eq!(upper, avx512_snapshot());
+                            assert_eq!(storage, bytes);
+                        }
+                    }
+                }
+                for i in 0..7 {
+                    let mut bad = ops[..len].to_vec();
+                    match i {
+                        0 => bad[start].imm = 64,
+                        1 => bad[start + 1].r1 = 12,
+                        2 => bad[start + 2].r1 = 0,
+                        3 => bad[start + 3].kind = K_MOV_MR,
+                        4 => bad[start + 4].r1 = 0,
+                        5 => bad[start + 5].w = VM_V128,
+                        _ => bad[start + 6].kind = K_GENERIC,
+                    }
+                    assert_eq!(frame::prepare(&bad), None, "change {i}");
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn packed_halves_in_a_frame_match_every_cut_with_live_flags() {
+    let mut ops = assemble(|a| {
+        a.shl(rcx, 32).unwrap();
+        a.or(rax, rcx).unwrap();
+        a.mov(r8, qword_ptr(rdx)).unwrap();
+        a.nop().unwrap();
+    });
+    for w in [32, 64] {
+        ops[0].w = w;
+        for sub in [S_SHL, S_SHR, S_SAR] {
+            ops[0].x = sub;
+            for shift in 1..w {
+                ops[0].imm = u64::from(shift);
+                let mut cpu = input();
+                cpu.gpr[0] = 0x1234;
+                cpu.gpr[1] = 0x4879_1336_809a_2b61;
+                cpu.gpr[2] = 3;
+                for n in 1..=3 {
+                    let mut dst = cpu.clone();
+                    let mut reference = cpu.clone();
+                    for op in &ops[..n.min(2)] {
+                        assert!(matches!(unsafe { exec(&mut reference, op) }, Fx::Done));
+                    }
+                    assert_eq!(unsafe { frame::run(&mut dst, &ops[..=n]) }, n.min(2));
+                    same(&dst, &reference);
+                }
+            }
+        }
+    }
+}

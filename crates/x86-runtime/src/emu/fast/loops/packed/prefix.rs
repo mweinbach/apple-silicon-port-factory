@@ -6,8 +6,9 @@ use super::*;
 
 mod horizontal;
 mod linear;
-const LINEAR: u8 = horizontal::FIRST - 1;
-pub(in crate::emu) const FIRST: u8 = LINEAR - 1;
+pub(in crate::emu::fast::loops) const LINEAR: u8 = horizontal::FIRST - 1;
+const DOUBLE: u8 = LINEAR - 1;
+pub(in crate::emu) const FIRST: u8 = DOUBLE - 1;
 const _: () = assert!(scalar::LAST < FIRST);
 
 pub(in crate::emu) fn prepare(ops: &[FastOp]) -> Option<u16> {
@@ -57,12 +58,24 @@ pub(in crate::emu) fn plan(ops: &[FastOp]) -> Option<(u8, u16)> {
             .map(|data| (LINEAR, data))
             .or_else(|| length::<true>(ops).map(|len| (FIRST, len)));
     };
+    // Two adjacent six-instruction XMM trees have two source
+    // registers each. Pack both plans and execute in original order.
+    if count == 12 {
+        if let (Some((_, lo)), Some((_, hi))) = (
+            horizontal::prepare(&ops[..6]),
+            horizontal::prepare(&ops[6..12]),
+        ) {
+            return Some((DOUBLE, lo | (hi << 8)));
+        }
+    }
     Some(horizontal::prepare(&ops[..usize::from(count)]).unwrap_or((VECTOR_TAG, count)))
 }
 
 #[inline]
 pub(in crate::emu) fn count(tag: u8, data: u16) -> usize {
-    if matches!(tag, FIRST | LINEAR | VECTOR_TAG) {
+    if tag == DOUBLE {
+        12
+    } else if matches!(tag, FIRST | LINEAR | VECTOR_TAG) {
         usize::from(data as u8)
     } else {
         4 + 2 * usize::from((tag - horizontal::FIRST) & 3)
@@ -81,7 +94,10 @@ pub(in crate::emu) unsafe fn execute(cpu: &mut Cpu, ops: &[FastOp], tag: u8, dat
     if tag == LINEAR {
         return unsafe { linear::run(cpu, ops, data) };
     }
-    if tag == VECTOR_TAG {
+    if tag == DOUBLE {
+        horizontal::run(cpu, &ops[..6], data & 255, false);
+        horizontal::run(cpu, &ops[6..], data >> 8, false);
+    } else if tag == VECTOR_TAG {
         run(cpu, ops);
     } else {
         horizontal::run(cpu, ops, data, tag >= horizontal::FINAL_PAIR);

@@ -585,37 +585,60 @@ fn setup_across_a_decode_boundary_requires_both_layouts_and_a_full_first_trip() 
 
 #[test]
 fn fallthrough_setup_enters_only_a_warm_matching_loop_with_a_full_budget() {
-    for (near, stop) in [(false, false), (true, false), (false, true), (true, true)] {
+    for (near, stop, splat) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (true, true, false),
+        (false, false, true),
+        (true, false, true),
+    ] {
+        let memory = [0xe5u8; 10];
         let setup = guest(|a| {
             a.set_prefer_short_branch(!near);
             let mut top = a.create_label();
-            a.mov(rax, 7u64).unwrap();
-            if stop {
-                // Stop the frame handler after its first operation.
-                a.imul_3(rax, rax, 3).unwrap();
+            if splat {
+                a.vmovd(xmm11, r10d).unwrap();
+                a.vpbroadcastd(ymm11, xmm11).unwrap();
+                a.xor(eax, eax).unwrap();
+                a.mov(r9, qword_ptr(rsi + 1)).unwrap();
+                a.vmovdqa(ymm1, ymm11).unwrap();
+                a.vmovdqa(ymm2, ymm11).unwrap();
+                a.nop().unwrap();
+            } else {
+                a.mov(rax, 7u64).unwrap();
+                if stop {
+                    // Stop the frame handler after its first operation.
+                    a.imul_3(rax, rax, 3).unwrap();
+                }
+                a.mov(r8d, 9).unwrap();
             }
-            a.mov(r8d, 9).unwrap();
             a.set_label(&mut top).unwrap();
             a.add(rax, r10).unwrap();
             a.xor(rax, r9).unwrap();
             a.sub(r8d, 1).unwrap();
             a.jne(top).unwrap();
         });
-        let head = instructions(setup)[2 + usize::from(stop)].ip();
+        let size = if splat { 7 } else { 2 + usize::from(stop) };
+        let head = instructions(setup)[size].ip();
         let (mut bc, epoch) = warm(setup, [head, head]);
         let outer = BlockCache::slot(setup);
         let inner = BlockCache::slot(head);
         let entry = bc.index[outer];
         let (off, len) = (entry.off as usize, entry.len as usize);
         let prefix = region::entry_prefix(&bc.ops[off..off + len]).unwrap();
-        assert_eq!(prefix, 2 + u16::from(stop));
+        assert_eq!(usize::from(prefix), size);
         let saved = bc.index[inner];
         let start = saved.off as usize;
         let id = bc
             .loops
             .prepare(&bc.ops[start..start + saved.len as usize], saved.off)
             .unwrap();
-        bc.index[outer].burst_data = prefix;
+        bc.index[outer].burst_data = if splat {
+            loops::frame::prepare(&bc.ops[off..off + size]).unwrap()
+        } else {
+            prefix
+        };
         for changed in 0..5 {
             bc.index[inner] = saved;
             bc.index[inner].burst_data = id;
@@ -633,6 +656,9 @@ fn fallthrough_setup_enters_only_a_warm_matching_loop_with_a_full_budget() {
                     bc.index[outer].burst_tag = tag;
                     let mut cpu = Cpu::new_zeroed();
                     cpu.rip = setup;
+                    cpu.gpr[6] = memory.as_ptr() as u64;
+                    cpu.gpr[8] = 9;
+                    cpu.ymm_hi.fill(u128::MAX);
                     cpu.gpr[9] = 0x651a_7d28_7eb4_2217;
                     cpu.gpr[10] = 90193;
                     cpu.jx.lb_on = 1;
@@ -647,6 +673,7 @@ fn fallthrough_setup_enters_only_a_warm_matching_loop_with_a_full_budget() {
                     (
                         (e.steps, e.last_ip, e.next_off, e.next_left, branch),
                         (cpu.gpr, cpu.last_bits, cpu.rip, cpu.rflags(), cpu.pfv),
+                        (cpu.xmm, cpu.ymm_hi, cpu.jx.zmm_hi_dirty),
                     )
                 };
                 assert_eq!(
