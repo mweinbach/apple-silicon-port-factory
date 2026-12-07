@@ -178,6 +178,142 @@ impl Scatter {
     }
 }
 
+/// Scatter consecutive narrow inputs to two masked positions per trip.
+/// The increment between trips need not equal twice the lane separation.
+/// All position arithmetic wraps at 32 bits, including the first index.
+pub(super) struct Spread {
+    input: Address,
+    table: Table,
+    step: Step,
+    stop: Stop,
+    position: u8,
+    slot: u8,
+    value: u8,
+    mask: u8,
+    distance: u8,
+    increment: u8,
+    bits: u8,
+}
+
+impl Spread {
+    pub(super) fn compile(body: &[FastOp], cc: u8) -> Option<Self> {
+        let [copy, first, read, store, sum, second, next, save, advance, wrap, update, test] = body
+        else {
+            return None;
+        };
+        let step = Step::parse(update)?;
+        let stop = Stop::parse(test, cc, step)?;
+        let (position, slot, value) = (copy.r1, copy.r0, read.r0);
+        let writes = [position, slot, value, step.reg];
+        if !distinct(&writes) || writes.contains(&stop.other()) {
+            return None;
+        }
+        let distance = if sum.base == position {
+            sum.index
+        } else if sum.index == position {
+            sum.base
+        } else {
+            return None;
+        };
+        let (mask, increment) = (first.r1, advance.r1);
+        let fixed = |r| r < RNONE && !writes.contains(&r) && !stop.changed(r);
+        let masked = |op: &FastOp, reg| {
+            (op.kind, op.x, op.w, op.r0, op.r1) == (K_ALU_RR, A_AND, 32, reg, mask)
+        };
+        if (copy.kind, copy.w) != (K_MOV_RR, 32)
+            || (sum.kind, sum.w, sum.r0, sum.x >> 6, sum.disp) != (K_LEA, 32, slot, 0, 0)
+            || (advance.kind, advance.x, advance.w, advance.r0) != (K_ALU_RR, A_ADD, 32, position)
+            || ![mask, distance, increment].into_iter().all(fixed)
+            || !masked(first, slot)
+            || !masked(second, slot)
+            || !masked(wrap, position)
+        {
+            return None;
+        }
+        let bits = read.x & 63;
+        let bytes = u64::from(bits / 8);
+        let input = Address::new(read)?;
+        if !matches!(bits, 8 | 16)
+            || ![read, next]
+                .iter()
+                .all(|op| (op.kind, op.x & 63, op.w, op.r0) == (K_MOVZX_RM, bits, 32, value))
+            || !Address::new(next)?.follows(&input, bytes)
+            || input.scale(step.reg) * step.delta != 2 * bytes
+            || [position, slot, value].iter().any(|&r| input.scale(r) != 0)
+            || stop.changed(input.base)
+            || stop.changed(input.index)
+            || ![store, save]
+                .iter()
+                .all(|op| (op.kind, op.w, op.r1) == (K_MOV_MR, 32, value))
+        {
+            return None;
+        }
+        let unstable = [position, slot, value, step.reg, stop.other()];
+        let table = Table::parse(store, slot, &unstable)?;
+        if !table.same(Table::parse(save, slot, &unstable)?) {
+            return None;
+        }
+        Some(Self {
+            input,
+            table,
+            step,
+            stop,
+            position,
+            slot,
+            value,
+            mask,
+            distance,
+            increment,
+            bits,
+        })
+    }
+
+    pub(super) unsafe fn run(&self, cpu: &mut Cpu, limit: u32) -> u32 {
+        let n = self.stop.trips(cpu, self.step, limit);
+        let base = self.input.at(cpu);
+        let bytes = usize::from(self.bits / 8);
+        if n == 0 || !is_valid_guest_range(base, n as usize * 2 * bytes) {
+            return 0;
+        }
+        let mask = cpu.gpr[self.mask as usize] as u32;
+        let distance = cpu.gpr[self.distance as usize] as u32;
+        let increment = cpu.gpr[self.increment as usize] as u32;
+        let Some(table) = self.table.bind(cpu, u64::from(mask), 4) else {
+            return 0;
+        };
+        let mut pos = cpu.gpr[self.position as usize] as u32;
+        let (mut slot, mut value) = (0, 0);
+        let mut p = base as usize;
+        // The first store can change the next input or address the same
+        // entry as the second. Preserve all four accesses in guest order.
+        macro_rules! spread {
+            ($bits:literal, $store:ident) => {
+                for _ in 0..n {
+                    let x = unsafe { mem::load_acq(p, $bits) };
+                    unsafe { mem::$store(table.at(u64::from(pos & mask)), 32, x) };
+                    slot = pos.wrapping_add(distance) & mask;
+                    value = unsafe { mem::load_acq(p + bytes, $bits) };
+                    unsafe { mem::$store(table.at(u64::from(slot)), 32, value) };
+                    pos = pos.wrapping_add(increment) & mask;
+                    p += bytes * 2;
+                }
+            };
+        }
+        match (self.bits, table.aligned(32)) {
+            (8, true) => spread!(8, store_rel_aligned),
+            (8, false) => spread!(8, store_rel),
+            (16, true) => spread!(16, store_rel_aligned),
+            (16, false) => spread!(16, store_rel),
+            _ => unreachable!(),
+        }
+        cpu.rset(self.position, 32, u64::from(pos));
+        cpu.rset(self.slot, 32, u64::from(slot));
+        cpu.rset(self.value, 32, value);
+        self.stop.finish(cpu, self.step, n);
+        n
+    }
+}
+
 /// A multiplicative hash followed by a conditional min/max update.
 /// Some compilers schedule the next input before the previous store.
 /// This schedule is observable even for ordinary, unlocked guest memory.

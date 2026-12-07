@@ -104,6 +104,112 @@ fn table_walk_respects_mixed_masks_unroll_and_narrowing() {
     }
 }
 
+fn spread(words: bool, counted: bool) -> Vec<FastOp> {
+    assemble(|a| {
+        let mut top = a.create_label();
+        a.set_label(&mut top).unwrap();
+        a.mov(r9d, ebx).unwrap();
+        a.and(r9d, r8d).unwrap();
+        if words {
+            a.movzx(r11d, word_ptr(rsi + rdi * 2 + 3)).unwrap();
+        } else {
+            a.movzx(r11d, byte_ptr(rsi + rdi + 3)).unwrap();
+        }
+        a.mov(dword_ptr(rax + r9 * 8 + 12), r11d).unwrap();
+        a.lea(r9d, rcx + rbx).unwrap();
+        a.and(r9d, r8d).unwrap();
+        if words {
+            a.movzx(r11d, word_ptr(rsi + rdi * 2 + 5)).unwrap();
+        } else {
+            a.movzx(r11d, byte_ptr(rsi + rdi + 4)).unwrap();
+        }
+        a.mov(dword_ptr(rax + r9 * 8 + 12), r11d).unwrap();
+        a.add(ebx, r10d).unwrap();
+        a.and(ebx, r8d).unwrap();
+        a.add(rdi, 2).unwrap();
+        if counted {
+            a.sub(edx, 1).unwrap();
+            a.jne(top).unwrap();
+        } else {
+            a.cmp(rdi, rdx).unwrap();
+            a.jb(top).unwrap();
+        }
+    })
+}
+
+#[test]
+fn paired_scatter_preserves_aliases_wraparound_and_partial_trips() {
+    for words in [false, true] {
+        for counted in [false, true] {
+            let ops = spread(words, counted);
+            assert!(matches!(Kernel::compile(&ops), Some(Kernel::Spread(_))));
+            for skew in 0..8 {
+                for (mask, distance, increment) in [(0, 0, 0), (21, 7, -3), (31, -1, 33)] {
+                    for alias in [0, 1, 2, 11, 256] {
+                        let mut data: [u8; 576] = core::array::from_fn(|i| (i * 53 + 13) as u8);
+                        let mut cpu = input();
+                        let base = data.as_mut_ptr() as u64 + 32 + skew;
+                        cpu.gpr[0] = base - 12 + alias;
+                        cpu.gpr[1] = distance as u64;
+                        cpu.gpr[2] = if counted { 19 } else { 37 };
+                        cpu.gpr[3] = 0xfeed_cafe_ffff_ffff;
+                        cpu.gpr[6] = base - 3;
+                        cpu.gpr[7] = 0;
+                        cpu.gpr[8] = 0xdead_beef_0000_0000 | mask;
+                        cpu.gpr[10] = increment as u64;
+                        for limit in [0, 1, 2, 7, 18, 19, 64] {
+                            assert_eq!(compare(&ops, &cpu, limit, &mut data), limit.min(19));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn paired_scatter_rejects_changing_inputs_and_invalid_spans_before_access() {
+    let ops = spread(false, true);
+    for change in 0..12 {
+        let mut bad = ops.clone();
+        match change {
+            0 => bad[0].r1 = 7,
+            1 => bad[1].r1 = 9,
+            2 => bad[2].base = 11,
+            3 => bad[3].kind = K_ATOMIC,
+            4 => bad[4].disp = 1,
+            5 => bad[5].x = A_XOR,
+            6 => bad[6].disp += 1,
+            7 => bad[7].x ^= 1 << 6,
+            8 => bad[8].r1 = 2,
+            9 => bad[9].r1 = 0,
+            10 => bad[10].imm = 3,
+            _ => bad[11].r0 = 11,
+        }
+        assert!(Kernel::compile(&bad).is_none(), "mutation {change}");
+    }
+    let plan = Kernel::compile(&ops).unwrap();
+    let mut data = [0x9au8; 128];
+    let base = data.as_mut_ptr() as u64;
+    for (src, dst) in [
+        (0, base),
+        (base, u64::MAX - 14),
+        ((1 << 47) - 8, base),
+        (base, (1 << 47) - 16),
+    ] {
+        let mut cpu = input();
+        cpu.gpr[0] = dst;
+        cpu.gpr[2] = 8;
+        cpu.gpr[6] = src;
+        cpu.gpr[7] = 0;
+        cpu.gpr[8] = 7;
+        let expected = cpu.clone();
+        assert_eq!(unsafe { plan.run(&mut cpu, 8) }, 0);
+        same(&cpu, &expected);
+        assert_eq!(data, [0x9a; 128]);
+    }
+}
+
 fn buckets(variant: u8) -> Vec<FastOp> {
     assemble(|a| {
         let mut top = a.create_label();

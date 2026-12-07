@@ -255,6 +255,7 @@ kernels! {
     Indirect(indirect::Indirect) => INDIRECT("indirect") heap;
     Normalize(normalize::Normalize) => NORMALIZE("normalize") heap;
     Scatter(scatter::Scatter) => SCATTER("scatter");
+    Spread(scatter::Spread) => SPREAD("spread");
     Extrema(scatter::Extrema) => EXTREMA("extrema");
     Ring(indexed::Ring) => RING("ring");
     Gather(indexed::Gather) => GATHER("gather") heap;
