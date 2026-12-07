@@ -23,6 +23,7 @@ mod coupled;
 mod fold;
 mod hash;
 mod indexed;
+mod indirect;
 mod mapped;
 mod masks;
 mod nodes;
@@ -218,6 +219,7 @@ kernels! {
     Poll(scan::Poll) => POLL("poll");
     Advance(control::Advance) => ADVANCE("advance");
     Records(records::Records) => RECORDS("records") heap;
+    Indirect(indirect::Indirect) => INDIRECT("indirect") heap;
     Scatter(scatter::Scatter) => SCATTER("scatter");
     Ring(indexed::Ring) => RING("ring");
     Gather(indexed::Gather) => GATHER("gather") heap;

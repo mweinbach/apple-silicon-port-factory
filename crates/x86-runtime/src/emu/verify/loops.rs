@@ -120,6 +120,58 @@ fn seed(sb: &mut Sandbox, insns: &[Instruction], rva: u32, trial: usize) -> Cpu 
     cpu
 }
 
+// Populate pointer slots using the original addressing instructions.
+// The generic interpreter still validates every effective store address,
+// including any table entries overwritten by an earlier iteration.
+fn seed_indirect(
+    sb: &mut Sandbox,
+    code: &[Instruction],
+    init: &Cpu,
+    trips: u32,
+    skew: u64,
+) -> Option<()> {
+    let [load, body @ .., _, _] = code else {
+        return None;
+    };
+    let mut cursor = init.clone();
+    let update = body
+        .iter()
+        .position(|i| matches!(i.mnemonic(), Mnemonic::Inc | Mnemonic::Add | Mnemonic::Lea))?;
+    let store = body.iter().position(|i| i.op0_kind() == OpKind::Memory)?;
+    let step = &body[update];
+    let reg = step.op0_register();
+    let delta = match step.mnemonic() {
+        Mnemonic::Inc => 1,
+        Mnemonic::Lea => step.memory_displacement64(),
+        Mnemonic::Add if !matches!(step.op1_kind(), OpKind::Memory | OpKind::Register) => unsafe {
+            init.read_op(step, 1, 64)
+        },
+        _ => return None,
+    };
+    let mut prev = None;
+    for i in 0..u64::from(trips) {
+        let slot = eff_addr_at_next_ip(&cursor, load);
+        if prev == Some(slot) {
+            break;
+        }
+        if !sb.contains(slot, 8) {
+            return None;
+        }
+        let next = cursor.get_reg(reg).wrapping_add(delta);
+        cursor.set_reg(load.op0_register(), 0);
+        if update < store {
+            cursor.set_reg(reg, next);
+        }
+        let offset = eff_addr_at_next_ip(&cursor, &body[store]);
+        let record = sb.base + 0x9000 + i * 64 + skew;
+        let start = (slot - sb.base) as usize;
+        sb.snapshot[start..start + 8].copy_from_slice(&record.wrapping_sub(offset).to_le_bytes());
+        cursor.set_reg(reg, next);
+        prev = Some(slot);
+    }
+    Some(())
+}
+
 // Lay out a chain entirely in the sandbox. Recover the incoming pointer
 // from the x86 operands, independently of the optimized register mapping.
 // Generic execution still preflights every read and decides the trip count.
@@ -324,6 +376,8 @@ pub(super) fn verify(
             } else if name == "probe" {
                 let length = [1, 4, 19, 33][trial % 4];
                 let _ = seed_probe(sb, &insns, &mut init, length, trial % 4);
+            } else if name == "indirect" {
+                let _ = seed_indirect(sb, &insns, &init, limit, (trial % 4) as u64);
             }
             // A VEX write must also clear corresponding upper ZMM bits. Seed
             // the separate thread-local register bank for both executions.

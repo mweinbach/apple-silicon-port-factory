@@ -263,3 +263,6 @@ mod mapped_tests;
 
 #[path = "coupled_tests.rs"]
 mod coupled_tests;
+
+#[path = "indirect_tests.rs"]
+mod indirect_tests;

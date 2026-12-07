@@ -168,6 +168,9 @@ fn prepare(sb: &mut Sandbox, code: &[Instruction], rva: u32, family: &str) -> Op
     } else if family != "chase" || test.mnemonic() != Mnemonic::Test {
         return None;
     }
+    if family == "indirect" {
+        seed_indirect(sb, code, &init, TRIPS, 3)?;
+    }
     Some(init)
 }
 
