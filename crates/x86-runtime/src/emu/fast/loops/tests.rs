@@ -408,3 +408,6 @@ mod weighted_tests;
 
 #[path = "bit_tables_tests.rs"]
 mod bit_tables_tests;
+
+#[path = "scalar_tests.rs"]
+mod scalar_tests;

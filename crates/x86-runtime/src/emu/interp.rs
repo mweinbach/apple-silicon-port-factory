@@ -563,6 +563,20 @@ unsafe fn interp_burst(
                         left -= len;
                         n += len as u32;
                     }
+                } else if (fast::loops::scalar::FIRST..=fast::loops::scalar::LAST).contains(&count) {
+                    let len = fast::loops::scalar::count(count);
+                    if (4..=left).contains(&len) && (len as u32) < budget - n {
+                        // SAFETY: the block stamp owns this exact token span.
+                        // A partial return resumes at the first unexecuted op.
+                        let done = unsafe {
+                            fast::loops::scalar::run(
+                                cpu, op, arm_tokens.add(entry.off as usize), count, entry.burst_data,
+                            )
+                        };
+                        op = unsafe { op.add(done) };
+                        left -= done;
+                        n += done as u32;
+                    }
                 } else if count != 0 && n + u32::from(count) < budget {
                     debug_assert_eq!(entry.fast_gen, fast_gen);
                     debug_assert!(usize::from(count) <= left);
@@ -1227,6 +1241,10 @@ unsafe fn emu_run_region(
                                                 } else {
                                                     fast::loops::prefix::prepare(block)
                                                         .map(|n| (fast::loops::VECTOR_TAG, n))
+                                                        .or_else(|| fast::loops::scalar::prepare(
+                                                            ops, unsafe { &mut (*blocks_ptr).arm_tokens },
+                                                            cur_off, blk_len,
+                                                        ))
                                                 }
                                             } else {
                                                 None

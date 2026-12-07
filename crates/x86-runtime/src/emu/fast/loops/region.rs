@@ -25,6 +25,10 @@ pub(in crate::emu) fn entry_prefix(ops: &[FastOp]) -> Option<u16> {
     if body.len() - prefix < 2 || body[..prefix].iter().any(|op| op.kind == K_GENERIC) {
         return None;
     }
+    // Only reserve this entry for a loop that can use a single-block
+    // plan. Otherwise the whole sequence is eligible for prefix dispatch.
+    // The actual plan still belongs to the independently routed head.
+    Kernel::compile(&ops[prefix..])?;
     Some(prefix as u16)
 }
 

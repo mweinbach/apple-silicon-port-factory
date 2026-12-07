@@ -39,6 +39,7 @@ mod product;
 mod records;
 pub(in crate::emu) mod region;
 mod registers;
+pub(in crate::emu) mod scalar;
 mod scan;
 mod scatter;
 mod stores;
@@ -104,6 +105,7 @@ impl Counter {
 static DIAMOND: Counter = Counter::new("diamond");
 static LEAF: Counter = Counter::new("leaf");
 static VECTOR_PREFIX: Counter = Counter::new("vector_prefix");
+static SCALAR_PREFIX: Counter = Counter::new("scalar_prefix");
 static FILTER: Counter = Counter::new("filter");
 static ROW_SCAN: Counter = Counter::new("row_scan");
 static REPLACEMENTS: AtomicU64 = AtomicU64::new(0);
@@ -169,7 +171,7 @@ struct Slot {
 macro_rules! kernels {
     ($($name:ident($ty:ty) => $counter:ident($label:literal) $($option:ident)*;)*) => {
         $(static $counter: Counter = Counter::new($label);)*
-        static KERNEL_COUNTERS: &[&Counter] = &[$(&$counter,)* &DIAMOND, &LEAF, &ROW_SCAN, &FILTER, &VECTOR_PREFIX];
+        static KERNEL_COUNTERS: &[&Counter] = &[$(&$counter,)* &DIAMOND, &LEAF, &ROW_SCAN, &FILTER, &VECTOR_PREFIX, &SCALAR_PREFIX];
 
         enum Kernel {
             $($name($ty),)*

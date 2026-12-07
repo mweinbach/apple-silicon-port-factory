@@ -21,10 +21,10 @@ fn guest(assemble: impl FnOnce(&mut CodeAssembler)) -> u64 {
 }
 
 fn compare_budgets(ip: u64, initial: &Cpu, max: u32, bytes: Option<&mut [u8]>) {
-    compare_bursts(ip, initial, max, bytes, false);
+    compare_bursts(ip, initial, max, bytes, loops::TAG);
 }
 
-fn compare_bursts(ip: u64, initial: &Cpu, max: u32, mut bytes: Option<&mut [u8]>, prefix: bool) {
+fn compare_bursts(ip: u64, initial: &Cpu, max: u32, mut bytes: Option<&mut [u8]>, tag: u8) {
     let mut bc = Box::new(BlockCache::new());
     let slot = BlockCache::slot(ip);
     let (off, len) = unsafe { BlockCache::get(&mut *bc, ip, &mut 0) }
@@ -33,15 +33,18 @@ fn compare_bursts(ip: u64, initial: &Cpu, max: u32, mut bytes: Option<&mut [u8]>
     let epoch = bc.sync_fast_gen(loops::MODE_BIT);
     bc.index[slot].fast_gen = epoch;
     let ops = &bc.ops[off..off + len];
-    let (tag, id, minimum) = if prefix {
-        let count = loops::prefix::prepare(ops).unwrap();
-        (loops::VECTOR_TAG, count, u32::from(count) + 1)
-    } else {
-        (
-            loops::TAG,
-            bc.loops.prepare(ops, off as u32).unwrap(),
-            len as u32,
-        )
+    let (tag, id, minimum) = match tag {
+        loops::TAG => (tag, bc.loops.prepare(ops, off as u32).unwrap(), len as u32),
+        loops::VECTOR_TAG => {
+            let count = loops::prefix::prepare(ops).unwrap();
+            (tag, count, u32::from(count) + 1)
+        }
+        loops::scalar::FIRST => {
+            let (tag, writes) =
+                loops::scalar::prepare(&bc.ops, &mut bc.arm_tokens, off, len).unwrap();
+            (tag, writes, loops::scalar::count(tag) as u32 + 1)
+        }
+        _ => unreachable!(),
     };
     let saved = bytes.as_deref().map(<[u8]>::to_vec);
     let mut run = |enabled, budget| {
@@ -109,7 +112,79 @@ fn vector_register_prefix_preserves_flags_and_resumes_at_every_cut() {
     cpu.jx.ymm_dirty = u16::MAX;
     cpu.jx.lb_on = 1;
     cpu.cf = true;
-    compare_bursts(ip, &cpu, 112, None, true);
+    compare_bursts(ip, &cpu, 112, None, loops::VECTOR_TAG);
+}
+
+#[test]
+fn scalar_prefix_preserves_live_flags_and_overlapping_accesses_at_every_cut() {
+    let ip = guest(|a| {
+        let mut top = a.create_label();
+        a.set_label(&mut top).unwrap();
+        a.movzx(eax, byte_ptr(rdi + r9)).unwrap();
+        a.shl(eax, cl).unwrap();
+        a.xor(eax, r10d).unwrap();
+        a.mov(word_ptr(rdi + r9 + 1), ax).unwrap();
+        a.movsx(edx, word_ptr(rdi + r9)).unwrap();
+        a.not(edx).unwrap();
+        a.add(r10d, edx).unwrap();
+        a.shr(r10d, cl).unwrap();
+        a.adc(r11d, r10d).unwrap();
+        a.add(r9d, 1).unwrap();
+        a.cmp(r9d, 8).unwrap();
+        a.jne(top).unwrap();
+    });
+    let mut bytes = [0x96u8; 13];
+    for count in [0, 1, 15, 31, 32, 63, 64, 255] {
+        let mut cpu = Cpu::new_zeroed();
+        cpu.gpr[1] = count;
+        cpu.gpr[7] = bytes.as_mut_ptr() as u64 + 1;
+        cpu.gpr[10] = 0x9876_5432_8abc_def0;
+        cpu.jx.lb_on = 1;
+        cpu.cf = true;
+        compare_bursts(ip, &cpu, 99, Some(&mut bytes), loops::scalar::FIRST);
+    }
+}
+
+#[test]
+fn scalar_and_register_only_streams_never_reuse_the_other_modes_tokens() {
+    let ip = guest(|a| {
+        a.mov(eax, ecx).unwrap();
+        a.add(eax, edx).unwrap();
+        a.xor(eax, 51).unwrap();
+        a.sub(eax, 4).unwrap();
+        a.shl(eax, 3).unwrap();
+        a.movzx(r10d, byte_ptr(r8)).unwrap();
+        a.add(eax, r10d).unwrap();
+    });
+    let data = [24u8];
+    jit::force(2);
+    for (scalar, register) in [
+        (true, false),
+        (false, true),
+        (false, false),
+        (true, true),
+        (false, true),
+        (true, false),
+    ] {
+        fast::arm64::FORCE.with(|c| c.set(Some(register)));
+        fast::arm64::EXECUTED.with(|c| c.set(0));
+        loops::FORCE.with(|c| c.set(Some(scalar)));
+        loops::EXECUTED.with(|c| c.set(0));
+        let value = unsafe { emu_run(ip, [300, 9, data.as_ptr() as u64, 0, 0, 0, 0, 0]) };
+        assert_eq!(value, (((309 ^ 51) - 4) << 3) + 24);
+        assert_eq!(test_last_steps(), 8);
+        assert_eq!(
+            loops::EXECUTED.with(|c| c.get()),
+            if scalar { 7 } else { 0 }
+        );
+        assert_eq!(
+            fast::arm64::EXECUTED.with(|c| c.get()) > 0,
+            register && !scalar
+        );
+    }
+    fast::arm64::FORCE.with(|c| c.set(None));
+    loops::FORCE.with(|c| c.set(None));
+    jit::force(0);
 }
 
 #[test]
