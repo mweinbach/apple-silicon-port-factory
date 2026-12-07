@@ -300,3 +300,42 @@ fn renamed_shift_xor_chains_keep_temporary_values_and_discard_stale_sources() {
         }
     }
 }
+
+#[test]
+fn clear_low_bit_matches_zero_and_partial_population_counts() {
+    for wide in [true, false] {
+        let ops = assemble(|a| {
+            let mut top = a.create_label();
+            a.set_label(&mut top).unwrap();
+            if wide {
+                a.inc(r9d).unwrap();
+                a.lea(r8, ptr(rcx - 1)).unwrap();
+                a.and(rcx, r8).unwrap();
+            } else {
+                a.lea(r8d, ptr(rcx - 1)).unwrap();
+                a.add(r9w, 1).unwrap();
+                a.and(ecx, r8d).unwrap();
+            }
+            a.jne(top).unwrap();
+        });
+        assert!(matches!(Kernel::compile(&ops), Some(Kernel::Registers(_))));
+        for bits in [0, 1, 2, 1 << 31, 1 << 63, 0xff12_7890_369c_aa51, u64::MAX] {
+            let mut cpu = input();
+            cpu.gpr[1] = bits;
+            cpu.gpr[9] = u64::MAX - 3;
+            for limit in 0..=65 {
+                compare(&ops, &cpu, limit, &mut []);
+            }
+        }
+        for variant in 0..4 {
+            let mut bad = ops.clone();
+            match variant {
+                0 => bad[2].r1 = 1,
+                1 => bad[usize::from(wide)].disp = 1,
+                2 => bad[usize::from(!wide)].r0 = 1,
+                _ => bad[3].x = 5,
+            }
+            assert!(Kernel::compile(&bad).is_none());
+        }
+    }
+}

@@ -27,6 +27,7 @@ const _: () = {
 pub(super) struct Registers(Selected);
 
 enum Selected {
+    ClearLow(bits::ClearLow),
     Fused(bits::Bits),
     Encoded(Program),
 }
@@ -53,6 +54,9 @@ struct Encoder {
 
 impl Registers {
     pub(super) fn compile(body: &[FastOp], cc: u8) -> Option<Self> {
+        if let Some(clear) = bits::ClearLow::compile(body, cc) {
+            return Some(Self(Selected::ClearLow(clear)));
+        }
         let (test, arithmetic) = body.split_last()?;
         let count = Count::parse(test, cc)?;
         if let Some(fused) = bits::Bits::compile(arithmetic, count) {
@@ -63,6 +67,7 @@ impl Registers {
 
     pub(super) fn run(&self, cpu: &mut Cpu, limit: u32) -> u32 {
         match &self.0 {
+            Selected::ClearLow(k) => k.run(cpu, limit),
             Selected::Fused(k) => k.run(cpu, limit),
             Selected::Encoded(k) => k.run(cpu, limit),
         }

@@ -252,3 +252,70 @@ impl Stage {
         }
     }
 }
+
+// Count and clear the lowest set bit until the mask is zero. For an
+// unbroken run, the last live input is its highest set bit. A truncated
+// burst retains every uncleared bit and the exact last LEA destination.
+pub(super) struct ClearLow {
+    mask: u8,
+    width: u8,
+    temp: u8,
+    total: u8,
+    total_width: u8,
+}
+
+impl ClearLow {
+    pub(super) fn compile(body: &[FastOp], cc: u8) -> Option<Self> {
+        let [a, b, and] = body else {
+            return None;
+        };
+        let (sub, inc) = if a.kind == K_LEA { (a, b) } else { (b, a) };
+        if cc != 6
+            || and.kind != K_ALU_RR
+            || and.x != A_AND
+            || !matches!(and.w, 32 | 64)
+            || sub.kind != K_LEA
+            || sub.w != and.w
+            || sub.r0 != and.r1
+            || sub.base != and.r0
+            || sub.index != RNONE
+            || sub.disp != -1
+            || !matches!(inc.w, 8 | 16 | 32 | 64)
+            || !(inc.kind == K_INC_R || inc.kind == K_ALU_RI && inc.x == A_ADD && inc.imm == 1)
+            || !distinct(&[and.r0, and.r1, inc.r0])
+        {
+            return None;
+        }
+        Some(Self {
+            mask: and.r0,
+            width: and.w,
+            temp: sub.r0,
+            total: inc.r0,
+            total_width: inc.w,
+        })
+    }
+
+    pub(super) fn run(&self, cpu: &mut Cpu, limit: u32) -> u32 {
+        let mut v = cpu.rget(self.mask, self.width);
+        let all = v.count_ones().max(1);
+        let n = all.min(limit);
+        if n == all && v != 0 {
+            v = 1 << (63 - v.leading_zeros());
+        } else {
+            for _ in 1..n {
+                v &= v.wrapping_sub(1);
+            }
+        }
+        let last = v.wrapping_sub(1);
+        let result = v & last;
+        cpu.rset(
+            self.total,
+            self.total_width,
+            cpu.gpr[self.total as usize].wrapping_add(u64::from(n)),
+        );
+        cpu.rset(self.temp, self.width, last);
+        cpu.rset(self.mask, self.width, result);
+        cpu.update_flags_logic(result, u32::from(self.width));
+        n
+    }
+}
