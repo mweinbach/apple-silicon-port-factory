@@ -1,12 +1,15 @@
 """Fail-closed checks for the interpreter benchmark readers. No compiler or PE needed."""
 
 import argparse
+import json
 import math
 from pathlib import Path
 import struct
 import tempfile
 import unittest
+from unittest.mock import patch
 
+import compare_nojit
 from bench_nojit import MODES, comparison, digest, live_blocks, read_control, read_times
 from bench_pe_loops import TEST, add_binary_options, aggregate, parse, resolve_binary
 from bench_static_aot import audit, changed_entry, check_static
@@ -184,6 +187,57 @@ class CombinedReports(unittest.TestCase):
                 combine([a, (b, runs)])
         with self.assertRaises(RuntimeError):
             combine([a, a])
+
+
+class RunnerComparisons(unittest.TestCase):
+    def test_ratios_pair_the_same_round_before_combining_queries(self):
+        runs = [{"baseline": {"a": [a, a, 999], "b": [2]},
+                 "candidate": {"a": [c, c, 999], "b": [8]}}
+                for a, c in [(2, 1), (100, 25), (4, 3)]]
+        result = compare_nojit.paired(runs, ("a", "b"))
+        self.assertEqual(result["cases"]["a"], {"ratio": 0.5})
+        self.assertAlmostEqual(result["overall"]["ratio"], math.sqrt(2))
+        self.assertNotIn("median_interval_95", compare_nojit.summarize(range(5)))
+        self.assertEqual(compare_nojit.summarize(range(20))["median_interval_95"], [5, 14])
+
+    @patch("builtins.print")
+    def test_replay_alternates_runners_and_checks_the_saved_guest_and_both_audits(self, _print):
+        report, _ = CombinedReports.record("zstd", 2)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "guest").mkdir()
+            baseline, candidate, guest = root / "old", root / "new", root / "guest/loops.exe"
+            for file in (baseline, candidate, guest):
+                file.write_bytes(file.name.encode())
+            report["sha256"]["guest"] = digest(guest)
+            (root / "results.json").write_text(json.dumps(report))
+            names = cases("zstd")
+            (guest.parent / "control.txt").write_text("".join(f"{name} 123\n" for name in names))
+            fields = [1_000_000_000]
+            for n in range(2 * len(names)):
+                fields.extend([2 * n, 2 * n + 1, 123])
+            packet = "TIMING01" + "".join(f"{v:016X}" for v in fields) + "\n"
+            good = "loop-profile region_guest_ops=42\nloop-kernel scalar_prefix guest_ops=17\n"
+            with patch("compare_nojit.launch", return_value=packet + good) as launch:
+                result = compare_nojit.compare(root, baseline, candidate, 2, root)
+                self.assertEqual([call.args[0] for call in launch.call_args_list],
+                                 [baseline, candidate, baseline, candidate, candidate, baseline])
+                self.assertEqual([call.kwargs["audit"] for call in launch.call_args_list],
+                                 [True, True, False, False, False, False])
+                self.assertEqual(result["candidate_over_baseline"]["overall"]["ratio"], 1)
+                self.assertEqual(result["sha256"]["candidate"], digest(candidate))
+            for bad in (good * 2, good.replace("42", "41"), good.replace("17", "43")):
+                with patch("compare_nojit.launch", side_effect=[packet + good, packet + bad]):
+                    with self.assertRaises(RuntimeError):
+                        compare_nojit.compare(root, baseline, candidate, 2, root)
+            with patch("compare_nojit.launch", side_effect=[packet + good, packet + good, packet,
+                                                            packet[:-17] + "0000000000000000\n"]):
+                with self.assertRaisesRegex(RuntimeError, "expected"):
+                    compare_nojit.compare(root, baseline, candidate, 2, root)
+            guest.write_bytes(b"edited")
+            with patch("compare_nojit.launch") as launch, self.assertRaisesRegex(RuntimeError, "guest changed"):
+                compare_nojit.compare(root, baseline, candidate, 2, root)
+            launch.assert_not_called()
 
 
 class StaticReports(unittest.TestCase):

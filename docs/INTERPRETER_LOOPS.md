@@ -232,6 +232,22 @@ python3 -B tools/perf/bench_nojit.py --suite sqlite --oracle --elements 4096 \
   --sqlite-source /path/to/sqlite-amalgamation
 ```
 
+To compare interpreter changes, keep both release runners and use the same
+completed `bench_nojit` directory for each pair. The [comparison tool](../tools/perf/compare_nojit.py)
+checks the guest hash, the expected results and both builds’ guest instruction counts.
+It alternates which runner goes first and records both runner hashes. Each case uses
+the candidate process median divided by the baseline process median. Each round
+weights the cases equally using a geometric mean. A ratio of 0.80 means 20% less
+elapsed time. The report gives the median across rounds and, with at least six
+pairs, an order-statistic interval for that median. The nominal 95% coverage
+assumes independent rounds. Check the raw pairs for drift.
+
+```sh
+python3 -B tools/perf/compare_nojit.py --runs 20 \
+  --baseline-runner /path/to/previous/port-runner --runner "$bin/port-runner" \
+  /path/to/sqlite/run-* /path/to/zstd/run-*
+```
+
 [The PE timing tool](../tools/perf/bench_pe_loops.py) measures selected position-independent
 self-loops in an optimized test process. It excludes polling, simple counter-only loops,
 RIP-relative operands, segment overrides and loops longer than a single decoder block.

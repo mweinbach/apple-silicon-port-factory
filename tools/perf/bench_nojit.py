@@ -125,27 +125,32 @@ def launch(runner, guest, folder, mode, cache, *, prewarm=False, audit=False):
     return log
 
 
+def interpreter_coverage(log, mode, suite):
+    rows = re.findall(r"loop-profile region_guest_ops=(\d+)", log)
+    require(len(rows) == 1 and int(rows[0]) > 0, f"missing or duplicate {mode} step count")
+    steps = int(rows[0])
+    counters = re.findall(r"loop-kernel (\w+) guest_ops=(\d+)", log)
+    counts = dict(counters)
+    require(len(counters) == len(counts) and all(int(v) > 0 for v in counts.values()),
+            f"{mode}: invalid loop counters")
+    if mode == "loops" and suite == "assembly":
+        required = {"scan", "multiply", "table", "transfer", "reduction", "chase",
+                    "registers", "packed", "ring", "diamond", "leaf", "row_scan"}
+        require(required <= counts.keys(), f"missing kernels {required - counts.keys()}")
+    if mode != "loops":
+        require(not counts, f"unexpected interpreter kernels in {mode}")
+    executed = {k: int(v) for k, v in counts.items()}
+    require(sum(executed.values()) <= steps, "more loop ops than guest steps")
+    return {"steps": steps, "loop_ops": executed}
+
+
 def audit_modes(root, runner, guest, args, control):
     coverage = {}
     for mode in MODES:
         log = launch(runner, guest, root / f"audit-{mode}", mode, root / "cache", audit=True)
         read_times(log, args.iterations, args.samples, control, args.suite)
         if mode in ("fast", "prefix", "loops"):
-            row = re.search(r"loop-profile region_guest_ops=(\d+)", log)
-            require(row and int(row[1]) > 0, f"missing {mode} step count")
-            counters = re.findall(r"loop-kernel (\w+) guest_ops=(\d+)", log)
-            counts = dict(counters)
-            require(len(counters) == len(counts) and all(int(v) > 0 for v in counts.values()),
-                    f"{mode}: invalid loop counters")
-            if mode == "loops" and args.suite == "assembly":
-                required = {"scan", "multiply", "table", "transfer", "reduction", "chase",
-                            "registers", "packed", "ring", "diamond", "leaf", "row_scan"}
-                require(required <= counts.keys(), f"missing kernels {required - counts.keys()}")
-            if mode != "loops":
-                require(not counts, f"unexpected interpreter kernels in {mode}")
-            executed = {k: int(v) for k, v in counts.items()}
-            require(sum(executed.values()) <= int(row[1]), "more loop ops than guest steps")
-            coverage[mode] = {"steps": int(row[1]), "loop_ops": executed}
+            coverage[mode] = interpreter_coverage(log, mode, args.suite)
         else:
             row = re.search(r"guest instrs (\d+): aot (\d+) .*?runtime_jit (\d+) ", log)
             compiles = re.search(r"runtime_jit_compiles: (\d+) ", log)
