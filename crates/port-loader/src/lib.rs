@@ -220,6 +220,7 @@ struct Args {
     aot_to_o: Option<std::path::PathBuf>,
     out_path: Option<std::path::PathBuf>,
     static_platform: String,
+    static_exe_base: Option<usize>,
     aot_max_funcs: usize,
     aot_dir: Option<std::path::PathBuf>,
     aot_pcmap: bool,
@@ -259,6 +260,7 @@ fn usage() -> ! {
            --aot-to-o FILE.aot     convert an existing v5 .aot cache file into an ARM64 Mach-O .o (use with --out FILE.o)\n\
            --out PATH              output path for --aot-to-o\n\
            --static-platform PLAT  Mach-O platform for --emit-static-o / --aot-to-o: ios (default), ios-sim, macos\n\
+           --static-exe-base HEX   exact 64 KiB-aligned guest EXE base for --emit-static-o --static-platform macos\n\
            --aot-max-funcs N       cap discovered PE function roots per module during --prewarm-aot (0 = all)\n\
            --aot-dir DIR           override AOT block-cache directory ($PORT_AOT_DIR / $AW2_DLL_AOT_DIR)\n\
            --aot-pcmap             emit separate opt-in .pcmap sidecar files mapping native AOT PCs to guest ops ($PORT_AOT_PCMAP=1)\n\
@@ -356,6 +358,7 @@ fn try_parse_args_from<I: IntoIterator<Item = String>>(iter: I) -> anyhow::Resul
         aot_to_o: None,
         out_path: None,
         static_platform: "ios".into(),
+        static_exe_base: None,
         aot_max_funcs: 0,
         aot_dir: None,
         aot_pcmap: false,
@@ -455,6 +458,17 @@ fn try_parse_args_from<I: IntoIterator<Item = String>>(iter: I) -> anyhow::Resul
             "--static-platform" => {
                 a.static_platform = next_val(&mut it, "--static-platform")?;
             }
+            "--static-exe-base" => {
+                let raw = next_val(&mut it, "--static-exe-base")?;
+                let base = raw.strip_prefix("0x")
+                    .filter(|s| s.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .and_then(|s| usize::from_str_radix(s, 16).ok())
+                    .filter(|&b| (1usize << 32..1usize << 47).contains(&b) && b & 0xffff == 0)
+                    .ok_or_else(|| usage_err("--static-exe-base expects a 64 KiB-aligned 0x address in [4 GiB, 128 TiB)"))?;
+                if a.static_exe_base.replace(base).is_some() {
+                    return Err(usage_err("duplicate --static-exe-base"));
+                }
+            }
             "--aot-max-funcs" => {
                 let raw = next_val(&mut it, "--aot-max-funcs")?;
                 a.aot_max_funcs = raw
@@ -545,6 +559,12 @@ fn try_parse_args_from<I: IntoIterator<Item = String>>(iter: I) -> anyhow::Resul
             }
         }
     }
+    if a.static_exe_base.is_some()
+        && (a.emit_static_o.is_none() || a.aot_to_o.is_some()
+            || !matches!(a.static_platform.trim().to_ascii_lowercase().as_str(), "macos" | "darwin" | "osx"))
+    {
+        return Err(usage_err("--static-exe-base requires --emit-static-o with --static-platform macos"));
+    }
     #[cfg(target_os = "macos")]
     if a.verify_vulkan_package
         && (a.knobs
@@ -615,6 +635,12 @@ fn ensure_avx_env(args: &Args, probe_window: Option<(usize, usize)>) -> Option<l
                     ));
                 }
             }
+        } else if probe_base >= 0x1_7F00_0000
+            && probe_base.checked_add(probe_size).is_some_and(|end| end <= 1 << 47)
+        {
+            // A macOS layout above the usual low guest window doesn't
+            // compete with the main Mach-O slide. Do not retry host ASLR.
+            reserved = loader::ImageReservation::try_reserve(probe_base, probe_size).ok();
         }
     }
     #[cfg(target_arch = "x86_64")]
@@ -2016,7 +2042,8 @@ fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
         let pe_win = loader::peek_pe_preferred_window(&probe_pe_path);
         let probe_window = match pe_win {
             Some((pe_base, pe_size, false)) => {
-                let static_base = x86_runtime::emu::exec_mem::static_aot_preferred_base(&norm);
+                let static_base = args.static_exe_base
+                    .or_else(|| x86_runtime::emu::exec_mem::static_aot_preferred_base(&norm));
                 let aot_base = static_base
                     .or_else(|| x86_runtime::emu::aot_cached_preferred_base(&norm, pe_size));
                 let prewarm_exe = args.prewarm_aot || args.emit_static_o.is_some();
@@ -2368,7 +2395,11 @@ fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
         }
     }
     let t0 = std::time::Instant::now();
-    let exe = l.load_pe(&exe_host, &norm, exe_win.clone(), None)?;
+    let exe = if let Some(base) = args.static_exe_base {
+        l.load_static_exe(&exe_host, &norm, exe_win.clone(), base)?
+    } else {
+        l.load_pe(&exe_host, &norm, exe_win.clone(), None)?
+    };
     #[cfg(feature = "cli")]
     let load_elapsed_ms = t0.elapsed().as_millis() as u64;
     // fndb symbol tables for symbolize()/crash reports (background parse; skipped in offline prewarm).
@@ -2906,6 +2937,29 @@ mod tests {
         assert_eq!(b.aot_to_o, Some(std::path::PathBuf::from("/tmp/sample.aot")));
         assert_eq!(b.out_path, Some(std::path::PathBuf::from("/tmp/sample.aot.o")));
         assert_eq!(b.static_platform, "macos");
+    }
+
+    #[test]
+    fn static_exe_base_requires_explicit_macos_object_build() {
+        let parse = |args: &[&str]| try_parse_args_from(args.iter().map(|s| s.to_string()));
+        let build = ["--emit-static-o", "out", "--static-platform", "macos"];
+        let with = |value| parse(&[&build[..], &["--static-exe-base", value]].concat());
+        assert_eq!(with("0x8140000000").unwrap().static_exe_base, Some(0x81_4000_0000));
+        assert_eq!(parse(&build).unwrap().static_exe_base, None);
+        for bad in ["0", "0x", "0x10000", "0x100000001", "0x800000000000", "804000000", "0x+100000000"] {
+            assert!(with(bad).is_err(), "{bad}");
+        }
+        let option = ["--static-exe-base", "0x8140000000"];
+        for invalid in [
+            &[][..],
+            &["--emit-static-o", "out"],
+            &["--emit-static-o", "out", "--static-platform", "ios-sim"],
+            &["--aot-to-o", "input", "--static-platform", "macos"],
+            &["--emit-static-o", "out", "--static-platform", "macos", "--aot-to-o", "file"],
+            &["--emit-static-o", "out", "--static-platform", "macos", "--static-exe-base", "0x8140000000"],
+        ] {
+            assert!(parse(&[invalid, &option].concat()).is_err());
+        }
     }
 
     #[test]

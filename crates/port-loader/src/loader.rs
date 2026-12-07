@@ -509,6 +509,36 @@ enum Source {
     Builtin(String),
 }
 
+/// A preferred plugin address may be unavailable at run time. An explicit
+/// offline EXE layout must either be reproduced exactly or fail the build.
+#[derive(Clone, Copy)]
+enum Placement {
+    Preferred(Option<usize>),
+    StaticExe(usize),
+}
+
+fn validate_static_exe(pe: &Pe<'_>, base: usize, size: usize) -> Result<()> {
+    let h = &pe.headers;
+    if h.is_dll() {
+        bail!("--static-exe-base requires an EXE, not a DLL");
+    }
+    if base < 1 << 32 || base & 0xffff != 0 || size == 0
+        || base.checked_add(size).is_none_or(|end| end > 1 << 47)
+    {
+        bail!("invalid --static-exe-base image range 0x{base:x}+0x{size:x}");
+    }
+    if base as u64 != h.image_base {
+        if h.relocs_stripped() || h.dll_characteristics & IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE == 0 {
+            bail!("--static-exe-base requires a relocatable DYNAMIC_BASE executable");
+        }
+        let relocs = pe.relocations()?;
+        if relocs.is_empty() || relocs.iter().any(|r| r.kind != IMAGE_REL_BASED_DIR64) {
+            bail!("--static-exe-base requires a nonempty, exclusively DIR64 relocation table");
+        }
+    }
+    Ok(())
+}
+
 /// Internal search & mapping options threaded through `load_with_opts` / `load_pe_with_opts`.
 #[derive(Clone, Debug, Default)]
 struct LoadOptions {
@@ -1143,7 +1173,7 @@ impl Loader {
                     &p,
                     &norm,
                     win,
-                    x86_runtime::dll_native::pinned_base(&norm),
+                    Placement::Preferred(x86_runtime::dll_native::pinned_base(&norm)),
                     !opts.static_import && !opts.prewarm,
                     opts,
                 )
@@ -1334,7 +1364,11 @@ impl Loader {
     /// Map a PE image, relocate it, resolve its imports (recursively loading
     /// dependencies) and queue it for initialization.
     pub fn load_pe(&self, host: &Path, norm: &str, win_path: String, force_base: Option<usize>) -> Result<Arc<Module>> {
-        self.load_pe_with_opts(host, norm, win_path, force_base, false, &LoadOptions::default())
+        self.load_pe_with_opts(host, norm, win_path, Placement::Preferred(force_base), false, &LoadOptions::default())
+    }
+
+    pub(crate) fn load_static_exe(&self, host: &Path, norm: &str, win_path: String, base: usize) -> Result<Arc<Module>> {
+        self.load_pe_with_opts(host, norm, win_path, Placement::StaticExe(base), false, &LoadOptions::default())
     }
 
     /// Discover and map bundled x86-64 PE32+ plugins (`.dll`, `.pyd`, `.node`, `.ocx`)
@@ -1457,7 +1491,7 @@ impl Loader {
                 &host,
                 &norm,
                 win_path,
-                x86_runtime::dll_native::pinned_base(&norm),
+                Placement::Preferred(x86_runtime::dll_native::pinned_base(&norm)),
                 false,
                 &opts,
             ) {
@@ -1601,7 +1635,7 @@ impl Loader {
         host: &Path,
         norm: &str,
         win_path: String,
-        force_base: Option<usize>,
+        placement: Placement,
         strict_deps: bool,
         opts: &LoadOptions,
     ) -> Result<Arc<Module>> {
@@ -1638,13 +1672,22 @@ impl Loader {
             self.check_strict_deps(norm, &pe, &dep_opts, &mut seen)?;
         }
         let size = (h.size_of_image as usize + PAGE - 1) & !(PAGE - 1);
-        let pref = force_base
-            .or_else(|| x86_runtime::emu::exec_mem::static_aot_preferred_base(norm))
-            .or_else(|| x86_runtime::emu::aot_cached_preferred_base(norm, size))
-            .unwrap_or(h.image_base as usize);
+        let (pref, may_move) = match placement {
+            Placement::StaticExe(base) => {
+                validate_static_exe(&pe, base, size)?;
+                (base, false)
+            }
+            Placement::Preferred(force_base) => {
+                let pref = force_base
+                    .or_else(|| x86_runtime::emu::exec_mem::static_aot_preferred_base(norm))
+                    .or_else(|| x86_runtime::emu::aot_cached_preferred_base(norm, size))
+                    .unwrap_or(h.image_base as usize);
+                (pref, !h.relocs_stripped())
+            }
+        };
         let base = self
             .take_reserved_aot_slot(norm, pref, size)
-            .or_else(|| unsafe { map_image_memory(pref, size, !h.relocs_stripped()) })
+            .or_else(|| unsafe { map_image_memory(pref, size, may_move) })
             .ok_or_else(|| anyhow!("{norm}: cannot map 0x{size:x} bytes (preferred 0x{pref:x})"))?;
         let img = unsafe { std::slice::from_raw_parts_mut(base as *mut u8, size) };
         // Headers + sections.
@@ -3497,6 +3540,52 @@ plugin_dirs = ["plugins/py"]
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn static_exe_requires_a_complete_relocatable_image_and_exact_mapping() {
+        const BASE: u64 = 0x1_4000_0000;
+        const OPT: usize = 0x80 + 24;
+        const SIZE: usize = 0x4000;
+        // Select a free aligned destination independently of the host slide.
+        let (target, slot) = (0..64).find_map(|i| {
+            let addr = 0x81_4000_0000 + i * 0x10000;
+            ImageReservation::try_reserve(addr, SIZE).ok().map(|s| (addr, s))
+        }).expect("a free test image slot");
+        let mut img = build_synthetic_plugin_pe("app.exe", BASE, false, None, None, false);
+        let check = |data: &[u8], base| validate_static_exe(&Pe::parse(data).unwrap(), base, SIZE);
+        assert!(check(&img, BASE as usize).is_ok());
+        assert!(check(&img, target).is_err()); // No fixups yet.
+        let dir = OPT + 112 + IMAGE_DIRECTORY_ENTRY_BASERELOC * 8;
+        img[dir..dir + 4].copy_from_slice(&0x2540u32.to_le_bytes());
+        img[dir + 4..dir + 8].copy_from_slice(&12u32.to_le_bytes());
+        img[0x940..0x944].copy_from_slice(&0x3000u32.to_le_bytes());
+        img[0x944..0x948].copy_from_slice(&12u32.to_le_bytes());
+        img[0x948..0x94a].copy_from_slice(&0xa060u16.to_le_bytes());
+        img[0xa60..0xa68].copy_from_slice(&(BASE + 0x1000).to_le_bytes());
+        assert!(check(&img, target).is_ok());
+        for addr in [0, target + 1, 1 << 47, usize::MAX] {
+            assert!(check(&img, addr).is_err());
+        }
+        for (offset, byte) in [(0x80 + 23, 0x20), (0x80 + 22, 0x23), (OPT + 70, 0), (0x949, 0x30)] {
+            let mut invalid = img.clone();
+            invalid[offset] = byte;
+            assert!(check(&invalid, target).is_err(), "offset {offset:x}");
+        }
+        let root = std::env::temp_dir().join(format!("port-static-exe-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("app.exe");
+        std::fs::write(&file, img).unwrap();
+        let l = Loader::new_instance(
+            root.clone(), "C:\\Layout".into(), false, port_manifest::DllRoutingTable::default(), false,
+        );
+        let load = || l.load_static_exe(&file, "app.exe", "C:\\Layout\\app.exe".into(), target);
+        assert!(load().is_err(), "silently chose a different base");
+        l.adopt_aot_slot("app.exe", slot);
+        let m = load().unwrap();
+        assert_eq!(m.base, target);
+        assert_eq!(unsafe { std::ptr::read_unaligned((m.base + 0x3060) as *const u64) }, target as u64 + 0x1000);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
