@@ -187,11 +187,19 @@ macro_rules! extend {
         )
     };
 }
+macro_rules! base {
+    () => {
+        concat!(
+            "ldr {addr}, [{op}, #8]\n",
+            "ldr {tmp}, [{regs}, {s}, lsl #3]\nadd {addr}, {addr}, {tmp}\n"
+        )
+    };
+}
 macro_rules! address {
     () => {
         concat!(
-            "ldrh {tok:w}, [{op}, #30]\nldr {addr}, [{op}, #8]\n",
-            "ldr {tmp}, [{regs}, {s}, lsl #3]\nadd {addr}, {addr}, {tmp}\n",
+            "ldrh {tok:w}, [{op}, #30]\n",
+            base!(),
             "tbnz {tok:w}, #4, 7f\nand {s:w}, {tok:w}, #15\n",
             "lsr {tmp:w}, {tok:w}, #14\nldr {s}, [{regs}, {s}, lsl #3]\n",
             "lsl {s}, {s}, {tmp}\nadd {addr}, {addr}, {s}\n7:\n"
@@ -199,6 +207,9 @@ macro_rules! address {
     };
 }
 macro_rules! guard {
+    (base) => {
+        concat!(base!(), guard!(range))
+    };
     () => {
         concat!(address!(), guard!(range))
     };
@@ -240,9 +251,12 @@ macro_rules! ordered_load {
 // Keep the exact-width unaligned load and acquire fence off that path.
 macro_rules! load_row {
     ($mask:literal, $size:literal, $dst:literal) => {
+        load_row!($mask, $size, $dst, guard!())
+    };
+    ($mask:literal, $size:literal, $dst:literal, $guard:expr) => {
         concat!(
             row!(
-                guard!(),
+                $guard,
                 concat!("tst {addr}, #", $mask),
                 "b.ne 6f",
                 concat!("ldar", $size, " ", $dst, ", [{addr}]"),
@@ -264,9 +278,12 @@ macro_rules! load_row {
 // Aligned stores retain the atomic STLR path.
 macro_rules! ordered_store {
     ($mask:literal, $size:literal, $src:literal, $load:literal) => {
+        ordered_store!($mask, $size, $src, $load, guard!())
+    };
+    ($mask:literal, $size:literal, $src:literal, $load:literal, $guard:expr) => {
         concat!(
             row!(
-                guard!(),
+                $guard,
                 $load,
                 concat!("tst {addr}, #", $mask),
                 "b.ne 6f",
@@ -297,10 +314,7 @@ macro_rules! compare {
 // and overflow at every guest width. TEST compares (lhs & rhs) with zero.
 // Keep the raw snapshots untouched for later CMOVs and exit flag recovery.
 macro_rules! compare_cc {
-    (word) => {
-        "cmp {pa:w}, {pb:w}"
-    };
-    (general) => {
+    () => {
         concat!(
             "ldrb {tmp:w}, [{pending}, #26]\nneg {tmp:w}, {tmp:w}\n",
             "lsl {addr}, {pa}, {tmp}\nlsl {target}, {pb}, {tmp}\n",
@@ -312,11 +326,11 @@ macro_rules! compare_cc {
     };
 }
 macro_rules! select_cc {
-    ($w:ident, $cc:literal) => {
+    ($cc:literal) => {
         row!(
             // Normalize before loading the source into the same scratch
             // register. Ordinary LDRs preserve the condition flags.
-            compare_cc!($w),
+            compare_cc!(),
             "ldr {tmp}, [{regs}, {s}, lsl #3]",
             "ldr {v}, [{regs}, {d}, lsl #3]",
             "tbnz {tok:w}, #7, 6f",
@@ -336,22 +350,22 @@ macro_rules! select_cc {
 // Subtraction inverts the sense of carry compared with x86. Parity is
 // excluded when encoding. The operand snapshots survive consecutive CMOVs.
 macro_rules! conditions {
-    ($w:ident) => {
+    () => {
         concat!(
-            select_cc!($w, "vs"),
-            select_cc!($w, "vc"),
-            select_cc!($w, "lo"),
-            select_cc!($w, "hs"),
-            select_cc!($w, "eq"),
-            select_cc!($w, "ne"),
-            select_cc!($w, "ls"),
-            select_cc!($w, "hi"),
-            select_cc!($w, "mi"),
-            select_cc!($w, "pl"),
-            select_cc!($w, "lt"),
-            select_cc!($w, "ge"),
-            select_cc!($w, "le"),
-            select_cc!($w, "gt")
+            select_cc!("vs"),
+            select_cc!("vc"),
+            select_cc!("lo"),
+            select_cc!("hs"),
+            select_cc!("eq"),
+            select_cc!("ne"),
+            select_cc!("ls"),
+            select_cc!("hi"),
+            select_cc!("mi"),
+            select_cc!("pl"),
+            select_cc!("lt"),
+            select_cc!("ge"),
+            select_cc!("le"),
+            select_cc!("gt")
         )
     };
 }
@@ -461,8 +475,23 @@ pub(super) unsafe fn run(
             row!("tbnz {tok:w}, #7, 136f", ordered_load!(1, "h", "{v:w}"), "sxth {v}, {v:w}", put!()),
             row!("tbnz {tok:w}, #7, 61f", "ldr {v}, [{regs}, {s}, lsl #3]", "sxtw {v}, {v:w}", put!()),
             row!(ordered_load!(3, "", "{v:w}"), "sxtw {v}, {v:w}", put!()),
-            // 96..123. CMOV following a proved CMP, SUB or TEST.
-            conditions!(word), conditions!(general),
+            // 96..109. Base + displacement, with no index or scale to decode.
+            row!(base!(), "mov {v:w}, {addr:w}", put!()),
+            row!(base!(), "str {addr}, [{regs}, {d}, lsl #3]"),
+            row!(guard!(base), "ldarb {v:w}, [{addr}]", put!()),
+            load_row!(1, "h", "{v:w}", guard!(base)),
+            load_row!(3, "", "{v:w}", guard!(base)),
+            load_row!(7, "", "{v}", guard!(base)),
+            row!(guard!(base), "ldr {v}, [{regs}, {d}, lsl #3]", "stlrb {v:w}, [{addr}]"),
+            ordered_store!(1, "h", "{v:w}", "ldr {v}, [{regs}, {d}, lsl #3]", guard!(base)),
+            ordered_store!(3, "", "{v:w}", "ldr {v}, [{regs}, {d}, lsl #3]", guard!(base)),
+            ordered_store!(7, "", "{v}", "ldr {v}, [{regs}, {d}, lsl #3]", guard!(base)),
+            row!(guard!(base), ordered_load!(checked, 3, "", "{v:w}"), "sxtw {v}, {v:w}", put!()),
+            row!(guard!(base), "ldarb {pa:w}, [{addr}]", ri!(), "mov {pending}, {op}"),
+            row!(guard!(base), "tst {addr}, #3", "b.ne 9f", "ldar {pa:w}, [{addr}]", ri!(), "mov {pending}, {op}"),
+            row!(guard!(base), "tst {addr}, #7", "b.ne 9f", "ldar {pa}, [{addr}]", ri!(), "mov {pending}, {op}"),
+            // 110..123. CMOV following a proved CMP, SUB or TEST.
+            conditions!(),
             // 124..127. Unlocked ADD with a register source.
             read_lhs!(memory_rhs!(), "add {v}, {pa}, {pb}\nstlr"),
             // Keep every short test-bit branch on the same side of the
@@ -606,7 +635,7 @@ pub(super) unsafe fn run(
             select!(),
             // ADC/SBB reg,0 after a proved compare. Decode the input
             // carry before either saved operand can be overwritten.
-            "80:", compare_cc!(general),
+            "80:", compare_cc!(),
             "cset {pb}, lo",
             "ldr {pa}, [{regs}, {d}, lsl #3]",
             "mov {pending}, {op}",
@@ -651,7 +680,7 @@ pub(super) unsafe fn run(
             // SETcc uses the same condition table as a chain transfer.
             // The source nibble is cc - 1. Leave the saved operands intact
             // for a second consumer and use the ordinary partial-write path.
-            "89:", compare_cc!(general), "mrs {tmp}, nzcv",
+            "89:", compare_cc!(), "mrs {tmp}, nzcv",
             "ldrh {v:w}, [{conditions}, {s}, lsl #1]", "lsr {tmp}, {tmp}, #28",
             "lsr {v:w}, {v:w}, {tmp:w}", "and {v:w}, {v:w}, #1", "b 40b",
             "9:",

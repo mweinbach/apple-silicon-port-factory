@@ -278,6 +278,53 @@ fn scalar_native_dispatch_covers_every_row_and_live_flag_producer() {
 }
 
 #[test]
+fn scalar_base_displacements_keep_indexed_and_unaligned_accesses_distinct() {
+    let mut words = [0x8822_e318_15b5_daf1_u64; 6];
+    let mut cpu = input();
+    let mut ops = assemble(|a| {
+        a.mov(r10, qword_ptr(rsi - 8)).unwrap();
+        a.mov(dword_ptr(rsi - 4), r10d).unwrap();
+        a.movsxd(r9, dword_ptr(rsi - 4)).unwrap();
+        a.movzx(ecx, byte_ptr(rsi - 3)).unwrap();
+        a.lea(rax, ptr(rsi - 7)).unwrap();
+        a.test(byte_ptr(rsi - 3), 0x80).unwrap();
+        a.adc(ebx, ecx).unwrap();
+    });
+    for indexed in [false, true] {
+        for (i, op) in ops[..6].iter_mut().enumerate() {
+            let disp = [-8, -4, -4, -3, -7, -3][i];
+            if indexed {
+                op.index = 7;
+                op.x = (op.x & 63) | (2 << 6);
+                op.disp = disp - 4;
+            } else {
+                op.index = RNONE;
+                op.disp = disp;
+            }
+        }
+        let mut tokens = Box::default();
+        scalar::prepare(&ops, &mut tokens, 0, ops.len()).unwrap();
+        let ids: Vec<_> = tokens[..6].iter().map(|t| t & 127).collect();
+        assert_eq!(
+            ids,
+            if indexed {
+                [45, 48, 95, 42, 41, 82]
+            } else {
+                [101, 104, 106, 98, 97, 107]
+            }
+        );
+        cpu.gpr[7] = 1;
+        for skew in 0..16 {
+            cpu.jx.lb_on = (skew & 1) as u8;
+            cpu.gpr[6] = words.as_mut_ptr() as u64 + 16 + skew;
+            check(&ops, &cpu, 6, &mut words);
+        }
+        cpu.gpr[6] = 7;
+        check(&ops, &cpu, 0, &mut words);
+    }
+}
+
+#[test]
 fn scalar_partial_guards_retain_conditional_widths_and_high_byte_sources() {
     let ops = assemble(|a| {
         a.cmp(rax, rbx).unwrap();

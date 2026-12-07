@@ -44,35 +44,24 @@ fn writes_register(op: &FastOp) -> bool {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Comparison {
-    None,
-    Sub32,
-    General,
-}
-
 /// CMOV and SETcc can use saved operands only while the last producer is
 /// known. Nothing after a variable shift can depend on this proof because
 /// a zero shift preserves whichever flags were previously live.
-fn comparison(op: &FastOp, previous: Comparison) -> Comparison {
+fn comparison(op: &FastOp, previous: bool) -> bool {
     match op.kind {
         K_ALU_RR | K_ALU_RI | K_ALU_RM | K_ALU_MI | K_ALU_MR
             if matches!(op.x & 63, A_CMP | A_SUB | A_TEST) && matches!(op.w, 8 | 16 | 32 | 64) =>
         {
-            if op.w == 32 && op.x & 63 != A_TEST {
-                Comparison::Sub32
-            } else {
-                Comparison::General
-            }
+            true
         }
         K_ALU_RR | K_ALU_RI | K_ALU_RM | K_ALU_MI | K_ALU_MR | K_SHIFT_RI | K_SHIFT_RCL
         | K_MUL1_R | K_NEG_R | K_BSR_RR | K_BSF_RR | K_TZCNT_RR | K_LZCNT_RR | K_IMUL_RR
-        | K_IMUL_RRI | K_BT_RR | K_BT_RI => Comparison::None,
+        | K_IMUL_RRI | K_BT_RR | K_BT_RI => false,
         _ => previous,
     }
 }
 
-fn encode(op: &FastOp, compare: Comparison) -> Option<(u16, u16)> {
+fn encode(op: &FastOp, compare: bool) -> Option<(u16, u16)> {
     let sub = op.x & 63;
     let wide = u8::from(op.w == 64);
     let mut dst = op.r0;
@@ -87,12 +76,7 @@ fn encode(op: &FastOp, compare: Comparison) -> Option<(u16, u16)> {
             src = 0;
             93 | VARIANT
         }
-        K_SETCC_R
-            if compare != Comparison::None
-                && matches!(op.x, 1..=10 | 13..=16)
-                && op.w == 8
-                && writable(dst) =>
-        {
+        K_SETCC_R if compare && matches!(op.x, 1..=10 | 13..=16) && op.w == 8 && writable(dst) => {
             src = sub - 1;
             33 | VARIANT
         }
@@ -150,7 +134,7 @@ fn encode(op: &FastOp, compare: Comparison) -> Option<(u16, u16)> {
         _ if !writable(dst) || !matches!(op.w, 32 | 64) => return None,
         K_ALU_RR if sub < A_CMP => 8 * wide + sub,
         K_MOV_RR => 8 * wide + 5,
-        K_ALU_RI if compare != Comparison::None && matches!(sub, A_ADC | A_SBB) && op.imm == 0 => {
+        K_ALU_RI if compare && matches!(sub, A_ADC | A_SBB) && op.imm == 0 => {
             // The source nibble describes width and add vs subtract. The
             // handler snapshots the original carry as the second operand.
             src = wide | (u8::from(sub == A_SBB) << 1);
@@ -198,13 +182,13 @@ fn encode(op: &FastOp, compare: Comparison) -> Option<(u16, u16)> {
         K_MOVSX_RM if sub == 32 && wide != 0 => 95,
         // A 32-bit conditional move always zero-extends the result and
         // updates last_bits, including when the condition is false.
-        K_CMOV_RR if compare != Comparison::None => {
+        K_CMOV_RR if compare => {
             let cc = match sub {
                 1..=10 => sub - 1,
                 13..=16 => sub - 3,
                 _ => return None,
             };
-            (96 + u8::from(compare == Comparison::General) * 14 + cc) | (wide << 7)
+            (110 + cc) | (wide << 7)
         }
         _ => return None,
     };
@@ -225,6 +209,21 @@ fn encode(op: &FastOp, compare: Comparison) -> Option<(u16, u16)> {
     if dst >= 16 || src >= 16 {
         return None;
     }
+    // The scalar stream already validated the base register. Give the
+    // common base + displacement forms their own rows. Keep indexed,
+    // IP-relative and high-byte variants on their original handlers.
+    let id = if op.index == RNONE && op.base < RNONE {
+        match id {
+            MEMORY..=49 => 96 + (id - MEMORY),
+            95 => 106, // MOVSXD
+            82 => 107, // byte memory-immediate CMP or TEST
+            84 => 108, // dword
+            85 => 109, // qword
+            _ => id,
+        }
+    } else {
+        id
+    };
     let token = u16::from_le_bytes([id, dst | (src << 4)]);
     let mask = if !writes {
         0
@@ -264,7 +263,7 @@ pub(in crate::emu) fn prepare(
     let block = &arena[off..off + len];
     let mut mask = 0;
     let mut n = 0;
-    let mut compare = Comparison::None;
+    let mut compare = false;
     let mut rows = [0; BLK_MAX_INSNS];
     let mut stack_start = 0;
     for pair in block.windows(2) {
