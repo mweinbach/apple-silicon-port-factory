@@ -971,8 +971,11 @@ impl Tr<'_> {
             self.flush_ymm_dirty_mask(se.ymm_dirty_pending);
             self.flush_x87_top_for_exit(se.x87_top_known, se.x87_top_dirty, se.x87_sw_top_dirty);
             if self.bud_dec {
-                debug_assert!(n - se.k <= self.budget_len);
-                self.a.addsub_ri(true, false, false, XBUD, XBUD, (8 * (n - se.k)) as u32, false);
+                // Light accounting only debited the last block of a joined
+                // region. A guard in a forward predecessor refunds that entire
+                // debit, never the uncharged slots between it and the tail.
+                let refund = (n - se.k).min(self.budget_len);
+                self.a.addsub_ri(true, false, false, XBUD, XBUD, (8 * refund) as u32, false);
             }
             self.exit_side(self.ops[se.k].ip);
             (self.fs, self.lb, self.pf) = saved;

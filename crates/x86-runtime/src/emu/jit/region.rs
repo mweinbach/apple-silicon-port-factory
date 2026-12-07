@@ -71,6 +71,26 @@ fn pure_body(p: &Prep) -> bool {
         && p.ops[..p.k - 1].iter().all(pure)
 }
 
+/// A load in the original predecessor stays at its exact slot, with all
+/// preceding writes observable at a side exit. Loads still end a simplification
+/// run. A cloned successor must be register-only.
+fn predecessor_op(op: &FastOp) -> bool {
+    use fast::*;
+    if pure(op) {
+        return true;
+    }
+    if !matches!(op.w, 32 | 64) || op.r0 >= 16 || op.r0 == 4 || op.base > RNONE || op.index > RNONE
+    {
+        return false;
+    }
+    match op.kind {
+        K_MOV_RM => true,
+        K_MOVZX_RM => matches!(op.x & 63, 8 | 16),
+        K_MOVSX_RM => matches!(op.x & 63, 8 | 16 | 32),
+        _ => false,
+    }
+}
+
 fn end_ip(p: &Prep) -> Option<u64> {
     let end = p.ops[p.k - 1];
     end.ip.checked_add(end.len as u64)
@@ -89,7 +109,7 @@ unsafe fn join(
         || p.host
         || p.target_host
         || !matches!(p.term, Term::Jmp(_))
-        || !pure_body(p)
+        || !p.ops[..p.k - 1].iter().all(predecessor_op)
     {
         return;
     }
@@ -690,6 +710,41 @@ mod tests {
             ], // memory fence
         ] {
             assert_eq!(build(code, 1024, true).1.branches, 0, "{code:x?}");
+        }
+    }
+
+    #[test]
+    fn guarded_loads_can_precede_a_join_but_still_fence_values() {
+        for load in [
+            &[0x8b, 0x01][..],   // mov eax,[rcx]
+            &[0x0f, 0xb6, 0x01], // movzx eax,byte [rcx]
+            &[0x48, 0x63, 0x01], // movsxd rax,dword [rcx]
+        ] {
+            let mut code = vec![0xb8, 42, 0, 0, 0];
+            code.extend(load);
+            code.extend([0xeb, 1, 0xcc, 0x85, 0xc0, 0x74, 1, 0xc3, 0xc3]);
+            let (p, stats) = build(&code, 1024, true);
+            // No work disappears in this tail. Both the cost model and the
+            // memory fence must hold even when EAX was a known constant.
+            assert_eq!((stats.joins, stats.branches), (0, 0));
+            assert!(!pure(&p.ops[1]) && predecessor_op(&p.ops[1]));
+            assert_eq!(p.ops[0].kind, K_MOV_RI);
+            code.truncate(5 + load.len());
+            code.extend([0xeb, 1, 0xcc, 0x89, 0xc2, 0xeb, 1, 0xcc, 0xcc]);
+            let (p, stats) = build(&code, 1024, true);
+            assert_eq!((stats.joins, stats.folded), (1, 0));
+            assert_eq!(p.ops[3].kind, K_MOV_RR);
+        }
+        for op in [
+            &[0x89, 0x01][..],   // store
+            &[0x8b, 0x21],       // mov esp,[rcx]
+            &[0x66, 0x8b, 0x01], // partial register
+            &[0x65, 0x8b, 0x01], // GS
+            &[0x67, 0x8b, 0x01], // address override
+        ] {
+            let mut code = op.to_vec();
+            code.extend([0xeb, 1, 0xcc, 0x89, 0xc2, 0xeb, 1, 0xcc, 0xcc]);
+            assert_eq!(build(&code, 1024, true).1.joins, 0, "{code:x?}");
         }
     }
 

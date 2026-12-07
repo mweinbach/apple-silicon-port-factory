@@ -319,8 +319,8 @@ unsafe fn aot_translate_rec(
     let st = aot_stub_addrs(vbase, offs);
     let ops = &p.ops[..p.k];
     let mut tr = new_tr(Asm::new(scratch.as_mut_ptr(), vaddr, cap), ops, &p, &st, true, tr_scratch);
-    // Light accounting only charged the final block before joining. Earlier
-    // operations cannot side-exit. Full accounting charges every original slot.
+    // Light accounting only charged the final block before joining. A guard in
+    // an earlier block refunds that entire charge. Full accounting charges all slots.
     if opt.joins != 0 && budget_light_enabled() {
         tr.budget_len -= usize::from(opt.forward_slots);
     }

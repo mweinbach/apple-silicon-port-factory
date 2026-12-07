@@ -789,6 +789,78 @@ fn joined_aot_budget_exits_match_unmodified_blocks() {
     }
 }
 
+/// A failed load in a predecessor must refund the unexecuted part of the
+/// region. Light budgets charge none of the forward predecessor slots.
+#[test]
+fn joined_aot_load_guards_refund_only_charged_slots() {
+    let bytes = [
+        0x41, 0x8b, 0x10,       // mov edx, [r8]
+        0x41, 0x0f, 0xb6, 0x19, // movzx ebx, byte ptr [r9]
+        0x01, 0xd0,             // add eax, edx
+        0x01, 0xd8,             // add eax, ebx
+        0xba, 12, 0, 0, 0,     // mov edx, 12
+        0x83, 0xc2, 9,          // add edx, 9
+        0xeb, 1, 0xcc,          // jmp tail / int3
+        0x01, 0xd0,             // tail: add eax, edx
+        0x83, 0xe9, 1,          // sub ecx, 1
+        0x75, 0xe3, 0xcc,       // jne entry / int3
+    ];
+    let ptr = arena_alloc(0x1000, 64);
+    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len()) };
+    let data = arena_alloc(16, 8);
+    unsafe { core::ptr::write_unaligned(data.add(1).cast::<u32>(), 7) };
+    let ip = ptr as u64;
+    let ips = [ip, ip + 22];
+    let text = [(ptr as usize, ptr as usize + 0x1000)];
+    for light in [false, true] {
+        for memchk in [0, 15] {
+            let build = |enabled| {
+                jit::test_set_knobs(jit::TestKnobs {
+                    aot_opt: Some(enabled), budget_be: Some(true), budget_light: Some(light),
+                    memchk: Some(memchk), hw_range: Some(false), ..KNOBS_DEFAULT
+                });
+                let mut batch = unsafe { aot::VerifyAotBatch::build_for_text(&ips, 1, &text) }.unwrap();
+                jit::test_set_knobs(KNOBS_DEFAULT);
+                assert_eq!(batch.guest_count(ip), Some(if enabled { 10 } else { 7 }));
+                assert!(unsafe { batch.apply_intra_links() }.0 >= 2);
+                batch
+            };
+            let baseline = build(false);
+            let optimized = build(true);
+            let mut bc = Box::new(BlockCache::new());
+            let mut cache = jit::JitCache::new();
+            for failed in [None, Some(0), Some(1)] {
+                let mut run = |batch: &aot::VerifyAotBatch, budget| {
+                    let (enter, code) = batch.block_entry(ip).unwrap();
+                    let mut cpu = Cpu::new_zeroed();
+                    cpu.rip = ip;
+                    cpu.gpr[1] = 3;
+                    cpu.gpr[2] = 123;
+                    cpu.gpr[8] = if failed == Some(0) { 3 } else { data as u64 + 1 };
+                    cpu.gpr[9] = if failed == Some(1) { 5 } else { data as u64 + 1 };
+                    cpu.cf = true;
+                    let result = unsafe {
+                        cache.run_code_for_verify(&mut cpu, &mut *bc, Some(enter), code, budget)
+                    };
+                    (result, cpu.rip, cpu.gpr, cpu.rflags(), cpu.last_bits)
+                };
+                for budget in 0..=31 {
+                    let original = run(&baseline, budget);
+                    let actual = run(&optimized, budget);
+                    assert_eq!(actual, original, "light={light} memchk={memchk} failed={failed:?} budget={budget}");
+                    if let Some(slot) = failed {
+                        assert_eq!(actual.0, (jit::EXIT_SIDE, if light { 0 } else { slot }));
+                        assert_eq!(actual.1, ip + if slot == 0 { 0 } else { 3 });
+                        assert_eq!(actual.2[2], if slot == 0 { 123 } else { 7 });
+                    } else if budget >= 30 {
+                        assert_eq!((actual.1, actual.2[0]), (ip + 29, (7 + 7 + 21) * 3));
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Build and link before timing. Alternate the order of samples.
 #[test]
 #[ignore = "release-mode linked AOT execution diagnostic"]
