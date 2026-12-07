@@ -1,9 +1,13 @@
 //! Stitch a decoded table loop to its bit-buffer reloads. Each incoming
 //! branch tests one low word. The two paths count low or high zeros and
 //! converge on the very same cursor update, possibly in different blocks.
-//! All paths, including untaken arms, must be stamped in this burst.
+//! A converged diamond proves both paths. The guarded form leaves the
+//! unproved arm at its own branch and only follows stamped high words.
 
 use super::*;
+
+mod guarded;
+use guarded::Guarded;
 
 #[derive(Clone, Copy, Default)]
 struct Witness {
@@ -36,10 +40,24 @@ struct Assignment {
 }
 
 #[derive(Default)]
-pub(super) struct Cycle {
+struct Proof {
     // One count block and at most one continuation on each arm.
     witnesses: [Witness; LANES * 4],
     used: usize,
+}
+
+pub(super) struct Cycle {
+    proof: Proof,
+    refill: RefillPlan,
+}
+
+enum RefillPlan {
+    Diamond(Diamond),
+    Guarded(Guarded),
+}
+
+#[derive(Default)]
+struct Diamond {
     lanes: [Refill; LANES],
     len: usize,
     setup: [Assignment; 12],
@@ -56,9 +74,12 @@ fn self_test(op: &FastOp) -> bool {
         && op.r0 == op.r1
 }
 
-impl Cycle {
+impl Proof {
     fn block<'a>(&mut self, blocks: &Blocks<'a>, ip: u64) -> Option<(usize, &'a [FastOp])> {
         let (slot, ops) = blocks.get(ip)?;
+        if ops.len() > BLK_MAX_INSNS {
+            return None;
+        }
         *self.witnesses.get_mut(self.used)? = Witness {
             ip,
             off: blocks.index[slot].off,
@@ -125,7 +146,9 @@ impl Cycle {
         }
         Some((path, remainder))
     }
+}
 
+impl Diamond {
     fn moves(&mut self, ops: &[FastOp], before_load: Option<Refill>) -> Option<()> {
         for op in ops {
             if op.w != 64 || !writable(op.r0) {
@@ -161,7 +184,8 @@ impl Cycle {
     }
 
     #[cold]
-    pub(super) fn compile<'a>(
+    fn compile<'a>(
+        proof: &mut Proof,
         blocks: &Blocks<'a>,
         head: u64,
         mut test: &'a FastOp,
@@ -173,8 +197,8 @@ impl Cycle {
                 return None;
             }
             let source = test.r0;
-            let (low, body) = result.arm(blocks, branch, source, false)?;
-            let (high, other) = result.arm(blocks, branch, source, true)?;
+            let (low, body) = proof.arm(blocks, branch, source, false)?;
+            let (high, other) = proof.arm(blocks, branch, source, true)?;
             if body != other {
                 return None;
             }
@@ -309,7 +333,6 @@ impl Cycle {
                     cpu.rset(1, 32, u64::from(count));
                     cpu.rset(lane.source, 64, ptr);
                     cpu.update_flags_sub(old, delta, 64);
-                    *steps -= 5;
                     return Err(5);
                 }
             } else {
@@ -327,47 +350,74 @@ impl Cycle {
         cpu.cmp_or_test(A_CMP, cpu.gpr[self.test.r0 as usize], rhs, 64);
         Ok(())
     }
+}
+impl Cycle {
+    pub(super) fn valid(&self, blocks: &Blocks<'_>) -> bool {
+        self.proof.valid(blocks)
+    }
+
+    #[cold]
+    pub(super) fn compile<'a>(
+        plan: &Plan,
+        blocks: &Blocks<'a>,
+        head: u64,
+        test: &'a FastOp,
+        branch: &'a FastOp,
+    ) -> Option<Self> {
+        let mut proof = Proof::default();
+        let refill = match plan {
+            Plan::Fixed(_) => {
+                RefillPlan::Diamond(Diamond::compile(&mut proof, blocks, head, test, branch)?)
+            }
+            Plan::Projected(_) => {
+                RefillPlan::Guarded(Guarded::compile(&mut proof, blocks, head, test, branch)?)
+            }
+        };
+        Some(Self { proof, refill })
+    }
 
     #[inline(never)]
     pub(super) unsafe fn run(
         &self,
         cpu: &mut Cpu,
-        recipe: &Recipe,
+        plan: &Plan,
+        parts: &[&[FastOp]],
         full: u32,
-        inner: u32,
         slot: usize,
         budget: u32,
     ) -> Option<Progress> {
-        // Reserve the more expensive arm at every fork, but charge the
-        // actual path only. The outer interpreter owns the final Jcc.
-        let mut steps = 0;
-        let mut links = 0;
-        let mut tail = slot;
-        let mut left = 0;
-        while budget - steps >= full + self.max_steps + u32::from(steps != 0) {
-            let result = match recipe.count {
-                1 => unsafe { recipe.execute::<1>(cpu) },
-                2 => unsafe { recipe.execute::<2>(cpu) },
-                3 => unsafe { recipe.execute::<3>(cpu) },
-                4 => unsafe { recipe.execute::<4>(cpu) },
-                _ => None,
-            };
-            if result.is_none() {
+        let (max_steps, cc) = match &self.refill {
+            RefillPlan::Diamond(d) => (d.max_steps, d.latch.x),
+            RefillPlan::Guarded(g) => (g.cost, g.cc),
+        };
+        // Reserve a complete pass, including the most expensive arm at
+        // each fork. Charge each Jcc only when its successor can run.
+        let (mut steps, mut links, mut tail, mut left) = (0, 0, slot, 0);
+        while budget - steps >= full + max_steps + u32::from(steps != 0) {
+            if unsafe { plan.execute(cpu, parts) }.is_none() {
                 break;
             }
-            links += inner + u32::from(steps > 0);
+            links += (parts.len() - 1) as u32 + u32::from(steps != 0);
             steps += full - u32::from(steps == 0);
             tail = slot;
-            if let Err(remaining) = unsafe { self.advance(cpu, &mut steps, &mut links, &mut tail) }
-            {
+            let result = unsafe {
+                match &self.refill {
+                    RefillPlan::Diamond(d) => d.advance(cpu, &mut steps, &mut links, &mut tail),
+                    RefillPlan::Guarded(g) => g.advance(cpu, &mut steps, &mut links, &mut tail),
+                }
+            };
+            if let Err(remaining) = result {
+                // advance counted the full block, excluding its final
+                // branch. Remove exactly the suffix still to execute.
+                steps -= remaining as u32;
                 left = remaining;
                 break;
             }
-            if cpu.eval_cc_u8(self.latch.x) {
+            if cpu.eval_cc_u8(cc) {
                 break;
             }
         }
-        (steps > 0).then(|| {
+        (steps != 0).then(|| {
             progress(
                 &STREAMS,
                 steps,

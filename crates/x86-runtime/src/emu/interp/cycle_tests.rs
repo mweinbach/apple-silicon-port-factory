@@ -2,6 +2,9 @@
 //! diamond, a frame spill, a register cursor and the loop's exit test.
 use super::*;
 
+#[path = "guarded_tests.rs"]
+mod guarded_tests;
+
 fn cycle() -> (Box<BlockCache>, Vec<usize>, u32, u32) {
     let begin = guest(|a| {
         a.set_prefer_short_branch(false);
@@ -61,6 +64,10 @@ fn cycle() -> (Box<BlockCache>, Vec<usize>, u32, u32) {
         a.jmp(latch).unwrap();
         a.set_label(&mut exit).unwrap();
     });
+    warm_cycle(begin)
+}
+
+fn warm_cycle(begin: u64) -> (Box<BlockCache>, Vec<usize>, u32, u32) {
     let head = {
         let mut bc = Box::new(BlockCache::new());
         let (off, len) = unsafe { BlockCache::get(&mut *bc, begin, &mut 0) }

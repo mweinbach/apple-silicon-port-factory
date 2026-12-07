@@ -218,6 +218,22 @@ enum Plan {
 }
 
 impl Plan {
+    #[inline(always)]
+    unsafe fn execute(&self, cpu: &mut Cpu, parts: &[&[FastOp]]) -> Option<()> {
+        unsafe {
+            match self {
+                Self::Projected(program) => program.execute(cpu, parts),
+                Self::Fixed(plan) => match plan.count {
+                    1 => plan.execute::<1>(cpu),
+                    2 => plan.execute::<2>(cpu),
+                    3 => plan.execute::<3>(cpu),
+                    4 => plan.execute::<4>(cpu),
+                    _ => None,
+                },
+            }
+        }
+    }
+
     #[cold]
     fn compile(parts: &[&[FastOp]]) -> Option<Self> {
         let mut joined = [FastOp::default(); BLOCKS * BLK_MAX_INSNS];
@@ -324,34 +340,20 @@ impl Cache {
         }
         let (key, recipe) = entry.as_ref()?;
         let plan = recipe.as_ref()?;
-        if let Plan::Fixed(fixed) = plan {
-            // Only immutable, independently stamped blocks can be reused.
-            // A side entry can have a different set of moves and live inputs.
-            if !matches!(&self.cycle, Some((owner, cycle)) if owner == key && cycle.valid(&blocks))
+        // Every decoded path followed by this continuation must retain
+        // its stamp and arena offset. A side entry owns its own plan.
+        if !matches!(&self.cycle, Some((owner, cycle)) if owner == key && cycle.valid(&blocks)) {
+            self.cycle = cycle::Cycle::compile(plan, &blocks, head, test, parts[i].last()?)
+                .map(|cycle| (*key, cycle));
+        }
+        if let Some((_, cycle)) = &self.cycle {
+            if let Some(done) =
+                unsafe { cycle.run(cpu, plan, &parts[..=i], u32::from(key.len), tail, budget) }
             {
-                self.cycle = cycle::Cycle::compile(&blocks, head, test, parts[i].last()?)
-                    .map(|cycle| (*key, cycle));
-            }
-            if let Some((_, cycle)) = &self.cycle {
-                if let Some(done) =
-                    unsafe { cycle.run(cpu, fixed, u32::from(key.len), i as u32, tail, budget) }
-                {
-                    return Some(done);
-                }
+                return Some(done);
             }
         }
-        unsafe {
-            match plan {
-                Plan::Projected(program) => program.execute(cpu, &parts[..=i]),
-                Plan::Fixed(plan) => match plan.count {
-                    1 => plan.execute::<1>(cpu),
-                    2 => plan.execute::<2>(cpu),
-                    3 => plan.execute::<3>(cpu),
-                    4 => plan.execute::<4>(cpu),
-                    _ => return None,
-                },
-            }?;
-        }
+        unsafe { plan.execute(cpu, &parts[..=i])? };
         // Plan::compile admitted only a fused register/immediate CMP or
         // TEST. All saved registers now hold their architected values.
         debug_assert!(matches!(test.kind, K_CMPJ_RR | K_CMPJ_RI));
