@@ -19,6 +19,39 @@ fn check(ops: &[FastOp], cpu: &Cpu, expected: usize, bytes: &mut [u64]) -> u8 {
 }
 
 #[test]
+fn scalar_prefix_stops_inside_its_allocation_for_every_block_length() {
+    let nop = FastOp {
+        kind: K_NOP,
+        r0: 1,
+        r1: 15,
+        ..FastOp::default()
+    };
+    let mut ops = [nop; BLK_MAX_INSNS + 2];
+    let mut tokens = vec![0xace1; ops.len()].into_boxed_slice();
+    for len in 2..=BLK_MAX_INSNS {
+        ops.fill(nop);
+        ops[len].kind = K_JMP;
+        tokens.fill(0xace1);
+        let (tag, mask) = scalar::prepare(&ops, &mut tokens, 1, len).unwrap();
+        assert_eq!(scalar::count(tag), len - 1);
+        assert_eq!(tokens[0], 0xace1);
+        assert_eq!(tokens[len + 1], 0xace1);
+        let mut cpu = input();
+        let done = unsafe {
+            scalar::run(
+                &mut cpu,
+                ops.as_ptr().add(1),
+                tokens.as_ptr().add(1),
+                tag,
+                mask,
+            )
+        };
+        assert_eq!(done, len - 1);
+        same(&cpu, &input());
+    }
+}
+
+#[test]
 fn scalar_frames_preserve_stack_order_widths_and_resolved_addresses() {
     let mut words = [0x4142_4344_4546_4748u64; 16];
     let mut cpu = input();
