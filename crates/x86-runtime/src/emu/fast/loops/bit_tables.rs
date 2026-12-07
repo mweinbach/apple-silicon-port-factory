@@ -63,6 +63,7 @@ enum Action {
 #[derive(Clone, Copy)]
 struct Access {
     kind: Action,
+    run: u8,
     base: u8,
     arg: u8,
     mix: u8,
@@ -75,6 +76,7 @@ impl Access {
     fn new(addr: Address, kind: Action, arg: u8) -> Self {
         Self {
             kind,
+            run: 1,
             base: addr.base,
             arg,
             mix: ZERO,
@@ -158,6 +160,9 @@ impl Access {
 pub(super) struct BitTables {
     accesses: Box<[Access]>,
     outputs: Box<[(u8, Value)]>,
+    carried: usize,
+    pointer: Value,
+    counter: Value,
     body: Box<[FastOp]>,
     count: Count,
     step: Step,
@@ -233,15 +238,42 @@ impl BitTables {
         if tables < 2 {
             return None;
         }
-        let outputs = regs
+        // Carry only values read on the backedge. Keep the other final
+        // definitions for the last iteration or a slow continuation.
+        let mut live = 0u16;
+        for slot in accesses
+            .iter()
+            .flat_map(|op| [op.arg, op.mix])
+            .chain(regs.iter().map(|value| value.slot))
+        {
+            if slot < ZERO {
+                live |= 1 << slot;
+            }
+        }
+        let mut run = 0;
+        for access in accesses.iter_mut().rev() {
+            if matches!(access.kind, Action::Table) {
+                run += 1;
+                access.run = run;
+            } else {
+                run = 0;
+            }
+        }
+        let mut outputs: Vec<_> = regs
             .into_iter()
             .enumerate()
             .filter(|(i, _)| writes & (1 << i) != 0)
             .map(|(i, value)| (i as u8, value))
             .collect();
+        let carried = |r: u8| r != step.reg && r != count.reg && live & (1 << r) != 0;
+        outputs.sort_by_key(|&(r, _)| !carried(r));
+        let carried = outputs.iter().take_while(|(r, _)| carried(*r)).count();
         Some(Self {
             accesses: accesses.into(),
-            outputs,
+            outputs: outputs.into(),
+            carried,
+            pointer: regs[step.reg as usize],
+            counter: regs[count.reg as usize],
             body: ops.into(),
             step,
             count,
@@ -292,19 +324,52 @@ impl BitTables {
         cpu.rip = saved_ip;
     }
 
+    fn finish(&self, cpu: &mut Cpu, values: &Values) {
+        // All guest writes are 32 or 64 bits. Both zero the unwritten
+        // high part of the projection and report the full ABI width.
+        for &(r, value) in &self.outputs {
+            cpu.rset(r, 64, value.get(values));
+        }
+        // An unmodified cursor or count may have crossed many iterations.
+        cpu.gpr[self.step.reg as usize] = self.pointer.get(values);
+        cpu.gpr[self.count.reg as usize] = self.counter.get(values);
+        self.step.finish(cpu, 1);
+        self.count.finish(cpu, 1);
+    }
+
     pub(super) unsafe fn run(&self, cpu: &mut Cpu, limit: u32) -> u32 {
         let mut addresses = [0u64; LIMIT];
+        let mut aligned = true;
         for (p, access) in addresses.iter_mut().zip(&self.accesses) {
             let Some(addr) = access.bind(cpu) else {
                 return 0;
             };
             *p = addr;
+            if matches!(access.kind, Action::Table) {
+                aligned &= (addr | u64::from(access.mask)) & 3 == 0;
+            }
         }
-        let mut values = [0u64; FIRST + LIMIT];
+        if aligned {
+            unsafe { self.apply::<true>(cpu, limit, &addresses) }
+        } else {
+            unsafe { self.apply::<false>(cpu, limit, &addresses) }
+        }
+    }
+
+    unsafe fn apply<const ALIGNED: bool>(
+        &self,
+        cpu: &mut Cpu,
+        limit: u32,
+        addresses: &[u64; LIMIT],
+    ) -> u32 {
+        let mut banks = [[0u64; FIRST + LIMIT]; 2];
+        let [mut values, mut previous] = banks.each_mut();
+        values[..16].copy_from_slice(&cpu.gpr);
+        previous[..16].copy_from_slice(&cpu.gpr);
         for trip in 0..limit {
-            values[..16].copy_from_slice(&cpu.gpr);
-            let mut finished = false;
-            for (i, access) in self.accesses.iter().enumerate() {
+            let mut i = 0;
+            while i < self.accesses.len() {
+                let access = &self.accesses[i];
                 let addr = addresses[i];
                 let arg = values[access.arg as usize];
                 let value = unsafe {
@@ -317,42 +382,63 @@ impl BitTables {
                                 arg
                             };
                             mem::store_rel(addr as usize, 64, x);
+                            i += 1;
                             continue;
                         }
                         Action::Data => {
                             let p = addr.wrapping_add(arg);
                             if !is_valid_guest_range(p, 4) {
-                                self.resume(cpu, &values, i);
-                                finished = true;
-                                break;
+                                if trip != 0 {
+                                    self.finish(cpu, previous);
+                                }
+                                self.resume(cpu, values, i);
+                                self.step.finish(cpu, 1);
+                                self.count.finish(cpu, 1);
+                                return trip + 1;
                             }
                             mem::load_acq(p as usize, 32)
                                 ^ u64::from(values[access.mix as usize] as u32)
                         }
                         Action::Table => {
-                            let off =
-                                (arg as u32).rotate_right(u32::from(access.rotate)) & access.mask;
-                            mem::load_acq((addr + u64::from(off)) as usize, 32)
-                                ^ u64::from(values[access.mix as usize] as u32)
+                            let end = i + access.run as usize;
+                            while i < end {
+                                let a = &self.accesses[i];
+                                let key = values[a.arg as usize] as u32;
+                                let off = key.rotate_right(u32::from(a.rotate)) & a.mask;
+                                let p = addresses[i] as usize + off as usize;
+                                let x = if ALIGNED {
+                                    mem::load_acq_aligned(p, 32)
+                                } else {
+                                    mem::load_acq(p, 32)
+                                };
+                                values[FIRST + i] = x ^ u64::from(values[a.mix as usize] as u32);
+                                i += 1;
+                            }
+                            continue;
                         }
                     }
                 };
                 values[FIRST + i] = value;
+                i += 1;
             }
-            if !finished {
-                for &(reg, value) in &self.outputs {
-                    cpu.rset(
-                        reg,
-                        32 + 32 * u8::from(value.mask > u32::MAX as u64),
-                        value.get(&values),
-                    );
-                }
-            }
-            self.step.finish(cpu, 1);
-            self.count.finish(cpu, 1);
-            if finished || cpu.zf {
+            let next = self
+                .counter
+                .get(values)
+                .wrapping_add_signed(self.count.delta())
+                & W_MASK[(self.count.width >> 4) as usize];
+            if next == 0 || trip + 1 == limit {
+                self.finish(cpu, values);
                 return trip + 1;
             }
+            // Alternate value banks. Full state for the last completed
+            // trip remains available until this trip's final access.
+            for &(r, value) in &self.outputs[..self.carried] {
+                previous[r as usize] = value.get(values);
+            }
+            previous[self.count.reg as usize] = next;
+            previous[self.step.reg as usize] =
+                self.pointer.get(values).wrapping_add(self.step.delta);
+            core::mem::swap(&mut values, &mut previous);
         }
         limit
     }

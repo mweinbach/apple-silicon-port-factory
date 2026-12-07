@@ -114,3 +114,38 @@ fn ordered_tables_reject_unbounded_indices_clobbered_bases_and_hidden_flags() {
     same(&cpu, &original);
     assert_eq!(bytes, [0x44; 128]);
 }
+
+#[test]
+fn invalid_pointer_on_later_trip_uses_last_complete_state_and_saved_input() {
+    let ops = assemble(|a| {
+        let mut top = a.create_label();
+        a.set_label(&mut top).unwrap();
+        a.xor(eax, dword_ptr(rdx)).unwrap();
+        a.movzx(ebx, al).unwrap();
+        a.movzx(edi, ah).unwrap();
+        a.mov(r11, qword_ptr(rbp)).unwrap();
+        // First iteration replaces the next pointer. Second iteration
+        // overwrites its own input before following the invalid pointer.
+        a.mov(qword_ptr(rbp), r15).unwrap();
+        a.mov(qword_ptr(rbp + 8), rax).unwrap();
+        a.mov(ecx, dword_ptr(r14 + rdi * 4)).unwrap();
+        a.xor(ecx, dword_ptr(r14 + rbx * 4 + 1024)).unwrap();
+        a.xor(eax, dword_ptr(r11)).unwrap();
+        a.add(rdx, 8).unwrap();
+        a.sub(r10d, 1).unwrap();
+        a.jne(top).unwrap();
+    });
+    assert!(matches!(Kernel::compile(&ops), Some(Kernel::BitTables(_))));
+    for skew in [0, 1, 2, 3] {
+        let mut data: [u8; 2400] = core::array::from_fn(|i| (i * 47 + i / 13) as u8);
+        let p = data.as_mut_ptr() as u64;
+        let mut cpu = input();
+        cpu.gpr[2] = p + 2112;
+        cpu.gpr[5] = p + 2112;
+        cpu.gpr[10] = 0x1234_5678_0000_0002;
+        cpu.gpr[14] = p + skew;
+        cpu.gpr[15] = 0;
+        data[2112..2120].copy_from_slice(&(p + 159).to_le_bytes());
+        assert_eq!(compare(&ops, &cpu, 2, &mut data), 2);
+    }
+}
