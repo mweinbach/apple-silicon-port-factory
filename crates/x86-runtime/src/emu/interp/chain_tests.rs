@@ -1,0 +1,167 @@
+//! Differential tests over a real stamped graph. Both arms return to one
+//! shared tail. One exits through a direct jump and one through a register.
+use super::*;
+use crate::emu::fast::loops::scalar;
+
+fn graph(near: bool) -> (Box<BlockCache>, [u64; 4], u32) {
+    let head = guest(|a| {
+        a.set_prefer_short_branch(!near);
+        let mut start = a.create_label();
+        let mut odd = a.create_label();
+        let mut tail = a.create_label();
+        a.set_label(&mut start).unwrap();
+        a.add(rax, 1).unwrap();
+        a.test(al, 1).unwrap();
+        a.jnz(odd).unwrap();
+        a.add(r8, rax).unwrap();
+        a.mov(r9, r8).unwrap();
+        a.jmp(tail).unwrap();
+        a.set_label(&mut odd).unwrap();
+        a.xor(r8, rax).unwrap();
+        a.mov(r9, r8).unwrap();
+        a.jmp(r10).unwrap();
+        a.set_label(&mut tail).unwrap();
+        a.mov(qword_ptr(rdi), r8).unwrap();
+        a.sub(ecx, 1).unwrap();
+        a.cmp(ecx, 0).unwrap();
+        a.jne(start).unwrap();
+    });
+    let mut bc = Box::new(BlockCache::new());
+    let epoch = bc.sync_fast_gen(loops::MODE_BIT);
+    let mut ips = [0; 4];
+    let mut next = head;
+    for ip in &mut ips {
+        *ip = next;
+        let (off, len) = unsafe { BlockCache::get(&mut *bc, next, &mut 0) }
+            .ok()
+            .unwrap();
+        let (tag, writes) = scalar::prepare(&bc.ops, &mut bc.arm_tokens, off, len).unwrap();
+        assert_eq!(scalar::count(tag) + 1, len);
+        let entry = &mut bc.index[BlockCache::slot(next)];
+        entry.fast_gen = epoch;
+        entry.burst_tag = tag;
+        entry.burst_data = writes;
+        let end = bc.ops[off + len - 1];
+        next = end.ip + u64::from(end.len);
+    }
+    for ip in ips {
+        assert_eq!(bc.index[BlockCache::slot(ip)].ip, ip);
+    }
+    (bc, ips, epoch)
+}
+
+#[test]
+fn scalar_chain_matches_both_arms_register_targets_and_partial_guards_at_every_cut() {
+    for near in [false, true] {
+        let (mut bc, ips, epoch) = graph(near);
+        let slots = ips.map(BlockCache::slot);
+        let entries = slots.map(|slot| bc.index[slot]);
+        let start = entries[0];
+        for track in [0, 1] {
+            for misalignment in [0, 1, 7] {
+                let mut memory = [0u64; 4];
+                let mut initial = Cpu::new_zeroed();
+                initial.gpr[0] = u64::MAX - 3;
+                initial.gpr[1] = 9;
+                initial.gpr[7] = memory.as_mut_ptr() as u64 + misalignment;
+                initial.gpr[8] = 0x98bc_1f23_ffff_ffff;
+                initial.gpr[10] = ips[3];
+                initial.last_bits.fill(8);
+                initial.jx.lb_on = track;
+                initial.df = true;
+                initial.rip = ips[0];
+                for budget in 1..=94 {
+                    let mut run = |enabled: bool| {
+                        memory.fill(0xcafe_beef_1357_2468);
+                        for (slot, entry) in slots.into_iter().zip(entries) {
+                            bc.index[slot] = entry;
+                            if !enabled {
+                                bc.index[slot].burst_tag = 0;
+                            }
+                        }
+                        let mut cpu = initial.clone();
+                        TEST_INTERP_BURST_CHAINS.with(|c| c.set(0));
+                        let e = unsafe {
+                            interp_burst(
+                                &mut cpu,
+                                &mut *bc,
+                                slots[0],
+                                start.off as usize,
+                                start.len as usize,
+                                epoch,
+                                budget,
+                            )
+                        };
+                        assert!((1..=budget).contains(&e.steps));
+                        let fx = match e.fx {
+                            fast::Fx::Done => (0, 0),
+                            fast::Fx::JccNear(t) => (1, t),
+                            fast::Fx::Jmp(t) => (2, t),
+                            _ => panic!("unexpected exit"),
+                        };
+                        let control = (
+                            fx,
+                            e.steps,
+                            e.last_ip,
+                            e.next_off,
+                            e.next_left,
+                            TEST_INTERP_BURST_CHAINS.with(|c| c.get()),
+                        );
+                        (
+                            control,
+                            cpu.rip,
+                            cpu.gpr,
+                            cpu.last_bits,
+                            cpu.rflags(),
+                            cpu.pfv,
+                            memory,
+                        )
+                    };
+                    assert_eq!(
+                        run(false),
+                        run(true),
+                        "budget={budget} near={near} align={misalignment} tracking={track}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn scalar_chain_checks_target_stamp_and_budget_before_charging_the_branch() {
+    let (mut bc, ips, epoch) = graph(false);
+    let start = BlockCache::slot(ips[0]);
+    let target = BlockCache::slot(ips[2]);
+    let good = bc.index[target];
+    for bad in 0..8 {
+        bc.index[target] = good;
+        let mut budget = 6;
+        match bad {
+            0 => bc.index[target].ip ^= 1,
+            1 => bc.index[target].fast_gen = epoch.wrapping_sub(1),
+            2 => bc.index[target].gen = 1,
+            3 => bc.index[target].burst_tag = loops::TAG,
+            4 => bc.index[target].off = bc.index[start].off,
+            5 => bc.index[target].len = 1,
+            6 => budget -= 1,
+            _ => {}
+        }
+        let mut cpu = Cpu::new_zeroed();
+        cpu.rip = ips[0];
+        let result = unsafe { scalar::run_chain(&mut cpu, &bc, start, epoch, budget) };
+        if bad == 7 {
+            assert_eq!(
+                (result.slot, result.steps, result.done, result.chains),
+                (target, 5, 2, 1)
+            );
+            assert_eq!(cpu.gpr[8], 1);
+        } else {
+            assert_eq!(
+                (result.slot, result.steps, result.done, result.chains),
+                (start, 2, 2, 0)
+            );
+            assert_eq!(cpu.gpr[8], 0);
+        }
+    }
+}

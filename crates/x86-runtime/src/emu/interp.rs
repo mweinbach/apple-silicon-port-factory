@@ -563,17 +563,24 @@ unsafe fn interp_burst(
                     }
                 } else if (fast::loops::scalar::FIRST..=fast::loops::scalar::LAST).contains(&count) {
                     let len = fast::loops::scalar::count(count);
-                    if (4..=left).contains(&len) && (len as u32) < budget - n {
+                    if (1..=left).contains(&len) && (len as u32) < budget - n {
                         // SAFETY: the block stamp owns this exact token span.
-                        // A partial return resumes at the first unexecuted op.
-                        let done = unsafe {
-                            fast::loops::scalar::run(
-                                cpu, op, arm_tokens.add(entry.off as usize), count, entry.burst_data,
-                            )
+                        // Validate each successor separately before chaining.
+                        let progress = unsafe {
+                            fast::loops::scalar::run_chain(cpu, &*blocks_ptr, cur_slot, fast_gen, budget - n)
                         };
-                        op = unsafe { op.add(done) };
-                        left -= done;
-                        n += done as u32;
+                        #[cfg(test)]
+                        TEST_INTERP_BURST_CHAINS.with(|c| c.set(c.get() + u64::from(progress.chains)));
+                        if progress.slot != cur_slot {
+                            cur_slot = progress.slot;
+                            let last = *index_base.add(cur_slot);
+                            blk_ip = last.ip;
+                            blk_start = ops_base.add(last.off as usize);
+                            blk_len = last.len as usize;
+                        }
+                        op = blk_start.add(progress.done);
+                        left = blk_len - progress.done - 1;
+                        n += progress.steps;
                     }
                 } else if count != 0 && n + u32::from(count) < budget {
                     debug_assert_eq!(entry.fast_gen, fast_gen);

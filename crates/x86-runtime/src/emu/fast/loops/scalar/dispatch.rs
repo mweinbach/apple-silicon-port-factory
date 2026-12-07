@@ -318,7 +318,7 @@ pub(super) unsafe fn run(
     tokens: *const u16,
     n: usize,
 ) -> (usize, *const FastOp, u64, u64, u16) {
-    debug_assert!((4..BLK_MAX_INSNS).contains(&n));
+    debug_assert!((1..BLK_MAX_INSNS).contains(&n));
     let mut left = n;
     let (pending, a, b, written): (_, _, _, u64);
     // SAFETY: every row fits within its 32-instruction alignment.

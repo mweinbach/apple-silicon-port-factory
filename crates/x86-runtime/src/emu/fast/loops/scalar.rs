@@ -6,7 +6,9 @@
 use super::*;
 use crate::emu::block_cache::zeroed_slice;
 
+mod chain;
 mod dispatch;
+pub(in crate::emu) use chain::run_chain;
 
 // Bits 0..4 give the count. Bit 5 distinguishes a scalar prefix from the
 // older register-only handler. Bit 6 means the following instruction
@@ -33,6 +35,7 @@ fn writes_register(op: &FastOp) -> bool {
         K_SHIFT_RCL | K_CMOV_RR if op.w == 64 => false,
         K_BSR_RR | K_BSF_RR | K_TZCNT_RR | K_LZCNT_RR => false,
         K_HI8 => op.r0 != 0x40,
+        K_CMPJ_RR | K_CMPJ_RI | K_CMPJ_RM => false,
         K_ALU_RR | K_ALU_RI | K_ALU_RM => !matches!(op.x & 63, A_CMP | A_TEST),
         _ => true,
     }
@@ -73,11 +76,13 @@ fn encode(op: &FastOp, compare: u8) -> Option<(u16, u16)> {
             dst = op.r1 & 15;
             46 | VARIANT
         }
-        K_ALU_RR | K_ALU_RI | K_ALU_RM if matches!(sub, A_CMP | A_TEST) => {
+        K_ALU_RR | K_ALU_RI | K_ALU_RM | K_CMPJ_RR | K_CMPJ_RI | K_CMPJ_RM
+            if matches!(sub, A_CMP | A_TEST) =>
+        {
             let width = size(op.w)?;
             match op.kind {
-                K_ALU_RR => 64,
-                K_ALU_RI => 65,
+                K_ALU_RR | K_CMPJ_RR => 64,
+                K_ALU_RI | K_CMPJ_RI => 65,
                 _ => 66 + width,
             }
         }
@@ -231,7 +236,7 @@ pub(in crate::emu) fn prepare(
     off: usize,
     len: usize,
 ) -> Option<(u8, u16)> {
-    if len <= 4 || !mem::tso() {
+    if len < 2 || !mem::tso() {
         return None;
     }
     let block = &arena[off..off + len];
@@ -258,7 +263,12 @@ pub(in crate::emu) fn prepare(
         mask |= writes;
         n += 1;
     }
-    if n < 4 {
+    // A single ordinary op is cheaper through FastOp. A compare can also
+    // provide the branch condition internally when the target is warm.
+    let complete = n + 1 == len
+        && matches!(block[n].kind, K_JCC | K_JMP | K_JMP_R)
+        && (n >= 2 || matches!(block[0].kind, K_CMPJ_RR | K_CMPJ_RI | K_CMPJ_RM));
+    if n == 0 || (n < 4 && !complete) {
         return None;
     }
     // A fused lookup moves a guard ahead of SHR. It must never move
@@ -299,8 +309,8 @@ fn flags(cpu: &mut Cpu, op: &FastOp, lhs: u64, rhs: u64) {
 /// # Safety
 /// The caller must have validated the arena, matching token span and
 /// following instruction in this epoch, with sufficient step budget.
-#[inline(never)]
-pub(in crate::emu) unsafe fn run(
+#[inline(always)]
+unsafe fn one(
     cpu: &mut Cpu,
     ops: *const FastOp,
     tokens: *const u16,
@@ -329,8 +339,23 @@ pub(in crate::emu) unsafe fn run(
     }
     if !producer.is_null() && (done < n || tag & KILLED == 0) {
         // The dispatcher only copies the current FastOp pointer here.
-        flags(cpu, unsafe { &*producer }, lhs, rhs);
+        let source = unsafe { &*producer };
+        if matches!(source.kind, K_CMPJ_RR | K_CMPJ_RI | K_CMPJ_RM) {
+            cpu.cmp_or_test(source.x & 63, lhs, rhs, source.w as u32);
+        } else {
+            flags(cpu, source, lhs, rhs);
+        }
     }
-    SCALAR_PREFIX.record(done as u64);
     done
+}
+
+#[cfg(test)]
+pub(in crate::emu) unsafe fn run(
+    cpu: &mut Cpu,
+    ops: *const FastOp,
+    tokens: *const u16,
+    tag: u8,
+    writes: u16,
+) -> usize {
+    unsafe { one(cpu, ops, tokens, tag, writes) }
 }

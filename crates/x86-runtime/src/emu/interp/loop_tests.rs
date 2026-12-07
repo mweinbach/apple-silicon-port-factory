@@ -528,5 +528,8 @@ fn vector_moves_preserve_interleaved_stores_at_all_cut_points() {
     compare_budgets(ip, &cpu, 89, Some(&mut bytes));
 }
 
+#[path = "chain_tests.rs"]
+mod chain_tests;
+
 #[path = "region_tests.rs"]
 mod region_tests;

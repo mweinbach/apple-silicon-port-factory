@@ -23,7 +23,7 @@ fn verify_pe_prefixes() {
         // This decoder stops at any control transfer or the arena limit.
         // Its return value only classifies self-loops, which are optional here.
         let _ = decode_loop(&pe, ip, &mut code, BLK_MAX_INSNS);
-        if code.len() < 4 {
+        if code.len() < 2 {
             continue;
         }
         ops.clear();
