@@ -17,7 +17,7 @@ import subprocess
 import tempfile
 
 from bench_nojit import digest, require
-from bench_pe_loops import TARGET, build
+from bench_pe_loops import TARGET, add_binary_options, resolve_binary
 
 PREFIX_TEST = "emu::verify::loops::prefixes::verify_pe_prefixes"
 LINK_TEST = "emu::verify::loops::links::verify_pe_links"
@@ -117,6 +117,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("pe", nargs="+", type=Path)
     parser.add_argument("--verifier", type=Path, default=release / "x86-verify")
+    parser.add_argument("--verifier-sha256", help="Require this x86-verify SHA-256 before verification")
+    add_binary_options(parser)
     parser.add_argument("--out-root", type=Path, default=Path("out/pe-loop-checks"))
     parser.add_argument("--trials", type=int, default=4, help="loop trials per candidate, prefixes always use four")
     parser.add_argument("--jobs", type=int, default=1, help="concurrent modules, four verifier threads each")
@@ -131,8 +133,11 @@ def main():
     root = Path(tempfile.mkdtemp(prefix="run-", dir=args.out_root.resolve()))
     print(f"Logs in {root}", flush=True)
     verifier = args.verifier.resolve(strict=True)
-    tests = build(root)
-    hashes = dict(verifier=digest(verifier), tests=digest(tests))
+    verifier_sha = digest(verifier)
+    if args.verifier_sha256 is not None:
+        require(args.verifier_sha256.lower() == verifier_sha, "unexpected verifier SHA-256")
+    tests, test_sha = resolve_binary(args, root)
+    hashes = dict(verifier=verifier_sha, tests=test_sha)
     with ThreadPoolExecutor(max_workers=args.jobs) as workers:
         pending = [workers.submit(verify, pair, root, verifier, tests, args.trials, args.links)
                    for pair in enumerate(files)]

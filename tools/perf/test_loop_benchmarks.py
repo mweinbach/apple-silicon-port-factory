@@ -7,8 +7,8 @@ import struct
 import tempfile
 import unittest
 
-from bench_nojit import MODES, comparison, live_blocks, read_control, read_times
-from bench_pe_loops import TEST, aggregate, parse
+from bench_nojit import MODES, comparison, digest, live_blocks, read_control, read_times
+from bench_pe_loops import TEST, add_binary_options, aggregate, parse, resolve_binary
 from bench_static_aot import audit, changed_entry, check_static
 from build_static_runner import check_layout, check_replay, emission, parse_base, read_replay, stage_replay
 from loop_fixtures import SUITES, body, cases, float_bytes, payload_bytes, windows, zlib_control, zlib_files
@@ -302,6 +302,22 @@ class StaticReports(unittest.TestCase):
 
 
 class FragmentReports(unittest.TestCase):
+    def test_pinned_test_executable_rejects_changed_or_missing_input_before_run(self):
+        parser = argparse.ArgumentParser()
+        add_binary_options(parser)
+        with tempfile.TemporaryDirectory() as folder:
+            binary = Path(folder) / "host"
+            binary.write_bytes(b"original")
+            sha = digest(binary)
+            args = parser.parse_args(["--test-binary", str(binary), "--test-sha256", sha.upper()])
+            self.assertEqual(resolve_binary(args, None), (binary.resolve(), sha))
+            binary.write_bytes(b"other")
+            with self.assertRaisesRegex(RuntimeError, "test executable SHA-256"):
+                resolve_binary(args, None)
+            binary.unlink()
+            with self.assertRaises(FileNotFoundError):
+                resolve_binary(args, None)
+
     header = f"test {TEST} ... "
     event = "fragment family=scan rva=abc length=3 trips=256 fast=7.5 loops=2.0 jit=1.0 aot=1.1"
     count = "sampling family=scan candidates=5 tried=5 timed=1"
