@@ -88,12 +88,35 @@ fn guarded_memory(op: &FastOp) -> bool {
             | fast::K_MOV_MR
             | fast::K_MOV_MI
             | fast::K_ALU_RM
+            | fast::K_CMPJ_RM
+            | fast::K_ALU_MI
+            | fast::K_ALU_MR
     )
 }
 
+/// The read and its guard must stay live. Only admit these forms as a
+/// complete, dynamic comparison tail whose branch consumes the flags.
+fn memory_comparison(p: &Prep) -> bool {
+    use fast::*;
+    let op = &p.ops[0];
+    p.k == 2
+        && matches!(p.term, Term::Jcc { cc: 1..=16, .. })
+        && matches!(op.x & 63, A_CMP | A_TEST)
+        && matches!(op.w, 8 | 16 | 32 | 64)
+        && op.base <= RNONE
+        && op.index <= RNONE
+        && match op.kind {
+            K_CMPJ_RM => op.r0 < 16,
+            K_ALU_MR => op.r1 < 16,
+            K_ALU_MI => true,
+            _ => false,
+        }
+}
+
 fn region_body(p: &Prep) -> bool {
-    matches!(p.term, Term::Jmp(_) | Term::Jcc { .. } | Term::Ret)
-        && p.ops[..p.k - 1].iter().all(region_op)
+    memory_comparison(p)
+        || (matches!(p.term, Term::Jmp(_) | Term::Jcc { .. } | Term::Ret)
+            && p.ops[..p.k - 1].iter().all(region_op))
 }
 
 /// Each access stays at its exact guest slot. The guard can leave before
@@ -300,12 +323,12 @@ unsafe fn join(
         // the independently compiled entry still needs both successors.
         unsafe { fold_branch(bc, &mut candidate, &mut delta) };
 
-        // A one-operation register comparison can share the predecessor's
-        // flag and register state. Keep both dynamic exits and the separate
-        // comparison entry. No memory access or larger body gets this credit.
+        // A single comparison can share the predecessor's state. Keep both
+        // dynamic exits, the independent entry and any read and guard.
         let comparison = matches!(candidate.term, Term::Jcc { .. })
             && q.k == 2
-            && matches!(q.ops[0].kind, fast::K_CMPJ_RR | fast::K_CMPJ_RI);
+            && (matches!(q.ops[0].kind, fast::K_CMPJ_RR | fast::K_CMPJ_RI)
+                || memory_comparison(&q));
         // Charge a second link for Jcc and a return dispatch for RET. Permit
         // short jump trampolines and comparisons. Require other clones to
         // remove work before accepting their extra code.
@@ -1081,7 +1104,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_single_register_comparison_gets_the_conditional_clone_credit() {
+    fn only_a_single_comparison_gets_the_conditional_clone_credit() {
         for (body, admitted) in [
             (&[0x85, 0xc0][..], true),          // test eax,eax
             (&[0x80, 0xf9, 5], true),           // cmp cl,5
@@ -1089,7 +1112,14 @@ mod tests {
             (&[0x8b, 0x03, 0x85, 0xc0], false), // load then test
             (&[0x89, 0xd0, 0x85, 0xc0], false), // copy then test
             (&[0x03, 0x03], false),             // add eax,[rbx]
-            (&[0x39, 0x03], false),             // compare in memory
+            (&[0x39, 0x03], true),              // cmp [rbx],eax
+            (&[0x3b, 0x03], true),              // cmp eax,[rbx]
+            (&[0x80, 0x3b, 1], true),           // cmp byte [rbx],1
+            (&[0x65, 0x39, 3], false),          // GS comparison
+            (&[0x67, 0x39, 3], false),          // address override
+            (&[0x38, 0x23], false),             // cmp [rbx],ah
+            (&[0x01, 3], false),                // add [rbx],eax
+            (&[0x83, 3, 1], false),             // add dword [rbx],1
             (&[0x01, 0xc8], false),             // add eax,ecx
         ] {
             let mut code = vec![0xeb, 1, 0xcc];

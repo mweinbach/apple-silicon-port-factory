@@ -15,7 +15,7 @@ from bench_nojit import digest, require
 from bench_pe_loops import add_binary_options, resolve_binary
 
 
-CASES = ("Regions", "CondRegions", "BoundRegions", "DynamicRegions", "LoadRegions", "Layout",
+CASES = ("Regions", "CondRegions", "BoundRegions", "DynamicRegions", "MemoryRegions", "LoadRegions", "Layout",
          "Cas", "Cas32", "Xadd32", "Plain", "PlainIndirect",
          "Shuffle", "MemoryShuffle", "Indirect", "Registers", "Memory", "Scratch")
 
@@ -33,6 +33,7 @@ def parse(log: str) -> dict:
         ("CondRegions", r"linked conditional AOT ns/iteration baseline=([\d.]+) region=([\d.]+)"),
         ("BoundRegions", r"linked bounds AOT ns/iteration baseline=([\d.]+) region=([\d.]+)"),
         ("DynamicRegions", r"linked dynamic AOT ns/iteration baseline=([\d.]+) region=([\d.]+)"),
+        ("MemoryRegions", r"linked memory comparison AOT ns/iteration baseline=([\d.]+) region=([\d.]+)"),
         ("LoadRegions", r"linked load AOT ns/iteration baseline=([\d.]+) region=([\d.]+)"),
         ("Layout", r"linked layout ns/iteration baseline=([\d.]+) layout=([\d.]+)"),
         ("Scratch", r"scratch\s+ns/block\s+clear=([\d.]+)\s+reuse=([\d.]+)"),

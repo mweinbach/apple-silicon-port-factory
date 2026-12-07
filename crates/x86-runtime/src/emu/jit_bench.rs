@@ -705,17 +705,18 @@ enum RegionCase {
     Constants,
     Bounds,
     Dynamic,
+    Memory,
 }
 
 impl RegionCase {
-    const ALL: [Self; 4] = [Self::Jumps, Self::Constants, Self::Bounds, Self::Dynamic];
+    const ALL: [Self; 5] = [Self::Jumps, Self::Constants, Self::Bounds, Self::Dynamic, Self::Memory];
 
     fn tail(self) -> u64 {
         match self {
             Self::Jumps => 20,
             Self::Constants => 19,
             Self::Bounds => 22,
-            Self::Dynamic => 16,
+            Self::Dynamic | Self::Memory => 16,
         }
     }
 }
@@ -758,7 +759,7 @@ fn region_loop(light: bool, case: RegionCase) -> (u64, aot::VerifyAotBatch, aot:
         0x75, 0xe2,              // jne entry
         0xcc, 0xcc,              // exit / other
     ];
-    let dynamic = [
+    let mut dynamic = [
         0x89, 0xda,              // mov edx, ebx
         0x83, 0xc2, 1,           // add edx, 1
         0x41, 0x89, 0xc8,        // mov r8d, ecx
@@ -770,11 +771,14 @@ fn region_loop(light: bool, case: RegionCase) -> (u64, aot::VerifyAotBatch, aot:
         0x75, 0xe8,              // jne entry
         0xcc, 0xcc,              // exit / other
     ];
+    if matches!(case, RegionCase::Memory) {
+        dynamic[11..14].copy_from_slice(&[0x45, 0x39, 0x01]); // cmp [r9],r8d
+    }
     let bytes = match case {
         RegionCase::Jumps => &jumps[..],
         RegionCase::Constants => &branches[..],
         RegionCase::Bounds => &bounds[..],
-        RegionCase::Dynamic => &dynamic[..],
+        RegionCase::Dynamic | RegionCase::Memory => &dynamic[..],
     };
     let ptr = arena_alloc(0x1000, 64);
     unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len()) };
@@ -790,8 +794,8 @@ fn region_loop(light: bool, case: RegionCase) -> (u64, aot::VerifyAotBatch, aot:
         });
         let mut batch = unsafe { aot::VerifyAotBatch::build_for_text(&ips, 1, &text) }.unwrap();
         let expected = match (case, enabled) {
-            (RegionCase::Dynamic, true) => 6,
-            (RegionCase::Dynamic, false) => 4,
+            (RegionCase::Dynamic | RegionCase::Memory, true) => 6,
+            (RegionCase::Dynamic | RegionCase::Memory, false) => 4,
             (_, true) => 9,
             (_, false) => 3,
         };
@@ -812,6 +816,7 @@ fn joined_aot_budget_exits_match_unmodified_blocks() {
     for (light, case) in [false, true].into_iter().flat_map(|b| RegionCase::ALL.map(|c| (b, c))) {
         let (ip, baseline, optimized) = region_loop(light, case);
         let tail = case.tail();
+        let zero = 0u32;
         let mut bc = Box::new(BlockCache::new());
         let mut cache = jit::JitCache::new();
         let mut run = |batch: &aot::VerifyAotBatch, entry: u64, budget: i64| {
@@ -822,6 +827,7 @@ fn joined_aot_budget_exits_match_unmodified_blocks() {
             cpu.gpr[2] = 21;
             cpu.gpr[3] = 23;
             cpu.gpr[8] = 24;
+            cpu.gpr[9] = core::ptr::addr_of!(zero) as u64;
             let result = unsafe {
                 cache.run_code_for_verify(&mut cpu, &mut *bc, Some(enter), code, budget)
             };
@@ -873,6 +879,91 @@ fn joined_aot_dynamic_comparison_keeps_both_exits_at_both_entries() {
                 assert_eq!((actual.1, actual.2[0]), (ip + 25, 0));
             } else if offset != 0 || value < 3 {
                 assert_eq!((actual.1, actual.2[0]), (ip + 24, if offset == 0 { 24 * value } else { 17 }));
+            }
+        }
+    }
+}
+
+#[test]
+fn joined_aot_memory_comparisons_keep_reads_guards_and_both_exits() {
+    let mut bc = Box::new(BlockCache::new());
+    let mut cache = jit::JitCache::new();
+    let mut data = [0u8; 32];
+    for (cmp, test) in [
+        (&[0x45, 0x38, 1][..], false),         // cmp [r9],r8b
+        (&[0x66, 0x45, 0x39, 1], false),       // cmp [r9],r8w
+        (&[0x45, 0x39, 1], false),             // cmp [r9],r8d
+        (&[0x4d, 0x39, 1], false),             // cmp [r9],r8
+        (&[0x4d, 0x3b, 1], false),             // cmp r8,[r9]
+        (&[0x41, 0x80, 0x39, 1], false),       // cmp byte [r9],1
+        (&[0x49, 0x83, 0x39, 1], false),       // cmp qword [r9],1
+        (&[0x45, 0x85, 1], true),              // test [r9],r8d
+        (&[0x41, 0xf6, 1, 1], true),           // test byte [r9],1
+        (&[0x49, 0xf7, 1, 1, 0, 0, 0], true), // test qword [r9],1
+    ] {
+        let mut code = vec![0x44, 0x8b, 0xc1, 0xeb, 1, 0xcc]; // mov r8d,ecx / jmp next
+        code.extend_from_slice(cmp);
+        code.extend([0x74, 1, 0xcc, 0xcc]);
+        let ptr = arena_alloc(0x1000, 64);
+        unsafe { core::ptr::copy_nonoverlapping(code.as_ptr(), ptr, code.len()) };
+        let ip = ptr as u64;
+        let ips = [ip, ip + 6];
+        let text = [(ptr as usize, ptr as usize + 0x1000)];
+        for light in [false, true] {
+            for lazy in [false, true] {
+                let build = |enabled| {
+                    jit::test_set_knobs(jit::TestKnobs {
+                        aot_opt: Some(enabled), budget_be: Some(true), flaglazy: Some(lazy),
+                        budget_light: Some(light), memchk: Some(15), hw_range: Some(false), ..KNOBS_DEFAULT
+                    });
+                    let mut batch = unsafe { aot::VerifyAotBatch::build_for_text(&ips, 1, &text) }.unwrap();
+                    jit::test_set_knobs(KNOBS_DEFAULT);
+                    assert_eq!(batch.guest_count(ip), Some(if enabled { 4 } else { 2 }), "{cmp:x?}");
+                    unsafe { batch.apply_intra_links() };
+                    batch
+                };
+                let (baseline, optimized) = (build(false), build(true));
+                for entry in ips {
+                    for value in [0, 1] {
+                        for skew in [None, Some(0), Some(1), Some(15)] {
+                            data.fill(0);
+                            let address = if let Some(i) = skew {
+                                data[i] = value;
+                                unsafe { data.as_mut_ptr().add(i) as u64 }
+                            } else {
+                                3
+                            };
+                            let before = data;
+                            let mut run = |batch: &aot::VerifyAotBatch, budget| {
+                                let (enter, code) = batch.block_entry(entry).unwrap();
+                                let mut cpu = Cpu::new_zeroed();
+                                cpu.rip = entry;
+                                cpu.gpr[1] = 1;
+                                cpu.gpr[8] = if entry == ip { u64::MAX } else { 1 };
+                                cpu.gpr[9] = address;
+                                cpu.cf = true;
+                                cpu.last_bits = [16; 16];
+                                cpu.jx.lb_on = 1;
+                                let result = unsafe {
+                                    cache.run_code_for_verify(&mut cpu, &mut *bc, Some(enter), code, budget)
+                                };
+                                (result, cpu.rip, cpu.gpr, cpu.rflags(), cpu.last_bits)
+                            };
+                            for budget in 0..=5 {
+                                let actual = run(&optimized, budget);
+                                assert_eq!(actual, run(&baseline, budget),
+                                    "cmp={cmp:x?} entry={entry} skew={skew:?} light={light} lazy={lazy} value={value} budget={budget}");
+                                assert_eq!(data, before);
+                                if skew.is_none() {
+                                    assert_eq!((actual.0.0, actual.1), (jit::EXIT_SIDE, ips[1]));
+                                } else {
+                                    let taken = (value == 1) != test;
+                                    assert_eq!(actual.1, ip + code.len() as u64 - 2 + u64::from(taken));
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -1415,6 +1506,7 @@ fn bench_linked_aot_regions() {
 }
 
 fn bench_region_loop(case: RegionCase) {
+    let zero = 0u32;
     let (ip, baseline, optimized) = region_loop(false, case);
     let mut bc = Box::new(BlockCache::new());
     let mut cache = jit::JitCache::new();
@@ -1424,6 +1516,7 @@ fn bench_region_loop(case: RegionCase) {
         cpu.rip = ip;
         cpu.gpr[1] = count as u64;
         cpu.gpr[3] = 23;
+        cpu.gpr[9] = core::ptr::addr_of!(zero) as u64;
         let begin = Instant::now();
         let (_, steps) = unsafe {
             cache.run_code_for_verify(&mut cpu, &mut *bc, Some(enter), code, 9 * count as i64 + 100)
@@ -1432,7 +1525,7 @@ fn bench_region_loop(case: RegionCase) {
         assert_eq!(cpu.gpr[0], count as u64 * 24);
         let expected_r8 = match case {
             RegionCase::Jumps => 24,
-            RegionCase::Dynamic => 1,
+            RegionCase::Dynamic | RegionCase::Memory => 1,
             _ => 0,
         };
         assert_eq!((cpu.gpr[1], cpu.gpr[2], cpu.gpr[8]), (0, 24, expected_r8));
@@ -1455,13 +1548,14 @@ fn bench_region_loop(case: RegionCase) {
             RegionCase::Constants => "linked conditional AOT",
             RegionCase::Bounds => "linked bounds AOT",
             RegionCase::Dynamic => "linked dynamic AOT",
+            RegionCase::Memory => "linked memory comparison AOT",
         };
         eprintln!("{label} ns/iteration baseline={before:.3} region={after:.3}");
     }
 }
 
-/// Keep a real memory read on the hot path to fence off region cloning.
-/// The only difference here is placement of an independently callable block.
+/// Limit the text domain to these instructions, keeping speculative
+/// cloning out of this comparison of independently callable block layouts.
 #[test]
 #[ignore = "release-mode linked AOT layout diagnostic"]
 fn bench_linked_aot_layout() {
@@ -1474,7 +1568,7 @@ fn bench_linked_aot_layout() {
     unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len()) };
     let ip = ptr as u64;
     let ips = [ip, ip + 4, ip + 10];
-    let text = [(ptr as usize, ptr as usize + 0x1000)];
+    let text = [(ptr as usize, ptr as usize + bytes.len())];
     let build = |enabled| {
         jit::test_set_knobs(jit::TestKnobs { aot_opt: Some(enabled), ..KNOBS_DEFAULT });
         let mut batch = unsafe { aot::VerifyAotBatch::build_for_text(&ips, 1, &text) }.unwrap();
