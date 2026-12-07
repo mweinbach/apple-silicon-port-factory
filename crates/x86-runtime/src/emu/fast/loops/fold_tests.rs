@@ -189,3 +189,116 @@ fn mapped_fold_rejects_different_inputs_clobbered_flags_and_nonuniform_predicate
         assert!(Kernel::compile(&bad).is_none(), "change {change}");
     }
 }
+
+#[test]
+fn rotated_hash_preserves_width_multiplication_order_and_uniformity() {
+    for wide in [false, true] {
+        for right in [false, true] {
+            for shift in [1, 13, 31, 63] {
+                for product in [false, true] {
+                    let ops = assemble(|a| {
+                        let mut top = a.create_label();
+                        a.set_label(&mut top).unwrap();
+                        for off in 0..2 {
+                            if wide {
+                                a.xor(rax, qword_ptr(rcx + rdx * 8 + 8 * off)).unwrap();
+                                if right {
+                                    a.ror(rax, shift)
+                                } else {
+                                    a.rol(rax, shift)
+                                }
+                                .unwrap();
+                                if product {
+                                    a.imul_3(rax, rax, -1393).unwrap();
+                                }
+                            } else {
+                                a.add(eax, dword_ptr(rcx + rdx * 4 + 4 * off)).unwrap();
+                                if right {
+                                    a.ror(eax, shift)
+                                } else {
+                                    a.rol(eax, shift)
+                                }
+                                .unwrap();
+                                if product {
+                                    a.imul_3(eax, eax, -179).unwrap();
+                                }
+                            }
+                        }
+                        a.add(rdx, 2).unwrap();
+                        a.cmp(rdx, 48).unwrap();
+                        a.jne(top).unwrap();
+                    });
+                    assert!(matches!(Kernel::compile(&ops), Some(Kernel::Fold(_))));
+                    let mut data: [u8; 400] = core::array::from_fn(|i| (61 * i + i / 9) as u8);
+                    let mut cpu = input();
+                    cpu.gpr[2] = 0;
+                    for skew in [0, 1, 3] {
+                        cpu.gpr[1] = data.as_ptr() as u64 + skew;
+                        for n in [1, 2, 7, 24, 31] {
+                            compare(&ops, &cpu, n, &mut data);
+                        }
+                    }
+                    for change in [0, 1, 2] {
+                        let mut bad = ops.clone();
+                        match change {
+                            0 => bad[1].x ^= 1,
+                            1 => bad[1].imm = 2,
+                            _ => bad[1].w = if wide { 32 } else { 64 },
+                        }
+                        assert!(Kernel::compile(&bad).is_none());
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn reassociate_strided_fields_without_dropping_or_reusing_inputs() {
+    for stride in [1, 3, 4, 12, 21] {
+        for xor in [false, true] {
+            let ops = assemble(|a| {
+                let mut top = a.create_label();
+                a.set_label(&mut top).unwrap();
+                a.mov(r8d, dword_ptr(rcx + rdx - 3 * stride)).unwrap();
+                a.mov(r9d, dword_ptr(rcx + rdx - 2 * stride)).unwrap();
+                if xor { a.xor(r8, rax) } else { a.add(r8, rax) }.unwrap();
+                a.mov(r10d, dword_ptr(rcx + rdx - stride)).unwrap();
+                if xor { a.xor(r10, r9) } else { a.add(r10, r9) }.unwrap();
+                if xor { a.xor(r10, r8) } else { a.add(r10, r8) }.unwrap();
+                a.mov(eax, dword_ptr(rcx + rdx)).unwrap();
+                if xor {
+                    a.xor(rax, r10)
+                } else {
+                    a.add(rax, r10)
+                }
+                .unwrap();
+                a.add(rdx, 4 * stride).unwrap();
+                a.cmp(rdx, 83 * stride).unwrap();
+                a.jne(top).unwrap();
+            });
+            assert!(matches!(Kernel::compile(&ops), Some(Kernel::Fold(_))));
+            let mut bytes: [u8; 1800] = core::array::from_fn(|i| (i * 137 + i / 3) as u8);
+            for skew in 0..4 {
+                let mut cpu = input();
+                cpu.gpr[1] = bytes.as_ptr() as u64 + skew;
+                cpu.gpr[2] = 3 * stride as u64;
+                for n in [0, 1, 2, 11, 19, 20, 27] {
+                    compare(&ops, &cpu, n, &mut bytes);
+                }
+            }
+            for change in 0..6 {
+                let mut bad = ops.clone();
+                match change {
+                    0 => bad[4].r1 = 10,
+                    1 => bad[5].r1 = 9,
+                    2 => bad[2].x = if xor { A_ADD } else { A_XOR },
+                    3 => bad[3].disp += 1,
+                    4 => bad[8].imm += 1,
+                    _ => bad[3].disp = bad[1].disp,
+                }
+                assert!(Kernel::compile(&bad).is_none(), "change {change}");
+            }
+        }
+    }
+}

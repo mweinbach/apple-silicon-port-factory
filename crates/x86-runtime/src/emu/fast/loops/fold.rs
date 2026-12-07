@@ -2,9 +2,9 @@
 //! A register may hold alternating temporaries, the accumulator, or both.
 //! Exactly one written GPR may be live on entry to each arithmetic body.
 //!
-//! Follow its output backwards, consuming every input load exactly once in
-//! reverse program order. Accept only repeated applications of the same
-//! recurrence. Run the final iteration with the original operations so even
+//! Prove the result is an associative reduction or follow its output backwards,
+//! consuming every load once in reverse program order for a repeated recurrence.
+//! Run the final iteration with the original operations so even
 //! dead-on-entry temporaries and their ABI widths are correct on every exit.
 
 use super::control::{Step, Stop};
@@ -56,6 +56,7 @@ enum Node {
     Offset(Id, u8),
     Masked(Id, u32, u32),
     Constant(u64),
+    Rotate(Id, u8),
     Binary(Op, Id, Id),
 }
 
@@ -64,6 +65,7 @@ struct Formula {
     op: Op,
     factor: Factor,
     scale_after: bool,
+    rotate: u8,
     mapping: Option<Mapping>,
 }
 
@@ -73,6 +75,7 @@ struct Graph {
     written: u16,
     live: u16,
     loads: usize,
+    stride: u64,
     first: Address,
     bits: u8,
     width: u8,
@@ -96,6 +99,7 @@ impl Graph {
             written: 0,
             live: 0,
             loads: 0,
+            stride: 0,
             first: Address::new(load)?,
             bits: Self::bits(load),
             width,
@@ -139,9 +143,15 @@ impl Graph {
 
     fn load(&mut self, op: &FastOp) -> Option<Id> {
         let a = Address::new(op)?;
+        if self.loads == 1 {
+            self.stride = a.disp.wrapping_sub(self.first.disp);
+            if !(1..=9 * u64::from(u16::MAX)).contains(&self.stride) {
+                return None;
+            }
+        }
         if !matches!(self.bits, 8 | 16 | 32 | 64)
             || Self::bits(op) != self.bits
-            || !a.follows(&self.first, self.loads as u64 * u64::from(self.bits / 8))
+            || !a.follows(&self.first, self.loads as u64 * self.stride)
         {
             return None;
         }
@@ -239,6 +249,15 @@ impl Graph {
         }
         let (kind, a, b) = match op.kind {
             K_MOV_RR => return self.read(op.r1),
+            K_ROT_RI if op.x <= 1 && (1..u64::from(op.w)).contains(&op.imm) => {
+                let x = self.read(op.r0)?;
+                let amount = if op.x == 0 {
+                    op.imm as u8
+                } else {
+                    op.w - op.imm as u8
+                };
+                return Some(self.push(Node::Rotate(x, amount)));
+            }
             K_ALU_RR | K_ALU_RM => {
                 let kind = match op.x & 63 {
                     A_ADD => Op::Add,
@@ -308,6 +327,10 @@ impl Graph {
     fn peel(&self, id: Id, load: usize) -> Option<(Id, Formula)> {
         let after = self.scale(id);
         let mix = after.map_or(id, |(v, _)| v);
+        let (mix, rotate) = match self.nodes[mix] {
+            Node::Rotate(x, count) => (x, count),
+            _ => (mix, 0),
+        };
         let Node::Binary(op @ (Op::Xor | Op::Add), a, b) = self.nodes[mix] else {
             return None;
         };
@@ -318,6 +341,8 @@ impl Graph {
         };
         let (prev, factor) = if let Some((_, f)) = after {
             (rest, f)
+        } else if rotate != 0 {
+            (rest, Factor::Immediate(1))
         } else {
             self.scale(rest).unwrap_or((rest, Factor::Immediate(1)))
         };
@@ -327,14 +352,58 @@ impl Graph {
                 op,
                 factor,
                 scale_after: after.is_some(),
+                rotate,
                 mapping,
             },
         ))
     }
 
+    // Look through a balanced or reordered ADD/XOR tree. A multiset of
+    // terms with exactly one entry value and every original load once
+    // can be evaluated sequentially in the guest's memory order.
+    fn associative(&self, acc: u8) -> Option<Formula> {
+        let root = self.current[acc as usize];
+        let Node::Binary(op @ (Op::Add | Op::Xor), _, _) = self.nodes[root] else {
+            return None;
+        };
+        let mut pending = vec![root];
+        let mut seen = 0u64;
+        let mut count = 0;
+        while let Some(id) = pending.pop() {
+            count += 1;
+            if count > 2 * self.loads + 1 {
+                return None;
+            }
+            let term = match self.nodes[id] {
+                Node::Binary(k, a, b) if k == op => {
+                    pending.extend([a, b]);
+                    continue;
+                }
+                Node::Input(r) if r == acc => 1,
+                Node::Load(i, None) => 2u64.checked_shl(i as u32)?,
+                _ => return None,
+            };
+            if seen & term != 0 {
+                return None;
+            }
+            seen |= term;
+        }
+        if seen.count_ones() as usize != self.loads + 1 {
+            return None;
+        }
+        Some(Formula {
+            op,
+            factor: Factor::Immediate(1),
+            scale_after: false,
+            rotate: 0,
+            mapping: None,
+        })
+    }
+
     fn solve(&self, step: Step, stop: Stop) -> Option<(u8, Formula)> {
         let carried = self.live & self.written;
-        if carried.count_ones() != 1
+        if self.loads == 0
+            || carried.count_ones() != 1
             || self.written & (1 << step.reg) != 0
             || self.live & (1 << step.reg) != 0
             || (stop.other() < 16 && self.written & (1 << stop.other()) != 0)
@@ -347,10 +416,14 @@ impl Graph {
                 return None;
             }
         }
-        if self.first.scale(step.reg) * step.delta != self.loads as u64 * u64::from(self.bits / 8) {
+        let advance = self.first.scale(step.reg) * step.delta;
+        if advance == 0 || (self.loads > 1 && advance != self.loads as u64 * self.stride) {
             return None;
         }
         let acc = carried.trailing_zeros() as u8;
+        if let Some(formula) = self.associative(acc) {
+            return Some((acc, formula));
+        }
         let mut id = self.current[acc as usize];
         let mut formula = None;
         for load in (0..self.loads).rev() {
@@ -369,6 +442,7 @@ impl Graph {
 
 pub(super) struct Fold {
     addr: Address,
+    stride: u64,
     step: Step,
     stop: Stop,
     acc: u8,
@@ -390,6 +464,7 @@ impl Fold {
         let (acc, formula) = graph.solve(step, stop)?;
         Some(Self {
             addr: graph.first,
+            stride: graph.first.scale(step.reg) * step.delta / graph.loads as u64,
             step,
             stop,
             acc,
@@ -409,9 +484,11 @@ impl Fold {
         let n = self.stop.trips(cpu, self.step, limit);
         let first = self.addr.at(cpu);
         if n == 0
-            || !is_valid_guest_range(
+            || !span(
                 first,
-                (n * self.unroll) as usize * usize::from(self.bits / 8),
+                self.stride,
+                usize::from(self.bits / 8),
+                n * self.unroll,
             )
         {
             return 0;
@@ -447,8 +524,18 @@ impl Fold {
 
     #[inline(always)]
     unsafe fn fold<const W: u32>(&self, acc: u64, k: u64, start: u64, len: u32) -> u64 {
-        let words = (0..len)
-            .map(|i| unsafe { mem::load_acq(start as usize + i as usize * (W as usize / 8), W) });
+        let mask = u64::from(W / 8 - 1);
+        let addresses = (0..len).map(|i| (start + u64::from(i) * self.stride) as usize);
+        // Most arithmetic folds use the natural element stride. A field
+        // in a packed record may be misaligned on every iteration.
+        if W > 8 && self.stride & mask == 0 && start & mask != 0 {
+            return self.combine(
+                acc,
+                k,
+                addresses.map(|p| unsafe { mem::load_acq_misaligned(p, W) }),
+            );
+        }
+        let words = addresses.map(|p| unsafe { mem::load_acq(p, W) });
         if W == 8 {
             if let Some(mapping) = self.formula.mapping {
                 return self.combine(acc, k, words.map(|v| mapping.apply(v)));
@@ -459,6 +546,23 @@ impl Fold {
 
     #[inline(always)]
     fn combine(&self, acc: u64, k: u64, words: impl Iterator<Item = u64>) -> u64 {
+        if self.formula.rotate != 0 {
+            let shift = u32::from(self.formula.rotate);
+            let apply = |v: u64, x| match self.formula.op {
+                Op::Add => v.wrapping_add(x),
+                Op::Xor => v ^ x,
+                _ => unreachable!(),
+            };
+            return if self.width == 32 {
+                u64::from(words.fold(acc as u32, |v, x| {
+                    (apply(u64::from(v), x) as u32)
+                        .rotate_left(shift)
+                        .wrapping_mul(k as u32)
+                }))
+            } else {
+                words.fold(acc, |v, x| apply(v, x).rotate_left(shift).wrapping_mul(k))
+            };
+        }
         // Avoid a loop-carried multiply for plain checksums. Keep each
         // acquire load even when the result is reduced out of order.
         if k == 1 {
