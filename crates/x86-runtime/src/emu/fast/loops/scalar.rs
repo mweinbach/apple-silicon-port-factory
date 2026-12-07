@@ -19,9 +19,16 @@ const _: () = assert!(BLK_MAX_INSNS == 32 && LAST < VECTOR_TAG);
 const MEMORY: u8 = 40;
 const LOAD: u8 = MEMORY + 2;
 
+// Bit 15 of a token selects a variant inside its row. It never contributes
+// to the indirect branch address. Conditional writes are tracked by the
+// dispatcher itself, so a guard also returns their exact completed subset.
+const VARIANT: u8 = 128;
+
 fn writes_register(op: &FastOp) -> bool {
     match op.kind {
         K_NOP | K_MOV_MR | K_MOV_MI | K_ALU_MI | K_ALU_MR => false,
+        K_SHIFT_RCL | K_CMOV_RR if op.w == 64 => false,
+        K_HI8 => op.r0 != 0x40,
         K_ALU_RR | K_ALU_RI | K_ALU_RM => !matches!(op.x & 63, A_CMP | A_TEST),
         _ => true,
     }
@@ -55,6 +62,10 @@ fn encode(op: &FastOp, compare: u8) -> Option<(u16, u16)> {
             dst = op.r1;
             46 + size(op.w)?
         }
+        K_HI8 if op.r0 == 0x40 && (0x80..=0x83).contains(&op.r1) && op.w == 8 && sub == 0 => {
+            dst = op.r1 & 15;
+            46 | VARIANT
+        }
         K_ALU_RR | K_ALU_RI | K_ALU_RM if matches!(sub, A_CMP | A_TEST) => {
             let width = size(op.w)?;
             match op.kind {
@@ -78,8 +89,11 @@ fn encode(op: &FastOp, compare: u8) -> Option<(u16, u16)> {
         K_ALU_RI if sub < A_CMP => 16 + 6 * wide + sub,
         K_MOV_RI => 16 + 6 * wide + 5,
         K_SHIFT_RI if sub <= S_SAR && (1..u64::from(op.w)).contains(&op.imm) => 28 + 3 * wide + sub,
-        // At count zero a 64-bit shift would leave last_bits unmodified.
-        K_SHIFT_RCL if sub <= S_SAR && op.w == 32 => 34 + sub,
+        K_SHIFT_RCL if sub <= S_SAR => (34 + sub) | (wide << 7),
+        K_HI8 if matches!(sub, 1 | 2) && (0x80..=0x83).contains(&op.r1) => {
+            src = op.r1 & 15;
+            (if sub == 1 { 37 } else { 60 + 2 * wide }) | VARIANT
+        }
         K_MOVZX_RR if matches!(sub, 8 | 16) => 37 + size(sub)?,
         K_LEA => MEMORY + wide,
         K_MOVZX_RM if matches!(sub, 8 | 16) => LOAD + size(sub)?,
@@ -91,17 +105,17 @@ fn encode(op: &FastOp, compare: u8) -> Option<(u16, u16)> {
         K_MOVSX_RM if sub == 32 && wide != 0 => 95,
         // A 32-bit conditional move always zero-extends the result and
         // updates last_bits, including when the condition is false.
-        K_CMOV_RR if op.w == 32 && matches!(compare, 32 | 64) => {
+        K_CMOV_RR if matches!(compare, 32 | 64) => {
             let cc = match sub {
                 1..=10 => sub - 1,
                 13..=16 => sub - 3,
                 _ => return None,
             };
-            96 + u8::from(compare == 64) * 14 + cc
+            (96 + u8::from(compare == 64) * 14 + cc) | (wide << 7)
         }
         _ => return None,
     };
-    if matches!(id, MEMORY..=59 | 66..=93 | 95 | 124..=127) {
+    if matches!(id & !VARIANT, MEMORY..=59 | 66..=93 | 95 | 124..=127) {
         if op.index > RNONE {
             return None;
         }
@@ -197,7 +211,8 @@ pub(in crate::emu) unsafe fn run(
     mut writes: u16,
 ) -> usize {
     let n = count(tag);
-    let (done, producer, lhs, rhs) = unsafe { dispatch::run(&mut cpu.gpr, ops, tokens, n) };
+    let (done, producer, lhs, rhs, conditional) =
+        unsafe { dispatch::run(&mut cpu.gpr, ops, tokens, n) };
     if done < n {
         // An address guard stopped before the access. Only the successful
         // prefix has defined registers. No guest access is repeated.
@@ -209,6 +224,7 @@ pub(in crate::emu) unsafe fn run(
         }
     }
     if cpu.jx.lb_on != 0 {
+        writes |= conditional;
         while writes != 0 {
             cpu.last_bits[writes.trailing_zeros() as usize] = 64;
             writes &= writes - 1;

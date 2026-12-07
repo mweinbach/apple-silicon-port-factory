@@ -109,21 +109,38 @@ macro_rules! shifts {
         )
     };
 }
+macro_rules! record_write {
+    () => {
+        "mov {s}, #1\nlsl {s}, {s}, {d}\norr {written}, {written}, {s}"
+    };
+}
+
 // Count zero still zero-extends a word, with the previous flags intact.
+// A zero-count doubleword shift makes no write at all.
 macro_rules! cl {
     ($ins:literal) => {
         row!(
             "ldr {v}, [{regs}, {d}, lsl #3]",
-            "mov {v:w}, {v:w}",
             "ldr {tmp:w}, [{regs}, #8]",
+            "tbnz {tok:w}, #15, 6f",
+            "mov {v:w}, {v:w}",
             "and {tmp:w}, {tmp:w}, #31",
             "cbz {tmp:w}, 5f",
             "mov {pending}, {op}",
             "mov {pa}, {v}",
             "mov {pb}, {tmp}",
             concat!($ins, " {v:w}, {v:w}, {tmp:w}"),
+            "b 5f",
+            "6: and {tmp:w}, {tmp:w}, #63",
+            "cbz {tmp:w}, 8f",
+            "mov {pending}, {op}",
+            "mov {pa}, {v}",
+            "mov {pb}, {tmp}",
+            concat!($ins, " {v}, {v}, {tmp}"),
+            record_write!(),
             "5:",
-            put!()
+            put!(),
+            "8:"
         )
     };
 }
@@ -131,6 +148,9 @@ macro_rules! extend {
     ($ins:literal, $w:literal) => {
         row!(
             "ldr {v}, [{regs}, {s}, lsl #3]",
+            "tbz {tok:w}, #15, 6f",
+            "lsr {v}, {v}, #8",
+            "6:",
             concat!($ins, " {v:", $w, "}, {v:w}"),
             put!()
         )
@@ -174,8 +194,17 @@ macro_rules! select_cc {
             "ldr {tmp}, [{regs}, {s}, lsl #3]",
             "ldr {v}, [{regs}, {d}, lsl #3]",
             concat!("cmp {pa:", $w, "}, {pb:", $w, "}"),
+            "tbnz {tok:w}, #15, 6f",
             concat!("csel {v:w}, {tmp:w}, {v:w}, ", $cc),
-            put!()
+            "b 5f",
+            "6:",
+            concat!("b.", $cc, " 7f"),
+            "b 8f",
+            "7: mov {v}, {tmp}",
+            record_write!(),
+            "5:",
+            put!(),
+            "8:"
         )
     };
 }
@@ -227,17 +256,18 @@ pub(super) unsafe fn run(
     ops: *const FastOp,
     tokens: *const u16,
     n: usize,
-) -> (usize, *const FastOp, u64, u64) {
+) -> (usize, *const FastOp, u64, u64, u16) {
     debug_assert!((4..BLK_MAX_INSNS).contains(&n));
     let mut left = n;
-    let (pending, a, b);
-    // SAFETY: every row has at most 29 instructions before alignment.
+    let (pending, a, b, written): (_, _, _, u64);
+    // SAFETY: every row fits within its 32-instruction alignment.
     // Acquire/release accesses require the natural alignment and a numeric
     // guard for eight bytes. Anything else resumes at the original op.
     // A guard precedes every mutation of the pending producer for that op.
     unsafe {
         core::arch::asm!(
             "adr {table}, 3f",
+            "mov {written}, xzr",
             "mov {pending}, xzr", "mov {pa}, xzr", "mov {pb}, xzr",
             select!(),
             ".p2align 7",
@@ -253,7 +283,8 @@ pub(super) unsafe fn run(
             row!(guard!(1), "ldarh {v:w}, [{addr}]", put!()),
             row!(guard!(3), "ldar {v:w}, [{addr}]", put!()),
             row!(guard!(7), "ldar {v}, [{addr}]", put!()),
-            row!(guard!(), "ldr {v}, [{regs}, {d}, lsl #3]", "stlrb {v:w}, [{addr}]"),
+            row!("mov {target}, {tok}", guard!(), "ldr {v}, [{regs}, {d}, lsl #3]",
+                 "tbz {target:w}, #15, 6f", "lsr {v}, {v}, #8", "6: stlrb {v:w}, [{addr}]"),
             row!(guard!(1), "ldr {v}, [{regs}, {d}, lsl #3]", "stlrh {v:w}, [{addr}]"),
             row!(guard!(3), "ldr {v}, [{regs}, {d}, lsl #3]", "stlr {v:w}, [{addr}]"),
             row!(guard!(7), "ldr {v}, [{regs}, {d}, lsl #3]", "stlr {v}, [{addr}]"),
@@ -283,7 +314,7 @@ pub(super) unsafe fn run(
             row!(guard!(1), "ldarh {v:w}, [{addr}]", "sxth {v}, {v:w}", put!()),
             extend!("sxtw", "x"),
             row!(guard!(3), "ldar {v:w}, [{addr}]", "sxtw {v}, {v:w}", put!()),
-            // 96..123. CMOV32 following a proved 32- or 64-bit comparison.
+            // 96..123. CMOV following a proved 32- or 64-bit comparison.
             conditions!("w"), conditions!("x"),
             // 124..127. Unlocked ADD with a register source.
             read_lhs!(memory_rhs!(), "add {v}, {pa}, {pb}\nstlr"),
@@ -294,11 +325,12 @@ pub(super) unsafe fn run(
             left = inout(reg) left,
             limit = in(reg) (1u64 << 47) - 0x10000 - 8,
             pending = out(reg) pending, pa = out(reg) a, pb = out(reg) b,
+            written = out(reg) written,
             table = out(reg) _, target = out(reg) _, tok = out(reg) _,
             d = out(reg) _, s = out(reg) _, tmp = out(reg) _,
             v = out(reg) _, addr = out(reg) _,
             options(nostack),
         );
     }
-    (n - left, pending, a, b)
+    (n - left, pending, a, b, written as u16)
 }

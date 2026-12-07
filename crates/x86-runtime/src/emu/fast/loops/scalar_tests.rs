@@ -15,7 +15,7 @@ fn check(ops: &[FastOp], cpu: &Cpu, expected: usize, bytes: &mut [u64]) -> u8 {
     assert_eq!(done, expected);
     same(&actual, &reference);
     assert_eq!(bytes, result);
-    (tokens[0] >> 8) as u8
+    ((tokens[0] >> 8) & 127) as u8
 }
 
 #[test]
@@ -124,8 +124,14 @@ fn scalar_native_dispatch_covers_every_row_and_live_flag_producer() {
                     cpu.gpr[0] = a;
                     cpu.gpr[3] = b;
                     cpu.gpr[1] = u64::MAX;
-                    cpu.jx.lb_on = 1;
-                    check(&ops, &cpu, 5, &mut words);
+                    for dest in [32, 64] {
+                        ops[3].w = dest;
+                        ops[4].w = dest;
+                        for track in [0, 1] {
+                            cpu.jx.lb_on = track;
+                            check(&ops, &cpu, 5, &mut words);
+                        }
+                    }
                 }
             }
         }
@@ -134,7 +140,41 @@ fn scalar_native_dispatch_covers_every_row_and_live_flag_producer() {
 }
 
 #[test]
-fn scalar_cmov_requires_a_proved_compare_and_excludes_conditional_width_writes() {
+fn scalar_partial_guards_retain_conditional_widths_and_high_byte_sources() {
+    let ops = assemble(|a| {
+        a.cmp(rax, rbx).unwrap();
+        a.cmovb(r10, r11).unwrap();
+        a.shl(r9, cl).unwrap();
+        a.mov(byte_ptr(rsi + rdx * 2 + 1), ch).unwrap();
+        a.movzx(ebx, ah).unwrap();
+        a.movsx(eax, ch).unwrap();
+        a.mov(r11, qword_ptr(rdi)).unwrap();
+        a.adc(r12d, 1).unwrap();
+    });
+    let mut words = [0x1234_5678_9abc_def0u64; 4];
+    let mut cpu = input();
+    cpu.gpr[2] = 1;
+    cpu.gpr[6] = words.as_mut_ptr() as u64;
+    cpu.gpr[0] = 0x8135_7878_71fe_a500;
+    cpu.last_bits[9] = 8;
+    cpu.last_bits[10] = 16;
+    for track in [0, 1] {
+        cpu.jx.lb_on = track;
+        for count in [0, 1, 31, 32, 63, 64, 127, 128, 255] {
+            cpu.gpr[1] = 0xffff_ffff_ffff_f300 | count;
+            for rhs in [0, u64::MAX] {
+                cpu.gpr[3] = rhs;
+                for (offset, done) in [(0, 7), (1, 6)] {
+                    cpu.gpr[7] = cpu.gpr[6] + offset;
+                    check(&ops, &cpu, done, &mut words);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn scalar_cmov_requires_a_proved_compare_and_a_full_width_destination() {
     let ops = assemble(|a| {
         a.cmp(eax, ebx).unwrap();
         a.mov(ecx, edx).unwrap();
@@ -150,7 +190,7 @@ fn scalar_cmov_requires_a_proved_compare_and_excludes_conditional_width_writes()
         match i {
             0 => changed[0].x = A_TEST,
             1 => changed[0].w = 16,
-            2 => changed[3].w = 64,
+            2 => changed[3].w = 16,
             3 => changed[3].x = 12,
             4 => changed[3].x = 11,
             5 => changed[1].kind = K_SHIFT_RCL,
@@ -246,7 +286,7 @@ fn scalar_keeps_carry_consumers_generic_steps_and_special_addresses_out() {
             0 => reject[3].base |= B_ADDR32,
             1 => reject[3].base |= B_GS,
             2 => reject[3].base = RNONE,
-            3 => reject[2].w = 64,
+            3 => reject[2].w = 16,
             4 => reject[3].r0 = 4,
             5 => reject[1].x = A_SBB,
             6 => reject[2].kind = K_GENERIC,
