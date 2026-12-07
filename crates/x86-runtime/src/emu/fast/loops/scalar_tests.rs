@@ -235,6 +235,60 @@ fn scalar_partial_guards_retain_conditional_widths_and_high_byte_sources() {
 }
 
 #[test]
+fn scalar_signed_products_override_only_carry_and_overflow_until_replaced() {
+    let extremes = [
+        0u64,
+        1,
+        u64::MAX,
+        7,
+        0x7fff_ffff,
+        0x8000_0000,
+        i64::MAX as u64,
+        i64::MIN as u64,
+        0x8000_0000_ffff_ffff,
+        0xc131_4345_6981_1751,
+    ];
+    for wide in [false, true] {
+        for immediate in [false, true] {
+            let ops = assemble(|a| {
+                a.cmp(al, dl).unwrap();
+                a.mov(r8, rax).unwrap();
+                a.mov(r9d, edx).unwrap();
+                a.nop().unwrap();
+                match (wide, immediate) {
+                    (false, false) => a.imul_2(eax, edx),
+                    (true, false) => a.imul_2(rax, rdx),
+                    (false, true) => a.imul_3(eax, eax, -7),
+                    (true, true) => a.imul_3(rax, rax, -7),
+                }
+                .unwrap();
+                a.mov(r11, qword_ptr(rdi)).unwrap();
+                a.imul_3(r12, rdx, -1).unwrap();
+                a.shl(r10, cl).unwrap();
+                a.adc(eax, 0).unwrap();
+            });
+            let mut words = [0x38u64];
+            let mut cpu = input();
+            for x in extremes {
+                for y in extremes {
+                    cpu.gpr[0] = x;
+                    cpu.gpr[2] = y;
+                    cpu.gpr[7] = 0;
+                    // A guard commits the product alone or over a deferred CMP.
+                    check(&ops, &cpu, 5, &mut words);
+                    check(&ops[1..], &cpu, 4, &mut words);
+                    cpu.gpr[7] = words.as_mut_ptr() as u64;
+                    for count in [0, 1, 63, 64] {
+                        cpu.gpr[1] = count;
+                        check(&ops, &cpu, 8, &mut words);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn scalar_cmov_requires_a_proved_compare_and_a_full_width_destination() {
     let ops = assemble(|a| {
         a.cmp(eax, ebx).unwrap();
@@ -246,7 +300,7 @@ fn scalar_cmov_requires_a_proved_compare_and_a_full_width_destination() {
     let accepts =
         |ops: &[FastOp]| scalar::prepare(ops, &mut Box::default(), 0, ops.len()).is_some();
     assert!(accepts(&ops));
-    for i in 0..8 {
+    for i in 0..10 {
         let mut changed = ops.clone();
         match i {
             0 => changed[0].x = A_ADD,
@@ -256,6 +310,8 @@ fn scalar_cmov_requires_a_proved_compare_and_a_full_width_destination() {
             4 => changed[3].x = 11,
             5 => changed[1].kind = K_SHIFT_RCL,
             6 => changed[1].kind = K_NEG_R,
+            7 => changed[1].kind = K_IMUL_RR,
+            8 => changed[1].kind = K_IMUL_RRI,
             _ => changed[0].kind = K_MOV_RR,
         }
         assert!(!accepts(&changed));

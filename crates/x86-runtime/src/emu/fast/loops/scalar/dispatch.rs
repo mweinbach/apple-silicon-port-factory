@@ -6,6 +6,7 @@ use super::*;
 
 const _: () = {
     assert!(core::mem::size_of::<FastOp>() == 32);
+    assert!(core::mem::align_of::<FastOp>() >= 4);
     assert!(core::mem::offset_of!(FastOp, disp) == 8);
     assert!(core::mem::offset_of!(FastOp, imm) == 16);
     assert!(core::mem::offset_of!(FastOp, w) == 26);
@@ -88,7 +89,7 @@ macro_rules! alu {
     };
 }
 macro_rules! unary {
-    ($w:literal, $store:expr) => {
+    ($w:literal, $store:expr, $neg_variant:expr, $not_variant:expr) => {
         concat!(
             row!(
                 "ldr {v}, [{regs}, {s}, lsl #3]",
@@ -96,12 +97,14 @@ macro_rules! unary {
                 $store
             ),
             row!(
+                $neg_variant,
                 "ldr {pa}, [{regs}, {d}, lsl #3]",
                 "mov {pending}, {op}",
                 concat!("neg {v:", $w, "}, {pa:", $w, "}"),
                 $store
             ),
             row!(
+                $not_variant,
                 "ldr {v}, [{regs}, {d}, lsl #3]",
                 concat!("mvn {v:", $w, "}, {v:", $w, "}"),
                 $store
@@ -354,8 +357,8 @@ pub(super) unsafe fn run(
             select!(),
             ".p2align 7",
             "3:",
-            alu!("w", rr!(), put_integer!()), unary!("w", put_integer!()),
-            alu!("x", rr!(), put!()), unary!("x", put!()),
+            alu!("w", rr!(), put_integer!()), unary!("w", put_integer!(), "", ""),
+            alu!("x", rr!(), put!()), unary!("x", put!(), "tbnz {tok:w}, #15, 70f", "tbnz {tok:w}, #15, 71f"),
             alu!("w", ri!(), put_integer!()), row!("ldr {v:w}, [{op}, #16]", put_integer!()),
             alu!("x", ri!(), put!()),
             row!("tbnz {tok:w}, #15, 60f", "ldr {v}, [{op}, #16]", put!()),
@@ -461,13 +464,32 @@ pub(super) unsafe fn run(
             "62: str {addr}, [{regs}, #32]",
             "add {op}, {op}, #32", "subs {left}, {left}, #1", "b.eq 9f",
             select!(),
+            // IMUL reg,reg or reg,reg,imm. Keep the low result and
+            // compare the full signed product with its sign extension.
+            // A tag of 2 clears CF/OF, 3 sets both. Other flags stay live.
+            "70: ldr {addr}, [{regs}, {d}, lsl #3]",
+            "ldr {tmp}, [{regs}, {s}, lsl #3]", "b 72f",
+            "71: ldr {addr}, [{regs}, {s}, lsl #3]",
+            "ldr {tmp}, [{op}, #16]",
+            "72: ldrb {tok:w}, [{op}, #26]",
+            "tbnz {tok:w}, #6, 73f",
+            "smull {v}, {addr:w}, {tmp:w}",
+            "cmp {v}, {v:w}, sxtw",
+            "mov {v:w}, {v:w}", "b 74f",
+            "73: mul {v}, {addr}, {tmp}",
+            "smulh {tmp}, {addr}, {tmp}",
+            "cmp {tmp}, {v}, asr #63",
+            "74: cset {tmp:w}, ne", "orr {tmp:w}, {tmp:w}, #2",
+            "bfi {pending}, {tmp}, #0, #2", put!(),
+            "add {op}, {op}, #32", "subs {left}, {left}, #1", "b.eq 9f",
+            select!(),
             "9:",
             regs = in(reg) regs.as_mut_ptr(),
             stream = inout(reg) tokens => _,
             op = inout(reg) ops => _,
             left = inout(reg) left,
             limit = in(reg) (1u64 << 47) - 0x10000 - 8,
-            pending = inout(reg) flags.op, pa = inout(reg) flags.lhs, pb = inout(reg) flags.rhs,
+            pending = inout(reg) flags.tagged, pa = inout(reg) flags.lhs, pb = inout(reg) flags.rhs,
             written = out(reg) written,
             table = out(reg) _, target = out(reg) _, tok = out(reg) _,
             d = out(reg) _, s = out(reg) _, tmp = out(reg) _,

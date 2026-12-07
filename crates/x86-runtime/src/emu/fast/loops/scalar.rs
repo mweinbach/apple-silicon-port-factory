@@ -65,7 +65,9 @@ fn comparison(op: &FastOp, previous: Comparison) -> Comparison {
             }
         }
         K_ALU_RR | K_ALU_RI | K_ALU_RM | K_ALU_MI | K_ALU_MR | K_SHIFT_RI | K_SHIFT_RCL
-        | K_NEG_R | K_BSR_RR | K_BSF_RR | K_TZCNT_RR | K_LZCNT_RR => Comparison::None,
+        | K_NEG_R | K_BSR_RR | K_BSF_RR | K_TZCNT_RR | K_LZCNT_RR | K_IMUL_RR | K_IMUL_RRI => {
+            Comparison::None
+        }
         _ => previous,
     }
 }
@@ -121,6 +123,8 @@ fn encode(op: &FastOp, compare: Comparison) -> Option<(u16, u16)> {
         _ if !writable(dst) || !matches!(op.w, 32 | 64) => return None,
         K_ALU_RR if sub < A_CMP => 8 * wide + sub,
         K_MOV_RR => 8 * wide + 5,
+        K_IMUL_RR => 14 | VARIANT,
+        K_IMUL_RRI => 15 | VARIANT,
         K_NEG_R => 8 * wide + 6,
         K_NOT_R => 8 * wide + 7,
         K_ALU_RI if sub < A_CMP => 16 + 6 * wide + sub,
@@ -353,7 +357,7 @@ unsafe fn one(
         }
     }
     if done == n && tag & KILLED != 0 {
-        pending.op = core::ptr::null();
+        pending.clear();
     }
     done
 }

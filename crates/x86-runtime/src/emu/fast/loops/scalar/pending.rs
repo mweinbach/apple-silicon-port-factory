@@ -5,30 +5,46 @@ use super::*;
 
 #[derive(Default)]
 pub(super) struct Pending {
-    pub(super) op: *const FastOp,
+    // A two- or three-operand IMUL only overwrites CF and OF. Record
+    // that partial update in the two unused alignment bits of the saved
+    // producer. An ordinary flag write replaces the whole pointer, which
+    // also cancels the override. Null with a tag uses CPU flags as a base.
+    pub(super) tagged: *const FastOp,
     pub(super) lhs: u64,
     pub(super) rhs: u64,
 }
 
 impl Pending {
-    // The only writer is the dispatcher. It saves either a null pointer
-    // or a pointer to the current operation in the immutable decode arena.
+    #[inline(always)]
+    pub(super) fn clear(&mut self) {
+        self.tagged = core::ptr::null();
+    }
+
+    // The only writer is the dispatcher. Strip the tag before inspecting
+    // an operation in the immutable decode arena, even for an empty base.
     #[inline]
     pub(super) unsafe fn commit(&mut self, cpu: &mut Cpu) {
-        let Some(op) = (unsafe { self.op.as_ref() }) else {
-            return;
-        };
-        if matches!(op.kind, K_CMPJ_RR | K_CMPJ_RI | K_CMPJ_RM) {
-            cpu.cmp_or_test(op.x & 63, self.lhs, self.rhs, op.w as u32);
-        } else {
-            flags(cpu, op, self.lhs, self.rhs);
+        let tag = self.tagged.addr() & 3;
+        let base = self.tagged.map_addr(|addr| addr & !3);
+        if let Some(op) = unsafe { base.as_ref() } {
+            if matches!(op.kind, K_CMPJ_RR | K_CMPJ_RI | K_CMPJ_RM) {
+                cpu.cmp_or_test(op.x & 63, self.lhs, self.rhs, op.w as u32);
+            } else {
+                flags(cpu, op, self.lhs, self.rhs);
+            }
         }
-        self.op = core::ptr::null();
+        if tag != 0 {
+            cpu.cf = tag == 3;
+            cpu.of = cpu.cf;
+        }
+        self.clear();
     }
 
     #[inline(always)]
     pub(super) unsafe fn taken(&mut self, cpu: &mut Cpu, cc: u8) -> bool {
-        if let Some(op) = unsafe { self.op.as_ref() } {
+        if self.tagged.addr() & 3 != 0 {
+            unsafe { self.commit(cpu) };
+        } else if let Some(op) = unsafe { self.tagged.as_ref() } {
             if matches!(op.kind, K_CMPJ_RR | K_CMPJ_RI | K_CMPJ_RM) {
                 return compare(op.x & 63, op.w, self.lhs, self.rhs, cc & 63);
             }

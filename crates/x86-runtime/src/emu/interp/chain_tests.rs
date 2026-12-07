@@ -55,6 +55,47 @@ fn stamp<const N: usize>(head: u64) -> (Box<BlockCache>, [u64; N], u32) {
 }
 
 #[test]
+fn scalar_chain_uses_product_overflow_and_retains_earlier_compare_flags() {
+    let head = guest(|a| {
+        let mut stop = a.create_label();
+        a.cmp(al, 5).unwrap();
+        a.je(stop).unwrap();
+        a.imul_3(r8, rdx, -1).unwrap();
+        a.jo(stop).unwrap();
+        a.mov(r9, r8).unwrap();
+        a.jne(stop).unwrap();
+        a.set_label(&mut stop).unwrap();
+        a.nop().unwrap();
+    });
+    let (bc, ips, epoch) = stamp::<3>(head);
+    for x in [0, 1, 4, 6, 127, 255] {
+        for y in [0, 7, i64::MIN as u64, i64::MAX as u64, u64::MAX] {
+            let mut cpu = Cpu::new_zeroed();
+            cpu.rip = head;
+            cpu.gpr[0] = x;
+            cpu.gpr[2] = y;
+            let mut expected = cpu.clone();
+            expected.update_flags_sub(x, 5, 8);
+            let overflow = y == i64::MIN as u64;
+            expected.cf = overflow;
+            expected.of = overflow;
+            let result =
+                unsafe { scalar::run_chain(&mut cpu, &bc, BlockCache::slot(head), epoch, 9) };
+            let links = if overflow { 1 } else { 2 };
+            assert_eq!(
+                (result.chains, result.steps, result.done),
+                (links, 2 * links + 1, 1)
+            );
+            assert_eq!(result.slot, BlockCache::slot(ips[links as usize]));
+            assert_eq!(cpu.gpr[8], y.wrapping_neg());
+            assert_eq!(cpu.gpr[9], if overflow { 0 } else { y.wrapping_neg() });
+            assert_eq!(cpu.rflags(), expected.rflags());
+            assert_eq!(cpu.pfv, expected.pfv);
+        }
+    }
+}
+
+#[test]
 fn scalar_chain_preserves_compare_through_flag_neutral_branch_and_failed_store() {
     let head = guest(|a| {
         let mut stop = a.create_label();
