@@ -85,10 +85,25 @@ impl Reduction {
 
     #[inline(always)]
     unsafe fn reduce<const W: u32>(&self, first: u64, stride: u64, n: u32, value: u64) -> u64 {
-        let words = (0..n).map(|i| {
-            let a = first + stride * u64::from(i);
-            unsafe { mem::load_acq(a as usize, W) }
-        });
+        let addresses = (0..n).map(|i| (first + stride * u64::from(i)) as usize);
+        let mask = u64::from(W / 8 - 1);
+        if stride & mask != 0 {
+            self.fold(value, addresses.map(|p| unsafe { mem::load_acq(p, W) }))
+        } else if first & mask != 0 {
+            self.fold(
+                value,
+                addresses.map(|p| unsafe { mem::load_acq_misaligned(p, W) }),
+            )
+        } else {
+            self.fold(
+                value,
+                addresses.map(|p| unsafe { mem::load_acq_aligned(p, W) }),
+            )
+        }
+    }
+
+    #[inline(always)]
+    fn fold(&self, value: u64, words: impl Iterator<Item = u64>) -> u64 {
         match self.op {
             A_ADD => words.fold(value, u64::wrapping_add),
             // Reduce with an associative operator. A release ARM64 build
