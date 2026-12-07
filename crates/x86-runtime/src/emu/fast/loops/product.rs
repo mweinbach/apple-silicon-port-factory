@@ -318,7 +318,7 @@ impl Product {
 }
 
 #[inline(always)]
-fn fold<const N: usize, T: Copy>(
+pub(super) fn fold<const N: usize, T: Copy>(
     sums: &mut [T; N],
     [a, b]: [usize; 2],
     n: u32,

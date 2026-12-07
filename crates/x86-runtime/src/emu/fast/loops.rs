@@ -22,6 +22,7 @@ mod control;
 mod fold;
 mod hash;
 mod indexed;
+mod mapped;
 mod masks;
 mod nodes;
 mod packed;
@@ -219,6 +220,7 @@ kernels! {
     Ring(indexed::Ring) => RING("ring");
     Walk(indexed::Walk) => WALK("walk") heap;
     Packed(packed::Packed) => PACKED("packed") heap split;
+    Mapped(mapped::Mapped) => MAPPED("mapped") heap split;
     VectorTransfer(vector::VectorTransfer) => VECTOR_TRANSFER("vector_transfer") heap;
     Fold(fold::Fold) => FOLD("fold") heap;
 }

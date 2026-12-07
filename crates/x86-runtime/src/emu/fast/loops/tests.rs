@@ -257,3 +257,6 @@ mod product_tests;
 
 #[path = "predicate_tests.rs"]
 mod predicate_tests;
+
+#[path = "mapped_tests.rs"]
+mod mapped_tests;
