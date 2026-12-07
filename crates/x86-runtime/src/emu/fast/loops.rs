@@ -88,28 +88,6 @@ impl Counter {
     }
 }
 
-static SCAN: Counter = Counter::new("scan");
-static MULTIPLY: Counter = Counter::new("multiply");
-static TABLE: Counter = Counter::new("table");
-static TRANSFER: Counter = Counter::new("transfer");
-static REDUCTION: Counter = Counter::new("reduction");
-static CHASE: Counter = Counter::new("chase");
-static REGISTERS: Counter = Counter::new("registers");
-static PROBE: Counter = Counter::new("probe");
-static NODES: Counter = Counter::new("nodes");
-static MASKS: Counter = Counter::new("masks");
-static PREDICATE: Counter = Counter::new("predicate");
-static PRODUCT: Counter = Counter::new("product");
-static AGGREGATE: Counter = Counter::new("aggregate");
-static POLL: Counter = Counter::new("poll");
-static ADVANCE: Counter = Counter::new("advance");
-static RECORDS: Counter = Counter::new("records");
-static SCATTER: Counter = Counter::new("scatter");
-static RING: Counter = Counter::new("ring");
-static WALK: Counter = Counter::new("walk");
-static PACKED: Counter = Counter::new("packed");
-static VECTOR_TRANSFER: Counter = Counter::new("vector_transfer");
-static FOLD: Counter = Counter::new("fold");
 static DIAMOND: Counter = Counter::new("diamond");
 static LEAF: Counter = Counter::new("leaf");
 static ROW_SCAN: Counter = Counter::new("row_scan");
@@ -129,33 +107,7 @@ fn report() {
         "emu: loop-profile region_guest_ops={}",
         REGION_OPS.load(Ordering::Relaxed)
     );
-    for counter in [
-        &PROBE,
-        &NODES,
-        &MASKS,
-        &PREDICATE,
-        &PRODUCT,
-        &AGGREGATE,
-        &POLL,
-        &ADVANCE,
-        &RECORDS,
-        &DIAMOND,
-        &LEAF,
-        &ROW_SCAN,
-        &SCATTER,
-        &RING,
-        &WALK,
-        &PACKED,
-        &VECTOR_TRANSFER,
-        &SCAN,
-        &MULTIPLY,
-        &TABLE,
-        &TRANSFER,
-        &REDUCTION,
-        &CHASE,
-        &REGISTERS,
-        &FOLD,
-    ] {
+    for counter in KERNEL_COUNTERS {
         let ops = counter.guest_ops.load(Ordering::Relaxed);
         if ops != 0 {
             log::info!("emu: loop-kernel {} guest_ops={ops}", counter.name);
@@ -187,109 +139,88 @@ struct Slot {
     kernel: Kernel,
 }
 
-enum Kernel {
-    Scan(scan::Scan),
-    Multiply(hash::Multiply),
-    Table(hash::Table),
-    Transfer(transfer::Transfer),
-    Reduction(stream::Reduction),
-    Chase(stream::Chase),
-    Registers(registers::Registers),
-    Probe(indexed::Probe),
-    Nodes(nodes::Nodes),
-    Masks(masks::Masks),
-    Predicate(predicate::Predicate),
-    Product(product::Product),
-    Aggregate(aggregate::Aggregate),
-    Poll(scan::Poll),
-    Advance(control::Advance),
-    Records(records::Records),
-    Scatter(scatter::Scatter),
-    Ring(indexed::Ring),
-    Walk(indexed::Walk),
-    Packed(packed::Packed),
-    VectorTransfer(vector::VectorTransfer),
-    Fold(fold::Fold),
+// A plan's proof, executor, counter and heap accounting must stay in sync.
+// The order here is the admission order. Only kernels explicitly marked
+// "split" have audited their bounds for two full decoder blocks.
+macro_rules! kernels {
+    ($($name:ident($ty:ty) => $counter:ident($label:literal) $($option:ident)*;)*) => {
+        $(static $counter: Counter = Counter::new($label);)*
+        static KERNEL_COUNTERS: &[&Counter] = &[$(&$counter,)* &DIAMOND, &LEAF, &ROW_SCAN];
+
+        enum Kernel {
+            $($name($ty),)*
+        }
+
+        impl Kernel {
+            fn compile(ops: &[FastOp]) -> Option<Self> {
+                let (branch, body) = ops.split_last()?;
+                if body.is_empty() || branch.kind != K_JCC || branch.imm != body[0].ip {
+                    return None;
+                }
+                let split = ops.len() > BLK_MAX_INSNS;
+                $(
+                    if !split || kernels!(@split $($option)*) {
+                        if let Some(plan) = <$ty>::compile(body, branch.x) {
+                            return Some(Self::$name(plan));
+                        }
+                    }
+                )*
+                None
+            }
+
+            fn counter(&self) -> &'static Counter {
+                match self {
+                    $(Self::$name(_) => &$counter,)*
+                }
+            }
+
+            fn heap_bytes(&self) -> usize {
+                match self {
+                    $(Self::$name(plan) => kernels!(@bytes plan $($option)*),)*
+                }
+            }
+
+            unsafe fn run(&self, cpu: &mut Cpu, limit: u32) -> u32 {
+                // The caller validated the slot and budget. Memory plans
+                // validate their own guest access ranges before execution.
+                unsafe {
+                    match self {
+                        $(Self::$name(plan) => plan.run(cpu, limit),)*
+                    }
+                }
+            }
+        }
+    };
+    (@split heap split) => { true };
+    (@split heap) => { false };
+    (@split) => { false };
+    (@bytes $plan:ident heap $($option:ident)*) => { $plan.heap_bytes() };
+    (@bytes $plan:ident) => {{ let _ = $plan; 0 }};
 }
 
-impl Kernel {
-    fn compile(ops: &[FastOp]) -> Option<Self> {
-        let (branch, body) = ops.split_last()?;
-        if body.is_empty() || branch.kind != K_JCC || branch.imm != body[0].ip {
-            return None;
-        }
-        if ops.len() > BLK_MAX_INSNS {
-            // Only these proofs admit the larger instruction budget. They
-            // explicitly bound their input sets independently of block size.
-            return masks::Masks::compile(body, branch.x)
-                .map(Self::Masks)
-                .or_else(|| packed::Packed::compile(body, branch.x).map(Self::Packed));
-        }
-        scan::Scan::compile(body, branch.x)
-            .map(Self::Scan)
-            .or_else(|| hash::Multiply::compile(body, branch.x).map(Self::Multiply))
-            .or_else(|| hash::Table::compile(body, branch.x).map(Self::Table))
-            .or_else(|| stream::Reduction::compile(body, branch.x).map(Self::Reduction))
-            .or_else(|| stream::Chase::compile(body, branch.x).map(Self::Chase))
-            .or_else(|| transfer::Transfer::compile(body, branch.x).map(Self::Transfer))
-            .or_else(|| registers::Registers::compile(body, branch.x).map(Self::Registers))
-            .or_else(|| indexed::Probe::compile(body, branch.x).map(Self::Probe))
-            .or_else(|| nodes::Nodes::compile(body, branch.x).map(Self::Nodes))
-            .or_else(|| masks::Masks::compile(body, branch.x).map(Self::Masks))
-            .or_else(|| predicate::Predicate::compile(body, branch.x).map(Self::Predicate))
-            .or_else(|| product::Product::compile(body, branch.x).map(Self::Product))
-            .or_else(|| aggregate::Aggregate::compile(body, branch.x).map(Self::Aggregate))
-            .or_else(|| scan::Poll::compile(body, branch.x).map(Self::Poll))
-            .or_else(|| control::Advance::compile(body, branch.x).map(Self::Advance))
-            .or_else(|| records::Records::compile(body, branch.x).map(Self::Records))
-            .or_else(|| scatter::Scatter::compile(body, branch.x).map(Self::Scatter))
-            .or_else(|| indexed::Ring::compile(body, branch.x).map(Self::Ring))
-            .or_else(|| indexed::Walk::compile(body, branch.x).map(Self::Walk))
-            .or_else(|| packed::Packed::compile(body, branch.x).map(Self::Packed))
-            .or_else(|| vector::VectorTransfer::compile(body, branch.x).map(Self::VectorTransfer))
-            .or_else(|| fold::Fold::compile(body, branch.x).map(Self::Fold))
-    }
-
-    fn counter(&self) -> &'static Counter {
-        match self {
-            Self::Scan(_) => &SCAN,
-            Self::Multiply(_) => &MULTIPLY,
-            Self::Table(_) => &TABLE,
-            Self::Transfer(_) => &TRANSFER,
-            Self::Reduction(_) => &REDUCTION,
-            Self::Chase(_) => &CHASE,
-            Self::Registers(_) => &REGISTERS,
-            Self::Probe(_) => &PROBE,
-            Self::Nodes(_) => &NODES,
-            Self::Masks(_) => &MASKS,
-            Self::Predicate(_) => &PREDICATE,
-            Self::Product(_) => &PRODUCT,
-            Self::Aggregate(_) => &AGGREGATE,
-            Self::Poll(_) => &POLL,
-            Self::Advance(_) => &ADVANCE,
-            Self::Records(_) => &RECORDS,
-            Self::Scatter(_) => &SCATTER,
-            Self::Ring(_) => &RING,
-            Self::Walk(_) => &WALK,
-            Self::Packed(_) => &PACKED,
-            Self::VectorTransfer(_) => &VECTOR_TRANSFER,
-            Self::Fold(_) => &FOLD,
-        }
-    }
-
-    fn heap_bytes(&self) -> usize {
-        match self {
-            Self::Transfer(t) => t.heap_bytes(),
-            Self::Masks(k) => k.heap_bytes(),
-            Self::Product(k) => k.heap_bytes(),
-            Self::Records(k) => k.heap_bytes(),
-            Self::Walk(k) => k.heap_bytes(),
-            Self::Packed(k) => k.heap_bytes(),
-            Self::VectorTransfer(k) => k.heap_bytes(),
-            Self::Fold(k) => k.heap_bytes(),
-            _ => 0,
-        }
-    }
+kernels! {
+    Scan(scan::Scan) => SCAN("scan");
+    Multiply(hash::Multiply) => MULTIPLY("multiply");
+    Table(hash::Table) => TABLE("table");
+    Reduction(stream::Reduction) => REDUCTION("reduction");
+    Chase(stream::Chase) => CHASE("chase");
+    Transfer(transfer::Transfer) => TRANSFER("transfer") heap;
+    Registers(registers::Registers) => REGISTERS("registers");
+    Probe(indexed::Probe) => PROBE("probe");
+    Nodes(nodes::Nodes) => NODES("nodes");
+    Masks(masks::Masks) => MASKS("masks") heap split;
+    Predicate(predicate::Predicate) => PREDICATE("predicate");
+    Product(product::Product) => PRODUCT("product") heap;
+    Aggregate(aggregate::Aggregate) => AGGREGATE("aggregate");
+    Poll(scan::Poll) => POLL("poll");
+    Advance(control::Advance) => ADVANCE("advance");
+    Records(records::Records) => RECORDS("records") heap;
+    Scatter(scatter::Scatter) => SCATTER("scatter");
+    Ring(indexed::Ring) => RING("ring");
+    Walk(indexed::Walk) => WALK("walk") heap;
+    Packed(packed::Packed) => PACKED("packed") heap split;
+    VectorTransfer(vector::VectorTransfer) => VECTOR_TRANSFER("vector_transfer") heap;
+    Fold(fold::Fold) => FOLD("fold") heap;
 }
 
 impl Plans {
@@ -350,30 +281,7 @@ impl Plans {
         if !matches!(slot.kernel, Kernel::Registers(_) | Kernel::Advance(_)) && !mem::tso() {
             return 0;
         }
-        let trips = match &slot.kernel {
-            Kernel::Scan(s) => unsafe { s.run(cpu, limit) },
-            Kernel::Multiply(m) => unsafe { m.run(cpu, limit) },
-            Kernel::Table(t) => unsafe { t.run(cpu, limit) },
-            Kernel::Transfer(t) => unsafe { t.run(cpu, limit) },
-            Kernel::Reduction(r) => unsafe { r.run(cpu, limit) },
-            Kernel::Chase(c) => unsafe { c.run(cpu, limit) },
-            Kernel::Registers(r) => r.run(cpu, limit),
-            Kernel::Probe(k) => unsafe { k.run(cpu, limit) },
-            Kernel::Nodes(k) => unsafe { k.run(cpu, limit) },
-            Kernel::Masks(k) => unsafe { k.run(cpu, limit) },
-            Kernel::Predicate(k) => unsafe { k.run(cpu, limit) },
-            Kernel::Product(k) => unsafe { k.run(cpu, limit) },
-            Kernel::Aggregate(k) => unsafe { k.run(cpu, limit) },
-            Kernel::Poll(k) => unsafe { k.run(cpu, limit) },
-            Kernel::Advance(k) => k.run(cpu, limit),
-            Kernel::Records(k) => unsafe { k.run(cpu, limit) },
-            Kernel::Scatter(k) => unsafe { k.run(cpu, limit) },
-            Kernel::Ring(k) => unsafe { k.run(cpu, limit) },
-            Kernel::Walk(k) => unsafe { k.run(cpu, limit) },
-            Kernel::Packed(k) => unsafe { k.run(cpu, limit) },
-            Kernel::VectorTransfer(k) => unsafe { k.run(cpu, limit) },
-            Kernel::Fold(k) => unsafe { k.run(cpu, limit) },
-        };
+        let trips = unsafe { slot.kernel.run(cpu, limit) };
         debug_assert!(trips <= limit);
         if trips != 0 {
             let ops = u64::from(trips * len as u32 - 1);
