@@ -92,6 +92,58 @@ fn scalar_frames_preserve_stack_order_widths_and_resolved_addresses() {
 }
 
 #[test]
+fn scalar_frame_setups_and_restores_handle_every_saved_register_count() {
+    let mut words = [0x1213_8485_6061_a2a3u64; 80];
+    let mut cpu = input();
+    let top = words.as_mut_ptr() as u64 + 40 * 8;
+    for saved in 1..=16 {
+        let setup = assemble(|a| {
+            a.push(rbp).unwrap();
+            if saved == 1 {
+                a.mov(rbp, rsp).unwrap();
+            } else {
+                for i in 1..saved {
+                    a.push([rsi, r14, rdi, rdx, r11, rbp][i % 6]).unwrap();
+                }
+                a.sub(rsp, 72).unwrap();
+                a.lea(rbp, qword_ptr(rsp + 32)).unwrap();
+            }
+            a.jmp(rax).unwrap();
+        });
+        let restore = assemble(|a| {
+            a.add(rsp, 72).unwrap();
+            for i in 0..saved {
+                a.pop([rbp, r10, rcx, r14, rsi][i % 5]).unwrap();
+            }
+            a.jmp(rax).unwrap();
+        });
+        for track in [0, 1] {
+            cpu.jx.lb_on = track;
+            cpu.gpr[4] = top;
+            assert_eq!(check(&setup, &cpu, setup.len() - 1, &mut words), 24);
+            assert_eq!(check(&restore, &cpu, restore.len() - 1, &mut words), 25);
+            for bad in [0, 8, top + 1, 1 << 48, u64::MAX] {
+                cpu.gpr[4] = bad;
+                check(&setup, &cpu, 0, &mut words);
+                cpu.gpr[4] = bad.wrapping_sub(72);
+                check(&restore, &cpu, 1, &mut words);
+            }
+        }
+        if saved > 1 {
+            // The intermediate stack pointer is observable. A span
+            // containing PUSH RSP must use the ordinary per-slot stores.
+            let mut observable = setup.clone();
+            observable[saved - 1].r0 = 4;
+            cpu.gpr[4] = top;
+            assert_eq!(
+                check(&observable, &cpu, observable.len() - 1, &mut words),
+                27
+            );
+        }
+    }
+}
+
+#[test]
 fn scalar_stack_runs_preserve_each_slot_and_restart_at_all_lengths() {
     let mut words = std::array::from_fn::<_, 80, _>(|i| 0xcafe_0000_0000_0000 + i as u64);
     let mut cpu = input();

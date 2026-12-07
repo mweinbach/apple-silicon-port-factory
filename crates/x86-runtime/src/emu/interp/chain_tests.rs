@@ -354,6 +354,89 @@ fn call_graph(indirect: bool) -> (Box<BlockCache>, [u64; 3], u32) {
 }
 
 #[test]
+fn cached_direct_calls_pass_the_new_stack_pointer_into_the_callee() {
+    for framed in [false, true] {
+        let head = guest(|a| {
+            let mut callee = a.create_label();
+            a.cmp(eax, 1).unwrap();
+            a.call(callee).unwrap();
+            a.mov(r9d, 7).unwrap();
+            a.ret().unwrap();
+            a.set_label(&mut callee).unwrap();
+            a.push(rbp).unwrap();
+            if framed {
+                a.push(r15).unwrap();
+                a.sub(rsp, 40).unwrap();
+                a.lea(rbp, qword_ptr(rsp + 24)).unwrap();
+            } else {
+                a.mov(rbp, rsp).unwrap();
+            }
+            a.jmp(r10).unwrap();
+        });
+        let (mut bc, ips, epoch) = stamp::<3>(head);
+        let [call, _, callee] = ips.map(BlockCache::slot);
+        bc.scalar_edges.publish(bc.index[call].burst_tag);
+        let first = bc.index[callee].off as usize;
+        let setup = bc.arm_tokens[first];
+        assert_eq!(setup as u8, 24 | 128);
+        let n = if framed { 4 } else { 2 };
+        for (shift, budget) in [(0, n + 3), (8, n + 3), (1, n + 3), (16, n + 2), (24, n + 3)] {
+            let mut stack = [0x7777_8888_9999_aaaau64; 24];
+            let mut expected = stack;
+            let base = stack.as_mut_ptr() as u64;
+            let top = base + 128 + shift;
+            let mut cpu = Cpu::new_zeroed();
+            cpu.jx.lb_on = 0;
+            cpu.rip = head;
+            cpu.gpr[4] = top;
+            cpu.gpr[5] = 0x1234_0000_5678_9999;
+            cpu.gpr[15] = 0xfefe_caca_8080_eeee;
+            let mut reference = cpu.clone();
+            reference.update_flags_sub(0, 1, 32);
+            let p = unsafe { scalar::run_chain(&mut cpu, &bc, call, epoch, budget) };
+            if budget == n + 2 {
+                assert_eq!((p.slot, p.steps, p.done, p.table_chains), (call, 1, 1, 0));
+            } else {
+                reference.gpr[4] = top - 8;
+                unsafe {
+                    core::ptr::write_unaligned(
+                        expected.as_mut_ptr().byte_add((top - base - 8) as usize),
+                        ips[1],
+                    )
+                };
+                if shift == 1 {
+                    // The call accepts the unaligned slot. The callee's
+                    // PUSH must still decline it without writing anything.
+                    assert_eq!((p.slot, p.steps, p.done, p.table_chains), (callee, 2, 0, 1));
+                } else {
+                    let k = ((top - base) / 8) as usize;
+                    expected[k - 2] = reference.gpr[5];
+                    if framed {
+                        expected[k - 3] = reference.gpr[15];
+                        reference.gpr[4] = reference.update_flags_sub(top - 24, 40, 64);
+                        reference.gpr[5] = reference.gpr[4] + 24;
+                    } else {
+                        reference.gpr[4] = top - 16;
+                        reference.gpr[5] = top - 16;
+                    }
+                    assert_eq!(
+                        (p.slot, p.steps, p.done, p.table_chains),
+                        (callee, n + 2, n as usize, 1)
+                    );
+                }
+            }
+            assert_eq!(stack, expected);
+            assert_eq!(cpu.gpr, reference.gpr);
+            assert_eq!(cpu.rflags(), reference.rflags());
+            assert_eq!(cpu.pfv, reference.pfv);
+            let branch = &bc.ops[bc.index[call].off as usize + 1];
+            assert_eq!(bc.scalar_edges.first_token(branch, true), Some(setup | 2));
+            assert_eq!(bc.arm_tokens[first], setup);
+        }
+    }
+}
+
+#[test]
 fn scalar_calls_link_both_edges_and_guard_the_original_stack_access() {
     for indirect in [false, true] {
         let (mut bc, ips, epoch) = call_graph(indirect);

@@ -293,10 +293,15 @@ macro_rules! follow {
             "bfi {tmp}, {v}, #20, #18\nldrh {v:w}, [{stream}]\n",
             "bfi {tmp}, {tok}, #38, #5\nbfi {tmp}, {v}, #48, #16\n",
             // Specialize only this proved edge, never the shared stream.
+            // A direct call passes its newly pushed RSP in memo. Set
+            // bit 1 of the cached SETUP selector only on that edge.
+            "and {target:w}, {v:w}, #255\ncmp {target:w}, #{frame_setup}\nb.ne 377f\n",
+            "ldrb {v:w}, [{op}, #24]\ncmp {v:w}, #{call_op}\nb.ne 366f\n",
+            "orr {tmp}, {tmp}, #0x2000000000000\nb 366f\n",
             // A terminal relative table has a second op with a real index.
             // CMPJ_RI saved the unmodified GPR and was the last operation
             // before the branch. No intervening write can change the index.
-            "and {target:w}, {v:w}, #255\ncmp {target:w}, #{relative_lea}\nb.ne 366f\n",
+            "377: cmp {target:w}, #{relative_lea}\nb.ne 366f\n",
             "tbz {v:w}, #13, 366f\ncmp {tok:w}, #3\nb.lo 366f\n",
             "ldrb {target:w}, [{op}, #24]\ncmp {target:w}, #{cond_branch}\nb.ne 366f\n",
             "sub {target}, {op}, #32\ncmp {pending}, {target}\nb.ne 366f\n",

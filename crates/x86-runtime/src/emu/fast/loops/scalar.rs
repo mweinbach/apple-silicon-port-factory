@@ -359,6 +359,7 @@ pub(in crate::emu) fn prepare(
     } else if complete && block[n].kind == K_JMP_R {
         lookups::relative_jump(&block[..n], &mut rows[..n], &block[n]);
     }
+    dispatch::frames::fuse(&block[..n], &mut rows[..n]);
     if tokens.is_empty() {
         // SAFETY: every bit pattern of u16 is valid. Shared with the
         // register-only interpreter, never allocated for compiled blocks.

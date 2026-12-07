@@ -422,6 +422,7 @@ macro_rules! memory_rhs {
     };
 }
 
+pub(super) mod frames;
 mod streams;
 mod updates;
 
@@ -434,7 +435,10 @@ mod updates;
 /// throughout this call, with a current stamp and width tracking off.
 /// Every admitted successor owns its own encoded rows and following
 /// token. Only scratch registers may change on a declined transfer.
-#[inline(always)]
+// Keep the aligned table in its own function. Inlining it into the
+// chain loop can put a compiler-generated test-bit branch more than
+// 32 KiB from its target, depending on the Rust control flow around it.
+#[inline(never)]
 pub(super) unsafe fn run(
     cpu: &mut Cpu,
     ops: *const FastOp,
@@ -462,7 +466,11 @@ pub(super) unsafe fn run(
             alu!("w", rr!(), put_integer!()), unary!("w", put_integer!(), "", ""),
             alu!("x", rr!(), put!()), unary!("x", put!(), "tbnz {tok:w}, #7, 70f", "tbnz {tok:w}, #7, 71f"),
             alu!("w", ri!(), put_integer!()), row!("ldr {v:w}, [{op}, #16]", put_integer!()),
-            alu!("x", ri!(), put!()),
+            binary!("x", "add", ri!(), put!()),
+            binary!("x", "sub", ri!(), put!()),
+            binary!("x", "and", concat!("tbnz {tok:w}, #7, 370f\n", ri!()), put!()),
+            binary!("x", "orr", concat!("tbnz {tok:w}, #7, 375f\n", ri!()), put!()),
+            binary!("x", "eor", concat!("tbnz {tok:w}, #7, 371f\n", ri!()), put!()),
             row!("tbnz {tok:w}, #7, 60f", "ldr {v}, [{op}, #16]", put!()),
             shifts!("w", "tbnz {tok:w}, #7, 31f"), shifts!("x", "tbnz {tok:w}, #7, 89f"),
             cl!("lsl"), cl!("lsr"), cl!("asr"),
@@ -628,10 +636,11 @@ pub(super) unsafe fn run(
             "53:", put!(), record_write!(),
             "54: add {op}, {op}, #32", "subs {left}, {left}, #1", "b.eq 9f",
             select!(),
+            frames::enter_leave!(),
             // PUSH and POP use the actual stack slot. A single-op guard
             // precedes the endpoint check. On a failed endpoint check,
             // retire exactly one op and check the following row normally.
-            // Commit RSP after every access so PUSH RSP reads its real value.
+            // Each ordinary PUSH commits RSP so PUSH RSP reads its real value.
             "60: ldr {addr}, [{regs}, #32]",
             "sub {addr}, {addr}, #8",
             "sub {tmp}, {addr}, #16, lsl #12",
@@ -646,13 +655,16 @@ pub(super) unsafe fn run(
             "63: ldr {v}, [{regs}, {d}, lsl #3]",
             "stlr {v}, [{addr}]", "b 62f",
             "61: ldr {addr}, [{regs}, #32]",
+            "376:",
             "sub {tmp}, {addr}, #16, lsl #12",
             "cmp {tmp}, {limit}", "b.hi 9f", "tst {addr}, #7", "b.ne 9f",
             "cbz {s:w}, 65f", "cmp {s}, {left}", "b.hs 65f",
             "add {tmp}, {tmp}, {s}, lsl #3", "cmp {tmp}, {limit}", "b.hi 65f",
             "sub {left}, {left}, {s}", "add {op}, {op}, {s}, lsl #5",
             "66: ldar {v}, [{addr}]", put!(),
-            "add {addr}, {addr}, #8", "str {addr}, [{regs}, #32]",
+            // POP RSP cannot be encoded. Publish RSP once at the end
+            // of a validated span, or after a single ordinary POP.
+            "add {addr}, {addr}, #8",
             "ldrh {d:w}, [{stream}], #2", "ubfx {d:w}, {d:w}, #8, #4",
             "subs {s:w}, {s:w}, #1", "b.ne 66b",
             "65: ldar {v}, [{addr}]",
@@ -758,6 +770,7 @@ pub(super) unsafe fn run(
             graph = in(reg) graph,
             conditions = in(reg) links::SUB.as_ptr(),
             slot_shift = const BlockCache::SLOT_SHIFT,
+            frame_setup = const frames::SETUP,
             relative_lea = const 41 | VARIANT,
             cmp_imm = const K_CMPJ_RI,
             cond_branch = const K_JCC,
