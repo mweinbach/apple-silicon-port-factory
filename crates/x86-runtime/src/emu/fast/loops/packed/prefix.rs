@@ -14,6 +14,10 @@ pub(in crate::emu) fn prepare(ops: &[FastOp]) -> Option<u16> {
             break;
         }
         let supported = match op.kind {
+            // YMM lane insertion/extraction is register-only for w=0.
+            // A memory destination is an observable store and ends the run.
+            K_YMM_LANE => op.w == 0 && matches!(op.x, 3 | 4),
+            K_VZU => true,
             K_MOVD_XG => matches!(op.imm, 32 | 64) && matches!(op.w, VM_LEG | VM_V128),
             K_MOVD_GX => writable(op.r0) && matches!(op.w, 32 | 64),
             K_VSHUF_RR | K_VINT_RR if op.w <= VM_V256 => {
@@ -50,6 +54,24 @@ fn apply(op: &FastOp, regs: &[u128; 16]) -> u128 {
 pub(in crate::emu) fn run(cpu: &mut Cpu, ops: &[FastOp]) {
     for op in ops {
         match op.kind {
+            K_VZU => cpu.clear_all_ymm_hi(),
+            K_YMM_LANE => {
+                let src = usize::from(op.r1);
+                let upper = op.imm & 1 != 0;
+                if op.x == 4 {
+                    let lane = if upper { cpu.ymm_hi[src] } else { cpu.xmm[src] };
+                    vector::put(cpu, op.r0, VM_V128, lane, 0);
+                } else {
+                    let keep = ((op.imm >> 8) & 15) as usize;
+                    let lane = cpu.xmm[src];
+                    let (lo, hi) = if upper {
+                        (cpu.xmm[keep], lane)
+                    } else {
+                        (lane, cpu.ymm_hi[keep])
+                    };
+                    vector::put(cpu, op.r0, VM_V256, lo, hi);
+                }
+            }
             K_MOVD_GX => cpu.rset(op.r0, op.w, cpu.xmm[op.r1 as usize] as u64),
             K_MOVD_XG => {
                 let src = cpu.rget(op.r1, op.imm as u8);

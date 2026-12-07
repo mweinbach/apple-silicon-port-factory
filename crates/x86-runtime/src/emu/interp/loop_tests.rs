@@ -198,6 +198,8 @@ fn vector_register_prefix_preserves_flags_and_resumes_at_every_cut() {
         a.vpmaxud(ymm1, ymm6, ymm1).unwrap();
         a.vpshufd(ymm1, ymm1, 0x1b).unwrap();
         a.vpaddq(ymm6, ymm1, ymm6).unwrap();
+        a.vextracti128(xmm3, ymm6, 1).unwrap();
+        a.vinserti128(ymm6, ymm6, xmm1, 1).unwrap();
         a.vpxor(xmm3, xmm1, xmm3).unwrap();
         a.movd(eax, xmm3).unwrap();
         a.vmovq(xmm5, rdx).unwrap();
@@ -215,7 +217,7 @@ fn vector_register_prefix_preserves_flags_and_resumes_at_every_cut() {
     cpu.jx.ymm_dirty = u16::MAX;
     cpu.jx.lb_on = 1;
     cpu.cf = true;
-    compare_bursts(ip, &cpu, 112, None, loops::VECTOR_TAG);
+    compare_bursts(ip, &cpu, 130, None, loops::VECTOR_TAG);
 }
 
 #[test]

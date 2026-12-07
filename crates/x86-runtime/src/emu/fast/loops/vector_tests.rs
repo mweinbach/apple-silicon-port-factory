@@ -826,6 +826,46 @@ fn independent_reductions_consume_each_shared_load_once_per_result() {
 }
 
 #[test]
+fn vector_prefix_extracts_aliasing_lanes_and_stops_before_memory() {
+    with_upper_state(|cpu| {
+        let before = avx512_snapshot();
+        for lane in [0, 1] {
+            for store in [false, true] {
+                let ops = assemble(|a| {
+                    a.vinserti128(ymm1, ymm1, xmm2, lane).unwrap();
+                    a.vinsertf128(ymm2, ymm1, xmm2, 1 - lane).unwrap();
+                    a.vextracti128(xmm2, ymm2, lane).unwrap();
+                    a.vextractf128(xmm8, ymm1, 1 - lane).unwrap();
+                    a.vpaddd(xmm2, xmm8, xmm2).unwrap();
+                    a.vzeroupper().unwrap();
+                    if store {
+                        a.vextracti128(xmmword_ptr(rdi), ymm8, lane)
+                    } else {
+                        a.vinserti128(ymm8, ymm2, xmmword_ptr(rdi), lane)
+                    }
+                    .unwrap();
+                    a.nop().unwrap();
+                });
+                assert_eq!(prefix::prepare(&ops), Some(6));
+                for end in 1..=6 {
+                    let mut expected = cpu.clone();
+                    let mut actual = cpu.clone();
+                    avx512_restore(before);
+                    for op in &ops[..end] {
+                        assert!(matches!(unsafe { exec(&mut expected, op) }, Fx::Done));
+                    }
+                    let state = avx512_snapshot();
+                    avx512_restore(before);
+                    prefix::run(&mut actual, &ops[..end]);
+                    same(&expected, &actual);
+                    assert_eq!(avx512_snapshot(), state);
+                }
+            }
+        }
+    });
+}
+
+#[test]
 fn vector_prefix_accepts_only_pure_register_operations_and_matches_both_halves() {
     with_upper_state(|cpu| {
         let mut all = Vec::new();
