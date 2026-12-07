@@ -9,6 +9,7 @@ from bench_pe_loops import TEST, aggregate, parse
 from loop_fixtures import SUITES, body, cases, float_bytes, payload_bytes, zlib_control, zlib_files
 import zstd_fixture
 from summarize_nojit import combine
+from verify_pe_loops import parse_loops, parse_prefixes
 
 
 class TimingPackets(unittest.TestCase):
@@ -190,6 +191,44 @@ class FragmentReports(unittest.TestCase):
         for old, new in changes:
             with self.subTest(old=old, new=new), self.assertRaises(RuntimeError):
                 parse(self.log.replace(old, new))
+
+
+class DifferentialReports(unittest.TestCase):
+    def report(self, n):
+        binary = dict(passed=bool(n), mismatches=[], critical_mismatches=0, discovered_blocks=5,
+                      loop_heads=2, loop_candidates=1, blocks_tested=int(bool(n)), trials_executed=n,
+                      loop_multi_trip_trials=n, loop_iterations=2 * n, loop_mismatches=0, loop_declined=0,
+                      trials_skipped_mem=4 - n, trials_skipped_unsup=0, loop_trials={"scan": n},
+                      loop_families={"scan": 1})
+        data = dict(config=dict(trials=4, interp_loops_only=True, strict_nan_payload=True, fp_only=False),
+                    binaries_verified=1, binaries=[binary], skipped=[], critical_mismatches=0,
+                    blocks_tested=binary["blocks_tested"], trials_executed=n)
+        return dict(schema_version=1, command="verify-x86", data=data, ok=bool(n),
+                    exit_code=0 if n else 4, error=None if n else "No interpreter loop trials executed")
+
+    def test_completed_and_empty_trials_have_distinct_exit_statuses(self):
+        self.assertEqual(parse_loops(self.report(3), 0, 4)["trials_executed"], 3)
+        self.assertEqual(parse_loops(self.report(0), 4, 4)["blocks_tested"], 0)
+        for n, status in [(0, 0), (3, 4)]:
+            with self.assertRaises(RuntimeError):
+                parse_loops(self.report(n), status, 4)
+
+    def test_rejects_incomplete_or_divergent_loops(self):
+        for key, value in [("loop_mismatches", 1), ("trials_skipped_mem", 0),
+                           ("loop_trials", {"scan": 1}), ("loop_multi_trip_trials", 4)]:
+            report = self.report(3)
+            report["data"]["binaries"][0][key] = value
+            with self.assertRaises(RuntimeError):
+                parse_loops(report, 0, 4)
+
+    def test_partial_prefixes_count_once(self):
+        line = "prefixes sampled=5 scalar=8 vector=4 partial=2 skipped=8\n"
+        success = "test result: ok. 1 passed\n"
+        self.assertEqual(parse_prefixes(line + success, 0)["partial"], 2)
+        for log in (line, 2 * line + success, line.replace("partial=2", "partial=9") + success,
+                    line.replace("skipped=8", "skipped=7") + success):
+            with self.assertRaises(RuntimeError):
+                parse_prefixes(log, 0)
 
 
 if __name__ == "__main__":
