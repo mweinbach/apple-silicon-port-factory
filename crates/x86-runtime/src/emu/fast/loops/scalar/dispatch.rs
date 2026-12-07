@@ -427,6 +427,7 @@ macro_rules! memory_rhs {
 }
 
 pub(super) mod branches;
+pub(super) mod bytes;
 pub(super) mod frames;
 pub(super) mod indexed;
 mod indirect;
@@ -458,6 +459,11 @@ pub(super) unsafe fn run(
 ) -> (usize, u16) {
     debug_assert!((1..BLK_MAX_INSNS).contains(&n));
     let mut left = n;
+    let limit = (1u64 << 47) - 0x10000 - 8;
+    #[cfg(test)]
+    let limit = cursor
+        .last_scalar_address
+        .map_or(limit, |last| last.checked_sub(0x10000).unwrap().min(limit));
     let target: u64;
     let mut written = u64::from(flags.partial) << 16;
     // SAFETY: every row fits within its 32-instruction alignment.
@@ -539,7 +545,7 @@ pub(super) unsafe fn run(
             row!("tbnz {tok:w}, #7, 122f", guard!(), "ldarb {v:w}, [{addr}]", "sxtb {v}, {v:w}", put!()),
             row!("tbnz {tok:w}, #7, 136f", ordered_load!(1, "h", "{v:w}"), "sxth {v}, {v:w}", put!()),
             row!("tbnz {tok:w}, #7, 61f", "ldr {v}, [{regs}, {s}, lsl #3]", "sxtw {v}, {v:w}", put!()),
-            row!(ordered_load!(3, "", "{v:w}"), "sxtw {v}, {v:w}", put!()),
+            row!("tbnz {tok:w}, #7, 494f", ordered_load!(3, "", "{v:w}"), "sxtw {v}, {v:w}", put!()),
             // 96..109. Base + displacement, with no index or scale to decode.
             // Share the LEA rows with full-register moves. Read or write
             // exactly one Q register, with the same barriers as vector::narrow.
@@ -559,7 +565,7 @@ pub(super) unsafe fn run(
             ordered_store!(7, "", "{v}", "ldr {v}, [{regs}, {d}, lsl #3]", guard!(base)),
             row!("tbnz {tok:w}, #7, 174f", guard!(base), ordered_load!(checked, 3, "", "{v:w}"), "sxtw {v}, {v:w}", put!()),
             row!(guard!(base), "ldarb {pa:w}, [{addr}]", ri!(), "mov {pending}, {op}"),
-            row!(guard!(base), "tst {addr}, #3", "b.ne 9f", "ldar {pa:w}, [{addr}]", ri!(), "mov {pending}, {op}"),
+            row!("tbnz {tok:w}, #7, 490f", guard!(base), "tst {addr}, #3", "b.ne 9f", "ldar {pa:w}, [{addr}]", ri!(), "mov {pending}, {op}"),
             row!(guard!(base), "tst {addr}, #7", "b.ne 9f", "ldar {pa}, [{addr}]", ri!(), "mov {pending}, {op}"),
             // 110..123. TEST and CMP immediately followed by Jcc.
             branch_table!(branch_row),
@@ -597,6 +603,8 @@ pub(super) unsafe fn run(
             streams::read_pair!(),
             streams::read_tag!(),
             pairs::dispatch!(),
+            self::bytes::join!(),
+            self::bytes::table_load!(),
             self::indexed::count_and_compare!(),
             updates::increment!(),
             // SHR r64,imm / TZCNT r32,src32 / OR r32,imm. Preserve both
@@ -830,7 +838,7 @@ pub(super) unsafe fn run(
             stream = inout(reg) tokens => _,
             op = inout(reg) ops => _,
             left = inout(reg) left,
-            limit = in(reg) (1u64 << 47) - 0x10000 - 8,
+            limit = in(reg) limit,
             pending = inout(reg) flags.tagged, pa = inout(reg) flags.lhs, pb = inout(reg) flags.rhs,
             written = inout(reg) written,
             table = out(reg) _, target = out(reg) target, tok = out(reg) _,

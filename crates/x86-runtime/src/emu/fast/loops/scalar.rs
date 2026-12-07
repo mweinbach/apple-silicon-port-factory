@@ -382,6 +382,7 @@ pub(in crate::emu) fn prepare(
         lookups::relative_jump(&block[..n], &mut rows[..n], &block[n]);
     }
     dispatch::frames::fuse(&block[..n], &mut rows[..n]);
+    dispatch::bytes::fuse(&block[..n], &mut rows[..n]);
     dispatch::pairs::fuse(&block[..n], &mut rows[..n]);
     if complete && block[n].kind == K_JCC {
         dispatch::indexed::count_byte(&block[..n], &mut rows[..n]);
@@ -463,15 +464,27 @@ unsafe fn finish(
 }
 
 #[cfg(test)]
-// Keep the aligned dispatch table in one standalone test entry. Inlining
-// the entire table into a caller can overflow its short conditional branches.
-#[inline(never)]
 pub(in crate::emu) unsafe fn run(
     cpu: &mut Cpu,
     ops: *const FastOp,
     tokens: *const u16,
     tag: u8,
     writes: u16,
+) -> usize {
+    unsafe { run_guarded(cpu, ops, tokens, tag, writes, None) }
+}
+
+// A test can lower the scalar guard to an address inside its allocation.
+// This lets the real handler retire just part of a fused operation.
+#[cfg(test)]
+#[inline(never)]
+pub(super) unsafe fn run_guarded(
+    cpu: &mut Cpu,
+    ops: *const FastOp,
+    tokens: *const u16,
+    tag: u8,
+    writes: u16,
+    last_scalar_address: Option<u64>,
 ) -> usize {
     if count(tag) == 0 {
         return 0;
@@ -485,7 +498,10 @@ pub(in crate::emu) unsafe fn run(
             count(tag),
             &mut pending,
             core::ptr::null(),
-            &mut dispatch::links::Cursor::default(),
+            &mut dispatch::links::Cursor {
+                last_scalar_address,
+                ..Default::default()
+            },
         )
     };
     let done = unsafe { finish(cpu, ops, tag, writes, &mut pending, progress) };

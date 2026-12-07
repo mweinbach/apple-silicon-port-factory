@@ -75,7 +75,7 @@ pub(in crate::emu) unsafe fn run_chain(
                 entry,
                 budget,
                 links,
-                loaded_target: None,
+                ..Default::default()
             };
             let progress =
                 unsafe { dispatch::run(cpu, ops, tokens, n, &mut flags, graph, &mut cursor) };

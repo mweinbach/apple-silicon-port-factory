@@ -1,5 +1,7 @@
 use super::*;
 
+#[path = "scalar_tests/bytes.rs"]
+mod bytes;
 #[path = "scalar_tests/pairs.rs"]
 mod pairs;
 #[path = "scalar_tests/updates.rs"]

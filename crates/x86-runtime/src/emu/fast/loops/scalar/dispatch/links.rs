@@ -183,6 +183,9 @@ pub(in super::super) struct Cursor {
     pub links: u32,
     /// A consumed memory operand whose successor failed a later check.
     pub loaded_target: Option<u64>,
+    /// Exercise an upper-bound exit with ordinary, allocated test memory.
+    #[cfg(test)]
+    pub last_scalar_address: Option<u64>,
 }
 
 const _: () = {
