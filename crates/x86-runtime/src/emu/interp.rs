@@ -636,10 +636,10 @@ unsafe fn interp_burst(
                         }
                         n += progress.steps;
                         if progress.done == blk_len {
-                            // RET already read its destination and popped
-                            // the stack. Resume outside the stamped graph.
+                            // Forward a consumed memory transfer without
+                            // reading the guest operand a second time.
                             return BurstExit {
-                                fx: fast::Fx::Done, steps: n, last_ip: (*blk_start.add(blk_len - 1)).ip,
+                                fx: progress.exit, steps: n, last_ip: (*blk_start.add(blk_len - 1)).ip,
                                 next_off: 0, next_left: 0,
                             };
                         }

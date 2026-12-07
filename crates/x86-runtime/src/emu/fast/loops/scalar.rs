@@ -348,7 +348,7 @@ pub(in crate::emu) fn prepare(
     let complete = n + 1 == len
         && matches!(
             block[n].kind,
-            K_JCC | K_JMP | K_JMP_R | K_CALL | K_CALL_R | K_RET
+            K_JCC | K_JMP | K_JMP_R | K_JMP_M | K_CALL | K_CALL_R | K_CALL_M | K_RET
         );
     if n == 0 || (n < 4 && !complete) {
         return None;

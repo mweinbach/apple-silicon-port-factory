@@ -23,7 +23,9 @@ pub(in crate::emu) fn prepare_edges(entry: &mut BlkEntry, tail: &FastOp) {
 
 pub(in crate::emu) struct Progress {
     pub slot: usize,
-    /// Equal to the block length only after a return to an unstamped IP.
+    /// An already consumed return or memory transfer may have to leave
+    /// the stamped graph. Only used when done equals the block length.
+    pub exit: Fx,
     pub done: usize,
     pub steps: u32,
     #[cfg(test)]
@@ -44,6 +46,7 @@ pub(in crate::emu) unsafe fn run_chain(
     mut budget: u32,
 ) -> Progress {
     let start = budget;
+    let mut exit = Fx::Done;
     let mut flags = Pending::default();
     let mut links = 0;
     #[cfg(test)]
@@ -56,42 +59,48 @@ pub(in crate::emu) unsafe fn run_chain(
         &graph
     };
     let done = loop {
-        let n = count(entry.burst_tag);
-        let off = entry.off as usize;
-        let mut ops = unsafe { cache.ops.as_ptr().add(off) };
-        let tokens = unsafe { cache.arm_tokens.as_ptr().add(off) };
-        debug_assert!(n > 0 && n < entry.len as usize && (n as u32) < budget);
-        debug_assert_eq!(entry.fast_gen, epoch);
-        let mut cursor = dispatch::links::Cursor {
-            entry,
-            budget,
-            links,
-        };
-        let progress =
-            unsafe { dispatch::run(cpu, ops, tokens, n, &mut flags, graph, &mut cursor) };
-        if cursor.links != links {
-            #[cfg(test)]
-            {
-                table_chains += cursor.links - links;
+        let mut ops = unsafe { cache.ops.as_ptr().add(entry.off as usize) };
+        // A stamped JMP or Jcc can be an entire block. Carry the saved
+        // flag producer through it without dispatching an empty prefix.
+        let done = if entry.len == 1 {
+            0
+        } else {
+            let n = count(entry.burst_tag);
+            let off = entry.off as usize;
+            let tokens = unsafe { cache.arm_tokens.as_ptr().add(off) };
+            debug_assert!(n > 0 && n < entry.len as usize && (n as u32) < budget);
+            debug_assert_eq!(entry.fast_gen, epoch);
+            let mut cursor = dispatch::links::Cursor {
+                entry,
+                budget,
+                links,
+            };
+            let progress =
+                unsafe { dispatch::run(cpu, ops, tokens, n, &mut flags, graph, &mut cursor) };
+            if cursor.links != links {
+                #[cfg(test)]
+                {
+                    table_chains += cursor.links - links;
+                }
+                // The signed handler proved each slot and prefix. No guest
+                // operation in the table observes RIP or changes the arena.
+                slot = unsafe { cursor.entry.offset_from(cache.index.as_ptr()) } as usize;
+                entry = &cache.index[slot];
+                ops = unsafe { cache.ops.as_ptr().add(entry.off as usize) };
+                cpu.rip = entry.ip;
+                links = cursor.links;
+                budget = cursor.budget;
             }
-            // The signed handler proved each slot and prefix. No guest
-            // operation in the table observes RIP or changes the arena.
-            slot = unsafe { cursor.entry.offset_from(cache.index.as_ptr()) } as usize;
-            entry = &cache.index[slot];
-            ops = unsafe { cache.ops.as_ptr().add(entry.off as usize) };
-            cpu.rip = entry.ip;
-            links = cursor.links;
-            budget = cursor.budget;
-        }
-        let done = unsafe {
-            finish(
-                cpu,
-                ops,
-                entry.burst_tag,
-                entry.burst_data,
-                &mut flags,
-                progress,
-            )
+            unsafe {
+                finish(
+                    cpu,
+                    ops,
+                    entry.burst_tag,
+                    entry.burst_data,
+                    &mut flags,
+                    progress,
+                )
+            }
         };
         budget -= done as u32;
         if done + 1 != entry.len as usize || budget < 3 {
@@ -99,6 +108,14 @@ pub(in crate::emu) unsafe fn run_chain(
         }
         // A flag-killing suffix can never be one of these terminators.
         let branch = unsafe { &*ops.add(done) };
+        // A memory call can alias its own return slot. Prove that slot
+        // before consuming the target, but leave it untouched until the
+        // destination has also been validated.
+        let call = matches!(branch.kind, K_CALL | K_CALL_R | K_CALL_M);
+        let new_rsp = cpu.gpr[4].wrapping_sub(8);
+        if call && !is_valid_guest_range(new_rsp, 8) {
+            break done;
+        }
         let (target, hint) = match branch.kind {
             K_JCC if !unsafe { flags.taken(cpu, branch.x) } => (
                 branch.ip.wrapping_add(u64::from(branch.len)),
@@ -106,6 +123,13 @@ pub(in crate::emu) unsafe fn run_chain(
             ),
             K_JCC | K_JMP | K_CALL => (branch.imm, entry.taken_slot),
             K_JMP_R | K_CALL_R => (cpu.gpr[(branch.r0 & 15) as usize], 0),
+            K_CALL_M | K_JMP_M => {
+                let addr = cpu.faddr(branch);
+                if !is_valid_guest_range(addr, 8) {
+                    break done;
+                }
+                (unsafe { mem::load_acq(addr as usize, 64) }, 0)
+            }
             K_RET if is_valid_guest_range(cpu.gpr[4], 8) => {
                 // The callee can overwrite the saved return address. Use
                 // the real stack value, including for an unaligned frame.
@@ -128,46 +152,49 @@ pub(in crate::emu) unsafe fn run_chain(
             || e.gen != 0
             || cache.ops[e.off as usize].ip != target
         {
-            if branch.kind == K_RET {
-                budget -= 1;
-                break done + 1;
+            // A consumed memory operand must never be read twice, even
+            // if the next IP is a hook or the cache slot has been reused.
+            // Match FastOp's sequential RIP for an outgoing call or jump.
+            match branch.kind {
+                K_RET => {}
+                K_CALL_M | K_JMP_M => {
+                    cpu.rip = branch.ip.wrapping_add(u64::from(branch.len));
+                    exit = if call {
+                        Fx::Call(target)
+                    } else {
+                        Fx::Jmp(target)
+                    };
+                }
+                _ => break done,
             }
-            break done;
+            budget -= 1;
+            break done + 1;
         }
         let len = count(e.burst_tag);
-        if !(FIRST..=LAST).contains(&e.burst_tag)
-            || len == 0
-            || len >= e.len as usize
-            || len as u32 + 1 >= budget
-        {
-            if branch.kind == K_RET {
-                // Stamped but not a complete scalar prefix. Let FastOp
-                // start the continuation at its first guest instruction.
-                budget -= 1;
-                links += 1;
-                slot = next;
-                break 0;
-            }
+        let single_branch = e.len == 1 && matches!(cache.ops[e.off as usize].kind, K_JMP | K_JCC);
+        let enter = single_branch
+            || ((FIRST..=LAST).contains(&e.burst_tag)
+                && len != 0
+                && len < e.len as usize
+                && len as u32 + 1 < budget);
+        if !enter && !matches!(branch.kind, K_RET | K_CALL_M | K_JMP_M) {
             break done;
         }
-        if matches!(branch.kind, K_CALL | K_CALL_R) {
-            let rsp = cpu.gpr[4].wrapping_sub(8);
-            if !is_valid_guest_range(rsp, 8) {
-                break done;
-            }
-            // We proved the callee independently eligible before changing
-            // RSP. An unstamped host or hook goes through normal dispatch.
+        if call {
             let return_ip = branch.ip.wrapping_add(u64::from(branch.len));
-            cpu.gpr[4] = rsp;
-            unsafe { mem::store_rel(rsp as usize, 64, return_ip) };
+            cpu.gpr[4] = new_rsp;
+            unsafe { mem::store_rel(new_rsp as usize, 64, return_ip) };
         }
-        // Both paths have a current stamp. Charge the real branch only
-        // after proving we can enter the next prefix in this same burst.
+        // The new stamp is current. A consumed transfer to a block with
+        // no suitable prefix resumes at that block's first FastOp.
         cpu.rip = target;
         budget -= 1;
         slot = next;
         entry = e;
         links += 1;
+        if !enter {
+            break 0;
+        }
     };
     unsafe { flags.commit(cpu) };
     let steps = start - budget;
@@ -176,6 +203,7 @@ pub(in crate::emu) unsafe fn run_chain(
         SCALAR_LINK.record(u64::from(links));
     }
     Progress {
+        exit,
         slot,
         done,
         steps,

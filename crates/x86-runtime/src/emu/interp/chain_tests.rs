@@ -3,6 +3,9 @@
 use super::*;
 use crate::emu::fast::loops::scalar;
 
+#[path = "chain_tests/transfers.rs"]
+mod transfers;
+
 fn graph(near: bool) -> (Box<BlockCache>, [u64; 4], u32) {
     let head = guest(|a| {
         a.set_prefer_short_branch(!near);
@@ -39,7 +42,11 @@ fn stamp<const N: usize>(head: u64) -> (Box<BlockCache>, [u64; N], u32) {
         let (off, len) = unsafe { BlockCache::get(&mut *bc, next, &mut 0) }
             .ok()
             .unwrap();
-        let (tag, writes) = scalar::prepare(&bc.ops, &mut bc.arm_tokens, off, len).unwrap();
+        let (tag, writes) = if len == 1 && matches!(bc.ops[off].kind, fast::K_JMP | fast::K_JCC) {
+            (0, 0)
+        } else {
+            scalar::prepare(&bc.ops, &mut bc.arm_tokens, off, len).unwrap()
+        };
         assert_eq!(scalar::count(tag) + 1, len);
         let entry = &mut bc.index[BlockCache::slot(next)];
         entry.fast_gen = epoch;
