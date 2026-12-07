@@ -4,10 +4,11 @@ import math
 import struct
 import unittest
 
-from bench_nojit import comparison, live_blocks, read_control, read_times
+from bench_nojit import MODES, comparison, live_blocks, read_control, read_times
 from bench_pe_loops import TEST, aggregate, parse
 from loop_fixtures import SUITES, body, cases, float_bytes, payload_bytes, zlib_control, zlib_files
 import zstd_fixture
+from summarize_nojit import combine
 
 
 class TimingPackets(unittest.TestCase):
@@ -107,6 +108,58 @@ class TimingPackets(unittest.TestCase):
         self.assertAlmostEqual(data["loop_step_fraction"], 0.81)
         self.assertAlmostEqual(data["median_paired_geomeans"]["fast_over_loops"], 4)
         self.assertAlmostEqual(data["median_paired_geomeans"]["loops_over_jit"], 1)
+
+
+class CombinedReports(unittest.TestCase):
+    @staticmethod
+    def record(suite, speed):
+        values = dict(fast=speed, prefix=3, loops=1, jit=1, aot=2)
+        medians = {case: values.copy() for case in cases(suite)}
+        coverage = {m: {"steps": 42} for m in MODES}
+        coverage["loops"]["loop_ops"] = {"a": 21}
+        coverage["jit"]["compiles"] = 2
+        coverage["aot"].update(compiles=0, verified_blocks=2)
+        return (dict(suite=suite, elements=1024, iterations=8192, runs=1, samples=1, oracle=True,
+                     sha256={"guest": suite, "runner": "test"}, coverage=coverage,
+                     results=dict.fromkeys(medians, 123), median_ns_per_iteration=medians),
+                [{m: {case: [v] for case in medians} for m, v in values.items()}])
+
+    def test_equal_case_weighting_instead_of_averaging_suite_averages(self):
+        a, b = self.record("compiled", 4), self.record("float", 1)
+        stats = combine([a, b])["comparison"]
+        n, m = len(cases("compiled")), len(cases("float"))
+        self.assertEqual(stats["cases"], n + m)
+        self.assertEqual(stats["faster_than_fast"], n)
+        self.assertAlmostEqual(stats["median_paired_geomeans"]["fast_over_loops"], 4 ** (n / (n + m)))
+        self.assertEqual(stats["loop_step_fraction"], 0.5)
+
+    def test_reject_unequal_configs_incomplete_rounds_and_inconsistent_audits(self):
+        a = self.record("compiled", 4)
+        for change in range(9):
+            b, runs = self.record("float", 2)
+            first = cases("float")[0]
+            if change == 0:
+                b["sha256"]["runner"] = "other"
+            elif change == 1:
+                b["elements"] *= 2
+            elif change == 2:
+                del runs[0]["fast"]
+            elif change == 3:
+                runs[0]["jit"][first] = [math.nan]
+            elif change == 4:
+                b["coverage"]["jit"]["steps"] -= 1
+            elif change == 5:
+                b["coverage"]["aot"]["compiles"] = 3
+            elif change == 6:
+                b["median_ns_per_iteration"][first]["loops"] *= 2
+            elif change == 7:
+                b["coverage"]["loops"]["loop_ops"] = {"a": 43}
+            else:
+                runs.clear()
+            with self.subTest(change=change), self.assertRaises(RuntimeError):
+                combine([a, (b, runs)])
+        with self.assertRaises(RuntimeError):
+            combine([a, a])
 
 
 class FragmentReports(unittest.TestCase):
