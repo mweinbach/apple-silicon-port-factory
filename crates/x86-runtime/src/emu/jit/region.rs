@@ -44,6 +44,17 @@ fn pure(op: &FastOp) -> bool {
     if op.kind == K_NOP {
         return true;
     }
+    // Register CMP and TEST only read their operands. A byte or word
+    // comparison needs no partial-write model. Never interpret a high
+    // byte selector as an index into the low-register facts.
+    if matches!(op.w, 8 | 16) && matches!(op.x & 63, A_CMP | A_TEST) {
+        return op.r0 < 16
+            && match op.kind {
+                K_ALU_RR | K_CMPJ_RR => op.r1 < 16,
+                K_ALU_RI | K_CMPJ_RI => true,
+                _ => false,
+            };
+    }
     if !matches!(op.w, 32 | 64) || op.r0 >= 16 || op.r0 == 4 {
         return false;
     }
@@ -266,11 +277,8 @@ unsafe fn join(
 }
 
 fn mask(w: u8) -> u64 {
-    if w == 32 {
-        u32::MAX as u64
-    } else {
-        u64::MAX
-    }
+    debug_assert!(matches!(w, 8 | 16 | 32 | 64));
+    u64::MAX >> (64 - w)
 }
 
 fn single_move(v: u64, w: u8) -> bool {
@@ -647,6 +655,29 @@ mod tests {
                 x: 32,
                 ..lea
             },
+            FastOp {
+                kind: K_CMPJ_RR,
+                x: A_TEST,
+                w: 8,
+                r0: 0x80,
+                r1: 0,
+                ..lea
+            },
+            FastOp {
+                kind: K_CMPJ_RR,
+                x: A_CMP,
+                w: 8,
+                r0: 0,
+                r1: 0x81,
+                ..lea
+            },
+            FastOp {
+                kind: K_ALU_RI,
+                x: A_ADD,
+                w: 16,
+                r0: 0,
+                ..lea
+            },
         ] {
             assert!(!pure(&op));
         }
@@ -785,6 +816,8 @@ mod tests {
             (&[0x0f, 0xb6, 0x01, 0x3d, 0, 1, 0, 0, 0x73], Some(false)),
             (&[0x0f, 0xb6, 0x01, 0x3d, 0xff, 0, 0, 0, 0x73], None),
             // A 32-bit copy says nothing about the high half of the source.
+            (&[0x89, 0xc8, 0x38, 0xc8, 0x74], Some(true)), // cmp al,cl
+            (&[0x89, 0xc8, 0x66, 0x39, 0xc8, 0x74], Some(true)), // cmp ax,cx
             (&[0x89, 0xc8, 0x39, 0xc8, 0x74], Some(true)),
             (&[0x89, 0xc8, 0x48, 0x39, 0xc8, 0x74], None),
             (&[0x48, 0x89, 0xc8, 0x48, 0x39, 0xc8, 0x74], Some(true)),
@@ -797,6 +830,13 @@ mod tests {
                 Some(true),
             ),
             // A zero low byte has even parity regardless of the other bits.
+            (&[0xc1, 0xe0, 8, 0x84, 0xc0, 0x74], Some(true)),
+            (&[0xc1, 0xe0, 8, 0x66, 0x85, 0xc0, 0x74], None),
+            // The signed predicate must use the narrow sign bit.
+            (&[0x0d, 0x80, 0, 0, 0, 0x3c, 0, 0x7c], Some(true)),
+            (&[0x0d, 0x80, 0, 0, 0, 0x66, 0x3d, 0, 0, 0x7c], None),
+            // A partial write ends the proof, even after a full zeroing idiom.
+            (&[0x31, 0xc0, 0x88, 0xc8, 0x84, 0xc0, 0x74], None),
             (&[0xc1, 0xe0, 8, 0x85, 0xc0, 0x7a], Some(true)),
             (&[0xc1, 0xe0, 7, 0x85, 0xc0, 0x7a], None),
         ] {

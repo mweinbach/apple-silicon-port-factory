@@ -338,7 +338,7 @@ mod tests {
         let mut classes = Vec::new();
         for mut code in 0..3usize.pow(4) {
             let mut bits = Bits::constant(0);
-            for bit in [0, 7, w - 2, w - 1] {
+            for bit in [0, 7.min(w - 3), w - 2, w - 1] {
                 match code % 3 {
                     1 => bits = bits.or(Bits::constant(1 << bit)),
                     2 => bits.possible |= 1 << bit,
@@ -363,7 +363,7 @@ mod tests {
 
     #[test]
     fn sum_and_difference_match_all_completions_across_long_carries() {
-        for width in [32, 64] {
+        for width in [8, 16, 32, 64] {
             let mut states = classes(width);
             let m = mask(width);
             // Also fill the gaps with ones. A change to bit zero can
@@ -401,7 +401,7 @@ mod tests {
     #[test]
     fn every_proved_predicate_holds_for_every_member_of_small_bit_classes() {
         let mut cpu = Cpu::new_zeroed();
-        for w in [32, 64] {
+        for w in [8, 16, 32, 64] {
             let states = classes(w);
             for sub in [A_CMP, A_TEST] {
                 let mut proofs = 0;
