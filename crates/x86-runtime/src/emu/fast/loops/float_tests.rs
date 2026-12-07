@@ -338,7 +338,7 @@ fn packed_scale_checks_every_multiplier_lane_and_keeps_nan_sign_and_payload() {
             .rev()
             .fold(0u128, |r, x| (r << 32) | u128::from(x))
     };
-    for ops in [map_shape(5), reversed] {
+    for ops in [map_shape(5), reversed, map_shape(4)] {
         assert!(matches!(Kernel::compile(&ops), Some(Kernel::Float(_))));
         modes(|cpu| {
             cpu.gpr[8] = 7;
@@ -347,6 +347,11 @@ fn packed_scale_checks_every_multiplier_lane_and_keeps_nan_sign_and_payload() {
                     let mut factors = [0x3f7f_fffd, 0xff7f_ffff, 0x0080_0000, 0xc02d_f854];
                     factors[lane] = scale;
                     cpu.xmm[2] = pack(factors);
+                    // Equal signed zeros, unordered comparisons, and
+                    // reversed limits all distinguish a true SSE clip
+                    // from a host clamp.
+                    cpu.xmm[3] = pack([0x8000_0000, 0x7f80_aabb, scale, 0x4080_0000]);
+                    cpu.xmm[4] = pack([0, scale, 0xffc0_dead, 0xbf80_0000]);
                     let mut data = samples(false, 1);
                     cpu.gpr[1] = data.as_mut_ptr() as u64 + 1 + lane as u64 * 4;
                     cpu.gpr[2] = cpu.gpr[1] + 493;
@@ -354,6 +359,53 @@ fn packed_scale_checks_every_multiplier_lane_and_keeps_nan_sign_and_payload() {
                 }
             }
         });
+    }
+}
+
+#[test]
+fn packed_multiply_add_keeps_both_operand_orders_and_rounds_twice() {
+    for second in [false, true] {
+        for scale_left in [false, true] {
+            for sum_left in [false, true] {
+                let ops = assemble(|a| {
+                    a.vmovups(xmm1, xmmword_ptr(rcx)).unwrap();
+                    a.vmovups(xmm2, xmmword_ptr(rcx + 272)).unwrap();
+                    let (value, term) = if second { (xmm2, xmm1) } else { (xmm1, xmm2) };
+                    if scale_left {
+                        a.vmulps(xmm3, xmm0, value).unwrap();
+                    } else {
+                        a.vmulps(xmm3, value, xmm0).unwrap();
+                    }
+                    if sum_left {
+                        a.vaddps(xmm4, term, xmm3).unwrap();
+                    } else {
+                        a.vaddps(xmm4, xmm3, term).unwrap();
+                    }
+                    a.vmovups(xmmword_ptr(rdx), xmm4).unwrap();
+                    a.add(rcx, 16).unwrap();
+                    a.add(rdx, 16).unwrap();
+                    a.sub(r8, 1).unwrap();
+                    a.jne(BASE).unwrap();
+                });
+                assert!(matches!(Kernel::compile(&ops), Some(Kernel::Float(_))));
+                modes(|cpu| {
+                    cpu.gpr[8] = 11;
+                    for scale in SPECIAL32 {
+                        cpu.xmm[0] = (u128::from(scale) << 96) | 0xbf80_0001_0080_0000_3f80_0001;
+                        let mut data = samples(false, 3);
+                        // (1 + 2^-23) * (1 - 2^-23) - 1 must be
+                        // evaluated with a rounded intermediate product.
+                        for (i, bits) in [(0, 0x3f7f_fffeu32), (1, 0xbf80_0000)] {
+                            let pos = 3 + (i ^ usize::from(second)) * 272;
+                            data[pos..pos + 4].copy_from_slice(&bits.to_le_bytes());
+                        }
+                        cpu.gpr[1] = data.as_mut_ptr() as u64 + 3;
+                        cpu.gpr[2] = cpu.gpr[1] + 545;
+                        assert_eq!(compare(&ops, cpu, 12, &mut data), 11);
+                    }
+                });
+            }
+        }
     }
 }
 

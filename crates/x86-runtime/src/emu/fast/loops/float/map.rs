@@ -231,13 +231,20 @@ impl Rows {
     #[inline(never)]
     unsafe fn scale_ps(&self, cpu: &Cpu, transform: Transform) -> bool {
         use core::arch::aarch64::*;
-        let Transform::Binary {
-            op: 2,
-            fixed: Some(scale),
-            reverse,
-        } = transform
-        else {
-            return false;
+        let (scale, reverse) = match transform {
+            Transform::Binary {
+                op: 2,
+                fixed: Some(scale),
+                reverse,
+            } => (scale, reverse),
+            Transform::Clip { scale, .. } if !crate::emu::denorm::minmax_flush() => (scale, false),
+            Transform::ScaleAdd {
+                scale,
+                scale_left,
+                bias: None,
+                ..
+            } => (scale, scale_left),
+            _ => return false,
         };
         let bits = cpu.xmm[usize::from(scale)];
         if !(0..4).all(|i| matches!((bits >> (i * 32 + 23)) & 255, 1..=254)) {
@@ -246,14 +253,39 @@ impl Rows {
         unsafe {
             let f = |v| core::mem::transmute::<u128, float32x4_t>(v);
             let factor = f(bits);
-            self.map::<Packed<false>, false>(|x, _| {
+            let multiply = |x: Packed<false>| {
                 let src = f(x.bits());
                 let (a, b) = order(src, factor, reverse);
                 let product = vmulq_f32(a, b);
                 let quiet = vorrq_u32(vreinterpretq_u32_f32(src), vdupq_n_u32(0x0040_0000));
                 let result = vbslq_u32(vceqq_f32(src, src), vreinterpretq_u32_f32(product), quiet);
-                Packed::unpack(core::mem::transmute::<uint32x4_t, u128>(result))
-            })
+                vreinterpretq_f32_u32(result)
+            };
+            let pack = |v| Packed::unpack(core::mem::transmute::<float32x4_t, u128>(v));
+            match transform {
+                Transform::Clip { low, high, .. } => {
+                    let lo = f(cpu.xmm[usize::from(low)]);
+                    let hi = f(cpu.xmm[usize::from(high)]);
+                    self.map::<Packed<false>, false>(|x, _| {
+                        let p = multiply(x);
+                        // MINPS returns its second input on equality or
+                        // unordered. The later blend compares the original
+                        // product with the lower bound, even if low > high.
+                        let upper = vbslq_f32(vcltq_f32(hi, p), hi, p);
+                        pack(vbslq_f32(vcltq_f32(p, lo), lo, upper))
+                    });
+                }
+                Transform::ScaleAdd {
+                    sum_left, second, ..
+                } => {
+                    self.map::<Packed<false>, true>(|x, y| {
+                        let (v, term) = order(x, y, second);
+                        let (a, b) = order(pack(multiply(v)), term, sum_left);
+                        a.binary(0, b, false)
+                    });
+                }
+                _ => self.map::<Packed<false>, false>(|x, _| pack(multiply(x))),
+            }
         }
         true
     }
