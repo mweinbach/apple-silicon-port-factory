@@ -90,10 +90,10 @@ impl Reduction {
         // The endpoint may be recalculated from invariant registers on
         // every trip. Bind it without changing state before the range check.
         let stop = match (self.endpoint, self.stop) {
-            (Some(addr), Stop::Compare { below, .. }) => Stop::Compare {
+            (Some(addr), Stop::Compare { cc, .. }) => Stop::Compare {
                 end: RNONE,
                 imm: addr.at(cpu),
-                below,
+                cc,
             },
             _ => self.stop,
         };

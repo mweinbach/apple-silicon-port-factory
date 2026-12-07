@@ -736,3 +736,32 @@ fn reduction_hoists_only_invariant_bounds_and_commits_after_range_checks() {
         }
     }
 }
+
+#[test]
+fn signed_step_crosses_zero_but_never_assumes_no_signed_overflow() {
+    let ops = assemble(|a| {
+        let mut top = a.create_label();
+        a.set_label(&mut top).unwrap();
+        a.add(rax, 3).unwrap();
+        a.cmp(rax, rcx).unwrap();
+        a.jl(top).unwrap();
+    });
+    assert!(matches!(Kernel::compile(&ops), Some(Kernel::Advance(_))));
+    for start in [-100i64, -17, -1, 0, 1, i64::MIN, i64::MAX - 321] {
+        for end in [-72i64, -2, 0, 1, 33, i64::MAX] {
+            let mut cpu = input();
+            cpu.gpr[0] = start as u64;
+            cpu.gpr[1] = end as u64;
+            for n in [1, 2, 7, 32, 99] {
+                compare(&ops, &cpu, n, &mut []);
+            }
+        }
+    }
+    let mut plans = Plans::default();
+    let id = plans.prepare(&ops, 0).unwrap();
+    let mut cpu = input();
+    cpu.gpr[0] = i64::MAX as u64 - 1;
+    let expected = cpu.clone();
+    assert_eq!(unsafe { plans.run(&mut cpu, id, 0, ops.len(), 500) }, 0);
+    same(&expected, &cpu);
+}

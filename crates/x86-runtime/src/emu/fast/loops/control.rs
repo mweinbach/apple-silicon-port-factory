@@ -170,7 +170,7 @@ fn trips_to(distance: u64, delta: u64, limit: u32) -> u32 {
 #[derive(Clone, Copy)]
 pub(super) enum Stop {
     Count(Count),
-    Compare { end: u8, imm: u64, below: bool },
+    Compare { end: u8, imm: u64, cc: u8 },
 }
 
 impl Stop {
@@ -178,7 +178,7 @@ impl Stop {
         if let Some(count) = Count::parse(op, cc) {
             return (count.reg != step.reg).then_some(Self::Count(count));
         }
-        if op.x != A_CMP || op.w != 64 || op.r0 != step.reg || !matches!(cc, 3 | 6) {
+        if op.x != A_CMP || op.w != 64 || op.r0 != step.reg || !matches!(cc, 3 | 6 | 13) {
             return None;
         }
         let end = match op.kind {
@@ -189,7 +189,7 @@ impl Stop {
         Some(Self::Compare {
             end,
             imm: op.imm,
-            below: cc == 3,
+            cc,
         })
     }
 
@@ -208,15 +208,18 @@ impl Stop {
     pub fn trips(self, cpu: &Cpu, step: Step, limit: u32) -> u32 {
         match self {
             Self::Count(count) => count.trips(cpu, limit),
-            Self::Compare { end, imm, below } => {
+            Self::Compare { end, imm, cc } => {
                 let start = cpu.gpr[step.reg as usize];
                 let end = if end == RNONE {
                     imm
                 } else {
                     cpu.gpr[end as usize]
                 };
-                if below {
-                    // Do not reason about unsigned ordering across a wrap.
+                if cc != 6 {
+                    // Map JL to the same order as JB. Check for wrap in
+                    // that order, including signed overflow at i64::MAX.
+                    let sign = if cc == 13 { 1 << 63 } else { 0 };
+                    let (start, end) = (start ^ sign, end ^ sign);
                     if start.checked_add(step.delta * u64::from(limit)).is_none() {
                         return 0;
                     }
