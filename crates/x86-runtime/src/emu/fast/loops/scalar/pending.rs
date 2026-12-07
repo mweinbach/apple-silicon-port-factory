@@ -3,8 +3,24 @@
 //! exit requires them. No branch speculates through a guest memory access.
 use super::*;
 
+// An increment needs the previous carry and its own arithmetic result.
+// Keep the original producer in the ordinary pending registers. Only the
+// last increment since that producer can supply any other surviving flag.
+#[derive(Default)]
+#[repr(C)]
+pub(super) struct Increment {
+    op: *const FastOp,
+    lhs: u64,
+}
+
+const _: () = {
+    assert!(core::mem::offset_of!(Increment, op) == 0);
+    assert!(core::mem::offset_of!(Increment, lhs) == 8);
+};
+
 #[derive(Default)]
 pub(super) struct Pending {
+    pub(super) increment: Increment,
     // IMUL writes CF/OF, bit scans write ZF and sometimes CF. A tagged
     // producer has overrides in `partial`. A full producer replaces the
     // pointer, dropping the tag and invalidating all previous overrides.
@@ -13,7 +29,8 @@ pub(super) struct Pending {
     pub(super) lhs: u64,
     pub(super) rhs: u64,
     // Two bits per flag, from low to high: CF, ZF, OF. 00 preserves the
-    // base, 10 clears and 11 sets. Ignore stale bits on untagged entries.
+    // base, 10 clears and 11 sets. Bit 6 marks a live INC/DEC snapshot.
+    // Ignore stale bits on untagged entries.
     pub(super) partial: u16,
 }
 
@@ -37,6 +54,20 @@ impl Pending {
             }
         }
         if tag != 0 {
+            if self.partial & 64 != 0 {
+                // The row saved both words before publishing the bit. The
+                // decode arena survives the whole chain, including guards.
+                let op = unsafe { &*self.increment.op };
+                let cf = cpu.cf;
+                if matches!(op.kind, K_INC_R | K_INC_M) {
+                    cpu.update_flags_add(self.increment.lhs, 1, op.w.into());
+                } else {
+                    cpu.update_flags_sub(self.increment.lhs, 1, op.w.into());
+                }
+                cpu.cf = cf;
+            }
+            // An earlier carry override survives INC/DEC. Any surviving
+            // zero or overflow override must have been written later.
             if self.partial & 2 != 0 {
                 cpu.cf = self.partial & 1 != 0;
             }

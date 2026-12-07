@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "scalar_tests/updates.rs"]
+mod updates;
+
 fn check(ops: &[FastOp], cpu: &Cpu, expected: usize, bytes: &mut [u64]) -> u8 {
     let mut tokens = Box::default();
     let (tag, mask) = scalar::prepare(ops, &mut tokens, 0, ops.len()).unwrap();

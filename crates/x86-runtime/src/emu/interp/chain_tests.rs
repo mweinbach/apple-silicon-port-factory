@@ -1066,6 +1066,67 @@ fn scalar_partial_links_use_only_the_flag_supplied_by_the_last_producer() {
 }
 
 #[test]
+fn scalar_increment_keeps_old_carry_across_links_and_guard_exits() {
+    let head = guest(|a| {
+        let mut b = a.create_label();
+        a.cmp(rax, rdx).unwrap();
+        a.jmp(b).unwrap();
+        a.set_label(&mut b).unwrap();
+        let mut c = a.create_label();
+        a.inc(r9b).unwrap();
+        a.jmp(c).unwrap();
+        a.set_label(&mut c).unwrap();
+        let mut d = a.create_label();
+        a.dec(r10d).unwrap();
+        a.jmp(d).unwrap();
+        a.set_label(&mut d).unwrap();
+        a.mov(r11w, word_ptr(rdi)).unwrap();
+        a.jmp(r12).unwrap();
+    });
+    let (mut bc, ips, epoch) = stamp::<4>(head);
+    let start = BlockCache::slot(head);
+    bc.scalar_edges.publish(bc.index[start].burst_tag);
+    for track in [0, 1] {
+        for x in [0, 1] {
+            for y in [0x7f, 0xff, 0x8000_0000, u64::MAX] {
+                for budget in 2..=9 {
+                    let mut cpu = Cpu::new_zeroed();
+                    cpu.jx.lb_on = track;
+                    cpu.rip = head;
+                    cpu.cf = x != 0;
+                    cpu.gpr[0] = x;
+                    cpu.gpr[2] = 1;
+                    cpu.gpr[7] = 1;
+                    cpu.gpr[9] = y;
+                    cpu.gpr[10] = y;
+                    let mut expected = cpu.clone();
+                    let links = ((budget - 2) / 2).min(3);
+                    for &ip in &ips[..(links as usize + 1).min(3)] {
+                        let e = bc.index[BlockCache::slot(ip)];
+                        assert!(matches!(
+                            unsafe { fast::exec(&mut expected, &bc.ops[e.off as usize]) },
+                            fast::Fx::Done
+                        ));
+                    }
+                    let actual = unsafe { scalar::run_chain(&mut cpu, &bc, start, epoch, budget) };
+                    let done = usize::from(links < 3);
+                    assert_eq!(
+                        (actual.chains, actual.steps, actual.done),
+                        (links, 2 * links + done as u32, done)
+                    );
+                    assert_eq!(actual.table_chains, if track == 0 { links } else { 0 });
+                    assert_eq!(cpu.rip, ips[links as usize]);
+                    assert_eq!(cpu.gpr, expected.gpr);
+                    assert_eq!(cpu.last_bits, expected.last_bits);
+                    assert_eq!(cpu.rflags(), expected.rflags());
+                    assert_eq!(cpu.pfv, expected.pfv);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn scalar_partial_flags_cross_stamped_jumps_and_restart_before_a_guard() {
     let head = guest(|a| {
         let mut next = a.create_label();

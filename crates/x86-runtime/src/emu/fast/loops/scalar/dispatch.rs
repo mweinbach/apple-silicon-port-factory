@@ -133,8 +133,9 @@ macro_rules! shifts {
     };
 }
 // Bits 0..15 track conditional GPR writes. Bits 16..21 track updates
-// to individual flags. Clear only the latter at the first partial update
-// following a full producer, including across linked block boundaries.
+// to individual flags and bit 22 marks an INC/DEC snapshot. Clear all
+// flag metadata at the first partial update after a full producer, even
+// when the two writes are in different linked blocks.
 macro_rules! partial {
     () => {
         "tbnz {pending}, #0, 5f\nuxth {written:w}, {written:w}\norr {pending}, {pending}, #1\n5:"
@@ -422,6 +423,7 @@ macro_rules! memory_rhs {
 }
 
 mod streams;
+mod updates;
 
 /// Returns the remaining rows in the final prefix. Conditional writes
 /// matter only when tracking widths for a single prefix.
@@ -470,7 +472,7 @@ pub(super) unsafe fn run(
             row!("tbnz {tok:w}, #7, 90f", address!(), "mov {v:w}, {addr:w}", put!()),
             row!("tbz {tok:w}, #7, 5f", "ldr {addr}, [{op}, #8]", "cbnz {s:w}, 83f", "b 8f",
                  "5:", address!(), "8: str {addr}, [{regs}, {d}, lsl #3]"),
-            row!(guard!(), "ldarb {v:w}, [{addr}]", put!()),
+            row!("tbnz {tok:w}, #7, 390f", guard!(), "ldarb {v:w}, [{addr}]", put!()),
             load_row!(1, "h", "{v:w}"),
             load_row!(3, "", "{v:w}"),
             load_row!(7, "", "{v}"),
@@ -486,7 +488,8 @@ pub(super) unsafe fn run(
             extend!("sxtb", "x"),
             row!("tbnz {tok:w}, #7, 86f", "ldr {v}, [{regs}, {s}, lsl #3]", "sxth {v}, {v:w}", put!()),
             // 64..69. CMP and TEST, register first operand.
-            compare!(rr!()), compare!(ri!()),
+            compare!(concat!("tbnz {tok:w}, #7, 380f\n", rr!())),
+            compare!(concat!("tbnz {tok:w}, #7, 381f\n", ri!())),
             compare!(concat!("tbnz {tok:w}, #7, 142f\n", guard!(), "ldarb {pb:w}, [{addr}]")),
             compare!(concat!("tbnz {tok:w}, #7, 139f\n", ordered_load!(1, "h", "{pb:w}"))),
             compare!(concat!("tbnz {tok:w}, #7, 145f\n", ordered_load!(3, "", "{pb:w}"))),
@@ -561,6 +564,7 @@ pub(super) unsafe fn run(
             select!(),
             streams::read_pair!(),
             streams::read_tag!(),
+            updates::increment!(),
             // SHR r64,imm / TZCNT r32,src32 / OR r32,imm. Preserve both
             // destinations in program order, including when they alias.
             "139: ldr {v}, [{regs}, {s}, lsl #3]", "ldr {tmp}, [{op}, #16]",
@@ -574,6 +578,10 @@ pub(super) unsafe fn run(
             streams::lookup_shift!(),
             streams::refill!(),
             streams::table_emit!(),
+            // Load the addressed width before changing any part of the GPR.
+            "390:", guard!(), "ldrb {tmp:w}, [{op}, #26]", "tbnz {tmp:w}, #4, 391f",
+            "ldarb {v:w}, [{addr}]", "b 40f",
+            "391:", ordered_load!(checked, 1, "h", "{v:w}"),
             // Only the low byte or halfword is written. Retire any
             // conditional width attached to an older value of this GPR.
             "40: ldrb {tmp:w}, [{op}, #26]",
@@ -735,6 +743,7 @@ pub(super) unsafe fn run(
             select!(),
             "9:",
             links::follow!(),
+            step = in(reg) core::ptr::addr_of_mut!(flags.increment),
             graph = in(reg) graph,
             conditions = in(reg) links::SUB.as_ptr(),
             slot_shift = const BlockCache::SLOT_SHIFT,

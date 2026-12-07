@@ -37,7 +37,7 @@ const MIXED_WIDTHS: u16 = 1 << 4;
 fn writes_register(op: &FastOp) -> bool {
     match op.kind {
         K_NOP | K_PUSH_R | K_MOV_MR | K_MOV_MI | K_ALU_MI | K_ALU_MR | K_MUL1_R | K_VSHUF_RM
-        | K_VST => false,
+        | K_VST | K_INC_M | K_DEC_M => false,
         K_SHIFT_RCL | K_CMOV_RR if op.w == 64 => false,
         K_BSR_RR | K_BSF_RR | K_TZCNT_RR | K_LZCNT_RR => false,
         K_HI8 => op.r0 != 0x40,
@@ -59,7 +59,7 @@ fn comparison(op: &FastOp, previous: bool) -> bool {
         }
         K_ALU_RR | K_ALU_RI | K_ALU_RM | K_ALU_MI | K_ALU_MR | K_SHIFT_RI | K_SHIFT_RCL
         | K_MUL1_R | K_NEG_R | K_BSR_RR | K_BSF_RR | K_TZCNT_RR | K_LZCNT_RR | K_IMUL_RR
-        | K_IMUL_RRI | K_BT_RR | K_BT_RI => false,
+        | K_IMUL_RRI | K_BT_RR | K_BT_RI | K_INC_R | K_DEC_R | K_INC_M | K_DEC_M => false,
         _ => previous,
     }
 }
@@ -102,9 +102,24 @@ fn encode(op: &FastOp, compare: bool) -> Option<(u16, u16)> {
             src = wide;
             63 | VARIANT
         }
+        // INC and DEC preserve the preceding carry. The otherwise unused
+        // operand nibble holds log2(bytes) and a decrement bit. A memory
+        // update must be an ordinary, unlocked 64-bit address form.
+        K_INC_R | K_DEC_R if writable(dst) && op.imm == 0 => {
+            src = size(op.w)? | (u8::from(op.kind == K_DEC_R) << 2);
+            64 | VARIANT
+        }
+        K_INC_M | K_DEC_M if op.base < RNONE && op.index <= RNONE => {
+            dst = size(op.w)? | (u8::from(op.kind == K_DEC_M) << 2);
+            src = op.base;
+            65 | VARIANT
+        }
         K_PUSH_R if op.w == 64 => 27 | VARIANT,
         K_POP_R if op.w == 64 && writable(dst) => 94 | VARIANT,
         K_ALU_RI if dst == 4 && op.w == 64 && matches!(sub, A_ADD | A_SUB) => 22 + sub,
+        // An ordinary byte or word MOV preserves the upper bits of the
+        // destination. Only low-register forms can use the narrow writer.
+        K_MOV_RM if writable(dst) && matches!(op.w, 8 | 16) => LOAD | VARIANT,
         K_MOV_MR => {
             dst = op.r1;
             46 + size(op.w)?
