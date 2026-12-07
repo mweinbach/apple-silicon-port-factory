@@ -125,7 +125,8 @@ impl Reduction {
         }
         let mut addr = Address::new(load)?;
         if let Some(bound) = endpoint {
-            if addr.scale(stop.other()) != 0
+            if test.r1 != stop.other()
+                || addr.scale(stop.other()) != 0
                 || [dst, step.reg, stop.other()]
                     .into_iter()
                     .any(|r| bound.scale(r) != 0)
@@ -159,10 +160,17 @@ impl Reduction {
         // The endpoint may be recalculated from invariant registers on
         // every trip. Bind it without changing state before the range check.
         let stop = match (self.endpoint, self.stop) {
-            (Some(addr), Stop::Compare { cc, .. }) => Stop::Compare {
+            (
+                Some(addr),
+                Stop::Compare {
+                    cc, width, reverse, ..
+                },
+            ) => Stop::Compare {
                 end: RNONE,
                 imm: addr.at(cpu),
                 cc,
+                width,
+                reverse,
             },
             _ => self.stop,
         };

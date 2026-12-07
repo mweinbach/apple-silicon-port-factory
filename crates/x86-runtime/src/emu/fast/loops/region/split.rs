@@ -34,7 +34,10 @@ impl Plans {
         };
         let (slot, first) = blocks.get(head)?;
         if first.len() != BLK_MAX_INSNS
-            || !matches!(first[0].kind, K_MOVZX_RM | K_PMOVX | K_VINT_RM | K_VSHUF_RM)
+            || !matches!(
+                first[0].kind,
+                K_MOVZX_RM | K_ALU_RI | K_PMOVX | K_VINT_RM | K_VSHUF_RM
+            )
         {
             return None;
         }

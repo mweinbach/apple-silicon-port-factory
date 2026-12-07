@@ -123,13 +123,18 @@ impl Aggregate {
         let [ops @ .., update, test] = body else {
             return None;
         };
+        let step = Step::parse(update)?;
+        let (ops, stop) = if let Some(stop) = Stop::parse(test, cc, step) {
+            (ops, stop)
+        } else {
+            let (dec, rest) = ops.split_first()?;
+            (rest, Stop::remaining(dec, test, cc, step)?)
+        };
         let group = match ops.first()?.kind {
             K_ALU_RM => 2,
             K_MOV_RM | K_MOVZX_RM => 3,
             _ => return None,
         };
-        let step = Step::parse(update)?;
-        let stop = Stop::parse(test, cc, step)?;
         let addr = Address::new(&ops[0])?;
         let (lane, writes) = if let Some(lane) = Lane::parse(ops.get(..group)?) {
             (lane, Box::default())

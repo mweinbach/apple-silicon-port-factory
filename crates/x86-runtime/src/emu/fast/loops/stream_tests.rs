@@ -903,3 +903,87 @@ fn running_sums_follow_the_live_value_through_alternating_registers() {
         }
     }
 }
+
+#[test]
+fn running_sums_split_after_32_ops_and_charge_only_whole_groups() {
+    for kind in 0..4 {
+        let ops = assemble(|a| {
+            let mut top = a.create_label();
+            a.set_label(&mut top).unwrap();
+            match kind {
+                0 => a.add(r8, -16).unwrap(),
+                1 => a.sub(r8d, 16).unwrap(),
+                _ => (),
+            }
+            for i in 0..16 {
+                let (old, next) = if i % 2 == 0 { (r9d, r11d) } else { (r11d, r9d) };
+                a.movzx(next, byte_ptr(rdx + r10 + i)).unwrap();
+                a.add(next, old).unwrap();
+                a.add(eax, next).unwrap();
+            }
+            a.add(r10, 16).unwrap();
+            match kind {
+                0 => {
+                    a.cmp(r8, 15).unwrap();
+                    a.ja(top).unwrap();
+                }
+                1 => {
+                    a.cmp(r8d, 16).unwrap();
+                    a.jae(top).unwrap();
+                }
+                2 => {
+                    a.cmp(r10d, 128).unwrap();
+                    a.jne(top).unwrap();
+                }
+                _ => {
+                    a.cmp(r8d, r10d).unwrap();
+                    a.jne(top).unwrap();
+                }
+            }
+        });
+        assert!(ops.len() > BLK_MAX_INSNS);
+        assert!(matches!(Kernel::compile(&ops), Some(Kernel::Aggregate(_))));
+        let mut data = buffer::<1024>();
+        for n in [0, 1, 15, 16, 17, 31, 32, 33, 79, 121, 128, 143, u64::MAX] {
+            let mut cpu = input();
+            cpu.gpr[8] = if kind == 1 {
+                n | 0x7fff_0000_0000_0000
+            } else {
+                n
+            };
+            cpu.gpr[10] = if kind < 2 { 0 } else { 0xffff_fff0 };
+            cpu.gpr[2] = (data.as_mut_ptr() as u64 + 1).wrapping_sub(cpu.gpr[10]);
+            for limit in [0, 1, 2, 7, 8, 9, 17, 33] {
+                compare(&ops, &cpu, limit, &mut data);
+            }
+        }
+        if kind <= 1 {
+            for i in 0..5 {
+                let mut bad = ops.clone();
+                let cmp = bad.len() - 2;
+                match i {
+                    0 => bad[cmp].imm = 13,
+                    1 => bad[cmp].r0 = 10,
+                    2 => bad[0].r0 = 9,
+                    3 => bad[0].imm = 0,
+                    _ => bad[1].base = 8,
+                }
+                assert!(Kernel::compile(&bad).is_none(), "kind={kind} change={i}");
+            }
+        }
+    }
+}
+
+#[test]
+fn reversed_compare_must_not_turn_a_second_cursor_write_into_an_invariant_endpoint() {
+    let ops = assemble(|a| {
+        let mut top = a.create_label();
+        a.set_label(&mut top).unwrap();
+        a.add(eax, dword_ptr(rcx + rdx)).unwrap();
+        a.add(rdx, 4).unwrap();
+        a.lea(rdx, ptr(r9 + 100)).unwrap();
+        a.cmp(r8, rdx).unwrap();
+        a.jne(top).unwrap();
+    });
+    assert!(Kernel::compile(&ops).is_none());
+}

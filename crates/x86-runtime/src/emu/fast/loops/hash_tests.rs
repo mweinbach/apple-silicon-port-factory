@@ -138,7 +138,7 @@ fn hash_shapes_reject_writable_multipliers_and_hidden_dependencies() {
             6 => bad[4].r1 = 8,
             7 => bad[4].r1 = 0,
             8 => bad[4].r1 = 1,
-            9 => bad[4].w = 32,
+            9 => bad[4].w = 16,
             _ => bad[5].x = 5,
         }
         assert!(Kernel::compile(&bad).is_none(), "change={change}");
@@ -158,5 +158,35 @@ fn hash_shapes_reject_writable_multipliers_and_hidden_dependencies() {
             _ => bad[1].disp = -1,
         }
         assert!(Kernel::compile(&bad).is_none(), "change={change}");
+    }
+}
+
+#[test]
+fn low_word_termination_keeps_the_full_hash_cursor_and_original_cmp_direction() {
+    for reverse in [false, true] {
+        let ops = assemble(|a| {
+            let mut top = a.create_label();
+            a.set_label(&mut top).unwrap();
+            a.movsx(r8, byte_ptr(rdi + rcx + 3)).unwrap();
+            a.xor(rax, r8).unwrap();
+            a.imul_2(rax, rdx).unwrap();
+            a.inc(rcx).unwrap();
+            if reverse {
+                a.cmp(r9d, ecx)
+            } else {
+                a.cmp(ecx, r9d)
+            }
+            .unwrap();
+            a.jne(top).unwrap();
+        });
+        assert!(matches!(Kernel::compile(&ops), Some(Kernel::Multiply(_))));
+        let mut data: [u8; 128] = core::array::from_fn(|i| (7 * i + i / 11) as u8);
+        let mut cpu = input();
+        cpu.gpr[1] = 0x8765_4321_ffff_fff0;
+        cpu.gpr[7] = (data.as_ptr() as u64).wrapping_sub(cpu.gpr[1]);
+        cpu.gpr[9] = 0x1234_5678_0000_0005;
+        for limit in [0, 1, 7, 15, 16, 17, 20, 21, 60] {
+            assert_eq!(compare(&ops, &cpu, limit, &mut data), limit.min(21));
+        }
     }
 }

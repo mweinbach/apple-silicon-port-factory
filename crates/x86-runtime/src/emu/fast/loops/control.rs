@@ -170,7 +170,18 @@ fn trips_to(distance: u64, delta: u64, limit: u32) -> u32 {
 #[derive(Clone, Copy)]
 pub(super) enum Stop {
     Count(Count),
-    Compare { end: u8, imm: u64, cc: u8 },
+    Compare {
+        end: u8,
+        imm: u64,
+        cc: u8,
+        width: u8,
+        reverse: bool,
+    },
+    Remaining {
+        count: Count,
+        bound: u64,
+        last: u64,
+    },
 }
 
 impl Stop {
@@ -178,37 +189,75 @@ impl Stop {
         if let Some(count) = Count::parse(op, cc) {
             return (count.reg != step.reg).then_some(Self::Count(count));
         }
-        if op.x != A_CMP || op.w != 64 || op.r0 != step.reg || !matches!(cc, 3 | 6 | 13) {
+        if op.x != A_CMP || !matches!(cc, 3 | 6 | 13) || (op.w != 64 && !(op.w == 32 && cc == 6)) {
             return None;
         }
-        let end = match op.kind {
-            K_CMPJ_RI => RNONE,
-            K_CMPJ_RR if op.r1 < 16 && op.r1 != step.reg => op.r1,
+        let (end, reverse) = match op.kind {
+            K_CMPJ_RI if op.r0 == step.reg => (RNONE, false),
+            K_CMPJ_RR if op.r0 == step.reg && op.r1 < 16 && op.r1 != step.reg => (op.r1, false),
+            K_CMPJ_RR if cc == 6 && op.r1 == step.reg && op.r0 < 16 && op.r0 != step.reg => {
+                (op.r0, true)
+            }
             _ => return None,
         };
         Some(Self::Compare {
             end,
             imm: op.imm,
             cc,
+            width: op.w,
+            reverse,
         })
+    }
+
+    /// A distinct counter decreases before the body. JA/JAE keeps taking
+    /// whole chunks while enough elements remain. Require an exit interval
+    /// at least one decrement wide so a second wrap cannot skip it.
+    pub fn remaining(dec: &FastOp, test: &FastOp, cc: u8, step: Step) -> Option<Self> {
+        let count = Count::parse(dec, 6)?;
+        if count.reg == step.reg
+            || count.delta() >= 0
+            || (test.kind, test.x, test.w, test.r0) != (K_CMPJ_RI, A_CMP, count.width, count.reg)
+        {
+            return None;
+        }
+        let bound = test.imm & W_MASK[(count.width >> 4) as usize];
+        let last = match cc {
+            8 => bound,
+            4 => bound.checked_sub(1)?,
+            _ => return None,
+        };
+        (last >= count.delta().unsigned_abs() - 1).then_some(Self::Remaining { count, bound, last })
     }
 
     pub fn other(self) -> u8 {
         match self {
-            Self::Count(down) => down.reg,
+            Self::Count(down) | Self::Remaining { count: down, .. } => down.reg,
             Self::Compare { end, .. } => end,
         }
     }
 
     pub fn changed(self, r: u8) -> bool {
-        matches!(self, Self::Count(down) if down.reg == r)
+        matches!(self, Self::Count(down) | Self::Remaining { count: down, .. } if down.reg == r)
     }
 
     #[inline]
     pub fn trips(self, cpu: &Cpu, step: Step, limit: u32) -> u32 {
         match self {
             Self::Count(count) => count.trips(cpu, limit),
-            Self::Compare { end, imm, cc } => {
+            Self::Remaining { count, last, .. } => {
+                let amount = count.delta().unsigned_abs();
+                let after = cpu.rget(count.reg, count.width).wrapping_sub(amount)
+                    & W_MASK[(count.width >> 4) as usize];
+                let more = after.saturating_sub(last).div_ceil(amount);
+                more.saturating_add(1).min(u64::from(limit)) as u32
+            }
+            Self::Compare {
+                end,
+                imm,
+                cc,
+                width,
+                ..
+            } => {
                 let start = cpu.gpr[step.reg as usize];
                 let end = if end == RNONE {
                     imm
@@ -226,7 +275,11 @@ impl Stop {
                     let distance = end.saturating_sub(start);
                     distance.div_ceil(step.delta).max(1).min(u64::from(limit)) as u32
                 } else {
-                    trips_to(end.wrapping_sub(start), step.delta, limit)
+                    trips_to(
+                        end.wrapping_sub(start) & W_MASK[(width >> 4) as usize],
+                        step.delta,
+                        limit,
+                    )
                 }
             }
         }
@@ -237,13 +290,29 @@ impl Stop {
         step.finish(cpu, trips);
         match self {
             Self::Count(count) => count.finish(cpu, trips),
-            Self::Compare { end, imm, .. } => {
+            Self::Remaining { count, bound, .. } => {
+                count.finish(cpu, trips);
+                cpu.update_flags_sub(
+                    cpu.rget(count.reg, count.width),
+                    bound,
+                    u32::from(count.width),
+                );
+            }
+            Self::Compare {
+                end,
+                imm,
+                width,
+                reverse,
+                ..
+            } => {
                 let rhs = if end == RNONE {
-                    imm
+                    imm & W_MASK[(width >> 4) as usize]
                 } else {
-                    cpu.gpr[end as usize]
+                    cpu.rget(end, width)
                 };
-                cpu.update_flags_sub(cpu.gpr[step.reg as usize], rhs, 64);
+                let lhs = cpu.rget(step.reg, width);
+                let (a, b) = if reverse { (rhs, lhs) } else { (lhs, rhs) };
+                cpu.update_flags_sub(a, b, u32::from(width));
             }
         }
     }
