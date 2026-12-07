@@ -6,6 +6,7 @@
 use super::control::Count;
 use super::*;
 
+mod bits;
 mod dispatch;
 
 const SLOTS: usize = 3;
@@ -23,7 +24,14 @@ const _: () = {
     assert!(W_LAST[2] == 64 && W_LAST[4] == 64);
 };
 
-pub(super) struct Registers {
+pub(super) struct Registers(Selected);
+
+enum Selected {
+    Fused(bits::Bits),
+    Encoded(Program),
+}
+
+struct Program {
     count: Count,
     regs: [u8; SLOTS],
     rows: [u8; COLUMNS],
@@ -39,7 +47,7 @@ enum Operand {
 }
 
 struct Encoder {
-    plan: Registers,
+    plan: Program,
     column: usize,
 }
 
@@ -47,6 +55,22 @@ impl Registers {
     pub(super) fn compile(body: &[FastOp], cc: u8) -> Option<Self> {
         let (test, arithmetic) = body.split_last()?;
         let count = Count::parse(test, cc)?;
+        if let Some(fused) = bits::Bits::compile(arithmetic, count) {
+            return Some(Self(Selected::Fused(fused)));
+        }
+        Program::compile(arithmetic, count).map(|p| Self(Selected::Encoded(p)))
+    }
+
+    pub(super) fn run(&self, cpu: &mut Cpu, limit: u32) -> u32 {
+        match &self.0 {
+            Selected::Fused(k) => k.run(cpu, limit),
+            Selected::Encoded(k) => k.run(cpu, limit),
+        }
+    }
+}
+
+impl Program {
+    fn compile(arithmetic: &[FastOp], count: Count) -> Option<Self> {
         if arithmetic.is_empty() || arithmetic.len() > COLUMNS {
             return None;
         }
@@ -60,7 +84,7 @@ impl Registers {
             }
         }
         let mut encoder = Encoder {
-            plan: Registers {
+            plan: Program {
                 count,
                 regs,
                 rows: [END; COLUMNS],
@@ -80,7 +104,7 @@ impl Registers {
         self.regs.iter().position(|&v| v == r).map(|s| s as u8)
     }
 
-    pub(super) fn run(&self, cpu: &mut Cpu, limit: u32) -> u32 {
+    fn run(&self, cpu: &mut Cpu, limit: u32) -> u32 {
         let n = self.count.trips(cpu, limit);
         let mut values = self.regs.map(|r| cpu.gpr[r as usize & 15]);
         let mut args;

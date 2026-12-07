@@ -193,3 +193,110 @@ fn immediate_pointer_end_matches_unsigned_and_not_equal_backedges() {
         }
     }
 }
+
+#[test]
+fn bit_reversal_preserves_shifted_out_bits_and_signed_saturation() {
+    for wide in [false, true] {
+        for signed in [false, true] {
+            let ops = assemble(|a| {
+                let mut top = a.create_label();
+                a.set_label(&mut top).unwrap();
+                if wide {
+                    a.mov(r9, rdx).unwrap();
+                    a.shl(rax, 1).unwrap();
+                    a.and(r9, 1).unwrap();
+                    if signed { a.sar(rdx, 1) } else { a.shr(rdx, 1) }.unwrap();
+                    a.xor(rax, r9).unwrap();
+                } else {
+                    a.mov(r9d, edx).unwrap();
+                    a.add(eax, eax).unwrap();
+                    a.and(r9d, 1).unwrap();
+                    if signed { a.sar(edx, 1) } else { a.shr(edx, 1) }.unwrap();
+                    a.or(eax, r9d).unwrap();
+                }
+                a.sub(ecx, 1).unwrap();
+                a.jne(top).unwrap();
+            });
+            for x in [
+                0,
+                1,
+                2,
+                0x8000_0ff9,
+                0x8000_0000_0023_4567,
+                0x1234_5678_9876_5432,
+                u64::MAX,
+            ] {
+                let mut cpu = input();
+                cpu.gpr[2] = x;
+                cpu.gpr[0] = 0x4cb9_b6ca_a8ac_de73;
+                for n in [1, 3, 31, 32, 33, 63, 64, 65, 127, 144] {
+                    cpu.gpr[1] = n;
+                    for limit in [1, 8, 128, 192] {
+                        compare(&ops, &cpu, limit, &mut []);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn renamed_shift_xor_chains_keep_temporary_values_and_discard_stale_sources() {
+    for shape in 0..4 {
+        let ops = assemble(|a| {
+            let mut top = a.create_label();
+            a.set_label(&mut top).unwrap();
+            for _ in 0..if shape == 0 { 1 } else { 3 } {
+                if shape == 3 {
+                    a.mov(rdx, rax).unwrap();
+                    a.shr(rdx, 41).unwrap();
+                    a.xor(rax, rdx).unwrap();
+                    a.mov(r8, rax).unwrap();
+                    a.shl(r8, 63).unwrap();
+                    a.xor(rax, r8).unwrap();
+                } else if shape == 2 {
+                    a.mov(r9, rax).unwrap();
+                    a.shl(r9, 31).unwrap();
+                    a.xor(r9, rax).unwrap();
+                    a.mov(r8, r9).unwrap();
+                    a.shr(r8, 23).unwrap();
+                    a.xor(r8, r9).unwrap();
+                    a.mov(rax, r8).unwrap();
+                    a.shl(rax, 49).unwrap();
+                    a.xor(rax, r8).unwrap();
+                } else {
+                    a.mov(edx, eax).unwrap();
+                    a.shl(edx, 29).unwrap();
+                    a.xor(edx, eax).unwrap();
+                    a.mov(r8d, edx).unwrap();
+                    a.shr(r8d, 13).unwrap();
+                    a.xor(edx, r8d).unwrap();
+                    a.mov(eax, edx).unwrap();
+                    a.shl(eax, 3).unwrap();
+                    a.xor(eax, edx).unwrap();
+                }
+            }
+            a.add(rcx, -3).unwrap();
+            a.jne(top).unwrap();
+        });
+        for x in 0..16u64 {
+            let mut cpu = input();
+            cpu.gpr[0] = 0x9e37_79b9_7f4a_7c15u64.wrapping_mul(x);
+            cpu.gpr[1] = [0, 1, 3, 9, 321, 324, u64::MAX][x as usize % 7];
+            cpu.jx.lb_on = (x & 1) as u8;
+            for limit in [1, 2, 7, 49, 128] {
+                compare(&ops, &cpu, limit, &mut []);
+            }
+        }
+        if shape != 0 {
+            for i in [0, 1, 2, 3, 8] {
+                let mut bad = ops.clone();
+                bad[i].r0 = 1;
+                assert!(Kernel::compile(&bad).is_none());
+            }
+            let mut bad = ops;
+            bad[3].r1 = 14;
+            assert!(Kernel::compile(&bad).is_none());
+        }
+    }
+}
