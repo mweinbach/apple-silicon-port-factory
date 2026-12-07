@@ -288,6 +288,8 @@ pub(crate) fn test_total_steps() -> u64 {
 impl Drop for ProfGuard {
     #[inline(always)]
     fn drop(&mut self) {
+        #[cfg(target_arch = "aarch64")]
+        fast::loops::record_region(self.steps as u64);
         #[cfg(test)]
         {
             let s = self.steps as u64;

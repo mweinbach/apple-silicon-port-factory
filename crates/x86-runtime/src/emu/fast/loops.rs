@@ -68,8 +68,22 @@ static TRANSFER: Counter = Counter::new("transfer");
 static REDUCTION: Counter = Counter::new("reduction");
 static CHASE: Counter = Counter::new("chase");
 static REGISTERS: Counter = Counter::new("registers");
+static REGION_OPS: AtomicU64 = AtomicU64::new(0);
+
+/// Region totals include the instructions executed outside any plan. This
+/// gives diagnostics a denominator without enabling per-instruction tracing.
+#[inline]
+pub(in crate::emu) fn record_region(steps: u64) {
+    if stats() {
+        REGION_OPS.fetch_add(steps, Ordering::Relaxed);
+    }
+}
 
 fn report() {
+    log::info!(
+        "emu: loop-profile region_guest_ops={}",
+        REGION_OPS.load(Ordering::Relaxed)
+    );
     for counter in [
         &SCAN, &MULTIPLY, &TABLE, &TRANSFER, &REDUCTION, &CHASE, &REGISTERS,
     ] {
