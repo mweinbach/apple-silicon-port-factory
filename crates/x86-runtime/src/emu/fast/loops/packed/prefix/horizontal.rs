@@ -6,7 +6,8 @@ use super::*;
 
 // The four lengths are 4/6 (XMM) and 8/10 (YMM). A cached fold keeps
 // the input register numbers in the 16-bit payload, four bits each.
-pub(in crate::emu) const FIRST: u8 = VECTOR_TAG - 4;
+pub(in crate::emu) const FIRST: u8 = VECTOR_TAG - 8;
+pub(super) const FINAL_PAIR: u8 = FIRST + 4;
 const _: () = assert!(scalar::LAST < FIRST);
 
 fn lhs(op: &FastOp) -> u8 {
@@ -91,45 +92,66 @@ pub(super) fn prepare(ops: &[FastOp]) -> Option<(u8, u16)> {
         regs |= (sources.trailing_zeros() as u16) << (i * 4);
         sources &= sources - 1;
     }
-    Some((FIRST + (ops.len() as u8 - 4) / 2, regs))
+    // In a two-register tree the final shuffle and combine overwrite
+    // every earlier destination. Their mode also determines both upper
+    // halves. Other trees must still publish renamed temporaries.
+    let scratch = ops[ops.len() - 3].r0;
+    let pair = scratch != value
+        && ops[..ops.len() - 1]
+            .iter()
+            .all(|op| op.r0 == value || op.r0 == scratch);
+    let tag = if pair { FINAL_PAIR } else { FIRST };
+    Some((tag + (ops.len() as u8 - 4) / 2, regs))
 }
 
 #[inline(always)]
-fn tree(cpu: &mut Cpu, ops: &[FastOp], regs: u16, combine: impl Fn(u128, u128) -> u128) {
+fn tree(
+    cpu: &mut Cpu,
+    ops: &[FastOp],
+    regs: u16,
+    pair: bool,
+    combine: impl Fn(u128, u128) -> u128,
+) {
     let [a, b, c, d] = [0, 4, 8, 12].map(|shift| usize::from((regs >> shift) & 15));
     let wide = ops.len() >= 8;
     let (mut acc, start, mode) = if wide {
         let fold = |v: &[u128; 16]| combine(combine(v[a], v[b]), combine(v[c], v[d]));
         let (lo, hi) = (fold(&cpu.xmm), fold(&cpu.ymm_hi));
-        vector::put(cpu, ops[3].r0, VM_V128, hi, 0);
+        if !pair {
+            vector::put(cpu, ops[3].r0, VM_V128, hi, 0);
+        }
         (combine(lo, hi), 5, VM_V128)
     } else {
         (combine(cpu.xmm[a], cpu.xmm[b]), 1, VM_LEG)
     };
-    vector::put(cpu, ops[start - 1].r0, mode, acc, 0);
-    let high = sk::pshufd(acc, 0xee);
-    vector::put(cpu, ops[start].r0, mode, high, 0);
-    acc = combine(acc, high);
-    vector::put(cpu, ops[start + 1].r0, mode, acc, 0);
-    if ops.len() == start + 5 {
-        let other = sk::pshufd(acc, 0x55);
-        vector::put(cpu, ops[start + 2].r0, mode, other, 0);
-        acc = combine(acc, other);
-        vector::put(cpu, ops[start + 3].r0, mode, acc, 0);
+    if !pair {
+        vector::put(cpu, ops[start - 1].r0, mode, acc, 0);
     }
+    let mut shuffled = sk::pshufd(acc, 0xee);
+    acc = combine(acc, shuffled);
+    if ops.len() == start + 5 {
+        if !pair {
+            vector::put(cpu, ops[start].r0, mode, shuffled, 0);
+            vector::put(cpu, ops[start + 1].r0, mode, acc, 0);
+        }
+        shuffled = sk::pshufd(acc, 0x55);
+        acc = combine(acc, shuffled);
+    }
+    vector::put(cpu, ops[ops.len() - 3].r0, mode, shuffled, 0);
+    vector::put(cpu, ops[ops.len() - 2].r0, mode, acc, 0);
     let last = ops.last().unwrap();
     cpu.rset(last.r0, last.w, acc as u64);
 }
 
 #[inline(never)]
-pub(super) fn run(cpu: &mut Cpu, ops: &[FastOp], regs: u16) {
+pub(super) fn run(cpu: &mut Cpu, ops: &[FastOp], regs: u16, pair: bool) {
     match ops[0].x {
-        VI_PADDQ => tree(cpu, ops, regs, sk::paddq),
-        VI_PADDD => tree(cpu, ops, regs, sk::paddd),
-        VI_PMINUD => tree(cpu, ops, regs, sk::pminud),
-        VI_PMAXUD => tree(cpu, ops, regs, sk::pmaxud),
-        VI_PMINSD => tree(cpu, ops, regs, sk::pminsd),
-        VI_PMAXSD => tree(cpu, ops, regs, sk::pmaxsd),
+        VI_PADDQ => tree(cpu, ops, regs, pair, sk::paddq),
+        VI_PADDD => tree(cpu, ops, regs, pair, sk::paddd),
+        VI_PMINUD => tree(cpu, ops, regs, pair, sk::pminud),
+        VI_PMAXUD => tree(cpu, ops, regs, pair, sk::pmaxud),
+        VI_PMINSD => tree(cpu, ops, regs, pair, sk::pminsd),
+        VI_PMAXSD => tree(cpu, ops, regs, pair, sk::pmaxsd),
         _ => unreachable!(),
     }
     VECTOR_PREFIX.record(ops.len() as u64);

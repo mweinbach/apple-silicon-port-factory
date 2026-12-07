@@ -65,7 +65,7 @@ pub(in crate::emu) fn count(tag: u8, data: u16) -> usize {
     if matches!(tag, FIRST | LINEAR | VECTOR_TAG) {
         usize::from(data as u8)
     } else {
-        4 + 2 * usize::from(tag - horizontal::FIRST)
+        4 + 2 * usize::from((tag - horizontal::FIRST) & 3)
     }
 }
 
@@ -84,7 +84,7 @@ pub(in crate::emu) unsafe fn execute(cpu: &mut Cpu, ops: &[FastOp], tag: u8, dat
     if tag == VECTOR_TAG {
         run(cpu, ops);
     } else {
-        horizontal::run(cpu, ops, data);
+        horizontal::run(cpu, ops, data, tag >= horizontal::FINAL_PAIR);
     }
     ops.len()
 }

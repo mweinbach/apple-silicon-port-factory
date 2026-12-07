@@ -580,7 +580,7 @@ unsafe fn interp_burst(
                         op = op.add(done);
                         left -= done;
                         n += done as u32;
-                        if done == len && left >= 3 && (left as u32) < budget - n {
+                        if done == len && left >= 2 && (left as u32) < budget - n {
                             let tail = core::slice::from_raw_parts(op, left + 1);
                             let done = fast::loops::frame::run(cpu, tail);
                             op = op.add(done);

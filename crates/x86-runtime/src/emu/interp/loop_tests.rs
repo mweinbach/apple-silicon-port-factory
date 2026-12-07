@@ -226,6 +226,32 @@ fn vector_horizontal_prefix_resumes_after_every_lane_and_final_move() {
 }
 
 #[test]
+fn horizontal_pair_and_two_frame_instructions_resume_at_every_cut() {
+    let ip = guest(|a| {
+        let mut top = a.create_label();
+        a.set_label(&mut top).unwrap();
+        a.paddq(xmm11, xmm5).unwrap();
+        a.pshufd(xmm5, xmm11, 0xee).unwrap();
+        a.paddq(xmm11, xmm5).unwrap();
+        a.movq(rax, xmm11).unwrap();
+        a.pop(rbp).unwrap();
+        a.vzeroupper().unwrap();
+        a.jne(top).unwrap();
+    });
+    let mut frame = [0x35u8; 24];
+    for skew in 0..8 {
+        let mut cpu = Cpu::new_zeroed();
+        cpu.gpr[4] = frame.as_mut_ptr() as u64 + skew;
+        cpu.xmm = core::array::from_fn(|i| 0x9876_abcd_7fff_ffffu128.rotate_left(i as u32 * 9));
+        cpu.ymm_hi = [u128::MAX; 16];
+        cpu.jx.ymm_dirty = u16::MAX;
+        cpu.zf = true;
+        cpu.jx.lb_on = (skew & 1) as u8;
+        compare_bursts(ip, &cpu, 9, Some(&mut frame), loops::VECTOR_TAG);
+    }
+}
+
+#[test]
 fn vector_register_prefix_preserves_flags_and_resumes_at_every_cut() {
     let ip = guest(|a| {
         let mut top = a.create_label();

@@ -347,6 +347,19 @@ fn vector_horizontal_preserves_all_registers_on_trees_chains_and_renames() {
                         }
                     }
                     assert!(check(&ops));
+                    if wide && long {
+                        // Reuse the extract register through both shuffles.
+                        // All six integer operations must leave even the
+                        // unobserved shuffle lanes and upper masks intact.
+                        let mut pair = ops.clone();
+                        pair[7].r0 = 9;
+                        pair[8].r1 = 9;
+                        assert!(check(&pair));
+                        assert_ne!(
+                            prefix::plan(&ops).unwrap().0,
+                            prefix::plan(&pair).unwrap().0
+                        );
+                    }
                 }
                 // Mutate each operand independently. Either the proof fails
                 // or the changed graph must still match the direct evaluator.
