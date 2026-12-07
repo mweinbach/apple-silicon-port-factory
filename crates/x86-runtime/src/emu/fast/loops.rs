@@ -30,6 +30,7 @@ mod mapped;
 mod masks;
 mod nodes;
 mod packed;
+pub(in crate::emu) use packed::prefix;
 mod predicate;
 mod product;
 mod records;
@@ -48,6 +49,7 @@ pub(in crate::emu) const MODE_BIT: u64 = 1 << 32;
 pub(in crate::emu) const TAG: u8 = u8::MAX;
 pub(in crate::emu) const SPLIT_TAG: u8 = region::TAG - 1;
 pub(in crate::emu) const ENTRY_TAG: u8 = SPLIT_TAG - 1;
+pub(in crate::emu) const VECTOR_TAG: u8 = ENTRY_TAG - 1;
 pub(in crate::emu) const MAX_LOOP_INSNS: usize = 2 * BLK_MAX_INSNS;
 // Bound the auxiliary allocation on worker-heavy games. Round the slot
 // size up so the table can grow geometrically without exceeding the cap.
@@ -55,7 +57,7 @@ const TABLE_BYTES: usize = 256 << 10;
 // Include a free-list entry for every slot, even when all are occupied.
 const SLOT_BYTES: usize = core::mem::size_of::<Option<Slot>>() + core::mem::size_of::<u16>();
 pub(in crate::emu) const MAX_PLANS: usize = TABLE_BYTES / SLOT_BYTES.next_power_of_two();
-const _: () = assert!(MAX_LOOP_INSNS < ENTRY_TAG as usize && MAX_PLANS <= u16::MAX as usize);
+const _: () = assert!(MAX_LOOP_INSNS < VECTOR_TAG as usize && MAX_PLANS <= u16::MAX as usize);
 
 #[cfg(test)]
 std::thread_local! {
@@ -97,6 +99,7 @@ impl Counter {
 
 static DIAMOND: Counter = Counter::new("diamond");
 static LEAF: Counter = Counter::new("leaf");
+static VECTOR_PREFIX: Counter = Counter::new("vector_prefix");
 static ROW_SCAN: Counter = Counter::new("row_scan");
 static REPLACEMENTS: AtomicU64 = AtomicU64::new(0);
 static REGION_OPS: AtomicU64 = AtomicU64::new(0);
@@ -160,7 +163,7 @@ struct Slot {
 macro_rules! kernels {
     ($($name:ident($ty:ty) => $counter:ident($label:literal) $($option:ident)*;)*) => {
         $(static $counter: Counter = Counter::new($label);)*
-        static KERNEL_COUNTERS: &[&Counter] = &[$(&$counter,)* &DIAMOND, &LEAF, &ROW_SCAN];
+        static KERNEL_COUNTERS: &[&Counter] = &[$(&$counter,)* &DIAMOND, &LEAF, &ROW_SCAN, &VECTOR_PREFIX];
 
         enum Kernel {
             $($name($ty),)*

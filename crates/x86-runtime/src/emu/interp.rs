@@ -554,6 +554,15 @@ unsafe fn interp_burst(
                             }
                         }
                     }
+                } else if count == fast::loops::VECTOR_TAG {
+                    let len = usize::from(entry.burst_data);
+                    if len <= left && (len as u32) < budget - n {
+                        let prefix = unsafe { core::slice::from_raw_parts(op, len) };
+                        fast::loops::prefix::run(cpu, prefix);
+                        op = op.add(len);
+                        left -= len;
+                        n += len as u32;
+                    }
                 } else if count != 0 && n + u32::from(count) < budget {
                     debug_assert_eq!(entry.fast_gen, fast_gen);
                     debug_assert!(usize::from(count) <= left);
@@ -1213,9 +1222,11 @@ unsafe fn emu_run_region(
                                                     Some((fast::loops::TAG, id))
                                                 } else if fast::loops::region::candidate(block) {
                                                     Some((fast::loops::region::TAG, 0))
+                                                } else if let Some(n) = fast::loops::region::entry_prefix(block) {
+                                                    Some((fast::loops::ENTRY_TAG, n))
                                                 } else {
-                                                    fast::loops::region::entry_prefix(block)
-                                                        .map(|n| (fast::loops::ENTRY_TAG, n))
+                                                    fast::loops::prefix::prepare(block)
+                                                        .map(|n| (fast::loops::VECTOR_TAG, n))
                                                 }
                                             } else {
                                                 None

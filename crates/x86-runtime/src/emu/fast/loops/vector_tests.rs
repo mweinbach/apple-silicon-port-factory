@@ -824,3 +824,55 @@ fn independent_reductions_consume_each_shared_load_once_per_result() {
         }
     });
 }
+
+#[test]
+fn vector_prefix_accepts_only_pure_register_operations_and_matches_both_halves() {
+    with_upper_state(|cpu| {
+        let mut all = Vec::new();
+        for kind in [K_VINT_RR, K_VSHUF_RR] {
+            for sub in 0..64 {
+                for mode in [VM_LEG, VM_V128, VM_V256] {
+                    let op = FastOp {
+                        kind,
+                        x: sub,
+                        w: mode,
+                        r0: 7,
+                        r1: 5,
+                        imm: 0x7ee,
+                        ..Default::default()
+                    };
+                    if prefix::prepare(&[op; 4]) == Some(3) {
+                        all.push(op);
+                    }
+                }
+            }
+        }
+        assert!(all.len() >= 21 * 3);
+        let mut before = avx512_snapshot();
+        for chunk in all.chunks(8) {
+            let mut scalar = cpu.clone();
+            let mut packed = cpu.clone();
+            for op in chunk {
+                assert!(matches!(unsafe { exec(&mut scalar, op) }, Fx::Done));
+            }
+            let expected = avx512_snapshot();
+            avx512_restore(before);
+            prefix::run(&mut packed, chunk);
+            same(&scalar, &packed);
+            assert_eq!(avx512_snapshot(), expected);
+            before = expected;
+        }
+        let mut ops = [all[0]; 7];
+        assert_eq!(prefix::prepare(&ops[..3]), None);
+        for kind in [K_VINT_RM, K_VSHUF_RM, K_VFP_RR, K_VST, K_CALL, K_MOV_RR] {
+            ops[4].kind = kind;
+            assert_eq!(prefix::prepare(&ops), Some(4));
+        }
+        ops[4].kind = K_GENERIC;
+        assert_eq!(prefix::prepare(&ops), Some(3));
+        ops[1].kind = K_MOVD_GX;
+        ops[1].r0 = 4;
+        ops[1].w = 64;
+        assert_eq!(prefix::prepare(&ops), None);
+    });
+}

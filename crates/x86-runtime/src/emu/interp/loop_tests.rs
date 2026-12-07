@@ -20,7 +20,11 @@ fn guest(assemble: impl FnOnce(&mut CodeAssembler)) -> u64 {
     ptr as u64
 }
 
-fn compare_budgets(ip: u64, initial: &Cpu, max: u32, mut bytes: Option<&mut [u8]>) {
+fn compare_budgets(ip: u64, initial: &Cpu, max: u32, bytes: Option<&mut [u8]>) {
+    compare_bursts(ip, initial, max, bytes, false);
+}
+
+fn compare_bursts(ip: u64, initial: &Cpu, max: u32, mut bytes: Option<&mut [u8]>, prefix: bool) {
     let mut bc = Box::new(BlockCache::new());
     let slot = BlockCache::slot(ip);
     let (off, len) = unsafe { BlockCache::get(&mut *bc, ip, &mut 0) }
@@ -28,16 +32,23 @@ fn compare_budgets(ip: u64, initial: &Cpu, max: u32, mut bytes: Option<&mut [u8]
         .unwrap();
     let epoch = bc.sync_fast_gen(loops::MODE_BIT);
     bc.index[slot].fast_gen = epoch;
-    let id = bc
-        .loops
-        .prepare(&bc.ops[off..off + len], off as u32)
-        .unwrap();
+    let ops = &bc.ops[off..off + len];
+    let (tag, id, minimum) = if prefix {
+        let count = loops::prefix::prepare(ops).unwrap();
+        (loops::VECTOR_TAG, count, u32::from(count) + 1)
+    } else {
+        (
+            loops::TAG,
+            bc.loops.prepare(ops, off as u32).unwrap(),
+            len as u32,
+        )
+    };
     let saved = bytes.as_deref().map(<[u8]>::to_vec);
     let mut run = |enabled, budget| {
         if let (Some(dst), Some(src)) = (bytes.as_deref_mut(), &saved) {
             dst.copy_from_slice(src);
         }
-        bc.index[slot].burst_tag = if enabled { loops::TAG } else { 0 };
+        bc.index[slot].burst_tag = if enabled { tag } else { 0 };
         bc.index[slot].burst_data = id;
         let mut cpu = initial.clone();
         cpu.rip = ip;
@@ -57,6 +68,7 @@ fn compare_budgets(ip: u64, initial: &Cpu, max: u32, mut bytes: Option<&mut [u8]
             cpu.pfv,
             cpu.xmm,
             cpu.ymm_hi,
+            cpu.jx.ymm_dirty,
         );
         let chains = TEST_INTERP_BURST_CHAINS.with(|c| c.get());
         (state, resume, chains, bytes.as_deref().map(<[u8]>::to_vec))
@@ -66,8 +78,38 @@ fn compare_budgets(ip: u64, initial: &Cpu, max: u32, mut bytes: Option<&mut [u8]
         let original = run(false, budget);
         assert_eq!(run(true, budget), original, "budget={budget}");
         let used = loops::EXECUTED.with(|c| c.get());
-        assert_eq!(used != 0, budget >= len as u32, "budget={budget}");
+        assert_eq!(used != 0, budget >= minimum, "budget={budget}");
     }
+}
+
+#[test]
+fn vector_register_prefix_preserves_flags_and_resumes_at_every_cut() {
+    let ip = guest(|a| {
+        let mut top = a.create_label();
+        a.set_label(&mut top).unwrap();
+        a.movd(xmm0, eax).unwrap();
+        a.pshufd(xmm1, xmm0, 0).unwrap();
+        a.vpmaxud(ymm1, ymm6, ymm1).unwrap();
+        a.vpshufd(ymm1, ymm1, 0x1b).unwrap();
+        a.vpaddq(ymm6, ymm1, ymm6).unwrap();
+        a.vpxor(xmm3, xmm1, xmm3).unwrap();
+        a.movd(eax, xmm3).unwrap();
+        a.vmovq(xmm5, rdx).unwrap();
+        a.movdqa(xmm8, xmm5).unwrap();
+        a.movq(rdx, xmm6).unwrap();
+        a.dec(ecx).unwrap();
+        a.jne(top).unwrap();
+    });
+    let mut cpu = Cpu::new_zeroed();
+    cpu.gpr[0] = 0xffff_0000_aa55_7001;
+    cpu.gpr[1] = 9;
+    cpu.gpr[2] = 0x80ff_fff0_1234_5678;
+    cpu.xmm = core::array::from_fn(|i| u128::MAX - 0x10001 * i as u128);
+    cpu.ymm_hi = core::array::from_fn(|i| (i as u128 + 1) << 94);
+    cpu.jx.ymm_dirty = u16::MAX;
+    cpu.jx.lb_on = 1;
+    cpu.cf = true;
+    compare_bursts(ip, &cpu, 112, None, true);
 }
 
 #[test]

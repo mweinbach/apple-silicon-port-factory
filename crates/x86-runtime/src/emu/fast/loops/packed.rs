@@ -7,6 +7,8 @@ use super::control::Cursor;
 use super::*;
 use crate::emu::simd_kernels as sk;
 
+pub(in crate::emu) mod prefix;
+
 #[derive(Clone, Copy)]
 struct Value {
     origin: u16,
