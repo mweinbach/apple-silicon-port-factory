@@ -111,7 +111,6 @@ fn scalar_chain_preserves_compare_through_flag_neutral_branch_and_failed_store()
         a.nop().unwrap();
     });
     let (bc, ips, epoch) = stamp::<3>(head);
-    let mut mem = [0x9807_6543_210f_edcbu64; 2];
     for lhs in [0, 2, 0x8000_0000, u64::MAX] {
         let mut cpu = Cpu::new_zeroed();
         cpu.rip = head;
@@ -119,8 +118,11 @@ fn scalar_chain_preserves_compare_through_flag_neutral_branch_and_failed_store()
         cpu.df = true;
         cpu.gpr[0] = lhs;
         cpu.gpr[1] = 0x8012_3456_78ab_cdef;
-        cpu.gpr[7] = mem.as_mut_ptr() as u64 + 1;
+        // An invalid address must decline before the store. A valid
+        // unaligned destination now completes in the table.
+        cpu.gpr[7] = 1;
         let mut expected = cpu.clone();
+        let mut unaligned = cpu.clone();
         expected.update_flags_sub(lhs, 1, 32);
         let result = unsafe { scalar::run_chain(&mut cpu, &bc, BlockCache::slot(head), epoch, 9) };
         assert_eq!((result.chains, result.steps, result.done), (2, 4, 0));
@@ -129,7 +131,19 @@ fn scalar_chain_preserves_compare_through_flag_neutral_branch_and_failed_store()
         assert_eq!(cpu.gpr[10], cpu.gpr[1]);
         assert_eq!(cpu.rflags(), expected.rflags());
         assert_eq!(cpu.pfv, expected.pfv);
-        assert_eq!(mem, [0x9807_6543_210f_edcb; 2]);
+        let mut mem = [0xccu8; 10];
+        unaligned.gpr[7] = mem.as_mut_ptr() as u64 + 1;
+        let advanced =
+            unsafe { scalar::run_chain(&mut unaligned, &bc, BlockCache::slot(head), epoch, 9) };
+        assert_eq!((advanced.chains, advanced.steps, advanced.done), (2, 6, 2));
+        assert_eq!(advanced.slot, BlockCache::slot(ips[2]));
+        assert_eq!(unaligned.rip, ips[2]);
+        assert_eq!(&mem[1..9], &unaligned.gpr[1].to_le_bytes());
+        assert_eq!((mem[0], mem[9]), (0xcc, 0xcc));
+        let difference = expected.update_flags_sub(0, 1, 64);
+        assert_eq!(unaligned.gpr[2], difference);
+        assert_eq!(unaligned.rflags(), expected.rflags());
+        assert_eq!(unaligned.pfv, expected.pfv);
     }
 }
 

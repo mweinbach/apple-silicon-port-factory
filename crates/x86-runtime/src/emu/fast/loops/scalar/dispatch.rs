@@ -219,6 +219,31 @@ macro_rules! ordered_load {
     };
 }
 
+// A misaligned guest MOV is still one store at the original width. As
+// in mem::store_rel_misaligned, use a release fence before that access.
+// Aligned stores retain the atomic STLR path.
+macro_rules! ordered_store {
+    ($mask:literal, $size:literal, $src:literal, $load:literal) => {
+        concat!(
+            row!(
+                guard!(),
+                $load,
+                concat!("tst {addr}, #", $mask),
+                "b.ne 6f",
+                concat!("stlr", $size, " ", $src, ", [{addr}]"),
+                "8:"
+            ),
+            // Keep the aligned path straight through to the next row.
+            "6: dmb ish\nstr",
+            $size,
+            " ",
+            $src,
+            ", [{addr}]\nb 8b\n",
+            ".if (. - 2b) > 128\n.error \"scalar store exceeds 128 bytes\"\n.endif\n"
+        )
+    };
+}
+
 macro_rules! compare {
     ($rhs:expr) => {
         row!(
@@ -392,9 +417,9 @@ pub(super) unsafe fn run(
             row!(ordered_load!(7, "", "{v}"), put!()),
             row!("mov {target}, {tok}", guard!(), "ldr {v}, [{regs}, {d}, lsl #3]",
                  "tbz {target:w}, #7, 6f", "lsr {v}, {v}, #8", "6: stlrb {v:w}, [{addr}]"),
-            row!(guard!(1), "ldr {v}, [{regs}, {d}, lsl #3]", "stlrh {v:w}, [{addr}]"),
-            row!(guard!(3), "ldr {v}, [{regs}, {d}, lsl #3]", "stlr {v:w}, [{addr}]"),
-            row!(guard!(7), "ldr {v}, [{regs}, {d}, lsl #3]", "stlr {v}, [{addr}]"),
+            ordered_store!(1, "h", "{v:w}", "ldr {v}, [{regs}, {d}, lsl #3]"),
+            ordered_store!(3, "", "{v:w}", "ldr {v}, [{regs}, {d}, lsl #3]"),
+            ordered_store!(7, "", "{v}", "ldr {v}, [{regs}, {d}, lsl #3]"),
             alu!("w", ordered_load!(3, "", "{pb:w}"), put!()),
             alu!("x", ordered_load!(7, "", "{pb}"), put!()),
             extend!("sxtb", "w"),
@@ -408,9 +433,9 @@ pub(super) unsafe fn run(
             compare!(ordered_load!(7, "", "{pb}")),
             // 70..89. Immediate stores and ordinary (unlocked) memory ALU.
             row!(guard!(), "ldr {v:w}, [{op}, #16]", "stlrb {v:w}, [{addr}]"),
-            row!(guard!(1), "ldr {v:w}, [{op}, #16]", "stlrh {v:w}, [{addr}]"),
-            row!(guard!(3), "ldr {v:w}, [{op}, #16]", "stlr {v:w}, [{addr}]"),
-            row!(guard!(7), "ldr {v}, [{op}, #16]", "stlr {v}, [{addr}]"),
+            ordered_store!(1, "h", "{v:w}", "ldr {v:w}, [{op}, #16]"),
+            ordered_store!(3, "", "{v:w}", "ldr {v:w}, [{op}, #16]"),
+            ordered_store!(7, "", "{v}", "ldr {v}, [{op}, #16]"),
             read_lhs!(ri!(), "add {v}, {pa}, {pb}\ncbz {d:w}, 5f\norr {v}, {pa}, {pb}\n5: stlr"),
             read_lhs!(ri!(), "sub {v}, {pa}, {pb}\ncbz {d:w}, 5f\nand {v}, {pa}, {pb}\n5: stlr"),
             read_lhs!(ri!()),

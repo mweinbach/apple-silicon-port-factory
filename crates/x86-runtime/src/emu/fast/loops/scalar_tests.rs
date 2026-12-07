@@ -847,3 +847,62 @@ fn scalar_narrow_load_never_touches_the_next_page() {
     assert_eq!(cpu.gpr[10], 0xfcfcu16 as i16 as u64);
     assert_eq!(cpu.gpr[11], 0xfcfc_fcfcu32 as i32 as u64);
 }
+
+#[test]
+fn scalar_stores_preserve_order_overlaps_and_live_flags_at_every_alignment() {
+    let ops = assemble(|a| {
+        a.add(rax, 123).unwrap();
+        a.mov(word_ptr(rsi + rdi * 2 - 5), ax).unwrap();
+        a.mov(dword_ptr(rsi + 1), -3).unwrap();
+        a.mov(qword_ptr(rsi), rax).unwrap();
+        a.mov(ebx, dword_ptr(rsi + 2)).unwrap();
+        a.mov(word_ptr(rsi + 3), -1).unwrap();
+        a.mov(dword_ptr(rsi + 2), ecx).unwrap();
+        a.mov(qword_ptr(rsi + 5), -127).unwrap();
+        a.mov(rax, qword_ptr(rsi + 3)).unwrap();
+        a.adc(eax, ebx).unwrap();
+    });
+    let mut cpu = input();
+    let mut words = [0xab19_3afb_3dfe_1234u64; 8];
+    cpu.gpr[7] = 3;
+    for skew in 0..32 {
+        cpu.gpr[6] = words.as_mut_ptr() as u64 + skew;
+        for track in [0, 1] {
+            cpu.jx.lb_on = track;
+            check(&ops, &cpu, 9, &mut words);
+        }
+    }
+}
+
+#[cfg(target_vendor = "apple")]
+#[test]
+fn scalar_narrow_store_before_guard_page_writes_only_the_original_bytes() {
+    let ops = assemble(|a| {
+        a.mov(qword_ptr(rsi - 9), rax).unwrap();
+        a.mov(dword_ptr(rsi - 5), edx).unwrap();
+        a.mov(word_ptr(rsi - 3), -2).unwrap();
+        a.mov(word_ptr(rsi - 3), ax).unwrap();
+        a.ret().unwrap();
+    });
+    let mut tokens = Box::default();
+    let (tag, mask) = scalar::prepare(&ops, &mut tokens, 0, ops.len()).unwrap();
+    let mut cpu = input();
+    cpu.gpr[0] = 0x89ab_cdef_1234_5678;
+    cpu.gpr[2] = 0x0123_4567;
+    let result = before_guard_page(|end| unsafe {
+        core::ptr::write_bytes(end.sub(10), 0x7e, 10);
+        cpu.gpr[6] = end as u64;
+        let run = crate::emu::verify::run_guarded(|| {
+            scalar::run(&mut cpu, ops.as_ptr(), tokens.as_ptr(), tag, mask)
+        });
+        let bytes = core::ptr::read_unaligned(end.sub(10).cast::<[u8; 10]>());
+        (run, bytes)
+    });
+    assert_eq!(
+        result,
+        (
+            Ok(4),
+            [0x7e, 0x78, 0x56, 0x34, 0x12, 0x67, 0x45, 0x78, 0x56, 0x7e]
+        )
+    );
+}
