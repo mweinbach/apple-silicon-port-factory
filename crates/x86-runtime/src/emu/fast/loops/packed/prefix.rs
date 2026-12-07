@@ -1,19 +1,33 @@
-//! Register-only integer SIMD sequences, including the horizontal folds
-//! that typically follow a packed loop. The decoder already holds every
-//! operand. Cache only a validated prefix length alongside the chain stamp.
+//! Integer SIMD prefixes, including unrolled memory reductions and the
+//! horizontal folds that typically follow a packed loop. The decoder holds
+//! the operands. Only the checked prefix shape accompanies the chain stamp.
 
 use super::*;
 
 mod horizontal;
-pub(in crate::emu) use horizontal::FIRST;
+mod linear;
+const LINEAR: u8 = horizontal::FIRST - 1;
+pub(in crate::emu) const FIRST: u8 = LINEAR - 1;
+const _: () = assert!(scalar::LAST < FIRST);
 
 pub(in crate::emu) fn prepare(ops: &[FastOp]) -> Option<u16> {
+    length::<false>(ops)
+}
+
+fn length<const MEMORY: bool>(ops: &[FastOp]) -> Option<u16> {
     let mut count = 0;
     // Leave a real instruction for the dispatcher. In particular, never
     // jump past a generic instruction to enter the next block.
     for pair in ops.windows(2) {
         let op = &pair[0];
-        if pair[1].kind == K_GENERIC || op.r0 >= 16 || op.r1 >= 16 {
+        if pair[1].kind == K_GENERIC || op.r0 >= 16 {
+            break;
+        }
+        if MEMORY && linear::memory(op) && Address::new(op).is_some() {
+            count += 1;
+            continue;
+        }
+        if op.r1 >= 16 {
             break;
         }
         let supported = match op.kind {
@@ -38,27 +52,41 @@ pub(in crate::emu) fn prepare(ops: &[FastOp]) -> Option<u16> {
 }
 
 pub(in crate::emu) fn plan(ops: &[FastOp]) -> Option<(u8, u16)> {
-    let count = prepare(ops)?;
+    let Some(count) = prepare(ops) else {
+        return linear::plan(ops)
+            .map(|data| (LINEAR, data))
+            .or_else(|| length::<true>(ops).map(|len| (FIRST, len)));
+    };
     Some(horizontal::prepare(&ops[..usize::from(count)]).unwrap_or((VECTOR_TAG, count)))
 }
 
 #[inline]
 pub(in crate::emu) fn count(tag: u8, data: u16) -> usize {
-    if tag == VECTOR_TAG {
-        usize::from(data)
+    if matches!(tag, FIRST | LINEAR | VECTOR_TAG) {
+        usize::from(data as u8)
     } else {
-        4 + 2 * usize::from(tag - FIRST)
+        4 + 2 * usize::from(tag - horizontal::FIRST)
     }
 }
 
+/// # Safety
+/// The tag and data must have been compiled for this prefix. The same
+/// guest memory and routing guarantees as the enclosing burst apply.
 #[inline]
-pub(in crate::emu) fn execute(cpu: &mut Cpu, ops: &[FastOp], tag: u8, data: u16) {
+pub(in crate::emu) unsafe fn execute(cpu: &mut Cpu, ops: &[FastOp], tag: u8, data: u16) -> usize {
     debug_assert_eq!(ops.len(), count(tag, data));
+    if tag == FIRST {
+        return unsafe { mixed(cpu, ops) };
+    }
+    if tag == LINEAR {
+        return unsafe { linear::run(cpu, ops, data) };
+    }
     if tag == VECTOR_TAG {
         run(cpu, ops);
     } else {
         horizontal::run(cpu, ops, data);
     }
+    ops.len()
 }
 
 #[inline(always)]
@@ -80,40 +108,86 @@ fn apply(op: &FastOp, regs: &[u128; 16]) -> u128 {
 #[inline(never)]
 pub(in crate::emu) fn run(cpu: &mut Cpu, ops: &[FastOp]) {
     for op in ops {
-        match op.kind {
-            K_VZU => cpu.clear_all_ymm_hi(),
-            K_YMM_LANE => {
-                let src = usize::from(op.r1);
-                let upper = op.imm & 1 != 0;
-                if op.x == 4 {
-                    let lane = if upper { cpu.ymm_hi[src] } else { cpu.xmm[src] };
-                    vector::put(cpu, op.r0, VM_V128, lane, 0);
-                } else {
-                    let keep = ((op.imm >> 8) & 15) as usize;
-                    let lane = cpu.xmm[src];
-                    let (lo, hi) = if upper {
-                        (cpu.xmm[keep], lane)
-                    } else {
-                        (lane, cpu.ymm_hi[keep])
-                    };
-                    vector::put(cpu, op.r0, VM_V256, lo, hi);
-                }
-            }
-            K_MOVD_GX => cpu.rset(op.r0, op.w, cpu.xmm[op.r1 as usize] as u64),
-            K_MOVD_XG => {
-                let src = cpu.rget(op.r1, op.imm as u8);
-                vector::put(cpu, op.r0, op.w, u128::from(src), 0);
-            }
-            _ => {
-                let lo = apply(op, &cpu.xmm);
-                let hi = if op.w == VM_V256 {
-                    apply(op, &cpu.ymm_hi)
-                } else {
-                    0
-                };
-                vector::put(cpu, op.r0, op.w, lo, hi);
-            }
-        }
+        register(cpu, op);
     }
     VECTOR_PREFIX.record(ops.len() as u64);
+}
+
+#[inline(always)]
+fn register(cpu: &mut Cpu, op: &FastOp) {
+    match op.kind {
+        K_VZU => cpu.clear_all_ymm_hi(),
+        K_YMM_LANE => {
+            let src = usize::from(op.r1);
+            let upper = op.imm & 1 != 0;
+            if op.x == 4 {
+                let lane = if upper { cpu.ymm_hi[src] } else { cpu.xmm[src] };
+                vector::put(cpu, op.r0, VM_V128, lane, 0);
+            } else {
+                let keep = ((op.imm >> 8) & 15) as usize;
+                let lane = cpu.xmm[src];
+                let (lo, hi) = if upper {
+                    (cpu.xmm[keep], lane)
+                } else {
+                    (lane, cpu.ymm_hi[keep])
+                };
+                vector::put(cpu, op.r0, VM_V256, lo, hi);
+            }
+        }
+        K_MOVD_GX => cpu.rset(op.r0, op.w, cpu.xmm[op.r1 as usize] as u64),
+        K_MOVD_XG => {
+            let src = cpu.rget(op.r1, op.imm as u8);
+            vector::put(cpu, op.r0, op.w, u128::from(src), 0);
+        }
+        _ => {
+            let lo = apply(op, &cpu.xmm);
+            let hi = if op.w == VM_V256 {
+                apply(op, &cpu.ymm_hi)
+            } else {
+                0
+            };
+            vector::put(cpu, op.r0, op.w, lo, hi);
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn binary_memory(cpu: &mut Cpu, op: &FastOp, p: usize) {
+    let mode = op.w & 3;
+    let src = (op.imm >> 8) as usize & 15;
+    let (x, y) = unsafe { vector::load(p, mode == VM_V256) };
+    let op_kind = Binary::parse(op).expect("checked memory operation");
+    let lo = op_kind.combine(cpu.xmm[src], x);
+    let hi = if mode == VM_V256 {
+        op_kind.combine(cpu.ymm_hi[src], y)
+    } else {
+        0
+    };
+    vector::put(cpu, op.r0, mode, lo, hi);
+}
+
+// A final incomplete group can interleave its memory operands and
+// register tree. Recompute the address after each MOVD to a GPR.
+#[inline(never)]
+unsafe fn mixed(cpu: &mut Cpu, ops: &[FastOp]) -> usize {
+    if !mem::tso_vec() {
+        return 0;
+    }
+    let mut done = 0;
+    for op in ops {
+        if matches!(op.kind, K_VSHUF_RM | K_VINT_RM) {
+            let addr = cpu.faddr(op);
+            if !is_valid_guest_range(addr, 1 << (op.w >> 4)) {
+                break;
+            }
+            unsafe { binary_memory(cpu, op, addr as usize) };
+        } else {
+            register(cpu, op);
+        }
+        done += 1;
+    }
+    if done != 0 {
+        VECTOR_PREFIX.record(done as u64);
+    }
+    done
 }

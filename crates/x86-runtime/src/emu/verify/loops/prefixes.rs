@@ -29,8 +29,11 @@ fn verify_pe_prefixes() {
         ops.clear();
         ops.extend(code.iter().map(fast::lower));
         fast::fuse(&mut ops);
-        let native = scalar::prepare(&ops, &mut tokens, 0, ops.len());
-        let vector = native.is_none().then(|| prefix::plan(&ops)).flatten();
+        let vector = prefix::plan(&ops);
+        let native = vector
+            .is_none()
+            .then(|| scalar::prepare(&ops, &mut tokens, 0, ops.len()))
+            .flatten();
         let (len, extra) = if let Some((tag, _)) = native {
             (scalar::count(tag), usize::from(tag & scalar::KILLED != 0))
         } else if let Some((tag, data)) = vector {
@@ -69,8 +72,7 @@ fn verify_pe_prefixes() {
                         scalar::run(&mut got, ops.as_ptr(), tokens.as_ptr(), tag, writes)
                     } else {
                         let (tag, data) = vector.unwrap();
-                        prefix::execute(&mut got, &ops[..len], tag, data);
-                        len
+                        prefix::execute(&mut got, &ops[..len], tag, data)
                     };
                     // Mirror the burst's ownership of IP and the mandatory
                     // final flag producer. Never run an unvalidated suffix.
@@ -95,7 +97,7 @@ fn verify_pe_prefixes() {
             ));
             partial += usize::from(done > 0 && (done as usize) < len);
             scalar_trials += usize::from(native.is_some() && done != 0);
-            vector_trials += usize::from(native.is_none());
+            vector_trials += usize::from(vector.is_some() && done != 0);
             skipped += usize::from(done == 0);
         }
     }

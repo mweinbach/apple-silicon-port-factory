@@ -584,3 +584,40 @@ mod region_tests;
 
 #[path = "stream_tests.rs"]
 mod stream_tests;
+
+#[test]
+fn unrolled_shared_seed_and_mixed_vector_prefixes_match_every_cut() {
+    let mut data: [u8; 512] = core::array::from_fn(|i| (i * 71 + i / 3) as u8);
+    for mixed in [false, true] {
+        let ip = guest(|a| {
+            let mut top = a.create_label();
+            a.set_label(&mut top).unwrap();
+            if !mixed {
+                a.mov(r11, rdx).unwrap();
+                a.vpbroadcastd(ymm0, xmm6).unwrap();
+            }
+            for i in 0..11 {
+                let lane = [ymm1, ymm2, ymm3, ymm0][i % 4];
+                let src = if i < 4 { ymm0 } else { lane };
+                let base = if mixed { rdx } else { r11 };
+                a.vpaddd(lane, src, ymmword_ptr(base + (i * 32) as i32))
+                    .unwrap();
+                if mixed && i == 1 {
+                    a.vpmaxud(ymm0, ymm1, ymm2).unwrap();
+                }
+            }
+            a.vpxor(ymm0, ymm1, ymm2).unwrap();
+            a.dec(ecx).unwrap();
+            a.jne(top).unwrap();
+        });
+        let mut cpu = Cpu::new_zeroed();
+        cpu.gpr[1] = 4;
+        cpu.gpr[2] = data.as_ptr() as u64 + 15;
+        cpu.xmm = core::array::from_fn(|i| (i as u128 + 1) << 33);
+        cpu.ymm_hi = core::array::from_fn(|i| (i as u128 + 2) << 101);
+        cpu.jx.ymm_dirty = u16::MAX;
+        cpu.jx.lb_on = 1;
+        cpu.cf = true;
+        compare_bursts(ip, &cpu, 93, Some(&mut data), loops::VECTOR_TAG);
+    }
+}

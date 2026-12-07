@@ -327,7 +327,10 @@ fn vector_horizontal_preserves_all_registers_on_trees_chains_and_renames() {
             }
             let state = avx512_snapshot();
             avx512_restore(before);
-            prefix::execute(&mut actual, &ops[..n], tag, data);
+            assert_eq!(
+                unsafe { prefix::execute(&mut actual, &ops[..n], tag, data) },
+                n
+            );
             same(&expected, &actual);
             assert_eq!(avx512_snapshot(), state);
             true
@@ -1155,5 +1158,109 @@ fn vector_prefix_accepts_only_pure_register_operations_and_matches_both_halves()
         ops[1].r0 = 4;
         ops[1].w = 64;
         assert_eq!(prefix::prepare(&ops), None);
+    });
+}
+
+fn compare_memory_prefix(cpu: &Cpu, ops: &[FastOp], expected: usize) -> (u8, usize) {
+    let (tag, data) = prefix::plan(ops).expect("recognized memory prefix");
+    let len = prefix::count(tag, data);
+    let before = avx512_snapshot();
+    let mut want = cpu.clone();
+    for op in &ops[..expected] {
+        assert!(matches!(unsafe { exec(&mut want, op) }, Fx::Done));
+    }
+    let upper = avx512_snapshot();
+    avx512_restore(before);
+    let mut got = cpu.clone();
+    assert_eq!(
+        unsafe { prefix::execute(&mut got, &ops[..len], tag, data) },
+        expected
+    );
+    same(&want, &got);
+    assert_eq!(avx512_snapshot(), upper);
+    avx512_restore(before);
+    (tag, len)
+}
+
+#[test]
+fn contiguous_vector_prefixes_allow_shared_seeds_and_incomplete_final_groups() {
+    let data: [u8; 1024] = core::array::from_fn(|i| (i * 149 + i / 5) as u8);
+    with_upper_state(|mut cpu| {
+        cpu.ymm_hi = core::array::from_fn(|i| (i as u128 + 1) << 120);
+        cpu.jx.ymm_dirty = u16::MAX;
+        for lanes in [1usize, 2, 4] {
+            for mode in 0..3 {
+                let n = 4 * lanes + 1;
+                let ops = assemble(|a| {
+                    a.mov(r11, rcx).unwrap();
+                    a.lea(r10, ptr(r11 + rdx * 2 + 17)).unwrap();
+                    let xmm = [xmm3, xmm9, xmm2, xmm1];
+                    let ymm = [ymm3, ymm9, ymm2, ymm1];
+                    for i in 0..n {
+                        let lane = i % lanes;
+                        let seed = if i < lanes { lanes - 1 } else { lane };
+                        let offset = i as i32 * if mode == 2 { 32 } else { 16 };
+                        let p = r10 + rax * 4 + offset;
+                        match mode {
+                            0 => a.paddq(xmm[lane], xmmword_ptr(p)),
+                            1 => a.vpxor(xmm[lane], xmm[seed], xmmword_ptr(p)),
+                            _ => a.vpmaxud(ymm[lane], ymm[seed], ymmword_ptr(p)),
+                        }
+                        .unwrap();
+                    }
+                    a.nop().unwrap();
+                });
+                for skew in 0..32 {
+                    cpu.gpr[0] = 3;
+                    cpu.gpr[1] = data.as_ptr() as u64 + skew;
+                    cpu.gpr[2] = 5;
+                    assert_eq!(
+                        compare_memory_prefix(&cpu, &ops, n + 2),
+                        (prefix::FIRST + 1, n + 2)
+                    );
+                }
+                let mut bad = ops.clone();
+                bad[3].disp += 1;
+                assert!(
+                    prefix::plan(&bad).is_none(),
+                    "noncontiguous addresses after setup"
+                );
+                if lanes > 1 {
+                    bad = ops.clone();
+                    bad[3].imm = u64::from(bad[2].r0) << 8;
+                    assert!(
+                        prefix::plan(&bad).is_none(),
+                        "a dependent seed cannot be read early"
+                    );
+                }
+                cpu.gpr[1] = 0;
+                assert_eq!(compare_memory_prefix(&cpu, &ops, 2).1, n + 2);
+            }
+        }
+    });
+}
+
+#[test]
+fn mixed_vector_prefix_rebinds_after_a_gpr_write_and_stops_on_a_bad_address() {
+    let ops = assemble(|a| {
+        a.vpaddd(ymm0, ymm0, ymmword_ptr(rcx)).unwrap();
+        a.vmovq(rcx, xmm5).unwrap();
+        a.vpminud(xmm1, xmm1, xmmword_ptr(rcx + 7)).unwrap();
+        a.vextracti128(xmm2, ymm0, 1).unwrap();
+        a.vpxor(xmm1, xmm1, xmm2).unwrap();
+        a.nop().unwrap();
+    });
+    let data: [u8; 256] = core::array::from_fn(|i| (i * 43 + i / 11) as u8);
+    with_upper_state(|mut cpu| {
+        cpu.gpr[1] = data.as_ptr() as u64 + 3;
+        cpu.xmm[5] = (cpu.gpr[1] + 99) as u128;
+        assert_eq!(compare_memory_prefix(&cpu, &ops, 5), (prefix::FIRST, 5));
+        cpu.xmm[5] = 0;
+        assert_eq!(compare_memory_prefix(&cpu, &ops, 2), (prefix::FIRST, 5));
+        cpu.gpr[1] = u64::MAX - 12;
+        assert_eq!(compare_memory_prefix(&cpu, &ops, 0), (prefix::FIRST, 5));
+        let mut bad = ops;
+        bad[2].kind = K_GENERIC;
+        assert!(prefix::plan(&bad).is_none());
     });
 }

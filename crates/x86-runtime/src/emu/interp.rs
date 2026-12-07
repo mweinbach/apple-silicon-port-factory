@@ -576,11 +576,11 @@ unsafe fn interp_burst(
                     let len = fast::loops::prefix::count(count, entry.burst_data);
                     if len <= left && (len as u32) < budget - n {
                         let prefix = unsafe { core::slice::from_raw_parts(op, len) };
-                        fast::loops::prefix::execute(cpu, prefix, count, entry.burst_data);
-                        op = op.add(len);
-                        left -= len;
-                        n += len as u32;
-                        if left >= 3 && (left as u32) < budget - n {
+                        let done = fast::loops::prefix::execute(cpu, prefix, count, entry.burst_data);
+                        op = op.add(done);
+                        left -= done;
+                        n += done as u32;
+                        if done == len && left >= 3 && (left as u32) < budget - n {
                             let tail = core::slice::from_raw_parts(op, left + 1);
                             let done = fast::loops::frame::run(cpu, tail);
                             op = op.add(done);

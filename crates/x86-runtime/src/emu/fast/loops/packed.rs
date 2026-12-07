@@ -429,6 +429,24 @@ impl Packed {
             let r = usize::from(self.regs[i]);
             (cpu.xmm[r], cpu.ymm_hi[r])
         });
+        unsafe { self.input.fold(&mut sums, p, groups, self.kind, wide) };
+        for (i, (lo, hi)) in sums.into_iter().enumerate() {
+            vector::put(cpu, self.regs[i], self.mode, lo, hi);
+        }
+    }
+}
+
+impl Input {
+    // The caller bound all N * groups inputs at the decoded width.
+    #[inline(always)]
+    unsafe fn fold<const N: usize>(
+        self,
+        sums: &mut [(u128, u128); N],
+        p: usize,
+        groups: u32,
+        kind: Binary,
+        wide: bool,
+    ) {
         // Give each common operation a small independent loop. Combining
         // all cases in one function makes the compiler spill accumulators
         // across the backedge. The infrequent combinations share a fallback.
@@ -476,23 +494,23 @@ impl Packed {
         let load128 = |p| unsafe { mem::load128_acq(p) };
         macro_rules! ordinary {
             ($($op:ident),*) => {
-                match self.kind {
+                match kind {
                     $(Binary::Int($op) => {
-                        narrow(&mut sums, p, groups, load128, 16, |a, b| Binary::Int($op).combine(a, b))
+                        narrow(sums, p, groups, load128, 16, |a, b| Binary::Int($op).combine(a, b))
                     },)*
-                    other => narrow(&mut sums, p, groups, load128, 16, |a, b| other.combine(a, b)),
+                    other => narrow(sums, p, groups, load128, 16, |a, b| other.combine(a, b)),
                 }
             }
         }
-        match (wide, self.input.extend, self.kind) {
+        match (wide, self.extend, kind) {
             (false, None, _) => ordinary!(
                 VI_PADDB, VI_PADDW, VI_PADDD, VI_PADDQ, VI_PMINUB, VI_PMAXUB, VI_PMINUW, VI_PMAXUW,
                 VI_PMINUD, VI_PMAXUD, VI_PMINSB, VI_PMAXSB, VI_PMINSW, VI_PMAXSW, VI_PMINSD,
                 VI_PMAXSD
             ),
-            (false, Some(5), Binary::Int(VI_PADDQ)) if self.input.bytes == 2 => unsafe {
+            (false, Some(5), Binary::Int(VI_PADDQ)) if self.bytes == 2 => unsafe {
                 narrow(
-                    &mut sums,
+                    sums,
                     p,
                     groups,
                     |p| {
@@ -503,9 +521,9 @@ impl Packed {
                     sk::paddq,
                 )
             },
-            (false, Some(3), Binary::Int(VI_PADDD)) if self.input.bytes == 4 => unsafe {
+            (false, Some(3), Binary::Int(VI_PADDD)) if self.bytes == 4 => unsafe {
                 narrow(
-                    &mut sums,
+                    sums,
                     p,
                     groups,
                     |p| sk::pmovsx_zx(mem::load_acq(p, 32) as u128, 3, false).0,
@@ -515,24 +533,24 @@ impl Packed {
             },
             (false, _, _) => unsafe {
                 narrow(
-                    &mut sums,
+                    sums,
                     p,
                     groups,
-                    |p| self.input.read(p, false).0,
-                    usize::from(self.input.bytes),
-                    |a, b| self.kind.combine(a, b),
+                    |p| self.read(p, false).0,
+                    usize::from(self.bytes),
+                    |a, b| kind.combine(a, b),
                 )
             },
-            (true, Some(5), Binary::Int(VI_PADDQ)) if self.input.bytes == 4 => halves(
-                &mut sums,
+            (true, Some(5), Binary::Int(VI_PADDQ)) if self.bytes == 4 => halves(
+                sums,
                 p,
                 groups,
                 |p| unsafe { sk::pmovsx_zx(mem::load_acq(p, 32) as u128, 5, true) },
                 4,
                 sk::paddq,
             ),
-            (true, Some(3), Binary::Int(VI_PADDD)) if self.input.bytes == 8 => halves(
-                &mut sums,
+            (true, Some(3), Binary::Int(VI_PADDD)) if self.bytes == 8 => halves(
+                sums,
                 p,
                 groups,
                 |p| unsafe { sk::pmovsx_zx(mem::load_acq(p, 64) as u128, 3, true) },
@@ -542,24 +560,21 @@ impl Packed {
             (true, None, kind) => {
                 let read = |p| unsafe { vector::load(p, true) };
                 match kind {
-                    Binary::Int(VI_PMAXUD) => halves(&mut sums, p, groups, read, 32, sk::pmaxud),
-                    Binary::Int(VI_PMINUD) => halves(&mut sums, p, groups, read, 32, sk::pminud),
-                    Binary::Int(VI_PADDD) => halves(&mut sums, p, groups, read, 32, sk::paddd),
-                    Binary::Int(VI_PADDQ) => halves(&mut sums, p, groups, read, 32, sk::paddq),
-                    _ => halves(&mut sums, p, groups, read, 32, |a, b| kind.combine(a, b)),
+                    Binary::Int(VI_PMAXUD) => halves(sums, p, groups, read, 32, sk::pmaxud),
+                    Binary::Int(VI_PMINUD) => halves(sums, p, groups, read, 32, sk::pminud),
+                    Binary::Int(VI_PADDD) => halves(sums, p, groups, read, 32, sk::paddd),
+                    Binary::Int(VI_PADDQ) => halves(sums, p, groups, read, 32, sk::paddq),
+                    _ => halves(sums, p, groups, read, 32, |a, b| kind.combine(a, b)),
                 }
             }
             (true, _, kind) => halves(
-                &mut sums,
+                sums,
                 p,
                 groups,
-                |p| unsafe { self.input.read(p, true) },
-                usize::from(self.input.bytes),
+                |p| unsafe { self.read(p, true) },
+                usize::from(self.bytes),
                 |a, b| kind.combine(a, b),
             ),
-        }
-        for (i, (lo, hi)) in sums.into_iter().enumerate() {
-            vector::put(cpu, self.regs[i], self.mode, lo, hi);
         }
     }
 }
