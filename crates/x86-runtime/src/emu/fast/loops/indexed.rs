@@ -436,9 +436,10 @@ impl Probe {
             stride = stride.wrapping_add(self.delta);
             index = index.wrapping_add(stride) & mask;
             let p = data.at(index);
-            lo = transform(lhs.0, unsafe { mem::load128_acq(p) });
+            let (low, high) = unsafe { vector::load(p, wide) };
+            lo = transform(lhs.0, low);
             if wide {
-                hi = transform(lhs.1, unsafe { mem::load128_acq(p + 16) });
+                hi = transform(lhs.1, high);
             }
             n += 1;
             if ((lo | hi) & sign == 0) != self.repeat_zero {

@@ -136,13 +136,7 @@ impl Input {
             };
             sk::pmovsx_zx(raw, code, wide)
         } else {
-            let lo = unsafe { mem::load128_acq(p) };
-            let hi = if wide {
-                unsafe { mem::load128_acq(p + 16) }
-            } else {
-                0
-            };
-            (lo, hi)
+            unsafe { vector::load(p, wide) }
         }
     }
 }
@@ -546,7 +540,7 @@ impl Packed {
                 sk::paddd,
             ),
             (true, None, kind) => {
-                let read = |p| (load128(p), load128(p + 16));
+                let read = |p| unsafe { vector::load(p, true) };
                 match kind {
                     Binary::Int(VI_PMAXUD) => halves(&mut sums, p, groups, read, 32, sk::pmaxud),
                     Binary::Int(VI_PMINUD) => halves(&mut sums, p, groups, read, 32, sk::pminud),

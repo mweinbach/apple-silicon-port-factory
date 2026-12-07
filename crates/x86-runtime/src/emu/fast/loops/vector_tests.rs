@@ -154,6 +154,26 @@ fn alternating_lanes() -> Vec<FastOp> {
     })
 }
 
+#[cfg(target_vendor = "apple")]
+#[test]
+fn vector_loads_stop_exactly_at_a_guard_page_and_keep_halves_in_order() {
+    let low = 0x1234_5678_9abc_def0_4321_fedc_ba09_8765u128;
+    let high = !low;
+    for wide in [false, true] {
+        for skew in 0..32 {
+            let result = before_guard_page(|end| unsafe {
+                let p = end.sub((if wide { 32 } else { 16 }) + skew);
+                core::ptr::write_unaligned(p.cast(), low);
+                if wide {
+                    core::ptr::write_unaligned(p.add(16).cast(), high);
+                }
+                crate::emu::verify::run_guarded(|| vector::load(p as usize, wide))
+            });
+            assert_eq!(result, Ok((low, if wide { high } else { 0 })));
+        }
+    }
+}
+
 #[test]
 fn packed_reductions_match_full_and_extending_loads_with_interleaved_lanes() {
     with_upper_state(|mut cpu| {

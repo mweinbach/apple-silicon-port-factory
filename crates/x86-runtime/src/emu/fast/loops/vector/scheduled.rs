@@ -169,7 +169,7 @@ pub(in crate::emu::fast::loops) unsafe fn write(p: usize, lane: Lane) {
 }
 
 #[inline(always)]
-unsafe fn read_pair(p: usize) -> (Lane, Lane) {
+pub(super) unsafe fn read_pair(p: usize) -> (Lane, Lane) {
     let (lo, hi);
     unsafe {
         asm!("ldp {lo:q}, {hi:q}, [{p}]", "dmb ishld",

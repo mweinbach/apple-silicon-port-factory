@@ -23,6 +23,21 @@ pub(super) fn put(cpu: &mut Cpu, reg: u8, mode: u8, lo: u128, hi: u128) {
     }
 }
 
+/// Load one guest vector. A YMM memory operand has one ordering
+/// boundary, like the JIT's vec256_mem_op. Keep separate x86 accesses
+/// separate, even if two adjacent XMM reads happen to cover 32 bytes.
+#[inline(always)]
+pub(super) unsafe fn load(p: usize, wide: bool) -> (u128, u128) {
+    if wide {
+        use core::arch::aarch64::uint8x16_t;
+        let bits = |v| unsafe { core::mem::transmute::<uint8x16_t, u128>(v) };
+        let (lo, hi) = unsafe { scheduled::read_pair(p) };
+        (bits(lo), bits(hi))
+    } else {
+        (unsafe { mem::load128_acq(p) }, 0)
+    }
+}
+
 pub(super) fn full_width(op: &FastOp) -> bool {
     matches!((op.w >> 4, op.w & 3), (4, VM_LEG | VM_V128) | (5, VM_V256))
 }
@@ -261,12 +276,7 @@ impl VectorTransfer {
                         unsafe { store::<false>(p, cpu.xmm[d], 0) };
                     }
                 } else {
-                    let lo = unsafe { mem::load128_acq(p) };
-                    let hi = if op.wide() {
-                        unsafe { mem::load128_acq(p + 16) }
-                    } else {
-                        0
-                    };
+                    let (lo, hi) = unsafe { load(p, op.wide()) };
                     put(cpu, op.reg, op.mode, lo, hi);
                 }
             }
