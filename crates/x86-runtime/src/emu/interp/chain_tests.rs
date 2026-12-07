@@ -42,11 +42,7 @@ fn stamp<const N: usize>(head: u64) -> (Box<BlockCache>, [u64; N], u32) {
         let (off, len) = unsafe { BlockCache::get(&mut *bc, next, &mut 0) }
             .ok()
             .unwrap();
-        let (tag, writes) = if len == 1 && matches!(bc.ops[off].kind, fast::K_JMP | fast::K_JCC) {
-            (0, 0)
-        } else {
-            scalar::prepare(&bc.ops, &mut bc.arm_tokens, off, len).unwrap()
-        };
+        let (tag, writes) = scalar::prepare(&bc.ops, &mut bc.arm_tokens, off, len).unwrap();
         assert_eq!(scalar::count(tag) + 1, len);
         let entry = &mut bc.index[BlockCache::slot(next)];
         entry.fast_gen = epoch;
@@ -123,6 +119,7 @@ fn scalar_chain_preserves_compare_through_flag_neutral_branch_and_failed_store()
         cpu.rip = head;
         cpu.zf = true;
         cpu.df = true;
+        cpu.jx.lb_on = 0;
         cpu.gpr[0] = lhs;
         cpu.gpr[1] = 0x8012_3456_78ab_cdef;
         // An invalid address must decline before the store. A valid
@@ -133,6 +130,7 @@ fn scalar_chain_preserves_compare_through_flag_neutral_branch_and_failed_store()
         expected.update_flags_sub(lhs, 1, 32);
         let result = unsafe { scalar::run_chain(&mut cpu, &bc, BlockCache::slot(head), epoch, 9) };
         assert_eq!((result.chains, result.steps, result.done), (2, 4, 0));
+        assert_eq!(result.table_chains, 2);
         assert_eq!(result.slot, BlockCache::slot(ips[2]));
         assert_eq!(cpu.rip, ips[2]);
         assert_eq!(cpu.gpr[10], cpu.gpr[1]);
@@ -143,6 +141,7 @@ fn scalar_chain_preserves_compare_through_flag_neutral_branch_and_failed_store()
         let advanced =
             unsafe { scalar::run_chain(&mut unaligned, &bc, BlockCache::slot(head), epoch, 9) };
         assert_eq!((advanced.chains, advanced.steps, advanced.done), (2, 6, 2));
+        assert_eq!(advanced.table_chains, 2);
         assert_eq!(advanced.slot, BlockCache::slot(ips[2]));
         assert_eq!(unaligned.rip, ips[2]);
         assert_eq!(&mem[1..9], &unaligned.gpr[1].to_le_bytes());

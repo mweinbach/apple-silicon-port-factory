@@ -425,6 +425,7 @@ macro_rules! memory_rhs {
     };
 }
 
+pub(super) mod branches;
 pub(super) mod frames;
 mod indirect;
 pub(super) mod pairs;
@@ -470,7 +471,12 @@ pub(super) unsafe fn run(
             ".p2align 14",
             "3:",
             alu!("w", rr!(), put_integer!()), unary!("w", put_integer!(), "", ""),
-            alu!("x", rr!(), put!()), unary!("x", put!(), "tbnz {tok:w}, #7, 70f", "tbnz {tok:w}, #7, 71f"),
+            binary!("x", "add", rr!(), put!()),
+            binary!("x", "sub", rr!(), put!()),
+            binary!("x", "and", concat!("tbnz {tok:w}, #7, 450f\n", rr!()), put!()),
+            binary!("x", "orr", concat!("tbnz {tok:w}, #7, 451f\n", rr!()), put!()),
+            binary!("x", "eor", rr!(), put!()),
+            unary!("x", put!(), "tbnz {tok:w}, #7, 70f", "tbnz {tok:w}, #7, 71f"),
             alu!("w", ri!(), put_integer!()), row!("ldr {v:w}, [{op}, #16]", put_integer!()),
             binary!("x", "add", ri!(), put!()),
             binary!("x", "sub", ri!(), put!()),
@@ -785,6 +791,10 @@ pub(super) unsafe fn run(
             "152:", put!(),
             "153: add {op}, {op}, #32", "subs {left}, {left}, #1", "b.eq 9f",
             select!(),
+            // A single branch has no prefix to retire. The op pointer
+            // and the live flag operands still name the original state.
+            "450: mov {left}, xzr", "b 107f",
+            "451: mov {left}, xzr", "mov {s}, {d}", "b 455f",
             "9:",
             links::follow!(),
             step = in(reg) core::ptr::addr_of_mut!(flags.increment),
@@ -795,6 +805,10 @@ pub(super) unsafe fn run(
             relative_lea = const 41 | VARIANT,
             cmp_imm = const K_CMPJ_RI,
             cond_branch = const K_JCC,
+            jump_op = const K_JMP,
+            only_jump = const branches::JUMP,
+            only_cond = const branches::CONDITIONAL,
+            single_stamp = const (FIRST as u16) << 8 | 1,
             call_op = const K_CALL,
             call_reg = const K_CALL_R,
             call_mem = const K_CALL_M,

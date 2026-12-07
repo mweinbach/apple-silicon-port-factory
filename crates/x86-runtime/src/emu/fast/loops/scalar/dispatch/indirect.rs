@@ -15,7 +15,7 @@ macro_rules! read_target {
         concat!(
             // Register CALL reads its target before the push. Computed
             // table jumps enter at 365 with the live sum already in target.
-            "tbnz {tok:w}, #9, 310f\nand {tmp}, {tok}, #15\n",
+            "and {tmp}, {tok}, #15\n",
             "ldr {target}, [{regs}, {tmp}, lsl #3]\nb 365f\n",
             // Require the same budget as run_chain before consuming a
             // memory operand. The pointer may alias the CALL's return slot.

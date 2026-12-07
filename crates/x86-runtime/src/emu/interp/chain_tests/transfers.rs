@@ -110,6 +110,7 @@ fn scalar_transfer_crosses_single_branches_with_the_original_flags() {
                 (slots[result + 2], 1, hops, hops + 2)
             );
             assert_eq!(cpu.gpr[8], result as u64);
+            assert_eq!(p.table_chains, if track == 0 { hops } else { 0 });
             assert_eq!(cpu.rflags(), expected.rflags());
         }
     }
@@ -140,13 +141,194 @@ fn scalar_transfer_budget_bounds_a_jump_only_cycle() {
     let mut cpu = Cpu::new_zeroed();
     cpu.rip = head;
     cpu.gpr[0] = u64::MAX;
+    cpu.jx.lb_on = 0;
     compare_cuts(&mut bc, ips, epoch, &cpu, &mut [], 48);
     let p = unsafe { scalar::run_chain(&mut cpu, &bc, BlockCache::slot(head), epoch, 1000) };
     assert_eq!(
         (p.slot, p.steps, p.chains, p.done),
         (BlockCache::slot(ips[1]), 998, 997, 0)
     );
+    assert_eq!(p.table_chains, 997);
     assert_eq!((cpu.gpr[0], cpu.cf, cpu.zf), (0, true, true));
+}
+
+#[test]
+fn scalar_transfer_requires_a_matching_single_jump_marker() {
+    for conditional in [false, true] {
+        let head = guest(|a| {
+            let mut stop = a.create_label();
+            a.cmp(eax, 7).unwrap();
+            a.jne(stop).unwrap();
+            if conditional {
+                a.jbe(stop)
+            } else {
+                a.jmp(stop)
+            }
+            .unwrap();
+            a.set_label(&mut stop).unwrap();
+            a.nop().unwrap();
+        });
+        let (mut bc, ips, epoch) = stamp::<2>(head);
+        let [start, via] = ips.map(BlockCache::slot);
+        let tail = bc.index[start].off as usize + 1;
+        let entry = bc.index[via];
+        let off = entry.off as usize;
+        let (op, marker) = (bc.ops[off], bc.arm_tokens[off]);
+        assert_eq!((entry.len, entry.burst_tag), (1, scalar::FIRST));
+        bc.scalar_edges.publish(entry.burst_tag);
+        for change in 0..=7 {
+            bc.index[via] = entry;
+            bc.ops[off] = op;
+            bc.arm_tokens[off] = marker;
+            match change {
+                1 => bc.index[via].burst_tag |= scalar::KILLED,
+                2 => bc.index[via].len = 2,
+                3 => bc.arm_tokens[off] ^= 1 << 8,
+                4 => bc.arm_tokens[off] = 0,
+                5 => bc.ops[off].kind = fast::K_NOP,
+                6 if conditional => bc.ops[off].x = 11, // parity
+                6 => bc.index[via].fast_gen = 0,
+                _ => {}
+            }
+            bc.scalar_edges.invalidate();
+            for _ in 0..2 {
+                let mut cpu = Cpu::new_zeroed();
+                cpu.jx.lb_on = 0;
+                cpu.rip = head;
+                cpu.gpr[0] = 7;
+                let p = unsafe { scalar::run_chain(&mut cpu, &bc, start, epoch, 8) };
+                let valid = matches!(change, 0 | 7);
+                assert_eq!(p.table_chains, u32::from(valid), "change={change}");
+                assert_eq!(bc.scalar_edges.cached(&bc.ops[tail], false), valid);
+                assert_eq!(cpu.rip, bc.index[p.slot].ip);
+                assert!(cpu.zf && !cpu.cf);
+            }
+        }
+    }
+}
+
+#[test]
+fn scalar_transfer_checks_the_incoming_flag_producer_before_using_it() {
+    for single in [true, false] {
+        for form in 0..=7 {
+            let head = guest(|a| {
+                let mut via = a.create_label();
+                let mut yes = a.create_label();
+                match form {
+                    0 => a.cmp(al, dl),
+                    1 => a.test(ax, dx),
+                    2 => a.sub(eax, edx),
+                    3 => a.mov(rax, rdx), // CPU flags only
+                    4 => a.add(rax, rdx),
+                    5 => a.shl(rax, cl),
+                    6 => {
+                        a.cmp(rax, rdx).unwrap();
+                        a.inc(r8d)
+                    }
+                    _ => {
+                        a.test(rax, rax).unwrap();
+                        a.bt(rax, 3)
+                    }
+                }
+                .unwrap();
+                a.jmp(via).unwrap();
+                a.set_label(&mut via).unwrap();
+                if !single {
+                    a.mov(eax, 0).unwrap();
+                    a.mov(edx, 1).unwrap();
+                }
+                a.jbe(yes).unwrap();
+                a.mov(r9d, 1).unwrap();
+                a.jmp(r10).unwrap();
+                a.set_label(&mut yes).unwrap();
+                a.mov(r9d, 2).unwrap();
+                a.jmp(r10).unwrap();
+            });
+            let (mut bc, ips, epoch) = stamp::<4>(head);
+            let start = BlockCache::slot(head);
+            for (a, b) in [(0, 1), (1, 1), (0xff, 0), (0x8000, 1), (u64::MAX, 8)] {
+                let mut cpu = Cpu::new_zeroed();
+                cpu.jx.lb_on = 0;
+                cpu.rip = head;
+                cpu.cf = b & 1 != 0;
+                cpu.zf = a == 0;
+                cpu.gpr[0] = a;
+                cpu.gpr[1] = b & 1;
+                cpu.gpr[2] = b;
+                cpu.gpr[8] = a;
+                cpu.gpr[10] = 0x1234;
+                compare_cuts(&mut bc, ips, epoch, &cpu, &mut [], 10);
+                let p = unsafe { scalar::run_chain(&mut cpu, &bc, start, epoch, 10) };
+                assert_eq!(p.chains, 2);
+                assert_eq!(
+                    p.table_chains,
+                    1 + u32::from(form <= 2),
+                    "form={form} single={single}"
+                );
+                assert_eq!(cpu.gpr[9], if cpu.cf || cpu.zf { 2 } else { 1 });
+            }
+        }
+    }
+}
+
+#[test]
+fn scalar_logical_tails_use_the_saved_operands_at_every_width() {
+    for xor in [false, true] {
+        let head = guest(|a| {
+            let mut yes = a.create_label();
+            if xor { a.xor(rax, rdx) } else { a.or(rax, rdx) }.unwrap();
+            a.mov(rax, 42u64).unwrap();
+            a.mov(rdx, 13u64).unwrap();
+            a.jz(yes).unwrap();
+            a.mov(r9d, 1).unwrap();
+            a.jmp(r10).unwrap();
+            a.set_label(&mut yes).unwrap();
+            a.mov(r9d, 2).unwrap();
+            a.jmp(r10).unwrap();
+        });
+        let (mut bc, ips, epoch) = stamp::<3>(head);
+        let [start, no, yes] = ips.map(BlockCache::slot);
+        let off = bc.index[start].off as usize;
+        for w in [8, 16, 32, 64] {
+            bc.ops[off].w = w;
+            let sign = 1u64 << (w - 1);
+            for cc in 1..=16 {
+                bc.ops[off + 3].x = cc;
+                let (tag, writes) = scalar::prepare(&bc.ops, &mut bc.arm_tokens, off, 4).unwrap();
+                bc.index[start].burst_data = writes;
+                bc.scalar_edges.publish(tag);
+                for (a, b) in [
+                    (0, 0),
+                    (1, 1),
+                    (sign - 1, sign),
+                    (sign, 0),
+                    (!sign, u64::MAX),
+                ] {
+                    let mut cpu = Cpu::new_zeroed();
+                    cpu.jx.lb_on = 0;
+                    cpu.rip = head;
+                    cpu.gpr[0] = a;
+                    cpu.gpr[2] = b;
+                    cpu.gpr[10] = 0x1234;
+                    let mut reference = cpu.clone();
+                    assert!(matches!(
+                        unsafe { fast::exec(&mut reference, &bc.ops[off]) },
+                        fast::Fx::Done
+                    ));
+                    let target = if reference.eval_cc_u8(cc) { yes } else { no };
+                    let p = unsafe { scalar::run_chain(&mut cpu, &bc, start, epoch, 6) };
+                    assert_eq!(
+                        (p.slot, p.steps, p.chains),
+                        (target, 5, 1),
+                        "w={w} cc={cc} a={a:x} b={b:x}"
+                    );
+                    assert_eq!(p.table_chains, u32::from(!matches!(cc, 11 | 12)));
+                    assert_eq!((cpu.gpr[0], cpu.gpr[2]), (42, 13));
+                    assert_eq!((cpu.rflags(), cpu.pfv), (reference.rflags(), reference.pfv));
+                }
+            }
+        }
+    }
 }
 
 #[test]

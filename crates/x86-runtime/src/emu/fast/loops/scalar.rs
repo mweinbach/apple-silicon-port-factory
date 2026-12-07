@@ -15,9 +15,10 @@ pub(in crate::emu) use chain::{prepare_edges, run_chain};
 pub(in crate::emu) use edges::Edges;
 use pending::Pending;
 
-// Bits 0..4 give the count. Bit 5 distinguishes a scalar prefix from the
-// older register-only handler. Bit 6 means the following instruction
-// unconditionally overwrites all arithmetic flags without observing them.
+// Bits 0..4 give the count. Zero is reserved for a single jump.
+// Bit 5 distinguishes these tokens from the register-only handler.
+// Bit 6 means the following instruction overwrites all arithmetic flags
+// without observing them.
 pub(in crate::emu) const FIRST: u8 = BLK_MAX_INSNS as u8;
 pub(in crate::emu) const KILLED: u8 = FIRST * 2;
 pub(in crate::emu) const LAST: u8 = FIRST | KILLED | (FIRST - 1);
@@ -312,16 +313,30 @@ fn kills_flags(op: &FastOp) -> bool {
         || matches!(op.kind, K_ALU_RR | K_ALU_RI) && op.x & 63 <= A_TEST
 }
 
+fn token_buffer(tokens: &mut Box<[u16]>, len: usize) -> &mut [u16] {
+    if tokens.is_empty() {
+        // SAFETY: every bit pattern of u16 is valid. Shared with the
+        // register-only interpreter, never allocated for compiled blocks.
+        *tokens = unsafe { zeroed_slice(len) };
+    }
+    tokens
+}
+
 pub(in crate::emu) fn prepare(
     arena: &[FastOp],
     tokens: &mut Box<[u16]>,
     off: usize,
     len: usize,
 ) -> Option<(u8, u16)> {
-    if len < 2 || !mem::tso() {
+    if len == 0 || !mem::tso() {
         return None;
     }
     let block = &arena[off..off + len];
+    if len == 1 {
+        let marker = dispatch::branches::single(&block[0])?;
+        token_buffer(tokens, arena.len())[off] = marker;
+        return Some((FIRST, 0));
+    }
     let mut mask = 0;
     let mut n = 0;
     let mut compare = false;
@@ -368,11 +383,7 @@ pub(in crate::emu) fn prepare(
     }
     dispatch::frames::fuse(&block[..n], &mut rows[..n]);
     dispatch::pairs::fuse(&block[..n], &mut rows[..n]);
-    if tokens.is_empty() {
-        // SAFETY: every bit pattern of u16 is valid. Shared with the
-        // register-only interpreter, never allocated for compiled blocks.
-        *tokens = unsafe { zeroed_slice(arena.len()) };
-    }
+    let tokens = token_buffer(tokens, arena.len());
     tokens[off..off + n].copy_from_slice(&rows[..n]);
     tokens[off + n] = if complete {
         dispatch::links::tail(&block[..n], &block[n])
@@ -459,6 +470,9 @@ pub(in crate::emu) unsafe fn run(
     tag: u8,
     writes: u16,
 ) -> usize {
+    if count(tag) == 0 {
+        return 0;
+    }
     let mut pending = Pending::default();
     let progress = unsafe {
         dispatch::run(

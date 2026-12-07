@@ -1,14 +1,15 @@
 //! Conditional and unconditional transfers inside the signed dispatch table.
 //! The final, unexecuted token in a complete block describes its tail.
-//! The token names a condition only when the prefix proves which saved
-//! operands are live. No branch is charged until the next prefix passes
+//! A condition uses a statically known producer or validates an inherited
+//! one at run time. No branch is charged until the next prefix passes
 //! every check.
 
 use super::*;
 
 pub(in super::super) fn tail(prefix: &[FastOp], branch: &FastOp) -> u16 {
-    // Direct jumps, calls and returns have distinct top nibbles.
-    // Indirect and partial-flag transfers share the 0xc000 range.
+    // 0xc000 holds register transfers, 0xc020 partial flags, 0xc100
+    // logical results and 0xc800 an inherited compare. Direct jumps,
+    // calls and returns have distinct top nibbles.
     // Memory transfers use bits 10 (call), 9 (memory), 8 (absolute).
     // Keep segment overrides and 32-bit address forms on faddr.
     if matches!(branch.kind, K_CALL_M | K_JMP_M) {
@@ -65,7 +66,9 @@ pub(in super::super) fn tail(prefix: &[FastOp], branch: &FastOp) -> u16 {
                 | K_NOT_R
         )
     }) else {
-        return 0;
+        // No operation here wrote flags. Validate the incoming
+        // producer dynamically before using its saved operands.
+        return 0xc800 | u16::from(cc - 1);
     };
     // The signed rows preserve the underlying operands and write a
     // two-bit override for each partial flag. Link only when the most
@@ -92,6 +95,9 @@ pub(in super::super) fn tail(prefix: &[FastOp], branch: &FastOp) -> u16 {
         A_SUB | A_CMP | A_SBB => 0,
         A_TEST | A_AND => 1,
         A_ADD | A_ADC => 2,
+        sub @ (A_XOR | A_OR) => {
+            return 0xc100 | (u16::from(sub == A_OR) << 4) | u16::from(cc - 1);
+        }
         _ => return 0,
     };
     // For ADC/SBB with immediate zero the saved RHS is the input carry.
@@ -276,7 +282,8 @@ macro_rules! follow {
             "110: tbnz {tok:w}, #14, 111f\n",
             "ubfx {tmp}, {tok}, #11, #3\nlsl {tmp}, {tmp}, #3\n",
             "lsl {d}, {pa}, {tmp}\nlsl {s}, {pb}, {tmp}\ncmn {d}, {s}\nb 106b\n",
-            "111: tbnz {tok:w}, #5, 116f\n",
+            "111: tbnz {tok:w}, #5, 116f\ntbnz {tok:w}, #11, 454f\n",
+            "tbnz {tok:w}, #9, 310f\ntbnz {tok:w}, #8, 457f\n",
             self::indirect::read_target!(),
             self::indirect::lookup!(),
             "133: ldr {tmp:w}, [{current}, #24]\nldr {target}, [{op}, #16]\n",
@@ -288,7 +295,8 @@ macro_rules! follow {
             "ldr {d}, [{addr}, #16]\nldr {s}, [{graph}, #32]\n",
             "cmp {d}, {s}\nb.ne 119f\n",
             "ldrb {tok:w}, [{addr}, #13]\ntbz {tok:w}, #5, 119f\n",
-            "tbnz {tok:w}, #7, 119f\nands {tok:w}, {tok:w}, #31\nb.eq 119f\n",
+            "tbnz {tok:w}, #7, 119f\nands {tok:w}, {tok:w}, #31\nb.ne 452f\n",
+            "ldrh {d:w}, [{addr}, #12]\nmov {s:w}, #{single_stamp}\ncmp {d:w}, {s:w}\nb.ne 119f\n452:\n",
             "ldrb {d:w}, [{addr}, #12]\ncmp {tok:w}, {d:w}\nb.hs 119f\n",
             // Charge the current block only if the successor fits,
             // including at least one unexecuted instruction.
@@ -304,6 +312,7 @@ macro_rules! follow {
             // Publish only after every check succeeds. The second word
             // packs off[19:0], slot[37:20], count[42:38] and token[63:48].
             // The arena and slot bounds are asserted in block_cache.
+            branches::validate_single!(),
             "cbz {memo}, 134f\nldr {v}, [{graph}]\n",
             "sub {v}, {addr}, {v}\nlsr {v}, {v}, #5\n",
             "bfi {tmp}, {v}, #20, #18\nldrh {v:w}, [{stream}]\n",
@@ -323,6 +332,9 @@ macro_rules! follow {
             "377: cmp {target:w}, #{relative_lea}\nb.ne 366f\n",
             "tbz {v:w}, #13, 366f\ncmp {tok:w}, #3\nb.lo 366f\n",
             "ldrb {target:w}, [{op}, #24]\ncmp {target:w}, #{cond_branch}\nb.ne 366f\n",
+            // A single Jcc only inherits its producer. Arena adjacency
+            // alone says nothing about the path to this block.
+            "ldrb {target:w}, [{current}, #12]\ncmp {target:w}, #1\nb.ls 366f\n",
             "sub {target}, {op}, #32\ncmp {pending}, {target}\nb.ne 366f\n",
             "ldurb {target:w}, [{op}, #-8]\ncmp {target:w}, #{cmp_imm}\nb.ne 366f\n",
             "ldurb {target:w}, [{op}, #-5]\nldrb {v:w}, [{s}, #62]\ncmp {target:w}, {v:w}\n",
@@ -343,6 +355,8 @@ macro_rules! follow {
             // Bit 6 inverts it for JNO, JAE and JNE.
             "116: and {tmp:w}, {tok:w}, #31\nlsr {tmp}, {written}, {tmp}\n",
             "eor {tmp:w}, {tmp:w}, {tok:w}, lsr #6\ntbnz {tmp:w}, #0, 107b\nb 108b\n",
+            branches::inherited!(),
+            branches::logical!(),
             "119:"
         )
     };
