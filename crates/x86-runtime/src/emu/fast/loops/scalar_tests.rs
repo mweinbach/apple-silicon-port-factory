@@ -26,7 +26,7 @@ fn scalar_native_dispatch_covers_every_row_and_live_flag_producer() {
     };
     let mut words = [0x82f0_1133_d131_8ebbu64; 5];
     let mut cpu = input();
-    let mut visited = 0u64;
+    let mut visited = 0u128;
     for k in [
         K_NOP,
         K_ALU_RR,
@@ -39,14 +39,18 @@ fn scalar_native_dispatch_covers_every_row_and_live_flag_producer() {
         K_SHIFT_RCL,
         K_MOVZX_RR,
         K_MOVSX_RR,
+        K_MOVSX_RM,
         K_LEA,
         K_MOV_RM,
         K_MOVZX_RM,
         K_MOV_MR,
+        K_MOV_MI,
         K_ALU_RM,
+        K_ALU_MI,
+        K_ALU_MR,
     ] {
         for w in [8, 16, 32, 64] {
-            for sub in [0, 1, 2, 3, 4, 8, 16] {
+            for sub in [0, 1, 2, 3, 4, A_CMP, A_TEST, 8, 16, 32] {
                 for iter in 0..8 {
                     let scale = iter & 3;
                     let mut instr = FastOp {
@@ -89,7 +93,72 @@ fn scalar_native_dispatch_covers_every_row_and_live_flag_producer() {
             }
         }
     }
-    assert_eq!(visited, u64::MAX);
+    for width in [32, 64] {
+        let sign = 1u64 << (width - 1);
+        for cc in (1..=10).chain(13..=16) {
+            let mut ops = assemble(|a| {
+                a.cmp(rax, rbx).unwrap();
+                // Overwrite both compare operands before observing flags.
+                a.mov(rax, r10).unwrap();
+                a.mov(ebx, r11d).unwrap();
+                a.cmovb(ecx, ebx).unwrap();
+                a.cmovb(eax, edx).unwrap();
+                a.adc(edx, 1).unwrap();
+            });
+            ops[0].w = width;
+            ops[3].x = cc;
+            ops[4].x = cc;
+            let mut tokens = Box::default();
+            scalar::prepare(&ops, &mut tokens, 0, ops.len()).unwrap();
+            visited |= 1 << (tokens[3] >> 8);
+            for producer in [A_SUB, A_CMP] {
+                ops[0].x = producer;
+                for (a, b) in [
+                    (0, 0),
+                    (1, 0),
+                    (0, 1),
+                    (sign, 1),
+                    (sign - 1, sign),
+                    (u64::MAX, sign),
+                ] {
+                    cpu.gpr[0] = a;
+                    cpu.gpr[3] = b;
+                    cpu.gpr[1] = u64::MAX;
+                    cpu.jx.lb_on = 1;
+                    check(&ops, &cpu, 5, &mut words);
+                }
+            }
+        }
+    }
+    assert_eq!(visited, u128::MAX);
+}
+
+#[test]
+fn scalar_cmov_requires_a_proved_compare_and_excludes_conditional_width_writes() {
+    let ops = assemble(|a| {
+        a.cmp(eax, ebx).unwrap();
+        a.mov(ecx, edx).unwrap();
+        a.mov(ebx, edi).unwrap();
+        a.cmovb(eax, ecx).unwrap();
+        a.adc(eax, 1).unwrap();
+    });
+    let accepts =
+        |ops: &[FastOp]| scalar::prepare(ops, &mut Box::default(), 0, ops.len()).is_some();
+    assert!(accepts(&ops));
+    for i in 0..8 {
+        let mut changed = ops.clone();
+        match i {
+            0 => changed[0].x = A_TEST,
+            1 => changed[0].w = 16,
+            2 => changed[3].w = 64,
+            3 => changed[3].x = 12,
+            4 => changed[3].x = 11,
+            5 => changed[1].kind = K_SHIFT_RCL,
+            6 => changed[1].kind = K_NEG_R,
+            _ => changed[0].kind = K_MOV_RR,
+        }
+        assert!(!accepts(&changed));
+    }
 }
 
 #[test]
@@ -117,6 +186,44 @@ fn scalar_guard_restores_flags_and_only_completed_widths_before_fallback() {
             }
         }
     }
+}
+
+#[test]
+fn scalar_memory_alu_guards_preserve_prior_commits_and_pending_compare() {
+    let ops = assemble(|a| {
+        a.mov(dword_ptr(rsi), -1).unwrap();
+        a.add(word_ptr(rsi + 2), 1).unwrap();
+        a.cmp(dword_ptr(rsi), edx).unwrap();
+        a.mov(edx, ecx).unwrap();
+        a.cmovb(ecx, eax).unwrap();
+        a.add(word_ptr(rdi), cx).unwrap();
+        a.sub(dword_ptr(rsi), 1).unwrap();
+        a.movsx(r11, word_ptr(rsi)).unwrap();
+        a.adc(ebx, ecx).unwrap();
+    });
+    let mut words = [0x8414_f130_7654_3210u64; 2];
+    let mut cpu = input();
+    cpu.gpr[6] = words.as_mut_ptr() as u64;
+    for track in [0, 1] {
+        cpu.jx.lb_on = track;
+        for rhs in [0xffff, 0x1_0000] {
+            cpu.gpr[2] = rhs;
+            // An odd address must stop before reading the word or
+            // changing any flags. Retry with an alias of the first store.
+            for (offset, completed) in [(1, 5), (0, 8)] {
+                cpu.gpr[7] = cpu.gpr[6] + offset;
+                check(&ops, &cpu, completed, &mut words);
+            }
+        }
+    }
+    let locked = assemble(|a| {
+        a.lock().add(dword_ptr(rsi), eax).unwrap();
+        a.nop().unwrap();
+        a.nop().unwrap();
+        a.nop().unwrap();
+        a.nop().unwrap();
+    });
+    assert!(scalar::prepare(&locked, &mut Box::default(), 0, locked.len()).is_none());
 }
 
 #[test]

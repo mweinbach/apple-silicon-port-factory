@@ -1,6 +1,6 @@
 //! Preselect a small interpreter handler for each straight-line integer op.
 //! The decoder and the handler stream are immutable for a burst. An opcode
-//! selects one of 64 fixed rows in the signed image. Guest data cannot
+//! selects one of 128 fixed rows in the signed image. Guest data cannot
 //! choose a target or introduce executable bytes.
 
 use super::*;
@@ -19,21 +19,56 @@ const _: () = assert!(BLK_MAX_INSNS == 32 && LAST < VECTOR_TAG);
 const MEMORY: u8 = 40;
 const LOAD: u8 = MEMORY + 2;
 
-fn encode(op: &FastOp) -> Option<(u16, u16)> {
+fn writes_register(op: &FastOp) -> bool {
+    match op.kind {
+        K_NOP | K_MOV_MR | K_MOV_MI | K_ALU_MI | K_ALU_MR => false,
+        K_ALU_RR | K_ALU_RI | K_ALU_RM => !matches!(op.x & 63, A_CMP | A_TEST),
+        _ => true,
+    }
+}
+
+/// CMOV can use saved compare operands only while the last producer is
+/// known. Nothing after a variable shift can depend on this proof because
+/// a zero shift preserves whichever flags were previously live.
+fn compare_width(op: &FastOp, previous: u8) -> u8 {
+    match op.kind {
+        K_ALU_RR | K_ALU_RI | K_ALU_RM | K_ALU_MI | K_ALU_MR
+            if matches!(op.x & 63, A_CMP | A_SUB) =>
+        {
+            op.w
+        }
+        K_ALU_RR | K_ALU_RI | K_ALU_RM | K_ALU_MI | K_ALU_MR | K_SHIFT_RI | K_SHIFT_RCL
+        | K_NEG_R => 0,
+        _ => previous,
+    }
+}
+
+fn encode(op: &FastOp, compare: u8) -> Option<(u16, u16)> {
     let sub = op.x & 63;
     let wide = u8::from(op.w == 64);
     let mut dst = op.r0;
     let mut src = op.r1;
-    let mut writes = true;
+    let writes = writes_register(op);
     let id = match op.kind {
-        K_NOP => {
-            writes = false;
-            39
-        }
+        K_NOP => 39,
         K_MOV_MR => {
             dst = op.r1;
-            writes = false;
             46 + size(op.w)?
+        }
+        K_ALU_RR | K_ALU_RI | K_ALU_RM if matches!(sub, A_CMP | A_TEST) => {
+            let width = size(op.w)?;
+            match op.kind {
+                K_ALU_RR => 64,
+                K_ALU_RI => 65,
+                _ => 66 + width,
+            }
+        }
+        K_MOV_MI => 70 + size(op.w)?,
+        K_ALU_MI if matches!(sub, A_ADD | A_SUB) => 74 + sub * 4 + size(op.w)?,
+        K_ALU_MI if matches!(sub, A_CMP | A_TEST) => 82 + size(op.w)?,
+        K_ALU_MR if matches!(sub, A_CMP | A_TEST | A_ADD) => {
+            dst = op.r1;
+            (if sub == A_ADD { 124 } else { 86 }) + size(op.w)?
         }
         _ if !writable(dst) || !matches!(op.w, 32 | 64) => return None,
         K_ALU_RR if sub < A_CMP => 8 * wide + sub,
@@ -51,9 +86,22 @@ fn encode(op: &FastOp) -> Option<(u16, u16)> {
         K_MOV_RM => LOAD + 2 + wide,
         K_ALU_RM if sub < A_CMP => 50 + 5 * wide + sub,
         K_MOVSX_RR if matches!(sub, 8 | 16) => 60 + 2 * wide + size(sub)?,
+        K_MOVSX_RM if matches!(sub, 8 | 16) => 90 + 2 * wide + size(sub)?,
+        K_MOVSX_RR if sub == 32 && wide != 0 => 94,
+        K_MOVSX_RM if sub == 32 && wide != 0 => 95,
+        // A 32-bit conditional move always zero-extends the result and
+        // updates last_bits, including when the condition is false.
+        K_CMOV_RR if op.w == 32 && matches!(compare, 32 | 64) => {
+            let cc = match sub {
+                1..=10 => sub - 1,
+                13..=16 => sub - 3,
+                _ => return None,
+            };
+            96 + u8::from(compare == 64) * 14 + cc
+        }
         _ => return None,
     };
-    if (MEMORY..60).contains(&id) {
+    if matches!(id, MEMORY..=59 | 66..=93 | 95 | 124..=127) {
         if op.index > RNONE {
             return None;
         }
@@ -88,15 +136,17 @@ pub(in crate::emu) fn prepare(
     let block = &arena[off..off + len];
     let mut mask = 0;
     let mut n = 0;
+    let mut compare = 0;
     let mut rows = [0; BLK_MAX_INSNS];
     for pair in block.windows(2) {
         if pair[1].kind == K_GENERIC {
             break;
         }
-        let Some((token, writes)) = encode(&pair[0]) else {
+        let Some((token, writes)) = encode(&pair[0], compare) else {
             break;
         };
         rows[n] = token;
+        compare = compare_width(&pair[0], compare);
         mask |= writes;
         n += 1;
     }
@@ -153,7 +203,7 @@ pub(in crate::emu) unsafe fn run(
         // prefix has defined registers. No guest access is repeated.
         writes = 0;
         for op in unsafe { core::slice::from_raw_parts(ops, done) } {
-            if !matches!(op.kind, K_NOP | K_MOV_MR) {
+            if writes_register(op) {
                 writes |= 1 << op.r0;
             }
         }

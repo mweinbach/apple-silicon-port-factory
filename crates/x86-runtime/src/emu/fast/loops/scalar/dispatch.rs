@@ -1,5 +1,5 @@
 //! The table shares no writable state. Rows start 128 bytes apart.
-//! The six-bit selector cannot branch outside this function. Address
+//! The seven-bit selector cannot branch outside this function. Address
 //! formation masks register indices and tests the absent-index marker.
 
 use super::*;
@@ -23,7 +23,7 @@ macro_rules! select {
     () => {
         concat!(
             "ldrh {tok:w}, [{stream}], #2\n",
-            "ubfx {target}, {tok}, #8, #6\n",
+            "ubfx {target}, {tok}, #8, #7\n",
             "and {d:w}, {tok:w}, #15\n",
             "ubfx {s:w}, {tok:w}, #4, #4\n",
             "add {target}, {table}, {target}, lsl #7\n",
@@ -32,7 +32,7 @@ macro_rules! select {
     };
 }
 macro_rules! row {
-    ($($work:expr),*) => {
+    ($($work:expr),* $(,)?) => {
         concat!(
             ".p2align 7\n",
             $($work, "\n",)*
@@ -159,6 +159,68 @@ macro_rules! guard {
     };
 }
 
+macro_rules! compare {
+    ($rhs:expr) => {
+        row!(
+            $rhs,
+            "ldr {pa}, [{regs}, {d}, lsl #3]",
+            "mov {pending}, {op}"
+        )
+    };
+}
+macro_rules! select_cc {
+    ($w:literal, $cc:literal) => {
+        row!(
+            "ldr {tmp}, [{regs}, {s}, lsl #3]",
+            "ldr {v}, [{regs}, {d}, lsl #3]",
+            concat!("cmp {pa:", $w, "}, {pb:", $w, "}"),
+            concat!("csel {v:w}, {tmp:w}, {v:w}, ", $cc),
+            put!()
+        )
+    };
+}
+// Subtraction inverts the sense of carry compared with x86. Parity is
+// excluded when encoding. The operand snapshots survive consecutive CMOVs.
+macro_rules! conditions {
+    ($w:literal) => {
+        concat!(
+            select_cc!($w, "vs"),
+            select_cc!($w, "vc"),
+            select_cc!($w, "lo"),
+            select_cc!($w, "hs"),
+            select_cc!($w, "eq"),
+            select_cc!($w, "ne"),
+            select_cc!($w, "ls"),
+            select_cc!($w, "hi"),
+            select_cc!($w, "mi"),
+            select_cc!($w, "pl"),
+            select_cc!($w, "lt"),
+            select_cc!($w, "ge"),
+            select_cc!($w, "le"),
+            select_cc!($w, "gt")
+        )
+    };
+}
+macro_rules! read_lhs {
+    ($rhs:expr $(, $store:expr)?) => {
+        concat!(
+            row!(guard!(), "ldarb {pa:w}, [{addr}]", $rhs, "mov {pending}, {op}"
+                $(, concat!($store, "b {v:w}, [{addr}]"))?),
+            row!(guard!(1), "ldarh {pa:w}, [{addr}]", $rhs, "mov {pending}, {op}"
+                $(, concat!($store, "h {v:w}, [{addr}]"))?),
+            row!(guard!(3), "ldar {pa:w}, [{addr}]", $rhs, "mov {pending}, {op}"
+                $(, concat!($store, " {v:w}, [{addr}]"))?),
+            row!(guard!(7), "ldar {pa}, [{addr}]", $rhs, "mov {pending}, {op}"
+                $(, concat!($store, " {v}, [{addr}]"))?)
+        )
+    };
+}
+macro_rules! memory_rhs {
+    () => {
+        "ldr {pb}, [{regs}, {d}, lsl #3]"
+    };
+}
+
 #[inline(always)]
 pub(super) unsafe fn run(
     regs: &mut [u64; 16],
@@ -199,6 +261,32 @@ pub(super) unsafe fn run(
             alu!("x", concat!(guard!(7), "ldar {pb}, [{addr}]")),
             extend!("sxtb", "w"), extend!("sxth", "w"),
             extend!("sxtb", "x"), extend!("sxth", "x"),
+            // 64..69. CMP and TEST, register first operand.
+            compare!(rr!()), compare!(ri!()),
+            compare!(concat!(guard!(), "ldarb {pb:w}, [{addr}]")),
+            compare!(concat!(guard!(1), "ldarh {pb:w}, [{addr}]")),
+            compare!(concat!(guard!(3), "ldar {pb:w}, [{addr}]")),
+            compare!(concat!(guard!(7), "ldar {pb}, [{addr}]")),
+            // 70..89. Immediate stores and ordinary (unlocked) memory ALU.
+            row!(guard!(), "ldr {v:w}, [{op}, #16]", "stlrb {v:w}, [{addr}]"),
+            row!(guard!(1), "ldr {v:w}, [{op}, #16]", "stlrh {v:w}, [{addr}]"),
+            row!(guard!(3), "ldr {v:w}, [{op}, #16]", "stlr {v:w}, [{addr}]"),
+            row!(guard!(7), "ldr {v}, [{op}, #16]", "stlr {v}, [{addr}]"),
+            read_lhs!(ri!(), "add {v}, {pa}, {pb}\nstlr"),
+            read_lhs!(ri!(), "sub {v}, {pa}, {pb}\nstlr"),
+            read_lhs!(ri!()),
+            read_lhs!(memory_rhs!()),
+            // 90..95. Sign extension through 64 bits.
+            row!(guard!(), "ldarb {v:w}, [{addr}]", "sxtb {v:w}, {v:w}", put!()),
+            row!(guard!(1), "ldarh {v:w}, [{addr}]", "sxth {v:w}, {v:w}", put!()),
+            row!(guard!(), "ldarb {v:w}, [{addr}]", "sxtb {v}, {v:w}", put!()),
+            row!(guard!(1), "ldarh {v:w}, [{addr}]", "sxth {v}, {v:w}", put!()),
+            extend!("sxtw", "x"),
+            row!(guard!(3), "ldar {v:w}, [{addr}]", "sxtw {v}, {v:w}", put!()),
+            // 96..123. CMOV32 following a proved 32- or 64-bit comparison.
+            conditions!("w"), conditions!("x"),
+            // 124..127. Unlocked ADD with a register source.
+            read_lhs!(memory_rhs!(), "add {v}, {pa}, {pb}\nstlr"),
             "9:",
             regs = in(reg) regs.as_mut_ptr(),
             stream = inout(reg) tokens => _,
