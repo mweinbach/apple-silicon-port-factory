@@ -9,6 +9,16 @@ use super::*;
 mod guarded;
 use guarded::Guarded;
 
+// A byte count moves each cursor, so unaligned reloads are common.
+#[inline(always)]
+unsafe fn reload_word(ptr: u64) -> u64 {
+    if ptr & 7 == 0 {
+        unsafe { mem::load_acq_aligned(ptr as usize, 64) }
+    } else {
+        unsafe { mem::load_acq_misaligned(ptr as usize, 64) }
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct Witness {
     ip: u64,
@@ -335,11 +345,7 @@ impl Diamond {
             } else {
                 cpu.rset(lane.base, 64, ptr);
             }
-            let value = if ptr & 7 == 0 {
-                unsafe { mem::load_acq_aligned(ptr as usize, 64) }
-            } else {
-                unsafe { mem::load_acq_misaligned(ptr as usize, 64) }
-            };
+            let value = unsafe { reload_word(ptr) };
             // The 32-bit count write already cleared the high bytes. The count
             // is at most 63. AND CL,7 leaves a byte-width last write.
             cpu.gpr[1] = u64::from(count & 7);
@@ -398,8 +404,9 @@ impl Cycle {
         // Reserve a complete pass, including the most expensive arm at
         // each fork. Charge each Jcc only when its successor can run.
         let (mut steps, mut links, mut tail, mut left) = (0, 0, slot, 0);
+        let mut scratch = projected::Scratch::default();
         while budget - steps >= full + max_steps + u32::from(steps != 0) {
-            if unsafe { plan.execute(cpu, parts) }.is_none() {
+            if unsafe { plan.execute(cpu, parts, &mut scratch) }.is_none() {
                 break;
             }
             links += (parts.len() - 1) as u32 + u32::from(steps != 0);

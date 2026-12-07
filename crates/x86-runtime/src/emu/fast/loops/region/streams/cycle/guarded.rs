@@ -242,7 +242,7 @@ impl Emit {
             return Err(self.left);
         }
         let word = unsafe { mem::load_acq(table as usize, 32) };
-        unsafe { mem::store_rel(output as usize, 16, word) };
+        unsafe { emit_pair(output, word) };
         cpu.rset_mode(TRACK, self.word, 32, word);
         cpu.rset_mode(TRACK, 1, 32, word >> 16);
         // A zero count preserves the previous width and register value.
@@ -433,7 +433,7 @@ impl Guarded {
                 cpu.update_flags_sub(old, delta, 64);
                 return Err(stage.left);
             }
-            let word = unsafe { mem::load_acq(ptr as usize, 64) };
+            let word = unsafe { reload_word(ptr) };
             cpu.rset_mode(TRACK, 1, 8, u64::from(count & 7));
             cpu.rset_mode(TRACK, stage.source, 64, (word | 1) << (count & 7));
             if let Some(emit) = &stage.emit {

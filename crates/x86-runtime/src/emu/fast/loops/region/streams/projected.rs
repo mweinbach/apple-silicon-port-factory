@@ -12,6 +12,14 @@ const MAX: usize = 96;
 // access in bounds without a branch inside each projection.
 const SLOTS: usize = (FIRST + MAX).next_power_of_two();
 type Values = [u64; SLOTS];
+
+// One ledger per invocation, shared only by passes through the same
+// program. Each pass snapshots all inputs, leaves slot ZERO unchanged
+// and defines each temporary before any use, including on a guard exit.
+// Fixed-width passes never need to initialize this buffer.
+#[derive(Default)]
+pub(super) struct Scratch(Option<Values>);
+
 #[inline(always)]
 fn value(values: &Values, slot: u8) -> u64 {
     debug_assert!(usize::from(slot) < FIRST + MAX);
@@ -403,8 +411,29 @@ impl Program {
         unreachable!("a proved stream ends with a register comparison")
     }
 
+    #[inline(always)]
+    pub(super) unsafe fn execute(
+        &self,
+        cpu: &mut Cpu,
+        parts: &[&[FastOp]],
+        scratch: &mut Scratch,
+    ) -> Option<()> {
+        let values = scratch.0.get_or_insert_with(|| [0; SLOTS]);
+        if cpu.jx.lb_on != 0 {
+            unsafe { self.execute_inner::<true>(cpu, parts, values) }
+        } else {
+            unsafe { self.execute_inner::<false>(cpu, parts, values) }
+        }
+    }
+
     #[inline(never)]
-    pub(super) unsafe fn execute(&self, cpu: &mut Cpu, parts: &[&[FastOp]]) -> Option<()> {
+    unsafe fn execute_inner<const TRACK: bool>(
+        &self,
+        cpu: &mut Cpu,
+        parts: &[&[FastOp]],
+        values: &mut Values,
+    ) -> Option<()> {
+        debug_assert_eq!(values[ZERO as usize], 0);
         let table = cpu.gpr[self.table.base as usize].wrapping_add_signed(self.table.disp);
         if table & 3 != 0 || !is_valid_guest_range(table, 4 << (64 - self.table.shift)) {
             return None;
@@ -418,7 +447,6 @@ impl Program {
                 return None;
             }
         }
-        let mut values = [0; SLOTS];
         values[..16].copy_from_slice(&cpu.gpr);
         let mut writes = self.writes;
         let mut steps = self.steps.iter().enumerate();
@@ -432,24 +460,24 @@ impl Program {
                         mem::store_rel(
                             frame.wrapping_add(step.disp) as usize,
                             64,
-                            step.a.get(&values),
+                            step.a.get(values),
                         )
                     };
                     continue;
                 }
                 Kind::Lookup => {
-                    let p = table + 4 * (value(&values, step.a.slot) >> self.table.shift);
+                    let p = table + 4 * (value(values, step.a.slot) >> self.table.shift);
                     unsafe { mem::load_acq_aligned(p as usize, 32) }
                 }
                 Kind::Shift => {
-                    let amount = step.b.get(&values) & 63;
+                    let amount = step.b.get(values) & 63;
                     writes |= u16::from(amount != 0) << step.reg;
-                    step.a.get(&values) << amount
+                    step.a.get(values) << amount
                 }
-                Kind::Add => step.address(&values),
+                Kind::Add => step.address(values),
                 Kind::AddSave => {
                     let (_, save) = steps.next().expect("combined save");
-                    let p = step.address(&values);
+                    let p = step.address(values);
                     unsafe { mem::store_rel(frame.wrapping_add(save.disp) as usize, 64, p) };
                     p
                 }
@@ -461,7 +489,7 @@ impl Program {
                 | Kind::DecodeReloadAdvance
                 | Kind::Emit => {
                     let (n, emit, word) = if !matches!(step.kind, Kind::Emit) {
-                        let src = value(&values, step.a.slot);
+                        let src = value(values, step.a.slot);
                         let p = table + 4 * (src >> self.table.shift);
                         let row = unsafe { mem::load_acq_aligned(p as usize, 32) };
                         let amount = (row >> 16) & 63;
@@ -477,7 +505,7 @@ impl Program {
                                 mem::store_rel(
                                     frame.wrapping_add(save.disp) as usize,
                                     64,
-                                    save.a.get(&values),
+                                    save.a.get(values),
                                 )
                             };
                             let (idx, follow) = steps.next().expect("combined frame access");
@@ -485,20 +513,20 @@ impl Program {
                             if matches!(step.kind, Kind::DecodeSpillReload) {
                                 values[FIRST + idx] = unsafe { mem::load_acq(addr, 64) };
                             } else {
-                                unsafe { mem::store_rel(addr, 64, follow.a.get(&values)) };
+                                unsafe { mem::store_rel(addr, 64, follow.a.get(values)) };
                             }
                         }
                         let (n, emit) = steps.next().expect("combined output");
                         (n, emit, row)
                     } else {
-                        (i, step, value(&values, step.reg))
+                        (i, step, value(values, step.reg))
                     };
-                    let p = emit.address(&values);
+                    let p = emit.address(values);
                     if !is_valid_guest_range(p, 2) {
-                        unsafe { self.resume(cpu, parts, &values, n) };
+                        unsafe { self.resume(cpu, parts, values, n) };
                         return Some(());
                     }
-                    unsafe { mem::store_rel(p as usize, 16, word) };
+                    unsafe { emit_pair(p, word) };
                     if matches!(step.kind, Kind::DecodeAdvance | Kind::DecodeReloadAdvance) {
                         if matches!(step.kind, Kind::DecodeReloadAdvance) {
                             let (slot, reload) = steps.next().expect("combined reload");
@@ -507,7 +535,7 @@ impl Program {
                             };
                         }
                         let (slot, add) = steps.next().expect("combined advance");
-                        let addr = value(&values, add.a.slot).wrapping_add(word >> 24);
+                        let addr = value(values, add.a.slot).wrapping_add(word >> 24);
                         values[FIRST + slot] = addr;
                         if matches!(add.kind, Kind::AddSave) {
                             let (_, save) = steps.next().expect("combined pointer save");
@@ -521,10 +549,20 @@ impl Program {
             };
             values[FIRST + i] = value;
         }
-        while writes != 0 {
-            let i = writes.trailing_zeros() as usize;
-            cpu.rset(i as u8, 64, self.outputs[i].get(&values));
-            writes &= writes - 1;
+        if TRACK {
+            while writes != 0 {
+                let i = writes.trailing_zeros() as usize;
+                cpu.rset_mode(true, i as u8, 64, self.outputs[i].get(values));
+                writes &= writes - 1;
+            }
+        } else {
+            // All 16 outputs have a definition. An untouched register
+            // projects its own input. A zero-count 64-bit shift also
+            // projects the unchanged value. Only width tracking needs
+            // to distinguish those cases from actual register writes.
+            for (dst, field) in cpu.gpr.iter_mut().zip(&self.outputs) {
+                *dst = field.get(values);
+            }
         }
         Some(())
     }

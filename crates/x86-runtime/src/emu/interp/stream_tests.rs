@@ -364,8 +364,12 @@ fn projected_streams_keep_live_values_spills_and_effective_shift_counts_at_every
             init.rip = bc.index[slots[0]].ip;
             init.gpr[5] = base + 4400 + skew as u64;
             init.gpr[14] = base + if skew < 4 { 4 } else { 96 } + skew as u64;
-            init.jx.lb_on = u8::from(skew != 7);
-            check_cuts(&mut bc, &init, epoch, full, &mut data);
+            let saved = data;
+            for track in [0, 1] {
+                data = saved;
+                init.jx.lb_on = track;
+                check_cuts(&mut bc, &init, epoch, full, &mut data);
+            }
         }
     }
 }

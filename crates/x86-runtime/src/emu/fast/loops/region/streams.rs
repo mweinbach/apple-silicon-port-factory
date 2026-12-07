@@ -212,6 +212,17 @@ impl Recipe {
     }
 }
 
+// These two-byte outputs often straddle a natural boundary. Keep both
+// forms of mem::store_rel inline, with exactly one access at guest width.
+#[inline(always)]
+unsafe fn emit_pair(addr: u64, word: u64) {
+    if addr & 1 == 0 {
+        unsafe { mem::store_rel_aligned(addr as usize, 16, word) };
+    } else {
+        unsafe { mem::store_rel_misaligned(addr as usize, 16, word) };
+    }
+}
+
 enum Plan {
     Fixed(Recipe),
     Projected(projected::Program),
@@ -219,10 +230,15 @@ enum Plan {
 
 impl Plan {
     #[inline(always)]
-    unsafe fn execute(&self, cpu: &mut Cpu, parts: &[&[FastOp]]) -> Option<()> {
+    unsafe fn execute(
+        &self,
+        cpu: &mut Cpu,
+        parts: &[&[FastOp]],
+        scratch: &mut projected::Scratch,
+    ) -> Option<()> {
         unsafe {
             match self {
-                Self::Projected(program) => program.execute(cpu, parts),
+                Self::Projected(program) => program.execute(cpu, parts, scratch),
                 Self::Fixed(plan) => match plan.count {
                     1 => plan.execute::<1>(cpu),
                     2 => plan.execute::<2>(cpu),
@@ -388,7 +404,7 @@ impl Cache {
                 return Some(done);
             }
         }
-        unsafe { plan.execute(cpu, &parts[..=i])? };
+        unsafe { plan.execute(cpu, &parts[..=i], &mut projected::Scratch::default())? };
         // Plan::compile admitted only a fused register/immediate CMP or
         // TEST. All saved registers now hold their architected values.
         debug_assert!(matches!(test.kind, K_CMPJ_RR | K_CMPJ_RI));
