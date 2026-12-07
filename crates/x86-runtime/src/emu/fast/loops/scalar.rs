@@ -23,7 +23,7 @@ const _: () = assert!(BLK_MAX_INSNS == 32 && LAST < VECTOR_TAG);
 const MEMORY: u8 = 40;
 const LOAD: u8 = MEMORY + 2;
 
-// Bit 15 of a token selects a variant inside its row. It never contributes
+// Bit 7 of a token selects a variant inside its row. It never contributes
 // to the indirect branch address. Conditional writes are tracked by the
 // dispatcher itself, so a guard also returns their exact completed subset.
 const VARIANT: u8 = 128;
@@ -192,7 +192,7 @@ fn encode(op: &FastOp, compare: Comparison) -> Option<(u16, u16)> {
     if dst >= 16 || src >= 16 {
         return None;
     }
-    let token = u16::from_le_bytes([dst | (src << 4), id]);
+    let token = u16::from_le_bytes([id, dst | (src << 4)]);
     let mask = if !writes {
         0
     } else if op.w < 32 {
@@ -223,14 +223,14 @@ fn fuse_lookups(ops: &[FastOp], rows: &mut [u16]) {
         // Relative pointer table: LEA rB,[rip+disp]; MOVSXD rD,[rB+4*rI];
         // ADD rD,rB. LEA's variant has a spare source nibble. Do not
         // speculate a destination or consume the subsequent transfer.
-        if (*row >> 8) as u8 == (41 | VARIANT)
+        if *row as u8 == (41 | VARIANT)
             && (load.kind, load.w, load.x, load.base, load.disp)
                 == (K_MOVSX_RM, 64, (2 << 6) | 32, base.r0, 0)
             && load.index < 16
             && load.r0 != base.r0
             && (add.kind, add.w, add.x, add.r0, add.r1) == (K_ALU_RR, 64, A_ADD, load.r0, base.r0)
         {
-            *row |= 1 << 4;
+            *row |= 1 << 12;
         }
     }
     // The upper bits of a stream word index a table. The low byte of the
@@ -247,7 +247,7 @@ fn fuse_lookups(ops: &[FastOp], rows: &mut [u16]) {
             && load.base != 1
             && (left.kind, left.w, left.r0, left.x) == (K_SHIFT_RCL, 64, copy.r1, S_SHL)
         {
-            *row = u16::from_le_bytes([copy.r1 | (load.base << 4), 39 | VARIANT]);
+            *row = u16::from_le_bytes([39 | VARIANT, copy.r1 | (load.base << 4)]);
         }
     }
 }
@@ -311,9 +311,9 @@ pub(in crate::emu) fn prepare(
             // Stack rows have no second register. The first row names up to
             // fifteen further identical operations. Preserve every row for
             // exact restart if only the beginning of the span is accessible.
-            rows[n] &= !0xf0;
+            rows[n] &= !0xf000;
             if n != 0 && n - stack_start < 16 && block[n - 1].kind == pair[0].kind {
-                rows[stack_start] += 1 << 4;
+                rows[stack_start] += 1 << 12;
             } else {
                 stack_start = n;
             }

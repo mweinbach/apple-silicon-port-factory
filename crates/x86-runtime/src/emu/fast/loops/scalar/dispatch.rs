@@ -1,5 +1,6 @@
-//! The table shares no writable state. Rows start 128 bytes apart.
-//! The seven-bit selector cannot branch outside this function. Address
+//! The table shares no writable state. Its 128 rows start 128 bytes apart.
+//! On a 16 KiB boundary the seven-bit selector replaces exactly bits 7–13
+//! of the previous row address. It cannot branch outside this function. Address
 //! formation masks register indices and tests the absent-index marker.
 
 use super::*;
@@ -25,16 +26,16 @@ const _: () = {
 
 // Put a dispatch at the end of every row. The next indirect branch then
 // has a different PC for each current instruction. No address is stored in
-// the decoded stream, only a selector and two register numbers.
+// the decoded stream, only a selector and two register numbers. Only
+// this macro writes the table address after the initial alignment check.
 macro_rules! select {
     () => {
         concat!(
             "ldrh {tok:w}, [{stream}], #2\n",
-            "ubfx {target}, {tok}, #8, #7\n",
-            "and {d:w}, {tok:w}, #15\n",
-            "ubfx {s:w}, {tok:w}, #4, #4\n",
-            "add {target}, {table}, {target}, lsl #7\n",
-            "br {target}\n"
+            "bfi {table}, {tok}, #7, #7\n",
+            "ubfx {d:w}, {tok:w}, #8, #4\n",
+            "ubfx {s:w}, {tok:w}, #12, #4\n",
+            "br {table}\n"
         )
     };
 }
@@ -56,7 +57,7 @@ macro_rules! put {
 }
 macro_rules! put_integer {
     () => {
-        concat!("tbnz {tok:w}, #15, 40f\n", put!())
+        concat!("tbnz {tok:w}, #7, 40f\n", put!())
     };
 }
 macro_rules! rr {
@@ -137,7 +138,7 @@ macro_rules! cl {
         row!(
             "ldr {v}, [{regs}, {d}, lsl #3]",
             "ldr {tmp:w}, [{regs}, #8]",
-            "tbnz {tok:w}, #15, 6f",
+            "tbnz {tok:w}, #7, 6f",
             "mov {v:w}, {v:w}",
             "and {tmp:w}, {tmp:w}, #31",
             "cbz {tmp:w}, 5f",
@@ -163,7 +164,7 @@ macro_rules! extend {
     ($ins:literal, $w:literal) => {
         row!(
             "ldr {v}, [{regs}, {s}, lsl #3]",
-            "tbz {tok:w}, #15, 6f",
+            "tbz {tok:w}, #7, 6f",
             "lsr {v}, {v}, #8",
             "6:",
             concat!($ins, " {v:", $w, "}, {v:w}"),
@@ -253,7 +254,7 @@ macro_rules! select_cc {
             compare_cc!($w),
             "ldr {tmp}, [{regs}, {s}, lsl #3]",
             "ldr {v}, [{regs}, {d}, lsl #3]",
-            "tbnz {tok:w}, #15, 6f",
+            "tbnz {tok:w}, #7, 6f",
             concat!("csel {v:w}, {tmp:w}, {v:w}, ", $cc),
             "b 5f",
             "6:",
@@ -368,34 +369,36 @@ pub(super) unsafe fn run(
         core::arch::asm!(
             "adr {table}, 3f",
             "mov {written}, xzr",
+            // Decline the entire prefix if a linker lost the table alignment.
+            "tst {table}, #0x3fff", "b.ne 9f",
             select!(),
-            ".p2align 7",
+            ".p2align 14",
             "3:",
             alu!("w", rr!(), put_integer!()), unary!("w", put_integer!(), "", ""),
-            alu!("x", rr!(), put!()), unary!("x", put!(), "tbnz {tok:w}, #15, 70f", "tbnz {tok:w}, #15, 71f"),
+            alu!("x", rr!(), put!()), unary!("x", put!(), "tbnz {tok:w}, #7, 70f", "tbnz {tok:w}, #7, 71f"),
             alu!("w", ri!(), put_integer!()), row!("ldr {v:w}, [{op}, #16]", put_integer!()),
             alu!("x", ri!(), put!()),
-            row!("tbnz {tok:w}, #15, 60f", "ldr {v}, [{op}, #16]", put!()),
+            row!("tbnz {tok:w}, #7, 60f", "ldr {v}, [{op}, #16]", put!()),
             shifts!("w"), shifts!("x"), cl!("lsl"), cl!("lsr"), cl!("asr"),
             extend!("uxtb", "w"),
-            row!("tbnz {tok:w}, #15, 50f", "ldr {v}, [{regs}, {s}, lsl #3]", "uxth {v:w}, {v:w}", put!()),
-            row!("tbnz {tok:w}, #15, 30f"),
+            row!("tbnz {tok:w}, #7, 50f", "ldr {v}, [{regs}, {s}, lsl #3]", "uxth {v:w}, {v:w}", put!()),
+            row!("tbnz {tok:w}, #7, 30f"),
             row!(address!(), "mov {v:w}, {addr:w}", put!()),
-            row!("tbz {tok:w}, #15, 5f", "ldr {addr}, [{op}, #8]", "cbnz {s:w}, 83f", "b 8f",
+            row!("tbz {tok:w}, #7, 5f", "ldr {addr}, [{op}, #8]", "cbnz {s:w}, 83f", "b 8f",
                  "5:", address!(), "8: str {addr}, [{regs}, {d}, lsl #3]"),
             row!(guard!(), "ldarb {v:w}, [{addr}]", put!()),
             row!(ordered_load!(1, "h", "{v:w}"), put!()),
             row!(ordered_load!(3, "", "{v:w}"), put!()),
             row!(ordered_load!(7, "", "{v}"), put!()),
             row!("mov {target}, {tok}", guard!(), "ldr {v}, [{regs}, {d}, lsl #3]",
-                 "tbz {target:w}, #15, 6f", "lsr {v}, {v}, #8", "6: stlrb {v:w}, [{addr}]"),
+                 "tbz {target:w}, #7, 6f", "lsr {v}, {v}, #8", "6: stlrb {v:w}, [{addr}]"),
             row!(guard!(1), "ldr {v}, [{regs}, {d}, lsl #3]", "stlrh {v:w}, [{addr}]"),
             row!(guard!(3), "ldr {v}, [{regs}, {d}, lsl #3]", "stlr {v:w}, [{addr}]"),
             row!(guard!(7), "ldr {v}, [{regs}, {d}, lsl #3]", "stlr {v}, [{addr}]"),
             alu!("w", ordered_load!(3, "", "{pb:w}"), put!()),
             alu!("x", ordered_load!(7, "", "{pb}"), put!()),
             extend!("sxtb", "w"),
-            row!("tbnz {tok:w}, #15, 80f", "ldr {v}, [{regs}, {s}, lsl #3]", "sxth {v:w}, {v:w}", put!()),
+            row!("tbnz {tok:w}, #7, 80f", "ldr {v}, [{regs}, {s}, lsl #3]", "sxth {v:w}, {v:w}", put!()),
             extend!("sxtb", "x"), extend!("sxth", "x"),
             // 64..69. CMP and TEST, register first operand.
             compare!(rr!()), compare!(ri!()),
@@ -417,7 +420,7 @@ pub(super) unsafe fn run(
             row!(ordered_load!(1, "h", "{v:w}"), "sxth {v:w}, {v:w}", put!()),
             row!(guard!(), "ldarb {v:w}, [{addr}]", "sxtb {v}, {v:w}", put!()),
             row!(ordered_load!(1, "h", "{v:w}"), "sxth {v}, {v:w}", put!()),
-            row!("tbnz {tok:w}, #15, 61f", "ldr {v}, [{regs}, {s}, lsl #3]", "sxtw {v}, {v:w}", put!()),
+            row!("tbnz {tok:w}, #7, 61f", "ldr {v}, [{regs}, {s}, lsl #3]", "sxtw {v}, {v:w}", put!()),
             row!(ordered_load!(3, "", "{v:w}"), "sxtw {v}, {v:w}", put!()),
             // 96..123. CMOV following a proved CMP, SUB or TEST.
             conditions!(word), conditions!(general),
@@ -476,7 +479,7 @@ pub(super) unsafe fn run(
             "sub {left}, {left}, {s}", "add {op}, {op}, {s}, lsl #5",
             "64: ldr {v}, [{regs}, {d}, lsl #3]",
             "stlr {v}, [{addr}]", "str {addr}, [{regs}, #32]",
-            "ldrb {d:w}, [{stream}], #2", "and {d:w}, {d:w}, #15",
+            "ldrh {d:w}, [{stream}], #2", "ubfx {d:w}, {d:w}, #8, #4",
             "sub {addr}, {addr}, #8", "subs {s:w}, {s:w}, #1", "b.ne 64b",
             "63: ldr {v}, [{regs}, {d}, lsl #3]",
             "stlr {v}, [{addr}]", "b 62f",
@@ -488,7 +491,7 @@ pub(super) unsafe fn run(
             "sub {left}, {left}, {s}", "add {op}, {op}, {s}, lsl #5",
             "66: ldar {v}, [{addr}]", put!(),
             "add {addr}, {addr}, #8", "str {addr}, [{regs}, #32]",
-            "ldrb {d:w}, [{stream}], #2", "and {d:w}, {d:w}, #15",
+            "ldrh {d:w}, [{stream}], #2", "ubfx {d:w}, {d:w}, #8, #4",
             "subs {s:w}, {s:w}, #1", "b.ne 66b",
             "65: ldar {v}, [{addr}]",
             "add {addr}, {addr}, #8", put!(),

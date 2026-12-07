@@ -15,7 +15,7 @@ fn check(ops: &[FastOp], cpu: &Cpu, expected: usize, bytes: &mut [u64]) -> u8 {
     assert_eq!(done, expected);
     same(&actual, &reference);
     assert_eq!(bytes, result);
-    ((tokens[0] >> 8) & 127) as u8
+    (tokens[0] & 127) as u8
 }
 
 #[test]
@@ -105,7 +105,7 @@ fn scalar_stack_runs_preserve_each_slot_and_restart_at_all_lengths() {
             assert_eq!(scalar::count(tag), n);
             for (i, &token) in tokens[..n].iter().enumerate() {
                 let extra = if i % 16 == 0 { 15.min(n - i - 1) } else { 0 };
-                assert_eq!((token >> 4) & 15, extra as u16);
+                assert_eq!((token >> 12) & 15, extra as u16);
             }
             for track in [0, 1] {
                 cpu.jx.lb_on = track;
@@ -241,7 +241,7 @@ fn scalar_native_dispatch_covers_every_row_and_live_flag_producer() {
             ops[4].x = cc;
             let mut tokens = Box::default();
             scalar::prepare(&ops, &mut tokens, 0, ops.len()).unwrap();
-            visited |= 1 << (tokens[3] >> 8);
+            visited |= 1 << (tokens[3] as u8);
             for producer in [A_SUB, A_CMP, A_TEST] {
                 ops[0].x = producer;
                 for (a, b) in [
@@ -618,8 +618,8 @@ fn scalar_relative_offsets_preserve_the_base_guard_and_signed_sum() {
         let mut tokens = Box::default();
         let (tag, _) = scalar::prepare(&ops, &mut tokens, 0, ops.len()).unwrap();
         assert_eq!(scalar::count(tag), 5);
-        assert_eq!(tokens[1] >> 8, 41 | 128);
-        assert_eq!((tokens[1] >> 4) & 15, 1);
+        assert_eq!(tokens[1] as u8, 41 | 128);
+        assert_eq!((tokens[1] >> 12) & 15, 1);
         for offset in [0, 1, -5, i32::MIN, i32::MAX] {
             for align in 0..16 {
                 let base = ptr + align;
@@ -654,7 +654,7 @@ fn scalar_relative_offsets_preserve_the_base_guard_and_signed_sum() {
         }
         let mut tokens = Box::default();
         if scalar::prepare(&other, &mut tokens, 0, other.len()).is_some() {
-            assert_ne!(tokens[1] & !15, (169 << 8) | 16, "case {i}");
+            assert_ne!(tokens[1] & !0x0f00, (1 << 12) | (41 | 128), "case {i}");
         }
     }
 }
@@ -675,8 +675,8 @@ fn scalar_fused_table_shift_retains_pending_producer_and_runs_the_actual_accesse
     let mut tokens = Box::default();
     let (tag, _) = scalar::prepare(&ops, &mut tokens, 0, ops.len()).unwrap();
     assert_eq!(scalar::count(tag), 11);
-    assert_eq!(tokens[1] >> 8, 39 | 128);
-    assert_eq!(tokens[6] >> 8, 39 | 128);
+    assert_eq!(tokens[1] as u8, 39 | 128);
+    assert_eq!(tokens[6] as u8, 39 | 128);
     let mut words = [0u64; 10];
     let p = words.as_mut_ptr() as u64;
     for shift in [0u64, 1, 2, 7, 31, 32, 63, 64, 127, 128, 255] {
@@ -712,7 +712,7 @@ fn scalar_fused_table_shift_retains_pending_producer_and_runs_the_actual_accesse
             _ => other[4].w = 32,
         }
         scalar::prepare(&other, &mut tokens, 0, other.len()).unwrap();
-        assert_ne!(tokens[1] >> 8, 39 | 128);
+        assert_ne!(tokens[1] as u8, 39 | 128);
     }
 }
 
