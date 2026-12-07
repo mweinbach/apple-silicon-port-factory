@@ -783,6 +783,115 @@ fn scalar_cursor_refill_requires_the_exact_memory_and_register_dependencies() {
 }
 
 #[test]
+fn scalar_table_emit_preserves_aliased_words_and_retires_each_guard_once() {
+    let ops = assemble(|a| {
+        a.cmp(rax, rax).unwrap();
+        a.cmove(r12, r11).unwrap();
+        a.mov(rcx, r12).unwrap();
+        a.shr(rcx, 60).unwrap();
+        a.mov(edx, dword_ptr(r9 + rcx * 4)).unwrap();
+        a.mov(word_ptr(r10), dx).unwrap();
+        a.mov(ecx, edx).unwrap();
+        a.shr(ecx, 16).unwrap();
+        a.shl(r12, cl).unwrap();
+        a.adc(ebx, 1).unwrap();
+    });
+    let mut tokens = Box::default();
+    let (tag, _) = scalar::prepare(&ops, &mut tokens, 0, ops.len()).unwrap();
+    assert_eq!(scalar::count(tag), 9);
+    assert_eq!(tokens[2] as u8, 30 | 128);
+    let mut words = [0u64; 18];
+    let p = words.as_mut_ptr() as u64;
+    for count in [0u32, 1, 2, 7, 16, 31, 32, 63, 64, 127, 128, 255, 65535] {
+        for skew in 0..8 {
+            let src = p + 64 + skew;
+            for (table, out, done) in [
+                (src, p + skew, 9),
+                (src, src, 9),
+                (src, src + 1, 9),
+                (src, src + 2, 9), // overwrites both bytes supplying the shift
+                (src, 0, 5),
+                (src, u64::MAX, 5),
+                (src, (1 << 47) - 7, 5),
+                (0, src, 4),
+                (u64::MAX, src, 4),
+                ((1 << 47) - 7, src, 4),
+            ] {
+                for track in [0, 1] {
+                    for index in [0, 1, 7, 15] {
+                        let mut cpu = input();
+                        cpu.jx.lb_on = track;
+                        cpu.gpr[9] = table.wrapping_sub(4 * index);
+                        cpu.gpr[10] = out;
+                        cpu.gpr[11] = (index << 60) | 0x0a98_7654_3210_fedc;
+                        words.fill(0x6b11_abcd_affe_1234);
+                        unsafe {
+                            core::ptr::write_unaligned(src as *mut u32, (count << 16) | 0xbf29)
+                        };
+                        check(&ops, &cpu, done, &mut words);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn scalar_table_emit_requires_full_dependencies_and_bounds() {
+    let ops = assemble(|a| {
+        a.mov(rcx, r8).unwrap();
+        a.shr(rcx, 53).unwrap();
+        a.mov(esi, dword_ptr(r13 + rcx * 4)).unwrap();
+        a.mov(word_ptr(rdi), si).unwrap();
+        a.mov(ecx, esi).unwrap();
+        a.shr(ecx, 16).unwrap();
+        a.shl(r8, cl).unwrap();
+        a.adc(ebx, 1).unwrap();
+    });
+    let fused = |ops: &[FastOp]| {
+        let mut tokens = Box::default();
+        scalar::prepare(ops, &mut tokens, 0, ops.len()).is_some() && tokens[0] as u8 == 30 | 128
+    };
+    assert!(fused(&ops));
+    for n in 2..ops.len() {
+        assert!(!fused(&ops[..n]));
+    }
+    for edit in 0..23 {
+        let mut other = ops.clone();
+        match edit {
+            0 => other[0].w = 32,
+            1 => other[0].r0 = 2,
+            2 => other[1].imm = 0,
+            3 => other[1].x = S_SAR,
+            4 => other[2].index = 2,
+            5 => other[2].w = 64,
+            6 => other[2].base = 1,
+            7 => other[2].disp = 1,
+            8 => other[2].x = 1 << 6,
+            9 => other[3].w = 8,
+            10 => other[3].r1 = 3,
+            11 => other[3].base = 1,
+            12 => other[3].index = 7,
+            13 => other[3].disp = 3,
+            14 => other[4].r0 = 8,
+            15 => other[4].w = 64,
+            16 => other[4].r1 = 5,
+            17 => other[5].imm = 8,
+            18 => other[5].w = 64,
+            19 => other[6].x = S_SHR,
+            20 => other[6].r0 = 6,
+            21 => other[3].base = 6,
+            _ => {
+                other[2].r0 = 8;
+                other[3].r1 = 8;
+                other[4].r1 = 8;
+            }
+        }
+        assert!(!fused(&other), "edit={edit}");
+    }
+}
+
+#[test]
 fn scalar_fused_table_shift_retains_pending_producer_and_runs_the_actual_accesses() {
     let ops = assemble(|a| {
         a.add(r10, r11).unwrap();

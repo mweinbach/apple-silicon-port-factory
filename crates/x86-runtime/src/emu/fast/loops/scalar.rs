@@ -272,6 +272,33 @@ fn fuse_lookups(ops: &[FastOp], rows: &mut [u16]) {
             *row = u16::from_le_bytes([MEMORY | VARIANT, bytes | (old.base << 4)]);
         }
     }
+    // Index a table with the high bits of a stream. Publish the low word
+    // and use the upper half of the same read to advance the stream. The
+    // load may overlap the output, but neither address can use the new CL.
+    for (row, window) in rows.iter_mut().zip(ops.windows(7)) {
+        let [copy, right, load, store, count, high, left] = window else {
+            unreachable!()
+        };
+        let bits = copy.r1;
+        let word = load.r0;
+        if (copy.kind, copy.w, copy.r0) == (K_MOV_RR, 64, 1)
+            && bits != 1
+            && (right.kind, right.w, right.r0, right.x) == (K_SHIFT_RI, 64, 1, S_SHR)
+            && (load.kind, load.w, load.x, load.index, load.disp) == (K_MOV_RM, 32, 2 << 6, 1, 0)
+            && load.base != 1
+            && word != 1
+            && word != bits
+            && (store.kind, store.w, store.r1, store.index, store.disp)
+                == (K_MOV_MR, 16, word, RNONE, 0)
+            && store.base != 1
+            && store.base != word
+            && (count.kind, count.w, count.r0, count.r1) == (K_MOV_RR, 32, 1, word)
+            && (high.kind, high.w, high.r0, high.x, high.imm) == (K_SHIFT_RI, 32, 1, S_SHR, 16)
+            && (left.kind, left.w, left.r0, left.x) == (K_SHIFT_RCL, 64, bits, S_SHL)
+        {
+            *row = u16::from_le_bytes([30 | VARIANT, bits | (load.base << 4)]);
+        }
+    }
     // The upper bits of a stream word index a table. The low byte of the
     // returned word supplies CL for the shift, and the high byte is often
     // stored by the following instruction.

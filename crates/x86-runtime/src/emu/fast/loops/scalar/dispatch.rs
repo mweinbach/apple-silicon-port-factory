@@ -15,6 +15,7 @@ const _: () = {
     assert!(core::mem::offset_of!(FastOp, w) == 26);
     assert!(core::mem::offset_of!(FastOp, r0) == 27);
     assert!(core::mem::offset_of!(FastOp, r1) == 28);
+    assert!(core::mem::offset_of!(FastOp, base) == 29);
     assert!(core::mem::offset_of!(FastOp, index) == 30);
     assert!(core::mem::offset_of!(FastOp, x) == 31);
     assert!(RNONE == 16 && MEMORY == 40 && LOAD == 42);
@@ -377,6 +378,42 @@ macro_rules! refill {
     };
 }
 
+// A 32-bit table read supplies both the 16-bit store and shift count.
+// The two guards can retire two or three instructions. Preserve the
+// index in tok until both checks succeed. A zero effective count leaves
+// the second SHR's flags and the stream's original width intact.
+macro_rules! table_emit {
+    () => {
+        concat!(
+            "31: ldr {pa}, [{regs}, {d}, lsl #3]\nldr {pb}, [{op}, #48]\n",
+            "lsr {tok}, {pa}, {pb}\nldr {addr}, [{regs}, {s}, lsl #3]\n",
+            "add {addr}, {addr}, {tok}, lsl #2\nadd {pending}, {op}, #32\n",
+            "sub {tmp}, {addr}, #16, lsl #12\ncmp {tmp}, {limit}\nb.hi 38f\n",
+            "tst {addr}, #3\nb.ne 32f\nldar {s:w}, [{addr}]\nb 33f\n",
+            "32: ldr {s:w}, [{addr}]\ndmb ishld\n",
+            "33: ldrb {target:w}, [{op}, #91]\nand {target:w}, {target:w}, #15\n",
+            "ldrb {tmp:w}, [{op}, #125]\nand {tmp:w}, {tmp:w}, #15\n",
+            "ldr {addr}, [{regs}, {tmp}, lsl #3]\nstr {s}, [{regs}, {target}, lsl #3]\n",
+            "sub {tmp}, {addr}, #16, lsl #12\ncmp {tmp}, {limit}\nb.hi 37f\n",
+            "tbnz {addr}, #0, 34f\nstlrh {s:w}, [{addr}]\nb 35f\n",
+            "34: dmb ish\nstrh {s:w}, [{addr}]\n",
+            "35: lsr {v:w}, {s:w}, #16\nstr {v}, [{regs}, #8]\n",
+            "ands {pb}, {v}, #63\nb.eq 36f\n",
+            "add {pending}, {op}, #192\nlsl {v}, {pa}, {pb}\n",
+            put!(),
+            "\n",
+            record_write!(),
+            "\nb 39f\n",
+            "36: mov {pa}, {s}\nmov {pb}, #16\nadd {pending}, {op}, #160\n",
+            "39: add {stream}, {stream}, #12\nadd {op}, {op}, #224\n",
+            "subs {left}, {left}, #7\nb.eq 9f\n",
+            select!(),
+            "37: sub {left}, {left}, #1\n",
+            "38: str {tok}, [{regs}, #8]\nsub {left}, {left}, #2\nb 9f\n"
+        )
+    };
+}
+
 // MOV + SHR + indexed MOVZX + SHL. The guard precedes all four writes,
 // including the saved flag operands. A zero count leaves SHR's flags and
 // the stream register's original width live. The caller still charges all
@@ -445,7 +482,8 @@ pub(super) unsafe fn run(
             alu!("w", ri!(), put_integer!()), row!("ldr {v:w}, [{op}, #16]", put_integer!()),
             alu!("x", ri!(), put!()),
             row!("tbnz {tok:w}, #7, 60f", "ldr {v}, [{op}, #16]", put!()),
-            shifts!("w"), shifts!("x", "tbnz {tok:w}, #7, 89f"), cl!("lsl"), cl!("lsr"), cl!("asr"),
+            shifts!("w", "tbnz {tok:w}, #7, 31f"), shifts!("x", "tbnz {tok:w}, #7, 89f"),
+            cl!("lsl"), cl!("lsr"), cl!("asr"),
             extend!("uxtb", "w"),
             row!("tbnz {tok:w}, #7, 50f", "ldr {v}, [{regs}, {s}, lsl #3]", "uxth {v:w}, {v:w}", put!()),
             row!("tbnz {tok:w}, #7, 30f"),
@@ -495,6 +533,7 @@ pub(super) unsafe fn run(
             read_lhs!(memory_rhs!(), "add {v}, {pa}, {pb}\nstlr"),
             lookup_shift!(),
             refill!(),
+            table_emit!(),
             // Only the low byte or halfword is written. Retire any
             // conditional width attached to an older value of this GPR.
             "40: ldrb {tmp:w}, [{op}, #26]",
