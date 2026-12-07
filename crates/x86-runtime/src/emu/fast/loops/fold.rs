@@ -57,6 +57,7 @@ enum Node {
     Masked(Id, u32, u32),
     Constant(u64),
     Rotate(Id, u8),
+    Shr(Id, u8),
     Binary(Op, Id, Id),
 }
 
@@ -66,6 +67,7 @@ struct Formula {
     factor: Factor,
     scale_after: bool,
     rotate: u8,
+    rounding: Option<(u32, u8)>,
     mapping: Option<Mapping>,
 }
 
@@ -227,9 +229,11 @@ impl Graph {
                     }
                     return Some(self.push(Node::Offset(id, op.disp as u8)));
                 }
-                K_ALU_RI => {
+                K_ALU_RI if op.x != A_ADD => {
                     let id = self.read(op.r0)?;
-                    if !matches!(self.nodes[id], Node::Load(_, None)) {
+                    if !matches!(self.nodes[id], Node::Load(_, None))
+                        && !(self.width == 32 && op.x == A_AND)
+                    {
                         return None;
                     }
                     let imm = op.imm as u32;
@@ -249,6 +253,22 @@ impl Graph {
         }
         let (kind, a, b) = match op.kind {
             K_MOV_RR => return self.read(op.r1),
+            K_LEA if op.w == 32 && op.disp == 0 && op.index < 16 => {
+                let base = self.read(op.base)?;
+                let x = self.read(op.index)?;
+                let scale = self.push(Node::Constant(1 << (op.x >> 6)));
+                let term = self.push(Node::Binary(Op::Mul, x, scale));
+                (Op::Add, base, term)
+            }
+            K_ALU_RI if op.w == 32 && op.x == A_ADD => (
+                Op::Add,
+                self.read(op.r0)?,
+                self.push(Node::Constant(op.imm)),
+            ),
+            K_SHIFT_RI if op.w == 32 && op.x == S_SHR && (1..32).contains(&op.imm) => {
+                let x = self.read(op.r0)?;
+                return Some(self.push(Node::Shr(x, op.imm as u8)));
+            }
             K_ROT_RI if op.x <= 1 && (1..u64::from(op.w)).contains(&op.imm) => {
                 let x = self.read(op.r0)?;
                 let amount = if op.x == 0 {
@@ -286,6 +306,27 @@ impl Graph {
             ),
             _ => return None,
         };
+        if kind == Op::Sub && self.width == 32 {
+            // LEA can fold the next input into a scaled index before
+            // subtracting that same index. Preserve the modulo-32 sum.
+            if let Node::Binary(Op::Add, base, scaled) = self.nodes[a] {
+                if let Node::Binary(Op::Mul, x, c) = self.nodes[scaled] {
+                    if let (true, Node::Constant(k)) = (x == b, self.nodes[c]) {
+                        let factor = self.push(Node::Constant(k.wrapping_sub(1)));
+                        let product = self.push(Node::Binary(Op::Mul, x, factor));
+                        return Some(self.push(Node::Binary(Op::Add, base, product)));
+                    }
+                }
+            }
+            // For the *same* value v, clearing its low d bits equals
+            // (v >> d) << d. A different mask or source is not equivalent.
+            if let (Node::Masked(v, mask, 0), Node::Shr(x, d)) = (self.nodes[a], self.nodes[b]) {
+                if v == x && mask == (u32::MAX << d) {
+                    let factor = self.push(Node::Constant((1 << d) - 1));
+                    return Some(self.push(Node::Binary(Op::Mul, b, factor)));
+                }
+            }
+        }
         // (x << k) +/- x is a multiply modulo the accumulator width.
         if matches!(kind, Op::Add | Op::Sub) {
             if let Node::Binary(Op::Mul, x, c) = self.nodes[a] {
@@ -325,6 +366,20 @@ impl Graph {
     }
 
     fn peel(&self, id: Id, load: usize) -> Option<(Id, Formula)> {
+        let (id, rounding) = match self.nodes[id] {
+            Node::Shr(v, shift) => match self.nodes[v] {
+                Node::Binary(Op::Add, sum, bias)
+                    if matches!(self.nodes[bias], Node::Constant(_)) =>
+                {
+                    let Node::Constant(k) = self.nodes[bias] else {
+                        unreachable!()
+                    };
+                    (sum, Some((k as u32, shift)))
+                }
+                _ => (v, Some((0, shift))),
+            },
+            _ => (id, None),
+        };
         let after = self.scale(id);
         let mix = after.map_or(id, |(v, _)| v);
         let (mix, rotate) = match self.nodes[mix] {
@@ -334,6 +389,9 @@ impl Graph {
         let Node::Binary(op @ (Op::Xor | Op::Add), a, b) = self.nodes[mix] else {
             return None;
         };
+        if rounding.is_some() && (after.is_some() || rotate != 0 || op != Op::Add) {
+            return None;
+        }
         let (rest, mapping) = match (self.nodes[a], self.nodes[b]) {
             (Node::Load(k, map), _) if k == load => (b, map),
             (_, Node::Load(k, map)) if k == load => (a, map),
@@ -353,6 +411,7 @@ impl Graph {
                 factor,
                 scale_after: after.is_some(),
                 rotate,
+                rounding,
                 mapping,
             },
         ))
@@ -396,6 +455,7 @@ impl Graph {
             factor: Factor::Immediate(1),
             scale_after: false,
             rotate: 0,
+            rounding: None,
             mapping: None,
         })
     }
@@ -554,6 +614,14 @@ impl Fold {
 
     #[inline(always)]
     fn combine(&self, acc: u64, k: u64, words: impl Iterator<Item = u64>) -> u64 {
+        if let Some((bias, shift)) = self.formula.rounding {
+            return u64::from(words.fold(acc as u32, |v, x| {
+                v.wrapping_mul(k as u32)
+                    .wrapping_add(x as u32)
+                    .wrapping_add(bias)
+                    >> shift
+            }));
+        }
         if self.formula.rotate != 0 {
             let shift = u32::from(self.formula.rotate);
             let apply = |v: u64, x| match self.formula.op {

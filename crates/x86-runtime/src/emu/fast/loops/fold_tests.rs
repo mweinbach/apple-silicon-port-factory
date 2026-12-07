@@ -302,3 +302,88 @@ fn reassociate_strided_fields_without_dropping_or_reusing_inputs() {
         }
     }
 }
+
+fn rounded(shift: i32, bias: i32) -> Vec<FastOp> {
+    assemble(|a| {
+        let mut top = a.create_label();
+        a.set_label(&mut top).unwrap();
+        a.movzx(r8d, byte_ptr(rcx + rdx)).unwrap();
+        match shift {
+            1 => a.lea(r8d, ptr(r8 + rax * 2)),
+            2 => a.lea(r8d, ptr(r8 + rax * 4)),
+            _ => a.lea(r8d, ptr(r8 + rax * 8)),
+        }
+        .unwrap();
+        a.sub(r8d, eax).unwrap();
+        a.add(r8d, bias).unwrap();
+        a.mov(eax, r8d).unwrap();
+        a.shr(eax, shift).unwrap();
+        a.and(r8d, -1 << shift).unwrap();
+        a.sub(r8d, eax).unwrap();
+        a.movzx(eax, byte_ptr(rcx + rdx + 1)).unwrap();
+        a.add(eax, r8d).unwrap();
+        a.add(eax, bias).unwrap();
+        a.shr(eax, shift).unwrap();
+        a.add(rdx, 2).unwrap();
+        a.cmp(rdx, 256).unwrap();
+        a.jne(top).unwrap();
+    })
+}
+
+#[test]
+fn rounded_recurrence_preserves_intermediate_wrap_and_exact_shift() {
+    let mut bytes: [u8; 256] = core::array::from_fn(|i| (i * 193 + i / 9) as u8);
+    let mut cpu = input();
+    cpu.gpr[1] = bytes.as_ptr() as u64;
+    cpu.gpr[2] = 0;
+    for shift in 1..=3 {
+        for bias in [0, 1, 4, -1, -263, i32::MIN] {
+            let ops = rounded(shift, bias);
+            assert!(matches!(Kernel::compile(&ops), Some(Kernel::Fold(_))));
+            for start in [0, 1, 253, 0x8000_0021, 0x2492_4925, u64::MAX] {
+                cpu.gpr[0] = start;
+                for n in [0, 1, 2, 3, 7, 121, 197] {
+                    compare(&ops, &cpu, n, &mut bytes);
+                }
+            }
+        }
+    }
+    for shift in [1, 5, 16, 23, 31] {
+        let ops = assemble(|a| {
+            let mut top = a.create_label();
+            a.set_label(&mut top).unwrap();
+            a.imul_3(eax, eax, -0x3fff_fa19).unwrap();
+            a.movzx(r8d, byte_ptr(rcx + rdx)).unwrap();
+            a.add(eax, r8d).unwrap();
+            a.shr(eax, shift).unwrap();
+            a.inc(rdx).unwrap();
+            a.cmp(rdx, 256).unwrap();
+            a.jb(top).unwrap();
+        });
+        assert!(matches!(Kernel::compile(&ops), Some(Kernel::Fold(_))));
+        for n in [2, 17, 123, 267] {
+            compare(&ops, &cpu, n, &mut bytes);
+        }
+    }
+}
+
+#[test]
+fn rounded_recurrence_requires_matching_mask_sources_and_scales() {
+    let ops = rounded(3, 4);
+    for change in 0..10 {
+        let mut bad = ops.clone();
+        match change {
+            0 => bad[1].x = 2 << 6,
+            1 => bad[1].base = 1,
+            2 => bad[2].r1 = 2,
+            3 => bad[3].imm += 1,
+            4 => bad[4].r1 = 0,
+            5 => bad[5].imm = 2,
+            6 => bad[6].imm ^= 1,
+            7 => bad[6].r0 = 0,
+            8 => bad[7].x = A_ADD,
+            _ => bad[11].x = S_SAR,
+        }
+        assert!(Kernel::compile(&bad).is_none(), "change {change}");
+    }
+}
