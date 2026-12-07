@@ -46,8 +46,8 @@ head:
     add eax, dword ptr [rsp]
     jmp tail
     int3
-// Independent entry between source and destination. A memory operand
-// prevents region formation. The layout pass can still reorder hot code.
+// The small loop does not remove any work before the conditional backedge.
+// Its independent middle entry lets the layout pass reorder hot code.
 .seh_proc separate
 separate:
 .seh_endprologue
@@ -62,6 +62,56 @@ tail:
     movzx eax, al
     add rsp, 16
     ret
+"""
+
+
+# Each low byte occurs 4,096 times. The sum of the unaligned words is
+# 4,096 * (256 * 256 + sum(range(256))). Half the trips take each arm.
+# The trailing traps leave a full bounded decode window in immutable text.
+GUARDED = """    sub rsp, 32
+    lea r10, [rsp + 1]
+    xor eax, eax
+    xor r8d, r8d
+    mov ecx, 1048576
+    jmp header
+    int3
+header:
+    movzx edx, cl
+    add edx, 256
+    jc bad
+publish:
+    mov dword ptr [r10], edx
+    jmp consume
+    int3
+consume:
+    add eax, dword ptr [r10]
+    jmp classify
+    int3
+classify:
+    test byte ptr [r10], 1
+    je even
+    add r8d, 1
+    jmp decrement
+    int3
+even:
+    add r8d, 2
+    jmp decrement
+    int3
+decrement:
+    sub ecx, 1
+    jne header
+    cmp r8d, 1572864
+    jne bad
+    cmp eax, 402128896
+    jne bad
+    xor eax, eax
+    add rsp, 32
+    ret
+bad:
+    mov eax, 1
+    add rsp, 32
+    ret
+    .fill 512, 1, 0xcc
 """
 
 
@@ -228,6 +278,7 @@ def build(folder: Path, name: str, body: str, *libraries: str) -> None:
 def generate(out_dir: Path) -> None:
     build(out_dir / "regions", "optbench", LOOP + "".join(map(region_case, range(12000))))
     build(out_dir / "layout", "layout", LAYOUT)
+    build(out_dir / "guarded", "guarded", GUARDED)
     build(out_dir / "backend", "backend", BACKEND)
     build(out_dir / "interpreter", "registers", INTERPRETER)
     build(out_dir / "interpreter", "exit", EXIT_PROCESS, "-lkernel32")

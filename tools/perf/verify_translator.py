@@ -63,6 +63,10 @@ def replay(runner: Path, guest: Path, folder: Path, mode: int, mask: int, steps:
         require(re.search(r"\b[1-9]\d* joined edges", pre), f"{folder}: no region formed")
     if mode and guest.stem == "layout":
         require("1 additional adjacent targets" in pre, f"{folder}: no layout change")
+    if mode and guest.stem == "guarded":
+        joined = re.search(r"\b(\d+) joined edges", pre)
+        require(joined and int(joined[1]) >= 6, f"{folder}: missing guarded joins")
+        require(re.search(r"\b[1-9]\d* branches resolved", pre), f"{folder}: carry still dynamic")
 
     # Fail mode terminates on fallback. Report mode separately proves the counters.
     for strict in ("fail", "report"):
@@ -190,6 +194,7 @@ def main() -> None:
     generate(root)
     results = {}
     for case, name, steps in (("layout", "layout", 40_000_009),
+                              ("guarded", "guarded", 13_631_501),
                               ("regions", "optbench", 90_000_006),
                               ("backend", "backend", 5_000_046)):
         for mode, mask in [(0, 0), (1, 0), (1, 13), (1, 15)]:
