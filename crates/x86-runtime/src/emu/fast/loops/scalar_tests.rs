@@ -5,8 +5,14 @@ fn check(ops: &[FastOp], cpu: &Cpu, expected: usize, bytes: &mut [u64]) -> u8 {
     let (tag, mask) = scalar::prepare(ops, &mut tokens, 0, ops.len()).unwrap();
     let mut reference = cpu.clone();
     let saved = bytes.to_vec();
-    for op in &ops[..expected] {
-        assert!(matches!(unsafe { exec(&mut reference, op) }, Fx::Done));
+    for (i, op) in ops[..expected].iter().enumerate() {
+        let result = unsafe { exec(&mut reference, op) };
+        assert!(
+            matches!(result, Fx::Done)
+                || (matches!(result, Fx::FuseJcc)
+                    && i + 1 == expected
+                    && ops[expected].kind == K_JCC)
+        );
     }
     let result = bytes.to_vec();
     bytes.copy_from_slice(&saved);
@@ -835,6 +841,147 @@ fn scalar_cursor_refill_requires_the_exact_memory_and_register_dependencies() {
             }
         }
         assert!(!fused(&other), "edit={edit}");
+    }
+}
+
+fn byte_stream_ops(branch: bool) -> Vec<FastOp> {
+    assemble(|a| {
+        a.cmp(edi, 0).unwrap();
+        a.movzx(eax, byte_ptr(rsi)).unwrap();
+        a.mov(ecx, edx).unwrap();
+        a.shl(eax, cl).unwrap();
+        a.add(eax, r13d).unwrap();
+        a.movzx(r13d, byte_ptr(rsi + 1)).unwrap();
+        a.lea(ecx, ptr(rdx + 8)).unwrap();
+        a.shl(r13d, cl).unwrap();
+        a.add(rsi, 2).unwrap();
+        a.add(r13d, eax).unwrap();
+        a.or(edx, 16).unwrap();
+        a.mov(r8d, r13d).unwrap();
+        a.and(r8d, r14d).unwrap();
+        a.movzx(ecx, byte_ptr(rbx + r8 * 4 + 1)).unwrap();
+        a.shr(r13d, cl).unwrap();
+        a.lea(rax, ptr(rbx + r8 * 4)).unwrap();
+        a.sub(edx, ecx).unwrap();
+        a.movzx(ecx, byte_ptr(rbx + r8 * 4)).unwrap();
+        a.test(cl, cl).unwrap();
+        if branch {
+            a.je(BASE).unwrap();
+        } else {
+            a.adc(edi, 1).unwrap();
+        }
+    })
+}
+
+#[test]
+fn scalar_byte_stream_keeps_both_adds_live_and_reads_the_current_table() {
+    let mut data = [0u64; 20];
+    let start = data.as_mut_ptr() as u64;
+    for branch in [false, true] {
+        let ops = byte_stream_ops(branch);
+        let mut tokens = Box::default();
+        let (tag, _) = scalar::prepare(&ops, &mut tokens, 0, ops.len()).unwrap();
+        assert_eq!(scalar::count(tag), 19);
+        assert_eq!(tokens[1] as u8, 70 | 128);
+        assert_eq!(tokens[11] as u8, 66 | 128);
+        // Use a flag-consuming continuation. The following OR in the
+        // combined block proves the earlier flags dead at this cut.
+        let mut pair = ops[..11].to_vec();
+        pair[10] = assemble(|a| a.adc(edi, 1).unwrap())[0];
+        for track in [0, 1] {
+            for n in 0..=255u64 {
+                let mut cpu = input();
+                cpu.jx.lb_on = track;
+                cpu.gpr[2] = 0x8822_1188_ffff_ff00 | n;
+                cpu.gpr[3] = start + 1 + (n & 7);
+                cpu.gpr[6] = start + 120 + (n & 15);
+                cpu.gpr[13] = 0xdabc_7712_ff00_00feu64.rotate_left(n as u32);
+                cpu.gpr[14] = 0xabba_eec1_0000_000f;
+                // Change both inputs on every visit, including zero-length
+                // and modulo-32 shifts and both signs of the tested tag.
+                data.fill(u64::from_le_bytes([n as u8; 8]));
+                data[15..].fill((!n).wrapping_mul(0x7f30_c871_9add_e187));
+                check(&pair, &cpu, 10, &mut data);
+                check(&ops, &cpu, 19, &mut data);
+                check(&ops[11..], &cpu, 8, &mut data);
+            }
+        }
+    }
+}
+
+#[test]
+fn scalar_byte_stream_declines_before_either_read_and_keeps_previous_flags() {
+    let ops = byte_stream_ops(true);
+    let mut data = [0xcc33_fbee_00ff_7110u64; 2];
+    let start = data.as_mut_ptr() as u64;
+    for bad in [0, 0xffff, (1u64 << 47) - 8, (1u64 << 47) - 1, u64::MAX] {
+        for track in [0, 1] {
+            let mut cpu = input();
+            cpu.jx.lb_on = track;
+            cpu.gpr[14] = 0;
+            cpu.gpr[6] = bad;
+            cpu.gpr[3] = start;
+            check(&ops, &cpu, 1, &mut data);
+            cpu.gpr[6] = start;
+            cpu.gpr[3] = bad;
+            check(&ops, &cpu, 11, &mut data);
+        }
+    }
+}
+
+#[test]
+fn scalar_byte_stream_requires_the_complete_address_and_operation_chain() {
+    let ops = byte_stream_ops(true);
+    for (start, n, token) in [(1, 9, 70 | 128), (11, 8, 66 | 128)] {
+        let fused = |slice: &[FastOp]| {
+            let mut tokens = Box::default();
+            scalar::prepare(slice, &mut tokens, 0, slice.len()).is_some()
+                && tokens[0] as u8 == token
+        };
+        let window = &ops[start..];
+        assert!(fused(window));
+        for len in 2..=n {
+            assert!(!fused(&window[..len]));
+        }
+        for i in 0..n {
+            let mut other = window.to_vec();
+            other[i].kind = K_NOP;
+            assert!(!fused(&other), "start={start} op={i}");
+        }
+    }
+    for edit in 0..16 {
+        let mut other = ops.clone();
+        match edit {
+            0 => other[1].index = 3,
+            1 => other[3].x = S_SHR,
+            2 => other[4].r1 = 12,
+            3 => other[5].disp = -1,
+            4 => other[6].disp = 9,
+            5 => other[8].imm = 1,
+            6 => other[9].w = 64,
+            7 => {
+                other[2].r1 = 6;
+                other[6].base = 6;
+            }
+            8 => other[12].r1 = 13,
+            9 => other[13].x = (1 << 6) | 8,
+            10 => other[13].disp = 0,
+            11 => other[14].x = S_SAR,
+            12 => other[15].r0 = 2,
+            13 => other[16].r1 = 4,
+            14 => other[17].base = 7,
+            15 => other[18].w = 32,
+            _ => unreachable!(),
+        }
+        let mut tokens = Box::default();
+        if scalar::prepare(&other, &mut tokens, 0, other.len()).is_some() {
+            let (i, token) = if edit < 8 {
+                (1, 70 | 128)
+            } else {
+                (11, 66 | 128)
+            };
+            assert_ne!(tokens[i] as u8, token, "edit={edit}");
+        }
     }
 }
 

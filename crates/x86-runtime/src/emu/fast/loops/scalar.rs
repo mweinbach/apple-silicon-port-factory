@@ -8,6 +8,7 @@ use crate::emu::block_cache::zeroed_slice;
 
 mod chain;
 mod dispatch;
+mod lookups;
 mod pending;
 pub(in crate::emu) use chain::{prepare_edges, run_chain};
 use pending::Pending;
@@ -245,124 +246,6 @@ fn size(w: u8) -> Option<u8> {
     }
 }
 
-// Fuse only already encodable rows. The original token stream remains
-// available to track completed writes, including on a declined lookup.
-fn fuse_lookups(ops: &[FastOp], rows: &mut [u16]) {
-    // Extract a variable-width field with a negated bit position. CL is
-    // overwritten by the width. Both shifted registers remain observable.
-    for (row, window) in rows.iter_mut().zip(ops.windows(9)) {
-        let [pos, neg, bits, right, ones, width, left, invert, keep] = window else {
-            unreachable!()
-        };
-        let (temp, mask) = (bits.r0, ones.r0);
-        if (pos.kind, pos.w, pos.r0) == (K_MOV_RR, 32, 1)
-            && (neg.kind, neg.w, neg.r0) == (K_NEG_R, 8, 1)
-            && (bits.kind, bits.w) == (K_MOV_RR, 64)
-            && bits.r1 != 1
-            && temp != 1
-            && mask != 1
-            && temp != mask
-            && (right.kind, right.w, right.r0, right.x) == (K_SHIFT_RCL, 64, temp, S_SHR)
-            && (ones.kind, ones.w, ones.imm) == (K_MOV_RI, 64, u64::MAX)
-            && (width.kind, width.w, width.r0) == (K_MOV_RR, 32, 1)
-            && ![1, temp, mask].contains(&width.r1)
-            && (left.kind, left.w, left.r0, left.x) == (K_SHIFT_RCL, 64, mask, S_SHL)
-            && (invert.kind, invert.w, invert.r0) == (K_NOT_R, 64, mask)
-            && (keep.kind, keep.w, keep.r0, keep.r1, keep.x) == (K_ALU_RR, 64, mask, temp, A_AND)
-        {
-            *row = u16::from_le_bytes([90 | VARIANT, pos.r1 | (bits.r1 << 4)]);
-        }
-    }
-    for (row, window) in rows.iter_mut().zip(ops.windows(3)) {
-        let [base, load, add] = window else {
-            unreachable!()
-        };
-        // Relative pointer table: LEA rB,[rip+disp]; MOVSXD rD,[rB+4*rI];
-        // ADD rD,rB. LEA's variant has a spare source nibble. Do not
-        // speculate a destination or consume the subsequent transfer.
-        if *row as u8 == (41 | VARIANT)
-            && (load.kind, load.w, load.x, load.base, load.disp)
-                == (K_MOVSX_RM, 64, (2 << 6) | 32, base.r0, 0)
-            && load.index < 16
-            && load.r0 != base.r0
-            && (add.kind, add.w, add.x, add.r0, add.r1) == (K_ALU_RR, 64, A_ADD, load.r0, base.r0)
-        {
-            *row |= 1 << 12;
-        }
-    }
-    // Convert a bit count to bytes, retreat and publish a memory cursor,
-    // reload the bit reservoir and realign it by the remaining low bits.
-    for (row, window) in rows.iter_mut().zip(ops.windows(9)) {
-        let [copy, shr, old, sub, save, load, set, mask, shift] = window else {
-            unreachable!()
-        };
-        let (bytes, ptr, out) = (copy.r0, old.r0, load.r0);
-        if (copy.kind, copy.w, copy.r1) == (K_MOV_RR, 32, 1)
-            && (shr.kind, shr.w, shr.r0, shr.x, shr.imm) == (K_SHIFT_RI, 32, bytes, S_SHR, 3)
-            && (old.kind, old.w, old.index) == (K_MOV_RM, 64, RNONE)
-            && old.base < RNONE
-            && ![bytes, ptr].contains(&old.base)
-            && bytes != ptr
-            && ![bytes, ptr, out].contains(&1)
-            && (sub.kind, sub.w, sub.r0, sub.r1, sub.x) == (K_ALU_RR, 64, ptr, bytes, A_SUB)
-            && (save.kind, save.w, save.r1, save.base, save.index, save.disp)
-                == (K_MOV_MR, 64, ptr, old.base, RNONE, old.disp)
-            && (load.kind, load.w, load.base, load.index, load.disp)
-                == (K_MOV_RM, 64, ptr, RNONE, 0)
-            && (set.kind, set.w, set.r0, set.x, set.imm) == (K_ALU_RI, 64, out, A_OR, 1)
-            && (mask.kind, mask.w, mask.r0, mask.x, mask.imm) == (K_ALU_RI, 8, 1, A_AND, 7)
-            && (shift.kind, shift.w, shift.r0, shift.x) == (K_SHIFT_RCL, 64, out, S_SHL)
-        {
-            *row = u16::from_le_bytes([MEMORY | VARIANT, bytes | (old.base << 4)]);
-        }
-    }
-    // Index a table with the high bits of a stream. Publish the low word
-    // and use the upper half of the same read to advance the stream. The
-    // load may overlap the output, but neither address can use the new CL.
-    for (row, window) in rows.iter_mut().zip(ops.windows(7)) {
-        let [copy, right, load, store, count, high, left] = window else {
-            unreachable!()
-        };
-        let bits = copy.r1;
-        let word = load.r0;
-        if (copy.kind, copy.w, copy.r0) == (K_MOV_RR, 64, 1)
-            && bits != 1
-            && (right.kind, right.w, right.r0, right.x) == (K_SHIFT_RI, 64, 1, S_SHR)
-            && (load.kind, load.w, load.x, load.index, load.disp) == (K_MOV_RM, 32, 2 << 6, 1, 0)
-            && load.base < RNONE
-            && load.base != 1
-            && word != 1
-            && word != bits
-            && (store.kind, store.w, store.r1, store.index, store.disp)
-                == (K_MOV_MR, 16, word, RNONE, 0)
-            && store.base != 1
-            && store.base != word
-            && (count.kind, count.w, count.r0, count.r1) == (K_MOV_RR, 32, 1, word)
-            && (high.kind, high.w, high.r0, high.x, high.imm) == (K_SHIFT_RI, 32, 1, S_SHR, 16)
-            && (left.kind, left.w, left.r0, left.x) == (K_SHIFT_RCL, 64, bits, S_SHL)
-        {
-            *row = u16::from_le_bytes([30 | VARIANT, bits | (load.base << 4)]);
-        }
-    }
-    // The upper bits of a stream word index a table. The low byte of the
-    // returned word supplies CL for the shift, and the high byte is often
-    // stored by the following instruction.
-    for (row, window) in rows.iter_mut().zip(ops.windows(4)) {
-        let [copy, right, load, left] = window else {
-            unreachable!()
-        };
-        if (copy.kind, copy.w, copy.r0) == (K_MOV_RR, 64, 1)
-            && copy.r1 != 1
-            && (right.kind, right.w, right.r0, right.x) == (K_SHIFT_RI, 64, 1, S_SHR)
-            && (load.kind, load.r0, load.x, load.index) == (K_MOVZX_RM, 1, (1 << 6) | 16, 1)
-            && load.base != 1
-            && (left.kind, left.w, left.r0, left.x) == (K_SHIFT_RCL, 64, copy.r1, S_SHL)
-        {
-            *row = u16::from_le_bytes([39 | VARIANT, copy.r1 | (load.base << 4)]);
-        }
-    }
-}
-
 fn kills_flags(op: &FastOp) -> bool {
     matches!(op.kind, K_CMPJ_RR | K_CMPJ_RI | K_NEG_R)
         || op.kind == K_SHIFT_RI && op.imm != 0
@@ -417,7 +300,7 @@ pub(in crate::emu) fn prepare(
     if n == 0 || (n < 4 && !complete) {
         return None;
     }
-    fuse_lookups(&block[..n], &mut rows[..n]);
+    lookups::fuse(&block[..n], &mut rows[..n]);
     if tokens.is_empty() {
         // SAFETY: every bit pattern of u16 is valid. Shared with the
         // register-only interpreter, never allocated for compiled blocks.
