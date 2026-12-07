@@ -35,6 +35,7 @@ mod lanes;
 mod mapped;
 mod masks;
 mod nodes;
+mod normalize;
 mod packed;
 pub(in crate::emu) use packed::prefix;
 mod predicate;
@@ -252,6 +253,7 @@ kernels! {
     Advance(control::Advance) => ADVANCE("advance");
     Records(records::Records) => RECORDS("records") heap;
     Indirect(indirect::Indirect) => INDIRECT("indirect") heap;
+    Normalize(normalize::Normalize) => NORMALIZE("normalize") heap;
     Scatter(scatter::Scatter) => SCATTER("scatter");
     Extrema(scatter::Extrema) => EXTREMA("extrema");
     Ring(indexed::Ring) => RING("ring");

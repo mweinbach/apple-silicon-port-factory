@@ -120,6 +120,49 @@ fn seed(sb: &mut Sandbox, insns: &[Instruction], rva: u32, trial: usize) -> Cpu 
     cpu
 }
 
+// Decode the affine update used by the admitted counted loops. Never
+// read guest memory while preparing trial inputs.
+fn step_delta(init: &Cpu, step: &Instruction) -> Option<u64> {
+    match step.mnemonic() {
+        Mnemonic::Inc => Some(1),
+        Mnemonic::Lea => Some(step.memory_displacement64()),
+        Mnemonic::Add if !matches!(step.op1_kind(), OpKind::Memory | OpKind::Register) => {
+            Some(unsafe { init.read_op(step, 1, 64) })
+        }
+        _ => None,
+    }
+}
+
+// Random 32-bit keys usually put the first secondary load outside the
+// sandbox. Seed repeated small keys at the actual record addresses. The
+// generic interpreter checks all subsequent accesses, including any keys
+// overwritten by a previous iteration.
+fn seed_normalize(
+    sb: &mut Sandbox,
+    code: &[Instruction],
+    init: &Cpu,
+    trips: u32,
+    trial: usize,
+) -> Option<()> {
+    let [load, .., step, _, _] = code else {
+        return None;
+    };
+    let delta = step_delta(init, step)?;
+    let reg = step.op0_register();
+    let mut cursor = init.clone();
+    for i in 0..trips {
+        let slot = eff_addr_at_next_ip(&cursor, load);
+        if !sb.contains(slot, 4) {
+            return None;
+        }
+        let key = (i.wrapping_mul(5).wrapping_add(trial as u32)) % 13;
+        let start = (slot - sb.base) as usize;
+        sb.snapshot[start..start + 4].copy_from_slice(&key.to_le_bytes());
+        cursor.set_reg(reg, cursor.get_reg(reg).wrapping_add(delta));
+    }
+    Some(())
+}
+
 // Populate pointer slots using the original addressing instructions.
 // The generic interpreter still validates every effective store address,
 // including any table entries overwritten by an earlier iteration.
@@ -140,14 +183,7 @@ fn seed_indirect(
     let store = body.iter().position(|i| i.op0_kind() == OpKind::Memory)?;
     let step = &body[update];
     let reg = step.op0_register();
-    let delta = match step.mnemonic() {
-        Mnemonic::Inc => 1,
-        Mnemonic::Lea => step.memory_displacement64(),
-        Mnemonic::Add if !matches!(step.op1_kind(), OpKind::Memory | OpKind::Register) => unsafe {
-            init.read_op(step, 1, 64)
-        },
-        _ => return None,
-    };
+    let delta = step_delta(init, step)?;
     let mut prev = None;
     for i in 0..u64::from(trips) {
         let slot = eff_addr_at_next_ip(&cursor, load);
@@ -382,6 +418,8 @@ pub(super) fn verify(
                 let _ = seed_probe(sb, &insns, &mut init, length, trial % 4);
             } else if name == "indirect" {
                 let _ = seed_indirect(sb, &insns, &init, limit, (trial % 4) as u64);
+            } else if name == "normalize" {
+                let _ = seed_normalize(sb, &insns, &init, limit, trial);
             }
             // A VEX write must also clear corresponding upper ZMM bits. Seed
             // the separate thread-local register bank for both executions.

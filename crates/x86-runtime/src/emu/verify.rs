@@ -2268,6 +2268,45 @@ mod tests {
     }
 
     #[test]
+    fn verify_indexed_records_checks_more_than_the_first_lookup() {
+        use iced_x86::code_asm::*;
+        let mut a = CodeAssembler::new(64).unwrap();
+        let mut again = a.create_label();
+        a.set_label(&mut again).unwrap();
+        a.mov(ebx, dword_ptr(rdi + rsi * 8 + 5)).unwrap();
+        a.movzx(edx, word_ptr(r8 + rbx * 2 + 1)).unwrap();
+        a.lea(ecx, ptr(rdx + 1)).unwrap();
+        a.mov(word_ptr(r8 + rbx * 2 + 1), cx).unwrap();
+        a.bsr(eax, edx).unwrap();
+        a.mov(ecx, r11d).unwrap();
+        a.sub(ecx, eax).unwrap();
+        a.mov(byte_ptr(rdi + rsi * 8 + 4), cl).unwrap();
+        a.shl(edx, cl).unwrap();
+        a.sub(edx, r12d).unwrap();
+        a.mov(word_ptr(rdi + rsi * 8 + 1), dx).unwrap();
+        a.movzx(ecx, byte_ptr(r9 + rbx)).unwrap();
+        a.mov(byte_ptr(rdi + rsi * 8 + 3), cl).unwrap();
+        a.mov(ecx, dword_ptr(r10 + rbx * 4)).unwrap();
+        a.mov(dword_ptr(rdi + rsi * 8 + 5), ecx).unwrap();
+        a.inc(rsi).unwrap();
+        a.cmp(rsi, r13).unwrap();
+        a.jne(again).unwrap();
+        a.ret().unwrap();
+        let code = a.assemble(0x1000).unwrap();
+        let mapped = MappedPe::from_bytes("records.dll", &synth_pe(&code)).unwrap();
+        let cfg = VerifyConfig {
+            interp_loops_only: true, trials: 16, threads: 1,
+            rva_filter: Some((0x1000, 0x1000 + code.len() as u32)),
+            ..VerifyConfig::default()
+        };
+        let rep = verify_mapped_pe(&mapped, &cfg).unwrap();
+        assert_eq!(rep.total_critical_mismatches(), 0, "{rep:?}");
+        assert_eq!(rep.loops.trials_by_family.get("normalize"), Some(&16), "{rep:?}");
+        assert_eq!(rep.loops.multi_trip_trials, 12);
+        assert_eq!(rep.loops.iterations, 4 * (1 + 7 + 17 + 33));
+    }
+
+    #[test]
     fn bounded_poll_checks_the_real_load_without_changing_native_exclusions() {
         let code = [
             0xf3, 0x90,             // pause

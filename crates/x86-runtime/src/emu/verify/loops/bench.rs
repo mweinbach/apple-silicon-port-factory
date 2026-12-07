@@ -139,21 +139,28 @@ fn prepare(sb: &mut Sandbox, code: &[Instruction], rva: u32, family: &str) -> Op
             },
         );
     } else if test.mnemonic() == Mnemonic::Cmp && test.op0_kind() == OpKind::Register {
-        let r = test.op0_register();
-        let update = body.iter().find(|op| {
-            op.op0_register() == r
-                && matches!(op.mnemonic(), Mnemonic::Inc | Mnemonic::Add | Mnemonic::Lea)
-        })?;
-        let delta = match update.mnemonic() {
-            Mnemonic::Inc => 1,
-            Mnemonic::Lea => update.memory_displacement64(),
-            Mnemonic::Add if !matches!(update.op1_kind(), OpKind::Memory | OpKind::Register) => unsafe {
-                init.read_op(update, 1, 64)
-            },
-            _ => return None,
+        // Either CMP operand may be the updated cursor. Only reverse a
+        // register pair. Keep the original predicate for the exit check.
+        let find_update = |r| {
+            body.iter().find(|op| {
+                op.op0_register() == r
+                    && matches!(op.mnemonic(), Mnemonic::Inc | Mnemonic::Add | Mnemonic::Lea)
+            })
         };
+        let lhs = test.op0_register();
+        let (r, update, reverse) = if let Some(update) = find_update(lhs) {
+            (lhs, update, false)
+        } else if test.op1_kind() == OpKind::Register {
+            let rhs = test.op1_register();
+            (rhs, find_update(rhs)?, true)
+        } else {
+            return None;
+        };
+        let delta = step_delta(&init, update)?;
         let span = delta.wrapping_mul(u64::from(TRIPS));
-        if let Some(bound) = body.iter().find(|op| {
+        if reverse {
+            init.set_reg(lhs, init.get_reg(r).wrapping_add(span));
+        } else if let Some(bound) = body.iter().find(|op| {
             family == "reduction"
                 && test.op1_kind() == OpKind::Register
                 && op.mnemonic() == Mnemonic::Lea
@@ -170,8 +177,27 @@ fn prepare(sb: &mut Sandbox, code: &[Instruction], rva: u32, family: &str) -> Op
     }
     if family == "indirect" {
         seed_indirect(sb, code, &init, TRIPS, 3)?;
+    } else if family == "normalize" {
+        seed_normalize(sb, code, &init, TRIPS, 3)?;
     }
     Some(init)
+}
+
+#[test]
+fn prepare_seeds_both_orders_of_a_register_end_comparison() {
+    let mut sb = Sandbox::new().unwrap();
+    for modrm in [0xc8, 0xc1] {
+        let code = [
+            0x48, 0x83, 0xc0, 0x08, // add rax, 8
+            0x48, 0x39, modrm, // cmp rax, rcx or cmp rcx, rax
+            0x75, 0xf7, // jne start
+        ];
+        let insns: Vec<_> = Decoder::with_ip(64, &code, 0x1000, DecoderOptions::NONE)
+            .into_iter()
+            .collect();
+        let cpu = prepare(&mut sb, &insns, 0x1000, "reduction").unwrap();
+        assert_eq!(cpu.gpr[1], cpu.gpr[0] + u64::from(TRIPS) * 8);
+    }
 }
 
 struct Bench {
