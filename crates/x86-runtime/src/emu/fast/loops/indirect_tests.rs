@@ -42,6 +42,48 @@ fn indirect(variant: usize) -> Vec<FastOp> {
 }
 
 #[test]
+fn every_field_width_pair_preserves_overlaps_and_last_pointer() {
+    for first in [8, 16, 32, 64] {
+        for second in [0, 8, 16, 32, 64] {
+            let ops = assemble(|a| {
+                let mut top = a.create_label();
+                a.set_label(&mut top).unwrap();
+                a.mov(r10, qword_ptr(rcx + rax * 8)).unwrap();
+                a.inc(rax).unwrap();
+                for (width, disp) in [(first, 0), (second, 1)] {
+                    match width {
+                        8 => a.mov(byte_ptr(r10 + disp), r11b),
+                        16 => a.mov(word_ptr(r10 + disp), r11w),
+                        32 => a.mov(dword_ptr(r10 + disp), r9d),
+                        64 => a.mov(qword_ptr(r10 + disp), r9),
+                        _ => continue,
+                    }
+                    .unwrap();
+                }
+                a.cmp(rax, rdx).unwrap();
+                a.jb(top).unwrap();
+            });
+            assert!(matches!(Kernel::compile(&ops), Some(Kernel::Indirect(_))));
+            let mut data = [0u8; 512];
+            let base = data.as_mut_ptr() as u64;
+            let mut cpu = input();
+            cpu.gpr[0] = 0;
+            for skew in [0, 3] {
+                let start = (base.wrapping_neg() & 7) as usize + skew;
+                cpu.gpr[1] = base + start as u64;
+                cpu.gpr[2] = 16;
+                for i in 0..16 {
+                    let slot = start + i * 8;
+                    let destination = base + 160 + (i * 13 % 97) as u64;
+                    data[slot..slot + 8].copy_from_slice(&destination.to_le_bytes());
+                }
+                assert_eq!(compare(&ops, &cpu, 20, &mut data), 16);
+            }
+        }
+    }
+}
+
+#[test]
 fn field_writes_follow_pointers_and_overlaps_in_original_order() {
     for variant in 0..4 {
         let ops = indirect(variant);

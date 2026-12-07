@@ -134,13 +134,21 @@ impl Indirect {
             };
         }
         let fields = &fields[..self.fields.len()];
+        // Keep the one- and two-field cases fixed-length. Equal widths
+        // remove the remaining per-store dispatch for common record fills.
         unsafe {
             match fields {
-                [x] if x.bits == 64 => self.fill::<1, 64>(cpu, addr, stride, n, fields),
+                [x] if x.bits == 8 => self.fill::<1, 8>(cpu, addr, stride, n, fields),
+                [x] if x.bits == 16 => self.fill::<1, 16>(cpu, addr, stride, n, fields),
                 [x] if x.bits == 32 => self.fill::<1, 32>(cpu, addr, stride, n, fields),
+                [x] if x.bits == 64 => self.fill::<1, 64>(cpu, addr, stride, n, fields),
                 [x, y] if x.bits == 64 && y.bits == 64 => {
                     self.fill::<2, 64>(cpu, addr, stride, n, fields)
                 }
+                [x, y] if x.bits == 32 && y.bits == 32 => {
+                    self.fill::<2, 32>(cpu, addr, stride, n, fields)
+                }
+                [_, _] => self.fill::<2, 0>(cpu, addr, stride, n, fields),
                 _ => self.fill::<0, 0>(cpu, addr, stride, n, fields),
             }
         }
