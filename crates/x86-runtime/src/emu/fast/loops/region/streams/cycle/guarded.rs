@@ -15,6 +15,25 @@ enum Setup {
     LoadSum(u8, i32, i32),
     ShrAdd(u8, u8, u8),
     Extract(u8, u8, u8),
+    ShiftPair(u8, u8, u8, u8, u8),
+    AddCopy(u8, u8, u8),
+}
+
+impl Setup {
+    fn then(self, next: Self) -> Option<Self> {
+        match (self, next) {
+            (Self::Load(r, a), Self::Accumulate(d, b)) if d == r => Some(Self::LoadSum(r, a, b)),
+            (Self::Shr(r, by), Self::Add(d, other)) if d == r && other != r => {
+                Some(Self::ShrAdd(r, by, other))
+            }
+            (Self::Copy(r, src, _), Self::Shr(d, by)) if d == r => Some(Self::Extract(r, src, by)),
+            (Self::Shr(r, by), Self::Extract(d, src, n)) => Some(Self::ShiftPair(r, by, d, src, n)),
+            (Self::Add(r, src), Self::Copy(d, base, 64)) if r == base => {
+                Some(Self::AddCopy(r, src, d))
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -30,7 +49,7 @@ impl Moves {
                 return None;
             }
             let dst = op.r0;
-            *self.ops.get_mut(self.n)? = match (op.kind, op.w) {
+            let mut step = match (op.kind, op.w) {
                 (K_MOV_RR, 32 | 64) if op.r1 < 16 => Setup::Copy(dst, op.r1, op.w),
                 (K_ALU_RR, 64) if op.r1 < 16 && op.x == A_ADD => Setup::Add(dst, op.r1),
                 (K_SHIFT_RI, 32) if op.x == S_SHR && (1..32).contains(&op.imm) => {
@@ -40,27 +59,17 @@ impl Moves {
                 (K_ALU_RM, 64) if op.x == A_ADD => Setup::Accumulate(dst, frame.offset(op)?),
                 _ => return None,
             };
-            // These adjacent operations have one visible destination.
-            // The next subtraction or compare supplies all live flags.
-            // Check both original frame offsets before pairing any loads.
-            if self.n != 0 {
-                let pair = match (self.ops[self.n - 1], self.ops[self.n]) {
-                    (Setup::Load(r, a), Setup::Accumulate(d, b)) if d == r => {
-                        Some(Setup::LoadSum(r, a, b))
-                    }
-                    (Setup::Shr(r, by), Setup::Add(d, other)) if d == r && other != r => {
-                        Some(Setup::ShrAdd(r, by, other))
-                    }
-                    (Setup::Copy(r, src, _), Setup::Shr(d, by)) if d == r => {
-                        Some(Setup::Extract(r, src, by))
-                    }
-                    _ => None,
+            // Only register results survive until the next cursor subtraction
+            // or compare. Keep frame reads in their original order. An
+            // extraction can itself pair with a preceding shift.
+            while self.n != 0 {
+                let Some(pair) = self.ops[self.n - 1].then(step) else {
+                    break;
                 };
-                if let Some(pair) = pair {
-                    self.ops[self.n - 1] = pair;
-                    continue;
-                }
+                self.n -= 1;
+                step = pair;
             }
+            *self.ops.get_mut(self.n)? = step;
             self.n += 1;
         }
         Some(())
@@ -69,16 +78,22 @@ impl Moves {
     // Every frame access has already passed the numeric range check.
     // The next cursor subtraction or comparison overwrites these flags.
     #[inline(always)]
-    unsafe fn run(&self, cpu: &mut Cpu, base: u64) {
+    unsafe fn run<const TRACK: bool>(&self, cpu: &mut Cpu, base: u64) {
         for &op in &self.ops[..self.n] {
             match op {
-                Setup::Copy(dst, src, w) => cpu.rset(dst, w, cpu.rget(src, w)),
-                Setup::Add(dst, src) => {
-                    cpu.rset(dst, 64, cpu.rget(dst, 64).wrapping_add(cpu.rget(src, 64)))
+                Setup::Copy(dst, src, w) => cpu.rset_mode(TRACK, dst, w, cpu.rget(src, w)),
+                Setup::Add(dst, src) => cpu.rset_mode(
+                    TRACK,
+                    dst,
+                    64,
+                    cpu.rget(dst, 64).wrapping_add(cpu.rget(src, 64)),
+                ),
+                Setup::Shr(dst, amount) => {
+                    cpu.rset_mode(TRACK, dst, 32, cpu.rget(dst, 32) >> amount)
                 }
-                Setup::Shr(dst, amount) => cpu.rset(dst, 32, cpu.rget(dst, 32) >> amount),
-                Setup::Load(dst, off) => cpu.rset(dst, 64, unsafe { read(base, off) }),
-                Setup::Accumulate(dst, off) => cpu.rset(
+                Setup::Load(dst, off) => cpu.rset_mode(TRACK, dst, 64, unsafe { read(base, off) }),
+                Setup::Accumulate(dst, off) => cpu.rset_mode(
+                    TRACK,
                     dst,
                     64,
                     cpu.rget(dst, 64).wrapping_add(unsafe { read(base, off) }),
@@ -86,13 +101,23 @@ impl Moves {
                 Setup::LoadSum(d, a, b) => {
                     let x = unsafe { read(base, a) };
                     let y = unsafe { read(base, b) };
-                    cpu.rset(d, 64, x.wrapping_add(y));
+                    cpu.rset_mode(TRACK, d, 64, x.wrapping_add(y));
                 }
                 Setup::ShrAdd(d, by, other) => {
                     let x = cpu.rget(d, 32) >> by;
-                    cpu.rset(d, 64, x.wrapping_add(cpu.rget(other, 64)));
+                    cpu.rset_mode(TRACK, d, 64, x.wrapping_add(cpu.rget(other, 64)));
                 }
-                Setup::Extract(d, src, by) => cpu.rset(d, 32, cpu.rget(src, 32) >> by),
+                Setup::Extract(d, src, by) => cpu.rset_mode(TRACK, d, 32, cpu.rget(src, 32) >> by),
+                Setup::ShiftPair(r, by, d, src, n) => {
+                    // The second shift can consume the first result.
+                    cpu.rset_mode(TRACK, r, 32, cpu.rget(r, 32) >> by);
+                    cpu.rset_mode(TRACK, d, 32, cpu.rget(src, 32) >> n);
+                }
+                Setup::AddCopy(r, src, d) => {
+                    let sum = cpu.rget(r, 64).wrapping_add(cpu.rget(src, 64));
+                    cpu.rset_mode(TRACK, r, 64, sum);
+                    cpu.rset_mode(TRACK, d, 64, sum);
+                }
                 Setup::Empty => unreachable!(),
             }
         }
@@ -200,10 +225,10 @@ impl Emit {
     }
 
     #[inline(always)]
-    unsafe fn run(&self, cpu: &mut Cpu, base: u64) -> Result<(), usize> {
+    unsafe fn run<const TRACK: bool>(&self, cpu: &mut Cpu, base: u64) -> Result<(), usize> {
         let (a, b) = (cpu.rget(self.dest, 64), cpu.rget(self.delta, 64));
         let out = a.wrapping_add(b);
-        cpu.rset(self.dest, 64, out);
+        cpu.rset_mode(TRACK, self.dest, 64, out);
         let bits = cpu.rget(self.stream, 64);
         let table = cpu
             .rget(self.table, 64)
@@ -218,15 +243,15 @@ impl Emit {
         }
         let word = unsafe { mem::load_acq(table as usize, 32) };
         unsafe { mem::store_rel(output as usize, 16, word) };
-        cpu.rset(self.word, 32, word);
-        cpu.rset(1, 32, word >> 16);
+        cpu.rset_mode(TRACK, self.word, 32, word);
+        cpu.rset_mode(TRACK, 1, 32, word >> 16);
         // A zero count preserves the previous width and register value.
         let amount = (word >> 16) & 63;
         if amount != 0 {
-            cpu.rset(self.stream, 64, bits << amount);
+            cpu.rset_mode(TRACK, self.stream, 64, bits << amount);
         }
         if let Some((dst, off)) = self.reload {
-            cpu.rset(dst, 64, unsafe { read(base, off) });
+            cpu.rset_mode(TRACK, dst, 64, unsafe { read(base, off) });
         }
         Ok(())
     }
@@ -362,6 +387,23 @@ impl Guarded {
         links: &mut u32,
         tail: &mut usize,
     ) -> Result<(), usize> {
+        // Every stage executes without host callbacks. Choose the mode
+        // once instead of testing it for each guest register write.
+        if cpu.jx.lb_on != 0 {
+            unsafe { self.advance_inner::<true>(cpu, steps, links, tail) }
+        } else {
+            unsafe { self.advance_inner::<false>(cpu, steps, links, tail) }
+        }
+    }
+
+    #[inline(never)]
+    unsafe fn advance_inner<const TRACK: bool>(
+        &self,
+        cpu: &mut Cpu,
+        steps: &mut u32,
+        links: &mut u32,
+        tail: &mut usize,
+    ) -> Result<(), usize> {
         let (frame, lo, hi) = self.frame.bounds.unwrap();
         let base = cpu.rget(frame, 64);
         let valid = is_valid_guest_range(base.wrapping_add_signed(i64::from(lo)), 8)
@@ -377,14 +419,14 @@ impl Guarded {
             *tail = stage.path.slot;
             let hi = bits >> 32;
             let count = (hi as u32).trailing_zeros() | 32;
-            cpu.rset(stage.source, 64, hi);
-            cpu.rset(1, 32, u64::from(count));
-            unsafe { stage.setup.run(cpu, base) };
+            cpu.rset_mode(TRACK, stage.source, 64, hi);
+            cpu.rset_mode(TRACK, 1, 32, u64::from(count));
+            unsafe { stage.setup.run::<TRACK>(cpu, base) };
             let old = unsafe { read(base, stage.offset) };
-            cpu.rset(stage.cursor, 64, old);
+            cpu.rset_mode(TRACK, stage.cursor, 64, old);
             let delta = cpu.rget(stage.delta, 64);
             let ptr = old.wrapping_sub(delta);
-            cpu.rset(stage.cursor, 64, ptr);
+            cpu.rset_mode(TRACK, stage.cursor, 64, ptr);
             let at = base.wrapping_add_signed(i64::from(stage.offset));
             unsafe { mem::store_rel(at as usize, 64, ptr) };
             if !is_valid_guest_range(ptr, 8) {
@@ -392,15 +434,91 @@ impl Guarded {
                 return Err(stage.left);
             }
             let word = unsafe { mem::load_acq(ptr as usize, 64) };
-            cpu.rset(1, 8, u64::from(count & 7));
-            cpu.rset(stage.source, 64, (word | 1) << (count & 7));
+            cpu.rset_mode(TRACK, 1, 8, u64::from(count & 7));
+            cpu.rset_mode(TRACK, stage.source, 64, (word | 1) << (count & 7));
             if let Some(emit) = &stage.emit {
-                unsafe { emit.run(cpu, base) }?;
+                unsafe { emit.run::<TRACK>(cpu, base) }?;
             }
         }
-        unsafe { self.end.run(cpu, base) };
+        unsafe { self.end.run::<TRACK>(cpu, base) };
         let rhs = unsafe { read(base, self.limit) };
         cpu.cmp_or_test(A_CMP, cpu.rget(self.lhs, 64), rhs, 64);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn check<const TRACK: bool>(ops: &[FastOp]) {
+        let mut moves = Moves::default();
+        moves.compile(ops, &mut Frame::default()).unwrap();
+        assert_eq!(moves.n, 1);
+        for seed in [0u64, 1, 0x8000_0001_ffff_fff0, u64::MAX] {
+            let mut cpu = Cpu::new_zeroed();
+            cpu.gpr = core::array::from_fn(|r| seed.wrapping_add(13 * r as u64));
+            cpu.last_bits = [8; 16];
+            cpu.jx.lb_on = u8::from(TRACK);
+            let mut expected = cpu.clone();
+            for op in ops {
+                assert!(matches!(unsafe { exec(&mut expected, op) }, Fx::Done));
+            }
+            unsafe { moves.run::<TRACK>(&mut cpu, 0) };
+            // The next subtraction or comparison supplies every flag.
+            assert_eq!(cpu.gpr, expected.gpr);
+            assert_eq!(cpu.last_bits, expected.last_bits);
+        }
+    }
+
+    #[test]
+    fn folded_setup_moves_preserve_overlaps_and_width_tracking() {
+        for r in [2, 8, 15] {
+            for src in [1, 2, 8, 15] {
+                for dst in [2, 8, 15] {
+                    let add = FastOp {
+                        kind: K_ALU_RR,
+                        x: A_ADD,
+                        w: 64,
+                        r0: r,
+                        r1: src,
+                        ..Default::default()
+                    };
+                    let copy = FastOp {
+                        kind: K_MOV_RR,
+                        w: 64,
+                        r0: dst,
+                        r1: r,
+                        ..Default::default()
+                    };
+                    check::<false>(&[add, copy]);
+                    check::<true>(&[add, copy]);
+                    for w in [32, 64] {
+                        let shift = FastOp {
+                            kind: K_SHIFT_RI,
+                            x: S_SHR,
+                            w: 32,
+                            imm: 24,
+                            r0: r,
+                            ..Default::default()
+                        };
+                        let pair = [
+                            shift,
+                            FastOp { r1: src, w, ..copy },
+                            FastOp {
+                                r0: dst,
+                                imm: 3,
+                                ..shift
+                            },
+                        ];
+                        check::<false>(&pair);
+                        check::<true>(&pair);
+                    }
+                }
+            }
+        }
+        let add = Setup::Add(2, 3);
+        assert!(add.then(Setup::Copy(5, 2, 32)).is_none());
+        assert!(add.then(Setup::Copy(5, 3, 64)).is_none());
     }
 }

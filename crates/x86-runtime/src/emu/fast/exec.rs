@@ -20,10 +20,18 @@ impl Cpu {
     /// 32-bit writes zero-extend.
     #[inline(always)]
     pub(super) fn rset(&mut self, i: u8, w: u8, val: u64) {
+        self.rset_mode(self.jx.lb_on != 0, i, w, val);
+    }
+
+    /// A validated burst may select the width-tracking mode once on entry.
+    /// No instruction inside that burst may change the host-call metadata mode.
+    #[inline(always)]
+    pub(super) fn rset_mode(&mut self, track: bool, i: u8, w: u8, val: u64) {
+        debug_assert_eq!(track, self.jx.lb_on != 0);
         let i = i as usize & 15;
         let k = (w >> 4) as usize & 7;
         self.gpr[i] = (self.gpr[i] & W_KEEP[k]) | (val & W_MASK[k]);
-        if self.jx.lb_on != 0 {
+        if track {
             self.last_bits[i] = W_LAST[k];
         }
     }

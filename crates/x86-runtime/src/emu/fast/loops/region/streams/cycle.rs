@@ -297,12 +297,9 @@ impl Diamond {
         for (i, lane) in self.lanes[..self.len].iter().enumerate() {
             let x = cpu.gpr[lane.source as usize];
             let high = x as u32 == 0;
-            // For an all-zero input, TZCNT(0) | 32 is still 32.
-            let count = if high {
-                ((x >> 32) as u32).trailing_zeros() | 32
-            } else {
-                (x as u32).trailing_zeros()
-            };
+            // A nonzero high word contributes its low count plus 32.
+            // The all-zero pair instead executes TZCNT32(0) | 32.
+            let count = if x == 0 { 32 } else { x.trailing_zeros() };
             let delta = u64::from(count >> 3);
             let path = lane.paths[usize::from(high)];
             let cursor = cpu.gpr[lane.base as usize].wrapping_add_signed(lane.disp);
@@ -338,9 +335,17 @@ impl Diamond {
             } else {
                 cpu.rset(lane.base, 64, ptr);
             }
-            let value = unsafe { mem::load_acq(ptr as usize, 64) };
-            cpu.rset(1, 32, 0);
-            cpu.rset(1, 8, u64::from(count & 7));
+            let value = if ptr & 7 == 0 {
+                unsafe { mem::load_acq_aligned(ptr as usize, 64) }
+            } else {
+                unsafe { mem::load_acq_misaligned(ptr as usize, 64) }
+            };
+            // The 32-bit count write already cleared the high bytes. The count
+            // is at most 63. AND CL,7 leaves a byte-width last write.
+            cpu.gpr[1] = u64::from(count & 7);
+            if cpu.jx.lb_on != 0 {
+                cpu.last_bits[1] = 8;
+            }
             cpu.rset(lane.source, 64, (value | 1) << (count & 7));
         }
         for a in &self.setup[..self.nsetup] {
