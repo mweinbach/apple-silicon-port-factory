@@ -37,8 +37,8 @@ impl OptStats {
     }
 }
 
-// Total register operations only. Partial writes, RSP changes, memory,
-// variable shifts and implicit register/flag inputs fence both passes.
+// Total register operations. The only other admitted effects are the
+// independently guarded loads checked by region_op.
 fn pure(op: &FastOp) -> bool {
     use fast::*;
     if op.kind == K_NOP {
@@ -66,6 +66,13 @@ fn pure(op: &FastOp) -> bool {
         }
         _ => false,
     }
+}
+
+fn guarded_load(op: &FastOp) -> bool {
+    matches!(
+        op.kind,
+        fast::K_MOV_RM | fast::K_MOVZX_RM | fast::K_MOVSX_RM
+    )
 }
 
 fn region_body(p: &Prep) -> bool {
@@ -109,7 +116,7 @@ pub(super) struct GuardWidths {
 impl GuardWidths {
     fn enter(&mut self, p: &Prep, q: &Prep, first: bool) {
         let write = |op: &FastOp| {
-            if writes(op) || !pure(op) {
+            if writes(op) {
                 1u16 << op.r0
             } else {
                 0
@@ -125,7 +132,7 @@ impl GuardWidths {
         self.materialized |= self.current & !kill;
         self.current = 0;
         for (i, op) in q.ops[..q.k - 1].iter().enumerate() {
-            if !pure(op) {
+            if guarded_load(op) {
                 self.defer[p.k + i] = kill & !(self.materialized | self.current);
             }
             self.current |= write(op);
@@ -288,7 +295,8 @@ fn writes(op: &FastOp) -> bool {
             | K_NOT_R
             | K_BSWAP_R
             | K_SHIFT_RI
-    ) || (matches!(op.kind, K_ALU_RR | K_ALU_RI) && !matches!(op.x & 63, A_CMP | A_TEST))
+    ) || guarded_load(op)
+        || (matches!(op.kind, K_ALU_RR | K_ALU_RI) && !matches!(op.x & 63, A_CMP | A_TEST))
 }
 
 fn inputs(op: &FastOp) -> u16 {
@@ -305,8 +313,9 @@ fn inputs(op: &FastOp) -> u16 {
     }
 }
 
-/// A register-only run is bounded by fully observable state on both sides. First
-/// prove flag kills, then fold cheap constants and remove overwritten definitions.
+/// A guard observes all state before its load. Only the successful path
+/// continues with a fresh result and the other registers unchanged. Neither
+/// backward pass may elide a definition visible on the guard's side exit.
 /// A 32-bit write zeroes the high half, so even MOV r32,r32 cannot just disappear.
 fn simplify(ops: &mut [FastOp], wr: &mut [u16], mut live: u8, stats: &mut OptStats<u8>) {
     use fast::*;
@@ -315,6 +324,10 @@ fn simplify(ops: &mut [FastOp], wr: &mut [u16], mut live: u8, stats: &mut OptSta
     }
     let mut flags_needed = [true; BLK_MAX_INSNS];
     for (i, op) in ops.iter().enumerate().rev() {
+        if guarded_load(op) {
+            live = FALL;
+            continue;
+        }
         let (reads, kills) = op_flags(op);
         flags_needed[i] = live & kills != 0;
         live = (live & !kills) | reads;
@@ -325,6 +338,9 @@ fn simplify(ops: &mut [FastOp], wr: &mut [u16], mut live: u8, stats: &mut OptSta
             continue;
         }
         let (value, repeated) = known.assign(op, i);
+        if guarded_load(op) {
+            continue;
+        }
         if !flags_needed[i] && repeated {
             op.kind = K_NOP;
             wr[i] = 0;
@@ -342,6 +358,10 @@ fn simplify(ops: &mut [FastOp], wr: &mut [u16], mut live: u8, stats: &mut OptSta
     }
     let mut used = u16::MAX;
     for (i, op) in ops.iter_mut().enumerate().rev() {
+        if guarded_load(op) {
+            used = u16::MAX;
+            continue;
+        }
         if op.kind == K_NOP {
             continue;
         }
@@ -363,7 +383,7 @@ fn simplify(ops: &mut [FastOp], wr: &mut [u16], mut live: u8, stats: &mut OptSta
 fn simplify_runs(p: &mut Prep, stats: &mut OptStats<u8>) {
     let mut start = 0;
     for i in 0..=p.k {
-        if i == p.k || !pure(&p.ops[i]) {
+        if i == p.k || !region_op(&p.ops[i]) {
             // At an unconditional forward transfer, use the liveness proof already
             // used by the emitter. Keep all flags observable at unsupported operations,
             // conditional edges, faults, host calls and possible budget exits.
@@ -445,7 +465,7 @@ mod tests {
     use crate::emu::Cpu;
 
     #[test]
-    fn register_runs_preserve_state_across_widths_flags_aliases_and_wraps() {
+    fn register_runs_preserve_state_at_every_guard_and_exit() {
         let mut seed = 0xa4ed_2be5_95e4_83f7u64;
         let mut next = || {
             seed ^= seed << 13;
@@ -454,13 +474,16 @@ mod tests {
             seed
         };
         let mut stats = OptStats::default();
-        for trial in 0..32768 {
+        let mut bytes = [0u8; 24];
+        let mut guards = 0;
+        for trial in 0..49152 {
             let mut a = Cpu::new_zeroed();
             let mut b = Cpu::new_zeroed();
             for i in 0..16 {
                 a.gpr[i] = next();
                 a.last_bits[i] = [8, 16, 32, 64][(next() & 3) as usize];
             }
+            a.gpr[15] = bytes.as_mut_ptr() as u64;
             b.gpr = a.gpr;
             b.last_bits = a.last_bits;
             a.jx.lb_on = 1;
@@ -470,15 +493,19 @@ mod tests {
             let mut ops = [FastOp::default(); BLK_MAX_INSNS];
             let n = 2 + next() as usize % (BLK_MAX_INSNS - 1);
             let ops = &mut ops[..n];
-            let mut values = facts::Values::new();
-            for (slot, op) in ops.iter_mut().enumerate() {
+            for op in &mut *ops {
                 op.r0 = (next() % 4) as u8;
                 op.r1 = (next() % 4) as u8;
                 let kinds = [
                     K_MOV_RI, K_MOV_RR, K_ALU_RR, K_ALU_RI, K_MOV_RI, K_MOVSX_RR, K_MOVZX_RR,
-                    K_LEA, K_MOV_RI, K_SHIFT_RI, K_NEG_R, K_NOT_R, K_BSWAP_R,
+                    K_LEA, K_MOV_RI, K_SHIFT_RI, K_NEG_R, K_NOT_R, K_BSWAP_R, K_MOV_RM, K_MOVZX_RM,
+                    K_MOVSX_RM,
                 ];
-                let limit = if trial < 4096 { 4 } else { kinds.len() };
+                let limit = match trial {
+                    0..4096 => 4,
+                    4096..32768 => kinds.len() - 3,
+                    _ => kinds.len(),
+                };
                 op.kind = kinds[next() as usize % limit];
                 op.w = if next() & 1 == 0 { 32 } else { 64 };
                 op.x = (next() % 7) as u8;
@@ -486,8 +513,8 @@ mod tests {
                     [(next() % 6) as usize]
                     & mask(op.w);
                 match op.kind {
-                    K_MOVZX_RR => op.x = [8, 16][next() as usize & 1],
-                    K_MOVSX_RR => op.x = [8, 16, 32][next() as usize % 3],
+                    K_MOVZX_RR | K_MOVZX_RM => op.x = [8, 16][next() as usize & 1],
+                    K_MOVSX_RR | K_MOVSX_RM => op.x = [8, 16, 32][next() as usize % 3],
                     K_LEA => {
                         let regs = [0, 1, 2, 3, 4, RNONE];
                         op.base = regs[next() as usize % regs.len()];
@@ -501,28 +528,50 @@ mod tests {
                     }
                     _ => {}
                 }
-                assert!(pure(op));
+                if guarded_load(op) {
+                    op.base = 15;
+                    op.index = RNONE;
+                    op.disp = (next() & 15) as i64;
+                }
+                assert!(region_op(op));
+            }
+            let mut original = [FastOp::default(); BLK_MAX_INSNS];
+            original[..n].copy_from_slice(ops);
+            let mut delta = OptStats::default();
+            simplify(ops, &mut [0; BLK_MAX_INSNS], FALL, &mut delta);
+            stats.add(delta);
+            let mut values = facts::Values::new();
+            let same = |a: &Cpu, b: &Cpu, slot: usize| {
+                assert_eq!(a.gpr, b.gpr, "registers at trial {trial} slot {slot}");
+                assert_eq!(
+                    a.last_bits, b.last_bits,
+                    "argument widths at trial {trial} slot {slot}"
+                );
+                let flags = |c: &Cpu| (c.sf, c.zf, c.cf, c.of, c.pfv);
+                assert_eq!(flags(a), flags(b), "flags at trial {trial} slot {slot}");
+            };
+            for (slot, (op, optimized)) in original.iter().zip(ops).enumerate() {
+                if guarded_load(op) {
+                    // Any load can exit before it reads. Change the memory
+                    // between reads, including consecutive reads at one address.
+                    same(&a, &b, slot);
+                    guards += 1;
+                    assert_eq!(op.kind, optimized.kind);
+                    let i = op.disp as usize;
+                    bytes[i..i + 8].copy_from_slice(&next().to_le_bytes());
+                }
                 unsafe {
                     fast::exec(&mut a, op);
+                    fast::exec(&mut b, optimized);
                 }
                 if writes(op) {
                     values.assign(op, slot);
                     values.check(&a.gpr[..4]);
                 }
             }
-            let mut delta = OptStats::default();
-            simplify(ops, &mut [0; BLK_MAX_INSNS], FALL, &mut delta);
-            stats.add(delta);
-            for op in ops {
-                unsafe {
-                    fast::exec(&mut b, op);
-                }
-            }
-            assert_eq!(a.gpr, b.gpr, "registers at trial {trial}");
-            assert_eq!(a.last_bits, b.last_bits, "argument widths at trial {trial}");
-            let flags = |c: &Cpu| (c.sf, c.zf, c.cf, c.of, c.pfv);
-            assert_eq!(flags(&a), flags(&b), "flags at trial {trial}");
+            same(&a, &b, n);
         }
+        assert!(guards > 48_000, "{guards}");
         assert!(stats.folded > 1000 && stats.removed > 1000, "{stats:?}");
     }
 
@@ -686,8 +735,8 @@ mod tests {
                 0xb8, 0, 0, 0, 0, 0x89, 0xc8, 0x85, 0xc0, 0x74, 1, 0xc3, 0xc3,
             ], // clobber
             &[
-                0xb8, 0, 0, 0, 0, 0x8b, 0x0a, 0x85, 0xc0, 0x74, 1, 0xc3, 0xc3,
-            ], // memory fence
+                0xb8, 0, 0, 0, 0, 0x65, 0x8b, 0x0a, 0x85, 0xc0, 0x74, 1, 0xc3, 0xc3,
+            ], // GS-relative access ends the proof
         ] {
             assert_eq!(build(code, 1024, true).1.branches, 0, "{code:x?}");
         }
@@ -736,7 +785,7 @@ mod tests {
     }
 
     #[test]
-    fn guarded_loads_can_precede_a_join_but_still_fence_values() {
+    fn guarded_loads_can_precede_a_join_but_replace_the_destination() {
         for load in [
             &[0x8b, 0x01][..],   // mov eax,[rcx]
             &[0x0f, 0xb6, 0x01], // movzx eax,byte [rcx]
@@ -747,7 +796,7 @@ mod tests {
             code.extend([0xeb, 1, 0xcc, 0x85, 0xc0, 0x74, 1, 0xc3, 0xc3]);
             let (p, stats) = build(&code, 1024, true);
             // No work disappears in this tail. Both the cost model and the
-            // memory fence must hold even when EAX was a known constant.
+            // new definition must hold even when EAX was a known constant.
             assert_eq!((stats.joins, stats.branches), (0, 0));
             assert!(!pure(&p.ops[1]) && region_op(&p.ops[1]));
             assert_eq!(p.ops[0].kind, K_MOV_RI);
@@ -780,6 +829,78 @@ mod tests {
         assert_eq!((p.ops[1].ip, p.ops[1].kind), (p.ops[0].ip + 3, K_MOV_RM));
         assert_eq!(build(&code, 3, true).1.joins, 0);
         assert_eq!(build(&code, 1024, false).1.joins, 0);
+    }
+
+    #[test]
+    fn loads_define_fresh_values_but_preserve_other_register_facts() {
+        for (body, cc, expected) in [
+            // A plain MOV load to ECX leaves EAX known on the successful path.
+            (
+                &[0xb8, 0, 0, 0, 0, 0x8b, 0x0a, 0x85, 0xc0][..],
+                0x74,
+                Some(true),
+            ),
+            // The second read cannot change the first one's known high bits.
+            (
+                &[0x41, 0x0f, 0xb6, 0x00, 0x41, 0x8b, 0x19, 0x3d, 0, 1, 0, 0][..],
+                0x72,
+                Some(true),
+            ),
+            // EAX and ECX still alias across an unrelated load.
+            (
+                &[0x41, 0x8b, 0x00, 0x89, 0xc1, 0x41, 0x8b, 0x19, 0x39, 0xc8],
+                0x75,
+                Some(false),
+            ),
+            // Two separate reads at the same address can disagree.
+            (
+                &[0x41, 0x8b, 0x00, 0x41, 0x8b, 0x08, 0x39, 0xc8],
+                0x74,
+                None,
+            ),
+            // Reloading the source destroys the old copy relationship.
+            (&[0x89, 0xc1, 0x41, 0x8b, 0x00, 0x39, 0xc8], 0x74, None),
+            // A successful sign extension may set the sign bit.
+            (
+                &[0x49, 0x63, 0x00, 0x41, 0x8b, 0x19, 0x48, 0x85, 0xc0],
+                0x78,
+                None,
+            ),
+            // A store still ends the proof.
+            (
+                &[0xb8, 7, 0, 0, 0, 0x41, 0x89, 0x18, 0x83, 0xf8, 7],
+                0x74,
+                None,
+            ),
+        ] {
+            let mut code = body.to_vec();
+            code.extend([cc, 1, 0xc3, 0xc3]);
+            let (p, stats) = build(&code, 1024, true);
+            assert_eq!(stats.branches, u8::from(expected.is_some()), "{body:x?}");
+            if let Some(taken) = expected {
+                let dst = p.ops[0].ip + body.len() as u64 + 2 + u64::from(taken);
+                assert!(matches!(p.term, Term::Jmp(t) if t == dst), "{body:x?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_guard_retains_all_earlier_writes_even_when_the_success_path_overwrites_them() {
+        let code = [
+            0x41, 0xba, 9, 0, 0, 0, // mov r10d,9
+            0x31, 0xc9, // xor ecx,ecx
+            0x41, 0x8b, 0x00, // mov eax,[r8]
+            0x41, 0x83, 0xc2, 3, // add r10d,3
+            0xb9, 23, 0, 0, 0, // mov ecx,23
+            0x44, 0x01, 0xd2, // add edx,r10d
+            0xc3,
+        ];
+        let (p, stats) = build(&code, 1024, true);
+        assert_eq!(stats.folded, 1);
+        assert_eq!((p.ops[0].kind, p.ops[0].imm), (K_MOV_RI, 9));
+        assert_eq!((p.ops[1].kind, p.ops[1].x), (K_ALU_RR, A_XOR));
+        assert_eq!((p.ops[2].kind, p.ops[2].ip), (K_MOV_RM, p.ops[0].ip + 8));
+        assert_eq!((p.ops[3].kind, p.ops[3].imm), (K_MOV_RI, 12));
     }
 
     #[test]

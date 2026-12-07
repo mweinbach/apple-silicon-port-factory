@@ -959,6 +959,84 @@ fn joined_aot_successor_guards_keep_the_original_exit_state() {
     }
 }
 
+/// Keep definitions needed by a failed load even when subsequent register
+/// operations and a proven branch overwrite them on the successful path.
+#[test]
+fn joined_aot_load_facts_keep_the_success_and_fault_paths_distinct() {
+    let bytes = [
+        0xba, 12, 0, 0, 0,       // mov edx, 12
+        0x45, 0x31, 0xd2,        // xor r10d, r10d
+        0x41, 0x0f, 0xb6, 0x08,  // movzx ecx, byte [r8]
+        0x45, 0x8b, 0x19,        // mov r11d, [r9]
+        0x83, 0xc2, 9,           // add edx, 9
+        0x41, 0xba, 40, 0, 0, 0, // mov r10d, 40
+        0x01, 0xd0,              // add eax, edx
+        0x81, 0xf9, 0, 1, 0, 0,  // cmp ecx, 256
+        0x72, 1, 0xcc, 0xcc,     // jb taken / int3 / int3
+    ];
+    let ptr = arena_alloc(0x1000, 64);
+    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len()) };
+    let data = arena_alloc(32, 8);
+    let ip = ptr as u64;
+    let text = [(ip as usize, ip as usize + 0x1000)];
+    let mut bc = Box::new(BlockCache::new());
+    let mut cache = jit::JitCache::new();
+    for light in [false, true] {
+        for lazy in [false, true] {
+            let build = |enabled| {
+                jit::test_set_knobs(jit::TestKnobs {
+                    aot_opt: Some(enabled), budget_be: Some(true), flaglazy: Some(lazy),
+                    budget_light: Some(light), memchk: Some(15), hw_range: Some(false), ..KNOBS_DEFAULT
+                });
+                let batch = unsafe { aot::VerifyAotBatch::build_for_text(&[ip], 1, &text) }.unwrap();
+                jit::test_set_knobs(KNOBS_DEFAULT);
+                assert_eq!(batch.guest_count(ip), Some(9));
+                batch
+            };
+            let baseline = build(false);
+            let optimized = build(true);
+            for word in [0, 1, 0x7fff_ff80, 0xffff_ffffu32] {
+                unsafe { core::ptr::write_unaligned(data.add(3).cast::<u32>(), word) };
+                for failed in [None, Some(2), Some(3)] {
+                    let mut run = |batch: &aot::VerifyAotBatch, budget| {
+                        let (enter, code) = batch.block_entry(ip).unwrap();
+                        let mut cpu = Cpu::new_zeroed();
+                        cpu.rip = ip;
+                        cpu.gpr[0] = 1;
+                        cpu.gpr[1] = 257;
+                        cpu.gpr[8] = if failed == Some(2) { 3 } else { data as u64 + 3 };
+                        cpu.gpr[9] = if failed == Some(3) { 3 } else { data as u64 + 3 };
+                        cpu.gpr[10] = 123;
+                        cpu.gpr[11] = 0xface;
+                        cpu.last_bits.fill(8);
+                        cpu.of = true;
+                        let status = unsafe {
+                            cache.run_code_for_verify(&mut cpu, &mut *bc, Some(enter), code, budget)
+                        };
+                        (status, cpu.rip, cpu.gpr, cpu.rflags(), cpu.last_bits)
+                    };
+                    for budget in 0..=10 {
+                        let expected = run(&baseline, budget);
+                        let actual = run(&optimized, budget);
+                        assert_eq!(actual, expected, "failed={failed:?} light={light} lazy={lazy} budget={budget}");
+                        let g = actual.2;
+                        if let Some(slot) = failed {
+                            assert_eq!(actual.0, (jit::EXIT_SIDE, if light { 0 } else { slot }));
+                            assert_eq!(actual.1, ip + if slot == 2 { 8 } else { 12 });
+                            assert_eq!((g[0], g[2], g[10], g[11]), (1, 12, 0, 0xface));
+                            assert_eq!(g[1], if slot == 2 { 257 } else { u64::from(word & 255) });
+                        } else {
+                            assert_eq!(actual.1, ip + bytes.len() as u64 - 1);
+                            assert_eq!((g[0], g[2], g[10], g[11]), (22, 21, 40, u64::from(word)));
+                            assert_eq!(g[1], u64::from(word & 255));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 // Two loads into the same register. The first value is dead on success,
 // but the first read must still occur, and the second guard can expose it.
 fn loaded_region(light: bool, lazy: bool) -> ([u64; 4], aot::VerifyAotBatch, aot::VerifyAotBatch) {

@@ -1,8 +1,8 @@
-//! Known bits and copies for one register-only run. Each bit is either
+//! Known bits and copies along one successful path. Each bit is either
 //! definitely set, possibly set, or definitely clear. A branch proof must hold
 //! for all values represented by the operands, including wraparound.
 
-use super::{mask, pure, region_op, writes, A_ADD, A_AND, A_OR, A_SUB, A_TEST, A_XOR};
+use super::{mask, region_op, writes, A_ADD, A_AND, A_OR, A_SUB, A_TEST, A_XOR};
 use crate::emu::fast::*;
 use crate::emu::Cpu;
 
@@ -150,6 +150,10 @@ impl Values {
         let constant = |v| fresh(Bits::constant(v));
         let arithmetic = |v: Option<u64>| v.map_or(fresh(Bits::UNKNOWN), constant);
         let v = match op.kind {
+            // Every read gets its own identity even at the same address. Only
+            // the upper zero bits of the completed load are predictable.
+            K_MOV_RM | K_MOVSX_RM => fresh(Bits::UNKNOWN),
+            K_MOVZX_RM => fresh(Bits::UNKNOWN.restrict((1 << (op.x & 63)) - 1)),
             K_MOV_RI => constant(op.imm),
             K_MOV_RR => self.get(op.r1),
             K_MOVZX_RR => fresh(self.get(op.r1).bits.restrict((1 << (op.x & 63)) - 1)),
@@ -226,23 +230,13 @@ impl Values {
     }
 }
 
-/// Start at the last effect boundary. A successful load can expose its result
-/// width but never its contents or facts about other registers across the load.
+/// Start after the last operation whose register effects are not modeled.
 pub(super) fn predicate(body: &[FastOp], cmp: &FastOp, cc: u8) -> Option<bool> {
     let mut state = Values::new();
-    let mut start = 0;
-    if let Some(i) = body.iter().rposition(|op| !pure(op)) {
-        let load = &body[i];
-        if region_op(load) {
-            let w = if load.kind == K_MOVZX_RM {
-                load.x & 63
-            } else {
-                load.w
-            };
-            state.regs[load.r0 as usize].bits.possible = u64::MAX >> (64 - w);
-        }
-        start = i + 1;
-    }
+    let start = body
+        .iter()
+        .rposition(|op| !region_op(op))
+        .map_or(0, |i| i + 1);
     for (i, op) in body.iter().enumerate().skip(start) {
         if writes(op) {
             state.assign(op, i);
