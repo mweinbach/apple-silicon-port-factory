@@ -201,3 +201,102 @@ fn conditional_runs_reject_nonuniform_stages_and_mutable_inputs() {
         assert!(Kernel::compile(&bad).is_none(), "change {change}");
     }
 }
+
+fn fields(sense: u8, scale: u8) -> Vec<FastOp> {
+    assemble(|a| {
+        let mut top = a.create_label();
+        a.set_label(&mut top).unwrap();
+        a.mov(r11d, edx).unwrap();
+        a.movzx(edx, byte_ptr(r9 + r10 * 2 + 1)).unwrap();
+        a.mov(esi, edx).unwrap();
+        a.and(esi, 0x5b).unwrap();
+        a.shl(esi, cl).unwrap();
+        a.or(r8d, esi).unwrap();
+        a.test(dl, dl).unwrap();
+        if sense & 1 == 0 {
+            a.setns(dl)
+        } else {
+            a.sets(dl)
+        }
+        .unwrap();
+        a.cmp(ecx, 27).unwrap();
+        if sense & 2 == 0 {
+            a.sete(bl)
+        } else {
+            a.setne(bl)
+        }
+        .unwrap();
+        a.or(bl, dl).unwrap();
+        if scale == 0 {
+            a.imul_3(edx, r11d, -12345).unwrap();
+        } else {
+            a.mov(edx, r11d).unwrap();
+            a.shl(edx, 17).unwrap();
+            if scale == 1 {
+                a.sub(edx, r11d)
+            } else {
+                a.add(edx, r11d)
+            }
+            .unwrap();
+        }
+        a.add(edx, r8d).unwrap();
+        a.add(ecx, 9).unwrap();
+        a.test(bl, bl).unwrap();
+        a.cmovne(r8d, eax).unwrap();
+        a.cmovne(ecx, edi).unwrap();
+        a.cmove(edx, r11d).unwrap();
+        a.add(r10, 1).unwrap();
+        a.cmp(r10, 61).unwrap();
+        a.jne(top).unwrap();
+    })
+}
+
+#[test]
+fn bit_fields_match_partial_registers_count_masking_and_conditional_resets() {
+    for sense in 0..4 {
+        for scale in 0..3 {
+            let ops = fields(sense, scale);
+            assert!(matches!(Kernel::compile(&ops), Some(Kernel::BitFields(_))));
+            for count in [0, 1, 9, 27, 31, 32, 255, u64::MAX] {
+                let mut data: [u8; 128] = core::array::from_fn(|i| (i * 83 + i / 23) as u8);
+                let mut cpu = input();
+                cpu.gpr[1] = count;
+                cpu.gpr[7] = count.wrapping_add(3);
+                cpu.gpr[0] = 0xf032_0001;
+                cpu.gpr[8] = 0xfe00_0002;
+                cpu.gpr[9] = data.as_mut_ptr() as u64;
+                cpu.gpr[10] = 0;
+                for limit in [0, 1, 2, 7, 31, 60, 64] {
+                    assert_eq!(compare(&ops, &cpu, limit, &mut data), limit.min(61));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn bit_fields_refuse_partial_aliases_live_inputs_and_unproven_flags() {
+    for i in 0..14 {
+        let mut ops = fields(0, 1);
+        match i {
+            0 => ops[0].r0 = 1,   // shift register
+            1 => ops[1].base = 3, // byte flag mutates an address term
+            2 => ops[2].r0 = 2,
+            3 => ops[4].w = 64,
+            4 => ops[6].r1 = 1,
+            5 => ops[7].x = 5,
+            6 => ops[8].w = 8,
+            7 => ops[9].r0 = 6,
+            8 => ops[10].x = A_XOR,
+            9 => ops[12].imm = 32,
+            10 => ops[13].r1 = 1,
+            11 => ops[17].r1 = 10,
+            12 => ops[18].r1 = 8,
+            _ => ops[19].x = 6,
+        }
+        assert!(
+            bitfields::BitFields::compile(&ops[..ops.len() - 1], 6).is_none(),
+            "case {i}"
+        );
+    }
+}

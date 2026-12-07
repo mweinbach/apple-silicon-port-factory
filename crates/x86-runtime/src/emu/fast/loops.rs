@@ -21,6 +21,7 @@ use std::sync::OnceLock;
 
 mod aggregate;
 mod batch;
+mod bitfields;
 mod control;
 mod coupled;
 mod fold;
@@ -250,6 +251,7 @@ kernels! {
     Coupled(coupled::Coupled) => COUPLED("coupled") heap split;
     Batch(batch::Batch) => BATCH("batch") heap split;
     Weighted(weighted::Weighted) => WEIGHTED("weighted") heap;
+    BitFields(bitfields::BitFields) => BIT_FIELDS("bit_fields") heap;
 }
 
 impl Plans {
