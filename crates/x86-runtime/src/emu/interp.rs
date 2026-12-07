@@ -636,11 +636,14 @@ unsafe fn interp_burst(
                         }
                         n += progress.steps;
                         if progress.done == blk_len {
-                            // Forward a consumed memory transfer without
-                            // reading the guest operand a second time.
+                            // Forward the result without repeating a guest memory read.
                             return BurstExit {
-                                fx: progress.exit, steps: n, last_ip: (*blk_start.add(blk_len - 1)).ip,
-                                next_off: 0, next_left: 0,
+                                fx: progress.exit,
+                                steps: n,
+                                // SAFETY: the stamped block ends at this consumed transfer.
+                                last_ip: unsafe { (*blk_start.add(blk_len - 1)).ip },
+                                next_off: 0,
+                                next_left: 0,
                             };
                         }
                         op = blk_start.add(progress.done);

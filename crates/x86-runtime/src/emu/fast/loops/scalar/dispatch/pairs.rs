@@ -122,7 +122,7 @@ macro_rules! first {
 // The second selector and the following token (possibly the tail) are
 // always present. They are immutable even when the second op is a store.
 macro_rules! pair {
-    ($label:literal, $prepare:expr, $first:ident, $next:expr $(, $load:ident)? $(,)?) => {
+    ($label:literal, $prepare:expr_2021, $first:ident, $next:expr_2021 $(, $load:ident)? $(,)?) => {
         concat!(
             $label, ": ldr {memo:w}, [{stream}], #4\n",
             $prepare, "\n", pairs::first!($first), "\n", $next, "\n",
