@@ -37,6 +37,8 @@ mod tests;
 #[cfg_attr(not(target_arch = "aarch64"), allow(unused_imports))]
 pub(super) use avx512::K_AVX512;
 pub(super) use decode::{fuse, lower};
+#[cfg(target_arch = "aarch64")]
+pub(super) use exec::sext;
 pub(super) use exec::{exec, run_chain, verifiable};
 #[cfg_attr(not(target_arch = "aarch64"), allow(unused_imports))]
 pub(super) use ext::{

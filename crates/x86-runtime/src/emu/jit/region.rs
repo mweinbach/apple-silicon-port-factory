@@ -35,8 +35,8 @@ impl OptStats {
     }
 }
 
-// A deliberately small set of total operations. Partial writes, RSP changes,
-// memory and any operation with implicit register/flag inputs fence both passes.
+// Total register operations only. Partial writes, RSP changes, memory,
+// variable shifts and implicit register/flag inputs fence both passes.
 fn pure(op: &FastOp) -> bool {
     use fast::*;
     if op.kind == K_NOP {
@@ -46,8 +46,15 @@ fn pure(op: &FastOp) -> bool {
         return false;
     }
     match op.kind {
-        K_MOV_RI => true,
+        K_MOV_RI | K_NEG_R | K_NOT_R | K_BSWAP_R => true,
         K_MOV_RR => op.r1 < 16,
+        K_MOVZX_RR => op.r1 < 16 && matches!(op.x & 63, 8 | 16),
+        K_MOVSX_RR => op.r1 < 16 && matches!(op.x & 63, 8 | 16 | 32),
+        K_LEA => op.base <= RNONE && op.index <= RNONE,
+        K_SHIFT_RI => {
+            matches!(op.x, SHIFT_SHL | SHIFT_SHR | SHIFT_SAR)
+                && (1..u64::from(op.w)).contains(&op.imm)
+        }
         K_ALU_RR | K_CMPJ_RR if op.r1 >= 16 => false,
         K_ALU_RR | K_ALU_RI | K_CMPJ_RR | K_CMPJ_RI => {
             matches!(
@@ -202,8 +209,32 @@ fn single_move(v: u64, w: u8) -> bool {
 
 fn writes(op: &FastOp) -> bool {
     use fast::*;
-    matches!(op.kind, K_MOV_RR | K_MOV_RI)
-        || (matches!(op.kind, K_ALU_RR | K_ALU_RI) && !matches!(op.x & 63, A_CMP | A_TEST))
+    matches!(
+        op.kind,
+        K_MOV_RR
+            | K_MOV_RI
+            | K_MOVZX_RR
+            | K_MOVSX_RR
+            | K_LEA
+            | K_NEG_R
+            | K_NOT_R
+            | K_BSWAP_R
+            | K_SHIFT_RI
+    ) || (matches!(op.kind, K_ALU_RR | K_ALU_RI) && !matches!(op.x & 63, A_CMP | A_TEST))
+}
+
+fn inputs(op: &FastOp) -> u16 {
+    use fast::*;
+    match op.kind {
+        K_MOV_RI | K_NOP => 0,
+        K_MOV_RR | K_MOVZX_RR | K_MOVSX_RR => 1 << op.r1,
+        K_LEA => {
+            let bit = |r| if r == RNONE { 0 } else { 1u16 << r };
+            bit(op.base) | bit(op.index)
+        }
+        K_ALU_RR | K_CMPJ_RR => (1 << op.r0) | (1 << op.r1),
+        _ => 1 << op.r0,
+    }
 }
 
 fn result(op: &FastOp, known: &[Option<u64>; 16]) -> Option<u64> {
@@ -211,7 +242,42 @@ fn result(op: &FastOp, known: &[Option<u64>; 16]) -> Option<u64> {
     let val = match op.kind {
         K_MOV_RI => op.imm,
         K_MOV_RR => known[op.r1 as usize]?,
+        K_MOVZX_RR => known[op.r1 as usize]? & ((1 << (op.x & 63)) - 1),
+        K_MOVSX_RR => sext(known[op.r1 as usize]?, op.x & 63),
+        K_LEA => {
+            let value = |r| {
+                if r == RNONE {
+                    Some(0)
+                } else {
+                    known[r as usize]
+                }
+            };
+            value(op.base)?
+                .wrapping_add(value(op.index)? << (op.x >> 6))
+                .wrapping_add_signed(op.disp)
+        }
+        K_NEG_R => known[op.r0 as usize]?.wrapping_neg(),
+        K_NOT_R => !known[op.r0 as usize]?,
+        K_BSWAP_R => {
+            let a = known[op.r0 as usize]?;
+            if op.w == 32 {
+                u64::from((a as u32).swap_bytes())
+            } else {
+                a.swap_bytes()
+            }
+        }
+        K_SHIFT_RI => {
+            let a = known[op.r0 as usize]? & mask(op.w);
+            match op.x {
+                SHIFT_SHL => a << op.imm,
+                SHIFT_SHR => a >> op.imm,
+                SHIFT_SAR => ((sext(a, op.w) as i64) >> op.imm) as u64,
+                _ => return None,
+            }
+        }
         K_ALU_RR if op.r0 == op.r1 && matches!(op.x & 63, A_SUB | A_XOR) => 0,
+        K_ALU_RI if op.x & 63 == A_AND && op.imm & mask(op.w) == 0 => 0,
+        K_ALU_RI if op.x & 63 == A_OR && op.imm & mask(op.w) == mask(op.w) => mask(op.w),
         K_ALU_RR | K_ALU_RI => {
             let a = known[op.r0 as usize]?;
             let b = if op.kind == K_ALU_RR {
@@ -253,6 +319,14 @@ fn simplify(ops: &mut [FastOp], wr: &mut [u16], mut live: u8, stats: &mut OptSta
             continue;
         }
         let value = result(op, &known);
+        // Known values always came from a full-width definition in this
+        // run. It already set the same ABI width for both r32 and r64.
+        if !flags_needed[i] && value.is_some() && known[op.r0 as usize] == value {
+            op.kind = K_NOP;
+            wr[i] = 0;
+            stats.removed += 1;
+            continue;
+        }
         known[op.r0 as usize] = value;
         if op.kind != K_MOV_RI && !flags_needed[i] {
             if let Some(v) = value.filter(|&v| single_move(v, op.w)) {
@@ -279,12 +353,7 @@ fn simplify(ops: &mut [FastOp], wr: &mut [u16], mut live: u8, stats: &mut OptSta
         if defines {
             used &= !dst;
         }
-        if !matches!(op.kind, K_MOV_RR | K_MOV_RI) {
-            used |= dst;
-        }
-        if matches!(op.kind, K_MOV_RR | K_ALU_RR | K_CMPJ_RR) {
-            used |= 1u16 << op.r1;
-        }
+        used |= inputs(op);
     }
 }
 
@@ -404,7 +473,7 @@ mod tests {
             seed
         };
         let mut stats = OptStats::default();
-        for trial in 0..4096 {
+        for trial in 0..32768 {
             let mut a = Cpu::new_zeroed();
             let mut b = Cpu::new_zeroed();
             for i in 0..16 {
@@ -423,12 +492,33 @@ mod tests {
             for op in ops.iter_mut() {
                 op.r0 = (next() % 4) as u8;
                 op.r1 = (next() % 4) as u8;
-                op.kind = [K_MOV_RI, K_MOV_RR, K_ALU_RR, K_ALU_RI][(next() % 4) as usize];
+                let kinds = [
+                    K_MOV_RI, K_MOV_RR, K_ALU_RR, K_ALU_RI, K_MOV_RI, K_MOVSX_RR, K_MOVZX_RR,
+                    K_LEA, K_MOV_RI, K_SHIFT_RI, K_NEG_R, K_NOT_R, K_BSWAP_R,
+                ];
+                let limit = if trial < 4096 { 4 } else { kinds.len() };
+                op.kind = kinds[next() as usize % limit];
                 op.w = if next() & 1 == 0 { 32 } else { 64 };
                 op.x = (next() % 7) as u8;
                 op.imm = [next(), next() & 0xffff, 0, !0, u32::MAX as u64, 1]
                     [(next() % 6) as usize]
                     & mask(op.w);
+                match op.kind {
+                    K_MOVZX_RR => op.x = [8, 16][next() as usize & 1],
+                    K_MOVSX_RR => op.x = [8, 16, 32][next() as usize % 3],
+                    K_LEA => {
+                        let regs = [0, 1, 2, 3, 4, RNONE];
+                        op.base = regs[next() as usize % regs.len()];
+                        op.index = regs[next() as usize % regs.len()];
+                        op.disp = next() as i32 as i64;
+                        op.x = ((next() & 3) << 6) as u8;
+                    }
+                    K_SHIFT_RI => {
+                        op.x = [SHIFT_SHL, SHIFT_SHR, SHIFT_SAR][next() as usize % 3];
+                        op.imm = 1 + next() % (u64::from(op.w) - 1);
+                    }
+                    _ => {}
+                }
                 assert!(pure(op));
                 unsafe {
                     fast::exec(&mut a, op);
@@ -448,6 +538,73 @@ mod tests {
             assert_eq!(flags(&a), flags(&b), "flags at trial {trial}");
         }
         assert!(stats.folded > 1000 && stats.removed > 1000, "{stats:?}");
+    }
+
+    #[test]
+    fn address_operands_stay_live_and_dynamic_or_partial_forms_end_runs() {
+        let lea = FastOp {
+            kind: K_LEA,
+            w: 64,
+            r0: 7,
+            base: 3,
+            index: 8,
+            x: 3 << 6,
+            disp: -1,
+            ..FastOp::default()
+        };
+        let mut known = [None; 16];
+        known[3] = Some(u64::MAX);
+        known[8] = Some(2);
+        assert_eq!(inputs(&lea), (1 << 3) | (1 << 8));
+        assert_eq!(result(&lea, &known), Some(14));
+        for op in [
+            FastOp {
+                base: B_GS | 3,
+                ..lea
+            },
+            FastOp {
+                base: B_ADDR32 | 3,
+                ..lea
+            },
+            FastOp {
+                index: RNONE + 1,
+                ..lea
+            },
+            FastOp { w: 16, ..lea },
+            FastOp { r0: 4, ..lea },
+            FastOp {
+                kind: K_SHIFT_RCL,
+                x: SHIFT_SHL,
+                ..lea
+            },
+            FastOp {
+                kind: K_SHIFT_RI,
+                x: SHIFT_SHR,
+                imm: 0,
+                ..lea
+            },
+            FastOp {
+                kind: K_SHIFT_RI,
+                x: SHIFT_SHR,
+                imm: 32,
+                w: 32,
+                ..lea
+            },
+            FastOp {
+                kind: K_MOVSX_RR,
+                r1: 0x81,
+                x: 8,
+                ..lea
+            },
+            FastOp {
+                kind: K_MOVZX_RR,
+                r1: 2,
+                x: 32,
+                ..lea
+            },
+        ] {
+            assert!(!pure(&op));
+        }
     }
 
     fn build(bytes: &[u8], len: usize, budget: bool) -> (Prep, OptStats<u8>) {
@@ -529,6 +686,45 @@ mod tests {
             ], // memory fence
         ] {
             assert_eq!(build(code, 1024, true).1.branches, 0, "{code:x?}");
+        }
+    }
+
+    #[test]
+    fn extensions_and_address_math_collapse_across_a_jump() {
+        for (imm, ops, expected) in [
+            (
+                0x1122_3344u32,
+                &[
+                    0x0f, 0xb6, 0xc0, // movzx eax, al
+                    0x8d, 0x44, 0x40, 0x03, // lea eax, [rax + rax*2 + 3]
+                    0xc1, 0xe0, 0x02, // shl eax, 2
+                    0xf7, 0xd0, // not eax
+                ][..],
+                0xffff_fcc3,
+            ),
+            (
+                0x8000,
+                &[
+                    0x0f, 0xbf, 0xc0, // movsx eax, ax
+                    0xf7, 0xd8, // neg eax
+                    0x0f, 0xc8, // bswap eax
+                    0xc1, 0xf8, 0x08, // sar eax, 8
+                ][..],
+                0x8000,
+            ),
+        ] {
+            let mut code = vec![0xb8];
+            code.extend(imm.to_le_bytes());
+            code.extend([0xeb, 1, 0xcc]);
+            code.extend(ops);
+            code.extend([0x85, 0xc9, 0x74, 1, 0xc3, 0xc3]); // test ecx, ecx / jz
+            let (p, stats) = build(&code, 1024, true);
+            assert_eq!((stats.joins, stats.forward_slots), (1, 2), "{stats:?}");
+            assert_eq!((p.k, stats.removed, stats.folded), (8, 4, 4));
+            assert!(p.ops[..5].iter().all(|op| op.kind == K_NOP));
+            assert_eq!((p.ops[5].kind, p.ops[5].imm), (K_MOV_RI, expected));
+            assert_eq!(p.ops[2].ip, p.ops[0].ip + 8);
+            assert_eq!(p.ops[6].ip, p.ops[2].ip + ops.len() as u64);
         }
     }
 

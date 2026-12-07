@@ -309,7 +309,7 @@ impl Cpu {
 }
 
 #[inline(always)]
-pub(super) fn sext(v: u64, sw: u8) -> u64 {
+pub(in crate::emu) fn sext(v: u64, sw: u8) -> u64 {
     match sw {
         8 => v as i8 as i64 as u64,
         16 => v as i16 as i64 as u64,
