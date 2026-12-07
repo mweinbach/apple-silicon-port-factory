@@ -305,6 +305,10 @@ fn compare_loop(
     if trips != expected {
         return DiffResult::Critical("trips", format!("got={trips} want={expected}"));
     }
+    compare_interpreter_state(got, want, mem_got, mem_want)
+}
+
+fn compare_interpreter_state(got: &Cpu, want: &Cpu, mem_got: &[u8], mem_want: &[u8]) -> DiffResult {
     if got.last_bits != want.last_bits {
         return DiffResult::Critical(
             "last_bits",
@@ -499,3 +503,5 @@ pub(super) fn verify(
 
 #[cfg(test)]
 mod bench;
+#[cfg(test)]
+mod prefixes;
