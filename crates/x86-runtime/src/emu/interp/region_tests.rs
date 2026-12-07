@@ -447,7 +447,16 @@ fn split_reduction_requires_both_stamps_and_matches_all_budget_cuts() {
 #[test]
 fn setup_across_a_decode_boundary_requires_both_layouts_and_a_full_first_trip() {
     let data: Vec<u8> = (0..8192).map(|i| (i * 41 + i / 13) as u8).collect();
-    for loads in [28, 30, 31, 36] {
+    // CMP can be the final instruction in either the first-trip layout
+    // (4 + 26 loads + ADD + CMP) or the independent loop (30 + 2).
+    for (loads, compare) in [
+        (26, true),
+        (28, false),
+        (30, false),
+        (30, true),
+        (31, false),
+        (36, false),
+    ] {
         let stride = loads * 32;
         let start = guest(|a| {
             a.set_prefer_short_branch(false);
@@ -462,6 +471,9 @@ fn setup_across_a_decode_boundary_requires_both_layouts_and_a_full_first_trip() 
                     .unwrap();
             }
             a.add(rax, stride).unwrap();
+            if compare {
+                a.cmp(rax, 0).unwrap();
+            }
             a.jne(top).unwrap();
         });
         let mut bc = Box::new(BlockCache::new());
@@ -489,7 +501,7 @@ fn setup_across_a_decode_boundary_requires_both_layouts_and_a_full_first_trip() 
         );
         let (main, at, body, end) = stamp(&mut bc, head);
         let mut sites = vec![outer, old_tail, main];
-        if loads + 2 > BLK_MAX_INSNS as i32 {
+        if loads + 2 + i32::from(compare) > BLK_MAX_INSNS as i32 {
             let (tail, _, _, _) = stamp(&mut bc, end);
             sites.push(tail);
             bc.loops
@@ -500,7 +512,11 @@ fn setup_across_a_decode_boundary_requires_both_layouts_and_a_full_first_trip() 
             bc.index[main].burst_tag = loops::TAG;
             bc.index[main].burst_data = id;
         }
-        let first_trip = (loads + 6) as u32;
+        let first_trip = (loads + 6 + i32::from(compare)) as u32;
+        if compare {
+            let boundary = if loads == 26 { off } else { at };
+            assert_eq!(bc.ops[boundary + BLK_MAX_INSNS - 1].kind, fast::K_ALU_RI);
+        }
         assert_eq!(
             bc.loops
                 .setup_boundary(&bc.index, &bc.ops, start, epoch, first_trip),

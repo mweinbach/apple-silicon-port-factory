@@ -36,8 +36,19 @@ fn remember_setup(index: &mut [BlkEntry], arena: &[FastOp], tail: usize, epoch: 
     if prefix == 0 || first[..prefix].iter().any(|op| op.kind == K_GENERIC) {
         return None;
     }
-    let combined = arena.get(off..end.off as usize + suffix.len())?;
-    Kernel::compile(&combined[prefix..])?;
+    let body = arena.get(off + prefix..end.off as usize + suffix.len())?;
+    if suffix.len() == 1 {
+        // A decoder cut may be exactly between CMP and Jcc. Recreate
+        // the independent head's encoding only in the planning copy.
+        // A nonempty prefix leaves room for the branch in this array.
+        let mut scratch = [FastOp::default(); BLK_MAX_INSNS];
+        let joined = scratch.get_mut(..body.len())?;
+        joined.copy_from_slice(body);
+        fuse(joined);
+        Kernel::compile(joined)?;
+    } else {
+        Kernel::compile(body)?;
+    }
     index[slot].burst_tag = ENTRY_TAG;
     index[slot].burst_data = u16::from_le_bytes([prefix as u8, end.len]);
     Some(())
@@ -173,8 +184,10 @@ impl Plans {
         if slot == tail || branch.kind != K_JCC || branch.imm != head {
             return None;
         }
-        // Preserve all blocks' existing FastOps. Fusing across the boundary
-        // would change the baseline interpreter's budget and resume behavior.
+        // Normalize a compare split from its branch only for the proof.
+        // Executing the cached blocks at a partial cut must still see the
+        // original, unfused compare and the separate branch entry.
+        fuse(&mut joined[len - 2..len]);
         let id = self.prepare_cached(&joined[..len], index[slot].off, arena, index, epoch)?;
         let plan = self.slots[usize::from(id)].as_mut()?;
         plan.middle_off = middle_off;
