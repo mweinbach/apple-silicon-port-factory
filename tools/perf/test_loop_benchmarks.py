@@ -4,10 +4,22 @@ import unittest
 
 from bench_nojit import comparison, live_blocks, read_control, read_times
 from bench_pe_loops import TEST, aggregate, parse
-from loop_fixtures import SUITES, cases
+from loop_fixtures import SUITES, body, cases
 
 
 class TimingPackets(unittest.TestCase):
+    def test_call_sizes_change_work_and_data_together(self):
+        for n in (256, 1024, 4096):
+            asm = body(16384, False, "assembly", n)
+            self.assertIn(f"mov r11d, {16384 // n}\n", asm)
+            self.assertIn(f"mov r10d, {n}\n", asm)
+            self.assertIn("mov r10d, 16\n", asm)
+            self.assertIn(f".zero {n * 8}\n", asm)
+            self.assertEqual(body(16384, False, "mixed", n).count(".byte "), n // 4)
+        for iterations, n in ((16384, 128), (16384, 0), (1025, 1024), (0, 1024)):
+            with self.assertRaises(ValueError):
+                body(iterations, False, "compiled", n)
+
     def test_guest_and_oracle_coverage(self):
         for suite in SUITES:
             names = cases(suite)

@@ -17,7 +17,7 @@ from statistics import geometric_mean, median
 import subprocess
 import tempfile
 
-from loop_fixtures import STRIDE, SUITES, build, cases
+from loop_fixtures import DEFAULT_ELEMENTS, ELEMENT_COUNTS, SUITES, build, cases
 
 
 MODES = {
@@ -183,18 +183,20 @@ def main():
     parser.add_argument("--suite", choices=SUITES, default="assembly")
     parser.add_argument("--runner", type=Path, default=release / "port-runner")
     parser.add_argument("--iterations", type=int, default=1 << 20)
+    parser.add_argument("--elements", type=int, choices=ELEMENT_COUNTS, default=DEFAULT_ELEMENTS,
+                        help="elements per call, except the fixed 16-byte short scan")
     parser.add_argument("--samples", type=int, default=5)
     parser.add_argument("--runs", type=int, default=len(MODES))
     parser.add_argument("--out-root", type=Path, default=Path("out/bench-nojit"))
     parser.add_argument("--oracle", action="store_true", help="check every result with Rosetta")
     args = parser.parse_args()
-    if args.runs < 1 or not 1 <= args.samples <= 64 or not 0 < args.iterations <= 2**31 or args.iterations % STRIDE:
-        parser.error(f"need positive runs, 1..64 samples, and a positive multiple of {STRIDE} iterations up to 2**31")
+    if args.runs < 1 or not 1 <= args.samples <= 64 or not 0 < args.iterations <= 2**31 or args.iterations % args.elements:
+        parser.error(f"need positive runs, 1..64 samples, and a positive multiple of {args.elements} iterations up to 2**31")
     args.out_root.mkdir(parents=True, exist_ok=True)
     root = Path(tempfile.mkdtemp(prefix="run-", dir=args.out_root.resolve()))
     print(f"Logs in {root}", flush=True)
     runner = args.runner.resolve()
-    guest = build(root / "guest", args.iterations, args.samples, args.oracle, args.suite)
+    guest = build(root / "guest", args.iterations, args.samples, args.oracle, args.suite, args.elements)
     names = cases(args.suite)
     hashes = {"runner": digest(runner), "guest": digest(guest)}
     control = {}
@@ -236,7 +238,8 @@ def main():
           f"within 2x JIT {stats['within_2x_jit']}/{len(names)}, "
           f"specialized guest steps {stats['loop_step_fraction']:.2%}")
     print("Median paired geometric means", stats["median_paired_geomeans"])
-    report = dict(suite=args.suite, iterations=args.iterations, samples=args.samples, runs=args.runs, oracle=args.oracle,
+    report = dict(suite=args.suite, elements=args.elements, iterations=args.iterations,
+                  samples=args.samples, runs=args.runs, oracle=args.oracle,
                   results=control, coverage=coverage, median_ns_per_iteration=summary, comparison=stats, sha256=hashes)
     (root / "results.json").write_text(json.dumps(report, indent=2) + "\n")
 
