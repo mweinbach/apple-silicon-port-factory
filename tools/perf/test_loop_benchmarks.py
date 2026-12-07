@@ -161,6 +161,15 @@ class CombinedReports(unittest.TestCase):
         self.assertAlmostEqual(stats["median_paired_geomeans"]["fast_over_loops"], 4 ** (n / (n + m)))
         self.assertEqual(stats["loop_step_fraction"], 0.5)
 
+    def test_do_not_mix_library_optimization_levels(self):
+        a, b = self.record("zstd", 2), self.record("sqlite", 2)
+        a[0]["library_opt"] = "O3"
+        b[0]["library_opt"] = "Os"
+        with self.assertRaisesRegex(RuntimeError, "settings differ"):
+            combine([a, b])
+        b[0]["library_opt"] = "O3"
+        self.assertEqual(combine([a, b])["config"]["library_opt"], "O3")
+
     def test_reject_unequal_configs_incomplete_rounds_and_inconsistent_audits(self):
         a = self.record("compiled", 4)
         for change in range(9):
@@ -201,6 +210,24 @@ class SavedWorkloads(unittest.TestCase):
         (guest.parent / "control.txt").write_text("".join(f"{name} 123\n" for name in cases("zstd")))
         (root / "results.json").write_text(json.dumps(report))
         return report, guest
+
+    @patch("sys.stderr")
+    def test_library_optimization_cannot_relabel_a_saved_guest_or_a_kernel(self, _err):
+        for argv in (["--suite", "compiled"], ["--replay", "unused"]):
+            with patch("sys.argv", ["bench_nojit", *argv, "--library-opt", "O3"]), self.assertRaises(SystemExit):
+                bench_nojit.main()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            report, _ = self.fixture(root)
+            for opt in ("O3", "Os", "O2", "unknown"):
+                report["library_opt"] = opt
+                (root / "results.json").write_text(json.dumps(report))
+                if opt == "unknown":
+                    with self.assertRaisesRegex(RuntimeError, "library optimization"):
+                        bench_nojit.saved_workload(root)
+                else:
+                    saved, _ = bench_nojit.saved_workload(root)
+                    self.assertEqual(saved["library_opt"], opt)
 
     def test_reject_multiple_or_partial_compiled_receipts(self):
         log = "guest instrs 42: aot 0 (0%), runtime_jit 42 (100%)\nruntime_jit_compiles: 1 (reasons: [])\n"
@@ -265,6 +292,29 @@ class SavedWorkloads(unittest.TestCase):
 
 
 class RunnerComparisons(unittest.TestCase):
+    @patch("builtins.print")
+    def test_jit_comparison_requires_exclusive_jit_execution_for_both_runners(self, _print):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            report, guest = SavedWorkloads.fixture(root)
+            report["library_opt"] = "Os"
+            (root / "results.json").write_text(json.dumps(report))
+            fields = [1_000_000_000]
+            for i in range(2 * len(cases("zstd"))):
+                fields.extend([2 * i, 2 * i + 1, 123])
+            packet = "TIMING01" + "".join(f"{v:016X}" for v in fields) + "\n"
+            receipt = "guest instrs 42: aot 0 (0%), runtime_jit 42 (100%)\nruntime_jit_compiles: 1 (reasons: [])\n"
+            with patch("compare_nojit.launch", return_value=packet + receipt) as launch:
+                data = compare_nojit.compare(root, guest, guest, 2, root, mode="jit")
+                self.assertEqual((data["mode"], data["library_opt"]), ("jit", "Os"))
+                self.assertEqual(data["coverage"]["candidate"], {"steps": 42, "compiles": 1})
+                self.assertEqual([call.args[3] for call in launch.call_args_list], ["jit"] * 6)
+            for bad in [receipt.replace("jit 42", "jit 41"), receipt.replace("compiles: 1", "compiles: 0"),
+                        receipt.replace("42", "40"), "loop-profile region_guest_ops=42\n"]:
+                with patch("compare_nojit.launch", side_effect=[packet + receipt, packet + bad]), \
+                        self.assertRaises(RuntimeError):
+                    compare_nojit.compare(root, guest, guest, 2, root, mode="jit")
+
     def test_ratios_pair_the_same_round_before_combining_queries(self):
         runs = [{"baseline": {"a": [a, a, 999], "b": [2]},
                  "candidate": {"a": [c, c, 999], "b": [8]}}

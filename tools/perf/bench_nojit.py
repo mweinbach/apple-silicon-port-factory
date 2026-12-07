@@ -18,8 +18,8 @@ from statistics import geometric_mean, median
 import subprocess
 import tempfile
 
-from loop_fixtures import (DEFAULT_ELEMENTS, ELEMENT_COUNTS, SUITES, build, cases, payload_bytes,
-                           zlib_control, zlib_files)
+from loop_fixtures import (DEFAULT_ELEMENTS, ELEMENT_COUNTS, LIBRARIES, LIBRARY_OPTS, SUITES,
+                           build, cases, payload_bytes, zlib_control, zlib_files)
 import sqlite_fixture
 import zstd_fixture
 
@@ -204,6 +204,8 @@ def saved_workload(folder):
     require(suite in SUITES and type(elements) is int and elements in ELEMENT_COUNTS, "unknown reference workload")
     require(type(iterations) is int and 0 < iterations <= 2**31 and iterations % elements == 0
             and type(samples) is int and 1 <= samples <= 64, "invalid reference sample configuration")
+    if "library_opt" in report:
+        require(suite in LIBRARIES and report["library_opt"] in LIBRARY_OPTS, "invalid reference library optimization")
     control, names = report["results"], cases(suite)
     require(set(control) == set(names) and all(type(v) is int and 0 <= v < 2**64 for v in control.values()),
             "incomplete or invalid reference results")
@@ -233,7 +235,8 @@ def build_workload(root, args):
         inputs = {f.name: f for f in sqlite_fixture.files(args.sqlite_source)}
     sources = {name: digest(f) for name, f in inputs.items()}
     guest = build(root / "guest", args.iterations, args.samples, args.oracle,
-                  args.suite, args.elements, args.zlib_source, args.zstd_lib, args.sqlite_source)
+                  args.suite, args.elements, args.zlib_source, args.zstd_lib, args.sqlite_source,
+                  library_opt=args.library_opt)
     if sources:
         require(sources == {name: digest(f) for name, f in inputs.items()}, "external source changed during compilation")
     names = cases(args.suite)
@@ -274,6 +277,8 @@ def main():
     parser.add_argument("--zlib-source", type=Path, help="unmodified zlib source directory for --suite zlib")
     parser.add_argument("--zstd-lib", type=Path, help="unmodified Zstandard lib directory for --suite zstd")
     parser.add_argument("--sqlite-source", type=Path, help="SQLite amalgamation directory for --suite sqlite")
+    parser.add_argument("--library-opt", choices=LIBRARY_OPTS,
+                        help="C optimization level for library guests and x86 controls (default O2)")
     parser.add_argument("--runner", type=Path, default=release / "port-runner")
     parser.add_argument("--iterations", type=int, help="iterations per sample (default 1048576, SQLite at least 16384)")
     parser.add_argument("--elements", type=int, choices=ELEMENT_COUNTS,
@@ -286,14 +291,19 @@ def main():
     reference = None
     if args.replay:
         if (args.suite or args.elements is not None or args.iterations is not None or args.samples is not None
-                or args.oracle or args.zlib_source or args.zstd_lib or args.sqlite_source):
+                or args.oracle or args.zlib_source or args.zstd_lib or args.sqlite_source or args.library_opt):
             parser.error("--replay takes its suite, sources, controls and sample settings from the saved run")
         reference, original = saved_workload(args.replay)
         args.suite, args.elements = reference["suite"], reference["elements"]
         args.iterations, args.samples = reference["iterations"], reference["samples"]
         args.oracle = reference["oracle"]
+        args.library_opt = reference.get("library_opt")
     else:
         args.suite = args.suite or "assembly"
+        if args.suite in LIBRARIES:
+            args.library_opt = args.library_opt or "O2"
+        elif args.library_opt:
+            parser.error("--library-opt requires a zlib, zstd or sqlite guest")
         args.elements = args.elements if args.elements is not None else DEFAULT_ELEMENTS
         args.samples = args.samples if args.samples is not None else 5
         if args.iterations is None:
@@ -360,6 +370,8 @@ def main():
     report = dict(suite=args.suite, elements=args.elements, iterations=args.iterations,
                   samples=args.samples, runs=args.runs, oracle=args.oracle,
                   results=control, coverage=coverage, median_ns_per_iteration=summary, comparison=stats, sha256=hashes)
+    if args.library_opt:
+        report["library_opt"] = args.library_opt
     if reference is not None:
         report["replayed_from_runner"] = reference["sha256"]["runner"]
     (root / "results.json").write_text(json.dumps(report, indent=2) + "\n")

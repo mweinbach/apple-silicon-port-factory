@@ -19,8 +19,9 @@ import zstd_fixture
 # of two also keep the fixed 16-element short scan's work exact.
 ELEMENT_COUNTS = tuple(1 << shift for shift in range(8, 17))
 DEFAULT_ELEMENTS = 1024
-SUITES = ("assembly", "compiled", "scalar", "compact", "avx2", "mixed", "general", "float",
-          "zlib", "zstd", "sqlite")
+LIBRARIES = ("zlib", "zstd", "sqlite")
+LIBRARY_OPTS = ("O2", "O3", "Os")
+SUITES = ("assembly", "compiled", "scalar", "compact", "avx2", "mixed", "general", "float") + LIBRARIES
 
 
 def c_source(suite: str) -> Path:
@@ -362,14 +363,17 @@ def timing_driver(names, samples, *, sqlite=False):
 
 
 def build(root: Path, iterations: int, samples: int, oracle: bool, suite="assembly",
-          elements=DEFAULT_ELEMENTS, zlib_source=None, zstd_lib=None, sqlite_source=None) -> Path:
+          elements=DEFAULT_ELEMENTS, zlib_source=None, zstd_lib=None, sqlite_source=None, *,
+          library_opt=None) -> Path:
+    if library_opt is not None and (suite not in LIBRARIES or library_opt not in LIBRARY_OPTS):
+        raise ValueError("invalid library optimization setting")
     root.mkdir(parents=True, exist_ok=True)
     (root / "loops.S").write_text(windows(iterations, samples, suite, elements), encoding="ascii")
     extra = []
     if suite != "assembly":
         (root / "workloads.c").write_bytes(c_source(suite).read_bytes())
         (root / "loop_driver.h").write_bytes(Path(__file__).with_name("loop_driver.h").read_bytes())
-        optimization = "-Oz" if suite == "compact" else "-O2"
+        optimization = "-Oz" if suite == "compact" else "-" + (library_opt or "O2")
         isa = "-mavx2" if suite == "avx2" else "-msse4.2"
         extra = [optimization, "-fno-stack-protector", isa, f"-DELEMENTS={elements}",
                  f"-DREPEATS={iterations // elements}"]

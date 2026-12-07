@@ -25,6 +25,8 @@ def combine(records):
         require(name in SUITES and name not in suites, f"invalid or duplicate suite {name}")
         config = {key: report[key] for key in ("elements", "iterations", "samples", "runs", "oracle")}
         config["runner"] = report["sha256"]["runner"]
+        if "library_opt" in report:
+            config["library_opt"] = report["library_opt"]
         if common is None:
             common = config
             rounds = [{m: {} for m in MODES} for _ in range(config["runs"])]

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare two no-JIT runners using saved bench_nojit guest programs.
+"""Compare interpreter or warm JIT time across two runners on one saved guest.
 
 Alternate the order of the two fresh processes each round. A ratio below
 one means the candidate took less time. Audits run outside the timed pairs.
@@ -12,7 +12,8 @@ from pathlib import Path
 from statistics import geometric_mean, median
 import tempfile
 
-from bench_nojit import digest, interpreter_coverage, launch, read_times, require, saved_workload
+from bench_nojit import (compiled_coverage, digest, interpreter_coverage, launch, read_times,
+                         require, saved_workload)
 from loop_fixtures import cases
 
 
@@ -41,11 +42,12 @@ def paired(runs, names):
     }
 
 
-def compare(folder, baseline, candidate, count, out):
+def compare(folder, baseline, candidate, count, out, *, mode="loops"):
+    require(mode in ("loops", "jit"), "unsupported comparison mode")
     report, guest = saved_workload(folder)
     suite, elements = report["suite"], report["elements"]
     control, names = report["results"], cases(suite)
-    expected = report["coverage"]["loops"]["steps"]
+    expected = report["coverage"][mode]["steps"]
     runners = {"baseline": baseline, "candidate": candidate}
     files = dict(runners, guest=guest)
     hashes = {key: digest(file) for key, file in files.items()}
@@ -56,10 +58,10 @@ def compare(folder, baseline, candidate, count, out):
 
     def measure(key, label, audit=False):
         d = root / f"{label}-{key}"
-        log = launch(runners[key], guest, d, "loops", d / "cache", audit=audit)
+        log = launch(runners[key], guest, d, mode, d / "cache", audit=audit)
         times = read_times(log, report["iterations"], report["samples"], control, suite)
         if audit:
-            coverage[key] = interpreter_coverage(log, "loops", suite)
+            coverage[key] = compiled_coverage(log, mode) if mode == "jit" else interpreter_coverage(log, mode, suite)
             require(coverage[key]["steps"] == expected, f"{key} instruction count changed")
         return times
 
@@ -73,9 +75,11 @@ def compare(folder, baseline, candidate, count, out):
     require(hashes == {key: digest(file) for key, file in files.items()}, "runner or guest changed during timing")
     summary = paired(runs, names)
     result = {k: report[k] for k in ("suite", "elements", "iterations", "samples", "oracle", "results")}
-    result.update(runs=count, sha256=hashes, coverage=coverage, candidate_over_baseline=summary)
+    if "library_opt" in report:
+        result["library_opt"] = report["library_opt"]
+    result.update(mode=mode, runs=count, sha256=hashes, coverage=coverage, candidate_over_baseline=summary)
     (root / "results.json").write_text(json.dumps(result, indent=2) + "\n")
-    print(f"{suite} {elements} candidate / baseline", summary, flush=True)
+    print(f"{suite} {elements} {mode} candidate / baseline", summary, flush=True)
     return result
 
 
@@ -84,6 +88,8 @@ def main():
     parser.add_argument("folders", type=Path, nargs="+", help="completed bench_nojit run directories")
     parser.add_argument("--baseline-runner", type=Path, required=True)
     parser.add_argument("--runner", type=Path, required=True, help="candidate port-runner")
+    parser.add_argument("--mode", choices=("loops", "jit"), default="loops",
+                        help="compare the optimized interpreter (default) or check warm JIT time")
     parser.add_argument("--runs", type=int, default=20, help="paired rounds per guest")
     parser.add_argument("--out-root", type=Path, default=Path("out/compare-nojit"))
     args = parser.parse_args()
@@ -92,7 +98,7 @@ def main():
     args.out_root.mkdir(parents=True, exist_ok=True)
     for folder in args.folders:
         compare(folder.resolve(), args.baseline_runner.resolve(), args.runner.resolve(),
-                args.runs, args.out_root.resolve())
+                args.runs, args.out_root.resolve(), mode=args.mode)
 
 
 if __name__ == "__main__":
