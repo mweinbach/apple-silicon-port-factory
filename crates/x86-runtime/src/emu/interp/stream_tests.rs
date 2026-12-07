@@ -436,6 +436,69 @@ fn projected_lookup_keeps_old_and_new_values_live_across_intervening_memory() {
 }
 
 #[test]
+fn projected_groups_keep_frame_accesses_on_the_correct_side_of_each_output() {
+    let head = guest(|a| {
+        let mut exit = a.create_label();
+        for i in 0..6 {
+            a.mov(rax, rbx).unwrap();
+            a.shr(rax, 60).unwrap();
+            a.mov(r8d, dword_ptr(r12 + rax * 4 + 4)).unwrap();
+            a.mov(ecx, r8d).unwrap();
+            a.shr(ecx, 16).unwrap();
+            a.shl(rbx, cl).unwrap();
+            match i % 3 {
+                0 => {
+                    a.mov(word_ptr(r14), r8w).unwrap();
+                    a.mov(r9, qword_ptr(rbp + 8)).unwrap();
+                    a.shr(r8d, 24).unwrap();
+                    a.lea(r14, ptr(r9 + r8)).unwrap();
+                    a.mov(qword_ptr(rbp + 8), r14).unwrap();
+                }
+                1 => {
+                    a.mov(qword_ptr(rbp + 16), r14).unwrap();
+                    a.mov(r10, qword_ptr(rbp + 24)).unwrap();
+                    a.mov(word_ptr(r10), r8w).unwrap();
+                }
+                _ => {
+                    a.mov(qword_ptr(rbp + 32), r10).unwrap();
+                    a.mov(qword_ptr(rbp + 40), r8).unwrap();
+                    a.mov(word_ptr(r14), r8w).unwrap();
+                }
+            }
+        }
+        a.test(rbx, rbx).unwrap();
+        a.je(exit).unwrap();
+        a.nop().unwrap();
+        a.set_label(&mut exit).unwrap();
+    });
+    let (mut bc, _, epoch, full) = warm_head(head);
+    for skew in 0..8 {
+        let mut data = [0x0201_baadu32; 256];
+        let base = data.as_mut_ptr() as u64;
+        let frame = base + 640 + skew;
+        let target = base + 192;
+        // The first output edits the low halfword of the reloaded pointer.
+        // Choose both pointers inside the array even across a 64 KiB boundary.
+        data[1] = 0x0201_0000 | u32::from(target as u16);
+        let mut init = input(base, false);
+        init.rip = head;
+        init.gpr[3] = 1;
+        init.gpr[5] = frame;
+        init.gpr[14] = frame + 8;
+        init.jx.lb_on = (skew & 1) as u8;
+        for later in [0, u64::MAX, base + 4, base + 313, frame + 16] {
+            unsafe {
+                core::ptr::write_unaligned((frame + 8) as *mut u64, target ^ 1);
+                core::ptr::write_unaligned((frame + 24) as *mut u64, later);
+            }
+            check_cuts(&mut bc, &init, epoch, full, &mut data);
+            data.fill(0x0201_baad);
+            data[1] = 0x0201_0000 | u32::from(target as u16);
+        }
+    }
+}
+
+#[test]
 fn projected_streams_decline_bad_ranges_and_unsupported_operand_changes_atomically() {
     let (mut bc, slots, epoch, full) = projected(5, false);
     let first = bc.index[slots[0]];

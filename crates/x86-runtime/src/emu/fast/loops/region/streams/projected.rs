@@ -99,6 +99,10 @@ enum Kind {
     Add,
     Decode,
     DecodeEmit,
+    DecodeSpill,
+    DecodeSpillReload,
+    DecodeAdvance,
+    DecodeReloadAdvance,
     AddSave,
 }
 
@@ -160,6 +164,20 @@ impl Step {
         for i in 0..steps.len() {
             let slot = (FIRST + i) as u8;
             match &mut steps[i..] {
+                // Frame accesses can separate a lookup from its store.
+                // Keep both before the output even when the frame aliases it.
+                [read, save, access, emit, ..]
+                    if matches!(read.kind, Kind::Decode)
+                        && matches!(save.kind, Kind::Save)
+                        && matches!(emit.kind, Kind::Emit)
+                        && emit.reg == slot =>
+                {
+                    match access.kind {
+                        Kind::Save => read.kind = Kind::DecodeSpill,
+                        Kind::Reload => read.kind = Kind::DecodeSpillReload,
+                        _ => {}
+                    }
+                }
                 [read, emit, ..]
                     if matches!(read.kind, Kind::Decode)
                         && matches!(emit.kind, Kind::Emit)
@@ -175,6 +193,36 @@ impl Step {
                     add.kind = Kind::AddSave;
                 }
                 _ => {}
+            }
+        }
+
+        // A common output increments a pointer by the most significant
+        // byte of the freshly decoded row. A spilled pointer must be
+        // reloaded *after* the output, which may have aliased the spill.
+        for i in 0..steps.len() {
+            let [read, _, rest @ ..] = &mut steps[i..] else {
+                break;
+            };
+            let slot = (FIRST + i) as u8;
+            if !matches!(read.kind, Kind::DecodeEmit) {
+                continue;
+            }
+            let (reload, add) = match rest {
+                [ld, add, ..] if matches!(ld.kind, Kind::Reload) => (true, add),
+                [add, ..] => (false, add),
+                [] => continue,
+            };
+            if matches!(add.kind, Kind::Add | Kind::AddSave)
+                && add.disp == 0
+                && add.a.raw(64).is_some()
+                && (!reload || add.a.slot == slot + 2)
+                && (add.b.slot, add.b.left, add.b.right) == (slot, 32, 56)
+            {
+                read.kind = if reload {
+                    Kind::DecodeReloadAdvance
+                } else {
+                    Kind::DecodeAdvance
+                };
             }
         }
     }
@@ -405,7 +453,13 @@ impl Program {
                     unsafe { mem::store_rel(frame.wrapping_add(save.disp) as usize, 64, p) };
                     p
                 }
-                Kind::Decode | Kind::DecodeEmit | Kind::Emit => {
+                Kind::Decode
+                | Kind::DecodeEmit
+                | Kind::DecodeSpill
+                | Kind::DecodeSpillReload
+                | Kind::DecodeAdvance
+                | Kind::DecodeReloadAdvance
+                | Kind::Emit => {
                     let (n, emit, word) = if !matches!(step.kind, Kind::Emit) {
                         let src = value(&values, step.a.slot);
                         let p = table + 4 * (src >> self.table.shift);
@@ -416,6 +470,23 @@ impl Program {
                         values[usize::from(step.b.slot) & (SLOTS - 1)] = src << amount;
                         if matches!(step.kind, Kind::Decode) {
                             continue;
+                        }
+                        if matches!(step.kind, Kind::DecodeSpill | Kind::DecodeSpillReload) {
+                            let (_, save) = steps.next().expect("combined spill");
+                            unsafe {
+                                mem::store_rel(
+                                    frame.wrapping_add(save.disp) as usize,
+                                    64,
+                                    save.a.get(&values),
+                                )
+                            };
+                            let (idx, follow) = steps.next().expect("combined frame access");
+                            let addr = frame.wrapping_add(follow.disp) as usize;
+                            if matches!(step.kind, Kind::DecodeSpillReload) {
+                                values[FIRST + idx] = unsafe { mem::load_acq(addr, 64) };
+                            } else {
+                                unsafe { mem::store_rel(addr, 64, follow.a.get(&values)) };
+                            }
                         }
                         let (n, emit) = steps.next().expect("combined output");
                         (n, emit, row)
@@ -428,6 +499,23 @@ impl Program {
                         return Some(());
                     }
                     unsafe { mem::store_rel(p as usize, 16, word) };
+                    if matches!(step.kind, Kind::DecodeAdvance | Kind::DecodeReloadAdvance) {
+                        if matches!(step.kind, Kind::DecodeReloadAdvance) {
+                            let (slot, reload) = steps.next().expect("combined reload");
+                            values[FIRST + slot] = unsafe {
+                                mem::load_acq(frame.wrapping_add(reload.disp) as usize, 64)
+                            };
+                        }
+                        let (slot, add) = steps.next().expect("combined advance");
+                        let addr = value(&values, add.a.slot).wrapping_add(word >> 24);
+                        values[FIRST + slot] = addr;
+                        if matches!(add.kind, Kind::AddSave) {
+                            let (_, save) = steps.next().expect("combined pointer save");
+                            unsafe {
+                                mem::store_rel(frame.wrapping_add(save.disp) as usize, 64, addr)
+                            };
+                        }
+                    }
                     continue;
                 }
             };
@@ -445,6 +533,37 @@ impl Program {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grouped_pointer_updates_require_the_exact_reload_and_high_byte() {
+        let row = FIRST as u8;
+        let zero = Field::new(ZERO);
+        let stride = Field::new(row).narrow(32).shr(24);
+        for change in 0..7 {
+            let mut steps = [
+                Step::new(Kind::Decode, Field::new(3), Field::new(100), 3, 0),
+                Step::new(Kind::Emit, Field::new(14), zero, row, 0),
+                Step::new(Kind::Reload, zero, zero, 0, 8),
+                Step::new(Kind::Add, Field::new(row + 2), stride, 0, 0),
+                Step::new(Kind::Save, Field::new(row + 3), zero, 0, 8),
+            ];
+            match change {
+                0 => {}
+                1 => steps[1].reg = 3,
+                2 => steps[2].kind = Kind::Save,
+                3 => steps[3].a.slot = 14,
+                4 => steps[3].a = steps[3].a.narrow(32),
+                5 => steps[3].b.right -= 1,
+                _ => steps[3].disp = 1,
+            }
+            Step::combine(&mut steps);
+            assert_eq!(
+                matches!(steps[0].kind, Kind::DecodeReloadAdvance),
+                change == 0
+            );
+            assert!(matches!(steps[3].kind, Kind::AddSave));
+        }
+    }
 
     #[test]
     fn fields_compose_zero_extension_and_right_shifts_without_wrapping_the_shift_count() {
