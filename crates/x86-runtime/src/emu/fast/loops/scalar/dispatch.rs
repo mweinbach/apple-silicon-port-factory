@@ -328,50 +328,79 @@ macro_rules! compare_cc {
         )
     };
 }
-macro_rules! select_cc {
-    ($cc:literal) => {
-        row!(
-            // Normalize before loading the source into the same scratch
-            // register. Ordinary LDRs preserve the condition flags.
-            compare_cc!(),
-            "ldr {tmp}, [{regs}, {s}, lsl #3]",
-            "ldr {v}, [{regs}, {d}, lsl #3]",
-            "tbnz {tok:w}, #7, 6f",
-            concat!("csel {v:w}, {tmp:w}, {v:w}, ", $cc),
-            "b 5f",
-            "6:",
-            concat!("b.", $cc, " 7f"),
-            "b 8f",
-            "7: mov {v}, {tmp}",
-            record_write!(),
-            "5:",
-            put!(),
-            "8:"
-        )
-    };
-}
-// Subtraction inverts the sense of carry compared with x86. Parity is
-// excluded when encoding. The operand snapshots survive consecutive CMOVs.
-macro_rules! conditions {
-    () => {
+// The row and its two exits share one list of numeric labels. Each row
+// saves the original operands before testing. A stopped link must still
+// materialize the guest flags and leave the Jcc itself for the caller.
+macro_rules! branch_table {
+    ($emit:ident) => {
         concat!(
-            select_cc!("vs"),
-            select_cc!("vc"),
-            select_cc!("lo"),
-            select_cc!("hs"),
-            select_cc!("eq"),
-            select_cc!("ne"),
-            select_cc!("ls"),
-            select_cc!("hi"),
-            select_cc!("mi"),
-            select_cc!("pl"),
-            select_cc!("lt"),
-            select_cc!("ge"),
-            select_cc!("le"),
-            select_cc!("gt")
+            $emit!(test, "cbz {tmp},", 201, 200),
+            $emit!(test, "cbnz {tmp},", 203, 202),
+            $emit!(test, "tbnz {tmp}, #63,", 205, 204),
+            $emit!(test, "tbz {tmp}, #63,", 207, 206),
+            $emit!(cmp, "lo", 209, 208),
+            $emit!(cmp, "hs", 211, 210),
+            $emit!(cmp, "eq", 213, 212),
+            $emit!(cmp, "ne", 215, 214),
+            $emit!(cmp, "ls", 217, 216),
+            $emit!(cmp, "hi", 219, 218),
+            $emit!(cmp, "lt", 221, 220),
+            $emit!(cmp, "ge", 223, 222),
+            $emit!(cmp, "le", 225, 224),
+            $emit!(cmp, "gt", 227, 226)
         )
     };
 }
+
+macro_rules! branch_row {
+    (test, $branch:literal, $yes:literal, $no:literal) => {
+        concat!(
+            ".p2align 7\n2:\n",
+            "ldr {pa}, [{regs}, {d}, lsl #3]\nmov {pending}, {op}\nmov {pb}, {pa}\n",
+            "add {op}, {op}, #32\nmov {left}, xzr\ncbz {graph}, 119f\n",
+            "lsl {s}, {s}, #3\nlsl {tmp}, {pa}, {s}\n",
+            $branch,
+            " ",
+            $yes,
+            "f\nb ",
+            $no,
+            "f\n",
+            ".if (. - 2b) > 128\n.error \"test branch row overflow\"\n.endif\n"
+        )
+    };
+    (cmp, $cc:literal, $yes:literal, $no:literal) => {
+        concat!(
+            ".p2align 7\n2:\n",
+            "ldrb {tmp:w}, [{op}, #26]\nldr {pa}, [{regs}, {d}, lsl #3]\n",
+            "tbz {tok:w}, #7, 6f\nldr {pb}, [{op}, #16]\nb 7f\n",
+            "6: ldr {pb}, [{regs}, {s}, lsl #3]\n7: mov {pending}, {op}\n",
+            "add {op}, {op}, #32\nmov {left}, xzr\ncbz {graph}, 119f\n",
+            "neg {tmp}, {tmp}\nlsl {d}, {pa}, {tmp}\nlsl {s}, {pb}, {tmp}\n",
+            "cmp {d}, {s}\nb.",
+            $cc,
+            " ",
+            $yes,
+            "f\nb ",
+            $no,
+            "f\n",
+            ".if (. - 2b) > 128\n.error \"compare branch row overflow\"\n.endif\n"
+        )
+    };
+}
+
+macro_rules! branch_exits {
+    ($kind:ident, $cc:literal, $yes:literal, $no:literal) => {
+        concat!(
+            $no,
+            ": ",
+            links::cached!(48),
+            $yes,
+            ": ",
+            links::cached!(64)
+        )
+    };
+}
+
 macro_rules! read_lhs {
     ($rhs:expr $(, $store:expr)?) => {
         concat!(
@@ -499,8 +528,8 @@ pub(super) unsafe fn run(
             row!(guard!(base), "ldarb {pa:w}, [{addr}]", ri!(), "mov {pending}, {op}"),
             row!(guard!(base), "tst {addr}, #3", "b.ne 9f", "ldar {pa:w}, [{addr}]", ri!(), "mov {pending}, {op}"),
             row!(guard!(base), "tst {addr}, #7", "b.ne 9f", "ldar {pa}, [{addr}]", ri!(), "mov {pending}, {op}"),
-            // 110..123. CMOV following a proved CMP, SUB or TEST.
-            conditions!(),
+            // 110..123. TEST and CMP immediately followed by Jcc.
+            branch_table!(branch_row),
             // 124..127. Unlocked ADD with a register source.
             read_lhs!(memory_rhs!(), "add {v}, {pa}, {pb}\nstlr"),
             // Keep every short test-bit branch on the same side of the
@@ -687,12 +716,23 @@ pub(super) unsafe fn run(
             "str {v}, [{regs}]", "str {addr}, [{regs}, #16]",
             "add {op}, {op}, #32", "subs {left}, {left}, #1", "b.eq 9f",
             select!(),
-            // SETcc uses the same condition table as a chain transfer.
-            // The source nibble is cc - 1. Leave the saved operands intact
-            // for a second consumer and use the ordinary partial-write path.
+            // SETcc and CMOV use the same truth table. The source nibble
+            // is cc - 1. A false 32-bit CMOV still zero-extends its
+            // destination. A false 64-bit CMOV leaves the width untouched.
             "89:", compare_cc!(), "mrs {tmp}, nzcv",
             "ldrh {v:w}, [{conditions}, {s}, lsl #1]", "lsr {tmp}, {tmp}, #28",
-            "lsr {v:w}, {v:w}, {tmp:w}", "and {v:w}, {v:w}, #1", "b 40b",
+            "lsr {v:w}, {v:w}, {tmp:w}", "and {v:w}, {v:w}, #1",
+            "ldrb {s:w}, [{op}, #26]", "tbnz {s:w}, #3, 40b",
+            "ldrb {tmp:w}, [{op}, #28]", "and {tmp:w}, {tmp:w}, #15",
+            "ldr {tmp}, [{regs}, {tmp}, lsl #3]",
+            "tbnz {s:w}, #6, 151f",
+            "cmp {v:w}, #0", "ldr {v}, [{regs}, {d}, lsl #3]",
+            "csel {v:w}, {tmp:w}, {v:w}, ne", "b 152f",
+            "151: cbz {v:w}, 153f", "mov {v}, {tmp}",
+            record_write!(),
+            "152:", put!(),
+            "153: add {op}, {op}, #32", "subs {left}, {left}, #1", "b.eq 9f",
+            select!(),
             "9:",
             links::follow!(),
             graph = in(reg) graph,

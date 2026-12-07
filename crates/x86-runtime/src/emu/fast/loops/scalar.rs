@@ -198,13 +198,11 @@ fn encode(op: &FastOp, compare: bool) -> Option<(u16, u16)> {
         K_MOVSX_RM if sub == 32 && wide != 0 => 95,
         // A 32-bit conditional move always zero-extends the result and
         // updates last_bits, including when the condition is false.
-        K_CMOV_RR if compare => {
-            let cc = match sub {
-                1..=10 => sub - 1,
-                13..=16 => sub - 3,
-                _ => return None,
-            };
-            (110 + cc) | (wide << 7)
+        K_CMOV_RR if compare && matches!(sub, 1..=10 | 13..=16) && src < 16 => {
+            // Share the saved-condition test with SETcc. The unmodified
+            // register operand remains in the decoded instruction.
+            src = sub - 1;
+            33 | VARIANT
         }
         _ => return None,
     };
@@ -258,6 +256,31 @@ fn size(w: u8) -> Option<u8> {
         32 => Some(2),
         64 => Some(3),
         _ => None,
+    }
+}
+
+// An immediately preceding register CMP or a self TEST can choose the
+// arm in its own row. Keep the tail token too. A longer fused operation
+// may consume this row as a suffix and use the ordinary link handler.
+fn specialize_branch(token: &mut u16, op: &FastOp, cc: u8) {
+    let code = *token as u8;
+    if code == 64 && op.kind == K_CMPJ_RR && op.x == A_TEST && op.r0 == op.r1 {
+        let id = match cc {
+            5 => 110,
+            6 => 111,
+            9 => 112,
+            10 => 113,
+            _ => return,
+        };
+        *token = u16::from_le_bytes([id, op.r0 | ((64 - op.w) / 8) << 4]);
+    } else if matches!(code, 64 | 65) && matches!(op.kind, K_CMPJ_RR | K_CMPJ_RI) && op.x == A_CMP {
+        let id = match cc {
+            3..=8 => 114 + cc - 3,
+            13..=16 => 120 + cc - 13,
+            _ => return,
+        };
+        let source = if code == 65 { VARIANT } else { 0 };
+        *token = (*token & 0xff00) | u16::from(id | source);
     }
 }
 
@@ -316,6 +339,9 @@ pub(in crate::emu) fn prepare(
         return None;
     }
     lookups::fuse(&block[..n], &mut rows[..n]);
+    if complete && block[n].kind == K_JCC {
+        specialize_branch(&mut rows[n - 1], &block[n - 1], block[n].x);
+    }
     if tokens.is_empty() {
         // SAFETY: every bit pattern of u16 is valid. Shared with the
         // register-only interpreter, never allocated for compiled blocks.

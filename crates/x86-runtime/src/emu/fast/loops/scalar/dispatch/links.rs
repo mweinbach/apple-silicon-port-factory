@@ -171,6 +171,33 @@ const _: () = {
     assert!(FIRST == 32 && LAST == 127 && cfg!(target_endian = "little"));
 };
 
+// Both banks use the same proof. Give each outcome its own final
+// indirect branch so the host predictor can distinguish the next rows.
+macro_rules! cached {
+    ($bank:literal) => {
+        concat!(
+            "ldp {memo}, {key}, [{graph}, #",
+            $bank,
+            "]\n",
+            "cbz {memo}, 132f\nubfx {tmp}, {op}, #5, #{edge_bits}\nbfi {key}, {op}, #0, #32\n",
+            "add {memo}, {memo}, {tmp}, lsl #4\nldp {tmp}, {v}, [{memo}]\n",
+            "cmp {tmp}, {key}\nb.ne 132f\n",
+            // The destination offset, slot, prefix length and first
+            // selector were proved together. Budget is always live.
+            "ldrb {d:w}, [{current}, #12]\nubfx {s}, {v}, #38, #5\n",
+            "ldp {addr}, {target}, [{graph}]\nldr {tmp}, [{graph}, #16]\n",
+            "sub {d:w}, {budget:w}, {d:w}\ncmp {d:w}, {s:w}\nb.ls 119f\n",
+            "ubfx {tok}, {v}, #20, #18\nadd {current}, {addr}, {tok}, lsl #5\n",
+            "and {tok}, {v}, #0xfffff\nadd {op}, {target}, {tok}, lsl #5\n",
+            "add {stream}, {tmp}, {tok}, lsl #1\nmov {left}, {s}\n",
+            "mov {budget:w}, {d:w}\nadd {links:w}, {links:w}, #1\n",
+            "add {stream}, {stream}, #2\nlsr {tok}, {v}, #48\n",
+            select!(ready),
+        )
+    };
+}
+pub(super) use cached;
+
 // Only scratch registers change on a miss. Parity uses Rust. Rows that
 // already read the tail branch to 117. Fused handlers enter at the top,
 // checking for a partial prefix before reading the remaining token.
@@ -187,22 +214,11 @@ macro_rules! follow {
             "lsr {tmp}, {tok}, {tmp}\ntbnz {tmp:w}, #0, 107f\n",
             // The selected bank supplies the generation and arm. A null
             // bank or a key miss goes through full validation below.
-            "108: ldp {memo}, {key}, [{graph}, #48]\nb 130f\n",
-            "107: ldp {memo}, {key}, [{graph}, #64]\n",
-            "130: cbz {memo}, 132f\nubfx {tmp}, {op}, #5, #{edge_bits}\nbfi {key}, {op}, #0, #32\n",
-            "add {memo}, {memo}, {tmp}, lsl #4\nldp {tmp}, {v}, [{memo}]\n",
-            "cmp {tmp}, {key}\nb.ne 132f\n",
-            // The destination offset, slot, prefix length and first
-            // selector were proved together. Budget is always live.
-            "ldrb {d:w}, [{current}, #12]\nubfx {s}, {v}, #38, #5\n",
-            "ldp {addr}, {target}, [{graph}]\nldr {tmp}, [{graph}, #16]\n",
-            "sub {d:w}, {budget:w}, {d:w}\ncmp {d:w}, {s:w}\nb.ls 119f\n",
-            "ubfx {tok}, {v}, #20, #18\nadd {current}, {addr}, {tok}, lsl #5\n",
-            "and {tok}, {v}, #0xfffff\nadd {op}, {target}, {tok}, lsl #5\n",
-            "add {stream}, {tmp}, {tok}, lsl #1\nmov {left}, {s}\n",
-            "mov {budget:w}, {d:w}\nadd {links:w}, {links:w}, #1\n",
-            "add {stream}, {stream}, #2\nlsr {tok}, {v}, #48\n",
-            select!(ready),
+            "108: ",
+            links::cached!(48),
+            "107: ",
+            links::cached!(64),
+            branch_table!(branch_exits),
             "132: tbnz {key}, #32, 133f\nldr {tmp:w}, [{current}, #28]\nldr {target}, [{op}]\n",
             "ldrb {d:w}, [{op}, #25]\nadd {target}, {target}, {d}\nb 112f\n",
             "110: tbnz {tok:w}, #14, 111f\n",

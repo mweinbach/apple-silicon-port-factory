@@ -695,6 +695,72 @@ fn scalar_table_links_choose_the_same_successor_for_every_width_and_condition() 
 }
 
 #[test]
+fn immediate_compare_links_preserve_narrow_flags_on_either_arm_or_budget_cut() {
+    let (mut bc, ips, epoch) = graph(true);
+    let [start, fall, taken, tail] = ips.map(BlockCache::slot);
+    let off = bc.index[start].off as usize;
+    let cmp = bc.ops[bc.index[tail].off as usize + 2].x;
+    let mut reference = Cpu::new_zeroed();
+    for w in [8, 16, 32, 64] {
+        let sign = 1u64 << (w - 1);
+        for cc in 1..=16 {
+            for imm in [0, 1, sign - 1, sign, u64::MAX] {
+                bc.ops[off + 1].kind = fast::K_CMPJ_RI;
+                bc.ops[off + 1].x = cmp;
+                bc.ops[off + 1].imm = imm;
+                bc.ops[off + 1].w = w;
+                bc.ops[off + 2].x = cc;
+                let (tag, writes) = scalar::prepare(&bc.ops, &mut bc.arm_tokens, off, 3).unwrap();
+                bc.index[start].burst_tag = tag;
+                bc.index[start].burst_data = writes;
+                bc.scalar_edges.publish(tag);
+                let row = bc.arm_tokens[off + 1] as u8;
+                if matches!(cc, 3..=8 | 13..=16) {
+                    assert!((114..=123).contains(&(row & 127)) && row & 128 != 0);
+                } else {
+                    assert_eq!(row, 65);
+                }
+                for a in [
+                    0,
+                    1,
+                    sign - 1,
+                    sign,
+                    sign + 1,
+                    u64::MAX,
+                    0xdead_beef_8001_1280,
+                ] {
+                    reference.cmp_or_test(cmp, a, imm, w as u32);
+                    let target = if reference.eval_cc_u8(cc) {
+                        taken
+                    } else {
+                        fall
+                    };
+                    // Repeat the full budget for a second visit to a warm edge.
+                    for (track, budget) in [(0, 3), (0, 5), (0, 6), (0, 6), (1, 3), (1, 6)] {
+                        let mut cpu = Cpu::new_zeroed();
+                        cpu.jx.lb_on = track;
+                        cpu.gpr[0] = a.wrapping_sub(1);
+                        cpu.rip = ips[0];
+                        let r = unsafe { scalar::run_chain(&mut cpu, &bc, start, epoch, budget) };
+                        if budget < 6 {
+                            assert_eq!((r.slot, r.steps, r.done, r.chains), (start, 2, 2, 0));
+                            assert_eq!(cpu.rflags(), reference.rflags());
+                            assert_eq!(cpu.pfv, reference.pfv);
+                        } else {
+                            assert_eq!((r.slot, r.steps, r.done, r.chains), (target, 5, 2, 1));
+                            assert_eq!(
+                                r.table_chains,
+                                u32::from(track == 0 && !matches!(cc, 11 | 12))
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn scalar_table_links_require_a_proven_final_flag_producer() {
     for form in 0..15 {
         let head = guest(|a| {

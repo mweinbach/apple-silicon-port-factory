@@ -247,7 +247,7 @@ fn scalar_native_dispatch_covers_every_row_and_live_flag_producer() {
             ops[4].x = cc;
             let mut tokens = Box::default();
             scalar::prepare(&ops, &mut tokens, 0, ops.len()).unwrap();
-            visited |= 1 << (tokens[3] as u8);
+            assert_eq!(tokens[3] as u8, 33 | 128);
             for producer in [A_SUB, A_CMP, A_TEST] {
                 ops[0].x = producer;
                 for (a, b) in [
@@ -271,6 +271,34 @@ fn scalar_native_dispatch_covers_every_row_and_live_flag_producer() {
                         }
                     }
                 }
+            }
+        }
+    }
+    // The final compare rows can return with the Jcc still live.
+    // Exercise the full-width operands even for byte and word tests.
+    for w in [8, 16, 32, 64] {
+        for x in 1..=16 {
+            let branch = FastOp {
+                kind: K_JCC,
+                x,
+                ..FastOp::default()
+            };
+            for (kind, op, src) in [
+                (K_CMPJ_RR, A_TEST, 0),
+                (K_CMPJ_RR, A_CMP, 3),
+                (K_CMPJ_RI, A_CMP, 0),
+            ] {
+                let producer = FastOp {
+                    kind,
+                    w,
+                    x: op,
+                    r0: 0,
+                    r1: src,
+                    imm: u64::MAX - 126,
+                    ..FastOp::default()
+                };
+                let row = check(&[producer, branch], &cpu, 1, &mut words);
+                visited |= 1 << row;
             }
         }
     }
