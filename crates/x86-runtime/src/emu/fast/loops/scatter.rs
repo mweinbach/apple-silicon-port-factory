@@ -177,3 +177,153 @@ impl Scatter {
         n
     }
 }
+
+/// A multiplicative hash followed by a conditional min/max update.
+/// Some compilers schedule the next input before the previous store.
+/// This schedule is observable even for ordinary, unlocked guest memory.
+pub(super) struct Extrema {
+    addr: Address,
+    step: Step,
+    stop: Stop,
+    table: Table,
+    factor: u32,
+    shift: u32,
+    flip: u32,
+    regs: [u8; 3],
+    unroll: u32,
+    pipeline: bool,
+}
+
+impl Extrema {
+    pub(super) fn compile(body: &[FastOp], cc: u8) -> Option<Self> {
+        let [ops @ .., update, test] = body else {
+            return None;
+        };
+        if ops.is_empty() || ops.len() % 7 != 0 || ops.iter().any(|op| op.w != 32) {
+            return None;
+        }
+        let step = Step::parse(update)?;
+        let stop = Stop::parse(test, cc, step)?;
+        let unroll = (ops.len() / 7) as u32;
+        let first = &ops[0];
+        let addr = Address::new(first)?;
+        let (key, index, best) = (first.r0, ops[1].r0, ops[3].r0);
+        let regs = [key, index, best];
+        if !distinct(&regs)
+            || regs
+                .iter()
+                .any(|&r| r == step.reg || r == stop.other() || addr.scale(r) != 0)
+            || stop.changed(addr.base)
+            || stop.changed(addr.index)
+            || addr.scale(step.reg) * step.delta != u64::from(unroll) * 4
+        {
+            return None;
+        }
+        let factor = ops[1].imm as u32;
+        let shift = ops[2].imm;
+        if !(1..32).contains(&shift) {
+            return None;
+        }
+        let changed = [step.reg, stop.other(), key, index, best];
+        let table = Table::parse(&ops[3], index, &changed)?;
+        let (flip, _) = aggregate::selection(&ops[4], &ops[5], key, best, 32)?;
+        let pipeline = ops[6].kind == K_MOV_RM;
+        let input = |load: &FastOp, i: u32| -> Option<()> {
+            (load.kind == K_MOV_RM
+                && load.r0 == key
+                && Address::new(load)?.follows(&addr, u64::from(i) * 4))
+            .then_some(())
+        };
+        let mut rest = ops;
+        for i in 0..unroll {
+            if i == 0 || !pipeline {
+                let (load, tail) = rest.split_first()?;
+                input(load, i)?;
+                rest = tail;
+            }
+            let [mul, shr, read, cmp, select, tail @ ..] = rest else {
+                return None;
+            };
+            if (mul.kind, mul.r0, mul.r1, mul.imm as u32) != (K_IMUL_RRI, index, key, factor)
+                || (shr.kind, shr.x, shr.r0, shr.imm) != (K_SHIFT_RI, S_SHR, index, shift)
+                || (read.kind, read.r0) != (K_MOV_RM, best)
+                || !Table::parse(read, index, &changed)?.same(table)
+                || aggregate::selection(cmp, select, key, best, 32)?.0 != flip
+            {
+                return None;
+            }
+            rest = tail;
+            if pipeline && i + 1 < unroll {
+                let (load, tail) = rest.split_first()?;
+                input(load, i + 1)?;
+                rest = tail;
+            }
+            let (store, tail) = rest.split_first()?;
+            if (store.kind, store.r1) != (K_MOV_MR, best)
+                || !Table::parse(store, index, &changed)?.same(table)
+            {
+                return None;
+            }
+            rest = tail;
+        }
+        rest.is_empty().then_some(Self {
+            addr,
+            step,
+            stop,
+            table,
+            factor,
+            shift: shift as u32,
+            flip: flip as u32,
+            regs,
+            unroll,
+            pipeline,
+        })
+    }
+
+    pub(super) unsafe fn run(&self, cpu: &mut Cpu, limit: u32) -> u32 {
+        let n = self.stop.trips(cpu, self.step, limit);
+        let base = self.addr.at(cpu);
+        let bytes = 4 * self.unroll as usize;
+        if n == 0 || !is_valid_guest_range(base, bytes * n as usize) {
+            return 0;
+        }
+        let Some(table) = self.table.bind(cpu, u64::from(u32::MAX >> self.shift), 4) else {
+            return 0;
+        };
+        let mut p = base as usize;
+        let mut last = [0u32; 3];
+        macro_rules! update {
+            ($load:ident, $store:ident, $ahead:literal) => {
+                for _ in 0..n {
+                    let mut key = unsafe { mem::$load(p, 32) } as u32;
+                    for i in 0..self.unroll {
+                        let index = key.wrapping_mul(self.factor) >> self.shift;
+                        let dest = table.at(u64::from(index));
+                        let old = unsafe { mem::$load(dest, 32) } as u32;
+                        let best = (old ^ self.flip).max(key ^ self.flip) ^ self.flip;
+                        last = [key, index, best];
+                        p += 4;
+                        if $ahead && i + 1 < self.unroll {
+                            key = unsafe { mem::$load(p, 32) } as u32;
+                        }
+                        unsafe { mem::$store(dest, 32, u64::from(best)) };
+                        if !$ahead && i + 1 < self.unroll {
+                            key = unsafe { mem::$load(p, 32) } as u32;
+                        }
+                    }
+                }
+            };
+        }
+        match (base & 3 == 0 && table.aligned(32), self.pipeline) {
+            (true, true) => update!(load_acq_aligned, store_rel_aligned, true),
+            (true, false) => update!(load_acq_aligned, store_rel_aligned, false),
+            (false, true) => update!(load_acq, store_rel, true),
+            (false, false) => update!(load_acq, store_rel, false),
+        }
+        for (&r, x) in self.regs.iter().zip(last) {
+            cpu.rset(r, 32, u64::from(x));
+        }
+        self.stop.finish(cpu, self.step, n);
+        n
+    }
+}

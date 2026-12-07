@@ -20,6 +20,45 @@ struct Lane {
     op: Op,
 }
 
+/// Convert a signed or unsigned min/max CMOV into an unsigned maximum.
+/// Both operands must already be of the stated width.
+pub(super) fn selection(
+    cmp: &FastOp,
+    select: &FastOp,
+    source: u8,
+    dest: u8,
+    width: u8,
+) -> Option<(u64, bool)> {
+    if (cmp.kind, cmp.x, cmp.w) != (K_ALU_RR, A_CMP, width)
+        || (select.kind, select.r0, select.r1, select.w) != (K_CMOV_RR, dest, source, width)
+    {
+        return None;
+    }
+    let reverse = if (cmp.r0, cmp.r1) == (source, dest) {
+        false
+    } else if (cmp.r0, cmp.r1) == (dest, source) {
+        true
+    } else {
+        return None;
+    };
+    let cc = select.x;
+    if !matches!(cc, 3 | 4 | 7 | 8 | 13..=16) {
+        return None;
+    }
+    // Map each comparison into unsigned maximum. Flipping the
+    // sign bit preserves signed order; complement reverses it.
+    let min = matches!(cc, 3 | 7 | 13 | 15) ^ reverse;
+    let signed = cc >= 13;
+    let sign = if signed { 1u64 << (width - 1) } else { 0 };
+    let flip = if min {
+        W_MASK[(width >> 4) as usize]
+    } else {
+        0
+    } ^ sign;
+    let inclusive = matches!(cc, 4 | 7 | 14 | 15);
+    Some((flip, inclusive))
+}
+
 impl Lane {
     fn parse(ops: &[FastOp]) -> Option<Self> {
         let first = ops.first()?;
@@ -40,37 +79,8 @@ impl Lane {
             {
                 (width, Op::PrefixSum)
             }
-            [load, cmp, select]
-                if matches!(load.kind, K_MOV_RM | K_MOVZX_RM)
-                    && cmp.kind == K_ALU_RR
-                    && cmp.x == A_CMP
-                    && cmp.w == width
-                    && select.kind == K_CMOV_RR
-                    && select.w == width
-                    && select.r1 == source =>
-            {
-                let reverse = if (cmp.r0, cmp.r1) == (source, dest) {
-                    false
-                } else if (cmp.r0, cmp.r1) == (dest, source) {
-                    true
-                } else {
-                    return None;
-                };
-                let cc = select.x;
-                if !matches!(cc, 3 | 4 | 7 | 8 | 13..=16) {
-                    return None;
-                }
-                // Map each comparison into unsigned maximum. Flipping the
-                // sign bit preserves signed order; complement reverses it.
-                let min = matches!(cc, 3 | 7 | 13 | 15) ^ reverse;
-                let signed = cc >= 13;
-                let sign = if signed { 1u64 << (width - 1) } else { 0 };
-                let flip = if min {
-                    W_MASK[(width >> 4) as usize]
-                } else {
-                    0
-                } ^ sign;
-                let inclusive = matches!(cc, 4 | 7 | 14 | 15);
+            [load, cmp, select] if matches!(load.kind, K_MOV_RM | K_MOVZX_RM) => {
+                let (flip, inclusive) = selection(cmp, select, source, dest, width)?;
                 let bits = if load.kind == K_MOV_RM {
                     width
                 } else {

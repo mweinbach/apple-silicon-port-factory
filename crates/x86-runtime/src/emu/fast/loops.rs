@@ -238,6 +238,7 @@ kernels! {
     Records(records::Records) => RECORDS("records") heap;
     Indirect(indirect::Indirect) => INDIRECT("indirect") heap;
     Scatter(scatter::Scatter) => SCATTER("scatter");
+    Extrema(scatter::Extrema) => EXTREMA("extrema");
     Ring(indexed::Ring) => RING("ring");
     Gather(indexed::Gather) => GATHER("gather") heap;
     Walk(indexed::Walk) => WALK("walk") heap;

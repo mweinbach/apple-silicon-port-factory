@@ -274,3 +274,85 @@ fn gathers_reject_mutable_addresses_cross_arm_reads_and_unchecked_masks() {
         assert!(Kernel::compile(&bad).is_none(), "change {change}");
     }
 }
+
+fn extrema(unroll: i32, pipeline: bool, which: u8) -> Vec<FastOp> {
+    assemble(|a| {
+        let mut top = a.create_label();
+        a.set_label(&mut top).unwrap();
+        for i in 0..unroll {
+            if !pipeline || i == 0 {
+                a.mov(r8d, dword_ptr(rax + rdx * 4 + 4 * i)).unwrap();
+            }
+            a.imul_3(r9d, r8d, 0x9e37_79b1u32 as i32).unwrap();
+            a.shr(r9d, 27).unwrap();
+            a.mov(r10d, dword_ptr(rbp + r9 * 4 - 128)).unwrap();
+            if which < 2 {
+                a.cmp(r8d, r10d).unwrap();
+            } else {
+                a.cmp(r10d, r8d).unwrap();
+            }
+            match which {
+                0 => a.cmovb(r10d, r8d),
+                1 => a.cmovge(r10d, r8d),
+                2 => a.cmova(r10d, r8d),
+                _ => a.cmovle(r10d, r8d),
+            }
+            .unwrap();
+            if pipeline && i + 1 < unroll {
+                a.mov(r8d, dword_ptr(rax + rdx * 4 + 4 * (i + 1))).unwrap();
+            }
+            a.mov(dword_ptr(rbp + r9 * 4 - 128), r10d).unwrap();
+        }
+        a.add(rdx, unroll).unwrap();
+        a.cmp(rdx, unroll * 17).unwrap();
+        a.jne(top).unwrap();
+    })
+}
+
+#[test]
+fn hashed_extrema_preserve_signed_order_collisions_and_aliased_lookahead() {
+    for n in 1..=4 {
+        for pipeline in [false, true] {
+            for which in 0..4 {
+                let ops = extrema(n, pipeline, which);
+                assert!(matches!(Kernel::compile(&ops), Some(Kernel::Extrema(_))));
+                for skew in [0, 1, 3] {
+                    for offset in [-4i64, 0, 1, 4, 13, 400] {
+                        let mut data: [u8; 650] = core::array::from_fn(|i| (i * 53 + i / 7) as u8);
+                        let mut cpu = input();
+                        cpu.gpr[0] = data.as_mut_ptr() as u64 + 16 + skew;
+                        cpu.gpr[2] = 0;
+                        cpu.gpr[5] = (cpu.gpr[0] + 128).wrapping_add_signed(offset);
+                        for limit in [0, 1, 3, 18] {
+                            assert_eq!(compare(&ops, &cpu, limit, &mut data), limit.min(17));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn hashed_extrema_rejects_mismatched_schedule_and_unstable_addresses() {
+    for i in 0..11 {
+        let mut ops = extrema(3, true, 0);
+        match i {
+            0 => ops[0].base = 9,
+            1 => ops[1].r0 = 8,
+            2 => ops[2].imm = 32,
+            3 => ops[3].base = 2,
+            4 => ops[4].r1 = 9,
+            5 => ops[5].x = 5,
+            6 => ops[6].disp += 1,
+            7 => ops[7].r1 = 8,
+            8 => ops[8].imm += 1,
+            9 => ops.swap(13, 14),
+            _ => ops[20].disp += 4,
+        }
+        assert!(
+            scatter::Extrema::compile(&ops[..ops.len() - 1], 6).is_none(),
+            "case {i}"
+        );
+    }
+}
