@@ -3,7 +3,7 @@
 //! integer operations associative and commutative at the guest lane width are
 //! eligible. Reads keep their instruction order even when arithmetic moves.
 
-use super::control::{Step, Stop};
+use super::control::Cursor;
 use super::*;
 use crate::emu::simd_kernels as sk;
 
@@ -141,8 +141,7 @@ impl Input {
 
 pub(super) struct Packed {
     addr: Address,
-    step: Step,
-    stop: Stop,
+    cursor: Cursor,
     kind: Binary,
     input: Input,
     mode: u8,
@@ -154,16 +153,13 @@ pub(super) struct Packed {
 
 impl Packed {
     pub(super) fn compile(body: &[FastOp], cc: u8) -> Option<Self> {
-        let [arithmetic @ .., update, test] = body else {
-            return None;
-        };
+        let (arithmetic, cursor) = Cursor::split(body, cc)?;
         let first = arithmetic.first()?;
         let mode = first.w & 3;
         let input = Input::parse(first)?;
         let addr = Address::new(first)?;
-        let step = Step::parse(update)?;
-        let stop = Stop::parse(test, cc, step)?;
-        if mode > VM_V256 || stop.changed(addr.base) || stop.changed(addr.index) {
+        let step = cursor.step;
+        if mode > VM_V256 || !cursor.valid_address(addr) {
             return None;
         }
         let kind = arithmetic.iter().find_map(Binary::parse)?;
@@ -236,8 +232,7 @@ impl Packed {
         }
         Some(Self {
             addr,
-            step,
-            stop,
+            cursor,
             kind,
             input,
             mode,
@@ -253,7 +248,7 @@ impl Packed {
     }
 
     pub(super) unsafe fn run(&self, cpu: &mut Cpu, limit: u32) -> u32 {
-        let n = self.stop.trips(cpu, self.step, limit);
+        let n = self.cursor.trips(cpu, limit);
         let start = self.addr.at(cpu);
         let bytes = (n * self.loads) as usize * usize::from(self.input.bytes);
         if n == 0 || !mem::tso_vec() || !is_valid_guest_range(start, bytes) {
@@ -269,14 +264,14 @@ impl Packed {
                     _ => unreachable!(),
                 }
             }
-            self.stop.finish(cpu, self.step, n - 1);
+            self.cursor.finish(cpu, n - 1);
         }
         // Preserve every last temporary and the original VEX upper-lane mode.
         for op in &self.tail {
             let fx = unsafe { exec(cpu, op) };
             debug_assert!(matches!(fx, Fx::Done));
         }
-        self.stop.finish(cpu, self.step, 1);
+        self.cursor.finish(cpu, 1);
         n
     }
 

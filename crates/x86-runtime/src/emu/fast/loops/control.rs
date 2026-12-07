@@ -228,3 +228,77 @@ impl Advance {
         n
     }
 }
+
+/// An induction variable with an optional separate compare or trip count.
+/// Compilers also use a negative starting index and branch on the update's
+/// own ZF. Only kernels that replay the last flag producer can use INC/JNE,
+/// because INC preserves incoming carry.
+#[derive(Clone, Copy)]
+pub(super) struct Cursor {
+    pub step: Step,
+    end: End,
+}
+
+#[derive(Clone, Copy)]
+enum End {
+    Separate(Stop),
+    Zero(Count),
+    Increment,
+}
+
+impl Cursor {
+    pub fn split(body: &[FastOp], cc: u8) -> Option<(&[FastOp], Self)> {
+        let (test, rest) = body.split_last()?;
+        if let Some((update, ops)) = rest.split_last() {
+            if let Some(step) = Step::parse(update) {
+                if let Some(stop) = Stop::parse(test, cc, step) {
+                    return Some((
+                        ops,
+                        Self {
+                            step,
+                            end: End::Separate(stop),
+                        },
+                    ));
+                }
+            }
+        }
+        let step = Step::parse(test)?;
+        let end = if test.kind == K_INC_R && cc == 6 {
+            End::Increment
+        } else {
+            End::Zero(Count::parse(test, cc)?)
+        };
+        Some((rest, Self { step, end }))
+    }
+
+    /// The only varying address term may be the primary induction register.
+    pub fn valid_address(self, addr: Address) -> bool {
+        !matches!(self.end, End::Separate(stop) if stop.changed(addr.base) || stop.changed(addr.index))
+    }
+
+    pub fn protected(self, reg: u8) -> bool {
+        self.step.reg == reg || matches!(self.end, End::Separate(stop) if stop.other() == reg)
+    }
+
+    pub fn trips(self, cpu: &Cpu, limit: u32) -> u32 {
+        match self.end {
+            End::Separate(stop) => stop.trips(cpu, self.step, limit),
+            End::Zero(count) => count.trips(cpu, limit),
+            End::Increment => trips_to(cpu.gpr[self.step.reg as usize].wrapping_neg(), 1, limit),
+        }
+    }
+
+    pub fn finish(self, cpu: &mut Cpu, trips: u32) {
+        match self.end {
+            End::Separate(stop) => stop.finish(cpu, self.step, trips),
+            End::Zero(count) => count.finish(cpu, trips),
+            End::Increment => {
+                let carry = cpu.cf;
+                let previous = cpu.gpr[self.step.reg as usize].wrapping_add(u64::from(trips - 1));
+                let value = cpu.update_flags_add(previous, 1, 64);
+                cpu.rset(self.step.reg, 64, value);
+                cpu.cf = carry;
+            }
+        }
+    }
+}

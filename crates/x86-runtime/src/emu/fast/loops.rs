@@ -23,6 +23,7 @@ mod fold;
 mod hash;
 mod indexed;
 mod packed;
+mod product;
 mod records;
 pub(in crate::emu) mod region;
 mod registers;
@@ -88,6 +89,7 @@ static TRANSFER: Counter = Counter::new("transfer");
 static REDUCTION: Counter = Counter::new("reduction");
 static CHASE: Counter = Counter::new("chase");
 static REGISTERS: Counter = Counter::new("registers");
+static PRODUCT: Counter = Counter::new("product");
 static AGGREGATE: Counter = Counter::new("aggregate");
 static POLL: Counter = Counter::new("poll");
 static ADVANCE: Counter = Counter::new("advance");
@@ -117,6 +119,7 @@ fn report() {
         REGION_OPS.load(Ordering::Relaxed)
     );
     for counter in [
+        &PRODUCT,
         &AGGREGATE,
         &POLL,
         &ADVANCE,
@@ -175,6 +178,7 @@ enum Kernel {
     Reduction(stream::Reduction),
     Chase(stream::Chase),
     Registers(registers::Registers),
+    Product(product::Product),
     Aggregate(aggregate::Aggregate),
     Poll(scan::Poll),
     Advance(control::Advance),
@@ -201,6 +205,7 @@ impl Kernel {
             .or_else(|| stream::Chase::compile(body, branch.x).map(Self::Chase))
             .or_else(|| transfer::Transfer::compile(body, branch.x).map(Self::Transfer))
             .or_else(|| registers::Registers::compile(body, branch.x).map(Self::Registers))
+            .or_else(|| product::Product::compile(body, branch.x).map(Self::Product))
             .or_else(|| aggregate::Aggregate::compile(body, branch.x).map(Self::Aggregate))
             .or_else(|| scan::Poll::compile(body, branch.x).map(Self::Poll))
             .or_else(|| control::Advance::compile(body, branch.x).map(Self::Advance))
@@ -222,6 +227,7 @@ impl Kernel {
             Self::Reduction(_) => &REDUCTION,
             Self::Chase(_) => &CHASE,
             Self::Registers(_) => &REGISTERS,
+            Self::Product(_) => &PRODUCT,
             Self::Aggregate(_) => &AGGREGATE,
             Self::Poll(_) => &POLL,
             Self::Advance(_) => &ADVANCE,
@@ -238,6 +244,7 @@ impl Kernel {
     fn heap_bytes(&self) -> usize {
         match self {
             Self::Transfer(t) => t.heap_bytes(),
+            Self::Product(k) => k.heap_bytes(),
             Self::Records(k) => k.heap_bytes(),
             Self::Walk(k) => k.heap_bytes(),
             Self::Packed(k) => k.heap_bytes(),
@@ -313,6 +320,7 @@ impl Plans {
             Kernel::Reduction(r) => unsafe { r.run(cpu, limit) },
             Kernel::Chase(c) => unsafe { c.run(cpu, limit) },
             Kernel::Registers(r) => r.run(cpu, limit),
+            Kernel::Product(k) => unsafe { k.run(cpu, limit) },
             Kernel::Aggregate(k) => unsafe { k.run(cpu, limit) },
             Kernel::Poll(k) => unsafe { k.run(cpu, limit) },
             Kernel::Advance(k) => k.run(cpu, limit),

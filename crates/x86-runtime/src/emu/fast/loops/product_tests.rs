@@ -1,0 +1,146 @@
+use super::*;
+
+fn vectors(lanes: usize, split: bool, wide: bool, vex: bool, pair: bool) -> Vec<FastOp> {
+    let size = if wide { 16 } else { 4 };
+    assemble(|a| {
+        let mut top = a.create_label();
+        a.set_label(&mut top).unwrap();
+        let lhs = [xmm9, xmm0, xmm6, xmm3];
+        let rhs = [xmm1, xmm12, xmm14, xmm8];
+        let sum = [xmm5, xmm11, xmm10, xmm15];
+        for k in 0..lanes * 2 {
+            let i = if split { k % lanes } else { k / 2 };
+            let second = if split { k >= lanes } else { k % 2 != 0 };
+            let reg = if second { rhs[i] } else { lhs[i] };
+            let base = if second { rdx } else { rcx };
+            let addr = base + rax + i as i32 * size;
+            match (wide, vex) {
+                (false, false) => a.pmovzxbd(reg, dword_ptr(addr)),
+                (false, true) => a.vpmovzxbd(reg, dword_ptr(addr)),
+                (true, false) => a.movups(reg, xmmword_ptr(addr)),
+                (true, true) => a.vmovdqu(reg, xmmword_ptr(addr)),
+            }
+            .unwrap();
+        }
+        // Schedule the arithmetic in reverse order. Each original read
+        // must still be issued in the order the guest selected.
+        for i in (0..lanes).rev() {
+            match (vex, pair) {
+                (false, false) => a.pmulld(lhs[i], rhs[i]),
+                (false, true) => a.pmaddwd(lhs[i], rhs[i]),
+                (true, false) => a.vpmulld(lhs[i], rhs[i], lhs[i]),
+                (true, true) => a.vpmaddwd(lhs[i], rhs[i], lhs[i]),
+            }
+            .unwrap();
+            if vex {
+                a.vpaddd(sum[i], lhs[i], sum[i]).unwrap();
+            } else {
+                a.paddd(sum[i], lhs[i]).unwrap();
+            }
+        }
+        a.add(rax, size * lanes as i32).unwrap();
+        a.jne(top).unwrap();
+    })
+}
+
+#[test]
+fn split_and_interleaved_products_keep_every_lane_and_final_vector_temporary() {
+    for lanes in [1, 2, 4] {
+        for variant in 0..16 {
+            let wide = variant & 2 != 0;
+            let ops = vectors(
+                lanes,
+                variant & 1 != 0,
+                wide,
+                variant & 4 != 0,
+                variant & 8 != 0,
+            );
+            assert!(
+                matches!(Kernel::compile(&ops), Some(Kernel::Product(_))),
+                "lanes={lanes} variant={variant}"
+            );
+            for skew in 0..8 {
+                let mut data: [u8; 4096] = core::array::from_fn(|i| (i * 59 + i / 3) as u8);
+                if skew == 3 {
+                    for word in data.chunks_exact_mut(2) {
+                        word.copy_from_slice(&i16::MIN.to_le_bytes());
+                    }
+                }
+                let mut cpu = input();
+                let step = lanes as u64 * if wide { 16 } else { 4 };
+                cpu.gpr[0] = (step * 17).wrapping_neg();
+                cpu.gpr[1] = data.as_ptr() as u64 + 1200 + skew;
+                cpu.gpr[2] = cpu.gpr[1] + 326 + skew;
+                for limit in [0, 1, 2, 7, 19] {
+                    compare(&ops, &cpu, limit, &mut data);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn scalar_products_preserve_increment_carry_and_independent_end_tests() {
+    for variant in 0..5 {
+        let ops = assemble(|a| {
+            let mut top = a.create_label();
+            a.set_label(&mut top).unwrap();
+            if variant < 2 {
+                a.movzx(r8d, byte_ptr(rcx + rax)).unwrap();
+                a.movzx(r9d, byte_ptr(rdx + rax)).unwrap();
+                a.imul_2(r9d, r8d).unwrap();
+                a.add(r10d, r9d).unwrap();
+                a.inc(rax).unwrap();
+                if variant == 1 {
+                    a.cmp(rax, r11).unwrap();
+                }
+            } else {
+                a.mov(r8, qword_ptr(rcx + rax * 8)).unwrap();
+                a.mov(r9, qword_ptr(rdx + rax * 8)).unwrap();
+                a.imul_2(r8, r9).unwrap();
+                a.add(r10, r8).unwrap();
+                a.add(rax, 1).unwrap();
+                if variant == 3 {
+                    a.sub(r11d, 5).unwrap();
+                }
+                if variant == 4 {
+                    a.cmp(rax, r11).unwrap();
+                }
+            }
+            a.jne(top).unwrap();
+        });
+        assert!(matches!(Kernel::compile(&ops), Some(Kernel::Product(_))));
+        for skew in 0..8 {
+            let mut data: [u8; 2048] = core::array::from_fn(|i| (i * 97 + i / 7) as u8);
+            let mut cpu = input();
+            cpu.gpr[0] = u64::MAX - 44;
+            cpu.gpr[1] = data.as_ptr() as u64 + 640 + skew;
+            cpu.gpr[2] = cpu.gpr[1] - 5;
+            cpu.gpr[10] = u64::MAX - 1;
+            cpu.gpr[11] = if variant == 3 { 90 } else { 5 };
+            for limit in [0, 1, 2, 18, 44, 50, 89] {
+                compare(&ops, &cpu, limit, &mut data);
+            }
+        }
+    }
+}
+
+#[test]
+fn product_proof_rejects_reused_terms_changed_width_and_cross_lane_carries() {
+    let ops = vectors(2, true, true, false, true);
+    for i in 0..9 {
+        let mut bad = ops.clone();
+        match i {
+            0 => bad[0].index = 9,
+            1 => bad[1].disp += 1,
+            2 => bad[2].r0 = 9,
+            3 => bad[3].r0 = 1,
+            4 => bad[4].r1 = 1,
+            5 => bad[5].r0 = 5,
+            6 => bad[6].x = VI_PMULLD,
+            7 => bad[7].w |= VM_V128,
+            _ => bad[8].imm += 2,
+        }
+        assert!(Kernel::compile(&bad).is_none(), "case {i}");
+    }
+}

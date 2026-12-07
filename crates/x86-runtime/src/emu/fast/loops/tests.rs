@@ -251,3 +251,6 @@ mod indexed_tests;
 
 #[path = "record_tests.rs"]
 mod record_tests;
+
+#[path = "product_tests.rs"]
+mod product_tests;

@@ -1,0 +1,303 @@
+//! Pairwise stream products with independent scalar or packed accumulators.
+//! Labels follow register renaming, so load order does not have to match
+//! multiplication or addition order. Validate the complete schedule before
+//! replacing any work. The final trip restores every original temporary.
+
+use super::control::Cursor;
+use super::*;
+use crate::emu::simd_kernels as sk;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Input {
+    Scalar { width: u8, bits: u8 },
+    Bytes(u8),
+    Vector(u8),
+}
+
+impl Input {
+    fn parse(op: &FastOp) -> Option<Self> {
+        let mode = op.w & 3;
+        match op.kind {
+            K_MOV_RM | K_MOVZX_RM if matches!(op.w, 32 | 64) => {
+                let bits = if op.kind == K_MOV_RM { op.w } else { op.x & 63 };
+                (matches!(bits, 8 | 16 | 32 | 64) && bits <= op.w)
+                    .then_some(Self::Scalar { width: op.w, bits })
+            }
+            K_PMOVX if op.x & 0x20 != 0 && op.w >> 2 == 3 && op.imm == 32 && mode <= VM_V128 => {
+                Some(Self::Bytes(mode))
+            }
+            K_VSHUF_RM if op.x & 63 == VS_MOV && vector::full_width(op) && mode <= VM_V128 => {
+                Some(Self::Vector(mode))
+            }
+            _ => None,
+        }
+    }
+
+    fn bytes(self) -> u64 {
+        match self {
+            Self::Scalar { bits, .. } => u64::from(bits / 8),
+            Self::Bytes(_) => 4,
+            Self::Vector(_) => 16,
+        }
+    }
+
+    fn binary(self, op: &FastOp) -> Option<(u8, u8, u8)> {
+        match self {
+            Self::Scalar { width, .. } if op.w == width => {
+                let kind = match op.kind {
+                    K_IMUL_RR => VI_PMULLD,
+                    K_ALU_RR if op.x == A_ADD => VI_PADDD,
+                    _ => return None,
+                };
+                Some((kind, op.r0, op.r1))
+            }
+            Self::Bytes(mode) | Self::Vector(mode) if op.kind == K_VINT_RR && op.w & 3 == mode => {
+                Some((op.x & 63, (op.imm >> 8) as u8 & 15, op.r1))
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Term {
+    Entry(u8),
+    Load(u8),
+    Product(u8, u8),
+    Sum(u8, u8, u8),
+}
+
+pub(super) struct Product {
+    cursor: Cursor,
+    starts: [Address; 2],
+    input: Input,
+    mul: u8,
+    regs: [u8; 4],
+    lanes: u8,
+    split: bool,
+    tail: Box<[FastOp]>,
+}
+
+impl Product {
+    pub(super) fn compile(body: &[FastOp], cc: u8) -> Option<Self> {
+        let (ops, cursor) = Cursor::split(body, cc)?;
+        if !matches!(ops.len(), 4 | 8 | 16) {
+            return None;
+        }
+        let input = Input::parse(&ops[0])?;
+        let scalar = matches!(input, Input::Scalar { .. });
+        let lanes = ops.len() / 4;
+        let mut loads = Vec::with_capacity(lanes * 2);
+        let mut values: [Term; 16] = core::array::from_fn(|i| Term::Entry(i as u8));
+        let (mut live, mut written, mut mul) = (0u16, 0u16, None);
+        for op in ops {
+            let reg = op.r0;
+            if reg >= 16 || scalar && (!writable(reg) || cursor.protected(reg)) {
+                return None;
+            }
+            let term = if let Some(source) = Input::parse(op) {
+                if input != source || loads.len() >= lanes * 2 {
+                    return None;
+                }
+                loads.push(Address::new(op)?);
+                Term::Load((loads.len() - 1) as u8)
+            } else {
+                let (kind, left, right) = input.binary(op)?;
+                let a = *values.get(left as usize)?;
+                let b = *values.get(right as usize)?;
+                live |= ((1 << left) | (1 << right)) & !written;
+                match (a, b, kind) {
+                    (Term::Load(x), Term::Load(y), VI_PMADDWD | VI_PMULLD) if x != y => {
+                        if mul.replace(kind).is_some_and(|old| old != kind) {
+                            return None;
+                        }
+                        Term::Product(x.min(y), x.max(y))
+                    }
+                    (Term::Product(x, y), Term::Entry(acc), VI_PADDD)
+                    | (Term::Entry(acc), Term::Product(x, y), VI_PADDD) => Term::Sum(acc, x, y),
+                    _ => return None,
+                }
+            };
+            values[reg as usize] = term;
+            written |= 1 << reg;
+        }
+        if loads.len() != lanes * 2 || live.count_ones() as usize != lanes {
+            return None;
+        }
+        // Allow A0 B0 A1 B1 or A0 A1 B0 B1, including their four-lane
+        // versions. No reordering of the original memory reads is allowed.
+        for split in [false, true] {
+            let index = |lane: usize, stream: usize| {
+                if split {
+                    lane + stream * lanes
+                } else {
+                    lane * 2 + stream
+                }
+            };
+            let starts = [loads[0], loads[index(0, 1)]];
+            let valid = starts.iter().enumerate().all(|(stream, &addr)| {
+                cursor.valid_address(addr)
+                    && addr.scale(cursor.step.reg) * cursor.step.delta
+                        == lanes as u64 * input.bytes()
+                    && (!scalar
+                        || [addr.base, addr.index]
+                            .into_iter()
+                            .all(|r| r == RNONE || written & (1 << r) == 0))
+                    && (0..lanes)
+                        .all(|i| loads[index(i, stream)].follows(&addr, i as u64 * input.bytes()))
+            });
+            if !valid {
+                continue;
+            }
+            let mut regs = [RNONE; 4];
+            let mut used = 0u16;
+            for i in 0..lanes {
+                for (r, &term) in values.iter().enumerate() {
+                    if let Term::Sum(acc, x, y) = term {
+                        if acc as usize == r
+                            && x as usize == index(i, 0)
+                            && y as usize == index(i, 1)
+                        {
+                            regs[i] = acc;
+                            used |= 1 << acc;
+                        }
+                    }
+                }
+            }
+            if used == live && !regs[..lanes].contains(&RNONE) {
+                return Some(Self {
+                    cursor,
+                    starts,
+                    input,
+                    mul: mul?,
+                    regs,
+                    lanes: lanes as u8,
+                    split,
+                    tail: ops.into(),
+                });
+            }
+        }
+        None
+    }
+
+    pub(super) fn heap_bytes(&self) -> usize {
+        core::mem::size_of_val(&*self.tail)
+    }
+
+    pub(super) unsafe fn run(&self, cpu: &mut Cpu, limit: u32) -> u32 {
+        let n = self.cursor.trips(cpu, limit);
+        let [a, b] = self.starts.map(|addr| addr.at(cpu));
+        let bytes = n as usize * self.lanes as usize * self.input.bytes() as usize;
+        if n == 0
+            || !is_valid_guest_range(a, bytes)
+            || !is_valid_guest_range(b, bytes)
+            || !matches!(self.input, Input::Scalar { .. }) && !mem::tso_vec()
+        {
+            return 0;
+        }
+        if n > 1 {
+            let starts = [a as usize, b as usize];
+            unsafe {
+                match self.lanes {
+                    1 => self.accumulate::<1>(cpu, starts, n - 1),
+                    2 => self.accumulate::<2>(cpu, starts, n - 1),
+                    4 => self.accumulate::<4>(cpu, starts, n - 1),
+                    _ => unreachable!(),
+                }
+            }
+            self.cursor.finish(cpu, n - 1);
+        }
+        for op in &self.tail {
+            let fx = unsafe { exec(cpu, op) };
+            debug_assert!(matches!(fx, Fx::Done));
+        }
+        self.cursor.finish(cpu, 1);
+        n
+    }
+
+    unsafe fn accumulate<const N: usize>(&self, cpu: &mut Cpu, starts: [usize; 2], n: u32) {
+        let regs = &self.regs[..N];
+        match self.input {
+            Input::Scalar { width, bits } => {
+                let mut sums: [u64; N] = core::array::from_fn(|i| cpu.rget(regs[i], width));
+                let mut run = |bits| {
+                    let read = |p| unsafe { mem::load_acq(p, bits) };
+                    fold(
+                        &mut sums,
+                        starts,
+                        n,
+                        bits as usize / 8,
+                        self.split,
+                        read,
+                        |v, x, y| v.wrapping_add(x.wrapping_mul(y)),
+                    );
+                };
+                match bits {
+                    8 => run(8),
+                    16 => run(16),
+                    32 => run(32),
+                    64 => run(64),
+                    _ => unreachable!(),
+                }
+                for (&r, v) in regs.iter().zip(sums) {
+                    cpu.rset(r, width, v);
+                }
+            }
+            Input::Vector(mode) | Input::Bytes(mode) => {
+                let mut sums: [u128; N] = core::array::from_fn(|i| cpu.xmm[regs[i] as usize]);
+                if matches!(self.input, Input::Bytes(_)) {
+                    // PMOVZXBD leaves the upper word of every dword zero
+                    // and the lower word nonnegative: PMADDWD and PMULLD
+                    // are identical for this proven input.
+                    let read =
+                        |p| sk::pmovsx_zx(unsafe { mem::load_acq(p, 32) } as u128, 3, false).0;
+                    fold(&mut sums, starts, n, 4, self.split, read, |v, x, y| {
+                        sk::paddd(v, sk::pmulld(x, y))
+                    });
+                } else {
+                    let read = |p| unsafe { mem::load128_acq(p) };
+                    if self.mul == VI_PMADDWD {
+                        fold(&mut sums, starts, n, 16, self.split, read, |v, x, y| {
+                            sk::paddd(v, sk::pmaddwd(x, y))
+                        });
+                    } else {
+                        fold(&mut sums, starts, n, 16, self.split, read, |v, x, y| {
+                            sk::paddd(v, sk::pmulld(x, y))
+                        });
+                    }
+                }
+                for (&r, v) in regs.iter().zip(sums) {
+                    vector::put(cpu, r, mode, v, 0);
+                }
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn fold<const N: usize, T: Copy>(
+    sums: &mut [T; N],
+    [a, b]: [usize; 2],
+    n: u32,
+    bytes: usize,
+    split: bool,
+    read: impl Fn(usize) -> T,
+    mac: impl Fn(T, T, T) -> T,
+) {
+    if split {
+        for i in 0..n as usize {
+            let off = i * N * bytes;
+            let lhs: [T; N] = core::array::from_fn(|j| read(a + off + j * bytes));
+            for (j, sum) in sums.iter_mut().enumerate() {
+                *sum = mac(*sum, lhs[j], read(b + off + j * bytes));
+            }
+        }
+    } else {
+        for i in 0..n as usize {
+            for (j, sum) in sums.iter_mut().enumerate() {
+                let off = (i * N + j) * bytes;
+                *sum = mac(*sum, read(a + off), read(b + off));
+            }
+        }
+    }
+}
