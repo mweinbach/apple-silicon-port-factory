@@ -738,6 +738,8 @@ pub(super) unsafe fn run(
             graph = in(reg) graph,
             conditions = in(reg) links::SUB.as_ptr(),
             slot_shift = const BlockCache::SLOT_SHIFT,
+            call_op = const K_CALL,
+            call_reg = const K_CALL_R,
             edge_bits = const edges::BITS,
             current = inout(reg) cursor.entry,
             budget = inout(reg) cursor.budget,

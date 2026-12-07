@@ -7,10 +7,16 @@
 use super::*;
 
 pub(in super::super) fn tail(prefix: &[FastOp], branch: &FastOp) -> u16 {
+    // In an unconditional tail, bit 7 selects a direct call on the
+    // taken bank. Register transfers always read the current target.
+    if branch.kind == K_CALL {
+        return 0xc090;
+    }
     if branch.kind == K_JMP {
         return 0xc010;
     }
-    if branch.kind == K_JMP_R {
+    // The register CALL form reads its target before changing RSP.
+    if matches!(branch.kind, K_JMP_R | K_CALL_R) {
         return 0xc000 | u16::from(branch.r0 & 15);
     }
     let cc = branch.x & 63;
@@ -163,6 +169,7 @@ const _: () = {
     assert!(offset_of!(BlkEntry, len) == 12 && offset_of!(BlkEntry, burst_tag) == 13);
     assert!(offset_of!(BlkEntry, gen) == 16 && offset_of!(BlkEntry, fast_gen) == 20);
     assert!(offset_of!(BlkEntry, taken_slot) == 24 && offset_of!(BlkEntry, fall_slot) == 28);
+    assert!(offset_of!(FastOp, kind) == 24);
     assert!(offset_of!(FastOp, ip) == 0 && offset_of!(FastOp, len) == 25);
     assert!(offset_of!(Graph, index) == 0 && offset_of!(Graph, ops) == 8);
     assert!(offset_of!(Graph, stream) == 16 && offset_of!(Graph, slots) == 24);
@@ -171,10 +178,33 @@ const _: () = {
     assert!(FIRST == 32 && LAST == 127 && cfg!(target_endian = "little"));
 };
 
+// Run only after the target and budget pass. As in run_chain, check
+// the complete stack slot before changing RSP, then store the real
+// return address with the ordering and width of mem::store_rel.
+// No further admission check may exit after this point.
+macro_rules! push_return {
+    ($len:literal) => {
+        concat!(
+            "ldr {memo}, [{regs}, #32]\nsub {memo}, {memo}, #8\n",
+            "sub {key}, {memo}, #16, lsl #12\ncmp {key}, {limit}\nb.hi 119f\n",
+            "ldr {key}, [{op}]\nldrb ",
+            $len,
+            ", [{op}, #25]\n",
+            "add {key}, {key}, ",
+            $len,
+            ", uxtw\n",
+            "str {memo}, [{regs}, #32]\ntst {memo}, #7\nb.ne 301f\n",
+            "stlr {key}, [{memo}]\nb 302f\n",
+            "301: dmb ish\nstr {key}, [{memo}]\n302:\n",
+        )
+    };
+}
+pub(super) use push_return;
+
 // Both banks use the same proof. Give each outcome its own final
 // indirect branch so the host predictor can distinguish the next rows.
 macro_rules! cached {
-    ($bank:literal) => {
+    ($bank:literal $(, $commit:expr)?) => {
         concat!(
             "ldp {memo}, {key}, [{graph}, #",
             $bank,
@@ -187,6 +217,7 @@ macro_rules! cached {
             "ldrb {d:w}, [{current}, #12]\nubfx {s}, {v}, #38, #5\n",
             "ldp {addr}, {target}, [{graph}]\nldr {tmp}, [{graph}, #16]\n",
             "sub {d:w}, {budget:w}, {d:w}\ncmp {d:w}, {s:w}\nb.ls 119f\n",
+            $($commit,)?
             "ubfx {tok}, {v}, #20, #18\nadd {current}, {addr}, {tok}, lsl #5\n",
             "and {tok}, {v}, #0xfffff\nadd {op}, {target}, {tok}, lsl #5\n",
             "add {stream}, {tmp}, {tok}, lsl #1\nmov {left}, {s}\n",
@@ -219,12 +250,15 @@ macro_rules! follow {
             "107: ",
             links::cached!(64),
             branch_table!(branch_exits),
+            // A warm direct call still guards and writes a new stack slot.
+            "303: ",
+            links::cached!(64, links::push_return!("{tok:w}")),
             "132: tbnz {key}, #32, 133f\nldr {tmp:w}, [{current}, #28]\nldr {target}, [{op}]\n",
             "ldrb {d:w}, [{op}, #25]\nadd {target}, {target}, {d}\nb 112f\n",
             "110: tbnz {tok:w}, #14, 111f\n",
             "ubfx {tmp}, {tok}, #11, #3\nlsl {tmp}, {tmp}, #3\n",
             "lsl {d}, {pa}, {tmp}\nlsl {s}, {pb}, {tmp}\ncmn {d}, {s}\nb 106b\n",
-            "111: tbnz {tok:w}, #5, 116f\ntbnz {tok:w}, #4, 107b\n",
+            "111: tbnz {tok:w}, #5, 116f\ntbnz {tok:w}, #7, 303b\ntbnz {tok:w}, #4, 107b\n",
             "and {tmp}, {tok}, #15\nldr {target}, [{regs}, {tmp}, lsl #3]\n",
             "ldr {tmp}, [{graph}, #40]\nmul {tmp}, {tmp}, {target}\n",
             "lsr {tmp}, {tmp}, #{slot_shift}\nmov {memo}, xzr\nb 113f\n",
@@ -258,7 +292,13 @@ macro_rules! follow {
             "bfi {tmp}, {v}, #20, #18\nldrh {v:w}, [{stream}]\n",
             "bfi {tmp}, {tok}, #38, #5\nbfi {tmp}, {v}, #48, #16\n",
             "stp {key}, {tmp}, [{memo}]\n",
-            "134: mov {op}, {s}\nmov {left}, {tok}\nmov {current}, {addr}\n",
+            // This path also serves uncacheable register transfers. Use
+            // the actual terminator to distinguish calls from jumps.
+            "134: ldrb {v:w}, [{op}, #24]\ncmp {v:w}, #{call_op}\n",
+            "ccmp {v:w}, #{call_reg}, #4, ne\n",
+            "b.ne 304f\n",
+            links::push_return!("{v:w}"),
+            "304: mov {op}, {s}\nmov {left}, {tok}\nmov {current}, {addr}\n",
             "mov {budget:w}, {d:w}\nadd {links:w}, {links:w}, #1\n",
             select!(),
             // The low five bits give the saved flag's value position.

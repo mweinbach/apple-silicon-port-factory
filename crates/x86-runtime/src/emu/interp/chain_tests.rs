@@ -334,25 +334,30 @@ fn scalar_calls_and_returns_follow_real_guest_stack_at_every_cut() {
     }
 }
 
+fn call_graph(indirect: bool) -> (Box<BlockCache>, [u64; 3], u32) {
+    let head = guest(|a| {
+        let mut callee = a.create_label();
+        a.cmp(eax, 7).unwrap();
+        if indirect {
+            a.call(r11)
+        } else {
+            a.call(callee)
+        }
+        .unwrap();
+        a.mov(r9d, 13).unwrap();
+        a.jmp(r10).unwrap();
+        a.set_label(&mut callee).unwrap();
+        a.mov(r8, rsp).unwrap();
+        a.ret_1(16).unwrap();
+    });
+    stamp::<3>(head)
+}
+
 #[test]
 fn scalar_calls_link_both_edges_and_guard_the_original_stack_access() {
     for indirect in [false, true] {
-        let head = guest(|a| {
-            let mut callee = a.create_label();
-            a.cmp(eax, 7).unwrap();
-            if indirect {
-                a.call(r11)
-            } else {
-                a.call(callee)
-            }
-            .unwrap();
-            a.mov(r9d, 13).unwrap();
-            a.jmp(r10).unwrap();
-            a.set_label(&mut callee).unwrap();
-            a.mov(r8, rsp).unwrap();
-            a.ret_1(16).unwrap();
-        });
-        let (mut bc, ips, epoch) = stamp::<3>(head);
+        let (mut bc, ips, epoch) = call_graph(indirect);
+        let head = ips[0];
         let [call, after, callee] = ips.map(BlockCache::slot);
         let good = bc.index[callee];
         for skew in 0..16 {
@@ -375,7 +380,10 @@ fn scalar_calls_link_both_edges_and_guard_the_original_stack_access() {
                 let r = unsafe { scalar::run_chain(&mut cpu, &bc, call, epoch, 6) };
                 let mut expected = [0x85u8; 96];
                 if change == 0 {
-                    assert_eq!((r.slot, r.steps, r.chains), (after, 5, 2));
+                    assert_eq!(
+                        (r.slot, r.steps, r.chains, r.table_chains),
+                        (after, 5, 2, 1)
+                    );
                     assert_eq!(
                         (cpu.gpr[4], cpu.gpr[8], cpu.gpr[9]),
                         (stack_top + 16, stack_top - 8, 13)
@@ -403,6 +411,101 @@ fn scalar_calls_link_both_edges_and_guard_the_original_stack_access() {
             }
         }
     }
+}
+
+#[test]
+fn warmed_calls_guard_each_new_stack_and_the_live_budget_before_writing() {
+    let (mut bc, ips, epoch) = call_graph(false);
+    let head = ips[0];
+    let [call, after, callee] = ips.map(BlockCache::slot);
+    let tail = bc.index[call].off as usize + 1;
+    bc.scalar_edges.publish(bc.index[call].burst_tag);
+    let mut stack = [0x85u8; 96];
+    let mut cpu = Cpu::new_zeroed();
+    cpu.jx.lb_on = 0;
+    cpu.rip = head;
+    cpu.gpr[4] = stack.as_mut_ptr() as u64 + 24;
+    let cold = unsafe { scalar::run_chain(&mut cpu, &bc, call, epoch, 6) };
+    assert_eq!((cold.slot, cold.steps, cold.chains), (after, 5, 2));
+    assert!(bc.scalar_edges.cached(&bc.ops[tail], true));
+    // A cold native transfer could no longer prove the callee.
+    bc.index[call].taken_slot = 0;
+    for skew in 0..16 {
+        for budget in 2..=6 {
+            stack.fill(0x85);
+            let mut cpu = Cpu::new_zeroed();
+            cpu.jx.lb_on = 0;
+            cpu.rip = head;
+            let stack_top = stack.as_mut_ptr() as u64 + 24 + skew;
+            cpu.gpr[4] = stack_top;
+            let r = unsafe { scalar::run_chain(&mut cpu, &bc, call, epoch, budget) };
+            let mut expected = [0x85; 96];
+            if budget >= 4 {
+                let at = 16 + skew as usize;
+                expected[at..at + 8].copy_from_slice(&ips[1].to_le_bytes());
+                assert_eq!(cpu.gpr[8], stack_top - 8);
+            }
+            let actual = (r.slot, r.steps, r.chains, r.table_chains, cpu.gpr[4]);
+            let want = match budget {
+                2 | 3 => (call, 1, 0, 0, stack_top),
+                4 | 5 => (callee, 3, 1, 1, stack_top - 8),
+                _ => (after, 5, 2, 1, stack_top + 16),
+            };
+            assert_eq!(actual, want, "skew={skew} budget={budget}");
+            assert_eq!(stack, expected);
+        }
+    }
+    for stack_top in [0, 7, 0x1_0007, (1 << 47) + 1, u64::MAX] {
+        let mut cpu = Cpu::new_zeroed();
+        cpu.jx.lb_on = 0;
+        cpu.rip = head;
+        cpu.gpr[4] = stack_top;
+        let r = unsafe { scalar::run_chain(&mut cpu, &bc, call, epoch, 6) };
+        assert_eq!(
+            (r.slot, r.steps, r.chains, cpu.gpr[4]),
+            (call, 1, 0, stack_top)
+        );
+    }
+}
+
+#[test]
+fn register_call_resolves_old_rsp_before_pushing_the_return() {
+    let head = guest(|a| {
+        a.test(eax, eax).unwrap();
+        a.call(rsp).unwrap();
+        a.mov(r8, rsp).unwrap();
+        a.jmp(r10).unwrap();
+    });
+    let (mut bc, [start, end], epoch) = stamp::<2>(head);
+    let from = BlockCache::slot(start);
+    // Give the synthetic callee the IP held in RSP. The actual
+    // instruction bytes and the writable guest stack stay separate.
+    let mut stack = [0x85u64; 8];
+    let base = stack.as_mut_ptr() as u64;
+    let mut e = bc.index[BlockCache::slot(end)];
+    for i in 1..stack.len() {
+        let stack_top = base + (i * 8) as u64;
+        let to = BlockCache::slot(stack_top);
+        if to == from {
+            continue;
+        }
+        e.ip = stack_top;
+        bc.index[to] = e;
+        bc.ops[e.off as usize].ip = stack_top;
+        bc.scalar_edges.publish(e.burst_tag);
+        let mut cpu = Cpu::new_zeroed();
+        cpu.jx.lb_on = 0;
+        cpu.rip = start;
+        cpu.gpr[4] = stack_top;
+        let r = unsafe { scalar::run_chain(&mut cpu, &bc, from, epoch, 4) };
+        assert_eq!((r.slot, r.steps, r.table_chains), (to, 3, 1));
+        assert_eq!(
+            (cpu.gpr[4], cpu.gpr[8], stack[i - 1]),
+            (stack_top - 8, stack_top - 8, end)
+        );
+        return;
+    }
+    panic!("no distinct cache slot for the synthetic stack");
 }
 
 #[test]
