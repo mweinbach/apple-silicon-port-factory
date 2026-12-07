@@ -385,3 +385,88 @@ fn carried_masks_reject_inconsistent_lane_chains_and_mutable_inputs() {
         assert!(Kernel::compile(&bad).is_none(), "case {i}");
     }
 }
+
+fn scheduled_ops(w: i32, t: i32, pipeline: bool) -> Vec<FastOp> {
+    assemble(|a| {
+        let mut top = a.create_label();
+        a.set_label(&mut top).unwrap();
+        let end = w * 32 + t * 16;
+        if pipeline {
+            let mut prev = xmm8;
+            a.movups(prev, xmmword_ptr(rcx)).unwrap();
+            for lane in 1..t {
+                let next = if lane % 2 == 1 { xmm5 } else { xmm8 };
+                a.vmovdqu(next, xmmword_ptr(rcx + lane * 16)).unwrap();
+                a.movups(xmmword_ptr(rdx + lane * 16 - 16), prev).unwrap();
+                prev = next;
+            }
+            a.movdqu(xmmword_ptr(rdx + end - 16), prev).unwrap();
+        } else {
+            for lane in 0..w + t {
+                let offset = if lane < w {
+                    lane * 32
+                } else {
+                    w * 32 + (lane - w) * 16
+                };
+                if lane < w {
+                    a.vmovups(ymm0, ymmword_ptr(rcx + offset)).unwrap();
+                } else {
+                    a.movups(xmm0, xmmword_ptr(rcx + offset)).unwrap();
+                }
+                if lane == 0 {
+                    a.vmovdqu(xmm13, xmmword_ptr(rcx + end)).unwrap();
+                }
+                if lane < w {
+                    a.vmovups(ymmword_ptr(rdx + offset), ymm0).unwrap();
+                } else {
+                    a.movups(xmmword_ptr(rdx + offset), xmm0).unwrap();
+                }
+            }
+            a.vmovdqu(xmmword_ptr(rdx + end), xmm13).unwrap();
+        }
+        a.add(rcx, 144).unwrap();
+        a.lea(rdx, ptr(rdx + 152)).unwrap();
+        a.sub(r9d, 1).unwrap();
+        a.jne(top).unwrap();
+    })
+}
+
+#[test]
+fn scheduled_vector_moves_keep_lookahead_and_tail_values_for_overlaps() {
+    with_upper_state(|mut cpu| {
+        let plans = (2..=10).map(|n| (0, n, true)).chain([
+            (0, 3, false),
+            (1, 0, false),
+            (2, 2, false),
+            (3, 1, false),
+            (8, 1, false),
+        ]);
+        for (wide, narrow, pipeline) in plans {
+            let ops = scheduled_ops(wide, narrow, pipeline);
+            let Some(Kernel::VectorTransfer(plan)) = Kernel::compile(&ops) else {
+                panic!()
+            };
+            assert!(plan.scheduled(), "w={wide} t={narrow} pipeline={pipeline}");
+            for dist in [-149i64, -32, -1, 0, 1, 16, 17, 32, 48, 80, 112, 128, 254] {
+                let mut data: [u8; 4096] = core::array::from_fn(|i| (i * 19 + i / 37) as u8);
+                cpu.gpr[1] = data.as_mut_ptr() as u64 + 165;
+                cpu.gpr[2] = cpu.gpr[1].wrapping_add_signed(dist);
+                cpu.gpr[9] = 19;
+                for limit in [0, 1, 2, 7, 23] {
+                    compare(&ops, &cpu, limit, &mut data);
+                }
+            }
+        }
+        for mut ops in [scheduled_ops(0, 5, true), scheduled_ops(3, 1, false)] {
+            let mut altered = ops.clone();
+            altered[1].r0 = ops[0].r0;
+            ops[1].disp += 1;
+            for bad in [altered, ops] {
+                let Some(Kernel::VectorTransfer(plan)) = Kernel::compile(&bad) else {
+                    panic!()
+                };
+                assert!(!plan.scheduled());
+            }
+        }
+    });
+}

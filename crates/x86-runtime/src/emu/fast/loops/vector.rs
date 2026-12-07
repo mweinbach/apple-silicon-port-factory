@@ -6,6 +6,8 @@ use super::control::Step;
 use super::transfer::{Cursors, Range, Stream};
 use super::*;
 
+mod scheduled;
+
 const MAX_ACCESSES: usize = 20;
 
 #[inline(always)]
@@ -46,6 +48,7 @@ impl Access {
 
 enum Layout {
     Interleaved,
+    Scheduled(scheduled::Schedule),
     Copy {
         wide: u8,
         narrow: u8,
@@ -72,6 +75,9 @@ impl Layout {
                 return Self::Fill;
             }
         } else if ops.len() % 2 == 0 {
+            if !ops[1].store {
+                return scheduled::Schedule::prove(ops).map_or(Self::Interleaved, Self::Scheduled);
+            }
             // One run of wide moves may be followed by narrow tails.
             // The two streams can each have a separate (even zero) stride.
             let dst = &ops[1].stream;
@@ -153,6 +159,11 @@ impl VectorTransfer {
         core::mem::size_of_val(&*self.ops)
     }
 
+    #[cfg(test)]
+    pub(super) fn scheduled(&self) -> bool {
+        matches!(self.layout, Layout::Scheduled(_))
+    }
+
     pub(super) unsafe fn run(&self, cpu: &mut Cpu, limit: u32) -> u32 {
         let n = self.cursors.trips(cpu, limit);
         if n == 0 || !mem::tso_vec() {
@@ -169,6 +180,12 @@ impl VectorTransfer {
         let start = bound[0].at(0);
         let begin = match self.layout {
             Layout::Interleaved => 0,
+            Layout::Scheduled(ref plan) => {
+                // Both schedules start with two loads and a store. All
+                // vector live-outs are materialized by the final row.
+                unsafe { plan.run(bound[0], bound[2], n - 1) };
+                n - 1
+            }
             Layout::Fill => {
                 let count = n as usize * self.ops.len();
                 let reg = usize::from(first.reg);
