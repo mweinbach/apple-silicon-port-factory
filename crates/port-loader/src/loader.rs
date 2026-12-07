@@ -344,11 +344,8 @@ pub struct Loader {
     pub traps: AtomicU32,
     /// `dll!name` of every unresolved static import.
     pub unresolved: Mutex<std::collections::BTreeSet<String>>,
-    /// Pre-reserved `PROT_NONE` virtual address windows for dynamically loaded bundled
-    /// plugins that have a cached `.aot` (or static/pinned) preferred base, preventing
-    /// later `VirtualAlloc` / `malloc` / Metal mappings from claiming those low-VA slots
-    /// before `LoadLibrary` runs.
-    reserved_aot_slots: Mutex<HashMap<String, (usize, usize)>>,
+    /// Keep EXE placement across startup and plugin placement until LoadLibrary.
+    reserved_aot_slots: Mutex<HashMap<String, ImageReservation>>,
 }
 
 static LOADER: OnceLock<Loader> = OnceLock::new();
@@ -392,15 +389,61 @@ impl Loader {
     }
 }
 
-impl Drop for Loader {
-    fn drop(&mut self) {
-        if let Ok(mut slots) = self.reserved_aot_slots.lock() {
-            for (_, (base, size)) in slots.drain() {
-                unsafe {
-                    libc::munmap(base as *mut libc::c_void, size);
-                }
-            }
+/// Exclusive ownership of a fresh, inaccessible anonymous mapping. Never
+/// replace an existing mapping, including when the hint is unavailable.
+#[derive(Debug)]
+pub(crate) struct ImageReservation {
+    base: usize,
+    size: usize,
+}
+
+impl ImageReservation {
+    /// Return the actual address on a miss for placement diagnostics.
+    pub(crate) fn try_reserve(base: usize, size: usize) -> Result<Self, usize> {
+        if base == 0 || size == 0 || base.checked_add(size).is_none() {
+            return Err(libc::MAP_FAILED as usize);
         }
+        let p = unsafe {
+            libc::mmap(
+                base as *mut libc::c_void,
+                size,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            )
+        };
+        if p == libc::MAP_FAILED {
+            return Err(p as usize);
+        }
+        let slot = Self { base: p as usize, size };
+        if slot.base != base {
+            return Err(slot.base);
+        }
+        Ok(slot)
+    }
+
+    fn activate(self, base: usize, size: usize) -> Option<usize> {
+        // Recheck the actual PE headers. A stale hint must never enlarge the
+        // writable range or move the image into some other reservation.
+        if self.base != base || self.size != size {
+            return None;
+        }
+        let rc = unsafe {
+            libc::mprotect(base as *mut libc::c_void, size, libc::PROT_READ | libc::PROT_WRITE)
+        };
+        if rc != 0 {
+            return None;
+        }
+        // The mapped image takes ownership, exactly as for map_image_memory.
+        std::mem::forget(self);
+        Some(base)
+    }
+}
+
+impl Drop for ImageReservation {
+    fn drop(&mut self) {
+        unsafe { libc::munmap(self.base as *mut libc::c_void, self.size) };
     }
 }
 
@@ -1494,56 +1537,32 @@ impl Loader {
         count
     }
 
+    pub(crate) fn adopt_aot_slot(&self, norm: &str, slot: ImageReservation) {
+        self.reserved_aot_slots.lock().unwrap().entry(norm.to_string()).or_insert(slot);
+    }
+
     fn reserve_aot_slot(&self, norm: &str, pref: usize, size: usize) -> bool {
-        if pref == 0 || size == 0 {
-            return false;
-        }
         let mut slots = self.reserved_aot_slots.lock().unwrap();
         if slots.contains_key(norm) {
             return false;
         }
-        let p = unsafe {
-            libc::mmap(
-                pref as *mut libc::c_void,
-                size,
-                libc::PROT_NONE,
-                libc::MAP_PRIVATE | libc::MAP_ANON,
-                -1,
-                0,
-            )
+        let slot = match ImageReservation::try_reserve(pref, size) {
+            Ok(slot) => slot,
+            Err(actual) => {
+                log::debug!(
+                    "loader: could not reserve cached AOT slot for {norm} at 0x{pref:x}+0x{size:x} (got 0x{actual:x})"
+                );
+                return false;
+            }
         };
-        if p == libc::MAP_FAILED {
-            return false;
-        }
-        if p as usize != pref {
-            unsafe { libc::munmap(p, size) };
-            log::debug!(
-                "loader: could not reserve cached AOT slot for {norm} at 0x{pref:x}+0x{size:x} (got 0x{:x})",
-                p as usize
-            );
-            return false;
-        }
-        slots.insert(norm.to_string(), (pref, size));
+        slots.insert(norm.to_string(), slot);
         log::debug!("loader: reserved cached AOT slot for {norm} at 0x{pref:x}-0x{:x}", pref + size);
         true
     }
 
     fn take_reserved_aot_slot(&self, norm: &str, pref: usize, size: usize) -> Option<usize> {
-        let (res_base, res_size) = self.reserved_aot_slots.lock().unwrap().remove(norm)?;
-        if res_base == pref && res_size == size {
-            let rc = unsafe {
-                libc::mprotect(
-                    res_base as *mut libc::c_void,
-                    res_size,
-                    libc::PROT_READ | libc::PROT_WRITE,
-                )
-            };
-            if rc == 0 {
-                return Some(res_base);
-            }
-        }
-        unsafe { libc::munmap(res_base as *mut libc::c_void, res_size) };
-        None
+        let slot = self.reserved_aot_slots.lock().unwrap().remove(norm)?;
+        slot.activate(pref, size)
     }
 
     /// Verify before mapping that every static dependency DLL of `pe` (recursively for
@@ -3478,6 +3497,53 @@ plugin_dirs = ["plugins/py"]
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn image_reservation_survives_setup_and_releases_mismatched_slots() {
+        const SIZE: usize = 0x10000;
+        assert!(ImageReservation::try_reserve(0, SIZE).is_err());
+        assert!(ImageReservation::try_reserve(SIZE, 0).is_err());
+        assert!(ImageReservation::try_reserve(usize::MAX - 1, SIZE).is_err());
+        // Start with a window the kernel selected. Use the two halves to
+        // check duplicate adoption and release without relying on ASLR.
+        let base = unsafe {
+            let p = libc::mmap(
+                std::ptr::null_mut(), 2 * SIZE, libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANON, -1, 0,
+            );
+            assert_ne!(p, libc::MAP_FAILED);
+            assert_eq!(libc::munmap(p, 2 * SIZE), 0);
+            p as usize
+        };
+        let first = ImageReservation::try_reserve(base, SIZE).unwrap();
+        let second = ImageReservation::try_reserve(base + SIZE, SIZE).unwrap();
+        let l = Loader::new_instance(
+            std::env::temp_dir(),
+            "C:\\ReserveTest".into(),
+            false,
+            port_manifest::DllRoutingTable::default(),
+            false,
+        );
+        assert!(ImageReservation::try_reserve(base, SIZE).is_err());
+        l.adopt_aot_slot("image.exe", first);
+        l.adopt_aot_slot("image.exe", second);
+        let second = ImageReservation::try_reserve(base + SIZE, SIZE).unwrap();
+        assert!(second.activate(base, SIZE).is_none());
+        let second = ImageReservation::try_reserve(base + SIZE, SIZE).unwrap();
+        assert!(second.activate(base + SIZE, SIZE * 2).is_none());
+        l.adopt_aot_slot("late.dll", ImageReservation::try_reserve(base + SIZE, SIZE).unwrap());
+        assert_eq!(l.take_reserved_aot_slot("image.exe", base, SIZE), Some(base));
+        assert_eq!(l.take_reserved_aot_slot("image.exe", base, SIZE), None);
+        drop(l);
+        let _released = ImageReservation::try_reserve(base + SIZE, SIZE).unwrap();
+        // The image, unlike the unused DLL slot, still owns a writable mapping.
+        assert!(ImageReservation::try_reserve(base, SIZE).is_err());
+        unsafe {
+            std::ptr::write_unaligned((base + 1) as *mut u32, 0xfeed_beef);
+            assert_eq!(std::ptr::read_unaligned((base + 1) as *const u32), 0xfeed_beef);
+            assert_eq!(libc::munmap(base as *mut libc::c_void, SIZE), 0);
+        }
     }
 
     #[test]

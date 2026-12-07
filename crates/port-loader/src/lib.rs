@@ -566,56 +566,53 @@ fn try_parse_args_from<I: IntoIterator<Item = String>>(iter: I) -> anyhow::Resul
 /// EXE's preferred base window `(probe_base, probe_size)` when deterministic
 /// placement is requested (lifted shards, offline AOT prewarming, or matching
 /// `.aot` caches), retrying ASLR if macOS placed host mappings there.
-fn ensure_avx_env(args: &Args, probe_window: Option<(usize, usize)>) {
+fn ensure_avx_env(args: &Args, probe_window: Option<(usize, usize)>) -> Option<loader::ImageReservation> {
+    let mut reserved = None;
     let no_retry = std::env::var("PORT_NO_BASE_RETRY").is_ok_and(|v| v == "1");
     if let (false, Some((probe_base, probe_size))) = (no_retry, probe_window) {
         if (0x1_0000_0000..0x1_7F00_0000).contains(&probe_base)
             && probe_size > 0
             && probe_base.checked_add(probe_size).is_some_and(|e| e <= 0x1_7F00_0000)
         {
-            unsafe {
-                let p = libc::mmap(
-                    probe_base as *mut libc::c_void,
-                    probe_size,
-                    libc::PROT_NONE,
-                    libc::MAP_PRIVATE | libc::MAP_ANON,
-                    -1,
-                    0,
-                );
-                if p != libc::MAP_FAILED {
-                    libc::munmap(p, probe_size);
+            // Hold the address across logger, process, and builtin setup.
+            // An unmap followed by a second mmap races ordinary allocations.
+            let actual = match loader::ImageReservation::try_reserve(probe_base, probe_size) {
+                Ok(slot) => {
+                    reserved = Some(slot);
+                    probe_base
                 }
-                let tries: u32 = std::env::var("AW2_ASLR_RETRY")
-                    .or_else(|_| std::env::var("PORT_ASLR_RETRY"))
-                    .ok()
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(0);
-                boot_log_line(&format!(
-                    "mmap probe for 0x{probe_base:x}+0x{probe_size:x} returned 0x{:x} (AW2_ASLR_RETRY={tries})",
-                    p as usize
-                ));
-                if p as usize != probe_base {
-                    if tries < 16 {
-                        if let Ok(exe) = std::env::current_exe() {
-                            boot_log_line(&format!(
-                                "0x{probe_base:x}+0x{probe_size:x} occupied (got 0x{:x}), re-execing ({}/16): {}",
-                                p as usize,
-                                tries + 1,
-                                exe.display()
-                            ));
-                            use std::os::unix::process::CommandExt;
-                            let err = std::process::Command::new(exe)
-                                .args(std::env::args_os().skip(1))
-                                .env("AW2_ASLR_RETRY", (tries + 1).to_string())
-                                .env("PORT_ASLR_RETRY", (tries + 1).to_string())
-                                .exec();
-                            boot_log_line(&format!("re-exec with AW2_ASLR_RETRY failed: {err}"));
-                        }
-                    } else {
+                Err(actual) => actual,
+            };
+            let tries: u32 = std::env::var("AW2_ASLR_RETRY")
+                .or_else(|_| std::env::var("PORT_ASLR_RETRY"))
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            boot_log_line(&format!(
+                "mmap probe for 0x{probe_base:x}+0x{probe_size:x} returned 0x{:x} (AW2_ASLR_RETRY={tries})",
+                actual
+            ));
+            if actual != probe_base {
+                if tries < 16 {
+                    if let Ok(exe) = std::env::current_exe() {
                         boot_log_line(&format!(
-                            "warning: 0x{probe_base:x}+0x{probe_size:x} still occupied after 16 ASLR retries; continuing with relocated base"
+                            "0x{probe_base:x}+0x{probe_size:x} occupied (got 0x{:x}), re-execing ({}/16): {}",
+                            actual,
+                            tries + 1,
+                            exe.display()
                         ));
+                        use std::os::unix::process::CommandExt;
+                        let err = std::process::Command::new(exe)
+                            .args(std::env::args_os().skip(1))
+                            .env("AW2_ASLR_RETRY", (tries + 1).to_string())
+                            .env("PORT_ASLR_RETRY", (tries + 1).to_string())
+                            .exec();
+                        boot_log_line(&format!("re-exec with AW2_ASLR_RETRY failed: {err}"));
                     }
+                } else {
+                    boot_log_line(&format!(
+                        "warning: 0x{probe_base:x}+0x{probe_size:x} still occupied after 16 ASLR retries; continuing with relocated base"
+                    ));
                 }
             }
         }
@@ -624,11 +621,11 @@ fn ensure_avx_env(args: &Args, probe_window: Option<(usize, usize)>) {
     {
         use std::os::unix::process::CommandExt;
         if args.no_avx || std::env::var_os("ROSETTA_ADVERTISE_AVX").is_some() {
-            return;
+            return reserved;
         }
         let exe = match std::env::current_exe() {
             Ok(e) => e,
-            Err(_) => return,
+            Err(_) => return reserved,
         };
         boot_log_line("re-execing x86_64 binary with ROSETTA_ADVERTISE_AVX=1");
         let err = std::process::Command::new(exe).args(std::env::args_os().skip(1)).env("ROSETTA_ADVERTISE_AVX", "1").exec();
@@ -636,6 +633,7 @@ fn ensure_avx_env(args: &Args, probe_window: Option<(usize, usize)>) {
     }
     #[cfg(not(target_arch = "x86_64"))]
     let _ = args;
+    reserved
 }
 
 fn translated() -> bool {
@@ -2010,7 +2008,7 @@ fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
         .and_then(|m| m.preferred_base_retry)
         .or_else(|| plugin_defaults.map(|d| d.preferred_base_retry))
         .unwrap_or(false);
-    if !embedded_host {
+    let exe_reservation = if !embedded_host {
         let probe_pe_path = args
             .pe_path
             .clone()
@@ -2027,7 +2025,7 @@ fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
                 // Exercise the same placement policy in load-only checks.
                 if preferred_base_retry || prewarm_exe || static_base.is_some() || (live_run && aot_base.is_some()) {
                     let target_base = aot_base.unwrap_or(pe_base);
-                    let target_size = if preferred_base_retry {
+                    let target_size = if preferred_base_retry && static_base.is_none() {
                         pe_size.max(0x0400_0000)
                     } else {
                         pe_size
@@ -2040,8 +2038,10 @@ fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
             Some(_) => None,
             None => preferred_base_retry.then_some((0x1_4000_0000, 0x0400_0000)),
         };
-        ensure_avx_env(&args, probe_window);
-    }
+        ensure_avx_env(&args, probe_window)
+    } else {
+        None
+    };
     {
         use std::io::Write;
         let child_stdio_mode = std::env::var_os("PORT_CHILD_STDIO").is_some_and(|v| v == "1");
@@ -2316,6 +2316,9 @@ fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
         routing,
         v8_jitless,
     );
+    if let Some(slot) = exe_reservation {
+        l.adopt_aot_slot(&norm, slot);
+    }
     signals::install_handlers();
     if live_run {
         w::hitch::start_watchdog();
