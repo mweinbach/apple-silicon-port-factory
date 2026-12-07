@@ -162,3 +162,80 @@ fn grouped_acquires_keep_unequal_offsets_and_partial_rows_in_order() {
         }
     }
 }
+
+fn mixed_folds(count: i32, pack: bool) -> Vec<FastOp> {
+    assemble(|a| {
+        let mut top = a.create_label();
+        a.set_label(&mut top).unwrap();
+        a.movq(xmm2, qword_ptr(rcx + rdx)).unwrap();
+        a.movq(xmm3, qword_ptr(r9 + rdx)).unwrap();
+        a.pxor(xmm4, xmm4).unwrap();
+        a.pblendw(xmm4, xmm2, 5).unwrap();
+        a.psrld(xmm3, 16).unwrap();
+        a.vpsubd(xmm4, xmm4, xmm3).unwrap();
+        a.pmulld(xmm4, xmm4).unwrap();
+        a.pmovzxdq(xmm2, xmm4).unwrap();
+        a.vpaddq(xmm0, xmm2, xmm0).unwrap();
+        if pack {
+            a.vpmovzxbd(xmm5, dword_ptr(rcx + rdx + 5)).unwrap();
+            a.packusdw(xmm5, xmm7).unwrap(); // second operand need not match
+        } else {
+            a.pmovzxbw(xmm5, qword_ptr(rcx + rdx + 5)).unwrap();
+        }
+        a.pmovzxbw(xmm6, qword_ptr(r9 + rdx + 3)).unwrap();
+        a.punpcklwd(xmm5, xmm6).unwrap();
+        a.vpmaddwd(xmm6, xmm13, xmm5).unwrap();
+        a.vpaddd(xmm6, xmm8, xmm6).unwrap();
+        a.psrld(xmm6, count).unwrap();
+        a.paddd(xmm1, xmm6).unwrap();
+        a.add(rdx, 8).unwrap();
+        a.cmp(rdx, 536).unwrap();
+        a.jne(top).unwrap();
+    })
+}
+
+fn fused(ops: &[FastOp]) -> usize {
+    let (branch, body) = ops.split_last().unwrap();
+    batch::Batch::compile(body, branch.x).unwrap().fused()
+}
+
+#[test]
+fn fused_columns_preserve_reused_sources_signed_factors_partial_rows_and_every_temporary() {
+    vector_tests::with_upper_state(|mut cpu| {
+        let mut bytes: [u8; 1024] = core::array::from_fn(|i| (i * 233 + i / 5) as u8);
+        cpu.xmm[13] = 0x8000_7fff_0001_ffff_33f7_8012_f7ac_a321;
+        cpu.xmm[8] = 0x0000_007f_7fff_ffff_ffff_ffff_8000_0003;
+        for shift in [0, 1, 8, 17, 31, 32, 255] {
+            for pack in [false, true] {
+                let ops = mixed_folds(shift, pack);
+                assert_eq!(fused(&ops), 2);
+                for skew in [0, 1, 3, 8] {
+                    cpu.gpr[1] = bytes.as_ptr() as u64 + skew;
+                    cpu.gpr[9] = cpu.gpr[1] + 31;
+                    cpu.gpr[2] = 0;
+                    for n in [1, 15, 16, 17, 29, 32, 33, 49, 65, 67, 70] {
+                        assert_eq!(compare(&ops, &cpu, n, &mut bytes), n.min(67));
+                    }
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn fusion_requires_proven_inputs_and_all_reductions() {
+    for change in 0..8 {
+        let mut ops = mixed_folds(7, true);
+        match change {
+            0 => ops[3].imm ^= 1,      // a different low word is live
+            1 => ops[4].imm ^= 1,      // shift no longer extracts high words
+            2 => ops[6].r1 = 3,        // multiplication by a distinct column
+            3 => ops[7].w = 10 << 2,   // signed extension
+            4 => ops[10].imm = 7 << 8, // first packed half no longer proven
+            5 => ops[13].imm = 4 << 8, // coefficients depend on this trip
+            6 => ops[14].imm = 5 << 8, // non-invariant bias
+            _ => ops[16].x = VI_PADDQ, // reduction width differs
+        }
+        assert_eq!(fused(&ops), 0, "change={change}");
+    }
+}

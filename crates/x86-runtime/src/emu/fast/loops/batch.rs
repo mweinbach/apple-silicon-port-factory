@@ -11,7 +11,9 @@ use super::control::Cursor;
 use super::*;
 use crate::emu::simd_kernels as sk;
 
-const TRIPS: usize = 16;
+mod fusion;
+
+const TRIPS: usize = 4;
 const READS: usize = 8;
 const ZERO: u8 = 16 + READS as u8;
 type Column = [u128; TRIPS];
@@ -243,6 +245,7 @@ pub(super) struct Batch {
     cursor: Cursor,
     reads: Box<[Read]>,
     ops: Box<[Inst]>,
+    reductions: Box<[fusion::Reduction]>,
     invariant: u16,
     written: u16,
     carried: u16,
@@ -298,11 +301,14 @@ impl Batch {
             reductions |= dest;
             ins.op = Op::Reduce(bin);
         }
+        let invariant = live & !written;
+        let reductions = fusion::compile(&ops, &reads, invariant).unwrap_or_default();
         Some(Self {
             cursor,
             reads: reads.into(),
             ops: ops.into(),
-            invariant: live & !written,
+            reductions,
+            invariant,
             written,
             carried,
             clear,
@@ -310,7 +316,14 @@ impl Batch {
     }
 
     pub(super) fn heap_bytes(&self) -> usize {
-        core::mem::size_of_val(&*self.reads) + core::mem::size_of_val(&*self.ops)
+        core::mem::size_of_val(&*self.reads)
+            + core::mem::size_of_val(&*self.ops)
+            + core::mem::size_of_val(&*self.reductions)
+    }
+
+    #[cfg(test)]
+    pub(super) fn fused(&self) -> usize {
+        self.reductions.len()
     }
 
     // Resolve width and alignment for uniform groups before starting
@@ -385,10 +398,18 @@ impl Batch {
                     }
                 }
             }
-            // Inactive rows are initialized scratch. Only register-only
-            // integer maps may touch them, and reductions ignore them.
-            for ins in &self.ops {
-                ins.execute(&mut bank, &mut result, active);
+            // Only reductions escape a non-final packet. Execute the
+            // original schedule once at the end for every live temporary.
+            if left > TRIPS && !self.reductions.is_empty() {
+                for reduction in &self.reductions {
+                    reduction.run(&bank, &mut result);
+                }
+            } else {
+                // Inactive rows are initialized scratch. Only pure maps
+                // may touch them, and reductions ignore them.
+                for ins in &self.ops {
+                    ins.execute(&mut bank, &mut result, active);
+                }
             }
             left -= active;
         }
