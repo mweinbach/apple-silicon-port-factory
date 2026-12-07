@@ -234,3 +234,27 @@ fn register_handler_budget_and_live_flags_match_at_every_cut() {
     cpu.last_bits.fill(8);
     compare_budgets(ip, &cpu, 171, None);
 }
+
+#[test]
+fn recovered_recurrence_preserves_temporaries_at_arbitrary_budget_cuts() {
+    let ip = guest(|a| {
+        let mut top = a.create_label();
+        a.set_label(&mut top).unwrap();
+        a.movzx(r9d, word_ptr(rcx + rdx)).unwrap();
+        a.xor(r9, rax).unwrap();
+        a.imul_2(r9, r10).unwrap();
+        a.movzx(eax, word_ptr(rcx + rdx + 2)).unwrap();
+        a.xor(rax, r9).unwrap();
+        a.imul_2(rax, r10).unwrap();
+        a.add(rdx, 4).unwrap();
+        a.cmp(rdx, 80).unwrap();
+        a.jne(top).unwrap();
+    });
+    let data: [u8; 81] = core::array::from_fn(|i| (i * 29) as u8);
+    let mut cpu = Cpu::new_zeroed();
+    cpu.gpr[1] = data.as_ptr() as u64 + 1;
+    cpu.gpr[10] = 0xf012_3456_789a_bcde;
+    cpu.jx.lb_on = 1;
+    cpu.last_bits.fill(8);
+    compare_budgets(ip, &cpu, 188, None);
+}

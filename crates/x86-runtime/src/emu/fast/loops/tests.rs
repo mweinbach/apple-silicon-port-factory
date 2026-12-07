@@ -230,3 +230,6 @@ mod stream_tests;
 
 #[path = "register_tests.rs"]
 mod register_tests;
+
+#[path = "fold_tests.rs"]
+mod fold_tests;

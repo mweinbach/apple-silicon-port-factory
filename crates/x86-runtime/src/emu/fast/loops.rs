@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
 mod control;
+mod fold;
 mod hash;
 mod registers;
 mod scan;
@@ -68,6 +69,7 @@ static TRANSFER: Counter = Counter::new("transfer");
 static REDUCTION: Counter = Counter::new("reduction");
 static CHASE: Counter = Counter::new("chase");
 static REGISTERS: Counter = Counter::new("registers");
+static FOLD: Counter = Counter::new("fold");
 static REGION_OPS: AtomicU64 = AtomicU64::new(0);
 
 /// Region totals include the instructions executed outside any plan. This
@@ -85,7 +87,7 @@ fn report() {
         REGION_OPS.load(Ordering::Relaxed)
     );
     for counter in [
-        &SCAN, &MULTIPLY, &TABLE, &TRANSFER, &REDUCTION, &CHASE, &REGISTERS,
+        &SCAN, &MULTIPLY, &TABLE, &TRANSFER, &REDUCTION, &CHASE, &REGISTERS, &FOLD,
     ] {
         let ops = counter.guest_ops.load(Ordering::Relaxed);
         if ops != 0 {
@@ -125,6 +127,7 @@ enum Kernel {
     Reduction(stream::Reduction),
     Chase(stream::Chase),
     Registers(registers::Registers),
+    Fold(fold::Fold),
 }
 
 impl Kernel {
@@ -141,6 +144,7 @@ impl Kernel {
             .or_else(|| stream::Chase::compile(body, branch.x).map(Self::Chase))
             .or_else(|| transfer::Transfer::compile(body, branch.x).map(Self::Transfer))
             .or_else(|| registers::Registers::compile(body, branch.x).map(Self::Registers))
+            .or_else(|| fold::Fold::compile(body, branch.x).map(Self::Fold))
     }
 
     fn counter(&self) -> &'static Counter {
@@ -152,12 +156,14 @@ impl Kernel {
             Self::Reduction(_) => &REDUCTION,
             Self::Chase(_) => &CHASE,
             Self::Registers(_) => &REGISTERS,
+            Self::Fold(_) => &FOLD,
         }
     }
 
     fn heap_bytes(&self) -> usize {
         match self {
             Self::Transfer(t) => t.heap_bytes(),
+            Self::Fold(k) => k.heap_bytes(),
             _ => 0,
         }
     }
@@ -228,6 +234,7 @@ impl Plans {
             Kernel::Reduction(r) => unsafe { r.run(cpu, limit) },
             Kernel::Chase(c) => unsafe { c.run(cpu, limit) },
             Kernel::Registers(r) => r.run(cpu, limit),
+            Kernel::Fold(k) => unsafe { k.run(cpu, limit) },
         };
         debug_assert!(trips <= limit);
         if trips != 0 {
