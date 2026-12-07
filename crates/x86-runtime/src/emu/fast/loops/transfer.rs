@@ -94,6 +94,20 @@ pub(super) struct Range {
 }
 
 impl Stream {
+    /// True if consecutive iterations consume exactly one run of `bytes`.
+    pub(super) fn contiguous(&self, bytes: u64) -> bool {
+        self.stride == bytes
+    }
+
+    /// Compare the addresses symbolically, including already-folded updates.
+    pub(super) fn follows(&self, first: &Self, offset: u64) -> bool {
+        self.stride == first.stride
+            && self.addr.base == first.addr.base
+            && self.addr.index == first.addr.index
+            && self.addr.shift == first.addr.shift
+            && self.addr.disp == first.addr.disp.wrapping_add(offset)
+    }
+
     #[inline]
     pub(super) fn bind(&self, cpu: &Cpu, n: u32, bytes: usize) -> Option<Range> {
         let first = self.addr.at(cpu);

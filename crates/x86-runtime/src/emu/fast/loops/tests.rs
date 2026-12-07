@@ -31,6 +31,7 @@ fn input() -> Cpu {
     cpu.last_bits = core::array::from_fn(|i| [8, 16, 64][i % 3]);
     cpu.xmm = core::array::from_fn(|i| u128::MAX - 123 * i as u128);
     cpu.ymm_hi = core::array::from_fn(|i| 0x7fc0_0015_8000_0001 + i as u128);
+    cpu.jx.ymm_dirty = u16::MAX;
     cpu.cf = true;
     cpu.pfv = 0xf1;
     cpu.sf = true;
@@ -49,6 +50,7 @@ fn same(a: &Cpu, b: &Cpu) {
     assert_eq!(a.xmm, b.xmm);
     assert_eq!(a.ymm_hi, b.ymm_hi);
     assert_eq!(a.jx.ymm_dirty, b.jx.ymm_dirty);
+    assert_eq!(a.jx.zmm_hi_dirty, b.jx.zmm_hi_dirty);
     assert_eq!(a.jx.mxcsr, b.jx.mxcsr);
 }
 
@@ -56,6 +58,8 @@ fn compare(ops: &[FastOp], cpu: &Cpu, limit: u32, memory: &mut [u8]) -> u32 {
     let mut plans = Plans::default();
     let id = plans.prepare(ops, 314).expect("expected loop");
     let original = memory.to_vec();
+    use crate::emu::avx512::{avx512_restore, avx512_snapshot};
+    let ext = avx512_snapshot();
     let mut reference = cpu.clone();
     let mut count = 0;
     while count < limit && reference.rip == BASE {
@@ -71,6 +75,8 @@ fn compare(ops: &[FastOp], cpu: &Cpu, limit: u32, memory: &mut [u8]) -> u32 {
         count += 1;
     }
     let expected = memory.to_vec();
+    let expected_ext = avx512_snapshot();
+    avx512_restore(ext);
     memory.copy_from_slice(&original);
     let mut actual = cpu.clone();
     let trips = unsafe { plans.run(&mut actual, id, 314, ops.len(), limit * ops.len() as u32) };
@@ -82,6 +88,9 @@ fn compare(ops: &[FastOp], cpu: &Cpu, limit: u32, memory: &mut [u8]) -> u32 {
             actual.rip = target;
         }
     }
+    let actual_ext = avx512_snapshot();
+    avx512_restore(ext);
+    assert_eq!(actual_ext, expected_ext);
     same(&actual, &reference);
     assert_eq!(memory, expected);
     trips
@@ -233,3 +242,6 @@ mod register_tests;
 
 #[path = "fold_tests.rs"]
 mod fold_tests;
+
+#[path = "vector_tests.rs"]
+mod vector_tests;

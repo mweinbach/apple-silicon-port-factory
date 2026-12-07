@@ -258,3 +258,24 @@ fn recovered_recurrence_preserves_temporaries_at_arbitrary_budget_cuts() {
     cpu.last_bits.fill(8);
     compare_budgets(ip, &cpu, 188, None);
 }
+
+#[test]
+fn vector_moves_preserve_interleaved_stores_at_all_cut_points() {
+    let ip = guest(|a| {
+        let mut top = a.create_label();
+        a.set_label(&mut top).unwrap();
+        a.vmovdqu(ymm8, ymmword_ptr(rcx + rdx)).unwrap();
+        a.add(rdx, 32).unwrap();
+        a.vmovdqu(ymmword_ptr(r8 + rdx - 32), ymm8).unwrap();
+        a.cmp(rdx, 512).unwrap();
+        a.jne(top).unwrap();
+    });
+    let mut bytes: [u8; 550] = core::array::from_fn(|i| (i * 201) as u8);
+    let mut cpu = Cpu::new_zeroed();
+    cpu.gpr[1] = bytes.as_mut_ptr() as u64 + 1;
+    cpu.gpr[8] = cpu.gpr[1] + 9;
+    cpu.ymm_hi[8] = u128::MAX;
+    cpu.jx.ymm_dirty = 1 << 8;
+    cpu.jx.lb_on = 1;
+    compare_budgets(ip, &cpu, 89, Some(&mut bytes));
+}

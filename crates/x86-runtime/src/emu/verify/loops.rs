@@ -3,7 +3,7 @@
 //! running the candidate on the same bytes. No JIT cache is constructed.
 
 use super::*;
-use crate::emu::{fast::loops::Plans, BLK_MAX_INSNS};
+use crate::emu::{avx512, fast::loops::Plans, BLK_MAX_INSNS};
 
 /// Decode one normal basic block, within its mapped section. Only blocks
 /// whose final conditional edge returns to the head are candidates.
@@ -128,6 +128,15 @@ fn compare_loop(
             ),
         );
     }
+    if got.jx.zmm_hi_dirty != want.jx.zmm_hi_dirty {
+        return DiffResult::Critical(
+            "zmm_hi_dirty",
+            format!(
+                "got={:#x} want={:#x}",
+                got.jx.zmm_hi_dirty, want.jx.zmm_hi_dirty
+            ),
+        );
+    }
     compare_states(got, want, mem_got, mem_want, FALL, false, true)
 }
 
@@ -166,7 +175,12 @@ pub(super) fn verify(
         let mut tested = false;
         'trial: for trial in 0..cfg.trials.max(1) {
             let limit = [1, 7, 17, 33][trial % 4];
-            let init = seed(sb, &insns, rva, trial);
+            let mut init = seed(sb, &insns, rva, trial);
+            // A VEX write must also clear corresponding upper ZMM bits. Seed
+            // the separate thread-local register bank for both executions.
+            let initial_ext = seed_avx512(u64::from(rva), trial);
+            init.jx.zmm_hi_dirty = avx512::zmm_hi_dirty_mask(&initial_ext);
+            avx512::avx512_restore(initial_ext);
             let mut reference = init.clone();
             unsafe { sb.load_snapshot() };
             let mut expected = 0;
@@ -190,6 +204,8 @@ pub(super) fn verify(
                 expected += 1;
             }
             let want_mem = unsafe { sb.capture() };
+            let want_ext = avx512::avx512_snapshot();
+            avx512::avx512_restore(initial_ext);
             unsafe { sb.load_snapshot() };
             let mut candidate = init.clone();
             let actual = unsafe {
@@ -230,6 +246,17 @@ pub(super) fn verify(
                 actual,
                 expected,
             );
+            let diff = match diff {
+                DiffResult::Match => compare_avx512_states(
+                    &avx512::avx512_snapshot(),
+                    if expected == 0 {
+                        &initial_ext
+                    } else {
+                        &want_ext
+                    },
+                ),
+                other => other,
+            };
             let (kind, detail) = match diff {
                 DiffResult::Match => continue,
                 DiffResult::Critical(k, d) => (k, d),

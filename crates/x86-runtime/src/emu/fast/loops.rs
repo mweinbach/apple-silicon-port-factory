@@ -24,6 +24,7 @@ mod stream;
 #[cfg(test)]
 mod tests;
 mod transfer;
+mod vector;
 
 pub(in crate::emu) const MODE_BIT: u64 = 1 << 32;
 pub(in crate::emu) const TAG: u8 = u8::MAX;
@@ -69,6 +70,7 @@ static TRANSFER: Counter = Counter::new("transfer");
 static REDUCTION: Counter = Counter::new("reduction");
 static CHASE: Counter = Counter::new("chase");
 static REGISTERS: Counter = Counter::new("registers");
+static VECTOR_TRANSFER: Counter = Counter::new("vector_transfer");
 static FOLD: Counter = Counter::new("fold");
 static REGION_OPS: AtomicU64 = AtomicU64::new(0);
 
@@ -87,7 +89,15 @@ fn report() {
         REGION_OPS.load(Ordering::Relaxed)
     );
     for counter in [
-        &SCAN, &MULTIPLY, &TABLE, &TRANSFER, &REDUCTION, &CHASE, &REGISTERS, &FOLD,
+        &VECTOR_TRANSFER,
+        &SCAN,
+        &MULTIPLY,
+        &TABLE,
+        &TRANSFER,
+        &REDUCTION,
+        &CHASE,
+        &REGISTERS,
+        &FOLD,
     ] {
         let ops = counter.guest_ops.load(Ordering::Relaxed);
         if ops != 0 {
@@ -127,6 +137,7 @@ enum Kernel {
     Reduction(stream::Reduction),
     Chase(stream::Chase),
     Registers(registers::Registers),
+    VectorTransfer(vector::VectorTransfer),
     Fold(fold::Fold),
 }
 
@@ -144,6 +155,7 @@ impl Kernel {
             .or_else(|| stream::Chase::compile(body, branch.x).map(Self::Chase))
             .or_else(|| transfer::Transfer::compile(body, branch.x).map(Self::Transfer))
             .or_else(|| registers::Registers::compile(body, branch.x).map(Self::Registers))
+            .or_else(|| vector::VectorTransfer::compile(body, branch.x).map(Self::VectorTransfer))
             .or_else(|| fold::Fold::compile(body, branch.x).map(Self::Fold))
     }
 
@@ -156,6 +168,7 @@ impl Kernel {
             Self::Reduction(_) => &REDUCTION,
             Self::Chase(_) => &CHASE,
             Self::Registers(_) => &REGISTERS,
+            Self::VectorTransfer(_) => &VECTOR_TRANSFER,
             Self::Fold(_) => &FOLD,
         }
     }
@@ -163,6 +176,7 @@ impl Kernel {
     fn heap_bytes(&self) -> usize {
         match self {
             Self::Transfer(t) => t.heap_bytes(),
+            Self::VectorTransfer(k) => k.heap_bytes(),
             Self::Fold(k) => k.heap_bytes(),
             _ => 0,
         }
@@ -234,6 +248,7 @@ impl Plans {
             Kernel::Reduction(r) => unsafe { r.run(cpu, limit) },
             Kernel::Chase(c) => unsafe { c.run(cpu, limit) },
             Kernel::Registers(r) => r.run(cpu, limit),
+            Kernel::VectorTransfer(k) => unsafe { k.run(cpu, limit) },
             Kernel::Fold(k) => unsafe { k.run(cpu, limit) },
         };
         debug_assert!(trips <= limit);
