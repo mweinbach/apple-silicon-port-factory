@@ -15,11 +15,12 @@ import subprocess
 # of two also keep the fixed 16-element short scan's work exact.
 ELEMENT_COUNTS = tuple(1 << shift for shift in range(8, 17))
 DEFAULT_ELEMENTS = 1024
-SUITES = ("assembly", "compiled", "scalar", "compact", "avx2", "mixed")
+SUITES = ("assembly", "compiled", "scalar", "compact", "avx2", "mixed", "general")
 
 
 def c_source(suite: str) -> Path:
-    return Path(__file__).with_name("loop_mixed.c" if suite == "mixed" else "loop_workloads.c")
+    source = {"mixed": "loop_mixed.c", "general": "loop_general.c"}.get(suite, "loop_workloads.c")
+    return Path(__file__).with_name(source)
 
 
 def cases(suite: str) -> list:
