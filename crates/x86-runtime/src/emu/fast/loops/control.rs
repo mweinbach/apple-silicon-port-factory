@@ -71,7 +71,7 @@ impl Count {
     }
 
     #[inline]
-    fn delta(self) -> i64 {
+    pub(super) fn delta(self) -> i64 {
         if self.add {
             self.amount as i64
         } else {

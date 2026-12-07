@@ -1,0 +1,190 @@
+use super::*;
+
+fn ring(variant: u8) -> Vec<FastOp> {
+    assemble(|a| {
+        let mut top = a.create_label();
+        a.set_label(&mut top).unwrap();
+        if variant == 0 {
+            a.mov(rax, qword_ptr(rcx + rdx * 8)).unwrap();
+            a.add(rax, r10).unwrap();
+            a.mov(qword_ptr(r8 + rdx * 8), rax).unwrap();
+            a.add(edx, 3).unwrap();
+            a.and(edx, 31).unwrap();
+        } else {
+            a.mov(eax, dword_ptr(rcx + rdx * 4 + 5)).unwrap();
+            match variant {
+                1 => a.xor(eax, r12d),
+                2 => a.sub(eax, r10d),
+                3 => a.or(eax, -128),
+                _ => a.and(eax, 0x1357),
+            }
+            .unwrap();
+            a.mov(dword_ptr(r8 + rdx * 2 + 1), eax).unwrap();
+            a.dec(rdx).unwrap();
+            a.and(rdx, r11).unwrap();
+        }
+        a.add(r10d, -2).unwrap();
+        a.jne(top).unwrap();
+    })
+}
+
+#[test]
+fn masked_index_honors_initial_value_aliasing_and_counter_truncation() {
+    for variant in 0..5 {
+        let ops = ring(variant);
+        assert!(matches!(Kernel::compile(&ops), Some(Kernel::Ring(_))));
+        for skew in 0..8 {
+            for offset in [-13i64, 0, 1, 8, 67, 640] {
+                let mut data: [u8; 1400] = core::array::from_fn(|i| (i * 83 + i / 7) as u8);
+                let mut cpu = input();
+                cpu.gpr[1] = data.as_mut_ptr() as u64 + 24 + skew;
+                cpu.gpr[2] = 53; // first access lies outside either mask
+                cpu.gpr[8] = cpu.gpr[1].wrapping_add_signed(offset);
+                cpu.gpr[10] = 0xc123_4567_0000_0042;
+                cpu.gpr[11] = 0x1a;
+                for limit in [0, 1, 2, 6, 17, 33, 39] {
+                    assert_eq!(compare(&ops, &cpu, limit, &mut data), limit.min(33));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn table_walk_respects_mixed_masks_unroll_and_narrowing() {
+    for links in [1, 2, 4, 7, 14, 15, 16] {
+        for wide in [false, true] {
+            let ops = assemble(|a| {
+                let mut top = a.create_label();
+                a.set_label(&mut top).unwrap();
+                if !wide {
+                    a.mov(eax, eax).unwrap();
+                }
+                for i in 0..links {
+                    if wide {
+                        a.mov(rax, qword_ptr(rcx + rax * 8 + 3)).unwrap();
+                        if i % 2 == 0 {
+                            a.and(rax, r8)
+                        } else {
+                            a.and(rax, 31)
+                        }
+                        .unwrap();
+                    } else {
+                        a.mov(eax, dword_ptr(rcx + rax * 4 + 3)).unwrap();
+                        if i % 2 == 0 {
+                            a.and(eax, r8d)
+                        } else {
+                            a.and(eax, 31)
+                        }
+                        .unwrap();
+                    }
+                }
+                a.sub(r10, links).unwrap();
+                a.jne(top).unwrap();
+            });
+            if ops.len() > BLK_MAX_INSNS {
+                assert!(Plans::default().prepare(&ops, 0).is_none());
+                continue;
+            }
+            assert!(matches!(Kernel::compile(&ops), Some(Kernel::Walk(_))));
+            for skew in 0..8 {
+                let mut data: [u8; 600] = core::array::from_fn(|i| (i * 43 + i / 11) as u8);
+                let mut cpu = input();
+                cpu.gpr[0] = if wide { 62 } else { 0x1234_5678_0000_003e };
+                cpu.gpr[1] = data.as_mut_ptr() as u64 + skew;
+                cpu.gpr[10] = (23 * links) as u64;
+                for mask in [0, 7, 0x15, 0x1f, 0x3f] {
+                    cpu.gpr[8] = mask;
+                    for limit in [1, 2, 3, 12, 30] {
+                        assert_eq!(compare(&ops, &cpu, limit, &mut data), limit.min(23));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn buckets(variant: u8) -> Vec<FastOp> {
+    assemble(|a| {
+        let mut top = a.create_label();
+        a.set_label(&mut top).unwrap();
+        for off in 0..3 {
+            if variant < 3 {
+                a.movzx(r8d, byte_ptr(rcx + rdx + off)).unwrap();
+                a.shr(r8d, 3).unwrap();
+                match variant {
+                    0 => a.add(dword_ptr(r9 + r8 * 4 - 5), 7),
+                    1 => a.dec(byte_ptr(r9 + r8)),
+                    _ => a.inc(word_ptr(r9 + r8 * 2)),
+                }
+                .unwrap();
+            } else {
+                a.movzx(r8, word_ptr(rcx + rdx * 2 + off * 2)).unwrap();
+                a.and(r8, 0x39a).unwrap();
+                a.shr(r8, 5).unwrap();
+                a.sub(qword_ptr(r9 + r8 * 8), -11).unwrap();
+            }
+        }
+        a.add(rdx, 3).unwrap();
+        a.cmp(rdx, 101).unwrap();
+        a.jb(top).unwrap();
+    })
+}
+
+#[test]
+fn bucket_updates_do_not_commute_with_future_input_loads() {
+    for variant in 0..4 {
+        let ops = buckets(variant);
+        assert!(matches!(Kernel::compile(&ops), Some(Kernel::Scatter(_))));
+        for skew in 0..8 {
+            for alias in [0, 1, 13, 49, 320] {
+                let mut data: [u8; 768] = core::array::from_fn(|i| (i * 137 + 61) as u8);
+                let mut cpu = input();
+                cpu.gpr[1] = data.as_mut_ptr() as u64 + 8 + skew;
+                cpu.gpr[2] = 0;
+                cpu.gpr[9] = cpu.gpr[1] + alias;
+                for limit in [0, 1, 2, 17, 33, 64] {
+                    assert_eq!(compare(&ops, &cpu, limit, &mut data), limit.min(34));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn table_kernels_refuse_aliases_and_preflight_the_first_index() {
+    for (i, mut op) in ring(0).into_iter().enumerate().take(5) {
+        let mut ops = ring(0);
+        match i {
+            0 => op.base = 0,
+            1 => op.r1 = 2,
+            2 => op.base = 10,
+            3 => op.r0 = 10,
+            _ => op.x = A_OR,
+        }
+        ops[i] = op;
+        assert!(Kernel::compile(&ops).is_none());
+    }
+    let ops = ring(0);
+    let mut plans = Plans::default();
+    let id = plans.prepare(&ops, 17).unwrap();
+    let mut data = [0x71u8; 1024];
+    let mut cpu = input();
+    cpu.gpr[1] = data.as_mut_ptr() as u64;
+    cpu.gpr[8] = cpu.gpr[1] + 400;
+    cpu.gpr[2] = u64::MAX;
+    let mut got = cpu.clone();
+    assert_eq!(unsafe { plans.run(&mut got, id, 17, ops.len(), 999) }, 0);
+    same(&got, &cpu);
+    assert_eq!(data, [0x71; 1024]);
+    for i in [0, 1, 2, 3] {
+        let mut ops = buckets(0);
+        match i {
+            0 => ops[0].base = 8,
+            1 => ops[1].x = S_SHL,
+            2 => ops[2].kind = K_ATOMIC,
+            _ => ops[3].disp = 0,
+        }
+        assert!(Kernel::compile(&ops).is_none());
+    }
+}

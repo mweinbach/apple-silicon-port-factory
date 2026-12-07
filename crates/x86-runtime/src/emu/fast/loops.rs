@@ -18,9 +18,11 @@ use std::sync::OnceLock;
 mod control;
 mod fold;
 mod hash;
+mod indexed;
 mod packed;
 mod registers;
 mod scan;
+mod scatter;
 mod stream;
 #[cfg(test)]
 mod tests;
@@ -71,6 +73,9 @@ static TRANSFER: Counter = Counter::new("transfer");
 static REDUCTION: Counter = Counter::new("reduction");
 static CHASE: Counter = Counter::new("chase");
 static REGISTERS: Counter = Counter::new("registers");
+static SCATTER: Counter = Counter::new("scatter");
+static RING: Counter = Counter::new("ring");
+static WALK: Counter = Counter::new("walk");
 static PACKED: Counter = Counter::new("packed");
 static VECTOR_TRANSFER: Counter = Counter::new("vector_transfer");
 static FOLD: Counter = Counter::new("fold");
@@ -91,6 +96,9 @@ fn report() {
         REGION_OPS.load(Ordering::Relaxed)
     );
     for counter in [
+        &SCATTER,
+        &RING,
+        &WALK,
         &PACKED,
         &VECTOR_TRANSFER,
         &SCAN,
@@ -140,6 +148,9 @@ enum Kernel {
     Reduction(stream::Reduction),
     Chase(stream::Chase),
     Registers(registers::Registers),
+    Scatter(scatter::Scatter),
+    Ring(indexed::Ring),
+    Walk(indexed::Walk),
     Packed(packed::Packed),
     VectorTransfer(vector::VectorTransfer),
     Fold(fold::Fold),
@@ -159,6 +170,9 @@ impl Kernel {
             .or_else(|| stream::Chase::compile(body, branch.x).map(Self::Chase))
             .or_else(|| transfer::Transfer::compile(body, branch.x).map(Self::Transfer))
             .or_else(|| registers::Registers::compile(body, branch.x).map(Self::Registers))
+            .or_else(|| scatter::Scatter::compile(body, branch.x).map(Self::Scatter))
+            .or_else(|| indexed::Ring::compile(body, branch.x).map(Self::Ring))
+            .or_else(|| indexed::Walk::compile(body, branch.x).map(Self::Walk))
             .or_else(|| packed::Packed::compile(body, branch.x).map(Self::Packed))
             .or_else(|| vector::VectorTransfer::compile(body, branch.x).map(Self::VectorTransfer))
             .or_else(|| fold::Fold::compile(body, branch.x).map(Self::Fold))
@@ -173,6 +187,9 @@ impl Kernel {
             Self::Reduction(_) => &REDUCTION,
             Self::Chase(_) => &CHASE,
             Self::Registers(_) => &REGISTERS,
+            Self::Scatter(_) => &SCATTER,
+            Self::Ring(_) => &RING,
+            Self::Walk(_) => &WALK,
             Self::Packed(_) => &PACKED,
             Self::VectorTransfer(_) => &VECTOR_TRANSFER,
             Self::Fold(_) => &FOLD,
@@ -182,6 +199,7 @@ impl Kernel {
     fn heap_bytes(&self) -> usize {
         match self {
             Self::Transfer(t) => t.heap_bytes(),
+            Self::Walk(k) => k.heap_bytes(),
             Self::Packed(k) => k.heap_bytes(),
             Self::VectorTransfer(k) => k.heap_bytes(),
             Self::Fold(k) => k.heap_bytes(),
@@ -255,6 +273,9 @@ impl Plans {
             Kernel::Reduction(r) => unsafe { r.run(cpu, limit) },
             Kernel::Chase(c) => unsafe { c.run(cpu, limit) },
             Kernel::Registers(r) => r.run(cpu, limit),
+            Kernel::Scatter(k) => unsafe { k.run(cpu, limit) },
+            Kernel::Ring(k) => unsafe { k.run(cpu, limit) },
+            Kernel::Walk(k) => unsafe { k.run(cpu, limit) },
             Kernel::Packed(k) => unsafe { k.run(cpu, limit) },
             Kernel::VectorTransfer(k) => unsafe { k.run(cpu, limit) },
             Kernel::Fold(k) => unsafe { k.run(cpu, limit) },

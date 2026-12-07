@@ -245,3 +245,6 @@ mod fold_tests;
 
 #[path = "vector_tests.rs"]
 mod vector_tests;
+
+#[path = "indexed_tests.rs"]
+mod indexed_tests;

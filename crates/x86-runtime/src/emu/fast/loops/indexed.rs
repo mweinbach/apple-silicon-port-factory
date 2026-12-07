@@ -1,0 +1,325 @@
+//! Indexed scalar streams. The first index may be outside the mask, and an
+//! index narrowed by a 32-bit write only loses its high bits at that write.
+//! Check the entire numeric address domain, then issue only actual accesses.
+
+use super::control::Count;
+use super::*;
+
+#[derive(Clone, Copy)]
+pub(super) struct Table(Address);
+
+impl Table {
+    pub(super) fn same(self, other: Self) -> bool {
+        self.0.follows(&other.0, 0)
+    }
+
+    pub(super) fn parse(op: &FastOp, index: u8, changed: &[u8]) -> Option<Self> {
+        let mut addr = Address::new(op)?;
+        if addr.index != index && addr.base == index && addr.shift == 0 {
+            core::mem::swap(&mut addr.base, &mut addr.index);
+        }
+        if addr.index != index || addr.base == index || changed.contains(&addr.base) {
+            return None;
+        }
+        addr.index = RNONE;
+        Some(Self(addr))
+    }
+
+    pub(super) fn bind(&self, cpu: &Cpu, max: u64, bytes: usize) -> Option<Bound> {
+        let first = self.0.at(cpu);
+        let stride = 1usize << self.0.shift;
+        let span = (max as usize).checked_mul(stride)?.checked_add(bytes)?;
+        is_valid_guest_range(first, span).then_some(Bound {
+            first: first as usize,
+            stride,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Bound {
+    first: usize,
+    stride: usize,
+}
+
+impl Bound {
+    #[inline(always)]
+    pub(super) fn at(self, index: u64) -> usize {
+        self.first + index as usize * self.stride
+    }
+
+    pub(super) fn aligned(self, bits: u32) -> bool {
+        (self.first | self.stride) & (bits as usize / 8 - 1) == 0
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Operand {
+    Reg(u8),
+    Imm(u64),
+}
+
+impl Operand {
+    fn parse(op: &FastOp) -> Option<Self> {
+        match op.kind {
+            K_ALU_RR if op.r1 < 16 => Some(Self::Reg(op.r1)),
+            K_ALU_RI => Some(Self::Imm(op.imm)),
+            _ => None,
+        }
+    }
+
+    fn get(self, cpu: &Cpu, width: u8) -> u64 {
+        match self {
+            Self::Reg(r) => cpu.rget(r, width),
+            Self::Imm(x) => x & W_MASK[(width >> 4) as usize],
+        }
+    }
+}
+
+const MAX_LINKS: usize = (BLK_MAX_INSNS - 2) / 2;
+
+pub(super) struct Walk {
+    table: Table,
+    count: Count,
+    reg: u8,
+    width: u8,
+    narrow: bool,
+    masks: Box<[Operand]>,
+}
+
+impl Walk {
+    pub(super) fn compile(body: &[FastOp], cc: u8) -> Option<Self> {
+        let (test, body) = body.split_last()?;
+        let count = Count::parse(test, cc)?;
+        // A self-move at the head can explicitly zero-extend a 32-bit index.
+        let (narrow, body) = match body {
+            [op, rest @ ..]
+                if op.kind == K_MOV_RR
+                    && op.w == 32
+                    && op.r0 == op.r1
+                    && rest.first()?.r0 == op.r0 =>
+            {
+                (true, rest)
+            }
+            _ => (false, body),
+        };
+        let first = body.first()?;
+        let reg = first.r0;
+        let width = first.w;
+        if !distinct(&[reg, count.reg])
+            || !matches!(width, 32 | 64)
+            || narrow && width != 32
+            || body.len() % 2 != 0
+            || body.len() > MAX_LINKS * 2
+        {
+            return None;
+        }
+        let table = Table::parse(first, reg, &[count.reg])?;
+        let mut masks = Vec::new();
+        for pair in body.chunks_exact(2) {
+            let (load, and) = (&pair[0], &pair[1]);
+            if load.kind != K_MOV_RM
+                || load.r0 != reg
+                || load.w != width
+                || and.r0 != reg
+                || and.w != width
+                || and.x != A_AND
+                || !Table::parse(load, reg, &[count.reg])?
+                    .0
+                    .follows(&table.0, 0)
+            {
+                return None;
+            }
+            let mask = Operand::parse(and)?;
+            if matches!(mask,Operand::Reg(r) if r == reg || r == count.reg) {
+                return None;
+            }
+            masks.push(mask);
+        }
+        Some(Self {
+            table,
+            count,
+            reg,
+            width,
+            narrow,
+            masks: masks.into_boxed_slice(),
+        })
+    }
+
+    pub(super) fn heap_bytes(&self) -> usize {
+        core::mem::size_of_val(&*self.masks)
+    }
+
+    pub(super) unsafe fn run(&self, cpu: &mut Cpu, limit: u32) -> u32 {
+        let n = self.count.trips(cpu, limit);
+        let index = cpu.rget(self.reg, if self.narrow { 32 } else { 64 });
+        let mut masks = [0u64; MAX_LINKS];
+        let masks = &mut masks[..self.masks.len()];
+        let mut max = index;
+        for (mask, op) in masks.iter_mut().zip(&self.masks) {
+            *mask = op.get(cpu, self.width);
+            max = max.max(*mask);
+        }
+        let Some(table) = self.table.bind(cpu, max, usize::from(self.width / 8)) else {
+            return 0;
+        };
+        let same = masks.iter().all(|&m| m == masks[0]);
+        #[inline(always)]
+        unsafe fn walk<const W: u32>(
+            mut x: u64,
+            table: Bound,
+            masks: &[u64],
+            same: bool,
+            n: u32,
+        ) -> u64 {
+            if same && table.aligned(W) {
+                for _ in 0..n as usize * masks.len() {
+                    x = unsafe { mem::load_acq_aligned(table.at(x), W) } & masks[0];
+                }
+            } else {
+                for _ in 0..n {
+                    for &mask in masks {
+                        x = unsafe { mem::load_acq(table.at(x), W) } & mask;
+                    }
+                }
+            }
+            x
+        }
+        let x = unsafe {
+            if self.width == 32 {
+                walk::<32>(index, table, masks, same, n)
+            } else {
+                walk::<64>(index, table, masks, same, n)
+            }
+        };
+        cpu.rset(self.reg, self.width, x);
+        self.count.finish(cpu, n);
+        n
+    }
+}
+
+pub(super) struct Ring {
+    src: Table,
+    dst: Table,
+    count: Count,
+    index: u8,
+    index_width: u8,
+    temp: u8,
+    width: u8,
+    delta: u64,
+    mask: Operand,
+    op: u8,
+    rhs: Operand,
+}
+
+impl Ring {
+    pub(super) fn compile(body: &[FastOp], cc: u8) -> Option<Self> {
+        let [load, mix, store, advance, and, test] = body else {
+            return None;
+        };
+        let count = Count::parse(test, cc)?;
+        let index = advance.r0;
+        let temp = load.r0;
+        let changed = [temp, index, count.reg];
+        if !distinct(&changed)
+            || !matches!(advance.w, 32 | 64)
+            || and.r0 != index
+            || and.w != advance.w
+            || and.x != A_AND
+            || load.kind != K_MOV_RM
+            || !matches!(load.w, 32 | 64)
+            || mix.r0 != temp
+            || mix.w != load.w
+            || !matches!(mix.x, A_ADD | A_SUB | A_XOR | A_AND | A_OR)
+            || store.kind != K_MOV_MR
+            || store.r1 != temp
+            || store.w != load.w
+        {
+            return None;
+        }
+        let delta = match advance.kind {
+            K_INC_R => 1,
+            K_DEC_R => u64::MAX,
+            K_ALU_RI if advance.x == A_ADD => advance.imm,
+            K_ALU_RI if advance.x == A_SUB => advance.imm.wrapping_neg(),
+            _ => return None,
+        };
+        let mask = Operand::parse(and)?;
+        let rhs = Operand::parse(mix)?;
+        if matches!(mask,Operand::Reg(r) if changed.contains(&r))
+            || matches!(rhs,Operand::Reg(r) if r == temp || r == index)
+        {
+            return None;
+        }
+        Some(Self {
+            src: Table::parse(load, index, &changed)?,
+            dst: Table::parse(store, index, &changed)?,
+            count,
+            index,
+            index_width: advance.w,
+            temp,
+            width: load.w,
+            delta,
+            mask,
+            op: mix.x,
+            rhs,
+        })
+    }
+
+    pub(super) unsafe fn run(&self, cpu: &mut Cpu, limit: u32) -> u32 {
+        let n = self.count.trips(cpu, limit);
+        let mut index = cpu.gpr[self.index as usize];
+        let mask = self.mask.get(cpu, self.index_width);
+        let max = mask.max(index);
+        let bytes = usize::from(self.width / 8);
+        let (Some(src), Some(dst)) = (
+            self.src.bind(cpu, max, bytes),
+            self.dst.bind(cpu, max, bytes),
+        ) else {
+            return 0;
+        };
+        // The first use can observe the full 64-bit counter even when the
+        // loop control instruction subsequently writes its 32-bit subregister.
+        let mut rhs = self.rhs.get(cpu, self.width);
+        let counter = matches!(self.rhs, Operand::Reg(r) if r == self.count.reg);
+        let delta = if counter { self.count.delta() } else { 0 };
+        let truncate = if counter {
+            W_MASK[(self.count.width >> 4) as usize]
+        } else {
+            u64::MAX
+        };
+        let mut value = 0;
+        macro_rules! transform {
+            ($w:literal, $load:ident, $store:ident) => {
+                for _ in 0..n {
+                    let x = unsafe { mem::$load(src.at(index), $w) };
+                    value = match self.op {
+                        A_ADD => x.wrapping_add(rhs),
+                        A_SUB => x.wrapping_sub(rhs),
+                        A_XOR => x ^ rhs,
+                        A_AND => x & rhs,
+                        A_OR => x | rhs,
+                        _ => unreachable!(),
+                    };
+                    unsafe { mem::$store(dst.at(index), $w, value) };
+                    index = index.wrapping_add(self.delta) & mask;
+                    rhs = rhs.wrapping_add_signed(delta) & truncate;
+                }
+            };
+        }
+        match (
+            self.width,
+            src.aligned(u32::from(self.width)) && dst.aligned(u32::from(self.width)),
+        ) {
+            (32, true) => transform!(32, load_acq_aligned, store_rel_aligned),
+            (64, true) => transform!(64, load_acq_aligned, store_rel_aligned),
+            (32, false) => transform!(32, load_acq, store_rel),
+            (64, false) => transform!(64, load_acq, store_rel),
+            _ => unreachable!(),
+        }
+        cpu.rset(self.temp, self.width, value);
+        cpu.rset(self.index, self.index_width, index);
+        self.count.finish(cpu, n);
+        n
+    }
+}
