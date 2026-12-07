@@ -250,3 +250,54 @@ fn packed_proof_rejects_duplicate_terms_cross_lane_dependencies_and_gaps() {
     invalid(7, |op| op.r1 = 5);
     invalid(8, |op| op.imm = 7);
 }
+
+#[test]
+fn wide_then_narrow_copies_keep_repeated_sources_live_and_preserve_high_lanes() {
+    with_upper_state(|mut cpu| {
+        let groups = (0..=4).flat_map(|w| (0..=2).map(move |t| (w, t)));
+        for (wide, narrow) in groups
+            .filter(|&(w, t)| w + t != 0)
+            .chain([(0, 8), (3, 3), (5, 0)])
+        {
+            for delta in [0, 48, 128, 144] {
+                let ops = assemble(|a| {
+                    let mut top = a.create_label();
+                    a.set_label(&mut top).unwrap();
+                    a.lea(rdx, ptr(rdx + 128)).unwrap();
+                    for i in 0..wide {
+                        a.vmovdqu(ymm5, ymmword_ptr(rcx + i * 32)).unwrap();
+                        a.vmovdqu(ymmword_ptr(rdx + (i * 32 - 128)), ymm5).unwrap();
+                    }
+                    for i in 0..narrow {
+                        let offset = wide * 32 + i * 16;
+                        if i % 2 == 0 {
+                            // A legacy 128-bit write must preserve the high
+                            // half of the previous 256-bit assignment.
+                            a.movups(xmm5, xmmword_ptr(rcx + offset)).unwrap();
+                            a.movups(xmmword_ptr(rdx + (offset - 128)), xmm5).unwrap();
+                        } else {
+                            a.vmovups(xmm1, xmmword_ptr(rcx + offset)).unwrap();
+                            a.vmovups(xmmword_ptr(rdx + (offset - 128)), xmm1).unwrap();
+                        }
+                    }
+                    if delta != 0 {
+                        a.add(rcx, delta).unwrap();
+                    }
+                    a.sub(r9d, 1).unwrap();
+                    a.jne(top).unwrap();
+                });
+                for skew in [0, 1, 7, 15] {
+                    for diff in [-127i64, -17, -1, 0, 1, 11, 17, 31, 64, 127, 128, 477] {
+                        let mut data: [u8; 4096] = core::array::from_fn(|i| (i * 77 + i / 5) as u8);
+                        cpu.gpr[1] = data.as_mut_ptr() as u64 + 160 + skew;
+                        cpu.gpr[2] = cpu.gpr[1].wrapping_add_signed(diff);
+                        cpu.gpr[9] = 21;
+                        for cut in [1, 2, 3, 25] {
+                            compare(&ops, &cpu, cut, &mut data);
+                        }
+                    }
+                }
+            }
+        }
+    });
+}

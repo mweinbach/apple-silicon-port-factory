@@ -46,7 +46,11 @@ impl Access {
 
 enum Layout {
     Interleaved,
-    Copy,
+    Copy {
+        wide: u8,
+        narrow: u8,
+        contiguous: bool,
+    },
     Fill,
 }
 
@@ -68,23 +72,34 @@ impl Layout {
                 return Self::Fill;
             }
         } else if ops.len() % 2 == 0 {
+            // One run of wide moves may be followed by narrow tails.
+            // The two streams can each have a separate (even zero) stride.
             let dst = &ops[1].stream;
-            let stride = bytes * (ops.len() / 2) as u64;
-            if first.stream.contiguous(stride)
-                && dst.contiguous(stride)
-                && ops.chunks_exact(2).enumerate().all(|(i, pair)| {
-                    let (r, w) = (&pair[0], &pair[1]);
-                    !r.store
-                        && w.store
-                        && r.reg == w.reg
-                        && r.wide() == first.wide()
-                        && w.wide() == first.wide()
-                        && r.stream.follows(&first.stream, i as u64 * bytes)
-                        && w.stream.follows(dst, i as u64 * bytes)
-                })
-            {
-                return Self::Copy;
+            let (mut off, mut wide, mut narrow) = (0, 0, 0);
+            for pair in ops.chunks_exact(2) {
+                let (r, w) = (&pair[0], &pair[1]);
+                if r.store
+                    || !w.store
+                    || r.reg != w.reg
+                    || r.wide() != w.wide()
+                    || !r.stream.follows(&first.stream, off)
+                    || !w.stream.follows(dst, off)
+                    || (r.wide() && narrow != 0)
+                {
+                    return Self::Interleaved;
+                }
+                if r.wide() {
+                    wide += 1;
+                } else {
+                    narrow += 1;
+                }
+                off += r.bytes() as u64;
             }
+            return Self::Copy {
+                wide,
+                narrow,
+                contiguous: first.stream.contiguous(off) && dst.contiguous(off),
+            };
         }
         Self::Interleaved
     }
@@ -169,15 +184,21 @@ impl VectorTransfer {
                 }
                 n
             }
-            Layout::Copy => {
+            Layout::Copy {
+                wide,
+                narrow,
+                contiguous,
+            } => {
                 // Only the last iteration has live-out vector destinations.
                 // Replay its accesses in place, never re-read a copied source.
-                let count = (n - 1) as usize * (self.ops.len() / 2);
-                let dst = bound[1].at(0);
-                if first.wide() {
-                    unsafe { copy::<true>(start, dst, count) };
+                let (w, t) = (usize::from(wide), usize::from(narrow));
+                let count = (n - 1) as usize;
+                if contiguous && t == 0 {
+                    unsafe { copy::<true>(start, bound[1].at(0), count * w) };
+                } else if contiguous && w == 0 {
+                    unsafe { copy::<false>(start, bound[1].at(0), count * t) };
                 } else {
-                    unsafe { copy::<false>(start, dst, count) };
+                    unsafe { copy_records(bound[0], bound[1], w, t, n - 1) };
                 }
                 n - 1
             }
@@ -216,16 +237,131 @@ unsafe fn store<const WIDE: bool>(p: usize, lo: u128, hi: u128) {
     }
 }
 
+// Short strided records often use wide moves and a one- or two-lane
+// narrow tail. Give each pair a fixed displacement outside the trip loop.
+// This also handles a zero-stride source that is modified by a store.
+unsafe fn copy_records(src: Range, dst: Range, w: usize, t: usize, trips: u32) {
+    macro_rules! group {
+        ($w:literal, $t:literal) => {{
+            for i in 0..trips {
+                let (a, b) = (src.at(i), dst.at(i));
+                unsafe {
+                    if $w >= 1 {
+                        wide::<0>(a, b)
+                    }
+                    if $w >= 2 {
+                        wide::<32>(a, b)
+                    }
+                    if $w >= 3 {
+                        wide::<64>(a, b)
+                    }
+                    if $w >= 4 {
+                        wide::<96>(a, b)
+                    }
+                    if $t >= 1 {
+                        narrow::<{ $w * 32 }>(a, b)
+                    }
+                    if $t >= 2 {
+                        narrow::<{ $w * 32 + 16 }>(a, b)
+                    }
+                }
+            }
+        }};
+    }
+    macro_rules! tail {
+        ($w:literal) => {
+            match t {
+                0 => group!($w, 0),
+                1 => group!($w, 1),
+                2 => group!($w, 2),
+                _ => unreachable!(),
+            }
+        };
+    }
+    if w <= 4 && t <= 2 {
+        match w {
+            0 => tail!(0),
+            1 => tail!(1),
+            2 => tail!(2),
+            3 => tail!(3),
+            4 => tail!(4),
+            _ => unreachable!(),
+        }
+    } else {
+        for i in 0..trips {
+            let (a, b) = (src.at(i), dst.at(i));
+            unsafe {
+                copy::<true>(a, b, w);
+                copy::<false>(a + w * 32, b + w * 32, t);
+            }
+        }
+    }
+}
+
 #[inline(always)]
 unsafe fn copy<const WIDE: bool>(src: usize, dst: usize, count: usize) {
-    for i in 0..count {
-        let off = i * if WIDE { 32 } else { 16 };
-        let lo = unsafe { mem::load128_acq(src + off) };
-        let hi = if WIDE {
-            unsafe { mem::load128_acq(src + off + 16) }
+    let size = if WIDE { 32 } else { 16 };
+    let chunk = 128 / size;
+    let bulk = count / chunk * chunk;
+    let mut i = 0;
+    while i < bulk {
+        let (src, dst) = (src + i * size, dst + i * size);
+        unsafe {
+            // Give each ordered move its own constant displacement, as
+            // in the translated unrolled loop. Only complete groups fit.
+            if WIDE {
+                wide::<0>(src, dst);
+                wide::<32>(src, dst);
+                wide::<64>(src, dst);
+                wide::<96>(src, dst);
+            } else {
+                narrow::<0>(src, dst);
+                narrow::<16>(src, dst);
+                narrow::<32>(src, dst);
+                narrow::<48>(src, dst);
+                narrow::<64>(src, dst);
+                narrow::<80>(src, dst);
+                narrow::<96>(src, dst);
+                narrow::<112>(src, dst);
+            }
+        }
+        i += chunk;
+    }
+    for i in bulk..count {
+        let (src, dst) = (src + i * size, dst + i * size);
+        if WIDE {
+            unsafe { wide::<0>(src, dst) };
         } else {
-            0
-        };
-        unsafe { store::<WIDE>(dst + off, lo, hi) };
+            unsafe { narrow::<0>(src, dst) };
+        }
+    }
+}
+
+// Keep the copy in Q registers and use the JIT's vector TSO sequence
+// (jit/xmm.rs). The asm blocks intentionally clobber memory. They cannot
+// read a future pair early or eliminate a self-copy.
+#[inline(always)]
+unsafe fn narrow<const OFF: usize>(src: usize, dst: usize) {
+    unsafe {
+        core::arch::asm!(
+            "ldr q0, [{src}, #{off}]", "dmb ishld",
+            "dmb ishst", "str q0, [{dst}, #{off}]",
+            src = in(reg) src, dst = in(reg) dst, off = const OFF,
+            out("v0") _, options(nostack, preserves_flags),
+        )
+    }
+}
+
+#[inline(always)]
+unsafe fn wide<const OFF: usize>(src: usize, dst: usize) {
+    // Both halves of a wide guest register must be loaded before writing
+    // either, even on a one-byte overlap. Match JIT vec256_mem_op.
+    unsafe {
+        core::arch::asm!(
+            "ldp q0, q1, [{src}, #{off}]", "dmb ishld",
+            "dmb ishst", "stp q0, q1, [{dst}, #{off}]",
+            src = in(reg) src, dst = in(reg) dst, off = const OFF,
+            out("v0") _, out("v1") _, options(nostack, preserves_flags),
+        )
     }
 }
