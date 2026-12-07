@@ -58,6 +58,7 @@ enum Action {
     SaveLow,
     Data,
     Table,
+    ByteSlices,
 }
 
 #[derive(Clone, Copy)]
@@ -148,12 +149,47 @@ impl Access {
             cpu.gpr[self.base as usize]
         };
         let p = base.wrapping_add(self.disp);
-        let bytes = if matches!(self.kind, Action::Table) {
+        let bytes = if matches!(self.kind, Action::Table | Action::ByteSlices) {
             self.mask as usize + 4
         } else {
             8
         };
         is_valid_guest_range(p, bytes).then_some(p)
+    }
+
+    // Some word-at-a-time loops interleave independent table chains.
+    // Prove one group of hi/lo byte pairs followed by a third-byte round.
+    // The tables may alias or have unrelated bases and displacements.
+    fn byte_slices(ops: &[Self], start: usize) -> bool {
+        let lanes = ops.len() / 3;
+        if lanes < 2 || ops.len() != lanes * 3 {
+            return false;
+        }
+        let same = |a: &Self, b: &Self, rotate| {
+            matches!(a.kind, Action::Table)
+                && a.mask == 0x3fc
+                && a.rotate == rotate
+                && a.base == b.base
+                && a.disp == b.disp
+        };
+        for j in 0..lanes {
+            let a = &ops[j * 2];
+            let b = &ops[j * 2 + 1];
+            let c = &ops[lanes * 2 + j];
+            if !same(a, &ops[0], 6)
+                || !same(b, &ops[1], 30)
+                || !same(c, &ops[lanes * 2], 14)
+                || a.arg as usize >= FIRST + start
+                || a.arg != b.arg
+                || a.arg != c.arg
+                || a.mix != ZERO
+                || b.mix as usize != FIRST + start + j * 2
+                || c.mix as usize != FIRST + start + j * 2 + 1
+            {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -169,6 +205,15 @@ pub(super) struct BitTables {
 }
 
 impl BitTables {
+    #[cfg(test)]
+    pub(super) fn slice_lanes(&self) -> usize {
+        self.accesses
+            .iter()
+            .filter(|a| matches!(a.kind, Action::ByteSlices))
+            .map(|a| usize::from(a.run) / 3)
+            .sum()
+    }
+
     pub(super) fn compile(body: &[FastOp], cc: u8) -> Option<Self> {
         let [ops @ .., advance, test] = body else {
             return None;
@@ -259,6 +304,14 @@ impl BitTables {
                 run = 0;
             }
         }
+        let mut i = 0;
+        while i < accesses.len() {
+            let end = i + usize::from(accesses[i].run);
+            if Access::byte_slices(&accesses[i..end], i) {
+                accesses[i].kind = Action::ByteSlices;
+            }
+            i = end;
+        }
         let mut outputs: Vec<_> = regs
             .into_iter()
             .enumerate()
@@ -345,7 +398,7 @@ impl BitTables {
                 return 0;
             };
             *p = addr;
-            if matches!(access.kind, Action::Table) {
+            if matches!(access.kind, Action::Table | Action::ByteSlices) {
                 aligned &= (addr | u64::from(access.mask)) & 3 == 0;
             }
         }
@@ -383,6 +436,50 @@ impl BitTables {
         };
         let mix = unsafe { *values.get_unchecked(access.mix as usize) } as u32;
         unsafe { *values.get_unchecked_mut(FIRST + i) = x ^ u64::from(mix) };
+    }
+
+    /// # Safety
+    /// The compiler proved the whole group with `Access::byte_slices`.
+    /// All three address ranges passed binding for every selected offset.
+    /// Keep *every* numbered result for live-outs and fault continuation.
+    #[inline(always)]
+    unsafe fn byte_slices<const ALIGNED: bool>(
+        &self,
+        values: &mut Values,
+        addresses: &[u64; LIMIT],
+        i: usize,
+        lanes: usize,
+    ) {
+        let read = |base: u64, key: u32, rot| {
+            let p = base as usize + (key.rotate_right(rot) & 0x3fc) as usize;
+            if ALIGNED {
+                unsafe { mem::load_acq_aligned(p, 32) }
+            } else {
+                unsafe { mem::load_acq(p, 32) }
+            }
+        };
+        let pair_end = i + lanes * 2;
+        let (hi, lo, next) = (addresses[i], addresses[i + 1], addresses[pair_end]);
+        for j in 0..lanes {
+            let k = i + j * 2;
+            unsafe {
+                let slot = self.accesses.get_unchecked(k).arg;
+                let key = *values.get_unchecked(slot as usize) as u32;
+                let x = read(hi, key, 6);
+                let y = read(lo, key, 30);
+                *values.get_unchecked_mut(FIRST + k) = x;
+                *values.get_unchecked_mut(FIRST + k + 1) = x ^ y;
+            }
+        }
+        for j in 0..lanes {
+            let k = i + j * 2;
+            unsafe {
+                let slot = self.accesses.get_unchecked(k).arg;
+                let key = *values.get_unchecked(slot as usize) as u32;
+                let mix = *values.get_unchecked(FIRST + k + 1);
+                *values.get_unchecked_mut(FIRST + pair_end + j) = read(next, key, 14) ^ mix;
+            }
+        }
     }
 
     unsafe fn apply<const ALIGNED: bool>(
@@ -427,6 +524,18 @@ impl BitTables {
                             }
                             mem::load_acq(p as usize, 32)
                                 ^ u64::from(values[access.mix as usize] as u32)
+                        }
+                        Action::ByteSlices => {
+                            let n = usize::from(access.run);
+                            match (ALIGNED, n / 3) {
+                                (true, 4) => self.byte_slices::<true>(values, addresses, i, 4),
+                                (true, 5) => self.byte_slices::<true>(values, addresses, i, 5),
+                                (_, lanes) => {
+                                    self.byte_slices::<ALIGNED>(values, addresses, i, lanes)
+                                }
+                            }
+                            i += n;
+                            continue;
                         }
                         Action::Table => {
                             let end = i + access.run as usize;

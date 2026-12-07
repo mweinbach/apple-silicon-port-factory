@@ -180,3 +180,76 @@ fn longest_table_run_uses_the_final_slot_and_rejects_the_next_access() {
         assert_eq!(compare(&ops, &cpu, 16, &mut data), 9);
     }
 }
+
+fn sliced_tables(lanes: usize, change: u8) -> Vec<FastOp> {
+    assemble(|a| {
+        a.set_prefer_short_branch(false);
+        let mut top = a.create_label();
+        a.set_label(&mut top).unwrap();
+        a.mov(qword_ptr(rbp), rdx).unwrap();
+        a.xor(eax, dword_ptr(rdx)).unwrap();
+        let words = [eax, ecx, ebx, esi, r15d];
+        let lows = [al, cl, bl, sil, r15b];
+        let dst = [r8d, r9d, r11d, r12d, r13d];
+        for j in 0..lanes {
+            a.mov(edi, words[j]).unwrap();
+            a.shr(edi, if j == 1 && change == 1 { 7 } else { 8 })
+                .unwrap();
+            a.movzx(edi, dil).unwrap();
+            a.mov(dst[j], dword_ptr(r14 + rdi * 4 + 32)).unwrap();
+            a.movzx(edi, lows[if j == 1 && change == 2 { 0 } else { j }])
+                .unwrap();
+            let delta = if j == 1 && change == 3 { 1 } else { 0 };
+            a.xor(dst[j], dword_ptr(r14 + rdi * 4 + delta)).unwrap();
+        }
+        for j in 0..lanes {
+            a.mov(edi, words[j]).unwrap();
+            a.shr(edi, 14).unwrap();
+            a.and(edi, if j == 0 && change == 4 { 0x1fc } else { 0x3fc })
+                .unwrap();
+            let k = if j == 1 && change == 5 { 0 } else { j };
+            a.xor(dst[k], dword_ptr(rdi + r14 + 92)).unwrap();
+        }
+        a.mov(rsi, qword_ptr(rbp + 8)).unwrap();
+        a.xor(r12d, dword_ptr(rsi)).unwrap();
+        a.add(rdx, 4).unwrap();
+        a.add(r10, -1).unwrap();
+        a.jne(top).unwrap();
+    })
+}
+
+#[test]
+fn interleaved_byte_tables_keep_each_dependency_and_fault_resume_value() {
+    for lanes in 2..=5 {
+        for change in 0..=5 {
+            let ops = sliced_tables(lanes, change);
+            let Some(Kernel::BitTables(plan)) = Kernel::compile(&ops) else {
+                panic!("missing ordered table plan {lanes} {change}");
+            };
+            assert_eq!(plan.slice_lanes(), if change == 0 { lanes } else { 0 });
+            for skew in 0..4 {
+                let mut bytes: [u8; 2048] = core::array::from_fn(|i| (i * 41 ^ i / 7) as u8);
+                let p = bytes.as_mut_ptr() as u64;
+                let mut cpu = input();
+                cpu.gpr[2] = p + 5;
+                cpu.gpr[5] = p + 33 + skew;
+                cpu.gpr[10] = 9;
+                cpu.gpr[14] = p + skew;
+                for read in [p + 23, p + 33 + skew, 0, u64::MAX - 1] {
+                    let at = 41 + skew as usize;
+                    bytes[at..at + 8].copy_from_slice(&read.to_le_bytes());
+                    for limit in [1, 3, 8, 9, 12] {
+                        // A bad reloaded pointer returns to the ordinary
+                        // dispatcher immediately after completing this trip.
+                        let cut = if is_valid_guest_range(read, 4) {
+                            limit
+                        } else {
+                            1
+                        };
+                        assert_eq!(compare(&ops, &cpu, cut, &mut bytes), cut.min(9));
+                    }
+                }
+            }
+        }
+    }
+}
