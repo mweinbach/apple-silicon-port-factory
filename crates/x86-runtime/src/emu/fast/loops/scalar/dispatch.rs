@@ -8,6 +8,7 @@ const _: () = {
     assert!(core::mem::size_of::<FastOp>() == 32);
     assert!(core::mem::offset_of!(FastOp, disp) == 8);
     assert!(core::mem::offset_of!(FastOp, imm) == 16);
+    assert!(core::mem::offset_of!(FastOp, w) == 26);
     assert!(core::mem::offset_of!(FastOp, index) == 30);
     assert!(core::mem::offset_of!(FastOp, x) == 31);
     assert!(RNONE == 16 && MEMORY == 40 && LOAD == 42);
@@ -47,6 +48,11 @@ macro_rules! put {
         "str {v}, [{regs}, {d}, lsl #3]"
     };
 }
+macro_rules! put_integer {
+    () => {
+        concat!("tbnz {tok:w}, #15, 40f\n", put!())
+    };
+}
 macro_rules! rr {
     () => {
         "ldr {pb}, [{regs}, {s}, lsl #3]"
@@ -58,45 +64,45 @@ macro_rules! ri {
     };
 }
 macro_rules! binary {
-    ($w:literal, $ins:literal, $rhs:expr) => {
+    ($w:literal, $ins:literal, $rhs:expr, $store:expr) => {
         row!(
             $rhs,
             "ldr {pa}, [{regs}, {d}, lsl #3]",
             "mov {pending}, {op}",
             concat!($ins, " {v:", $w, "}, {pa:", $w, "}, {pb:", $w, "}"),
-            put!()
+            $store
         )
     };
 }
 macro_rules! alu {
-    ($w:literal, $rhs:expr) => {
+    ($w:literal, $rhs:expr, $store:expr) => {
         concat!(
-            binary!($w, "add", $rhs),
-            binary!($w, "sub", $rhs),
-            binary!($w, "and", $rhs),
-            binary!($w, "orr", $rhs),
-            binary!($w, "eor", $rhs)
+            binary!($w, "add", $rhs, $store),
+            binary!($w, "sub", $rhs, $store),
+            binary!($w, "and", $rhs, $store),
+            binary!($w, "orr", $rhs, $store),
+            binary!($w, "eor", $rhs, $store)
         )
     };
 }
 macro_rules! unary {
-    ($w:literal) => {
+    ($w:literal, $store:expr) => {
         concat!(
             row!(
                 "ldr {v}, [{regs}, {s}, lsl #3]",
                 concat!("mov {v:", $w, "}, {v:", $w, "}"),
-                put!()
+                $store
             ),
             row!(
                 "ldr {pa}, [{regs}, {d}, lsl #3]",
                 "mov {pending}, {op}",
                 concat!("neg {v:", $w, "}, {pa:", $w, "}"),
-                put!()
+                $store
             ),
             row!(
                 "ldr {v}, [{regs}, {d}, lsl #3]",
                 concat!("mvn {v:", $w, "}, {v:", $w, "}"),
-                put!()
+                $store
             )
         )
     };
@@ -104,9 +110,9 @@ macro_rules! unary {
 macro_rules! shifts {
     ($w:literal) => {
         concat!(
-            binary!($w, "lsl", ri!()),
-            binary!($w, "lsr", ri!()),
-            binary!($w, "asr", ri!())
+            binary!($w, "lsl", ri!(), put!()),
+            binary!($w, "lsr", ri!(), put!()),
+            binary!($w, "asr", ri!(), put!())
         )
     };
 }
@@ -302,9 +308,10 @@ pub(super) unsafe fn run(
             select!(),
             ".p2align 7",
             "3:",
-            alu!("w", rr!()), unary!("w"), alu!("x", rr!()), unary!("x"),
-            alu!("w", ri!()), row!("ldr {v:w}, [{op}, #16]", put!()),
-            alu!("x", ri!()), row!("ldr {v}, [{op}, #16]", put!()),
+            alu!("w", rr!(), put_integer!()), unary!("w", put_integer!()),
+            alu!("x", rr!(), put!()), unary!("x", put!()),
+            alu!("w", ri!(), put_integer!()), row!("ldr {v:w}, [{op}, #16]", put_integer!()),
+            alu!("x", ri!(), put!()), row!("ldr {v}, [{op}, #16]", put!()),
             shifts!("w"), shifts!("x"), cl!("lsl"), cl!("lsr"), cl!("asr"),
             extend!("uxtb", "w"), extend!("uxth", "w"), row!("tbnz {tok:w}, #15, 30f"),
             row!(address!(), "mov {v:w}, {addr:w}", put!()),
@@ -318,8 +325,8 @@ pub(super) unsafe fn run(
             row!(guard!(1), "ldr {v}, [{regs}, {d}, lsl #3]", "stlrh {v:w}, [{addr}]"),
             row!(guard!(3), "ldr {v}, [{regs}, {d}, lsl #3]", "stlr {v:w}, [{addr}]"),
             row!(guard!(7), "ldr {v}, [{regs}, {d}, lsl #3]", "stlr {v}, [{addr}]"),
-            alu!("w", concat!(guard!(3), "ldar {pb:w}, [{addr}]")),
-            alu!("x", concat!(guard!(7), "ldar {pb}, [{addr}]")),
+            alu!("w", concat!(guard!(3), "ldar {pb:w}, [{addr}]"), put!()),
+            alu!("x", concat!(guard!(7), "ldar {pb}, [{addr}]"), put!()),
             extend!("sxtb", "w"), extend!("sxth", "w"),
             extend!("sxtb", "x"), extend!("sxth", "x"),
             // 64..69. CMP and TEST, register first operand.
@@ -349,6 +356,19 @@ pub(super) unsafe fn run(
             // 124..127. Unlocked ADD with a register source.
             read_lhs!(memory_rhs!(), "add {v}, {pa}, {pb}\nstlr"),
             lookup_shift!(),
+            // Only the low byte or halfword is written. Retire any
+            // conditional width attached to an older value of this GPR.
+            "40: ldrb {tmp:w}, [{op}, #26]",
+            "add {addr}, {regs}, {d}, lsl #3",
+            "tbnz {tmp:w}, #4, 41f",
+            "strb {v:w}, [{addr}]",
+            "b 42f",
+            "41: strh {v:w}, [{addr}]",
+            "42: mov {s}, #1",
+            "lsl {s}, {s}, {d}",
+            "bic {written}, {written}, {s}",
+            "add {op}, {op}, #32", "subs {left}, {left}, #1", "b.eq 9f",
+            select!(),
             "9:",
             regs = in(reg) regs.as_mut_ptr(),
             stream = inout(reg) tokens => _,

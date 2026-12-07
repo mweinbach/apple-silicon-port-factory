@@ -359,3 +359,37 @@ fn scalar_fused_table_shift_retains_pending_producer_and_runs_the_actual_accesse
         assert_ne!(tokens[1] >> 8, 39 | 128);
     }
 }
+
+#[test]
+fn scalar_byte_and_word_updates_supersede_only_earlier_conditional_writes() {
+    let ops = assemble(|a| {
+        a.cmp(r9, r10).unwrap();
+        a.cmova(rax, r11).unwrap();
+        a.not(ax).unwrap();
+        a.mov(bl, al).unwrap();
+        a.neg(al).unwrap();
+        a.mov(edi, ebx).unwrap();
+        a.sub(bx, di).unwrap();
+        a.xor(al, bl).unwrap();
+        a.add(ax, -8).unwrap();
+        a.and(cl, 31).unwrap();
+        a.shl(rax, cl).unwrap();
+        a.mov(r11, qword_ptr(rsi)).unwrap();
+        a.adc(r8, r9).unwrap();
+    });
+    let mut words = [0x7abc_3091_edef_82f1u64; 2];
+    let mut cpu = input();
+    for tracking in [0, 1] {
+        cpu.jx.lb_on = tracking;
+        for first in [0, u64::MAX] {
+            cpu.gpr[9] = first;
+            for count in [0, 1, 7, 30, 31, 32, 63, 64, 255] {
+                cpu.gpr[1] = 0x9876_ffff_ffff_ab00 | count;
+                for (off, done) in [(0, 12), (1, 11)] {
+                    cpu.gpr[6] = words.as_mut_ptr() as u64 + off;
+                    check(&ops, &cpu, done, &mut words);
+                }
+            }
+        }
+    }
+}

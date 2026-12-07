@@ -23,6 +23,9 @@ const LOAD: u8 = MEMORY + 2;
 // to the indirect branch address. Conditional writes are tracked by the
 // dispatcher itself, so a guard also returns their exact completed subset.
 const VARIANT: u8 = 128;
+// RSP is excluded by writable(). Its mask bit says the width history
+// contains byte or word writes and must be read in program order.
+const MIXED_WIDTHS: u16 = 1 << 4;
 
 fn writes_register(op: &FastOp) -> bool {
     match op.kind {
@@ -81,6 +84,18 @@ fn encode(op: &FastOp, compare: u8) -> Option<(u16, u16)> {
             dst = op.r1;
             (if sub == A_ADD { 124 } else { 86 }) + size(op.w)?
         }
+        _ if writable(dst) && matches!(op.w, 8 | 16) => {
+            let row = match op.kind {
+                K_ALU_RR if sub < A_CMP => sub,
+                K_MOV_RR => 5,
+                K_NEG_R => 6,
+                K_NOT_R => 7,
+                K_ALU_RI if sub < A_CMP => 16 + sub,
+                K_MOV_RI => 21,
+                _ => return None,
+            };
+            row | VARIANT
+        }
         _ if !writable(dst) || !matches!(op.w, 32 | 64) => return None,
         K_ALU_RR if sub < A_CMP => 8 * wide + sub,
         K_MOV_RR => 8 * wide + 5,
@@ -125,7 +140,14 @@ fn encode(op: &FastOp, compare: u8) -> Option<(u16, u16)> {
         return None;
     }
     let token = u16::from_le_bytes([dst | (src << 4), id]);
-    Some((token, if writes { 1 << dst } else { 0 }))
+    let mask = if !writes {
+        0
+    } else if op.w < 32 {
+        MIXED_WIDTHS
+    } else {
+        1 << dst
+    };
+    Some((token, mask))
 }
 
 fn size(w: u8) -> Option<u8> {
@@ -234,17 +256,17 @@ pub(in crate::emu) unsafe fn run(
     let n = count(tag);
     let (done, producer, lhs, rhs, conditional) =
         unsafe { dispatch::run(&mut cpu.gpr, ops, tokens, n) };
-    if done < n {
-        // An address guard stopped before the access. Only the successful
-        // prefix has defined registers. No guest access is repeated.
-        writes = 0;
-        for op in unsafe { core::slice::from_raw_parts(ops, done) } {
-            if writes_register(op) {
-                writes |= 1 << op.r0;
+    if cpu.jx.lb_on != 0 {
+        if done < n || writes & MIXED_WIDTHS != 0 {
+            // Replay metadata only, never guest operations. A narrow
+            // write clears any earlier conditional write in the dispatcher.
+            writes = 0;
+            for op in unsafe { core::slice::from_raw_parts(ops, done) } {
+                if writes_register(op) {
+                    cpu.last_bits[op.r0 as usize] = W_LAST[(op.w >> 4) as usize];
+                }
             }
         }
-    }
-    if cpu.jx.lb_on != 0 {
         writes |= conditional;
         while writes != 0 {
             cpu.last_bits[writes.trailing_zeros() as usize] = 64;
