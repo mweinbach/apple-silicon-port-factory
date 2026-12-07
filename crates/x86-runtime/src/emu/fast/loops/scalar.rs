@@ -102,7 +102,12 @@ fn encode(op: &FastOp, compare: Comparison) -> Option<(u16, u16)> {
             }
         }
         K_MOV_MI => 70 + size(op.w)?,
-        K_ALU_MI if matches!(sub, A_ADD | A_SUB) => 74 + sub * 4 + size(op.w)?,
+        K_ALU_MI if matches!(sub, A_ADD | A_SUB | A_OR | A_AND) => {
+            // Memory-immediate operations have no register destination.
+            // Share each ordered read/write row with a logical operation.
+            dst = u8::from(matches!(sub, A_OR | A_AND));
+            74 + u8::from(matches!(sub, A_SUB | A_AND)) * 4 + size(op.w)?
+        }
         K_ALU_MI if matches!(sub, A_CMP | A_TEST) => 82 + size(op.w)?,
         K_ALU_MR if matches!(sub, A_CMP | A_TEST | A_ADD) => {
             dst = op.r1;
@@ -123,6 +128,12 @@ fn encode(op: &FastOp, compare: Comparison) -> Option<(u16, u16)> {
         _ if !writable(dst) || !matches!(op.w, 32 | 64) => return None,
         K_ALU_RR if sub < A_CMP => 8 * wide + sub,
         K_MOV_RR => 8 * wide + 5,
+        K_ALU_RI if compare != Comparison::None && matches!(sub, A_ADC | A_SBB) && op.imm == 0 => {
+            // The source nibble describes width and add vs subtract. The
+            // handler snapshots the original carry as the second operand.
+            src = wide | (u8::from(sub == A_SBB) << 1);
+            61 | VARIANT
+        }
         K_IMUL_RR => 14 | VARIANT,
         K_IMUL_RRI => 15 | VARIANT,
         K_NEG_R => 8 * wide + 6,
@@ -318,6 +329,14 @@ fn flags(cpu: &mut Cpu, op: &FastOp, lhs: u64, rhs: u64) {
         }
         K_NEG_R => {
             cpu.update_flags_sub(0, lhs, op.w as u32);
+        }
+        // With a zero immediate, ADC and SBB are exactly ADD and SUB of
+        // the saved input carry (including at signed and unsigned wrap).
+        K_ALU_RI if op.x & 63 == A_ADC => {
+            cpu.update_flags_add(lhs, rhs, op.w as u32);
+        }
+        K_ALU_RI if op.x & 63 == A_SBB => {
+            cpu.update_flags_sub(lhs, rhs, op.w as u32);
         }
         _ => {
             cpu.alu(op.x & 63, lhs, rhs, op.w as u32);

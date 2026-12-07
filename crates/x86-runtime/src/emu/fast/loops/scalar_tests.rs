@@ -373,6 +373,33 @@ fn scalar_guard_restores_flags_and_only_completed_widths_before_fallback() {
 }
 
 #[test]
+fn scalar_unlocked_logical_updates_observe_overlaps_and_stop_before_unaligned_writes() {
+    let ops = assemble(|a| {
+        a.or(byte_ptr(rsi + 1), 2).unwrap();
+        a.and(dword_ptr(rsi), -17).unwrap();
+        a.or(qword_ptr(rsi + rdi), -128).unwrap();
+        a.and(word_ptr(rsi + 2), 0x40ff).unwrap();
+        a.mov(rbx, qword_ptr(rsi)).unwrap();
+        a.adc(ebx, 3).unwrap();
+    });
+    let mut words = [0x4000_a190_7000_0013u64, 0x2453_6587_9aa0_5fa4];
+    let mut cpu = input();
+    cpu.gpr[6] = words.as_mut_ptr() as u64;
+    for (offset, count) in [(1, 2), (4, 2), (8, 5), (0, 5)] {
+        cpu.gpr[7] = offset;
+        check(&ops, &cpu, count, &mut words);
+    }
+    let locked = assemble(|a| {
+        a.lock().or(byte_ptr(rsi + 1), 2).unwrap();
+        a.mov(eax, ebx).unwrap();
+        a.mov(edx, ecx).unwrap();
+        a.mov(r9, r8).unwrap();
+        a.nop().unwrap();
+    });
+    assert!(scalar::prepare(&locked, &mut Box::default(), 0, locked.len()).is_none());
+}
+
+#[test]
 fn scalar_memory_alu_guards_preserve_prior_commits_and_pending_compare() {
     let ops = assemble(|a| {
         a.mov(dword_ptr(rsi), -1).unwrap();
@@ -411,7 +438,60 @@ fn scalar_memory_alu_guards_preserve_prior_commits_and_pending_compare() {
 }
 
 #[test]
-fn scalar_keeps_carry_consumers_generic_steps_and_special_addresses_out() {
+fn scalar_zero_immediate_carry_uses_the_comparison_width_and_original_inputs() {
+    let mut ops = assemble(|a| {
+        a.cmp(al, 1).unwrap();
+        a.mov(eax, 0).unwrap();
+        a.mov(r12, rdx).unwrap();
+        a.adc(r12d, 0).unwrap();
+        a.mov(esi, dword_ptr(rdi)).unwrap();
+        a.sbb(edi, 1).unwrap();
+    });
+    let mut cpu = input();
+    cpu.gpr[7] = 0;
+    for w in [8, 16, 32, 64] {
+        ops[0].w = w;
+        for cmp in [A_CMP, A_SUB, A_TEST] {
+            ops[0].x = cmp;
+            for below in [false, true] {
+                cpu.gpr[0] = if below { !(u64::MAX >> (64 - w)) } else { 1 };
+                cpu.cf = !below;
+                for width in [32, 64] {
+                    ops[3].w = width;
+                    for kind in [A_ADC, A_SBB] {
+                        ops[3].x = kind;
+                        for lhs in [
+                            0,
+                            1,
+                            0x7fff_ffff,
+                            0x8000_0000,
+                            i64::MAX as u64,
+                            i64::MIN as u64,
+                            u64::MAX,
+                        ] {
+                            cpu.gpr[2] = lhs;
+                            check(&ops, &cpu, 4, &mut []);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for change in 0..5 {
+        let mut invalid = ops.clone();
+        match change {
+            0 => invalid[0].x = A_ADD,
+            1 => invalid[2].kind = K_IMUL_RR,
+            2 => invalid[3].w = 16,
+            3 => invalid[3].imm = 1,
+            _ => invalid[3].kind = K_ALU_RR,
+        }
+        assert!(scalar::prepare(&invalid, &mut Box::default(), 0, invalid.len()).is_none());
+    }
+}
+
+#[test]
+fn scalar_keeps_unproved_carry_consumers_generic_steps_and_special_addresses_out() {
     let mut ops = assemble(|a| {
         a.mov(eax, ecx).unwrap();
         a.add(ebx, edi).unwrap();
