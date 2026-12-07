@@ -17,7 +17,7 @@ from statistics import geometric_mean, median
 import subprocess
 import tempfile
 
-from loop_fixtures import DEFAULT_ELEMENTS, ELEMENT_COUNTS, SUITES, build, cases
+from loop_fixtures import DEFAULT_ELEMENTS, ELEMENT_COUNTS, SUITES, build, cases, zlib_control, zlib_files
 
 
 MODES = {
@@ -181,6 +181,7 @@ def main():
     release = Path(os.environ.get("CARGO_TARGET_DIR", "target")) / "aarch64-apple-darwin/release"
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--suite", choices=SUITES, default="assembly")
+    parser.add_argument("--zlib-source", type=Path, help="unmodified zlib source directory for --suite zlib")
     parser.add_argument("--runner", type=Path, default=release / "port-runner")
     parser.add_argument("--iterations", type=int, default=1 << 20)
     parser.add_argument("--elements", type=int, choices=ELEMENT_COUNTS, default=DEFAULT_ELEMENTS,
@@ -190,18 +191,29 @@ def main():
     parser.add_argument("--out-root", type=Path, default=Path("out/bench-nojit"))
     parser.add_argument("--oracle", action="store_true", help="check every result with Rosetta")
     args = parser.parse_args()
+    if (args.suite == "zlib") != (args.zlib_source is not None):
+        parser.error("--suite zlib and --zlib-source must be specified together")
     if args.runs < 1 or not 1 <= args.samples <= 64 or not 0 < args.iterations <= 2**31 or args.iterations % args.elements:
         parser.error(f"need positive runs, 1..64 samples, and a positive multiple of {args.elements} iterations up to 2**31")
     args.out_root.mkdir(parents=True, exist_ok=True)
     root = Path(tempfile.mkdtemp(prefix="run-", dir=args.out_root.resolve()))
     print(f"Logs in {root}", flush=True)
     runner = args.runner.resolve()
-    guest = build(root / "guest", args.iterations, args.samples, args.oracle, args.suite, args.elements)
+    sources = {}
+    if args.zlib_source:
+        inputs = zlib_files(args.zlib_source) + sorted(args.zlib_source.resolve().glob("*.h"))
+        sources = {f.name: digest(f) for f in inputs}
+    guest = build(root / "guest", args.iterations, args.samples, args.oracle,
+                  args.suite, args.elements, args.zlib_source)
+    if sources:
+        require(sources == {f.name: digest(f) for f in inputs}, "zlib source changed during compilation")
     names = cases(args.suite)
     hashes = {"runner": digest(runner), "guest": digest(guest)}
-    control = {}
+    control = zlib_control(args.elements, args.iterations) if args.suite == "zlib" else {}
     if args.oracle:
-        control = read_control((guest.parent / "control.txt").read_text(), names)
+        native = read_control((guest.parent / "control.txt").read_text(), names)
+        require(not control or control == native, "system zlib and independent x86 build disagree")
+        control = native
     pre = launch(runner, guest, root / "prewarm", "aot", root / "cache", prewarm=True)
     coverage = audit_modes(root, runner, guest, args, control)
     blocks = coverage["aot"]["verified_blocks"]
@@ -233,6 +245,8 @@ def main():
               + f"{speed:>11.2f}x{ratio:>10.2f}x")
         summary[name] = dict(row, speedup=speed, relative_to_jit=ratio)
     require(hashes == {"runner": digest(runner), "guest": digest(guest)}, "runner or guest changed during timing")
+    if sources:
+        hashes["zlib_sources"] = sources
     stats = comparison(summary, runs, coverage)
     print(f"Faster than FastOp {stats['faster_than_fast']}/{len(names)}, "
           f"within 2x JIT {stats['within_2x_jit']}/{len(names)}, "

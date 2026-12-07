@@ -8,6 +8,7 @@ control, without the Windows timing and reporting wrapper.
 from pathlib import Path
 import re
 import subprocess
+import zlib
 
 # Each call visits the same number of elements, even for the short scans.
 # Keep the control-flow and memory cases independent of the optimizer.
@@ -15,12 +16,12 @@ import subprocess
 # of two also keep the fixed 16-element short scan's work exact.
 ELEMENT_COUNTS = tuple(1 << shift for shift in range(8, 17))
 DEFAULT_ELEMENTS = 1024
-SUITES = ("assembly", "compiled", "scalar", "compact", "avx2", "mixed", "general")
+SUITES = ("assembly", "compiled", "scalar", "compact", "avx2", "mixed", "general", "zlib")
 
 
 def c_source(suite: str) -> Path:
-    source = {"mixed": "loop_mixed.c", "general": "loop_general.c"}.get(suite, "loop_workloads.c")
-    return Path(__file__).with_name(source)
+    sources = {"mixed": "loop_mixed.c", "general": "loop_general.c", "zlib": "loop_zlib.c"}
+    return Path(__file__).with_name(sources.get(suite, "loop_workloads.c"))
 
 
 def cases(suite: str) -> list:
@@ -156,6 +157,57 @@ def kernels(elements=DEFAULT_ELEMENTS) -> dict:
     }
 
 
+def payload_bytes(elements):
+    payload = [1 + (i * 187 + i // 11 + 77) % 255 for i in range(elements * 16)]
+    payload[elements - 1] = 0
+    return bytes(payload)
+
+
+def zlib_control(elements, iterations):
+    """Compute all three expected digests outside the guest driver."""
+    source = payload_bytes(elements)[:elements]
+    mask = (1 << 64) - 1
+    result = {}
+    for name in cases("zlib"):
+        digest = 0x7f4a7c159e3779b9
+        for j in range(iterations // elements):
+            seed = (digest + j) & 0xffffffff
+            if name == "lib_crc":
+                value = zlib.crc32(source, seed)
+            elif name == "lib_adler":
+                value = zlib.adler32(source, seed & 0x7fff)
+            elif name == "lib_inflate":
+                value = (zlib.adler32(source) << 8) | source[seed & (elements - 1)]
+            else:
+                raise ValueError(name)
+            digest = ((digest ^ value) * 0xd6e8feb86659fd93) & mask
+        result[name] = digest
+    return result
+
+
+def zlib_files(src):
+    if src is None:
+        raise ValueError("the zlib suite requires a zlib source directory")
+    src = src.resolve()
+    files = [src / (n + ".c") for n in ("adler32", "crc32", "inflate", "inftrees", "inffast", "zutil")]
+    for file in files + [src / "zlib.h", src / "zconf.h"]:
+        if not file.is_file():
+            raise ValueError(f"missing zlib source {file.name}")
+    return files
+
+
+def zlib_flags(root, elements, src):
+    files = zlib_files(src)
+    source = payload_bytes(elements)[:elements]
+    compressed = zlib.compress(source)
+    if zlib.decompress(compressed) != source:
+        raise RuntimeError("zlib fixture failed round trip")
+    lines = [f"#define EXPECTED_ADLER {zlib.adler32(source)}u", "static const u8 compressed[] = {"]
+    lines.extend(",".join(map(str, compressed[i:i + 64])) + "," for i in range(0, len(compressed), 64))
+    (root / "compressed.h").write_text("\n".join(lines + ["};", ""]), encoding="ascii")
+    return ["-DZ_SOLO", "-DZ_U4=unsigned", "-ffreestanding", "-I", str(src.resolve()), *map(str, files)]
+
+
 def body(iterations: int, native: bool, suite: str, elements=DEFAULT_ELEMENTS) -> str:
     if elements not in ELEMENT_COUNTS or iterations <= 0 or iterations % elements:
         raise ValueError("need a whole number of calls with a supported element count")
@@ -187,8 +239,7 @@ def body(iterations: int, native: bool, suite: str, elements=DEFAULT_ELEMENTS) -
     code.extend([".p2align 4", "leaf:", "lea rax, [rax + 1]", "ret", ".data", ".p2align 6"])
     # Nonzero byte payload for scanning, including high-bit bytes. One zero at
     # the final byte of the first scan. No uninitialized data is consumed.
-    payload = [1 + (i * 187 + i // 11 + 77) % 255 for i in range(elements * 16)]
-    payload[elements - 1] = 0
+    payload = payload_bytes(elements)
     if suite != "assembly":
         symbol = "_source" if native else "source"
         code.extend([f".globl {symbol}", f"{symbol}:"])
@@ -290,7 +341,8 @@ def windows(iterations: int, samples: int, suite: str, elements=DEFAULT_ELEMENTS
 """ + body(iterations, False, suite, elements)
 
 
-def build(root: Path, iterations: int, samples: int, oracle: bool, suite="assembly", elements=DEFAULT_ELEMENTS) -> Path:
+def build(root: Path, iterations: int, samples: int, oracle: bool, suite="assembly",
+          elements=DEFAULT_ELEMENTS, zlib_source=None) -> Path:
     root.mkdir(parents=True, exist_ok=True)
     (root / "loops.S").write_text(windows(iterations, samples, suite, elements), encoding="ascii")
     extra = []
@@ -301,6 +353,8 @@ def build(root: Path, iterations: int, samples: int, oracle: bool, suite="assemb
         isa = "-mavx2" if suite == "avx2" else "-msse4.2"
         extra = [optimization, "-fno-stack-protector", isa, f"-DELEMENTS={elements}",
                  f"-DREPEATS={iterations // elements}", "workloads.c"]
+        if suite == "zlib":
+            extra.extend(zlib_flags(root, elements, zlib_source))
         if suite == "scalar":
             extra.extend(["-fno-vectorize", "-fno-slp-vectorize", "-fno-unroll-loops"])
     subprocess.run(["zig", "cc", "-target", "x86_64-windows-gnu", "-nostdlib",
@@ -312,7 +366,7 @@ def build(root: Path, iterations: int, samples: int, oracle: bool, suite="assemb
         calls = [f'printf("{n} %llu\\n", bench_{n}());' for n in cases(suite)]
         (root / "control.c").write_text(
             "#include <stdio.h>\n" + "\n".join(decls)
-            + "\nint main(void) {\n" + "\n".join(calls) + "\n}\n", encoding="ascii")
+            + "\nint main(void) {\n" + "\n".join(calls) + "\nreturn 0;\n}\n", encoding="ascii")
         subprocess.run(["xcrun", "clang", "-arch", "x86_64", "control.c", "control.S", *extra,
                         "-o", "control"], cwd=root, check=True)
         with (root / "control.txt").open("w") as out:

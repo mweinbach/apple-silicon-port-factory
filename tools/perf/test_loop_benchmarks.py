@@ -4,7 +4,7 @@ import unittest
 
 from bench_nojit import comparison, live_blocks, read_control, read_times
 from bench_pe_loops import TEST, aggregate, parse
-from loop_fixtures import SUITES, body, cases
+from loop_fixtures import SUITES, body, cases, zlib_control, zlib_files
 
 
 class TimingPackets(unittest.TestCase):
@@ -19,6 +19,17 @@ class TimingPackets(unittest.TestCase):
         for iterations, n in ((16384, 128), (16384, 0), (1025, 1024), (0, 1024)):
             with self.assertRaises(ValueError):
                 body(iterations, False, "compiled", n)
+
+    def test_zlib_reference_and_source_selection(self):
+        with self.assertRaises(ValueError):
+            zlib_files(None)
+        # Also checked by separately compiled x86-64 zlib on both hosts.
+        self.assertEqual(zlib_control(4096, 131072), {
+            "lib_adler": 4630949570319622066,
+            "lib_crc": 5902370463164645505,
+            "lib_inflate": 2554184569541268997,
+        })
+        self.assertNotEqual(zlib_control(4096, 131072), zlib_control(4096, 65536))
 
     def test_guest_and_oracle_coverage(self):
         for suite in SUITES:
