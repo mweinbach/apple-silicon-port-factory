@@ -52,10 +52,10 @@ macro_rules! lookup {
             "eor {tmp}, {target}, {target}, lsr #12\nubfx {tmp}, {tmp}, #0, #{edge_width}\n",
             "add {memo}, {memo}, {tmp}, lsl #4\nldp {tmp}, {v}, [{memo}]\n",
             "cmp {tmp}, {key}\nb.ne 315f\n",
-            "ldrb {d:w}, [{current}, #12]\nubfx {tok}, {v}, #38, #5\n",
+            "ldrb {d:w}, [{current}, #12]\nubfx {tok}, {v}, #40, #5\n",
             "sub {d:w}, {budget:w}, {d:w}\ncmp {d:w}, {tok:w}\nb.ls 119f\n",
             "ldp {addr}, {s}, [{graph}]\nldr {stream}, [{graph}, #16]\n",
-            "ubfx {tmp}, {v}, #20, #18\nadd {addr}, {addr}, {tmp}, lsl #5\n",
+            "ubfx {tmp}, {v}, #21, #18\nadd {addr}, {addr}, {tmp}, lsl #5\n",
             "and {tmp}, {v}, #0xfffff\nadd {s}, {s}, {tmp}, lsl #5\n",
             "add {stream}, {stream}, {tmp}, lsl #1\n",
             // The same destination can be reached by CALL, JMP and RET.

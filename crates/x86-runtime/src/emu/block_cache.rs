@@ -26,7 +26,8 @@ const BLK_INDEX_BITS: usize = 14;
 #[cfg(not(target_os = "ios"))]
 const BLK_INDEX_BITS: usize = 18;
 const BLK_INDEX_LEN: usize = 1 << BLK_INDEX_BITS;
-// The scalar direct-edge payload packs an arena offset and an index slot.
+// Scalar links use 21 and 19 bits for signed distances between any
+// two operations and any two slots. Indirect links pack absolute indices.
 #[cfg(target_arch = "aarch64")]
 const _: () = assert!(BLK_ARENA_LEN <= 1 << 20 && BLK_INDEX_BITS <= 18);
 /// Maximum straight-line instructions decoded into one block.

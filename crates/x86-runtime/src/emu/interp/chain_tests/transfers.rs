@@ -72,6 +72,52 @@ fn compare_cuts<const N: usize>(
 }
 
 #[test]
+fn scalar_direct_links_span_the_full_arena_in_both_directions() {
+    let head = guest(|a| {
+        let mut start = a.create_label();
+        let mut via = a.create_label();
+        a.set_label(&mut start).unwrap();
+        a.add(rax, 1).unwrap();
+        a.cmp(edx, 7).unwrap();
+        a.jb(via).unwrap();
+        a.set_label(&mut via).unwrap();
+        a.add(r8, rax).unwrap();
+        a.mov(r9, r8).unwrap();
+        a.jmp(start).unwrap();
+    });
+    let (mut bc, ips, epoch) = stamp::<2>(head);
+    let [first, second] = ips.map(|ip| bc.index[BlockCache::slot(ip)]);
+    assert_eq!((first.off, first.len, second.len), (0, 3, 3));
+    // Place valid entries at the extremes of both arrays. Direct links
+    // use the checked hints, so no search for a particular IP hash is needed.
+    let last = bc.index.len() - 1;
+    let high = bc.ops.len() - 3;
+    let old = second.off as usize;
+    bc.ops.copy_within(old..old + 3, high);
+    bc.arm_tokens.copy_within(old..old + 3, high);
+    bc.index[0] = first;
+    bc.index[0].taken_slot = last as u32 + 1;
+    bc.index[last] = second;
+    bc.index[last].off = high as u32;
+    bc.index[last].taken_slot = 1;
+    bc.scalar_edges.publish(first.burst_tag);
+
+    for _ in 0..2 {
+        let mut cpu = Cpu::new_zeroed();
+        cpu.rip = head;
+        cpu.jx.lb_on = 0;
+        let p = unsafe { scalar::run_chain(&mut cpu, &bc, 0, epoch, 130) };
+        assert_eq!((p.slot, p.steps, p.done, p.table_chains), (0, 128, 2, 42));
+        assert_eq!((cpu.gpr[0], cpu.gpr[8], cpu.gpr[9]), (22, 231, 231));
+        assert!(cpu.cf && !cpu.zf);
+        assert_eq!(cpu.rip, head);
+        // Force the next run to rely on the warm records alone.
+        bc.index[0].taken_slot = 0;
+        bc.index[last].taken_slot = 0;
+    }
+}
+
+#[test]
 fn scalar_transfer_crosses_single_branches_with_the_original_flags() {
     let head = guest(|a| {
         let mut low = a.create_label();

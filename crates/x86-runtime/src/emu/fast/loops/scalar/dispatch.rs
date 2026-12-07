@@ -335,6 +335,7 @@ macro_rules! compare_cc {
 // The row and its two exits share one list of numeric labels. Each row
 // saves the original operands before testing. A stopped link must still
 // materialize the guest flags and leave the Jcc itself for the caller.
+// Advance stream over the branch token for the relative link convention.
 macro_rules! branch_table {
     ($emit:ident) => {
         concat!(
@@ -361,7 +362,7 @@ macro_rules! branch_row {
         concat!(
             ".p2align 7\n2:\n",
             "ldr {pa}, [{regs}, {d}, lsl #3]\nmov {pending}, {op}\nmov {pb}, {pa}\n",
-            "add {op}, {op}, #32\nmov {left}, xzr\ncbz {graph}, 119f\n",
+            "add {op}, {op}, #32\nadd {stream}, {stream}, #2\nmov {left}, xzr\ncbz {graph}, 119f\n",
             "lsl {s}, {s}, #3\nlsl {tmp}, {pa}, {s}\n",
             $branch,
             " ",
@@ -378,7 +379,7 @@ macro_rules! branch_row {
             "ldrb {tmp:w}, [{op}, #26]\nldr {pa}, [{regs}, {d}, lsl #3]\n",
             "tbz {tok:w}, #7, 6f\nldr {pb}, [{op}, #16]\nb 7f\n",
             "6: ldr {pb}, [{regs}, {s}, lsl #3]\n7: mov {pending}, {op}\n",
-            "add {op}, {op}, #32\nmov {left}, xzr\ncbz {graph}, 119f\n",
+            "add {op}, {op}, #32\nadd {stream}, {stream}, #2\nmov {left}, xzr\ncbz {graph}, 119f\n",
             "neg {tmp}, {tmp}\nlsl {d}, {pa}, {tmp}\nlsl {s}, {pb}, {tmp}\n",
             "cmp {d}, {s}\nb.",
             $cc,

@@ -235,17 +235,17 @@ macro_rules! cached {
             "cbz {memo}, 132f\nubfx {tmp}, {op}, #5, #{edge_bits}\nbfi {key}, {op}, #0, #32\n",
             "add {memo}, {memo}, {tmp}, lsl #4\nldp {tmp}, {v}, [{memo}]\n",
             "cmp {tmp}, {key}\nb.ne 132f\n",
-            // The destination offset, slot, prefix length and first
-            // selector were proved together. Budget is always live.
-            "ldrb {d:w}, [{current}, #12]\nubfx {s}, {v}, #38, #5\n",
-            "ldp {addr}, {target}, [{graph}]\nldr {tmp}, [{graph}, #16]\n",
+            // op names the branch. stream points just past its token.
+            // The new entry consumes its first token from this record,
+            // so those two cursors advance by the very same distance.
+            "ldrb {d:w}, [{current}, #12]\nubfx {s}, {v}, #40, #5\n",
             "sub {d:w}, {budget:w}, {d:w}\ncmp {d:w}, {s:w}\nb.ls 119f\n",
+            "sbfx {addr}, {v}, #21, #19\nsbfx {tmp}, {v}, #0, #21\n",
             $($commit,)?
-            "ubfx {tok}, {v}, #20, #18\nadd {current}, {addr}, {tok}, lsl #5\n",
-            "and {tok}, {v}, #0xfffff\nadd {op}, {target}, {tok}, lsl #5\n",
-            "add {stream}, {tmp}, {tok}, lsl #1\nmov {left}, {s}\n",
-            "mov {budget:w}, {d:w}\nadd {links:w}, {links:w}, #1\n",
-            "add {stream}, {stream}, #2\nlsr {tok}, {v}, #48\n",
+            "add {current}, {current}, {addr}, lsl #5\n",
+            "add {op}, {op}, {tmp}, lsl #5\nadd {stream}, {stream}, {tmp}, lsl #1\n",
+            "mov {left}, {s}\nmov {budget:w}, {d:w}\nadd {links:w}, {links:w}, #1\n",
+            "lsr {tok}, {v}, #48\n",
             select!(ready),
         )
     };
@@ -254,11 +254,11 @@ pub(super) use cached;
 
 // Only scratch registers change on a miss. Parity uses Rust. Rows that
 // already read the tail branch to 117. Fused handlers enter at the top,
-// checking for a partial prefix before reading the remaining token.
+// checking for a partial prefix before consuming the remaining token.
 macro_rules! follow {
     () => {
         concat!(
-            "cbnz {left}, 119f\nldrh {tok:w}, [{stream}]\n",
+            "cbnz {left}, 119f\nldrh {tok:w}, [{stream}], #2\n",
             "117: cbz {graph}, 119f\ncmp {tok:w}, #13, lsl #12\n",
             "b.eq 107f\nb.hi 303f\ncbz {tok:w}, 119f\n",
             "tbnz {tok:w}, #15, 110f\n",
@@ -309,14 +309,19 @@ macro_rules! follow {
             "ldr {s}, [{graph}, #8]\nadd {s}, {s}, {tmp}, lsl #5\n",
             "ldr {v}, [{s}]\ncmp {v}, {target}\nb.ne 119f\n",
             "ldr {v}, [{graph}, #16]\nadd {stream}, {v}, {tmp}, lsl #1\n",
-            // Publish only after every check succeeds. The second word
-            // packs off[19:0], slot[37:20], count[42:38] and token[63:48].
-            // The arena and slot bounds are asserted in block_cache.
+            // Direct hits need no arena bases. The two signed distances
+            // cover the full range of slot pairs and FastOp pairs. The
+            // stream advances by the same number of tokens as FastOps.
+            // Indirect hits keep absolute indices, valid for every caller.
+            // Layout is op[20:0], slot[39:21], count[44:40], row[63:48].
+            // block_cache bounds the two arenas to 2^20 and 2^18 entries.
             branches::validate_single!(),
-            "cbz {memo}, 134f\nldr {v}, [{graph}]\n",
-            "sub {v}, {addr}, {v}\nlsr {v}, {v}, #5\n",
-            "bfi {tmp}, {v}, #20, #18\nldrh {v:w}, [{stream}]\n",
-            "bfi {tmp}, {tok}, #38, #5\nbfi {tmp}, {v}, #48, #16\n",
+            "cbz {memo}, 134f\nlsr {v}, {key}, #48\ncbnz {v}, 460f\n",
+            "sub {tmp}, {s}, {op}\nubfx {tmp}, {tmp}, #5, #21\n",
+            "sub {v}, {addr}, {current}\nb 461f\n",
+            "460: ldr {v}, [{graph}]\nsub {v}, {addr}, {v}\n",
+            "461: lsr {v}, {v}, #5\nbfi {tmp}, {v}, #21, #19\n",
+            "ldrh {v:w}, [{stream}]\nbfi {tmp}, {tok}, #40, #5\nbfi {tmp}, {v}, #48, #16\n",
             // An indirect proof is destination-only. Its first selector
             // must work for every caller, including a jump or return.
             "lsr {v}, {key}, #48\ncbnz {v}, 366f\nlsr {v}, {tmp}, #48\n",
