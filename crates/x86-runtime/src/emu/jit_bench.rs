@@ -1257,14 +1257,77 @@ fn joined_aot_ordered_stores_keep_aliases_and_stop_at_the_faulting_guard() {
 
 #[test]
 fn joined_aot_preserves_overwritten_loads_and_each_intermediate_guard() {
+    check_guarded_input([0x45, 0x8b, 0x08], 0xbaad_1234);
+}
+
+#[test]
+fn joined_aot_keeps_published_flags_when_a_later_dead_producer_intervenes() {
+    let bytes = [
+        0x31, 0xff, 0xeb, 1, 0xcc,           // xor edi,edi / jmp second
+        0x89, 0xf2, 0xeb, 1, 0xcc,           // mov edx,esi / jmp third
+        0x01, 0xc9, 0xeb, 1, 0xcc,           // add ecx,ecx / jmp fourth
+        0x45, 0x8b, 8, 0x85, 0xff, 0x74, 1,  // mov r9d,[r8] / test edi,edi / je taken
+        0xcc, 0x45, 0x31, 0xd2, 0xcc,        // int3 / taken: xor r10d,r10d / int3
+    ];
+    let ptr = arena_alloc(0x1000, 64);
+    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len()) };
+    let ip = ptr as u64;
+    let ips = [ip, ip + 5, ip + 10, ip + 15];
+    let mut bc = Box::new(BlockCache::new());
+    let mut cache = jit::JitCache::new();
+    for lazy in [false, true] {
+        let mut run = |enabled| {
+            jit::test_set_knobs(jit::TestKnobs {
+                aot_opt: Some(enabled), budget_be: Some(true), flaglazy: Some(lazy),
+                budget_light: Some(false), memchk: Some(15), hw_range: Some(false), ..KNOBS_DEFAULT
+            });
+            let text = [(ptr as usize, ptr as usize + 0x1000)];
+            let mut batch = unsafe { aot::VerifyAotBatch::build_for_text(&ips, 1, &text) }.unwrap();
+            jit::test_set_knobs(KNOBS_DEFAULT);
+            assert_eq!(batch.guest_count(ip), Some(if enabled { 9 } else { 2 }));
+            unsafe { batch.apply_intra_links() };
+            let (enter, code) = batch.block_entry(ip).unwrap();
+            let mut cpu = Cpu::new_zeroed();
+            cpu.rip = ip;
+            cpu.gpr[1] = 17;
+            cpu.gpr[6] = 19;
+            cpu.gpr[8] = 3;
+            cpu.of = true;
+            cpu.cf = true;
+            let result = unsafe {
+                cache.run_code_for_verify(&mut cpu, &mut *bc, Some(enter), code, 15)
+            };
+            assert_eq!((result, cpu.rip), ((jit::EXIT_SIDE, 6), ips[3]));
+            (cpu.gpr, cpu.rflags(), cpu.last_bits)
+        };
+        assert_eq!(run(true), run(false), "lazy={lazy}");
+    }
+}
+
+#[test]
+fn joined_aot_alu_reads_preserve_fault_state_at_both_guards() {
+    let input = 0xfedc_ba98_baad_1234u64;
+    for (opcode, value) in [
+        (0x03, 5u64.wrapping_add(input)),
+        (0x2b, 5u64.wrapping_sub(input)),
+        (0x23, 5 & input),
+        (0x0b, 5 | input),
+        (0x33, 5 ^ input),
+    ] {
+        check_guarded_input([0x45, opcode, 0x08], value & 0xffff_ffff);
+        check_guarded_input([0x4d, opcode, 0x08], value);
+    }
+}
+
+fn check_guarded_input(first: [u8; 3], value: u64) {
     let data = arena_alloc(32, 8);
-    unsafe { core::ptr::write_unaligned(data.add(3).cast::<u32>(), 0xbaad_1234) };
+    unsafe { core::ptr::write_unaligned(data.add(3).cast::<u64>(), 0xfedc_ba98_baad_1234) };
     unsafe { data.add(15).write(7) };
     let mut bc = Box::new(BlockCache::new());
     let mut cache = jit::JitCache::new();
     for light in [false, true] {
         for lazy in [false, true] {
-            let (ips, baseline, optimized) = loaded_region(light, lazy);
+            let (ips, baseline, optimized) = memory_region(light, lazy, first);
             for (entry, &start) in ips.iter().enumerate() {
                 for failed in [None, Some(1), Some(2)] {
                     let mut run = |batch: &aot::VerifyAotBatch, budget| {
@@ -1287,12 +1350,12 @@ fn joined_aot_preserves_overwritten_loads_and_each_intermediate_guard() {
                     for budget in 0..=37 {
                         let expected = run(&baseline, budget);
                         let actual = run(&optimized, budget);
-                        assert_eq!(actual, expected, "entry={entry} failed={failed:?} light={light} lazy={lazy} budget={budget}");
+                        assert_eq!(actual, expected, "op={first:x?} entry={entry} failed={failed:?} light={light} lazy={lazy} budget={budget}");
                         if entry == 0 {
                             if let Some(i) = failed {
                                 assert_eq!(actual.0, (jit::EXIT_SIDE, if light { 0 } else if i == 1 { 4 } else { 6 }));
                                 assert_eq!(actual.1, ips[i]);
-                                assert_eq!(actual.2[9], if i == 1 { 5 } else { 0xbaad_1234 });
+                                assert_eq!(actual.2[9], if i == 1 { 5 } else { value });
                             } else if budget >= 36 {
                                 assert_eq!((actual.1, actual.2[0], actual.2[9]), (start + 36, 147, 7));
                             }

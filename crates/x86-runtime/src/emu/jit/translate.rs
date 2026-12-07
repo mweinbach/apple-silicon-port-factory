@@ -682,10 +682,11 @@ impl Tr<'_> {
     /// Translate the block; returns the number of words on the main path (entry through the
     /// terminator, before the out-of-line code).
     pub(super) fn translate(&mut self, term: Term, live_out: u8) -> usize {
-        self.translate_with_guards(term, live_out, &[], 0)
+        self.translate_with_guards(term, live_out, None)
     }
 
-    pub(super) fn translate_with_guards(&mut self, term: Term, live_out: u8, defer: &[u16], starts: u32) -> usize {
+    pub(super) fn translate_with_guards(&mut self, term: Term, live_out: u8, guards: Option<&region::GuardPlan>) -> usize {
+        let starts = guards.map_or(0, |g| g.starts);
         let n = self.ops.len();
         self.live[n] = live_out;
         self.term_live_out = live_out;
@@ -695,7 +696,7 @@ impl Tr<'_> {
             if k == n - 1 && matches!(term, Term::JccPair { .. }) {
                 r |= FZ | FP;
             }
-            self.live[k] = (self.live[k + 1] & !kl) | r;
+            self.live[k] = (self.live[k + 1] & !kl) | r | guards.map_or(0, |g| g.flags[k]);
         }
         // Entry: budget check (`XBUD = (budget << 3) | (xmm_spilled << 2) | (zmm_dirty << 1) | any_upper_dirty`, so subtract `8 * n`).
         let bud_be = budget_backedge_enabled();
@@ -768,6 +769,14 @@ impl Tr<'_> {
                     self.pf_before_op(k);
                 }
                 self.op(k);
+                if (starts >> 1) & (1 << k) != 0 {
+                    // Usually empty. Only values a later guard could observe
+                    // and a subsequent instruction would clobber need saving.
+                    let publish = self.live[k] & !self.live[k + 1];
+                    if publish != 0 {
+                        self.flush_flags(publish);
+                    }
+                }
                 if let Some(m) = self.pc_map.as_mut() {
                     let op_end = self.a.pos;
                     if op_end > op_start {
@@ -978,7 +987,7 @@ impl Tr<'_> {
             self.flush_flags(need);
             // A cloned memory operation can exit before an overwrite that justified
             // deferring a width store at an original forward edge.
-            self.flush_lb_edge(defer.get(se.k).copied().unwrap_or(0));
+            self.flush_lb_edge(guards.map_or(0, |g| g.defer[se.k]));
             self.xstore(se.xd);
             self.flush_ymm_dirty_mask(se.ymm_dirty_pending);
             self.flush_x87_top_for_exit(se.x87_top_known, se.x87_top_dirty, se.x87_sw_top_dirty);

@@ -82,7 +82,12 @@ fn pure(op: &FastOp) -> bool {
 fn guarded_memory(op: &FastOp) -> bool {
     matches!(
         op.kind,
-        fast::K_MOV_RM | fast::K_MOVZX_RM | fast::K_MOVSX_RM | fast::K_MOV_MR | fast::K_MOV_MI
+        fast::K_MOV_RM
+            | fast::K_MOVZX_RM
+            | fast::K_MOVSX_RM
+            | fast::K_MOV_MR
+            | fast::K_MOV_MI
+            | fast::K_ALU_RM
     )
 }
 
@@ -112,6 +117,7 @@ fn region_op(op: &FastOp) -> bool {
     }
     match op.kind {
         K_MOV_RM => true,
+        K_ALU_RM => matches!(op.x & 63, A_ADD | A_SUB | A_AND | A_OR | A_XOR),
         K_MOVZX_RM => matches!(op.x & 63, 8 | 16),
         K_MOVSX_RM => matches!(op.x & 63, 8 | 16 | 32),
         _ => false,
@@ -129,6 +135,9 @@ fn region_op(op: &FastOp) -> bool {
 pub(super) struct GuardPlan {
     pub(super) defer: [u16; BLK_MAX_INSNS],
     pub(super) starts: u32,
+    /// Initially the standalone live-out set at each removed jump. After
+    /// finish_flags, extra demands at guards and any unavoidable edge stores.
+    pub(super) flags: [u8; BLK_MAX_INSNS],
     materialized: u16,
     current: u16,
 }
@@ -137,6 +146,7 @@ impl GuardPlan {
     fn enter(&mut self, p: &Prep, q: &Prep, first: bool) {
         const { assert!(BLK_MAX_INSNS <= u32::BITS as usize) }
         self.starts |= 1 << p.k;
+        self.flags[p.k - 1] = p.live_out;
         let write = |op: &FastOp| {
             if writes(op) {
                 1u16 << op.r0
@@ -158,6 +168,38 @@ impl GuardPlan {
                 self.defer[p.k + i] = kill & !(self.materialized | self.current);
             }
             self.current |= write(op);
+        }
+    }
+
+    /// A later block can kill flags the standalone emitter had already
+    /// published. Keep those values available to intervening side exits.
+    /// Where the value reaches the last guard, only its cold exit needs a
+    /// store. Otherwise preserve the original publication before clobbering.
+    fn finish_flags(&mut self, p: &Prep) {
+        let mut standalone = p.live_out;
+        let mut last_guard: Option<usize> = None;
+        let mut clobbered = 0;
+        for k in (0..p.k).rev() {
+            let op = &p.ops[k];
+            if (self.starts >> 1) & (1 << k) != 0 {
+                debug_assert_eq!(op.kind, fast::K_NOP);
+                standalone = self.flags[k];
+                self.flags[k] = 0;
+                if let Some(last) = last_guard {
+                    self.flags[last] |= standalone & !clobbered;
+                    self.flags[k] = standalone & clobbered;
+                }
+            }
+            let (read, kill) = op_flags(op);
+            standalone = (standalone & !kill) | read;
+            if last_guard.is_some() {
+                clobbered |= kill;
+            }
+            if guarded_memory(op) {
+                // A memory ALU instruction guards before defining flags.
+                self.flags[k] |= standalone;
+                last_guard.get_or_insert(k);
+            }
         }
     }
 }
@@ -248,7 +290,12 @@ unsafe fn join(
         candidate.edge = q.edge;
         candidate.live_out = q.live_out;
         let mut delta = OptStats::default();
-        simplify_runs(&mut candidate, &mut delta);
+        // A future successor may introduce a guard after flags have been
+        // clobbered. Keep the values published at every original jump until
+        // the final guard locations are known.
+        let mut published = guards.flags;
+        published[p.k - 1] = p.live_out;
+        simplify_runs(&mut candidate, &mut delta, &published);
         // Values from a predecessor can prove the next conditional even if
         // the independently compiled entry still needs both successors.
         unsafe { fold_branch(bc, &mut candidate, &mut delta) };
@@ -293,6 +340,11 @@ unsafe fn join(
         }
     });
     stats.regions = u8::from(stats.joins != 0);
+    if stats.joins != 0 {
+        guards.finish_flags(p);
+        // Drop provisional demands that no guard can observe.
+        simplify_runs(p, stats, &guards.flags);
+    }
 }
 
 fn mask(w: u8) -> u64 {
@@ -325,7 +377,7 @@ fn writes(op: &FastOp) -> bool {
             | K_MOV_RM
             | K_MOVZX_RM
             | K_MOVSX_RM
-    ) || (matches!(op.kind, K_ALU_RR | K_ALU_RI) && !matches!(op.x & 63, A_CMP | A_TEST))
+    ) || (matches!(op.kind, K_ALU_RR | K_ALU_RI | K_ALU_RM) && !matches!(op.x & 63, A_CMP | A_TEST))
 }
 
 fn inputs(op: &FastOp) -> u16 {
@@ -346,7 +398,13 @@ fn inputs(op: &FastOp) -> u16 {
 /// path can define a loaded value or publish a store. Neither
 /// backward pass may elide a definition visible on the guard's side exit.
 /// A 32-bit write zeroes the high half, so even MOV r32,r32 cannot just disappear.
-fn simplify(ops: &mut [FastOp], wr: &mut [u16], mut live: u8, stats: &mut OptStats<u8>) {
+fn simplify(
+    ops: &mut [FastOp],
+    wr: &mut [u16],
+    mut live: u8,
+    stats: &mut OptStats<u8>,
+    published: &[u8],
+) {
     use fast::*;
     if ops.len() < 2 {
         return;
@@ -355,6 +413,10 @@ fn simplify(ops: &mut [FastOp], wr: &mut [u16], mut live: u8, stats: &mut OptSta
     for (i, op) in ops.iter().enumerate().rev() {
         if guarded_memory(op) {
             live = FALL;
+            continue;
+        }
+        if op.kind == K_NOP {
+            live |= published.get(i).copied().unwrap_or(0);
             continue;
         }
         let (reads, kills) = op_flags(op);
@@ -409,7 +471,7 @@ fn simplify(ops: &mut [FastOp], wr: &mut [u16], mut live: u8, stats: &mut OptSta
     }
 }
 
-fn simplify_runs(p: &mut Prep, stats: &mut OptStats<u8>) {
+fn simplify_runs(p: &mut Prep, stats: &mut OptStats<u8>, published: &[u8]) {
     let mut start = 0;
     for i in 0..=p.k {
         if i == p.k || !region_op(&p.ops[i]) {
@@ -424,7 +486,13 @@ fn simplify_runs(p: &mut Prep, stats: &mut OptStats<u8>) {
             } else {
                 FALL
             };
-            simplify(&mut p.ops[start..i], &mut p.wr[start..i], live, stats);
+            simplify(
+                &mut p.ops[start..i],
+                &mut p.wr[start..i],
+                live,
+                stats,
+                published.get(start..i).unwrap_or_default(),
+            );
             start = i + 1;
         }
     }
@@ -476,7 +544,7 @@ pub(super) unsafe fn optimize(
     guards: &mut GuardPlan,
 ) -> OptStats<u8> {
     let mut stats = OptStats::default();
-    simplify_runs(p, &mut stats);
+    simplify_runs(p, &mut stats, &[]);
     // SAFETY: both passes borrow the caller's cache sequentially. Any
     // references into the decode arena are copied before the next lookup.
     unsafe {
@@ -506,7 +574,8 @@ mod tests {
         let mut bytes = [0u8; 24];
         let mut guards = 0;
         let mut stores = 0;
-        for trial in 0..65536 {
+        let mut arithmetic_reads = 0;
+        for trial in 0..81920 {
             let mut a = Cpu::new_zeroed();
             let mut b = Cpu::new_zeroed();
             for i in 0..16 {
@@ -529,12 +598,13 @@ mod tests {
                 let kinds = [
                     K_MOV_RI, K_MOV_RR, K_ALU_RR, K_ALU_RI, K_MOV_RI, K_MOVSX_RR, K_MOVZX_RR,
                     K_LEA, K_MOV_RI, K_SHIFT_RI, K_NEG_R, K_NOT_R, K_BSWAP_R, K_MOV_RM, K_MOVZX_RM,
-                    K_MOVSX_RM, K_MOV_MR, K_MOV_MI,
+                    K_MOVSX_RM, K_MOV_MR, K_MOV_MI, K_ALU_RM,
                 ];
                 let limit = match trial {
                     0..4096 => 4,
-                    4096..32768 => kinds.len() - 5,
-                    32768..49152 => kinds.len() - 2,
+                    4096..32768 => kinds.len() - 6,
+                    32768..49152 => kinds.len() - 3,
+                    49152..65536 => kinds.len() - 1,
                     _ => kinds.len(),
                 };
                 op.kind = kinds[next() as usize % limit];
@@ -544,6 +614,10 @@ mod tests {
                     [(next() % 6) as usize]
                     & mask(op.w);
                 match op.kind {
+                    K_ALU_RM => {
+                        op.x = [A_ADD, A_SUB, A_AND, A_OR, A_XOR][next() as usize % 5];
+                        arithmetic_reads += 1;
+                    }
                     K_MOV_MR | K_MOV_MI => op.w = [8, 16, 32, 64][next() as usize & 3],
                     K_MOVZX_RR | K_MOVZX_RM => op.x = [8, 16][next() as usize & 1],
                     K_MOVSX_RR | K_MOVSX_RM => op.x = [8, 16, 32][next() as usize % 3],
@@ -570,7 +644,7 @@ mod tests {
             let mut original = [FastOp::default(); BLK_MAX_INSNS];
             original[..n].copy_from_slice(ops);
             let mut delta = OptStats::default();
-            simplify(ops, &mut [0; BLK_MAX_INSNS], FALL, &mut delta);
+            simplify(ops, &mut [0; BLK_MAX_INSNS], FALL, &mut delta, &[]);
             stats.add(delta);
             let mut values = facts::Values::new();
             let same = |a: &Cpu, b: &Cpu, slot: usize| {
@@ -617,6 +691,7 @@ mod tests {
         }
         assert!(guards > 48_000, "{guards}");
         assert!(stores > 16_000, "{stores}");
+        assert!(arithmetic_reads > 12_000, "{arithmetic_reads}");
         assert!(stats.folded > 1000 && stats.removed > 1000, "{stats:?}");
     }
 
@@ -899,6 +974,8 @@ mod tests {
             &[0x8b, 0x01][..],   // mov eax,[rcx]
             &[0x0f, 0xb6, 0x01], // movzx eax,byte [rcx]
             &[0x48, 0x63, 0x01], // movsxd rax,dword [rcx]
+            &[0x03, 0x01],       // add eax,[rcx]
+            &[0x48, 0x33, 0x01], // xor rax,[rcx]
         ] {
             let mut code = vec![0xb8, 42, 0, 0, 0];
             code.extend(load);
@@ -921,6 +998,9 @@ mod tests {
         }
         for op in [
             &[0x01, 0x01][..],   // memory read-modify-write
+            &[0x13, 0x01],       // adc eax,[rcx]
+            &[0x3b, 0x01],       // cmp eax,[rcx]
+            &[0x66, 0x03, 1],    // partial add ax,[rcx]
             &[0x65, 0x89, 0x01], // GS store
             &[0x67, 0x89, 0x01], // store with address override
             &[0x8b, 0x21],       // mov esp,[rcx]
@@ -1065,6 +1145,18 @@ mod tests {
             ),
             // A reload must still observe intervening writes by other threads.
             (&[0x89, 2, 0x8b, 0x1a, 0x39, 0xd8], 0x74, None),
+            // AND can only clear bits and OR can only set them.
+            (
+                &[0xb8, 7, 0, 0, 0, 0x23, 2, 0x83, 0xf8, 8],
+                0x72,
+                Some(true),
+            ),
+            (
+                &[0xb8, 8, 0, 0, 0, 0x0b, 2, 0x83, 0xf8, 8],
+                0x72,
+                Some(false),
+            ),
+            (&[0xb8, 8, 0, 0, 0, 0x03, 2, 0x83, 0xf8, 8], 0x72, None),
         ] {
             let mut code = body.to_vec();
             code.extend([cc, 1, 0xc3, 0xc3]);

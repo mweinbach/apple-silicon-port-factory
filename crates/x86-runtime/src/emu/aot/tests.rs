@@ -5235,14 +5235,14 @@ fn aot_layout_rebases_hot_entries_retains_fallbacks_and_replays() {
         base as u64,
         0x1000,
         0x1000,
-        0x1000,
+        0x50,
         0x2000,
         0x1000,
         None,
         None,
     );
-    // Interleave two paths. Read through a memory ALU op so this exercises
-    // the layout linker even when simple load blocks qualify for cloning.
+    // Interleave two paths. The small text extent leaves too little room
+    // for speculative decoding, so this isolates layout from tail cloning.
     // Both final jumps leave the batch. An independently callable middle
     // block and an unaligned read exercise the layout and conservative loads.
     for (off, bytes) in [

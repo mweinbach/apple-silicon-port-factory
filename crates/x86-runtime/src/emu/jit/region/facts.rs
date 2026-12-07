@@ -178,6 +178,13 @@ impl Values {
             // the upper zero bits of the completed load are predictable.
             K_MOV_RM | K_MOVSX_RM => fresh(Bits::UNKNOWN),
             K_MOVZX_RM => fresh(Bits::UNKNOWN.restrict((1 << (op.x & 63)) - 1)),
+            // The right-hand operand is a new, unconstrained value. A mask
+            // on the left may still constrain the result after the guard.
+            K_ALU_RM => fresh(match op.x & 63 {
+                A_AND => a.bits.and(Bits::UNKNOWN),
+                A_OR => a.bits.or(Bits::UNKNOWN),
+                _ => Bits::UNKNOWN,
+            }),
             K_MOV_RI => constant(op.imm),
             K_MOV_RR => self.get(op.r1),
             K_MOVZX_RR => self.get(op.r1).narrow((1 << (op.x & 63)) - 1),
