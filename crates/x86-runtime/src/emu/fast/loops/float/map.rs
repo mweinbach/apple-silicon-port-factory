@@ -4,6 +4,7 @@
 
 use super::*;
 use Value::{Entry, Read};
+mod last;
 
 #[derive(Clone, Copy)]
 enum Transform {
@@ -131,6 +132,7 @@ pub(super) struct Map {
     b: Option<Row>,
     out: Row,
     transform: Transform,
+    last: last::Last,
 }
 
 impl Map {
@@ -157,10 +159,15 @@ impl Map {
             },
             out: Row::new(&dst, bytes)?,
             transform,
+            last: last::Last::new(t),
         })
     }
 
-    pub(super) unsafe fn run(&self, cpu: &Cpu, n: u32) -> bool {
+    pub(super) fn heap_bytes(&self) -> usize {
+        self.last.heap_bytes()
+    }
+
+    pub(super) unsafe fn run(&self, cpu: &mut Cpu, n: u32) -> bool {
         let bytes = self.lanes.bytes();
         if bytes == 16 && !mem::tso_vec() {
             return false;
@@ -177,7 +184,7 @@ impl Map {
         } else {
             None
         };
-        if n > 1 {
+        {
             let rows = Rows {
                 a,
                 b,
@@ -187,10 +194,10 @@ impl Map {
             };
             unsafe {
                 match self.lanes {
-                    Lanes::Ss => rows.apply::<f32>(cpu, self.transform),
-                    Lanes::Sd => rows.apply::<f64>(cpu, self.transform),
-                    Lanes::Ps => rows.apply::<Packed<false>>(cpu, self.transform),
-                    Lanes::Pd => rows.apply::<Packed<true>>(cpu, self.transform),
+                    Lanes::Ss => rows.run::<f32>(cpu, self),
+                    Lanes::Sd => rows.run::<f64>(cpu, self),
+                    Lanes::Ps => rows.run::<Packed<false>>(cpu, self),
+                    Lanes::Pd => rows.run::<Packed<true>>(cpu, self),
                 }
             }
         }
@@ -207,6 +214,14 @@ struct Rows {
 }
 
 impl Rows {
+    #[inline(always)]
+    unsafe fn run<T: Element>(&self, cpu: &mut Cpu, map: &Map) {
+        if self.n != 0 {
+            unsafe { self.apply::<T>(cpu, map.transform) };
+        }
+        unsafe { map.last.publish::<T>(cpu, self) };
+    }
+
     #[inline(never)]
     unsafe fn apply<T: Element>(&self, cpu: &Cpu, transform: Transform) {
         let k = |r: u8| T::unpack(cpu.xmm[usize::from(r)]);

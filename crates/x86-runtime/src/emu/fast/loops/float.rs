@@ -3,9 +3,9 @@
 //! loop-carried value or store. A copy can rename a value, but arithmetic
 //! cannot be dropped, commuted, contracted or reassociated.
 //!
-//! Finish on the original FastOps, once, for the last iteration. This is
-//! also where we publish temporary registers and the effects of VEX writes
-//! on upper lanes. The optimized iterations never read those temporaries.
+//! Publish the temporary registers and effects of VEX writes once. Maps
+//! keep the final row's numbered results. Reductions use the original
+//! FastOps for one final iteration.
 
 use super::control::{Cursor, Step};
 use super::transfer::{Cursors, Range, Stream};
@@ -109,6 +109,7 @@ struct Trace {
     regs: [Value; 16],
     incoming: u16,
     written: u16,
+    clear: u16,
 }
 
 impl Trace {
@@ -133,6 +134,7 @@ impl Trace {
             regs: core::array::from_fn(|i| Value::Entry(i as u8)),
             incoming: 0,
             written: 0,
+            clear: 0,
         };
         let mut advanced = 0;
         for op in ops {
@@ -200,6 +202,9 @@ impl Trace {
             };
             trace.regs[usize::from(op.r0)] = value;
             trace.written |= 1 << op.r0;
+            if op.w & 3 == VM_V128 {
+                trace.clear |= 1 << op.r0;
+            }
         }
         (!trace.reads.is_empty()).then_some(trace)
     }
@@ -288,11 +293,10 @@ pub(super) struct Float(Box<Plan>);
 struct Plan {
     control: Control,
     computation: Computation,
-    tail: Box<[FastOp]>,
 }
 
 enum Computation {
-    Reduction(reduce::Reduction),
+    Reduction(reduce::Reduction, Box<[FastOp]>),
     Map(map::Map),
 }
 
@@ -304,19 +308,22 @@ impl Float {
         let (control, ops) = Control::split(body, cc)?;
         let trace = Trace::lower(control, ops)?;
         let computation = if trace.stores.is_empty() {
-            Computation::Reduction(reduce::Reduction::prove(&trace)?)
+            Computation::Reduction(reduce::Reduction::prove(&trace)?, body.into())
         } else {
             Computation::Map(map::Map::prove(&trace)?)
         };
         Some(Self(Box::new(Plan {
             control,
             computation,
-            tail: body.into(),
         })))
     }
 
     pub(super) fn heap_bytes(&self) -> usize {
-        core::mem::size_of::<Plan>() + core::mem::size_of_val(&*self.0.tail)
+        core::mem::size_of::<Plan>()
+            + match &self.0.computation {
+                Computation::Reduction(_, tail) => core::mem::size_of_val(&**tail),
+                Computation::Map(map) => map.heap_bytes(),
+            }
     }
 
     pub(super) unsafe fn run(&self, cpu: &mut Cpu, limit: u32) -> u32 {
@@ -325,19 +332,23 @@ impl Float {
         if n == 0 || crate::emu::denorm::software_mode(cpu.jx.mxcsr) {
             return 0;
         }
-        // Include the last iteration in the numeric span proof. Its reads
-        // and stores happen only in the ordinary interpreter below.
-        let ok = match &plan.computation {
-            Computation::Reduction(reduction) => unsafe { reduction.run(cpu, n) },
-            Computation::Map(map) => unsafe { map.run(cpu, n) },
+        let (reduction, tail) = match &plan.computation {
+            Computation::Reduction(reduction, tail) => (reduction, tail),
+            Computation::Map(map) => {
+                if !unsafe { map.run(cpu, n) } {
+                    return 0;
+                }
+                plan.control.finish(cpu, n);
+                return n;
+            }
         };
-        if !ok {
+        if !unsafe { reduction.run(cpu, n) } {
             return 0;
         }
         if n > 1 {
             plan.control.finish(cpu, n - 1);
         }
-        for op in &plan.tail {
+        for op in tail {
             let fx = unsafe { exec(cpu, op) };
             debug_assert!(matches!(fx, Fx::Done | Fx::FuseJcc));
         }

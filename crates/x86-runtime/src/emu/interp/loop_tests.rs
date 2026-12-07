@@ -86,6 +86,41 @@ fn compare_bursts(ip: u64, initial: &Cpu, max: u32, mut bytes: Option<&mut [u8]>
 }
 
 #[test]
+fn ordered_float_map_and_reduction_resume_through_every_partial_row() {
+    for map in [false, true] {
+        let ip = guest(|a| {
+            let mut top = a.create_label();
+            a.set_label(&mut top).unwrap();
+            if map {
+                a.vmovups(xmm5, xmmword_ptr(rcx)).unwrap();
+                a.movups(xmm6, xmmword_ptr(rcx + 16)).unwrap();
+                a.mulps(xmm5, xmm1).unwrap();
+                a.vmulps(xmm6, xmm6, xmm1).unwrap();
+                a.movups(xmmword_ptr(rcx + 3), xmm5).unwrap();
+                a.movups(xmmword_ptr(rcx + 19), xmm6).unwrap();
+            } else {
+                a.vmovss(xmm2, dword_ptr(rcx)).unwrap();
+                a.mulss(xmm2, xmm2).unwrap();
+                a.vaddss(xmm0, xmm0, xmm2).unwrap();
+            }
+            a.add(rcx, 32).unwrap();
+            a.sub(rdx, 1).unwrap();
+            a.jne(top).unwrap();
+        });
+        let mut bytes: [u8; 448] = core::array::from_fn(|i| (i * 129 + i / 8) as u8);
+        let mut cpu = Cpu::new_zeroed();
+        cpu.gpr[1] = bytes.as_mut_ptr() as u64 + 1;
+        cpu.gpr[2] = 11;
+        cpu.xmm[0] = 0xbeef_f00d_aaa5_0000_3f80_0000;
+        cpu.xmm[1] = 0xbf80_0001_7f81_23ab_0080_0000_3f01_2345;
+        cpu.ymm_hi = [u128::MAX; 16];
+        cpu.jx.ymm_dirty = u16::MAX;
+        cpu.jx.lb_on = 1;
+        compare_budgets(ip, &cpu, 112, Some(&mut bytes));
+    }
+}
+
+#[test]
 fn vector_register_prefix_preserves_flags_and_resumes_at_every_cut() {
     let ip = guest(|a| {
         let mut top = a.create_label();
