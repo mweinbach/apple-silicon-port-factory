@@ -970,7 +970,7 @@ impl Tr<'_> {
             self.pf = se.pf;
             let need = self.live[se.k];
             self.flush_flags(need);
-            // A cloned load can exit before an overwrite that justified
+            // A cloned memory operation can exit before an overwrite that justified
             // deferring a width store at an original forward edge.
             self.flush_lb_edge(defer.get(se.k).copied().unwrap_or(0));
             self.xstore(se.xd);

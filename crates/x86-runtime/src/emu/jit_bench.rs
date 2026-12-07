@@ -1156,15 +1156,19 @@ fn joined_aot_load_facts_keep_the_success_and_fault_paths_distinct() {
     }
 }
 
-// Two loads into the same register. The first value is dead on success,
-// but the first read must still occur, and the second guard can expose it.
+// Two ordered accesses separated by an original block boundary. The
+// second may overwrite the first load's result or observe a prior store.
 fn loaded_region(light: bool, lazy: bool) -> ([u64; 4], aot::VerifyAotBatch, aot::VerifyAotBatch) {
-    let bytes = [
+    memory_region(light, lazy, [0x45, 0x8b, 0x08]) // mov r9d,[r8]
+}
+
+fn memory_region(light: bool, lazy: bool, first: [u8; 3]) -> ([u64; 4], aot::VerifyAotBatch, aot::VerifyAotBatch) {
+    let mut bytes = [
         0xba, 12, 0, 0, 0,    // mov edx, 12
         0x83, 0xc2, 9,         // add edx, 9
         0x01, 0xd0,            // add eax, edx
         0xeb, 1, 0xcc,         // jmp first / int3
-        0x45, 0x8b, 0x08,      // first: mov r9d, [r8]
+        0, 0, 0,              // first: supplied register/memory instruction
         0xeb, 1, 0xcc,         // jmp second / int3
         0x45, 0x0f, 0xb6, 0x0b,// second: movzx r9d, byte [r11]
         0xeb, 1, 0xcc,         // jmp tail / int3
@@ -1173,6 +1177,7 @@ fn loaded_region(light: bool, lazy: bool) -> ([u64; 4], aot::VerifyAotBatch, aot
         0x83, 0xe9, 1,         // sub ecx, 1
         0x75, 0xdc, 0xcc,      // jne entry / int3
     ];
+    bytes[13..16].copy_from_slice(&first);
     let ptr = arena_alloc(0x1000, 64);
     unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len()) };
     let ip = ptr as u64;
@@ -1190,6 +1195,64 @@ fn loaded_region(light: bool, lazy: bool) -> ([u64; 4], aot::VerifyAotBatch, aot
         batch
     };
     (ips, build(false), build(true))
+}
+
+#[test]
+fn joined_aot_ordered_stores_keep_aliases_and_stop_at_the_faulting_guard() {
+    const VALUE: u64 = 0xfeed_1234_5678_90ab;
+    let mut data = [0xa5u8; 32];
+    let mut bc = Box::new(BlockCache::new());
+    let mut cache = jit::JitCache::new();
+    for (store, bytes) in [
+        ([0x45, 0x88, 0x08], 1), // mov [r8], r9b
+        ([0x45, 0x89, 0x08], 4), // mov [r8], r9d
+        ([0x4d, 0x89, 0x08], 8), // mov [r8], r9
+    ] {
+        for (light, lazy) in [(false, false), (false, true), (true, false), (true, true)] {
+            let (ips, baseline, optimized) = memory_region(light, lazy, store);
+            for (entry, &start) in ips.iter().enumerate() {
+                for skew in [0, 1, 15] {
+                    for index in [0, 3, 7] {
+                        for failed in [None, Some(1), Some(2)] {
+                            let mut run = |batch: &aot::VerifyAotBatch, budget| {
+                                let (enter, code) = batch.block_entry(start).unwrap();
+                                let mut cpu = Cpu::new_zeroed();
+                                data.fill(0xa5);
+                                let base = data.as_mut_ptr() as u64 + skew as u64;
+                                cpu.rip = start;
+                                cpu.gpr[1] = 1;
+                                cpu.gpr[2] = 21;
+                                cpu.gpr[8] = if failed == Some(1) { 3 } else { base };
+                                cpu.gpr[9] = VALUE;
+                                cpu.gpr[11] = if failed == Some(2) { 5 } else { base + index as u64 };
+                                cpu.last_bits = [8; 16];
+                                cpu.jx.lb_on = 1;
+                                let result = unsafe {
+                                    cache.run_code_for_verify(&mut cpu, &mut *bc, Some(enter), code, budget)
+                                };
+                                (result, cpu.rip, cpu.gpr, cpu.rflags(), cpu.last_bits, data)
+                            };
+                            for budget in 0..=13 {
+                                let actual = run(&optimized, budget);
+                                assert_eq!(actual, run(&baseline, budget),
+                                    "store={bytes} skew={skew} index={index} entry={entry} failed={failed:?} light={light} lazy={lazy} budget={budget}");
+                                let mut expected = [0xa5u8; 32];
+                                if entry <= 1 && failed != Some(1) {
+                                    expected[skew..skew + bytes].copy_from_slice(&VALUE.to_le_bytes()[..bytes]);
+                                }
+                                assert_eq!(actual.5, expected);
+                                if let Some(slot) = failed.filter(|&slot| entry <= slot) {
+                                    assert_eq!((actual.0.0, actual.1, actual.2[9]), (jit::EXIT_SIDE, ips[slot], VALUE));
+                                } else if entry <= 2 {
+                                    assert_eq!(actual.2[9], u64::from(expected[skew + index]));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[test]

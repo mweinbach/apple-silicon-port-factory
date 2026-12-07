@@ -1488,7 +1488,7 @@ impl ReferenceTail {
 
 /// Follow the original direct edges selected by the generic CPU, including any
 /// conditions proved by the optimizer. Only the slot count comes from AOT.
-/// None means this input would read outside the verifier sandbox in a successor.
+/// None means this input would access memory outside the sandbox in a successor.
 /// A divergent edge, failed decode or unsupported instruction remains an error.
 unsafe fn reference_tail(
     bc: *mut BlockCache,
@@ -1895,23 +1895,25 @@ fn verify_with_frozen_clock(pe: &MappedPe, cfg: &VerifyConfig) -> Result<BinaryV
                         super::apply_guest_mxcsr_hw(init_cpu.jx.mxcsr);
                         super::x87::x87_reset();
                         super::avx512::avx512_restore(init_avx512);
-                        unsafe { sb.load_snapshot() };
-                        // Joined regions can also read memory. No memory writes,
-                        // SIMD, FP or x87 changes occur in the tail.
-                        let mut reference;
-                        let (aot_ref, aot_mask) = if aot_count != prep.k {
-                            reference = clone_cpu(&gen_cpu);
+                        let mut aot_ref = gen_cpu;
+                        let mut aot_mem = gen_mem;
+                        let aot_mask = if aot_count != prep.k {
+                            // Continue from the generic predecessor, including any stores.
+                            // The native run below must start from the original snapshot.
+                            unsafe { core::ptr::copy_nonoverlapping(aot_mem.as_ptr(), sb.ptr, SANDBOX_SIZE) };
                             let Some(tail) = unsafe {
-                                reference_tail(bcp, &text, prep.term, prep.k, aot_count, &mut reference,
+                                reference_tail(bcp, &text, prep.term, prep.k, aot_count, &mut aot_ref,
                                     |cpu, ins| step_generic_one(cpu, ins, &sb, pe, &mut factory))
                             }? else {
                                 rep.aot_region_skipped_mem += 1;
                                 continue;
                             };
-                            (&reference, tail.flag_mask(reference.rip))
+                            aot_mem.copy_from_slice(unsafe { sb.slice() });
+                            tail.flag_mask(aot_ref.rip)
                         } else {
-                            (&gen_cpu, jit_flag_mask)
+                            jit_flag_mask
                         };
+                        unsafe { sb.load_snapshot() };
                         let mut acpu = clone_cpu(&init_cpu);
                         let run_res = unsafe { run_guarded(|| jit_cache.run_code_for_verify(&mut acpu, bcp, Some(enter), code, 256)) };
                         match run_res {
@@ -1930,9 +1932,9 @@ fn verify_with_frozen_clock(pe: &MappedPe, cfg: &VerifyConfig) -> Result<BinaryV
                                         merge_diff(
                                             compare_states(
                                                 &acpu,
-                                                aot_ref,
+                                                &aot_ref,
                                                 &amem,
-                                                &gen_mem,
+                                                &aot_mem,
                                                 aot_mask,
                                                 has_approx,
                                                 cfg.strict_nan_payload,
@@ -2359,11 +2361,16 @@ mod tests {
     }
 
     #[test]
-    fn verify_unsafe_successor_reads_do_not_discard_the_whole_module() {
+    fn verify_unsafe_successor_accesses_do_not_discard_the_whole_module() {
+        check_unsafe_successor(0x8b);
+        check_unsafe_successor(0x89);
+    }
+
+    fn check_unsafe_successor(opcode: u8) {
         let code = [
             0xb9, 1, 0, 0, 0, // mov ecx,1
             0xeb, 1, 0xcc, // jmp next
-            0x8b, 1, // mov eax,[rcx] (unsafe only when reached through the first block)
+            opcode, 1, // MOV between eax and [rcx], unsafe only from the first block
             0xeb, 1, 0xcc, // jmp last
             0xc3,
         ];
@@ -2384,6 +2391,37 @@ mod tests {
         assert_eq!(rep.aot_region_skipped_mem, 3 * joined, "{rep:?}");
         assert_eq!(rep.linked_region_skipped_mem, joined, "{rep:?}");
         assert_eq!(rep.total_critical_mismatches(), 0, "{rep:?}");
+        assert!(rep.linked_traces_tested > 0, "{rep:?}");
+    }
+
+    #[test]
+    fn verify_ordered_aliases_in_joined_aot_and_independent_store_entries() {
+        let code = [
+            0x41, 0xb9, 0xa5, 0xb6, 0, 0,       // mov r9d,0xb6a5
+            0xeb, 1, 0xcc,
+            0x66, 0x45, 0x89, 0x48, 1,          // mov [r8+1],r9w
+            0xeb, 1, 0xcc,
+            0x41, 0x0f, 0xb6, 0x58, 2,          // movzx ebx,byte [r8+2]
+            0xeb, 1, 0xcc,
+            0x41, 0xc7, 0x40, 1, 1, 2, 3, 4,   // mov dword [r8+1],0x04030201
+            0xeb, 1, 0xcc, 0xc3,
+        ];
+        let mapped = MappedPe::from_bytes("stores.dll", &synth_pe(&code)).unwrap();
+        let cfg = VerifyConfig {
+            trials: 16, threads: 1,
+            rva_filter: Some((0x1000, 0x1000 + code.len() as u32)),
+            ..VerifyConfig::default()
+        };
+        jit::test_set_knobs(jit::TestKnobs { aot_opt: Some(true), ..jit::TestKnobs::NONE });
+        let result = verify_mapped_pe(&mapped, &cfg);
+        jit::test_set_knobs(jit::TestKnobs::NONE);
+        let rep = result.unwrap();
+        assert_eq!(rep.blocks_tested, 5, "{rep:?}");
+        assert_eq!(rep.trials_executed, 80, "{rep:?}");
+        assert_eq!(rep.total_critical_mismatches(), 0, "{rep:?}");
+        assert_eq!(rep.aot_region_trials, 48 * usize::from(jit::budget_backedge_enabled()), "{rep:?}");
+        assert_eq!(rep.aot_region_skipped_mem, 0);
+        assert_eq!(rep.linked_region_skipped_mem, 0);
         assert!(rep.linked_traces_tested > 0, "{rep:?}");
     }
 
