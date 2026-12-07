@@ -829,3 +829,77 @@ fn misaligned_acquires_cover_every_granule_position_and_feature_fallback() {
         scalar_reductions_keep_partial_writes_and_final_flags,
     );
 }
+
+#[test]
+fn running_sums_follow_the_live_value_through_alternating_registers() {
+    for width in [32, 64] {
+        for bits in [8, 16, 32, 64] {
+            for rename in [false, true] {
+                let ops = assemble(|a| {
+                    let mut top = a.create_label();
+                    a.set_label(&mut top).unwrap();
+                    let mut previous = 0;
+                    for (i, temp) in [1, 2, 3, if rename { 0 } else { 2 }]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        let small = [r8d, r9d, r10d, r11d];
+                        let large = [r8, r9, r10, r11];
+                        let p = rcx + rdx + (i as i32 * bits / 8);
+                        match bits {
+                            8 => a.movzx(small[temp], byte_ptr(p)),
+                            16 => a.movzx(large[temp], word_ptr(p)),
+                            32 => a.mov(small[temp], dword_ptr(p)),
+                            _ => a.mov(large[temp], qword_ptr(p)),
+                        }
+                        .unwrap();
+                        let (l, r) = if rename {
+                            (temp, previous)
+                        } else {
+                            (previous, temp)
+                        };
+                        if width == 64 {
+                            a.add(large[l], large[r]).unwrap();
+                            a.add(rax, large[l]).unwrap();
+                        } else {
+                            a.add(small[l], small[r]).unwrap();
+                            a.add(eax, small[l]).unwrap();
+                        }
+                        previous = l;
+                    }
+                    a.add(rdx, bits / 2).unwrap();
+                    a.cmp(rdx, bits / 2 * 27).unwrap();
+                    a.jne(top).unwrap();
+                });
+                assert!(matches!(Kernel::compile(&ops), Some(Kernel::Aggregate(_))));
+                let mut data = buffer::<1024>();
+                for skew in 0..8 {
+                    let mut cpu = input();
+                    cpu.gpr[1] = data.as_ptr() as u64 + skew;
+                    cpu.gpr[2] = 0;
+                    cpu.gpr[8] = u64::MAX - 65;
+                    cpu.gpr[0] = u64::MAX - 97;
+                    for limit in [1, 2, 10, 26, 27, 28] {
+                        compare(&ops, &cpu, limit, &mut data);
+                    }
+                }
+                for change in 0..7 {
+                    let mut bad = ops.clone();
+                    match change {
+                        0 => bad[0].r0 = 1,
+                        1 => bad[3].r0 = 2,
+                        2 => bad[2].r0 = 8,
+                        3 => bad[6].disp += 1,
+                        4 => bad[4].x = A_SUB,
+                        5 => bad[10].r1 = 5,
+                        _ => bad[7].w = 16,
+                    }
+                    assert!(
+                        !matches!(Kernel::compile(&bad), Some(Kernel::Aggregate(_))),
+                        "{change}"
+                    );
+                }
+            }
+        }
+    }
+}

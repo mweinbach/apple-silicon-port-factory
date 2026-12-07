@@ -231,7 +231,7 @@ kernels! {
     Predicate(predicate::Predicate) => PREDICATE("predicate");
     Runs(predicate::Runs) => RUNS("runs");
     Product(product::Product) => PRODUCT("product") heap;
-    Aggregate(aggregate::Aggregate) => AGGREGATE("aggregate");
+    Aggregate(aggregate::Aggregate) => AGGREGATE("aggregate") heap;
     Poll(scan::Poll) => POLL("poll");
     Advance(control::Advance) => ADVANCE("advance");
     Records(records::Records) => RECORDS("records") heap;

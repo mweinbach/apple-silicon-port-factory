@@ -1,6 +1,6 @@
 //! A stream feeding either two dependent running sums or a conditional
-//! minimum/maximum. All writes are to two known registers, neither of
-//! which may influence addressing or the trip count.
+//! minimum/maximum. The two live registers and their renamed temporaries
+//! must be independent of addressing and the trip count.
 
 use super::control::{Step, Stop};
 use super::*;
@@ -93,12 +93,19 @@ impl Lane {
     }
 }
 
+struct Write {
+    load: u8,
+    width: u8,
+    sum: u8,
+}
+
 pub(super) struct Aggregate {
     addr: Address,
     step: Step,
     stop: Stop,
     lane: Lane,
     unroll: u32,
+    writes: Box<[Write]>,
 }
 
 impl Aggregate {
@@ -113,8 +120,14 @@ impl Aggregate {
         };
         let step = Step::parse(update)?;
         let stop = Stop::parse(test, cc, step)?;
-        let lane = Lane::parse(ops.get(..group)?)?;
         let addr = Address::new(&ops[0])?;
+        let (lane, writes) = if let Some(lane) = Lane::parse(ops.get(..group)?) {
+            (lane, Box::default())
+        } else if group == 3 {
+            Self::renamed(ops, addr, step, stop)?
+        } else {
+            return None;
+        };
         let size = u64::from(lane.bits / 8);
         let unroll = ops.len() / group;
         if ops.len() % group != 0
@@ -128,7 +141,8 @@ impl Aggregate {
             return None;
         }
         for (i, ops) in ops.chunks_exact(group).enumerate() {
-            if Lane::parse(ops)? != lane || !Address::new(&ops[0])?.follows(&addr, i as u64 * size)
+            if (writes.is_empty() && Lane::parse(ops)? != lane)
+                || !Address::new(&ops[0])?.follows(&addr, i as u64 * size)
             {
                 return None;
             }
@@ -139,7 +153,79 @@ impl Aggregate {
             stop,
             lane,
             unroll: unroll as u32,
+            writes,
         })
+    }
+
+    /// Follow the first sum through register allocation. A load may
+    /// become the new sum or feed the previous sum in place. Require the
+    /// last update to close the recurrence at its original entry register.
+    fn renamed(
+        ops: &[FastOp],
+        addr: Address,
+        step: Step,
+        stop: Stop,
+    ) -> Option<(Lane, Box<[Write]>)> {
+        let [load, add, total, ..] = ops else {
+            return None;
+        };
+        let source = if add.r0 == load.r0 { add.r1 } else { add.r0 };
+        let width = add.w;
+        let dest = total.r0;
+        if !matches!(width, 32 | 64) || !distinct(&[source, dest]) {
+            return None;
+        }
+        let bits = |op: &FastOp| match op.kind {
+            K_MOV_RM if matches!(op.w, 32 | 64) => Some(op.w),
+            K_MOVZX_RM if matches!(op.w, 32 | 64) && matches!(op.x & 63, 8 | 16) => Some(op.x & 63),
+            _ => None,
+        };
+        let input = bits(load)?;
+        let is_add = |op: &FastOp| op.kind == K_ALU_RR && op.w == width && op.x == A_ADD;
+        let mut current = source;
+        let mut writes = Vec::new();
+        for triplet in ops.chunks_exact(3) {
+            let [load, add, sum] = triplet else {
+                unreachable!()
+            };
+            if bits(load)? != input
+                || !distinct(&[load.r0, current, dest])
+                || load.r0 == step.reg
+                || load.r0 == stop.other()
+                || addr.scale(load.r0) != 0
+                || !is_add(add)
+                || !is_add(sum)
+                || !((add.r0 == load.r0 && add.r1 == current)
+                    || (add.r0 == current && add.r1 == load.r0))
+                || sum.r0 != dest
+                || sum.r1 != add.r0
+            {
+                return None;
+            }
+            current = add.r0;
+            writes.push(Write {
+                load: load.r0,
+                width: load.w,
+                sum: current,
+            });
+        }
+        if current != source {
+            return None;
+        }
+        Some((
+            Lane {
+                source,
+                dest,
+                width,
+                bits: input,
+                op: Op::PrefixSum,
+            },
+            writes.into(),
+        ))
+    }
+
+    pub(super) fn heap_bytes(&self) -> usize {
+        core::mem::size_of_val(&*self.writes)
     }
 
     pub(super) unsafe fn run(&self, cpu: &mut Cpu, limit: u32) -> u32 {
@@ -183,7 +269,7 @@ impl Aggregate {
     }
 
     #[inline(always)]
-    fn combine(&self, cpu: &mut Cpu, words: impl Iterator<Item = u64>) {
+    fn combine(&self, cpu: &mut Cpu, mut words: impl ExactSizeIterator<Item = u64>) {
         let Lane {
             source,
             dest,
@@ -198,9 +284,18 @@ impl Aggregate {
                 // truncations to the architectural register writes.
                 let mut sum = cpu.rget(source, width);
                 let mut total = initial;
-                for value in words {
+                let prefix = words.len() - self.writes.len();
+                for value in words.by_ref().take(prefix) {
                     sum = sum.wrapping_add(value);
                     total = total.wrapping_add(sum);
+                }
+                // Retain all outputs of the final unrolled iteration,
+                // including unused load temporaries and their ABI widths.
+                for (write, value) in self.writes.iter().zip(words) {
+                    cpu.rset(write.load, write.width, value);
+                    sum = sum.wrapping_add(value);
+                    total = total.wrapping_add(sum);
+                    cpu.rset(write.sum, width, sum);
                 }
                 cpu.rset(source, width, sum);
                 cpu.rset(dest, width, total);
