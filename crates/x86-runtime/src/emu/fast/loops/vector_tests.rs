@@ -82,6 +82,118 @@ fn vector_copies_preserve_overlap_order_and_architectural_upper_lanes() {
 }
 
 #[test]
+fn copy_uses_recomputed_address_for_exit_and_preserves_each_overlapping_load() {
+    with_upper_state(|mut cpu| {
+        for kind in 0..4 {
+            let ops = assemble(|a| {
+                let mut top = a.create_label();
+                a.set_label(&mut top).unwrap();
+                a.movups(xmm0, xmmword_ptr(r8 + r10)).unwrap();
+                a.movups(xmmword_ptr(rcx + r10), xmm0).unwrap();
+                a.movups(xmm0, xmmword_ptr(r8 + r10 + 16)).unwrap();
+                a.movups(xmmword_ptr(rcx + r10 + 16), xmm0).unwrap();
+                if kind == 0 {
+                    a.lea(r11, ptr(rcx + r10)).unwrap();
+                    a.add(r11, 32).unwrap();
+                } else {
+                    a.lea(r11, ptr(r9 + r10 * 2 - 17)).unwrap();
+                }
+                a.add(r10, 32).unwrap();
+                match kind {
+                    0 => {
+                        a.cmp(r11, rdx).unwrap();
+                        a.jb(top).unwrap();
+                    }
+                    1 => {
+                        a.cmp(rdx, r11).unwrap();
+                        a.jge(top).unwrap();
+                    }
+                    2 => {
+                        a.cmp(r11d, edx).unwrap();
+                        a.jne(top).unwrap();
+                    }
+                    _ => {
+                        a.cmp(r11, rdx).unwrap();
+                        a.jle(top).unwrap();
+                    }
+                }
+            });
+            assert!(matches!(
+                Kernel::compile(&ops),
+                Some(Kernel::VectorTransfer(_))
+            ));
+            for shift in [-19, -1, 0, 1, 16, 23, 439] {
+                let mut data: [u8; 1024] = core::array::from_fn(|i| (i * 71 + i / 5) as u8);
+                cpu.gpr[8] = data.as_mut_ptr() as u64 + 35;
+                cpu.gpr[1] = cpu.gpr[8].wrapping_add_signed(shift);
+                cpu.gpr[9] = if kind == 2 {
+                    0xffff_ffc0
+                } else {
+                    u64::MAX - 230
+                };
+                cpu.gpr[10] = 5;
+                cpu.gpr[11] = 0x7fff_ffff_ffff_ffed; // deliberately unrelated to the exit
+                let (first, stride) = if kind == 0 {
+                    (cpu.gpr[1] + 5 + 32, 32)
+                } else {
+                    (cpu.gpr[9].wrapping_sub(7), 64)
+                };
+                for distance in [-1, 0, 1, stride * 3 - 1, stride * 3, stride * 5 + 1] {
+                    cpu.gpr[2] = first.wrapping_add_signed(distance);
+                    for limit in [0, 1, 2, 4, 9] {
+                        cpu.jx.lb_on = (limit & 1) as u8;
+                        compare(&ops, &cpu, limit, &mut data);
+                    }
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn recomputed_exit_rejects_changed_address_inputs_and_overflow_before_memory() {
+    let ops = assemble(|a| {
+        a.movups(xmmword_ptr(rcx + r10), xmm7).unwrap();
+        a.lea(r11, ptr(r9 + r10 + 32)).unwrap();
+        a.add(r10, 32).unwrap();
+        a.cmp(r11, rdx).unwrap();
+        a.jb(BASE).unwrap();
+    });
+    for (i, bad) in [
+        (0, FastOp { base: 11, ..ops[0] }),
+        (1, FastOp { base: 11, ..ops[1] }),
+        (1, FastOp { index: 9, ..ops[1] }),
+        (1, FastOp { r0: 10, ..ops[1] }),
+        (3, FastOp { r1: 10, ..ops[3] }),
+    ] {
+        let mut altered = ops.clone();
+        altered[i] = bad;
+        assert!(vector::VectorTransfer::compile(&altered[..4], 3).is_none());
+    }
+    let mut data = [0x35u8; 128];
+    let mut cpu = input();
+    cpu.gpr[1] = data.as_mut_ptr() as u64;
+    cpu.gpr[9] = u64::MAX - 7;
+    cpu.gpr[10] = 0;
+    let mut got = cpu.clone();
+    let kernel = Kernel::compile(&ops).unwrap();
+    assert_eq!(unsafe { kernel.run(&mut got, 2) }, 0);
+    same(&got, &cpu);
+    assert_eq!(data, [0x35; 128]);
+
+    // A scalar load must not change an input to the terminal LEA.
+    let scalar = assemble(|a| {
+        a.mov(r9, qword_ptr(r8 + r10)).unwrap();
+        a.mov(qword_ptr(rcx + r10), r9).unwrap();
+        a.lea(r11, ptr(r9 + r10 + 8)).unwrap();
+        a.add(r10, 8).unwrap();
+        a.cmp(r11, rdx).unwrap();
+        a.jb(BASE).unwrap();
+    });
+    assert!(transfer::Transfer::compile(&scalar[..5], 3).is_none());
+}
+
+#[test]
 fn mixed_pointer_updates_and_nonconsecutive_vector_moves() {
     with_upper_state(|mut cpu| {
         let ops = assemble(|a| {

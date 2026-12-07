@@ -13,8 +13,16 @@ const MAX_MOVES: usize = 8;
 #[derive(Clone, Copy)]
 pub(super) struct Cursors {
     step: Step,
-    second: Option<Step>,
+    second: Companion,
     stop: Stop,
+}
+
+#[derive(Clone, Copy)]
+enum Companion {
+    Independent(Option<Step>),
+    // The guest constructs this address afresh before each comparison.
+    // Normalize it to the value of the index *after* the last update.
+    Address { temp: u8, at: Address },
 }
 
 impl Cursors {
@@ -22,6 +30,9 @@ impl Cursors {
     /// amongst the accesses. The two updates must be independent.
     pub(super) fn split(body: &[FastOp], cc: u8) -> Option<(Self, &[FastOp])> {
         let (test, body) = body.split_last()?;
+        if let Some(plan) = Self::derived(body, test, cc) {
+            return Some(plan);
+        }
         let mut steps = body.iter().filter_map(Step::parse);
         let mut step = steps.next()?;
         let mut second = steps.next();
@@ -54,26 +65,97 @@ impl Cursors {
         if second.is_some_and(|s| s.reg == stop.other()) {
             return None;
         }
+        Some((
+            Self {
+                step,
+                second: Companion::Independent(second),
+                stop,
+            },
+            actions,
+        ))
+    }
+
+    /// LEA tmp,[base+index*scale+disp], optional ADD tmp,k, advance
+    /// index, CMP tmp,end. The comparison reads the previous index while
+    /// the next row uses the new one. No operation may consume the old tmp.
+    fn derived<'a>(body: &'a [FastOp], test: &FastOp, cc: u8) -> Option<(Self, &'a [FastOp])> {
+        let (inc, before) = body.split_last()?;
+        let step = Step::parse(inc)?;
+        let (actions, lea, bias) = match before {
+            [actions @ .., lea, add] if lea.kind == K_LEA && add.r0 == lea.r0 => {
+                (actions, lea, Step::parse(add)?.delta)
+            }
+            [actions @ .., lea] if lea.kind == K_LEA => (actions, lea, 0),
+            _ => return None,
+        };
+        let temp = lea.r0;
+        if lea.w != 64
+            || !distinct(&[temp, step.reg])
+            || actions.iter().any(|op| Step::parse(op).is_some())
+        {
+            return None;
+        }
+        let mut at = Address::new(lea)?;
+        let delta = at.scale(step.reg) * step.delta;
+        // For a 32-bit JNE, trips_to requires less than one complete
+        // turn of the counter even with the maximum burst of 65535 rows.
+        if delta == 0 || (test.w == 32 && delta > u64::from(u16::MAX)) || at.scale(temp) != 0 {
+            return None;
+        }
+        let stop = Stop::parse(test, cc, Step { reg: temp, delta })?;
+        if !matches!(stop, Stop::Compare { .. }) || stop.other() == step.reg {
+            return None;
+        }
+        at.disp = at.disp.wrapping_add(bias).wrapping_sub(delta);
+        let second = Companion::Address { temp, at };
         Some((Self { step, second, stop }, actions))
     }
 
     fn updates(&self) -> impl Iterator<Item = Step> {
-        core::iter::once(self.step).chain(self.second)
+        let second = match self.second {
+            Companion::Independent(step) => step,
+            Companion::Address { .. } => None,
+        };
+        core::iter::once(self.step).chain(second)
     }
 
     fn changes(&self, r: u8) -> bool {
-        self.updates().any(|s| s.reg == r) || self.stop.changed(r)
+        self.updates().any(|s| s.reg == r) || self.reserved(r)
+    }
+
+    fn reserved(&self, r: u8) -> bool {
+        self.stop.changed(r) || matches!(self.second, Companion::Address { temp, .. } if temp == r)
+    }
+
+    fn invariant(&self, r: u8) -> bool {
+        r == self.stop.other()
+            || matches!(self.second, Companion::Address { at, .. } if at.scale(r) != 0)
     }
 
     pub(super) fn trips(&self, cpu: &Cpu, limit: u32) -> u32 {
-        self.stop.trips(cpu, self.step, limit)
+        match self.second {
+            Companion::Independent(_) => self.stop.trips(cpu, self.step, limit),
+            Companion::Address { at, .. } => {
+                let delta = at.scale(self.step.reg) * self.step.delta;
+                self.stop.trips_from(cpu, at.at(cpu), delta, limit)
+            }
+        }
     }
 
     pub(super) fn finish(&self, cpu: &mut Cpu, n: u32) {
-        if let Some(s) = self.second {
-            s.finish(cpu, n);
+        match self.second {
+            Companion::Independent(second) => {
+                if let Some(s) = second {
+                    s.finish(cpu, n);
+                }
+                self.stop.finish(cpu, self.step, n);
+            }
+            Companion::Address { temp, at } => {
+                self.step.finish(cpu, n);
+                cpu.rset(temp, 64, at.at(cpu));
+                self.stop.finish_test(cpu, temp, n);
+            }
         }
-        self.stop.finish(cpu, self.step, n);
     }
 
     /// Fold all preceding pointer updates into the initial displacement.
@@ -81,7 +163,7 @@ impl Cursors {
     pub(super) fn stream(&self, op: &FastOp, advanced: u16, temps: u16) -> Option<Stream> {
         let mut addr = Address::new(op)?;
         for reg in [addr.base, addr.index] {
-            if self.stop.changed(reg) || reg < 16 && (temps & (1 << reg)) != 0 {
+            if self.reserved(reg) || reg < 16 && (temps & (1 << reg)) != 0 {
                 return None;
             }
         }
@@ -181,7 +263,7 @@ impl Transfer {
         let mut temps = 0u16;
         for op in body {
             if matches!(op.kind, K_MOV_RM | K_MOVZX_RM | K_MOVSX_RM) {
-                if !writable(op.r0) || cursors.changes(op.r0) || op.r0 == cursors.stop.other() {
+                if !writable(op.r0) || cursors.changes(op.r0) || cursors.invariant(op.r0) {
                     return None;
                 }
                 temps |= 1 << op.r0;

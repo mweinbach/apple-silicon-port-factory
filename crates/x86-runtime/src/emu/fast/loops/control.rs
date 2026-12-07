@@ -250,6 +250,14 @@ impl Stop {
 
     #[inline]
     pub fn trips(self, cpu: &Cpu, step: Step, limit: u32) -> u32 {
+        self.trips_from(cpu, cpu.gpr[step.reg as usize], step.delta, limit)
+    }
+
+    /// A comparison may use a recomputed address instead of an induction
+    /// register. In that case the incoming value of the scratch register
+    /// is unrelated to the first comparison.
+    #[inline]
+    pub fn trips_from(self, cpu: &Cpu, start: u64, delta: u64, limit: u32) -> u32 {
         match self {
             Self::Count(count) => count.trips(cpu, limit),
             Self::Remaining { count, last, .. } => {
@@ -266,7 +274,6 @@ impl Stop {
                 width,
                 ..
             } => {
-                let start = cpu.gpr[step.reg as usize];
                 let end = if end == RNONE {
                     imm
                 } else {
@@ -277,22 +284,22 @@ impl Stop {
                     // that order, including signed overflow at i64::MAX.
                     let sign = if matches!(cc, 13 | 15) { 1 << 63 } else { 0 };
                     let (start, end) = (start ^ sign, end ^ sign);
-                    if start.checked_add(step.delta * u64::from(limit)).is_none() {
+                    if start.checked_add(delta * u64::from(limit)).is_none() {
                         return 0;
                     }
                     let distance = end.saturating_sub(start);
                     let trips = if matches!(cc, 7 | 15) {
                         // An exact hit still takes the branch. A maximum
                         // endpoint may have no representable successor.
-                        (distance / step.delta).saturating_add(1)
+                        (distance / delta).saturating_add(1)
                     } else {
-                        distance.div_ceil(step.delta).max(1)
+                        distance.div_ceil(delta).max(1)
                     };
                     trips.min(u64::from(limit)) as u32
                 } else {
                     trips_to(
                         end.wrapping_sub(start) & W_MASK[(width >> 4) as usize],
-                        step.delta,
+                        delta,
                         limit,
                     )
                 }
@@ -303,6 +310,11 @@ impl Stop {
     #[inline]
     pub fn finish(self, cpu: &mut Cpu, step: Step, trips: u32) {
         step.finish(cpu, trips);
+        self.finish_test(cpu, step.reg, trips);
+    }
+
+    #[inline]
+    pub fn finish_test(self, cpu: &mut Cpu, reg: u8, trips: u32) {
         match self {
             Self::Count(count) => count.finish(cpu, trips),
             Self::Remaining { count, bound, .. } => {
@@ -325,7 +337,7 @@ impl Stop {
                 } else {
                     cpu.rget(end, width)
                 };
-                let lhs = cpu.rget(step.reg, width);
+                let lhs = cpu.rget(reg, width);
                 let (a, b) = if reverse { (rhs, lhs) } else { (lhs, rhs) };
                 cpu.update_flags_sub(a, b, u32::from(width));
             }
