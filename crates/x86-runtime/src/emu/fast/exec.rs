@@ -113,6 +113,20 @@ impl Cpu {
         }
     }
 
+    /// The decoder has already proved the second half of a fused pair is
+    /// a conditional branch. Do not redispatch it through all FastOps.
+    #[inline(always)]
+    pub(in crate::emu) fn fast_jcc(&mut self, op: &FastOp) -> Fx {
+        debug_assert_eq!(op.kind, K_JCC);
+        if self.eval_cc_u8(op.x) {
+            if op.len > 2 {
+                return Fx::JccNear(op.imm);
+            }
+            self.rip = op.imm;
+        }
+        Fx::Done
+    }
+
     /// ALU op with the generic handlers' flag semantics; returns the value to write
     /// back (`None` for `cmp`/`test`).
     #[inline(always)]
@@ -673,15 +687,7 @@ pub(in crate::emu) unsafe fn exec(cpu: &mut Cpu, op: &FastOp) -> Fx {
             cpu.gpr[4] = rsp.wrapping_add(8 + op.imm);
             cpu.rip = ret_addr;
         }
-        K_JCC => {
-            if cpu.eval_cc_u8(op.x) {
-                if op.len <= 2 {
-                    cpu.rip = op.imm;
-                } else {
-                    return Fx::JccNear(op.imm);
-                }
-            }
-        }
+        K_JCC => return cpu.fast_jcc(op),
         K_JMP => return Fx::Jmp(op.imm),
         K_CALL => return Fx::Call(op.imm),
         K_CALL_R => return Fx::Call(cpu.gpr[op.r0 as usize & 15]),

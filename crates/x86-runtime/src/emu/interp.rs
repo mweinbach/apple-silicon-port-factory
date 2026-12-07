@@ -645,7 +645,7 @@ unsafe fn interp_burst(
             op = op.add(1);
             left -= 1;
             cpu.rip = (*op).ip.wrapping_add((*op).len as u64);
-            fx = fast::exec(cpu, &*op);
+            fx = cpu.fast_jcc(&*op);
             n += 1;
         }
         match fx {
@@ -1375,7 +1375,7 @@ unsafe fn emu_run_region(
                         g.steps += 1;
                         prev_ip = j.ip;
                         cpu.rip = j.ip.wrapping_add(j.len as u64);
-                        f = fast::exec(&mut cpu, j);
+                        f = cpu.fast_jcc(j);
                     }
                     fx = f;
                 }
