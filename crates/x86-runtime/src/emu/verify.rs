@@ -18,6 +18,8 @@
 //! self-contained JSON bundles for bit-exact hardware verification on Rosetta 2
 //! (`tools/debug/x86_oracle.py`).
 
+mod loops;
+
 use super::{
     aot::{self, VerifyAotBatch},
     fast,
@@ -305,6 +307,9 @@ pub struct VerifyConfig {
     pub max_blocks: usize,
     /// Number of adversarial input trials per block (1..=4, default 3).
     pub trials: usize,
+    /// Only compare bounded interpreter loops with repeated generic execution.
+    /// Does not instantiate a JIT or translate the mapped image.
+    pub interp_loops_only: bool,
     /// Include FastOp vs Generic comparison.
     pub check_fast: bool,
     /// Include Live ARM64 JIT vs Generic comparison.
@@ -335,6 +340,7 @@ impl Default for VerifyConfig {
         Self {
             max_blocks: 0,
             trials: 3,
+            interp_loops_only: false,
             check_fast: true,
             check_jit: true,
             check_aot: true,
@@ -362,6 +368,19 @@ pub struct MismatchRecord {
 }
 
 #[derive(Clone, Debug, Default)]
+pub struct LoopVerification {
+    /// Reachable conditional branches to their own block head.
+    pub heads: usize,
+    pub candidates: usize,
+    pub by_family: BTreeMap<&'static str, usize>,
+    pub trials_by_family: BTreeMap<&'static str, usize>,
+    pub iterations: usize,
+    pub multi_trip_trials: usize,
+    pub declined: usize,
+    pub mismatches: usize,
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct BinaryVerifyReport {
     pub module: String,
     pub roots: usize,
@@ -371,6 +390,7 @@ pub struct BinaryVerifyReport {
     pub trials_executed: usize,
     pub trials_skipped_mem: usize,
     pub trials_skipped_unsup: usize,
+    pub loops: LoopVerification,
     pub fast_mismatches: usize,
     pub jit_mismatches: usize,
     pub aot_mismatches: usize,
@@ -390,7 +410,7 @@ pub struct BinaryVerifyReport {
 
 impl BinaryVerifyReport {
     pub fn total_critical_mismatches(&self) -> usize {
-        self.fast_mismatches + self.jit_mismatches + self.aot_mismatches + self.linked_aot_mismatches
+        self.fast_mismatches + self.jit_mismatches + self.aot_mismatches + self.linked_aot_mismatches + self.loops.mismatches
     }
 }
 
@@ -1571,6 +1591,11 @@ fn verify_with_frozen_clock(pe: &MappedPe, cfg: &VerifyConfig) -> Result<BinaryV
     let _avx512_restore = VerifyAvx512Restore(super::avx512::avx512_snapshot());
 
     let mut sb = Sandbox::new()?;
+    if cfg.interp_loops_only {
+        loops::verify(pe, cfg, &ips, &mut sb, &mut rep);
+        rep.elapsed_ms = t0.elapsed().as_millis() as u64;
+        return Ok(rep);
+    }
     let mut bc = Box::new(BlockCache::new());
     let bcp: *mut BlockCache = &mut *bc;
     let mut jit_cache = JitCache::new();
@@ -2186,6 +2211,55 @@ mod tests {
         pe[0x2000..0x2004].copy_from_slice(&0x1000u32.to_le_bytes());
         pe[0x2004..0x2008].copy_from_slice(&(0x1000u32 + code.len() as u32).to_le_bytes());
         pe
+    }
+
+    #[test]
+    fn verify_real_loop_plans_at_multiple_trip_counts_without_jit() {
+        let code = [
+            0x48, 0xff, 0xc0, 0x80, 0x3c, 0x01, 0x00, 0x75, 0xf7, // inc rax, cmp [rcx+rax],0, jne
+            0x48, 0x03, 0x01, 0x48, 0x83, 0xc1, 0x08, 0x83, 0xea, 0x01, 0x75, 0xf4, // sum
+            0x90, 0x75, 0xfd, // no flag producer, must decline
+            0xc3,
+        ];
+        let mapped = MappedPe::from_bytes("loops.dll", &synth_pe(&code)).unwrap();
+        let cfg = VerifyConfig {
+            interp_loops_only: true, trials: 4, threads: 1,
+            rva_filter: Some((0x1000, 0x1000 + code.len() as u32)),
+            ..VerifyConfig::default()
+        };
+        let rep = verify_mapped_pe(&mapped, &cfg).unwrap();
+        assert_eq!(rep.total_critical_mismatches(), 0, "{rep:?}");
+        assert_eq!(rep.loops.heads, 3, "{rep:?}");
+        assert_eq!(rep.loops.candidates, 2, "{rep:?}");
+        assert_eq!(rep.loops.by_family.get("scan"), Some(&1));
+        assert_eq!(rep.loops.trials_by_family.get("reduction"), Some(&4));
+        assert_eq!(rep.blocks_tested, 2);
+        assert_eq!(rep.trials_executed, 8);
+        assert!(rep.loops.multi_trip_trials >= 4);
+        assert!(rep.loops.iterations >= 92);
+        assert_eq!(rep.loops.declined, 0);
+        assert_eq!(rep.aot_links_patched, 0);
+    }
+
+    #[test]
+    fn loop_verifier_skips_writes_outside_the_trial_sandbox() {
+        let code = [
+            0x48, 0x89, 0x81, 0, 0, 0, 0x10, // mov [rcx+0x10000000], rax
+            0x48, 0x83, 0xc1, 0x08,           // add rcx, 8
+            0x83, 0xea, 0x01,                 // sub edx, 1
+            0x75, 0xf0, 0xc3,                 // jne head, ret
+        ];
+        let mapped = MappedPe::from_bytes("skip.dll", &synth_pe(&code)).unwrap();
+        let cfg = VerifyConfig {
+            interp_loops_only: true, trials: 4, threads: 1,
+            ..VerifyConfig::default()
+        };
+        let rep = verify_mapped_pe(&mapped, &cfg).unwrap();
+        assert_eq!(rep.loops.candidates, 1, "{rep:?}");
+        assert_eq!(rep.trials_skipped_mem, 4);
+        assert_eq!(rep.blocks_tested, 0);
+        assert_eq!(rep.loops.iterations, 0);
+        assert_eq!(rep.trials_executed, 0);
     }
 
     #[test]

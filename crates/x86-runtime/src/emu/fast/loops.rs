@@ -123,6 +123,17 @@ impl Kernel {
             .or_else(|| transfer::Transfer::compile(body, branch.x).map(Self::Transfer))
     }
 
+    fn counter(&self) -> &'static Counter {
+        match self {
+            Self::Scan(_) => &SCAN,
+            Self::Multiply(_) => &MULTIPLY,
+            Self::Table(_) => &TABLE,
+            Self::Transfer(_) => &TRANSFER,
+            Self::Reduction(_) => &REDUCTION,
+            Self::Chase(_) => &CHASE,
+        }
+    }
+
     fn heap_bytes(&self) -> usize {
         match self {
             Self::Transfer(t) => t.heap_bytes(),
@@ -132,6 +143,10 @@ impl Kernel {
 }
 
 impl Plans {
+    pub(in crate::emu) fn name(&self, id: u16) -> &'static str {
+        self.slots[usize::from(id)].kernel.counter().name
+    }
+
     pub(in crate::emu) fn clear(&mut self) {
         self.slots.clear();
         self.heap_bytes = 0;
@@ -182,19 +197,22 @@ impl Plans {
         if !mem::tso() {
             return 0;
         }
-        let (trips, counter) = match &slot.kernel {
-            Kernel::Scan(s) => (unsafe { s.run(cpu, limit) }, &SCAN),
-            Kernel::Multiply(m) => (unsafe { m.run(cpu, limit) }, &MULTIPLY),
-            Kernel::Table(t) => (unsafe { t.run(cpu, limit) }, &TABLE),
-            Kernel::Transfer(t) => (unsafe { t.run(cpu, limit) }, &TRANSFER),
-            Kernel::Reduction(r) => (unsafe { r.run(cpu, limit) }, &REDUCTION),
-            Kernel::Chase(c) => (unsafe { c.run(cpu, limit) }, &CHASE),
+        let trips = match &slot.kernel {
+            Kernel::Scan(s) => unsafe { s.run(cpu, limit) },
+            Kernel::Multiply(m) => unsafe { m.run(cpu, limit) },
+            Kernel::Table(t) => unsafe { t.run(cpu, limit) },
+            Kernel::Transfer(t) => unsafe { t.run(cpu, limit) },
+            Kernel::Reduction(r) => unsafe { r.run(cpu, limit) },
+            Kernel::Chase(c) => unsafe { c.run(cpu, limit) },
         };
         debug_assert!(trips <= limit);
         if trips != 0 {
             let ops = u64::from(trips * len as u32 - 1);
             if stats() {
-                counter.guest_ops.fetch_add(ops, Ordering::Relaxed);
+                slot.kernel
+                    .counter()
+                    .guest_ops
+                    .fetch_add(ops, Ordering::Relaxed);
             }
             #[cfg(test)]
             EXECUTED.with(|n| n.set(n.get().wrapping_add(ops)));

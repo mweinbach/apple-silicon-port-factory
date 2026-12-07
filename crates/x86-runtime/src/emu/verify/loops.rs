@@ -1,0 +1,253 @@
+//! Exercise the actual interpreter plans on discovered guest code. Each
+//! reference trip must pass the generic verifier's memory checks before
+//! running the candidate on the same bytes. No JIT cache is constructed.
+
+use super::*;
+use crate::emu::{fast::loops::Plans, BLK_MAX_INSNS};
+
+/// Decode one normal basic block, within its mapped section. Only blocks
+/// whose final conditional edge returns to the head are candidates.
+fn decode_loop(pe: &MappedPe, ip: u64, insns: &mut Vec<Instruction>) -> bool {
+    insns.clear();
+    let Some(&(_, end)) = pe.readable.iter().find(|&&(lo, hi)| lo <= ip && ip < hi) else {
+        return false;
+    };
+    let size = (end - ip).min((15 * BLK_MAX_INSNS) as u64);
+    if ip < pe.base as u64 || ip + size > (pe.base + pe.size) as u64 {
+        return false;
+    }
+    let bytes = unsafe { core::slice::from_raw_parts(ip as *const u8, size as usize) };
+    for ins in Decoder::with_ip(64, bytes, ip, DecoderOptions::NONE)
+        .into_iter()
+        .take(BLK_MAX_INSNS)
+    {
+        if ins.is_invalid() {
+            break;
+        }
+        insns.push(ins);
+        if ins.flow_control() != FlowControl::Next {
+            return ins.flow_control() == FlowControl::ConditionalBranch
+                && ins.near_branch_target() == ip;
+        }
+    }
+    false
+}
+
+fn seed(sb: &mut Sandbox, insns: &[Instruction], rva: u32, trial: usize) -> Cpu {
+    // Seed from a stable RVA; host mapping addresses change between processes.
+    let mut cpu = seed_trial(sb, u64::from(rva), trial);
+    cpu.rip = insns[0].ip();
+    cpu.jx.lb_on = 1;
+    cpu.last_bits = core::array::from_fn(|i| [8, 16, 64][(i + trial) % 3]);
+    cpu.jx.ymm_dirty = (0..16).fold(0, |m, i| m | (u16::from(cpu.ymm_hi[i] != 0) << i));
+    // Standard trials initialize every GPR as a sandbox pointer. Give
+    // [base + index*scale] a small offset instead of adding two pointers.
+    // Preserve a register that also occurs as a standalone base when possible.
+    let memory = || {
+        insns.iter().filter(|ins| {
+            ins.mnemonic() != Mnemonic::Lea
+                && (0..ins.op_count()).any(|i| ins.op_kind(i) == OpKind::Memory)
+        })
+    };
+    for ins in memory() {
+        let (base, index) = (ins.memory_base(), ins.memory_index());
+        if index == Register::None || base == Register::None || base == index {
+            continue;
+        }
+        let keep_index = ins.memory_index_scale() == 1
+            && memory().any(|i| i.memory_base() == index && i.memory_index() == Register::None);
+        if let Some((reg, _, _)) = Cpu::reg_idx(if keep_index { base } else { index }) {
+            cpu.gpr[reg] = [0, 1, 3, 7][trial % 4];
+        }
+    }
+    if trial % 4 == 3 {
+        // Exercise longer zero-terminated scans in addition to early exits.
+        for b in &mut sb.snapshot {
+            *b |= 1;
+        }
+    }
+    // Give a linked-list traversal valid nodes to visit, including an
+    // unaligned field. The generic interpreter still validates each load.
+    let load = &insns[0];
+    if load.mnemonic() == Mnemonic::Mov
+        && load.op1_kind() == OpKind::Memory
+        && load.memory_size().size() == 8
+        && (load.op0_register() == load.memory_base() || load.op0_register() == load.memory_index())
+    {
+        let mut node = cpu.clone();
+        for i in 0..34 {
+            let addr = eff_addr_at_next_ip(&node, load);
+            if !sb.contains(addr, 8) {
+                break;
+            }
+            let next = if i == 32 && trial % 4 == 3 {
+                0
+            } else {
+                sb.base + 0x9000 + i * 64
+            };
+            let start = (addr - sb.base) as usize;
+            sb.snapshot[start..start + 8].copy_from_slice(&next.to_le_bytes());
+            node.set_reg(load.op0_register(), next);
+            if next == 0 {
+                break;
+            }
+        }
+    }
+    cpu
+}
+
+fn compare_loop(
+    got: &Cpu,
+    want: &Cpu,
+    mem_got: &[u8],
+    mem_want: &[u8],
+    actual: Result<u32, (i32, usize)>,
+    expected: u32,
+) -> DiffResult {
+    let trips = match actual {
+        Ok(n) => n,
+        Err((sig, addr)) => {
+            return DiffResult::Critical("fault", format!("signal={sig} addr={addr:#x}"))
+        }
+    };
+    if trips != expected {
+        return DiffResult::Critical("trips", format!("got={trips} want={expected}"));
+    }
+    if got.last_bits != want.last_bits {
+        return DiffResult::Critical(
+            "last_bits",
+            format!("got={:?} want={:?}", got.last_bits, want.last_bits),
+        );
+    }
+    if got.pfv != want.pfv || got.df != want.df || got.jx.ymm_dirty != want.jx.ymm_dirty {
+        return DiffResult::Critical(
+            "state",
+            format!(
+                "pfv/df/ymm_dirty got={:#x}/{}/{:#x} want={:#x}/{}/{:#x}",
+                got.pfv, got.df, got.jx.ymm_dirty, want.pfv, want.df, want.jx.ymm_dirty,
+            ),
+        );
+    }
+    compare_states(got, want, mem_got, mem_want, FALL, false, true)
+}
+
+pub(super) fn verify(
+    pe: &MappedPe,
+    cfg: &VerifyConfig,
+    ips: &[u64],
+    sb: &mut Sandbox,
+    rep: &mut BinaryVerifyReport,
+) {
+    let mut plans = Plans::default();
+    let mut factory = iced_x86::InstructionInfoFactory::new();
+    let mut insns = Vec::with_capacity(BLK_MAX_INSNS);
+    let mut ops = Vec::with_capacity(BLK_MAX_INSNS);
+    for &ip in ips {
+        if !decode_loop(pe, ip, &mut insns)
+            || cfg.fp_only
+                && !insns
+                    .iter()
+                    .any(|ins| is_fp_or_simd_mnemonic(ins.mnemonic()))
+        {
+            continue;
+        }
+        rep.loops.heads += 1;
+        let rva = ip.wrapping_sub(pe.base as u64) as u32;
+        ops.clear();
+        ops.extend(insns.iter().map(fast::lower));
+        fast::fuse(&mut ops);
+        plans.clear();
+        let Some(id) = plans.prepare(&ops, 0) else {
+            continue;
+        };
+        let name = plans.name(id);
+        rep.loops.candidates += 1;
+        *rep.loops.by_family.entry(name).or_default() += 1;
+        let mut tested = false;
+        'trial: for trial in 0..cfg.trials.max(1) {
+            let limit = [1, 7, 17, 33][trial % 4];
+            let init = seed(sb, &insns, rva, trial);
+            let mut reference = init.clone();
+            unsafe { sb.load_snapshot() };
+            let mut expected = 0;
+            while expected < limit && reference.rip == ip {
+                for ins in &insns {
+                    match unsafe { step_generic_one(&mut reference, ins, sb, pe, &mut factory) } {
+                        StepStatus::Ok => {}
+                        StepStatus::UnsafeMem => {
+                            rep.trials_skipped_mem += 1;
+                            continue 'trial;
+                        }
+                        StepStatus::Unhandled(mn) => {
+                            *rep.unhandled_mnemonics
+                                .entry(format!("{mn:?}"))
+                                .or_default() += 1;
+                            rep.trials_skipped_unsup += 1;
+                            continue 'trial;
+                        }
+                    }
+                }
+                expected += 1;
+            }
+            let want_mem = unsafe { sb.capture() };
+            unsafe { sb.load_snapshot() };
+            let mut candidate = init.clone();
+            let actual = unsafe {
+                run_guarded(|| {
+                    let trips =
+                        plans.run(&mut candidate, id, 0, ops.len(), limit * ops.len() as u32);
+                    if trips != 0 {
+                        // The production burst owns the final Jcc as well.
+                        run_fast_ops(&mut candidate, &ops[ops.len() - 1..], None);
+                    }
+                    trips
+                })
+            };
+            if let Ok(n) = actual {
+                if n == 0 {
+                    rep.loops.declined += 1;
+                    // Declining is legal only when no effects were committed.
+                    reference = init;
+                    expected = 0;
+                } else {
+                    tested = true;
+                    rep.trials_executed += 1;
+                    rep.loops.iterations += n as usize;
+                    rep.loops.multi_trip_trials += usize::from(n > 1);
+                    *rep.loops.trials_by_family.entry(name).or_default() += 1;
+                }
+            }
+            let expected_mem = if expected == 0 {
+                &sb.snapshot
+            } else {
+                &want_mem
+            };
+            let diff = compare_loop(
+                &candidate,
+                &reference,
+                unsafe { sb.slice() },
+                expected_mem,
+                actual,
+                expected,
+            );
+            let (kind, detail) = match diff {
+                DiffResult::Match => continue,
+                DiffResult::Critical(k, d) => (k, d),
+                DiffResult::NanPayloadOnly => ("nan", "unexpected NaN payload change".into()),
+            };
+            rep.loops.mismatches += 1;
+            if rep.mismatches.len() < cfg.max_mismatches {
+                rep.mismatches.push(MismatchRecord {
+                    module: pe.name.clone(),
+                    rva,
+                    engine: "interp-loops",
+                    trial,
+                    kind,
+                    detail,
+                    disasm: format_block_disasm(&insns),
+                });
+            }
+        }
+        rep.blocks_tested += usize::from(tested);
+    }
+}

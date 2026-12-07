@@ -86,6 +86,7 @@ fn main() -> std::process::ExitCode {
              \x20 --trials N              Adversarial input trials per block (default 3)\n\
              \x20 --rva LO..HI            Only verify blocks in RVA range [LO, HI)\n\
              \x20 --fp-only               Only verify blocks containing FP/SIMD instructions\n\
+             \x20 --interp-loops-only     Compare bounded interpreter loops with repeated Generic steps, without JIT\n\
              \x20 --no-fast               Skip FastOp vs Generic check\n\
              \x20 --no-jit                Skip Live JIT vs Generic check\n\
              \x20 --no-aot                Skip Unlinked AOT vs Generic check\n\
@@ -161,6 +162,7 @@ fn main() -> std::process::ExitCode {
                 }
             }
             "--fp-only" => cfg.fp_only = true,
+            "--interp-loops-only" => cfg.interp_loops_only = true,
             "--no-fast" => cfg.check_fast = false,
             "--no-jit" => cfg.check_jit = false,
             "--no-aot" => cfg.check_aot = false,
@@ -179,6 +181,19 @@ fn main() -> std::process::ExitCode {
             path => inputs.push(PathBuf::from(path)),
         }
         i += 1;
+    }
+
+    if cfg.interp_loops_only {
+        cfg.check_fast = false;
+        cfg.check_jit = false;
+        cfg.check_aot = false;
+        cfg.check_linked_aot = false;
+        cfg.strict_nan_payload = true;
+        if cfg.oracle_dir.is_some() || cfg.oracle_sample != 0 {
+            let msg = "Loop-only verification does not export single-instruction snapshots";
+            if want_json { emit_json_error(EXIT_USAGE, msg); } else { eprintln!("{msg}"); }
+            return ExitCode::from(EXIT_USAGE);
+        }
     }
 
     let mut targets = Vec::new();
@@ -214,10 +229,11 @@ fn main() -> std::process::ExitCode {
 
     if !want_json {
         println!(
-            "x86-verify: scanning {} binary target(s) (trials={}, fp_only={}, fast={}, jit={}, aot={}, linked_aot={})",
+            "x86-verify: scanning {} binary target(s) (trials={}, fp_only={}, interp_loops_only={}, fast={}, jit={}, aot={}, linked_aot={})",
             targets.len(),
             cfg.trials,
             cfg.fp_only,
+            cfg.interp_loops_only,
             cfg.check_fast,
             cfg.check_jit,
             cfg.check_aot,
@@ -243,26 +259,35 @@ fn main() -> std::process::ExitCode {
                 grand_regions += rep.aot_region_trials;
                 grand_mismatches += crit;
                 if !want_json {
-                    let tag = if crit == 0 { "PASS" } else { "FAIL" };
-                    println!(
-                        "[{tag}] {:30} roots={:6} disc={:6} tested={:6} trials={:7} region_trials={:7} linked={:6} (links={} nop={} cond={}) | diff(fast={} jit={} aot={} link={} nan_pay={}) ({:.2}s)",
-                        rep.module,
-                        rep.roots,
-                        rep.discovered_blocks,
-                        rep.blocks_tested,
-                        rep.trials_executed,
-                        rep.aot_region_trials,
-                        rep.linked_traces_tested,
-                        rep.aot_links_patched,
-                        rep.aot_fallthrough_nops,
-                        rep.aot_cond_patched,
-                        rep.fast_mismatches,
-                        rep.jit_mismatches,
-                        rep.aot_mismatches,
-                        rep.linked_aot_mismatches,
-                        rep.nan_payload_diffs,
-                        rep.elapsed_ms as f64 / 1000.0
-                    );
+                    let tag = if crit != 0 { "FAIL" } else if cfg.interp_loops_only && rep.trials_executed == 0 {
+                        "EMPTY"
+                    } else { "PASS" };
+                    if cfg.interp_loops_only {
+                        let l = &rep.loops;
+                        println!("[{tag}] {} heads={} candidates={} tested={} trials={} multi_trip={} iterations={} declined={} unsafe_mem={} unsupported={} mismatches={} by_family={:?}",
+                            rep.module, l.heads, l.candidates, rep.blocks_tested, rep.trials_executed, l.multi_trip_trials,
+                            l.iterations, l.declined, rep.trials_skipped_mem, rep.trials_skipped_unsup, l.mismatches, l.by_family);
+                    } else {
+                        println!(
+                            "[{tag}] {:30} roots={:6} disc={:6} tested={:6} trials={:7} region_trials={:7} linked={:6} (links={} nop={} cond={}) | diff(fast={} jit={} aot={} link={} nan_pay={}) ({:.2}s)",
+                            rep.module,
+                            rep.roots,
+                            rep.discovered_blocks,
+                            rep.blocks_tested,
+                            rep.trials_executed,
+                            rep.aot_region_trials,
+                            rep.linked_traces_tested,
+                            rep.aot_links_patched,
+                            rep.aot_fallthrough_nops,
+                            rep.aot_cond_patched,
+                            rep.fast_mismatches,
+                            rep.jit_mismatches,
+                            rep.aot_mismatches,
+                            rep.linked_aot_mismatches,
+                            rep.nan_payload_diffs,
+                            rep.elapsed_ms as f64 / 1000.0
+                        );
+                    }
                     if !rep.unhandled_mnemonics.is_empty() {
                         let top: Vec<String> = rep
                             .unhandled_mnemonics
@@ -290,7 +315,8 @@ fn main() -> std::process::ExitCode {
         }
     }
 
-    let exit_code = if grand_mismatches > 0 {
+    let no_coverage = cfg.interp_loops_only && grand_trials == 0;
+    let exit_code = if grand_mismatches > 0 || no_coverage {
         EXIT_VERIFICATION_FAILED
     } else {
         EXIT_OK
@@ -314,6 +340,7 @@ fn main() -> std::process::ExitCode {
         let _ = writeln!(out, "    \"config\": {{");
         let _ = writeln!(out, "      \"trials\": {},", cfg.trials);
         let _ = writeln!(out, "      \"fp_only\": {},", cfg.fp_only);
+        let _ = writeln!(out, "      \"interp_loops_only\": {},", cfg.interp_loops_only);
         let _ = writeln!(out, "      \"check_fast\": {},", cfg.check_fast);
         let _ = writeln!(out, "      \"check_jit\": {},", cfg.check_jit);
         let _ = writeln!(out, "      \"check_aot\": {},", cfg.check_aot);
@@ -330,7 +357,8 @@ fn main() -> std::process::ExitCode {
             let comma = if bi + 1 < reports.len() { "," } else { "" };
             let _ = writeln!(out, "      {{");
             let _ = writeln!(out, "        \"module\": {},", json_escape(&rep.module));
-            let _ = writeln!(out, "        \"passed\": {},", crit == 0);
+            let passed = crit == 0 && (!cfg.interp_loops_only || rep.trials_executed != 0);
+            let _ = writeln!(out, "        \"passed\": {passed},");
             let _ = writeln!(out, "        \"roots\": {},", rep.roots);
             let _ = writeln!(
                 out,
@@ -344,6 +372,21 @@ fn main() -> std::process::ExitCode {
             );
             let _ = writeln!(out, "        \"blocks_tested\": {},", rep.blocks_tested);
             let _ = writeln!(out, "        \"trials_executed\": {},", rep.trials_executed);
+            if cfg.interp_loops_only {
+                let l = &rep.loops;
+                let _ = writeln!(out, "        \"loop_heads\": {},", l.heads);
+                let _ = writeln!(out, "        \"loop_candidates\": {},", l.candidates);
+                let _ = writeln!(out, "        \"loop_iterations\": {},", l.iterations);
+                let _ = writeln!(out, "        \"loop_multi_trip_trials\": {},", l.multi_trip_trials);
+                let _ = writeln!(out, "        \"loop_declined\": {},", l.declined);
+                let _ = writeln!(out, "        \"loop_mismatches\": {},", l.mismatches);
+                let _ = writeln!(out, "        \"trials_skipped_mem\": {},", rep.trials_skipped_mem);
+                let _ = writeln!(out, "        \"trials_skipped_unsup\": {},", rep.trials_skipped_unsup);
+                for (key, counts) in [("loop_families", &l.by_family), ("loop_trials", &l.trials_by_family)] {
+                    let fields = counts.iter().map(|(k, v)| format!("{}:{v}", json_escape(k))).collect::<Vec<_>>();
+                    let _ = writeln!(out, "        \"{key}\": {{{}}},", fields.join(","));
+                }
+            }
             let _ = writeln!(out, "        \"aot_region_trials\": {},", rep.aot_region_trials);
             let _ = writeln!(
                 out,
@@ -419,6 +462,8 @@ fn main() -> std::process::ExitCode {
         if grand_mismatches > 0 {
             let err = format!("{grand_mismatches} critical differential mismatch(es) detected");
             let _ = writeln!(out, "  \"error\": {}", json_escape(&err));
+        } else if no_coverage {
+            let _ = writeln!(out, "  \"error\": \"No interpreter loop trials executed\"");
         } else {
             let _ = writeln!(out, "  \"error\": null");
         }
@@ -427,6 +472,9 @@ fn main() -> std::process::ExitCode {
         return ExitCode::from(exit_code);
     }
 
+    if no_coverage {
+        eprintln!("No interpreter loop trials executed");
+    }
     println!(
         "\nSummary: {} blocks tested, {} trials, {} region trials, {} linked CFG traces, {} critical mismatches.",
         grand_blocks, grand_trials, grand_regions, grand_linked, grand_mismatches
