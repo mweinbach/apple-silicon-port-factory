@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 from statistics import geometric_mean, median
 import subprocess
 import tempfile
@@ -144,6 +145,22 @@ def interpreter_coverage(log, mode, suite):
     return {"steps": steps, "loop_ops": executed}
 
 
+def compiled_coverage(log, mode):
+    rows = re.findall(r"guest instrs (\d+): aot (\d+) .*?runtime_jit (\d+) ", log)
+    compiles = re.findall(r"runtime_jit_compiles: (\d+) ", log)
+    require(len(rows) == log.count("guest instrs ") == len(compiles) == log.count("runtime_jit_compiles:") == 1,
+            f"missing or duplicate {mode} execution counters")
+    total, aot, jit = map(int, rows[0])
+    count = int(compiles[0])
+    require(total > 0 and (aot, jit) == ((total, 0) if mode == "aot" else (0, total)),
+            f"{mode}: interpreted or wrong-tier guest instructions")
+    require((count == 0) == (mode == "aot"), f"{mode}: unexpected JIT compilation count")
+    result = {"steps": total, "compiles": count}
+    if mode == "aot":
+        result["verified_blocks"] = live_blocks(log)
+    return result
+
+
 def audit_modes(root, runner, guest, args, control):
     coverage = {}
     for mode in MODES:
@@ -152,17 +169,7 @@ def audit_modes(root, runner, guest, args, control):
         if mode in ("fast", "prefix", "loops"):
             coverage[mode] = interpreter_coverage(log, mode, args.suite)
         else:
-            row = re.search(r"guest instrs (\d+): aot (\d+) .*?runtime_jit (\d+) ", log)
-            compiles = re.search(r"runtime_jit_compiles: (\d+) ", log)
-            require(row and compiles, f"missing {mode} execution counters")
-            total, aot, jit = map(int, row.groups())
-            count = int(compiles[1])
-            require(total > 0 and (aot, jit) == ((total, 0) if mode == "aot" else (0, total)),
-                    f"{mode}: interpreted or wrong-tier guest instructions")
-            require((count == 0) == (mode == "aot"), f"{mode}: unexpected JIT compilation count")
-            coverage[mode] = {"steps": total, "compiles": count}
-            if mode == "aot":
-                coverage[mode]["verified_blocks"] = live_blocks(log)
+            coverage[mode] = compiled_coverage(log, mode)
     require(len({row["steps"] for row in coverage.values()}) == 1, f"guest step counts differ {coverage}")
     return coverage
 
@@ -188,36 +195,32 @@ def comparison(summary, runs, coverage):
     )
 
 
-def main():
-    release = Path(os.environ.get("CARGO_TARGET_DIR", "target")) / "aarch64-apple-darwin/release"
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--suite", choices=SUITES, default="assembly")
-    parser.add_argument("--zlib-source", type=Path, help="unmodified zlib source directory for --suite zlib")
-    parser.add_argument("--zstd-lib", type=Path, help="unmodified Zstandard lib directory for --suite zstd")
-    parser.add_argument("--sqlite-source", type=Path, help="SQLite amalgamation directory for --suite sqlite")
-    parser.add_argument("--runner", type=Path, default=release / "port-runner")
-    parser.add_argument("--iterations", type=int, help="iterations per sample (default 1048576, SQLite at least 16384)")
-    parser.add_argument("--elements", type=int, choices=ELEMENT_COUNTS, default=DEFAULT_ELEMENTS,
-                        help="elements per call, except the fixed 16-byte short scan")
-    parser.add_argument("--samples", type=int, default=5)
-    parser.add_argument("--runs", type=int, default=len(MODES))
-    parser.add_argument("--out-root", type=Path, default=Path("out/bench-nojit"))
-    parser.add_argument("--oracle", action="store_true", help="check every result with Rosetta")
-    args = parser.parse_args()
-    if args.iterations is None:
-        args.iterations = max(args.elements, 16384) if args.suite == "sqlite" else 1 << 20
-    if (args.suite == "zlib") != (args.zlib_source is not None):
-        parser.error("--suite zlib and --zlib-source must be specified together")
-    if (args.suite == "zstd") != (args.zstd_lib is not None):
-        parser.error("--suite zstd and --zstd-lib must be specified together")
-    if (args.suite == "sqlite") != (args.sqlite_source is not None):
-        parser.error("--suite sqlite and --sqlite-source must be specified together")
-    if args.runs < 1 or not 1 <= args.samples <= 64 or not 0 < args.iterations <= 2**31 or args.iterations % args.elements:
-        parser.error(f"need positive runs, 1..64 samples, and a positive multiple of {args.elements} iterations up to 2**31")
-    args.out_root.mkdir(parents=True, exist_ok=True)
-    root = Path(tempfile.mkdtemp(prefix="run-", dir=args.out_root.resolve()))
-    print(f"Logs in {root}", flush=True)
-    runner = args.runner.resolve()
+def saved_workload(folder):
+    """Read the inputs of a completed run. Never reuse its timings or AOT cache."""
+    report = json.loads((folder / "results.json").read_text())
+    guest = folder / "guest" / "loops.exe"
+    suite, elements = report["suite"], report["elements"]
+    iterations, samples = report["iterations"], report["samples"]
+    require(suite in SUITES and type(elements) is int and elements in ELEMENT_COUNTS, "unknown reference workload")
+    require(type(iterations) is int and 0 < iterations <= 2**31 and iterations % elements == 0
+            and type(samples) is int and 1 <= samples <= 64, "invalid reference sample configuration")
+    control, names = report["results"], cases(suite)
+    require(set(control) == set(names) and all(type(v) is int and 0 <= v < 2**64 for v in control.values()),
+            "incomplete or invalid reference results")
+    require(type(report["oracle"]) is bool, "invalid reference oracle setting")
+    if report["oracle"]:
+        require(read_control((guest.parent / "control.txt").read_text(), names) == control,
+                "saved x86 results differ from the report")
+    require(set(report["coverage"]) == set(MODES), "incomplete reference coverage")
+    expected = report["coverage"]["loops"]["steps"]
+    require(type(expected) is int and expected > 0 and all(
+        type(row["steps"]) is int and row["steps"] == expected for row in report["coverage"].values()
+    ), "inconsistent reference instruction counts")
+    require(digest(guest) == report["sha256"]["guest"], "saved guest changed")
+    return report, guest
+
+
+def build_workload(root, args):
     inputs = {}
     if args.zlib_source:
         lib = args.zlib_source.resolve()
@@ -234,7 +237,6 @@ def main():
     if sources:
         require(sources == {name: digest(f) for name, f in inputs.items()}, "external source changed during compilation")
     names = cases(args.suite)
-    hashes = {"runner": digest(runner), "guest": digest(guest)}
     control = zlib_control(args.elements, args.iterations) if args.suite == "zlib" else {}
     if args.suite == "zstd":
         control = zstd_fixture.control(payload_bytes(args.elements)[:args.elements], args.iterations)
@@ -244,8 +246,81 @@ def main():
         native = read_control((guest.parent / "control.txt").read_text(), names)
         require(not control or control == native, "reference and independent x86 build disagree")
         control = native
+    return guest, sources, control
+
+
+def replay_workload(root, reference, original):
+    # Copy only the verified inputs. The new run is self-contained and can
+    # be used by the same reporting and paired comparison tools.
+    guest = root / "guest" / "loops.exe"
+    guest.parent.mkdir()
+    shutil.copyfile(original, guest)
+    require(digest(guest) == reference["sha256"]["guest"], "guest changed during copy")
+    if reference["oracle"]:
+        dst = guest.parent / "control.txt"
+        shutil.copyfile(original.parent / "control.txt", dst)
+        require(read_control(dst.read_text(), cases(reference["suite"])) == reference["results"],
+                "saved x86 results changed during copy")
+    sources = reference["sha256"].get(reference["suite"] + "_sources", {})
+    return guest, sources, reference["results"].copy()
+
+
+def main():
+    release = Path(os.environ.get("CARGO_TARGET_DIR", "target")) / "aarch64-apple-darwin/release"
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--suite", choices=SUITES, help="new guest program (default assembly)")
+    parser.add_argument("--replay", type=Path, metavar="RUN",
+                        help="reuse the guest and saved controls from a completed bench_nojit run")
+    parser.add_argument("--zlib-source", type=Path, help="unmodified zlib source directory for --suite zlib")
+    parser.add_argument("--zstd-lib", type=Path, help="unmodified Zstandard lib directory for --suite zstd")
+    parser.add_argument("--sqlite-source", type=Path, help="SQLite amalgamation directory for --suite sqlite")
+    parser.add_argument("--runner", type=Path, default=release / "port-runner")
+    parser.add_argument("--iterations", type=int, help="iterations per sample (default 1048576, SQLite at least 16384)")
+    parser.add_argument("--elements", type=int, choices=ELEMENT_COUNTS,
+                        help="elements per call, except the fixed 16-byte short scan")
+    parser.add_argument("--samples", type=int, help="samples per process (default 5)")
+    parser.add_argument("--runs", type=int, default=len(MODES))
+    parser.add_argument("--out-root", type=Path, default=Path("out/bench-nojit"))
+    parser.add_argument("--oracle", action="store_true", help="check every result with Rosetta")
+    args = parser.parse_args()
+    reference = None
+    if args.replay:
+        if (args.suite or args.elements is not None or args.iterations is not None or args.samples is not None
+                or args.oracle or args.zlib_source or args.zstd_lib or args.sqlite_source):
+            parser.error("--replay takes its suite, sources, controls and sample settings from the saved run")
+        reference, original = saved_workload(args.replay)
+        args.suite, args.elements = reference["suite"], reference["elements"]
+        args.iterations, args.samples = reference["iterations"], reference["samples"]
+        args.oracle = reference["oracle"]
+    else:
+        args.suite = args.suite or "assembly"
+        args.elements = args.elements if args.elements is not None else DEFAULT_ELEMENTS
+        args.samples = args.samples if args.samples is not None else 5
+        if args.iterations is None:
+            args.iterations = max(args.elements, 16384) if args.suite == "sqlite" else 1 << 20
+        if (args.suite == "zlib") != (args.zlib_source is not None):
+            parser.error("--suite zlib and --zlib-source must be specified together")
+        if (args.suite == "zstd") != (args.zstd_lib is not None):
+            parser.error("--suite zstd and --zstd-lib must be specified together")
+        if (args.suite == "sqlite") != (args.sqlite_source is not None):
+            parser.error("--suite sqlite and --sqlite-source must be specified together")
+    if args.runs < 1 or not 1 <= args.samples <= 64 or not 0 < args.iterations <= 2**31 or args.iterations % args.elements:
+        parser.error(f"need positive runs, 1..64 samples, and a positive multiple of {args.elements} iterations up to 2**31")
+    args.out_root.mkdir(parents=True, exist_ok=True)
+    root = Path(tempfile.mkdtemp(prefix="run-", dir=args.out_root.resolve()))
+    print(f"Logs in {root}", flush=True)
+    runner = args.runner.resolve()
+    if reference is None:
+        guest, sources, control = build_workload(root, args)
+    else:
+        guest, sources, control = replay_workload(root, reference, original)
+    names = cases(args.suite)
+    hashes = {"runner": digest(runner), "guest": digest(guest)}
     pre = launch(runner, guest, root / "prewarm", "aot", root / "cache", prewarm=True)
     coverage = audit_modes(root, runner, guest, args, control)
+    if reference is not None:
+        require(coverage["loops"]["steps"] == reference["coverage"]["loops"]["steps"],
+                "replayed instruction count changed")
     blocks = coverage["aot"]["verified_blocks"]
     require(re.findall(r"built (\d+) blocks", pre) == [str(blocks)], "prewarm and replay block counts differ")
     print(f"Audit {coverage}", flush=True)
@@ -285,6 +360,8 @@ def main():
     report = dict(suite=args.suite, elements=args.elements, iterations=args.iterations,
                   samples=args.samples, runs=args.runs, oracle=args.oracle,
                   results=control, coverage=coverage, median_ns_per_iteration=summary, comparison=stats, sha256=hashes)
+    if reference is not None:
+        report["replayed_from_runner"] = reference["sha256"]["runner"]
     (root / "results.json").write_text(json.dumps(report, indent=2) + "\n")
 
 

@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import bench_nojit
 import compare_nojit
 from bench_nojit import MODES, comparison, digest, live_blocks, read_control, read_times
 from bench_pe_loops import TEST, add_binary_options, aggregate, parse, resolve_binary
@@ -187,6 +188,80 @@ class CombinedReports(unittest.TestCase):
                 combine([a, (b, runs)])
         with self.assertRaises(RuntimeError):
             combine([a, a])
+
+
+class SavedWorkloads(unittest.TestCase):
+    @staticmethod
+    def fixture(root):
+        report, _ = CombinedReports.record("zstd", 2)
+        guest = root / "guest" / "loops.exe"
+        guest.parent.mkdir()
+        guest.write_bytes(b"saved code")
+        report["sha256"].update(guest=digest(guest), zstd_sources={"file.c": "source"})
+        (guest.parent / "control.txt").write_text("".join(f"{name} 123\n" for name in cases("zstd")))
+        (root / "results.json").write_text(json.dumps(report))
+        return report, guest
+
+    def test_reject_multiple_or_partial_compiled_receipts(self):
+        log = "guest instrs 42: aot 0 (0%), runtime_jit 42 (100%)\nruntime_jit_compiles: 1 (reasons: [])\n"
+        self.assertEqual(bench_nojit.compiled_coverage(log, "jit"), {"steps": 42, "compiles": 1})
+        for extra in [log, "guest instrs ?", "runtime_jit_compiles: 2 "]:
+            with self.assertRaises(RuntimeError):
+                bench_nojit.compiled_coverage(log + extra, "jit")
+
+    def test_replay_copies_only_verified_inputs_and_keeps_the_old_run_intact(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            original, guest = self.fixture(root)
+            (guest.parent / "unrelated").touch()
+            out = root / "new"
+            out.mkdir()
+            report, source = bench_nojit.saved_workload(root)
+            copied, sources, control = bench_nojit.replay_workload(out, report, source)
+            self.assertEqual(sources, original["sha256"]["zstd_sources"])
+            self.assertEqual(control, original["results"])
+            self.assertEqual(digest(copied), digest(guest))
+            self.assertEqual(sorted(p.name for p in copied.parent.iterdir()), ["control.txt", "loops.exe"])
+            self.assertEqual(json.loads((root / "results.json").read_text()), original)
+            guest.write_bytes(b"changed")
+            with self.assertRaises(RuntimeError):
+                bench_nojit.saved_workload(root)
+            (root / "after").mkdir()
+            with self.assertRaises(RuntimeError):
+                bench_nojit.replay_workload(root / "after", report, source)
+
+    @patch("builtins.print")
+    def test_replay_checks_the_new_audit_before_starting_rotations(self, _print):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            report, guest = self.fixture(root)
+            coverage = report["coverage"]
+            for mode in coverage.values():
+                mode["steps"] += 1
+            argv = ["bench_nojit", "--replay", str(root), "--out-root", str(root), "--runner", str(guest)]
+            with patch("sys.argv", argv), patch("bench_nojit.build") as build, \
+                    patch("bench_nojit.launch", return_value="built 2 blocks") as launch, \
+                    patch("bench_nojit.audit_modes", return_value=coverage):
+                with self.assertRaisesRegex(RuntimeError, "instruction count"):
+                    bench_nojit.main()
+                build.assert_not_called()
+                launch.assert_called_once()
+                self.assertTrue(launch.call_args.kwargs["prewarm"])
+
+    def test_replay_rejects_changed_controls_settings_and_mismatched_audits(self):
+        for change in ["samples", "iterations", "results", "coverage", "oracle"]:
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                report, _ = self.fixture(root)
+                if change == "results":
+                    report["results"][cases("zstd")[0]] += 1
+                elif change == "coverage":
+                    report["coverage"]["jit"]["steps"] -= 1
+                else:
+                    report[change] = 0
+                (root / "results.json").write_text(json.dumps(report))
+                with self.assertRaises(RuntimeError):
+                    bench_nojit.saved_workload(root)
 
 
 class RunnerComparisons(unittest.TestCase):

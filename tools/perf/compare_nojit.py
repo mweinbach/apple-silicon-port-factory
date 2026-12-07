@@ -12,7 +12,7 @@ from pathlib import Path
 from statistics import geometric_mean, median
 import tempfile
 
-from bench_nojit import MODES, digest, interpreter_coverage, launch, read_control, read_times, require
+from bench_nojit import digest, interpreter_coverage, launch, read_times, require, saved_workload
 from loop_fixtures import cases
 
 
@@ -42,19 +42,10 @@ def paired(runs, names):
 
 
 def compare(folder, baseline, candidate, count, out):
-    report = json.loads((folder / "results.json").read_text())
-    guest = folder / "guest" / "loops.exe"
+    report, guest = saved_workload(folder)
     suite, elements = report["suite"], report["elements"]
     control, names = report["results"], cases(suite)
-    require(report["iterations"] > 0 and report["samples"] > 0, "invalid reference sample configuration")
-    require(set(control) == set(names), "incomplete or unexpected reference results")
-    if report["oracle"]:
-        require(read_control((guest.parent / "control.txt").read_text(), names) == control,
-                "saved x86 results differ from the report")
-    require(set(report["coverage"]) == set(MODES), "incomplete reference coverage")
     expected = report["coverage"]["loops"]["steps"]
-    require(expected > 0 and all(c["steps"] == expected for c in report["coverage"].values()),
-            "inconsistent reference instruction counts")
     runners = {"baseline": baseline, "candidate": candidate}
     files = dict(runners, guest=guest)
     hashes = {key: digest(file) for key, file in files.items()}

@@ -232,6 +232,17 @@ python3 -B tools/perf/bench_nojit.py --suite sqlite --oracle --elements 4096 \
   --sqlite-source /path/to/sqlite-amalgamation
 ```
 
+To repeat all five modes on the same Windows program, use a completed run.
+The new run checks and copies the guest and its saved controls, then prewarms
+a separate cache and repeats the execution audits. It must match the original
+guest instruction count. The report identifies the previous runner. Generating
+a fresh x86 control still requires a new build with `--oracle`.
+
+```sh
+python3 -B tools/perf/bench_nojit.py --replay /path/to/previous/run-xyz \
+  --runner /path/to/new/port-runner --runs 5
+```
+
 To compare interpreter changes, keep both release runners and use the same
 completed `bench_nojit` directory for each pair. The [comparison tool](../tools/perf/compare_nojit.py)
 checks the guest hash, the expected results and both builds’ guest instruction counts.
