@@ -371,8 +371,16 @@ unsafe fn parse_text_segment(fbase: usize) -> Option<(usize, usize)> {
     Some(((addr + slide) as usize, (addr + slide + len) as usize))
 }
 
-/// True if `addr` lies in the `__TEXT` segment of a loaded host image.
+/// Test the host's exact `__TEXT,__text` section before consulting dyld.
+/// Most builtin functions live there. A symbol lookup per export can cost
+/// seconds on large runners. Data and other sections (including static
+/// translations) still go through the normal image and section checks.
 pub fn is_host_code(addr: usize) -> bool {
+    host_text_range().is_some_and(|(start, end)| (start..end).contains(&addr))
+        || is_image_code(addr)
+}
+
+fn is_image_code(addr: usize) -> bool {
     unsafe {
         let mut info: libc::Dl_info = std::mem::zeroed();
         if libc::dladdr(addr as *const libc::c_void, &mut info) == 0 || info.dli_fbase.is_null() {
@@ -399,9 +407,12 @@ pub fn host_binary_base() -> usize {
 }
 
 /// `[start, end)` address range of the host loader binary's `__TEXT,__text` section.
-#[cfg_attr(target_arch = "x86_64", allow(dead_code))]
 pub fn host_text_range() -> Option<(usize, usize)> {
-    text_range_of(host_binary_base())
+    static TEXT: std::sync::OnceLock<Option<(usize, usize)>> = std::sync::OnceLock::new();
+    *TEXT.get_or_init(|| {
+        let base = host_binary_base();
+        if base == 0 { None } else { text_range_of(base) }
+    })
 }
 
 /// Immutable, W^X-separated guest-visible thunk page for a fixed, closed table of internal
@@ -518,6 +529,28 @@ mod tests {
         2
     }
     static DATA: u32 = 0xC0FFEE;
+
+    #[test]
+    fn host_code_cache_matches_loaded_image_sections() {
+        let (start, end) = host_text_range().unwrap();
+        for addr in [
+            0, host_binary_base(), start - 1, start, end - 1, end, f1 as *const () as usize,
+            &DATA as *const u32 as usize, libc::getpid as *const () as usize,
+        ] {
+            assert_eq!(is_host_code(addr), is_image_code(addr), "address {addr:#x}");
+        }
+        let mut local = 0;
+        for dll in win32_rt::builtin_dlls() {
+            for export in dll.exports {
+                let addr = export.ptr.0 as usize;
+                if (start..end).contains(&addr) {
+                    local += 1;
+                }
+                assert_eq!(is_host_code(addr), is_image_code(addr), "{}!{}", dll.name, export.name);
+            }
+        }
+        assert!(local > 0);
+    }
 
     #[test]
     fn export_directory_parses_and_thunks_jump() {

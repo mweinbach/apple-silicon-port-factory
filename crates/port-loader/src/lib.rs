@@ -2018,11 +2018,14 @@ fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
         let pe_win = loader::peek_pe_preferred_window(&probe_pe_path);
         let probe_window = match pe_win {
             Some((pe_base, pe_size, false)) => {
-                let aot_base = x86_runtime::emu::exec_mem::static_aot_preferred_base(&norm)
+                let static_base = x86_runtime::emu::exec_mem::static_aot_preferred_base(&norm);
+                let aot_base = static_base
                     .or_else(|| x86_runtime::emu::aot_cached_preferred_base(&norm, pe_size));
                 let prewarm_exe = args.prewarm_aot || args.emit_static_o.is_some();
                 let live_run = !args.no_run && !args.list_exports && !args.ops_report;
-                if preferred_base_retry || prewarm_exe || (live_run && aot_base.is_some()) {
+                // A linked runner can occupy the guest's preferred window.
+                // Exercise the same placement policy in load-only checks.
+                if preferred_base_retry || prewarm_exe || static_base.is_some() || (live_run && aot_base.is_some()) {
                     let target_base = aot_base.unwrap_or(pe_base);
                     let target_size = if preferred_base_retry {
                         pe_size.max(0x0400_0000)
@@ -2119,14 +2122,14 @@ fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
     w::set_native_va_registrar(x86_runtime::exe::register_native_va);
     w::set_incoming_rsp_reader(x86_runtime::emu::peek_incoming_rsp);
     w::set_unregistered_host_text_checker(x86_runtime::exe::is_unregistered_host_text);
-    for d in w::builtin_dlls() {
-        for e in d.exports {
+    // No guest runs during startup. Publish all verified host functions
+    // in a single dispatch generation, excluding builtin data exports.
+    x86_runtime::exe::register_native_vas(
+        w::builtin_dlls().iter().flat_map(|d| d.exports).filter_map(|e| {
             let p = e.ptr.0 as usize;
-            if crate::builtin_image::is_host_code(p) {
-                x86_runtime::exe::register_native_va(p as u64, p);
-            }
-        }
-    }
+            crate::builtin_image::is_host_code(p).then_some((p as u64, p))
+        }),
+    );
 
     #[cfg(target_arch = "x86_64")]
     {
