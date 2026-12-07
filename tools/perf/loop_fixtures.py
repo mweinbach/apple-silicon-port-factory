@@ -10,6 +10,7 @@ import re
 import struct
 import subprocess
 import zlib
+import zstd_fixture
 
 # Each call visits the same number of elements, even for the short scans.
 # Keep the control-flow and memory cases independent of the optimizer.
@@ -17,12 +18,12 @@ import zlib
 # of two also keep the fixed 16-element short scan's work exact.
 ELEMENT_COUNTS = tuple(1 << shift for shift in range(8, 17))
 DEFAULT_ELEMENTS = 1024
-SUITES = ("assembly", "compiled", "scalar", "compact", "avx2", "mixed", "general", "float", "zlib")
+SUITES = ("assembly", "compiled", "scalar", "compact", "avx2", "mixed", "general", "float", "zlib", "zstd")
 
 
 def c_source(suite: str) -> Path:
     sources = {"mixed": "loop_mixed.c", "general": "loop_general.c",
-               "float": "loop_float.c", "zlib": "loop_zlib.c"}
+               "float": "loop_float.c", "zlib": "loop_zlib.c", "zstd": "loop_zstd.c"}
     return Path(__file__).with_name(sources.get(suite, "loop_workloads.c"))
 
 
@@ -352,7 +353,7 @@ def windows(iterations: int, samples: int, suite: str, elements=DEFAULT_ELEMENTS
 
 
 def build(root: Path, iterations: int, samples: int, oracle: bool, suite="assembly",
-          elements=DEFAULT_ELEMENTS, zlib_source=None) -> Path:
+          elements=DEFAULT_ELEMENTS, zlib_source=None, zstd_lib=None) -> Path:
     root.mkdir(parents=True, exist_ok=True)
     (root / "loops.S").write_text(windows(iterations, samples, suite, elements), encoding="ascii")
     extra = []
@@ -362,16 +363,21 @@ def build(root: Path, iterations: int, samples: int, oracle: bool, suite="assemb
         optimization = "-Oz" if suite == "compact" else "-O2"
         isa = "-mavx2" if suite == "avx2" else "-msse4.2"
         extra = [optimization, "-fno-stack-protector", isa, f"-DELEMENTS={elements}",
-                 f"-DREPEATS={iterations // elements}", "workloads.c"]
+                 f"-DREPEATS={iterations // elements}"]
+        if suite == "zstd":
+            extra = zstd_fixture.compile_guest(root, payload_bytes(elements)[:elements], zstd_lib, extra)
+        else:
+            extra.append("workloads.c")
         if suite == "zlib":
             extra.extend(zlib_flags(root, elements, zlib_source))
         if suite == "scalar":
             extra.extend(["-fno-vectorize", "-fno-slp-vectorize", "-fno-unroll-loops"])
         if suite == "float":
             extra.append("-ffp-contract=off")
-    subprocess.run(["zig", "cc", "-target", "x86_64-windows-gnu", "-nostdlib",
-                    "-Wl,--entry,mainCRTStartup", "-Wl,--subsystem,console",
-                    "-o", "loops.exe", "loops.S", *extra, "-lkernel32"], cwd=root, check=True)
+    if suite != "zstd":
+        subprocess.run(["zig", "cc", "-target", "x86_64-windows-gnu", "-nostdlib",
+                        "-Wl,--entry,mainCRTStartup", "-Wl,--subsystem,console",
+                        "-o", "loops.exe", "loops.S", *extra, "-lkernel32"], cwd=root, check=True)
     if oracle:
         (root / "control.S").write_text(body(iterations, True, suite, elements), encoding="ascii")
         decls = [f"extern unsigned long long bench_{n}(void);" for n in cases(suite)]

@@ -6,7 +6,8 @@ import unittest
 
 from bench_nojit import comparison, live_blocks, read_control, read_times
 from bench_pe_loops import TEST, aggregate, parse
-from loop_fixtures import SUITES, body, cases, float_bytes, zlib_control, zlib_files
+from loop_fixtures import SUITES, body, cases, float_bytes, payload_bytes, zlib_control, zlib_files
+import zstd_fixture
 
 
 class TimingPackets(unittest.TestCase):
@@ -43,6 +44,20 @@ class TimingPackets(unittest.TestCase):
             "lib_inflate": 2554184569541268997,
         })
         self.assertNotEqual(zlib_control(4096, 131072), zlib_control(4096, 65536))
+
+    def test_zstd_external_inputs_and_reference(self):
+        with self.assertRaises(ValueError):
+            zstd_fixture.files(None)
+        data = payload_bytes(4096)[:4096]
+        inputs = zstd_fixture.inputs(data)
+        self.assertEqual(list(inputs), cases("zstd"))
+        self.assertEqual(inputs["zstd_periodic"], data)
+        self.assertEqual(set(inputs["zstd_symbols"]), set(range(32)))
+        self.assertEqual(zstd_fixture.control(data, 131072), {
+            "zstd_periodic": 16271239284842786811,
+            "zstd_symbols": 13678022339631688441,
+        })
+        self.assertNotEqual(zstd_fixture.control(data, 131072), zstd_fixture.control(data, 65536))
 
     def test_guest_and_oracle_coverage(self):
         for suite in SUITES:
