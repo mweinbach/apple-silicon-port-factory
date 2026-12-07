@@ -94,13 +94,13 @@ impl Binary {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Input {
-    bytes: u8,
-    extend: Option<u8>,
+pub(super) struct Input {
+    pub bytes: u8,
+    pub extend: Option<u8>,
 }
 
 impl Input {
-    fn parse(op: &FastOp) -> Option<Self> {
+    pub fn parse(op: &FastOp) -> Option<Self> {
         match op.kind {
             K_VSHUF_RM | K_VINT_RM if vector::full_width(op) => Some(Self {
                 bytes: 1 << (op.w >> 4),
@@ -119,7 +119,7 @@ impl Input {
     }
 
     #[inline(always)]
-    unsafe fn read(self, p: usize, wide: bool) -> (u128, u128) {
+    pub unsafe fn read(self, p: usize, wide: bool) -> (u128, u128) {
         if let Some(code) = self.extend {
             let raw = if self.bytes == 16 {
                 unsafe { mem::load128_acq(p) }

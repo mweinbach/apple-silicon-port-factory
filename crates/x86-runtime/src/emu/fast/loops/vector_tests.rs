@@ -301,3 +301,87 @@ fn wide_then_narrow_copies_keep_repeated_sources_live_and_preserve_high_lanes() 
         }
     });
 }
+
+fn mask_total(two: bool, reverse: bool, equal: bool, shift: u32, align: u32) -> Vec<FastOp> {
+    assemble(|a| {
+        let mut top = a.create_label();
+        a.set_label(&mut top).unwrap();
+        for i in 0..if two { 2 } else { 1 } {
+            let data = [xmm9, xmm6][i];
+            let mask = [xmm8, xmm11][i];
+            let bits = [xmm10, xmm12][i];
+            let sum = [xmm5, xmm14][i];
+            a.vpmovzxbd(data, dword_ptr(rcx + rdx + (i as i32) * 4))
+                .unwrap();
+            if equal {
+                a.vpcmpeqd(mask, data, xmm4).unwrap();
+            } else if reverse {
+                a.vpcmpgtd(mask, xmm4, data).unwrap();
+            } else {
+                a.vpcmpgtd(mask, data, xmm4).unwrap();
+            }
+            a.vpsrld(bits, mask, shift).unwrap();
+            a.vpalignr(xmm3, bits, if i == 0 { xmm2 } else { xmm10 }, align)
+                .unwrap();
+            a.vpxor(xmm3, xmm1, xmm3).unwrap();
+            a.vpand(xmm3, mask, xmm3).unwrap();
+            a.vpaddd(sum, sum, xmm3).unwrap();
+        }
+        a.add(rdx, if two { 8 } else { 4 }).unwrap();
+        a.vmovdqa(xmm2, if two { xmm12 } else { xmm10 }).unwrap();
+        a.cmp(rdx, r8).unwrap();
+        a.jb(top).unwrap();
+    })
+}
+
+#[test]
+fn carried_masks_preserve_every_alignment_byte_and_lanes_with_distinct_thresholds() {
+    with_upper_state(|mut cpu| {
+        let mut data: [u8; 1024] = core::array::from_fn(|i| (i * 71 + i / 5) as u8);
+        for variant in 0..8 {
+            for offset in 0..16 {
+                let ops = mask_total(
+                    variant & 1 != 0,
+                    variant & 2 != 0,
+                    variant & 4 != 0,
+                    if offset == 12 { 31 } else { offset * 2 + 1 },
+                    offset,
+                );
+                assert!(
+                    matches!(Kernel::compile(&ops), Some(Kernel::Masks(_))),
+                    "variant {variant} offset {offset}"
+                );
+                cpu.gpr[1] = data.as_ptr() as u64 + u64::from(offset);
+                cpu.gpr[2] = 0;
+                cpu.gpr[8] = 251;
+                cpu.xmm[4] = 0xffff_ffff_0000_0041_0000_00b2_0000_005d;
+                cpu.xmm[1] = 0x1357_9bdf_0000_0001_ffff_ffff_0101_0101;
+                cpu.xmm[2] = 0x9e37_79b9_7f4a_7c15_1234_5678_0fed_cba9;
+                for limit in [0, 1, 2, 7, 53, 140] {
+                    compare(&ops, &cpu, limit, &mut data);
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn carried_masks_reject_inconsistent_lane_chains_and_mutable_inputs() {
+    let ops = mask_total(true, false, false, 31, 12);
+    for i in 0..10 {
+        let mut bad = ops.clone();
+        match i {
+            0 => bad[3].r1 = 8,
+            1 => bad[7].disp += 1,
+            2 => bad[8].r1 = 9,
+            3 => bad[9].imm ^= 1,
+            4 => bad[10].r1 = 2,
+            5 => bad[10].imm ^= 1,
+            6 => bad[11].imm = 5 << 8,
+            7 => bad[13].r0 = 5,
+            8 => bad[14].imm = 4,
+            _ => bad[15].r1 = 10,
+        }
+        assert!(Kernel::compile(&bad).is_none(), "case {i}");
+    }
+}
