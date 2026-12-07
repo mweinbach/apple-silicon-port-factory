@@ -3,7 +3,7 @@
 //! proven to contain only the operations below and the final SUB/ADD
 //! overwrites all arithmetic flags before they can be consumed.
 
-use super::control::Down;
+use super::control::Count;
 use super::*;
 
 mod dispatch;
@@ -24,7 +24,7 @@ const _: () = {
 };
 
 pub(super) struct Registers {
-    count: Down,
+    count: Count,
     regs: [u8; SLOTS],
     rows: [u8; COLUMNS],
     args: [u64; COLUMNS],
@@ -46,7 +46,7 @@ struct Encoder {
 impl Registers {
     pub(super) fn compile(body: &[FastOp], cc: u8) -> Option<Self> {
         let (test, arithmetic) = body.split_last()?;
-        let count = Down::parse(test, cc)?;
+        let count = Count::parse(test, cc)?;
         if arithmetic.is_empty() || arithmetic.len() > COLUMNS {
             return None;
         }

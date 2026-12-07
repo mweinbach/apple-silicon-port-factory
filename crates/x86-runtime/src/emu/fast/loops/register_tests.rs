@@ -123,3 +123,73 @@ fn register_plans_reject_counter_inputs_partial_writes_and_unknown_effects() {
         assert!(Kernel::compile(&ops).is_none(), "variant={variant}");
     }
 }
+
+#[test]
+fn counter_steps_preserve_wrap_residues_and_original_carry() {
+    for wide in [false, true] {
+        for delta in [-65535, -257, -4, -2, -1, 1, 2, 6, 65535] {
+            for add in [false, true] {
+                let ops = assemble(|a| {
+                    let mut top = a.create_label();
+                    a.set_label(&mut top).unwrap();
+                    a.add(rax, r9).unwrap();
+                    match (add, wide) {
+                        (false, false) => a.sub(ecx, delta),
+                        (false, true) => a.sub(rcx, delta),
+                        (true, false) => a.add(ecx, delta),
+                        (true, true) => a.add(rcx, delta),
+                    }
+                    .unwrap();
+                    a.jne(top).unwrap();
+                });
+                let distance = if add {
+                    -i64::from(delta)
+                } else {
+                    i64::from(delta)
+                };
+                for start in [
+                    0,
+                    distance,
+                    distance * 7,
+                    distance * 7 + 1,
+                    distance * 7 - 1,
+                    i32::MIN as i64,
+                    i64::MAX,
+                ] {
+                    let mut cpu = input();
+                    cpu.gpr[1] = start as u64;
+                    for limit in [1, 6, 7, 8, 29] {
+                        compare(&ops, &cpu, limit, &mut []);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn immediate_pointer_end_matches_unsigned_and_not_equal_backedges() {
+    for below in [true, false] {
+        let ops = assemble(|a| {
+            let mut top = a.create_label();
+            a.set_label(&mut top).unwrap();
+            a.add(rax, qword_ptr(rdx + rcx * 2)).unwrap();
+            a.add(rcx, 4).unwrap();
+            a.cmp(rcx, 120).unwrap();
+            if below {
+                a.jb(top).unwrap();
+            } else {
+                a.jne(top).unwrap();
+            }
+        });
+        for start in [0, 1, 4, 116, 117, 120, 121] {
+            let mut cpu = input();
+            let mut data: [u8; 640] = core::array::from_fn(|i| (i * 97 + i / 3) as u8);
+            cpu.gpr[1] = start;
+            cpu.gpr[2] = data.as_ptr() as u64;
+            for limit in [1, 4, 33, 45] {
+                compare(&ops, &cpu, limit, &mut data);
+            }
+        }
+    }
+}

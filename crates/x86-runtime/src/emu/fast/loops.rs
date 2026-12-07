@@ -212,7 +212,9 @@ impl Plans {
         if slot.off != off || usize::from(slot.len) != len || budget < len as u32 {
             return 0;
         }
-        let limit = budget / len as u32;
+        // This also bounds the arithmetic in 32-bit counter proofs when
+        // a diagnostic caller supplies a larger budget than a normal burst.
+        let limit = (budget / len as u32).min(u32::from(u16::MAX));
         // The ARM64 memory kernels use the same acquire/release helpers
         // as FastOp. Respect an explicit request for the plain memory path.
         if !matches!(slot.kernel, Kernel::Registers(_)) && !mem::tso() {

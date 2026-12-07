@@ -34,57 +34,88 @@ impl Step {
     }
 }
 
+/// An ADD/SUB counter whose nonzero result takes the backedge. Keep the
+/// original opcode, since ADD -k and SUB k disagree on CF.
 #[derive(Clone, Copy)]
-pub(super) struct Down {
+pub(super) struct Count {
     pub reg: u8,
     pub width: u8,
     add: bool,
+    amount: i32,
 }
 
-impl Down {
+impl Count {
     pub fn parse(op: &FastOp, cc: u8) -> Option<Self> {
-        (cc == 6
-            && op.kind == K_ALU_RI
-            && ((op.x == A_SUB && op.imm == 1)
-                || (op.x == A_ADD
-                    && op.imm
-                        == if op.w == 32 {
-                            u32::MAX as u64
-                        } else {
-                            u64::MAX
-                        }))
-            && matches!(op.w, 32 | 64)
-            && writable(op.r0))
-        .then_some(Self {
+        if cc != 6
+            || op.kind != K_ALU_RI
+            || !matches!(op.x, A_ADD | A_SUB)
+            || !matches!(op.w, 32 | 64)
+            || !writable(op.r0)
+        {
+            return None;
+        }
+        let imm = if op.w == 32 {
+            op.imm as i32 as i64
+        } else {
+            op.imm as i64
+        };
+        if !(1..=u16::MAX as u64).contains(&imm.unsigned_abs()) {
+            return None;
+        }
+        Some(Self {
             reg: op.r0,
             width: op.w,
             add: op.x == A_ADD,
+            amount: imm as i32,
         })
+    }
+
+    #[inline]
+    fn delta(self) -> i64 {
+        if self.add {
+            self.amount as i64
+        } else {
+            -(self.amount as i64)
+        }
     }
 
     #[inline]
     pub fn trips(self, cpu: &Cpu, limit: u32) -> u32 {
         let start = cpu.rget(self.reg, self.width);
-        // A do-while loop starting at zero executes through the wrap.
-        if start == 0 {
-            limit
+        let delta = self.delta();
+        let distance = if delta < 0 {
+            start
         } else {
-            start.min(u64::from(limit)) as u32
-        }
+            start.wrapping_neg() & W_MASK[(self.width >> 4) as usize]
+        };
+        // Neither a zero initial count nor an unreachable residue can
+        // encounter zero in this burst. The two 16-bit bounds ensure the
+        // total index change is less than 2^32 even for the narrow form.
+        debug_assert!(limit <= u32::from(u16::MAX));
+        trips_to(distance, delta.unsigned_abs(), limit)
     }
 
     #[inline]
     pub fn finish(self, cpu: &mut Cpu, trips: u32) {
         let penultimate = cpu
             .rget(self.reg, self.width)
-            .wrapping_sub(u64::from(trips - 1));
-        // ADD -1 and SUB 1 disagree on CF even when the result is identical.
+            .wrapping_add_signed(self.delta() * i64::from(trips - 1));
+        let imm = self.amount as i64 as u64;
         let value = if self.add {
-            cpu.update_flags_add(penultimate, u64::MAX, u32::from(self.width))
+            cpu.update_flags_add(penultimate, imm, u32::from(self.width))
         } else {
-            cpu.update_flags_sub(penultimate, 1, u32::from(self.width))
+            cpu.update_flags_sub(penultimate, imm, u32::from(self.width))
         };
         cpu.rset(self.reg, self.width, value);
+    }
+}
+
+#[inline]
+fn trips_to(distance: u64, delta: u64, limit: u32) -> u32 {
+    if distance == 0 || distance > delta * u64::from(limit) || distance % delta != 0 {
+        limit
+    } else {
+        (distance / delta) as u32
     }
 }
 
@@ -92,29 +123,28 @@ impl Down {
 /// address. The caller must prove that `other()` is not written in the body.
 #[derive(Clone, Copy)]
 pub(super) enum Stop {
-    Count(Down),
-    Compare { end: u8, below: bool },
+    Count(Count),
+    Compare { end: u8, imm: u64, below: bool },
 }
 
 impl Stop {
     pub fn parse(op: &FastOp, cc: u8, step: Step) -> Option<Self> {
-        if let Some(count) = Down::parse(op, cc) {
+        if let Some(count) = Count::parse(op, cc) {
             return (count.reg != step.reg).then_some(Self::Count(count));
         }
-        if op.kind == K_CMPJ_RR
-            && op.x == A_CMP
-            && op.w == 64
-            && op.r0 == step.reg
-            && op.r1 < 16
-            && op.r1 != step.reg
-            && matches!(cc, 3 | 6)
-        {
-            return Some(Self::Compare {
-                end: op.r1,
-                below: cc == 3,
-            });
+        if op.x != A_CMP || op.w != 64 || op.r0 != step.reg || !matches!(cc, 3 | 6) {
+            return None;
         }
-        None
+        let end = match op.kind {
+            K_CMPJ_RI => RNONE,
+            K_CMPJ_RR if op.r1 < 16 && op.r1 != step.reg => op.r1,
+            _ => return None,
+        };
+        Some(Self::Compare {
+            end,
+            imm: op.imm,
+            below: cc == 3,
+        })
     }
 
     pub fn other(self) -> u8 {
@@ -132,9 +162,13 @@ impl Stop {
     pub fn trips(self, cpu: &Cpu, step: Step, limit: u32) -> u32 {
         match self {
             Self::Count(count) => count.trips(cpu, limit),
-            Self::Compare { end, below } => {
+            Self::Compare { end, imm, below } => {
                 let start = cpu.gpr[step.reg as usize];
-                let end = cpu.gpr[end as usize];
+                let end = if end == RNONE {
+                    imm
+                } else {
+                    cpu.gpr[end as usize]
+                };
                 if below {
                     // Do not reason about unsigned ordering across a wrap.
                     if start.checked_add(step.delta * u64::from(limit)).is_none() {
@@ -143,14 +177,7 @@ impl Stop {
                     let distance = end.saturating_sub(start);
                     distance.div_ceil(step.delta).max(1).min(u64::from(limit)) as u32
                 } else {
-                    let distance = end.wrapping_sub(start);
-                    // The maximum total increment is strictly less than 2^64.
-                    // A residue or equality on entry cannot hit this end in-budget.
-                    if distance != 0 && distance % step.delta == 0 {
-                        (distance / step.delta).min(u64::from(limit)) as u32
-                    } else {
-                        limit
-                    }
+                    trips_to(end.wrapping_sub(start), step.delta, limit)
                 }
             }
         }
@@ -161,8 +188,13 @@ impl Stop {
         step.finish(cpu, trips);
         match self {
             Self::Count(count) => count.finish(cpu, trips),
-            Self::Compare { end, .. } => {
-                cpu.update_flags_sub(cpu.gpr[step.reg as usize], cpu.gpr[end as usize], 64);
+            Self::Compare { end, imm, .. } => {
+                let rhs = if end == RNONE {
+                    imm
+                } else {
+                    cpu.gpr[end as usize]
+                };
+                cpu.update_flags_sub(cpu.gpr[step.reg as usize], rhs, 64);
             }
         }
     }

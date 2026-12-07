@@ -2,7 +2,7 @@
 //! its next address after consuming the previous load. Stop at the last
 //! complete trip on a bad address and let the normal fault path resume.
 
-use super::control::{Down, Step, Stop};
+use super::control::{Count, Step, Stop};
 use super::*;
 
 pub(super) struct Reduction {
@@ -110,7 +110,7 @@ pub(super) struct Chase {
 }
 
 enum ChaseStop {
-    Count(Down),
+    Count(Count),
     NonNull { increment: Option<(u8, u8)> },
 }
 
@@ -134,7 +134,7 @@ impl Chase {
         } else {
             addr.index = RNONE;
         }
-        let stop = if let Some(count) = Down::parse(test, cc) {
+        let stop = if let Some(count) = Count::parse(test, cc) {
             if !extra.is_empty() || count.reg == link || addr.scale(count.reg) != 0 {
                 return None;
             }

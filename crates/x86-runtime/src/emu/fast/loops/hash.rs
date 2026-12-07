@@ -2,7 +2,7 @@
 //! fold mask, table contents and shift count) come from the guest.
 //! The table path issues one real data-dependent load per input byte.
 
-use super::control::{Down, Step, Stop};
+use super::control::{Count, Step, Stop};
 use super::*;
 
 pub(super) struct Multiply {
@@ -150,7 +150,7 @@ pub(super) struct Table {
     source: Address,
     table: Address,
     step: Step,
-    count: Down,
+    count: Count,
     byte: u8,
     index: u8,
     acc: u8,
@@ -162,7 +162,7 @@ impl Table {
         let [a, b, c, d, e, f, test] = body else {
             return None;
         };
-        let count = Down::parse(test, cc)?;
+        let count = Count::parse(test, cc)?;
         // The two byte reads (input and low accumulator byte) commute
         // only after proving that their destinations do not alias.
         let (load, update, low, xor, shift, mix) = if a.kind == K_MOVZX_RM {
