@@ -80,6 +80,34 @@ enum Term {
     Sum(u8, u8, u8),
 }
 
+enum Last {
+    // The final scalar addition can supply carry to the loop control.
+    Scalar(Box<[FastOp]>),
+    // Only the last definition of a temporary is observable. Slots
+    // 0..8 name loads in guest order and 8..12 name products by lane.
+    Vectors { mode: u8, dst: [u8; 12] },
+}
+
+impl Last {
+    fn new(input: Input, ops: &[FastOp], terms: &[Term; 16], split: bool) -> Self {
+        let mode = match input {
+            Input::Scalar { .. } => return Self::Scalar(ops.into()),
+            Input::Bytes(m) | Input::Words(m) | Input::Vector(m) => m,
+        };
+        let mut dst = [RNONE; 12];
+        for (r, &term) in terms.iter().enumerate() {
+            let slot = match term {
+                Term::Entry(_) | Term::Sum(..) => continue,
+                Term::Load(i) => i,
+                // Each proven pair has a distinct lower-numbered load.
+                Term::Product(x, _) => 8 + if split { x } else { x / 2 },
+            };
+            dst[slot as usize] = r as u8;
+        }
+        Self::Vectors { mode, dst }
+    }
+}
+
 pub(super) struct Product {
     cursor: Cursor,
     starts: [Address; 2],
@@ -89,7 +117,7 @@ pub(super) struct Product {
     regs: [u8; 4],
     lanes: u8,
     split: bool,
-    tail: Box<[FastOp]>,
+    tail: Last,
 }
 
 impl Product {
@@ -197,7 +225,7 @@ impl Product {
                     regs,
                     lanes: lanes as u8,
                     split,
-                    tail: ops.into(),
+                    tail: Last::new(input, ops, &values, split),
                 });
             }
         }
@@ -205,7 +233,10 @@ impl Product {
     }
 
     pub(super) fn heap_bytes(&self) -> usize {
-        core::mem::size_of_val(&*self.tail)
+        match &self.tail {
+            Last::Scalar(ops) => core::mem::size_of_val(&**ops),
+            Last::Vectors { .. } => 0,
+        }
     }
 
     pub(super) unsafe fn run(&self, cpu: &mut Cpu, limit: u32) -> u32 {
@@ -231,12 +262,75 @@ impl Product {
             }
             self.cursor.finish(cpu, n - 1);
         }
-        for op in &self.tail {
-            let fx = unsafe { exec(cpu, op) };
-            debug_assert!(matches!(fx, Fx::Done));
+        match &self.tail {
+            Last::Scalar(ops) => {
+                for op in ops {
+                    let fx = unsafe { exec(cpu, op) };
+                    debug_assert!(matches!(fx, Fx::Done));
+                }
+            }
+            Last::Vectors { mode, dst } => {
+                let off = (n - 1) as usize * self.lanes as usize * self.input.bytes() as usize;
+                let starts = [a as usize + off, b as usize + off];
+                unsafe { self.last_vectors(cpu, starts, *mode, dst) };
+            }
         }
         self.cursor.finish(cpu, 1);
         n
+    }
+
+    // Both ranges have been checked through the last load. The proof
+    // consumed exactly two loads, one product and one distinct accumulator
+    // update per lane. Publish the surviving temporaries from these reads,
+    // even if a later multiply reused an earlier load's destination.
+    unsafe fn last_vectors(&self, cpu: &mut Cpu, [a, b]: [usize; 2], mode: u8, dst: &[u8; 12]) {
+        let n = self.lanes as usize;
+        let bytes = self.input.bytes() as usize;
+        let read = |p| unsafe {
+            match self.input {
+                Input::Bytes(_) => sk::pmovsx_zx(mem::load_acq(p, 32) as u128, 3, false).0,
+                Input::Words(_) => sk::pmovsx_zx(mem::load_acq(p, 64) as u128, 1, false).0,
+                Input::Vector(_) => mem::load128_acq(p),
+                Input::Scalar { .. } => unreachable!(),
+            }
+        };
+        let mut inputs = [0u128; 8];
+        if self.split {
+            for i in 0..n {
+                inputs[i] = read(a + i * bytes);
+            }
+            for i in 0..n {
+                inputs[n + i] = read(b + i * bytes);
+            }
+        } else {
+            for i in 0..n {
+                inputs[i * 2] = read(a + i * bytes);
+                inputs[i * 2 + 1] = read(b + i * bytes);
+            }
+        }
+        for i in 0..n * 2 {
+            if dst[i] != RNONE {
+                vector::put(cpu, dst[i], mode, inputs[i], 0);
+            }
+        }
+        for i in 0..n {
+            let (x, y) = if self.split {
+                (inputs[i], inputs[i + n])
+            } else {
+                (inputs[i * 2], inputs[i * 2 + 1])
+            };
+            let product = if self.mul == VI_PMADDWD {
+                sk::pmaddwd(x, y)
+            } else {
+                sk::pmulld(x, y)
+            };
+            if dst[8 + i] != RNONE {
+                vector::put(cpu, dst[8 + i], mode, product, 0);
+            }
+            let acc = self.regs[i];
+            let sum = sk::paddd(cpu.xmm[acc as usize], product);
+            vector::put(cpu, acc, self.sum_mode, sum, cpu.ymm_hi[acc as usize]);
+        }
     }
 
     unsafe fn accumulate<const N: usize>(&self, cpu: &mut Cpu, starts: [usize; 2], n: u32) {

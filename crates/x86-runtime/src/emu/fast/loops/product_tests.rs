@@ -222,3 +222,34 @@ fn narrow_word_products_carry_only_the_proven_upper_accumulator_lanes() {
         }
     });
 }
+
+#[test]
+fn final_products_publish_both_sources_and_only_the_surviving_multiply() {
+    let ops = assemble(|a| {
+        a.vmovdqu(xmm3, xmmword_ptr(rcx + rax)).unwrap();
+        a.vmovdqu(xmm4, xmmword_ptr(rdx + rax)).unwrap();
+        a.vpmulld(xmm5, xmm4, xmm3).unwrap();
+        a.vpaddd(ymm0, ymm5, ymm0).unwrap();
+        a.vmovdqu(xmm6, xmmword_ptr(rcx + rax + 16)).unwrap();
+        a.vmovdqu(xmm7, xmmword_ptr(rdx + rax + 16)).unwrap();
+        a.vpmulld(xmm5, xmm6, xmm7).unwrap();
+        a.vpaddd(ymm1, ymm1, ymm5).unwrap();
+        a.add(rax, 32).unwrap();
+        a.jne(BASE).unwrap();
+    });
+    let Some(Kernel::Product(product)) = Kernel::compile(&ops) else {
+        panic!("renamed vector products must be recognized")
+    };
+    assert_eq!(product.heap_bytes(), 0);
+    vector_tests::with_upper_state(|mut cpu| {
+        let mut data: [u8; 2048] = core::array::from_fn(|i| (i * 89 + i / 17) as u8);
+        cpu.gpr[0] = (-512i64) as u64;
+        for skew in 0..16 {
+            cpu.gpr[1] = data.as_ptr() as u64 + 512 + skew;
+            cpu.gpr[2] = cpu.gpr[1] + 101;
+            for limit in 0..=17 {
+                compare(&ops, &cpu, limit, &mut data);
+            }
+        }
+    });
+}
