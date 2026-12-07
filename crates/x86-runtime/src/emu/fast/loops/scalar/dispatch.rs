@@ -407,6 +407,16 @@ pub(super) unsafe fn run(
             select!(),
             streams::read_pair!(),
             streams::read_tag!(),
+            // SHR r64,imm / TZCNT r32,src32 / OR r32,imm. Preserve both
+            // destinations in program order, including when they alias.
+            "139: ldr {v}, [{regs}, {s}, lsl #3]", "ldr {tmp}, [{op}, #16]",
+            "lsr {v}, {v}, {tmp}", "str {v}, [{regs}, {s}, lsl #3]",
+            "rbit {pa:w}, {v:w}", "clz {pa:w}, {pa:w}",
+            "add {pending}, {op}, #64", "ldr {pb}, [{op}, #80]",
+            "orr {v:w}, {pa:w}, {pb:w}", put!(),
+            "add {stream}, {stream}, #4", "add {op}, {op}, #96",
+            "subs {left}, {left}, #3", "b.eq 9f",
+            select!(),
             ".p2align 14",
             "3:",
             alu!("w", rr!(), put_integer!()), unary!("w", put_integer!(), "", ""),
@@ -440,8 +450,8 @@ pub(super) unsafe fn run(
             // 64..69. CMP and TEST, register first operand.
             compare!(rr!()), compare!(ri!()),
             compare!(concat!("tbnz {tok:w}, #7, 142b\n", guard!(), "ldarb {pb:w}, [{addr}]")),
-            compare!(ordered_load!(1, "h", "{pb:w}")),
-            compare!(ordered_load!(3, "", "{pb:w}")),
+            compare!(concat!("tbnz {tok:w}, #7, 139b\n", ordered_load!(1, "h", "{pb:w}"))),
+            compare!(concat!("tbnz {tok:w}, #7, 145f\n", ordered_load!(3, "", "{pb:w}"))),
             compare!(ordered_load!(7, "", "{pb}")),
             // 70..89. Immediate stores and ordinary (unlocked) memory ALU.
             row!("tbnz {tok:w}, #7, 140b", guard!(), "ldr {v:w}, [{op}, #16]", "stlrb {v:w}, [{addr}]"),

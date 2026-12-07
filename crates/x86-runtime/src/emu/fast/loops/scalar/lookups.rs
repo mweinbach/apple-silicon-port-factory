@@ -114,11 +114,31 @@ pub(super) fn fuse(ops: &[FastOp], rows: &mut [u16]) {
             *row |= 1 << 12;
         }
     }
+    for (row, window) in rows.iter_mut().zip(ops.windows(3)) {
+        let [shift, count, tag] = window else {
+            unreachable!()
+        };
+        // Count trailing zeros in the shifted word and set a tag in
+        // the result. The final OR supersedes every intermediate flag.
+        if (shift.kind, shift.w, shift.x) == (K_SHIFT_RI, 64, S_SHR)
+            && (count.kind, count.w, count.r1) == (K_TZCNT_RR, 32, shift.r0)
+            && (tag.kind, tag.w, tag.r0, tag.x) == (K_ALU_RI, 32, count.r0, A_OR)
+        {
+            *row = u16::from_le_bytes([67 | VARIANT, count.r0 | (shift.r0 << 4)]);
+        }
+    }
     // Convert a bit count to bytes, retreat and publish a memory cursor,
     // reload the bit reservoir and realign it by the remaining low bits.
-    for (row, window) in rows.iter_mut().zip(ops.windows(9)) {
-        let [copy, shr, old, sub, save, load, set, mask, shift] = window else {
-            unreachable!()
+    for (i, row) in rows.iter_mut().enumerate() {
+        let [copy, shr, rest @ ..] = &ops[i..] else {
+            break;
+        };
+        let (stash, tail) = match rest {
+            [save, rest @ ..] if save.kind == K_MOV_RR => (Some(save), rest),
+            _ => (None, rest),
+        };
+        let [old, sub, save, load, set, mask, shift, ..] = tail else {
+            continue;
         };
         let (bytes, ptr, out) = (copy.r0, old.r0, load.r0);
         if (copy.kind, copy.w, copy.r1) == (K_MOV_RR, 32, 1)
@@ -137,7 +157,17 @@ pub(super) fn fuse(ops: &[FastOp], rows: &mut [u16]) {
             && (mask.kind, mask.w, mask.r0, mask.x, mask.imm) == (K_ALU_RI, 8, 1, A_AND, 7)
             && (shift.kind, shift.w, shift.r0, shift.x) == (K_SHIFT_RCL, 64, out, S_SHL)
         {
-            *row = u16::from_le_bytes([MEMORY | VARIANT, bytes | (old.base << 4)]);
+            let selector = if let Some(mov) = stash {
+                // Preserve the old value of the register used for the
+                // new cursor. Only reorder across independent registers.
+                if mov.w != 64 || mov.r1 != ptr || [bytes, ptr, old.base, 1].contains(&mov.r0) {
+                    continue;
+                }
+                68
+            } else {
+                MEMORY
+            };
+            *row = u16::from_le_bytes([selector | VARIANT, bytes | (old.base << 4)]);
         }
     }
     // Index a table with the high bits of a stream. Publish the low word

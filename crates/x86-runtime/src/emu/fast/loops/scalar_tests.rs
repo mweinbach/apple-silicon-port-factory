@@ -844,6 +844,93 @@ fn scalar_cursor_refill_requires_the_exact_memory_and_register_dependencies() {
     }
 }
 
+#[test]
+fn scalar_shift_count_and_tag_preserves_both_destinations_and_final_flags() {
+    for dst in [ecx, r8d, ebx] {
+        for shift in 1..64 {
+            for mask in [0x20, -1, i32::MIN] {
+                let ops = assemble(|a| {
+                    a.shr(rbx, shift).unwrap();
+                    a.tzcnt(dst, ebx).unwrap();
+                    a.or(dst, mask).unwrap();
+                    a.ret().unwrap();
+                });
+                let mut tokens = Box::default();
+                scalar::prepare(&ops, &mut tokens, 0, ops.len()).unwrap();
+                assert_eq!(tokens[0] as u8, 67 | 128);
+                for track in [0, 1] {
+                    for src in [0, u64::MAX, 1 << shift, 1 << 63, 0x9ff1_ba51_0000_8408] {
+                        let mut cpu = input();
+                        cpu.jx.lb_on = track;
+                        cpu.gpr[3] = src;
+                        check(&ops, &cpu, 3, &mut []);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn scalar_refill_can_save_the_old_cursor_and_restart_at_each_failed_read() {
+    let mut data = [0u64; 8];
+    let base = data.as_mut_ptr() as u64;
+    for output in [rax, rbx, r8] {
+        let ops = assemble(|a| {
+            a.mov(edx, ecx).unwrap();
+            a.shr(edx, 3).unwrap();
+            a.mov(rax, r8).unwrap();
+            a.mov(r8, qword_ptr(rbp + 16)).unwrap();
+            a.sub(r8, rdx).unwrap();
+            a.mov(qword_ptr(rbp + 16), r8).unwrap();
+            a.mov(output, qword_ptr(r8)).unwrap();
+            a.or(output, 1).unwrap();
+            a.and(cl, 7).unwrap();
+            a.shl(output, cl).unwrap();
+            a.adc(edi, 1).unwrap();
+        });
+        let fused = |ops: &[FastOp]| {
+            let mut tokens = Box::default();
+            scalar::prepare(ops, &mut tokens, 0, ops.len()).is_some() && tokens[0] as u8 == 68 | 128
+        };
+        assert!(fused(&ops));
+        for align in 0..8 {
+            let slot = base + 32 + align;
+            for (address, value, done) in [
+                (0u64, base, 3),
+                (slot, 0, 6),
+                (slot, u64::MAX, 6),
+                (slot, slot, 10),
+                (slot, base + align, 10),
+            ] {
+                for count in [0u64, 7, 8, 32, 63, 255, u64::MAX] {
+                    for track in [0, 1] {
+                        let mut cpu = input();
+                        cpu.jx.lb_on = track;
+                        cpu.gpr[1] = count;
+                        cpu.gpr[5] = address.wrapping_sub(16);
+                        data.fill(0x0011_ee22_9fef_0080);
+                        let before = value.wrapping_add(u64::from(count as u32 >> 3));
+                        unsafe { core::ptr::write_unaligned(slot as *mut u64, before) };
+                        check(&ops, &cpu, done, &mut data);
+                    }
+                }
+            }
+        }
+        assert!(!fused(&ops[..10]));
+        for edit in 0..6 {
+            let mut other = ops.clone();
+            match edit {
+                0 => other[2].r1 = 2,
+                1 => other[2].w = 32,
+                2..=5 => other[2].r0 = [1, 2, 5, 8][edit - 2],
+                _ => unreachable!(),
+            }
+            assert!(!fused(&other));
+        }
+    }
+}
+
 fn byte_stream_ops(branch: bool) -> Vec<FastOp> {
     assemble(|a| {
         a.cmp(edi, 0).unwrap();

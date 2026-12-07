@@ -60,6 +60,12 @@ macro_rules! read_tag {
 macro_rules! refill {
     () => {
         concat!(
+            // A copy between SHR and the cursor load is independent
+            // of the byte count. Advance once and share every guard.
+            "145: ldrb {tmp:w}, [{op}, #92]\nand {tmp:w}, {tmp:w}, #15\n",
+            "ldrb {v:w}, [{op}, #91]\nand {v:w}, {v:w}, #15\n",
+            "ldr {tmp}, [{regs}, {tmp}, lsl #3]\nstr {tmp}, [{regs}, {v}, lsl #3]\n",
+            "add {stream}, {stream}, #2\nadd {op}, {op}, #32\nsub {left}, {left}, #1\n",
             "90: ldr {addr}, [{regs}, {s}, lsl #3]\nldr {tmp}, [{op}, #72]\n",
             "add {addr}, {addr}, {tmp}\nldr {v:w}, [{regs}, #8]\n",
             "lsr {pb:w}, {v:w}, #3\nstr {pb}, [{regs}, {d}, lsl #3]\n",
@@ -69,7 +75,8 @@ macro_rules! refill {
             "91: ldr {pa}, [{addr}]\ndmb ishld\nsub {v}, {pa}, {pb}\n",
             "dmb ish\nstr {v}, [{addr}]\n",
             "92: ldrb {d:w}, [{op}, #91]\nand {d:w}, {d:w}, #15\n",
-            put!(), "\n",
+            put!(),
+            "\n",
             "sub {tmp}, {v}, #16, lsl #12\ncmp {tmp}, {limit}\nb.hi 93f\n",
             "tst {v}, #7\nb.ne 95f\nldar {v}, [{v}]\nb 96f\n",
             "95: ldr {v}, [{v}]\ndmb ishld\n",
@@ -78,12 +85,16 @@ macro_rules! refill {
             "ldrb {d:w}, [{op}, #187]\nand {d:w}, {d:w}, #15\n",
             "mov {pb}, #7\nadd {pending}, {op}, #224\ncbz {tmp:w}, 97f\n",
             "mov {pa}, {v}\nmov {pb}, {tmp}\nadd {pending}, {op}, #256\nlsl {v}, {v}, {tmp}\n",
-            "97: ", put!(), "\n",
+            "97: ",
+            put!(),
+            "\n",
             "add {stream}, {stream}, #16\nadd {op}, {op}, #288\n",
             "subs {left}, {left}, #9\nb.eq 9f\n",
             select!(),
             "93: add {pending}, {op}, #96\nsub {left}, {left}, #5\nb 9f\n",
-            "94: mov {pa}, {v}\nmov {pb}, #3\nadd {pending}, {op}, #32\nsub {left}, {left}, #2\nb 9f\n"
+            "94: mov {pa}, {v}\nmov {pb}, #3\nadd {pending}, {op}, #32\n",
+            "and {tmp:w}, {tok:w}, #127\ncmp {tmp:w}, #68\ncsel {pending}, {op}, {pending}, eq\n",
+            "sub {left}, {left}, #2\nb 9f\n"
         )
     };
 }
