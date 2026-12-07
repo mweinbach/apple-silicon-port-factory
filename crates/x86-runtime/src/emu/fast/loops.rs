@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
 mod aggregate;
+mod batch;
 mod control;
 mod coupled;
 mod fold;
@@ -244,6 +245,7 @@ kernels! {
     VectorTransfer(vector::VectorTransfer) => VECTOR_TRANSFER("vector_transfer") heap;
     Fold(fold::Fold) => FOLD("fold") heap;
     Coupled(coupled::Coupled) => COUPLED("coupled") heap split;
+    Batch(batch::Batch) => BATCH("batch") heap split;
 }
 
 impl Plans {

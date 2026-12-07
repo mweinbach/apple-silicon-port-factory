@@ -399,3 +399,6 @@ mod coupled_tests;
 
 #[path = "indirect_tests.rs"]
 mod indirect_tests;
+
+#[path = "batch_tests.rs"]
+mod batch_tests;

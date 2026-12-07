@@ -141,7 +141,25 @@ fn product_proof_rejects_reused_terms_changed_width_and_cross_lane_carries() {
             7 => bad[7].w |= VM_V128,
             _ => bad[8].imm += 2,
         }
-        assert!(Kernel::compile(&bad).is_none(), "case {i}");
+        let (branch, body) = bad.split_last().unwrap();
+        assert!(
+            product::Product::compile(body, branch.x).is_none(),
+            "case {i}"
+        );
+        // A general column program can still implement changed load
+        // layouts and maps. It must use the modified operands verbatim.
+        if let Some(kernel) = Kernel::compile(&bad) {
+            assert!(matches!(kernel, Kernel::Batch(_)), "case {i}");
+            let mut data: [u8; 4096] = core::array::from_fn(|j| (j * 73 + j / 7) as u8);
+            let mut cpu = input();
+            cpu.gpr[0] = (-640i64) as u64;
+            cpu.gpr[1] = data.as_ptr() as u64 + 1204;
+            cpu.gpr[2] = cpu.gpr[1] + 901;
+            cpu.gpr[9] = 3;
+            for limit in [1, 15, 16, 17] {
+                compare(&bad, &cpu, limit, &mut data);
+            }
+        }
     }
 }
 
