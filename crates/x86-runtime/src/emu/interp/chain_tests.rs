@@ -451,6 +451,58 @@ fn direct_links_reuse_only_the_matching_arm_and_recheck_the_live_budget() {
 }
 
 #[test]
+fn xmm_transfers_can_cross_a_cached_branch_and_stop_at_the_store() {
+    let head = guest(|a| {
+        let mut taken = a.create_label();
+        a.cmp(ecx, 1).unwrap();
+        a.movups(xmm15, xmmword_ptr(rsi)).unwrap();
+        a.je(taken).unwrap();
+        a.movups(xmmword_ptr(rdi), xmm15).unwrap();
+        a.jmp(r10).unwrap();
+        a.set_label(&mut taken).unwrap();
+        a.movdqu(xmmword_ptr(rdi + 1), xmm15).unwrap();
+        a.jmp(r10).unwrap();
+    });
+    let (mut bc, ips, epoch) = stamp::<3>(head);
+    let start = BlockCache::slot(head);
+    bc.scalar_edges.publish(bc.index[start].burst_tag);
+    for taken in [false, true] {
+        let offset = usize::from(taken);
+        for valid in [true, false, true] {
+            let mut data: [u8; 32] = core::array::from_fn(|i| i as u8 ^ 0xf7);
+            let mut expected = data;
+            let loaded = u128::from_le_bytes(data[3..19].try_into().unwrap());
+            if valid {
+                expected.copy_within(3..19, 4 + offset);
+            }
+            let mut cpu = Cpu::new_zeroed();
+            cpu.jx.lb_on = 0;
+            cpu.gpr[1] = offset as u64;
+            cpu.gpr[6] = data.as_mut_ptr() as u64 + 3;
+            cpu.gpr[7] = if valid {
+                data.as_mut_ptr() as u64 + 4
+            } else {
+                (1 << 47) - 15
+            };
+            cpu.ymm_hi[15] = u128::MAX;
+            cpu.jx.ymm_dirty = 1 << 15;
+            cpu.rip = head;
+            let p = unsafe { scalar::run_chain(&mut cpu, &bc, start, epoch, 5) };
+            assert_eq!(p.table_chains, 1);
+            assert_eq!(p.slot, BlockCache::slot(ips[1 + offset]));
+            assert_eq!(
+                (p.steps, p.done),
+                (3 + u32::from(valid), usize::from(valid))
+            );
+            assert_eq!(cpu.zf, taken);
+            assert_eq!((cpu.xmm[15], cpu.ymm_hi[15]), (loaded, u128::MAX));
+            assert_eq!(cpu.jx.ymm_dirty, 1 << 15);
+            assert_eq!(data, expected);
+        }
+    }
+}
+
+#[test]
 fn colliding_direct_sources_do_not_share_a_destination() {
     let (mut bc, ips, epoch) = graph(false);
     let [start, fall, taken, tail] = ips.map(BlockCache::slot);

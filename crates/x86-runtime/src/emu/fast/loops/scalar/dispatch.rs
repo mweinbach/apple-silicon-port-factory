@@ -213,6 +213,9 @@ macro_rules! guard {
     () => {
         concat!(address!(), guard!(range))
     };
+    (vector) => {
+        "sub {tmp}, {addr}, #16, lsl #12\nsub {v}, {limit}, #8\ncmp {tmp}, {v}\nb.hi 9f\n"
+    };
     (range) => {
         "sub {tmp}, {addr}, #16, lsl #12\ncmp {tmp}, {limit}\nb.hi 9f\n"
     };
@@ -402,7 +405,7 @@ mod streams;
 /// token. Only scratch registers may change on a declined transfer.
 #[inline(always)]
 pub(super) unsafe fn run(
-    regs: &mut [u64; 16],
+    cpu: &mut Cpu,
     ops: *const FastOp,
     tokens: *const u16,
     n: usize,
@@ -414,8 +417,8 @@ pub(super) unsafe fn run(
     let mut left = n;
     let mut written = u64::from(flags.partial) << 16;
     // SAFETY: every row fits within its 32-instruction alignment.
-    // All accesses have a numeric guard for eight bytes. Acquire and
-    // release instructions also require natural alignment.
+    // Scalar accesses guard eight bytes, XMM transfers guard sixteen.
+    // Acquire and release instructions also require natural alignment.
     // A guard precedes every mutation of the pending producer for that op.
     unsafe {
         core::arch::asm!(
@@ -476,8 +479,14 @@ pub(super) unsafe fn run(
             row!("tbnz {tok:w}, #7, 61f", "ldr {v}, [{regs}, {s}, lsl #3]", "sxtw {v}, {v:w}", put!()),
             row!(ordered_load!(3, "", "{v:w}"), "sxtw {v}, {v:w}", put!()),
             // 96..109. Base + displacement, with no index or scale to decode.
-            row!(base!(), "mov {v:w}, {addr:w}", put!()),
-            row!(base!(), "str {addr}, [{regs}, {d}, lsl #3]"),
+            // Share the LEA rows with full-register moves. Read or write
+            // exactly one Q register, with the same barriers as vector::narrow.
+            row!("tbz {tok:w}, #7, 150f", address!(), guard!(vector),
+                 "ldr q0, [{addr}]", "dmb ishld", "str q0, [{xmm}, {d}, lsl #4]", "b 151f",
+                 "150:", base!(), "mov {v:w}, {addr:w}", put!(), "151:"),
+            row!("tbz {tok:w}, #7, 150f", address!(), guard!(vector),
+                 "ldr q0, [{xmm}, {d}, lsl #4]", "dmb ishst", "str q0, [{addr}]", "b 151f",
+                 "150:", base!(), "str {addr}, [{regs}, {d}, lsl #3]", "151:"),
             row!(guard!(base), "ldarb {v:w}, [{addr}]", put!()),
             load_row!(1, "h", "{v:w}", guard!(base)),
             load_row!(3, "", "{v:w}", guard!(base)),
@@ -692,7 +701,9 @@ pub(super) unsafe fn run(
             current = inout(reg) cursor.entry,
             budget = inout(reg) cursor.budget,
             links = inout(reg) cursor.links,
-            regs = in(reg) regs.as_mut_ptr(),
+            regs = in(reg) cpu.gpr.as_mut_ptr(),
+            xmm = in(reg) cpu.xmm.as_mut_ptr(),
+            out("v0") _,
             stream = inout(reg) tokens => _,
             op = inout(reg) ops => _,
             left = inout(reg) left,

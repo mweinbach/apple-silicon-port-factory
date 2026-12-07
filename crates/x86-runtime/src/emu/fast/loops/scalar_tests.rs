@@ -325,6 +325,81 @@ fn scalar_base_displacements_keep_indexed_and_unaligned_accesses_distinct() {
 }
 
 #[test]
+fn mixed_xmm_copies_preserve_flags_lanes_and_the_first_declined_access() {
+    let ops = assemble(|a| {
+        a.cmp(r11d, r12d).unwrap();
+        a.mov(r9b, bl).unwrap();
+        a.movups(xmm4, xmmword_ptr(rsi + rdx * 2 - 2)).unwrap();
+        a.movups(xmmword_ptr(rdi), xmm4).unwrap();
+        a.movdqu(xmm15, xmmword_ptr(rsi + 3)).unwrap();
+        a.movdqu(xmmword_ptr(r8 + rdx * 8), xmm15).unwrap();
+        a.cmovb(r9, rdx).unwrap();
+        a.adc(ebx, ecx).unwrap();
+    });
+    for tracking in [0, 1] {
+        for skew in 0..16 {
+            for offset in [-9i64, 0, 1, 3, 15, 40] {
+                let mut data: [u64; 16] =
+                    core::array::from_fn(|i| (i as u64 + 109).wrapping_mul(0x3847_d521_eec3_31b7));
+                let mut cpu = input();
+                cpu.jx.lb_on = tracking;
+                let base = data.as_mut_ptr() as u64 + 24 + skew;
+                cpu.gpr[2] = 1;
+                cpu.gpr[6] = base;
+                cpu.gpr[7] = base.wrapping_add_signed(offset);
+                cpu.gpr[8] = base - 9;
+                cpu.gpr[11] = skew & 1;
+                cpu.gpr[12] = 1;
+                check(&ops, &cpu, 7, &mut data);
+                for invalid in [0xffff, (1 << 47) - 15, u64::MAX] {
+                    for (reg, adjustment, count) in [(6, 0, 2), (7, 0, 3), (8, 8, 5)] {
+                        let mut bad = cpu.clone();
+                        bad.gpr[reg] = invalid - adjustment;
+                        check(&ops, &bad, count, &mut data);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn mixed_xmm_moves_require_full_width_legacy_loads_and_ordered_vector_memory() {
+    let ops = assemble(|a| {
+        a.movups(xmm15, xmmword_ptr(rsi)).unwrap();
+        a.movups(xmmword_ptr(rdi), xmm15).unwrap();
+        a.mov(rax, rcx).unwrap();
+        a.cmp(eax, edx).unwrap();
+        a.nop().unwrap();
+    });
+    let rejects =
+        |ops: &[FastOp]| scalar::prepare(ops, &mut Box::default(), 0, ops.len()).is_none();
+    assert!(!rejects(&ops));
+    for mutation in 0..9 {
+        let mut changed = ops.clone();
+        match mutation {
+            0 => changed[0].w |= VM_V128,
+            1 => changed[0].w = 5 << 4 | VM_V256,
+            2 => changed[0].w = 3 << 4,
+            3 => changed[0].x = VS_PSHUFD,
+            4 => changed[0].base = RNONE,
+            5 => changed[0].r0 = 16,
+            6 => changed[1].r1 = 16,
+            7 => changed[1].w = 5 << 4,
+            _ => changed[1].index = RNONE + 1,
+        }
+        assert!(rejects(&changed), "mutation {mutation}");
+    }
+    let rejected = mem::TEST_TSO_VEC.with(|tso| {
+        let old = tso.replace(Some(false));
+        let result = rejects(&ops);
+        tso.set(old);
+        result
+    });
+    assert!(rejected);
+}
+
+#[test]
 fn scalar_partial_guards_retain_conditional_widths_and_high_byte_sources() {
     let ops = assemble(|a| {
         a.cmp(rax, rbx).unwrap();

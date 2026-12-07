@@ -36,7 +36,8 @@ const MIXED_WIDTHS: u16 = 1 << 4;
 
 fn writes_register(op: &FastOp) -> bool {
     match op.kind {
-        K_NOP | K_PUSH_R | K_MOV_MR | K_MOV_MI | K_ALU_MI | K_ALU_MR | K_MUL1_R => false,
+        K_NOP | K_PUSH_R | K_MOV_MR | K_MOV_MI | K_ALU_MI | K_ALU_MR | K_MUL1_R | K_VSHUF_RM
+        | K_VST => false,
         K_SHIFT_RCL | K_CMOV_RR if op.w == 64 => false,
         K_BSR_RR | K_BSF_RR | K_TZCNT_RR | K_LZCNT_RR => false,
         K_HI8 => op.r0 != 0x40,
@@ -71,6 +72,19 @@ fn encode(op: &FastOp, compare: bool) -> Option<(u16, u16)> {
     let writes = writes_register(op);
     let id = match op.kind {
         K_NOP => 39,
+        // Legacy MOV loads preserve the upper lanes. VEX loads must
+        // clear them and stay on their existing vector path.
+        K_VSHUF_RM | K_VST if op.index <= RNONE && mem::tso_vec() => {
+            src = op.base;
+            match op.kind {
+                K_VSHUF_RM if op.w == (4 << 4 | VM_LEG) && sub == VS_MOV => 96 | VARIANT,
+                K_VST if op.w == 4 << 4 => {
+                    dst = op.r1;
+                    97 | VARIANT
+                }
+                _ => return None,
+            }
+        }
         // The index is masked by the operand width. BT is read-only
         // and can use SP as either input. The memory forms stay out.
         K_BT_RR if matches!(op.w, 16 | 32 | 64) => 91 | VARIANT,
@@ -396,7 +410,7 @@ pub(in crate::emu) unsafe fn run(
     let mut pending = Pending::default();
     let progress = unsafe {
         dispatch::run(
-            &mut cpu.gpr,
+            cpu,
             ops,
             tokens,
             count(tag),

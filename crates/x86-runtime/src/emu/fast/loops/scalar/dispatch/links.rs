@@ -31,6 +31,8 @@ pub(in super::super) fn tail(prefix: &[FastOp], branch: &FastOp) -> u16 {
                 | K_MOV_RM
                 | K_MOV_MR
                 | K_MOV_MI
+                | K_VSHUF_RM
+                | K_VST
                 | K_MOVSX_RR
                 | K_MOVSX_RM
                 | K_MOVZX_RR

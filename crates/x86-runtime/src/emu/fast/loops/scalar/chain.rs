@@ -68,7 +68,7 @@ pub(in crate::emu) unsafe fn run_chain(
             links,
         };
         let progress =
-            unsafe { dispatch::run(&mut cpu.gpr, ops, tokens, n, &mut flags, graph, &mut cursor) };
+            unsafe { dispatch::run(cpu, ops, tokens, n, &mut flags, graph, &mut cursor) };
         if cursor.links != links {
             #[cfg(test)]
             {
