@@ -3000,16 +3000,16 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "0",
         description: "Enable the bounded ARM64 register interpreter for eligible FastOp bursts.",
         affects_aot_key: false,
-        crates: &["x86-runtime"],
+        crates: &["port-loader", "x86-runtime"],
     },
     KnobSpec {
         name: "PORT_INTERP_LOOPS",
         aliases: &[],
         kind: KnobType::Bool,
         default: "0",
-        description: "Run eligible interpreter loops in bounded, statically compiled kernels.",
+        description: "Run eligible interpreter loops and straight-line prefixes in bounded, statically compiled kernels.",
         affects_aot_key: false,
-        crates: &["x86-runtime"],
+        crates: &["port-loader", "x86-runtime"],
     },
     KnobSpec {
         name: "PORT_INTERP_LOOP_STATS",
@@ -3018,7 +3018,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "0",
         description: "Report actual guest instruction counts per interpreter loop kernel at exit.",
         affects_aot_key: false,
-        crates: &["x86-runtime"],
+        crates: &["port-loader", "x86-runtime"],
     },
     KnobSpec {
         name: "PORT_IOS_GPU_BUDGET_CAP_MB",
@@ -3090,7 +3090,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "1",
         description: "Enable x86-64 to ARM64 block JIT translator (0 = interpreter only).",
         affects_aot_key: false,
-        crates: &["x86-runtime"],
+        crates: &["port-loader", "x86-runtime"],
     },
     KnobSpec {
         name: "PORT_JIT_ALLOW",
@@ -5086,6 +5086,7 @@ mod tests {
         ("PORT_DXBC_PSO_MANIFEST", TestInput, &["dxil-metal"]),
         ("PORT_GEOMETRY_MANIFEST", TestInput, &["d3d12-metal"]),
         ("PORT_GEOMETRY_TEST_MSC_COMBINED", TestInput, &["d3d12-metal"]),
+        ("PORT_INTERP_BENCH_PE", TestInput, &["x86-runtime"]),
         ("PORT_NATIVE_DXIL_ASSERT_NO_CONVERTER", TestInput, &["dxil-metal"]),
         ("PORT_NATIVE_DXIL_CASE", TestInput, &["dxil-metal"]),
         ("PORT_NATIVE_DXIL_CASES", TestInput, &["dxil-metal"]),
@@ -5118,6 +5119,7 @@ mod tests {
         ("PORT_TEST_GRAPHICS_KEYS", TestInput, &["d3d12-metal"]),
         ("PORT_TEST_GRAPHICS_LIBRARIES", TestInput, &["dxil-metal"]),
         ("PORT_TEST_GRAPHICS_MANIFEST", TestInput, &["d3d12-metal", "dxil-metal"]),
+        ("PORT_TEST_INTERP_LOOPS", TestInput, &["port-loader"]),
         // The linear trials take a recipe directory, shader hash or list, and
         // comma-separated words for constants, input and expected output.
         ("PORT_TEST_LINEAR_CONSTANTS", TestInput, &["d3d12-metal"]),

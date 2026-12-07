@@ -3,9 +3,10 @@
 //! Silicon.
 //!
 //! Each test builds a self-checking Windows x86-64 PE executable and runs it
-//! twice:
+//! in two standard modes and an optional third mode.
 //! 1. Live ARM64 JIT (`PORT_AOT=0`)
 //! 2. Prewarmed `.aot` block cache (`--prewarm-aot` followed by `PORT_AOT=1`)
+//! 3. Optional interpreter with `PORT_TEST_INTERP_LOOPS=1` and a private empty cache
 //!
 //! Assertions verify documented Windows API semantics rather than current
 //! runtime quirks.

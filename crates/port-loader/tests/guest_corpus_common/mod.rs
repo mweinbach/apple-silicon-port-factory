@@ -6,7 +6,8 @@
 //! the live JIT (`PORT_AOT=0`) and once from a prewarmed `.aot` cache
 //! (`--prewarm-aot` followed by `PORT_AOT=1`), and asserts exit status,
 //! documented markers, AOT cache activation, and zero unexpected runtime/stub
-//! errors.
+//! errors. Set `PORT_TEST_INTERP_LOOPS=1` to also require a separate
+//! interpreter run with both translation tiers disabled.
 #![allow(dead_code)]
 
 use std::path::{Path, PathBuf};
@@ -173,6 +174,7 @@ pub fn compile_cpp_guest(
 pub enum ExecMode {
     LiveJit,
     PrewarmedAot,
+    InterpreterLoops,
 }
 
 impl ExecMode {
@@ -180,6 +182,7 @@ impl ExecMode {
         match self {
             Self::LiveJit => "live-jit",
             Self::PrewarmedAot => "prewarmed-aot",
+            Self::InterpreterLoops => "interpreter-loops",
         }
     }
 }
@@ -313,8 +316,11 @@ pub fn run_guest(
     std::fs::create_dir_all(aot_dir).unwrap();
 
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_port-runner"));
+    let jit = if mode == ExecMode::InterpreterLoops { "0" } else { "1" };
     cmd.arg("--pe")
         .arg(exe_path)
+        .env("PORT_JIT", jit)
+        .env("AW2_JIT", jit)
         .env("PORT_LOG_DIR", &log_dir)
         .env("PORT_AOT_DIR", aot_dir)
         .env("AW2_DRIVE_C", &drive_c)
@@ -332,6 +338,13 @@ pub fn run_guest(
         }
         ExecMode::PrewarmedAot => {
             cmd.env("PORT_AOT", "1").env("AW2_DLL_AOT", "1");
+        }
+        ExecMode::InterpreterLoops => {
+            cmd.env("PORT_AOT", "0")
+                .env("AW2_DLL_AOT", "0")
+                .env("PORT_INTERP_ARM64", "0")
+                .env("PORT_INTERP_LOOPS", "1")
+                .env("PORT_INTERP_LOOP_STATS", "1");
         }
     }
 
@@ -362,6 +375,14 @@ pub fn assert_clean_run(
         assert!(
             res.log.contains("emu aot:") && res.log.contains("blocks live"),
             "{name} ({label}) did not load prewarmed .aot blocks:\n{}",
+            res.log
+        );
+    }
+    if mode == ExecMode::InterpreterLoops {
+        assert!(
+            res.log.contains("translator disabled (AW2_JIT=0)")
+                && !res.log.contains("blocks live"),
+            "{name} ({label}) could not confirm interpreter-only execution:\n{}",
             res.log
         );
     }
@@ -402,4 +423,11 @@ pub fn run_guest_both_modes(
 
     let aot_res = run_guest(work_dir, exe_path, &aot_dir, ExecMode::PrewarmedAot, timeout);
     assert_clean_run(name, ExecMode::PrewarmedAot, &aot_res, required_markers);
+
+    if std::env::var("PORT_TEST_INTERP_LOOPS").as_deref() == Ok("1") {
+        let mode = ExecMode::InterpreterLoops;
+        let res = run_guest(work_dir, exe_path, &work_dir.join("unused-cache"), mode, timeout);
+        assert_clean_run(name, mode, &res, required_markers);
+        eprintln!("{name} ({}) verified", mode.label());
+    }
 }
