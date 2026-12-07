@@ -144,3 +144,63 @@ fn product_proof_rejects_reused_terms_changed_width_and_cross_lane_carries() {
         assert!(Kernel::compile(&bad).is_none(), "case {i}");
     }
 }
+
+#[test]
+fn narrow_word_products_carry_only_the_proven_upper_accumulator_lanes() {
+    vector_tests::with_upper_state(|mut cpu| {
+        let mut data: [u8; 2048] = core::array::from_fn(|i| (i * 73 + i / 7) as u8);
+        for lanes in [1, 2, 4] {
+            for wide in [false, true] {
+                let ops = assemble(|a| {
+                    let mut top = a.create_label();
+                    a.set_label(&mut top).unwrap();
+                    let source = [xmm4, xmm5, xmm6, xmm7];
+                    for i in 0..lanes {
+                        a.vpmovzxbw(source[i], qword_ptr(rcx + rax + 8 * i as i32))
+                            .unwrap();
+                    }
+                    for i in 0..lanes {
+                        a.vpmovzxbw(xmm8, qword_ptr(rdx + rax + 8 * i as i32))
+                            .unwrap();
+                        a.vpmaddwd(source[i], xmm8, source[i]).unwrap();
+                    }
+                    for i in 0..lanes {
+                        if wide {
+                            let sum = [ymm0, ymm1, ymm2, ymm3][i];
+                            a.vpaddd(sum, [ymm4, ymm5, ymm6, ymm7][i], sum).unwrap();
+                        } else {
+                            let sum = [xmm0, xmm1, xmm2, xmm3][i];
+                            a.vpaddd(sum, source[i], sum).unwrap();
+                        }
+                    }
+                    a.add(rax, 8 * lanes as i32).unwrap();
+                    a.jne(top).unwrap();
+                });
+                assert!(matches!(Kernel::compile(&ops), Some(Kernel::Product(_))));
+                for skew in 0..8 {
+                    cpu.gpr[0] = (8 * 17 * lanes as u64).wrapping_neg();
+                    cpu.gpr[1] = data.as_ptr() as u64 + 640 + skew;
+                    cpu.gpr[2] = cpu.gpr[1] + 607 + skew;
+                    for limit in [0, 1, 2, 7, 19] {
+                        compare(&ops, &cpu, limit, &mut data);
+                    }
+                }
+                if wide {
+                    let mut bad = ops.clone();
+                    bad[lanes + 1].x = VI_PMULLD;
+                    assert!(Kernel::compile(&bad).is_none());
+                    let mut legacy = ops.clone();
+                    for op in &mut legacy[..3 * lanes] {
+                        op.w &= !3;
+                    }
+                    assert!(Kernel::compile(&legacy).is_none());
+                    if lanes > 1 {
+                        let mut mixed = ops.clone();
+                        mixed[3 * lanes].w = VM_V128;
+                        assert!(Kernel::compile(&mixed).is_none());
+                    }
+                }
+            }
+        }
+    });
+}

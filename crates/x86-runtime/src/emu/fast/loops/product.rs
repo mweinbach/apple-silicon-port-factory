@@ -11,6 +11,7 @@ use crate::emu::simd_kernels as sk;
 enum Input {
     Scalar { width: u8, bits: u8 },
     Bytes(u8),
+    Words(u8),
     Vector(u8),
 }
 
@@ -26,6 +27,9 @@ impl Input {
             K_PMOVX if op.x & 0x20 != 0 && op.w >> 2 == 3 && op.imm == 32 && mode <= VM_V128 => {
                 Some(Self::Bytes(mode))
             }
+            K_PMOVX if op.x & 0x20 != 0 && op.w >> 2 == 1 && op.imm == 64 && mode <= VM_V128 => {
+                Some(Self::Words(mode))
+            }
             K_VSHUF_RM if op.x & 63 == VS_MOV && vector::full_width(op) && mode <= VM_V128 => {
                 Some(Self::Vector(mode))
             }
@@ -37,6 +41,7 @@ impl Input {
         match self {
             Self::Scalar { bits, .. } => u64::from(bits / 8),
             Self::Bytes(_) => 4,
+            Self::Words(_) => 8,
             Self::Vector(_) => 16,
         }
     }
@@ -51,7 +56,15 @@ impl Input {
                 };
                 Some((kind, op.r0, op.r1))
             }
-            Self::Bytes(mode) | Self::Vector(mode) if op.kind == K_VINT_RR && op.w & 3 == mode => {
+            Self::Bytes(mode) | Self::Words(mode) | Self::Vector(mode) if op.kind == K_VINT_RR => {
+                // A VEX.128 multiply clears its upper half. A subsequent
+                // YMM add therefore preserves the high accumulator lanes.
+                // Legacy SSE would retain unrelated high product bits.
+                if op.w & 3 != mode
+                    && !(mode == VM_V128 && op.w & 3 == VM_V256 && op.x & 63 == VI_PADDD)
+                {
+                    return None;
+                }
                 Some((op.x & 63, (op.imm >> 8) as u8 & 15, op.r1))
             }
             _ => None,
@@ -72,6 +85,7 @@ pub(super) struct Product {
     starts: [Address; 2],
     input: Input,
     mul: u8,
+    sum_mode: u8,
     regs: [u8; 4],
     lanes: u8,
     split: bool,
@@ -90,6 +104,7 @@ impl Product {
         let mut loads = Vec::with_capacity(lanes * 2);
         let mut values: [Term; 16] = core::array::from_fn(|i| Term::Entry(i as u8));
         let (mut live, mut written, mut mul) = (0u16, 0u16, None);
+        let mut sum_mode = None;
         for op in ops {
             let reg = op.r0;
             if reg >= 16 || scalar && (!writable(reg) || cursor.protected(reg)) {
@@ -108,13 +123,21 @@ impl Product {
                 live |= ((1 << left) | (1 << right)) & !written;
                 match (a, b, kind) {
                     (Term::Load(x), Term::Load(y), VI_PMADDWD | VI_PMULLD) if x != y => {
-                        if mul.replace(kind).is_some_and(|old| old != kind) {
+                        if mul.replace(kind).is_some_and(|old| old != kind)
+                            || matches!(input, Input::Words(_)) && kind != VI_PMADDWD
+                        {
                             return None;
                         }
                         Term::Product(x.min(y), x.max(y))
                     }
                     (Term::Product(x, y), Term::Entry(acc), VI_PADDD)
-                    | (Term::Entry(acc), Term::Product(x, y), VI_PADDD) => Term::Sum(acc, x, y),
+                    | (Term::Entry(acc), Term::Product(x, y), VI_PADDD) => {
+                        let mode = op.w & 3;
+                        if sum_mode.replace(mode).is_some_and(|old| old != mode) {
+                            return None;
+                        }
+                        Term::Sum(acc, x, y)
+                    }
                     _ => return None,
                 }
             };
@@ -170,6 +193,7 @@ impl Product {
                     starts,
                     input,
                     mul: mul?,
+                    sum_mode: sum_mode?,
                     regs,
                     lanes: lanes as u8,
                     split,
@@ -243,9 +267,28 @@ impl Product {
                     cpu.rset(r, width, v);
                 }
             }
-            Input::Vector(mode) | Input::Bytes(mode) => {
+            Input::Vector(_) | Input::Bytes(_) | Input::Words(_) => {
                 let mut sums: [u128; N] = core::array::from_fn(|i| cpu.xmm[regs[i] as usize]);
-                if matches!(self.input, Input::Bytes(_)) {
+                if matches!(self.input, Input::Words(_)) {
+                    // Each widened word lies in 0..=255. The pairwise
+                    // sum of unsigned byte products equals signed PMADDWD
+                    // here, even when the accumulator wraps.
+                    use core::arch::aarch64::{uint32x4_t, vcreate_u8, vmull_u8, vpadalq_u16};
+                    let read = |p| unsafe { mem::load_acq(p, 64) as u128 };
+                    fold(
+                        &mut sums,
+                        starts,
+                        n,
+                        8,
+                        self.split,
+                        read,
+                        |v, x, y| unsafe {
+                            let pairs = vmull_u8(vcreate_u8(x as u64), vcreate_u8(y as u64));
+                            let acc = core::mem::transmute::<u128, uint32x4_t>(v);
+                            core::mem::transmute::<uint32x4_t, u128>(vpadalq_u16(acc, pairs))
+                        },
+                    );
+                } else if matches!(self.input, Input::Bytes(_)) {
                     // PMOVZXBD leaves the upper word of every dword zero
                     // and the lower word nonnegative: PMADDWD and PMULLD
                     // are identical for this proven input.
@@ -267,7 +310,7 @@ impl Product {
                     }
                 }
                 for (&r, v) in regs.iter().zip(sums) {
-                    vector::put(cpu, r, mode, v, 0);
+                    vector::put(cpu, r, self.sum_mode, v, cpu.ymm_hi[r as usize]);
                 }
             }
         }

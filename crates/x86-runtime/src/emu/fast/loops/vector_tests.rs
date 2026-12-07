@@ -1,7 +1,7 @@
 use super::*;
 use crate::emu::avx512::{avx512_restore, avx512_snapshot};
 
-fn with_upper_state(run: impl FnOnce(Cpu)) {
+pub(super) fn with_upper_state(run: impl FnOnce(Cpu)) {
     let old = avx512_snapshot();
     let mut seeded = old;
     seeded.zmm_hi = core::array::from_fn(|i| [u128::MAX, 0xa55a ^ i as u128]);
@@ -158,7 +158,7 @@ fn alternating_lanes() -> Vec<FastOp> {
 fn packed_reductions_match_full_and_extending_loads_with_interleaved_lanes() {
     with_upper_state(|mut cpu| {
         let mut cases = vec![alternating_lanes()];
-        for variant in 0..9 {
+        for variant in 0..12 {
             cases.push(assemble(|a| {
                 let mut top = a.create_label();
                 a.set_label(&mut top).unwrap();
@@ -202,6 +202,21 @@ fn packed_reductions_match_full_and_extending_loads_with_interleaved_lanes() {
                         a.vpmovzxwd(ymm5, xmmword_ptr(rcx + rdx)).unwrap();
                         a.vpaddd(ymm0, ymm0, ymm5).unwrap();
                         16
+                    }
+                    8 => {
+                        a.vpmovzxbq(ymm6, dword_ptr(rcx + rdx)).unwrap();
+                        a.vpaddq(ymm0, ymm0, ymm6).unwrap();
+                        4
+                    }
+                    9 => {
+                        a.vpmovzxbd(ymm7, qword_ptr(rcx + rdx)).unwrap();
+                        a.vpaddd(ymm2, ymm7, ymm2).unwrap();
+                        8
+                    }
+                    10 => {
+                        a.vpmaxud(ymm0, ymm0, ymmword_ptr(rcx + rdx)).unwrap();
+                        a.vpmaxud(ymm2, ymm2, ymmword_ptr(rcx + rdx + 32)).unwrap();
+                        64
                     }
                     _ => {
                         a.paddb(xmm3, xmmword_ptr(rcx + rdx)).unwrap();
