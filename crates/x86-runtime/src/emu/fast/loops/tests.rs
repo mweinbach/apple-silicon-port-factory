@@ -402,3 +402,6 @@ mod indirect_tests;
 
 #[path = "batch_tests.rs"]
 mod batch_tests;
+
+#[path = "weighted_tests.rs"]
+mod weighted_tests;

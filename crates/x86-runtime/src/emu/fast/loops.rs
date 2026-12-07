@@ -45,6 +45,7 @@ mod stream;
 mod tests;
 mod transfer;
 mod vector;
+mod weighted;
 
 pub(in crate::emu) const MODE_BIT: u64 = 1 << 32;
 pub(in crate::emu) const TAG: u8 = u8::MAX;
@@ -246,6 +247,7 @@ kernels! {
     Fold(fold::Fold) => FOLD("fold") heap;
     Coupled(coupled::Coupled) => COUPLED("coupled") heap split;
     Batch(batch::Batch) => BATCH("batch") heap split;
+    Weighted(weighted::Weighted) => WEIGHTED("weighted") heap;
 }
 
 impl Plans {
