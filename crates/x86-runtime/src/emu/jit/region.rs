@@ -59,7 +59,7 @@ fn pure(op: &FastOp) -> bool {
         return false;
     }
     match op.kind {
-        K_MOV_RI | K_NEG_R | K_NOT_R | K_BSWAP_R => true,
+        K_MOV_RI | K_INC_R | K_DEC_R | K_NEG_R | K_NOT_R | K_BSWAP_R => true,
         K_MOV_RR => op.r1 < 16,
         K_MOVZX_RR => op.r1 < 16 && matches!(op.x & 63, 8 | 16),
         K_MOVSX_RR => op.r1 < 16 && matches!(op.x & 63, 8 | 16 | 32),
@@ -188,7 +188,7 @@ fn region_op(op: &FastOp) -> bool {
 /// full-width writes would already have reached Cpu at previous edges and
 /// which have executed in the current original block. Only joined blocks
 /// use this temporary table. No additional data is serialized.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct GuardPlan {
     pub(super) defer: [u16; BLK_MAX_INSNS],
     pub(super) starts: u32,
@@ -332,7 +332,7 @@ unsafe fn join(
         // Interior entries still link to the shared tail, bounding duplication
         // to one additional copy per loop header.
         let closes_loop = matches!(q.term, Term::Jcc { target, .. } if target == root)
-            && stats.removed != 0
+            && (stats.removed != 0 || stats.branches != 0)
             && q.k <= 4;
         if !closes_loop && matches!(q.term, Term::Jcc { target, .. } if target <= t) {
             break;
@@ -365,7 +365,9 @@ unsafe fn join(
         let comparison = matches!(candidate.term, Term::Jcc { .. }) && short_comparison(&q);
         // Charge a second link for Jcc and a return dispatch for RET. Permit
         // short jump trampolines and comparisons. Require other clones to
-        // remove work before accepting their extra code.
+        // remove work before accepting their extra code. A proved branch
+        // also eliminates the second link even if an eager flag store
+        // has to remain for a later side exit.
         let extra = match candidate.term {
             Term::Jmp(_) => 0,
             Term::Jcc { .. } => 1,
@@ -375,12 +377,30 @@ unsafe fn join(
             .iter()
             .filter(|op| op.kind != fast::K_NOP)
             .count();
-        if !closes_loop
-            && !comparison
-            && (cloned + extra > usize::from(delta.removed) + 2
-                || (delta.removed == 0 && (extra != 0 || cloned > 1)))
-        {
-            break;
+        let profitable = |removed: u8| {
+            if closes_loop {
+                return stats.removed != 0 || removed != 0;
+            }
+            comparison
+                || (cloned + extra <= usize::from(removed) + 2
+                    && (removed != 0 || delta.branches != 0 || (extra == 0 && cloned <= 1)))
+        };
+        if !profitable(delta.removed) {
+            if stats.branches == 0 {
+                break;
+            }
+            // A folded Jcc can retain an eager flag store provisionally.
+            // Price the region as if it ended here, without deleting any
+            // values a further extension could expose at a new guard.
+            let mut end = candidate.clone();
+            let mut plan = guards.clone();
+            plan.enter(p, &q, stats.joins == 0);
+            plan.finish_flags(&end);
+            let mut cost = delta;
+            simplify_runs(&mut end, &mut cost, &plan.flags);
+            if !profitable(cost.removed) {
+                break;
+            }
         }
         guards.enter(p, &q, stats.joins == 0);
         stats.forward_slots = p.k as u8;
@@ -427,6 +447,8 @@ fn writes(op: &FastOp) -> bool {
             | K_MOVZX_RR
             | K_MOVSX_RR
             | K_LEA
+            | K_INC_R
+            | K_DEC_R
             | K_NEG_R
             | K_NOT_R
             | K_BSWAP_R
@@ -568,14 +590,19 @@ unsafe fn fold_branch(bc: *mut BlockCache, p: &mut Prep, stats: &mut OptStats<u8
     if p.k < 2 || p.host || p.target_host || target <= p.ops[0].ip || !(1..=16).contains(&cc) {
         return;
     }
+    // A partial writer can be transparent to this condition (INC
+    // before JB). A mixed condition such as JBE still needs one
+    // producer that supplies every flag it reads.
+    let needed = super::cc_reads(cc);
     let Some(i) = p.ops[..p.k - 1]
         .iter()
-        .rposition(|op| !pure(op) || op_flags(op).1 != 0)
+        .rposition(|op| !pure(op) || op_flags(op).1 & needed != 0)
     else {
         return;
     };
     let producer = p.ops[i];
-    if !region_op(&producer) || op_flags(&producer) != (0, FALL) {
+    let (reads, kills) = op_flags(&producer);
+    if !region_op(&producer) || reads != 0 || kills & needed != needed {
         return;
     }
     let Some(taken) = facts::predicate(&p.ops[..i], &producer, cc) else {
@@ -586,7 +613,7 @@ unsafe fn fold_branch(bc: *mut BlockCache, p: &mut Prep, stats: &mut OptStats<u8
         return;
     }
     let edge = usize::from(!taken);
-    p.live_out = p.edge.live[edge];
+    p.live_out = published_flags(p, edge, i, needed);
     p.edge.live = [p.live_out; 2];
     p.edge.kill = [p.edge.kill[edge]; 2];
     p.term = Term::Jmp(dst);
@@ -599,6 +626,49 @@ unsafe fn fold_branch(bc: *mut BlockCache, p: &mut Prep, stats: &mut OptStats<u8
         stats.removed += 1;
     }
     stats.branches += 1;
+}
+
+/// Include stores performed *before* the old Jcc chose an edge. A guard
+/// in the successor can expose them even if a later operation on the
+/// successful path would overwrite all flags.
+fn published_flags(p: &Prep, edge: usize, producer: usize, needed: u8) -> u8 {
+    use super::{FC, FP};
+    use fast::*;
+    let mut selected = if p.lazy {
+        p.edge.live[edge]
+    } else {
+        p.live_out
+    };
+    let demanded = p.live_out | needed;
+    let tail = &p.ops[producer..p.k - 1];
+    // The last producer also supplies parity, unless an intervening
+    // INC or DEC wrote it while passing an earlier carry to JB/JAE.
+    let last = tail
+        .iter()
+        .rposition(|op| op_flags(op).1 & FP != 0)
+        .unwrap();
+    let op = &tail[last];
+    if op.kind == K_SHIFT_RI {
+        // shift_flags writes directly to Cpu, including the Jcc input.
+        return selected | demanded;
+    }
+    if matches!(op.kind, K_INC_R | K_DEC_R) {
+        // incdec saves a live carry before changing NZCV.
+        selected |= demanded & FC;
+    }
+    // Reading parity flushes even a deferred value. Comparisons use
+    // a temporary and NEG never defers. Keep the whitelist in sync
+    // with Tr::pf_defer for the remaining full-width results.
+    let deferred = p.lazy
+        && writes(op)
+        && op.kind != K_NEG_R
+        && p.ops[producer + last + 1..p.k]
+            .iter()
+            .all(|o| super::lazy::pf_keeps(o, op.r0));
+    if !deferred || needed & FP != 0 {
+        selected |= demanded & FP;
+    }
+    selected
 }
 
 pub(super) unsafe fn optimize(
@@ -667,8 +737,8 @@ mod tests {
                 op.r1 = (next() % 4) as u8;
                 let kinds = [
                     K_MOV_RI, K_MOV_RR, K_ALU_RR, K_ALU_RI, K_MOV_RI, K_MOVSX_RR, K_MOVZX_RR,
-                    K_LEA, K_MOV_RI, K_SHIFT_RI, K_NEG_R, K_NOT_R, K_BSWAP_R, K_MOV_RM, K_MOVZX_RM,
-                    K_MOVSX_RM, K_MOV_MR, K_MOV_MI, K_ALU_RM,
+                    K_LEA, K_MOV_RI, K_SHIFT_RI, K_INC_R, K_DEC_R, K_NEG_R, K_NOT_R, K_BSWAP_R,
+                    K_MOV_RM, K_MOVZX_RM, K_MOVSX_RM, K_MOV_MR, K_MOV_MI, K_ALU_RM,
                 ];
                 let limit = match trial {
                     0..4096 => 4,
@@ -993,6 +1063,36 @@ mod tests {
                 if body.ends_with(&[0x23, 2]) {
                     assert_eq!(p.ops[p.k - 2].kind, K_ALU_RM);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn counter_and_shift_branches_require_every_flag_read_by_the_condition() {
+        for (body, opcode, taken) in [
+            (&[0x0f, 0xb6, 0xc1, 0xff, 0xc0][..], 0x74, Some(false)), // movzx eax,cl / inc eax / jz
+            (&[0x0f, 0xb6, 0xc1, 0xff, 0xc8], 0x74, None),            // dec may produce zero
+            (&[0x31, 0xc0, 0xff, 0xc8], 0x78, Some(true)),            // xor eax,eax / dec eax / js
+            (&[0x39, 0xd2, 0xff, 0xc0], 0x72, Some(false)),           // carry from cmp edx,edx
+            (&[0x39, 0xd2, 0xff, 0xc8], 0x76, None),                  // JBE also reads the new ZF
+            (&[0xb8, 0, 0, 0, 0, 0xff, 0xc8], 0x72, None),            // incoming CF
+            (&[0x0f, 0xb6, 0xc1, 0xc1, 0xe8, 8], 0x74, Some(true)),   // shr eax,8 / jz
+            (&[0x0f, 0xb6, 0xc1, 0xc1, 0xf8, 2], 0x78, Some(false)),  // sar eax,2 / js
+            (&[0x0f, 0xb6, 0xc1, 0xd1, 0xe0], 0x72, Some(false)),     // shl eax,1 / jc
+            (&[0xb8, 0, 0, 0, 0x80, 0xd1, 0xe8], 0x70, Some(true)),   // shr eax,1 / jo
+            (&[0xb8, 0, 0, 0, 0x80, 0xc1, 0xe8, 2], 0x70, None),      // undefined OF
+            (&[0xb8, 0, 0, 0, 0, 0xc1, 0xe0, 2], 0x7e, None),         // JLE reads OF too
+            (&[0x31, 0xc0, 0xd3, 0xe0], 0x74, None),                  // variable shift
+        ] {
+            let mut code = body.to_vec();
+            code.extend([opcode, 1, 0xc3, 0xc3]);
+            let (p, stats) = build(&code, 1024, true);
+            assert_eq!(stats.branches, u8::from(taken.is_some()), "{code:x?}");
+            if let Some(yes) = taken {
+                let dst = p.ops[0].ip + body.len() as u64 + 2 + u64::from(yes);
+                assert!(matches!(p.term, Term::Jmp(t) if t == dst), "{code:x?}");
+            } else {
+                assert!(matches!(p.term, Term::Jcc { .. }), "{code:x?}");
             }
         }
     }

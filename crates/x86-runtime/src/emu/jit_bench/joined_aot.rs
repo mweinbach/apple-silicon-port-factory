@@ -6,6 +6,7 @@ use super::*;
 
 struct Pair {
     base: u64,
+    code: Vec<u8>,
     baseline: aot::VerifyAotBatch,
     optimized: aot::VerifyAotBatch,
 }
@@ -41,6 +42,7 @@ impl Pair {
         };
         Self {
             base,
+            code: code.to_vec(),
             baseline: build(false),
             optimized: build(true),
         }
@@ -64,10 +66,88 @@ impl Pair {
         );
         assert_eq!(result.rip, expected.rip);
         assert_eq!(result.gpr, expected.gpr);
-        assert_eq!(result.rflags(), expected.rflags());
-        assert_eq!(result.pfv, expected.pfv);
+        assert_eq!(
+            (result.rflags(), result.pfv),
+            (expected.rflags(), expected.pfv),
+            "code={:x?} entry={:#x} exit={:#x} budget={budget} input={:x?}",
+            self.code,
+            cpu.rip - self.base,
+            result.rip.wrapping_sub(self.base),
+            cpu.gpr,
+        );
         assert_eq!(result.last_bits, expected.last_bits);
         result
+    }
+}
+
+#[test]
+fn proved_edges_preserve_carry_parity_and_guard_state() {
+    let mut bc = Box::new(BlockCache::new());
+    let mut cache = jit::JitCache::new();
+    for body in [
+        &[0x0f, 0xb6, 0xc1, 0xff, 0xc0, 0x75][..], // movzx eax,cl / inc eax / jnz
+        &[0x31, 0xc0, 0xff, 0xc8, 0x78],           // xor eax,eax / dec eax / js
+        &[0x39, 0xd2, 0xff, 0xc0, 0x73],           // cmp edx,edx / inc eax / jnc
+        &[0x0f, 0xb6, 0xc1, 0xd1, 0xe0, 0x73],     // movzx eax,cl / shl eax,1 / jnc
+        &[0x0f, 0xb6, 0xc1, 0xc1, 0xe8, 8, 0x74],  // movzx eax,cl / shr eax,8 / jz
+        &[0x0f, 0xb6, 0xc1, 0xc1, 0xf8, 2, 0x79],  // movzx eax,cl / sar eax,2 / jns
+        &[0xb8, 0, 0, 0, 0x80, 0xd1, 0xe8, 0x70],  // mov eax,0x80000000 / shr eax,1 / jo
+        &[0x31, 0xc0, 0x85, 0xc0, 0x74],           // xor eax,eax / test eax,eax / jz
+        &[0x31, 0xc0, 0x83, 0xf8, 0, 0x7a],        // xor eax,eax / cmp eax,0 / jp
+        &[0xb8, 0x7f, 0, 0, 0, 0x3c, 0x7f, 0x7a],  // mov eax,127 / cmp al,127 / jp
+        &[0xb8, 1, 0, 0, 0, 0xf7, 0xd8, 0x78],     // mov eax,1 / neg eax / js
+        &[0xb8, 1, 0, 0, 0, 0xff, 0xc0, 0x7b],     // mov eax,1 / inc eax / jnp
+    ] {
+        for taken in [false, true] {
+            let mut code = body.to_vec();
+            if taken {
+                code.extend([1, 0xcc]);
+            } else {
+                *code.last_mut().unwrap() ^= 1;
+                code.push(10); // Invert the condition and fall through to the load.
+            }
+            let next = code.len();
+            // The original flag producer is still observable before the
+            // dynamic comparison if the load cannot complete.
+            code.extend([0x45, 0x8b, 0x01, 0x41, 0x83, 0xf8, 1, 0x74, 1, 0xcc, 0xcc]);
+            for light in [false, true] {
+                for lazy in [false, true] {
+                    let batch = Pair::build(&code, &[0, next], [3, 6], light, lazy);
+                    for input in [2, 0, 1, 0x80, 255, 0x7fff_ffff, u64::MAX] {
+                        let mut cpu = Cpu::new_zeroed();
+                        cpu.jx.lb_on = 1;
+                        cpu.last_bits.fill(16);
+                        cpu.rip = batch.base;
+                        cpu.gpr[0] = input;
+                        cpu.gpr[1] = input;
+                        cpu.gpr[8] = u64::MAX;
+                        for carry in [false, true] {
+                            cpu.cf = carry;
+                            cpu.pfv = u8::from(!carry);
+                            cpu.of = carry;
+                            cpu.zf = carry;
+                            for word in [None, Some(0u32), Some(1)] {
+                                cpu.gpr[9] =
+                                    word.as_ref().map_or(3, |v| core::ptr::from_ref(v) as u64);
+                                for budget in 0..=7 {
+                                    let out = batch.check(&mut bc, &mut cache, &cpu, budget);
+                                    if let Some(value) = word {
+                                        assert_eq!(
+                                            out.rip,
+                                            batch.base + code.len() as u64 - 2 + u64::from(value)
+                                        );
+                                        assert_eq!(out.gpr[8], u64::from(value));
+                                    } else {
+                                        assert_eq!(out.rip, batch.base + next as u64);
+                                        assert_eq!(out.gpr[8], u64::MAX);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

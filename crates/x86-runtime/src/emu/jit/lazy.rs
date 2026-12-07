@@ -102,7 +102,7 @@ pub(super) unsafe fn succ_lb_kill(bc: *mut BlockCache, ip: u64, lazy: bool) -> u
 
 /// `op` neither writes guest GPR `r` nor is anything but a plain integer / memory / control
 /// op (the pending parity byte in `r` survives it).
-fn pf_keeps(op: &FastOp, r: u8) -> bool {
+pub(super) fn pf_keeps(op: &FastOp, r: u8) -> bool {
     use fast::*;
     let w0 = 1u32 << (op.r0 & 15);
     let writes = match op.kind {

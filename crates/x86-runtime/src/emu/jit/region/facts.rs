@@ -2,6 +2,7 @@
 //! definitely set, possibly set, or definitely clear. A branch proof must hold
 //! for all values represented by the operands, including wraparound.
 
+use super::super::{cc_reads, FC, FO};
 use super::{mask, region_op, writes, A_ADD, A_AND, A_CMP, A_OR, A_SUB, A_TEST, A_XOR};
 use crate::emu::fast::*;
 use crate::emu::Cpu;
@@ -203,6 +204,8 @@ impl Values {
                     fresh(base.bits.add(scaled).add(Bits::constant(op.disp as u64)))
                 }
             }
+            K_INC_R => fresh(a.bits.add(Bits::constant(1))),
+            K_DEC_R => fresh(a.bits.sub(Bits::constant(1))),
             K_NEG_R => fresh(Bits::constant(0).sub(a.bits)),
             K_NOT_R => fresh(a.bits.invert()),
             K_BSWAP_R => fresh(a.bits.project(|x| {
@@ -212,12 +215,7 @@ impl Values {
                     x.swap_bytes()
                 }
             })),
-            K_SHIFT_RI => fresh(a.bits.project(|x| match op.x {
-                SHIFT_SHL => x << op.imm,
-                SHIFT_SHR => (x & m) >> op.imm,
-                SHIFT_SAR => ((sext(x, op.w) as i64) >> op.imm) as u64,
-                _ => unreachable!(),
-            })),
+            K_SHIFT_RI => fresh(shift(a.bits, op)),
             K_ALU_RR | K_ALU_RI => {
                 let a = a.narrow(m);
                 let b = if op.kind == K_ALU_RR {
@@ -277,6 +275,18 @@ pub(super) fn predicate(body: &[FastOp], producer: &FastOp, cc: u8) -> Option<bo
     let m = mask(producer.w);
     let a = state.get(producer.r0).narrow(m);
     let b = match producer.kind {
+        K_INC_R | K_DEC_R => {
+            if cc_reads(cc) & FC != 0 {
+                return None;
+            }
+            let sub = if producer.kind == K_INC_R {
+                A_ADD
+            } else {
+                A_SUB
+            };
+            return prove(sub, a.bits, Bits::constant(1), false, producer.w, cc);
+        }
+        K_SHIFT_RI => return prove_shift(a.bits, producer, cc),
         K_NEG_R => return prove(A_SUB, Bits::constant(0), a.bits, false, producer.w, cc),
         K_CMPJ_RR | K_ALU_RR => state.get(producer.r1).narrow(m),
         K_CMPJ_RI | K_ALU_RI => Value {
@@ -309,6 +319,53 @@ fn prove(sub: u8, a: Bits, b: Bits, same: bool, w: u8, cc: u8) -> Option<bool> {
     }
 }
 
+fn shift(a: Bits, op: &FastOp) -> Bits {
+    let m = mask(op.w);
+    a.project(|x| match op.x {
+        SHIFT_SHL => x << op.imm,
+        SHIFT_SHR => (x & m) >> op.imm,
+        SHIFT_SAR => ((sext(x, op.w) as i64) >> op.imm) as u64,
+        _ => unreachable!(),
+    })
+    .restrict(m)
+}
+
+fn prove_shift(a: Bits, op: &FastOp, cc: u8) -> Option<bool> {
+    // Only nonzero immediate counts below the width reach this pass.
+    // Guest overflow is defined only for a single-bit shift.
+    if !(1..u64::from(op.w)).contains(&op.imm) || (op.imm != 1 && cc_reads(cc) & FO != 0) {
+        return None;
+    }
+    let count = op.imm as u8;
+    let result = shift(a, op);
+    let bit = |value: Bits, i: u8| {
+        let m = Bits::constant(1 << i);
+        value.and(m).equal(m)
+    };
+    let carry = bit(
+        a,
+        if op.x == SHIFT_SHL {
+            op.w - count
+        } else {
+            count - 1
+        },
+    );
+    let overflow = || match op.x {
+        SHIFT_SHL => Some(bit(result, op.w - 1)? != carry?),
+        SHIFT_SHR => bit(a, op.w - 1),
+        SHIFT_SAR => Some(false),
+        _ => None,
+    };
+    prove_flags(
+        result,
+        result.equal(Bits::constant(0)),
+        carry,
+        overflow,
+        op.w,
+        cc,
+    )
+}
+
 /// All completions must agree on the requested condition. Compare with
 /// the space remaining in the word to test unsigned carry without wrapping.
 fn prove_add(a: Bits, b: Bits, same: bool, w: u8, cc: u8) -> Option<bool> {
@@ -320,8 +377,6 @@ fn prove_add(a: Bits, b: Bits, same: bool, w: u8, cc: u8) -> Option<bool> {
     }
     .restrict(m);
     let sign = Bits::constant(1 << (w - 1));
-    let zero = result.equal(Bits::constant(0));
-    let negative = result.and(sign).equal(sign);
     let carry = if a.possible <= m - b.possible {
         Some(false)
     } else if a.ones > m - b.ones {
@@ -333,6 +388,29 @@ fn prove_add(a: Bits, b: Bits, same: bool, w: u8, cc: u8) -> Option<bool> {
         let different = if same { Bits::constant(0) } else { a.xor(b) };
         different.invert().and(a.xor(result)).and(sign).equal(sign)
     };
+    // With a constant addend, only its modular inverse can produce
+    // zero. The individual sum bits can all be unknown even when this
+    // input is impossible, as in incrementing a zero-extended byte.
+    let zero = result.equal(Bits::constant(0)).or_else(|| {
+        if let Some(y) = b.exact() {
+            a.equal(Bits::constant(y.wrapping_neg() & m))
+        } else {
+            b.equal(Bits::constant(a.exact()?.wrapping_neg() & m))
+        }
+    });
+    prove_flags(result, zero, carry, overflow, w, cc)
+}
+
+fn prove_flags(
+    result: Bits,
+    zero: Option<bool>,
+    carry: Option<bool>,
+    overflow: impl Fn() -> Option<bool>,
+    w: u8,
+    cc: u8,
+) -> Option<bool> {
+    let sign = Bits::constant(1 << (w - 1));
+    let negative = result.and(sign).equal(sign);
     let less = || Some(negative? != overflow()?);
     let either = |x: Option<bool>, y: Option<bool>| match (x, y) {
         (Some(true), _) | (_, Some(true)) => Some(true),
@@ -431,6 +509,63 @@ mod tests {
             classes.push((bits, values));
         }
         classes
+    }
+
+    #[test]
+    fn every_shift_count_is_sound_for_set_clear_and_unknown_input_bits() {
+        let mut cpu = Cpu::new_zeroed();
+        let mut checked = 0;
+        for w in [32, 64] {
+            let m = mask(w);
+            let mut states = classes(w);
+            for (bits, values) in states.clone() {
+                states.push((
+                    bits.invert().restrict(m),
+                    values.into_iter().map(|x| !x & m).collect(),
+                ));
+            }
+            for i in 0..w {
+                let value = 1u64 << i;
+                states.push((Bits::constant(value), vec![value]));
+            }
+            for x in [SHIFT_SHL, SHIFT_SHR, SHIFT_SAR] {
+                for count in 1..w {
+                    let op = FastOp {
+                        kind: K_SHIFT_RI,
+                        w,
+                        x,
+                        imm: count.into(),
+                        ..FastOp::default()
+                    };
+                    for (bits, values) in &states {
+                        let proof: [_; 16] =
+                            core::array::from_fn(|i| prove_shift(*bits, &op, i as u8 + 1));
+                        for &value in values {
+                            let result = cpu.shift(x, value, u32::from(count), w);
+                            let predicted = shift(*bits, &op);
+                            assert_eq!(result & predicted.ones, predicted.ones);
+                            assert_eq!(result & !predicted.possible, 0);
+                            for (index, guess) in proof.into_iter().enumerate() {
+                                let cc = index as u8 + 1;
+                                if count != 1 && cc_reads(cc) & FO != 0 {
+                                    assert!(guess.is_none());
+                                } else if let Some(yes) = guess {
+                                    assert_eq!(
+                                        yes,
+                                        cpu.eval_cc_u8(cc),
+                                        "shift={x} w={w} count={count} value={value:x} cc={cc}"
+                                    );
+                                    checked += 1;
+                                } else {
+                                    assert!(bits.exact().is_none());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > 1_000_000, "only {checked} conditions proved");
     }
 
     #[test]
