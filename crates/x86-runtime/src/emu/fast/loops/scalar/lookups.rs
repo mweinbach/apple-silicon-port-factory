@@ -97,6 +97,38 @@ pub(super) fn fuse(ops: &[FastOp], rows: &mut [u16]) {
             *row = u16::from_le_bytes([90 | VARIANT, pos.r1 | (bits.r1 << 4)]);
         }
     }
+    // A table supplies a base value and a byte count. Fuse the
+    // surrounding extraction only when its mask and final add are
+    // the exact consumers of both ordered reads.
+    for (i, window) in ops.windows(13).enumerate() {
+        // Reuse the nine-op proof above, including both CL writes.
+        if rows[i + 3] as u8 != (90 | VARIANT) {
+            continue;
+        }
+        let [read, width, add, pos, _, copy, _, mask, count, _, _, _, sum] = window else {
+            unreachable!()
+        };
+        let (Some(first), Some(next)) = (Address::new(read), Address::new(width)) else {
+            continue;
+        };
+        let (field, amount, cursor, dst) = (read.r0, width.r0, add.r0, mask.r0);
+        if read.kind == K_MOVZX_RM
+            && read.w == 32
+            && read.x & 63 == 16
+            && read.base < RNONE
+            && read.index < RNONE
+            && ![read.base, read.index].contains(&field)
+            && (width.kind, width.w, width.x & 63) == (K_MOVZX_RM, 32, 8)
+            && next.follows(&first, 3)
+            && (add.kind, add.w, add.x, add.r1) == (K_ALU_RR, 32, A_ADD, amount)
+            && pos.r1 == cursor
+            && count.r1 == amount
+            && (sum.kind, sum.w, sum.x, sum.r0, sum.r1) == (K_ALU_RR, 64, A_ADD, dst, field)
+            && distinct([field, amount, cursor, 1, copy.r0, copy.r1, dst])
+        {
+            rows[i] = u16::from_le_bytes([106 | VARIANT, field | read.base << 4]);
+        }
+    }
     for (row, window) in rows.iter_mut().zip(ops.windows(3)) {
         let [base, load, add] = window else {
             unreachable!()

@@ -1194,6 +1194,100 @@ fn scalar_byte_stream_requires_the_complete_address_and_operation_chain() {
     }
 }
 
+fn field_ops() -> Vec<FastOp> {
+    assemble(|a| {
+        a.movzx(r8d, word_ptr(rbx + rax * 8 - 8)).unwrap();
+        // The second read overwrites its own index.
+        a.movzx(eax, byte_ptr(rbx + rax * 8 - 5)).unwrap();
+        a.add(edx, eax).unwrap();
+        a.mov(ecx, edx).unwrap();
+        a.neg(cl).unwrap();
+        a.mov(r9, r15).unwrap();
+        a.shr(r9, cl).unwrap();
+        a.mov(r14, -1i64).unwrap();
+        a.mov(ecx, eax).unwrap();
+        a.shl(r14, cl).unwrap();
+        a.not(r14).unwrap();
+        a.and(r14, r9).unwrap();
+        a.add(r14, r8).unwrap();
+        a.adc(ebx, 1).unwrap();
+    })
+}
+
+#[test]
+fn scalar_table_field_matches_ordered_reads_shift_counts_and_wrapping_positions() {
+    let ops = field_ops();
+    let mut tokens = Box::default();
+    let (tag, _) = scalar::prepare(&ops, &mut tokens, 0, ops.len()).unwrap();
+    assert_eq!(scalar::count(tag), 13);
+    assert_eq!(tokens[0] as u8, 106 | 128);
+    let mut bytes = [0xffu8; 16];
+    let start = bytes.as_mut_ptr() as u64;
+    for track in [0, 1] {
+        let mut cpu = input();
+        cpu.jx.lb_on = track;
+        cpu.gpr[0] = 1;
+        for offset in 0..8 {
+            cpu.gpr[3] = start + offset;
+            for width in 0u8..=255 {
+                // Vary every byte alignment, including a crossing halfword.
+                bytes[offset as usize + 3] = width;
+                let original = bytes;
+                for pos in [0, 1, 63, 64, u32::MAX as u64, u64::MAX - 31] {
+                    cpu.gpr[2] = pos;
+                    cpu.gpr[15] = 0xf00d_abcd_abc0_def1u64.rotate_left(pos as u32);
+                    check(&ops, &cpu, 13, &mut []);
+                }
+                assert_eq!(bytes, original);
+            }
+        }
+        // The first address can fit while the second does not. Decline
+        // both before the first read. No memory access is safe here.
+        for bad in [0, 0xffff, (1u64 << 47) - 10, (1u64 << 47) - 8, u64::MAX] {
+            cpu.gpr[3] = bad;
+            check(&ops, &cpu, 0, &mut []);
+        }
+    }
+}
+
+#[test]
+fn scalar_table_field_requires_both_addresses_and_exact_consumers() {
+    let ops = field_ops();
+    let fused = |ops: &[FastOp]| {
+        let mut tokens = Box::default();
+        scalar::prepare(ops, &mut tokens, 0, ops.len()).is_some() && tokens[0] as u8 == 106 | 128
+    };
+    assert!(fused(&ops));
+    for len in 2..ops.len() {
+        assert!(!fused(&ops[..len]));
+    }
+    for edit in 0..18 {
+        let mut other = ops.clone();
+        match edit {
+            0 => other[0].x ^= 8 ^ 16,
+            1 => other[0].r0 = 3,
+            2 => other[0].r0 = 0,
+            3 => other[0].w = 64,
+            4 => other[1].index = 7,
+            5 => other[1].base = 10,
+            6 => other[1].x ^= 1 << 6,
+            7 => other[1].disp -= 1,
+            8 => other[1].r0 = 8,
+            9 => other[2].r1 = 3,
+            10 => other[2].x = A_SUB,
+            11 => other[3].r1 = 7,
+            12 => other[5].r1 = 8,
+            13 => other[8].r1 = 7,
+            14 => other[9].x = S_SHR,
+            15 => other[12].r1 = 9,
+            16 => other[12].w = 32,
+            17 => other[12].r0 = 1,
+            _ => unreachable!(),
+        }
+        assert!(!fused(&other), "edit {edit}");
+    }
+}
+
 #[test]
 fn scalar_extract_keeps_the_shifted_source_and_variable_width_mask() {
     // The position or stream can reuse an output. Both are consumed

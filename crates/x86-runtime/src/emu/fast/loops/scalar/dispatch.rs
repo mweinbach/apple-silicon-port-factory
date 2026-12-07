@@ -495,7 +495,7 @@ pub(super) unsafe fn run(
             ordered_store!(1, "h", "{v:w}", "ldr {v}, [{regs}, {d}, lsl #3]", guard!(base)),
             ordered_store!(3, "", "{v:w}", "ldr {v}, [{regs}, {d}, lsl #3]", guard!(base)),
             ordered_store!(7, "", "{v}", "ldr {v}, [{regs}, {d}, lsl #3]", guard!(base)),
-            row!(guard!(base), ordered_load!(checked, 3, "", "{v:w}"), "sxtw {v}, {v:w}", put!()),
+            row!("tbnz {tok:w}, #7, 174f", guard!(base), ordered_load!(checked, 3, "", "{v:w}"), "sxtw {v}, {v:w}", put!()),
             row!(guard!(base), "ldarb {pa:w}, [{addr}]", ri!(), "mov {pending}, {op}"),
             row!(guard!(base), "tst {addr}, #3", "b.ne 9f", "ldar {pa:w}, [{addr}]", ri!(), "mov {pending}, {op}"),
             row!(guard!(base), "tst {addr}, #7", "b.ne 9f", "ldar {pa}, [{addr}]", ri!(), "mov {pending}, {op}"),
@@ -507,6 +507,7 @@ pub(super) unsafe fn run(
             // 16 KiB alignment padding as its row. Growth of a helper or
             // another inlined copy must not put its label out of reach.
             streams::extract!(),
+            streams::field_lookup!(),
             // The decoder resolved the address, never the contents. Use
             // the same guard and ordered load as a register-based MOV.
             "122: ldr {addr}, [{op}, #8]",

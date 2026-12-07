@@ -99,6 +99,42 @@ macro_rules! refill {
     };
 }
 
+// The prefix already proved all the register dependencies. The table
+// entries are unaligned. Do not combine the halfword and byte into a
+// wider speculative read, or commit either until both ranges fit.
+macro_rules! field_lookup {
+    () => {
+        concat!(
+            "174:",
+            address!(),
+            "sub {tmp}, {addr}, #16, lsl #12\nsub {s}, {limit}, #3\ncmp {tmp}, {s}\nb.hi 9f\n",
+            ordered_load!(checked, 1, "h", "{pb:w}"),
+            "add {addr}, {addr}, #3\nldarb {tmp:w}, [{addr}]\n",
+            // Publish both zero-extended loads and the updated 32-bit
+            // position. Only the low six bits of its negation feed LSR.
+            "ldrb {target:w}, [{op}, #59]\nldrb {s:w}, [{op}, #91]\n",
+            "and {target:w}, {target:w}, #15\nand {s:w}, {s:w}, #15\n",
+            "str {pb}, [{regs}, {d}, lsl #3]\nstr {tmp}, [{regs}, {target}, lsl #3]\n",
+            "ldr {v}, [{regs}, {s}, lsl #3]\nadd {v:w}, {v:w}, {tmp:w}\n",
+            "str {v}, [{regs}, {s}, lsl #3]\nneg {v}, {v}\n",
+            "ldrb {d:w}, [{op}, #187]\nldrb {s:w}, [{op}, #188]\n",
+            "and {d:w}, {d:w}, #15\nand {s:w}, {s:w}, #15\n",
+            "ldr {addr}, [{regs}, {s}, lsl #3]\nlsr {addr}, {addr}, {v}\n",
+            "str {addr}, [{regs}, {d}, lsl #3]\nstr {tmp}, [{regs}, #8]\n",
+            // Like x86 SHL, LSL masks the count. A width divisible
+            // by 64 yields a zero mask. The final ADD owns all flags.
+            "mov {pa}, #1\nlsl {pa}, {pa}, {tmp}\nsub {pa}, {pa}, #1\n",
+            "and {pa}, {pa}, {addr}\nldrb {d:w}, [{op}, #251]\nand {d:w}, {d:w}, #15\n",
+            "add {v}, {pa}, {pb}\n",
+            put!(),
+            "\n",
+            "add {pending}, {op}, #384\nadd {op}, {op}, #416\nadd {stream}, {stream}, #24\n",
+            "subs {left}, {left}, #13\nb.eq 9f\n",
+            select!()
+        )
+    };
+}
+
 // Variable shifts use the low six bits, so negating the position in a
 // full register gives exactly the count from NEG CL. The final AND owns
 // all arithmetic flags. Its two inputs must survive a later side exit.
@@ -187,4 +223,4 @@ macro_rules! lookup_shift {
     };
 }
 
-pub(super) use {extract, lookup_shift, read_pair, read_tag, refill, table_emit};
+pub(super) use {extract, field_lookup, lookup_shift, read_pair, read_tag, refill, table_emit};
