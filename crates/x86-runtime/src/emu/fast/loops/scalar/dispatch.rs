@@ -423,6 +423,7 @@ macro_rules! memory_rhs {
 }
 
 pub(super) mod frames;
+pub(super) mod pairs;
 mod streams;
 mod updates;
 
@@ -489,8 +490,16 @@ pub(super) unsafe fn run(
             ordered_store!(1, "h", "{v:w}", "ldr {v}, [{regs}, {d}, lsl #3]"),
             ordered_store!(3, "", "{v:w}", "ldr {v}, [{regs}, {d}, lsl #3]"),
             ordered_store!(7, "", "{v}", "ldr {v}, [{regs}, {d}, lsl #3]"),
-            alu!("w", ordered_load!(3, "", "{pb:w}"), put!()),
-            alu!("x", ordered_load!(7, "", "{pb}"), put!()),
+            pairs::slot!("w", "add", 3, "{pb:w}", 400),
+            pairs::slot!("w", "sub", 3, "{pb:w}", 401),
+            pairs::slot!("w", "and", 3, "{pb:w}", 402),
+            pairs::slot!("w", "orr", 3, "{pb:w}", 403),
+            pairs::slot!("w", "eor", 3, "{pb:w}", 404),
+            pairs::slot!("x", "add", 7, "{pb}", 405),
+            pairs::slot!("x", "sub", 7, "{pb}", 406),
+            pairs::slot!("x", "and", 7, "{pb}", 407),
+            pairs::slot!("x", "orr", 7, "{pb}", 408),
+            pairs::slot!("x", "eor", 7, "{pb}", 409),
             extend!("sxtb", "w"),
             row!("tbnz {tok:w}, #7, 80f", "ldr {v}, [{regs}, {s}, lsl #3]", "sxth {v:w}, {v:w}", put!()),
             extend!("sxtb", "x"),
@@ -552,8 +561,10 @@ pub(super) unsafe fn run(
             // the same guard and ordered load as a register-based MOV.
             "122: ldr {addr}, [{op}, #8]",
             guard!(range),
-            "cbnz {s:w}, 123f",
+            "tbnz {s:w}, #0, 123f",
             ordered_load!(checked, 3, "", "{v:w}"),
+            "cbz {s:w}, 124f",
+            "sxtw {v}, {v:w}",
             "b 124f",
             "123:",
             ordered_load!(checked, 7, "", "{v}"),
@@ -572,6 +583,7 @@ pub(super) unsafe fn run(
             select!(),
             streams::read_pair!(),
             streams::read_tag!(),
+            pairs::dispatch!(),
             updates::increment!(),
             // SHR r64,imm / TZCNT r32,src32 / OR r32,imm. Preserve both
             // destinations in program order, including when they alias.

@@ -1,0 +1,90 @@
+use super::*;
+
+#[test]
+fn scalar_pairs_forward_aliases_preserve_order_and_restart_at_either_access() {
+    let mut cpu = input();
+    let mut words = [0u64; 12];
+    let base = words.as_mut_ptr() as u64;
+    for id in 50..=59 {
+        let ops = assemble(|a| {
+            match id {
+                52 | 56 => a.mov(rax, rsi).unwrap(),
+                58 => a.mov(eax, dword_ptr(rsi + 5)).unwrap(),
+                59 => a.movsxd(rax, dword_ptr(rsi + 5)).unwrap(),
+                _ => a.mov(rax, qword_ptr(rsi + 5)).unwrap(),
+            }
+            match id {
+                50 => a.mov(rax, qword_ptr(rax + 3)).unwrap(),
+                51 => a.mov(rdi, qword_ptr(rdi + 3)).unwrap(),
+                52 => a.mov(r9, qword_ptr(rax + 3)).unwrap(),
+                53 => a.movsxd(r9, dword_ptr(rax + 3)).unwrap(),
+                54 => a.mov(qword_ptr(rdi + 3), rax).unwrap(),
+                55 => a.add(rax, -7).unwrap(),
+                56 => a.mov(r9, rax).unwrap(),
+                57 => a.lea(r9, qword_ptr(rax + rax * 8 - 7)).unwrap(),
+                58 => a.mov(dword_ptr(rdi + 3), eax).unwrap(),
+                59 => a.imul_3(r9, rax, -31).unwrap(),
+                _ => unreachable!(),
+            }
+            a.jmp(r11).unwrap();
+        });
+        for track in [0, 1] {
+            cpu.jx.lb_on = track;
+            for skew in 0..8 {
+                // Exercise every alignment, including partially overlapping
+                // copies. The second pointer can be the first result.
+                words.fill(0x80ff_ffff_8102_0304);
+                cpu.gpr[6] = base + skew;
+                cpu.gpr[7] = base + skew + 3;
+                let slot = (cpu.gpr[6] + 5) as *mut u64;
+                if matches!(id, 50 | 53) {
+                    unsafe { slot.write_unaligned(base + 48 + skew) };
+                }
+                assert_eq!(check(&ops, &cpu, 2, &mut words), id);
+                if matches!(id, 50..=54 | 58) {
+                    match id {
+                        50 | 53 => unsafe { slot.write_unaligned(u64::MAX - 2) },
+                        52 => cpu.gpr[6] = 1 << 47,
+                        _ => cpu.gpr[7] = 0,
+                    }
+                    assert_eq!(check(&ops, &cpu, 1, &mut words), id);
+                }
+                if !matches!(id, 52 | 56) {
+                    cpu.gpr[6] = u64::MAX - 4;
+                    assert_eq!(check(&ops, &cpu, 0, &mut words), id);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn scalar_pairs_chain_with_other_rows_and_keep_their_own_flags() {
+    let ops = assemble(|a| {
+        a.cmp(r11, rdx).unwrap();
+        a.mov(rsi, qword_ptr(rsi)).unwrap();
+        a.mov(qword_ptr(rsi + 8), rsi).unwrap();
+        a.mov(rax, qword_ptr(rdi)).unwrap();
+        a.add(rax, 1).unwrap();
+        a.movsxd(r10, dword_ptr(rsi + 16)).unwrap();
+        a.imul_3(r10, r10, -1).unwrap();
+        a.mov(rcx, r10).unwrap();
+        a.mov(rdx, rax).unwrap();
+        a.mov(r9, qword_ptr(rdx)).unwrap();
+        a.jmp(r11).unwrap();
+    });
+    let mut cpu = input();
+    let mut words = [0u64; 8];
+    let base = words.as_mut_ptr() as u64;
+    for track in [0, 1] {
+        cpu.jx.lb_on = track;
+        cpu.gpr[6] = base;
+        cpu.gpr[7] = base + 24;
+        for x in [0, 0x8000_0000, 0xffff_ffff] {
+            for (y, done) in [(base - 1, 10), (u64::MAX, 9), (i64::MAX as u64, 9)] {
+                words[..4].copy_from_slice(&[base, 42, x, y]);
+                check(&ops, &cpu, done, &mut words);
+            }
+        }
+    }
+}

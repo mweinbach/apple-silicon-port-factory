@@ -1,5 +1,7 @@
 use super::*;
 
+#[path = "scalar_tests/pairs.rs"]
+mod pairs;
 #[path = "scalar_tests/updates.rs"]
 mod updates;
 
@@ -862,6 +864,45 @@ fn scalar_resolved_loads_reread_both_widths_and_stop_at_each_guard() {
             other[1].base |= flag;
             assert!(scalar::prepare(&other, &mut Box::default(), 0, other.len()).is_none());
         }
+    }
+}
+
+#[test]
+fn scalar_resolved_movsxd_sign_extends_each_fresh_word() {
+    let mut ops = decode(&[
+        0x4c, 0x63, 0x15, 0xf9, 0xff, 0xff, 0xff, // movsxd r10,[rip-7]
+        0xff, 0xe0, // jmp rax
+    ]);
+    assert_eq!(
+        (ops[0].kind, ops[0].base, ops[0].index),
+        (K_MOVSX_RM, RNONE, RNONE)
+    );
+    assert_eq!(ops[0].disp as u64, BASE);
+    let mut words = [0u64; 3];
+    let base = words.as_mut_ptr() as i64;
+    for track in [0, 1] {
+        for skew in 0..8 {
+            ops[0].disp = base + skew;
+            let mut tokens = Box::default();
+            let (tag, mask) = scalar::prepare(&ops, &mut tokens, 0, ops.len()).unwrap();
+            for value in [i32::MIN, -1, 0, i32::MAX] {
+                unsafe { ((base + skew) as *mut i32).write_unaligned(value) };
+                let mut cpu = input();
+                cpu.jx.lb_on = track;
+                let n = unsafe { scalar::run(&mut cpu, ops.as_ptr(), tokens.as_ptr(), tag, mask) };
+                assert_eq!(n, 1);
+                assert_eq!(cpu.gpr[10], value as u64);
+                check(&ops, &cpu, 1, &mut words);
+            }
+        }
+    }
+    for invalid in [0, 0xffff, (1i64 << 47) - 7, -1] {
+        ops[0].disp = invalid;
+        check(&ops, &input(), 0, &mut words);
+    }
+    for flag in [B_ADDR32, B_GS] {
+        ops[0].base = RNONE | flag;
+        assert!(scalar::prepare(&ops, &mut Box::default(), 0, ops.len()).is_none());
     }
 }
 

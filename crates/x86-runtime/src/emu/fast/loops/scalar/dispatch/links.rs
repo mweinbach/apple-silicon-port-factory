@@ -7,13 +7,13 @@
 use super::*;
 
 pub(in super::super) fn tail(prefix: &[FastOp], branch: &FastOp) -> u16 {
-    // In an unconditional tail, bit 7 selects a direct call on the
-    // taken bank. Register transfers always read the current target.
+    // Direct jumps and calls each have their own top nibble. All
+    // condition codes and register transfers are below 0xd000.
     if branch.kind == K_CALL {
-        return 0xc090;
+        return 0xe000;
     }
     if branch.kind == K_JMP {
-        return 0xc010;
+        return 0xd000;
     }
     // The register CALL form reads its target before changing RSP.
     if matches!(branch.kind, K_JMP_R | K_CALL_R) {
@@ -236,7 +236,8 @@ macro_rules! follow {
     () => {
         concat!(
             "cbnz {left}, 119f\nldrh {tok:w}, [{stream}]\n",
-            "117: cbz {graph}, 119f\ncbz {tok:w}, 119f\n",
+            "117: cbz {graph}, 119f\ncmp {tok:w}, #13, lsl #12\n",
+            "b.eq 107f\nb.hi 303f\ncbz {tok:w}, 119f\n",
             "tbnz {tok:w}, #15, 110f\n",
             "ubfx {tmp}, {tok}, #11, #3\nlsl {tmp}, {tmp}, #3\n",
             "lsl {d}, {pa}, {tmp}\nlsl {s}, {pb}, {tmp}\n",
@@ -258,7 +259,7 @@ macro_rules! follow {
             "110: tbnz {tok:w}, #14, 111f\n",
             "ubfx {tmp}, {tok}, #11, #3\nlsl {tmp}, {tmp}, #3\n",
             "lsl {d}, {pa}, {tmp}\nlsl {s}, {pb}, {tmp}\ncmn {d}, {s}\nb 106b\n",
-            "111: tbnz {tok:w}, #5, 116f\ntbnz {tok:w}, #7, 303b\ntbnz {tok:w}, #4, 107b\n",
+            "111: tbnz {tok:w}, #5, 116f\n",
             "and {tmp}, {tok}, #15\nldr {target}, [{regs}, {tmp}, lsl #3]\n",
             // A fused table jump also enters here with the actual target.
             "365: ldr {tmp}, [{graph}, #40]\nmul {tmp}, {tmp}, {target}\n",

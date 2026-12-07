@@ -202,9 +202,12 @@ fn encode(op: &FastOp, compare: bool) -> Option<(u16, u16)> {
         }
         K_LEA => MEMORY + wide,
         K_MOVZX_RM if matches!(sub, 8 | 16) => LOAD + size(sub)?,
-        // A resolved IP-relative MOV has no base or index. Keep the
-        // address in FastOp and use the source nibble for the load width.
+        // A resolved IP-relative load has no base or index. The source
+        // nibble selects MOV r32 (0), MOV r64 (1) or MOVSXD (2).
         K_MOV_RM if op.base == RNONE && op.index == RNONE => 92 | VARIANT,
+        K_MOVSX_RM if wide != 0 && op.x == 32 && op.base == RNONE && op.index == RNONE => {
+            92 | VARIANT
+        }
         K_MOV_RM => LOAD + 2 + wide,
         K_ALU_RM if sub < A_CMP => 50 + 5 * wide + sub,
         K_MOVSX_RR if matches!(sub, 8 | 16) => 60 + 2 * wide + size(sub)?,
@@ -230,7 +233,11 @@ fn encode(op: &FastOp, compare: bool) -> Option<(u16, u16)> {
         src = if id == (41 | VARIANT) {
             0
         } else if id == (92 | VARIANT) {
-            wide
+            if op.kind == K_MOVSX_RM {
+                2
+            } else {
+                wide
+            }
         } else {
             op.base
         };
@@ -360,6 +367,7 @@ pub(in crate::emu) fn prepare(
         lookups::relative_jump(&block[..n], &mut rows[..n], &block[n]);
     }
     dispatch::frames::fuse(&block[..n], &mut rows[..n]);
+    dispatch::pairs::fuse(&block[..n], &mut rows[..n]);
     if tokens.is_empty() {
         // SAFETY: every bit pattern of u16 is valid. Shared with the
         // register-only interpreter, never allocated for compiled blocks.
