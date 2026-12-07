@@ -47,7 +47,7 @@ pub(super) use format::encode_for_test;
 pub use runtime::{activate, live_module_identities, module_mapped, resolve_live_pc_site};
 pub(crate) use runtime::resolve_guest_va;
 pub(super) use runtime::{
-    active, counts, epoch, find, note_code_region, probe_table, revalidate, was_killed_at,
+    active, counts, epoch, find, note_code_region, probe_table, revalidate, was_killed_at, StaticRouteChecks,
 };
 pub(super) use volatile::{lookup_module_for_ip, ModuleVolatileMeta};
 #[cfg(test)]

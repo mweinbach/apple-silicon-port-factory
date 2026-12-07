@@ -1382,6 +1382,9 @@ impl JitCache {
     pub(in crate::emu) unsafe fn run(&mut self, cpu: &mut Cpu, code: usize, budget: i64) -> (u64, i64) {
         let vg = crate::exe::va_gen();
         let ep = crate::emu::aot::epoch();
+        if !crate::emu::exec_mem::static_routes_current(vg) {
+            return (EXIT_RIP, 0);
+        }
         let sgen = crate::emu::exec_mem::static_aot_gen();
         let jrgen = mem::jit_regions_gen();
         if vg != self.va_gen

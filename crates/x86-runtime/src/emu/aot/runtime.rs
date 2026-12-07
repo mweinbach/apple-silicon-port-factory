@@ -1,6 +1,9 @@
 //! Live AOT module directory, lock-free shared probe table, linking/unlinking, `va_gen`
 //! revalidation & revival, cache loading, and loader activation entry points.
 
+mod static_routes;
+pub(in crate::emu) use static_routes::StaticRouteChecks;
+
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::path::{Path, PathBuf};
@@ -795,14 +798,18 @@ impl HostCheckCtx {
     }
 
     fn module_gate(&self, m: &Module) -> ModuleRouteGate {
-        let m_lo = m.base as u64;
-        let m_hi = m.base.saturating_add(m.size) as u64;
+        self.range_gate(m.base, m.size)
+    }
+
+    fn range_gate(&self, base: usize, size: usize) -> ModuleRouteGate {
+        let m_lo = base as u64;
+        let m_hi = base.saturating_add(size) as u64;
         let overlaps_iat_gate = self.iat_span != 0
             && m_lo < self.iat_lo.saturating_add(self.iat_span)
             && m_hi > self.iat_lo;
         let exact_iat = overlaps_iat_gate
             && crate::dll_native::iat_image_bounds(m_lo)
-                == Some((m.base, m.base.wrapping_add(m.size)));
+                == Some((base, base.wrapping_add(size)));
         let overlaps_exe = self.exe_base != 0
             && ((m_lo < self.exe_end as u64 && m_hi > self.exe_base as u64)
                 || (self.exe_pref != 0
@@ -890,14 +897,18 @@ impl HostCheckCtx {
     /// module `m` (either at `m`'s mapped span or via the primary-EXE preferred-base alias).
     #[inline]
     fn module_affected_by_va(&self, m: &Module, va: u64) -> bool {
-        let m_lo = m.base as u64;
-        let m_sz = m.size as u64;
+        self.range_affected_by_va(m.base, m.size, va)
+    }
+
+    fn range_affected_by_va(&self, base: usize, size: usize, va: u64) -> bool {
+        let m_lo = base as u64;
+        let m_sz = size as u64;
         if va >= m_lo && va - m_lo < m_sz {
             return true;
         }
         let eb = self.exe_base as u64;
         if self.exe_base != 0
-            && m.base == self.exe_base
+            && base == self.exe_base
             && self.exe_pref != 0
             && va >= self.exe_pref
             && va - self.exe_pref < self.exe_size

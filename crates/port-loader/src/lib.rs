@@ -2489,6 +2489,8 @@ fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
             h.image_base
         );
     }
+    #[cfg(target_arch = "aarch64")]
+    x86_runtime::emu::exec_mem::validate_static_aot_routes();
     let prewarm_mode = args.prewarm_aot || args.emit_static_o.is_some();
     if prewarm_mode {
         let bundled = l.prewarm_map_bundled_plugins(&exe_host, manifest.as_ref());

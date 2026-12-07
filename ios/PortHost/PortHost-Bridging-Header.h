@@ -42,6 +42,8 @@ typedef struct StaticAotModuleDesc {
     uint32_t lookup_rip_off;
     uint32_t flags;
     uint32_t entry_count;
+    /// With HAS_ROUTE_CHECKS this counts consecutive 12-byte records
+    /// (guest VA low word, high word, host boolean) after the entries.
     uint32_t _pad;
     const StaticAotEntry *entries;
     const char *module_name;
@@ -53,6 +55,7 @@ enum {
     STATIC_AOT_MOD_HAS_RAS = 1u << 0,
     STATIC_AOT_MOD_HAS_XMM_PIN = 1u << 1,
     STATIC_AOT_MOD_HAS_AOT_PROBE = 1u << 2,
+    STATIC_AOT_MOD_HAS_ROUTE_CHECKS = 1u << 3,
 };
 
 /// Touch phases matching `win32_rt::platform::uikit::TOUCH_*`.
