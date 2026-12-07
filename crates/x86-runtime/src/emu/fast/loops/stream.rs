@@ -149,7 +149,7 @@ impl Chase {
         } else {
             addr.index = RNONE;
         }
-        let stop = if let Some(count) = Count::parse(test, cc) {
+        let stop = if let Some(count) = Count::after(test, cc, &body[..body.len() - 1]) {
             if !extra.is_empty() || count.reg == link || addr.scale(count.reg) != 0 {
                 return None;
             }

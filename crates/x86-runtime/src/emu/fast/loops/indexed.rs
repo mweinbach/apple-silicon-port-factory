@@ -90,7 +90,7 @@ pub(super) struct Walk {
 impl Walk {
     pub(super) fn compile(body: &[FastOp], cc: u8) -> Option<Self> {
         let (test, body) = body.split_last()?;
-        let count = Count::parse(test, cc)?;
+        let count = Count::after(test, cc, body)?;
         // A self-move at the head can explicitly zero-extend a 32-bit index.
         let (narrow, body) = match body {
             [op, rest @ ..]
@@ -217,7 +217,7 @@ impl Ring {
         let [load, mix, store, advance, and, test] = body else {
             return None;
         };
-        let count = Count::parse(test, cc)?;
+        let count = Count::after(test, cc, &body[..body.len() - 1])?;
         let index = advance.r0;
         let temp = load.r0;
         let changed = [temp, index, count.reg];

@@ -58,7 +58,7 @@ impl Registers {
             return Some(Self(Selected::ClearLow(clear)));
         }
         let (test, arithmetic) = body.split_last()?;
-        let count = Count::parse(test, cc)?;
+        let count = Count::after(test, cc, arithmetic)?;
         if let Some(fused) = bits::Bits::compile(arithmetic, count) {
             return Some(Self(Selected::Fused(fused)));
         }

@@ -162,7 +162,7 @@ impl Table {
         let [a, b, c, d, e, f, test] = body else {
             return None;
         };
-        let count = Count::parse(test, cc)?;
+        let count = Count::after(test, cc, &body[..body.len() - 1])?;
         // The two byte reads (input and low accumulator byte) commute
         // only after proving that their destinations do not alias.
         let (load, update, low, xor, shift, mix) = if a.kind == K_MOVZX_RM {

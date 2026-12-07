@@ -339,3 +339,40 @@ fn clear_low_bit_matches_zero_and_partial_population_counts() {
         }
     }
 }
+
+#[test]
+fn unit_counters_require_proven_carry_across_the_backedge() {
+    for before in 0..4 {
+        for increment in [true, false] {
+            let ops = assemble(|a| {
+                let mut top = a.create_label();
+                a.set_label(&mut top).unwrap();
+                match before {
+                    0 => a.lea(rax, ptr(rax - 11)),
+                    1 => a.xor(r9d, eax),
+                    2 => a.add(rax, r9),
+                    _ => a.shl(rax, 1),
+                }
+                .unwrap();
+                a.mov(r8, rax).unwrap();
+                if increment { a.inc(r11) } else { a.dec(r11d) }.unwrap();
+                a.jne(top).unwrap();
+            });
+            if before >= 2 {
+                assert!(Kernel::compile(&ops).is_none());
+                continue;
+            }
+            assert!(matches!(Kernel::compile(&ops), Some(Kernel::Registers(_))));
+            for cf in [false, true] {
+                for count in [0, 1, 7, 0x8000_0000, 1 << 63, u64::MAX - 6, u64::MAX] {
+                    let mut cpu = input();
+                    cpu.cf = cf;
+                    cpu.gpr[11] = count;
+                    for limit in [1, 2, 6, 7, 8, 17] {
+                        compare(&ops, &cpu, limit, &mut []);
+                    }
+                }
+            }
+        }
+    }
+}

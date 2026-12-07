@@ -34,17 +34,56 @@ impl Step {
     }
 }
 
-/// An ADD/SUB counter whose nonzero result takes the backedge. Keep the
+/// A counter whose nonzero result takes the backedge. Keep the
 /// original opcode, since ADD -k and SUB k disagree on CF.
 #[derive(Clone, Copy)]
 pub(super) struct Count {
     pub reg: u8,
     pub width: u8,
     add: bool,
+    carry: Carry,
     amount: i32,
 }
 
+#[derive(Clone, Copy)]
+enum Carry {
+    Arithmetic,
+    FromEntry,
+    Clear,
+}
+
 impl Count {
+    /// INC/DEC preserve CF. Kernels that leave flags untouched until
+    /// finish() can admit these counters if the last writer of carry is
+    /// known, or no instruction in the body changes the incoming carry.
+    pub fn after(op: &FastOp, cc: u8, body: &[FastOp]) -> Option<Self> {
+        if !matches!(op.kind, K_INC_R | K_DEC_R) {
+            return Self::parse(op, cc);
+        }
+        if cc != 6 || !matches!(op.w, 32 | 64) || !writable(op.r0) {
+            return None;
+        }
+        let mut carry = Carry::FromEntry;
+        for ins in body.iter().rev() {
+            match ins.kind {
+                K_MOV_RR | K_MOV_RM | K_MOV_RI | K_MOV_MR | K_MOV_MI | K_MOVZX_RM | K_MOVSX_RM
+                | K_LEA | K_INC_R | K_DEC_R => continue,
+                K_ALU_RR | K_ALU_RM | K_ALU_RI if matches!(ins.x & 63, A_AND | A_XOR | A_OR) => {
+                    carry = Carry::Clear;
+                    break;
+                }
+                _ => return None,
+            }
+        }
+        Some(Self {
+            reg: op.r0,
+            width: op.w,
+            add: op.kind == K_INC_R,
+            amount: 1,
+            carry,
+        })
+    }
+
     pub fn parse(op: &FastOp, cc: u8) -> Option<Self> {
         if cc != 6
             || op.kind != K_ALU_RI
@@ -66,6 +105,7 @@ impl Count {
             reg: op.r0,
             width: op.w,
             add: op.x == A_ADD,
+            carry: Carry::Arithmetic,
             amount: imm as i32,
         })
     }
@@ -101,11 +141,17 @@ impl Count {
             .rget(self.reg, self.width)
             .wrapping_add_signed(self.delta() * i64::from(trips - 1));
         let imm = self.amount as i64 as u64;
+        let incoming = cpu.cf;
         let value = if self.add {
             cpu.update_flags_add(penultimate, imm, u32::from(self.width))
         } else {
             cpu.update_flags_sub(penultimate, imm, u32::from(self.width))
         };
+        match self.carry {
+            Carry::Arithmetic => {}
+            Carry::FromEntry => cpu.cf = incoming,
+            Carry::Clear => cpu.cf = false,
+        }
         cpu.rset(self.reg, self.width, value);
     }
 }
