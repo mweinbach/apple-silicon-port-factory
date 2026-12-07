@@ -70,6 +70,11 @@ pub(super) struct BlockCache {
     pub(super) arm_tokens: Box<[u16]>,
     #[cfg(target_arch = "aarch64")]
     pub(super) loops: fast::loops::Plans,
+    /// Offline verification owns a private mapping outside the loader's
+    /// module registry. Restrict successor analysis to this mapping's
+    /// approved text ranges. Runtime caches always leave this unset.
+    #[cfg(target_arch = "aarch64")]
+    pub(super) verify_text: Option<Box<[(usize, usize)]>>,
     pub(super) index: Box<[BlkEntry]>,
     cursor: usize,
     rcache: Box<[RcEntry]>,
@@ -147,6 +152,8 @@ impl BlockCache {
                 arm_tokens: Box::default(),
                 #[cfg(target_arch = "aarch64")]
                 loops: fast::loops::Plans::default(),
+                #[cfg(target_arch = "aarch64")]
+                verify_text: None,
                 index: zeroed_slice::<BlkEntry>(BLK_INDEX_LEN),
                 cursor: 0,
                 rcache: zeroed_slice::<RcEntry>(RC_LEN),

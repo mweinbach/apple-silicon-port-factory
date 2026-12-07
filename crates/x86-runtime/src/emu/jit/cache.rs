@@ -2705,11 +2705,19 @@ fn iced_bits(r: u32) -> u8 {
 /// fall-through junk bytes that decode as branches targeting unmapped memory or
 /// `PAGE_NOACCESS` pages; speculative liveness must never fault trying to read them.
 #[inline]
-pub(super) fn can_speculate_code(ip: u64) -> bool {
+pub(super) fn can_speculate_code(bc: &BlockCache, ip: u64) -> bool {
     let mapped = to_mapped_addr(ip);
     let min_bytes = BLK_MAX_INSNS * 15;
     if !(0x1_0000..0x8000_0000_0000).contains(&mapped) {
         return false;
+    }
+    // Offline verification doesn't register an executable or its DLLs.
+    // Use only the owner's explicit text ranges and keep the normal read
+    // safety check. Never fall through to a different, registered image.
+    if let Some(text) = &bc.verify_text {
+        return text.iter().any(|&(lo, hi)| {
+            mapped >= lo && hi.saturating_sub(mapped) >= min_bytes
+        }) && win32_rt::kernel32::memory::is_speculative_read_safe(mapped, min_bytes);
     }
     #[cfg(not(test))]
     {
@@ -2729,6 +2737,25 @@ pub(super) fn can_speculate_code(ip: u64) -> bool {
         }
     }
     win32_rt::kernel32::memory::is_speculative_read_safe(mapped, min_bytes)
+}
+
+#[test]
+fn offline_successor_analysis_stays_inside_its_own_text() {
+    let mut bytes = [0xccu8; 2048];
+    bytes[16..18].copy_from_slice(&[0x39, 0xc0]); // cmp eax,eax kills the incoming flags
+    let base = bytes.as_ptr() as usize;
+    let ip = base + 16;
+    let span = BLK_MAX_INSNS * 15;
+    let mut bc = Box::new(BlockCache::new());
+    bc.verify_text = Some(Box::new([(ip, ip + span), (ip + span + 1, ip + 2 * span + 1)]));
+    assert!(can_speculate_code(&bc, ip as u64));
+    assert!(!can_speculate_code(&bc, (ip - 1) as u64));
+    assert!(!can_speculate_code(&bc, (ip + 1) as u64));
+    assert!(!can_speculate_code(&bc, (ip + span) as u64));
+    assert!(can_speculate_code(&bc, (ip + span + 1) as u64));
+    assert_eq!(unsafe { succ_need(&mut *bc, ip as u64, 1) }, 0);
+    bc.verify_text = Some(Box::default());
+    assert_eq!(unsafe { succ_need(&mut *bc, ip as u64, 1) }, FALL);
 }
 
 /// Whether a Win64 ABI host-resolved target at `va` kills all arithmetic flags on entry.
@@ -2761,7 +2788,7 @@ unsafe fn succ_need_rec(
     if resolved_host(bc, ip) {
         return if host_kills_flags(ip) { 0 } else { FALL };
     }
-    if !can_speculate_code(ip) || mem::in_jit(to_mapped_addr(ip)) {
+    if !can_speculate_code(&*bc, ip) || mem::in_jit(to_mapped_addr(ip)) {
         return FALL;
     }
     if visited[..vlen].contains(&ip) {

@@ -81,7 +81,7 @@ fn lb_kill_of(op: &FastOp) -> Option<u16> {
 /// Tracked GPRs whose `last_bits` the block at guest `ip` overwrites before anything can
 /// read them (see the notes above); 0 when unknown or `lazy` is off.
 pub(super) unsafe fn succ_lb_kill(bc: *mut BlockCache, ip: u64, lazy: bool) -> u16 {
-    if !lazy || ip == 0 || !can_speculate_code(ip) || resolved_host(bc, ip) || mem::in_jit(to_mapped_addr(ip)) {
+    if !lazy || ip == 0 || !can_speculate_code(&*bc, ip) || resolved_host(bc, ip) || mem::in_jit(to_mapped_addr(ip)) {
         return 0;
     }
     let mut dummy = 0u64;

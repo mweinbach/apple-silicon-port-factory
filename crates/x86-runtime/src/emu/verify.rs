@@ -1617,6 +1617,10 @@ fn verify_with_frozen_clock(pe: &MappedPe, cfg: &VerifyConfig) -> Result<BinaryV
         return Ok(rep);
     }
     let mut bc = Box::new(BlockCache::new());
+    let text = unsafe { aot::region_text(pe.base, pe.size) };
+    if !text.is_empty() {
+        bc.verify_text = Some(text.as_slice().into());
+    }
     let bcp: *mut BlockCache = &mut *bc;
     let mut jit_cache = JitCache::new();
     let mut factory = iced_x86::InstructionInfoFactory::new();
@@ -1627,7 +1631,6 @@ fn verify_with_frozen_clock(pe: &MappedPe, cfg: &VerifyConfig) -> Result<BinaryV
     // Process in AOT chunks of up to 4096 blocks so we bound MAP_JIT memory even for 100 MiB EXEs
     // while exercising real multi-block `ChunkAssembler` hot/cold splitting and intra-chunk linking!
     const CHUNK_BLOCKS: usize = 4096;
-    let text = unsafe { aot::region_text(pe.base, pe.size) };
     for chunk in ips.chunks(CHUNK_BLOCKS) {
         // Build unlinked AOT region for this chunk (if AOT checking requested).
         let mut aot_batch = if cfg.check_aot || cfg.check_linked_aot {

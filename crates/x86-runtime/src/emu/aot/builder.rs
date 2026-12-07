@@ -888,6 +888,11 @@ impl VerifyAotBatch {
         } else {
             1
         };
+        if !text.is_empty() {
+            for cache in pool.ensure(build_threads.min(sorted.len())) {
+                cache.verify_text = Some(text.into());
+            }
+        }
         let img = build_image_with_threads(&mut pool, &sorted, BUILD_VBASE, build_threads)?;
         let banks_snap: Vec<(usize, usize)> = img
             .stub_banks()
