@@ -343,6 +343,40 @@ macro_rules! memory_rhs {
     };
 }
 
+// The two memory guards retire distinct prefixes. The first observes
+// the byte count. The second also observes the decremented cursor and
+// its release store. Never repeat a read when the frame aliases the data.
+macro_rules! refill {
+    () => {
+        concat!(
+            "90: ldr {addr}, [{regs}, {s}, lsl #3]\nldr {tmp}, [{op}, #72]\n",
+            "add {addr}, {addr}, {tmp}\nldr {v:w}, [{regs}, #8]\n",
+            "lsr {pb:w}, {v:w}, #3\nstr {pb}, [{regs}, {d}, lsl #3]\n",
+            "sub {tmp}, {addr}, #16, lsl #12\ncmp {tmp}, {limit}\nb.hi 94f\n",
+            "tst {addr}, #7\nb.ne 91f\nldar {pa}, [{addr}]\n",
+            "sub {v}, {pa}, {pb}\nstlr {v}, [{addr}]\nb 92f\n",
+            "91: ldr {pa}, [{addr}]\ndmb ishld\nsub {v}, {pa}, {pb}\n",
+            "dmb ish\nstr {v}, [{addr}]\n",
+            "92: ldrb {d:w}, [{op}, #91]\nand {d:w}, {d:w}, #15\n",
+            put!(), "\n",
+            "sub {tmp}, {v}, #16, lsl #12\ncmp {tmp}, {limit}\nb.hi 93f\n",
+            "tst {v}, #7\nb.ne 95f\nldar {v}, [{v}]\nb 96f\n",
+            "95: ldr {v}, [{v}]\ndmb ishld\n",
+            "96: orr {v}, {v}, #1\nldr {pa}, [{regs}, #8]\n",
+            "and {tmp:w}, {pa:w}, #7\nstrb {tmp:w}, [{regs}, #8]\nbic {written}, {written}, #2\n",
+            "ldrb {d:w}, [{op}, #187]\nand {d:w}, {d:w}, #15\n",
+            "mov {pb}, #7\nadd {pending}, {op}, #224\ncbz {tmp:w}, 97f\n",
+            "mov {pa}, {v}\nmov {pb}, {tmp}\nadd {pending}, {op}, #256\nlsl {v}, {v}, {tmp}\n",
+            "97: ", put!(), "\n",
+            "add {stream}, {stream}, #16\nadd {op}, {op}, #288\n",
+            "subs {left}, {left}, #9\nb.eq 9f\n",
+            select!(),
+            "93: add {pending}, {op}, #96\nsub {left}, {left}, #5\nb 9f\n",
+            "94: mov {pa}, {v}\nmov {pb}, #3\nadd {pending}, {op}, #32\nsub {left}, {left}, #2\nb 9f\n"
+        )
+    };
+}
+
 // MOV + SHR + indexed MOVZX + SHL. The guard precedes all four writes,
 // including the saved flag operands. A zero count leaves SHR's flags and
 // the stream register's original width live. The caller still charges all
@@ -415,7 +449,7 @@ pub(super) unsafe fn run(
             extend!("uxtb", "w"),
             row!("tbnz {tok:w}, #7, 50f", "ldr {v}, [{regs}, {s}, lsl #3]", "uxth {v:w}, {v:w}", put!()),
             row!("tbnz {tok:w}, #7, 30f"),
-            row!(address!(), "mov {v:w}, {addr:w}", put!()),
+            row!("tbnz {tok:w}, #7, 90f", address!(), "mov {v:w}, {addr:w}", put!()),
             row!("tbz {tok:w}, #7, 5f", "ldr {addr}, [{op}, #8]", "cbnz {s:w}, 83f", "b 8f",
                  "5:", address!(), "8: str {addr}, [{regs}, {d}, lsl #3]"),
             row!(guard!(), "ldarb {v:w}, [{addr}]", put!()),
@@ -460,6 +494,7 @@ pub(super) unsafe fn run(
             // 124..127. Unlocked ADD with a register source.
             read_lhs!(memory_rhs!(), "add {v}, {pa}, {pb}\nstlr"),
             lookup_shift!(),
+            refill!(),
             // Only the low byte or halfword is written. Retire any
             // conditional width attached to an older value of this GPR.
             "40: ldrb {tmp:w}, [{op}, #26]",

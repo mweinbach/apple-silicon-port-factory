@@ -660,6 +660,129 @@ fn scalar_relative_offsets_preserve_the_base_guard_and_signed_sum() {
 }
 
 #[test]
+fn scalar_cursor_refill_preserves_guard_prefixes_aliasing_and_live_shift_flags() {
+    let mut words = [0u64; 20];
+    let base = words.as_mut_ptr() as u64;
+    for out in [r11, r8, rdx, rbp] {
+        let ops = assemble(|a| {
+            a.cmp(rax, rax).unwrap();
+            a.cmove(rcx, rsi).unwrap();
+            a.mov(edx, ecx).unwrap();
+            a.shr(edx, 3).unwrap();
+            a.mov(r11, qword_ptr(rbp - 32)).unwrap();
+            a.sub(r11, rdx).unwrap();
+            a.mov(qword_ptr(rbp - 32), r11).unwrap();
+            a.mov(out, qword_ptr(r11)).unwrap();
+            a.or(out, 1).unwrap();
+            a.and(cl, 7).unwrap();
+            a.shl(out, cl).unwrap();
+            a.mov(rax, out).unwrap();
+            a.adc(ebx, 1).unwrap();
+        });
+        let mut tokens = Box::default();
+        let (tag, _) = scalar::prepare(&ops, &mut tokens, 0, ops.len()).unwrap();
+        assert_eq!(scalar::count(tag), 12);
+        assert_eq!(tokens[2] as u8, 40 | 128);
+        for count in [
+            0u64,
+            1,
+            2,
+            7,
+            8,
+            15,
+            32,
+            63,
+            0xffff_ffff,
+            0xeeee_ffff_ffff_fff8,
+        ] {
+            for align in 0..8 {
+                let slot = base + 80 + align;
+                for (frame, dest, done) in [
+                    (slot, base + align, 12),
+                    (slot, slot, 12), // the cursor store changes the load
+                    (slot, slot - 3, 12),
+                    (slot, 3, 7),
+                    (slot, u64::MAX, 7),
+                    (slot, (1 << 47) - 7, 7),
+                    (0, base, 4),
+                    (u64::MAX, base, 4),
+                ] {
+                    for track in [0, 1] {
+                        let mut cpu = input();
+                        cpu.jx.lb_on = track;
+                        cpu.gpr[6] = count;
+                        cpu.gpr[5] = frame.wrapping_add(32);
+                        words.fill(0x8f20_1165_ffff_fffe);
+                        let before = dest.wrapping_add(u64::from(count as u32 >> 3));
+                        unsafe { core::ptr::write_unaligned(slot as *mut u64, before) };
+                        check(&ops, &cpu, done, &mut words);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn scalar_cursor_refill_requires_the_exact_memory_and_register_dependencies() {
+    let ops = assemble(|a| {
+        a.mov(r8d, ecx).unwrap();
+        a.shr(r8d, 3).unwrap();
+        a.mov(r9, qword_ptr(rbp + 0x118)).unwrap();
+        a.sub(r9, r8).unwrap();
+        a.mov(qword_ptr(rbp + 0x118), r9).unwrap();
+        a.mov(rax, qword_ptr(r9)).unwrap();
+        a.or(rax, 1).unwrap();
+        a.and(cl, 7).unwrap();
+        a.shl(rax, cl).unwrap();
+        a.adc(ebx, 1).unwrap();
+    });
+    let fused = |ops: &[FastOp]| {
+        let mut tokens = Box::default();
+        scalar::prepare(ops, &mut tokens, 0, ops.len()).is_some() && tokens[0] as u8 == 40 | 128
+    };
+    assert!(fused(&ops));
+    for n in 2..ops.len() {
+        assert!(!fused(&ops[..n]));
+    }
+    for edit in 0..22 {
+        let mut other = ops.clone();
+        match edit {
+            0 => other[0].w = 64,
+            1 => other[0].r1 = 10,
+            2 => other[1].imm = 4,
+            3 => other[1].x = S_SAR,
+            4 => other[2].index = 3,
+            5 => other[2].w = 32,
+            6 => other[3].r1 = 2,
+            7 => other[3].x = A_ADD,
+            8 => other[4].disp += 1,
+            9 => other[4].index = 9,
+            10 => other[4].r1 = 5,
+            11 => other[5].disp = 4,
+            12 => other[5].index = 0,
+            13 => other[5].base = 8,
+            14 => other[6].imm = 0,
+            15 => other[7].imm = 31,
+            16 => other[7].w = 32,
+            17 => other[8].x = S_SHR,
+            18 => other[8].r0 = 1,
+            19 | 20 => {
+                let alias = if edit == 19 { 8 } else { 9 };
+                other[2].base = alias;
+                other[4].base = alias;
+            }
+            _ => {
+                for i in [5, 6, 8] {
+                    other[i].r0 = 1;
+                }
+            }
+        }
+        assert!(!fused(&other), "edit={edit}");
+    }
+}
+
+#[test]
 fn scalar_fused_table_shift_retains_pending_producer_and_runs_the_actual_accesses() {
     let ops = assemble(|a| {
         a.add(r10, r11).unwrap();

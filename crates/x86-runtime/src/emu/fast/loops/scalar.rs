@@ -247,6 +247,31 @@ fn fuse_lookups(ops: &[FastOp], rows: &mut [u16]) {
             *row |= 1 << 12;
         }
     }
+    // Convert a bit count to bytes, retreat and publish a memory cursor,
+    // reload the bit reservoir and realign it by the remaining low bits.
+    for (row, window) in rows.iter_mut().zip(ops.windows(9)) {
+        let [copy, shr, old, sub, save, load, set, mask, shift] = window else {
+            unreachable!()
+        };
+        let (bytes, ptr, out) = (copy.r0, old.r0, load.r0);
+        if (copy.kind, copy.w, copy.r1) == (K_MOV_RR, 32, 1)
+            && (shr.kind, shr.w, shr.r0, shr.x, shr.imm) == (K_SHIFT_RI, 32, bytes, S_SHR, 3)
+            && (old.kind, old.w, old.index) == (K_MOV_RM, 64, RNONE)
+            && ![bytes, ptr].contains(&old.base)
+            && bytes != ptr
+            && ![bytes, ptr, out].contains(&1)
+            && (sub.kind, sub.w, sub.r0, sub.r1, sub.x) == (K_ALU_RR, 64, ptr, bytes, A_SUB)
+            && (save.kind, save.w, save.r1, save.base, save.index, save.disp)
+                == (K_MOV_MR, 64, ptr, old.base, RNONE, old.disp)
+            && (load.kind, load.w, load.base, load.index, load.disp)
+                == (K_MOV_RM, 64, ptr, RNONE, 0)
+            && (set.kind, set.w, set.r0, set.x, set.imm) == (K_ALU_RI, 64, out, A_OR, 1)
+            && (mask.kind, mask.w, mask.r0, mask.x, mask.imm) == (K_ALU_RI, 8, 1, A_AND, 7)
+            && (shift.kind, shift.w, shift.r0, shift.x) == (K_SHIFT_RCL, 64, out, S_SHL)
+        {
+            *row = u16::from_le_bytes([MEMORY | VARIANT, bytes | (old.base << 4)]);
+        }
+    }
     // The upper bits of a stream word index a table. The low byte of the
     // returned word supplies CL for the shift, and the high byte is often
     // stored by the following instruction.
