@@ -675,3 +675,50 @@ fn cross_lane_alignment_requires_register_sources_correct_selector_and_chained_c
         assert!(Kernel::compile(&bad).is_none(), "case {i}");
     }
 }
+
+#[test]
+fn repeated_vector_stores_preserve_width_gaps_order_and_duplicate_destinations() {
+    with_upper_state(|mut cpu| {
+        for variant in 0..4 {
+            let ops = assemble(|a| {
+                let mut top = a.create_label();
+                a.set_label(&mut top).unwrap();
+                match variant {
+                    0 => {
+                        for i in 0..8 {
+                            a.movups(xmmword_ptr(rcx + 16 * i), xmm7).unwrap();
+                        }
+                        a.add(rcx, 128).unwrap();
+                    }
+                    1 => {
+                        a.vmovdqu(ymmword_ptr(rcx), ymm10).unwrap();
+                        a.lea(rcx, ptr(rcx + 64)).unwrap();
+                        a.vmovdqu(ymmword_ptr(rcx - 32), ymm10).unwrap();
+                    }
+                    2 => {
+                        a.movups(xmmword_ptr(rcx), xmm6).unwrap();
+                        a.movups(xmmword_ptr(rcx + 16), xmm9).unwrap();
+                        a.movups(xmmword_ptr(rcx + 32), xmm2).unwrap();
+                        a.add(rcx, 48).unwrap();
+                    }
+                    _ => {
+                        a.vmovdqu(ymmword_ptr(rcx + 19), ymm11).unwrap();
+                        a.movups(xmmword_ptr(rcx + 7), xmm8).unwrap();
+                        a.movups(xmmword_ptr(rcx + 7), xmm13).unwrap();
+                        a.add(rcx, 29).unwrap();
+                    }
+                }
+                a.sub(r11d, 1).unwrap();
+                a.jne(top).unwrap();
+            });
+            for skew in 0..32 {
+                let mut data: [u8; 2048] = core::array::from_fn(|i| (i * 19 + i / 3) as u8);
+                cpu.gpr[1] = data.as_ptr() as u64 + skew;
+                cpu.gpr[11] = 15;
+                for limit in [0, 1, 2, 7, 19] {
+                    compare(&ops, &cpu, limit, &mut data);
+                }
+            }
+        }
+    });
+}

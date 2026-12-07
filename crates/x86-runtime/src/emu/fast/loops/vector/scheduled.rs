@@ -161,7 +161,7 @@ unsafe fn read(p: usize) -> Lane {
 }
 
 #[inline(always)]
-unsafe fn write(p: usize, lane: Lane) {
+pub(super) unsafe fn write(p: usize, lane: Lane) {
     unsafe {
         asm!("dmb ishst", "str {lane:q}, [{p}]", lane = in(vreg) lane,
             p = in(reg) p, options(nostack, preserves_flags));
@@ -180,7 +180,7 @@ unsafe fn read_pair(p: usize) -> (Lane, Lane) {
 }
 
 #[inline(always)]
-unsafe fn write_pair(p: usize, lo: Lane, hi: Lane) {
+pub(super) unsafe fn write_pair(p: usize, lo: Lane, hi: Lane) {
     unsafe {
         asm!("dmb ishst", "stp {lo:q}, {hi:q}, [{p}]",
             lo = in(vreg) lo, hi = in(vreg) hi, p = in(reg) p,

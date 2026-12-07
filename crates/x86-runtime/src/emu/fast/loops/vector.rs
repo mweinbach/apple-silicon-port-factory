@@ -54,7 +54,9 @@ enum Layout {
         narrow: u8,
         contiguous: bool,
     },
-    Fill,
+    Fill {
+        flat: bool,
+    },
 }
 
 impl Layout {
@@ -64,16 +66,16 @@ impl Layout {
         let first = &ops[0];
         let bytes = first.bytes() as u64;
         if first.store {
-            if first.stream.contiguous(bytes * ops.len() as u64)
+            if !ops.iter().all(|op| op.store) {
+                return Self::Interleaved;
+            }
+            let flat = first.stream.contiguous(bytes * ops.len() as u64)
                 && ops.iter().enumerate().all(|(i, a)| {
-                    a.store
-                        && a.reg == first.reg
+                    a.reg == first.reg
                         && a.wide() == first.wide()
                         && a.stream.follows(&first.stream, i as u64 * bytes)
-                })
-            {
-                return Self::Fill;
-            }
+                });
+            return Self::Fill { flat };
         } else if ops.len() % 2 == 0 {
             if !ops[1].store {
                 return scheduled::Schedule::prove(ops).map_or(Self::Interleaved, Self::Scheduled);
@@ -186,17 +188,44 @@ impl VectorTransfer {
                 unsafe { plan.run(bound[0], bound[2], n - 1) };
                 n - 1
             }
-            Layout::Fill => {
-                let count = n as usize * self.ops.len();
-                let reg = usize::from(first.reg);
-                let lo = cpu.xmm[reg];
-                if first.wide() {
-                    for i in 0..count {
-                        unsafe { store::<true>(start + i * 32, lo, cpu.ymm_hi[reg]) };
+            Layout::Fill { flat } => {
+                // No guest loads or register writes occur in a pure fill.
+                // Order prior accesses once, then use the JIT's ISHST and
+                // Q-register store for each guest instruction in order.
+                core::sync::atomic::fence(Ordering::Release);
+                if flat {
+                    let count = n as usize * self.ops.len();
+                    let reg = usize::from(first.reg);
+                    let lo = cpu.xmm[reg];
+                    let hi = cpu.ymm_hi[reg];
+                    unsafe {
+                        if first.wide() {
+                            fill_run::<true>(start, count, lo, hi);
+                        } else {
+                            fill_run::<false>(start, count, lo, 0);
+                        }
+                    }
+                } else if self.ops.len() <= 4 && self.ops.iter().all(|op| !op.wide()) {
+                    unsafe {
+                        match self.ops.len() {
+                            1 => fill_fields::<1>(&self.ops, &bound, cpu, n),
+                            2 => fill_fields::<2>(&self.ops, &bound, cpu, n),
+                            3 => fill_fields::<3>(&self.ops, &bound, cpu, n),
+                            4 => fill_fields::<4>(&self.ops, &bound, cpu, n),
+                            _ => unreachable!(),
+                        }
                     }
                 } else {
-                    for i in 0..count {
-                        unsafe { store::<false>(start + i * 16, lo, 0) };
+                    for i in 0..n {
+                        for (op, range) in self.ops.iter().zip(&bound) {
+                            let d = usize::from(op.reg);
+                            let p = range.at(i);
+                            if op.wide() {
+                                unsafe { fill::<true>(p, cpu.xmm[d], cpu.ymm_hi[d]) };
+                            } else {
+                                unsafe { fill::<false>(p, cpu.xmm[d], 0) };
+                            }
+                        }
                     }
                 }
                 n
@@ -243,6 +272,55 @@ impl VectorTransfer {
         }
         self.cursors.finish(cpu, n);
         n
+    }
+}
+
+// Keep eight separately fenced Q stores between taken backedges. On
+// Apple Silicon a one-store loop can spend most of its time in the
+// barrier, even when the value and memory order are identical.
+#[inline(never)]
+unsafe fn fill_run<const WIDE: bool>(p: usize, count: usize, lo: u128, hi: u128) {
+    let size = if WIDE { 32 } else { 16 };
+    let bulk = count & !7;
+    for i in (0..bulk).step_by(8) {
+        for j in 0..8 {
+            unsafe { fill::<WIDE>(p + (i + j) * size, lo, hi) };
+        }
+    }
+    for i in bulk..count {
+        unsafe { fill::<WIDE>(p + i * size, lo, hi) };
+    }
+}
+
+#[inline(never)]
+unsafe fn fill_fields<const N: usize>(ops: &[Access], bound: &[Range], cpu: &Cpu, count: u32) {
+    let values: [(Range, u128); N] =
+        core::array::from_fn(|j| (bound[j], cpu.xmm[usize::from(ops[j].reg)]));
+    let row = |i| {
+        for &(addr, value) in &values {
+            unsafe { fill::<false>(addr.at(i), value, 0) };
+        }
+    };
+    let group = if N == 1 { 8 } else { 4 };
+    let bulk = count / group * group;
+    for i in (0..bulk).step_by(group as usize) {
+        for j in 0..group {
+            row(i + j);
+        }
+    }
+    for i in bulk..count {
+        row(i);
+    }
+}
+
+#[inline(always)]
+unsafe fn fill<const WIDE: bool>(p: usize, lo: u128, hi: u128) {
+    use core::arch::aarch64::uint8x16_t;
+    let lane = |v| unsafe { core::mem::transmute::<u128, uint8x16_t>(v) };
+    if WIDE {
+        unsafe { scheduled::write_pair(p, lane(lo), lane(hi)) };
+    } else {
+        unsafe { scheduled::write(p, lane(lo)) };
     }
 }
 
