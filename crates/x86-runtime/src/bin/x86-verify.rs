@@ -52,7 +52,7 @@ fn main() -> std::process::ExitCode {
     use std::path::PathBuf;
     use std::process::ExitCode;
     use x86_runtime::emu::verify::{
-        collect_pe_targets, verify_pe_file, BinaryVerifyReport, VerifyConfig,
+        collect_pe_targets, verify_mapped_pe, BinaryVerifyReport, MappedPe, VerifyConfig,
     };
 
     const EXIT_OK: u8 = 0;
@@ -245,21 +245,31 @@ fn main() -> std::process::ExitCode {
     let mut grand_trials = 0usize;
     let mut grand_linked = 0usize;
     let mut grand_regions = 0usize;
+    let mut skipped_regions = 0usize;
+    let mut skipped_linked_regions = 0usize;
+    let mut verification_errors = 0usize;
     let mut grand_mismatches = 0usize;
     let mut reports: Vec<BinaryVerifyReport> = Vec::new();
     let mut skipped: Vec<(String, String)> = Vec::new();
 
     for target in &targets {
-        match verify_pe_file(target, &cfg) {
+        // Directory scans can encounter unsupported PE formats. Once a target
+        // maps, a verifier error must fail the run, even if other files pass.
+        let result = MappedPe::load(target).and_then(|pe| {
+            verify_mapped_pe(&pe, &cfg).inspect_err(|_| verification_errors += 1)
+        });
+        match result {
             Ok(rep) => {
                 let crit = rep.total_critical_mismatches();
                 grand_blocks += rep.blocks_tested;
                 grand_trials += rep.trials_executed;
                 grand_linked += rep.linked_traces_tested;
                 grand_regions += rep.aot_region_trials;
+                skipped_regions += rep.aot_region_skipped_mem;
+                skipped_linked_regions += rep.linked_region_skipped_mem;
                 grand_mismatches += crit;
                 if !want_json {
-                    let tag = if crit != 0 { "FAIL" } else if cfg.interp_loops_only && rep.trials_executed == 0 {
+                    let tag = if crit != 0 { "FAIL" } else if rep.trials_executed == 0 {
                         "EMPTY"
                     } else { "PASS" };
                     if cfg.interp_loops_only {
@@ -315,8 +325,20 @@ fn main() -> std::process::ExitCode {
         }
     }
 
-    let no_coverage = cfg.interp_loops_only && grand_trials == 0;
-    let exit_code = if grand_mismatches > 0 || no_coverage {
+    let error = if grand_mismatches > 0 {
+        Some(format!("{grand_mismatches} critical differential mismatch(es) detected"))
+    } else if verification_errors > 0 {
+        Some(format!("Verification failed for {verification_errors} mapped binary target(s)"))
+    } else if grand_trials == 0 {
+        Some(if cfg.interp_loops_only {
+            "No interpreter loop trials executed"
+        } else {
+            "No differential trials executed"
+        }.to_owned())
+    } else {
+        None
+    };
+    let exit_code = if error.is_some() {
         EXIT_VERIFICATION_FAILED
     } else {
         EXIT_OK
@@ -335,6 +357,9 @@ fn main() -> std::process::ExitCode {
         let _ = writeln!(out, "    \"blocks_tested\": {grand_blocks},");
         let _ = writeln!(out, "    \"trials_executed\": {grand_trials},");
         let _ = writeln!(out, "    \"aot_region_trials\": {grand_regions},");
+        let _ = writeln!(out, "    \"aot_region_skipped_mem\": {skipped_regions},");
+        let _ = writeln!(out, "    \"linked_region_skipped_mem\": {skipped_linked_regions},");
+        let _ = writeln!(out, "    \"verification_errors\": {verification_errors},");
         let _ = writeln!(out, "    \"linked_traces_tested\": {grand_linked},");
         let _ = writeln!(out, "    \"critical_mismatches\": {grand_mismatches},");
         let _ = writeln!(out, "    \"config\": {{");
@@ -357,7 +382,7 @@ fn main() -> std::process::ExitCode {
             let comma = if bi + 1 < reports.len() { "," } else { "" };
             let _ = writeln!(out, "      {{");
             let _ = writeln!(out, "        \"module\": {},", json_escape(&rep.module));
-            let passed = crit == 0 && (!cfg.interp_loops_only || rep.trials_executed != 0);
+            let passed = crit == 0 && rep.trials_executed != 0;
             let _ = writeln!(out, "        \"passed\": {passed},");
             let _ = writeln!(out, "        \"roots\": {},", rep.roots);
             let _ = writeln!(
@@ -388,6 +413,8 @@ fn main() -> std::process::ExitCode {
                 }
             }
             let _ = writeln!(out, "        \"aot_region_trials\": {},", rep.aot_region_trials);
+            let _ = writeln!(out, "        \"aot_region_skipped_mem\": {},", rep.aot_region_skipped_mem);
+            let _ = writeln!(out, "        \"linked_region_skipped_mem\": {},", rep.linked_region_skipped_mem);
             let _ = writeln!(
                 out,
                 "        \"linked_traces_tested\": {},",
@@ -459,11 +486,8 @@ fn main() -> std::process::ExitCode {
         }
         let _ = writeln!(out, "]");
         let _ = writeln!(out, "  }},");
-        if grand_mismatches > 0 {
-            let err = format!("{grand_mismatches} critical differential mismatch(es) detected");
-            let _ = writeln!(out, "  \"error\": {}", json_escape(&err));
-        } else if no_coverage {
-            let _ = writeln!(out, "  \"error\": \"No interpreter loop trials executed\"");
+        if let Some(err) = &error {
+            let _ = writeln!(out, "  \"error\": {}", json_escape(err));
         } else {
             let _ = writeln!(out, "  \"error\": null");
         }
@@ -472,8 +496,11 @@ fn main() -> std::process::ExitCode {
         return ExitCode::from(exit_code);
     }
 
-    if no_coverage {
-        eprintln!("No interpreter loop trials executed");
+    if let Some(err) = error {
+        eprintln!("{err}");
+    }
+    if skipped_regions != 0 || skipped_linked_regions != 0 {
+        println!("Unsafe successor reads excluded {skipped_regions} unlinked region trials and {skipped_linked_regions} linked traces.");
     }
     println!(
         "\nSummary: {} blocks tested, {} trials, {} region trials, {} linked CFG traces, {} critical mismatches.",

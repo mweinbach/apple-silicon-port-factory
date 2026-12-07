@@ -396,6 +396,9 @@ pub struct BinaryVerifyReport {
     pub aot_mismatches: usize,
     /// Unlinked AOT comparisons that actually ran across at least one interior jump.
     pub aot_region_trials: usize,
+    /// Unsafe reference reads in a cloned tail. The original block was still tested.
+    pub aot_region_skipped_mem: usize,
+    pub linked_region_skipped_mem: usize,
     pub linked_traces_tested: usize,
     pub linked_aot_mismatches: usize,
     pub aot_links_patched: usize,
@@ -1485,6 +1488,8 @@ impl ReferenceTail {
 
 /// Follow the original direct edges selected by the generic CPU, including any
 /// conditions proved by the optimizer. Only the slot count comes from AOT.
+/// None means this input would read outside the verifier sandbox in a successor.
+/// A divergent edge, failed decode or unsupported instruction remains an error.
 unsafe fn reference_tail(
     bc: *mut BlockCache,
     text: &[(usize, usize)],
@@ -1493,7 +1498,7 @@ unsafe fn reference_tail(
     count: usize,
     cpu: &mut Cpu,
     mut step: impl FnMut(&mut Cpu, &Instruction) -> StepStatus,
-) -> Result<ReferenceTail, String> {
+) -> Result<Option<ReferenceTail>, String> {
     if count <= first || count > super::BLK_MAX_INSNS {
         return Err(format!("invalid AOT guest count {count} for {first} instructions"));
     }
@@ -1517,15 +1522,22 @@ unsafe fn reference_tail(
         }
         let next = unsafe { decode_block_insns(&q.ops[..q.k]) }.ok_or("AOT successor decode failed")?;
         for ins in &next {
-            if cpu.rip != ins.ip() || step(cpu, ins) != StepStatus::Ok {
+            if cpu.rip != ins.ip() {
                 return Err(format!("invalid AOT reference path at {:#x}", ins.ip()));
+            }
+            match step(cpu, ins) {
+                StepStatus::Ok => {}
+                StepStatus::UnsafeMem => return Ok(None),
+                StepStatus::Unhandled(mn) => {
+                    return Err(format!("unsupported AOT reference instruction {mn:?} at {:#x}", ins.ip()));
+                }
             }
         }
         insns.extend(next);
         term = q.term;
         live = q.edge.live;
     }
-    Ok(ReferenceTail { insns, term, live })
+    Ok(Some(ReferenceTail { insns, term, live }))
 }
 
 fn format_block_disasm(insns: &[Instruction]) -> String {
@@ -1884,15 +1896,18 @@ fn verify_with_frozen_clock(pe: &MappedPe, cfg: &VerifyConfig) -> Result<BinaryV
                         super::x87::x87_reset();
                         super::avx512::avx512_restore(init_avx512);
                         unsafe { sb.load_snapshot() };
-                        // Joined regions contain only register operations and a final
-                        // transfer. No memory writes, SIMD, FP or x87 changes in the tail.
+                        // Joined regions can also read memory. No memory writes,
+                        // SIMD, FP or x87 changes occur in the tail.
                         let mut reference;
                         let (aot_ref, aot_mask) = if aot_count != prep.k {
                             reference = clone_cpu(&gen_cpu);
-                            let tail = unsafe {
+                            let Some(tail) = unsafe {
                                 reference_tail(bcp, &text, prep.term, prep.k, aot_count, &mut reference,
                                     |cpu, ins| step_generic_one(cpu, ins, &sb, pe, &mut factory))
-                            }?;
+                            }? else {
+                                rep.aot_region_skipped_mem += 1;
+                                continue;
+                            };
                             (&reference, tail.flag_mask(reference.rip))
                         } else {
                             (&gen_cpu, jit_flag_mask)
@@ -2006,10 +2021,14 @@ fn verify_with_frozen_clock(pe: &MappedPe, cfg: &VerifyConfig) -> Result<BinaryV
                         }
                         let count = batch.guest_count(cur_ip).unwrap();
                         if count != prep.k {
-                            let tail = unsafe {
+                            let Some(tail) = unsafe {
                                 reference_tail(bcp, &text, prep.term, prep.k, count, &mut gen_cpu,
                                     |cpu, ins| step_generic_one(cpu, ins, &sb, pe, &mut factory))
-                            }?;
+                            }? else {
+                                rep.linked_region_skipped_mem += 1;
+                                trace_ok = false;
+                                break;
+                            };
                             insns.extend(tail.insns);
                             prep.term = tail.term;
                             prep.edge.live = tail.live;
@@ -2298,6 +2317,35 @@ mod tests {
         assert_eq!(rep.blocks_tested, 0);
         assert_eq!(rep.loops.iterations, 0);
         assert_eq!(rep.trials_executed, 0);
+    }
+
+    #[test]
+    fn verify_unsafe_successor_reads_do_not_discard_the_whole_module() {
+        let code = [
+            0xb9, 1, 0, 0, 0, // mov ecx,1
+            0xeb, 1, 0xcc, // jmp next
+            0x8b, 1, // mov eax,[rcx] (unsafe only when reached through the first block)
+            0xeb, 1, 0xcc, // jmp last
+            0xc3,
+        ];
+        let mapped = MappedPe::from_bytes("guard.dll", &synth_pe(&code)).unwrap();
+        let cfg = VerifyConfig {
+            trials: 3, threads: 1,
+            rva_filter: Some((0x1000, 0x1000 + code.len() as u32)),
+            ..VerifyConfig::default()
+        };
+        jit::test_set_knobs(jit::TestKnobs { aot_opt: Some(true), ..jit::TestKnobs::NONE });
+        let result = verify_mapped_pe(&mapped, &cfg);
+        jit::test_set_knobs(jit::TestKnobs::NONE);
+        let rep = result.unwrap();
+        assert_eq!(rep.blocks_tested, 3, "{rep:?}");
+        assert_eq!(rep.trials_executed, 9, "{rep:?}");
+        assert_eq!(rep.aot_region_trials, 0, "{rep:?}");
+        let joined = usize::from(jit::budget_backedge_enabled());
+        assert_eq!(rep.aot_region_skipped_mem, 3 * joined, "{rep:?}");
+        assert_eq!(rep.linked_region_skipped_mem, joined, "{rep:?}");
+        assert_eq!(rep.total_critical_mismatches(), 0, "{rep:?}");
+        assert!(rep.linked_traces_tested > 0, "{rep:?}");
     }
 
     #[test]
