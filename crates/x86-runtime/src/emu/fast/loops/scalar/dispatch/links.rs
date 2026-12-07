@@ -165,12 +165,14 @@ const _: () = {
     assert!(FIRST == 32 && LAST == 127 && cfg!(target_endian = "little"));
 };
 
-// Only scratch registers change on a miss. Parity uses Rust.
+// Only scratch registers change on a miss. Parity uses Rust. Rows that
+// already read the tail branch to 117. Fused handlers enter at the top,
+// checking for a partial prefix before reading the remaining token.
 macro_rules! follow {
     () => {
         concat!(
-            "cbnz {left}, 119f\ncbz {graph}, 119f\n",
-            "ldrh {tok:w}, [{stream}]\ncbz {tok:w}, 119f\n",
+            "cbnz {left}, 119f\nldrh {tok:w}, [{stream}]\n",
+            "117: cbz {graph}, 119f\ncbz {tok:w}, 119f\n",
             "tbnz {tok:w}, #15, 110f\n",
             "ubfx {tmp}, {tok}, #11, #3\nlsl {tmp}, {tmp}, #3\n",
             "lsl {d}, {pa}, {tmp}\nlsl {s}, {pb}, {tmp}\n",

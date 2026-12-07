@@ -31,8 +31,10 @@ const _: () = {
 // this macro writes the table address after the initial alignment check.
 macro_rules! select {
     () => {
+        concat!("ldrh {tok:w}, [{stream}], #2\n", select!(ready))
+    };
+    (ready) => {
         concat!(
-            "ldrh {tok:w}, [{stream}], #2\n",
             "bfi {table}, {tok}, #7, #7\n",
             "ubfx {d:w}, {tok:w}, #8, #4\n",
             "ubfx {s:w}, {tok:w}, #12, #4\n",
@@ -40,13 +42,17 @@ macro_rules! select {
         )
     };
 }
+// The prefix owns n rows plus a tail token. Read that word while
+// advancing the current operation. The last row passes it directly to
+// follow! at 117, even if the word is zero and chaining must stop.
 macro_rules! row {
     ($($work:expr),* $(,)?) => {
         concat!(
             ".p2align 7\n2:\n",
             $($work, "\n",)*
-            "add {op}, {op}, #32\nsubs {left}, {left}, #1\nb.eq 9f\n",
-            select!(),
+            "ldrh {tok:w}, [{stream}], #2\nadd {op}, {op}, #32\n",
+            "subs {left}, {left}, #1\nb.eq 117f\n",
+            select!(ready),
             ".if (. - 2b) > 128\n.error \"scalar handler exceeds 128 bytes\"\n.endif\n"
         )
     };
@@ -230,6 +236,29 @@ macro_rules! ordered_load {
     };
 }
 
+// The common aligned load falls through to the write and dispatch.
+// Keep the exact-width unaligned load and acquire fence off that path.
+macro_rules! load_row {
+    ($mask:literal, $size:literal, $dst:literal) => {
+        concat!(
+            row!(
+                guard!(),
+                concat!("tst {addr}, #", $mask),
+                "b.ne 6f",
+                concat!("ldar", $size, " ", $dst, ", [{addr}]"),
+                "8:",
+                put!()
+            ),
+            "6: ldr",
+            $size,
+            " ",
+            $dst,
+            ", [{addr}]\ndmb ishld\nb 8b\n",
+            ".if (. - 2b) > 128\n.error \"scalar load exceeds 128 bytes\"\n.endif\n"
+        )
+    };
+}
+
 // A misaligned guest MOV is still one store at the original width. As
 // in mem::store_rel_misaligned, use a release fence before that access.
 // Aligned stores retain the atomic STLR path.
@@ -380,8 +409,65 @@ pub(super) unsafe fn run(
             // Decline the entire prefix if a linker lost the table alignment.
             "tst {table}, #0x3fff", "b.ne 9f",
             select!(),
-            // The initial dispatch jumps over these handlers. Reuse space
-            // before the table's alignment boundary.
+            ".p2align 14",
+            "3:",
+            alu!("w", rr!(), put_integer!()), unary!("w", put_integer!(), "", ""),
+            alu!("x", rr!(), put!()), unary!("x", put!(), "tbnz {tok:w}, #7, 70f", "tbnz {tok:w}, #7, 71f"),
+            alu!("w", ri!(), put_integer!()), row!("ldr {v:w}, [{op}, #16]", put_integer!()),
+            alu!("x", ri!(), put!()),
+            row!("tbnz {tok:w}, #7, 60f", "ldr {v}, [{op}, #16]", put!()),
+            shifts!("w", "tbnz {tok:w}, #7, 31f"), shifts!("x", "tbnz {tok:w}, #7, 89f"),
+            cl!("lsl"), cl!("lsr"), cl!("asr"),
+            extend!("uxtb", "w"),
+            row!("tbnz {tok:w}, #7, 50f", "ldr {v}, [{regs}, {s}, lsl #3]", "uxth {v:w}, {v:w}", put!()),
+            row!("tbnz {tok:w}, #7, 30f"),
+            row!("tbnz {tok:w}, #7, 90f", address!(), "mov {v:w}, {addr:w}", put!()),
+            row!("tbz {tok:w}, #7, 5f", "ldr {addr}, [{op}, #8]", "cbnz {s:w}, 83f", "b 8f",
+                 "5:", address!(), "8: str {addr}, [{regs}, {d}, lsl #3]"),
+            row!(guard!(), "ldarb {v:w}, [{addr}]", put!()),
+            load_row!(1, "h", "{v:w}"),
+            load_row!(3, "", "{v:w}"),
+            load_row!(7, "", "{v}"),
+            row!("mov {target}, {tok}", guard!(), "ldr {v}, [{regs}, {d}, lsl #3]",
+                 "tbz {target:w}, #7, 6f", "lsr {v}, {v}, #8", "6: stlrb {v:w}, [{addr}]"),
+            ordered_store!(1, "h", "{v:w}", "ldr {v}, [{regs}, {d}, lsl #3]"),
+            ordered_store!(3, "", "{v:w}", "ldr {v}, [{regs}, {d}, lsl #3]"),
+            ordered_store!(7, "", "{v}", "ldr {v}, [{regs}, {d}, lsl #3]"),
+            alu!("w", ordered_load!(3, "", "{pb:w}"), put!()),
+            alu!("x", ordered_load!(7, "", "{pb}"), put!()),
+            extend!("sxtb", "w"),
+            row!("tbnz {tok:w}, #7, 80f", "ldr {v}, [{regs}, {s}, lsl #3]", "sxth {v:w}, {v:w}", put!()),
+            extend!("sxtb", "x"),
+            row!("tbnz {tok:w}, #7, 86f", "ldr {v}, [{regs}, {s}, lsl #3]", "sxth {v}, {v:w}", put!()),
+            // 64..69. CMP and TEST, register first operand.
+            compare!(rr!()), compare!(ri!()),
+            compare!(concat!("tbnz {tok:w}, #7, 142f\n", guard!(), "ldarb {pb:w}, [{addr}]")),
+            compare!(concat!("tbnz {tok:w}, #7, 139f\n", ordered_load!(1, "h", "{pb:w}"))),
+            compare!(concat!("tbnz {tok:w}, #7, 145f\n", ordered_load!(3, "", "{pb:w}"))),
+            compare!(ordered_load!(7, "", "{pb}")),
+            // 70..89. Immediate stores and ordinary (unlocked) memory ALU.
+            row!("tbnz {tok:w}, #7, 140f", guard!(), "ldr {v:w}, [{op}, #16]", "stlrb {v:w}, [{addr}]"),
+            ordered_store!(1, "h", "{v:w}", "ldr {v:w}, [{op}, #16]"),
+            ordered_store!(3, "", "{v:w}", "ldr {v:w}, [{op}, #16]"),
+            ordered_store!(7, "", "{v}", "ldr {v}, [{op}, #16]"),
+            read_lhs!(ri!(), "add {v}, {pa}, {pb}\ncbz {d:w}, 5f\norr {v}, {pa}, {pb}\n5: stlr"),
+            read_lhs!(ri!(), "sub {v}, {pa}, {pb}\ncbz {d:w}, 5f\nand {v}, {pa}, {pb}\n5: stlr"),
+            read_lhs!(ri!()),
+            read_lhs!(memory_rhs!()),
+            // 90..95. Sign extension through 64 bits.
+            row!("tbnz {tok:w}, #7, 120f", guard!(), "ldarb {v:w}, [{addr}]", "sxtb {v:w}, {v:w}", put!()),
+            row!("tbnz {tok:w}, #7, 135f", ordered_load!(1, "h", "{v:w}"), "sxth {v:w}, {v:w}", put!()),
+            row!("tbnz {tok:w}, #7, 122f", guard!(), "ldarb {v:w}, [{addr}]", "sxtb {v}, {v:w}", put!()),
+            row!("tbnz {tok:w}, #7, 136f", ordered_load!(1, "h", "{v:w}"), "sxth {v}, {v:w}", put!()),
+            row!("tbnz {tok:w}, #7, 61f", "ldr {v}, [{regs}, {s}, lsl #3]", "sxtw {v}, {v:w}", put!()),
+            row!(ordered_load!(3, "", "{v:w}"), "sxtw {v}, {v:w}", put!()),
+            // 96..123. CMOV following a proved CMP, SUB or TEST.
+            conditions!(word), conditions!(general),
+            // 124..127. Unlocked ADD with a register source.
+            read_lhs!(memory_rhs!(), "add {v}, {pa}, {pb}\nstlr"),
+            // Keep every short test-bit branch on the same side of the
+            // 16 KiB alignment padding as its row. Growth of a helper or
+            // another inlined copy must not put its label out of reach.
             streams::extract!(),
             // The decoder resolved the address, never the contents. Use
             // the same guard and ordered load as a register-based MOV.
@@ -417,62 +503,6 @@ pub(super) unsafe fn run(
             "add {stream}, {stream}, #4", "add {op}, {op}, #96",
             "subs {left}, {left}, #3", "b.eq 9f",
             select!(),
-            ".p2align 14",
-            "3:",
-            alu!("w", rr!(), put_integer!()), unary!("w", put_integer!(), "", ""),
-            alu!("x", rr!(), put!()), unary!("x", put!(), "tbnz {tok:w}, #7, 70f", "tbnz {tok:w}, #7, 71f"),
-            alu!("w", ri!(), put_integer!()), row!("ldr {v:w}, [{op}, #16]", put_integer!()),
-            alu!("x", ri!(), put!()),
-            row!("tbnz {tok:w}, #7, 60f", "ldr {v}, [{op}, #16]", put!()),
-            shifts!("w", "tbnz {tok:w}, #7, 31f"), shifts!("x", "tbnz {tok:w}, #7, 89f"),
-            cl!("lsl"), cl!("lsr"), cl!("asr"),
-            extend!("uxtb", "w"),
-            row!("tbnz {tok:w}, #7, 50f", "ldr {v}, [{regs}, {s}, lsl #3]", "uxth {v:w}, {v:w}", put!()),
-            row!("tbnz {tok:w}, #7, 30f"),
-            row!("tbnz {tok:w}, #7, 90f", address!(), "mov {v:w}, {addr:w}", put!()),
-            row!("tbz {tok:w}, #7, 5f", "ldr {addr}, [{op}, #8]", "cbnz {s:w}, 83f", "b 8f",
-                 "5:", address!(), "8: str {addr}, [{regs}, {d}, lsl #3]"),
-            row!(guard!(), "ldarb {v:w}, [{addr}]", put!()),
-            row!(ordered_load!(1, "h", "{v:w}"), put!()),
-            row!(ordered_load!(3, "", "{v:w}"), put!()),
-            row!(ordered_load!(7, "", "{v}"), put!()),
-            row!("mov {target}, {tok}", guard!(), "ldr {v}, [{regs}, {d}, lsl #3]",
-                 "tbz {target:w}, #7, 6f", "lsr {v}, {v}, #8", "6: stlrb {v:w}, [{addr}]"),
-            ordered_store!(1, "h", "{v:w}", "ldr {v}, [{regs}, {d}, lsl #3]"),
-            ordered_store!(3, "", "{v:w}", "ldr {v}, [{regs}, {d}, lsl #3]"),
-            ordered_store!(7, "", "{v}", "ldr {v}, [{regs}, {d}, lsl #3]"),
-            alu!("w", ordered_load!(3, "", "{pb:w}"), put!()),
-            alu!("x", ordered_load!(7, "", "{pb}"), put!()),
-            extend!("sxtb", "w"),
-            row!("tbnz {tok:w}, #7, 80f", "ldr {v}, [{regs}, {s}, lsl #3]", "sxth {v:w}, {v:w}", put!()),
-            extend!("sxtb", "x"),
-            row!("tbnz {tok:w}, #7, 86f", "ldr {v}, [{regs}, {s}, lsl #3]", "sxth {v}, {v:w}", put!()),
-            // 64..69. CMP and TEST, register first operand.
-            compare!(rr!()), compare!(ri!()),
-            compare!(concat!("tbnz {tok:w}, #7, 142b\n", guard!(), "ldarb {pb:w}, [{addr}]")),
-            compare!(concat!("tbnz {tok:w}, #7, 139b\n", ordered_load!(1, "h", "{pb:w}"))),
-            compare!(concat!("tbnz {tok:w}, #7, 145f\n", ordered_load!(3, "", "{pb:w}"))),
-            compare!(ordered_load!(7, "", "{pb}")),
-            // 70..89. Immediate stores and ordinary (unlocked) memory ALU.
-            row!("tbnz {tok:w}, #7, 140b", guard!(), "ldr {v:w}, [{op}, #16]", "stlrb {v:w}, [{addr}]"),
-            ordered_store!(1, "h", "{v:w}", "ldr {v:w}, [{op}, #16]"),
-            ordered_store!(3, "", "{v:w}", "ldr {v:w}, [{op}, #16]"),
-            ordered_store!(7, "", "{v}", "ldr {v}, [{op}, #16]"),
-            read_lhs!(ri!(), "add {v}, {pa}, {pb}\ncbz {d:w}, 5f\norr {v}, {pa}, {pb}\n5: stlr"),
-            read_lhs!(ri!(), "sub {v}, {pa}, {pb}\ncbz {d:w}, 5f\nand {v}, {pa}, {pb}\n5: stlr"),
-            read_lhs!(ri!()),
-            read_lhs!(memory_rhs!()),
-            // 90..95. Sign extension through 64 bits.
-            row!("tbnz {tok:w}, #7, 120b", guard!(), "ldarb {v:w}, [{addr}]", "sxtb {v:w}, {v:w}", put!()),
-            row!("tbnz {tok:w}, #7, 135b", ordered_load!(1, "h", "{v:w}"), "sxth {v:w}, {v:w}", put!()),
-            row!("tbnz {tok:w}, #7, 122b", guard!(), "ldarb {v:w}, [{addr}]", "sxtb {v}, {v:w}", put!()),
-            row!("tbnz {tok:w}, #7, 136b", ordered_load!(1, "h", "{v:w}"), "sxth {v}, {v:w}", put!()),
-            row!("tbnz {tok:w}, #7, 61f", "ldr {v}, [{regs}, {s}, lsl #3]", "sxtw {v}, {v:w}", put!()),
-            row!(ordered_load!(3, "", "{v:w}"), "sxtw {v}, {v:w}", put!()),
-            // 96..123. CMOV following a proved CMP, SUB or TEST.
-            conditions!(word), conditions!(general),
-            // 124..127. Unlocked ADD with a register source.
-            read_lhs!(memory_rhs!(), "add {v}, {pa}, {pb}\nstlr"),
             streams::lookup_shift!(),
             streams::refill!(),
             streams::table_emit!(),

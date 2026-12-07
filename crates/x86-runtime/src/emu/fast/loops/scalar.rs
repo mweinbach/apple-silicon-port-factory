@@ -382,6 +382,9 @@ unsafe fn finish(
 }
 
 #[cfg(test)]
+// Keep the aligned dispatch table in one standalone test entry. Inlining
+// the entire table into a caller can overflow its short conditional branches.
+#[inline(never)]
 pub(in crate::emu) unsafe fn run(
     cpu: &mut Cpu,
     ops: *const FastOp,
