@@ -12,14 +12,17 @@ import subprocess
 # Each call visits the same number of elements, even for the short scans.
 # Keep the control-flow and memory cases independent of the optimizer.
 STRIDE = 1024
-SUITES = ("assembly", "compiled", "scalar")
-C_SOURCE = Path(__file__).with_name("loop_workloads.c")
+SUITES = ("assembly", "compiled", "scalar", "compact", "avx2", "mixed")
+
+
+def c_source(suite: str) -> Path:
+    return Path(__file__).with_name("loop_mixed.c" if suite == "mixed" else "loop_workloads.c")
 
 
 def cases(suite: str) -> list:
     if suite == "assembly":
         return list(kernels())
-    return re.findall(r"^WORKLOAD\((\w+)\)$", C_SOURCE.read_text(), flags=re.MULTILINE)
+    return re.findall(r"^WORKLOAD\((\w+)\)$", c_source(suite).read_text(), flags=re.MULTILINE)
 
 
 def kernels() -> dict:
@@ -287,8 +290,11 @@ def build(root: Path, iterations: int, samples: int, oracle: bool, suite="assemb
     (root / "loops.S").write_text(windows(iterations, samples, suite), encoding="ascii")
     extra = []
     if suite != "assembly":
-        (root / "workloads.c").write_bytes(C_SOURCE.read_bytes())
-        extra = ["-O2", "-fno-stack-protector", "-msse4.2", f"-DELEMENTS={STRIDE}",
+        (root / "workloads.c").write_bytes(c_source(suite).read_bytes())
+        (root / "loop_driver.h").write_bytes(Path(__file__).with_name("loop_driver.h").read_bytes())
+        optimization = "-Oz" if suite == "compact" else "-O2"
+        isa = "-mavx2" if suite == "avx2" else "-msse4.2"
+        extra = [optimization, "-fno-stack-protector", isa, f"-DELEMENTS={STRIDE}",
                  f"-DREPEATS={iterations // STRIDE}", "workloads.c"]
         if suite == "scalar":
             extra.extend(["-fno-vectorize", "-fno-slp-vectorize", "-fno-unroll-loops"])

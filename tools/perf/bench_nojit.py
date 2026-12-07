@@ -8,11 +8,12 @@ Startup, disk reads, PE loading, compilation and result formatting are excluded.
 
 import argparse
 from collections import defaultdict
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
-from statistics import median
+from statistics import geometric_mean, median
 import subprocess
 import tempfile
 
@@ -34,10 +35,30 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
+def digest(path):
+    sha = hashlib.sha256()
+    with path.open("rb") as data:
+        for block in iter(lambda: data.read(1024 * 1024), b""):
+            sha.update(block)
+    return sha.hexdigest()
+
+
+def read_control(text, names):
+    control = {}
+    for line in text.splitlines():
+        fields = line.split()
+        require(len(fields) == 2 and fields[0] not in control, "duplicate or invalid oracle output")
+        name, value = fields
+        require(value.isascii() and value.isdecimal() and int(value) < 2**64, "invalid oracle result")
+        control[name] = int(value)
+    require(set(control) == set(names), "incomplete or unexpected oracle coverage")
+    return control
+
+
 def read_times(log: str, iterations: int, samples: int, control: dict, suite="assembly") -> dict:
     names = cases(suite)
-    packets = re.findall(r"TIMING01([0-9A-F]+)", log)
-    require(len(packets) == 1, "missing or duplicated guest timing packet")
+    packets = re.findall(r"^TIMING01([0-9A-F]+)\r?$", log, re.MULTILINE)
+    require(len(packets) == log.count("TIMING01") == 1, "invalid or duplicated guest timing packet")
     packet = packets[0]
     require(len(packet) == 16 * (1 + 3 * len(names) * (samples + 1)), "short timing packet")
     fields = iter(int(packet[i:i + 16], 16) for i in range(0, len(packet), 16))
@@ -55,6 +76,14 @@ def read_times(log: str, iterations: int, samples: int, control: dict, suite="as
             if sample:
                 rows[name].append((end - start) * 1e9 / frequency / iterations)
     return dict(rows)
+
+
+def live_blocks(log):
+    rows = re.findall(r"\b(\d+)/(\d+) blocks live [^\n]*? (\d+) verify mismatches \((\d+) verified\)", log)
+    require(len(rows) == 1 and log.count("blocks live") == 1, "missing or duplicated AOT registration")
+    live, total, mismatches, checked = map(int, rows[0])
+    require(live == total == checked > 0 and mismatches == 0, "incomplete live or verified AOT coverage")
+    return total
 
 
 def launch(runner, guest, folder, mode, cache, *, prewarm=False, audit=False):
@@ -78,14 +107,13 @@ def launch(runner, guest, folder, mode, cache, *, prewarm=False, audit=False):
     if prewarm:
         require(re.search(r"built [1-9]\d* blocks", log), f"{folder}: no prewarm")
         return log
-    require("entry point returned 0" in log, f"{folder}: guest failed")
+    require(re.findall(r"entry point returned (\S+)", log) == ["0"], f"{folder}: guest failed")
     if not jt:
         require("translator disabled (AW2_JIT=0)" in log, f"{folder}: JIT active")
     else:
         require("translator enabled" in log, f"{folder}: translator disabled")
     if aot:
-        require(re.search(r"([1-9]\d*)/\1 blocks live .*0 verify mismatches \(\1 verified\)", log),
-                f"{folder}: incomplete live or verified AOT coverage")
+        live_blocks(log)
     elif "blocks live" in log:
         raise RuntimeError(f"{folder}: unexpected AOT cache")
     return log
@@ -99,10 +127,13 @@ def audit_modes(root, runner, guest, args, control):
         if mode in ("fast", "prefix", "loops"):
             row = re.search(r"loop-profile region_guest_ops=(\d+)", log)
             require(row and int(row[1]) > 0, f"missing {mode} step count")
-            counts = dict(re.findall(r"loop-kernel (\w+) guest_ops=(\d+)", log))
+            counters = re.findall(r"loop-kernel (\w+) guest_ops=(\d+)", log)
+            counts = dict(counters)
+            require(len(counters) == len(counts) and all(int(v) > 0 for v in counts.values()),
+                    f"{mode}: invalid loop counters")
             if mode == "loops" and args.suite == "assembly":
                 required = {"scan", "multiply", "table", "transfer", "reduction", "chase",
-                            "registers", "packed", "ring", "diamond", "leaf"}
+                            "registers", "packed", "ring", "diamond", "leaf", "row_scan"}
                 require(required <= counts.keys(), f"missing kernels {required - counts.keys()}")
             if mode != "loops":
                 require(not counts, f"unexpected interpreter kernels in {mode}")
@@ -119,8 +150,31 @@ def audit_modes(root, runner, guest, args, control):
                     f"{mode}: interpreted or wrong-tier guest instructions")
             require((count == 0) == (mode == "aot"), f"{mode}: unexpected JIT compilation count")
             coverage[mode] = {"steps": total, "compiles": count}
+            if mode == "aot":
+                coverage[mode]["verified_blocks"] = live_blocks(log)
     require(len({row["steps"] for row in coverage.values()}) == 1, f"guest step counts differ {coverage}")
     return coverage
+
+
+def comparison(summary, runs, coverage):
+    """Weight cases equally, and pair processes from the same rotation."""
+    pairs = []
+    for run in runs:
+        def ratio(a, b):
+            return geometric_mean(median(run[a][case]) / median(run[b][case]) for case in summary)
+
+        pairs.append({"fast_over_loops": ratio("fast", "loops"),
+                      "loops_over_jit": ratio("loops", "jit"),
+                      "aot_over_jit": ratio("aot", "jit")})
+    totals = coverage["loops"]
+    return dict(
+        cases=len(summary),
+        faster_than_fast=sum(r["loops"] < r["fast"] for r in summary.values()),
+        within_2x_jit=sum(r["loops"] <= 2 * r["jit"] for r in summary.values()),
+        loop_step_fraction=sum(totals["loop_ops"].values()) / totals["steps"],
+        paired_geomeans=pairs,
+        median_paired_geomeans={key: median(pair[key] for pair in pairs) for key in pairs[0]},
+    )
 
 
 def main():
@@ -142,14 +196,14 @@ def main():
     runner = args.runner.resolve()
     guest = build(root / "guest", args.iterations, args.samples, args.oracle, args.suite)
     names = cases(args.suite)
+    hashes = {"runner": digest(runner), "guest": digest(guest)}
     control = {}
     if args.oracle:
-        for line in (guest.parent / "control.txt").read_text().splitlines():
-            key, value = line.split()
-            control[key] = int(value)
-        require(set(control) == set(names), "incomplete oracle coverage")
-    launch(runner, guest, root / "prewarm", "aot", root / "cache", prewarm=True)
+        control = read_control((guest.parent / "control.txt").read_text(), names)
+    pre = launch(runner, guest, root / "prewarm", "aot", root / "cache", prewarm=True)
     coverage = audit_modes(root, runner, guest, args, control)
+    blocks = coverage["aot"]["verified_blocks"]
+    require(re.findall(r"built (\d+) blocks", pre) == [str(blocks)], "prewarm and replay block counts differ")
     print(f"Audit {coverage}", flush=True)
     timings = defaultdict(list)
     runs = []
@@ -160,6 +214,8 @@ def main():
         for mode in order:
             print(f"Round {i + 1}/{args.runs} {mode}", flush=True)
             log = launch(runner, guest, root / f"run-{i}-{mode}", mode, root / "cache")
+            if mode == "aot":
+                require(live_blocks(log) == blocks, "timed run has a different AOT block count")
             run = read_times(log, args.iterations, args.samples, control, args.suite)
             timings[mode].append(run)
             runs[-1][mode] = run
@@ -174,8 +230,14 @@ def main():
         print(f"{name:<12}" + "".join(f"{v:>10.3f}" for v in row.values())
               + f"{speed:>11.2f}x{ratio:>10.2f}x")
         summary[name] = dict(row, speedup=speed, relative_to_jit=ratio)
+    require(hashes == {"runner": digest(runner), "guest": digest(guest)}, "runner or guest changed during timing")
+    stats = comparison(summary, runs, coverage)
+    print(f"Faster than FastOp {stats['faster_than_fast']}/{len(names)}, "
+          f"within 2x JIT {stats['within_2x_jit']}/{len(names)}, "
+          f"specialized guest steps {stats['loop_step_fraction']:.2%}")
+    print("Median paired geometric means", stats["median_paired_geomeans"])
     report = dict(suite=args.suite, iterations=args.iterations, samples=args.samples, runs=args.runs, oracle=args.oracle,
-                  results=control, coverage=coverage, median_ns_per_iteration=summary)
+                  results=control, coverage=coverage, median_ns_per_iteration=summary, comparison=stats, sha256=hashes)
     (root / "results.json").write_text(json.dumps(report, indent=2) + "\n")
 
 

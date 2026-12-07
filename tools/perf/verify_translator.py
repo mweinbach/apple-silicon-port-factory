@@ -16,6 +16,7 @@ import tempfile
 from collections import Counter, defaultdict
 from pathlib import Path
 
+from bench_nojit import live_blocks
 from translator_fixtures import generate
 
 
@@ -43,7 +44,7 @@ def environment(folder: Path) -> dict:
 def replay(runner: Path, guest: Path, folder: Path, mode: int, mask: int, steps: int) -> dict:
     folder.mkdir()
     env = environment(folder)
-    env.update(PORT_AOT_OPT=str(mode), PORT_JIT_OPT=str(mask), PORT_INTERP_ARM64="1")
+    env.update(PORT_AOT_OPT=str(mode), PORT_JIT_OPT=str(mask), PORT_INTERP_ARM64="1", PORT_INTERP_LOOPS="0")
     cmd = [runner, "--pe", guest]
 
     def launch(name, strict, *args, expected=0, **overrides):
@@ -66,8 +67,8 @@ def replay(runner: Path, guest: Path, folder: Path, mode: int, mask: int, steps:
     # Fail mode terminates on fallback. Report mode separately proves the counters.
     for strict in ("fail", "report"):
         log = launch(strict, strict)
-        for marker in (f"PORT_AOT_STRICT={strict}", f"{blocks}/{blocks} blocks live",
-                       f"0 verify mismatches ({blocks} verified)", "entry point returned 0"):
+        require(live_blocks(log) == blocks, f"{folder}/{strict}: wrong live block count")
+        for marker in (f"PORT_AOT_STRICT={strict}", "entry point returned 0\n"):
             require(marker in log, f"{folder}/{strict}: missing {marker}")
     require(f"guest instrs {steps}: aot {steps} (100.0000%)" in log, f"{folder}: guest count")
     require("runtime_jit_compiles: 0 " in log, f"{folder}: unexpected compilation")
@@ -81,10 +82,13 @@ def replay(runner: Path, guest: Path, folder: Path, mode: int, mask: int, steps:
             log = launch(f"miss-{key}-{value}", "fail", expected=87, **{key: str(value)})
             require("no cache for this build/knobs" in log and "aot-strict: FAIL" in log,
                     f"{folder}: no cache miss and fallback rejection for {key}={value}")
-        # The interpreter-only switch must leave the compiled cache reusable.
-        log = launch("interp-off", "fail", PORT_INTERP_ARM64="0")
-        require(f"{blocks}/{blocks} blocks live" in log and "entry point returned 0" in log,
-                f"{folder}: interpreter setting changed cache eligibility")
+        # Changing either interpreter-only setting must keep the same
+        # verified image usable with fallback disabled.
+        for key, value in (("PORT_INTERP_ARM64", "0"), ("PORT_INTERP_LOOPS", "1")):
+            log = launch(f"reuse-{key}", "fail", **{key: value})
+            require(live_blocks(log) == blocks and "entry point returned 0\n" in log
+                    and "PORT_AOT_STRICT=fail" in log,
+                    f"{folder}: {key} changed cache eligibility")
     print(f"{folder.name} verified {blocks} blocks and {steps} guest instructions", flush=True)
     return {"blocks": blocks, "steps": steps}
 
@@ -92,19 +96,31 @@ def replay(runner: Path, guest: Path, folder: Path, mode: int, mask: int, steps:
 def interpreter(runner: Path, guest: Path, folder: Path) -> dict:
     """Check the standalone interpreter in actual runner processes without JIT or AOT."""
     folder.mkdir()
-    for enabled in (0, 1):
-        dest = folder / f"arm64-{enabled}"
+    results = {}
+    for prefix, loops in ((0, 0), (1, 0), (0, 1), (1, 1)):
+        dest = folder / f"arm64-{prefix}-loops-{loops}"
         dest.mkdir()
         env = environment(dest)
         env.update(AW2_JIT="0", PORT_AOT="0", PORT_AOT_VERIFY="0", PORT_AOT_PCMAP="0",
-                   PORT_INTERP_ARM64=str(enabled), PORT_LOG_DIR=str(dest))
+                   PORT_INTERP_ARM64=str(prefix), PORT_INTERP_LOOPS=str(loops),
+                   PORT_INTERP_LOOP_STATS="1", PORT_LOG_DIR=str(dest))
         run([runner, "--pe", guest], env, dest / "stdout.log")
         log = (dest / "port-runner.log").read_text()
-        require("block translator disabled (AW2_JIT=0)" in log and "entry point returned 0" in log,
+        require("block translator disabled (AW2_JIT=0)" in log and "entry point returned 0\n" in log,
                 f"{dest}: expected successful interpreter-only execution")
         require(not any((dest / "cache").glob("*.aot")), f"{dest}: unexpected compiled cache")
-    print("Interpreter guest passed with both kernel settings and translation disabled", flush=True)
-    return {"jit": False, "aot": False, "settings_tested": [0, 1]}
+        counts = re.findall(r"loop-profile region_guest_ops=(\d+)", log)
+        registers = re.findall(r"loop-kernel registers guest_ops=(\d+)", log)
+        require(len(counts) == 1 and int(counts[0]) >= 6_000_000, f"{dest}: missing guest steps")
+        if loops:
+            require(len(registers) == 1 and 5_900_000 <= int(registers[0]) <= int(counts[0]),
+                    f"{dest}: missing register loop execution")
+        else:
+            require("loop-kernel " not in log, f"{dest}: loop kernels ran while disabled")
+        results[dest.name] = {"steps": int(counts[0]), "register_steps": int(registers[0]) if registers else 0}
+    require(len({r["steps"] for r in results.values()}) == 1, "interpreter guest step counts differ")
+    print("Interpreter guest passed all four settings with translation disabled", flush=True)
+    return {"jit": False, "aot": False, "settings_tested": results}
 
 
 def simd(verifier: Path, guest: Path, folder: Path, oracle: bool) -> dict:

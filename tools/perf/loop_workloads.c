@@ -1,18 +1,7 @@
 // Portable, freestanding inputs for the interpreter benchmark. The compiler
 // chooses register allocation, instruction selection, unrolling and control
 // flow. Keep this source independent of the assembly fixtures and optimizer.
-typedef unsigned char u8;
-typedef unsigned int u32;
-typedef unsigned long long u64;
-
-extern const u8 source[];
-#define NOINLINE __attribute__((noinline))
-
-static inline u32 word(const u8 *p) {
-    u32 x;
-    __builtin_memcpy(&x, p, sizeof(x));
-    return x;
-}
+#include "loop_driver.h"
 
 static NOINLINE u64 checksum(const u8 *p, u32 n, u64 salt) {
     for (u32 i = 0; i < n; ++i)
@@ -116,17 +105,6 @@ static NOINLINE u64 maximum(const u8 *p, u32 n, u64 salt) {
     return best;
 }
 
-// The digest feeds the next call, so all repetitions contribute to the
-// checked result. The input address and length are identical on both hosts.
-#define WORKLOAD(name) \
-    u64 bench_##name(void) { \
-        u64 digest = 0x7f4a7c159e3779b9ULL; \
-        for (u32 j = 0; j < REPEATS; ++j) { \
-            u64 value = name(source, ELEMENTS, digest + j); \
-            digest = (digest ^ value) * 0xd6e8feb86659fd93ULL; \
-        } \
-        return digest; \
-    }
 WORKLOAD(checksum)
 WORKLOAD(dot)
 WORKLOAD(hash_bytes)
