@@ -119,6 +119,24 @@ fn region_body(p: &Prep) -> bool {
             && p.ops[..p.k - 1].iter().all(region_op))
 }
 
+/// A successor already admitted by region_body may spend one extra
+/// slot loading or copying the value it tests. Keep unrelated work
+/// shared, even when a nearby branch happens to have the same shape.
+fn short_comparison(p: &Prep) -> bool {
+    use fast::*;
+    match &p.ops[..p.k - 1] {
+        [cmp] => matches!(cmp.kind, K_CMPJ_RR | K_CMPJ_RI) || memory_comparison(p),
+        [value, cmp] => {
+            matches!(
+                value.kind,
+                K_MOV_RM | K_MOVSX_RM | K_MOVZX_RM | K_MOV_RR | K_MOVSX_RR | K_MOVZX_RR
+            ) && matches!(cmp.kind, K_CMPJ_RR | K_CMPJ_RI)
+                && inputs(cmp) & (1 << value.r0) != 0
+        }
+        _ => false,
+    }
+}
+
 /// Each access stays at its exact guest slot. The guard can leave before
 /// a load or store, so earlier writes must remain observable and no
 /// operation can move across it. The side exit refunds the unexecuted debit.
@@ -326,12 +344,9 @@ unsafe fn join(
             simplify_runs(&mut candidate, &mut delta, &published);
         }
 
-        // A single comparison can share the predecessor's state. Keep both
-        // dynamic exits, the independent entry and any read and guard.
-        let comparison = matches!(candidate.term, Term::Jcc { .. })
-            && q.k == 2
-            && (matches!(q.ops[0].kind, fast::K_CMPJ_RR | fast::K_CMPJ_RI)
-                || memory_comparison(&q));
+        // Keep both dynamic exits, the independent entry and any read
+        // and guard, even when the successful path can share state.
+        let comparison = matches!(candidate.term, Term::Jcc { .. }) && short_comparison(&q);
         // Charge a second link for Jcc and a return dispatch for RET. Permit
         // short jump trampolines and comparisons. Require other clones to
         // remove work before accepting their extra code.
@@ -1180,23 +1195,33 @@ mod tests {
     }
 
     #[test]
-    fn only_a_single_comparison_gets_the_conditional_clone_credit() {
+    fn conditional_clone_credit_requires_a_direct_dependency_on_the_setup() {
         for (body, admitted) in [
-            (&[0x85, 0xc0][..], true),          // test eax,eax
-            (&[0x80, 0xf9, 5], true),           // cmp cl,5
-            (&[0x48, 0x39, 0xc8], true),        // cmp rax,rcx
-            (&[0x8b, 0x03, 0x85, 0xc0], false), // load then test
-            (&[0x89, 0xd0, 0x85, 0xc0], false), // copy then test
-            (&[0x03, 0x03], false),             // add eax,[rbx]
-            (&[0x39, 0x03], true),              // cmp [rbx],eax
-            (&[0x3b, 0x03], true),              // cmp eax,[rbx]
-            (&[0x80, 0x3b, 1], true),           // cmp byte [rbx],1
-            (&[0x65, 0x39, 3], false),          // GS comparison
-            (&[0x67, 0x39, 3], false),          // address override
-            (&[0x38, 0x23], false),             // cmp [rbx],ah
-            (&[0x01, 3], false),                // add [rbx],eax
-            (&[0x83, 3, 1], false),             // add dword [rbx],1
-            (&[0x01, 0xc8], false),             // add eax,ecx
+            (&[0x85, 0xc0][..], true),                   // test eax,eax
+            (&[0x80, 0xf9, 5], true),                    // cmp cl,5
+            (&[0x48, 0x39, 0xc8], true),                 // cmp rax,rcx
+            (&[0x8b, 0x03, 0x85, 0xc0], true),           // load then test
+            (&[0x89, 0xd0, 0x85, 0xc0], true),           // copy then test
+            (&[0x8b, 0x03, 0x39, 0xc1], true),           // load feeds the right operand
+            (&[0x0f, 0xb6, 3, 0x3c, 1], true),           // byte extension then cmp al,1
+            (&[0x0f, 0xbf, 3, 0x85, 0xc0], true),        // word extension then test
+            (&[0x8b, 0x03, 0x85, 0xc9], false),          // load unused by the comparison
+            (&[0x89, 0xd0, 0x85, 0xc9], false),          // unrelated copy
+            (&[0x8b, 0x03, 0x39, 0x01], false),          // second memory access
+            (&[0x65, 0x8b, 3, 0x85, 0xc0], false),       // GS-relative load
+            (&[0x67, 0x8b, 3, 0x85, 0xc0], false),       // address-size override
+            (&[0x8b, 0x23, 0x85, 0xe4], false),          // load into ESP
+            (&[0x8b, 3, 0x89, 0xc1, 0x85, 0xc9], false), // two setup ops
+            (&[0x03, 0x03], false),                      // add eax,[rbx]
+            (&[0x39, 0x03], true),                       // cmp [rbx],eax
+            (&[0x3b, 0x03], true),                       // cmp eax,[rbx]
+            (&[0x80, 0x3b, 1], true),                    // cmp byte [rbx],1
+            (&[0x65, 0x39, 3], false),                   // GS comparison
+            (&[0x67, 0x39, 3], false),                   // address override
+            (&[0x38, 0x23], false),                      // cmp [rbx],ah
+            (&[0x01, 3], false),                         // add [rbx],eax
+            (&[0x83, 3, 1], false),                      // add dword [rbx],1
+            (&[0x01, 0xc8], false),                      // add eax,ecx
         ] {
             let mut code = vec![0xeb, 1, 0xcc];
             code.extend(body);

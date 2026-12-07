@@ -707,10 +707,11 @@ enum RegionCase {
     Carry,
     Dynamic,
     Memory,
+    Probe,
 }
 
 impl RegionCase {
-    const ALL: [Self; 6] = [Self::Jumps, Self::Constants, Self::Bounds, Self::Carry, Self::Dynamic, Self::Memory];
+    const ALL: [Self; 7] = [Self::Jumps, Self::Constants, Self::Bounds, Self::Carry, Self::Dynamic, Self::Memory, Self::Probe];
 
     fn tail(self) -> u64 {
         match self {
@@ -719,6 +720,7 @@ impl RegionCase {
             Self::Bounds => 22,
             Self::Carry => 21,
             Self::Dynamic | Self::Memory => 16,
+            Self::Probe => 20,
         }
     }
 }
@@ -788,12 +790,25 @@ fn region_loop(light: bool, case: RegionCase) -> (u64, aot::VerifyAotBatch, aot:
     if matches!(case, RegionCase::Memory) {
         dynamic[11..14].copy_from_slice(&[0x45, 0x39, 0x01]); // cmp [r9],r8d
     }
+    let probe = [
+        0x89, 0xda,               // mov edx,ebx
+        0x81, 0xc2, 1, 0, 0, 0,   // add edx,1
+        0xeb, 1, 0xcc,            // jmp next / int3
+        0x45, 0x8b, 0x01,         // next: mov r8d,[r9]
+        0x41, 0x83, 0xf8, 1,      // cmp r8d,1
+        0x74, 9,                  // je other
+        0x48, 0x01, 0xd0,         // tail: add rax,rdx
+        0x83, 0xe9, 1,            // sub ecx,1
+        0x75, 0xe4,               // jne entry
+        0xcc, 0xcc,               // exit / other
+    ];
     let bytes = match case {
         RegionCase::Jumps => &jumps[..],
         RegionCase::Constants => &branches[..],
         RegionCase::Bounds => &bounds[..],
         RegionCase::Carry => &carry[..],
         RegionCase::Dynamic | RegionCase::Memory => &dynamic[..],
+        RegionCase::Probe => &probe[..],
     };
     let ptr = arena_alloc(0x1000, 64);
     unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len()) };
@@ -809,7 +824,7 @@ fn region_loop(light: bool, case: RegionCase) -> (u64, aot::VerifyAotBatch, aot:
         });
         let mut batch = unsafe { aot::VerifyAotBatch::build_for_text(&ips, 1, &text) }.unwrap();
         let expected = match (case, enabled) {
-            (RegionCase::Dynamic | RegionCase::Memory, true) => 6,
+            (RegionCase::Dynamic | RegionCase::Memory | RegionCase::Probe, true) => 6,
             (RegionCase::Dynamic | RegionCase::Memory, false) => 4,
             (_, true) => 9,
             (_, false) => 3,
@@ -904,17 +919,20 @@ fn joined_aot_memory_comparisons_keep_reads_guards_and_both_exits() {
     let mut bc = Box::new(BlockCache::new());
     let mut cache = jit::JitCache::new();
     let mut data = [0u8; 32];
-    for (cmp, test) in [
-        (&[0x45, 0x38, 1][..], false),         // cmp [r9],r8b
-        (&[0x66, 0x45, 0x39, 1], false),       // cmp [r9],r8w
-        (&[0x45, 0x39, 1], false),             // cmp [r9],r8d
-        (&[0x4d, 0x39, 1], false),             // cmp [r9],r8
-        (&[0x4d, 0x3b, 1], false),             // cmp r8,[r9]
-        (&[0x41, 0x80, 0x39, 1], false),       // cmp byte [r9],1
-        (&[0x49, 0x83, 0x39, 1], false),       // cmp qword [r9],1
-        (&[0x45, 0x85, 1], true),              // test [r9],r8d
-        (&[0x41, 0xf6, 1, 1], true),           // test byte [r9],1
-        (&[0x49, 0xf7, 1, 1, 0, 0, 0], true), // test qword [r9],1
+    for (cmp, test, count) in [
+        (&[0x45, 0x38, 1][..], false, 4),         // cmp [r9],r8b
+        (&[0x66, 0x45, 0x39, 1], false, 4),       // cmp [r9],r8w
+        (&[0x45, 0x39, 1], false, 4),             // cmp [r9],r8d
+        (&[0x4d, 0x39, 1], false, 4),             // cmp [r9],r8
+        (&[0x4d, 0x3b, 1], false, 4),             // cmp r8,[r9]
+        (&[0x41, 0x80, 0x39, 1], false, 4),       // cmp byte [r9],1
+        (&[0x49, 0x83, 0x39, 1], false, 4),       // cmp qword [r9],1
+        (&[0x45, 0x85, 1], true, 4),              // test [r9],r8d
+        (&[0x41, 0xf6, 1, 1], true, 4),           // test byte [r9],1
+        (&[0x49, 0xf7, 1, 1, 0, 0, 0], true, 4), // test qword [r9],1
+        (&[0x45, 0x8b, 0x11, 0x45, 0x39, 0xc2], false, 5), // mov r10d,[r9] / cmp r10d,r8d
+        (&[0x45, 0x0f, 0xb6, 0x11, 0x45, 0x85, 0xd2], true, 5), // movzx / test
+        (&[0x4d, 0x0f, 0xbf, 0x11, 0x4d, 0x39, 0xd0], false, 5), // movsx / cmp r8,r10
     ] {
         let mut code = vec![0x44, 0x8b, 0xc1, 0xeb, 1, 0xcc]; // mov r8d,ecx / jmp next
         code.extend_from_slice(cmp);
@@ -933,7 +951,7 @@ fn joined_aot_memory_comparisons_keep_reads_guards_and_both_exits() {
                     });
                     let mut batch = unsafe { aot::VerifyAotBatch::build_for_text(&ips, 1, &text) }.unwrap();
                     jit::test_set_knobs(KNOBS_DEFAULT);
-                    assert_eq!(batch.guest_count(ip), Some(if enabled { 4 } else { 2 }), "{cmp:x?}");
+                    assert_eq!(batch.guest_count(ip), Some(if enabled { count } else { 2 }), "{cmp:x?}");
                     unsafe { batch.apply_intra_links() };
                     batch
                 };
@@ -1575,6 +1593,7 @@ fn bench_region_loop(case: RegionCase) {
             RegionCase::Carry => "linked carry AOT",
             RegionCase::Dynamic => "linked dynamic AOT",
             RegionCase::Memory => "linked memory comparison AOT",
+            RegionCase::Probe => "linked load and compare AOT",
         };
         eprintln!("{label} ns/iteration baseline={before:.3} region={after:.3}");
     }
