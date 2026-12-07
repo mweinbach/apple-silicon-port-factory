@@ -25,6 +25,7 @@ mod bit_tables;
 mod bitfields;
 mod control;
 mod coupled;
+mod float;
 mod fold;
 mod hash;
 mod indexed;
@@ -258,6 +259,7 @@ kernels! {
     Weighted(weighted::Weighted) => WEIGHTED("weighted") heap;
     BitFields(bitfields::BitFields) => BIT_FIELDS("bit_fields") heap;
     BitTables(bit_tables::BitTables) => BIT_TABLES("bit_tables") heap triple;
+    Float(float::Float) => FLOAT("float") heap;
 }
 
 impl Plans {

@@ -79,9 +79,14 @@ pub(super) fn flush_lanes(value: u128, double: bool) -> u128 {
 }
 
 /// FCSEL/BSL copy bits unchanged, even when their preceding FP comparison consumed a signed zero.
-pub(super) fn minmax_result(value: u128, double: bool) -> u128 {
+#[inline]
+pub(super) fn minmax_flush() -> bool {
     let fpcr = super::cpu::read_fpcr();
-    if fpcr & 1 != 0 || (fpcr & (1 << 24 | 2) == 1 << 24) {
+    fpcr & 1 != 0 || (fpcr & (1 << 24 | 2) == 1 << 24)
+}
+
+pub(super) fn minmax_result(value: u128, double: bool) -> u128 {
+    if minmax_flush() {
         flush_lanes(value, double)
     } else {
         value

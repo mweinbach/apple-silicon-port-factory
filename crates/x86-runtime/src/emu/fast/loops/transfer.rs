@@ -110,6 +110,14 @@ pub(super) struct Range {
 }
 
 impl Stream {
+    pub(super) fn single(op: &FastOp, cursor: control::Cursor) -> Option<Self> {
+        let addr = Address::new(op)?;
+        cursor.valid_address(addr).then_some(Self {
+            addr,
+            stride: addr.scale(cursor.step.reg) * cursor.step.delta,
+        })
+    }
+
     /// True if consecutive iterations consume exactly one run of `bytes`.
     pub(super) fn contiguous(&self, bytes: u64) -> bool {
         self.stride == bytes
