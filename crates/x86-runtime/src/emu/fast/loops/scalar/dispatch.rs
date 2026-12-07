@@ -125,6 +125,14 @@ macro_rules! shifts {
         )
     };
 }
+// Bits 0..15 track conditional GPR writes. Bits 16..21 track updates
+// to individual flags. Clear only the latter at the first partial update
+// following a full producer, including across linked block boundaries.
+macro_rules! partial {
+    () => {
+        "tbnz {pending}, #0, 5f\nuxth {written:w}, {written:w}\norr {pending}, {pending}, #1\n5:"
+    };
+}
 macro_rules! record_write {
     () => {
         "mov {s}, #1\nlsl {s}, {s}, {d}\norr {written}, {written}, {s}"
@@ -385,7 +393,7 @@ pub(super) unsafe fn run(
 ) -> (usize, u16) {
     debug_assert!((1..BLK_MAX_INSNS).contains(&n));
     let mut left = n;
-    let written: u64;
+    let mut written = u64::from(flags.partial) << 16;
     // SAFETY: every row fits within its 32-instruction alignment.
     // All accesses have a numeric guard for eight bytes. Acquire and
     // release instructions also require natural alignment.
@@ -393,7 +401,6 @@ pub(super) unsafe fn run(
     unsafe {
         core::arch::asm!(
             "adr {table}, 3f",
-            "mov {written}, xzr",
             // Decline the entire prefix if a linker lost the table alignment.
             "tst {table}, #0x3fff", "b.ne 9f",
             select!(),
@@ -467,8 +474,8 @@ pub(super) unsafe fn run(
             "add {op}, {op}, #32", "subs {left}, {left}, #1", "b.eq 9f",
             select!(),
             // Scan and count. BSF/BSR with a zero input preserve both
-            // the destination and its ABI width. No guest flag survives
-            // to a guard, branch, consumer or budget exit.
+            // the destination and its ABI width. BSF models CF the same
+            // way as FastOp. BSR preserves the previous carry.
             "50: ldrb {tmp:w}, [{op}, #28]",
             "and {tmp:w}, {tmp:w}, #15",
             "ldr {v}, [{regs}, {tmp}, lsl #3]",
@@ -480,15 +487,22 @@ pub(super) unsafe fn run(
             "clz {v}, {v}",
             "tst {s:w}, #1",
             "csel {v}, {v}, {tmp}, ne",
-            "tbz {s:w}, #2, 53f",
+            partial!(),
             "mov {tmp}, #32",
             "and {addr}, {s}, #1",
             "lsl {tmp}, {tmp}, {addr}",
             "cmp {v}, {tmp}",
+            "cset {addr:w}, eq", "orr {addr:w}, {addr:w}, #2",
+            "tbnz {s:w}, #3, 52f",
+            "bfi {written}, {addr}, #16, #2",
+            "52: tbz {s:w}, #2, 55f",
+            "bfi {written}, {addr}, #18, #2",
             "b.eq 54f",
             "tbz {s:w}, #3, 53f",
             "sub {tmp}, {tmp}, #1",
-            "sub {v}, {tmp}, {v}",
+            "sub {v}, {tmp}, {v}", "b 53f",
+            "55: cmp {v}, #0", "cset {addr:w}, eq", "orr {addr:w}, {addr:w}, #2",
+            "bfi {written}, {addr}, #18, #2",
             "53:", put!(), record_write!(),
             "54: add {op}, {op}, #32", "subs {left}, {left}, #1", "b.eq 9f",
             select!(),
@@ -526,7 +540,7 @@ pub(super) unsafe fn run(
             select!(),
             // IMUL reg,reg or reg,reg,imm. Keep the low result and
             // compare the full signed product with its sign extension.
-            // A tag of 2 clears CF/OF, 3 sets both. Other flags stay live.
+            // Override CF/OF together, preserving any earlier ZF override.
             "70: ldr {addr}, [{regs}, {d}, lsl #3]",
             "ldr {tmp}, [{regs}, {s}, lsl #3]", "b 72f",
             "71: ldr {addr}, [{regs}, {s}, lsl #3]",
@@ -540,7 +554,8 @@ pub(super) unsafe fn run(
             "smulh {tmp}, {addr}, {tmp}",
             "cmp {tmp}, {v}, asr #63",
             "74: cset {tmp:w}, ne", "orr {tmp:w}, {tmp:w}, #2",
-            "bfi {pending}, {tmp}, #0, #2", put!(),
+            partial!(),
+            "bfi {written}, {tmp}, #16, #2", "bfi {written}, {tmp}, #20, #2", put!(),
             "add {op}, {op}, #32", "subs {left}, {left}, #1", "b.eq 9f",
             select!(),
             // ADC/SBB reg,0 after a proved compare. Decode the input
@@ -607,12 +622,13 @@ pub(super) unsafe fn run(
             left = inout(reg) left,
             limit = in(reg) (1u64 << 47) - 0x10000 - 8,
             pending = inout(reg) flags.tagged, pa = inout(reg) flags.lhs, pb = inout(reg) flags.rhs,
-            written = out(reg) written,
+            written = inout(reg) written,
             table = out(reg) _, target = out(reg) _, tok = out(reg) _,
             d = out(reg) _, s = out(reg) _, tmp = out(reg) _,
             v = out(reg) _, addr = out(reg) _,
             options(nostack),
         );
     }
+    flags.partial = (written >> 16) as u16;
     (left, written as u16)
 }

@@ -582,3 +582,81 @@ fn scalar_table_links_validate_a_register_target_on_each_taken_arm() {
         }
     }
 }
+
+#[test]
+fn scalar_partial_flags_cross_stamped_jumps_and_restart_before_a_guard() {
+    let head = guest(|a| {
+        let mut next = a.create_label();
+        a.sub(rax, rdx).unwrap();
+        a.jmp(next).unwrap();
+        a.set_label(&mut next).unwrap();
+        let mut next = a.create_label();
+        a.tzcnt(r10d, ecx).unwrap();
+        a.jmp(next).unwrap();
+        a.set_label(&mut next).unwrap();
+        let mut next = a.create_label();
+        a.imul_3(r11, rsi, -1).unwrap();
+        a.jmp(next).unwrap();
+        a.set_label(&mut next).unwrap();
+        let mut next = a.create_label();
+        a.bsr(r9, rdi).unwrap();
+        a.jmp(next).unwrap();
+        a.set_label(&mut next).unwrap();
+        a.mov(rax, qword_ptr(r8)).unwrap();
+        a.jmp(r12).unwrap();
+    });
+    let (bc, ips, epoch) = stamp::<5>(head);
+    for track in [0, 1] {
+        for x in [0, 1, 2, 1 << 63, u64::MAX] {
+            for y in [0, 8, 1 << 32, u64::MAX] {
+                for z in [1, 1 << 63] {
+                    for scan in [0, 1, 1 << 46] {
+                        for budget in 2..=11 {
+                            let mut cpu = Cpu::new_zeroed();
+                            cpu.jx.lb_on = track;
+                            cpu.rip = head;
+                            cpu.gpr[0] = x;
+                            cpu.gpr[1] = y;
+                            cpu.gpr[2] = 1;
+                            cpu.gpr[6] = z;
+                            cpu.gpr[7] = scan;
+                            cpu.gpr[8] = 1;
+                            cpu.gpr[9] = u64::MAX;
+                            cpu.last_bits[9] = 8;
+                            let mut expected = cpu.clone();
+                            let links = ((budget - 2) / 2).min(4);
+                            for &ip in &ips[..(links as usize + 1).min(4)] {
+                                let entry = bc.index[BlockCache::slot(ip)];
+                                let op = &bc.ops[entry.off as usize];
+                                assert!(matches!(
+                                    unsafe { fast::exec(&mut expected, op) },
+                                    fast::Fx::Done
+                                ));
+                            }
+                            let actual = unsafe {
+                                scalar::run_chain(
+                                    &mut cpu,
+                                    &bc,
+                                    BlockCache::slot(head),
+                                    epoch,
+                                    budget,
+                                )
+                            };
+                            let done = usize::from(links < 4);
+                            assert_eq!(
+                                (actual.chains, actual.steps, actual.done),
+                                (links, 2 * links + done as u32, done)
+                            );
+                            assert_eq!(actual.table_chains, if track == 0 { links } else { 0 });
+                            assert_eq!(cpu.rip, ips[links as usize]);
+                            assert_eq!(cpu.gpr, expected.gpr);
+                            assert_eq!(cpu.last_bits, expected.last_bits);
+                            assert_eq!(cpu.rflags(), expected.rflags());
+                            assert_eq!(cpu.pfv, expected.pfv);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

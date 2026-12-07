@@ -272,25 +272,6 @@ fn kills_flags(op: &FastOp) -> bool {
         || matches!(op.kind, K_ALU_RR | K_ALU_RI) && op.x & 63 <= A_TEST
 }
 
-// Bit scans leave some flags untouched. We need no snapshot when a
-// register-only producer is guaranteed to replace all of them. The
-// intervening moves must be accepted, unable to fault and flag-neutral.
-fn discarded_before_exit(ops: &[FastOp]) -> bool {
-    for op in ops {
-        if kills_flags(op) {
-            return true;
-        }
-        if !matches!(
-            op.kind,
-            K_NOP | K_MOV_RR | K_MOV_RI | K_MOVZX_RR | K_MOVSX_RR | K_NOT_R
-        ) || encode(op, Comparison::None).is_none()
-        {
-            return false;
-        }
-    }
-    false
-}
-
 pub(in crate::emu) fn prepare(
     arena: &[FastOp],
     tokens: &mut Box<[u16]>,
@@ -304,7 +285,6 @@ pub(in crate::emu) fn prepare(
     let mut mask = 0;
     let mut n = 0;
     let mut compare = Comparison::None;
-    let mut has_scan = false;
     let mut rows = [0; BLK_MAX_INSNS];
     let mut stack_start = 0;
     for pair in block.windows(2) {
@@ -314,12 +294,6 @@ pub(in crate::emu) fn prepare(
         let Some((token, writes)) = encode(&pair[0], compare) else {
             break;
         };
-        if matches!(pair[0].kind, K_BSR_RR | K_BSF_RR | K_TZCNT_RR | K_LZCNT_RR) {
-            if !discarded_before_exit(&block[n + 1..]) {
-                break;
-            }
-            has_scan = true;
-        }
         rows[n] = token;
         if matches!(pair[0].kind, K_PUSH_R | K_POP_R) {
             // Stack rows have no second register. The first row names up to
@@ -346,11 +320,7 @@ pub(in crate::emu) fn prepare(
     if n == 0 || (n < 4 && !complete) {
         return None;
     }
-    // A fused lookup moves a guard ahead of SHR. It must never move
-    // ahead of the producer that proves an earlier scan's flags dead.
-    if !has_scan {
-        fuse_lookups(&block[..n], &mut rows[..n]);
-    }
+    fuse_lookups(&block[..n], &mut rows[..n]);
     if tokens.is_empty() {
         // SAFETY: every bit pattern of u16 is valid. Shared with the
         // register-only interpreter, never allocated for compiled blocks.

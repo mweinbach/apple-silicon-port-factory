@@ -5,13 +5,16 @@ use super::*;
 
 #[derive(Default)]
 pub(super) struct Pending {
-    // A two- or three-operand IMUL only overwrites CF and OF. Record
-    // that partial update in the two unused alignment bits of the saved
-    // producer. An ordinary flag write replaces the whole pointer, which
-    // also cancels the override. Null with a tag uses CPU flags as a base.
+    // IMUL writes CF/OF, bit scans write ZF and sometimes CF. A tagged
+    // producer has overrides in `partial`. A full producer replaces the
+    // pointer, dropping the tag and invalidating all previous overrides.
+    // A tagged null uses CPU flags as its base.
     pub(super) tagged: *const FastOp,
     pub(super) lhs: u64,
     pub(super) rhs: u64,
+    // Two bits per flag, from low to high: CF, ZF, OF. 00 preserves the
+    // base, 10 clears and 11 sets. Ignore stale bits on untagged entries.
+    pub(super) partial: u16,
 }
 
 impl Pending {
@@ -24,8 +27,8 @@ impl Pending {
     // an operation in the immutable decode arena, even for an empty base.
     #[inline]
     pub(super) unsafe fn commit(&mut self, cpu: &mut Cpu) {
-        let tag = self.tagged.addr() & 3;
-        let base = self.tagged.map_addr(|addr| addr & !3);
+        let tag = self.tagged.addr() & 1;
+        let base = self.tagged.map_addr(|addr| addr & !1);
         if let Some(op) = unsafe { base.as_ref() } {
             if matches!(op.kind, K_CMPJ_RR | K_CMPJ_RI | K_CMPJ_RM) {
                 cpu.cmp_or_test(op.x & 63, self.lhs, self.rhs, op.w as u32);
@@ -34,15 +37,22 @@ impl Pending {
             }
         }
         if tag != 0 {
-            cpu.cf = tag == 3;
-            cpu.of = cpu.cf;
+            if self.partial & 2 != 0 {
+                cpu.cf = self.partial & 1 != 0;
+            }
+            if self.partial & 8 != 0 {
+                cpu.zf = self.partial & 4 != 0;
+            }
+            if self.partial & 32 != 0 {
+                cpu.of = self.partial & 16 != 0;
+            }
         }
         self.clear();
     }
 
     #[inline(always)]
     pub(super) unsafe fn taken(&mut self, cpu: &mut Cpu, cc: u8) -> bool {
-        if self.tagged.addr() & 3 != 0 {
+        if self.tagged.addr() & 1 != 0 {
             unsafe { self.commit(cpu) };
         } else if let Some(op) = unsafe { self.tagged.as_ref() } {
             if matches!(op.kind, K_CMPJ_RR | K_CMPJ_RI | K_CMPJ_RM) {

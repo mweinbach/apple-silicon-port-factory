@@ -752,7 +752,7 @@ fn scalar_byte_and_word_updates_supersede_only_earlier_conditional_writes() {
 }
 
 #[test]
-fn scalar_bit_scans_require_proved_flag_overwrites_and_keep_zero_input_widths() {
+fn scalar_bit_scans_keep_zero_input_widths_and_reject_unsupported_consumers() {
     let mut ops = assemble(|a| {
         a.bsr(ecx, eax).unwrap();
         a.mov(edi, ecx).unwrap();
@@ -777,17 +777,16 @@ fn scalar_bit_scans_require_proved_flag_overwrites_and_keep_zero_input_widths() 
             }
         }
     }
-    for i in 0..9 {
+    for i in 0..8 {
         let mut invalid = ops.clone();
         match i {
-            0 => invalid[1].kind = K_MOV_RM,
+            0 => invalid[0].w = 16,
             1 => invalid[1].kind = K_CMOV_RR,
             2 => invalid[1].kind = K_GENERIC,
             3 => invalid[1].r0 = 4,
-            4 => invalid[2].kind = K_SHIFT_RCL,
+            4 => invalid[0].r1 = 16,
             5 => invalid[2].kind = K_INC_R,
             6 => invalid[2].imm = 0,
-            7 => invalid[2].kind = K_MOV_RR,
             _ => {
                 invalid[2].kind = K_ALU_RI;
                 invalid[2].x = A_ADC;
@@ -995,4 +994,48 @@ fn scalar_setcc_uses_the_saved_inputs_after_both_operands_are_overwritten() {
     ops[2].x = 5;
     ops[1].kind = K_IMUL_RR;
     assert!(scalar::prepare(&ops, &mut Box::default(), 0, ops.len()).is_none());
+}
+
+#[test]
+fn scalar_scan_and_multiply_merge_partial_flags_until_a_real_overwrite() {
+    let ops = assemble(|a| {
+        a.sub(rax, rdx).unwrap();
+        a.tzcnt(r8d, ecx).unwrap();
+        a.imul_2(r9, r10).unwrap();
+        a.bsr(r11, r12).unwrap();
+        a.shl(r9, cl).unwrap();
+        a.lzcnt(r13, rbx).unwrap();
+        a.bsf(r8d, r15d).unwrap();
+        a.mov(r11, qword_ptr(rdi)).unwrap();
+        a.jmp(BASE).unwrap();
+    });
+    let mut words = [0xdead_beef_u64];
+    for first in 0..=3 {
+        for last in (first + 1)..=8 {
+            let mut block = ops[first..last].to_vec();
+            block.push(ops[8]);
+            for i in 0..256 {
+                let mut cpu = input();
+                cpu.jx.lb_on = (i & 1) as u8;
+                cpu.cf = i & 1 != 0;
+                cpu.of = i & 2 != 0;
+                cpu.zf = i & 4 != 0;
+                cpu.gpr[0] = if i & 2 == 0 { 0 } else { 1 << 63 };
+                cpu.gpr[1] = [0, 1, 32, 64, 1 << 32, 1 << 63, u64::MAX, 3][(i >> 2) & 7];
+                cpu.gpr[2] = 1;
+                cpu.gpr[3] = if i & 4 == 0 { 0 } else { 1 << 63 };
+                cpu.gpr[7] = if i & 1 == 0 {
+                    1
+                } else {
+                    words.as_mut_ptr() as u64
+                };
+                cpu.gpr[9] = if i & 32 == 0 { 1 } else { 1 << 62 };
+                cpu.gpr[10] = 2;
+                cpu.gpr[12] = if i & 64 == 0 { 0 } else { 1 << 41 };
+                cpu.gpr[15] = if i & 128 == 0 { 1 << 32 } else { 8 };
+                let miss = last == 8 && cpu.gpr[7] == 1;
+                check(&block, &cpu, last - first - usize::from(miss), &mut words);
+            }
+        }
+    }
 }
