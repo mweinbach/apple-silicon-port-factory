@@ -11,6 +11,14 @@ pub(super) trait Element: Copy {
     fn unpack(value: u128) -> Self;
     fn bits(self) -> u128;
     unsafe fn load(p: usize) -> Self;
+    #[inline(always)]
+    unsafe fn store(self, p: usize) {
+        if Self::BYTES == 16 {
+            unsafe { mem::store128_rel(p, self.bits()) }
+        } else {
+            unsafe { mem::store_rel(p, (Self::BYTES * 8) as u32, self.bits() as u64) }
+        }
+    }
     fn binary(self, op: u8, b: Self, flush: bool) -> Self;
 }
 

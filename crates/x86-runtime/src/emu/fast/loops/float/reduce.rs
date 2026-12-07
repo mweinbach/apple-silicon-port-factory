@@ -51,6 +51,9 @@ impl Reduction {
                 .find_map(|rev| candidate(acc, rev, Fold::Extrema(other), &t.reads));
         }
         let op = t.get(t.regs[usize::from(acc)])?.op;
+        if op > 5 {
+            return None;
+        }
         for rev in [false, true] {
             if let Some(p) = candidate(acc, rev, Fold::Plain(op), &t.reads) {
                 return Some(p);

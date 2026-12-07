@@ -193,3 +193,132 @@ fn unmatched_expression_mixed_precision_and_bad_numeric_spans_fall_back() {
     assert_eq!(unsafe { kernel.run(&mut cpu, 40) }, 0);
     same(&cpu, &before);
 }
+
+fn map_shape(variant: usize) -> Vec<FastOp> {
+    assemble(|a| {
+        let mut top = a.create_label();
+        a.set_label(&mut top).unwrap();
+        match variant {
+            0 => {
+                a.lea(rcx, ptr(rcx + 4)).unwrap();
+                a.movaps(xmm0, xmm2).unwrap();
+                a.mulss(xmm0, dword_ptr(rcx - 4)).unwrap();
+                a.movss(dword_ptr(rdx), xmm0).unwrap();
+                a.lea(rdx, ptr(rdx + 4)).unwrap();
+            }
+            1 => {
+                a.vmovsd(xmm4, qword_ptr(rcx)).unwrap();
+                a.vmulsd(xmm5, xmm2, xmm4).unwrap();
+                a.vaddsd(xmm4, xmm6, xmm5).unwrap();
+                a.vmovsd(qword_ptr(rdx), xmm4).unwrap();
+                a.add(rcx, 8).unwrap();
+                a.add(rdx, 8).unwrap();
+            }
+            2 => {
+                a.movups(xmm1, xmmword_ptr(rcx)).unwrap();
+                a.movups(xmm2, xmmword_ptr(rcx + 16)).unwrap();
+                a.vmovups(xmm3, xmmword_ptr(rcx + 336)).unwrap();
+                a.vmovups(xmm4, xmmword_ptr(rcx + 352)).unwrap();
+                a.mulps(xmm3, xmm0).unwrap();
+                a.addps(xmm3, xmm1).unwrap();
+                a.mulps(xmm4, xmm0).unwrap();
+                a.addps(xmm4, xmm2).unwrap();
+                a.movups(xmmword_ptr(rdx), xmm3).unwrap();
+                a.movups(xmmword_ptr(rdx + 16), xmm4).unwrap();
+                a.add(rcx, 32).unwrap();
+                a.add(rdx, 32).unwrap();
+            }
+            3 => {
+                a.vmovupd(xmm1, xmmword_ptr(rcx)).unwrap();
+                a.vsubpd(xmm1, xmm1, xmmword_ptr(rcx + 96)).unwrap();
+                a.vmovupd(xmmword_ptr(rdx), xmm1).unwrap();
+                a.add(rcx, 16).unwrap();
+                a.add(rdx, 16).unwrap();
+            }
+            4 => {
+                a.movups(xmm0, xmmword_ptr(rcx)).unwrap();
+                a.mulps(xmm0, xmm2).unwrap();
+                a.movaps(xmm5, xmm4).unwrap();
+                a.minps(xmm5, xmm0).unwrap();
+                a.cmpps(xmm0, xmm3, 1).unwrap();
+                a.vblendvps(xmm5, xmm5, xmm3, xmm0).unwrap();
+                a.movups(xmmword_ptr(rdx), xmm5).unwrap();
+                a.add(rcx, 16).unwrap();
+                a.add(rdx, 16).unwrap();
+            }
+            _ => {
+                for (i, r) in [xmm3, xmm4, xmm5, xmm6].into_iter().enumerate() {
+                    a.movups(r, xmmword_ptr(rcx + 16 * i as i32)).unwrap();
+                    a.mulps(r, xmm2).unwrap();
+                }
+                for (i, r) in [xmm3, xmm4, xmm5, xmm6].into_iter().enumerate() {
+                    a.movups(xmmword_ptr(rdx + 16 * i as i32), r).unwrap();
+                }
+                a.add(rcx, 64).unwrap();
+                a.add(rdx, 64).unwrap();
+            }
+        }
+        a.sub(r8, 1).unwrap();
+        a.jne(top).unwrap();
+    })
+}
+
+#[test]
+fn transforms_keep_order_for_aliases_misalignment_and_signed_nan_payloads() {
+    for variant in 0..6 {
+        let ops = map_shape(variant);
+        assert!(
+            matches!(Kernel::compile(&ops), Some(Kernel::Float(_))),
+            "variant {variant}"
+        );
+        modes(|cpu| {
+            let splat = |bits: u32| u128::from(bits) * 0x0000_0001_0000_0001_0000_0001_0000_0001;
+            cpu.xmm[0] = splat(0x3e99_999a);
+            cpu.xmm[2] = if variant == 1 {
+                0x3fe0_0000_0000_0001
+            } else {
+                splat(0x3f7f_fffb)
+            };
+            cpu.xmm[3] = splat(0xbf80_0000);
+            cpu.xmm[4] = splat(0x3f80_0000);
+            cpu.xmm[6] = 0x3fe0_0000_0000_0001;
+            cpu.gpr[8] = 9;
+            for off in [-17, -1, 0, 1, 8, 16, 31, 96, 336] {
+                for limit in [0, 1, 2, 8, 9, 10] {
+                    let mut data = samples(matches!(variant, 1 | 3), 3);
+                    cpu.gpr[1] = data.as_mut_ptr() as u64 + 67;
+                    cpu.gpr[2] = cpu.gpr[1].wrapping_add_signed(off);
+                    compare(&ops, cpu, limit, &mut data);
+                }
+            }
+        });
+    }
+}
+
+#[test]
+fn transform_refuses_observable_reordering_and_out_of_range_destinations() {
+    let mut ops = map_shape(2);
+    ops.swap(3, 8);
+    assert!(Kernel::compile(&ops).is_none());
+    let mut ops = map_shape(4);
+    ops[4].imm ^= 1;
+    assert!(Kernel::compile(&ops).is_none(), "wrong predicate");
+    let mut ops = map_shape(2);
+    ops[9].r1 = ops[8].r1;
+    assert!(Kernel::compile(&ops).is_none(), "wrong output register");
+    let mut ops = map_shape(2);
+    ops[3].disp += 1;
+    assert!(Kernel::compile(&ops).is_none(), "nonadjacent group");
+    let mut ops = map_shape(0);
+    ops[3].w = 6 << 4;
+    assert!(Kernel::compile(&ops).is_none(), "high half store");
+    let mut data = samples(false, 0);
+    let mut cpu = input();
+    cpu.gpr[1] = data.as_mut_ptr() as u64;
+    cpu.gpr[2] = u64::MAX - 9;
+    cpu.gpr[8] = 3;
+    let before = cpu.clone();
+    let kernel = Kernel::compile(&map_shape(3)).unwrap();
+    assert_eq!(unsafe { kernel.run(&mut cpu, 3) }, 0);
+    same(&cpu, &before);
+}

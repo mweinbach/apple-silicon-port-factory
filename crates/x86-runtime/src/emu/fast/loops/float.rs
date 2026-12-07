@@ -13,6 +13,7 @@ use super::*;
 use crate::emu::simd_kernels as sk;
 
 mod element;
+mod map;
 mod reduce;
 use element::{Element, Packed};
 
@@ -94,11 +95,16 @@ struct Expr {
     op: u8,
     a: Value,
     b: Value,
+    mask: Option<Value>,
 }
+
+const LT: u8 = 6;
+const BLEND: u8 = 7;
 
 struct Trace {
     lanes: Lanes,
     reads: Vec<Stream>,
+    stores: Vec<(Stream, Value)>,
     expr: Vec<Expr>,
     regs: [Value; 16],
     incoming: u16,
@@ -122,6 +128,7 @@ impl Trace {
         let mut trace = Self {
             lanes,
             reads: vec![],
+            stores: vec![],
             expr: vec![],
             regs: core::array::from_fn(|i| Value::Entry(i as u8)),
             incoming: 0,
@@ -135,13 +142,24 @@ impl Trace {
                     continue;
                 }
             }
+            let width = lanes.bytes().trailing_zeros() as u8;
+            if op.kind == K_VST {
+                if op.w >> 4 != width || trace.stores.len() == 4 {
+                    return None;
+                }
+                let value = trace.read(op.r1)?;
+                trace.stores.push((control.stream(op, advanced)?, value));
+                continue;
+            }
             if op.r0 >= 16 || !matches!(op.w & 3, VM_LEG | VM_V128) {
                 return None;
             }
             let b = match op.kind {
-                K_VSHUF_RR | K_VFP_RR => trace.read(op.r1)?,
+                K_VSHUF_RR | K_VFP_RR | K_VBLENDV_RR => trace.read(op.r1)?,
                 K_VSHUF_RM | K_VFP_RM => {
-                    if op.w >> 4 != lanes.bytes().trailing_zeros() as u8 || trace.reads.len() == 8 {
+                    // Keep all reads and stores in their original order,
+                    // even when two guest streams overlap in memory.
+                    if op.w >> 4 != width || trace.reads.len() == 8 || !trace.stores.is_empty() {
                         return None;
                     }
                     let id = trace.reads.len() as u8;
@@ -163,10 +181,19 @@ impl Trace {
                 {
                     b
                 }
-                K_VFP_RR | K_VFP_RM if Lanes::from_op(op)? == lanes => {
+                K_VFP_RR | K_VFP_RM | K_VBLENDV_RR => {
                     let a = trace.read((op.imm >> 8) as u8 & 15)?;
                     let id = trace.expr.len() as u8;
-                    trace.expr.push(Expr { op: code % 6, a, b });
+                    let (op, mask) = match (op.kind, lanes, code) {
+                        (K_VBLENDV_RR, Lanes::Ps, 2) => {
+                            (BLEND, Some(trace.read(op.imm as u8 & 15)?))
+                        }
+                        (K_VBLENDV_RR, _, _) => return None,
+                        (_, Lanes::Ps, VF_CMPPS) if op.imm as u8 == 1 => (LT, None),
+                        _ if Lanes::from_op(op)? == lanes => (code % 6, None),
+                        _ => return None,
+                    };
+                    trace.expr.push(Expr { op, a, b, mask });
                     Value::Expr(id)
                 }
                 _ => return None,
@@ -202,7 +229,15 @@ impl<'a> Proof<'a> {
     }
 
     fn binary(&mut self, op: u8, a: Value, b: Value) -> Option<Value> {
-        let node = Expr { op, a, b };
+        self.take(Expr {
+            op,
+            a,
+            b,
+            mask: None,
+        })
+    }
+
+    fn take(&mut self, node: Expr) -> Option<Value> {
         let (id, _) = self
             .trace
             .expr
@@ -252,8 +287,13 @@ pub(super) struct Float(Box<Plan>);
 
 struct Plan {
     control: Control,
-    reduction: reduce::Reduction,
+    computation: Computation,
     tail: Box<[FastOp]>,
+}
+
+enum Computation {
+    Reduction(reduce::Reduction),
+    Map(map::Map),
 }
 
 impl Float {
@@ -263,10 +303,14 @@ impl Float {
         }
         let (control, ops) = Control::split(body, cc)?;
         let trace = Trace::lower(control, ops)?;
-        let reduction = reduce::Reduction::prove(&trace)?;
+        let computation = if trace.stores.is_empty() {
+            Computation::Reduction(reduce::Reduction::prove(&trace)?)
+        } else {
+            Computation::Map(map::Map::prove(&trace)?)
+        };
         Some(Self(Box::new(Plan {
             control,
-            reduction,
+            computation,
             tail: body.into(),
         })))
     }
@@ -283,7 +327,11 @@ impl Float {
         }
         // Include the last iteration in the numeric span proof. Its reads
         // and stores happen only in the ordinary interpreter below.
-        if !unsafe { plan.reduction.run(cpu, n) } {
+        let ok = match &plan.computation {
+            Computation::Reduction(reduction) => unsafe { reduction.run(cpu, n) },
+            Computation::Map(map) => unsafe { map.run(cpu, n) },
+        };
+        if !ok {
             return 0;
         }
         if n > 1 {
