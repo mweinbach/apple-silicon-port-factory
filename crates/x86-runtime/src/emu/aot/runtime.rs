@@ -27,7 +27,7 @@ use super::{
     TEST_AOT, TEST_HELD, TEST_NO_REVIVE, TEST_REBASED, TEST_VERIFIED, TEST_VERIFY_MISMATCHES,
 };
 use crate::emu::exec_mem::{
-    alloc_jit, bind_static_aot_module, free_jit, has_bound_static_aot, icache_invalidate,
+    alloc_jit, bind_static_aot_if, free_jit, has_bound_static_aot, icache_invalidate,
     jit_writable, jit_write_protect, lookup_static_aot, static_probe_table,
 };
 use crate::emu::jit::{
@@ -2898,7 +2898,12 @@ pub(super) static MAPPED: Mutex<Vec<Mapped>> = Mutex::new(Vec::new());
 
 /// A PE image was mapped, relocated and import-bound (loader).
 pub fn module_mapped(name: &str, base: usize, size: usize) {
-    let _ = bind_static_aot_module(name, base, size);
+    // The loader has finished relocations and import binding. Use the same
+    // executable-section identity as the offline compiler, only for modules
+    // that have a matching signed descriptor.
+    let _ = bind_static_aot_if(name, base, size, |expected| unsafe {
+        super::format::matches_static_image(base, size, expected)
+    });
     let norm = name.to_ascii_lowercase();
     unsafe { super::volatile::register_mapped_module(&norm, base, size) };
     let fingerprint = unsafe { super::callbacks::image_fingerprint(base, size) };

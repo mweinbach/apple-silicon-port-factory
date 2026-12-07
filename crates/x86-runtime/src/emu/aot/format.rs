@@ -29,6 +29,7 @@ const LEGACY_STUB_COUNT_V8: usize = 16;
 const AOT_CODEGEN_VERSION: u64 = 6;
 
 /// Small 128-bit streaming hash (cache keys / file checksums, not cryptographic).
+#[derive(Clone)]
 pub(super) struct H128 {
     a: u64,
     b: u64,
@@ -356,16 +357,41 @@ pub(super) unsafe fn data_sections(base: usize, size: usize) -> Vec<(usize, usiz
 }
 
 pub(super) unsafe fn image_hash(base: usize, size: usize) -> [u64; 2] {
-    let mut h = H128::new(size as u64);
-    for (s, e) in exec_sections(base, size) {
-        h.word((s - base) as u64);
-        h.bytes(core::slice::from_raw_parts(s as *const u8, e - s));
+    let sections = unsafe { exec_sections(base, size) };
+    let h = unsafe { hash_code(base, size, &sections) };
+    unsafe { finish_image_hash(h, base, size, jit::aot_opt_enabled()) }
+}
+
+/// Signed objects embed the builder's image hash. Either compiler mode
+/// may have produced the object, independently of this process's settings.
+/// Hash the executable bytes once and check both existing key formats.
+pub(super) unsafe fn matches_static_image(base: usize, size: usize, expected: [u64; 2]) -> bool {
+    let sections = unsafe { exec_sections(base, size) };
+    if sections.is_empty() {
+        return false;
     }
+    let h = unsafe { hash_code(base, size, &sections) };
+    unsafe {
+        finish_image_hash(h.clone(), base, size, false) == expected
+            || finish_image_hash(h, base, size, true) == expected
+    }
+}
+
+unsafe fn hash_code(base: usize, size: usize, sections: &[(usize, usize)]) -> H128 {
+    let mut h = H128::new(size as u64);
+    for &(s, e) in sections {
+        h.word((s - base) as u64);
+        h.bytes(unsafe { core::slice::from_raw_parts(s as *const u8, e - s) });
+    }
+    h
+}
+
+unsafe fn finish_image_hash(mut h: H128, base: usize, size: usize, regions: bool) -> [u64; 2] {
     // The same instruction bytes can be mapped with different section permissions.
     // Bind eligibility to the key, using RVAs so rebasing does not change the digest.
-    if jit::aot_opt_enabled() {
+    if regions {
         h.word(u64::from_le_bytes(*b"REGION01"));
-        for (s, e) in unsafe { region_text(base, size) } {
+        for (s, e) in unsafe { code_sections(base, size, true) } {
             h.word((s - base) as u64);
             h.word((e - base) as u64);
         }

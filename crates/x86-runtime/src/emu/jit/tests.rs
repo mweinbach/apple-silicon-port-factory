@@ -184,7 +184,7 @@ fn no_jit_transitions_to_static_only_on_late_bind_and_skips_meta() {
         module_name: name.as_ptr(),
     };
     assert!(unsafe { register_static_aot_desc(&desc) });
-    assert_eq!(bind_static_aot_module("late_bind.dll", 0x3_8000_0000, 0x1_0000), 1);
+    assert_eq!(crate::emu::exec_mem::bind_static_aot_if("late_bind.dll", 0x3_8000_0000, 0x1_0000, |h| h == [1, 2]), 1);
 
     // Generation bumped: `is_interp_sticky` drops immediately, and `lookup` transitions
     // `JitCache` into `static_only` without allocating `self.meta`.

@@ -296,7 +296,9 @@ struct RegisteredStaticModule {
     name_lower: String,
     compiled_image_base: u64,
     image_size: u64,
-    image_hash: [u64; 2],
+    // Hand-registered entry lists have no descriptor. Even an all-zero
+    // hash on a signed descriptor still requires identity verification.
+    image_hash: Option<[u64; 2]>,
     knobs: u64,
     code_base: usize,
     code_len: u32,
@@ -457,7 +459,7 @@ pub unsafe fn register_static_aot_desc(desc: &StaticAotModuleDesc) -> bool {
         name,
         desc.image_base,
         desc.image_size,
-        desc.image_hash,
+        Some(desc.image_hash),
         desc.knobs,
         desc.code_base,
         desc.code_len,
@@ -481,7 +483,7 @@ pub fn register_static_aot_module(name: &str, code_base: usize, entries: &[Stati
     let mut sorted = entries.to_vec();
     sorted.sort_unstable_by_key(|e| e.rva);
     sorted.dedup_by_key(|e| e.rva);
-    register_static_aot_internal(name, 0, 0, [0, 0], 0, code_base, 0, 0, 0, 0, StaticEntries::Owned(Arc::from(sorted)));
+    register_static_aot_internal(name, 0, 0, None, 0, code_base, 0, 0, 0, 0, StaticEntries::Owned(Arc::from(sorted)));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -489,7 +491,7 @@ fn register_static_aot_internal(
     name: &str,
     compiled_image_base: u64,
     image_size: u64,
-    image_hash: [u64; 2],
+    image_hash: Option<[u64; 2]>,
     knobs: u64,
     code_base: usize,
     code_len: u32,
@@ -693,35 +695,78 @@ fn publish_static_aot_locked(list: &[BoundStaticModule]) {
     bump_static_aot_gen_locked();
 }
 
-/// Bind any pre-registered static AOT module matching PE image `name` to its live
-/// mapped virtual range `[guest_base, guest_base + guest_size)`.
-/// Returns the number of bound blocks (0 if no static AOT module matches `name` or if
-/// the PE landed at a different base than the static AOT code was compiled for).
+/// Bind a manually registered entry list. This address-only API cannot
+/// establish the identity of a PE. Signed descriptors bind through the
+/// loader's mapped-image check, which can safely read executable sections.
 pub fn bind_static_aot_module(name: &str, guest_base: usize, guest_size: usize) -> usize {
+    try_bind_static_aot(name, guest_base, guest_size, None)
+}
+
+/// A remap can replace an earlier image at the same address. Retire its
+/// published entries even when the replacement has no usable static object.
+fn retire_static_range(base: u64, end: u64) {
+    if STATIC_BOUND_BLOCKS.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut list = STATIC_BOUND.write().unwrap_or_else(|e| e.into_inner());
+    let old = list.len();
+    list.retain(|b| b.guest_end <= base || b.guest_base >= end);
+    if old != list.len() {
+        publish_static_aot_locked(&list);
+    }
+}
+
+pub(in crate::emu) fn bind_static_aot_if(
+    name: &str,
+    guest_base: usize,
+    guest_size: usize,
+    matches_hash: impl Fn([u64; 2]) -> bool,
+) -> usize {
+    try_bind_static_aot(name, guest_base, guest_size, Some(&matches_hash))
+}
+
+fn try_bind_static_aot(
+    name: &str,
+    guest_base: usize,
+    guest_size: usize,
+    matches_hash: Option<&dyn Fn([u64; 2]) -> bool>,
+) -> usize {
     if exec_mode() == ExecMode::InterpreterOnly || guest_base == 0 || guest_size == 0 {
         return 0;
     }
-    let name_lower = norm_module_name(name);
-    let matched = {
-        let reg = STATIC_REGISTERED.read().unwrap_or_else(|e| e.into_inner());
-        reg.iter().find(|m| m.name_lower == name_lower).cloned()
+    let Some(end) = guest_base.checked_add(guest_size) else { return 0 };
+    let reject = || {
+        // Only the loader reports an actual remap. A failed manual
+        // address-only lookup must leave an existing binding alone.
+        if matches_hash.is_some() {
+            retire_static_range(guest_base as u64, end as u64);
+        }
+        0
     };
-    let Some(m) = matched else {
-        return 0;
+    let name_lower = norm_module_name(name);
+    let reg = STATIC_REGISTERED.read().unwrap_or_else(|e| e.into_inner());
+    let Some(m) = reg.iter().find(|m| m.name_lower == name_lower) else {
+        return reject();
     };
     if m.compiled_image_base != 0 && m.compiled_image_base != guest_base as u64 {
         log::warn!(
             "exec_mem: static AOT module {name_lower} compiled for base {:#x}, but PE mapped at {guest_base:#x}; skipping static AOT (falling back to interpreter)",
             m.compiled_image_base
         );
-        return 0;
+        return reject();
     }
     if m.image_size != 0 && m.image_size != guest_size as u64 {
         log::warn!(
             "exec_mem: static AOT module {name_lower} compiled for image size {:#x}, but PE size is {guest_size:#x}; skipping static AOT",
             m.image_size
         );
-        return 0;
+        return reject();
+    }
+    if let Some(expected) = m.image_hash {
+        if !matches_hash.is_some_and(|check| check(expected)) {
+            log::warn!("exec_mem: static AOT module {name_lower} image hash mismatch or unavailable; skipping static AOT");
+            return reject();
+        }
     }
     let count = m.entries.len();
     let enter_addr = if m.code_len > 0 && m.enter_off < m.code_len {
@@ -738,25 +783,29 @@ pub fn bind_static_aot_module(name: &str, guest_base: usize, guest_size: usize) 
     let bound = BoundStaticModule {
         name_lower: m.name_lower.clone(),
         guest_base: guest_base as u64,
-        guest_end: (guest_base as u64).saturating_add(guest_size as u64),
+        guest_end: end as u64,
         code_base: m.code_base,
         enter_addr,
         lookup_rip_addr,
         has_ras,
-        entries: m.entries,
+        entries: m.entries.clone(),
     };
     {
         let mut list = STATIC_BOUND.write().unwrap_or_else(|e| e.into_inner());
-        list.retain(|b| b.name_lower != bound.name_lower);
+        list.retain(|b| {
+            b.name_lower != bound.name_lower
+                && (b.guest_end <= bound.guest_base || b.guest_base >= bound.guest_end)
+        });
         list.push(bound);
         publish_static_aot_locked(&list);
     }
+    let [hash_a, hash_b] = m.image_hash.unwrap_or_default();
     log::info!(
         "exec_mem: bound static AOT module {name_lower} at {guest_base:#x}..{:#x} ({count} blocks, enter={enter_addr:#x}, ras={has_ras}, knobs={:#x}, hash={:016x}{:016x})",
-        guest_base.saturating_add(guest_size),
+        end,
         m.knobs,
-        m.image_hash[0],
-        m.image_hash[1]
+        hash_a,
+        hash_b,
     );
     count
 }
@@ -955,8 +1004,9 @@ mod tests {
         assert_eq!(static_aot_preferred_base("basecheck.dll"), Some(0x1_8000_0000));
         // Wrong runtime base must honestly refuse binding.
         assert_eq!(bind_static_aot_module("basecheck.dll", 0x1_9000_0000, 0x2_0000), 0);
-        // Matching base binds cleanly and exposes the signed enter stub.
-        assert_eq!(bind_static_aot_module("basecheck.dll", 0x1_8000_0000, 0x2_0000), 1);
+        // An address alone cannot prove the PE's executable bytes.
+        assert_eq!(bind_static_aot_module("basecheck.dll", 0x1_8000_0000, 0x2_0000), 0);
+        assert_eq!(bind_static_aot_if("basecheck.dll", 0x1_8000_0000, 0x2_0000, |h| h == [0x11, 0x22]), 1);
         assert_eq!(static_aot_enter_stub(), Some((0x3_0000_0000, 0x3_0000_0200, true)));
         unregister_static_aot_for_test("basecheck.dll");
     }

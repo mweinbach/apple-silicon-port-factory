@@ -1199,6 +1199,93 @@ fn aot_jump_table_discovery_handles_cmp_u64_max_without_overflow() {
 }
 
 #[test]
+fn static_image_matches_builder_mode_and_rejects_changed_code() {
+    let mut buf = vec![0u8; 0x4000];
+    let base = buf.as_ptr() as usize;
+    init_synth_pe(&mut buf, base as u64, 0x1000, 0x1000, 0x1000, 0x2000, 0x1000, None, None);
+    let set = |yes| jit::test_set_knobs(jit::TestKnobs { aot_opt: Some(yes), ..jit::TestKnobs::NONE });
+    let matches = |hash| unsafe { super::format::matches_static_image(base, 0x4000, hash) };
+    for regions in [false, true] {
+        set(regions);
+        let hash = unsafe { module_key(base, buf.len()) }.image_hash;
+        set(!regions);
+        assert!(matches(hash), "runtime mode does not select the object's identity");
+        buf[0x1000] ^= 1;
+        assert!(!matches(hash));
+        buf[0x1000] ^= 1;
+        buf[0x2000] ^= 1;
+        assert!(matches(hash), "ordinary mutable data is outside the code hash");
+        buf[0x58 + 240 + 39] ^= 0x80;
+        assert_eq!(matches(hash), !regions, "permission proof is part of the optimizing key");
+        buf[0x58 + 240 + 39] ^= 0x80;
+    }
+    buf[0] = 0;
+    let empty = unsafe { module_key(base, buf.len()) }.image_hash;
+    assert!(!matches(empty), "invalid PE cannot authorize an empty hash");
+    jit::test_set_knobs(jit::TestKnobs::NONE);
+}
+
+#[test]
+fn static_aot_loader_retires_stale_code_on_same_address_remap() {
+    use crate::emu::exec_mem::*;
+
+    let mut buf = vec![0u8; 0x4000];
+    let base = buf.as_ptr() as usize;
+    let ip = base as u64 + 0x1000;
+    init_synth_pe(&mut buf, base as u64, 0x1000, 0x1000, 0x1000, 0x2000, 0x1000, None, None);
+    buf[0x1000..0x1006].copy_from_slice(&[0xb8, 0, 0, 0, 0, 0xc3]);
+    let name = "static_hash_test.dll";
+    let other = "static_replacement.dll";
+    let c_name = std::ffi::CString::new(name).unwrap();
+    static ENTRIES: [StaticAotEntry; 1] = [StaticAotEntry { rva: 0x1000, code_offset: 0x200, flags: 0 }];
+    jit::test_set_knobs(jit::TestKnobs { aot_opt: Some(true), ..jit::TestKnobs::NONE });
+    let desc = StaticAotModuleDesc {
+        magic: STATIC_AOT_DESC_MAGIC,
+        version: STATIC_AOT_DESC_VERSION,
+        knobs: 0,
+        image_base: base as u64,
+        image_size: buf.len() as u64,
+        image_hash: unsafe { module_key(base, buf.len()) }.image_hash,
+        code_base: 0x7_0000_0000,
+        code_len: 0x1000,
+        enter_off: 0x40,
+        lookup_rip_off: 0x100,
+        flags: 0,
+        entry_count: 1,
+        _pad: 0,
+        entries: ENTRIES.as_ptr(),
+        module_name: c_name.as_ptr(),
+    };
+    jit::test_set_knobs(jit::TestKnobs { aot_opt: Some(false), ..jit::TestKnobs::NONE });
+    let hit = Some((desc.code_base + 0x200, false));
+    assert!(unsafe { register_static_aot_desc(&desc) });
+    module_mapped(name, base, buf.len());
+    assert_eq!(lookup_static_aot(ip), hit);
+    let generation = static_aot_gen();
+    assert_eq!(bind_static_aot_module(name, base, buf.len()), 0);
+    assert_eq!(lookup_static_aot(ip), hit);
+    assert_eq!(static_aot_gen(), generation);
+
+    buf[0x1001] = 37;
+    module_mapped(name, base, buf.len());
+    assert_eq!(lookup_static_aot(ip), None);
+    assert_ne!(generation, static_aot_gen());
+    buf[0x1001] = 0;
+    module_mapped(name, base, buf.len());
+    assert_eq!(lookup_static_aot(ip), hit);
+    module_mapped(other, base, buf.len());
+    assert_eq!(lookup_static_aot(ip), None);
+    // All-zero descriptor hashes must not select the manual entry-list ABI.
+    let unverified = StaticAotModuleDesc { image_hash: [0; 2], ..desc };
+    assert!(unsafe { register_static_aot_desc(&unverified) });
+    module_mapped(name, base, buf.len());
+    assert_eq!(lookup_static_aot(ip), None);
+    unregister_static_aot_for_test(name);
+    teardown_test_modules(&[name, other]);
+    jit::test_set_knobs(jit::TestKnobs::NONE);
+}
+
+#[test]
 fn aot_regions_require_unambiguous_executable_sections() {
     let mut buf = vec![0u8; 0x4000];
     let base = buf.as_ptr() as usize;
