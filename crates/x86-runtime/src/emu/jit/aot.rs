@@ -302,10 +302,11 @@ unsafe fn aot_translate_rec(
     record_spans: bool,
 ) -> Option<(AotBlock, Vec<super::translate::NativeInsnSpan>)> {
     let mut p = unsafe { prep_block_with(bc, ip, &mut tr_scratch.info_factory) }?;
+    let mut widths = region::GuardWidths::default();
     let opt = if aot_opt_enabled() {
         // SAFETY: the worker holds the exclusive cache and module mapping
         // throughout translation. The region pass checks each additional read.
-        unsafe { region::optimize(bc, &mut p, &tr_scratch.aot_text, &mut tr_scratch.info_factory) }
+        unsafe { region::optimize(bc, &mut p, &tr_scratch.aot_text, &mut tr_scratch.info_factory, &mut widths) }
     } else {
         OptStats::default()
     };
@@ -327,7 +328,7 @@ unsafe fn aot_translate_rec(
     if record_spans {
         tr.pc_map = Some(Vec::with_capacity(p.k + 8));
     }
-    let main = tr.translate(p.term, p.live_out);
+    let main = tr.translate_with_guards(p.term, p.live_out, &widths.defer);
     let cold_code_end = tr.cold_code_end as u32;
     let n = tr.a.pos;
     let overflow = tr.a.overflow;

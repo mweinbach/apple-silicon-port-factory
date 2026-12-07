@@ -682,6 +682,10 @@ impl Tr<'_> {
     /// Translate the block; returns the number of words on the main path (entry through the
     /// terminator, before the out-of-line code).
     pub(super) fn translate(&mut self, term: Term, live_out: u8) -> usize {
+        self.translate_with_guards(term, live_out, &[])
+    }
+
+    pub(super) fn translate_with_guards(&mut self, term: Term, live_out: u8, defer: &[u16]) -> usize {
         let n = self.ops.len();
         self.live[n] = live_out;
         self.term_live_out = live_out;
@@ -966,7 +970,9 @@ impl Tr<'_> {
             self.pf = se.pf;
             let need = self.live[se.k];
             self.flush_flags(need);
-            self.flush_lb();
+            // A cloned load can exit before an overwrite that justified
+            // deferring a width store at an original forward edge.
+            self.flush_lb_edge(defer.get(se.k).copied().unwrap_or(0));
             self.xstore(se.xd);
             self.flush_ymm_dirty_mask(se.ymm_dirty_pending);
             self.flush_x87_top_for_exit(se.x87_top_known, se.x87_top_dirty, se.x87_sw_top_dirty);

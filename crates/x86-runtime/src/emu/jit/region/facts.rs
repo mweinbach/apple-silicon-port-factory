@@ -2,7 +2,7 @@
 //! definitely set, possibly set, or definitely clear. A branch proof must hold
 //! for all values represented by the operands, including wraparound.
 
-use super::{mask, predecessor_op, pure, writes, A_ADD, A_AND, A_OR, A_SUB, A_TEST, A_XOR};
+use super::{mask, pure, region_op, writes, A_ADD, A_AND, A_OR, A_SUB, A_TEST, A_XOR};
 use crate::emu::fast::*;
 use crate::emu::Cpu;
 
@@ -233,7 +233,7 @@ pub(super) fn predicate(body: &[FastOp], cmp: &FastOp, cc: u8) -> Option<bool> {
     let mut start = 0;
     if let Some(i) = body.iter().rposition(|op| !pure(op)) {
         let load = &body[i];
-        if predecessor_op(load) {
+        if region_op(load) {
             let w = if load.kind == K_MOVZX_RM {
                 load.x & 63
             } else {

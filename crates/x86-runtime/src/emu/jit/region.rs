@@ -68,15 +68,15 @@ fn pure(op: &FastOp) -> bool {
     }
 }
 
-fn pure_body(p: &Prep) -> bool {
+fn region_body(p: &Prep) -> bool {
     matches!(p.term, Term::Jmp(_) | Term::Jcc { .. } | Term::Ret)
-        && p.ops[..p.k - 1].iter().all(pure)
+        && p.ops[..p.k - 1].iter().all(region_op)
 }
 
-/// A load in the original predecessor stays at its exact slot, with all
-/// preceding writes observable at a side exit. Loads still end a simplification
-/// run. A cloned successor must be register-only.
-fn predecessor_op(op: &FastOp) -> bool {
+/// A load in either block stays at its exact guest slot. The guard can
+/// leave before the load, so earlier writes must remain observable and no
+/// operation can move across it. The side exit refunds the unexecuted debit.
+fn region_op(op: &FastOp) -> bool {
     use fast::*;
     if pure(op) {
         return true;
@@ -93,6 +93,46 @@ fn predecessor_op(op: &FastOp) -> bool {
     }
 }
 
+/// With lazy ABI widths, a standalone forward edge omits a width store
+/// if the next block overwrites that register before any ABI reader.
+/// A guard inside that successor must see the same metadata. Track which
+/// full-width writes would already have reached Cpu at previous edges and
+/// which have executed in the current original block. Only joined blocks
+/// use this temporary table. No additional data is serialized.
+#[derive(Default)]
+pub(super) struct GuardWidths {
+    pub(super) defer: [u16; BLK_MAX_INSNS],
+    materialized: u16,
+    current: u16,
+}
+
+impl GuardWidths {
+    fn enter(&mut self, p: &Prep, q: &Prep, first: bool) {
+        let write = |op: &FastOp| {
+            if writes(op) || !pure(op) {
+                1u16 << op.r0
+            } else {
+                0
+            }
+        };
+        // All admitted writers, including the guarded loads, are full
+        // writes for ABI purposes. Use the original successor definitions
+        // even if the region later proves a repeated write redundant.
+        if first {
+            self.current = p.ops[..p.k - 1].iter().map(write).fold(0, |a, b| a | b);
+        }
+        let kill = p.edge.kill[0];
+        self.materialized |= self.current & !kill;
+        self.current = 0;
+        for (i, op) in q.ops[..q.k - 1].iter().enumerate() {
+            if !pure(op) {
+                self.defer[p.k + i] = kill & !(self.materialized | self.current);
+            }
+            self.current |= write(op);
+        }
+    }
+}
+
 fn end_ip(p: &Prep) -> Option<u64> {
     let end = p.ops[p.k - 1];
     end.ip.checked_add(end.len as u64)
@@ -106,12 +146,13 @@ unsafe fn join(
     text: &[(usize, usize)],
     factory: &mut iced_x86::InstructionInfoFactory,
     stats: &mut OptStats<u8>,
+    widths: &mut GuardWidths,
 ) {
     if !budget_backedge_enabled()
         || p.host
         || p.target_host
         || !matches!(p.term, Term::Jmp(_))
-        || !p.ops[..p.k - 1].iter().all(predecessor_op)
+        || !p.ops[..p.k - 1].iter().all(region_op)
     {
         return;
     }
@@ -149,7 +190,7 @@ unsafe fn join(
         let Some(q) = (unsafe { prep_block_with(bc, t, factory) }) else {
             break;
         };
-        if q.host || q.k + p.k > max_len || !pure_body(&q) || q.target_host {
+        if q.host || q.k + p.k > max_len || !region_body(&q) || q.target_host {
             break;
         }
         // term_tests_budget compares against the region's entry. Do not move the
@@ -200,6 +241,7 @@ unsafe fn join(
         {
             break;
         }
+        widths.enter(p, &q, stats.joins == 0);
         stats.forward_slots = p.k as u8;
         stats.removed += delta.removed;
         stats.folded += delta.folded;
@@ -382,6 +424,7 @@ pub(super) unsafe fn optimize(
     p: &mut Prep,
     text: &[(usize, usize)],
     factory: &mut iced_x86::InstructionInfoFactory,
+    widths: &mut GuardWidths,
 ) -> OptStats<u8> {
     let mut stats = OptStats::default();
     simplify_runs(p, &mut stats);
@@ -389,7 +432,7 @@ pub(super) unsafe fn optimize(
     // references into the decode arena are copied before the next lookup.
     unsafe {
         fold_branch(bc, p, &mut stats);
-        join(bc, p, text, factory, &mut stats);
+        join(bc, p, text, factory, &mut stats, widths);
     }
     stats
 }
@@ -571,7 +614,15 @@ mod tests {
             ..TestKnobs::NONE
         });
         let mut p = unsafe { prep_block_with(&mut *bc, ip as u64, &mut f) }.unwrap();
-        let stats = unsafe { optimize(&mut *bc, &mut p, &[(ip, ip + len)], &mut f) };
+        let stats = unsafe {
+            optimize(
+                &mut *bc,
+                &mut p,
+                &[(ip, ip + len)],
+                &mut f,
+                &mut GuardWidths::default(),
+            )
+        };
         jit::test_set_knobs(TestKnobs::NONE);
         (p, stats)
     }
@@ -698,7 +749,7 @@ mod tests {
             // No work disappears in this tail. Both the cost model and the
             // memory fence must hold even when EAX was a known constant.
             assert_eq!((stats.joins, stats.branches), (0, 0));
-            assert!(!pure(&p.ops[1]) && predecessor_op(&p.ops[1]));
+            assert!(!pure(&p.ops[1]) && region_op(&p.ops[1]));
             assert_eq!(p.ops[0].kind, K_MOV_RI);
             code.truncate(5 + load.len());
             code.extend([0xeb, 1, 0xcc, 0x89, 0xc2, 0xeb, 1, 0xcc, 0xcc]);
@@ -716,7 +767,19 @@ mod tests {
             let mut code = op.to_vec();
             code.extend([0xeb, 1, 0xcc, 0x89, 0xc2, 0xeb, 1, 0xcc, 0xcc]);
             assert_eq!(build(&code, 1024, true).1.joins, 0, "{code:x?}");
+            let mut successor = vec![0xeb, 1, 0xcc];
+            successor.extend(op);
+            successor.extend([0xeb, 1, 0xcc, 0xcc]);
+            assert_eq!(build(&successor, 1024, true).1.joins, 0, "{successor:x?}");
         }
+        // A single guarded load followed by a direct jump fits the
+        // trampoline budget. RET still carries a separate dispatch cost.
+        let code = [0xeb, 1, 0xcc, 0x8b, 1, 0xeb, 1, 0xcc, 0xcc];
+        let (p, stats) = build(&code, 1024, true);
+        assert_eq!((stats.joins, p.k), (1, 3));
+        assert_eq!((p.ops[1].ip, p.ops[1].kind), (p.ops[0].ip + 3, K_MOV_RM));
+        assert_eq!(build(&code, 3, true).1.joins, 0);
+        assert_eq!(build(&code, 1024, false).1.joins, 0);
     }
 
     #[test]
@@ -817,7 +880,7 @@ mod tests {
         for code in [
             &[0xeb, 0xfe][..],                           // self loop
             &[0xeb, 0x00, 0xeb, 0xfe],                   // tail loops to its own entry
-            &[0xeb, 0x00, 0x8b, 1, 0xc3],                // load
+            &[0xeb, 0x00, 0x8b, 1, 0xc3],                // unprofitable load + return
             &[0xeb, 0x00, 0x88, 1, 0xc3],                // store
             &[0xeb, 0x00, 0x10, 0xc8, 0xc3],             // partial write + carry
             &[0xeb, 0x00, 0x11, 0xc8, 0xc3],             // adc
