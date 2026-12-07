@@ -289,7 +289,10 @@ fn direct_and_indirect_leaf_regions_match_stack_and_return_at_every_cut() {
 
 #[test]
 fn leaf_hook_install_and_remove_invalidate_the_warm_region() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
     unsafe extern "win64" fn hook() -> u64 {
+        CALLS.fetch_add(1, Ordering::Relaxed);
         9001
     }
     let ip = guest(|a| {
@@ -315,6 +318,7 @@ fn leaf_hook_install_and_remove_invalidate_the_warm_region() {
     loops::FORCE.with(|c| c.set(Some(true)));
     let cold = run();
     let warm = run();
+    CALLS.store(0, Ordering::Relaxed);
     crate::exe::register_native_va(target, hook as *const () as usize);
     let hooked = run();
     crate::exe::unregister_native_va(target);
@@ -325,7 +329,10 @@ fn leaf_hook_install_and_remove_invalidate_the_warm_region() {
         assert_eq!(value, 1234 * 7);
         assert!(executed > 6000, "executed={executed}");
     }
-    assert_eq!(hooked, (9001, 0));
+    // Only SUB after each return is eligible as a scalar prefix. Never
+    // run the old region or enter the guest leaf around a registered hook.
+    assert_eq!(CALLS.load(Ordering::Relaxed), 1234);
+    assert_eq!(hooked, (9001, 1234));
 }
 
 #[test]

@@ -24,6 +24,7 @@ pub(in crate::emu) unsafe fn run_chain(
     mut budget: u32,
 ) -> Progress {
     let start = budget;
+    let mut flags = Pending::default();
     let mut links = 0;
     let mut entry = &cache.index[slot];
     let done = loop {
@@ -33,16 +34,26 @@ pub(in crate::emu) unsafe fn run_chain(
         let tokens = unsafe { cache.arm_tokens.as_ptr().add(off) };
         debug_assert!(n > 0 && n < entry.len as usize && (n as u32) < budget);
         debug_assert_eq!(entry.fast_gen, epoch);
-        let done = unsafe { one(cpu, ops, tokens, entry.burst_tag, entry.burst_data) };
+        let done = unsafe {
+            one(
+                cpu,
+                ops,
+                tokens,
+                entry.burst_tag,
+                entry.burst_data,
+                &mut flags,
+            )
+        };
         budget -= done as u32;
         if done + 1 != entry.len as usize || budget < 3 {
             break done;
         }
-        // Any pending flag producer in this block has now been committed.
         // A flag-killing suffix can never be one of these terminators.
         let branch = unsafe { &*ops.add(done) };
         let target = match branch.kind {
-            K_JCC if !cpu.eval_cc_u8(branch.x) => branch.ip.wrapping_add(u64::from(branch.len)),
+            K_JCC if !unsafe { flags.taken(cpu, branch.x) } => {
+                branch.ip.wrapping_add(u64::from(branch.len))
+            }
             K_JCC | K_JMP => branch.imm,
             K_JMP_R => cpu.gpr[(branch.r0 & 15) as usize],
             _ => break done,
@@ -69,6 +80,7 @@ pub(in crate::emu) unsafe fn run_chain(
         entry = e;
         links += 1;
     };
+    unsafe { flags.commit(cpu) };
     let steps = start - budget;
     SCALAR_PREFIX.record(u64::from(steps - links));
     if links != 0 {

@@ -317,10 +317,11 @@ pub(super) unsafe fn run(
     ops: *const FastOp,
     tokens: *const u16,
     n: usize,
-) -> (usize, *const FastOp, u64, u64, u16) {
+    flags: &mut Pending,
+) -> (usize, u16) {
     debug_assert!((1..BLK_MAX_INSNS).contains(&n));
     let mut left = n;
-    let (pending, a, b, written): (_, _, _, u64);
+    let written: u64;
     // SAFETY: every row fits within its 32-instruction alignment.
     // All accesses have a numeric guard for eight bytes. Acquire and
     // release instructions also require natural alignment.
@@ -329,7 +330,6 @@ pub(super) unsafe fn run(
         core::arch::asm!(
             "adr {table}, 3f",
             "mov {written}, xzr",
-            "mov {pending}, xzr", "mov {pa}, xzr", "mov {pb}, xzr",
             select!(),
             ".p2align 7",
             "3:",
@@ -446,7 +446,7 @@ pub(super) unsafe fn run(
             op = inout(reg) ops => _,
             left = inout(reg) left,
             limit = in(reg) (1u64 << 47) - 0x10000 - 8,
-            pending = out(reg) pending, pa = out(reg) a, pb = out(reg) b,
+            pending = inout(reg) flags.op, pa = inout(reg) flags.lhs, pb = inout(reg) flags.rhs,
             written = out(reg) written,
             table = out(reg) _, target = out(reg) _, tok = out(reg) _,
             d = out(reg) _, s = out(reg) _, tmp = out(reg) _,
@@ -454,5 +454,5 @@ pub(super) unsafe fn run(
             options(nostack),
         );
     }
-    (n - left, pending, a, b, written as u16)
+    (n - left, written as u16)
 }

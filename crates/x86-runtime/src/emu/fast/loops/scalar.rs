@@ -8,7 +8,9 @@ use crate::emu::block_cache::zeroed_slice;
 
 mod chain;
 mod dispatch;
+mod pending;
 pub(in crate::emu) use chain::run_chain;
+use pending::Pending;
 
 // Bits 0..4 give the count. Bit 5 distinguishes a scalar prefix from the
 // older register-only handler. Bit 6 means the following instruction
@@ -263,11 +265,9 @@ pub(in crate::emu) fn prepare(
         mask |= writes;
         n += 1;
     }
-    // A single ordinary op is cheaper through FastOp. A compare can also
-    // provide the branch condition internally when the target is warm.
-    let complete = n + 1 == len
-        && matches!(block[n].kind, K_JCC | K_JMP | K_JMP_R)
-        && (n >= 2 || matches!(block[0].kind, K_CMPJ_RR | K_CMPJ_RI | K_CMPJ_RM));
+    // Even a short prefix can link to a stamped branch target. For
+    // partial blocks, amortize dispatch over at least four operations.
+    let complete = n + 1 == len && matches!(block[n].kind, K_JCC | K_JMP | K_JMP_R);
     if n == 0 || (n < 4 && !complete) {
         return None;
     }
@@ -316,10 +316,10 @@ unsafe fn one(
     tokens: *const u16,
     tag: u8,
     mut writes: u16,
+    pending: &mut Pending,
 ) -> usize {
     let n = count(tag);
-    let (done, producer, lhs, rhs, conditional) =
-        unsafe { dispatch::run(&mut cpu.gpr, ops, tokens, n) };
+    let (done, conditional) = unsafe { dispatch::run(&mut cpu.gpr, ops, tokens, n, pending) };
     if cpu.jx.lb_on != 0 {
         if done < n || writes & MIXED_WIDTHS != 0 {
             // Replay metadata only, never guest operations. A narrow
@@ -337,14 +337,8 @@ unsafe fn one(
             writes &= writes - 1;
         }
     }
-    if !producer.is_null() && (done < n || tag & KILLED == 0) {
-        // The dispatcher only copies the current FastOp pointer here.
-        let source = unsafe { &*producer };
-        if matches!(source.kind, K_CMPJ_RR | K_CMPJ_RI | K_CMPJ_RM) {
-            cpu.cmp_or_test(source.x & 63, lhs, rhs, source.w as u32);
-        } else {
-            flags(cpu, source, lhs, rhs);
-        }
+    if done == n && tag & KILLED != 0 {
+        pending.op = core::ptr::null();
     }
     done
 }
@@ -357,5 +351,8 @@ pub(in crate::emu) unsafe fn run(
     tag: u8,
     writes: u16,
 ) -> usize {
-    unsafe { one(cpu, ops, tokens, tag, writes) }
+    let mut pending = Pending::default();
+    let done = unsafe { one(cpu, ops, tokens, tag, writes, &mut pending) };
+    unsafe { pending.commit(cpu) };
+    done
 }

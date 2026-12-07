@@ -26,9 +26,13 @@ fn graph(near: bool) -> (Box<BlockCache>, [u64; 4], u32) {
         a.cmp(ecx, 0).unwrap();
         a.jne(start).unwrap();
     });
+    stamp(head)
+}
+
+fn stamp<const N: usize>(head: u64) -> (Box<BlockCache>, [u64; N], u32) {
     let mut bc = Box::new(BlockCache::new());
     let epoch = bc.sync_fast_gen(loops::MODE_BIT);
-    let mut ips = [0; 4];
+    let mut ips = [0; N];
     let mut next = head;
     for ip in &mut ips {
         *ip = next;
@@ -48,6 +52,43 @@ fn graph(near: bool) -> (Box<BlockCache>, [u64; 4], u32) {
         assert_eq!(bc.index[BlockCache::slot(ip)].ip, ip);
     }
     (bc, ips, epoch)
+}
+
+#[test]
+fn scalar_chain_preserves_compare_through_flag_neutral_branch_and_failed_store() {
+    let head = guest(|a| {
+        let mut stop = a.create_label();
+        a.cmp(eax, 1).unwrap();
+        a.je(stop).unwrap();
+        a.mov(r10, rcx).unwrap();
+        a.je(stop).unwrap();
+        a.mov(qword_ptr(rdi), r10).unwrap();
+        a.sub(rdx, 1).unwrap();
+        a.jne(stop).unwrap();
+        a.set_label(&mut stop).unwrap();
+        a.nop().unwrap();
+    });
+    let (bc, ips, epoch) = stamp::<3>(head);
+    let mut mem = [0x9807_6543_210f_edcbu64; 2];
+    for lhs in [0, 2, 0x8000_0000, u64::MAX] {
+        let mut cpu = Cpu::new_zeroed();
+        cpu.rip = head;
+        cpu.zf = true;
+        cpu.df = true;
+        cpu.gpr[0] = lhs;
+        cpu.gpr[1] = 0x8012_3456_78ab_cdef;
+        cpu.gpr[7] = mem.as_mut_ptr() as u64 + 1;
+        let mut expected = cpu.clone();
+        expected.update_flags_sub(lhs, 1, 32);
+        let result = unsafe { scalar::run_chain(&mut cpu, &bc, BlockCache::slot(head), epoch, 9) };
+        assert_eq!((result.chains, result.steps, result.done), (2, 4, 0));
+        assert_eq!(result.slot, BlockCache::slot(ips[2]));
+        assert_eq!(cpu.rip, ips[2]);
+        assert_eq!(cpu.gpr[10], cpu.gpr[1]);
+        assert_eq!(cpu.rflags(), expected.rflags());
+        assert_eq!(cpu.pfv, expected.pfv);
+        assert_eq!(mem, [0x9807_6543_210f_edcb; 2]);
+    }
 }
 
 #[test]
