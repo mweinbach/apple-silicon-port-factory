@@ -120,19 +120,23 @@ fn region_op(op: &FastOp) -> bool {
 
 /// With lazy ABI widths, a standalone forward edge omits a width store
 /// if the next block overwrites that register before any ABI reader.
-/// A guard inside that successor must see the same metadata. Track which
+/// A guard inside that successor must see the same metadata. Mark each
+/// entry so the emitter keeps its range checks independent. Track which
 /// full-width writes would already have reached Cpu at previous edges and
 /// which have executed in the current original block. Only joined blocks
 /// use this temporary table. No additional data is serialized.
 #[derive(Default)]
-pub(super) struct GuardWidths {
+pub(super) struct GuardPlan {
     pub(super) defer: [u16; BLK_MAX_INSNS],
+    pub(super) starts: u32,
     materialized: u16,
     current: u16,
 }
 
-impl GuardWidths {
+impl GuardPlan {
     fn enter(&mut self, p: &Prep, q: &Prep, first: bool) {
+        const { assert!(BLK_MAX_INSNS <= u32::BITS as usize) }
+        self.starts |= 1 << p.k;
         let write = |op: &FastOp| {
             if writes(op) {
                 1u16 << op.r0
@@ -171,7 +175,7 @@ unsafe fn join(
     text: &[(usize, usize)],
     factory: &mut iced_x86::InstructionInfoFactory,
     stats: &mut OptStats<u8>,
-    widths: &mut GuardWidths,
+    guards: &mut GuardPlan,
 ) {
     if !budget_backedge_enabled()
         || p.host
@@ -274,7 +278,7 @@ unsafe fn join(
         {
             break;
         }
-        widths.enter(p, &q, stats.joins == 0);
+        guards.enter(p, &q, stats.joins == 0);
         stats.forward_slots = p.k as u8;
         stats.removed += delta.removed;
         stats.folded += delta.folded;
@@ -469,7 +473,7 @@ pub(super) unsafe fn optimize(
     p: &mut Prep,
     text: &[(usize, usize)],
     factory: &mut iced_x86::InstructionInfoFactory,
-    widths: &mut GuardWidths,
+    guards: &mut GuardPlan,
 ) -> OptStats<u8> {
     let mut stats = OptStats::default();
     simplify_runs(p, &mut stats);
@@ -477,7 +481,7 @@ pub(super) unsafe fn optimize(
     // references into the decode arena are copied before the next lookup.
     unsafe {
         fold_branch(bc, p, &mut stats);
-        join(bc, p, text, factory, &mut stats, widths);
+        join(bc, p, text, factory, &mut stats, guards);
     }
     stats
 }
@@ -733,7 +737,7 @@ mod tests {
                 &mut p,
                 &[(ip, ip + len)],
                 &mut f,
-                &mut GuardWidths::default(),
+                &mut GuardPlan::default(),
             )
         };
         jit::test_set_knobs(TestKnobs::NONE);
@@ -940,6 +944,60 @@ mod tests {
         assert_eq!((p.ops[1].ip, p.ops[1].kind), (p.ops[0].ip + 3, K_MOV_RM));
         assert_eq!(build(&code, 3, true).1.joins, 0);
         assert_eq!(build(&code, 1024, false).1.joins, 0);
+    }
+
+    #[test]
+    fn a_join_retains_the_successors_own_range_check() {
+        // A predecessor may both give a register a stack-relative value
+        // and access a nearby address. Neither may suppress the successor's
+        // independent side exit, or move that check ahead of an earlier store.
+        for predecessor in [
+            &[0x48, 0x89, 0xe2][..], // mov rdx,rsp
+            &[0x88, 2],              // mov [rdx],al
+            &[0x0f, 0xb6, 2],        // movzx eax,byte [rdx]
+        ] {
+            let mut mem = [0xccu8; 1024];
+            let ip = mem.as_ptr() as usize;
+            let prefix = predecessor.len();
+            mem[..prefix].copy_from_slice(predecessor);
+            mem[prefix..prefix + 9].copy_from_slice(&[
+                0xeb, 1, 0xcc, 0x0f, 0xb6, 0x4a, 0xff, // movzx ecx,byte [rdx-1]
+                0xeb, 1,
+            ]);
+            let base = 0x1000_0000;
+            let mut stubs = vec![0u32; jit::AOT_STUBS_BYTES / 4];
+            let mut bc = Box::new(BlockCache::new());
+            let mut scratch = jit::TrScratch::new();
+            scratch.aot_text.push((ip, ip + mem.len()));
+            jit::test_set_knobs(TestKnobs {
+                aot_opt: Some(true),
+                budget_be: Some(true),
+                memchk: Some(15),
+                hw_range: Some(false),
+                ..TestKnobs::NONE
+            });
+            let (block, spans) = unsafe {
+                let offs = jit::aot_emit_stubs(stubs.as_mut_ptr(), base).unwrap();
+                jit::aot_translate_with_spans(
+                    &mut *bc,
+                    ip as u64,
+                    base + jit::AOT_STUBS_BYTES,
+                    base,
+                    &offs,
+                    &mut Vec::new(),
+                    &mut scratch,
+                )
+            }
+            .unwrap();
+            jit::test_set_knobs(TestKnobs::NONE);
+            assert_eq!(block.guest, 4);
+            assert!(
+                spans.iter().any(|s| s.kind == jit::NativeSpanKind::ColdPath
+                    && s.op_index == 2
+                    && s.guest_count == 1),
+                "lost successor check after {predecessor:x?}: {spans:?}"
+            );
+        }
     }
 
     #[test]

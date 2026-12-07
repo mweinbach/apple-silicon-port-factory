@@ -682,10 +682,10 @@ impl Tr<'_> {
     /// Translate the block; returns the number of words on the main path (entry through the
     /// terminator, before the out-of-line code).
     pub(super) fn translate(&mut self, term: Term, live_out: u8) -> usize {
-        self.translate_with_guards(term, live_out, &[])
+        self.translate_with_guards(term, live_out, &[], 0)
     }
 
-    pub(super) fn translate_with_guards(&mut self, term: Term, live_out: u8, defer: &[u16]) -> usize {
+    pub(super) fn translate_with_guards(&mut self, term: Term, live_out: u8, defer: &[u16], starts: u32) -> usize {
         let n = self.ops.len();
         self.live[n] = live_out;
         self.term_live_out = live_out;
@@ -736,7 +736,7 @@ impl Tr<'_> {
         if self.xon {
             self.compute_xmm_hi_live(body);
         }
-        self.plan_groups();
+        self.plan_groups(starts);
         let record_pc = self.pc_map.is_some();
         if let Some(m) = self.pc_map.as_mut() {
             if self.a.pos > 0 {
@@ -753,6 +753,12 @@ impl Tr<'_> {
             }
         }
         for k in 0..body {
+            if starts & (1 << k) != 0 {
+                // Preserve the original successor's stack checks and TSO
+                // classification, even if the predecessor copied RSP.
+                self.rsp_alias = 1 << 4;
+                self.rsp_al = false;
+            }
             if self.skip != 0 {
                 // Translated together with the previous op (push/pop or stack mov pair).
                 self.skip -= 1;
@@ -2596,7 +2602,7 @@ impl Tr<'_> {
     /// `Lead` (first access, range-checks the lowest address) and `Member`s.
     /// Only ops whose first range-checked access is unconditional and is their own memory
     /// operand take part (the lead's check must dominate every member).
-    pub(super) fn plan_groups(&mut self) {
+    fn plan_groups(&mut self, starts: u32) {
         use fast::*;
         if memchk_mask() & 4 == 0 {
             return;
@@ -2606,6 +2612,13 @@ impl Tr<'_> {
         let mut acc_n = 0usize;
         let mut ver = [0u16; 16];
         for k in 0..self.ops.len() {
+            if starts & (1 << k) != 0 {
+                // A later displacement must never pull the successor's
+                // fault check in front of a predecessor's memory effects.
+                for v in &mut ver {
+                    *v += 1;
+                }
+            }
             let op = self.ops[k];
             let kind_ok = if k < self.body {
                 matches!(
