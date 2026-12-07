@@ -248,3 +248,6 @@ mod vector_tests;
 
 #[path = "indexed_tests.rs"]
 mod indexed_tests;
+
+#[path = "record_tests.rs"]
+mod record_tests;

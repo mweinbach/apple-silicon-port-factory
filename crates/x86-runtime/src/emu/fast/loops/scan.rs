@@ -90,3 +90,87 @@ impl Scan {
         }
     }
 }
+
+/// Repeated tests of a shared scalar. A flag set by another guest thread
+/// may change on any trip. Do not hoist or coalesce the acquire loads.
+pub(super) struct Poll {
+    addr: Address,
+    dest: u8,
+    width: u8,
+    bits: u8,
+    test_width: u8,
+    rhs: u64,
+    op: u8,
+    repeat_equal: bool,
+}
+
+impl Poll {
+    pub(super) fn compile(body: &[FastOp], cc: u8) -> Option<Self> {
+        let [padding @ .., load, test] = body else {
+            return None;
+        };
+        if !matches!(cc, 5 | 6)
+            || padding.iter().any(|op| op.kind != K_NOP)
+            || !matches!(load.kind, K_MOV_RM | K_MOVZX_RM)
+            || !matches!(load.w, 32 | 64)
+            || !writable(load.r0)
+            || test.r0 != load.r0
+            || !matches!(test.w, 8 | 16 | 32 | 64)
+            || !matches!(test.x, A_TEST | A_CMP)
+        {
+            return None;
+        }
+        let addr = Address::new(load)?;
+        if addr.scale(load.r0) != 0 {
+            return None;
+        }
+        let bits = if load.kind == K_MOVZX_RM {
+            load.x & 63
+        } else {
+            load.w
+        };
+        if !matches!(bits, 8 | 16 | 32 | 64) || bits > load.w {
+            return None;
+        }
+        let mask = W_MASK[(test.w >> 4) as usize];
+        let rhs = match test.kind {
+            K_CMPJ_RI => test.imm & mask,
+            K_CMPJ_RR if test.r1 == test.r0 && test.x == A_TEST => mask,
+            _ => return None,
+        };
+        Some(Self {
+            addr,
+            dest: load.r0,
+            width: load.w,
+            bits,
+            test_width: test.w,
+            rhs,
+            op: test.x,
+            repeat_equal: cc == 5,
+        })
+    }
+
+    pub(super) unsafe fn run(&self, cpu: &mut Cpu, limit: u32) -> u32 {
+        let p = self.addr.at(cpu);
+        if !is_valid_guest_range(p, usize::from(self.bits / 8)) {
+            return 0;
+        }
+        let mask = W_MASK[(self.test_width >> 4) as usize];
+        let mut n = 0;
+        let last = loop {
+            let x = unsafe { mem::load_acq(p as usize, u32::from(self.bits)) };
+            let zero = if self.op == A_TEST {
+                x & self.rhs == 0
+            } else {
+                x & mask == self.rhs
+            };
+            n += 1;
+            if zero != self.repeat_equal || n == limit {
+                break x;
+            }
+        };
+        cpu.rset(self.dest, self.width, last);
+        cpu.cmp_or_test(self.op, last & mask, self.rhs, u32::from(self.test_width));
+        n
+    }
+}

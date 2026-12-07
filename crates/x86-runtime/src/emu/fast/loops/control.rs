@@ -199,3 +199,32 @@ impl Stop {
         }
     }
 }
+
+/// The decoder has already classified padding and ignored cache hints
+/// as no-ops. Such a loop may do nothing else but advance a register and
+/// compare against an invariant. It still consumes the full guest budget.
+pub(super) struct Advance {
+    step: Step,
+    stop: Stop,
+}
+
+impl Advance {
+    pub(super) fn compile(body: &[FastOp], cc: u8) -> Option<Self> {
+        let (test, ops) = body.split_last()?;
+        let mut meaningful = ops.iter().filter(|op| op.kind != K_NOP);
+        let step = Step::parse(meaningful.next()?)?;
+        if meaningful.next().is_some() {
+            return None;
+        }
+        let stop = Stop::parse(test, cc, step)?;
+        Some(Self { step, stop })
+    }
+
+    pub(super) fn run(&self, cpu: &mut Cpu, limit: u32) -> u32 {
+        let n = self.stop.trips(cpu, self.step, limit);
+        if n != 0 {
+            self.stop.finish(cpu, self.step, n);
+        }
+        n
+    }
+}

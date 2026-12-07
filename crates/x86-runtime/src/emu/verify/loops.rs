@@ -43,6 +43,26 @@ fn seed(sb: &mut Sandbox, insns: &[Instruction], rva: u32, trial: usize) -> Cpu 
     // Standard trials initialize every GPR as a sandbox pointer. Give
     // [base + index*scale] a small offset instead of adding two pointers.
     // Preserve a register that also occurs as a standalone base when possible.
+    // Compilers also copy a post-increment index to a temporary and
+    // scale that temporary before storing through [temporary + pointer].
+    // Seed the incoming index, leaving the invariant pointer intact even
+    // if the assembler placed it in the SIB index rather than base field.
+    let post_index = match insns {
+        [copy, inc, ..]
+            if copy.mnemonic() == Mnemonic::Mov
+                && copy.op0_kind() == OpKind::Register
+                && copy.op1_kind() == OpKind::Register
+                && inc.mnemonic() == Mnemonic::Inc
+                && inc.op0_register() == copy.op1_register() =>
+        {
+            Cpu::reg_idx(copy.op1_register()).map(|(reg, _, _)| reg)
+        }
+        _ => None,
+    };
+    let offset = [0, 1, 3, 7][trial % 4];
+    if let Some(reg) = post_index {
+        cpu.gpr[reg] = offset;
+    }
     let memory = || {
         insns.iter().filter(|ins| {
             ins.mnemonic() != Mnemonic::Lea
@@ -54,10 +74,13 @@ fn seed(sb: &mut Sandbox, insns: &[Instruction], rva: u32, trial: usize) -> Cpu 
         if index == Register::None || base == Register::None || base == index {
             continue;
         }
+        if post_index.is_some() && ins.op0_kind() == OpKind::Memory {
+            continue;
+        }
         let keep_index = ins.memory_index_scale() == 1
             && memory().any(|i| i.memory_base() == index && i.memory_index() == Register::None);
         if let Some((reg, _, _)) = Cpu::reg_idx(if keep_index { base } else { index }) {
-            cpu.gpr[reg] = [0, 1, 3, 7][trial % 4];
+            cpu.gpr[reg] = offset;
         }
     }
     if trial % 4 == 3 {
@@ -186,7 +209,22 @@ pub(super) fn verify(
             let mut expected = 0;
             while expected < limit && reference.rip == ip {
                 for ins in &insns {
-                    match unsafe { step_generic_one(&mut reference, ins, sb, pe, &mut factory) } {
+                    // The shared verifier conservatively excludes PAUSE
+                    // along with native system operations. This bounded,
+                    // interpreter-only comparison can execute its real
+                    // zero-operand generic handler. No native code or wait
+                    // protocol runs, and every poll load is still checked.
+                    let status = if ins.code() == iced_x86::Code::Pause && ins.op_count() == 0 {
+                        reference.rip = ins.next_ip();
+                        if unsafe { reference.exec_generic_ins(ins) } {
+                            StepStatus::Ok
+                        } else {
+                            StepStatus::Unhandled(Mnemonic::Pause)
+                        }
+                    } else {
+                        unsafe { step_generic_one(&mut reference, ins, sb, pe, &mut factory) }
+                    };
+                    match status {
                         StepStatus::Ok => {}
                         StepStatus::UnsafeMem => {
                             rep.trials_skipped_mem += 1;

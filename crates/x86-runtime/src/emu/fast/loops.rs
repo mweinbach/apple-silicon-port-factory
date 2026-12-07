@@ -22,6 +22,7 @@ mod fold;
 mod hash;
 mod indexed;
 mod packed;
+mod records;
 pub(in crate::emu) mod region;
 mod registers;
 mod scan;
@@ -85,6 +86,9 @@ static TRANSFER: Counter = Counter::new("transfer");
 static REDUCTION: Counter = Counter::new("reduction");
 static CHASE: Counter = Counter::new("chase");
 static REGISTERS: Counter = Counter::new("registers");
+static POLL: Counter = Counter::new("poll");
+static ADVANCE: Counter = Counter::new("advance");
+static RECORDS: Counter = Counter::new("records");
 static SCATTER: Counter = Counter::new("scatter");
 static RING: Counter = Counter::new("ring");
 static WALK: Counter = Counter::new("walk");
@@ -110,6 +114,9 @@ fn report() {
         REGION_OPS.load(Ordering::Relaxed)
     );
     for counter in [
+        &POLL,
+        &ADVANCE,
+        &RECORDS,
         &DIAMOND,
         &LEAF,
         &SCATTER,
@@ -164,6 +171,9 @@ enum Kernel {
     Reduction(stream::Reduction),
     Chase(stream::Chase),
     Registers(registers::Registers),
+    Poll(scan::Poll),
+    Advance(control::Advance),
+    Records(records::Records),
     Scatter(scatter::Scatter),
     Ring(indexed::Ring),
     Walk(indexed::Walk),
@@ -186,6 +196,9 @@ impl Kernel {
             .or_else(|| stream::Chase::compile(body, branch.x).map(Self::Chase))
             .or_else(|| transfer::Transfer::compile(body, branch.x).map(Self::Transfer))
             .or_else(|| registers::Registers::compile(body, branch.x).map(Self::Registers))
+            .or_else(|| scan::Poll::compile(body, branch.x).map(Self::Poll))
+            .or_else(|| control::Advance::compile(body, branch.x).map(Self::Advance))
+            .or_else(|| records::Records::compile(body, branch.x).map(Self::Records))
             .or_else(|| scatter::Scatter::compile(body, branch.x).map(Self::Scatter))
             .or_else(|| indexed::Ring::compile(body, branch.x).map(Self::Ring))
             .or_else(|| indexed::Walk::compile(body, branch.x).map(Self::Walk))
@@ -203,6 +216,9 @@ impl Kernel {
             Self::Reduction(_) => &REDUCTION,
             Self::Chase(_) => &CHASE,
             Self::Registers(_) => &REGISTERS,
+            Self::Poll(_) => &POLL,
+            Self::Advance(_) => &ADVANCE,
+            Self::Records(_) => &RECORDS,
             Self::Scatter(_) => &SCATTER,
             Self::Ring(_) => &RING,
             Self::Walk(_) => &WALK,
@@ -215,6 +231,7 @@ impl Kernel {
     fn heap_bytes(&self) -> usize {
         match self {
             Self::Transfer(t) => t.heap_bytes(),
+            Self::Records(k) => k.heap_bytes(),
             Self::Walk(k) => k.heap_bytes(),
             Self::Packed(k) => k.heap_bytes(),
             Self::VectorTransfer(k) => k.heap_bytes(),
@@ -278,7 +295,7 @@ impl Plans {
         let limit = (budget / len as u32).min(u32::from(u16::MAX));
         // The ARM64 memory kernels use the same acquire/release helpers
         // as FastOp. Respect an explicit request for the plain memory path.
-        if !matches!(slot.kernel, Kernel::Registers(_)) && !mem::tso() {
+        if !matches!(slot.kernel, Kernel::Registers(_) | Kernel::Advance(_)) && !mem::tso() {
             return 0;
         }
         let trips = match &slot.kernel {
@@ -289,6 +306,9 @@ impl Plans {
             Kernel::Reduction(r) => unsafe { r.run(cpu, limit) },
             Kernel::Chase(c) => unsafe { c.run(cpu, limit) },
             Kernel::Registers(r) => r.run(cpu, limit),
+            Kernel::Poll(k) => unsafe { k.run(cpu, limit) },
+            Kernel::Advance(k) => k.run(cpu, limit),
+            Kernel::Records(k) => unsafe { k.run(cpu, limit) },
             Kernel::Scatter(k) => unsafe { k.run(cpu, limit) },
             Kernel::Ring(k) => unsafe { k.run(cpu, limit) },
             Kernel::Walk(k) => unsafe { k.run(cpu, limit) },

@@ -2242,6 +2242,37 @@ mod tests {
     }
 
     #[test]
+    fn bounded_poll_checks_the_real_load_without_changing_native_exclusions() {
+        let code = [
+            0xf3, 0x90,             // pause
+            0x0f, 0xb6, 0x01,       // movzx eax,byte [rcx]
+            0x84, 0xc0,             // test al,al
+            0x75, 0xf7, 0xc3,       // jne head, ret
+        ];
+        let pause = Decoder::new(64, &code, DecoderOptions::NONE).decode();
+        assert!(is_forbidden_ins(&pause));
+        let mapped = MappedPe::from_bytes("poll.dll", &synth_pe(&code)).unwrap();
+        let cfg = VerifyConfig {
+            interp_loops_only: true, trials: 4, threads: 1,
+            ..VerifyConfig::default()
+        };
+        let rep = verify_mapped_pe(&mapped, &cfg).unwrap();
+        assert_eq!(rep.total_critical_mismatches(), 0, "{rep:?}");
+        assert_eq!(rep.loops.trials_by_family.get("poll"), Some(&4));
+        assert!(rep.loops.multi_trip_trials >= 1);
+        let invalid = [
+            0xf3, 0x90,
+            0x0f, 0xb6, 0x81, 0, 0, 0, 0x10, // movzx eax,byte [rcx+0x10000000]
+            0x84, 0xc0,
+            0x75, 0xf3, 0xc3,
+        ];
+        let mapped = MappedPe::from_bytes("invalid.dll", &synth_pe(&invalid)).unwrap();
+        let rep = verify_mapped_pe(&mapped, &cfg).unwrap();
+        assert_eq!(rep.trials_skipped_mem, 4);
+        assert_eq!(rep.trials_executed, 0);
+    }
+
+    #[test]
     fn loop_verifier_skips_writes_outside_the_trial_sandbox() {
         let code = [
             0x48, 0x89, 0x81, 0, 0, 0, 0x10, // mov [rcx+0x10000000], rax
