@@ -5241,12 +5241,13 @@ fn aot_layout_rebases_hot_entries_retains_fallbacks_and_replays() {
         None,
         None,
     );
-    // Interleave two paths. A memory operation in each root prevents merging.
+    // Interleave two paths. Read through a memory ALU op so this exercises
+    // the layout linker even when simple load blocks qualify for cloning.
     // Both final jumps leave the batch. An independently callable middle
     // block and an unaligned read exercise the layout and conservative loads.
     for (off, bytes) in [
-        (0x1000, &[0x8b, 0x01, 0xeb, 0x1c][..]), // mov eax,[rcx] / jmp +0x20
-        (0x1010, &[0x8b, 0x41, 4, 0xeb, 0x1b][..]), // mov eax,[rcx+4] / jmp +0x30
+        (0x1000, &[0x31, 0xc0, 0x03, 0x01, 0xeb, 0x1a][..]), // xor eax,eax / add eax,[rcx] / jmp +0x20
+        (0x1010, &[0x31, 0xc0, 0x03, 0x41, 4, 0xeb, 0x19][..]), // xor eax,eax / add eax,[rcx+4] / jmp +0x30
         (0x1020, &[0x83, 0xc0, 9, 0xeb, 0x1b][..]), // add eax,9 / jmp +0x40
         (0x1030, &[0x83, 0xc0, 11, 0xeb, 0x0b][..]), // add eax,11 / jmp +0x40
     ] {
