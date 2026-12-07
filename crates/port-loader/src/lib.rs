@@ -2069,6 +2069,19 @@ fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
     } else {
         None
     };
+    // A linked EXE can fit while earlier host allocations still occupy one
+    // of its DLLs. Hold available slots before process and builtin setup.
+    let mut dependencies = Vec::new();
+    if exe_reservation.is_some() {
+        for (name, base, size) in x86_runtime::emu::exec_mem::static_aot_dependency_windows(&norm) {
+            match loader::ImageReservation::try_reserve(base, size) {
+                Ok(slot) => dependencies.push((name, slot)),
+                Err(actual) => boot_log_line(&format!(
+                    "static AOT slot for {name} at {base:#x}+{size:#x} unavailable (got {actual:#x})"
+                )),
+            }
+        }
+    }
     {
         use std::io::Write;
         let child_stdio_mode = std::env::var_os("PORT_CHILD_STDIO").is_some_and(|v| v == "1");
@@ -2345,6 +2358,9 @@ fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
     );
     if let Some(slot) = exe_reservation {
         l.adopt_aot_slot(&norm, slot);
+    }
+    for (name, slot) in dependencies {
+        l.adopt_aot_slot(&name, slot);
     }
     signals::install_handlers();
     if live_run {

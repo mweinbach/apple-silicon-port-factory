@@ -533,6 +533,31 @@ pub fn static_aot_preferred_base(name: &str) -> Option<usize> {
         .map(|m| m.compiled_image_base as usize)
 }
 
+/// Exact address hints for the other images linked alongside this executable.
+/// Reserving an address grants no execution rights. The loader still checks the
+/// mapped PE's base, size and content hash before publishing any entry points.
+pub fn static_aot_dependency_windows(executable: &str) -> Vec<(String, usize, usize)> {
+    let reg = STATIC_REGISTERED.read().unwrap_or_else(|e| e.into_inner());
+    if reg.is_empty() {
+        return Vec::new();
+    }
+    let exe = norm_module_name(executable);
+    let eligible = |m: &RegisteredStaticModule| {
+        m.image_hash.is_some_and(|h| h != [0, 0])
+            && m.compiled_image_base >= 1 << 32
+            && m.image_size != 0
+            && m.image_size <= (1 << 32)
+            && m.compiled_image_base.checked_add(m.image_size).is_some_and(|end| end <= 1 << 47)
+    };
+    if !reg.iter().any(|m| m.name_lower == exe && eligible(m)) || exec_mode() == ExecMode::InterpreterOnly {
+        return Vec::new();
+    }
+    reg.iter()
+        .filter(|m| m.name_lower != exe && eligible(m))
+        .map(|m| (m.name_lower.clone(), m.compiled_image_base as usize, m.image_size as usize))
+        .collect()
+}
+
 /// Build an open-addressed probe table (`[shift, mask, (ip, code) * cap]`) directly
 /// from `list` in two passes (zero intermediate `live` Vec allocation), matching the
 /// exact layout read by `aot_probe` in signed `__TEXT` stubs.
@@ -1002,6 +1027,18 @@ mod tests {
         });
         assert!(unsafe { register_static_aot_desc(&desc) });
         assert_eq!(static_aot_preferred_base("basecheck.dll"), Some(0x1_8000_0000));
+        let exe = std::ffi::CString::new("LayoutCheck.exe").unwrap();
+        let main = StaticAotModuleDesc {
+            module_name: exe.as_ptr(),
+            image_base: 0x81_4000_0000,
+            ..desc
+        };
+        assert!(unsafe { register_static_aot_desc(&main) });
+        let windows = static_aot_dependency_windows("bin/LAYOUTCHECK.exe");
+        assert!(windows.contains(&("basecheck.dll".into(), 0x1_8000_0000, 0x2_0000)));
+        assert!(windows.iter().all(|(name, _, _)| name != "layoutcheck.exe"));
+        unregister_static_aot_for_test("layoutcheck.exe");
+        assert!(static_aot_dependency_windows("layoutcheck.exe").is_empty());
         // Wrong runtime base must honestly refuse binding.
         assert_eq!(bind_static_aot_module("basecheck.dll", 0x1_9000_0000, 0x2_0000), 0);
         // An address alone cannot prove the PE's executable bytes.
