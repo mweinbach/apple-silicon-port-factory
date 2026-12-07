@@ -2411,11 +2411,13 @@ fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
         }
     }
     let t0 = std::time::Instant::now();
-    let exe = if let Some(base) = args.static_exe_base {
-        l.load_static_exe(&exe_host, &norm, exe_win.clone(), base)?
-    } else {
-        l.load_pe(&exe_host, &norm, exe_win.clone(), None)?
-    };
+    let exe = x86_runtime::emu::exec_mem::with_initial_static_aot(|| {
+        if let Some(base) = args.static_exe_base {
+            l.load_static_exe(&exe_host, &norm, exe_win.clone(), base)
+        } else {
+            l.load_pe(&exe_host, &norm, exe_win.clone(), None)
+        }
+    })?;
     #[cfg(feature = "cli")]
     let load_elapsed_ms = t0.elapsed().as_millis() as u64;
     // fndb symbol tables for symbolize()/crash reports (background parse; skipped in offline prewarm).

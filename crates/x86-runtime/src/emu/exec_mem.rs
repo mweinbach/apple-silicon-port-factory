@@ -348,7 +348,27 @@ struct PublishedStatic {
 unsafe impl Send for PublishedStatic {}
 
 static STATIC_REGISTERED: RwLock<Vec<RegisteredStaticModule>> = RwLock::new(Vec::new());
-static STATIC_BOUND: RwLock<Vec<BoundStaticModule>> = RwLock::new(Vec::new());
+struct StaticBindings {
+    modules: Vec<BoundStaticModule>,
+    initial_loader: Option<std::thread::ThreadId>,
+}
+
+impl StaticBindings {
+    fn changed(&mut self) {
+        if self.initial_loader.is_some_and(|id| id == std::thread::current().id()) {
+            return;
+        }
+        // A concurrent loader ends the batch. Publish the verified modules
+        // now so a late LoadLibrary never depends on the boot thread returning.
+        self.initial_loader = None;
+        publish_static_aot_locked(&self.modules);
+    }
+}
+
+static STATIC_BOUND: RwLock<StaticBindings> = RwLock::new(StaticBindings {
+    modules: Vec::new(),
+    initial_loader: None,
+});
 static STATIC_PUBLISHED: Mutex<Option<PublishedStatic>> = Mutex::new(None);
 static RETIRED_STATIC: Mutex<Vec<PublishedStatic>> = Mutex::new(Vec::new());
 /// Flipped to `true` the first time any thread reads `STATIC_PROBE`, `STATIC_SNAP`, or
@@ -558,6 +578,47 @@ pub fn static_aot_dependency_windows(executable: &str) -> Vec<(String, usize, us
         .collect()
 }
 
+/// Publish the first EXE and its import tree in one pass. No guest code
+/// should run inside `load`. Until the batch is published, lookups miss
+/// and the generation is unchanged. Later loads always publish eagerly.
+pub fn with_initial_static_aot<T, E>(load: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+    struct InitialLoad {
+        owner: std::thread::ThreadId,
+        complete: bool,
+    }
+    impl Drop for InitialLoad {
+        fn drop(&mut self) {
+            let mut state = STATIC_BOUND.write().unwrap_or_else(|e| e.into_inner());
+            if state.initial_loader != Some(self.owner) {
+                return;
+            }
+            state.initial_loader = None;
+            if !self.complete {
+                state.modules.clear();
+            } else if !state.modules.is_empty() {
+                publish_static_aot_locked(&state.modules);
+            }
+        }
+    }
+
+    if STATIC_REGISTERED.read().unwrap_or_else(|e| e.into_inner()).len() < 2 {
+        return load();
+    }
+    let mut guard = {
+        let mut state = STATIC_BOUND.write().unwrap_or_else(|e| e.into_inner());
+        if state.initial_loader.is_some() || !state.modules.is_empty() {
+            drop(state);
+            return load();
+        }
+        let owner = std::thread::current().id();
+        state.initial_loader = Some(owner);
+        InitialLoad { owner, complete: false }
+    };
+    let result = load();
+    guard.complete = result.is_ok();
+    result
+}
+
 /// Build an open-addressed probe table (`[shift, mask, (ip, code) * cap]`) directly
 /// from `list` in two passes (zero intermediate `live` Vec allocation), matching the
 /// exact layout read by `aot_probe` in signed `__TEXT` stubs.
@@ -730,14 +791,12 @@ pub fn bind_static_aot_module(name: &str, guest_base: usize, guest_size: usize) 
 /// A remap can replace an earlier image at the same address. Retire its
 /// published entries even when the replacement has no usable static object.
 fn retire_static_range(base: u64, end: u64) {
-    if STATIC_BOUND_BLOCKS.load(Ordering::Acquire) == 0 {
-        return;
-    }
-    let mut list = STATIC_BOUND.write().unwrap_or_else(|e| e.into_inner());
-    let old = list.len();
-    list.retain(|b| b.guest_end <= base || b.guest_base >= end);
-    if old != list.len() {
-        publish_static_aot_locked(&list);
+    // Include queued bindings even when the published block count is zero.
+    let mut state = STATIC_BOUND.write().unwrap_or_else(|e| e.into_inner());
+    let old = state.modules.len();
+    state.modules.retain(|b| b.guest_end <= base || b.guest_base >= end);
+    if old != state.modules.len() {
+        state.changed();
     }
 }
 
@@ -816,13 +875,13 @@ fn try_bind_static_aot(
         entries: m.entries.clone(),
     };
     {
-        let mut list = STATIC_BOUND.write().unwrap_or_else(|e| e.into_inner());
-        list.retain(|b| {
+        let mut state = STATIC_BOUND.write().unwrap_or_else(|e| e.into_inner());
+        state.modules.retain(|b| {
             b.name_lower != bound.name_lower
                 && (b.guest_end <= bound.guest_base || b.guest_base >= bound.guest_end)
         });
-        list.push(bound);
-        publish_static_aot_locked(&list);
+        state.modules.push(bound);
+        state.changed();
     }
     let [hash_a, hash_b] = m.image_hash.unwrap_or_default();
     log::info!(
@@ -948,7 +1007,8 @@ pub fn lookup_static_aot(guest_ip: u64) -> Option<(usize, bool)> {
 /// Return `(registered_modules, bound_modules, bound_blocks)` for diagnostics.
 pub fn static_aot_stats() -> (usize, usize, usize) {
     let reg = STATIC_REGISTERED.read().unwrap_or_else(|e| e.into_inner()).len();
-    let bound = STATIC_BOUND.read().unwrap_or_else(|e| e.into_inner()).len();
+    let state = STATIC_BOUND.read().unwrap_or_else(|e| e.into_inner());
+    let bound = if state.initial_loader.is_some() { 0 } else { state.modules.len() };
     let blocks = STATIC_BOUND_BLOCKS.load(Ordering::Acquire);
     (reg, bound, blocks)
 }
@@ -957,9 +1017,9 @@ pub fn static_aot_stats() -> (usize, usize, usize) {
 pub(crate) fn unregister_static_aot_for_test(name: &str) {
     let key = norm_module_name(name);
     STATIC_REGISTERED.write().unwrap().retain(|m| m.name_lower != key);
-    let mut list = STATIC_BOUND.write().unwrap();
-    list.retain(|b| b.name_lower != key);
-    publish_static_aot_locked(&list);
+    let mut state = STATIC_BOUND.write().unwrap();
+    state.modules.retain(|b| b.name_lower != key);
+    state.changed();
 }
 
 #[cfg(test)]
@@ -1046,6 +1106,65 @@ mod tests {
         assert_eq!(bind_static_aot_if("basecheck.dll", 0x1_8000_0000, 0x2_0000, |h| h == [0x11, 0x22]), 1);
         assert_eq!(static_aot_enter_stub(), Some((0x3_0000_0000, 0x3_0000_0200, true)));
         unregister_static_aot_for_test("basecheck.dll");
+    }
+
+    #[test]
+    fn static_aot_initial_import_tree_publishes_once_and_rejects_stale_work() {
+        const A: usize = 0x2_8800_0000;
+        const B: usize = 0x2_9800_0000;
+        let entries = [StaticAotEntry { rva: 12, code_offset: 8, flags: 0 }];
+        register_static_aot_module("batch_a.dll", 0x90000, &entries);
+        register_static_aot_module("batch_b.dll", 0xa0000, &entries);
+        let bind_a = || assert_eq!(bind_static_aot_module("batch_a.dll", A, 0x1000), 1);
+        let bind_b = || assert_eq!(bind_static_aot_module("batch_b.dll", B, 0x1000), 1);
+        let start = static_aot_gen();
+        let failed = with_initial_static_aot(|| {
+            bind_a();
+            Err::<(), _>("incomplete import tree")
+        });
+        assert!(failed.is_err());
+        assert_eq!(static_aot_gen(), start);
+        assert!(!has_bound_static_aot());
+        with_initial_static_aot(|| {
+            bind_b();
+            // A different image remapped at this address before publication.
+            assert_eq!(bind_static_aot_if("absent.exe", B, 0x1000, |_| true), 0);
+            bind_a();
+            assert_eq!(static_aot_stats().1, 0);
+            assert_eq!(lookup_static_aot(A as u64 + 12), None);
+            assert_eq!(static_aot_gen(), start);
+            Ok::<_, ()>(())
+        }).unwrap();
+        assert_eq!(static_aot_gen(), start.wrapping_add(1).max(1));
+        assert_eq!(lookup_static_aot(A as u64 + 12), Some((0x90008, false)));
+        assert_eq!(lookup_static_aot(B as u64 + 12), None);
+        // Once the first image is live, late DLLs must publish immediately.
+        with_initial_static_aot(|| {
+            bind_b();
+            assert_eq!(lookup_static_aot(B as u64 + 12), Some((0xa0008, false)));
+            Ok::<_, ()>(())
+        }).unwrap();
+        unregister_static_aot_for_test("batch_a.dll");
+        unregister_static_aot_for_test("batch_b.dll");
+    }
+
+    #[test]
+    fn static_aot_concurrent_loader_ends_initial_batch() {
+        let entries = [StaticAotEntry { rva: 0, code_offset: 0, flags: 0 }];
+        register_static_aot_module("boot.exe", 0xb0000, &entries);
+        register_static_aot_module("foreign.dll", 0xc0000, &entries);
+        let published = with_initial_static_aot(|| {
+            assert_eq!(bind_static_aot_module("boot.exe", 0x10000, 0x1000), 1);
+            std::thread::spawn(|| {
+                assert_eq!(bind_static_aot_module("foreign.dll", 0x20000, 0x1000), 1);
+                assert_eq!(lookup_static_aot(0x20000), Some((0xc0000, false)));
+            }).join().unwrap();
+            assert_eq!(lookup_static_aot(0x10000), Some((0xb0000, false)));
+            Ok::<_, ()>(static_aot_gen())
+        }).unwrap();
+        assert_eq!(static_aot_gen(), published);
+        unregister_static_aot_for_test("boot.exe");
+        unregister_static_aot_for_test("foreign.dll");
     }
 
     #[test]
