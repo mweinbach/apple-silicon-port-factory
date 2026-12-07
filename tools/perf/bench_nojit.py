@@ -142,7 +142,16 @@ def interpreter_coverage(log, mode, suite):
         require(not counts, f"unexpected interpreter kernels in {mode}")
     executed = {k: int(v) for k, v in counts.items()}
     require(sum(executed.values()) <= steps, "more loop ops than guest steps")
-    return {"steps": steps, "loop_ops": executed}
+    result = {"steps": steps, "loop_ops": executed}
+    # Older runners lack this diagnostic. Never add table links to
+    # guest_ops a second time or silently accept a partial receipt.
+    if "loop-scalar " in log:
+        rows = re.findall(r"loop-scalar table_entries=(\d+) table_links=(\d+)\b", log)
+        require(mode == "loops" and len(rows) == log.count("loop-scalar ") == 1, "invalid scalar table counters")
+        entries, links = map(int, rows[0])
+        require(entries > 0 and links <= executed.get("scalar_link", 0), "inconsistent scalar table counters")
+        result["scalar"] = {"table_entries": entries, "table_links": links}
+    return result
 
 
 def compiled_coverage(log, mode):

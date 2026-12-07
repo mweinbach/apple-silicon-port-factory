@@ -292,6 +292,21 @@ class SavedWorkloads(unittest.TestCase):
 
 
 class RunnerComparisons(unittest.TestCase):
+    def test_scalar_transitions_are_a_subset_of_link_ops(self):
+        old = ("loop-profile region_guest_ops=42\nloop-kernel scalar_prefix guest_ops=26\n"
+               "loop-kernel scalar_link guest_ops=10\n")
+        extra = "loop-scalar table_entries=3 table_links=9\n"
+        first = bench_nojit.interpreter_coverage(old, "loops", "sqlite")
+        self.assertNotIn("scalar", first)
+        current = bench_nojit.interpreter_coverage(old + extra, "loops", "sqlite")
+        self.assertEqual(current.pop("scalar"), {"table_entries": 3, "table_links": 9})
+        self.assertEqual(current, first)
+        for bad in [extra * 2, extra.replace("=3", "=0"), extra.replace("=9", "=11"), "loop-scalar table_entries=3\n"]:
+            with self.assertRaisesRegex(RuntimeError, "scalar table counters"):
+                bench_nojit.interpreter_coverage(old + bad, "loops", "sqlite")
+        with self.assertRaisesRegex(RuntimeError, "scalar table counters"):
+            bench_nojit.interpreter_coverage("loop-profile region_guest_ops=42\n" + extra, "fast", "sqlite")
+
     @patch("builtins.print")
     def test_jit_comparison_requires_exclusive_jit_execution_for_both_runners(self, _print):
         with tempfile.TemporaryDirectory() as tmp:

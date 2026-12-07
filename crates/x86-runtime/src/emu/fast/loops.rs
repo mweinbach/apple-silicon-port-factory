@@ -111,6 +111,10 @@ static LEAF: Counter = Counter::new("leaf");
 static VECTOR_PREFIX: Counter = Counter::new("vector_prefix");
 static SCALAR_PREFIX: Counter = Counter::new("scalar_prefix");
 static SCALAR_LINK: Counter = Counter::new("scalar_link");
+// Transitions inside the table are a subset of SCALAR_LINK. Keep the
+// host invocation count separate from retired guest instructions.
+static TABLE_ENTRIES: AtomicU64 = AtomicU64::new(0);
+static TABLE_LINKS: AtomicU64 = AtomicU64::new(0);
 static FRAME: Counter = Counter::new("frame");
 static FILTER: Counter = Counter::new("filter");
 static EXPAND: Counter = Counter::new("byte_expand");
@@ -136,6 +140,14 @@ fn report() {
         "emu: loop-cache replacements={}",
         REPLACEMENTS.load(Ordering::Relaxed)
     );
+    let entries = TABLE_ENTRIES.load(Ordering::Relaxed);
+    if entries != 0 {
+        log::info!(
+            "emu: loop-scalar table_entries={} table_links={}",
+            entries,
+            TABLE_LINKS.load(Ordering::Relaxed)
+        );
+    }
     for counter in KERNEL_COUNTERS {
         let ops = counter.guest_ops.load(Ordering::Relaxed);
         if ops != 0 {

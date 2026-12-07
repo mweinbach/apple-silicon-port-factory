@@ -49,7 +49,7 @@ pub(in crate::emu) unsafe fn run_chain(
     let mut exit = Fx::Done;
     let mut flags = Pending::default();
     let mut links = 0;
-    #[cfg(test)]
+    let mut table_entries = 0u32;
     let mut table_chains = 0;
     let mut entry = &cache.index[slot];
     let graph = dispatch::links::Graph::new(cache, epoch);
@@ -79,12 +79,10 @@ pub(in crate::emu) unsafe fn run_chain(
             };
             let progress =
                 unsafe { dispatch::run(cpu, ops, tokens, n, &mut flags, graph, &mut cursor) };
+            table_entries += 1;
             loaded = cursor.loaded_target;
             if cursor.links != links {
-                #[cfg(test)]
-                {
-                    table_chains += cursor.links - links;
-                }
+                table_chains += cursor.links - links;
                 // The signed handler proved each slot and prefix. No guest
                 // operation in the table observes RIP or changes the arena.
                 slot = unsafe { cursor.entry.offset_from(cache.index.as_ptr()) } as usize;
@@ -205,6 +203,10 @@ pub(in crate::emu) unsafe fn run_chain(
     };
     unsafe { flags.commit(cpu) };
     let steps = start - budget;
+    if stats() {
+        TABLE_ENTRIES.fetch_add(u64::from(table_entries), Ordering::Relaxed);
+        TABLE_LINKS.fetch_add(u64::from(table_chains), Ordering::Relaxed);
+    }
     SCALAR_PREFIX.record(u64::from(steps - links));
     if links != 0 {
         SCALAR_LINK.record(u64::from(links));
