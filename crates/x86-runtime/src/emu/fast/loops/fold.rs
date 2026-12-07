@@ -459,6 +459,15 @@ impl Fold {
 
     #[inline(always)]
     fn combine(&self, acc: u64, k: u64, words: impl Iterator<Item = u64>) -> u64 {
+        // Avoid a loop-carried multiply for plain checksums. Keep each
+        // acquire load even when the result is reduced out of order.
+        if k == 1 {
+            return match self.formula.op {
+                Op::Add => words.fold(acc, u64::wrapping_add),
+                Op::Xor => words.fold(acc, |a, b| a ^ b),
+                _ => unreachable!(),
+            };
+        }
         match (self.formula.op, self.formula.scale_after) {
             (Op::Add, true) => words.fold(acc, |v, x| v.wrapping_add(x).wrapping_mul(k)),
             (Op::Add, false) => words.fold(acc, |v, x| v.wrapping_mul(k).wrapping_add(x)),

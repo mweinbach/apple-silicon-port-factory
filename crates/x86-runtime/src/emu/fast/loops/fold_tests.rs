@@ -1,5 +1,33 @@
 use super::*;
 
+#[test]
+fn unscaled_checksum_wraps_and_consumes_each_byte_once() {
+    for xor in [false, true] {
+        let ops = assemble(|a| {
+            let mut top = a.create_label();
+            a.set_label(&mut top).unwrap();
+            a.movzx(r10d, byte_ptr(rdx + rcx)).unwrap();
+            if xor {
+                a.xor(rax, r10)
+            } else {
+                a.add(rax, r10)
+            }
+            .unwrap();
+            a.inc(rcx).unwrap();
+            a.cmp(rcx, 1025).unwrap();
+            a.jne(top).unwrap();
+        });
+        assert!(matches!(Kernel::compile(&ops), Some(Kernel::Fold(_))));
+        let mut bytes: [u8; 1025] = core::array::from_fn(|i| (i * 71 + 29) as u8);
+        let mut cpu = input();
+        cpu.gpr[1] = 0;
+        cpu.gpr[2] = bytes.as_ptr() as u64;
+        for limit in [1, 2, 7, 127, 1024, 1026] {
+            compare(&ops, &cpu, limit, &mut bytes);
+        }
+    }
+}
+
 fn alternating() -> Vec<FastOp> {
     assemble(|a| {
         let mut top = a.create_label();

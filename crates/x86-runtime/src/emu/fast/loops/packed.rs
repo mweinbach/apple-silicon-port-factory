@@ -281,31 +281,38 @@ impl Packed {
             let r = usize::from(self.regs[i]);
             (cpu.xmm[r], cpu.ymm_hi[r])
         });
-        // Move common width and lane decisions out of the loop. Keep the
-        // full set of less common widening combinations in a shared path.
-        #[inline(always)]
-        unsafe fn narrow<const N: usize>(
+        // Give each common operation a small independent loop. Combining
+        // all cases in one function makes the compiler spill accumulators
+        // across the backedge. The infrequent combinations share a fallback.
+        #[inline(never)]
+        fn narrow<const N: usize>(
             sums: &mut [(u128, u128); N],
             mut p: usize,
             groups: u32,
-            input: Input,
-            kind: Binary,
+            load: impl Fn(usize) -> u128,
+            bytes: usize,
+            combine: impl Fn(u128, u128) -> u128,
         ) {
+            let mut lanes: [u128; N] = core::array::from_fn(|i| sums[i].0);
             for _ in 0..groups {
-                for sum in &mut *sums {
-                    let (lo, _) = unsafe { input.read(p, false) };
-                    p += usize::from(input.bytes);
-                    sum.0 = kind.combine(sum.0, lo);
+                for lane in &mut lanes {
+                    let lo = load(p);
+                    p += bytes;
+                    *lane = combine(*lane, lo);
                 }
             }
+            for (sum, lane) in sums.iter_mut().zip(lanes) {
+                sum.0 = lane;
+            }
         }
+        let load128 = |p| unsafe { mem::load128_acq(p) };
         macro_rules! ordinary {
             ($($op:ident),*) => {
                 match self.kind {
-                    $(Binary::Int($op) => unsafe {
-                        narrow(&mut sums,p,groups,Input{bytes:16,extend:None}, Binary::Int($op))
+                    $(Binary::Int($op) => {
+                        narrow(&mut sums, p, groups, load128, 16, |a, b| Binary::Int($op).combine(a, b))
                     },)*
-                    other => unsafe {narrow(&mut sums,p,groups,Input{bytes:16,extend:None},other)}
+                    other => narrow(&mut sums, p, groups, load128, 16, |a, b| other.combine(a, b)),
                 }
             }
         }
@@ -320,11 +327,12 @@ impl Packed {
                     &mut sums,
                     p,
                     groups,
-                    Input {
-                        bytes: 2,
-                        extend: Some(5),
+                    |p| {
+                        let v = mem::load_acq(p, 16);
+                        u128::from(v & 255) | (u128::from(v >> 8) << 64)
                     },
-                    Binary::Int(VI_PADDQ),
+                    2,
+                    sk::paddq,
                 )
             },
             (false, Some(3), Binary::Int(VI_PADDD)) if self.input.bytes == 4 => unsafe {
@@ -332,14 +340,21 @@ impl Packed {
                     &mut sums,
                     p,
                     groups,
-                    Input {
-                        bytes: 4,
-                        extend: Some(3),
-                    },
-                    Binary::Int(VI_PADDD),
+                    |p| sk::pmovsx_zx(mem::load_acq(p, 32) as u128, 3, false).0,
+                    4,
+                    sk::paddd,
                 )
             },
-            (false, _, _) => unsafe { narrow(&mut sums, p, groups, self.input, self.kind) },
+            (false, _, _) => unsafe {
+                narrow(
+                    &mut sums,
+                    p,
+                    groups,
+                    |p| self.input.read(p, false).0,
+                    usize::from(self.input.bytes),
+                    |a, b| self.kind.combine(a, b),
+                )
+            },
             (true, _, _) => {
                 for _ in 0..groups {
                     for sum in &mut sums {
