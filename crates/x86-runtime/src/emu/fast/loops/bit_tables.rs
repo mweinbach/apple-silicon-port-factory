@@ -431,6 +431,16 @@ impl BitTables {
                         Action::Table => {
                             let end = i + access.run as usize;
                             debug_assert!(end <= self.accesses.len());
+                            // Each step can depend on any preceding result.
+                            // Keep the original read and write order when
+                            // unrolling the inner loop.
+                            while i + 4 <= end {
+                                self.lookup::<ALIGNED>(values, addresses, i);
+                                self.lookup::<ALIGNED>(values, addresses, i + 1);
+                                self.lookup::<ALIGNED>(values, addresses, i + 2);
+                                self.lookup::<ALIGNED>(values, addresses, i + 3);
+                                i += 4;
+                            }
                             while i < end {
                                 self.lookup::<ALIGNED>(values, addresses, i);
                                 i += 1;
