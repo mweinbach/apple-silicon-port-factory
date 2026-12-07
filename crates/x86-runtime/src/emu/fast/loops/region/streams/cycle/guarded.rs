@@ -12,6 +12,9 @@ enum Setup {
     Shr(u8, u8),
     Load(u8, i32),
     Accumulate(u8, i32),
+    LoadSum(u8, i32, i32),
+    ShrAdd(u8, u8, u8),
+    Extract(u8, u8, u8),
 }
 
 #[derive(Default)]
@@ -37,6 +40,27 @@ impl Moves {
                 (K_ALU_RM, 64) if op.x == A_ADD => Setup::Accumulate(dst, frame.offset(op)?),
                 _ => return None,
             };
+            // These adjacent operations have one visible destination.
+            // The next subtraction or compare supplies all live flags.
+            // Check both original frame offsets before pairing any loads.
+            if self.n != 0 {
+                let pair = match (self.ops[self.n - 1], self.ops[self.n]) {
+                    (Setup::Load(r, a), Setup::Accumulate(d, b)) if d == r => {
+                        Some(Setup::LoadSum(r, a, b))
+                    }
+                    (Setup::Shr(r, by), Setup::Add(d, other)) if d == r && other != r => {
+                        Some(Setup::ShrAdd(r, by, other))
+                    }
+                    (Setup::Copy(r, src, _), Setup::Shr(d, by)) if d == r => {
+                        Some(Setup::Extract(r, src, by))
+                    }
+                    _ => None,
+                };
+                if let Some(pair) = pair {
+                    self.ops[self.n - 1] = pair;
+                    continue;
+                }
+            }
             self.n += 1;
         }
         Some(())
@@ -59,6 +83,16 @@ impl Moves {
                     64,
                     cpu.rget(dst, 64).wrapping_add(unsafe { read(base, off) }),
                 ),
+                Setup::LoadSum(d, a, b) => {
+                    let x = unsafe { read(base, a) };
+                    let y = unsafe { read(base, b) };
+                    cpu.rset(d, 64, x.wrapping_add(y));
+                }
+                Setup::ShrAdd(d, by, other) => {
+                    let x = cpu.rget(d, 32) >> by;
+                    cpu.rset(d, 64, x.wrapping_add(cpu.rget(other, 64)));
+                }
+                Setup::Extract(d, src, by) => cpu.rset(d, 32, cpu.rget(src, 32) >> by),
                 Setup::Empty => unreachable!(),
             }
         }

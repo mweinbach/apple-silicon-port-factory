@@ -4,6 +4,10 @@
 use super::*;
 
 fn trace(reload: bool) -> (Box<BlockCache>, Vec<usize>, u32, u32) {
+    trace_with_entry(reload, false)
+}
+
+fn trace_with_entry(reload: bool, side: bool) -> (Box<BlockCache>, Vec<usize>, u32, u32) {
     let begin = guest(|a| {
         a.set_prefer_short_branch(false);
         let mut low = a.create_label();
@@ -18,6 +22,10 @@ fn trace(reload: bool) -> (Box<BlockCache>, Vec<usize>, u32, u32) {
         a.add(r11, qword_ptr(rbp + 32)).unwrap();
         a.shr(edx, 24).unwrap();
         a.add(r11, rdx).unwrap();
+        if reload {
+            a.shr(r11d, 24).unwrap();
+            a.add(r11, rdx).unwrap();
+        }
         a.mov(edx, ecx).unwrap();
         a.shr(edx, 3).unwrap();
         a.mov(r9, qword_ptr(rbp + 16)).unwrap();
@@ -31,6 +39,20 @@ fn trace(reload: bool) -> (Box<BlockCache>, Vec<usize>, u32, u32) {
         a.mov(rax, r14).unwrap();
         a.cmp(rax, qword_ptr(rbp + 40)).unwrap();
         a.jae(exit).unwrap();
+        if side {
+            // A complete extra decoder block makes the original pass
+            // reachable as a side entry. Only the first head owns the latch.
+            for n in 0..4 {
+                a.mov(rax, rdi).unwrap();
+                a.shr(rax, 60).unwrap();
+                a.mov(edx, dword_ptr(r12 + rax * 4)).unwrap();
+                a.mov(word_ptr(r14 + 24 + 2 * n), dx).unwrap();
+                a.mov(ecx, edx).unwrap();
+                a.shr(ecx, 16).unwrap();
+                a.shl(rdi, cl).unwrap();
+                a.mov(r11, rdi).unwrap();
+            }
+        }
         for (i, stream) in [r8, r9, rdi, rdi, rdi, rdi].into_iter().enumerate() {
             a.mov(rax, stream).unwrap();
             a.shr(rax, 60).unwrap();
@@ -156,6 +178,32 @@ fn run(bc: &mut BlockCache, cpu: &mut Cpu, epoch: u32) -> loops::region::Progres
             .run(cpu, &bc.index, &bc.ops, head, epoch, 500)
     }
     .unwrap()
+}
+
+#[test]
+fn a_side_entry_without_its_own_latch_preserves_the_validated_cycle() {
+    let (mut bc, slots, epoch, full) = trace_with_entry(false, true);
+    let head = bc.index[slots[0]].ip;
+    let side = bc.index[slots[1]].ip;
+    bc.index[slots[1]].burst_tag = streams::TAG;
+    for ip in [head, side, head, side] {
+        let mut bytes = [0; 768];
+        let mut init = initial(&mut bytes, ip, 0, 32);
+        let progress = run(&mut bc, &mut init, epoch);
+        if ip == side {
+            assert_eq!(progress.steps, full - BLK_MAX_INSNS as u32 - 1);
+            assert_eq!(bc.loops.streams.retained(side), (true, false));
+        } else {
+            assert!(progress.steps > full * 2);
+        }
+        assert_eq!(bc.loops.streams.retained(head), (true, true));
+    }
+    // A retained continuation still requires every successor stamp.
+    let (_, taken, _) = first_fork(&bc, &slots);
+    bc.index[taken].fast_gen = 0;
+    let mut bytes = [0; 768];
+    let mut init = initial(&mut bytes, head, 0, 32);
+    assert_eq!(run(&mut bc, &mut init, epoch).steps, full - 1);
 }
 
 #[test]

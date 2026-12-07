@@ -274,9 +274,20 @@ struct Identity {
 pub(in crate::emu) struct Cache {
     entries: [Option<(Identity, Option<Plan>)>; SITES],
     cycle: Option<(Identity, cycle::Cycle)>,
+    victim: usize,
 }
 
 impl Cache {
+    #[cfg(test)]
+    pub(in crate::emu) fn retained(&self, ip: u64) -> (bool, bool) {
+        let plan = self
+            .entries
+            .iter()
+            .flatten()
+            .any(|(id, p)| id.head == ip && p.is_some());
+        (plan, matches!(&self.cycle, Some((id, _)) if id.head == ip))
+    }
+
     /// # Safety
     /// The calling burst has excluded observers and precise faults. It
     /// has exclusive access to this thread's cache and guest CPU.
@@ -334,7 +345,19 @@ impl Cache {
             ip = next(end);
             i += 1;
         };
-        let entry = &mut self.entries[BlockCache::slot(head) % SITES];
+        // A burst may resume in the middle of an unrolled loop. Search
+        // all four entries before replacing one, so two such heads that
+        // hash to the same slot can retain independent proofs.
+        let site = self
+            .entries
+            .iter()
+            .position(|e| matches!(e, Some((id, _)) if *id == key))
+            .unwrap_or_else(|| {
+                let site = self.victim;
+                self.victim = (site + 1) % SITES;
+                site
+            });
+        let entry = &mut self.entries[site];
         if !matches!(entry, Some((old, _)) if *old == key) {
             *entry = Some((key, Plan::compile(&parts[..=i])));
         }
@@ -342,11 +365,23 @@ impl Cache {
         let plan = recipe.as_ref()?;
         // Every decoded path followed by this continuation must retain
         // its stamp and arena offset. A side entry owns its own plan.
-        if !matches!(&self.cycle, Some((owner, cycle)) if owner == key && cycle.valid(&blocks)) {
-            self.cycle = cycle::Cycle::compile(plan, &blocks, head, test, parts[i].last()?)
-                .map(|cycle| (*key, cycle));
-        }
-        if let Some((_, cycle)) = &self.cycle {
+        let valid = matches!(&self.cycle,
+            Some((owner, cycle)) if owner == key && cycle.valid(&blocks)
+        );
+        // Only replace a proved continuation on a successful compile.
+        // Most side entries share its suffix but cannot reach their own
+        // head from the latch. Never run a saved proof for such an entry.
+        let active = if valid {
+            self.cycle.as_ref()
+        } else if let Some(cycle) =
+            cycle::Cycle::compile(plan, &blocks, head, test, parts[i].last()?)
+        {
+            self.cycle = Some((*key, cycle));
+            self.cycle.as_ref()
+        } else {
+            None
+        };
+        if let Some((_, cycle)) = active {
             if let Some(done) =
                 unsafe { cycle.run(cpu, plan, &parts[..=i], u32::from(key.len), tail, budget) }
             {
