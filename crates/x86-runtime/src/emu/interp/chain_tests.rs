@@ -953,6 +953,111 @@ fn scalar_table_links_require_a_proven_final_flag_producer() {
 }
 
 #[test]
+fn scalar_switch_forwards_only_the_matching_index_and_reloads_each_offset() {
+    for spill in [false, true] {
+        for matching in [false, true] {
+            let head = guest(|a| {
+                let mut other = a.create_label();
+                a.cmp(if matching { r13 } else { r12 }, 3).unwrap();
+                a.ja(other).unwrap();
+                a.lea(rcx, qword_ptr(rdx)).unwrap();
+                a.movsxd(rax, dword_ptr(rcx + r13 * 4)).unwrap();
+                a.add(rax, rcx).unwrap();
+                if spill {
+                    a.mov(qword_ptr(rdi + 3), rax).unwrap();
+                }
+                a.jmp(rax).unwrap();
+                a.mov(r9d, 1).unwrap();
+                a.ret().unwrap();
+                a.set_label(&mut other).unwrap();
+                a.mov(r9d, 2).unwrap();
+            });
+            let (mut bc, ips, epoch) = stamp::<4>(head);
+            let [start, lookup, first, second] = ips.map(BlockCache::slot);
+            let source = bc.index[start].off as usize;
+            let off = bc.index[lookup].off as usize;
+            let len = bc.index[lookup].len as usize;
+            // The test arena has 2 KiB of writable storage per guest.
+            // Model a resolved RIP-relative LEA and negative signed offsets.
+            let base = head + 1025;
+            bc.ops[off].base = fast::RNONE;
+            bc.ops[off].disp = base as i64;
+            let (tag, mask) = scalar::prepare(&bc.ops, &mut bc.arm_tokens, off, len).unwrap();
+            bc.index[lookup].burst_tag = tag;
+            bc.index[lookup].burst_data = mask;
+            bc.scalar_edges.publish(tag);
+            let token = bc.arm_tokens[off];
+            assert_eq!(token >> 12, 2 + u16::from(spill));
+            let before_jump = 5 + u32::from(spill);
+            for (index, dest, valid) in [
+                (0, 2, true),
+                (1, 3, true),
+                (1, 2, false),
+                (1, 2, true),
+                (0, 3, true),
+            ] {
+                let delta = ips[dest].wrapping_sub(base) as i32;
+                unsafe { core::ptr::write_unaligned((base + index * 4) as *mut i32, delta) };
+                for budget in [
+                    before_jump + 3,
+                    before_jump,
+                    before_jump + 1,
+                    before_jump + 2,
+                ] {
+                    let mut output = [0x55u8; 16];
+                    let mut cpu = Cpu::new_zeroed();
+                    cpu.jx.lb_on = 0;
+                    cpu.rip = head;
+                    cpu.gpr[7] = if valid { output.as_mut_ptr() as u64 } else { 0 };
+                    cpu.gpr[13] = index;
+                    let mut expected = cpu.clone();
+                    let p = unsafe { scalar::run_chain(&mut cpu, &bc, start, epoch, budget) };
+                    let mut bytes = [0x55u8; 16];
+                    if budget == before_jump {
+                        assert_eq!((p.slot, p.steps, p.done, p.table_chains), (start, 1, 1, 0));
+                        expected.update_flags_sub(if matching { index } else { 0 }, 3, 64);
+                    } else {
+                        expected.gpr[1] = base;
+                        expected.gpr[0] = expected.update_flags_add(delta as u64, base, 64);
+                        if spill && valid {
+                            bytes[3..11].copy_from_slice(&ips[dest].to_le_bytes());
+                        }
+                        if spill && !valid {
+                            assert_eq!(
+                                (p.slot, p.steps, p.done, p.table_chains),
+                                (lookup, 5, 3, 1)
+                            );
+                        } else if budget < before_jump + 3 {
+                            assert_eq!(
+                                (p.slot, p.steps, p.done, p.table_chains),
+                                (lookup, before_jump, len - 1, 1)
+                            );
+                        } else {
+                            let next = if dest == 2 { first } else { second };
+                            assert_eq!(
+                                (p.slot, p.steps, p.done, p.table_chains),
+                                (next, before_jump + 2, 1, 2)
+                            );
+                            expected.gpr[9] = (dest - 1) as u64;
+                        }
+                    }
+                    assert_eq!(output, bytes);
+                    assert_eq!(cpu.gpr, expected.gpr);
+                    assert_eq!(cpu.rflags(), expected.rflags());
+                    assert_eq!(cpu.pfv, expected.pfv);
+                    let cached = bc
+                        .scalar_edges
+                        .first_token(&bc.ops[source + 1], false)
+                        .unwrap();
+                    assert_eq!(cached, token | (u16::from(matching) << 14));
+                    assert_eq!(bc.arm_tokens[off], token);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn scalar_table_links_validate_a_register_target_on_each_taken_arm() {
     let (mut bc, ips, epoch) = graph(true);
     let [first, _, via, tail] = ips.map(BlockCache::slot);

@@ -834,7 +834,7 @@ fn scalar_relative_offsets_preserve_the_base_guard_and_signed_sum() {
         let (tag, _) = scalar::prepare(&ops, &mut tokens, 0, ops.len()).unwrap();
         assert_eq!(scalar::count(tag), 5);
         assert_eq!(tokens[1] as u8, 41 | 128);
-        assert_eq!((tokens[1] >> 12) & 15, 1);
+        assert_eq!(tokens[1] >> 12, 3);
         for offset in [0, 1, -5, i32::MIN, i32::MAX] {
             for align in 0..16 {
                 let base = ptr + align;
@@ -854,6 +854,19 @@ fn scalar_relative_offsets_preserve_the_base_guard_and_signed_sum() {
             }
         }
     }
+    // Changing the jump register or using the new base as the index
+    // still admits the three-op lookup without an edge specialization.
+    for index_alias in [false, true] {
+        let mut other = ops.clone();
+        if index_alias {
+            other[2].index = other[1].r0;
+        } else {
+            other[5].r0 = 11;
+        }
+        let mut tokens = Box::default();
+        scalar::prepare(&other, &mut tokens, 0, other.len()).unwrap();
+        assert_eq!(tokens[1] >> 12, 1);
+    }
     for i in 0..9 {
         let mut other = ops.clone();
         match i {
@@ -869,7 +882,10 @@ fn scalar_relative_offsets_preserve_the_base_guard_and_signed_sum() {
         }
         let mut tokens = Box::default();
         if scalar::prepare(&other, &mut tokens, 0, other.len()).is_some() {
-            assert_ne!(tokens[1] & !0x0f00, (1 << 12) | (41 | 128), "case {i}");
+            assert!(
+                tokens[1] as u8 != (41 | 128) || tokens[1] >> 12 == 0,
+                "case {i}"
+            );
         }
     }
 }

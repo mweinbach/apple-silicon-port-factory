@@ -356,6 +356,8 @@ pub(in crate::emu) fn prepare(
     lookups::fuse(&block[..n], &mut rows[..n]);
     if complete && block[n].kind == K_JCC {
         specialize_branch(&mut rows[n - 1], &block[n - 1], block[n].x);
+    } else if complete && block[n].kind == K_JMP_R {
+        lookups::relative_jump(&block[..n], &mut rows[..n], &block[n]);
     }
     if tokens.is_empty() {
         // SAFETY: every bit pattern of u16 is valid. Shared with the

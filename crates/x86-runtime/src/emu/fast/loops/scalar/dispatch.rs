@@ -692,15 +692,16 @@ pub(super) unsafe fn run(
             "82:", put!(),
             "add {op}, {op}, #32", "subs {left}, {left}, #1", "b.eq 9f",
             select!(),
-            // Publish the table base before computing the address. On a
-            // guard failure exactly the LEA has retired. Both saved flag
-            // operands stay untouched until the signed offset is available.
+            // Retire the LEA before the range check. When a direct link
+            // proved the predecessor compared this exact index register,
+            // its full value is still live in pa. The table stays mutable.
             "83: str {addr}, [{regs}, {d}, lsl #3]",
             "add {op}, {op}, #32", "sub {left}, {left}, #1",
-            "ldrb {s:w}, [{op}, #30]", "and {s:w}, {s:w}, #15",
-            "ldr {v}, [{regs}, {s}, lsl #3]",
+            "add {target}, {addr}, {pa}, lsl #2", "tbnz {s:w}, #2, 360f",
+            "ldrb {v:w}, [{op}, #30]", "and {v:w}, {v:w}, #15",
+            "ldr {v}, [{regs}, {v}, lsl #3]",
             "add {target}, {addr}, {v}, lsl #2",
-            "sub {tmp}, {target}, #16, lsl #12", "cmp {tmp}, {limit}", "b.hi 9f",
+            "360: sub {tmp}, {target}, #16, lsl #12", "cmp {tmp}, {limit}", "b.hi 9f",
             "tst {target}, #3", "b.ne 84f",
             "ldar {pa:w}, [{target}]", "b 85f",
             "84: ldr {pa:w}, [{target}]", "dmb ishld",
@@ -708,8 +709,18 @@ pub(super) unsafe fn run(
             "ldrb {d:w}, [{op}, #27]", "and {d:w}, {d:w}, #15",
             "add {pending}, {op}, #32", "add {v}, {pa}, {pb}", put!(),
             "add {stream}, {stream}, #4", "add {op}, {op}, #64",
-            "subs {left}, {left}, #2", "b.eq 9f",
+            "subs {left}, {left}, #2", "tbnz {s:w}, #1, 361f", "b.eq 9f",
             select!(),
+            // The ADD has retired. A failed spill must leave that result
+            // and its flags visible and resume at the unexecuted MOV.
+            "361: mov {target}, {v}", "tbz {s:w}, #0, 362f",
+            "ldrh {tok:w}, [{stream}]", "ubfx {s:w}, {tok:w}, #12, #4",
+            "ubfx {d:w}, {tok:w}, #8, #4", guard!(base),
+            "ldr {v}, [{regs}, {d}, lsl #3]", "tst {addr}, #7", "b.ne 363f",
+            "stlr {v}, [{addr}]", "b 364f",
+            "363: dmb ish", "str {v}, [{addr}]",
+            "364: add {op}, {op}, #32", "mov {left}, xzr",
+            "362: cbz {graph}, 119f", "b 365f",
             // DIV r32 uses the full EDX:EAX dividend. The quotient fits
             // iff EDX < divisor, which excludes zero too. DIV r64 needs
             // a zero high half for UDIV. On any miss leave both implicit
@@ -747,6 +758,9 @@ pub(super) unsafe fn run(
             graph = in(reg) graph,
             conditions = in(reg) links::SUB.as_ptr(),
             slot_shift = const BlockCache::SLOT_SHIFT,
+            relative_lea = const 41 | VARIANT,
+            cmp_imm = const K_CMPJ_RI,
+            cond_branch = const K_JCC,
             call_op = const K_CALL,
             call_reg = const K_CALL_R,
             edge_bits = const edges::BITS,

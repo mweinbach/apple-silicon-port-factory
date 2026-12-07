@@ -81,13 +81,19 @@ impl Edges {
 
     #[cfg(test)]
     pub(in crate::emu) fn cached(&self, tail: &FastOp, taken: bool) -> bool {
+        self.first_token(tail, taken).is_some()
+    }
+
+    #[cfg(test)]
+    pub(in crate::emu) fn first_token(&self, tail: &FastOp, taken: bool) -> Option<u16> {
         if self.generation == 0 {
-            return false;
+            return None;
         }
         let op = core::ptr::from_ref(tail).addr();
         let key =
             (u64::from(self.generation) << 33) | (u64::from(taken) << 32) | u64::from(op as u32);
-        self.rows[usize::from(taken) * BANK + ((op >> 5) & (BANK - 1))].get()[0] == key
+        let [tag, data] = self.rows[usize::from(taken) * BANK + ((op >> 5) & (BANK - 1))].get();
+        (tag == key).then_some((data >> 48) as u16)
     }
 }
 

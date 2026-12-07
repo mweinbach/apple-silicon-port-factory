@@ -260,7 +260,8 @@ macro_rules! follow {
             "lsl {d}, {pa}, {tmp}\nlsl {s}, {pb}, {tmp}\ncmn {d}, {s}\nb 106b\n",
             "111: tbnz {tok:w}, #5, 116f\ntbnz {tok:w}, #7, 303b\ntbnz {tok:w}, #4, 107b\n",
             "and {tmp}, {tok}, #15\nldr {target}, [{regs}, {tmp}, lsl #3]\n",
-            "ldr {tmp}, [{graph}, #40]\nmul {tmp}, {tmp}, {target}\n",
+            // A fused table jump also enters here with the actual target.
+            "365: ldr {tmp}, [{graph}, #40]\nmul {tmp}, {tmp}, {target}\n",
             "lsr {tmp}, {tmp}, #{slot_shift}\nmov {memo}, xzr\nb 113f\n",
             "133: ldr {tmp:w}, [{current}, #24]\nldr {target}, [{op}, #16]\n",
             // A zero hint becomes an out-of-range index.
@@ -291,6 +292,17 @@ macro_rules! follow {
             "sub {v}, {addr}, {v}\nlsr {v}, {v}, #5\n",
             "bfi {tmp}, {v}, #20, #18\nldrh {v:w}, [{stream}]\n",
             "bfi {tmp}, {tok}, #38, #5\nbfi {tmp}, {v}, #48, #16\n",
+            // Specialize only this proved edge, never the shared stream.
+            // A terminal relative table has a second op with a real index.
+            // CMPJ_RI saved the unmodified GPR and was the last operation
+            // before the branch. No intervening write can change the index.
+            "and {target:w}, {v:w}, #255\ncmp {target:w}, #{relative_lea}\nb.ne 366f\n",
+            "tbz {v:w}, #13, 366f\ncmp {tok:w}, #3\nb.lo 366f\n",
+            "ldrb {target:w}, [{op}, #24]\ncmp {target:w}, #{cond_branch}\nb.ne 366f\n",
+            "sub {target}, {op}, #32\ncmp {pending}, {target}\nb.ne 366f\n",
+            "ldurb {target:w}, [{op}, #-8]\ncmp {target:w}, #{cmp_imm}\nb.ne 366f\n",
+            "ldurb {target:w}, [{op}, #-5]\nldrb {v:w}, [{s}, #62]\ncmp {target:w}, {v:w}\n",
+            "b.ne 366f\norr {tmp}, {tmp}, #0x4000000000000000\n366:\n",
             "stp {key}, {tmp}, [{memo}]\n",
             // This path also serves uncacheable register transfers. Use
             // the actual terminator to distinguish calls from jumps.

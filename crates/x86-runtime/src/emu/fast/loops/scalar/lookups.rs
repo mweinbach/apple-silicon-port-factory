@@ -12,6 +12,26 @@ fn distinct<const N: usize>(regs: [u8; N]) -> bool {
         == N
 }
 
+// A relative table ending in JMP can pass the computed sum directly to
+// the link validator. Allow one ordinary qword spill before the jump.
+// Keep all original rows so a failed guard still has an exact resume IP.
+pub(super) fn relative_jump(ops: &[FastOp], rows: &mut [u16], jump: &FastOp) {
+    let spill = rows.last().is_some_and(|&row| row as u8 == 105);
+    let Some(i) = rows.len().checked_sub(3 + usize::from(spill)) else {
+        return;
+    };
+    if rows[i] as u8 == (41 | VARIANT)
+        && rows[i] >> 12 == 1
+        && ops[i + 2].r0 == jump.r0
+        // A cached predecessor may forward the index across this LEA.
+        && ops[i + 1].index != ops[i].r0
+    {
+        // Source bit 1 marks the terminal form. Bit 0 now means spill.
+        // Only the direct edge cache can set bit 2 (live compare input).
+        rows[i] = (rows[i] & 0x0fff) | ((2 + u16::from(spill)) << 12);
+    }
+}
+
 // Fuse only already encodable rows. The original token stream remains
 // available to track completed writes, including on a declined lookup.
 pub(super) fn fuse(ops: &[FastOp], rows: &mut [u16]) {
@@ -134,8 +154,8 @@ pub(super) fn fuse(ops: &[FastOp], rows: &mut [u16]) {
             unreachable!()
         };
         // Relative pointer table: LEA rB,[rip+disp]; MOVSXD rD,[rB+4*rI];
-        // ADD rD,rB. LEA's variant has a spare source nibble. Do not
-        // speculate a destination or consume the subsequent transfer.
+        // ADD rD,rB. The variant's source nibble is free. A later
+        // pass can also recognize a terminal transfer of this sum.
         if *row as u8 == (41 | VARIANT)
             && (load.kind, load.w, load.x, load.base, load.disp)
                 == (K_MOVSX_RM, 64, (2 << 6) | 32, base.r0, 0)
