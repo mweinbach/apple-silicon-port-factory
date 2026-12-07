@@ -516,3 +516,91 @@ fn packed_scalar_rows_keep_original_widths_and_aliased_bytes() {
         }
     }
 }
+
+fn node_loop(variant: u8, equal: bool) -> Vec<FastOp> {
+    assemble(|a| {
+        let mut top = a.create_label();
+        a.set_label(&mut top).unwrap();
+        match variant {
+            0 => {
+                a.mov(r8, qword_ptr(rdx - 3)).unwrap();
+                a.mov(rax, rdx).unwrap();
+                a.mov(rdx, r8).unwrap();
+                a.cmp(byte_ptr(r8 + 17), 0x87).unwrap();
+            }
+            1 => {
+                a.mov(rax, rdx).unwrap();
+                a.mov(rdx, qword_ptr(rdx - 3)).unwrap();
+                a.cmp(word_ptr(rdx + 17), 0x87).unwrap();
+            }
+            2 => {
+                a.mov(rcx, rdx).unwrap();
+                a.mov(r8, qword_ptr(rcx - 3)).unwrap();
+                a.mov(rdx, r8).unwrap();
+                a.cmp(dword_ptr(rdx + 17), 0x87).unwrap();
+            }
+            _ => {
+                a.mov(rdx, qword_ptr(rdx - 3)).unwrap();
+                a.cmp(qword_ptr(rdx + 17), 0x87).unwrap();
+            }
+        }
+        if equal { a.je(top) } else { a.jne(top) }.unwrap();
+    })
+}
+
+#[test]
+fn sentinel_chains_match_renamed_links_and_aliased_cycles() {
+    for variant in 0..4 {
+        for equal in [false, true] {
+            let ops = node_loop(variant, equal);
+            assert!(matches!(Kernel::compile(&ops), Some(Kernel::Nodes(_))));
+            for skew in 0..8 {
+                for cycle in [false, true] {
+                    let mut data = [0u8; 1024];
+                    let mut cpu = input();
+                    let base = data.as_mut_ptr() as u64;
+                    let at = |i: usize| 16 + 48 * i + skew;
+                    cpu.gpr[2] = base + at(0) as u64;
+                    for i in 0..18 {
+                        let dst = if cycle && i == 17 { 4 } else { i + 1 };
+                        let next = base + at(dst) as u64;
+                        data[at(i) - 3..at(i) + 5].copy_from_slice(&next.to_le_bytes());
+                        data[at(dst) + 17] = if (dst == 18) != equal { 0x87 } else { 0x86 };
+                    }
+                    for limit in [0, 1, 2, 9, 17, 18, 19, 36, 72] {
+                        let trips = compare(&ops, &cpu, limit, &mut data);
+                        assert_eq!(trips, if cycle { limit } else { limit.min(18) });
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn reject_stale_link_copies_and_markers_on_other_pointers() {
+    let ops = node_loop(0, true);
+    for variant in 0..7 {
+        let mut bad = ops.clone();
+        match variant {
+            0 => bad[0].index = 10,
+            1 => bad[1].r1 = 5,
+            2 => bad[2].r1 = 2,
+            3 => bad[2].w = 32,
+            4 => bad[3].base = 0,
+            5 => bad[3].index = 10,
+            _ => bad[1].r0 = 4,
+        }
+        assert!(Kernel::compile(&bad).is_none(), "variant {variant}");
+    }
+    let mut plans = Plans::default();
+    let id = plans.prepare(&ops, 41).unwrap();
+    let mut cpu = input();
+    cpu.gpr[2] = 0;
+    let mut actual = cpu.clone();
+    assert_eq!(
+        unsafe { plans.run(&mut actual, id, 41, ops.len(), 8192) },
+        0
+    );
+    same(&cpu, &actual);
+}

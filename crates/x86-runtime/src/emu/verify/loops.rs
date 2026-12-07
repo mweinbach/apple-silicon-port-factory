@@ -119,6 +119,59 @@ fn seed(sb: &mut Sandbox, insns: &[Instruction], rva: u32, trial: usize) -> Cpu 
     cpu
 }
 
+// Lay out a chain entirely in the sandbox. Recover the incoming pointer
+// from the x86 operands, independently of the optimized register mapping.
+// Generic execution still preflights every read and decides the trip count.
+fn seed_nodes(
+    sb: &mut Sandbox,
+    code: &[Instruction],
+    init: &mut Cpu,
+    trips: u32,
+    skew: u64,
+) -> Option<()> {
+    let [body @ .., cmp, branch] = code else {
+        return None;
+    };
+    let index = body
+        .iter()
+        .position(|ins| ins.op1_kind() == OpKind::Memory)?;
+    let load = &body[index];
+    let mut input = load.memory_base();
+    for op in body[..index].iter().rev() {
+        if op.op0_register() == input {
+            input = op.op1_register();
+        }
+    }
+    let bytes = cmp.memory_size().size();
+    if !matches!(bytes, 1 | 2 | 4 | 8)
+        || matches!(cmp.op1_kind(), OpKind::Register | OpKind::Memory)
+    {
+        return None;
+    }
+    let sentinel = unsafe { init.read_op(cmp, 1, (bytes * 8) as u32) };
+    let base = sb.base + 0x2000 + skew;
+    let ptr = |i: u32| base + u64::from(i) * 128;
+    let mut put = |addr: u64, slice: &[u8]| {
+        if !sb.contains(addr, slice.len() as u64) {
+            return None;
+        }
+        let off = (addr - sb.base) as usize;
+        sb.snapshot[off..off + slice.len()].copy_from_slice(slice);
+        Some(())
+    };
+    for i in 0..trips {
+        let link = ptr(i).wrapping_add(load.memory_displacement64());
+        let next = ptr(i + 1);
+        put(link, &next.to_le_bytes())?;
+        let marker = next.wrapping_add(cmp.memory_displacement64());
+        let flip = (i + 1 < trips) != (branch.mnemonic() == Mnemonic::Je);
+        let value = sentinel ^ u64::from(flip);
+        put(marker, &value.to_le_bytes()[..bytes])?;
+    }
+    init.set_reg(input, ptr(0));
+    Some(())
+}
+
 fn compare_loop(
     got: &Cpu,
     want: &Cpu,
@@ -199,6 +252,10 @@ pub(super) fn verify(
         'trial: for trial in 0..cfg.trials.max(1) {
             let limit = [1, 7, 17, 33][trial % 4];
             let mut init = seed(sb, &insns, rva, trial);
+            if name == "nodes" {
+                let length = [1, 4, 19, 33][trial % 4];
+                let _ = seed_nodes(sb, &insns, &mut init, length, (trial % 4) as u64);
+            }
             // A VEX write must also clear corresponding upper ZMM bits. Seed
             // the separate thread-local register bank for both executions.
             let initial_ext = seed_avx512(u64::from(rva), trial);

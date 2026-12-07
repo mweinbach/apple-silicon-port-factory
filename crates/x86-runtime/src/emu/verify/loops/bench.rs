@@ -60,6 +60,10 @@ fn prepare(sb: &mut Sandbox, code: &[Instruction], rva: u32, family: &str) -> Op
     let [body @ .., test, branch] = code else {
         return None;
     };
+    if family == "nodes" {
+        seed_nodes(sb, code, &mut init, TRIPS, 3)?;
+        return Some(init);
+    }
     if family == "chase" {
         // Lay out a chain of TRIPS distinct unaligned link fields. Recover
         // the invariant address term from the decoded operand, including

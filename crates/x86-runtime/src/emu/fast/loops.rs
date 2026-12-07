@@ -23,6 +23,7 @@ mod fold;
 mod hash;
 mod indexed;
 mod masks;
+mod nodes;
 mod packed;
 mod predicate;
 mod product;
@@ -91,6 +92,7 @@ static TRANSFER: Counter = Counter::new("transfer");
 static REDUCTION: Counter = Counter::new("reduction");
 static CHASE: Counter = Counter::new("chase");
 static REGISTERS: Counter = Counter::new("registers");
+static NODES: Counter = Counter::new("nodes");
 static MASKS: Counter = Counter::new("masks");
 static PREDICATE: Counter = Counter::new("predicate");
 static PRODUCT: Counter = Counter::new("product");
@@ -124,6 +126,7 @@ fn report() {
         REGION_OPS.load(Ordering::Relaxed)
     );
     for counter in [
+        &NODES,
         &MASKS,
         &PREDICATE,
         &PRODUCT,
@@ -186,6 +189,7 @@ enum Kernel {
     Reduction(stream::Reduction),
     Chase(stream::Chase),
     Registers(registers::Registers),
+    Nodes(nodes::Nodes),
     Masks(masks::Masks),
     Predicate(predicate::Predicate),
     Product(product::Product),
@@ -215,6 +219,7 @@ impl Kernel {
             .or_else(|| stream::Chase::compile(body, branch.x).map(Self::Chase))
             .or_else(|| transfer::Transfer::compile(body, branch.x).map(Self::Transfer))
             .or_else(|| registers::Registers::compile(body, branch.x).map(Self::Registers))
+            .or_else(|| nodes::Nodes::compile(body, branch.x).map(Self::Nodes))
             .or_else(|| masks::Masks::compile(body, branch.x).map(Self::Masks))
             .or_else(|| predicate::Predicate::compile(body, branch.x).map(Self::Predicate))
             .or_else(|| product::Product::compile(body, branch.x).map(Self::Product))
@@ -239,6 +244,7 @@ impl Kernel {
             Self::Reduction(_) => &REDUCTION,
             Self::Chase(_) => &CHASE,
             Self::Registers(_) => &REGISTERS,
+            Self::Nodes(_) => &NODES,
             Self::Masks(_) => &MASKS,
             Self::Predicate(_) => &PREDICATE,
             Self::Product(_) => &PRODUCT,
@@ -335,6 +341,7 @@ impl Plans {
             Kernel::Reduction(r) => unsafe { r.run(cpu, limit) },
             Kernel::Chase(c) => unsafe { c.run(cpu, limit) },
             Kernel::Registers(r) => r.run(cpu, limit),
+            Kernel::Nodes(k) => unsafe { k.run(cpu, limit) },
             Kernel::Masks(k) => unsafe { k.run(cpu, limit) },
             Kernel::Predicate(k) => unsafe { k.run(cpu, limit) },
             Kernel::Product(k) => unsafe { k.run(cpu, limit) },
