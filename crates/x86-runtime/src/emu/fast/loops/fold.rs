@@ -26,10 +26,35 @@ enum Op {
     Mul,
 }
 
+/// A predicate over an unsigned byte, followed by a bitwise transform.
+/// OR, AND and XOR with an immediate all reduce to (x & keep) ^ flip.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Mapping {
+    offset: u8,
+    limit: u16,
+    below: bool,
+    keep: u32,
+    flip: u32,
+}
+
+impl Mapping {
+    #[inline(always)]
+    fn apply(self, value: u64) -> u64 {
+        let key = (value as u8).wrapping_add(self.offset);
+        if (u16::from(key) < self.limit) == self.below {
+            u64::from((value as u32 & self.keep) ^ self.flip)
+        } else {
+            value
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Node {
     Input(u8),
-    Load(usize),
+    Load(usize, Option<Mapping>),
+    Offset(Id, u8),
+    Masked(Id, u32, u32),
     Constant(u64),
     Binary(Op, Id, Id),
 }
@@ -39,6 +64,7 @@ struct Formula {
     op: Op,
     factor: Factor,
     scale_after: bool,
+    mapping: Option<Mapping>,
 }
 
 struct Graph {
@@ -74,13 +100,19 @@ impl Graph {
             bits: Self::bits(load),
             width,
         };
-        for op in body {
-            if !writable(op.r0) || !matches!(op.w, 32 | 64) {
-                return None;
-            }
-            let v = graph.lower(op)?;
-            graph.current[op.r0 as usize] = v;
-            graph.written |= 1 << op.r0;
+        let mut ops = body.iter();
+        while let Some(op) = ops.next() {
+            let (dest, v) = if op.kind == K_ALU_RI && op.x == A_CMP {
+                let select = ops.next()?;
+                (select.r0, graph.select(op, select)?)
+            } else {
+                if !writable(op.r0) || !matches!(op.w, 32 | 64) {
+                    return None;
+                }
+                (op.r0, graph.lower(op)?)
+            };
+            graph.current[dest as usize] = v;
+            graph.written |= 1 << dest;
         }
         Some(graph)
     }
@@ -113,15 +145,94 @@ impl Graph {
         {
             return None;
         }
-        let id = self.push(Node::Load(self.loads));
+        let id = self.push(Node::Load(self.loads, None));
         self.loads += 1;
         Some(id)
+    }
+
+    // Consume the flag producer and its only user together. The indexed
+    // byte, its biased comparison key and both selection arms must all
+    // come from the *same* load. Reject a compare on a different input.
+    fn select(&mut self, test: &FastOp, select: &FastOp) -> Option<Id> {
+        if self.bits != 8
+            || test.w != 8
+            || test.imm > 255
+            || select.kind != K_CMOV_RR
+            || select.w != 32
+            || !writable(select.r0)
+        {
+            return None;
+        }
+        let key = self.read(test.r0)?;
+        let (raw, offset) = match self.nodes[key] {
+            Node::Offset(id, bias) => (id, bias),
+            Node::Load(_, None) => (key, 0),
+            _ => return None,
+        };
+        let Node::Load(index, None) = self.nodes[raw] else {
+            return None;
+        };
+        let dst = self.read(select.r0)?;
+        let src = self.read(select.r1)?;
+        let (changed, on_true) = if dst == raw {
+            (src, true)
+        } else if src == raw {
+            (dst, false)
+        } else {
+            return None;
+        };
+        let Node::Masked(input, keep, flip) = self.nodes[changed] else {
+            return None;
+        };
+        if input != raw || !matches!(select.x, 3 | 4 | 7 | 8) {
+            return None;
+        }
+        let mapping = Mapping {
+            offset,
+            limit: test.imm as u16 + u16::from(matches!(select.x, 7 | 8)),
+            below: on_true == matches!(select.x, 3 | 7),
+            keep,
+            flip,
+        };
+        Some(self.push(Node::Load(index, Some(mapping))))
     }
 
     fn lower(&mut self, op: &FastOp) -> Option<Id> {
         if matches!(op.kind, K_MOV_RM | K_MOVZX_RM) {
             // A 32-bit load defines a zero-extended 64-bit value as well.
             return self.load(op);
+        }
+        if self.bits == 8 && op.w == 32 {
+            match op.kind {
+                K_MOV_RR => {
+                    let id = self.read(op.r1)?;
+                    if matches!(self.nodes[id], Node::Load(..) | Node::Masked(..)) {
+                        return Some(id);
+                    }
+                }
+                K_LEA if op.index == RNONE => {
+                    let id = self.read(op.base)?;
+                    if !matches!(self.nodes[id], Node::Load(_, None)) {
+                        return None;
+                    }
+                    return Some(self.push(Node::Offset(id, op.disp as u8)));
+                }
+                K_ALU_RI => {
+                    let id = self.read(op.r0)?;
+                    if !matches!(self.nodes[id], Node::Load(_, None)) {
+                        return None;
+                    }
+                    let imm = op.imm as u32;
+                    let (keep, flip) = match op.x {
+                        A_AND => (imm, 0),
+                        A_OR => (!imm, imm),
+                        A_XOR => (u32::MAX, imm),
+                        _ => return None,
+                    };
+                    return Some(self.push(Node::Masked(id, keep, flip)));
+                }
+                _ => {}
+            }
         }
         if op.w != self.width {
             return None;
@@ -200,9 +311,9 @@ impl Graph {
         let Node::Binary(op @ (Op::Xor | Op::Add), a, b) = self.nodes[mix] else {
             return None;
         };
-        let rest = match (self.nodes[a], self.nodes[b]) {
-            (Node::Load(k), _) if k == load => b,
-            (_, Node::Load(k)) if k == load => a,
+        let (rest, mapping) = match (self.nodes[a], self.nodes[b]) {
+            (Node::Load(k, map), _) if k == load => (b, map),
+            (_, Node::Load(k, map)) if k == load => (a, map),
             _ => return None,
         };
         let (prev, factor) = if let Some((_, f)) = after {
@@ -216,6 +327,7 @@ impl Graph {
                 op,
                 factor,
                 scale_after: after.is_some(),
+                mapping,
             },
         ))
     }
@@ -323,8 +435,8 @@ impl Fold {
             cpu.rset(self.acc, self.width, next);
             self.stop.finish(cpu, self.step, n - 1);
         }
-        // None of these operations consume flags, refer to RIP, write memory,
-        // or change control flow. The final loads have not yet been issued.
+        // Every flag read is paired with its original comparison. There are no
+        // RIP references, writes or transfers. The final loads are still pending.
         for op in &self.tail {
             let fx = unsafe { exec(cpu, op) };
             debug_assert!(matches!(fx, Fx::Done));
@@ -337,6 +449,16 @@ impl Fold {
     unsafe fn fold<const W: u32>(&self, acc: u64, k: u64, start: u64, len: u32) -> u64 {
         let words = (0..len)
             .map(|i| unsafe { mem::load_acq(start as usize + i as usize * (W as usize / 8), W) });
+        if W == 8 {
+            if let Some(mapping) = self.formula.mapping {
+                return self.combine(acc, k, words.map(|v| mapping.apply(v)));
+            }
+        }
+        self.combine(acc, k, words)
+    }
+
+    #[inline(always)]
+    fn combine(&self, acc: u64, k: u64, words: impl Iterator<Item = u64>) -> u64 {
         match (self.formula.op, self.formula.scale_after) {
             (Op::Add, true) => words.fold(acc, |v, x| v.wrapping_add(x).wrapping_mul(k)),
             (Op::Add, false) => words.fold(acc, |v, x| v.wrapping_mul(k).wrapping_add(x)),

@@ -91,3 +91,73 @@ fn reject_data_dependency_changes_and_out_of_order_reads() {
     reordered[3].disp = 0;
     assert!(Kernel::compile(&reordered).is_none());
 }
+
+fn conditional_input(kind: usize, inverted: bool, inclusive: bool) -> Vec<FastOp> {
+    assemble(|a| {
+        let mut top = a.create_label();
+        a.set_label(&mut top).unwrap();
+        for offset in 0..2 {
+            a.movzx(r8d, byte_ptr(rcx + rdx + offset)).unwrap();
+            a.lea(r9d, ptr(r8 - 231)).unwrap();
+            a.mov(r10d, r8d).unwrap();
+            match kind {
+                0 => a.or(r10d, 0x6f8e9),
+                1 => a.and(r10d, 0x1a),
+                _ => a.xor(r10d, -87),
+            }
+            .unwrap();
+            a.cmp(r9b, if inclusive { 255 } else { 65 }).unwrap();
+            match (inverted, inclusive) {
+                (false, false) => a.cmovae(r10d, r8d),
+                (false, true) => a.cmova(r10d, r8d),
+                (true, false) => a.cmovb(r8d, r10d),
+                (true, true) => a.cmovbe(r8d, r10d),
+            }
+            .unwrap();
+            a.imul_3(rax, rax, 271).unwrap();
+            a.xor(rax, if inverted { r8 } else { r10 }).unwrap();
+        }
+        a.add(rdx, 2).unwrap();
+        a.cmp(rdx, 256).unwrap();
+        a.jne(top).unwrap();
+    })
+}
+
+#[test]
+fn mapped_fold_proves_both_arms_and_byte_wrap_before_combining() {
+    for kind in 0..3 {
+        for inverted in [false, true] {
+            for inclusive in [false, true] {
+                let ops = conditional_input(kind, inverted, inclusive);
+                assert!(matches!(Kernel::compile(&ops), Some(Kernel::Fold(_))));
+                let mut data: [u8; 256] = core::array::from_fn(|i| (i * 117 + 53) as u8);
+                let mut cpu = input();
+                cpu.gpr[1] = data.as_ptr() as u64;
+                cpu.gpr[2] = 0;
+                for cutoff in [1, 2, 3, 127, 128, 151] {
+                    compare(&ops, &cpu, cutoff, &mut data);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn mapped_fold_rejects_different_inputs_clobbered_flags_and_nonuniform_predicates() {
+    let ops = conditional_input(0, false, false);
+    for change in 0..9 {
+        let mut bad = ops.clone();
+        match change {
+            0 => bad[1].base = 12,
+            1 => bad[1].index = 9,
+            2 => bad[2].r1 = 9,
+            3 => bad[3].r0 = 12,
+            4 => bad[4].r0 = 10,
+            5 => bad[4].w = 32,
+            6 => bad[5].r1 = 1,
+            7 => bad[5].x = 13,
+            _ => bad[12].imm += 1,
+        }
+        assert!(Kernel::compile(&bad).is_none(), "change {change}");
+    }
+}
