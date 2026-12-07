@@ -1,15 +1,15 @@
-//! Reuse a proved direct branch while the decoded graph is unchanged.
+//! Reuse a proved branch destination while the decoded graph is unchanged.
 //!
-//! A record is local to one thread and one arm of one decoded terminator.
-//! Only the normal link validator can publish it. The key contains the
-//! location of the terminator, the arm and a nonzero generation. The low
-//! 32 address bits distinguish every operation in this one fixed arena.
-//! No pointer, host branch destination or guest data is cached.
+//! Both key spaces use the same thread-local allocation. A direct key
+//! holds generation[47:33], arm[32] and the low 32 address bits of a
+//! terminator in the fixed arena. An indirect key holds a nonzero
+//! generation[62:48] and the entire guest IP[47:0]. Wider IPs bypass it.
+//! Only the link validator publishes a proof. Keys name no host code.
 //!
 //! Decoding, epoch changes, index resets and plan publication invalidate
-//! the graph before it can run again. Updating a slot *hint* in a burst
-//! cannot change the actual branch or its proved destination. An indirect
-//! jump still has to resolve its live target every time.
+//! both kinds of proof. Indirect branches always resolve the current
+//! target first, even for a hit. Only the direct form may specialize a
+//! selector for the predecessor's live registers.
 use super::*;
 use core::cell::Cell;
 
@@ -18,6 +18,8 @@ use core::cell::Cell;
 pub(super) const BITS: usize = if cfg!(target_os = "ios") { 10 } else { 12 };
 const BANK: usize = 1 << BITS;
 type Record = Cell<[u64; 2]>;
+// Keep the two key spaces disjoint, even across older generations.
+const MAX_GENERATION: u32 = (1 << 15) - 1;
 
 #[derive(Default)]
 pub(in crate::emu) struct Edges {
@@ -42,7 +44,7 @@ impl Edges {
         if self.generation == 0 {
             return;
         }
-        if self.generation == u32::MAX >> 1 {
+        if self.generation == MAX_GENERATION {
             for row in &mut self.rows {
                 *row.get_mut() = [0; 2];
             }
@@ -77,6 +79,16 @@ impl Edges {
             },
             key: generation | ((i as u64) << 32),
         })
+    }
+
+    #[cfg(test)]
+    pub(in crate::emu) fn indirect_token(&self, ip: u64) -> Option<u16> {
+        if self.generation == 0 || ip >> 48 != 0 {
+            return None;
+        }
+        let slot = (ip ^ (ip >> 12)) as usize & (2 * BANK - 1);
+        let [key, data] = self.rows[slot].get();
+        (key == (u64::from(self.generation) << 48) | ip).then_some((data >> 48) as u16)
     }
 
     #[cfg(test)]
@@ -115,7 +127,7 @@ mod tests {
         for i in [0, BANK - 1, BANK, 2 * BANK - 1] {
             edges.rows[i].set([1 << 33, u64::MAX]);
         }
-        edges.generation = u32::MAX >> 1;
+        edges.generation = MAX_GENERATION;
         edges.invalidate();
         assert_eq!(edges.generation, 1);
         assert!(edges.rows.iter().all(|row| row.get() == [0; 2]));

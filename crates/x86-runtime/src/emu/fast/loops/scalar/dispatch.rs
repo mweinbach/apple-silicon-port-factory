@@ -217,6 +217,9 @@ macro_rules! guard {
     (vector) => {
         "sub {tmp}, {addr}, #16, lsl #12\nsub {v}, {limit}, #8\ncmp {tmp}, {v}\nb.hi 9f\n"
     };
+    (transfer) => {
+        "sub {tmp}, {addr}, #16, lsl #12\ncmp {tmp}, {limit}\nb.hi 119f\n"
+    };
     (range) => {
         "sub {tmp}, {addr}, #16, lsl #12\ncmp {tmp}, {limit}\nb.hi 9f\n"
     };
@@ -423,6 +426,7 @@ macro_rules! memory_rhs {
 }
 
 pub(super) mod frames;
+mod indirect;
 pub(super) mod pairs;
 mod streams;
 mod updates;
@@ -451,6 +455,7 @@ pub(super) unsafe fn run(
 ) -> (usize, u16) {
     debug_assert!((1..BLK_MAX_INSNS).contains(&n));
     let mut left = n;
+    let target: u64;
     let mut written = u64::from(flags.partial) << 16;
     // SAFETY: every row fits within its 32-instruction alignment.
     // Scalar accesses guard eight bytes, XMM transfers guard sixteen.
@@ -681,9 +686,13 @@ pub(super) unsafe fn run(
             "subs {s:w}, {s:w}, #1", "b.ne 66b",
             "65: ldar {v}, [{addr}]",
             "add {addr}, {addr}, #8", put!(),
+            // A following RET can use this RSP without a register-file
+            // reload. Any other tail keeps the normal validation path.
             "62: str {addr}, [{regs}, #32]",
-            "add {op}, {op}, #32", "subs {left}, {left}, #1", "b.eq 9f",
-            select!(),
+            "ldrh {tok:w}, [{stream}], #2", "add {op}, {op}, #32", "subs {left}, {left}, #1", "b.ne 379f",
+            "cmp {tok:w}, #15, lsl #12", "b.ne 117f", "cbz {graph}, 119f", "b 316f",
+            "379:",
+            select!(ready),
             // IMUL reg,reg or reg,reg,imm. Keep the low result and
             // compare the full signed product with its sign extension.
             // Override CF/OF together, preserving any earlier ZF override.
@@ -788,7 +797,9 @@ pub(super) unsafe fn run(
             cond_branch = const K_JCC,
             call_op = const K_CALL,
             call_reg = const K_CALL_R,
+            call_mem = const K_CALL_M,
             edge_bits = const edges::BITS,
+            edge_width = const edges::BITS + 1,
             current = inout(reg) cursor.entry,
             budget = inout(reg) cursor.budget,
             links = inout(reg) cursor.links,
@@ -801,12 +812,17 @@ pub(super) unsafe fn run(
             limit = in(reg) (1u64 << 47) - 0x10000 - 8,
             pending = inout(reg) flags.tagged, pa = inout(reg) flags.lhs, pb = inout(reg) flags.rhs,
             written = inout(reg) written,
-            table = out(reg) _, target = out(reg) _, tok = out(reg) _,
+            table = out(reg) _, target = out(reg) target, tok = out(reg) _,
             d = out(reg) _, s = out(reg) _, tmp = out(reg) _,
             v = out(reg) _, addr = out(reg) _,
             memo = out(reg) _, key = out(reg) _,
             options(nostack),
         );
+    }
+    if left >= BLK_MAX_INSNS {
+        // left carries the consumed-transfer marker or the guarded RSP.
+        cursor.loaded_target = Some(target);
+        left = 0;
     }
     flags.partial = (written >> 16) as u16;
     (left, written as u16)

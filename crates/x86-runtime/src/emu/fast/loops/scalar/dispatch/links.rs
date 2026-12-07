@@ -1,4 +1,4 @@
-//! Conditional and direct transfers inside the signed dispatch table.
+//! Conditional and unconditional transfers inside the signed dispatch table.
 //! The final, unexecuted token in a complete block describes its tail.
 //! The token names a condition only when the prefix proves which saved
 //! operands are live. No branch is charged until the next prefix passes
@@ -7,8 +7,23 @@
 use super::*;
 
 pub(in super::super) fn tail(prefix: &[FastOp], branch: &FastOp) -> u16 {
-    // Direct jumps and calls each have their own top nibble. All
-    // condition codes and register transfers are below 0xd000.
+    // Direct jumps, calls and returns have distinct top nibbles.
+    // Indirect and partial-flag transfers share the 0xc000 range.
+    // Memory transfers use bits 10 (call), 9 (memory), 8 (absolute).
+    // Keep segment overrides and 32-bit address forms on faddr.
+    if matches!(branch.kind, K_CALL_M | K_JMP_M) {
+        let operand = if branch.base < RNONE && branch.index <= RNONE {
+            u16::from(branch.base)
+        } else if branch.base == RNONE && branch.index == RNONE {
+            1 << 8
+        } else {
+            return 0;
+        };
+        return 0xc200 | (u16::from(branch.kind == K_CALL_M) << 10) | operand;
+    }
+    if branch.kind == K_RET {
+        return 0xf000;
+    }
     if branch.kind == K_CALL {
         return 0xe000;
     }
@@ -160,6 +175,8 @@ pub(in super::super) struct Cursor {
     pub entry: *const BlkEntry,
     pub budget: u32,
     pub links: u32,
+    /// A consumed memory operand whose successor failed a later check.
+    pub loaded_target: Option<u64>,
 }
 
 const _: () = {
@@ -252,7 +269,7 @@ macro_rules! follow {
             links::cached!(64),
             branch_table!(branch_exits),
             // A warm direct call still guards and writes a new stack slot.
-            "303: ",
+            "303: tbnz {tok:w}, #12, 305f\n",
             links::cached!(64, links::push_return!("{tok:w}")),
             "132: tbnz {key}, #32, 133f\nldr {tmp:w}, [{current}, #28]\nldr {target}, [{op}]\n",
             "ldrb {d:w}, [{op}, #25]\nadd {target}, {target}, {d}\nb 112f\n",
@@ -260,10 +277,8 @@ macro_rules! follow {
             "ubfx {tmp}, {tok}, #11, #3\nlsl {tmp}, {tmp}, #3\n",
             "lsl {d}, {pa}, {tmp}\nlsl {s}, {pb}, {tmp}\ncmn {d}, {s}\nb 106b\n",
             "111: tbnz {tok:w}, #5, 116f\n",
-            "and {tmp}, {tok}, #15\nldr {target}, [{regs}, {tmp}, lsl #3]\n",
-            // A fused table jump also enters here with the actual target.
-            "365: ldr {tmp}, [{graph}, #40]\nmul {tmp}, {tmp}, {target}\n",
-            "lsr {tmp}, {tmp}, #{slot_shift}\nmov {memo}, xzr\nb 113f\n",
+            self::indirect::read_target!(),
+            self::indirect::lookup!(),
             "133: ldr {tmp:w}, [{current}, #24]\nldr {target}, [{op}, #16]\n",
             // A zero hint becomes an out-of-range index.
             "112: sub {tmp:w}, {tmp:w}, #1\n113: ldr {v:w}, [{graph}, #24]\n",
@@ -293,6 +308,9 @@ macro_rules! follow {
             "sub {v}, {addr}, {v}\nlsr {v}, {v}, #5\n",
             "bfi {tmp}, {v}, #20, #18\nldrh {v:w}, [{stream}]\n",
             "bfi {tmp}, {tok}, #38, #5\nbfi {tmp}, {v}, #48, #16\n",
+            // An indirect proof is destination-only. Its first selector
+            // must work for every caller, including a jump or return.
+            "lsr {v}, {key}, #48\ncbnz {v}, 366f\nlsr {v}, {tmp}, #48\n",
             // Specialize only this proved edge, never the shared stream.
             // A direct call passes its newly pushed RSP in memo. Set
             // bit 1 of the cached SETUP selector only on that edge.
@@ -310,10 +328,12 @@ macro_rules! follow {
             "ldurb {target:w}, [{op}, #-5]\nldrb {v:w}, [{s}, #62]\ncmp {target:w}, {v:w}\n",
             "b.ne 366f\norr {tmp}, {tmp}, #0x4000000000000000\n366:\n",
             "stp {key}, {tmp}, [{memo}]\n",
-            // This path also serves uncacheable register transfers. Use
-            // the actual terminator to distinguish calls from jumps.
-            "134: ldrb {v:w}, [{op}, #24]\ncmp {v:w}, #{call_op}\n",
-            "ccmp {v:w}, #{call_reg}, #4, ne\n",
+            // The stack operation belongs to the current terminator.
+            "134: cmp {left}, #32\nb.ls 309f\n",
+            self::indirect::pop_return!(),
+            "b 304f\n",
+            "309: ldrb {v:w}, [{op}, #24]\ncmp {v:w}, #{call_op}\n",
+            "ccmp {v:w}, #{call_reg}, #4, ne\nccmp {v:w}, #{call_mem}, #4, ne\n",
             "b.ne 304f\n",
             links::push_return!("{v:w}"),
             "304: mov {op}, {s}\nmov {left}, {tok}\nmov {current}, {addr}\n",

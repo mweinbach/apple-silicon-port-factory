@@ -213,6 +213,10 @@ fn scalar_transfer_reads_each_memory_target_once_before_any_push() {
                         );
                         assert!(matches!(p.exit, fast::Fx::Done));
                     }
+                    assert_eq!(
+                        p.table_chains,
+                        u32::from(track == 0 && matches!(state, 0 | 4))
+                    );
                     let pushed = call && !missed;
                     assert_eq!(cpu.gpr[4], if pushed { operand } else { operand + 8 });
                     assert_eq!(
@@ -235,6 +239,131 @@ fn scalar_transfer_reads_each_memory_target_once_before_any_push() {
                     assert_eq!((p.steps, p.done, p.chains), (1, 1, 0));
                     assert!(matches!(p.exit, fast::Fx::Done));
                     assert_eq!(bytes, old);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn indirect_hits_check_the_whole_target_and_apply_only_this_transfers_stack_effects() {
+    let head = guest(|a| {
+        a.cmp(rax, 1).unwrap();
+        a.call(r11).unwrap();
+        a.cmp(rax, 1).unwrap();
+        a.jmp(r11).unwrap();
+        a.cmp(rax, 1).unwrap();
+        a.ret().unwrap();
+        a.push(rbp).unwrap();
+        a.mov(rbp, rsp).unwrap();
+        a.jmp(r10).unwrap();
+    });
+    let (mut bc, ips, epoch) = stamp::<4>(head);
+    let slots = ips.map(BlockCache::slot);
+    let target = ips[3];
+    let first = bc.index[slots[3]].off as usize;
+    let setup = bc.arm_tokens[first];
+    assert_eq!(setup as u8, 24 | 128);
+    bc.scalar_edges.publish(bc.index[slots[0]].burst_tag);
+
+    // A call may forward its new stack pointer to the frame setup. A
+    // jump or return to that very same destination must use its own RSP.
+    for source in [0, 1, 2, 0, 2, 1] {
+        let mut stack = [0x78u64; 16];
+        let mut cpu = Cpu::new_zeroed();
+        cpu.jx.lb_on = 0;
+        let top = stack.as_mut_ptr() as u64 + 64;
+        stack[8] = target;
+        cpu.rip = ips[source];
+        cpu.gpr[4] = top;
+        cpu.gpr[5] = 0x1234;
+        cpu.gpr[10] = 42;
+        cpu.gpr[11] = target;
+        let p = unsafe { scalar::run_chain(&mut cpu, &bc, slots[source], epoch, 5) };
+        let saved = 6 + source;
+        let frame = top - 16 + 8 * source as u64;
+        assert_eq!(
+            (p.slot, p.steps, p.done, p.table_chains),
+            (slots[3], 4, 2, 1)
+        );
+        assert_eq!((cpu.gpr[4], cpu.gpr[5]), (frame, frame));
+        assert_eq!(stack[saved], 0x1234);
+        if source == 0 {
+            assert_eq!(stack[7], ips[1]);
+        }
+        assert_eq!(bc.scalar_edges.indirect_token(target), Some(setup));
+        assert_eq!(bc.arm_tokens[first], setup);
+        assert!(cpu.cf);
+    }
+
+    // Same hash bucket, then the same low 48 bits. Neither address
+    // names a stamped block. A consumed RET has to expose the new IP.
+    for wrong in [target ^ (1 << 28), target | (1 << 48), target | (1 << 63)] {
+        let mut stack = [wrong; 4];
+        let mut cpu = Cpu::new_zeroed();
+        cpu.jx.lb_on = 0;
+        cpu.rip = ips[2];
+        let top = stack.as_mut_ptr() as u64;
+        cpu.gpr[4] = top;
+        let p = unsafe { scalar::run_chain(&mut cpu, &bc, slots[2], epoch, 5) };
+        assert_eq!((p.slot, p.steps, p.done, p.chains), (slots[2], 2, 2, 0));
+        assert_eq!((cpu.rip, cpu.gpr[4]), (wrong, top + 8));
+        assert_eq!(bc.scalar_edges.indirect_token(wrong), None);
+        assert_eq!(bc.scalar_edges.indirect_token(target), Some(setup));
+    }
+    bc.scalar_edges.invalidate();
+    assert_eq!(bc.scalar_edges.indirect_token(target), None);
+}
+
+#[test]
+fn pop_return_and_resolved_indirect_loads_keep_exact_budget_and_resume_state() {
+    let head = guest(|a| {
+        a.pop(rbp).unwrap();
+        a.ret_1(16).unwrap();
+        a.cmp(rax, 7).unwrap();
+        a.jmp(qword_ptr(rsi)).unwrap();
+        a.mov(r9d, 5).unwrap();
+        a.jmp(r10).unwrap();
+        a.mov(r9d, 6).unwrap();
+        a.jmp(r10).unwrap();
+    });
+    let (mut bc, ips, epoch) = stamp::<4>(head);
+    let slots = ips.map(BlockCache::slot);
+    let off = bc.index[slots[1]].off as usize;
+    let mut stack = [0x98u8; 144];
+    let align = stack.as_mut_ptr().align_offset(8);
+    let bytes = &mut stack[align..];
+    let base = bytes.as_mut_ptr() as u64;
+    // Model a resolved RIP-relative address in writable storage.
+    bc.ops[off + 1].base = fast::RNONE;
+    bc.ops[off + 1].disp = (base + 9) as i64;
+    scalar::prepare(&bc.ops, &mut bc.arm_tokens, off, 2).unwrap();
+    for source in [0, 1] {
+        for track in [0, 1] {
+            for skew in 0..8 {
+                let mut cpu = Cpu::new_zeroed();
+                cpu.jx.lb_on = track;
+                cpu.rip = ips[source];
+                cpu.gpr[4] = base + 48 + skew;
+                cpu.gpr[10] = 42;
+                cpu.last_bits.fill(8);
+                let at = if source == 0 { 56 + skew as usize } else { 9 };
+                for dest in [2, 3, 2] {
+                    bytes[at..at + 8].copy_from_slice(&ips[dest].to_le_bytes());
+                    let mut order = ips;
+                    order.swap(0, source);
+                    compare_cuts(&mut bc, order, epoch, &cpu, bytes, 6);
+                    if source != 0 || skew == 0 {
+                        let mut actual = cpu.clone();
+                        let p =
+                            unsafe { scalar::run_chain(&mut actual, &bc, slots[source], epoch, 5) };
+                        assert_eq!(
+                            (p.slot, p.steps, p.table_chains),
+                            (slots[dest], 3, u32::from(track == 0))
+                        );
+                        assert_eq!(actual.gpr[9], dest as u64 + 3);
+                        assert_eq!(actual.gpr[4], cpu.gpr[4] + if source == 0 { 32 } else { 0 });
+                    }
                 }
             }
         }

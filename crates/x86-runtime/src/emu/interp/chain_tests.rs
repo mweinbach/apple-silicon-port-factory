@@ -472,7 +472,7 @@ fn scalar_calls_link_both_edges_and_guard_the_original_stack_access() {
                 if change == 0 {
                     assert_eq!(
                         (r.slot, r.steps, r.chains, r.table_chains),
-                        (after, 5, 2, 1)
+                        (after, 5, 2, 2)
                     );
                     assert_eq!(
                         (cpu.gpr[4], cpu.gpr[8], cpu.gpr[9]),
@@ -539,7 +539,7 @@ fn warmed_calls_guard_each_new_stack_and_the_live_budget_before_writing() {
             let want = match budget {
                 2 | 3 => (call, 1, 0, 0, stack_top),
                 4 | 5 => (callee, 3, 1, 1, stack_top - 8),
-                _ => (after, 5, 2, 1, stack_top + 16),
+                _ => (after, 5, 2, 2, stack_top + 16),
             };
             assert_eq!(actual, want, "skew={skew} budget={budget}");
             assert_eq!(stack, expected);

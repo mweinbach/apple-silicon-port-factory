@@ -62,6 +62,7 @@ pub(in crate::emu) unsafe fn run_chain(
         let mut ops = unsafe { cache.ops.as_ptr().add(entry.off as usize) };
         // A stamped JMP or Jcc can be an entire block. Carry the saved
         // flag producer through it without dispatching an empty prefix.
+        let mut loaded = None;
         let done = if entry.len == 1 {
             0
         } else {
@@ -74,9 +75,11 @@ pub(in crate::emu) unsafe fn run_chain(
                 entry,
                 budget,
                 links,
+                loaded_target: None,
             };
             let progress =
                 unsafe { dispatch::run(cpu, ops, tokens, n, &mut flags, graph, &mut cursor) };
+            loaded = cursor.loaded_target;
             if cursor.links != links {
                 #[cfg(test)]
                 {
@@ -111,6 +114,7 @@ pub(in crate::emu) unsafe fn run_chain(
         // A memory call can alias its own return slot. Prove that slot
         // before consuming the target, but leave it untouched until the
         // destination has also been validated.
+        debug_assert!(loaded.is_none() || matches!(branch.kind, K_RET | K_JMP_M | K_CALL_M));
         let call = matches!(branch.kind, K_CALL | K_CALL_R | K_CALL_M);
         let new_rsp = cpu.gpr[4].wrapping_sub(8);
         if call && !is_valid_guest_range(new_rsp, 8) {
@@ -128,13 +132,16 @@ pub(in crate::emu) unsafe fn run_chain(
                 if !is_valid_guest_range(addr, 8) {
                     break done;
                 }
-                (unsafe { mem::load_acq(addr as usize, 64) }, 0)
+                (
+                    loaded.unwrap_or_else(|| unsafe { mem::load_acq(addr as usize, 64) }),
+                    0,
+                )
             }
             K_RET if is_valid_guest_range(cpu.gpr[4], 8) => {
                 // The callee can overwrite the saved return address. Use
                 // the real stack value, including for an unaligned frame.
                 let rsp = cpu.gpr[4];
-                let ip = unsafe { mem::load_acq(rsp as usize, 64) };
+                let ip = loaded.unwrap_or_else(|| unsafe { mem::load_acq(rsp as usize, 64) });
                 cpu.gpr[4] = rsp.wrapping_add(8 + branch.imm);
                 cpu.rip = ip;
                 (ip, 0)
