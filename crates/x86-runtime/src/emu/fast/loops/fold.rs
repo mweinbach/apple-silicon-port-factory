@@ -528,12 +528,20 @@ impl Fold {
         let addresses = (0..len).map(|i| (start + u64::from(i) * self.stride) as usize);
         // Most arithmetic folds use the natural element stride. A field
         // in a packed record may be misaligned on every iteration.
-        if W > 8 && self.stride & mask == 0 && start & mask != 0 {
-            return self.combine(
-                acc,
-                k,
-                addresses.map(|p| unsafe { mem::load_acq_misaligned(p, W) }),
-            );
+        if W > 8 && self.stride & mask == 0 {
+            if start & mask == 0 {
+                return self.combine(
+                    acc,
+                    k,
+                    addresses.map(|p| unsafe { mem::load_acq_aligned(p, W) }),
+                );
+            } else {
+                return self.combine(
+                    acc,
+                    k,
+                    addresses.map(|p| unsafe { mem::load_acq_misaligned(p, W) }),
+                );
+            }
         }
         let words = addresses.map(|p| unsafe { mem::load_acq(p, W) });
         if W == 8 {
