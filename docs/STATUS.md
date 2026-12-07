@@ -100,6 +100,15 @@ backend and interpreter paths have separate controls. The default AOT builder re
 emission buffers and streams parallel results in guest order. VEX lane stores preserve
 the full source register across both compiled execution paths.
 
+In light-budget mode, optimizing AOT can convert consecutive comparisons
+with a shared exit to ARM64 CCMP. The verifier reports early exits and
+fallthroughs separately and checks both independently callable entries.
+
+On ARM64, the opt-in [interpreter optimizer](INTERPRETER_LOOPS.md) recognizes loops,
+short control-flow regions and integer or vector sequences. It runs fixed handlers
+without allocating executable memory. The benchmarks separate selected loops from
+whole compression library calls. Frame timing and physical iOS measurements remain open.
+
 The A64 emitter-match test re-emits the registered cases and checks each word against the
 committed matches and Arm form. The optional assembler check also compares operands with
 Clang. [Catalog and reproduction commands](DIAGNOSTICS.md#check-the-a64-words-emitted-by-the-jit)

@@ -2,12 +2,14 @@
 
 Rust decodes the guest program and emits native AArch64. This compiler works on groups of
 decoded x86 instructions before emission, then arranges the generated blocks for direct
-execution. A small ARM64 kernel can also execute register-only sequences when the runtime falls
-back to the interpreter.
+execution. The [interpreter optimizer](INTERPRETER_LOOPS.md) can also execute whole loops
+and sequences of integer or vector operations using code already present in the application.
+See the [performance checkpoint](INTERPRETER_LOOPS.md#performance-checkpoint) for
+comparisons with the JIT across isolated loops and library workloads.
 
 ## Try it
 
-The three experimental settings default to zero. Use the same compiler settings to prewarm
+The experimental settings below default to zero. Use the same compiler settings to prewarm
 and run. Start a fresh process when changing a setting. A new compiler or a change to either
 code-generation setting requires a matching AOT cache.
 
@@ -19,6 +21,7 @@ code-generation setting requires a matching AOT cache.
 | `PORT_JIT_OPT=4` | NEON permutations and indexed vector memory operands |
 | `PORT_JIT_OPT=8` | Compact addressing for the indirect branch cache |
 | `PORT_INTERP_ARM64=1` | Static assembly for eligible FastOp prefixes, independent of the compiled cache |
+| `PORT_INTERP_LOOPS=1` | [Specialize interpreter loops and straight-line prefixes](INTERPRETER_LOOPS.md) without emitting code |
 
 Add the backend bits to combine them. Both live JIT and AOT use the selected backend.
 For the first game comparison, use `13` to include atomics, SIMD and the indirect cache.
@@ -40,7 +43,7 @@ For your own game, choose a private cache directory and a legally owned executab
 Use the normal manifest and game directory instead of `--pe` when the game requires them.
 
 ```sh
-export PORT_AOT=1 PORT_AOT_OPT=1 PORT_JIT_OPT=13 PORT_INTERP_ARM64=0
+export PORT_AOT=1 PORT_AOT_OPT=1 PORT_JIT_OPT=13 PORT_INTERP_ARM64=0 PORT_INTERP_LOOPS=0
 export PORT_AOT_DIR="$PWD/out/experimental-aot"
 runner="${CARGO_TARGET_DIR:-target}/aarch64-apple-darwin/release/port-runner"
 "$runner" --pe /path/to/Game.exe --prewarm-aot
@@ -49,8 +52,53 @@ PORT_AOT_VERIFY=1 PORT_AOT_STRICT=report "$runner" --pe /path/to/Game.exe
 
 Full verification and reporting add overhead. Collect performance measurements in separate
 runs with the same code-generation settings. Use a different cache directory for the control
-and set all three experimental settings to zero. Measure `PORT_INTERP_ARM64=1` separately
-on workloads with substantial interpreter use.
+and set `PORT_AOT_OPT`, `PORT_JIT_OPT` and both interpreter settings to zero. Measure the two interpreter settings
+independently on workloads with substantial interpreter use.
+
+## Build a signed macOS runner and train it on missed entries
+
+The [private runner builder](../tools/perf/build_static_runner.py) emits ARM64 object
+files and links their code into the macOS executable. The resulting runner contains
+translated code from the supplied images. Keep it, the objects, caches and logs
+private. Choose a build directory outside the guest install.
+
+```sh
+python3 -B tools/perf/build_static_runner.py /path/to/Game.exe --threads 8
+```
+
+The builder prints the exact launch command, including a private `PORT_AOT_DIR`.
+Use it for an ordinary run that exercises the code you care about. Static misses
+can execute in the interpreter and produce module-relative entry points in
+`training-cache/callbacks`. Strict reporting can single-step through misses,
+so collect the training run separately from the audit. To build again, pass
+the training cache from the printed command. Repeat `--replay-from` to combine
+multiple runs of the same images.
+
+```sh
+python3 -B tools/perf/build_static_runner.py /path/to/Game.exe --threads 8 \
+  --replay-from /path/to/training-cache
+python3 -B tools/perf/verify_static_replay.py --rounds 6
+python3 -B tools/perf/verify_static_routes.py
+```
+
+The builder checks the typed callback manifests, enables `PORT_AOT_REPLAY_REPORT=1`
+and compares each requested entry with the entries actually emitted. A malformed
+or stale manifest, a missing module or a missing entry stops the build before linking.
+This checks coverage of the supplied roots. A different run can still reach new code.
+Check the runtime instruction counters for that run. The
+[replay test](../tools/perf/verify_static_replay.py) exercises a computed jump and
+rejects a changed executable. The [route test](../tools/perf/verify_static_routes.py)
+changes a guest call target and separately installs an unrelated hook.
+
+For large linked images, `--exe-base 0x8140000000` requests a specific guest address
+and packs eligible dependencies above it. The underlying loader option is
+`--static-exe-base` with `--emit-static-o` and `--static-platform macos`.
+The address must be 64 KiB aligned, at least 4 GiB and below 128 TiB. Moving an
+image requires dynamic-base and large-address-aware flags and a nonempty set of
+supported DIR64 fixups. The loader reserves the recorded ranges before mapping.
+An unavailable address cannot silently substitute a different base for linked code.
+The macOS tests exercise signed code placement and replay. Physical iOS execution
+needs its own verification.
 
 ## Implementation plan and current scope
 
@@ -61,13 +109,49 @@ on workloads with substantial interpreter use.
    blocks, 32 instruction slots and 12 cloned successor slots. The cost check keeps most
    backedges shared. A short conditional tail may close a simplified loop at its header.
 
-   The pass tracks 32- and 64-bit register constants, removes overwritten definitions when
-   the flags are dead and resolves proven forward conditions. Memory accesses, calls,
-   partial writes, carry consumers and stack-pointer writes fence simplification. Interior
-   jumps keep their guest IP and instruction count. Every original eligible entry is still
-   compiled separately. Hook changes invalidate dependent regions and revalidation can
-   restore them. Full and light budget modes preserve the charge and resume point of the
-   original blocks.
+   The pass tracks [known bits and register copies](../crates/x86-runtime/src/emu/jit/region/facts.rs)
+   through 32- and 64-bit operations, including extension, address arithmetic, constant
+   shifts and byte swaps. Low-byte and word comparisons can use those facts. For
+   addition, lower and upper bounds on the operands bound each carry. A forward
+   conditional can become a direct jump when every permitted value selects the same
+   edge. The pass checks CMP, TEST, arithmetic, logical operations and immediate
+   shifts. For example, incrementing a zero-extended byte in a 32-bit register
+   cannot yield zero. INC and DEC preserve carry, so a carry-only condition may
+   use an earlier comparison. A condition that also reads the new zero flag
+   needs a single producer that supplies both. The optimizer declines to infer
+   overflow after a shift of more than one bit. An arithmetic result can still
+   be live when its flags are dead. Each join repeats the analysis in the new
+   entry context. Short dynamic comparison tails, including a load or copy that
+   feeds the comparison, can share register state and keep both exits.
+
+   Either block can contain guarded MOV loads and stores or integer arithmetic with
+   a memory source. A memory comparison may join as the only operation before its
+   dynamic branch. Each access stays at its guest instruction. A successful read
+   gets a fresh value even after a store to the same address. Known register bits
+   can survive the access. No earlier definition visible to a guard can disappear.
+   Range checks and stack aliases restart at original block boundaries. The emitter
+   retains flags and ABI argument widths published at those boundaries, including
+   when the successful path later overwrites them. A side exit resumes at the failed
+   operation and refunds only the unexecuted part of the original instruction charge.
+   The optimizer accounts for stores made before a conditional transfer, including
+   parity stored by a comparison and the carry saved before INC or DEC. It postpones
+   eliminating these stores until the last possible guard is known. Calls, partial
+   writes, carry consumers and stack-pointer writes fence simplification. A fixed
+   64-bit stack adjustment can stay inside a region at its original instruction.
+   Interior jumps keep their guest IP and instruction count. Every original eligible
+   entry is compiled separately.
+   Hook changes invalidate dependent regions and revalidation can restore them. Full
+   and light budget modes preserve the charge and resume point of the original blocks.
+
+   In light-budget mode, two forward conditional branches can share one
+   decision. The first comparison sets ARM flags. A conditional compare
+   (`CCMP`) runs the second comparison on fallthrough, or selects the flags
+   that send the final branch to the first exit. The exit must already be
+   one of the second branch's two destinations. The second comparison
+   must be register-only, both flag results must be dead after their
+   branches, and pending register widths must agree. Parity tests and
+   full-budget execution keep the original blocks. Direct entry into
+   the second comparison still uses its own code.
 
    [Layout](../crates/x86-runtime/src/emu/aot/layout.rs) also helps blocks with memory
    operands. It keeps natural fallthroughs and orders eligible hot paths into chains in
@@ -111,31 +195,47 @@ on workloads with substantial interpreter use.
    real operation for Rust. Flag writes must be overwritten before observation. Memory operations,
    RSP writes, carry dependencies, a tight budget or a stale cache stamp prevent unsafe execution.
    No executable allocation is required. Diagnostic modes that require individual instruction
-   accounting bypass the burst path.
+   accounting bypass the burst path. The newer `PORT_INTERP_LOOPS` path can specialize
+   complete loops and short control-flow regions. If both options are enabled, it gets
+   the first chance to handle a block. The original 24 handlers remain a fallback.
 
 ## Verification and promotion
 
-[The verifier](../crates/x86-runtime/src/emu/verify.rs) follows original x86 jumps to compare
-a joined AOT entry with the generic interpreter. The JSON field `aot_region_trials` counts
-those comparisons. A separate linked pass exercises patched branches and fallthrough.
-The verifier skips cases it cannot execute safely. The different mappings in separate processes
-can change trial inputs and eligibility, so counts may vary slightly between runs.
+[The verifier](../crates/x86-runtime/src/emu/verify.rs) follows the original x86 branches
+with the generic interpreter, carrying the predecessor's memory into each successor.
+Native execution starts from the same initial snapshot. The JSON field `aot_region_trials`
+counts unlinked comparisons that crossed an interior edge. For a shared exit,
+`aot_conditional_taken` counts early exits and `aot_conditional_fallthrough`
+counts executions of the second comparison. The latter also count as region trials.
+The verifier supplies its private mapping's validated text ranges to its own decode
+caches so that successor analysis can see the same code as the loader.
+A separate linked pass exercises
+patched branches and fallthrough. A reference access outside the sandbox skips that
+input and increments `aot_region_skipped_mem` or `linked_region_skipped_mem`.
+A divergent edge, malformed region or empty verification still fails. Address mappings
+can change inputs and eligibility slightly between processes.
 
 [The generated programs](../tools/perf/translator_fixtures.py) check a joined loop, a layout-only
 memory loop, both outcomes of a locked compare-and-exchange, unaligned AVX2 memory and a million
-indirect guest calls. [The replay check](../tools/perf/verify_translator.py) prewarms these guests
+indirect guest calls. A fourth guest combines a carry proof, an unaligned store and reload,
+and a memory test with equally frequent taken and untaken exits. A range-check
+loop takes both early and late exits and verifies the sum of accepted values.
+[The replay check](../tools/perf/verify_translator.py) prewarms these guests
 with PC maps and runs fresh strict-fail and report processes. It requires the expected result,
-full block verification, exact AOT instruction counts and zero runtime compilations. Switching
+full block verification and zero runtime compilations. Full accounting checks exact
+guest instruction counts. The range check also runs with light accounting,
+which charges only its backedge blocks. Switching
 off region optimization or flipping any one backend bit must miss the cache and exit 87.
-Changing only the interpreter setting must keep the same cache usable. A separate guest
-checks 32-bit wrap and zero extension under both interpreter settings with JIT and AOT disabled.
+Changing only interpreter settings must keep the same cache usable. A separate guest
+checks 32-bit wrap and zero extension under all four interpreter combinations with JIT
+and AOT disabled.
 
 Before changing defaults, compare matching game scenes on the same machine with the same
 cache state and settings. Record frame times, CPU profiles, hitches, growth in native code,
 fallback counts and any correctness differences. A physical iOS run is still needed to
 quantify the interpreter kernel on device.
 
-## Measurements
+## Earlier measurements
 
 ### Execution on an M3 Ultra
 
@@ -261,7 +361,7 @@ The layout, region and backend programs executed 40,000,009, 90,000,006 and
 5,000,046 guest instructions respectively using AOT only. All ten deliberately
 mismatched cache checks exited 87. Rosetta independently checked 5,376 SIMD trials
 covering all 256 selectors for seven instruction forms and three input states.
-The A64 emitter check covered 556 cases and 1,186 emitted words with Clang and
+The A64 emitter check covered 557 cases and 1,190 emitted words with Clang and
 the Arm encoding catalog.
 
 The release runtime suite passed with each backend mask from 0 through 15 while

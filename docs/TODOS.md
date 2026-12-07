@@ -63,6 +63,9 @@ Related docs: [What's Next](WHATS_NEXT.md) Â· [What's Needed](WHATS_NEEDED.md) Â
       Verify original guest paths, interior entries, hooks, PC maps and both budget modes.
 - [x] Add independently selectable ARM64 atomic, plain-call, SIMD and indirect-cache code
       generation plus a static interpreter kernel for eligible register operations.
+- [x] [Specialize interpreter loops and straight-line code](INTERPRETER_LOOPS.md) with
+      JIT and AOT disabled. Check full state against the generic interpreter, test budget
+      cuts and cache invalidation, and compare with verified JIT and AOT execution.
 - [ ] Measure the optional paths on representative frame captures and a physical iOS device
       before considering changes to their defaults.
 
