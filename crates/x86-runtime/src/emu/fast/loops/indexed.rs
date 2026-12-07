@@ -43,6 +43,10 @@ pub(super) struct Bound {
 }
 
 impl Bound {
+    pub(super) fn unit_stride(self) -> bool {
+        self.stride == 1
+    }
+
     #[inline(always)]
     pub(super) fn at(self, index: u64) -> usize {
         self.first + index as usize * self.stride

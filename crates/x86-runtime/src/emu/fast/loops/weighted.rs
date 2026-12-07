@@ -313,7 +313,7 @@ impl Weighted {
                 if !span(start, step, 1, n) {
                     return 0;
                 }
-                let key = |i: u32| {
+                let key = move |i: u32| {
                     let p = start + step * u64::from(i);
                     (unsafe { mem::load_acq_aligned(p as usize, 8) }, 0)
                 };
@@ -327,11 +327,38 @@ impl Weighted {
             } => {
                 let p = cpu.gpr[phase as usize] as u32;
                 let inc = cpu.gpr[delta as usize] as u32;
-                let key = |i: u32| {
-                    let x = p.wrapping_add(i.wrapping_mul(inc));
-                    (u64::from(x >> shift), x & ((1u32 << shift) - 1))
-                };
-                total = unsafe { self.reduce(total, table, n - 1, key) };
+                let [bias, left, right, ..] = self.form.0;
+                if self.taps.len() == 2
+                    && bias.slope == 0
+                    && left.slope == u32::MAX
+                    && right == (Weight { base: 0, slope: 1 })
+                    && table[0].unit_stride()
+                    && table[1].unit_stride()
+                {
+                    // Complementary coefficients give (L-f)*a + f*b =
+                    // L*a + f*(b-a) in the same modular arithmetic. Keep
+                    // both guest reads even for f=0 or equal addresses.
+                    let [first, second, ..] = table.map(|t| t.at(0));
+                    let mut phase = p;
+                    let mask = (1u32 << shift) - 1;
+                    for _ in 1..n {
+                        let idx = (phase >> shift) as usize;
+                        let a = unsafe { mem::load_acq_aligned(first + idx, 8) } as u32;
+                        let b = unsafe { mem::load_acq_aligned(second + idx, 8) } as u32;
+                        let v = bias
+                            .base
+                            .wrapping_add(left.base.wrapping_mul(a))
+                            .wrapping_add((phase & mask).wrapping_mul(b.wrapping_sub(a)));
+                        total = total.wrapping_add(v >> self.shift);
+                        phase = phase.wrapping_add(inc);
+                    }
+                } else {
+                    let key = move |i: u32| {
+                        let x = p.wrapping_add(i.wrapping_mul(inc));
+                        (u64::from(x >> shift), x & ((1u32 << shift) - 1))
+                    };
+                    total = unsafe { self.reduce(total, table, n - 1, key) };
+                }
             }
         }
         if n > 1 {

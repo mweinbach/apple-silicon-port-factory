@@ -85,6 +85,32 @@ fn weighted_fixed_point_preserves_live_taps_and_phase_widths() {
 }
 
 #[test]
+fn complementary_weights_require_both_coefficients_and_unit_stride() {
+    for change in 0..7 {
+        let mut ops = fractional(8);
+        match change {
+            0 => ops[4].imm = 511, // arbitrary left intercept
+            1 => ops[5].x = A_ADD,
+            2 => ops[7].x |= 1 << 6, // stride two only on the second tap
+            3 => ops[3].x |= 2 << 6, // stride four only on the first
+            4 => ops[7].disp = 0,    // same address, still two reads
+            5 => ops[10].imm = u64::from(u32::MAX),
+            _ => ops[11].imm = 5,
+        }
+        assert!(matches!(Kernel::compile(&ops), Some(Kernel::Weighted(_))));
+        let mut bytes: [u8; 4096] = core::array::from_fn(|i| (i * 159 + 71) as u8);
+        let mut cpu = input();
+        cpu.gpr[0] = (59 << 8) + 231;
+        cpu.gpr[1] = 149;
+        cpu.gpr[8] = 65;
+        cpu.gpr[9] = bytes.as_ptr() as u64 + 3;
+        for n in [1, 2, 3, 19, 64, 65, 99] {
+            assert_eq!(compare(&ops, &cpu, n, &mut bytes), n.min(65));
+        }
+    }
+}
+
+#[test]
 fn weighted_rejects_unproven_keys_aliases_products_and_taps_before_execution() {
     for i in 0..8 {
         let mut ops = lookup();
