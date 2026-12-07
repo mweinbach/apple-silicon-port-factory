@@ -906,3 +906,93 @@ fn scalar_narrow_store_before_guard_page_writes_only_the_original_bytes() {
         )
     );
 }
+
+#[test]
+fn scalar_unsigned_division_checks_the_full_dividend_before_either_write() {
+    for wide in [false, true] {
+        for reg in [0, 1, 2, 4, 15] {
+            let ops = assemble(|a| {
+                a.cmp(r12b, r8b).unwrap();
+                a.mov(r11, rax).unwrap();
+                match (reg, wide) {
+                    (0, false) => a.div(eax),
+                    (0, true) => a.div(rax),
+                    (1, false) => a.div(ecx),
+                    (1, true) => a.div(rcx),
+                    (2, false) => a.div(edx),
+                    (2, true) => a.div(rdx),
+                    (4, false) => a.div(esp),
+                    (4, true) => a.div(rsp),
+                    (_, false) => a.div(r15d),
+                    (_, true) => a.div(r15),
+                }
+                .unwrap();
+                a.mov(r9, rax).unwrap();
+                a.mov(r10, rdx).unwrap();
+                a.jmp(BASE).unwrap();
+            });
+            for high in [0, 1, 0x8000_0000, 0xffff_ffff, 1u64 << 32, u64::MAX] {
+                for divisor in [0, 1, 2, 0x8000_0001, 1u64 << 32, u64::MAX] {
+                    let mut cpu = input();
+                    cpu.gpr[0] = 0xfedc_9876_ffff_fffd;
+                    cpu.gpr[2] = high;
+                    cpu.gpr[reg] = divisor;
+                    cpu.last_bits[0] = 8;
+                    cpu.last_bits[2] = 16;
+                    let fits = if wide {
+                        cpu.gpr[2] == 0 && divisor != 0
+                    } else {
+                        (cpu.gpr[2] as u32) < divisor as u32
+                    };
+                    check(&ops, &cpu, if fits { 5 } else { 2 }, &mut []);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn scalar_setcc_uses_the_saved_inputs_after_both_operands_are_overwritten() {
+    let mut ops = assemble(|a| {
+        a.cmp(rax, rdx).unwrap();
+        a.cmovbe(r8, rax).unwrap();
+        a.setle(al).unwrap();
+        a.seta(dl).unwrap();
+        a.setg(r8b).unwrap();
+        a.mov(r9, rax).unwrap();
+        a.jmp(BASE).unwrap();
+    });
+    for width in [8, 16, 32, 64] {
+        ops[0].w = width;
+        let sign = 1u64 << (width - 1);
+        for sub in [A_CMP, A_TEST, A_SUB] {
+            ops[0].x = sub;
+            for cc in 1..=16 {
+                ops[2].x = cc;
+                if matches!(cc, 11 | 12) {
+                    assert!(scalar::prepare(&ops, &mut Box::default(), 0, ops.len()).is_none());
+                    continue;
+                }
+                for lhs in [0, 1, sign, sign - 1, u64::MAX] {
+                    for rhs in [0, 1, sign, sign - 1, u64::MAX] {
+                        let mut cpu = input();
+                        cpu.gpr[0] = lhs;
+                        cpu.gpr[2] = rhs;
+                        check(&ops, &cpu, 6, &mut []);
+                    }
+                }
+            }
+        }
+    }
+    ops[2].x = 5;
+    for r in [4, 16, 0x80] {
+        ops[2].r0 = r;
+        assert!(scalar::prepare(&ops, &mut Box::default(), 0, ops.len()).is_none());
+    }
+    ops[2].r0 = 0;
+    ops[2].x = 0x45;
+    assert!(scalar::prepare(&ops, &mut Box::default(), 0, ops.len()).is_none());
+    ops[2].x = 5;
+    ops[1].kind = K_IMUL_RR;
+    assert!(scalar::prepare(&ops, &mut Box::default(), 0, ops.len()).is_none());
+}

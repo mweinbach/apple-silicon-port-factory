@@ -25,6 +25,7 @@ pub(in super::super) fn tail(prefix: &[FastOp], branch: &FastOp) -> u16 {
             op.kind,
             K_NOP
                 | K_CMOV_RR
+                | K_SETCC_R
                 | K_MOV_RR
                 | K_MOV_RI
                 | K_MOV_RM
@@ -65,7 +66,7 @@ pub(in super::super) fn tail(prefix: &[FastOp], branch: &FastOp) -> u16 {
 // NZCV never exceeds 0b1010. N and Z are disjoint. Negative signed
 // overflow from a positive minuend minus a negative operand or two
 // positive addends has C=0. TEST compares its result against zero.
-const SUB: [u16; 16] = conditions(false);
+pub(super) const SUB: [u16; 16] = conditions(false);
 const ADD: [u16; 16] = conditions(true);
 const fn conditions(adding: bool) -> [u16; 16] {
     let mut table = [0; 16];

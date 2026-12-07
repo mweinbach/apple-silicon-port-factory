@@ -117,11 +117,11 @@ macro_rules! unary {
     };
 }
 macro_rules! shifts {
-    ($w:literal) => {
+    ($w:literal $(, $alternate:expr)?) => {
         concat!(
             binary!($w, "lsl", ri!(), put!()),
             binary!($w, "lsr", ri!(), put!()),
-            binary!($w, "asr", ri!(), put!())
+            binary!($w, "asr", concat!($($alternate, "\n",)? ri!()), put!())
         )
     };
 }
@@ -404,7 +404,7 @@ pub(super) unsafe fn run(
             alu!("w", ri!(), put_integer!()), row!("ldr {v:w}, [{op}, #16]", put_integer!()),
             alu!("x", ri!(), put!()),
             row!("tbnz {tok:w}, #7, 60f", "ldr {v}, [{op}, #16]", put!()),
-            shifts!("w"), shifts!("x"), cl!("lsl"), cl!("lsr"), cl!("asr"),
+            shifts!("w"), shifts!("x", "tbnz {tok:w}, #7, 89f"), cl!("lsl"), cl!("lsr"), cl!("asr"),
             extend!("uxtb", "w"),
             row!("tbnz {tok:w}, #7, 50f", "ldr {v}, [{regs}, {s}, lsl #3]", "uxth {v:w}, {v:w}", put!()),
             row!("tbnz {tok:w}, #7, 30f"),
@@ -424,7 +424,8 @@ pub(super) unsafe fn run(
             alu!("x", ordered_load!(7, "", "{pb}"), put!()),
             extend!("sxtb", "w"),
             row!("tbnz {tok:w}, #7, 80f", "ldr {v}, [{regs}, {s}, lsl #3]", "sxth {v:w}, {v:w}", put!()),
-            extend!("sxtb", "x"), extend!("sxth", "x"),
+            extend!("sxtb", "x"),
+            row!("tbnz {tok:w}, #7, 86f", "ldr {v}, [{regs}, {s}, lsl #3]", "sxth {v}, {v:w}", put!()),
             // 64..69. CMP and TEST, register first operand.
             compare!(rr!()), compare!(ri!()),
             compare!(concat!(guard!(), "ldarb {pb:w}, [{addr}]")),
@@ -572,9 +573,30 @@ pub(super) unsafe fn run(
             "add {stream}, {stream}, #4", "add {op}, {op}, #64",
             "subs {left}, {left}, #2", "b.eq 9f",
             select!(),
+            // DIV r32 uses the full EDX:EAX dividend. The quotient fits
+            // iff EDX < divisor, which excludes zero too. DIV r64 needs
+            // a zero high half for UDIV. On any miss leave both implicit
+            // destinations untouched and resume at the actual divide.
+            "86: ldr {tmp}, [{regs}, {d}, lsl #3]",
+            "ldr {addr}, [{regs}, #16]", "ldr {v}, [{regs}]",
+            "cbnz {s:w}, 87f", "cmp {addr:w}, {tmp:w}", "b.hs 9f",
+            "mov {v:w}, {v:w}", "orr {addr}, {v}, {addr}, lsl #32",
+            "mov {tmp:w}, {tmp:w}", "b 88f",
+            "87: cbz {tmp}, 9f", "cbnz {addr}, 9f", "mov {addr}, {v}",
+            "88: udiv {v}, {addr}, {tmp}", "msub {addr}, {v}, {tmp}, {addr}",
+            "str {v}, [{regs}]", "str {addr}, [{regs}, #16]",
+            "add {op}, {op}, #32", "subs {left}, {left}, #1", "b.eq 9f",
+            select!(),
+            // SETcc uses the same condition table as a chain transfer.
+            // The source nibble is cc - 1. Leave the saved operands intact
+            // for a second consumer and use the ordinary partial-write path.
+            "89:", compare_cc!(general), "mrs {tmp}, nzcv",
+            "ldrh {v:w}, [{conditions}, {s}, lsl #1]", "lsr {tmp}, {tmp}, #28",
+            "lsr {v:w}, {v:w}, {tmp:w}", "and {v:w}, {v:w}, #1", "b 40b",
             "9:",
             links::follow!(),
             graph = in(reg) graph,
+            conditions = in(reg) links::SUB.as_ptr(),
             slot_shift = const BlockCache::SLOT_SHIFT,
             current = inout(reg) cursor.entry,
             budget = inout(reg) cursor.budget,

@@ -33,7 +33,7 @@ const MIXED_WIDTHS: u16 = 1 << 4;
 
 fn writes_register(op: &FastOp) -> bool {
     match op.kind {
-        K_NOP | K_PUSH_R | K_MOV_MR | K_MOV_MI | K_ALU_MI | K_ALU_MR => false,
+        K_NOP | K_PUSH_R | K_MOV_MR | K_MOV_MI | K_ALU_MI | K_ALU_MR | K_MUL1_R => false,
         K_SHIFT_RCL | K_CMOV_RR if op.w == 64 => false,
         K_BSR_RR | K_BSF_RR | K_TZCNT_RR | K_LZCNT_RR => false,
         K_HI8 => op.r0 != 0x40,
@@ -50,7 +50,7 @@ enum Comparison {
     General,
 }
 
-/// CMOV can use saved compare operands only while the last producer is
+/// CMOV and SETcc can use saved operands only while the last producer is
 /// known. Nothing after a variable shift can depend on this proof because
 /// a zero shift preserves whichever flags were previously live.
 fn comparison(op: &FastOp, previous: Comparison) -> Comparison {
@@ -65,9 +65,8 @@ fn comparison(op: &FastOp, previous: Comparison) -> Comparison {
             }
         }
         K_ALU_RR | K_ALU_RI | K_ALU_RM | K_ALU_MI | K_ALU_MR | K_SHIFT_RI | K_SHIFT_RCL
-        | K_NEG_R | K_BSR_RR | K_BSF_RR | K_TZCNT_RR | K_LZCNT_RR | K_IMUL_RR | K_IMUL_RRI => {
-            Comparison::None
-        }
+        | K_MUL1_R | K_NEG_R | K_BSR_RR | K_BSF_RR | K_TZCNT_RR | K_LZCNT_RR | K_IMUL_RR
+        | K_IMUL_RRI => Comparison::None,
         _ => previous,
     }
 }
@@ -80,6 +79,21 @@ fn encode(op: &FastOp, compare: Comparison) -> Option<(u16, u16)> {
     let writes = writes_register(op);
     let id = match op.kind {
         K_NOP => 39,
+        K_SETCC_R
+            if compare != Comparison::None
+                && matches!(op.x, 1..=10 | 13..=16)
+                && op.w == 8
+                && writable(dst) =>
+        {
+            src = sub - 1;
+            33 | VARIANT
+        }
+        // DIV writes the implicit pair directly, preserving the previous
+        // width metadata and arithmetic flags exactly as FastOp does.
+        K_MUL1_R if op.x == 2 && matches!(op.w, 32 | 64) => {
+            src = wide;
+            63 | VARIANT
+        }
         K_PUSH_R if op.w == 64 => 27 | VARIANT,
         K_POP_R if op.w == 64 && writable(dst) => 94 | VARIANT,
         K_ALU_RI if dst == 4 && op.w == 64 && matches!(sub, A_ADD | A_SUB) => 22 + sub,
