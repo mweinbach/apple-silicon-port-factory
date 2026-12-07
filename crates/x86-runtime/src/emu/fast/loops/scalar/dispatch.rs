@@ -688,6 +688,7 @@ pub(super) unsafe fn run(
             graph = in(reg) graph,
             conditions = in(reg) links::SUB.as_ptr(),
             slot_shift = const BlockCache::SLOT_SHIFT,
+            edge_bits = const edges::BITS,
             current = inout(reg) cursor.entry,
             budget = inout(reg) cursor.budget,
             links = inout(reg) cursor.links,
@@ -701,6 +702,7 @@ pub(super) unsafe fn run(
             table = out(reg) _, target = out(reg) _, tok = out(reg) _,
             d = out(reg) _, s = out(reg) _, tmp = out(reg) _,
             v = out(reg) _, addr = out(reg) _,
+            memo = out(reg) _, key = out(reg) _,
             options(nostack),
         );
     }

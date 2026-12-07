@@ -5,9 +5,9 @@
 
 use super::*;
 
-// The decode table is direct-mapped. Only the slot is constant. The
-// occupant can change at any time between bursts and has to prove
-// its identity and epoch on every transfer, just like a computed jump.
+// The decode table is direct-mapped. The hints only identify a slot.
+// Reuse a validated direct destination while the graph is unchanged.
+// A computed jump must always prove its live target and epoch.
 pub(in crate::emu) fn prepare_edges(entry: &mut BlkEntry, tail: &FastOp) {
     if !matches!(entry.burst_tag, FIRST..=LAST) {
         return;

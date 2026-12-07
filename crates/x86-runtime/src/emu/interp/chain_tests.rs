@@ -154,6 +154,7 @@ fn scalar_chain_matches_both_arms_register_targets_and_partial_guards_at_every_c
         let slots = ips.map(BlockCache::slot);
         let entries = slots.map(|slot| bc.index[slot]);
         let start = entries[0];
+        bc.scalar_edges.publish(start.burst_tag);
         for track in [0, 1] {
             for misalignment in [0, 1, 7] {
                 let mut memory = [0u64; 4];
@@ -214,11 +215,14 @@ fn scalar_chain_matches_both_arms_register_targets_and_partial_guards_at_every_c
                             memory,
                         )
                     };
-                    assert_eq!(
-                        run(false),
-                        run(true),
-                        "budget={budget} near={near} align={misalignment} tracking={track}"
-                    );
+                    let expected = run(false);
+                    for _ in 0..2 {
+                        assert_eq!(
+                            expected,
+                            run(true),
+                            "budget={budget} near={near} align={misalignment} tracking={track}"
+                        );
+                    }
                 }
             }
         }
@@ -399,6 +403,112 @@ fn scalar_calls_link_both_edges_and_guard_the_original_stack_access() {
             }
         }
     }
+}
+
+#[test]
+fn direct_links_reuse_only_the_matching_arm_and_recheck_the_live_budget() {
+    let (mut bc, ips, epoch) = graph(false);
+    let [start, fall, taken, _] = ips.map(BlockCache::slot);
+    let entry = bc.index[start];
+    let terminal = entry.off as usize + usize::from(entry.len) - 1;
+    bc.scalar_edges.publish(entry.burst_tag);
+    let run = |bc: &BlockCache, odd: bool, budget: u32| {
+        let mut cpu = Cpu::new_zeroed();
+        cpu.jx.lb_on = 0;
+        cpu.rip = ips[0];
+        cpu.gpr[0] = u64::from(!odd);
+        let p = unsafe { scalar::run_chain(&mut cpu, bc, start, epoch, budget) };
+        (p.table_chains, p.slot, p.steps, cpu.gpr[8])
+    };
+    assert_eq!(run(&bc, true, 5), (0, start, 2, 0));
+    assert!(!bc.scalar_edges.cached(&bc.ops[terminal], true));
+    assert_eq!(run(&bc, true, 6), (1, taken, 5, 1));
+    assert!(bc.scalar_edges.cached(&bc.ops[terminal], true));
+    assert!(!bc.scalar_edges.cached(&bc.ops[terminal], false));
+    assert_eq!(run(&bc, false, 6), (1, fall, 5, 2));
+    assert!(bc.scalar_edges.cached(&bc.ops[terminal], false));
+    // Dropping the non-semantic hints forces a cold table transfer to
+    // miss. Warm proofs remain usable in either direction.
+    bc.index[start].taken_slot = 0;
+    bc.index[start].fall_slot = 0;
+    for odd in [false, true] {
+        assert_eq!(run(&bc, odd, 5), (0, start, 2, 0));
+        assert_eq!(
+            run(&bc, odd, 6),
+            if odd {
+                (1, taken, 5, 1)
+            } else {
+                (1, fall, 5, 2)
+            }
+        );
+    }
+    bc.scalar_edges.publish(0);
+    assert!(!bc.scalar_edges.cached(&bc.ops[terminal], false));
+    assert!(!bc.scalar_edges.cached(&bc.ops[terminal], true));
+    assert_eq!(run(&bc, true, 6), (0, taken, 5, 1));
+    bc.index[taken].fast_gen = 0;
+    assert_eq!(run(&bc, true, 6), (0, start, 2, 0));
+}
+
+#[test]
+fn colliding_direct_sources_do_not_share_a_destination() {
+    let (mut bc, ips, epoch) = graph(false);
+    let [start, fall, taken, tail] = ips.map(BlockCache::slot);
+    let entry = bc.index[start];
+    // Place the second three-op block exactly one macOS bank farther
+    // into the same arena (also collides in the smaller iOS bank).
+    let other = entry.off as usize + (1 << 12);
+    let from = bc.index[fall].off as usize;
+    assert_eq!((entry.len, bc.index[fall].len), (3, 3));
+    bc.ops.copy_within(from..from + 3, other);
+    bc.arm_tokens.copy_within(from..from + 3, other);
+    bc.index[fall].off = other as u32;
+    bc.scalar_edges.publish(entry.burst_tag);
+    for slot in [start, fall, start, fall] {
+        let mut dst = 0u64;
+        let mut cpu = Cpu::new_zeroed();
+        cpu.jx.lb_on = 0;
+        cpu.rip = bc.index[slot].ip;
+        cpu.gpr[7] = core::ptr::from_mut(&mut dst) as u64;
+        cpu.gpr[8] = 4;
+        let p = unsafe { scalar::run_chain(&mut cpu, &bc, slot, epoch, 7) };
+        assert_eq!(p.table_chains, 1);
+        if slot == start {
+            assert_eq!((p.slot, p.steps, dst), (taken, 5, 0));
+        } else {
+            assert_eq!((p.slot, p.steps, dst), (tail, 6, 4));
+        }
+        for source in [start, fall] {
+            let op = &bc.ops[bc.index[source].off as usize + 2];
+            assert_eq!(bc.scalar_edges.cached(op, true), source == slot);
+        }
+    }
+}
+
+#[test]
+fn decoding_and_mode_changes_retire_cached_scalar_destinations() {
+    let (mut bc, ips, epoch) = graph(true);
+    let start = BlockCache::slot(ips[0]);
+    let entry = bc.index[start];
+    let terminal = entry.off as usize + usize::from(entry.len) - 1;
+    bc.scalar_edges.publish(entry.burst_tag);
+    let prime = |bc: &BlockCache| {
+        let mut cpu = Cpu::new_zeroed();
+        cpu.jx.lb_on = 0;
+        cpu.rip = ips[0];
+        let p = unsafe { scalar::run_chain(&mut cpu, bc, start, epoch, 6) };
+        assert_eq!(p.table_chains, 1);
+        assert!(bc.scalar_edges.cached(&bc.ops[terminal], true));
+    };
+    prime(&bc);
+    let missing = guest(|a| {
+        a.mov(eax, 4).unwrap();
+    });
+    assert!(unsafe { BlockCache::get(&mut *bc, missing, &mut 0) }.is_ok());
+    assert!(!bc.scalar_edges.cached(&bc.ops[terminal], true));
+    prime(&bc);
+    assert_ne!(epoch, bc.sync_fast_gen(0));
+    assert!(!bc.scalar_edges.cached(&bc.ops[terminal], true));
 }
 
 #[test]

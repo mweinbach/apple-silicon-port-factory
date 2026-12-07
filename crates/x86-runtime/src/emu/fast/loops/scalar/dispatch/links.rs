@@ -127,6 +127,7 @@ pub(in super::super) struct Graph {
     capacity: u32,
     stamp: u64,
     factor: u64,
+    sides: [edges::Side; 2],
 }
 
 impl Graph {
@@ -139,6 +140,9 @@ impl Graph {
             capacity: cache.ops.len().min(cache.arm_tokens.len()) as u32,
             stamp: u64::from(epoch) << 32,
             factor: BlockCache::SLOT_FACTOR,
+            sides: cache
+                .scalar_edges
+                .sides(epoch != 0 && epoch == cache.fast_gen),
         }
     }
 }
@@ -161,7 +165,7 @@ const _: () = {
     assert!(offset_of!(Graph, index) == 0 && offset_of!(Graph, ops) == 8);
     assert!(offset_of!(Graph, stream) == 16 && offset_of!(Graph, slots) == 24);
     assert!(offset_of!(Graph, capacity) == 28 && offset_of!(Graph, stamp) == 32);
-    assert!(offset_of!(Graph, factor) == 40);
+    assert!(offset_of!(Graph, factor) == 40 && offset_of!(Graph, sides) == 48);
     assert!(FIRST == 32 && LAST == 127 && cfg!(target_endian = "little"));
 };
 
@@ -179,16 +183,34 @@ macro_rules! follow {
             "tbz {tok:w}, #14, 105f\nand {d}, {d}, {s}\nmov {s}, xzr\n",
             "105: cmp {d}, {s}\n106: mrs {tmp}, nzcv\nlsr {tmp}, {tmp}, #28\n",
             "lsr {tmp}, {tok}, {tmp}\ntbnz {tmp:w}, #0, 107f\n",
-            "108: ldr {tmp:w}, [{current}, #28]\nldr {target}, [{op}]\n",
+            // The selected bank supplies the generation and arm. A null
+            // bank or a key miss goes through full validation below.
+            "108: ldp {memo}, {key}, [{graph}, #48]\nb 130f\n",
+            "107: ldp {memo}, {key}, [{graph}, #64]\n",
+            "130: cbz {memo}, 132f\nubfx {tmp}, {op}, #5, #{edge_bits}\nbfi {key}, {op}, #0, #32\n",
+            "add {memo}, {memo}, {tmp}, lsl #4\nldp {tmp}, {v}, [{memo}]\n",
+            "cmp {tmp}, {key}\nb.ne 132f\n",
+            // The destination offset, slot, prefix length and first
+            // selector were proved together. Budget is always live.
+            "ldrb {d:w}, [{current}, #12]\nubfx {s}, {v}, #38, #5\n",
+            "ldp {addr}, {target}, [{graph}]\nldr {tmp}, [{graph}, #16]\n",
+            "sub {d:w}, {budget:w}, {d:w}\ncmp {d:w}, {s:w}\nb.ls 119f\n",
+            "ubfx {tok}, {v}, #20, #18\nadd {current}, {addr}, {tok}, lsl #5\n",
+            "and {tok}, {v}, #0xfffff\nadd {op}, {target}, {tok}, lsl #5\n",
+            "add {stream}, {tmp}, {tok}, lsl #1\nmov {left}, {s}\n",
+            "mov {budget:w}, {d:w}\nadd {links:w}, {links:w}, #1\n",
+            "add {stream}, {stream}, #2\nlsr {tok}, {v}, #48\n",
+            select!(ready),
+            "132: tbnz {key}, #32, 133f\nldr {tmp:w}, [{current}, #28]\nldr {target}, [{op}]\n",
             "ldrb {d:w}, [{op}, #25]\nadd {target}, {target}, {d}\nb 112f\n",
             "110: tbnz {tok:w}, #14, 111f\n",
             "ubfx {tmp}, {tok}, #11, #3\nlsl {tmp}, {tmp}, #3\n",
             "lsl {d}, {pa}, {tmp}\nlsl {s}, {pb}, {tmp}\ncmn {d}, {s}\nb 106b\n",
-            "111: tbnz {tok:w}, #5, 116f\ntbnz {tok:w}, #4, 107f\n",
+            "111: tbnz {tok:w}, #5, 116f\ntbnz {tok:w}, #4, 107b\n",
             "and {tmp}, {tok}, #15\nldr {target}, [{regs}, {tmp}, lsl #3]\n",
             "ldr {tmp}, [{graph}, #40]\nmul {tmp}, {tmp}, {target}\n",
-            "lsr {tmp}, {tmp}, #{slot_shift}\nb 113f\n",
-            "107: ldr {tmp:w}, [{current}, #24]\nldr {target}, [{op}, #16]\n",
+            "lsr {tmp}, {tmp}, #{slot_shift}\nmov {memo}, xzr\nb 113f\n",
+            "133: ldr {tmp:w}, [{current}, #24]\nldr {target}, [{op}, #16]\n",
             // A zero hint becomes an out-of-range index.
             "112: sub {tmp:w}, {tmp:w}, #1\n113: ldr {v:w}, [{graph}, #24]\n",
             "cmp {tmp:w}, {v:w}\nb.hs 119f\n",
@@ -210,7 +232,15 @@ macro_rules! follow {
             "ldr {s}, [{graph}, #8]\nadd {s}, {s}, {tmp}, lsl #5\n",
             "ldr {v}, [{s}]\ncmp {v}, {target}\nb.ne 119f\n",
             "ldr {v}, [{graph}, #16]\nadd {stream}, {v}, {tmp}, lsl #1\n",
-            "mov {op}, {s}\nmov {left}, {tok}\nmov {current}, {addr}\n",
+            // Publish only after every check succeeds. The second word
+            // packs off[19:0], slot[37:20], count[42:38] and token[63:48].
+            // The arena and slot bounds are asserted in block_cache.
+            "cbz {memo}, 134f\nldr {v}, [{graph}]\n",
+            "sub {v}, {addr}, {v}\nlsr {v}, {v}, #5\n",
+            "bfi {tmp}, {v}, #20, #18\nldrh {v:w}, [{stream}]\n",
+            "bfi {tmp}, {tok}, #38, #5\nbfi {tmp}, {v}, #48, #16\n",
+            "stp {key}, {tmp}, [{memo}]\n",
+            "134: mov {op}, {s}\nmov {left}, {tok}\nmov {current}, {addr}\n",
             "mov {budget:w}, {d:w}\nadd {links:w}, {links:w}, #1\n",
             select!(),
             // The low five bits give the saved flag's value position.

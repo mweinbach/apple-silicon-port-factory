@@ -8,9 +8,11 @@ use crate::emu::block_cache::zeroed_slice;
 
 mod chain;
 mod dispatch;
+mod edges;
 mod lookups;
 mod pending;
 pub(in crate::emu) use chain::{prepare_edges, run_chain};
+pub(in crate::emu) use edges::Edges;
 use pending::Pending;
 
 // Bits 0..4 give the count. Bit 5 distinguishes a scalar prefix from the

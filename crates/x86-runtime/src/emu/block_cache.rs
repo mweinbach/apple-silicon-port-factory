@@ -26,6 +26,9 @@ const BLK_INDEX_BITS: usize = 14;
 #[cfg(not(target_os = "ios"))]
 const BLK_INDEX_BITS: usize = 18;
 const BLK_INDEX_LEN: usize = 1 << BLK_INDEX_BITS;
+// The scalar direct-edge payload packs an arena offset and an index slot.
+#[cfg(target_arch = "aarch64")]
+const _: () = assert!(BLK_ARENA_LEN <= 1 << 20 && BLK_INDEX_BITS <= 18);
 /// Maximum straight-line instructions decoded into one block.
 pub(super) const BLK_MAX_INSNS: usize = 32;
 
@@ -68,6 +71,8 @@ pub(super) struct BlockCache {
     pub(super) ops: Box<[fast::FastOp]>,
     #[cfg(target_arch = "aarch64")]
     pub(super) arm_tokens: Box<[u16]>,
+    #[cfg(target_arch = "aarch64")]
+    pub(super) scalar_edges: fast::loops::scalar::Edges,
     #[cfg(target_arch = "aarch64")]
     pub(super) loops: fast::loops::Plans,
     /// Offline verification owns a private mapping outside the loader's
@@ -151,6 +156,8 @@ impl BlockCache {
                 #[cfg(target_arch = "aarch64")]
                 arm_tokens: Box::default(),
                 #[cfg(target_arch = "aarch64")]
+                scalar_edges: Default::default(),
+                #[cfg(target_arch = "aarch64")]
                 loops: fast::loops::Plans::default(),
                 #[cfg(target_arch = "aarch64")]
                 verify_text: None,
@@ -192,7 +199,10 @@ impl BlockCache {
     fn bump_fast_gen(&mut self, key: (u32, u32, u32, u32, u64)) {
         self.fast_key = key;
         #[cfg(target_arch = "aarch64")]
-        self.loops.clear();
+        {
+            self.scalar_edges.invalidate();
+            self.loops.clear();
+        }
         let next = self.fast_gen.wrapping_add(1);
         if next == 0 {
             for e in self.index.iter_mut() {
@@ -235,7 +245,10 @@ impl BlockCache {
         self.cursor = 0;
         self.index.fill(BlkEntry::default());
         #[cfg(target_arch = "aarch64")]
-        self.loops.clear();
+        {
+            self.scalar_edges.invalidate();
+            self.loops.clear();
+        }
     }
 
     /// Return the block starting at `ip` as `(arena offset, length >= 1)`.
@@ -276,6 +289,10 @@ impl BlockCache {
     unsafe fn fill(this: *mut BlockCache, ip: u64, misses: &mut u64) -> Result<(usize, usize), BlkErr> {
         DECODED_BLOCKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         let bc = &mut *this;
+        // A fill can evict an interior target, or reset the arena even
+        // if decoding the first replacement instruction later fails.
+        #[cfg(target_arch = "aarch64")]
+        bc.scalar_edges.invalidate();
         if bc.cursor + BLK_MAX_INSNS > BLK_ARENA_LEN {
             bc.cursor = 0;
             bc.index.fill(BlkEntry::default());
