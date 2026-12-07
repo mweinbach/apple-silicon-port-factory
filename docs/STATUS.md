@@ -104,14 +104,18 @@ In light-budget mode, optimizing AOT can convert consecutive comparisons
 with a shared exit to ARM64 CCMP. The verifier reports early exits and
 fallthroughs separately and checks both independently callable entries.
 
-On ARM64, the opt-in [interpreter optimizer](INTERPRETER_LOOPS.md) recognizes loops,
-short control-flow regions and integer or vector sequences. It runs fixed handlers
-without allocating executable memory. Scalar chains reuse validated direct branches
-and keep eligible calls inside the ARM64 handler. Bit-stream plans can follow
-guarded cursor refills across blocks. The benchmarks now replay the same Windows
-guest across five execution modes and compare two interpreter builds in alternating
-pairs. [SQLite and Zstd results](INTERPRETER_LOOPS.md#performance-checkpoint)
-are separate from selected loops. Frame timing and physical iOS measurements remain open.
+On ARM64, the opt-in [interpreter optimizer](INTERPRETER_LOOPS.md) runs loops,
+short control-flow regions and integer or vector sequences in fixed handlers.
+It allocates no executable memory. Scalar chains keep stack pointers, comparison
+inputs and jump-table indices live across eligible branches. Direct and indirect
+links reuse validated destinations, check the budget and reread mutable targets.
+Bit-stream plans can follow guarded cursor refills across blocks.
+
+The [SQLite and Zstd benchmarks](INTERPRETER_LOOPS.md#performance-checkpoint)
+replay each Windows program in five execution modes. The SQLite comparison runs
+both interpreter builds and their warm JITs in a balanced order on the same input.
+The results for complete queries and decompression are separate from isolated loops.
+Frame timing and physical iOS measurements remain open.
 
 The A64 emitter-match test re-emits the registered cases and checks each word against the
 committed matches and Arm form. The optional assembler check also compares operands with

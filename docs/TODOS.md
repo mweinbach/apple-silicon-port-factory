@@ -69,6 +69,9 @@ Related docs: [What's Next](WHATS_NEXT.md) Â· [What's Needed](WHATS_NEEDED.md) Â
 - [x] Recheck warmed scalar branches against generic execution and measure the
       [SQLite and Zstd workloads](INTERPRETER_LOOPS.md#performance-checkpoint) on identical
       guest binaries, including calls, ordered mixed-width moves and bit-buffer refills.
+- [x] Preserve live stack and index operands across validated ARM64 links. Compare cold,
+      warm and budget-limited paths with FastOp, including jump-only blocks, modified
+      indirect targets and an aliased return slot. Measure the SQLite gap to warm JIT.
 - [ ] Measure the optional paths on representative frame captures and a physical iOS device
       before considering changes to their defaults.
 

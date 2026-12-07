@@ -22,7 +22,7 @@ AW2_JIT=0 PORT_AOT=0 PORT_INTERP_LOOPS=1 PORT_INTERP_LOOP_STATS=1 \
 | Variable | Effect |
 | --- | --- |
 | `PORT_INTERP_LOOPS=1` | Enable loop, multi-block, scalar and vector handlers on the ARM64 interpreter. |
-| `PORT_INTERP_LOOP_STATS=1` | Log guest instruction counts and cache replacements on process exit. Leave off for timing. |
+| `PORT_INTERP_LOOP_STATS=1` | Log guest instruction counts, scalar transitions and cache replacements on process exit. Leave off for timing. |
 | `PORT_INTERP_ARM64=1` | Enable the older 24 register-only handlers for prefixes the new optimizer does not claim. |
 
 The switches are independent of the [JIT and AOT code generator](OPTIMIZING_AOT.md).
@@ -36,6 +36,12 @@ entry counts only work done by that handler.
 For example, the dispatcher still charges the last branch of a single-block loop.
 Instructions in the counters include work saved by algebraic simplification. They are
 guest counts, so they cannot measure the fraction of wall time saved.
+
+When the scalar table runs, `loop-scalar table_entries` counts invocations
+from Rust and `table_links` counts transfers handled within the table.
+For example, a chain that runs four blocks in a single invocation records
+one entry and three links. The links already contribute to `scalar_link`.
+Keep these counters separate from the instruction total.
 
 ## How a block qualifies
 
@@ -53,7 +59,7 @@ guest counts, so they cannot measure the fraction of wall time saved.
    a second chance. These bounds exclude the existing decode arena and a lazy shared
    table of two bytes per arena instruction for scalar handlers. A thread that
    uses scalar plans can also allocate 128 KiB on macOS or 32 KiB on iOS for
-   [direct branch destinations](../crates/x86-runtime/src/emu/fast/loops/scalar/edges.rs).
+   [branch destinations](../crates/x86-runtime/src/emu/fast/loops/scalar/edges.rs).
 3. [Multi-block execution](../crates/x86-runtime/src/emu/fast/loops/region.rs)
    requires a current stamp for every participating block. Supported shapes include
    a conditional update with a common successor, predicated field access, row scans,
@@ -112,40 +118,60 @@ fails, saved values reconstruct the completed prefix so no read or store has to
 run twice. Different memory patterns use the general ordered pass.
 
 If a whole loop does not qualify, a [scalar prefix](../crates/x86-runtime/src/emu/fast/loops/scalar.rs)
-can run four or more operations through 128 fixed dispatch rows. A prefix that reaches
-a branch, call or return may be as short as one operation. Each two-byte token chooses
-a row and operands. It contains no function pointer. Each prefix also owns
-a final token. A row can load it while advancing the instruction pointer.
+can run four or more operations through 128 fixed ARM64 handlers. A prefix that
+ends at a branch, call or return can be as short as one operation. Each two-byte
+token selects a row and operands. A final token describes the transfer.
+The tokens contain no function pointers. A jump on its own can be a successor
+inside a chain, with a separate marker that the link validator checks against
+the original opcode and condition.
+
 [Branch chaining](../crates/x86-runtime/src/emu/fast/loops/scalar/chain.rs)
-checks the target, its routing epoch, decode slot and remaining budget before continuing.
-It can remember the validated destination for each arm of a direct branch.
-A cache entry holds a decode offset, slot, prefix length and first selector.
-It is valid only for that terminator and generation. A block fill, reset, mode
-change or new plan invalidates the previous generation. A hit still checks the
-live budget. Register jumps and calls resolve their target on every execution.
+checks the guest address, routing epoch, decode slot, stamp and remaining
+budget before taking a new edge. A hit still checks the live budget. A block
+fill, reset, mode change or new plan invalidates both kinds of cached link.
 
-Common register comparisons and self-tests choose a branch directly while keeping
-the original operands for a cut before the jump. A call through a register
-reads its target before changing RSP. A call must validate the callee, budget
-and stack slot before writing the return address, even on a cache hit.
-Base-plus-displacement loads and stores skip index decoding. Mixed chains
-can include ordered 16-byte moves that preserve the upper lanes. Moves that
-clear those lanes continue to use the existing vector paths.
+- Direct branches keep separate records for each arm. The record holds signed
+  distances to the next decoded operation and cache slot, the prefix length
+  and the first selector. Only that edge can use a selector that depends on
+  the predecessor. Other callers still see the original token.
+- Register and memory transfers resolve the live guest target on every visit.
+  The [indirect path](../crates/x86-runtime/src/emu/fast/loops/scalar/dispatch/indirect.rs)
+  compares the entire address before reusing a destination. Targets wider than
+  48 bits take the full check. An indirect hit keeps the caller's own stack
+  behavior, even when a call, jump and return all reach the same block.
+- A call reads its target before pushing the real return IP. Its operand may
+  alias the return slot. If the destination needs a fallback after a memory
+  read, the interpreter passes on the value it already read. A return likewise
+  loads the current stack value, including a return IP changed by the callee.
 
-The handler carries pending flag operands across branches and materializes the flags
-when needed. Bit tests update carry alone. Bit scans and multiplication can override
-individual flags while retaining earlier values for the others. Unsigned division
-declines a zero divisor, an overflowing quotient or an unsupported high half before
-writing either result. The handler rereads an IP-relative operand on each visit.
-Some [sequences share a dispatch](../crates/x86-runtime/src/emu/fast/loops/scalar/lookups.rs),
-including relative jump-table lookups, bit-field extraction, shifted trailing-zero
-counts and a bit-buffer refill that updates a cursor in guest memory. Adjacent
-byte reads check both addresses before the first read and still execute as two
-ordered byte loads. A refill can save the previous cursor in another register.
-A failed guard reports the completed operations so the interpreter can
-resume at the first unexecuted instruction. A return uses the actual stack value,
-even when the callee changed it. A
-[vector prefix](../crates/x86-runtime/src/emu/fast/loops/packed/prefix.rs)
+The handler keeps selected guest values in ARM64 registers across a branch.
+A call can supply its updated RSP to the callee's frame setup, and a run
+of pops can supply the stack address for a return. A comparison can feed
+a [relative jump table](../crates/x86-runtime/src/emu/fast/loops/scalar/dispatch/indexed.rs)
+directly, through a zero-extending copy, or past a store. The store happens
+before the table read, even if it changes the next target. An incremented
+pointer can feed a guarded byte read and bounds check. If the read fails,
+the counter and its flags remain visible and the interpreter resumes at the read.
+
+Flag-neutral blocks can carry the original comparison operands to a later
+condition. Variable shifts and unsupported partial flag producers end that
+optimization. INC and DEC retain the earlier carry. Bit tests change carry
+alone. Bit scans and multiplication can override individual flags. Division
+declines a zero divisor, an overflowing quotient or an unsupported high half
+before writing either result.
+
+[Adjacent operations](../crates/x86-runtime/src/emu/fast/loops/scalar/dispatch/pairs.rs)
+can share a dispatch while keeping separate restart points. An IP-relative
+address is constant, but each visit still reads current memory. The
+[byte handlers](../crates/x86-runtime/src/emu/fast/loops/scalar/dispatch/bytes.rs)
+can merge two adjacent bytes while preserving both ordered byte reads and the
+intermediate shifted register. Other [shared sequences](../crates/x86-runtime/src/emu/fast/loops/scalar/lookups.rs)
+include bit-field extraction, shifted trailing-zero counts and a bit-buffer
+refill that updates a cursor in guest memory. Mixed chains can also execute
+ordered 16-byte moves that preserve the upper lanes. Moves that clear those
+lanes keep their existing vector path.
+
+A [vector prefix](../crates/x86-runtime/src/emu/fast/loops/packed/prefix.rs)
 can run three or more eligible register operations. This includes horizontal reductions
 and upper-lane extraction. Two adjacent reduction trees can share one dispatch
 while retaining intermediate register writes in guest order. A [frame handler](../crates/x86-runtime/src/emu/fast/loops/frame.rs)
@@ -196,7 +222,14 @@ PORT_INTERP_BENCH_PE="$pe" PORT_INTERP_LOOPS=1 PORT_AOT=0 AW2_JIT=0 \
 
 [The batch verifier](../tools/perf/verify_pe_loops.py) runs both checks on each distinct
 input. With `--links` it also follows direct edges through two real decoded blocks.
-After each successful transfer inside the ARM64 table, it removes the ordinary
+Each trial starts with the guest's flags and no preceding ARM64 comparison.
+The [link verifier](../crates/x86-runtime/src/emu/verify/loops/links.rs)
+checks which branch inputs were written locally using the original x86
+instructions. A branch that still needs incoming flags must use Rust at
+this entry. The second block can consist of a single jump. Its budget
+admits the marker and forces an exit before a third block.
+
+After each successful transfer inside the ARM64 table, the verifier removes the ordinary
 slot hints, restores the input state and runs the warmed path again. The
 instruction count, exit, registers and memory must match the first execution.
 The completed path also has to agree with the generic interpreter. This second
@@ -309,10 +342,21 @@ processes in the same round. A faster interpreter can still lose ground
 relative to JIT if the JIT also speeds up. All four audits must agree with
 the saved instruction count.
 
+The comparison and five-mode reports store the loaded and preferred guest
+image addresses under `image_layouts.audit` and `image_layouts.runs`.
+A null entry means the runner supplied no address record. The Windows
+image may relocate between processes. This can change which guest blocks
+collide in the decode cache and affect dispatch counts. When comparing
+those counts, match the guest image address as well as the binary hash.
+Retain all rounds in the primary timing comparison.
+
 ```sh
 python3 -B tools/perf/compare_nojit.py --runs 20 \
   --baseline-runner /path/to/previous/port-runner --runner "$bin/port-runner" \
   /path/to/sqlite/run-* /path/to/zstd/run-*
+python3 -B tools/perf/compare_nojit.py --mode gap --runs 20 \
+  --baseline-runner /path/to/previous/port-runner --runner "$bin/port-runner" \
+  /path/to/sqlite/run-*
 ```
 
 [The PE timing tool](../tools/perf/bench_pe_loops.py) measures selected position-independent
@@ -336,141 +380,243 @@ physical iOS device before considering changes to defaults.
 
 ## Performance checkpoint
 
-The optimized interpreter at `5680eee4b` took **13.7% less time on SQLite**
-at 4,096 rows and **35.2% and 31.5% less time on Zstd** at 4 and 16 KiB
-than `cf7f1a9d7`. Both release builds ran the same Windows x86-64 guests on an
-Apple M3 Ultra with macOS 27.3. Zig 0.16.0 compiled SQLite 3.53.2 and Zstd 1.6.0
-at `-O2`. Each input used 20 alternating pairs with five timed samples per case
-in each process. The intervals assume independent rounds.
+The opt-in ARM64 interpreter took **20.2% less time** than the preceding
+PR build on the 4,096-row SQLite guest. It went from **11.36× to 8.99×
+warm JIT time**. The largest change was on the 8,192-row guest compiled
+for size, where the interpreter went from **16.26× to 9.64× JIT time**.
+The interpreter ran the original Windows x86-64 code. It never generated
+executable pages or called a native SQLite replacement.
 
-| Workload | Interpreter time saved | Nominal 95% interval | Time saved by case |
-| --- | ---: | ---: | --- |
-| SQLite, 1,024 rows | 13.4% | 13.1–13.9% | Scan 17.8%, join 12.1%, grouping 10.5% |
-| SQLite, 4,096 rows | 13.7% | 13.4–14.0% | Scan 17.1%, join 12.6%, grouping 10.9% |
-| SQLite, 16,384 rows | 13.2% | 12.6–13.5% | Scan 17.1%, join 12.0%, grouping 10.6% |
-| Zstd, 1 KiB | 25.7% | 25.1–26.3% | Periodic 30.0%, 32 symbols 21.0% |
-| Zstd, 4 KiB | 35.2% | 34.3–36.0% | Periodic 29.0%, 32 symbols 40.6% |
-| Zstd, 8 KiB | 28.2% | 27.1–28.7% | Periodic 28.6%, 32 symbols 27.3% |
-| Zstd, 16 KiB | 31.5% | 30.7–31.9% | Periodic 28.0%, 32 symbols 34.7% |
-| Zstd, 64 KiB | 31.4% | 30.5–32.8% | Periodic 21.5%, 32 symbols 40.4% |
+These are steady-state results from an Apple M3 Ultra running macOS 27.3.
+The [previous checkpoint](https://github.com/mweinbach/apple-silicon-port-factory/blob/2fb6693a5cffd26d91a7c5e2a9a2d2b5d97625ac/docs/INTERPRETER_LOOPS.md#performance-checkpoint)
+compared `5680eee4b` with `cf7f1a9d7`. This comparison reuses the pinned
+`5680eee4b` runner, whose runtime sources match the previous PR head
+`2fb6693a5`. The updated runtime is `c0b52d326` and the timing tools are
+at `0b2a24d4e`. Both runners used identical guest bytes and matching
+instruction counts. Timing excludes loading, translation, prewarming,
+result verification and profiling.
 
-The new build took less time in all 160 paired rounds across the eight inputs.
-All nine query cases and all ten decompression cases improved. Each SQLite
-sample ran the prepared query 16 times at 1,024 rows, four times at 4,096
-rows and once at 16,384 rows. Each Zstd sample decoded 1 MiB in frames of
-the indicated size.
+### SQLite versus warm JIT
 
-In the separate execution audits, specialized handlers already covered 97.0%
-of SQLite instructions at 4,096 rows. The new build covered 97.7%. Zstd shifted
-more work into bit-stream handlers. Their share of all guest instructions rose
-from 31.6% to 49.0% at 4 KiB and from 37.5% to 60.2% at 16 KiB. These counts
-describe where the guest instructions ran. The timing pairs measure the gains.
+Zig 0.16.0 built SQLite 3.53.2 for Windows. The guest uses an in-memory
+database. Each sample runs a prepared query over 16,384 input rows in
+total. The 4,096-row input repeats four times and the 8,192-row inputs
+repeat twice. Each of 20 balanced rounds runs both interpreters and both
+warm JITs in fresh processes. We divide the median of five samples by
+the matching process median in the same round. We give all three query
+ratios equal weight in a geometric mean, then take the median across rounds.
 
-### How much slower is the interpreter than warm JIT?
+The first two numeric columns compare each interpreter with its own JIT. Lower
+is better, and 1× means parity. The last column compares the two JITs
+directly. The nominal 95% intervals apply to interpreter time saved and
+assume independent rounds.
 
-The next table uses separate five-mode measurements. We ran five rotations
-per build and input, with each mode first once. Each ratio is the median of
-the five within-rotation geometric means. We measured the original build on
-the three primary inputs. The last three columns divide elapsed time by warm
-JIT time.
-**1× means parity and lower is faster.**
-
-| Workload | Cases | FastOp / new interpreter | Original interpreter / JIT | New interpreter / JIT | Disk AOT / JIT |
+| Rows and guest flags | Previous / JIT | Updated / JIT | Time saved | 95% interval | Updated JIT / previous JIT |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| SQLite, 4,096 rows | 3 | 2.47× | 13.188× | 11.516× | 0.975× |
-| Zstd, 4 KiB | 2 | 6.67× | 9.420× | 6.221× | 0.965× |
-| Zstd, 16 KiB | 2 | 7.23× | 9.492× | 6.515× | 0.999× |
-| zlib, 4 KiB | 3 | 10.29× | — | 2.922× | 0.997× |
-| zlib, 16 KiB | 3 | 12.52× | — | 2.473× | 0.991× |
-| Isolated kernels | 91 | 20.98× | — | 1.168× | 0.997× |
+| 1,024 · `-O2` | 11.66× | 9.43× | 19.4% | 19.0 to 19.9% | 0.996× |
+| 4,096 · `-O2` | 11.36× | 8.99× | 20.2% | 19.9 to 20.7% | 1.006× |
+| 16,384 · `-O2` | 10.92× | 8.64× | 20.7% | 20.2 to 20.8% | 1.009× |
+| 8,192 · `-O3` | 10.94× | 8.70× | 20.3% | 20.2 to 20.6% | 1.003× |
+| 8,192 · `-Os` | 16.26× | 9.64× | 40.4% | 40.3 to 40.7% | 1.002× |
 
-All five modes matched the saved x86 results and the guest instruction counts
-across 21 programs and 146 cases. In total, each mode executed 6,283,677,375
-guest instructions during the audits. Every disk AOT audit verified
-its blocks and reported zero runtime compilations.
+The interpreter took less time and moved closer to its own JIT in **all
+100 rounds**. It also ran faster in all 300 individual query comparisons.
+At 4,096 rows, throughput increased by 25.3%. The gap above parity shrank
+from 10.36 to 7.99 times the cost of a JIT run. That closes 22.8% of the
+previous gap.
 
-All 91 isolated kernels beat FastOp and finished within twice the JIT time.
-The 30 additional mixed cases used three other input sizes. At 256 elements,
-6 of 10 cases ran within twice JIT time. All 10 met that threshold at both
-4,096 and 16,384 elements. These cases are excluded from the kernel aggregate.
+The next table shows the same 4,096-row comparison in nanoseconds per
+input row. The absolute times are medians of all samples. The ratios
+come from pairs within rounds, so dividing two displayed times can give
+a slightly different result.
 
-As a control, a separate 20-pair comparison ran both release builds in JIT
-mode. New JIT time divided by original JIT time was 0.998×, 0.994× and 0.999×
-for SQLite at 4,096 rows and Zstd at 4 and 16 KiB, respectively. All three
-nominal 95% intervals included 1×.
+| Query | Previous | Updated | Previous JIT | Updated JIT | Time saved | 95% interval | Updated / JIT |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Scan | 766.9 | 622.4 | 70.1 | 70.0 | 18.6% | 18.1 to 19.8% | 8.84× |
+| Join | 3047.1 | 2365.7 | 268.2 | 268.4 | 22.5% | 22.0 to 22.9% | 8.83× |
+| Group by | 3831.6 | 3085.3 | 327.6 | 330.6 | 19.5% | 19.0 to 20.1% | 9.36× |
 
-### Sensitivity to guest compiler settings
+Of 100 rounds, 90 mapped all four guests at the preferred address.
+Restricting the comparison to those rounds changed the savings by
+less than 0.2 percentage points. In a separate two-process
+test using 20 alternating pairs per input, the interpreter saved 19.6%,
+20.1% and 20.3% at 1,024, 4,096 and 16,384 rows, and 20.5% and 40.6%
+on the two alternate builds.
 
-To check different code generation, we also compiled the same sources at
-`-O3` and `-Os` with 8,192 rows for SQLite and 8 KiB for Zstd. Each new guest
-had its own x86 control and independent expected values. We used the same
-20-pair comparison and five rotations per build. These four additional guests
-are separate from the primary matrix.
+Warm JIT timing varied slightly. In the balanced 4,096-row comparison,
+the updated JIT took 0.6% longer (0.04% to 1.6%). In separate 20-pair
+JIT comparisons, time changed by +0.3%, +0.1% and +0.8% at the three
+standard sizes. Only the interval at 16,384 rows excluded zero. Reversing
+the starting order and repeating 40 pairs per size gave changes below
+0.05% in magnitude, with all intervals including zero. There was no
+consistent JIT timing change across these measurements.
 
-We built the alternate guests by changing the optimization flag in a private
-copy of the fixture generator. To verify the new CLI, we rebuilt both libraries
-at all three levels. Every byte outside the PE timestamp and build ID matched
-the corresponding timed guest. For timing, each pair used the same saved
-binary, including its metadata.
+### What changed at branch boundaries
 
-| Guest | Flags | Interpreter time saved | Nominal 95% interval | Original / JIT | New / JIT | Disk AOT / JIT |
-| --- | --- | ---: | ---: | ---: | ---: | ---: |
-| SQLite | `-O3` | 13.5% | 13.2–13.7% | 12.59× | 10.97× | 0.979× |
-| SQLite | `-Os` | 5.3% | 5.0–5.4% | 16.96× | 16.14× | 0.959× |
-| Zstd | `-O3` | 28.0% | 27.3–29.1% | 10.70× | 7.82× | 0.991× |
-| Zstd | `-Os` | 50.0% | 49.5–50.1% | 33.81× | 16.93× | 0.987× |
+The two builds ran the same 488,998,269 guest instructions on the 4,096-row
+SQLite input. The share executed by optimized interpreter handlers rose from
+97.69% to 99.26%. Most of the improvement in dispatch counts came from
+keeping a chain in the ARM64 table for longer.
 
-Both size-optimized guests still took more than 16 times as long as warm
-JIT. On the SQLite input, specialized handler coverage was 97.7% at `-O3`
-and 84.3% at `-Os`. For Zstd the corresponding shares were 98.1% and 86.0%.
-The size-optimized Zstd symbol stream used 66.3% less interpreter time than
-the original build, while the periodic stream used 25.6% less.
+| How the scalar table entered a block | Previous | Updated |
+| --- | ---: | ---: |
+| Entered from Rust | 11,543,855 | 1,017,438 |
+| Reused a direct link | 71,348,642 | 77,209,437 |
+| Reused an indirect destination | 0 | 12,965,100 |
+| Validated the destination in the table | 5,601,879 | 535,424 |
+| **Total scalar block entries** | **88,494,376** | **91,727,399** |
+| **Block entries per invocation from Rust** | **7.67** | **90.16** |
 
-### zlib control
+That is **91.2% fewer entries from Rust** while handling more blocks.
+The old interpreter could resolve indirect targets through the full check.
+The new cache also lets repeated destinations take the shorter path.
 
-These entries show the **change in elapsed time**. Positive means slower.
-The first number comes from 20 pairs. The second comes from 40 additional
-pairs with the other build going first in the initial round.
+On this input, **13,951,928** of the 90,709,961 transfers inside ARM64
+selected a first instruction that reused an operand from the preceding
+block. Of these, 5,584,087 used the caller's stack pointer, 5,125,007 used
+a tested switch index and 3,242,834 used a byte pointer. The proportion
+ranged from 15.4% to 15.6% across the five SQLite guests. An operand can
+be live for just one edge. A memory guard can still stop the handler.
 
-| Workload | Adler-32 | CRC-32 | Inflate |
+These counts come from separate diagnostic builds. One recorded how
+each block entered the table. Another compared the actual first selector
+on each link with the ordinary selector in the decoded stream. At the same image address, both builds recorded the same
+number of ARM64 transitions as the release runner's untimed counters. They measure dispatch frequency. Only the paired
+timings measure changes in elapsed time.
+
+### Rebuilds and relocation
+
+Two release builds in separate Cargo target directories had different
+executable hashes. The 29,304 bytes of the ARM64 scalar dispatch function
+and the 3,224 bytes of its Rust chain driver matched byte for byte.
+Across five SQLite inputs and one Zstd control, 68 cross-build runs
+returned the same results and instruction counts for each input.
+
+At the preferred image base, both runners reported 1,017,438 table
+entries from Rust on the 4,096-row query set. When the loader moved the
+image, both reported 1,017,383. Internal links rose by 339 in those runs.
+A further 33 replays of the 1,024-row guest reproduced both the preferred
+and the relocated counts with the independent build. The dispatch counts matched
+at each address. The timing comparison uses the pinned release and keeps
+all rounds, including any that moved.
+
+### Signed AOT on the same SQLite guest
+
+The interpreter improvements apply when JIT and AOT are both off.
+A separate test precompiled the 4,096-row guest on macOS, linked one
+signed image with 70,145 blocks and 116,555 direct links, and compared
+it with its own JIT control. The object occupied 9,877,640 bytes before
+linking. All 488,998,269 guest instructions ran in signed AOT with zero
+runtime compilations. The JIT audit compiled 7,823 blocks at runtime.
+
+Over ten alternating pairs, the signed build took **1.011×** as long as
+warm JIT (nominal 95% interval 0.993–1.015×). The interval includes
+parity. After changing the guest entry point, the runner rejected the
+stale object. All 55 guest instructions went through the interpreter
+with no runtime compilation. This measures a prepared macOS program
+whose input was available before linking. It leaves dynamic code and
+physical iOS performance open.
+
+```sh
+python3 -B tools/perf/bench_static_aot.py --rounds 10 /path/to/sqlite/run-*
+```
+
+### Five-mode replay and controls
+
+Across 21 programs and 146 cases, all five modes agreed with the saved
+x86 results and accounted for 6,283,677,375 guest instructions per mode.
+Each input ran five rotations with each mode first once. All disk AOT
+audits reported zero runtime compilations. The table uses within-rotation
+ratios, independently of the four-way comparison above.
+
+| SQLite rows and flags | FastOp / interpreter | Interpreter / JIT | Disk AOT / JIT |
 | --- | ---: | ---: | ---: |
-| zlib, 4 KiB | +1.4% / +2.4% | +0.04% / +0.9% | -7.8% / -8.2% |
-| zlib, 16 KiB | +1.5% / +1.1% | +0.6% / +0.8% | -6.6% / -6.6% |
+| 1,024 · `-O2` | 3.081× | 9.354× | 0.957× |
+| 4,096 · `-O2` | 3.125× | 9.064× | 0.975× |
+| 16,384 · `-O2` | 3.123× | 8.643× | 0.971× |
+| 8,192 · `-O3` | 3.125× | 8.622× | 0.973× |
+| 8,192 · `-Os` | 2.897× | 9.572× | 0.966× |
 
-The Adler-32 slowdown and inflate improvement repeated at both sizes.
-For CRC-32, the 4 KiB repeat was slower, with a nominal 95% interval of
-0.2% to 1.8% more time. The other three CRC-32 intervals included zero. Both builds
-reported identical aggregate handler counts for each zlib guest.
+Across the 91 isolated kernels, the optimized interpreter was 20.79×
+as fast as FastOp and took 1.162× JIT time. All 91 ran within twice
+JIT time. These kernels exclude most of the branch, call and dispatch
+costs of a complete database query.
 
-### Remaining costs
+For Zstd 1.6.0 and zlib we measured 20 alternating pairs. A negative
+change means less interpreter time. Zstd cases are periodic data and
+a 32-symbol stream. Each sample decodes 1 MiB in frames of the indicated
+size. The zlib cases are Adler-32, CRC-32 and inflate, in that order.
+The final two columns use the separate five-mode replay.
 
-In a separate instrumented build at `4dfe9c9cf`, the ARM64 scalar chain accounted
-for 89% of sampled host instruction pointers for SQLite at 4,096 rows and
-76% and 71% for periodic Zstd at 4 and 16 KiB. For the 16 KiB symbol stream,
-35% landed in projected table reads and 21% in the guarded refill. These
-samples include useful work inside the handlers. The sampling binary was
-excluded from timing.
+| Input and flags | Time change | 95% interval | Change by case | Interpreter / JIT | Disk AOT / JIT |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Zstd 1 KiB · `-O2` | -3.7% | -4.1% to -3.5% | -5.0% / -2.4% | 8.374× | 0.977× |
+| Zstd 4 KiB · `-O2` | -3.7% | -4.7% to -2.7% | -5.4% / -2.1% | 5.933× | 0.976× |
+| Zstd 8 KiB · `-O2` | -3.9% | -4.5% to -3.0% | -5.4% / -2.0% | 7.436× | 0.997× |
+| Zstd 16 KiB · `-O2` | -3.6% | -4.8% to -2.4% | -4.8% / -1.8% | 6.306× | 0.992× |
+| Zstd 64 KiB · `-O2` | -2.4% | -3.6% to +1.2% | -3.5% / -1.3% | 4.463× | 1.001× |
+| Zstd 8 KiB · `-O3` | -4.1% | -4.8% to -3.1% | -5.0% / -2.9% | 7.447× | 0.984× |
+| Zstd 8 KiB · `-Os` | -23.0% | -23.7% to -22.6% | -31.7% / -13.5% | 12.991× | 0.988× |
+| zlib 4 KiB · `-O2` | -0.5% | -0.8% to +0.2% | -0.4% / +0.7% / -0.8% | 2.931× | 1.002× |
+| zlib 16 KiB · `-O2` | +0.3% | -0.5% to +0.9% | +0.1% / +0.7% / -0.7% | 2.377× | 1.004× |
 
-Of 33,792 SQLite samples, 24.5% fell in the branch handler and 17.6% in
-the common instruction sequence that advances and selects the next row.
-These are shares of all samples, including the work required to validate a
-transfer. Focus on common instruction pairs and redundant checks. For symbol
-streams, look for temporary reads and writes that can be eliminated inside a
-validated cycle. Keep the exact instruction budget, stack state, flags,
-memory order and resume position on every exit.
+Overall zlib results at both sizes had intervals that included zero. In 40
+additional pairs per input with the starting order reversed, elapsed
+time changed by -0.1% at 4 KiB and -0.2% at 16 KiB. Both intervals again
+included zero. CRC-32 took 0.7% and 0.3% longer in those repeats, also
+with intervals including zero. At 4 KiB, inflate improved by 1.3%
+(0.3% to 1.6%). For 64 KiB Zstd, the 40-pair repeat measured 1.9%
+less time (1.1% to 2.6%).
 
 ### Verification beyond timing
 
-A separate verifier run covered all ten library programs and the four
-additional compiler builds above. With 64 trials per candidate, it executed
-62,644 loop trials with no mismatches and excluded 780 for memory access.
-It checked 1,042,887 scalar and vector prefixes. It also replayed 698,092
-ARM64 transfers with both slot hints cleared. Warm and cold runs agreed
-on the instruction charge, exit, registers and memory. Completed paths
-matched generic execution. Transfer counts exclude 310,570 unsafe memory
-trials and 62,784 refused paths. A branch can occur in multiple trials.
+Fourteen library programs, including the alternate builds, completed
+62,644 loop trials with zero mismatches. The verifier skipped 780 trials
+for memory access. It checked 1,074,981 scalar and vector prefixes and
+725,512 transfers that stayed in ARM64 after both destination hints were
+cleared. Transfer counts exclude 321,226 unsafe memory paths and 43,903
+refusals.
 
-An earlier, separate timing study measured 2,864 eligible self-loops
-out of 3,132 candidates from 37 PE modules. Its median interpreter time was
-0.976× JIT time and its 90th percentile was 1.454×. Those prepared inputs
-do not predict the frequency or cost of short blocks in a real application.
+A separate collection of 50 Windows modules contained eligible loops in
+48. The verifier executed 2,015,248 loop trials with zero mismatches,
+skipped 688 for memory access and checked 29,295,633 scalar and vector
+prefixes. It exercised 16,961,070 transfers in ARM64, excluding 4,990,758
+unsafe memory paths and 2,051,719 refusals. Both sets use prepared
+states and can exercise one transfer many times. These checks compare
+instruction charges, resume points, register state and memory. They
+measure correctness on eligible paths and say nothing about their
+frequency during gameplay.
+
+### Remaining costs
+
+Across 39,424 samples of host instruction pointers from 12 diagnostic
+replays of the same 4,096-row SQLite guest, 28.8% landed in the shared
+branch and link handler. Another 14.4% landed in the eight instructions
+that advance and dispatch a normal row. The latter count covers 114
+rows with that exact sequence. Conditional comparison rows and other
+specialized handlers are separate. These samples include required work
+such as checking the stack and resolving a call. They do not predict
+the gain from any proposed change.
+
+Conditional branches accounted for 56,213,377 of the 77,209,437 reused
+direct links. The 50 busiest of 2,535 distinct source and destination
+pairs accounted for 33,564,070 direct hits (43.5%). One repeated pattern
+loaded and sign-extended a byte, tested it and branched on the sign
+2,258,556 times. In 1,117,611 of those transfers the next block began
+with another such check. These are observed paths through this input.
+Other inputs can take different branches.
+
+The next experiment is to combine a byte load with its sign test and
+branch, then try forwarding the address into the next check. Preserve
+general entry points, a separate instruction budget check for each
+transfer and exact state at every guard. Test both arms independently.
+
+Initial trials took longer when the chain reserved a host register for
+RBP or RSP throughout, or used a conditional select for the final branch.
+This version forwards specific operands only when the following block
+can use them.
+
+For Zstd, the next target is temporary register traffic in the guarded
+table and refill loops. Frame time and memory use on representative games
+and physical iOS hardware remain unmeasured. The experimental interpreter
+and optimizing compiler settings remain opt-in.
