@@ -179,6 +179,9 @@ fn encode(op: &FastOp, compare: Comparison) -> Option<(u16, u16)> {
         }
         K_LEA => MEMORY + wide,
         K_MOVZX_RM if matches!(sub, 8 | 16) => LOAD + size(sub)?,
+        // A resolved IP-relative MOV has no base or index. Keep the
+        // address in FastOp and use the source nibble for the load width.
+        K_MOV_RM if op.base == RNONE && op.index == RNONE => 92 | VARIANT,
         K_MOV_RM => LOAD + 2 + wide,
         K_ALU_RM if sub < A_CMP => 50 + 5 * wide + sub,
         K_MOVSX_RR if matches!(sub, 8 | 16) => 60 + 2 * wide + size(sub)?,
@@ -201,7 +204,13 @@ fn encode(op: &FastOp, compare: Comparison) -> Option<(u16, u16)> {
         if op.index > RNONE {
             return None;
         }
-        src = if id == (41 | VARIANT) { 0 } else { op.base };
+        src = if id == (41 | VARIANT) {
+            0
+        } else if id == (92 | VARIANT) {
+            wide
+        } else {
+            op.base
+        };
     }
     if dst >= 16 || src >= 16 {
         return None;
@@ -282,6 +291,7 @@ fn fuse_lookups(ops: &[FastOp], rows: &mut [u16]) {
         if (copy.kind, copy.w, copy.r1) == (K_MOV_RR, 32, 1)
             && (shr.kind, shr.w, shr.r0, shr.x, shr.imm) == (K_SHIFT_RI, 32, bytes, S_SHR, 3)
             && (old.kind, old.w, old.index) == (K_MOV_RM, 64, RNONE)
+            && old.base < RNONE
             && ![bytes, ptr].contains(&old.base)
             && bytes != ptr
             && ![bytes, ptr, out].contains(&1)
@@ -310,6 +320,7 @@ fn fuse_lookups(ops: &[FastOp], rows: &mut [u16]) {
             && bits != 1
             && (right.kind, right.w, right.r0, right.x) == (K_SHIFT_RI, 64, 1, S_SHR)
             && (load.kind, load.w, load.x, load.index, load.disp) == (K_MOV_RM, 32, 2 << 6, 1, 0)
+            && load.base < RNONE
             && load.base != 1
             && word != 1
             && word != bits

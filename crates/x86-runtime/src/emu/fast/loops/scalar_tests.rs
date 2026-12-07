@@ -580,7 +580,10 @@ fn scalar_keeps_unproved_carry_consumers_generic_steps_and_special_addresses_out
         match change {
             0 => reject[3].base |= B_ADDR32,
             1 => reject[3].base |= B_GS,
-            2 => reject[3].base = RNONE,
+            2 => {
+                reject[3].base = RNONE;
+                reject[3].index = 3;
+            }
             3 => reject[2].w = 16,
             4 => reject[3].r0 = 4,
             5 => reject[1].x = A_SBB,
@@ -596,6 +599,59 @@ fn scalar_keeps_unproved_carry_consumers_generic_steps_and_special_addresses_out
     let mut cpu = input();
     cpu.gpr[7] = words.as_mut_ptr() as u64;
     check(&ops, &cpu, 4, &mut words);
+}
+
+#[test]
+fn scalar_resolved_loads_reread_both_widths_and_stop_at_each_guard() {
+    let mut ops = decode(&[
+        0x3b, 0xc2, // cmp eax,edx
+        0x4c, 0x8b, 0x15, 0x78, 0x56, 0x34, 0x12, // mov r10,[rip+0x12345678]
+        0x8b, 0x0d, 0xf1, 0xff, 0xff, 0xff, // mov ecx,[rip-15]
+        0x4c, 0x89, 0xd0, // mov rax,r10
+        0x11, 0xc1, // adc ecx,eax
+    ]);
+    assert_eq!(ops[1].disp as u64, BASE + 9 + 0x1234_5678);
+    assert_eq!(ops[2].disp as u64, BASE);
+    for op in &ops[1..=2] {
+        assert_eq!((op.kind, op.base, op.index), (K_MOV_RM, RNONE, RNONE));
+    }
+    let mut words = [0u64; 6];
+    let base = words.as_mut_ptr() as i64;
+    for track in [0, 1] {
+        let mut cpu = input();
+        cpu.jx.lb_on = track;
+        for skew in 0..32 {
+            ops[1].disp = base + skew;
+            ops[2].disp = base + skew + 3;
+            let mut tokens = Box::default();
+            let (tag, mask) = scalar::prepare(&ops, &mut tokens, 0, ops.len()).unwrap();
+            assert_eq!(scalar::count(tag), 4);
+            for value in [0xf2a4_0c3b_8571_9960u64, u64::MAX, 0, 0xa1c0_3512] {
+                words.fill(value);
+                let mut expected = cpu.clone();
+                for op in &ops[..4] {
+                    assert!(matches!(unsafe { exec(&mut expected, op) }, Fx::Done));
+                }
+                let mut actual = cpu.clone();
+                let n =
+                    unsafe { scalar::run(&mut actual, ops.as_ptr(), tokens.as_ptr(), tag, mask) };
+                assert_eq!(n, 4);
+                same(&actual, &expected);
+            }
+        }
+        for bad in [0, 0xffff, (1i64 << 47) - 7, 1 << 48, -1] {
+            for index in 1..=2 {
+                let mut blocked = ops.clone();
+                blocked[index].disp = bad;
+                check(&blocked, &cpu, index, &mut words);
+            }
+        }
+        for flag in [B_ADDR32, B_GS, B_GS | B_ADDR32] {
+            let mut other = ops.clone();
+            other[1].base |= flag;
+            assert!(scalar::prepare(&other, &mut Box::default(), 0, other.len()).is_none());
+        }
+    }
 }
 
 #[test]

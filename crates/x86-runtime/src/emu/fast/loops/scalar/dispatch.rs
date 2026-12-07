@@ -194,10 +194,10 @@ macro_rules! address {
 }
 macro_rules! guard {
     () => {
-        concat!(
-            address!(),
-            "sub {tmp}, {addr}, #16, lsl #12\ncmp {tmp}, {limit}\nb.hi 9f\n"
-        )
+        concat!(address!(), guard!(range))
+    };
+    (range) => {
+        "sub {tmp}, {addr}, #16, lsl #12\ncmp {tmp}, {limit}\nb.hi 9f\n"
     };
     ($mask:literal) => {
         concat!(guard!(), "tst {addr}, #", $mask, "\nb.ne 9f\n")
@@ -209,8 +209,10 @@ macro_rules! guard {
 // cover both intra-granule and crossing accesses on the slow arm.
 macro_rules! ordered_load {
     ($mask:literal, $size:literal, $dst:literal) => {
+        concat!(guard!(), ordered_load!(checked, $mask, $size, $dst))
+    };
+    (checked, $mask:literal, $size:literal, $dst:literal) => {
         concat!(
-            guard!(),
             "tst {addr}, #",
             $mask,
             "\nb.ne 6f\n",
@@ -498,9 +500,21 @@ pub(super) unsafe fn run(
             // Decline the entire prefix if a linker lost the table alignment.
             "tst {table}, #0x3fff", "b.ne 9f",
             select!(),
-            // The initial dispatch jumps over this handler. Reuse space
+            // The initial dispatch jumps over these handlers. Reuse space
             // before the table's alignment boundary.
             extract!(),
+            // The decoder resolved the address, never the contents. Use
+            // the same guard and ordered load as a register-based MOV.
+            "122: ldr {addr}, [{op}, #8]",
+            guard!(range),
+            "cbnz {s:w}, 123f",
+            ordered_load!(checked, 3, "", "{v:w}"),
+            "b 124f",
+            "123:",
+            ordered_load!(checked, 7, "", "{v}"),
+            "124:", put!(),
+            "add {op}, {op}, #32", "subs {left}, {left}, #1", "b.eq 9f",
+            select!(),
             ".p2align 14",
             "3:",
             alu!("w", rr!(), put_integer!()), unary!("w", put_integer!(), "", ""),
@@ -549,7 +563,7 @@ pub(super) unsafe fn run(
             // 90..95. Sign extension through 64 bits.
             row!("tbnz {tok:w}, #7, 120b", guard!(), "ldarb {v:w}, [{addr}]", "sxtb {v:w}, {v:w}", put!()),
             row!(ordered_load!(1, "h", "{v:w}"), "sxth {v:w}, {v:w}", put!()),
-            row!(guard!(), "ldarb {v:w}, [{addr}]", "sxtb {v}, {v:w}", put!()),
+            row!("tbnz {tok:w}, #7, 122b", guard!(), "ldarb {v:w}, [{addr}]", "sxtb {v}, {v:w}", put!()),
             row!(ordered_load!(1, "h", "{v:w}"), "sxth {v}, {v:w}", put!()),
             row!("tbnz {tok:w}, #7, 61f", "ldr {v}, [{regs}, {s}, lsl #3]", "sxtw {v}, {v:w}", put!()),
             row!(ordered_load!(3, "", "{v:w}"), "sxtw {v}, {v:w}", put!()),
