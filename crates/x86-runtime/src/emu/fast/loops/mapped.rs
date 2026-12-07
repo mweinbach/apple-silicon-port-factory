@@ -383,24 +383,41 @@ impl Mapped {
                 Input::Vector(input),
             ) => {
                 let key = reg(key);
-                let flip = if invert { u128::MAX } else { 0 };
                 let update = |acc, x| {
                     let keep = match (test, reverse) {
                         (VI_PCMPEQD, _) => sk::pcmpeqd(x, key),
                         (_, true) => sk::pcmpgtd(key, x),
                         (_, false) => sk::pcmpgtd(x, key),
                     };
-                    sk::paddd(acc, x & (keep ^ flip))
+                    let data = if invert {
+                        sk::v_andn(keep, x)
+                    } else {
+                        sk::v_and(keep, x)
+                    };
+                    sk::paddd(acc, data)
                 };
-                if input.extend == Some(3) && input.bytes == 4 {
-                    single(
-                        &mut sums,
-                        starts[0],
-                        n,
-                        4,
-                        |p| unsafe { sk::pmovsx_zx(mem::load_acq(p, 32) as u128, 3, false).0 },
-                        update,
-                    );
+                if input.extend == Some(3) && input.bytes == 4 && starts[0] & 3 == 0 {
+                    // Select the compare once, keeping every mask and sum
+                    // in NEON registers for the whole input stream.
+                    let read = |p| unsafe {
+                        sk::pmovsx_zx(mem::load_acq_aligned(p, 32) as u128, 3, false).0
+                    };
+                    macro_rules! select {
+                        ($cmp:expr, $keep:expr) => {
+                            single(&mut sums, starts[0], n, 4, read, |acc, x| {
+                                sk::paddd(acc, $keep($cmp(x, key), x))
+                            })
+                        };
+                    }
+                    let below = |x, key| sk::pcmpgtd(key, x);
+                    match (test, reverse, invert) {
+                        (VI_PCMPEQD, _, true) => select!(sk::pcmpeqd, sk::v_andn),
+                        (VI_PCMPEQD, _, false) => select!(sk::pcmpeqd, sk::v_and),
+                        (_, true, true) => select!(below, sk::v_andn),
+                        (_, true, false) => select!(below, sk::v_and),
+                        (_, false, true) => select!(sk::pcmpgtd, sk::v_andn),
+                        (_, false, false) => select!(sk::pcmpgtd, sk::v_and),
+                    }
                 } else {
                     single(
                         &mut sums,
