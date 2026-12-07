@@ -315,6 +315,51 @@ class RunnerComparisons(unittest.TestCase):
                         self.assertRaises(RuntimeError):
                     compare_nojit.compare(root, guest, guest, 2, root, mode="jit")
 
+    @patch("builtins.print")
+    def test_gap_balances_all_orders_and_compares_each_build_to_its_own_jit(self, _print):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _, guest = SavedWorkloads.fixture(root)
+            candidate = root / "new"
+            candidate.write_bytes(b"new runner")
+            clocks = {(guest, "loops"): 12, (candidate, "loops"): 8,
+                      (guest, "jit"): 2, (candidate, "jit"): 1}
+            receipts = {"loops": "loop-profile region_guest_ops=42\nloop-kernel scalar_prefix guest_ops=17\n",
+                        "jit": "guest instrs 42: aot 0 (0%), runtime_jit 42 (100%)\nruntime_jit_compiles: 1 (ok)\n"}
+
+            def run(runner, binary, folder, tier, cache, *, audit):
+                self.assertEqual(binary, guest)
+                fields = [1_000_000_000]
+                for i in range(2 * len(cases("zstd"))):
+                    fields.extend([32 * i, 32 * i + clocks[runner, tier], 123])
+                packet = "TIMING01" + "".join(f"{v:016X}" for v in fields) + "\n"
+                return packet + (receipts[tier] if audit else "")
+
+            with patch("compare_nojit.launch", side_effect=run) as launch:
+                data = compare_nojit.compare(root, guest, candidate, 8, root, mode="gap")
+            self.assertEqual(data["mode"], "gap")
+            self.assertEqual(len(data["coverage"]), 4)
+            self.assertEqual([c.kwargs["audit"] for c in launch.call_args_list], [True] * 4 + [False] * 32)
+            timed = [(c.args[0], c.args[3]) for c in launch.call_args_list[4:]]
+            for start in (0, 16):
+                rows = [timed[j:j + 4] for j in range(start, start + 16, 4)]
+                self.assertTrue(all(set(row) == set(clocks) for row in rows))
+                self.assertTrue(all(set(column) == set(clocks) for column in zip(*rows)))
+                self.assertEqual(len({pair for row in rows for pair in zip(row, row[1:])}), 12)
+            for name, expected in (("loops", 2 / 3), ("jit", 1 / 2),
+                                   ("baseline_over_jit", 6), ("candidate_over_jit", 8)):
+                stats = data["comparisons"][name]
+                self.assertAlmostEqual(stats["overall"]["ratio"], expected)
+                for case in stats["cases"].values():
+                    self.assertAlmostEqual(case["ratio"], expected)
+            with self.assertRaisesRegex(RuntimeError, "sets of four"):
+                compare_nojit.compare(root, guest, candidate, 6, root, mode="gap")
+            for tier in receipts:
+                with patch.dict(receipts, {tier: receipts[tier].replace("42", "39")}), \
+                        patch("compare_nojit.launch", side_effect=run), \
+                        self.assertRaisesRegex(RuntimeError, "instruction count"):
+                    compare_nojit.compare(root, guest, candidate, 4, root, mode="gap")
+
     def test_ratios_pair_the_same_round_before_combining_queries(self):
         runs = [{"baseline": {"a": [a, a, 999], "b": [2]},
                  "candidate": {"a": [c, c, 999], "b": [8]}}

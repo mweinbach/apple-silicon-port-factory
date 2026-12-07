@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Compare interpreter or warm JIT time across two runners on one saved guest.
 
-Alternate the order of the two fresh processes each round. A ratio below
-one means the candidate took less time. Audits run outside the timed pairs.
+Compare two fresh processes in alternating order, or measure both builds
+and both modes in balanced groups of four. Audits run outside timed rounds.
 """
 
 import argparse
@@ -42,12 +42,37 @@ def paired(runs, names):
     }
 
 
+# A four-round Williams design. Each build and execution mode occupies
+# each position once, and each ordered pair occurs once back to back.
+GAP_ORDER = (
+    (0, 1, 3, 2),
+    (1, 2, 0, 3),
+    (2, 3, 1, 0),
+    (3, 0, 2, 1),
+)
+
+
+def gap_summary(runs, names):
+    """Compute all four comparisons within rounds, including each build's own JIT."""
+    def ratio(numerator, denominator):
+        return paired([{"candidate": run[numerator], "baseline": run[denominator]} for run in runs], names)
+
+    return {
+        "loops": ratio("candidate_loops", "baseline_loops"),
+        "jit": ratio("candidate_jit", "baseline_jit"),
+        "baseline_over_jit": ratio("baseline_loops", "baseline_jit"),
+        "candidate_over_jit": ratio("candidate_loops", "candidate_jit"),
+    }
+
+
 def compare(folder, baseline, candidate, count, out, *, mode="loops"):
-    require(mode in ("loops", "jit"), "unsupported comparison mode")
+    require(mode in ("loops", "jit", "gap"), "unsupported comparison mode")
+    if mode == "gap":
+        require(count >= 4 and count % 4 == 0, "gap mode requires complete sets of four rounds")
     report, guest = saved_workload(folder)
     suite, elements = report["suite"], report["elements"]
     control, names = report["results"], cases(suite)
-    expected = report["coverage"][mode]["steps"]
+    expected = report["coverage"]["loops"]["steps"]
     runners = {"baseline": baseline, "candidate": candidate}
     files = dict(runners, guest=guest)
     hashes = {key: digest(file) for key, file in files.items()}
@@ -55,31 +80,46 @@ def compare(folder, baseline, candidate, count, out, *, mode="loops"):
     root = Path(tempfile.mkdtemp(prefix=f"{suite}-{elements}-", dir=out))
     print(f"Logs in {root}", flush=True)
     coverage = {}
+    if mode == "gap":
+        arms = {f"{key}_{tier}": (runner, tier)
+                for tier in ("loops", "jit") for key, runner in runners.items()}
+    else:
+        arms = {key: (runner, mode) for key, runner in runners.items()}
 
     def measure(key, label, audit=False):
+        runner, tier = arms[key]
         d = root / f"{label}-{key}"
-        log = launch(runners[key], guest, d, mode, d / "cache", audit=audit)
+        log = launch(runner, guest, d, tier, d / "cache", audit=audit)
         times = read_times(log, report["iterations"], report["samples"], control, suite)
         if audit:
-            coverage[key] = compiled_coverage(log, mode) if mode == "jit" else interpreter_coverage(log, mode, suite)
+            coverage[key] = compiled_coverage(log, tier) if tier == "jit" else interpreter_coverage(log, tier, suite)
             require(coverage[key]["steps"] == expected, f"{key} instruction count changed")
         return times
 
-    for key in runners:
+    for key in arms:
         measure(key, "audit", True)
     runs = []
+    keys = list(arms)
     for i in range(count):
-        order = reversed(runners) if i % 2 else runners
+        if mode == "gap":
+            order = [keys[j] for j in GAP_ORDER[i % 4]]
+        else:
+            order = reversed(keys) if i % 2 else keys
         runs.append({key: measure(key, i) for key in order})
         (root / "samples.json").write_text(json.dumps(runs, indent=2) + "\n")
     require(hashes == {key: digest(file) for key, file in files.items()}, "runner or guest changed during timing")
-    summary = paired(runs, names)
     result = {k: report[k] for k in ("suite", "elements", "iterations", "samples", "oracle", "results")}
     if "library_opt" in report:
         result["library_opt"] = report["library_opt"]
-    result.update(mode=mode, runs=count, sha256=hashes, coverage=coverage, candidate_over_baseline=summary)
+    result.update(mode=mode, runs=count, sha256=hashes, coverage=coverage)
+    if mode == "gap":
+        result["comparisons"] = gap_summary(runs, names)
+        summary = {k: v["overall"] for k, v in result["comparisons"].items()}
+    else:
+        summary = result["candidate_over_baseline"] = paired(runs, names)
     (root / "results.json").write_text(json.dumps(result, indent=2) + "\n")
-    print(f"{suite} {elements} {mode} candidate / baseline", summary, flush=True)
+    label = "gap" if mode == "gap" else f"{mode} candidate / baseline"
+    print(f"{suite} {elements} {label}", summary, flush=True)
     return result
 
 
@@ -88,13 +128,15 @@ def main():
     parser.add_argument("folders", type=Path, nargs="+", help="completed bench_nojit run directories")
     parser.add_argument("--baseline-runner", type=Path, required=True)
     parser.add_argument("--runner", type=Path, required=True, help="candidate port-runner")
-    parser.add_argument("--mode", choices=("loops", "jit"), default="loops",
-                        help="compare the optimized interpreter (default) or check warm JIT time")
+    parser.add_argument("--mode", choices=("loops", "jit", "gap"), default="loops",
+                        help="compare interpreter time, JIT time, or both with each build's interpreter/JIT ratio")
     parser.add_argument("--runs", type=int, default=20, help="paired rounds per guest")
     parser.add_argument("--out-root", type=Path, default=Path("out/compare-nojit"))
     args = parser.parse_args()
     if args.runs < 2:
         parser.error("need at least two rounds to alternate runner order")
+    if args.mode == "gap" and args.runs % 4:
+        parser.error("--mode gap requires --runs to be a multiple of four")
     args.out_root.mkdir(parents=True, exist_ok=True)
     for folder in args.folders:
         compare(folder.resolve(), args.baseline_runner.resolve(), args.runner.resolve(),

@@ -299,6 +299,16 @@ assumes independent rounds. Check the raw pairs for drift. Repeat the command
 with `--mode jit` to compare warm JIT time across the same builds. This mode
 requires JIT execution of every guest instruction in both audits.
 
+To measure the remaining gap, run `--mode gap --runs 20`. It launches the
+two interpreters and their respective JITs on the same saved guest. In
+each group of four rounds, every configuration occupies each position once
+and each ordered pair occurs once in consecutive positions within a round.
+The `comparisons` object reports candidate over baseline for both modes,
+plus `baseline_over_jit` and `candidate_over_jit`. Each ratio uses the two
+processes in the same round. A faster interpreter can still lose ground
+relative to JIT if the JIT also speeds up. All four audits must agree with
+the saved instruction count.
+
 ```sh
 python3 -B tools/perf/compare_nojit.py --runs 20 \
   --baseline-runner /path/to/previous/port-runner --runner "$bin/port-runner" \
