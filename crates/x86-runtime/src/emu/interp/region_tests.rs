@@ -83,7 +83,8 @@ fn compare(head: u64, targets: [u64; 2], counter: u64, test_value: u64) {
             "budget={budget}, head={head:x} counter={counter}"
         );
         let used = loops::EXECUTED.with(|c| c.get());
-        assert_eq!(used > 0, budget >= 5, "budget={budget}");
+        let minimum = if len >= 4 { len as u32 } else { 5 };
+        assert_eq!(used > 0, budget >= minimum, "budget={budget}");
     }
     // A collision, stale stamp, mutable entry or reused arena slot must
     // decline before the first register change or stack store.
@@ -106,6 +107,106 @@ fn compare(head: u64, targets: [u64; 2], counter: u64, test_value: u64) {
             assert_eq!(stack, original);
             bc.index[s] = saved;
         }
+    }
+}
+
+#[test]
+fn counted_scans_match_each_inner_and_outer_budget_cut() {
+    for near in [false, true] {
+        for advance in [true, false] {
+            let ip = guest(|a| {
+                a.set_prefer_short_branch(!near);
+                let mut top = a.create_label();
+                let mut inner = a.create_label();
+                a.set_label(&mut top).unwrap();
+                if advance {
+                    a.mov(ecx, 0x4593).unwrap();
+                } else {
+                    a.lea(rcx, ptr(r8 + 1)).unwrap();
+                }
+                a.mov(rdx, -1i64).unwrap();
+                a.set_label(&mut inner).unwrap();
+                a.inc(rdx).unwrap();
+                if advance {
+                    a.cmp(word_ptr(r8 + rdx * 2 + 1), cx).unwrap();
+                    a.je(inner).unwrap();
+                    a.add(r8, 16).unwrap();
+                } else {
+                    a.cmp(byte_ptr(rcx + rdx), 0).unwrap();
+                    a.jne(inner).unwrap();
+                }
+                a.sub(r10d, 1).unwrap();
+                a.jne(top).unwrap();
+            });
+            let code = instructions(ip);
+            let mut bytes = [0x93u8; 16 * 8 + 1];
+            for (row, len) in [3, 7, 0, 1, 4, 2, 5, 0].into_iter().enumerate() {
+                for j in 0..len {
+                    bytes[row * 16 + 2 * j + 2] = 0x45;
+                }
+            }
+            if !advance {
+                bytes[6] = 0;
+            }
+            for count in [1, 2, 3, 7, 8] {
+                compare(
+                    ip,
+                    [code[2].ip(), code[5].ip()],
+                    count,
+                    bytes.as_ptr() as u64,
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn nested_scan_refuses_changing_inputs_and_divergent_inner_blocks_before_writing() {
+    let head = guest(|a| {
+        let mut top = a.create_label();
+        let mut inner = a.create_label();
+        a.set_label(&mut top).unwrap();
+        a.mov(rcx, r9).unwrap();
+        a.mov(rdx, -1i64).unwrap();
+        a.set_label(&mut inner).unwrap();
+        a.inc(rdx).unwrap();
+        a.cmp(byte_ptr(r8 + rdx), cl).unwrap();
+        a.jne(inner).unwrap();
+        a.add(r8, 8).unwrap();
+        a.sub(r10d, 1).unwrap();
+        a.jne(top).unwrap();
+    });
+    let code = instructions(head);
+    let (mut bc, epoch) = warm(head, [code[2].ip(), code[5].ip()]);
+    let off = |ip| bc.index[BlockCache::slot(ip)].off as usize;
+    let start = off(head);
+    let inner = off(code[2].ip());
+    let tail = off(code[5].ip());
+    let bytes = [0u8; 128];
+    let mut init = Cpu::new_zeroed();
+    init.gpr[8] = bytes.as_ptr() as u64;
+    init.gpr[10] = 6;
+    init.jx.lb_on = 1;
+    let saved = bc.ops.clone();
+    for change in 0..8 {
+        let mut before = init.clone();
+        match change {
+            0 => bc.ops[start].r1 = 10,    // live count
+            1 => bc.ops[start].r1 = 8,     // cursor of outer row
+            2 => bc.ops[start].r1 = 2,     // prior inner result
+            3 => bc.ops[start + 1].r0 = 3, // no cursor reset
+            4 => bc.ops[inner + 1].disp += 1,
+            5 => bc.ops[tail].r0 = 10, // count clobber
+            6 => bc.ops[tail + 2].imm += 1,
+            _ => before.gpr[8] = 0, // invalid address
+        }
+        let mut cpu = before.clone();
+        let result = unsafe { region::run(&mut cpu, &bc.index, &bc.ops, head, epoch, 8192) };
+        assert!(result.is_none(), "change {change}");
+        assert_eq!(cpu.gpr, before.gpr);
+        assert_eq!(cpu.last_bits, before.last_bits);
+        assert_eq!(cpu.rflags(), before.rflags());
+        bc.ops.copy_from_slice(&saved);
     }
 }
 

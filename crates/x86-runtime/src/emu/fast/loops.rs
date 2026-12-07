@@ -106,6 +106,7 @@ static VECTOR_TRANSFER: Counter = Counter::new("vector_transfer");
 static FOLD: Counter = Counter::new("fold");
 static DIAMOND: Counter = Counter::new("diamond");
 static LEAF: Counter = Counter::new("leaf");
+static ROW_SCAN: Counter = Counter::new("row_scan");
 static REGION_OPS: AtomicU64 = AtomicU64::new(0);
 
 /// Region totals include the instructions executed outside any plan. This
@@ -132,6 +133,7 @@ fn report() {
         &RECORDS,
         &DIAMOND,
         &LEAF,
+        &ROW_SCAN,
         &SCATTER,
         &RING,
         &WALK,
@@ -392,7 +394,12 @@ impl Address {
 
     #[inline]
     fn at(&self, cpu: &Cpu) -> u64 {
-        let read = |r| if r == RNONE { 0 } else { cpu.gpr[r as usize] };
+        self.at_regs(&cpu.gpr)
+    }
+
+    #[inline]
+    fn at_regs(&self, gpr: &[u64; 16]) -> u64 {
+        let read = |r| if r == RNONE { 0 } else { gpr[r as usize] };
         self.disp
             .wrapping_add(read(self.base))
             .wrapping_add(read(self.index) << self.shift)

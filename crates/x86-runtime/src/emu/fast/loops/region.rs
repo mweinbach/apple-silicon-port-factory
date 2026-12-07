@@ -7,6 +7,8 @@ use super::control::Count;
 use super::*;
 use crate::emu::block_cache::{BlkEntry, BlockCache};
 
+mod rows;
+
 pub(in crate::emu) const TAG: u8 = super::TAG - 1;
 
 pub(in crate::emu) fn candidate(ops: &[FastOp]) -> bool {
@@ -19,7 +21,7 @@ pub(in crate::emu) fn candidate(ops: &[FastOp]) -> bool {
                 && matches!(branch.x, 5 | 6)
                 && (1..=15).contains(&branch.imm.wrapping_sub(next(branch)))
         }
-        _ => false,
+        _ => rows::candidate(ops),
     }
 }
 
@@ -264,10 +266,7 @@ pub(in crate::emu) unsafe fn run(
     epoch: u32,
     budget: u32,
 ) -> Option<Progress> {
-    // Five is the longest possible path through either of these regions.
-    // The burst continues normally with any unused budget.
-    let limit = (budget / 5).min(u32::from(u16::MAX));
-    if epoch == 0 || limit == 0 {
+    if epoch == 0 || budget < 4 {
         return None;
     }
     let blocks = Blocks {
@@ -275,13 +274,19 @@ pub(in crate::emu) unsafe fn run(
         arena,
         epoch,
     };
-    let (_, ops) = blocks.get(head)?;
+    let (slot, ops) = blocks.get(head)?;
     if !candidate(ops) {
         return None;
     }
+    // Leaf calls and diamonds cost at most five operations. Row scans
+    // charge each path as it is encountered, including a partial last row.
+    let limit = (budget / 5).min(u32::from(u16::MAX));
     match ops {
-        [test, branch] => diamond(cpu, &blocks, test, branch, limit),
-        [call] => unsafe { calls(cpu, &blocks, call, limit, |p| mem::load_acq(p, 64)) },
+        [test, branch] if limit != 0 => diamond(cpu, &blocks, test, branch, limit),
+        [call] if limit != 0 => unsafe {
+            calls(cpu, &blocks, call, limit, |p| mem::load_acq(p, 64))
+        },
+        [_, _, _, _, ..] => unsafe { rows::run(cpu, &blocks, slot, ops, budget) },
         _ => None,
     }
 }
