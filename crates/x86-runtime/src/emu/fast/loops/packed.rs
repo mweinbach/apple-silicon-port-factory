@@ -318,23 +318,45 @@ impl Packed {
         if let Some((other, regs)) = self.second {
             let mut a: [u128; N] = core::array::from_fn(|i| cpu.xmm[self.regs[i] as usize]);
             let mut b: [u128; N] = core::array::from_fn(|i| cpu.xmm[regs[i] as usize]);
-            let mut reduce = |first: Binary, second: Binary| {
-                let mut p = p;
+            #[inline(never)]
+            unsafe fn pair<const N: usize>(
+                a: &mut [u128; N],
+                b: &mut [u128; N],
+                mut p: usize,
+                groups: u32,
+                first: impl Fn(u128, u128) -> u128,
+                second: impl Fn(u128, u128) -> u128,
+            ) {
+                // Keep the accumulators local across the backedge.
+                let (mut x, mut y) = (*a, *b);
                 for _ in 0..groups {
                     for i in 0..N {
                         let v = unsafe { mem::load128_acq(p) };
                         p += 16;
-                        a[i] = first.combine(a[i], v);
-                        b[i] = second.combine(b[i], v);
+                        x[i] = first(x[i], v);
+                        y[i] = second(y[i], v);
                     }
                 }
-            };
-            // Keep the hot min/max pair free of per-element opcode dispatch.
+                (*a, *b) = (x, y);
+            }
             use Binary::Int;
-            match (self.kind, other) {
-                (Int(VI_PMINUD), Int(VI_PMAXUD)) => reduce(Int(VI_PMINUD), Int(VI_PMAXUD)),
-                (Int(VI_PMAXUD), Int(VI_PMINUD)) => reduce(Int(VI_PMAXUD), Int(VI_PMINUD)),
-                (first, second) => reduce(first, second),
+            unsafe {
+                match (self.kind, other) {
+                    (Int(VI_PMINUD), Int(VI_PMAXUD)) => {
+                        pair(&mut a, &mut b, p, groups, sk::pminud, sk::pmaxud)
+                    }
+                    (Int(VI_PMAXUD), Int(VI_PMINUD)) => {
+                        pair(&mut b, &mut a, p, groups, sk::pminud, sk::pmaxud)
+                    }
+                    (first, second) => pair(
+                        &mut a,
+                        &mut b,
+                        p,
+                        groups,
+                        |a, b| first.combine(a, b),
+                        |a, b| second.combine(a, b),
+                    ),
+                }
             }
             for i in 0..N {
                 vector::put(cpu, self.regs[i], self.mode, a[i], 0);
