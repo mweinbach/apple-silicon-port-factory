@@ -405,3 +405,6 @@ mod batch_tests;
 
 #[path = "weighted_tests.rs"]
 mod weighted_tests;
+
+#[path = "bit_tables_tests.rs"]
+mod bit_tables_tests;

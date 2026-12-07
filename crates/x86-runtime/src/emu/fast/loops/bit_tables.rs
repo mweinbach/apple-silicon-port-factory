@@ -1,0 +1,359 @@
+//! Compile integer copies, extracts and masks into the ordered memory
+//! operations they feed. Each new memory result gets its own value number.
+//! In particular, a reload never aliases the value of a previous store in
+//! the compiler, even if the addresses are syntactically identical.
+
+use super::control::{Count, Step};
+use super::*;
+
+const ZERO: u8 = 16;
+const FIRST: usize = ZERO as usize + 1;
+const LIMIT: usize = 48;
+type Values = [u64; FIRST + LIMIT];
+
+// A projected value is (slot >> shift) & mask. Copies are aliases until
+// either name is defined again. Only full-width results may be pointers.
+#[derive(Clone, Copy)]
+struct Value {
+    slot: u8,
+    shift: u8,
+    mask: u64,
+}
+
+impl Value {
+    fn full(slot: u8) -> Self {
+        Self {
+            slot,
+            shift: 0,
+            mask: u64::MAX,
+        }
+    }
+
+    fn narrow(mut self, mask: u64) -> Self {
+        self.mask &= mask;
+        self
+    }
+
+    fn right(mut self, by: u8) -> Self {
+        self.shift = (self.shift + by).min(63);
+        self.mask >>= by;
+        self
+    }
+
+    fn plain(self, bits: u8) -> Option<u8> {
+        let required = W_MASK[(bits >> 4) as usize];
+        (self.shift == 0 && self.mask & required == required).then_some(self.slot)
+    }
+
+    #[inline(always)]
+    fn get(self, values: &Values) -> u64 {
+        (values[self.slot as usize] >> self.shift) & self.mask
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Action {
+    Load,
+    Save,
+    SaveLow,
+    Data,
+    Table,
+}
+
+#[derive(Clone, Copy)]
+struct Access {
+    kind: Action,
+    base: u8,
+    arg: u8,
+    mix: u8,
+    rotate: u8,
+    mask: u32,
+    disp: u64,
+}
+
+impl Access {
+    fn new(addr: Address, kind: Action, arg: u8) -> Self {
+        Self {
+            kind,
+            base: addr.base,
+            arg,
+            mix: ZERO,
+            rotate: 0,
+            mask: 0,
+            disp: addr.disp,
+        }
+    }
+
+    fn load(mut addr: Address, op: &FastOp, regs: &[Value; 16], writes: u16) -> Option<Self> {
+        let fixed = |r: u8| r == RNONE || writes & (1u16 << r) == 0;
+        if addr.index == RNONE && op.w == 64 && fixed(addr.base) && op.kind == K_MOV_RM {
+            return Some(Self::new(addr, Action::Load, ZERO));
+        }
+        if op.w != 32 || !(op.kind == K_MOV_RM || op.kind == K_ALU_RM && op.x & 63 == A_XOR) {
+            return None;
+        }
+        let mix = if op.kind == K_MOV_RM {
+            ZERO
+        } else {
+            regs[op.r0 as usize].plain(32)?
+        };
+        if addr.index == RNONE && addr.base < 16 {
+            let ptr = regs[addr.base as usize].plain(64)?;
+            return Some(Self {
+                mix,
+                ..Self::new(addr, Action::Data, ptr)
+            });
+        }
+        // SIB terms of scale one are interchangeable. A bounded index and
+        // an invariant table base permit a single numeric span check.
+        if !fixed(addr.base) && fixed(addr.index) && addr.shift == 0 {
+            core::mem::swap(&mut addr.base, &mut addr.index);
+        }
+        if !fixed(addr.base) {
+            return None;
+        }
+        let index = *regs.get(addr.index as usize)?;
+        if index.mask > 0xffff || index.shift as u32 + (64 - index.mask.leading_zeros()) > 32 {
+            return None;
+        }
+        // Fold both the index extraction and address scaling into a word
+        // rotate and mask. No bit can wrap into the selected window.
+        let rotate = index.shift.wrapping_sub(addr.shift) & 31;
+        let mask = (index.mask << addr.shift) as u32;
+        Some(Self {
+            mix,
+            rotate,
+            mask,
+            ..Self::new(addr, Action::Table, index.slot)
+        })
+    }
+
+    fn bind(&self, cpu: &Cpu) -> Option<u64> {
+        if matches!(self.kind, Action::Data) {
+            // A pointer loaded earlier in this trip can only be checked
+            // immediately before use. Check entry pointers before any store.
+            if self.arg < ZERO {
+                let p = cpu.gpr[self.arg as usize].wrapping_add(self.disp);
+                if !is_valid_guest_range(p, 4) {
+                    return None;
+                }
+            }
+            return Some(self.disp);
+        }
+        let base = if self.base == RNONE {
+            0
+        } else {
+            cpu.gpr[self.base as usize]
+        };
+        let p = base.wrapping_add(self.disp);
+        let bytes = if matches!(self.kind, Action::Table) {
+            self.mask as usize + 4
+        } else {
+            8
+        };
+        is_valid_guest_range(p, bytes).then_some(p)
+    }
+}
+
+pub(super) struct BitTables {
+    accesses: Box<[Access]>,
+    outputs: Box<[(u8, Value)]>,
+    body: Box<[FastOp]>,
+    count: Count,
+    step: Step,
+}
+
+impl BitTables {
+    pub(super) fn compile(body: &[FastOp], cc: u8) -> Option<Self> {
+        let [ops @ .., advance, test] = body else {
+            return None;
+        };
+        if ops.len() < 6 || !matches!(ops[0].kind, K_MOV_MR | K_ALU_RM) {
+            return None;
+        }
+        let step = Step::parse(advance)?;
+        let count = Count::parse(test, cc)?;
+        if step.reg == count.reg {
+            return None;
+        }
+        let mut writes = 0u16;
+        for op in ops.iter().filter(|op| op.kind != K_MOV_MR) {
+            if !matches!(op.w, 32 | 64) || !writable(op.r0) {
+                return None;
+            }
+            writes |= 1 << op.r0;
+        }
+        let changed = writes | (1 << step.reg) | (1 << count.reg);
+        let mut regs: [Value; 16] = core::array::from_fn(|i| Value::full(i as u8));
+        let mut accesses = Vec::new();
+        let mut tables = 0;
+        for op in ops {
+            let read = |r: u8| regs.get(r as usize).copied();
+            let value = match op.kind {
+                K_MOV_RR => read(op.r1)?,
+                K_MOVZX_RR if matches!(op.x, 8 | 16) => {
+                    read(op.r1)?.narrow(W_MASK[(op.x >> 4) as usize])
+                }
+                K_HI8 if op.x == 1 && (0x80..=0x83).contains(&op.r1) => {
+                    read(op.r1 & 15)?.right(8).narrow(255)
+                }
+                K_ALU_RI if op.x == A_AND => read(op.r0)?.narrow(op.imm),
+                K_SHIFT_RI if op.x == S_SHR && op.imm < u64::from(op.w) => read(op.r0)?
+                    .narrow(W_MASK[(op.w >> 4) as usize])
+                    .right(op.imm as u8),
+                K_MOV_MR if op.w == 64 && accesses.len() < LIMIT => {
+                    let addr = Address::new(op)?;
+                    if addr.index != RNONE || addr.base != RNONE && changed & (1 << addr.base) != 0
+                    {
+                        return None;
+                    }
+                    let input = read(op.r1)?;
+                    let kind = if input.plain(64).is_some() {
+                        Action::Save
+                    } else {
+                        if input.shift != 0 || input.mask != u64::from(u32::MAX) {
+                            return None;
+                        }
+                        Action::SaveLow
+                    };
+                    accesses.push(Access::new(addr, kind, input.slot));
+                    continue;
+                }
+                K_MOV_RM | K_ALU_RM if accesses.len() < LIMIT => {
+                    let load = Access::load(Address::new(op)?, op, &regs, changed)?;
+                    tables += usize::from(matches!(load.kind, Action::Table));
+                    let slot = (FIRST + accesses.len()) as u8;
+                    accesses.push(load);
+                    Value::full(slot)
+                }
+                _ => return None,
+            };
+            regs[op.r0 as usize] = value.narrow(W_MASK[(op.w >> 4) as usize]);
+        }
+        if tables < 2 {
+            return None;
+        }
+        let outputs = regs
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| writes & (1 << i) != 0)
+            .map(|(i, value)| (i as u8, value))
+            .collect();
+        Some(Self {
+            accesses: accesses.into(),
+            outputs,
+            body: ops.into(),
+            step,
+            count,
+        })
+    }
+
+    pub(super) fn heap_bytes(&self) -> usize {
+        core::mem::size_of_val(&*self.accesses)
+            + core::mem::size_of_val(&*self.outputs)
+            + core::mem::size_of_val(&*self.body)
+    }
+
+    /// Complete a trip with a dynamically invalid address using ordinary
+    /// FastOp fault handling. Reconstruct the already consumed prefix from
+    /// its actual results, without repeating any load or store.
+    #[cold]
+    unsafe fn resume(&self, cpu: &mut Cpu, values: &Values, before: usize) {
+        let mut issued = 0;
+        let saved_ip = cpu.rip;
+        for (i, &op) in self.body.iter().enumerate() {
+            if i % BLK_MAX_INSNS == 0 {
+                cpu.rip = op.ip;
+            }
+            if i % BLK_MAX_INSNS == BLK_MAX_INSNS - 1 {
+                cpu.rip = op.ip.wrapping_add(u64::from(op.len));
+            }
+            let mut inst = op;
+            if issued < before && matches!(op.kind, K_MOV_MR | K_MOV_RM | K_ALU_RM) {
+                let value = values[FIRST + issued];
+                issued += 1;
+                if op.kind == K_MOV_MR {
+                    continue;
+                }
+                // Only MOV and XOR load memory. Recover the operand of
+                // each consumed XOR so its flags are restored too.
+                if op.kind == K_ALU_RM {
+                    inst.kind = K_ALU_RI;
+                    inst.x &= 63;
+                    inst.imm = value ^ cpu.rget(op.r0, 32);
+                } else {
+                    inst.kind = K_MOV_RI;
+                    inst.imm = value;
+                }
+            }
+            let fx = unsafe { exec(cpu, &inst) };
+            debug_assert!(matches!(fx, Fx::Done));
+        }
+        cpu.rip = saved_ip;
+    }
+
+    pub(super) unsafe fn run(&self, cpu: &mut Cpu, limit: u32) -> u32 {
+        let mut addresses = [0u64; LIMIT];
+        for (p, access) in addresses.iter_mut().zip(&self.accesses) {
+            let Some(addr) = access.bind(cpu) else {
+                return 0;
+            };
+            *p = addr;
+        }
+        let mut values = [0u64; FIRST + LIMIT];
+        for trip in 0..limit {
+            values[..16].copy_from_slice(&cpu.gpr);
+            let mut finished = false;
+            for (i, access) in self.accesses.iter().enumerate() {
+                let addr = addresses[i];
+                let arg = values[access.arg as usize];
+                let value = unsafe {
+                    match access.kind {
+                        Action::Load => mem::load_acq(addr as usize, 64),
+                        Action::Save | Action::SaveLow => {
+                            let x = if matches!(access.kind, Action::SaveLow) {
+                                arg as u32 as u64
+                            } else {
+                                arg
+                            };
+                            mem::store_rel(addr as usize, 64, x);
+                            continue;
+                        }
+                        Action::Data => {
+                            let p = addr.wrapping_add(arg);
+                            if !is_valid_guest_range(p, 4) {
+                                self.resume(cpu, &values, i);
+                                finished = true;
+                                break;
+                            }
+                            mem::load_acq(p as usize, 32)
+                                ^ u64::from(values[access.mix as usize] as u32)
+                        }
+                        Action::Table => {
+                            let off =
+                                (arg as u32).rotate_right(u32::from(access.rotate)) & access.mask;
+                            mem::load_acq((addr + u64::from(off)) as usize, 32)
+                                ^ u64::from(values[access.mix as usize] as u32)
+                        }
+                    }
+                };
+                values[FIRST + i] = value;
+            }
+            if !finished {
+                for &(reg, value) in &self.outputs {
+                    cpu.rset(
+                        reg,
+                        32 + 32 * u8::from(value.mask > u32::MAX as u64),
+                        value.get(&values),
+                    );
+                }
+            }
+            self.step.finish(cpu, 1);
+            self.count.finish(cpu, 1);
+            if finished || cpu.zf {
+                return trip + 1;
+            }
+        }
+        limit
+    }
+}
