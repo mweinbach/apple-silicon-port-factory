@@ -1,13 +1,26 @@
 """Fail-closed checks for the interpreter benchmark readers. No compiler or PE needed."""
 
+import math
+import struct
 import unittest
 
 from bench_nojit import comparison, live_blocks, read_control, read_times
 from bench_pe_loops import TEST, aggregate, parse
-from loop_fixtures import SUITES, body, cases, zlib_control, zlib_files
+from loop_fixtures import SUITES, body, cases, float_bytes, zlib_control, zlib_files
 
 
 class TimingPackets(unittest.TestCase):
+    def test_float_inputs_use_two_distinct_single_streams_and_one_double(self):
+        for n in (256, 1024, 65536):
+            data = float_bytes(n)
+            self.assertEqual(len(data), 16 * n)
+            values = struct.unpack(f"<{2 * n}f{n}d", data)
+            self.assertNotEqual(values[:n], values[n:2 * n])
+            for stream in (values[:n], values[n:2 * n], values[2 * n:]):
+                self.assertTrue(all(map(math.isfinite, stream)))
+                self.assertLess(min(stream), 0)
+                self.assertGreater(max(stream), 0)
+
     def test_call_sizes_change_work_and_data_together(self):
         for n in (256, 1024, 4096):
             asm = body(16384, False, "assembly", n)

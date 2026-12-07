@@ -7,6 +7,7 @@ control, without the Windows timing and reporting wrapper.
 
 from pathlib import Path
 import re
+import struct
 import subprocess
 import zlib
 
@@ -16,11 +17,12 @@ import zlib
 # of two also keep the fixed 16-element short scan's work exact.
 ELEMENT_COUNTS = tuple(1 << shift for shift in range(8, 17))
 DEFAULT_ELEMENTS = 1024
-SUITES = ("assembly", "compiled", "scalar", "compact", "avx2", "mixed", "general", "zlib")
+SUITES = ("assembly", "compiled", "scalar", "compact", "avx2", "mixed", "general", "float", "zlib")
 
 
 def c_source(suite: str) -> Path:
-    sources = {"mixed": "loop_mixed.c", "general": "loop_general.c", "zlib": "loop_zlib.c"}
+    sources = {"mixed": "loop_mixed.c", "general": "loop_general.c",
+               "float": "loop_float.c", "zlib": "loop_zlib.c"}
     return Path(__file__).with_name(sources.get(suite, "loop_workloads.c"))
 
 
@@ -163,6 +165,14 @@ def payload_bytes(elements):
     return bytes(payload)
 
 
+def float_bytes(elements):
+    # Two independent streams of single precision values followed by one
+    # double stream. Keep the same 16 bytes per element as the integer tests.
+    singles = [((i * 3371 % 65521) - 32760) / 3191 for i in range(2 * elements)]
+    doubles = [((i * 619 % 16381) - 8190) / 1977 for i in range(elements)]
+    return struct.pack(f"<{2 * elements}f{elements}d", *singles, *doubles)
+
+
 def zlib_control(elements, iterations):
     """Compute all three expected digests outside the guest driver."""
     source = payload_bytes(elements)[:elements]
@@ -239,7 +249,7 @@ def body(iterations: int, native: bool, suite: str, elements=DEFAULT_ELEMENTS) -
     code.extend([".p2align 4", "leaf:", "lea rax, [rax + 1]", "ret", ".data", ".p2align 6"])
     # Nonzero byte payload for scanning, including high-bit bytes. One zero at
     # the final byte of the first scan. No uninitialized data is consumed.
-    payload = payload_bytes(elements)
+    payload = float_bytes(elements) if suite == "float" else payload_bytes(elements)
     if suite != "assembly":
         symbol = "_source" if native else "source"
         code.extend([f".globl {symbol}", f"{symbol}:"])
@@ -357,6 +367,8 @@ def build(root: Path, iterations: int, samples: int, oracle: bool, suite="assemb
             extra.extend(zlib_flags(root, elements, zlib_source))
         if suite == "scalar":
             extra.extend(["-fno-vectorize", "-fno-slp-vectorize", "-fno-unroll-loops"])
+        if suite == "float":
+            extra.append("-ffp-contract=off")
     subprocess.run(["zig", "cc", "-target", "x86_64-windows-gnu", "-nostdlib",
                     "-Wl,--entry,mainCRTStartup", "-Wl,--subsystem,console",
                     "-o", "loops.exe", "loops.S", *extra, "-lkernel32"], cwd=root, check=True)
