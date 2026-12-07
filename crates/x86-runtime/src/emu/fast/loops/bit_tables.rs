@@ -6,6 +6,8 @@
 use super::control::{Count, Step};
 use super::*;
 
+mod slices;
+
 const ZERO: u8 = 16;
 const FIRST: usize = ZERO as usize + 1;
 const LIMIT: usize = 48;
@@ -194,6 +196,7 @@ impl Access {
 }
 
 pub(super) struct BitTables {
+    round_lanes: u8,
     accesses: Box<[Access]>,
     outputs: Box<[(u8, Value)]>,
     carried: usize,
@@ -205,6 +208,11 @@ pub(super) struct BitTables {
 }
 
 impl BitTables {
+    #[cfg(test)]
+    pub(super) fn scheduled_lanes(&self) -> usize {
+        usize::from(self.round_lanes)
+    }
+
     #[cfg(test)]
     pub(super) fn slice_lanes(&self) -> usize {
         self.accesses
@@ -322,6 +330,7 @@ impl BitTables {
         outputs.sort_by_key(|&(r, _)| !carried(r));
         let carried = outputs.iter().take_while(|(r, _)| carried(*r)).count();
         Some(Self {
+            round_lanes: Self::round_lanes(&accesses),
             accesses: accesses.into(),
             outputs: outputs.into(),
             carried,
@@ -403,9 +412,15 @@ impl BitTables {
             }
         }
         if aligned {
-            unsafe { self.apply::<true>(cpu, limit, &addresses) }
+            unsafe {
+                match self.round_lanes {
+                    5 => self.apply::<true, 5>(cpu, limit, &addresses),
+                    4 => self.apply::<true, 4>(cpu, limit, &addresses),
+                    _ => self.apply::<true, 0>(cpu, limit, &addresses),
+                }
+            }
         } else {
-            unsafe { self.apply::<false>(cpu, limit, &addresses) }
+            unsafe { self.apply::<false, 0>(cpu, limit, &addresses) }
         }
     }
 
@@ -482,7 +497,78 @@ impl BitTables {
         }
     }
 
-    unsafe fn apply<const ALIGNED: bool>(
+    #[inline(always)]
+    unsafe fn ordered<const ALIGNED: bool>(
+        &self,
+        values: &mut Values,
+        addresses: &[u64; LIMIT],
+    ) -> Result<(), usize> {
+        let mut i = 0;
+        while i < self.accesses.len() {
+            let access = &self.accesses[i];
+            let addr = addresses[i];
+            let arg = values[access.arg as usize];
+            let value = unsafe {
+                match access.kind {
+                    Action::Load => mem::load_acq(addr as usize, 64),
+                    Action::Save | Action::SaveLow => {
+                        let x = if matches!(access.kind, Action::SaveLow) {
+                            arg as u32 as u64
+                        } else {
+                            arg
+                        };
+                        mem::store_rel(addr as usize, 64, x);
+                        i += 1;
+                        continue;
+                    }
+                    Action::Data => {
+                        let p = addr.wrapping_add(arg);
+                        if !is_valid_guest_range(p, 4) {
+                            return Err(i);
+                        }
+                        mem::load_acq(p as usize, 32)
+                            ^ u64::from(values[access.mix as usize] as u32)
+                    }
+                    Action::ByteSlices => {
+                        let n = usize::from(access.run);
+                        match (ALIGNED, n / 3) {
+                            (true, 4) => self.byte_slices::<true>(values, addresses, i, 4),
+                            (true, 5) => self.byte_slices::<true>(values, addresses, i, 5),
+                            (_, lanes) => self.byte_slices::<ALIGNED>(values, addresses, i, lanes),
+                        }
+                        i += n;
+                        continue;
+                    }
+                    Action::Table => {
+                        let end = i + access.run as usize;
+                        debug_assert!(end <= self.accesses.len());
+                        // Each step can depend on any preceding result.
+                        // Keep the original read and write order when
+                        // unrolling the inner loop.
+                        while i + 4 <= end {
+                            self.lookup::<ALIGNED>(values, addresses, i);
+                            self.lookup::<ALIGNED>(values, addresses, i + 1);
+                            self.lookup::<ALIGNED>(values, addresses, i + 2);
+                            self.lookup::<ALIGNED>(values, addresses, i + 3);
+                            i += 4;
+                        }
+                        while i < end {
+                            self.lookup::<ALIGNED>(values, addresses, i);
+                            i += 1;
+                        }
+                        continue;
+                    }
+                }
+            };
+            values[FIRST + i] = value;
+            i += 1;
+        }
+        Ok(())
+    }
+
+    // N is zero for the general schedule. Only run() may select a nonzero
+    // N, after validating alignment and matching the compiled lane count.
+    unsafe fn apply<const ALIGNED: bool, const N: usize>(
         &self,
         cpu: &mut Cpu,
         limit: u32,
@@ -493,73 +579,22 @@ impl BitTables {
         values[..16].copy_from_slice(&cpu.gpr);
         previous[..16].copy_from_slice(&cpu.gpr);
         for trip in 0..limit {
-            let mut i = 0;
-            while i < self.accesses.len() {
-                let access = &self.accesses[i];
-                let addr = addresses[i];
-                let arg = values[access.arg as usize];
-                let value = unsafe {
-                    match access.kind {
-                        Action::Load => mem::load_acq(addr as usize, 64),
-                        Action::Save | Action::SaveLow => {
-                            let x = if matches!(access.kind, Action::SaveLow) {
-                                arg as u32 as u64
-                            } else {
-                                arg
-                            };
-                            mem::store_rel(addr as usize, 64, x);
-                            i += 1;
-                            continue;
-                        }
-                        Action::Data => {
-                            let p = addr.wrapping_add(arg);
-                            if !is_valid_guest_range(p, 4) {
-                                if trip != 0 {
-                                    self.finish(cpu, previous);
-                                }
-                                self.resume(cpu, values, i);
-                                self.step.finish(cpu, 1);
-                                self.count.finish(cpu, 1);
-                                return trip + 1;
-                            }
-                            mem::load_acq(p as usize, 32)
-                                ^ u64::from(values[access.mix as usize] as u32)
-                        }
-                        Action::ByteSlices => {
-                            let n = usize::from(access.run);
-                            match (ALIGNED, n / 3) {
-                                (true, 4) => self.byte_slices::<true>(values, addresses, i, 4),
-                                (true, 5) => self.byte_slices::<true>(values, addresses, i, 5),
-                                (_, lanes) => {
-                                    self.byte_slices::<ALIGNED>(values, addresses, i, lanes)
-                                }
-                            }
-                            i += n;
-                            continue;
-                        }
-                        Action::Table => {
-                            let end = i + access.run as usize;
-                            debug_assert!(end <= self.accesses.len());
-                            // Each step can depend on any preceding result.
-                            // Keep the original read and write order when
-                            // unrolling the inner loop.
-                            while i + 4 <= end {
-                                self.lookup::<ALIGNED>(values, addresses, i);
-                                self.lookup::<ALIGNED>(values, addresses, i + 1);
-                                self.lookup::<ALIGNED>(values, addresses, i + 2);
-                                self.lookup::<ALIGNED>(values, addresses, i + 3);
-                                i += 4;
-                            }
-                            while i < end {
-                                self.lookup::<ALIGNED>(values, addresses, i);
-                                i += 1;
-                            }
-                            continue;
-                        }
-                    }
-                };
-                values[FIRST + i] = value;
-                i += 1;
+            let executed = if N == 0 {
+                unsafe { self.ordered::<ALIGNED>(values, addresses) }
+            } else {
+                unsafe { self.round::<N>(values, addresses) }
+            };
+            if let Err(i) = executed {
+                // Only dynamic data addresses can fail after binding.
+                // Reconstruct the prefix from this bank, preserving any
+                // values left over from the last complete iteration.
+                if trip != 0 {
+                    self.finish(cpu, previous);
+                }
+                unsafe { self.resume(cpu, values, i) };
+                self.step.finish(cpu, 1);
+                self.count.finish(cpu, 1);
+                return trip + 1;
             }
             let next = self
                 .counter

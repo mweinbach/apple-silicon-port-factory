@@ -253,3 +253,112 @@ fn interleaved_byte_tables_keep_each_dependency_and_fault_resume_value() {
         }
     }
 }
+
+// Deliberately use different registers, arbitrary spill slots and
+// independently addressed table planes. The schedule depends only on
+// memory actions and the projected values, never a particular binary.
+fn four_planes(lanes: usize, change: u8) -> Vec<FastOp> {
+    assemble(|a| {
+        a.set_prefer_short_branch(false);
+        let mut top = a.create_label();
+        a.set_label(&mut top).unwrap();
+        let words = [eax, ecx, ebx, esi, r15d];
+        let lo = [al, cl, bl, sil, r15b];
+        let out = [r8d, r9d, r11d, r12d, r13d];
+        a.mov(qword_ptr(rbp), rdx).unwrap();
+        a.mov(qword_ptr(rbp + 8), r10).unwrap();
+        for j in 0..lanes - 1 {
+            a.xor(words[j], dword_ptr(rdx + (j as i32) * 4)).unwrap();
+        }
+        a.mov(r8d, eax).unwrap();
+        if change == 1 {
+            a.mov(r8, qword_ptr(rbp + 8)).unwrap();
+        } else {
+            a.mov(qword_ptr(rbp + 16), r8).unwrap();
+        }
+        a.mov(r11, qword_ptr(rbp + if change == 2 { 24 } else { 0 }))
+            .unwrap();
+        a.xor(words[lanes - 1], dword_ptr(r11 + (lanes as i32 - 1) * 4))
+            .unwrap();
+        for j in 0..lanes {
+            a.mov(edi, words[j]).unwrap();
+            a.shr(edi, 8).unwrap();
+            a.movzx(edi, dil).unwrap();
+            a.mov(out[j], dword_ptr(r14 + rdi * 4 + 2048)).unwrap();
+            a.movzx(edi, lo[j]).unwrap();
+            a.xor(out[j], dword_ptr(r14 + rdi * 4 + 32)).unwrap();
+        }
+        for j in 0..lanes {
+            a.mov(edi, words[j]).unwrap();
+            a.shr(edi, 14).unwrap();
+            a.and(edi, 0x3fc).unwrap();
+            a.xor(out[j], dword_ptr(r14 + rdi + 1024)).unwrap();
+        }
+        for j in 0..lanes {
+            if j == 0 {
+                a.mov(rdi, qword_ptr(rbp + 16)).unwrap();
+            } else {
+                if j == 1 {
+                    a.mov(r10, qword_ptr(rbp + 8)).unwrap();
+                }
+                if j == lanes - 1 {
+                    a.mov(rdx, qword_ptr(rbp)).unwrap();
+                }
+                a.mov(edi, words[j]).unwrap();
+            }
+            a.shr(edi, if change == 3 && j == 2 { 25 } else { 24 })
+                .unwrap();
+            a.xor(out[j], dword_ptr(r14 + rdi * 4 + 3072)).unwrap();
+            a.mov(words[j], out[j]).unwrap();
+        }
+        if change == 4 {
+            a.mov(rdi, qword_ptr(rbp + 16)).unwrap();
+        }
+        a.add(rdx, lanes as i32 * 4).unwrap();
+        a.sub(r10d, 1).unwrap();
+        a.jne(top).unwrap();
+    })
+}
+
+#[test]
+fn scheduled_byte_planes_keep_all_reloads_and_fall_back_on_a_different_schedule() {
+    for lanes in 4..=5 {
+        for change in 0..=4 {
+            let ops = four_planes(lanes, change);
+            let Some(Kernel::BitTables(plan)) = Kernel::compile(&ops) else {
+                panic!("no plan {change}")
+            };
+            assert_eq!(
+                plan.scheduled_lanes(),
+                if matches!(change, 0 | 2) { lanes } else { 0 }
+            );
+            for skew in [0usize, 1, 3, 7] {
+                let mut data: [u8; 5000] = core::array::from_fn(|i| (i * 59 + i / 7) as u8);
+                let base = data.as_mut_ptr() as u64;
+                let aligned = base.wrapping_neg() as usize & 7;
+                let p = base + aligned as u64;
+                for frame in [11usize, 520, 4240, 4337] {
+                    let mut cpu = input();
+                    cpu.gpr[2] = p + 4329 + skew as u64;
+                    cpu.gpr[5] = p + frame as u64 + skew as u64;
+                    cpu.gpr[10] = 0x9abc_0000_0000_0007;
+                    cpu.gpr[14] = p + (skew & 1) as u64;
+                    let slot = aligned + frame + skew + 24;
+                    for ptr in [p + 4400, 0] {
+                        for limit in [0, 1, 3, 7, 11] {
+                            // An invalid dynamic reload completes this trip
+                            // through FastOp, then returns to the outer loop.
+                            let bound = if ptr == 0 && change == 2 {
+                                limit.min(1)
+                            } else {
+                                limit
+                            };
+                            data[slot..slot + 8].copy_from_slice(&ptr.to_le_bytes());
+                            assert_eq!(compare(&ops, &cpu, bound, &mut data), bound.min(7));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
