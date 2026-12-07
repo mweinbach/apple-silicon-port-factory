@@ -704,18 +704,20 @@ enum RegionCase {
     Jumps,
     Constants,
     Bounds,
+    Carry,
     Dynamic,
     Memory,
 }
 
 impl RegionCase {
-    const ALL: [Self; 5] = [Self::Jumps, Self::Constants, Self::Bounds, Self::Dynamic, Self::Memory];
+    const ALL: [Self; 6] = [Self::Jumps, Self::Constants, Self::Bounds, Self::Carry, Self::Dynamic, Self::Memory];
 
     fn tail(self) -> u64 {
         match self {
             Self::Jumps => 20,
             Self::Constants => 19,
             Self::Bounds => 22,
+            Self::Carry => 21,
             Self::Dynamic | Self::Memory => 16,
         }
     }
@@ -759,6 +761,18 @@ fn region_loop(light: bool, case: RegionCase) -> (u64, aot::VerifyAotBatch, aot:
         0x75, 0xe2,              // jne entry
         0xcc, 0xcc,              // exit / other
     ];
+    let carry = [
+        0x0f, 0xb6, 0xd3,        // movzx edx,bl
+        0x81, 0xc2, 0, 1, 0, 0,  // add edx,256
+        0x72, 19,                // jc other
+        0x89, 0xd2,              // next: mov edx,edx (zero-extend at direct entry)
+        0x81, 0xea, 255, 0, 0, 0,// sub edx,255
+        0x72, 9,                 // jc other (only proved from the first entry)
+        0x48, 0x01, 0xd0,        // tail: add rax,rdx
+        0x83, 0xe9, 1,           // sub ecx,1
+        0x75, 0xe3,              // jne entry
+        0xcc, 0xcc,              // exit / other
+    ];
     let mut dynamic = [
         0x89, 0xda,              // mov edx, ebx
         0x83, 0xc2, 1,           // add edx, 1
@@ -778,6 +792,7 @@ fn region_loop(light: bool, case: RegionCase) -> (u64, aot::VerifyAotBatch, aot:
         RegionCase::Jumps => &jumps[..],
         RegionCase::Constants => &branches[..],
         RegionCase::Bounds => &bounds[..],
+        RegionCase::Carry => &carry[..],
         RegionCase::Dynamic | RegionCase::Memory => &dynamic[..],
     };
     let ptr = arena_alloc(0x1000, 64);
@@ -971,11 +986,16 @@ fn joined_aot_memory_comparisons_keep_reads_guards_and_both_exits() {
 
 #[test]
 fn joined_aot_bounds_are_local_to_the_entry_that_proved_them() {
-    let (ip, baseline, optimized) = region_loop(false, RegionCase::Bounds);
+    check_entry_bounds(RegionCase::Bounds);
+    check_entry_bounds(RegionCase::Carry);
+}
+
+fn check_entry_bounds(case: RegionCase) {
+    let (ip, baseline, optimized) = region_loop(false, case);
     let mut bc = Box::new(BlockCache::new());
     let mut cache = jit::JitCache::new();
     for (offset, input) in (0..256u64).map(|v| (0, v))
-        .chain([0, 255, 510, 511, 512, u32::MAX as u64].map(|v| (11, v)))
+        .chain([0, 1, 254, 255, 256, 510, 511, 512, u32::MAX as u64].map(|v| (11, v)))
     {
         let entry = ip + offset;
         let mut run = |batch: &aot::VerifyAotBatch| {
@@ -992,9 +1012,14 @@ fn joined_aot_bounds_are_local_to_the_entry_that_proved_them() {
         };
         let actual = run(&optimized);
         assert_eq!(actual, run(&baseline), "offset={offset} input={input}");
-        let value = u64::from((input as u32).wrapping_add(1));
-        let rejected = value >= 512;
-        assert_eq!(actual.1, ip + 30 + u64::from(rejected));
+        let (value, rejected) = if matches!(case, RegionCase::Carry) && offset != 0 {
+            (u64::from((input as u32).wrapping_sub(255)), input < 255)
+        } else {
+            let value = u64::from((input as u32).wrapping_add(1));
+            (value, value >= 512)
+        };
+        assert_eq!(actual.1, ip + case.tail() + 8 + u64::from(rejected));
+        assert_eq!(actual.2[2], value);
         assert_eq!(actual.2[0], if rejected { 0 } else { value });
     }
 }
@@ -1547,6 +1572,7 @@ fn bench_region_loop(case: RegionCase) {
             RegionCase::Jumps => "linked AOT",
             RegionCase::Constants => "linked conditional AOT",
             RegionCase::Bounds => "linked bounds AOT",
+            RegionCase::Carry => "linked carry AOT",
             RegionCase::Dynamic => "linked dynamic AOT",
             RegionCase::Memory => "linked memory comparison AOT",
         };

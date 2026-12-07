@@ -322,6 +322,9 @@ unsafe fn join(
         // Values from a predecessor can prove the next conditional even if
         // the independently compiled entry still needs both successors.
         unsafe { fold_branch(bc, &mut candidate, &mut delta) };
+        if delta.branches != 0 && candidate.live_out == 0 {
+            simplify_runs(&mut candidate, &mut delta, &published);
+        }
 
         // A single comparison can share the predecessor's state. Keep both
         // dynamic exits, the independent entry and any read and guard.
@@ -521,8 +524,8 @@ fn simplify_runs(p: &mut Prep, stats: &mut OptStats<u8>, published: &[u8]) {
     }
 }
 
-/// Fold only proven forward conditional transfers. Keep the original compare if
-/// the selected successor observes its flags. No successor bytes are speculated here.
+/// A branch may consume an earlier producer across flag-neutral register
+/// operations. Stop at any unknown effect or intervening fault boundary.
 unsafe fn fold_branch(bc: *mut BlockCache, p: &mut Prep, stats: &mut OptStats<u8>) {
     use fast::*;
     let Term::Jcc {
@@ -534,11 +537,17 @@ unsafe fn fold_branch(bc: *mut BlockCache, p: &mut Prep, stats: &mut OptStats<u8
     if p.k < 2 || p.host || p.target_host || target <= p.ops[0].ip || !(1..=16).contains(&cc) {
         return;
     }
-    let cmp = p.ops[p.k - 2];
-    if !matches!(cmp.kind, K_CMPJ_RR | K_CMPJ_RI) || !pure(&cmp) {
+    let Some(i) = p.ops[..p.k - 1]
+        .iter()
+        .rposition(|op| !pure(op) || op_flags(op).1 != 0)
+    else {
+        return;
+    };
+    let producer = p.ops[i];
+    if !region_op(&producer) || op_flags(&producer) != (0, FALL) {
         return;
     }
-    let Some(taken) = facts::predicate(&p.ops[..p.k - 2], &cmp, cc) else {
+    let Some(taken) = facts::predicate(&p.ops[..i], &producer, cc) else {
         return;
     };
     let dst = if taken { target } else { fall };
@@ -552,8 +561,10 @@ unsafe fn fold_branch(bc: *mut BlockCache, p: &mut Prep, stats: &mut OptStats<u8
     p.term = Term::Jmp(dst);
     p.ops[p.k - 1].kind = K_JMP;
     p.ops[p.k - 1].imm = dst;
-    if p.live_out == 0 {
-        p.ops[p.k - 2].kind = K_NOP;
+    // Only a pure comparison may disappear here. An arithmetic instruction
+    // also defines its destination. A guarded input must still be read.
+    if p.live_out == 0 && pure(&producer) && !writes(&producer) {
+        p.ops[i].kind = K_NOP;
         stats.removed += 1;
     }
     stats.branches += 1;
@@ -572,6 +583,11 @@ pub(super) unsafe fn optimize(
     // references into the decode arena are copied before the next lookup.
     unsafe {
         fold_branch(bc, p, &mut stats);
+        if stats.branches != 0 && p.live_out == 0 {
+            // Once the selected edge no longer observes the flags, the
+            // producer may become a move or an overwritten definition.
+            simplify_runs(p, &mut stats, &[]);
+        }
         join(bc, p, text, factory, &mut stats, guards);
     }
     stats
@@ -905,6 +921,66 @@ mod tests {
             ], // GS-relative access ends the proof
         ] {
             assert_eq!(build(code, 1024, true).1.branches, 0, "{code:x?}");
+        }
+    }
+
+    #[test]
+    fn arithmetic_branches_keep_the_value_and_use_the_producers_inputs() {
+        for (body, cc, expected) in [
+            (&[0x31, 0xc0][..], 0x74, Some(true)),    // xor eax,eax / jz
+            (&[0x29, 0xc0], 0x72, Some(false)),       // sub eax,eax / jc
+            (&[0x83, 0xe0, 0x7f], 0x78, Some(false)), // and eax,127 / js
+            (&[0x83, 0xc8, 1], 0x74, Some(false)),    // or eax,1 / jz
+            (&[0xb8, 1, 0, 0, 0, 0xf7, 0xd8], 0x72, Some(true)), // neg eax / jc
+            (
+                &[0xb8, 0xff, 0xff, 0xff, 0x7f, 0x83, 0xc0, 1, 0x89, 0xc8],
+                0x70,
+                Some(true),
+            ),
+            (
+                &[0x48, 0xc7, 0xc0, 255, 255, 255, 255, 0x48, 0x83, 0xc0, 1],
+                0x72,
+                Some(true),
+            ),
+            (&[0x0f, 0xb6, 0xc3, 0x01, 0xc0], 0x72, Some(false)), // add eax,eax / jc
+            (&[0x31, 0xc0, 0x23, 0x02], 0x74, Some(true)),        // and eax,[rdx] / jz
+            (&[0x31, 0xc0, 0x89, 0xc8], 0x74, Some(true)),        // MOV preserves ZF
+            (&[0x31, 0xc0, 0x89, 0x02], 0x74, None),              // intervening fault boundary
+            (&[0x31, 0xc0, 0x11, 0xc8], 0x74, None),              // ADC
+            (&[0x01, 0xc0], 0x72, None),                          // carry varies
+            (&[0x09, 0xc0], 0x74, None),                          // zero varies
+            (&[0x83, 0xc0, 1], 0x70, None),                       // overflow varies
+        ] {
+            let mut code = body.to_vec();
+            code.extend([cc, 1, 0xcc, 0xcc]);
+            let (p, stats) = build(&code, 1024, true);
+            assert_eq!(stats.branches, u8::from(expected.is_some()), "{body:x?}");
+            if let Some(taken) = expected {
+                let dst = p.ops[0].ip + body.len() as u64 + 2 + u64::from(taken);
+                assert!(matches!(p.term, Term::Jmp(t) if t == dst), "{body:x?}");
+                assert!(p.ops[..p.k - 1].iter().any(writes), "{body:x?}");
+                if body.ends_with(&[0x23, 2]) {
+                    assert_eq!(p.ops[p.k - 2].kind, K_ALU_RM);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn folded_branches_expose_dead_arithmetic_but_keep_live_values_and_reads() {
+        for (body, kind) in [
+            (&[0xb8, 13, 0, 0, 0, 0x83, 0xe8, 13][..], K_MOV_RI), // mov eax,13 / sub eax,13
+            (&[0x31, 0xc0, 0x23, 0x02], K_ALU_RM),                // and eax,[rdx] must read
+        ] {
+            let mut code = body.to_vec();
+            code.extend([0x74, 1, 0xcc, 0x31, 0xd2, 0xcc]); // jz taken / trap / xor edx,edx
+            let (p, stats) = build(&code, 1024, true);
+            assert_eq!(stats.branches, 1);
+            assert_eq!(p.ops[p.k - 2].kind, kind);
+            if kind == K_MOV_RI {
+                assert_eq!(p.ops[0].kind, K_NOP);
+                assert_eq!(p.ops[p.k - 2].imm, 0);
+            }
         }
     }
 

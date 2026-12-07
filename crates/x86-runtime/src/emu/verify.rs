@@ -396,7 +396,7 @@ pub struct BinaryVerifyReport {
     pub aot_mismatches: usize,
     /// Unlinked AOT comparisons that actually ran across at least one interior jump.
     pub aot_region_trials: usize,
-    /// Unsafe reference reads in a cloned tail. The original block was still tested.
+    /// Unsafe reference accesses in a cloned tail. The original block was still tested.
     pub aot_region_skipped_mem: usize,
     pub linked_region_skipped_mem: usize,
     pub linked_traces_tested: usize,
@@ -2497,9 +2497,18 @@ mod tests {
             &[0xc1, 0xe0, 8, 0x84, 0xc0, 0x74], // test al,al
             &[0xc1, 0xe0, 8, 0x66, 0x85, 0xc0, 0x74], // test ax,ax can vary
             &[0x0d, 0x80, 0, 0, 0, 0x3c, 0, 0x7c], // cmp al,0 / jl
+            &[0x31, 0xc0, 0x74], // xor eax,eax / jz
+            &[0x89, 0xc8, 0x29, 0xc8, 0x72], // sub eax,ecx / jc
+            &[0x83, 0xe0, 0x7f, 0x78], // and eax,127 / js
+            &[0x83, 0xc8, 1, 0x74], // or eax,1 / jz
+            &[0xb8, 1, 0, 0, 0, 0xf7, 0xd8, 0x72], // neg eax / jc
+            &[0x0f, 0xb6, 0xc3, 0x01, 0xc0, 0x72], // add eax,eax / jc
+            &[0xb8, 0xff, 0xff, 0xff, 0x7f, 0x83, 0xc0, 1, 0x89, 0xc8, 0x70], // jo across MOV
+            &[0x31, 0xc0, 0x23, 2, 0x74], // and eax,[rdx] / jz
+            &[0x31, 0xc0, 0x83, 0xf8, 1, 0x89, 0xc8, 0x72], // cmp / mov / jb
         ] {
             let mut code = body.to_vec();
-            // Both successors consume flags from the original comparison.
+            // Both successors consume flags from the original producer.
             code.extend([4, 0x0f, 0x92, 0xc2, 0xc3, 0x0f, 0x9a, 0xc2, 0xc3]); // setb dl / ret, setp dl / ret
             let mapped = MappedPe::from_bytes("predicates.dll", &synth_pe(&code)).unwrap();
             let cfg = VerifyConfig {

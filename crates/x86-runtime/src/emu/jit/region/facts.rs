@@ -2,7 +2,7 @@
 //! definitely set, possibly set, or definitely clear. A branch proof must hold
 //! for all values represented by the operands, including wraparound.
 
-use super::{mask, region_op, writes, A_ADD, A_AND, A_OR, A_SUB, A_TEST, A_XOR};
+use super::{mask, region_op, writes, A_ADD, A_AND, A_CMP, A_OR, A_SUB, A_TEST, A_XOR};
 use crate::emu::fast::*;
 use crate::emu::Cpu;
 
@@ -263,7 +263,7 @@ impl Values {
 }
 
 /// Start after the last operation whose register effects are not modeled.
-pub(super) fn predicate(body: &[FastOp], cmp: &FastOp, cc: u8) -> Option<bool> {
+pub(super) fn predicate(body: &[FastOp], producer: &FastOp, cc: u8) -> Option<bool> {
     let mut state = Values::new();
     let start = body
         .iter()
@@ -274,20 +274,86 @@ pub(super) fn predicate(body: &[FastOp], cmp: &FastOp, cc: u8) -> Option<bool> {
             state.assign(op, i);
         }
     }
-    let m = mask(cmp.w);
-    let a = state.get(cmp.r0).narrow(m);
-    let b = if cmp.kind == K_CMPJ_RR {
-        state.get(cmp.r1).narrow(m)
-    } else {
-        Value {
-            bits: Bits::constant(cmp.imm & m),
+    let m = mask(producer.w);
+    let a = state.get(producer.r0).narrow(m);
+    let b = match producer.kind {
+        K_NEG_R => return prove(A_SUB, Bits::constant(0), a.bits, false, producer.w, cc),
+        K_CMPJ_RR | K_ALU_RR => state.get(producer.r1).narrow(m),
+        K_CMPJ_RI | K_ALU_RI => Value {
+            bits: Bits::constant(producer.imm & m),
             origin: u8::MAX,
-        }
+        },
+        K_ALU_RM => Value {
+            bits: Bits::UNKNOWN.restrict(m),
+            origin: u8::MAX,
+        },
+        _ => return None,
     };
-    prove(cmp.x & 63, a.bits, b.bits, a.same(b), cmp.w, cc)
+    prove(producer.x & 63, a.bits, b.bits, a.same(b), producer.w, cc)
 }
 
 fn prove(sub: u8, a: Bits, b: Bits, same: bool, w: u8, cc: u8) -> Option<bool> {
+    match sub {
+        A_ADD => prove_add(a, b, same, w, cc),
+        A_SUB | A_CMP => compare(A_CMP, a, b, same, w, cc),
+        A_AND | A_TEST => compare(A_TEST, a, b, same, w, cc),
+        A_OR | A_XOR => {
+            let result = match sub {
+                A_OR => a.or(b),
+                _ if same => Bits::constant(0),
+                _ => a.xor(b),
+            };
+            compare(A_TEST, result, result, true, w, cc)
+        }
+        _ => None,
+    }
+}
+
+/// All completions must agree on the requested condition. Compare with
+/// the space remaining in the word to test unsigned carry without wrapping.
+fn prove_add(a: Bits, b: Bits, same: bool, w: u8, cc: u8) -> Option<bool> {
+    let m = mask(w);
+    let result = if same {
+        a.project(|x| x << 1)
+    } else {
+        a.add(b)
+    }
+    .restrict(m);
+    let sign = Bits::constant(1 << (w - 1));
+    let zero = result.equal(Bits::constant(0));
+    let negative = result.and(sign).equal(sign);
+    let carry = if a.possible <= m - b.possible {
+        Some(false)
+    } else if a.ones > m - b.ones {
+        Some(true)
+    } else {
+        None
+    };
+    let overflow = || {
+        let different = if same { Bits::constant(0) } else { a.xor(b) };
+        different.invert().and(a.xor(result)).and(sign).equal(sign)
+    };
+    let less = || Some(negative? != overflow()?);
+    let either = |x: Option<bool>, y: Option<bool>| match (x, y) {
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (Some(false), Some(false)) => Some(false),
+        _ => None,
+    };
+    let yes = match (cc - 1) | 1 {
+        1 => overflow()?,
+        3 => carry?,
+        5 => zero?,
+        7 => either(carry, zero)?,
+        9 => negative?,
+        11 => result.restrict(255).exact()?.count_ones() & 1 == 0,
+        13 => less()?,
+        15 => either(less(), zero)?,
+        _ => return None,
+    };
+    Some(yes ^ (cc & 1 == 0))
+}
+
+fn compare(sub: u8, a: Bits, b: Bits, same: bool, w: u8, cc: u8) -> Option<bool> {
     let test = sub == A_TEST;
     let result = a.and(b);
     let exact = if test {
@@ -339,7 +405,6 @@ fn prove(sub: u8, a: Bits, b: Bits, same: bool, w: u8, cc: u8) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::emu::jit::A_CMP;
 
     fn classes(w: u8) -> Vec<(Bits, Vec<u64>)> {
         let mut classes = Vec::new();
@@ -406,11 +471,33 @@ mod tests {
     }
 
     #[test]
+    fn additions_of_the_same_value_keep_correlated_carries() {
+        let mut cpu = Cpu::new_zeroed();
+        for w in [8, 16, 32, 64] {
+            for (a, xs) in classes(w) {
+                for x in xs {
+                    cpu.update_flags_add(x, x, u32::from(w));
+                    for cc in 1..=16 {
+                        if let Some(yes) = prove(A_ADD, a, a, true, w, cc) {
+                            assert_eq!(yes, cpu.eval_cc_u8(cc), "w{w} {x:x} cc={cc}");
+                        }
+                        if let Some(yes) = prove(A_XOR, a, a, true, w, cc) {
+                            let mut zero = Cpu::new_zeroed();
+                            zero.update_flags_logic(0, u32::from(w));
+                            assert_eq!(yes, zero.eval_cc_u8(cc));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn every_proved_predicate_holds_for_every_member_of_small_bit_classes() {
         let mut cpu = Cpu::new_zeroed();
         for w in [8, 16, 32, 64] {
             let states = classes(w);
-            for sub in [A_CMP, A_TEST] {
+            for sub in [A_ADD, A_SUB, A_AND, A_OR, A_XOR, A_CMP, A_TEST] {
                 let mut proofs = 0;
                 let mut unknown = 0;
                 for (a, xs) in &states {
@@ -419,7 +506,18 @@ mod tests {
                             std::array::from_fn(|i| prove(sub, *a, *b, false, w, i as u8 + 1));
                         for &x in xs {
                             for &y in ys {
-                                cpu.cmp_or_test(sub, x, y, u32::from(w));
+                                match sub {
+                                    A_ADD => {
+                                        cpu.update_flags_add(x, y, u32::from(w));
+                                    }
+                                    A_SUB => {
+                                        cpu.update_flags_sub(x, y, u32::from(w));
+                                    }
+                                    A_AND => cpu.update_flags_logic(x & y, u32::from(w)),
+                                    A_OR => cpu.update_flags_logic(x | y, u32::from(w)),
+                                    A_XOR => cpu.update_flags_logic(x ^ y, u32::from(w)),
+                                    _ => cpu.cmp_or_test(sub, x, y, u32::from(w)),
+                                }
                                 for (i, &proof) in predicates.iter().enumerate() {
                                     if let Some(yes) = proof {
                                         let cc = i as u8 + 1;
