@@ -1,11 +1,15 @@
 """Fail-closed checks for the interpreter benchmark readers. No compiler or PE needed."""
 
+import argparse
 import math
+from pathlib import Path
 import struct
 import unittest
 
 from bench_nojit import MODES, comparison, live_blocks, read_control, read_times
 from bench_pe_loops import TEST, aggregate, parse
+from bench_static_aot import audit, changed_entry, check_static
+from build_static_runner import check_layout, emission, parse_base
 from loop_fixtures import SUITES, body, cases, float_bytes, payload_bytes, windows, zlib_control, zlib_files
 import sqlite_fixture
 import zstd_fixture
@@ -178,6 +182,86 @@ class CombinedReports(unittest.TestCase):
                 combine([a, (b, runs)])
         with self.assertRaises(RuntimeError):
             combine([a, a])
+
+
+class StaticReports(unittest.TestCase):
+    def test_explicit_image_layout_requires_a_unique_exact_mapping(self):
+        base = parse_base("0x8140000000")
+        self.assertEqual(base, 0x8140000000)
+        for bad in ("", "8140000000", "0x0", "0x100000fff", "0x800000000000", "0x+8140000000"):
+            with self.subTest(bad=bad), self.assertRaises(argparse.ArgumentTypeError):
+                parse_base(bad)
+        exe = Path("guest/App.exe")
+        log = "mapped app.exe at 0x8140000000-0x8140004000\n"
+        check_layout(log, exe, base)
+        for bad in ("", log * 2, log.replace("app.exe", "appXexe"), log.replace("0x81", "0x82")):
+            with self.subTest(bad=bad), self.assertRaises(RuntimeError):
+                check_layout(bad, exe, base)
+
+    def test_prelink_summary_requires_complete_objects(self):
+        log = ("Total: 2 module(s) prewarmed, 0 skipped, 1 root(s), 10 ARM64 block(s), 1200 bytes\n"
+               "Total: 2 object(s), 10 ARM64 block(s) (0 skipped reloc), 4 direct link(s), 2000 bytes")
+        self.assertEqual(emission(log), dict(objects=2, blocks=10, direct_links=4, object_bytes=2000))
+        for old, new in (("0 skipped", "1 skipped"), ("(0 skipped", "(1 skipped"), ("2 object", "1 object"),
+                         ("10 ARM64 block(s) (", "9 ARM64 block(s) ("), (log, log * 2), (log, "")):
+            with self.subTest(old=old), self.assertRaises(RuntimeError):
+                emission(log.replace(old, new))
+
+    def test_change_only_the_entry_in_a_copy(self):
+        data = bytearray(1024)
+        data[:2] = b"MZ"
+        struct.pack_into("<I", data, 60, 64)
+        struct.pack_into("<4sHH", data, 64, b"PE\0\0", 0x8664, 1)
+        struct.pack_into("<H", data, 84, 240)
+        struct.pack_into("<H", data, 88, 0x20b)
+        struct.pack_into("<I", data, 104, 0x1010)
+        struct.pack_into("<4I", data, 336, 128, 0x1000, 512, 512)
+        struct.pack_into("<I", data, 364, 0x60000020)
+        original = bytes(data)
+        patched = changed_entry(original)
+        self.assertEqual(patched, original[:528] + bytes.fromhex("b825000000c3") + original[534:])
+        for offset in (0, 60, 64, 68, 70, 84, 88, 104, 336, 340, 344, 348, 364):
+            bad = bytearray(data)
+            struct.pack_into("<I", bad, offset, 0)
+            with self.subTest(offset=offset), self.assertRaises(RuntimeError):
+                changed_entry(bad)
+        for bad in (patched, original[:511], original[:60], original[:-1]):
+            with self.assertRaises(RuntimeError):
+                changed_entry(bad)
+
+    def test_require_signed_dispatch_and_explicit_miss_on_changed_pe(self):
+        policy = "PORT_EXEC_MODE=static-aot; MAP_JIT disabled\ntranslator enabled\n"
+        binding = "bound static AOT module loops.exe at 0x10..0x20 (18 blocks, enter=0x30)\n"
+        log = policy + binding + "initialized zero-MAP_JIT static-AOT dispatch\nentry point returned 0\n"
+        negative = policy + "image hash mismatch\nentry point returned 37\n"
+        check_static(log, 18)
+        check_static(negative, 18, True)
+        for bad in (log + binding, log + "blocks live", log.replace(policy, ""), log.replace("18", "17"),
+                    log.replace("initialized", "omitted"), log + "image hash mismatch", negative):
+            with self.assertRaises(RuntimeError):
+                check_static(bad, 18)
+        for bad in (negative + binding, negative + "TIMING01", negative.replace("hash", "size"), log):
+            with self.assertRaises(RuntimeError):
+                check_static(bad, 18, True)
+
+    def test_require_all_steps_in_one_tier(self):
+        def summary(aot, jit, interp, compiles):
+            return ("aot-strict summary (mode=report)\n"
+                    f"guest instrs 42: aot {aot} (0%), runtime_jit {jit} (0%), interp_fast {interp} (0%), "
+                    "interp_generic 0 (0%), interp_mmx 0 (0%), soft_fp 0 (0%), traps 0 (0%)\n"
+                    f"runtime_jit_compiles: {compiles} (reasons: [])\nloop-profile region_guest_ops={interp}\n")
+        positive = summary(42, 0, 0, 0)
+        self.assertEqual(audit(positive, "static", 42)["aot"], 42)
+        self.assertEqual(audit(summary(0, 42, 0, 4), "jit", 42)["compiles"], 4)
+        self.assertEqual(audit(summary(0, 0, 42, 0), "changed", 99)["interp_fast"], 42)
+        for bad in (positive * 2, summary(42, 0, 0, 1), summary(41, 0, 1, 0), summary(42, 1, 0, 0),
+                    positive.replace("traps", "missing"), positive.replace("ops=0", "ops=1")):
+            with self.assertRaises(RuntimeError):
+                audit(bad, "static", 42)
+        with self.assertRaises(RuntimeError):
+            audit(positive, "static", 43)
+        with self.assertRaises(RuntimeError):
+            audit(positive, "changed", 42)
 
 
 class FragmentReports(unittest.TestCase):
