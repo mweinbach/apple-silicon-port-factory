@@ -532,10 +532,17 @@ unsafe fn interp_burst(
                         left -= done;
                         n += done as u32;
                     }
-                } else if matches!(count, fast::loops::region::TAG | fast::loops::SPLIT_TAG) {
+                } else if matches!(
+                    count,
+                    fast::loops::region::TAG | fast::loops::SPLIT_TAG | fast::loops::region::streams::TAG
+                ) {
                     // Interior blocks must be independently stamped in this
                     // epoch. The region never fills the cache or invokes a host.
-                    let progress = if count == fast::loops::SPLIT_TAG {
+                    let progress = if count == fast::loops::region::streams::TAG {
+                        (*blocks_ptr).loops.streams.run(
+                            cpu, &(*blocks_ptr).index, &(*blocks_ptr).ops, blk_ip, fast_gen, budget - n,
+                        )
+                    } else if count == fast::loops::SPLIT_TAG {
                         (*blocks_ptr).loops.run_split(
                             cpu, &(*blocks_ptr).index, &(*blocks_ptr).ops, blk_ip, fast_gen, budget - n,
                         )
@@ -1276,6 +1283,8 @@ unsafe fn emu_run_region(
                                                     block, ent.off, ops, &mut (*blocks_ptr).index, fast_gen,
                                                 ) {
                                                     Some((fast::loops::TAG, id))
+                                                } else if fast::loops::region::streams::candidate(block) {
+                                                    Some((fast::loops::region::streams::TAG, 0))
                                                 } else if fast::loops::region::candidate(block) {
                                                     Some((fast::loops::region::TAG, 0))
                                                 } else if let Some(n) = fast::loops::region::entry_prefix(block) {

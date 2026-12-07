@@ -113,6 +113,7 @@ static SCALAR_LINK: Counter = Counter::new("scalar_link");
 static FRAME: Counter = Counter::new("frame");
 static FILTER: Counter = Counter::new("filter");
 static ROW_SCAN: Counter = Counter::new("row_scan");
+static STREAMS: Counter = Counter::new("bit_streams");
 static REPLACEMENTS: AtomicU64 = AtomicU64::new(0);
 static REGION_OPS: AtomicU64 = AtomicU64::new(0);
 
@@ -155,6 +156,7 @@ pub(in crate::emu) fn stats() -> bool {
 #[derive(Default)]
 pub(in crate::emu) struct Plans {
     slots: Vec<Option<Slot>>,
+    pub(in crate::emu) streams: region::streams::Cache,
     free: Vec<u16>,
     hand: usize,
     heap_bytes: usize,
@@ -175,7 +177,7 @@ struct Slot {
 macro_rules! kernels {
     ($($name:ident($ty:ty) => $counter:ident($label:literal) $($option:ident)*;)*) => {
         $(static $counter: Counter = Counter::new($label);)*
-        static KERNEL_COUNTERS: &[&Counter] = &[$(&$counter,)* &DIAMOND, &LEAF, &ROW_SCAN, &FILTER, &VECTOR_PREFIX, &SCALAR_PREFIX, &SCALAR_LINK, &FRAME];
+        static KERNEL_COUNTERS: &[&Counter] = &[$(&$counter,)* &DIAMOND, &LEAF, &ROW_SCAN, &FILTER, &VECTOR_PREFIX, &SCALAR_PREFIX, &SCALAR_LINK, &FRAME, &STREAMS];
 
         enum Kernel {
             $($name($ty),)*
@@ -278,6 +280,7 @@ impl Plans {
 
     pub(in crate::emu) fn clear(&mut self) {
         self.slots.clear();
+        self.streams = Default::default();
         self.free.clear();
         self.hand = 0;
         self.heap_bytes = 0;

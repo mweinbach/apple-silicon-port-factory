@@ -578,3 +578,6 @@ mod chain_tests;
 
 #[path = "region_tests.rs"]
 mod region_tests;
+
+#[path = "stream_tests.rs"]
+mod stream_tests;
