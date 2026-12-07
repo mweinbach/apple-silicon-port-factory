@@ -302,3 +302,60 @@ fn scalar_keeps_carry_consumers_generic_steps_and_special_addresses_out() {
     cpu.gpr[7] = words.as_mut_ptr() as u64;
     check(&ops, &cpu, 4, &mut words);
 }
+
+#[test]
+fn scalar_fused_table_shift_retains_pending_producer_and_runs_the_actual_accesses() {
+    let ops = assemble(|a| {
+        a.add(r10, r11).unwrap();
+        for i in 0..2 {
+            a.mov(rcx, r9).unwrap();
+            a.shr(rcx, 60).unwrap();
+            a.movzx(ecx, word_ptr(rsi + rcx * 2 + 6)).unwrap();
+            a.shl(r9, cl).unwrap();
+            a.mov(byte_ptr(rdi + i), ch).unwrap();
+        }
+        a.adc(ebx, 1).unwrap();
+    });
+    let mut tokens = Box::default();
+    let (tag, _) = scalar::prepare(&ops, &mut tokens, 0, ops.len()).unwrap();
+    assert_eq!(scalar::count(tag), 11);
+    assert_eq!(tokens[1] >> 8, 39 | 128);
+    assert_eq!(tokens[6] >> 8, 39 | 128);
+    let mut words = [0u64; 10];
+    let p = words.as_mut_ptr() as u64;
+    for shift in [0u64, 1, 2, 7, 31, 32, 63, 64, 127, 128, 255] {
+        words.fill((0x9300 | shift) * 0x0001_0001_0001_0001);
+        for stream in [0, 0x1234_5678_90ab_cdef, u64::MAX] {
+            let mut cpu = input();
+            cpu.gpr[9] = stream;
+            cpu.last_bits[9] = 16;
+            for (base, dest, done) in [
+                (p, p + 6, 11), // store to the next table entry's low byte
+                (p, p + 64, 11),
+                (p + 1, p + 64, 1),
+                (0, p + 64, 1),
+                (p, 0, 5), // stop after the shift and before the store
+            ] {
+                cpu.gpr[6] = base;
+                cpu.gpr[7] = dest;
+                check(&ops, &cpu, done, &mut words);
+            }
+        }
+    }
+    for i in 0..9 {
+        let mut other = ops.clone();
+        match i {
+            0 => other[1].w = 32,
+            1 => other[1].r1 = 1,
+            2 => other[2].x = S_SAR,
+            3 => other[3].x = 16,
+            4 => other[3].index = 9,
+            5 => other[3].base = 1,
+            6 => other[4].x = S_SHR,
+            7 => other[4].r0 = 11,
+            _ => other[4].w = 32,
+        }
+        scalar::prepare(&other, &mut tokens, 0, other.len()).unwrap();
+        assert_ne!(tokens[1] >> 8, 39 | 128);
+    }
+}

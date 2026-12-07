@@ -138,6 +138,26 @@ fn size(w: u8) -> Option<u8> {
     }
 }
 
+// The upper bits of a stream word index a table. The low byte of the
+// returned word supplies CL for the shift, and the high byte is often
+// stored by the following instruction. Fuse only already encodable rows.
+fn fuse_lookups(ops: &[FastOp], rows: &mut [u16]) {
+    for (row, window) in rows.iter_mut().zip(ops.windows(4)) {
+        let [copy, right, load, left] = window else {
+            unreachable!()
+        };
+        if (copy.kind, copy.w, copy.r0) == (K_MOV_RR, 64, 1)
+            && copy.r1 != 1
+            && (right.kind, right.w, right.r0, right.x) == (K_SHIFT_RI, 64, 1, S_SHR)
+            && (load.kind, load.r0, load.x, load.index) == (K_MOVZX_RM, 1, (1 << 6) | 16, 1)
+            && load.base != 1
+            && (left.kind, left.w, left.r0, left.x) == (K_SHIFT_RCL, 64, copy.r1, S_SHL)
+        {
+            *row = u16::from_le_bytes([copy.r1 | (load.base << 4), 39 | VARIANT]);
+        }
+    }
+}
+
 pub(in crate::emu) fn prepare(
     arena: &[FastOp],
     tokens: &mut Box<[u16]>,
@@ -167,6 +187,7 @@ pub(in crate::emu) fn prepare(
     if n < 4 {
         return None;
     }
+    fuse_lookups(&block[..n], &mut rows[..n]);
     if tokens.is_empty() {
         // SAFETY: every bit pattern of u16 is valid. Shared with the
         // register-only interpreter, never allocated for compiled blocks.

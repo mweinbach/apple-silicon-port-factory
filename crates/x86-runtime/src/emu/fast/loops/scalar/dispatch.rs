@@ -34,10 +34,11 @@ macro_rules! select {
 macro_rules! row {
     ($($work:expr),* $(,)?) => {
         concat!(
-            ".p2align 7\n",
+            ".p2align 7\n2:\n",
             $($work, "\n",)*
             "add {op}, {op}, #32\nsubs {left}, {left}, #1\nb.eq 9f\n",
-            select!()
+            select!(),
+            ".if (. - 2b) > 128\n.error \"scalar handler exceeds 128 bytes\"\n.endif\n"
         )
     };
 }
@@ -250,6 +251,35 @@ macro_rules! memory_rhs {
     };
 }
 
+// MOV + SHR + indexed MOVZX + SHL. The guard precedes all four writes,
+// including the saved flag operands. A zero count leaves SHR's flags and
+// the stream register's original width live. The caller still charges all
+// four instructions and owns the remaining (possibly aliased) store.
+macro_rules! lookup_shift {
+    () => {
+        concat!(
+            "30: ldr {v}, [{regs}, {d}, lsl #3]\n",
+            "ldr {tmp}, [{op}, #48]\nlsr {tok}, {v}, {tmp}\n",
+            "ldr {addr}, [{regs}, {s}, lsl #3]\n",
+            "add {addr}, {addr}, {tok}, lsl #1\n",
+            "ldr {s}, [{op}, #72]\nadd {addr}, {addr}, {s}\n",
+            "sub {s}, {addr}, #16, lsl #12\ncmp {s}, {limit}\nb.hi 9f\n",
+            "tbnz {addr}, #0, 9f\nldarh {s:w}, [{addr}]\n",
+            "mov {pa}, {v}\nstr {s}, [{regs}, #8]\n",
+            "ands {s}, {s}, #63\nadd {pending}, {op}, #32\n",
+            "csel {pb}, {tmp}, {s}, eq\nb.eq 5f\n",
+            "add {pending}, {op}, #96\nlsl {v}, {pa}, {s}\n",
+            put!(),
+            "\n",
+            record_write!(),
+            "\n",
+            "5: add {stream}, {stream}, #6\nadd {op}, {op}, #128\n",
+            "subs {left}, {left}, #4\nb.eq 9f\n",
+            select!()
+        )
+    };
+}
+
 #[inline(always)]
 pub(super) unsafe fn run(
     regs: &mut [u64; 16],
@@ -276,7 +306,7 @@ pub(super) unsafe fn run(
             alu!("w", ri!()), row!("ldr {v:w}, [{op}, #16]", put!()),
             alu!("x", ri!()), row!("ldr {v}, [{op}, #16]", put!()),
             shifts!("w"), shifts!("x"), cl!("lsl"), cl!("lsr"), cl!("asr"),
-            extend!("uxtb", "w"), extend!("uxth", "w"), row!(),
+            extend!("uxtb", "w"), extend!("uxth", "w"), row!("tbnz {tok:w}, #15, 30f"),
             row!(address!(), "mov {v:w}, {addr:w}", put!()),
             row!(address!(), "str {addr}, [{regs}, {d}, lsl #3]"),
             row!(guard!(), "ldarb {v:w}, [{addr}]", put!()),
@@ -318,6 +348,7 @@ pub(super) unsafe fn run(
             conditions!("w"), conditions!("x"),
             // 124..127. Unlocked ADD with a register source.
             read_lhs!(memory_rhs!(), "add {v}, {pa}, {pb}\nstlr"),
+            lookup_shift!(),
             "9:",
             regs = in(reg) regs.as_mut_ptr(),
             stream = inout(reg) tokens => _,
