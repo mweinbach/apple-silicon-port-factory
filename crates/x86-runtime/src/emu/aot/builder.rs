@@ -512,7 +512,7 @@ pub(super) unsafe fn build_image_with_threads_pcmap(
 pub(super) struct ModuleRoots {
     pub(super) roots: Vec<u32>,
     pub(super) static_count: usize,
-    pub(super) replayed_count: usize,
+    pub(super) replayed: Vec<super::callbacks::CallbackRoot>,
     pub(super) prof_count: usize,
 }
 
@@ -526,12 +526,11 @@ pub(super) unsafe fn collect_module_roots(
     let mut roots = discover_pe_roots(base, size, 0);
     let static_count = roots.len();
     let replayed = super::callbacks::load_replayed_callback_roots(name, base, size);
-    let replayed_count = replayed.len();
     let prof_rvas = read_profile(name, image_hash);
     let prof_count = prof_rvas.len();
     if !replayed.is_empty() || !prof_rvas.is_empty() {
         let text = super::format::exec_sections(base, size);
-        roots.extend(replayed.into_iter().map(|c| c.rva));
+        roots.extend(replayed.iter().map(|c| c.rva));
         for rva in prof_rvas {
             let ip = base as u64 + rva as u64;
             if (rva as usize) < size
@@ -549,7 +548,7 @@ pub(super) unsafe fn collect_module_roots(
     ModuleRoots {
         roots,
         static_count,
-        replayed_count,
+        replayed,
         prof_count,
     }
 }
@@ -580,8 +579,8 @@ pub fn aot_prewarm_all_mapped(max_roots_per_module: usize) -> Vec<AotPrewarmRepo
     }
     let _guard = PrewarmGuard(PREWARMING.swap(true, Ordering::AcqRel));
 
-    let mapped: Vec<(String, usize, usize)> = match MAPPED.lock() {
-        Ok(v) => v.iter().map(|m| (m.name.clone(), m.base, m.size)).collect(),
+    let mapped: Vec<_> = match MAPPED.lock() {
+        Ok(v) => v.iter().map(|m| (m.name.clone(), m.base, m.size, m.fingerprint)).collect(),
         Err(_) => return Vec::new(),
     };
     if mapped.is_empty() {
@@ -593,7 +592,8 @@ pub fn aot_prewarm_all_mapped(max_roots_per_module: usize) -> Vec<AotPrewarmRepo
     let mut pool = WorkerCaches::new();
     let mut reports = Vec::with_capacity(mapped.len());
 
-    for (name, base, size) in mapped {
+    let report_replay = super::env_u32_any(&["PORT_AOT_REPLAY_REPORT"], 0) != 0;
+    for (name, base, size, fingerprint) in mapped {
         if let Err(reason) = unsafe { super::format::validate_mapped_pe32_plus(base, size) } {
             log::warn!("emu aot: prewarm {name}: skipping non-PE32+ module ({reason})");
             reports.push(AotPrewarmReport {
@@ -624,7 +624,7 @@ pub fn aot_prewarm_all_mapped(max_roots_per_module: usize) -> Vec<AotPrewarmRepo
         let key = unsafe { module_key(base, size) };
         let mr = unsafe { collect_module_roots(&name, base, size, &key.image_hash, max_roots_per_module) };
         let roots = mr.roots;
-        let replayed_count = mr.replayed_count;
+        let replayed_count = mr.replayed.len();
         let prof_count = mr.prof_count;
         if roots.is_empty() {
             log::info!("emu aot: prewarm {name}: no executable code roots found; skipped");
@@ -705,6 +705,18 @@ pub fn aot_prewarm_all_mapped(max_roots_per_module: usize) -> Vec<AotPrewarmRepo
         match write_atomic(&path, &encode(&name, &key, &img, 0)) {
             Ok(()) => {
                 let evicted = delete_other_keys(&cache_dir(), &name, &path);
+                if report_replay && replayed_count != 0 {
+                    if let Some(fp) = fingerprint {
+                        // The caller can compare the complete typed input set to
+                        // actual entry points, even after discovery or code limits.
+                        let out = cache_dir().join("replayed");
+                        if let Err(e) = super::callbacks::write_replay_report(
+                            &out, &name, &fp, base, &mr.replayed, &img,
+                        ) {
+                            log::warn!("emu aot: prewarm {name}: replay report failed: {e}");
+                        }
+                    }
+                }
                 if emit_pcmap && !block_spans.is_empty() {
                     match super::pc_map::write_pcmap_sidecar(&cache_dir(), &name, &key, block_spans)
                     {
@@ -817,7 +829,7 @@ pub(super) unsafe fn build_all(pending: &[(String, usize, usize)], sel: &[String
                 img.blocks.len(),
                 mr.roots.len(),
                 mr.static_count,
-                mr.replayed_count,
+                mr.replayed.len(),
                 mr.prof_count,
                 ips.len(),
                 cl.jt_tables,

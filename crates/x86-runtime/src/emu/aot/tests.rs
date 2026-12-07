@@ -96,6 +96,40 @@ fn test_dir(tag: &str) -> PathBuf {
     d
 }
 
+#[test]
+fn replay_report_requires_an_emitted_entry_and_preserves_callback_kinds() {
+    use super::callbacks::write_replay_report;
+    use super::format::BlockEnt;
+
+    let dir = test_dir("replay-report");
+    let fp = ImageFingerprint {
+        hash: [1, 2],
+        size_of_image: 0x4000,
+        timestamp: 3,
+        entry_rva: 0x1000,
+    };
+    let base = 0x2_0000_0000usize;
+    let mut image = Image::default();
+    image.blocks.push(BlockEnt { ip: base as u64 + 0x1000, ..BlockEnt::default() });
+    let roots = [
+        CallbackRoot { rva: 0x1000, kind: CallbackKind::Worker },
+        CallbackRoot { rva: 0x1000, kind: CallbackKind::EhContinuation },
+        CallbackRoot { rva: 0x1001, kind: CallbackKind::GenericCallback },
+    ];
+    let write = |name: &str, image: &Image| write_replay_report(&dir, name, &fp, base, &roots, image);
+    write("probe.dll", &image).unwrap();
+    let file = dir.join("callbacks").join(format!("probe.dll-{}.tsv", fp.hex()));
+    let report = std::fs::read_to_string(&file).unwrap();
+    assert!(report.contains(&format!("# fp={}\n", fp.hex())));
+    assert!(report.ends_with("0x00001000\tworker\n0x00001000\teh_continuation\n"));
+    assert!(!report.contains("0x00001001"));
+    assert!(write("../probe.dll", &image).is_err());
+    image.blocks_sorted = false;
+    assert!(write("probe.dll", &image).is_err());
+    assert_eq!(std::fs::read_to_string(file).unwrap(), report);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Crash-loop guard: a run whose lock survives (no clean exit) is a strike; the second
 /// strike in a row skips AOT for one run (no lock) and starts over; live processes' locks
 /// are kept (concurrent instances); a lock with the starting pid is stale (pid reuse).

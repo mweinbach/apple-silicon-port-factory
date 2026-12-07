@@ -505,7 +505,7 @@ pub(super) unsafe fn bg_build(pool: &mut WorkerCaches, job: BgJob, qos: u32) {
         img.blocks.len(),
         mr.roots.len(),
         mr.static_count,
-        mr.replayed_count,
+        mr.replayed.len(),
         mr.prof_count,
         ips.len(),
         img.code_bytes() >> 10,

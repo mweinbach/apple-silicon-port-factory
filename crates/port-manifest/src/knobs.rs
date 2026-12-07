@@ -1203,6 +1203,15 @@ pub const KNOBS: &[KnobSpec] = &[
         crates: &["x86-runtime"],
     },
     KnobSpec {
+        name: "PORT_AOT_REPLAY_REPORT",
+        aliases: &[],
+        kind: KnobType::Bool,
+        default: "0",
+        description: "Report replayed callback RVAs with emitted ARM64 entries during offline AOT prewarm.",
+        affects_aot_key: false,
+        crates: &["x86-runtime"],
+    },
+    KnobSpec {
         name: "PORT_AOT_REVIVE",
         aliases: &["AW2_DLL_AOT_REVIVE"],
         kind: KnobType::Bool,
@@ -5904,6 +5913,7 @@ mod tests {
         assert!(aot_names.contains("PORT_JIT_TSO"));
         assert!(aot_names.contains("PORT_AOT_PROBE"));
         assert!(aot_names.contains("PORT_AOT_OPT"));
+        assert!(!aot_names.contains("PORT_AOT_REPLAY_REPORT"));
         assert!(aot_names.contains("PORT_JIT_OPT"));
         assert!(!aot_names.contains("PORT_INTERP_ARM64"));
         assert!(!aot_names.contains("PORT_INTERP_LOOPS"));
