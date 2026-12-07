@@ -20,6 +20,7 @@
 //! code) to `AW2_JIT_BENCH_OUT` (default `/tmp/aw2_jit_bench`) for
 //! `clang -c -arch arm64 x.s -o x.o && objdump -d x.o`.
 
+mod joined_aot;
 mod optimizing;
 
 use super::jit_tests::arena_alloc;

@@ -116,7 +116,23 @@ fn memory_comparison(p: &Prep) -> bool {
 fn region_body(p: &Prep) -> bool {
     memory_comparison(p)
         || (matches!(p.term, Term::Jmp(_) | Term::Jcc { .. } | Term::Ret)
-            && p.ops[..p.k - 1].iter().all(region_op))
+            && p.ops[..p.k - 1].iter().all(joinable))
+}
+
+/// A fixed frame adjustment can stay at its original slot inside a
+/// region. Keep it outside region_op: it must end the simplifier's run,
+/// retain any flags and invalidate register facts before the next run.
+/// No register-dependent stack pivots or implicit stack accesses.
+fn joinable(op: &FastOp) -> bool {
+    use fast::*;
+    region_op(op)
+        || (op.w == 64
+            && op.r0 == 4
+            && match op.kind {
+                K_ALU_RI => matches!(op.x, A_ADD | A_SUB),
+                K_LEA => op.base == 4 && op.index == RNONE,
+                _ => false,
+            })
 }
 
 /// A successor already admitted by region_body may spend one extra
@@ -264,7 +280,7 @@ unsafe fn join(
         || p.host
         || p.target_host
         || !matches!(p.term, Term::Jmp(_))
-        || !p.ops[..p.k - 1].iter().all(region_op)
+        || !p.ops[..p.k - 1].iter().all(joinable)
     {
         return;
     }
@@ -1138,6 +1154,44 @@ mod tests {
         assert_eq!((p.ops[1].ip, p.ops[1].kind), (p.ops[0].ip + 3, K_MOV_RM));
         assert_eq!(build(&code, 3, true).1.joins, 0);
         assert_eq!(build(&code, 1024, false).1.joins, 0);
+    }
+
+    #[test]
+    fn fixed_frame_adjustments_join_without_moving_or_simplifying_the_stack_write() {
+        for (body, accept) in [
+            (&[0x48, 0x83, 0xec, 40][..], true),     // sub rsp,40
+            (&[0x48, 0x83, 0xc4, 8], true),          // add rsp,8
+            (&[0x48, 0x8d, 0x64, 0x24, 0xf8], true), // lea rsp,[rsp-8]
+            (&[0x83, 0xec, 40], false),              // sub esp,40
+            (&[0x48, 0x83, 0xe4, 0xf0], false),      // and rsp,-16
+            (&[0x48, 0x29, 0xc4], false),            // sub rsp,rax
+            (&[0x48, 0x8d, 0x24, 0x04], false),      // lea rsp,[rsp+rax]
+            (&[0x48, 0x8d, 0x65, 0xf8], false),      // lea rsp,[rbp-8]
+            (&[0x48, 0x89, 0xc4], false),            // mov rsp,rax
+            (&[0x48, 0x8b, 0x20], false),            // mov rsp,[rax]
+            (&[0x54], false),                        // push rsp
+            (&[0x5c], false),                        // pop rsp
+        ] {
+            for first in [false, true] {
+                let mut code = vec![0xeb, 1, 0xcc];
+                if first {
+                    code.splice(..0, body.iter().copied());
+                } else {
+                    code.extend_from_slice(body);
+                }
+                code.extend([0xeb, 1, 0xcc, 0xcc]);
+                let (p, stats) = build(&code, 1024, true);
+                assert_eq!(stats.joins, u8::from(accept), "{code:x?}");
+                if accept {
+                    let op = p.ops[usize::from(!first)];
+                    assert!(joinable(&op) && !region_op(&op));
+                    assert_eq!(op.ip, p.ops[0].ip + if first { 0 } else { 3 });
+                    assert_eq!(op.r0, 4);
+                    assert_eq!((stats.removed, stats.folded), (0, 0));
+                    assert_eq!(build(&code, 1024, false).1.joins, 0);
+                }
+            }
+        }
     }
 
     #[test]
