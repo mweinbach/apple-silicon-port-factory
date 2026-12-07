@@ -134,28 +134,40 @@ impl Indirect {
             };
         }
         let fields = &fields[..self.fields.len()];
-        // Keep the one- and two-field cases fixed-length. Equal widths
-        // remove the remaining per-store dispatch for common record fills.
+        // Resolve common layouts once so each pointed-to record needs
+        // only constant-width bounds checks and stores. Keep the general
+        // case for heterogeneous structures with an uncommon layout.
+        macro_rules! fixed {
+            ($n:literal, $first:literal, $other:literal) => {
+                self.fill::<$n, $first, $other>(cpu, addr, stride, n, fields)
+            };
+        }
         unsafe {
             match fields {
-                [x] if x.bits == 8 => self.fill::<1, 8>(cpu, addr, stride, n, fields),
-                [x] if x.bits == 16 => self.fill::<1, 16>(cpu, addr, stride, n, fields),
-                [x] if x.bits == 32 => self.fill::<1, 32>(cpu, addr, stride, n, fields),
-                [x] if x.bits == 64 => self.fill::<1, 64>(cpu, addr, stride, n, fields),
-                [x, y] if x.bits == 64 && y.bits == 64 => {
-                    self.fill::<2, 64>(cpu, addr, stride, n, fields)
-                }
-                [x, y] if x.bits == 32 && y.bits == 32 => {
-                    self.fill::<2, 32>(cpu, addr, stride, n, fields)
-                }
-                [_, _] => self.fill::<2, 0>(cpu, addr, stride, n, fields),
-                _ => self.fill::<0, 0>(cpu, addr, stride, n, fields),
+                [x] if x.bits == 8 => fixed!(1, 8, 8),
+                [x] if x.bits == 16 => fixed!(1, 16, 16),
+                [x] if x.bits == 32 => fixed!(1, 32, 32),
+                [x] if x.bits == 64 => fixed!(1, 64, 64),
+                [x, y] => match (x.bits, y.bits) {
+                    (64, 64) => fixed!(2, 64, 64),
+                    (64, 32) => fixed!(2, 64, 32),
+                    (32, 64) => fixed!(2, 32, 64),
+                    (32, 32) => fixed!(2, 32, 32),
+                    (32, 16) => fixed!(2, 32, 16),
+                    (16, 32) => fixed!(2, 16, 32),
+                    _ => fixed!(2, 0, 0),
+                },
+                [_, _, _] if fields.iter().all(|f| f.bits == 32) => fixed!(3, 32, 32),
+                [_, _, _] if fields.iter().all(|f| f.bits == 64) => fixed!(3, 64, 64),
+                [_, _, _, _] if fields.iter().all(|f| f.bits == 32) => fixed!(4, 32, 32),
+                [_, _, _, _] if fields.iter().all(|f| f.bits == 64) => fixed!(4, 64, 64),
+                _ => fixed!(0, 0, 0),
             }
         }
     }
 
-    #[inline(always)]
-    unsafe fn fill<const N: usize, const W: u32>(
+    #[inline(never)]
+    unsafe fn fill<const N: usize, const FIRST: u32, const OTHER: u32>(
         &self,
         cpu: &mut Cpu,
         mut addr: u64,
@@ -172,19 +184,24 @@ impl Indirect {
                     .wrapping_add(f.offset)
                     .wrapping_add(u64::from(i) * f.stride)
             };
-            let width = |f: &Bound| if W != 0 { W } else { f.bits };
+            let width = |j: usize, f: &Bound| match (FIRST, j) {
+                (0, _) => f.bits,
+                (_, 0) => FIRST,
+                _ => OTHER,
+            };
             // Validate all destinations before the first store, never the
             // next pointer. If a destination needs the ordinary fault path,
             // resume this trip immediately after the already consumed load.
             if fields
                 .iter()
-                .any(|f| !is_valid_guest_range(target(f), width(f) as usize / 8))
+                .enumerate()
+                .any(|(j, f)| !is_valid_guest_range(target(f), width(j, f) as usize / 8))
             {
                 return unsafe { self.finish_one(cpu, i, pointer) };
             }
-            for field in fields {
+            for (j, field) in fields.iter().enumerate() {
                 unsafe {
-                    mem::store_rel(target(field) as usize, width(field), field.value);
+                    mem::store_rel(target(field) as usize, width(j, field), field.value);
                 }
             }
             addr = addr.wrapping_add(stride);

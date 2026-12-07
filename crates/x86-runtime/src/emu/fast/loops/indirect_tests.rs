@@ -154,3 +154,44 @@ fn indirect_store_proof_rejects_unstable_inputs_and_nonunit_pointer_scales() {
         assert!(Kernel::compile(&bad).is_none(), "change {change}");
     }
 }
+
+#[test]
+fn uniform_indirect_groups_retain_every_destination_and_overwrite_in_order() {
+    for count in [3, 4] {
+        for width in [32, 64] {
+            let ops = assemble(|a| {
+                let mut top = a.create_label();
+                a.set_label(&mut top).unwrap();
+                a.mov(r10, qword_ptr(rcx + rax * 8)).unwrap();
+                a.add(rax, 1).unwrap();
+                for i in 0..count {
+                    let off = [-8, 3, -4, 3][i];
+                    if width == 32 {
+                        a.mov(dword_ptr(r10 + off), [r8d, r9d, r11d, r12d][i])
+                            .unwrap();
+                    } else {
+                        a.mov(qword_ptr(r10 + off), [r8, r9, r11, r12][i]).unwrap();
+                    }
+                }
+                a.cmp(rax, rdx).unwrap();
+                a.jne(top).unwrap();
+            });
+            assert!(matches!(Kernel::compile(&ops), Some(Kernel::Indirect(_))));
+            for skew in 0..8 {
+                let mut data = [0xa7u8; 512];
+                let base = data.as_mut_ptr() as u64;
+                let mut cpu = input();
+                cpu.gpr[0] = 0;
+                cpu.gpr[1] = base + skew as u64;
+                cpu.gpr[2] = 17;
+                for i in 0..17 {
+                    let p = base + 212 + (i * 13 % 91) as u64;
+                    data[skew + i * 8..skew + i * 8 + 8].copy_from_slice(&p.to_le_bytes());
+                }
+                for n in [1, 6, 21] {
+                    assert_eq!(compare(&ops, &cpu, n, &mut data), n.min(17));
+                }
+            }
+        }
+    }
+}
