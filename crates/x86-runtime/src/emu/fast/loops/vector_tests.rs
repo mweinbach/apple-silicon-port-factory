@@ -724,6 +724,39 @@ fn repeated_vector_stores_preserve_width_gaps_order_and_duplicate_destinations()
 }
 
 #[test]
+fn last_vector_load_wins_when_the_same_temporary_feeds_multiple_adds() {
+    with_upper_state(|mut cpu| {
+        for extend in [false, true] {
+            let bytes = if extend { 8 } else { 32 };
+            let ops = assemble(|a| {
+                let mut top = a.create_label();
+                a.set_label(&mut top).unwrap();
+                for i in 0..4 {
+                    if extend {
+                        a.vpmovzxbd(ymm3, qword_ptr(rcx + rdx + i * bytes)).unwrap();
+                    } else {
+                        a.vmovdqu(ymm3, ymmword_ptr(rcx + rdx + i * bytes)).unwrap();
+                    }
+                    a.vpaddd(ymm2, ymm3, ymm2).unwrap();
+                }
+                a.add(rdx, bytes * 4).unwrap();
+                a.cmp(rdx, 1024).unwrap();
+                a.jne(top).unwrap();
+            });
+            let kernel = Kernel::compile(&ops).unwrap();
+            assert!(matches!(kernel, Kernel::Packed(_)));
+            assert_eq!(kernel.heap_bytes(), 4);
+            let mut data: [u8; 1032] = core::array::from_fn(|i| (i * 31 + (i >> 4)) as u8);
+            cpu.gpr[1] = data.as_ptr() as u64 + 3;
+            cpu.gpr[2] = 0;
+            for limit in [0, 1, 2, 7, 8, 19, 33] {
+                compare(&ops, &cpu, limit, &mut data);
+            }
+        }
+    });
+}
+
+#[test]
 fn independent_reductions_consume_each_shared_load_once_per_result() {
     with_upper_state(|mut cpu| {
         for flavor in 0..3 {

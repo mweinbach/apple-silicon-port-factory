@@ -145,6 +145,39 @@ impl Input {
     }
 }
 
+/// Only the final values of non-carried registers need to be reconstructed.
+/// A direct load can be published as we consume it, even if its register
+/// held other inputs earlier in the iteration. Any computed temporary
+/// requires the original final instruction stream.
+enum Tail {
+    Complete,
+    Loads(Box<[u8]>),
+    Replay(Box<[FastOp]>),
+}
+
+impl Tail {
+    fn plan(ops: &[FastOp], values: &[Value; 16], temps: u16, loads: u32) -> Self {
+        if temps == 0 {
+            return Self::Complete;
+        }
+        let mut destinations = [RNONE; MAX_LOOP_INSNS];
+        for (r, value) in values.iter().enumerate() {
+            if temps & (1 << r) == 0 {
+                continue;
+            }
+            if value.origin != 0 || value.kind.is_some() || !value.inputs.is_power_of_two() {
+                return Self::Replay(ops.into());
+            }
+            let dest = &mut destinations[value.inputs.trailing_zeros() as usize];
+            if *dest != RNONE {
+                return Self::Replay(ops.into());
+            }
+            *dest = r as u8;
+        }
+        Self::Loads(destinations[..loads as usize].into())
+    }
+}
+
 pub(super) struct Packed {
     addr: Address,
     cursor: Cursor,
@@ -155,7 +188,7 @@ pub(super) struct Packed {
     regs: [u8; 4],
     second: Option<(Binary, [u8; 4])>,
     count: u32,
-    tail: Box<[FastOp]>,
+    tail: Tail,
 }
 
 impl Packed {
@@ -267,19 +300,16 @@ impl Packed {
             regs: primary,
             second,
             count,
-            // With no temporary destinations, the reduced accumulators
-            // already describe every architectural vector write. Avoid a
-            // full extra pass through FastOp for this common memory form.
-            tail: if writes == carry {
-                Box::default()
-            } else {
-                arithmetic.into()
-            },
+            tail: Tail::plan(arithmetic, &regs, writes & !carry, loads),
         })
     }
 
     pub(super) fn heap_bytes(&self) -> usize {
-        core::mem::size_of_val(&*self.tail)
+        match &self.tail {
+            Tail::Complete => 0,
+            Tail::Loads(regs) => regs.len(),
+            Tail::Replay(ops) => core::mem::size_of_val(&**ops),
+        }
     }
 
     pub(super) unsafe fn run(&self, cpu: &mut Cpu, limit: u32) -> u32 {
@@ -289,7 +319,7 @@ impl Packed {
         if n == 0 || !mem::tso_vec() || !is_valid_guest_range(start, bytes) {
             return 0;
         }
-        let folded = n - u32::from(!self.tail.is_empty());
+        let folded = n - u32::from(!matches!(self.tail, Tail::Complete));
         if folded != 0 {
             let groups = folded * self.loads / self.count;
             unsafe {
@@ -305,13 +335,47 @@ impl Packed {
                 return n;
             }
         }
-        // Preserve every last temporary and the original VEX upper-lane mode.
-        for op in &self.tail {
-            let fx = unsafe { exec(cpu, op) };
-            debug_assert!(matches!(fx, Fx::Done));
+        match &self.tail {
+            Tail::Complete => unreachable!(),
+            Tail::Loads(destinations) => {
+                let end = start as usize + bytes;
+                let p = end - destinations.len() * usize::from(self.input.bytes);
+                unsafe { self.finish_loads(cpu, p, destinations) };
+            }
+            Tail::Replay(ops) => {
+                for op in ops {
+                    let fx = unsafe { exec(cpu, op) };
+                    debug_assert!(matches!(fx, Fx::Done));
+                }
+            }
         }
         self.cursor.finish(cpu, 1);
         n
+    }
+
+    unsafe fn finish_loads(&self, cpu: &mut Cpu, mut p: usize, destinations: &[u8]) {
+        let wide = self.mode == VM_V256;
+        for (index, &temp) in destinations.iter().enumerate() {
+            let (lo, hi) = unsafe { self.input.read(p, wide) };
+            p += usize::from(self.input.bytes);
+            if temp != RNONE {
+                vector::put(cpu, temp, self.mode, lo, hi);
+            }
+            let lane = index & (self.count as usize - 1);
+            let acc = self.regs[lane];
+            let a = self.kind.combine(cpu.xmm[acc as usize], lo);
+            let b = if wide {
+                self.kind.combine(cpu.ymm_hi[acc as usize], hi)
+            } else {
+                0
+            };
+            vector::put(cpu, acc, self.mode, a, b);
+            if let Some((kind, regs)) = self.second {
+                let acc = regs[lane];
+                let value = kind.combine(cpu.xmm[acc as usize], lo);
+                vector::put(cpu, acc, self.mode, value, 0);
+            }
+        }
     }
 
     unsafe fn reduce<const N: usize>(&self, cpu: &mut Cpu, p: usize, groups: u32) {
