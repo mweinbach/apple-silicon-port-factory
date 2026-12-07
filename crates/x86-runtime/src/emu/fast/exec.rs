@@ -507,7 +507,7 @@ fn vfp(sub: u8, a: u128, b: u128, imm: u8, mxcsr: u32) -> u128 {
 /// Run fast ops of one decoded block starting at `op` (a non-generic op; `cpu.rip` already
 /// holds its next IP) until one leaves straight-line flow, the next slot is generic or not
 /// sequential, the block ends (`left` = slots after `op`), or `budget` ops have run.
-/// Fused `cmp/test + jcc` pairs execute both slots. Returns the last op's effect, the number
+/// Fused `cmp/test + jcc` pairs still use two budget slots. Returns the last op's effect, the number
 /// of ops executed (>= 1) and the last op executed.
 ///
 /// Kept out of line and small so the loop state stays in registers (the giant
@@ -532,6 +532,10 @@ pub(in crate::emu) unsafe fn run_chain(cpu: &mut Cpu, mut op: *const FastOp, mut
                 return (Fx::Done, n, op);
             }
             Fx::FuseJcc => {
+                if n >= budget {
+                    // The compare set the flags. RIP already points to Jcc.
+                    return (Fx::Done, n, op);
+                }
                 // `fuse` guarantees the next slot of this block is the paired `K_JCC`.
                 // Evaluate the branch inline without a recursive `exec` call; when not taken,
                 // keep executing straight through the rest of the block!

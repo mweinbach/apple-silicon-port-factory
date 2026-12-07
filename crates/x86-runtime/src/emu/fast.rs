@@ -504,7 +504,8 @@ pub(super) enum Fx {
     Jmp(u64),
     /// `call` to `target` (caller applies the generic `call` semantics).
     Call(u64),
-    /// Compare done; the caller must now execute the next arena slot (a [`K_JCC`]).
+    /// Compare done. The next slot is a normal [`K_JCC`] and may run inline
+    /// when a step remains. Otherwise resume there with the new flags.
     FuseJcc,
     /// State-changing or fault-dispatched op finished; leave fast burst/chain and re-enter the
     /// outer loop at `cpu.rip` (e.g. after `#GP`/`#PF` VEH resume or non-AFP mixed MXCSR).

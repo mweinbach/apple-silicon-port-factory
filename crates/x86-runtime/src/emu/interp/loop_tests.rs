@@ -57,6 +57,11 @@ fn compare_bursts(ip: u64, initial: &Cpu, max: u32, mut bytes: Option<&mut [u8]>
         cpu.rip = ip;
         TEST_INTERP_BURST_CHAINS.with(|c| c.set(0));
         let exit = unsafe { interp_burst(&mut cpu, &mut *bc, slot, off, len, epoch, budget) };
+        assert!(
+            (1..=budget).contains(&exit.steps),
+            "charged {} steps against {budget}",
+            exit.steps
+        );
         let fx = match exit.fx {
             fast::Fx::JccNear(t) => Some(t),
             fast::Fx::Done => None,
@@ -82,6 +87,69 @@ fn compare_bursts(ip: u64, initial: &Cpu, max: u32, mut bytes: Option<&mut [u8]>
         assert_eq!(run(true, budget), original, "budget={budget}");
         let used = loops::EXECUTED.with(|c| c.get());
         assert_eq!(used != 0, budget >= minimum, "budget={budget}");
+    }
+}
+
+#[test]
+fn fused_compare_stops_before_its_branch_at_the_last_available_step() {
+    for near in [false, true] {
+        let ip = guest(|a| {
+            a.set_prefer_short_branch(!near);
+            let mut top = a.create_label();
+            a.set_label(&mut top).unwrap();
+            a.cmp(rax, rdx).unwrap();
+            a.jb(top).unwrap();
+        });
+        let mut bc = Box::new(BlockCache::new());
+        let (off, len) = unsafe { BlockCache::get(&mut *bc, ip, &mut 0) }
+            .ok()
+            .unwrap();
+        let slot = BlockCache::slot(ip);
+        let epoch = bc.sync_fast_gen(loops::MODE_BIT);
+        bc.index[slot].fast_gen = epoch;
+        let branch = bc.ops[off + 1];
+        assert_eq!(len, 2);
+        assert_eq!(branch.len > 2, near);
+        assert_eq!(bc.ops[off].kind, fast::K_CMPJ_RR);
+        for taken in [false, true] {
+            let mut initial = Cpu::new_zeroed();
+            initial.gpr[2] = u64::from(taken);
+            initial.rip = branch.ip;
+            let mut reference = initial.clone();
+            let start = bc.ops.as_ptr().wrapping_add(off);
+            let (fx, steps, last) = unsafe { fast::run_chain(&mut reference, start, 1, 1) };
+            assert_eq!((steps, last, reference.rip), (1, start, branch.ip));
+            assert!(matches!(fx, fast::Fx::Done));
+            assert_eq!(reference.cf, taken);
+            let mut cpu = initial;
+            cpu.rip = ip;
+            let cut = unsafe { interp_burst(&mut cpu, &mut *bc, slot, off, len, epoch, 1) };
+            assert!(matches!(cut.fx, fast::Fx::Done));
+            assert_eq!(
+                (cut.steps, cut.last_ip, cut.next_off, cut.next_left),
+                (1, ip, off + 1, 1)
+            );
+            assert_eq!(
+                (cpu.rip, cpu.rflags(), cpu.pfv),
+                (branch.ip, reference.rflags(), reference.pfv)
+            );
+            cpu.rip = branch.ip + u64::from(branch.len);
+            let (fx, steps, last) = unsafe { fast::run_chain(&mut cpu, start.add(1), 0, 1) };
+            assert_eq!((steps, last), (1, start.wrapping_add(1)));
+            if taken && near {
+                assert!(matches!(fx, fast::Fx::JccNear(t) if t == ip));
+            } else {
+                assert!(matches!(fx, fast::Fx::Done));
+                assert_eq!(
+                    cpu.rip,
+                    if taken {
+                        ip
+                    } else {
+                        branch.ip + u64::from(branch.len)
+                    }
+                );
+            }
+        }
     }
 }
 

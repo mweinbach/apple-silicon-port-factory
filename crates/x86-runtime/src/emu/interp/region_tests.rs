@@ -51,6 +51,11 @@ fn compare(head: u64, targets: [u64; 2], counter: u64, test_value: u64) {
             loops::EXECUTED.with(|c| c.set(0));
             TEST_INTERP_BURST_CHAINS.with(|c| c.set(0));
             let e = unsafe { interp_burst(&mut cpu, &mut *bc, slot, off, len, epoch, budget) };
+            assert!(
+                (1..=budget).contains(&e.steps),
+                "charged {} steps against {budget}",
+                e.steps
+            );
             let fx = match e.fx {
                 fast::Fx::Done => (0, 0),
                 fast::Fx::Call(t) => (1, t),

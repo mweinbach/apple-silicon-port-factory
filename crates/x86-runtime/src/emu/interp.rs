@@ -641,12 +641,17 @@ unsafe fn interp_burst(
         let mut fx = fast::exec(cpu, &*op);
         n += 1;
         if matches!(fx, fast::Fx::FuseJcc) {
-            // `fast::fuse` guarantees the next slot of this block is the paired `K_JCC` (end of block).
-            op = op.add(1);
-            left -= 1;
-            cpu.rip = (*op).ip.wrapping_add((*op).len as u64);
-            fx = cpu.fast_jcc(&*op);
-            n += 1;
+            // The compare and branch are two guest instructions. At a cut,
+            // the ordinary sequential exit below saves the Jcc resume slot.
+            if n < budget {
+                op = op.add(1);
+                left -= 1;
+                cpu.rip = (*op).ip.wrapping_add((*op).len as u64);
+                fx = cpu.fast_jcc(&*op);
+                n += 1;
+            } else {
+                fx = fast::Fx::Done;
+            }
         }
         match fx {
             fast::Fx::Done => {
@@ -1290,12 +1295,9 @@ unsafe fn emu_run_region(
                     } else {
                         None
                     };
+                    let step_cap = (MAX_STEPS - g.steps + 1).min(g.sample_left.max(1) as usize) as u32;
                     if let Some((slot, blk_len, fast_gen)) = burst_ok {
-                        let step_cap = (MAX_STEPS - g.steps + 1).min(u32::MAX as usize) as u32;
-                        let burst_budget = INTERP_BURST_BUDGET
-                            .min(g.sample_left.max(1))
-                            .min(step_cap)
-                            .max(1);
+                        let burst_budget = INTERP_BURST_BUDGET.min(step_cap);
                         let exit = interp_burst(
                             &mut cpu,
                             blocks_ptr,
@@ -1320,7 +1322,7 @@ unsafe fn emu_run_region(
                         prev_ip = exit.last_ip;
                         fx = exit.fx;
                     } else {
-                        let (f, n, last) = fast::run_chain(&mut cpu, op, blk_left, g.sample_left.max(1));
+                        let (f, n, last) = fast::run_chain(&mut cpu, op, blk_left, step_cap);
                         let extra = (n - 1) as usize;
                         if jit_on || strict_active {
                             aot_strict::record_interp_fast(
@@ -1352,32 +1354,13 @@ unsafe fn emu_run_region(
                     } else {
                         None
                     };
-                    let mut f = fast::exec(&mut cpu, op);
+                    let f = fast::exec(&mut cpu, op);
                     if let Some(ref pf) = pre_fp {
                         crate::diag::post_ins(pf, &cpu, cur_ip, &*ins_base.add(cur_off));
                     }
-                    if let fast::Fx::FuseJcc = f {
-                        // `fuse` guarantees the next slot of this block is the jcc.
-                        let j_off = blk_off;
-                        let j = &*ops_base.add(j_off);
-                        if jit_on || strict_active {
-                            aot_strict::record_interp_fast(
-                                j.ip,
-                                (*ins_base.add(j_off)).mnemonic(),
-                                1,
-                            );
-                        }
-                        if jstats {
-                            jit_stats::interp(j.ip, (*ins_base.add(j_off)).mnemonic(), false);
-                        }
-                        blk_off += 1;
-                        blk_left -= 1;
-                        g.steps += 1;
-                        prev_ip = j.ip;
-                        cpu.rip = j.ip.wrapping_add(j.len as u64);
-                        f = cpu.fast_jcc(j);
-                    }
-                    fx = f;
+                    // This path has per-instruction observers. Dispatch the
+                    // branch separately so it has its own sample and charge.
+                    fx = if matches!(f, fast::Fx::FuseJcc) { fast::Fx::Done } else { f };
                 }
                 if let Some(r) = apply_fx(&mut cpu, fx, entry_ip, blocks_ptr, sp_ptr, prof) {
                     return r;
