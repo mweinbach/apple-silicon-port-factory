@@ -195,6 +195,14 @@ std::thread_local! {
 #[cold]
 #[inline(never)]
 unsafe fn load_acq_unaligned(p: usize, bits: u32) -> u64 {
+    load_acq_misaligned(p, bits)
+}
+
+/// A stream known to be misaligned on every iteration can inline the
+/// same access and fence as the generic cold path.
+#[inline(always)]
+pub(super) unsafe fn load_acq_misaligned(p: usize, bits: u32) -> u64 {
+    debug_assert!(matches!(bits, 16 | 32 | 64) && p % (bits / 8) as usize != 0);
     let v = match bits {
         16 => core::ptr::read_unaligned(p as *const u16) as u64,
         32 => core::ptr::read_unaligned(p as *const u32) as u64,

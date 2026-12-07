@@ -317,3 +317,109 @@ fn aligned_constant_stride_copies_and_fills_keep_element_order() {
         }
     }
 }
+
+#[test]
+fn dependent_prefix_sums_preserve_wrapping_and_unaligned_loads() {
+    for wide in [false, true] {
+        for lanes in 1..=8 {
+            let ops = assemble(|a| {
+                let mut top = a.create_label();
+                a.set_label(&mut top).unwrap();
+                for i in 0..lanes {
+                    if wide {
+                        a.add(r8, qword_ptr(rdi + rdx * 8 + i * 8 + 1)).unwrap();
+                        a.add(r9, r8).unwrap();
+                    } else {
+                        a.add(r8d, dword_ptr(rdi + rdx * 4 + i * 4 + 1)).unwrap();
+                        a.add(r9d, r8d).unwrap();
+                    }
+                }
+                a.add(rdx, lanes).unwrap();
+                a.cmp(rdx, 104).unwrap();
+                a.jb(top).unwrap();
+            });
+            let mut data = buffer::<1024>();
+            for skew in 0..8 {
+                let mut cpu = input();
+                cpu.gpr[7] = data.as_ptr() as u64 + skew;
+                cpu.gpr[2] = 0;
+                for limit in [0, 1, 5, 32, 150] {
+                    compare(&ops, &cpu, limit, &mut data);
+                }
+            }
+            let mut wrong = ops.clone();
+            wrong[1].r1 = 9;
+            assert!(Kernel::compile(&wrong).is_none());
+            if lanes > 1 {
+                wrong = ops;
+                wrong[2].disp += 1;
+                assert!(Kernel::compile(&wrong).is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn conditional_extrema_preserve_comparison_order_equality_and_abi_widths() {
+    for wide in [false, true] {
+        for reverse in [false, true] {
+            let mut ops = assemble(|a| {
+                let mut top = a.create_label();
+                a.set_label(&mut top).unwrap();
+                if wide {
+                    a.mov(r8, qword_ptr(rdi + rdx * 8)).unwrap();
+                    if reverse {
+                        a.cmp(r9, r8)
+                    } else {
+                        a.cmp(r8, r9)
+                    }
+                    .unwrap();
+                    a.cmova(r9, r8).unwrap();
+                } else {
+                    a.mov(r8d, dword_ptr(rdi + rdx * 4)).unwrap();
+                    if reverse {
+                        a.cmp(r9d, r8d)
+                    } else {
+                        a.cmp(r8d, r9d)
+                    }
+                    .unwrap();
+                    a.cmova(r9d, r8d).unwrap();
+                }
+                a.inc(rdx).unwrap();
+                a.sub(ecx, 3).unwrap();
+                a.jne(top).unwrap();
+            });
+            for cc in [3, 4, 7, 8, 13, 14, 15, 16] {
+                ops[2].x = cc;
+                for skew in 0..8 {
+                    let mut data = buffer::<512>();
+                    for start in [None, Some(0), Some(0xff), Some(0x80)] {
+                        let mut cpu = input();
+                        cpu.gpr[7] = data.as_ptr() as u64 + skew;
+                        cpu.gpr[2] = 0;
+                        cpu.gpr[1] = 93;
+                        cpu.last_bits[9] = 8;
+                        if let Some(v) = start {
+                            data.fill(v);
+                            cpu.gpr[9] = u64::from_le_bytes([v; 8]);
+                        }
+                        for limit in [1, 7, 39] {
+                            compare(&ops, &cpu, limit, &mut data);
+                        }
+                    }
+                }
+            }
+            for i in 0..5 {
+                let mut bad = ops.clone();
+                match i {
+                    0 => bad[0].base = 9,
+                    1 => bad[1].r1 = 2,
+                    2 => bad[2].r1 = 7,
+                    3 => bad[2].x = 5,
+                    _ => bad[4].r0 = 8,
+                }
+                assert!(Kernel::compile(&bad).is_none());
+            }
+        }
+    }
+}
