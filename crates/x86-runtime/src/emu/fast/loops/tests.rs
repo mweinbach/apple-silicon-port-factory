@@ -100,6 +100,138 @@ fn compare(ops: &[FastOp], cpu: &Cpu, limit: u32, memory: &mut [u8]) -> u32 {
 const SCAN_BYTES: &[u8] = &[0x48, 0xff, 0xc0, 0x80, 0x3c, 0x01, 0, 0x75, 0xf7];
 
 #[test]
+fn replacement_protects_recent_plans_and_rechecks_index_ownership() {
+    let mut bc = BlockCache::new();
+    let epoch = bc.sync_fast_gen(MODE_BIT);
+    let ops = decode(SCAN_BYTES);
+    let mut slots = Vec::new();
+    let mut ip = BASE;
+    for i in 0..MAX_PLANS + 4 {
+        while bc.index[BlockCache::slot(ip)].ip != 0 {
+            ip += 16;
+        }
+        let slot = BlockCache::slot(ip);
+        let off = i * ops.len();
+        for (op, original) in bc.ops[off..].iter_mut().zip(&ops) {
+            *op = *original;
+            op.ip += ip - BASE;
+        }
+        bc.ops[off + 2].imm = ip;
+        bc.index[slot] = BlkEntry {
+            ip,
+            off: off as u32,
+            len: 3,
+            fast_gen: epoch,
+            burst_tag: TAG,
+            ..Default::default()
+        };
+        slots.push(slot);
+        ip += 16;
+    }
+    let stamp = |bc: &mut BlockCache, i: usize| {
+        let slot = slots[i];
+        let off = bc.index[slot].off;
+        let ops = &bc.ops[off as usize..off as usize + 3];
+        let id = bc
+            .loops
+            .prepare_cached(ops, off, &bc.ops, &mut bc.index, epoch)
+            .unwrap();
+        bc.index[slot].burst_data = id;
+        bc.index[slot].fast_gen = epoch;
+        id
+    };
+    for i in 0..MAX_PLANS {
+        assert_eq!(stamp(&mut bc, i), i as u16);
+    }
+    let mut cpu = input();
+    let bytes = [0u8; 4];
+    cpu.gpr[0] = u64::MAX;
+    cpu.gpr[1] = bytes.as_ptr() as u64;
+    assert_eq!(unsafe { bc.loops.run(&mut cpu, 0, 0, 3, 6) }, 1);
+    // The first plan has actually run. The next slot is cold and its
+    // old id must be harmless even if a stale caller retains it.
+    assert_eq!(stamp(&mut bc, MAX_PLANS), 1);
+    assert_eq!(bc.index[slots[0]].fast_gen, epoch);
+    assert_eq!(bc.index[slots[1]].fast_gen, 0);
+    let before = cpu.clone();
+    assert_eq!(unsafe { bc.loops.run(&mut cpu, 1, 3, 3, 6) }, 0);
+    same(&cpu, &before);
+    // Collided indices, other tags, and different ids stay untouched.
+    bc.index[slots[2]].ip += 1;
+    bc.index[slots[3]].burst_tag = ENTRY_TAG;
+    bc.index[slots[4]].burst_data = 14;
+    bc.index[slots[5]].burst_tag = SPLIT_TAG;
+    for (i, head) in [1, MAX_PLANS + 1, MAX_PLANS + 2, MAX_PLANS + 3]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(stamp(&mut bc, head), i as u16 + 2);
+    }
+    for &slot in &slots[..5] {
+        assert_eq!(bc.index[slot].fast_gen, epoch);
+    }
+    assert_eq!(bc.index[slots[5]].fast_gen, 0);
+    assert_eq!(bc.loops.slots.len(), MAX_PLANS);
+    assert!(
+        bc.loops.slots.capacity() * core::mem::size_of::<Option<Slot>>()
+            + bc.loops.free.capacity() * core::mem::size_of::<u16>()
+            <= TABLE_BYTES
+    );
+}
+
+#[test]
+fn variable_payload_pressure_can_retire_several_plans_for_one_new_head() {
+    // The register temporary holds a sum, so the final iteration must
+    // retain its instruction stream for replay.
+    let reduction = |groups: i32| {
+        assemble(|a| {
+            let mut top = a.create_label();
+            a.set_label(&mut top).unwrap();
+            for i in 0..groups {
+                a.movdqu(xmm3, xmmword_ptr(rcx + i * 32)).unwrap();
+                a.paddd(xmm3, xmmword_ptr(rcx + i * 32 + 16)).unwrap();
+                a.paddd(xmm0, xmm3).unwrap();
+            }
+            a.add(rcx, groups * 32).unwrap();
+            a.cmp(rcx, rdx).unwrap();
+            a.jne(top).unwrap();
+        })
+    };
+    let (medium, large) = (reduction(4), reduction(18));
+    let mut plans = Plans::default();
+    plans.prepare(&medium, 0).unwrap();
+    let cost = plans.heap_bytes;
+    assert!(cost != 0);
+    let capacity = (TABLE_BYTES / cost).min(MAX_PLANS);
+    for i in 1..capacity {
+        plans.prepare(&medium, i as u32).unwrap();
+    }
+    let mut evictions = Vec::new();
+    plans
+        .insert(&large, capacity as u32, |id, _| evictions.push(id))
+        .unwrap();
+    assert!(evictions.len() > 1);
+    assert_eq!(plans.free.len(), evictions.len() - 1);
+    let occupied: usize = plans
+        .slots
+        .iter()
+        .flatten()
+        .map(|s| s.kernel.heap_bytes())
+        .sum();
+    assert_eq!(plans.heap_bytes, occupied);
+    assert!(occupied <= TABLE_BYTES);
+    for off in 0..plans.free.len() {
+        plans
+            .prepare(&decode(SCAN_BYTES), (capacity + off + 1) as u32)
+            .unwrap();
+    }
+    assert!(plans.free.is_empty());
+    assert_eq!(plans.slots.len(), capacity);
+    plans.clear();
+    assert_eq!((plans.hand, plans.heap_bytes), (0, 0));
+}
+
+#[test]
 fn scan_flags_widths_stride_alignment_and_early_exit() {
     for width in [8, 16, 32, 64] {
         for equal in [false, true] {
@@ -191,7 +323,8 @@ fn scan_requires_a_valid_plan_epoch_and_ordinary_addresses() {
     for off in 1..MAX_PLANS {
         assert!(plans.prepare(&ops, off as u32).is_some());
     }
-    assert_eq!(plans.prepare(&ops, 90), None);
+    assert_eq!(plans.prepare(&ops, 90), Some(0));
+    assert_eq!(plans.slots.len(), MAX_PLANS);
     plans.clear();
     assert_eq!(
         unsafe { plans.run(&mut original.clone(), id, 12, 3, 99) },

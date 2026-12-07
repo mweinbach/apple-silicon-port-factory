@@ -13,7 +13,9 @@
 //! executable mappings, resolved data pointers or function addresses are cached.
 
 use super::*;
+use crate::emu::block_cache::{BlkEntry, BlockCache};
 use crate::emu::{mem, regfile_ext::is_valid_guest_range, Cpu, BLK_MAX_INSNS};
+use core::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
@@ -50,7 +52,9 @@ pub(in crate::emu) const MAX_LOOP_INSNS: usize = 2 * BLK_MAX_INSNS;
 // Bound the auxiliary allocation on worker-heavy games. Round the slot
 // size up so the table can grow geometrically without exceeding the cap.
 const TABLE_BYTES: usize = 256 << 10;
-const MAX_PLANS: usize = TABLE_BYTES / core::mem::size_of::<Slot>().next_power_of_two();
+// Include a free-list entry for every slot, even when all are occupied.
+const SLOT_BYTES: usize = core::mem::size_of::<Option<Slot>>() + core::mem::size_of::<u16>();
+pub(in crate::emu) const MAX_PLANS: usize = TABLE_BYTES / SLOT_BYTES.next_power_of_two();
 const _: () = assert!(MAX_LOOP_INSNS < ENTRY_TAG as usize && MAX_PLANS <= u16::MAX as usize);
 
 #[cfg(test)]
@@ -94,6 +98,7 @@ impl Counter {
 static DIAMOND: Counter = Counter::new("diamond");
 static LEAF: Counter = Counter::new("leaf");
 static ROW_SCAN: Counter = Counter::new("row_scan");
+static REPLACEMENTS: AtomicU64 = AtomicU64::new(0);
 static REGION_OPS: AtomicU64 = AtomicU64::new(0);
 
 /// Region totals include the instructions executed outside any plan. This
@@ -109,6 +114,10 @@ fn report() {
     log::info!(
         "emu: loop-profile region_guest_ops={}",
         REGION_OPS.load(Ordering::Relaxed)
+    );
+    log::info!(
+        "emu: loop-cache replacements={}",
+        REPLACEMENTS.load(Ordering::Relaxed)
     );
     for counter in KERNEL_COUNTERS {
         let ops = counter.guest_ops.load(Ordering::Relaxed);
@@ -131,7 +140,9 @@ fn stats() -> bool {
 
 #[derive(Default)]
 pub(in crate::emu) struct Plans {
-    slots: Vec<Slot>,
+    slots: Vec<Option<Slot>>,
+    free: Vec<u16>,
+    hand: usize,
     heap_bytes: usize,
 }
 
@@ -139,6 +150,7 @@ struct Slot {
     off: u32,
     tail_off: u32,
     len: u8,
+    recent: Cell<bool>,
     kernel: Kernel,
 }
 
@@ -233,34 +245,106 @@ kernels! {
 
 impl Plans {
     pub(in crate::emu) fn name(&self, id: u16) -> &'static str {
-        self.slots[usize::from(id)].kernel.counter().name
+        self.slots[usize::from(id)]
+            .as_ref()
+            .unwrap()
+            .kernel
+            .counter()
+            .name
     }
 
     pub(in crate::emu) fn clear(&mut self) {
         self.slots.clear();
+        self.free.clear();
+        self.hand = 0;
         self.heap_bytes = 0;
     }
 
-    /// Prepared only after the normal sticky-interpreter and routing checks.
-    /// Exhaustion leaves the original interpreter (and any prefix) available.
+    /// Offline verification owns its plan directly and has no chain stamps.
     pub(in crate::emu) fn prepare(&mut self, ops: &[FastOp], off: u32) -> Option<u16> {
-        let id = self.slots.len();
-        if id >= MAX_PLANS || ops.len() > MAX_LOOP_INSNS {
+        self.insert(ops, off, |_, _| {})
+    }
+
+    /// Only the checked owner of a retired plan needs to pass through the
+    /// normal dispatch and routing checks again. A direct-mapped collision
+    /// may have already replaced that entry, even within the current epoch.
+    pub(in crate::emu) fn prepare_cached(
+        &mut self,
+        ops: &[FastOp],
+        off: u32,
+        arena: &[FastOp],
+        index: &mut [BlkEntry],
+        epoch: u32,
+    ) -> Option<u16> {
+        self.insert(ops, off, |id, old| {
+            if old == off {
+                return; // The caller is about to stamp this same head.
+            }
+            let Some(op) = arena.get(old as usize) else {
+                return;
+            };
+            let ip = op.ip;
+            let Some(entry) = index.get_mut(BlockCache::slot(ip)) else {
+                return;
+            };
+            if entry.ip == ip
+                && entry.off == old
+                && entry.fast_gen == epoch
+                && matches!(entry.burst_tag, TAG | SPLIT_TAG)
+                && entry.burst_data == id
+            {
+                entry.fast_gen = 0;
+            }
+        })
+    }
+
+    /// Keep admitting new loops after both the slot and variable-sized
+    /// payload limits. Successful execution earns a second chance. Only
+    /// preparation moves the clock hand or changes the contents of a slot.
+    fn insert(
+        &mut self,
+        ops: &[FastOp],
+        off: u32,
+        mut retire: impl FnMut(u16, u32),
+    ) -> Option<u16> {
+        if ops.len() > MAX_LOOP_INSNS {
             return None;
         }
         let kernel = Kernel::compile(ops)?;
-        let bytes = self.heap_bytes + kernel.heap_bytes();
+        let bytes = kernel.heap_bytes();
         if bytes > TABLE_BYTES {
             return None;
         }
-        self.heap_bytes = bytes;
-        self.slots.push(Slot {
+        while self.heap_bytes + bytes > TABLE_BYTES
+            || (self.slots.len() == MAX_PLANS && self.free.is_empty())
+        {
+            let id = self.hand;
+            self.hand = (id + 1) % self.slots.len();
+            let Some(old) = &self.slots[id] else { continue };
+            if old.recent.replace(false) {
+                continue;
+            }
+            self.heap_bytes -= old.kernel.heap_bytes();
+            retire(id as u16, old.off);
+            self.slots[id] = None;
+            self.free.push(id as u16);
+            if stats() {
+                REPLACEMENTS.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let id = self.free.pop().unwrap_or_else(|| {
+            self.slots.push(None);
+            (self.slots.len() - 1) as u16
+        });
+        self.heap_bytes += bytes;
+        self.slots[usize::from(id)] = Some(Slot {
             off,
             tail_off: u32::MAX,
             len: ops.len() as u8,
+            recent: Cell::new(false),
             kernel,
         });
-        Some(id as u16)
+        Some(id)
     }
 
     /// # Safety
@@ -275,7 +359,7 @@ impl Plans {
         len: usize,
         budget: u32,
     ) -> u32 {
-        let Some(slot) = self.slots.get(usize::from(id)) else {
+        let Some(Some(slot)) = self.slots.get(usize::from(id)) else {
             return 0;
         };
         if slot.off != off || usize::from(slot.len) != len || budget < len as u32 {
@@ -292,6 +376,7 @@ impl Plans {
         let trips = unsafe { slot.kernel.run(cpu, limit) };
         debug_assert!(trips <= limit);
         if trips != 0 {
+            slot.recent.set(true);
             let ops = u64::from(trips * len as u32 - 1);
             slot.kernel.counter().record(ops);
         }

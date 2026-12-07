@@ -1177,7 +1177,7 @@ unsafe fn emu_run_region(
                         if let Some((slot, blk_len)) = head_slot {
                             let mflags = burst_mode_flags_from_base(burst_base_flags, jit_ptr);
                             let fast_gen = (*blocks_ptr).sync_fast_gen(mflags);
-                            let ent = &mut *(*blocks_ptr).index.as_mut_ptr().add(slot);
+                            let ent = *(*blocks_ptr).index.as_ptr().add(slot);
                             if ent.ip == cur_ip
                                 && ent.off as usize == cur_off
                                 && ent.len as usize == blk_len
@@ -1207,7 +1207,9 @@ unsafe fn emu_run_region(
                                             let ops = unsafe { &(*blocks_ptr).ops };
                                             let block = &ops[cur_off..cur_off + blk_len];
                                             let plan = if mflags & fast::loops::MODE_BIT != 0 {
-                                                if let Some(id) = (*blocks_ptr).loops.prepare(block, ent.off) {
+                                                if let Some(id) = (*blocks_ptr).loops.prepare_cached(
+                                                    block, ent.off, ops, &mut (*blocks_ptr).index, fast_gen,
+                                                ) {
                                                     Some((fast::loops::TAG, id))
                                                 } else if fast::loops::region::candidate(block) {
                                                     Some((fast::loops::region::TAG, 0))
@@ -1218,6 +1220,7 @@ unsafe fn emu_run_region(
                                             } else {
                                                 None
                                             };
+                                            let ent = &mut *(*blocks_ptr).index.as_mut_ptr().add(slot);
                                             (ent.burst_tag, ent.burst_data) = if let Some(tag) = plan {
                                                 tag
                                             } else if mflags & fast::arm64::MODE_BIT != 0 {
@@ -1229,7 +1232,7 @@ unsafe fn emu_run_region(
                                                 (0, 0)
                                             };
                                         }
-                                        ent.fast_gen = fast_gen;
+                                        (*(*blocks_ptr).index.as_mut_ptr().add(slot)).fast_gen = fast_gen;
                                         #[cfg(target_arch = "aarch64")]
                                         if mflags & fast::loops::MODE_BIT != 0 {
                                             let last = &*ops_base.add(cur_off + blk_len - 1);

@@ -217,7 +217,10 @@ fn mixed_fill_preflights_every_range_and_bounds_plan_storage() {
         same(&actual, &cpu);
         assert_eq!(before, data);
     }
-    while plans.prepare(&ops, 21).is_some() {}
+    for i in 0..MAX_PLANS * 3 {
+        plans.prepare(&ops, 21 + i as u32).unwrap();
+        assert!(plans.heap_bytes <= TABLE_BYTES && plans.slots.len() <= MAX_PLANS);
+    }
     assert!(plans.heap_bytes > 0 && plans.heap_bytes <= TABLE_BYTES);
     plans.clear();
     assert_eq!(plans.heap_bytes, 0);

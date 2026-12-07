@@ -49,8 +49,8 @@ impl Plans {
         joined[first.len()..len].copy_from_slice(second);
         // Preserve both blocks' existing FastOps. Fusing across the boundary
         // would change the baseline interpreter's budget and resume behavior.
-        let id = self.prepare(&joined[..len], index[slot].off)?;
-        self.slots[usize::from(id)].tail_off = index[tail].off;
+        let id = self.prepare_cached(&joined[..len], index[slot].off, arena, index, epoch)?;
+        self.slots[usize::from(id)].as_mut()?.tail_off = index[tail].off;
         index[slot].burst_tag = SPLIT_TAG;
         index[slot].burst_data = id;
         Some(())
@@ -84,7 +84,7 @@ impl Plans {
         }
         let (tail, second) = blocks.get(next(first.last()?))?;
         let id = entry.burst_data;
-        let plan = self.slots.get(usize::from(id))?;
+        let plan = self.slots.get(usize::from(id))?.as_ref()?;
         let len = first.len() + second.len();
         if plan.tail_off != index[tail].off || second.last()?.imm != head {
             return None;

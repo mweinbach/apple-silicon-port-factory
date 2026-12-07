@@ -102,6 +102,34 @@ fn scan_budget_and_resume_match_at_every_cut() {
 }
 
 #[test]
+fn warm_interpreter_readmits_evicted_heads_after_multiple_clock_sweeps() {
+    // MOV RAX,-1 / INC RAX / CMP byte [RCX+RAX],0 / JNE head / RET.
+    let bytes = [
+        0x48, 0xc7, 0xc0, 0xff, 0xff, 0xff, 0xff, 0x48, 0xff, 0xc0, 0x80, 0x3c, 1, 0, 0x75, 0xf7,
+        0xc3,
+    ];
+    let n = 2 * loops::MAX_PLANS + 1;
+    let code = arena_alloc(n * 32, 64);
+    for i in 0..n {
+        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), code.add(32 * i), bytes.len()) };
+    }
+    let mut data = [1u8; 257];
+    data[256] = 0;
+    jit::force(2);
+    loops::FORCE.with(|c| c.set(Some(true)));
+    for i in (0..n).chain([0, 1, n - 1, n / 2]) {
+        loops::EXECUTED.with(|c| c.set(0));
+        let ip = code as u64 + (32 * i) as u64;
+        let result = unsafe { emu_run(ip, [data.as_ptr() as u64, 0, 0, 0, 0, 0, 0, 0]) };
+        assert_eq!(result, 256);
+        assert_eq!(test_last_steps(), 2 + 3 * 257);
+        assert!(loops::EXECUTED.with(|c| c.get()) >= 3 * 256 - 1, "head {i}");
+    }
+    loops::FORCE.with(|c| c.set(None));
+    jit::force(0);
+}
+
+#[test]
 fn warm_interpreter_loop_invalidated_by_mode_and_hook_changes() {
     unsafe extern "win64" fn hook() -> u64 {
         9001
