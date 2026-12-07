@@ -188,3 +188,89 @@ fn table_kernels_refuse_aliases_and_preflight_the_first_index() {
         assert!(Kernel::compile(&ops).is_none());
     }
 }
+
+fn gather(n: usize, xor: bool) -> Vec<FastOp> {
+    assemble(|a| {
+        let mut top = a.create_label();
+        a.set_label(&mut top).unwrap();
+        let mut prev = rax;
+        let mut prev32 = eax;
+        for (i, (dst, d32)) in [(r9, r9d), (r10, r10d), (r11, r11d), (rax, eax)]
+            .into_iter()
+            .skip(4 - n)
+            .enumerate()
+        {
+            let reg = if dst == rax { ecx } else { d32 };
+            a.imul_3(reg, ecx, 84753 + 3 * i as i32).unwrap();
+            if i % 2 == 0 {
+                a.add(reg, -773)
+            } else {
+                a.sub(reg, 107)
+            }
+            .unwrap();
+            if dst == rax {
+                a.and(ecx, 127).unwrap();
+                a.mov(if n == 1 { r11d } else { eax }, dword_ptr(r8 + rcx * 4))
+                    .unwrap();
+            } else {
+                a.and(reg, 508).unwrap();
+                a.mov(d32, dword_ptr(r8 + dst + 4 * i as i32)).unwrap();
+            }
+            if xor {
+                a.xor(dst, if n == 1 { r11 } else { prev })
+            } else {
+                a.add(d32, if n == 1 { r11d } else { prev32 })
+            }
+            .unwrap();
+            (prev, prev32) = (dst, d32);
+        }
+        a.add(edx, -2).unwrap();
+        a.jne(top).unwrap();
+    })
+}
+
+#[test]
+fn masked_gathers_preserve_partials_wide_keys_and_unaligned_inputs() {
+    let mut data: [u8; 544] = core::array::from_fn(|i| (i * 203 ^ i / 5) as u8);
+    for n in [1, 2, 4] {
+        for xor in [false, true] {
+            let ops = gather(n, xor);
+            assert!(matches!(Kernel::compile(&ops), Some(Kernel::Gather(_))));
+            for skew in 0..4 {
+                let mut cpu = input();
+                cpu.gpr[8] = data.as_ptr() as u64 + skew;
+                for count in [0, 1, 2, 6, 30, 202] {
+                    cpu.gpr[2] = 0xffff_ffff_0000_0000 | count;
+                    for limit in [0, 1, 2, 7, 31, 102] {
+                        compare(&ops, &cpu, limit, &mut data);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn gathers_reject_mutable_addresses_cross_arm_reads_and_unchecked_masks() {
+    let mut one = gather(1, false);
+    one[3].r0 = one[4].r0;
+    one[4].r1 = one[4].r0;
+    assert!(Kernel::compile(&one).is_none());
+    let ops = gather(2, true);
+    for change in 0..10 {
+        let mut bad = ops.clone();
+        match change {
+            0 => bad[0].r1 = 2,
+            1 => bad[1].w = 64,
+            2 => bad[2].x = A_ADD,
+            3 => bad[3].base = 1,
+            4 => bad[4].r1 = 2,
+            5 => bad[5].r1 = 9,
+            6 => bad[7].r0 = 9,
+            7 => bad[8].base = 11,
+            8 => bad[9].r1 = 0,
+            _ => bad[10].r0 = 1,
+        }
+        assert!(Kernel::compile(&bad).is_none(), "change {change}");
+    }
+}

@@ -219,6 +219,7 @@ kernels! {
     Records(records::Records) => RECORDS("records") heap;
     Scatter(scatter::Scatter) => SCATTER("scatter");
     Ring(indexed::Ring) => RING("ring");
+    Gather(indexed::Gather) => GATHER("gather") heap;
     Walk(indexed::Walk) => WALK("walk") heap;
     Packed(packed::Packed) => PACKED("packed") heap split;
     Mapped(mapped::Mapped) => MAPPED("mapped") heap split;

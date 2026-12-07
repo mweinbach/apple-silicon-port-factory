@@ -454,3 +454,179 @@ impl Probe {
         n
     }
 }
+
+/// One or more independently scaled indices derived from the same incoming
+/// key. Only the final masked key is carried into the next iteration.
+struct GatherInput {
+    table: Table,
+    factor: u32,
+    offset: u32,
+    mask: u32,
+    dst: u8,
+}
+
+pub(super) struct Gather {
+    count: Count,
+    inputs: Box<[GatherInput]>,
+    key: u8,
+    acc: u8,
+    width: u8,
+    xor: bool,
+}
+
+impl Gather {
+    pub(super) fn compile(body: &[FastOp], cc: u8) -> Option<Self> {
+        let (test, ops) = body.split_last()?;
+        let count = Count::after(test, cc, ops)?;
+        let arms = ops.len() / 5;
+        if !matches!(arms, 1 | 2 | 4) || ops.len() != arms * 5 {
+            return None;
+        }
+        let key = ops[0].r1;
+        let mix = ops.last()?;
+        let acc = mix.r0;
+        if !matches!(mix.w, 32 | 64) || !matches!(mix.x, A_ADD | A_XOR) {
+            return None;
+        }
+        let mut changed = vec![key, acc, count.reg];
+        // With one arm the load needs a separate temporary, otherwise it
+        // would erase the incoming sum before the first combination.
+        changed.extend(
+            ops.chunks_exact(5)
+                .take((arms - 1).max(1))
+                .map(|stage| stage[3].r0),
+        );
+        if !distinct(&changed) {
+            return None;
+        }
+        let mut inputs = Vec::with_capacity(arms);
+        let mut prev = acc;
+        for (i, stage) in ops.chunks_exact(5).enumerate() {
+            let [scale, add, mask, load, combine] = stage else {
+                unreachable!()
+            };
+            let index = if i + 1 == arms { key } else { load.r0 };
+            if scale.kind != K_IMUL_RRI
+                || scale.w != 32
+                || scale.r1 != key
+                || scale.r0 != index
+                || add.kind != K_ALU_RI
+                || add.w != 32
+                || add.r0 != index
+                || !matches!(add.x, A_ADD | A_SUB)
+                || mask.kind != K_ALU_RI
+                || mask.x != A_AND
+                || mask.w != 32
+                || mask.r0 != index
+                || load.kind != K_MOV_RM
+                || load.w != 32
+                || combine.kind != K_ALU_RR
+                || combine.x != mix.x
+                || combine.w != mix.w
+                || (combine.r0, combine.r1)
+                    != if arms == 1 {
+                        (acc, load.r0)
+                    } else {
+                        (load.r0, prev)
+                    }
+            {
+                return None;
+            }
+            inputs.push(GatherInput {
+                table: Table::parse(load, index, &changed)?,
+                factor: scale.imm as u32,
+                offset: if add.x == A_ADD {
+                    add.imm as u32
+                } else {
+                    (add.imm as u32).wrapping_neg()
+                },
+                mask: mask.imm as u32,
+                dst: load.r0,
+            });
+            prev = load.r0;
+        }
+        Some(Self {
+            count,
+            inputs: inputs.into(),
+            key,
+            acc,
+            width: mix.w,
+            xor: mix.x == A_XOR,
+        })
+    }
+
+    pub(super) fn heap_bytes(&self) -> usize {
+        core::mem::size_of_val(&*self.inputs)
+    }
+
+    pub(super) unsafe fn run(&self, cpu: &mut Cpu, limit: u32) -> u32 {
+        let n = self.count.trips(cpu, limit);
+        if n == 0 {
+            return 0;
+        }
+        unsafe {
+            match self.inputs.len() {
+                1 => self.gather::<1>(cpu, n),
+                2 => self.gather::<2>(cpu, n),
+                4 => self.gather::<4>(cpu, n),
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    unsafe fn gather<const N: usize>(&self, cpu: &mut Cpu, n: u32) -> u32 {
+        let mut bound = [Bound {
+            first: 0,
+            stride: 0,
+        }; N];
+        let mut aligned = true;
+        for (addr, arm) in bound.iter_mut().zip(self.inputs.iter()) {
+            let Some(table) = arm.table.bind(cpu, u64::from(arm.mask), 4) else {
+                return 0;
+            };
+            // An index mask may establish alignment even at byte scale.
+            aligned &= (table.first | (table.stride * arm.mask as usize)) & 3 == 0;
+            *addr = table;
+        }
+        let mut key = cpu.rget(self.key, 32) as u32;
+        let mut acc = cpu.rget(self.acc, self.width);
+        let mut partials = [0u64; N];
+        let mut run = |aligned, xor| {
+            for _ in 0..n {
+                let seed = key;
+                for j in 0..N {
+                    let arm = &self.inputs[j];
+                    key = seed.wrapping_mul(arm.factor).wrapping_add(arm.offset) & arm.mask;
+                    let addr = bound[j].at(u64::from(key));
+                    let value = unsafe {
+                        if aligned {
+                            mem::load_acq_aligned(addr, 32)
+                        } else {
+                            mem::load_acq(addr, 32)
+                        }
+                    };
+                    acc = if xor {
+                        acc ^ value
+                    } else {
+                        acc.wrapping_add(value)
+                    };
+                    partials[j] = if N == 1 { value } else { acc };
+                }
+            }
+        };
+        match (aligned, self.xor) {
+            (true, true) => run(true, true),
+            (true, false) => run(true, false),
+            (false, xor) => run(false, xor),
+        }
+        cpu.rset(self.key, 32, u64::from(key));
+        for (arm, value) in self.inputs.iter().zip(partials) {
+            cpu.rset(arm.dst, if N == 1 { 32 } else { self.width }, value);
+        }
+        if N == 1 {
+            cpu.rset(self.acc, self.width, acc);
+        }
+        self.count.finish(cpu, n);
+        n
+    }
+}
