@@ -31,6 +31,7 @@ fn writes_register(op: &FastOp) -> bool {
     match op.kind {
         K_NOP | K_MOV_MR | K_MOV_MI | K_ALU_MI | K_ALU_MR => false,
         K_SHIFT_RCL | K_CMOV_RR if op.w == 64 => false,
+        K_BSR_RR | K_BSF_RR | K_TZCNT_RR | K_LZCNT_RR => false,
         K_HI8 => op.r0 != 0x40,
         K_ALU_RR | K_ALU_RI | K_ALU_RM => !matches!(op.x & 63, A_CMP | A_TEST),
         _ => true,
@@ -48,7 +49,7 @@ fn compare_width(op: &FastOp, previous: u8) -> u8 {
             op.w
         }
         K_ALU_RR | K_ALU_RI | K_ALU_RM | K_ALU_MI | K_ALU_MR | K_SHIFT_RI | K_SHIFT_RCL
-        | K_NEG_R => 0,
+        | K_NEG_R | K_BSR_RR | K_BSF_RR | K_TZCNT_RR | K_LZCNT_RR => 0,
         _ => previous,
     }
 }
@@ -110,6 +111,18 @@ fn encode(op: &FastOp, compare: u8) -> Option<(u16, u16)> {
             (if sub == 1 { 37 } else { 60 + 2 * wide }) | VARIANT
         }
         K_MOVZX_RR if matches!(sub, 8 | 16) => 37 + size(sub)?,
+        K_BSR_RR | K_BSF_RR | K_TZCNT_RR | K_LZCNT_RR if op.r1 < 16 => {
+            // The handler reads the source register from FastOp. The
+            // selector nibble carries width, reverse, scan and high index.
+            src = wide
+                | match op.kind {
+                    K_TZCNT_RR => 2,
+                    K_BSF_RR => 2 | 4,
+                    K_BSR_RR => 4 | 8,
+                    _ => 0,
+                };
+            38 | VARIANT
+        }
         K_LEA => MEMORY + wide,
         K_MOVZX_RM if matches!(sub, 8 | 16) => LOAD + size(sub)?,
         K_MOV_RM => LOAD + 2 + wide,
@@ -180,6 +193,31 @@ fn fuse_lookups(ops: &[FastOp], rows: &mut [u16]) {
     }
 }
 
+fn kills_flags(op: &FastOp) -> bool {
+    matches!(op.kind, K_CMPJ_RR | K_CMPJ_RI | K_NEG_R)
+        || op.kind == K_SHIFT_RI && op.imm != 0
+        || matches!(op.kind, K_ALU_RR | K_ALU_RI) && op.x & 63 <= A_TEST
+}
+
+// Bit scans leave some flags untouched. We need no snapshot when a
+// register-only producer is guaranteed to replace all of them. The
+// intervening moves must be accepted, unable to fault and flag-neutral.
+fn discarded_before_exit(ops: &[FastOp]) -> bool {
+    for op in ops {
+        if kills_flags(op) {
+            return true;
+        }
+        if !matches!(
+            op.kind,
+            K_NOP | K_MOV_RR | K_MOV_RI | K_MOVZX_RR | K_MOVSX_RR | K_NOT_R
+        ) || encode(op, 0).is_none()
+        {
+            return false;
+        }
+    }
+    false
+}
+
 pub(in crate::emu) fn prepare(
     arena: &[FastOp],
     tokens: &mut Box<[u16]>,
@@ -193,6 +231,7 @@ pub(in crate::emu) fn prepare(
     let mut mask = 0;
     let mut n = 0;
     let mut compare = 0;
+    let mut has_scan = false;
     let mut rows = [0; BLK_MAX_INSNS];
     for pair in block.windows(2) {
         if pair[1].kind == K_GENERIC {
@@ -201,6 +240,12 @@ pub(in crate::emu) fn prepare(
         let Some((token, writes)) = encode(&pair[0], compare) else {
             break;
         };
+        if matches!(pair[0].kind, K_BSR_RR | K_BSF_RR | K_TZCNT_RR | K_LZCNT_RR) {
+            if !discarded_before_exit(&block[n + 1..]) {
+                break;
+            }
+            has_scan = true;
+        }
         rows[n] = token;
         compare = compare_width(&pair[0], compare);
         mask |= writes;
@@ -209,16 +254,18 @@ pub(in crate::emu) fn prepare(
     if n < 4 {
         return None;
     }
-    fuse_lookups(&block[..n], &mut rows[..n]);
+    // A fused lookup moves a guard ahead of SHR. It must never move
+    // ahead of the producer that proves an earlier scan's flags dead.
+    if !has_scan {
+        fuse_lookups(&block[..n], &mut rows[..n]);
+    }
     if tokens.is_empty() {
         // SAFETY: every bit pattern of u16 is valid. Shared with the
         // register-only interpreter, never allocated for compiled blocks.
         *tokens = unsafe { zeroed_slice(arena.len()) };
     }
     tokens[off..off + n].copy_from_slice(&rows[..n]);
-    let next = block[n];
-    let dead = matches!(next.kind, K_CMPJ_RR | K_CMPJ_RI | K_NEG_R | K_SHIFT_RI)
-        || (matches!(next.kind, K_ALU_RR | K_ALU_RI) && next.x & 63 <= A_TEST);
+    let dead = kills_flags(&block[n]);
     Some((FIRST | n as u8 | if dead { KILLED } else { 0 }, mask))
 }
 

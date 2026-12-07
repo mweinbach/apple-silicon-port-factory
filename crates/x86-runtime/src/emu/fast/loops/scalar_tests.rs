@@ -393,3 +393,49 @@ fn scalar_byte_and_word_updates_supersede_only_earlier_conditional_writes() {
         }
     }
 }
+
+#[test]
+fn scalar_bit_scans_require_proved_flag_overwrites_and_keep_zero_input_widths() {
+    let mut ops = assemble(|a| {
+        a.bsr(ecx, eax).unwrap();
+        a.mov(edi, ecx).unwrap();
+        a.shr(edi, 3).unwrap();
+        a.mov(byte_ptr(rsi), cl).unwrap();
+        a.adc(edx, ecx).unwrap();
+    });
+    let mut words = [0u64; 1];
+    let mut cpu = input();
+    cpu.gpr[6] = words.as_mut_ptr() as u64;
+    cpu.last_bits[1] = 8;
+    for kind in [K_BSF_RR, K_BSR_RR, K_LZCNT_RR, K_TZCNT_RR] {
+        for bits in [32, 64] {
+            ops[0].kind = kind;
+            ops[0].w = bits;
+            for src in [0, 1, 4, 0x8000_0000, 1 << 32, 1 << 63, u64::MAX] {
+                for track in [0, 1] {
+                    cpu.jx.lb_on = track;
+                    cpu.gpr[0] = src;
+                    check(&ops, &cpu, 4, &mut words);
+                }
+            }
+        }
+    }
+    for i in 0..9 {
+        let mut invalid = ops.clone();
+        match i {
+            0 => invalid[1].kind = K_MOV_RM,
+            1 => invalid[1].kind = K_CMOV_RR,
+            2 => invalid[1].kind = K_GENERIC,
+            3 => invalid[1].r0 = 4,
+            4 => invalid[2].kind = K_SHIFT_RCL,
+            5 => invalid[2].kind = K_INC_R,
+            6 => invalid[2].imm = 0,
+            7 => invalid[2].kind = K_MOV_RR,
+            _ => {
+                invalid[2].kind = K_ALU_RI;
+                invalid[2].x = A_ADC;
+            }
+        }
+        assert!(scalar::prepare(&invalid, &mut Box::default(), 0, invalid.len()).is_none());
+    }
+}

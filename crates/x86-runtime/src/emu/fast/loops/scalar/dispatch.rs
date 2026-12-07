@@ -9,6 +9,7 @@ const _: () = {
     assert!(core::mem::offset_of!(FastOp, disp) == 8);
     assert!(core::mem::offset_of!(FastOp, imm) == 16);
     assert!(core::mem::offset_of!(FastOp, w) == 26);
+    assert!(core::mem::offset_of!(FastOp, r1) == 28);
     assert!(core::mem::offset_of!(FastOp, index) == 30);
     assert!(core::mem::offset_of!(FastOp, x) == 31);
     assert!(RNONE == 16 && MEMORY == 40 && LOAD == 42);
@@ -313,7 +314,9 @@ pub(super) unsafe fn run(
             alu!("w", ri!(), put_integer!()), row!("ldr {v:w}, [{op}, #16]", put_integer!()),
             alu!("x", ri!(), put!()), row!("ldr {v}, [{op}, #16]", put!()),
             shifts!("w"), shifts!("x"), cl!("lsl"), cl!("lsr"), cl!("asr"),
-            extend!("uxtb", "w"), extend!("uxth", "w"), row!("tbnz {tok:w}, #15, 30f"),
+            extend!("uxtb", "w"),
+            row!("tbnz {tok:w}, #15, 50f", "ldr {v}, [{regs}, {s}, lsl #3]", "uxth {v:w}, {v:w}", put!()),
+            row!("tbnz {tok:w}, #15, 30f"),
             row!(address!(), "mov {v:w}, {addr:w}", put!()),
             row!(address!(), "str {addr}, [{regs}, {d}, lsl #3]"),
             row!(guard!(), "ldarb {v:w}, [{addr}]", put!()),
@@ -368,6 +371,32 @@ pub(super) unsafe fn run(
             "lsl {s}, {s}, {d}",
             "bic {written}, {written}, {s}",
             "add {op}, {op}, #32", "subs {left}, {left}, #1", "b.eq 9f",
+            select!(),
+            // Scan and count. BSF/BSR with a zero input preserve both
+            // the destination and its ABI width. No guest flag survives
+            // to a guard, branch, consumer or budget exit.
+            "50: ldrb {tmp:w}, [{op}, #28]",
+            "and {tmp:w}, {tmp:w}, #15",
+            "ldr {v}, [{regs}, {tmp}, lsl #3]",
+            "tbz {s:w}, #1, 51f",
+            "rbit {v}, {v}",
+            "tbnz {s:w}, #0, 51f",
+            "lsr {v}, {v}, #32",
+            "51: clz {tmp:w}, {v:w}",
+            "clz {v}, {v}",
+            "tst {s:w}, #1",
+            "csel {v}, {v}, {tmp}, ne",
+            "tbz {s:w}, #2, 53f",
+            "mov {tmp}, #32",
+            "and {addr}, {s}, #1",
+            "lsl {tmp}, {tmp}, {addr}",
+            "cmp {v}, {tmp}",
+            "b.eq 54f",
+            "tbz {s:w}, #3, 53f",
+            "sub {tmp}, {tmp}, #1",
+            "sub {v}, {tmp}, {v}",
+            "53:", put!(), record_write!(),
+            "54: add {op}, {op}, #32", "subs {left}, {left}, #1", "b.eq 9f",
             select!(),
             "9:",
             regs = in(reg) regs.as_mut_ptr(),
