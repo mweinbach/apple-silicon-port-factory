@@ -1619,17 +1619,22 @@ fn arm64_interpreter_budget_and_resume_match_for_every_cut() {
     // A mode change invalidates the warm chain. Test the real entry and its
     // stamping path without relying on manually initialized metadata.
     jit::force(2);
-    for enabled in [false, true, false] {
+    // When both are available, a complete loop supersedes the prefix.
+    for (enabled, loops) in [(false, false), (true, false), (true, true), (false, true), (true, false), (false, false)] {
         fast::arm64::FORCE.with(|f| f.set(Some(enabled)));
         fast::arm64::EXECUTED.with(|c| c.set(0));
+        fast::loops::FORCE.with(|f| f.set(Some(loops)));
+        fast::loops::EXECUTED.with(|c| c.set(0));
         let (return_value, _) = unsafe {
             super::emu_run_full(ip, [7, u64::MAX, 0, 0, 0, 0, 0, 0], [0; 4], [0; 8])
         };
         assert_eq!(return_value, (0x8fff_ffffu64 + 29) & !8);
         assert_eq!(super::test_last_steps(), 50);
-        assert_eq!(fast::arm64::EXECUTED.with(|c| c.get()), if enabled { 35 } else { 0 });
+        assert_eq!(fast::arm64::EXECUTED.with(|c| c.get()), if enabled && !loops { 35 } else { 0 });
+        assert_eq!(fast::loops::EXECUTED.with(|c| c.get()), if loops { 48 } else { 0 });
     }
     fast::arm64::FORCE.with(|f| f.set(None));
+    fast::loops::FORCE.with(|c| c.set(None));
     jit::force(0);
 }
 

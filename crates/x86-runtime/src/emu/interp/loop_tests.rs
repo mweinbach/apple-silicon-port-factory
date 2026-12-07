@@ -209,3 +209,28 @@ fn memory_and_register_state_match_across_partial_copy_loops() {
         compare_budgets(ip, &cpu, 140, Some(&mut bytes));
     }
 }
+
+#[test]
+fn register_handler_budget_and_live_flags_match_at_every_cut() {
+    let ip = guest(|a| {
+        let mut top = a.create_label();
+        a.set_label(&mut top).unwrap();
+        a.mov(r8d, eax).unwrap();
+        a.add(rax, rdx).unwrap();
+        a.xor(rdx, rax).unwrap();
+        a.shl(rax, 3).unwrap();
+        a.lea(rdx, qword_ptr(rdx + rax * 2 - 11)).unwrap();
+        a.add(r8, r9).unwrap();
+        a.sub(ecx, 1).unwrap();
+        a.jne(top).unwrap();
+    });
+    let mut cpu = Cpu::new_zeroed();
+    cpu.gpr[0] = 0x8234_5161_9988_3421;
+    cpu.gpr[1] = 21;
+    cpu.gpr[2] = u64::MAX - 3;
+    cpu.gpr[9] = 817;
+    cpu.cf = true;
+    cpu.jx.lb_on = 1;
+    cpu.last_bits.fill(8);
+    compare_budgets(ip, &cpu, 171, None);
+}

@@ -17,6 +17,7 @@ use std::sync::OnceLock;
 
 mod control;
 mod hash;
+mod registers;
 mod scan;
 mod stream;
 #[cfg(test)]
@@ -66,9 +67,12 @@ static TABLE: Counter = Counter::new("table");
 static TRANSFER: Counter = Counter::new("transfer");
 static REDUCTION: Counter = Counter::new("reduction");
 static CHASE: Counter = Counter::new("chase");
+static REGISTERS: Counter = Counter::new("registers");
 
 fn report() {
-    for counter in [&SCAN, &MULTIPLY, &TABLE, &TRANSFER, &REDUCTION, &CHASE] {
+    for counter in [
+        &SCAN, &MULTIPLY, &TABLE, &TRANSFER, &REDUCTION, &CHASE, &REGISTERS,
+    ] {
         let ops = counter.guest_ops.load(Ordering::Relaxed);
         if ops != 0 {
             log::info!("emu: loop-kernel {} guest_ops={ops}", counter.name);
@@ -106,6 +110,7 @@ enum Kernel {
     Transfer(transfer::Transfer),
     Reduction(stream::Reduction),
     Chase(stream::Chase),
+    Registers(registers::Registers),
 }
 
 impl Kernel {
@@ -121,6 +126,7 @@ impl Kernel {
             .or_else(|| stream::Reduction::compile(body, branch.x).map(Self::Reduction))
             .or_else(|| stream::Chase::compile(body, branch.x).map(Self::Chase))
             .or_else(|| transfer::Transfer::compile(body, branch.x).map(Self::Transfer))
+            .or_else(|| registers::Registers::compile(body, branch.x).map(Self::Registers))
     }
 
     fn counter(&self) -> &'static Counter {
@@ -131,6 +137,7 @@ impl Kernel {
             Self::Transfer(_) => &TRANSFER,
             Self::Reduction(_) => &REDUCTION,
             Self::Chase(_) => &CHASE,
+            Self::Registers(_) => &REGISTERS,
         }
     }
 
@@ -194,7 +201,7 @@ impl Plans {
         let limit = budget / len as u32;
         // The ARM64 memory kernels use the same acquire/release helpers
         // as FastOp. Respect an explicit request for the plain memory path.
-        if !mem::tso() {
+        if !matches!(slot.kernel, Kernel::Registers(_)) && !mem::tso() {
             return 0;
         }
         let trips = match &slot.kernel {
@@ -204,6 +211,7 @@ impl Plans {
             Kernel::Transfer(t) => unsafe { t.run(cpu, limit) },
             Kernel::Reduction(r) => unsafe { r.run(cpu, limit) },
             Kernel::Chase(c) => unsafe { c.run(cpu, limit) },
+            Kernel::Registers(r) => r.run(cpu, limit),
         };
         debug_assert!(trips <= limit);
         if trips != 0 {

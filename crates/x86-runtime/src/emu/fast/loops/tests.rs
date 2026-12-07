@@ -227,3 +227,6 @@ mod hash_tests;
 
 #[path = "stream_tests.rs"]
 mod stream_tests;
+
+#[path = "register_tests.rs"]
+mod register_tests;
