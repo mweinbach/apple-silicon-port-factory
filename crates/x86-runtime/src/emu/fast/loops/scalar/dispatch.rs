@@ -515,6 +515,16 @@ pub(super) unsafe fn run(
             "124:", put!(),
             "add {op}, {op}, #32", "subs {left}, {left}, #1", "b.eq 9f",
             select!(),
+            // BT updates just CF. Keep any other overrides and the
+            // previous full producer, including across a failed guard.
+            "135: ldr {v}, [{regs}, {s}, lsl #3]", "b 137f",
+            "136: ldr {v}, [{op}, #16]",
+            "137: ldrb {tmp:w}, [{op}, #26]", "ldr {addr}, [{regs}, {d}, lsl #3]",
+            "sub {tmp:w}, {tmp:w}, #1", "and {v:w}, {v:w}, {tmp:w}",
+            "lsr {v}, {addr}, {v}", "and {v:w}, {v:w}, #1", "orr {v:w}, {v:w}, #2",
+            partial!(), "bfi {written}, {v}, #16, #2",
+            "add {op}, {op}, #32", "subs {left}, {left}, #1", "b.eq 9f",
+            select!(),
             ".p2align 14",
             "3:",
             alu!("w", rr!(), put_integer!()), unary!("w", put_integer!(), "", ""),
@@ -562,9 +572,9 @@ pub(super) unsafe fn run(
             read_lhs!(memory_rhs!()),
             // 90..95. Sign extension through 64 bits.
             row!("tbnz {tok:w}, #7, 120b", guard!(), "ldarb {v:w}, [{addr}]", "sxtb {v:w}, {v:w}", put!()),
-            row!(ordered_load!(1, "h", "{v:w}"), "sxth {v:w}, {v:w}", put!()),
+            row!("tbnz {tok:w}, #7, 135b", ordered_load!(1, "h", "{v:w}"), "sxth {v:w}, {v:w}", put!()),
             row!("tbnz {tok:w}, #7, 122b", guard!(), "ldarb {v:w}, [{addr}]", "sxtb {v}, {v:w}", put!()),
-            row!(ordered_load!(1, "h", "{v:w}"), "sxth {v}, {v:w}", put!()),
+            row!("tbnz {tok:w}, #7, 136b", ordered_load!(1, "h", "{v:w}"), "sxth {v}, {v:w}", put!()),
             row!("tbnz {tok:w}, #7, 61f", "ldr {v}, [{regs}, {s}, lsl #3]", "sxtw {v}, {v:w}", put!()),
             row!(ordered_load!(3, "", "{v:w}"), "sxtw {v}, {v:w}", put!()),
             // 96..123. CMOV following a proved CMP, SUB or TEST.

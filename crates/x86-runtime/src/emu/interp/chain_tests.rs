@@ -331,6 +331,77 @@ fn scalar_calls_and_returns_follow_real_guest_stack_at_every_cut() {
 }
 
 #[test]
+fn scalar_calls_link_both_edges_and_guard_the_original_stack_access() {
+    for indirect in [false, true] {
+        let head = guest(|a| {
+            let mut callee = a.create_label();
+            a.cmp(eax, 7).unwrap();
+            if indirect {
+                a.call(r11)
+            } else {
+                a.call(callee)
+            }
+            .unwrap();
+            a.mov(r9d, 13).unwrap();
+            a.jmp(r10).unwrap();
+            a.set_label(&mut callee).unwrap();
+            a.mov(r8, rsp).unwrap();
+            a.ret_1(16).unwrap();
+        });
+        let (mut bc, ips, epoch) = stamp::<3>(head);
+        let [call, after, callee] = ips.map(BlockCache::slot);
+        let good = bc.index[callee];
+        for skew in 0..16 {
+            for change in 0..5 {
+                bc.index[callee] = good;
+                let mut stack = [0x85u8; 96];
+                let mut cpu = Cpu::new_zeroed();
+                cpu.jx.lb_on = 0;
+                let stack_top = stack.as_mut_ptr() as u64 + 24 + skew;
+                cpu.gpr[4] = stack_top;
+                cpu.gpr[11] = ips[2];
+                cpu.rip = head;
+                match change {
+                    1 => bc.index[callee].gen = 1,
+                    2 => bc.index[callee].fast_gen = 0,
+                    3 => bc.index[callee].off = bc.index[call].off,
+                    4 => bc.index[callee].len = 1,
+                    _ => {}
+                }
+                let r = unsafe { scalar::run_chain(&mut cpu, &bc, call, epoch, 6) };
+                let mut expected = [0x85u8; 96];
+                if change == 0 {
+                    assert_eq!((r.slot, r.steps, r.chains), (after, 5, 2));
+                    assert_eq!(
+                        (cpu.gpr[4], cpu.gpr[8], cpu.gpr[9]),
+                        (stack_top + 16, stack_top - 8, 13)
+                    );
+                    expected[16 + skew as usize..24 + skew as usize]
+                        .copy_from_slice(&ips[1].to_le_bytes());
+                } else {
+                    assert_eq!((r.slot, r.steps, r.chains), (call, 1, 0));
+                    assert_eq!(cpu.gpr[4], stack_top);
+                }
+                assert_eq!(stack, expected);
+            }
+        }
+        bc.index[callee] = good;
+        for slot in [call, callee] {
+            for stack_top in [0, 7, 0xffff, (1 << 47) + 1, u64::MAX] {
+                let mut cpu = Cpu::new_zeroed();
+                cpu.jx.lb_on = 0;
+                cpu.gpr[4] = stack_top;
+                cpu.gpr[11] = ips[2];
+                cpu.rip = bc.index[slot].ip;
+                let r = unsafe { scalar::run_chain(&mut cpu, &bc, slot, epoch, 6) };
+                assert_eq!((r.slot, r.steps, r.chains), (slot, 1, 0));
+                assert_eq!(cpu.gpr[4], stack_top);
+            }
+        }
+    }
+}
+
+#[test]
 fn scalar_chain_checks_target_stamp_and_budget_before_charging_the_branch() {
     let (mut bc, ips, epoch) = graph(false);
     let start = BlockCache::slot(ips[0]);
@@ -579,6 +650,86 @@ fn scalar_table_links_validate_a_register_target_on_each_taken_arm() {
         } else {
             assert_eq!((r.slot, r.steps, r.done, r.table_chains), (via, 5, 2, 1));
             assert_eq!(word, u64::MAX);
+        }
+    }
+}
+
+#[test]
+fn scalar_partial_links_use_only_the_flag_supplied_by_the_last_producer() {
+    for producer in 0..8 {
+        for cc in 1..=8 {
+            let head = guest(|a| {
+                let mut target = a.create_label();
+                a.cmp(ebx, 17).unwrap();
+                match producer {
+                    0 => a.bt(ax, cx),
+                    1 => a.bt(edx, 37i32),
+                    2 => a.imul_2(rax, rcx),
+                    3 => a.imul_3(rax, rdx, -3),
+                    4 => a.bsf(r8, rax),
+                    5 => a.bsr(r8, rax),
+                    6 => a.tzcnt(r8, rax),
+                    _ => a.lzcnt(r8, rax),
+                }
+                .unwrap();
+                a.mov(eax, 0).unwrap();
+                a.mov(ecx, 0).unwrap();
+                match cc {
+                    1 => a.jo(target),
+                    2 => a.jno(target),
+                    3 => a.jb(target),
+                    4 => a.jae(target),
+                    5 => a.je(target),
+                    6 => a.jne(target),
+                    7 => a.jbe(target),
+                    _ => a.ja(target),
+                }
+                .unwrap();
+                a.mov(r9d, 1).unwrap();
+                a.jmp(r10).unwrap();
+                a.set_label(&mut target).unwrap();
+                a.mov(r9d, 2).unwrap();
+                a.jmp(r10).unwrap();
+            });
+            let (bc, ips, epoch) = stamp::<3>(head);
+            let [start, fall, taken] = ips.map(BlockCache::slot);
+            let off = bc.index[start].off as usize;
+            let proved = match cc {
+                1 | 2 => matches!(producer, 2 | 3),
+                3 | 4 => producer != 5,
+                5 | 6 => producer >= 4,
+                _ => false,
+            };
+            for x in [0, 1, 17, 32, 0x8000, 1u64 << 63, u64::MAX] {
+                for y in [0, 1, 15, 16, 31, 63, 255, u64::MAX] {
+                    let mut cpu = Cpu::new_zeroed();
+                    cpu.jx.lb_on = 0;
+                    cpu.rip = head;
+                    cpu.gpr[0] = x;
+                    cpu.gpr[1] = y;
+                    cpu.gpr[2] = x;
+                    cpu.gpr[3] = x;
+                    let mut expected = cpu.clone();
+                    for op in &bc.ops[off..off + 4] {
+                        assert!(matches!(
+                            unsafe { fast::exec(&mut expected, op) },
+                            fast::Fx::Done
+                        ));
+                    }
+                    let take = expected.eval_cc_u8(cc);
+                    let r = unsafe { scalar::run_chain(&mut cpu, &bc, start, epoch, 7) };
+                    assert_eq!(r.slot, if take { taken } else { fall });
+                    assert_eq!(
+                        (r.steps, r.chains, r.table_chains),
+                        (6, 1, u32::from(proved)),
+                        "producer={producer} cc={cc} x={x:x} y={y:x}"
+                    );
+                    expected.gpr[9] = if take { 2 } else { 1 };
+                    assert_eq!(cpu.gpr, expected.gpr);
+                    assert_eq!(cpu.rflags(), expected.rflags());
+                    assert_eq!(cpu.pfv, expected.pfv);
+                }
+            }
         }
     }
 }

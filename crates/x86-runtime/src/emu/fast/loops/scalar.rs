@@ -37,7 +37,7 @@ fn writes_register(op: &FastOp) -> bool {
         K_SHIFT_RCL | K_CMOV_RR if op.w == 64 => false,
         K_BSR_RR | K_BSF_RR | K_TZCNT_RR | K_LZCNT_RR => false,
         K_HI8 => op.r0 != 0x40,
-        K_CMPJ_RR | K_CMPJ_RI | K_CMPJ_RM => false,
+        K_CMPJ_RR | K_CMPJ_RI | K_CMPJ_RM | K_BT_RR | K_BT_RI => false,
         K_ALU_RR | K_ALU_RI | K_ALU_RM => !matches!(op.x & 63, A_CMP | A_TEST),
         _ => true,
     }
@@ -66,7 +66,7 @@ fn comparison(op: &FastOp, previous: Comparison) -> Comparison {
         }
         K_ALU_RR | K_ALU_RI | K_ALU_RM | K_ALU_MI | K_ALU_MR | K_SHIFT_RI | K_SHIFT_RCL
         | K_MUL1_R | K_NEG_R | K_BSR_RR | K_BSF_RR | K_TZCNT_RR | K_LZCNT_RR | K_IMUL_RR
-        | K_IMUL_RRI => Comparison::None,
+        | K_IMUL_RRI | K_BT_RR | K_BT_RI => Comparison::None,
         _ => previous,
     }
 }
@@ -79,6 +79,13 @@ fn encode(op: &FastOp, compare: Comparison) -> Option<(u16, u16)> {
     let writes = writes_register(op);
     let id = match op.kind {
         K_NOP => 39,
+        // The index is masked by the operand width. BT is read-only
+        // and can use SP as either input. The memory forms stay out.
+        K_BT_RR if matches!(op.w, 16 | 32 | 64) => 91 | VARIANT,
+        K_BT_RI if matches!(op.w, 16 | 32 | 64) => {
+            src = 0;
+            93 | VARIANT
+        }
         K_SETCC_R
             if compare != Comparison::None
                 && matches!(op.x, 1..=10 | 13..=16)
@@ -200,7 +207,9 @@ fn encode(op: &FastOp, compare: Comparison) -> Option<(u16, u16)> {
         }
         _ => return None,
     };
-    if matches!(id & !VARIANT, MEMORY..=59 | 66..=93 | 95 | 124..=127) {
+    if matches!(id & !VARIANT, MEMORY..=59 | 66..=93 | 95 | 124..=127)
+        && !matches!(op.kind, K_BT_RR | K_BT_RI)
+    {
         if op.index > RNONE {
             return None;
         }

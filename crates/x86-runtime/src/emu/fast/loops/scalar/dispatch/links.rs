@@ -44,6 +44,21 @@ pub(in super::super) fn tail(prefix: &[FastOp], branch: &FastOp) -> u16 {
     }) else {
         return 0;
     };
+    // The signed rows preserve the underlying operands and write a
+    // two-bit override for each partial flag. Link only when the most
+    // recent producer definitely supplied the one flag this branch reads.
+    let partial_bit = match (previous.kind, cc) {
+        (K_IMUL_RR | K_IMUL_RRI, 1 | 2) => Some(20),
+        (
+            K_BT_RR | K_BT_RI | K_IMUL_RR | K_IMUL_RRI | K_BSF_RR | K_TZCNT_RR | K_LZCNT_RR,
+            3 | 4,
+        ) => Some(16),
+        (K_BSF_RR | K_BSR_RR | K_TZCNT_RR | K_LZCNT_RR, 5 | 6) => Some(18),
+        _ => None,
+    };
+    if let Some(bit) = partial_bit {
+        return 0xc020 | bit | (u16::from(cc & 1 == 0) << 6);
+    }
     if !matches!(
         previous.kind,
         K_CMPJ_RR | K_CMPJ_RI | K_CMPJ_RM | K_ALU_RR | K_ALU_RI | K_ALU_MR | K_ALU_MI | K_ALU_RM
@@ -162,12 +177,12 @@ macro_rules! follow {
             "tbz {tok:w}, #14, 105f\nand {d}, {d}, {s}\nmov {s}, xzr\n",
             "105: cmp {d}, {s}\n106: mrs {tmp}, nzcv\nlsr {tmp}, {tmp}, #28\n",
             "lsr {tmp}, {tok}, {tmp}\ntbnz {tmp:w}, #0, 107f\n",
-            "ldr {tmp:w}, [{current}, #28]\nldr {target}, [{op}]\n",
+            "108: ldr {tmp:w}, [{current}, #28]\nldr {target}, [{op}]\n",
             "ldrb {d:w}, [{op}, #25]\nadd {target}, {target}, {d}\nb 112f\n",
             "110: tbnz {tok:w}, #14, 111f\n",
             "ubfx {tmp}, {tok}, #11, #3\nlsl {tmp}, {tmp}, #3\n",
             "lsl {d}, {pa}, {tmp}\nlsl {s}, {pb}, {tmp}\ncmn {d}, {s}\nb 106b\n",
-            "111: tbnz {tok:w}, #4, 107f\n",
+            "111: tbnz {tok:w}, #5, 116f\ntbnz {tok:w}, #4, 107f\n",
             "and {tmp}, {tok}, #15\nldr {target}, [{regs}, {tmp}, lsl #3]\n",
             "ldr {tmp}, [{graph}, #40]\nmul {tmp}, {tmp}, {target}\n",
             "lsr {tmp}, {tmp}, #{slot_shift}\nb 113f\n",
@@ -196,6 +211,10 @@ macro_rules! follow {
             "mov {op}, {s}\nmov {left}, {tok}\nmov {current}, {addr}\n",
             "mov {budget:w}, {d:w}\nadd {links:w}, {links:w}, #1\n",
             select!(),
+            // The low five bits give the saved flag's value position.
+            // Bit 6 inverts it for JNO, JAE and JNE.
+            "116: and {tmp:w}, {tok:w}, #31\nlsr {tmp}, {written}, {tmp}\n",
+            "eor {tmp:w}, {tmp:w}, {tok:w}, lsr #6\ntbnz {tmp:w}, #0, 107b\nb 108b\n",
             "119:"
         )
     };

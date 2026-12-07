@@ -1134,6 +1134,58 @@ fn scalar_byte_and_word_updates_supersede_only_earlier_conditional_writes() {
 }
 
 #[test]
+fn scalar_bit_tests_mask_the_index_and_replace_only_carry() {
+    let mut ops = assemble(|a| {
+        a.cmp(al, 0x7f).unwrap();
+        a.imul_2(r8, r9).unwrap();
+        a.bsr(r11, r12).unwrap();
+        a.bt(rax, rcx).unwrap();
+        a.mov(r14d, dword_ptr(rdi)).unwrap();
+        a.adc(ebx, ecx).unwrap();
+    });
+    assert_eq!(ops[3].kind, K_BT_RR);
+    let mut words = [0x1111_1111_8888_8888];
+    let mut cpu = input();
+    for track in [0, 1] {
+        cpu.jx.lb_on = track;
+        for width in [16, 32, 64] {
+            for kind in [K_BT_RR, K_BT_RI] {
+                ops[3].kind = kind;
+                ops[3].w = width;
+                for i in 0..=255 {
+                    ops[3].imm = i;
+                    cpu.gpr[1] = (!0xff) | i;
+                    cpu.gpr[8] = i ^ 1;
+                    cpu.gpr[9] = i64::MIN as u64;
+                    cpu.gpr[12] = i & 1;
+                    for value in [0, !0, 0xd10a_a5b3_6c9f_1208u64.rotate_right(i as u32)] {
+                        cpu.gpr[0] = value;
+                        cpu.gpr[7] = 0;
+                        check(&ops, &cpu, 4, &mut words);
+                        cpu.gpr[7] = words.as_mut_ptr() as u64;
+                        check(&ops, &cpu, 5, &mut words);
+                    }
+                }
+            }
+        }
+    }
+    // A BT between CMP and a carry consumer invalidates the CMP proof.
+    let mut unsafe_proof = assemble(|a| {
+        a.cmp(rax, rdx).unwrap();
+        a.bt(ecx, ebx).unwrap();
+        a.cmovb(r9d, r10d).unwrap();
+        a.mov(r10d, ebx).unwrap();
+        a.adc(ebx, ecx).unwrap();
+    });
+    for kind in [K_BT_RR, K_BT_RI] {
+        unsafe_proof[1].kind = kind;
+        assert!(
+            scalar::prepare(&unsafe_proof, &mut Box::default(), 0, unsafe_proof.len()).is_none()
+        );
+    }
+}
+
+#[test]
 fn scalar_bit_scans_keep_zero_input_widths_and_reject_unsupported_consumers() {
     let mut ops = assemble(|a| {
         a.bsr(ecx, eax).unwrap();
