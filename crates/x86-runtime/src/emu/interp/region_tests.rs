@@ -329,10 +329,10 @@ fn leaf_hook_install_and_remove_invalidate_the_warm_region() {
         assert_eq!(value, 1234 * 7);
         assert!(executed > 6000, "executed={executed}");
     }
-    // Only SUB after each return is eligible as a scalar prefix. Never
-    // run the old region or enter the guest leaf around a registered hook.
+    // Two setup instructions and SUB after each return run as scalar
+    // prefixes. Every CALL must still enter the registered hook.
     assert_eq!(CALLS.load(Ordering::Relaxed), 1234);
-    assert_eq!(hooked, (9001, 1234));
+    assert_eq!(hooked, (9001, 2 + 1234));
 }
 
 #[test]

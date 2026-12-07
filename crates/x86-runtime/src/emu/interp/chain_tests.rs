@@ -170,6 +170,111 @@ fn scalar_chain_matches_both_arms_register_targets_and_partial_guards_at_every_c
 }
 
 #[test]
+fn scalar_calls_and_returns_follow_real_guest_stack_at_every_cut() {
+    for indirect in [false, true] {
+        for pop in [0, 16] {
+            for rewrite in [false, true] {
+                let head = guest(|a| {
+                    let mut callee = a.create_label();
+                    a.cmp(eax, 9).unwrap();
+                    if indirect {
+                        a.call(r11)
+                    } else {
+                        a.call(callee)
+                    }
+                    .unwrap();
+                    a.mov(r9d, 13).unwrap();
+                    a.jmp(r10).unwrap();
+                    a.set_label(&mut callee).unwrap();
+                    a.mov(r8, qword_ptr(rsp)).unwrap();
+                    if rewrite {
+                        a.mov(qword_ptr(rsp), r10).unwrap();
+                    }
+                    if pop == 0 { a.ret() } else { a.ret_1(pop) }.unwrap();
+                });
+                let (mut bc, ips, epoch) = stamp::<3>(head);
+                let slots = ips.map(BlockCache::slot);
+                let entries = slots.map(|s| bc.index[s]);
+                let first = entries[0];
+                for change in 0..5 {
+                    for misalign in [0, 1, 7] {
+                        let mut stack = [0x85u64; 8];
+                        let mut initial = Cpu::new_zeroed();
+                        initial.rip = head;
+                        initial.gpr[0] = 10;
+                        initial.gpr[4] = stack.as_mut_ptr() as u64 + 24 + misalign;
+                        initial.gpr[10] = 0x10; // replacement return destination, never dereferenced
+                        initial.gpr[11] = ips[2];
+                        initial.last_bits.fill(8);
+                        initial.jx.lb_on = 1;
+                        initial.df = true;
+                        for budget in 1..=11 {
+                            let mut run = |enabled: bool| {
+                                stack.fill(0x85);
+                                for (s, entry) in slots.into_iter().zip(entries) {
+                                    bc.index[s] = entry;
+                                    if !enabled {
+                                        bc.index[s].burst_tag = 0;
+                                    }
+                                }
+                                match change {
+                                    1 => bc.index[slots[2]].fast_gen = 0,  // no callee stamp
+                                    2 => bc.index[slots[1]].fast_gen = 0,  // no return stamp
+                                    3 => bc.index[slots[1]].burst_tag = 0, // ordinary continuation
+                                    4 => bc.index[slots[2]].burst_tag = 0, // ordinary callee
+                                    _ => {}
+                                }
+                                let mut cpu = initial.clone();
+                                TEST_INTERP_BURST_CHAINS.with(|c| c.set(0));
+                                let e = unsafe {
+                                    interp_burst(
+                                        &mut cpu,
+                                        &mut *bc,
+                                        slots[0],
+                                        first.off as usize,
+                                        first.len as usize,
+                                        epoch,
+                                        budget,
+                                    )
+                                };
+                                assert!((1..=budget).contains(&e.steps));
+                                let fx = match e.fx {
+                                    fast::Fx::Done => (0, 0),
+                                    fast::Fx::Call(t) => (1, t),
+                                    fast::Fx::Jmp(t) => (2, t),
+                                    _ => panic!("unexpected exit"),
+                                };
+                                let control = (
+                                    fx,
+                                    e.steps,
+                                    e.last_ip,
+                                    e.next_off,
+                                    e.next_left,
+                                    TEST_INTERP_BURST_CHAINS.with(|c| c.get()),
+                                );
+                                (
+                                    control,
+                                    cpu.rip,
+                                    cpu.gpr,
+                                    cpu.last_bits,
+                                    cpu.rflags(),
+                                    cpu.pfv,
+                                    stack,
+                                )
+                            };
+                            assert_eq!(
+                                run(false), run(true),
+                                "call_reg={indirect} pop={pop} change={change} overwrite={rewrite} misalign={misalign} budget={budget}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn scalar_chain_checks_target_stamp_and_budget_before_charging_the_branch() {
     let (mut bc, ips, epoch) = graph(false);
     let start = BlockCache::slot(ips[0]);

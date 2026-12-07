@@ -267,7 +267,11 @@ pub(in crate::emu) fn prepare(
     }
     // Even a short prefix can link to a stamped branch target. For
     // partial blocks, amortize dispatch over at least four operations.
-    let complete = n + 1 == len && matches!(block[n].kind, K_JCC | K_JMP | K_JMP_R);
+    let complete = n + 1 == len
+        && matches!(
+            block[n].kind,
+            K_JCC | K_JMP | K_JMP_R | K_CALL | K_CALL_R | K_RET
+        );
     if n == 0 || (n < 4 && !complete) {
         return None;
     }

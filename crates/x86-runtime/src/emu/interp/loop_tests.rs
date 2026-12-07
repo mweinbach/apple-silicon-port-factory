@@ -276,9 +276,11 @@ fn scalar_and_register_only_streams_never_reuse_the_other_modes_tokens() {
         let value = unsafe { emu_run(ip, [300, 9, data.as_ptr() as u64, 0, 0, 0, 0, 0]) };
         assert_eq!(value, (((309 ^ 51) - 4) << 3) + 24);
         assert_eq!(test_last_steps(), 8);
+        // The scalar chain consumes the actual final RET. The register-only
+        // path leaves RET and the memory access to the ordinary interpreter.
         assert_eq!(
             loops::EXECUTED.with(|c| c.get()),
-            if scalar { 7 } else { 0 }
+            if scalar { 8 } else { 0 }
         );
         assert_eq!(
             fast::arm64::EXECUTED.with(|c| c.get()) > 0,
@@ -351,7 +353,10 @@ fn warm_interpreter_readmits_evicted_heads_after_multiple_clock_sweeps() {
 
 #[test]
 fn warm_interpreter_loop_invalidated_by_mode_and_hook_changes() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
     unsafe extern "win64" fn hook() -> u64 {
+        CALLS.fetch_add(1, Ordering::Relaxed);
         9001
     }
     let ip = guest(|a| {
@@ -385,10 +390,14 @@ fn warm_interpreter_loop_invalidated_by_mode_and_hook_changes() {
     let mut decoder = iced_x86::Decoder::with_ip(64, first, ip, iced_x86::DecoderOptions::NONE);
     let _ = decoder.decode();
     let head = decoder.decode().near_branch_target();
+    CALLS.store(0, Ordering::Relaxed);
     crate::exe::register_native_va(head, hook as *const () as usize);
     let hooked = call(true);
     crate::exe::unregister_native_va(head);
-    assert_eq!(hooked, (9001, 0));
+    // The initial MOV can run as a prefix. The CALL must re-enter the
+    // dispatcher and never enter the previously stamped scan.
+    assert_eq!(CALLS.load(Ordering::Relaxed), 1);
+    assert_eq!(hooked, (9001, 1));
     assert!(call(true).1 > 36000);
     loops::FORCE.with(|c| c.set(None));
     jit::force(0);

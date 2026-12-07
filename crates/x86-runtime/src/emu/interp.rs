@@ -578,9 +578,17 @@ unsafe fn interp_burst(
                             blk_start = ops_base.add(last.off as usize);
                             blk_len = last.len as usize;
                         }
+                        n += progress.steps;
+                        if progress.done == blk_len {
+                            // RET already read its destination and popped
+                            // the stack. Resume outside the stamped graph.
+                            return BurstExit {
+                                fx: fast::Fx::Done, steps: n, last_ip: (*blk_start.add(blk_len - 1)).ip,
+                                next_off: 0, next_left: 0,
+                            };
+                        }
                         op = blk_start.add(progress.done);
                         left = blk_len - progress.done - 1;
-                        n += progress.steps;
                     }
                 } else if count != 0 && n + u32::from(count) < budget {
                     debug_assert_eq!(entry.fast_gen, fast_gen);
