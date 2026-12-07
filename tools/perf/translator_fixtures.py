@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Generate no-CRT Windows x86-64 programs for AOT replay and SIMD verification.
 
-Requires Zig on PATH. All programs are standalone and have no imports.
+Requires Zig on PATH. Only the process-exit fixture imports ExitProcess.
 The loop and backend guests check their results before returning. The individual
 SIMD cases are discoverable through .pdata for x86-verify and its oracle.
 """
@@ -68,7 +68,7 @@ tail:
 # Cross a 32-bit wrap on the first iteration. The XOR of 0..999999 is zero.
 # SUB supplies the only flags observed by the branch. The register prefix is
 # eligible for the static interpreter, including the zero extension in EAX.
-INTERPRETER = """    mov ecx, 1000000
+REGISTER_BODY = """    mov ecx, 1000000
     mov rax, -1
     xor edx, edx
 head:
@@ -82,8 +82,21 @@ head:
     jne fail
     test edx, edx
     jne fail
-    xor eax, eax
+"""
+
+INTERPRETER = REGISTER_BODY + """    xor eax, eax
     ret
+fail:
+    mov eax, 1
+    ret
+"""
+
+# A real terminal transfer skips Rust frame destructors. Its distinctive
+# exit code and instruction count must both be visible to the parent.
+EXIT_PROCESS = REGISTER_BODY + """    mov ecx, 37
+    sub rsp, 40
+    call qword ptr [rip + __imp_ExitProcess]
+    ud2
 fail:
     mov eax, 1
     ret
@@ -197,14 +210,14 @@ def simd_cases() -> str:
     )
 
 
-def build(folder: Path, name: str, body: str) -> None:
+def build(folder: Path, name: str, body: str, *libraries: str) -> None:
     folder.mkdir(parents=True, exist_ok=True)
     (folder / f"{name}.S").write_text(HEADER + body, encoding="ascii")
     subprocess.run(
         [
             "zig", "cc", "-target", "x86_64-windows-gnu", "-nostdlib",
             "-Wl,--entry,mainCRTStartup", "-Wl,--subsystem,console",
-            "-o", f"{name}.exe", f"{name}.S",
+            "-o", f"{name}.exe", f"{name}.S", *libraries,
         ],
         check=True,
         cwd=folder,
@@ -217,6 +230,7 @@ def generate(out_dir: Path) -> None:
     build(out_dir / "layout", "layout", LAYOUT)
     build(out_dir / "backend", "backend", BACKEND)
     build(out_dir / "interpreter", "registers", INTERPRETER)
+    build(out_dir / "interpreter", "exit", EXIT_PROCESS, "-lkernel32")
     build(out_dir / "simd", "shuffles", "    xor eax, eax\n    ret\n" + simd_cases())
 
 

@@ -111,7 +111,7 @@ def interpreter(runner: Path, guest: Path, folder: Path) -> dict:
         require(not any((dest / "cache").glob("*.aot")), f"{dest}: unexpected compiled cache")
         counts = re.findall(r"loop-profile region_guest_ops=(\d+)", log)
         registers = re.findall(r"loop-kernel registers guest_ops=(\d+)", log)
-        require(len(counts) == 1 and int(counts[0]) >= 6_000_000, f"{dest}: missing guest steps")
+        require(counts == ["6000009"], f"{dest}: wrong guest step count")
         if loops:
             require(len(registers) == 1 and 5_900_000 <= int(registers[0]) <= int(counts[0]),
                     f"{dest}: missing register loop execution")
@@ -119,8 +119,21 @@ def interpreter(runner: Path, guest: Path, folder: Path) -> dict:
             require("loop-kernel " not in log, f"{dest}: loop kernels ran while disabled")
         results[dest.name] = {"steps": int(counts[0]), "register_steps": int(registers[0]) if registers else 0}
     require(len({r["steps"] for r in results.values()}) == 1, "interpreter guest step counts differ")
-    print("Interpreter guest passed all four settings with translation disabled", flush=True)
-    return {"jit": False, "aot": False, "settings_tested": results}
+    terminal = folder / "process-exit"
+    terminal.mkdir()
+    env = environment(terminal)
+    env.update(AW2_JIT="0", PORT_AOT="0", PORT_INTERP_ARM64="0", PORT_INTERP_LOOPS="1",
+               PORT_INTERP_LOOP_STATS="1", PORT_LOG_DIR=str(terminal))
+    run([runner, "--pe", guest.with_name("exit.exe")], env, terminal / "stdout.log", expected=37)
+    log = (terminal / "port-runner.log").read_text()
+    require("block translator disabled (AW2_JIT=0)" in log and "blocks live" not in log,
+            f"{terminal}: expected interpreter-only execution")
+    require(re.findall(r"loop-profile region_guest_ops=(\d+)", log) == ["6000010"],
+            f"{terminal}: missing steps at process exit")
+    require(re.findall(r"loop-kernel registers guest_ops=(\d+)", log)
+            == [str(results["arm64-0-loops-1"]["register_steps"])], f"{terminal}: wrong loop count")
+    print("Interpreter passed all four settings and the terminal guest with translation disabled", flush=True)
+    return {"jit": False, "aot": False, "settings_tested": results, "exit_process_steps": 6_000_010}
 
 
 def simd(verifier: Path, guest: Path, folder: Path, oracle: bool) -> dict:

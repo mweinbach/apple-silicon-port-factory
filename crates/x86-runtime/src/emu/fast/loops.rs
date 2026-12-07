@@ -113,13 +113,12 @@ static ROW_SCAN: Counter = Counter::new("row_scan");
 static REPLACEMENTS: AtomicU64 = AtomicU64::new(0);
 static REGION_OPS: AtomicU64 = AtomicU64::new(0);
 
-/// Region totals include the instructions executed outside any plan. This
-/// gives diagnostics a denominator without enabling per-instruction tracing.
+/// Count interpreted instructions, including work outside any plan. Publish
+/// before transferring to a host function, which may terminate the process
+/// without returning to this interpreter frame.
 #[inline]
-pub(in crate::emu) fn record_region(steps: u64) {
-    if stats() {
-        REGION_OPS.fetch_add(steps, Ordering::Relaxed);
-    }
+pub(in crate::emu) fn record_interpreted(steps: usize) {
+    REGION_OPS.fetch_add(steps as u64, Ordering::Relaxed);
 }
 
 fn report() {
@@ -139,7 +138,7 @@ fn report() {
     }
 }
 
-fn stats() -> bool {
+pub(in crate::emu) fn stats() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = port_manifest::knobs::get_bool("PORT_INTERP_LOOP_STATS");

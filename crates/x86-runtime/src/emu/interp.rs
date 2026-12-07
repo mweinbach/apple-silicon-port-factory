@@ -288,8 +288,6 @@ pub(crate) fn test_total_steps() -> u64 {
 impl Drop for ProfGuard {
     #[inline(always)]
     fn drop(&mut self) {
-        #[cfg(target_arch = "aarch64")]
-        fast::loops::record_region(self.steps as u64);
         #[cfg(test)]
         {
             let s = self.steps as u64;
@@ -944,6 +942,8 @@ unsafe fn emu_run_region(
     let jit_on = jit::enabled() && !verify && !prof_mnem && !precise;
     // Diagnostic translator coverage counters (`AW2_JIT_STATS`, default off).
     let jstats = jit_on && jit_stats::enabled();
+    #[cfg(target_arch = "aarch64")]
+    let loop_stats = fast::loops::stats();
     let mut jstats_rip = false;
     // Set after a translator side exit: interpret the next instruction before re-entering.
     let mut jit_skip = false;
@@ -1199,6 +1199,8 @@ unsafe fn emu_run_region(
                 }
             }
             if !verify || !fast::verifiable(op.kind) {
+                #[cfg(target_arch = "aarch64")]
+                let first_step = g.steps;
                 let fx;
                 if !verify && !prof_mnem_fast && !precise && !nan_step && !soft_flush && !strict_active {
                     let burst_ok = if !prof_mnem && !jstats && !skipped_jit {
@@ -1362,6 +1364,12 @@ unsafe fn emu_run_region(
                     // branch separately so it has its own sample and charge.
                     fx = if matches!(f, fast::Fx::FuseJcc) { fast::Fx::Done } else { f };
                 }
+                #[cfg(target_arch = "aarch64")]
+                if loop_stats {
+                    // Includes the already charged first instruction, whether
+                    // the dispatcher ran a single op, a chain or many trips.
+                    fast::loops::record_interpreted(g.steps - first_step + 1);
+                }
                 if let Some(r) = apply_fx(&mut cpu, fx, entry_ip, blocks_ptr, sp_ptr, prof) {
                     return r;
                 }
@@ -1376,6 +1384,10 @@ unsafe fn emu_run_region(
             shadow = Some(s);
         }
 
+        #[cfg(target_arch = "aarch64")]
+        if loop_stats {
+            fast::loops::record_interpreted(1);
+        }
         let ins = *ins_base.add(cur_off);
 
         let mn = ins.mnemonic();
