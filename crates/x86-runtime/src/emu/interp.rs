@@ -525,6 +525,13 @@ unsafe fn interp_burst(
                             left = prefix - 1;
                         }
                     }
+                    if left + 1 < blk_len && left >= 3 {
+                        let setup = core::slice::from_raw_parts(op, left + 1);
+                        let done = fast::loops::frame::run(cpu, setup);
+                        op = op.add(done);
+                        left -= done;
+                        n += done as u32;
+                    }
                 } else if matches!(count, fast::loops::region::TAG | fast::loops::SPLIT_TAG) {
                     // Interior blocks must be independently stamped in this
                     // epoch. The region never fills the cache or invokes a host.
@@ -566,6 +573,13 @@ unsafe fn interp_burst(
                         op = op.add(len);
                         left -= len;
                         n += len as u32;
+                        if left >= 3 && (left as u32) < budget - n {
+                            let tail = core::slice::from_raw_parts(op, left + 1);
+                            let done = fast::loops::frame::run(cpu, tail);
+                            op = op.add(done);
+                            left -= done;
+                            n += done as u32;
+                        }
                     }
                 } else if (fast::loops::scalar::FIRST..=fast::loops::scalar::LAST).contains(&count) {
                     let len = fast::loops::scalar::count(count);

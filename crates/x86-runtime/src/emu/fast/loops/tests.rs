@@ -420,5 +420,8 @@ mod bit_tables_tests;
 #[path = "scalar_tests.rs"]
 mod scalar_tests;
 
+#[path = "frame_tests.rs"]
+mod frame_tests;
+
 #[path = "float_tests.rs"]
 mod float_tests;

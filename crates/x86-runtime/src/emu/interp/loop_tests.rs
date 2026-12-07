@@ -203,18 +203,23 @@ fn vector_horizontal_prefix_resumes_after_every_lane_and_final_move() {
         a.vpshufd(xmm1, xmm0, 0x55).unwrap();
         a.vpmaxud(xmm0, xmm0, xmm1).unwrap();
         a.vmovd(eax, xmm0).unwrap();
+        a.vmovups(xmm6, xmmword_ptr(rdi)).unwrap();
+        a.mov(r9, r8).unwrap();
+        a.vzeroupper().unwrap();
         a.dec(ecx).unwrap();
         a.jne(top).unwrap();
     });
     let mut cpu = Cpu::new_zeroed();
     cpu.gpr[0] = u64::MAX;
     cpu.gpr[1] = 7;
+    let mut data = [0x4du8; 17];
+    cpu.gpr[7] = data.as_mut_ptr() as u64 + 1;
     cpu.xmm = core::array::from_fn(|i| (i as u128 + 9) << 66);
     cpu.ymm_hi = core::array::from_fn(|i| (i as u128 + 3) << 107);
     cpu.jx.ymm_dirty = u16::MAX;
     cpu.jx.lb_on = 1;
     cpu.cf = true;
-    compare_bursts(ip, &cpu, 86, None, loops::VECTOR_TAG);
+    compare_bursts(ip, &cpu, 107, Some(&mut data), loops::VECTOR_TAG);
 }
 
 #[test]
