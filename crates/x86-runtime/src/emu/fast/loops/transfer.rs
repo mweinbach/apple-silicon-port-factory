@@ -3,6 +3,7 @@
 //! overlapping ranges, mixed widths and interleaved cursor updates.
 
 use super::control::{Step, Stop};
+use super::stores::Store;
 use super::*;
 
 const MAX_MOVES: usize = 8;
@@ -238,6 +239,23 @@ impl Transfer {
                 }
             }
             m.commit(cpu, bound.value);
+        } else if self
+            .moves
+            .iter()
+            .all(|m| !matches!(m.source, Source::Load { .. }))
+        {
+            let mut fields = [Store::default(); MAX_MOVES];
+            let fields = &mut fields[..self.moves.len()];
+            for (m, slot) in self.moves.iter().zip(&mut *fields) {
+                let Some(b) = m.bind(cpu, n) else { return 0 };
+                *slot = Store {
+                    first: b.target.first,
+                    stride: b.target.stride,
+                    value: b.value,
+                    bits: b.bits,
+                };
+            }
+            unsafe { stores::repeat(fields, n, |_| false) };
         } else {
             // Validate every stream before the first write. Commit the final
             // iteration's temporaries in order, including partial registers.

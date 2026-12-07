@@ -156,3 +156,59 @@ fn shared_flag_loops_take_one_ordered_read_per_test() {
         assert!(Kernel::compile(&bad).is_none());
     }
 }
+
+#[test]
+fn ordered_fill_groups_preserve_duplicate_fields_and_reread_every_bound() {
+    for size in 1..=8 {
+        for narrow in 0..if size == 2 { 4 } else { 1 } {
+            for indexed in [true, false] {
+                let ops = assemble(|a| {
+                    let mut top = a.create_label();
+                    a.set_label(&mut top).unwrap();
+                    if indexed {
+                        a.mov(edx, r8d).unwrap();
+                        a.inc(r8d).unwrap();
+                        a.shl(rdx, 6).unwrap();
+                    }
+                    for j in 0..size {
+                        let off = ((5 * j + 1) % 7) * 8;
+                        let dest = if indexed {
+                            ptr(rax + rdx + off)
+                        } else {
+                            ptr(rax + off)
+                        };
+                        if narrow & (1 << j) != 0 {
+                            a.mov(dest, if j % 2 == 0 { edi } else { esi }).unwrap();
+                        } else {
+                            a.mov(dest, if j % 2 == 0 { rdi } else { rsi }).unwrap();
+                        }
+                    }
+                    if indexed {
+                        a.cmp(r8d, dword_ptr(r11)).unwrap();
+                        a.jb(top).unwrap();
+                    } else {
+                        a.add(rax, 64).unwrap();
+                        a.sub(r8d, 1).unwrap();
+                        a.jne(top).unwrap();
+                    }
+                });
+                for skew in [0, 1, 4] {
+                    let mut data = [0x5a; 4096];
+                    let mut cpu = input();
+                    let base = (data.as_mut_ptr() as u64 + 7) & !7;
+                    cpu.gpr[0] = base + skew;
+                    cpu.gpr[8] = if indexed { 0 } else { 31 };
+                    cpu.gpr[7] = 0x1234_5678_0000_0001;
+                    cpu.gpr[6] = 0xabcd_9876_0000_000c;
+                    for alias in [false, true] {
+                        cpu.gpr[11] = cpu.gpr[0] + if alias { 8 } else { 4000 };
+                        unsafe { std::ptr::write_unaligned(cpu.gpr[11] as *mut u32, 31) };
+                        for limit in [1, 7, 32] {
+                            compare(&ops, &cpu, limit, &mut data);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

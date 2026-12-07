@@ -27,6 +27,7 @@ pub(in crate::emu) mod region;
 mod registers;
 mod scan;
 mod scatter;
+mod stores;
 mod stream;
 #[cfg(test)]
 mod tests;

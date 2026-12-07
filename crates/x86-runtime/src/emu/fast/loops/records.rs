@@ -3,6 +3,7 @@
 //! in program order. The loop bound can be in memory, including in a field
 //! written by the loop itself, so re-read it after every group of stores.
 
+use super::stores::Store;
 use super::*;
 
 const MAX_FIELDS: usize = 8;
@@ -91,14 +92,6 @@ struct Field {
     src: u8,
     value: u64,
     bits: u8,
-}
-
-#[derive(Default, Clone, Copy)]
-struct Store {
-    first: u64,
-    stride: u64,
-    value: u64,
-    bits: u32,
 }
 
 enum End {
@@ -222,28 +215,23 @@ impl Records {
         } else {
             0
         };
-        let mut done = 0;
-        let (final_value, final_bound) = loop {
-            for s in &*stores {
-                let dest = s.first + u64::from(done) * s.stride;
-                unsafe { mem::store_rel(dest as usize, s.bits, s.value) };
-            }
-            done += 1;
-            let x = start.wrapping_add(u64::from(done)) & mask;
-            let end = if bound == 0 {
-                constant
-            } else {
-                unsafe { mem::load_acq(bound, u32::from(self.width)) }
-            };
-            let again = if self.cc == 6 {
-                x != end
-            } else {
-                (x ^ sign) < (end ^ sign)
-            };
-            if !again || done == n {
-                break (x, end);
-            }
+        let mut final_bound = 0;
+        let done = unsafe {
+            stores::repeat(stores, n, |i| {
+                let x = start.wrapping_add(u64::from(i)) & mask;
+                final_bound = if bound == 0 {
+                    constant
+                } else {
+                    mem::load_acq(bound, u32::from(self.width))
+                };
+                if self.cc == 6 {
+                    x == final_bound
+                } else {
+                    (x ^ sign) >= (final_bound ^ sign)
+                }
+            })
         };
+        let final_value = start.wrapping_add(u64::from(done)) & mask;
         let last = start + u64::from(done - 1);
         for t in &self.terms {
             cpu.rset(t.reg, 64, last.wrapping_mul(t.factor));
