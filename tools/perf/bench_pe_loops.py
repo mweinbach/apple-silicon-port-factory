@@ -128,14 +128,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("pe", nargs="+", type=Path)
     parser.add_argument("--out-root", type=Path, default=Path("out/pe-loop-timings"))
+    parser.add_argument("--test-binary", type=Path,
+                        help="Reuse a pinned release x86-runtime lib test executable across groups")
+    parser.add_argument("--test-sha256", help="Require this SHA-256 before timing the first PE")
     args = parser.parse_args()
     args.out_root.mkdir(parents=True, exist_ok=True)
     root = Path(tempfile.mkdtemp(prefix="run-", dir=args.out_root.resolve()))
     print(f"Logs in {root}", flush=True)
     files = [(path.resolve(strict=True), digest(path)) for path in args.pe]
     require(len(set(sha for _, sha in files)) == len(files), "duplicate guest content")
-    binary = build(root)
+    binary = args.test_binary.resolve(strict=True) if args.test_binary else build(root)
     host_sha = digest(binary)
+    if args.test_sha256 is not None:
+        require(args.test_sha256.lower() == host_sha, "unexpected test executable SHA-256")
     modules, errors, samples = [], [], []
     for i, (pe, sha) in enumerate(files):
         name = f"module-{i:03}"
