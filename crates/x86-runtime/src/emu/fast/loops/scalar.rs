@@ -213,10 +213,29 @@ fn size(w: u8) -> Option<u8> {
     }
 }
 
-// The upper bits of a stream word index a table. The low byte of the
-// returned word supplies CL for the shift, and the high byte is often
-// stored by the following instruction. Fuse only already encodable rows.
+// Fuse only already encodable rows. The original token stream remains
+// available to track completed writes, including on a declined lookup.
 fn fuse_lookups(ops: &[FastOp], rows: &mut [u16]) {
+    for (row, window) in rows.iter_mut().zip(ops.windows(3)) {
+        let [base, load, add] = window else {
+            unreachable!()
+        };
+        // Relative pointer table: LEA rB,[rip+disp]; MOVSXD rD,[rB+4*rI];
+        // ADD rD,rB. LEA's variant has a spare source nibble. Do not
+        // speculate a destination or consume the subsequent transfer.
+        if (*row >> 8) as u8 == (41 | VARIANT)
+            && (load.kind, load.w, load.x, load.base, load.disp)
+                == (K_MOVSX_RM, 64, (2 << 6) | 32, base.r0, 0)
+            && load.index < 16
+            && load.r0 != base.r0
+            && (add.kind, add.w, add.x, add.r0, add.r1) == (K_ALU_RR, 64, A_ADD, load.r0, base.r0)
+        {
+            *row |= 1 << 4;
+        }
+    }
+    // The upper bits of a stream word index a table. The low byte of the
+    // returned word supplies CL for the shift, and the high byte is often
+    // stored by the following instruction.
     for (row, window) in rows.iter_mut().zip(ops.windows(4)) {
         let [copy, right, load, left] = window else {
             unreachable!()

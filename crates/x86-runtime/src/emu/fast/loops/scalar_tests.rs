@@ -599,6 +599,67 @@ fn scalar_keeps_unproved_carry_consumers_generic_steps_and_special_addresses_out
 }
 
 #[test]
+fn scalar_relative_offsets_preserve_the_base_guard_and_signed_sum() {
+    let mut ops = assemble(|a| {
+        a.sub(r10, r11).unwrap();
+        a.lea(rcx, qword_ptr(rdx)).unwrap();
+        a.movsxd(rax, dword_ptr(rcx + r13 * 4)).unwrap();
+        a.add(rax, rcx).unwrap();
+        a.mov(qword_ptr(rdi), rax).unwrap();
+        a.jmp(rax).unwrap();
+    });
+    // Model an already resolved IP-relative LEA with the table in writable
+    // storage. Never cache the offsets read from that storage.
+    ops[1].base = RNONE;
+    let mut words = [0x1234_0000_0000_0000u64; 6];
+    let ptr = words.as_mut_ptr() as u64;
+    for index in [13, 0] {
+        ops[2].index = index;
+        let mut tokens = Box::default();
+        let (tag, _) = scalar::prepare(&ops, &mut tokens, 0, ops.len()).unwrap();
+        assert_eq!(scalar::count(tag), 5);
+        assert_eq!(tokens[1] >> 8, 41 | 128);
+        assert_eq!((tokens[1] >> 4) & 15, 1);
+        for offset in [0, 1, -5, i32::MIN, i32::MAX] {
+            for align in 0..16 {
+                let base = ptr + align;
+                unsafe { core::ptr::write_unaligned((base + 8) as *mut i32, offset) };
+                for track in [0, 1] {
+                    let mut cpu = input();
+                    cpu.jx.lb_on = track;
+                    cpu.gpr[index as usize] = 2;
+                    for (address, dst, done) in
+                        [(base, ptr + 32, 5), (base, 0, 4), (0, ptr + 32, 2)]
+                    {
+                        ops[1].disp = address as i64;
+                        cpu.gpr[7] = dst;
+                        check(&ops, &cpu, done, &mut words);
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..9 {
+        let mut other = ops.clone();
+        match i {
+            0 => other[1].w = 32,
+            1 => other[1].base = 2,
+            2 => other[2].r0 = 1,
+            3 => other[2].base = 2,
+            4 => other[2].index = RNONE,
+            5 => other[2].x = (1 << 6) | 32,
+            6 => other[2].disp = -4,
+            7 => other[3].w = 32,
+            _ => other[3].r1 = 3,
+        }
+        let mut tokens = Box::default();
+        if scalar::prepare(&other, &mut tokens, 0, other.len()).is_some() {
+            assert_ne!(tokens[1] & !15, (169 << 8) | 16, "case {i}");
+        }
+    }
+}
+
+#[test]
 fn scalar_fused_table_shift_retains_pending_producer_and_runs_the_actual_accesses() {
     let ops = assemble(|a| {
         a.add(r10, r11).unwrap();

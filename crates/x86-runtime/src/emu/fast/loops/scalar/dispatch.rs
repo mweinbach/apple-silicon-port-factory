@@ -12,6 +12,7 @@ const _: () = {
     assert!(core::mem::offset_of!(FastOp, disp) == 8);
     assert!(core::mem::offset_of!(FastOp, imm) == 16);
     assert!(core::mem::offset_of!(FastOp, w) == 26);
+    assert!(core::mem::offset_of!(FastOp, r0) == 27);
     assert!(core::mem::offset_of!(FastOp, r1) == 28);
     assert!(core::mem::offset_of!(FastOp, index) == 30);
     assert!(core::mem::offset_of!(FastOp, x) == 31);
@@ -380,7 +381,7 @@ pub(super) unsafe fn run(
             row!("tbnz {tok:w}, #15, 50f", "ldr {v}, [{regs}, {s}, lsl #3]", "uxth {v:w}, {v:w}", put!()),
             row!("tbnz {tok:w}, #15, 30f"),
             row!(address!(), "mov {v:w}, {addr:w}", put!()),
-            row!("tbz {tok:w}, #15, 5f", "ldr {addr}, [{op}, #8]", "b 8f",
+            row!("tbz {tok:w}, #15, 5f", "ldr {addr}, [{op}, #8]", "cbnz {s:w}, 83f", "b 8f",
                  "5:", address!(), "8: str {addr}, [{regs}, {d}, lsl #3]"),
             row!(guard!(), "ldarb {v:w}, [{addr}]", put!()),
             row!(ordered_load!(1, "h", "{v:w}"), put!()),
@@ -524,6 +525,24 @@ pub(super) unsafe fn run(
             "81: tbnz {s:w}, #0, 82f", "mov {v:w}, {v:w}",
             "82:", put!(),
             "add {op}, {op}, #32", "subs {left}, {left}, #1", "b.eq 9f",
+            select!(),
+            // Publish the table base before computing the address. On a
+            // guard failure exactly the LEA has retired. Both saved flag
+            // operands stay untouched until the signed offset is available.
+            "83: str {addr}, [{regs}, {d}, lsl #3]",
+            "add {op}, {op}, #32", "sub {left}, {left}, #1",
+            "ldrb {s:w}, [{op}, #30]", "and {s:w}, {s:w}, #15",
+            "ldr {v}, [{regs}, {s}, lsl #3]",
+            "add {target}, {addr}, {v}, lsl #2",
+            "sub {tmp}, {target}, #16, lsl #12", "cmp {tmp}, {limit}", "b.hi 9f",
+            "tst {target}, #3", "b.ne 84f",
+            "ldar {pa:w}, [{target}]", "b 85f",
+            "84: ldr {pa:w}, [{target}]", "dmb ishld",
+            "85: sxtw {pa}, {pa:w}", "mov {pb}, {addr}",
+            "ldrb {d:w}, [{op}, #27]", "and {d:w}, {d:w}, #15",
+            "add {pending}, {op}, #32", "add {v}, {pa}, {pb}", put!(),
+            "add {stream}, {stream}, #4", "add {op}, {op}, #64",
+            "subs {left}, {left}, #2", "b.eq 9f",
             select!(),
             "9:",
             links::follow!(),
