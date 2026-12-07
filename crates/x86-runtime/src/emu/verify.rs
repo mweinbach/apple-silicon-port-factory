@@ -2360,6 +2360,35 @@ mod tests {
     }
 
     #[test]
+    fn verify_aot_predicates_preserve_registers_and_live_comparison_flags() {
+        for body in [
+            &[0x0f, 0xb6, 0xc1, 0x3d, 0, 1, 0, 0, 0x72][..], // movzx / cmp 256 / jb
+            &[0x89, 0xc8, 0x39, 0xc8, 0x74], // 32-bit copy / cmp / je
+            &[0x89, 0xc8, 0x48, 0x39, 0xc8, 0x74], // upper half is still significant
+            &[0xc1, 0xe0, 8, 0x85, 0xc0, 0x7a], // shl 8 / test / jp
+            &[0x83, 0xc8, 0x40, 0x85, 0xc0, 0x74], // or 64 / test / jz
+        ] {
+            let mut code = body.to_vec();
+            // Both successors consume flags from the original comparison.
+            code.extend([4, 0x0f, 0x92, 0xc2, 0xc3, 0x0f, 0x9a, 0xc2, 0xc3]); // setb dl / ret, setp dl / ret
+            let mapped = MappedPe::from_bytes("predicates.dll", &synth_pe(&code)).unwrap();
+            let cfg = VerifyConfig {
+                trials: 64, threads: 1,
+                rva_filter: Some((0x1000, 0x1000 + code.len() as u32)),
+                ..VerifyConfig::default()
+            };
+            jit::test_set_knobs(jit::TestKnobs { aot_opt: Some(true), ..jit::TestKnobs::NONE });
+            let result = verify_mapped_pe(&mapped, &cfg);
+            jit::test_set_knobs(jit::TestKnobs::NONE);
+            let rep = result.unwrap();
+            assert_eq!(rep.blocks_tested, 3, "{rep:?}");
+            assert_eq!(rep.trials_executed, 192, "{rep:?}");
+            assert_eq!(rep.total_critical_mismatches(), 0, "{code:x?}: {rep:?}");
+            assert!(rep.linked_traces_tested > 0, "{rep:?}");
+        }
+    }
+
+    #[test]
     fn verify_timestamp_blocks_and_linked_aot() {
         let code = [
             0x0f, 0x31,             // rdtsc

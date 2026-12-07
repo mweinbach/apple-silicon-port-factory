@@ -2,6 +2,8 @@
 //! jumps keep their original slot (IP, length and budget) but emit no transfer.
 //! No guest memory access, call, fault or flag user is moved across an edge.
 
+mod facts;
+
 use super::cache::{prep_block_with, resolved_host, Prep, RESOLVE_REC};
 use super::translate::{op_flags, Term};
 use super::{budget_backedge_enabled, A_ADD, A_AND, A_CMP, A_OR, A_SUB, A_TEST, A_XOR, FALL};
@@ -261,68 +263,6 @@ fn inputs(op: &FastOp) -> u16 {
     }
 }
 
-fn result(op: &FastOp, known: &[Option<u64>; 16]) -> Option<u64> {
-    use fast::*;
-    let val = match op.kind {
-        K_MOV_RI => op.imm,
-        K_MOV_RR => known[op.r1 as usize]?,
-        K_MOVZX_RR => known[op.r1 as usize]? & ((1 << (op.x & 63)) - 1),
-        K_MOVSX_RR => sext(known[op.r1 as usize]?, op.x & 63),
-        K_LEA => {
-            let value = |r| {
-                if r == RNONE {
-                    Some(0)
-                } else {
-                    known[r as usize]
-                }
-            };
-            value(op.base)?
-                .wrapping_add(value(op.index)? << (op.x >> 6))
-                .wrapping_add_signed(op.disp)
-        }
-        K_NEG_R => known[op.r0 as usize]?.wrapping_neg(),
-        K_NOT_R => !known[op.r0 as usize]?,
-        K_BSWAP_R => {
-            let a = known[op.r0 as usize]?;
-            if op.w == 32 {
-                u64::from((a as u32).swap_bytes())
-            } else {
-                a.swap_bytes()
-            }
-        }
-        K_SHIFT_RI => {
-            let a = known[op.r0 as usize]? & mask(op.w);
-            match op.x {
-                SHIFT_SHL => a << op.imm,
-                SHIFT_SHR => a >> op.imm,
-                SHIFT_SAR => ((sext(a, op.w) as i64) >> op.imm) as u64,
-                _ => return None,
-            }
-        }
-        K_ALU_RR if op.r0 == op.r1 && matches!(op.x & 63, A_SUB | A_XOR) => 0,
-        K_ALU_RI if op.x & 63 == A_AND && op.imm & mask(op.w) == 0 => 0,
-        K_ALU_RI if op.x & 63 == A_OR && op.imm & mask(op.w) == mask(op.w) => mask(op.w),
-        K_ALU_RR | K_ALU_RI => {
-            let a = known[op.r0 as usize]?;
-            let b = if op.kind == K_ALU_RR {
-                known[op.r1 as usize]?
-            } else {
-                op.imm
-            };
-            match op.x & 63 {
-                A_ADD => a.wrapping_add(b),
-                A_SUB => a.wrapping_sub(b),
-                A_AND => a & b,
-                A_OR => a | b,
-                A_XOR => a ^ b,
-                _ => return None,
-            }
-        }
-        _ => return None,
-    };
-    Some(val & mask(op.w))
-}
-
 /// A register-only run is bounded by fully observable state on both sides. First
 /// prove flag kills, then fold cheap constants and remove overwritten definitions.
 /// A 32-bit write zeroes the high half, so even MOV r32,r32 cannot just disappear.
@@ -337,21 +277,18 @@ fn simplify(ops: &mut [FastOp], wr: &mut [u16], mut live: u8, stats: &mut OptSta
         flags_needed[i] = live & kills != 0;
         live = (live & !kills) | reads;
     }
-    let mut known = [None; 16];
+    let mut known = facts::Values::new();
     for (i, op) in ops.iter_mut().enumerate() {
         if !writes(op) {
             continue;
         }
-        let value = result(op, &known);
-        // Known values always came from a full-width definition in this
-        // run. It already set the same ABI width for both r32 and r64.
-        if !flags_needed[i] && value.is_some() && known[op.r0 as usize] == value {
+        let (value, repeated) = known.assign(op, i);
+        if !flags_needed[i] && repeated {
             op.kind = K_NOP;
             wr[i] = 0;
             stats.removed += 1;
             continue;
         }
-        known[op.r0 as usize] = value;
         if op.kind != K_MOV_RI && !flags_needed[i] {
             if let Some(v) = value.filter(|&v| single_move(v, op.w)) {
                 op.kind = K_MOV_RI;
@@ -419,32 +356,9 @@ unsafe fn fold_branch(bc: *mut BlockCache, p: &mut Prep, stats: &mut OptStats<u8
     if !matches!(cmp.kind, K_CMPJ_RR | K_CMPJ_RI) || !pure(&cmp) {
         return;
     }
-    let mut known = [None; 16];
-    for op in p.ops[..p.k - 2].iter().rev().take_while(|op| pure(op)) {
-        // Read only the last definition of each operand. The constant pass has
-        // already reduced cheap derived constants to MOV-immediate operations.
-        if writes(op) && known[op.r0 as usize].is_none() {
-            known[op.r0 as usize] = Some((op.kind == K_MOV_RI).then_some(op.imm));
-        }
-    }
-    let a = known[cmp.r0 as usize].flatten();
-    let b = if cmp.kind == K_CMPJ_RR {
-        known[cmp.r1 as usize].flatten()
-    } else {
-        Some(cmp.imm)
+    let Some(taken) = facts::predicate(&p.ops[..p.k - 2], &cmp, cc) else {
+        return;
     };
-    let sub = cmp.x & 63;
-    let (a, b) = match (a, b) {
-        (Some(a), Some(b)) => (a, b),
-        _ if sub == A_CMP && cmp.kind == K_CMPJ_RR && cmp.r0 == cmp.r1 => (0, 0),
-        _ if sub == A_TEST && (a == Some(0) || b == Some(0)) => (0, 0),
-        _ => return,
-    };
-    // Share the interpreter's flag and condition definitions, including parity.
-    let mut cpu = crate::emu::Cpu::new_zeroed();
-    let m = mask(cmp.w);
-    cpu.cmp_or_test(sub, a & m, b & m, u32::from(cmp.w));
-    let taken = cpu.eval_cc_u8(cc);
     let dst = if taken { target } else { fall };
     if dst == 0 || super::is_chkstk(dst) || unsafe { resolved_host(bc, dst) } {
         return;
@@ -513,7 +427,8 @@ mod tests {
             let mut ops = [FastOp::default(); BLK_MAX_INSNS];
             let n = 2 + next() as usize % (BLK_MAX_INSNS - 1);
             let ops = &mut ops[..n];
-            for op in ops.iter_mut() {
+            let mut values = facts::Values::new();
+            for (slot, op) in ops.iter_mut().enumerate() {
                 op.r0 = (next() % 4) as u8;
                 op.r1 = (next() % 4) as u8;
                 let kinds = [
@@ -547,6 +462,10 @@ mod tests {
                 unsafe {
                     fast::exec(&mut a, op);
                 }
+                if writes(op) {
+                    values.assign(op, slot);
+                    values.check(&a.gpr[..4]);
+                }
             }
             let mut delta = OptStats::default();
             simplify(ops, &mut [0; BLK_MAX_INSNS], FALL, &mut delta);
@@ -576,11 +495,21 @@ mod tests {
             disp: -1,
             ..FastOp::default()
         };
-        let mut known = [None; 16];
-        known[3] = Some(u64::MAX);
-        known[8] = Some(2);
+        let mut known = facts::Values::new();
+        for (r0, imm) in [(3, u64::MAX), (8, 2)] {
+            known.assign(
+                &FastOp {
+                    kind: K_MOV_RI,
+                    r0,
+                    imm,
+                    w: 64,
+                    ..FastOp::default()
+                },
+                r0 as usize,
+            );
+        }
         assert_eq!(inputs(&lea), (1 << 3) | (1 << 8));
-        assert_eq!(result(&lea, &known), Some(14));
+        assert_eq!(known.assign(&lea, 9).0, Some(14));
         for op in [
             FastOp {
                 base: B_GS | 3,
@@ -710,6 +639,48 @@ mod tests {
             ], // memory fence
         ] {
             assert_eq!(build(code, 1024, true).1.branches, 0, "{code:x?}");
+        }
+    }
+
+    #[test]
+    fn bit_masks_widths_and_copies_prove_only_invariant_conditions() {
+        for (body, taken) in [
+            // movzx eax,cl / cmp eax,256 / jb
+            (&[0x0f, 0xb6, 0xc1, 0x3d, 0, 1, 0, 0, 0x72][..], Some(true)),
+            // movsx may introduce a negative value, which is unsigned above 256.
+            (&[0x0f, 0xbe, 0xc1, 0x3d, 0, 1, 0, 0, 0x72], None),
+            // A byte load only exposes the high zeros of its successful result.
+            (&[0x0f, 0xb6, 0x01, 0x3d, 0, 1, 0, 0, 0x73], Some(false)),
+            (&[0x0f, 0xb6, 0x01, 0x3d, 0xff, 0, 0, 0, 0x73], None),
+            // A 32-bit copy says nothing about the high half of the source.
+            (&[0x89, 0xc8, 0x39, 0xc8, 0x74], Some(true)),
+            (&[0x89, 0xc8, 0x48, 0x39, 0xc8, 0x74], None),
+            (&[0x48, 0x89, 0xc8, 0x48, 0x39, 0xc8, 0x74], Some(true)),
+            (&[0x89, 0xc8, 0x89, 0xd1, 0x39, 0xc8, 0x74], None), // clobber
+            // or eax,0x40 / test eax,eax / jz
+            (&[0x83, 0xc8, 0x40, 0x85, 0xc0, 0x74], Some(false)),
+            // and eax,0x7f / test eax,0xffffff80 / jz
+            (
+                &[0x83, 0xe0, 0x7f, 0xa9, 0x80, 0xff, 0xff, 0xff, 0x74],
+                Some(true),
+            ),
+            // A zero low byte has even parity regardless of the other bits.
+            (&[0xc1, 0xe0, 8, 0x85, 0xc0, 0x7a], Some(true)),
+            (&[0xc1, 0xe0, 7, 0x85, 0xc0, 0x7a], None),
+        ] {
+            let mut code = body.to_vec();
+            code.extend([1, 0xc3, 0xc3]);
+            let (p, stats) = build(&code, 1024, false);
+            assert_eq!(stats.branches, u8::from(taken.is_some()), "{code:x?}");
+            if let Some(taken) = taken {
+                let expected = p.ops[0].ip + code.len() as u64 - 2 + u64::from(taken);
+                assert!(
+                    matches!(p.term, Term::Jmp(dst) if dst == expected),
+                    "{code:x?}"
+                );
+            } else {
+                assert!(matches!(p.term, Term::Jcc { .. }), "{code:x?}");
+            }
         }
     }
 
