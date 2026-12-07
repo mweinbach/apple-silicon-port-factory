@@ -64,6 +64,9 @@ macro_rules! scalar {
                             ($cc:literal) => {
                                 unsafe {
                                     core::arch::asm!(
+                                        // Keep the dependent compare and select
+                                        // in the same instruction fetch group.
+                                        ".p2align 3",
                                         concat!("fcmp {a:", $width, "}, {b:", $width, "}"),
                                         concat!("fcsel {v:", $width, "}, {a:", $width, "}, {b:", $width, "}, ", $cc),
                                         a = in(vreg) self, b = in(vreg) b,

@@ -216,10 +216,46 @@ struct Rows {
 impl Rows {
     #[inline(always)]
     unsafe fn run<T: Element>(&self, cpu: &mut Cpu, map: &Map) {
-        if self.n != 0 {
+        if self.n != 0 && !(map.lanes == Lanes::Ps && unsafe { self.scale_ps(cpu, map.transform) })
+        {
             unsafe { self.apply::<T>(cpu, map.transform) };
         }
         unsafe { map.last.publish::<T>(cpu, self) };
+    }
+
+    // A normal, finite multiplier cannot produce 0 * infinity. Thus a
+    // NaN result can only come from the other input, whose sign and
+    // payload x86 preserves while setting its quiet bit. Avoid a horizontal
+    // test and a scalar branch per vector. Keep the ordinary FP path if
+    // even one scale lane can be zero, subnormal, infinite or NaN.
+    #[inline(never)]
+    unsafe fn scale_ps(&self, cpu: &Cpu, transform: Transform) -> bool {
+        use core::arch::aarch64::*;
+        let Transform::Binary {
+            op: 2,
+            fixed: Some(scale),
+            reverse,
+        } = transform
+        else {
+            return false;
+        };
+        let bits = cpu.xmm[usize::from(scale)];
+        if !(0..4).all(|i| matches!((bits >> (i * 32 + 23)) & 255, 1..=254)) {
+            return false;
+        }
+        unsafe {
+            let f = |v| core::mem::transmute::<u128, float32x4_t>(v);
+            let factor = f(bits);
+            self.map::<Packed<false>, false>(|x, _| {
+                let src = f(x.bits());
+                let (a, b) = order(src, factor, reverse);
+                let product = vmulq_f32(a, b);
+                let quiet = vorrq_u32(vreinterpretq_u32_f32(src), vdupq_n_u32(0x0040_0000));
+                let result = vbslq_u32(vceqq_f32(src, src), vreinterpretq_u32_f32(product), quiet);
+                Packed::unpack(core::mem::transmute::<uint32x4_t, u128>(result))
+            })
+        }
+        true
     }
 
     #[inline(never)]

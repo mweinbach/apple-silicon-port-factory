@@ -322,3 +322,60 @@ fn transform_refuses_observable_reordering_and_out_of_range_destinations() {
     assert_eq!(unsafe { kernel.run(&mut cpu, 3) }, 0);
     same(&cpu, &before);
 }
+
+#[test]
+fn packed_scale_checks_every_multiplier_lane_and_keeps_nan_sign_and_payload() {
+    let reversed = assemble(|a| {
+        a.vmulps(xmm1, xmm2, xmmword_ptr(rcx)).unwrap();
+        a.vmovups(xmmword_ptr(rdx), xmm1).unwrap();
+        a.add(rcx, 16).unwrap();
+        a.add(rdx, 16).unwrap();
+        a.sub(r8, 1).unwrap();
+        a.jne(BASE).unwrap();
+    });
+    let pack = |v: [u32; 4]| {
+        v.into_iter()
+            .rev()
+            .fold(0u128, |r, x| (r << 32) | u128::from(x))
+    };
+    for ops in [map_shape(5), reversed] {
+        assert!(matches!(Kernel::compile(&ops), Some(Kernel::Float(_))));
+        modes(|cpu| {
+            cpu.gpr[8] = 7;
+            for lane in 0..4 {
+                for scale in SPECIAL32 {
+                    let mut factors = [0x3f7f_fffd, 0xff7f_ffff, 0x0080_0000, 0xc02d_f854];
+                    factors[lane] = scale;
+                    cpu.xmm[2] = pack(factors);
+                    let mut data = samples(false, 1);
+                    cpu.gpr[1] = data.as_mut_ptr() as u64 + 1 + lane as u64 * 4;
+                    cpu.gpr[2] = cpu.gpr[1] + 493;
+                    assert_eq!(compare(&ops, cpu, 8, &mut data), 7);
+                }
+            }
+        });
+    }
+}
+
+#[test]
+fn ordered_two_load_folds_keep_gaps_and_overlaps_between_rows() {
+    for stride in [4, 8, 13, 16] {
+        let ops = assemble(|a| {
+            a.addss(xmm4, dword_ptr(rcx)).unwrap();
+            a.addss(xmm4, dword_ptr(rcx + 4)).unwrap();
+            a.add(rcx, stride).unwrap();
+            a.sub(rdx, 1).unwrap();
+            a.jne(BASE).unwrap();
+        });
+        assert!(matches!(Kernel::compile(&ops), Some(Kernel::Float(_))));
+        modes(|cpu| {
+            let mut data = samples(false, 3);
+            cpu.gpr[1] = data.as_ptr() as u64 + 3;
+            cpu.gpr[2] = 16;
+            cpu.xmm[4] = 0xfedc_ba98_fedc_ba98_0000_0000_3f80_0000;
+            for limit in 0..=17 {
+                compare(&ops, cpu, limit, &mut data);
+            }
+        });
+    }
+}

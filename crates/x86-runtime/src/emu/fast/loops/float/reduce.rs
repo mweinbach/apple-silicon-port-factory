@@ -167,11 +167,19 @@ impl Reduction {
             }
         };
         let count = usize::from(self.first.count);
+        // Flatten only a contiguous, single-input stream. The address
+        // proof covers all rows and the exact load and fold order stays
+        // unchanged. Dot products keep their two ordered groups of reads.
+        let (rows, items) = if self.first.first.contiguous((count * T::BYTES) as u64) {
+            (1, n as usize * count)
+        } else {
+            (n, count)
+        };
         macro_rules! each {
             ($v:ident, $f:expr) => {{
-                for i in 0..n {
+                for i in 0..rows {
                     let start = a.at(i);
-                    for j in 0..count {
+                    for j in 0..items {
                         let $v = unsafe { T::load(start + j * T::BYTES) };
                         x = $f;
                     }
