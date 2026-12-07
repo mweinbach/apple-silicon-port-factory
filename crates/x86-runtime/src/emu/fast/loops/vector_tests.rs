@@ -135,3 +135,118 @@ fn vector_plan_rejects_partial_stores_and_declines_without_side_effects() {
     ops[0].base = 9;
     assert!(Kernel::compile(&ops).is_none());
 }
+
+fn alternating_lanes() -> Vec<FastOp> {
+    assemble(|a| {
+        let mut top = a.create_label();
+        a.set_label(&mut top).unwrap();
+        a.pmovzxbq(xmm5, word_ptr(rcx + rdx)).unwrap();
+        a.paddq(xmm5, xmm7).unwrap();
+        a.pmovzxbq(xmm1, word_ptr(rcx + rdx + 2)).unwrap();
+        a.paddq(xmm1, xmm9).unwrap();
+        a.pmovzxbq(xmm7, word_ptr(rcx + rdx + 4)).unwrap();
+        a.pmovzxbq(xmm9, word_ptr(rcx + rdx + 6)).unwrap();
+        a.paddq(xmm7, xmm5).unwrap();
+        a.paddq(xmm9, xmm1).unwrap();
+        a.add(rdx, 8).unwrap();
+        a.cmp(rdx, 8 * 17).unwrap();
+        a.jne(top).unwrap();
+    })
+}
+
+#[test]
+fn packed_reductions_match_full_and_extending_loads_with_interleaved_lanes() {
+    with_upper_state(|mut cpu| {
+        let mut cases = vec![alternating_lanes()];
+        for variant in 0..9 {
+            cases.push(assemble(|a| {
+                let mut top = a.create_label();
+                a.set_label(&mut top).unwrap();
+                let len = match variant {
+                    0 => {
+                        a.movdqu(xmm6, xmmword_ptr(rcx + rdx)).unwrap();
+                        a.paddd(xmm7, xmm6).unwrap();
+                        16
+                    }
+                    1 => {
+                        a.vpaddw(ymm4, ymm4, ymmword_ptr(rcx + rdx)).unwrap();
+                        32
+                    }
+                    2 => {
+                        a.vpxor(xmm3, xmm3, xmmword_ptr(rcx + rdx)).unwrap();
+                        16
+                    }
+                    3 => {
+                        a.pmaxud(xmm7, xmmword_ptr(rcx + rdx)).unwrap();
+                        a.pmaxud(xmm3, xmmword_ptr(rcx + rdx + 16)).unwrap();
+                        a.pmaxud(xmm4, xmmword_ptr(rcx + rdx + 32)).unwrap();
+                        a.pmaxud(xmm9, xmmword_ptr(rcx + rdx + 48)).unwrap();
+                        64
+                    }
+                    4 => {
+                        a.vpmovsxbd(ymm11, qword_ptr(rcx + rdx)).unwrap();
+                        a.vpminsd(ymm4, ymm11, ymm4).unwrap();
+                        8
+                    }
+                    5 => {
+                        a.vmovups(ymm8, ymmword_ptr(rcx + rdx)).unwrap();
+                        a.vpor(ymm14, ymm14, ymm8).unwrap();
+                        32
+                    }
+                    6 => {
+                        a.pmovzxbd(xmm3, dword_ptr(rcx + rdx)).unwrap();
+                        a.paddd(xmm1, xmm3).unwrap();
+                        4
+                    }
+                    7 => {
+                        a.vpmovzxwd(ymm5, xmmword_ptr(rcx + rdx)).unwrap();
+                        a.vpaddd(ymm0, ymm0, ymm5).unwrap();
+                        16
+                    }
+                    _ => {
+                        a.paddb(xmm3, xmmword_ptr(rcx + rdx)).unwrap();
+                        16
+                    }
+                };
+                a.add(rdx, len).unwrap();
+                a.sub(r9d, 1).unwrap();
+                a.jne(top).unwrap();
+            }));
+        }
+        for (i, ops) in cases.iter().enumerate() {
+            assert!(
+                matches!(Kernel::compile(ops), Some(Kernel::Packed(_))),
+                "case {i}"
+            );
+            for skew in 0..16 {
+                let mut data: [u8; 1300] = core::array::from_fn(|i| (i * 191 + i / 3) as u8);
+                cpu.gpr[1] = data.as_mut_ptr() as u64 + skew;
+                cpu.gpr[2] = 0;
+                cpu.gpr[9] = 17;
+                for limit in [0, 1, 2, 3, 4, 8, 16, 24] {
+                    assert_eq!(compare(ops, &cpu, limit, &mut data), limit.min(17));
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn packed_proof_rejects_duplicate_terms_cross_lane_dependencies_and_gaps() {
+    let ops = alternating_lanes();
+    let invalid = |i: usize, change: fn(&mut FastOp)| {
+        let mut c = ops.clone();
+        change(&mut c[i]);
+        assert!(Kernel::compile(&c).is_none(), "op {i}");
+    };
+    invalid(0, |op| op.imm = 64);
+    invalid(1, |op| op.r1 = 9);
+    invalid(2, |op| op.disp = 4);
+    invalid(3, |op| op.x = VI_PSUBQ);
+    invalid(4, |op| op.w = 3 << 2);
+    invalid(5, |op| op.base = 2);
+    invalid(6, |op| op.r1 = 7);
+    invalid(6, |op| op.r1 = 1);
+    invalid(7, |op| op.r1 = 5);
+    invalid(8, |op| op.imm = 7);
+}

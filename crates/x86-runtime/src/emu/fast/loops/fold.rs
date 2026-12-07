@@ -109,14 +109,7 @@ impl Graph {
         let a = Address::new(op)?;
         if !matches!(self.bits, 8 | 16 | 32 | 64)
             || Self::bits(op) != self.bits
-            || a.base != self.first.base
-            || a.index != self.first.index
-            || a.shift != self.first.shift
-            || a.disp
-                != self
-                    .first
-                    .disp
-                    .wrapping_add(self.loads as u64 * u64::from(self.bits / 8))
+            || !a.follows(&self.first, self.loads as u64 * u64::from(self.bits / 8))
         {
             return None;
         }

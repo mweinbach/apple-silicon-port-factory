@@ -101,11 +101,7 @@ impl Stream {
 
     /// Compare the addresses symbolically, including already-folded updates.
     pub(super) fn follows(&self, first: &Self, offset: u64) -> bool {
-        self.stride == first.stride
-            && self.addr.base == first.addr.base
-            && self.addr.index == first.addr.index
-            && self.addr.shift == first.addr.shift
-            && self.addr.disp == first.addr.disp.wrapping_add(offset)
+        self.stride == first.stride && self.addr.follows(&first.addr, offset)
     }
 
     #[inline]
