@@ -504,6 +504,32 @@ unsafe fn interp_burst(
                         op = unsafe { op.add(left) };
                         left = 0;
                     }
+                } else if count == fast::loops::region::TAG {
+                    // Interior blocks must be independently stamped in this
+                    // epoch. The region never fills the cache or invokes a host.
+                    if let Some(done) = fast::loops::region::run(
+                        cpu, &(*blocks_ptr).index, &(*blocks_ptr).ops, blk_ip, fast_gen, budget - n,
+                    ) {
+                        n += done.steps;
+                        #[cfg(test)]
+                        TEST_INTERP_BURST_CHAINS.with(|c| c.set(c.get() + u64::from(done.chains)));
+                        match done.resume {
+                            fast::loops::region::Resume::Branch(slot) => {
+                                let last = *index_base.add(slot);
+                                cur_slot = slot;
+                                blk_ip = last.ip;
+                                blk_start = ops_base.add(last.off as usize);
+                                blk_len = last.len as usize;
+                                op = blk_start.add(blk_len - 1);
+                                left = 0;
+                            }
+                            fast::loops::region::Resume::Returned(last_ip) => {
+                                return BurstExit {
+                                    fx: fast::Fx::Done, steps: n, last_ip, next_off: 0, next_left: 0,
+                                };
+                            }
+                        }
+                    }
                 } else if count != 0 && n + u32::from(count) < budget {
                     debug_assert_eq!(entry.fast_gen, fast_gen);
                     debug_assert!(usize::from(count) <= left);
@@ -1164,6 +1190,10 @@ unsafe fn emu_run_region(
                                             };
                                             (ent.burst_tag, ent.burst_data) = if let Some(id) = plan {
                                                 (fast::loops::TAG, id)
+                                            } else if mflags & fast::loops::MODE_BIT != 0
+                                                && fast::loops::region::candidate(&ops[cur_off..cur_off + blk_len])
+                                            {
+                                                (fast::loops::region::TAG, 0)
                                             } else if mflags & fast::arm64::MODE_BIT != 0 {
                                                 fast::arm64::prepare(
                                                     ops, unsafe { &mut (*blocks_ptr).arm_tokens },

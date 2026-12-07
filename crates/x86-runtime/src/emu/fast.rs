@@ -459,7 +459,7 @@ const W_KEEP: [u64; 8] = [!0xFF, !0xFFFF, 0, 0, 0, 0, 0, 0];
 const W_LAST: [u8; 8] = [8, 16, 64, 64, 64, 64, 64, 64];
 
 /// One pre-decoded instruction (32 bytes).
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(C)]
 pub(super) struct FastOp {
     /// Guest IP of this instruction (0 = empty slot).

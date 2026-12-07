@@ -1,14 +1,16 @@
 //! Data-only loop specialization for the ARM64 interpreter.
 //!
-//! A plan describes a complete, decoded, single-entry basic block ending
+//! A cached plan describes a complete, decoded, single-entry basic block ending
 //! in a conditional branch to its own head. The preparation pass proves
 //! all register dependencies. A kernel must execute the original ordered
 //! accesses, preserve the final flag producer and commit only complete
-//! iterations. Zero trips means no state or memory was changed.
+//! iterations. Zero trips means no state or memory was changed. Short
+//! multi-block regions are formed from independently stamped, immutable
+//! blocks at burst entry. These also handle an observed return to a different IP.
 //!
 //! The outer burst owns the final Jcc, including its precise guest IP,
 //! near-branch exit policy and successor lookup. No generated instructions,
-//! executable mappings, guest pointers or function addresses are cached.
+//! executable mappings, resolved data pointers or function addresses are cached.
 
 use super::*;
 use crate::emu::{mem, regfile_ext::is_valid_guest_range, Cpu, BLK_MAX_INSNS};
@@ -20,6 +22,7 @@ mod fold;
 mod hash;
 mod indexed;
 mod packed;
+pub(in crate::emu) mod region;
 mod registers;
 mod scan;
 mod scatter;
@@ -35,7 +38,7 @@ pub(in crate::emu) const TAG: u8 = u8::MAX;
 // size up so the table can grow geometrically without exceeding the cap.
 const TABLE_BYTES: usize = 256 << 10;
 const MAX_PLANS: usize = TABLE_BYTES / core::mem::size_of::<Slot>().next_power_of_two();
-const _: () = assert!(BLK_MAX_INSNS < TAG as usize && MAX_PLANS <= u16::MAX as usize);
+const _: () = assert!(BLK_MAX_INSNS < region::TAG as usize && MAX_PLANS <= u16::MAX as usize);
 
 #[cfg(test)]
 std::thread_local! {
@@ -58,6 +61,15 @@ struct Counter {
 }
 
 impl Counter {
+    #[inline]
+    fn record(&self, ops: u64) {
+        if stats() {
+            self.guest_ops.fetch_add(ops, Ordering::Relaxed);
+        }
+        #[cfg(test)]
+        EXECUTED.with(|n| n.set(n.get().wrapping_add(ops)));
+    }
+
     const fn new(name: &'static str) -> Self {
         Self {
             name,
@@ -79,6 +91,8 @@ static WALK: Counter = Counter::new("walk");
 static PACKED: Counter = Counter::new("packed");
 static VECTOR_TRANSFER: Counter = Counter::new("vector_transfer");
 static FOLD: Counter = Counter::new("fold");
+static DIAMOND: Counter = Counter::new("diamond");
+static LEAF: Counter = Counter::new("leaf");
 static REGION_OPS: AtomicU64 = AtomicU64::new(0);
 
 /// Region totals include the instructions executed outside any plan. This
@@ -96,6 +110,8 @@ fn report() {
         REGION_OPS.load(Ordering::Relaxed)
     );
     for counter in [
+        &DIAMOND,
+        &LEAF,
         &SCATTER,
         &RING,
         &WALK,
@@ -283,14 +299,7 @@ impl Plans {
         debug_assert!(trips <= limit);
         if trips != 0 {
             let ops = u64::from(trips * len as u32 - 1);
-            if stats() {
-                slot.kernel
-                    .counter()
-                    .guest_ops
-                    .fetch_add(ops, Ordering::Relaxed);
-            }
-            #[cfg(test)]
-            EXECUTED.with(|n| n.set(n.get().wrapping_add(ops)));
+            slot.kernel.counter().record(ops);
         }
         trips
     }

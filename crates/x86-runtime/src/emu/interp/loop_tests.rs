@@ -279,3 +279,6 @@ fn vector_moves_preserve_interleaved_stores_at_all_cut_points() {
     cpu.jx.lb_on = 1;
     compare_budgets(ip, &cpu, 89, Some(&mut bytes));
 }
+
+#[path = "region_tests.rs"]
+mod region_tests;

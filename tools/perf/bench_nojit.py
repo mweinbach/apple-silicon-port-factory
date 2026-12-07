@@ -101,7 +101,8 @@ def audit_modes(root, runner, guest, args, control):
             require(row and int(row[1]) > 0, f"missing {mode} step count")
             counts = dict(re.findall(r"loop-kernel (\w+) guest_ops=(\d+)", log))
             if mode == "loops" and args.suite == "assembly":
-                required = {"scan", "multiply", "table", "transfer", "reduction", "chase", "registers"}
+                required = {"scan", "multiply", "table", "transfer", "reduction", "chase",
+                            "registers", "packed", "ring", "diamond", "leaf"}
                 require(required <= counts.keys(), f"missing kernels {required - counts.keys()}")
             if mode != "loops":
                 require(not counts, f"unexpected interpreter kernels in {mode}")
