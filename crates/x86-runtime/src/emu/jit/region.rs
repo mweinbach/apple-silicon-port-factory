@@ -242,8 +242,15 @@ unsafe fn join(
         // the independently compiled entry still needs both successors.
         unsafe { fold_branch(bc, &mut candidate, &mut delta) };
 
-        // Charge a second link for Jcc and a return dispatch for RET. Permit a
-        // short jump trampoline, otherwise require useful work to disappear.
+        // A one-operation register comparison can share the predecessor's
+        // flag and register state. Keep both dynamic exits and the separate
+        // comparison entry. No memory access or larger body gets this credit.
+        let comparison = matches!(candidate.term, Term::Jcc { .. })
+            && q.k == 2
+            && matches!(q.ops[0].kind, fast::K_CMPJ_RR | fast::K_CMPJ_RI);
+        // Charge a second link for Jcc and a return dispatch for RET. Permit
+        // short jump trampolines and comparisons. Require other clones to
+        // remove work before accepting their extra code.
         let extra = match candidate.term {
             Term::Jmp(_) => 0,
             Term::Jcc { .. } => 1,
@@ -254,6 +261,7 @@ unsafe fn join(
             .filter(|op| op.kind != fast::K_NOP)
             .count();
         if !closes_loop
+            && !comparison
             && (cloned + extra > usize::from(delta.removed) + 2
                 || (delta.removed == 0 && (extra != 0 || cloned > 1)))
         {
@@ -867,9 +875,13 @@ mod tests {
             code.extend(load);
             code.extend([0xeb, 1, 0xcc, 0x85, 0xc0, 0x74, 1, 0xc3, 0xc3]);
             let (p, stats) = build(&code, 1024, true);
-            // No work disappears in this tail. Both the cost model and the
-            // new definition must hold even when EAX was a known constant.
-            assert_eq!((stats.joins, stats.branches), (0, 0));
+            // The tail may join, but the load replaces the known constant.
+            // Keep the dynamic comparison and its two original targets.
+            assert_eq!((stats.joins, stats.branches, p.k), (1, 0, 5));
+            assert_eq!(p.ops[3].kind, K_CMPJ_RR);
+            let exit = p.ops[0].ip + code.len() as u64 - 2;
+            assert!(matches!(p.term, Term::Jcc { cc: 5, fall, target, .. }
+                if fall == exit && target == exit + 1));
             assert!(!pure(&p.ops[1]) && region_op(&p.ops[1]));
             assert_eq!(p.ops[0].kind, K_MOV_RI);
             code.truncate(5 + load.len());
@@ -901,6 +913,28 @@ mod tests {
         assert_eq!((p.ops[1].ip, p.ops[1].kind), (p.ops[0].ip + 3, K_MOV_RM));
         assert_eq!(build(&code, 3, true).1.joins, 0);
         assert_eq!(build(&code, 1024, false).1.joins, 0);
+    }
+
+    #[test]
+    fn only_a_single_register_comparison_gets_the_conditional_clone_credit() {
+        for (body, admitted) in [
+            (&[0x85, 0xc0][..], true),          // test eax,eax
+            (&[0x80, 0xf9, 5], true),           // cmp cl,5
+            (&[0x48, 0x39, 0xc8], true),        // cmp rax,rcx
+            (&[0x8b, 0x03, 0x85, 0xc0], false), // load then test
+            (&[0x89, 0xd0, 0x85, 0xc0], false), // copy then test
+            (&[0x03, 0x03], false),             // add eax,[rbx]
+            (&[0x39, 0x03], false),             // compare in memory
+            (&[0x01, 0xc8], false),             // add eax,ecx
+        ] {
+            let mut code = vec![0xeb, 1, 0xcc];
+            code.extend(body);
+            code.extend([0x74, 1, 0xc3, 0xc3]);
+            let (plan, stats) = build(&code, 1024, true);
+            assert_eq!(stats.joins, u8::from(admitted), "{code:x?}");
+            assert_eq!(stats.branches, 0);
+            assert_eq!(matches!(plan.term, Term::Jcc { .. }), admitted);
+        }
     }
 
     #[test]

@@ -11,21 +11,28 @@ import tempfile
 from collections import defaultdict
 from pathlib import Path
 
+from bench_nojit import digest, require
+from bench_pe_loops import add_binary_options, resolve_binary
 
-CASES = ("Regions", "CondRegions", "BoundRegions", "LoadRegions", "Layout", "Cas", "Cas32", "Xadd32", "Plain", "PlainIndirect",
+
+CASES = ("Regions", "CondRegions", "BoundRegions", "DynamicRegions", "LoadRegions", "Layout",
+         "Cas", "Cas32", "Xadd32", "Plain", "PlainIndirect",
          "Shuffle", "MemoryShuffle", "Indirect", "Registers", "Memory", "Scratch")
 
 
 def parse(log: str) -> dict:
     rows = defaultdict(list)
-    for name, before, after in re.findall(
-        r"opt case=(\w+) sample=\d+ ns_baseline=([\d.]+) ns_opt=([\d.]+)", log
+    for name, index, before, after in re.findall(
+        r"opt case=(\w+) sample=(\d+) ns_baseline=([\d.]+) ns_opt=([\d.]+)", log
     ):
+        if int(index) != len(rows[name]):
+            raise ValueError(f"missing or repeated sample for {name}")
         rows[name].append((float(before), float(after)))
     for name, pattern in (
         ("Regions", r"linked AOT ns/iteration baseline=([\d.]+) region=([\d.]+)"),
         ("CondRegions", r"linked conditional AOT ns/iteration baseline=([\d.]+) region=([\d.]+)"),
         ("BoundRegions", r"linked bounds AOT ns/iteration baseline=([\d.]+) region=([\d.]+)"),
+        ("DynamicRegions", r"linked dynamic AOT ns/iteration baseline=([\d.]+) region=([\d.]+)"),
         ("LoadRegions", r"linked load AOT ns/iteration baseline=([\d.]+) region=([\d.]+)"),
         ("Layout", r"linked layout ns/iteration baseline=([\d.]+) layout=([\d.]+)"),
         ("Scratch", r"scratch\s+ns/block\s+clear=([\d.]+)\s+reuse=([\d.]+)"),
@@ -54,18 +61,18 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--out-root", type=Path, default=Path("out/translator-bench"))
+    add_binary_options(parser)
     args = parser.parse_args()
     if args.runs < 1:
         parser.error("--runs must be positive")
     args.out_root.mkdir(parents=True, exist_ok=True)
     root = Path(tempfile.mkdtemp(prefix="run-", dir=args.out_root.resolve()))
     print(f"Logs in {root}", flush=True)
+    tests, test_sha = resolve_binary(args, root)
     env = {k: v for k, v in os.environ.items() if not k.startswith(("AW2_", "PORT_"))}
     env.update(PORT_JIT_BUDGET_LIGHT="0", PORT_AOT_DIR=str(root / "cache"))
     cmd = [
-        "cargo", "test", "--locked", "--release", "-p", "x86-runtime", "--lib",
-        "--target", "aarch64-apple-darwin", "--", "bench_linked_aot",
-        "bench_aot_worker_scratch", "bench_optimization_switches",
+        tests, "bench_linked_aot", "bench_aot_worker_scratch", "bench_optimization_switches",
         "--ignored", "--nocapture", "--test-threads=1",
     ]
     samples = []
@@ -75,6 +82,7 @@ def main() -> None:
             subprocess.run(cmd, stdout=stream, stderr=subprocess.STDOUT, env=env,
                            cwd=Path(__file__).resolve().parents[2], check=True)
         samples.append(parse(log.read_text()))
+        require(digest(tests) == test_sha, "test executable changed during timing")
     print("Median ns per loop iteration (Scratch in ns per block). Positive savings are faster.")
     print(f"{'Case':<16}{'Control':>12}{'Optimized':>12}{'Saved':>10}{'Wins':>10}")
     summary = {}
@@ -84,7 +92,7 @@ def main() -> None:
         summary[name] = row
         print(f"{name:<16}{row['control_ns']:>12.4f}{row['optimized_ns']:>12.4f}"
               f"{row['percent_time_saved']:>+9.2f}%{row['wins']:>7}/{row['pairs']}")
-    report = {"summary": summary, "pairs_by_run": samples}
+    report = {"test_sha256": test_sha, "summary": summary, "pairs_by_run": samples}
     (root / "results.json").write_text(json.dumps(report, indent=2) + "\n")
 
 

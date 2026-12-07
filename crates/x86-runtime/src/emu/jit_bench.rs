@@ -704,16 +704,18 @@ enum RegionCase {
     Jumps,
     Constants,
     Bounds,
+    Dynamic,
 }
 
 impl RegionCase {
-    const ALL: [Self; 3] = [Self::Jumps, Self::Constants, Self::Bounds];
+    const ALL: [Self; 4] = [Self::Jumps, Self::Constants, Self::Bounds, Self::Dynamic];
 
     fn tail(self) -> u64 {
         match self {
             Self::Jumps => 20,
             Self::Constants => 19,
             Self::Bounds => 22,
+            Self::Dynamic => 16,
         }
     }
 }
@@ -756,10 +758,23 @@ fn region_loop(light: bool, case: RegionCase) -> (u64, aot::VerifyAotBatch, aot:
         0x75, 0xe2,              // jne entry
         0xcc, 0xcc,              // exit / other
     ];
+    let dynamic = [
+        0x89, 0xda,              // mov edx, ebx
+        0x83, 0xc2, 1,           // add edx, 1
+        0x41, 0x89, 0xc8,        // mov r8d, ecx
+        0xeb, 1, 0xcc,           // jmp next / int3
+        0x45, 0x85, 0xc0,        // next: test r8d, r8d
+        0x74, 9,                 // je other (input-dependent)
+        0x48, 0x01, 0xd0,        // tail: add rax, rdx
+        0x83, 0xe9, 1,           // sub ecx, 1
+        0x75, 0xe8,              // jne entry
+        0xcc, 0xcc,              // exit / other
+    ];
     let bytes = match case {
         RegionCase::Jumps => &jumps[..],
         RegionCase::Constants => &branches[..],
         RegionCase::Bounds => &bounds[..],
+        RegionCase::Dynamic => &dynamic[..],
     };
     let ptr = arena_alloc(0x1000, 64);
     unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len()) };
@@ -774,7 +789,13 @@ fn region_loop(light: bool, case: RegionCase) -> (u64, aot::VerifyAotBatch, aot:
             ..KNOBS_DEFAULT
         });
         let mut batch = unsafe { aot::VerifyAotBatch::build_for_text(&ips, 1, &text) }.unwrap();
-        assert_eq!(batch.guest_count(ip), Some(if enabled { 9 } else { 3 }));
+        let expected = match (case, enabled) {
+            (RegionCase::Dynamic, true) => 6,
+            (RegionCase::Dynamic, false) => 4,
+            (_, true) => 9,
+            (_, false) => 3,
+        };
+        assert_eq!(batch.guest_count(ip), Some(expected), "{case:?}");
         assert!(unsafe { batch.apply_intra_links() }.0 >= 3);
         batch
     };
@@ -820,6 +841,38 @@ fn joined_aot_budget_exits_match_unmodified_blocks() {
                     assert_eq!(actual.0.1, charge * trips - i64::from(exhausted));
                     assert_eq!(actual.2[0], 24 * trips as u64);
                 }
+            }
+        }
+    }
+}
+
+#[test]
+fn joined_aot_dynamic_comparison_keeps_both_exits_at_both_entries() {
+    let (ip, baseline, optimized) = region_loop(false, RegionCase::Dynamic);
+    let mut bc = Box::new(BlockCache::new());
+    let mut cache = jit::JitCache::new();
+    for offset in [0, 11] {
+        for value in [0u64, 1, 2, 1 << 32, u64::MAX] {
+            let entry = ip + offset;
+            let mut run = |batch: &aot::VerifyAotBatch| {
+                let (enter, code) = batch.block_entry(entry).unwrap();
+                let mut cpu = Cpu::new_zeroed();
+                cpu.rip = entry;
+                cpu.gpr[1] = if offset == 0 { value } else { 1 };
+                cpu.gpr[2] = 17;
+                cpu.gpr[3] = 23;
+                cpu.gpr[8] = if offset == 0 { !value } else { value };
+                let result = unsafe {
+                    cache.run_code_for_verify(&mut cpu, &mut *bc, Some(enter), code, 64)
+                };
+                (result, cpu.rip, cpu.gpr, cpu.rflags(), cpu.last_bits)
+            };
+            let actual = run(&optimized);
+            assert_eq!(actual, run(&baseline), "offset={offset} value={value}");
+            if value as u32 == 0 {
+                assert_eq!((actual.1, actual.2[0]), (ip + 25, 0));
+            } else if offset != 0 || value < 3 {
+                assert_eq!((actual.1, actual.2[0]), (ip + 24, if offset == 0 { 24 * value } else { 17 }));
             }
         }
     }
@@ -1251,7 +1304,11 @@ fn bench_region_loop(case: RegionCase) {
         };
         let ns = begin.elapsed().as_nanos() as f64;
         assert_eq!(cpu.gpr[0], count as u64 * 24);
-        let expected_r8 = if matches!(case, RegionCase::Jumps) { 24 } else { 0 };
+        let expected_r8 = match case {
+            RegionCase::Jumps => 24,
+            RegionCase::Dynamic => 1,
+            _ => 0,
+        };
         assert_eq!((cpu.gpr[1], cpu.gpr[2], cpu.gpr[8]), (0, 24, expected_r8));
         assert_eq!(cpu.rip, ip + case.tail() + 8);
         assert_eq!(steps, count as i64 * 9);
@@ -1271,6 +1328,7 @@ fn bench_region_loop(case: RegionCase) {
             RegionCase::Jumps => "linked AOT",
             RegionCase::Constants => "linked conditional AOT",
             RegionCase::Bounds => "linked bounds AOT",
+            RegionCase::Dynamic => "linked dynamic AOT",
         };
         eprintln!("{label} ns/iteration baseline={before:.3} region={after:.3}");
     }

@@ -10,6 +10,7 @@ import unittest
 from bench_nojit import MODES, comparison, digest, live_blocks, read_control, read_times
 from bench_pe_loops import TEST, add_binary_options, aggregate, parse, resolve_binary
 from bench_static_aot import audit, changed_entry, check_static
+from bench_translator import parse as parse_translator
 from build_static_runner import check_layout, check_replay, emission, parse_base, read_replay, stage_replay
 from loop_fixtures import SUITES, body, cases, float_bytes, payload_bytes, windows, zlib_control, zlib_files
 import sqlite_fixture
@@ -302,6 +303,13 @@ class StaticReports(unittest.TestCase):
 
 
 class FragmentReports(unittest.TestCase):
+    def test_translator_cannot_substitute_a_repeat_for_a_missing_measurement(self):
+        row = "opt case=Cas sample=0 ns_baseline=1.5 ns_opt=1.0\n"
+        with self.assertRaisesRegex(ValueError, "repeated sample"):
+            parse_translator(row * 10)
+        with self.assertRaisesRegex(ValueError, "missing or repeated"):
+            parse_translator(row.replace("sample=0", "sample=2"))
+
     def test_pinned_test_executable_rejects_changed_or_missing_input_before_run(self):
         parser = argparse.ArgumentParser()
         add_binary_options(parser)
