@@ -154,6 +154,115 @@ fn alternating_lanes() -> Vec<FastOp> {
     })
 }
 
+fn horizontal_ops(wide: bool, long: bool, serial: bool) -> Vec<FastOp> {
+    assemble(|a| {
+        if wide {
+            if serial {
+                a.vpaddd(ymm12, ymm9, ymm12).unwrap();
+                a.vpaddd(ymm12, ymm2, ymm12).unwrap();
+                a.vpaddd(ymm12, ymm15, ymm12).unwrap();
+            } else {
+                a.vpaddd(ymm12, ymm12, ymm9).unwrap();
+                a.vpaddd(ymm9, ymm2, ymm15).unwrap();
+                a.vpaddd(ymm12, ymm12, ymm9).unwrap();
+            }
+            a.vextracti128(xmm9, ymm12, 1).unwrap();
+            a.vpaddd(xmm12, xmm12, xmm9).unwrap();
+            a.vpshufd(xmm9, xmm12, 0xee).unwrap();
+            a.vpaddd(xmm12, xmm9, xmm12).unwrap();
+            if long {
+                a.vpshufd(xmm0, xmm12, 0x55).unwrap();
+                a.vpaddd(xmm12, xmm12, xmm0).unwrap();
+            }
+            a.vmovd(r10d, xmm12).unwrap();
+        } else {
+            a.paddd(xmm12, xmm9).unwrap();
+            a.pshufd(xmm9, xmm12, 0xee).unwrap();
+            a.paddd(xmm9, xmm12).unwrap();
+            if long {
+                a.pshufd(xmm6, xmm9, 0x55).unwrap();
+                a.paddd(xmm6, xmm9).unwrap();
+                a.movd(r10d, xmm6).unwrap();
+            } else {
+                a.movq(r10, xmm9).unwrap();
+            }
+        }
+        a.nop().unwrap();
+    })
+}
+
+#[test]
+fn vector_horizontal_preserves_all_registers_on_trees_chains_and_renames() {
+    with_upper_state(|mut cpu| {
+        let before = avx512_snapshot();
+        cpu.xmm = core::array::from_fn(|i| {
+            0x789a_bcd0_4321_81ae_bfa0_cafe_1122_aabbu128.rotate_left(11 * i as u32)
+        });
+        cpu.ymm_hi = core::array::from_fn(|i| !cpu.xmm[15 - i]);
+        let check = |ops: &[FastOp]| {
+            let Some((tag, data)) = prefix::plan(ops) else {
+                return false;
+            };
+            if tag == VECTOR_TAG {
+                return false;
+            }
+            let n = prefix::count(tag, data);
+            let mut expected = cpu.clone();
+            let mut actual = cpu.clone();
+            avx512_restore(before);
+            for op in &ops[..n] {
+                assert!(matches!(unsafe { exec(&mut expected, op) }, Fx::Done));
+            }
+            let state = avx512_snapshot();
+            avx512_restore(before);
+            prefix::execute(&mut actual, &ops[..n], tag, data);
+            same(&expected, &actual);
+            assert_eq!(avx512_snapshot(), state);
+            true
+        };
+        for (wide, serial) in [(false, false), (true, false), (true, true)] {
+            for long in [false, true] {
+                let mut ops = horizontal_ops(wide, long, serial);
+                for kind in [
+                    VI_PADDD, VI_PADDQ, VI_PMINUD, VI_PMAXUD, VI_PMINSD, VI_PMAXSD,
+                ] {
+                    for op in &mut ops {
+                        if op.kind == K_VINT_RR {
+                            op.x = kind;
+                        }
+                    }
+                    assert!(check(&ops));
+                }
+                // Mutate each operand independently. Either the proof fails
+                // or the changed graph must still match the direct evaluator.
+                for i in 0..ops.len() - 1 {
+                    for reg in 0..16 {
+                        let mut changed = ops.clone();
+                        changed[i].r0 = reg;
+                        check(&changed);
+                        changed[i] = ops[i];
+                        changed[i].r1 = reg;
+                        check(&changed);
+                        if ops[i].kind == K_VINT_RR {
+                            changed[i] = ops[i];
+                            changed[i].imm = u64::from(reg) << 8;
+                            check(&changed);
+                        }
+                    }
+                }
+                if wide {
+                    ops[3].imm = 0;
+                    assert!(!check(&ops));
+                    ops[3].imm = 1;
+                    ops[1].r1 = ops[0].r1;
+                    ops[1].imm = ops[0].imm;
+                    assert!(!check(&ops));
+                }
+            }
+        }
+    });
+}
+
 #[cfg(target_vendor = "apple")]
 #[test]
 fn vector_loads_stop_exactly_at_a_guard_page_and_keep_halves_in_order() {

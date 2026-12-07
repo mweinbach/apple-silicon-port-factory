@@ -4,6 +4,9 @@
 
 use super::*;
 
+mod horizontal;
+pub(in crate::emu) use horizontal::FIRST;
+
 pub(in crate::emu) fn prepare(ops: &[FastOp]) -> Option<u16> {
     let mut count = 0;
     // Leave a real instruction for the dispatcher. In particular, never
@@ -32,6 +35,30 @@ pub(in crate::emu) fn prepare(ops: &[FastOp]) -> Option<u16> {
         count += 1;
     }
     (count >= 3).then_some(count)
+}
+
+pub(in crate::emu) fn plan(ops: &[FastOp]) -> Option<(u8, u16)> {
+    let count = prepare(ops)?;
+    Some(horizontal::prepare(&ops[..usize::from(count)]).unwrap_or((VECTOR_TAG, count)))
+}
+
+#[inline]
+pub(in crate::emu) fn count(tag: u8, data: u16) -> usize {
+    if tag == VECTOR_TAG {
+        usize::from(data)
+    } else {
+        4 + 2 * usize::from(tag - FIRST)
+    }
+}
+
+#[inline]
+pub(in crate::emu) fn execute(cpu: &mut Cpu, ops: &[FastOp], tag: u8, data: u16) {
+    debug_assert_eq!(ops.len(), count(tag, data));
+    if tag == VECTOR_TAG {
+        run(cpu, ops);
+    } else {
+        horizontal::run(cpu, ops, data);
+    }
 }
 
 #[inline(always)]

@@ -36,8 +36,8 @@ fn compare_bursts(ip: u64, initial: &Cpu, max: u32, mut bytes: Option<&mut [u8]>
     let (tag, id, minimum) = match tag {
         loops::TAG => (tag, bc.loops.prepare(ops, off as u32).unwrap(), len as u32),
         loops::VECTOR_TAG => {
-            let count = loops::prefix::prepare(ops).unwrap();
-            (tag, count, u32::from(count) + 1)
+            let (tag, data) = loops::prefix::plan(ops).unwrap();
+            (tag, data, loops::prefix::count(tag, data) as u32 + 1)
         }
         loops::scalar::FIRST => {
             let (tag, writes) =
@@ -186,6 +186,35 @@ fn ordered_float_map_and_reduction_resume_through_every_partial_row() {
         cpu.jx.lb_on = 1;
         compare_budgets(ip, &cpu, 112, Some(&mut bytes));
     }
+}
+
+#[test]
+fn vector_horizontal_prefix_resumes_after_every_lane_and_final_move() {
+    let ip = guest(|a| {
+        let mut top = a.create_label();
+        a.set_label(&mut top).unwrap();
+        a.vpmaxud(ymm0, ymm0, ymm1).unwrap();
+        a.vpmaxud(ymm1, ymm2, ymm3).unwrap();
+        a.vpmaxud(ymm0, ymm0, ymm1).unwrap();
+        a.vextracti128(xmm1, ymm0, 1).unwrap();
+        a.vpmaxud(xmm0, xmm0, xmm1).unwrap();
+        a.vpshufd(xmm1, xmm0, 0xee).unwrap();
+        a.vpmaxud(xmm0, xmm0, xmm1).unwrap();
+        a.vpshufd(xmm1, xmm0, 0x55).unwrap();
+        a.vpmaxud(xmm0, xmm0, xmm1).unwrap();
+        a.vmovd(eax, xmm0).unwrap();
+        a.dec(ecx).unwrap();
+        a.jne(top).unwrap();
+    });
+    let mut cpu = Cpu::new_zeroed();
+    cpu.gpr[0] = u64::MAX;
+    cpu.gpr[1] = 7;
+    cpu.xmm = core::array::from_fn(|i| (i as u128 + 9) << 66);
+    cpu.ymm_hi = core::array::from_fn(|i| (i as u128 + 3) << 107);
+    cpu.jx.ymm_dirty = u16::MAX;
+    cpu.jx.lb_on = 1;
+    cpu.cf = true;
+    compare_bursts(ip, &cpu, 86, None, loops::VECTOR_TAG);
 }
 
 #[test]

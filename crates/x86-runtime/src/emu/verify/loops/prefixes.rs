@@ -30,10 +30,11 @@ fn verify_pe_prefixes() {
         ops.extend(code.iter().map(fast::lower));
         fast::fuse(&mut ops);
         let native = scalar::prepare(&ops, &mut tokens, 0, ops.len());
+        let vector = native.is_none().then(|| prefix::plan(&ops)).flatten();
         let (len, extra) = if let Some((tag, _)) = native {
             (scalar::count(tag), usize::from(tag & scalar::KILLED != 0))
-        } else if let Some(len) = prefix::prepare(&ops) {
-            (usize::from(len), 0)
+        } else if let Some((tag, data)) = vector {
+            (prefix::count(tag, data), 0)
         } else {
             continue;
         };
@@ -67,7 +68,8 @@ fn verify_pe_prefixes() {
                     let done = if let Some((tag, writes)) = native {
                         scalar::run(&mut got, ops.as_ptr(), tokens.as_ptr(), tag, writes)
                     } else {
-                        prefix::run(&mut got, &ops[..len]);
+                        let (tag, data) = vector.unwrap();
+                        prefix::execute(&mut got, &ops[..len], tag, data);
                         len
                     };
                     // Mirror the burst's ownership of IP and the mandatory

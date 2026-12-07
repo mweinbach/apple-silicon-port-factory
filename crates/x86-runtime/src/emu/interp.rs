@@ -558,11 +558,11 @@ unsafe fn interp_burst(
                             }
                         }
                     }
-                } else if count == fast::loops::VECTOR_TAG {
-                    let len = usize::from(entry.burst_data);
+                } else if (fast::loops::prefix::FIRST..=fast::loops::VECTOR_TAG).contains(&count) {
+                    let len = fast::loops::prefix::count(count, entry.burst_data);
                     if len <= left && (len as u32) < budget - n {
                         let prefix = unsafe { core::slice::from_raw_parts(op, len) };
-                        fast::loops::prefix::run(cpu, prefix);
+                        fast::loops::prefix::execute(cpu, prefix, count, entry.burst_data);
                         op = op.add(len);
                         left -= len;
                         n += len as u32;
@@ -1267,8 +1267,7 @@ unsafe fn emu_run_region(
                                                 } else if let Some(n) = fast::loops::region::entry_prefix(block) {
                                                     Some((fast::loops::ENTRY_TAG, n))
                                                 } else {
-                                                    fast::loops::prefix::prepare(block)
-                                                        .map(|n| (fast::loops::VECTOR_TAG, n))
+                                                    fast::loops::prefix::plan(block)
                                                         .or_else(|| fast::loops::scalar::prepare(
                                                             ops, unsafe { &mut (*blocks_ptr).arm_tokens },
                                                             cur_off, blk_len,
