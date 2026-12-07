@@ -383,6 +383,9 @@ pub(in crate::emu) fn prepare(
     }
     dispatch::frames::fuse(&block[..n], &mut rows[..n]);
     dispatch::pairs::fuse(&block[..n], &mut rows[..n]);
+    if complete && block[n].kind == K_JCC {
+        dispatch::indexed::count_byte(&block[..n], &mut rows[..n]);
+    }
     let tokens = token_buffer(tokens, arena.len());
     tokens[off..off + n].copy_from_slice(&rows[..n]);
     tokens[off + n] = if complete {

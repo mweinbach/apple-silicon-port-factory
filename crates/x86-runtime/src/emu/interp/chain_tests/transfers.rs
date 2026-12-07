@@ -2,7 +2,7 @@
 //! precise resume position and the effect of reading an indirect target.
 use super::*;
 
-fn compare_cuts<const N: usize>(
+pub(super) fn compare_cuts<const N: usize>(
     bc: &mut BlockCache,
     ips: [u64; N],
     epoch: u32,

@@ -3,6 +3,8 @@
 use super::*;
 use crate::emu::fast::loops::scalar;
 
+#[path = "chain_tests/indexed.rs"]
+mod indexed;
 #[path = "chain_tests/transfers.rs"]
 mod transfers;
 

@@ -428,6 +428,7 @@ macro_rules! memory_rhs {
 
 pub(super) mod branches;
 pub(super) mod frames;
+pub(super) mod indexed;
 mod indirect;
 pub(super) mod pairs;
 mod streams;
@@ -479,8 +480,8 @@ pub(super) unsafe fn run(
             binary!("x", "eor", rr!(), put!()),
             unary!("x", put!(), "tbnz {tok:w}, #7, 70f", "tbnz {tok:w}, #7, 71f"),
             alu!("w", ri!(), put_integer!()), row!("ldr {v:w}, [{op}, #16]", put_integer!()),
-            binary!("x", "add", ri!(), put!()),
-            binary!("x", "sub", ri!(), put!()),
+            binary!("x", "add", concat!("tbnz {tok:w}, #7, 470f\n", ri!()), put!()),
+            binary!("x", "sub", concat!("tbnz {tok:w}, #7, 472f\n", ri!()), put!()),
             binary!("x", "and", concat!("tbnz {tok:w}, #7, 370f\n", ri!()), put!()),
             binary!("x", "orr", concat!("tbnz {tok:w}, #7, 375f\n", ri!()), put!()),
             binary!("x", "eor", concat!("tbnz {tok:w}, #7, 371f\n", ri!()), put!()),
@@ -525,8 +526,8 @@ pub(super) unsafe fn run(
             compare!(ordered_load!(7, "", "{pb}")),
             // 70..89. Immediate stores and ordinary (unlocked) memory ALU.
             row!("tbnz {tok:w}, #7, 140f", guard!(), "ldr {v:w}, [{op}, #16]", "stlrb {v:w}, [{addr}]"),
-            ordered_store!(1, "h", "{v:w}", "ldr {v:w}, [{op}, #16]"),
-            ordered_store!(3, "", "{v:w}", "ldr {v:w}, [{op}, #16]"),
+            ordered_store!(1, "h", "{v:w}", "ldr {v:w}, [{op}, #16]", concat!("tbnz {tok:w}, #7, 505f\n", guard!())),
+            ordered_store!(3, "", "{v:w}", "ldr {v:w}, [{op}, #16]", concat!("tbnz {tok:w}, #7, 506f\n", guard!())),
             ordered_store!(7, "", "{v}", "ldr {v}, [{op}, #16]"),
             read_lhs!(ri!(), "add {v}, {pa}, {pb}\ncbz {d:w}, 5f\norr {v}, {pa}, {pb}\n5: stlr"),
             read_lhs!(ri!(), "sub {v}, {pa}, {pb}\ncbz {d:w}, 5f\nand {v}, {pa}, {pb}\n5: stlr"),
@@ -596,6 +597,7 @@ pub(super) unsafe fn run(
             streams::read_pair!(),
             streams::read_tag!(),
             pairs::dispatch!(),
+            self::indexed::count_and_compare!(),
             updates::increment!(),
             // SHR r64,imm / TZCNT r32,src32 / OR r32,imm. Preserve both
             // destinations in program order, including when they alias.
@@ -732,6 +734,7 @@ pub(super) unsafe fn run(
             "82:", put!(),
             "add {op}, {op}, #32", "subs {left}, {left}, #1", "b.eq 9f",
             select!(),
+            self::indexed::before_table!(),
             // Retire the LEA before the range check. When a direct link
             // proved the predecessor compared this exact index register,
             // its full value is still live in pa. The table stays mutable.
@@ -804,6 +807,9 @@ pub(super) unsafe fn run(
             slot_shift = const BlockCache::SLOT_SHIFT,
             frame_setup = const frames::SETUP,
             relative_lea = const 41 | VARIANT,
+            count_byte = const self::indexed::COUNT_BYTE,
+            from_copy = const self::indexed::FROM_COPY,
+            after_store = const self::indexed::AFTER_STORE,
             cmp_imm = const K_CMPJ_RI,
             cond_branch = const K_JCC,
             jump_op = const K_JMP,

@@ -331,19 +331,7 @@ macro_rules! follow {
             "and {target:w}, {v:w}, #255\ncmp {target:w}, #{frame_setup}\nb.ne 377f\n",
             "ldrb {v:w}, [{op}, #24]\ncmp {v:w}, #{call_op}\nb.ne 366f\n",
             "orr {tmp}, {tmp}, #0x2000000000000\nb 366f\n",
-            // A terminal relative table has a second op with a real index.
-            // CMPJ_RI saved the unmodified GPR and was the last operation
-            // before the branch. No intervening write can change the index.
-            "377: cmp {target:w}, #{relative_lea}\nb.ne 366f\n",
-            "tbz {v:w}, #13, 366f\ncmp {tok:w}, #3\nb.lo 366f\n",
-            "ldrb {target:w}, [{op}, #24]\ncmp {target:w}, #{cond_branch}\nb.ne 366f\n",
-            // A single Jcc only inherits its producer. Arena adjacency
-            // alone says nothing about the path to this block.
-            "ldrb {target:w}, [{current}, #12]\ncmp {target:w}, #1\nb.ls 366f\n",
-            "sub {target}, {op}, #32\ncmp {pending}, {target}\nb.ne 366f\n",
-            "ldurb {target:w}, [{op}, #-8]\ncmp {target:w}, #{cmp_imm}\nb.ne 366f\n",
-            "ldurb {target:w}, [{op}, #-5]\nldrb {v:w}, [{s}, #62]\ncmp {target:w}, {v:w}\n",
-            "b.ne 366f\norr {tmp}, {tmp}, #0x4000000000000000\n366:\n",
+            self::indexed::specialize!(),
             "stp {key}, {tmp}, [{memo}]\n",
             // The stack operation belongs to the current terminator.
             "134: cmp {left}, #32\nb.ls 309f\n",
