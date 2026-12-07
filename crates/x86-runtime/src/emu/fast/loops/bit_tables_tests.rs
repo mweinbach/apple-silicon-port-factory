@@ -149,3 +149,34 @@ fn invalid_pointer_on_later_trip_uses_last_complete_state_and_saved_input() {
         assert_eq!(compare(&ops, &cpu, 2, &mut data), 2);
     }
 }
+
+#[test]
+fn longest_table_run_uses_the_final_slot_and_rejects_the_next_access() {
+    let make = |lookups: i32| {
+        assemble(|a| {
+            let mut top = a.create_label();
+            a.set_label(&mut top).unwrap();
+            a.mov(qword_ptr(rbp), rdx).unwrap();
+            a.movzx(ecx, al).unwrap();
+            for offset in 0..lookups {
+                a.xor(eax, dword_ptr(rdi + rcx * 4 + offset * 4)).unwrap();
+            }
+            a.add(rdx, 4).unwrap();
+            a.sub(r10d, 1).unwrap();
+            a.jne(top).unwrap();
+        })
+    };
+    let ops = make(47);
+    assert!(matches!(Kernel::compile(&ops), Some(Kernel::BitTables(_))));
+    assert!(Kernel::compile(&make(48)).is_none());
+    let mut data: [u8; 1536] = core::array::from_fn(|i| (13 * i + i / 5) as u8);
+    let base = data.as_mut_ptr() as u64;
+    for skew in 0..8 {
+        let mut cpu = input();
+        cpu.gpr[0] = 255;
+        cpu.gpr[5] = base + 1024;
+        cpu.gpr[7] = base + skew;
+        cpu.gpr[10] = 9;
+        assert_eq!(compare(&ops, &cpu, 16, &mut data), 9);
+    }
+}

@@ -356,6 +356,35 @@ impl BitTables {
         }
     }
 
+    /// # Safety
+    /// `i` belongs to the current, already bound table run. The reverse
+    /// run-length pass stops at the end of the access list (at most LIMIT).
+    /// The compiler only assigns inputs from ZERO, the entry registers or
+    /// a previously numbered result. Binding checked the entire masked
+    /// address range and, for ALIGNED, the base and every possible offset.
+    #[inline(always)]
+    unsafe fn lookup<const ALIGNED: bool>(
+        &self,
+        values: &mut Values,
+        addresses: &[u64; LIMIT],
+        i: usize,
+    ) {
+        debug_assert!(i < self.accesses.len() && i < LIMIT);
+        let access = unsafe { self.accesses.get_unchecked(i) };
+        debug_assert!(matches!(access.kind, Action::Table));
+        debug_assert!((access.arg as usize) < FIRST + i && (access.mix as usize) < FIRST + i);
+        let key = unsafe { *values.get_unchecked(access.arg as usize) } as u32;
+        let off = key.rotate_right(u32::from(access.rotate)) & access.mask;
+        let p = unsafe { *addresses.get_unchecked(i) } as usize + off as usize;
+        let x = if ALIGNED {
+            unsafe { mem::load_acq_aligned(p, 32) }
+        } else {
+            unsafe { mem::load_acq(p, 32) }
+        };
+        let mix = unsafe { *values.get_unchecked(access.mix as usize) } as u32;
+        unsafe { *values.get_unchecked_mut(FIRST + i) = x ^ u64::from(mix) };
+    }
+
     unsafe fn apply<const ALIGNED: bool>(
         &self,
         cpu: &mut Cpu,
@@ -401,17 +430,9 @@ impl BitTables {
                         }
                         Action::Table => {
                             let end = i + access.run as usize;
+                            debug_assert!(end <= self.accesses.len());
                             while i < end {
-                                let a = &self.accesses[i];
-                                let key = values[a.arg as usize] as u32;
-                                let off = key.rotate_right(u32::from(a.rotate)) & a.mask;
-                                let p = addresses[i] as usize + off as usize;
-                                let x = if ALIGNED {
-                                    mem::load_acq_aligned(p, 32)
-                                } else {
-                                    mem::load_acq(p, 32)
-                                };
-                                values[FIRST + i] = x ^ u64::from(values[a.mix as usize] as u32);
+                                self.lookup::<ALIGNED>(values, addresses, i);
                                 i += 1;
                             }
                             continue;
