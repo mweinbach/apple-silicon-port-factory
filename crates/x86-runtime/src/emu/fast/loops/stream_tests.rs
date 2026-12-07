@@ -604,3 +604,35 @@ fn reject_stale_link_copies_and_markers_on_other_pointers() {
     );
     same(&cpu, &actual);
 }
+
+#[test]
+fn interleaved_fills_and_copies_preserve_reused_temporaries_and_partial_writes() {
+    let ops = assemble(|a| {
+        let mut top = a.create_label();
+        a.set_label(&mut top).unwrap();
+        a.mov(qword_ptr(rcx), r10).unwrap();
+        a.mov(rax, qword_ptr(rdx + 16)).unwrap();
+        a.mov(qword_ptr(rcx + 8), rax).unwrap();
+        a.lea(rcx, ptr(rcx + 32)).unwrap();
+        a.mov(ax, word_ptr(rdx + 10)).unwrap();
+        a.mov(word_ptr(rcx - 7), ax).unwrap();
+        a.mov(byte_ptr(rdx + 11), r8b).unwrap();
+        a.mov(dword_ptr(rdx + 14), 19).unwrap();
+        a.add(rdx, 32).unwrap();
+        a.sub(r9d, 1).unwrap();
+        a.jne(top).unwrap();
+    });
+    assert!(matches!(Kernel::compile(&ops), Some(Kernel::Transfer(_))));
+    for delta in [-33i64, -8, -1, 0, 4, 17, 32, 35, 1024] {
+        for skew in 0..8 {
+            let mut data = buffer::<2048>();
+            let mut cpu = input();
+            cpu.gpr[1] = data.as_ptr() as u64 + 80 + skew;
+            cpu.gpr[2] = cpu.gpr[1].wrapping_add_signed(delta);
+            cpu.gpr[9] = 23;
+            for limit in [0, 1, 2, 3, 4, 11, 25] {
+                compare(&ops, &cpu, limit, &mut data);
+            }
+        }
+    }
+}

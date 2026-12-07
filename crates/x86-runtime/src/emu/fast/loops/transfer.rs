@@ -6,6 +6,8 @@ use super::control::{Step, Stop};
 use super::stores::Store;
 use super::*;
 
+mod fields;
+
 const MAX_MOVES: usize = 8;
 
 #[derive(Clone, Copy)]
@@ -239,23 +241,6 @@ impl Transfer {
                 }
             }
             m.commit(cpu, bound.value);
-        } else if self
-            .moves
-            .iter()
-            .all(|m| !matches!(m.source, Source::Load { .. }))
-        {
-            let mut fields = [Store::default(); MAX_MOVES];
-            let fields = &mut fields[..self.moves.len()];
-            for (m, slot) in self.moves.iter().zip(&mut *fields) {
-                let Some(b) = m.bind(cpu, n) else { return 0 };
-                *slot = Store {
-                    first: b.target.first,
-                    stride: b.target.stride,
-                    value: b.value,
-                    bits: b.bits,
-                };
-            }
-            unsafe { stores::repeat(fields, n, |_| false) };
         } else {
             // Validate every stream before the first write. Commit the final
             // iteration's temporaries in order, including partial registers.
@@ -267,18 +252,37 @@ impl Transfer {
                 };
                 *b = bound;
             }
-            let start = if n > 1 && unsafe { copy_fields(ready, n - 1) } {
-                n - 1
-            } else {
-                0
-            };
-            for i in start..n {
-                for m in &mut *ready {
-                    unsafe { m.perform(i, m.bits) };
+            if ready.iter().all(|b| b.source.is_none()) {
+                let uniform = ready.iter().all(|b| b.bits == ready[0].bits);
+                if uniform || n < 4 || !unsafe { fields::repeat(ready, n) } {
+                    let mut stores = [Store::default(); MAX_MOVES];
+                    for (slot, b) in stores.iter_mut().zip(&*ready) {
+                        *slot = Store {
+                            first: b.target.first,
+                            stride: b.target.stride,
+                            value: b.value,
+                            bits: b.bits,
+                        };
+                    }
+                    unsafe { stores::repeat(&stores[..ready.len()], n, |_| false) };
                 }
-            }
-            for (m, b) in self.moves.iter().zip(ready) {
-                m.commit(cpu, b.value);
+            } else {
+                let start = if n > 1
+                    && unsafe {
+                        copy_fields(ready, n - 1) || n >= 4 && fields::repeat(ready, n - 1)
+                    } {
+                    n - 1
+                } else {
+                    0
+                };
+                for i in start..n {
+                    for m in &mut *ready {
+                        unsafe { m.perform(i, m.bits) };
+                    }
+                }
+                for (m, b) in self.moves.iter().zip(ready) {
+                    m.commit(cpu, b.value);
+                }
             }
         }
         self.cursors.finish(cpu, n);
