@@ -190,3 +190,110 @@ fn low_word_termination_keeps_the_full_hash_cursor_and_original_cmp_direction() 
         }
     }
 }
+
+fn lane_ops(n: usize, narrow: bool, moving_store: bool) -> Vec<FastOp> {
+    assemble(|a| {
+        let mut top = a.create_label();
+        a.set_label(&mut top).unwrap();
+        let base = if moving_store { rdi + rdx } else { rdi + 0 };
+        macro_rules! emit {
+            ($regs:expr, $ptr:ident, $a:expr, $b:expr, $size:literal, $rotate:ident) => {{
+                let regs = $regs;
+                for i in 0..n {
+                    let tmp = regs[i];
+                    let off = i as i32 * $size;
+                    a.mov(tmp, $ptr(rdx + off)).unwrap();
+                    a.imul_2(tmp, $a).unwrap();
+                    a.add(tmp, regs[i + 1]).unwrap();
+                    a.$rotate(tmp, 13).unwrap();
+                    a.imul_2(tmp, $b).unwrap();
+                    a.mov($ptr(base + off), tmp).unwrap();
+                }
+                a.add(rdx, n as i32 * $size).unwrap();
+                for i in (0..n).rev() {
+                    a.mov(regs[i + 1], regs[i]).unwrap();
+                }
+            }};
+        }
+        if narrow {
+            emit!([r8d, r10d, r11d, r9d, ecx], dword_ptr, r14d, r15d, 4, ror);
+        } else {
+            emit!([r8, r10, r11, r9, rcx], qword_ptr, r14, r15, 8, rol);
+        }
+        a.cmp(rdx, rax).unwrap();
+        a.jbe(top).unwrap();
+    })
+}
+
+#[test]
+fn rotate_lanes_keep_register_permutations_and_aliased_writes_in_order() {
+    for n in 1..=4 {
+        for narrow in [false, true] {
+            for moving_store in [false, true] {
+                let ops = lane_ops(n, narrow, moving_store);
+                assert!(matches!(Kernel::compile(&ops), Some(Kernel::Lanes(_))));
+                for skew in 0..8 {
+                    let mut data: [u8; 960] = core::array::from_fn(|i| (i * 97 + i / 31) as u8);
+                    let base = data.as_mut_ptr() as u64 + skew;
+                    let size = if narrow { 4 } else { 8 };
+                    for displacement in [0, 1, size, 2 * size, 513] {
+                        let mut cpu = input();
+                        cpu.gpr[2] = base;
+                        cpu.gpr[7] = if moving_store {
+                            displacement
+                        } else {
+                            base + displacement
+                        };
+                        cpu.gpr[0] = base + size * n as u64 * 9;
+                        cpu.gpr[14] = 0x8f34_abcd_70d3_af41;
+                        cpu.gpr[15] = [0, 1, u64::MAX, 0x465a_78ef_d532_ab53][skew as usize % 4];
+                        cpu.jx.lb_on = skew as u8 & 1;
+                        for limit in [0, 1, 3, 9, 10, 23] {
+                            assert_eq!(compare(&ops, &cpu, limit, &mut data), limit.min(10));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn rotate_lanes_require_proven_recurrences_and_invariant_factors() {
+    let ops = lane_ops(4, false, false);
+    for i in 0..12 {
+        let mut bad = ops.clone();
+        match i {
+            0 => bad[2].r1 = bad[0].r0,
+            1 => bad[25].r1 = bad[26].r1,
+            2 => bad[3].imm = 0,
+            3 => bad[11].disp += 1,
+            4 => bad[5].base = 8,
+            5 => bad[4].w = 32,
+            6 => bad[25].r0 = 4,
+            7 => bad[18].disp -= 1,
+            8 => bad[29].r1 = 10,
+            9 => bad[19].r1 = 2,
+            10 => bad[3].x = 2,
+            _ => {
+                for lane in 0..4 {
+                    bad[lane * 6 + 4].r1 = 8;
+                }
+            }
+        }
+        assert!(
+            lanes::Lanes::compile(&bad[..30], bad[30].x).is_none(),
+            "variant {i}"
+        );
+    }
+    let mut plans = Plans::default();
+    let id = plans.prepare(&ops, 0).unwrap();
+    for (src, dst) in [(0, BASE), (BASE, 0), (BASE, u64::MAX - 3)] {
+        let mut cpu = input();
+        cpu.gpr[2] = src;
+        cpu.gpr[7] = dst;
+        let before = cpu.clone();
+        assert_eq!(unsafe { plans.run(&mut cpu, id, 0, ops.len(), 777) }, 0);
+        same(&before, &cpu);
+    }
+}

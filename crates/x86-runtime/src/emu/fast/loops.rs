@@ -30,6 +30,7 @@ mod fold;
 mod hash;
 mod indexed;
 mod indirect;
+mod lanes;
 mod mapped;
 mod masks;
 mod nodes;
@@ -229,6 +230,7 @@ macro_rules! kernels {
 kernels! {
     Scan(scan::Scan) => SCAN("scan");
     Multiply(hash::Multiply) => MULTIPLY("multiply");
+    Lanes(lanes::Lanes) => LANES("lanes");
     Table(hash::Table) => TABLE("table");
     Reduction(stream::Reduction) => REDUCTION("reduction");
     Chase(stream::Chase) => CHASE("chase");
