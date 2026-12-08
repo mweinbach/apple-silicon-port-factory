@@ -18,7 +18,7 @@ from bench_static_aot import audit, changed_entry, check_static
 from bench_translator import parse as parse_translator
 from build_static_runner import check_layout, check_replay, emission, parse_base, read_replay, stage_replay
 from loop_fixtures import SUITES, body, cases, float_bytes, payload_bytes, windows, zlib_control, zlib_files
-from profile_nojit_branches import process_counts, validate_capture
+from profile_nojit_branches import process_counts, sample_sites, validate_capture
 import sqlite_fixture
 import zstd_fixture
 from summarize_nojit import combine
@@ -99,6 +99,60 @@ class BranchCounters(unittest.TestCase):
                          dict(cycle=2400, discarded_call=6, discarded_indirect_branch=27, discarded_return=9))
         with self.assertRaises(RuntimeError):
             process_counts(toc, doc, "discarded_sampling")
+
+    @staticmethod
+    def pc_sample():
+        toc = ET.fromstring('<toc><process type="launched" pid="7" return-exit-status="0"/></toc>')
+        doc = ET.fromstring('<node><schema name="SamplingModeSamples"/></node>')
+        for field in ("pc", "process", "pmi-event", "backtrace"):
+            ET.SubElement(ET.SubElement(doc[0], "col"), "mnemonic").text = field
+        event = "discarded_indirect_branch"
+        for index, (pid, image) in enumerate(((7, "runner"), (17, "runner"), (7, "library"))):
+            row = ET.SubElement(doc, "row")
+            ET.SubElement(row, "uint64").text = "4100"
+            ET.SubElement(ET.SubElement(row, "process"), "pid").text = str(pid)
+            ET.SubElement(row, "string").text = event
+            trace = ET.SubElement(row, "backtrace")
+            frame = ET.SubElement(trace, "frame", addr="0x1004", id=str(index))
+            ET.SubElement(frame, "binary", UUID=image, arch="arm64", **{"load-addr": "0x1000"})
+            if index:
+                ET.SubElement(trace, "frame", ref="0")  # caller is in the runner
+        return toc, doc
+
+    def test_sample_sites_use_only_the_launched_process_and_matching_top_frame(self):
+        toc, doc = self.pc_sample()
+        row = ET.SubElement(doc, "row")
+        ET.SubElement(row, "uint64").text = "4100"
+        ET.SubElement(ET.SubElement(row, "process"), "pid").text = "7"
+        ET.SubElement(row, "string").text = "discarded_indirect_branch"
+        ET.SubElement(ET.SubElement(row, "backtrace"), "frame", ref="0")
+        got = sample_sites(toc, doc, "discarded_indirect_sampling", "runner")
+        self.assertEqual(got["process_samples"], {"discarded_indirect_branch": 3})
+        self.assertEqual(got["runner_offsets"], {"discarded_indirect_branch": {"0x4": 2}})
+
+    def test_sample_sites_reject_unverified_or_mismatched_pcs(self):
+        for problem in ("uuid", "event", "frame", "arch", "unaligned", "negative", "empty", "column"):
+            with self.subTest(problem=problem), self.assertRaises(RuntimeError):
+                toc, doc = self.pc_sample()
+                frame = doc[1][3][0]
+                if problem == "uuid":
+                    frame[0].set("UUID", "other")
+                elif problem == "event":
+                    doc[1][2].text = "discarded_memory"
+                elif problem == "frame":
+                    frame.set("addr", "0x1008")
+                elif problem == "arch":
+                    frame[0].set("arch", "x86_64")
+                elif problem == "unaligned":
+                    doc[1][0].text = "4101"
+                    frame.set("addr", "0x1005")
+                elif problem == "negative":
+                    frame[0].set("load-addr", "0x2000")
+                elif problem == "empty":
+                    doc.remove(doc[1])
+                else:
+                    doc[0][0][0].text = "address"
+                sample_sites(toc, doc, "discarded_indirect_sampling", "runner")
 
     def test_ambiguous_or_unresolved_instruments_cells_are_rejected(self):
         for problem in ("duplicate id", "unknown id", "wrong type", "missing pid", "missing column"):
