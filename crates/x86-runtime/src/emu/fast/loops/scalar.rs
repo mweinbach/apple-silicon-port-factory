@@ -15,14 +15,26 @@ pub(in crate::emu) use chain::{prepare_edges, run_chain};
 pub(in crate::emu) use edges::Edges;
 use pending::Pending;
 
-// Bits 0..4 give the count. Zero is reserved for a single jump.
+// Bits 0..4 give the count. Zero is reserved for a single transfer.
 // Bit 5 distinguishes these tokens from the register-only handler.
 // Bit 6 means the following instruction overwrites all arithmetic flags
 // without observing them.
 pub(in crate::emu) const FIRST: u8 = BLK_MAX_INSNS as u8;
 pub(in crate::emu) const KILLED: u8 = FIRST * 2;
 pub(in crate::emu) const LAST: u8 = FIRST | KILLED | (FIRST - 1);
-const _: () = assert!(BLK_MAX_INSNS == 32 && LAST < VECTOR_TAG);
+// Region candidates get the first chance at the outer dispatcher. The
+// short forms can also be reached inside a scalar chain. Set bit 7 only
+// for these two exact tags, preserving the count and the live flags.
+pub(in crate::emu) const REGION_CALL: u8 = FIRST | 0x80;
+pub(in crate::emu) const REGION_BRANCH: u8 = REGION_CALL + 1;
+const _: () = {
+    assert!(BLK_MAX_INSNS == 32 && LAST < REGION_CALL);
+    assert!(REGION_BRANCH < region::streams::TAG);
+};
+
+fn linkable(tag: u8) -> bool {
+    matches!(tag, FIRST..=LAST | REGION_CALL | REGION_BRANCH)
+}
 
 const MEMORY: u8 = 40;
 const LOAD: u8 = MEMORY + 2;
@@ -357,6 +369,26 @@ fn token_buffer(tokens: &mut Box<[u16]>, len: usize) -> &mut [u16] {
         *tokens = unsafe { zeroed_slice(len) };
     }
     tokens
+}
+
+/// The caller already recognized a potential region. Retain its normal
+/// entry even if a call is indirect or scalar encoding is unavailable.
+pub(in crate::emu) fn prepare_region(
+    arena: &[FastOp],
+    tokens: &mut Box<[u16]>,
+    off: usize,
+    len: usize,
+) -> (u8, u16) {
+    let region_only = (region::TAG, 0);
+    let dual = match &arena[off..off + len] {
+        [call] if call.kind == K_CALL => REGION_CALL,
+        [_, branch] if branch.kind == K_JCC => REGION_BRANCH,
+        _ => return region_only,
+    };
+    match prepare(arena, tokens, off, len) {
+        Some((tag, 0)) if tag | 0x80 == dual => (dual, 0),
+        _ => region_only,
+    }
 }
 
 pub(in crate::emu) fn prepare(

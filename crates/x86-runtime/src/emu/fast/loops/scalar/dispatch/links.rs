@@ -348,8 +348,17 @@ macro_rules! follow {
             "ldr {d}, [{addr}, #16]\nldr {s}, [{graph}, #32]\n",
             "cmp {d}, {s}\nb.ne 119f\n",
             "ldrb {tok:w}, [{addr}, #13]\ntbz {tok:w}, #5, 119f\n",
-            "tbnz {tok:w}, #7, 119f\nands {tok:w}, {tok:w}, #31\nb.ne 452f\n",
-            "ldrh {d:w}, [{addr}, #12]\nmov {s:w}, #{single_stamp}\ncmp {d:w}, {s:w}\nb.ne 119f\n452:\n",
+            // High stamps belong to other plans except the two
+            // short region candidates with an independent scalar stream.
+            "tbz {tok:w}, #7, 895f\nsub {tmp:w}, {tok:w}, #{region_call}\n",
+            "cmp {tmp:w}, #1\nb.hi 119f\n",
+            // As in run_chain, leave a possible counting-loop backedge
+            // to the region runner. Do not publish it as a direct hit.
+            "ldrb {tmp:w}, [{op}, #24]\ncmp {tmp:w}, #{cond_branch}\nb.ne 895f\n",
+            "ldrb {tmp:w}, [{op}, #31]\ncmp {tmp:w}, #6\nb.ne 895f\n",
+            "ldr {tmp}, [{op}]\ncmp {target}, {tmp}\nb.lo 119f\n",
+            "895: ands {tok:w}, {tok:w}, #31\nb.ne 452f\n",
+            "ldrh {d:w}, [{addr}, #12]\nbic {d:w}, {d:w}, #0x8000\nmov {s:w}, #{single_stamp}\ncmp {d:w}, {s:w}\nb.ne 119f\n452:\n",
             "ldrb {d:w}, [{addr}, #12]\ncmp {tok:w}, {d:w}\nb.hs 119f\n",
             // Charge the current block only if the successor fits,
             // including at least one unexecuted instruction.

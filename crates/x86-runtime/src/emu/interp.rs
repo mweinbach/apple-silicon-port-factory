@@ -555,6 +555,7 @@ unsafe fn interp_burst(
                 } else if matches!(
                     count,
                     fast::loops::region::TAG | fast::loops::SPLIT_TAG | fast::loops::region::streams::TAG
+                        | fast::loops::scalar::REGION_CALL | fast::loops::scalar::REGION_BRANCH
                 ) {
                     // Interior blocks must be independently stamped in this
                     // epoch. The region never fills the cache or invokes a host.
@@ -1318,7 +1319,10 @@ unsafe fn emu_run_region(
                                                 } else if fast::loops::region::streams::candidate(block) {
                                                     Some((fast::loops::region::streams::TAG, 0))
                                                 } else if fast::loops::region::candidate(block) {
-                                                    Some((fast::loops::region::TAG, 0))
+                                                    Some(fast::loops::scalar::prepare_region(
+                                                        ops, unsafe { &mut (*blocks_ptr).arm_tokens },
+                                                        cur_off, blk_len,
+                                                    ))
                                                 } else if let Some(n) = fast::loops::region::entry_prefix(block) {
                                                     let setup = &block[..usize::from(n)];
                                                     Some((fast::loops::ENTRY_TAG, fast::loops::frame::prepare(setup).unwrap_or(n)))

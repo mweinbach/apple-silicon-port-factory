@@ -60,7 +60,7 @@ impl Edges {
     // Stamping one block can attach a new multi-block plan to another.
     // Treat it as a graph change even if the new block is not scalar.
     pub(in crate::emu) fn publish(&mut self, tag: u8) {
-        if self.generation == 0 && (FIRST..=LAST).contains(&tag) {
+        if self.generation == 0 && linkable(tag) {
             // SAFETY: the zero key cannot match a published generation.
             // The payload is plain integer data inside a thread-local Cell.
             self.rows = unsafe { zeroed_slice(2 * PAIRS) };

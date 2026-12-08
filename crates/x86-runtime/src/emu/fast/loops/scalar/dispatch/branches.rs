@@ -1,17 +1,22 @@
-//! Link a single jump or a conditional block with no local flag producer.
+//! Link single transfers and conditional blocks with no local flag producer.
 //! These rows only run as successors. An outer entry with a zero prefix
 //! stays on the regular FastOp path.
 
 use super::*;
 
 // The 64-bit AND and OR rows have an unused alternate selector.
-// The destination nibble can carry the condition instead of a register.
+// The destination nibble carries a transfer kind or condition. The high
+// nibble of JUMP and CALL stays zero for the direct-call path at 303.
 pub(super) const JUMP: u8 = 10 | VARIANT;
+pub(super) const CALL: u16 = JUMP as u16 | (1 << 8);
+pub(super) const RETURN: u16 = JUMP as u16 | (2 << 8);
 pub(super) const CONDITIONAL: u8 = 11 | VARIANT;
 
 pub(in super::super) fn single(op: &FastOp) -> Option<u16> {
     match op.kind {
         K_JMP => Some(u16::from(JUMP)),
+        K_CALL => Some(CALL),
+        K_RET => Some(RETURN),
         K_JCC if matches!(op.x, 1..=10 | 13..=16) => {
             Some(u16::from(CONDITIONAL) | (u16::from(op.x - 1) << 8))
         }
@@ -29,6 +34,8 @@ macro_rules! validate_single {
         concat!(
             "cbnz {tok:w}, 459f\ncmp {d:w}, #1\nb.ls 119f\n",
             "ldrb {v:w}, [{s}, #24]\ncmp {v:w}, #{jump_op}\nb.eq 453f\n",
+            "cmp {v:w}, #{call_op}\nb.ne 896f\nmov {v:w}, #{only_call}\nb 458f\n",
+            "896: cmp {v:w}, #{ret_op}\nb.ne 897f\nmov {v:w}, #{only_ret}\nb 458f\n897:\n",
             "cmp {v:w}, #{cond_branch}\nb.ne 119f\n",
             "ldrb {v:w}, [{s}, #31]\nsub {v:w}, {v:w}, #1\ncmp {v:w}, #15\nb.hi 119f\n",
             "sub {tok:w}, {v:w}, #10\ncmp {tok:w}, #1\nb.ls 119f\n",

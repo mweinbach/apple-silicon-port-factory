@@ -632,3 +632,108 @@ fn pop_return_and_resolved_indirect_loads_keep_exact_budget_and_resume_state() {
         }
     }
 }
+
+#[test]
+fn scalar_single_call_and_ret_keep_the_real_stack_and_incoming_flags() {
+    let head = guest(|a| {
+        let mut via = a.create_label();
+        let mut leaf = a.create_label();
+        a.cmp(rax, rdx).unwrap();
+        a.jmp(via).unwrap();
+        a.set_label(&mut via).unwrap();
+        a.call(leaf).unwrap();
+        a.setbe(r11b).unwrap();
+        a.jmp(r10).unwrap();
+        a.set_label(&mut leaf).unwrap();
+        a.ret_1(16).unwrap();
+    });
+    let (mut bc, ips, epoch) = stamp::<4>(head);
+    let [start, via, after, leaf] = ips.map(BlockCache::slot);
+    let off = bc.index[via].off as usize;
+    let call = scalar::prepare_region(&bc.ops, &mut bc.arm_tokens, off, 1);
+    assert_eq!(call, (scalar::REGION_CALL, 0));
+    bc.index[via].burst_tag = call.0;
+    let mut memory = [0xa5u8; 64];
+    let mut cpu = Cpu::new_zeroed();
+    cpu.rip = head;
+    cpu.gpr[10] = 0x1234;
+    cpu.gpr[2] = 1;
+    for skew in [0, 1, 7] {
+        cpu.gpr[4] = memory.as_mut_ptr() as u64 + 24 + skew;
+        for lhs in [0, 2] {
+            cpu.gpr[0] = lhs;
+            for track in [1, 0] {
+                cpu.jx.lb_on = track;
+                compare_cuts(&mut bc, ips, epoch, &cpu, &mut memory, 9);
+            }
+            let mut run = cpu.clone();
+            let p = unsafe { scalar::run_chain(&mut run, &bc, start, epoch, 9) };
+            assert_eq!((p.slot, p.steps, p.table_chains), (after, 5, 3));
+            assert_eq!(run.gpr[11], u64::from(lhs <= 1));
+            assert_eq!(run.gpr[4], cpu.gpr[4] + 16);
+            let slot = (cpu.gpr[4] - 8) as *const u64;
+            assert_eq!(unsafe { core::ptr::read_unaligned(slot) }, ips[2]);
+        }
+    }
+    cpu.gpr[4] = 0;
+    let p = unsafe { scalar::run_chain(&mut cpu, &bc, start, epoch, 9) };
+    assert_eq!((p.slot, p.done, p.steps, cpu.gpr[4]), (via, 0, 2, 0));
+
+    // A different single-transfer marker must fail the cold proof before
+    // a cached entry could turn a jump into a stack operation or vice versa.
+    for (from, to) in [(start, via), (via, leaf)] {
+        let source = bc.index[from];
+        let tail = source.off as usize + source.len as usize - 1;
+        let token = bc.index[to].off as usize;
+        bc.arm_tokens[token] ^= 1 << 8;
+        bc.scalar_edges.invalidate();
+        let mut run = cpu.clone();
+        run.gpr[4] = memory.as_mut_ptr() as u64 + 24;
+        unsafe { scalar::run_chain(&mut run, &bc, start, epoch, 9) };
+        assert!(!bc.scalar_edges.cached(&bc.ops[tail], true));
+        bc.arm_tokens[token] ^= 1 << 8;
+    }
+}
+
+#[test]
+fn scalar_short_region_header_links_both_arms_but_rejects_other_high_tags() {
+    let head = guest(|a| {
+        let mut check = a.create_label();
+        let mut yes = a.create_label();
+        a.mov(r8, rax).unwrap();
+        a.jmp(check).unwrap();
+        a.set_label(&mut check).unwrap();
+        a.cmp(r8, rdx).unwrap();
+        a.je(yes).unwrap();
+        a.mov(r9d, 1).unwrap();
+        a.jmp(r10).unwrap();
+        a.set_label(&mut yes).unwrap();
+        a.mov(r9d, 2).unwrap();
+        a.jmp(r10).unwrap();
+    });
+    let (mut bc, ips, epoch) = stamp::<4>(head);
+    let [start, check, no, yes] = ips.map(BlockCache::slot);
+    let off = bc.index[check].off as usize;
+    assert!(loops::region::candidate(&bc.ops[off..off + 2]));
+    let stamp = scalar::prepare_region(&bc.ops, &mut bc.arm_tokens, off, 2);
+    assert_eq!(stamp, (scalar::REGION_BRANCH, 0));
+    bc.index[check].burst_tag = stamp.0;
+    let mut cpu = Cpu::new_zeroed();
+    cpu.rip = head;
+    cpu.jx.lb_on = 0;
+    cpu.gpr[10] = 0x1234;
+    for n in [0, 1, 0] {
+        cpu.gpr[2] = n;
+        compare_cuts(&mut bc, ips, epoch, &cpu, &mut [], 8);
+        let mut run = cpu.clone();
+        let p = unsafe { scalar::run_chain(&mut run, &bc, start, epoch, 8) };
+        assert_eq!((p.slot, p.table_chains), (if n == 0 { yes } else { no }, 2));
+    }
+    for tag in [scalar::REGION_BRANCH + 1, loops::region::TAG, loops::TAG] {
+        bc.index[check].burst_tag = tag;
+        bc.scalar_edges.invalidate();
+        let mut run = cpu.clone();
+        let p = unsafe { scalar::run_chain(&mut run, &bc, start, epoch, 8) };
+        assert_eq!((p.slot, p.table_chains), (start, 0));
+    }
+}

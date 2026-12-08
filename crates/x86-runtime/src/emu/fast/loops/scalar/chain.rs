@@ -9,7 +9,7 @@ use super::*;
 // Reuse a validated direct destination while the graph is unchanged.
 // A computed jump must always prove its live target and epoch.
 pub(in crate::emu) fn prepare_edges(entry: &mut BlkEntry, tail: &FastOp) {
-    if !matches!(entry.burst_tag, FIRST..=LAST) {
+    if !linkable(entry.burst_tag) {
         return;
     }
     if matches!(tail.kind, K_JCC | K_JMP | K_CALL) {
@@ -60,7 +60,7 @@ pub(in crate::emu) unsafe fn run_chain(
     };
     let done = loop {
         let mut ops = unsafe { cache.ops.as_ptr().add(entry.off as usize) };
-        // A stamped JMP or Jcc can be an entire block. Carry the saved
+        // A stamped transfer can be an entire block. Carry the saved
         // flag producer through it without dispatching an empty prefix.
         let mut loaded = None;
         let done = if entry.len == 1 {
@@ -175,10 +175,24 @@ pub(in crate::emu) unsafe fn run_chain(
             budget -= 1;
             break done + 1;
         }
+        // A counting loop can only return to its call/diamond header
+        // through a backward JNE. Leave that edge to the region runner,
+        // even when the header is also a legal scalar successor.
+        if matches!(e.burst_tag, REGION_CALL | REGION_BRANCH)
+            && branch.kind == K_JCC
+            && branch.x == 6
+            && target < branch.ip
+        {
+            break done;
+        }
         let len = count(e.burst_tag);
-        let single_branch = e.len == 1 && matches!(cache.ops[e.off as usize].kind, K_JMP | K_JCC);
+        let single_branch = e.len == 1
+            && matches!(
+                cache.ops[e.off as usize].kind,
+                K_JMP | K_JCC | K_CALL | K_RET
+            );
         let enter = single_branch
-            || ((FIRST..=LAST).contains(&e.burst_tag)
+            || (linkable(e.burst_tag)
                 && len != 0
                 && len < e.len as usize
                 && len as u32 + 1 < budget);

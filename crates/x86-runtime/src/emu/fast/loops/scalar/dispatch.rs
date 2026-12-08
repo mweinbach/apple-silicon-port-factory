@@ -851,7 +851,8 @@ pub(super) unsafe fn run(
             select!(),
             // A single branch has no prefix to retire. The op pointer
             // and the live flag operands still name the original state.
-            "450: mov {left}, xzr", "b 107f",
+            "450: mov {left}, xzr", "cbz {d:w}, 107f", "cbz {graph}, 119f",
+            "cmp {d:w}, #1", "b.eq 303f", "b 305f",
             "451: mov {left}, xzr", "mov {s}, {d}", "b 455f",
             "9:",
             links::follow!(),
@@ -869,7 +870,11 @@ pub(super) unsafe fn run(
             cmp_imm = const K_CMPJ_RI,
             cond_branch = const K_JCC,
             jump_op = const K_JMP,
+            ret_op = const K_RET,
             only_jump = const branches::JUMP,
+            only_call = const branches::CALL,
+            only_ret = const branches::RETURN,
+            region_call = const REGION_CALL,
             only_cond = const branches::CONDITIONAL,
             single_stamp = const (FIRST as u16) << 8 | 1,
             call_op = const K_CALL,
