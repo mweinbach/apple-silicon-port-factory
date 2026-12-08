@@ -93,11 +93,10 @@ def live_blocks(log):
     return total
 
 
-def launch(runner, guest, folder, mode, cache, *, prewarm=False, audit=False):
-    folder.mkdir()
+def mode_environment(folder, mode, cache, *, audit=False):
+    """Explicit guest runtime settings shared by timing and counter runs."""
     jt, aot, prefix, loops = MODES[mode]
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("PORT_", "AW2_"))}
-    env.update(
+    return dict(
         AW2_JIT=str(jt), AW2_JIT_HOT="1", PORT_AOT=str(aot), PORT_AOT_OPT="1", PORT_JIT_OPT="13",
         PORT_JIT_TSO="1", PORT_JIT_TSO_VEC="1", PORT_JIT_FAST_NAN="0",
         PORT_JIT_BUDGET_LIGHT="0", PORT_INTERP_ARM64=str(prefix),
@@ -106,14 +105,14 @@ def launch(runner, guest, folder, mode, cache, *, prewarm=False, audit=False):
         PORT_AOT_DIR=str(cache), TRANSLATOR_HOME=str(folder / "home"),
         PORT_AOT_VERIFY=str(aot), PORT_AOT_STRICT="report" if jt and audit else "off",
     )
-    cmd = [runner, "--pe", guest] + (["--prewarm-aot"] if prewarm else [])
-    with (folder / "stdout").open("wb") as out, (folder / "stderr").open("wb") as err:
-        p = subprocess.run(cmd, env=env, stdout=out, stderr=err, timeout=240)
-    require(p.returncode == 0, f"{folder}: runner exited {p.returncode}")
-    log = (folder / "port-runner.log").read_text()
-    if prewarm:
-        require(re.search(r"built [1-9]\d* blocks", log), f"{folder}: no prewarm")
-        return log
+
+
+def clean_environment():
+    return {k: v for k, v in os.environ.items() if not k.startswith(("PORT_", "AW2_"))}
+
+
+def validate_run(log, mode, folder):
+    jt, aot, _, _ = MODES[mode]
     require(re.findall(r"entry point returned (\S+)", log) == ["0"], f"{folder}: guest failed")
     if not jt:
         require("translator disabled (AW2_JIT=0)" in log, f"{folder}: JIT active")
@@ -123,6 +122,21 @@ def launch(runner, guest, folder, mode, cache, *, prewarm=False, audit=False):
         live_blocks(log)
     elif "blocks live" in log:
         raise RuntimeError(f"{folder}: unexpected AOT cache")
+
+
+def launch(runner, guest, folder, mode, cache, *, prewarm=False, audit=False):
+    folder.mkdir()
+    env = clean_environment()
+    env.update(mode_environment(folder, mode, cache, audit=audit))
+    cmd = [runner, "--pe", guest] + (["--prewarm-aot"] if prewarm else [])
+    with (folder / "stdout").open("wb") as out, (folder / "stderr").open("wb") as err:
+        p = subprocess.run(cmd, env=env, stdout=out, stderr=err, timeout=240)
+    require(p.returncode == 0, f"{folder}: runner exited {p.returncode}")
+    log = (folder / "port-runner.log").read_text()
+    if prewarm:
+        require(re.search(r"built [1-9]\d* blocks", log), f"{folder}: no prewarm")
+        return log
+    validate_run(log, mode, folder)
     return log
 
 

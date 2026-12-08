@@ -7,6 +7,7 @@ from pathlib import Path
 import struct
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from unittest.mock import patch
 
 import bench_nojit
@@ -17,10 +18,125 @@ from bench_static_aot import audit, changed_entry, check_static
 from bench_translator import parse as parse_translator
 from build_static_runner import check_layout, check_replay, emission, parse_base, read_replay, stage_replay
 from loop_fixtures import SUITES, body, cases, float_bytes, payload_bytes, windows, zlib_control, zlib_files
+from profile_nojit_branches import process_counts, validate_capture
 import sqlite_fixture
 import zstd_fixture
 from summarize_nojit import combine
 from verify_pe_loops import parse_links, parse_loops, parse_prefixes
+
+
+class BranchCounters(unittest.TestCase):
+    """A trace contains unrelated processes and two views of the same counts."""
+
+    def test_timed_and_profiled_interpreter_use_the_same_clean_guest_settings(self):
+        with patch.dict("os.environ", {"AW2_JIT": "1", "PORT_AOT": "1", "PORT_NOISE": "yes",
+                                       "PATH": "/bin"}, clear=True):
+            self.assertEqual(bench_nojit.clean_environment(), {"PATH": "/bin"})
+        folder = Path("sample")
+        timed = bench_nojit.mode_environment(folder, "loops", folder / "cache")
+        audit = bench_nojit.mode_environment(folder, "loops", folder / "cache", audit=True)
+        self.assertEqual(timed["AW2_JIT"], "0")
+        self.assertEqual(timed["PORT_AOT"], "0")
+        self.assertEqual(timed["PORT_INTERP_ARM64"], "0")
+        self.assertEqual(timed["PORT_INTERP_LOOPS"], "1")
+        self.assertEqual(timed["PORT_INTERP_LOOP_STATS"], "0")
+        self.assertEqual(audit, dict(timed, PORT_INTERP_LOOP_STATS="1"))
+
+    def test_trace_has_the_requested_guest_environment_and_el0_mode(self):
+        settings = {"PORT_INTERP_LOOPS": "1", "AW2_JIT": "0"}
+        mode = "discarded_sampling"
+        toc = ET.fromstring('<run><target><environment/></target><data/></run>')
+        for key, value in settings.items():
+            ET.SubElement(toc[0][0], "item", key=key, value=value)
+        table = ET.SubElement(toc[1], "table", target="SINGLE")
+        table.set("counting-mode", 'bottleneck "discarded_sampling" EL0')
+        validate_capture(toc, mode, settings)
+        with self.assertRaises(RuntimeError):
+            validate_capture(toc, "discarded_indirect_sampling", settings)
+        with self.assertRaises(RuntimeError):
+            validate_capture(toc, mode, dict(settings, AW2_JIT="1"))
+        with self.assertRaises(RuntimeError):
+            table.set("counting-mode", 'bottleneck "discarded_sampling" EL1')
+            validate_capture(toc, mode, settings)
+
+    def test_nested_pid_references_are_resolved(self):
+        toc, doc = self.sample()
+        pid = doc[1][2][0]
+        pid.set("id", "42")
+        process = doc[2][2]
+        process.attrib.clear()
+        ET.SubElement(process, "pid", ref="42")
+        self.assertEqual(process_counts(toc, doc, "discarded_indirect_sampling")["discarded_call"], 6)
+
+    @staticmethod
+    def sample():
+        toc = ET.fromstring('<toc><process type="launched" pid="7" return-exit-status="0"/></toc>')
+        doc = ET.fromstring('<node><schema name="MetricAggregationForProcess"/></node>')
+        for field in ("timestamp", "duration", "process", "metric-value-int", "metric-value-double",
+                      "metric-name", "is-precise"):
+            ET.SubElement(ET.SubElement(doc[0], "col"), "mnemonic").text = field
+        events = {"cycle": 800, "discarded_call": 2, "discarded_indirect_branch": 9, "discarded_return": 3}
+        for pid in ("7", "17"):
+            for tick, duration, precise, scale in ((0, 1000000, 1, 1), (1000000, 1000000, 1, 2),
+                                                    (0, 10000000, 0, 3)):
+                for name, value in events.items():
+                    row = ET.SubElement(doc, "row")
+                    ET.SubElement(row, "start-time").text = str(tick)
+                    ET.SubElement(row, "duration").text = str(duration)
+                    if name == "cycle" and tick == 0 and precise:
+                        ET.SubElement(ET.SubElement(row, "process", id=pid), "pid").text = pid
+                    else:
+                        ET.SubElement(row, "process", ref=pid)
+                    ET.SubElement(row, "uint64").text = str(value * scale)
+                    ET.SubElement(row, "fixed-decimal").text = "0.0"
+                    ET.SubElement(row, "string").text = name
+                    ET.SubElement(row, "boolean").text = str(precise)
+        return toc, doc
+
+    def test_process_counts_exclude_other_pids_and_repeated_aggregations(self):
+        toc, doc = self.sample()
+        self.assertEqual(process_counts(toc, doc, "discarded_indirect_sampling"),
+                         dict(cycle=2400, discarded_call=6, discarded_indirect_branch=27, discarded_return=9))
+        with self.assertRaises(RuntimeError):
+            process_counts(toc, doc, "discarded_sampling")
+
+    def test_ambiguous_or_unresolved_instruments_cells_are_rejected(self):
+        for problem in ("duplicate id", "unknown id", "wrong type", "missing pid", "missing column"):
+            with self.subTest(problem=problem), self.assertRaises(RuntimeError):
+                toc, doc = self.sample()
+                if problem == "duplicate id":
+                    doc[1][2][0].set("id", "7")
+                elif problem == "unknown id":
+                    doc[2][2].set("ref", "42")
+                elif problem == "wrong type":
+                    doc[1][2][0].set("ref", "7")
+                elif problem == "missing pid":
+                    doc[1][2].remove(doc[1][2][0])
+                else:
+                    doc[0][0][0].text = "wrong"
+                process_counts(toc, doc, "discarded_indirect_sampling")
+
+    def test_inconsistent_incomplete_or_failed_branch_traces_are_rejected(self):
+        for problem in ("missing", "duplicate", "disagree", "empty", "failed", "other", "fraction", "duration"):
+            with self.subTest(problem=problem), self.assertRaises(RuntimeError):
+                toc, doc = self.sample()
+                if problem == "missing":
+                    doc.remove(doc[2])
+                elif problem == "duplicate":
+                    doc.append(doc[2])
+                elif problem == "disagree":
+                    doc[2][3].text = "0"
+                elif problem == "empty":
+                    toc[0].set("pid", "42")
+                elif problem == "failed":
+                    toc[0].set("return-exit-status", "1")
+                elif problem == "other":
+                    doc[2][5].text = "not-a-branch"
+                elif problem == "duration":
+                    doc[2][1].text = "10000000"
+                else:
+                    doc[2][4].text = "0.75"
+                process_counts(toc, doc, "discarded_indirect_sampling")
 
 
 class TimingPackets(unittest.TestCase):
