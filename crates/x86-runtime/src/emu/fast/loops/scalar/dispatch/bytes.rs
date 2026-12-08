@@ -7,6 +7,7 @@ use super::*;
 // is for a direct predecessor that still holds src in pa.
 pub(super) const MASKED_MERGE: u8 = 28 | VARIANT;
 const JOIN_BYTES: u8 = 108 | VARIANT;
+const JOIN_SIGNED: u8 = 103 | VARIANT;
 const TABLE: u8 = 95 | VARIANT;
 
 // LEA table,[RIP + disp] / MOVZX dst,byte [table + input].
@@ -33,6 +34,45 @@ fn table(lea: &FastOp, load: &FastOp, tag: u16, next: u8) -> Option<u16> {
     (input < RNONE).then_some(u16::from_le_bytes([TABLE, lea.r0 | (input << 4)]))
 }
 
+// MOVSX r64,byte / SHL r64,8 or 16 / MOVZX byte. The two-byte
+// sequence ORs directly. The three-byte sequence shifts the middle
+// byte by eight, ORs, then reads and ORs the low byte. Only a final
+// read can replace the address register. Each OR is full-width.
+fn signed_join(ops: &[FastOp], rows: &[u16]) -> bool {
+    let [hi, shift, next, fourth, ..] = ops else {
+        return false;
+    };
+    if rows[1] as u8 != 31
+        || rows[2] as u8 != 98
+        || hi.index != RNONE
+        || hi.base != next.base
+        || hi.base == hi.r0
+        || shift.r0 != hi.r0
+        || next.r0 == hi.r0
+        || hi.disp.wrapping_add(1) != next.disp
+    {
+        return false;
+    }
+    if shift.imm == 8 {
+        return rows[3] as u8 == 11 && (fourth.r0, fourth.r1) == (next.r0, hi.r0);
+    }
+    let [_, _, _, _, merge, lo, end, ..] = ops else {
+        return false;
+    };
+    shift.imm == 16
+        && rows[3] as u8 == 28
+        && (fourth.r0, fourth.imm) == (next.r0, 8)
+        && next.r0 != hi.base
+        && rows[4] as u8 == 11
+        && (merge.r0, merge.r1) == (next.r0, hi.r0)
+        && rows[5] as u8 == 98
+        && lo.base == hi.base
+        && lo.r0 != next.r0
+        && lo.disp == hi.disp.wrapping_add(2)
+        && rows[6] as u8 == 11
+        && (end.r0, end.r1) == (lo.r0, next.r0)
+}
+
 pub(in super::super) fn fuse(ops: &[FastOp], rows: &mut [u16]) {
     for (i, window) in ops.windows(2).enumerate() {
         if let Some(token) = table(&window[0], &window[1], rows[i], rows[i + 1] as u8) {
@@ -51,14 +91,19 @@ pub(in super::super) fn fuse(ops: &[FastOp], rows: &mut [u16]) {
             rows[i] = u16::from_le_bytes([MASKED_MERGE, mask.r0 | (merge.r1 << 4)]);
         }
     }
-    // MOVZX hi,byte [addr] / SHL hi,8 / MOVZX lo,byte [addr+1] / OR lo,hi.
-    // The first write must not change the address of the second read.
-    // The low result may itself overwrite a base or index register.
+    // A signed high byte may also begin a seven-operation sequence.
+    // Its 32-bit middle shift and full-width OR preserve the sign.
     for (i, window) in ops.windows(4).enumerate() {
         let [hi, shift, lo, merge] = window else {
             unreachable!()
         };
         let first = rows[i] as u8;
+        if first == 92 && signed_join(&ops[i..], &rows[i..]) {
+            rows[i] = (rows[i] & 0xff00) | u16::from(JOIN_SIGNED);
+            continue;
+        }
+        // MOVZX hi,byte / SHL hi,8 / MOVZX lo,byte / OR lo,hi.
+        // Only the second read may overwrite a base or index.
         if matches!(first, 42 | 98)
             && rows[i + 1] as u8 == 28
             && rows[i + 2] as u8 == first
@@ -95,6 +140,28 @@ macro_rules! merge {
 }
 pub(super) use merge;
 
+// The high-byte guard leaves NZCV intact until the second read.
+// The MOVZX result can overwrite the base on the last access.
+macro_rules! join_low {
+    ($cut:literal, $more:literal, $merge:literal) => {
+        concat!(
+            "b.eq ",
+            $cut,
+            "f\nadd {addr}, {addr}, #1\n",
+            "ldrb {d:w}, [{op}, #91]\nand {d}, {d}, #15\nldarb {pa:w}, [{addr}]\n",
+            $more,
+            "add {pending}, {op}, #96\n",
+            $merge,
+            "\n",
+            put!(),
+            "\n",
+            "add {op}, {op}, #128\nldrh {tok:w}, [{stream}, #6]\nadd {stream}, {stream}, #8\n",
+            "subs {left}, {left}, #4\nb.eq 117f\n",
+            select!(ready)
+        )
+    };
+}
+
 // Keep two LDARBs in guest order. Equality at the upper edge of the
 // eight-byte guard admits the first address alone. Retire MOVZX and
 // SHL there, retaining the original byte and shift count for flags.
@@ -103,12 +170,42 @@ macro_rules! join {
         concat!(
             "490: ", guard!(),
             "ldarb {v:w}, [{addr}]\nlsl {pb:w}, {v:w}, #8\nstr {pb}, [{regs}, {d}, lsl #3]\n",
-            "b.eq 491f\nadd {addr}, {addr}, #1\n",
-            "ldrb {d:w}, [{op}, #91]\nand {d}, {d}, #15\nldarb {pa:w}, [{addr}]\n",
-            "add {pending}, {op}, #96\norr {v:w}, {pa:w}, {pb:w}\n", put!(), "\n",
-            "add {op}, {op}, #128\nldrh {tok:w}, [{stream}, #6]\nadd {stream}, {stream}, #8\n",
-            "subs {left}, {left}, #4\nb.eq 117f\n", select!(ready),
+            self::bytes::join_low!(491, "", "orr {v:w}, {pa:w}, {pb:w}"),
             "491: mov {pa}, {v}\nmov {pb}, #8\nadd {pending}, {op}, #32\nsub {left}, {left}, #2\nb 9f\n"
+        )
+    };
+}
+
+// The first range check leaves NZCV and the biased address in tmp.
+// Equality means exactly one byte remains. The shift count is either
+// 8 or 16, so bit 4 selects the three-byte sequence. In both cases
+// leave the saved inputs of the last completed flag writer on a cut.
+macro_rules! signed {
+    () => {
+        concat!(
+            "974: ",
+            guard!(base),
+            "ldr {key}, [{op}, #48]\nldarb {v:w}, [{addr}]\nsxtb {v}, {v:w}\n",
+            "lsl {pb}, {v}, {key}\nstr {pb}, [{regs}, {d}, lsl #3]\n",
+            self::bytes::join_low!(975, "tbnz {key}, #4, 976f\n", "orr {v}, {pa}, {pb}"),
+            // Only the high byte and its SHL have completed.
+            "975: mov {pa}, {v}\nmov {pb}, {key}\nadd {pending}, {op}, #32\n",
+            "sub {left}, {left}, #2\nb 9f\n",
+            // Publish the middle result and its flags before the last guard.
+            "976: lsl {pa:w}, {pa:w}, #8\nadd {pending}, {op}, #128\n",
+            "orr {v}, {pa}, {pb}\n",
+            put!(),
+            "\n",
+            "add {tmp}, {tmp}, #1\ncmp {tmp}, {limit}\nb.eq 977f\n",
+            "add {addr}, {addr}, #1\nldrb {d:w}, [{op}, #187]\nand {d}, {d}, #15\n",
+            "ldarb {pa:w}, [{addr}]\nmov {pb}, {v}\nadd {pending}, {op}, #192\n",
+            "orr {v}, {pa}, {pb}\n",
+            put!(),
+            "\n",
+            "add {op}, {op}, #224\nldrh {tok:w}, [{stream}, #12]\nadd {stream}, {stream}, #14\n",
+            "subs {left}, {left}, #7\nb.eq 117f\n",
+            select!(ready),
+            "977: sub {left}, {left}, #5\nb 9f\n",
         )
     };
 }
@@ -132,4 +229,4 @@ macro_rules! table_load {
     };
 }
 
-pub(super) use {join, table_load};
+pub(super) use {join, join_low, signed, table_load};

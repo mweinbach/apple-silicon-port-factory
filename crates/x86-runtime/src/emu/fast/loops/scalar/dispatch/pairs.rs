@@ -30,6 +30,8 @@ pub(in super::super) fn fuse(ops: &[FastOp], rows: &mut [u16]) {
             (COPY, COPY) => 56,
             (LOAD64, INDEXED_LEA) if a.r0 == b.base && b.index < RNONE => 57,
             (LOAD32, STORE32) if a.r0 == b.r1 => 58,
+            // SHL r64,imm in place. Use the alternate byte-store row.
+            (SIGNED, 31) if a.r0 == b.r0 => 102,
             (SIGNED, MULTIPLY) if a.r0 == b.r1 && b.w == 64 => 59,
             _ => {
                 i += 1;
@@ -165,6 +167,27 @@ macro_rules! next {
     };
 }
 
+// MOVSXD / SHL r64,imm. Both operations write the same register.
+// Keep the sign-extended input and the count for flags. As in read!,
+// take the unaligned acquire path out of line and read only one dword.
+macro_rules! shifted {
+    () => {
+        concat!(
+            "971: ",
+            guard!(base),
+            "ldr {pb}, [{op}, #48]\ntst {addr}, #3\nb.ne 978f\n",
+            "ldar {pa:w}, [{addr}]\n979: sxtw {pa}, {pa:w}\n",
+            "ldrh {tok:w}, [{stream}, #2]\nadd {stream}, {stream}, #4\n",
+            "add {pending}, {op}, #32\nlsl {v}, {pa}, {pb}\n",
+            put!(),
+            "\n",
+            "add {op}, {op}, #64\nsubs {left}, {left}, #2\nb.eq 117f\n",
+            select!(ready),
+            "978: ldr {pa:w}, [{addr}]\ndmb ishld\nb 979b\n"
+        )
+    };
+}
+
 macro_rules! dispatch {
     () => {
         concat!(
@@ -199,4 +222,4 @@ macro_rules! dispatch {
         )
     };
 }
-pub(super) use {dispatch, first, next, pair, read, slot, unaligned};
+pub(super) use {dispatch, first, next, pair, read, shifted, slot, unaligned};

@@ -570,8 +570,10 @@ pub(super) unsafe fn run(
             load_row!(1, "h", "{v:w}", guard!(base)),
             load_row!(3, "", "{v:w}", guard!(base)),
             load_row!(7, "", "{v}", guard!(base)),
-            row!(guard!(base), "ldr {v}, [{regs}, {d}, lsl #3]", "stlrb {v:w}, [{addr}]"),
-            ordered_store!(1, "h", "{v:w}", "ldr {v}, [{regs}, {d}, lsl #3]", guard!(base)),
+            // The alternate entries of the byte and halfword stores
+            // keep a signed load live through its shift or byte joins.
+            row!("tbnz {tok:w}, #7, 971f", guard!(base), "ldr {v}, [{regs}, {d}, lsl #3]", "stlrb {v:w}, [{addr}]"),
+            ordered_store!(1, "h", "{v:w}", "ldr {v}, [{regs}, {d}, lsl #3]", concat!("tbnz {tok:w}, #7, 974f\n", guard!(base))),
             ordered_store!(3, "", "{v:w}", "ldr {v}, [{regs}, {d}, lsl #3]", guard!(base)),
             ordered_store!(7, "", "{v}", "ldr {v}, [{regs}, {d}, lsl #3]", guard!(base)),
             row!("tbnz {tok:w}, #7, 174f", guard!(base), ordered_load!(checked, 3, "", "{v:w}"), "sxtw {v}, {v:w}", put!()),
@@ -627,6 +629,8 @@ pub(super) unsafe fn run(
             select!(),
             streams::read_pair!(),
             streams::read_tag!(),
+            pairs::shifted!(),
+            self::bytes::signed!(),
             pairs::dispatch!(),
             self::bytes::join!(),
             self::bytes::table_load!(),

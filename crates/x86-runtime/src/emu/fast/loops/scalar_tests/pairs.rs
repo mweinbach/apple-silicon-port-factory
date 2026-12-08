@@ -88,3 +88,37 @@ fn scalar_pairs_chain_with_other_rows_and_keep_their_own_flags() {
         }
     }
 }
+
+#[test]
+fn scalar_signed_dword_shift_preserves_aliases_and_flag_inputs() {
+    let mut words = [0u64; 4];
+    let base = words.as_mut_ptr() as u64;
+    for dst in [r8, rsi] {
+        for shift in [1, 3, 31, 32, 63] {
+            let ops = assemble(|a| {
+                a.movsxd(dst, dword_ptr(rsi - 3)).unwrap();
+                a.shl(dst, shift).unwrap();
+                a.mov(r9, dst).unwrap();
+                a.jmp(r11).unwrap();
+            });
+            for track in [0, 1] {
+                let mut cpu = input();
+                cpu.jx.lb_on = track;
+                for skew in 0..8 {
+                    cpu.gpr[6] = base + skew + 3;
+                    for v in [0, 1, -1, i32::MIN, i32::MAX] {
+                        unsafe { ((base + skew) as *mut i32).write_unaligned(v) };
+                        assert_eq!(check(&ops, &cpu, 3, &mut words), 102);
+                    }
+                }
+                cpu.gpr[6] = 2;
+                assert_eq!(check(&ops, &cpu, 0, &mut words), 102);
+            }
+            let mut other = ops.clone();
+            other[1].r0 = 1;
+            let mut tokens = Box::default();
+            scalar::prepare(&other, &mut tokens, 0, other.len()).unwrap();
+            assert_eq!(tokens[0] as u8, 106);
+        }
+    }
+}

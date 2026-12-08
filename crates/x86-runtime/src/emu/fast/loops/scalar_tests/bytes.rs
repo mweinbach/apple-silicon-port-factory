@@ -47,6 +47,29 @@ fn scalar_merge_keeps_both_loads_and_the_shifted_register_live() {
     }
 }
 
+fn check_byte_cut(ops: &[FastOp], input: &Cpu, first: u8, last: u64, count: usize) {
+    let mut tokens = Box::default();
+    let (tag, mask) = scalar::prepare(ops, &mut tokens, 0, ops.len()).unwrap();
+    assert_eq!(tokens[1] as u8, first | 128);
+    let mut expected = input.clone();
+    for op in &ops[..count] {
+        assert!(matches!(unsafe { exec(&mut expected, op) }, Fx::Done));
+    }
+    let mut actual = input.clone();
+    let done = unsafe {
+        scalar::run_guarded(
+            &mut actual,
+            ops.as_ptr(),
+            tokens.as_ptr(),
+            tag,
+            mask,
+            Some(last),
+        )
+    };
+    assert_eq!(done, count);
+    same(&actual, &expected);
+}
+
 #[test]
 fn scalar_merge_stops_at_the_first_unreadable_byte() {
     let ops = assemble(|a| {
@@ -57,9 +80,6 @@ fn scalar_merge_stops_at_the_first_unreadable_byte() {
         a.or(esi, r9d).unwrap();
         a.jmp(r11).unwrap();
     });
-    let mut tokens = Box::default();
-    let (tag, mask) = scalar::prepare(&ops, &mut tokens, 0, ops.len()).unwrap();
-    assert_eq!(tokens[1] as u8, 108 | 128);
     let mut words = [0u64; 3];
     let addr = words.as_mut_ptr() as u64 + 5;
     for track in [0, 1] {
@@ -69,22 +89,7 @@ fn scalar_merge_stops_at_the_first_unreadable_byte() {
                 let mut actual = input();
                 actual.jx.lb_on = track;
                 actual.gpr[6] = addr;
-                let mut expected = actual.clone();
-                for op in &ops[..count] {
-                    assert!(matches!(unsafe { exec(&mut expected, op) }, Fx::Done));
-                }
-                let done = unsafe {
-                    scalar::run_guarded(
-                        &mut actual,
-                        ops.as_ptr(),
-                        tokens.as_ptr(),
-                        tag,
-                        mask,
-                        Some(last),
-                    )
-                };
-                assert_eq!(done, count);
-                same(&actual, &expected);
+                check_byte_cut(&ops, &actual, 108, last, count);
             }
         }
     }
@@ -123,6 +128,98 @@ fn scalar_merge_rejects_dependencies_and_nonadjacent_addresses() {
         let mut tokens = Box::default();
         scalar::prepare(&changed, &mut tokens, 0, changed.len()).unwrap();
         assert_ne!(tokens[0] as u8, 108 | 128, "case {case}");
+    }
+}
+
+fn signed_bytes(three: bool, (dst, full): (AsmRegister32, AsmRegister64)) -> Vec<FastOp> {
+    assemble(|a| {
+        a.cmp(rax, 5).unwrap();
+        a.movsx(r9, byte_ptr(rsi - 1)).unwrap();
+        if three {
+            a.shl(r9, 16).unwrap();
+            a.movzx(edx, byte_ptr(rsi)).unwrap();
+            a.shl(edx, 8).unwrap();
+            a.or(rdx, r9).unwrap();
+            a.movzx(dst, byte_ptr(rsi + 1)).unwrap();
+            a.or(full, rdx).unwrap();
+        } else {
+            a.shl(r9, 8).unwrap();
+            a.movzx(dst, byte_ptr(rsi)).unwrap();
+            a.or(full, r9).unwrap();
+        }
+        a.jmp(r11).unwrap();
+    })
+}
+
+#[test]
+fn scalar_signed_bytes_resume_with_the_last_completed_flags() {
+    let mut words = [0u64; 4];
+    let base = words.as_mut_ptr() as u64;
+    for (three, dst) in [
+        (false, (eax, rax)),
+        (false, (esi, rsi)),
+        (true, (eax, rax)),
+        (true, (esi, rsi)),
+        (true, (r9d, r9)),
+    ] {
+        let ops = signed_bytes(three, dst);
+        for track in [0, 1] {
+            for skew in 0..8 {
+                let addr = base + skew;
+                for bytes in [0, 0x000080, 0xff017f, 0x05ffff, 0xffffff] {
+                    unsafe { (addr as *mut u32).write_unaligned(bytes) };
+                    // The compare, high-byte shift, middle OR or final OR
+                    // must supply both the registers and the saved flags.
+                    for (last, count) in [
+                        (addr - 1, 1),
+                        (addr, 3),
+                        (addr + 1, if three { 6 } else { 5 }),
+                        (addr + 2, ops.len() - 1),
+                    ] {
+                        let mut actual = input();
+                        actual.jx.lb_on = track;
+                        actual.gpr[6] = addr + 1;
+                        check_byte_cut(&ops, &actual, 103, last, count);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn scalar_signed_bytes_require_exact_addresses_registers_and_widths() {
+    let ops = signed_bytes(true, (r9d, r9));
+    for case in 0..15 {
+        let mut changed = ops.clone();
+        match case {
+            0 => changed[1].base = 9,
+            1 => changed[1].index = 0,
+            2 => changed[2].imm = 8,
+            3 => changed[2].r0 = 0,
+            4 => changed[3].disp = 5,
+            5 => changed[3].index = 3,
+            6 => changed[3].r0 = 9,
+            7 => {
+                changed[3].r0 = 6;
+                changed[4].r0 = 6;
+                changed[5].r0 = 6;
+                changed[7].r1 = 6;
+            }
+            8 => changed[4].w = 64,
+            9 => changed[4].imm = 7,
+            10 => changed[5].r1 = 0,
+            11 => changed[6].base = 9,
+            12 => changed[6].disp = 3,
+            13 => {
+                changed[6].r0 = 2;
+                changed[7].r0 = 2;
+            }
+            _ => changed[7].w = 32,
+        }
+        let mut tokens = Box::default();
+        scalar::prepare(&changed, &mut tokens, 0, changed.len()).unwrap();
+        assert_ne!(tokens[1] as u8, 103 | 128, "case {case}");
     }
 }
 
