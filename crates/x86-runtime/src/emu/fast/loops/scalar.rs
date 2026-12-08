@@ -48,24 +48,34 @@ fn writes_register(op: &FastOp) -> bool {
     }
 }
 
-/// CMOV and SETcc can use saved operands only while the last producer is
-/// known. Nothing after a variable shift can depend on this proof because
-/// a zero shift preserves whichever flags were previously live.
-fn comparison(op: &FastOp, previous: bool) -> bool {
+// SETcc can check an incoming producer at execution time. Once a local
+// instruction writes any flags, only a new, complete comparison suffices.
+// Even a variable shift is a barrier because its count may be zero.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Comparison {
+    Incoming,
+    Local,
+    Unavailable,
+}
+
+fn comparison(op: &FastOp, previous: Comparison) -> Comparison {
     match op.kind {
         K_ALU_RR | K_ALU_RI | K_ALU_RM | K_ALU_MI | K_ALU_MR
             if matches!(op.x & 63, A_CMP | A_SUB | A_TEST) && matches!(op.w, 8 | 16 | 32 | 64) =>
         {
-            true
+            Comparison::Local
         }
         K_ALU_RR | K_ALU_RI | K_ALU_RM | K_ALU_MI | K_ALU_MR | K_SHIFT_RI | K_SHIFT_RCL
         | K_MUL1_R | K_NEG_R | K_BSR_RR | K_BSF_RR | K_TZCNT_RR | K_LZCNT_RR | K_IMUL_RR
-        | K_IMUL_RRI | K_BT_RR | K_BT_RI | K_INC_R | K_DEC_R | K_INC_M | K_DEC_M => false,
+        | K_IMUL_RRI | K_BT_RR | K_BT_RI | K_INC_R | K_DEC_R | K_INC_M | K_DEC_M => {
+            Comparison::Unavailable
+        }
         _ => previous,
     }
 }
 
-fn encode(op: &FastOp, compare: bool) -> Option<(u16, u16)> {
+fn encode(op: &FastOp, inputs: Comparison) -> Option<(u16, u16)> {
+    let compare = inputs == Comparison::Local;
     let sub = op.x & 63;
     let wide = u8::from(op.w == 64);
     let mut dst = op.r0;
@@ -93,9 +103,15 @@ fn encode(op: &FastOp, compare: bool) -> Option<(u16, u16)> {
             src = 0;
             93 | VARIANT
         }
-        K_SETCC_R if compare && matches!(op.x, 1..=10 | 13..=16) && op.w == 8 && writable(dst) => {
+        K_SETCC_R
+            if inputs != Comparison::Unavailable
+                && matches!(op.x, 1..=10 | 13..=16)
+                && op.w == 8
+                && writable(dst) =>
+        {
             src = sub - 1;
-            33 | VARIANT
+            // Without a local proof, check the live producer at the row.
+            (if compare { 33 } else { 8 }) | VARIANT
         }
         // DIV writes the implicit pair directly, preserving the previous
         // width metadata and arithmetic flags exactly as FastOp does.
@@ -129,6 +145,17 @@ fn encode(op: &FastOp, compare: bool) -> Option<(u16, u16)> {
             dst = op.r1 & 15;
             46 | VARIANT
         }
+        // An absolute dword comparison can use the resolved displacement.
+        // Keep segment overrides and 32-bit addressing on the generic path.
+        K_ALU_MI | K_ALU_RM | K_CMPJ_RM
+            if op.base == RNONE
+                && op.index == RNONE
+                && op.w == 32
+                && matches!(sub, A_CMP | A_TEST) =>
+        {
+            src = u8::from(op.kind != K_ALU_MI);
+            12 | VARIANT
+        }
         K_ALU_RR | K_ALU_RI | K_ALU_RM | K_CMPJ_RR | K_CMPJ_RI | K_CMPJ_RM
             if matches!(sub, A_CMP | A_TEST) =>
         {
@@ -150,6 +177,16 @@ fn encode(op: &FastOp, compare: bool) -> Option<(u16, u16)> {
         K_ALU_MR if matches!(sub, A_CMP | A_TEST | A_ADD) => {
             dst = op.r1;
             (if sub == A_ADD { 124 } else { 86 }) + size(op.w)?
+        }
+        K_ALU_RM
+            if writable(dst)
+                && matches!(op.w, 8 | 16)
+                && matches!(sub, A_AND | A_OR | A_XOR)
+                && op.base < RNONE
+                && op.index <= RNONE =>
+        {
+            src = op.base;
+            9 | VARIANT
         }
         _ if writable(dst) && matches!(op.w, 8 | 16) => {
             let row = match op.kind {
@@ -339,7 +376,7 @@ pub(in crate::emu) fn prepare(
     }
     let mut mask = 0;
     let mut n = 0;
-    let mut compare = false;
+    let mut compare = Comparison::Incoming;
     let mut rows = [0; BLK_MAX_INSNS];
     let mut stack_start = 0;
     for pair in block.windows(2) {

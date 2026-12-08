@@ -48,18 +48,69 @@ const _: () = {
     assert!(K_ALU_RR == 12 && K_ALU_RI == 13 && K_ALU_RM == 14 && K_ALU_MR == 15 && K_ALU_MI == 16);
     assert!(A_SUB == 1 && A_CMP == 5 && A_TEST == 6);
 };
+// A Jcc stops at its terminator on failure. A SETcc must instead leave
+// its own row unexecuted. Neither path can change the live flag inputs.
+macro_rules! require_compare {
+    ($miss:literal) => {
+        concat!(
+            "cbz {pending}, ",
+            $miss,
+            "f\ntbnz {pending}, #0, ",
+            $miss,
+            "f\n",
+            "ldrb {v:w}, [{pending}, #24]\nsub {tmp:w}, {v:w}, #34\ncmp {tmp:w}, #2\nb.ls 456f\n",
+            "sub {tmp:w}, {v:w}, #12\ncmp {tmp:w}, #4\nb.hi ",
+            $miss,
+            "f\n",
+            "ldrb {tmp:w}, [{pending}, #31]\nand {tmp:w}, {tmp:w}, #63\n",
+            "cmp {tmp:w}, #1\nb.eq 456f\nsub {tmp:w}, {tmp:w}, #5\ncmp {tmp:w}, #1\nb.hi ",
+            $miss,
+            "f\n456:\n"
+        )
+    };
+}
+
 macro_rules! inherited {
     () => {
         concat!(
-            "454: and {s:w}, {tok:w}, #15\n",
-            "455: cbz {pending}, 119f\ntbnz {pending}, #0, 119f\n",
-            "ldrb {v:w}, [{pending}, #24]\nsub {tmp:w}, {v:w}, #34\ncmp {tmp:w}, #2\nb.ls 456f\n",
-            "sub {tmp:w}, {v:w}, #12\ncmp {tmp:w}, #4\nb.hi 119f\n",
-            "ldrb {tmp:w}, [{pending}, #31]\nand {tmp:w}, {tmp:w}, #63\n",
-            "cmp {tmp:w}, #1\nb.eq 456f\nsub {tmp:w}, {tmp:w}, #5\ncmp {tmp:w}, #1\nb.hi 119f\n",
-            "456: ldrh {tok:w}, [{conditions}, {s}, lsl #1]\n",
+            "454: and {s:w}, {tok:w}, #15\n455: ",
+            branches::require_compare!(119),
+            "ldrh {tok:w}, [{conditions}, {s}, lsl #1]\n",
             compare_cc!(),
             "\nb 106b\n"
+        )
+    };
+}
+
+// Result tokens use bit 7 for this family, bit 6 for SF instead of ZF
+// and bit 4 to invert. An immediate shift leaves the result in its GPR.
+// For INC/DEC (bit 5) use the saved pre-update operand even if a later
+// move overwrote the GPR or memory. No flag, including CF, is consumed.
+pub(super) fn result(op: &FastOp, cc: u8, last: bool) -> Option<u16> {
+    if !matches!(cc, 5 | 6 | 9 | 10) {
+        return None;
+    }
+    let source = match op.kind {
+        K_SHIFT_RI if last => u16::from(op.r0),
+        K_INC_R | K_DEC_R | K_INC_M | K_DEC_M => {
+            let decrement = matches!(op.kind, K_DEC_R | K_DEC_M);
+            0x20 | (u16::from((64 - op.w) / 8) << 1) | u16::from(decrement)
+        }
+        _ => return None,
+    };
+    Some(0xc080 | (u16::from(cc >= 9) << 6) | (u16::from(cc & 1 == 0) << 4) | source)
+}
+
+macro_rules! result_branch {
+    () => {
+        concat!(
+            "876: tbnz {tok:w}, #5, 879f\nand {d}, {tok}, #15\nldr {v}, [{regs}, {d}, lsl #3]\n",
+            "ldurb {tmp:w}, [{op}, #-6]\nneg {tmp:w}, {tmp:w}\nb 880f\n",
+            "879: ldr {v}, [{step}, #8]\nmov {tmp}, #1\ntst {tok:w}, #1\ncneg {tmp}, {tmp}, ne\n",
+            "add {v}, {v}, {tmp}\nubfx {tmp}, {tok}, #1, #3\nlsl {tmp}, {tmp}, #3\n",
+            "880: lsl {v}, {v}, {tmp}\ntbnz {tok:w}, #6, 877f\ncmp {v}, #0\ncset {v}, eq\nb 878f\n",
+            "877: lsr {v}, {v}, #63\n",
+            "878: eor {v:w}, {v:w}, {tok:w}, lsr #4\ntbnz {v:w}, #0, 107b\nb 108b\n"
         )
     };
 }
@@ -76,4 +127,4 @@ macro_rules! logical {
         )
     };
 }
-pub(super) use {inherited, logical, validate_single};
+pub(super) use {inherited, logical, require_compare, result_branch, validate_single};

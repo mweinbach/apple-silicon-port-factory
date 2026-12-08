@@ -7,8 +7,8 @@
 use super::*;
 
 pub(in super::super) fn tail(prefix: &[FastOp], branch: &FastOp) -> u16 {
-    // 0xc000 holds register transfers, 0xc020 partial flags, 0xc100
-    // logical results and 0xc800 an inherited compare. Direct jumps,
+    // 0xc000 holds register transfers, 0xc020 partial flags, 0xc080
+    // zero/sign results, 0xc100 logical results and 0xc800 an inherited compare. Direct jumps,
     // calls and returns have distinct top nibbles.
     // Memory transfers use bits 10 (call), 9 (memory), 8 (absolute).
     // Keep segment overrides and 32-bit address forms on faddr.
@@ -42,7 +42,7 @@ pub(in super::super) fn tail(prefix: &[FastOp], branch: &FastOp) -> u16 {
     // Restrict the search to rows known to preserve both saved operands.
     // An intervening variable shift or partial flag write ends the proof.
     // A failed memory guard exits before reading this token.
-    let Some(previous) = prefix.iter().rev().find(|op| {
+    let Some((distance, previous)) = prefix.iter().rev().enumerate().find(|(_, op)| {
         !matches!(
             op.kind,
             K_NOP
@@ -70,6 +70,9 @@ pub(in super::super) fn tail(prefix: &[FastOp], branch: &FastOp) -> u16 {
         // producer dynamically before using its saved operands.
         return 0xc800 | u16::from(cc - 1);
     };
+    if let Some(token) = branches::result(previous, cc, distance == 0) {
+        return token;
+    }
     // The signed rows preserve the underlying operands and write a
     // two-bit override for each partial flag. Link only when the most
     // recent producer definitely supplied the one flag this branch reads.
@@ -328,7 +331,7 @@ macro_rules! follow {
             "110: tbnz {tok:w}, #14, 111f\n",
             "ubfx {tmp}, {tok}, #11, #3\nlsl {tmp}, {tmp}, #3\n",
             "lsl {d}, {pa}, {tmp}\nlsl {s}, {pb}, {tmp}\ncmn {d}, {s}\nb 106b\n",
-            "111: tbnz {tok:w}, #5, 116f\ntbnz {tok:w}, #11, 454f\n",
+            "111: tbnz {tok:w}, #7, 876f\ntbnz {tok:w}, #5, 116f\ntbnz {tok:w}, #11, 454f\n",
             "tbnz {tok:w}, #9, 310f\ntbnz {tok:w}, #8, 457f\n",
             // Returns fall through to their own dispatch site. A register
             // or memory transfer reaches 365 with a freshly read target.
@@ -401,6 +404,7 @@ macro_rules! follow {
             "eor {tmp:w}, {tmp:w}, {tok:w}, lsr #6\ntbnz {tmp:w}, #0, 107b\nb 108b\n",
             branches::inherited!(),
             branches::logical!(),
+            branches::result_branch!(),
             "119:"
         )
     };

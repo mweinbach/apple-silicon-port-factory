@@ -278,7 +278,7 @@ fn scalar_transfer_requires_a_matching_single_jump_marker() {
 
 #[test]
 fn scalar_transfer_checks_the_incoming_flag_producer_before_using_it() {
-    for single in [true, false] {
+    for (single, set) in [(true, false), (false, false), (false, true)] {
         for form in 0..=7 {
             let head = guest(|a| {
                 let mut via = a.create_label();
@@ -306,6 +306,9 @@ fn scalar_transfer_checks_the_incoming_flag_producer_before_using_it() {
                     a.mov(eax, 0).unwrap();
                     a.mov(edx, 1).unwrap();
                 }
+                if set {
+                    a.setbe(r11b).unwrap();
+                }
                 a.jbe(yes).unwrap();
                 a.mov(r9d, 1).unwrap();
                 a.jmp(r10).unwrap();
@@ -328,6 +331,15 @@ fn scalar_transfer_checks_the_incoming_flag_producer_before_using_it() {
                 cpu.gpr[10] = 0x1234;
                 compare_cuts(&mut bc, ips, epoch, &cpu, &mut [], 10);
                 let p = unsafe { scalar::run_chain(&mut cpu, &bc, start, epoch, 10) };
+                if set {
+                    if form > 2 {
+                        // No full comparison reached SETcc. Retire only
+                        // the two moves and leave the consumer for FastOp.
+                        assert_eq!((p.chains, p.done, cpu.gpr[11]), (1, 2, 0));
+                        continue;
+                    }
+                    assert_eq!(cpu.gpr[11], u64::from(cpu.cf || cpu.zf));
+                }
                 assert_eq!(p.chains, 2);
                 assert_eq!(
                     p.table_chains,

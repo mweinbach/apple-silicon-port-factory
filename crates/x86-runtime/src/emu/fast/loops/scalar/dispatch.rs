@@ -483,11 +483,11 @@ pub(super) unsafe fn run(
             ".p2align 14",
             "3:",
             alu!("w", rr!(), put_integer!()), unary!("w", put_integer!(), "", ""),
-            binary!("x", "add", rr!(), put!()),
-            binary!("x", "sub", rr!(), put!()),
+            binary!("x", "add", concat!("tbnz {tok:w}, #7, 830f\n", rr!()), put!()),
+            binary!("x", "sub", concat!("tbnz {tok:w}, #7, 831f\n", rr!()), put!()),
             binary!("x", "and", concat!("tbnz {tok:w}, #7, 450f\n", rr!()), put!()),
             binary!("x", "orr", concat!("tbnz {tok:w}, #7, 451f\n", rr!()), put!()),
-            binary!("x", "eor", rr!(), put!()),
+            binary!("x", "eor", concat!("tbnz {tok:w}, #7, 832f\n", rr!()), put!()),
             unary!("x", put!(), "tbnz {tok:w}, #7, 70f", "tbnz {tok:w}, #7, 71f"),
             alu!("w", ri!(), put_integer!()), row!("ldr {v:w}, [{op}, #16]", put_integer!()),
             binary!("x", "add", concat!("tbnz {tok:w}, #7, 470f\n", ri!()), put!()),
@@ -608,6 +608,13 @@ pub(super) unsafe fn run(
             "124:", put!(),
             "add {op}, {op}, #32", "subs {left}, {left}, #1", "b.eq 9f",
             select!(),
+            // Read the live dword before replacing a previous comparison.
+            // Source zero is [disp],imm. Source one is reg,[disp].
+            "832: ldr {addr}, [{op}, #8]", guard!(range), ordered_load!(checked, 3, "", "{v:w}"),
+            "cbnz {s:w}, 833f", ri!(), "mov {pa}, {v}", "b 834f",
+            "833: ldr {pa}, [{regs}, {d}, lsl #3]", "mov {pb}, {v}",
+            "834: mov {pending}, {op}", "ldrh {tok:w}, [{stream}], #2",
+            "add {op}, {op}, #32", "subs {left}, {left}, #1", "b.eq 117f", select!(ready),
             // BT updates just CF. Keep any other overrides and the
             // previous full producer, including across a failed guard.
             "135: ldr {v}, [{regs}, {s}, lsl #3]", "b 137f",
@@ -641,6 +648,15 @@ pub(super) unsafe fn run(
             streams::lookup_shift!(),
             streams::refill!(),
             streams::table_emit!(),
+            // Narrow logical operations preserve the high GPR bits. Save
+            // both original inputs for flags before the shared low write.
+            "831:", guard!(), "ldrb {tmp:w}, [{op}, #26]", "tbnz {tmp:w}, #4, 835f",
+            "ldarb {pb:w}, [{addr}]", "b 836f",
+            "835:", ordered_load!(checked, 1, "h", "{pb:w}"),
+            "836: ldr {pa}, [{regs}, {d}, lsl #3]", "mov {pending}, {op}",
+            "ldrb {tmp:w}, [{op}, #31]", "and {tmp:w}, {tmp:w}, #63", "cmp {tmp:w}, #3",
+            "orr {v}, {pa}, {pb}", "b.eq 40f", "eor {v}, {pa}, {pb}", "b.hi 40f",
+            "and {v}, {pa}, {pb}", "b 40f",
             // Load the addressed width before changing any part of the GPR.
             "390:", guard!(), "ldrb {tmp:w}, [{op}, #26]", "tbnz {tmp:w}, #4, 391f",
             "ldarb {v:w}, [{addr}]", "b 40f",
@@ -818,6 +834,7 @@ pub(super) unsafe fn run(
             // SETcc and CMOV use the same truth table. The source nibble
             // is cc - 1. A false 32-bit CMOV still zero-extends its
             // destination. A false 64-bit CMOV leaves the width untouched.
+            "830:", branches::require_compare!(9),
             "89:", compare_cc!(), "mrs {tmp}, nzcv",
             "ldrh {v:w}, [{conditions}, {s}, lsl #1]", "lsr {tmp}, {tmp}, #28",
             "lsr {v:w}, {v:w}, {tmp:w}", "and {v:w}, {v:w}, #1",

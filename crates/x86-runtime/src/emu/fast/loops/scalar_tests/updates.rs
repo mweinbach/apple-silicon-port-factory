@@ -169,3 +169,79 @@ fn scalar_increment_stops_unproved_consumers_and_special_addresses() {
         }
     }
 }
+
+#[test]
+fn scalar_narrow_logic_keeps_upper_bits_and_observes_live_indexed_memory() {
+    let mut words = [0u64; 6];
+    for op in [A_OR, A_XOR, A_AND] {
+        for w in [8, 16] {
+            let mut ops = assemble(|a| {
+                a.cmp(rax, rdx).unwrap();
+                a.or(r9w, word_ptr(rsi + rdi * 4 - 4)).unwrap();
+                a.jmp(r10).unwrap();
+            });
+            ops[1].x = (2 << 6) | op;
+            ops[1].w = w;
+            for track in [1, 0] {
+                let mut cpu = input();
+                cpu.jx.lb_on = track;
+                cpu.gpr[9] = 0xcdef_0123_4567_80ff;
+                cpu.gpr[7] = 1;
+                for skew in 0..32 {
+                    cpu.gpr[6] = words.as_mut_ptr() as u64 + skew;
+                    words.fill(0xf2a4_0c3b_8571_99e7);
+                    check(&ops, &cpu, 2, &mut words);
+                }
+                cpu.gpr[6] = 0;
+                check(&ops, &cpu, 1, &mut words);
+            }
+            for flag in [B_ADDR32, B_GS] {
+                let mut bad = ops.clone();
+                bad[1].base |= flag;
+                assert!(scalar::prepare(&bad, &mut Box::default(), 0, bad.len()).is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn scalar_resolved_dword_tests_load_the_current_operand_before_changing_flags() {
+    let mut words = [0u64; 5];
+    let mut cpu = input();
+    cpu.gpr[9] = 0xaaaa_ffff_8000_0001;
+    for kind in [K_ALU_MI, K_ALU_RM, K_CMPJ_RM] {
+        for x in [A_CMP, A_TEST] {
+            let mut ops = assemble(|a| {
+                a.cmp(rax, rdx).unwrap();
+                a.cmp(r9d, dword_ptr(rsi)).unwrap();
+                a.je(BASE).unwrap();
+            });
+            ops[1] = FastOp {
+                kind,
+                x,
+                w: 32,
+                r0: 9,
+                base: RNONE,
+                index: RNONE,
+                imm: 0x8000_0001,
+                ..ops[1]
+            };
+            for skew in 0..16 {
+                ops[1].disp = words.as_mut_ptr() as i64 + skew;
+                for value in [0, 1, 0x8000_0001, u64::MAX] {
+                    words.fill(value);
+                    check(&ops, &cpu, 2, &mut words);
+                }
+            }
+            for disp in [0, 0xffff, 1 << 48, -1] {
+                ops[1].disp = disp;
+                check(&ops, &cpu, 1, &mut words);
+            }
+            for (base, index) in [(RNONE | B_GS, RNONE), (RNONE | B_ADDR32, RNONE), (RNONE, 0)] {
+                ops[1].base = base;
+                ops[1].index = index;
+                assert!(scalar::prepare(&ops, &mut Box::default(), 0, ops.len()).is_none());
+            }
+        }
+    }
+}

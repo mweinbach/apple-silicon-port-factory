@@ -437,3 +437,71 @@ fn scalar_double_read_retires_only_the_completed_load_on_a_guard_exit() {
         }
     }
 }
+
+#[test]
+fn scalar_result_branches_use_the_shift_or_increment_that_supplied_the_flags() {
+    for form in 0..5 {
+        let head = guest(|a| {
+            let mut yes = a.create_label();
+            match form {
+                0 => a.inc(r8),
+                1 => a.dec(r8),
+                2 => a.inc(qword_ptr(rsi)),
+                3 => a.dec(qword_ptr(rsi)),
+                _ => a.shl(r8, 1),
+            }
+            .unwrap();
+            // The store or register move supersedes the result, but
+            // INC/DEC's saved operand must still determine the branch.
+            match form {
+                0 | 1 => a.mov(r8d, 0).unwrap(),
+                2 | 3 => a.mov(qword_ptr(rsi), rdx).unwrap(),
+                _ => {}
+            }
+            a.je(yes).unwrap();
+            a.mov(r9d, 1).unwrap();
+            a.jmp(r10).unwrap();
+            a.set_label(&mut yes).unwrap();
+            a.mov(r9d, 2).unwrap();
+            a.jmp(r10).unwrap();
+        });
+        let (mut bc, ips, epoch) = stamp::<3>(head);
+        let start = BlockCache::slot(head);
+        let off = bc.index[start].off as usize;
+        let len = bc.index[start].len as usize;
+        let mut words = [0u64; 2];
+        let data = unsafe { core::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), 16) };
+        let mut cpu = Cpu::new_zeroed();
+        cpu.jx.lb_on = 0;
+        cpu.rip = head;
+        cpu.gpr[6] = data.as_mut_ptr() as u64;
+        cpu.gpr[10] = 0x1234;
+        for width in [8, 16, 32, 64] {
+            if form == 4 && width < 32 {
+                continue;
+            }
+            bc.ops[off].w = width;
+            for cc in [5, 6, 9, 10] {
+                bc.ops[off + len - 1].x = cc;
+                let stamp = scalar::prepare(&bc.ops, &mut bc.arm_tokens, off, len).unwrap();
+                (bc.index[start].burst_tag, bc.index[start].burst_data) = stamp;
+                let sign = 1u64 << (width - 1);
+                let mut arms = 0;
+                for value in [0, 1, sign - 1, sign, sign + 1, u64::MAX] {
+                    cpu.cf = value & 1 != 0;
+                    cpu.gpr[8] = value;
+                    data[..8].copy_from_slice(&value.to_le_bytes());
+                    compare_cuts(&mut bc, ips, epoch, &cpu, data, 7);
+                    let mut run = cpu.clone();
+                    let p = unsafe { scalar::run_chain(&mut run, &bc, start, epoch, 7) };
+                    assert_eq!(p.table_chains, 1);
+                    arms |= run.gpr[9];
+                    if form != 4 {
+                        assert_eq!(run.cf, cpu.cf);
+                    }
+                }
+                assert_eq!(arms, 3, "form={form} width={width} cc={cc}");
+            }
+        }
+    }
+}
