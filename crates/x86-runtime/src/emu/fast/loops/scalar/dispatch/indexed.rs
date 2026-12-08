@@ -39,13 +39,15 @@ macro_rules! forward_pointer {
 // A miss still resumes at MOVSXD with the original comparison flags.
 // Bit 39 selects a leading store of the still-live byte pointer. It must
 // commit that store before reading a possibly aliasing table entry.
+// For a trailing store, bit 3 of the cached source nibble says the
+// same pointer is live in target. Keep it in v across the slot read.
 macro_rules! forward_index {
     () => {
         concat!(
             "tbz {v}, #38, 629f\nubfx {d:w}, {tok:w}, #8, #4\nubfx {s:w}, {tok:w}, #12, #4\n",
             "ldr {addr}, [{op}, #8]\nstr {addr}, [{regs}, {d}, lsl #3]\n",
             "add {op}, {op}, #32\nsub {left}, {left}, #1\n",
-            "add {target}, {addr}, {pa}, lsl #2\nb 360f\n",
+            "mov {v}, {target}\nadd {target}, {addr}, {pa}, lsl #2\nb 360f\n",
             "629: tbz {v}, #39, 722f\nubfx {s:w}, {tok:w}, #12, #4\n",
             guard!(base),
             "mov {v}, {target}\nb 723f\n722:\n"
@@ -155,7 +157,8 @@ macro_rules! specialize {
             "tbz {tmp}, #61, 366f\ncmp {tok:w}, #3\nb.lo 366f\n",
             "ldurb {target:w}, [{op}, #-5]\nldrb {v:w}, [{s}, #62]\ncmp {target:w}, {v:w}\n",
             "b.ne 366f\norr {tmp}, {tmp}, #0x4000000000000000\n",
-            "orr {tmp}, {tmp}, #0x4000000000\nb 366f\n",
+            "orr {tmp}, {tmp}, #0x4000000000\ntbz {tmp}, #60, 366f\n",
+            "cmp {tok:w}, #4\nb.hs 720f\nb 366f\n",
             // Also admit one leading MOV r32,r32 or qword store. The
             // original marker still proves the entire table suffix.
             "501: cmp {tok:w}, #4\nb.lo 366f\ncmp {target:w}, #105\n",
@@ -163,19 +166,27 @@ macro_rules! specialize {
             "tbz {v:w}, #13, 366f\nand {v:w}, {v:w}, #255\ncmp {v:w}, #{relative_lea}\nb.ne 366f\n",
             "ldrb {v:w}, [{s}, #94]\ncmp {target:w}, #5\nb.eq 502f\n",
             "ldurb {target:w}, [{op}, #-5]\ncmp {v:w}, {target:w}\nb.ne 366f\n",
-            // The source must also own a count/load/compare suffix.
-            // Its counter cannot be the base (proved by count_byte).
-            // Reject a load overwriting the base or a different spill.
-            "ldrb {v:w}, [{current}, #12]\ncmp {v:w}, #4\nb.lo 721f\n",
+            "mov {v:w}, #{after_store}\nbfi {tmp}, {v}, #48, #8\n",
+            // A leading or trailing store can reuse the count/load/CMP
+            // pointer. The counter did not change the base (count_byte).
+            // Check that the byte load did not change it either.
+            "720: ldrb {v:w}, [{current}, #12]\ncmp {v:w}, #4\nb.lo 366f\n",
             "sub {v}, {stream}, {tmp:w}, sxtw\n",
-            "ldurb {v:w}, [{v}, #-6]\ncmp {v:w}, #{count_byte}\nb.ne 721f\n",
-            "ldurb {v:w}, [{op}, #-35]\ncmp {v:w}, {target:w}\nb.eq 721f\n",
-            "ubfx {target}, {tmp}, #56, #4\ncmp {target:w}, {v:w}\nb.ne 721f\n",
-            "orr {tmp}, {tmp}, #0x8000000000\n",
-            "721: mov {v:w}, #{after_store}\nb 503f\n",
+            "ldurb {v:w}, [{v}, #-6]\ncmp {v:w}, #{count_byte}\nb.ne 366f\n",
+            "ldurb {v:w}, [{op}, #-35]\ncmp {v:w}, {target:w}\nb.eq 366f\n",
+            "tbnz {tmp}, #38, 721f\n",
+            "ubfx {target}, {tmp}, #56, #4\ncmp {target:w}, {v:w}\nb.ne 366f\n",
+            "orr {tmp}, {tmp}, #0x8000000000\nb 366f\n",
+            // The trailing store must read that base after LEA and ADD.
+            // Neither destination may have replaced the pointer. Set
+            // source bit 3 only on this direct edge's cached LEA token.
+            "721: ldrb {target:w}, [{s}, #124]\ncmp {v:w}, {target:w}\nb.ne 366f\n",
+            "ldrb {target:w}, [{s}, #27]\ncmp {v:w}, {target:w}\nb.eq 366f\n",
+            "ldrb {target:w}, [{s}, #59]\ncmp {v:w}, {target:w}\nb.eq 366f\n",
+            "orr {tmp}, {tmp}, #0x8000000000000000\nb 366f\n",
             "502: ldrb {target:w}, [{s}, #27]\ncmp {v:w}, {target:w}\nb.ne 366f\n",
             "ldurb {target:w}, [{op}, #-5]\nldrb {v:w}, [{s}, #28]\ncmp {v:w}, {target:w}\nb.ne 366f\n",
-            "mov {v:w}, #{from_copy}\n503: bfi {tmp}, {v}, #48, #8\nb 366f\n",
+            "mov {v:w}, #{from_copy}\nbfi {tmp}, {v}, #48, #8\nb 366f\n",
             // ADD r64,imm / JMP can supply the incoming byte pointer
             // from its two live flag operands. Never forward a narrow ADD.
             "504: ldrb {v:w}, [{op}, #24]\ncmp {v:w}, #{jump_op}\nb.ne 366f\n",

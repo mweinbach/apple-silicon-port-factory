@@ -58,17 +58,51 @@ macro_rules! call_if_needed {
 }
 pub(super) use call_if_needed;
 
-// A table jump, a return and a register or memory transfer all use the
-// same destination proof. Emit a separate BR at each site so these
-// unrelated target distributions do not share one host branch. A miss
-// goes to full validation with the already consumed target intact.
-macro_rules! lookup {
-    ($($work:expr_2021)?) => {
+// The slot address is ready before the displacement. Use it to start
+// fetching a candidate in parallel with the guest read. Drop the two
+// alignment bits so adjacent dwords can use adjacent records. An
+// unaligned slot still has its full, unmodified guest address in target.
+// The optional spill must preserve memo, key and tok.
+macro_rules! probe_slot {
+    () => {
         concat!(
+            "eor {memo}, {target}, {target}, lsr #12\nubfx {memo}, {memo}, #2, #{edge_width}\n",
+            "add {memo}, {bank}, {memo}, lsl #4\ncbz {bank}, 369f\n",
+            "ldp {key}, {tok}, [{memo}]\n369:\n"
+        )
+    };
+}
+
+// All indirect transfers check the same generation and full live IP.
+// Only the choice of record differs. A changed displacement or collision
+// goes to ordinary validation with the already consumed target intact.
+// Emit a separate BR for the table, RET and CALL/JMP distributions.
+macro_rules! lookup {
+    (relative) => {
+        self::indirect::lookup!("{s}", "mov {v}, {tok}\nmov {tmp}, {key}\n", "", "")
+    };
+    ($commit:expr_2021) => {
+        self::indirect::lookup!(
+            "{tmp}",
+            "",
+            concat!(
+                "eor {tmp}, {target}, {target}, lsr #12\nubfx {tmp}, {tmp}, #0, #{edge_width}\n",
+                "add {memo}, {bank}, {tmp}, lsl #4\nldp {tmp}, {v}, [{memo}]\n"
+            ),
+            $commit
+        )
+    };
+    ($scratch:literal, $early:literal, $late:expr_2021, $commit:expr_2021) => {
+        concat!(
+            $early,
             "orr {key}, {generation}, #0x100000000\ncbz {bank}, 314f\n",
-            "lsr {tmp}, {target}, #48\ncbnz {tmp}, 314f\norr {key}, {target}, {key}, lsl #16\n",
-            "eor {tmp}, {target}, {target}, lsr #12\nubfx {tmp}, {tmp}, #0, #{edge_width}\n",
-            "add {memo}, {bank}, {tmp}, lsl #4\nldp {tmp}, {v}, [{memo}]\n",
+            "lsr ",
+            $scratch,
+            ", {target}, #48\ncbnz ",
+            $scratch,
+            ", 314f\n",
+            "orr {key}, {target}, {key}, lsl #16\n",
+            $late,
             "cmp {tmp}, {key}\nb.ne 315f\n",
             "ldrb {d:w}, [{current}, #12]\nubfx {tok}, {v}, #40, #5\n",
             "sub {d:w}, {budget:w}, {d:w}\ncmp {d:w}, {tok:w}\nb.ls 119f\n",
@@ -76,7 +110,7 @@ macro_rules! lookup {
             "ubfx {tmp}, {v}, #21, #18\nadd {addr}, {addr}, {tmp}, lsl #5\n",
             "and {tmp}, {v}, #0xfffff\nadd {s}, {s}, {tmp}, lsl #5\n",
             "add {stream}, {stream}, {tmp}, lsl #1\n",
-            $($work,)?
+            $commit,
             "mov {op}, {s}\nmov {left}, {tok}\nmov {current}, {addr}\n",
             "mov {budget:w}, {d:w}\nadd {links:w}, {links:w}, #1\n",
             "add {stream}, {stream}, #2\nlsr {tok}, {v}, #48\n",
@@ -96,4 +130,4 @@ macro_rules! pop_return {
         )
     };
 }
-pub(super) use {lookup, pop_return, read_target};
+pub(super) use {lookup, pop_return, probe_slot, read_target};

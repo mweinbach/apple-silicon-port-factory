@@ -762,34 +762,40 @@ pub(super) unsafe fn run(
             // Retire the LEA before the range check. When a direct link
             // proved the predecessor compared this exact index register,
             // its full value is still live in pa. The table stays mutable.
-            "83: str {addr}, [{regs}, {d}, lsl #3]",
+            // Only forward_index! supplies a live pointer for a later
+            // spill. A regular dispatch may reuse the index alone.
+            "83: and {s:w}, {s:w}, #7", "str {addr}, [{regs}, {d}, lsl #3]",
             "add {op}, {op}, #32", "sub {left}, {left}, #1",
             "add {target}, {addr}, {pa}, lsl #2", "tbnz {s:w}, #2, 360f",
             "ldrb {v:w}, [{op}, #30]", "and {v:w}, {v:w}, #15",
             "ldr {v}, [{regs}, {v}, lsl #3]",
             "add {target}, {addr}, {v}, lsl #2",
             "360: sub {tmp}, {target}, #16, lsl #12", "cmp {tmp}, {limit}", "b.hi 9f",
+            self::indirect::probe_slot!(),
             "tst {target}, #3", "b.ne 84f",
             "ldar {pa:w}, [{target}]", "b 85f",
             "84: ldr {pa:w}, [{target}]", "dmb ishld",
             "85: sxtw {pa}, {pa:w}", "mov {pb}, {addr}",
             "ldrb {d:w}, [{op}, #27]", "and {d:w}, {d:w}, #15",
-            "add {pending}, {op}, #32", "add {v}, {pa}, {pb}", put!(),
+            "add {pending}, {op}, #32", "add {target}, {pa}, {pb}", "str {target}, [{regs}, {d}, lsl #3]",
             "add {stream}, {stream}, #4", "add {op}, {op}, #64",
             "subs {left}, {left}, #2", "tbnz {s:w}, #1, 361f", "b.eq 9f",
             select!(),
             // The ADD has retired. A failed spill must leave that result
             // and its flags visible and resume at the unexecuted MOV.
-            "361: mov {target}, {v}", "tbz {s:w}, #0, 362f",
-            "ldrh {tok:w}, [{stream}]", "ubfx {s:w}, {tok:w}, #12, #4",
-            "ubfx {d:w}, {tok:w}, #8, #4", guard!(base),
-            "ldr {v}, [{regs}, {d}, lsl #3]", "tst {addr}, #7", "b.ne 363f",
+            // A proved store source is still in v. Always form the
+            // address from the register file after publishing the ADD.
+            "361: tbz {s:w}, #0, 362f", "tbnz {s:w}, #3, 367f",
+            "ldrh {tmp:w}, [{stream}]", "ubfx {s:w}, {tmp:w}, #12, #4",
+            "ubfx {d:w}, {tmp:w}, #8, #4", "ldr {v}, [{regs}, {d}, lsl #3]", "b 368f",
+            "367: ldrb {s:w}, [{op}, #29]", "and {s:w}, {s:w}, #15",
+            "368:", guard!(base), "tst {addr}, #7", "b.ne 363f",
             "stlr {v}, [{addr}]", "b 364f",
             "363: dmb ish", "str {v}, [{addr}]",
             "364: add {op}, {op}, #32", "mov {left}, xzr",
             // The relative table already resolved the destination. This
             // jump has no return-slot access or stack update.
-            "362: cbz {graph}, 119f", self::indirect::lookup!(),
+            "362: cbz {graph}, 119f", self::indirect::lookup!(relative),
             // DIV r32 uses the full EDX:EAX dividend. The quotient fits
             // iff EDX < divisor, which excludes zero too. DIV r64 needs
             // a zero high half for UDIV. On any miss leave both implicit

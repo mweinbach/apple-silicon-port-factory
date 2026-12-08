@@ -9,9 +9,9 @@
 //! Only the link validator publishes a proof. Keys name no host code.
 //!
 //! Decoding, epoch changes, index resets and plan publication invalidate
-//! both kinds of proof. Indirect branches always resolve the current
-//! target first, even for a hit. Only the direct form may specialize a
-//! selector for the predecessor's live registers.
+//! both kinds of proof. Relative tables can probe by slot address early,
+//! but every indirect hit still requires the actual guest target. Only
+//! direct edges may specialize a selector for live predecessor registers.
 use super::*;
 use core::cell::Cell;
 
@@ -85,10 +85,20 @@ impl Edges {
 
     #[cfg(test)]
     pub(in crate::emu) fn indirect_token(&self, ip: u64) -> Option<u16> {
+        self.indirect_at(ip ^ (ip >> 12), ip)
+    }
+
+    #[cfg(test)]
+    pub(in crate::emu) fn relative_token(&self, address: u64, ip: u64) -> Option<u16> {
+        self.indirect_at((address ^ (address >> 12)) >> 2, ip)
+    }
+
+    #[cfg(test)]
+    fn indirect_at(&self, hash: u64, ip: u64) -> Option<u16> {
         if self.generation == 0 || ip >> 48 != 0 {
             return None;
         }
-        let slot = (ip ^ (ip >> 12)) as usize & (2 * PAIRS - 1);
+        let slot = hash as usize & (2 * PAIRS - 1);
         let [key, data] = self.rows[slot].get();
         (key == (u64::from(self.generation) << 49) | (1 << 48) | ip).then_some((data >> 48) as u16)
     }

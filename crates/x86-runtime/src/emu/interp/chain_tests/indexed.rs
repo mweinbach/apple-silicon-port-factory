@@ -329,3 +329,115 @@ fn scalar_pointer_advance_reaches_a_checked_table_without_caching_guest_memory()
         assert_eq!((cpu.rflags(), cpu.pfv), flags);
     }
 }
+
+#[test]
+fn scalar_trailing_spill_reuses_only_a_live_pointer_and_rechecks_the_slot() {
+    for (pointer, stored, live) in [
+        (rsi, rsi, true),
+        (rsi, r11, false), // different store source
+        (rcx, rcx, false), // LEA replaced the pointer
+        (rax, rax, false), // MOVSXD and ADD replaced it
+        (r13, r13, false), // the byte load replaced it
+    ] {
+        let head = guest(|a| {
+            let mut other = a.create_label();
+            a.inc(rbx).unwrap();
+            a.movzx(r13d, byte_ptr(pointer + 1)).unwrap();
+            a.cmp(r13, 1).unwrap();
+            a.ja(other).unwrap();
+            a.lea(rcx, qword_ptr(rdx)).unwrap();
+            a.movsxd(rax, dword_ptr(rcx + r13 * 4)).unwrap();
+            a.add(rax, rcx).unwrap();
+            a.mov(qword_ptr(rdi + 3), stored).unwrap();
+            a.jmp(rax).unwrap();
+            a.mov(r9d, 1).unwrap();
+            a.jmp(r10).unwrap();
+            a.set_label(&mut other).unwrap();
+            a.mov(r9d, 2).unwrap();
+            a.jmp(r10).unwrap();
+        });
+        let (mut bc, ips, epoch) = stamp::<4>(head);
+        let slots = ips.map(BlockCache::slot);
+        let [start, table, ..] = slots;
+        let off = bc.index[table].off as usize;
+        let branch = bc.index[start].off as usize + 3;
+        let mut data = [0u8; 48];
+        let mut cpu = Cpu::new_zeroed();
+        cpu.rip = head;
+        cpu.gpr[7] = data.as_mut_ptr() as u64;
+        cpu.gpr[10] = 0x1234;
+        cpu.gpr[11] = u64::MAX;
+        cpu.jx.lb_on = 0;
+        for base in [head + 1024, head + 1037] {
+            // As with an actual RIP-relative LEA, the resolved address
+            // is fixed for this graph, but the displacement is mutable.
+            bc.ops[off].base = fast::RNONE;
+            bc.ops[off].disp = base as i64;
+            let stamp = scalar::prepare(&bc.ops, &mut bc.arm_tokens, off, 5).unwrap();
+            (bc.index[table].burst_tag, bc.index[table].burst_data) = stamp;
+            let shared = bc.arm_tokens[off];
+            assert_eq!(shared >> 12, 3);
+            bc.scalar_edges.publish(stamp.0);
+            let slot = base + 4;
+            for (pos, dest) in [(16, 2), (24, 2), (32, 3), (16, 2)] {
+                let source = cpu.gpr[7] + pos;
+                for reg in [0, 1, 6, 13] {
+                    cpu.gpr[reg] = source;
+                }
+                data[pos as usize + 1] = 1;
+                let displacement = ips[dest].wrapping_sub(base);
+                unsafe { core::ptr::write_unaligned(slot as *mut i32, displacement as i32) };
+                // A budget cut before the indirect jump isolates the
+                // direct proof, even if the two bank records collide.
+                let mut cut = cpu.clone();
+                let p = unsafe { scalar::run_chain(&mut cut, &bc, start, epoch, 9) };
+                assert_eq!((p.slot, p.steps, p.done), (table, 8, 4));
+                assert_eq!(
+                    bc.scalar_edges.first_token(&bc.ops[branch], false),
+                    Some(shared | if live { 0xc000 } else { 0x4000 })
+                );
+                let mut run = cpu.clone();
+                let p = unsafe { scalar::run_chain(&mut run, &bc, start, epoch, 12) };
+                assert_eq!((p.slot, p.table_chains), (slots[dest], 2));
+                assert_eq!((run.gpr[0], run.gpr[9]), (ips[dest], dest as u64 - 1));
+                let expected = bc.arm_tokens[bc.index[slots[dest]].off as usize];
+                assert_eq!(
+                    bc.scalar_edges.relative_token(slot, ips[dest]),
+                    Some(expected)
+                );
+                assert_eq!(bc.scalar_edges.relative_token(slot, ips[5 - dest]), None);
+                assert_eq!(bc.arm_tokens[off], shared);
+                if live {
+                    assert_eq!(&data[3..11], &source.to_le_bytes());
+                }
+                let mut bad = cpu.clone();
+                bad.gpr[7] = 0;
+                let p = unsafe { scalar::run_chain(&mut bad, &bc, start, epoch, 12) };
+                assert_eq!(
+                    (p.slot, p.steps, p.done, bad.gpr[0]),
+                    (table, 7, 3, ips[dest])
+                );
+                let mut flags = cpu.clone();
+                flags.update_flags_add(displacement, base, 64);
+                assert_eq!((bad.rflags(), bad.pfv), (flags.rflags(), flags.pfv));
+            }
+            for track in [1, 0] {
+                cpu.jx.lb_on = track;
+                compare_cuts(&mut bc, ips, epoch, &cpu, &mut data, 12);
+            }
+            // Store over the just-read entry. This transfer observes the
+            // old displacement. The next visit must see the new bytes.
+            cpu.gpr[7] = slot - 3;
+            let mut alias = cpu.clone();
+            let p = unsafe { scalar::run_chain(&mut alias, &bc, start, epoch, 12) };
+            assert_eq!(p.slot, slots[2]);
+            let actual = unsafe { core::ptr::read_unaligned(slot as *const i32) };
+            let mut next = cpu.clone();
+            unsafe { scalar::run_chain(&mut next, &bc, start, epoch, 12) };
+            assert_eq!(next.gpr[0], base.wrapping_add_signed(i64::from(actual)));
+            bc.scalar_edges.invalidate();
+            assert_eq!(bc.scalar_edges.relative_token(slot, ips[2]), None);
+            cpu.gpr[7] = data.as_mut_ptr() as u64;
+        }
+    }
+}

@@ -27,7 +27,8 @@ pub(super) fn relative_jump(ops: &[FastOp], rows: &mut [u16], jump: &FastOp) {
         && ops[i + 1].index != ops[i].r0
     {
         // Source bit 1 marks the terminal form. Bit 0 now means spill.
-        // Only the direct edge cache can set bit 2 (live compare input).
+        // Direct links alone may set bits 2 (live compare input)
+        // and 3 (live source for the trailing store).
         rows[i] = (rows[i] & 0x0fff) | ((2 + u16::from(spill)) << 12);
     }
 }
