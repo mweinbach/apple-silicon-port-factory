@@ -16,10 +16,10 @@ macro_rules! read_target {
             // Register CALL reads its target before the push.
             "and {tmp}, {tok}, #15\n",
             "ldr {target}, [{regs}, {tmp}, lsl #3]\nb 365f\n",
-            // Require the same budget as run_chain before consuming a
-            // memory operand. The pointer may alias the CALL's return slot.
-            "310: ldrb {tmp:w}, [{current}, #12]\nadd {tmp:w}, {tmp:w}, #1\n",
-            "cmp {budget:w}, {tmp:w}\nb.ls 119f\ntbz {tok:w}, #10, 311f\n",
+            // As in run_chain, require two more steps beyond the
+            // reserved transfer before reading memory. The pointer
+            // may alias the CALL's return slot.
+            "310: cmp {budget:w}, #1\nb.ls 119f\ntbz {tok:w}, #10, 311f\n",
             "ldr {addr}, [{regs}, #32]\nsub {addr}, {addr}, #8\n",
             "sub {tmp}, {addr}, #16, lsl #12\ncmp {tmp}, {limit}\nb.hi 119f\n",
             "311: tbnz {tok:w}, #8, 319f\nand {s}, {tok}, #15\n",
@@ -31,8 +31,7 @@ macro_rules! read_target {
             // A completed POP span can enter at 316 with RSP live.
             // The return slot itself still needs its own range check.
             "305: ldr {addr}, [{regs}, #32]\n",
-            "316: ldrb {tmp:w}, [{current}, #12]\nadd {tmp:w}, {tmp:w}, #1\n",
-            "cmp {budget:w}, {tmp:w}\nb.ls 119f\n",
+            "316: cmp {budget:w}, #1\nb.ls 119f\n",
             guard!(transfer),
             ordered_load!(checked, 7, "", "{target}"),
             "mov {left}, {addr}\n"
@@ -104,15 +103,15 @@ macro_rules! lookup {
             "orr {key}, {target}, {key}, lsl #16\n",
             $late,
             "cmp {tmp}, {key}\nb.ne 315f\n",
-            "ldrb {d:w}, [{current}, #12]\nubfx {tok}, {v}, #40, #5\n",
-            "sub {d:w}, {budget:w}, {d:w}\ncmp {d:w}, {tok:w}\nb.ls 119f\n",
+            "ubfx {tok}, {v}, #40, #5\n",
+            "subs {d:w}, {budget:w}, {tok:w}\nb.ls 119f\n",
             "ldp {addr}, {s}, [{graph}]\nldr {stream}, [{graph}, #16]\n",
             "ubfx {tmp}, {v}, #21, #18\nadd {addr}, {addr}, {tmp}, lsl #5\n",
             "and {tmp}, {v}, #0xfffff\nadd {s}, {s}, {tmp}, lsl #5\n",
             "add {stream}, {stream}, {tmp}, lsl #1\n",
             $commit,
             "mov {op}, {s}\nmov {left}, {tok}\nmov {current}, {addr}\n",
-            "mov {budget:w}, {d:w}\nadd {links:w}, {links:w}, #1\n",
+            "sub {budget:w}, {d:w}, #1\nadd {links:w}, {links:w}, #1\n",
             "add {stream}, {stream}, #2\nlsr {tok}, {v}, #48\n",
             select!(ready),
             "314: mov {memo}, xzr\n315: ldr {tmp}, [{graph}, #40]\nmul {tmp}, {tmp}, {target}\n",

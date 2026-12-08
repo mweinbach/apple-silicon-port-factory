@@ -480,7 +480,8 @@ use predicates::{indexed_row, memory_row, predicate_row};
 /// graph and cursor must describe the same live, immutable decode arena
 /// throughout this call, with a current stamp and width tracking off.
 /// Every admitted successor owns its own encoded rows and following
-/// token. Only scratch registers may change on a declined transfer.
+/// token. The cursor excludes the initial prefix and one more step.
+/// Only scratch registers may change on a declined transfer.
 // Keep the aligned table in its own function. Inlining it into the
 // chain loop can put a compiler-generated test-bit branch more than
 // 32 KiB from its target, depending on the Rust control flow around it.
@@ -837,11 +838,12 @@ pub(super) unsafe fn run(
             "152:", put!(),
             "153: add {op}, {op}, #32", "subs {left}, {left}, #1", "b.eq 9f",
             select!(),
-            // A single branch has no prefix to retire. The op pointer
-            // and the live flag operands still name the original state.
-            "450: mov {left}, xzr", "cbz {d:w}, 107f", "cbz {graph}, 119f",
+            // A single transfer uses a synthetic length of one during
+            // admission. Return that step on both cold and cached hits.
+            // The actual transfer is still reserved, with no prefix.
+            "450: add {budget:w}, {budget:w}, #1", "mov {left}, xzr", "cbz {d:w}, 107f", "cbz {graph}, 119f",
             "cmp {d:w}, #1", "b.eq 303f", "b 305f",
-            "451: mov {left}, xzr", "mov {s}, {d}", "b 455f",
+            "451: add {budget:w}, {budget:w}, #1", "mov {left}, xzr", "mov {s}, {d}", "b 455f",
             "9:",
             links::follow!(),
             step = in(reg) core::ptr::addr_of_mut!(flags.increment),

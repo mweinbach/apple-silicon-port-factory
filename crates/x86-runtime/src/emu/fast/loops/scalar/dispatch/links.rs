@@ -182,6 +182,7 @@ impl Graph {
 #[derive(Default)]
 pub(in super::super) struct Cursor {
     pub entry: *const BlkEntry,
+    /// Remaining steps after this entry's prefix and one more instruction.
     pub budget: u32,
     pub links: u32,
     /// A consumed memory operand whose successor failed a later check.
@@ -250,7 +251,7 @@ macro_rules! fetch {
             "ldp {tmp}, {v}, [{memo}, #",
             $offset,
             "]\n",
-            "add {key}, {generation}, {op:w}, uxtw\nldrb {d:w}, [{current}, #12]\n",
+            "add {key}, {generation}, {op:w}, uxtw\n",
             "cmp {key}, {tmp}, lsr #16\nb.ne ",
             $miss,
             "f\n"
@@ -276,12 +277,15 @@ macro_rules! cached {
             // op names the branch. stream points just past its token.
             // The new entry consumes its first token from this record,
             // so both cursors advance by the same number of entries.
+            // The current prefix and branch are already reserved. Need
+            // strictly more than the new prefix. Keep the old budget
+            // intact until the stack guard (if any) has also passed.
             "ubfx {s}, {v}, #32, #5\n",
-            "sub {d:w}, {budget:w}, {d:w}\ncmp {d:w}, {s:w}\nb.ls 119f\n",
+            "subs {d:w}, {budget:w}, {s:w}\nb.ls 119f\n",
             $($commit,)?
             "add {current}, {current}, {v}, asr #40\n",
             "add {op}, {op}, {v:w}, sxtw #4\nadd {stream}, {stream}, {v:w}, sxtw\n",
-            "mov {left}, {s}\nmov {budget:w}, {d:w}\nadd {links:w}, {links:w}, #1\n",
+            "mov {left}, {s}\nsub {budget:w}, {d:w}, #1\nadd {links:w}, {links:w}, #1\n",
             "uxth {tok:w}, {tmp:w}\n",
             $($jump,)?
             select!(ready),
@@ -360,12 +364,13 @@ macro_rules! follow {
             "895: ands {tok:w}, {tok:w}, #31\nb.ne 452f\n",
             "ldrh {d:w}, [{addr}, #12]\nbic {d:w}, {d:w}, #0x8000\nmov {s:w}, #{single_stamp}\ncmp {d:w}, {s:w}\nb.ne 119f\n452:\n",
             "ldrb {d:w}, [{addr}, #12]\ncmp {tok:w}, {d:w}\nb.hs 119f\n",
-            // Charge the current block only if the successor fits,
-            // including at least one unexecuted instruction.
+            // A partial prefix must never link. Its spare instruction
+            // belongs to the outer interpreter. Try reserving the next
+            // prefix only after proving we are at a real terminator.
             "ldrh {d:w}, [{current}, #12]\nubfx {tmp:w}, {d:w}, #8, #5\n",
             "and {d:w}, {d:w}, #255\nadd {tmp:w}, {tmp:w}, #1\n",
-            "cmp {d:w}, {tmp:w}\nb.ne 119f\nsub {d:w}, {budget:w}, {d:w}\n",
-            "cmp {d:w}, {tok:w}\nb.ls 119f\n",
+            "cmp {d:w}, {tmp:w}\nb.ne 119f\n",
+            "subs {d:w}, {budget:w}, {tok:w}\nb.ls 119f\n",
             "ldr {tmp:w}, [{addr}, #8]\nldr {s:w}, [{graph}, #28]\n",
             "add {v}, {tmp}, {tok}\ncmp {v}, {s}\nb.hs 119f\n",
             "ldr {s}, [{graph}, #8]\nadd {s}, {s}, {tmp}, lsl #5\n",
@@ -405,7 +410,7 @@ macro_rules! follow {
             "b.ne 304f\n",
             links::push_return!("{v:w}"),
             "304: mov {op}, {s}\nmov {left}, {tok}\nmov {current}, {addr}\n",
-            "mov {budget:w}, {d:w}\nadd {links:w}, {links:w}, #1\n",
+            "sub {budget:w}, {d:w}, #1\nadd {links:w}, {links:w}, #1\n",
             select!(),
             // The low five bits give the saved flag's value position.
             // Bit 6 inverts it for JNO, JAE and JNE.

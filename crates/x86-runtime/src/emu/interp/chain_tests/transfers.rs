@@ -740,11 +740,17 @@ fn scalar_single_call_and_ret_keep_the_real_stack_and_incoming_flags() {
                 cpu.jx.lb_on = track;
                 compare_cuts(&mut bc, ips, epoch, &cpu, &mut memory, 9);
             }
-            let mut run = cpu.clone();
-            let p = unsafe { scalar::run_chain(&mut run, &bc, start, epoch, 9) };
-            assert_eq!((p.slot, p.steps, p.table_chains), (after, 5, 3));
-            assert_eq!(run.gpr[11], u64::from(lhs <= 1));
-            assert_eq!(run.gpr[4], cpu.gpr[4] + 16);
+            // Each transfer has a zero-length prefix. The minimum
+            // fitting budget must behave identically on the first
+            // visit, a warm revisit and at the full u32 limit.
+            bc.scalar_edges.invalidate();
+            for budget in [6, 6, u32::MAX] {
+                let mut run = cpu.clone();
+                let p = unsafe { scalar::run_chain(&mut run, &bc, start, epoch, budget) };
+                assert_eq!((p.slot, p.steps, p.table_chains), (after, 5, 3));
+                assert_eq!(run.gpr[11], u64::from(lhs <= 1));
+                assert_eq!(run.gpr[4], cpu.gpr[4] + 16);
+            }
             let slot = (cpu.gpr[4] - 8) as *const u64;
             assert_eq!(unsafe { core::ptr::read_unaligned(slot) }, ips[2]);
         }

@@ -28,7 +28,8 @@ pub(in super::super) fn single(op: &FastOp) -> Option<u16> {
 // and first IP. A zero prefix additionally needs the exact one-op stamp,
 // opcode and matching selector. A one-op block requires two steps of
 // budget on entry, just like run_chain. Pack 1 in the length field for
-// this check only. The row sets left to zero without advancing the IP.
+// this check only. Match the cached subtraction here on a cold hit.
+// The transfer row immediately returns the extra reserved step.
 macro_rules! validate_single {
     () => {
         concat!(
@@ -42,7 +43,7 @@ macro_rules! validate_single {
             "lsl {v:w}, {v:w}, #8\nadd {v:w}, {v:w}, #{only_cond}\nb 458f\n",
             "453: mov {v:w}, #{only_jump}\n",
             "458: ldrh {tok:w}, [{stream}]\ncmp {v:w}, {tok:w}\nb.ne 119f\n",
-            "mov {tok:w}, #1\n459:\n"
+            "mov {tok:w}, #1\nsub {d:w}, {d:w}, #1\n459:\n"
         )
     };
 }

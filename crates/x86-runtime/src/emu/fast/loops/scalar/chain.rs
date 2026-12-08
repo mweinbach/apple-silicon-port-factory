@@ -73,7 +73,9 @@ pub(in crate::emu) unsafe fn run_chain(
             debug_assert_eq!(entry.fast_gen, epoch);
             let mut cursor = dispatch::links::Cursor {
                 entry,
-                budget,
+                // Reserve the prefix and one stopping instruction. The next
+                // link replaces this reservation only after every check.
+                budget: budget - (n as u32 + 1),
                 links,
                 ..Default::default()
             };
@@ -90,7 +92,9 @@ pub(in crate::emu) unsafe fn run_chain(
                 ops = unsafe { cache.ops.as_ptr().add(entry.off as usize) };
                 cpu.rip = entry.ip;
                 links = cursor.links;
-                budget = cursor.budget;
+                // Restore the final reservation. Only the operations
+                // that passed their guards will be charged below.
+                budget = cursor.budget + count(entry.burst_tag) as u32 + 1;
             }
             unsafe {
                 finish(
