@@ -159,20 +159,6 @@ macro_rules! byte_pairs {
 }
 pub(super) use {byte_pairs, second_byte};
 
-// Use the alternate selector in a fixed 128-byte slot. Its less frequent
-// memory ALU operation remains a complete ordinary row out of line.
-macro_rules! hot {
-    ($cold:literal, $body:expr_2021) => {
-        concat!(
-            ".p2align 7\n2: tbz {tok:w}, #7, ",
-            $cold,
-            "f\n",
-            $body,
-            ".if (. - 2b) > 128\n.error \"scalar predicate row exceeds 128 bytes\"\n.endif\n"
-        )
-    };
-}
-
 // Both entries recheck the address and issue their own byte load. Keep
 // target intact across the direct hit in case the next test shares a base.
 macro_rules! sign {
@@ -198,55 +184,52 @@ macro_rules! sign {
 macro_rules! sign_rows {
     () => {
         concat!(
-            predicates::hot!(
-                600,
-                predicates::sign!(
-                    "ldr {target}, [{regs}, {s}, lsl #3]",
-                    "sxtb {pa}, {pa:w}",
-                    515,
-                    516
-                )
-            ),
-            predicates::hot!(
-                601,
-                predicates::sign!("ldr {target}, [{regs}, {s}, lsl #3]", "", 517, 518)
-            ),
-            predicates::hot!(602, predicates::sign!("", "sxtb {pa}, {pa:w}", 515, 516)),
-            predicates::hot!(603, predicates::sign!("", "", 517, 518)),
+            slot!(predicates::sign!(
+                "ldr {target}, [{regs}, {s}, lsl #3]",
+                "sxtb {pa}, {pa:w}",
+                515,
+                516
+            )),
+            slot!(predicates::sign!(
+                "ldr {target}, [{regs}, {s}, lsl #3]",
+                "",
+                517,
+                518
+            )),
+            slot!(predicates::sign!("", "sxtb {pa}, {pa:w}", 515, 516)),
+            slot!(predicates::sign!("", "", 517, 518)),
         )
     };
 }
 
 // List each instruction row and its pair of rule-specific exits together.
-// Keep the order in sync with fuse(). 78..89 precede the extension rows,
-// while 124..127 share the final four slots of the table.
+// Keep the order in sync with fuse(). 206..217 precede the bit operations,
+// and 252..255 occupy the final four slots of the table.
 macro_rules! low {
     ($emit:ident) => {
         concat!(
-            $emit!(byte, "cmp {pa:w}, {pb:w}, uxtb\nb.eq", 541, 540, 604),
-            $emit!(byte, "cmp {pa:w}, {pb:w}, uxtb\nb.ne", 543, 542, 605),
-            $emit!(byte, "tbnz {pa:w}, #7,", 545, 544, 606),
-            $emit!(byte, "tbz {pa:w}, #7,", 547, 546, 607),
+            $emit!(byte, "cmp {pa:w}, {pb:w}, uxtb\nb.eq", 541, 540),
+            $emit!(byte, "cmp {pa:w}, {pb:w}, uxtb\nb.ne", 543, 542),
+            $emit!(byte, "tbnz {pa:w}, #7,", 545, 544),
+            $emit!(byte, "tbz {pa:w}, #7,", 547, 546),
             $emit!(
                 reg,
                 "and {tmp:w}, {pa:w}, {pb:w}\ntst {tmp:w}, #255\nb.eq",
                 549,
-                548,
-                608
+                548
             ),
             $emit!(
                 reg,
                 "and {tmp:w}, {pa:w}, {pb:w}\ntst {tmp:w}, #255\nb.ne",
                 551,
-                550,
-                609
+                550
             ),
-            $emit!(indexed, "tst {pa:w}, {pb:w}\nb.eq", 553, 552, 610),
-            $emit!(indexed, "tst {pa:w}, {pb:w}\nb.ne", 555, 554, 611),
-            $emit!(signed, "b.le", 561, 560, 612),
-            $emit!(signed, "b.gt", 563, 562, 613),
-            $emit!(word, "cbz {pa:w},", 565, 564, 614),
-            $emit!(word, "tbnz {pa:w}, #15,", 567, 566, 615),
+            $emit!(indexed, "tst {pa:w}, {pb:w}\nb.eq", 553, 552),
+            $emit!(indexed, "tst {pa:w}, {pb:w}\nb.ne", 555, 554),
+            $emit!(signed, "b.le", 561, 560),
+            $emit!(signed, "b.gt", 563, 562),
+            $emit!(word, "cbz {pa:w},", 565, 564),
+            $emit!(word, "tbnz {pa:w}, #15,", 567, 566),
         )
     };
 }
@@ -254,16 +237,16 @@ macro_rules! low {
 macro_rules! high {
     ($emit:ident) => {
         concat!(
-            $emit!(dword, "cbz {pa:w},", 569, 568, 616),
-            $emit!(dword, "cbnz {pa:w},", 571, 570, 617),
-            $emit!(qword, "cbz {pa},", 573, 572, 618),
-            $emit!(qword, "cbnz {pa},", 575, 574, 619),
+            $emit!(dword, "cbz {pa:w},", 569, 568),
+            $emit!(dword, "cbnz {pa:w},", 571, 570),
+            $emit!(qword, "cbz {pa},", 573, 572),
+            $emit!(qword, "cbnz {pa},", 575, 574),
         )
     };
 }
 
-// Use the high selector bit of rows whose ordinary operation has no
-// variant. The final column names the row, also used in label 7<row>.
+// The final column gives the low seven selector bits. The entry
+// in the upper half of the table branches to label 7<row>.
 // Every comparison has its own taken and fall-through dispatch sites.
 macro_rules! memory {
     ($emit:ident) => {
@@ -331,8 +314,27 @@ macro_rules! decision {
 }
 
 macro_rules! predicate_row {
-    ($kind:ident, $test:literal, $yes:literal, $no:literal, $cold:literal) => {
-        predicates::hot!($cold, predicates::decision!($kind, $test, $yes, $no))
+    (indexed, $test:literal, $yes:literal, $no:literal) => {
+        slot!(concat!("b 9", $yes, "f"))
+    };
+    ($kind:ident, $test:literal, $yes:literal, $no:literal) => {
+        slot!(predicates::decision!($kind, $test, $yes, $no))
+    };
+}
+
+// Indexed byte tests need a longer address calculation. Use the same
+// list for the dispatch entry, its out-of-line body and both exits.
+macro_rules! indexed_row {
+    (indexed, $test:literal, $yes:literal, $no:literal) => {
+        concat!(
+            "9",
+            $yes,
+            ": ",
+            predicates::decision!(indexed, $test, $yes, $no)
+        )
+    };
+    ($kind:ident, $test:literal, $yes:literal, $no:literal) => {
+        ""
     };
 }
 
@@ -348,5 +350,5 @@ macro_rules! memory_row {
 }
 
 pub(super) use {
-    decision, high, hot, low, memory, memory_row, operands, predicate_row, sign, sign_rows,
+    decision, high, indexed_row, low, memory, memory_row, operands, predicate_row, sign, sign_rows,
 };

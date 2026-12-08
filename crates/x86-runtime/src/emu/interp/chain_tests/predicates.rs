@@ -505,3 +505,55 @@ fn scalar_result_branches_use_the_shift_or_increment_that_supplied_the_flags() {
         }
     }
 }
+
+// Two successors differ by exactly bit seven of their first token.
+// A negative value between -37 and zero takes the register JL and
+// falls through the immediate JL. Alternate them on one warm source.
+#[test]
+fn scalar_warm_links_keep_the_full_compare_selector() {
+    let head = guest(|a| {
+        let mut immediate = a.create_label();
+        let mut less = a.create_label();
+        a.test(rax, rax).unwrap();
+        a.jne(immediate).unwrap();
+        a.cmp(r8, rax).unwrap();
+        a.jl(less).unwrap();
+        a.set_label(&mut immediate).unwrap();
+        a.cmp(r8, -37).unwrap();
+        a.jl(less).unwrap();
+        a.mov(r9d, 0).unwrap();
+        a.jmp(r11).unwrap();
+        a.set_label(&mut less).unwrap();
+        a.mov(r9d, 1).unwrap();
+        a.jmp(r11).unwrap();
+    });
+    let (mut bc, ips, epoch) = stamp::<5>(head);
+    let [start, reg, imm, fall, taken] = ips.map(BlockCache::slot);
+    let reg_token = bc.arm_tokens[bc.index[reg].off as usize];
+    let imm_token = bc.arm_tokens[bc.index[imm].off as usize];
+    assert_eq!(reg_token as u8, 120);
+    assert_eq!(reg_token ^ imm_token, 1 << 7);
+    let mut cpu = Cpu::new_zeroed();
+    cpu.rip = head;
+    cpu.jx.lb_on = 0;
+    cpu.gpr[11] = 0x1234;
+    for x in [i64::MIN, -38, -37, -1, 0, 1, i64::MAX] {
+        cpu.gpr[8] = x as u64;
+        for choose in [0, 1] {
+            cpu.gpr[0] = choose;
+            compare_cuts(&mut bc, ips, epoch, &cpu, &mut [], 9);
+        }
+    }
+    cpu.gpr[8] = u64::MAX;
+    for choose in [0, 1, 0, 1] {
+        let mut run = cpu.clone();
+        run.gpr[0] = choose;
+        let progress = unsafe { scalar::run_chain(&mut run, &bc, start, epoch, 9) };
+        assert_eq!(progress.slot, if choose == 0 { taken } else { fall });
+        assert_eq!(progress.table_chains, 2);
+        assert_eq!(run.gpr[9], 1 - choose);
+    }
+    let branch = &bc.ops[bc.index[start].off as usize + 1];
+    assert_eq!(bc.scalar_edges.first_token(branch, false), Some(reg_token));
+    assert_eq!(bc.scalar_edges.first_token(branch, true), Some(imm_token));
+}

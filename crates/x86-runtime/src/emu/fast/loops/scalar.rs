@@ -1,6 +1,6 @@
 //! Preselect a small interpreter handler for each straight-line integer op.
 //! The decoder and the handler stream are immutable for a burst. An opcode
-//! selects one of 128 fixed rows in the signed image. Guest data cannot
+//! selects one of 256 fixed rows in the signed image. Guest data cannot
 //! choose a target or introduce executable bytes.
 
 use super::*;
@@ -39,9 +39,8 @@ fn linkable(tag: u8) -> bool {
 const MEMORY: u8 = 40;
 const LOAD: u8 = MEMORY + 2;
 
-// Bit 7 of a token selects a variant inside its row. It never contributes
-// to the indirect branch address. Conditional writes are tracked by the
-// dispatcher itself, so a guard also returns their exact completed subset.
+// Bit 7 selects a separate entry for an alternate operation. The low
+// byte alone selects the row, leaving both register nibbles intact.
 const VARIANT: u8 = 128;
 // RSP's mask bit selects ordered width replay. It covers narrow writes
 // and explicit frame adjustments. Implicit stack updates leave it alone.

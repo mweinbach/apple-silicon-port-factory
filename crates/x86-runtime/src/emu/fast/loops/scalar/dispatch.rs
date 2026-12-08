@@ -1,7 +1,8 @@
-//! The table shares no writable state. Its 128 rows start 128 bytes apart.
-//! On a 16 KiB boundary the seven-bit selector replaces exactly bits 7–13
-//! of the previous row address. It cannot branch outside this function. Address
-//! formation masks register indices and tests the absent-index marker.
+//! The table shares no writable state. Its 256 rows start 64 bytes apart.
+//! On a 16 KiB boundary, replacing bits 6–13 selects exactly one row.
+//! The other byte of the token names two registers and cannot affect
+//! the branch address. Longer operations have their own fixed entry
+//! that jumps to a body beyond the table.
 
 use super::*;
 
@@ -36,94 +37,143 @@ macro_rules! select {
     };
     (ready) => {
         concat!(
-            "bfi {table}, {tok}, #7, #7\n",
+            "bfi {table}, {tok}, #6, #8\n",
             "ubfx {d:w}, {tok:w}, #8, #4\n",
             "ubfx {s:w}, {tok:w}, #12, #4\n",
             "br {table}\n"
         )
     };
 }
-// The prefix owns n rows plus a tail token. Read that word while
-// advancing the current operation. The last row passes it directly to
-// follow! at 117, even if the word is zero and chaining must stop.
-macro_rules! row {
-    ($($work:expr),* $(,)?) => {
+
+// A complete row always ends in a branch. A separate entry can jump to
+// longer code, but no dispatch may fall through into its neighbour.
+macro_rules! slot {
+    ($($work:expr_2021),+ $(,)?) => {
         concat!(
-            ".p2align 7\n2:\n",
-            $($work, "\n",)*
-            "ldrh {tok:w}, [{stream}], #2\nadd {op}, {op}, #32\n",
-            "subs {left}, {left}, #1\nb.eq 117f\n",
-            select!(ready),
-            ".if (. - 2b) > 128\n.error \"scalar handler exceeds 128 bytes\"\n.endif\n"
+            "2:\n",
+            $($work, "\n",)+
+            ".if (. - 2b) > 64\n.error \"scalar entry exceeds 64 bytes\"\n.else\n",
+            ".fill (64 - (. - 2b)) / 4, 4, 0xd503201f\n.endif\n"
         )
     };
 }
+
+macro_rules! jumps {
+    ($($label:literal),+ $(,)?) => {
+        concat!($(slot!(concat!("b ", $label, "f")),)+)
+    };
+}
+
+// Each encoded prefix owns one more token than the number of operations.
+// The last handler passes the tail to follow! even when its value is zero.
+macro_rules! next {
+    () => {
+        concat!(
+            "ldrh {tok:w}, [{stream}], #2\nadd {op}, {op}, #32\n",
+            "subs {left}, {left}, #1\nb.eq 117f\n",
+            select!(ready)
+        )
+    };
+}
+
+macro_rules! row {
+    ($($work:expr_2021),* $(,)?) => {
+        concat!($($work, "\n",)* next!())
+    };
+}
+
 macro_rules! put {
     () => {
         "str {v}, [{regs}, {d}, lsl #3]"
     };
 }
-macro_rules! put_integer {
-    () => {
-        concat!("tbnz {tok:w}, #7, 40f\n", put!())
-    };
-}
+
 macro_rules! rr {
     () => {
         "ldr {pb}, [{regs}, {s}, lsl #3]"
     };
 }
+
 macro_rules! ri {
     () => {
         "ldr {pb}, [{op}, #16]"
     };
 }
+
+// Byte and word results use the common partial-register writer. Full
+// writes publish in the row itself, without testing the variant bit.
+macro_rules! write_result {
+    (full) => {
+        row!(put!())
+    };
+    (narrow) => {
+        "b 40f"
+    };
+}
+
 macro_rules! binary {
-    ($w:literal, $ins:literal, $rhs:expr, $store:expr) => {
-        row!(
+    ($w:literal, $ins:literal, $rhs:expr_2021, $width:ident) => {
+        slot!(binary!(body, $w, $ins, $rhs, $width))
+    };
+    (memory, $label:literal, $w:literal, $ins:literal, $mask:literal, $dst:literal) => {
+        concat!(
+            $label,
+            ": ",
+            binary!(body, $w, $ins, ordered_load!($mask, "", $dst), full)
+        )
+    };
+    (body, $w:literal, $ins:literal, $rhs:expr_2021, $width:ident) => {
+        concat!(
             $rhs,
-            "ldr {pa}, [{regs}, {d}, lsl #3]",
-            "mov {pending}, {op}",
-            concat!($ins, " {v:", $w, "}, {pa:", $w, "}, {pb:", $w, "}"),
-            $store
+            "\nldr {pa}, [{regs}, {d}, lsl #3]\nmov {pending}, {op}\n",
+            $ins,
+            " {v:",
+            $w,
+            "}, {pa:",
+            $w,
+            "}, {pb:",
+            $w,
+            "}\n",
+            write_result!($width)
         )
     };
 }
+
 macro_rules! alu {
-    ($w:literal, $rhs:expr, $store:expr) => {
+    ($w:literal, $rhs:expr_2021, $width:ident) => {
         concat!(
-            binary!($w, "add", $rhs, $store),
-            binary!($w, "sub", $rhs, $store),
-            binary!($w, "and", $rhs, $store),
-            binary!($w, "orr", $rhs, $store),
-            binary!($w, "eor", $rhs, $store)
+            binary!($w, "add", $rhs, $width),
+            binary!($w, "sub", $rhs, $width),
+            binary!($w, "and", $rhs, $width),
+            binary!($w, "orr", $rhs, $width),
+            binary!($w, "eor", $rhs, $width)
         )
     };
 }
+
 macro_rules! unary {
-    ($w:literal, $store:expr, $neg_variant:expr, $not_variant:expr) => {
+    ($w:literal, $width:ident) => {
         concat!(
-            row!(
+            slot!(
                 "ldr {v}, [{regs}, {s}, lsl #3]",
                 concat!("mov {v:", $w, "}, {v:", $w, "}"),
-                $store
+                write_result!($width)
             ),
-            row!(
-                $neg_variant,
+            slot!(
                 "ldr {pa}, [{regs}, {d}, lsl #3]",
                 "mov {pending}, {op}",
                 concat!("neg {v:", $w, "}, {pa:", $w, "}"),
-                $store
+                write_result!($width)
             ),
-            row!(
-                $not_variant,
+            slot!(
                 "ldr {v}, [{regs}, {d}, lsl #3]",
                 concat!("mvn {v:", $w, "}, {v:", $w, "}"),
-                $store
+                write_result!($width)
             )
         )
     };
 }
+
 // Bits 0..15 track conditional GPR writes. Bits 16..21 track updates
 // to individual flags and bit 22 marks an INC/DEC snapshot. Clear all
 // flag metadata at the first partial update after a full producer, even
@@ -169,17 +219,16 @@ macro_rules! cl {
     };
 }
 macro_rules! extend {
-    ($ins:literal, $w:literal) => {
-        row!(
+    ($ins:literal, $w:literal $(, $shift:literal)?) => {
+        slot!(row!(
             "ldr {v}, [{regs}, {s}, lsl #3]",
-            "tbz {tok:w}, #7, 6f",
-            "lsr {v}, {v}, #8",
-            "6:",
+            $($shift,)?
             concat!($ins, " {v:", $w, "}, {v:w}"),
             put!()
-        )
+        ))
     };
 }
+
 macro_rules! base {
     () => {
         concat!(
@@ -250,12 +299,9 @@ macro_rules! ordered_load {
 // Keep the exact-width unaligned load and acquire fence off that path.
 macro_rules! load_row {
     ($mask:literal, $size:literal, $dst:literal) => {
-        load_row!($mask, $size, $dst, guard!())
-    };
-    ($mask:literal, $size:literal, $dst:literal, $guard:expr_2021) => {
         concat!(
             row!(
-                $guard,
+                guard!(),
                 concat!("tst {addr}, #", $mask),
                 "b.ne 6f",
                 concat!("ldar", $size, " ", $dst, ", [{addr}]"),
@@ -266,8 +312,7 @@ macro_rules! load_row {
             $size,
             " ",
             $dst,
-            ", [{addr}]\ndmb ishld\nb 8b\n",
-            ".if (. - 2b) > 128\n.error \"scalar load exceeds 128 bytes\"\n.endif\n"
+            ", [{addr}]\ndmb ishld\nb 8b\n"
         )
     };
 }
@@ -277,12 +322,9 @@ macro_rules! load_row {
 // Aligned stores retain the atomic STLR path.
 macro_rules! ordered_store {
     ($mask:literal, $size:literal, $src:literal, $load:literal) => {
-        ordered_store!($mask, $size, $src, $load, guard!())
-    };
-    ($mask:literal, $size:literal, $src:literal, $load:literal, $guard:expr_2021) => {
         concat!(
             row!(
-                $guard,
+                guard!(),
                 $load,
                 concat!("tst {addr}, #", $mask),
                 "b.ne 6f",
@@ -294,14 +336,13 @@ macro_rules! ordered_store {
             $size,
             " ",
             $src,
-            ", [{addr}]\nb 8b\n",
-            ".if (. - 2b) > 128\n.error \"scalar store exceeds 128 bytes\"\n.endif\n"
+            ", [{addr}]\nb 8b\n"
         )
     };
 }
 
 macro_rules! compare {
-    ($rhs:expr) => {
+    ($rhs:expr_2021) => {
         row!(
             $rhs,
             "ldr {pa}, [{regs}, {d}, lsl #3]",
@@ -309,6 +350,7 @@ macro_rules! compare {
         )
     };
 }
+
 // Subtraction after left alignment preserves signed and unsigned ordering
 // and overflow at every guest width. TEST compares (lhs & rhs) with zero.
 // Keep the raw snapshots untouched for later CMOVs and exit flag recovery.
@@ -351,40 +393,33 @@ macro_rules! branch_table {
 
 macro_rules! branch_row {
     (test, $branch:literal, $yes:literal, $no:literal, $row:literal) => {
-        concat!(
-            ".p2align 7\n2:\n",
-            "tbnz {tok:w}, #7, 7",
-            $row,
-            "f\n",
-            "ldr {pa}, [{regs}, {d}, lsl #3]\nmov {pending}, {op}\nmov {pb}, {pa}\n",
-            "add {op}, {op}, #32\nadd {stream}, {stream}, #2\nmov {left}, xzr\n",
-            "lsl {s}, {s}, #3\nlsl {tmp}, {pa}, {s}\n",
-            $branch,
-            " ",
-            $yes,
-            "f\nb ",
-            $no,
-            "f\n",
-            ".if (. - 2b) > 128\n.error \"test branch row overflow\"\n.endif\n"
+        slot!(
+            "ldr {pa}, [{regs}, {d}, lsl #3]\nmov {pending}, {op}\nmov {pb}, {pa}",
+            "add {op}, {op}, #32\nadd {stream}, {stream}, #2\nmov {left}, xzr",
+            "lsl {s}, {s}, #3\nlsl {tmp}, {pa}, {s}",
+            concat!($branch, " ", $yes, "f\nb ", $no, "f")
         )
     };
     (cmp, $cc:literal, $yes:literal, $no:literal) => {
-        concat!(
-            ".p2align 7\n2:\n",
-            "ldrb {tmp:w}, [{op}, #26]\nldr {pa}, [{regs}, {d}, lsl #3]\n",
-            "tbz {tok:w}, #7, 6f\nldr {pb}, [{op}, #16]\nb 7f\n",
-            "6: ldr {pb}, [{regs}, {s}, lsl #3]\n7: mov {pending}, {op}\n",
-            "add {op}, {op}, #32\nadd {stream}, {stream}, #2\nmov {left}, xzr\n",
-            "neg {tmp}, {tmp}\nlsl {d}, {pa}, {tmp}\nlsl {s}, {pb}, {tmp}\n",
-            "cmp {d}, {s}\nb.",
-            $cc,
-            " ",
-            $yes,
-            "f\nb ",
-            $no,
-            "f\n",
-            ".if (. - 2b) > 128\n.error \"compare branch row overflow\"\n.endif\n"
+        branch_row!(rr!(), $cc, $yes, $no)
+    };
+    ($rhs:expr_2021, $cc:literal, $yes:literal, $no:literal) => {
+        slot!(
+            "ldrb {tmp:w}, [{op}, #26]\nldr {pa}, [{regs}, {d}, lsl #3]",
+            $rhs,
+            "mov {pending}, {op}\nadd {op}, {op}, #32\nadd {stream}, {stream}, #2\nmov {left}, xzr",
+            "neg {tmp}, {tmp}\nlsl {d}, {pa}, {tmp}\nlsl {s}, {pb}, {tmp}",
+            concat!("cmp {d}, {s}\nb.", $cc, " ", $yes, "f\nb ", $no, "f")
         )
+    };
+}
+
+macro_rules! immediate_row {
+    (test, $branch:literal, $yes:literal, $no:literal, $row:literal) => {
+        slot!(concat!("b 7", $row, "f"))
+    };
+    (cmp, $cc:literal, $yes:literal, $no:literal) => {
+        branch_row!(ri!(), $cc, $yes, $no)
     };
 }
 
@@ -424,6 +459,7 @@ macro_rules! memory_rhs {
     };
 }
 
+mod access;
 pub(super) mod branches;
 pub(super) mod bytes;
 pub(super) mod frames;
@@ -431,9 +467,10 @@ pub(super) mod indexed;
 mod indirect;
 pub(super) mod pairs;
 pub(super) mod predicates;
-use predicates::{memory_row, predicate_row};
+mod slots;
 mod streams;
 mod updates;
+use predicates::{indexed_row, memory_row, predicate_row};
 
 /// Returns the remaining rows in the final prefix. Conditional writes
 /// matter only when tracking widths for a single prefix.
@@ -466,7 +503,7 @@ pub(super) unsafe fn run(
         .map_or(limit, |last| last.checked_sub(0x10000).unwrap().min(limit));
     let target: u64;
     let mut written = u64::from(flags.partial) << 16;
-    // SAFETY: every row fits within its 32-instruction alignment.
+    // SAFETY: the assembler checks that every entry fits its 64-byte slot.
     // Scalar accesses guard eight bytes, XMM transfers guard sixteen.
     // Acquire and release instructions also require natural alignment.
     // A guard precedes every mutation of the pending producer for that op.
@@ -482,109 +519,56 @@ pub(super) unsafe fn run(
             select!(),
             ".p2align 14",
             "3:",
-            alu!("w", rr!(), put_integer!()), unary!("w", put_integer!(), "", ""),
-            binary!("x", "add", concat!("tbnz {tok:w}, #7, 830f\n", rr!()), put!()),
-            binary!("x", "sub", concat!("tbnz {tok:w}, #7, 831f\n", rr!()), put!()),
-            binary!("x", "and", concat!("tbnz {tok:w}, #7, 450f\n", rr!()), put!()),
-            binary!("x", "orr", concat!("tbnz {tok:w}, #7, 451f\n", rr!()), put!()),
-            binary!("x", "eor", concat!("tbnz {tok:w}, #7, 832f\n", rr!()), put!()),
-            unary!("x", put!(), "tbnz {tok:w}, #7, 70f", "tbnz {tok:w}, #7, 71f"),
-            alu!("w", ri!(), put_integer!()), row!("ldr {v:w}, [{op}, #16]", put_integer!()),
-            binary!("x", "add", concat!("tbnz {tok:w}, #7, 470f\n", ri!()), put!()),
-            binary!("x", "sub", concat!("tbnz {tok:w}, #7, 472f\n", ri!()), put!()),
-            binary!("x", "and", concat!("tbnz {tok:w}, #7, 370f\n", ri!()), put!()),
-            binary!("x", "orr", concat!("tbnz {tok:w}, #7, 375f\n", ri!()), put!()),
-            binary!("x", "eor", concat!("tbnz {tok:w}, #7, 371f\n", ri!()), put!()),
-            row!("tbnz {tok:w}, #7, 60f", "ldr {v}, [{op}, #16]", put!()),
-            // 28..33. Immediate shifts. The alternate left and right
-            // rows handle masked merges (32) and memory comparisons (64).
-            binary!("w", "lsl", concat!("tbnz {tok:w}, #7, 632f\n", ri!()), put!()),
-            binary!("w", "lsr", concat!("tbnz {tok:w}, #7, 633f\n", ri!()), put!()),
-            binary!("w", "asr", concat!("tbnz {tok:w}, #7, 31f\n", ri!()), put!()),
-            binary!("x", "lsl", concat!("tbnz {tok:w}, #7, 731f\n", ri!()), put!()),
-            binary!("x", "lsr", concat!("tbnz {tok:w}, #7, 732f\n", ri!()), put!()),
-            binary!("x", "asr", concat!("tbnz {tok:w}, #7, 89f\n", ri!()), put!()),
-            cl!("lsl"), cl!("lsr"), cl!("asr"),
-            extend!("uxtb", "w"),
-            row!("tbnz {tok:w}, #7, 50f", "ldr {v}, [{regs}, {s}, lsl #3]", "uxth {v:w}, {v:w}", put!()),
-            row!("tbnz {tok:w}, #7, 30f"),
-            row!("tbnz {tok:w}, #7, 90f", address!(), "mov {v:w}, {addr:w}", put!()),
-            row!("tbz {tok:w}, #7, 5f", "ldr {addr}, [{op}, #8]", "cbnz {s:w}, 83f", "b 8f",
-                 "5:", address!(), "8: str {addr}, [{regs}, {d}, lsl #3]"),
-            row!("tbnz {tok:w}, #7, 390f", guard!(), "ldarb {v:w}, [{addr}]", put!()),
-            load_row!(1, "h", "{v:w}", concat!("tbnz {tok:w}, #7, 701f\n", guard!())),
-            load_row!(3, "", "{v:w}", concat!("tbnz {tok:w}, #7, 624f\n", guard!())),
-            load_row!(7, "", "{v}", concat!("tbnz {tok:w}, #7, 623f\n", guard!())),
-            row!("mov {target}, {tok}", guard!(), "ldr {v}, [{regs}, {d}, lsl #3]",
-                 "tbz {target:w}, #7, 6f", "lsr {v}, {v}, #8", "6: stlrb {v:w}, [{addr}]"),
-            ordered_store!(1, "h", "{v:w}", "ldr {v}, [{regs}, {d}, lsl #3]", concat!("tbnz {tok:w}, #7, 704f\n", guard!())),
-            ordered_store!(3, "", "{v:w}", "ldr {v}, [{regs}, {d}, lsl #3]", concat!("tbnz {tok:w}, #7, 748f\n", guard!())),
-            ordered_store!(7, "", "{v}", "ldr {v}, [{regs}, {d}, lsl #3]", concat!("tbnz {tok:w}, #7, 749f\n", guard!())),
-            pairs::slot!("w", "add", 3, "{pb:w}", 400),
-            pairs::slot!("w", "sub", 3, "{pb:w}", 401),
-            pairs::slot!("w", "and", 3, "{pb:w}", 402),
-            pairs::slot!("w", "orr", 3, "{pb:w}", 403),
-            pairs::slot!("w", "eor", 3, "{pb:w}", 404),
-            pairs::slot!("x", "add", 7, "{pb}", 405),
-            pairs::slot!("x", "sub", 7, "{pb}", 406),
-            pairs::slot!("x", "and", 7, "{pb}", 407),
-            pairs::slot!("x", "orr", 7, "{pb}", 408),
-            pairs::slot!("x", "eor", 7, "{pb}", 409),
-            extend!("sxtb", "w"),
-            row!("tbnz {tok:w}, #7, 80f", "ldr {v}, [{regs}, {s}, lsl #3]", "sxth {v:w}, {v:w}", put!()),
-            extend!("sxtb", "x"),
-            row!("tbnz {tok:w}, #7, 86f", "ldr {v}, [{regs}, {s}, lsl #3]", "sxth {v}, {v:w}", put!()),
-            // 64..69. CMP and TEST, register first operand.
-            compare!(concat!("tbnz {tok:w}, #7, 380f\n", rr!())),
-            compare!(concat!("tbnz {tok:w}, #7, 381f\n", ri!())),
-            compare!(concat!("tbnz {tok:w}, #7, 142f\n", guard!(), "ldarb {pb:w}, [{addr}]")),
-            compare!(concat!("tbnz {tok:w}, #7, 139f\n", ordered_load!(1, "h", "{pb:w}"))),
-            compare!(concat!("tbnz {tok:w}, #7, 145f\n", ordered_load!(3, "", "{pb:w}"))),
-            compare!(concat!("tbnz {tok:w}, #7, 769f\n", ordered_load!(7, "", "{pb}"))),
-            // 70..89. Immediate stores and ordinary (unlocked) memory ALU.
-            row!("tbnz {tok:w}, #7, 140f", guard!(), "ldr {v:w}, [{op}, #16]", "stlrb {v:w}, [{addr}]"),
-            ordered_store!(1, "h", "{v:w}", "ldr {v:w}, [{op}, #16]", concat!("tbnz {tok:w}, #7, 505f\n", guard!())),
-            ordered_store!(3, "", "{v:w}", "ldr {v:w}, [{op}, #16]", concat!("tbnz {tok:w}, #7, 506f\n", guard!())),
-            ordered_store!(7, "", "{v}", "ldr {v}, [{op}, #16]", concat!("tbnz {tok:w}, #7, 674f\n", guard!())),
-            // 74..89. Keep short sign, comparison and test tails in
-            // the table. Each plain selector still names its memory row.
-            predicates::sign_rows!(),
-            predicates::low!(predicate_row),
-            // 90..95. Sign extension through 64 bits.
-            row!("tbnz {tok:w}, #7, 120f", guard!(), "ldarb {v:w}, [{addr}]", "sxtb {v:w}, {v:w}", put!()),
-            row!("tbnz {tok:w}, #7, 135f", ordered_load!(1, "h", "{v:w}"), "sxth {v:w}, {v:w}", put!()),
-            row!("tbnz {tok:w}, #7, 122f", guard!(), "ldarb {v:w}, [{addr}]", "sxtb {v}, {v:w}", put!()),
-            row!("tbnz {tok:w}, #7, 136f", ordered_load!(1, "h", "{v:w}"), "sxth {v}, {v:w}", put!()),
-            row!("tbnz {tok:w}, #7, 61f", "ldr {v}, [{regs}, {s}, lsl #3]", "sxtw {v}, {v:w}", put!()),
-            row!("tbnz {tok:w}, #7, 494f", ordered_load!(3, "", "{v:w}"), "sxtw {v}, {v:w}", put!()),
-            // 96..109. Base + displacement, with no index or scale to decode.
-            // Share the LEA rows with full-register moves. Read or write
-            // exactly one Q register, with the same barriers as vector::narrow.
-            row!("tbz {tok:w}, #7, 150f", address!(), guard!(vector),
-                 "ldr q0, [{addr}]", "dmb ishld", "add {tmp}, {regs}, #{xmm_off}", "str q0, [{tmp}, {d}, lsl #4]", "b 151f",
-                 "150: ldr {addr}, [{op}, #8]", "ldr {tmp}, [{regs}, {s}, lsl #3]", "add {v:w}, {addr:w}, {tmp:w}", put!(), "151:"),
-            row!("tbz {tok:w}, #7, 150f", address!(), guard!(vector),
-                 "add {tmp}, {regs}, #{xmm_off}", "ldr q0, [{tmp}, {d}, lsl #4]", "dmb ishst", "str q0, [{addr}]", "b 151f",
-                 "150:", base!(), "str {addr}, [{regs}, {d}, lsl #3]", "151:"),
-            row!(guard!(base), "ldarb {v:w}, [{addr}]", put!()),
-            load_row!(1, "h", "{v:w}", guard!(base)),
-            load_row!(3, "", "{v:w}", guard!(base)),
-            load_row!(7, "", "{v}", guard!(base)),
-            // The alternate entries of the byte and halfword stores
-            // keep a signed load live through its shift or byte joins.
-            row!("tbnz {tok:w}, #7, 971f", guard!(base), "ldr {v}, [{regs}, {d}, lsl #3]", "stlrb {v:w}, [{addr}]"),
-            ordered_store!(1, "h", "{v:w}", "ldr {v}, [{regs}, {d}, lsl #3]", concat!("tbnz {tok:w}, #7, 974f\n", guard!(base))),
-            ordered_store!(3, "", "{v:w}", "ldr {v}, [{regs}, {d}, lsl #3]", guard!(base)),
-            ordered_store!(7, "", "{v}", "ldr {v}, [{regs}, {d}, lsl #3]", guard!(base)),
-            row!("tbnz {tok:w}, #7, 174f", guard!(base), ordered_load!(checked, 3, "", "{v:w}"), "sxtw {v}, {v:w}", put!()),
-            row!("tbnz {tok:w}, #7, 7107f", guard!(base), "ldarb {pa:w}, [{addr}]", ri!(), "mov {pending}, {op}"),
-            row!("tbnz {tok:w}, #7, 490f", guard!(base), "tst {addr}, #3", "b.ne 9f", "ldar {pa:w}, [{addr}]", ri!(), "mov {pending}, {op}"),
-            row!("tbnz {tok:w}, #7, 7109f", guard!(base), "tst {addr}, #7", "b.ne 9f", "ldar {pa}, [{addr}]", ri!(), "mov {pending}, {op}"),
-            // 110..123. TEST and CMP immediately followed by Jcc.
-            // TEST rows share their alternate selectors with memory comparisons.
-            branch_table!(branch_row),
-            // 124..127. Wider memory comparisons against zero.
-            predicates::high!(predicate_row),
+            self::slots::emit!(),
+            self::access::loads!(slow),
+            self::access::stores!(slow),
+            // Longer handlers live outside the indexed span. Both CL
+            // widths share the same check for an effective zero count.
+            "3034:", cl!("lsl"), "3035:", cl!("lsr"), "3036:", cl!("asr"),
+            "3040:", row!(address!(), "mov {v:w}, {addr:w}", put!()),
+            "3041:", row!(address!(), "str {addr}, [{regs}, {d}, lsl #3]"),
+            "3042:", row!(guard!(), "ldarb {v:w}, [{addr}]", put!()),
+            "3043:", load_row!(1, "h", "{v:w}"),
+            "3044:", load_row!(3, "", "{v:w}"),
+            "3045:", load_row!(7, "", "{v}"),
+            "3046:", row!(guard!(), "ldr {v}, [{regs}, {d}, lsl #3]", "stlrb {v:w}, [{addr}]"),
+            "3047:", ordered_store!(1, "h", "{v:w}", "ldr {v}, [{regs}, {d}, lsl #3]"),
+            "3048:", ordered_store!(3, "", "{v:w}", "ldr {v}, [{regs}, {d}, lsl #3]"),
+            "3049:", ordered_store!(7, "", "{v}", "ldr {v}, [{regs}, {d}, lsl #3]"),
+            binary!(memory, 3050, "w", "add", 3, "{pb:w}"),
+            binary!(memory, 3051, "w", "sub", 3, "{pb:w}"),
+            binary!(memory, 3052, "w", "and", 3, "{pb:w}"),
+            binary!(memory, 3053, "w", "orr", 3, "{pb:w}"),
+            binary!(memory, 3054, "w", "eor", 3, "{pb:w}"),
+            binary!(memory, 3055, "x", "add", 7, "{pb}"),
+            binary!(memory, 3056, "x", "sub", 7, "{pb}"),
+            binary!(memory, 3057, "x", "and", 7, "{pb}"),
+            binary!(memory, 3058, "x", "orr", 7, "{pb}"),
+            binary!(memory, 3059, "x", "eor", 7, "{pb}"),
+            "3066:", compare!(concat!(guard!(), "ldarb {pb:w}, [{addr}]")),
+            "3067:", compare!(ordered_load!(1, "h", "{pb:w}")),
+            "3068:", compare!(ordered_load!(3, "", "{pb:w}")),
+            "3069:", compare!(ordered_load!(7, "", "{pb}")),
+            "3070:", row!(guard!(), "ldr {v:w}, [{op}, #16]", "stlrb {v:w}, [{addr}]"),
+            "3071:", ordered_store!(1, "h", "{v:w}", "ldr {v:w}, [{op}, #16]"),
+            "3072:", ordered_store!(3, "", "{v:w}", "ldr {v:w}, [{op}, #16]"),
+            "3073:", ordered_store!(7, "", "{v}", "ldr {v}, [{op}, #16]"),
+            "3090:", row!(guard!(), "ldarb {v:w}, [{addr}]", "sxtb {v:w}, {v:w}", put!()),
+            "3091:", row!(ordered_load!(1, "h", "{v:w}"), "sxth {v:w}, {v:w}", put!()),
+            "3092:", row!(guard!(), "ldarb {v:w}, [{addr}]", "sxtb {v}, {v:w}", put!()),
+            "3093:", row!(ordered_load!(1, "h", "{v:w}"), "sxth {v}, {v:w}", put!()),
+            "3095:", row!(ordered_load!(3, "", "{v:w}"), "sxtw {v}, {v:w}", put!()),
+            "3106:", row!(guard!(base), ordered_load!(checked, 3, "", "{v:w}"), "sxtw {v}, {v:w}", put!()),
+            "3107:", row!(guard!(base), "ldarb {pa:w}, [{addr}]", ri!(), "mov {pending}, {op}"),
+            "3108:", row!(guard!(base), "tst {addr}, #3", "b.ne 9f", "ldar {pa:w}, [{addr}]", ri!(), "mov {pending}, {op}"),
+            "3109:", row!(guard!(base), "tst {addr}, #7", "b.ne 9f", "ldar {pa}, [{addr}]", ri!(), "mov {pending}, {op}"),
+            "3174:", row!(guard!(), "ldr {v}, [{regs}, {d}, lsl #3]", "lsr {v}, {v}, #8", "stlrb {v:w}, [{addr}]"),
+            predicates::low!(indexed_row),
+            // Transfer exactly one Q register, with the barriers used by vector::narrow.
+            "3224:", row!(address!(), guard!(vector), "ldr q0, [{addr}]", "dmb ishld",
+                "add {tmp}, {regs}, #{xmm_off}", "str q0, [{tmp}, {d}, lsl #4]"),
+            "3225:", row!(address!(), guard!(vector), "add {tmp}, {regs}, #{xmm_off}",
+                "ldr q0, [{tmp}, {d}, lsl #4]", "dmb ishst", "str q0, [{addr}]"),
             predicates::memory!(memory_row),
             // Keep every short test-bit branch on the same side of the
             // 16 KiB alignment padding as its row. Growth of a helper or
@@ -900,6 +884,7 @@ pub(super) unsafe fn run(
             op = inout(reg) ops => _,
             left = inout(reg) left,
             limit = in(reg) limit,
+            fast = in(reg) access::mask(limit),
             pending = inout(reg) flags.tagged, pa = inout(reg) flags.lhs, pb = inout(reg) flags.rhs,
             written = inout(reg) written,
             table = out(reg) _, target = out(reg) target, tok = out(reg) _,

@@ -1,5 +1,7 @@
 use super::*;
 
+#[path = "scalar_tests/access.rs"]
+mod access;
 #[path = "scalar_tests/bytes.rs"]
 mod bytes;
 #[path = "scalar_tests/pairs.rs"]
@@ -28,7 +30,7 @@ fn check(ops: &[FastOp], cpu: &Cpu, expected: usize, bytes: &mut [u64]) -> u8 {
     assert_eq!(done, expected);
     same(&actual, &reference);
     assert_eq!(bytes, result);
-    (tokens[0] & 127) as u8
+    tokens[0] as u8
 }
 
 #[test]
@@ -124,8 +126,11 @@ fn scalar_frame_setups_and_restores_handle_every_saved_register_count() {
         for track in [0, 1] {
             cpu.jx.lb_on = track;
             cpu.gpr[4] = top;
-            assert_eq!(check(&setup, &cpu, setup.len() - 1, &mut words), 24);
-            assert_eq!(check(&restore, &cpu, restore.len() - 1, &mut words), 25);
+            assert_eq!(check(&setup, &cpu, setup.len() - 1, &mut words), 24 | 128);
+            assert_eq!(
+                check(&restore, &cpu, restore.len() - 1, &mut words),
+                25 | 128
+            );
             for bad in [0, 8, top + 1, 1 << 48, u64::MAX] {
                 cpu.gpr[4] = bad;
                 check(&setup, &cpu, 0, &mut words);
@@ -141,7 +146,7 @@ fn scalar_frame_setups_and_restores_handle_every_saved_register_count() {
             cpu.gpr[4] = top;
             assert_eq!(
                 check(&observable, &cpu, observable.len() - 1, &mut words),
-                27
+                27 | 128
             );
         }
     }
@@ -215,14 +220,14 @@ fn scalar_stack_guards_leave_the_declined_access_unexecuted() {
 }
 
 #[test]
-fn scalar_native_dispatch_covers_every_row_and_live_flag_producer() {
+fn scalar_native_dispatch_covers_base_rows_narrow_writes_and_both_comparison_forms() {
     let nop = FastOp {
         kind: K_NOP,
         ..Default::default()
     };
     let mut words = [0x82f0_1133_d131_8ebbu64; 5];
     let mut cpu = input();
-    let mut visited = 0u128;
+    let mut visited = [false; 256];
     for k in [
         K_NOP,
         K_ALU_RR,
@@ -284,7 +289,7 @@ fn scalar_native_dispatch_covers_every_row_and_live_flag_producer() {
                     cpu.gpr[11] = 0xd9e7_ff83_8321_a918;
                     cpu.jx.lb_on = iter & 1;
                     let row = check(&ops, &cpu, 4, &mut words);
-                    visited |= 1 << row;
+                    visited[usize::from(row)] = true;
                 }
             }
         }
@@ -357,11 +362,15 @@ fn scalar_native_dispatch_covers_every_row_and_live_flag_producer() {
                     ..FastOp::default()
                 };
                 let row = check(&[producer, branch], &cpu, 1, &mut words);
-                visited |= 1 << row;
+                visited[usize::from(row)] = true;
             }
         }
     }
-    assert_eq!(visited, u128::MAX);
+    // Check the full selector. Aliasing the high half onto the low
+    // half would hide missing narrow, wide-CL and immediate rows.
+    for row in (0..136).chain(144..150).chain(162..165).chain(242..252) {
+        assert!(visited[row], "missing scalar selector {row}");
+    }
 }
 
 #[test]
@@ -391,7 +400,7 @@ fn scalar_base_displacements_keep_indexed_and_unaligned_accesses_distinct() {
         }
         let mut tokens = Box::default();
         scalar::prepare(&ops, &mut tokens, 0, ops.len()).unwrap();
-        let ids: Vec<_> = tokens[..6].iter().map(|t| t & 127).collect();
+        let ids: Vec<_> = tokens[..6].iter().map(|&t| t as u8).collect();
         assert_eq!(
             ids,
             if indexed {

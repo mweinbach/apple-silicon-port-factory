@@ -40,18 +40,18 @@ fn scalar_pairs_forward_aliases_preserve_order_and_restart_at_either_access() {
                 if matches!(id, 50 | 53) {
                     unsafe { slot.write_unaligned(base + 48 + skew) };
                 }
-                assert_eq!(check(&ops, &cpu, 2, &mut words), id);
+                assert_eq!(check(&ops, &cpu, 2, &mut words), id | 128);
                 if matches!(id, 50..=54 | 58) {
                     match id {
                         50 | 53 => unsafe { slot.write_unaligned(u64::MAX - 2) },
                         52 => cpu.gpr[6] = 1 << 47,
                         _ => cpu.gpr[7] = 0,
                     }
-                    assert_eq!(check(&ops, &cpu, 1, &mut words), id);
+                    assert_eq!(check(&ops, &cpu, 1, &mut words), id | 128);
                 }
                 if !matches!(id, 52 | 56) {
                     cpu.gpr[6] = u64::MAX - 4;
-                    assert_eq!(check(&ops, &cpu, 0, &mut words), id);
+                    assert_eq!(check(&ops, &cpu, 0, &mut words), id | 128);
                 }
             }
         }
@@ -108,11 +108,11 @@ fn scalar_signed_dword_shift_preserves_aliases_and_flag_inputs() {
                     cpu.gpr[6] = base + skew + 3;
                     for v in [0, 1, -1, i32::MIN, i32::MAX] {
                         unsafe { ((base + skew) as *mut i32).write_unaligned(v) };
-                        assert_eq!(check(&ops, &cpu, 3, &mut words), 102);
+                        assert_eq!(check(&ops, &cpu, 3, &mut words), 102 | 128);
                     }
                 }
                 cpu.gpr[6] = 2;
-                assert_eq!(check(&ops, &cpu, 0, &mut words), 102);
+                assert_eq!(check(&ops, &cpu, 0, &mut words), 102 | 128);
             }
             let mut other = ops.clone();
             other[1].r0 = 1;

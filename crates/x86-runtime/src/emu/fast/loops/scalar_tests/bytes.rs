@@ -30,17 +30,17 @@ fn scalar_merge_keeps_both_loads_and_the_shifted_register_live() {
                     cpu.gpr[6] = base + skew;
                     for data in [0, 0xff, 0x8001, 0x7f80, 0xffff] {
                         unsafe { ((base + skew + 3) as *mut u16).write_unaligned(data) };
-                        assert_eq!(check(&ops, &cpu, 5, &mut words), 108);
+                        assert_eq!(check(&ops, &cpu, 5, &mut words), 108 | 128);
                         // Also leave the OR as the final flag producer
                         // immediately before a branch.
                         let mut tail = ops.clone();
                         tail.remove(4);
-                        assert_eq!(check(&tail, &cpu, 4, &mut words), 108);
+                        assert_eq!(check(&tail, &cpu, 4, &mut words), 108 | 128);
                     }
                 }
                 for bad in [0, 1 << 47, u64::MAX] {
                     cpu.gpr[6] = bad;
-                    assert_eq!(check(&ops, &cpu, 0, &mut words), 108);
+                    assert_eq!(check(&ops, &cpu, 0, &mut words), 108 | 128);
                 }
             }
         }
@@ -281,11 +281,11 @@ fn scalar_table_byte_uses_current_memory_and_publishes_the_lea_before_an_exit() 
                     cpu.gpr[0] = i;
                     for value in [0, 0x80, 0xff, 1] {
                         unsafe { ((base + i) as *mut u8).write(value) };
-                        assert_eq!(check(&ops, &cpu, 2, &mut words), 95);
+                        assert_eq!(check(&ops, &cpu, 2, &mut words), 95 | 128);
                     }
                 }
                 cpu.gpr[0] = base.wrapping_neg();
-                assert_eq!(check(&ops, &cpu, 1, &mut words), 95);
+                assert_eq!(check(&ops, &cpu, 1, &mut words), 95 | 128);
             }
             for case in 0..4 {
                 let mut changed = ops.clone();
@@ -312,8 +312,8 @@ fn scalar_sign_fusion_requires_an_equivalent_test_and_rechecks_the_guard() {
     let mut cpu = input();
     cpu.gpr[6] = words.as_mut_ptr() as u64;
     for (case, row) in [
-        (0, 74),
-        (1, 75),
+        (0, 74 | 128),
+        (1, 75 | 128),
         (2, 98),
         (3, 92),
         (4, 92),
@@ -355,9 +355,9 @@ fn scalar_sign_fusion_requires_an_equivalent_test_and_rechecks_the_guard() {
 #[test]
 fn scalar_mask_shift_and_merge_respect_aliases_width_and_or_flags() {
     for (dst, shift, rhs, expected) in [
-        (r8d, 1, rax, 28),
-        (r8d, 7, rax, 28),
-        (r8d, 31, rax, 28),
+        (r8d, 1, rax, 28 | 128),
+        (r8d, 7, rax, 28 | 128),
+        (r8d, 31, rax, 28 | 128),
         (r8d, 7, r8, 18),
         (r9d, 7, rax, 18),
     ] {

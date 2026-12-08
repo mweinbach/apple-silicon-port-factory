@@ -43,24 +43,6 @@ pub(in super::super) fn fuse(ops: &[FastOp], rows: &mut [u16]) {
     }
 }
 
-// Reuse bit 7 on the ten memory ALU rows. The ordinary operation
-// still uses its original address calculation and ordered load.
-macro_rules! slot {
-    ($w:literal, $ins:literal, $mask:literal, $dst:literal, $handler:literal) => {
-        binary!(
-            $w,
-            $ins,
-            concat!(
-                "tbnz {tok:w}, #7, ",
-                $handler,
-                "f\n",
-                ordered_load!($mask, "", $dst)
-            ),
-            put!()
-        )
-    };
-}
-
 // The first access uses labels 410/411, the second uses 412/413.
 // Keep the aligned path straight through to the write and dispatch.
 // The same width selects both the ordered load and its unaligned arm.
@@ -222,4 +204,4 @@ macro_rules! dispatch {
         )
     };
 }
-pub(super) use {dispatch, first, next, pair, read, shifted, slot, unaligned};
+pub(super) use {dispatch, first, next, pair, read, shifted, unaligned};
