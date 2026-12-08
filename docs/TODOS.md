@@ -75,6 +75,12 @@ Related docs: [What's Next](WHATS_NEXT.md) Â· [What's Needed](WHATS_NEEDED.md) Â
 - [x] Fuse byte loads, sign tests and short conditional tails. Reuse live bases and
       operands only on validated edges. Test both outcomes, guard exits and register
       aliases. [Compare dispatch layouts and measure branch misses](INTERPRETER_LOOPS.md#branch-prediction).
+- [x] Branch directly on frequent memory comparisons and reuse proven flag inputs
+      across blocks. Probe relative jump slots early, preserve store order and
+      verify changed targets. [Measure the change against warm JIT](INTERPRETER_LOOPS.md#performance-checkpoint).
+- [x] Fuse signed loads with shifts and byte assembly. Check every memory guard
+      and compare the same handlers with and without each fusion at a fixed
+      machine-code layout. [Measure the dispatch savings](INTERPRETER_LOOPS.md#signed-loads-at-jump-destinations).
 - [ ] Track x86 auxiliary carry across the interpreter, JIT and AOT. The
       [byte-pair subtraction check](INTERPRETER_LOOPS.md#auxiliary-carry)
       exposes a pre-existing discrepancy when guest code reads flags with `PUSHFQ`.

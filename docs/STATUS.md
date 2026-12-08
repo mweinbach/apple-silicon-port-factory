@@ -108,17 +108,22 @@ On ARM64, the opt-in [interpreter optimizer](INTERPRETER_LOOPS.md) runs loops,
 short control-flow regions and integer or vector sequences in fixed handlers.
 It allocates no executable memory. Scalar handlers fuse short conditional blocks,
 including byte loads followed by sign tests and comparisons of two loaded bytes.
-Validated links can pass a stack pointer, byte address, comparison operand or
-jump-table index directly to the next block. Both branch outcomes retain their
-own target checks. Every transfer checks the budget and rereads mutable targets.
-Bit-stream plans can follow guarded cursor refills across blocks.
+Frequent memory comparisons branch directly. Validated links can pass a stack
+pointer, byte address, comparison operands or jump-table index to the next block.
+A SETcc that inherits a comparison checks the flag producer on each visit.
+Relative table jumps can pass both an index and a spill pointer. The dispatcher
+looks up a candidate link while reading the signed offset. It checks the live
+target, generation and instruction budget before using that link.
+Short sequences keep a signed load live through an immediate shift or
+ordered byte reads and ORs. Bit-stream plans can follow guarded cursor refills across blocks.
 
 The [SQLite and Zstd benchmarks](INTERPRETER_LOOPS.md#performance-checkpoint)
 replay each Windows program in five execution modes. The SQLite comparison runs
 both interpreter builds and their warm JITs in a balanced order on the same input.
-Separate Instruments runs count host branch misses, and a controlled layout
-experiment compares shared and distinct branch sites. The guide reports
-complete queries and decompression separately from isolated loops.
+On the M3 Ultra, 4,096-row SQLite went from 8.23× to 7.80× JIT time against
+the previous PR head. Separate Instruments runs attribute branch samples to
+the two signed dispatchers. The guide reports complete queries, decompression
+and isolated loops separately.
 
 The interpreter, JIT and AOT omit the x86 auxiliary carry flag. A separate
 [byte-pair check](INTERPRETER_LOOPS.md#auxiliary-carry) reproduced this
