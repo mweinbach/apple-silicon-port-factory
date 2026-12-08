@@ -5,6 +5,8 @@ use crate::emu::fast::loops::scalar;
 
 #[path = "chain_tests/indexed.rs"]
 mod indexed;
+#[path = "chain_tests/predicates.rs"]
+mod predicates;
 #[path = "chain_tests/transfers.rs"]
 mod transfers;
 
@@ -597,6 +599,75 @@ fn register_call_resolves_old_rsp_before_pushing_the_return() {
         return;
     }
     panic!("no distinct cache slot for the synthetic stack");
+}
+
+#[test]
+fn scalar_conflicting_terminators_replace_only_the_selected_arm_and_charge_the_right_prefix() {
+    let head = guest(|a| {
+        for (nops, result) in [(0, 1), (30, 3)] {
+            let mut taken = a.create_label();
+            for _ in 0..nops {
+                a.nop().unwrap();
+            }
+            a.test(eax, eax).unwrap();
+            a.je(taken).unwrap();
+            a.mov(r8d, result).unwrap();
+            a.jmp(r10).unwrap();
+            a.set_label(&mut taken).unwrap();
+            a.mov(r8d, result + 1).unwrap();
+            a.jmp(r10).unwrap();
+        }
+    });
+    let (mut bc, ips, epoch) = stamp::<6>(head);
+    let slots = ips.map(BlockCache::slot);
+    let short = bc.index[slots[0]];
+    let long = bc.index[slots[3]];
+    assert_eq!((short.len, long.len), (2, 32));
+    // A 4,096-operation separation aliases the direct map on both
+    // platforms. Keep both blocks and the generation live throughout.
+    let first = short.off as usize + 1;
+    let other = first + 4096;
+    let original = long.off as usize;
+    bc.ops.copy_within(original..original + 32, other - 31);
+    bc.arm_tokens
+        .copy_within(original..original + 32, other - 31);
+    bc.index[slots[3]].off = (other - 31) as u32;
+    bc.scalar_edges.publish(short.burst_tag);
+    let run = |bc: &BlockCache, big: bool, take: bool, budget: u32| {
+        let from = if big { 3 } else { 0 };
+        let len = if big { 32 } else { 2 };
+        let mut cpu = Cpu::new_zeroed();
+        cpu.rip = ips[from];
+        cpu.gpr[0] = u64::from(!take);
+        cpu.gpr[10] = 0x1234;
+        cpu.jx.lb_on = 0;
+        let p = unsafe { scalar::run_chain(&mut cpu, bc, slots[from], epoch, budget) };
+        if budget <= len + 1 {
+            assert_eq!((p.table_chains, p.steps, p.slot), (0, len - 1, slots[from]));
+            assert_eq!(cpu.gpr[8], 0);
+        } else {
+            assert_eq!((p.table_chains, p.steps), (1, len + 1));
+            assert_eq!(p.slot, slots[from + 1 + usize::from(take)]);
+            assert_eq!(cpu.gpr[8], 1 + 2 * u64::from(big) + u64::from(take));
+        }
+    };
+    for take in [false, true] {
+        run(&bc, false, take, 4);
+    }
+    for (big, take) in [(true, false), (true, true), (false, true), (false, false)] {
+        let (own, evicted, len) = if big {
+            (other, first, 32)
+        } else {
+            (first, other, 2)
+        };
+        let opposite = bc.scalar_edges.cached(&bc.ops[own], !take);
+        for budget in [len + 2, len + 1, len + 2, len + 1] {
+            run(&bc, big, take, budget);
+            assert!(bc.scalar_edges.cached(&bc.ops[own], take));
+            assert!(!bc.scalar_edges.cached(&bc.ops[evicted], take));
+            assert_eq!(bc.scalar_edges.cached(&bc.ops[own], !take), opposite);
+        }
+    }
 }
 
 #[test]

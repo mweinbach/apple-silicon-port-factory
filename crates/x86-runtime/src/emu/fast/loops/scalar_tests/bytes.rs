@@ -174,3 +174,210 @@ fn scalar_table_byte_uses_current_memory_and_publishes_the_lea_before_an_exit() 
         }
     }
 }
+
+#[test]
+fn scalar_sign_fusion_requires_an_equivalent_test_and_rechecks_the_guard() {
+    let mut words = [0u64; 3];
+    let mut cpu = input();
+    cpu.gpr[6] = words.as_mut_ptr() as u64;
+    for (case, row) in [
+        (0, 74),
+        (1, 75),
+        (2, 98),
+        (3, 92),
+        (4, 92),
+        (5, 92),
+        (6, 90),
+    ] {
+        let ops = assemble(|a| {
+            match case {
+                1 | 2 => a.movzx(eax, byte_ptr(rsi + 3)),
+                3 => a.movsx(rax, byte_ptr(rsi + rdx * 2 + 3)),
+                6 => a.movsx(eax, byte_ptr(rsi + 3)),
+                _ => a.movsx(rax, byte_ptr(rsi + 3)),
+            }
+            .unwrap();
+            match case {
+                1 => a.test(al, al),
+                4 => a.test(r8, r8),
+                _ => a.test(rax, rax),
+            }
+            .unwrap();
+            if case == 5 { a.jns(BASE) } else { a.js(BASE) }.unwrap();
+        });
+        for track in [1, 0] {
+            cpu.jx.lb_on = track;
+            cpu.gpr[2] = 1;
+            for byte in [0, 1, 127, 128, 255] {
+                words[0] = u64::from_ne_bytes([1, 2, 3, byte, 4, !byte, 6, 7]);
+                assert_eq!(check(&ops, &cpu, 2, &mut words), row);
+            }
+            let mut bad = cpu.clone();
+            for source in [0, (1 << 47) - 8, u64::MAX] {
+                bad.gpr[6] = source;
+                assert_eq!(check(&ops, &bad, 0, &mut words), row);
+            }
+        }
+    }
+}
+
+#[test]
+fn scalar_mask_shift_and_merge_respect_aliases_width_and_or_flags() {
+    for (dst, shift, rhs, expected) in [
+        (r8d, 1, rax, 28),
+        (r8d, 7, rax, 28),
+        (r8d, 31, rax, 28),
+        (r8d, 7, r8, 18),
+        (r9d, 7, rax, 18),
+    ] {
+        let ops = assemble(|a| {
+            a.and(r8d, -129).unwrap();
+            a.shl(dst, shift).unwrap();
+            a.or(r8, rhs).unwrap();
+            a.jmp(r11).unwrap();
+        });
+        for track in [0, 1] {
+            let mut cpu = input();
+            cpu.jx.lb_on = track;
+            for data in [0, 0x80, 0x8000_0000, 1u64 << 63, u64::MAX] {
+                cpu.gpr[8] = data;
+                cpu.gpr[0] = data.rotate_left(17);
+                assert_eq!(check(&ops, &cpu, 3, &mut []), expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn scalar_load_advance_preserves_incoming_flags_at_either_memory_cut() {
+    let ops = assemble(|a| {
+        a.cmp(rax, rdx).unwrap();
+        a.mov(rbx, qword_ptr(rdi + 1)).unwrap();
+        a.mov(rsi, qword_ptr(rdi + 10)).unwrap();
+        a.add(rsi, -7).unwrap();
+        a.jmp(BASE).unwrap();
+    });
+    let mut tokens = Box::default();
+    let (tag, mask) = scalar::prepare(&ops, &mut tokens, 0, ops.len()).unwrap();
+    assert_eq!(tokens[1] as u8, 44 | 128);
+    let mut words = [u64::MAX; 4];
+    let base = words.as_mut_ptr() as u64;
+    for track in [1, 0] {
+        for (last, retired) in [(0, 1), (1, 2), (9, 2), (10, 4)] {
+            let mut cpu = input();
+            cpu.jx.lb_on = track;
+            cpu.gpr[7] = base;
+            let mut reference = cpu.clone();
+            for op in &ops[..retired] {
+                assert!(matches!(unsafe { exec(&mut reference, op) }, Fx::Done));
+            }
+            let progress = unsafe {
+                scalar::run_guarded(
+                    &mut cpu,
+                    ops.as_ptr(),
+                    tokens.as_ptr(),
+                    tag,
+                    mask,
+                    Some(base + last),
+                )
+            };
+            assert_eq!(progress, retired);
+            same(&cpu, &reference);
+        }
+    }
+}
+
+#[test]
+fn scalar_paired_byte_comparisons_can_stop_before_either_load() {
+    let mut words = [0u64; 4];
+    let base = words.as_mut_ptr() as u64;
+    for subtract in [false, true] {
+        let ops = assemble(|a| {
+            // An incomplete comparison must retain this earlier producer.
+            a.cmp(r10, r11).unwrap();
+            if subtract {
+                a.movzx(eax, byte_ptr(rsi + r14 * 2 + 1)).unwrap();
+                a.movzx(edx, byte_ptr(rdi + r14 * 2 + 11)).unwrap();
+                a.sub(eax, edx).unwrap();
+                a.jne(BASE).unwrap();
+            } else {
+                a.movzx(eax, byte_ptr(rsi + 3)).unwrap();
+                a.movzx(edx, byte_ptr(rdi + 13)).unwrap();
+                a.xor(dl, al).unwrap();
+                a.jns(BASE).unwrap();
+            }
+        });
+        let mut tokens = Box::default();
+        let (tag, mask) = scalar::prepare(&ops, &mut tokens, 0, ops.len()).unwrap();
+        assert_eq!(tokens[1] as u8, if subtract { 43 | 128 } else { 47 | 128 });
+        for track in [0, 1] {
+            for (first, second) in [(0, 255), (128, 127), (129, 255), (127, 127), (255, 0)] {
+                words[0] = first << 24;
+                words[1] = second << 40;
+                for (last, retired) in [(2, 1), (3, 2), (12, 2), (13, 4)] {
+                    let mut cpu = input();
+                    cpu.gpr[6] = base;
+                    cpu.gpr[7] = base;
+                    cpu.gpr[14] = 1;
+                    cpu.gpr[10] = 1 << 63;
+                    cpu.gpr[11] = 1;
+                    cpu.jx.lb_on = track;
+                    let mut reference = cpu.clone();
+                    for op in &ops[..retired] {
+                        assert!(matches!(unsafe { exec(&mut reference, op) }, Fx::Done));
+                    }
+                    let progress = unsafe {
+                        scalar::run_guarded(
+                            &mut cpu,
+                            ops.as_ptr(),
+                            tokens.as_ptr(),
+                            tag,
+                            mask,
+                            Some(base + last),
+                        )
+                    };
+                    assert_eq!(progress, retired);
+                    same(&cpu, &reference);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn scalar_byte_pair_rejects_changed_index_scale_destinations_and_widths() {
+    for mode in 0..7 {
+        let ops = assemble(|a| {
+            if mode < 5 {
+                let index = if mode == 0 { rax } else { r14 };
+                a.movzx(eax, byte_ptr(rsi + index * 2)).unwrap();
+                let index2 = if mode == 1 { r12 } else { index };
+                let scale = if mode == 2 { 4 } else { 2 };
+                a.movzx(edx, byte_ptr(rdi + index2 * scale + 1)).unwrap();
+                a.sub(eax, if mode == 3 { ecx } else { edx }).unwrap();
+                if mode == 4 { a.je(BASE) } else { a.jne(BASE) }.unwrap();
+            } else {
+                a.movzx(eax, byte_ptr(rsi)).unwrap();
+                a.movzx(edx, byte_ptr(rdi + 1)).unwrap();
+                if mode == 5 {
+                    a.xor(dl, cl)
+                } else {
+                    a.xor(dx, ax)
+                }
+                .unwrap();
+                a.jns(BASE).unwrap();
+            }
+        });
+        let mut bytes = [0x0202_0202_0202_0202; 4];
+        let mut cpu = input();
+        cpu.gpr[0] = 1;
+        cpu.gpr[6] = bytes.as_mut_ptr() as u64;
+        cpu.gpr[7] = cpu.gpr[6];
+        cpu.gpr[12] = 2;
+        cpu.gpr[14] = 1;
+        assert_eq!(
+            check(&ops, &cpu, 3, &mut bytes),
+            if mode < 5 { 42 } else { 98 }
+        );
+    }
+}

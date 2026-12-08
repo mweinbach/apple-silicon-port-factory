@@ -3,6 +3,9 @@
 
 use super::*;
 
+// AND r32,imm / SHL r32,imm / OR r64,src. The next selector
+// is for a direct predecessor that still holds src in pa.
+pub(super) const MASKED_MERGE: u8 = 28 | VARIANT;
 const JOIN_BYTES: u8 = 108 | VARIANT;
 const TABLE: u8 = 95 | VARIANT;
 
@@ -36,6 +39,18 @@ pub(in super::super) fn fuse(ops: &[FastOp], rows: &mut [u16]) {
             rows[i] = token;
         }
     }
+    for (i, window) in ops.windows(3).enumerate() {
+        let [mask, shift, merge] = window else {
+            unreachable!()
+        };
+        if (rows[i] as u8, rows[i + 1] as u8, rows[i + 2] as u8) == (18, 28, 11)
+            && mask.r0 == shift.r0
+            && mask.r0 == merge.r0
+            && merge.r1 != mask.r0
+        {
+            rows[i] = u16::from_le_bytes([MASKED_MERGE, mask.r0 | (merge.r1 << 4)]);
+        }
+    }
     // MOVZX hi,byte [addr] / SHL hi,8 / MOVZX lo,byte [addr+1] / OR lo,hi.
     // The first write must not change the address of the second read.
     // The low result may itself overwrite a base or index register.
@@ -60,6 +75,25 @@ pub(in super::super) fn fuse(ops: &[FastOp], rows: &mut [u16]) {
         }
     }
 }
+
+// The first two operations have no intervening fault or flag consumer.
+// The 32-bit shift clears the upper half before the full-width OR.
+// Save both OR operands even when the destination is soon overwritten.
+macro_rules! merge {
+    () => {
+        concat!(
+            "632: ldr {pb}, [{regs}, {s}, lsl #3]\nb 634f\n633: mov {pb}, {pa}\n",
+            "634: ldr {v}, [{regs}, {d}, lsl #3]\nldr {addr}, [{op}, #16]\nldr {tmp}, [{op}, #48]\n",
+            "and {v:w}, {v:w}, {addr:w}\nlslv {pa:w}, {v:w}, {tmp:w}\norr {v}, {pa}, {pb}\n",
+            put!(),
+            "\n",
+            "add {pending}, {op}, #64\nadd {op}, {op}, #96\nldrh {tok:w}, [{stream}, #4]\n",
+            "add {stream}, {stream}, #6\nsubs {left}, {left}, #3\nb.eq 117f\n",
+            select!(ready)
+        )
+    };
+}
+pub(super) use merge;
 
 // Keep two LDARBs in guest order. Equality at the upper edge of the
 // eight-byte guard admits the first address alone. Retire MOVZX and

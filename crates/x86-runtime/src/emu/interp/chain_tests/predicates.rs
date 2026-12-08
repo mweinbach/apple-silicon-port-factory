@@ -1,0 +1,319 @@
+//! Decoded byte decisions, including direct links to a shared successor.
+use super::transfers::compare_cuts;
+use super::*;
+
+#[test]
+fn scalar_byte_sign_chains_reread_data_and_forward_only_a_matching_base() {
+    for (signed, next_signed) in [(false, false), (false, true), (true, false), (true, true)] {
+        for same_base in [false, true] {
+            let head = guest(|a| {
+                let mut check = a.create_label();
+                let mut high = a.create_label();
+                if signed {
+                    a.movsx(r8, byte_ptr(rcx + 1)).unwrap();
+                    a.test(r8, r8).unwrap();
+                } else {
+                    a.movzx(r8d, byte_ptr(rcx + 1)).unwrap();
+                    a.test(r8b, r8b).unwrap();
+                }
+                a.js(check).unwrap();
+                a.mov(r9d, 1).unwrap();
+                a.jmp(r10).unwrap();
+                a.set_label(&mut check).unwrap();
+                let base = if same_base { rcx } else { rdx };
+                if next_signed {
+                    a.movsx(rax, byte_ptr(base + 2)).unwrap();
+                    a.test(rax, rax).unwrap();
+                } else {
+                    a.movzx(eax, byte_ptr(base + 2)).unwrap();
+                    a.test(al, al).unwrap();
+                }
+                a.js(high).unwrap();
+                a.and(r8d, 0x7f).unwrap();
+                a.shl(r8d, 7).unwrap();
+                a.or(r8, rax).unwrap();
+                a.mov(al, 2).unwrap();
+                a.jmp(r10).unwrap();
+                a.set_label(&mut high).unwrap();
+                a.mov(r9d, 3).unwrap();
+                a.jmp(r10).unwrap();
+            });
+            let (mut bc, ips, epoch) = stamp::<5>(head);
+            let [start, low, check, merge, high] = ips.map(BlockCache::slot);
+            let off = |slot: usize| bc.index[slot].off as usize;
+            let source = off(start);
+            let second = off(check);
+            let shared = bc.arm_tokens[second];
+            let combine = bc.arm_tokens[off(merge)];
+            assert_eq!(combine as u8, 28 | 128);
+            assert_eq!(bc.arm_tokens[source] as u8, if signed { 202 } else { 203 });
+            assert_eq!(shared as u8, if next_signed { 202 } else { 203 });
+            let mut bytes = [0u8; 16];
+            let mut cpu = Cpu::new_zeroed();
+            cpu.rip = head;
+            cpu.gpr[1] = bytes.as_mut_ptr() as u64;
+            cpu.gpr[2] = cpu.gpr[1] + 8;
+            cpu.gpr[10] = 0x1234;
+            cpu.gpr[0] = u64::MAX;
+            cpu.gpr[8] = u64::MAX;
+            cpu.last_bits.fill(16);
+            for track in [1, 0] {
+                cpu.jx.lb_on = track;
+                for (first, next) in [
+                    (0, 255),
+                    (127, 0),
+                    (128, 0),
+                    (255, 127),
+                    (129, 128),
+                    (128, 255),
+                ] {
+                    bytes[1] = first;
+                    bytes[2] = if same_base { next } else { !next };
+                    bytes[10] = next;
+                    compare_cuts(&mut bc, ips, epoch, &cpu, &mut bytes, 13);
+                }
+            }
+
+            // Reuse each edge without restamping. The second byte must
+            // still come from a separate, correctly addressed load.
+            for byte in 0..=u8::MAX {
+                let next = byte.wrapping_mul(3);
+                bytes[1] = byte;
+                bytes[2] = if same_base { next } else { !next };
+                bytes[10] = next;
+                let mut run = cpu.clone();
+                let p = unsafe { scalar::run_chain(&mut run, &bc, start, epoch, 13) };
+                let expected = if byte < 128 {
+                    low
+                } else if next < 128 {
+                    merge
+                } else {
+                    high
+                };
+                assert_eq!(p.slot, expected);
+                assert_eq!(p.table_chains, if expected == low { 1 } else { 2 });
+                if expected == merge {
+                    assert_eq!(run.gpr[8], (u64::from(byte & 127) << 7) | u64::from(next));
+                } else if expected == high {
+                    let extended = if next_signed {
+                        next as i8 as u64
+                    } else {
+                        u64::from(next)
+                    };
+                    assert_eq!(run.gpr[0], extended);
+                }
+            }
+            assert_eq!(bc.arm_tokens[second], shared);
+            assert_eq!(
+                bc.scalar_edges.first_token(&bc.ops[source + 2], true),
+                Some(shared + 2 * u16::from(same_base))
+            );
+            assert_eq!(bc.arm_tokens[bc.index[merge].off as usize], combine);
+            assert_eq!(
+                bc.scalar_edges.first_token(&bc.ops[second + 2], false),
+                Some(combine | 1)
+            );
+            // A direct entry into the second block has no live base.
+            cpu.rip = ips[2];
+            compare_cuts(
+                &mut bc,
+                [ips[2], ips[3], ips[4]],
+                epoch,
+                &cpu,
+                &mut bytes,
+                11,
+            );
+        }
+    }
+}
+
+#[test]
+fn scalar_sign_load_overwriting_its_base_cannot_supply_the_next_address() {
+    let head = guest(|a| {
+        let mut second = a.create_label();
+        let mut out = a.create_label();
+        a.movsx(rcx, byte_ptr(rcx)).unwrap();
+        a.test(cl, cl).unwrap();
+        a.js(second).unwrap();
+        a.set_label(&mut second).unwrap();
+        a.movsx(r8, byte_ptr(rcx + 1)).unwrap();
+        a.test(r8, r8).unwrap();
+        a.js(out).unwrap();
+        a.set_label(&mut out).unwrap();
+        a.nop().unwrap();
+    });
+    let (mut bc, ips, epoch) = stamp::<2>(head);
+    let [start, dest] = ips.map(BlockCache::slot);
+    let off = bc.index[start].off as usize;
+    let first = bc.arm_tokens[bc.index[dest].off as usize];
+    bc.scalar_edges.publish(bc.index[start].burst_tag);
+    for byte in [0x80u8, 0xff, 0x81] {
+        let mut bytes = [byte, 0x40];
+        let mut cpu = Cpu::new_zeroed();
+        cpu.rip = head;
+        cpu.jx.lb_on = 0;
+        cpu.gpr[1] = bytes.as_mut_ptr() as u64;
+        cpu.gpr[8] = 0x4567;
+        let mut reference = cpu.clone();
+        for op in &bc.ops[off..off + 2] {
+            unsafe { fast::exec(&mut reference, op) };
+        }
+        let p = unsafe { scalar::run_chain(&mut cpu, &bc, start, epoch, 10) };
+        assert_eq!((p.slot, p.steps, p.done), (dest, 3, 0));
+        assert_eq!(cpu.gpr, reference.gpr);
+        assert_eq!((cpu.rflags(), cpu.pfv), (reference.rflags(), reference.pfv));
+        assert_eq!(
+            bc.scalar_edges.first_token(&bc.ops[off + 2], true),
+            Some(first)
+        );
+    }
+}
+
+#[test]
+fn scalar_short_predicates_keep_full_flag_inputs_on_either_arm() {
+    // Exercise the ordinary register or memory operation through FastOp
+    // at every cut, including the point just before executing the Jcc.
+    for (case, selector) in [
+        (0, 78),
+        (1, 79),
+        (2, 80),
+        (3, 81),
+        (4, 82),
+        (5, 83),
+        (6, 84),
+        (7, 85),
+        (8, 86),
+        (9, 87),
+        (10, 88),
+        (11, 89),
+        (12, 124),
+        (13, 125),
+        (14, 126),
+        (15, 127),
+    ] {
+        let head = guest(|a| {
+            let mut yes = a.create_label();
+            match case {
+                0 | 1 => a.cmp(byte_ptr(rcx + 1), -1),
+                2 | 3 => a.cmp(byte_ptr(rcx + 1), 0),
+                4 | 5 => a.test(r8b, 0x81),
+                6 | 7 => a.test(byte_ptr(rcx + rdx * 2 - 1), 0x81),
+                8 => a.test(r8, r8),
+                9 => a.test(r8d, r8d),
+                10 | 11 => a.cmp(word_ptr(rcx + 2), 0),
+                12 | 13 => a.cmp(dword_ptr(rcx + 4), 0),
+                _ => a.cmp(qword_ptr(rcx + 8), 0),
+            }
+            .unwrap();
+            match case {
+                2 | 11 => a.js(yes),
+                3 => a.jns(yes),
+                8 => a.jle(yes),
+                9 => a.jg(yes),
+                x if x % 2 == 0 => a.je(yes),
+                _ => a.jne(yes),
+            }
+            .unwrap();
+            a.mov(r9d, 1).unwrap();
+            a.jmp(r10).unwrap();
+            a.set_label(&mut yes).unwrap();
+            a.mov(r9d, 2).unwrap();
+            a.jmp(r10).unwrap();
+        });
+        let (mut bc, ips, epoch) = stamp::<3>(head);
+        let off = bc.index[BlockCache::slot(head)].off as usize;
+        assert_eq!(bc.arm_tokens[off] as u8, selector | 128, "case={case}");
+        let mut words = [0u64; 3];
+        // The aligned base exercises the specialized ordered halfword,
+        // word and doubleword reads. Byte operands use odd addresses.
+        let data = unsafe { core::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), 24) };
+        for val in [
+            0,
+            1,
+            0x7f,
+            0x80,
+            0x81,
+            0xff,
+            0x8000,
+            0x8000_0000,
+            1u64 << 63,
+            u64::MAX,
+        ] {
+            data[1] = val as u8;
+            data[2..4].copy_from_slice(&(val as u16).to_le_bytes());
+            data[4..8].copy_from_slice(&(val as u32).to_le_bytes());
+            data[8..16].copy_from_slice(&val.to_le_bytes());
+            let mut cpu = Cpu::new_zeroed();
+            cpu.rip = head;
+            cpu.gpr[1] = data.as_mut_ptr() as u64;
+            cpu.gpr[2] = 1;
+            cpu.gpr[8] = val;
+            cpu.gpr[10] = 0x1234;
+            cpu.last_bits.fill(8);
+            for track in [0, 1] {
+                cpu.jx.lb_on = track;
+                compare_cuts(&mut bc, ips, epoch, &cpu, data, 6);
+            }
+            if case >= 10 {
+                cpu.gpr[1] += 1;
+                cpu.jx.lb_on = 0;
+                compare_cuts(&mut bc, ips, epoch, &cpu, data, 6);
+            }
+        }
+    }
+}
+
+#[test]
+fn scalar_byte_pairs_observe_both_live_inputs_and_the_final_flags() {
+    for subtract in [false, true] {
+        let head = guest(|a| {
+            let mut yes = a.create_label();
+            if subtract {
+                a.movzx(r10d, byte_ptr(rsi + r14 * 4 + 2)).unwrap();
+                a.movzx(ebx, byte_ptr(rdi + r14 * 4 - 1)).unwrap();
+                a.sub(r10d, ebx).unwrap();
+                a.jne(yes).unwrap();
+            } else {
+                // The first byte replaces the first address register.
+                a.movzx(eax, byte_ptr(rax)).unwrap();
+                a.movzx(edx, byte_ptr(rdi + 3)).unwrap();
+                a.xor(dl, al).unwrap();
+                a.jns(yes).unwrap();
+            }
+            a.mov(r9d, 1).unwrap();
+            a.jmp(r11).unwrap();
+            a.set_label(&mut yes).unwrap();
+            a.mov(r9d, 2).unwrap();
+            a.jmp(r11).unwrap();
+        });
+        let (mut bc, ips, epoch) = stamp::<3>(head);
+        let [start, no, yes] = ips.map(BlockCache::slot);
+        let mut bytes = [0u8; 32];
+        let mut cpu = Cpu::new_zeroed();
+        cpu.rip = head;
+        cpu.gpr[6] = bytes.as_mut_ptr() as u64;
+        cpu.gpr[7] = cpu.gpr[6] + 8;
+        cpu.gpr[0] = cpu.gpr[6] + 6;
+        cpu.gpr[11] = 0x1234;
+        cpu.gpr[14] = 1;
+        cpu.gpr[2] = u64::MAX;
+        cpu.last_bits.fill(64);
+        for (first, second) in [(0, 0), (127, 128), (255, 255), (129, 130), (128, 0), (1, 2)] {
+            bytes[6] = first;
+            bytes[11] = second;
+            for track in [1, 0] {
+                cpu.jx.lb_on = track;
+                compare_cuts(&mut bc, ips, epoch, &cpu, &mut bytes, 7);
+            }
+            let mut run = cpu.clone();
+            let progress = unsafe { scalar::run_chain(&mut run, &bc, start, epoch, 6) };
+            let taken = if subtract {
+                first != second
+            } else {
+                (first ^ second) < 128
+            };
+            assert_eq!(progress.table_chains, 1);
+            assert_eq!(progress.slot, if taken { yes } else { no });
+        }
+    }
+}

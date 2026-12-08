@@ -156,7 +156,7 @@ pub(in super::super) struct Graph {
     capacity: u32,
     stamp: u64,
     factor: u64,
-    sides: [edges::Side; 2],
+    bank: edges::Bank,
 }
 
 impl Graph {
@@ -169,9 +169,9 @@ impl Graph {
             capacity: cache.ops.len().min(cache.arm_tokens.len()) as u32,
             stamp: u64::from(epoch) << 32,
             factor: BlockCache::SLOT_FACTOR,
-            sides: cache
+            bank: cache
                 .scalar_edges
-                .sides(epoch != 0 && epoch == cache.fast_gen),
+                .bank(epoch != 0 && epoch == cache.fast_gen),
         }
     }
 }
@@ -200,7 +200,7 @@ const _: () = {
     assert!(offset_of!(Graph, index) == 0 && offset_of!(Graph, ops) == 8);
     assert!(offset_of!(Graph, stream) == 16 && offset_of!(Graph, slots) == 24);
     assert!(offset_of!(Graph, capacity) == 28 && offset_of!(Graph, stamp) == 32);
-    assert!(offset_of!(Graph, factor) == 40 && offset_of!(Graph, sides) == 48);
+    assert!(offset_of!(Graph, factor) == 40 && offset_of!(Graph, bank) == 48);
     assert!(FIRST == 32 && LAST == 127 && cfg!(target_endian = "little"));
 };
 
@@ -227,28 +227,60 @@ macro_rules! push_return {
 }
 pub(super) use push_return;
 
-// Both banks use the same proof. Give each outcome its own final
-// indirect branch so the host predictor can distinguish the next rows.
-macro_rules! cached {
-    ($bank:literal $(, $commit:expr_2021)?) => {
+// One masked FastOp address finds both records. The taken arm is the
+// second record. Give each outcome its own native dispatch site so the
+// host predictor sees separate histories. A miss must publish only to
+// the selected record, including when the other arm already has a hit.
+macro_rules! fetch {
+    (fall) => {
+        links::fetch!(691, 0, 132)
+    };
+    (taken) => {
+        links::fetch!(692, 16, 693)
+    };
+    ($disabled:literal, $offset:literal, $miss:literal) => {
         concat!(
-            "ldp {memo}, {key}, [{graph}, #",
-            $bank,
+            "cbz {bank}, ",
+            $disabled,
+            "f\n",
+            "and {tmp}, {op}, #{edge_mask}\nadd {memo}, {bank}, {tmp}\n",
+            "ldp {tmp}, {v}, [{memo}, #",
+            $offset,
             "]\n",
-            "cbz {memo}, 132f\nubfx {tmp}, {op}, #5, #{edge_bits}\nbfi {key}, {op}, #0, #32\n",
-            "add {memo}, {memo}, {tmp}, lsl #4\nldp {tmp}, {v}, [{memo}]\n",
-            "cmp {tmp}, {key}\nb.ne 132f\n",
+            "add {key}, {generation}, {op:w}, uxtw\nldrb {d:w}, [{current}, #12]\n",
+            "cmp {key}, {tmp}, lsr #16\nb.ne ",
+            $miss,
+            "f\n"
+        )
+    };
+}
+pub(super) use fetch;
+
+// Bit 39 is local to the source handler. For CALL it proves SETUP
+// with the just-pushed RSP in memo. Bypass the indirect table branch,
+// entering at the callee's own stack guard.
+macro_rules! enter_frame {
+    () => {
+        "tbz {v}, #39, 665f\nubfx {s:w}, {tok:w}, #12, #4\nubfx {d:w}, {tok:w}, #8, #4\nb 371b\n665:\n"
+    };
+}
+pub(super) use enter_frame;
+
+macro_rules! cached {
+    ($arm:ident $(, $commit:expr_2021)? $(; $jump:expr_2021)?) => {
+        concat!(
+            links::fetch!($arm),
             // op names the branch. stream points just past its token.
             // The new entry consumes its first token from this record,
-            // so those two cursors advance by the very same distance.
-            "ldrb {d:w}, [{current}, #12]\nubfx {s}, {v}, #40, #5\n",
+            // so both cursors advance by the same number of entries.
+            "ubfx {s}, {v}, #32, #5\n",
             "sub {d:w}, {budget:w}, {d:w}\ncmp {d:w}, {s:w}\nb.ls 119f\n",
-            "sbfx {addr}, {v}, #21, #19\nsbfx {tmp}, {v}, #0, #21\n",
             $($commit,)?
-            "add {current}, {current}, {addr}, lsl #5\n",
-            "add {op}, {op}, {tmp}, lsl #5\nadd {stream}, {stream}, {tmp}, lsl #1\n",
+            "add {current}, {current}, {v}, asr #40\n",
+            "add {op}, {op}, {v:w}, sxtw #4\nadd {stream}, {stream}, {v:w}, sxtw\n",
             "mov {left}, {s}\nmov {budget:w}, {d:w}\nadd {links:w}, {links:w}, #1\n",
-            "lsr {tok}, {v}, #48\n",
+            "uxth {tok:w}, {tmp:w}\n",
+            $($jump,)?
             select!(ready),
         )
     };
@@ -270,25 +302,39 @@ macro_rules! follow {
             "tbz {tok:w}, #14, 105f\nand {d}, {d}, {s}\nmov {s}, xzr\n",
             "105: cmp {d}, {s}\n106: mrs {tmp}, nzcv\nlsr {tmp}, {tmp}, #28\n",
             "lsr {tmp}, {tok}, {tmp}\ntbnz {tmp:w}, #0, 107f\n",
-            // The selected bank supplies the generation and arm. A null
-            // bank or a key miss goes through full validation below.
+            // Even a null bank can use full validation if chaining is
+            // enabled. A null graph must exit before any graph access.
             "108: ",
-            links::cached!(48),
+            links::cached!(fall),
             "107: ",
-            links::cached!(64),
+            links::cached!(taken),
             branch_table!(branch_exits),
+            predicates::low!(branch_exits),
+            predicates::high!(branch_exits),
+            branch_exits!(516, 515),
+            branch_exits!(518, 517),
             // A warm direct call still guards and writes a new stack slot.
             "303: tbnz {tok:w}, #12, 305f\n",
-            links::cached!(64, links::push_return!("{tok:w}")),
-            "132: tbnz {key}, #32, 133f\nldr {tmp:w}, [{current}, #28]\nldr {target}, [{op}]\n",
+            links::cached!(taken, links::push_return!("{tok:w}"); links::enter_frame!()),
+            // No bank means no cached record to update. The dedicated
+            // conditional rows can also arrive here with a null graph.
+            "692: cbz {graph}, 119f\nmov {memo}, xzr\nb 133f\n",
+            // Move to the chosen half before publishing a taken edge.
+            "693: add {memo}, {memo}, #16\nb 133f\n",
+            "691: cbz {graph}, 119f\nmov {memo}, xzr\n",
+            "132: ldr {tmp:w}, [{current}, #28]\nldr {target}, [{op}]\n",
             "ldrb {d:w}, [{op}, #25]\nadd {target}, {target}, {d}\nb 112f\n",
             "110: tbnz {tok:w}, #14, 111f\n",
             "ubfx {tmp}, {tok}, #11, #3\nlsl {tmp}, {tmp}, #3\n",
             "lsl {d}, {pa}, {tmp}\nlsl {s}, {pb}, {tmp}\ncmn {d}, {s}\nb 106b\n",
             "111: tbnz {tok:w}, #5, 116f\ntbnz {tok:w}, #11, 454f\n",
             "tbnz {tok:w}, #9, 310f\ntbnz {tok:w}, #8, 457f\n",
+            // Returns fall through to their own dispatch site. A register
+            // or memory transfer reaches 365 with a freshly read target.
             self::indirect::read_target!(),
-            self::indirect::lookup!(),
+            self::indirect::lookup!(self::indirect::pop_return!()),
+            "365:",
+            self::indirect::lookup!(self::indirect::call_if_needed!()),
             "133: ldr {tmp:w}, [{current}, #24]\nldr {target}, [{op}, #16]\n",
             // A zero hint becomes an out-of-range index.
             "112: sub {tmp:w}, {tmp:w}, #1\n113: ldr {v:w}, [{graph}, #24]\n",
@@ -312,30 +358,31 @@ macro_rules! follow {
             "ldr {s}, [{graph}, #8]\nadd {s}, {s}, {tmp}, lsl #5\n",
             "ldr {v}, [{s}]\ncmp {v}, {target}\nb.ne 119f\n",
             "ldr {v}, [{graph}, #16]\nadd {stream}, {v}, {tmp}, lsl #1\n",
-            // Direct hits need no arena bases. The two signed distances
-            // cover the full range of slot pairs and FastOp pairs. The
-            // stream advances by the same number of tokens as FastOps.
-            // Indirect hits keep absolute indices, valid for every caller.
-            // Layout is op[20:0], slot[39:21], count[44:40], row[63:48].
-            // block_cache bounds the two arenas to 2^20 and 2^18 entries.
             branches::validate_single!(),
             "cbz {memo}, 134f\nlsr {v}, {key}, #48\ncbnz {v}, 460f\n",
-            "sub {tmp}, {s}, {op}\nubfx {tmp}, {tmp}, #5, #21\n",
-            "sub {v}, {addr}, {current}\nb 461f\n",
-            "460: ldr {v}, [{graph}]\nsub {v}, {addr}, {v}\n",
-            "461: lsr {v}, {v}, #5\nbfi {tmp}, {v}, #21, #19\n",
-            "ldrh {v:w}, [{stream}]\nbfi {tmp}, {tok}, #40, #5\nbfi {tmp}, {v}, #48, #16\n",
-            // An indirect proof is destination-only. Its first selector
-            // must work for every caller, including a jump or return.
-            "lsr {v}, {key}, #48\ncbnz {v}, 366f\nlsr {v}, {tmp}, #48\n",
-            // Specialize only this proved edge, never the shared stream.
-            // A direct call passes its newly pushed RSP in memo. Set
-            // bit 1 of the cached SETUP selector only on that edge.
+            // Direct payload, low to high: signed 32-bit token byte
+            // distance, 5-bit prefix length, 3 handler-specific bits,
+            // signed 24-bit slot byte distance. The arenas have at most
+            // 2^20 FastOps and 2^18 slots. A FastOp is 16 times
+            // the size of a token. The signed shift handles back edges.
+            "sub {tmp:w}, {s:w}, {op:w}\nasr {tmp:w}, {tmp:w}, #4\n",
+            "ldrh {v:w}, [{stream}]\nbfi {tmp}, {tok}, #32, #5\nbfi {tmp}, {v}, #48, #16\n",
+            // Temporarily keep the first token in the top halfword.
+            // Specialize only the proved direct edge. A CALL can enter
+            // SETUP with the freshly published RSP and skip one BR.
             "and {target:w}, {v:w}, #255\ncmp {target:w}, #{frame_setup}\nb.ne 377f\n",
             "ldrb {v:w}, [{op}, #24]\ncmp {v:w}, #{call_op}\nb.ne 366f\n",
-            "orr {tmp}, {tmp}, #0x2000000000000\nb 366f\n",
+            "orr {tmp}, {tmp}, #0x2000000000000\norr {tmp}, {tmp}, #0x8000000000\nb 366f\n",
             self::indexed::specialize!(),
-            "stp {key}, {tmp}, [{memo}]\n",
+            "lsr {v}, {tmp}, #48\norr {key}, {v}, {key}, lsl #16\n",
+            "and {tmp}, {tmp}, #0xffffffffff\nsub {v}, {addr}, {current}\n",
+            "orr {tmp}, {tmp}, {v}, lsl #40\nb 461f\n",
+            // An indirect entry is shared by every caller. Store absolute
+            // op and slot indices and the unmodified first token.
+            "460: ldr {v}, [{graph}]\nsub {v}, {addr}, {v}\nlsr {v}, {v}, #5\n",
+            "bfi {tmp}, {v}, #21, #19\nldrh {v:w}, [{stream}]\n",
+            "bfi {tmp}, {tok}, #40, #5\nbfi {tmp}, {v}, #48, #16\n",
+            "461: stp {key}, {tmp}, [{memo}]\n",
             // The stack operation belongs to the current terminator.
             "134: cmp {left}, #32\nb.ls 309f\n",
             self::indirect::pop_return!(),

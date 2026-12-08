@@ -8,6 +8,7 @@ use super::*;
 pub(super) mod links;
 
 const _: () = {
+    assert!(core::mem::offset_of!(Cpu, gpr) == 0);
     assert!(core::mem::size_of::<FastOp>() == 32);
     assert!(core::mem::align_of::<FastOp>() >= 4);
     assert!(core::mem::offset_of!(FastOp, disp) == 8);
@@ -120,15 +121,6 @@ macro_rules! unary {
                 concat!("mvn {v:", $w, "}, {v:", $w, "}"),
                 $store
             )
-        )
-    };
-}
-macro_rules! shifts {
-    ($w:literal $(, $alternate:expr)?) => {
-        concat!(
-            binary!($w, "lsl", ri!(), put!()),
-            binary!($w, "lsr", ri!(), put!()),
-            binary!($w, "asr", concat!($($alternate, "\n",)? ri!()), put!())
         )
     };
 }
@@ -362,7 +354,7 @@ macro_rules! branch_row {
         concat!(
             ".p2align 7\n2:\n",
             "ldr {pa}, [{regs}, {d}, lsl #3]\nmov {pending}, {op}\nmov {pb}, {pa}\n",
-            "add {op}, {op}, #32\nadd {stream}, {stream}, #2\nmov {left}, xzr\ncbz {graph}, 119f\n",
+            "add {op}, {op}, #32\nadd {stream}, {stream}, #2\nmov {left}, xzr\n",
             "lsl {s}, {s}, #3\nlsl {tmp}, {pa}, {s}\n",
             $branch,
             " ",
@@ -379,7 +371,7 @@ macro_rules! branch_row {
             "ldrb {tmp:w}, [{op}, #26]\nldr {pa}, [{regs}, {d}, lsl #3]\n",
             "tbz {tok:w}, #7, 6f\nldr {pb}, [{op}, #16]\nb 7f\n",
             "6: ldr {pb}, [{regs}, {s}, lsl #3]\n7: mov {pending}, {op}\n",
-            "add {op}, {op}, #32\nadd {stream}, {stream}, #2\nmov {left}, xzr\ncbz {graph}, 119f\n",
+            "add {op}, {op}, #32\nadd {stream}, {stream}, #2\nmov {left}, xzr\n",
             "neg {tmp}, {tmp}\nlsl {d}, {pa}, {tmp}\nlsl {s}, {pb}, {tmp}\n",
             "cmp {d}, {s}\nb.",
             $cc,
@@ -394,28 +386,31 @@ macro_rules! branch_row {
 }
 
 macro_rules! branch_exits {
-    ($kind:ident, $cc:literal, $yes:literal, $no:literal) => {
+    ($kind:ident, $cc:literal, $yes:literal, $no:literal $(, $cold:literal)?) => {
+        branch_exits!($yes, $no)
+    };
+    ($yes:literal, $no:literal) => {
         concat!(
             $no,
             ": ",
-            links::cached!(48),
+            links::cached!(fall),
             $yes,
             ": ",
-            links::cached!(64)
+            links::cached!(taken)
         )
     };
 }
 
 macro_rules! read_lhs {
-    ($rhs:expr $(, $store:expr)?) => {
+    ($rhs:expr $(, $store:expr)?; $b:literal, $h:literal, $w:literal, $q:literal) => {
         concat!(
-            row!(guard!(), "ldarb {pa:w}, [{addr}]", $rhs, "mov {pending}, {op}"
+            row!(concat!($b, ":"), guard!(), "ldarb {pa:w}, [{addr}]", $rhs, "mov {pending}, {op}"
                 $(, concat!($store, "b {v:w}, [{addr}]"))?),
-            row!(guard!(1), "ldarh {pa:w}, [{addr}]", $rhs, "mov {pending}, {op}"
+            row!(concat!($h, ":"), guard!(1), "ldarh {pa:w}, [{addr}]", $rhs, "mov {pending}, {op}"
                 $(, concat!($store, "h {v:w}, [{addr}]"))?),
-            row!(guard!(3), "ldar {pa:w}, [{addr}]", $rhs, "mov {pending}, {op}"
+            row!(concat!($w, ":"), guard!(3), "ldar {pa:w}, [{addr}]", $rhs, "mov {pending}, {op}"
                 $(, concat!($store, " {v:w}, [{addr}]"))?),
-            row!(guard!(7), "ldar {pa}, [{addr}]", $rhs, "mov {pending}, {op}"
+            row!(concat!($q, ":"), guard!(7), "ldar {pa}, [{addr}]", $rhs, "mov {pending}, {op}"
                 $(, concat!($store, " {v}, [{addr}]"))?)
         )
     };
@@ -432,6 +427,8 @@ pub(super) mod frames;
 pub(super) mod indexed;
 mod indirect;
 pub(super) mod pairs;
+pub(super) mod predicates;
+use predicates::predicate_row;
 mod streams;
 mod updates;
 
@@ -472,7 +469,11 @@ pub(super) unsafe fn run(
     // A guard precedes every mutation of the pending producer for that op.
     unsafe {
         core::arch::asm!(
-            "adr {table}, 3f",
+            // Keep the direct-map base and generation live for the chain.
+            // No graph means no chained transfers, including fused tails.
+            "mov {bank}, xzr", "cbz {graph}, 690f",
+            "ldp {bank}, {generation}, [{graph}, #48]",
+            "690: adr {table}, 3f",
             // Decline the entire prefix if a linker lost the table alignment.
             "tst {table}, #0x3fff", "b.ne 9f",
             select!(),
@@ -492,7 +493,14 @@ pub(super) unsafe fn run(
             binary!("x", "orr", concat!("tbnz {tok:w}, #7, 375f\n", ri!()), put!()),
             binary!("x", "eor", concat!("tbnz {tok:w}, #7, 371f\n", ri!()), put!()),
             row!("tbnz {tok:w}, #7, 60f", "ldr {v}, [{op}, #16]", put!()),
-            shifts!("w", "tbnz {tok:w}, #7, 31f"), shifts!("x", "tbnz {tok:w}, #7, 89f"),
+            // 28..33. Immediate shifts. Only the 32-bit left and right
+            // shifts share their rows with the masked merge handlers.
+            binary!("w", "lsl", concat!("tbnz {tok:w}, #7, 632f\n", ri!()), put!()),
+            binary!("w", "lsr", concat!("tbnz {tok:w}, #7, 633f\n", ri!()), put!()),
+            binary!("w", "asr", concat!("tbnz {tok:w}, #7, 31f\n", ri!()), put!()),
+            binary!("x", "lsl", ri!(), put!()),
+            binary!("x", "lsr", ri!(), put!()),
+            binary!("x", "asr", concat!("tbnz {tok:w}, #7, 89f\n", ri!()), put!()),
             cl!("lsl"), cl!("lsr"), cl!("asr"),
             extend!("uxtb", "w"),
             row!("tbnz {tok:w}, #7, 50f", "ldr {v}, [{regs}, {s}, lsl #3]", "uxth {v:w}, {v:w}", put!()),
@@ -501,12 +509,12 @@ pub(super) unsafe fn run(
             row!("tbz {tok:w}, #7, 5f", "ldr {addr}, [{op}, #8]", "cbnz {s:w}, 83f", "b 8f",
                  "5:", address!(), "8: str {addr}, [{regs}, {d}, lsl #3]"),
             row!("tbnz {tok:w}, #7, 390f", guard!(), "ldarb {v:w}, [{addr}]", put!()),
-            load_row!(1, "h", "{v:w}"),
-            load_row!(3, "", "{v:w}"),
-            load_row!(7, "", "{v}"),
+            load_row!(1, "h", "{v:w}", concat!("tbnz {tok:w}, #7, 701f\n", guard!())),
+            load_row!(3, "", "{v:w}", concat!("tbnz {tok:w}, #7, 624f\n", guard!())),
+            load_row!(7, "", "{v}", concat!("tbnz {tok:w}, #7, 623f\n", guard!())),
             row!("mov {target}, {tok}", guard!(), "ldr {v}, [{regs}, {d}, lsl #3]",
                  "tbz {target:w}, #7, 6f", "lsr {v}, {v}, #8", "6: stlrb {v:w}, [{addr}]"),
-            ordered_store!(1, "h", "{v:w}", "ldr {v}, [{regs}, {d}, lsl #3]"),
+            ordered_store!(1, "h", "{v:w}", "ldr {v}, [{regs}, {d}, lsl #3]", concat!("tbnz {tok:w}, #7, 704f\n", guard!())),
             ordered_store!(3, "", "{v:w}", "ldr {v}, [{regs}, {d}, lsl #3]"),
             ordered_store!(7, "", "{v}", "ldr {v}, [{regs}, {d}, lsl #3]"),
             pairs::slot!("w", "add", 3, "{pb:w}", 400),
@@ -534,11 +542,11 @@ pub(super) unsafe fn run(
             row!("tbnz {tok:w}, #7, 140f", guard!(), "ldr {v:w}, [{op}, #16]", "stlrb {v:w}, [{addr}]"),
             ordered_store!(1, "h", "{v:w}", "ldr {v:w}, [{op}, #16]", concat!("tbnz {tok:w}, #7, 505f\n", guard!())),
             ordered_store!(3, "", "{v:w}", "ldr {v:w}, [{op}, #16]", concat!("tbnz {tok:w}, #7, 506f\n", guard!())),
-            ordered_store!(7, "", "{v}", "ldr {v}, [{op}, #16]"),
-            read_lhs!(ri!(), "add {v}, {pa}, {pb}\ncbz {d:w}, 5f\norr {v}, {pa}, {pb}\n5: stlr"),
-            read_lhs!(ri!(), "sub {v}, {pa}, {pb}\ncbz {d:w}, 5f\nand {v}, {pa}, {pb}\n5: stlr"),
-            read_lhs!(ri!()),
-            read_lhs!(memory_rhs!()),
+            ordered_store!(7, "", "{v}", "ldr {v}, [{op}, #16]", concat!("tbnz {tok:w}, #7, 674f\n", guard!())),
+            // 74..89. Keep short sign, comparison and test tails in
+            // the table. Each plain selector still names its memory row.
+            predicates::sign_rows!(),
+            predicates::low!(predicate_row),
             // 90..95. Sign extension through 64 bits.
             row!("tbnz {tok:w}, #7, 120f", guard!(), "ldarb {v:w}, [{addr}]", "sxtb {v:w}, {v:w}", put!()),
             row!("tbnz {tok:w}, #7, 135f", ordered_load!(1, "h", "{v:w}"), "sxth {v:w}, {v:w}", put!()),
@@ -550,10 +558,10 @@ pub(super) unsafe fn run(
             // Share the LEA rows with full-register moves. Read or write
             // exactly one Q register, with the same barriers as vector::narrow.
             row!("tbz {tok:w}, #7, 150f", address!(), guard!(vector),
-                 "ldr q0, [{addr}]", "dmb ishld", "str q0, [{xmm}, {d}, lsl #4]", "b 151f",
-                 "150:", base!(), "mov {v:w}, {addr:w}", put!(), "151:"),
+                 "ldr q0, [{addr}]", "dmb ishld", "add {tmp}, {regs}, #{xmm_off}", "str q0, [{tmp}, {d}, lsl #4]", "b 151f",
+                 "150: ldr {addr}, [{op}, #8]", "ldr {tmp}, [{regs}, {s}, lsl #3]", "add {v:w}, {addr:w}, {tmp:w}", put!(), "151:"),
             row!("tbz {tok:w}, #7, 150f", address!(), guard!(vector),
-                 "ldr q0, [{xmm}, {d}, lsl #4]", "dmb ishst", "str q0, [{addr}]", "b 151f",
+                 "add {tmp}, {regs}, #{xmm_off}", "ldr q0, [{tmp}, {d}, lsl #4]", "dmb ishst", "str q0, [{addr}]", "b 151f",
                  "150:", base!(), "str {addr}, [{regs}, {d}, lsl #3]", "151:"),
             row!(guard!(base), "ldarb {v:w}, [{addr}]", put!()),
             load_row!(1, "h", "{v:w}", guard!(base)),
@@ -569,11 +577,16 @@ pub(super) unsafe fn run(
             row!(guard!(base), "tst {addr}, #7", "b.ne 9f", "ldar {pa}, [{addr}]", ri!(), "mov {pending}, {op}"),
             // 110..123. TEST and CMP immediately followed by Jcc.
             branch_table!(branch_row),
-            // 124..127. Unlocked ADD with a register source.
-            read_lhs!(memory_rhs!(), "add {v}, {pa}, {pb}\nstlr"),
+            // 124..127. Wider memory comparisons against zero.
+            predicates::high!(predicate_row),
             // Keep every short test-bit branch on the same side of the
             // 16 KiB alignment padding as its row. Growth of a helper or
             // another inlined copy must not put its label out of reach.
+            read_lhs!(ri!(), "add {v}, {pa}, {pb}\ncbz {d:w}, 5f\norr {v}, {pa}, {pb}\n5: stlr"; 600, 601, 602, 603),
+            read_lhs!(ri!(), "sub {v}, {pa}, {pb}\ncbz {d:w}, 5f\nand {v}, {pa}, {pb}\n5: stlr"; 604, 605, 606, 607),
+            read_lhs!(ri!(); 608, 609, 610, 611),
+            read_lhs!(memory_rhs!(); 612, 613, 614, 615),
+            read_lhs!(memory_rhs!(), "add {v}, {pa}, {pb}\nstlr"; 616, 617, 618, 619),
             streams::extract!(),
             streams::field_lookup!(),
             // The decoder resolved the address, never the contents. Use
@@ -606,6 +619,9 @@ pub(super) unsafe fn run(
             self::bytes::join!(),
             self::bytes::table_load!(),
             self::indexed::count_and_compare!(),
+            self::indexed::load_advance!(),
+            bytes::merge!(),
+            predicates::byte_pairs!(),
             updates::increment!(),
             // SHR r64,imm / TZCNT r32,src32 / OR r32,imm. Preserve both
             // destinations in program order, including when they alias.
@@ -771,7 +787,9 @@ pub(super) unsafe fn run(
             "stlr {v}, [{addr}]", "b 364f",
             "363: dmb ish", "str {v}, [{addr}]",
             "364: add {op}, {op}, #32", "mov {left}, xzr",
-            "362: cbz {graph}, 119f", "b 365f",
+            // The relative table already resolved the destination. This
+            // jump has no return-slot access or stack update.
+            "362: cbz {graph}, 119f", self::indirect::lookup!(),
             // DIV r32 uses the full EDX:EAX dividend. The quotient fits
             // iff EDX < divisor, which excludes zero too. DIV r64 needs
             // a zero high half for UDIV. On any miss leave both implicit
@@ -815,6 +833,8 @@ pub(super) unsafe fn run(
             slot_shift = const BlockCache::SLOT_SHIFT,
             frame_setup = const frames::SETUP,
             relative_lea = const 41 | VARIANT,
+            sign_byte = const predicates::SIGNED_BYTE,
+            masked_merge = const self::bytes::MASKED_MERGE,
             count_byte = const self::indexed::COUNT_BYTE,
             from_copy = const self::indexed::FROM_COPY,
             after_store = const self::indexed::AFTER_STORE,
@@ -827,13 +847,17 @@ pub(super) unsafe fn run(
             call_op = const K_CALL,
             call_reg = const K_CALL_R,
             call_mem = const K_CALL_M,
-            edge_bits = const edges::BITS,
+            edge_mask = const ((1usize << edges::BITS) - 1) << 5,
+            bank = out(reg) _,
+            generation = out(reg) _,
             edge_width = const edges::BITS + 1,
             current = inout(reg) cursor.entry,
             budget = inout(reg) cursor.budget,
             links = inout(reg) cursor.links,
-            regs = in(reg) cpu.gpr.as_mut_ptr(),
-            xmm = in(reg) cpu.xmm.as_mut_ptr(),
+            // Use one CPU base for the GPR file and the two XMM rows,
+            // leaving a host register free for the edge generation.
+            regs = in(reg) core::ptr::from_mut(cpu),
+            xmm_off = const core::mem::offset_of!(Cpu, xmm),
             out("v0") _,
             stream = inout(reg) tokens => _,
             op = inout(reg) ops => _,

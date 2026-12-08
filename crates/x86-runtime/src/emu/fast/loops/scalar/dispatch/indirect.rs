@@ -13,8 +13,7 @@ const _: () = assert!(BLK_MAX_INSNS == 32);
 macro_rules! read_target {
     () => {
         concat!(
-            // Register CALL reads its target before the push. Computed
-            // table jumps enter at 365 with the live sum already in target.
+            // Register CALL reads its target before the push.
             "and {tmp}, {tok}, #15\n",
             "ldr {target}, [{regs}, {tmp}, lsl #3]\nb 365f\n",
             // Require the same budget as run_chain before consuming a
@@ -41,16 +40,35 @@ macro_rules! read_target {
     };
 }
 
-// Only the target and the generation identify this destination. Use
-// both banks, falling back to the regular slot proof on any mismatch,
-// a disabled cache or an address wider than the complete 48-bit field.
-macro_rules! lookup {
+// Both forms of indirect CALL share an entry with the corresponding
+// JMP. Only a call pushes its return IP after the target and budget fit.
+macro_rules! call_if_needed {
     () => {
         concat!(
-            "365: ldp {memo}, {key}, [{graph}, #48]\nlsl {key}, {key}, #15\ncbz {memo}, 315f\n",
-            "lsr {tmp}, {target}, #48\ncbnz {tmp}, 314f\norr {key}, {key}, {target}\n",
+            "ldrb {tmp:w}, [{op}, #24]\ncmp {tmp:w}, #{call_reg}\n",
+            "ccmp {tmp:w}, #{call_mem}, #4, ne\nb.ne 318f\n",
+            links::push_return!("{tmp:w}"),
+            // Pass the just-pushed RSP to a matching frame setup, without
+            // specializing the stored selector shared by other transfers.
+            "ubfx {tmp}, {v}, #48, #8\ncmp {tmp}, #{frame_setup}\n",
+            "b.ne 318f\norr {v}, {v}, #0x2000000000000\n",
+            "318:\n"
+        )
+    };
+}
+pub(super) use call_if_needed;
+
+// A table jump, a return and a register or memory transfer all use the
+// same destination proof. Emit a separate BR at each site so these
+// unrelated target distributions do not share one host branch. A miss
+// goes to full validation with the already consumed target intact.
+macro_rules! lookup {
+    ($($work:expr_2021)?) => {
+        concat!(
+            "orr {key}, {generation}, #0x100000000\ncbz {bank}, 314f\n",
+            "lsr {tmp}, {target}, #48\ncbnz {tmp}, 314f\norr {key}, {target}, {key}, lsl #16\n",
             "eor {tmp}, {target}, {target}, lsr #12\nubfx {tmp}, {tmp}, #0, #{edge_width}\n",
-            "add {memo}, {memo}, {tmp}, lsl #4\nldp {tmp}, {v}, [{memo}]\n",
+            "add {memo}, {bank}, {tmp}, lsl #4\nldp {tmp}, {v}, [{memo}]\n",
             "cmp {tmp}, {key}\nb.ne 315f\n",
             "ldrb {d:w}, [{current}, #12]\nubfx {tok}, {v}, #40, #5\n",
             "sub {d:w}, {budget:w}, {d:w}\ncmp {d:w}, {tok:w}\nb.ls 119f\n",
@@ -58,19 +76,8 @@ macro_rules! lookup {
             "ubfx {tmp}, {v}, #21, #18\nadd {addr}, {addr}, {tmp}, lsl #5\n",
             "and {tmp}, {v}, #0xfffff\nadd {s}, {s}, {tmp}, lsl #5\n",
             "add {stream}, {stream}, {tmp}, lsl #1\n",
-            // The same destination can be reached by CALL, JMP and RET.
-            // Apply only this edge's stack effects after its budget fits.
-            "cmp {left}, #32\nb.ls 317f\n",
-            self::indirect::pop_return!(),
-            "b 318f\n",
-            "317: ldrb {tmp:w}, [{op}, #24]\ncmp {tmp:w}, #{call_reg}\n",
-            "ccmp {tmp:w}, #{call_mem}, #4, ne\nb.ne 318f\n",
-            links::push_return!("{tmp:w}"),
-            // Pass the just-pushed RSP to a matching frame setup, without
-            // specializing the stored selector shared by other transfers.
-            "ubfx {tmp}, {v}, #48, #8\ncmp {tmp}, #{frame_setup}\n",
-            "b.ne 318f\norr {v}, {v}, #0x2000000000000\n",
-            "318: mov {op}, {s}\nmov {left}, {tok}\nmov {current}, {addr}\n",
+            $($work,)?
+            "mov {op}, {s}\nmov {left}, {tok}\nmov {current}, {addr}\n",
             "mov {budget:w}, {d:w}\nadd {links:w}, {links:w}, #1\n",
             "add {stream}, {stream}, #2\nlsr {tok}, {v}, #48\n",
             select!(ready),

@@ -97,23 +97,46 @@ fn scalar_direct_links_span_the_full_arena_in_both_directions() {
     bc.arm_tokens.copy_within(old..old + 3, high);
     bc.index[0] = first;
     bc.index[0].taken_slot = last as u32 + 1;
+    bc.index[0].fall_slot = last as u32 + 1;
     bc.index[last] = second;
     bc.index[last].off = high as u32;
     bc.index[last].taken_slot = 1;
     bc.scalar_edges.publish(first.burst_tag);
 
-    for _ in 0..2 {
-        let mut cpu = Cpu::new_zeroed();
-        cpu.rip = head;
-        cpu.jx.lb_on = 0;
-        let p = unsafe { scalar::run_chain(&mut cpu, &bc, 0, epoch, 130) };
-        assert_eq!((p.slot, p.steps, p.done, p.table_chains), (0, 128, 2, 42));
-        assert_eq!((cpu.gpr[0], cpu.gpr[8], cpu.gpr[9]), (22, 231, 231));
-        assert!(cpu.cf && !cpu.zf);
-        assert_eq!(cpu.rip, head);
-        // Force the next run to rely on the warm records alone.
-        bc.index[0].taken_slot = 0;
-        bc.index[last].taken_slot = 0;
+    // Both outcomes have the same guest destination. Populate each
+    // half of the pair, then force the remaining cuts to use warm hits.
+    for input in [0, 7] {
+        for budget in (3..=130).rev() {
+            let mut cpu = Cpu::new_zeroed();
+            cpu.rip = head;
+            cpu.jx.lb_on = 0;
+            cpu.gpr[2] = input;
+            let p = unsafe { scalar::run_chain(&mut cpu, &bc, 0, epoch, budget) };
+            let blocks = budget / 3;
+            let via = u64::from(blocks / 2);
+            let sum = via * (via + 1) / 2;
+            assert_eq!(
+                (p.steps, p.done, p.table_chains),
+                (blocks * 3 - 1, 2, blocks - 1)
+            );
+            assert_eq!(
+                (cpu.gpr[0], cpu.gpr[8], cpu.gpr[9]),
+                (u64::from(blocks.div_ceil(2)), sum, sum)
+            );
+            if blocks % 2 == 1 {
+                assert_eq!((p.slot, cpu.rip), (0, head));
+                assert_eq!((cpu.cf, cpu.zf), (input < 7, input == 7));
+            } else {
+                assert_eq!((p.slot, cpu.rip), (last, second.ip));
+                assert!(!cpu.cf && !cpu.zf);
+            }
+            if input < 7 {
+                bc.index[0].taken_slot = 0;
+            } else {
+                bc.index[0].fall_slot = 0;
+            }
+            bc.index[last].taken_slot = 0;
+        }
     }
 }
 

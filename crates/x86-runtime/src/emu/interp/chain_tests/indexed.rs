@@ -28,6 +28,7 @@ fn scalar_counted_byte_uses_only_a_matching_pointer_and_retires_the_counter_on_a
             let source = bc.index[start].off as usize;
             let off = bc.index[check].off as usize;
             let shared = bc.arm_tokens[off];
+            assert_eq!(bc.arm_tokens[source] as u8, 73 | 128);
             assert_eq!(shared as u8, 22 | 128);
             for (byte, counter) in [(0, 0), (128, u64::MAX), (129, i64::MAX as u64), (255, 42)] {
                 let mut bytes = [byte; 8];
@@ -191,5 +192,140 @@ fn scalar_relative_index_survives_a_zero_extending_copy_or_a_real_spill() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn scalar_pointer_advance_reaches_a_checked_table_without_caching_guest_memory() {
+    for (copy, spill) in [
+        (false, None),
+        (true, None),
+        (false, Some(rsi)),
+        (true, Some(r11)),
+    ] {
+        let head = guest(|a| {
+            let mut check = a.create_label();
+            let mut other = a.create_label();
+            if copy {
+                a.mov(rbx, r11).unwrap();
+            } else {
+                a.mov(rbx, qword_ptr(rdi + 1)).unwrap();
+            }
+            a.mov(rsi, qword_ptr(rdi + 10)).unwrap();
+            a.add(rsi, 3).unwrap();
+            a.jmp(check).unwrap();
+            a.set_label(&mut check).unwrap();
+            a.add(rbx, 1).unwrap();
+            a.movzx(r13d, byte_ptr(rsi + 2)).unwrap();
+            a.cmp(r13, 1).unwrap();
+            a.ja(other).unwrap();
+            if let Some(value) = spill {
+                a.mov(qword_ptr(rdi + 19), value).unwrap();
+            }
+            a.lea(rcx, qword_ptr(rdx)).unwrap();
+            a.movsxd(rax, dword_ptr(rcx + r13 * 4)).unwrap();
+            a.add(rax, rcx).unwrap();
+            a.jmp(rax).unwrap();
+            a.mov(r9d, 1).unwrap();
+            a.jmp(r10).unwrap();
+            a.set_label(&mut other).unwrap();
+            a.mov(r9d, 2).unwrap();
+            a.jmp(r10).unwrap();
+        });
+        let (mut bc, ips, epoch) = stamp::<5>(head);
+        let [start, check, table, default, other] = ips.map(BlockCache::slot);
+        let off = bc.index[start].off as usize;
+        assert_eq!(
+            bc.arm_tokens[off] as u8,
+            if copy { 45 | 128 } else { 44 | 128 }
+        );
+        let lookup = bc.index[table].off as usize;
+        let base = head + 1025;
+        // Give the resolved LEA the same absolute base as the real
+        // decoder. Use unaligned table entries and change them on hits.
+        let prefix = usize::from(spill.is_some());
+        bc.ops[lookup + prefix].base = fast::RNONE;
+        bc.ops[lookup + prefix].disp = base as i64;
+        let (tag, mask) = scalar::prepare(&bc.ops, &mut bc.arm_tokens, lookup, 4 + prefix).unwrap();
+        bc.index[table].burst_tag = tag;
+        bc.index[table].burst_data = mask;
+        let shared = bc.arm_tokens[lookup];
+        let mut data = [0u8; 64];
+        let mut cpu = Cpu::new_zeroed();
+        cpu.rip = head;
+        cpu.gpr[7] = data.as_mut_ptr() as u64;
+        cpu.gpr[10] = 0x1234;
+        cpu.gpr[11] = u64::MAX;
+        cpu.gpr[13] = u64::MAX;
+        data[1..9].copy_from_slice(&u64::MAX.to_le_bytes());
+        for (index, offset, dest) in [(0, 25, 3), (1, 31, 4), (1, 49, 3), (0, 43, 4), (2, 25, 4)] {
+            data[19..27].fill(0);
+            let source = cpu.gpr[7] + offset;
+            data[10..18].copy_from_slice(&source.to_le_bytes());
+            data[offset as usize + 5] = index;
+            if index <= 1 {
+                let slot = base + u64::from(index) * 4;
+                let rel = ips[dest].wrapping_sub(base) as i32;
+                unsafe { core::ptr::write_unaligned(slot as *mut i32, rel) };
+            }
+            for track in [1, 0] {
+                cpu.jx.lb_on = track;
+                compare_cuts(&mut bc, ips, epoch, &cpu, &mut data, 16);
+            }
+            data[19..27].fill(0);
+            let mut run = cpu.clone();
+            let p = unsafe { scalar::run_chain(&mut run, &bc, start, epoch, 16) };
+            assert_eq!(p.slot, if dest == 3 { default } else { other });
+            assert_eq!(p.table_chains, if index <= 1 { 3 } else { 2 });
+            assert_eq!(run.gpr[3], 0);
+            assert_eq!(run.gpr[6], source + 3);
+            assert_eq!(run.gpr[9], dest as u64 - 2);
+            assert_eq!(run.gpr[13], u64::from(index));
+            let stored = match spill {
+                Some(reg) if index <= 1 && reg == rsi => source + 3,
+                Some(_) if index <= 1 => u64::MAX,
+                _ => 0,
+            };
+            assert_eq!(&data[19..27], &stored.to_le_bytes());
+            assert_eq!(bc.arm_tokens[lookup], shared);
+            if index <= 1 {
+                // Check both direct records before an indirect hit can
+                // replace either slot in the shared edge cache.
+                let mut cut = cpu.clone();
+                let p =
+                    unsafe { scalar::run_chain(&mut cut, &bc, start, epoch, 12 + prefix as u32) };
+                assert_eq!(
+                    (p.slot, p.steps, p.done),
+                    (table, 11 + prefix as u32, 3 + prefix)
+                );
+                let count = bc.arm_tokens[bc.index[check].off as usize];
+                assert_eq!(
+                    bc.scalar_edges.first_token(&bc.ops[off + 3], true),
+                    Some(count | 1)
+                );
+                let branch = &bc.ops[bc.index[check].off as usize + 3];
+                assert_eq!(
+                    bc.scalar_edges.first_token(branch, false),
+                    Some(if spill.is_some() {
+                        (shared & 0xff00) | (72 | 128)
+                    } else {
+                        shared | 0x4000
+                    })
+                );
+            }
+        }
+
+        // A failed second guard can commit the copy, never the ADD.
+        // The load-first variant must stop before either memory access.
+        cpu.gpr[7] = 0;
+        cpu.gpr[6] = 42;
+        cpu.gpr[3] = 7;
+        cpu.cf = true;
+        let flags = (cpu.rflags(), cpu.pfv);
+        let p = unsafe { scalar::run_chain(&mut cpu, &bc, start, epoch, 16) };
+        assert_eq!(p.done, usize::from(copy));
+        assert_eq!(cpu.gpr[3], if copy { u64::MAX } else { 7 });
+        assert_eq!(cpu.gpr[6], 42);
+        assert_eq!((cpu.rflags(), cpu.pfv), flags);
     }
 }
