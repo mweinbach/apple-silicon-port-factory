@@ -402,7 +402,7 @@ macro_rules! branch_exits {
 }
 
 macro_rules! read_lhs {
-    ($rhs:expr $(, $store:expr)?; $b:literal, $h:literal, $w:literal, $q:literal) => {
+    ($rhs:expr_2021 $(, $store:expr_2021)?; $b:literal, $h:literal, $w:literal, $q:literal) => {
         concat!(
             row!(concat!($b, ":"), guard!(), "ldarb {pa:w}, [{addr}]", $rhs, "mov {pending}, {op}"
                 $(, concat!($store, "b {v:w}, [{addr}]"))?),
