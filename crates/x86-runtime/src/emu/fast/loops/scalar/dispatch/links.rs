@@ -313,6 +313,7 @@ macro_rules! follow {
             predicates::high!(branch_exits),
             branch_exits!(516, 515),
             branch_exits!(518, 517),
+            predicates::memory!(branch_exits),
             // A warm direct call still guards and writes a new stack slot.
             "303: tbnz {tok:w}, #12, 305f\n",
             links::cached!(taken, links::push_return!("{tok:w}"); links::enter_frame!()),

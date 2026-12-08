@@ -317,3 +317,123 @@ fn scalar_byte_pairs_observe_both_live_inputs_and_the_final_flags() {
         }
     }
 }
+
+#[test]
+fn scalar_memory_comparisons_choose_both_arms_and_keep_raw_flag_inputs() {
+    for row in [31, 32, 48, 49, 69, 107, 109, 110, 111, 112, 113] {
+        let head = guest(|a| {
+            let mut yes = a.create_label();
+            match row {
+                31 => {
+                    a.mov(r8, qword_ptr(rcx)).unwrap();
+                    a.cmp(r8, qword_ptr(rcx + 8))
+                }
+                32 => a.cmp(r8d, dword_ptr(rcx + rdx * 4 + 4)),
+                48 | 49 => a.cmp(dword_ptr(rcx + 8), r8d),
+                69 | 107 => a.cmp(qword_ptr(rcx + 8), r8),
+                109 => a.cmp(r8d, dword_ptr(rcx + 8)),
+                110 => a.cmp(r8w, word_ptr(rcx + 8)),
+                111 => a.cmp(word_ptr(rcx + 8), -1),
+                112 => a.cmp(dword_ptr(rcx + rdx * 4 + 4), 0),
+                _ => a.cmp(r8, qword_ptr(rcx + 8)),
+            }
+            .unwrap();
+            match row {
+                31 => a.jge(yes),
+                48 | 109 => a.jne(yes),
+                69 => a.je(yes),
+                107 => a.jl(yes),
+                111 => a.jb(yes),
+                112 => a.jns(yes),
+                _ => a.jae(yes),
+            }
+            .unwrap();
+            a.mov(r9d, 1).unwrap();
+            a.jmp(r10).unwrap();
+            a.set_label(&mut yes).unwrap();
+            a.mov(r9d, 2).unwrap();
+            a.jmp(r10).unwrap();
+        });
+        let (mut bc, ips, epoch) = stamp::<3>(head);
+        let start = BlockCache::slot(head);
+        let off = bc.index[start].off as usize;
+        assert_eq!(bc.arm_tokens[off] as u8, row | 128, "row {row}");
+        let mut words = [0u64; 4];
+        let data = unsafe { core::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), 32) };
+        let mut cpu = Cpu::new_zeroed();
+        cpu.rip = head;
+        cpu.gpr[2] = 1;
+        cpu.gpr[10] = 0x1234;
+        cpu.last_bits.fill(8);
+        let mut arms = 0;
+        for (a, b) in [
+            (0u64, 0u64),
+            (0, 1),
+            (1, 0),
+            (u64::MAX, 1 << 63),
+            (1 << 63, u64::MAX),
+            (0xffff_ffff_0000_0000, 0x8000_ffff),
+            (0x8000, 0xffff_ffff_ffff_8000),
+        ] {
+            for offset in [0, 7] {
+                data[offset..offset + 8].copy_from_slice(&a.to_le_bytes());
+                data[offset + 8..offset + 16].copy_from_slice(&b.to_le_bytes());
+                cpu.gpr[1] = data.as_mut_ptr() as u64 + offset as u64;
+                cpu.gpr[8] = a;
+                for track in [1, 0] {
+                    cpu.jx.lb_on = track;
+                    compare_cuts(&mut bc, ips, epoch, &cpu, data, 7);
+                }
+                if offset == 0 {
+                    let mut run = cpu.clone();
+                    let p = unsafe { scalar::run_chain(&mut run, &bc, start, epoch, 7) };
+                    assert_eq!(p.table_chains, 1);
+                    arms |= run.gpr[9];
+                }
+            }
+        }
+        assert_eq!(arms, 3, "row {row}");
+    }
+}
+
+#[test]
+fn scalar_double_read_retires_only_the_completed_load_on_a_guard_exit() {
+    for alias in [false, true] {
+        let head = guest(|a| {
+            let mut end = a.create_label();
+            let dst = if alias { rcx } else { r8 };
+            a.cmp(rdx, 5).unwrap();
+            a.mov(dst, qword_ptr(rcx)).unwrap();
+            a.cmp(dst, qword_ptr(rcx + 8)).unwrap();
+            a.jge(end).unwrap();
+            a.set_label(&mut end).unwrap();
+        });
+        let (mut bc, _, epoch) = stamp::<1>(head);
+        let start = BlockCache::slot(head);
+        let off = bc.index[start].off as usize;
+        assert_eq!(bc.arm_tokens[off + 1] as u8 == 31 | 128, !alias);
+        let value = 17u64;
+        let mut cpu = Cpu::new_zeroed();
+        cpu.rip = head;
+        cpu.gpr[8] = u64::MAX;
+        let mut flags = cpu.clone();
+        flags.update_flags_sub(0, 5, 64);
+        // Force the second address below the allowed range even when
+        // the first load did not replace the base.
+        bc.ops[off + 2].disp = -(core::ptr::addr_of!(value) as i64);
+        for first in [false, true] {
+            let mut run = cpu.clone();
+            run.gpr[1] = if first {
+                0
+            } else {
+                core::ptr::addr_of!(value) as u64
+            };
+            let p = unsafe { scalar::run_chain(&mut run, &bc, start, epoch, 5) };
+            assert_eq!(p.done, if first { 1 } else { 2 });
+            if !first {
+                assert_eq!(run.gpr[if alias { 1 } else { 8 }], value);
+            }
+            assert_eq!((run.rflags(), run.pfv), (flags.rflags(), flags.pfv));
+        }
+    }
+}

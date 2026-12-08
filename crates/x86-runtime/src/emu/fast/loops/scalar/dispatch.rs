@@ -331,10 +331,10 @@ macro_rules! compare_cc {
 macro_rules! branch_table {
     ($emit:ident) => {
         concat!(
-            $emit!(test, "cbz {tmp},", 201, 200),
-            $emit!(test, "cbnz {tmp},", 203, 202),
-            $emit!(test, "tbnz {tmp}, #63,", 205, 204),
-            $emit!(test, "tbz {tmp}, #63,", 207, 206),
+            $emit!(test, "cbz {tmp},", 201, 200, 110),
+            $emit!(test, "cbnz {tmp},", 203, 202, 111),
+            $emit!(test, "tbnz {tmp}, #63,", 205, 204, 112),
+            $emit!(test, "tbz {tmp}, #63,", 207, 206, 113),
             $emit!(cmp, "lo", 209, 208),
             $emit!(cmp, "hs", 211, 210),
             $emit!(cmp, "eq", 213, 212),
@@ -350,9 +350,12 @@ macro_rules! branch_table {
 }
 
 macro_rules! branch_row {
-    (test, $branch:literal, $yes:literal, $no:literal) => {
+    (test, $branch:literal, $yes:literal, $no:literal, $row:literal) => {
         concat!(
             ".p2align 7\n2:\n",
+            "tbnz {tok:w}, #7, 7",
+            $row,
+            "f\n",
             "ldr {pa}, [{regs}, {d}, lsl #3]\nmov {pending}, {op}\nmov {pb}, {pa}\n",
             "add {op}, {op}, #32\nadd {stream}, {stream}, #2\nmov {left}, xzr\n",
             "lsl {s}, {s}, #3\nlsl {tmp}, {pa}, {s}\n",
@@ -428,7 +431,7 @@ pub(super) mod indexed;
 mod indirect;
 pub(super) mod pairs;
 pub(super) mod predicates;
-use predicates::predicate_row;
+use predicates::{memory_row, predicate_row};
 mod streams;
 mod updates;
 
@@ -493,13 +496,13 @@ pub(super) unsafe fn run(
             binary!("x", "orr", concat!("tbnz {tok:w}, #7, 375f\n", ri!()), put!()),
             binary!("x", "eor", concat!("tbnz {tok:w}, #7, 371f\n", ri!()), put!()),
             row!("tbnz {tok:w}, #7, 60f", "ldr {v}, [{op}, #16]", put!()),
-            // 28..33. Immediate shifts. Only the 32-bit left and right
-            // shifts share their rows with the masked merge handlers.
+            // 28..33. Immediate shifts. The alternate left and right
+            // rows handle masked merges (32) and memory comparisons (64).
             binary!("w", "lsl", concat!("tbnz {tok:w}, #7, 632f\n", ri!()), put!()),
             binary!("w", "lsr", concat!("tbnz {tok:w}, #7, 633f\n", ri!()), put!()),
             binary!("w", "asr", concat!("tbnz {tok:w}, #7, 31f\n", ri!()), put!()),
-            binary!("x", "lsl", ri!(), put!()),
-            binary!("x", "lsr", ri!(), put!()),
+            binary!("x", "lsl", concat!("tbnz {tok:w}, #7, 731f\n", ri!()), put!()),
+            binary!("x", "lsr", concat!("tbnz {tok:w}, #7, 732f\n", ri!()), put!()),
             binary!("x", "asr", concat!("tbnz {tok:w}, #7, 89f\n", ri!()), put!()),
             cl!("lsl"), cl!("lsr"), cl!("asr"),
             extend!("uxtb", "w"),
@@ -515,8 +518,8 @@ pub(super) unsafe fn run(
             row!("mov {target}, {tok}", guard!(), "ldr {v}, [{regs}, {d}, lsl #3]",
                  "tbz {target:w}, #7, 6f", "lsr {v}, {v}, #8", "6: stlrb {v:w}, [{addr}]"),
             ordered_store!(1, "h", "{v:w}", "ldr {v}, [{regs}, {d}, lsl #3]", concat!("tbnz {tok:w}, #7, 704f\n", guard!())),
-            ordered_store!(3, "", "{v:w}", "ldr {v}, [{regs}, {d}, lsl #3]"),
-            ordered_store!(7, "", "{v}", "ldr {v}, [{regs}, {d}, lsl #3]"),
+            ordered_store!(3, "", "{v:w}", "ldr {v}, [{regs}, {d}, lsl #3]", concat!("tbnz {tok:w}, #7, 748f\n", guard!())),
+            ordered_store!(7, "", "{v}", "ldr {v}, [{regs}, {d}, lsl #3]", concat!("tbnz {tok:w}, #7, 749f\n", guard!())),
             pairs::slot!("w", "add", 3, "{pb:w}", 400),
             pairs::slot!("w", "sub", 3, "{pb:w}", 401),
             pairs::slot!("w", "and", 3, "{pb:w}", 402),
@@ -537,7 +540,7 @@ pub(super) unsafe fn run(
             compare!(concat!("tbnz {tok:w}, #7, 142f\n", guard!(), "ldarb {pb:w}, [{addr}]")),
             compare!(concat!("tbnz {tok:w}, #7, 139f\n", ordered_load!(1, "h", "{pb:w}"))),
             compare!(concat!("tbnz {tok:w}, #7, 145f\n", ordered_load!(3, "", "{pb:w}"))),
-            compare!(ordered_load!(7, "", "{pb}")),
+            compare!(concat!("tbnz {tok:w}, #7, 769f\n", ordered_load!(7, "", "{pb}"))),
             // 70..89. Immediate stores and ordinary (unlocked) memory ALU.
             row!("tbnz {tok:w}, #7, 140f", guard!(), "ldr {v:w}, [{op}, #16]", "stlrb {v:w}, [{addr}]"),
             ordered_store!(1, "h", "{v:w}", "ldr {v:w}, [{op}, #16]", concat!("tbnz {tok:w}, #7, 505f\n", guard!())),
@@ -572,13 +575,15 @@ pub(super) unsafe fn run(
             ordered_store!(3, "", "{v:w}", "ldr {v}, [{regs}, {d}, lsl #3]", guard!(base)),
             ordered_store!(7, "", "{v}", "ldr {v}, [{regs}, {d}, lsl #3]", guard!(base)),
             row!("tbnz {tok:w}, #7, 174f", guard!(base), ordered_load!(checked, 3, "", "{v:w}"), "sxtw {v}, {v:w}", put!()),
-            row!(guard!(base), "ldarb {pa:w}, [{addr}]", ri!(), "mov {pending}, {op}"),
+            row!("tbnz {tok:w}, #7, 7107f", guard!(base), "ldarb {pa:w}, [{addr}]", ri!(), "mov {pending}, {op}"),
             row!("tbnz {tok:w}, #7, 490f", guard!(base), "tst {addr}, #3", "b.ne 9f", "ldar {pa:w}, [{addr}]", ri!(), "mov {pending}, {op}"),
-            row!(guard!(base), "tst {addr}, #7", "b.ne 9f", "ldar {pa}, [{addr}]", ri!(), "mov {pending}, {op}"),
+            row!("tbnz {tok:w}, #7, 7109f", guard!(base), "tst {addr}, #7", "b.ne 9f", "ldar {pa}, [{addr}]", ri!(), "mov {pending}, {op}"),
             // 110..123. TEST and CMP immediately followed by Jcc.
+            // TEST rows share their alternate selectors with memory comparisons.
             branch_table!(branch_row),
             // 124..127. Wider memory comparisons against zero.
             predicates::high!(predicate_row),
+            predicates::memory!(memory_row),
             // Keep every short test-bit branch on the same side of the
             // 16 KiB alignment padding as its row. Growth of a helper or
             // another inlined copy must not put its label out of reach.

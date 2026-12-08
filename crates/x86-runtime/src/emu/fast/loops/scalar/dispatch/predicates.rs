@@ -64,9 +64,33 @@ pub(in super::super) fn fuse(ops: &[FastOp], rows: &mut [u16], cc: u8) {
         }
         return;
     }
+    // MOV r64, [base + a] / CMP r64, [base + b] / JGE. Both are
+    // base-only loads. Reusing the address register needs a non-aliasing
+    // destination. A failed second guard will still retire the MOV.
+    if code == 69 && cc == 14 && last.x & 63 == A_CMP && last.index == RNONE && n >= 2 {
+        let load = &ops[n - 2];
+        if rows[n - 2] as u8 == 101
+            && load.base == last.base
+            && load.r0 == last.r0
+            && load.r0 != load.base
+        {
+            rows[n - 2] = (rows[n - 2] & 0xff00) | u16::from(31 | VARIANT);
+            return;
+        }
+    }
     // The memory-first forms retain the ordinary alignment policy.
     // Only a comparison with zero can test the loaded sign bit directly.
     let id = match (code, last.x & 63, cc) {
+        (68, A_CMP, 4) => 32,
+        (88, A_CMP, 6) if last.index == RNONE => 48,
+        (88, A_CMP, 4) if last.index == RNONE => 49,
+        (89, A_CMP, 5) if last.index == RNONE => 69,
+        (89, A_CMP, 13) if last.index == RNONE => 107,
+        (68, A_CMP, 6) if last.index == RNONE => 109,
+        (67, A_CMP, 4) if last.index == RNONE => 110,
+        (83, A_CMP, 3) if last.index == RNONE => 111,
+        (84, A_CMP, 10) if last.imm == 0 => 112,
+        (69, A_CMP, 4) if last.index == RNONE => 113,
         (107, A_CMP, 5 | 6) => 78 + (cc - 5),
         (107, A_CMP, 9 | 10) if last.imm == 0 => 80 + (cc - 9),
         (65, A_TEST, 5 | 6) if last.kind == K_CMPJ_RI && last.w == 8 => 82 + (cc - 5),
@@ -238,7 +262,49 @@ macro_rules! high {
     };
 }
 
+// Use the high selector bit of rows whose ordinary operation has no
+// variant. The final column names the row, also used in label 7<row>.
+// Every comparison has its own taken and fall-through dispatch sites.
+macro_rules! memory {
+    ($emit:ident) => {
+        concat!(
+            $emit!(pair64, "cmp {pa}, {pb}\nb.ge", 801, 800, 31),
+            $emit!(indexed32, "cmp {pa:w}, {pb:w}\nb.hs", 803, 802, 32),
+            $emit!(mem32, "cmp {pa:w}, {pb:w}\nb.ne", 805, 804, 48),
+            $emit!(mem32, "cmp {pa:w}, {pb:w}\nb.hs", 807, 806, 49),
+            $emit!(mem64, "cmp {pa}, {pb}\nb.eq", 809, 808, 69),
+            $emit!(mem64, "cmp {pa}, {pb}\nb.lt", 811, 810, 107),
+            $emit!(reg32, "cmp {pa:w}, {pb:w}\nb.ne", 813, 812, 109),
+            $emit!(reg16, "cmp {pb:w}, {pa:w}, uxth\nb.ls", 815, 814, 110),
+            $emit!(imm16, "cmp {pa:w}, {pb:w}, uxth\nb.lo", 817, 816, 111),
+            $emit!(sign32, "tst {pa:w}, #0x80000000\nb.eq", 819, 818, 112),
+            $emit!(reg64, "cmp {pa}, {pb}\nb.hs", 821, 820, 113),
+        )
+    };
+}
+
 macro_rules! operands {
+    (pair64) => {
+        concat!(
+            "ldr {target}, [{regs}, {s}, lsl #3]\nldr {addr}, [{op}, #8]\n",
+            "ldr {memo}, [{op}, #40]\nadd {addr}, {addr}, {target}\n",
+            guard!(range),
+            ordered_load!(checked, 7, "", "{v}"),
+            put!(),
+            "\nadd {addr}, {target}, {memo}\nadd {op}, {op}, #32\nsub {left}, {left}, #1\n",
+            guard!(range),
+            ordered_load!(checked, 7, "", "{pb}"),
+            "mov {pa}, {v}\nadd {stream}, {stream}, #2"
+        )
+    };
+    (indexed32) => { concat!(ordered_load!(3, "", "{pb:w}"), "ldr {pa}, [{regs}, {d}, lsl #3]") };
+    (mem32) => { concat!(guard!(base), "tst {addr}, #3\nb.ne 9f\nldar {pa:w}, [{addr}]\n", memory_rhs!()) };
+    (mem64) => { concat!(guard!(base), "tst {addr}, #7\nb.ne 9f\nldar {pa}, [{addr}]\n", memory_rhs!()) };
+    (reg16) => { concat!(guard!(base), ordered_load!(checked, 1, "h", "{pb:w}"), "ldr {pa}, [{regs}, {d}, lsl #3]") };
+    (reg32) => { concat!(guard!(base), ordered_load!(checked, 3, "", "{pb:w}"), "ldr {pa}, [{regs}, {d}, lsl #3]") };
+    (reg64) => { concat!(guard!(base), ordered_load!(checked, 7, "", "{pb}"), "ldr {pa}, [{regs}, {d}, lsl #3]") };
+    (imm16) => { concat!(guard!(base), "tst {addr}, #1\nb.ne 9f\nldarh {pa:w}, [{addr}]\n", ri!()) };
+    (sign32) => { concat!(guard!(3), "ldar {pa:w}, [{addr}]\nmov {pb}, xzr") };
     (reg) => { concat!("ldr {pa}, [{regs}, {d}, lsl #3]\n", ri!()) };
     (signed) => { "ldr {pa}, [{regs}, {d}, lsl #3]\nmov {pb}, {pa}\nlsl {s}, {s}, #3\nlsl {tmp}, {pa}, {s}\ncmp {tmp}, #0" };
     (byte) => { concat!(guard!(base), "ldarb {pa:w}, [{addr}]\n", ri!()) };
@@ -248,23 +314,39 @@ macro_rules! operands {
     (qword) => { concat!(guard!(base), "tst {addr}, #7\nb.ne 9f\nldar {pa}, [{addr}]\nmov {pb}, xzr") };
 }
 
-macro_rules! predicate_row {
-    ($kind:ident, $test:literal, $yes:literal, $no:literal, $cold:literal) => {
-        predicates::hot!(
-            $cold,
-            concat!(
-                predicates::operands!($kind),
-                "\nmov {pending}, {op}\n",
-                "add {op}, {op}, #32\nadd {stream}, {stream}, #2\nmov {left}, xzr\n",
-                $test,
-                " ",
-                $yes,
-                "f\nb ",
-                $no,
-                "f\n"
-            )
+macro_rules! decision {
+    ($kind:ident, $test:literal, $yes:literal, $no:literal) => {
+        concat!(
+            predicates::operands!($kind),
+            "\nmov {pending}, {op}\n",
+            "add {op}, {op}, #32\nadd {stream}, {stream}, #2\nmov {left}, xzr\n",
+            $test,
+            " ",
+            $yes,
+            "f\nb ",
+            $no,
+            "f\n"
         )
     };
 }
 
-pub(super) use {high, hot, low, operands, predicate_row, sign, sign_rows};
+macro_rules! predicate_row {
+    ($kind:ident, $test:literal, $yes:literal, $no:literal, $cold:literal) => {
+        predicates::hot!($cold, predicates::decision!($kind, $test, $yes, $no))
+    };
+}
+
+macro_rules! memory_row {
+    ($kind:ident, $test:literal, $yes:literal, $no:literal, $row:literal) => {
+        concat!(
+            "7",
+            $row,
+            ": ",
+            predicates::decision!($kind, $test, $yes, $no)
+        )
+    };
+}
+
+pub(super) use {
+    decision, high, hot, low, memory, memory_row, operands, predicate_row, sign, sign_rows,
+};
