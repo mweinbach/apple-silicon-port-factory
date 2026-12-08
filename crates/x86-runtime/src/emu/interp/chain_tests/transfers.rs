@@ -353,6 +353,80 @@ fn scalar_transfer_checks_the_incoming_flag_producer_before_using_it() {
 }
 
 #[test]
+fn scalar_cached_join_rechecks_the_producer_before_each_setcc() {
+    let head = guest(|a| {
+        let mut via = a.create_label();
+        let mut join = a.create_label();
+        let mut yes = a.create_label();
+        a.cmp(al, dl).unwrap();
+        a.jmp(via).unwrap();
+        a.test(ax, dx).unwrap();
+        a.jmp(via).unwrap();
+        a.cmp(al, dl).unwrap();
+        a.inc(r8d).unwrap();
+        a.jmp(via).unwrap();
+        // Even the immediate predecessor of the SETcc block is identical.
+        a.set_label(&mut via).unwrap();
+        a.jmp(join).unwrap();
+        a.set_label(&mut join).unwrap();
+        a.mov(eax, 0x125a).unwrap();
+        a.mov(edx, 0x34a5).unwrap();
+        a.setbe(al).unwrap();
+        a.seta(dl).unwrap();
+        a.jbe(yes).unwrap();
+        a.mov(r9d, 1).unwrap();
+        a.jmp(r10).unwrap();
+        a.set_label(&mut yes).unwrap();
+        a.mov(r9d, 2).unwrap();
+        a.jmp(r10).unwrap();
+    });
+    let (mut bc, ips, epoch) = stamp::<7>(head);
+    let slots = ips.map(BlockCache::slot);
+    let start = |producer: usize, lhs, rhs| {
+        let mut cpu = Cpu::new_zeroed();
+        cpu.jx.lb_on = 0;
+        cpu.rip = ips[producer];
+        cpu.gpr[0] = lhs;
+        cpu.gpr[2] = rhs;
+        cpu.gpr[8] = u64::from(u32::MAX);
+        cpu.gpr[10] = 0x1234;
+        cpu
+    };
+    let cases = [(0, 3, 7), (1, 3, 7), (2, 7, 3), (0, 7, 3), (1, 0, 7)];
+    for (producer, lhs, rhs) in cases {
+        let mut order = ips;
+        order.swap(0, producer);
+        let cpu = start(producer, lhs, rhs);
+        compare_cuts(&mut bc, order, epoch, &cpu, &mut [], 12);
+    }
+
+    // Now switch producers without invalidating the shared link. CMP and
+    // TEST disagree on 3 and 7. INC supplies ZF but preserves CMP's carry.
+    bc.scalar_edges.publish(bc.index[slots[0]].burst_tag);
+    let via = &bc.ops[bc.index[slots[3]].off as usize];
+    for (producer, lhs, rhs) in cases {
+        let mut cpu = start(producer, lhs, rhs);
+        let p = unsafe { scalar::run_chain(&mut cpu, &bc, slots[producer], epoch, 12) };
+        assert!(bc.scalar_edges.cached(via, true));
+        if producer == 2 {
+            assert_eq!((p.slot, p.done, p.table_chains), (slots[4], 2, 2));
+            assert_eq!((cpu.gpr[0], cpu.gpr[2]), (0x125a, 0x34a5));
+            assert!(cpu.zf && !cpu.cf);
+        } else {
+            let take = if producer == 0 {
+                lhs <= rhs
+            } else {
+                lhs & rhs == 0
+            };
+            assert_eq!((p.slot, p.table_chains), (slots[5 + usize::from(take)], 3));
+            assert_eq!(cpu.gpr[0], 0x1200 | u64::from(take));
+            assert_eq!(cpu.gpr[2], 0x3400 | u64::from(!take));
+            assert_eq!(cpu.gpr[9], 1 + u64::from(take));
+        }
+    }
+}
+
+#[test]
 fn scalar_logical_tails_use_the_saved_operands_at_every_width() {
     for xor in [false, true] {
         let head = guest(|a| {
