@@ -310,10 +310,24 @@ fn scalar_native_dispatch_covers_base_rows_narrow_writes_and_both_comparison_for
             ops[3].x = cc;
             ops[4].x = cc;
             let mut tokens = Box::default();
-            scalar::prepare(&ops, &mut tokens, 0, ops.len()).unwrap();
-            assert_eq!(tokens[3] as u8, 33 | 128);
             for producer in [A_SUB, A_CMP, A_TEST] {
                 ops[0].x = producer;
+                scalar::prepare(&ops, &mut tokens, 0, ops.len()).unwrap();
+                let expected = match (producer == A_TEST, width) {
+                    (false, 8) => 141,
+                    (false, 16) => 161,
+                    (false, 32) => 226,
+                    (false, 64) => 227,
+                    (true, 8) => 228,
+                    (true, 16) => 229,
+                    (true, 32) => 232,
+                    (true, 64) => 233,
+                    _ => unreachable!(),
+                };
+                for &token in &tokens[3..5] {
+                    assert_eq!(token as u8, expected);
+                    assert_eq!(token >> 12, u16::from(cc - 1));
+                }
                 for (a, b) in [
                     (0, 0),
                     (1, 0),

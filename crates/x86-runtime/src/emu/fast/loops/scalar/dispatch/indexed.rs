@@ -244,7 +244,7 @@ macro_rules! before_table {
             "507: ldrh {tok:w}, [{stream}], #2\nldr {addr}, [{op}, #40]\n",
             "ubfx {s:w}, {tok:w}, #12, #4\nubfx {d:w}, {tok:w}, #8, #4\n",
             "str {addr}, [{regs}, {d}, lsl #3]\nadd {op}, {op}, #64\nsub {left}, {left}, #2\n",
-            "add {target}, {addr}, {target}, lsl #2\nb 360f\n"
+            "add {target}, {addr}, {target}, lsl #2\ntbnz {s:w}, #0, 360f\n"
         )
     };
 }

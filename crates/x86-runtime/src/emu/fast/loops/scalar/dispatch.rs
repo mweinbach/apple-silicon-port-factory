@@ -523,6 +523,7 @@ pub(super) unsafe fn run(
             self::slots::emit!(),
             self::access::loads!(slow),
             self::access::stores!(slow),
+            self::access::immediates!(slow),
             // Longer handlers live outside the indexed span. Both CL
             // widths share the same check for an effective zero count.
             "3034:", cl!("lsl"), "3035:", cl!("lsr"), "3036:", cl!("asr"),
@@ -768,7 +769,12 @@ pub(super) unsafe fn run(
             "82:", put!(),
             "add {op}, {op}, #32", "subs {left}, {left}, #1", "b.eq 9f",
             select!(),
+            // A validated leading copy or store proves a terminal lookup.
+            // Give that path a separate indirect branch. A trailing spill
+            // still goes through 360 so it can exit at the MOV.
             self::indexed::before_table!(),
+            self::indirect::read_relative!(),
+            "mov {left}, xzr", "cbz {graph}, 119f", self::indirect::lookup!(relative),
             // Retire the LEA before the range check. When a direct link
             // proved the predecessor compared this exact index register,
             // its full value is still live in pa. The table stays mutable.
@@ -780,15 +786,7 @@ pub(super) unsafe fn run(
             "ldrb {v:w}, [{op}, #30]", "and {v:w}, {v:w}, #15",
             "ldr {v}, [{regs}, {v}, lsl #3]",
             "add {target}, {addr}, {v}, lsl #2",
-            "360: sub {tmp}, {target}, #16, lsl #12", "cmp {tmp}, {limit}", "b.hi 9f",
-            self::indirect::probe_slot!(),
-            "tst {target}, #3", "b.ne 84f",
-            "ldar {pa:w}, [{target}]", "b 85f",
-            "84: ldr {pa:w}, [{target}]", "dmb ishld",
-            "85: sxtw {pa}, {pa:w}", "mov {pb}, {addr}",
-            "ldrb {d:w}, [{op}, #27]", "and {d:w}, {d:w}, #15",
-            "add {pending}, {op}, #32", "add {target}, {pa}, {pb}", "str {target}, [{regs}, {d}, lsl #3]",
-            "add {stream}, {stream}, #4", "add {op}, {op}, #64",
+            "360:", self::indirect::read_relative!(),
             "subs {left}, {left}, #2", "tbnz {s:w}, #1, 361f", "b.eq 9f",
             select!(),
             // The ADD has retired. A failed spill must leave that result
@@ -823,8 +821,10 @@ pub(super) unsafe fn run(
             // SETcc and CMOV use the same truth table. The source nibble
             // is cc - 1. A false 32-bit CMOV still zero-extends its
             // destination. A false 64-bit CMOV leaves the width untouched.
+            // Only an inherited comparison needs to check and decode
+            // the producer. Local selectors arrive at 8910 with NZCV.
             "830:", branches::require_compare!(9),
-            "89:", compare_cc!(), "mrs {tmp}, nzcv",
+            compare_cc!(), "8910: mrs {tmp}, nzcv",
             "ldrh {v:w}, [{conditions}, {s}, lsl #1]", "lsr {tmp}, {tmp}, #28",
             "lsr {v:w}, {v:w}, {tmp:w}", "and {v:w}, {v:w}, #1",
             "ldrb {s:w}, [{op}, #26]", "tbnz {s:w}, #3, 40b",

@@ -72,6 +72,26 @@ macro_rules! probe_slot {
     };
 }
 
+// A validated LEA has already published the table base. target names
+// the live guest slot, including any store made by an earlier row.
+// Issue the edge probe before waiting on the signed displacement.
+// Keep the candidate in key and tok through an optional later spill.
+macro_rules! read_relative {
+    () => {
+        concat!(
+            "sub {tmp}, {target}, #16, lsl #12\ncmp {tmp}, {limit}\nb.hi 9f\n",
+            self::indirect::probe_slot!(),
+            "tst {target}, #3\nb.ne 84f\nldar {pa:w}, [{target}]\nb 85f\n",
+            "84: ldr {pa:w}, [{target}]\ndmb ishld\n",
+            "85: sxtw {pa}, {pa:w}\nmov {pb}, {addr}\n",
+            "ldrb {d:w}, [{op}, #27]\nand {d:w}, {d:w}, #15\n",
+            "add {pending}, {op}, #32\nadd {target}, {pa}, {pb}\n",
+            "str {target}, [{regs}, {d}, lsl #3]\n",
+            "add {stream}, {stream}, #4\nadd {op}, {op}, #64\n"
+        )
+    };
+}
+
 // All indirect transfers check the same generation and full live IP.
 // Only the choice of record differs. A changed displacement or collision
 // goes to ordinary validation with the already consumed target intact.
@@ -129,4 +149,4 @@ macro_rules! pop_return {
         )
     };
 }
-pub(super) use {lookup, pop_return, probe_slot, read_target};
+pub(super) use {lookup, pop_return, probe_slot, read_relative, read_target};

@@ -57,7 +57,13 @@ macro_rules! emit {
             extend!("sxth", "x"),
             slot!(compare!(rr!())),
             slot!(compare!(ri!())),
-            jumps!(3066, 3067, 3068, 3069, 3070, 3071, 3072, 3073),
+            jumps!(3066, 3067, 3068, 3069),
+            slot!(row!(
+                self::access::base_immediate!(70),
+                guard!(range),
+                "stlrb {v:w}, [{addr}]"
+            )),
+            self::access::immediates!(aligned),
             // 74..89. Memory-immediate arithmetic and memory comparisons.
             self::slots::at!(74),
             jumps!(600, 601, 602, 603, 604, 605, 606, 607),
@@ -85,16 +91,21 @@ macro_rules! emit {
             branch_table!(branch_row),
             jumps!(616, 617, 618, 619),
             // 128..149. Narrow arithmetic, flag consumers, single transfers,
-            // absolute comparison and multiply. Slot 141 is unused.
+            // absolute comparison, multiply and byte CMP/SUB.
             self::slots::at!(128),
             alu!("w", rr!(), narrow),
             unary!("w", narrow),
-            jumps!(830, 831, 450, 451, 832, 9, 70, 71),
+            jumps!(830, 831, 450, 451, 832),
+            // Narrow comparisons shift both operands to bit 63. These
+            // rows and the TEST rows below leave pa and pb unchanged.
+            slot!("lsl {tmp}, {pa}, #56\ncmp {tmp}, {pb}, lsl #56\nb 8910f"),
+            jumps!(70, 71),
             alu!("w", ri!(), narrow),
             slot!("ldr {v:w}, [{op}, #16]", "b 40f"),
             // 150..161. Range checks, stack, byte merges and comparisons.
             self::slots::at!(150),
-            jumps!(470, 472, 370, 375, 371, 60, 632, 633, 31, 731, 732, 89),
+            jumps!(470, 472, 370, 375, 371, 60, 632, 633, 31, 731, 732),
+            slot!("lsl {tmp}, {pa}, #48\ncmp {tmp}, {pb}, lsl #48\nb 8910f"),
             // 162..169. Wide CL shifts, high byte, bit scans and lookups.
             self::slots::at!(162),
             jumps!(3034, 3035, 3036),
@@ -121,10 +132,20 @@ macro_rules! emit {
             predicates::sign_rows!(),
             predicates::low!(predicate_row),
             // 218..237. Bit operations, absolute loads, POP, vectors,
-            // signed joins and field extraction. Unused entries stop.
+            // signed joins, field extraction and local conditions.
             self::slots::at!(218),
             jumps!(120, 135, 122, 136, 61, 494, 3224, 3225),
-            jumps!(9, 9, 9, 9, 971, 974, 9, 9, 174, 7107, 490, 7109),
+            self::slots::at!(226),
+            slot!("cmp {pa:w}, {pb:w}\nb 8910f"),
+            slot!("cmp {pa}, {pb}\nb 8910f"),
+            // Compare TEST's masked result against zero so the shared
+            // subtract truth table sees C=1 and V=0 at every width.
+            slot!("and {tmp}, {pa}, {pb}\nlsl {tmp}, {tmp}, #56\ncmp {tmp}, #0\nb 8910f"),
+            slot!("and {tmp}, {pa}, {pb}\nlsl {tmp}, {tmp}, #48\ncmp {tmp}, #0\nb 8910f"),
+            jumps!(971, 974),
+            slot!("and {tmp:w}, {pa:w}, {pb:w}\ncmp {tmp:w}, #0\nb 8910f"),
+            slot!("and {tmp}, {pa}, {pb}\ncmp {tmp}, #0\nb 8910f"),
+            jumps!(174, 7107, 490, 7109),
             // 238..255. Memory, immediate and wide zero comparisons.
             self::slots::at!(238),
             branch_table!(immediate_row),

@@ -93,7 +93,8 @@ fn scalar_counted_byte_uses_only_a_matching_pointer_and_retires_the_counter_on_a
 
 #[test]
 fn scalar_relative_index_survives_a_zero_extending_copy_or_a_real_spill() {
-    for copy in [true, false] {
+    for (copy, trailing) in [(true, false), (true, true), (false, false), (false, true)] {
+        let extra = usize::from(trailing);
         for matching in [false, true] {
             let head = guest(|a| {
                 let mut second = a.create_label();
@@ -111,6 +112,9 @@ fn scalar_relative_index_survives_a_zero_extending_copy_or_a_real_spill() {
                     a.movsxd(rax, dword_ptr(rcx + r13 * 4)).unwrap();
                 }
                 a.add(rax, rcx).unwrap();
+                if trailing {
+                    a.mov(qword_ptr(r8 - 3), rax).unwrap();
+                }
                 a.jmp(rax).unwrap();
                 a.mov(r9d, 1).unwrap();
                 a.jmp(r10).unwrap();
@@ -125,7 +129,7 @@ fn scalar_relative_index_survives_a_zero_extending_copy_or_a_real_spill() {
             let base = head + 1025;
             bc.ops[off + 1].base = fast::RNONE;
             bc.ops[off + 1].disp = base as i64;
-            let (tag, mask) = scalar::prepare(&bc.ops, &mut bc.arm_tokens, off, 5).unwrap();
+            let (tag, mask) = scalar::prepare(&bc.ops, &mut bc.arm_tokens, off, 5 + extra).unwrap();
             bc.index[lookup].burst_tag = tag;
             bc.index[lookup].burst_data = mask;
             let shared = bc.arm_tokens[off];
@@ -138,20 +142,24 @@ fn scalar_relative_index_survives_a_zero_extending_copy_or_a_real_spill() {
                 let slot = base + index * 4;
                 let delta = ips[dest].wrapping_sub(base) as i32;
                 unsafe { core::ptr::write_unaligned(slot as *mut i32, delta) };
-                let mut bytes = [0x55u8; 16];
+                let mut bytes = [0x55u8; 24];
                 let mut cpu = Cpu::new_zeroed();
                 cpu.jx.lb_on = 0;
                 cpu.rip = head;
                 cpu.gpr[0] = u64::MAX;
                 cpu.gpr[6] = 0x1234_5678_90ab_cdef;
                 cpu.gpr[7] = bytes.as_mut_ptr() as u64;
+                cpu.gpr[8] = cpu.gpr[7] + 18;
                 cpu.gpr[10] = 0x1234;
                 cpu.gpr[13] = index | if copy { 1 << 56 } else { 0 };
                 compare_cuts(&mut bc, ips, epoch, &cpu, &mut bytes, 10);
                 let mut cut = cpu.clone();
                 // Stop before the indirect link, which can evict a direct record.
-                let p = unsafe { scalar::run_chain(&mut cut, &bc, start, epoch, 7) };
-                assert_eq!((p.slot, p.steps, p.done), (lookup, 6, 4));
+                let p = unsafe { scalar::run_chain(&mut cut, &bc, start, epoch, 7 + extra as u32) };
+                assert_eq!(
+                    (p.slot, p.steps, p.done),
+                    (lookup, 6 + extra as u32, 4 + extra)
+                );
                 assert_eq!(
                     bc.scalar_edges.first_token(&bc.ops[source + 1], false),
                     Some(cached)
@@ -161,10 +169,21 @@ fn scalar_relative_index_survives_a_zero_extending_copy_or_a_real_spill() {
                 let p = unsafe { scalar::run_chain(&mut full, &bc, start, epoch, 10) };
                 assert_eq!(
                     (p.slot, p.steps, p.table_chains),
-                    (if dest == 2 { first } else { second }, 8, 2)
+                    (if dest == 2 { first } else { second }, 8 + extra as u32, 2)
                 );
                 assert_eq!(full.gpr[0], ips[dest]);
                 assert_eq!(full.gpr[9], dest as u64 - 1);
+                if trailing {
+                    // With either leading operation the final MOV must
+                    // still run, and a guard failure resumes at that MOV.
+                    assert_eq!(&bytes[15..23], &ips[dest].to_le_bytes());
+                    let mut bad = cpu.clone();
+                    bad.gpr[8] = 0;
+                    let p = unsafe { scalar::run_chain(&mut bad, &bc, start, epoch, 10) };
+                    assert_eq!((p.slot, p.steps, p.done), (lookup, 6, 4));
+                    assert_eq!(bad.gpr[0], ips[dest]);
+                    assert_eq!((bad.rflags(), bad.pfv), (full.rflags(), full.pfv));
+                }
 
                 if !copy {
                     // A store that changes the table must affect this jump.

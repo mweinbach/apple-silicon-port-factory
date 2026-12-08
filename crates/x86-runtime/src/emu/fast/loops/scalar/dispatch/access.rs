@@ -37,6 +37,31 @@ macro_rules! stores {
     };
 }
 
+// A memory-immediate store has no GPR destination. A nonzero d
+// selects the original scaled-index path. For a plain displacement,
+// issue the FastOp displacement and immediate as one adjacent pair.
+macro_rules! base_immediate {
+    ($id:literal) => {
+        concat!(
+            "cbnz {d:w}, 30",
+            $id,
+            "f\n",
+            "ldp {addr}, {v}, [{op}, #8]\n",
+            "ldr {tmp}, [{regs}, {s}, lsl #3]\nadd {addr}, {addr}, {tmp}"
+        )
+    };
+}
+
+macro_rules! immediates {
+    ($emit:ident) => {
+        concat!(
+            self::access::$emit!(imm, 71, 2, 1, "h", "{v:w}"),
+            self::access::$emit!(imm, 72, 1, 3, "", "{v:w}"),
+            self::access::$emit!(imm, 73, 0, 7, "", "{v}")
+        )
+    };
+}
+
 macro_rules! check {
     ($id:literal, $rotate:literal) => {
         concat!(
@@ -83,9 +108,27 @@ macro_rules! aligned {
             concat!("84", $id, ":")
         ))
     };
+    (imm, $id:literal, $rotate:literal, $align:literal, $suffix:literal, $reg:literal) => {
+        slot!(row!(
+            self::access::base_immediate!($id),
+            "sub {tmp}, {addr}, #16, lsl #12",
+            concat!(
+                self::access::check!($id, $rotate),
+                "stlr",
+                $suffix,
+                " ",
+                $reg,
+                ", [{addr}]"
+            ),
+            concat!("84", $id, ":")
+        ))
+    };
 }
 
 macro_rules! unaligned {
+    (imm, $suffix:literal, $reg:literal) => {
+        self::access::unaligned!(store, $suffix, $reg)
+    };
     (load, $suffix:literal, $reg:literal) => {
         concat!("ldr", $suffix, " ", $reg, ", [{addr}]\ndmb ishld\n")
     };
@@ -114,7 +157,7 @@ macro_rules! slow {
         )
     };
 }
-pub(super) use {aligned, check, loads, slow, stores, unaligned};
+pub(super) use {aligned, base_immediate, check, immediates, loads, slow, stores, unaligned};
 
 #[test]
 fn fast_mask_never_admits_a_misaligned_or_out_of_range_address() {

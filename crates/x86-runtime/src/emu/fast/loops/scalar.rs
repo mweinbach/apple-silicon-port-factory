@@ -65,16 +65,28 @@ fn writes_register(op: &FastOp) -> bool {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Comparison {
     Incoming,
-    Local,
+    // A local CMP, SUB or TEST proves the exact condition handler.
+    Local(u8),
     Unavailable,
 }
 
 fn comparison(op: &FastOp, previous: Comparison) -> Comparison {
     match op.kind {
         K_ALU_RR | K_ALU_RI | K_ALU_RM | K_ALU_MI | K_ALU_MR
-            if matches!(op.x & 63, A_CMP | A_SUB | A_TEST) && matches!(op.w, 8 | 16 | 32 | 64) =>
+            if matches!(op.x & 63, A_CMP | A_SUB | A_TEST) =>
         {
-            Comparison::Local
+            let Some(width) = size(op.w) else {
+                return Comparison::Unavailable;
+            };
+            // Columns correspond to byte, word, dword and qword. A
+            // consumer still uses the saved inputs if a MOV, SETcc or
+            // CMOV between them overwrote either guest register.
+            let rows = if op.x & 63 == A_TEST {
+                [228, 229, 232, 233]
+            } else {
+                [141, 161, 226, 227]
+            };
+            Comparison::Local(rows[usize::from(width)])
         }
         K_ALU_RR | K_ALU_RI | K_ALU_RM | K_ALU_MI | K_ALU_MR | K_SHIFT_RI | K_SHIFT_RCL
         | K_MUL1_R | K_NEG_R | K_BSR_RR | K_BSF_RR | K_TZCNT_RR | K_LZCNT_RR | K_IMUL_RR
@@ -86,7 +98,10 @@ fn comparison(op: &FastOp, previous: Comparison) -> Comparison {
 }
 
 fn encode(op: &FastOp, inputs: Comparison) -> Option<(u16, u16)> {
-    let compare = inputs == Comparison::Local;
+    let local = match inputs {
+        Comparison::Local(row) => Some(row),
+        _ => None,
+    };
     let sub = op.x & 63;
     let wide = u8::from(op.w == 64);
     let mut dst = op.r0;
@@ -122,7 +137,7 @@ fn encode(op: &FastOp, inputs: Comparison) -> Option<(u16, u16)> {
         {
             src = sub - 1;
             // Without a local proof, check the live producer at the row.
-            (if compare { 33 } else { 8 }) | VARIANT
+            local.unwrap_or(8 | VARIANT)
         }
         // DIV writes the implicit pair directly, preserving the previous
         // width metadata and arithmetic flags exactly as FastOp does.
@@ -177,7 +192,12 @@ fn encode(op: &FastOp, inputs: Comparison) -> Option<(u16, u16)> {
                 _ => 66 + width,
             }
         }
-        K_MOV_MI => 70 + size(op.w)?,
+        // Reuse the absent destination as an indexed-address bit.
+        // The index and the base still pass the memory checks below.
+        K_MOV_MI => {
+            dst = u8::from(op.index != RNONE);
+            70 + size(op.w)?
+        }
         K_ALU_MI if matches!(sub, A_ADD | A_SUB | A_OR | A_AND) => {
             // Memory-immediate operations have no register destination.
             // Share each ordered read/write row with a logical operation.
@@ -214,7 +234,7 @@ fn encode(op: &FastOp, inputs: Comparison) -> Option<(u16, u16)> {
         _ if !writable(dst) || !matches!(op.w, 32 | 64) => return None,
         K_ALU_RR if sub < A_CMP => 8 * wide + sub,
         K_MOV_RR => 8 * wide + 5,
-        K_ALU_RI if compare && matches!(sub, A_ADC | A_SBB) && op.imm == 0 => {
+        K_ALU_RI if local.is_some() && matches!(sub, A_ADC | A_SBB) && op.imm == 0 => {
             // The source nibble describes width and add vs subtract. The
             // handler snapshots the original carry as the second operand.
             src = wide | (u8::from(sub == A_SBB) << 1);
@@ -265,11 +285,11 @@ fn encode(op: &FastOp, inputs: Comparison) -> Option<(u16, u16)> {
         K_MOVSX_RM if sub == 32 && wide != 0 => 95,
         // A 32-bit conditional move always zero-extends the result and
         // updates last_bits, including when the condition is false.
-        K_CMOV_RR if compare && matches!(sub, 1..=10 | 13..=16) && src < 16 => {
+        K_CMOV_RR if matches!(sub, 1..=10 | 13..=16) && src < 16 => {
             // Share the saved-condition test with SETcc. The unmodified
             // register operand remains in the decoded instruction.
             src = sub - 1;
-            33 | VARIANT
+            local?
         }
         _ => return None,
     };

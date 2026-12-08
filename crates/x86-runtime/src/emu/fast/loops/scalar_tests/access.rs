@@ -6,10 +6,21 @@ use super::*;
 fn scalar_base_access_rechecks_slow_addresses_before_reading_or_writing() {
     let mut words = [0_u64; 5];
     let mut cpu = input();
-    for id in [99, 100, 101, 103, 104, 105] {
+    cpu.gpr[1] = 3;
+    let plain = [70, 71, 72, 73, 99, 100, 101, 103, 104, 105];
+    for (id, indexed) in plain
+        .into_iter()
+        .map(|id| (id, false))
+        .chain((70..=73).map(|id| (id, true)))
+    {
         let ops = assemble(|a| {
             a.cmp(r10d, edx).unwrap();
+            let mem = if indexed { rsi + rcx * 4 - 21 } else { rsi - 9 };
             match id {
+                70 => a.mov(byte_ptr(mem), -37),
+                71 => a.mov(word_ptr(mem), -37),
+                72 => a.mov(dword_ptr(mem), -37),
+                73 => a.mov(qword_ptr(mem), -37),
                 99 => a.movzx(r9d, word_ptr(rsi - 9)),
                 100 => a.mov(r9d, dword_ptr(rsi - 9)),
                 101 => a.mov(r9, qword_ptr(rsi - 9)),
@@ -25,6 +36,9 @@ fn scalar_base_access_rechecks_slow_addresses_before_reading_or_writing() {
         let (tag, writes) = scalar::prepare(&ops, &mut tokens, 0, ops.len()).unwrap();
         assert_eq!(scalar::count(tag), 2);
         assert_eq!(tokens[1] as u8, id);
+        if id <= 73 {
+            assert_eq!((tokens[1] >> 8) & 15, u16::from(indexed));
+        }
 
         for skew in 0..16 {
             let addr = words.as_mut_ptr() as u64 + 8 + skew;
@@ -50,7 +64,10 @@ fn scalar_base_access_rechecks_slow_addresses_before_reading_or_writing() {
                         last,
                     )
                 };
-                assert_eq!(done, expected, "selector={id} skew={skew} last={last:?}");
+                assert_eq!(
+                    done, expected,
+                    "selector={id} indexed={indexed} skew={skew} last={last:?}"
+                );
                 same(&actual, &reference);
                 assert_eq!(words, result);
             }
