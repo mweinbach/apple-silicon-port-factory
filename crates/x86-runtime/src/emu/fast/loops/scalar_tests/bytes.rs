@@ -47,7 +47,7 @@ fn scalar_merge_keeps_both_loads_and_the_shifted_register_live() {
     }
 }
 
-fn check_byte_cut(ops: &[FastOp], input: &Cpu, first: u8, last: u64, count: usize) {
+fn check_load_cut(ops: &[FastOp], input: &Cpu, first: u8, last: u64, count: usize) {
     let mut tokens = Box::default();
     let (tag, mask) = scalar::prepare(ops, &mut tokens, 0, ops.len()).unwrap();
     assert_eq!(tokens[1] as u8, first | 128);
@@ -56,17 +56,21 @@ fn check_byte_cut(ops: &[FastOp], input: &Cpu, first: u8, last: u64, count: usiz
         assert!(matches!(unsafe { exec(&mut expected, op) }, Fx::Done));
     }
     let mut actual = input.clone();
+    // Keep the signal guard around the handler alone. An over-wide
+    // access at the last readable byte should fail just this check.
     let done = unsafe {
-        scalar::run_guarded(
-            &mut actual,
-            ops.as_ptr(),
-            tokens.as_ptr(),
-            tag,
-            mask,
-            Some(last),
-        )
+        crate::emu::verify::run_guarded(|| {
+            scalar::run_guarded(
+                &mut actual,
+                ops.as_ptr(),
+                tokens.as_ptr(),
+                tag,
+                mask,
+                Some(last),
+            )
+        })
     };
-    assert_eq!(done, count);
+    assert_eq!(done, Ok(count));
     same(&actual, &expected);
 }
 
@@ -89,7 +93,7 @@ fn scalar_merge_stops_at_the_first_unreadable_byte() {
                 let mut actual = input();
                 actual.jx.lb_on = track;
                 actual.gpr[6] = addr;
-                check_byte_cut(&ops, &actual, 108, last, count);
+                check_load_cut(&ops, &actual, 108, last, count);
             }
         }
     }
@@ -179,12 +183,42 @@ fn scalar_signed_bytes_resume_with_the_last_completed_flags() {
                         let mut actual = input();
                         actual.jx.lb_on = track;
                         actual.gpr[6] = addr + 1;
-                        check_byte_cut(&ops, &actual, 103, last, count);
+                        check_load_cut(&ops, &actual, 103, last, count);
                     }
                 }
             }
         }
     }
+}
+
+#[cfg(target_vendor = "apple")]
+#[test]
+fn scalar_signed_loads_stop_at_the_last_byte_before_a_guard_page() {
+    let two = signed_bytes(false, (esi, rsi));
+    let three = signed_bytes(true, (esi, rsi));
+    let word = assemble(|a| {
+        a.cmp(rax, 5).unwrap();
+        a.movsxd(r9, dword_ptr(rsi - 1)).unwrap();
+        a.shl(r9, 1).unwrap();
+        a.jmp(r11).unwrap();
+    });
+    before_guard_page(|end| {
+        // SAFETY: only the final seven bytes of the writable page.
+        unsafe { core::ptr::write_bytes(end.sub(7), 0x85, 7) };
+        // Index by the number of readable bytes. The initial CMP always
+        // completes. The dword path needs four bytes even when unaligned.
+        for (ops, row, width, retired) in [
+            (&two, 103, 1, &[1, 3, 5][..]),
+            (&three, 103, 1, &[1, 3, 6, 8]),
+            (&word, 102, 4, &[1, 1, 1, 1, 3, 3, 3, 3]),
+        ] {
+            for (available, &count) in retired.iter().enumerate() {
+                let mut cpu = input();
+                cpu.gpr[6] = end as u64 + 1 - available as u64;
+                check_load_cut(ops, &cpu, row, end as u64 - width, count);
+            }
+        }
+    });
 }
 
 #[test]
