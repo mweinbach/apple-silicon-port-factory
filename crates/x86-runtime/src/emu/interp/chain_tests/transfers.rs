@@ -811,3 +811,61 @@ fn scalar_short_region_header_links_both_arms_but_rejects_other_high_tags() {
         assert_eq!((p.slot, p.table_chains), (start, 0));
     }
 }
+
+#[test]
+fn scalar_single_jump_respects_every_successor_length_and_guard_exit() {
+    // A jump-only block needs two steps on entry, but retires exactly
+    // one. Its destination can use every bit of the five-bit length field.
+    for n in 1..BLK_MAX_INSNS as u32 {
+        let head = guest(|a| {
+            let mut gate = a.create_label();
+            let mut body = a.create_label();
+            a.add(rax, 1).unwrap();
+            a.jmp(gate).unwrap();
+            a.set_label(&mut gate).unwrap();
+            a.jmp(body).unwrap();
+            a.set_label(&mut body).unwrap();
+            for _ in 1..n {
+                a.add(r9, 1).unwrap();
+            }
+            a.mov(r8, qword_ptr(rdi)).unwrap();
+            a.jmp(r10).unwrap();
+            a.mov(r12, r8).unwrap();
+            a.jmp(r11).unwrap();
+        });
+        let (mut bc, ips, epoch) = stamp::<4>(head);
+        let [start, gate, body, tail] = ips.map(BlockCache::slot);
+        let mut memory = [0x5a; 9];
+        let mut initial = Cpu::new_zeroed();
+        initial.rip = head;
+        initial.jx.lb_on = 0;
+        initial.gpr[7] = memory.as_mut_ptr() as u64 | 1;
+        initial.gpr[8] = 0x1234;
+        initial.gpr[10] = ips[3];
+        initial.gpr[11] = 0x4321;
+        compare_cuts(&mut bc, ips, epoch, &initial, &mut memory, n + 7);
+
+        let run =
+            |cpu: &mut Cpu, budget| unsafe { scalar::run_chain(cpu, &bc, start, epoch, budget) };
+        let p = run(&mut initial.clone(), n + 3);
+        assert_eq!((p.slot, p.done, p.steps, p.table_chains), (gate, 0, 2, 1));
+        for budget in [n + 6, u32::MAX] {
+            let mut cpu = initial.clone();
+            let p = run(&mut cpu, budget);
+            assert_eq!(
+                (p.slot, p.done, p.steps, p.table_chains),
+                (tail, 1, n + 5, 3)
+            );
+            assert_eq!(cpu.gpr[12], u64::from_le_bytes([0x5a; 8]));
+
+            // The failed final load must leave the previous additions
+            // committed and must not consume either the load or its jump.
+            let mut cpu = initial.clone();
+            cpu.gpr[7] = 1;
+            let p = run(&mut cpu, budget);
+            assert_eq!((p.slot, p.done, p.table_chains), (body, n as usize - 1, 2));
+            assert_eq!(p.steps, n + 2);
+            assert_eq!((cpu.gpr[8], cpu.gpr[9]), (0x1234, u64::from(n - 1)));
+        }
+    }
+}
