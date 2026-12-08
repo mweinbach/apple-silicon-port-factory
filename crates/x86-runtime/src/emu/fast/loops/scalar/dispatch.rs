@@ -47,13 +47,15 @@ macro_rules! select {
 
 // A complete row always ends in a branch. A separate entry can jump to
 // longer code, but no dispatch may fall through into its neighbour.
+// Emit the NOPs as instructions. LLVM 23 defers .fill until layout,
+// so later .if checks cannot measure across it during assembly.
 macro_rules! slot {
     ($($work:expr_2021),+ $(,)?) => {
         concat!(
             "2:\n",
             $($work, "\n",)+
             ".if (. - 2b) > 64\n.error \"scalar entry exceeds 64 bytes\"\n.else\n",
-            ".fill (64 - (. - 2b)) / 4, 4, 0xd503201f\n.endif\n"
+            ".rept (64 - (. - 2b)) / 4\nnop\n.endr\n.endif\n"
         )
     };
 }
