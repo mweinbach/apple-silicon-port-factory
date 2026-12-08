@@ -72,6 +72,12 @@ Related docs: [What's Next](WHATS_NEXT.md) Â· [What's Needed](WHATS_NEEDED.md) Â
 - [x] Preserve live stack and index operands across validated ARM64 links. Compare cold,
       warm and budget-limited paths with FastOp, including jump-only blocks, modified
       indirect targets and an aliased return slot. Measure the SQLite gap to warm JIT.
+- [x] Fuse byte loads, sign tests and short conditional tails. Reuse live bases and
+      operands only on validated edges. Test both outcomes, guard exits and register
+      aliases. [Compare dispatch layouts and measure branch misses](INTERPRETER_LOOPS.md#branch-prediction).
+- [ ] Track x86 auxiliary carry across the interpreter, JIT and AOT. The
+      [byte-pair subtraction check](INTERPRETER_LOOPS.md#auxiliary-carry)
+      exposes a pre-existing discrepancy when guest code reads flags with `PUSHFQ`.
 - [ ] Measure the optional paths on representative frame captures and a physical iOS device
       before considering changes to their defaults.
 

@@ -106,15 +106,23 @@ fallthroughs separately and checks both independently callable entries.
 
 On ARM64, the opt-in [interpreter optimizer](INTERPRETER_LOOPS.md) runs loops,
 short control-flow regions and integer or vector sequences in fixed handlers.
-It allocates no executable memory. Scalar chains keep stack pointers, comparison
-inputs and jump-table indices live across eligible branches. Direct and indirect
-links reuse validated destinations, check the budget and reread mutable targets.
+It allocates no executable memory. Scalar handlers fuse short conditional blocks,
+including byte loads followed by sign tests and comparisons of two loaded bytes.
+Validated links can pass a stack pointer, byte address, comparison operand or
+jump-table index directly to the next block. Both branch outcomes retain their
+own target checks. Every transfer checks the budget and rereads mutable targets.
 Bit-stream plans can follow guarded cursor refills across blocks.
 
 The [SQLite and Zstd benchmarks](INTERPRETER_LOOPS.md#performance-checkpoint)
 replay each Windows program in five execution modes. The SQLite comparison runs
 both interpreter builds and their warm JITs in a balanced order on the same input.
-The results for complete queries and decompression are separate from isolated loops.
+Separate Instruments runs count host branch misses, and a controlled layout
+experiment compares shared and distinct branch sites. The guide reports
+complete queries and decompression separately from isolated loops.
+
+The interpreter, JIT and AOT omit the x86 auxiliary carry flag. A separate
+[byte-pair check](INTERPRETER_LOOPS.md#auxiliary-carry) reproduced this
+limitation on both revisions when reading flags after subtraction.
 Frame timing and physical iOS measurements remain open.
 
 The A64 emitter-match test re-emits the registered cases and checks each word against the
