@@ -18,7 +18,7 @@ from statistics import geometric_mean, median
 import subprocess
 import tempfile
 
-from loop_fixtures import (DEFAULT_ELEMENTS, ELEMENT_COUNTS, LIBRARIES, LIBRARY_OPTS, SUITES,
+from loop_fixtures import (DEFAULT_ELEMENTS, ELEMENT_COUNTS, LIBRARIES, LIBRARY_OPTS, SQLITE_SUITES, SUITES,
                            build, cases, payload_bytes, zlib_control, zlib_files)
 import sqlite_fixture
 import zstd_fixture
@@ -283,6 +283,8 @@ def build_workload(root, args):
         control = zstd_fixture.control(payload_bytes(args.elements)[:args.elements], args.iterations)
     if args.suite == "sqlite":
         control = sqlite_fixture.control(args.elements, args.iterations)
+    if args.suite == "sqlite-order":
+        control = sqlite_fixture.order_control(args.elements, args.iterations)
     if args.oracle:
         native = read_control((guest.parent / "control.txt").read_text(), names)
         require(not control or control == native, "reference and independent x86 build disagree")
@@ -314,7 +316,7 @@ def main():
                         help="reuse the guest and saved controls from a completed bench_nojit run")
     parser.add_argument("--zlib-source", type=Path, help="unmodified zlib source directory for --suite zlib")
     parser.add_argument("--zstd-lib", type=Path, help="unmodified Zstandard lib directory for --suite zstd")
-    parser.add_argument("--sqlite-source", type=Path, help="SQLite amalgamation directory for --suite sqlite")
+    parser.add_argument("--sqlite-source", type=Path, help="SQLite amalgamation directory for sqlite or sqlite-order")
     parser.add_argument("--library-opt", choices=LIBRARY_OPTS,
                         help="C optimization level for library guests and x86 controls (default O2)")
     parser.add_argument("--runner", type=Path, default=release / "port-runner")
@@ -341,17 +343,17 @@ def main():
         if args.suite in LIBRARIES:
             args.library_opt = args.library_opt or "O2"
         elif args.library_opt:
-            parser.error("--library-opt requires a zlib, zstd or sqlite guest")
+            parser.error("--library-opt requires a zlib, zstd or SQLite guest")
         args.elements = args.elements if args.elements is not None else DEFAULT_ELEMENTS
         args.samples = args.samples if args.samples is not None else 5
         if args.iterations is None:
-            args.iterations = max(args.elements, 16384) if args.suite == "sqlite" else 1 << 20
+            args.iterations = max(args.elements, 16384) if args.suite in SQLITE_SUITES else 1 << 20
         if (args.suite == "zlib") != (args.zlib_source is not None):
             parser.error("--suite zlib and --zlib-source must be specified together")
         if (args.suite == "zstd") != (args.zstd_lib is not None):
             parser.error("--suite zstd and --zstd-lib must be specified together")
-        if (args.suite == "sqlite") != (args.sqlite_source is not None):
-            parser.error("--suite sqlite and --sqlite-source must be specified together")
+        if (args.suite in SQLITE_SUITES) != (args.sqlite_source is not None):
+            parser.error("select sqlite or sqlite-order together with --sqlite-source")
     if args.runs < 1 or not 1 <= args.samples <= 64 or not 0 < args.iterations <= 2**31 or args.iterations % args.elements:
         parser.error(f"need positive runs, 1..64 samples, and a positive multiple of {args.elements} iterations up to 2**31")
     args.out_root.mkdir(parents=True, exist_ok=True)

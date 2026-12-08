@@ -32,3 +32,29 @@ def control(elements, iterations):
             digest = ((digest ^ query(digest + i)) * 0xd6e8feb86659fd93) % (1 << 64)
         out[f"sql_{query.__name__}"] = digest
     return out
+
+
+def order_values(elements):
+    """Permute a power-of-two range without changing either arm's frequency."""
+    if elements < 2 or elements & (elements - 1):
+        raise ValueError("expected a power of two")
+    ordered = list(range(elements))
+    alternating = [i // 2 + (i % 2) * (elements // 2) for i in ordered]
+    # f(a) - f(b) = (a - b) * (2(a + b) + 1). The second factor is
+    # odd, so equality modulo elements implies a == b in this range.
+    permuted = [i * (2 * i + 1) % elements for i in ordered]
+    return {"sql_ordered": ordered, "sql_alternating": alternating, "sql_permuted": permuted}
+
+
+def order_control(elements, iterations):
+    if iterations <= 0 or elements <= 0 or iterations % elements:
+        raise ValueError("expected a whole number of scans")
+    out = {}
+    for name, sequence in order_values(elements).items():
+        total = sum(k * (65536 + v) * (17 if v < elements // 2 else 23)
+                    for k, v in enumerate(sequence, 1))
+        digest = 0x7f4a7c159e3779b9
+        for _ in range(iterations // elements):
+            digest = ((digest ^ total) * 0xd6e8feb86659fd93) % (1 << 64)
+        out[name] = digest
+    return out

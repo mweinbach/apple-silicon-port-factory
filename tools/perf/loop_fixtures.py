@@ -19,7 +19,8 @@ import zstd_fixture
 # of two also keep the fixed 16-element short scan's work exact.
 ELEMENT_COUNTS = tuple(1 << shift for shift in range(8, 17))
 DEFAULT_ELEMENTS = 1024
-LIBRARIES = ("zlib", "zstd", "sqlite")
+SQLITE_SUITES = ("sqlite", "sqlite-order")
+LIBRARIES = ("zlib", "zstd") + SQLITE_SUITES
 LIBRARY_OPTS = ("O2", "O3", "Os")
 SUITES = ("assembly", "compiled", "scalar", "compact", "avx2", "mixed", "general", "float") + LIBRARIES
 
@@ -27,7 +28,7 @@ SUITES = ("assembly", "compiled", "scalar", "compact", "avx2", "mixed", "general
 def c_source(suite: str) -> Path:
     sources = {"mixed": "loop_mixed.c", "general": "loop_general.c",
                "float": "loop_float.c", "zlib": "loop_zlib.c", "zstd": "loop_zstd.c",
-               "sqlite": "loop_sqlite.c"}
+               "sqlite": "loop_sqlite.c", "sqlite-order": "loop_sqlite_order.c"}
     return Path(__file__).with_name(sources.get(suite, "loop_workloads.c"))
 
 
@@ -280,7 +281,7 @@ def body(iterations: int, native: bool, suite: str, elements=DEFAULT_ELEMENTS) -
 
 
 def windows(iterations: int, samples: int, suite: str, elements=DEFAULT_ELEMENTS) -> str:
-    return timing_driver(cases(suite), samples, sqlite=suite == "sqlite") + body(iterations, False, suite, elements)
+    return timing_driver(cases(suite), samples, sqlite=suite in SQLITE_SUITES) + body(iterations, False, suite, elements)
 
 
 def timing_driver(names, samples, *, sqlite=False):
@@ -383,7 +384,7 @@ def build(root: Path, iterations: int, samples: int, oracle: bool, suite="assemb
             extra.append("workloads.c")
         if suite == "zlib":
             extra.extend(zlib_flags(root, elements, zlib_source))
-        if suite == "sqlite":
+        if suite in SQLITE_SUITES:
             c, header = sqlite_fixture.files(sqlite_source)
             extra.extend(["-DSQLITE_THREADSAFE=0", "-DSQLITE_OMIT_LOAD_EXTENSION", "-DSQLITE_TEMP_STORE=3",
                           "-DSQLITE_DEFAULT_MEMSTATUS=0", "-DSQLITE_ENABLE_MEMSYS5",
@@ -395,14 +396,14 @@ def build(root: Path, iterations: int, samples: int, oracle: bool, suite="assemb
     if suite != "zstd":
         # SQLite uses CRT imports. Enter the timing wrapper directly so the
         # translated call returns to the runner before shutdown accounting.
-        entry = ["-Wl,--entry,main"] if suite == "sqlite" else ["-nostdlib", "-Wl,--entry,mainCRTStartup"]
+        entry = ["-Wl,--entry,main"] if suite in SQLITE_SUITES else ["-nostdlib", "-Wl,--entry,mainCRTStartup"]
         subprocess.run(["zig", "cc", "-target", "x86_64-windows-gnu", *entry, "-Wl,--subsystem,console",
                         "-o", "loops.exe", "loops.S", *extra, "-lkernel32"], cwd=root, check=True)
     if oracle:
         (root / "control.S").write_text(body(iterations, True, suite, elements), encoding="ascii")
         decls = [f"extern unsigned long long bench_{n}(void);" for n in cases(suite)]
         calls = [f'printf("{n} %llu\\n", bench_{n}());' for n in cases(suite)]
-        if suite == "sqlite":
+        if suite in SQLITE_SUITES:
             decls.append("extern void bench_sqlite_close(void);")
             calls.append("bench_sqlite_close();")
         (root / "control.c").write_text(

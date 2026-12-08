@@ -261,11 +261,60 @@ class TimingPackets(unittest.TestCase):
             "sql_group": 519042002158008630,
         })
         self.assertNotEqual(sqlite_fixture.control(4096, 16384), sqlite_fixture.control(4096, 8192))
-        for suite in ("sqlite", "compiled"):
+        for suite in ("sqlite", "sqlite-order", "compiled"):
             code = windows(16384, 2, suite, 4096)
-            self.assertEqual(".globl main\n" in code, suite == "sqlite")
-            self.assertEqual(".globl mainCRTStartup\n" in code, suite != "sqlite")
-            self.assertEqual(code.count("call bench_sqlite_close"), int(suite == "sqlite"))
+            sqlite = suite != "compiled"
+            self.assertEqual(".globl main\n" in code, sqlite)
+            self.assertEqual(".globl mainCRTStartup\n" in code, not sqlite)
+            self.assertEqual(code.count("call bench_sqlite_close"), int(sqlite))
+
+    def test_sqlite_orders_change_direction_without_changing_frequency(self):
+        with self.assertRaises(ValueError):
+            sqlite_fixture.order_values(4095)
+        for count in (0, 4095, 8193):
+            with self.assertRaises(ValueError):
+                sqlite_fixture.order_control(4096, count)
+        for size in (256, 4096, 65536):
+            orders = sqlite_fixture.order_values(size)
+            self.assertEqual(list(orders), cases("sqlite-order"))
+            flips = {}
+            for name, values in orders.items():
+                self.assertEqual(sorted(values), list(range(size)))
+                outcomes = [v < size // 2 for v in values]
+                self.assertEqual(sum(outcomes), size // 2)
+                flips[name] = sum(a != b for a, b in zip(outcomes, outcomes[1:]))
+            self.assertEqual(flips["sql_ordered"], 1)
+            self.assertEqual(flips["sql_alternating"], size - 1)
+            self.assertGreater(flips["sql_permuted"], size // 3)
+            self.assertLess(flips["sql_permuted"], 2 * size // 3)
+            self.assertEqual(len(set(sqlite_fixture.order_control(size, size).values())), 3)
+        self.assertEqual(sqlite_fixture.order_control(4096, 16384), {
+            "sql_ordered": 6305175150964272201,
+            "sql_alternating": 3330366044612531273,
+            "sql_permuted": 13208669086081920073,
+        })
+        self.assertNotEqual(sqlite_fixture.order_control(4096, 8192),
+                            sqlite_fixture.order_control(4096, 16384))
+
+    @patch("sys.stderr")
+    def test_sqlite_order_requires_source_and_checks_each_x86_result(self, _err):
+        with patch("sys.argv", ["bench_nojit", "--suite", "sqlite-order"]), self.assertRaises(SystemExit):
+            bench_nojit.main()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for file in ("sqlite3.c", "sqlite3.h"):
+                (root / file).touch()
+            args = argparse.Namespace(suite="sqlite-order", sqlite_source=root, oracle=True, elements=4096,
+                                      iterations=16384, samples=5, zstd_lib=None, zlib_source=None, library_opt="O2")
+            expected = sqlite_fixture.order_control(args.elements, args.iterations)
+            with patch.object(bench_nojit, "build", return_value=root / "loops.exe"):
+                def run(results):
+                    (root / "control.txt").write_text("".join(f"{k} {v}\n" for k, v in results.items()))
+                    return bench_nojit.build_workload(root, args)[2]
+
+                self.assertEqual(run(expected), expected)
+                with self.assertRaisesRegex(RuntimeError, "independent x86 build disagree"):
+                    run(dict(expected, sql_permuted=expected["sql_ordered"]))
 
     def test_guest_and_oracle_coverage(self):
         for suite in SUITES:
