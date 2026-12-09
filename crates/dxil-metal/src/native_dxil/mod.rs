@@ -547,6 +547,9 @@ fn link_access(
         None => Vec::new(),
     };
     packed_filter::derive(ir, plan);
+    if passes.is_some_and(|p| p.fixed_axis) {
+        optimize::fixed_axis(ir, plan, &mut changes);
+    }
     if passes.is_some_and(|p| p.plane_words) {
         optimize::plane_words(ir, plan, &mut changes);
     }

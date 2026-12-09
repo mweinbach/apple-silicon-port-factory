@@ -587,6 +587,8 @@ pub(super) struct Plan {
     pub rgb_words: bool,
     /// Use two unsigned words for signed planar and cube sums.
     pub plane_words: bool,
+    /// Round packed spatial coordinates with one fused operation on bounded axes.
+    pub fixed_axis: bool,
     pub native_saturate: bool,
     pub fuse_mad: bool,
     /// Specialize the unsigned volume accumulator when its eight taps fit.
@@ -636,6 +638,7 @@ impl Plan {
             shared_zero_lod: Default::default(),
             rgb_words: false,
             plane_words: false,
+            fixed_axis: false,
             native_saturate: false,
             fuse_mad: false,
             volume_weights: false,

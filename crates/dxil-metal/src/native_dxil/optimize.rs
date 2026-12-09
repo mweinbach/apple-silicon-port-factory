@@ -41,6 +41,8 @@ pub struct Passes {
     pub rgb_words: bool,
     /// Split signed planar accumulation into two words on compute filters.
     pub plane_words: bool,
+    /// Round packed spatial coordinates with one fused operation on bounded axes.
+    pub fixed_axis: bool,
     /// Use a common exact scale per channel for bounded RGB volume samples.
     pub volume_weights: bool,
     /// Share explicit sampling code on mutually exclusive table edges.
@@ -76,6 +78,7 @@ impl Passes {
         direct_zero_lod: false,
         rgb_words: false,
         plane_words: false,
+        fixed_axis: false,
         volume_weights: false,
         sample_join: false,
         sample_runs: false,
@@ -106,6 +109,7 @@ impl Default for Passes {
             direct_zero_lod: cfg!(feature = "experimental-sample-lod"),
             rgb_words: cfg!(feature = "experimental-rgb-words"),
             plane_words: cfg!(feature = "experimental-plane-words"),
+            fixed_axis: cfg!(feature = "experimental-fixed-axis"),
             volume_weights: cfg!(feature = "experimental-volume-weights"),
             sample_join: cfg!(feature = "experimental-sample-join"),
             sample_runs: cfg!(feature = "experimental-sample-runs"),
@@ -274,6 +278,34 @@ pub(super) fn run_with(
         terminal_texture_writes(ir, plan, &mut changes)?;
     }
     Ok(changes)
+}
+
+/// Only ordinary compute samples can use the Cartesian packed filter.
+/// The sampler, extents, offsets and format remain live at the call site.
+pub(super) fn fixed_axis(ir: &Shader, plan: &mut Plan, changes: &mut Vec<Optimization>) {
+    if ir.disable_optimizations || !super::wave::is_compute(ir) {
+        return;
+    }
+    for i in ir.blocks.iter().flat_map(|b| &b.code) {
+        if !matches!(
+            i.op,
+            Op::Dx {
+                opcode: 60..=63,
+                ..
+            }
+        ) {
+            continue;
+        }
+        let r = &plan.access[plan.handles[&i.args[0]]];
+        if r.float16_filter && !super::packed_filter::float_cube(r) {
+            plan.fixed_axis = true;
+            changes.push(Optimization::inst(
+                "fixed_axis",
+                i,
+                "round bounded packed coordinates directly to eight fractional bits",
+            ));
+        }
+    }
 }
 
 /// Only change the arithmetic used to filter real half and packed

@@ -124,10 +124,12 @@ pub(super) fn preamble_for(plan: &Plan) -> String {
                 && a.kind.texture_component() == Some(9)
                 && !super::packed_filter::float_cube(a)
         }) {
-            s.push_str(if plan.rgb_words {
-                super::packed_filter::PACKED_RGB
-            } else {
-                super::packed_filter::PACKED_MSL
+            use super::packed_filter as filter;
+            s.push_str(match (plan.rgb_words, plan.fixed_axis) {
+                (false, false) => filter::PACKED_MSL,
+                (false, true) => filter::PACKED_AXIS,
+                (true, false) => filter::PACKED_RGB,
+                (true, true) => filter::PACKED_RGB_AXIS,
             });
         }
     }

@@ -117,27 +117,7 @@ fn tessellation_pattern_against_d3d() {
         "#include <metal_stdlib>\nusing namespace metal;\n",
         include_str!("../../tessellation/pattern.metal")
     );
-    let k = g.native(&Translation {
-        group_refinements: vec![],
-        msl: format!("{source}\n{PROBE}"),
-        source_entry: "probe".into(),
-        phi_refinements: vec![],
-        optimizations: vec![],
-        fragment_gradients: vec![],
-        access: vec![],
-        uav_ordering: Default::default(),
-        reflection: ShaderReflection {
-            stage: ShaderStage::Compute,
-            function_name: "probe".into(),
-            resources: vec![],
-            needs_function_constants: false,
-            function_constants: vec![],
-            info: StageInfo::Compute {
-                threadgroup_size: [32, 1, 1],
-            },
-            json: String::new(),
-        },
-    });
+    let k = g.probe(format!("{source}\n{PROBE}"));
     let cases = cases();
     let mut digest = crate::hash::KeyHasher::new("D3D11.3 tessellator indexed UVs");
     let mut primitives = 0;

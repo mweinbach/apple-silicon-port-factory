@@ -28,30 +28,42 @@ fn fingerprint(path: &Path, key: &mut hash::KeyHasher) {
 // Even an unused default template argument can change Metal inlining. Resolve
 // these small conditional sections once per build so ordinary DXBC and DXIL
 // programs keep the original helper signatures, bodies and source keys.
-fn filter_headers(name: &str, flag: &str, variant: &str) {
-    let directive = format!("#if defined({flag})");
+fn filter_headers(name: &str, variants: &[(&str, &str)]) {
     let source = fs::read_to_string(format!("src/native_dxil/texture/{name}.metal")).unwrap();
     let out = std::env::var_os("OUT_DIR").unwrap();
-    for (enabled, suffix) in [(false, ""), (true, variant)] {
+    for mask in 0..(1usize << variants.len()) {
+        let enabled = |index: usize| mask & (1usize << index) != 0;
+        let mut suffix = String::new();
+        for (index, (_, part)) in variants.iter().enumerate() {
+            if enabled(index) {
+                suffix.push_str(part);
+            }
+        }
         let mut text = String::with_capacity(source.len());
-        let mut selected = None;
+        let mut selected: Option<(bool, bool)> = None;
         for line in source.split_inclusive('\n') {
             match line.trim() {
-                line if line == directive => {
-                    assert_eq!(selected, None, "nested filter variant in {name}");
-                    selected = Some(true);
-                }
                 "#else" => {
-                    assert_eq!(selected, Some(true), "unexpected #else in {name}");
-                    selected = Some(false);
+                    let Some((active, false)) = selected else {
+                        panic!("unexpected #else in {name}");
+                    };
+                    selected = Some((!active, true));
                 }
                 "#endif" => {
                     assert!(selected.take().is_some(), "unexpected #endif in {name}");
                 }
                 directive if directive.starts_with('#') => {
-                    panic!("unexpected directive in {name}: {directive}");
+                    assert_eq!(selected, None, "nested filter variant in {name}");
+                    let flag = directive
+                        .strip_prefix("#if defined(")
+                        .and_then(|s| s.strip_suffix(')'));
+                    let index = variants
+                        .iter()
+                        .position(|&(key, _)| Some(key) == flag)
+                        .unwrap_or_else(|| panic!("unexpected directive in {name}: {directive}"));
+                    selected = Some((enabled(index), false));
                 }
-                _ if selected.is_none() || selected == Some(enabled) => text.push_str(line),
+                _ if !matches!(selected, Some((false, _))) => text.push_str(line),
                 _ => {}
             }
         }
@@ -61,9 +73,10 @@ fn filter_headers(name: &str, flag: &str, variant: &str) {
 }
 
 fn main() {
-    filter_headers("cube", "PF_RGB_WORDS", "_rgb");
-    filter_headers("packed", "PF_RGB_WORDS", "_rgb");
-    filter_headers("lod", "PF_PLANE_WORDS", "_plane");
+    let rgb = ("PF_RGB_WORDS", "_rgb");
+    filter_headers("cube", &[rgb]);
+    filter_headers("packed", &[rgb, ("PF_FIXED_AXIS", "_axis")]);
+    filter_headers("lod", &[("PF_PLANE_WORDS", "_plane")]);
     let mut key = hash::KeyHasher::new("port-factory/native-compiler/v1");
     for name in ["Cargo.toml", "build.rs", "src"] {
         println!("cargo:rerun-if-changed={name}");
@@ -119,6 +132,9 @@ fn main() {
     }
     if cfg!(feature = "experimental-volume-weights") {
         key.bytes(b"experimental-volume-weights");
+    }
+    if cfg!(feature = "experimental-fixed-axis") {
+        key.bytes(b"experimental-fixed-axis");
     }
     if cfg!(feature = "experimental-plane-words") {
         key.bytes(b"experimental-plane-words");

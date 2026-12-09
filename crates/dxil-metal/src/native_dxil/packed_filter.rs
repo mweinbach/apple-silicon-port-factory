@@ -20,6 +20,9 @@ pub(super) const LOD_PLANE: &str = include_str!(concat!(env!("OUT_DIR"), "/lod_p
 pub(crate) const PACKED_MSL: &str = include_str!(concat!(env!("OUT_DIR"), "/packed.metal"));
 pub(crate) const CUBE_MSL: &str = include_str!(concat!(env!("OUT_DIR"), "/cube.metal"));
 pub(super) const PACKED_RGB: &str = include_str!(concat!(env!("OUT_DIR"), "/packed_rgb.metal"));
+pub(super) const PACKED_AXIS: &str = include_str!(concat!(env!("OUT_DIR"), "/packed_axis.metal"));
+pub(super) const PACKED_RGB_AXIS: &str =
+    include_str!(concat!(env!("OUT_DIR"), "/packed_rgb_axis.metal"));
 pub(super) const CUBE_RGB: &str = include_str!(concat!(env!("OUT_DIR"), "/cube_rgb.metal"));
 
 /// DXGI_FORMAT_R11G11B10_FLOAT. The low word remains ResourceMinLODClamp.

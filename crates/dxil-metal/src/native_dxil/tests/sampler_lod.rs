@@ -80,6 +80,90 @@ fn offline_clamp_shapes() {
     }
 }
 
+const FIXED_AXIS: Passes = Passes {
+    fixed_axis: true,
+    ..Passes::NONE
+};
+
+#[test]
+fn fixed_axis_preserves_sampling_and_skips_cubes() {
+    let opts = CompileOptions::default();
+    for (code, outputs, sites) in [(LAYERS, 3, 1), (CUBES, 1, 0)] {
+        let rs = image_root(outputs);
+        let req = CompileRequest::new(code, Some(&rs), &opts);
+        for (rgb_words, original, fused) in [
+            (false, packed_filter::PACKED_MSL, packed_filter::PACKED_AXIS),
+            (
+                true,
+                packed_filter::PACKED_RGB,
+                packed_filter::PACKED_RGB_AXIS,
+            ),
+        ] {
+            let base = translate_with_passes(
+                &req,
+                Passes {
+                    rgb_words,
+                    ..Passes::NONE
+                },
+            )
+            .unwrap();
+            let mut opt = translate_with_passes(
+                &req,
+                Passes {
+                    rgb_words,
+                    ..FIXED_AXIS
+                },
+            )
+            .unwrap();
+            assert_eq!(opt.optimizations.len(), base.optimizations.len() + sites);
+            assert_eq!(opt.msl.matches(fused).count(), sites);
+            assert!(!base.msl.contains("12582912.0f"));
+            assert!(!opt.msl.contains("PF_FIXED_AXIS"));
+            opt.optimizations.retain(|o| o.pass != "fixed_axis");
+            opt.msl = opt.msl.replace(fused, original);
+            assert_eq!(opt, base);
+        }
+        let mut ir = imported(code);
+        ir.disable_optimizations = true;
+        let mut plan = verify::prepare(&mut ir, Some(&rs)).unwrap();
+        assert!(link_access(&mut ir, Some(&rs), &mut plan, Some(FIXED_AXIS))
+            .unwrap()
+            .is_empty());
+        assert!(!plan.fixed_axis);
+    }
+    assert_eq!(shapes(FIXED_AXIS), shapes(Passes::NONE));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires the macOS, iOS and Simulator Metal 4 SDKs"]
+fn offline_fixed_axis_with_both_accumulators() {
+    use crate::spirv_metal::{MetalTarget, MetalToolchain};
+    let opts = CompileOptions::default();
+    let rs = image_root(3);
+    let req = CompileRequest::new(LAYERS, Some(&rs), &opts);
+    for target in [
+        MetalTarget::macos(26, 0),
+        MetalTarget::ios(26, 0),
+        MetalTarget::ios_simulator(26, 0),
+    ] {
+        let tools = MetalToolchain::discover(target).unwrap();
+        for rgb_words in [false, true] {
+            let t = translate_with_passes(
+                &req,
+                Passes {
+                    rgb_words,
+                    plane_words: true,
+                    ..FIXED_AXIS
+                },
+            )
+            .unwrap();
+            assert!(t.msl.contains("12582912.0f"));
+            assert!(tools.compile(&t.msl).unwrap().starts_with(b"MTLB"));
+        }
+    }
+}
+
 const PLANE_WORDS: Passes = Passes {
     plane_words: true,
     ..Passes::NONE

@@ -42,6 +42,45 @@ inline int pf_address(int i, int n, uint mode) {
 
 struct PFAxis { int2 p; uint f; };
 inline PFAxis pf_axis(float u, int n, int offset, uint encoded, bool linear) {
+#if defined(PF_FIXED_AXIS)
+    if ((encoded & 7u) == 0u && offset == 0 && linear && n <= 16384) {
+        // Clamp addressing collapses both outside taps at an edge. Saturating
+        // u is equivalent for a linear sample without a texel offset.
+        // The single fused round is in [2^23, 2^23 + 2^22], where the
+        // binary32 spacing is one. Both subtracted offsets are even.
+        float bias = fma(saturate(u), float(n) * 256.0f, 8388608.0f);
+        int fixed = isnan(u) ? 0 : as_type<int>(bias) - 0x4b000080;
+        int i = fixed >> 8;
+        int2 p = clamp(int2(i, i + 1), 0, n - 1);
+        return {p, p.x == p.y ? 0u : uint(fixed) & 255u};
+    }
+    if ((encoded & 7u) == 2u && offset == 0 && n <= 16384) {
+        // Remove an integral number of complete periods. The product stays
+        // in [-2^21, 2^21]. A single fused round at spacing one preserves
+        // odd widths and exact halfway ties. Nonfinite repeats map to zero.
+        float r = u - rint(u);
+        float q = fma(r, float(n) * 256.0f, 12582912.0f);
+        int fixed = isnan(r) ? 0 : as_type<int>(q) - (0x4b400000 + (linear ? 128 : 0));
+        int i = fixed >> 8;
+        uint f = linear ? uint(fixed & 255) : 0u;
+        // Even after subtracting half a texel, -n <= i < n.
+        int a = i < 0 ? i + n : i;
+        int b = a == n - 1 ? 0 : a + 1;
+        if (f == 0u && uint(i) >= uint(n - 1)) b = a;
+        return {int2(a, b), a == b ? 0u : f};
+    }
+    if ((encoded & 7u) == 1u && offset == 0 && n <= 16384) {
+        float r = u - 2.0f * rint(u * 0.5f);
+        float q = fma(r, float(n) * 256.0f, 12582912.0f);
+        int fixed = isnan(r) ? 0 : as_type<int>(q) - (0x4b400000 + (linear ? 128 : 0));
+        int i = fixed >> 8;
+        uint f = linear ? uint(fixed & 255) : 0u;
+        int2 p(i, i + 1);
+        p = min(max(p, -1 - p), n - 1);
+        if (f == 0u && uint(i) >= uint(n - 1)) p.y = p.x;
+        return {p, p.x == p.y ? 0u : f};
+    }
+#endif
     uint mode = (encoded & 7u) ^ 3u;
     int fixed = pf_fixed_texel(u, n, mode, linear);
     int i = (fixed >> 8) + offset;

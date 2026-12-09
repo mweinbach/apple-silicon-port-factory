@@ -17,6 +17,7 @@ mod numeric;
 
 mod atomics;
 mod defined;
+mod fixed_axis;
 mod fused;
 mod identities;
 mod reciprocal;
@@ -161,6 +162,31 @@ impl Gpu {
             threads: threadgroup_size,
             reference: false,
         }
+    }
+
+    /// Kernel for a compiler-owned helper with a two-pointer root at buffer 2.
+    fn probe(&self, msl: String) -> Kernel {
+        self.native(&Translation {
+            group_refinements: vec![],
+            msl,
+            source_entry: "probe".into(),
+            phi_refinements: vec![],
+            optimizations: vec![],
+            fragment_gradients: vec![],
+            access: vec![],
+            uav_ordering: Default::default(),
+            reflection: ShaderReflection {
+                stage: ShaderStage::Compute,
+                function_name: "probe".into(),
+                resources: vec![],
+                needs_function_constants: false,
+                function_constants: vec![],
+                info: StageInfo::Compute {
+                    threadgroup_size: [32, 1, 1],
+                },
+                json: String::new(),
+            },
+        })
     }
 
     fn native(&self, t: &Translation) -> Kernel {
