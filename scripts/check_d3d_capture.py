@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 
@@ -27,6 +28,58 @@ def rows_sha256(rows):
         ).encode("ascii"))
         digest.update(b"\n")
     return digest.hexdigest()
+
+
+def stage_rows(report):
+    """Select only contract-checked native DXBC and DXIL exports."""
+    require(report["scope"] == "standalone_stage" and report["schema"] == 1
+            and report["phase"] == "metallib" and report["complete"]
+            and not report["errors"], "expected a complete standalone build")
+    stages = {}
+    for row in report["requests"]:
+        shader, source, artifact = row["request"], row["translation"], row["artifact"]
+        require(row["loss"] is None and artifact and source, "incomplete stage")
+        if shader["kind"] != "Direct3D":
+            continue
+        key = artifact["key"]
+        data = (
+            shader["input_sha256"], source["msl_sha256"],
+            artifact["aw2s_sha256"], artifact["metallib_sha256"],
+        )
+        require(source["producer"] == artifact["producer"]
+                and source["producer"] in ("native-dxil", "native-dxbc")
+                and source["stage"] == artifact["stage"]
+                and source["metal_entry"] == artifact["metal_entry"],
+                "inconsistent standalone contract")
+        require(re.fullmatch("[0-9a-f]{32}", key)
+                and all(re.fullmatch("[0-9a-f]{64}", h) for h in data),
+                "malformed standalone key or digest")
+        require(stages.setdefault(key, data) == data, f"inconsistent standalone key {key}")
+    require(stages, "no standalone Direct3D libraries")
+    return stages
+
+
+def reopened_identity(rows):
+    """Compare the exact ordered requests and artifacts in two processes."""
+    fields = ("index", "offset", "framed_bytes", "frame_hash", "request", "artifact", "loss")
+    return rows_sha256({name: row[name] for name in fields} for row in rows)
+
+
+def stage_index(out, namespace, stages):
+    require(re.fullmatch("pf2-native-[0-9a-f]{32}", namespace),
+            "expected a strict native namespace")
+    path = out / "stage-index.tsv"
+    data = hashlib.sha256()
+    with path.open("xb") as target:
+        def emit(line):
+            chunk = (line + "\n").encode("ascii")
+            data.update(chunk)
+            target.write(chunk)
+
+        emit("PFSTAGE1\t" + namespace)
+        for key, values in sorted(stages.items()):
+            emit("\t".join([key, *values]))
+    return path, data.hexdigest()
 
 
 def compare_outputs(reference, actual):
@@ -138,6 +191,9 @@ def check(args, reference=None):
 
     # Keep the complete reports on disk. Holding all request
     # arrays here would overlap four full inventories and the next worker.
+    if args.reuse_standalone:
+        stages = stage_rows(built)
+        standalone = reopened_identity(built["requests"])
     hashes = {"build": rows_sha256(built.pop("requests"))}
     compare_outputs(reference, dict(native_compiler=built["namespace"], rows_sha256=hashes))
 
@@ -182,6 +238,10 @@ def check(args, reference=None):
         and functions == built["summary"]["requests_by_loaded_function"],
         "incomplete standalone replay",
     )
+    if args.reuse_standalone:
+        require(opened["namespace"] == built["namespace"]
+                and reopened_identity(opened["requests"]) == standalone,
+                "standalone replay changed an indexed artifact")
     hashes["replay"] = rows_sha256(opened.pop("requests"))
     missed = run(
         out, "missing", [*replay, out / "missing", requests], player, expected=4
@@ -214,11 +274,15 @@ def check(args, reference=None):
         )
 
     compare_outputs(reference, dict(rows_sha256=hashes))
+    stage_args = []
+    if args.reuse_standalone:
+        index, pin = stage_index(out, built["namespace"], stages)
+        stage_args = ["--stage-index", index, pin]
     mode = "pso" if device_check else "metallib"
     pipelines = run(
         out,
         "pipelines",
-        [kit / "native-coverage", "--json", f"--{mode}", "--require-all", *jobs, *reuse, recipes],
+        [kit / "native-coverage", "--json", f"--{mode}", "--require-all", *jobs, *reuse, *stage_args, recipes],
         env,
     )
     counts = pipelines["summary"]["totals"]
@@ -232,10 +296,18 @@ def check(args, reference=None):
         and pipelines["native_compiler"] == built["namespace"],
         "incomplete native pipeline checks",
     )
+    imports = 0
+    if args.reuse_standalone:
+        stats = pipelines["summary"]["standalone_reuse"]
+        imports = stats["imports"]
+        require(sha(index) == pin and stats["indexed"] == len(stages)
+                and stats["failures"] == 0
+                and 0 <= imports <= pipelines["summary"]["compile_attempts"],
+                "invalid standalone import evidence")
     if reuse:
         for report, artifacts in (
             (built, built["cache"]["compiles"]),
-            (pipelines, pipelines["summary"]["compile_attempts"]),
+            (pipelines, pipelines["summary"]["compile_attempts"] - imports),
         ):
             stats = report["summary"]["msl_reuse"]
             require(
@@ -267,6 +339,9 @@ def check(args, reference=None):
         replay=opened["cache"],
         empty_cache_misses=count,
         pipelines=counts,
+        **({"stage_index_sha256": pin,
+            "standalone_reuse": pipelines["summary"]["standalone_reuse"]}
+           if args.reuse_standalone else {}),
         **({"pipeline_msl_reuse": pipelines["summary"]["msl_reuse"]} if reuse else {}),
     )
 
@@ -293,10 +368,16 @@ def main():
         "--msl-cache-mib", type=int,
         help="share identical DXBC/DXIL Metal libraries per build process (1–1024 MiB)",
     )
+    parser.add_argument(
+        "--reuse-standalone", action="store_true",
+        help="import the freshly verified standalone libraries during pipeline builds (requires --msl-cache-mib)",
+    )
     parser.add_argument("--jobs", type=int, default=1)
     args = parser.parse_args()
     if args.msl_cache_mib is not None and not 1 <= args.msl_cache_mib <= 1024:
         parser.error("--msl-cache-mib must be between 1 and 1024")
+    if args.reuse_standalone and args.msl_cache_mib is None:
+        parser.error("--reuse-standalone requires --msl-cache-mib")
     if not 1 <= args.jobs <= 64:
         parser.error("--jobs must be between 1 and 64")
     reference = None

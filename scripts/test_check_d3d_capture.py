@@ -9,6 +9,71 @@ import unittest
 import check_d3d_capture as checker
 
 
+class StageIndex(unittest.TestCase):
+    def setUp(self):
+        contract = dict(stage="Compute", producer="native-dxil", metal_entry="main")
+        self.row = dict(
+            index=0, offset=1, framed_bytes=132, frame_hash="2" * 32, loss=None,
+            request=dict(kind="Direct3D", input_sha256="1" * 64),
+            translation=dict(contract, msl_sha256="2" * 64),
+            artifact=dict(contract, key="a" * 32, aw2s_sha256="3" * 64, metallib_sha256="4" * 64),
+        )
+        self.build = dict(
+            scope="standalone_stage", phase="metallib", schema=1,
+            complete=True, errors=[], requests=[self.row],
+        )
+
+    def test_reopened_identity_excludes_only_the_build_specific_fields(self):
+        reopened = deepcopy(self.row)
+        reopened["translation"] = None
+        before = checker.reopened_identity([self.row])
+        self.assertEqual(before, checker.reopened_identity([reopened]))
+        for key in ["request", "index", "artifact", "loss", "frame_hash", "framed_bytes", "offset"]:
+            changed = dict(reopened, **{key: "bad"})
+            self.assertNotEqual(before, checker.reopened_identity([changed]))
+
+    def test_sorted_unique_library_index(self):
+        other = deepcopy(self.row)
+        other["index"] = 1
+        other["artifact"]["key"] = "b" * 32
+        self.build["requests"] = [other, self.row, deepcopy(self.row)]
+        rows = checker.stage_rows(self.build)
+        self.assertEqual(len(rows), 2)
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            ns = "pf2-native-" + "f" * 32
+            with self.assertRaises(ValueError):
+                checker.stage_index(root, "../wrong", rows)
+            path, pin = checker.stage_index(root, ns, rows)
+            self.assertEqual(checker.sha(path), pin)
+            lines = path.read_text().splitlines()
+            self.assertEqual(lines[0], "PFSTAGE1\t" + ns)
+            self.assertEqual(lines[1].split("\t"), ["a" * 32, *[str(i) * 64 for i in range(1, 5)]])
+            self.assertTrue(lines[2].startswith("b" * 32 + "\t"))
+            with self.assertRaises(FileExistsError):
+                checker.stage_index(root, ns, rows)
+
+    def test_refuse_conflicts_invalid_keys_and_unfinished_builds(self):
+        for field, name, new in [
+            ("translation", "msl_sha256", "a" * 64),
+            ("request", "input_sha256", "b" * 64),
+            ("artifact", "aw2s_sha256", "c" * 64),
+            ("artifact", "metallib_sha256", "d" * 64),
+            ("artifact", "key", "1" * 31),
+            ("artifact", "stage", "Vertex"),
+            ("translation", "producer", "reference"),
+            ("translation", "metal_entry", "mismatch"),
+        ]:
+            other = deepcopy(self.row)
+            other[field][name] = new
+            with self.subTest(field=name), self.assertRaises(ValueError):
+                checker.stage_rows(dict(self.build, requests=[self.row, other]))
+        for change in [dict(requests=[]), dict(complete=False), dict(phase="cache_only"),
+                       dict(schema=2), dict(errors=["failed"]), dict(scope="other")]:
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                checker.stage_rows(dict(self.build, **change))
+
+
 class ExactReports(unittest.TestCase):
     def test_digest_is_ordered_and_includes_all_fields(self):
         digest = checker.rows_sha256

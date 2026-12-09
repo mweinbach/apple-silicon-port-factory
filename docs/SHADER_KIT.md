@@ -158,8 +158,8 @@ memory. Omit the option to disable reuse.
 The native DXBC and DXIL frontends still import distinct requests and derive
 their own reflection, resource bindings and artifact keys. A build can share
 the library bytes only when the complete generated Metal source is identical
-in one resolved compiler, SDK, target and flag set. The index never reads a
-library from another build. It drops the oldest completed entries first and
+in one resolved compiler, SDK, target and flag set. This in-memory index stays within one build
+process. It drops the oldest completed entries first and
 does not retain failed Metal compilations. The ordinary per-request failure
 policy still applies.
 
@@ -176,6 +176,30 @@ including artifact keys, source notes, load results, expected misses and
 device links. Build counters may differ. On a mismatch it leaves the raw
 reports for diagnosis and exits without writing a successful summary.
 Use a trusted reference generated with this version of the checker.
+
+### Share standalone libraries with the pipeline check
+
+To avoid compiling a stage twice, add `--reuse-standalone` alongside
+`--msl-cache-mib 16`. The capture check first builds the standalone
+libraries, reopens the exact saved requests in another process and runs
+the empty-cache control. It then writes `stage-index.tsv` next to the
+private `libraries/` directory and passes its SHA-256 to the pipeline
+check. The feature is off by default. It never runs during playback.
+
+The pipeline check still translates each original stage. For a listed
+key it verifies the strict native compiler namespace, input bytecode,
+generated MSL, on-disk record, Metal library, deployment target, producer,
+function, stage, reflection and binding contract. It imports only the
+library bytes. A missing or changed listed artifact fails the check.
+An unlisted request follows the normal native build path. All required
+device links still run when checking a Mac target.
+
+Read `standalone_reuse.imports` separately from `pipeline_msl_reuse.reuses`.
+The first counts imports across the two steps. The second counts in-memory
+reuse during the pipeline step. Neither counts as a playback hit.
+Use `--against` with a fresh, independent run without `--reuse-standalone`
+to compare every result. Treat the index and build directory as trusted
+local compiler inputs. A digest alone cannot authenticate their origin.
 
 ### Check a missing fragment shader
 
