@@ -13,6 +13,12 @@ Vulkan shaders and link a subset of desktop OpenGL programs. Coverage depends
 on the program, pipeline state, resources and device. Keep the originals and
 record failures. A successful compile alone says little about a frame.
 
+The [readiness guide](SHADER_READINESS.md) lists execution evidence and
+remaining dependencies for each API. Start with one worker on a shared
+Mac. The capture checks accept `--jobs 1` and can share verified libraries
+between standalone conversion and pipeline linking. Scheduling changes
+must preserve every request and the order of the reported results.
+
 The [coverage report](design/SHADER_KIT_COVERAGE.md) records native links
 for all 7,750 original Direct3D recipes and all 587 valid Vulkan sample
 paths with scalar layout enabled. Combining captures from later gameplay
@@ -304,6 +310,29 @@ the same member order, metadata and content identifier. The identifier covers
 the tools and support files. It does not certify who built them. After copying
 and extracting the archive, run `shasum -a 256 -c SHA256SUMS` and
 `python3 scripts/check_shader_kit.py bin --include-ios` from its root.
+
+### Distribute the offline compiler
+
+For a build Mac that only needs library conversion, package the six offline
+tools from the same verified kit. The packager checks the full input before
+selecting tools, writes a new binary inventory and includes the batch and
+coverage checks. Use a fresh output directory.
+
+```sh
+python3 scripts/package_shader_kit.py --compiler-only "$bin" out/portable-compiler
+(cd out/portable-compiler && shasum -a 256 -c *.tar.gz.sha256)
+```
+
+Verify the archive digest through a trusted channel. From the extracted
+root, check both `SHA256SUMS` and `bin/SHA256SUMS`. Follow the included
+README to exercise all three Apple library targets. For an
+[offline batch](OFFLINE_SHADERS.md#scan-an-offline-batch), add
+`--artifacts --json` to keep a digest for each selected input and library.
+Start with `--jobs 1` when sharing the build machine.
+
+This distribution omits the Vulkan command drivers, game runner, helper
+and device replayer. Use the full kit for packaged games or new dispatch
+readbacks. Each distribution has a separate inventory and digest.
 
 ### Package from a copied kit
 
