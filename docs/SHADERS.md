@@ -135,6 +135,21 @@ above that limit cannot make background hydration more aggressive.
 Zero or an unset variable keeps automatic sizing. An explicit foreground
 `--jobs` setting takes precedence for that command.
 
+### Retire an archive only when its replacement is complete
+
+The `M4IX` v2 sidecar covers the archive length, typed pipeline keys and
+a flag indicating whether any pipeline lacked a key. The checksum covers
+the flag too. A nonempty list can omit unkeyed pipelines. Only a fully
+keyed, nonempty index is eligible for compaction. Under the publication
+lock the cache rereads that index and checks every key against verified
+replacement archives before retiring the old file.
+
+Existing v1 indexes still accelerate lookup. Their writers did not record
+the flag, so compaction retains those archives. A missing or unreadable
+sidecar also protects an archive from compaction. Inspect cache membership
+with [the recipe key report](../crates/d3d12-replay/README.md#explain-device-pipeline-counts)
+and use archive-only replay to verify execution on the destination.
+
 ## 4. Benchmark Validation (Alan Wake 2 Corpus)
 
 Alan Wake 2's shader corpus is the main stress test for `dxil-metal` and `d3d12-metal`:

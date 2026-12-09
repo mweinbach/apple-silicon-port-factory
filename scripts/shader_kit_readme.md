@@ -61,6 +61,30 @@ command processes one capture at a time and keeps strict failures visible.
 python3 scripts/repeat_dispatches.py bin "$batch" "$repeats" "$captures"/*.pfd
 ```
 
+### Explain device pipeline counts
+
+The sealed cache records distinct portable recipes. One recipe can require
+a primary pipeline and extra pipelines for indirect execution or indexed
+vertex checks. Several recipes can also use the same typed key. Count
+unique pairs of pipeline kind and key to estimate distinct archive entries.
+Keep the number of recorded recipes separate from this estimate.
+
+```sh
+cache="$app/Contents/Resources/ShaderCache"
+bin/d3d12-replay --pipeline-keys "$cache" > expected.json
+bin/d3d12-replay --pipeline-keys "$cache" --pso-cache "$device_root" > indexed.json
+```
+
+The second command takes the same root as `pso-prewarm --pso-cache`.
+It selects the sealed inventory and this Mac's GPU and OS. Run after
+preparation. It reports a missing key on every affected recipe and exits
+with an error. A missing, malformed or busy index prevents a complete
+report. Additional device keys can include utility kernels. Always run
+the separate `pso-prewarm --verify-only` check to prove Metal can reopen
+the required pipelines without compilation.
+
+## Other kit contents
+
 When included, `bin/moltenvk/capture` and `bin/moltenvk/sealed` contain the
 Vulkan command and presentation drivers and their notices. Preserve the
 distinction between preparing guest shaders and creating pipelines on a

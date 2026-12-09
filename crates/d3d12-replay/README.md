@@ -6,6 +6,41 @@ It compares every byte of every bound resource against the result of the
 original runtime dispatch. Each run restores the captured inputs, including
 previous UAV contents.
 
+## Explain device pipeline counts
+
+The sealed cache records distinct portable recipes. One recipe can require
+a primary pipeline and extra pipelines for indirect execution or indexed
+vertex checks. Several recipes can also use the same typed key. Count
+unique pairs of pipeline kind and key to estimate distinct archive entries.
+Keep the number of recorded recipes separate from this estimate.
+
+Set `replay` to the kit's `bin/d3d12-replay` and `app` to the signed
+application. Check its signature first. The inventory verifier can detect
+a damaged library but does not authenticate an application publisher.
+
+```sh
+cache="$app/Contents/Resources/ShaderCache"
+"$replay" --pipeline-keys "$cache" > expected.json
+"$replay" --pipeline-keys "$cache" --pso-cache "$device_root" > indexed.json
+```
+
+The second command takes the same root as `pso-prewarm --pso-cache`.
+It selects the sealed inventory and this Mac's GPU and OS. Run after
+preparation. It reports a missing key on every affected recipe and exits
+with an error. A missing, malformed or busy index prevents a complete
+report. Additional device keys can include utility kernels. Always run
+the separate `pso-prewarm --verify-only` check to prove Metal can reopen
+the required pipelines without compilation.
+
+The JSON lists the first occurrence of each recipe in capture order.
+`manifest_records` includes repeats. `pipeline_requests` counts all
+entries in those ordered pipeline arrays, including shared keys.
+`unique_pipelines` collapses duplicates by kind and key. With the cache
+root, `indexed` marks membership per request and `device_index` counts
+unique missing and extra keys separately from physical entries across
+archives. Device archives bundled inside an app are outside this check.
+Use a writable device cache from portable preparation for this comparison.
+
 ## Record one command
 
 Run from the repository root. Choose a **new** output file. Captures contain
