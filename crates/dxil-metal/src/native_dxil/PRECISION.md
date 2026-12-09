@@ -24,6 +24,42 @@ and preserve subnormals. Explicit classes cover signed zero, infinities
 and NaNs. See the [Direct3D floating point and conversion rules, sections
 3.1.4 and 22.17](https://microsoft.github.io/DirectX-Specs/d3d/archive/D3D11_3_FunctionalSpec.htm).
 
+## Compute multiply-add experiments
+
+The normal path preserves a multiply followed by a separate addition.
+Two independent Cargo features select opt-in experiments and enter the
+native producer fingerprint. Rebuild the library cache and PSOs for each
+configuration.
+
+- `experimental-fused-mad` emits MSL `fma` for verified scalar binary32
+  [DXIL FMad](https://github.com/microsoft/DirectXShaderCompiler/blob/main/docs/DXIL.rst#fmad)
+  calls (opcode 46) when the function permits contraction.
+- `experimental-fused-products` contracts a fast multiply into its sole
+  fast addition or subtraction in the same block. Multi-use products and
+  dependencies crossing a branch keep their intermediate values.
+
+[Import](refactor.rs) checks the module restrictions and instruction
+metadata before enabling either transformation. A
+[precise attachment](https://github.com/microsoft/DirectXShaderCompiler/blob/main/docs/DXIL.rst#precise-qualifier),
+an unknown attachment, or a malformed or ambiguous mapping vetoes the
+entire function. Recognized branch hints and canonical scalar float TBAA
+tags on ordinary loads can coexist. The compiler does not use the alias
+tag to move the load or assume a memory range is independent.
+
+The [table fixture](fixtures/mad_table.hlsl) has two FMad calls, an
+ordinary product and sum, and an indexed constant load. Its `-Gis`
+companion checks the precision veto. With inputs `1 + 2^-23`,
+`1 - 2^-23` and `-1`, two roundings give zero while one fused rounding
+gives `-2^-46`. The [GPU test](tests/gpu/fused.rs) checks all four pass
+combinations on both binaries. A different final rounding can cross a
+quantization boundary, so these experiments still require independent
+output and performance qualification.
+
+```sh
+cargo test --target aarch64-apple-darwin -p dxil-metal --lib \
+  -- mad_table_residuals_and_precise_veto --ignored --test-threads=1
+```
+
 ## Legacy minimum precision
 
 [Direct3D permits full float precision for minimum-precision values](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/using-hlsl-minimum-precision).

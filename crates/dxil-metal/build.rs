@@ -99,6 +99,9 @@ fn main() {
     if cfg!(feature = "experimental-reciprocal") {
         key.bytes(b"experimental-reciprocal");
     }
+    if cfg!(feature = "experimental-fused-mad") {
+        key.bytes(b"experimental-fused-mad");
+    }
     if cfg!(feature = "experimental-fused-products") {
         key.bytes(b"experimental-fused-products");
     }

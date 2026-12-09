@@ -49,6 +49,8 @@ pub struct Passes {
     pub share_zero_lod: bool,
     /// Contract a single-use fast multiply and fast add or subtract.
     pub fuse_products: bool,
+    /// Lower non-precise binary32 dx.op.tertiary FMad to one fused operation.
+    pub fuse_mad: bool,
     /// Use a scoped reciprocal with a guarded denominator for eligible fast fdiv.
     pub reciprocal: bool,
 }
@@ -76,6 +78,7 @@ impl Passes {
         sample_runs: false,
         share_zero_lod: false,
         fuse_products: false,
+        fuse_mad: false,
         reciprocal: false,
     };
 }
@@ -104,6 +107,7 @@ impl Default for Passes {
             sample_runs: cfg!(feature = "experimental-sample-runs"),
             share_zero_lod: cfg!(feature = "experimental-shared-zero-lod"),
             fuse_products: cfg!(feature = "experimental-fused-products"),
+            fuse_mad: cfg!(feature = "experimental-fused-mad"),
             reciprocal: cfg!(feature = "experimental-reciprocal"),
         }
     }
@@ -227,6 +231,21 @@ pub(super) fn run_with(
                         "discard the unobserved result of an atomic update",
                     ));
                 }
+            }
+        }
+    }
+    // DXIL represents precise calls by metadata, not the binary
+    // instruction flags. Import proves the entire compute function free
+    // of such attachments before enabling this emission-only change.
+    if passes.fuse_mad && ir.can_refactor_float {
+        for i in ir.blocks.iter().flat_map(|b| &b.code) {
+            if matches!(i.op, Op::Dx { opcode: 46, .. }) {
+                plan.fuse_mad = true;
+                changes.push(Optimization::inst(
+                    "fuse_mad",
+                    i,
+                    "contract a non-precise binary32 multiply-add",
+                ));
             }
         }
     }

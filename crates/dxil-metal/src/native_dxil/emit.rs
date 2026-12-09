@@ -709,6 +709,9 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
         Op::Dx { opcode: 7, .. } if plan.native_saturate => {
             format!("metal::precise::saturate({})", v(0)?)
         }
+        Op::Dx { opcode: 46, .. } if plan.fuse_mad => {
+            format!("fma({}, {}, {})", v(0)?, v(1)?, v(2)?)
+        }
         Op::Dx { opcode, .. } if super::math::signature(opcode).is_some() => {
             let args = (0..a.len()).map(v).collect::<Result<Vec<_>>>()?;
             super::math::expression(opcode, &args)?

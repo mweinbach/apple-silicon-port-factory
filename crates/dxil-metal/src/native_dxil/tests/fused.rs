@@ -59,3 +59,55 @@ fn preserves_precise_and_shared_products() {
         assert_eq!(plain, fused);
     }
 }
+
+pub(super) const TABLE: &[u8] = include_bytes!("../fixtures/mad_table.dxil");
+pub(super) const TABLE_PRECISE: &[u8] = include_bytes!("../fixtures/mad_table.precise.dxil");
+
+#[test]
+fn contract_only_nonprecise_calls_and_keep_tagged_loads() {
+    let opts = CompileOptions::default();
+    let rs = super::waves::two_buffers(RootDescriptorKind::Srv);
+    for base in [Passes::NONE, Passes::default()] {
+        let run = |code, fuse_mad, fuse_products| {
+            translate_with_passes(
+                &CompileRequest::new(code, Some(&rs), &opts),
+                Passes {
+                    fuse_mad,
+                    fuse_products,
+                    ..base
+                },
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            run(TABLE_PRECISE, false, false),
+            run(TABLE_PRECISE, true, true)
+        );
+        for (calls, products, n) in [(true, false, 2), (false, true, 1), (true, true, 3)] {
+            let mut plain = run(TABLE, false, false);
+            let mut fused = run(TABLE, calls, products);
+            assert_eq!(
+                fused
+                    .optimizations
+                    .iter()
+                    .filter(|o| o.pass == "fuse_mad")
+                    .count(),
+                usize::from(calls) * 2
+            );
+            assert_eq!(
+                fused.msl.matches(" = fma(").count(),
+                plain.msl.matches(" = fma(").count() + n
+            );
+            assert_eq!(
+                fused.msl.matches(" * ").count() + n,
+                plain.msl.matches(" * ").count()
+            );
+            fused
+                .optimizations
+                .retain(|o| !matches!(o.pass, "fuse_mad" | "fuse_products"));
+            plain.msl.clear();
+            fused.msl.clear();
+            assert_eq!(plain, fused);
+        }
+    }
+}

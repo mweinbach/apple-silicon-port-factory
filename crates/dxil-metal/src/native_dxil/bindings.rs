@@ -586,6 +586,7 @@ pub(super) struct Plan {
     /// Use two unsigned words for signed planar and cube sums.
     pub plane_words: bool,
     pub native_saturate: bool,
+    pub fuse_mad: bool,
     /// Specialize the unsigned volume accumulator when its eight taps fit.
     pub volume_weights: bool,
     /// Pixel texture accesses covered by the same block's prior selection.
@@ -633,6 +634,7 @@ impl Plan {
             rgb_words: false,
             plane_words: false,
             native_saturate: false,
+            fuse_mad: false,
             volume_weights: false,
             reused_texture_slots: Default::default(),
             memory: Default::default(),

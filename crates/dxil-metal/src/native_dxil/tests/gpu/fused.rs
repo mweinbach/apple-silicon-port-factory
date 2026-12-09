@@ -62,3 +62,42 @@ fn exact_fused_residuals() {
 fn compare_fused_residuals() {
     check(true)
 }
+
+#[test]
+#[ignore = "requires physical Metal 4 and the Metal compiler"]
+fn mad_table_residuals_and_precise_veto() {
+    use super::super::fused::{TABLE, TABLE_PRECISE};
+    let gpu = Gpu::new();
+    let rs = super::super::waves::two_buffers(RootDescriptorKind::Srv);
+    let opts = CompileOptions::default();
+    // Exact product is 1 - 2^-46. The middle expression uses a load
+    // with alias metadata and the third one is a pair of binary operations.
+    let neg_one = (-1.0f32).to_bits();
+    let input = [0x3f80_0001, 0x3f7f_fffe, neg_one, 1];
+    let residual = 0x8000_0000u32 | ((127 - 46) << 23);
+    for (source, fast) in [(TABLE, true), (TABLE_PRECISE, false)] {
+        let req = CompileRequest::new(source, Some(&rs), &opts);
+        for fuse_mad in [false, true] {
+            for fuse_products in [false, true] {
+                let tr = translate_with_passes(
+                    &req,
+                    Passes {
+                        fuse_mad,
+                        fuse_products,
+                        ..Passes::default()
+                    },
+                )
+                .unwrap();
+                let mad = if fast && fuse_mad { residual } else { 0 };
+                let product = if fast && fuse_products { residual } else { 0 };
+                let actual =
+                    super::waves::dispatch(&gpu, &gpu.native(&tr), &rs, &input, 4, [1, 1, 1]);
+                assert_eq!(
+                    actual,
+                    [mad, mad, product, neg_one],
+                    "fast={fast} mad={fuse_mad} products={fuse_products}"
+                );
+            }
+        }
+    }
+}
