@@ -311,6 +311,7 @@ def verdict(cold, warm, debug, missing):
     # The postimage used for each comparison must describe the same capture,
     # including in a reference run that precedes an expected shader cache miss.
     layout = None
+    matched_hashes = {}
     for doc in (cold, warm, debug, missing):
         for name in ("recorded", "candidate"):
             if doc[name] is not None:
@@ -320,6 +321,13 @@ def verdict(cold, warm, debug, missing):
                 ]
                 require(layout is None or layout == current, "capture byte counts changed")
                 layout = current
+                # Two matches against the same retained resource must have
+                # identical bytes, even if some other resource mismatched.
+                for resource in doc[name]["resources"]:
+                    if resource["mismatches"] == 0:
+                        h = resource["actual_hash"]
+                        require(matched_hashes.setdefault(resource["id"], h) == h,
+                                "contradictory hashes for a matching resource")
     # Preserve all strict results, including instrumented-only differences.
     statuses = {cold["status"], warm["status"], debug["status"]}
     if "error" in statuses:

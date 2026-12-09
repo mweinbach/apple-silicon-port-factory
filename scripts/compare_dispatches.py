@@ -87,6 +87,24 @@ def changes(a, b):
     return changed
 
 
+def repeat_changes(docs):
+    """Separate ordinary replay drift from differences with instrumentation."""
+    result = {}
+    for phase in ("replay", "validated", "missing"):
+        for who in ("recorded", "candidate"):
+            if phase == "missing" and who == "candidate":
+                continue
+            baseline, repeat = docs["build"][who], docs[phase][who]
+            if baseline is None or repeat is None:
+                if baseline is not repeat:
+                    result[f"{phase}/{who}"] = {"available": repeat is not None}
+                continue
+            resources = [r["id"] for r in changes(baseline, repeat)]
+            if resources:
+                result[f"{phase}/{who}"] = {"resources": resources}
+    return result
+
+
 def review(before, after, require_pins=False):
     a, left = index(before, require_pins)
     b, right = index(after, require_pins)
@@ -105,12 +123,13 @@ def review(before, after, require_pins=False):
                     delta[f"{phase}/{who}"] = diff
         # The two compiler namespaces and compiled binaries may intentionally
         # differ. Keep all identities, errors and negative controls in view.
-        def describe(row):
-            return dict(status=row["status"], namespace=row["namespace"], artifact=row["artifact"],
+        def describe(row, docs):
+            return dict(changes_from_build=repeat_changes(docs),
+                        status=row["status"], namespace=row["namespace"], artifact=row["artifact"],
                         errors={p: row[p]["error"] for p in PHASES if row[p]["error"]})
 
         rows.append(dict(sha256=sha, device=current["build"]["replay_device"],
-                         before=describe(old), after=describe(new), readback_changes=delta))
+                         before=describe(old, prior), after=describe(new, current), readback_changes=delta))
     different = sum(bool(r["readback_changes"]) for r in rows)
     return dict(schema="dispatch-review.v1", before=a, after=b, captures=rows,
                 captures_with_readback_changes=different,

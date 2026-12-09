@@ -95,6 +95,26 @@ class Review(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "validation evidence"):
             review.review(self.a, self.b)
 
+    def test_repeat_drift_is_visible_even_in_a_self_comparison(self):
+        batch(self.a, mismatch="a" * 32, pinned=False)
+        report = self.a / SHA / "validated/report.json"
+        doc = json.loads(report.read_bytes())
+        doc["candidate"]["resources"][0]["actual_hash"] = "f" * 32
+        report.write_text(json.dumps(doc))
+        result = review.review(self.a, self.a)
+        self.assertEqual(result["captures_with_readback_changes"], 0)
+        self.assertEqual(result["captures"][0]["after"]["changes_from_build"],
+                         {"validated/candidate": {"resources": [0]}})
+
+    def test_matching_reports_cannot_disagree_on_a_resource_hash(self):
+        batch(self.a, pinned=False)
+        report = self.a / SHA / "replay/report.json"
+        doc = json.loads(report.read_bytes())
+        doc["candidate"]["resources"][0]["actual_hash"] = "b" * 32
+        report.write_text(json.dumps(doc))
+        with self.assertRaisesRegex(ValueError, "contradictory hashes"):
+            review.review(self.a, self.a)
+
     def test_identity_and_miss_must_be_exact(self):
         batch(self.a)
         file = self.a / "summary.json"

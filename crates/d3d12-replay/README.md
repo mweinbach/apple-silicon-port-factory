@@ -204,7 +204,10 @@ predate those hashes. The review marks those inputs with `pinned: false`.
 
 Inspect `readback_changes` per capture and phase. Each changed resource
 includes its readback hash and byte accounting, even when mismatch counts
-agree. A missing comparison is explicit. Readback hashes help find drift and
+agree. The `changes_from_build` field separates ordinary replay drift from
+changes seen with validation enabled. A missing comparison is explicit.
+Matching resources must agree on their hash within a run, including the
+recorded reference if it ran. Readback hashes help find drift and
 cannot establish correctness by themselves. The live checker still compares
 every retained byte. Exit 0 requires two fully productive matching batches
 with no readback changes. Exit 1 preserves a failed strict result or changed
