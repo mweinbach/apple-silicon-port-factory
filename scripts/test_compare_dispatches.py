@@ -115,6 +115,41 @@ class Review(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "contradictory hashes"):
             review.review(self.a, self.a)
 
+    def test_new_diagnostics_do_not_mask_or_invent_readback_drift(self):
+        batch(self.a, pinned=False, mismatch="b" * 32)
+        batch(self.b, pinned=False, mismatch="b" * 32)
+        for phase in check.PHASES:
+            report = self.b / SHA / phase / "report.json"
+            doc = json.loads(report.read_bytes())
+            for key in ("candidate", "recorded"):
+                if doc[key] is None:
+                    continue
+                r = doc[key]["resources"][0]
+                r["byte_outcomes"] = dict(
+                    all_equal=2, reproduced_change=2 - r["mismatches"],
+                    changed_only_in_replay=0, retained_input=r["mismatches"], all_distinct=0,
+                )
+            report.write_text(json.dumps(doc))
+        result = review.review(self.a, self.b)
+        self.assertEqual(result["captures_with_readback_changes"], 0)
+        row = result["captures"][0]
+        self.assertFalse(row["before"]["byte_outcomes_available"])
+        self.assertTrue(row["after"]["byte_outcomes_available"])
+        report = self.b / SHA / "replay" / "report.json"
+        doc = json.loads(report.read_bytes())
+        resource = doc["candidate"]["resources"][0]
+        resource["byte_outcomes"].update(retained_input=0, all_distinct=1)
+        report.write_text(json.dumps(doc))
+        with self.assertRaisesRegex(ValueError, "different three-way counts"):
+            review.review(self.a, self.b)
+        resource["actual_hash"] = "c" * 32
+        report.write_text(json.dumps(doc))
+        self.assertEqual(review.review(self.a, self.b)["captures_with_readback_changes"], 1)
+        del resource["byte_outcomes"]
+        report.write_text(json.dumps(doc))
+        with self.assertRaisesRegex(ValueError, "inconsistent three-way reporting"):
+            review.review(self.a, self.b)
+
     def test_identity_and_miss_must_be_exact(self):
         batch(self.a)
         file = self.a / "summary.json"

@@ -25,6 +25,24 @@ def require(condition, message):
         raise ValueError(message)
 
 
+def validate_byte_outcomes(resource):
+    """Check the disjoint partition for players that also compare against input."""
+    counts = resource["byte_outcomes"]
+    fields = {"all_equal", "reproduced_change", "changed_only_in_replay",
+              "retained_input", "all_distinct"}
+    require(isinstance(counts, dict) and counts.keys() == fields
+            and all(type(n) is int and n >= 0 for n in counts.values()),
+            "invalid three-way byte counts")
+    missed = counts["retained_input"] + counts["all_distinct"]
+    require(
+        sum(counts.values()) == resource["bytes"]
+        and counts["reproduced_change"] + missed == resource["changed_in_capture"]
+        and counts["changed_only_in_replay"] == resource["mismatches_at_unchanged_bytes"]
+        and counts["changed_only_in_replay"] + missed == resource["mismatches"],
+        "three-way counts disagree with comparison",
+    )
+
+
 def validate_result(result):
     """Validate byte accounting before the report can contribute a match."""
     resources = result["resources"]
@@ -41,6 +59,8 @@ def validate_result(result):
             "invalid resource counts or order",
         )
         require(re.fullmatch("[0-9a-f]{32}", resource["actual_hash"]), "invalid readback hash")
+        if "byte_outcomes" in resource:
+            validate_byte_outcomes(resource)
         first = resource["first"]
         require((first is None) == (different == 0), "missing or spurious difference")
         if first is not None:
@@ -312,6 +332,8 @@ def verdict(cold, warm, debug, missing):
     # including in a reference run that precedes an expected shader cache miss.
     layout = None
     matched_hashes = {}
+    outcomes_available = None
+    classifications = {}
     for doc in (cold, warm, debug, missing):
         for name in ("recorded", "candidate"):
             if doc[name] is not None:
@@ -324,6 +346,15 @@ def verdict(cold, warm, debug, missing):
                 # Two matches against the same retained resource must have
                 # identical bytes, even if some other resource mismatched.
                 for resource in doc[name]["resources"]:
+                    available = "byte_outcomes" in resource
+                    require(outcomes_available in (None, available),
+                            "inconsistent three-way reporting")
+                    outcomes_available = available
+                    if available:
+                        k = (resource["id"], resource["actual_hash"])
+                        counts = resource["byte_outcomes"]
+                        require(classifications.setdefault(k, counts) == counts,
+                                "same readback has different three-way counts")
                     if resource["mismatches"] == 0:
                         h = resource["actual_hash"]
                         require(matched_hashes.setdefault(resource["id"], h) == h,

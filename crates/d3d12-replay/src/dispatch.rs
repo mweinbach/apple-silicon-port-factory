@@ -55,6 +55,8 @@ pub struct ResourceComparison {
     /// Mismatches at offsets where the saved preimage equals the postimage.
     /// Equality at such an offset does not prove absence of a write.
     pub mismatches_at_unchanged_bytes: usize,
+    /// Mismatches where the readback still equals the saved input byte.
+    pub mismatches_retaining_input: usize,
     pub first: Option<Difference>,
     pub actual_hash: u128,
 }
@@ -98,6 +100,69 @@ impl std::fmt::Display for Comparison {
     }
 }
 
+/// The five disjoint equality patterns for input, captured output and readback.
+/// These counts describe values. They cannot establish whether a store occurred.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct ByteOutcomes {
+    pub all_equal: usize,
+    pub reproduced_change: usize,
+    pub changed_only_in_replay: usize,
+    pub retained_input: usize,
+    pub all_distinct: usize,
+}
+
+impl ResourceComparison {
+    pub fn byte_outcomes(&self) -> ByteOutcomes {
+        let replay_only = self.mismatches_at_unchanged_bytes;
+        let missed = self.mismatches - replay_only;
+        ByteOutcomes {
+            all_equal: self.bytes - self.changed_in_capture - replay_only,
+            reproduced_change: self.changed_in_capture - missed,
+            changed_only_in_replay: replay_only,
+            retained_input: self.mismatches_retaining_input,
+            all_distinct: missed - self.mismatches_retaining_input,
+        }
+    }
+}
+
+// Lengths are checked by Snapshot::validate and compare. No additional
+// readback or copy is needed to distinguish a retained input from a third value.
+fn compare_bytes(input: &[u8], expected: &[u8], bytes: &[u8]) -> ResourceComparison {
+    debug_assert_eq!(input.len(), expected.len());
+    debug_assert_eq!(input.len(), bytes.len());
+    let mut result = ResourceComparison {
+        bytes: bytes.len(),
+        changed_in_capture: 0,
+        capture_extent: None,
+        mismatches: 0,
+        mismatch_extent: None,
+        mismatches_at_unchanged_bytes: 0,
+        mismatches_retaining_input: 0,
+        first: None,
+        actual_hash: hash128(bytes),
+    };
+    for (offset, ((&before, &expected), &actual)) in
+        input.iter().zip(expected).zip(bytes).enumerate()
+    {
+        if before != expected {
+            result.changed_in_capture += 1;
+            ByteExtent::include(&mut result.capture_extent, offset);
+        }
+        if expected != actual {
+            result.mismatches += 1;
+            result.mismatches_at_unchanged_bytes += usize::from(before == expected);
+            result.mismatches_retaining_input += usize::from(before == actual);
+            ByteExtent::include(&mut result.mismatch_extent, offset);
+            result.first.get_or_insert(Difference {
+                offset,
+                expected,
+                actual,
+            });
+        }
+    }
+    result
+}
+
 /// Reuse the same comparison for another executor. Inputs are packed complete
 /// postimages, including read-only resources, unmodified mips, and guard bytes.
 pub fn compare(snapshot: &Snapshot, actual: &[Vec<u8>]) -> Result<Comparison, String> {
@@ -110,37 +175,67 @@ pub fn compare(snapshot: &Snapshot, actual: &[Vec<u8>]) -> Result<Comparison, St
         if r.after.len() != bytes.len() {
             return Err(format!("wrong readback size for resource {i}"));
         }
-        let mut result = ResourceComparison {
-            bytes: bytes.len(),
-            changed_in_capture: 0,
-            capture_extent: None,
-            mismatches: 0,
-            mismatch_extent: None,
-            mismatches_at_unchanged_bytes: 0,
-            first: None,
-            actual_hash: hash128(bytes),
-        };
-        for (offset, ((&before, &expected), &actual)) in r.before.iter().zip(&r.after).zip(bytes).enumerate()
-        {
-            if before != expected {
-                result.changed_in_capture += 1;
-                ByteExtent::include(&mut result.capture_extent, offset);
-            }
-            if expected != actual {
-                result.mismatches += 1;
-                result.mismatches_at_unchanged_bytes += usize::from(before == expected);
-                ByteExtent::include(&mut result.mismatch_extent, offset);
-                result.first.get_or_insert(Difference { offset, expected, actual });
-            }
-        }
-        resources.push(result);
+        resources.push(compare_bytes(&r.before, &r.after, bytes));
     }
     Ok(Comparison { resources })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::ByteExtent;
+    use super::{compare_bytes, ByteExtent, ByteOutcomes};
+
+    #[test]
+    fn partition_replay_bytes_by_all_three_values() {
+        let (mut input, mut expected, mut actual) = (Vec::new(), Vec::new(), Vec::new());
+        for a in [0, 1, 255] {
+            for b in [0, 1, 255] {
+                for c in [0, 1, 255] {
+                    input.push(a);
+                    expected.push(b);
+                    actual.push(c);
+                    let counts = compare_bytes(&[a], &[b], &[c]).byte_outcomes();
+                    assert_eq!(counts.all_equal, usize::from(a == b && b == c));
+                    assert_eq!(counts.reproduced_change, usize::from(a != b && b == c));
+                    assert_eq!(counts.changed_only_in_replay, usize::from(a == b && b != c));
+                    assert_eq!(counts.retained_input, usize::from(a != b && a == c));
+                    assert_eq!(counts.all_distinct, usize::from(a != b && a != c && b != c));
+                }
+            }
+        }
+        let r = compare_bytes(&input, &expected, &actual);
+        assert_eq!(r.mismatches, 18);
+        assert_eq!(r.first.as_ref().unwrap().offset, 1);
+        assert_eq!(r.changed_in_capture, 18);
+        assert_eq!(
+            r.byte_outcomes(),
+            ByteOutcomes {
+                all_equal: 3,
+                reproduced_change: 6,
+                changed_only_in_replay: 6,
+                retained_input: 6,
+                all_distinct: 6,
+            }
+        );
+        // The old counters agree for both outputs. Their relation to the
+        // input differs even at the same mismatching offsets.
+        let retained = compare_bytes(&input, &expected, &input);
+        let third: Vec<_> = input
+            .iter()
+            .zip(&expected)
+            .map(|(&a, &b)| {
+                if a == b {
+                    a
+                } else {
+                    [0, 1, 255].into_iter().find(|&x| x != a && x != b).unwrap()
+                }
+            })
+            .collect();
+        let other = compare_bytes(&input, &expected, &third);
+        assert_eq!(retained.mismatch_extent, other.mismatch_extent);
+        assert_eq!(retained.mismatches, other.mismatches);
+        assert_eq!(retained.byte_outcomes().retained_input, 18);
+        assert_eq!(other.byte_outcomes().all_distinct, 18);
+    }
 
     #[test]
     fn extents_count_runs_without_storing_per_byte_ranges() {

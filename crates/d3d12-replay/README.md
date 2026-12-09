@@ -122,7 +122,14 @@ MTL_DEBUG_LAYER=1 "$replay" --dispatch "$file" --metallib "$library" --entry "$e
   native namespaces. A cache-only miss is an error.
 * Each comparison prints per-resource byte counts, bytes changed by the
   original dispatch, mismatches, the first differing offset and byte values,
-  and a hash. A mismatch or error exits nonzero. A match means exact agreement
+  and a hash. Current JSON reports partition every resource into five
+  `byte_outcomes` counts. `all_equal` and `reproduced_change` match the saved
+  result. A mismatch either retains the input (`retained_input`), changes a
+  byte the capture left identical (`changed_only_in_replay`), or differs
+  from both values (`all_distinct`). A retained value cannot establish
+  whether a store happened. The batch review reports when an older player
+  lacks this diagnostic. All byte differences still count.
+  A mismatch or error exits nonzero. A match means exact agreement
   on these inputs. If no byte changed, the report warns that a no-op could
   also match. Choose a dispatch with observable writes. Nondeterministic
   writes or floating-point differences can fail this strict check. Use a

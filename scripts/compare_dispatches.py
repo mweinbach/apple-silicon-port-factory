@@ -82,7 +82,15 @@ def changes(a, b):
     for x, y in zip(left, right):
         require(all(x.get(k) == y.get(k) for k in ("id", "bytes", "capture_extent", "changed_in_capture")),
                 "resource identity or saved capture layout changed")
-        if x != y:
+        # Older v1 reports predate the optional input comparison. Compare
+        # every shared byte diagnostic and all hashes. Keep the distinction
+        # between an absent diagnostic and a value of zero in describe().
+        if ("byte_outcomes" in x) != ("byte_outcomes" in y):
+            same = ({k: z for k, z in x.items() if k != "byte_outcomes"} ==
+                    {k: z for k, z in y.items() if k != "byte_outcomes"})
+        else:
+            same = x == y
+        if not same:
             changed.append(dict(id=x["id"], before=x, after=y))
     return changed
 
@@ -124,7 +132,12 @@ def review(before, after, require_pins=False):
         # The two compiler namespaces and compiled binaries may intentionally
         # differ. Keep all identities, errors and negative controls in view.
         def describe(row, docs):
-            return dict(changes_from_build=repeat_changes(docs),
+            has_outcomes = any(
+                "byte_outcomes" in r
+                for d in docs.values() for key in ("recorded", "candidate")
+                if d[key] is not None for r in d[key]["resources"]
+            )
+            return dict(changes_from_build=repeat_changes(docs), byte_outcomes_available=has_outcomes,
                         status=row["status"], namespace=row["namespace"], artifact=row["artifact"],
                         errors={p: row[p]["error"] for p in PHASES if row[p]["error"]})
 

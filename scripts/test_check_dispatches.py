@@ -76,6 +76,27 @@ class DispatchReport(unittest.TestCase):
                 self.doc["candidate"]["resources"][0][key] = value
                 self.read(MARKER * 2)
 
+    def test_three_way_classification_is_an_exact_partition(self):
+        result = comparison()
+        resource = result["resources"][0]
+        resource.update(
+            mismatches=3, mismatches_at_unchanged_bytes=1,
+            mismatch_extent={"start": 1, "end": 4, "runs": 1},
+            first={"offset": 1, "expected": 7, "actual": 8},
+        )
+        result.update(matched=False, total_mismatches=3)
+        counts = dict(all_equal=1, reproduced_change=0, changed_only_in_replay=1,
+                      retained_input=1, all_distinct=1)
+        resource["byte_outcomes"] = counts
+        checker.validate_result(result)
+        for invalid in (None, {}, dict(counts, all_equal=True),
+                        dict(counts, all_distinct=-1, retained_input=3),
+                        dict(counts, all_equal=2, changed_only_in_replay=0),
+                        dict(counts, unknown=0), dict(counts, retained_input=2)):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                resource["byte_outcomes"] = invalid
+                checker.validate_result(result)
+
     def test_contradictory_status_does_not_pass(self):
         with self.assertRaises(ValueError):
             self.read(MARKER * 2, rc=1)
