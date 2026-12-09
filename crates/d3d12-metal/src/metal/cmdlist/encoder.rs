@@ -230,9 +230,16 @@ impl CommandList {
         self.gfx.open_rtvs.clear();
         self.gfx.open_dsv = None;
         self.gfx.had_target_rebind = false;
-        if let Some(i) = self.pt.as_mut().and_then(|p| p.close()) {
-            self.pt_stamp(i, true);
-        }
+        let boundary_end = if let Some(i) = self.pt.as_mut().and_then(|p| p.close()) {
+            if matches!(self.enc, Encoder::Compute(_)) && pt::compute_boundaries() {
+                Some(i)
+            } else {
+                self.pt_stamp(i, true);
+                None
+            }
+        } else {
+            None
+        };
         self.icb.enc_icb_war_done = false;
         // Preserve `enc_pre_unwaited_*` across render-pass boundaries: if a render pass narrowed
         // a consumed `PRE_RASTER` barrier to `Vertex` (leaving `Object | Mesh` unwaited) and then
@@ -581,6 +588,9 @@ impl CommandList {
                     );
                 }
                 e.endEncoding();
+                if let Some(i) = boundary_end {
+                    self.pt_stamp_boundary(i);
+                }
                 for (i, &bit) in STAGE_BITS.iter().enumerate() {
                     if ran.contains(bit) {
                         self.bar.stage_sync[i].merge(completed_sync[i]);
@@ -666,16 +676,38 @@ impl CommandList {
         }
     }
 
+    fn pt_acquire(&mut self) {
+        if self.pt.is_none() && self.pt_armed {
+            self.pt = pt::PassLog::acquire();
+            self.pt_armed = false;
+        }
+    }
+
+    /// Use only outside an encoder, immediately after selecting a heap slot.
+    pub(super) fn pt_stamp_boundary(&self, index: usize) {
+        debug_assert!(matches!(self.enc, Encoder::None));
+        if let Some(p) = &self.pt {
+            unsafe { self.cb.writeTimestampIntoHeap_atIndex(p.heap(), index) };
+        }
+    }
+
+    fn pt_compute_start(&mut self) -> Option<usize> {
+        if !(self.pt_armed || self.pt.is_some()) || !pt::compute_boundaries() {
+            return None;
+        }
+        self.pt_acquire();
+        let (slot, index) = self.pt.as_mut()?.reserve_compute_start()?;
+        self.pt_stamp_boundary(index);
+        Some(slot)
+    }
+
     /// Pass timing: describe the encoder just opened (set as `self.enc`)
     /// and stamp its start at `MTLRenderStages::Vertex` (`end_encoder` stamps
     /// `MTLRenderStages::Fragment`). On Apple Silicon Metal 4, 0-draw `CLEAR`/`UTIL`
     /// passes (both DSV-only and color) resolve `Vertex` while leaving `Fragment` at `0`,
     /// which `passtiming::zero_work_coalesce` coalesces (`(s, 0) -> (s, s)`) with `bad == 0`.
-    pub(super) fn pt_open(&mut self, kind: u8) {
-        if self.pt.is_none() && self.pt_armed {
-            self.pt = pt::PassLog::acquire();
-            self.pt_armed = false;
-        }
+    fn pt_open(&mut self, kind: u8, reserved: Option<usize>) {
+        self.pt_acquire();
         if self.pt.as_ref().is_some_and(|p| p.has_pending_ml()) {
             // Only close an opaque ML interval when this encoder's opening timestamp stage
             // (`Vertex` for Render, start-of-encoder for Compute) actually synchronized with
@@ -708,8 +740,14 @@ impl CommandList {
         } else {
             1
         };
-        if let Some(i) = self.pt.as_mut().and_then(|p| p.open(kind, sync)) {
-            self.pt_stamp(i, false);
+        if let Some(log) = &mut self.pt {
+            if kind == pt::kind::COMPUTE && pt::compute_boundaries() {
+                // A failed reservation already counted overflow. Do not
+                // retry or manufacture an endpoint inside the encoder.
+                log.start_pass(kind, sync, reserved);
+            } else if let Some(i) = log.open(kind, sync) {
+                self.pt_stamp(i, false);
+            }
         }
     }
 
@@ -1745,6 +1783,7 @@ impl CommandList {
         }
         self.end_encoder();
         self.sync_written_rt_for_compute(op_stage, op_touch, true);
+        let reserved = self.pt_compute_start();
         let e = self.cb.computeCommandEncoder()?;
         self.bar.has_gpu_work = true;
         stats::inc(&stats::c::compute_enc);
@@ -1777,7 +1816,7 @@ impl CommandList {
         self.ib.ib_touch.clear_exact();
         self.ib_reset_tight();
         self.ib_record_op_tight_exact(op_stage, disp_uav, disp_read_or_touch, exact);
-        self.pt_open(pt::kind::COMPUTE);
+        self.pt_open(pt::kind::COMPUTE, reserved);
         Some(e)
     }
 
@@ -2019,6 +2058,7 @@ impl CommandList {
         }
         self.end_encoder();
         self.sync_written_rt_for_compute(self.bar.opening_compute_stage, touch, false);
+        let reserved = self.pt_compute_start();
         let e = self.cb.computeCommandEncoder()?;
         self.bar.has_gpu_work = true;
         stats::inc(&stats::c::compute_enc);
@@ -2044,7 +2084,7 @@ impl CommandList {
         self.ib.ib_cs_clear = false;
         self.ib.ib_touch.clear_exact();
         self.ib_add_touch(touch);
-        self.pt_open(pt::kind::COMPUTE);
+        self.pt_open(pt::kind::COMPUTE, reserved);
         Some(e)
     }
 
@@ -2155,7 +2195,7 @@ impl CommandList {
         if !sync_targets.is_empty() || !write_targets.is_empty() || self.occlusion.is_some() {
             self.note_stage_ran(MTLStages::Fragment);
         }
-        self.pt_open(pt::kind::DRAW);
+        self.pt_open(pt::kind::DRAW, None);
         Some(e)
     }
 
@@ -2199,7 +2239,7 @@ impl CommandList {
         self.bar.pass_targets.extend_from_slice(targets);
         self.enc = Encoder::Render(e.clone());
         self.note_stage_ran(MTLStages::Fragment);
-        self.pt_open(kind);
+        self.pt_open(kind, None);
         Some(e)
     }
 }

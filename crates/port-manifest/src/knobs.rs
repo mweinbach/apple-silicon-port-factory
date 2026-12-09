@@ -3975,6 +3975,15 @@ pub const KNOBS: &[KnobSpec] = &[
         crates: &["d3d12-metal"],
     },
     KnobSpec {
+        name: "PORT_PASS_TIMING_COMPUTE_BOUNDARIES",
+        aliases: &[],
+        kind: KnobType::Bool,
+        default: "0",
+        description: "Set to 1 to bracket compute encoders with command-buffer timestamps during pass timing. Serializing diagnostic only.",
+        affects_aot_key: false,
+        crates: &["d3d12-metal"],
+    },
+    KnobSpec {
         name: "PORT_PASS_TIMING_MAX_SLICES",
         aliases: &[],
         kind: KnobType::U32,

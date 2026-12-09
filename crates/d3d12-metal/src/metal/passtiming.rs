@@ -1,6 +1,6 @@
 //! Per-encoder GPU intervals (`PORT_PASS_TIMING=1`, legacy alias `AW2_PASS_TIMING`, diagnostics).
 //!
-//! Every encoder writes a relaxed-granularity timestamp when it opens and
+//! By default each encoder writes a relaxed-granularity timestamp when it opens and
 //! before it ends (relaxed timestamps snap to encoder boundaries and don't
 //! split or serialize work). The logs of a submission are resolved on the CPU
 //! when its timeline value completes. Intervals are walked in submission
@@ -8,6 +8,10 @@
 //! how far its start lies past the latest end seen so far. [`dump`] logs
 //! per-frame busy time, idle by encoder kind / barrier / transition, and the
 //! costliest encoders.
+//!
+//! With PORT_PASS_TIMING_COMPUTE_BOUNDARIES=1, command-buffer timestamps
+//! enclose regular compute encoders, including blit and zero-work encoders.
+//! This may serialize work. These wider intervals are diagnostic only.
 //!
 //! Logs use fixed slices of a few shared counter heaps (the system limits
 //! the number and size of counter heaps; the app needs its own).
@@ -683,11 +687,26 @@ pub fn current_host_tid() -> u64 {
 /// Current pass-timing measurement resolution label.
 #[inline]
 pub fn timing_resolution_label() -> &'static str {
-    if split() {
-        "per_operation_split"
-    } else {
-        "encoder_boundary"
+    resolution(split(), compute_boundaries())
+}
+
+fn resolution(split: bool, boundaries: bool) -> &'static str {
+    match (split, boundaries) {
+        (false, false) => "encoder_boundary",
+        (true, false) => "per_operation_split",
+        (false, true) => "compute_command_buffer_boundary",
+        (true, true) => "per_operation_split_compute_command_buffer_boundary",
     }
+}
+
+/// Only change how pass logging measures compute. Guest timestamp queries
+/// and the choice of whether to collect a log are independent.
+pub(super) fn compute_boundaries() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("PORT_PASS_TIMING_COMPUTE_BOUNDARIES")
+            .is_ok_and(|value| value.trim() == "1")
+    })
 }
 
 /// A frame was presented (submissions before it have been made).
@@ -879,15 +898,28 @@ impl PassLog {
     /// An encoder opened: heap index for its start timestamp (None when the
     /// slice is full).
     pub fn open(&mut self, kind: u8, sync: u8) -> Option<usize> {
+        let slot = self.reserve_pair();
+        self.start_pass(kind, sync, slot);
+        Some(self.slices.select(slot?))
+    }
+
+    /// Reserve and select the start before a compute encoder exists. If
+    /// encoder creation fails, both slots stay consumed until completion.
+    /// Never reuse a destination with an outstanding GPU write.
+    pub(super) fn reserve_compute_start(&mut self) -> Option<(usize, usize)> {
+        let slot = self.reserve_pair()?;
+        Some((slot, self.slices.select(slot)))
+    }
+
+    /// Finalize a reservation after begin_barrier has determined sync and
+    /// any pending ML endpoint has selected (possibly) another heap.
+    pub(super) fn start_pass(&mut self, kind: u8, sync: u8, slot: Option<usize>) {
         self.prev_discarded_ml = false;
         self.cur = PassMeta { kind, sync, ..PassMeta::default() };
-        let Some(slot) = self.reserve_pair() else {
-            self.open = false;
-            return None;
-        };
-        self.cur_slot = slot as u16;
-        self.open = true;
-        Some(self.slices.select(slot))
+        self.open = slot.is_some();
+        if let Some(slot) = slot {
+            self.cur_slot = slot as u16;
+        }
     }
 
     pub fn cur(&mut self) -> &mut PassMeta {
@@ -1391,7 +1423,7 @@ fn resolve_slice_into_with_timeline(
             && m.draws == 0
             && m.icb == 0)
             || (m.draws == 0 && m.dispatches == 0 && m.icb == 0);
-        if zero_work_coalesce {
+        if zero_work_coalesce && (m.kind != kind::COMPUTE || !compute_boundaries()) {
             if !valid(s) && valid(e) {
                 s = e;
             } else if !valid(e) && valid(s) {
@@ -2334,6 +2366,14 @@ pub fn dump(frames: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_buffer_compute_resolution_is_distinct_in_both_modes() {
+        assert_eq!(resolution(false, false), "encoder_boundary");
+        assert_eq!(resolution(true, false), "per_operation_split");
+        assert_eq!(resolution(false, true), "compute_command_buffer_boundary");
+        assert_eq!(resolution(true, true), "per_operation_split_compute_command_buffer_boundary");
+    }
 
     #[test]
     fn copy_queue_light_isolates_q3_timeline_and_coalesces_zero_work_blit_stamps() {

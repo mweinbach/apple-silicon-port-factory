@@ -66,6 +66,22 @@ Use the same instrumentation for both arms of a measurement and retain
 the original incomplete run. Unset the variable to restore the one-slice
 limit.
 
+For a separate diagnostic run, set `PORT_PASS_TIMING_COMPUTE_BOUNDARIES=1`
+alongside pass timing. Empty compute encoders and zero-grid indirect
+dispatches may leave both in-encoder timestamps at zero. This mode writes
+one timestamp before opening a regular compute encoder and another after
+closing it. It covers blit work in those encoders too. Render timestamps
+keep their original stages. An opaque MetalFX pass following compute
+starts at the command-buffer boundary and keeps its post-wait endpoint.
+
+The report labels this mode `compute_command_buffer_boundary` or
+`per_operation_split_compute_command_buffer_boundary`. These intervals
+include synchronization and can serialize unrelated work. An empty grid
+can take measurable time here even when no shader invocations ran. Never
+use the values as shader durations or as evidence for promotion. Inspect
+the raw validity counters, keep the original run, then unset the variable
+and measure normal frames for performance decisions.
+
 ## Identity and verification
 
 The loader checks record framing, version and checksums and hash-verifies **every**

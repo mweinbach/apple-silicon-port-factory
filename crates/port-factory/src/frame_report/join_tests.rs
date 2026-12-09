@@ -23,6 +23,25 @@ impl Fixture {
     }
 }
 
+#[test]
+fn command_buffer_measurements_are_identified_as_diagnostics() {
+    let f = Fixture::new();
+    for (mode, warn) in [
+        ("encoder_boundary", false),
+        ("per_operation_split", false),
+        ("compute_command_buffer_boundary", true),
+        ("per_operation_split_compute_command_buffer_boundary", true),
+    ] {
+        let j = f.report(&format!(r#"{{"timing_resolution":"{mode}"}}"#), "", None);
+        assert_eq!(at(&j, "timing_resolution").as_str(), Some(mode));
+        let notes = at(&j, "notes").as_array().unwrap();
+        assert_eq!(
+            notes.iter().any(|note| note.as_str().unwrap().contains("Empty grids")),
+            warn
+        );
+    }
+}
+
 fn rollup(id: u64, key: &str, solo: f64, mixed: f64) -> String {
     format!(
         r#"{{"contrib_id":{id},"key":{key},"exclusive_dur_ms":{solo},"exclusive_excl_ms":{solo},

@@ -2285,6 +2285,104 @@ fn g42_ib_substage_narrow_isolates_dispatch_and_blit_intra_encoder_barriers_on_g
 }
 
 #[test]
+#[ignore = "requires a physical Metal 4 GPU and fresh counter heaps"]
+fn compute_boundary_timestamps_preserve_indirect_grids_on_gpu() {
+    use objc2_foundation::NSString;
+    use objc2_metal::*;
+
+    const CHILD: &str = "D3D12_METAL_TEST_COMPUTE_BOUNDARY";
+    let Some(mode) = std::env::var_os(CHILD) else {
+        // Both the pool and the diagnostic options are initialized once.
+        for (timing, slices) in [("1", "1"), ("2", "2")] {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("--ignored")
+                .arg("--exact")
+                .arg(std::thread::current().name().unwrap())
+                .env(CHILD, timing)
+                .env("PORT_PASS_TIMING", timing)
+                .env("PORT_PASS_TIMING_COMPUTE_BOUNDARIES", "1")
+                .env("PORT_PASS_TIMING_MAX_SLICES", slices)
+                .status()
+                .unwrap();
+            assert!(status.success(), "pass timing {timing}, counter slices {slices}");
+        }
+        return;
+    };
+    let d = crate::metal::device().expect("physical Metal 4 device");
+    let source = "#include <metal_stdlib>\nusing namespace metal;\n\
+        kernel void mark(device uint *out [[buffer(0)]]) { *out = 0x12345678u; }";
+    let library = d.dev.newLibraryWithSource_options_error(&NSString::from_str(source), None).unwrap();
+    let function = library.newFunctionWithName(&NSString::from_str("mark")).unwrap();
+    let pso = d.dev.newComputePipelineStateWithFunction_error(&function).unwrap();
+    let q = Queue::new(ListType::Direct, "compute boundary").unwrap();
+    let args = test_buffer(64, heap_type::UPLOAD, 0);
+    let out = test_buffer(64, heap_type::READBACK, 0);
+    args.register_ptr();
+    out.register_ptr();
+    let groups = [[0u32, 1, 1, 0], [1, 0, 1, 0], [1, 1, 0, 0], [1, 1, 1, 0]];
+    unsafe {
+        args.buffer().unwrap().contents().as_ptr().cast::<[u32; 4]>()
+            .copy_from_nonoverlapping(groups.as_ptr(), groups.len());
+    }
+    let threads = MTLSize { width: 1, height: 1, depth: 1 };
+    for guard in [0xfeed_c0deu32, 0xbaad_f00d] {
+        let mut expected = vec![guard; 16];
+        unsafe {
+            out.buffer().unwrap().contents().as_ptr().cast::<u32>()
+                .copy_from_nonoverlapping(expected.as_ptr(), expected.len());
+        }
+        let alloc = CommandAllocator::new(ListType::Direct).unwrap();
+        let mut list = CommandList::new(ListType::Direct).unwrap();
+        list.begin(&alloc).unwrap();
+        for i in 0..258 {
+            // Both encoder creation paths. The four distinct grids straddle
+            // a slice boundary and the live grid must also run on overflow.
+            if i < 254 {
+                let enc = list.compute().unwrap();
+                if i % 2 != 0 {
+                    enc.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(
+                        MTLStages::Dispatch,
+                        MTLStages::Dispatch,
+                        MTL4VisibilityOptions::Device,
+                    );
+                }
+            } else {
+                let offset = (i - 254) as u64 * 16;
+                let enc = list.compute_op_tight(MTLStages::Dispatch, None, None, None).unwrap();
+                enc.setComputePipelineState(&pso);
+                unsafe {
+                    list.table.setAddress_atIndex(out.gpu_va + offset, 0);
+                    enc.setArgumentTable(Some(&list.table));
+                    enc.dispatchThreadgroupsWithIndirectBuffer_threadsPerThreadgroup(args.gpu_va + offset, threads);
+                }
+                list.pt_record_work(0, 0, 0, 1, 0);
+            }
+            list.end_encoder();
+        }
+        list.close().unwrap();
+        let mut log = list.take_pass_log().unwrap();
+        log.submitted(pt::mach_now(), 0, 0);
+        q.submit(&[&list.cb]);
+        q.wait_idle();
+        expected[12] = 0x1234_5678;
+        assert_eq!(buf_words(&out, 16), expected);
+        let summary = pt::resolve_for_test(vec![log]);
+        let (recorded, label) = if mode == "1" {
+            (256, "compute_command_buffer_boundary")
+        } else {
+            (258, "per_operation_split_compute_command_buffer_boundary")
+        };
+        assert_eq!(summary.snapshot.timing_resolution, label);
+        assert_eq!(summary.snapshot.overflow, (258 - recorded) as u64);
+        assert_eq!(summary.bad, 0);
+        assert_eq!(summary.raw_ts.len(), recorded);
+        for (i, &(a, b)) in summary.raw_ts.iter().enumerate() {
+            assert!(a != 0 && a <= b && b < u64::MAX - 1, "pair {i}: {a}..{b}");
+        }
+    }
+}
+
+#[test]
 fn passtiming_grows_long_lists_without_reusing_live_counter_heaps_on_gpu() {
     const CHILD: &str = "D3D12_METAL_TEST_LONG_COUNTER_LIST";
     let Some(limit) = std::env::var_os(CHILD) else {

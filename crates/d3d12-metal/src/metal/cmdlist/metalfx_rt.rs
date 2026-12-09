@@ -1281,17 +1281,31 @@ impl CommandList {
                     prod_before,
                     MTL4VisibilityOptions::Device,
                 );
-                if let Some(i) = self.pt.as_mut().and_then(|p| p.close()) {
-                    self.pt_stamp(i, true);
+                if self.pt.is_some() && pt::compute_boundaries() {
+                    // End the compute interval on its selected heap before
+                    // reserving the ML pair. Preserve the normal post-fence
+                    // endpoint in pt_open.
+                    self.end_encoder();
+                    if let Some(i) = self
+                        .pt
+                        .as_mut()
+                        .and_then(|p| p.open_ml(pt_shader, pt_w, pt_h, ml_sync))
+                    {
+                        self.pt_stamp_boundary(i);
+                    }
+                } else {
+                    if let Some(i) = self.pt.as_mut().and_then(|p| p.close()) {
+                        self.pt_stamp(i, true);
+                    }
+                    if let Some(i) = self
+                        .pt
+                        .as_mut()
+                        .and_then(|p| p.open_ml(pt_shader, pt_w, pt_h, ml_sync))
+                    {
+                        self.pt_stamp(i, true);
+                    }
+                    self.end_encoder();
                 }
-                if let Some(i) = self
-                    .pt
-                    .as_mut()
-                    .and_then(|p| p.open_ml(pt_shader, pt_w, pt_h, ml_sync))
-                {
-                    self.pt_stamp(i, true);
-                }
-                self.end_encoder();
             }
             Encoder::Render(e) => {
                 let e = e.clone();

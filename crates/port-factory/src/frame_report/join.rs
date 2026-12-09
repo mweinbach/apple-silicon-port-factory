@@ -587,6 +587,12 @@ pub fn join_frame_recipes(
         "Eligibility screens DXIL compute declarations only. Instructions, actual accesses, views, precision, target support and correctness are unchecked.",
         "Pilot rows have a known device key and a single-dispatch example. Check operations before capture. Replay also needs arguments, bindings, resources and expected outputs.",
     ];
+    if field(gp, "timing_resolution")
+        .as_str()
+        .is_some_and(|s| s.ends_with("compute_command_buffer_boundary"))
+    {
+        notes.push("Compute intervals include synchronization at command-buffer boundaries. Empty grids can measure positive time. Exclude this run from shader cost and promotion comparisons.");
+    }
     if shortlist.is_some() {
         notes.push("The supplied original compute hashes restrict the pilot list only. Membership records an external selection. Its criteria were not checked here.");
     }
