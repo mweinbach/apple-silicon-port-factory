@@ -258,6 +258,27 @@ runs and byte counts and preserves the strict exit status.
 Scheduling, overlapping writes and numeric sensitivity need independent
 controls before assigning a cause to a changing output.
 
+To recheck a whole [pinned batch](../../scripts/check_dispatches.py) without
+building any shaders, keep the original replay executable, batch directory
+and libraries. Pass the same set of trusted snapshots in any order. They
+may have moved. Use a new private output directory outside the batch.
+
+```sh
+python3 scripts/repeat_dispatches.py "$bin" "$batch" "$repeats" \
+  "$captures"/*.pfd --runs 4 --validated-runs 3
+```
+
+The tool checks the executable and snapshot hashes, original raw reports,
+validation logs and empty-cache control. It processes one capture at a time.
+Each series gets a fresh process and private pipeline cache. Conversion tools
+and writes to the source library store are denied. Each kernel runs 2 to 32
+times per series. The output records the original verdict, any first-read
+changes since the corresponding batch phase, and drift within each series.
+Use the saved inventory and phase reports with the locator for byte details.
+The command succeeds only if every original and repeated comparison is a
+productive match. An error has no stability verdict. Treat these reports
+as local diagnostic data and keep them separate from timing trials.
+
 For an ordinary input, run `--dispatch <file> --native-unoptimized --json`
 in a separate in-process build to isolate optional DXIL passes. This uses
 the measurement tool's private key and never publishes the control to the
