@@ -579,6 +579,8 @@ pub(super) struct Plan {
     pub fragment_tail: std::collections::BTreeSet<usize>,
     /// Result to the packed plane helper kind (line or single location).
     pub shared_filters: BTreeMap<super::ir::Id, bool>,
+    /// Explicit 2D gradients whose full filter body is shared.
+    pub shared_gradients: std::collections::BTreeSet<super::ir::Id>,
     /// Result to whether the 2D explicit-zero helper must apply a view floor.
     pub shared_zero_lod: BTreeMap<super::ir::Id, bool>,
     /// Use paired 32-bit words on an authenticated unsigned view.
@@ -630,6 +632,7 @@ impl Plan {
             branch_regions: false,
             fragment_tail: Default::default(),
             shared_filters: Default::default(),
+            shared_gradients: Default::default(),
             shared_zero_lod: Default::default(),
             rgb_words: false,
             plane_words: false,

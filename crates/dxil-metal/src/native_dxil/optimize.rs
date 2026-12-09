@@ -25,6 +25,8 @@ pub struct Passes {
     pub fragment_tail: bool,
     /// Share packed-texture fallback code in repeated plane samples.
     pub share_filters: bool,
+    /// Outline the full sampling operation for repeated explicit 2D gradients.
+    pub share_gradients: bool,
     /// Reuse a checked pixel texture slot for repeated reads of one handle.
     pub reuse_texture_slots: bool,
     pub common_expressions: bool,
@@ -65,6 +67,7 @@ impl Passes {
         branch_regions: false,
         fragment_tail: false,
         share_filters: false,
+        share_gradients: false,
         reuse_texture_slots: false,
         common_expressions: false,
         dead_values: false,
@@ -94,6 +97,7 @@ impl Default for Passes {
             branch_regions: cfg!(feature = "experimental-branch-regions"),
             fragment_tail: cfg!(feature = "experimental-fragment-tail"),
             share_filters: cfg!(feature = "experimental-shared-filters"),
+            share_gradients: cfg!(feature = "experimental-shared-gradients"),
             reuse_texture_slots: cfg!(feature = "experimental-indexed-reuse"),
             common_expressions: true,
             dead_values: true,
@@ -565,6 +569,51 @@ pub(super) fn reuse_texture_slots(ir: &Shader, plan: &mut Plan, changes: &mut Ve
     }
 }
 
+/// Only explicit gradients survive movement into a helper without an
+/// implicit derivative. Keep the offset literal and require the same
+/// footprint and view-floor contract at every selected call.
+pub(super) fn gradient_shape(ir: &Shader, plan: &Plan, i: &Inst) -> bool {
+    use super::bindings::ResourceKind;
+    if !matches!(i.op, Op::Dx { opcode: 63, .. })
+        || !ir.undef(i.args[15])
+        || !i.args[6..9]
+            .iter()
+            .all(|&v| ir.undef(v) || bits(&ir.values, v) == Some(0))
+    {
+        return false;
+    }
+    let r = &plan.access[plan.handles[&i.args[0]]];
+    matches!(r.kind, ResourceKind::Texture2d { component: 9 })
+        && r.float16_filter
+        && !r.comparison
+        && !r.globally_coherent
+        && r.mip_guard.is_none()
+        && r.heap_lod_samplers.is_empty()
+}
+
+pub(super) fn share_gradients(ir: &Shader, plan: &mut Plan, changes: &mut Vec<Optimization>) {
+    if ir.disable_optimizations {
+        return;
+    }
+    let sites: Vec<_> = ir
+        .blocks
+        .iter()
+        .flat_map(|b| &b.code)
+        .filter(|i| gradient_shape(ir, plan, i))
+        .collect();
+    if sites.len() < 4 {
+        return;
+    }
+    for i in sites {
+        plan.shared_gradients.insert(i.result.unwrap());
+        changes.push(Optimization::inst(
+            "share_gradients",
+            i,
+            "share an explicit 2D gradient filter after descriptor validation",
+        ));
+    }
+}
+
 /// Keep the expensive packed-texture fallback out of the ordinary
 /// hardware sampling path. Share only repeated calls of the same shape.
 /// The caller still computes all derivatives, limits, and mip choices.
@@ -582,6 +631,11 @@ pub(super) fn share_filters(ir: &Shader, plan: &mut Plan, changes: &mut Vec<Opti
         else {
             continue;
         };
+        // A shared gradient already owns this fallback. Leave the
+        // remaining implicit samples in their original derivative scopes.
+        if i.result.is_some_and(|v| plan.shared_gradients.contains(&v)) {
+            continue;
+        }
         let r = &plan.access[plan.handles[&i.args[0]]];
         if matches!(r.kind, ResourceKind::Texture2d { component: 9 })
             && r.float16_filter

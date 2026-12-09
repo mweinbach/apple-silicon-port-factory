@@ -99,6 +99,30 @@ helper stores cannot update visible memory. Existing wave checks still apply,
 including restrictions on repeated or deferred wave operations. Irreducible
 gradient control flow and genuinely live undefined operands still decline.
 
+## Sharing repeated explicit filters
+
+The `dxil-metal/experimental-shared-gradients` feature outlines the
+filter when an ordinary fragment shader has at least four eligible
+`SampleGrad` instructions. The coordinate, explicit derivatives, resource
+selection and null guard stay at the call site. The helper takes the
+validated texture and sampler values and runs the same filter and LOD
+calculation as the inline path. Each call still performs its own sample.
+The pass changes the producer fingerprint.
+
+Eligibility is limited to ordinary floating-point 2D views with the
+verified packed-filter contract, no nonzero offset, and no instruction
+minimum, mip guard or heap LOD sampler list. A separate pass may share
+packed fallback code at other sites. Implicit derivatives retain their
+original control flow. A final check revalidates every selected operation
+before emitting the helper.
+
+The [indexed draw fixture](fixtures/indexed_draw.hlsl) exercises mirrored
+coordinates, signed derivatives and offsets expressed in the coordinate.
+The translation test checks that four inlined filter bodies become one
+while four sample calls remain. The physical indexed-draw test uses this
+entry and a separate offset-based shader with the same expected output.
+Code size alone does not qualify a shader for deployment.
+
 ## Inspecting a translation
 
 Both `native_dxil::Translation` and `native::NativeTranslation` expose

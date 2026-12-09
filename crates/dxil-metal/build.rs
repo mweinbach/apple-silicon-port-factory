@@ -78,6 +78,9 @@ fn main() {
     if cfg!(feature = "experimental-scope-guards") {
         key.bytes(b"experimental-scope-guards");
     }
+    if cfg!(feature = "experimental-shared-gradients") {
+        key.bytes(b"experimental-shared-gradients");
+    }
     if cfg!(feature = "experimental-shared-filters") {
         key.bytes(b"experimental-shared-filters");
     }

@@ -33,6 +33,8 @@ const REPEATED: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.repeated.dxil");
 const INDEPENDENT: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.independent.dxil");
+const GRADIENTS: &[u8] =
+    include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.gradients.dxil");
 const FILTERED: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.filtered.dxil");
 const RAW: usize = 3;
@@ -486,8 +488,8 @@ pub(super) fn run(q: &Queue) {
     vertex::run(q);
 }
 
-fn filtered(q: &Queue, tex: &Resource) {
-    let f = Draw::with(q, VS, FILTERED);
+fn filtered(q: &Queue, tex: &Resource, ps: &[u8]) {
+    let f = Draw::with(q, VS, ps);
     unsafe {
         samplers::write(
             f.samplers.cpu_base,
@@ -538,7 +540,9 @@ fn filtered(q: &Queue, tex: &Resource) {
 }
 
 pub(super) fn half(q: &Queue, tex: &Resource) {
-    filtered(q, tex);
+    for ps in [FILTERED, GRADIENTS] {
+        filtered(q, tex, ps);
+    }
     let mut f = Draw::new(q);
     unsafe {
         samplers::write(

@@ -102,6 +102,21 @@ float4 filtered(Vertex v) : SV_Target {
                   t.SampleGrad(pointSampler, v.uv, gx, gy, int2(-1, 0)).r);
 }
 
+// dxc -T ps_6_6 -E gradients -validator-version 1.7 -Qstrip_debug -Qstrip_reflect -Fo indexed_draw.gradients.dxil indexed_draw.hlsl
+float4 gradients(Vertex v) : SV_Target {
+    uint odd = uint(v.position.x) & 1;
+    uint index = 24 + v.stream + bias + odd;
+    Texture2D<float4> t = tiles[NonUniformResourceIndex(index)];
+    float2 gx = float2(0.125, 0);
+    float2 gy = float2(0, 0.125);
+    // With a two-texel view, moving half the width reproduces the
+    // signed texel offsets used in the independent filtered entry.
+    return float4(t.SampleGrad(pointSampler, v.uv, gx, gy).r,
+                  t.SampleGrad(pointSampler, 1.0 - v.uv, -gx, -gy).r,
+                  t.SampleGrad(pointSampler, v.uv + float2(0.5, 0), gx, gy).r,
+                  t.SampleGrad(pointSampler, v.uv - float2(0.5, 0), gx, gy).r);
+}
+
 Vertex checked(uint i : SV_VertexID, uint instance : SV_InstanceID) {
     // Distinct vertices of a triangle can use distinct registers. Keep
     // the original vertex and instance offsets visible in the result.

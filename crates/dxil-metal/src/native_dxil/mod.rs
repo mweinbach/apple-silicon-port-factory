@@ -515,6 +515,9 @@ fn plan_emission(
         }
         heap_lod::derive(ir, plan);
     }
+    if stage == ShaderStage::Fragment && passes.share_gradients && ordinary_draw {
+        optimize::share_gradients(ir, plan, optimizations);
+    }
     if stage == ShaderStage::Fragment && passes.share_filters && ordinary_draw {
         optimize::share_filters(ir, plan, optimizations);
     }

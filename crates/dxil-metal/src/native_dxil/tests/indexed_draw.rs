@@ -4,6 +4,7 @@ const VS: &[u8] = include_bytes!("../fixtures/indexed_draw.checked.dxil");
 const UNSTABLE: &[u8] = include_bytes!("../fixtures/indexed_draw.unstable.dxil");
 const MS: &[u8] = include_bytes!("../fixtures/indexed_draw.ms.dxil");
 const PS: &[u8] = include_bytes!("../fixtures/indexed_draw.ps.dxil");
+const GRADIENTS: &[u8] = include_bytes!("../fixtures/indexed_draw.gradients.dxil");
 const FILTERED: &[u8] = include_bytes!("../fixtures/indexed_draw.filtered.dxil");
 const REPEATED: &[u8] = include_bytes!("../fixtures/indexed_draw.repeated.dxil");
 const INDEPENDENT: &[u8] = include_bytes!("../fixtures/indexed_draw.independent.dxil");
@@ -163,6 +164,64 @@ fn shared_plane_calls_keep_their_own_offsets_and_texture_checks() {
                 b.msl.matches(needle).count(),
                 "{needle}"
             );
+        }
+    }
+}
+
+#[test]
+fn outline_only_repeated_explicit_gradients_after_the_texture_guard() {
+    let rs = layout();
+    let opts = CompileOptions::default();
+    for passes in [Passes::NONE, Passes::default()] {
+        for share_filters in [false, true] {
+            let translate = |code: &[u8], share_gradients| {
+                let req = CompileRequest::new(code, Some(&rs), &opts);
+                translate_with_passes(
+                    &req,
+                    Passes {
+                        share_gradients,
+                        share_filters,
+                        ..passes
+                    },
+                )
+                .unwrap()
+            };
+            for code in [PS, FILTERED, INDEPENDENT] {
+                assert_eq!(translate(code, false), translate(code, true));
+            }
+            let a = translate(GRADIENTS, false);
+            let mut b = translate(GRADIENTS, true);
+            assert_eq!(a.msl.matches("gradient2d(").count(), 4);
+            assert_eq!(b.msl.matches("gradient2d(").count(), 1);
+            assert_eq!(b.msl.matches("float4 pf_grad_plane(").count(), 1);
+            assert_eq!(b.msl.matches("= pf_grad_plane(t, smp,").count(), 4);
+            assert_eq!(b.msl.matches("= pf_footprint(").count(), 1);
+            assert_eq!(
+                b.optimizations
+                    .iter()
+                    .filter(|o| o.pass == "share_gradients")
+                    .count(),
+                4
+            );
+            for needle in [
+                "!is_null_texture(",
+                "pf_indexed_slot(pf_textures,",
+                "pf_indexed_fault(",
+            ] {
+                assert!(a.msl.contains(needle));
+                assert_eq!(
+                    a.msl.matches(needle).count(),
+                    b.msl.matches(needle).count(),
+                    "{needle}"
+                );
+            }
+            b.optimizations
+                .retain(|x| !matches!(x.pass, "share_filters" | "share_gradients"));
+            let mut a = a;
+            a.optimizations.retain(|x| x.pass != "share_filters");
+            assert!(b.msl.len() < a.msl.len());
+            b.msl.clone_from(&a.msl);
+            assert_eq!(b, a);
         }
     }
 }

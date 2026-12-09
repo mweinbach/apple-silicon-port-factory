@@ -65,6 +65,61 @@ pub(super) enum Operation {
     Implicit { bias: Option<String> },
 }
 
+/// The descriptor guard, null default, coordinates and gradients remain
+/// in the caller. Reuse the ordinary lowering so bias, packed views and
+/// the hardware path keep the same limits and arithmetic.
+pub(in crate::native_dxil) fn shared_gradients(
+    s: &mut String,
+    ir: &Shader,
+    plan: &Plan,
+) -> Result<()> {
+    if plan.shared_gradients.is_empty() {
+        return Ok(());
+    }
+    let mut representative = None;
+    let mut found = 0;
+    for i in ir.blocks.iter().flat_map(|b| &b.code) {
+        let Some(id) = i.result.filter(|id| plan.shared_gradients.contains(id)) else {
+            continue;
+        };
+        if !crate::native_dxil::optimize::gradient_shape(ir, plan, i)
+            || plan.shared_filters.contains_key(&id)
+        {
+            return Err(invalid("shared gradient shape changed after verification"));
+        }
+        representative = Some(i);
+        found += 1;
+    }
+    if found != plan.shared_gradients.len() {
+        return Err(invalid("missing shared gradient site"));
+    }
+    s.push_str(
+        "
+static __attribute__((noinline)) float4 pf_grad_plane(
+    constant PFTexture<texture2d<float, access::sample>>& t,
+    constant PFSampler& smp, float2 pf_pos, float2 pf_dx, float2 pf_dy) {
+  float4 pf_out;
+",
+    );
+    lower(
+        s,
+        ir,
+        representative.ok_or_else(|| invalid("missing shared gradient sample"))?,
+        plan,
+        Sample {
+            reference: None,
+            op: Operation::Gradient {
+                dx: "pf_dx".into(),
+                dy: "pf_dy".into(),
+            },
+            minimum: None,
+        },
+        true,
+    )?;
+    s.push_str("  return pf_out;\n}\n");
+    Ok(())
+}
+
 fn zero_name(floor: bool) -> &'static str {
     if floor {
         "pf_zero_view"
@@ -149,6 +204,24 @@ pub(super) fn emit(
     op: Operation,
     minimum: Option<String>,
 ) -> Result<()> {
+    if let Some(id) = i.result.filter(|id| plan.shared_gradients.contains(id)) {
+        let Operation::Gradient { dx, dy } = op else {
+            return Err(invalid("missing explicit gradients for shared sample"));
+        };
+        if reference.is_some() || minimum.is_some() {
+            return Err(invalid(
+                "unexpected comparison or minimum for shared gradient",
+            ));
+        }
+        let r = &plan.access[plan.handles[&i.args[0]]];
+        let spatial = shape(r.kind)?.sample_spatial(ir, &i.args[2..6])?;
+        writeln!(
+            output,
+            "      v{id} = pf_grad_plane(t, smp, {spatial}, {dx}, {dy});"
+        )
+        .unwrap();
+        return Ok(());
+    }
     if let Some(&floor) = i.result.and_then(|id| plan.shared_zero_lod.get(&id)) {
         let id = i.result.unwrap();
         let r = &plan.access[plan.handles[&i.args[0]]];
