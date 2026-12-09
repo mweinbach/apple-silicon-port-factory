@@ -7,8 +7,11 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from locate_dispatch import explain, locate, omitted_texture, references, repeated_locations
+from locate_dispatch import (
+    explain, locate, omitted_texture, plan_texture_recapture, references, repeated_locations,
+)
 from test_check_dispatches import comparison
 
 
@@ -223,6 +226,94 @@ class GuardTests(unittest.TestCase):
         inventory["capture"]["omitted_texture_slots"] += 1
         with self.assertRaises(ValueError):
             omitted_texture(inventory, report)
+
+
+class RecaptureTests(unittest.TestCase):
+    def test_keep_concrete_null_and_unwritten_slots_and_add_only_the_fault(self):
+        inventory, report = refusal()
+        # Split the first gap to include an explicit null and preserve
+        # the old concrete and unwritten entries at their absolute registers.
+        rows = inventory["bindings"]
+        rows[0]["binding"]["count"] = 1
+        rows.insert(1, dict(rows[0], register=11, heap_index=104,
+                            source=dict(kind="table", parameter=8, offset=4),
+                            binding=dict(kind="null_texture_srv")))
+        for i, row in enumerate(rows):
+            row["id"] = i
+        inventory["capture"]["omitted_texture_slots"] -= 1
+        before = copy.deepcopy((inventory, report))
+        result = plan_texture_recapture(inventory, report)
+        self.assertEqual((inventory, report), before)
+        self.assertEqual(result["recapture"], dict(
+            texture_subset="4:10=11,12,14,16", added_register=14,
+            previously_retained=3, projected_bindings=7,
+        ))
+        self.assertEqual(result["comparison_status"], "error")
+        self.assertEqual(result["error"], report["error"])
+        self.assertFalse(result["executed"])
+        self.assertEqual(result["snapshot_checksum"], report["snapshot_checksum"])
+
+    def test_gap_cost_and_both_independent_limits(self):
+        inventory, report = refusal()
+        for reg, projected in [(10, 5), (11, 5), (13, 5), (14, 6), (15, 5)]:
+            error = report["error"].replace("t14 space", f"t{reg} space")
+            fault = dict(report, error=error.replace("slot 7:", f"slot {reg - 7}:"))
+            proposal = plan_texture_recapture(inventory, fault)["recapture"]
+            self.assertEqual(proposal["projected_bindings"], projected)
+        with patch("locate_dispatch.MAX_BINDINGS", 5):
+            with self.assertRaisesRegex(ValueError, "binding limit"):
+                plan_texture_recapture(inventory, report)
+        with patch("locate_dispatch.MAX_SUBSET_REGISTERS", 2):
+            with self.assertRaisesRegex(ValueError, "subset limit"):
+                plan_texture_recapture(inventory, report)
+        with patch.multiple("locate_dispatch", MAX_SUBSET_REGISTERS=3, MAX_BINDINGS=6):
+            plan_texture_recapture(inventory, report)
+
+    def test_empty_subset_single_gap_and_rejected_inputs(self):
+        inventory, report = refusal()
+        inventory["bindings"] = inventory["bindings"][:1]
+        row = inventory["bindings"][0]
+        for length, expected in [(7, 3), (5, 2)]:
+            row["count"] = row["binding"]["count"] = length
+            inventory["capture"]["omitted_texture_slots"] = length
+            proposal = plan_texture_recapture(inventory, report)["recapture"]
+            self.assertEqual(proposal["texture_subset"], "4:10=14")
+            self.assertEqual(proposal["projected_bindings"], expected)
+        with self.assertRaises(ValueError):
+            plan_texture_recapture(inventory, dict(report, snapshot_checksum="0" * 32))
+        inventory, report = refusal()
+        inventory["bindings"][1]["binding"]["resource"] = 999
+        with self.assertRaises(ValueError):
+            plan_texture_recapture(inventory, report)
+
+    def test_single_slot_gap_is_replaced_in_place(self):
+        inventory, report = refusal()
+        inventory["bindings"][2]["binding"]["count"] = 1
+        inventory["bindings"].pop()
+        for binding in inventory["bindings"]:
+            binding["count"] = 4
+        inventory["capture"]["omitted_texture_slots"] = 3
+        error = report["error"].replace("t14 space", "t13 space")
+        report["error"] = error.replace("slot 7:", "slot 6:")
+        self.assertEqual(plan_texture_recapture(inventory, report)["recapture"], dict(
+            texture_subset="4:10=12,13", added_register=13,
+            previously_retained=1, projected_bindings=3,
+        ))
+
+    def test_cli_never_returns_a_pass_for_a_plan(self):
+        inventory, report = refusal()
+        with tempfile.TemporaryDirectory() as tmp:
+            files = [Path(tmp) / name for name in ("inventory.json", "refusal.json")]
+            for file, document in zip(files, (inventory, report)):
+                file.write_text(json.dumps(document))
+            command = [sys.executable, "-B", Path(__file__).with_name("locate_dispatch.py"),
+                       "--plan-texture-recapture", *files]
+            result = subprocess.run(command, capture_output=True)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertEqual(json.loads(result.stdout), plan_texture_recapture(inventory, report))
+            for flag in ("--repetitions", "--omitted-texture"):
+                result = subprocess.run([*command, flag], capture_output=True)
+                self.assertEqual((result.returncode, result.stdout), (2, b""))
 
 
 class PositionTests(unittest.TestCase):

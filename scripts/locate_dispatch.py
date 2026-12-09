@@ -10,6 +10,12 @@ import sys
 from check_dispatches import require, validate_result
 
 
+# PFCDSP v1 limits the explicit retention request separately from the
+# number of relocations after compressing omitted ranges.
+MAX_SUBSET_REGISTERS = 65_536
+MAX_BINDINGS = 2 * MAX_SUBSET_REGISTERS
+
+
 def unsigned(value, minimum=0):
     require(type(value) is int and minimum <= value <= 2**64 - 1, "invalid integer in inventory")
     return value
@@ -186,6 +192,35 @@ def omitted_texture(inventory, report):
                 snapshot_checksum=checksum, capture=capture, omitted=result)
 
 
+def plan_texture_recapture(inventory, report):
+    """Retain the observed selection and add exactly one proven missing register."""
+    failure = omitted_texture(inventory, report)
+    gap = failure["omitted"]
+    rows = inventory["bindings"]
+    require(len(rows) <= MAX_BINDINGS, "too many bindings in inspection")
+    references(rows, len(inventory["resources"]))
+    retained = [row["register"] for row in rows
+                if row["class"] == "srv" and row["space"] == gap["space"]
+                and row["first_register"] == gap["first_register"]
+                and row["binding"]["kind"] != "omitted_textures"]
+    require(len(retained) + failure["capture"]["omitted_texture_slots"] == gap["count"],
+            "inconsistent retained register count")
+    require(len(retained) < MAX_SUBSET_REGISTERS, "recapture exceeds texture subset limit")
+
+    # One gap becomes a retained binding with zero, one or two adjacent gaps.
+    # This predicts the cost only for the previous placement and aliases.
+    reg = gap["register"]
+    start = gap["omitted_start"]
+    extra = int(reg > start) + int(reg + 1 < start + gap["omitted_count"])
+    projected = len(rows) + extra
+    require(projected <= MAX_BINDINGS, "recapture exceeds binding limit")
+    registers = sorted([*retained, reg])
+    selection = f'{gap["space"]}:{gap["first_register"]}=' + ",".join(map(str, registers))
+    return dict(failure, schema="dispatch-recapture-plan.v1", executed=False,
+                recapture=dict(texture_subset=selection, added_register=reg,
+                               previously_retained=len(retained), projected_bindings=projected))
+
+
 def comparison_sides(inventory, report):
     require(report["status"] in ("match", "mismatch") and report["error"] is None,
             "requires a completed comparison")
@@ -340,12 +375,16 @@ def main():
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--omitted-texture", action="store_true",
                        help="locate a native guard error inside an explicitly omitted Texture2D run")
+    group.add_argument("--plan-texture-recapture", action="store_true",
+                       help="suggest a fresh texture subset for a proven omission and keep exit 1")
     group.add_argument("--repetitions", action="store_true",
                        help="locate differences between completed executions of --repeat N")
     args = parser.parse_args()
     try:
         locate_report = omitted_texture if args.omitted_texture else explain
-        if args.repetitions:
+        if args.plan_texture_recapture:
+            locate_report = plan_texture_recapture
+        elif args.repetitions:
             locate_report = repeated_locations
         result = locate_report(json.loads(args.inventory.read_bytes()), json.loads(args.report.read_bytes()))
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:

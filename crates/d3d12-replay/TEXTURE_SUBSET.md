@@ -45,6 +45,29 @@ descriptor the game wrote. Collect a fresh snapshot to investigate further.
 A retained slot, a different diagnostic or inconsistent evidence returns 2.
 Neither outcome supplies a readback or a passing comparison.
 
+### Plan the next recording
+
+To keep the previous selection and add the one rejected register, run
+
+```sh
+rc=0
+python3 scripts/locate_dispatch.py --plan-texture-recapture \
+    inventory.json refusal.json > retry.json || rc=$?
+test "$rc" = 1 && test -s retry.json
+```
+
+The plan preserves the original error and checksum. Review
+`recapture.texture_subset` and use that value for
+`PORT_D3D12_DISPATCH_TEXTURE_SUBSET` on a **fresh** recording with a new
+destination. The list includes retained null and unwritten slots. The
+projected binding count assumes the old heap layout and accounts for
+splitting a gap. The recorder rechecks quotas, aliases and provenance
+on each run. A proposal that already exceeds a format limit returns 2.
+
+The program only reads reports. It cannot restore missing descriptors
+or predict which registers the next dispatch will read. Inspect and replay
+the new snapshot independently. Keep both sets of evidence.
+
 The recorder requires a guardable selection in the original DXIL. It derives
 the full declaration from the shader and root signature and checks the entire
 extent against the bound heap. It keeps independent declarations, all ordinary
