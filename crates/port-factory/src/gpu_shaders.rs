@@ -21,7 +21,9 @@
 //! 4. **Offline translation and export**:
 //!    - See `dxil_metal::formats` for supported frontends, signatures and target options.
 
+mod artifacts;
 mod batch;
+pub use artifacts::{BatchArtifact, BatchLibrary};
 pub use batch::PrecompileOptions;
 pub mod merge;
 mod offline;
@@ -484,6 +486,8 @@ pub struct ShaderPrecompileSummary {
     pub by_binary: BTreeMap<String, (usize, usize, usize)>, // (containers, wave32_ok, wave32_total)
     pub by_stage: BTreeMap<String, usize>,
     pub failures: Vec<String>,
+    /// One record per selected export when artifact reporting was requested.
+    pub artifacts: Option<Vec<BatchArtifact>>,
 }
 
 fn collect_shader_target_files(
@@ -820,7 +824,7 @@ pub fn precompile_shaders_with_options(
     std::fs::create_dir_all(&resolved_cache_dir)
         .with_context(|| format!("create shader cache dir {}", resolved_cache_dir.display()))?;
 
-    let strict = options.strict || options.native_target.is_some();
+    let strict = options.strict || options.native_target.is_some() || options.artifacts;
     let DiscoveredShaders {
         mut input_issues,
         files_scanned,
@@ -900,7 +904,7 @@ pub fn precompile_shaders_with_options(
     struct ShaderJobOutcome {
         idx: usize,
         binary_name: String,
-        result: std::result::Result<(String, usize), String>,
+        result: std::result::Result<artifacts::Product, String>,
     }
 
     let requested = options.jobs.map(|n| n.get()).or_else(|| {
@@ -922,9 +926,13 @@ pub fn precompile_shaders_with_options(
                     let Some(job) = jobs.get(idx) else {
                         break;
                     };
+                    let summarize = |s: std::sync::Arc<dxil_metal::CompiledShader>| {
+                        artifacts::Product::new(&s, options.artifacts)
+                    };
                     let outcome = match job {
                         ShaderCompileJob::Tokens(input) => {
                             let result = input.compile(pipeline.as_ref(), deployment)
+                                .map(summarize)
                                 .map_err(|e| format!("{} [{}]: {e}", input.name, input.version));
                             ShaderJobOutcome { idx, binary_name: input.name.clone(), result }
                         }
@@ -933,7 +941,8 @@ pub fn precompile_shaders_with_options(
                             let result = batch::compile_checked(
                                 input.source(), cache, entry, *stage, tools.as_ref(),
                             )
-                                .map_err(|e| format!("{} {} [{stage:?}]: {e}", input.name, entry));
+                            .map(summarize)
+                            .map_err(|e| format!("{} {} [{stage:?}]: {e}", input.name, entry));
                             ShaderJobOutcome { idx, binary_name: input.name.clone(), result }
                         }
                         ShaderCompileJob::Dxbc {
@@ -994,9 +1003,7 @@ pub fn precompile_shaders_with_options(
                                 }
                                 Ok(compiled)
                             }) {
-                                Ok(compiled) => {
-                                    Ok((format!("{:?}", compiled.stage), compiled.metallib.len()))
-                                }
+                                Ok(compiled) => Ok(summarize(compiled)),
                                 Err(e) => {
                                     let code: Option<ErrorCode> = match &e {
                                         dxil_metal::Error::Convert { code, .. } => Some(*code),
@@ -1032,8 +1039,8 @@ pub fn precompile_shaders_with_options(
                                 )
                             } else {
                                 compile_spirv_cached(cache, &spv.spirv_bytes, Some(&entry.name))
-                                    .map(|c| (format!("{:?}", c.stage), c.metallib.len()))
                             }
+                            .map(summarize)
                             .map_err(|e| format!(
                                 "{}@{:#x} {} [{}]: {e}",
                                 spv.binary_name, spv.file_offset, entry.name, entry.profile
@@ -1061,16 +1068,21 @@ pub fn precompile_shaders_with_options(
     let mut by_stage: BTreeMap<String, usize> = BTreeMap::new();
     let mut failures = Vec::new();
 
-    for out in outcomes {
+    let mut artifacts = options.artifacts.then(|| Vec::with_capacity(outcomes.len()));
+    let mut digest = artifacts::InputDigest::default();
+    for mut out in outcomes {
+        if let Some(list) = &mut artifacts {
+            list.push(digest.record(&jobs[out.idx], &out.binary_name, &mut out.result));
+        }
         active_wave32_exports += 1;
         let b_entry = by_binary.entry(out.binary_name).or_default();
         b_entry.2 += 1;
         match out.result {
-            Ok((stage, bytes_len)) => {
+            Ok(product) => {
                 active_wave32_converted += 1;
                 b_entry.1 += 1;
-                total_metallib_bytes += bytes_len;
-                *by_stage.entry(stage).or_default() += 1;
+                total_metallib_bytes += product.bytes;
+                *by_stage.entry(format!("{:?}", product.stage)).or_default() += 1;
             }
             Err(msg) => {
                 active_wave32_failed += 1;
@@ -1127,6 +1139,7 @@ pub fn precompile_shaders_with_options(
         by_binary,
         by_stage,
         failures,
+        artifacts,
     })
 }
 

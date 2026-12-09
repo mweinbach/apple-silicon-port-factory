@@ -558,7 +558,7 @@ pub fn cmd_app_audit(args: &[String]) -> Result<i32> {
 }
 
 pub fn cmd_precompile_shaders(args: &[String]) -> Result<i32> {
-    const USAGE: &str = "usage: port-factory precompile-shaders <FILE_OR_DIR...> [--cache DIR] [--limit N] [--jobs N] [--strict] [--native-target TARGET] [--json]";
+    const USAGE: &str = "usage: port-factory precompile-shaders <FILE_OR_DIR...> [--cache DIR] [--limit N] [--jobs N] [--strict] [--native-target TARGET] [--artifacts] [--json]";
     // A help request must never turn a failing conversion into a successful survey.
     if args.iter().all(|s| matches!(s.as_str(), "-h" | "--help" | "--json")) {
         let help = concat!(
@@ -566,6 +566,7 @@ pub fn cmd_precompile_shaders(args: &[String]) -> Result<i32> {
             "Discover offline shader entries and build or reopen Metal libraries.\n",
             "  --cache DIR             Use a dedicated library cache\n",
             "  --jobs N                Limit concurrent workers to a positive count\n",
+            "  --artifacts             Include source and library hashes per export in --json. Implies --strict.\n",
             "  --limit N               Select at most N entries and report omissions\n",
             "  --strict                Return exit code 4 for an empty or incomplete inventory\n",
             "  --native-target TARGET  Use native compilation and verify one Apple deployment\n",
@@ -607,6 +608,10 @@ pub fn cmd_precompile_shaders(args: &[String]) -> Result<i32> {
                 );
                 options.strict = true;
             }
+            "--artifacts" => {
+                options.artifacts = true;
+                options.strict = true;
+            }
             "--strict" => options.strict = true,
             "--json" => json = true,
             s if s.starts_with('-') => return Err(usage_err(format!("unknown flag {s:?}"))),
@@ -615,6 +620,9 @@ pub fn cmd_precompile_shaders(args: &[String]) -> Result<i32> {
     }
     if paths.is_empty() {
         return Err(usage_err(USAGE));
+    }
+    if options.artifacts && !json {
+        return Err(usage_err("--artifacts requires --json"));
     }
     let summary = precompile_shaders_with_options(&paths, cache_dir, options)?;
     let failed = options.strict && !summary.complete();

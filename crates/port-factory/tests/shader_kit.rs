@@ -154,7 +154,7 @@ fn precompile_help_is_available_without_tools_or_a_scan() {
     for flag in ["--help", "-h"] {
         let value = k.run("precompile-shaders", &[flag], 0);
         let usage = text(field(&value, "data"), "help");
-        for word in ["--native-target", "--jobs", "--strict", "ios-simulator-26.0"] {
+        for word in ["--native-target", "--jobs", "--strict", "--artifacts", "ios-simulator-26.0"] {
             assert!(usage.contains(word), "{usage}");
         }
     }
@@ -210,6 +210,54 @@ fn strict_token_streams_keep_instruction_boundaries_and_stage_identity() {
     assert!(field(r, "direct3d_namespace").is_null());
     assert!(field(r, "portable_namespace").is_null());
     assert!(array(r, "failures")[0].as_str().unwrap().contains("SM1–3"));
+    assert!(r.get("artifacts").is_none());
+}
+
+#[test]
+fn artifact_report_never_invents_a_library_for_a_failed_or_omitted_export() {
+    use port_factory::bundle_codesign::{hex_encode, sha256_bytes};
+    let k = Kit::new();
+    k.put("pixel.pso", sm1());
+    let mut second = sm1();
+    second.splice(4..4, words(&[0x0001fffe, 0x0000ffff]));
+    k.put("other.pso", &second);
+    let rejected = k.run(
+        "precompile-shaders",
+        &["pixel.pso", "other.pso", "--artifacts", "--jobs", "1", "--cache", "test-cache"],
+        4,
+    );
+    let data = field(&rejected, "data");
+    let rows = array(data, "artifacts");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(array(data, "failures").len(), 2);
+    for (index, row) in rows.iter().enumerate() {
+        let original = k.read(text(row, "input"));
+        assert_eq!(text(row, "input_sha256"), hex_encode(&sha256_bytes(&original)));
+        assert_eq!(field(row, "input_bytes").as_u64(), Some(original.len() as u64));
+        assert_eq!(field(row, "offset").as_u64(), Some(0));
+        assert_eq!(text(row, "format"), "sm1-3");
+        assert_eq!(text(row, "requested_stage"), "Fragment");
+        assert!(field(row, "entry").is_null() && field(row, "library").is_null());
+        assert_eq!(field(row, "error"), &array(data, "failures")[index]);
+    }
+    assert_ne!(text(&rows[0], "input_sha256"), text(&rows[1], "input_sha256"));
+    let limited = k.run(
+        "precompile-shaders",
+        &["pixel.pso", "--artifacts", "--limit", "0", "--cache", "test-cache"],
+        4,
+    );
+    let summary = field(&limited, "data");
+    assert!(array(summary, "artifacts").is_empty());
+    assert_eq!(field(summary, "omitted_by_limit").as_u64(), Some(1));
+
+    let output = Command::new(env!("CARGO_BIN_EXE_port-factory"))
+        .current_dir(&k.dir)
+        .args(["precompile-shaders", "--artifacts", "pixel.pso", "--cache", "unused"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--artifacts requires --json"));
+    assert!(!k.dir.join("unused").exists());
 }
 
 #[test]
@@ -239,10 +287,19 @@ fn batch_sm13_stages_load_from_their_original_bytes_without_apple_tools() {
         "1",
         "--cache",
         "cache",
+        "--artifacts",
     ];
+    let mut from_build = Vec::new();
     for (compiles, hits) in [(3, 0), (0, 3)] {
         let report = k.run("precompile-shaders", &args, 0);
         let stats = field(&report, "data");
+        let rows = array(stats, "artifacts");
+        assert_eq!(rows.len(), 3);
+        if compiles > 0 {
+            from_build = rows.to_vec();
+        } else {
+            assert_eq!(rows, from_build);
+        }
         assert_eq!(field(stats, "sm1_3").as_u64(), Some(3));
         assert_eq!(field(stats, "selected").as_u64(), Some(3));
         assert_eq!(field(stats, "deployment_checked").as_u64(), Some(3));
@@ -263,6 +320,17 @@ fn batch_sm13_stages_load_from_their_original_bytes_without_apple_tools() {
             "--out",
             &format!("{file}.metallib"),
         ]);
+        use port_factory::bundle_codesign::{hex_encode, sha256_bytes};
+        let row = from_build.iter().find(|r| text(r, "input") == file).unwrap();
+        assert!(field(row, "error").is_null());
+        let library = field(row, "library");
+        assert_eq!(text(row, "input_sha256"), hex_encode(&sha256_bytes(&k.read(file))));
+        let bytes = k.read(&format!("{file}.metallib"));
+        assert_eq!(text(library, "metallib_sha256"), hex_encode(&sha256_bytes(&bytes)));
+        assert_eq!(field(library, "metallib_bytes").as_u64(), Some(bytes.len() as u64));
+        assert_eq!(text(library, "key"), text(&hit, "key"));
+        assert_eq!(text(library, "producer"), text(&hit, "producer"));
+        assert_eq!(text(library, "stage"), text(row, "requested_stage"));
         assert_eq!(text(&hit, "producer"), "native-sm1-3");
         assert_eq!(text(&hit, "action"), "cache-hit");
         assert_eq!(

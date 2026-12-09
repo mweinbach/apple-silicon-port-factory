@@ -106,6 +106,34 @@ requires it to work. The ordinary scan can retry with a covering signature.
 Without `--strict`, successful execution of the survey can still report
 `complete: false`. Inspect `data` in the JSON envelope.
 
+For an auditable batch, pass `--artifacts --json`. This selects strict
+processing and adds one row to `data.artifacts` for each selected export,
+in input selection order. The report identifies the file label, byte offset,
+format and exact input length and SHA-256. An embedded digest covers the
+container at that offset. A text digest covers the complete source bytes.
+The entry name, requested stage and profile are present where the input
+format provides them. A legacy function has no source entry name.
+
+Each success includes the actual producer, zero-padded hexadecimal cache key,
+Metal function, stage, library size and SHA-256. Inspect the corresponding
+Direct3D or portable namespace in the same report. A rejection keeps its
+error and a null library. Entries omitted by the limit or skipped as
+Wave64 remain in the summary counters. Files without a discoverable
+entry can have input issues without any artifact row.
+
+```sh
+"$pf" precompile-shaders "$inputs" --cache "$cache" --native-target macos-27.0 \
+  --jobs 1 --artifacts --json > cold.json
+"$pf" precompile-shaders "$inputs" --cache "$cache" --native-target macos-27.0 \
+  --jobs 1 --artifacts --json > warm.json
+```
+
+Check both exit codes and compare the ordered rows and namespaces.
+Inspect `disk_hits` and `new_compiles` separately. An identical hash
+cannot tell you whether the compiler had to rebuild a missing library.
+The report contains no original shader bytes. File labels and entry
+names can still identify a private workload.
+
 Directory discovery retains its three-level depth bound and exclusions.
 When filenames repeat, each file label starts with its one-based position
 in the sorted input list. Identical bytes can share a library cache entry

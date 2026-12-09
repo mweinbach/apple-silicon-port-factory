@@ -238,7 +238,11 @@ def check_target_batch(tool, src, root, env, targets):
     for name in ("empty.spv", "store.wgsl", "store.comp", "group.dxbc", "pixel.pso"):
         (batch / name).write_bytes((src / name).read_bytes())
     cache = root / "target-cache"
-    command = [tool, "precompile-shaders", batch, "--cache", cache, "--jobs", "1", "--json"]
+    command = [tool, "precompile-shaders", batch, "--cache", cache, "--jobs", "1",
+               "--artifacts", "--json"]
+    sources = {p.name: p.read_bytes() for p in batch.iterdir()}
+    expected = {"empty.spv": "spirv", "store.wgsl": "wgsl", "store.comp": "glsl",
+                "group.dxbc": "dxbc", "pixel.pso": "sm1-3"}
     namespaces = set()
     for sdk, target in targets:
         version = target.rsplit("-", 1)[1]
@@ -269,7 +273,23 @@ def check_target_batch(tool, src, root, env, targets):
                     raise SystemExit(f"Cross-target cache reuse for {target}: {report}")
                 cold = pair
                 namespaces.update(pair)
-            elif counts != (0, 6) or pair != cold:
+                rows = data["artifacts"]
+                names = [row["input"] for row in rows]
+                if (sorted(names) != sorted([*expected, "store.wgsl"])
+                        or sorted(row["entry"] for row in rows if row["format"] == "wgsl")
+                        != ["first", "store"]):
+                    raise SystemExit(f"Incorrect export list for {target}: {rows}")
+                by_key = {}
+                for row in rows:
+                    name = row["input"]
+                    source = sources[name]
+                    lib = row["library"]
+                    if (row["offset"] != 0 or row["format"] != expected[name] or row["error"] is not None
+                            or not lib or lib["key"] in by_key or row["input_bytes"] != len(source)
+                            or row["input_sha256"] != hashlib.sha256(source).hexdigest()):
+                        raise SystemExit(f"Incorrect batch input for {target}: {row}")
+                    by_key[lib["key"]] = lib
+            elif counts != (0, 6) or pair != cold or rows != data["artifacts"]:
                 raise SystemExit(f"Target cache was not reused for {target}: {report}")
         # Check independently of the batch summary. Use the same record
         # reader as a sealed player, with no tools on PATH.
@@ -282,12 +302,23 @@ def check_target_batch(tool, src, root, env, targets):
                 copy = record.with_suffix(".metallib")
                 result = convert(tool, src, replay, record, "--out", copy)
                 library = copy.read_bytes()
+                expected_library = {
+                    "key": result["key"], "producer": result["producer"],
+                    "function": result["reflection"]["metal_entry"],
+                    "stage": result["reflection"]["stage"],
+                    "metallib_bytes": len(library),
+                    "metallib_sha256": hashlib.sha256(library).hexdigest(),
+                }
+                if by_key.pop(record.stem, None) != expected_library:
+                    raise SystemExit(f"Batch library did not match the stored record {record}")
                 tag = {"macosx": 0x81, "iphoneos": 0x82, "iphonesimulator": 0x87}[sdk]
                 header = bytes([tag]) + b"".join(int(n).to_bytes(2, "little") for n in version.split("."))
                 if (result["library_target"] != {"sdk": sdk, "deployment": version}
                         or not library.startswith(b"MTLB") or library[11:16] != header
                         or int.from_bytes(library[16:24], "little") != len(library)):
                     raise SystemExit(f"Wrong library target in {record}: {result['library_target']}")
+        if by_key:
+            raise SystemExit(f"Missing stored records for {target}: {sorted(by_key)}")
         print(f"Checked {target} mixed batch, 6 cold libraries and 12 verified disk hits", flush=True)
     denied = subprocess.run(command + ["--native-target", targets[0][1]],
                             env=dict(env, PORT_SHADER_BACKEND="cache-only"), capture_output=True)

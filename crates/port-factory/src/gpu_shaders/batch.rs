@@ -12,7 +12,7 @@ pub(super) struct TokenInput {
     pub name: String,
     pub version: dxil_metal::native_sm13::Version,
     pub hash: u128,
-    bytes: Vec<u8>,
+    pub(super) bytes: Vec<u8>,
 }
 
 impl TokenInput {
@@ -48,7 +48,7 @@ impl TokenInput {
         &self,
         pipeline: Option<&ShaderPipeline>,
         target: Option<spirv_metal::MetalTarget>,
-    ) -> Result<(String, usize)> {
+    ) -> Result<std::sync::Arc<dxil_metal::CompiledShader>> {
         let pipeline = pipeline
             .filter(|p| p.policy() != dxil_metal::CompilerPolicy::Msc)
             .ok_or_else(|| {
@@ -60,14 +60,14 @@ impl TokenInput {
         if let Some(target) = target {
             target.check_deployment(&shader.metallib)?;
         }
-        Ok((format!("{:?}", shader.stage), shader.metallib.len()))
+        Ok(shader)
     }
 }
 
 pub(super) struct TextInput {
     pub name: String,
-    text: String,
-    glsl: Option<ShaderStage>,
+    pub(super) text: String,
+    pub(super) glsl: Option<ShaderStage>,
     pub entries: Vec<(String, ShaderStage)>,
 }
 
@@ -113,7 +113,7 @@ pub(super) fn compile_checked(
     name: &str,
     stage: ShaderStage,
     resolved: Option<&MetalToolchain>,
-) -> Result<(String, usize), dxil_metal::Error> {
+) -> Result<std::sync::Arc<dxil_metal::CompiledShader>, dxil_metal::Error> {
     let legacy;
     let tools = match resolved {
         Some(tools) => tools,
@@ -140,7 +140,7 @@ pub(super) fn compile_checked(
             "portable library does not match the selected producer, stage and entry".into(),
         ));
     }
-    Ok((format!("{:?}", compiled.stage), compiled.metallib.len()))
+    Ok(compiled)
 }
 
 /// Controls the offline scanner. The export limit selects a prefix in
@@ -150,6 +150,8 @@ pub struct PrecompileOptions {
     pub limit: Option<usize>,
     pub jobs: Option<std::num::NonZeroUsize>,
     pub strict: bool,
+    /// Include per-export input and library identities. Implies strict selection.
+    pub artifacts: bool,
     /// One explicit offline toolchain for all inputs. Implies strict selection
     /// and in-process native compilation for Direct3D.
     pub native_target: Option<spirv_metal::MetalTarget>,
@@ -201,7 +203,7 @@ impl ShaderPrecompileSummary {
         for (stage, count) in &self.by_stage {
             stages = stages.usize(stage, *count);
         }
-        JsonObj::new()
+        let mut report = JsonObj::new()
             .bool("complete", self.complete())
             .opt_str(
                 "target_sdk",
@@ -241,8 +243,14 @@ impl ShaderPrecompileSummary {
             .val("by_file", JsonValue::Array(files))
             .val("by_stage", stages.build())
             .str_array("input_issues", self.input_issues.iter().cloned())
-            .str_array("failures", self.failures.iter().cloned())
-            .build()
+            .str_array("failures", self.failures.iter().cloned());
+        if let Some(rows) = &self.artifacts {
+            report = report.val(
+                "artifacts",
+                JsonValue::Array(rows.iter().map(BatchArtifact::json).collect()),
+            );
+        }
+        report.build()
     }
 }
 
