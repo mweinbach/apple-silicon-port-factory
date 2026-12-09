@@ -1003,6 +1003,7 @@ fn strict_native_device_link() {
 fn source_reuse_requires_a_bounded_build() {
     for args in [
         vec!["--msl-cache-mib", "8"],
+        vec!["--metallib", "--stage-index", "file", "pin"],
         vec!["--metallib", "--msl-cache-mib", "0"],
         vec!["--pso", "--msl-cache-mib", "1025"],
         vec!["--metallib", "--msl-cache-mib", "2", "--msl-cache-mib", "2"],

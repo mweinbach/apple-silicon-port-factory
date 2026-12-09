@@ -17,7 +17,7 @@ use std::{
 };
 
 const USAGE: &str = "\
-native-coverage [--metallib | --pso] [--jobs N] [--msl-cache-mib N] [--validate-recipe KEY]... [--mixed-fingerprint] [--require-all] [--deny-source-notes] [--json] MANIFEST
+native-coverage [--metallib | --pso] [--jobs N] [--msl-cache-mib N [--stage-index FILE SHA256]] [--validate-recipe KEY]... [--mixed-fingerprint] [--require-all] [--deny-source-notes] [--json] MANIFEST
 
 Read a records.p2m file or its directory and verify every referenced blob.
 By default translate original stages to MSL. --metallib builds strict native
@@ -26,6 +26,9 @@ libraries. --pso also links through the local Metal renderer. Neither dispatches
 Translation scans and device links remain serial.
 --msl-cache-mib N shares identical generated DXBC/DXIL MSL during a build
 (1 to 1024 MiB, off by default). Each recipe still needs its own checks.
+--stage-index FILE SHA256 imports exact standalone libraries from a trusted
+check_d3d_capture.py run. Requires --msl-cache-mib. Pins and rechecks every
+matched stage after translation. An unlisted key uses the normal compiler.
 --validate-recipe limits these builds to exact portable_recipe_key values.
 All inputs are still checked and translated. Every named recipe must pass.
 --mixed-fingerprint additionally identifies the unfiltered prefer-native build
@@ -122,6 +125,7 @@ pub fn run_with(args: Vec<OsString>, mut output: impl Write) -> Result<u8, Strin
     let mut manifest = None;
     let mut jobs = None;
     let mut msl_cache_mib = None;
+    let mut stage_index = None;
     let mut deny_source_notes = false;
     let mut build_recipes = BTreeSet::new();
     let mut it = args.iter();
@@ -144,6 +148,14 @@ pub fn run_with(args: Vec<OsString>, mut output: impl Write) -> Result<u8, Strin
                     .filter(|n| (1..=1024).contains(n))
                     .ok_or("--msl-cache-mib needs an integer from 1 to 1024")?;
                 msl_cache_mib = Some(mib);
+            }
+            Some("--stage-index") if stage_index.is_none() => {
+                let file = it.next().ok_or("--stage-index needs FILE and SHA256")?;
+                let pin = it
+                    .next()
+                    .and_then(|v| v.to_str())
+                    .ok_or("--stage-index needs SHA256")?;
+                stage_index = Some((PathBuf::from(file), pin));
             }
             Some("--jobs") => {
                 if jobs.is_some() {
@@ -176,6 +188,9 @@ pub fn run_with(args: Vec<OsString>, mut output: impl Write) -> Result<u8, Strin
     if requested == Phase::Translate && msl_cache_mib.is_some() {
         return Err("--msl-cache-mib requires --metallib or --pso".into());
     }
+    if stage_index.is_some() && msl_cache_mib.is_none() {
+        return Err("--stage-index requires --msl-cache-mib".into());
+    }
     if !build_recipes.is_empty() && requested == Phase::Translate {
         return Err("--validate-recipe requires --metallib or --pso".into());
     }
@@ -202,9 +217,13 @@ pub fn run_with(args: Vec<OsString>, mut output: impl Write) -> Result<u8, Strin
         }
     }
     if let Some(mib) = msl_cache_mib {
-        crate::validate::strict_pipeline()?
-            .enable_msl_reuse(mib)
-            .map_err(|e| e.to_string())?;
+        let pipeline = crate::validate::strict_pipeline()?;
+        pipeline.enable_msl_reuse(mib).map_err(|e| e.to_string())?;
+        if let Some((file, pin)) = stage_index {
+            pipeline
+                .reuse_standalone_libraries(&file, pin)
+                .map_err(|e| e.to_string())?;
+        }
     }
     let Ok(report) = inspect(
         input,

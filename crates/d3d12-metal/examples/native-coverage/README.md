@@ -58,7 +58,8 @@ the entire command with `--jobs 1` in a fresh process. It keeps the same
 memory limit, input, filters and failure rules. Keep the manifest read-only
 throughout the scan. Missing libraries can still fail cache-only links.
 The single JSON report and its build counts describe only the final process.
-No disk cache or results from a previous process contribute evidence.
+The default scan uses no prior build results. Automatic disk cache lookup
+stays disabled in every mode.
 
 Add `--msl-cache-mib 16` to a library or device build to reuse identical
 generated DXBC/DXIL source within that process. This extra 1–1024 MiB
@@ -66,6 +67,24 @@ budget is shared by the workers. It defaults to off. See
 [`summary.msl_reuse`](../../../../docs/SHADER_KIT.md#reuse-identical-metal-source-during-conversion)
 for offline invocation counts. Each stage still needs its own verified
 artifact and each selected pipeline still has to link.
+
+### Import a verified standalone stage
+
+Use the [capture check](../../../../docs/SHADER_KIT.md#share-standalone-libraries-with-the-pipeline-check)
+to run both phases. Its lower-level invocation adds `--stage-index FILE SHA256`
+and `--msl-cache-mib N` to `native-coverage`. The first line of the UTF-8
+index is `PFSTAGE1` and the exact native namespace separated by a tab.
+Each subsequent line has five tab-separated lowercase hexadecimal fields.
+The artifact key comes first, followed by the SHA-256 digests of the original
+bytecode, MSL, complete `.aw2s` record and `.metallib` payload. Keys are
+unique and sorted. Every line, including the last, ends in LF.
+
+Only use an independently trusted digest. The index is limited to 8 MiB
+and each imported file to 64 MiB. Paths are derived from the key in the
+sibling `libraries/` directory. A failed import is an error even if a worker
+has the same source in memory. The report separates the import count and
+failures in `summary.standalone_reuse` from the MSL memo and regular
+artifact counts. Omit the index to repeat the entire library build.
 
 ### Inspect source decisions
 

@@ -348,6 +348,8 @@ pub struct Reason {
 pub struct Summary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub msl_reuse: Option<dxil_metal::cache::MslReuseStats>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub standalone_reuse: Option<dxil_metal::cache::StandaloneReuseStats>,
     pub frames: usize,
     pub verified_blobs: usize,
     pub compile_attempts: u64,
@@ -537,6 +539,12 @@ impl Report {
             "{} distinct policy keys   {} request groups   target {}",
             s.distinct_policy_keys, s.distinct_groups, self.target
         );
+        if let Some(import) = s.standalone_reuse {
+            eprintln!(
+                "{} indexed standalone libraries   {} verified imports   {} failures",
+                import.indexed, import.imports, import.failures
+            );
+        }
         if !s.distinct_shaders_by_profile.is_empty() {
             let profiles: Vec<_> = s
                 .distinct_shaders_by_profile

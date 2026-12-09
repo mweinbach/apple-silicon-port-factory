@@ -301,6 +301,16 @@ impl Validator {
         if let Some(p) = self.pipeline {
             let stats = p.stats();
             report.summary.msl_reuse = p.msl_reuse_stats();
+            report.summary.standalone_reuse = p.standalone_reuse_stats();
+            if report
+                .summary
+                .standalone_reuse
+                .is_some_and(|s| s.failures != 0)
+            {
+                report
+                    .setup_errors
+                    .push("a pinned standalone library failed validation".into());
+            }
             report.summary.compile_attempts = stats.compiles;
             report.summary.compile_failures = stats.compile_failures;
             if stats.disk_hits != 0 || stats.disk_bytes_written != 0 {
