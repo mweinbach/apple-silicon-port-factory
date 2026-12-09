@@ -247,7 +247,11 @@ fn encode(op: &FastOp, inputs: Comparison) -> Option<(u16, u16)> {
         K_ALU_RI if sub < A_CMP => 16 + 6 * wide + sub,
         K_MOV_RI => 16 + 6 * wide + 5,
         K_SHIFT_RI if sub <= S_SAR && (1..u64::from(op.w)).contains(&op.imm) => 28 + 3 * wide + sub,
-        K_SHIFT_RCL if sub <= S_SAR => (34 + sub) | (wide << 7),
+        K_SHIFT_RCL if sub <= S_SAR => {
+            // CL is implicit. Its old source field can encode the width.
+            src = wide;
+            34 + sub
+        }
         K_HI8 if matches!(sub, 1 | 2) && (0x80..=0x83).contains(&op.r1) => {
             src = op.r1 & 15;
             (if sub == 1 { 37 } else { 60 + 2 * wide }) | VARIANT

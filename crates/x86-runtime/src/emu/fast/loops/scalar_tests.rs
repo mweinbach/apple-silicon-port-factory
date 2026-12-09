@@ -228,6 +228,7 @@ fn scalar_native_dispatch_covers_base_rows_narrow_writes_and_both_comparison_for
     let mut words = [0x82f0_1133_d131_8ebbu64; 5];
     let mut cpu = input();
     let mut visited = [false; 256];
+    let mut implicit = [false; 6];
     for k in [
         K_NOP,
         K_ALU_RR,
@@ -289,6 +290,10 @@ fn scalar_native_dispatch_covers_base_rows_narrow_writes_and_both_comparison_for
                     cpu.gpr[11] = 0xd9e7_ff83_8321_a918;
                     cpu.jx.lb_on = iter & 1;
                     let row = check(&ops, &cpu, 4, &mut words);
+                    if k == K_SHIFT_RCL {
+                        assert_eq!(row, 34 + sub);
+                        implicit[usize::from(sub) + 3 * usize::from(w == 64)] = true;
+                    }
                     visited[usize::from(row)] = true;
                 }
             }
@@ -381,8 +386,10 @@ fn scalar_native_dispatch_covers_base_rows_narrow_writes_and_both_comparison_for
         }
     }
     // Check the full selector. Aliasing the high half onto the low
-    // half would hide missing narrow, wide-CL and immediate rows.
-    for row in (0..136).chain(144..150).chain(162..165).chain(242..252) {
+    // half would hide missing narrow and immediate rows. Both CL widths
+    // use the same three handlers.
+    assert_eq!(implicit, [true; 6]);
+    for row in (0..136).chain(144..150).chain(242..252) {
         assert!(visited[row], "missing scalar selector {row}");
     }
 }

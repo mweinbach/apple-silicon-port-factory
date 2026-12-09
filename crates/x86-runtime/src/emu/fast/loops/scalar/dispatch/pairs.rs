@@ -20,7 +20,15 @@ pub(in super::super) fn fuse(ops: &[FastOp], rows: &mut [u16]) {
     let mut i = 0;
     while i + 1 < rows.len() {
         let (a, b) = (&ops[i], &ops[i + 1]);
+        // The second selector proves the kind and width of its local
+        // flag producer. SETcc shares those selectors but has no second
+        // register, so check the consumer as well. Reserve 162..164 for
+        // byte CMP + CMOVE, dword CMP + CMOVLE and dword TEST + CMOVG.
+        let select = b.kind == K_CMOV_RR && b.w == 32;
         let id = match (rows[i] as u8, rows[i + 1] as u8) {
+            (107, 141) if select && a.x & 63 == A_CMP && b.x & 63 == 5 => 34,
+            (64, 226) if select && a.x & 63 == A_CMP && b.x & 63 == 15 => 35,
+            (64, 232) if select && a.x & 63 == A_TEST && b.x & 63 == 16 => 36,
             (LOAD64, LOAD64) if a.r0 == b.base => 50,
             (LOAD64, LOAD64) => 51,
             (COPY, LOAD64) => 52,
@@ -32,7 +40,11 @@ pub(in super::super) fn fuse(ops: &[FastOp], rows: &mut [u16]) {
             (LOAD32, STORE32) if a.r0 == b.r1 => 58,
             // SHL r64,imm in place. Use the alternate byte-store row.
             (SIGNED, 31) if a.r0 == b.r0 => 102,
-            (SIGNED, MULTIPLY) if a.r0 == b.r1 && b.w == 64 => 59,
+            (SIGNED, MULTIPLY)
+                if a.r0 == b.r1 && b.w == 64 && i32::try_from(b.imm as i64).is_ok() =>
+            {
+                59
+            }
             _ => {
                 i += 1;
                 continue;
@@ -170,35 +182,147 @@ macro_rules! shifted {
     };
 }
 
+// The two bytes at 32 + 27 are the CMOV destination and source in
+// the next FastOp. Its token uses the source nibble for the condition.
+// Read both registers before CSEL. Its W result zero-extends either
+// arm. Leave the original operands in pa and pb even on an alias.
+macro_rules! choose {
+    ($id:literal, $args:expr_2021, $test:literal, $cc:literal) => {
+        concat!(
+            $id,
+            ": ldrh {memo:w}, [{op}, #59]\n",
+            $args,
+            "\n",
+            "mov {pending}, {op}\nand {d:w}, {memo:w}, #15\nlsr {s:w}, {memo:w}, #8\n",
+            "ldr {v}, [{regs}, {d}, lsl #3]\nldr {tmp}, [{regs}, {s}, lsl #3]\n",
+            $test,
+            "\ncsel {v:w}, {tmp:w}, {v:w}, ",
+            $cc,
+            "\n",
+            put!(),
+            "\n",
+            "ldrh {tok:w}, [{stream}, #2]\nadd {stream}, {stream}, #4\nadd {op}, {op}, #64\n",
+            "subs {left}, {left}, #2\nb.eq 117f\n",
+            select!(ready)
+        )
+    };
+}
+pub(super) use choose;
+
 macro_rules! dispatch {
     () => {
         concat!(
             // Forward the pointer, or fetch an independent second base
             // while the first load is in flight.
-            pairs::pair!(400, "ldr {key}, [{op}, #40]", quad,
-                "ubfx {d:w}, {memo:w}, #8, #4\nadd {addr}, {key}, {v}", quad),
-            pairs::pair!(401, concat!("ldr {key}, [{op}, #40]\n",
-                "ubfx {target:w}, {memo:w}, #12, #4\nldr {target}, [{regs}, {target}, lsl #3]"), quad,
-                "ubfx {d:w}, {memo:w}, #8, #4\nadd {addr}, {key}, {target}", quad),
-            pairs::pair!(402, "ldr {key}, [{op}, #40]", copy, pairs::next!(address), quad),
-            pairs::pair!(403, "ldr {key}, [{op}, #40]", quad, pairs::next!(address), signed),
-            pairs::pair!(404, "ldr {key}, [{op}, #40]", quad, pairs::next!(store, 7, "{v}")),
-            pairs::pair!(405, "ldr {key}, [{op}, #48]", quad,
-                concat!("mov {pa}, {v}\nmov {pb}, {key}\nadd {pending}, {op}, #32\n",
-                    "add {v}, {pa}, {pb}\n", put!())),
-            pairs::pair!(406, "", copy, concat!(pairs::next!(registers), pairs::first!(copy))),
+            pairs::pair!(
+                400,
+                "ldr {key}, [{op}, #40]",
+                quad,
+                "ubfx {d:w}, {memo:w}, #8, #4\nadd {addr}, {key}, {v}",
+                quad
+            ),
+            pairs::pair!(
+                401,
+                concat!(
+                    "ldr {key}, [{op}, #40]\n",
+                    "ubfx {target:w}, {memo:w}, #12, #4\nldr {target}, [{regs}, {target}, lsl #3]"
+                ),
+                quad,
+                "ubfx {d:w}, {memo:w}, #8, #4\nadd {addr}, {key}, {target}",
+                quad
+            ),
+            pairs::pair!(
+                402,
+                "ldr {key}, [{op}, #40]",
+                copy,
+                pairs::next!(address),
+                quad
+            ),
+            pairs::pair!(
+                403,
+                "ldr {key}, [{op}, #40]",
+                quad,
+                pairs::next!(address),
+                signed
+            ),
+            pairs::pair!(
+                404,
+                "ldr {key}, [{op}, #40]",
+                quad,
+                pairs::next!(store, 7, "{v}")
+            ),
+            pairs::pair!(
+                405,
+                "ldr {key}, [{op}, #48]",
+                quad,
+                concat!(
+                    "mov {pa}, {v}\nmov {pb}, {key}\nadd {pending}, {op}, #32\n",
+                    "add {v}, {pa}, {pb}\n",
+                    put!()
+                )
+            ),
+            pairs::pair!(
+                406,
+                "",
+                copy,
+                concat!(pairs::next!(registers), pairs::first!(copy))
+            ),
             // Read the LEA index after publishing the base. They can alias.
-            pairs::pair!(407, "ldr {key}, [{op}, #40]", quad, concat!(
-                "ldrh {tmp:w}, [{op}, #62]\nubfx {d:w}, {memo:w}, #8, #4\n",
-                "and {s:w}, {tmp:w}, #15\nldr {s}, [{regs}, {s}, lsl #3]\n",
-                "lsr {tmp:w}, {tmp:w}, #14\nlsl {s}, {s}, {tmp}\n",
-                "add {v}, {v}, {key}\nadd {v}, {v}, {s}\n", put!())),
-            pairs::pair!(408, "ldr {key}, [{op}, #40]", word, pairs::next!(store, 3, "{v:w}")),
-            // Feed the sign-extended value to the ordinary IMUL handler.
-            "409: ldr {key}, [{op}, #48]\n", pairs::first!(signed), "\n",
-            "ldrh {d:w}, [{stream}], #2\nubfx {d:w}, {d:w}, #8, #4\n",
-            "add {op}, {op}, #32\nsub {left}, {left}, #1\nmov {addr}, {v}\nmov {tmp}, {key}\nb 72f\n",
-            pairs::unaligned!(signed, 410, 411),
+            pairs::pair!(
+                407,
+                "ldr {key}, [{op}, #40]",
+                quad,
+                concat!(
+                    "ldrh {tmp:w}, [{op}, #62]\nubfx {d:w}, {memo:w}, #8, #4\n",
+                    "and {s:w}, {tmp:w}, #15\nldr {s}, [{regs}, {s}, lsl #3]\n",
+                    "lsr {tmp:w}, {tmp:w}, #14\nlsl {s}, {s}, {tmp}\n",
+                    "add {v}, {v}, {key}\nadd {v}, {v}, {s}\n",
+                    put!()
+                )
+            ),
+            pairs::pair!(
+                408,
+                "ldr {key}, [{op}, #40]",
+                word,
+                pairs::next!(store, 3, "{v:w}")
+            ),
+            // Both factors fit i32, so the full signed product fits i64
+            // even for MIN * MIN. Publish the MOVSXD result first. IMUL
+            // clears CF and OF and leaves any previous ZF override alone.
+            pairs::pair!(
+                409,
+                "ldr {key:w}, [{op}, #48]",
+                signed,
+                concat!(
+                    "ubfx {d:w}, {memo:w}, #8, #4\nsmull {v}, {v:w}, {key:w}\n",
+                    "mov {tmp:w}, #2\n",
+                    partial!(),
+                    "\n",
+                    "bfi {written}, {tmp}, #16, #2\nbfi {written}, {tmp}, #20, #2\n",
+                    put!()
+                )
+            ),
+            // LDARB zero-extends the left byte. Restrict the immediate
+            // to a byte for EQ, preserving all its bits in pb. TST sets
+            // V to zero, so GT means the masked result is positive.
+            pairs::choose!(
+                8961,
+                concat!(guard!(base), "ldarb {pa:w}, [{addr}]\n", ri!()),
+                "cmp {pa:w}, {pb:w}, uxtb",
+                "eq"
+            ),
+            pairs::choose!(
+                8962,
+                concat!("ldr {pa}, [{regs}, {d}, lsl #3]\n", rr!()),
+                "cmp {pa:w}, {pb:w}",
+                "le"
+            ),
+            pairs::choose!(
+                8963,
+                concat!("ldr {pa}, [{regs}, {d}, lsl #3]\n", rr!()),
+                "tst {pa:w}, {pb:w}",
+                "gt"
+            ),
             // Only the second access failed. Leave its IP as the resume point.
             "449: sub {left}, {left}, #1\nb 9f\n"
         )

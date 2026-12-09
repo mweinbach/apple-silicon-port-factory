@@ -106,9 +106,9 @@ macro_rules! emit {
             self::slots::at!(150),
             jumps!(470, 472, 370, 375, 371, 60, 632, 633, 31, 731, 732),
             slot!("lsl {tmp}, {pa}, #48\ncmp {tmp}, {pb}, lsl #48\nb 8910f"),
-            // 162..169. Wide CL shifts, high byte, bit scans and lookups.
+            // 162..169. Compare and move, high byte, bit scans and lookups.
             self::slots::at!(162),
-            jumps!(3034, 3035, 3036),
+            jumps!(8961, 8962, 8963),
             extend!("uxtb", "w", "lsr {v}, {v}, #8"),
             jumps!(50, 30, 90),
             slot!(row!(

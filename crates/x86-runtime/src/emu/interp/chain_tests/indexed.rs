@@ -193,6 +193,19 @@ fn scalar_relative_index_survives_a_zero_extending_copy_or_a_real_spill() {
                     let p = unsafe { scalar::run_chain(&mut alias, &bc, start, epoch, 10) };
                     assert_eq!(p.slot, if dest == 2 { second } else { first });
                     assert_eq!(alias.gpr[0], ips[5 - dest]);
+                    if trailing {
+                        // Change an already warmed table entry again. The
+                        // leading store determines the target even when
+                        // the store after ADD cannot commit.
+                        let mut cut = cpu.clone();
+                        cut.gpr[7] = slot - 3;
+                        cut.gpr[6] = ips[dest].wrapping_sub(base);
+                        cut.gpr[8] = 0;
+                        let p = unsafe { scalar::run_chain(&mut cut, &bc, start, epoch, 10) };
+                        assert_eq!((p.slot, p.steps, p.done), (lookup, 6, 4));
+                        assert_eq!(cut.gpr[0], ips[dest]);
+                        assert_eq!((cut.rflags(), cut.pfv), (full.rflags(), full.pfv));
+                    }
                     for before_store in [true, false] {
                         let mut bad = cpu.clone();
                         if before_store {

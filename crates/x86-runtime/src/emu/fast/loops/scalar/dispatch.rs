@@ -198,7 +198,7 @@ macro_rules! cl {
         row!(
             "ldr {v}, [{regs}, {d}, lsl #3]",
             "ldr {tmp:w}, [{regs}, #8]",
-            "tbnz {tok:w}, #7, 6f",
+            "tbnz {s:w}, #0, 6f",
             "mov {v:w}, {v:w}",
             "and {tmp:w}, {tmp:w}, #31",
             "cbz {tmp:w}, 5f",

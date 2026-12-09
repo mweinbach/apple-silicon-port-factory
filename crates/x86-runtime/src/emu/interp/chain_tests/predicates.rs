@@ -557,3 +557,68 @@ fn scalar_warm_links_keep_the_full_compare_selector() {
     assert_eq!(bc.scalar_edges.first_token(branch, false), Some(reg_token));
     assert_eq!(bc.scalar_edges.first_token(branch, true), Some(imm_token));
 }
+
+#[test]
+fn scalar_fused_cmov_branches_keep_pre_write_operands_across_budget_cuts() {
+    for row in 162..=164 {
+        let head = guest(|a| {
+            let mut yes = a.create_label();
+            // Overwrite an input before branching on the saved comparison.
+            match row {
+                162 => {
+                    a.cmp(byte_ptr(rsi + 1), -1).unwrap();
+                    a.cmove(esi, edx).unwrap();
+                    a.je(yes).unwrap();
+                }
+                163 => {
+                    a.cmp(eax, ecx).unwrap();
+                    a.cmovle(eax, edx).unwrap();
+                    a.jle(yes).unwrap();
+                }
+                _ => {
+                    a.test(eax, ecx).unwrap();
+                    a.cmovg(ecx, edx).unwrap();
+                    a.jg(yes).unwrap();
+                }
+            }
+            a.sete(r8b).unwrap();
+            a.mov(r9d, 0).unwrap();
+            a.jmp(r11).unwrap();
+            a.set_label(&mut yes).unwrap();
+            a.setl(r8b).unwrap();
+            a.mov(r9d, 1).unwrap();
+            a.jmp(r11).unwrap();
+        });
+        let (mut bc, ips, epoch) = stamp::<3>(head);
+        let [source, fall, taken] = ips.map(BlockCache::slot);
+        let from = bc.index[source];
+        assert_eq!(bc.arm_tokens[from.off as usize] as u8, row);
+        for (x, y) in [
+            (0_i32, 0_i32),
+            (-1, 0),
+            (1, 1),
+            (i32::MIN, 1),
+            (i32::MAX, -1),
+        ] {
+            let mut bytes = [0, x as u8];
+            let mut cpu = Cpu::new_zeroed();
+            cpu.rip = head;
+            cpu.jx.lb_on = 0;
+            cpu.gpr[0] = 0x8000_0000_0000_0000 | u64::from(x as u32);
+            cpu.gpr[1] = 0x1000_0000_0000_0000 | u64::from(y as u32);
+            cpu.gpr[2] = 0xdead_beef;
+            cpu.gpr[6] = bytes.as_ptr() as u64;
+            cpu.gpr[11] = 0x1234;
+            compare_cuts(&mut bc, ips, epoch, &cpu, &mut bytes, 7);
+            let choose = match row {
+                162 => x as u8 == 255,
+                163 => x <= y,
+                _ => (x & y) > 0,
+            };
+            let p = unsafe { scalar::run_chain(&mut cpu, &bc, source, epoch, 6) };
+            assert_eq!(p.table_chains, 1);
+            assert_eq!(p.slot, if choose { taken } else { fall });
+            assert_eq!(cpu.gpr[9], u64::from(choose));
+        }
+    }
+}
