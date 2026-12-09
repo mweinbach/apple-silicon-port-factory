@@ -48,6 +48,12 @@ frames, missing inputs, and unsupported stages. Exit 1 means the invocation
 itself failed, for example an incorrect pin or an incompatible build report.
 Use `--json` for the full report on stdout. Progress and summaries go to stderr.
 
+With `--metallib`, add `--msl-cache-mib 16` to reuse library bytes for
+identical generated Metal source in this process. The optional budget is
+1–1024 MiB across all workers. Translation-only and cache-only runs reject
+the flag. The [kit guide](../../../../docs/SHADER_KIT.md#reuse-identical-metal-source-during-conversion)
+explains what the budget covers.
+
 ## Read the report
 
 * Each frame retains its index, offset, byte count and hash, even on failure.
@@ -60,8 +66,11 @@ Use `--json` for the full report on stdout. Progress and summaries go to stderr.
   `request_key` uses the current converter-independent key. `artifact.key`
   uses the actual native namespace and entry spelling rules. These three
   distinct counts can differ.
-* Workers share translation and build work only for identical verified inputs
+* Workers share a whole translation outcome only for identical verified inputs
   and options, including the expected stage. They retain every occurrence.
+  With the optional library index, `summary.msl_reuse.build_attempts` counts
+  Metal builds and `summary.msl_reuse.reuses` counts successful shares.
+  `cache.compiles` still counts the distinct artifact build attempts.
   A fresh build cross-checks reflection and bindings against translation,
   decodes the exact persisted record, checks deployment and records SHA-256
   digests of MSL, library and complete cache record. A device check failure

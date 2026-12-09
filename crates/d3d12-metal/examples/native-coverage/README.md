@@ -60,6 +60,13 @@ throughout the scan. Missing libraries can still fail cache-only links.
 The single JSON report and its build counts describe only the final process.
 No disk cache or results from a previous process contribute evidence.
 
+Add `--msl-cache-mib 16` to a library or device build to reuse identical
+generated DXBC/DXIL source within that process. This extra 1–1024 MiB
+budget is shared by the workers. It defaults to off. See
+[`summary.msl_reuse`](../../../../docs/SHADER_KIT.md#reuse-identical-metal-source-during-conversion)
+for offline invocation counts. Each stage still needs its own verified
+artifact and each selected pipeline still has to link.
+
 ### Inspect source decisions
 
 Strict native coverage counts the requested compiler or device operation.

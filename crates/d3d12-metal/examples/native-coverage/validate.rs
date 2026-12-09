@@ -74,7 +74,7 @@ impl Build<'_> {
     }
 }
 
-fn strict_pipeline() -> Result<&'static ShaderPipeline, String> {
+pub(crate) fn strict_pipeline() -> Result<&'static ShaderPipeline, String> {
     let p = ShaderPipeline::global().map_err(|e| e.to_string())?;
     if p.policy() != CompilerPolicy::Native
         || p.backend() != BackendKind::InProcess
@@ -300,6 +300,7 @@ impl Validator {
     pub fn finish(self, report: &mut Report) {
         if let Some(p) = self.pipeline {
             let stats = p.stats();
+            report.summary.msl_reuse = p.msl_reuse_stats();
             report.summary.compile_attempts = stats.compiles;
             report.summary.compile_failures = stats.compile_failures;
             if stats.disk_hits != 0 || stats.disk_bytes_written != 0 {

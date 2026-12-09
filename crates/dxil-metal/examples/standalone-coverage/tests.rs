@@ -299,3 +299,82 @@ fn offline_then_fresh_tool_free_lookup() {
         .unwrap()
         .contains("precompiled shader cache miss"));
 }
+
+#[test]
+fn source_reuse_is_only_a_build_option() {
+    for args in [
+        vec!["--msl-cache-mib", "1"],
+        vec![
+            "--msl-cache-mib",
+            "1",
+            "--cache-only",
+            "a",
+            "--against",
+            "b",
+        ],
+        vec!["--metallib", "a", "--msl-cache-mib", "0"],
+        vec!["--metallib", "a", "--msl-cache-mib", "1025"],
+        vec![
+            "--metallib",
+            "a",
+            "--msl-cache-mib",
+            "2",
+            "--msl-cache-mib",
+            "2",
+        ],
+    ] {
+        assert!(Options::parse(
+            args.into_iter()
+                .chain(["dir"])
+                .map(OsString::from)
+                .collect()
+        )
+        .is_err());
+    }
+}
+
+#[test]
+#[ignore = "requires the Xcode Metal tools"]
+fn equal_msl_preserves_distinct_keys_and_exact_disk_contracts() {
+    let d = Temp::new();
+    let bytes = compute();
+    let writer = ManifestWriter::open(&d.0).unwrap();
+    for ignore in [true, false] {
+        // There is no embedded root in this shader. Change a real request
+        // option that has no effect on its generated code.
+        let opts = CompileOptions {
+            ignore_embedded_root_signature: ignore,
+            ..Default::default()
+        };
+        writer
+            .record(&CompileRequest::new(&bytes, None, &opts))
+            .unwrap();
+    }
+    drop(writer);
+    let plain = d.0.join("plain");
+    let shared = d.0.join("shared");
+    let (code, a) = execute(&d.0, &["--metallib", plain.to_str().unwrap()]).unwrap();
+    assert_eq!(code, 0, "{a}");
+    let (code, b) = execute(
+        &d.0,
+        &[
+            "--metallib",
+            shared.to_str().unwrap(),
+            "--msl-cache-mib",
+            "1",
+        ],
+    )
+    .unwrap();
+    assert_eq!(code, 0, "{b}");
+    assert!(a["summary"].get("msl_reuse").is_none());
+    assert_eq!(a["requests"], b["requests"]);
+    assert_eq!(b["cache"]["compiles"], 2);
+    let stats = &b["summary"]["msl_reuse"];
+    assert_eq!(stats["build_attempts"], 1);
+    assert_eq!(stats["reuses"], 1);
+    let x = &b["requests"][0]["artifact"];
+    let y = &b["requests"][1]["artifact"];
+    assert_ne!(x["key"], y["key"]);
+    assert_ne!(x["aw2s_sha256"], y["aw2s_sha256"]);
+    assert_eq!(x["metallib_sha256"], y["metallib_sha256"]);
+}

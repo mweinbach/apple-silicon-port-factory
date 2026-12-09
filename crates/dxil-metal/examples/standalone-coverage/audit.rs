@@ -348,6 +348,7 @@ pub fn scan(
         }
     });
     report.requests.sort_unstable_by_key(|r| r.index);
+    report.summary.msl_reuse = pipeline.and_then(ShaderPipeline::msl_reuse_stats);
     report.finish(pipeline.map(ShaderPipeline::stats));
     report
 }

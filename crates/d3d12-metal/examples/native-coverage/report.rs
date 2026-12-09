@@ -346,6 +346,8 @@ pub struct Reason {
 
 #[derive(Default, Serialize)]
 pub struct Summary {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub msl_reuse: Option<dxil_metal::cache::MslReuseStats>,
     pub frames: usize,
     pub verified_blobs: usize,
     pub compile_attempts: u64,

@@ -147,6 +147,36 @@ blocked and checks that an empty cache misses. The summary has no device,
 no reopened functions and zero linked pipelines. Without `--libraries-only`
 the script still requires real function loads and pipeline links.
 
+### Reuse identical Metal source during conversion
+
+On a shared Mac, start with `--jobs 2` and add `--msl-cache-mib 16` to the
+capture check. This allows each build process to keep up to 16 MiB of
+generated source and library storage. The limit is separate from the regular
+shader cache. Active jobs, driver allocations and index overhead also use
+memory. Omit the option to disable reuse.
+
+The native DXBC and DXIL frontends still import distinct requests and derive
+their own reflection, resource bindings and artifact keys. A build can share
+the library bytes only when the complete generated Metal source is identical
+in one resolved compiler, SDK, target and flag set. The index never reads a
+library from another build. It drops the oldest completed entries first and
+does not retain failed Metal compilations. The ordinary per-request failure
+policy still applies.
+
+In `summary.json`, compare `standalone.msl_reuse` and `pipeline_msl_reuse`.
+Each reports offline library build attempts, successful reuses, failures and
+retained bytes. The shader cache continues to count exact artifact builds.
+Device links, strict replay and the empty-cache control still run independently.
+For a controlled comparison, run the same kit twice with fresh output
+directories, identical pins, worker count and target. On the second run, add
+`--against out/d3d-check/summary.json` with the first run's summary. The check
+requires the same device, compiler namespace, target, mode and captures. It
+compares a SHA-256 digest of every ordered row in each of the four reports,
+including artifact keys, source notes, load results, expected misses and
+device links. Build counters may differ. On a mismatch it leaves the raw
+reports for diagnosis and exits without writing a successful summary.
+Use a trusted reference generated with this version of the checker.
+
 ### Check a missing fragment shader
 
 A signed player can pass every startup check and still encounter an

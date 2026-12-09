@@ -17,13 +17,15 @@ use std::{
 };
 
 const USAGE: &str = "\
-native-coverage [--metallib | --pso] [--jobs N] [--validate-recipe KEY]... [--mixed-fingerprint] [--require-all] [--deny-source-notes] [--json] MANIFEST
+native-coverage [--metallib | --pso] [--jobs N] [--msl-cache-mib N] [--validate-recipe KEY]... [--mixed-fingerprint] [--require-all] [--deny-source-notes] [--json] MANIFEST
 
 Read a records.p2m file or its directory and verify every referenced blob.
 By default translate original stages to MSL. --metallib builds strict native
 libraries. --pso also links through the local Metal renderer. Neither dispatches.
 --jobs N allows 1 to 64 concurrent DXBC/DXIL library groups (default 1).
 Translation scans and device links remain serial.
+--msl-cache-mib N shares identical generated DXBC/DXIL MSL during a build
+(1 to 1024 MiB, off by default). Each recipe still needs its own checks.
 --validate-recipe limits these builds to exact portable_recipe_key values.
 All inputs are still checked and translated. Every named recipe must pass.
 --mixed-fingerprint additionally identifies the unfiltered prefer-native build
@@ -119,6 +121,7 @@ pub fn run_with(args: Vec<OsString>, mut output: impl Write) -> Result<u8, Strin
         (Phase::Translate, false, false, false);
     let mut manifest = None;
     let mut jobs = None;
+    let mut msl_cache_mib = None;
     let mut deny_source_notes = false;
     let mut build_recipes = BTreeSet::new();
     let mut it = args.iter();
@@ -132,6 +135,16 @@ pub fn run_with(args: Vec<OsString>, mut output: impl Write) -> Result<u8, Strin
             Some("--require-all") => require_all = true,
             Some("--deny-source-notes") => deny_source_notes = true,
             Some("--mixed-fingerprint") => mixed = true,
+            Some("--msl-cache-mib") if msl_cache_mib.is_none() => {
+                let mib = it
+                    .next()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .filter(|n| (1..=1024).contains(n))
+                    .ok_or("--msl-cache-mib needs an integer from 1 to 1024")?;
+                msl_cache_mib = Some(mib);
+            }
             Some("--jobs") => {
                 if jobs.is_some() {
                     return Err("duplicate --jobs".into());
@@ -160,6 +173,9 @@ pub fn run_with(args: Vec<OsString>, mut output: impl Write) -> Result<u8, Strin
         }
     }
     let mut dir = manifest.ok_or(USAGE)?;
+    if requested == Phase::Translate && msl_cache_mib.is_some() {
+        return Err("--msl-cache-mib requires --metallib or --pso".into());
+    }
     if !build_recipes.is_empty() && requested == Phase::Translate {
         return Err("--validate-recipe requires --metallib or --pso".into());
     }
@@ -184,6 +200,11 @@ pub fn run_with(args: Vec<OsString>, mut output: impl Write) -> Result<u8, Strin
         if !input.frames.contains_key(key) {
             return Err(format!("no verified record with portable_recipe_key {key}"));
         }
+    }
+    if let Some(mib) = msl_cache_mib {
+        crate::validate::strict_pipeline()?
+            .enable_msl_reuse(mib)
+            .map_err(|e| e.to_string())?;
     }
     let Ok(report) = inspect(
         input,

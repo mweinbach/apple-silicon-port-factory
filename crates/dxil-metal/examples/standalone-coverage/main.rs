@@ -21,11 +21,12 @@ use std::{
 
 const USAGE: &str = "\
 standalone-coverage [--json] [--expect-sha256 HEX] [--jobs N]
-    [--metallib NEW_CACHE | --cache-only CACHE --against BUILD.json] [--load] MANIFEST
+    [--metallib NEW_CACHE [--msl-cache-mib N] | --cache-only CACHE --against BUILD.json] [--load] MANIFEST
 
 Read the directory containing records.aw2m or the file itself. Translate each
 original DXIL or SM4/5 request. --metallib additionally builds and checks exact
-native libraries. --load asks the local Metal device to open each library and
+native libraries. --msl-cache-mib N shares identical generated MSL within a
+strict build (1 to 1024 MiB, off by default). --load asks the local Metal device to open each library and
 check the exported function. --cache-only verifies every disk lookup against a prior build
 report without translating or discovering tools. Use PORT_SHADER_FINGERPRINT
 when several native namespaces exist. One worker by default. No PSO or draw.
@@ -38,6 +39,7 @@ struct Options {
     against: Option<PathBuf>,
     expected: Option<String>,
     jobs: usize,
+    msl_cache_mib: Option<u32>,
     json: bool,
     load: bool,
 }
@@ -48,6 +50,7 @@ impl Options {
         let (mut dir, mut cache, mut against, mut expected, mut jobs) =
             (None, None, None, None, None);
         let mut phase = Phase::Translate;
+        let mut msl_cache_mib = None;
         let mut json = false;
         let mut load = false;
         while let Some(arg) = it.next() {
@@ -59,6 +62,16 @@ impl Options {
             match arg.to_str() {
                 Some("--json") => json = true,
                 Some("--load") => load = true,
+                Some("--msl-cache-mib") if msl_cache_mib.is_none() => {
+                    msl_cache_mib = Some(
+                        value()?
+                            .to_str()
+                            .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+                            .and_then(|s| s.parse::<u32>().ok())
+                            .filter(|n| (1..=1024).contains(n))
+                            .ok_or("--msl-cache-mib needs an integer from 1 to 1024")?,
+                    );
+                }
                 Some("--jobs") if jobs.is_none() => {
                     jobs = Some(
                         value()?
@@ -93,6 +106,9 @@ impl Options {
         if against.is_some() != (phase == Phase::CacheOnly) {
             return Err("--cache-only and --against must be used together".into());
         }
+        if msl_cache_mib.is_some() && phase != Phase::Metallib {
+            return Err("--msl-cache-mib requires --metallib".into());
+        }
         if load && phase == Phase::Translate {
             return Err("--load requires --metallib or --cache-only".into());
         }
@@ -110,6 +126,7 @@ impl Options {
             against,
             expected,
             jobs: jobs.unwrap_or(1),
+            msl_cache_mib,
             json,
             load,
         })
@@ -127,6 +144,9 @@ impl Options {
                     "use a fresh build directory, namespace already exists at {}",
                     ns.display()
                 ));
+            }
+            if let Some(mib) = self.msl_cache_mib {
+                p.enable_msl_reuse(mib).map_err(|e| e.to_string())?;
             }
             return Ok(Some(p));
         }

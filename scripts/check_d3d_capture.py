@@ -18,6 +18,37 @@ def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def rows_sha256(rows):
+    """Hash ordered report rows without another full copy of the inventory."""
+    digest = hashlib.sha256()
+    for row in rows:
+        digest.update(json.dumps(
+            row, sort_keys=True, separators=(",", ":"), allow_nan=False
+        ).encode("ascii"))
+        digest.update(b"\n")
+    return digest.hexdigest()
+
+
+def compare_outputs(reference, actual):
+    """Compare each completed phase before starting more work."""
+    if reference is None:
+        return
+    for key, value in actual.items():
+        if key == "rows_sha256":
+            previous = reference.get(key)
+            require(isinstance(previous, dict), "reference has no report row hashes")
+            for phase, digest in value.items():
+                require(
+                    previous.get(phase) == digest,
+                    f"capture comparison failed for {phase}. Compare the two {phase}.json files",
+                )
+        else:
+            require(
+                key in reference and reference[key] == value,
+                f"capture comparison needs the same {key}",
+            )
+
+
 def run(out, name, command, env, expected=0):
     report = out / f"{name}.json"
     log = out / f"{name}.log"
@@ -33,7 +64,7 @@ def run(out, name, command, env, expected=0):
     return json.loads(report.read_bytes())
 
 
-def check(args):
+def check(args, reference=None):
     kit, requests, recipes, out = (
         p.resolve() for p in (args.kit, args.requests, args.recipes, args.out)
     )
@@ -45,6 +76,10 @@ def check(args):
         require(
             not expected or actual == expected.lower(), f"unexpected SHA-256 for {file}"
         )
+    compare_outputs(reference, dict(
+        requests_sha256=pins[0], recipes_sha256=pins[1],
+        target=args.target, libraries_only=args.libraries_only,
+    ))
     out.mkdir(parents=True)
     cache = out / "libraries"
     empty = out / "empty"
@@ -79,6 +114,9 @@ def check(args):
         PORT_PSO_CACHE=str(out / "pso"),
     )
     jobs = ["--jobs", str(args.jobs)]
+    reuse = (
+        ["--msl-cache-mib", str(args.msl_cache_mib)] if args.msl_cache_mib else []
+    )
     device_check = not args.libraries_only
     stage = [
         kit / "standalone-coverage",
@@ -88,12 +126,20 @@ def check(args):
         "--expect-sha256",
         pins[0],
     ]
-    built = run(out, "build", [*stage, "--metallib", cache, requests], env)
+    built = run(out, "build", [*stage, "--metallib", cache, *reuse, requests], env)
     count = built["summary"]["records"]
     require(
-        count and built["complete"] and built["records_sha256"] == pins[0],
+        count
+        and built["complete"]
+        and built["records_sha256"] == pins[0]
+        and len(built["requests"]) == count,
         "incomplete stage build",
     )
+
+    # Keep the complete reports on disk. Holding all request
+    # arrays here would overlap four full inventories and the next worker.
+    hashes = {"build": rows_sha256(built.pop("requests"))}
+    compare_outputs(reference, dict(native_compiler=built["namespace"], rows_sha256=hashes))
 
     # Use the original requests to derive the real player keys. The fresh
     # process must get the executable bytes from the read-only library cache.
@@ -127,6 +173,7 @@ def check(args):
     functions = opened["summary"]["requests_by_loaded_function"]
     require(
         opened["complete"]
+        and len(opened["requests"]) == count
         and opened["cache"]["disk_hits"] == count
         and opened["target"] == built["target"]
         and opened["device"] == built["device"]
@@ -135,11 +182,13 @@ def check(args):
         and functions == built["summary"]["requests_by_loaded_function"],
         "incomplete standalone replay",
     )
+    hashes["replay"] = rows_sha256(opened.pop("requests"))
     missed = run(
         out, "missing", [*replay, out / "missing", requests], player, expected=4
     )
     require(
         not missed["errors"]
+        and len(missed["requests"]) == count
         and not missed["cache"]["disk_hits"]
         and missed["summary"]["losses"] == {"cache_only": count}
         and all(
@@ -148,9 +197,11 @@ def check(args):
         ),
         "the empty-cache control did not miss every original request",
     )
+    hashes["missing"] = rows_sha256(missed.pop("requests"))
     for result in (opened, missed):
         require(
-            not any(
+            "msl_reuse" not in result["summary"]
+            and not any(
                 result["cache"][k]
                 for k in (
                     "compiles",
@@ -162,11 +213,12 @@ def check(args):
             "unexpected work in the isolated player",
         )
 
+    compare_outputs(reference, dict(rows_sha256=hashes))
     mode = "pso" if device_check else "metallib"
     pipelines = run(
         out,
         "pipelines",
-        [kit / "native-coverage", "--json", f"--{mode}", "--require-all", *jobs, recipes],
+        [kit / "native-coverage", "--json", f"--{mode}", "--require-all", *jobs, *reuse, recipes],
         env,
     )
     counts = pipelines["summary"]["totals"]
@@ -175,11 +227,32 @@ def check(args):
         and pipelines["coverage_complete"]
         and pipelines["requested"] == ("link" if device_check else "metallib")
         and bool(pipelines["device"]) == device_check
-        and counts["metallibs"] == counts["recipes"] > 0
+        and counts["metallibs"] == counts["recipes"] == len(pipelines["recipes"]) > 0
         and counts["linked_psos"] == (counts["recipes"] if device_check else 0)
         and pipelines["native_compiler"] == built["namespace"],
         "incomplete native pipeline checks",
     )
+    if reuse:
+        for report, artifacts in (
+            (built, built["cache"]["compiles"]),
+            (pipelines, pipelines["summary"]["compile_attempts"]),
+        ):
+            stats = report["summary"]["msl_reuse"]
+            require(
+                stats["limit_bytes"] == args.msl_cache_mib << 20
+                and 0 <= stats["resident_bytes"] <= stats["limit_bytes"]
+                and not stats["build_failures"]
+                and not stats["shared_failures"]
+                and stats["build_attempts"] + stats["reuses"] <= artifacts,
+                "unexpected Metal library reuse counters",
+            )
+        require(
+            built["summary"]["msl_reuse"]["build_attempts"]
+            + built["summary"]["msl_reuse"]["reuses"]
+            == built["cache"]["compiles"],
+            "standalone builds were not accounted for",
+        )
+    hashes["pipelines"] = rows_sha256(pipelines.pop("recipes"))
     require([sha(p) for p in inputs] == pins, "a capture changed during the run")
     return dict(
         target=args.target,
@@ -188,11 +261,13 @@ def check(args):
         native_compiler=built["namespace"],
         requests_sha256=pins[0],
         recipes_sha256=pins[1],
+        rows_sha256=hashes,
         standalone=built["summary"],
         reopened_functions=functions,
         replay=opened["cache"],
         empty_cache_misses=count,
         pipelines=counts,
+        **({"pipeline_msl_reuse": pipelines["summary"]["msl_reuse"]} if reuse else {}),
     )
 
 
@@ -202,6 +277,10 @@ def main():
     parser.add_argument("requests", type=Path, help="directory containing records.aw2m")
     parser.add_argument("recipes", type=Path, help="directory containing records.p2m")
     parser.add_argument("out", type=Path, help="new private output directory")
+    parser.add_argument(
+        "--against", type=Path, metavar="SUMMARY",
+        help="require the same compiler, target, device, captures and all report rows as this prior summary.json",
+    )
     parser.add_argument("--requests-sha256")
     parser.add_argument("--recipes-sha256")
     parser.add_argument("--target", default="macos-27.0")
@@ -210,11 +289,25 @@ def main():
         action="store_true",
         help="build libraries and repeat disk lookups without device loads or links (for example, with --target ios-26.0)",
     )
+    parser.add_argument(
+        "--msl-cache-mib", type=int,
+        help="share identical DXBC/DXIL Metal libraries per build process (1–1024 MiB)",
+    )
     parser.add_argument("--jobs", type=int, default=1)
     args = parser.parse_args()
+    if args.msl_cache_mib is not None and not 1 <= args.msl_cache_mib <= 1024:
+        parser.error("--msl-cache-mib must be between 1 and 1024")
     if not 1 <= args.jobs <= 64:
         parser.error("--jobs must be between 1 and 64")
-    summary = json.dumps(check(args), indent=2)
+    reference = None
+    if args.against is not None:
+        reference = json.loads(args.against.read_bytes())
+        require(isinstance(reference, dict), "expected a capture summary object")
+        require(isinstance(reference.get("rows_sha256"), dict),
+                "reference has no report row hashes")
+    result = check(args, reference)
+    compare_outputs(reference, dict(device=result["device"], rows_sha256=result["rows_sha256"]))
+    summary = json.dumps(result, indent=2)
     (args.out / "summary.json").write_text(summary + "\n")
     print(summary)
 

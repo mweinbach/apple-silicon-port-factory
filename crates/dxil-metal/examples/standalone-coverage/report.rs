@@ -221,6 +221,8 @@ pub struct Report {
 
 #[derive(Default, Serialize)]
 pub struct Summary {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub msl_reuse: Option<dxil_metal::cache::MslReuseStats>,
     records: usize,
     distinct_recorded_keys: usize,
     distinct_request_keys: usize,
