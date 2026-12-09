@@ -558,6 +558,27 @@ pub fn cmd_app_audit(args: &[String]) -> Result<i32> {
 }
 
 pub fn cmd_precompile_shaders(args: &[String]) -> Result<i32> {
+    const USAGE: &str = "usage: port-factory precompile-shaders <FILE_OR_DIR...> [--cache DIR] [--limit N] [--jobs N] [--strict] [--native-target TARGET] [--json]";
+    // A help request must never turn a failing conversion into a successful survey.
+    if args.iter().all(|s| matches!(s.as_str(), "-h" | "--help" | "--json")) {
+        let help = concat!(
+            "port-factory precompile-shaders <FILE_OR_DIR...> [options]\n\n",
+            "Discover offline shader entries and build or reopen Metal libraries.\n",
+            "  --cache DIR             Use a dedicated library cache\n",
+            "  --jobs N                Limit concurrent workers to a positive count\n",
+            "  --limit N               Select at most N entries and report omissions\n",
+            "  --strict                Return exit code 4 for an empty or incomplete inventory\n",
+            "  --native-target TARGET  Use native compilation and verify one Apple deployment\n",
+            "                          target for every library, including cache hits. Implies --strict.\n",
+            "                          Examples include macos-27.0, ios-26.0 and ios-simulator-26.0.\n",
+            "  --json                  Emit a machine-readable report\n\n",
+            "Use strict mode to include loose Direct3D 8 and 9 vertex and pixel tokens.\n",
+            "A successful inventory covers the selected libraries. Check linked pipelines and output separately.",
+        );
+        if let Some(code) = super::shader::help(args, "precompile-shaders", help) {
+            return Ok(code);
+        }
+    }
     let mut paths = Vec::new();
     let mut cache_dir = None;
     let mut options = PrecompileOptions::default();
@@ -593,9 +614,7 @@ pub fn cmd_precompile_shaders(args: &[String]) -> Result<i32> {
         }
     }
     if paths.is_empty() {
-        return Err(usage_err(
-            "usage: port-factory precompile-shaders <FILE_OR_DIR...> [--cache DIR] [--limit N] [--jobs N] [--strict] [--native-target TARGET] [--json]",
-        ));
+        return Err(usage_err(USAGE));
     }
     let summary = precompile_shaders_with_options(&paths, cache_dir, options)?;
     let failed = options.strict && !summary.complete();

@@ -149,6 +149,21 @@ fn metadata(v: &Value) -> &Value {
 }
 
 #[test]
+fn precompile_help_is_available_without_tools_or_a_scan() {
+    let k = Kit::new();
+    for flag in ["--help", "-h"] {
+        let value = k.run("precompile-shaders", &[flag], 0);
+        let usage = text(field(&value, "data"), "help");
+        for word in ["--native-target", "--jobs", "--strict", "ios-simulator-26.0"] {
+            assert!(usage.contains(word), "{usage}");
+        }
+    }
+    k.run("precompile-shaders", &["missing.dxil", "--strict", "--help"], 2);
+    k.run("precompile-shaders", &[], 2);
+    assert!(!k.dir.join("cache").exists());
+}
+
+#[test]
 fn strict_token_streams_keep_instruction_boundaries_and_stage_identity() {
     let k = Kit::new();
     k.put("pixel.pso", sm1());
