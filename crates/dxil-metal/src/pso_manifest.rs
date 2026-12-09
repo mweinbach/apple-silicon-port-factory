@@ -753,10 +753,33 @@ pub fn blob_path(dir: &Path, hash: u128) -> PathBuf {
 /// Reads a regular file located at `base_dir.join(rel)` without following symlinks in either
 /// intermediate relative subdirectories under `base_dir` or the leaf file itself.
 pub(crate) fn read_regular_file_nofollow(base_dir: &Path, rel: &Path) -> std::io::Result<Vec<u8>> {
-    use std::io::{Error, ErrorKind, Read};
+    use std::io::Read;
+    let mut file = open_regular_file_nofollow(base_dir, rel)?;
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+/// Open the checked file so importers can bound reads and hash the same
+/// bytes they parse. The caller supplies a trusted base directory.
+pub(crate) fn open_regular_file_nofollow(
+    base_dir: &Path,
+    rel: &Path,
+) -> std::io::Result<std::fs::File> {
+    use std::io::{Error, ErrorKind};
+    use std::path::Component;
 
     let mut cur = base_dir.to_path_buf();
     let comps: Vec<_> = rel.components().collect();
+    if comps
+        .iter()
+        .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
+    {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "path leaves the manifest root",
+        ));
+    }
     if comps.is_empty() {
         return Err(Error::new(ErrorKind::InvalidInput, "empty relative path"));
     }
@@ -784,20 +807,21 @@ pub(crate) fn read_regular_file_nofollow(base_dir: &Path, rel: &Path) -> std::io
     #[cfg(target_vendor = "apple")]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        // Darwin `<sys/fcntl.h>` `O_NOFOLLOW`: kernel-enforced refusal on leaf symlink race.
+        // Darwin <sys/fcntl.h>. Reject leaf symlinks in open itself.
+        // If a FIFO replaces the file between stat and open, do not
+        // block waiting for a writer before the type check below.
         const DARWIN_O_NOFOLLOW: i32 = 0x0100;
-        opts.custom_flags(DARWIN_O_NOFOLLOW);
+        const DARWIN_O_NONBLOCK: i32 = 0x0004;
+        opts.custom_flags(DARWIN_O_NOFOLLOW | DARWIN_O_NONBLOCK);
     }
-    let mut file = opts.open(&cur)?;
+    let file = opts.open(&cur)?;
     if !file.metadata()?.is_file() {
         return Err(Error::new(
             ErrorKind::PermissionDenied,
             format!("refusing to read non-regular file {}", cur.display()),
         ));
     }
-    let mut buf = Vec::new();
-    file.read_to_end(&mut buf)?;
-    Ok(buf)
+    Ok(file)
 }
 
 /// Atomically writes `bytes` to `path` if it does not already exist.
@@ -1123,6 +1147,23 @@ pub fn export_portable_manifests(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checked_open_keeps_manifest_reads_relative() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let manifest = Path::new("Cargo.toml");
+        let good = open_regular_file_nofollow(root, manifest).unwrap();
+        assert!(good.metadata().unwrap().len() > 0);
+        let absolute = root.join(manifest);
+        for path in [
+            absolute.as_path(),
+            Path::new("src/../Cargo.toml"),
+            Path::new(""),
+            Path::new("src"),
+        ] {
+            assert!(open_regular_file_nofollow(root, path).is_err(), "{path:?}");
+        }
+    }
 
     fn sample_recipes() -> Vec<PsoRecipe> {
         let layout = vec![InputElement {
