@@ -4,7 +4,7 @@
 use super::{IosBundleOptions, IosTarget};
 use crate::{
     bundle_common::{build_host_port_runner, copy_portable_shader_cache, TempDirGuard},
-    pso_prewarm::{check_package_target, package_policy, parse_runner_prewarm_json, IsolatedBuild},
+    pso_prewarm::{check_package_target, checked_runner_prewarm_json, package_policy, IsolatedBuild},
 };
 use anyhow::{bail, ensure, Context, Result};
 use dxil_metal::{
@@ -296,7 +296,7 @@ fn cross_compile(opts: &IosBundleOptions, game: &Path, root: &Path) -> Result<Bu
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
-        parse_runner_prewarm_json(&String::from_utf8_lossy(&output.stdout))
+        checked_runner_prewarm_json(&String::from_utf8_lossy(&output.stdout), namespace.is_some())
             .context("missing iOS shader replay report")
     };
     let warm = run(None)?;

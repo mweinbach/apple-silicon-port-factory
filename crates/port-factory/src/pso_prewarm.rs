@@ -24,7 +24,11 @@ use crate::bundle_common::{find_or_build_host_port_runner, find_or_build_release
 use crate::json_output::{exit_codes, JsonObj, JsonValue};
 use crate::vfs::WinFs;
 
+mod report;
 pub mod sm13;
+
+pub(crate) use report::checked_runner_prewarm_json;
+pub use report::parse_runner_prewarm_json;
 
 /// Options for [`run_pso_prewarm`].
 #[derive(Debug, Clone)]
@@ -690,100 +694,6 @@ pub fn ensure_zero_mtl4a_in_dir(dir: &Path) -> usize {
     removed
 }
 
-/// Lightweight JSON field extractors for the structured envelope emitted by
-/// `port-runner --prewarm-shaders --json` (zero `serde` dependency).
-fn extract_json_str(json: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    let idx = json.find(&needle)?;
-    let rest = &json[idx + needle.len()..];
-    let colon = rest.find(':')?;
-    let after = rest[colon + 1..].trim_start();
-    if after.starts_with("null") {
-        return None;
-    }
-    let after = after.strip_prefix('"')?;
-    let mut out = String::new();
-    let mut chars = after.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' => return Some(out),
-            '\\' => match chars.next()? {
-                '"' => out.push('"'),
-                '\\' => out.push('\\'),
-                'n' => out.push('\n'),
-                'r' => out.push('\r'),
-                't' => out.push('\t'),
-                other => out.push(other),
-            },
-            other => out.push(other),
-        }
-    }
-    None
-}
-
-fn extract_json_u64(json: &str, key: &str) -> Option<u64> {
-    let needle = format!("\"{key}\"");
-    let idx = json.find(&needle)?;
-    let rest = &json[idx + needle.len()..];
-    let colon = rest.find(':')?;
-    let after = rest[colon + 1..].trim_start();
-    let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
-    digits.parse().ok()
-}
-
-fn extract_json_bool(json: &str, key: &str) -> Option<bool> {
-    let needle = format!("\"{key}\"");
-    let idx = json.find(&needle)?;
-    let rest = &json[idx + needle.len()..];
-    let colon = rest.find(':')?;
-    let after = rest[colon + 1..].trim_start();
-    if after.starts_with("true") {
-        Some(true)
-    } else if after.starts_with("false") {
-        Some(false)
-    } else {
-        None
-    }
-}
-
-fn extract_json_object<'a>(json: &'a str, key: &str) -> Option<&'a str> {
-    let needle = format!("\"{key}\"");
-    let idx = json.find(&needle)?;
-    let rest = &json[idx + needle.len()..];
-    let colon = rest.find(':')?;
-    let after = rest[colon + 1..].trim_start();
-    if !after.starts_with('{') {
-        return None;
-    }
-    let mut depth = 0usize;
-    let mut in_str = false;
-    let mut esc = false;
-    for (i, ch) in after.char_indices() {
-        if in_str {
-            if esc {
-                esc = false;
-            } else if ch == '\\' {
-                esc = true;
-            } else if ch == '"' {
-                in_str = false;
-            }
-            continue;
-        }
-        match ch {
-            '"' => in_str = true,
-            '{' => depth += 1,
-            '}' => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return Some(&after[..=i]);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
 pub fn msl_reuse_summary(stats: MslReuseStats) -> String {
     format!(
         "Metal library builds {} ({} failed), {} reuses, {} shared errors, {}/{} bytes retained",
@@ -804,77 +714,6 @@ pub fn msl_reuse_json(stats: MslReuseStats) -> JsonValue {
         .u64("reuses", stats.reuses)
         .u64("shared_failures", stats.shared_failures)
         .build()
-}
-
-pub fn parse_runner_prewarm_json(stdout: &str) -> Option<RunnerPrewarmStats> {
-    let data = extract_json_object(stdout, "data").unwrap_or(stdout);
-    let device_identity = extract_json_str(data, "device_identity")?;
-    let mut st = RunnerPrewarmStats {
-        device_identity,
-        shader_namespace: extract_json_str(data, "shader_namespace").unwrap_or_default(),
-        shader_compiler: extract_json_str(data, "shader_compiler").unwrap_or_default(),
-        shader_backend: extract_json_str(data, "shader_backend").unwrap_or_default(),
-        was_cold_device: extract_json_bool(data, "was_cold_device").unwrap_or(false),
-        manifests_processed: extract_json_u64(data, "manifests_processed").unwrap_or(0) as usize,
-        tier1_total: extract_json_u64(data, "tier1_total").unwrap_or(0) as usize,
-        tier1_compiled: extract_json_u64(data, "tier1_compiled").unwrap_or(0) as usize,
-        tier1_failed: extract_json_u64(data, "tier1_failed").unwrap_or(0) as usize,
-        tier1_cache_hits: extract_json_u64(data, "tier1_cache_hits").unwrap_or(0) as usize,
-        tier1_new_compiles: extract_json_u64(data, "tier1_new_compiles").unwrap_or(0) as usize,
-        tier1_stage_reuses: extract_json_u64(data, "tier1_stage_reuses").unwrap_or(0) as usize,
-        tier1_native_probes: extract_json_u64(data, "tier1_native_probes").unwrap_or(0) as usize,
-        tier1_native_probe_hits: extract_json_u64(data, "tier1_native_probe_hits").unwrap_or(0) as usize,
-        utility_pipelines: extract_json_u64(data, "utility_pipelines").unwrap_or(0) as usize,
-        pso_total: extract_json_u64(data, "pso_total").unwrap_or(0) as usize,
-        pso_compiled: extract_json_u64(data, "pso_compiled").unwrap_or(0) as usize,
-        pso_failed: extract_json_u64(data, "pso_failed").unwrap_or(0) as usize,
-        pso_archive_hits: extract_json_u64(data, "pso_archive_hits").unwrap_or(0) as usize,
-        pso_memory_hits: extract_json_u64(data, "pso_memory_hits").unwrap_or(0) as usize,
-        pso_new_compiles: extract_json_u64(data, "pso_new_compiles").unwrap_or(0) as usize,
-        archive_written: extract_json_str(data, "archive_written").map(PathBuf::from),
-        elapsed_ms: extract_json_u64(data, "elapsed_ms").unwrap_or(0),
-        ..Default::default()
-    };
-    if data.contains(r#""msl_reuse""#) {
-        let msl = extract_json_object(data, "msl_reuse")?;
-        let stats = MslReuseStats {
-            limit_bytes: extract_json_u64(msl, "limit_bytes")?,
-            resident_bytes: extract_json_u64(msl, "resident_bytes")?,
-            entries: usize::try_from(extract_json_u64(msl, "entries")?).ok()?,
-            build_attempts: extract_json_u64(msl, "build_attempts")?,
-            build_failures: extract_json_u64(msl, "build_failures")?,
-            reuses: extract_json_u64(msl, "reuses")?,
-            shared_failures: extract_json_u64(msl, "shared_failures")?,
-        };
-        let completed = stats.build_attempts.checked_sub(stats.build_failures)?;
-        if !((1u64 << 20)..=(1u64 << 30)).contains(&stats.limit_bytes)
-            || stats.limit_bytes % (1 << 20) != 0
-            || stats.resident_bytes > stats.limit_bytes
-            || stats.entries as u64 > completed
-            || (stats.entries == 0) != (stats.resident_bytes == 0)
-        {
-            return None;
-        }
-        st.msl_reuse = Some(stats);
-    }
-    if let Some(ver) = extract_json_object(data, "verify") {
-        st.verify_ran = true;
-        st.verify_passed = extract_json_bool(ver, "passed").unwrap_or(false);
-        st.verify_archives_loaded = extract_json_u64(ver, "archives_loaded").unwrap_or(0) as usize;
-        st.verify_indexed_keys = extract_json_u64(ver, "indexed_keys").unwrap_or(0) as usize;
-        st.verify_pso_total = extract_json_u64(ver, "pso_total").unwrap_or(0) as usize;
-        st.verify_pso_hits = extract_json_u64(ver, "pso_hits").unwrap_or(0) as usize;
-        st.verify_pso_misses = extract_json_u64(ver, "pso_misses").unwrap_or(0) as usize;
-        st.verify_archive_hits = extract_json_u64(ver, "archive_hits").unwrap_or(0);
-        st.verify_memory_hits = extract_json_u64(ver, "memory_hits").unwrap_or(0);
-        st.verify_compiles = extract_json_u64(ver, "compiles").unwrap_or(0);
-        st.verify_tier1_total = extract_json_u64(ver, "tier1_total").unwrap_or(0) as usize;
-        st.verify_tier1_hits = extract_json_u64(ver, "tier1_hits").unwrap_or(0) as usize;
-        st.verify_tier1_misses = extract_json_u64(ver, "tier1_misses").unwrap_or(0) as usize;
-        st.verify_tier1_compiles = extract_json_u64(ver, "tier1_compiles").unwrap_or(0);
-        st.verify_elapsed_ms = extract_json_u64(ver, "elapsed_ms").unwrap_or(0);
-    }
-    Some(st)
 }
 
 /// Runs the generic offline PSO manifest inspection, export, `MTL4Archive` prewarming, and
@@ -1291,7 +1130,16 @@ pub(crate) fn run_pso_prewarm_with_build(
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     report.runner_exit_code = out.status.code().unwrap_or(1);
-    report.runner = parse_runner_prewarm_json(&stdout);
+    report.runner = if out.status.success() && (build.is_some() || replay.is_some()) {
+        Some(checked_runner_prewarm_json(&stdout, opts.verify_only)
+            .context("incomplete package prewarm report")?)
+    } else {
+        parse_runner_prewarm_json(&stdout)
+    };
+    ensure!(
+        !out.status.success() || report.runner.is_some(),
+        "successful port-runner prewarm returned no valid report"
+    );
     if let Some(bundle) = replay.filter(|_| out.status.success()) {
         let stats = report
             .runner
@@ -1360,7 +1208,12 @@ pub(crate) fn run_pso_prewarm_with_build(
         if !v_out.status.success() && !v_stderr.is_empty() {
             eprintln!("{}", v_stderr.trim());
         }
-        if let Some(v_stats) = parse_runner_prewarm_json(&v_stdout) {
+        let verified = if strict {
+            checked_runner_prewarm_json(&v_stdout, true)
+        } else {
+            parse_runner_prewarm_json(&v_stdout)
+        };
+        if let Some(v_stats) = verified {
             if let Some(ref mut main_stats) = report.runner {
                 ensure!(
                     !strict

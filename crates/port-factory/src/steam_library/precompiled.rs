@@ -10,7 +10,7 @@ use super::shader_kit::BuildTools;
 use crate::bundle_common::TempDirGuard;
 use crate::pso_prewarm::{
     check_package_target, default_pso_cache_root, discover_per_game_pso_manifest,
-    discover_per_game_shader_manifest, package_policy, parse_runner_prewarm_json,
+    checked_runner_prewarm_json, discover_per_game_shader_manifest, package_policy,
     run_pso_prewarm_with_build, ConverterTools, IsolatedBuild, PsoPrewarmOptions,
     RunnerPrewarmStats,
 };
@@ -69,8 +69,8 @@ pub(super) fn verify_launch(launcher: &Path, recipes: usize, has_archives: bool)
             "signed launcher {mode} failed ({}): {stdout}\n{stderr}",
             out.status
         );
-        let stats =
-            parse_runner_prewarm_json(&stdout).context("missing signed launcher replay report")?;
+        let stats = checked_runner_prewarm_json(&stdout, mode == "--verify-pso-cache")
+            .context("missing signed launcher replay report")?;
         ensure!(
             stats.shader_namespace == bundle.namespace
                 && stats.shader_compiler == bundle.policy().as_str()
@@ -200,7 +200,7 @@ fn compile_native(
         .arg("--pso-manifest")
         .arg(bundle.root.join(RECIPES))
         .args(["--prewarm-shaders", "--json"]);
-    let stats = parse_runner_prewarm_json(&tool(&mut capture)?)
+    let stats = checked_runner_prewarm_json(&tool(&mut capture)?, false)
         .context("missing descriptor capture report")?;
     ensure!(
         stats.shader_namespace == bundle.namespace
