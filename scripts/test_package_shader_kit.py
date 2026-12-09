@@ -105,6 +105,7 @@ class ShaderKitPackage(unittest.TestCase):
             self.assertIn("docs/SHADER_READINESS.md", data)
             self.assertIn("scripts/check_dispatches.py", data)
             self.assertNotIn("scripts/check_precompiled_app.sh", data)
+            self.assertNotIn("scripts/repeat_dispatches.py", data)
             self.assertNotIn("crates/port-loader/tests/d3d12/triangle_compute.c", data)
             for name, file in data.items():
                 self.assertEqual(pins[name], hashlib.sha256(file.read_bytes()).hexdigest())
@@ -137,6 +138,19 @@ class ShaderKitPackage(unittest.TestCase):
                 with self.subTest(name=file.name):
                     subprocess.run([sys.executable, "-B", "-E", "-s", file, "--help"],
                                    cwd=scratch, stdout=subprocess.DEVNULL, check=True, timeout=30)
+
+    def test_full_kit_can_repeat_dispatches_without_the_checkout(self):
+        with tempfile.TemporaryDirectory() as d:
+            scripts = Path(d) / "scripts"
+            scripts.mkdir()
+            for name in kit.SUPPORT:
+                if name.startswith("scripts/") and name.endswith(".py"):
+                    (Path(d) / name).write_bytes((kit.ROOT / name).read_bytes())
+            result = subprocess.run(
+                [sys.executable, "-B", "-E", "-s", "scripts/repeat_dispatches.py", "--help"],
+                cwd=d, stdout=subprocess.PIPE, check=True, timeout=30,
+            )
+            self.assertIn(b"--validated-runs", result.stdout)
 
     def test_existing_output_is_untouched(self):
         with tempfile.TemporaryDirectory() as d:

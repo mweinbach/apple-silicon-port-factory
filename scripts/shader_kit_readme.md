@@ -52,6 +52,15 @@ For a guarded texture refusal, add `--omitted-texture` to locate a rejected
 register in an explicit capture gap. The error remains a failure with exit 1.
 A retained slot or unrelated error returns 2.
 
+To check for differences between repeated executions, use a new output
+directory and the same kit, libraries and original captures as the batch.
+This runs each kernel four times, then three times under validation. The
+command processes one capture at a time and keeps strict failures visible.
+
+```sh
+python3 scripts/repeat_dispatches.py bin "$batch" "$repeats" "$captures"/*.pfd
+```
+
 When included, `bin/moltenvk/capture` and `bin/moltenvk/sealed` contain the
 Vulkan command and presentation drivers and their notices. Preserve the
 distinction between preparing guest shaders and creating pipelines on a
