@@ -13,7 +13,7 @@ MARKER = b"dispatch replay: verified Metal shader validation on compute pipeline
 def comparison():
     return {
         "resources": [{
-            "id": 0, "bytes": 4, "changed_in_capture": 2, "mismatches": 0,
+            "id": 0, "actual_hash": "a" * 32, "bytes": 4, "changed_in_capture": 2, "mismatches": 0,
             "first": None, "mismatches_at_unchanged_bytes": 0,
             "capture_extent": {"start": 1, "end": 4, "runs": 2},
             "mismatch_extent": None,
@@ -65,7 +65,7 @@ class DispatchReport(unittest.TestCase):
 
     def test_bad_byte_accounting_cannot_qualify(self):
         for key, value in (
-            ("id", False), ("bytes", -1), ("changed_in_capture", 5),
+            ("id", False), ("actual_hash", "z" * 32), ("bytes", -1), ("changed_in_capture", 5),
             ("first", {"offset": 0, "expected": 0, "actual": 1}),
             ("capture_extent", {"start": 0, "end": 2, "runs": 2}),
             ("capture_extent", {"start": 0, "end": 4, "runs": 1}),

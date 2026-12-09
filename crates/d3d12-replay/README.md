@@ -190,6 +190,26 @@ Compare the first two results for run-to-run variation and check the
 instrumented result separately. Instrumentation can change arithmetic.
 Treat this directory as private because it contains paths and compiled libraries.
 
+To compare two result directories, run
+
+```sh
+python3 scripts/compare_dispatches.py out/before out/after --require-pins >review.json
+```
+
+The review rejoins by capture SHA-256 and checks the original reports,
+exit codes and validation logs. It does not need the game files or a GPU.
+Each new summary pins these files by SHA-256. Keep the summary in a trusted
+location. Omit `--require-pins` to inspect historical runs whose summaries
+predate those hashes. The review marks those inputs with `pinned: false`.
+
+Inspect `readback_changes` per capture and phase. Each changed resource
+includes its readback hash and byte accounting, even when mismatch counts
+agree. A missing comparison is explicit. Readback hashes help find drift and
+cannot establish correctness by themselves. The live checker still compares
+every retained byte. Exit 0 requires two fully productive matching batches
+with no readback changes. Exit 1 preserves a failed strict result or changed
+readback, and exit 2 reports incomplete or incomparable evidence.
+
 For standalone diagnostic replay, set `MTL_SHADER_VALIDATION=1`. Immutable
 PSOs normally disable instrumentation. Replay overrides that option only for
 diagnostics and refuses a pipeline if Metal does not confirm instrumentation.

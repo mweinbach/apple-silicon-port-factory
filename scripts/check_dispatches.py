@@ -40,6 +40,7 @@ def validate_result(result):
             and 0 <= different <= size,
             "invalid resource counts or order",
         )
+        require(re.fullmatch("[0-9a-f]{32}", resource["actual_hash"]), "invalid readback hash")
         first = resource["first"]
         require((first is None) == (different == 0), "missing or spurious difference")
         if first is not None:
@@ -257,15 +258,44 @@ def check(exe, out, row):
         exe, source, directory / "missing", dict(env, PORT_SHADER_CACHE=str(empty)), player
     )
     row["missing"] = outcome(missing)
-    row["miss_verified"] = (
+    row["miss_verified"] = verified_miss(missing, key)
+    debug = compare(exe, source, directory / "validated", debug_env, player)
+    row["validated"] = outcome(debug)
+    row["evidence_sha256"] = evidence_hashes(directory)
+    require(
+        all(digest(Path(p)) == row["sha256"] for p in row["files"]), "input changed"
+    )
+    return verdict(cold, warm, debug, missing)
+
+
+PHASES = ("build", "replay", "validated", "missing")
+
+
+def evidence_hashes(directory):
+    """Pin the raw readback reports, process exits and independent validation logs."""
+    return {
+        f"{phase}/{file}": digest(directory / phase / file)
+        for phase in PHASES for file in ("report.json", "stderr", "exit")
+    }
+
+
+def verified_miss(missing, key):
+    return (
         missing["status"] == "error"
         and missing["candidate_artifact"] is None
         and missing["candidate"] is None
-        and f"precompiled shader cache miss for key {key}" in (missing["error"] or "")
+        and re.fullmatch("[0-9a-f]{32}", key) is not None
+        and re.search(rf"precompiled shader cache miss for key {key}\b", missing["error"] or "") is not None
     )
-    debug = compare(exe, source, directory / "validated", debug_env, player)
-    row["validated"] = outcome(debug)
-    require(row["miss_verified"], "empty store did not reject the exact shader key")
+
+
+def verdict(cold, warm, debug, missing):
+    """Use the same strict verdict for live checks and relocated batch review."""
+    artifact = cold["candidate_artifact"]
+    require(artifact and artifact["producer"] in ("native-dxil", "native-dxbc"),
+            "no native artifact")
+    require(verified_miss(missing, artifact["key"]),
+            "empty store did not reject the exact shader key")
     require(
         warm["candidate_artifact"] == debug["candidate_artifact"] == artifact,
         "player artifact differs from the build",
@@ -277,9 +307,6 @@ def check(exe, out, row):
     require(
         cold["recorded_skipped"] == warm["recorded_skipped"] == debug["recorded_skipped"],
         "reference selection changed",
-    )
-    require(
-        all(digest(Path(p)) == row["sha256"] for p in row["files"]), "input changed"
     )
     # The postimage used for each comparison must describe the same capture,
     # including in a reference run that precedes an expected shader cache miss.
@@ -343,6 +370,7 @@ def main():
     )
     summary = dict(
         schema="dispatch-checks.v1",
+        evidence="dispatch-evidence.v1",
         matches_with_changed_bytes=changed_matches,
         matches_without_changed_bytes=counts["match"] - changed_matches,
         replay_sha256=binary,
