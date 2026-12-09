@@ -42,6 +42,30 @@ workers than selected entries or available CPUs. `--limit` selects a
 prefix and reports the remaining eligible entries under `omitted_by_limit`.
 It does not control concurrency.
 
+Use `--native-target` to build one batch for a particular Apple platform.
+It implies `--strict`, uses native Direct3D in process and passes the same
+resolved Apple toolchain to the portable frontend. This option overrides
+the ambient compiler and target for this invocation. A sealed player still
+refuses compilation.
+
+```sh
+"$bin/port-factory" precompile-shaders "$inputs" --native-target ios-26.0 \
+  --jobs 2 --cache "$cache" --json > ios-batch.json
+```
+
+Other examples are `macos-27.0` and `ios-simulator-26.0`. These builds keep
+separate target-specific namespaces under one cache root. The scanner
+checks each library's platform and minimum OS on compilation and on every
+cache hit. JSON reports `target_sdk`, `minimum_os` and `deployment_checked`.
+A failed check excludes that entry from the successful count. Verification
+covers library headers. Device pipeline creation and rendering still need
+a test on the destination.
+
+With `--strict` and an explicit `PORT_SHADER_TARGET`, the checks apply to
+both producers and Direct3D keeps its configured compiler policy. Without
+either target setting the batch reports zero deployment checks. An ordinary
+survey without strict mode retains the historical portable host settings.
+
 Strict SPIR-V conversion selects both the execution model and the entry
 name. Two stages called `main` in the same module each get their own
 artifact. Strict mode uses the checked frontend and its own artifact keys.

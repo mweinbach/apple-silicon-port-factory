@@ -149,6 +149,111 @@ fn metadata(v: &Value) -> &Value {
 }
 
 #[test]
+fn targeting_rejects_bad_and_duplicate_targets_before_discovery() {
+    let k = Kit::new();
+    k.put("empty.spv", sample_vulkan_compute_spirv());
+    for args in [
+        vec!["--native-target", "macos-27.1.2", "empty.spv"],
+        vec![
+            "--native-target",
+            "ios-26",
+            "--native-target",
+            "macos-27",
+            "empty.spv",
+        ],
+    ] {
+        k.run("precompile-shaders", &args, 2);
+    }
+    let empty = k.run(
+        "precompile-shaders",
+        &[
+            "--cache",
+            "private",
+            "--native-target",
+            "ios-26",
+            "--limit",
+            "0",
+            "empty.spv",
+        ],
+        4,
+    );
+    let data = field(&empty, "data");
+    assert_eq!(field(data, "workers").as_u64(), Some(0));
+    assert_eq!(field(data, "deployment_checked").as_u64(), Some(0));
+    assert_eq!(field(data, "omitted_by_limit").as_u64(), Some(1));
+    assert!(field(data, "portable_namespace").is_null());
+}
+
+#[test]
+#[ignore = "requires Xcode Metal tools and the iPhoneOS SDK"]
+fn targeted_batch_rejects_checksummed_cache_hits_for_another_deployment() {
+    let mut k = Kit::new();
+    k.tools = true;
+    k.put("group.dxbc", sm5());
+    k.put("empty.spv", sample_vulkan_compute_spirv());
+    let run = |expected| {
+        let report = k.run(
+            "precompile-shaders",
+            &[
+                "--native-target",
+                "ios-26.0",
+                "--cache",
+                "private",
+                "--jobs",
+                "1",
+                "group.dxbc",
+                "empty.spv",
+            ],
+            expected,
+        );
+        field(&report, "data").clone()
+    };
+    let fresh = run(0);
+    assert_eq!(field(&fresh, "new_compiles").as_u64(), Some(2));
+    assert_eq!(field(&fresh, "deployment_checked").as_u64(), Some(2));
+    for key in ["direct3d_namespace", "portable_namespace"] {
+        let dir = k.dir.join("private").join(text(&fresh, key));
+        let files = fs::read_dir(&dir)
+            .unwrap()
+            .flat_map(|d| fs::read_dir(d.unwrap().path()).unwrap())
+            .map(|f| f.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|ext| ext == "aw2s"))
+            .collect::<Vec<_>>();
+        assert_eq!(files.len(), 1);
+        let file = &files[0];
+        let original = fs::read(file).unwrap();
+        let header = original.windows(4).position(|v| v == b"MTLB").unwrap();
+        assert_eq!(&original[header + 11..header + 16], &[0x82, 26, 0, 0, 0]);
+        // Preserve the key, producer, framing and checksum. A cache hit
+        // alone must never certify the destination SDK or minimum OS.
+        for (offset, value) in [(11, 0x87), (12, 27), (14, 1)] {
+            let mut altered = original.clone();
+            altered[header + offset] = value;
+            let tail = altered.len() - 16;
+            let digest = hash128(&altered[..tail]);
+            altered[tail..].copy_from_slice(&digest.to_le_bytes());
+            fs::write(file, &altered).unwrap();
+            let rejected = run(4);
+            assert_eq!(field(&rejected, "disk_hits").as_u64(), Some(2));
+            assert_eq!(field(&rejected, "new_compiles").as_u64(), Some(0));
+            assert_eq!(field(&rejected, "failed").as_u64(), Some(1));
+            assert_eq!(field(&rejected, "deployment_checked").as_u64(), Some(1));
+            let messages = array(&rejected, "failures");
+            assert_eq!(messages.len(), 1);
+            assert!(messages[0]
+                .as_str()
+                .unwrap()
+                .contains("metallib deployment"));
+            assert_eq!(fs::read(file).unwrap(), altered);
+        }
+        fs::write(file, &original).unwrap();
+    }
+    let restored = run(0);
+    assert_eq!(field(&restored, "new_compiles").as_u64(), Some(0));
+    assert_eq!(field(&restored, "deployment_checked").as_u64(), Some(2));
+}
+
+#[test]
 fn exact_dxil_root_entry_and_source_without_apple_tools() {
     let k = Kit::new();
     let root = RootSignatureDesc::covering_dxil(DXIL).unwrap();

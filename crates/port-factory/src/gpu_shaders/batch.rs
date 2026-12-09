@@ -53,15 +53,34 @@ pub(super) fn compile_checked(
     cache: &dxil_metal::ShaderCache,
     name: &str,
     stage: ShaderStage,
+    resolved: Option<&MetalToolchain>,
 ) -> Result<(String, usize), dxil_metal::Error> {
-    let tools = MetalToolchain::discover_legacy(MslCompileOptions::from_env())?;
+    let legacy;
+    let tools = match resolved {
+        Some(tools) => tools,
+        None => {
+            legacy = MetalToolchain::discover_legacy(MslCompileOptions::from_env())?;
+            &legacy
+        }
+    };
     let options = ShaderOptions {
         stage: Some(stage),
         entry_point: Some(name.to_owned()),
         ..Default::default()
     };
     let shader = spirv_metal::translate(source, &options, tools.msl_options())?;
-    let compiled = shader.compile_cached(cache, &tools)?;
+    let compiled = shader.compile_cached(cache, tools)?;
+    if let Some(target) = tools.target() {
+        target.check_deployment(&compiled.metallib)?;
+    }
+    if compiled.producer != dxil_metal::ShaderProducer::Naga
+        || compiled.stage != stage
+        || compiled.function_name != shader.translation().metal_function_name
+    {
+        return Err(dxil_metal::Error::InvalidInput(
+            "portable library does not match the selected producer, stage and entry".into(),
+        ));
+    }
     Ok((format!("{:?}", compiled.stage), compiled.metallib.len()))
 }
 
@@ -72,6 +91,9 @@ pub struct PrecompileOptions {
     pub limit: Option<usize>,
     pub jobs: Option<std::num::NonZeroUsize>,
     pub strict: bool,
+    /// One explicit offline toolchain for all inputs. Implies strict selection
+    /// and in-process native compilation for Direct3D.
+    pub native_target: Option<spirv_metal::MetalTarget>,
 }
 
 pub(super) fn worker_count(requested: Option<usize>, capacity: usize, jobs: usize) -> usize {
@@ -94,6 +116,15 @@ impl ShaderPrecompileSummary {
             && self.input_issues.is_empty()
     }
 
+    /// Count only successful exports whose MTLB header was verified.
+    pub fn deployment_checked(&self) -> usize {
+        if self.deployment.is_some() {
+            self.active_wave32_converted
+        } else {
+            0
+        }
+    }
+
     pub fn data_json(&self) -> JsonValue {
         let files = self
             .by_binary
@@ -113,6 +144,16 @@ impl ShaderPrecompileSummary {
         }
         JsonObj::new()
             .bool("complete", self.complete())
+            .opt_str(
+                "target_sdk",
+                self.deployment.map(|t| t.platform.sdk().to_owned()),
+            )
+            .opt_str(
+                "minimum_os",
+                self.deployment
+                    .map(|t| format!("{}.{}", t.min_os.0, t.min_os.1)),
+            )
+            .usize("deployment_checked", self.deployment_checked())
             .usize("workers", self.workers)
             .usize("files_examined", self.files_scanned)
             .usize("files_with_shaders", self.files_with_shaders)

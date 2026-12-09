@@ -576,6 +576,16 @@ pub fn cmd_precompile_shaders(args: &[String]) -> Result<i32> {
                 options.jobs = Some(raw.parse()
                     .map_err(|_| usage_err(format!("expected a positive --jobs value, got {raw:?}")))?);
             }
+            "--native-target" => {
+                if options.native_target.is_some() {
+                    return Err(usage_err("--native-target may be supplied only once"));
+                }
+                let raw = cur.next_or_err("--native-target requires TARGET")?;
+                options.native_target = Some(
+                    dxil_metal::native::parse_target(raw).map_err(|e| usage_err(e.to_string()))?,
+                );
+                options.strict = true;
+            }
             "--strict" => options.strict = true,
             "--json" => json = true,
             s if s.starts_with('-') => return Err(usage_err(format!("unknown flag {s:?}"))),
@@ -584,7 +594,7 @@ pub fn cmd_precompile_shaders(args: &[String]) -> Result<i32> {
     }
     if paths.is_empty() {
         return Err(usage_err(
-            "usage: port-factory precompile-shaders <FILE_OR_DIR...> [--cache DIR] [--limit N] [--jobs N] [--strict] [--json]",
+            "usage: port-factory precompile-shaders <FILE_OR_DIR...> [--cache DIR] [--limit N] [--jobs N] [--strict] [--native-target TARGET] [--json]",
         ));
     }
     let summary = precompile_shaders_with_options(&paths, cache_dir, options)?;

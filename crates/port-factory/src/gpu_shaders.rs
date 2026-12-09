@@ -457,6 +457,7 @@ pub struct ShaderPrecompileSummary {
     /// Empty if no Direct3D exports were selected.
     pub converter_fingerprint: String,
     pub portable_namespace: Option<String>,
+    pub deployment: Option<dxil_metal::spirv_metal::MetalTarget>,
     pub dxilconv_probed: bool,
     pub dxilconv_available: bool,
     pub spirv_metal_available: bool,
@@ -816,15 +817,41 @@ pub fn precompile_shaders_with_options(
     // budget across the two independent caches for a mixed batch.
     let direct = jobs.iter().any(|j| matches!(j, ShaderCompileJob::Dxbc { .. }));
     let portable = jobs.iter().any(|j| !matches!(j, ShaderCompileJob::Dxbc { .. }));
+    let strict = options.strict || options.native_target.is_some();
+    let deployment = match options.native_target {
+        Some(target) => Some(target),
+        None if strict && !jobs.is_empty() => dxil_metal::native::configured_target()?,
+        None => None,
+    };
+    // Never discover build tools for an empty selection or a sealed player.
+    // An ambient target preserves the caller's Direct3D producer policy.
+    let tools = match deployment {
+        Some(_) if !jobs.is_empty() && ShaderPipeline::requires_precompiled() => {
+            anyhow::bail!("a targeted shader batch requires an enabled build host")
+        }
+        Some(target) if portable || (direct && options.native_target.is_some()) => {
+            Some(dxil_metal::spirv_metal::MetalToolchain::discover(target)?)
+        }
+        _ => None,
+    };
     let cfg = CacheConfig {
         disk_dir: Some(resolved_cache_dir.clone()),
         memory_limit_bytes: if direct && portable { 256 << 20 } else { 512 << 20 },
     };
     let pipeline = direct
-        .then(|| ShaderPipeline::new(cfg.clone()))
+        .then(|| match options.native_target {
+            Some(_) => ShaderPipeline::for_native_target(
+                cfg.clone(), tools.as_ref().expect("resolved native target"),
+            ),
+            None => ShaderPipeline::new(cfg.clone()),
+        })
         .transpose()
         .map_err(|e| anyhow::anyhow!("failed to initialize Metal ShaderPipeline: {e}"))?;
-    let naga = portable.then(|| dxil_metal::spirv_metal::standalone_cache(cfg));
+    let naga = match (portable, &tools) {
+        (true, Some(tools)) => Some(dxil_metal::ShaderCache::for_portable_target(cfg, tools)?),
+        (true, None) => Some(dxil_metal::spirv_metal::standalone_cache(cfg)),
+        (false, _) => None,
+    };
 
     struct ShaderJobOutcome {
         idx: usize,
@@ -854,7 +881,9 @@ pub fn precompile_shaders_with_options(
                     let outcome = match job {
                         ShaderCompileJob::Text { input, entry, stage } => {
                             let cache = naga.as_ref().expect("selected portable jobs");
-                            let result = batch::compile_checked(input.source(), cache, entry, *stage)
+                            let result = batch::compile_checked(
+                                input.source(), cache, entry, *stage, tools.as_ref(),
+                            )
                                 .map_err(|e| format!("{} {} [{stage:?}]: {e}", input.name, entry));
                             ShaderJobOutcome { idx, binary_name: input.name.clone(), result }
                         }
@@ -868,7 +897,7 @@ pub fn precompile_shaders_with_options(
                                 std::sync::Arc<dxil_metal::CompiledShader>,
                                 dxil_metal::Error,
                             > {
-                                if sh.has_rts0 && options.strict {
+                                if sh.has_rts0 && strict {
                                     let rs = pipeline.root_signature(&sh.dxbc_bytes)?;
                                     let req = CompileRequest::new(&sh.dxbc_bytes, Some(&rs), &compile_opts)
                                         .entry_point(entry_point);
@@ -897,7 +926,25 @@ pub fn precompile_shaders_with_options(
                                 .entry_point(entry_point);
                                 pipeline.compile(&req)
                             };
-                            let res = match attempt() {
+                            let res = match attempt().and_then(|compiled| {
+                                if let Some(target) = deployment {
+                                    target.check_deployment(&compiled.metallib)?;
+                                }
+                                if options.native_target.is_some() {
+                                    use dxil_metal::ShaderProducer;
+                                    let expected = if sh.is_sm4_5 {
+                                        ShaderProducer::NativeDxbc
+                                    } else {
+                                        ShaderProducer::NativeDxil
+                                    };
+                                    if compiled.producer != expected {
+                                        return Err(dxil_metal::Error::InvalidInput(
+                                            "unexpected Direct3D library producer".into(),
+                                        ));
+                                    }
+                                }
+                                Ok(compiled)
+                            }) {
                                 Ok(compiled) => {
                                     Ok((format!("{:?}", compiled.stage), compiled.metallib.len()))
                                 }
@@ -926,12 +973,13 @@ pub fn precompile_shaders_with_options(
                             let cache = naga.as_ref().expect("selected SPIR-V jobs");
                             // A name alone can designate multiple execution models.
                             // Keep existing keys for the ordinary legacy scan.
-                            let res = if options.strict {
+                            let res = if strict {
                                 batch::compile_checked(
                                     dxil_metal::spirv_metal::ShaderSource::Spirv(&spv.spirv_bytes),
                                     cache,
                                     &entry.name,
                                     entry.stage,
+                                    tools.as_ref(),
                                 )
                             } else {
                                 compile_spirv_cached(cache, &spv.spirv_bytes, Some(&entry.name))
@@ -1005,7 +1053,8 @@ pub fn precompile_shaders_with_options(
         portable_namespace: naga.as_ref().map(|c| c.namespace().to_owned()),
         dxilconv_probed,
         dxilconv_available: dxilconv_probed && dxil_metal::dxilconv::available(),
-        spirv_metal_available: portable && metal_toolchain_available(),
+        deployment,
+        spirv_metal_available: portable && (tools.is_some() || metal_toolchain_available()),
         files_scanned,
         files_with_shaders,
         total_containers,
@@ -1052,6 +1101,12 @@ impl ShaderPrecompileSummary {
             "================================================================================"
         );
         let _ = writeln!(out, "  Shader cache dir       : {}", self.cache_dir.display());
+        if let Some(t) = self.deployment {
+            let _ = writeln!(
+                out, "  Deployment checked     : {} exports for {} {}.{}",
+                self.deployment_checked(), t.platform.sdk(), t.min_os.0, t.min_os.1,
+            );
+        }
         if !self.converter_fingerprint.is_empty() {
             let _ = writeln!(out, "  Direct3D namespace     : {}", self.converter_fingerprint);
         }

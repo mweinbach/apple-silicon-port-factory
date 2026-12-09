@@ -231,6 +231,69 @@ def check_batch(tool, src, root, env, validator):
     print("Verified standalone SPIR-V, WGSL and GLSL, fresh disk reuse and three refusal cases")
 
 
+def check_target_batch(tool, src, root, env, targets):
+    """Reuse one cache root across SDKs, examining every emitted library."""
+    batch = root / "mixed"
+    batch.mkdir()
+    for name in ("empty.spv", "store.wgsl", "store.comp", "group.dxbc"):
+        (batch / name).write_bytes((src / name).read_bytes())
+    cache = root / "target-cache"
+    command = [tool, "precompile-shaders", batch, "--cache", cache, "--jobs", "1", "--json"]
+    namespaces = set()
+    for sdk, target in targets:
+        version = target.rsplit("-", 1)[1]
+        # An explicit destination is local to this invocation. Even a
+        # conflicting ambient target must not split the two producers.
+        explicit = dict(env, PORT_SHADER_TARGET="unused", PORT_SHADER_COMPILER="msc")
+        configured = dict(env, PORT_SHADER_COMPILER="native", PORT_SHADER_TARGET=target,
+                          PORT_SHADER_BACKEND="inprocess")
+        cold = None
+        for ambient, options in ((explicit, ["--native-target", target]),
+                                 (configured, ["--strict"]), (explicit, ["--native-target", target])):
+            run = subprocess.run(command + options, env=ambient, capture_output=True)
+            if run.returncode:
+                raise SystemExit(f"Batch failed for {target}: {run.stderr[-500:]!r} {run.stdout[-500:]!r}")
+            report = json.loads(run.stdout)
+            data = report["data"]
+            if (report["ok"] is not True or report["exit_code"] != 0 or data["complete"] is not True
+                    or data["target_sdk"] != sdk or data["minimum_os"] != version
+                    or [data[k] for k in ("selected", "converted", "deployment_checked")] != [5] * 3
+                    or data["failed"] or data["input_issues"]):
+                raise SystemExit(f"Incomplete or mistargeted batch for {target}: {report}")
+            counts = (data["new_compiles"], data["disk_hits"])
+            pair = (data["direct3d_namespace"], data["portable_namespace"])
+            if cold is None:
+                if (counts != (5, 0) or not pair[0].startswith("pf2-native-")
+                        or not pair[1].startswith("naga30-") or namespaces.intersection(pair)):
+                    raise SystemExit(f"Cross-target cache reuse for {target}: {report}")
+                cold = pair
+                namespaces.update(pair)
+            elif counts != (0, 5) or pair != cold:
+                raise SystemExit(f"Target cache was not reused for {target}: {report}")
+        # Check independently of the batch summary. Use the same record
+        # reader as a sealed player, with no tools on PATH.
+        replay = dict(configured, PORT_SHADER_BACKEND="cache-only", PATH=str(root / "absent"))
+        for namespace, count in zip(cold, (1, 4)):
+            records = sorted((cache / namespace).rglob("*.aw2s"))
+            if len(records) != count:
+                raise SystemExit(f"Expected {count} records in {namespace}, found {len(records)}")
+            for record in records:
+                copy = record.with_suffix(".metallib")
+                result = convert(tool, src, replay, record, "--out", copy)
+                library = copy.read_bytes()
+                tag = {"macosx": 0x81, "iphoneos": 0x82, "iphonesimulator": 0x87}[sdk]
+                header = bytes([tag]) + b"".join(int(n).to_bytes(2, "little") for n in version.split("."))
+                if (result["library_target"] != {"sdk": sdk, "deployment": version}
+                        or not library.startswith(b"MTLB") or library[11:16] != header
+                        or int.from_bytes(library[16:24], "little") != len(library)):
+                    raise SystemExit(f"Wrong library target in {record}: {result['library_target']}")
+        print(f"Checked {target} mixed batch, 5 cold libraries and 10 verified disk hits", flush=True)
+    denied = subprocess.run(command + ["--native-target", targets[0][1]],
+                            env=dict(env, PORT_SHADER_BACKEND="cache-only"), capture_output=True)
+    if not denied.returncode or b"requires an enabled build host" not in denied.stdout + denied.stderr:
+        raise SystemExit("Targeted compilation was not rejected by the sealed player")
+
+
 def check_drivers(kit):
     for kind in ("capture", "sealed"):
         directory = kit / "moltenvk" / kind
@@ -273,6 +336,7 @@ def main():
         src = root / "src"
         subprocess.run([kit / "shader_inputs", src], env=env, check=True)
         check_batch(kit / "port-factory", src, root, env, args.spirv_val)
+        check_target_batch(kit / "port-factory", src, root, env, targets)
         for sdk, target in targets:
             work = root / target
             work.mkdir()
