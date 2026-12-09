@@ -116,7 +116,7 @@ with strict verification. `--test-rebuild` also exercises preparation.
 ```sh
 unset PORT_SHADER_COMPILER PORT_SHADER_TARGET PORT_SHADER_SELECTION
 app="$OUT/Mixed.app"
-"$factory" bundle-verify "$app" --full
+PORT_BUNDLE_VERIFY_THREADS=2 "$factory" bundle-verify "$app" --full
 sh scripts/check_precompiled_app.sh "$app"
 
 # Exercise the workspace runner against the same signed input.
@@ -137,6 +137,12 @@ even if their older launchers only report a namespace.
 
 Inspection reports `sealed_namespace` and `shader_producers` after checking
 the inventory. Use `bundle-verify --full` separately for code signing.
+`PORT_BUNDLE_VERIFY_THREADS` limits how many files, nested signatures or
+AppleDouble sidecars the factory checks in parallel. Choose `1` on a busy
+Mac. With `0` or no setting the factory uses available CPU parallelism.
+The limit leaves all signature and digest checks in place. It does not
+configure shader preparation or Apple’s own tools.
+
 Check the actual `shader_namespace`, `shader_compiler`, `shader_backend`,
 recipe counts, misses and compile counters. During signed replay the backend
 must be `cache-only` and shader conversions must stay at zero. The strict

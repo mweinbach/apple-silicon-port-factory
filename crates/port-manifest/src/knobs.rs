@@ -1671,6 +1671,15 @@ pub const KNOBS: &[KnobSpec] = &[
         crates: &["port-factory", "port-loader"],
     },
     KnobSpec {
+        name: "PORT_BUNDLE_VERIFY_THREADS",
+        aliases: &[],
+        kind: KnobType::Usize,
+        default: "0",
+        description: "Upper bound on simultaneous bundle verification workers (0 uses available parallelism).",
+        affects_aot_key: false,
+        crates: &["port-factory"],
+    },
+    KnobSpec {
         name: "PORT_CALLVA_PROF",
         aliases: &["AW2_CALLVA_PROF"],
         kind: KnobType::Bool,

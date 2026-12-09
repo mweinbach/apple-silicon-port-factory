@@ -26,13 +26,13 @@
 //!      forces a full re-hash).
 //!    - Otherwise (no receipt, `--full`, copied to another directory/SSD where `dev`/`ino`
 //!      differs, or any file edited/touched), hashes every uncached/changed file in parallel
-//!      across all CPU cores via hardware-accelerated `CommonCrypto` `CC_SHA256` and verifies
+//!      via hardware-accelerated `CommonCrypto` `CC_SHA256` and verifies
 //!      every single digest against `CodeResources` `files2[path].hash2`.
 //!
-//! Receipts are stored strictly **outside** the `.app` bundle (default
-//! `~/Library/Caches/port-factory/bundle-verify-receipts/<cdhash>.tsv`, overridable via
-//! `PORT_VERIFY_CACHE_DIR`), so the signed `.app` bundle stays 100% pristine and valid for
-//! Finder launch and Apple's `codesign --verify --deep --strict`.
+//! Set `PORT_BUNDLE_VERIFY_THREADS` to cap file hashing, AppleDouble inspection and
+//! nested signature verification. The default uses available parallelism.
+//! Receipts stay outside the signed app in
+//! `~/Library/Caches/port-factory/bundle-verify-receipts/<cdhash>.tsv`.
 
 use crate::bundle_common::{
     appledouble_sibling_name, codesign_verify_deep_strict, extract_plist_string,
@@ -933,6 +933,34 @@ enum DiskEntryKind {
     NestedCodeDir,
 }
 
+/// Use one budget for each independent phase of bundle verification. No
+/// phase starts its worker pool until the previous one has joined.
+fn verification_threads(jobs: usize) -> Result<usize> {
+    let available = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let limit = std::env::var_os("PORT_BUNDLE_VERIFY_THREADS");
+    verification_width(available, jobs, limit.as_deref())
+}
+
+fn verification_width(
+    available: usize,
+    jobs: usize,
+    limit: Option<&std::ffi::OsStr>,
+) -> Result<usize> {
+    let automatic = available.min(jobs.max(1));
+    let Some(raw) = limit else {
+        return Ok(automatic);
+    };
+    let requested = raw
+        .to_str()
+        .and_then(|s| s.parse::<usize>().ok())
+        .context("PORT_BUNDLE_VERIFY_THREADS must be a nonnegative integer")?;
+    Ok(if requested == 0 {
+        automatic
+    } else {
+        automatic.min(requested)
+    })
+}
+
 /// Walk `<App>.app/Contents/` without following symlinks and collect every non-omitted entry
 /// keyed by its `Contents/`-relative forward-slash path. Nested code bundle directories present
 /// in `files2` (e.g. `Frameworks/Foo.framework`) are recorded as `NestedCodeDir` without
@@ -1010,10 +1038,7 @@ fn collect_bundle_entries(
     }
 
     if !ad_candidates.is_empty() {
-        let threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .min(ad_candidates.len().max(1));
+        let threads = verification_threads(ad_candidates.len())?;
         let next_idx = AtomicUsize::new(0);
         let rejected: Mutex<Vec<String>> = Mutex::new(Vec::new());
         std::thread::scope(|scope| {
@@ -1061,10 +1086,7 @@ fn verify_nested_code_objects(
     if nested_jobs.is_empty() {
         return Ok(Vec::new());
     }
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .min(nested_jobs.len().max(1));
+    let threads = verification_threads(nested_jobs.len())?;
     let next_idx = AtomicUsize::new(0);
     let failures: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -1559,11 +1581,8 @@ fn verify_bundle_codesign_fast_with_xattr_mode(
     let hashed_files = to_hash.len();
     let hashed_bytes: u64 = to_hash.iter().map(|j| j.size).sum();
 
-    // Step 5: Parallel SHA-256 verification across all cores.
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .min(to_hash.len().max(1));
+    // Step 5: Hash every remaining resource within the requested worker budget.
+    let threads = verification_threads(to_hash.len())?;
     let next_idx = AtomicUsize::new(0);
     let mismatches: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -1760,6 +1779,23 @@ mod tests {
         assert!(Command::new("mkfifo").arg(&pipe).status().unwrap().success());
         let err = list().unwrap_err();
         assert!(err.to_string().contains("extra.pipe"), "{err}");
+    }
+
+    #[test]
+    fn verification_width_caps_every_phase_without_increasing_the_default() {
+        let width = |cores, jobs, value: &str| {
+            verification_width(cores, jobs, Some(std::ffi::OsStr::new(value)))
+        };
+        assert_eq!(verification_width(32, 17, None).unwrap(), 17);
+        assert_eq!(width(32, 17, "0").unwrap(), 17);
+        assert_eq!(width(32, 17, "2").unwrap(), 2);
+        assert_eq!(width(32, 5000, "1").unwrap(), 1);
+        assert_eq!(width(32, 1, "32").unwrap(), 1);
+        assert_eq!(width(2, 17, "100000000").unwrap(), 2);
+        assert_eq!(width(4, 0, "2").unwrap(), 1);
+        for value in ["", "-1", " 5", "2.5", "18446744073709551616"] {
+            assert!(width(4, 17, value).is_err(), "{value:?}");
+        }
     }
 
     #[test]
