@@ -838,8 +838,8 @@ pub fn verify_app_bundle_with_options(
             Err(e) => push(
                 &mut checks,
                 "codesign",
-                BundleCheckStatus::Warn,
-                format!("could not invoke codesign: {e:#}"),
+                BundleCheckStatus::Fail,
+                format!("could not complete signature verification: {e:#}"),
             ),
         }
 

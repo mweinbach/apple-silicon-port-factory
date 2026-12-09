@@ -8,9 +8,9 @@
 //!
 //! This module avoids redundant single-threaded re-hashing **without silently skipping
 //! verification**:
-//! 1. Always runs `codesign --verify --deep --strict --ignore-resources <App>.app` (~20 ms)
-//!    to verify every nested Mach-O binary (`Frameworks/*.dylib`, `dxil-metald`,
-//!    `port-runner`, and the bundle launcher), `Info.plist`, symlink rules, and bundle layout.
+//! 1. Runs `codesign --verify --strict --ignore-resources <App>.app` for the outer
+//!    signature and `Info.plist`. Checks each nested code object separately against
+//!    the signed requirement or digest in `CodeResources`.
 //! 2. Reads the Mach-O `LC_CODE_SIGNATURE` `CS_CodeDirectory` from `CFBundleExecutable`,
 //!    computes its exact full SHA-256 `CDHash`, and cryptographically verifies that
 //!    `SHA256(Contents/_CodeSignature/CodeResources)` equals `CodeDirectory` special slot `-3`
@@ -622,7 +622,10 @@ pub fn parse_code_resources_files2(plist_xml: &str) -> Result<BTreeMap<String, C
         let Some((raw_path, after_key)) = find_next_tag(files2_body, cur, "key") else {
             break;
         };
-        let path_key = xml_unescape(raw_path.trim());
+        let path_key = xml_unescape(&raw_path);
+        if path_key.split('/').any(|p| matches!(p, "" | "." | "..")) {
+            bail!("invalid CodeResources path {path_key:?}");
+        }
 
         // Value for each `files2` entry is either `<data>...</data>` (compact hash2) or `<dict>...</dict>`.
         let ws_trimmed = files2_body[after_key..].trim_start();
@@ -723,7 +726,9 @@ pub fn parse_code_resources_files2(plist_xml: &str) -> Result<BTreeMap<String, C
             break;
         }
 
-        map.insert(path_key, entry);
+        if map.insert(path_key, entry).is_some() {
+            bail!("duplicate CodeResources path {raw_path:?}");
+        }
     }
 
     Ok(map)
@@ -949,27 +954,33 @@ fn collect_bundle_entries(
     let mut ad_candidates: Vec<(String, PathBuf)> = Vec::new();
     let mut stack = vec![contents_dir.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        let Ok(rd) = fs::read_dir(&dir) else {
-            continue;
-        };
-        let entries: Vec<fs::DirEntry> = rd.flatten().collect();
+        let entries = fs::read_dir(&dir)
+            .and_then(|rd| rd.collect::<std::io::Result<Vec<_>>>())
+            .with_context(|| format!("enumerating bundle directory {}", dir.display()))?;
         let sibling_names: HashSet<OsString> = if volume_has_native_xattrs {
             HashSet::new()
         } else {
             entries.iter().map(|e| e.file_name()).collect()
         };
         for entry in entries {
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
             let p = entry.path();
+            let ft = entry
+                .file_type()
+                .with_context(|| format!("checking bundle entry {}", p.display()))?;
+            // The resource envelope uses UTF-8 paths. On macOS a backslash is a
+            // literal filename byte. Replacing it would merge two distinct entries.
             let rel = p
-                .strip_prefix(contents_dir)
-                .unwrap_or(&p)
-                .to_string_lossy()
-                .replace('\\', "/");
+                .strip_prefix(contents_dir)?
+                .to_str()
+                .with_context(|| format!("non-UTF-8 bundle path {p:?}"))?
+                .to_owned();
             if is_omitted_bundle_metadata_rel(&rel, main_exec_rel) {
-                continue;
+                if (rel == "_CodeSignature" && ft.is_dir())
+                    || (rel != "_CodeSignature" && ft.is_file())
+                {
+                    continue;
+                }
+                bail!("unexpected file type for bundle metadata {rel:?}");
             }
             if ft.is_symlink() {
                 found.insert(rel, DiskEntryKind::Symlink);
@@ -992,6 +1003,8 @@ fn collect_bundle_entries(
                     continue;
                 }
                 found.insert(rel, DiskEntryKind::File);
+            } else {
+                bail!("unsupported resource type in signed bundle at {rel:?}");
             }
         }
     }
@@ -1153,8 +1166,8 @@ pub fn record_bundle_signing_receipt_in(
         bail!("CodeResources SHA-256 does not match Mach-O CodeDirectory slot -3");
     }
 
-    let cr_xml = String::from_utf8_lossy(&cr_bytes);
-    let files2 = parse_code_resources_files2(&cr_xml)?;
+    let cr_xml = std::str::from_utf8(&cr_bytes).context("non-UTF-8 CodeResources")?;
+    let files2 = parse_code_resources_files2(cr_xml)?;
     let contents_dir = app_path.join("Contents");
 
     let nested_jobs: Vec<(String, PathBuf, CodeResourcesEntry)> = files2
@@ -1327,8 +1340,10 @@ fn verify_bundle_codesign_fast_with_xattr_mode(
     }
     let cr_sha_hex = hex_encode(&cr_sha);
 
-    let cr_xml = String::from_utf8_lossy(&cr_bytes);
-    let files2 = match parse_code_resources_files2(&cr_xml) {
+    let Ok(cr_xml) = std::str::from_utf8(&cr_bytes) else {
+        return fallback_apple_codesign_verify(app_path, t0);
+    };
+    let files2 = match parse_code_resources_files2(cr_xml) {
         Ok(m) => m,
         Err(_) => return fallback_apple_codesign_verify(app_path, t0),
     };
@@ -1350,9 +1365,9 @@ fn verify_bundle_codesign_fast_with_xattr_mode(
         match kind {
             DiskEntryKind::Symlink => {
                 let raw_target = fs::read_link(contents_dir.join(rel))
-                    .ok()
-                    .map(|t| t.to_string_lossy().into_owned());
-                if sealed.symlink.as_deref() != raw_target.as_deref() {
+                    .with_context(|| format!("reading signed symlink {rel:?}"))?;
+                if sealed.symlink.as_deref().map(std::ffi::OsStr::new) != Some(raw_target.as_os_str())
+                {
                     bad_symlinks.push(format!(
                         "{rel} (expected {:?}, got {:?})",
                         sealed.symlink, raw_target
@@ -1698,6 +1713,54 @@ fn fallback_apple_codesign_verify(app_path: &Path, t0: Instant) -> Result<FastCo
 mod tests {
     use super::*;
     use crate::bundle_common::{codesign_ad_hoc, codesign_ad_hoc_checked, TempDirGuard};
+
+    #[test]
+    fn sealed_paths_preserve_spaces_and_reject_ambiguous_keys() {
+        let parse = |first: &str, second: &str| {
+            parse_code_resources_files2(&format!(
+                "<key>files2</key><dict><key>{first}</key><dict></dict>\
+                 <key>{second}</key><dict></dict></dict>"
+            ))
+        };
+        let rows = parse("Resources/a", "Resources/a ").unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.contains_key("Resources/a "));
+        for path in ["", "/absolute", "a/../b", "a/./b", "a//b", "a/", "a"] {
+            assert!(parse("a", path).is_err(), "{path:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bundle_walk_keeps_literal_names_and_rejects_unreadable_or_special_entries() {
+        let root = TempDirGuard::create_unique("bundle-walk").unwrap();
+        let contents = root.path().join("Contents");
+        let resources = contents.join("Resources");
+        let list = || collect_bundle_entries(&contents, "MacOS/Example", &BTreeMap::new(), true);
+        assert!(list().is_err());
+        fs::create_dir_all(&resources).unwrap();
+        fs::write(resources.join("game.toml"), b"sealed").unwrap();
+        fs::write(contents.join(r"Resources\game.toml"), b"unlisted").unwrap();
+        let files = list().unwrap();
+        assert_eq!(files.len(), 2);
+        assert!(files.contains_key(r"Resources\game.toml"));
+        assert!(files.contains_key("Resources/game.toml"));
+
+        let finder = resources.join(".DS_Store");
+        fs::create_dir(&finder).unwrap();
+        fs::write(finder.join("extra"), b"unlisted").unwrap();
+        assert!(list().is_err());
+        fs::remove_file(finder.join("extra")).unwrap();
+        fs::remove_dir(&finder).unwrap();
+        fs::write(&finder, b"metadata").unwrap();
+        assert_eq!(list().unwrap(), files);
+
+        // No attempt to open a socket, FIFO or device for hashing.
+        let pipe = resources.join("extra.pipe");
+        assert!(Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+        let err = list().unwrap_err();
+        assert!(err.to_string().contains("extra.pipe"), "{err}");
+    }
 
     #[test]
     fn sha256_matches_standard_test_vectors() {
