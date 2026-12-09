@@ -182,7 +182,8 @@ fn pipeline_action(pipe: &ShaderPipeline, shared: bool, read_only: bool) -> Offl
     }
 }
 
-pub(super) fn glsl_stage(path: Option<&Path>) -> Option<ShaderStage> {
+/// Resolve an offline Vulkan-style GLSL stage from its file extension.
+pub fn glsl_stage(path: Option<&Path>) -> Option<ShaderStage> {
     match path?.extension()?.to_str()?.to_ascii_lowercase().as_str() {
         "vert" => Some(ShaderStage::Vertex),
         "frag" => Some(ShaderStage::Fragment),

@@ -1,5 +1,69 @@
 use super::*;
 use crate::json_output::{JsonObj, JsonValue};
+use dxil_metal::{
+    spirv_metal::{self, MetalToolchain, MslCompileOptions, ShaderOptions, ShaderSource},
+    ShaderStage,
+};
+
+pub(super) struct TextInput {
+    pub name: String,
+    text: String,
+    glsl: Option<ShaderStage>,
+    pub entries: Vec<(String, ShaderStage)>,
+}
+
+impl TextInput {
+    pub fn read(file: &Path, name: String, bytes: Vec<u8>, format: ShaderFormatId) -> Result<Self> {
+        let glsl = if format == ShaderFormatId::GlslSource {
+            Some(
+                dxil_metal::formats::glsl_stage(Some(file))
+                    .context("GLSL needs a .vert, .frag or .comp stage suffix")?,
+            )
+        } else {
+            None
+        };
+        let mut shader = Self {
+            name,
+            text: String::from_utf8(bytes)?,
+            glsl,
+            entries: Vec::new(),
+        };
+        shader.entries = spirv_metal::entry_points(shader.source())?;
+        anyhow::ensure!(!shader.entries.is_empty(), "shader has no entry points");
+        Ok(shader)
+    }
+
+    pub fn source(&self) -> ShaderSource<'_> {
+        match self.glsl {
+            Some(stage) => ShaderSource::Glsl {
+                source: &self.text,
+                stage,
+            },
+            None => ShaderSource::Wgsl(&self.text),
+        }
+    }
+
+    pub fn key(&self) -> (Option<ShaderStage>, u128) {
+        (self.glsl, dxil_metal::hash::hash128(self.text.as_bytes()))
+    }
+}
+
+pub(super) fn compile_checked(
+    source: ShaderSource<'_>,
+    cache: &dxil_metal::ShaderCache,
+    name: &str,
+    stage: ShaderStage,
+) -> Result<(String, usize), dxil_metal::Error> {
+    let tools = MetalToolchain::discover_legacy(MslCompileOptions::from_env())?;
+    let options = ShaderOptions {
+        stage: Some(stage),
+        entry_point: Some(name.to_owned()),
+        ..Default::default()
+    };
+    let shader = spirv_metal::translate(source, &options, tools.msl_options())?;
+    let compiled = shader.compile_cached(cache, &tools)?;
+    Ok((format!("{:?}", compiled.stage), compiled.metallib.len()))
+}
 
 /// Controls the offline scanner. The export limit selects a prefix in
 /// deterministic order. The worker limit changes only the scheduling.
@@ -57,6 +121,7 @@ impl ShaderPrecompileSummary {
             .usize("dxil", self.dxil_containers)
             .usize("dxbc", self.sm4_5_containers)
             .usize("spirv", self.spirv_containers)
+            .usize("text_modules", self.text_modules)
             .usize("selected", self.active_wave32_exports)
             .usize("converted", self.active_wave32_converted)
             .usize("failed", self.active_wave32_failed)
@@ -153,5 +218,39 @@ mod tests {
             r.data_json().get("complete").unwrap().as_bool(),
             Some(false)
         );
+    }
+
+    #[test]
+    fn every_text_entry_has_an_explicit_origin_and_stage() {
+        let root = crate::bundle_common::TempDirGuard::create_unique("shader-text").unwrap();
+        let file = root.path().join("stages.wgsl");
+        std::fs::write(
+            &file,
+            "@compute @workgroup_size(1) fn first() {}\n@compute @workgroup_size(2) fn second() {}",
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("main.frag"),
+            "#version 450\nlayout(location=0) out vec4 c; void main() { c=vec4(1); }",
+        )
+        .unwrap();
+        let plan = plan_shader_precompile_jobs(&[root.path().to_path_buf()], usize::MAX);
+        let labels: Vec<_> = plan
+            .iter()
+            .map(|(f, n, s)| (f.as_str(), n.as_str(), s.as_str()))
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                ("main.frag", "main", "Fragment"),
+                ("stages.wgsl", "first", "Compute"),
+                ("stages.wgsl", "second", "Compute"),
+            ]
+        );
+        let bad = root.path().join("bad.glsl");
+        std::fs::write(&bad, "#version 450\nvoid main() {}").unwrap();
+        let discovered = discover_shaders_for_paths(&[bad]);
+        assert_eq!(discovered.input_issues.len(), 1);
+        assert!(discovered.input_issues[0].contains("stage suffix"));
     }
 }

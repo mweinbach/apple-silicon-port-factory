@@ -42,6 +42,20 @@ workers than selected entries or available CPUs. `--limit` selects a
 prefix and reports the remaining eligible entries under `omitted_by_limit`.
 It does not control concurrency.
 
+Strict SPIR-V conversion selects both the execution model and the entry
+name. Two stages called `main` in the same module each get their own
+artifact. Strict mode uses the checked frontend and its own artifact keys.
+The regular SPIR-V survey keeps the legacy layout and rejects ambiguous
+entry names.
+
+For portable text files, give WGSL a `.wgsl` suffix. The scanner enumerates
+every entry and supplies its exact stage and name to the checked frontend.
+Vulkan-style GLSL requires `.vert`, `.frag` or `.comp`. A bare `.glsl`
+file is ambiguous. This scan uses the module's default specializations.
+Use `shader-convert` for custom overrides, a binding plan or the desktop
+OpenGL convention. The JSON field `text_modules` counts the source files.
+Each selected entry contributes its own conversion result.
+
 A portable-only batch opens the Naga cache without starting a Direct3D
 compiler or probing DXILConv. A mixed batch divides the same 512 MiB
 library budget between producers. Both use the original inputs. Repeated

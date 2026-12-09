@@ -130,7 +130,7 @@ def check_program(tool, validator, src, work, env, target):
     print(f"{target} reproduced and verified a standalone Vulkan program")
 
 
-def check_batch(tool, src, root, env):
+def check_batch(tool, src, root, env, validator):
     """Prove that a portable-only batch never selects a Direct3D producer."""
     batch = root / "batch"
     batch.mkdir()
@@ -177,7 +177,58 @@ def check_batch(tool, src, root, env):
     disabled = run(4, environment=dict(portable, PORT_SHADER_BACKEND="cache-only"))
     if disabled["failed"] != 2 or disabled["new_compiles"] or disabled["converted"]:
         raise SystemExit("A fresh cache-only process accepted unkeyed SPIR-V")
-    print("Verified standalone SPIR-V conversion, fresh disk reuse and three refusal cases")
+    (batch / "program.wgsl").write_text(
+        "@group(0) @binding(0) var<storage,read_write> dst: array<u32>;\n"
+        "@compute @workgroup_size(1) fn a() { dst[0] = 1u; }\n"
+        "@compute @workgroup_size(1) fn b() { dst[0] = 2u; }\n", encoding="utf-8"
+    )
+    (batch / "program.frag").write_text(
+        "#version 450\nlayout(location=0) out vec4 c; void main() { c=vec4(1); }\n", encoding="utf-8"
+    )
+    # Two execution models legally share a name. Fragment writes a
+    # constant color. Compute uses the same spelling and a 1x1x1 group.
+    # The validated fixture is assembled here so every word is inspectable.
+    words = [0x07230203, 0x00010000, 0, 13, 0]
+
+    def op(code, *args):
+        words.extend([((len(args) + 1) << 16) | code, *args])
+
+    op(17, 1)                         # Shader
+    op(14, 0, 1)                      # Logical GLSL450
+    op(15, 4, 9, 0x6E69616D, 0, 8)    # Fragment main
+    op(15, 5, 11, 0x6E69616D, 0)      # Compute main
+    op(16, 9, 7)                      # OriginUpperLeft
+    op(16, 11, 17, 1, 1, 1)           # LocalSize
+    op(71, 8, 30, 0)                  # output at Location 0
+    op(19, 1)                         # void
+    op(33, 2, 1)                      # void()
+    op(22, 3, 32)                     # float
+    op(23, 4, 3, 4)                   # vec4
+    op(32, 5, 3, 4)                   # Output vec4*
+    op(43, 3, 6, 0x3F800000)          # 1.0
+    op(44, 4, 7, 6, 6, 6, 6)
+    op(59, 5, 8, 3)
+    op(54, 1, 9, 0, 2)
+    op(248, 10)
+    op(62, 8, 7)
+    op(253)
+    op(56)
+    op(54, 1, 11, 0, 2)
+    op(248, 12)
+    op(253)
+    op(56)
+    path = batch / "shared-entry.spv"
+    path.write_bytes(b"".join(n.to_bytes(4, "little") for n in words))
+    if validator:
+        subprocess.run([validator, "--target-env", "vulkan1.0", path], check=True, env=env)
+    mixed = run(0)
+    text_warm = run(0)
+    if (mixed["text_modules"] != 2 or mixed["new_compiles"] != 5
+            or mixed["by_stage"] != {"Compute": 5, "Fragment": 2}
+            or text_warm["by_stage"] != mixed["by_stage"]
+            or text_warm["new_compiles"] or text_warm["disk_hits"] != 6):
+        raise SystemExit(f"Incomplete portable text conversion {mixed}, {text_warm}")
+    print("Verified standalone SPIR-V, WGSL and GLSL, fresh disk reuse and three refusal cases")
 
 
 def check_drivers(kit):
@@ -221,7 +272,7 @@ def main():
         root = Path(tmp).resolve()
         src = root / "src"
         subprocess.run([kit / "shader_inputs", src], env=env, check=True)
-        check_batch(kit / "port-factory", src, root, env)
+        check_batch(kit / "port-factory", src, root, env, args.spirv_val)
         for sdk, target in targets:
             work = root / target
             work.mkdir()

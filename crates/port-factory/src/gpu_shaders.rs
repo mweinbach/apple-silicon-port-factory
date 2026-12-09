@@ -467,6 +467,7 @@ pub struct ShaderPrecompileSummary {
     pub dxil_containers: usize,
     pub sm4_5_containers: usize,
     pub spirv_containers: usize,
+    pub text_modules: usize,
     pub workers: usize,
     pub omitted_by_limit: usize,
     pub input_issues: Vec<String>,
@@ -529,6 +530,9 @@ fn collect_shader_target_files(inputs: &[PathBuf], issues: &mut Vec<String>) -> 
                         || s.eq_ignore_ascii_case("spv")
                         || s.eq_ignore_ascii_case("spirv")
                         || s.eq_ignore_ascii_case("wgsl")
+                        || s.eq_ignore_ascii_case("vert")
+                        || s.eq_ignore_ascii_case("frag")
+                        || s.eq_ignore_ascii_case("comp")
                 }) {
                     out.push(ep);
                 }
@@ -558,6 +562,7 @@ struct DiscoveredShaders {
     by_binary: BTreeMap<String, (usize, usize, usize)>,
     dxbc: Vec<PeEmbeddedShader>,
     spirv: Vec<PeEmbeddedSpirvShader>,
+    text: Vec<batch::TextInput>,
 }
 
 fn discover_shaders_for_paths(inputs: &[PathBuf]) -> DiscoveredShaders {
@@ -565,6 +570,7 @@ fn discover_shaders_for_paths(inputs: &[PathBuf]) -> DiscoveredShaders {
     let target_files = collect_shader_target_files(inputs, &mut input_issues);
     let mut dxbc: Vec<PeEmbeddedShader> = Vec::new();
     let mut spirv: Vec<PeEmbeddedSpirvShader> = Vec::new();
+    let mut text = Vec::new();
     let mut files_with_shaders = 0usize;
     let mut by_binary: BTreeMap<String, (usize, usize, usize)> = BTreeMap::new();
 
@@ -589,6 +595,17 @@ fn discover_shaders_for_paths(inputs: &[PathBuf]) -> DiscoveredShaders {
         };
 
         let fmt = detect_shader_format(Some(f), &bytes);
+        if matches!(fmt, ShaderFormatId::WgslSource | ShaderFormatId::GlslSource) {
+            match batch::TextInput::read(f, name.clone(), bytes, fmt) {
+                Ok(shader) => {
+                    files_with_shaders += 1;
+                    by_binary.entry(name).or_default().0 += 1;
+                    text.push(shader);
+                }
+                Err(e) => input_issues.push(format!("{}: {e}", f.display())),
+            }
+            continue;
+        }
         if fmt == ShaderFormatId::VulkanSpirvBinary {
             // A module file has an exact outer boundary. The PE scanner
             // must not turn a valid prefix into a successful conversion.
@@ -640,10 +657,16 @@ fn discover_shaders_for_paths(inputs: &[PathBuf]) -> DiscoveredShaders {
         by_binary,
         dxbc,
         spirv,
+        text,
     }
 }
 
 enum ShaderCompileJob<'a> {
+    Text {
+        input: &'a batch::TextInput,
+        entry: &'a str,
+        stage: dxil_metal::ShaderStage,
+    },
     Dxbc {
         shader: &'a PeEmbeddedShader,
         entry_point: String,
@@ -651,14 +674,14 @@ enum ShaderCompileJob<'a> {
     },
     Spirv {
         shader: &'a PeEmbeddedSpirvShader,
-        entry_point: String,
-        profile: String,
+        entry: &'a dxil_metal::spirv_metal::SpirvEntryPointInfo,
     },
 }
 
 fn select_shader_compile_jobs<'a>(
     all_dxbc_shaders: &'a [PeEmbeddedShader],
     all_spirv_shaders: &'a [PeEmbeddedSpirvShader],
+    text: &'a [batch::TextInput],
     limit: usize,
 ) -> (Vec<ShaderCompileJob<'a>>, usize, usize, Vec<String>) {
     let mut wave64_skipped = 0usize;
@@ -694,9 +717,17 @@ fn select_shader_compile_jobs<'a>(
             }
             jobs.push(ShaderCompileJob::Spirv {
                 shader: spv,
-                entry_point: ep.name.clone(),
-                profile: ep.profile.clone(),
+                entry: ep,
             });
+        }
+    }
+    for input in text {
+        for (entry, stage) in &input.entries {
+            if jobs.len() >= limit {
+                omitted += 1;
+                continue;
+            }
+            jobs.push(ShaderCompileJob::Text { input, entry, stage: *stage });
         }
     }
     (jobs, wave64_skipped, omitted, issues)
@@ -710,25 +741,28 @@ pub(crate) fn plan_shader_precompile_jobs(
     limit: usize,
 ) -> Vec<(String, String, String)> {
     let discovered = discover_shaders_for_paths(inputs);
-    let (jobs, ..) = select_shader_compile_jobs(&discovered.dxbc, &discovered.spirv, limit);
+    let (jobs, ..) = select_shader_compile_jobs(
+        &discovered.dxbc, &discovered.spirv, &discovered.text, limit,
+    );
     jobs.into_iter()
         .map(|job| match job {
+            ShaderCompileJob::Text { input, entry, stage } => {
+                (input.name.clone(), entry.to_owned(), format!("{stage:?}"))
+            }
             ShaderCompileJob::Dxbc {
                 shader,
                 entry_point,
                 profile,
             } => (shader.binary_name.clone(), entry_point, profile),
-            ShaderCompileJob::Spirv {
-                shader,
-                entry_point,
-                profile,
-            } => (shader.binary_name.clone(), entry_point, profile),
+            ShaderCompileJob::Spirv { shader, entry } => (
+                shader.binary_name.clone(), entry.name.clone(), entry.profile.clone(),
+            ),
         })
         .collect()
 }
 
 /// Scans one or more files or directories (`.exe`, `.dll`, `.dxbc`, `.dxil`, `.cso`, `.fxo`,
-/// `.spv`, `.spirv`) for DirectX `DXBC`/`DXIL` and Vulkan `SPIR-V` shaders
+/// `.spv`, `.spirv`, `.wgsl`, `.vert`, `.frag`, `.comp`) for Direct3D and portable shaders
 /// and AOT pre-compiles them into `cache_dir` (defaulting to `~/Translator/ShaderCache`).
 pub fn precompile_shaders_for_paths(
     inputs: &[PathBuf],
@@ -758,27 +792,30 @@ pub fn precompile_shaders_with_options(
         mut by_binary,
         dxbc: all_dxbc_shaders,
         spirv: all_spirv_shaders,
+        text,
     } = discover_shaders_for_paths(inputs);
 
     let dxil_containers = all_dxbc_shaders.iter().filter(|s| !s.is_sm4_5).count();
     let sm4_5_containers = all_dxbc_shaders.iter().filter(|s| s.is_sm4_5).count();
     let spirv_containers = all_spirv_shaders.len();
-    let total_containers = all_dxbc_shaders.len() + spirv_containers;
+    let text_modules = text.len();
+    let total_containers = all_dxbc_shaders.len() + spirv_containers + text_modules;
 
     let mut unique_hashes: BTreeSet<u128> =
         all_dxbc_shaders.iter().map(|s| s.dxbc_hash).collect();
     unique_hashes.extend(all_spirv_shaders.iter().map(|s| s.spirv_hash));
-    let unique_containers = unique_hashes.len();
+    let unique_containers = unique_hashes.len()
+        + text.iter().map(batch::TextInput::key).collect::<BTreeSet<_>>().len();
 
     let compile_opts = CompileOptions::default();
     let (jobs, wave64_skipped, omitted_by_limit, issues) = select_shader_compile_jobs(
-        &all_dxbc_shaders, &all_spirv_shaders, options.limit.unwrap_or(usize::MAX),
+        &all_dxbc_shaders, &all_spirv_shaders, &text, options.limit.unwrap_or(usize::MAX),
     );
     input_issues.extend(issues);
     // Only selected exports can require a producer. Share the old memory
     // budget across the two independent caches for a mixed batch.
     let direct = jobs.iter().any(|j| matches!(j, ShaderCompileJob::Dxbc { .. }));
-    let portable = jobs.iter().any(|j| matches!(j, ShaderCompileJob::Spirv { .. }));
+    let portable = jobs.iter().any(|j| !matches!(j, ShaderCompileJob::Dxbc { .. }));
     let cfg = CacheConfig {
         disk_dir: Some(resolved_cache_dir.clone()),
         memory_limit_bytes: if direct && portable { 256 << 20 } else { 512 << 20 },
@@ -815,6 +852,12 @@ pub fn precompile_shaders_with_options(
                         break;
                     };
                     let outcome = match job {
+                        ShaderCompileJob::Text { input, entry, stage } => {
+                            let cache = naga.as_ref().expect("selected portable jobs");
+                            let result = batch::compile_checked(input.source(), cache, entry, *stage)
+                                .map_err(|e| format!("{} {} [{stage:?}]: {e}", input.name, entry));
+                            ShaderJobOutcome { idx, binary_name: input.name.clone(), result }
+                        }
                         ShaderCompileJob::Dxbc {
                             shader: sh,
                             entry_point,
@@ -879,24 +922,25 @@ pub fn precompile_shaders_with_options(
                                 result: res,
                             }
                         }
-                        ShaderCompileJob::Spirv {
-                            shader: spv,
-                            entry_point,
-                            profile,
-                        } => {
-                            let res = match compile_spirv_cached(
-                                naga.as_ref().expect("selected SPIR-V jobs"),
-                                &spv.spirv_bytes,
-                                Some(entry_point),
-                            ) {
-                                Ok(compiled) => {
-                                    Ok((format!("{:?}", compiled.stage), compiled.metallib.len()))
-                                }
-                                Err(e) => Err(format!(
-                                    "{}@{:#x} {} [{}]: {e}",
-                                    spv.binary_name, spv.file_offset, entry_point, profile
-                                )),
-                            };
+                        ShaderCompileJob::Spirv { shader: spv, entry } => {
+                            let cache = naga.as_ref().expect("selected SPIR-V jobs");
+                            // A name alone can designate multiple execution models.
+                            // Keep existing keys for the ordinary legacy scan.
+                            let res = if options.strict {
+                                batch::compile_checked(
+                                    dxil_metal::spirv_metal::ShaderSource::Spirv(&spv.spirv_bytes),
+                                    cache,
+                                    &entry.name,
+                                    entry.stage,
+                                )
+                            } else {
+                                compile_spirv_cached(cache, &spv.spirv_bytes, Some(&entry.name))
+                                    .map(|c| (format!("{:?}", c.stage), c.metallib.len()))
+                            }
+                            .map_err(|e| format!(
+                                "{}@{:#x} {} [{}]: {e}",
+                                spv.binary_name, spv.file_offset, entry.name, entry.profile
+                            ));
                             ShaderJobOutcome {
                                 idx,
                                 binary_name: spv.binary_name.clone(),
@@ -969,6 +1013,7 @@ pub fn precompile_shaders_with_options(
         dxil_containers,
         sm4_5_containers,
         spirv_containers,
+        text_modules,
         workers: threads,
         input_issues,
         omitted_by_limit,
@@ -1026,12 +1071,12 @@ impl ShaderPrecompileSummary {
         );
         let _ = writeln!(
             out,
-            "  Vulkan SPIR-V -> Metal : {}",
+            "  Portable -> Metal      : {}",
             if self.portable_namespace.is_none() {
                 "no jobs selected".to_string()
             } else if self.spirv_metal_available {
                 format!(
-                    "enabled (naga spv-in/msl-out + {})",
+                    "enabled (Naga + {})",
                     metal_toolchain_version().unwrap_or("xcrun metal")
                 )
             } else {
@@ -1045,12 +1090,13 @@ impl ShaderPrecompileSummary {
         );
         let _ = writeln!(
             out,
-            "  Shader containers      : {} total ({} unique: {} DX12 DXIL, {} DX11 FXC, {} Vulkan SPIR-V)",
+            "  Shader inputs          : {} total ({} unique, {} DXIL, {} FXC, {} SPIR-V, {} WGSL/GLSL)",
             self.total_containers,
             self.unique_containers,
             self.dxil_containers,
             self.sm4_5_containers,
-            self.spirv_containers
+            self.spirv_containers,
+            self.text_modules
         );
         let _ = writeln!(
             out,
