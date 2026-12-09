@@ -121,9 +121,9 @@ def validate_result(result):
     )
 
 
-def compare(exe, source, directory, env, player=()):
+def execute(exe, source, directory, env, player, options):
     directory.mkdir()
-    cmd = [*player, exe, "--dispatch", source, "--native", "--json"]
+    cmd = [*player, exe, "--dispatch", source, *options, "--json"]
     report = directory / "report.json"
     with report.open("xb") as stdout, (directory / "stderr").open("xb") as stderr:
         rc = subprocess.run(
@@ -134,11 +134,16 @@ def compare(exe, source, directory, env, player=()):
             stderr=stderr,
         ).returncode
     (directory / "exit").write_text(f"{rc}\n")
+    return rc
+
+
+def compare(exe, source, directory, env, player=()):
+    rc = execute(exe, source, directory, env, player, ["--native"])
     return read_comparison(directory, rc, env["MTL_SHADER_VALIDATION"] == "1")
 
 
-def read_comparison(directory, rc, instrumented):
-    """Check the process result against the PSOs and comparisons it completed."""
+def read_process(directory, rc):
+    """Validate Metal diagnostics independently of the JSON output."""
     report = directory / "report.json"
     label = directory.name
     validated = 0
@@ -156,6 +161,13 @@ def read_comparison(directory, rc, instrumented):
             )
     require(report.stat().st_size, f"{label} exited {rc} without a report")
     doc = json.loads(report.read_bytes())
+    return doc, validated
+
+
+def read_comparison(directory, rc, instrumented):
+    """Check the process result against the PSOs and comparisons it completed."""
+    label = directory.name
+    doc, validated = read_process(directory, rc)
     require(doc["schema"] == "dispatch-comparison.v1", "unknown replay report")
     status = doc["status"]
     require(status in ("match", "mismatch", "error"), f"unknown status {status}")
@@ -218,13 +230,7 @@ def outcome(doc):
     return result
 
 
-def check(exe, out, row):
-    source = Path(row["files"][0])
-    directory = out / row["sha256"]
-    directory.mkdir()
-    cache, empty = directory / "libraries", directory / "empty"
-    cache.mkdir()
-    empty.mkdir()
+def build_environment(cache, empty):
     env = {
         k: v
         for k, v in os.environ.items()
@@ -240,22 +246,11 @@ def check(exe, out, row):
         MTL_DEBUG_LAYER="1",
         MTL_SHADER_VALIDATION="0",
     )
-    cold = compare(exe, source, directory / "build", env)
-    row["build"] = outcome(cold)
-    if "snapshot_checksum" in cold:
-        row["snapshot_checksum"] = snapshot_checksum(source)
-        require(cold["snapshot_checksum"] == row["snapshot_checksum"],
-                "build did not read the expected snapshot")
-    artifact = row["artifact"] = cold["candidate_artifact"]
-    require(artifact, cold["error"] or "no native artifact")
-    require(
-        artifact["producer"] in ("native-dxil", "native-dxbc"), "unexpected producer"
-    )
-    key = artifact["key"]
-    entries = list(cache.glob(f"pf2-native-*/{key[:2]}/{key}.aw2s"))
-    require(len(entries) == 1, "expected one native cache entry for the reported key")
-    namespace = row["namespace"] = entries[0].parents[1].name
+    return env
 
+
+def offline_player(cache, empty, namespace):
+    env = build_environment(cache, empty)
     # Keep device caches separate. Deny all players write access to the
     # shader stores and access to the tools used to produce the library.
     policy = r"""(version 1) (allow default)
@@ -277,18 +272,50 @@ def check(exe, out, row):
         PORT_SHADER_FINGERPRINT=namespace,
         PATH=str(empty),
     )
-    warm = compare(exe, source, directory / "replay", env, player)
-    row["replay"] = outcome(warm)
-    # Instrumentation can change floating-point lowering. Preserve a pair
-    # with the original descriptor and repeat in a separate debug process
-    # against the exact same persisted library and original postimages.
-    debug_env = dict(
+    return player, env
+
+
+def validated_environment(env):
+    return dict(
         env,
         MTL_SHADER_VALIDATION="1",
         MTL_SHADER_VALIDATION_ENABLE_ERROR_REPORTING="1",
         MTL_SHADER_VALIDATION_REPORT_TO_STDERR="1",
         MTL_SHADER_VALIDATION_ABORT_ON_FAULT="1",
     )
+
+
+def check(exe, out, row):
+    source = Path(row["files"][0])
+    directory = out / row["sha256"]
+    directory.mkdir()
+    cache, empty = directory / "libraries", directory / "empty"
+    cache.mkdir()
+    empty.mkdir()
+    env = build_environment(cache, empty)
+    cold = compare(exe, source, directory / "build", env)
+    row["build"] = outcome(cold)
+    if "snapshot_checksum" in cold:
+        row["snapshot_checksum"] = snapshot_checksum(source)
+        require(cold["snapshot_checksum"] == row["snapshot_checksum"],
+                "build did not read the expected snapshot")
+    artifact = row["artifact"] = cold["candidate_artifact"]
+    require(artifact, cold["error"] or "no native artifact")
+    require(
+        artifact["producer"] in ("native-dxil", "native-dxbc"), "unexpected producer"
+    )
+    key = artifact["key"]
+    entries = list(cache.glob(f"pf2-native-*/{key[:2]}/{key}.aw2s"))
+    require(len(entries) == 1, "expected one native cache entry for the reported key")
+    namespace = row["namespace"] = entries[0].parents[1].name
+
+    player, env = offline_player(cache, empty, namespace)
+    warm = compare(exe, source, directory / "replay", env, player)
+    row["replay"] = outcome(warm)
+    # Instrumentation can change floating-point lowering. Preserve a pair
+    # with the original descriptor and repeat in a separate debug process
+    # against the exact same persisted library and original postimages.
+    debug_env = validated_environment(env)
     # Preserve the independent miss check even if Metal rejects or aborts
     # an instrumented kernel before the diagnostic player can print JSON.
     missing = compare(
