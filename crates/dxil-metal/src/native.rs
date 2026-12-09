@@ -136,18 +136,22 @@ fn version(s: &str) -> Result<(u16, u16), Error> {
 /// Offline cross-compilation target. Cache-only consumers use the exact namespace
 /// from the package, without running Xcode tools or consulting the build host.
 pub fn native_target() -> Result<MetalTarget, Error> {
-    let raw = match std::env::var("PORT_SHADER_TARGET") {
-        Ok(s) => s,
-        Err(std::env::VarError::NotPresent) => {
-            format!("macos-{}", crate::compiler::DEFAULT_MIN_MACOS)
-        }
-        Err(_) => {
-            return Err(Error::InvalidInput(
-                "PORT_SHADER_TARGET must be UTF-8".into(),
-            ))
-        }
-    };
-    parse_target(&raw)
+    match configured_target()? {
+        Some(target) => Ok(target),
+        None => parse_target(&format!("macos-{}", crate::compiler::DEFAULT_MIN_MACOS)),
+    }
+}
+
+/// Inspect an explicit build target without inventing a target for legacy
+/// requests or consulting the installed compiler.
+pub fn configured_target() -> Result<Option<MetalTarget>, Error> {
+    match std::env::var("PORT_SHADER_TARGET") {
+        Ok(raw) => parse_target(&raw).map(Some),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(_) => Err(Error::InvalidInput(
+            "PORT_SHADER_TARGET must be UTF-8".into(),
+        )),
+    }
 }
 
 /// Inspect the selected offline build identity without compiling a shader.
@@ -265,7 +269,20 @@ impl DirectCompiler {
         } else {
             native_target()?
         };
-        let tools = MetalToolchain::discover(target)?;
+        Self::with_tools(policy, MetalToolchain::discover(target)?)
+    }
+
+    pub(crate) fn for_native_tools(tools: &MetalToolchain) -> Result<Self, Error> {
+        if crate::cache::source_compilation_disabled() {
+            return Err(Error::Load("native export requires an enabled build host".into()));
+        }
+        Self::with_tools(CompilerPolicy::Native, tools.clone())
+    }
+
+    fn with_tools(policy: CompilerPolicy, tools: MetalToolchain) -> Result<Self, Error> {
+        let target = tools.target().ok_or_else(|| {
+            Error::InvalidInput("native compilation requires a deployment target".into())
+        })?;
         let fingerprint = if policy == CompilerPolicy::Native {
             native_namespace(&tools)
         } else {

@@ -401,6 +401,23 @@ impl ShaderCache {
         Self::with_dirs(config, resolved_ns, fallback_dir)
     }
 
+    /// Isolate target-specific portable builds from host defaults, legacy
+    /// namespace aliases and read-only playback caches. Individual keys also
+    /// bind the request, generated MSL and exact producer identity.
+    pub fn for_portable_target(
+        config: CacheConfig,
+        tools: &crate::spirv_metal::MetalToolchain,
+    ) -> Result<Self, Error> {
+        if source_compilation_disabled() {
+            return Err(Error::Load("portable export requires an enabled build host".into()));
+        }
+        if tools.target().is_none() {
+            return Err(Error::InvalidInput("portable export requires a deployment target".into()));
+        }
+        let namespace = format!("naga30-{:032x}", tools.fingerprint());
+        Ok(Self::with_dirs(config, namespace, None))
+    }
+
     fn with_dirs(config: CacheConfig, namespace: String, fallback_dir: Option<PathBuf>) -> Self {
         let fallback_namespace = fallback_dir
             .as_ref()
@@ -916,11 +933,24 @@ impl ShaderPipeline {
         if Self::requires_precompiled() {
             return Err(Error::Load("native export requires an enabled build host".into()));
         }
-        let policy = CompilerPolicy::Native;
-        let compiler = DirectCompiler::open(policy)?;
+        let compiler = DirectCompiler::open(CompilerPolicy::Native)?;
         let config = CacheConfig { disk_dir: Some(root.to_owned()), memory_limit_bytes: 0 };
+        Ok(Self::native_export(config, compiler))
+    }
+
+    /// Reuse a resolved deployment toolchain for an offline native batch.
+    /// The caller chooses the target locally, without changing other threads'
+    /// compiler policy, helper configuration, or deployment target.
+    pub fn for_native_target(
+        config: CacheConfig,
+        tools: &crate::spirv_metal::MetalToolchain,
+    ) -> Result<Self, Error> {
+        Ok(Self::native_export(config, DirectCompiler::for_native_tools(tools)?))
+    }
+
+    fn native_export(config: CacheConfig, compiler: DirectCompiler) -> Self {
         let cache = ShaderCache::with_dirs(config, compiler.fingerprint().to_owned(), None);
-        Ok(Self::from_parts(cache, policy, Backend::InProcess(Arc::new(compiler))))
+        Self::from_parts(cache, CompilerPolicy::Native, Backend::InProcess(Arc::new(compiler)))
     }
 
     /// Opens the cache with the backend chosen by [`BackendKind::from_env`] (or `auto`).
