@@ -364,9 +364,13 @@ impl DirectCompiler {
             }
             other => other?,
         };
+        let key = req.cache_key(self.fingerprint());
         let metallib = match libraries {
             Some(cache) if self.policy == CompilerPolicy::Native => {
-                cache.compile(translated.msl, |source| tools.compile(source))?
+                match cache.standalone_library(key, req.dxil, &translated, *target) {
+                    Some(result) => result?,
+                    None => cache.compile(translated.msl, |source| tools.compile(source))?,
+                }
             }
             _ => tools.compile(&translated.msl)?,
         };
@@ -377,7 +381,7 @@ impl DirectCompiler {
             stage: translated.reflection.stage,
             reflection: translated.reflection,
             metallib,
-            key: req.cache_key(self.fingerprint()),
+            key,
         })
     }
 }

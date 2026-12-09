@@ -8,6 +8,8 @@ use crate::{native, NativeTranslation, ShaderProducer};
 use std::{collections::VecDeque, hash::Hash};
 
 mod msl;
+mod standalone;
+pub use standalone::StandaloneReuseStats;
 pub(crate) use msl::MslReuse;
 pub use msl::MslReuseStats;
 

@@ -46,6 +46,7 @@ impl Hash for Source {
 }
 
 pub(crate) struct MslReuse {
+    pub(super) standalone: std::sync::OnceLock<super::standalone::Index>,
     // Full text equality even on a hash collision. Moving the String here
     // avoids copying the generated source. Never share reflection or bindings.
     libraries: Memo<Vec<u8>, Arc<Vec<u8>>, Arc<Source>>,
@@ -58,6 +59,7 @@ pub(crate) struct MslReuse {
 impl MslReuse {
     fn new(limit: u64) -> Self {
         Self {
+            standalone: std::sync::OnceLock::new(),
             libraries: Memo {
                 cache_errors: false,
                 ..Memo::new(limit)

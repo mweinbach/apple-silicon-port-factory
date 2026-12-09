@@ -23,7 +23,7 @@ mod opengl;
 pub(crate) mod provenance;
 mod reuse;
 pub(crate) use reuse::MslReuse;
-pub use reuse::MslReuseStats;
+pub use reuse::{MslReuseStats, StandaloneReuseStats};
 pub use groups::{ray_dispatch_key, graphics_group_key, group_stage_key, mesh_group_key, LinkedStages, MeshStages, StageVariants};
 
 static GLOBAL_PIPELINE: OnceLock<Result<ShaderPipeline, Error>> = OnceLock::new();
