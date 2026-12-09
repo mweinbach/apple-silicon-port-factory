@@ -1,9 +1,14 @@
 """Byte-address controls for the dispatch inspection and replay join."""
 
 import copy
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
 import unittest
 
-from locate_dispatch import explain, locate, references
+from locate_dispatch import explain, locate, omitted_texture, references
 from test_check_dispatches import comparison
 
 
@@ -23,6 +28,105 @@ def fixture():
                   snapshot_checksum=doc["snapshot_checksum"], capture=capture, recorded_skipped=False,
                   recorded=comparison(), candidate=comparison())
     return doc, replay
+
+
+def refusal():
+    inventory, report = fixture()
+    inventory["capture"].update(guarded_native_required=True, omitted_texture_slots=5)
+    # A nonzero base in all three coordinate systems catches unit confusion.
+    rows = [
+        (10, dict(kind="omitted_textures", count=2)),
+        (12, dict(kind="texture", resource=0)),
+        (13, dict(kind="omitted_textures", count=3)),
+        (16, dict(kind="unwritten_texture")),
+    ]
+    inventory["bindings"] = [
+        dict(id=i, space=4, register=reg, first_register=10, count=7, psv_type=3, psv_kind=2,
+             binding=binding, source=dict(kind="table", parameter=8, offset=reg - 7),
+             heap_index=reg + 93, **{"class": "srv"})
+        for i, (reg, binding) in enumerate(rows)
+    ]
+    key = "8" * 32
+    report.update(status="error", recorded_skipped=True, recorded=None, candidate=None,
+                  candidate_artifact=dict(producer="native-dxil", key=key),
+                  error=f"native DXIL: native compute {key} rejected indexed texture SRV "
+                        "t14 space 4, table slot 7: no tracked compatible write")
+    return inventory, report
+
+
+class GuardTests(unittest.TestCase):
+    def test_distinct_shader_table_and_heap_origins(self):
+        inventory, report = refusal()
+        fault = omitted_texture(inventory, report)
+        self.assertEqual(fault["comparison_status"], "error")
+        self.assertEqual(fault["error"], report["error"])
+        self.assertEqual(fault["omitted"], dict(
+            space=4, register=14, first_register=10, count=7, parameter=8, table_slot=7,
+            heap_index=107, binding=2, omitted_start=13, omitted_count=3,
+        ))
+        with self.assertRaises(ValueError):
+            explain(inventory, report)
+
+    def test_cli_preserves_refusal_status_and_requires_explicit_mode(self):
+        inventory, report = refusal()
+        with tempfile.TemporaryDirectory() as tmp:
+            files = [Path(tmp) / name for name in ("inventory.json", "refusal.json")]
+            for file, document in zip(files, (inventory, report)):
+                file.write_text(json.dumps(document))
+            command = [sys.executable, "-B", Path(__file__).with_name("locate_dispatch.py"), *files]
+            ordinary = subprocess.run(command, capture_output=True)
+            self.assertEqual((ordinary.returncode, ordinary.stdout), (2, b""))
+            gap = subprocess.run([*command, "--omitted-texture"], capture_output=True)
+            self.assertEqual(gap.returncode, 1, gap.stderr)
+            self.assertEqual(json.loads(gap.stdout), omitted_texture(inventory, report))
+
+    def test_hit_must_be_inside_an_omission(self):
+        inventory, report = refusal()
+        for number in range(9, 18):
+            updated = report["error"].replace("t14 space", f"t{number} space")
+            report_at = dict(report, error=updated.replace("slot 7:", f"slot {number - 7}:"))
+            if number in (10, 11, 13, 14, 15):
+                self.assertEqual(omitted_texture(inventory, report_at)["omitted"]["register"], number)
+            else:
+                with self.assertRaises(ValueError):
+                    omitted_texture(inventory, report_at)
+
+    def test_reject_other_errors_readbacks_and_wrong_files(self):
+        inventory, report = refusal()
+        for k, v in [
+            ("error", report["error"].replace("slot 7", "slot 107")),
+            ("error", report["error"].replace("space 4", "space 9")),
+            ("error", report["error"].replace("8" * 32, "9" * 32)),
+            ("error", report["error"] + " suffix"),
+            ("error", "precompiled shader cache miss for key " + "8" * 32),
+            ("candidate_artifact", dict(producer="native-dxbc", key="8" * 32)),
+            ("snapshot_checksum", "0" * 32), ("capture", dict(report["capture"], index=2)),
+            ("recorded_skipped", False), ("recorded", comparison()), ("candidate", comparison()),
+            ("status", "match"), ("mode", "recorded"),
+        ]:
+            with self.subTest(change=k), self.assertRaises(ValueError):
+                omitted_texture(inventory, dict(report, **{k: v}))
+
+    def test_reject_duplicate_incomplete_and_rebased_ranges(self):
+        inventory, report = refusal()
+        for row, edit in [
+            (0, dict(psv_kind=7)), (1, dict(heap_index=12)), (2, dict(space=1)),
+            (1, dict(register=13)), (2, dict(source=dict(kind="table", parameter=4, offset=6))),
+            (2, dict(binding=dict(kind="omitted_textures", count=0))),
+            (2, dict(binding=dict(kind="omitted_textures", count=True))),
+            (2, dict(binding=dict(kind="omitted_textures", count=3, resource=0))),
+            (3, dict(heap_index=1 << 20)), (0, dict(count=3)),
+        ]:
+            bad = copy.deepcopy(inventory)
+            bad["bindings"][row].update(edit)
+            with self.subTest(edit=edit), self.assertRaises(ValueError):
+                omitted_texture(bad, report)
+        for rows in ([], inventory["bindings"][:-1], inventory["bindings"] * 2):
+            with self.assertRaises(ValueError):
+                omitted_texture(dict(inventory, bindings=rows), report)
+        inventory["capture"]["omitted_texture_slots"] += 1
+        with self.assertRaises(ValueError):
+            omitted_texture(inventory, report)
 
 
 class PositionTests(unittest.TestCase):

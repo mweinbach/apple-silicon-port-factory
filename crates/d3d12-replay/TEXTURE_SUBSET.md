@@ -24,6 +24,27 @@ candidates for a fresh capture. A list cannot establish what the GPU read.
 Even two occurrences of the same recipe can use different registers.
 Never combine images from two dispatches.
 
+### Locate an omitted register after a guarded refusal
+
+Use the exact rejected snapshot and the comparison JSON from that run.
+The register, root table slot and captured heap index can have different bases.
+
+```sh
+d3d12-replay --dispatch "$file" --inspect --json > inventory.json
+rc=0
+python3 scripts/locate_dispatch.py --omitted-texture inventory.json refusal.json > gap.json || rc=$?
+test "$rc" = 1 && test -s gap.json
+```
+
+An explained omission returns 1 and retains the original error. The diagnostic
+requires a native DXIL guard failure for the same artifact, a matching capture
+and checksum, and a complete array mapping with the rejected register inside an
+explicitly omitted run. The output gives its binding ID, register, root parameter,
+table slot, heap index and omitted range. An omission says nothing about the
+descriptor the game wrote. Collect a fresh snapshot to investigate further.
+A retained slot, a different diagnostic or inconsistent evidence returns 2.
+Neither outcome supplies a readback or a passing comparison.
+
 The recorder requires a guardable selection in the original DXIL. It derives
 the full declaration from the shader and root signature and checks the entire
 extent against the bound heap. It keeps independent declarations, all ordinary

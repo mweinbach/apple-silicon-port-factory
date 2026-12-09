@@ -48,6 +48,9 @@ To locate a differing byte in the original texture or buffer, save
 Run `python3 scripts/locate_dispatch.py inventory.json comparison.json`
 with a completed comparison for the identical capture. It returns 1 on a
 mismatch and 2 for incompatible evidence. The inventory needs no GPU.
+For a guarded texture refusal, add `--omitted-texture` to locate a rejected
+register in an explicit capture gap. The error remains a failure with exit 1.
+A retained slot or unrelated error returns 2.
 
 When included, `bin/moltenvk/capture` and `bin/moltenvk/sealed` contain the
 Vulkan command and presentation drivers and their notices. Preserve the

@@ -104,14 +104,92 @@ def references(bindings, count):
     return refs
 
 
-def explain(inventory, report):
+def same_capture(inventory, report):
     require(inventory["schema"] == "dispatch-inspection.v1" and inventory["status"] == "inspected"
             and inventory["executed"] is False, "requires a complete unexecuted inspection")
-    require(report["schema"] == "dispatch-comparison.v1" and report["status"] in ("match", "mismatch")
-            and report["error"] is None, "requires a completed comparison")
+    require(report["schema"] == "dispatch-comparison.v1", "unexpected comparison schema")
     checksum = hash128(inventory["snapshot_checksum"])
     require(checksum == report["snapshot_checksum"] and inventory["capture"] == report["capture"],
             "inspection and comparison identify different captures")
+    return checksum
+
+
+def omitted_texture(inventory, report):
+    """Explain only a proven gap in a guarded texture capture. Preserve the error."""
+    checksum = same_capture(inventory, report)
+    capture = report["capture"]
+    require(report["status"] == "error" and report["mode"] == "native"
+            and capture["guarded_native_required"] is True and report["recorded_skipped"] is True
+            and report["recorded"] is None and report["candidate"] is None,
+            "expected an indexed native refusal without a readback")
+    artifact = report["candidate_artifact"]
+    require(artifact["producer"] == "native-dxil", "expected a native DXIL artifact")
+    key = hash128(artifact["key"])
+    fault = re.fullmatch(
+        rf"native DXIL: native compute {key} rejected indexed texture SRV t([0-9]+) "
+        r"space ([0-9]+), table slot ([0-9]+): no tracked compatible write", report["error"]
+    )
+    require(fault, "expected a specific indexed texture table fault for this artifact")
+    reg, space, slot = map(int, fault.groups())
+    require(max(reg, space) < 2**32 and slot < 2**20, "invalid fault coordinates")
+
+    # The register, root table offset and captured heap index use different origins.
+    # Only a single Texture2D array can be recorded with subset spans in PFCDSP v1.
+    count = unsigned(capture["omitted_texture_slots"], 1)
+    bindings = inventory["bindings"]
+    gaps = [b for b in bindings if b["binding"]["kind"] == "omitted_textures"]
+    require(gaps, "no explicitly omitted texture runs")
+    first = unsigned(gaps[0]["first_register"])
+    length = unsigned(gaps[0]["count"], 2)
+    end = first + length
+    require(first <= reg < end <= 2**32, "fault is outside the recorded array")
+    expected, total, mapping, result = first, 0, None, None
+    for i, row in enumerate(bindings):
+        require(unsigned(row["id"]) == i, "invalid binding order")
+        binding = row["binding"]
+        gap = binding["kind"] == "omitted_textures"
+        if row["class"] != "srv" or unsigned(row["space"]) != space:
+            require(not gap, "omission outside the rejected register space")
+            continue
+        start = unsigned(row["register"])
+        if unsigned(row["first_register"]) != first:
+            require(not gap and not first <= start < end, "inconsistent declaration")
+            continue
+        source = row["source"]
+        require(unsigned(row["count"]) == length and start == expected
+                and unsigned(row["psv_type"]) == 3 and unsigned(row["psv_kind"]) == 2
+                and source["kind"] == "table", "expected a contiguous Texture2D array")
+        offset = unsigned(source["offset"])
+        index = unsigned(row["heap_index"])
+        span = unsigned(binding["count"], 1) if gap else 1
+        require(index >= offset >= start - first and index + span <= 2**20
+                and start + span <= end, "invalid table or heap bounds")
+        origin = (unsigned(source["parameter"]), offset - (start - first), index - offset)
+        if mapping is None:
+            mapping = origin
+        require(mapping == origin, "inconsistent root table or heap base")
+        if gap:
+            require(set(binding) == {"kind", "count"}, "omitted run carries a descriptor")
+            total += span
+            if start <= reg < start + span:
+                require(offset + reg - start == slot, "fault and table slot disagree")
+                result = dict(space=space, register=reg, first_register=first, count=length,
+                              parameter=origin[0], table_slot=slot, heap_index=index + reg - start,
+                              binding=i, omitted_start=start, omitted_count=span)
+        else:
+            require(binding["kind"] in ("texture", "unwritten_texture", "null_texture_srv"),
+                    "unexpected Texture2D array binding")
+        expected += span
+    require(expected == end and total == count, "incomplete or inconsistent recorded array")
+    require(result is not None, "rejected register was not explicitly omitted")
+    return dict(schema="dispatch-omission.v1", comparison_status="error", error=report["error"],
+                snapshot_checksum=checksum, capture=capture, omitted=result)
+
+
+def explain(inventory, report):
+    checksum = same_capture(inventory, report)
+    require(report["status"] in ("match", "mismatch") and report["error"] is None,
+            "requires a completed comparison")
     recorded, candidate = report["recorded"], report["candidate"]
     require((recorded is None) is report["recorded_skipped"]
             and report["recorded_skipped"] is report["capture"]["guarded_native_required"],
@@ -158,9 +236,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("inventory", type=Path, help="d3d12-replay --dispatch FILE --inspect --json")
     parser.add_argument("report", type=Path, help="comparison JSON for the same capture")
+    parser.add_argument("--omitted-texture", action="store_true",
+                        help="locate a native guard error inside an explicitly omitted Texture2D run")
     args = parser.parse_args()
     try:
-        result = explain(json.loads(args.inventory.read_bytes()), json.loads(args.report.read_bytes()))
+        locate_report = omitted_texture if args.omitted_texture else explain
+        result = locate_report(json.loads(args.inventory.read_bytes()), json.loads(args.report.read_bytes()))
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         parser.error(str(exc))
     print(json.dumps(result, indent=2, sort_keys=True))
