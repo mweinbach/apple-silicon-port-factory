@@ -104,10 +104,10 @@ def references(bindings, count):
     return refs
 
 
-def same_capture(inventory, report):
+def same_capture(inventory, report, schema="dispatch-comparison.v1"):
     require(inventory["schema"] == "dispatch-inspection.v1" and inventory["status"] == "inspected"
             and inventory["executed"] is False, "requires a complete unexecuted inspection")
-    require(report["schema"] == "dispatch-comparison.v1", "unexpected comparison schema")
+    require(report["schema"] == schema, "unexpected comparison schema")
     checksum = hash128(inventory["snapshot_checksum"])
     require(checksum == report["snapshot_checksum"] and inventory["capture"] == report["capture"],
             "inspection and comparison identify different captures")
@@ -186,8 +186,7 @@ def omitted_texture(inventory, report):
                 snapshot_checksum=checksum, capture=capture, omitted=result)
 
 
-def explain(inventory, report):
-    checksum = same_capture(inventory, report)
+def comparison_sides(inventory, report):
     require(report["status"] in ("match", "mismatch") and report["error"] is None,
             "requires a completed comparison")
     recorded, candidate = report["recorded"], report["candidate"]
@@ -226,21 +225,128 @@ def explain(inventory, report):
                 ))
         sides[side] = dict(matched=result["matched"], total_mismatches=result["total_mismatches"],
                            differing_resources=differences)
+    return sides
+
+
+def explain(inventory, report):
+    checksum = same_capture(inventory, report)
+    sides = comparison_sides(inventory, report)
     require(sides and (report["status"] == "match") == all(x["matched"] for x in sides.values()),
             "comparison status contradicts resource results")
     return dict(schema="dispatch-locations.v1", comparison_status=report["status"],
                 snapshot_checksum=checksum, capture=report["capture"], sides=sides)
 
 
+def drift_locations(drift, inventory, refs, initial, mismatches):
+    """Check all counters and visible byte witnesses before reporting coordinates."""
+    images = inventory["resources"]
+    count = unsigned(drift["bytes"])
+    changed = unsigned(drift["resources"])
+    omitted = unsigned(drift["omitted_details"])
+    details = drift["details"]
+    require(isinstance(details, list) and len(details) == min(changed, 64)
+            and len(details) + omitted == changed <= len(images), "invalid detail count")
+    total = initial["retained_bytes"]
+    expected = initial["total_mismatches"]
+    require(abs(expected - mismatches) <= count <= min(total, expected + mismatches),
+            "impossible byte drift")
+    locations = []
+    last = -1
+    shown = 0
+    for item in details:
+        i = unsigned(item["id"])
+        require(last < i < len(images), "out-of-order resource ID")
+        last = i
+        image, row = images[i], initial["resources"][i]
+        n = unsigned(item["bytes"], 1)
+        extent, first = item["extent"], item["first"]
+        start, end = unsigned(extent["start"]), unsigned(extent["end"], 1)
+        runs = unsigned(extent["runs"], 1)
+        require(start == unsigned(first["offset"]) and end <= image["bytes"]
+                and n <= end - start and runs <= min(n, end - start - n + 1)
+                and (runs == 1) == (n == end - start), "inconsistent drift extent")
+        a, b = unsigned(first["initial"]), unsigned(first["actual"])
+        require(a != b and max(a, b) <= 255, "invalid differing bytes")
+        previous = row["first"]
+        if previous and previous["offset"] == start:
+            require(previous["actual"] == a, "first execution byte disagrees")
+        actual = hash128(item["actual_hash"])
+        initial_count = row["mismatches"]
+        changed_count = unsigned(item["mismatches_vs_capture"])
+        require(actual != row["actual_hash"]
+                and (actual == image["after_hash"]) == (changed_count == 0)
+                and abs(initial_count - changed_count) <= n <= initial_count + changed_count
+                and changed_count <= image["bytes"], "invalid resource drift")
+        expected += changed_count - initial_count
+        shown += n
+        locations.append(dict(item, first_location=locate(image, start), bindings=refs[i]))
+    if omitted:
+        require(last + omitted < len(images) and shown + omitted <= count
+                and count <= shown + sum(r["bytes"] for r in images[last + 1:])
+                and abs(expected - mismatches) <= count - shown, "invalid omitted drift")
+    else:
+        require(count == shown and mismatches == expected, "inconsistent drift totals")
+    return dict(drift, details=locations)
+
+
+def repeated_locations(inventory, report):
+    checksum = same_capture(inventory, report, "dispatch-repetitions.v1")
+    first = comparison_sides(inventory, report)
+    mode = report["mode"]
+    require(mode in ("recorded", "native", "native-unoptimized")
+            and ("candidate" in first) == (mode != "recorded")
+            and (mode == "native" or not report["recorded_skipped"]), "invalid replay mode")
+    series = report["repetitions"]
+    n = unsigned(series["requested"], 2)
+    require(n <= 32, "too many repetitions")
+    refs = references(inventory["bindings"], len(inventory["resources"]))
+    output = {}
+    for role in ("recorded", "candidate"):
+        group = series[role]
+        if role not in first:
+            require(group is None, "unexpected execution")
+            continue
+        require(group["complete"] is True and isinstance(group["runs"], list)
+                and len(group["runs"]) == n, "incomplete executions")
+        stable = passed = True
+        initial = report[role]
+        runs = []
+        for index, run in enumerate(group["runs"], 1):
+            count = unsigned(run["mismatches"])
+            require(index == unsigned(run["index"]) and count <= initial["retained_bytes"]
+                    and run["matches_capture"] is (count == 0), "inconsistent execution")
+            passed &= count == 0
+            drift = run["drift_from_first"]
+            if index == 1:
+                require(drift is None and count == initial["total_mismatches"],
+                        "wrong initial execution")
+            else:
+                drift = drift_locations(drift, inventory, refs, initial, count)
+                stable &= drift["bytes"] == 0
+            runs.append(dict(run, drift_from_first=drift))
+        require(group["stable"] is stable and group["matches_capture"] is passed,
+                "inconsistent repetition verdict")
+        output[role] = dict(first=first[role], stable=stable, matches_capture=passed, runs=runs)
+    require((report["status"] == "match") == all(x["matches_capture"] for x in output.values()),
+            "comparison status contradicts repetitions")
+    return dict(schema="dispatch-repetition-locations.v1", comparison_status=report["status"],
+                snapshot_checksum=checksum, capture=report["capture"], sides=output)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("inventory", type=Path, help="d3d12-replay --dispatch FILE --inspect --json")
     parser.add_argument("report", type=Path, help="comparison JSON for the same capture")
-    parser.add_argument("--omitted-texture", action="store_true",
-                        help="locate a native guard error inside an explicitly omitted Texture2D run")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--omitted-texture", action="store_true",
+                       help="locate a native guard error inside an explicitly omitted Texture2D run")
+    group.add_argument("--repetitions", action="store_true",
+                       help="locate differences between completed executions of --repeat N")
     args = parser.parse_args()
     try:
         locate_report = omitted_texture if args.omitted_texture else explain
+        if args.repetitions:
+            locate_report = repeated_locations
         result = locate_report(json.loads(args.inventory.read_bytes()), json.loads(args.report.read_bytes()))
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         parser.error(str(exc))

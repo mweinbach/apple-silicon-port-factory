@@ -8,7 +8,7 @@ import sys
 import tempfile
 import unittest
 
-from locate_dispatch import explain, locate, omitted_texture, references
+from locate_dispatch import explain, locate, omitted_texture, references, repeated_locations
 from test_check_dispatches import comparison
 
 
@@ -52,6 +52,102 @@ def refusal():
                   error=f"native DXIL: native compute {key} rejected indexed texture SRV "
                         "t14 space 4, table slot 7: no tracked compatible write")
     return inventory, report
+
+
+def repeated_fixture():
+    inventory, report = fixture()
+    item = dict(id=0, bytes=1, actual_hash="c"*32, mismatches_vs_capture=1,
+                extent=dict(start=2, end=3, runs=1), first=dict(offset=2, initial=3, actual=5))
+    first = dict(index=1, mismatches=0, matches_capture=True, drift_from_first=None)
+    steady = dict(index=2, mismatches=0, matches_capture=True,
+                  drift_from_first=dict(bytes=0, resources=0, omitted_details=0, details=[]))
+    changed = dict(index=2, mismatches=1, matches_capture=False,
+                   drift_from_first=dict(bytes=1, resources=1, omitted_details=0, details=[item]))
+    report.update(schema="dispatch-repetitions.v1", status="mismatch", repetitions=dict(
+        requested=2,
+        recorded=dict(complete=True, stable=True, matches_capture=True, runs=[first, steady]),
+        candidate=dict(complete=True, stable=False, matches_capture=False, runs=[first, changed]),
+    ))
+    return inventory, report
+
+
+class RepetitionTests(unittest.TestCase):
+    def test_later_difference_invalidates_an_initial_match(self):
+        inventory, report = repeated_fixture()
+        result = repeated_locations(inventory, report)
+        self.assertEqual(result["comparison_status"], "mismatch")
+        self.assertTrue(result["sides"]["recorded"]["stable"])
+        candidate = result["sides"]["candidate"]
+        self.assertTrue(candidate["first"]["matched"])
+        self.assertFalse(candidate["matches_capture"] or candidate["stable"])
+        detail = candidate["runs"][1]["drift_from_first"]["details"][0]
+        self.assertEqual(detail["first_location"], dict(kind="buffer", byte=2))
+        with self.assertRaises(ValueError):
+            explain(inventory, report)
+        with self.assertRaises(ValueError):
+            repeated_locations(*fixture())
+
+    def test_stable_mismatch_and_guarded_replay_are_distinct(self):
+        inventory, report = repeated_fixture()
+        report["capture"]["guarded_native_required"] = True
+        report.update(recorded_skipped=True, recorded=None)
+        report["repetitions"]["recorded"] = None
+        result = repeated_locations(inventory, report)
+        self.assertNotIn("recorded", result["sides"])
+        c = report["candidate"]
+        c.update(matched=False, total_mismatches=1)
+        c["resources"][0].update(actual_hash="c"*32, mismatches=1,
+                                 mismatch_extent=dict(start=2, end=3, runs=1),
+                                 first=dict(offset=2, expected=3, actual=5))
+        series = report["repetitions"]["candidate"]
+        series["stable"] = True
+        series["runs"][0].update(matches_capture=False, mismatches=1)
+        series["runs"][1]["drift_from_first"].update(bytes=0, resources=0, details=[])
+        side = repeated_locations(inventory, report)["sides"]["candidate"]
+        self.assertTrue(side["stable"])
+        self.assertFalse(side["matches_capture"])
+
+    def test_corrupt_or_unfinished_series_are_not_evidence(self):
+        inventory, report = repeated_fixture()
+        group = report["repetitions"]["candidate"]
+        run = group["runs"][1]
+        drift = run["drift_from_first"]
+        detail = drift["details"][0]
+        for obj, key, wrong in [
+            (report, "status", "match"), (report, "mode", "recorded"),
+            (report, "snapshot_checksum", "f"*32), (report["repetitions"], "requested", True),
+            (report["repetitions"], "requested", 33), (group, "complete", False),
+            (group, "stable", True), (group, "matches_capture", True),
+            (group, "runs", [run]), (run, "index", 1), (run, "mismatches", 3),
+            (drift, "omitted_details", 1), (drift, "bytes", 0), (drift, "resources", 2),
+            (detail, "id", 1), (detail, "bytes", 2), (detail, "actual_hash", "a"*32),
+            (detail, "mismatches_vs_capture", 0), (detail["extent"], "runs", 2),
+            (detail["extent"], "end", 5), (detail["first"], "offset", 3),
+            (detail["first"], "initial", 5), (detail["first"], "actual", 256),
+        ]:
+            previous = obj[key]
+            obj[key] = wrong
+            with self.subTest(key=key, wrong=wrong):
+                with self.assertRaises(ValueError):
+                    repeated_locations(inventory, report)
+            obj[key] = previous
+
+    def test_cli_rejects_a_different_snapshot_and_keeps_mismatch_exit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inv, replay = repeated_fixture()
+            (root / "report").write_text(json.dumps(replay))
+            cmd = [sys.executable, Path(__file__).with_name("locate_dispatch.py"),
+                   "--repetitions", root / "inventory", root / "report"]
+            for expected in [1, 2]:
+                (root / "inventory").write_text(json.dumps(inv))
+                result = subprocess.run(cmd, capture_output=True)
+                self.assertEqual(result.returncode, expected, result.stderr)
+                if expected == 1:
+                    self.assertEqual(json.loads(result.stdout)["comparison_status"], "mismatch")
+                else:
+                    self.assertFalse(result.stdout)
+                inv["snapshot_checksum"] = "e"*32
 
 
 class GuardTests(unittest.TestCase):
