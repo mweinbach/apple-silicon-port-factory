@@ -8,7 +8,8 @@ use port_factory::aot::{compile_pe_file_to_rust, AotOptions};
 use port_factory::audit_game::{audit_game_dir, AuditGameOptions, ReadinessLevel};
 use port_factory::dotnet::{audit_dotnet_paths, strip_ready_to_run_file, DotNetRuntimeKind};
 use port_factory::gpu_shaders::{
-    audit_pe_app_capabilities, format_app_capability_report, precompile_shaders_for_paths,
+    audit_pe_app_capabilities, format_app_capability_report, precompile_shaders_with_options,
+    PrecompileOptions,
 };
 use port_factory::json_output::{
     anticheat_audit_data_json, app_audit_data_json, audit_game_data_json, dotnet_audit_data_json,
@@ -557,32 +558,46 @@ pub fn cmd_app_audit(args: &[String]) -> Result<i32> {
 }
 
 pub fn cmd_precompile_shaders(args: &[String]) -> Result<i32> {
-    let mut paths: Vec<PathBuf> = Vec::new();
-    let mut cache_dir: Option<PathBuf> = None;
-    let mut limit: usize = usize::MAX;
-
+    let mut paths = Vec::new();
+    let mut cache_dir = None;
+    let mut options = PrecompileOptions::default();
+    let mut json = false;
     let mut cur = ArgCursor::new(args);
     while let Some(a) = cur.next() {
         match a {
             "--cache" => cache_dir = Some(cur.next_path_or_err("--cache requires DIR")?),
             "--limit" => {
                 let raw = cur.next_or_err("--limit requires N")?;
-                limit = raw
-                    .parse()
-                    .map_err(|_| usage_err(format!("invalid --limit {raw:?}")))?;
+                options.limit = Some(raw.parse()
+                    .map_err(|_| usage_err(format!("invalid --limit {raw:?}")))?);
             }
+            "--jobs" => {
+                let raw = cur.next_or_err("--jobs requires N")?;
+                options.jobs = Some(raw.parse()
+                    .map_err(|_| usage_err(format!("expected a positive --jobs value, got {raw:?}")))?);
+            }
+            "--strict" => options.strict = true,
+            "--json" => json = true,
             s if s.starts_with('-') => return Err(usage_err(format!("unknown flag {s:?}"))),
             p => paths.push(PathBuf::from(p)),
         }
     }
     if paths.is_empty() {
         return Err(usage_err(
-            "usage: port-factory precompile-shaders <FILE_OR_DIR...> [--cache DIR] [--limit N]",
+            "usage: port-factory precompile-shaders <FILE_OR_DIR...> [--cache DIR] [--limit N] [--jobs N] [--strict] [--json]",
         ));
     }
-    let summary = precompile_shaders_for_paths(&paths, cache_dir, limit)?;
+    let summary = precompile_shaders_with_options(&paths, cache_dir, options)?;
+    let failed = options.strict && !summary.complete();
+    let code = if failed { exit_codes::VERIFICATION_FAILED } else { exit_codes::OK };
+    if json {
+        return Ok(emit_json(&JsonEnvelope::with_status(
+            "precompile-shaders", code, summary.data_json(),
+            failed.then(|| "shader inventory is empty or incomplete".into()),
+        )));
+    }
     print!("{}", summary.format_report());
-    Ok(exit_codes::OK)
+    Ok(code)
 }
 
 pub fn cmd_anticheat_audit(args: &[String]) -> Result<i32> {

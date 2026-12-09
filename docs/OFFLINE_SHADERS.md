@@ -23,6 +23,46 @@ export PORT_SHADER_BACKEND=inprocess PORT_SHADER_CACHE="$d/cache" PORT_SHADER_CA
 
 `cargo opsdb -- shader-convert …` accepts the same arguments. Use `--msl-only` to run a supported importer without Apple tools. It prints source unless you pass `--msl-out`. With `--json`, inline source goes in `data.msl`. Building a library from MSL requires Xcode's Metal tools. The MSC path requires Apple's Metal Shader Converter and also DXILConv for legacy DXBC.
 
+## Scan an offline batch
+
+Use `precompile-shaders` for an inventory of discovered shader entries and
+a reusable local library cache. The command accepts explicit DXBC or DXIL
+containers and SPIR-V modules, as well as embedded programs found in a PE
+image. For a loose SPIR-V file it parses the entire file. A valid prefix
+in a malformed module does not count.
+
+```sh
+PORT_SHADER_COMPILER=native "$bin/port-factory" precompile-shaders \
+  "$inputs" --cache "$cache" --jobs 2 --strict --json > batch.json
+```
+
+`--jobs` sets the worker ceiling for the command. Without it, a positive
+`PORT_PREWARM_SHADER_THREADS` caps workers. The scan never starts more
+workers than selected entries or available CPUs. `--limit` selects a
+prefix and reports the remaining eligible entries under `omitted_by_limit`.
+It does not control concurrency.
+
+A portable-only batch opens the Naga cache without starting a Direct3D
+compiler or probing DXILConv. A mixed batch divides the same 512 MiB
+library budget between producers. Both use the original inputs. Repeated
+entries count separately from unique containers and actual compilations.
+
+`--strict` returns exit code 4 for an empty selection, an unreadable or
+unsupported individual input, skipped Wave64 exports, a truncated selection
+or any failed entry. If the shader declares a root signature, strict mode
+requires it to work. The ordinary scan can retry with a covering signature.
+Without `--strict`, successful execution of the survey can still report
+`complete: false`. Inspect `data` in the JSON envelope.
+
+Directory discovery retains its three-level depth bound and exclusions.
+When filenames repeat, each file label starts with its one-based position
+in the sorted input list. Identical bytes can share a library cache entry
+while keeping separate input rows.
+Only discovered exports are in scope. A successful scan does not demonstrate
+a complete PE inventory, runtime binding compatibility, pipeline linkage
+or a draw. Use the [manifest and package checks](SHADER_KIT.md#check-a-direct3d-capture)
+to verify recorded requests with their original roots and state.
+
 ## Direct3D
 
 D3D12 DXIL uses the shared runtime pipeline. Supply the serialized global root used by the actual pipeline. This example checks the source stage and entry, exports the original bytes and generated MSL and saves the report and a cache record.

@@ -21,6 +21,8 @@
 //! 4. **Offline translation and export**:
 //!    - See `dxil_metal::formats` for supported frontends, signatures and target options.
 
+mod batch;
+pub use batch::PrecompileOptions;
 pub mod merge;
 mod offline;
 pub use offline::{convert_shader_file, read_shader_input, write_shader_outputs, ShaderInput};
@@ -465,6 +467,9 @@ pub struct ShaderPrecompileSummary {
     pub dxil_containers: usize,
     pub sm4_5_containers: usize,
     pub spirv_containers: usize,
+    pub workers: usize,
+    pub omitted_by_limit: usize,
+    pub input_issues: Vec<String>,
     pub active_wave32_exports: usize,
     pub active_wave32_converted: usize,
     pub active_wave32_failed: usize,
@@ -478,15 +483,26 @@ pub struct ShaderPrecompileSummary {
     pub failures: Vec<String>,
 }
 
-fn collect_shader_target_files(inputs: &[PathBuf]) -> Vec<PathBuf> {
-    fn collect_recursive(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+fn collect_shader_target_files(inputs: &[PathBuf], issues: &mut Vec<String>) -> Vec<PathBuf> {
+    fn collect_recursive(dir: &Path, depth: usize, out: &mut Vec<PathBuf>, issues: &mut Vec<String>) {
         if depth > 3 {
             return;
         }
-        let Ok(rd) = std::fs::read_dir(dir) else {
-            return;
+        let rd = match std::fs::read_dir(dir) {
+            Ok(rd) => rd,
+            Err(e) => {
+                issues.push(format!("{}: {e}", dir.display()));
+                return;
+            }
         };
-        for entry in rd.flatten() {
+        for entry in rd {
+            let entry = match entry {
+                Ok(x) => x,
+                Err(e) => {
+                    issues.push(format!("{}: {e}", dir.display()));
+                    continue;
+                }
+            };
             let ep = entry.path();
             if ep.is_dir() {
                 let name = ep
@@ -500,7 +516,7 @@ fn collect_shader_target_files(inputs: &[PathBuf]) -> Vec<PathBuf> {
                 ) {
                     continue;
                 }
-                collect_recursive(&ep, depth + 1, out);
+                collect_recursive(&ep, depth + 1, out, issues);
             } else if ep.is_file() {
                 if ep.extension().is_some_and(|e| {
                     let s = e.to_string_lossy();
@@ -525,7 +541,9 @@ fn collect_shader_target_files(inputs: &[PathBuf]) -> Vec<PathBuf> {
         if p.is_file() {
             target_files.push(p.clone());
         } else if p.is_dir() {
-            collect_recursive(p, 0, &mut target_files);
+            collect_recursive(p, 0, &mut target_files, issues);
+        } else {
+            issues.push(format!("{}: missing or inaccessible input", p.display()));
         }
     }
     target_files.sort();
@@ -534,6 +552,7 @@ fn collect_shader_target_files(inputs: &[PathBuf]) -> Vec<PathBuf> {
 }
 
 struct DiscoveredShaders {
+    input_issues: Vec<String>,
     files_scanned: usize,
     files_with_shaders: usize,
     by_binary: BTreeMap<String, (usize, usize, usize)>,
@@ -542,30 +561,54 @@ struct DiscoveredShaders {
 }
 
 fn discover_shaders_for_paths(inputs: &[PathBuf]) -> DiscoveredShaders {
-    let target_files = collect_shader_target_files(inputs);
+    let mut input_issues = Vec::new();
+    let target_files = collect_shader_target_files(inputs, &mut input_issues);
     let mut dxbc: Vec<PeEmbeddedShader> = Vec::new();
     let mut spirv: Vec<PeEmbeddedSpirvShader> = Vec::new();
     let mut files_with_shaders = 0usize;
     let mut by_binary: BTreeMap<String, (usize, usize, usize)> = BTreeMap::new();
 
-    for f in &target_files {
-        let Ok(bytes) = std::fs::read(f) else {
-            continue;
+    // A single label per file, even if two directories contain "main.spv".
+    // Prefix the entire batch on a collision to keep the labels unique
+    // without revealing parent paths or changing ordinary single-file output.
+    let basename = |f: &Path| f.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let mut seen = BTreeSet::new();
+    let qualify = target_files.iter().any(|f| !seen.insert(basename(f)));
+    for (index, f) in target_files.iter().enumerate() {
+        let bytes = match std::fs::read(f) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                input_issues.push(format!("{}: {e}", f.display()));
+                continue;
+            }
         };
-        let name = f
-            .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| f.display().to_string());
+        let name = if qualify {
+            format!("[{}] {}", index + 1, basename(f))
+        } else {
+            basename(f)
+        };
 
         let fmt = detect_shader_format(Some(f), &bytes);
         if fmt == ShaderFormatId::VulkanSpirvBinary {
-            let spv_list = extract_pe_spirv_shaders(&name, &bytes);
-            if !spv_list.is_empty() {
-                files_with_shaders += 1;
-                by_binary.entry(name).or_default().0 += spv_list.len();
-                spirv.extend(spv_list);
-                continue;
+            // A module file has an exact outer boundary. The PE scanner
+            // must not turn a valid prefix into a successful conversion.
+            match dxil_metal::spirv_metal::summarize_spirv(&bytes) {
+                Ok(summary) if !summary.entry_points.is_empty() => {
+                    files_with_shaders += 1;
+                    by_binary.entry(name.clone()).or_default().0 += 1;
+                    spirv.push(PeEmbeddedSpirvShader {
+                        binary_name: name,
+                        file_offset: 0,
+                        spirv_hash: dxil_metal::hash::hash128(&bytes),
+                        spirv_bytes: bytes,
+                        header: summary.header,
+                        entry_points: summary.entry_points,
+                    });
+                }
+                Ok(_) => input_issues.push(format!("{}: no SPIR-V entries", f.display())),
+                Err(e) => input_issues.push(format!("{}: {e}", f.display())),
             }
+            continue;
         }
 
         let extracted_dxbc = extract_pe_shaders(&name, &bytes);
@@ -576,6 +619,11 @@ fn discover_shaders_for_paths(inputs: &[PathBuf]) -> DiscoveredShaders {
         };
 
         let count = extracted_dxbc.len() + extracted_spirv.len();
+        if fmt != ShaderFormatId::PeEmbeddedContainer
+            && !matches!(extracted_dxbc.as_slice(), [sh] if sh.file_offset == 0 && sh.dxbc_bytes.len() == bytes.len())
+        {
+            input_issues.push(format!("{}: no complete standalone shader ({})", f.display(), fmt.code()));
+        }
         if count > 0 {
             files_with_shaders += 1;
             by_binary.entry(name).or_default().0 += count;
@@ -584,7 +632,9 @@ fn discover_shaders_for_paths(inputs: &[PathBuf]) -> DiscoveredShaders {
         }
     }
 
+    input_issues.sort();
     DiscoveredShaders {
+        input_issues,
         files_scanned: target_files.len(),
         files_with_shaders,
         by_binary,
@@ -610,17 +660,24 @@ fn select_shader_compile_jobs<'a>(
     all_dxbc_shaders: &'a [PeEmbeddedShader],
     all_spirv_shaders: &'a [PeEmbeddedSpirvShader],
     limit: usize,
-) -> (Vec<ShaderCompileJob<'a>>, usize) {
+) -> (Vec<ShaderCompileJob<'a>>, usize, usize, Vec<String>) {
     let mut wave64_skipped = 0usize;
+    let mut omitted = 0;
+    let mut issues = Vec::new();
     let mut jobs: Vec<ShaderCompileJob<'_>> = Vec::new();
-    'outer_dxbc: for sh in all_dxbc_shaders {
+    for sh in all_dxbc_shaders {
+        let exports = sh.exports();
+        if exports.is_empty() {
+            issues.push(format!("{}@{:#x}: no shader exports", sh.binary_name, sh.file_offset));
+        }
         if sh.is_wave64 {
-            wave64_skipped += sh.exports().len();
+            wave64_skipped += exports.len();
             continue;
         }
-        for exp in sh.exports() {
+        for exp in exports {
             if jobs.len() >= limit {
-                break 'outer_dxbc;
+                omitted += 1;
+                continue;
             }
             jobs.push(ShaderCompileJob::Dxbc {
                 shader: sh,
@@ -629,10 +686,11 @@ fn select_shader_compile_jobs<'a>(
             });
         }
     }
-    'outer_spirv: for spv in all_spirv_shaders {
+    for spv in all_spirv_shaders {
         for ep in &spv.entry_points {
             if jobs.len() >= limit {
-                break 'outer_spirv;
+                omitted += 1;
+                continue;
             }
             jobs.push(ShaderCompileJob::Spirv {
                 shader: spv,
@@ -641,7 +699,7 @@ fn select_shader_compile_jobs<'a>(
             });
         }
     }
-    (jobs, wave64_skipped)
+    (jobs, wave64_skipped, omitted, issues)
 }
 
 /// Pure discovery + cap + deterministic ordering planner (requires no Metal Shader Converter
@@ -652,7 +710,7 @@ pub(crate) fn plan_shader_precompile_jobs(
     limit: usize,
 ) -> Vec<(String, String, String)> {
     let discovered = discover_shaders_for_paths(inputs);
-    let (jobs, _) = select_shader_compile_jobs(&discovered.dxbc, &discovered.spirv, limit);
+    let (jobs, ..) = select_shader_compile_jobs(&discovered.dxbc, &discovered.spirv, limit);
     jobs.into_iter()
         .map(|job| match job {
             ShaderCompileJob::Dxbc {
@@ -670,12 +728,23 @@ pub(crate) fn plan_shader_precompile_jobs(
 }
 
 /// Scans one or more files or directories (`.exe`, `.dll`, `.dxbc`, `.dxil`, `.cso`, `.fxo`,
-/// `.spv`, `.spirv`, `.wgsl`, `.metal`) for DirectX `DXBC`/`DXIL` and Vulkan `SPIR-V` shaders
+/// `.spv`, `.spirv`) for DirectX `DXBC`/`DXIL` and Vulkan `SPIR-V` shaders
 /// and AOT pre-compiles them into `cache_dir` (defaulting to `~/Translator/ShaderCache`).
 pub fn precompile_shaders_for_paths(
     inputs: &[PathBuf],
     cache_dir: Option<PathBuf>,
     limit: usize,
+) -> Result<ShaderPrecompileSummary> {
+    precompile_shaders_with_options(
+        inputs, cache_dir, PrecompileOptions { limit: Some(limit), ..Default::default() },
+    )
+}
+
+/// Scan and compile with a launch-local worker budget and explicit admission policy.
+pub fn precompile_shaders_with_options(
+    inputs: &[PathBuf],
+    cache_dir: Option<PathBuf>,
+    options: PrecompileOptions,
 ) -> Result<ShaderPrecompileSummary> {
     let t0 = Instant::now();
     let resolved_cache_dir = cache_dir.unwrap_or_else(WinFs::default_shader_cache_dir);
@@ -683,6 +752,7 @@ pub fn precompile_shaders_for_paths(
         .with_context(|| format!("create shader cache dir {}", resolved_cache_dir.display()))?;
 
     let DiscoveredShaders {
+        mut input_issues,
         files_scanned,
         files_with_shaders,
         mut by_binary,
@@ -701,8 +771,10 @@ pub fn precompile_shaders_for_paths(
     let unique_containers = unique_hashes.len();
 
     let compile_opts = CompileOptions::default();
-    let (jobs, wave64_skipped) =
-        select_shader_compile_jobs(&all_dxbc_shaders, &all_spirv_shaders, limit);
+    let (jobs, wave64_skipped, omitted_by_limit, issues) = select_shader_compile_jobs(
+        &all_dxbc_shaders, &all_spirv_shaders, options.limit.unwrap_or(usize::MAX),
+    );
+    input_issues.extend(issues);
     // Only selected exports can require a producer. Share the old memory
     // budget across the two independent caches for a mixed batch.
     let direct = jobs.iter().any(|j| matches!(j, ShaderCompileJob::Dxbc { .. }));
@@ -723,10 +795,14 @@ pub fn precompile_shaders_for_paths(
         result: std::result::Result<(String, usize), String>,
     }
 
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .min(jobs.len().max(1));
+    let requested = options.jobs.map(|n| n.get()).or_else(|| {
+        std::env::var("PORT_PREWARM_SHADER_THREADS").ok()?.parse().ok()
+    });
+    let threads = batch::worker_count(
+        requested,
+        std::thread::available_parallelism().map_or(4, |n| n.get()),
+        jobs.len(),
+    );
     let next_job = std::sync::atomic::AtomicUsize::new(0);
     let outcomes = std::sync::Mutex::new(Vec::with_capacity(jobs.len()));
 
@@ -749,6 +825,12 @@ pub fn precompile_shaders_for_paths(
                                 std::sync::Arc<dxil_metal::CompiledShader>,
                                 dxil_metal::Error,
                             > {
+                                if sh.has_rts0 && options.strict {
+                                    let rs = pipeline.root_signature(&sh.dxbc_bytes)?;
+                                    let req = CompileRequest::new(&sh.dxbc_bytes, Some(&rs), &compile_opts)
+                                        .entry_point(entry_point);
+                                    return pipeline.compile(&req);
+                                }
                                 if sh.has_rts0 {
                                     if let Ok(rs) = pipeline.root_signature(&sh.dxbc_bytes) {
                                         let req = CompileRequest::new(
@@ -887,6 +969,9 @@ pub fn precompile_shaders_for_paths(
         dxil_containers,
         sm4_5_containers,
         spirv_containers,
+        workers: threads,
+        input_issues,
+        omitted_by_limit,
         active_wave32_exports,
         active_wave32_converted,
         active_wave32_failed,
@@ -907,7 +992,7 @@ impl ShaderPrecompileSummary {
         let pct = if self.active_wave32_exports > 0 {
             (self.active_wave32_converted as f64 / self.active_wave32_exports as f64) * 100.0
         } else {
-            100.0
+            0.0
         };
         let _ = writeln!(
             out,
@@ -969,7 +1054,7 @@ impl ShaderPrecompileSummary {
         );
         let _ = writeln!(
             out,
-            "  Active shaders         : {} / {} converted ({:.2}%, {} failed)",
+            "  Selected entries       : {} / {} converted ({:.2}%, {} failed)",
             self.active_wave32_converted,
             self.active_wave32_exports,
             pct,
@@ -977,9 +1062,13 @@ impl ShaderPrecompileSummary {
         );
         let _ = writeln!(
             out,
-            "  AMD Wave64 skipped     : {} (unused when reporting WaveLaneCount=32)",
-            self.wave64_skipped
+            "  Export inventory       : {} ({} workers, {} Wave64 skipped, {} over limit)",
+            if self.complete() { "complete" } else { "incomplete" },
+            self.workers, self.wave64_skipped, self.omitted_by_limit,
         );
+        for issue in &self.input_issues {
+            let _ = writeln!(out, "  Input issue            : {issue}");
+        }
         let _ = writeln!(
             out,
             "  Metal .metallib output : {:.2} MB ({} disk cache hits, {} new compiles in {:.2}s)",
@@ -998,7 +1087,13 @@ impl ShaderPrecompileSummary {
             );
             let _ = writeln!(out, "    {}", "-".repeat(78));
             for (bin, (containers, ok, total)) in &self.by_binary {
-                let status = if *ok == *total { "100% READY" } else { "PARTIAL" };
+                let status = if *total == 0 {
+                    "UNTESTED"
+                } else if ok == total {
+                    "SELECTED OK"
+                } else {
+                    "PARTIAL"
+                };
                 let _ = writeln!(
                     out,
                     "    {:42} {:>10} {:>5} / {:<5} {:>10}",

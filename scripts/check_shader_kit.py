@@ -130,6 +130,56 @@ def check_program(tool, validator, src, work, env, target):
     print(f"{target} reproduced and verified a standalone Vulkan program")
 
 
+def check_batch(tool, src, root, env):
+    """Prove that a portable-only batch never selects a Direct3D producer."""
+    batch = root / "batch"
+    batch.mkdir()
+    work = root / "cache"
+    data = (src / "empty.spv").read_bytes()
+    for name in ("one.spv", "two.spirv"):
+        (batch / name).write_bytes(data)
+    # No Direct3D producer can accept this setting. The Naga path must
+    # remain independent, even with a usable helper alongside the CLI.
+    portable = dict(env, PORT_SHADER_COMPILER="invalid-for-direct3d", PORT_SHADER_BACKEND="inprocess")
+
+    def run(expected, *extra, environment=portable):
+        result = subprocess.run(
+            [tool, "precompile-shaders", batch, "--cache", work, "--strict", "--json", "--jobs", "1", *extra],
+            env=environment, capture_output=True,
+        )
+        if result.returncode != expected:
+            raise SystemExit(f"Unexpected batch exit {result.returncode}. {result.stderr[-500:]!r} {result.stdout[-500:]!r}")
+        report = json.loads(result.stdout)
+        stats = report["data"]
+        passed = expected == 0
+        if (report["ok"] is not passed or report["exit_code"] != expected
+                or stats["complete"] is not passed or stats["workers"] != 1
+                or stats["direct3d_namespace"] is not None):
+            raise SystemExit(f"Invalid batch report {report}")
+        return stats
+
+    cold = run(0)
+    warm = run(0)
+    for result in (cold, warm):
+        if (result["spirv"], result["unique_containers"], result["converted"], result["failed"]) != (2, 1, 2, 0):
+            raise SystemExit(f"Incorrect portable batch totals {result}")
+    if (cold["new_compiles"] != 1 or warm["new_compiles"] or not warm["disk_hits"]
+            or not cold["portable_namespace"] or cold["portable_namespace"] != warm["portable_namespace"]):
+        raise SystemExit("The portable cache was not reused across processes")
+    limited = run(4, "--limit", "1")
+    if limited["omitted_by_limit"] != 1 or limited["selected"] != 1:
+        raise SystemExit("The selected prefix concealed an omitted entry")
+    (batch / "truncated.spv").write_bytes(data + b"\x01")
+    broken = run(4)
+    if broken["converted"] != 2 or len(broken["input_issues"]) != 1:
+        raise SystemExit("An incomplete module was mistaken for a valid input")
+    (batch / "truncated.spv").unlink()
+    disabled = run(4, environment=dict(portable, PORT_SHADER_BACKEND="cache-only"))
+    if disabled["failed"] != 2 or disabled["new_compiles"] or disabled["converted"]:
+        raise SystemExit("A fresh cache-only process accepted unkeyed SPIR-V")
+    print("Verified standalone SPIR-V conversion, fresh disk reuse and three refusal cases")
+
+
 def check_drivers(kit):
     for kind in ("capture", "sealed"):
         directory = kit / "moltenvk" / kind
@@ -171,6 +221,7 @@ def main():
         root = Path(tmp).resolve()
         src = root / "src"
         subprocess.run([kit / "shader_inputs", src], env=env, check=True)
+        check_batch(kit / "port-factory", src, root, env)
         for sdk, target in targets:
             work = root / target
             work.mkdir()
