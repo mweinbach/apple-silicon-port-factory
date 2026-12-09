@@ -14,10 +14,9 @@
 //!   exist at open, the session runs in compaction mode: lookups go through the compiler with all
 //!   archives as `lookupArchives`, which is fast since the binaries come from the archives, and
 //!   the serializer captures every pipeline used. Flush durably publishes and verifies the
-//!   replacement archive + `.idx` sidecar before deleting ONLY pre-existing indexed shards whose
-//!   verified key sets are demonstrably covered by the replacement. Uncovered, unindexed, or
-//!   empty-index shards are retained and deferred so subsequent boots do not repeatedly compact
-//!   them.
+//!   replacement archive + `.idx` sidecar. Deletion requires a complete, nonempty index
+//!   and replacement coverage for every key. Older indexes can still accelerate lookups,
+//!   but cannot prove that the archive contains no unkeyed pipelines.
 //! * Optional in-memory deduplication: pass a key (e.g. a hash of the shader cache keys plus
 //!   the fixed-function state) and repeated requests return the same pipeline object.
 //!
@@ -105,7 +104,7 @@ const ARCHIVE_EXT: &str = "mtl4a";
 const IDX_EXT: &str = "idx";
 const TMP_PREFIX: &str = "tmp-";
 const IDX_MAGIC: [u8; 4] = *b"M4IX";
-const IDX_VERSION: u32 = 1;
+const IDX_VERSION: u32 = 2;
 const KIND_COMPUTE: u8 = 1;
 const KIND_RENDER: u8 = 2;
 const PREWARMED_MANIFESTS_FILE: &str = "prewarmed_manifests.txt";
@@ -664,9 +663,22 @@ struct BgFlushState {
 struct LoadedShard {
     path: PathBuf,
     file_name: String,
-    /// Verified non-empty key set loaded from `.idx` at open. `None` means the shard had a
-    /// missing, corrupt, or empty `.idx` and must NEVER be deleted by compaction.
-    indexed_keys: Option<HashSet<(u8, u128)>>,
+    /// Only a complete, nonempty index can prove that the shard is safe to retire.
+    indexed_keys: Option<Vec<(u8, u128)>>,
+}
+
+impl LoadedShard {
+    /// Both the publication decision and retirement must use the same coverage proof.
+    /// Called under the directory's exclusive lock.
+    fn covered_by(&self, replacement_keys: &HashSet<(u8, u128)>) -> bool {
+        let Some(opened) = &self.indexed_keys else {
+            return false;
+        };
+        opened.iter().all(|key| replacement_keys.contains(key))
+            && read_archive_index(&self.path)
+                .and_then(ArchiveIndex::complete_keys)
+                .is_some_and(|current| current == *opened)
+    }
 }
 
 struct PendingFlush {
@@ -731,22 +743,43 @@ fn idx_path(archive_path: &Path) -> PathBuf {
     archive_path.with_extension(IDX_EXT)
 }
 
-/// Strictly read-only validator and reader for an archive's `.idx` sidecar. Never mutates disk.
-fn read_archive_index(archive_path: &Path) -> Option<Vec<(u8, u128)>> {
-    let expected_len = std::fs::metadata(archive_path).ok()?.len();
-    if expected_len == 0 {
+struct ArchiveIndex {
+    keys: Vec<(u8, u128)>,
+    // v1 never recorded this bit. Even a populated v1 index may omit pipeline states.
+    has_unkeyed: Option<bool>,
+}
+
+impl ArchiveIndex {
+    fn complete_keys(self) -> Option<Vec<(u8, u128)>> {
+        (self.has_unkeyed == Some(false) && !self.keys.is_empty()).then_some(self.keys)
+    }
+}
+
+/// Strictly read-only. An unusable sidecar falls back to probing the archive.
+fn read_archive_index(archive_path: &Path) -> Option<ArchiveIndex> {
+    let archive = std::fs::symlink_metadata(archive_path).ok()?;
+    if !archive.is_file() || archive.len() == 0 {
         return None;
     }
-    let idx_p = idx_path(archive_path);
-    let b = std::fs::read(&idx_p).ok()?;
+    let idx = idx_path(archive_path);
+    let b = crate::pso_manifest::read_regular_file_nofollow(idx.parent()?, Path::new(idx.file_name()?)).ok()?;
     if b.len() < 28 || b[..4] != IDX_MAGIC {
         return None;
     }
     let version = u32::from_le_bytes(b[4..8].try_into().ok()?);
     let archive_len = u64::from_le_bytes(b[8..16].try_into().ok()?);
     let count = u32::from_le_bytes(b[16..20].try_into().ok()?) as usize;
-    let payload_end = 20usize.checked_add(count.checked_mul(17)?)?;
-    if version != IDX_VERSION || archive_len != expected_len || b.len() != payload_end + 8 {
+    let (start, has_unkeyed) = match version {
+        1 => (20usize, None),
+        IDX_VERSION => match u32::from_le_bytes(b[20..24].try_into().ok()?) {
+            0 => (24, Some(false)),
+            1 => (24, Some(true)),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let payload_end = start.checked_add(count.checked_mul(17)?)?;
+    if archive_len != archive.len() || b.len() != payload_end.checked_add(8)? {
         return None;
     }
     let expected_sum = crate::hash::xxh64(&b[..payload_end], 0).to_le_bytes();
@@ -755,26 +788,31 @@ fn read_archive_index(archive_path: &Path) -> Option<Vec<(u8, u128)>> {
     }
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
-        let off = 20 + i * 17;
+        let off = start + i * 17;
         let kind = b[off];
         if kind != KIND_COMPUTE && kind != KIND_RENDER {
             return None;
         }
         let key = u128::from_le_bytes(b[off + 1..off + 17].try_into().ok()?);
+        // Both writers canonicalize the typed keys before checksumming the payload.
+        if out.last().is_some_and(|last| *last >= (kind, key)) {
+            return None;
+        }
         out.push((kind, key));
     }
-    Some(out)
+    Some(ArchiveIndex { keys: out, has_unkeyed })
 }
 
-fn encode_archive_index(archive_len: u64, keys: &[(u8, u128)]) -> Vec<u8> {
+fn encode_archive_index(archive_len: u64, keys: &[(u8, u128)], has_unkeyed: bool) -> Vec<u8> {
     let mut sorted: Vec<(u8, u128)> = keys.to_vec();
     sorted.sort_unstable();
     sorted.dedup();
-    let mut buf = Vec::with_capacity(28 + sorted.len() * 17);
+    let mut buf = Vec::with_capacity(32 + sorted.len() * 17);
     buf.extend_from_slice(&IDX_MAGIC);
     buf.extend_from_slice(&IDX_VERSION.to_le_bytes());
     buf.extend_from_slice(&archive_len.to_le_bytes());
     buf.extend_from_slice(&(sorted.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&u32::from(has_unkeyed).to_le_bytes());
     for &(kind, key) in &sorted {
         buf.push(kind);
         buf.extend_from_slice(&key.to_le_bytes());
@@ -784,11 +822,15 @@ fn encode_archive_index(archive_len: u64, keys: &[(u8, u128)]) -> Vec<u8> {
     buf
 }
 
-fn write_archive_index_durable(archive_path: &Path, keys: &[(u8, u128)]) -> Result<(), Error> {
+fn write_archive_index_durable(
+    archive_path: &Path,
+    keys: &[(u8, u128)],
+    has_unkeyed: bool,
+) -> Result<(), Error> {
     let archive_len = std::fs::metadata(archive_path)
         .map_err(|e| Error::Io(format!("pso cache: stat {}: {e}", archive_path.display())))?
         .len();
-    let buf = encode_archive_index(archive_len, keys);
+    let buf = encode_archive_index(archive_len, keys, has_unkeyed);
     let dst = idx_path(archive_path);
     let base_name = dst
         .file_name()
@@ -808,17 +850,24 @@ fn verify_published_archive(
     device: &ProtocolObject<dyn MTLDevice>,
     archive_path: &Path,
     expected_keys: &[(u8, u128)],
+    has_unkeyed: bool,
     verify_metal: bool,
 ) -> Result<HashSet<(u8, u128)>, Error> {
     check_archive_file(archive_path)?;
-    let disk_keys = read_archive_index(archive_path).ok_or_else(|| {
+    let index = read_archive_index(archive_path).ok_or_else(|| {
         Error::Io(format!(
             "pso cache: published archive {} failed index verification",
             archive_path.display()
         ))
     })?;
     let expected_set: HashSet<(u8, u128)> = expected_keys.iter().copied().collect();
-    let disk_set: HashSet<(u8, u128)> = disk_keys.into_iter().collect();
+    if index.has_unkeyed != Some(has_unkeyed) {
+        return Err(Error::Io(format!(
+            "pso cache: published index coverage mismatch for {}",
+            archive_path.display()
+        )));
+    }
+    let disk_set: HashSet<(u8, u128)> = index.keys.into_iter().collect();
     if disk_set != expected_set {
         return Err(Error::Io(format!(
             "pso cache: published index key mismatch for {} (expected {}, got {})",
@@ -855,8 +904,8 @@ fn scan_on_disk_verified_keys(dir: &Path, exclude_path: Option<&Path>) -> HashSe
         if p.extension().and_then(|e| e.to_str()) != Some(ARCHIVE_EXT) {
             continue;
         }
-        if let Some(entries) = read_archive_index(&p) {
-            out.extend(entries);
+        if let Some(index) = read_archive_index(&p) {
+            out.extend(index.keys);
         }
     }
     out
@@ -1155,8 +1204,8 @@ pub fn inspect_device_cache(
                 Some(ARCHIVE_EXT) => {
                     summary.archive_files += 1;
                     summary.total_archive_bytes += std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
-                    if let Some(entries) = read_archive_index(&p) {
-                        summary.indexed_keys += entries.len();
+                    if let Some(index) = read_archive_index(&p) {
+                        summary.indexed_keys += index.keys.len();
                     }
                 }
                 Some(IDX_EXT) => {
@@ -1249,15 +1298,12 @@ impl PipelineCache {
                 match r {
                     Ok(a) => {
                         let slot = archives.len();
-                        let indexed_keys = if let Some(entries) = read_archive_index(&p) {
-                            for &(kind, key) in &entries {
-                                key_to_archive.insert((kind, key), slot);
-                                initial_indexed_keys.insert((kind, key));
+                        let indexed_keys = if let Some(index) = read_archive_index(&p) {
+                            for &key in &index.keys {
+                                key_to_archive.insert(key, slot);
+                                initial_indexed_keys.insert(key);
                             }
-                            // Only archives with a non-empty verified `.idx` are eligible for
-                            // coverage-proven compaction deletion (an empty `.idx` indicates
-                            // unkeyed pipeline(s) whose identity cannot be verified via `.idx`).
-                            (!entries.is_empty()).then(|| entries.into_iter().collect())
+                            index.complete_keys()
                         } else {
                             unindexed_archives.push(slot);
                             None
@@ -2190,51 +2236,37 @@ impl FlushCore {
         if self.take_fail_point(FlushFailPoint::WriteIndex) {
             return Err(Error::Io("pso cache: injected write archive index failure".into()));
         }
-        write_archive_index_durable(&pf.dst_archive, &pf.keys)?;
+        write_archive_index_durable(&pf.dst_archive, &pf.keys, pf.has_unkeyed)?;
         fs_sync::sync_dir(dir)?;
 
         #[cfg(test)]
         if self.take_fail_point(FlushFailPoint::VerifyPublished) {
             return Err(Error::Io("pso cache: injected published archive verification failure".into()));
         }
-        let verified = verify_published_archive(&self.device, &pf.dst_archive, &pf.keys, is_compacting)?;
+        let verified = verify_published_archive(
+            &self.device,
+            &pf.dst_archive,
+            &pf.keys,
+            pf.has_unkeyed,
+            is_compacting,
+        )?;
         self.counters.archives_written.fetch_add(1, Ordering::Relaxed);
         Ok(Some((pf.dst_archive.clone(), verified)))
     }
 
-    /// Counts how many still-existing pre-opened indexed shards on disk have verified non-empty
-    /// `.idx` key sets completely contained in `replacement_keys`. Called under `LOCK_EX`.
+    /// Counts complete shards covered by the prospective replacement, under `LOCK_EX`.
     fn count_covered_candidates_locked(&self, replacement_keys: &HashSet<(u8, u128)>) -> usize {
-        if replacement_keys.is_empty() {
-            return 0;
-        }
-        let shards = self.loaded_shards.lock().unwrap();
-        let mut covered = 0usize;
-        for shard in shards.iter() {
-            let Some(ref opened_keys) = shard.indexed_keys else {
-                continue;
-            };
-            if !shard.path.is_file() {
-                continue;
-            }
-            let Some(disk_entries) = read_archive_index(&shard.path) else {
-                continue;
-            };
-            if disk_entries.is_empty() {
-                continue;
-            }
-            let disk_set: HashSet<(u8, u128)> = disk_entries.into_iter().collect();
-            if disk_set == *opened_keys && disk_set.is_subset(replacement_keys) {
-                covered += 1;
-            }
-        }
-        covered
+        self.loaded_shards
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|shard| shard.covered_by(replacement_keys))
+            .count()
     }
 
     /// Under `LOCK_EX`, deletes ONLY pre-opened shards that:
     /// 1. Are not one of the newly published replacement paths,
-    /// 2. Had a verified non-empty `.idx` at open AND still have an identical verified non-empty
-    ///    `.idx` on disk right now, AND
+    /// 2. Have the same complete, nonempty, verified index now as at open, AND
     /// 3. Have 100% of their keys present in `verified_replacement_keys` (proven from durably
     ///    published, verified replacement archive(s) on disk).
     /// Records all remaining uncovered eligible shards in `compaction_state.txt` so subsequent
@@ -2261,19 +2293,7 @@ impl FlushCore {
                 deleted_names.insert(shard.file_name);
                 continue;
             }
-            let can_delete = match &shard.indexed_keys {
-                Some(opened_keys) if !opened_keys.is_empty() && !verified_replacement_keys.is_empty() => {
-                    match read_archive_index(&shard.path) {
-                        Some(disk_entries) if !disk_entries.is_empty() => {
-                            let disk_set: HashSet<(u8, u128)> = disk_entries.into_iter().collect();
-                            disk_set == *opened_keys && disk_set.is_subset(verified_replacement_keys)
-                        }
-                        _ => false,
-                    }
-                }
-                _ => false,
-            };
-            if can_delete {
+            if shard.covered_by(verified_replacement_keys) {
                 let _ = std::fs::remove_file(&shard.path);
                 let _ = std::fs::remove_file(idx_path(&shard.path));
                 deleted_names.insert(shard.file_name);
@@ -2493,8 +2513,8 @@ impl FlushCore {
             // rely on for shard coverage is intact and has a valid `.idx` sidecar right now.
             for rp in &replacement_paths {
                 if check_archive_file(rp).is_ok() {
-                    if let Some(entries) = read_archive_index(rp) {
-                        verified_keys.extend(entries);
+                    if let Some(index) = read_archive_index(rp) {
+                        verified_keys.extend(index.keys);
                     }
                 }
             }
@@ -3367,6 +3387,164 @@ kernel void cvt_f16(device const float* inp [[buffer(0)]], device half* outp [[b
         }
     }
 
+    fn reseal_index(bytes: &mut [u8]) {
+        let (payload, checksum) = bytes.split_at_mut(bytes.len() - 8);
+        checksum.copy_from_slice(&crate::hash::xxh64(payload, 0).to_le_bytes());
+    }
+
+    fn as_legacy_index(mut bytes: Vec<u8>) -> Vec<u8> {
+        bytes[4..8].copy_from_slice(&1u32.to_le_bytes());
+        bytes.drain(20..24);
+        reseal_index(&mut bytes);
+        bytes
+    }
+
+    #[test]
+    fn compaction_requires_proof_of_all_keys_at_open_and_at_retirement() {
+        let dir = std::env::temp_dir().join(format!(
+            "dxil_pso_index_{}_{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("one.mtl4a");
+        std::fs::write(&path, b"container").unwrap();
+        let idx = idx_path(&path);
+        let keys = [(KIND_COMPUTE, 3), (KIND_RENDER, 3)];
+        let good = encode_archive_index(9, &[keys[1], keys[0], keys[1]], false);
+        std::fs::write(&idx, &good).unwrap();
+        let shard = LoadedShard {
+            path: path.clone(),
+            file_name: "one.mtl4a".into(),
+            indexed_keys: read_archive_index(&path).unwrap().complete_keys(),
+        };
+        assert_eq!(shard.indexed_keys.as_deref(), Some(keys.as_slice()));
+        let replacement = HashSet::from(keys);
+        assert!(shard.covered_by(&replacement));
+        assert!(!shard.covered_by(&HashSet::from([keys[0]])));
+
+        // Re-check the coverage bit under the deletion lock, even if all typed keys match.
+        for bytes in [as_legacy_index(good.clone()), encode_archive_index(9, &keys, true)] {
+            std::fs::write(&idx, bytes).unwrap();
+            let index = read_archive_index(&path).unwrap();
+            assert_eq!(index.keys, keys);
+            assert!(index.complete_keys().is_none());
+            assert!(!shard.covered_by(&replacement));
+        }
+        std::fs::write(&idx, encode_archive_index(9, &[], false)).unwrap();
+        assert!(read_archive_index(&path).unwrap().complete_keys().is_none());
+
+        // A fresh checksum cannot legitimize unknown flags, versions, duplicate keys or bad sizes.
+        for (offset, value) in [(20, 2), (4, 3), (41, KIND_COMPUTE), (16, 9), (8, 8)] {
+            let mut bad = good.clone();
+            bad[offset] = value;
+            reseal_index(&mut bad);
+            std::fs::write(&idx, bad).unwrap();
+            assert!(read_archive_index(&path).is_none(), "offset {offset}");
+        }
+        let mut stale = good.clone();
+        stale[20] ^= 1;
+        std::fs::write(&idx, stale).unwrap();
+        assert!(read_archive_index(&path).is_none());
+        #[cfg(unix)]
+        {
+            let copy = dir.join("elsewhere.idx");
+            std::fs::write(&copy, good).unwrap();
+            std::fs::remove_file(&idx).unwrap();
+            std::os::unix::fs::symlink(&copy, &idx).unwrap();
+            assert!(read_archive_index(&path).is_none());
+            assert!(!shard.covered_by(&replacement));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn compaction_preserves_unkeyed_members_of_mixed_archives() {
+        check_mixed_archive(false);
+    }
+
+    #[test]
+    fn legacy_keys_still_resolve_but_cannot_prove_compaction_coverage() {
+        check_mixed_archive(true);
+    }
+
+    fn check_mixed_archive(legacy: bool) {
+        let Some(dev) = objc2_metal::MTLCreateSystemDefaultDevice() else {
+            return;
+        };
+        if !dev.supportsFamily(objc2_metal::MTLGPUFamily::Metal4) {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "dxil_pso_mixed_{}_{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let cfg = PipelineCacheConfig {
+            dir: Some(dir.clone()),
+            max_archives: 1,
+            flush_on_drop: false,
+        };
+        let keyed = [(0xA1, "key_a", 1), (0xB2, "key_b", 2), (0xC3, "key_c", 3)];
+        let build = |cache: &PipelineCache, (key, name, value): (u128, &str, u32)| {
+            let lib = cache.library_from_source(name, &test_msl_kernel(name, value)).unwrap();
+            let _ = cache.compute_pipeline_from_function(Some(key), &lib, name).unwrap();
+        };
+        let seed = PipelineCache::open(&dev, &cfg).unwrap();
+        build(&seed, keyed[0]);
+        let other = seed.library_from_source("other", &test_msl_kernel("other", 4)).unwrap();
+        let _ = seed.compute_pipeline_from_function(None, &other, "other").unwrap();
+        let mixed = seed.flush_incremental().unwrap().unwrap();
+        build(&seed, keyed[1]);
+        let b = seed.flush_incremental().unwrap().unwrap();
+        build(&seed, keyed[2]);
+        let c = seed.flush_incremental().unwrap().unwrap();
+        drop(seed);
+
+        if legacy {
+            let idx = idx_path(&mixed);
+            std::fs::write(&idx, as_legacy_index(std::fs::read(&idx).unwrap())).unwrap();
+        }
+        let index = read_archive_index(&mixed).unwrap();
+        assert_eq!(index.has_unkeyed, (!legacy).then_some(true));
+        assert_eq!(index.keys, [(KIND_COMPUTE, keyed[0].0)]);
+
+        // The compactor sees all named keys but never builds the other pipeline.
+        let compact = PipelineCache::open(&dev, &cfg).unwrap();
+        assert!(compact.is_compacting());
+        assert_eq!(compact.indexed_key_count(), 3);
+        let before = run_archive_only(|| compact.compute_pipeline_from_function(None, &other, "other"));
+        assert!(before.is_ok(), "unkeyed pipeline missing before compaction: {before:?}");
+        for row in keyed {
+            build(&compact, row);
+        }
+        let replacement = compact.flush().unwrap().unwrap();
+        drop(compact);
+
+        assert!(replacement.is_file() && idx_path(&replacement).is_file());
+        assert!(!b.exists() && !c.exists(), "fully keyed archives should retire");
+        let reader = PipelineCache::open(&dev, &cfg).unwrap();
+        let after = run_archive_only(|| reader.compute_pipeline_from_function(None, &other, "other"));
+        assert!(
+            after.is_ok() && mixed.is_file() && idx_path(&mixed).is_file(),
+            "lost an unkeyed pipeline during compaction: {after:?}, retained={}",
+            mixed.is_file()
+        );
+        assert!(!reader.is_compacting());
+        for (key, name, value) in keyed {
+            let lib = reader.library_from_source(name, &test_msl_kernel(name, value)).unwrap();
+            run_archive_only(|| reader.compute_pipeline_from_function(Some(key), &lib, name)).unwrap();
+        }
+        let missing = reader.library_from_source("missing", &test_msl_kernel("missing", 5)).unwrap();
+        let miss = run_archive_only(|| reader.compute_pipeline_from_function(None, &missing, "missing"));
+        assert!(matches!(miss, Err(Error::Metal(e)) if e.contains("archive-only cache miss")));
+        assert_eq!(reader.stats().archive_hits, 4);
+        assert_eq!(reader.stats().compiles, 0);
+        drop(reader);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn missing_corrupt_and_empty_indexes_are_never_deleted_by_compaction() {
         let Some(dev) = objc2_metal::MTLCreateSystemDefaultDevice() else {
@@ -3449,8 +3627,8 @@ kernel void cvt_f16(device const float* inp [[buffer(0)]], device half* outp [[b
         assert!(s_corrupt_idx.is_file(), "shard with corrupt .idx must NEVER be deleted");
         assert!(s_empty_idx.is_file(), "shard with empty .idx (unkeyed) must NEVER be deleted");
 
-        // Reopen with max_archives=1: only 1 compactable shard (`replacement`) <= 1; unindexed
-        // shards must NOT cause repeated compaction!
+        // The replacement itself contains the unkeyed pipeline. It is also ineligible
+        // for retirement and must not trigger repeated compaction.
         let after = PipelineCache::open(&dev, &cfg_compact).unwrap();
         assert!(
             !after.is_compacting(),
