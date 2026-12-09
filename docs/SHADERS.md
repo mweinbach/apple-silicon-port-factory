@@ -126,6 +126,15 @@ layouts through MoltenVK, with optional [offline playback](VULKAN_PACKAGING.md).
 
 ---
 
+### Limit background work
+
+`PORT_PREWARM_SHADER_THREADS=2` limits stage and pipeline prewarming and
+caps the warm archive loader at two workers. The background loader also
+keeps its existing hardware limit of at most four. Setting the variable
+above that limit cannot make background hydration more aggressive.
+Zero or an unset variable keeps automatic sizing. An explicit foreground
+`--jobs` setting takes precedence for that command.
+
 ## 4. Benchmark Validation (Alan Wake 2 Corpus)
 
 Alan Wake 2's shader corpus is the main stress test for `dxil-metal` and `d3d12-metal`:

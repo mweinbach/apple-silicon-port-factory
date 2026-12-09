@@ -2780,6 +2780,12 @@ fn prewarm_for_current_device_dirs_with_progress(
     Ok(report)
 }
 
+// Warm archive loading runs beside the game. Keep its smaller automatic
+// budget and respect an explicit request to use fewer prewarm workers.
+fn hydration_workers(cores: usize, budget: usize, recipes: usize) -> usize {
+    (cores / 2).clamp(1, 4).min(budget.max(1)).min(recipes)
+}
+
 fn pso_hydrate_enabled() -> bool {
     let default_on = !cfg!(target_os = "ios");
     match std::env::var("PORT_PSO_HYDRATE") {
@@ -2842,9 +2848,11 @@ pub fn hydrate_warm_cache_background() {
             let next_idx = AtomicUsize::new(0);
             let ok_count = AtomicUsize::new(0);
             let skip_count = AtomicUsize::new(0);
-            let workers = std::thread::available_parallelism()
-                .map_or(2, |n| (n.get() / 2).clamp(1, 4))
-                .min(items.len());
+            let workers = hydration_workers(
+                std::thread::available_parallelism().map_or(4, |n| n.get()),
+                default_prewarm_jobs(),
+                items.len(),
+            );
 
             let load_rs = |m: &PsoManifest, rs_hash: u128| -> Result<Arc<RootSignature>, String> {
                 if let Some(rs) = rs_cache.lock().unwrap().get(&rs_hash) {
@@ -2906,6 +2914,19 @@ mod tests {
         RootParameter, RootParameterKind, RootSignatureDesc, RootSignatureVersion,
     };
     use dxil_metal::InputElement;
+
+    #[test]
+    fn hydration_caps_workers_without_raising_the_automatic_limit() {
+        assert_eq!(hydration_workers(32, 2, 6000), 2);
+        assert_eq!(hydration_workers(32, 64, 6000), 4);
+        assert_eq!(hydration_workers(1, 8, 8), 1);
+        assert_eq!(hydration_workers(16, 8, 1), 1);
+        assert_eq!(hydration_workers(16, 8, 0), 0);
+        for cores in 1..=64 {
+            let old = (cores / 2).clamp(1, 4);
+            assert_eq!(hydration_workers(cores, cores.min(8), 64), old);
+        }
+    }
 
     #[test]
     fn stage_prewarm_groups_related_sources_without_coalescing_requests() {
