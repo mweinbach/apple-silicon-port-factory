@@ -5,7 +5,11 @@
 
 use super::*;
 use crate::{native, NativeTranslation, ShaderProducer};
-use std::collections::VecDeque;
+use std::{collections::VecDeque, hash::Hash};
+
+mod msl;
+pub(crate) use msl::MslReuse;
+pub use msl::MslReuseStats;
 
 #[cfg(test)]
 mod tests;
@@ -20,19 +24,20 @@ type Flight<T> = Arc<OnceLock<Output<T>>>;
 // Bound completed entries by both count and payload. Running jobs live only
 // until completion. Never hold a shared lock while importing, waiting for a
 // worker, or reading/writing an artifact. R can be much smaller than T.
-struct Memo<T, R> {
+struct Memo<T, R, K = u128> {
     limit: u64,
-    state: Mutex<State<T, R>>,
+    cache_errors: bool,
+    state: Mutex<State<T, R, K>>,
 }
 
-struct State<T, R> {
-    running: HashMap<u128, Flight<T>>,
-    ready: HashMap<u128, Result<R, Error>>,
-    fifo: VecDeque<(u128, u64)>,
+struct State<T, R, K> {
+    running: HashMap<K, Flight<T>>,
+    ready: HashMap<K, Result<R, Error>>,
+    fifo: VecDeque<(K, u64)>,
     bytes: u64,
 }
 
-impl<T, R> Default for State<T, R> {
+impl<T, R, K> Default for State<T, R, K> {
     fn default() -> Self {
         Self {
             running: HashMap::new(),
@@ -43,12 +48,12 @@ impl<T, R> Default for State<T, R> {
     }
 }
 
-impl<T, R> State<T, R> {
-    fn owns(&self, key: u128, cell: &Flight<T>) -> bool {
-        self.running.get(&key).is_some_and(|c| Arc::ptr_eq(c, cell))
+impl<T, R, K: Eq + Hash + Clone> State<T, R, K> {
+    fn owns(&self, key: &K, cell: &Flight<T>) -> bool {
+        self.running.get(key).is_some_and(|c| Arc::ptr_eq(c, cell))
     }
 
-    fn remember(&mut self, key: u128, saved: Option<(Result<R, Error>, u64)>, limit: u64) {
+    fn remember(&mut self, key: K, saved: Option<(Result<R, Error>, u64)>, limit: u64) {
         // Replacement only occurs when we could no longer recall a library.
         if self.ready.remove(&key).is_some() {
             let i = self.fifo.iter().position(|(k, _)| *k == key).unwrap();
@@ -62,7 +67,7 @@ impl<T, R> State<T, R> {
             self.ready.remove(&old);
             self.bytes -= size;
         }
-        self.fifo.push_back((key, size));
+        self.fifo.push_back((key.clone(), size));
         self.bytes += size;
         self.ready.insert(key, saved);
     }
@@ -70,30 +75,31 @@ impl<T, R> State<T, R> {
 
 // Detach before waking waiters, including on unwind. An immediate retry of a
 // transient failure must start fresh. clear_memory can detach a job earlier.
-struct Running<'a, T, R> {
-    state: &'a Mutex<State<T, R>>,
-    key: u128,
+struct Running<'a, T, R, K: Eq + Hash + Clone> {
+    state: &'a Mutex<State<T, R, K>>,
+    key: &'a K,
     cell: &'a Flight<T>,
 }
 
-impl<T, R> Drop for Running<'_, T, R> {
+impl<T, R, K: Eq + Hash + Clone> Drop for Running<'_, T, R, K> {
     fn drop(&mut self) {
         let mut state = self.state.lock().unwrap();
         if state.owns(self.key, self.cell) {
-            state.running.remove(&self.key);
+            state.running.remove(self.key);
         }
     }
 }
 
-impl<T, R: Clone> Memo<T, R> {
+impl<T, R: Clone, K: Eq + Hash + Clone> Memo<T, R, K> {
     fn new(limit: u64) -> Self {
         Self {
             limit,
+            cache_errors: true,
             state: Mutex::default(),
         }
     }
 
-    fn ready(&self, key: u128) -> Option<Result<R, Error>> {
+    fn ready(&self, key: K) -> Option<Result<R, Error>> {
         self.state.lock().unwrap().ready.get(&key).cloned()
     }
 
@@ -101,7 +107,7 @@ impl<T, R: Clone> Memo<T, R> {
     // evicted or damaged library) is a fresh build, including for the counters.
     fn get(
         &self,
-        key: u128,
+        key: K,
         recall: impl FnOnce(R) -> Option<Arc<T>>,
         keep: impl FnOnce(&Arc<T>) -> (R, u64),
         build: impl FnOnce() -> Output<T>,
@@ -111,7 +117,7 @@ impl<T, R: Clone> Memo<T, R> {
             .lock()
             .unwrap()
             .running
-            .entry(key)
+            .entry(key.clone())
             .or_default()
             .clone();
         let mut built = false;
@@ -119,10 +125,10 @@ impl<T, R: Clone> Memo<T, R> {
             .get_or_init(|| {
                 let _running = Running {
                     state: &self.state,
-                    key,
+                    key: &key,
                     cell: &cell,
                 };
-                match self.ready(key) {
+                match self.ready(key.clone()) {
                     Some(Ok(saved)) => {
                         if let Some(value) = recall(saved) {
                             return Ok(value);
@@ -138,14 +144,14 @@ impl<T, R: Clone> Memo<T, R> {
                         let (saved, size) = keep(v);
                         Some((Ok(saved), size))
                     }
-                    Err(e) if is_deterministic(e) => {
+                    Err(e) if self.cache_errors && is_deterministic(e) => {
                         Some((Err(e.clone()), e.to_string().len() as u64))
                     }
                     Err(_) => None,
                 };
                 let mut state = self.state.lock().unwrap();
-                if state.owns(key, &cell) {
-                    state.remember(key, saved, self.limit);
+                if state.owns(&key, &cell) {
+                    state.remember(key.clone(), saved, self.limit);
                 }
                 value
             })
@@ -384,7 +390,7 @@ impl ShaderPipeline {
         };
         self.cache.build_shared(key, work, || {
             let shader = match &self.backend {
-                Backend::InProcess(c) => c.compile_with(&inner, route, || {
+                Backend::InProcess(c) => c.compile_with(&inner, route, None, || {
                     // Only a successful checked import can replace the ordinary
                     // stage-independent build. Expectations stay per caller.
                     let checked = self

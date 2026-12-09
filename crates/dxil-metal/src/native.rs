@@ -321,14 +321,16 @@ impl DirectCompiler {
         &self,
         req: &CompileRequest<'_>,
         route: Route,
+        libraries: Option<&crate::cache::MslReuse>,
     ) -> Result<CompiledShader, Error> {
-        self.compile_with(req, route, || translate_for_dispatch(req))
+        self.compile_with(req, route, libraries, || translate_for_dispatch(req))
     }
 
     pub(crate) fn compile_with(
         &self,
         req: &CompileRequest<'_>,
         route: Route,
+        libraries: Option<&crate::cache::MslReuse>,
         translate: impl FnOnce() -> Result<NativeTranslation, Error>,
     ) -> Result<CompiledShader, Error> {
         if route != Route::Default && self.policy != CompilerPolicy::PreferNative {
@@ -362,7 +364,12 @@ impl DirectCompiler {
             }
             other => other?,
         };
-        let metallib = tools.compile(&translated.msl)?;
+        let metallib = match libraries {
+            Some(cache) if self.policy == CompilerPolicy::Native => {
+                cache.compile(translated.msl, |source| tools.compile(source))?
+            }
+            _ => tools.compile(&translated.msl)?,
+        };
         Ok(CompiledShader {
             producer: translated.producer,
             native_bindings: Some(translated.bindings),

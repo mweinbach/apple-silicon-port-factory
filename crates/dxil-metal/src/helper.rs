@@ -189,7 +189,7 @@ fn handle(
                 local_root_signature: lrs.as_deref(),
                 options: &options,
             };
-            let s = compiler.compile(&req, route)?;
+            let s = compiler.compile(&req, route, None)?;
             wire::put_shader(&mut w, &s);
         }
         OP_SM13 => {

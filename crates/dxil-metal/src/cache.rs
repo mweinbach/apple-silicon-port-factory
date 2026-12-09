@@ -22,6 +22,8 @@ mod sm13;
 mod opengl;
 pub(crate) mod provenance;
 mod reuse;
+pub(crate) use reuse::MslReuse;
+pub use reuse::MslReuseStats;
 pub use groups::{ray_dispatch_key, graphics_group_key, group_stage_key, mesh_group_key, LinkedStages, MeshStages, StageVariants};
 
 static GLOBAL_PIPELINE: OnceLock<Result<ShaderPipeline, Error>> = OnceLock::new();
@@ -191,6 +193,8 @@ pub struct ShaderCache {
     transient: Mutex<HashMap<u128, u32>>,
     // Created only on a mixed build miss. Never consulted by exact lookups.
     reuse: OnceLock<reuse::Reuse>,
+    // Strict host-only build accelerator. Never consulted by exact lookups.
+    msl_reuse: OnceLock<MslReuse>,
     counters: Counters,
 }
 
@@ -413,6 +417,7 @@ impl ShaderCache {
             failed: Mutex::default(),
             transient: Mutex::default(),
             reuse: OnceLock::new(),
+            msl_reuse: OnceLock::new(),
             counters: Counters::default(),
         }
     }
@@ -498,6 +503,9 @@ impl ShaderCache {
     pub fn clear_memory(&self) {
         if let Some(reuse) = self.reuse.get() {
             reuse.clear();
+        }
+        if let Some(libraries) = self.msl_reuse.get() {
+            libraries.clear();
         }
         {
             let mut memory = self.memory.write().unwrap();
@@ -1225,7 +1233,7 @@ impl ShaderPipeline {
             }
             let inner = CompileRequest { expected_stage: None, options, ..*req };
             self.cache.compile_and_store(key, || match &self.backend {
-                Backend::InProcess(compiler) => compiler.compile(&inner, route),
+                Backend::InProcess(compiler) => compiler.compile(&inner, route, self.cache.msl_reuse.get()),
                 Backend::Helper(c) => c.compile_routed(&inner, key, route),
                 Backend::CacheOnly => Err(Error::Load("cannot build a shader in cache-only mode".into())),
             })
