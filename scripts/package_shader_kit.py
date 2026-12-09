@@ -19,6 +19,12 @@ TOOLS = {
     "vulkan-program", "vulkan-store", "native-coverage", "standalone-coverage",
     "vulkan-coverage", "portable_selection", "shader_inputs",
 }
+# Offline Direct3D stages and links, shader batches and Vulkan programs.
+# Keep this separate from the full distribution accepted by steam-convert.
+COMPILERS = {
+    "port-factory", "native-coverage", "standalone-coverage",
+    "shader_inputs", "vulkan-program", "vulkan-coverage",
+}
 DRIVERS = {
     f"moltenvk/{kind}/{file}"
     for kind in ("capture", "sealed")
@@ -28,7 +34,7 @@ DRIVERS = {
 # Do not recursively copy workspaces, build output, or capture directories.
 SUPPORT = (
     "LICENSE-APACHE", "LICENSE-LGPL-2.1", "LICENSE-MIT", "THIRD_PARTY_NOTICES.md",
-    "docs/SHADER_KIT.md", "docs/SHADERS.md", "docs/WHATS_NEEDED.md",
+    "docs/SHADER_KIT.md", "docs/SHADER_READINESS.md", "docs/SHADERS.md", "docs/WHATS_NEEDED.md",
     "docs/D3D10.md", "docs/FRAME_RECIPE_REPORT.md", "docs/OFFLINE_SHADERS.md",
     "docs/OPENGL_PROGRAMMABLE.md", "docs/PORTABLE_SHADER_COMPILERS.md",
     "docs/SM13_ARTIFACTS.md", "docs/VULKAN_PACKAGING.md", "docs/VULKAN_PROGRAMS.md",
@@ -109,6 +115,36 @@ def payload(kit, root=ROOT):
     return files, checksums
 
 
+def sums_bytes(hashes):
+    return "".join(f"{h}  {name}\n" for name, h in sorted(hashes.items())).encode("ascii")
+
+
+def compiler_payload(files, hashes, scratch, root=ROOT):
+    """Select only offline tools from a verified kit. Regenerate the inner inventory."""
+    selected = {name: hashes[f"bin/{name}"] for name in COMPILERS}
+    index = scratch / "SHA256SUMS"
+    index.write_bytes(sums_bytes(selected))
+    # Only the offline guides, fixtures and coverage checks accompany these tools.
+    keep = {f"bin/{name}" for name in COMPILERS} | {
+        "LICENSE-APACHE", "LICENSE-LGPL-2.1", "LICENSE-MIT", "THIRD_PARTY_NOTICES.md",
+        "scripts/check_shader_kit.py", "scripts/check_d3d_capture.py",
+        "scripts/check_vulkan_samples.py", "crates/d3d12-metal/examples/native-coverage/README.md",
+        # The offline diagnostics read existing reports and don't need a live device.
+        "scripts/check_dispatches.py", "scripts/compare_dispatches.py", "scripts/locate_dispatch.py",
+        "crates/d3d12-replay/README.md", "crates/d3d12-replay/MEASUREMENT.md",
+        "crates/d3d12-replay/TEXTURE_SUBSET.md",
+    }
+    keep.update(name for name in SUPPORT if name.startswith(("docs/", "crates/dxil-metal/")))
+    data = {name: files[name] for name in keep}
+    pins = {name: hashes[name] for name in keep}
+    data["bin/SHA256SUMS"] = index
+    data["README.md"] = regular(root, "scripts/shader_compiler_readme.md")
+    for name in ("bin/SHA256SUMS", "README.md"):
+        with data[name].open("rb") as stream:
+            pins[name] = digest(stream)
+    return data, pins
+
+
 def executable(name):
     return (name.startswith("bin/") and name[4:] in TOOLS) or name.endswith((".dylib", ".sh", ".py"))
 
@@ -165,15 +201,18 @@ def verify_archive(file, prefix, checksums):
     require(not expected, f"missing archive members {sorted(expected)}")
 
 
-def package(kit, out):
+def package(kit, out, *, compiler_only=False):
     require(not out.exists() and not out.is_symlink(), "choose a new output directory")
     files, hashes = payload(kit)
     check_binaries(files)
-    sums = "".join(f"{h}  {name}\n" for name, h in sorted(hashes.items())).encode("ascii")
-    identity = hashlib.sha256(sums).hexdigest()
-    prefix = f"port-factory-shader-kit-arm64-{identity[:16]}"
     out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=out.parent) as tmp:
+        if compiler_only:
+            files, hashes = compiler_payload(files, hashes, Path(tmp))
+        sums = sums_bytes(hashes)
+        identity = hashlib.sha256(sums).hexdigest()
+        kind = "compiler" if compiler_only else "kit"
+        prefix = f"port-factory-shader-{kind}-arm64-{identity[:16]}"
         file = Path(tmp) / f"{prefix}.tar.gz"
         write_archive(file, prefix, files, sums)
         verify_archive(file, prefix, {**hashes, "SHA256SUMS": identity})
@@ -191,8 +230,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("kit", type=Path, help="directory written by build_shader_kit.sh")
     parser.add_argument("out", type=Path, help="new directory for the archive and its SHA-256")
+    parser.add_argument("--compiler-only", action="store_true",
+                        help="include only the offline compiler, coverage tools and their support files")
     args = parser.parse_args()
     try:
-        print(package(args.kit.resolve(strict=True), args.out))
+        print(package(args.kit.resolve(strict=True), args.out, compiler_only=args.compiler_only))
     except (OSError, EOFError, ValueError, tarfile.TarError, subprocess.CalledProcessError) as error:
         raise SystemExit(str(error)) from error

@@ -3,6 +3,8 @@
 import gzip
 import hashlib
 import os
+import subprocess
+import sys
 from pathlib import Path
 import tempfile
 import unittest
@@ -76,6 +78,65 @@ class ShaderKitPackage(unittest.TestCase):
             ]:
                 with self.assertRaises(ValueError):
                     kit.verify_archive(a, "kit", bad)
+
+    def test_offline_subset_rewrites_pins_and_excludes_playback(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            names = {f"bin/{name}" for name in kit.TOOLS | kit.DRIVERS} | set(kit.SUPPORT)
+            names.update(("README.md", "scripts/shader_compiler_readme.md"))
+            files = {name: root / name for name in names}
+            for name, file in files.items():
+                file.parent.mkdir(exist_ok=True, parents=True)
+                file.write_text(name)
+            hashes = {k: hashlib.sha256(p.read_bytes()).hexdigest() for k, p in files.items()}
+            data, pins = kit.compiler_payload(files, hashes, root, root)
+            self.assertEqual(set(data), set(pins))
+            expected = {
+                "port-factory", "native-coverage", "standalone-coverage",
+                "vulkan-program", "vulkan-coverage", "shader_inputs",
+            }
+            actual = {k[4:] for k in data if k.startswith("bin/")}
+            self.assertEqual(actual, expected | {"SHA256SUMS"})
+            inner = data["bin/SHA256SUMS"].read_bytes()
+            self.assertEqual(inner, kit.sums_bytes({k: hashes[f"bin/{k}"] for k in expected}))
+            self.assertEqual(data["README.md"], files["scripts/shader_compiler_readme.md"])
+            self.assertIn("scripts/compare_dispatches.py", data)
+            self.assertIn("scripts/locate_dispatch.py", data)
+            self.assertIn("docs/SHADER_READINESS.md", data)
+            self.assertIn("scripts/check_dispatches.py", data)
+            self.assertNotIn("scripts/check_precompiled_app.sh", data)
+            self.assertNotIn("crates/port-loader/tests/d3d12/triangle_compute.c", data)
+            for name, file in data.items():
+                self.assertEqual(pins[name], hashlib.sha256(file.read_bytes()).hexdigest())
+            with self.assertRaises(ValueError):
+                kit.inventory(inner.decode("ascii"))
+
+            sums = kit.sums_bytes(pins)
+            archive = root / "compiler.tar.gz"
+            kit.write_archive(archive, "compiler", data, sums)
+            expected = {**pins, "SHA256SUMS": hashlib.sha256(sums).hexdigest()}
+            kit.verify_archive(archive, "compiler", expected)
+            # A full kit index from the same build must not verify as a compiler index.
+            expected["bin/SHA256SUMS"] = hashlib.sha256(manifest(kit.TOOLS).encode()).hexdigest()
+            with self.assertRaises(ValueError):
+                kit.verify_archive(archive, "compiler", expected)
+
+    def test_offline_scripts_can_import_from_the_compiler_payload(self):
+        with tempfile.TemporaryDirectory() as d:
+            scratch = Path(d)
+            # Only support files are exercised here. Executables are checked on a build Mac.
+            files = {name: kit.ROOT / name for name in kit.SUPPORT}
+            files.update({f"bin/{name}": None for name in kit.TOOLS})
+            selected, _ = kit.compiler_payload(files, dict.fromkeys(files, "a" * 64), scratch)
+            scripts = scratch / "scripts"
+            scripts.mkdir()
+            for name, file in selected.items():
+                if name.startswith("scripts/") and name.endswith(".py"):
+                    (scratch / name).write_bytes(file.read_bytes())
+            for file in scripts.glob("*.py"):
+                with self.subTest(name=file.name):
+                    subprocess.run([sys.executable, "-B", "-E", "-s", file, "--help"],
+                                   cwd=scratch, stdout=subprocess.DEVNULL, check=True, timeout=30)
 
     def test_existing_output_is_untouched(self):
         with tempfile.TemporaryDirectory() as d:
