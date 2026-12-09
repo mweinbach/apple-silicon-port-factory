@@ -106,7 +106,9 @@ fallthroughs separately and checks both independently callable entries.
 
 On ARM64, the opt-in [interpreter optimizer](INTERPRETER_LOOPS.md) runs loops,
 short control-flow regions and integer or vector sequences in fixed handlers.
-It allocates no executable memory. Scalar handlers fuse short conditional blocks,
+It allocates no executable memory. The [16 KiB dispatch table](INTERPRETER_LOOPS.md#wider-scalar-dispatch)
+has 256 entries. The interpreter fuses local conditional moves, signed
+load-and-multiply pairs and short conditional blocks,
 including byte loads followed by sign tests and comparisons of two loaded bytes.
 Frequent memory comparisons branch directly. Validated links can pass a stack
 pointer, byte address, comparison operands or jump-table index to the next block.
@@ -120,8 +122,9 @@ ordered byte reads and ORs. Bit-stream plans can follow guarded cursor refills a
 The [SQLite and Zstd benchmarks](INTERPRETER_LOOPS.md#performance-checkpoint)
 replay each Windows program in five execution modes. The SQLite comparison runs
 both interpreter builds and their warm JITs in a balanced order on the same input.
-On the M3 Ultra, 4,096-row SQLite went from 8.23× to 7.80× JIT time against
-the previous PR head. Separate Instruments runs attribute branch samples to
+The [latest comparison](INTERPRETER_LOOPS.md#sqlite-dispatch-measurements)
+on an M3 Ultra measured 6.18% less interpreter time than `dbb7692bd` on
+4,096 rows. The interpreter moved from 7.84× to 7.32× warm JIT time. Separate Instruments runs attribute branch samples to
 the two signed dispatchers. The guide reports complete queries, decompression
 and isolated loops separately.
 

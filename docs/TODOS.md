@@ -81,6 +81,9 @@ Related docs: [What's Next](WHATS_NEXT.md) Â· [What's Needed](WHATS_NEEDED.md) Â
 - [x] Fuse signed loads with shifts and byte assembly. Check every memory guard
       and compare the same handlers with and without each fusion at a fixed
       machine-code layout. [Measure the dispatch savings](INTERPRETER_LOOPS.md#signed-loads-at-jump-destinations).
+- [x] [Widen scalar dispatch within 16 KiB](INTERPRETER_LOOPS.md#wider-scalar-dispatch).
+      Compare 256 and 512 destinations, specialize local flag consumers and
+      relative jumps, and check exact exits at link and memory guards.
 - [ ] Track x86 auxiliary carry across the interpreter, JIT and AOT. The
       [byte-pair subtraction check](INTERPRETER_LOOPS.md#auxiliary-carry)
       exposes a pre-existing discrepancy when guest code reads flags with `PUSHFQ`.

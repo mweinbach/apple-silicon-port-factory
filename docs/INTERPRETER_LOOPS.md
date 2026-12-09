@@ -6,7 +6,7 @@ Rust checks the decoded operations and selects a fixed implementation. AArch64 a
 handles a few high-frequency operations such as register dispatch, ordered loads and
 packed stores. The interpreter creates no executable mappings for this work.
 
-[Run the benchmarks](#measure-steady-state-execution) · [SQLite timings](#sqlite-versus-warm-jit) · [Branch measurements](#branch-prediction) · [Signed AOT](#signed-aot-on-the-same-sqlite-guest) · [Correctness checks](#verification-beyond-timing) · [Remaining costs](#remaining-costs)
+[Run the benchmarks](#measure-steady-state-execution) · [Current SQLite timings](#sqlite-dispatch-measurements) · [Earlier timings](#sqlite-versus-warm-jit) · [Branch measurements](#branch-prediction) · [Signed AOT](#signed-aot-on-the-same-sqlite-guest) · [Correctness checks](#verification-beyond-timing) · [Remaining costs](#remaining-costs)
 
 ## Try it
 
@@ -120,9 +120,9 @@ fails, saved values reconstruct the completed prefix so no read or store has to
 run twice. Different memory patterns use the general ordered pass.
 
 If a whole loop does not qualify, a [scalar prefix](../crates/x86-runtime/src/emu/fast/loops/scalar.rs)
-can run four or more operations through 128 fixed ARM64 handlers. A prefix that
-ends at a branch, call or return can be as short as one operation. Each two-byte
-token selects a row and operands. A final token describes the transfer.
+can run four or more operations through [256 fixed ARM64 entries](#wider-scalar-dispatch).
+A prefix that ends at a branch, call or return can be as short as one operation.
+Each two-byte token selects a row and operands. A final token describes the transfer.
 The tokens contain no function pointers. A single jump, direct call or
 return can be the next block in a chain. The link validator checks its
 marker against the original instruction. Direct calls and short conditional
@@ -132,8 +132,9 @@ header. This keeps the existing counting loops eligible.
 
 [Branch chaining](../crates/x86-runtime/src/emu/fast/loops/scalar/chain.rs)
 checks the guest address, routing epoch, decode slot, stamp and remaining
-budget before taking a new edge. A hit still checks the live budget. A block
-fill, reset, mode change or new plan invalidates both kinds of cached link.
+budget before taking a new edge. Each hit reserves the next prefix and one
+additional instruction. A block fill, reset, mode change or new plan
+invalidates both kinds of cached link.
 
 - [Direct branches](../crates/x86-runtime/src/emu/fast/loops/scalar/dispatch/links.rs)
   use two adjacent 16-byte records, one for each outcome. A single masked
@@ -491,7 +492,71 @@ These fragment timings describe eligible loops with synthetic state. They cannot
 establish how often a game executes them. Use representative live scenes and a
 physical iOS device before considering changes to defaults.
 
+## Wider scalar dispatch
+
+On Apple silicon, the opt-in interpreter now selects **256 fixed ARM64
+entries in 16 KiB**. The earlier dispatcher used 128 entries in the same
+space. Each entry starts on a 64-byte boundary. Only the low eight bits of
+the 16-bit token select an entry. The high byte supplies operands. Longer
+operations branch to signed code outside the table. All links and counters
+remain in writable data.
+
+The dispatcher reserves enough steps for the next prefix and one stopping
+instruction when it follows a link. On exit it restores the unused reservation.
+A failed guard leaves the first unfinished guest instruction for the outer
+interpreter. Single transfers return their extra reservation at entry.
+
+- Local CMP, SUB and TEST producers select width-specific condition handlers.
+  Three common compare-and-move pairs use an ARM64 conditional select. Both
+  arms of a 32-bit CMOV zero-extend. The original comparison operands stay
+  live for later flag consumers, even when the move overwrites an input.
+- A relative jump after a leading copy or store has a separate dispatch site.
+  The interpreter still reads the current table entry and checks the entire
+  guest target. A store that aliases the table completes before that read.
+- MOVSXD followed by a 64-bit IMUL with a signed 32-bit factor uses a widening
+  multiply. The product fits in 64 bits, so CF and OF clear. A larger factor
+  keeps the checked handler.
+
+### SQLite dispatch measurements
+
+On the 4,096-row Windows SQLite guest, the signed interpreter at
+`b7a693b16` took **6.18%
+less time** than `dbb7692bd` on an M3 Ultra. The ratio to each build's own
+warm JIT moved from **7.84× to 7.32×**. The 95% interval for the paired
+interpreter time ratio was 0.924–0.946. This comparison used 24 balanced
+rounds with the same guest and checked query outputs. Both interpreter
+runs retired 488,998,269 guest steps in separate coverage checks.
+Background work was present on the host. The scan took 6.21% less time,
+the join 6.53% less and grouping 5.48% less.
+
+For each round we took the geometric mean of the scan, join and group
+time ratios. Each table entry shows the median across rounds. Each pair
+held the machine-code layout fixed. The controls used different builds and the
+changes cannot be added together.
+
+| Change in interpreter time | Rounds | 4,096 rows | 8,192 rows `-O3` | 8,192 rows `-Os` |
+| --- | ---: | ---: | ---: | ---: |
+| Local conditions, relative jumps and immediate stores together | 24 | −1.44% | −1.32% | −1.50% |
+| Conditional moves and signed products together | 12 | −2.01% | −1.38% | −1.36% |
+| 512 destinations compared with 256 in the same larger image | 14 | +0.66% | +0.76% | +1.24% |
+
+The 512-entry control changed only the width of the bit-field insert at
+391 dispatch sites. It took longer on all three workloads. A separate
+experiment doubled the entry size to 128 bytes and also took longer.
+The standalone 4,096-row comparisons for local conditions and relative
+jumps both had 95% intervals spanning zero. Immediate stores accounted
+for most of the measurable gain in that group.
+
+A separate instrumented replay of the 4,096-row guest counted 1,412,115
+fewer dispatches with the conditional-move and multiply pairs enabled.
+Both runs executed 488,998,269 guest steps. These counts measure the
+interpreter. They do not measure hardware branch misses or iOS throughput.
+
 ## Performance checkpoint
+
+The following results describe the earlier `dbb7692bd` checkpoint.
+See [the wider dispatch comparison](#sqlite-dispatch-measurements) for
+the change from that baseline.
 
 On the 4,096-row SQLite workload, the opt-in ARM64 interpreter took
 **5.44% less time** than the [previous PR head](https://github.com/mweinbach/apple-silicon-port-factory/blob/9a5dd5ca4ad15fc7656c4de927b366916cfaeb50/docs/INTERPRETER_LOOPS.md#performance-checkpoint).
