@@ -1257,8 +1257,13 @@ fn unseen_pso_dirs_with_digests(
     Ok(unseen)
 }
 
-#[derive(Debug, Clone, Copy)]
-enum ExpectedCacheKey {
+mod keys;
+pub use keys::{sealed_recipe_keys, RecipeKeys};
+
+/// Key namespace and value for one expected device pipeline.
+/// Equality includes the namespace, even when both hashes are identical.
+#[derive(Debug, Clone, Copy, Hash, Eq, PartialEq)]
+pub enum ExpectedCacheKey {
     Compute(u128),
     Render(u128),
 }
