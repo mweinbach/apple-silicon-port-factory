@@ -3,6 +3,7 @@ use d3d12_replay::dispatch::{Binding, Descriptor, Kernel, Layout, Runner, Snapsh
 use dxil_metal::hash::hash128;
 use serde_json::json;
 
+mod inspect;
 mod report;
 use report::Report;
 
@@ -58,7 +59,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         }
     };
     if machine && matches!(mode, Mode::Inspect) {
-        bail!("--json requires a dispatch comparison, remove --inspect");
+        return inspect::run(&file);
     }
     let mut output = Report::new(machine, mode.name());
     let execution = execute(&file, mode, &mut output);
@@ -66,7 +67,10 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
 }
 
 fn execute(file: &str, mode: Mode, output: &mut Report) -> Result<()> {
-    let s = Snapshot::load(file).map_err(|e| anyhow!("{file}: {e}"))?;
+    let (s, checksum) = Snapshot::load_with_checksum(file).map_err(|e| anyhow!("{file}: {e}"))?;
+    if let Some(doc) = &mut output.json {
+        doc["snapshot_checksum"] = json!(format!("{checksum:032x}"));
+    }
     describe(&s, output)?;
     if matches!(mode, Mode::Inspect) {
         let id = &s.identity;

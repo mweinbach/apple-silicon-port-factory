@@ -135,6 +135,39 @@ MTL_DEBUG_LAYER=1 "$replay" --dispatch "$file" --metallib "$library" --entry "$e
   writes or floating-point differences can fail this strict check. Use a
   separate CPU or platform reference to establish source-level correctness.
 
+### Inspect a capture without running it
+
+```sh
+"$replay" --dispatch "$file" --inspect --json > inventory.json
+jq -e '.schema == "dispatch-inspection.v1" and .status == "inspected" and .executed == false' inventory.json
+jq '.bindings[] | select(.class == "uav") | {space, register, psv_kind, binding}' inventory.json
+```
+
+The command validates the file, reconstructs the binding plan and reports
+the same capture identity used by comparison. It requires no Metal device
+or converter. Malformed files return a nonzero exit and `status: error`.
+An inspection never counts as a readback.
+
+When joining an inspection to a comparison, require identical `capture`
+records and `snapshot_checksum` values. The latter is the verified 128-bit
+checksum over all original capture data, including resource contents.
+A shader key alone can identify multiple dispatches with different inputs.
+
+Each binding keeps the DXIL declaration, root or table location, heap index
+and resource ID where available. Omitted runs, untouched slots, typed nulls,
+default views and unknown origins stay distinct. An explicit view retains
+its ten D3D words. Metal texture types and formats have their own fields.
+For a buffer with a texture view, check both resource IDs. The view can
+refer to a different allocation.
+
+Resources include the D3D description, capture-local placement, byte size,
+preimage and postimage hashes, and the number of changed bytes. The report
+omits raw resource contents and root argument bytes. Hashes are the replay
+tool's 128-bit identifiers. Use a cryptographic file hash to pin evidence.
+Repeated resource IDs show shared allocation identity. They do not prove
+overlapping accesses, execution order or a race. A changed byte says
+nothing about which invocation wrote it.
+
 ### Save an exact comparison
 
 Add `--json` to a dispatch comparison to write one `dispatch-comparison.v1`
@@ -151,8 +184,8 @@ test "$rc" -eq 0
 
 The exit status is zero only for `match`. A completed byte difference gives
 `mismatch`. An execution or input failure gives `error` with a diagnostic.
-Both fail the command. Argument errors, including combining `--inspect` and
-`--json`, can fail before a document is written.
+Both fail the command. Argument errors such as conflicting replay modes
+can fail before a document is written.
 
 `capture` identifies the recorded request and its binding restrictions.
 `candidate_artifact` identifies the replacement library once available.

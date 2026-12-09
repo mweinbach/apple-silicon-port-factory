@@ -358,11 +358,16 @@ impl Snapshot {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, String> {
+        Self::decode_with_checksum(bytes).map(|(snapshot, _)| snapshot)
+    }
+
+    fn decode_with_checksum(bytes: &[u8]) -> Result<(Self, u128), String> {
         if bytes.len() > MAX_FILE || !bytes.starts_with(MAGIC) || bytes.len() < MAGIC.len() + 16 {
             return Err("invalid, oversized or unsupported dispatch snapshot (expected PFCDSP v1)".into());
         }
         let (data, mut digest) = bytes.split_at(bytes.len() - 16);
-        if hash128(data) != u128::get(&mut digest)? {
+        let checksum = u128::get(&mut digest)?;
+        if hash128(data) != checksum {
             return Err("dispatch snapshot checksum mismatch".into());
         }
         let mut src = &data[MAGIC.len()..];
@@ -371,15 +376,22 @@ impl Snapshot {
             return Err("trailing dispatch data".into());
         }
         snapshot.validate()?;
-        Ok(snapshot)
+        Ok((snapshot, checksum))
     }
 
     pub fn load(path: impl AsRef<Path>) -> Result<Self, String> {
+        Self::load_with_checksum(path).map(|(snapshot, _)| snapshot)
+    }
+
+    /// Return the verified wire checksum from the same read as the snapshot.
+    /// It covers the complete payload, including resource pre- and postimages.
+    /// Use a separate cryptographic digest to authenticate trusted files.
+    pub fn load_with_checksum(path: impl AsRef<Path>) -> Result<(Self, u128), String> {
         let mut bytes = Vec::new();
         fs::File::open(path.as_ref())
             .and_then(|f| f.take((MAX_FILE + 1) as u64).read_to_end(&mut bytes))
             .map_err(|e| format!("reading {}: {e}", path.as_ref().display()))?;
-        Self::decode(&bytes)
+        Self::decode_with_checksum(&bytes)
     }
 
     /// Publish a complete, owner-only file without replacing earlier evidence.
