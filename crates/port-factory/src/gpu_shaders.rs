@@ -452,7 +452,10 @@ fn preview_list(set: &BTreeSet<String>, max: usize) -> String {
 #[derive(Debug, Clone)]
 pub struct ShaderPrecompileSummary {
     pub cache_dir: PathBuf,
+    /// Empty if no Direct3D exports were selected.
     pub converter_fingerprint: String,
+    pub portable_namespace: Option<String>,
+    pub dxilconv_probed: bool,
     pub dxilconv_available: bool,
     pub spirv_metal_available: bool,
     pub files_scanned: usize,
@@ -697,16 +700,22 @@ pub fn precompile_shaders_for_paths(
     unique_hashes.extend(all_spirv_shaders.iter().map(|s| s.spirv_hash));
     let unique_containers = unique_hashes.len();
 
-    let cfg = CacheConfig {
-        disk_dir: Some(resolved_cache_dir.clone()),
-        memory_limit_bytes: 512 << 20,
-    };
-    let pipeline = ShaderPipeline::new(cfg)
-        .map_err(|e| anyhow::anyhow!("failed to initialize Metal ShaderPipeline: {e}"))?;
-
     let compile_opts = CompileOptions::default();
     let (jobs, wave64_skipped) =
         select_shader_compile_jobs(&all_dxbc_shaders, &all_spirv_shaders, limit);
+    // Only selected exports can require a producer. Share the old memory
+    // budget across the two independent caches for a mixed batch.
+    let direct = jobs.iter().any(|j| matches!(j, ShaderCompileJob::Dxbc { .. }));
+    let portable = jobs.iter().any(|j| matches!(j, ShaderCompileJob::Spirv { .. }));
+    let cfg = CacheConfig {
+        disk_dir: Some(resolved_cache_dir.clone()),
+        memory_limit_bytes: if direct && portable { 256 << 20 } else { 512 << 20 },
+    };
+    let pipeline = direct
+        .then(|| ShaderPipeline::new(cfg.clone()))
+        .transpose()
+        .map_err(|e| anyhow::anyhow!("failed to initialize Metal ShaderPipeline: {e}"))?;
+    let naga = portable.then(|| dxil_metal::spirv_metal::standalone_cache(cfg));
 
     struct ShaderJobOutcome {
         idx: usize,
@@ -735,6 +744,7 @@ pub fn precompile_shaders_for_paths(
                             entry_point,
                             profile,
                         } => {
+                            let pipeline = pipeline.as_ref().expect("selected Direct3D jobs");
                             let attempt = || -> std::result::Result<
                                 std::sync::Arc<dxil_metal::CompiledShader>,
                                 dxil_metal::Error,
@@ -793,7 +803,7 @@ pub fn precompile_shaders_for_paths(
                             profile,
                         } => {
                             let res = match compile_spirv_cached(
-                                pipeline.cache(),
+                                naga.as_ref().expect("selected SPIR-V jobs"),
                                 &spv.spirv_bytes,
                                 Some(entry_point),
                             ) {
@@ -846,12 +856,30 @@ pub fn precompile_shaders_for_paths(
         }
     }
 
-    let st = pipeline.stats();
+    let mut disk_hits = 0;
+    let mut new_compiles = 0;
+    for stats in [pipeline.as_ref().map(ShaderPipeline::stats), naga.as_ref().map(|c| c.stats())]
+        .into_iter()
+        .flatten()
+    {
+        disk_hits += stats.disk_hits;
+        new_compiles += stats.compiles;
+    }
+    // available() loads the converter. Never probe it for native jobs,
+    // non-Direct3D inputs or a sealed player.
+    let dxilconv_probed = pipeline.as_ref().is_some_and(|p| {
+        p.policy() != dxil_metal::CompilerPolicy::Native
+            && p.backend() == dxil_metal::BackendKind::InProcess
+            && !dxil_metal::cache::source_compilation_disabled()
+            && jobs.iter().any(|j| matches!(j, ShaderCompileJob::Dxbc { shader, .. } if shader.is_sm4_5))
+    });
     Ok(ShaderPrecompileSummary {
         cache_dir: resolved_cache_dir,
-        converter_fingerprint: pipeline.converter_fingerprint().to_string(),
-        dxilconv_available: dxil_metal::dxilconv::available(),
-        spirv_metal_available: metal_toolchain_available(),
+        converter_fingerprint: pipeline.as_ref().map(|p| p.converter_fingerprint().to_owned()).unwrap_or_default(),
+        portable_namespace: naga.as_ref().map(|c| c.namespace().to_owned()),
+        dxilconv_probed,
+        dxilconv_available: dxilconv_probed && dxil_metal::dxilconv::available(),
+        spirv_metal_available: portable && metal_toolchain_available(),
         files_scanned,
         files_with_shaders,
         total_containers,
@@ -864,8 +892,8 @@ pub fn precompile_shaders_for_paths(
         active_wave32_failed,
         wave64_skipped,
         total_metallib_bytes,
-        disk_hits: st.disk_hits,
-        new_compiles: st.compiles,
+        disk_hits,
+        new_compiles,
         elapsed_secs: t0.elapsed().as_secs_f64(),
         by_binary,
         by_stage,
@@ -894,12 +922,19 @@ impl ShaderPrecompileSummary {
             "================================================================================"
         );
         let _ = writeln!(out, "  Shader cache dir       : {}", self.cache_dir.display());
-        let _ = writeln!(out, "  DX12 Metal converter   : {}", self.converter_fingerprint);
+        if !self.converter_fingerprint.is_empty() {
+            let _ = writeln!(out, "  Direct3D namespace     : {}", self.converter_fingerprint);
+        }
+        if let Some(namespace) = &self.portable_namespace {
+            let _ = writeln!(out, "  Portable namespace     : {namespace}");
+        }
         let _ = writeln!(
             out,
             "  DX11 DXBC -> DXIL      : {}",
-            if self.dxilconv_available {
-                "enabled (libdxilconv.dylib)"
+            if !self.dxilconv_probed {
+                "not probed"
+            } else if self.dxilconv_available {
+                "available (libdxilconv.dylib)"
             } else {
                 "unavailable"
             }
@@ -907,13 +942,15 @@ impl ShaderPrecompileSummary {
         let _ = writeln!(
             out,
             "  Vulkan SPIR-V -> Metal : {}",
-            if self.spirv_metal_available {
+            if self.portable_namespace.is_none() {
+                "no jobs selected".to_string()
+            } else if self.spirv_metal_available {
                 format!(
                     "enabled (naga spv-in/msl-out + {})",
                     metal_toolchain_version().unwrap_or("xcrun metal")
                 )
             } else {
-                "enabled (naga spv-in/msl-out)".to_string()
+                "Metal toolchain unavailable".to_string()
             }
         );
         let _ = writeln!(

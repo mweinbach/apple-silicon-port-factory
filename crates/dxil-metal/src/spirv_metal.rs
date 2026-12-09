@@ -555,16 +555,21 @@ pub fn compile_spirv_cached(
     shader.compile_cached(cache, &tools)
 }
 
+/// Open the standalone SPIR-V cache without initializing a Direct3D
+/// compiler. Each library key also includes its exact request, emitted
+/// source and resolved Metal toolchain. This is not a Vulkan pipeline store.
+pub fn standalone_cache(config: crate::CacheConfig) -> ShaderCache {
+    let fp = format!("naga30-{}", metal_toolchain_version().unwrap_or("msl3_1"));
+    ShaderCache::new(config, &fp)
+}
+
 /// Process-wide cached Vulkan `SPIR-V` -> Metal pipeline backed by `~/Translator/ShaderCache`.
 pub fn compile_spirv_global(
     spirv_bytes: &[u8],
     entry_point: Option<&str>,
 ) -> Result<Arc<CompiledShader>, Error> {
     static SPIRV_CACHE: OnceLock<ShaderCache> = OnceLock::new();
-    let cache = SPIRV_CACHE.get_or_init(|| {
-        let fp = format!("naga30-{}", metal_toolchain_version().unwrap_or("msl3_1"));
-        ShaderCache::new(crate::CacheConfig::from_env(), &fp)
-    });
+    let cache = SPIRV_CACHE.get_or_init(|| standalone_cache(crate::CacheConfig::from_env()));
     compile_spirv_cached(cache, spirv_bytes, entry_point)
 }
 
