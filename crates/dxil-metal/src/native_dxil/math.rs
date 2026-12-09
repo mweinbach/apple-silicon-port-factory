@@ -22,7 +22,17 @@ pub(super) fn signature(op: u32) -> Option<(&'static str, Ty, &'static [Ty])> {
     })
 }
 
-pub(super) const HELPERS: &str = r#"
+pub(super) fn append_helpers(out: &mut String, half_widen: bool) {
+    out.push_str(BEFORE_HALF);
+    out.push_str(if half_widen {
+        NATIVE_HALF
+    } else {
+        INTEGER_HALF
+    });
+    out.push_str(AFTER_HALF);
+}
+
+const BEFORE_HALF: &str = r#"
 // DXIL picks the non-NaN operand, and distinguishes the two zero ties.
 inline float pf_max(float a, float b) { return isnan(b) || a >= b ? a : b; }
 inline float pf_min(float a, float b) { return isnan(b) || a < b ? a : b; }
@@ -50,7 +60,19 @@ inline uint pf_pack_half(float x) {
     if (e < 103u) return sign;
     return sign | ((m | 0x800000u) >> (126u - e));
 }
-inline float pf_unpack_half(uint h) {
+"#;
+
+// All finite binary16 values, including subnormals, are exact normal
+// binary32 values or signed zero. A numeric conversion may quiet a NaN.
+// Keep the bit construction for the entire exponent-31 class. The caller
+// may supply unrelated high bits in the legacy 32-bit operand.
+const NATIVE_HALF: &str = r#"inline float pf_unpack_half(uint h) {
+    uint special = ((h & 0x8000u) << 16) | 0x7f800000u | ((h & 1023u) << 13);
+    return (h & 0x7c00u) == 0x7c00u ? as_type<float>(special) : float(as_type<half>(ushort(h)));
+}
+"#;
+
+const INTEGER_HALF: &str = r#"inline float pf_unpack_half(uint h) {
     uint sign = (h & 0x8000u) << 16;
     uint e = (h >> 10) & 31u, m = h & 1023u;
     if (e == 0u) {
@@ -60,7 +82,9 @@ inline float pf_unpack_half(uint h) {
     }
     return as_type<float>(sign | ((e == 31u ? 255u : e + 112u) << 23) | (m << 13));
 }
-inline uint pf_first_hi(uint x) { return x == 0u ? ~0u : clz(x); }
+"#;
+
+const AFTER_HALF: &str = r#"inline uint pf_first_hi(uint x) { return x == 0u ? ~0u : clz(x); }
 inline uint pf_extract(uint width, uint offset, uint bits, bool sign) {
     width &= 31u;
     offset &= 31u;

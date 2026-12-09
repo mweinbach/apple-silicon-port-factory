@@ -133,6 +133,9 @@ fn main() {
     if cfg!(feature = "experimental-volume-weights") {
         key.bytes(b"experimental-volume-weights");
     }
+    if cfg!(feature = "experimental-half-widen") {
+        key.bytes(b"experimental-half-widen");
+    }
     if cfg!(feature = "experimental-fixed-axis") {
         key.bytes(b"experimental-fixed-axis");
     }

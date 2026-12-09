@@ -449,6 +449,70 @@ fn numeric_root(addresses: bool) -> std::sync::Arc<RootSignature> {
 }
 
 #[test]
+fn half_widen_changes_only_the_selected_compute_helper() {
+    let opts = CompileOptions::default();
+    assert!(!Passes::NONE.half_widen);
+    assert_eq!(
+        Passes::default().half_widen,
+        cfg!(feature = "experimental-half-widen")
+    );
+    for addresses in [false, true] {
+        let rs = numeric_root(addresses);
+        let req = CompileRequest::new(NUMERIC, Some(&rs), &opts);
+        for base in [Passes::NONE, Passes::default()] {
+            let convert =
+                |half_widen| translate_with_passes(&req, Passes { half_widen, ..base }).unwrap();
+            let control = convert(false);
+            let mut trial = convert(true);
+            let uses = trial
+                .optimizations
+                .iter()
+                .filter(|o| o.pass == "half_widen");
+            let sites = uses.map(|o| o.value.unwrap()).collect::<Vec<_>>();
+            assert_eq!(sites.len(), 2);
+            assert_ne!(sites[0], sites[1]);
+            let split = |text: &str| {
+                let start = text.find("inline float pf_unpack_half(").unwrap();
+                let end = text.find("inline uint pf_first_hi(").unwrap();
+                assert_eq!(text.matches("inline float pf_unpack_half(").count(), 1);
+                (start, end)
+            };
+            let (a, b) = split(&control.msl);
+            let (c, d) = split(&trial.msl);
+            assert_eq!(&control.msl[..a], &trial.msl[..c]);
+            assert_eq!(&control.msl[b..], &trial.msl[d..]);
+            assert!(control.msl[a..b].contains("clz(m)"));
+            assert!(!trial.msl[c..d].contains("clz(m)"));
+            assert!(trial.msl[c..d].contains("float(as_type<half>(ushort(h)))"));
+            trial.optimizations.retain(|o| o.pass != "half_widen");
+            trial.msl = control.msl.clone();
+            assert_eq!(trial, control);
+        }
+        let mut ir = imported(NUMERIC);
+        ir.disable_optimizations = true;
+        let mut plan = verify::check(&ir, Some(&rs)).unwrap();
+        let passes = Passes {
+            half_widen: true,
+            ..Passes::NONE
+        };
+        assert!(optimize::run(&mut ir, Some(&rs), &mut plan, passes)
+            .unwrap()
+            .is_empty());
+        assert!(!plan.half_widen);
+    }
+    let rs = waves::two_buffers(RootDescriptorKind::Srv);
+    let req = CompileRequest::new(fused::FAST, Some(&rs), &opts);
+    let passes = Passes {
+        half_widen: true,
+        ..Passes::NONE
+    };
+    assert_eq!(
+        translate_with_passes(&req, passes).unwrap(),
+        translate_unoptimized(&req).unwrap()
+    );
+}
+
+#[test]
 fn numeric_control_and_address_only_load_width() {
     for addresses in [false, true] {
         let rs = numeric_root(addresses);

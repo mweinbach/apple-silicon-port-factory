@@ -16,6 +16,8 @@ pub struct Passes {
     pub scalar_identities: bool,
     /// Use precise Metal saturation for surviving scalar clamps.
     pub native_saturate: bool,
+    /// Widen finite legacy half operands in hardware on compute stages.
+    pub half_widen: bool,
     pub prune_control_flow: bool,
     /// Shorten live ranges by grouping single-entry regions at emission.
     pub group_guards: bool,
@@ -64,6 +66,7 @@ impl Passes {
         simplify: false,
         scalar_identities: false,
         native_saturate: false,
+        half_widen: false,
         prune_control_flow: false,
         group_guards: false,
         branch_regions: false,
@@ -95,6 +98,7 @@ impl Default for Passes {
             simplify: true,
             scalar_identities: cfg!(feature = "experimental-scalar-identities"),
             native_saturate: cfg!(feature = "experimental-native-saturate"),
+            half_widen: cfg!(feature = "experimental-half-widen"),
             prune_control_flow: true,
             group_guards: cfg!(feature = "experimental-scope-guards"),
             branch_regions: cfg!(feature = "experimental-branch-regions"),
@@ -265,6 +269,18 @@ pub(super) fn run_with(
                     "native_saturate",
                     i,
                     "use the precise binary32 saturate intrinsic",
+                ));
+            }
+        }
+    }
+    if passes.half_widen && super::wave::is_compute(ir) {
+        for i in ir.blocks.iter().flat_map(|b| &b.code) {
+            if matches!(i.op, Op::Dx { opcode: 131, .. }) {
+                plan.half_widen = true;
+                changes.push(Optimization::inst(
+                    "half_widen",
+                    i,
+                    "widen finite legacy halves and preserve every exponent-31 bit",
                 ));
             }
         }

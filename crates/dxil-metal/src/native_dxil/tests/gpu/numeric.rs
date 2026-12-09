@@ -93,6 +93,91 @@ fn compare(lane: usize, word: usize, want: u32, got: u32) {
     );
 }
 
+fn dispatch_numeric(
+    g: &Gpu,
+    k: &Kernel,
+    rs: &RootSignature,
+    addresses: bool,
+    inputs: &[[u32; 2]],
+) -> Vec<u32> {
+    let count = inputs.len();
+    assert_eq!(count % 64, 0);
+    let l = rs.layout();
+    let src = g.buffer(&bytes(inputs.as_flattened()));
+    let mut params = [0u32; 64];
+    params[..2].copy_from_slice(&[count as u32, 64]);
+    let cb = g.buffer(&bytes(&params));
+    let out = g.buffer(&vec![0xcd; count * 64 + 16]);
+    let table = g.table(&[
+        Slot::buffer(cb.gpuAddress(), 256),
+        Slot::buffer(src.gpuAddress(), src.length() as u64),
+        Slot::buffer(out.gpuAddress(), (count * 64) as u64),
+    ]);
+    let mut root = l.new_argument_buffer();
+    if addresses {
+        for (i, b) in [&cb, &src, &out].into_iter().enumerate() {
+            root.set_root_descriptor(l, i, b.gpuAddress());
+        }
+    } else {
+        root.set_descriptor_table(l, 0, table.gpuAddress());
+    }
+    g.dispatch(
+        k,
+        &root.bytes,
+        &[&cb, &src, &out, &table],
+        &[],
+        [(count / 64) as u32, 1, 1],
+    );
+    read(&out)
+}
+
+#[test]
+#[ignore = "requires physical Metal 4 and the Metal compiler"]
+fn half_widen_preserves_every_encoding() {
+    let g = Gpu::new();
+    let opts = CompileOptions::default();
+    // The first scalar narrows exactly. Vary unrelated high bits of the second
+    // scalar while sweeping every binary16 encoding in its low word.
+    let inputs: Vec<_> = [0u32, 0xa5a5, 0x7fff, 0xffff]
+        .into_iter()
+        .flat_map(|upper| (0..=65535).map(move |h| [1f32.to_bits(), (upper << 16) | h]))
+        .collect();
+    for addresses in [false, true] {
+        let rs = numeric_root(addresses);
+        let req = CompileRequest::new(NUMERIC, Some(&rs), &opts);
+        let run = |half_widen| {
+            let passes = Passes {
+                half_widen,
+                ..Passes::NONE
+            };
+            let translation = translate_with_passes(&req, passes).unwrap();
+            let kernel = g.native(&translation);
+            dispatch_numeric(&g, &kernel, &rs, addresses, &inputs)
+        };
+        let original = run(false);
+        let trial = run(true);
+        assert_eq!(trial.len(), inputs.len() * 16 + 4);
+        assert_eq!(original.len(), trial.len());
+        for (lane, input) in inputs.iter().enumerate() {
+            let h = input[1] & 0xffff;
+            // For NaNs, retain the sign and all ten fraction bits exactly as
+            // the integer implementation does, including signaling payloads.
+            let expected = if h & 0x7fff > 0x7c00 {
+                ((h & 0x8000) << 16) | 0x7f80_0000 | ((h & 0x3ff) << 13)
+            } else {
+                unpack(h).to_bits()
+            };
+            let at = lane * 16;
+            assert_eq!(trial[at + 1], expected, "half input {:#010x}", input[1]);
+            assert_eq!(&trial[at..at + 16], &original[at..at + 16], "lane {lane}");
+            assert_eq!(&trial[at + 12..at + 16], &[0xcdcdcdcd; 4]);
+        }
+        for allocation in [&original, &trial] {
+            assert_eq!(&allocation[inputs.len() * 16..], &[0xcdcdcdcd; 4]);
+        }
+    }
+}
+
 pub(super) fn run(g: &Gpu, reference: bool) {
     let cases = [
         0.,
@@ -120,7 +205,6 @@ pub(super) fn run(g: &Gpu, reference: bool) {
     ];
     for addresses in [false, true] {
         let rs = numeric_root(addresses);
-        let l = rs.layout();
         for k in g.kernels(NUMERIC, &rs, reference) {
             // The independent full-domain native oracle covers non-exact
             // conversions and exceptional values. Compare the reference on
@@ -136,32 +220,7 @@ pub(super) fn run(g: &Gpu, reference: bool) {
                     [x.to_bits(), 0xa5a50000 | i as u32]
                 })
                 .collect();
-            let src = g.buffer(&bytes(inputs.as_flattened()));
-            let mut params = [0u32; 64];
-            params[..2].copy_from_slice(&[count as u32, 64]);
-            let cb = g.buffer(&bytes(&params));
-            let out = g.buffer(&vec![0xcd; count * 64 + 16]);
-            let table = g.table(&[
-                Slot::buffer(cb.gpuAddress(), 256),
-                Slot::buffer(src.gpuAddress(), src.length() as u64),
-                Slot::buffer(out.gpuAddress(), (count * 64) as u64),
-            ]);
-            let mut root = l.new_argument_buffer();
-            if addresses {
-                for (i, b) in [&cb, &src, &out].into_iter().enumerate() {
-                    root.set_root_descriptor(l, i, b.gpuAddress());
-                }
-            } else {
-                root.set_descriptor_table(l, 0, table.gpuAddress());
-            }
-            g.dispatch(
-                &k,
-                &root.bytes,
-                &[&cb, &src, &out, &table],
-                &[],
-                [(count / 64) as u32, 1, 1],
-            );
-            let actual = read(&out);
+            let actual = dispatch_numeric(g, &k, &rs, addresses, &inputs);
             for (lane, &[x, y]) in inputs.iter().enumerate() {
                 for (j, want) in expected(f32::from_bits(x), y).into_iter().enumerate() {
                     compare(lane, j, want, actual[16 * lane + j]);
