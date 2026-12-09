@@ -450,7 +450,7 @@ fn preview_list(set: &BTreeSet<String>, max: usize) -> String {
 }
 
 /// Summary of an AOT shader extraction and Metal `.metallib` pre-compilation run across
-/// DirectX 12 (`DXIL`), DirectX 11 (`DXBC`), and Vulkan (`SPIR-V`).
+/// Direct3D token streams and containers, SPIR-V, WGSL and staged GLSL.
 #[derive(Debug, Clone)]
 pub struct ShaderPrecompileSummary {
     pub cache_dir: PathBuf,
@@ -467,6 +467,7 @@ pub struct ShaderPrecompileSummary {
     pub unique_containers: usize,
     pub dxil_containers: usize,
     pub sm4_5_containers: usize,
+    pub sm1_3_functions: usize,
     pub spirv_containers: usize,
     pub text_modules: usize,
     pub workers: usize,
@@ -485,8 +486,12 @@ pub struct ShaderPrecompileSummary {
     pub failures: Vec<String>,
 }
 
-fn collect_shader_target_files(inputs: &[PathBuf], issues: &mut Vec<String>) -> Vec<PathBuf> {
-    fn collect_recursive(dir: &Path, depth: usize, out: &mut Vec<PathBuf>, issues: &mut Vec<String>) {
+fn collect_shader_target_files(
+    inputs: &[PathBuf], issues: &mut Vec<String>, include_tokens: bool,
+) -> Vec<PathBuf> {
+    fn collect_recursive(
+        dir: &Path, depth: usize, out: &mut Vec<PathBuf>, issues: &mut Vec<String>, include_tokens: bool,
+    ) {
         if depth > 3 {
             return;
         }
@@ -518,7 +523,7 @@ fn collect_shader_target_files(inputs: &[PathBuf], issues: &mut Vec<String>) -> 
                 ) {
                     continue;
                 }
-                collect_recursive(&ep, depth + 1, out, issues);
+                collect_recursive(&ep, depth + 1, out, issues, include_tokens);
             } else if ep.is_file() {
                 if ep.extension().is_some_and(|e| {
                     let s = e.to_string_lossy();
@@ -527,6 +532,7 @@ fn collect_shader_target_files(inputs: &[PathBuf], issues: &mut Vec<String>) -> 
                         || s.eq_ignore_ascii_case("dxbc")
                         || s.eq_ignore_ascii_case("dxil")
                         || s.eq_ignore_ascii_case("cso")
+                        || (include_tokens && (s.eq_ignore_ascii_case("vso") || s.eq_ignore_ascii_case("pso")))
                         || s.eq_ignore_ascii_case("fxo")
                         || s.eq_ignore_ascii_case("spv")
                         || s.eq_ignore_ascii_case("spirv")
@@ -546,7 +552,7 @@ fn collect_shader_target_files(inputs: &[PathBuf], issues: &mut Vec<String>) -> 
         if p.is_file() {
             target_files.push(p.clone());
         } else if p.is_dir() {
-            collect_recursive(p, 0, &mut target_files, issues);
+            collect_recursive(p, 0, &mut target_files, issues, include_tokens);
         } else {
             issues.push(format!("{}: missing or inaccessible input", p.display()));
         }
@@ -564,11 +570,13 @@ struct DiscoveredShaders {
     dxbc: Vec<PeEmbeddedShader>,
     spirv: Vec<PeEmbeddedSpirvShader>,
     text: Vec<batch::TextInput>,
+    tokens: Vec<batch::TokenInput>,
 }
 
-fn discover_shaders_for_paths(inputs: &[PathBuf]) -> DiscoveredShaders {
+fn discover_shaders_for_paths(inputs: &[PathBuf], include_tokens: bool) -> DiscoveredShaders {
     let mut input_issues = Vec::new();
-    let target_files = collect_shader_target_files(inputs, &mut input_issues);
+    let target_files = collect_shader_target_files(inputs, &mut input_issues, include_tokens);
+    let mut tokens = Vec::new();
     let mut dxbc: Vec<PeEmbeddedShader> = Vec::new();
     let mut spirv: Vec<PeEmbeddedSpirvShader> = Vec::new();
     let mut text = Vec::new();
@@ -596,6 +604,17 @@ fn discover_shaders_for_paths(inputs: &[PathBuf]) -> DiscoveredShaders {
         };
 
         let fmt = detect_shader_format(Some(f), &bytes);
+        if include_tokens && fmt == ShaderFormatId::D3dTokensSm1_3 {
+            match batch::TokenInput::read(f, name.clone(), bytes) {
+                Ok(shader) => {
+                    files_with_shaders += 1;
+                    by_binary.entry(name).or_default().0 += 1;
+                    tokens.push(shader);
+                }
+                Err(e) => input_issues.push(format!("{}: {e}", f.display())),
+            }
+            continue;
+        }
         if matches!(fmt, ShaderFormatId::WgslSource | ShaderFormatId::GlslSource) {
             match batch::TextInput::read(f, name.clone(), bytes, fmt) {
                 Ok(shader) => {
@@ -659,10 +678,12 @@ fn discover_shaders_for_paths(inputs: &[PathBuf]) -> DiscoveredShaders {
         dxbc,
         spirv,
         text,
+        tokens,
     }
 }
 
 enum ShaderCompileJob<'a> {
+    Tokens(&'a batch::TokenInput),
     Text {
         input: &'a batch::TextInput,
         entry: &'a str,
@@ -683,6 +704,7 @@ fn select_shader_compile_jobs<'a>(
     all_dxbc_shaders: &'a [PeEmbeddedShader],
     all_spirv_shaders: &'a [PeEmbeddedSpirvShader],
     text: &'a [batch::TextInput],
+    tokens: &'a [batch::TokenInput],
     limit: usize,
 ) -> (Vec<ShaderCompileJob<'a>>, usize, usize, Vec<String>) {
     let mut wave64_skipped = 0usize;
@@ -731,6 +753,15 @@ fn select_shader_compile_jobs<'a>(
             jobs.push(ShaderCompileJob::Text { input, entry, stage: *stage });
         }
     }
+    // Append the new format after the existing job families so that a
+    // capped inventory preserves the original prefix.
+    for input in tokens {
+        if jobs.len() >= limit {
+            omitted += 1;
+        } else {
+            jobs.push(ShaderCompileJob::Tokens(input));
+        }
+    }
     (jobs, wave64_skipped, omitted, issues)
 }
 
@@ -741,12 +772,15 @@ pub(crate) fn plan_shader_precompile_jobs(
     inputs: &[PathBuf],
     limit: usize,
 ) -> Vec<(String, String, String)> {
-    let discovered = discover_shaders_for_paths(inputs);
+    let discovered = discover_shaders_for_paths(inputs, true);
     let (jobs, ..) = select_shader_compile_jobs(
-        &discovered.dxbc, &discovered.spirv, &discovered.text, limit,
+        &discovered.dxbc, &discovered.spirv, &discovered.text, &discovered.tokens, limit,
     );
     jobs.into_iter()
         .map(|job| match job {
+            ShaderCompileJob::Tokens(input) => (
+                input.name.clone(), String::new(), input.version.to_string(),
+            ),
             ShaderCompileJob::Text { input, entry, stage } => {
                 (input.name.clone(), entry.to_owned(), format!("{stage:?}"))
             }
@@ -786,6 +820,7 @@ pub fn precompile_shaders_with_options(
     std::fs::create_dir_all(&resolved_cache_dir)
         .with_context(|| format!("create shader cache dir {}", resolved_cache_dir.display()))?;
 
+    let strict = options.strict || options.native_target.is_some();
     let DiscoveredShaders {
         mut input_issues,
         files_scanned,
@@ -794,30 +829,39 @@ pub fn precompile_shaders_with_options(
         dxbc: all_dxbc_shaders,
         spirv: all_spirv_shaders,
         text,
-    } = discover_shaders_for_paths(inputs);
+        tokens,
+    } = discover_shaders_for_paths(inputs, strict);
 
     let dxil_containers = all_dxbc_shaders.iter().filter(|s| !s.is_sm4_5).count();
     let sm4_5_containers = all_dxbc_shaders.iter().filter(|s| s.is_sm4_5).count();
     let spirv_containers = all_spirv_shaders.len();
     let text_modules = text.len();
-    let total_containers = all_dxbc_shaders.len() + spirv_containers + text_modules;
+    let sm1_3_functions = tokens.len();
+    let total_containers = all_dxbc_shaders.len() + spirv_containers + text_modules + sm1_3_functions;
 
     let mut unique_hashes: BTreeSet<u128> =
         all_dxbc_shaders.iter().map(|s| s.dxbc_hash).collect();
     unique_hashes.extend(all_spirv_shaders.iter().map(|s| s.spirv_hash));
+    unique_hashes.extend(tokens.iter().map(|s| s.hash));
     let unique_containers = unique_hashes.len()
         + text.iter().map(batch::TextInput::key).collect::<BTreeSet<_>>().len();
 
     let compile_opts = CompileOptions::default();
     let (jobs, wave64_skipped, omitted_by_limit, issues) = select_shader_compile_jobs(
-        &all_dxbc_shaders, &all_spirv_shaders, &text, options.limit.unwrap_or(usize::MAX),
+        &all_dxbc_shaders, &all_spirv_shaders, &text, &tokens, options.limit.unwrap_or(usize::MAX),
     );
     input_issues.extend(issues);
     // Only selected exports can require a producer. Share the old memory
     // budget across the two independent caches for a mixed batch.
-    let direct = jobs.iter().any(|j| matches!(j, ShaderCompileJob::Dxbc { .. }));
-    let portable = jobs.iter().any(|j| !matches!(j, ShaderCompileJob::Dxbc { .. }));
-    let strict = options.strict || options.native_target.is_some();
+    let token_jobs = jobs.iter().any(|j| matches!(j, ShaderCompileJob::Tokens(_)));
+    // A token-only request under MSC must fail without ever loading that
+    // dylib. It cannot consume this format.
+    let direct = jobs.iter().any(|j| matches!(j, ShaderCompileJob::Dxbc { .. }))
+        || (token_jobs && (options.native_target.is_some()
+            || dxil_metal::CompilerPolicy::from_env()? != dxil_metal::CompilerPolicy::Msc));
+    let portable = jobs.iter().any(|j| matches!(j,
+        ShaderCompileJob::Spirv { .. } | ShaderCompileJob::Text { .. }
+    ));
     let deployment = match options.native_target {
         Some(target) => Some(target),
         None if strict && !jobs.is_empty() => dxil_metal::native::configured_target()?,
@@ -879,6 +923,11 @@ pub fn precompile_shaders_with_options(
                         break;
                     };
                     let outcome = match job {
+                        ShaderCompileJob::Tokens(input) => {
+                            let result = input.compile(pipeline.as_ref(), deployment)
+                                .map_err(|e| format!("{} [{}]: {e}", input.name, input.version));
+                            ShaderJobOutcome { idx, binary_name: input.name.clone(), result }
+                        }
                         ShaderCompileJob::Text { input, entry, stage } => {
                             let cache = naga.as_ref().expect("selected portable jobs");
                             let result = batch::compile_checked(
@@ -1061,6 +1110,7 @@ pub fn precompile_shaders_with_options(
         unique_containers,
         dxil_containers,
         sm4_5_containers,
+        sm1_3_functions,
         spirv_containers,
         text_modules,
         workers: threads,
@@ -1094,7 +1144,7 @@ impl ShaderPrecompileSummary {
         );
         let _ = writeln!(
             out,
-            "=== AOT DirectX 12 (DXIL) / DirectX 11 (DXBC) / Vulkan (SPIR-V) -> Metal Report ==="
+            "=== Direct3D / SPIR-V / WGSL / GLSL to Metal batch report ==="
         );
         let _ = writeln!(
             out,
@@ -1145,11 +1195,12 @@ impl ShaderPrecompileSummary {
         );
         let _ = writeln!(
             out,
-            "  Shader inputs          : {} total ({} unique, {} DXIL, {} FXC, {} SPIR-V, {} WGSL/GLSL)",
+            "  Shader inputs          : {} total ({} unique, {} DXIL, {} FXC, {} SM1-3, {} SPIR-V, {} WGSL/GLSL)",
             self.total_containers,
             self.unique_containers,
             self.dxil_containers,
             self.sm4_5_containers,
+            self.sm1_3_functions,
             self.spirv_containers,
             self.text_modules
         );

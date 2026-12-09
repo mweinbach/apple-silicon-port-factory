@@ -149,6 +149,116 @@ fn metadata(v: &Value) -> &Value {
 }
 
 #[test]
+fn strict_token_streams_keep_instruction_boundaries_and_stage_identity() {
+    let k = Kit::new();
+    k.put("pixel.pso", sm1());
+    // END also appears as payload inside a one-word COMMENT.
+    let mut commented = sm1();
+    commented.splice(4..4, words(&[0x0001fffe, 0x0000ffff]));
+    k.put("comment.PSO", &commented);
+    k.put("wrong.vso", &commented);
+    k.put("after.cso", [&commented[..], &[1u8]].concat());
+    k.put("extra.pso", [&commented[..], &words(&[0xffff])].concat());
+    k.put("short.pso", &commented[..commented.len() - 4]);
+    let report = k.run(
+        "precompile-shaders",
+        &[
+            "--cache",
+            "private",
+            "--native-target",
+            "macos-27",
+            "--limit",
+            "0",
+            ".",
+        ],
+        4,
+    );
+    let stats = field(&report, "data");
+    assert_eq!(field(stats, "sm1_3").as_u64(), Some(2));
+    assert_eq!(field(stats, "unique_containers").as_u64(), Some(2));
+    assert_eq!(field(stats, "omitted_by_limit").as_u64(), Some(2));
+    let issues = array(stats, "input_issues");
+    assert_eq!(issues.len(), 4);
+    for name in ["wrong.vso", "after.cso", "extra.pso", "short.pso"] {
+        assert!(issues.iter().any(|x| x.as_str().unwrap().contains(name)));
+    }
+    // The unqualified default producer is MSC, which has no token route.
+    // A failed token-only batch cannot initialize a converter or fallback.
+    let refusal = k.run(
+        "precompile-shaders",
+        &["--cache", "private", "--strict", "pixel.pso"],
+        4,
+    );
+    let r = field(&refusal, "data");
+    assert_eq!(field(r, "failed").as_u64(), Some(1));
+    assert_eq!(field(r, "converted").as_u64(), Some(0));
+    assert!(field(r, "direct3d_namespace").is_null());
+    assert!(field(r, "portable_namespace").is_null());
+    assert!(array(r, "failures")[0].as_str().unwrap().contains("SM1–3"));
+}
+
+#[test]
+#[ignore = "requires Xcode Metal tools and the iPhoneOS SDK"]
+fn batch_sm13_stages_load_from_their_original_bytes_without_apple_tools() {
+    let mut k = Kit::new();
+    k.tools = true;
+    k.put("stage1.pso", sm1());
+    // vs_2_0 dcl_position v2, mov oPos, v2.
+    k.put(
+        "stage2.VSO",
+        words(&[
+            0xfffe0200, 0x0200001f, 0x80000000, 0x900f0002, 0x02000001, 0xc00f0000, 0x90e40002,
+            0xffff,
+        ]),
+    );
+    // ps_3_0 mov oC0, c1.
+    k.put(
+        "stage3.cso",
+        words(&[0xffff0300, 0x02000001, 0x800f0800, 0xa0e40001, 0xffff]),
+    );
+    let args = [
+        ".",
+        "--native-target",
+        "ios-26",
+        "--jobs",
+        "1",
+        "--cache",
+        "cache",
+    ];
+    for (compiles, hits) in [(3, 0), (0, 3)] {
+        let report = k.run("precompile-shaders", &args, 0);
+        let stats = field(&report, "data");
+        assert_eq!(field(stats, "sm1_3").as_u64(), Some(3));
+        assert_eq!(field(stats, "selected").as_u64(), Some(3));
+        assert_eq!(field(stats, "deployment_checked").as_u64(), Some(3));
+        assert_eq!(field(stats, "new_compiles").as_u64(), Some(compiles));
+        assert_eq!(field(stats, "disk_hits").as_u64(), Some(hits));
+        assert!(field(stats, "portable_namespace").is_null());
+        let stages = field(stats, "by_stage");
+        assert_eq!(field(stages, "Vertex").as_u64(), Some(1));
+        assert_eq!(field(stages, "Fragment").as_u64(), Some(2));
+    }
+    k.tools = false;
+    k.cache_only = true;
+    for file in ["stage1.pso", "stage2.VSO", "stage3.cso"] {
+        let hit = k.convert(&[
+            file,
+            "--target",
+            "ios-26",
+            "--out",
+            &format!("{file}.metallib"),
+        ]);
+        assert_eq!(text(&hit, "producer"), "native-sm1-3");
+        assert_eq!(text(&hit, "action"), "cache-hit");
+        assert_eq!(
+            text(&hit, "input_hash"),
+            text(field(&hit, "native_bindings"), "original_hash")
+        );
+        k.fail(&[file, "--target", "ios-26", "--no-optimize"], 1);
+    }
+}
+
+#[test]
 fn targeting_rejects_bad_and_duplicate_targets_before_discovery() {
     let k = Kit::new();
     k.put("empty.spv", sample_vulkan_compute_spirv());

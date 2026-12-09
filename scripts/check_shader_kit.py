@@ -235,7 +235,7 @@ def check_target_batch(tool, src, root, env, targets):
     """Reuse one cache root across SDKs, examining every emitted library."""
     batch = root / "mixed"
     batch.mkdir()
-    for name in ("empty.spv", "store.wgsl", "store.comp", "group.dxbc"):
+    for name in ("empty.spv", "store.wgsl", "store.comp", "group.dxbc", "pixel.pso"):
         (batch / name).write_bytes((src / name).read_bytes())
     cache = root / "target-cache"
     command = [tool, "precompile-shaders", batch, "--cache", cache, "--jobs", "1", "--json"]
@@ -257,23 +257,24 @@ def check_target_batch(tool, src, root, env, targets):
             data = report["data"]
             if (report["ok"] is not True or report["exit_code"] != 0 or data["complete"] is not True
                     or data["target_sdk"] != sdk or data["minimum_os"] != version
-                    or [data[k] for k in ("selected", "converted", "deployment_checked")] != [5] * 3
+                    or data["sm1_3"] != 1 or data["dxbc"] != 1
+                    or [data[k] for k in ("selected", "converted", "deployment_checked")] != [6] * 3
                     or data["failed"] or data["input_issues"]):
                 raise SystemExit(f"Incomplete or mistargeted batch for {target}: {report}")
             counts = (data["new_compiles"], data["disk_hits"])
             pair = (data["direct3d_namespace"], data["portable_namespace"])
             if cold is None:
-                if (counts != (5, 0) or not pair[0].startswith("pf2-native-")
+                if (counts != (6, 0) or not pair[0].startswith("pf2-native-")
                         or not pair[1].startswith("naga30-") or namespaces.intersection(pair)):
                     raise SystemExit(f"Cross-target cache reuse for {target}: {report}")
                 cold = pair
                 namespaces.update(pair)
-            elif counts != (0, 5) or pair != cold:
+            elif counts != (0, 6) or pair != cold:
                 raise SystemExit(f"Target cache was not reused for {target}: {report}")
         # Check independently of the batch summary. Use the same record
         # reader as a sealed player, with no tools on PATH.
         replay = dict(configured, PORT_SHADER_BACKEND="cache-only", PATH=str(root / "absent"))
-        for namespace, count in zip(cold, (1, 4)):
+        for namespace, count in zip(cold, (2, 4)):
             records = sorted((cache / namespace).rglob("*.aw2s"))
             if len(records) != count:
                 raise SystemExit(f"Expected {count} records in {namespace}, found {len(records)}")
@@ -287,7 +288,7 @@ def check_target_batch(tool, src, root, env, targets):
                         or not library.startswith(b"MTLB") or library[11:16] != header
                         or int.from_bytes(library[16:24], "little") != len(library)):
                     raise SystemExit(f"Wrong library target in {record}: {result['library_target']}")
-        print(f"Checked {target} mixed batch, 5 cold libraries and 10 verified disk hits", flush=True)
+        print(f"Checked {target} mixed batch, 6 cold libraries and 12 verified disk hits", flush=True)
     denied = subprocess.run(command + ["--native-target", targets[0][1]],
                             env=dict(env, PORT_SHADER_BACKEND="cache-only"), capture_output=True)
     if not denied.returncode or b"requires an enabled build host" not in denied.stdout + denied.stderr:

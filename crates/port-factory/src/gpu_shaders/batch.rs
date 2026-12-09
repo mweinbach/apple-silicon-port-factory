@@ -5,6 +5,65 @@ use dxil_metal::{
     ShaderStage,
 };
 
+/// One loose D3D8/9 function. Token streams don't carry a byte length,
+/// so decode instruction boundaries before selecting a prefix of jobs.
+/// A literal END in a comment or immediate is not a terminator.
+pub(super) struct TokenInput {
+    pub name: String,
+    pub version: dxil_metal::native_sm13::Version,
+    pub hash: u128,
+    bytes: Vec<u8>,
+}
+
+impl TokenInput {
+    pub fn read(file: &Path, name: String, bytes: Vec<u8>) -> Result<Self> {
+        use dxil_metal::native_sm13;
+        let version = native_sm13::detect(&bytes)
+            .ok_or_else(|| anyhow::anyhow!("invalid SM1–3 version token"))?;
+        let suffix = file.extension().unwrap_or_default().to_string_lossy();
+        if (suffix.eq_ignore_ascii_case("vso") && version.stage != ShaderStage::Vertex)
+            || (suffix.eq_ignore_ascii_case("pso") && version.stage != ShaderStage::Fragment)
+        {
+            anyhow::bail!("SM1–3 profile {version} contradicts the .{suffix} extension");
+        }
+        let words = native_sm13::collect_tokens(|i| {
+            let start = i.checked_mul(4)?;
+            Some(u32::from_le_bytes(
+                bytes.get(start..start.checked_add(4)?)?.try_into().ok()?,
+            ))
+        })
+        .map_err(|e| anyhow::anyhow!("{version}: {e}"))?;
+        if words.len() * 4 != bytes.len() {
+            anyhow::bail!("{version}: trailing bytes after the shader END token");
+        }
+        Ok(Self {
+            name,
+            version,
+            hash: dxil_metal::hash::hash128(&bytes),
+            bytes,
+        })
+    }
+
+    pub fn compile(
+        &self,
+        pipeline: Option<&ShaderPipeline>,
+        target: Option<spirv_metal::MetalTarget>,
+    ) -> Result<(String, usize)> {
+        let pipeline = pipeline
+            .filter(|p| p.policy() != dxil_metal::CompilerPolicy::Msc)
+            .ok_or_else(|| {
+                anyhow::anyhow!("SM1–3 requires --native-target or a native compiler policy")
+            })?;
+        // Use the same optimize flag and input bytes as runtime stage creation.
+        // compile_sm13 also verifies the typed bindings and request identity.
+        let shader = pipeline.compile_sm13(&self.bytes, self.version.stage, true)?;
+        if let Some(target) = target {
+            target.check_deployment(&shader.metallib)?;
+        }
+        Ok((format!("{:?}", shader.stage), shader.metallib.len()))
+    }
+}
+
 pub(super) struct TextInput {
     pub name: String,
     text: String,
@@ -161,6 +220,7 @@ impl ShaderPrecompileSummary {
             .usize("unique_containers", self.unique_containers)
             .usize("dxil", self.dxil_containers)
             .usize("dxbc", self.sm4_5_containers)
+            .usize("sm1_3", self.sm1_3_functions)
             .usize("spirv", self.spirv_containers)
             .usize("text_modules", self.text_modules)
             .usize("selected", self.active_wave32_exports)
@@ -215,7 +275,7 @@ mod tests {
             std::fs::create_dir(dir).unwrap();
             std::fs::write(dir.join("main.spv"), &spv).unwrap();
         }
-        let scan = discover_shaders_for_paths(&[b, a]);
+        let scan = discover_shaders_for_paths(&[b, a], true);
         assert!(scan.input_issues.is_empty());
         assert_eq!(scan.by_binary.len(), 2);
         assert_eq!(scan.spirv[0].binary_name, "[1] main.spv");
@@ -290,7 +350,7 @@ mod tests {
         );
         let bad = root.path().join("bad.glsl");
         std::fs::write(&bad, "#version 450\nvoid main() {}").unwrap();
-        let discovered = discover_shaders_for_paths(&[bad]);
+        let discovered = discover_shaders_for_paths(&[bad], true);
         assert_eq!(discovered.input_issues.len(), 1);
         assert!(discovered.input_issues[0].contains("stage suffix"));
     }

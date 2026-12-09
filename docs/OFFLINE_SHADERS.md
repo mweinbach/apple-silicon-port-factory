@@ -66,6 +66,20 @@ both producers and Direct3D keeps its configured compiler policy. Without
 either target setting the batch reports zero deployment checks. An ordinary
 survey without strict mode retains the historical portable host settings.
 
+For Direct3D 8 and 9, strict scans accept one original SM1–3 function per
+file. Directory scans include `.vso`, `.pso` and `.cso`. A vertex or pixel
+suffix must agree with the version token. The scanner walks instructions
+through END and rejects a truncated stream, a second stream or trailing
+bytes. The JSON field `sm1_3` counts these functions. They follow the
+other shader families when selecting a limited prefix.
+
+Use `--native-target` or a native-capable Direct3D policy for token streams.
+The cache uses the runtime's optimized stage key and typed bindings. A
+cache hit covers a single stage. Linking still requires compatible stages,
+vertex fetch, sampler bindings and a device pipeline. Ordinary directory
+surveys keep their old extension list. The scanner never searches arbitrary
+PE data for unframed token streams.
+
 Strict SPIR-V conversion selects both the execution model and the entry
 name. Two stages called `main` in the same module each get their own
 artifact. Strict mode uses the checked frontend and its own artifact keys.
