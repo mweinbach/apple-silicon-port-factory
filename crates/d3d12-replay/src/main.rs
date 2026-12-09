@@ -26,13 +26,14 @@ fn main() {
 const USAGE: &str = "\
 usage: d3d12-replay <trace> [modes] [options]
        d3d12-replay --generate <name> --out <file>
-       d3d12-replay --pipeline-keys <ShaderCache>
+       d3d12-replay --pipeline-keys <ShaderCache> [--pso-cache <root>]
        d3d12-replay --dispatch <snapshot> --inspect [--json]
        d3d12-replay --dispatch <snapshot> [--linear-msc | --native | --native-unoptimized | --metallib <file> --entry <name>] [--json] [--repeat N]
        d3d12-replay --measure-dispatch <snapshot> [--linear-msc] [--warmup N] [--trials N] [--seed N] [--label TEXT]
 
 sealed shader inventory:
   --pipeline-keys DIR   list expected pipeline keys per recipe as JSON (no device hit test)
+  --pso-cache ROOT      check those keys against local device indexes under the prewarm root
 
 dispatch snapshots:
   --dispatch <file>     run the saved Metal 4 kernel and compare all resource bytes

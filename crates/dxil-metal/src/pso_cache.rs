@@ -54,6 +54,11 @@ use objc2_metal::{
 
 use crate::Error;
 
+#[cfg(target_os = "macos")]
+mod inspection;
+#[cfg(target_os = "macos")]
+pub use inspection::DevicePipelineIndex;
+
 /// `MTLLanguageVersion4_1` (`(4 << 16) + 1`, introduced in macOS 27 / Metal 4.1).
 pub const LANGUAGE_VERSION_4_1: MTLLanguageVersion = MTLLanguageVersion((4 << 16) + 1);
 
