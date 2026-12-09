@@ -29,7 +29,8 @@ native libraries. --msl-cache-mib N shares identical generated MSL within a
 strict build (1 to 1024 MiB, off by default). --load asks the local Metal device to open each library and
 check the exported function. --cache-only verifies every disk lookup against a prior build
 report without translating or discovering tools. Use PORT_SHADER_FINGERPRINT
-when several native namespaces exist. One worker by default. No PSO or draw.
+when several native namespaces exist. --jobs accepts 1 to 64 workers and defaults to 1.
+No PSO or draw.
 Any loss, including unsupported inputs and an empty inventory, fails the run.";
 
 struct Options {
@@ -77,8 +78,8 @@ impl Options {
                         value()?
                             .to_str()
                             .and_then(|s| s.parse::<usize>().ok())
-                            .filter(|&n| n > 0)
-                            .ok_or("--jobs needs a positive integer")?,
+                            .filter(|n| (1..=64).contains(n))
+                            .ok_or("--jobs needs an integer from 1 to 64")?,
                     );
                 }
                 Some("--expect-sha256") if expected.is_none() => {

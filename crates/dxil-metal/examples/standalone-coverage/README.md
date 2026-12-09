@@ -7,6 +7,11 @@ conversion. Keep reports private when the capture is private.
 
 ## Run
 
+The standalone and pipeline audits each default to one worker. Both accept
+`--jobs` from 1 to 64. A worker can launch a separate Metal compiler process.
+On a shared Mac, start with one or two workers and run one inventory at a time.
+A smaller worker count still visits every request and checks the same hashes.
+
 Set `manifest` to the directory containing `records.aw2m`, `dxil/` and `rs/`.
 Set `sha` to an independently recorded SHA-256 of `records.aw2m`. Use a fresh
 directory for `out` and absolute paths for the replay command.

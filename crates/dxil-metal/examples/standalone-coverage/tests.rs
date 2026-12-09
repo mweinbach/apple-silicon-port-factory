@@ -301,6 +301,22 @@ fn offline_then_fresh_tool_free_lookup() {
 }
 
 #[test]
+fn worker_limits_match_pipeline_coverage_before_opening_inputs() {
+    fn jobs(args: &[&str]) -> Result<usize, String> {
+        let mut args: Vec<_> = args.iter().map(OsString::from).collect();
+        args.push(OsString::from("dir"));
+        Ok(Options::parse(args)?.jobs)
+    }
+    assert_eq!(jobs(&[]), Ok(1));
+    assert_eq!(jobs(&["--jobs", "1"]), Ok(1));
+    assert_eq!(jobs(&["--jobs", "64"]), Ok(64));
+    for value in ["0", "65", "-1", "many", "4294967296"] {
+        assert!(jobs(&["--jobs", value]).is_err(), "{value}");
+    }
+    assert!(jobs(&["--jobs", "1", "--jobs", "1"]).is_err());
+}
+
+#[test]
 fn source_reuse_is_only_a_build_option() {
     for args in [
         vec!["--msl-cache-mib", "1"],
