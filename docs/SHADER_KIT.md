@@ -261,6 +261,26 @@ The tool directory contains no game data, external converter libraries or
 Apple SDKs. Install the [build dependencies](WHATS_NEEDED.md) for the paths
 you use.
 
+### Make a portable archive
+
+Build the kit and package it from the same trusted checkout. The
+[packager](../scripts/package_shader_kit.py) checks the inventory, SHA-256
+digests, arm64 slices, code signatures and converter linkage. It includes
+the command-line tools, both MoltenVK drivers and their notices if present,
+the fixture checks and selected guides. It reads every archive member back
+and verifies the content and mode before publishing to a new directory.
+
+```sh
+python3 scripts/package_shader_kit.py "$bin" out/portable-kit
+(cd out/portable-kit && shasum -a 256 -c *.tar.gz.sha256)
+```
+
+Keep the archive digest in a trusted location. Identical input bytes produce
+the same member order, metadata and content identifier. The identifier covers
+the tools and support files. It does not certify who built them. After copying
+and extracting the archive, run `shasum -a 256 -c SHA256SUMS` and
+`python3 scripts/check_shader_kit.py bin --include-ios` from its root.
+
 ### Package from a copied kit
 
 For a sealed macOS app, pass `--shader-kit "$bin"` to `steam-convert`

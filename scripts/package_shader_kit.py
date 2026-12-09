@@ -1,0 +1,197 @@
+#!/usr/bin/env python3
+"""Create a relocatable, checksummed archive from a trusted build_shader_kit.sh output."""
+
+import argparse
+import gzip
+import hashlib
+import io
+import os
+from pathlib import Path
+import re
+import subprocess
+import tarfile
+import tempfile
+
+
+ROOT = Path(__file__).resolve().parents[1]
+TOOLS = {
+    "port-factory", "port-runner", "dxil-metald", "d3d12-replay",
+    "vulkan-program", "vulkan-store", "native-coverage", "standalone-coverage",
+    "vulkan-coverage", "portable_selection", "shader_inputs",
+}
+DRIVERS = {
+    f"moltenvk/{kind}/{file}"
+    for kind in ("capture", "sealed")
+    for file in ("libMoltenVK.dylib", "MoltenVK-notices.txt")
+}
+# Keep the relative paths consumed by the example and the sample checker.
+# Do not recursively copy workspaces, build output, or capture directories.
+SUPPORT = (
+    "LICENSE-APACHE", "LICENSE-LGPL-2.1", "LICENSE-MIT", "THIRD_PARTY_NOTICES.md",
+    "docs/SHADER_KIT.md", "docs/SHADERS.md", "docs/WHATS_NEEDED.md",
+    "docs/D3D10.md", "docs/FRAME_RECIPE_REPORT.md", "docs/OFFLINE_SHADERS.md",
+    "docs/OPENGL_PROGRAMMABLE.md", "docs/PORTABLE_SHADER_COMPILERS.md",
+    "docs/SM13_ARTIFACTS.md", "docs/VULKAN_PACKAGING.md", "docs/VULKAN_PROGRAMS.md",
+    "docs/VULKAN_SHADERS.md", "docs/VULKAN_STORE.md", "docs/design/SHADER_KIT_COVERAGE.md",
+    "crates/d3d12-metal/examples/native-coverage/README.md",
+    "crates/d3d12-replay/README.md", "crates/d3d12-replay/MEASUREMENT.md",
+    "crates/d3d12-replay/TEXTURE_SUBSET.md",
+    "crates/dxil-metal/examples/standalone-coverage/README.md",
+    "crates/dxil-metal/examples/vulkan-coverage/README.md",
+    "crates/dxil-metal/examples/vulkan-coverage/package-programs.jq",
+    "crates/dxil-metal/examples/vulkan-coverage/samples-cross-language.json",
+    "crates/dxil-metal/examples/vulkan-coverage/samples-programs.json",
+    "crates/dxil-metal/examples/vulkan-coverage/samples-zero-hit.json",
+    "crates/dxil-metal/tools/spirv-reference/README.md",
+    "crates/dxil-metal/tools/spirv-reference/recover-samples.py",
+    "crates/dxil-metal/tools/spirv-reference/recovery.json",
+    "crates/port-loader/tests/d3d12/triangle_compute.c",
+    "scripts/build_d3d12_example.sh", "scripts/check_d3d12_example.py",
+    "scripts/check_d3d_capture.py", "scripts/check_dispatches.py", "scripts/compare_dispatches.py",
+    "scripts/check_precompiled_app.sh", "scripts/check_shader_kit.py",
+    "scripts/check_vulkan_samples.py",
+)
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def regular(root, relative):
+    file = root
+    for name in Path(relative).parts:
+        file /= name
+        require(not file.is_symlink(), f"unexpected symlink at {file}")
+    require(file.is_file() and file.stat().st_size > 0, f"missing or empty file at {file}")
+    return file
+
+
+def digest(stream):
+    h = hashlib.sha256()
+    for block in iter(lambda: stream.read(1024 * 1024), b""):
+        h.update(block)
+    return h.hexdigest()
+
+
+def inventory(text):
+    files = {}
+    for line in text.splitlines():
+        match = re.fullmatch(r"([0-9a-f]{64})  (.+)", line)
+        require(match, "invalid SHA256SUMS line")
+        h, name = match.groups()
+        require(name in TOOLS or name in DRIVERS, f"unknown kit entry {name!r}")
+        require(name not in files, f"duplicate kit entry {name}")
+        files[name] = h
+    require(set(files) in (TOOLS, TOOLS | DRIVERS),
+            "expected every tool and either both drivers with notices or neither")
+    return files
+
+
+def payload(kit, root=ROOT):
+    manifest = regular(kit, "SHA256SUMS")
+    content = manifest.read_bytes()
+    pins = inventory(content.decode("ascii"))
+    files = {"bin/SHA256SUMS": manifest}
+    files.update((f"bin/{name}", regular(kit, name)) for name in pins)
+    files.update((name, regular(root, name)) for name in SUPPORT)
+    files["README.md"] = regular(root, "scripts/shader_kit_readme.md")
+    checksums = {}
+    for name, file in files.items():
+        with file.open("rb") as f:
+            h = digest(f)
+        if name == "bin/SHA256SUMS":
+            require(h == hashlib.sha256(content).hexdigest(), "kit manifest changed")
+        elif name.startswith("bin/"):
+            require(pins[name[4:]] == h, f"kit hash mismatch for {name}")
+        checksums[name] = h
+    return files, checksums
+
+
+def executable(name):
+    return (name.startswith("bin/") and name[4:] in TOOLS) or name.endswith((".dylib", ".sh", ".py"))
+
+
+def check_binaries(files):
+    for name, file in files.items():
+        if not name.startswith("bin/") or not executable(name):
+            continue
+        subprocess.run(["/usr/bin/lipo", file, "-verify_arch", "arm64"], check=True)
+        subprocess.run(["/usr/bin/codesign", "--verify", "--strict", file], check=True)
+        links = subprocess.check_output(["/usr/bin/otool", "-L", file], text=True)
+        # The first line prints the input path, which the caller controls.
+        links = "\n".join(links.splitlines()[1:])
+        require(not re.search(r"lib(metalirconverter|dxilconv)\.dylib", links, re.I),
+                f"external converter linked by {name}")
+
+
+def add(archive, name, src, size, mode):
+    entry = tarfile.TarInfo(name)
+    entry.mode = mode
+    entry.size = size
+    archive.addfile(entry, src)
+
+
+def write_archive(out, prefix, files, sums):
+    # A fixed order, file modes and empty owner metadata keep the result
+    # independent of caller identity, mtimes and temporary directory names.
+    with out.open("xb") as raw:
+        with gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0, compresslevel=4) as stream:
+            with tarfile.open(mode="w|", fileobj=stream, format=tarfile.USTAR_FORMAT) as archive:
+                add(archive, f"{prefix}/SHA256SUMS", io.BytesIO(sums), len(sums), 0o644)
+                for name, file in sorted(files.items()):
+                    with file.open("rb") as src:
+                        add(archive, f"{prefix}/{name}", src, os.fstat(src.fileno()).st_size,
+                            0o755 if executable(name) else 0o644)
+
+
+def verify_archive(file, prefix, checksums):
+    # Verify what actually went into the archive, without extracting it.
+    expected = {f"{prefix}/{k}": v for k, v in checksums.items()}
+    # Let gzip check the CRC and size at EOF, even if the tar reader
+    # stops at the end marker before consuming the compressed trailer.
+    with gzip.open(file, "rb") as stream:
+        with tarfile.open(fileobj=stream, mode="r|") as archive:
+            for entry in archive:
+                name = entry.name
+                require(name in expected and entry.isreg(), f"unexpected archive member {name}")
+                mode = 0o755 if executable(name[len(prefix) + 1:]) else 0o644
+                require(entry.mode == mode, f"wrong file mode for {name}")
+                with archive.extractfile(entry) as src:
+                    require(digest(src) == expected.pop(name), f"archive hash mismatch for {name}")
+        while stream.read(1024 * 1024):
+            pass
+    require(not expected, f"missing archive members {sorted(expected)}")
+
+
+def package(kit, out):
+    require(not out.exists() and not out.is_symlink(), "choose a new output directory")
+    files, hashes = payload(kit)
+    check_binaries(files)
+    sums = "".join(f"{h}  {name}\n" for name, h in sorted(hashes.items())).encode("ascii")
+    identity = hashlib.sha256(sums).hexdigest()
+    prefix = f"port-factory-shader-kit-arm64-{identity[:16]}"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=out.parent) as tmp:
+        file = Path(tmp) / f"{prefix}.tar.gz"
+        write_archive(file, prefix, files, sums)
+        verify_archive(file, prefix, {**hashes, "SHA256SUMS": identity})
+        with file.open("rb") as src:
+            checksum = digest(src)
+        sidecar = Path(tmp) / f"{file.name}.sha256"
+        sidecar.write_text(f"{checksum}  {file.name}\n", encoding="ascii")
+        out.mkdir()
+        file.rename(out / file.name)
+        sidecar.rename(out / sidecar.name)
+    return out / file.name
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("kit", type=Path, help="directory written by build_shader_kit.sh")
+    parser.add_argument("out", type=Path, help="new directory for the archive and its SHA-256")
+    args = parser.parse_args()
+    try:
+        print(package(args.kit.resolve(strict=True), args.out))
+    except (OSError, EOFError, ValueError, tarfile.TarError, subprocess.CalledProcessError) as error:
+        raise SystemExit(str(error)) from error
