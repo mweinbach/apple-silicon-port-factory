@@ -762,45 +762,65 @@ fn read_archive_index(archive_path: &Path) -> Option<ArchiveIndex> {
         return None;
     }
     let idx = idx_path(archive_path);
-    let b = crate::pso_manifest::read_regular_file_nofollow(idx.parent()?, Path::new(idx.file_name()?)).ok()?;
-    if b.len() < 28 || b[..4] != IDX_MAGIC {
+    let file = crate::pso_manifest::open_regular_file_nofollow(idx.parent()?, Path::new(idx.file_name()?)).ok()?;
+    let size = file.metadata().ok()?.len();
+    decode_archive_index(std::io::BufReader::new(file), size, archive.len())
+}
+
+// The file can be sparse or replaced by a much larger regular file. Check
+// the layout first. Grow only as ordered entries arrive, never from an
+// untrusted row count. Keep the original XXH64 wire representation.
+fn decode_archive_index(mut input: impl std::io::Read, size: u64, archive_len: u64) -> Option<ArchiveIndex> {
+    let mut bytes = vec![0; 20];
+    input.read_exact(&mut bytes).ok()?;
+    if bytes[..4] != IDX_MAGIC || u64::from_le_bytes(bytes[8..16].try_into().ok()?) != archive_len {
         return None;
     }
-    let version = u32::from_le_bytes(b[4..8].try_into().ok()?);
-    let archive_len = u64::from_le_bytes(b[8..16].try_into().ok()?);
-    let count = u32::from_le_bytes(b[16..20].try_into().ok()?) as usize;
-    let (start, has_unkeyed) = match version {
-        1 => (20usize, None),
-        IDX_VERSION => match u32::from_le_bytes(b[20..24].try_into().ok()?) {
-            0 => (24, Some(false)),
-            1 => (24, Some(true)),
-            _ => return None,
-        },
+    let count = u32::from_le_bytes(bytes[16..20].try_into().ok()?) as usize;
+    let has_unkeyed = match u32::from_le_bytes(bytes[4..8].try_into().ok()?) {
+        1 => None,
+        IDX_VERSION => {
+            bytes.resize(24, 0);
+            input.read_exact(&mut bytes[20..]).ok()?;
+            match u32::from_le_bytes(bytes[20..24].try_into().ok()?) {
+                0 => Some(false),
+                1 => Some(true),
+                _ => return None,
+            }
+        }
         _ => return None,
     };
-    let payload_end = start.checked_add(count.checked_mul(17)?)?;
-    if archive_len != archive.len() || b.len() != payload_end.checked_add(8)? {
+    let end = bytes.len().checked_add(count.checked_mul(17)?)?;
+    if size != end.checked_add(8)? as u64 {
         return None;
     }
-    let expected_sum = crate::hash::xxh64(&b[..payload_end], 0).to_le_bytes();
-    if b[payload_end..] != expected_sum {
+    let mut keys = Vec::new();
+    while bytes.len() < end {
+        let start = bytes.len();
+        let extra = (end - start).min(256 * 17);
+        bytes.try_reserve(extra).ok()?;
+        bytes.resize(start + extra, 0);
+        input.read_exact(&mut bytes[start..]).ok()?;
+        keys.try_reserve(extra / 17).ok()?;
+        for row in bytes[start..].chunks_exact(17) {
+            let kind = row[0];
+            if kind != KIND_COMPUTE && kind != KIND_RENDER {
+                return None;
+            }
+            let key = u128::from_le_bytes(row[1..].try_into().ok()?);
+            // Both writers canonicalize typed keys before checksumming.
+            if keys.last().is_some_and(|last| *last >= (kind, key)) {
+                return None;
+            }
+            keys.push((kind, key));
+        }
+    }
+    let mut checksum = [0; 8];
+    input.read_exact(&mut checksum).ok()?;
+    if input.read(&mut [0]).ok()? != 0 || checksum != crate::hash::xxh64(&bytes, 0).to_le_bytes() {
         return None;
     }
-    let mut out = Vec::with_capacity(count);
-    for i in 0..count {
-        let off = start + i * 17;
-        let kind = b[off];
-        if kind != KIND_COMPUTE && kind != KIND_RENDER {
-            return None;
-        }
-        let key = u128::from_le_bytes(b[off + 1..off + 17].try_into().ok()?);
-        // Both writers canonicalize the typed keys before checksumming the payload.
-        if out.last().is_some_and(|last| *last >= (kind, key)) {
-            return None;
-        }
-        out.push((kind, key));
-    }
-    Some(ArchiveIndex { keys: out, has_unkeyed })
+    Some(ArchiveIndex { keys, has_unkeyed })
 }
 
 fn encode_archive_index(archive_len: u64, keys: &[(u8, u128)], has_unkeyed: bool) -> Vec<u8> {
@@ -3397,6 +3417,31 @@ kernel void cvt_f16(device const float* inp [[buffer(0)]], device half* outp [[b
         bytes.drain(20..24);
         reseal_index(&mut bytes);
         bytes
+    }
+
+    #[test]
+    fn reject_bad_index_sizes_before_reading_payload_or_reserving_rows() {
+        use std::io::{Cursor, Read};
+
+        let keys: Vec<_> = (0..513).map(|k| (KIND_COMPUTE, k)).collect();
+        let valid = encode_archive_index(9, &keys, false);
+        for mut bytes in [valid.clone(), as_legacy_index(valid)] {
+            let size = bytes.len() as u64;
+            assert_eq!(decode_archive_index(&bytes[..], size, 9).unwrap().keys, keys);
+            assert!(decode_archive_index(&bytes[..bytes.len() - 1], size, 9).is_none());
+            let mut too_long = Cursor::new(&bytes).chain(&[0][..]);
+            assert!(decode_archive_index(&mut too_long, size, 9).is_none());
+            let mut reader = Cursor::new(&bytes);
+            assert!(decode_archive_index(&mut reader, size + (1 << 32), 9).is_none());
+            assert!(reader.position() <= 24);
+            let header = bytes.len() - 8 - keys.len() * 17;
+            bytes[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+            bytes.truncate(header);
+            let mut sparse = Cursor::new(&bytes).chain(std::io::repeat(0)).take(8192);
+            let claimed = header as u64 + u64::from(u32::MAX) * 17 + 8;
+            assert!(decode_archive_index(&mut sparse, claimed, 9).is_none());
+            assert!(sparse.limit() >= 8192 - 24 - 256 * 17);
+        }
     }
 
     #[test]
