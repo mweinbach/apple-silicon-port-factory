@@ -40,6 +40,18 @@ class DispatchReport(unittest.TestCase):
         (self.directory / "stderr").write_bytes(log)
         return checker.read_comparison(self.directory, rc, instrumented)
 
+    def test_checksum_uses_the_full_wire_word_and_rejects_invalid_reports(self):
+        source = self.directory / "input"
+        source.write_bytes(b"prefix" + bytes(range(16)))
+        checksum = checker.snapshot_checksum(source)
+        self.assertEqual(checksum, "0f0e0d0c0b0a09080706050403020100")
+        self.doc["snapshot_checksum"] = checksum
+        self.assertEqual(self.read(MARKER * 2)["snapshot_checksum"], checksum)
+        for malformed in (None, True, 0, checksum.upper(), "0" * 31, "1" * 33):
+            self.doc["snapshot_checksum"] = malformed
+            with self.assertRaisesRegex(ValueError, "invalid snapshot checksum"):
+                self.read(MARKER * 2)
+
     def test_effective_validation_is_per_pipeline(self):
         self.assertEqual(self.read(MARKER * 2)["verified_pipelines"], 2)
         self.assertEqual(self.read(b"", False)["verified_pipelines"], 0)

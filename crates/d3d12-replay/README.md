@@ -152,6 +152,9 @@ When joining an inspection to a comparison, require identical `capture`
 records and `snapshot_checksum` values. The latter is the verified 128-bit
 checksum over all original capture data, including resource contents.
 A shader key alone can identify multiple dispatches with different inputs.
+The batch checker verifies the checksum against the file and across all
+four phases when available. A relocated review retains a null checksum for
+an older player. Its SHA-256 input and any raw evidence pins still apply.
 
 Each binding keeps the DXIL declaration, root or table location, heap index
 and resource ID where available. Omitted runs, untouched slots, typed nulls,

@@ -14,7 +14,7 @@ SHA = "1" * 64
 KEY = "2" * 32
 
 
-def batch(root, *, changed=2, mismatch=None, pinned=True):
+def batch(root, *, changed=2, mismatch=None, pinned=True, checksums=None):
     """Write an isolated synthetic reader fixture. No jobs are dispatched."""
     artifact = dict(key=KEY, producer="native-dxil", entry="test", metallib="3" * 32)
     row = dict(sha256=SHA, files=["unavailable.pfd"], artifact=artifact, namespace="test",
@@ -26,6 +26,10 @@ def batch(root, *, changed=2, mismatch=None, pinned=True):
                    capture=dict(guarded_native_required=False), replay_device="test",
                    status=row["status"], error=None, candidate_artifact=artifact,
                    candidate=comparison(), recorded=comparison())
+        if checksums is not None and phase in checksums:
+            doc["snapshot_checksum"] = checksums[phase]
+            if phase == "build":
+                row["snapshot_checksum"] = checksums[phase]
         if changed == 0:
             for name in ("recorded", "candidate"):
                 result = doc[name]
@@ -62,6 +66,24 @@ class Review(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.a, self.b = Path(temp.name) / "a", Path(temp.name) / "b"
+
+    def test_payload_identity_survives_relocation_and_must_agree(self):
+        first = {phase: "b" * 32 for phase in check.PHASES}
+        batch(self.a, checksums=first)
+        batch(self.b)
+        compared = review.review(self.a, self.b, require_pins=True)
+        row = compared["captures"][0]
+        self.assertEqual(row["before"]["snapshot_checksum"], "b" * 32)
+        self.assertIsNone(row["after"]["snapshot_checksum"])
+        for i, changes in enumerate([
+            dict(first, validated="1" * 32),
+            {key: value for key, value in first.items() if key != "missing"},
+            {phase: "2" * 32 for phase in first},
+        ]):
+            other = self.a.parent / f"altered-{i}"
+            batch(other, checksums=changes)
+            with self.assertRaisesRegex(ValueError, "different snapshot payloads"):
+                review.review(self.a, other, require_pins=True)
 
     def test_pinned_batch_can_move_without_its_original_capture(self):
         batch(self.a)

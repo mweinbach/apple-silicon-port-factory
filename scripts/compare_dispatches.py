@@ -62,6 +62,8 @@ def read_capture(directory, row):
         require(row[phase] == observed, f"{sha} inconsistent {phase} summary")
         docs[phase] = doc
     build = docs["build"]
+    require(row.get("snapshot_checksum") == build.get("snapshot_checksum"),
+            f"{sha} wrong snapshot checksum")
     require(row["artifact"] == build["candidate_artifact"], f"{sha} wrong artifact")
     require(row["miss_verified"] is True, f"{sha} missing negative control")
     status = check.verdict(*(docs[phase] for phase in PHASES))
@@ -123,6 +125,9 @@ def review(before, after, require_pins=False):
         prior, current = read_capture(before, old), read_capture(after, new)
         for key in ("capture", "replay_device"):
             require(prior["build"][key] == current["build"][key], f"{sha} changed {key}")
+        if "snapshot_checksum" in old and "snapshot_checksum" in new:
+            require(old["snapshot_checksum"] == new["snapshot_checksum"],
+                    f"{sha} different snapshot payloads")
         delta = {}
         for phase in PHASES:
             for who in ("recorded", "candidate"):
@@ -138,6 +143,7 @@ def review(before, after, require_pins=False):
                 if d[key] is not None for r in d[key]["resources"]
             )
             return dict(changes_from_build=repeat_changes(docs), byte_outcomes_available=has_outcomes,
+                        snapshot_checksum=row.get("snapshot_checksum"),
                         status=row["status"], namespace=row["namespace"], artifact=row["artifact"],
                         errors={p: row[p]["error"] for p in PHASES if row[p]["error"]})
 

@@ -25,6 +25,15 @@ def require(condition, message):
         raise ValueError(message)
 
 
+def snapshot_checksum(file):
+    """Read the recorded checksum. Validation belongs to the snapshot decoder."""
+    with file.open("rb") as stream:
+        stream.seek(-16, os.SEEK_END)
+        trailer = stream.read(16)
+    require(len(trailer) == 16, "missing snapshot checksum")
+    return f"{int.from_bytes(trailer, 'little'):032x}"
+
+
 def validate_byte_outcomes(resource):
     """Check the disjoint partition for players that also compare against input."""
     counts = resource["byte_outcomes"]
@@ -152,6 +161,10 @@ def read_comparison(directory, rc, instrumented):
     require(status in ("match", "mismatch", "error"), f"unknown status {status}")
     require(rc == int(status != "match"), f"{label} reported {status} but exited {rc}")
     require(doc["mode"] == "native", "expected strict native replay")
+    if "snapshot_checksum" in doc:
+        value = doc["snapshot_checksum"]
+        require(isinstance(value, str) and re.fullmatch("[0-9a-f]{32}", value),
+                "invalid snapshot checksum")
     require(type(doc["recorded_skipped"]) is bool, "invalid reference flag")
     require((status == "error") == bool(doc["error"]), "inconsistent error diagnostic")
     for name in ("recorded", "candidate"):
@@ -229,6 +242,10 @@ def check(exe, out, row):
     )
     cold = compare(exe, source, directory / "build", env)
     row["build"] = outcome(cold)
+    if "snapshot_checksum" in cold:
+        row["snapshot_checksum"] = snapshot_checksum(source)
+        require(cold["snapshot_checksum"] == row["snapshot_checksum"],
+                "build did not read the expected snapshot")
     artifact = row["artifact"] = cold["candidate_artifact"]
     require(artifact, cold["error"] or "no native artifact")
     require(
@@ -324,6 +341,8 @@ def verdict(cold, warm, debug, missing):
         cold["capture"] == warm["capture"] == debug["capture"] == missing["capture"],
         "capture identity changed",
     )
+    require(all(d.get("snapshot_checksum") == cold.get("snapshot_checksum")
+                for d in (warm, debug, missing)), "different snapshot payloads")
     require(
         cold["recorded_skipped"] == warm["recorded_skipped"] == debug["recorded_skipped"],
         "reference selection changed",
