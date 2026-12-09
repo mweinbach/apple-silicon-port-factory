@@ -43,6 +43,12 @@ Review two complete result directories with
 resource appears even if the two runs have equal mismatch counts. Keep the
 summaries in a trusted location alongside their private reports and logs.
 
+To locate a differing byte in the original texture or buffer, save
+`bin/d3d12-replay --dispatch "$file" --inspect --json > inventory.json`.
+Run `python3 scripts/locate_dispatch.py inventory.json comparison.json`
+with a completed comparison for the identical capture. It returns 1 on a
+mismatch and 2 for incompatible evidence. The inventory needs no GPU.
+
 When included, `bin/moltenvk/capture` and `bin/moltenvk/sealed` contain the
 Vulkan command and presentation drivers and their notices. Preserve the
 distinction between preparing guest shaders and creating pipelines on a

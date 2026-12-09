@@ -171,6 +171,30 @@ Repeated resource IDs show shared allocation identity. They do not prove
 overlapping accesses, execution order or a race. A changed byte says
 nothing about which invocation wrote it.
 
+### Locate a difference
+
+```sh
+rc=0
+python3 scripts/locate_dispatch.py inventory.json comparison.json > positions.json || rc=$?
+test "$rc" -le 1 || exit "$rc"
+jq '.sides.candidate.differing_resources[]? | {id, first, first_location, bindings}' positions.json
+```
+
+The locator preserves the comparison exit status. Zero means a match,
+one means a mismatch and two means the reports cannot be joined. It
+checks both snapshot identities, the saved output hashes, resource byte
+counts and the packed layout. It does not execute or approve a shader.
+
+For a buffer the location is a byte offset. For a texture, each plane
+has an array-slice stride and one list of mip layouts. The reported
+`x` and `y` are the origin of the texel or compressed block. At a partial
+block on a mip edge, the reported width and height cover the remaining
+logical texels. A compressed byte does not identify an individual pixel.
+Use `z` for a volume and `array_slice` for an array or cube face. The
+binding list identifies every retained reference to that allocation,
+including views of other mips. It cannot identify which instruction
+performed the access.
+
 ### Save an exact comparison
 
 Add `--json` to a dispatch comparison to write one `dispatch-comparison.v1`
@@ -400,9 +424,10 @@ half-open byte interval. Disjoint placements are restored independently.
 Overlapping distinct placements are rejected. Single-plane 2D color textures
 include every mip of every slice, in D3D subresource order with mip varying
 fastest. Cube and cube-array views address faces of the same 2D array.
-Uncompressed 3D textures contain successive Z planes within each mip.
+A captured RGB9E5 line occupies one logical row. Uncompressed 3D textures
+and BC6H volumes contain successive Z planes within each mip.
 Rows contain logical texels or compressed blocks without staging padding.
-Single-sample 2D D32 and D32S8 resources retain every slice and mip.
+Single-sample 2D D16, D32 and D32S8 resources retain every slice and mip.
 For D32S8, all four-byte depth values come first in subresource order,
 followed by the one-byte stencil values in the same order. The unused X24
 bits and transfer padding have no logical value. Both planes are restored
@@ -478,7 +503,7 @@ with capture off.
   null or missing entries, opaque pointer graphs, ray tracing,
   sampler feedback, or legacy bytecode. Resource contents and inline numbers
   are opaque data. Only declared binding addresses can be relocated.
-* No MSAA, D24, D16, video planes, compressed volumes or hardware min-LOD views.
+* No MSAA, D24, video planes, compressed volumes other than BC6H, or hardware min-LOD views.
   Native typed views require replay-device format and alignment support.
   The current limits are 131,072 relocation records, 65,536 resources, 256 MiB per
   image, 2 GiB of combined resource staging including both pitched images,
