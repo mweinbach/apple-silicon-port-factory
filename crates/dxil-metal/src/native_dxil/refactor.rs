@@ -26,15 +26,15 @@ pub(super) fn allowed(module: &stream::Block, md: &Metadata<'_>, flags: u64, ir:
     let Ok(a) = body.one(ATTACHMENTS) else {
         return false;
     };
-    branch_hints(module, body, &a.records, md, ir).is_some()
+    independent_tags(module, body, &a.records, md, ir).is_some()
 }
 
 // DXC BitcodeWriter::WriteMetadataAttachment numbers instructions from
 // zero, including terminators. Attachment payloads have zero-based node
-// IDs, unlike the one-based references inside a node. Only [branch] and
-// [flatten] on conditional branches are independent of the math. Unknown,
-// function-level, mixed or precise metadata still veto the whole function.
-fn branch_hints(
+// IDs, unlike the one-based references inside a node. Recognize branch
+// hints on conditional branches and scalar alias tags on ordinary loads.
+// Unknown, function-level, multiple or precise tags veto the whole function.
+fn independent_tags(
     module: &stream::Block,
     body: &stream::Block,
     attachments: &[stream::Record],
@@ -48,6 +48,7 @@ fn branch_hints(
     // Kind numbers are local to the module. Require a unique mapping.
     let mut kinds = BTreeSet::new();
     let mut hint = None;
+    let mut alias = None;
     for r in module
         .children(METADATA_BLOCK)
         .flat_map(|b| &b.records)
@@ -60,8 +61,15 @@ fn branch_hints(
         if name.iter().copied().eq(NAME.bytes().map(u64::from)) && hint.replace(id).is_some() {
             return None;
         }
+        if name
+            .iter()
+            .copied()
+            .eq(b"tbaa".iter().copied().map(u64::from))
+            && alias.replace(id).is_some()
+        {
+            return None;
+        }
     }
-    let kind = hint?;
     // Omit DECLAREBLOCKS and debug locations exactly as in Import::body.
     let mut instructions = body
         .records
@@ -73,15 +81,24 @@ fn branch_hints(
         let [id, k, node] = r.data[..] else {
             return None;
         };
-        if r.code != 11 || k != kind {
+        if r.code != 11 {
             return None;
         }
         // A forward scan excludes duplicate and unsorted attachment records.
         let (_, target) = instructions.find(|&(n, _)| n as u64 == id)?;
-        if target.code != 11 || target.data.len() != 3 {
+        let n = node.checked_add(1)?;
+        if Some(k) == alias {
+            // FUNC_CODE_INST_LOAD. Import has already checked type,
+            // alignment, address space and the nonvolatile flag.
+            if target.code != 20 {
+                return None;
+            }
+            scalar_float_tag(md, ir, n)?;
+            continue;
+        }
+        if Some(k) != hint || target.code != 11 || target.data.len() != 3 {
             return None;
         }
-        let n = node.checked_add(1)?;
         let [back, name, attribute] = *md.node(n).ok()? else {
             return None;
         };
@@ -90,6 +107,39 @@ fn branch_hints(
             || ir.ty(md.value(attribute).ok()?).ok()? != UINT
             || !matches!(md.uint(ir, attribute).ok()?, 1 | 2)
         {
+            return None;
+        }
+    }
+    Some(())
+}
+
+// Accept the canonical scalar float load tag emitted by DXC. This
+// metadata is not used to reorder, remove or speculate a load. It has
+// no authority over floating point precision. Check a fixed node chain
+// without following arbitrary parent links or trusting local kind IDs.
+fn scalar_float_tag(md: &Metadata<'_>, ir: &Shader, id: u64) -> Option<()> {
+    let [base, access, offset] = *md.node(id).ok()? else {
+        return None;
+    };
+    let [name, parent, field_offset] = *md.node(base).ok()? else {
+        return None;
+    };
+    let [parent_name, root, parent_offset] = *md.node(parent).ok()? else {
+        return None;
+    };
+    let [root_name] = *md.node(root).ok()? else {
+        return None;
+    };
+    if base != access
+        || md.string(name).ok()? != "float"
+        || md.string(parent_name).ok()? != "omnipotent char"
+        || md.string(root_name).ok()? != "Simple C/C++ TBAA"
+    {
+        return None;
+    }
+    for key in [offset, field_offset, parent_offset] {
+        let value = md.value(key).ok()?;
+        if ir.ty(value).ok()? != ULONG || ir.bits(value).ok()? != 0 {
             return None;
         }
     }
@@ -155,7 +205,7 @@ mod tests {
             panic!("expected one branch hint")
         };
         let rejects = |data| {
-            assert!(branch_hints(&m, body, &[Record { code: 11, data }], &md, &ir).is_none())
+            assert!(independent_tags(&m, body, &[Record { code: 11, data }], &md, &ir).is_none())
         };
         rejects(vec![kind, node]);
         rejects(vec![index, kind + 1, node]);
@@ -168,6 +218,40 @@ mod tests {
             code: 11,
             data: original.data.clone(),
         };
-        assert!(branch_hints(&m, body, &[copy(), copy()], &md, &ir).is_none());
+        assert!(independent_tags(&m, body, &[copy(), copy()], &md, &ir).is_none());
+    }
+
+    #[test]
+    fn load_tags_cannot_mask_precise_calls_or_change_target_kind() {
+        for (input, allowed_math) in [
+            (include_bytes!("fixtures/mad_table.dxil").as_slice(), true),
+            (
+                include_bytes!("fixtures/mad_table.precise.dxil").as_slice(),
+                false,
+            ),
+        ] {
+            let c = dxbc::Container::parse(input).unwrap();
+            let bits =
+                crate::bitcode::dxil_part_bitcode(c.part(dxbc::FOURCC_DXIL).unwrap()).unwrap();
+            let m = stream::module(bits).unwrap();
+            let md = Metadata::parse(&m).unwrap();
+            let ir = decode::import(&m, &c, c.program().unwrap()).unwrap();
+            assert_eq!(ir.can_refactor_float, allowed_math);
+            let body = m.one(FUNCTION_BLOCK).unwrap();
+            let tags = &body.one(ATTACHMENTS).unwrap().records;
+            assert_eq!(tags.len() == 1, allowed_math);
+            let [load, kind, node] = tags[0].data[..] else {
+                panic!("expected a single attachment on the load");
+            };
+            let check =
+                |data| independent_tags(&m, body, &[Record { code: 11, data }], &md, &ir).is_some();
+            assert!(check(vec![load, kind, node]));
+            assert!(!check(vec![load + 1, kind, node]));
+            assert!(!check(vec![load, kind, node + 1]));
+            assert!(!check(vec![load, kind, u64::MAX]));
+            assert!(!check(vec![load, kind, node, kind, node]));
+            assert!(!check(vec![load, u64::MAX, node]));
+            assert_eq!(allowed(&m, &md, 0, &ir), allowed_math);
+        }
     }
 }
