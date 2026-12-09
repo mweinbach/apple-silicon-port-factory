@@ -24,6 +24,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Instant;
 
 use dxil_metal::hash::hash128;
+use dxil_metal::manifest::{ManifestEntry, ManifestKind};
 use dxil_metal::pso_cache::{PipelineCache, PipelineCacheConfig};
 pub use dxil_metal::pso_manifest::{
     PortableBlendDesc, PortableRtBlendDesc, PsoManifestEntry, PsoRecipe, RECORDS_FILE,
@@ -1741,6 +1742,33 @@ fn default_prewarm_jobs() -> usize {
         })
 }
 
+// Borrow manifest data until the scoped workers join. Keep the first
+// occurrence of each request, including its manifest's blob store. Equal
+// bytecode hashes are a scheduling hint only. Every request still imports
+// its own root signatures, options and bindings.
+fn stage_prewarm_order<'a>(
+    manifests: impl IntoIterator<Item = &'a [ManifestEntry]>,
+    group_sources: bool,
+) -> Vec<(usize, &'a ManifestEntry)> {
+    let mut seen = HashSet::new();
+    let mut entries = Vec::new();
+    for (index, manifest) in manifests.into_iter().enumerate() {
+        for entry in manifest {
+            if seen.insert(entry.key) {
+                entries.push((index, entry));
+            }
+        }
+    }
+    if group_sources {
+        // Keep related inputs close in the bounded MSL index. Other
+        // frontends stay in their original positions and order.
+        for run in entries.split_mut(|(_, e)| e.kind != ManifestKind::Direct3D) {
+            run.sort_by_key(|(_, e)| e.dxil_hash);
+        }
+    }
+    entries
+}
+
 fn replay_portable_stage(
     pipe: &ShaderPipeline,
     manifest: &dxil_metal::manifest::Manifest,
@@ -2647,15 +2675,10 @@ fn prewarm_for_current_device_dirs_with_progress(
                 manifests.push(m);
             }
         }
-        let mut seen = HashSet::new();
-        let mut entries = Vec::new();
-        for (mi, m) in manifests.iter().enumerate() {
-            for e in &m.entries {
-                if seen.insert(e.key) {
-                    entries.push((mi, e.clone()));
-                }
-            }
-        }
+        let entries = stage_prewarm_order(
+            manifests.iter().map(|m| m.entries.as_slice()),
+            pipe.msl_reuse_stats().is_some(),
+        );
         tier1_total = entries.len();
         if !entries.is_empty() {
             let next_i = AtomicUsize::new(0);
@@ -2672,8 +2695,8 @@ fn prewarm_for_current_device_dirs_with_progress(
                 for _ in 0..workers {
                     scope.spawn(|| loop {
                         let i = next_i.fetch_add(1, Ordering::Relaxed);
-                        let Some((mi, e)) = entries.get(i) else { break };
-                        let m = &manifests[*mi];
+                        let Some(&(mi, e)) = entries.get(i) else { break };
+                        let m = &manifests[mi];
                         let r = (|| -> Result<(), String> {
                             if e.kind != dxil_metal::manifest::ManifestKind::Direct3D {
                                 return replay_portable_stage(pipe, m, e);
@@ -2883,6 +2906,47 @@ mod tests {
         RootParameter, RootParameterKind, RootSignatureDesc, RootSignatureVersion,
     };
     use dxil_metal::InputElement;
+
+    #[test]
+    fn stage_prewarm_groups_related_sources_without_coalescing_requests() {
+        let direct = |key, dxil_hash| ManifestEntry {
+            kind: ManifestKind::Direct3D,
+            key,
+            dxil_hash,
+            root_signature: Some(key),
+            local_root_signature: None,
+            entry_point: None,
+            expected_stage: None,
+            options: Default::default(),
+        };
+        let first = [direct(1, 40), direct(2, 12), direct(3, 40)];
+        let other = ManifestEntry {
+            kind: ManifestKind::OpenGl { optimize: false },
+            ..direct(4, 1)
+        };
+        let second = [
+            direct(1, 40),
+            direct(5, 12),
+            other,
+            direct(6, 40),
+            direct(7, 12),
+        ];
+        let sources = [first.as_slice(), second.as_slice()];
+        let schedule = |group| {
+            stage_prewarm_order(sources, group)
+                .into_iter()
+                .map(|(mi, e)| (mi, e.key))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            schedule(false),
+            [(0, 1), (0, 2), (0, 3), (1, 5), (1, 4), (1, 6), (1, 7)]
+        );
+        assert_eq!(
+            schedule(true),
+            [(0, 2), (1, 5), (0, 1), (0, 3), (1, 4), (1, 7), (1, 6)]
+        );
+    }
 
     #[test]
     fn prewarmed_ledger_separates_tool_sets_without_changing_msc_digests() {
