@@ -45,6 +45,42 @@ impl ByteExtent {
     }
 }
 
+/// Exact differences from the first execution, independent of the saved
+/// postimage. Two different executions can have the same mismatch count.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadbackDrift {
+    pub count: usize,
+    pub extent: ByteExtent,
+    pub first: Difference,
+}
+
+/// Compare packed images without retaining a second copy or a byte mask.
+/// The expected byte in the first difference comes from the first execution.
+pub fn readback_drift(first: &[u8], current: &[u8]) -> Result<Option<ReadbackDrift>, String> {
+    if first.len() != current.len() {
+        return Err("readback lengths differ between executions".into());
+    }
+    if first == current {
+        return Ok(None);
+    }
+    let mut extent = None;
+    let mut count = 0;
+    for (i, (a, b)) in first.iter().zip(current).enumerate() {
+        if a != b {
+            ByteExtent::include(&mut extent, i);
+            count += 1;
+        }
+    }
+    Ok(extent.map(|extent| {
+        let offset = extent.start;
+        ReadbackDrift {
+            count,
+            extent,
+            first: Difference { offset, expected: first[offset], actual: current[offset] },
+        }
+    }))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResourceComparison {
     pub bytes: usize,
@@ -183,6 +219,25 @@ pub fn compare(snapshot: &Snapshot, actual: &[Vec<u8>]) -> Result<Comparison, St
 #[cfg(test)]
 mod tests {
     use super::{compare_bytes, ByteExtent, ByteOutcomes};
+
+    #[test]
+    fn drift_counts_actual_bytes_even_if_both_fail_in_the_same_places() {
+        let original = [0; 8];
+        let a = [1, 2, 3, 0, 5, 6, 0, 8];
+        let b = [3, 2, 4, 0, 3, 7, 0, 9];
+        let left = compare_bytes(&original, &original, &a);
+        let right = compare_bytes(&original, &original, &b);
+        assert_eq!(left.mismatches, right.mismatches);
+        assert_eq!(left.mismatch_extent, right.mismatch_extent);
+        let d = super::readback_drift(&a, &b).unwrap().unwrap();
+        assert_eq!(d.count, 5);
+        assert_eq!(d.extent, ByteExtent { start: 0, end: 8, runs: 4 });
+        assert_eq!(d.first, super::Difference { offset: 0, expected: 1, actual: 3 });
+        assert_eq!(super::readback_drift(&a, &a).unwrap(), None);
+        assert_eq!(super::readback_drift(&[], &[]).unwrap(), None);
+        assert!(super::readback_drift(&a, &b[..7]).is_err());
+        assert!(super::readback_drift(&a[..7], &b).is_err());
+    }
 
     #[test]
     fn partition_replay_bytes_by_all_three_values() {

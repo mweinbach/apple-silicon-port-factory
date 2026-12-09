@@ -33,11 +33,17 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     let file = args.next().context("--dispatch needs a snapshot path")?;
     let mut machine = false;
     let mut selected = None;
+    let mut repeat = None;
     let mut library = None;
     let mut entry = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--json" if !machine => machine = true,
+            "--repeat" if repeat.is_none() => {
+                let n = args.next().context("--repeat needs a count")?;
+                repeat = Some(n.parse::<usize>().ok().filter(|n| (2..=32).contains(n))
+                    .context("--repeat requires 2 to 32 executions")?);
+            }
             "--inspect" if selected.is_none() => selected = Some(Mode::Inspect),
             "--linear-msc" if selected.is_none() => selected = Some(Mode::Linear),
             "--native" if selected.is_none() => selected = Some(Mode::Native),
@@ -58,15 +64,23 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             bail!("--metallib FILE and --entry NAME must be used together and without other modes")
         }
     };
+    if repeat.is_some()
+        && (!machine || !matches!(mode, Mode::Recorded | Mode::Native | Mode::Unoptimized))
+    {
+        bail!("--repeat requires --json and recorded, --native or --native-unoptimized replay");
+    }
     if machine && matches!(mode, Mode::Inspect) {
         return inspect::run(&file);
     }
     let mut output = Report::new(machine, mode.name());
-    let execution = execute(&file, mode, &mut output);
+    if let Some(count) = repeat {
+        output.start_repetitions(count);
+    }
+    let execution = execute(&file, mode, repeat, &mut output);
     output.finish(execution)
 }
 
-fn execute(file: &str, mode: Mode, output: &mut Report) -> Result<()> {
+fn execute(file: &str, mode: Mode, repeat: Option<usize>, output: &mut Report) -> Result<()> {
     let (s, checksum) = Snapshot::load_with_checksum(file).map_err(|e| anyhow!("{file}: {e}"))?;
     if let Some(doc) = &mut output.json {
         doc["snapshot_checksum"] = json!(format!("{checksum:032x}"));
@@ -117,6 +131,8 @@ fn execute(file: &str, mode: Mode, output: &mut Report) -> Result<()> {
         } else {
             println!("Recorded replay unavailable. Restoring retained GPU inputs and comparing all retained bytes after guarded native execution.");
         }
+    } else if let Some(count) = repeat {
+        output.repeat_recorded(&s, count, || runner.readback(&s.kernel, Layout::Compatible))?;
     } else if !output.recorded(runner.reference())? && !native {
         // The native path independently checks all bindings and restores
         // the original inputs, so it can still run after a reference mismatch.
@@ -138,7 +154,9 @@ fn execute(file: &str, mode: Mode, output: &mut Report) -> Result<()> {
                 hash128(&shader.metallib),
                 &shader.function_name,
             );
-            if native {
+            if let Some(count) = repeat {
+                output.repeat_native(&s, count, || runner.readback_native(&shader))
+            } else if native {
                 output.check_candidate("native DXIL", runner.run_native(&shader))
             } else {
                 output.check_candidate("linear MSC", runner.run_linear(&shader))

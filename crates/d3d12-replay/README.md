@@ -222,6 +222,42 @@ Guarded replay requires `--native` and sets `recorded_skipped` when it skips
 the original library. On ordinary inputs a completed reference mismatch
 still permits an independent native comparison. Both outcomes are retained.
 
+### Repeat a restored dispatch
+
+Use `--repeat 4 --json` to check whether repeated executions produce the
+same bytes. The count includes the first execution and must be between 2
+and 32. Select recorded replay, `--native` or `--native-unoptimized`.
+Each execution recreates the resources from the captured preimages. The
+candidate stage is selected once. The command keeps one extra set of
+packed readback bytes for the active kernel. These checks include CPU
+comparisons and should be kept separate from performance trials.
+
+```sh
+rc=0
+"$replay" --dispatch "$file" --native --repeat 4 --json > repeat.json || rc=$?
+jq '{status, error, repetitions}' repeat.json
+test "$rc" -eq 0
+```
+
+The schema is `dispatch-repetitions.v1`. The ordinary `recorded` and
+`candidate` fields describe the first executions. Each corresponding
+`repetitions` series records the strict mismatch count on every execution
+and compares later bytes directly with its first run. A stable kernel can
+still disagree with the capture. Any strict mismatch fails the command.
+An error leaves the series incomplete and retains the prior runs.
+
+`drift_from_first` counts all changed bytes and resources, even when the
+same number of bytes differed from the capture both times. The first 64
+changed resources per execution include a half-open extent, run count,
+first differing byte and current hash. `omitted_details` counts the rest.
+Resource IDs and offsets use the same packed layout as `--inspect --json`.
+Run `python3 scripts/locate_dispatch.py --repetitions inventory.json repeat.json`
+to resolve the first change in each listed resource to a texel or buffer
+byte and its bindings. The locator verifies the capture identity, completed
+runs and byte counts and preserves the strict exit status.
+Scheduling, overlapping writes and numeric sensitivity need independent
+controls before assigning a cause to a changing output.
+
 For an ordinary input, run `--dispatch <file> --native-unoptimized --json`
 in a separate in-process build to isolate optional DXIL passes. This uses
 the measurement tool's private key and never publishes the control to the

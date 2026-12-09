@@ -1,6 +1,8 @@
 //! Both output formats use the same attempts and exit decision. In particular,
 //! a skipped reference, a failed dispatch and a completed mismatch are distinct.
 
+mod repeat;
+
 use anyhow::{anyhow, bail, Result};
 use d3d12_replay::dispatch::Comparison;
 use serde_json::{json, Value};

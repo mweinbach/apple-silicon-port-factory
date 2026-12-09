@@ -25,7 +25,7 @@ const USAGE: &str = "\
 usage: d3d12-replay <trace> [modes] [options]
        d3d12-replay --generate <name> --out <file>
        d3d12-replay --dispatch <snapshot> --inspect [--json]
-       d3d12-replay --dispatch <snapshot> [--linear-msc | --native | --native-unoptimized | --metallib <file> --entry <name>] [--json]
+       d3d12-replay --dispatch <snapshot> [--linear-msc | --native | --native-unoptimized | --metallib <file> --entry <name>] [--json] [--repeat N]
        d3d12-replay --measure-dispatch <snapshot> [--linear-msc] [--warmup N] [--trials N] [--seed N] [--label TEXT]
 
 dispatch snapshots:
@@ -36,6 +36,8 @@ dispatch snapshots:
   --native-unoptimized  compare the original DXIL with optional passes off (in-process, ordinary inputs)
   --metallib <file>     also run a compatible candidate with --entry (no function constants)
   --json                emit one dispatch inspection or comparison report
+  --repeat N            compare 2..32 independent restorations of recorded or native kernels
+                        with --json, including byte differences from each kernel's first run
   --measure-dispatch    paired Metal GPU replay of recorded, strict native and no-pass native
                         with A/A and a small-copy control. JSON on stdout, nonzero on incomplete
                         results. Defaults to 3 warm-up blocks, 30 trials and seed 1.
