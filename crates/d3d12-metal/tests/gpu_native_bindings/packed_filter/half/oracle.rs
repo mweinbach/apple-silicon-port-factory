@@ -101,6 +101,49 @@ fn all_encodings(q: &Queue) {
     }
 }
 
+// Exercise every pair of eight-bit bilinear fractions. The two large
+// terms cancel at the horizontal midpoint. The remaining tiny signed
+// contribution can then determine the entire result. Also exercise exact
+// halfway ties, a full low-word carry and four negative zeros.
+fn planar_cancellation(q: &Queue) {
+    let colors = [
+        [0x7bff, 0xfbff, 0x3c00, 0x8000],
+        [0xfbff, 0x7bff, 0x3c01, 0x8000],
+        [0x0001, 0x8001, 0x0001, 0x8000],
+        [0x0002, 0x8002, 0x8001, 0x8000],
+    ];
+    let plane = upload_bytes(q, dim::TEXTURE2D, [2, 2, 1], 1, 0, 10, |_, _, x, y, _| {
+        rgba(colors[(2 * y + x) as usize])
+    });
+    for first_y in (0..256).step_by(64) {
+        let inputs: Vec<_> = (first_y..first_y + 64)
+            .flat_map(|y| {
+                (0..256).map(move |x| [0.25 + x as f32 / 512., 0.25 + y as f32 / 512., 0., 0.])
+            })
+            .collect();
+        let p = Probe::new(EDGES, &inputs, 4 * inputs.len());
+        p.image(2, Some(&plane), &[10, 4, ID, 0, 0, 1]);
+        p.image(4, None, &[10, 8, ID, 0, 0, 1]);
+        p.sampler(0, state());
+        let got = p.read(q, &p.record(inputs.len() as u32));
+        assert_eq!(got.len(), inputs.len() * 4);
+        for (i, row) in got.chunks_exact(4).enumerate() {
+            let x = (i % 256) as u32;
+            let y = first_y + (i / 256) as u32;
+            expect(
+                row[0],
+                &[
+                    (colors[0], (256 - x) * (256 - y)),
+                    (colors[1], x * (256 - y)),
+                    (colors[2], (256 - x) * y),
+                    (colors[3], x * y),
+                ],
+            );
+            assert_eq!(row[2..], [[0; 4]; 2]);
+        }
+    }
+}
+
 // Cross the signed 64-bit boundary in both directions. Exercise
 // exact cancellation, tie-breaking residuals and exceptional neighbors
 // with zero and positive weights on the same coordinates.
@@ -167,5 +210,6 @@ fn volume(q: &Queue) {
 
 pub(super) fn run(q: &Queue) {
     all_encodings(q);
+    planar_cancellation(q);
     volume(q);
 }

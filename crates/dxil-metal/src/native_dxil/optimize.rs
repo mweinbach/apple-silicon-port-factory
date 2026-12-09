@@ -37,6 +37,8 @@ pub struct Passes {
     pub direct_zero_lod: bool,
     /// Specialize explicit compute samples for unsigned narrow-float formats.
     pub rgb_words: bool,
+    /// Split signed planar accumulation into two words on compute filters.
+    pub plane_words: bool,
     /// Use a common exact scale per channel for bounded RGB volume samples.
     pub volume_weights: bool,
     /// Share explicit sampling code on mutually exclusive table edges.
@@ -68,6 +70,7 @@ impl Passes {
         terminal_texture_writes: false,
         direct_zero_lod: false,
         rgb_words: false,
+        plane_words: false,
         volume_weights: false,
         sample_join: false,
         sample_runs: false,
@@ -95,6 +98,7 @@ impl Default for Passes {
             terminal_texture_writes: true,
             direct_zero_lod: cfg!(feature = "experimental-sample-lod"),
             rgb_words: cfg!(feature = "experimental-rgb-words"),
+            plane_words: cfg!(feature = "experimental-plane-words"),
             volume_weights: cfg!(feature = "experimental-volume-weights"),
             sample_join: cfg!(feature = "experimental-sample-join"),
             sample_runs: cfg!(feature = "experimental-sample-runs"),
@@ -247,6 +251,35 @@ pub(super) fn run_with(
         terminal_texture_writes(ir, plan, &mut changes)?;
     }
     Ok(changes)
+}
+
+/// Only change the arithmetic used to filter real half and packed
+/// texels. This shares the existing sampler, view and address checks.
+/// The higher weight range of a volume needs a different accumulator.
+pub(super) fn plane_words(ir: &Shader, plan: &mut Plan, changes: &mut Vec<Optimization>) {
+    if ir.disable_optimizations || !super::wave::is_compute(ir) {
+        return;
+    }
+    for i in ir.blocks.iter().flat_map(|b| &b.code) {
+        if !matches!(
+            i.op,
+            Op::Dx {
+                opcode: 60..=63,
+                ..
+            }
+        ) {
+            continue;
+        }
+        let r = &plan.access[plan.handles[&i.args[0]]];
+        if r.float16_filter && !matches!(r.kind, super::ResourceKind::Texture3d { .. }) {
+            plan.plane_words = true;
+            changes.push(Optimization::inst(
+                "plane_words",
+                i,
+                "accumulate signed planar and cube samples in two words",
+            ));
+        }
+    }
 }
 
 /// Record only sites with both a linked narrow-float filter and an

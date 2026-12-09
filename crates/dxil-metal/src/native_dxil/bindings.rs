@@ -583,6 +583,8 @@ pub(super) struct Plan {
     pub shared_zero_lod: BTreeMap<super::ir::Id, bool>,
     /// Use paired 32-bit words on an authenticated unsigned view.
     pub rgb_words: bool,
+    /// Use two unsigned words for signed planar and cube sums.
+    pub plane_words: bool,
     pub native_saturate: bool,
     /// Specialize the unsigned volume accumulator when its eight taps fit.
     pub volume_weights: bool,
@@ -629,6 +631,7 @@ impl Plan {
             shared_filters: Default::default(),
             shared_zero_lod: Default::default(),
             rgb_words: false,
+            plane_words: false,
             native_saturate: false,
             volume_weights: false,
             reused_texture_slots: Default::default(),

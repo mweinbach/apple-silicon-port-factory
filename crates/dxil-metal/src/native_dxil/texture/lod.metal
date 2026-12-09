@@ -32,10 +32,16 @@ struct PFVolumeSum {
 // Planar weights total at most 3*2^16 (including a cube corner).
 // Their signed sum fits 58 magnitude bits. Accumulate modulo 2^64
 // and recover the sign from bit 63, avoiding a second vector sum.
+#if defined(PF_PLANE_WORDS)
+struct PFPlaneSum {
+    uint4 lo, hi, flags;
+};
+#else
 struct PFPlaneSum {
     ulong4 value;
     uint4 flags;
 };
+#endif
 
 // Every weight here is positive. Ignore zero-weight neighbors entirely.
 // Bits 0 and 1 record positive and negative infinity. Both together
@@ -64,6 +70,20 @@ inline void pf_packed_add(thread PFVolumeSum& sum, float4 texel, uint weight) {
     sum.negative += select(ulong4(0), term, neg);
 }
 
+#if defined(PF_PLANE_WORDS)
+inline void pf_packed_add(thread PFPlaneSum& sum, float4 texel, uint weight) {
+    uint4 bits = as_type<uint4>(texel), shift;
+    uint4 sig = pf_significand(bits, sum.flags, shift);
+    // At most 2047 * (3 * 65536), including the shared corner tap.
+    int4 p = int4(sig * weight);
+    p = select(p, -p, bits >= 0x80000000u);
+    uint4 lo = as_type<uint4>(p) << shift;
+    // Sign extend without shifting by a full word when shift is zero.
+    uint4 hi = as_type<uint4>((p >> 1) >> int4(31u - shift));
+    sum.lo += lo;
+    sum.hi += hi + uint4(sum.lo < lo);
+}
+#else
 inline void pf_packed_add(thread PFPlaneSum& sum, float4 texel, uint weight) {
     uint4 bits = as_type<uint4>(texel), shift;
     uint4 sig = pf_significand(bits, sum.flags, shift);
@@ -74,6 +94,7 @@ inline void pf_packed_add(thread PFPlaneSum& sum, float4 texel, uint weight) {
 inline ulong4 pf_magnitude(PFPlaneSum sum) {
     return select(sum.value, 0ul - sum.value, sum.value >= (1ul << 63));
 }
+#endif
 
 inline float4 pf_packed_finish(uint4 flags, bool4 negative, float4 magnitude) {
     bool4 neg = negative | (flags == 0u);
@@ -92,6 +113,37 @@ inline float4 pf_packed_result(PFVolumeSum sum) {
                             static_cast<float4>(units) * 0x1p-48f);
 }
 
+#if defined(PF_PLANE_WORDS)
+inline float4 pf_packed_result(PFPlaneSum sum) {
+    bool4 negative = sum.hi >= 0x80000000u;
+    uint4 hi = sum.hi, lo = sum.lo;
+    hi = select(hi, ~hi + uint4(lo == 0u), negative);
+    lo = select(lo, 0u - lo, negative);
+    // Keep 32 leading bits and a sticky bit below the binary32 midpoint.
+    // A planar sum has fewer than 59 magnitude bits.
+    uint4 k = clamp(clz(hi), 1u, 31u);
+    uint4 v = (hi << k) | (lo >> (32u - k)) | uint4((lo << k) != 0u);
+    float4 scale = as_type<float4>((119u - k) << 23);
+    return pf_packed_finish(sum.flags, negative, select(float4(v) * scale, float4(lo) * 0x1p-40f, hi == 0u));
+}
+
+inline float4 pf_packed_thirds(PFPlaneSum sum) {
+    bool4 neg = sum.hi >= 0x80000000u;
+    uint4 hi = select(sum.hi, ~sum.hi + uint4(sum.lo == 0u), neg);
+    uint4 lo = select(sum.lo, 0u - sum.lo, neg);
+    // Normalize before dividing by three. Retain both the division
+    // remainder and the discarded numerator bits in the rounding decision.
+    bool4 small = hi == 0u;
+    uint4 k = clamp(clz(hi), 1u, 31u);
+    uint4 r = min(clz(lo), 31u);
+    uint4 top = (hi << k) | (lo >> (32u - k));
+    uint4 n = select(top, lo << r, small);
+    uint4 q = n / 3u;
+    uint4 sticky = uint4((q * 3u != n) | (!small & ((lo << k) != 0u)));
+    float4 scale = as_type<float4>(select(119u - k, 87u - r, small) << 23);
+    return pf_packed_finish(sum.flags, neg, float4(q | sticky) * scale);
+}
+#else
 inline float4 pf_packed_result(PFPlaneSum sum) {
     return pf_packed_finish(sum.flags, sum.value >= (1ul << 63),
                             static_cast<float4>(pf_magnitude(sum)) * 0x1p-40f);
@@ -117,6 +169,7 @@ inline float4 pf_packed_thirds(PFPlaneSum sum) {
     float4 scale = select(float4(0x1p-40f), float4(0x1p-72f), small);
     return pf_packed_finish(sum.flags, sum.value >= (1ul << 63), static_cast<float4>(q) * scale);
 }
+#endif
 
 template<typename Fetch>
 inline auto pf_filter_lod(uint limits, float lo, float hi, float lod, Fetch fetch) {

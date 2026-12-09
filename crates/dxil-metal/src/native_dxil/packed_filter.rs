@@ -15,6 +15,8 @@ use super::{
 use crate::DescriptorRangeType as Class;
 use std::collections::BTreeSet;
 
+pub(crate) const LOD_MSL: &str = include_str!(concat!(env!("OUT_DIR"), "/lod.metal"));
+pub(super) const LOD_PLANE: &str = include_str!(concat!(env!("OUT_DIR"), "/lod_plane.metal"));
 pub(crate) const PACKED_MSL: &str = include_str!(concat!(env!("OUT_DIR"), "/packed.metal"));
 pub(crate) const CUBE_MSL: &str = include_str!(concat!(env!("OUT_DIR"), "/cube.metal"));
 pub(super) const PACKED_RGB: &str = include_str!(concat!(env!("OUT_DIR"), "/packed_rgb.metal"));

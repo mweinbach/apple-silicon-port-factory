@@ -84,6 +84,39 @@ The specification permits variation in coordinate precision and footprint
 choice. Exact spatial rounding on this grid does not imply bitwise
 agreement with another device, converter or complete shader.
 
+## Experimental signed planar accumulator
+
+The `dxil-metal/experimental-plane-words` Cargo feature changes the
+signed half path for planar footprints and cube faces. R11G11B10
+still has its own unsigned path. The experiment keeps the same texel
+selection, address rules, component mapping and special-value handling.
+Rebuild the native cache for the selected producer.
+
+Finite half texels are integer multiples of `2^-24`. Their largest
+integer magnitude is below `2^40`. A positive planar weight is at most
+`3 × 2^16`, including the contribution from a shared cube corner.
+Multiplying its 11-bit significand by this weight fits in a signed
+32-bit word. Shift that product into a pair of unsigned words, with
+sign extension and carry. The exact signed sum has magnitude below
+`2^58`, so the high bit uniquely determines its sign. A full 3D
+footprint needs a wider signed range and keeps separate positive and
+negative totals.
+
+The final conversion keeps enough leading bits for a binary32 rounding
+and collects all lower bits into the last retained bit. At a cube corner
+the remainder from division by three also contributes to that bit.
+This distinguishes a tie from a value just above it. The
+[half reference](tests/gpu_native_bindings/packed_filter/half/oracle.rs)
+uses independent wide signed arithmetic and exercises every pair of
+eight-bit spatial fractions. A faster accumulator alone cannot establish
+agreement with a recorded shader.
+
+```sh
+cargo test --target aarch64-apple-darwin -p d3d12-metal \
+  --features dxil-metal/experimental-plane-words --test gpu_native_bindings \
+  -- --ignored --exact packed_filter::half::physical cube::physical --test-threads=1
+```
+
 ## Binding evidence and replay
 
 The [compiler](../dxil-metal/src/native_dxil/packed_filter.rs) records the

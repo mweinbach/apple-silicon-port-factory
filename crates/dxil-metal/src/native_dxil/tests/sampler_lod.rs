@@ -80,6 +80,84 @@ fn offline_clamp_shapes() {
     }
 }
 
+const PLANE_WORDS: Passes = Passes {
+    plane_words: true,
+    ..Passes::NONE
+};
+
+#[test]
+fn plane_words_only_change_spatial_arithmetic() {
+    let opts = CompileOptions::default();
+    for (code, outputs, sites) in [(LAYERS, 3, 1), (CUBES, 1, 2)] {
+        let rs = image_root(outputs);
+        let req = CompileRequest::new(code, Some(&rs), &opts);
+        for rgb_words in [false, true] {
+            let passes = Passes {
+                rgb_words,
+                ..Passes::NONE
+            };
+            let base = translate_with_passes(&req, passes).unwrap();
+            let mut opt = translate_with_passes(
+                &req,
+                Passes {
+                    plane_words: true,
+                    ..passes
+                },
+            )
+            .unwrap();
+            assert!(base.msl.contains("ulong4 value;"));
+            assert!(!base.msl.contains("PF_PLANE_WORDS"));
+            assert!(!opt.msl.contains("PF_PLANE_WORDS"));
+            assert_eq!(opt.msl.matches(packed_filter::LOD_PLANE).count(), 1);
+            assert_eq!(opt.optimizations.len(), sites + base.optimizations.len());
+            opt.optimizations.retain(|o| o.pass != "plane_words");
+            opt.msl = opt
+                .msl
+                .replace(packed_filter::LOD_PLANE, packed_filter::LOD_MSL);
+            assert_eq!(opt, base);
+        }
+
+        let mut ir = imported(code);
+        ir.disable_optimizations = true;
+        let mut plan = verify::prepare(&mut ir, Some(&rs)).unwrap();
+        assert!(
+            link_access(&mut ir, Some(&rs), &mut plan, Some(PLANE_WORDS))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!plan.plane_words);
+    }
+    assert_eq!(shapes(PLANE_WORDS), shapes(Passes::NONE));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires the macOS, iOS and Simulator Metal 4 SDKs"]
+fn offline_plane_words_preserve_cube_and_array_overloads() {
+    use crate::spirv_metal::{MetalTarget, MetalToolchain};
+    let opts = CompileOptions::default();
+    for target in [
+        MetalTarget::macos(26, 0),
+        MetalTarget::ios(26, 0),
+        MetalTarget::ios_simulator(26, 0),
+    ] {
+        let tools = MetalToolchain::discover(target).unwrap();
+        for (code, outputs) in [(LAYERS, 3), (CUBES, 1)] {
+            let rs = image_root(outputs);
+            let req = CompileRequest::new(code, Some(&rs), &opts);
+            for rgb_words in [false, true] {
+                let passes = Passes {
+                    rgb_words,
+                    ..PLANE_WORDS
+                };
+                let t = translate_with_passes(&req, passes).unwrap();
+                assert!(t.msl.contains(packed_filter::LOD_PLANE));
+                assert!(tools.compile(&t.msl).unwrap().starts_with(b"MTLB"));
+            }
+        }
+    }
+}
+
 const RGB_WORDS: Passes = Passes {
     rgb_words: true,
     ..Passes::NONE

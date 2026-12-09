@@ -75,7 +75,7 @@ fn common_preamble() -> String {
 pub(super) fn preamble() -> String {
     let mut s = common_preamble();
     s.push_str(super::typed_buffer::preamble());
-    s.push_str(include_str!("texture/lod.metal"));
+    s.push_str(super::packed_filter::LOD_MSL);
     s.push_str(super::packed_filter::CUBE_MSL);
     s.push_str(super::packed_filter::PACKED_MSL);
     s
@@ -94,7 +94,11 @@ pub(super) fn preamble_for(plan: &Plan) -> String {
         s.push_str(super::typed_buffer::preamble());
     }
     if plan.access.iter().any(|r| r.kind == Kind::Sampler) {
-        s.push_str(include_str!("texture/lod.metal"));
+        s.push_str(if plan.plane_words {
+            super::packed_filter::LOD_PLANE
+        } else {
+            super::packed_filter::LOD_MSL
+        });
         if plan.rgb_words {
             s.push_str(include_str!("texture/rgb.metal"));
             s.push('\n');
