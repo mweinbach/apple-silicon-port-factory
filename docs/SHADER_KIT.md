@@ -417,6 +417,16 @@ export PORT_SHADER_BACKEND=cache-only
 "$bin/port-runner" --pe "$guest"
 ```
 
+For a strict native in-process prewarm, set
+`PORT_PREWARM_MSL_CACHE_MIB=16` on the build command to share identical
+generated DXBC and DXIL libraries. The optional budget is 1–1024 MiB per
+process. Omit it or use `0` to disable it. The setting also reaches the
+isolated strict native build in `steam-convert`. It does not enable
+compilation during verify-only checks or sealed playback. Use
+`PORT_PREWARM_SHADER_THREADS=2` to limit offline shader workers. The runner
+reports tool calls and reuse under `msl_reuse` in JSON when enabled.
+Per-request artifact builds still count toward `tier1_new_compiles`.
+
 The first command needs the Apple Metal toolchain. It compiles the runtime
 library for macOS and stores a receipt covering the utility source, target,
 rounding, binary length and content hash. It also publishes utility pipelines

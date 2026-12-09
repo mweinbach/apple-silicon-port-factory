@@ -1825,6 +1825,8 @@ fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
         let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn"))
             .try_init();
         #[cfg(feature = "cli")]
+        let msl_pipeline = shader_prewarm::start_msl_reuse(args.prewarm_shaders)?;
+        #[cfg(feature = "cli")]
         let utility_pipelines = shader_prewarm::prepare_bundled_utilities(!args.prewarm_shaders)?;
         let explicit_dirs = (!args.pso_manifest_dirs.is_empty())
             .then_some(args.pso_manifest_dirs.as_slice());
@@ -1917,6 +1919,9 @@ fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
                         rep.archive_written.as_ref().map(|p| p.display().to_string()),
                     )
                     .u64("elapsed_ms", rep.elapsed_ms);
+                if let Some(stats) = msl_pipeline.and_then(dxil_metal::ShaderPipeline::msl_reuse_stats) {
+                    obj = obj.val("msl_reuse", port_factory::pso_prewarm::msl_reuse_json(stats));
+                }
                 if let Some(ref v) = rep.verified {
                     obj = obj.val(
                         "verify",
@@ -1970,6 +1975,10 @@ fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
                 "  Stage work       : cache_hits={}, new_compiles={}, stage_reuses={}",
                 rep.tier1_cache_hits, rep.tier1_new_compiles, rep.tier1_stage_reuses
             );
+            #[cfg(feature = "cli")]
+            if let Some(stats) = msl_pipeline.and_then(dxil_metal::ShaderPipeline::msl_reuse_stats) {
+                println!("  {}", port_factory::pso_prewarm::msl_reuse_summary(stats));
+            }
             if rep.tier1_native_probes != 0 || rep.tier1_native_probe_hits != 0 {
                 println!(
                     "  Native checks    : probes={}, probe_hits={}",

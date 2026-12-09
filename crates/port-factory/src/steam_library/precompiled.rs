@@ -495,6 +495,9 @@ pub(super) fn bake(
     }
     let stats = report.runner.context("missing shader replay report")?;
     check_replay(&stats, requests, summary.unique_recipes)?;
+    if let Some(reuse) = stats.msl_reuse {
+        eprintln!("{}", crate::pso_prewarm::msl_reuse_summary(reuse));
+    }
     let namespace = single_namespace(&root, policy)?;
     let backend = if build.msc.is_some() {
         "helper"

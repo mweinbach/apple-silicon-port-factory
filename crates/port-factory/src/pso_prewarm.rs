@@ -17,7 +17,7 @@ use dxil_metal::pso_manifest::{
     export_portable_manifests, per_game_manifest_dir, per_game_shader_manifest_dir,
     ExportPsoManifestReport, PortablePsoManifest, PsoManifestSummary, RECORDS_FILE,
 };
-use dxil_metal::{precompiled, CompilerPolicy};
+use dxil_metal::{cache::MslReuseStats, precompiled, CompilerPolicy};
 use port_manifest::GameManifest;
 
 use crate::bundle_common::{find_or_build_host_port_runner, find_or_build_release_binary};
@@ -97,6 +97,7 @@ pub struct RunnerPrewarmStats {
     pub tier1_stage_reuses: usize,
     pub tier1_native_probes: usize,
     pub tier1_native_probe_hits: usize,
+    pub msl_reuse: Option<MslReuseStats>,
     pub utility_pipelines: usize,
     pub pso_total: usize,
     pub pso_compiled: usize,
@@ -333,6 +334,9 @@ impl PsoPrewarmReport {
                     r.archive_written.as_ref().map(|p| p.display().to_string()),
                 )
                 .u64("elapsed_ms", r.elapsed_ms);
+            if let Some(stats) = r.msl_reuse {
+                robj = robj.val("msl_reuse", msl_reuse_json(stats));
+            }
             if r.verify_ran {
                 robj = robj.val(
                     "verify",
@@ -780,6 +784,28 @@ fn extract_json_object<'a>(json: &'a str, key: &str) -> Option<&'a str> {
     None
 }
 
+pub fn msl_reuse_summary(stats: MslReuseStats) -> String {
+    format!(
+        "Metal library builds {} ({} failed), {} reuses, {} shared errors, {}/{} bytes retained",
+        stats.build_attempts, stats.build_failures, stats.reuses, stats.shared_failures,
+        stats.resident_bytes, stats.limit_bytes
+    )
+}
+
+/// Keep tool invocations distinct from per-key artifact production in both
+/// the standalone runner and the factory JSON envelope.
+pub fn msl_reuse_json(stats: MslReuseStats) -> JsonValue {
+    JsonObj::new()
+        .u64("limit_bytes", stats.limit_bytes)
+        .u64("resident_bytes", stats.resident_bytes)
+        .usize("entries", stats.entries)
+        .u64("build_attempts", stats.build_attempts)
+        .u64("build_failures", stats.build_failures)
+        .u64("reuses", stats.reuses)
+        .u64("shared_failures", stats.shared_failures)
+        .build()
+}
+
 pub fn parse_runner_prewarm_json(stdout: &str) -> Option<RunnerPrewarmStats> {
     let data = extract_json_object(stdout, "data").unwrap_or(stdout);
     let device_identity = extract_json_str(data, "device_identity")?;
@@ -809,6 +835,28 @@ pub fn parse_runner_prewarm_json(stdout: &str) -> Option<RunnerPrewarmStats> {
         elapsed_ms: extract_json_u64(data, "elapsed_ms").unwrap_or(0),
         ..Default::default()
     };
+    if data.contains(r#""msl_reuse""#) {
+        let msl = extract_json_object(data, "msl_reuse")?;
+        let stats = MslReuseStats {
+            limit_bytes: extract_json_u64(msl, "limit_bytes")?,
+            resident_bytes: extract_json_u64(msl, "resident_bytes")?,
+            entries: usize::try_from(extract_json_u64(msl, "entries")?).ok()?,
+            build_attempts: extract_json_u64(msl, "build_attempts")?,
+            build_failures: extract_json_u64(msl, "build_failures")?,
+            reuses: extract_json_u64(msl, "reuses")?,
+            shared_failures: extract_json_u64(msl, "shared_failures")?,
+        };
+        let completed = stats.build_attempts.checked_sub(stats.build_failures)?;
+        if !((1u64 << 20)..=(1u64 << 30)).contains(&stats.limit_bytes)
+            || stats.limit_bytes % (1 << 20) != 0
+            || stats.resident_bytes > stats.limit_bytes
+            || stats.entries as u64 > completed
+            || (stats.entries == 0) != (stats.resident_bytes == 0)
+        {
+            return None;
+        }
+        st.msl_reuse = Some(stats);
+    }
     if let Some(ver) = extract_json_object(data, "verify") {
         st.verify_ran = true;
         st.verify_passed = extract_json_bool(ver, "passed").unwrap_or(false);
@@ -935,6 +983,11 @@ impl IsolatedBuild {
                 }
             } else {
                 cmd.env("PORT_SHADER_BACKEND", "inprocess");
+                if self.policy == CompilerPolicy::Native {
+                    if let Some(mib) = std::env::var_os("PORT_PREWARM_MSL_CACHE_MIB") {
+                        cmd.env("PORT_PREWARM_MSL_CACHE_MIB", mib);
+                    }
+                }
             }
             if let Some(dir) = &self.utility_export {
                 cmd.env("PORT_METAL_UTILITY_EXPORT", dir);
@@ -1524,6 +1577,9 @@ pub fn format_pso_prewarm_report(report: &PsoPrewarmReport) -> String {
         if let Some(ref arch) = r.archive_written {
             let _ = writeln!(s, "  Archive Written  : {}", arch.display());
         }
+        if let Some(stats) = r.msl_reuse {
+            let _ = writeln!(s, "  {}", msl_reuse_summary(stats));
+        }
         let _ = writeln!(s, "  Prewarm Elapsed  : {} ms", r.elapsed_ms);
         if r.verify_ran {
             let _ = writeln!(
@@ -1809,12 +1865,48 @@ mod tests {
     }
 
     #[test]
+    fn offline_msl_stats_round_trip_without_changing_artifact_counts() {
+        let stats = MslReuseStats {
+            limit_bytes: 1024 * 1024,
+            resident_bytes: 512,
+            entries: 1,
+            build_attempts: 2,
+            build_failures: 1,
+            reuses: 5,
+            shared_failures: 0,
+        };
+        let plain = JsonObj::new().str("device_identity", "test").usize("tier1_new_compiles", 7);
+        let payload = plain.val("msl_reuse", msl_reuse_json(stats)).build().to_json_compact();
+        let parsed = parse_runner_prewarm_json(&payload).unwrap();
+        assert_eq!(parsed.msl_reuse, Some(stats));
+        assert!(msl_reuse_summary(stats).contains("2 (1 failed), 5 reuses"));
+        for broken in [
+            MslReuseStats { limit_bytes: 0, ..stats },
+            MslReuseStats { resident_bytes: stats.limit_bytes + 1, ..stats },
+            MslReuseStats { entries: 2, ..stats },
+            MslReuseStats { build_failures: 3, ..stats },
+        ] {
+            let invalid = JsonObj::new()
+                .str("device_identity", "test")
+                .val("msl_reuse", msl_reuse_json(broken))
+                .build()
+                .to_json_compact();
+            assert!(parse_runner_prewarm_json(&invalid).is_none());
+        }
+        assert!(parse_runner_prewarm_json(r#"{"device_identity":"test","msl_reuse":null}"#).is_none());
+        assert_eq!(parsed.tier1_new_compiles, 7);
+        assert!(parse_runner_prewarm_json(r#"{"device_identity":"test","msl_reuse":{}}"#).is_none());
+        assert_eq!(parse_runner_prewarm_json(r#"{"device_identity":"test"}"#).unwrap().msl_reuse, None);
+    }
+
+    #[test]
     fn isolated_build_keeps_selection_and_tools_off_the_player() {
         let tmp = TempDirGuard::create_unique("policy-build").unwrap();
         let selection = tmp.path().join("recipe selection");
         let _env = EnvGuard::set(&[
             ("PORT_SHADER_TARGET", Some(Path::new("macos-27.0"))),
             ("PORT_SHADER_SELECTION", Some(&selection)),
+            ("PORT_PREWARM_MSL_CACHE_MIB", Some(Path::new("8"))),
             ("PORT_SHADER_FINGERPRINT", Some(Path::new("stale"))),
             ("METAL_IRCONVERTER_DYLIB", Some(Path::new("host-converter"))),
             ("AW2_DXILCONV", Some(Path::new("host-reflection"))),
@@ -1857,6 +1949,11 @@ mod tests {
         let native = env(None, &build);
         assert_eq!(native["PORT_SHADER_COMPILER"], "native");
         assert_eq!(native["PORT_SHADER_BACKEND"], "inprocess");
+        assert_eq!(native["PORT_PREWARM_MSL_CACHE_MIB"], "8");
+        assert!(!compile.contains_key("PORT_PREWARM_MSL_CACHE_MIB"));
+        assert!(!verify.contains_key("PORT_PREWARM_MSL_CACHE_MIB"));
+        assert!(!env(Some("pf2-native-0123456789abcdef0123456789abcdef"), &build)
+            .contains_key("PORT_PREWARM_MSL_CACHE_MIB"));
         for key in ["METAL_IRCONVERTER_DYLIB", "AW2_DXILCONV", "PORT_SHADERD"] {
             assert!(!native.contains_key(key));
             assert!(!verify.contains_key(key));

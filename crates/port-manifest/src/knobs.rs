@@ -4101,6 +4101,15 @@ pub const KNOBS: &[KnobSpec] = &[
         crates: &["d3d12-metal"],
     },
     KnobSpec {
+        name: "PORT_PREWARM_MSL_CACHE_MIB",
+        aliases: &[],
+        kind: KnobType::Usize,
+        default: "0",
+        description: "Extra memory for reusing identical generated DXBC/DXIL Metal libraries during strict in-process offline prewarm (1–1024 MiB, 0 disables reuse).",
+        affects_aot_key: false,
+        crates: &["port-factory", "port-loader"],
+    },
+    KnobSpec {
         name: "PORT_PREWARM_SHADERS",
         aliases: &[],
         kind: KnobType::String,

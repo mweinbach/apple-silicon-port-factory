@@ -7,6 +7,50 @@ mod loose;
 #[cfg(all(feature = "cli", target_os = "macos"))]
 pub(crate) use loose::select as select_loose_utilities;
 
+#[cfg(feature = "cli")]
+fn msl_budget(value: &std::ffi::OsStr) -> anyhow::Result<u32> {
+    value
+        .to_str()
+        .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|&n| n <= 1024)
+        .ok_or_else(|| anyhow::anyhow!("PORT_PREWARM_MSL_CACHE_MIB needs an integer from 0 to 1024"))
+}
+
+/// Only explicit offline builds can enable this index. A sealed player, archive
+/// repair or verify-only process must not discover tools to initialize it.
+#[cfg(feature = "cli")]
+pub(crate) fn start_msl_reuse(
+    prewarm: bool,
+) -> anyhow::Result<Option<&'static dxil_metal::ShaderPipeline>> {
+    use dxil_metal::ShaderPipeline;
+    if !prewarm || dxil_metal::precompiled::active().is_some() {
+        return Ok(None);
+    }
+    let Some(value) = std::env::var_os("PORT_PREWARM_MSL_CACHE_MIB") else {
+        return Ok(None);
+    };
+    let mib = msl_budget(&value)?;
+    if mib == 0 || ShaderPipeline::requires_precompiled() {
+        return Ok(None);
+    }
+    let pipeline = ShaderPipeline::global()?;
+    pipeline.enable_msl_reuse(mib)?;
+    Ok(Some(pipeline))
+}
+
+#[cfg(all(test, feature = "cli"))]
+#[test]
+fn msl_budget_is_explicit_and_bounded() {
+    for (text, n) in [("0", 0), ("1", 1), ("1024", 1024)] {
+        assert_eq!(msl_budget(text.as_ref()).unwrap(), n);
+    }
+    for text in ["", "-1", "+2", "1.5", " 4", "1025", "4294967296"] {
+        assert!(msl_budget(text.as_ref()).is_err());
+    }
+    assert!(start_msl_reuse(false).unwrap().is_none());
+}
+
 /// Include the runtime's own clear, fill, upscale and presentation kernels when
 /// baking a portable library or native archive. Verification uses the dispatch descriptors
 /// with compiler fallback disabled, even for the variants first used during play.
