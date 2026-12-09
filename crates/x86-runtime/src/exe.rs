@@ -469,24 +469,42 @@ pub(crate) fn va_bloom_may_contain(va: u64) -> bool {
         && (VA_BLOOM[w2].load(Ordering::Acquire) & b2) != 0
 }
 
-/// Lock-free open-addressed dispatch table mapping preferred-base exe VAs (`0x1_4000_0000..`)
-/// or actual mapped addresses to their compiled native Rust function pointers.
-static VA_DISPATCH: std::sync::OnceLock<Box<[( std::sync::atomic::AtomicU64, AtomicUsize ) ]>> =
-    std::sync::OnceLock::new();
+/// One stable key slot can have two meanings. A host address or mapped
+/// builtin thunk is valid only at that address. An EXE replacement can
+/// also be reached through the preferred-base alias of a relocated image.
+/// Keep these targets separate even if both have the same numeric key.
+type VaSlot = (AtomicU64, AtomicUsize);
+static VA_DISPATCH: std::sync::OnceLock<Box<[VaSlot]>> = std::sync::OnceLock::new();
+static VA_PREFERRED: std::sync::OnceLock<Box<[AtomicUsize]>> = std::sync::OnceLock::new();
 static VA_TABLE_LEN: AtomicUsize = AtomicUsize::new(0);
 
 #[inline]
-fn va_table() -> &'static [(std::sync::atomic::AtomicU64, AtomicUsize)] {
-    VA_DISPATCH.get_or_init(|| {
-        let mut v = Vec::with_capacity(VA_TABLE_CAP);
-        for _ in 0..VA_TABLE_CAP {
-            v.push((
-                std::sync::atomic::AtomicU64::new(0),
-                AtomicUsize::new(0),
-            ));
+fn va_table() -> &'static [VaSlot] {
+    // SAFETY: all-zero is a valid empty key and target for both atomic types.
+    VA_DISPATCH.get_or_init(|| unsafe { Box::<[VaSlot]>::new_zeroed_slice(VA_TABLE_CAP).assume_init() })
+}
+
+#[derive(Clone, Copy)]
+enum AddressKind {
+    Mapped,
+    Preferred,
+}
+
+impl AddressKind {
+    #[inline]
+    fn target(self, slot: &AtomicUsize, index: usize) -> &AtomicUsize {
+        match self {
+            Self::Mapped => slot,
+            Self::Preferred => {
+                // The common builtin-only case never allocates this table.
+                // SAFETY: zero is the unregistered AtomicUsize sentinel.
+                let aliases = VA_PREFERRED.get_or_init(|| unsafe {
+                    Box::<[AtomicUsize]>::new_zeroed_slice(VA_TABLE_CAP).assume_init()
+                });
+                &aliases[index]
+            }
         }
-        v.into_boxed_slice()
-    })
+    }
 }
 
 #[inline(always)]
@@ -495,7 +513,7 @@ fn va_hash(va: u64) -> usize {
 }
 
 #[inline]
-fn va_table_insert(t: &[(std::sync::atomic::AtomicU64, AtomicUsize)], va: u64, ptr: usize) -> bool {
+fn va_table_insert(t: &[VaSlot], va: u64, ptr: usize, kind: AddressKind) -> bool {
     if va == 0 {
         return false;
     }
@@ -507,6 +525,7 @@ fn va_table_insert(t: &[(std::sync::atomic::AtomicU64, AtomicUsize)], va: u64, p
         let (k, v) = &t[idx];
         let cur = k.load(Ordering::Relaxed);
         if cur == va {
+            let v = kind.target(v, idx);
             if v.load(Ordering::Acquire) == ptr {
                 return false;
             }
@@ -519,7 +538,7 @@ fn va_table_insert(t: &[(std::sync::atomic::AtomicU64, AtomicUsize)], va: u64, p
             }
             match k.compare_exchange(0, va, Ordering::AcqRel, Ordering::Relaxed) {
                 Ok(_) => {
-                    v.store(ptr, Ordering::Release);
+                    kind.target(v, idx).store(ptr, Ordering::Release);
                     let len = VA_TABLE_LEN.fetch_add(1, Ordering::Relaxed) + 1;
                     if len == (VA_TABLE_CAP * 3) / 4 {
                         log::warn!("VA_DISPATCH table reached 75% capacity ({len}/{VA_TABLE_CAP})");
@@ -527,7 +546,7 @@ fn va_table_insert(t: &[(std::sync::atomic::AtomicU64, AtomicUsize)], va: u64, p
                     return true;
                 }
                 Err(actual) if actual == va => {
-                    let old = v.swap(ptr, Ordering::Release);
+                    let old = kind.target(v, idx).swap(ptr, Ordering::Release);
                     return old != ptr;
                 }
                 Err(_) => {}
@@ -539,7 +558,7 @@ fn va_table_insert(t: &[(std::sync::atomic::AtomicU64, AtomicUsize)], va: u64, p
 }
 
 #[inline(always)]
-fn va_table_get(t: &[(std::sync::atomic::AtomicU64, AtomicUsize)], va: u64) -> Option<usize> {
+fn va_table_get(t: &[VaSlot], va: u64, rebased: bool) -> Option<usize> {
     if !va_bloom_may_contain(va) {
         return None;
     }
@@ -548,7 +567,13 @@ fn va_table_get(t: &[(std::sync::atomic::AtomicU64, AtomicUsize)], va: u64) -> O
         let (k, v) = unsafe { t.get_unchecked(idx) };
         let cur = k.load(Ordering::Relaxed);
         if cur == va {
-            let p = v.load(Ordering::Relaxed);
+            if !rebased {
+                let exact = v.load(Ordering::Acquire);
+                if exact != 0 {
+                    return Some(exact);
+                }
+            }
+            let p = VA_PREFERRED.get()?[idx].load(Ordering::Acquire);
             return if p != 0 { Some(p) } else { None };
         }
         if cur == 0 {
@@ -590,25 +615,42 @@ pub fn is_unregistered_host_text(addr: usize) -> bool {
 
 /// Register a native host function pointer `ptr` for preferred-base `va`.
 pub fn register_native_va(va: u64, ptr: usize) {
-    if va_table_insert(va_table(), va, ptr) {
+    if va_table_insert(va_table(), va, ptr, AddressKind::Preferred) {
         bump_va_gen_vas(&[va]);
     }
 }
 
-/// Remove a registered entry for `va` from the native VA dispatch table.
+/// Install an exact host or mapped DLL address. Such addresses must never
+/// be mistaken for a preferred-EXE hook merely because of the host slide.
+pub fn register_native_address(addr: u64, ptr: usize) {
+    if va_table_insert(va_table(), addr, ptr, AddressKind::Mapped) {
+        bump_va_gen_vas(&[addr]);
+    }
+}
+
+/// Remove a preferred-base registration, leaving exact host addresses intact.
 pub fn unregister_native_va(va: u64) {
-    if va_table_insert(va_table(), va, 0) {
+    if va_table_insert(va_table(), va, 0, AddressKind::Preferred) {
         bump_va_gen_vas(&[va]);
     }
 }
 
 /// Bulk-register `(va, ptr)` pairs in the native VA dispatch table.
 pub fn register_native_vas(entries: impl IntoIterator<Item = (u64, usize)>) {
+    register_native_many(entries, AddressKind::Preferred);
+}
+
+/// Register exact addresses in a single dispatch generation.
+pub fn register_native_addresses(entries: impl IntoIterator<Item = (u64, usize)>) {
+    register_native_many(entries, AddressKind::Mapped);
+}
+
+fn register_native_many(entries: impl IntoIterator<Item = (u64, usize)>, kind: AddressKind) {
     let t = va_table();
     let mut changed_vas: Vec<u64> = Vec::new();
     let mut overflow = false;
     for (va, ptr) in entries {
-        if va_table_insert(t, va, ptr) {
+        if va_table_insert(t, va, ptr, kind) {
             if !overflow {
                 if changed_vas.len() < VA_DELTA_CAP {
                     changed_vas.push(va);
@@ -631,7 +673,7 @@ pub fn register_native_vas(entries: impl IntoIterator<Item = (u64, usize)>) {
 #[inline]
 pub fn lookup_va_only(va_or_addr: u64) -> Option<usize> {
     let t = va_table();
-    if let Some(p) = va_table_get(t, va_or_addr) {
+    if let Some(p) = va_table_get(t, va_or_addr, false) {
         return Some(p);
     }
     let b = BASE.load(Ordering::Relaxed) as u64;
@@ -639,7 +681,7 @@ pub fn lookup_va_only(va_or_addr: u64) -> Option<usize> {
         // AW2: legacy semantics (constant preferred base, no upper bound).
         if b != PREFERRED_BASE && va_or_addr >= b {
             let pref = PREFERRED_BASE.wrapping_add(va_or_addr - b);
-            if let Some(p) = va_table_get(t, pref) {
+            if let Some(p) = va_table_get(t, pref, true) {
                 return Some(p);
             }
         }
@@ -648,7 +690,7 @@ pub fn lookup_va_only(va_or_addr: u64) -> Option<usize> {
     let pref_base = preferred_base();
     if b != pref_base && va_or_addr >= b && va_or_addr - b < image_size() {
         let pref = pref_base.wrapping_add(va_or_addr - b);
-        if let Some(p) = va_table_get(t, pref) {
+        if let Some(p) = va_table_get(t, pref, true) {
             return Some(p);
         }
     }
@@ -1383,4 +1425,54 @@ pub unsafe fn cxx_match(r: &win32_rt::unwind::ExceptionRecord, wanted: &[(usize,
         return Some(exc);
     }
     None
+}
+
+#[cfg(test)]
+#[test]
+fn mapped_thunks_never_alias_relocated_guest_functions() {
+    const PREFERRED: u64 = 0x6_2000_0000;
+    const MAPPED: u64 = 0x81_4000_0000;
+    const KEY: u64 = PREFERRED + 0x1090;
+    const MOVED: u64 = MAPPED + 0x1090;
+    struct Restore(usize, u64, u64, bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            register_native_address(KEY, 0);
+            register_native_address(MOVED, 0);
+            unregister_native_va(KEY);
+            BASE.store(self.0, Ordering::Relaxed);
+            PREFERRED_BASE_DYN.store(self.1, Ordering::Relaxed);
+            IMAGE_SIZE_DYN.store(self.2, Ordering::Relaxed);
+            set_aw2_registry_active(self.3);
+        }
+    }
+    let _restore = Restore(base(), preferred_base(), image_size(), aw2_registry_active());
+    BASE.store(MAPPED as usize, Ordering::Relaxed);
+    PREFERRED_BASE_DYN.store(PREFERRED, Ordering::Relaxed);
+    IMAGE_SIZE_DYN.store(0x4000, Ordering::Relaxed);
+    set_aw2_registry_active(false);
+
+    let host = 0x8100;
+    let hook = 0x8400;
+    register_native_addresses([(KEY, host)]);
+    assert_eq!(lookup_native_va(KEY), Some(host));
+    assert_eq!(lookup_native_va(MOVED), None);
+    let gen = va_gen();
+    register_native_address(KEY, host);
+    assert_eq!(va_gen(), gen);
+    register_native_vas([(KEY, hook)]);
+    assert_ne!(va_gen(), gen);
+    assert_eq!(lookup_native_va(KEY), Some(host));
+    assert_eq!(lookup_native_va(MOVED), Some(hook));
+    register_native_address(MOVED, 0x8800);
+    assert_eq!(lookup_native_va(MOVED), Some(0x8800));
+    register_native_address(MOVED, 0);
+    assert_eq!(lookup_native_va(MOVED), Some(hook));
+    unregister_native_va(KEY);
+    assert_eq!(lookup_native_va(KEY), Some(host));
+    assert_eq!(lookup_native_va(MOVED), None);
+    register_native_address(KEY, 0);
+    register_native_va(KEY, hook);
+    assert_eq!(lookup_native_va(KEY), Some(hook));
+    assert_eq!(lookup_native_va(MOVED), Some(hook));
 }

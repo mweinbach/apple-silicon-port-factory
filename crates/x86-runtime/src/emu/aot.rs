@@ -6,6 +6,7 @@
 //! - `cfg_discover`: PE32+ root discovery (`.pdata`, EntryPoint, Exports, TLS, CFG, DIR64 relocs) & parallel static CFG closure
 //! - `jumptable`: RIP-relative switch / jump-table abstract interpretation
 //! - `builder`: parallel block assembly, multi-bank chunk packing, `aot_prewarm_all_mapped`, `VerifyAotBatch`
+//! - `layout`: bounded block chaining within the hot section of an AOT chunk
 //! - `runtime`: live AOT module directory, lock-free shared probe table, linking/revalidation/revival, `activate`
 //! - `bg`: crash-loop guard, LRU cache eviction, background rebuild worker, JIT block profiling
 
@@ -15,6 +16,7 @@ pub mod callbacks;
 mod cfg_discover;
 mod format;
 mod jumptable;
+mod layout;
 pub(crate) mod pc_map;
 mod runtime;
 mod volatile;
@@ -37,6 +39,7 @@ pub use callbacks::{
 };
 pub(super) use cfg_discover::discover_blocks_for_verify;
 pub use format::aot_cached_preferred_base;
+pub(super) use format::region_text;
 #[cfg_attr(not(test), allow(unused_imports))]
 pub(super) use format::{codegen_hash, decode, AotKey};
 #[cfg(test)]
@@ -44,7 +47,7 @@ pub(super) use format::encode_for_test;
 pub use runtime::{activate, live_module_identities, module_mapped, resolve_live_pc_site};
 pub(crate) use runtime::resolve_guest_va;
 pub(super) use runtime::{
-    active, counts, epoch, find, note_code_region, probe_table, revalidate, was_killed_at,
+    active, counts, epoch, find, note_code_region, probe_table, revalidate, was_killed_at, StaticRouteChecks,
 };
 pub(super) use volatile::{lookup_module_for_ip, ModuleVolatileMeta};
 #[cfg(test)]

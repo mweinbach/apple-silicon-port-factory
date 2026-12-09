@@ -225,7 +225,7 @@ pub unsafe fn install(name: &str, base: usize, size: usize) -> usize {
         }
     }
     let nregs = regs.len();
-    exe::register_native_vas(regs);
+    exe::register_native_addresses(regs);
     log::info!(
         "dll_native: {name}: {} import-forwarder export(s) aliased to their bound targets ({nregs} VAs; {guest} bound to guest code kept; {conflicts} hop(s) already native elsewhere)",
         aliases.len()

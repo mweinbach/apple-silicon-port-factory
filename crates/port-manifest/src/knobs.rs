@@ -1158,6 +1158,15 @@ pub const KNOBS: &[KnobSpec] = &[
         crates: &["x86-runtime"],
     },
     KnobSpec {
+        name: "PORT_AOT_OPT",
+        aliases: &[],
+        kind: KnobType::Bool,
+        default: "0",
+        description: "Optimize register runs and bounded direct-jump regions during AOT translation.",
+        affects_aot_key: true,
+        crates: &["x86-runtime"],
+    },
+    KnobSpec {
         name: "PORT_AOT_PCMAP",
         aliases: &[],
         kind: KnobType::Bool,
@@ -1190,6 +1199,15 @@ pub const KNOBS: &[KnobSpec] = &[
         kind: KnobType::Bool,
         default: "1",
         description: "Harvest code roots from PE base relocations during AOT prewarming.",
+        affects_aot_key: false,
+        crates: &["x86-runtime"],
+    },
+    KnobSpec {
+        name: "PORT_AOT_REPLAY_REPORT",
+        aliases: &[],
+        kind: KnobType::Bool,
+        default: "0",
+        description: "Report replayed callback RVAs with emitted ARM64 entries during offline AOT prewarm.",
         affects_aot_key: false,
         crates: &["x86-runtime"],
     },
@@ -2985,6 +3003,33 @@ pub const KNOBS: &[KnobSpec] = &[
         crates: &["win32-rt"],
     },
     KnobSpec {
+        name: "PORT_INTERP_ARM64",
+        aliases: &[],
+        kind: KnobType::Bool,
+        default: "0",
+        description: "Enable the bounded ARM64 register interpreter for eligible FastOp bursts.",
+        affects_aot_key: false,
+        crates: &["port-loader", "x86-runtime"],
+    },
+    KnobSpec {
+        name: "PORT_INTERP_LOOPS",
+        aliases: &[],
+        kind: KnobType::Bool,
+        default: "0",
+        description: "Run eligible interpreter loops and straight-line prefixes in bounded, statically compiled kernels.",
+        affects_aot_key: false,
+        crates: &["port-loader", "x86-runtime"],
+    },
+    KnobSpec {
+        name: "PORT_INTERP_LOOP_STATS",
+        aliases: &[],
+        kind: KnobType::Bool,
+        default: "0",
+        description: "Report actual guest instruction counts per interpreter loop kernel at exit.",
+        affects_aot_key: false,
+        crates: &["port-loader", "x86-runtime"],
+    },
+    KnobSpec {
         name: "PORT_IOS_GPU_BUDGET_CAP_MB",
         aliases: &[],
         kind: KnobType::U64,
@@ -3054,7 +3099,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "1",
         description: "Enable x86-64 to ARM64 block JIT translator (0 = interpreter only).",
         affects_aot_key: false,
-        crates: &["x86-runtime"],
+        crates: &["port-loader", "x86-runtime"],
     },
     KnobSpec {
         name: "PORT_JIT_ALLOW",
@@ -3269,6 +3314,15 @@ pub const KNOBS: &[KnobSpec] = &[
         kind: KnobType::U32,
         default: "15",
         description: "Bitmask enabling cheaper guest memory range and alignment checks.",
+        affects_aot_key: true,
+        crates: &["x86-runtime"],
+    },
+    KnobSpec {
+        name: "PORT_JIT_OPT",
+        aliases: &[],
+        kind: KnobType::U32,
+        default: "0",
+        description: "ARM64 backend bitmask. 1 atomics, 2 plain calls, 4 SIMD shuffles and indexed loads/stores, 8 indirect cache addressing.",
         affects_aot_key: true,
         crates: &["x86-runtime"],
     },
@@ -5041,6 +5095,7 @@ mod tests {
         ("PORT_DXBC_PSO_MANIFEST", TestInput, &["dxil-metal"]),
         ("PORT_GEOMETRY_MANIFEST", TestInput, &["d3d12-metal"]),
         ("PORT_GEOMETRY_TEST_MSC_COMBINED", TestInput, &["d3d12-metal"]),
+        ("PORT_INTERP_BENCH_PE", TestInput, &["x86-runtime"]),
         ("PORT_NATIVE_DXIL_ASSERT_NO_CONVERTER", TestInput, &["dxil-metal"]),
         ("PORT_NATIVE_DXIL_CASE", TestInput, &["dxil-metal"]),
         ("PORT_NATIVE_DXIL_CASES", TestInput, &["dxil-metal"]),
@@ -5073,6 +5128,7 @@ mod tests {
         ("PORT_TEST_GRAPHICS_KEYS", TestInput, &["d3d12-metal"]),
         ("PORT_TEST_GRAPHICS_LIBRARIES", TestInput, &["dxil-metal"]),
         ("PORT_TEST_GRAPHICS_MANIFEST", TestInput, &["d3d12-metal", "dxil-metal"]),
+        ("PORT_TEST_INTERP_LOOPS", TestInput, &["port-loader"]),
         // The linear trials take a recipe directory, shader hash or list, and
         // comma-separated words for constants, input and expected output.
         ("PORT_TEST_LINEAR_CONSTANTS", TestInput, &["d3d12-metal"]),
@@ -5856,6 +5912,12 @@ mod tests {
         assert!(aot_names.contains("PORT_JIT_RAS"));
         assert!(aot_names.contains("PORT_JIT_TSO"));
         assert!(aot_names.contains("PORT_AOT_PROBE"));
+        assert!(aot_names.contains("PORT_AOT_OPT"));
+        assert!(!aot_names.contains("PORT_AOT_REPLAY_REPORT"));
+        assert!(aot_names.contains("PORT_JIT_OPT"));
+        assert!(!aot_names.contains("PORT_INTERP_ARM64"));
+        assert!(!aot_names.contains("PORT_INTERP_LOOPS"));
+        assert!(!aot_names.contains("PORT_INTERP_LOOP_STATS"));
     }
 
     #[test]

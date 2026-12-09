@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::bg::{delete_other_keys, read_tsv};
 use super::cfg_discover::{discover_pe_roots, discover_with_threads};
@@ -34,23 +34,26 @@ pub(super) const PARALLEL_WORKER_STACK: usize = 8 << 20;
 /// Each [`BlockCache`] reserves ~74 MiB of lazily-committed virtual memory; reusing one
 /// pool across BFS levels, translation, and all mapped modules avoids repeated `mmap`/
 /// `munmap` TLB shootdowns while giving every worker exclusive `&mut BlockCache` ownership.
-pub(super) struct WorkerCaches(Vec<Box<BlockCache>>);
+pub(super) struct WorkerCaches {
+    caches: Vec<Box<BlockCache>>,
+    pub(super) text: Vec<(usize, usize)>,
+}
 
 impl WorkerCaches {
     pub(super) fn new() -> Self {
-        Self(Vec::new())
+        Self { caches: Vec::new(), text: Vec::new() }
     }
     pub(super) fn get_one(&mut self) -> *mut BlockCache {
-        if self.0.is_empty() {
-            self.0.push(Box::new(BlockCache::new()));
+        if self.caches.is_empty() {
+            self.caches.push(Box::new(BlockCache::new()));
         }
-        &mut *self.0[0]
+        &mut *self.caches[0]
     }
     pub(super) fn ensure(&mut self, n: usize) -> &mut [Box<BlockCache>] {
-        while self.0.len() < n {
-            self.0.push(Box::new(BlockCache::new()));
+        while self.caches.len() < n {
+            self.caches.push(Box::new(BlockCache::new()));
         }
-        &mut self.0[..n]
+        &mut self.caches[..n]
     }
 }
 
@@ -222,6 +225,7 @@ impl ChunkAssembler {
         }
         self.hot_w += main;
         self.cold_w += cold;
+        img.opt.add(b.opt);
         self.pending.push((ip, from_off, b));
         true
     }
@@ -240,7 +244,7 @@ impl ChunkAssembler {
 /// region at `vbase`. Blocks the translator rejects are skipped (the JIT handles them).
 #[cfg_attr(not(test), allow(dead_code))]
 pub(super) unsafe fn build_image(bc: *mut BlockCache, ips: &[u64], vbase: usize) -> Option<Image> {
-    build_image_with_limits(bc, ips, vbase, AOT_BANK_SPAN, MAX_CODE)
+    unsafe { build_image_with_limits(bc, ips, vbase, AOT_BANK_SPAN, MAX_CODE, &[]) }
 }
 
 pub(super) unsafe fn build_image_with_limits(
@@ -249,6 +253,7 @@ pub(super) unsafe fn build_image_with_limits(
     vbase: usize,
     bank_span: usize,
     max_code: usize,
+    text: &[(usize, usize)],
 ) -> Option<Image> {
     let mut stub_buf = vec![0u32; AOT_STUBS_BYTES / 4];
     let offs = jit::aot_emit_stubs(stub_buf.as_mut_ptr(), vbase)?;
@@ -256,6 +261,7 @@ pub(super) unsafe fn build_image_with_limits(
     let mut asm = ChunkAssembler::with_limits(bank_span, max_code);
     let mut scratch = Vec::new();
     let mut tr_scratch = jit::TrScratch::new();
+    tr_scratch.aot_text.extend_from_slice(text);
     for &ip in ips {
         if let Some(b) = jit::aot_translate(
             bc,
@@ -287,7 +293,7 @@ pub(in crate::emu) unsafe fn build_image_for_test_with_limits(
     bank_span: usize,
     max_code: usize,
 ) -> Option<Image> {
-    build_image_with_limits(bc, ips, BUILD_VBASE, bank_span, max_code)
+    build_image_with_limits(bc, ips, BUILD_VBASE, bank_span, max_code, &[])
 }
 
 /// Translate `ips` (sorted, deduplicated) in AOT emission mode using up to `threads` worker
@@ -348,89 +354,16 @@ pub(super) unsafe fn build_image_with_threads_and_limits_qos(
     max_code: usize,
     worker_qos: Option<u32>,
 ) -> Option<Image> {
-    if threads <= 1 || ips.len() < 2 {
-        return build_image_with_limits(pool.get_one(), ips, vbase, bank_span, max_code);
-    }
-
-    let mut stub_buf = vec![0u32; AOT_STUBS_BYTES / 4];
-    let offs = jit::aot_emit_stubs(stub_buf.as_mut_ptr(), vbase)?;
-    // Ensure process-wide codegen knob OnceLocks are initialized on the caller thread
-    // before spawning workers.
-    let _ = jit::aot_knob_bits();
-
-    let workers = threads.min(ips.len());
-    let chunk_len = (ips.len() / (workers * 8)).clamp(1, 256);
-    let chunks: Vec<&[u64]> = ips.chunks(chunk_len).collect();
-    let n_chunks = chunks.len();
-    let next_chunk = AtomicUsize::new(0);
-    let worker_bcs = pool.ensure(workers);
-
-    let mut all_chunks: Vec<(usize, Vec<(u64, jit::AotBlock)>)> = Vec::with_capacity(n_chunks);
-    std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(workers);
-        for (wi, local_bc) in worker_bcs.iter_mut().enumerate() {
-            let chunks_ref = &chunks;
-            let next_ref = &next_chunk;
-            let h = std::thread::Builder::new()
-                .name(format!("port-aot-w{wi}"))
-                .stack_size(PARALLEL_WORKER_STACK)
-                .spawn_scoped(scope, move || {
-                    if let Some(q) = worker_qos {
-                        super::set_qos(q);
-                    }
-                    let bcp: *mut BlockCache = &mut **local_bc;
-                    let mut scratch = Vec::with_capacity(jit::AOT_MAX_BLOCK_BYTES / 4);
-                    let mut tr_scratch = jit::TrScratch::new();
-                    let mut done: Vec<(usize, Vec<(u64, jit::AotBlock)>)> = Vec::new();
-                    loop {
-                        let ci = next_ref.fetch_add(1, Ordering::Relaxed);
-                        if ci >= n_chunks {
-                            break;
-                        }
-                        let slice = chunks_ref[ci];
-                        let mut out = Vec::with_capacity(slice.len());
-                        for &ip in slice {
-                            if let Some(b) = jit::aot_translate(
-                                bcp,
-                                ip,
-                                vbase + PARALLEL_VOFF,
-                                vbase,
-                                &offs,
-                                &mut scratch,
-                                &mut tr_scratch,
-                            ) {
-                                out.push((ip, b));
-                            }
-                        }
-                        done.push((ci, out));
-                    }
-                    done
-                })
-                .expect("spawn parallel AOT worker");
-            handles.push(h);
-        }
-        for h in handles {
-            all_chunks.extend(h.join().expect("parallel AOT worker panicked"));
-        }
-    });
-
-    all_chunks.sort_unstable_by_key(|(ci, _)| *ci);
-    let mut img = Image { stubs: offs, ..Image::default() };
-    let mut asm = ChunkAssembler::with_limits(bank_span, max_code);
-    'assemble: for (_, blocks) in all_chunks {
-        for (ip, b) in blocks {
-            if !asm.push(&mut img, &offs, ip, PARALLEL_VOFF, b) {
-                break 'assemble;
-            }
-        }
-    }
-    asm.flush(&mut img, &offs);
-    Some(img)
+    // SAFETY: forward the same mapped IPs and exclusive pool to the common builder.
+    unsafe {
+        build_image_with_threads_pcmap(
+            pool, ips, vbase, bank_span, max_code, threads, worker_qos, false,
+        )
+    }.map(|(img, _)| img)
 }
 
-/// Translate `ips` into an AOT [`Image`] and optionally collect per-block native PC spans
-/// when `emit_spans` is true (`PORT_AOT_PCMAP=1` / `--aot-pcmap`). When `emit_spans` is false,
-/// behaves identically to `build_image_with_threads_and_qos` with zero span allocation.
+/// Translate `ips` into an AOT image and optionally collect per-block native PC
+/// spans (`PORT_AOT_PCMAP=1`). The ordinary path allocates no span storage.
 pub(super) unsafe fn build_image_with_threads_pcmap(
     pool: &mut WorkerCaches,
     ips: &[u64],
@@ -441,114 +374,132 @@ pub(super) unsafe fn build_image_with_threads_pcmap(
     worker_qos: Option<u32>,
     emit_spans: bool,
 ) -> Option<(Image, Vec<(u64, u32, u32, u32, Vec<jit::NativeInsnSpan>)>)> {
-    if !emit_spans {
-        return build_image_with_threads_and_limits_qos(
-            pool, ips, vbase, threads, bank_span, max_code, worker_qos,
-        )
-        .map(|img| (img, Vec::new()));
+    let workers = threads.clamp(1, ips.len().max(1));
+    if workers == 1 && !emit_spans {
+        // SAFETY: the worker cache belongs exclusively to this single-threaded build.
+        return unsafe {
+            build_image_with_limits(pool.get_one(), ips, vbase, bank_span, max_code, &pool.text)
+        }.map(|img| (img, Vec::new()));
     }
     let mut stub_buf = vec![0u32; AOT_STUBS_BYTES / 4];
     let offs = jit::aot_emit_stubs(stub_buf.as_mut_ptr(), vbase)?;
+    // Resolve codegen inputs before spawning workers.
     let _ = jit::aot_knob_bits();
-
-    let workers = threads.clamp(1, ips.len().max(1));
     let mut img = Image { stubs: offs, ..Image::default() };
     let mut asm = ChunkAssembler::with_limits(bank_span, max_code);
-    let mut all_spans: Vec<(u64, u32, u32, u32, Vec<jit::NativeInsnSpan>)> =
-        Vec::with_capacity(ips.len());
-
-    if workers <= 1 || ips.len() < 2 {
+    let mut all_spans = Vec::with_capacity(if emit_spans { ips.len() } else { 0 });
+    let mut append = |ip, b: jit::AotBlock, spans| {
+        let main_b = b.main * 4;
+        let total_b = (b.words.len() as u32) * 4;
+        let guest = b.guest;
+        if !asm.push(&mut img, &offs, ip, PARALLEL_VOFF, b) {
+            return false;
+        }
+        if emit_spans {
+            all_spans.push((ip, main_b, total_b, guest, spans));
+        }
+        true
+    };
+    if workers == 1 {
         let bcp = pool.get_one();
         let mut scratch = Vec::new();
         let mut tr_scratch = jit::TrScratch::new();
+        tr_scratch.aot_text.clone_from(&pool.text);
         for &ip in ips {
             if let Some((b, spans)) = jit::aot_translate_with_spans(
-                bcp,
-                ip,
-                vbase + PARALLEL_VOFF,
-                vbase,
-                &offs,
-                &mut scratch,
-                &mut tr_scratch,
+                bcp, ip, vbase + PARALLEL_VOFF, vbase, &offs, &mut scratch, &mut tr_scratch,
             ) {
-                let main_b = b.main * 4;
-                let total_b = (b.words.len() as u32) * 4;
-                let guest = b.guest;
-                if !asm.push(&mut img, &offs, ip, PARALLEL_VOFF, b) {
+                if !append(ip, b, spans) {
                     break;
                 }
-                all_spans.push((ip, main_b, total_b, guest, spans));
             }
         }
-        asm.flush(&mut img, &offs);
-        return Some((img, all_spans));
-    }
-
-    let chunk_len = (ips.len() / (workers * 8)).clamp(1, 256);
-    let chunks: Vec<&[u64]> = ips.chunks(chunk_len).collect();
-    let n_chunks = chunks.len();
-    let next_chunk = AtomicUsize::new(0);
-    let worker_bcs = pool.ensure(workers);
-    type ChunkOut = Vec<(u64, jit::AotBlock, Vec<jit::NativeInsnSpan>)>;
-    let mut all_chunks: Vec<(usize, ChunkOut)> = Vec::with_capacity(n_chunks);
-    std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(workers);
-        for (wi, local_bc) in worker_bcs.iter_mut().enumerate() {
-            let chunks_ref = &chunks;
-            let next_ref = &next_chunk;
-            let h = std::thread::Builder::new()
-                .name(format!("port-aot-pm{wi}"))
-                .stack_size(PARALLEL_WORKER_STACK)
-                .spawn_scoped(scope, move || {
-                    if let Some(q) = worker_qos {
-                        super::set_qos(q);
-                    }
-                    let bcp: *mut BlockCache = &mut **local_bc;
-                    let mut scratch = Vec::with_capacity(jit::AOT_MAX_BLOCK_BYTES / 4);
-                    let mut tr_scratch = jit::TrScratch::new();
-                    let mut done: Vec<(usize, ChunkOut)> = Vec::new();
-                    loop {
-                        let ci = next_ref.fetch_add(1, Ordering::Relaxed);
-                        if ci >= n_chunks {
-                            break;
+    } else {
+        // Publish worker IDs in input order while claiming work. Each worker
+        // then translates independently, with at most two queued batches and
+        // one in flight. A slow earlier batch bounds *all* queues, including
+        // its own. The consumer never needs a module-sized reorder buffer.
+        let chunk_len = (ips.len() / (workers * 8)).clamp(1, 256);
+        let jobs = std::sync::Mutex::new(ips.chunks(chunk_len));
+        let text = pool.text.clone();
+        let worker_bcs = pool.ensure(workers);
+        std::thread::scope(|scope| {
+            let (announce, sequence) = std::sync::mpsc::channel();
+            let mut queues = Vec::with_capacity(workers);
+            for (wi, local_bc) in worker_bcs.iter_mut().enumerate() {
+                let text = &text;
+                let jobs = &jobs;
+                let announce = announce.clone();
+                let (tx, rx) = std::sync::mpsc::sync_channel(2);
+                queues.push(rx);
+                #[cfg(test)]
+                let knobs = jit::test_knobs();
+                std::thread::Builder::new()
+                    .name(format!("port-aot-w{wi}"))
+                    .stack_size(PARALLEL_WORKER_STACK)
+                    .spawn_scoped(scope, move || {
+                        #[cfg(test)]
+                        jit::test_set_knobs(knobs);
+                        if let Some(q) = worker_qos {
+                            super::set_qos(q);
                         }
-                        let slice = chunks_ref[ci];
-                        let mut out = Vec::with_capacity(slice.len());
-                        for &ip in slice {
-                            if let Some((b, spans)) = jit::aot_translate_with_spans(
-                                bcp,
-                                ip,
-                                vbase + PARALLEL_VOFF,
-                                vbase,
-                                &offs,
-                                &mut scratch,
-                                &mut tr_scratch,
-                            ) {
-                                out.push((ip, b, spans));
+                        let bcp: *mut BlockCache = &mut **local_bc;
+                        let mut scratch = Vec::with_capacity(jit::AOT_MAX_BLOCK_BYTES / 4);
+                        let mut tr_scratch = jit::TrScratch::new();
+                        tr_scratch.aot_text.clone_from(text);
+                        loop {
+                            let slice = {
+                                let mut pending = jobs.lock().unwrap();
+                                let Some(slice) = pending.next() else { break };
+                                // This channel never blocks. A closed receiver
+                                // means the assembler reached its code limit.
+                                if announce.send(wi).is_err() {
+                                    break;
+                                }
+                                slice
+                            };
+                            let mut out = Vec::with_capacity(slice.len());
+                            for &ip in slice {
+                                // SAFETY: each scoped worker owns one cache and scratch pair.
+                                // The caller keeps the guest mapping alive through the join.
+                                let block = unsafe {
+                                    if emit_spans {
+                                        jit::aot_translate_with_spans(
+                                            bcp, ip, vbase + PARALLEL_VOFF, vbase,
+                                            &offs, &mut scratch, &mut tr_scratch,
+                                        )
+                                    } else {
+                                        jit::aot_translate(
+                                            bcp, ip, vbase + PARALLEL_VOFF, vbase,
+                                            &offs, &mut scratch, &mut tr_scratch,
+                                        ).map(|b| (b, Vec::new()))
+                                    }
+                                };
+                                if let Some((b, spans)) = block {
+                                    out.push((ip, b, spans));
+                                }
+                            }
+                            // Also send empty batches. Each announcement must
+                            // have exactly one corresponding result.
+                            if tx.send(out).is_err() {
+                                break;
                             }
                         }
-                        done.push((ci, out));
-                    }
-                    done
-                })
-                .expect("spawn parallel AOT pcmap worker");
-            handles.push(h);
-        }
-        for h in handles {
-            all_chunks.extend(h.join().expect("parallel AOT pcmap worker panicked"));
-        }
-    });
-    all_chunks.sort_unstable_by_key(|(ci, _)| *ci);
-    'assemble: for (_, blocks) in all_chunks {
-        for (ip, b, spans) in blocks {
-            let main_b = b.main * 4;
-            let total_b = (b.words.len() as u32) * 4;
-            let guest = b.guest;
-            if !asm.push(&mut img, &offs, ip, PARALLEL_VOFF, b) {
-                break 'assemble;
+                    })
+                    .expect("spawn parallel AOT worker");
             }
-            all_spans.push((ip, main_b, total_b, guest, spans));
-        }
+            drop(announce);
+            'assemble: for wi in sequence {
+                let blocks = queues[wi].recv().expect("AOT worker dropped an announced batch");
+                for (ip, b, spans) in blocks {
+                    if !append(ip, b, spans) {
+                        break 'assemble;
+                    }
+                }
+            }
+            // Dropping the queues *inside* the scope unblocks senders on
+            // early exit, before scoped threads are joined (also on unwind).
+        });
     }
     asm.flush(&mut img, &offs);
     Some((img, all_spans))
@@ -561,7 +512,7 @@ pub(super) unsafe fn build_image_with_threads_pcmap(
 pub(super) struct ModuleRoots {
     pub(super) roots: Vec<u32>,
     pub(super) static_count: usize,
-    pub(super) replayed_count: usize,
+    pub(super) replayed: Vec<super::callbacks::CallbackRoot>,
     pub(super) prof_count: usize,
 }
 
@@ -575,12 +526,11 @@ pub(super) unsafe fn collect_module_roots(
     let mut roots = discover_pe_roots(base, size, 0);
     let static_count = roots.len();
     let replayed = super::callbacks::load_replayed_callback_roots(name, base, size);
-    let replayed_count = replayed.len();
     let prof_rvas = read_profile(name, image_hash);
     let prof_count = prof_rvas.len();
     if !replayed.is_empty() || !prof_rvas.is_empty() {
         let text = super::format::exec_sections(base, size);
-        roots.extend(replayed.into_iter().map(|c| c.rva));
+        roots.extend(replayed.iter().map(|c| c.rva));
         for rva in prof_rvas {
             let ip = base as u64 + rva as u64;
             if (rva as usize) < size
@@ -598,7 +548,7 @@ pub(super) unsafe fn collect_module_roots(
     ModuleRoots {
         roots,
         static_count,
-        replayed_count,
+        replayed,
         prof_count,
     }
 }
@@ -629,8 +579,8 @@ pub fn aot_prewarm_all_mapped(max_roots_per_module: usize) -> Vec<AotPrewarmRepo
     }
     let _guard = PrewarmGuard(PREWARMING.swap(true, Ordering::AcqRel));
 
-    let mapped: Vec<(String, usize, usize)> = match MAPPED.lock() {
-        Ok(v) => v.iter().map(|m| (m.name.clone(), m.base, m.size)).collect(),
+    let mapped: Vec<_> = match MAPPED.lock() {
+        Ok(v) => v.iter().map(|m| (m.name.clone(), m.base, m.size, m.fingerprint)).collect(),
         Err(_) => return Vec::new(),
     };
     if mapped.is_empty() {
@@ -642,7 +592,8 @@ pub fn aot_prewarm_all_mapped(max_roots_per_module: usize) -> Vec<AotPrewarmRepo
     let mut pool = WorkerCaches::new();
     let mut reports = Vec::with_capacity(mapped.len());
 
-    for (name, base, size) in mapped {
+    let report_replay = super::env_u32_any(&["PORT_AOT_REPLAY_REPORT"], 0) != 0;
+    for (name, base, size, fingerprint) in mapped {
         if let Err(reason) = unsafe { super::format::validate_mapped_pe32_plus(base, size) } {
             log::warn!("emu aot: prewarm {name}: skipping non-PE32+ module ({reason})");
             reports.push(AotPrewarmReport {
@@ -673,7 +624,7 @@ pub fn aot_prewarm_all_mapped(max_roots_per_module: usize) -> Vec<AotPrewarmRepo
         let key = unsafe { module_key(base, size) };
         let mr = unsafe { collect_module_roots(&name, base, size, &key.image_hash, max_roots_per_module) };
         let roots = mr.roots;
-        let replayed_count = mr.replayed_count;
+        let replayed_count = mr.replayed.len();
         let prof_count = mr.prof_count;
         if roots.is_empty() {
             log::info!("emu aot: prewarm {name}: no executable code roots found; skipped");
@@ -743,10 +694,29 @@ pub fn aot_prewarm_all_mapped(max_roots_per_module: usize) -> Vec<AotPrewarmRepo
             });
             continue;
         }
+        if jit::aot_opt_enabled() {
+            log::info!(
+                "emu aot: prewarm {name}: {} regions, {} joined edges, {} constants folded, {} dead operations removed, {} branches resolved, {} additional adjacent targets, {} conditional joins",
+                img.opt.regions, img.opt.joins, img.opt.folded, img.opt.removed, img.opt.branches,
+                img.scheduled_edges, img.opt.decisions,
+            );
+        }
         let path = cache_file(&name, &key);
         match write_atomic(&path, &encode(&name, &key, &img, 0)) {
             Ok(()) => {
                 let evicted = delete_other_keys(&cache_dir(), &name, &path);
+                if report_replay && replayed_count != 0 {
+                    if let Some(fp) = fingerprint {
+                        // The caller can compare the complete typed input set to
+                        // actual entry points, even after discovery or code limits.
+                        let out = cache_dir().join("replayed");
+                        if let Err(e) = super::callbacks::write_replay_report(
+                            &out, &name, &fp, base, &mr.replayed, &img,
+                        ) {
+                            log::warn!("emu aot: prewarm {name}: replay report failed: {e}");
+                        }
+                    }
+                }
                 if emit_pcmap && !block_spans.is_empty() {
                     match super::pc_map::write_pcmap_sidecar(&cache_dir(), &name, &key, block_spans)
                     {
@@ -859,7 +829,7 @@ pub(super) unsafe fn build_all(pending: &[(String, usize, usize)], sel: &[String
                 img.blocks.len(),
                 mr.roots.len(),
                 mr.static_count,
-                mr.replayed_count,
+                mr.replayed.len(),
                 mr.prof_count,
                 ips.len(),
                 cl.jt_tables,
@@ -897,7 +867,14 @@ pub(in crate::emu) struct VerifyAotBatch {
 }
 
 impl VerifyAotBatch {
+    #[cfg(test)]
     pub(in crate::emu) unsafe fn build(ips: &[u64], threads: usize) -> Option<Self> {
+        Self::build_for_text(ips, threads, &[])
+    }
+
+    pub(in crate::emu) unsafe fn build_for_text(
+        ips: &[u64], threads: usize, text: &[(usize, usize)],
+    ) -> Option<Self> {
         if ips.is_empty() || !jit_writable() {
             return None;
         }
@@ -905,11 +882,17 @@ impl VerifyAotBatch {
         sorted.sort_unstable();
         sorted.dedup();
         let mut pool = WorkerCaches::new();
+        pool.text.extend_from_slice(text);
         let build_threads = if sorted.len() >= PARALLEL_MIN_BLOCKS {
             threads.max(1)
         } else {
             1
         };
+        if !text.is_empty() {
+            for cache in pool.ensure(build_threads.min(sorted.len())) {
+                cache.verify_text = Some(text.into());
+            }
+        }
         let img = build_image_with_threads(&mut pool, &sorted, BUILD_VBASE, build_threads)?;
         let banks_snap: Vec<(usize, usize)> = img
             .stub_banks()
@@ -977,6 +960,24 @@ impl VerifyAotBatch {
     #[inline]
     pub(in crate::emu) fn block_entry(&self, ip: u64) -> Option<(usize, usize)> {
         self.blocks.get(&ip).map(|&(enter, code, _)| (enter, code))
+    }
+
+    #[inline]
+    pub(in crate::emu) fn guest_count(&self, ip: u64) -> Option<usize> {
+        self.blocks.get(&ip).map(|&(_, _, i)| self.img.blocks[i].guest as usize)
+    }
+
+    #[cfg(test)]
+    pub(in crate::emu) fn hot_words(&self, ip: u64) -> &[u32] {
+        let (_, _, i) = self.blocks[&ip];
+        self.img.hot_words_of(&self.img.blocks[i])
+    }
+
+    #[inline]
+    pub(in crate::emu) fn has_conditional_tail(&self, ip: u64) -> bool {
+        self.blocks.get(&ip).is_some_and(|&(_, _, i)| {
+            self.img.decisions.binary_search(&(i as u32)).is_ok()
+        })
     }
 
     #[inline]

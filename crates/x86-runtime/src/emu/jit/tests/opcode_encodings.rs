@@ -47,6 +47,8 @@ impl Cases {
         vector_cases::register(&mut cases);
         extension_cases::register(&mut cases);
         direct_cases::register(&mut cases);
+        // Append new forms to retain stable IDs in the checked-in catalog.
+        core_cases::register_conditional_compare(&mut cases);
         assert!(!cases.words.is_empty(), "empty opcode corpus");
         cases
     }

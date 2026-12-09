@@ -19,9 +19,8 @@
 //!   `abi_gpr`) or leave the straight-line block. Whatever way the successor is entered (linked
 //!   block, budget exit, interpreter, side exit before the write), its ops run in order and
 //!   overwrite `last_bits[i]` before anything reads it.
-//! - The remaining zero `last_bits` stores of one flush are merged (`strh` / `str xzr`); a
-//!   merged store only covers tracked bytes being zeroed anyway and untracked bytes
-//!   (`abi_gpr` never reads them; the translator already leaves them stale).
+//! - Adjacent zero `last_bits` stores in one flush share a halfword store. Only
+//!   write the affected bytes so joining two flushes preserves the rest of Cpu.
 //!
 //! `AW2_JIT_FLAGLAZY=0`: depth-1 liveness, one union flush before the branch, eager PF, one
 //! byte store per register: exactly the jit6 code.
@@ -82,7 +81,7 @@ fn lb_kill_of(op: &FastOp) -> Option<u16> {
 /// Tracked GPRs whose `last_bits` the block at guest `ip` overwrites before anything can
 /// read them (see the notes above); 0 when unknown or `lazy` is off.
 pub(super) unsafe fn succ_lb_kill(bc: *mut BlockCache, ip: u64, lazy: bool) -> u16 {
-    if !lazy || ip == 0 || !can_speculate_code(ip) || resolved_host(bc, ip) || mem::in_jit(to_mapped_addr(ip)) {
+    if !lazy || ip == 0 || !can_speculate_code(&*bc, ip) || resolved_host(bc, ip) || mem::in_jit(to_mapped_addr(ip)) {
         return 0;
     }
     let mut dummy = 0u64;
@@ -103,7 +102,7 @@ pub(super) unsafe fn succ_lb_kill(bc: *mut BlockCache, ip: u64, lazy: bool) -> u
 
 /// `op` neither writes guest GPR `r` nor is anything but a plain integer / memory / control
 /// op (the pending parity byte in `r` survives it).
-fn pf_keeps(op: &FastOp, r: u8) -> bool {
+pub(super) fn pf_keeps(op: &FastOp, r: u8) -> bool {
     use fast::*;
     let w0 = 1u32 << (op.r0 & 15);
     let writes = match op.kind {
@@ -187,14 +186,10 @@ impl Tr<'_> {
         }
         const R0: u16 = 1;
         const R1: u16 = 1 << 1;
-        const R2: u16 = 1 << 2;
         const R8: u16 = 1 << 8;
         const R9: u16 = 1 << 9;
-        // last_bits[2..10]: rdx, (rbx, rsp, rbp, rsi, rdi untracked), r8, r9.
-        if zero & (R2 | R8 | R9) == R2 | R8 | R9 && (OFF_LB + 2) % 8 == 0 {
-            self.a.str(64, ZR, XCPU, OFF_LB + 2);
-            zero &= !(R2 | R8 | R9);
-        }
+        // RDX and R8/R9 are separated by five untracked registers.
+        // Their bytes must not depend on how many edges were folded.
         if zero & (R8 | R9) == R8 | R9 && (OFF_LB + 8) % 2 == 0 {
             self.a.str(16, ZR, XCPU, OFF_LB + 8);
             zero &= !(R8 | R9);

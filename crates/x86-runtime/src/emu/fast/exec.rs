@@ -20,10 +20,18 @@ impl Cpu {
     /// 32-bit writes zero-extend.
     #[inline(always)]
     pub(super) fn rset(&mut self, i: u8, w: u8, val: u64) {
+        self.rset_mode(self.jx.lb_on != 0, i, w, val);
+    }
+
+    /// A validated burst may select the width-tracking mode once on entry.
+    /// No instruction inside that burst may change the host-call metadata mode.
+    #[inline(always)]
+    pub(super) fn rset_mode(&mut self, track: bool, i: u8, w: u8, val: u64) {
+        debug_assert_eq!(track, self.jx.lb_on != 0);
         let i = i as usize & 15;
         let k = (w >> 4) as usize & 7;
         self.gpr[i] = (self.gpr[i] & W_KEEP[k]) | (val & W_MASK[k]);
-        if self.jx.lb_on != 0 {
+        if track {
             self.last_bits[i] = W_LAST[k];
         }
     }
@@ -82,7 +90,7 @@ impl Cpu {
 
     /// Direct `cmp`/`test` flag update for fused `K_CMPJ_*` ops (avoids general 9-way `alu` match).
     #[inline(always)]
-    fn cmp_or_test(&mut self, sub: u8, a: u64, b: u64, w: u32) {
+    pub(in crate::emu) fn cmp_or_test(&mut self, sub: u8, a: u64, b: u64, w: u32) {
         if sub == A_CMP {
             let _ = self.update_flags_sub(a, b, w);
         } else {
@@ -91,7 +99,7 @@ impl Cpu {
     }
 
     #[inline(always)]
-    pub(super) fn eval_cc_u8(&self, cc: u8) -> bool {
+    pub(in crate::emu) fn eval_cc_u8(&self, cc: u8) -> bool {
         match cc & 0x3F {
             1 => self.of,
             2 => !self.of,
@@ -111,6 +119,20 @@ impl Cpu {
             16 => !self.zf && (self.sf == self.of),
             _ => false,
         }
+    }
+
+    /// The decoder has already proved the second half of a fused pair is
+    /// a conditional branch. Do not redispatch it through all FastOps.
+    #[inline(always)]
+    pub(in crate::emu) fn fast_jcc(&mut self, op: &FastOp) -> Fx {
+        debug_assert_eq!(op.kind, K_JCC);
+        if self.eval_cc_u8(op.x) {
+            if op.len > 2 {
+                return Fx::JccNear(op.imm);
+            }
+            self.rip = op.imm;
+        }
+        Fx::Done
     }
 
     /// ALU op with the generic handlers' flag semantics; returns the value to write
@@ -295,7 +317,7 @@ impl Cpu {
 }
 
 #[inline(always)]
-pub(super) fn sext(v: u64, sw: u8) -> u64 {
+pub(in crate::emu) fn sext(v: u64, sw: u8) -> u64 {
     match sw {
         8 => v as i8 as i64 as u64,
         16 => v as i16 as i64 as u64,
@@ -493,7 +515,7 @@ fn vfp(sub: u8, a: u128, b: u128, imm: u8, mxcsr: u32) -> u128 {
 /// Run fast ops of one decoded block starting at `op` (a non-generic op; `cpu.rip` already
 /// holds its next IP) until one leaves straight-line flow, the next slot is generic or not
 /// sequential, the block ends (`left` = slots after `op`), or `budget` ops have run.
-/// Fused `cmp/test + jcc` pairs execute both slots. Returns the last op's effect, the number
+/// Fused `cmp/test + jcc` pairs still use two budget slots. Returns the last op's effect, the number
 /// of ops executed (>= 1) and the last op executed.
 ///
 /// Kept out of line and small so the loop state stays in registers (the giant
@@ -518,6 +540,10 @@ pub(in crate::emu) unsafe fn run_chain(cpu: &mut Cpu, mut op: *const FastOp, mut
                 return (Fx::Done, n, op);
             }
             Fx::FuseJcc => {
+                if n >= budget {
+                    // The compare set the flags. RIP already points to Jcc.
+                    return (Fx::Done, n, op);
+                }
                 // `fuse` guarantees the next slot of this block is the paired `K_JCC`.
                 // Evaluate the branch inline without a recursive `exec` call; when not taken,
                 // keep executing straight through the rest of the block!
@@ -673,15 +699,7 @@ pub(in crate::emu) unsafe fn exec(cpu: &mut Cpu, op: &FastOp) -> Fx {
             cpu.gpr[4] = rsp.wrapping_add(8 + op.imm);
             cpu.rip = ret_addr;
         }
-        K_JCC => {
-            if cpu.eval_cc_u8(op.x) {
-                if op.len <= 2 {
-                    cpu.rip = op.imm;
-                } else {
-                    return Fx::JccNear(op.imm);
-                }
-            }
-        }
+        K_JCC => return cpu.fast_jcc(op),
         K_JMP => return Fx::Jmp(op.imm),
         K_CALL => return Fx::Call(op.imm),
         K_CALL_R => return Fx::Call(cpu.gpr[op.r0 as usize & 15]),

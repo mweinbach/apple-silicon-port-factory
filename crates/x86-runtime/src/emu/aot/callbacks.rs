@@ -1669,6 +1669,37 @@ fn format_callback_tsv(
     s
 }
 
+/// Publish only replayed entries with a standalone block in the completed
+/// offline image. A region containing an RVA cannot serve as its entry point.
+/// The output uses the callback format in a separate, write-only directory.
+pub(super) fn write_replay_report(
+    dir: &Path,
+    name: &str,
+    fp: &ImageFingerprint,
+    base: usize,
+    replayed: &[CallbackRoot],
+    image: &super::format::Image,
+) -> std::io::Result<()> {
+    if !image.blocks_sorted || Path::new(name).file_name() != Some(name.as_ref()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "expected a module basename and guest-ordered block records",
+        ));
+    }
+    let emitted = replayed
+        .iter()
+        .copied()
+        .filter(|root| {
+            let Some(ip) = (base as u64).checked_add(u64::from(root.rva)) else {
+                return false;
+            };
+            image.blocks.binary_search_by_key(&ip, |block| block.ip).is_ok()
+        })
+        .collect();
+    let data = format_callback_tsv(name, fp, &emitted);
+    write_atomic(&callback_file_in(dir, name, fp), data.as_bytes())
+}
+
 /// Flush all runtime-discovered callback RVAs to `<cache>/callbacks/<module>-<fp>.tsv`,
 /// merging with any existing entries for the same fingerprint and pruning stale fingerprints.
 pub fn flush_runtime_callbacks() {

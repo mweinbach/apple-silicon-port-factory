@@ -215,6 +215,8 @@ pub(super) struct AtomicCold {
     pub(super) back: usize,
     pub(super) sub: u8,
     pub(super) wb: u32,
+    /// LSE source, still live at the split before either path writes the result.
+    pub(super) src: u32,
 }
 
 pub(super) struct SideExit {
@@ -347,6 +349,7 @@ pub struct NativeInsnSpan {
 }
 
 pub(super) struct Tr<'a> {
+    pub(super) opt: u8,
     pub(super) a: Asm,
     pub(super) ops: &'a [FastOp],
     /// `live[k]`: flags live before op `k`; `live[ops.len()]` = live-out.
@@ -421,6 +424,8 @@ pub(super) struct Tr<'a> {
     /// Deferred cold call to `reload_xmm` when `xpin` is active and this block executes vector/XMM
     /// instructions while `XBUD` bit 2 (`xmm_spilled`) may be 1: `Some((tbnz_site, resume_pos))`.
     pub(super) xmm_reload_cold: Option<(usize, usize)>,
+    /// First integer host call after vector work. Later calls fall through.
+    pub(super) plain_spill_cold: Option<(usize, usize)>,
     /// Deferred cold calls to `clear_ymm_hi`: `(tbnz_site, resume_pos, (zmm_mask << 16) | ymm_mask)`.
     pub(super) ymm_colds: Vec<(usize, usize, u32)>,
     /// (branch to fallback, resume after counter sample, ordered read).
@@ -453,6 +458,8 @@ pub(super) struct Tr<'a> {
     pub(super) term_live_out: u8,
     /// Whether this block decremented `XBUD` at entry (`PORT_JIT_BUDGET_LIGHT`).
     pub(super) bud_dec: bool,
+    /// Guest instructions charged by this block under the active budget policy.
+    pub(super) budget_len: usize,
     /// `PORT_JIT_FAST_NAN`: native IEEE-754 ARM64 FP without per-op x86 NaN checks.
     pub(super) fast_nan: bool,
     /// `PORT_JIT_LAST_BITS`: maintain `Cpu::last_bits` for `DF_GAME_REPL` hooks.
@@ -643,6 +650,23 @@ pub(super) fn op_flags(op: &FastOp) -> (u8, u8) {
     }
 }
 
+const N: u32 = u32::MAX;
+const SUBMAP: [u32; 17] = [N, VS, VC, LO, HS, EQ, NE, LS, HI, MI, PL, N, N, LT, GE, LE, GT];
+
+/// A direct, non-parity condition after a guest comparison or logic op.
+pub(super) fn compare_condition(logic: bool, cc: u8) -> Cond {
+    debug_assert!(matches!(cc, 1..=10 | 13..=16));
+    match (logic, cc) {
+        (true, 1 | 3) => Cond::Const(false),
+        (true, 2 | 4) => Cond::Const(true),
+        (true, 7) => Cond::Host(EQ),
+        (true, 8) => Cond::Host(NE),
+        (true, 13) => Cond::Host(MI),
+        (true, 14) => Cond::Host(PL),
+        _ => Cond::Host(SUBMAP[cc as usize]),
+    }
+}
+
 impl Tr<'_> {
     /// Map one emitted stub to the hot instruction that branches to it. Shared
     /// trampolines have no single guest owner.
@@ -675,6 +699,29 @@ impl Tr<'_> {
     /// Translate the block; returns the number of words on the main path (entry through the
     /// terminator, before the out-of-line code).
     pub(super) fn translate(&mut self, term: Term, live_out: u8) -> usize {
+        self.translate_with_guards(term, live_out, None)
+    }
+
+    /// CCMP executes the second comparison on fallthrough and selects
+    /// the first branch's result on the short path. The final Jcc then
+    /// consumes the only flags that can be observed on either path.
+    fn decision(&mut self, d: region::Decision) {
+        let cmp = self.ops[d.slot + 1];
+        let cc = self.ops[d.slot + 2].x & 63;
+        debug_assert!(!self.bud_dec && self.term_live_out == 0);
+        debug_assert_eq!(self.live[d.slot + 1], 0);
+        debug_assert_eq!(self.fs.host & self.live[d.slot], self.live[d.slot]);
+        self.flush_lb_edge(d.kill);
+        let rhs = d.immediate.unwrap_or_else(|| g(cmp.r1));
+        self.a.ccmp(cmp.w == 64, g(cmp.r0), rhs, d.immediate.is_some(), d.nzcv, d.condition);
+        self.fs = FlagState { src: Src::Sub, host: cc_reads(cc), mem: 0 };
+        self.pf = PF_NONE;
+        self.skip = 1;
+    }
+
+    pub(super) fn translate_with_guards(&mut self, term: Term, live_out: u8, guards: Option<&region::GuardPlan>) -> usize {
+        let starts = guards.map_or(0, |g| g.starts);
+        let decision = guards.and_then(|g| g.decision);
         let n = self.ops.len();
         self.live[n] = live_out;
         self.term_live_out = live_out;
@@ -684,7 +731,7 @@ impl Tr<'_> {
             if k == n - 1 && matches!(term, Term::JccPair { .. }) {
                 r |= FZ | FP;
             }
-            self.live[k] = (self.live[k + 1] & !kl) | r;
+            self.live[k] = (self.live[k + 1] & !kl) | r | guards.map_or(0, |g| g.flags[k]);
         }
         // Entry: budget check (`XBUD = (budget << 3) | (xmm_spilled << 2) | (zmm_dirty << 1) | any_upper_dirty`, so subtract `8 * n`).
         let bud_be = budget_backedge_enabled();
@@ -695,7 +742,7 @@ impl Tr<'_> {
             && !(bud_be && self.term_tests_budget(&term));
         self.zero_branch = None;
         if bud_dec {
-            self.a.addsub_ri(true, true, false, XBUD, XBUD, (8 * n) as u32, false);
+            self.a.addsub_ri(true, true, false, XBUD, XBUD, (8 * self.budget_len) as u32, false);
         }
         let bfix = (!bud_be).then(|| self.a.tbnz(XBUD, 63));
 
@@ -725,7 +772,7 @@ impl Tr<'_> {
         if self.xon {
             self.compute_xmm_hi_live(body);
         }
-        self.plan_groups();
+        self.plan_groups(starts);
         let record_pc = self.pc_map.is_some();
         if let Some(m) = self.pc_map.as_mut() {
             if self.a.pos > 0 {
@@ -742,6 +789,12 @@ impl Tr<'_> {
             }
         }
         for k in 0..body {
+            if starts & (1 << k) != 0 {
+                // Preserve the original successor's stack checks and TSO
+                // classification, even if the predecessor copied RSP.
+                self.rsp_alias = 1 << 4;
+                self.rsp_al = false;
+            }
             if self.skip != 0 {
                 // Translated together with the previous op (push/pop or stack mov pair).
                 self.skip -= 1;
@@ -750,7 +803,19 @@ impl Tr<'_> {
                 if self.pf != PF_NONE {
                     self.pf_before_op(k);
                 }
-                self.op(k);
+                if let Some(d) = decision.filter(|d| d.slot == k) {
+                    self.decision(d);
+                } else {
+                    self.op(k);
+                }
+                if (starts >> 1) & (1 << k) != 0 {
+                    // Usually empty. Only values a later guard could observe
+                    // and a subsequent instruction would clobber need saving.
+                    let publish = self.live[k] & !self.live[k + 1];
+                    if publish != 0 {
+                        self.flush_flags(publish);
+                    }
+                }
                 if let Some(m) = self.pc_map.as_mut() {
                     let op_end = self.a.pos;
                     if op_end > op_start {
@@ -873,6 +938,16 @@ impl Tr<'_> {
                 push_cold_span(&mut self.pc_map, self.ops, NativeSpanKind::ColdPath, c0, self.a.pos, 0, 1);
             }
         }
+        if let Some((fix, back)) = self.plain_spill_cold.take() {
+            let c0 = self.a.pos;
+            self.a.bind(fix);
+            self.a.bl_to(self.spill_xmm);
+            let resume = self.a.b();
+            self.a.patch(resume, back);
+            if record_pc {
+                push_cold_span(&mut self.pc_map, self.ops, NativeSpanKind::ColdPath, c0, self.a.pos, n - 1, 0);
+            }
+        }
         if let Some((fix, back)) = self.xmm_reload_cold.take() {
             let c0 = self.a.pos;
             self.a.bind(fix);
@@ -949,12 +1024,18 @@ impl Tr<'_> {
             self.pf = se.pf;
             let need = self.live[se.k];
             self.flush_flags(need);
-            self.flush_lb();
+            // A cloned memory operation can exit before an overwrite that justified
+            // deferring a width store at an original forward edge.
+            self.flush_lb_edge(guards.map_or(0, |g| g.defer[se.k]));
             self.xstore(se.xd);
             self.flush_ymm_dirty_mask(se.ymm_dirty_pending);
             self.flush_x87_top_for_exit(se.x87_top_known, se.x87_top_dirty, se.x87_sw_top_dirty);
             if self.bud_dec {
-                self.a.addsub_ri(true, false, false, XBUD, XBUD, (8 * (n - se.k)) as u32, false);
+                // Light accounting only debited the last block of a joined
+                // region. A guard in a forward predecessor refunds that entire
+                // debit, never the uncharged slots between it and the tail.
+                let refund = (n - se.k).min(self.budget_len);
+                self.a.addsub_ri(true, false, false, XBUD, XBUD, (8 * refund) as u32, false);
             }
             self.exit_side(self.ops[se.k].ip);
             (self.fs, self.lb, self.pf) = saved;
@@ -1074,6 +1155,22 @@ impl Tr<'_> {
         }
     }
 
+    fn load_ic_slot(&mut self, dst: u32, idx: u32) {
+        debug_assert!((idx as usize) < super::cache::IC_SETS);
+        self.a.ldr(64, dst, XCPU, OFF_IC_TABLE);
+        if idx == 0 {
+            return;
+        }
+        if self.opt & OPT_IC != 0 {
+            // AlignedIc has 16 zero low address bits. MOVK installs the
+            // 32-byte set offset in one instruction, preserving the high bits.
+            self.a.movk(true, dst, idx << 5, 0);
+        } else {
+            self.a.movz(true, XS, idx, 0);
+            self.a.addsub_rr(true, false, false, dst, dst, XS, 5);
+        }
+    }
+
     /// Indirect guest call (`T0` = dynamic target, `fall` = return address) with a per-site
     /// 2-way polymorphic inline cache backed by `Cpu::jx.ic_table` (W^X & shifted-base safe).
     /// Way 0 is checked inline in the hot path (with same-cache-line `plain_call_ic` dispatch so
@@ -1085,11 +1182,7 @@ impl Tr<'_> {
         }
         self.mov_lit(T3, fall);
         let idx = super::cache::ic_slot_idx(op_ip);
-        self.a.ldr(64, XA, XCPU, OFF_IC_TABLE);
-        if idx != 0 {
-            self.a.movz(true, XS, idx, 0);
-            self.a.addsub_rr(true, false, false, XA, XA, XS, 5);
-        }
+        self.load_ic_slot(XA, idx);
         // Load `ip0` into `T2` and `code0` directly into `T1` (the input register expected by
         // `plain_call_ic`), eliminating `mov T1, T2` on cached plain/fast hits.
         self.a.ldp_x(T2, T1, XA, 0);
@@ -1182,11 +1275,7 @@ impl Tr<'_> {
         rip_bud_light: bool,
     ) {
         let idx = super::cache::ic_slot_idx(op_ip);
-        self.a.ldr(64, XA, XCPU, OFF_IC_TABLE);
-        if idx != 0 {
-            self.a.movz(true, XS, idx, 0);
-            self.a.addsub_rr(true, false, false, XA, XA, XS, 5);
-        }
+        self.load_ic_slot(XA, idx);
         // Load `ip0` into `T2` and `code0` directly into `T1` (`plain_jmp_ic`'s input register).
         self.a.ldp_x(T2, T1, XA, 0);
         self.a.addsub_rr(true, true, true, ZR, T2, T0, 0); // cmp x2, x0
@@ -1291,11 +1380,7 @@ impl Tr<'_> {
                 }
                 IcCold::RetRasMiss { miss_fix, slot_idx } => {
                     self.a.bind(miss_fix);
-                    self.a.ldr(64, T4, XCPU, OFF_IC_TABLE);
-                    if slot_idx != 0 {
-                        self.a.movz(true, XS, slot_idx, 0);
-                        self.a.addsub_rr(true, false, false, T4, T4, XS, 5);
-                    }
+                    self.load_ic_slot(T4, slot_idx);
                     self.a.b_to(self.ras_miss_ic);
                 }
             }
@@ -1684,7 +1769,10 @@ impl Tr<'_> {
             K_PINSR | K_PEXTR | K_VBROADCAST | K_PMOVX | K_VCVT_PD | K_VCVT_PH => {
                 (op.x & 0x20) == 0
             }
-            K_YMM_LANE => (op.x & 0x1F) == 5 || (op.x & 0x20) == 0,
+            // Lane ops store the memory discriminator in w, unlike the
+            // families above. A memory extract has no vector destination,
+            // and all memory forms end the non-faulting prefix.
+            K_YMM_LANE => (op.x & 0x3F) == 5 || op.w == 0,
             _ => false,
         }
     }
@@ -1850,10 +1938,44 @@ impl Tr<'_> {
         // AAPCS64 designates `v16..v31` as caller-saved; even integer-only `DF_PLAIN` builtins
         // (e.g. NEON `memcpy`/`memset` or LLVM auto-vectorized Rust) can clobber `v16..v31`,
         // so pinned XMM registers must always be spilled before `blr` and reloaded afterward.
+        let compact = self.opt & OPT_PLAIN != 0;
         if self.xpin {
-            self.a.bl_to(self.spill_xmm);
+            // Fall through when the previous plain call already spilled XMM.
+            // Blocks using vectors reload on entry, so they always need a spill.
+            if compact && !needs_xmm && self.xmm_reload_cold.is_none() && self.plain_spill_cold.is_none() {
+                let fix = self.a.tbz(XBUD, 2);
+                self.plain_spill_cold = Some((fix, self.a.pos));
+            } else {
+                self.a.bl_to(self.spill_xmm);
+            }
         }
-        if self.ras_miss != 0 {
+        // Preserve x7 before marshalling the eighth argument, and restore it
+        // independently of the XCPU load. Like the shared indirect-call stub,
+        // this is valid only for a non-reentrant plain leaf. The final 8 bytes
+        // of the 16-byte aligned frame are reserved for the guest FPCR.
+        let save_ras = self.ras_miss != 0;
+        // An unconditional plain call replaces RAX. Borrow its callee-saved
+        // host register for XCPU and preserve only the other eight registers.
+        // A guarded call can bail out and still needs the original RAX.
+        let borrow_rax = compact && save_ras && bail.is_none() && !needs_xmm;
+        if compact {
+            self.mov_host_lit(XA, h, hva, bail.is_some(), src);
+            if borrow_rax {
+                self.a.mov_rr(true, g(0), XCPU);
+                self.a.stp_pre(XRAS, XBUD, 31, -64);
+                self.a.stp_x(9, 10, 31, 16);
+                self.a.stp_x(11, 12, 31, 32);
+                self.a.stp_x(13, 14, 31, 48);
+            } else {
+                self.a.stp_pre(14, XCPU, 31, -80);
+                self.a.stp_x(XBUD, 9, 31, 16);
+                self.a.stp_x(10, 11, 31, 32);
+                self.a.stp_x(12, 13, 31, 48);
+                if save_ras {
+                    self.a.str(64, XRAS, 31, 64);
+                }
+            }
+        } else if save_ras {
             self.a.str(64, XRAS, XCPU, OFF_RAS);
         }
         // `DF_PLAIN` builtins are real Win32/CRT `extern "win64"` functions (never `DF_GAME_REPL`),
@@ -1865,29 +1987,53 @@ impl Tr<'_> {
         self.a.ldp_x(6, 7, g(4), 0x30);
         // q0..q3 = xmm0..3 only when the callee takes/returns float values (`inline_variant`).
         if needs_xmm {
-            for q in 0..4 {
-                self.a.ldr(128, q, XCPU, OFF_XMM + 16 * q);
+            if compact {
+                self.a.ldp_q(0, 1, XCPU, OFF_XMM as i32);
+                self.a.ldp_q(2, 3, XCPU, (OFF_XMM + 32) as i32);
+            } else {
+                for q in 0..4 {
+                    self.a.ldr(128, q, XCPU, OFF_XMM + 16 * q);
+                }
             }
         }
-        // Save the caller-saved pinned registers (r10..r15, Cpu pointer, budget) and guest FPCR.
-        self.a.addsub_ri(true, true, false, 31, 31, 80, false); // sub sp, sp, #80
-        self.a.stp_x(8, 9, 31, 0);
-        self.a.stp_x(10, 11, 31, 16);
-        self.a.stp_x(12, 13, 31, 32);
-        self.a.stp_x(14, 15, 31, 48);
-        self.mov_host_lit(XA, h, hva, bail.is_some(), src);
+        if !compact {
+            self.a.addsub_ri(true, true, false, 31, 31, 80, false);
+            self.a.stp_x(8, 9, 31, 0);
+            self.a.stp_x(10, 11, 31, 16);
+            self.a.stp_x(12, 13, 31, 32);
+            self.a.stp_x(14, 15, 31, 48);
+            self.mov_host_lit(XA, h, hva, bail.is_some(), src);
+        }
         if needs_xmm {
-            self.a.call_with_host_fpcr(64);
+            self.a.call_with_host_fpcr(if compact { 72 } else { 64 });
         } else {
             self.a.blr(XA);
         }
-        self.a.ldp_x(8, 9, 31, 0);
-        self.a.ldp_x(10, 11, 31, 16);
-        self.a.ldp_x(12, 13, 31, 32);
-        self.a.ldp_x(14, 15, 31, 48);
-        self.a.addsub_ri(true, false, false, 31, 31, 80, false); // add sp, sp, #80
-        if self.ras_miss != 0 {
-            self.a.ldr(64, XRAS, XCPU, OFF_RAS);
+        if borrow_rax {
+            self.a.mov_rr(true, XCPU, g(0));
+            self.a.ldp_x(9, 10, 31, 16);
+            self.a.ldp_x(11, 12, 31, 32);
+            self.a.ldp_x(13, 14, 31, 48);
+            self.a.ldp_post(XRAS, XBUD, 31, 64);
+        } else if compact {
+            // Start the budget load early. It feeds the following block and
+            // the next spill decision on successive calls.
+            self.a.ldp_x(XBUD, 9, 31, 16);
+            if save_ras {
+                self.a.ldr(64, XRAS, 31, 64);
+            }
+            self.a.ldp_x(10, 11, 31, 32);
+            self.a.ldp_x(12, 13, 31, 48);
+            self.a.ldp_post(14, XCPU, 31, 80);
+        } else {
+            self.a.ldp_x(8, 9, 31, 0);
+            self.a.ldp_x(10, 11, 31, 16);
+            self.a.ldp_x(12, 13, 31, 32);
+            self.a.ldp_x(14, 15, 31, 48);
+            self.a.addsub_ri(true, false, false, 31, 31, 80, false);
+            if save_ras {
+                self.a.ldr(64, XRAS, XCPU, OFF_RAS);
+            }
         }
         if let Some((target, fall)) = bail {
             let ok = self.a.cbnz(true, 0);
@@ -2504,7 +2650,7 @@ impl Tr<'_> {
     /// `Lead` (first access, range-checks the lowest address) and `Member`s.
     /// Only ops whose first range-checked access is unconditional and is their own memory
     /// operand take part (the lead's check must dominate every member).
-    pub(super) fn plan_groups(&mut self) {
+    fn plan_groups(&mut self, starts: u32) {
         use fast::*;
         if memchk_mask() & 4 == 0 {
             return;
@@ -2514,6 +2660,13 @@ impl Tr<'_> {
         let mut acc_n = 0usize;
         let mut ver = [0u16; 16];
         for k in 0..self.ops.len() {
+            if starts & (1 << k) != 0 {
+                // A later displacement must never pull the successor's
+                // fault check in front of a predecessor's memory effects.
+                for v in &mut ver {
+                    *v += 1;
+                }
+            }
             let op = self.ops[k];
             let kind_ok = if k < self.body {
                 matches!(
@@ -3381,24 +3534,13 @@ impl Tr<'_> {
             }
         }
         if need & FP == 0 && need & !self.fs.host == 0 {
-            const N: u32 = u32::MAX;
-            const SUBMAP: [u32; 17] = [N, VS, VC, LO, HS, EQ, NE, LS, HI, MI, PL, N, N, LT, GE, LE, GT];
             let m = match self.fs.src {
                 Src::None | Src::Fcmp => None,
-                Src::Sub => Some(Cond::Host(SUBMAP[cc as usize])),
+                Src::Sub | Src::Logic => Some(compare_condition(self.fs.src == Src::Logic, cc)),
                 Src::Add => match cc {
                     3 => Some(Cond::Host(HS)),
                     4 => Some(Cond::Host(LO)),
                     7 | 8 => None,
-                    _ => Some(Cond::Host(SUBMAP[cc as usize])),
-                },
-                Src::Logic => match cc {
-                    1 | 3 => Some(Cond::Const(false)),
-                    2 | 4 => Some(Cond::Const(true)),
-                    7 => Some(Cond::Host(EQ)),
-                    8 => Some(Cond::Host(NE)),
-                    13 => Some(Cond::Host(MI)),
-                    14 => Some(Cond::Host(PL)),
                     _ => Some(Cond::Host(SUBMAP[cc as usize])),
                 },
                 Src::IncDec => match cc {

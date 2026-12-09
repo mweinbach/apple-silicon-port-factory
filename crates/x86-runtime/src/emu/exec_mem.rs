@@ -216,6 +216,9 @@ pub const STATIC_AOT_DESC_VERSION: u32 = 5;
 pub const STATIC_AOT_MOD_HAS_RAS: u32 = 1 << 0;
 pub const STATIC_AOT_MOD_HAS_XMM_PIN: u32 = 1 << 1;
 pub const STATIC_AOT_MOD_HAS_AOT_PROBE: u32 = 1 << 2;
+/// Entries imply their own route expectations. Additional (VA, host)
+/// checks follow the entries in the same immutable section.
+pub const STATIC_AOT_MOD_HAS_ROUTE_CHECKS: u32 = 1 << 3;
 
 /// One block entry inside a statically linked, signed ARM64 AOT module.
 #[repr(C)]
@@ -256,6 +259,7 @@ pub struct StaticAotModuleDesc {
     /// Bitmask of `STATIC_AOT_MOD_HAS_*`.
     pub flags: u32,
     pub entry_count: u32,
+    /// Number of additional 12-byte checks when HAS_ROUTE_CHECKS is set.
     pub _pad: u32,
     pub entries: *const StaticAotEntry,
     pub module_name: *const c_char,
@@ -296,7 +300,9 @@ struct RegisteredStaticModule {
     name_lower: String,
     compiled_image_base: u64,
     image_size: u64,
-    image_hash: [u64; 2],
+    // Hand-registered entry lists have no descriptor. Even an all-zero
+    // hash on a signed descriptor still requires identity verification.
+    image_hash: Option<[u64; 2]>,
     knobs: u64,
     code_base: usize,
     code_len: u32,
@@ -304,6 +310,8 @@ struct RegisteredStaticModule {
     lookup_rip_off: u32,
     flags: u32,
     entries: StaticEntries,
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+    extra_routes: Arc<[(u64, bool)]>,
 }
 
 #[derive(Clone, Debug)]
@@ -316,6 +324,8 @@ struct BoundStaticModule {
     lookup_rip_addr: usize,
     has_ras: bool,
     entries: StaticEntries,
+    #[cfg(target_arch = "aarch64")]
+    routes: Option<super::aot::StaticRouteChecks>,
 }
 
 /// Immutable snapshot published on every static AOT bind/unbind.
@@ -346,7 +356,27 @@ struct PublishedStatic {
 unsafe impl Send for PublishedStatic {}
 
 static STATIC_REGISTERED: RwLock<Vec<RegisteredStaticModule>> = RwLock::new(Vec::new());
-static STATIC_BOUND: RwLock<Vec<BoundStaticModule>> = RwLock::new(Vec::new());
+struct StaticBindings {
+    modules: Vec<BoundStaticModule>,
+    initial_loader: Option<std::thread::ThreadId>,
+}
+
+impl StaticBindings {
+    fn changed(&mut self) {
+        if self.initial_loader.is_some_and(|id| id == std::thread::current().id()) {
+            return;
+        }
+        // A concurrent loader ends the batch. Publish the verified modules
+        // now so a late LoadLibrary never depends on the boot thread returning.
+        self.initial_loader = None;
+        publish_static_aot_locked(&self.modules);
+    }
+}
+
+static STATIC_BOUND: RwLock<StaticBindings> = RwLock::new(StaticBindings {
+    modules: Vec::new(),
+    initial_loader: None,
+});
 static STATIC_PUBLISHED: Mutex<Option<PublishedStatic>> = Mutex::new(None);
 static RETIRED_STATIC: Mutex<Vec<PublishedStatic>> = Mutex::new(Vec::new());
 /// Flipped to `true` the first time any thread reads `STATIC_PROBE`, `STATIC_SNAP`, or
@@ -361,6 +391,10 @@ static STATIC_PROBE: AtomicUsize = AtomicUsize::new(0);
 static STATIC_SNAP: AtomicPtr<StaticAotSnapshot> = AtomicPtr::new(core::ptr::null_mut());
 /// Monotonic generation bumped (skipping 0) on every static AOT bind/unbind.
 static STATIC_AOT_GEN: AtomicU32 = AtomicU32::new(1);
+/// Zero for no signed modules, usize::MAX for new bindings, or a checked
+/// 32-bit dispatcher generation. The normal execution path never takes a lock.
+#[cfg(target_arch = "aarch64")]
+static STATIC_ROUTES_GEN: AtomicUsize = AtomicUsize::new(0);
 /// Active signed `__TEXT` entry stub `(enter, lookup_rip, has_ras)` for zero-`MAP_JIT` runs.
 static STATIC_ENTER: AtomicUsize = AtomicUsize::new(0);
 static STATIC_LOOKUP_RIP: AtomicUsize = AtomicUsize::new(0);
@@ -425,6 +459,11 @@ pub unsafe extern "C" fn port_static_aot_register_desc(desc: *const StaticAotMod
 
 /// Register a signed static AOT module from its embedded [`StaticAotModuleDesc`].
 /// Returns `true` if accepted.
+///
+/// # Safety
+/// All pointers must describe immutable, process-lifetime storage. For a
+/// descriptor with HAS_ROUTE_CHECKS, the entries and the extra records are
+/// contiguous and immediately precede the NUL-terminated module name.
 pub unsafe fn register_static_aot_desc(desc: &StaticAotModuleDesc) -> bool {
     if desc.magic != STATIC_AOT_DESC_MAGIC || desc.version != STATIC_AOT_DESC_VERSION {
         log::warn!(
@@ -444,9 +483,33 @@ pub unsafe fn register_static_aot_desc(desc: &StaticAotModuleDesc) -> bool {
     let Ok(name) = CStr::from_ptr(desc.module_name).to_str() else {
         return false;
     };
-    let slice: &'static [StaticAotEntry] = core::slice::from_raw_parts(desc.entries, desc.entry_count as usize);
+    let checked = desc.flags & STATIC_AOT_MOD_HAS_ROUTE_CHECKS != 0;
+    let count = desc.entry_count as usize;
+    let records = if checked { desc._pad as usize } else { 0 };
+    if checked && (desc.entries as usize).checked_add((count + records) * 12) != Some(desc.module_name as usize) {
+        log::warn!("exec_mem: ignoring malformed static AOT dispatch table for {name}");
+        return false;
+    }
+    let rows: &'static [StaticAotEntry] = core::slice::from_raw_parts(desc.entries, count + records);
+    let (slice, tail) = rows.split_at(count);
+    let mut extra_routes = Vec::with_capacity(records);
+    for row in tail {
+        let va = u64::from(row.rva) | (u64::from(row.code_offset) << 32);
+        if row.flags > 1 || extra_routes.last().is_some_and(|&(prev, _)| prev >= va) {
+            return false;
+        }
+        extra_routes.push((va, row.flags != 0));
+    }
+    if checked && slice.iter().any(|e| {
+        u64::from(e.rva) >= desc.image_size || e.code_offset >= desc.code_len
+            || e.code_offset & 3 != 0 || e.flags & !STATIC_AOT_FLAG_HOST_CALLABLE != 0
+    }) {
+        return false;
+    }
     let entries = if slice.windows(2).all(|w| w[0].rva < w[1].rva) {
         StaticEntries::Borrowed(slice)
+    } else if checked {
+        return false;
     } else {
         let mut sorted = slice.to_vec();
         sorted.sort_unstable_by_key(|e| e.rva);
@@ -457,7 +520,7 @@ pub unsafe fn register_static_aot_desc(desc: &StaticAotModuleDesc) -> bool {
         name,
         desc.image_base,
         desc.image_size,
-        desc.image_hash,
+        Some(desc.image_hash),
         desc.knobs,
         desc.code_base,
         desc.code_len,
@@ -465,6 +528,7 @@ pub unsafe fn register_static_aot_desc(desc: &StaticAotModuleDesc) -> bool {
         desc.lookup_rip_off,
         desc.flags,
         entries,
+        extra_routes.into(),
     );
     true
 }
@@ -481,7 +545,7 @@ pub fn register_static_aot_module(name: &str, code_base: usize, entries: &[Stati
     let mut sorted = entries.to_vec();
     sorted.sort_unstable_by_key(|e| e.rva);
     sorted.dedup_by_key(|e| e.rva);
-    register_static_aot_internal(name, 0, 0, [0, 0], 0, code_base, 0, 0, 0, 0, StaticEntries::Owned(Arc::from(sorted)));
+    register_static_aot_internal(name, 0, 0, None, 0, code_base, 0, 0, 0, 0, StaticEntries::Owned(Arc::from(sorted)), Arc::from([]));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -489,7 +553,7 @@ fn register_static_aot_internal(
     name: &str,
     compiled_image_base: u64,
     image_size: u64,
-    image_hash: [u64; 2],
+    image_hash: Option<[u64; 2]>,
     knobs: u64,
     code_base: usize,
     code_len: u32,
@@ -497,6 +561,7 @@ fn register_static_aot_internal(
     lookup_rip_off: u32,
     flags: u32,
     entries: StaticEntries,
+    extra_routes: Arc<[(u64, bool)]>,
 ) {
     let name_lower = norm_module_name(name);
     let count = entries.len();
@@ -515,6 +580,7 @@ fn register_static_aot_internal(
         lookup_rip_off,
         flags,
         entries,
+        extra_routes,
     });
     log::info!(
         "exec_mem: registered static AOT module {name_lower} ({count} blocks, code_base={code_base:#x}, compiled_base={compiled_image_base:#x})"
@@ -529,6 +595,72 @@ pub fn static_aot_preferred_base(name: &str) -> Option<usize> {
     reg.iter()
         .find(|m| m.name_lower == name_lower && m.compiled_image_base != 0)
         .map(|m| m.compiled_image_base as usize)
+}
+
+/// Exact address hints for the other images linked alongside this executable.
+/// Reserving an address grants no execution rights. The loader still checks the
+/// mapped PE's base, size and content hash before publishing any entry points.
+pub fn static_aot_dependency_windows(executable: &str) -> Vec<(String, usize, usize)> {
+    let reg = STATIC_REGISTERED.read().unwrap_or_else(|e| e.into_inner());
+    if reg.is_empty() {
+        return Vec::new();
+    }
+    let exe = norm_module_name(executable);
+    let eligible = |m: &RegisteredStaticModule| {
+        m.image_hash.is_some_and(|h| h != [0, 0])
+            && m.compiled_image_base >= 1 << 32
+            && m.image_size != 0
+            && m.image_size <= (1 << 32)
+            && m.compiled_image_base.checked_add(m.image_size).is_some_and(|end| end <= 1 << 47)
+    };
+    if !reg.iter().any(|m| m.name_lower == exe && eligible(m)) || exec_mode() == ExecMode::InterpreterOnly {
+        return Vec::new();
+    }
+    reg.iter()
+        .filter(|m| m.name_lower != exe && eligible(m))
+        .map(|m| (m.name_lower.clone(), m.compiled_image_base as usize, m.image_size as usize))
+        .collect()
+}
+
+/// Publish the first EXE and its import tree in one pass. No guest code
+/// should run inside `load`. Until the batch is published, lookups miss
+/// and the generation is unchanged. Later loads always publish eagerly.
+pub fn with_initial_static_aot<T, E>(load: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+    struct InitialLoad {
+        owner: std::thread::ThreadId,
+        complete: bool,
+    }
+    impl Drop for InitialLoad {
+        fn drop(&mut self) {
+            let mut state = STATIC_BOUND.write().unwrap_or_else(|e| e.into_inner());
+            if state.initial_loader != Some(self.owner) {
+                return;
+            }
+            state.initial_loader = None;
+            if !self.complete {
+                state.modules.clear();
+            } else if !state.modules.is_empty() {
+                publish_static_aot_locked(&state.modules);
+            }
+        }
+    }
+
+    if STATIC_REGISTERED.read().unwrap_or_else(|e| e.into_inner()).len() < 2 {
+        return load();
+    }
+    let mut guard = {
+        let mut state = STATIC_BOUND.write().unwrap_or_else(|e| e.into_inner());
+        if state.initial_loader.is_some() || !state.modules.is_empty() {
+            drop(state);
+            return load();
+        }
+        let owner = std::thread::current().id();
+        state.initial_loader = Some(owner);
+        InitialLoad { owner, complete: false }
+    };
+    let result = load();
+    guard.complete = result.is_ok();
+    result
 }
 
 /// Build an open-addressed probe table (`[shift, mask, (ip, code) * cap]`) directly
@@ -689,39 +821,141 @@ fn publish_static_aot_locked(list: &[BoundStaticModule]) {
 
     let total: usize = list.iter().map(|b| b.entries.len()).sum();
     STATIC_BOUND_BLOCKS.store(total, Ordering::Release);
+    #[cfg(target_arch = "aarch64")]
+    STATIC_ROUTES_GEN.store(
+        if list.iter().any(|m| m.routes.is_some()) { usize::MAX } else { 0 },
+        Ordering::Release,
+    );
     // Generation bump MUST be published last so Acquire readers see the complete snapshot.
     bump_static_aot_gen_locked();
 }
 
-/// Bind any pre-registered static AOT module matching PE image `name` to its live
-/// mapped virtual range `[guest_base, guest_base + guest_size)`.
-/// Returns the number of bound blocks (0 if no static AOT module matches `name` or if
-/// the PE landed at a different base than the static AOT code was compiled for).
+/// Check signed direct links after hook installation, including on a
+/// load-only run. The JIT entry path repeats this on later route changes.
+#[cfg(target_arch = "aarch64")]
+pub fn validate_static_aot_routes() {
+    let _ = static_routes_current(crate::exe::va_gen());
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+pub(super) fn static_routes_current(vg: u32) -> bool {
+    let seen = STATIC_ROUTES_GEN.load(Ordering::Acquire);
+    seen == 0 || seen == vg as usize || recheck_static_routes(vg)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[cold]
+#[inline(never)]
+fn recheck_static_routes(vg: u32) -> bool {
+    let mut state = STATIC_BOUND.write().unwrap_or_else(|e| e.into_inner());
+    if crate::exe::va_gen() != vg {
+        return false;
+    }
+    let seen = STATIC_ROUTES_GEN.load(Ordering::Acquire);
+    if seen == 0 || seen == vg as usize {
+        return true;
+    }
+    let before = state.modules.len();
+    state.modules.retain_mut(|m| {
+        let Some(routes) = &mut m.routes else { return true };
+        let size = (m.guest_end - m.guest_base) as usize;
+        match routes.validate(m.guest_base as usize, size, m.entries.as_slice()) {
+            Ok(()) => true,
+            Err(ip) => {
+                log::warn!(
+                    "exec_mem: dispatch mismatch at {ip:#x} in {}, skipping static AOT for this module",
+                    m.name_lower
+                );
+                false
+            }
+        }
+    });
+    let changed = state.modules.len() != before;
+    if changed {
+        // Never mutate the signed branches. Publish a replacement probe and
+        // invalidate every per-thread cache before re-entering the guest.
+        state.changed();
+    }
+    if crate::exe::va_gen() != vg {
+        return false;
+    }
+    if state.modules.iter().any(|m| m.routes.is_some()) {
+        STATIC_ROUTES_GEN.store(vg as usize, Ordering::Release);
+    }
+    !changed
+}
+
+/// Bind a manually registered entry list. This address-only API cannot
+/// establish the identity of a PE. Signed descriptors bind through the
+/// loader's mapped-image check, which can safely read executable sections.
 pub fn bind_static_aot_module(name: &str, guest_base: usize, guest_size: usize) -> usize {
+    try_bind_static_aot(name, guest_base, guest_size, None)
+}
+
+/// A remap can replace an earlier image at the same address. Retire its
+/// published entries even when the replacement has no usable static object.
+fn retire_static_range(base: u64, end: u64) {
+    // Include queued bindings even when the published block count is zero.
+    let mut state = STATIC_BOUND.write().unwrap_or_else(|e| e.into_inner());
+    let old = state.modules.len();
+    state.modules.retain(|b| b.guest_end <= base || b.guest_base >= end);
+    if old != state.modules.len() {
+        state.changed();
+    }
+}
+
+pub(in crate::emu) fn bind_static_aot_if(
+    name: &str,
+    guest_base: usize,
+    guest_size: usize,
+    matches_hash: impl Fn([u64; 2]) -> bool,
+) -> usize {
+    try_bind_static_aot(name, guest_base, guest_size, Some(&matches_hash))
+}
+
+fn try_bind_static_aot(
+    name: &str,
+    guest_base: usize,
+    guest_size: usize,
+    matches_hash: Option<&dyn Fn([u64; 2]) -> bool>,
+) -> usize {
     if exec_mode() == ExecMode::InterpreterOnly || guest_base == 0 || guest_size == 0 {
         return 0;
     }
-    let name_lower = norm_module_name(name);
-    let matched = {
-        let reg = STATIC_REGISTERED.read().unwrap_or_else(|e| e.into_inner());
-        reg.iter().find(|m| m.name_lower == name_lower).cloned()
+    let Some(end) = guest_base.checked_add(guest_size) else { return 0 };
+    let reject = || {
+        // Only the loader reports an actual remap. A failed manual
+        // address-only lookup must leave an existing binding alone.
+        if matches_hash.is_some() {
+            retire_static_range(guest_base as u64, end as u64);
+        }
+        0
     };
-    let Some(m) = matched else {
-        return 0;
+    let name_lower = norm_module_name(name);
+    let reg = STATIC_REGISTERED.read().unwrap_or_else(|e| e.into_inner());
+    let Some(m) = reg.iter().find(|m| m.name_lower == name_lower) else {
+        return reject();
     };
     if m.compiled_image_base != 0 && m.compiled_image_base != guest_base as u64 {
         log::warn!(
             "exec_mem: static AOT module {name_lower} compiled for base {:#x}, but PE mapped at {guest_base:#x}; skipping static AOT (falling back to interpreter)",
             m.compiled_image_base
         );
-        return 0;
+        return reject();
     }
     if m.image_size != 0 && m.image_size != guest_size as u64 {
         log::warn!(
             "exec_mem: static AOT module {name_lower} compiled for image size {:#x}, but PE size is {guest_size:#x}; skipping static AOT",
             m.image_size
         );
-        return 0;
+        return reject();
+    }
+    if let Some(expected) = m.image_hash {
+        if !matches_hash.is_some_and(|check| check(expected)) {
+            log::warn!("exec_mem: static AOT module {name_lower} image hash mismatch or unavailable; skipping static AOT");
+            return reject();
+        }
     }
     let count = m.entries.len();
     let enter_addr = if m.code_len > 0 && m.enter_off < m.code_len {
@@ -738,25 +972,33 @@ pub fn bind_static_aot_module(name: &str, guest_base: usize, guest_size: usize) 
     let bound = BoundStaticModule {
         name_lower: m.name_lower.clone(),
         guest_base: guest_base as u64,
-        guest_end: (guest_base as u64).saturating_add(guest_size as u64),
+        guest_end: end as u64,
         code_base: m.code_base,
         enter_addr,
         lookup_rip_addr,
         has_ras,
-        entries: m.entries,
+        entries: m.entries.clone(),
+        // Older signed objects still carry the entry classifications.
+        // Hand-registered tables have no PE identity or guest mapping proof.
+        #[cfg(target_arch = "aarch64")]
+        routes: m.image_hash.map(|_| super::aot::StaticRouteChecks::new(m.extra_routes.clone())),
     };
     {
-        let mut list = STATIC_BOUND.write().unwrap_or_else(|e| e.into_inner());
-        list.retain(|b| b.name_lower != bound.name_lower);
-        list.push(bound);
-        publish_static_aot_locked(&list);
+        let mut state = STATIC_BOUND.write().unwrap_or_else(|e| e.into_inner());
+        state.modules.retain(|b| {
+            b.name_lower != bound.name_lower
+                && (b.guest_end <= bound.guest_base || b.guest_base >= bound.guest_end)
+        });
+        state.modules.push(bound);
+        state.changed();
     }
+    let [hash_a, hash_b] = m.image_hash.unwrap_or_default();
     log::info!(
         "exec_mem: bound static AOT module {name_lower} at {guest_base:#x}..{:#x} ({count} blocks, enter={enter_addr:#x}, ras={has_ras}, knobs={:#x}, hash={:016x}{:016x})",
-        guest_base.saturating_add(guest_size),
+        end,
         m.knobs,
-        m.image_hash[0],
-        m.image_hash[1]
+        hash_a,
+        hash_b,
     );
     count
 }
@@ -874,7 +1116,8 @@ pub fn lookup_static_aot(guest_ip: u64) -> Option<(usize, bool)> {
 /// Return `(registered_modules, bound_modules, bound_blocks)` for diagnostics.
 pub fn static_aot_stats() -> (usize, usize, usize) {
     let reg = STATIC_REGISTERED.read().unwrap_or_else(|e| e.into_inner()).len();
-    let bound = STATIC_BOUND.read().unwrap_or_else(|e| e.into_inner()).len();
+    let state = STATIC_BOUND.read().unwrap_or_else(|e| e.into_inner());
+    let bound = if state.initial_loader.is_some() { 0 } else { state.modules.len() };
     let blocks = STATIC_BOUND_BLOCKS.load(Ordering::Acquire);
     (reg, bound, blocks)
 }
@@ -883,9 +1126,9 @@ pub fn static_aot_stats() -> (usize, usize, usize) {
 pub(crate) fn unregister_static_aot_for_test(name: &str) {
     let key = norm_module_name(name);
     STATIC_REGISTERED.write().unwrap().retain(|m| m.name_lower != key);
-    let mut list = STATIC_BOUND.write().unwrap();
-    list.retain(|b| b.name_lower != key);
-    publish_static_aot_locked(&list);
+    let mut state = STATIC_BOUND.write().unwrap();
+    state.modules.retain(|b| b.name_lower != key);
+    state.changed();
 }
 
 #[cfg(test)]
@@ -953,12 +1196,154 @@ mod tests {
         });
         assert!(unsafe { register_static_aot_desc(&desc) });
         assert_eq!(static_aot_preferred_base("basecheck.dll"), Some(0x1_8000_0000));
+        let exe = std::ffi::CString::new("LayoutCheck.exe").unwrap();
+        let main = StaticAotModuleDesc {
+            module_name: exe.as_ptr(),
+            image_base: 0x81_4000_0000,
+            ..desc
+        };
+        assert!(unsafe { register_static_aot_desc(&main) });
+        let windows = static_aot_dependency_windows("bin/LAYOUTCHECK.exe");
+        assert!(windows.contains(&("basecheck.dll".into(), 0x1_8000_0000, 0x2_0000)));
+        assert!(windows.iter().all(|(name, _, _)| name != "layoutcheck.exe"));
+        unregister_static_aot_for_test("layoutcheck.exe");
+        assert!(static_aot_dependency_windows("layoutcheck.exe").is_empty());
         // Wrong runtime base must honestly refuse binding.
         assert_eq!(bind_static_aot_module("basecheck.dll", 0x1_9000_0000, 0x2_0000), 0);
-        // Matching base binds cleanly and exposes the signed enter stub.
-        assert_eq!(bind_static_aot_module("basecheck.dll", 0x1_8000_0000, 0x2_0000), 1);
+        // An address alone cannot prove the PE's executable bytes.
+        assert_eq!(bind_static_aot_module("basecheck.dll", 0x1_8000_0000, 0x2_0000), 0);
+        assert_eq!(bind_static_aot_if("basecheck.dll", 0x1_8000_0000, 0x2_0000, |h| h == [0x11, 0x22]), 1);
         assert_eq!(static_aot_enter_stub(), Some((0x3_0000_0000, 0x3_0000_0200, true)));
         unregister_static_aot_for_test("basecheck.dll");
+    }
+
+    #[test]
+    #[cfg(target_arch = "aarch64")]
+    fn static_aot_checks_entry_and_external_hooks_without_evicting_other_modules() {
+        const BASE: usize = 0x81_9100_0000;
+        const OTHER: usize = 0x81_9200_0000;
+        const EXTERNAL: u64 = 0x81_9300_0040;
+        const NAME: &str = "hook_check.dll";
+        #[repr(C)]
+        struct Table {
+            rows: [StaticAotEntry; 2],
+            name: [u8; 15],
+        }
+        static TABLE: Table = Table {
+            rows: [
+                StaticAotEntry { rva: 0x100, code_offset: 0x80, flags: 0 },
+                StaticAotEntry { rva: EXTERNAL as u32, code_offset: (EXTERNAL >> 32) as u32, flags: 0 },
+            ],
+            name: *b"hook_check.dll\0",
+        };
+        let desc = StaticAotModuleDesc {
+            magic: STATIC_AOT_DESC_MAGIC,
+            version: STATIC_AOT_DESC_VERSION,
+            knobs: 0,
+            image_base: BASE as u64,
+            image_size: 0x10000,
+            image_hash: [123, 456],
+            code_base: 0x30000,
+            code_len: 0x4000,
+            enter_off: 0x20,
+            lookup_rip_off: 0x40,
+            flags: STATIC_AOT_MOD_HAS_ROUTE_CHECKS,
+            entry_count: 1,
+            _pad: 1,
+            entries: TABLE.rows.as_ptr(),
+            module_name: TABLE.name.as_ptr().cast(),
+        };
+        for bad in [
+            StaticAotModuleDesc { _pad: 2, ..desc },
+            StaticAotModuleDesc { code_len: 0x80, ..desc },
+            StaticAotModuleDesc { image_size: 0x100, ..desc },
+        ] {
+            assert!(!unsafe { register_static_aot_desc(&bad) });
+        }
+        assert!(unsafe { register_static_aot_desc(&desc) });
+        register_static_aot_module("other_signed.dll", 0x40000, &TABLE.rows[..1]);
+        let ip = BASE as u64 + 0x100;
+        let other = OTHER as u64 + 0x100;
+        assert_eq!(bind_static_aot_module("other_signed.dll", OTHER, 0x10000), 1);
+        extern "C" fn host() -> u64 { 37 }
+        let ptr = host as *const () as usize;
+        for changed in [ip, EXTERNAL] {
+            assert_eq!(bind_static_aot_if(NAME, BASE, 0x10000, |h| h == [123, 456]), 1);
+            let generation = static_aot_gen();
+            validate_static_aot_routes();
+            assert_eq!(lookup_static_aot(ip), Some((0x30080, false)));
+            crate::exe::register_native_address(EXTERNAL + 16, ptr);
+            assert!(static_routes_current(crate::exe::va_gen()));
+            assert_eq!(static_aot_gen(), generation);
+            crate::exe::register_native_address(changed, ptr);
+            assert!(!static_routes_current(crate::exe::va_gen()));
+            assert_ne!(static_aot_gen(), generation);
+            assert_eq!(lookup_static_aot(ip), None);
+            assert_eq!(lookup_static_aot(other), Some((0x40080, false)));
+            crate::exe::register_native_address(changed, 0);
+            crate::exe::register_native_address(EXTERNAL + 16, 0);
+        }
+        unregister_static_aot_for_test(NAME);
+        unregister_static_aot_for_test("other_signed.dll");
+    }
+
+    #[test]
+    fn static_aot_initial_import_tree_publishes_once_and_rejects_stale_work() {
+        const A: usize = 0x2_8800_0000;
+        const B: usize = 0x2_9800_0000;
+        let entries = [StaticAotEntry { rva: 12, code_offset: 8, flags: 0 }];
+        register_static_aot_module("batch_a.dll", 0x90000, &entries);
+        register_static_aot_module("batch_b.dll", 0xa0000, &entries);
+        let bind_a = || assert_eq!(bind_static_aot_module("batch_a.dll", A, 0x1000), 1);
+        let bind_b = || assert_eq!(bind_static_aot_module("batch_b.dll", B, 0x1000), 1);
+        let start = static_aot_gen();
+        let failed = with_initial_static_aot(|| {
+            bind_a();
+            Err::<(), _>("incomplete import tree")
+        });
+        assert!(failed.is_err());
+        assert_eq!(static_aot_gen(), start);
+        assert!(!has_bound_static_aot());
+        with_initial_static_aot(|| {
+            bind_b();
+            // A different image remapped at this address before publication.
+            assert_eq!(bind_static_aot_if("absent.exe", B, 0x1000, |_| true), 0);
+            bind_a();
+            assert_eq!(static_aot_stats().1, 0);
+            assert_eq!(lookup_static_aot(A as u64 + 12), None);
+            assert_eq!(static_aot_gen(), start);
+            Ok::<_, ()>(())
+        }).unwrap();
+        assert_eq!(static_aot_gen(), start.wrapping_add(1).max(1));
+        assert_eq!(lookup_static_aot(A as u64 + 12), Some((0x90008, false)));
+        assert_eq!(lookup_static_aot(B as u64 + 12), None);
+        // Once the first image is live, late DLLs must publish immediately.
+        with_initial_static_aot(|| {
+            bind_b();
+            assert_eq!(lookup_static_aot(B as u64 + 12), Some((0xa0008, false)));
+            Ok::<_, ()>(())
+        }).unwrap();
+        unregister_static_aot_for_test("batch_a.dll");
+        unregister_static_aot_for_test("batch_b.dll");
+    }
+
+    #[test]
+    fn static_aot_concurrent_loader_ends_initial_batch() {
+        let entries = [StaticAotEntry { rva: 0, code_offset: 0, flags: 0 }];
+        register_static_aot_module("boot.exe", 0xb0000, &entries);
+        register_static_aot_module("foreign.dll", 0xc0000, &entries);
+        let published = with_initial_static_aot(|| {
+            assert_eq!(bind_static_aot_module("boot.exe", 0x10000, 0x1000), 1);
+            std::thread::spawn(|| {
+                assert_eq!(bind_static_aot_module("foreign.dll", 0x20000, 0x1000), 1);
+                assert_eq!(lookup_static_aot(0x20000), Some((0xc0000, false)));
+            }).join().unwrap();
+            assert_eq!(lookup_static_aot(0x10000), Some((0xb0000, false)));
+            Ok::<_, ()>(static_aot_gen())
+        }).unwrap();
+        assert_eq!(static_aot_gen(), published);
+        unregister_static_aot_for_test("boot.exe");
+        unregister_static_aot_for_test("foreign.dll");
     }
 
     #[test]

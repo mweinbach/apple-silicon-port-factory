@@ -267,7 +267,7 @@ impl Asm {
 
 /// Build the 16-byte `TBL` permutation control mask (`lo64`, `hi64`) for `pshufd`,
 /// `pshuflw`, `pshufhw`, or `shufps` (over the 32-byte table `(va, vb)`).
-fn shuf_tbl_mask(sub: u8, imm: u8) -> (u64, u64) {
+pub(super) fn shuf_tbl_mask(sub: u8, imm: u8) -> (u64, u64) {
     use fast::*;
     let m = imm as usize;
     let mut idx = [0u8; 16];

@@ -255,7 +255,7 @@ pub fn build(dll_name: &str, base: usize, exports: &[ImageExport]) -> BuiltImage
                     }
                     #[cfg(not(target_arch = "x86_64"))]
                     {
-                        // On ARM64, direct calls dispatch via `register_native_va(thunk_va, host_fn)`.
+                        // On ARM64, direct calls dispatch via `register_native_address(thunk_va, host_fn)`.
                         // Avoid `FF 25 <rip+0> <host_arm64_ptr>` here: guest import-forwarder /
                         // hook scanners follow `jmp [rip+disp32]` thunks and try to resolve the
                         // target inside PEB->Ldr, crashing on the non-PE Mach-O host pointer.
@@ -278,7 +278,7 @@ pub fn build(dll_name: &str, base: usize, exports: &[ImageExport]) -> BuiltImage
                 }
                 #[cfg(not(target_arch = "x86_64"))]
                 if base != 0 {
-                    x86_runtime::exe::register_native_va(a as u64, e.target);
+                    x86_runtime::exe::register_native_address(a as u64, e.target);
                 }
                 a
             } else {
@@ -371,8 +371,16 @@ unsafe fn parse_text_segment(fbase: usize) -> Option<(usize, usize)> {
     Some(((addr + slide) as usize, (addr + slide + len) as usize))
 }
 
-/// True if `addr` lies in the `__TEXT` segment of a loaded host image.
+/// Test the host's exact `__TEXT,__text` section before consulting dyld.
+/// Most builtin functions live there. A symbol lookup per export can cost
+/// seconds on large runners. Data and other sections (including static
+/// translations) still go through the normal image and section checks.
 pub fn is_host_code(addr: usize) -> bool {
+    host_text_range().is_some_and(|(start, end)| (start..end).contains(&addr))
+        || is_image_code(addr)
+}
+
+fn is_image_code(addr: usize) -> bool {
     unsafe {
         let mut info: libc::Dl_info = std::mem::zeroed();
         if libc::dladdr(addr as *const libc::c_void, &mut info) == 0 || info.dli_fbase.is_null() {
@@ -387,7 +395,8 @@ pub fn is_host_code(addr: usize) -> bool {
 
 /// Base address of the host loader binary (its Mach-O header).
 pub fn host_binary_base() -> usize {
-    unsafe {
+    static BASE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BASE.get_or_init(|| unsafe {
         let mut info: libc::Dl_info = std::mem::zeroed();
         let f = host_binary_base as *const () as usize;
         if libc::dladdr(f as *const libc::c_void, &mut info) != 0 {
@@ -395,13 +404,16 @@ pub fn host_binary_base() -> usize {
         } else {
             0
         }
-    }
+    })
 }
 
 /// `[start, end)` address range of the host loader binary's `__TEXT,__text` section.
-#[cfg_attr(target_arch = "x86_64", allow(dead_code))]
 pub fn host_text_range() -> Option<(usize, usize)> {
-    text_range_of(host_binary_base())
+    static TEXT: std::sync::OnceLock<Option<(usize, usize)>> = std::sync::OnceLock::new();
+    *TEXT.get_or_init(|| {
+        let base = host_binary_base();
+        if base == 0 { None } else { text_range_of(base) }
+    })
 }
 
 /// Immutable, W^X-separated guest-visible thunk page for a fixed, closed table of internal
@@ -457,7 +469,7 @@ pub fn build_fixed_thunk_page(entries: &[(&'static str, usize)]) -> FixedThunkPa
                     0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC,
                 ];
                 std::ptr::copy_nonoverlapping(stub.as_ptr(), thunk_va as *mut u8, THUNK_SIZE);
-                x86_runtime::exe::register_native_va(thunk_va as u64, target);
+                x86_runtime::exe::register_native_address(thunk_va as u64, target);
             }
             thunks.push((thunk_va, name));
         }
@@ -481,12 +493,25 @@ pub fn build_fixed_thunk_page(entries: &[(&'static str, usize)]) -> FixedThunkPa
 pub unsafe fn map_near_host(size: usize) -> usize {
     let rw = libc::PROT_READ | libc::PROT_WRITE;
     let flags = libc::MAP_PRIVATE | libc::MAP_ANON;
-    // With the loader's 64 KB __PAGEZERO the host binary itself sits low
-    // (e.g. 0x4ca6000), so search downwards from just below it.
+    // On a native Apple Silicon executable most of the traditional search
+    // window is in __PAGEZERO. Probing down through it in 64 KiB steps can
+    // cost tens of thousands of mmap/munmap pairs for every builtin DLL.
+    // Try the near end and the bottom of the possible gap. Keep the full
+    // search for a separately loaded library or a small-pagezero x86 host.
     let host = host_binary_base();
     if host > size + 0x2_0000 {
         let mut hint = (host - size - 0x1_0000) & !0xFFFF;
         let lowest = host.saturating_sub(0xC000_0000).max(0x1_0000);
+        #[cfg(target_arch = "aarch64")]
+        let native_main = {
+            const MH_EXECUTE: u32 = 2;
+            // dladdr returned the live Mach-O header. Its filetype is the
+            // fourth 32-bit field on both supported 64-bit targets.
+            host >= 1usize << 32 && std::ptr::read_unaligned((host + 12) as *const u32) == MH_EXECUTE
+        };
+        #[cfg(not(target_arch = "aarch64"))]
+        let native_main = false;
+        let lowest = if native_main { lowest.max(1usize << 32) } else { lowest };
         while hint >= lowest {
             let p = libc::mmap(hint as *mut libc::c_void, size, rw, flags, -1, 0);
             if p != libc::MAP_FAILED {
@@ -496,10 +521,10 @@ pub unsafe fn map_near_host(size: usize) -> usize {
                 }
                 libc::munmap(p as *mut libc::c_void, size);
             }
-            if hint < lowest + 0x1_0000 {
+            if hint <= lowest {
                 break;
             }
-            hint -= 0x1_0000;
+            hint = if native_main { lowest } else { hint - 0x1_0000 };
         }
     }
     let p = libc::mmap(std::ptr::null_mut(), size, rw, flags, -1, 0);
@@ -518,6 +543,28 @@ mod tests {
         2
     }
     static DATA: u32 = 0xC0FFEE;
+
+    #[test]
+    fn host_code_cache_matches_loaded_image_sections() {
+        let (start, end) = host_text_range().unwrap();
+        for addr in [
+            0, host_binary_base(), start - 1, start, end - 1, end, f1 as *const () as usize,
+            &DATA as *const u32 as usize, libc::getpid as *const () as usize,
+        ] {
+            assert_eq!(is_host_code(addr), is_image_code(addr), "address {addr:#x}");
+        }
+        let mut local = 0;
+        for dll in win32_rt::builtin_dlls() {
+            for export in dll.exports {
+                let addr = export.ptr.0 as usize;
+                if (start..end).contains(&addr) {
+                    local += 1;
+                }
+                assert_eq!(is_host_code(addr), is_image_code(addr), "{}!{}", dll.name, export.name);
+            }
+        }
+        assert!(local > 0);
+    }
 
     #[test]
     fn export_directory_parses_and_thunks_jump() {

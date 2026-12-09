@@ -1332,6 +1332,45 @@ fn avx512_ifma52_vpxorq_vpminsq_vshufi64x2_4tier_difftest() {
     });
 }
 
+/// A VEX lane store has no vector destination. Even when its FastOp leaves
+/// r0 at the default zero, it must preserve all 512 bits of ZMM0. Make the
+/// store the first op after a branch to exercise the prefix clearing pass.
+#[test]
+fn vex_lane_stores_preserve_zmm_sources_and_unrelated_registers() {
+    let init: Vec<u8> = (0..0x200).map(|i| (i as u8).wrapping_mul(13).wrapping_add(3)).collect();
+    for lane in [0i32, 1] {
+        let mut a = CodeAssembler::new(64).unwrap();
+        a.vmovdqu64(zmm0, zmmword_ptr(rcx)).unwrap();
+        a.vmovdqu64(zmm9, zmmword_ptr(rcx + 64)).unwrap();
+        let mut stores = a.create_label();
+        a.jmp(stores).unwrap();
+        a.set_label(&mut stores).unwrap();
+        a.vextractf128(xmmword_ptr(rcx + 129), ymm0, lane).unwrap();
+        a.vextracti128(xmmword_ptr(rcx + 145), ymm9, lane).unwrap();
+        a.vmovdqu64(zmmword_ptr(rcx + 192), zmm0).unwrap();
+        a.vmovdqu64(zmmword_ptr(rcx + 256), zmm9).unwrap();
+        // The corresponding register destinations must still zero the upper bits.
+        a.vextracti128(xmm0, ymm0, lane).unwrap();
+        a.vextractf128(xmm9, ymm9, lane).unwrap();
+        a.vmovdqu64(zmmword_ptr(rcx + 320), zmm0).unwrap();
+        a.vmovdqu64(zmmword_ptr(rcx + 384), zmm9).unwrap();
+        a.ret().unwrap();
+        let code = a.assemble(0x1_4000_8800).unwrap();
+        run_all_tiers_equal(&code, &init, |tier, out| {
+            assert_eq!(&out[128..129], &init[128..129], "{tier}: before stores");
+            assert_eq!(&out[161..192], &init[161..192], "{tier}: after stores");
+            for (src, dst, reg) in [(0, 129, 320), (64, 145, 384)] {
+                let first = src + 16 * lane as usize;
+                let selected = &init[first..first + 16];
+                assert_eq!(&out[dst..dst + 16], selected, "{tier}: lane store");
+                assert_eq!(&out[192 + src..256 + src], &init[src..src + 64], "{tier}: source");
+                assert_eq!(&out[reg..reg + 16], selected, "{tier}: register result");
+                assert_eq!(&out[reg + 16..reg + 64], &[0; 48], "{tier}: upper clear");
+            }
+        });
+    }
+}
+
 #[test]
 fn vex_clears_zmm_hi_across_all_4_tiers_and_encoding() {
     // 1. JIT/AOT encoding verification:

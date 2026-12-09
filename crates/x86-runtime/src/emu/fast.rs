@@ -20,10 +20,14 @@
 //! eligible fast op on a shadow CPU and compares it (GPRs, flags, xmm/ymm) against the
 //! generic result; `emu_tests.rs` checks both paths against Rosetta-captured vectors.
 
+#[cfg(target_arch = "aarch64")]
+pub(super) mod arm64;
 mod avx512;
 mod decode;
 mod exec;
 mod ext;
+#[cfg(target_arch = "aarch64")]
+pub(super) mod loops;
 mod mmx_gather;
 mod more;
 mod x87;
@@ -33,6 +37,8 @@ mod tests;
 #[cfg_attr(not(target_arch = "aarch64"), allow(unused_imports))]
 pub(super) use avx512::K_AVX512;
 pub(super) use decode::{fuse, lower};
+#[cfg(target_arch = "aarch64")]
+pub(super) use exec::sext;
 pub(super) use exec::{exec, run_chain, verifiable};
 #[cfg_attr(not(target_arch = "aarch64"), allow(unused_imports))]
 pub(super) use ext::{
@@ -455,7 +461,7 @@ const W_KEEP: [u64; 8] = [!0xFF, !0xFFFF, 0, 0, 0, 0, 0, 0];
 const W_LAST: [u8; 8] = [8, 16, 64, 64, 64, 64, 64, 64];
 
 /// One pre-decoded instruction (32 bytes).
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(C)]
 pub(super) struct FastOp {
     /// Guest IP of this instruction (0 = empty slot).
@@ -500,7 +506,8 @@ pub(super) enum Fx {
     Jmp(u64),
     /// `call` to `target` (caller applies the generic `call` semantics).
     Call(u64),
-    /// Compare done; the caller must now execute the next arena slot (a [`K_JCC`]).
+    /// Compare done. The next slot is a normal [`K_JCC`] and may run inline
+    /// when a step remains. Otherwise resume there with the new flags.
     FuseJcc,
     /// State-changing or fault-dispatched op finished; leave fast burst/chain and re-enter the
     /// outer loop at `cpu.rip` (e.g. after `#GP`/`#PF` VEH resume or non-AFP mixed MXCSR).

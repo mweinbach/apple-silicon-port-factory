@@ -32,7 +32,7 @@
 //!    `_port_static_aot_init_<id>` so dyld automatically registers the module before `main()`
 //!    and `-dead_strip` preserves the entire module.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -40,7 +40,7 @@ use super::aot;
 use super::exec_mem::{
     StaticAotEntry, StaticAotModuleDesc, STATIC_AOT_DESC_MAGIC, STATIC_AOT_DESC_VERSION,
     STATIC_AOT_FLAG_HOST_CALLABLE, STATIC_AOT_MOD_HAS_AOT_PROBE, STATIC_AOT_MOD_HAS_RAS,
-    STATIC_AOT_MOD_HAS_XMM_PIN,
+    STATIC_AOT_MOD_HAS_ROUTE_CHECKS, STATIC_AOT_MOD_HAS_XMM_PIN,
 };
 use super::jit::{self, AOT_STUBS_BYTES};
 
@@ -319,13 +319,33 @@ pub fn emit_macho_object_from_aot_bytes(
     entries.sort_unstable_by_key(|e| e.rva);
     entries.dedup_by_key(|e| e.rva);
     let emitted_blocks = entries.len();
+    // A direct branch may skip the dispatcher entirely. Preserve every
+    // host/guest classification the original compiler relied on. Most
+    // targets already have an entry and need no additional storage.
+    let host_entries: HashSet<u64> = entries.iter()
+        .filter(|e| e.flags & STATIC_AOT_FLAG_HOST_CALLABLE != 0)
+        .map(|e| key.image_base.wrapping_add(u64::from(e.rva)))
+        .collect();
+    let mut extra_routes = BTreeMap::new();
 
     // 3. Offline intra-module direct link & hot conditional-branch resolution (matches `aot::link_pass`).
     let mut linked_direct = 0usize;
     let mut linked_cond = 0usize;
     for b in &img.blocks {
-        if b.reloc_n != 0 {
+        if b.reloc_n != 0 || b.ip.wrapping_sub(key.image_base) > u32::MAX as u64 {
             continue;
+        }
+        for &(ip, host) in img.assume_of(b) {
+            let previous = if live_link_targets.contains_key(&ip) {
+                Some(false)
+            } else if host_entries.contains(&ip) {
+                Some(true)
+            } else {
+                extra_routes.insert(ip, host)
+            };
+            if previous.is_some_and(|other| other != host) {
+                return Err(format!("{module_name}: inconsistent static dispatch assumptions at {ip:#x}"));
+            }
         }
         for l in img.links_of(b) {
             let Some(&target_off) = live_link_targets.get(&l.target) else {
@@ -390,15 +410,18 @@ pub fn emit_macho_object_from_aot_bytes(
         push_u32(&mut sec2_saot_code, *w);
     }
 
-    // 5. Build Section 3: `(__TEXT, __const)` = sorted StaticAotEntry[] + NUL-terminated module name.
-    let mut sec3_const = Vec::with_capacity(entries.len() * 12 + module_name.len() + 8);
+    // 5. Sorted entries followed by extra dispatch checks and the module name.
+    // All rows are three u32s. The signed table needs no pointer relocations.
+    let mut sec3_const = Vec::with_capacity((entries.len() + extra_routes.len()) * 12 + module_name.len() + 8);
     for e in &entries {
         push_u32(&mut sec3_const, e.rva);
         push_u32(&mut sec3_const, e.code_offset);
         push_u32(&mut sec3_const, e.flags);
     }
-    while sec3_const.len() % 4 != 0 {
-        sec3_const.push(0);
+    let route_count = u32::try_from(extra_routes.len()).map_err(|_| "too many static dispatch checks")?;
+    for (ip, host) in extra_routes {
+        push_u64(&mut sec3_const, ip);
+        push_u32(&mut sec3_const, u32::from(host));
     }
     let name_off_in_sec3 = sec3_const.len() as u64;
     sec3_const.extend_from_slice(module_name.as_bytes());
@@ -407,7 +430,7 @@ pub fn emit_macho_object_from_aot_bytes(
     // 6. Build Section 4: `(__DATA, __const)` = 96-byte StaticAotModuleDesc.
     let enter_off = img.stubs[0].saturating_mul(4);
     let lookup_rip_off = img.stubs[2].saturating_mul(4);
-    let mut mod_flags = 0u32;
+    let mut mod_flags = STATIC_AOT_MOD_HAS_ROUTE_CHECKS;
     if (key.knobs & 1) != 0 && img.stubs[6] != u32::MAX {
         mod_flags |= STATIC_AOT_MOD_HAS_RAS;
     }
@@ -432,7 +455,7 @@ pub fn emit_macho_object_from_aot_bytes(
     push_u32(&mut sec4_desc, lookup_rip_off); // 64
     push_u32(&mut sec4_desc, mod_flags); // 68
     push_u32(&mut sec4_desc, emitted_blocks as u32); // 72
-    push_u32(&mut sec4_desc, 0); // 76: _pad
+    push_u32(&mut sec4_desc, route_count); // 76: count of non-entry route assumptions
     push_u64(&mut sec4_desc, 0); // 80: entries (ARM64_RELOC_UNSIGNED -> entries sym)
     push_u64(&mut sec4_desc, 0); // 88: module_name (ARM64_RELOC_UNSIGNED -> name sym)
     debug_assert_eq!(sec4_desc.len(), 96);

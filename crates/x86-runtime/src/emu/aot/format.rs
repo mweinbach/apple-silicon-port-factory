@@ -29,6 +29,7 @@ const LEGACY_STUB_COUNT_V8: usize = 16;
 const AOT_CODEGEN_VERSION: u64 = 6;
 
 /// Small 128-bit streaming hash (cache keys / file checksums, not cryptographic).
+#[derive(Clone)]
 pub(super) struct H128 {
     a: u64,
     b: u64,
@@ -124,6 +125,8 @@ pub(in crate::emu) fn codegen_hash() -> u64 {
             include_bytes!("../jit/xmm.rs"),
             include_bytes!("../jit/lazy.rs"),
             include_bytes!("../jit/aot.rs"),
+            include_bytes!("../jit/region.rs"),
+            include_bytes!("../jit/region/facts.rs"),
             include_bytes!("../fast.rs"),
             include_bytes!("../fast/x87.rs"),
             include_bytes!("../fast/avx512.rs"),
@@ -142,6 +145,9 @@ pub(in crate::emu) fn codegen_hash() -> u64 {
             include_bytes!("../generic_ops.rs"),
             include_bytes!("../mem.rs"),
             include_bytes!("volatile.rs"),
+            include_bytes!("layout.rs"),
+            include_bytes!("builder.rs"),
+            include_bytes!("format.rs"),
             include_bytes!("../simd_kernels.rs"),
             include_bytes!("../simd_mov.rs"),
             include_bytes!("../simd_fp.rs"),
@@ -235,31 +241,70 @@ pub(super) unsafe fn validate_mapped_pe32_plus(base: usize, size: usize) -> Resu
 /// Executable sections `[start, end)` of the PE32+ AMD64 image mapped at `[base, base + size)`
 /// (empty if the headers are not a valid AMD64 PE32+ image).
 pub(super) unsafe fn exec_sections(base: usize, size: usize) -> Vec<(usize, usize)> {
+    unsafe { code_sections(base, size, false) }
+}
+
+/// Only explicitly readable, executable, non-writable, non-discardable PE sections
+/// can supply bytes beyond an AOT block's original boundary.
+pub(in crate::emu) unsafe fn region_text(base: usize, size: usize) -> Vec<(usize, usize)> {
+    if jit::aot_opt_enabled() {
+        unsafe { code_sections(base, size, true) }
+    } else {
+        Vec::new()
+    }
+}
+
+unsafe fn code_sections(base: usize, size: usize, immutable: bool) -> Vec<(usize, usize)> {
     const CNT_CODE: u32 = 0x20;
     const MEM_EXECUTE: u32 = 0x2000_0000;
     let mut out = Vec::new();
-    if validate_mapped_pe32_plus(base, size).is_err() {
+    if unsafe { validate_mapped_pe32_plus(base, size) }.is_err() {
         return out;
     }
-    let rd16 = |off: usize| core::ptr::read_unaligned((base + off) as *const u16);
-    let rd32 = |off: usize| core::ptr::read_unaligned((base + off) as *const u32);
+    // SAFETY: the validated PE prefix covers all fixed header reads. The
+    // section table is checked against the mapped size before reading entries.
+    let rd16 = |off: usize| unsafe { core::ptr::read_unaligned((base + off) as *const u16) };
+    let rd32 = |off: usize| unsafe { core::ptr::read_unaligned((base + off) as *const u32) };
     let nt = rd32(0x3C) as usize;
     let nsec = rd16(nt + 6) as usize;
     let table = nt + 24 + rd16(nt + 20) as usize;
     if table + nsec * 40 > size {
         return out;
     }
+    // Record every mapped extent, including data sections. An overlapping
+    // writable alias invalidates a read-only promise on the same bytes. The
+    // ordinary discovery path still accepts its original set of code ranges.
+    let mut extents = Vec::new();
     for i in 0..nsec {
         let e = table + i * 40;
         let vsize = rd32(e + 8) as usize;
         let va = rd32(e + 12) as usize;
+        if immutable {
+            let mapped = vsize.max(rd32(e + 16) as usize);
+            let end = va.saturating_add(mapped).min(size);
+            if va < end {
+                extents.push((va, end));
+            }
+        }
         let ch = rd32(e + 36);
+        const MEM_READ: u32 = 0x4000_0000;
+        const MEM_WRITE: u32 = 0x8000_0000;
+        const DISCARDABLE: u32 = 0x0200_0000;
+        if immutable && ch & (MEM_EXECUTE | MEM_READ | MEM_WRITE | DISCARDABLE) != MEM_EXECUTE | MEM_READ {
+            continue;
+        }
         if ch & (MEM_EXECUTE | CNT_CODE) == 0 || vsize == 0 {
             continue;
         }
         let end = va.saturating_add(vsize).min(size);
         if va < end {
             out.push((base + va, base + end));
+        }
+    }
+    if immutable {
+        extents.sort_unstable();
+        if extents.windows(2).any(|w| w[1].0 < w[0].1) {
+            return Vec::new();
         }
     }
     out
@@ -313,10 +358,44 @@ pub(super) unsafe fn data_sections(base: usize, size: usize) -> Vec<(usize, usiz
 }
 
 pub(super) unsafe fn image_hash(base: usize, size: usize) -> [u64; 2] {
+    let sections = unsafe { exec_sections(base, size) };
+    let h = unsafe { hash_code(base, size, &sections) };
+    unsafe { finish_image_hash(h, base, size, jit::aot_opt_enabled()) }
+}
+
+/// Signed objects embed the builder's image hash. Either compiler mode
+/// may have produced the object, independently of this process's settings.
+/// Hash the executable bytes once and check both existing key formats.
+pub(super) unsafe fn matches_static_image(base: usize, size: usize, expected: [u64; 2]) -> bool {
+    let sections = unsafe { exec_sections(base, size) };
+    if sections.is_empty() {
+        return false;
+    }
+    let h = unsafe { hash_code(base, size, &sections) };
+    unsafe {
+        finish_image_hash(h.clone(), base, size, false) == expected
+            || finish_image_hash(h, base, size, true) == expected
+    }
+}
+
+unsafe fn hash_code(base: usize, size: usize, sections: &[(usize, usize)]) -> H128 {
     let mut h = H128::new(size as u64);
-    for (s, e) in exec_sections(base, size) {
+    for &(s, e) in sections {
         h.word((s - base) as u64);
-        h.bytes(core::slice::from_raw_parts(s as *const u8, e - s));
+        h.bytes(unsafe { core::slice::from_raw_parts(s as *const u8, e - s) });
+    }
+    h
+}
+
+unsafe fn finish_image_hash(mut h: H128, base: usize, size: usize, regions: bool) -> [u64; 2] {
+    // The same instruction bytes can be mapped with different section permissions.
+    // Bind eligibility to the key, using RVAs so rebasing does not change the digest.
+    if regions {
+        h.word(u64::from_le_bytes(*b"REGION01"));
+        for (s, e) in unsafe { code_sections(base, size, true) } {
+            h.word((s - base) as u64);
+            h.word((e - base) as u64);
+        }
     }
     if let Some(vm) = super::volatile::parse_mapped_volatile_metadata(base, size) {
         h.word(0x564F_4C4D_4554_4131u64); // "VOLMETA1" domain separator
@@ -423,6 +502,13 @@ impl RelocEnt {
 }
 
 pub(in crate::emu) struct Image {
+    /// Build diagnostics. Never serialized or consulted when installing a cache.
+    pub(super) opt: jit::OptStats,
+    /// Build-order indices of blocks with an early conditional exit.
+    /// Used only by the in-memory differential verifier.
+    pub(super) decisions: Vec<u32>,
+    /// Newly adjacent local branch targets, before any runtime invalidation.
+    pub(super) scheduled_edges: usize,
     pub(in crate::emu) stubs: AotStubOffs,
     /// Region byte offsets of every `AOT_STUBS_BYTES` stub bank (16-byte aligned, strictly
     /// ascending, always starting at `0`). Bank `0` lives at `[0..AOT_STUBS_BYTES)`; each
@@ -448,6 +534,9 @@ pub(in crate::emu) struct Image {
 impl Default for Image {
     fn default() -> Self {
         Self {
+            opt: jit::OptStats::default(),
+            decisions: Vec::new(),
+            scheduled_edges: 0,
             stubs: AotStubOffs::default(),
             stub_banks: vec![0],
             blocks: Vec::new(),
@@ -558,11 +647,27 @@ impl Image {
         }
         // 1. Lay out all hot main paths back-to-back (4-byte aligned, zero wasted NOPs).
         let base_word = AOT_STUBS_BYTES / 4 + self.code.len();
+        // Reorder only the hot bytes. Keep block records, cold offsets, links,
+        // relocations and PC spans in stable guest order for all consumers.
+        let schedule = if jit::aot_opt_enabled() {
+            super::layout::schedule(&chunk)
+        } else {
+            None
+        };
         let mut hot_words = Vec::with_capacity(chunk.len());
         let mut cur_w = base_word;
-        for &(_, _, ref b) in &chunk {
-            hot_words.push(cur_w);
-            cur_w += b.main as usize;
+        if let Some((order, extra)) = &schedule {
+            self.scheduled_edges += *extra;
+            hot_words.resize(chunk.len(), 0);
+            for &i in order {
+                hot_words[i] = cur_w;
+                cur_w += chunk[i].2.main as usize;
+            }
+        } else {
+            for &(_, _, ref b) in &chunk {
+                hot_words.push(cur_w);
+                cur_w += b.main as usize;
+            }
         }
         // 2. Lay out cold tails immediately after the chunk's hot section, matching each
         //    block's `main % 4` mod-16 alignment so 8B reloc slots and 16B vector literals
@@ -601,6 +706,9 @@ impl Image {
             if self.blocks.last().is_some_and(|prev| prev.ip > ip) {
                 self.blocks_sorted = false;
             }
+            if b.opt.decisions != 0 {
+                self.decisions.push(self.blocks.len() as u32);
+            }
             self.blocks.push(BlockEnt {
                 ip,
                 code_off: hot_off,
@@ -628,8 +736,17 @@ impl Image {
             }));
             self.relocs.extend(b.relocs.iter().map(|r| RelocEnt::of_split(hot_off, cold_off, main, r)));
             self.assume.extend_from_slice(&b.assume);
-            self.code.extend_from_slice(&b.words[..main as usize]);
+            if schedule.is_none() {
+                self.code.extend_from_slice(&b.words[..main as usize]);
+            }
             cold_tail.push((cold_pads[i], b));
+        }
+        if let Some((order, _)) = schedule {
+            for i in order {
+                let b = &cold_tail[i].1;
+                debug_assert_eq!(AOT_STUBS_BYTES / 4 + self.code.len(), hot_words[i]);
+                self.code.extend_from_slice(&b.words[..b.main as usize]);
+            }
         }
         for (pad, b) in cold_tail {
             for _ in 0..pad {
@@ -641,6 +758,30 @@ impl Image {
         while self.code.len() % 4 != 0 {
             self.code.push(0xD503_201F);
         }
+    }
+
+    /// Reverse-map an image offset without requiring hot offsets to be sorted.
+    /// Cold offsets are monotone, including zero-length tails. For a hot PC
+    /// the first cold offset above it identifies the start of its chunk.
+    /// Search only that chunk (at most 12 KiB of hot code for multiple blocks).
+    pub(super) fn block_at_offset(&self, off: u64) -> Option<(u64, u32)> {
+        let bs = &self.blocks;
+        let i = bs.partition_point(|b| u64::from(b.cold_off) <= off);
+        if let Some(b) = i.checked_sub(1).map(|j| &bs[j]) {
+            let delta = off - u64::from(b.cold_off);
+            if delta < u64::from(b.words - b.main) * 4 {
+                return Some((b.ip, 0x8000_0000 | delta as u32));
+            }
+        }
+        let end = bs.get(i)?.cold_off;
+        for b in bs[i..].iter().take_while(|b| b.code_off < end) {
+            if let Some(delta) = off.checked_sub(u64::from(b.code_off)) {
+                if delta < u64::from(b.main) * 4 {
+                    return Some((b.ip, delta as u32));
+                }
+            }
+        }
+        None
     }
 
     pub(in crate::emu) fn links_of(&self, b: &BlockEnt) -> &[LinkEnt] {

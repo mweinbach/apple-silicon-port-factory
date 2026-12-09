@@ -1730,8 +1730,8 @@ impl Tr<'_> {
     }
 
     /// Branch to the 16-byte-boundary-crossing slow path iff `[XA .. XA + bytes)` crosses a
-    /// 16-byte granule boundary (or is misaligned when `!LSE2`). Preserves NZCV; clobbers only
-    /// `XS`. Returns `None` for 1-byte accesses or statically provably non-crossing `Chk::Abs`
+    /// 16-byte granule boundary (or is misaligned when `!LSE2`). Clobbers `XS` and, only
+    /// for operations replacing every arithmetic flag, NZCV. Returns `None` for 1-byte or safe `Chk::Abs`
     /// constant addresses. When `elem_shifted` is true (register-indexed `lock bts/btr/btc`),
     /// `XA` has been offset by a dynamic multiple of `bytes`, which preserves natural alignment
     /// `(XA & (bytes - 1))` but not `XA & 15`, so static elision requires natural alignment.
@@ -1758,6 +1758,12 @@ impl Tr<'_> {
             Some(self.a.cbnz(false, XS))
         } else {
             self.a.logic_ri(false, 0, XS, XA, enc_logic_imm(15, false).unwrap());
+            if self.opt & OPT_ATOMIC != 0 && matches!(op.x & 63, 0..=4 | 8 | 14 | 15) {
+                // offset + bytes > 16. B.HI reaches even the cold path of a
+                // large block. Keep NZCV intact for XCHG, INC/DEC and bit ops.
+                self.a.addsub_ri(false, true, true, ZR, XS, 16 - bytes, false);
+                return Some(self.a.bcond(HI));
+            }
             self.a.addsub_ri(false, false, false, XS, XS, bytes - 1, false);
             self.a.lsr_i(false, XS, XS, 4);
             Some(self.a.cbnz(false, XS))
@@ -1811,27 +1817,38 @@ impl Tr<'_> {
                 if matches!(sub, 5 | 6) && la & FC != 0 && self.fs.host & FC != 0 && self.fs.mem & FC == 0 {
                     self.flush_flags(FC);
                 }
-                if op.r0 != 0 {
+                // The pinned operand survives the range check and both LSE
+                // paths. XADD with live flags needs a copy of the input after
+                // the architectural source register has received the old value.
+                let src = if op.r0 != 0 {
                     self.a.mov_imm(true, T1, op.imm);
-                } else if matches!(sub, 0..=4 | 13 | 14) {
-                    self.a.mov_rr(true, T1, g(op.r1));
-                }
+                    T1
+                } else if self.opt & OPT_ATOMIC != 0
+                    && (matches!(sub, 0..=4 | 13) || (sub == 14 && la == 0))
+                {
+                    g(op.r1)
+                } else {
+                    if matches!(sub, 0..=4 | 13 | 14) {
+                        self.a.mov_rr(true, T1, g(op.r1));
+                    }
+                    T1
+                };
                 let x = wb == 64;
                 let cross = self.emit_cross16_branch(op, wb / 8, false);
                 // Fast path: single-instruction LSE atomics (FEAT_LSE2 supports misaligned
                 // addresses inside a 16-byte granule with single-copy atomicity).
                 match sub {
-                    0 | 14 => self.a.ldaddal(wb, T1, T0, XA),
+                    0 | 14 => self.a.ldaddal(wb, src, T0, XA),
                     1 => {
-                        self.a.addsub_rr(x, true, false, T2, ZR, T1, 0);
+                        self.a.addsub_rr(x, true, false, T2, ZR, src, 0);
                         self.a.ldaddal(wb, T2, T0, XA);
                     }
                     2 => {
-                        self.a.emit(sf(x) | 0x2A20_03E0 | T1 << 16 | 31 << 5 | T2);
+                        self.a.emit(sf(x) | 0x2A20_03E0 | src << 16 | 31 << 5 | T2);
                         self.a.ldclral(wb, T2, T0, XA);
                     }
-                    3 => self.a.ldsetal(wb, T1, T0, XA),
-                    4 => self.a.ldeoral(wb, T1, T0, XA),
+                    3 => self.a.ldsetal(wb, src, T0, XA),
+                    4 => self.a.ldeoral(wb, src, T0, XA),
                     5 => {
                         self.a.movz(x, T2, 1, 0);
                         self.a.ldaddal(wb, T2, T0, XA);
@@ -1854,7 +1871,7 @@ impl Tr<'_> {
                         let fail = self.a.bcond(NE);
                         self.a.patch(fail, retry);
                     }
-                    _ => self.a.swpal(wb, T1, T0, XA), // 13: xchg
+                    _ => self.a.swpal(wb, src, T0, XA), // 13: xchg
                 }
                 if let Some(cross) = cross {
                     self.atomic_colds.push(super::translate::AtomicCold {
@@ -1862,6 +1879,7 @@ impl Tr<'_> {
                         back: self.a.pos,
                         sub,
                         wb,
+                        src,
                     });
                 }
                 self.a.dmb_ish();
@@ -1877,16 +1895,16 @@ impl Tr<'_> {
                     let need_pf = la & FP != 0;
                     if need_nzcv || need_pf {
                         if sub == 3 {
-                            self.a.logic_rr(x, 1, T2, T0, T1, 0, 0);
+                            self.a.logic_rr(x, 1, T2, T0, src, 0, 0);
                         } else if sub == 4 {
-                            self.a.logic_rr(x, 2, T2, T0, T1, 0, 0);
+                            self.a.logic_rr(x, 2, T2, T0, src, 0, 0);
                         }
                         let sh = 64 - wb;
                         if wb >= 32 {
                             match sub {
-                                0 | 14 => self.a.addsub_rr(x, false, need_nzcv, T5, T0, T1, 0),
-                                1 => self.a.addsub_rr(x, true, need_nzcv, T5, T0, T1, 0),
-                                2 => self.a.logic_rr(x, if need_nzcv { 3 } else { 0 }, T5, T0, T1, 0, 0),
+                                0 | 14 => self.a.addsub_rr(x, false, need_nzcv, T5, T0, src, 0),
+                                1 => self.a.addsub_rr(x, true, need_nzcv, T5, T0, src, 0),
+                                2 => self.a.logic_rr(x, if need_nzcv { 3 } else { 0 }, T5, T0, src, 0, 0),
                                 3 | 4 => {
                                     if need_nzcv {
                                         self.a.logic_rr(x, 3, ZR, T2, T2, 0, 0);
@@ -1900,7 +1918,7 @@ impl Tr<'_> {
                             self.a.lsl_i(true, T3, T0, sh);
                             match sub {
                                 0 | 1 | 2 | 14 => {
-                                    self.a.lsl_i(true, T4, T1, sh);
+                                    self.a.lsl_i(true, T4, src, sh);
                                     if sub == 0 || sub == 14 {
                                         self.a.addsub_rr(true, false, true, T5, T3, T4, 0);
                                     } else if sub == 1 {
@@ -1921,9 +1939,9 @@ impl Tr<'_> {
                             }
                         } else {
                             match sub {
-                                0 | 14 => self.a.addsub_rr(false, false, false, T5, T0, T1, 0),
-                                1 => self.a.addsub_rr(false, true, false, T5, T0, T1, 0),
-                                2 => self.a.logic_rr(false, 0, T5, T0, T1, 0, 0),
+                                0 | 14 => self.a.addsub_rr(false, false, false, T5, T0, src, 0),
+                                1 => self.a.addsub_rr(false, true, false, T5, T0, src, 0),
+                                2 => self.a.logic_rr(false, 0, T5, T0, src, 0, 0),
                                 3 | 4 => {}
                                 5 => self.a.addsub_ri(false, false, false, T5, T0, 1, false),
                                 6 => self.a.addsub_ri(false, true, false, T5, T0, 1, false),
@@ -2001,6 +2019,7 @@ impl Tr<'_> {
                             back: self.a.pos,
                             sub,
                             wb,
+                            src: T1,
                         });
                     }
                     self.a.dmb_ish();
@@ -2012,22 +2031,32 @@ impl Tr<'_> {
                 self.fs.mem |= FC;
             }
             15 => {
-                // cmpxchg [mem], r1
-                self.a.mov_rr(true, T1, g(op.r1));
+                // CMPXCHG never overwrites the desired register until after CASAL.
+                let compact = self.opt & OPT_ATOMIC != 0;
+                let src = if compact {
+                    g(op.r1)
+                } else {
+                    self.a.mov_rr(true, T1, g(op.r1));
+                    T1
+                };
                 let cross = self.emit_cross16_branch(op, wb / 8, false);
                 self.a.mov_rr(wb == 64, T0, g(0));
-                self.a.casal(wb, T0, T1, XA);
+                self.a.casal(wb, T0, src, XA);
                 if let Some(cross) = cross {
                     self.atomic_colds.push(super::translate::AtomicCold {
                         fix: cross,
                         back: self.a.pos,
                         sub,
                         wb,
+                        src,
                     });
                 }
                 self.a.dmb_ish();
                 let sh = 64 - wb;
-                if wb == 64 {
+                if compact && !self.lb_on && wb == 64 && la == 0 {
+                    // No observation of the comparison. The returned old value
+                    // equals the input accumulator on success.
+                } else if wb == 64 {
                     self.a.addsub_rr(true, true, true, T2, g(0), T0, 0);
                 } else if wb == 32 {
                     self.a.addsub_rr(false, true, true, T2, g(0), T0, 0);
@@ -2037,9 +2066,18 @@ impl Tr<'_> {
                     self.a.addsub_rr(true, true, true, T5, T3, T4, 0);
                     self.a.lsr_i(true, T2, T5, sh);
                 }
-                let matched = self.a.bcond(EQ);
-                self.wr_gpr(0, op.w, T0);
-                self.a.bind(matched);
+                if compact && !self.lb_on && wb >= 32 {
+                    if wb == 64 {
+                        self.a.mov_rr(true, g(0), T0);
+                    } else {
+                        // Preserve high RAX on success. A failing CAS writes EAX.
+                        self.a.csel(true, g(0), g(0), T0, EQ);
+                    }
+                } else {
+                    let matched = self.a.bcond(EQ);
+                    self.wr_gpr(0, op.w, T0);
+                    self.a.bind(matched);
+                }
                 if la & FP != 0 {
                     self.a.str(8, T2, XCPU, OFF_PFV);
                 }
@@ -2153,15 +2191,15 @@ impl Tr<'_> {
                     self.a.addsub_rr(false, true, true, ZR, T3, T0, 0);
                 }
                 let no_store = self.a.bcond(NE);
-                self.a.str(c.wb, T1, XA, 0);
+                self.a.str(c.wb, c.src, XA, 0);
                 self.a.bind(no_store);
             } else {
                 match c.sub {
-                    0 | 14 => self.a.addsub_rr(x, false, false, T2, T0, T1, 0),
-                    1 => self.a.addsub_rr(x, true, false, T2, T0, T1, 0),
-                    2 => self.a.logic_rr(x, 0, T2, T0, T1, 0, 0),
-                    3 => self.a.logic_rr(x, 1, T2, T0, T1, 0, 0),
-                    4 => self.a.logic_rr(x, 2, T2, T0, T1, 0, 0),
+                    0 | 14 => self.a.addsub_rr(x, false, false, T2, T0, c.src, 0),
+                    1 => self.a.addsub_rr(x, true, false, T2, T0, c.src, 0),
+                    2 => self.a.logic_rr(x, 0, T2, T0, c.src, 0, 0),
+                    3 => self.a.logic_rr(x, 1, T2, T0, c.src, 0, 0),
+                    4 => self.a.logic_rr(x, 2, T2, T0, c.src, 0, 0),
                     5 => self.a.addsub_ri(x, false, false, T2, T0, 1, false),
                     6 => self.a.addsub_ri(x, true, false, T2, T0, 1, false),
                     7 => self.a.emit(sf(x) | 0x2A20_03E0 | T0 << 16 | 31 << 5 | T2),
@@ -2169,7 +2207,7 @@ impl Tr<'_> {
                     10 => self.a.logic_rr(true, 1, T2, T0, T4, 0, 0),
                     11 => self.a.bic_rr(true, T2, T0, T4),
                     12 => self.a.logic_rr(true, 2, T2, T0, T4, 0, 0),
-                    _ => self.a.mov_rr(x, T2, T1),
+                    _ => self.a.mov_rr(x, T2, c.src),
                 }
                 self.a.str(c.wb, T2, XA, 0);
             }

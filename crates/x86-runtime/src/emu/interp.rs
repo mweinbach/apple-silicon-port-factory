@@ -399,25 +399,30 @@ fn fast_last_bits_on(verify: bool) -> bool {
 
 /// Compute the loop-invariant portion of the mode-flags word for [`BlockCache::sync_fast_gen`].
 #[inline(always)]
-fn burst_base_mode_flags(jit_on: bool, dll_gate: (u64, u64)) -> u32 {
+fn burst_base_mode_flags(jit_on: bool, dll_gate: (u64, u64)) -> u64 {
+    #[cfg(target_arch = "aarch64")]
+    let arm = (if fast::arm64::enabled() { fast::arm64::MODE_BIT } else { 0 })
+        | (if fast::loops::enabled() { fast::loops::MODE_BIT } else { 0 });
+    #[cfg(not(target_arch = "aarch64"))]
+    let arm = 0;
     let gate_hash = (((dll_gate.0 >> 12) ^ (dll_gate.1 >> 12)) as u32) << 16;
     #[cfg(not(test))]
     let fast_bit = u32::from(fast_enabled()) << 11;
     #[cfg(test)]
     let fast_bit = 0u32;
-    (u32::from(jit_on) << 4)
+    u64::from((u32::from(jit_on) << 4)
         | (u32::from(crate::exe::aw2_registry_active()) << 5)
         | (u32::from(exe_route_off()) << 6)
         | (u32::from(dll_route_enabled()) << 7)
         | (u32::from(dll_chkstk_enabled()) << 8)
         | (u32::from(dll_stack_pos_enabled()) << 9)
         | fast_bit
-        | gate_hash
+        | gate_hash) | arm
 }
 
 /// Combine [`burst_base_mode_flags`] with per-burst dynamic bits (`jit_tag`, `aot`, test overrides).
 #[inline(always)]
-fn burst_mode_flags_from_base(base: u32, jit_ptr: *const jit::JitCache) -> u32 {
+fn burst_mode_flags_from_base(base: u64, jit_ptr: *const jit::JitCache) -> u64 {
     #[cfg(target_arch = "aarch64")]
     let jit_tag = unsafe { (*jit_ptr).mode_tag() as u32 };
     #[cfg(not(target_arch = "aarch64"))]
@@ -436,7 +441,7 @@ fn burst_mode_flags_from_base(base: u32, jit_ptr: *const jit::JitCache) -> u32 {
         | (u32::from(regfile::test_off()) << 14);
     #[cfg(not(test))]
     let test_bits = 0u32;
-    base | (jit_tag & 0xF) | (aot_on << 10) | test_bits
+    base | u64::from((jit_tag & 0xF) | (aot_on << 10) | test_bits)
 }
 
 /// Compact out-of-line interpreter burst loop: executes pre-decoded [`fast::FastOp`] blocks
@@ -470,6 +475,197 @@ unsafe fn interp_burst(
     let mut op = blk_start;
     let mut left = cur_len - 1;
     let mut n = 0u32;
+
+    // The token allocation cannot change during a burst. No guest callbacks
+    // or new decodes occur until we return to the outer interpreter.
+    #[cfg(target_arch = "aarch64")]
+    let arm_tokens = unsafe { (*blocks_ptr).arm_tokens.as_ptr() };
+    macro_rules! start_block {
+        () => {{
+            #[cfg(target_arch = "aarch64")]
+            {
+                let mut entry = unsafe { &*index_base.add(cur_slot) };
+                let mut count = entry.burst_tag;
+                if count == fast::loops::ENTRY_TAG {
+                    count = 0;
+                    let prefix = fast::loops::frame::length(entry.burst_data);
+                    if prefix > BLK_MAX_INSNS {
+                        if let Some(boundary) = (*blocks_ptr).loops.setup_boundary(
+                            &(*blocks_ptr).index, &(*blocks_ptr).ops, blk_ip, fast_gen, budget - n,
+                        ) {
+                            left = boundary - 1;
+                            if left >= 3 {
+                                let setup = core::slice::from_raw_parts(op, boundary);
+                                let done = fast::loops::frame::run(cpu, setup);
+                                op = op.add(done);
+                                left -= done;
+                                n += done as u32;
+                            }
+                        }
+                    } else if budget - n >= blk_len as u32 && (1..blk_len).contains(&prefix) {
+                        let head = (*op.add(prefix)).ip;
+                        let slot = BlockCache::slot(head);
+                        let inner = &*index_base.add(slot);
+                        if inner.ip == head && inner.fast_gen == fast_gen && inner.gen == 0
+                            && inner.burst_tag == fast::loops::TAG
+                            && usize::from(inner.len) == blk_len - prefix
+                            && (*ops_base.add(inner.off as usize)).ip == head
+                        {
+                            // The first loop instruction is the sentinel for
+                            // frame dispatch. When the setup completes, enter
+                            // the independently stamped head directly.
+                            let setup = core::slice::from_raw_parts(op, prefix + 1);
+                            let done = fast::loops::frame::enter(cpu, setup, entry.burst_data);
+                            n += done as u32;
+                            if done == prefix {
+                                #[cfg(test)]
+                                TEST_INTERP_BURST_CHAINS.with(|c| c.set(c.get().wrapping_add(1)));
+                                cpu.rip = head;
+                                cur_slot = slot;
+                                blk_ip = head;
+                                blk_start = ops_base.add(inner.off as usize);
+                                blk_len = inner.len as usize;
+                                op = blk_start;
+                                left = blk_len - 1;
+                                entry = inner;
+                                count = inner.burst_tag;
+                            } else {
+                                op = op.add(done);
+                                left = prefix - done - 1;
+                            }
+                        }
+                    }
+                }
+                // A tight budget must observe exactly the same intermediate
+                // flags, register widths, last IP and resume slot as FastOp.
+                if count == fast::loops::TAG {
+                    debug_assert_eq!(entry.fast_gen, fast_gen);
+                    // Execute only whole trips. Leave the last Jcc to the
+                    // normal dispatcher for short/near exits and chain lookup.
+                    let trips = unsafe {
+                        (*blocks_ptr).loops.run(cpu, entry.burst_data, entry.off, blk_len, budget - n)
+                    };
+                    if trips != 0 {
+                        #[cfg(test)]
+                        TEST_INTERP_BURST_CHAINS.with(|c| c.set(c.get() + u64::from(trips - 1)));
+                        n += trips * blk_len as u32 - 1;
+                        op = unsafe { op.add(left) };
+                        left = 0;
+                    }
+                } else if matches!(
+                    count,
+                    fast::loops::region::TAG | fast::loops::SPLIT_TAG | fast::loops::region::streams::TAG
+                        | fast::loops::scalar::REGION_CALL | fast::loops::scalar::REGION_BRANCH
+                ) {
+                    // Interior blocks must be independently stamped in this
+                    // epoch. The region never fills the cache or invokes a host.
+                    let progress = if count == fast::loops::region::streams::TAG {
+                        (*blocks_ptr).loops.streams.run(
+                            cpu, &(*blocks_ptr).index, &(*blocks_ptr).ops, blk_ip, fast_gen, budget - n,
+                        )
+                    } else if count == fast::loops::SPLIT_TAG {
+                        (*blocks_ptr).loops.run_split(
+                            cpu, &(*blocks_ptr).index, &(*blocks_ptr).ops, blk_ip, fast_gen, budget - n,
+                        )
+                    } else {
+                        fast::loops::region::run(
+                            cpu, &(*blocks_ptr).index, &(*blocks_ptr).ops, blk_ip, fast_gen, budget - n,
+                        )
+                    };
+                    if let Some(done) = progress {
+                        n += done.steps;
+                        #[cfg(test)]
+                        TEST_INTERP_BURST_CHAINS.with(|c| c.set(c.get() + u64::from(done.chains)));
+                        match done.resume {
+                            fast::loops::region::Resume::Branch(slot)
+                            | fast::loops::region::Resume::Before(slot, _) => {
+                                let last = *index_base.add(slot);
+                                cur_slot = slot;
+                                blk_ip = last.ip;
+                                blk_start = ops_base.add(last.off as usize);
+                                blk_len = last.len as usize;
+                                left = match done.resume {
+                                    fast::loops::region::Resume::Before(_, rest) => {
+                                        cpu.rip = blk_ip;
+                                        rest
+                                    }
+                                    _ => 0,
+                                };
+                                // SAFETY: the region validated this block. The resume
+                                // point has exactly `left` operations after it.
+                                op = unsafe { blk_start.add(blk_len - left - 1) };
+                            }
+                            fast::loops::region::Resume::Returned(last_ip) => {
+                                return BurstExit {
+                                    fx: fast::Fx::Done, steps: n, last_ip, next_off: 0, next_left: 0,
+                                };
+                            }
+                        }
+                    }
+                } else if (fast::loops::prefix::FIRST..=fast::loops::VECTOR_TAG).contains(&count) {
+                    let len = fast::loops::prefix::count(count, entry.burst_data);
+                    if len <= left && (len as u32) < budget - n {
+                        let prefix = unsafe { core::slice::from_raw_parts(op, len) };
+                        let done = fast::loops::prefix::execute(cpu, prefix, count, entry.burst_data);
+                        op = op.add(done);
+                        left -= done;
+                        n += done as u32;
+                        if done == len && left >= 2 && (left as u32) < budget - n {
+                            let tail = core::slice::from_raw_parts(op, left + 1);
+                            let done = fast::loops::frame::run(cpu, tail);
+                            op = op.add(done);
+                            left -= done;
+                            n += done as u32;
+                        }
+                    }
+                } else if (fast::loops::scalar::FIRST..=fast::loops::scalar::LAST).contains(&count) {
+                    let len = fast::loops::scalar::count(count);
+                    if (1..=left).contains(&len) && (len as u32) < budget - n {
+                        // SAFETY: the block stamp owns this exact token span.
+                        // Validate each successor separately before chaining.
+                        let progress = unsafe {
+                            fast::loops::scalar::run_chain(cpu, &*blocks_ptr, cur_slot, fast_gen, budget - n)
+                        };
+                        #[cfg(test)]
+                        TEST_INTERP_BURST_CHAINS.with(|c| c.set(c.get() + u64::from(progress.chains)));
+                        if progress.slot != cur_slot {
+                            cur_slot = progress.slot;
+                            let last = *index_base.add(cur_slot);
+                            blk_ip = last.ip;
+                            blk_start = ops_base.add(last.off as usize);
+                            blk_len = last.len as usize;
+                        }
+                        n += progress.steps;
+                        if progress.done == blk_len {
+                            // Forward the result without repeating a guest memory read.
+                            return BurstExit {
+                                fx: progress.exit,
+                                steps: n,
+                                // SAFETY: the stamped block ends at this consumed transfer.
+                                last_ip: unsafe { (*blk_start.add(blk_len - 1)).ip },
+                                next_off: 0,
+                                next_left: 0,
+                            };
+                        }
+                        op = blk_start.add(progress.done);
+                        left = blk_len - progress.done - 1;
+                    }
+                } else if count != 0 && n + u32::from(count) < budget {
+                    debug_assert_eq!(entry.fast_gen, fast_gen);
+                    debug_assert!(usize::from(count) <= left);
+                    // SAFETY: the stamp ties this head to both arena offsets.
+                    // The guard leaves the following instruction for Rust.
+                    unsafe {
+                        fast::arm64::run(cpu, op, arm_tokens.add(entry.off as usize), count, entry.burst_data);
+                        op = op.add(usize::from(count));
+                    }
+                    left -= usize::from(count);
+                    n += u32::from(count);
+                }
+            }
+        }};
+    }
+    start_block!();
 
     macro_rules! resolve_chain {
         ($target:expr, $is_fall:expr) => {{
@@ -518,12 +714,17 @@ unsafe fn interp_burst(
         let mut fx = fast::exec(cpu, &*op);
         n += 1;
         if matches!(fx, fast::Fx::FuseJcc) {
-            // `fast::fuse` guarantees the next slot of this block is the paired `K_JCC` (end of block).
-            op = op.add(1);
-            left -= 1;
-            cpu.rip = (*op).ip.wrapping_add((*op).len as u64);
-            fx = fast::exec(cpu, &*op);
-            n += 1;
+            // The compare and branch are two guest instructions. At a cut,
+            // the ordinary sequential exit below saves the Jcc resume slot.
+            if n < budget {
+                op = op.add(1);
+                left -= 1;
+                cpu.rip = (*op).ip.wrapping_add((*op).len as u64);
+                fx = cpu.fast_jcc(&*op);
+                n += 1;
+            } else {
+                fx = fast::Fx::Done;
+            }
         }
         match fx {
             fast::Fx::Done => {
@@ -564,6 +765,7 @@ unsafe fn interp_burst(
                     blk_len = len;
                     op = ptr;
                     left = len - 1;
+                    start_block!();
                     continue;
                 }
                 return BurstExit {
@@ -586,6 +788,7 @@ unsafe fn interp_burst(
                         blk_len = len;
                         op = ptr;
                         left = len - 1;
+                        start_block!();
                         continue;
                     }
                 }
@@ -613,6 +816,7 @@ unsafe fn interp_burst(
                             blk_len = len;
                             op = ptr;
                             left = len - 1;
+                            start_block!();
                             continue;
                         }
                     }
@@ -813,6 +1017,8 @@ unsafe fn emu_run_region(
     let jit_on = jit::enabled() && !verify && !prof_mnem && !precise;
     // Diagnostic translator coverage counters (`AW2_JIT_STATS`, default off).
     let jstats = jit_on && jit_stats::enabled();
+    #[cfg(target_arch = "aarch64")]
+    let loop_stats = fast::loops::stats();
     let mut jstats_rip = false;
     // Set after a translator side exit: interpret the next instruction before re-entering.
     let mut jit_skip = false;
@@ -1068,13 +1274,15 @@ unsafe fn emu_run_region(
                 }
             }
             if !verify || !fast::verifiable(op.kind) {
+                #[cfg(target_arch = "aarch64")]
+                let first_step = g.steps;
                 let fx;
                 if !verify && !prof_mnem_fast && !precise && !nan_step && !soft_flush && !strict_active {
                     let burst_ok = if !prof_mnem && !jstats && !skipped_jit {
                         if let Some((slot, blk_len)) = head_slot {
                             let mflags = burst_mode_flags_from_base(burst_base_flags, jit_ptr);
                             let fast_gen = (*blocks_ptr).sync_fast_gen(mflags);
-                            let ent = &mut *(*blocks_ptr).index.as_mut_ptr().add(slot);
+                            let ent = *(*blocks_ptr).index.as_ptr().add(slot);
                             if ent.ip == cur_ip
                                 && ent.off as usize == cur_off
                                 && ent.len as usize == blk_len
@@ -1097,7 +1305,68 @@ unsafe fn emu_run_region(
                                         && !is_routed_dll_stub(cur_ip)
                                         && BlockCache::resolve(blocks_ptr, cur_ip).is_none();
                                     if safe {
-                                        ent.fast_gen = fast_gen;
+                                        #[cfg(target_arch = "aarch64")]
+                                        {
+                                            // The index, decode arena and optional side
+                                            // tables are disjoint allocations on this thread.
+                                            let ops = unsafe { &(*blocks_ptr).ops };
+                                            let block = &ops[cur_off..cur_off + blk_len];
+                                            let plan = if mflags & fast::loops::MODE_BIT != 0 {
+                                                if let Some(id) = (*blocks_ptr).loops.prepare_cached(
+                                                    block, ent.off, ops, &mut (*blocks_ptr).index, fast_gen,
+                                                ) {
+                                                    Some((fast::loops::TAG, id))
+                                                } else if fast::loops::region::streams::candidate(block) {
+                                                    Some((fast::loops::region::streams::TAG, 0))
+                                                } else if fast::loops::region::candidate(block) {
+                                                    Some(fast::loops::scalar::prepare_region(
+                                                        ops, unsafe { &mut (*blocks_ptr).arm_tokens },
+                                                        cur_off, blk_len,
+                                                    ))
+                                                } else if let Some(n) = fast::loops::region::entry_prefix(block) {
+                                                    let setup = &block[..usize::from(n)];
+                                                    Some((fast::loops::ENTRY_TAG, fast::loops::frame::prepare(setup).unwrap_or(n)))
+                                                } else {
+                                                    fast::loops::prefix::plan(block)
+                                                        .or_else(|| fast::loops::scalar::prepare(
+                                                            ops, unsafe { &mut (*blocks_ptr).arm_tokens },
+                                                            cur_off, blk_len,
+                                                        ))
+                                                }
+                                            } else {
+                                                None
+                                            };
+                                            let ent = &mut *(*blocks_ptr).index.as_mut_ptr().add(slot);
+                                            (ent.burst_tag, ent.burst_data) = if let Some(tag) = plan {
+                                                tag
+                                            } else if mflags & fast::arm64::MODE_BIT != 0 {
+                                                fast::arm64::prepare(
+                                                    ops, unsafe { &mut (*blocks_ptr).arm_tokens },
+                                                    cur_off, blk_len,
+                                                )
+                                            } else {
+                                                (0, 0)
+                                            };
+                                            fast::loops::scalar::prepare_edges(ent, &block[blk_len - 1]);
+                                            // SAFETY: this thread owns the cache. The
+                                            // edge table is disjoint from the borrowed
+                                            // decode arena and index entry.
+                                            unsafe {
+                                                (*blocks_ptr).scalar_edges.publish(ent.burst_tag);
+                                            }
+                                        }
+                                        (*(*blocks_ptr).index.as_mut_ptr().add(slot)).fast_gen = fast_gen;
+                                        #[cfg(target_arch = "aarch64")]
+                                        if mflags & fast::loops::MODE_BIT != 0 {
+                                            let last = &*ops_base.add(cur_off + blk_len - 1);
+                                            if blk_len == BLK_MAX_INSNS
+                                                || (last.kind == fast::K_JCC && last.imm < cur_ip)
+                                            {
+                                                let _ = (*blocks_ptr).loops.attach_split(
+                                                    &mut (*blocks_ptr).index, &(*blocks_ptr).ops, slot, fast_gen,
+                                                );
+                                            }
+                                        }
                                     }
                                     safe
                                 };
@@ -1115,12 +1384,9 @@ unsafe fn emu_run_region(
                     } else {
                         None
                     };
+                    let step_cap = (MAX_STEPS - g.steps + 1).min(g.sample_left.max(1) as usize) as u32;
                     if let Some((slot, blk_len, fast_gen)) = burst_ok {
-                        let step_cap = (MAX_STEPS - g.steps + 1).min(u32::MAX as usize) as u32;
-                        let burst_budget = INTERP_BURST_BUDGET
-                            .min(g.sample_left.max(1))
-                            .min(step_cap)
-                            .max(1);
+                        let burst_budget = INTERP_BURST_BUDGET.min(step_cap);
                         let exit = interp_burst(
                             &mut cpu,
                             blocks_ptr,
@@ -1145,7 +1411,7 @@ unsafe fn emu_run_region(
                         prev_ip = exit.last_ip;
                         fx = exit.fx;
                     } else {
-                        let (f, n, last) = fast::run_chain(&mut cpu, op, blk_left, g.sample_left.max(1));
+                        let (f, n, last) = fast::run_chain(&mut cpu, op, blk_left, step_cap);
                         let extra = (n - 1) as usize;
                         if jit_on || strict_active {
                             aot_strict::record_interp_fast(
@@ -1177,32 +1443,19 @@ unsafe fn emu_run_region(
                     } else {
                         None
                     };
-                    let mut f = fast::exec(&mut cpu, op);
+                    let f = fast::exec(&mut cpu, op);
                     if let Some(ref pf) = pre_fp {
                         crate::diag::post_ins(pf, &cpu, cur_ip, &*ins_base.add(cur_off));
                     }
-                    if let fast::Fx::FuseJcc = f {
-                        // `fuse` guarantees the next slot of this block is the jcc.
-                        let j_off = blk_off;
-                        let j = &*ops_base.add(j_off);
-                        if jit_on || strict_active {
-                            aot_strict::record_interp_fast(
-                                j.ip,
-                                (*ins_base.add(j_off)).mnemonic(),
-                                1,
-                            );
-                        }
-                        if jstats {
-                            jit_stats::interp(j.ip, (*ins_base.add(j_off)).mnemonic(), false);
-                        }
-                        blk_off += 1;
-                        blk_left -= 1;
-                        g.steps += 1;
-                        prev_ip = j.ip;
-                        cpu.rip = j.ip.wrapping_add(j.len as u64);
-                        f = fast::exec(&mut cpu, j);
-                    }
-                    fx = f;
+                    // This path has per-instruction observers. Dispatch the
+                    // branch separately so it has its own sample and charge.
+                    fx = if matches!(f, fast::Fx::FuseJcc) { fast::Fx::Done } else { f };
+                }
+                #[cfg(target_arch = "aarch64")]
+                if loop_stats {
+                    // Includes the already charged first instruction, whether
+                    // the dispatcher ran a single op, a chain or many trips.
+                    fast::loops::record_interpreted(g.steps - first_step + 1);
                 }
                 if let Some(r) = apply_fx(&mut cpu, fx, entry_ip, blocks_ptr, sp_ptr, prof) {
                     return r;
@@ -1218,6 +1471,10 @@ unsafe fn emu_run_region(
             shadow = Some(s);
         }
 
+        #[cfg(target_arch = "aarch64")]
+        if loop_stats {
+            fast::loops::record_interpreted(1);
+        }
         let ins = *ins_base.add(cur_off);
 
         let mn = ins.mnemonic();
@@ -1495,4 +1752,84 @@ unsafe fn emu_run_region(
         note_null_call();
     }
     (cpu.abi_gpr(0), cpu.xmm[0])
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
+#[test]
+fn arm64_interpreter_budget_and_resume_match_for_every_cut() {
+    use super::jit_tests::arena_alloc;
+    let bytes = [
+        0xb8u8, 0xff, 0xff, 0xff, 0x8f, // mov eax, imm32
+        0x48, 0x01, 0xd0,                // add rax, rdx
+        0x41, 0x31, 0xc0,                // xor r8d, eax
+        0x48, 0x83, 0xc2, 5,             // add rdx, 5
+        0x48, 0x83, 0xe0, 0xf7,          // and rax, -9
+        0x83, 0xe9, 1,                   // sub ecx, 1 (flags live)
+        0x75, 0xe8, 0xc3,                // jnz start / ret
+    ];
+    let mem = arena_alloc(1024, 64);
+    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), mem, bytes.len()) };
+    let ip = mem as u64;
+    let slot = BlockCache::slot(ip);
+    let mut bc = Box::new(BlockCache::new());
+    let (off, len) = unsafe { BlockCache::get(&mut *bc, ip, &mut 0) }.ok().unwrap();
+    let epoch = bc.sync_fast_gen(fast::arm64::MODE_BIT);
+    bc.index[slot].fast_gen = epoch;
+    let (count, writes) = fast::arm64::prepare(&bc.ops, &mut bc.arm_tokens, off, len);
+    assert_eq!((len, count), (7, 5));
+    for budget in 1..=51 {
+        let mut execute = |enabled: bool| {
+            bc.index[slot].burst_tag = if enabled { count } else { 0 };
+            bc.index[slot].burst_data = writes;
+            let mut cpu = Cpu::new_zeroed();
+            cpu.rip = ip;
+            cpu.jx.lb_on = 1;
+            cpu.last_bits.fill(8);
+            cpu.gpr[1] = 7;
+            cpu.gpr[2] = u64::MAX;
+            cpu.of = true;
+            cpu.cf = true;
+            let exit = unsafe { interp_burst(&mut cpu, &mut *bc, slot, off, len, epoch, budget) };
+            let restart = (exit.steps, exit.last_ip, exit.next_off, exit.next_left, core::mem::discriminant(&exit.fx));
+            let flags = (cpu.cf, cpu.of, cpu.sf, cpu.zf, cpu.pfv);
+            (cpu.gpr, cpu.rip, flags, cpu.last_bits, restart)
+        };
+        fast::arm64::EXECUTED.with(|c| c.set(0));
+        assert_eq!(execute(false), execute(true), "budget={budget}");
+        assert_eq!(fast::arm64::EXECUTED.with(|c| c.get() != 0), budget > 5);
+    }
+
+    // A mode change invalidates the warm chain. Test the real entry and its
+    // stamping path without relying on manually initialized metadata.
+    jit::force(2);
+    // When both are available, a complete loop supersedes the prefix.
+    for (enabled, loops) in [(false, false), (true, false), (true, true), (false, true), (true, false), (false, false)] {
+        fast::arm64::FORCE.with(|f| f.set(Some(enabled)));
+        fast::arm64::EXECUTED.with(|c| c.set(0));
+        fast::loops::FORCE.with(|f| f.set(Some(loops)));
+        fast::loops::EXECUTED.with(|c| c.set(0));
+        let (return_value, _) = unsafe {
+            super::emu_run_full(ip, [7, u64::MAX, 0, 0, 0, 0, 0, 0], [0; 4], [0; 8])
+        };
+        assert_eq!(return_value, (0x8fff_ffffu64 + 29) & !8);
+        assert_eq!(super::test_last_steps(), 50);
+        assert_eq!(fast::arm64::EXECUTED.with(|c| c.get()), if enabled && !loops { 35 } else { 0 });
+        assert_eq!(fast::loops::EXECUTED.with(|c| c.get()), if loops { 48 } else { 0 });
+    }
+    fast::arm64::FORCE.with(|f| f.set(None));
+    fast::loops::FORCE.with(|c| c.set(None));
+    jit::force(0);
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
+mod loop_tests;
+
+/// Time the real interpreter burst with an already decoded, independently
+/// stamped, single-block loop. The bench verifies the exact charge and exit.
+#[cfg(all(test, target_arch = "aarch64"))]
+pub(super) unsafe fn test_loop_burst(cpu: &mut Cpu, bc: &mut BlockCache, slot: usize, budget: u32) -> u32 {
+    let e = bc.index[slot];
+    let exit = interp_burst(cpu, bc, slot, e.off as usize, e.len as usize, e.fast_gen, budget);
+    assert!(matches!(exit.fx, fast::Fx::Done));
+    exit.steps
 }

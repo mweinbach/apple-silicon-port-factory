@@ -220,6 +220,7 @@ struct Args {
     aot_to_o: Option<std::path::PathBuf>,
     out_path: Option<std::path::PathBuf>,
     static_platform: String,
+    static_exe_base: Option<usize>,
     aot_max_funcs: usize,
     aot_dir: Option<std::path::PathBuf>,
     aot_pcmap: bool,
@@ -259,6 +260,7 @@ fn usage() -> ! {
            --aot-to-o FILE.aot     convert an existing v5 .aot cache file into an ARM64 Mach-O .o (use with --out FILE.o)\n\
            --out PATH              output path for --aot-to-o\n\
            --static-platform PLAT  Mach-O platform for --emit-static-o / --aot-to-o: ios (default), ios-sim, macos\n\
+           --static-exe-base HEX   macOS object build: exact 64 KiB-aligned EXE base, pack movable DLLs after high EXEs\n\
            --aot-max-funcs N       cap discovered PE function roots per module during --prewarm-aot (0 = all)\n\
            --aot-dir DIR           override AOT block-cache directory ($PORT_AOT_DIR / $AW2_DLL_AOT_DIR)\n\
            --aot-pcmap             emit separate opt-in .pcmap sidecar files mapping native AOT PCs to guest ops ($PORT_AOT_PCMAP=1)\n\
@@ -356,6 +358,7 @@ fn try_parse_args_from<I: IntoIterator<Item = String>>(iter: I) -> anyhow::Resul
         aot_to_o: None,
         out_path: None,
         static_platform: "ios".into(),
+        static_exe_base: None,
         aot_max_funcs: 0,
         aot_dir: None,
         aot_pcmap: false,
@@ -455,6 +458,17 @@ fn try_parse_args_from<I: IntoIterator<Item = String>>(iter: I) -> anyhow::Resul
             "--static-platform" => {
                 a.static_platform = next_val(&mut it, "--static-platform")?;
             }
+            "--static-exe-base" => {
+                let raw = next_val(&mut it, "--static-exe-base")?;
+                let base = raw.strip_prefix("0x")
+                    .filter(|s| s.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .and_then(|s| usize::from_str_radix(s, 16).ok())
+                    .filter(|&b| (1usize << 32..1usize << 47).contains(&b) && b & 0xffff == 0)
+                    .ok_or_else(|| usage_err("--static-exe-base expects a 64 KiB-aligned 0x address in [4 GiB, 128 TiB)"))?;
+                if a.static_exe_base.replace(base).is_some() {
+                    return Err(usage_err("duplicate --static-exe-base"));
+                }
+            }
             "--aot-max-funcs" => {
                 let raw = next_val(&mut it, "--aot-max-funcs")?;
                 a.aot_max_funcs = raw
@@ -545,6 +559,12 @@ fn try_parse_args_from<I: IntoIterator<Item = String>>(iter: I) -> anyhow::Resul
             }
         }
     }
+    if a.static_exe_base.is_some()
+        && (a.emit_static_o.is_none() || a.aot_to_o.is_some()
+            || !matches!(a.static_platform.trim().to_ascii_lowercase().as_str(), "macos" | "darwin" | "osx"))
+    {
+        return Err(usage_err("--static-exe-base requires --emit-static-o with --static-platform macos"));
+    }
     #[cfg(target_os = "macos")]
     if a.verify_vulkan_package
         && (a.knobs
@@ -566,69 +586,72 @@ fn try_parse_args_from<I: IntoIterator<Item = String>>(iter: I) -> anyhow::Resul
 /// EXE's preferred base window `(probe_base, probe_size)` when deterministic
 /// placement is requested (lifted shards, offline AOT prewarming, or matching
 /// `.aot` caches), retrying ASLR if macOS placed host mappings there.
-fn ensure_avx_env(args: &Args, probe_window: Option<(usize, usize)>) {
+fn ensure_avx_env(args: &Args, probe_window: Option<(usize, usize)>) -> Option<loader::ImageReservation> {
+    let mut reserved = None;
     let no_retry = std::env::var("PORT_NO_BASE_RETRY").is_ok_and(|v| v == "1");
     if let (false, Some((probe_base, probe_size))) = (no_retry, probe_window) {
         if (0x1_0000_0000..0x1_7F00_0000).contains(&probe_base)
             && probe_size > 0
             && probe_base.checked_add(probe_size).is_some_and(|e| e <= 0x1_7F00_0000)
         {
-            unsafe {
-                let p = libc::mmap(
-                    probe_base as *mut libc::c_void,
-                    probe_size,
-                    libc::PROT_NONE,
-                    libc::MAP_PRIVATE | libc::MAP_ANON,
-                    -1,
-                    0,
-                );
-                if p != libc::MAP_FAILED {
-                    libc::munmap(p, probe_size);
+            // Hold the address across logger, process, and builtin setup.
+            // An unmap followed by a second mmap races ordinary allocations.
+            let actual = match loader::ImageReservation::try_reserve(probe_base, probe_size) {
+                Ok(slot) => {
+                    reserved = Some(slot);
+                    probe_base
                 }
-                let tries: u32 = std::env::var("AW2_ASLR_RETRY")
-                    .or_else(|_| std::env::var("PORT_ASLR_RETRY"))
-                    .ok()
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(0);
-                boot_log_line(&format!(
-                    "mmap probe for 0x{probe_base:x}+0x{probe_size:x} returned 0x{:x} (AW2_ASLR_RETRY={tries})",
-                    p as usize
-                ));
-                if p as usize != probe_base {
-                    if tries < 16 {
-                        if let Ok(exe) = std::env::current_exe() {
-                            boot_log_line(&format!(
-                                "0x{probe_base:x}+0x{probe_size:x} occupied (got 0x{:x}), re-execing ({}/16): {}",
-                                p as usize,
-                                tries + 1,
-                                exe.display()
-                            ));
-                            use std::os::unix::process::CommandExt;
-                            let err = std::process::Command::new(exe)
-                                .args(std::env::args_os().skip(1))
-                                .env("AW2_ASLR_RETRY", (tries + 1).to_string())
-                                .env("PORT_ASLR_RETRY", (tries + 1).to_string())
-                                .exec();
-                            boot_log_line(&format!("re-exec with AW2_ASLR_RETRY failed: {err}"));
-                        }
-                    } else {
+                Err(actual) => actual,
+            };
+            let tries: u32 = std::env::var("AW2_ASLR_RETRY")
+                .or_else(|_| std::env::var("PORT_ASLR_RETRY"))
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            boot_log_line(&format!(
+                "mmap probe for 0x{probe_base:x}+0x{probe_size:x} returned 0x{:x} (AW2_ASLR_RETRY={tries})",
+                actual
+            ));
+            if actual != probe_base {
+                if tries < 16 {
+                    if let Ok(exe) = std::env::current_exe() {
                         boot_log_line(&format!(
-                            "warning: 0x{probe_base:x}+0x{probe_size:x} still occupied after 16 ASLR retries; continuing with relocated base"
+                            "0x{probe_base:x}+0x{probe_size:x} occupied (got 0x{:x}), re-execing ({}/16): {}",
+                            actual,
+                            tries + 1,
+                            exe.display()
                         ));
+                        use std::os::unix::process::CommandExt;
+                        let err = std::process::Command::new(exe)
+                            .args(std::env::args_os().skip(1))
+                            .env("AW2_ASLR_RETRY", (tries + 1).to_string())
+                            .env("PORT_ASLR_RETRY", (tries + 1).to_string())
+                            .exec();
+                        boot_log_line(&format!("re-exec with AW2_ASLR_RETRY failed: {err}"));
                     }
+                } else {
+                    boot_log_line(&format!(
+                        "warning: 0x{probe_base:x}+0x{probe_size:x} still occupied after 16 ASLR retries; continuing with relocated base"
+                    ));
                 }
             }
+        } else if probe_base >= 0x1_7F00_0000
+            && probe_base.checked_add(probe_size).is_some_and(|end| end <= 1 << 47)
+        {
+            // A macOS layout above the usual low guest window doesn't
+            // compete with the main Mach-O slide. Do not retry host ASLR.
+            reserved = loader::ImageReservation::try_reserve(probe_base, probe_size).ok();
         }
     }
     #[cfg(target_arch = "x86_64")]
     {
         use std::os::unix::process::CommandExt;
         if args.no_avx || std::env::var_os("ROSETTA_ADVERTISE_AVX").is_some() {
-            return;
+            return reserved;
         }
         let exe = match std::env::current_exe() {
             Ok(e) => e,
-            Err(_) => return,
+            Err(_) => return reserved,
         };
         boot_log_line("re-execing x86_64 binary with ROSETTA_ADVERTISE_AVX=1");
         let err = std::process::Command::new(exe).args(std::env::args_os().skip(1)).env("ROSETTA_ADVERTISE_AVX", "1").exec();
@@ -636,6 +659,7 @@ fn ensure_avx_env(args: &Args, probe_window: Option<(usize, usize)>) {
     }
     #[cfg(not(target_arch = "x86_64"))]
     let _ = args;
+    reserved
 }
 
 fn translated() -> bool {
@@ -2010,7 +2034,7 @@ fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
         .and_then(|m| m.preferred_base_retry)
         .or_else(|| plugin_defaults.map(|d| d.preferred_base_retry))
         .unwrap_or(false);
-    if !embedded_host {
+    let exe_reservation = if !embedded_host {
         let probe_pe_path = args
             .pe_path
             .clone()
@@ -2018,13 +2042,17 @@ fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
         let pe_win = loader::peek_pe_preferred_window(&probe_pe_path);
         let probe_window = match pe_win {
             Some((pe_base, pe_size, false)) => {
-                let aot_base = x86_runtime::emu::exec_mem::static_aot_preferred_base(&norm)
+                let static_base = args.static_exe_base
+                    .or_else(|| x86_runtime::emu::exec_mem::static_aot_preferred_base(&norm));
+                let aot_base = static_base
                     .or_else(|| x86_runtime::emu::aot_cached_preferred_base(&norm, pe_size));
                 let prewarm_exe = args.prewarm_aot || args.emit_static_o.is_some();
                 let live_run = !args.no_run && !args.list_exports && !args.ops_report;
-                if preferred_base_retry || prewarm_exe || (live_run && aot_base.is_some()) {
+                // A linked runner can occupy the guest's preferred window.
+                // Exercise the same placement policy in load-only checks.
+                if preferred_base_retry || prewarm_exe || static_base.is_some() || (live_run && aot_base.is_some()) {
                     let target_base = aot_base.unwrap_or(pe_base);
-                    let target_size = if preferred_base_retry {
+                    let target_size = if preferred_base_retry && static_base.is_none() {
                         pe_size.max(0x0400_0000)
                     } else {
                         pe_size
@@ -2037,7 +2065,22 @@ fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
             Some(_) => None,
             None => preferred_base_retry.then_some((0x1_4000_0000, 0x0400_0000)),
         };
-        ensure_avx_env(&args, probe_window);
+        ensure_avx_env(&args, probe_window)
+    } else {
+        None
+    };
+    // A linked EXE can fit while earlier host allocations still occupy one
+    // of its DLLs. Hold available slots before process and builtin setup.
+    let mut dependencies = Vec::new();
+    if exe_reservation.is_some() {
+        for (name, base, size) in x86_runtime::emu::exec_mem::static_aot_dependency_windows(&norm) {
+            match loader::ImageReservation::try_reserve(base, size) {
+                Ok(slot) => dependencies.push((name, slot)),
+                Err(actual) => boot_log_line(&format!(
+                    "static AOT slot for {name} at {base:#x}+{size:#x} unavailable (got {actual:#x})"
+                )),
+            }
+        }
     }
     {
         use std::io::Write;
@@ -2116,17 +2159,17 @@ fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
     }
     w::set_guest_dispatcher(x86_runtime::exe::call_va8);
     w::set_guest_xmm_dispatcher(x86_runtime::simd_ops::call_va8_xmm);
-    w::set_native_va_registrar(x86_runtime::exe::register_native_va);
+    w::set_native_va_registrar(x86_runtime::exe::register_native_address);
     w::set_incoming_rsp_reader(x86_runtime::emu::peek_incoming_rsp);
     w::set_unregistered_host_text_checker(x86_runtime::exe::is_unregistered_host_text);
-    for d in w::builtin_dlls() {
-        for e in d.exports {
+    // No guest runs during startup. Publish all verified host functions
+    // in a single dispatch generation, excluding builtin data exports.
+    x86_runtime::exe::register_native_addresses(
+        w::builtin_dlls().iter().flat_map(|d| d.exports).filter_map(|e| {
             let p = e.ptr.0 as usize;
-            if crate::builtin_image::is_host_code(p) {
-                x86_runtime::exe::register_native_va(p as u64, p);
-            }
-        }
-    }
+            crate::builtin_image::is_host_code(p).then_some((p as u64, p))
+        }),
+    );
 
     #[cfg(target_arch = "x86_64")]
     {
@@ -2313,6 +2356,12 @@ fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
         routing,
         v8_jitless,
     );
+    if let Some(slot) = exe_reservation {
+        l.adopt_aot_slot(&norm, slot);
+    }
+    for (name, slot) in dependencies {
+        l.adopt_aot_slot(&name, slot);
+    }
     signals::install_handlers();
     if live_run {
         w::hitch::start_watchdog();
@@ -2362,7 +2411,13 @@ fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
         }
     }
     let t0 = std::time::Instant::now();
-    let exe = l.load_pe(&exe_host, &norm, exe_win.clone(), None)?;
+    let exe = x86_runtime::emu::exec_mem::with_initial_static_aot(|| {
+        if let Some(base) = args.static_exe_base {
+            l.load_static_exe(&exe_host, &norm, exe_win.clone(), base)
+        } else {
+            l.load_pe(&exe_host, &norm, exe_win.clone(), None)
+        }
+    })?;
     #[cfg(feature = "cli")]
     let load_elapsed_ms = t0.elapsed().as_millis() as u64;
     // fndb symbol tables for symbolize()/crash reports (background parse; skipped in offline prewarm).
@@ -2434,6 +2489,8 @@ fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
             h.image_base
         );
     }
+    #[cfg(target_arch = "aarch64")]
+    x86_runtime::emu::exec_mem::validate_static_aot_routes();
     let prewarm_mode = args.prewarm_aot || args.emit_static_o.is_some();
     if prewarm_mode {
         let bundled = l.prewarm_map_bundled_plugins(&exe_host, manifest.as_ref());
@@ -2900,6 +2957,29 @@ mod tests {
         assert_eq!(b.aot_to_o, Some(std::path::PathBuf::from("/tmp/sample.aot")));
         assert_eq!(b.out_path, Some(std::path::PathBuf::from("/tmp/sample.aot.o")));
         assert_eq!(b.static_platform, "macos");
+    }
+
+    #[test]
+    fn static_exe_base_requires_explicit_macos_object_build() {
+        let parse = |args: &[&str]| try_parse_args_from(args.iter().map(|s| s.to_string()));
+        let build = ["--emit-static-o", "out", "--static-platform", "macos"];
+        let with = |value| parse(&[&build[..], &["--static-exe-base", value]].concat());
+        assert_eq!(with("0x8140000000").unwrap().static_exe_base, Some(0x81_4000_0000));
+        assert_eq!(parse(&build).unwrap().static_exe_base, None);
+        for bad in ["0", "0x", "0x10000", "0x100000001", "0x800000000000", "804000000", "0x+100000000"] {
+            assert!(with(bad).is_err(), "{bad}");
+        }
+        let option = ["--static-exe-base", "0x8140000000"];
+        for invalid in [
+            &[][..],
+            &["--emit-static-o", "out"],
+            &["--emit-static-o", "out", "--static-platform", "ios-sim"],
+            &["--aot-to-o", "input", "--static-platform", "macos"],
+            &["--emit-static-o", "out", "--static-platform", "macos", "--aot-to-o", "file"],
+            &["--emit-static-o", "out", "--static-platform", "macos", "--static-exe-base", "0x8140000000"],
+        ] {
+            assert!(parse(&[invalid, &option].concat()).is_err());
+        }
     }
 
     #[test]

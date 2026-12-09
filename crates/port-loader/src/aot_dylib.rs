@@ -100,7 +100,7 @@ pub(crate) fn load_aot_dylibs(mods: &[Arc<Module>]) {
                             let mut end_rva = 0u32;
                             let fn_ptr = get_entry(idx, &mut begin_rva, &mut end_rva);
                             if fn_ptr != 0 && begin_rva != 0 {
-                                x86_runtime::exe::register_native_va(
+                                x86_runtime::exe::register_native_address(
                                     mod_base + begin_rva as u64,
                                     fn_ptr,
                                 );

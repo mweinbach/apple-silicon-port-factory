@@ -20,6 +20,9 @@
 //! code) to `AW2_JIT_BENCH_OUT` (default `/tmp/aw2_jit_bench`) for
 //! `clang -c -arch arm64 x.s -o x.o && objdump -d x.o`.
 
+mod joined_aot;
+mod optimizing;
+
 use super::jit_tests::arena_alloc;
 use super::*;
 use iced_x86::code_asm::*;
@@ -695,4 +698,964 @@ fn jit_bench_dll() {
     write_asm(&format!("dll_{:x}{}_jit6", first_root, if tso { "" } else { "_plain" }), &blocks6);
     write_asm(&format!("dll_{:x}{}_jit5", first_root, if tso { "" } else { "_plain" }), &blocks5);
     println!("asm listing in {}", out_dir().display());
+}
+
+#[derive(Clone, Copy, Debug)]
+enum RegionCase {
+    Jumps,
+    Constants,
+    Bounds,
+    Carry,
+    Dynamic,
+    Memory,
+    Probe,
+}
+
+impl RegionCase {
+    const ALL: [Self; 7] = [Self::Jumps, Self::Constants, Self::Bounds, Self::Carry, Self::Dynamic, Self::Memory, Self::Probe];
+
+    fn tail(self) -> u64 {
+        match self {
+            Self::Jumps => 20,
+            Self::Constants => 19,
+            Self::Bounds => 22,
+            Self::Carry => 21,
+            Self::Dynamic | Self::Memory => 16,
+            Self::Probe => 20,
+        }
+    }
+}
+
+/// Three entries. Only the first goes through the entire joined loop body.
+fn region_loop(light: bool, case: RegionCase) -> (u64, aot::VerifyAotBatch, aot::VerifyAotBatch) {
+    let branches = [
+        0xba, 12, 0, 0, 0,       // mov edx, 12
+        0x83, 0xfa, 12,          // cmp edx, 12
+        0x74, 1, 0xcc,           // je next / int3
+        0x83, 0xc2, 12,          // next: add edx, 12
+        0x83, 0xfa, 24,          // cmp edx, 24
+        0x75, 9,                 // jne other (only proved at the first entry)
+        0x48, 0x01, 0xd0,        // tail: add rax, rdx
+        0x83, 0xe9, 1,           // sub ecx, 1
+        0x75, 0xe5,              // jne entry
+        0xcc, 0xcc,              // exit / other
+    ];
+    let jumps = [
+        0xba, 12, 0, 0, 0,       // mov edx, 12
+        0x83, 0xc2, 9,           // add edx, 9
+        0xeb, 1, 0xcc,           // jmp next / int3
+        0x83, 0xc2, 3,           // next: add edx, 3
+        0x41, 0x89, 0xd0,        // mov r8d, edx
+        0xeb, 1, 0xcc,           // jmp tail / int3
+        0x44, 0x01, 0xc0,        // tail: add eax, r8d
+        0x83, 0xe9, 1,           // sub ecx, 1
+        0x75, 0xe4,              // jne entry
+        0xcc,                    // unlinked exit
+    ];
+    let bounds = [
+        0x0f, 0xb6, 0xd3,        // movzx edx, bl
+        0x81, 0xfa, 0, 1, 0, 0,  // cmp edx, 256
+        0x73, 20,                // jae other
+        0x83, 0xc2, 1,           // next: add edx, 1
+        0x81, 0xfa, 0, 2, 0, 0,  // cmp edx, 512 (only proved from the first entry)
+        0x73, 9,                 // jae other
+        0x48, 0x01, 0xd0,        // tail: add rax, rdx
+        0x83, 0xe9, 1,           // sub ecx, 1
+        0x75, 0xe2,              // jne entry
+        0xcc, 0xcc,              // exit / other
+    ];
+    let carry = [
+        0x0f, 0xb6, 0xd3,        // movzx edx,bl
+        0x81, 0xc2, 0, 1, 0, 0,  // add edx,256
+        0x72, 19,                // jc other
+        0x89, 0xd2,              // next: mov edx,edx (zero-extend at direct entry)
+        0x81, 0xea, 255, 0, 0, 0,// sub edx,255
+        0x72, 9,                 // jc other (only proved from the first entry)
+        0x48, 0x01, 0xd0,        // tail: add rax,rdx
+        0x83, 0xe9, 1,           // sub ecx,1
+        0x75, 0xe3,              // jne entry
+        0xcc, 0xcc,              // exit / other
+    ];
+    let mut dynamic = [
+        0x89, 0xda,              // mov edx, ebx
+        0x83, 0xc2, 1,           // add edx, 1
+        0x41, 0x89, 0xc8,        // mov r8d, ecx
+        0xeb, 1, 0xcc,           // jmp next / int3
+        0x45, 0x85, 0xc0,        // next: test r8d, r8d
+        0x74, 9,                 // je other (input-dependent)
+        0x48, 0x01, 0xd0,        // tail: add rax, rdx
+        0x83, 0xe9, 1,           // sub ecx, 1
+        0x75, 0xe8,              // jne entry
+        0xcc, 0xcc,              // exit / other
+    ];
+    if matches!(case, RegionCase::Memory) {
+        dynamic[11..14].copy_from_slice(&[0x45, 0x39, 0x01]); // cmp [r9],r8d
+    }
+    let probe = [
+        0x89, 0xda,               // mov edx,ebx
+        0x81, 0xc2, 1, 0, 0, 0,   // add edx,1
+        0xeb, 1, 0xcc,            // jmp next / int3
+        0x45, 0x8b, 0x01,         // next: mov r8d,[r9]
+        0x41, 0x83, 0xf8, 1,      // cmp r8d,1
+        0x74, 9,                  // je other
+        0x48, 0x01, 0xd0,         // tail: add rax,rdx
+        0x83, 0xe9, 1,            // sub ecx,1
+        0x75, 0xe4,               // jne entry
+        0xcc, 0xcc,               // exit / other
+    ];
+    let bytes = match case {
+        RegionCase::Jumps => &jumps[..],
+        RegionCase::Constants => &branches[..],
+        RegionCase::Bounds => &bounds[..],
+        RegionCase::Carry => &carry[..],
+        RegionCase::Dynamic | RegionCase::Memory => &dynamic[..],
+        RegionCase::Probe => &probe[..],
+    };
+    let ptr = arena_alloc(0x1000, 64);
+    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len()) };
+    let ip = ptr as u64;
+    let ips = [ip, ip + 11, ip + case.tail()];
+    let text = [(ptr as usize, ptr as usize + 0x1000)];
+    let build = |enabled| {
+        jit::test_set_knobs(jit::TestKnobs {
+            aot_opt: Some(enabled),
+            budget_be: Some(true),
+            budget_light: Some(light),
+            ..KNOBS_DEFAULT
+        });
+        let mut batch = unsafe { aot::VerifyAotBatch::build_for_text(&ips, 1, &text) }.unwrap();
+        let expected = match (case, enabled) {
+            (RegionCase::Dynamic | RegionCase::Memory | RegionCase::Probe, true) => 6,
+            (RegionCase::Dynamic | RegionCase::Memory, false) => 4,
+            (_, true) => 9,
+            (_, false) => 3,
+        };
+        assert_eq!(batch.guest_count(ip), Some(expected), "{case:?}");
+        assert!(unsafe { batch.apply_intra_links() }.0 >= 3);
+        batch
+    };
+    let baseline = build(false);
+    let optimized = build(true);
+    jit::test_set_knobs(KNOBS_DEFAULT);
+    (ip, baseline, optimized)
+}
+
+/// The backedge must restart at the same x86 branch, with the same CPU state
+/// and the same charge, even when the budget runs out in an elided block.
+#[test]
+fn joined_aot_budget_exits_match_unmodified_blocks() {
+    for (light, case) in [false, true].into_iter().flat_map(|b| RegionCase::ALL.map(|c| (b, c))) {
+        let (ip, baseline, optimized) = region_loop(light, case);
+        let tail = case.tail();
+        let zero = 0u32;
+        let mut bc = Box::new(BlockCache::new());
+        let mut cache = jit::JitCache::new();
+        let mut run = |batch: &aot::VerifyAotBatch, entry: u64, budget: i64| {
+            let (enter, code) = batch.block_entry(entry).unwrap();
+            let mut cpu = Cpu::new_zeroed();
+            cpu.rip = entry;
+            cpu.gpr[1] = 11;
+            cpu.gpr[2] = 21;
+            cpu.gpr[3] = 23;
+            cpu.gpr[8] = 24;
+            cpu.gpr[9] = core::ptr::addr_of!(zero) as u64;
+            let result = unsafe {
+                cache.run_code_for_verify(&mut cpu, &mut *bc, Some(enter), code, budget)
+            };
+            (result, cpu.rip, cpu.gpr, cpu.rflags(), cpu.last_bits)
+        };
+        let charge = if light { 3 } else { 9 };
+        for entry in [ip, ip + 11, ip + tail] {
+            for budget in 0..=11 * charge + 1 {
+                let original = run(&baseline, entry, budget);
+                let actual = run(&optimized, entry, budget);
+                assert_eq!(actual, original,
+                    "light={light}, case={case:?}, offset={}, budget={budget}", entry - ip);
+                if entry == ip {
+                    let trips = (budget / charge + 1).min(11);
+                    let exhausted = budget < 11 * charge;
+                    assert_eq!(actual.1, ip + tail + if exhausted { 6 } else { 8 });
+                    assert_eq!(actual.0.1, charge * trips - i64::from(exhausted));
+                    assert_eq!(actual.2[0], 24 * trips as u64);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn joined_aot_dynamic_comparison_keeps_both_exits_at_both_entries() {
+    let (ip, baseline, optimized) = region_loop(false, RegionCase::Dynamic);
+    let mut bc = Box::new(BlockCache::new());
+    let mut cache = jit::JitCache::new();
+    for offset in [0, 11] {
+        for value in [0u64, 1, 2, 1 << 32, u64::MAX] {
+            let entry = ip + offset;
+            let mut run = |batch: &aot::VerifyAotBatch| {
+                let (enter, code) = batch.block_entry(entry).unwrap();
+                let mut cpu = Cpu::new_zeroed();
+                cpu.rip = entry;
+                cpu.gpr[1] = if offset == 0 { value } else { 1 };
+                cpu.gpr[2] = 17;
+                cpu.gpr[3] = 23;
+                cpu.gpr[8] = if offset == 0 { !value } else { value };
+                let result = unsafe {
+                    cache.run_code_for_verify(&mut cpu, &mut *bc, Some(enter), code, 64)
+                };
+                (result, cpu.rip, cpu.gpr, cpu.rflags(), cpu.last_bits)
+            };
+            let actual = run(&optimized);
+            assert_eq!(actual, run(&baseline), "offset={offset} value={value}");
+            if value as u32 == 0 {
+                assert_eq!((actual.1, actual.2[0]), (ip + 25, 0));
+            } else if offset != 0 || value < 3 {
+                assert_eq!((actual.1, actual.2[0]), (ip + 24, if offset == 0 { 24 * value } else { 17 }));
+            }
+        }
+    }
+}
+
+#[test]
+fn joined_aot_memory_comparisons_keep_reads_guards_and_both_exits() {
+    let mut bc = Box::new(BlockCache::new());
+    let mut cache = jit::JitCache::new();
+    let mut data = [0u8; 32];
+    for (cmp, test, count) in [
+        (&[0x45, 0x38, 1][..], false, 4),         // cmp [r9],r8b
+        (&[0x66, 0x45, 0x39, 1], false, 4),       // cmp [r9],r8w
+        (&[0x45, 0x39, 1], false, 4),             // cmp [r9],r8d
+        (&[0x4d, 0x39, 1], false, 4),             // cmp [r9],r8
+        (&[0x4d, 0x3b, 1], false, 4),             // cmp r8,[r9]
+        (&[0x41, 0x80, 0x39, 1], false, 4),       // cmp byte [r9],1
+        (&[0x49, 0x83, 0x39, 1], false, 4),       // cmp qword [r9],1
+        (&[0x45, 0x85, 1], true, 4),              // test [r9],r8d
+        (&[0x41, 0xf6, 1, 1], true, 4),           // test byte [r9],1
+        (&[0x49, 0xf7, 1, 1, 0, 0, 0], true, 4), // test qword [r9],1
+        (&[0x45, 0x8b, 0x11, 0x45, 0x39, 0xc2], false, 5), // mov r10d,[r9] / cmp r10d,r8d
+        (&[0x45, 0x0f, 0xb6, 0x11, 0x45, 0x85, 0xd2], true, 5), // movzx / test
+        (&[0x4d, 0x0f, 0xbf, 0x11, 0x4d, 0x39, 0xd0], false, 5), // movsx / cmp r8,r10
+    ] {
+        let mut code = vec![0x44, 0x8b, 0xc1, 0xeb, 1, 0xcc]; // mov r8d,ecx / jmp next
+        code.extend_from_slice(cmp);
+        code.extend([0x74, 1, 0xcc, 0xcc]);
+        let ptr = arena_alloc(0x1000, 64);
+        unsafe { core::ptr::copy_nonoverlapping(code.as_ptr(), ptr, code.len()) };
+        let ip = ptr as u64;
+        let ips = [ip, ip + 6];
+        let text = [(ptr as usize, ptr as usize + 0x1000)];
+        for light in [false, true] {
+            for lazy in [false, true] {
+                let build = |enabled| {
+                    jit::test_set_knobs(jit::TestKnobs {
+                        aot_opt: Some(enabled), budget_be: Some(true), flaglazy: Some(lazy),
+                        budget_light: Some(light), memchk: Some(15), hw_range: Some(false), ..KNOBS_DEFAULT
+                    });
+                    let mut batch = unsafe { aot::VerifyAotBatch::build_for_text(&ips, 1, &text) }.unwrap();
+                    jit::test_set_knobs(KNOBS_DEFAULT);
+                    assert_eq!(batch.guest_count(ip), Some(if enabled { count } else { 2 }), "{cmp:x?}");
+                    unsafe { batch.apply_intra_links() };
+                    batch
+                };
+                let (baseline, optimized) = (build(false), build(true));
+                for entry in ips {
+                    for value in [0, 1] {
+                        for skew in [None, Some(0), Some(1), Some(15)] {
+                            data.fill(0);
+                            let address = if let Some(i) = skew {
+                                data[i] = value;
+                                unsafe { data.as_mut_ptr().add(i) as u64 }
+                            } else {
+                                3
+                            };
+                            let before = data;
+                            let mut run = |batch: &aot::VerifyAotBatch, budget| {
+                                let (enter, code) = batch.block_entry(entry).unwrap();
+                                let mut cpu = Cpu::new_zeroed();
+                                cpu.rip = entry;
+                                cpu.gpr[1] = 1;
+                                cpu.gpr[8] = if entry == ip { u64::MAX } else { 1 };
+                                cpu.gpr[9] = address;
+                                cpu.cf = true;
+                                cpu.last_bits = [16; 16];
+                                cpu.jx.lb_on = 1;
+                                let result = unsafe {
+                                    cache.run_code_for_verify(&mut cpu, &mut *bc, Some(enter), code, budget)
+                                };
+                                (result, cpu.rip, cpu.gpr, cpu.rflags(), cpu.last_bits)
+                            };
+                            for budget in 0..=5 {
+                                let actual = run(&optimized, budget);
+                                assert_eq!(actual, run(&baseline, budget),
+                                    "cmp={cmp:x?} entry={entry} skew={skew:?} light={light} lazy={lazy} value={value} budget={budget}");
+                                assert_eq!(data, before);
+                                if skew.is_none() {
+                                    assert_eq!((actual.0.0, actual.1), (jit::EXIT_SIDE, ips[1]));
+                                } else {
+                                    let taken = (value == 1) != test;
+                                    assert_eq!(actual.1, ip + code.len() as u64 - 2 + u64::from(taken));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn joined_aot_bounds_are_local_to_the_entry_that_proved_them() {
+    check_entry_bounds(RegionCase::Bounds);
+    check_entry_bounds(RegionCase::Carry);
+}
+
+fn check_entry_bounds(case: RegionCase) {
+    let (ip, baseline, optimized) = region_loop(false, case);
+    let mut bc = Box::new(BlockCache::new());
+    let mut cache = jit::JitCache::new();
+    for (offset, input) in (0..256u64).map(|v| (0, v))
+        .chain([0, 1, 254, 255, 256, 510, 511, 512, u32::MAX as u64].map(|v| (11, v)))
+    {
+        let entry = ip + offset;
+        let mut run = |batch: &aot::VerifyAotBatch| {
+            let (enter, code) = batch.block_entry(entry).unwrap();
+            let mut cpu = Cpu::new_zeroed();
+            cpu.rip = entry;
+            cpu.gpr[1] = 1;
+            cpu.gpr[2] = input | 0xfeed_face_0000_0000;
+            cpu.gpr[3] = input | 0xfeed_face_0bad_ff00;
+            let result = unsafe {
+                cache.run_code_for_verify(&mut cpu, &mut *bc, Some(enter), code, 64)
+            };
+            (result, cpu.rip, cpu.gpr, cpu.rflags(), cpu.last_bits)
+        };
+        let actual = run(&optimized);
+        assert_eq!(actual, run(&baseline), "offset={offset} input={input}");
+        let (value, rejected) = if matches!(case, RegionCase::Carry) && offset != 0 {
+            (u64::from((input as u32).wrapping_sub(255)), input < 255)
+        } else {
+            let value = u64::from((input as u32).wrapping_add(1));
+            (value, value >= 512)
+        };
+        assert_eq!(actual.1, ip + case.tail() + 8 + u64::from(rejected));
+        assert_eq!(actual.2[2], value);
+        assert_eq!(actual.2[0], if rejected { 0 } else { value });
+    }
+}
+
+/// A failed load in a predecessor must refund the unexecuted part of the
+/// region. Light budgets charge none of the forward predecessor slots.
+#[test]
+fn joined_aot_load_guards_refund_only_charged_slots() {
+    let bytes = [
+        0x41, 0x8b, 0x10,       // mov edx, [r8]
+        0x41, 0x0f, 0xb6, 0x19, // movzx ebx, byte ptr [r9]
+        0x01, 0xd0,             // add eax, edx
+        0x01, 0xd8,             // add eax, ebx
+        0xba, 12, 0, 0, 0,     // mov edx, 12
+        0x83, 0xc2, 9,          // add edx, 9
+        0xeb, 1, 0xcc,          // jmp tail / int3
+        0x01, 0xd0,             // tail: add eax, edx
+        0x83, 0xe9, 1,          // sub ecx, 1
+        0x75, 0xe3, 0xcc,       // jne entry / int3
+    ];
+    let ptr = arena_alloc(0x1000, 64);
+    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len()) };
+    let data = arena_alloc(16, 8);
+    unsafe { core::ptr::write_unaligned(data.add(1).cast::<u32>(), 7) };
+    let ip = ptr as u64;
+    let ips = [ip, ip + 22];
+    let text = [(ptr as usize, ptr as usize + 0x1000)];
+    for light in [false, true] {
+        for memchk in [0, 15] {
+            let build = |enabled| {
+                jit::test_set_knobs(jit::TestKnobs {
+                    aot_opt: Some(enabled), budget_be: Some(true), budget_light: Some(light),
+                    memchk: Some(memchk), hw_range: Some(false), ..KNOBS_DEFAULT
+                });
+                let mut batch = unsafe { aot::VerifyAotBatch::build_for_text(&ips, 1, &text) }.unwrap();
+                jit::test_set_knobs(KNOBS_DEFAULT);
+                assert_eq!(batch.guest_count(ip), Some(if enabled { 10 } else { 7 }));
+                assert!(unsafe { batch.apply_intra_links() }.0 >= 2);
+                batch
+            };
+            let baseline = build(false);
+            let optimized = build(true);
+            let mut bc = Box::new(BlockCache::new());
+            let mut cache = jit::JitCache::new();
+            for failed in [None, Some(0), Some(1)] {
+                let mut run = |batch: &aot::VerifyAotBatch, budget| {
+                    let (enter, code) = batch.block_entry(ip).unwrap();
+                    let mut cpu = Cpu::new_zeroed();
+                    cpu.rip = ip;
+                    cpu.gpr[1] = 3;
+                    cpu.gpr[2] = 123;
+                    cpu.gpr[8] = if failed == Some(0) { 3 } else { data as u64 + 1 };
+                    cpu.gpr[9] = if failed == Some(1) { 5 } else { data as u64 + 1 };
+                    cpu.cf = true;
+                    let result = unsafe {
+                        cache.run_code_for_verify(&mut cpu, &mut *bc, Some(enter), code, budget)
+                    };
+                    (result, cpu.rip, cpu.gpr, cpu.rflags(), cpu.last_bits)
+                };
+                for budget in 0..=31 {
+                    let original = run(&baseline, budget);
+                    let actual = run(&optimized, budget);
+                    assert_eq!(actual, original, "light={light} memchk={memchk} failed={failed:?} budget={budget}");
+                    if let Some(slot) = failed {
+                        assert_eq!(actual.0, (jit::EXIT_SIDE, if light { 0 } else { slot }));
+                        assert_eq!(actual.1, ip + if slot == 0 { 0 } else { 3 });
+                        assert_eq!(actual.2[2], if slot == 0 { 123 } else { 7 });
+                    } else if budget >= 30 {
+                        assert_eq!((actual.1, actual.2[0]), (ip + 29, (7 + 7 + 21) * 3));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The successor has its own guard and is independently callable. Its
+/// failure must refund its unexecuted slots even when the predecessor was
+/// not charged under light accounting.
+#[test]
+fn joined_aot_successor_guards_keep_the_original_exit_state() {
+    for (load, result) in [
+        (&[0x45, 0x8b, 0x08][..], 0x8877_66f1u64), // mov r9d, [r8]
+        (&[0x45, 0x0f, 0xb6, 0x08], 0xf1),        // movzx r9d, byte [r8]
+        (&[0x4d, 0x63, 0x08], 0xffff_ffff_8877_66f1), // movsxd r9, [r8]
+    ] {
+        let mut code = vec![
+            0xba, 12, 0, 0, 0,   // mov edx, 12
+            0x83, 0xc2, 9,        // add edx, 9
+            0x01, 0xd0,           // add eax, edx
+            0xeb, 1, 0xcc,        // jmp tail / int3
+        ];
+        let tail_off = code.len() as u64;
+        code.extend_from_slice(load);
+        code.extend([0x44, 0x01, 0xc8, 0x83, 0xe9, 1, 0x75]); // add eax,r9d / sub ecx,1 / jne
+        code.push((-(code.len() as i8 + 1)) as u8);
+        let exit_off = code.len() as u64;
+        code.push(0xcc);
+        let ptr = arena_alloc(0x1000, 64);
+        unsafe { core::ptr::copy_nonoverlapping(code.as_ptr(), ptr, code.len()) };
+        let data = arena_alloc(32, 8);
+        let ip = ptr as u64;
+        let tail = ip + tail_off;
+        let text = [(ptr as usize, ptr as usize + 0x1000)];
+        for light in [false, true] {
+            for (memchk, lazy) in [(0, false), (0, true), (15, false), (15, true)] {
+                let build = |enabled| {
+                    jit::test_set_knobs(jit::TestKnobs {
+                        aot_opt: Some(enabled), budget_be: Some(true), flaglazy: Some(lazy),
+                        budget_light: Some(light), memchk: Some(memchk),
+                        hw_range: Some(false), ..KNOBS_DEFAULT
+                    });
+                    let mut batch = unsafe {
+                        aot::VerifyAotBatch::build_for_text(&[ip, tail], 1, &text)
+                    }.unwrap();
+                    jit::test_set_knobs(KNOBS_DEFAULT);
+                    assert_eq!(batch.guest_count(ip), Some(if enabled { 8 } else { 4 }));
+                    assert_eq!(batch.guest_count(tail), Some(4));
+                    assert!(unsafe { batch.apply_intra_links() }.0 >= 2);
+                    batch
+                };
+                let baseline = build(false);
+                let optimized = build(true);
+                let mut bc = Box::new(BlockCache::new());
+                let mut cache = jit::JitCache::new();
+                for start in [ip, tail] {
+                    for skew in [None, Some(0), Some(1), Some(15)] {
+                        let addr = if let Some(n) = skew {
+                            let p = unsafe { data.add(n) };
+                            unsafe { core::ptr::write_unaligned(p.cast::<u32>(), result as u32) };
+                            p as u64
+                        } else {
+                            3
+                        };
+                        let mut run = |batch: &aot::VerifyAotBatch, budget| {
+                            let (enter, code) = batch.block_entry(start).unwrap();
+                            let mut cpu = Cpu::new_zeroed();
+                            cpu.rip = start;
+                            cpu.gpr[0] = 0xffff_ffff;
+                            cpu.gpr[1] = 3;
+                            cpu.gpr[2] = 123;
+                            cpu.gpr[8] = addr;
+                            cpu.gpr[9] = u64::MAX;
+                            cpu.of = true;
+                            cpu.last_bits[0] = 8;
+                            cpu.last_bits[2] = 8;
+                            cpu.last_bits[9] = 16;
+                            let status = unsafe {
+                                cache.run_code_for_verify(&mut cpu, &mut *bc, Some(enter), code, budget)
+                            };
+                            (status, cpu.rip, cpu.gpr, cpu.rflags(), cpu.last_bits)
+                        };
+                        for budget in 0..=25 {
+                            let expected = run(&baseline, budget);
+                            let actual = run(&optimized, budget);
+                            assert_eq!(actual, expected, "start={start:x} light={light} lazy={lazy} memchk={memchk} load={load:x?} skew={skew:?} budget={budget}");
+                            if skew.is_none() {
+                                let steps = if light || start == tail { 0 } else { 4 };
+                                assert_eq!(actual.0, (jit::EXIT_SIDE, steps));
+                                assert_eq!(actual.1, tail);
+                                assert_eq!(actual.2[2], if start == tail { 123 } else { 21 });
+                                assert_eq!(actual.2[9], u64::MAX);
+                            } else if budget >= 24 {
+                                assert_eq!(actual.1, ip + exit_off);
+                                assert_eq!(actual.2[9], result);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Keep definitions needed by a failed load even when subsequent register
+/// operations and a proven branch overwrite them on the successful path.
+#[test]
+fn joined_aot_load_facts_keep_the_success_and_fault_paths_distinct() {
+    let bytes = [
+        0xba, 12, 0, 0, 0,       // mov edx, 12
+        0x45, 0x31, 0xd2,        // xor r10d, r10d
+        0x41, 0x0f, 0xb6, 0x08,  // movzx ecx, byte [r8]
+        0x45, 0x8b, 0x19,        // mov r11d, [r9]
+        0x83, 0xc2, 9,           // add edx, 9
+        0x41, 0xba, 40, 0, 0, 0, // mov r10d, 40
+        0x01, 0xd0,              // add eax, edx
+        0x81, 0xf9, 0, 1, 0, 0,  // cmp ecx, 256
+        0x72, 1, 0xcc, 0xcc,     // jb taken / int3 / int3
+    ];
+    let ptr = arena_alloc(0x1000, 64);
+    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len()) };
+    let data = arena_alloc(32, 8);
+    let ip = ptr as u64;
+    let text = [(ip as usize, ip as usize + 0x1000)];
+    let mut bc = Box::new(BlockCache::new());
+    let mut cache = jit::JitCache::new();
+    for light in [false, true] {
+        for lazy in [false, true] {
+            let build = |enabled| {
+                jit::test_set_knobs(jit::TestKnobs {
+                    aot_opt: Some(enabled), budget_be: Some(true), flaglazy: Some(lazy),
+                    budget_light: Some(light), memchk: Some(15), hw_range: Some(false), ..KNOBS_DEFAULT
+                });
+                let batch = unsafe { aot::VerifyAotBatch::build_for_text(&[ip], 1, &text) }.unwrap();
+                jit::test_set_knobs(KNOBS_DEFAULT);
+                assert_eq!(batch.guest_count(ip), Some(9));
+                batch
+            };
+            let baseline = build(false);
+            let optimized = build(true);
+            for word in [0, 1, 0x7fff_ff80, 0xffff_ffffu32] {
+                unsafe { core::ptr::write_unaligned(data.add(3).cast::<u32>(), word) };
+                for failed in [None, Some(2), Some(3)] {
+                    let mut run = |batch: &aot::VerifyAotBatch, budget| {
+                        let (enter, code) = batch.block_entry(ip).unwrap();
+                        let mut cpu = Cpu::new_zeroed();
+                        cpu.rip = ip;
+                        cpu.gpr[0] = 1;
+                        cpu.gpr[1] = 257;
+                        cpu.gpr[8] = if failed == Some(2) { 3 } else { data as u64 + 3 };
+                        cpu.gpr[9] = if failed == Some(3) { 3 } else { data as u64 + 3 };
+                        cpu.gpr[10] = 123;
+                        cpu.gpr[11] = 0xface;
+                        cpu.last_bits.fill(8);
+                        cpu.of = true;
+                        let status = unsafe {
+                            cache.run_code_for_verify(&mut cpu, &mut *bc, Some(enter), code, budget)
+                        };
+                        (status, cpu.rip, cpu.gpr, cpu.rflags(), cpu.last_bits)
+                    };
+                    for budget in 0..=10 {
+                        let expected = run(&baseline, budget);
+                        let actual = run(&optimized, budget);
+                        assert_eq!(actual, expected, "failed={failed:?} light={light} lazy={lazy} budget={budget}");
+                        let g = actual.2;
+                        if let Some(slot) = failed {
+                            assert_eq!(actual.0, (jit::EXIT_SIDE, if light { 0 } else { slot }));
+                            assert_eq!(actual.1, ip + if slot == 2 { 8 } else { 12 });
+                            assert_eq!((g[0], g[2], g[10], g[11]), (1, 12, 0, 0xface));
+                            assert_eq!(g[1], if slot == 2 { 257 } else { u64::from(word & 255) });
+                        } else {
+                            assert_eq!(actual.1, ip + bytes.len() as u64 - 1);
+                            assert_eq!((g[0], g[2], g[10], g[11]), (22, 21, 40, u64::from(word)));
+                            assert_eq!(g[1], u64::from(word & 255));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Two ordered accesses separated by an original block boundary. The
+// second may overwrite the first load's result or observe a prior store.
+fn loaded_region(light: bool, lazy: bool) -> ([u64; 4], aot::VerifyAotBatch, aot::VerifyAotBatch) {
+    memory_region(light, lazy, [0x45, 0x8b, 0x08]) // mov r9d,[r8]
+}
+
+fn memory_region(light: bool, lazy: bool, first: [u8; 3]) -> ([u64; 4], aot::VerifyAotBatch, aot::VerifyAotBatch) {
+    let mut bytes = [
+        0xba, 12, 0, 0, 0,    // mov edx, 12
+        0x83, 0xc2, 9,         // add edx, 9
+        0x01, 0xd0,            // add eax, edx
+        0xeb, 1, 0xcc,         // jmp first / int3
+        0, 0, 0,              // first: supplied register/memory instruction
+        0xeb, 1, 0xcc,         // jmp second / int3
+        0x45, 0x0f, 0xb6, 0x0b,// second: movzx r9d, byte [r11]
+        0xeb, 1, 0xcc,         // jmp tail / int3
+        0x44, 0x01, 0xc8,      // tail: add eax, r9d
+        0x01, 0xd0,            // add eax, edx
+        0x83, 0xe9, 1,         // sub ecx, 1
+        0x75, 0xdc, 0xcc,      // jne entry / int3
+    ];
+    bytes[13..16].copy_from_slice(&first);
+    let ptr = arena_alloc(0x1000, 64);
+    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len()) };
+    let ip = ptr as u64;
+    let ips = [ip, ip + 13, ip + 19, ip + 26];
+    let text = [(ptr as usize, ptr as usize + 0x1000)];
+    let build = |enabled| {
+        jit::test_set_knobs(jit::TestKnobs {
+            aot_opt: Some(enabled), budget_be: Some(true), flaglazy: Some(lazy),
+            budget_light: Some(light), memchk: Some(15), hw_range: Some(false), ..KNOBS_DEFAULT
+        });
+        let mut batch = unsafe { aot::VerifyAotBatch::build_for_text(&ips, 1, &text) }.unwrap();
+        jit::test_set_knobs(KNOBS_DEFAULT);
+        assert_eq!(batch.guest_count(ip), Some(if enabled { 12 } else { 4 }));
+        assert!(unsafe { batch.apply_intra_links() }.0 >= 4);
+        batch
+    };
+    (ips, build(false), build(true))
+}
+
+#[test]
+fn joined_aot_ordered_stores_keep_aliases_and_stop_at_the_faulting_guard() {
+    const VALUE: u64 = 0xfeed_1234_5678_90ab;
+    let mut data = [0xa5u8; 32];
+    let mut bc = Box::new(BlockCache::new());
+    let mut cache = jit::JitCache::new();
+    for (store, bytes) in [
+        ([0x45, 0x88, 0x08], 1), // mov [r8], r9b
+        ([0x45, 0x89, 0x08], 4), // mov [r8], r9d
+        ([0x4d, 0x89, 0x08], 8), // mov [r8], r9
+    ] {
+        for (light, lazy) in [(false, false), (false, true), (true, false), (true, true)] {
+            let (ips, baseline, optimized) = memory_region(light, lazy, store);
+            for (entry, &start) in ips.iter().enumerate() {
+                for skew in [0, 1, 15] {
+                    for index in [0, 3, 7] {
+                        for failed in [None, Some(1), Some(2)] {
+                            let mut run = |batch: &aot::VerifyAotBatch, budget| {
+                                let (enter, code) = batch.block_entry(start).unwrap();
+                                let mut cpu = Cpu::new_zeroed();
+                                data.fill(0xa5);
+                                let base = data.as_mut_ptr() as u64 + skew as u64;
+                                cpu.rip = start;
+                                cpu.gpr[1] = 1;
+                                cpu.gpr[2] = 21;
+                                cpu.gpr[8] = if failed == Some(1) { 3 } else { base };
+                                cpu.gpr[9] = VALUE;
+                                cpu.gpr[11] = if failed == Some(2) { 5 } else { base + index as u64 };
+                                cpu.last_bits = [8; 16];
+                                cpu.jx.lb_on = 1;
+                                let result = unsafe {
+                                    cache.run_code_for_verify(&mut cpu, &mut *bc, Some(enter), code, budget)
+                                };
+                                (result, cpu.rip, cpu.gpr, cpu.rflags(), cpu.last_bits, data)
+                            };
+                            for budget in 0..=13 {
+                                let actual = run(&optimized, budget);
+                                assert_eq!(actual, run(&baseline, budget),
+                                    "store={bytes} skew={skew} index={index} entry={entry} failed={failed:?} light={light} lazy={lazy} budget={budget}");
+                                let mut expected = [0xa5u8; 32];
+                                if entry <= 1 && failed != Some(1) {
+                                    expected[skew..skew + bytes].copy_from_slice(&VALUE.to_le_bytes()[..bytes]);
+                                }
+                                assert_eq!(actual.5, expected);
+                                if let Some(slot) = failed.filter(|&slot| entry <= slot) {
+                                    assert_eq!((actual.0.0, actual.1, actual.2[9]), (jit::EXIT_SIDE, ips[slot], VALUE));
+                                } else if entry <= 2 {
+                                    assert_eq!(actual.2[9], u64::from(expected[skew + index]));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn joined_aot_preserves_overwritten_loads_and_each_intermediate_guard() {
+    check_guarded_input([0x45, 0x8b, 0x08], 0xbaad_1234);
+}
+
+#[test]
+fn joined_aot_keeps_published_flags_when_a_later_dead_producer_intervenes() {
+    let bytes = [
+        0x31, 0xff, 0xeb, 1, 0xcc,           // xor edi,edi / jmp second
+        0x89, 0xf2, 0xeb, 1, 0xcc,           // mov edx,esi / jmp third
+        0x01, 0xc9, 0xeb, 1, 0xcc,           // add ecx,ecx / jmp fourth
+        0x45, 0x8b, 8, 0x85, 0xff, 0x74, 1,  // mov r9d,[r8] / test edi,edi / je taken
+        0xcc, 0x45, 0x31, 0xd2, 0xcc,        // int3 / taken: xor r10d,r10d / int3
+    ];
+    let ptr = arena_alloc(0x1000, 64);
+    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len()) };
+    let ip = ptr as u64;
+    let ips = [ip, ip + 5, ip + 10, ip + 15];
+    let mut bc = Box::new(BlockCache::new());
+    let mut cache = jit::JitCache::new();
+    for lazy in [false, true] {
+        let mut run = |enabled| {
+            jit::test_set_knobs(jit::TestKnobs {
+                aot_opt: Some(enabled), budget_be: Some(true), flaglazy: Some(lazy),
+                budget_light: Some(false), memchk: Some(15), hw_range: Some(false), ..KNOBS_DEFAULT
+            });
+            let text = [(ptr as usize, ptr as usize + 0x1000)];
+            let mut batch = unsafe { aot::VerifyAotBatch::build_for_text(&ips, 1, &text) }.unwrap();
+            jit::test_set_knobs(KNOBS_DEFAULT);
+            assert_eq!(batch.guest_count(ip), Some(if enabled { 9 } else { 2 }));
+            unsafe { batch.apply_intra_links() };
+            let (enter, code) = batch.block_entry(ip).unwrap();
+            let mut cpu = Cpu::new_zeroed();
+            cpu.rip = ip;
+            cpu.gpr[1] = 17;
+            cpu.gpr[6] = 19;
+            cpu.gpr[8] = 3;
+            cpu.of = true;
+            cpu.cf = true;
+            let result = unsafe {
+                cache.run_code_for_verify(&mut cpu, &mut *bc, Some(enter), code, 15)
+            };
+            assert_eq!((result, cpu.rip), ((jit::EXIT_SIDE, 6), ips[3]));
+            (cpu.gpr, cpu.rflags(), cpu.last_bits)
+        };
+        assert_eq!(run(true), run(false), "lazy={lazy}");
+    }
+}
+
+#[test]
+fn joined_aot_alu_reads_preserve_fault_state_at_both_guards() {
+    let input = 0xfedc_ba98_baad_1234u64;
+    for (opcode, value) in [
+        (0x03, 5u64.wrapping_add(input)),
+        (0x2b, 5u64.wrapping_sub(input)),
+        (0x23, 5 & input),
+        (0x0b, 5 | input),
+        (0x33, 5 ^ input),
+    ] {
+        check_guarded_input([0x45, opcode, 0x08], value & 0xffff_ffff);
+        check_guarded_input([0x4d, opcode, 0x08], value);
+    }
+}
+
+fn check_guarded_input(first: [u8; 3], value: u64) {
+    let data = arena_alloc(32, 8);
+    unsafe { core::ptr::write_unaligned(data.add(3).cast::<u64>(), 0xfedc_ba98_baad_1234) };
+    unsafe { data.add(15).write(7) };
+    let mut bc = Box::new(BlockCache::new());
+    let mut cache = jit::JitCache::new();
+    for light in [false, true] {
+        for lazy in [false, true] {
+            let (ips, baseline, optimized) = memory_region(light, lazy, first);
+            for (entry, &start) in ips.iter().enumerate() {
+                for failed in [None, Some(1), Some(2)] {
+                    let mut run = |batch: &aot::VerifyAotBatch, budget| {
+                        let (enter, code) = batch.block_entry(start).unwrap();
+                        let mut cpu = Cpu::new_zeroed();
+                        cpu.rip = start;
+                        cpu.gpr[1] = 3;
+                        cpu.gpr[2] = 21;
+                        cpu.gpr[8] = if failed == Some(1) { 3 } else { data as u64 + 3 };
+                        cpu.gpr[9] = 5;
+                        cpu.gpr[11] = if failed == Some(2) { 5 } else { data as u64 + 15 };
+                        cpu.last_bits[0] = 8;
+                        cpu.last_bits[2] = 8;
+                        cpu.last_bits[9] = 16;
+                        let status = unsafe {
+                            cache.run_code_for_verify(&mut cpu, &mut *bc, Some(enter), code, budget)
+                        };
+                        (status, cpu.rip, cpu.gpr, cpu.rflags(), cpu.last_bits)
+                    };
+                    for budget in 0..=37 {
+                        let expected = run(&baseline, budget);
+                        let actual = run(&optimized, budget);
+                        assert_eq!(actual, expected, "op={first:x?} entry={entry} failed={failed:?} light={light} lazy={lazy} budget={budget}");
+                        if entry == 0 {
+                            if let Some(i) = failed {
+                                assert_eq!(actual.0, (jit::EXIT_SIDE, if light { 0 } else if i == 1 { 4 } else { 6 }));
+                                assert_eq!(actual.1, ips[i]);
+                                assert_eq!(actual.2[9], if i == 1 { 5 } else { value });
+                            } else if budget >= 36 {
+                                assert_eq!((actual.1, actual.2[0], actual.2[9]), (start + 36, 147, 7));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "release-mode linked AOT execution diagnostic"]
+fn bench_linked_aot_loaded_regions() {
+    let ([ip, ..], baseline, optimized) = loaded_region(false, true);
+    let mut bc = Box::new(BlockCache::new());
+    let mut cache = jit::JitCache::new();
+    let data = arena_alloc(16, 8);
+    unsafe { core::ptr::write_unaligned(data.cast::<u32>(), 0xbaad_1234) };
+    unsafe { data.add(8).write(7) };
+    let mut run = |batch: &aot::VerifyAotBatch, count: i64| {
+        let (enter, code) = batch.block_entry(ip).unwrap();
+        let mut cpu = Cpu::new_zeroed();
+        cpu.rip = ip;
+        cpu.gpr[1] = count as u64;
+        cpu.gpr[8] = data as u64;
+        cpu.gpr[11] = data as u64 + 8;
+        let begin = Instant::now();
+        let (_, steps) = unsafe {
+            cache.run_code_for_verify(&mut cpu, &mut *bc, Some(enter), code, 12 * count + 100)
+        };
+        let ns = begin.elapsed().as_nanos() as f64;
+        assert_eq!((cpu.rip, steps, cpu.gpr[0], cpu.gpr[9]), (ip + 36, 12 * count, 49 * count as u64, 7));
+        ns / count as f64
+    };
+    run(&baseline, 4096);
+    run(&optimized, 4096);
+    const N: i64 = 5_000_000;
+    for i in 0..10 {
+        let (before, after) = if i % 2 == 0 {
+            (run(&baseline, N), run(&optimized, N))
+        } else {
+            let opt = run(&optimized, N);
+            (run(&baseline, N), opt)
+        };
+        eprintln!("linked load AOT ns/iteration baseline={before:.3} region={after:.3}");
+    }
+}
+
+/// Build and link before timing. Alternate the order of samples.
+#[test]
+#[ignore = "release-mode linked AOT execution diagnostic"]
+fn bench_linked_aot_regions() {
+    for case in RegionCase::ALL {
+        bench_region_loop(case);
+    }
+}
+
+fn bench_region_loop(case: RegionCase) {
+    let zero = 0u32;
+    let (ip, baseline, optimized) = region_loop(false, case);
+    let mut bc = Box::new(BlockCache::new());
+    let mut cache = jit::JitCache::new();
+    let mut run = |batch: &aot::VerifyAotBatch, count: usize| {
+        let (enter, code) = batch.block_entry(ip).unwrap();
+        let mut cpu = Cpu::new_zeroed();
+        cpu.rip = ip;
+        cpu.gpr[1] = count as u64;
+        cpu.gpr[3] = 23;
+        cpu.gpr[9] = core::ptr::addr_of!(zero) as u64;
+        let begin = Instant::now();
+        let (_, steps) = unsafe {
+            cache.run_code_for_verify(&mut cpu, &mut *bc, Some(enter), code, 9 * count as i64 + 100)
+        };
+        let ns = begin.elapsed().as_nanos() as f64;
+        assert_eq!(cpu.gpr[0], count as u64 * 24);
+        let expected_r8 = match case {
+            RegionCase::Jumps => 24,
+            RegionCase::Dynamic | RegionCase::Memory => 1,
+            _ => 0,
+        };
+        assert_eq!((cpu.gpr[1], cpu.gpr[2], cpu.gpr[8]), (0, 24, expected_r8));
+        assert_eq!(cpu.rip, ip + case.tail() + 8);
+        assert_eq!(steps, count as i64 * 9);
+        ns / count as f64
+    };
+    run(&baseline, 4096);
+    run(&optimized, 4096);
+    const N: usize = 10_000_000;
+    for i in 0..10 {
+        let (before, after) = if i % 2 == 0 {
+            (run(&baseline, N), run(&optimized, N))
+        } else {
+            let opt = run(&optimized, N);
+            (run(&baseline, N), opt)
+        };
+        let label = match case {
+            RegionCase::Jumps => "linked AOT",
+            RegionCase::Constants => "linked conditional AOT",
+            RegionCase::Bounds => "linked bounds AOT",
+            RegionCase::Carry => "linked carry AOT",
+            RegionCase::Dynamic => "linked dynamic AOT",
+            RegionCase::Memory => "linked memory comparison AOT",
+            RegionCase::Probe => "linked load and compare AOT",
+        };
+        eprintln!("{label} ns/iteration baseline={before:.3} region={after:.3}");
+    }
+}
+
+/// Limit the text domain to these instructions, keeping speculative
+/// cloning out of this comparison of independently callable block layouts.
+#[test]
+#[ignore = "release-mode linked AOT layout diagnostic"]
+fn bench_linked_aot_layout() {
+    let bytes = [
+        0x03, 0x02, 0xeb, 6,             // head: add eax,[rdx] / jmp tail
+        0xb8, 11, 0, 0, 0, 0xc3,         // other: mov eax,11 / ret
+        0x83, 0xe9, 1, 0x75, 0xf1, 0xcc, // tail: sub ecx,1 / jne head / int3
+    ];
+    let ptr = arena_alloc(0x1000, 64);
+    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len()) };
+    let ip = ptr as u64;
+    let ips = [ip, ip + 4, ip + 10];
+    let text = [(ptr as usize, ptr as usize + bytes.len())];
+    let build = |enabled| {
+        jit::test_set_knobs(jit::TestKnobs { aot_opt: Some(enabled), ..KNOBS_DEFAULT });
+        let mut batch = unsafe { aot::VerifyAotBatch::build_for_text(&ips, 1, &text) }.unwrap();
+        assert_eq!(batch.guest_count(ip), Some(2));
+        let (linked, nops, _) = unsafe { batch.apply_intra_links() };
+        assert_eq!((linked, nops), (2, usize::from(enabled)));
+        batch
+    };
+    let baseline = build(false);
+    let optimized = build(true);
+    jit::test_set_knobs(KNOBS_DEFAULT);
+    let mut bc = Box::new(BlockCache::new());
+    let mut cache = jit::JitCache::new();
+    let data = arena_alloc(16, 8);
+    unsafe { core::ptr::write_unaligned(data.cast::<u32>(), 7) };
+    let mut run = |batch: &aot::VerifyAotBatch, count: i64| {
+        let (enter, code) = batch.block_entry(ip).unwrap();
+        let mut cpu = Cpu::new_zeroed();
+        cpu.rip = ip;
+        cpu.gpr[1] = count as u64;
+        cpu.gpr[2] = data as u64;
+        let begin = Instant::now();
+        let (_, steps) = unsafe {
+            cache.run_code_for_verify(&mut cpu, &mut *bc, Some(enter), code, count * 4 + 100)
+        };
+        let ns = begin.elapsed().as_nanos() as f64;
+        assert_eq!((cpu.gpr[0], cpu.gpr[1]), (count as u64 * 7, 0));
+        assert_eq!(cpu.rip, ip + 15);
+        assert_eq!(steps, count * 4);
+        ns / count as f64
+    };
+    run(&baseline, 4096);
+    run(&optimized, 4096);
+    const N: i64 = 10_000_000;
+    for i in 0..10 {
+        let (before, after) = if i % 2 == 0 {
+            (run(&baseline, N), run(&optimized, N))
+        } else {
+            let opt = run(&optimized, N);
+            (run(&baseline, N), opt)
+        };
+        eprintln!("linked layout ns/iteration baseline={before:.3} layout={after:.3}");
+    }
 }

@@ -17,7 +17,7 @@ Related docs: [End Goal](END_GOAL.md) · [What's Needed](WHATS_NEEDED.md) ·
 - x86-64 operations — 58 families (57 JIT_ARM64, 1 TRAP_BOUNDARY), 1049 distinct mnemonics, 5995 cataloged vectors.
 - Win32 — 19710 exports across 527 DLLs (19710 real, 0 partial, 0 stub, 0 failing).
 - Stub inventory — 0 sites across 0 DLLs.
-- A64 emitter — 1162 test words checked against 4743 encoding forms.
+- A64 emitter — 1190 test words checked against 4743 encoding forms.
 
 <!-- /opsdb:catalog -->
 
@@ -93,6 +93,45 @@ read 1 GHz counters directly and convert 24 MHz counters without division. JIT, 
 static AOT, and generated Rust use the self-synchronizing counter for ordered reads on
 ECV-capable hosts. Differential verification can replay a fixed timestamp in all tiers.
 [Guest timestamp semantics](DIAGNOSTICS.md#guest-timestamp-counter)
+
+The [optimizing translator](OPTIMIZING_AOT.md) can join bounded register-only regions,
+fold constant branches and reorder native blocks for fallthrough. Its optional ARM64
+backend and interpreter paths have separate controls. The default AOT builder reuses
+emission buffers and streams parallel results in guest order. VEX lane stores preserve
+the full source register across both compiled execution paths.
+
+In light-budget mode, optimizing AOT can convert consecutive comparisons
+with a shared exit to ARM64 CCMP. The verifier reports early exits and
+fallthroughs separately and checks both independently callable entries.
+
+On ARM64, the opt-in [interpreter optimizer](INTERPRETER_LOOPS.md) runs loops,
+short control-flow regions and integer or vector sequences in fixed handlers.
+It allocates no executable memory. The [16 KiB dispatch table](INTERPRETER_LOOPS.md#wider-scalar-dispatch)
+has 256 entries. The interpreter fuses local conditional moves, signed
+load-and-multiply pairs and short conditional blocks,
+including byte loads followed by sign tests and comparisons of two loaded bytes.
+Frequent memory comparisons branch directly. Validated links can pass a stack
+pointer, byte address, comparison operands or jump-table index to the next block.
+A SETcc that inherits a comparison checks the flag producer on each visit.
+Relative table jumps can pass both an index and a spill pointer. The dispatcher
+looks up a candidate link while reading the signed offset. It checks the live
+target, generation and instruction budget before using that link.
+Short sequences keep a signed load live through an immediate shift or
+ordered byte reads and ORs. Bit-stream plans can follow guarded cursor refills across blocks.
+
+The [SQLite and Zstd benchmarks](INTERPRETER_LOOPS.md#performance-checkpoint)
+replay each Windows program in five execution modes. The SQLite comparison runs
+both interpreter builds and their warm JITs in a balanced order on the same input.
+The [latest comparison](INTERPRETER_LOOPS.md#sqlite-dispatch-measurements)
+on an M3 Ultra measured 6.18% less interpreter time than `dbb7692bd` on
+4,096 rows. The interpreter moved from 7.84× to 7.32× warm JIT time. Separate Instruments runs attribute branch samples to
+the two signed dispatchers. The guide reports complete queries, decompression
+and isolated loops separately.
+
+The interpreter, JIT and AOT omit the x86 auxiliary carry flag. A separate
+[byte-pair check](INTERPRETER_LOOPS.md#auxiliary-carry) reproduced this
+limitation on both revisions when reading flags after subtraction.
+Frame timing and physical iOS measurements remain open.
 
 The A64 emitter-match test re-emits the registered cases and checks each word against the
 committed matches and Arm form. The optional assembler check also compares operands with

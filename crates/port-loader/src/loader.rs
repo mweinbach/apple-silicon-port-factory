@@ -344,11 +344,10 @@ pub struct Loader {
     pub traps: AtomicU32,
     /// `dll!name` of every unresolved static import.
     pub unresolved: Mutex<std::collections::BTreeSet<String>>,
-    /// Pre-reserved `PROT_NONE` virtual address windows for dynamically loaded bundled
-    /// plugins that have a cached `.aot` (or static/pinned) preferred base, preventing
-    /// later `VirtualAlloc` / `malloc` / Metal mappings from claiming those low-VA slots
-    /// before `LoadLibrary` runs.
-    reserved_aot_slots: Mutex<HashMap<String, (usize, usize)>>,
+    /// Keep EXE placement across startup and plugin placement until LoadLibrary.
+    reserved_aot_slots: Mutex<HashMap<String, ImageReservation>>,
+    /// Next guest address for movable DLLs in an explicit macOS object build.
+    static_layout: OnceLock<Mutex<usize>>,
 }
 
 static LOADER: OnceLock<Loader> = OnceLock::new();
@@ -388,19 +387,66 @@ impl Loader {
             traps: AtomicU32::new(0),
             unresolved: Mutex::new(Default::default()),
             reserved_aot_slots: Mutex::new(HashMap::new()),
+            static_layout: OnceLock::new(),
         }
     }
 }
 
-impl Drop for Loader {
-    fn drop(&mut self) {
-        if let Ok(mut slots) = self.reserved_aot_slots.lock() {
-            for (_, (base, size)) in slots.drain() {
-                unsafe {
-                    libc::munmap(base as *mut libc::c_void, size);
-                }
-            }
+/// Exclusive ownership of a fresh, inaccessible anonymous mapping. Never
+/// replace an existing mapping, including when the hint is unavailable.
+#[derive(Debug)]
+pub(crate) struct ImageReservation {
+    base: usize,
+    size: usize,
+}
+
+impl ImageReservation {
+    /// Return the actual address on a miss for placement diagnostics.
+    pub(crate) fn try_reserve(base: usize, size: usize) -> Result<Self, usize> {
+        if base == 0 || size == 0 || base.checked_add(size).is_none() {
+            return Err(libc::MAP_FAILED as usize);
         }
+        let p = unsafe {
+            libc::mmap(
+                base as *mut libc::c_void,
+                size,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            )
+        };
+        if p == libc::MAP_FAILED {
+            return Err(p as usize);
+        }
+        let slot = Self { base: p as usize, size };
+        if slot.base != base {
+            return Err(slot.base);
+        }
+        Ok(slot)
+    }
+
+    fn activate(self, base: usize, size: usize) -> Option<usize> {
+        // Recheck the actual PE headers. A stale hint must never enlarge the
+        // writable range or move the image into some other reservation.
+        if self.base != base || self.size != size {
+            return None;
+        }
+        let rc = unsafe {
+            libc::mprotect(base as *mut libc::c_void, size, libc::PROT_READ | libc::PROT_WRITE)
+        };
+        if rc != 0 {
+            return None;
+        }
+        // The mapped image takes ownership, exactly as for map_image_memory.
+        std::mem::forget(self);
+        Some(base)
+    }
+}
+
+impl Drop for ImageReservation {
+    fn drop(&mut self) {
+        unsafe { libc::munmap(self.base as *mut libc::c_void, self.size) };
     }
 }
 
@@ -464,6 +510,43 @@ pub fn init(game_dir: PathBuf, game_win_dir: String, trace: bool) -> &'static Lo
 enum Source {
     GameDir(PathBuf),
     Builtin(String),
+}
+
+/// A preferred plugin address may be unavailable at run time. An explicit
+/// offline EXE layout must either be reproduced exactly or fail the build.
+#[derive(Clone, Copy)]
+enum Placement {
+    Preferred(Option<usize>),
+    StaticExe(usize),
+}
+
+fn can_move_for_static_layout(pe: &Pe<'_>) -> Result<bool> {
+    const LARGE_ADDRESS_AWARE: u16 = 0x0020;
+    let h = &pe.headers;
+    if h.relocs_stripped()
+        || h.characteristics & LARGE_ADDRESS_AWARE == 0
+        || h.dll_characteristics & IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE == 0
+    {
+        return Ok(false);
+    }
+    let relocs = pe.relocations()?;
+    Ok(!relocs.is_empty() && relocs.iter().all(|r| r.kind == IMAGE_REL_BASED_DIR64))
+}
+
+fn validate_static_exe(pe: &Pe<'_>, base: usize, size: usize) -> Result<()> {
+    let h = &pe.headers;
+    if h.is_dll() {
+        bail!("--static-exe-base requires an EXE, not a DLL");
+    }
+    if base < 1 << 32 || base & 0xffff != 0 || size == 0
+        || base.checked_add(size).is_none_or(|end| end > 1 << 47)
+    {
+        bail!("invalid --static-exe-base image range 0x{base:x}+0x{size:x}");
+    }
+    if base as u64 != h.image_base && !can_move_for_static_layout(pe)? {
+        bail!("--static-exe-base requires a large-address-aware DYNAMIC_BASE executable with DIR64 fixups");
+    }
+    Ok(())
 }
 
 /// Internal search & mapping options threaded through `load_with_opts` / `load_pe_with_opts`.
@@ -1100,7 +1183,7 @@ impl Loader {
                     &p,
                     &norm,
                     win,
-                    x86_runtime::dll_native::pinned_base(&norm),
+                    Placement::Preferred(x86_runtime::dll_native::pinned_base(&norm)),
                     !opts.static_import && !opts.prewarm,
                     opts,
                 )
@@ -1291,7 +1374,24 @@ impl Loader {
     /// Map a PE image, relocate it, resolve its imports (recursively loading
     /// dependencies) and queue it for initialization.
     pub fn load_pe(&self, host: &Path, norm: &str, win_path: String, force_base: Option<usize>) -> Result<Arc<Module>> {
-        self.load_pe_with_opts(host, norm, win_path, force_base, false, &LoadOptions::default())
+        self.load_pe_with_opts(host, norm, win_path, Placement::Preferred(force_base), false, &LoadOptions::default())
+    }
+
+    pub(crate) fn load_static_exe(&self, host: &Path, norm: &str, win_path: String, base: usize) -> Result<Arc<Module>> {
+        self.load_pe_with_opts(host, norm, win_path, Placement::StaticExe(base), false, &LoadOptions::default())
+    }
+
+    fn next_static_dll(&self, pe: &Pe<'_>, size: usize) -> Result<Option<usize>> {
+        let Some(cursor) = self.static_layout.get() else { return Ok(None) };
+        if !pe.headers.is_dll() || !can_move_for_static_layout(pe)? {
+            return Ok(None);
+        }
+        let mut next = cursor.lock().unwrap();
+        let base = (*next + 0xffff) & !0xffff;
+        *next = base.checked_add(size)
+            .filter(|&end| size != 0 && end <= 1 << 47)
+            .ok_or_else(|| anyhow!("static DLL layout exceeds the guest address range"))?;
+        Ok(Some(base))
     }
 
     /// Discover and map bundled x86-64 PE32+ plugins (`.dll`, `.pyd`, `.node`, `.ocx`)
@@ -1414,7 +1514,7 @@ impl Loader {
                 &host,
                 &norm,
                 win_path,
-                x86_runtime::dll_native::pinned_base(&norm),
+                Placement::Preferred(x86_runtime::dll_native::pinned_base(&norm)),
                 false,
                 &opts,
             ) {
@@ -1494,56 +1594,32 @@ impl Loader {
         count
     }
 
+    pub(crate) fn adopt_aot_slot(&self, norm: &str, slot: ImageReservation) {
+        self.reserved_aot_slots.lock().unwrap().entry(norm.to_string()).or_insert(slot);
+    }
+
     fn reserve_aot_slot(&self, norm: &str, pref: usize, size: usize) -> bool {
-        if pref == 0 || size == 0 {
-            return false;
-        }
         let mut slots = self.reserved_aot_slots.lock().unwrap();
         if slots.contains_key(norm) {
             return false;
         }
-        let p = unsafe {
-            libc::mmap(
-                pref as *mut libc::c_void,
-                size,
-                libc::PROT_NONE,
-                libc::MAP_PRIVATE | libc::MAP_ANON,
-                -1,
-                0,
-            )
+        let slot = match ImageReservation::try_reserve(pref, size) {
+            Ok(slot) => slot,
+            Err(actual) => {
+                log::debug!(
+                    "loader: could not reserve cached AOT slot for {norm} at 0x{pref:x}+0x{size:x} (got 0x{actual:x})"
+                );
+                return false;
+            }
         };
-        if p == libc::MAP_FAILED {
-            return false;
-        }
-        if p as usize != pref {
-            unsafe { libc::munmap(p, size) };
-            log::debug!(
-                "loader: could not reserve cached AOT slot for {norm} at 0x{pref:x}+0x{size:x} (got 0x{:x})",
-                p as usize
-            );
-            return false;
-        }
-        slots.insert(norm.to_string(), (pref, size));
+        slots.insert(norm.to_string(), slot);
         log::debug!("loader: reserved cached AOT slot for {norm} at 0x{pref:x}-0x{:x}", pref + size);
         true
     }
 
     fn take_reserved_aot_slot(&self, norm: &str, pref: usize, size: usize) -> Option<usize> {
-        let (res_base, res_size) = self.reserved_aot_slots.lock().unwrap().remove(norm)?;
-        if res_base == pref && res_size == size {
-            let rc = unsafe {
-                libc::mprotect(
-                    res_base as *mut libc::c_void,
-                    res_size,
-                    libc::PROT_READ | libc::PROT_WRITE,
-                )
-            };
-            if rc == 0 {
-                return Some(res_base);
-            }
-        }
-        unsafe { libc::munmap(res_base as *mut libc::c_void, res_size) };
-        None
+        let slot = self.reserved_aot_slots.lock().unwrap().remove(norm)?;
+        slot.activate(pref, size)
     }
 
     /// Verify before mapping that every static dependency DLL of `pe` (recursively for
@@ -1582,7 +1658,7 @@ impl Loader {
         host: &Path,
         norm: &str,
         win_path: String,
-        force_base: Option<usize>,
+        placement: Placement,
         strict_deps: bool,
         opts: &LoadOptions,
     ) -> Result<Arc<Module>> {
@@ -1619,14 +1695,33 @@ impl Loader {
             self.check_strict_deps(norm, &pe, &dep_opts, &mut seen)?;
         }
         let size = (h.size_of_image as usize + PAGE - 1) & !(PAGE - 1);
-        let pref = force_base
-            .or_else(|| x86_runtime::emu::exec_mem::static_aot_preferred_base(norm))
-            .or_else(|| x86_runtime::emu::aot_cached_preferred_base(norm, size))
-            .unwrap_or(h.image_base as usize);
+        let (pref, may_move) = match placement {
+            Placement::StaticExe(base) => {
+                validate_static_exe(&pe, base, size)?;
+                (base, false)
+            }
+            Placement::Preferred(force_base) => {
+                let pinned = force_base.or_else(|| x86_runtime::emu::exec_mem::static_aot_preferred_base(norm));
+                if let Some(base) = pinned {
+                    (base, !h.relocs_stripped())
+                } else if let Some(base) = self.next_static_dll(&pe, size)? {
+                    (base, false)
+                } else {
+                    let base = x86_runtime::emu::aot_cached_preferred_base(norm, size)
+                        .unwrap_or(h.image_base as usize);
+                    (base, !h.relocs_stripped())
+                }
+            }
+        };
         let base = self
             .take_reserved_aot_slot(norm, pref, size)
-            .or_else(|| unsafe { map_image_memory(pref, size, !h.relocs_stripped()) })
+            .or_else(|| unsafe { map_image_memory(pref, size, may_move) })
             .ok_or_else(|| anyhow!("{norm}: cannot map 0x{size:x} bytes (preferred 0x{pref:x})"))?;
+        if matches!(placement, Placement::StaticExe(_)) && base >= 0x1_8000_0000 {
+            // Keep movable imports near this high macOS image. Large linked
+            // runners and early host allocations can consume the low DLL slots.
+            let _ = self.static_layout.set(Mutex::new(base + size));
+        }
         let img = unsafe { std::slice::from_raw_parts_mut(base as *mut u8, size) };
         // Headers + sections.
         let hdr = (h.size_of_headers as usize).min(data.len()).min(size);
@@ -3478,6 +3573,112 @@ plugin_dirs = ["plugins/py"]
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn static_exe_requires_a_complete_relocatable_image_and_exact_mapping() {
+        const BASE: u64 = 0x1_4000_0000;
+        const OPT: usize = 0x80 + 24;
+        const SIZE: usize = 0x4000;
+        // Select a free aligned destination independently of the host slide.
+        let (target, slot) = (0..64).find_map(|i| {
+            let addr = 0x81_4000_0000 + i * 0x10000;
+            ImageReservation::try_reserve(addr, SIZE).ok().map(|s| (addr, s))
+        }).expect("a free test image slot");
+        let mut img = build_synthetic_plugin_pe("app.exe", BASE, false, None, None, false);
+        let check = |data: &[u8], base| validate_static_exe(&Pe::parse(data).unwrap(), base, SIZE);
+        assert!(check(&img, BASE as usize).is_ok());
+        assert!(check(&img, target).is_err()); // No fixups yet.
+        let dir = OPT + 112 + IMAGE_DIRECTORY_ENTRY_BASERELOC * 8;
+        img[dir..dir + 4].copy_from_slice(&0x2540u32.to_le_bytes());
+        img[dir + 4..dir + 8].copy_from_slice(&12u32.to_le_bytes());
+        img[0x940..0x944].copy_from_slice(&0x3000u32.to_le_bytes());
+        img[0x944..0x948].copy_from_slice(&12u32.to_le_bytes());
+        img[0x948..0x94a].copy_from_slice(&0xa060u16.to_le_bytes());
+        img[0xa60..0xa68].copy_from_slice(&(BASE + 0x1000).to_le_bytes());
+        assert!(check(&img, target).is_ok());
+        for addr in [0, target + 1, 1 << 47, usize::MAX] {
+            assert!(check(&img, addr).is_err());
+        }
+        for (offset, byte) in [(0x80 + 23, 0x20), (0x80 + 22, 0x23), (0x80 + 22, 0x02), (OPT + 70, 0), (0x949, 0x30)] {
+            let mut invalid = img.clone();
+            invalid[offset] = byte;
+            assert!(check(&invalid, target).is_err(), "offset {offset:x}");
+        }
+        let root = std::env::temp_dir().join(format!("port-static-exe-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("app.exe");
+        std::fs::write(&file, &img).unwrap();
+        let l = Loader::new_instance(
+            root.clone(), "C:\\Layout".into(), false, port_manifest::DllRoutingTable::default(), false,
+        );
+        let load = || l.load_static_exe(&file, "app.exe", "C:\\Layout\\app.exe".into(), target);
+        assert!(load().is_err(), "silently chose a different base");
+        l.adopt_aot_slot("app.exe", slot);
+        let m = load().unwrap();
+        assert_eq!(m.base, target);
+        assert_eq!(unsafe { std::ptr::read_unaligned((m.base + 0x3060) as *const u64) }, target as u64 + 0x1000);
+        // Only movable DLLs advance the cursor. Preserve Win64 alignment
+        // even when the previous image ended on a 4 KiB boundary.
+        assert_eq!(l.next_static_dll(&Pe::parse(&img).unwrap(), SIZE).unwrap(), None);
+        img[0x80 + 23] = 0x20;
+        img[OPT + 70] = 0;
+        assert_eq!(l.next_static_dll(&Pe::parse(&img).unwrap(), SIZE).unwrap(), None);
+        img[OPT + 70] = 0x40;
+        let dll = Pe::parse(&img).unwrap();
+        assert_eq!(l.next_static_dll(&dll, SIZE).unwrap(), Some(target + 0x10000));
+        assert_eq!(l.next_static_dll(&dll, 0x14000).unwrap(), Some(target + 0x20000));
+        assert_eq!(l.next_static_dll(&dll, SIZE).unwrap(), Some(target + 0x40000));
+        *l.static_layout.get().unwrap().lock().unwrap() = (1 << 47) - 1;
+        assert!(l.next_static_dll(&dll, SIZE).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn image_reservation_survives_setup_and_releases_mismatched_slots() {
+        const SIZE: usize = 0x10000;
+        assert!(ImageReservation::try_reserve(0, SIZE).is_err());
+        assert!(ImageReservation::try_reserve(SIZE, 0).is_err());
+        assert!(ImageReservation::try_reserve(usize::MAX - 1, SIZE).is_err());
+        // Start with a window the kernel selected. Use the two halves to
+        // check duplicate adoption and release without relying on ASLR.
+        let base = unsafe {
+            let p = libc::mmap(
+                std::ptr::null_mut(), 2 * SIZE, libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANON, -1, 0,
+            );
+            assert_ne!(p, libc::MAP_FAILED);
+            assert_eq!(libc::munmap(p, 2 * SIZE), 0);
+            p as usize
+        };
+        let first = ImageReservation::try_reserve(base, SIZE).unwrap();
+        let second = ImageReservation::try_reserve(base + SIZE, SIZE).unwrap();
+        let l = Loader::new_instance(
+            std::env::temp_dir(),
+            "C:\\ReserveTest".into(),
+            false,
+            port_manifest::DllRoutingTable::default(),
+            false,
+        );
+        assert!(ImageReservation::try_reserve(base, SIZE).is_err());
+        l.adopt_aot_slot("image.exe", first);
+        l.adopt_aot_slot("image.exe", second);
+        let second = ImageReservation::try_reserve(base + SIZE, SIZE).unwrap();
+        assert!(second.activate(base, SIZE).is_none());
+        let second = ImageReservation::try_reserve(base + SIZE, SIZE).unwrap();
+        assert!(second.activate(base + SIZE, SIZE * 2).is_none());
+        l.adopt_aot_slot("late.dll", ImageReservation::try_reserve(base + SIZE, SIZE).unwrap());
+        assert_eq!(l.take_reserved_aot_slot("image.exe", base, SIZE), Some(base));
+        assert_eq!(l.take_reserved_aot_slot("image.exe", base, SIZE), None);
+        drop(l);
+        let _released = ImageReservation::try_reserve(base + SIZE, SIZE).unwrap();
+        // The image, unlike the unused DLL slot, still owns a writable mapping.
+        assert!(ImageReservation::try_reserve(base, SIZE).is_err());
+        unsafe {
+            std::ptr::write_unaligned((base + 1) as *mut u32, 0xfeed_beef);
+            assert_eq!(std::ptr::read_unaligned((base + 1) as *const u32), 0xfeed_beef);
+            assert_eq!(libc::munmap(base as *mut libc::c_void, SIZE), 0);
+        }
     }
 
     #[test]

@@ -436,17 +436,87 @@ impl Default for IcSet {
     }
 }
 
-#[inline]
-fn alloc_ic_table() -> Box<[IcSet]> {
-    vec![IcSet::EMPTY; IC_SETS].into_boxed_slice()
+/// A signed static image can outlive its compiler settings. Give every live,
+/// AOT and split-accounting table the same alignment, independent of which
+/// emitter built the calling block. Each table still contains exactly 64 KiB.
+#[repr(C, align(65536))]
+struct AlignedIc([IcSet; IC_SETS]);
+const _: () = assert!(IC_SETS * core::mem::size_of::<IcSet>() == 65536);
+const _: () = assert!(core::mem::size_of::<AlignedIc>() == 65536);
+
+#[derive(Default)]
+struct IcTable(Option<Box<AlignedIc>>);
+
+impl IcTable {
+    fn storage(&mut self) -> &mut [IcSet; IC_SETS] {
+        &mut self.0.get_or_insert_with(|| {
+            // Initialize in place. A 64 KiB-aligned temporary can exhaust a
+            // small guest thread's native stack. Zero is not the empty tag.
+            let mut table = Box::<AlignedIc>::new_uninit();
+            let dst = table.as_mut_ptr().cast::<IcSet>();
+            // SAFETY: the repr(C) array starts at offset 0 and occupies the
+            // entire allocation. Write every element before assuming validity.
+            unsafe {
+                for i in 0..IC_SETS {
+                    dst.add(i).write(IcSet::EMPTY);
+                }
+                table.assume_init()
+            }
+        }).0
+    }
+
+    /// Warming the main table publishes valid empty sentinels even before
+    /// first execution. Split-accounting tables remain lazy until requested.
+    fn reset(&mut self) {
+        if self.0.is_none() {
+            self.storage();
+        } else {
+            self.clear();
+        }
+    }
+
+    fn clear(&mut self) {
+        if let Some(table) = &mut self.0 {
+            table.0.fill(IcSet::EMPTY);
+        }
+    }
+
+    fn address(&mut self) -> usize {
+        self.storage().as_mut_ptr() as usize
+    }
 }
 
-/// Slot index (`0..IC_SETS`, fits in ARM64 `movz imm16`) into `IcSet[IC_SETS]` for an indirect
-/// branch at guest instruction `ip`. Translated code addresses `&ic_table[idx]` via
-/// `movz x17, #idx; add reg, reg, x17, lsl #5` (zero baked host addresses, shifted-base AOT safe).
+/// The index selects a complete two-way set. Only the index is embedded
+/// in translated code, never a thread pointer or a guest target.
 #[inline(always)]
 pub(super) fn ic_slot_idx(ip: u64) -> u32 {
     (ip.wrapping_mul(JMUL) >> (64 - IC_BITS)) as u32
+}
+
+#[test]
+fn aligned_ic_addresses_all_slots_and_reinitializes_both_ways() {
+    let mut tables = [IcTable::default(), IcTable::default(), IcTable::default()];
+    let mut bases = Vec::new();
+    for table in &mut tables {
+        table.clear();
+        assert!(table.0.is_none());
+        table.reset();
+        let base = table.address();
+        assert_eq!(base & 0xffff, 0);
+        assert!(!bases.contains(&base));
+        bases.push(base);
+        for (idx, set) in table.storage().iter_mut().enumerate() {
+            assert_eq!(set as *mut IcSet as usize, (base & !0xffff) | (idx << 5));
+            assert_eq!((set.ip0, set.code0, set.ip1, set.code1), (u64::MAX, 1, u64::MAX, 1));
+            set.ip0 = idx as u64;
+            set.code1 = 0x8000_0000_0000_0001;
+        }
+        table.reset();
+        assert_eq!(base, table.address());
+        for set in table.storage() {
+            assert_eq!((set.ip0, set.code0, set.ip1, set.code1), (u64::MAX, 1, u64::MAX, 1));
+        }
+    }
 }
 
 /// One direct-link site in `JitCache` (either pending target compilation or already patched).
@@ -591,7 +661,7 @@ pub(in crate::emu) struct JitCache {
     pub(super) index: Box<[JEnt]>,
     pub(super) meta: Box<[JMeta]>,
     /// Per-thread 2-way polymorphic indirect-branch inline cache (64 KiB, W^X clean).
-    ic_table: Box<[IcSet]>,
+    ic_table: IcTable,
     /// Lazy tier-isolated lookup tables used only when `translated_accounting_enabled()` is true:
     /// `aot_table` holds only AOT + `DF_PLAIN` host entries and `jit_table` holds only runtime-JIT
     /// + `DF_PLAIN` host entries, preventing cross-tier chaining so AOT vs runtime-JIT instruction
@@ -599,8 +669,8 @@ pub(in crate::emu) struct JitCache {
     aot_table: Box<[JEnt]>,
     jit_table: Box<[JEnt]>,
     /// Lazy tier-isolated IC tables paired with `aot_table` / `jit_table`.
-    aot_ic: Box<[IcSet]>,
-    jit_ic: Box<[IcSet]>,
+    aot_ic: IcTable,
+    jit_ic: IcTable,
     /// True if a runtime-JIT block was ever direct-linked to an AOT target before tier accounting
     /// was enabled (triggers one flush if accounting is turned on later in the same process).
     cross_tier_linked: bool,
@@ -710,11 +780,11 @@ impl JitCache {
             rdtscp_slow: 0,
             index: Box::new([]),
             meta: Box::new([]),
-            ic_table: Box::new([]),
+            ic_table: IcTable::default(),
             aot_table: Box::new([]),
             jit_table: Box::new([]),
-            aot_ic: Box::new([]),
-            jit_ic: Box::new([]),
+            aot_ic: IcTable::default(),
+            jit_ic: IcTable::default(),
             cross_tier_linked: false,
             compiled: std::collections::HashMap::new(),
             links: std::collections::HashMap::new(),
@@ -841,11 +911,7 @@ impl JitCache {
             } else {
                 self.index.fill(JEnt::default());
             }
-            if self.ic_table.is_empty() {
-                self.ic_table = alloc_ic_table();
-            } else {
-                self.ic_table.fill(IcSet::EMPTY);
-            }
+            self.ic_table.reset();
             self.jit_regions_gen = mem::jit_regions_gen();
             // Read generation BEFORE reading static stubs so concurrent binds cannot be missed.
             self.static_aot_gen = crate::emu::exec_mem::static_aot_gen();
@@ -891,11 +957,7 @@ impl JitCache {
         } else {
             self.index.fill(JEnt::default());
         }
-        if self.ic_table.is_empty() {
-            self.ic_table = alloc_ic_table();
-        } else {
-            self.ic_table.fill(IcSet::EMPTY);
-        }
+        self.ic_table.reset();
         // Static AOT blocks live in immutable signed `__TEXT` (`gen == 0`) and never need
         // dynamic-code revalidation metadata; skip allocating the 4 MiB `self.meta` slab.
         self.va_gen = crate::exe::va_gen();
@@ -941,11 +1003,7 @@ impl JitCache {
             } else {
                 self.index.fill(JEnt::default());
             }
-            if self.ic_table.is_empty() {
-                self.ic_table = alloc_ic_table();
-            } else {
-                self.ic_table.fill(IcSet::EMPTY);
-            }
+            self.ic_table.reset();
             self.va_gen = crate::exe::va_gen();
             self.aot_epoch = crate::emu::aot::epoch();
             self.jit_regions_gen = mem::jit_regions_gen();
@@ -1008,7 +1066,7 @@ impl JitCache {
         self.mem = p;
         self.index = crate::emu::zeroed_slice::<JEnt>(JLEN);
         self.meta = crate::emu::zeroed_slice::<JMeta>(JLEN);
-        self.ic_table = alloc_ic_table();
+        self.ic_table.reset();
         self.va_gen = crate::exe::va_gen();
         self.aot_epoch = crate::emu::aot::epoch();
         self.jit_regions_gen = mem::jit_regions_gen();
@@ -1057,15 +1115,9 @@ impl JitCache {
 
     #[inline]
     fn clear_ic_tables(&mut self) {
-        if !self.ic_table.is_empty() {
-            self.ic_table.fill(IcSet::default());
-        }
-        if !self.aot_ic.is_empty() {
-            self.aot_ic.fill(IcSet::default());
-        }
-        if !self.jit_ic.is_empty() {
-            self.jit_ic.fill(IcSet::default());
-        }
+        self.ic_table.clear();
+        self.aot_ic.clear();
+        self.jit_ic.clear();
     }
 
     /// Reset every RAS entry to `(0, lookup_rip)`: a hit then just probes the target.
@@ -1330,6 +1382,9 @@ impl JitCache {
     pub(in crate::emu) unsafe fn run(&mut self, cpu: &mut Cpu, code: usize, budget: i64) -> (u64, i64) {
         let vg = crate::exe::va_gen();
         let ep = crate::emu::aot::epoch();
+        if !crate::emu::exec_mem::static_routes_current(vg) {
+            return (EXIT_RIP, 0);
+        }
         let sgen = crate::emu::exec_mem::static_aot_gen();
         let jrgen = mem::jit_regions_gen();
         if vg != self.va_gen
@@ -1390,11 +1445,8 @@ impl JitCache {
                         }
                     }
                 }
-                if self.aot_ic.is_empty() {
-                    self.aot_ic = alloc_ic_table();
-                }
                 cpu.jx.table = self.aot_table.as_ptr() as usize;
-                cpu.jx.ic_table = self.aot_ic.as_ptr() as usize;
+                cpu.jx.ic_table = self.aot_ic.address();
                 cpu.jx.aot_dir = aot_dir;
             } else {
                 if self.jit_table.is_empty() {
@@ -1407,11 +1459,8 @@ impl JitCache {
                         }
                     }
                 }
-                if self.jit_ic.is_empty() {
-                    self.jit_ic = alloc_ic_table();
-                }
                 cpu.jx.table = self.jit_table.as_ptr() as usize;
-                cpu.jx.ic_table = self.jit_ic.as_ptr() as usize;
+                cpu.jx.ic_table = self.jit_ic.address();
                 cpu.jx.aot_dir = 0;
                 // Clear RAS before entering runtime-JIT so a `ret` cannot jump straight back
                 // to an AOT caller landing pad without accounting the tier transition.
@@ -1419,7 +1468,7 @@ impl JitCache {
             }
         } else {
             cpu.jx.table = self.index.as_ptr() as usize;
-            cpu.jx.ic_table = self.ic_table.as_ptr() as usize;
+            cpu.jx.ic_table = self.ic_table.address();
             cpu.jx.aot_dir = aot_dir;
         }
         cpu.jx.mul = JMUL;
@@ -1546,7 +1595,7 @@ impl JitCache {
         cpu.jx.ctx_prof = 0;
         cpu.jx.ctx_entry = 0;
         cpu.jx.table = self.index.as_ptr() as usize;
-        cpu.jx.ic_table = self.ic_table.as_ptr() as usize;
+        cpu.jx.ic_table = self.ic_table.address();
         cpu.jx.mul = JMUL;
         cpu.jx.codegen = mem::code_gen_ptr();
         cpu.jx.atomic_locks = crate::emu::cpu::atomic_locks_ptr();
@@ -1698,11 +1747,8 @@ impl JitCache {
 
     #[cfg(test)]
     pub(in crate::emu) fn test_ic_set(&self, site_ip: u64) -> Option<(u64, u64, u64, u64)> {
-        if self.ic_table.is_empty() {
-            return None;
-        }
         let idx = ic_slot_idx(site_ip) as usize;
-        let s = self.ic_table[idx];
+        let s = self.ic_table.0.as_ref()?.0[idx];
         Some((s.ip0, s.code0, s.ip1, s.code1))
     }
 
@@ -2083,6 +2129,7 @@ pub(super) struct StubAddrs {
 
 /// Decoded, analysed block (everything [`Tr`] needs besides the stubs and the emission
 /// mode): shared by the JIT and AOT builds so both translate a block identically.
+#[derive(Clone)]
 pub(in crate::emu) struct Prep {
     pub(in crate::emu) ops: [FastOp; BLK_MAX_INSNS],
     /// Translated prefix length (supported ops).
@@ -2255,6 +2302,8 @@ pub(super) unsafe fn prep_block_with(
 /// translation (`JitCache::translate_jit` and `aot_translate`), avoiding ~13 fresh heap
 /// allocations per translated block.
 pub(in crate::emu) struct TrScratch {
+    /// Immutable executable sections of the current mapped PE, empty for live JIT.
+    pub(in crate::emu) aot_text: Vec<(usize, usize)>,
     pub(super) info_factory: iced_x86::InstructionInfoFactory,
     pub(super) side_exits: Vec<SideExit>,
     pub(super) slow: Vec<SlowMem>,
@@ -2282,6 +2331,7 @@ pub(in crate::emu) struct TrScratch {
 impl TrScratch {
     pub(in crate::emu) fn new() -> Self {
         Self {
+            aot_text: Vec::new(),
             info_factory: iced_x86::InstructionInfoFactory::new(),
             side_exits: Vec::new(),
             slow: Vec::new(),
@@ -2359,6 +2409,7 @@ pub(super) fn new_tr<'a>(
     rlits.clear();
     relocs.clear();
     Tr {
+        opt: backend_opt(),
         a,
         ops,
         live: [0; BLK_MAX_INSNS + 1],
@@ -2415,6 +2466,7 @@ pub(super) fn new_tr<'a>(
         zmm_clean: 0,
         ymm_dirty_pending: 0,
         xmm_reload_cold: None,
+        plain_spill_cold: None,
         ymm_colds,
         tsc_colds,
         sys_colds,
@@ -2431,6 +2483,7 @@ pub(super) fn new_tr<'a>(
         zero_branch: None,
         term_live_out: 0,
         bud_dec: true,
+        budget_len: ops.len(),
         fast_nan: fast_nan_enabled(),
         lb_on: last_bits_enabled(),
         xv: if xmm_pin_enabled() { 0xFFFF } else { 0 },
@@ -2652,11 +2705,19 @@ fn iced_bits(r: u32) -> u8 {
 /// fall-through junk bytes that decode as branches targeting unmapped memory or
 /// `PAGE_NOACCESS` pages; speculative liveness must never fault trying to read them.
 #[inline]
-pub(super) fn can_speculate_code(ip: u64) -> bool {
+pub(super) fn can_speculate_code(bc: &BlockCache, ip: u64) -> bool {
     let mapped = to_mapped_addr(ip);
     let min_bytes = BLK_MAX_INSNS * 15;
     if !(0x1_0000..0x8000_0000_0000).contains(&mapped) {
         return false;
+    }
+    // Offline verification doesn't register an executable or its DLLs.
+    // Use only the owner's explicit text ranges and keep the normal read
+    // safety check. Never fall through to a different, registered image.
+    if let Some(text) = &bc.verify_text {
+        return text.iter().any(|&(lo, hi)| {
+            mapped >= lo && hi.saturating_sub(mapped) >= min_bytes
+        }) && win32_rt::kernel32::memory::is_speculative_read_safe(mapped, min_bytes);
     }
     #[cfg(not(test))]
     {
@@ -2676,6 +2737,25 @@ pub(super) fn can_speculate_code(ip: u64) -> bool {
         }
     }
     win32_rt::kernel32::memory::is_speculative_read_safe(mapped, min_bytes)
+}
+
+#[test]
+fn offline_successor_analysis_stays_inside_its_own_text() {
+    let mut bytes = [0xccu8; 2048];
+    bytes[16..18].copy_from_slice(&[0x39, 0xc0]); // cmp eax,eax kills the incoming flags
+    let base = bytes.as_ptr() as usize;
+    let ip = base + 16;
+    let span = BLK_MAX_INSNS * 15;
+    let mut bc = Box::new(BlockCache::new());
+    bc.verify_text = Some(Box::new([(ip, ip + span), (ip + span + 1, ip + 2 * span + 1)]));
+    assert!(can_speculate_code(&bc, ip as u64));
+    assert!(!can_speculate_code(&bc, (ip - 1) as u64));
+    assert!(!can_speculate_code(&bc, (ip + 1) as u64));
+    assert!(!can_speculate_code(&bc, (ip + span) as u64));
+    assert!(can_speculate_code(&bc, (ip + span + 1) as u64));
+    assert_eq!(unsafe { succ_need(&mut *bc, ip as u64, 1) }, 0);
+    bc.verify_text = Some(Box::default());
+    assert_eq!(unsafe { succ_need(&mut *bc, ip as u64, 1) }, FALL);
 }
 
 /// Whether a Win64 ABI host-resolved target at `va` kills all arithmetic flags on entry.
@@ -2708,7 +2788,7 @@ unsafe fn succ_need_rec(
     if resolved_host(bc, ip) {
         return if host_kills_flags(ip) { 0 } else { FALL };
     }
-    if !can_speculate_code(ip) || mem::in_jit(to_mapped_addr(ip)) {
+    if !can_speculate_code(&*bc, ip) || mem::in_jit(to_mapped_addr(ip)) {
         return FALL;
     }
     if visited[..vlen].contains(&ip) {

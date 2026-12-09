@@ -26,6 +26,10 @@ const BLK_INDEX_BITS: usize = 14;
 #[cfg(not(target_os = "ios"))]
 const BLK_INDEX_BITS: usize = 18;
 const BLK_INDEX_LEN: usize = 1 << BLK_INDEX_BITS;
+// Scalar links use 21 and 19 bits for signed distances between any
+// two operations and any two slots. Indirect links pack absolute indices.
+#[cfg(target_arch = "aarch64")]
+const _: () = assert!(BLK_ARENA_LEN <= 1 << 20 && BLK_INDEX_BITS <= 18);
 /// Maximum straight-line instructions decoded into one block.
 pub(super) const BLK_MAX_INSNS: usize = 32;
 
@@ -34,7 +38,11 @@ pub(super) const BLK_MAX_INSNS: usize = 32;
 pub(super) struct BlkEntry {
     pub(super) ip: u64,
     pub(super) off: u32,
-    pub(super) len: u32,
+    pub(super) len: u8,
+    // Valid only with fast_gen. A prefix length uses a GPR write mask. A
+    // loop tag uses a checked index into the epoch-local plan table.
+    pub(super) burst_tag: u8,
+    pub(super) burst_data: u16,
     /// 0 for blocks outside run-time generated code (never revalidated); otherwise the
     /// [`mem::code_gen`] the block was decoded or last revalidated in.
     pub(super) gen: u32,
@@ -48,7 +56,7 @@ pub(super) struct BlkEntry {
     /// Always validated against `(ip, fast_gen)` before use.
     pub(super) fall_slot: u32,
 }
-const _: () = assert!(core::mem::size_of::<BlkEntry>() == 32);
+const _: () = assert!(BLK_MAX_INSNS <= u8::MAX as usize && core::mem::size_of::<BlkEntry>() == 32);
 
 /// Per-thread decoded basic-block cache.
 ///
@@ -62,13 +70,24 @@ const _: () = assert!(core::mem::size_of::<BlkEntry>() == 32);
 pub(super) struct BlockCache {
     pub(super) arena: Box<[Instruction]>,
     pub(super) ops: Box<[fast::FastOp]>,
+    #[cfg(target_arch = "aarch64")]
+    pub(super) arm_tokens: Box<[u16]>,
+    #[cfg(target_arch = "aarch64")]
+    pub(super) scalar_edges: fast::loops::scalar::Edges,
+    #[cfg(target_arch = "aarch64")]
+    pub(super) loops: fast::loops::Plans,
+    /// Offline verification owns a private mapping outside the loader's
+    /// module registry. Restrict successor analysis to this mapping's
+    /// approved text ranges. Runtime caches always leave this unset.
+    #[cfg(target_arch = "aarch64")]
+    pub(super) verify_text: Option<Box<[(usize, usize)]>>,
     pub(super) index: Box<[BlkEntry]>,
     cursor: usize,
     rcache: Box<[RcEntry]>,
     /// Current fast-chain epoch (never 0 once synchronized); bumped whenever `fast_key` changes.
     pub(super) fast_gen: u32,
     /// Epoch key `(va_gen, static_aot_gen, code_gen, aot_epoch, mode_flags)` for `fast_gen`.
-    fast_key: (u32, u32, u32, u32, u32),
+    fast_key: (u32, u32, u32, u32, u64),
     /// Last [`mem::jit_regions_gen`] observed by this cache: when a new guest SMC/JIT region
     /// is registered or expanded, previously cached `gen == 0` blocks inside it are flushed.
     jit_regions_gen: u32,
@@ -135,6 +154,14 @@ impl BlockCache {
             Self {
                 arena: zeroed_slice::<Instruction>(BLK_ARENA_LEN),
                 ops: zeroed_slice::<fast::FastOp>(BLK_ARENA_LEN),
+                #[cfg(target_arch = "aarch64")]
+                arm_tokens: Box::default(),
+                #[cfg(target_arch = "aarch64")]
+                scalar_edges: Default::default(),
+                #[cfg(target_arch = "aarch64")]
+                loops: fast::loops::Plans::default(),
+                #[cfg(target_arch = "aarch64")]
+                verify_text: None,
                 index: zeroed_slice::<BlkEntry>(BLK_INDEX_LEN),
                 cursor: 0,
                 rcache: zeroed_slice::<RcEntry>(RC_LEN),
@@ -150,7 +177,7 @@ impl BlockCache {
     /// Returns a non-zero epoch token; any change to the 5-tuple bumps `fast_gen`, invalidating
     /// all previously stamped [`BlkEntry::fast_gen`] entries in O(1).
     #[inline(always)]
-    pub(super) fn sync_fast_gen(&mut self, mode_flags: u32) -> u32 {
+    pub(super) fn sync_fast_gen(&mut self, mode_flags: u64) -> u32 {
         #[cfg(target_arch = "aarch64")]
         let aot_ep = aot::epoch();
         #[cfg(not(target_arch = "aarch64"))]
@@ -170,8 +197,13 @@ impl BlockCache {
 
     #[cold]
     #[inline(never)]
-    fn bump_fast_gen(&mut self, key: (u32, u32, u32, u32, u32)) {
+    fn bump_fast_gen(&mut self, key: (u32, u32, u32, u32, u64)) {
         self.fast_key = key;
+        #[cfg(target_arch = "aarch64")]
+        {
+            self.scalar_edges.invalidate();
+            self.loops.clear();
+        }
         let next = self.fast_gen.wrapping_add(1);
         if next == 0 {
             for e in self.index.iter_mut() {
@@ -199,9 +231,12 @@ impl BlockCache {
         r
     }
 
+    pub(super) const SLOT_FACTOR: u64 = 0x9E37_79B9_7F4A_7C15;
+    pub(super) const SLOT_SHIFT: usize = 64 - BLK_INDEX_BITS;
+
     #[inline(always)]
     pub(super) fn slot(ip: u64) -> usize {
-        ((ip as usize).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - BLK_INDEX_BITS)) & (BLK_INDEX_LEN - 1)
+        (ip.wrapping_mul(Self::SLOT_FACTOR) >> Self::SLOT_SHIFT) as usize
     }
 
     #[cold]
@@ -210,6 +245,11 @@ impl BlockCache {
         self.jit_regions_gen = jrgen;
         self.cursor = 0;
         self.index.fill(BlkEntry::default());
+        #[cfg(target_arch = "aarch64")]
+        {
+            self.scalar_edges.invalidate();
+            self.loops.clear();
+        }
     }
 
     /// Return the block starting at `ip` as `(arena offset, length >= 1)`.
@@ -250,9 +290,15 @@ impl BlockCache {
     unsafe fn fill(this: *mut BlockCache, ip: u64, misses: &mut u64) -> Result<(usize, usize), BlkErr> {
         DECODED_BLOCKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         let bc = &mut *this;
+        // A fill can evict an interior target, or reset the arena even
+        // if decoding the first replacement instruction later fails.
+        #[cfg(target_arch = "aarch64")]
+        bc.scalar_edges.invalidate();
         if bc.cursor + BLK_MAX_INSNS > BLK_ARENA_LEN {
             bc.cursor = 0;
             bc.index.fill(BlkEntry::default());
+            #[cfg(target_arch = "aarch64")]
+            bc.loops.clear();
         }
         let start = bc.cursor;
         let mapped = to_mapped_addr(ip);
@@ -312,7 +358,9 @@ impl BlockCache {
         *bc.index.get_unchecked_mut(Self::slot(ip)) = BlkEntry {
             ip,
             off: start as u32,
-            len: n as u32,
+            len: n as u8,
+            burst_tag: 0,
+            burst_data: 0,
             gen,
             fast_gen: 0,
             taken_slot: 0,

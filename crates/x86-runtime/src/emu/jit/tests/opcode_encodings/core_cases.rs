@@ -1236,3 +1236,12 @@ fn register_branches(cases: &mut Cases) {
         a.blr(22);
     });
 }
+
+pub(super) fn register_conditional_compare(cases: &mut Cases) {
+    check_words!(cases, "ccmp";
+        ccmp(false, 18, 23, false, 10, GT) => "ccmp_reg", "ccmp w18, w23, #10, gt";
+        ccmp(true, 3, 9, false, 4, NE) => "ccmp_reg", "ccmp x3, x9, #4, ne";
+        ccmp(false, 0, 31, true, 1, LT) => "ccmp_imm", "ccmp w0, #31, #1, lt";
+        ccmp(true, 7, 5, true, 8, GE) => "ccmp_imm", "ccmp x7, #5, #8, ge";
+    );
+}

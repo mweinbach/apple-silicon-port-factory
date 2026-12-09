@@ -58,6 +58,38 @@ Related docs: [What's Next](WHATS_NEXT.md) Â· [What's Needed](WHATS_NEEDED.md) Â
 
 ## CPU & Runtime (`crates/x86-runtime`, `crates/port-loader`)
 
+- [x] Build the first [optimizing AOT compiler](OPTIMIZING_AOT.md) with bounded multi-block
+      regions, constant and liveness passes, layout scheduling and bounded parallel assembly.
+      Verify original guest paths, interior entries, hooks, PC maps and both budget modes.
+- [x] Add independently selectable ARM64 atomic, plain-call, SIMD and indirect-cache code
+      generation plus a static interpreter kernel for eligible register operations.
+- [x] [Specialize interpreter loops and straight-line code](INTERPRETER_LOOPS.md) with
+      JIT and AOT disabled. Check full state against the generic interpreter, test budget
+      cuts and cache invalidation, and compare with verified JIT and AOT execution.
+- [x] Recheck warmed scalar branches against generic execution and measure the
+      [SQLite and Zstd workloads](INTERPRETER_LOOPS.md#performance-checkpoint) on identical
+      guest binaries, including calls, ordered mixed-width moves and bit-buffer refills.
+- [x] Preserve live stack and index operands across validated ARM64 links. Compare cold,
+      warm and budget-limited paths with FastOp, including jump-only blocks, modified
+      indirect targets and an aliased return slot. Measure the SQLite gap to warm JIT.
+- [x] Fuse byte loads, sign tests and short conditional tails. Reuse live bases and
+      operands only on validated edges. Test both outcomes, guard exits and register
+      aliases. [Compare dispatch layouts and measure branch misses](INTERPRETER_LOOPS.md#branch-prediction).
+- [x] Branch directly on frequent memory comparisons and reuse proven flag inputs
+      across blocks. Probe relative jump slots early, preserve store order and
+      verify changed targets. [Measure the change against warm JIT](INTERPRETER_LOOPS.md#performance-checkpoint).
+- [x] Fuse signed loads with shifts and byte assembly. Check every memory guard
+      and compare the same handlers with and without each fusion at a fixed
+      machine-code layout. [Measure the dispatch savings](INTERPRETER_LOOPS.md#signed-loads-at-jump-destinations).
+- [x] [Widen scalar dispatch within 16 KiB](INTERPRETER_LOOPS.md#wider-scalar-dispatch).
+      Compare 256 and 512 destinations, specialize local flag consumers and
+      relative jumps, and check exact exits at link and memory guards.
+- [ ] Track x86 auxiliary carry across the interpreter, JIT and AOT. The
+      [byte-pair subtraction check](INTERPRETER_LOOPS.md#auxiliary-carry)
+      exposes a pre-existing discrepancy when guest code reads flags with `PUSHFQ`.
+- [ ] Measure the optional paths on representative frame captures and a physical iOS device
+      before considering changes to their defaults.
+
 - [x] Check finished JIT instruction words against Arm's encoding diagrams and independently
       assembled operands. [Run the A64 emitter test](DIAGNOSTICS.md#check-the-a64-words-emitted-by-the-jit)
 - [x] Check in the complete A64 encoding catalog and precompute the encoding form for each

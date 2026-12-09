@@ -36,6 +36,8 @@ pub(super) struct JitScratch {
     pub switch_yield_ctr: u32,
     pub ymm_dirty: u16,
     pub zmm_hi_dirty: u16,
+    // Shared dispatch drains this counter even when translation is disabled.
+    pub plain_call_hits: u64,
 }
 
 impl Default for JitScratch {
@@ -61,6 +63,7 @@ impl Default for JitScratch {
             aot_dir: 0,
             aot_probe_hits: 0,
             ymm_dirty: 0,
+            plain_call_hits: 0,
             zmm_hi_dirty: super::avx512::current_zmm_hi_dirty_mask(),
             _pad_xmm: 0,
             lb_on: 1,

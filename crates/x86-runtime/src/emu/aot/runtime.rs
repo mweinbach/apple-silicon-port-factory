@@ -1,6 +1,9 @@
 //! Live AOT module directory, lock-free shared probe table, linking/unlinking, `va_gen`
 //! revalidation & revival, cache loading, and loader activation entry points.
 
+mod static_routes;
+pub(in crate::emu) use static_routes::StaticRouteChecks;
+
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::path::{Path, PathBuf};
@@ -27,7 +30,7 @@ use super::{
     TEST_AOT, TEST_HELD, TEST_NO_REVIVE, TEST_REBASED, TEST_VERIFIED, TEST_VERIFY_MISMATCHES,
 };
 use crate::emu::exec_mem::{
-    alloc_jit, bind_static_aot_module, free_jit, has_bound_static_aot, icache_invalidate,
+    alloc_jit, bind_static_aot_if, free_jit, has_bound_static_aot, icache_invalidate,
     jit_writable, jit_write_protect, lookup_static_aot, static_probe_table,
 };
 use crate::emu::jit::{
@@ -795,14 +798,18 @@ impl HostCheckCtx {
     }
 
     fn module_gate(&self, m: &Module) -> ModuleRouteGate {
-        let m_lo = m.base as u64;
-        let m_hi = m.base.saturating_add(m.size) as u64;
+        self.range_gate(m.base, m.size)
+    }
+
+    fn range_gate(&self, base: usize, size: usize) -> ModuleRouteGate {
+        let m_lo = base as u64;
+        let m_hi = base.saturating_add(size) as u64;
         let overlaps_iat_gate = self.iat_span != 0
             && m_lo < self.iat_lo.saturating_add(self.iat_span)
             && m_hi > self.iat_lo;
         let exact_iat = overlaps_iat_gate
             && crate::dll_native::iat_image_bounds(m_lo)
-                == Some((m.base, m.base.wrapping_add(m.size)));
+                == Some((base, base.wrapping_add(size)));
         let overlaps_exe = self.exe_base != 0
             && ((m_lo < self.exe_end as u64 && m_hi > self.exe_base as u64)
                 || (self.exe_pref != 0
@@ -890,14 +897,18 @@ impl HostCheckCtx {
     /// module `m` (either at `m`'s mapped span or via the primary-EXE preferred-base alias).
     #[inline]
     fn module_affected_by_va(&self, m: &Module, va: u64) -> bool {
-        let m_lo = m.base as u64;
-        let m_sz = m.size as u64;
+        self.range_affected_by_va(m.base, m.size, va)
+    }
+
+    fn range_affected_by_va(&self, base: usize, size: usize, va: u64) -> bool {
+        let m_lo = base as u64;
+        let m_sz = size as u64;
         if va >= m_lo && va - m_lo < m_sz {
             return true;
         }
         let eb = self.exe_base as u64;
         if self.exe_base != 0
-            && m.base == self.exe_base
+            && base == self.exe_base
             && self.exe_pref != 0
             && va >= self.exe_pref
             && va - self.exe_pref < self.exe_size
@@ -1768,6 +1779,9 @@ unsafe fn revalidate_dir(d: &mut Dir, cur_sg: u32, delta: &crate::exe::VaDelta) 
         let mut vbc: Option<Box<BlockCache>> = None;
         let mut scratch = Vec::new();
         let mut tr_scratch = jit::TrScratch::new();
+        // Reuse the permission proof for consecutive blocks of one module.
+        // Revalidation holds the module directory across this entire pass.
+        let mut text_module = None;
         for (mi, bi, rw) in revive {
             for &(slot, h) in &rw {
                 (*(slot as *const AtomicU64)).store(h, Ordering::Relaxed);
@@ -1775,6 +1789,10 @@ unsafe fn revalidate_dir(d: &mut Dir, cur_sg: u32, delta: &crate::exe::VaDelta) 
             let m = &d.modules[mi];
             let b = m.img.blocks[bi];
             if verify_mode() != 0 && !m.slot_held[bi] {
+                if text_module != Some(mi) {
+                    tr_scratch.aot_text = unsafe { super::format::region_text(m.base, m.size) };
+                    text_module = Some(mi);
+                }
                 let bc = vbc.get_or_insert_with(|| Box::new(BlockCache::new()));
                 let bcp: *mut BlockCache = &mut **bc;
                 let bank_vbase = m.host_addr(m.img.bank_of_off(b.code_off));
@@ -2388,6 +2406,7 @@ unsafe fn install_image_opts(
         let bcp: *mut BlockCache = &mut *bc;
         let mut scratch = Vec::new();
         let mut tr_scratch = jit::TrScratch::new();
+        tr_scratch.aot_text = unsafe { super::format::region_text(m.base, m.size) };
         for bi in 0..n {
             let b = m.img.blocks[bi];
             if m.dead[bi].load(Ordering::Relaxed) != 0 || m.slot_held[bi] || !verify.picks(b.ip) {
@@ -2890,7 +2909,12 @@ pub(super) static MAPPED: Mutex<Vec<Mapped>> = Mutex::new(Vec::new());
 
 /// A PE image was mapped, relocated and import-bound (loader).
 pub fn module_mapped(name: &str, base: usize, size: usize) {
-    let _ = bind_static_aot_module(name, base, size);
+    // The loader has finished relocations and import binding. Use the same
+    // executable-section identity as the offline compiler, only for modules
+    // that have a matching signed descriptor.
+    let _ = bind_static_aot_if(name, base, size, |expected| unsafe {
+        super::format::matches_static_image(base, size, expected)
+    });
     let norm = name.to_ascii_lowercase();
     unsafe { super::volatile::register_mapped_module(&norm, base, size) };
     let fingerprint = unsafe { super::callbacks::image_fingerprint(base, size) };
@@ -3123,23 +3147,8 @@ fn resolve_host_pc_detail(pc: usize) -> Option<(String, usize, u64, u32)> {
                 return Some((m.name.clone(), m.base, 0, (off - bo64) as u32));
             }
         }
-        let bs = &m.img.blocks;
-        let i = bs.partition_point(|b| b.code_off as u64 <= off);
-        if let Some(b) = i.checked_sub(1).map(|j| &bs[j]) {
-            if off < b.code_off as u64 + b.main as u64 * 4 {
-                return Some((m.name.clone(), m.base, b.ip, (off - b.code_off as u64) as u32));
-            }
-        }
-        let ci = bs.partition_point(|b| b.cold_off as u64 <= off);
-        if let Some(b) = ci.checked_sub(1).map(|j| &bs[j]) {
-            if b.words > b.main && off < b.cold_off as u64 + (b.words - b.main) as u64 * 4 {
-                return Some((
-                    m.name.clone(),
-                    m.base,
-                    b.ip,
-                    0x8000_0000 | (off - b.cold_off as u64) as u32,
-                ));
-            }
+        if let Some((ip, sub_off)) = m.img.block_at_offset(off) {
+            return Some((m.name.clone(), m.base, ip, sub_off));
         }
         return Some((m.name.clone(), m.base, 0, 0x2000_0000 | (off as u32 & 0x1FFF_FFFF)));
     }

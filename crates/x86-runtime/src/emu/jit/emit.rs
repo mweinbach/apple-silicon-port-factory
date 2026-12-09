@@ -99,6 +99,11 @@ impl Asm {
     pub(super) fn addsub_ri(&mut self, x: bool, sub: bool, s: bool, d: u32, n: u32, imm12: u32, sh12: bool) {
         self.emit(0x1100_0000 | sf(x) | (sub as u32) << 30 | (s as u32) << 29 | (sh12 as u32) << 22 | (imm12 & 0xFFF) << 10 | n << 5 | d);
     }
+    /// Conditional compare. Both forms use a five-bit operand at [20:16].
+    pub(super) fn ccmp(&mut self, x: bool, n: u32, rhs: u32, immediate: bool, nzcv: u32, cond: u32) {
+        debug_assert!(n < 32 && rhs < 32 && nzcv < 16 && cond < 14);
+        self.emit(0x7A40_0000 | sf(x) | rhs << 16 | cond << 12 | (immediate as u32) << 11 | n << 5 | nzcv);
+    }
     /// `opc`: 0 and, 1 orr, 2 eor, 3 ands; `shift`: 0 lsl, 1 lsr, 2 asr, 3 ror.
     pub(super) fn logic_rr(&mut self, x: bool, opc: u32, d: u32, n: u32, m: u32, shift: u32, amt: u32) {
         self.emit(0x0A00_0000 | sf(x) | opc << 29 | shift << 22 | m << 16 | amt << 10 | n << 5 | d);
@@ -386,6 +391,11 @@ impl Asm {
         let opc = if ld { 0x0040_0000 } else { 0 };
         let s = if scaled { 0x0000_1000 } else { 0 };
         self.emit(0x3820_6800 | size << 30 | opc | m << 16 | s | n << 5 | t);
+    }
+    /// `ldr qt, [xn, xm]` or `str qt, [xn, xm]`. Ordering and range
+    /// checks remain the responsibility of the vector memory emitter.
+    pub(super) fn ldst_q_reg(&mut self, ld: bool, t: u32, n: u32, m: u32) {
+        self.emit(0x3ca0_6800 | (ld as u32) << 22 | m << 16 | n << 5 | t);
     }
     /// `ldapur{b,h,}`/`stlur{b,h,}` (FEAT_LRCPC2): RCpc load-acquire / store-release with a
     /// signed 9-bit unscaled offset.

@@ -1,8 +1,8 @@
 //! AOT translation cache, translator side (`AW2_DLL_AOT`; directory, file format and
 //! loading live in [`crate::emu::aot`]).
 //!
-//! An AOT block is the JIT's translation of the same block (`prep_block` + `Tr`, identical
-//! analysis) emitted in AOT mode:
+//! AOT uses the JIT's block analysis and emitter, with optional bounded region
+//! optimization between the two stages. AOT code is emitted:
 //! - into a scratch buffer, as if placed at its final address in an AOT region whose shared
 //!   stubs sit at offset 0 (`Asm::vbase`; stub branches are PC-relative, so the code is
 //!   valid wherever the region lands);
@@ -59,6 +59,8 @@ pub(in crate::emu) struct AotReloc {
 
 /// One block translated in AOT emission mode (word positions are block-relative).
 pub(in crate::emu) struct AotBlock {
+    /// Build-time accounting only. No mutable counters in executable code.
+    pub opt: OptStats<u8>,
     pub words: Vec<u32>,
     /// Words on the main path.
     pub main: u32,
@@ -299,17 +301,34 @@ unsafe fn aot_translate_rec(
     tr_scratch: &mut TrScratch,
     record_spans: bool,
 ) -> Option<(AotBlock, Vec<super::translate::NativeInsnSpan>)> {
-    let p = prep_block_with(bc, ip, &mut tr_scratch.info_factory)?;
+    let mut p = unsafe { prep_block_with(bc, ip, &mut tr_scratch.info_factory) }?;
+    let mut guards = region::GuardPlan::default();
+    let opt = if aot_opt_enabled() {
+        // SAFETY: the worker holds the exclusive cache and module mapping
+        // throughout translation. The region pass checks each additional read.
+        unsafe { region::optimize(bc, &mut p, &tr_scratch.aot_text, &mut tr_scratch.info_factory, &mut guards) }
+    } else {
+        OptStats::default()
+    };
     let cap = MAX_BLOCK_BYTES / 4;
-    scratch.clear();
-    scratch.resize(cap, 0);
+    // Asm::emit initializes every word below pos. Fixups only read previously emitted
+    // words and the copy below ends at pos, so leave the unused tail alone between blocks.
+    // Clearing this 256 KiB buffer on every translation swamps small blocks.
+    if scratch.len() < cap {
+        scratch.resize(cap, 0);
+    }
     let st = aot_stub_addrs(vbase, offs);
     let ops = &p.ops[..p.k];
     let mut tr = new_tr(Asm::new(scratch.as_mut_ptr(), vaddr, cap), ops, &p, &st, true, tr_scratch);
+    // Light accounting only charged the final block before joining. A guard in
+    // an earlier block refunds that entire charge. Full accounting charges all slots.
+    if opt.joins != 0 && budget_light_enabled() {
+        tr.budget_len -= usize::from(opt.forward_slots);
+    }
     if record_spans {
         tr.pc_map = Some(Vec::with_capacity(p.k + 8));
     }
-    let main = tr.translate(p.term, p.live_out);
+    let main = tr.translate_with_guards(p.term, p.live_out, (opt.joins != 0).then_some(&guards));
     let cold_code_end = tr.cold_code_end as u32;
     let n = tr.a.pos;
     let overflow = tr.a.overflow;
@@ -338,6 +357,7 @@ unsafe fn aot_translate_rec(
     tr.return_scratch(tr_scratch);
     Some((
         AotBlock {
+            opt,
             words,
             main: main as u32,
             cold_code_end,
@@ -354,7 +374,7 @@ unsafe fn aot_translate_rec(
 /// Codegen knob vector for the AOT key: every input of the translation / `emit_stubs`
 /// that is not guest memory or host-callable state (those are hashed / assumed).
 pub(in crate::emu) fn aot_knob_bits() -> u64 {
-    let bits: [(u32, u64); 26] = [
+    let bits: [(u32, u64); 27] = [
         (0, ras_enabled() as u64),
         (1, flags_dead_mask() as u64), // 2 bits
         (3, ro_plain_enabled() as u64),
@@ -372,7 +392,8 @@ pub(in crate::emu) fn aot_knob_bits() -> u64 {
         (18, crate::emu::fast_enabled() as u64),
         (19, u64::from(crate::emu::features::host().bits())), // 8 bits; block length is in codegen_hash
         (27, aot_probe_enabled() as u64),
-        (28, 3u64), // codegen rev 3 (2 bits: 28..29)
+        (AOT_COMPACT_PLAIN_BIT, u64::from(backend_opt() & OPT_PLAIN != 0)),
+        (29, 1u64), // remaining codegen revision marker
         (30, xmm_pin_enabled() as u64),
         (31, fast_nan_enabled() as u64),
         (32, last_bits_enabled() as u64),
@@ -402,6 +423,41 @@ pub(in crate::emu) fn aot_knob_bits() -> u64 {
 #[cfg(test)]
 mod jit_aot_tests {
     use super::*;
+
+    #[test]
+    fn compact_plain_static_layout_uses_recorded_knobs() {
+        const VBASE: usize = 0x2000_0000_0000;
+        for ras in [false, true] {
+            for xmm_pin in [false, true] {
+                let mut sizes = [0; 2];
+                for (i, backend) in [0, OPT_PLAIN].into_iter().enumerate() {
+                    let ctx = TestKnobs {
+                        backend: Some(backend),
+                        ras: Some(ras),
+                        xmm_pin: Some(xmm_pin),
+                        ..TestKnobs::NONE
+                    };
+                    test_set_knobs(ctx);
+                    let knobs = aot_knob_bits();
+                    assert_eq!((knobs >> AOT_COMPACT_PLAIN_BIT) & 1, i as u64);
+                    let mut buf = vec![0u32; AOT_STUBS_BYTES / 4];
+                    let want = unsafe { aot_emit_stubs(buf.as_mut_ptr(), VBASE) }.unwrap();
+                    // A static packager may have the opposite settings from the producer.
+                    test_set_knobs(TestKnobs { backend: Some(backend ^ OPT_PLAIN), ..ctx });
+                    let (got, _) = unsafe {
+                        emit_static_stubs_with_veneer(buf.as_mut_ptr(), VBASE, knobs, &want)
+                    }.unwrap();
+                    assert_eq!(got, want);
+                    let (words, _) = unsafe {
+                        test_emit_stubs_and_veneer_for_knobs(knobs, true, true)
+                    }.unwrap();
+                    sizes[i] = words;
+                }
+                assert!(sizes[1] < sizes[0], "compact plain frame: {sizes:?}");
+            }
+        }
+        test_set_knobs(TestKnobs::NONE);
+    }
 
     #[test]
     fn static_stub_veneer_layout_and_bl_target() {

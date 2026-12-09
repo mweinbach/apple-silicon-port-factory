@@ -1,6 +1,7 @@
 //! Tests for the A64 emitter and JIT cache.
 
 mod opcode_encodings;
+mod shuffle;
 mod x87_tests;
 
 use super::cache::{jset_base, MAX_LSE2_REGIONS, NOJIT};
@@ -183,7 +184,7 @@ fn no_jit_transitions_to_static_only_on_late_bind_and_skips_meta() {
         module_name: name.as_ptr(),
     };
     assert!(unsafe { register_static_aot_desc(&desc) });
-    assert_eq!(bind_static_aot_module("late_bind.dll", 0x3_8000_0000, 0x1_0000), 1);
+    assert_eq!(crate::emu::exec_mem::bind_static_aot_if("late_bind.dll", 0x3_8000_0000, 0x1_0000, |h| h == [1, 2]), 1);
 
     // Generation bumped: `is_interp_sticky` drops immediately, and `lookup` transitions
     // `JitCache` into `static_only` without allocating `self.meta`.
@@ -620,4 +621,156 @@ fn rotated_smc_entry_revalidates_with_authoritative_meta() {
         let code3 = jc.lookup(ip_smc, &mut *bc).expect("modified rotated SMC block must retranslate");
         assert_ne!(code3, code1, "modified SMC block must retranslate to new code");
     }
+}
+
+#[test]
+fn compact_cas_keeps_ordering_accumulator_aliases_and_boundary_semantics() {
+    use crate::emu::jit_tests::arena_alloc;
+    let mut blocks = Box::new(BlockCache::new());
+    let data = arena_alloc(64, 64);
+    for wide in [true, false] {
+        for alias in [true, false] {
+            // LOCK CMPXCHG [rcx], {rax,rdx} / JE success / two distinct exits.
+            let mut bytes = vec![0xf0];
+            if wide {
+                bytes.push(0x48);
+            }
+            bytes.extend([0x0f, 0xb1, if alias { 1 } else { 0x11 }, 0x74, 1, 0xcc, 0xcc]);
+            let ip = arena_alloc(64, 16);
+            unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), ip, bytes.len()) };
+            let mut before = 0;
+            for backend in [0, OPT_ATOMIC] {
+                test_set_knobs(TestKnobs { backend: Some(backend), last_bits: Some(false), ..TestKnobs::NONE });
+                let words = unsafe { test_translate_live_words(ip as u64, &mut *blocks) }.unwrap();
+                assert_eq!(words.iter().filter(|&&w| w == 0xd503_3bbf).count(), 1, "DMB ISH");
+                if backend == 0 {
+                    before = words.len();
+                } else {
+                    assert!(words.len() + 2 <= before, "CAS hot path: {before} -> {}", words.len());
+                }
+                let mut cache = JitCache::new();
+                let code = unsafe { cache.compile_single_for_verify(ip as u64, &mut *blocks) }.unwrap();
+                for offset in 0..16 {
+                    for success in [true, false] {
+                        let mut cpu = Cpu::new_zeroed();
+                        let expected = 0xfedc_ba98_7654_3210u64;
+                        let desired = if alias { expected } else { 0x0bad_cafe_0000_0001 };
+                        let old = if success { expected } else { expected ^ 0x1234_5678 };
+                        let width = if wide { 8 } else { 4 };
+                        let mut memory = [0x5au8; 32];
+                        memory[offset..offset + width].copy_from_slice(&old.to_le_bytes()[..width]);
+                        cpu.rip = ip as u64;
+                        cpu.gpr[0] = expected;
+                        cpu.gpr[1] = data as u64 + offset as u64;
+                        cpu.gpr[2] = desired;
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(memory.as_ptr(), data, memory.len());
+                            cache.run_code_for_verify(&mut cpu, &mut *blocks, None, code, 16);
+                        }
+                        assert_eq!(cpu.rip, ip as u64 + bytes.len() as u64 - if success { 1 } else { 2 });
+                        assert_eq!(cpu.gpr[0], if success || wide { old } else { old as u32 as u64 });
+                        assert_eq!(cpu.gpr[2], desired);
+                        if success {
+                            memory[offset..offset + width].copy_from_slice(&desired.to_le_bytes()[..width]);
+                        }
+                        assert_eq!(unsafe { core::slice::from_raw_parts(data, memory.len()) }, &memory);
+                    }
+                }
+            }
+        }
+    }
+    test_set_knobs(TestKnobs::NONE);
+}
+
+#[test]
+fn compact_plain_frame_preserves_all_eight_arguments_and_pinned_state() {
+    use crate::emu::{jit_tests::arena_alloc, routes::test_set_extra_plain_flags, DF_PLAIN, DF_PLAIN_XMM};
+    if !plaincall_enabled() {
+        return;
+    }
+
+    unsafe extern "win64" fn leaf(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, h: u64, i: u64) -> u64 {
+        let result = a + 2 * b + 3 * c + 4 * d + 5 * e + 6 * f + 7 * h + 8 * i;
+        core::arch::asm!(
+            "mov x7, #0", "mov x8, #0", "mov x9, #0", "mov x10, #0", "mov x11, #0",
+            "mov x12, #0", "mov x13, #0", "mov x14, #0", "mov x15, #0",
+            "movi v0.16b, #0x77", "movi v16.16b, #0xcc",
+            out("x7") _, out("x8") _, out("x9") _, out("x10") _, out("x11") _,
+            out("x12") _, out("x13") _, out("x14") _, out("x15") _, out("v0") _, out("v16") _,
+            options(nomem, nostack, preserves_flags)
+        );
+        result
+    }
+
+    let host = leaf as *const () as usize;
+    let ip = arena_alloc(1024, 64);
+    let sp = arena_alloc(512, 64);
+    let target = ip as u64 + 128;
+    // CALL rel32, unlinked fallthrough. Keep the host inside rel32 reach.
+    unsafe {
+        let bytes = [0xe8u8, 123, 0, 0, 0, 0xcc];
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), ip, bytes.len());
+        for i in 4..8 {
+            sp.add(i * 8).cast::<u64>().write_unaligned(i as u64 + 1);
+        }
+    }
+    crate::exe::register_native_va(target, host);
+    for xmm in [false, true] {
+        test_set_extra_plain_flags(host, DF_PLAIN | if xmm { DF_PLAIN_XMM } else { 0 });
+        for ras in [false, true] {
+            let mut baseline = 0;
+            for backend in [0, OPT_PLAIN] {
+                test_set_knobs(TestKnobs { backend: Some(backend), ras: Some(ras), ..TestKnobs::NONE });
+                let mut cache = JitCache::new();
+                let mut blocks = Box::new(BlockCache::new());
+                let words = unsafe { test_translate_live_words(ip as u64, &mut *blocks) }.unwrap();
+                if backend == 0 {
+                    baseline = words.len();
+                } else {
+                    assert!(words.len() < baseline, "plain frame: {baseline} -> {}", words.len());
+                }
+                let code = unsafe { cache.compile_single_for_verify(ip as u64, &mut *blocks) }.unwrap();
+                let mut cpu = Cpu::new_zeroed();
+                cpu.rip = ip as u64;
+                cpu.gpr = core::array::from_fn(|i| i as u64 + 999);
+                cpu.gpr[4] = sp as u64;
+                cpu.xmm[0] = u128::MAX;
+                cpu.ymm_hi[0] = 0x88776655;
+                for (i, r) in [1, 2, 8, 9].into_iter().enumerate() {
+                    cpu.gpr[r] = i as u64 + 1;
+                }
+                let mut expected = cpu.gpr;
+                expected[0] = 204;
+                unsafe { cache.run_code_for_verify(&mut cpu, &mut *blocks, None, code, 16) };
+                assert_eq!(cpu.rip, ip as u64 + 5);
+                assert_eq!(cpu.gpr, expected, "ras={ras} xmm={xmm}");
+                assert_eq!(cpu.xmm[0], if xmm { u128::from_le_bytes([0x77; 16]) } else { u128::MAX });
+                assert_eq!(cpu.ymm_hi[0], 0x88776655);
+            }
+        }
+    }
+    crate::exe::unregister_native_va(target);
+    test_set_extra_plain_flags(host, 0);
+    test_set_knobs(TestKnobs::NONE);
+}
+
+#[test]
+fn compact_ic_site_uses_one_offset_word_without_a_pointer_literal() {
+    use crate::emu::jit_tests::arena_alloc;
+    let mut blocks = Box::new(BlockCache::new());
+    let mem = arena_alloc(4096, 64);
+    // Use a nonzero site near the end of the table. JMP RAX also bypasses
+    // stack checks, so exactly one addressing instruction must disappear.
+    let ip = (0..2048u64).map(|i| mem as u64 + i).find(|&p| cache::ic_slot_idx(p) >= 2040).unwrap();
+    let bytes = [0xffu8, 0xe0];
+    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), ip as *mut u8, bytes.len()) };
+    let mut emit = |backend| {
+        test_set_knobs(TestKnobs { backend: Some(backend), ic: Some(true), ..TestKnobs::NONE });
+        unsafe { test_translate_live_words(ip, &mut *blocks) }.unwrap()
+    };
+    let (before, after) = (emit(0), emit(OPT_IC));
+    test_set_knobs(TestKnobs::NONE);
+    assert_eq!(before.len(), after.len() + 1);
+    let movk = 0xf280_0000 | (cache::ic_slot_idx(ip) << 10) | XA;
+    assert!(after.contains(&movk), "missing MOVK slot address: {after:x?}");
 }

@@ -41,6 +41,8 @@ mod lazy;
 mod mmx_gather;
 mod more;
 mod ops;
+mod region;
+pub(super) use region::OptStats;
 mod stubs;
 mod translate;
 mod vec;
@@ -180,7 +182,7 @@ pub(super) struct JitScratch {
     pub sys_helpers: usize,
     /// Pointer to this thread's `X87State::cw` field for inline `fldcw`/`fnstcw`/`fstcw`.
     pub x87_cw: usize,
-    /// Per-thread 2-way polymorphic indirect-branch inline cache (`IcSet[IC_SETS]`, 32 KiB).
+    /// Per-thread 2-way polymorphic indirect-branch inline cache (`IcSet[IC_SETS]`, 64 KiB aligned).
     pub ic_table: usize,
     /// Per-thread spin-yield counter for inline `SwitchToThread` / `_Thrd_yield` fast thunks
     /// (every 64th call yields to the OS scheduler via `sched_yield`).
@@ -470,12 +472,15 @@ fn hot_threshold() -> u32 {
 #[cfg(test)]
 #[derive(Clone, Copy, Default)]
 pub(super) struct TestKnobs {
+    pub aot_opt: Option<bool>,
+    pub backend: Option<u8>,
     pub ras: Option<bool>,
     pub flags_dead: Option<u8>,
     pub ro_plain: Option<bool>,
     pub memchk: Option<u8>,
     pub pushpop: Option<bool>,
     pub budget_be: Option<bool>,
+    pub budget_light: Option<bool>,
     /// Cap on the instruction budget handed to translated code (forces budget exits).
     pub budget_cap: Option<i64>,
     /// `AW2_JIT_XMMREG` ([`xmmreg_enabled`]).
@@ -504,12 +509,15 @@ pub(super) struct TestKnobs {
 impl TestKnobs {
     /// Every knob from the environment.
     pub const NONE: Self = Self {
+        aot_opt: None,
+        backend: None,
         ras: None,
         flags_dead: None,
         ro_plain: None,
         memchk: None,
         pushpop: None,
         budget_be: None,
+        budget_light: None,
         budget_cap: None,
         xmmreg: None,
         retlit: None,
@@ -533,6 +541,11 @@ std::thread_local! {
 }
 
 #[cfg(test)]
+pub(super) fn test_knobs() -> TestKnobs {
+    TEST_KNOBS.with(|c| c.get())
+}
+
+#[cfg(test)]
 pub(super) fn test_set_knobs(k: TestKnobs) {
     TEST_KNOBS.with(|c| c.set(k));
 }
@@ -540,6 +553,35 @@ pub(super) fn test_set_knobs(k: TestKnobs) {
 #[cfg(test)]
 pub(super) fn test_set_ro(ranges: Vec<(u64, u64)>) {
     TEST_RO.with(|c| *c.borrow_mut() = ranges);
+}
+
+pub(super) const OPT_ATOMIC: u8 = 1;
+pub(super) const OPT_PLAIN: u8 = 2;
+/// Bit 28 was a constant revision marker. The source hash rejects old
+/// compilers. Static images now use it to reproduce the exact stub layout.
+const AOT_COMPACT_PLAIN_BIT: u32 = 28;
+pub(super) const OPT_SHUFFLE: u8 = 4;
+pub(super) const OPT_IC: u8 = 8;
+
+/// Read once per translation. Both the live and AOT emitters use these bits,
+/// and the manifest registry includes the whole mask in the cache identity.
+fn backend_opt() -> u8 {
+    #[cfg(test)]
+    if let Some(v) = TEST_KNOBS.with(|c| c.get().backend) {
+        return v;
+    }
+    static V: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *V.get_or_init(|| (port_manifest::knobs::get_u32("PORT_JIT_OPT") & 15) as u8)
+}
+
+/// Resolve through the same registry (including manifest overrides) as the AOT key.
+pub(super) fn aot_opt_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_KNOBS.with(|c| c.get().aot_opt) {
+        return v;
+    }
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| port_manifest::knobs::get_bool("PORT_AOT_OPT"))
 }
 
 fn env_knob(name: &str, default: u32) -> u32 {
@@ -684,7 +726,7 @@ pub(super) fn budget_light_enabled() -> bool {
     }
     #[cfg(test)]
     {
-        return false;
+        return TEST_KNOBS.with(|c| c.get().budget_light.unwrap_or(false));
     }
     #[cfg(not(test))]
     {

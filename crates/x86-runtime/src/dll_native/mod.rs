@@ -798,7 +798,7 @@ pub unsafe fn install(name: &str, base: usize, size: usize) -> usize {
             log::warn!("dll_native: {name}+0x{:x} code mismatch; keeping guest code", p.rva);
             continue;
         }
-        crate::exe::register_native_va((base + p.rva) as u64, p.target);
+        crate::exe::register_native_address((base + p.rva) as u64, p.target);
         n += 1;
     }
     n

@@ -96,6 +96,40 @@ fn test_dir(tag: &str) -> PathBuf {
     d
 }
 
+#[test]
+fn replay_report_requires_an_emitted_entry_and_preserves_callback_kinds() {
+    use super::callbacks::write_replay_report;
+    use super::format::BlockEnt;
+
+    let dir = test_dir("replay-report");
+    let fp = ImageFingerprint {
+        hash: [1, 2],
+        size_of_image: 0x4000,
+        timestamp: 3,
+        entry_rva: 0x1000,
+    };
+    let base = 0x2_0000_0000usize;
+    let mut image = Image::default();
+    image.blocks.push(BlockEnt { ip: base as u64 + 0x1000, ..BlockEnt::default() });
+    let roots = [
+        CallbackRoot { rva: 0x1000, kind: CallbackKind::Worker },
+        CallbackRoot { rva: 0x1000, kind: CallbackKind::EhContinuation },
+        CallbackRoot { rva: 0x1001, kind: CallbackKind::GenericCallback },
+    ];
+    let write = |name: &str, image: &Image| write_replay_report(&dir, name, &fp, base, &roots, image);
+    write("probe.dll", &image).unwrap();
+    let file = dir.join("callbacks").join(format!("probe.dll-{}.tsv", fp.hex()));
+    let report = std::fs::read_to_string(&file).unwrap();
+    assert!(report.contains(&format!("# fp={}\n", fp.hex())));
+    assert!(report.ends_with("0x00001000\tworker\n0x00001000\teh_continuation\n"));
+    assert!(!report.contains("0x00001001"));
+    assert!(write("../probe.dll", &image).is_err());
+    image.blocks_sorted = false;
+    assert!(write("probe.dll", &image).is_err());
+    assert_eq!(std::fs::read_to_string(file).unwrap(), report);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Crash-loop guard: a run whose lock survives (no clean exit) is a strike; the second
 /// strike in a row skips AOT for one run (no lock) and starts over; live processes' locks
 /// are kept (concurrent instances); a lock with the starting pid is stale (pid reuse).
@@ -1196,6 +1230,249 @@ fn aot_jump_table_discovery_handles_cmp_u64_max_without_overflow() {
     let (ips, clos) = unsafe { discover(&mut *bc, base, pe.len, &[0x1000], 2) };
     assert!(ips.contains(&(base64 + 0x1000)));
     assert_eq!(clos.jt_tables, 0);
+}
+
+#[test]
+fn static_image_matches_builder_mode_and_rejects_changed_code() {
+    let mut buf = vec![0u8; 0x4000];
+    let base = buf.as_ptr() as usize;
+    init_synth_pe(&mut buf, base as u64, 0x1000, 0x1000, 0x1000, 0x2000, 0x1000, None, None);
+    let set = |yes| jit::test_set_knobs(jit::TestKnobs { aot_opt: Some(yes), ..jit::TestKnobs::NONE });
+    let matches = |hash| unsafe { super::format::matches_static_image(base, 0x4000, hash) };
+    for regions in [false, true] {
+        set(regions);
+        let hash = unsafe { module_key(base, buf.len()) }.image_hash;
+        set(!regions);
+        assert!(matches(hash), "runtime mode does not select the object's identity");
+        buf[0x1000] ^= 1;
+        assert!(!matches(hash));
+        buf[0x1000] ^= 1;
+        buf[0x2000] ^= 1;
+        assert!(matches(hash), "ordinary mutable data is outside the code hash");
+        buf[0x58 + 240 + 39] ^= 0x80;
+        assert_eq!(matches(hash), !regions, "permission proof is part of the optimizing key");
+        buf[0x58 + 240 + 39] ^= 0x80;
+    }
+    buf[0] = 0;
+    let empty = unsafe { module_key(base, buf.len()) }.image_hash;
+    assert!(!matches(empty), "invalid PE cannot authorize an empty hash");
+    jit::test_set_knobs(jit::TestKnobs::NONE);
+}
+
+#[test]
+fn static_aot_loader_retires_stale_code_on_same_address_remap() {
+    use crate::emu::exec_mem::*;
+
+    let mut buf = vec![0u8; 0x4000];
+    let base = buf.as_ptr() as usize;
+    let ip = base as u64 + 0x1000;
+    init_synth_pe(&mut buf, base as u64, 0x1000, 0x1000, 0x1000, 0x2000, 0x1000, None, None);
+    buf[0x1000..0x1006].copy_from_slice(&[0xb8, 0, 0, 0, 0, 0xc3]);
+    let name = "static_hash_test.dll";
+    let other = "static_replacement.dll";
+    let c_name = std::ffi::CString::new(name).unwrap();
+    static ENTRIES: [StaticAotEntry; 1] = [StaticAotEntry { rva: 0x1000, code_offset: 0x200, flags: 0 }];
+    jit::test_set_knobs(jit::TestKnobs { aot_opt: Some(true), ..jit::TestKnobs::NONE });
+    let desc = StaticAotModuleDesc {
+        magic: STATIC_AOT_DESC_MAGIC,
+        version: STATIC_AOT_DESC_VERSION,
+        knobs: 0,
+        image_base: base as u64,
+        image_size: buf.len() as u64,
+        image_hash: unsafe { module_key(base, buf.len()) }.image_hash,
+        code_base: 0x7_0000_0000,
+        code_len: 0x1000,
+        enter_off: 0x40,
+        lookup_rip_off: 0x100,
+        flags: 0,
+        entry_count: 1,
+        _pad: 0,
+        entries: ENTRIES.as_ptr(),
+        module_name: c_name.as_ptr(),
+    };
+    jit::test_set_knobs(jit::TestKnobs { aot_opt: Some(false), ..jit::TestKnobs::NONE });
+    let hit = Some((desc.code_base + 0x200, false));
+    assert!(unsafe { register_static_aot_desc(&desc) });
+    module_mapped(name, base, buf.len());
+    assert_eq!(lookup_static_aot(ip), hit);
+    let generation = static_aot_gen();
+    assert_eq!(bind_static_aot_module(name, base, buf.len()), 0);
+    assert_eq!(lookup_static_aot(ip), hit);
+    assert_eq!(static_aot_gen(), generation);
+
+    buf[0x1001] = 37;
+    module_mapped(name, base, buf.len());
+    assert_eq!(lookup_static_aot(ip), None);
+    assert_ne!(generation, static_aot_gen());
+    buf[0x1001] = 0;
+    module_mapped(name, base, buf.len());
+    assert_eq!(lookup_static_aot(ip), hit);
+    module_mapped(other, base, buf.len());
+    assert_eq!(lookup_static_aot(ip), None);
+    // All-zero descriptor hashes must not select the manual entry-list ABI.
+    let unverified = StaticAotModuleDesc { image_hash: [0; 2], ..desc };
+    assert!(unsafe { register_static_aot_desc(&unverified) });
+    module_mapped(name, base, buf.len());
+    assert_eq!(lookup_static_aot(ip), None);
+    unregister_static_aot_for_test(name);
+    teardown_test_modules(&[name, other]);
+    jit::test_set_knobs(jit::TestKnobs::NONE);
+}
+
+#[test]
+fn aot_regions_require_unambiguous_executable_sections() {
+    let mut buf = vec![0u8; 0x4000];
+    let base = buf.as_ptr() as usize;
+    init_synth_pe(&mut buf, base as u64, 0x1000, 0x1000, 0x1000, 0x2000, 0x1000, None, None);
+    let text = 0x58 + 240;
+    let data = text + 40;
+    let write = |buf: &mut [u8], off: usize, word: u32| {
+        buf[off..off + 4].copy_from_slice(&word.to_le_bytes());
+    };
+    jit::test_set_knobs(jit::TestKnobs { aot_opt: Some(true), ..jit::TestKnobs::NONE });
+    let permitted = || unsafe { region_text(base, 0x4000) };
+    let expected = vec![(base + 0x1000, base + 0x2000)];
+    assert_eq!(permitted(), expected);
+    for flags in [
+        0x2000_0020, // execute only
+        0x4000_0020, // code without execute permission
+        0xe000_0020, // writable
+        0x6200_0020, // discardable
+    ] {
+        write(&mut buf, text + 36, flags);
+        assert!(permitted().is_empty());
+    }
+    write(&mut buf, text + 36, 0x6000_0020);
+    write(&mut buf, data + 36, 0xc000_0040); // writable, non-code
+    // Adjacent sections are fine. Even one aliased byte removes the proof.
+    assert_eq!(permitted(), expected);
+    write(&mut buf, data + 12, 0x1fff);
+    assert!(permitted().is_empty());
+    assert_eq!(unsafe { super::format::exec_sections(base, 0x4000) }, expected);
+    // Check raw-backed data extents even if their VirtualSize is zero.
+    write(&mut buf, data + 8, 0);
+    write(&mut buf, data + 16, 0x40);
+    assert!(permitted().is_empty());
+    write(&mut buf, data + 12, 0x2000);
+    assert_eq!(permitted(), expected);
+    // A PE need not list the two nonoverlapping sections in RVA order.
+    for i in 0..40 {
+        buf.swap(text + i, data + i);
+    }
+    assert_eq!(permitted(), expected);
+    jit::test_set_knobs(jit::TestKnobs::NONE);
+}
+
+#[test]
+fn aot_region_install_tracks_hooks_permissions_and_pc_spans() {
+    for edge in [Interior::Jump, Interior::Proved, Interior::Conditional] {
+        check_region_install(edge);
+    }
+}
+
+enum Interior {
+    Jump,
+    Proved,
+    Conditional,
+}
+
+fn check_region_install(edge: Interior) {
+    let conditional = matches!(edge, Interior::Proved);
+    let dynamic = matches!(edge, Interior::Conditional);
+    let mut pe = TestMappedBuf::alloc(0x4000, 0x2_3580_0000);
+    let base = pe.base();
+    let root = base as u64 + 0x1000;
+    let mut bytes = vec![0xb8, 0x10, 0, 0, 0]; // mov eax, 16
+    if dynamic {
+        bytes = vec![0x83, 0xf9, 3, 0x74, 8]; // cmp ecx,3 / je high
+    } else if conditional {
+        // The never-taken target is the second RET. The actual fallthrough
+        // is independently hookable even after the conditional disappears.
+        bytes.extend([0x83, 0xf8, 16, 0x75, 8]); // cmp eax, 16 / jne ret
+    } else {
+        bytes.extend([0xeb, 1, 0xcc]); // jmp tail / int3
+    }
+    let tail = root + bytes.len() as u64;
+    if dynamic {
+        bytes.extend([
+            0x83, 0xfa, 7, 0x75, 3, // cmp edx,7 / jne high
+            0x39, 0xf6, 0xc3,       // cmp esi,esi / ret
+            0x39, 0xf6, 0xc3,       // high: cmp esi,esi / ret
+        ]);
+    } else {
+        bytes.extend([
+            0x83, 0xc0, 2, 0x85, 0xc9, 0x74, 1, 0xc3, 0xc3, // add / test / jz / ret / ret
+        ]);
+    }
+    let buf = pe.as_slice_mut();
+    init_synth_pe(buf, base as u64, 0x1000, 0x1000, 0x1000, 0x2000, 0x1000, None, None);
+    buf[0x1000..0x1000 + bytes.len()].copy_from_slice(&bytes);
+    let low = tail + if dynamic { 5 } else { 7 };
+    let ips = [root, tail, low, tail + 8];
+    jit::test_set_knobs(jit::TestKnobs {
+        aot_opt: Some(true), budget_be: Some(true), budget_light: Some(dynamic), ..jit::TestKnobs::NONE
+    });
+    TEST_AOT.with(|c| c.set(true));
+    TEST_VERIFY.with(|c| c.set(Some(1)));
+    let build = |map| {
+        let mut pool = WorkerCaches::new();
+        let (found, _) = unsafe { discover_with_threads(&mut pool, base, 0x4000, &[0x1000], 4, 1) };
+        assert_eq!(found, ips);
+        unsafe {
+            super::builder::build_image_with_threads_pcmap(
+                &mut pool, &ips, BUILD_VBASE, super::format::AOT_BANK_SPAN, MAX_CODE, 1, None, map,
+            ).unwrap()
+        }
+    };
+    let key = unsafe { module_key(base, 0x4000) };
+    let (img, spans) = build(true);
+    assert_eq!(img.opt.regions, 1);
+    assert_eq!(img.opt.joins, 1);
+    assert_eq!(img.opt.decisions, usize::from(dynamic));
+    assert_eq!(img.opt.folded, usize::from(!dynamic));
+    assert_eq!(img.opt.removed, usize::from(!dynamic) + usize::from(conditional));
+    assert_eq!(img.opt.branches, usize::from(conditional));
+    assert_eq!(img.blocks[0].guest, if dynamic { 4 } else if conditional { 6 } else { 5 });
+    assert!(img.assume_of(&img.blocks[0]).contains(&(tail, false)));
+    let tail_slot = if conditional { 3 } else { 2 };
+    if dynamic {
+        // A single native CCMP may represent the interior branch and
+        // following comparison. The span must include both guest slots.
+        assert!(spans[0].4.iter().any(|s| {
+            (s.guest_ip == tail && s.op_index == tail_slot)
+                || (s.guest_ip == tail - 2 && s.op_index == tail_slot - 1 && s.guest_count == 2)
+        }));
+    } else {
+        assert!(spans[0].4.iter().any(|s| s.guest_ip == tail && s.op_index == tail_slot));
+    }
+    assert!(!spans[0].4.iter().any(|s| s.guest_ip == tail - 1));
+    let name = "region-test.dll";
+    let encoded = encode(name, &key, &img, 0);
+    assert_eq!(encoded, encode(name, &key, &build(false).0, 0));
+
+    // The key must change even though .text bytes are identical.
+    let section_flags_hi = 0x58 + 240 + 39;
+    buf[section_flags_hi] |= 0x80;
+    assert!(unsafe { region_text(base, 0x4000) }.is_empty());
+    assert_ne!(unsafe { module_key(base, 0x4000) }.image_hash, key.image_hash);
+    assert_eq!(build(false).0.opt.joins, 0);
+    buf[section_flags_hi] &= 0x7f;
+
+    let (_, _, image, _) = decode(&encoded).unwrap();
+    let installed = unsafe { install_image(name, base, 0x4000, image, Verify::All, true) }.unwrap();
+    assert_eq!((installed.live, installed.verified, installed.mismatches), (4, 4, 0));
+    assert!(find(root).is_some() && find(tail).is_some());
+    crate::exe::register_native_va(tail, win32_rt::msvcrt::memset as *const () as usize);
+    revalidate(crate::exe::va_gen());
+    let killed = was_killed_at(root);
+    let unrelated = find(low).is_some();
+    crate::exe::unregister_native_va(tail);
+    revalidate(crate::exe::va_gen());
+    let revived = find(root).is_some();
+    test_uninstall();
+    TEST_VERIFY.with(|c| c.set(None));
+    jit::test_set_knobs(jit::TestKnobs::NONE);
+    assert!(killed && unrelated && revived, "killed={killed} unrelated={unrelated} revived={revived}");
 }
 
 /// Parallel `.aot` prewarming produces bit-for-bit identical `.aot` images across 1, 2, 4,
@@ -4976,4 +5253,218 @@ fn aot_bg_job_not_diluted_by_cached_replayed_callbacks() {
         None => std::env::remove_var("AW2_DLL_AOT_DIR"),
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn aot_layout_rebases_hot_entries_retains_fallbacks_and_replays() {
+    use crate::emu::{jit::JitCache, Cpu};
+    let mut pe = TestMappedBuf::alloc(0x4000, 0x2_3588_0000);
+    let base = pe.base();
+    let root = base as u64 + 0x1000;
+    let buf = pe.as_slice_mut();
+    init_synth_pe(
+        buf,
+        base as u64,
+        0x1000,
+        0x1000,
+        0x50,
+        0x2000,
+        0x1000,
+        None,
+        None,
+    );
+    // Interleave two paths. The small text extent leaves too little room
+    // for speculative decoding, so this isolates layout from tail cloning.
+    // Both final jumps leave the batch. An independently callable middle
+    // block and an unaligned read exercise the layout and conservative loads.
+    for (off, bytes) in [
+        (0x1000, &[0x31, 0xc0, 0x03, 0x01, 0xeb, 0x1a][..]), // xor eax,eax / add eax,[rcx] / jmp +0x20
+        (0x1010, &[0x31, 0xc0, 0x03, 0x41, 4, 0xeb, 0x19][..]), // xor eax,eax / add eax,[rcx+4] / jmp +0x30
+        (0x1020, &[0x83, 0xc0, 9, 0xeb, 0x1b][..]), // add eax,9 / jmp +0x40
+        (0x1030, &[0x83, 0xc0, 11, 0xeb, 0x0b][..]), // add eax,11 / jmp +0x40
+    ] {
+        buf[off..off + bytes.len()].copy_from_slice(bytes);
+    }
+    buf[0x1040] = 0xcc;
+    let ips = [root, root + 16, root + 32, root + 48];
+    let name = "hot-order-test.dll";
+    let key = unsafe { module_key(base, 0x4000) };
+    let build = |on, workers, spans| {
+        jit::test_set_knobs(jit::TestKnobs {
+            aot_opt: Some(on),
+            backend: Some(15),
+            ..jit::TestKnobs::NONE
+        });
+        let mut pool = WorkerCaches::new();
+        pool.text = unsafe { region_text(base, 0x4000) };
+        unsafe {
+            super::builder::build_image_with_threads_pcmap(
+                &mut pool,
+                &ips,
+                BUILD_VBASE,
+                super::format::AOT_BANK_SPAN,
+                MAX_CODE,
+                workers,
+                None,
+                spans,
+            )
+            .unwrap()
+        }
+    };
+    let baseline = build(false, 1, false).0;
+    let (image, spans) = build(true, 1, true);
+    assert_eq!(baseline.code_bytes(), image.code_bytes());
+    assert_eq!(image.opt.joins, 0);
+    assert!(image.valid() && image.blocks_sorted);
+    assert_eq!(image.scheduled_edges, 2);
+    assert!(image.blocks[1].code_off > image.blocks[2].code_off);
+    assert_eq!(spans.iter().map(|s| s.0).collect::<Vec<_>>(), ips);
+    let bytes = encode(name, &key, &image, 0);
+    for n in [1, 2, 4] {
+        for map in [false, true] {
+            let (next, next_spans) = build(true, n, map);
+            assert_eq!(encode(name, &key, &next, 0), bytes);
+            if map {
+                assert_eq!(spans, next_spans);
+            }
+        }
+    }
+    let (_, _, image, _) = decode(&bytes).unwrap();
+    for (i, b) in image.blocks.iter().enumerate() {
+        assert_eq!(b.ip, ips[i]);
+        for w in 0..b.main {
+            let off = b.code_off + w * 4;
+            assert_eq!(image.block_at_offset(off.into()), Some((b.ip, w * 4)));
+        }
+        for w in 0..b.words - b.main {
+            let off = b.cold_off + w * 4;
+            assert_eq!(
+                image.block_at_offset(off.into()),
+                Some((b.ip, 0x8000_0000 | w * 4))
+            );
+        }
+    }
+    assert_eq!(image.block_at_offset(0), None);
+    assert_eq!(
+        image.block_at_offset((image.code_bytes() + AOT_STUBS_BYTES) as u64),
+        None
+    );
+    let mut batch = unsafe { VerifyAotBatch::build(&ips, 1) }.unwrap();
+    let mut cache = JitCache::new();
+    let mut blocks = Box::new(BlockCache::new());
+    let inputs = [0u8, 13, 0, 0, 0, 37, 0, 0, 0];
+    let mut run = |batch: &VerifyAotBatch, i: usize| {
+        let (enter, code) = batch.block_entry(ips[i]).unwrap();
+        let mut cpu = Cpu::new_zeroed();
+        cpu.rip = ips[i];
+        cpu.gpr[0] = 100;
+        cpu.gpr[1] = inputs.as_ptr() as u64 + 1;
+        unsafe { cache.run_code_for_verify(&mut cpu, &mut *blocks, Some(enter), code, 128) };
+        (cpu.rip, cpu.gpr[0])
+    };
+    assert_eq!(run(&batch, 0), (root + 32, 13));
+    assert_eq!(run(&batch, 1), (root + 48, 37));
+    assert_eq!(unsafe { batch.apply_intra_links() }, (2, 2, 0));
+    for (i, value) in [22, 48, 109, 111].into_iter().enumerate() {
+        assert_eq!(run(&batch, i), (root + 64, value));
+    }
+
+    // Repeat with production linking. Invalidate and revive one target,
+    // checking that the independent chain keeps its own linked NOP.
+    TEST_AOT.with(|c| c.set(true));
+    TEST_VERIFY.with(|c| c.set(Some(1)));
+    let installed = unsafe { install_image(name, base, 0x4000, image, Verify::All, true) }.unwrap();
+    assert_eq!(
+        (installed.live, installed.verified, installed.mismatches),
+        (4, 4, 0)
+    );
+    let is_nop = |i: usize| {
+        let Some((code, _)) = find(ips[i]) else {
+            return false;
+        };
+        let pos = (baseline.blocks[i].main - 1) as usize;
+        unsafe { (code as *const u32).add(pos).read() == 0xd503_201f }
+    };
+    assert!(is_nop(0) && is_nop(1));
+    crate::exe::register_native_va(ips[2], win32_rt::msvcrt::memset as *const () as usize);
+    revalidate(crate::exe::va_gen());
+    let independent = !is_nop(0) && is_nop(1);
+    crate::exe::unregister_native_va(ips[2]);
+    revalidate(crate::exe::va_gen());
+    let revived = is_nop(0) && is_nop(1);
+    test_uninstall();
+    TEST_VERIFY.with(|c| c.set(None));
+    jit::test_set_knobs(jit::TestKnobs::NONE);
+    assert!(independent && revived);
+}
+
+#[test]
+fn aot_parallel_stream_stops_at_code_limit_and_keeps_order() {
+    // More batches than the workers can buffer, including empty batches.
+    // A tiny limit must stop senders even when later batches are in flight.
+    let mut pe = TestMappedBuf::alloc(0x4_4000, 0x2_35a0_0000);
+    let base = pe.base();
+    let size = pe.len;
+    let buf = pe.as_slice_mut();
+    init_synth_pe(
+        buf,
+        base as u64,
+        0x1000,
+        0x1000,
+        0x4_0000,
+        0x4_1000,
+        0x1000,
+        None,
+        None,
+    );
+    let ips: Vec<_> = (0..16_384)
+        .map(|i| {
+            let off = 0x1000 + i * 16;
+            if i / 256 % 3 == 1 {
+                buf[off] = 0xcc; // unsupported translated prefix
+            } else {
+                buf[off] = 0xb8; // mov eax, i / ret
+                buf[off + 1..off + 5].copy_from_slice(&(i as u32).to_le_bytes());
+                buf[off + 5] = 0xc3;
+            }
+            (base + off) as u64
+        })
+        .collect();
+    let key = unsafe { module_key(base, size) };
+    let mut pool = WorkerCaches::new();
+    for limit in [AOT_STUBS_BYTES + 4096, MAX_CODE] {
+        let mut build = |workers, map| unsafe {
+            super::builder::build_image_with_threads_pcmap(
+                &mut pool,
+                &ips,
+                BUILD_VBASE,
+                super::format::AOT_BANK_SPAN,
+                limit,
+                workers,
+                None,
+                map,
+            )
+            .unwrap()
+        };
+        let (serial, spans) = build(1, true);
+        assert!(serial.valid() && !serial.blocks.is_empty() && serial.blocks_sorted);
+        assert_eq!(serial.blocks.len(), spans.len());
+        if limit != MAX_CODE {
+            assert!(serial.blocks.len() < 256);
+            assert!(serial.code_bytes() + AOT_STUBS_BYTES <= limit);
+        } else {
+            assert!(serial.blocks.len() > 8192 && serial.blocks.len() < ips.len());
+        }
+        let expected = encode("ordered.dll", &key, &serial, 0);
+        for (workers, map) in [(1, false), (2, false), (4, true), (8, false)] {
+            let (next, other_spans) = build(workers, map);
+            assert_eq!(next.blocks.len(), serial.blocks.len());
+            assert!(encode("ordered.dll", &key, &next, 0) == expected);
+            if map {
+                assert!(other_spans == spans);
+            } else {
+                assert!(other_spans.is_empty());
+            }
+        }
+    }
 }

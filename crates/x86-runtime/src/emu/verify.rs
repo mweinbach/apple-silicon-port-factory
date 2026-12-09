@@ -18,6 +18,8 @@
 //! self-contained JSON bundles for bit-exact hardware verification on Rosetta 2
 //! (`tools/debug/x86_oracle.py`).
 
+mod loops;
+
 use super::{
     aot::{self, VerifyAotBatch},
     fast,
@@ -305,6 +307,9 @@ pub struct VerifyConfig {
     pub max_blocks: usize,
     /// Number of adversarial input trials per block (1..=4, default 3).
     pub trials: usize,
+    /// Only compare bounded interpreter loops with repeated generic execution.
+    /// Does not instantiate a JIT or translate the mapped image.
+    pub interp_loops_only: bool,
     /// Include FastOp vs Generic comparison.
     pub check_fast: bool,
     /// Include Live ARM64 JIT vs Generic comparison.
@@ -335,6 +340,7 @@ impl Default for VerifyConfig {
         Self {
             max_blocks: 0,
             trials: 3,
+            interp_loops_only: false,
             check_fast: true,
             check_jit: true,
             check_aot: true,
@@ -362,6 +368,19 @@ pub struct MismatchRecord {
 }
 
 #[derive(Clone, Debug, Default)]
+pub struct LoopVerification {
+    /// Reachable conditional branches to their own block head.
+    pub heads: usize,
+    pub candidates: usize,
+    pub by_family: BTreeMap<&'static str, usize>,
+    pub trials_by_family: BTreeMap<&'static str, usize>,
+    pub iterations: usize,
+    pub multi_trip_trials: usize,
+    pub declined: usize,
+    pub mismatches: usize,
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct BinaryVerifyReport {
     pub module: String,
     pub roots: usize,
@@ -371,9 +390,18 @@ pub struct BinaryVerifyReport {
     pub trials_executed: usize,
     pub trials_skipped_mem: usize,
     pub trials_skipped_unsup: usize,
+    pub loops: LoopVerification,
     pub fast_mismatches: usize,
     pub jit_mismatches: usize,
     pub aot_mismatches: usize,
+    /// Unlinked AOT comparisons that actually ran across at least one interior jump.
+    pub aot_region_trials: usize,
+    /// Actual paths chosen by the generic first branch of a conditional region.
+    pub aot_conditional_taken: usize,
+    pub aot_conditional_fallthrough: usize,
+    /// Unsafe reference accesses in a cloned tail. The original block was still tested.
+    pub aot_region_skipped_mem: usize,
+    pub linked_region_skipped_mem: usize,
     pub linked_traces_tested: usize,
     pub linked_aot_mismatches: usize,
     pub aot_links_patched: usize,
@@ -388,7 +416,7 @@ pub struct BinaryVerifyReport {
 
 impl BinaryVerifyReport {
     pub fn total_critical_mismatches(&self) -> usize {
-        self.fast_mismatches + self.jit_mismatches + self.aot_mismatches + self.linked_aot_mismatches
+        self.fast_mismatches + self.jit_mismatches + self.aot_mismatches + self.linked_aot_mismatches + self.loops.mismatches
     }
 }
 
@@ -1448,6 +1476,93 @@ unsafe fn decode_block_insns(ops: &[fast::FastOp]) -> Option<Vec<Instruction>> {
     Some(out)
 }
 
+struct ReferenceTail {
+    insns: Vec<Instruction>,
+    term: Term,
+    live: [u8; 2],
+}
+
+impl ReferenceTail {
+    fn flag_mask(&self, rip: u64) -> u8 {
+        let fall = matches!(self.term, Term::Jcc { target, .. } if rip != target);
+        self.live[usize::from(fall)]
+    }
+}
+
+/// A conditional region advertises its maximum length. The generic CPU,
+/// never the translated exit, determines whether the second block ran.
+fn follow_tail(term: Term, rip: u64, first: usize, count: usize, conditional: bool) -> Result<bool, String> {
+    if !conditional {
+        return Ok(count != first);
+    }
+    match term {
+        Term::Jcc { target, fall, .. } if count == first + 2 && target > fall => {
+            if rip == target {
+                return Ok(false);
+            }
+            if rip == fall {
+                return Ok(true);
+            }
+        }
+        _ => {}
+    }
+    Err(format!("invalid conditional AOT region of {first}/{count} slots exiting at {rip:#x}"))
+}
+
+/// Follow the original direct edges selected by the generic CPU, including any
+/// conditions proved by the optimizer. Only the slot count comes from AOT.
+/// None means this input would access memory outside the sandbox in a successor.
+/// A divergent edge, failed decode or unsupported instruction remains an error.
+unsafe fn reference_tail(
+    bc: *mut BlockCache,
+    text: &[(usize, usize)],
+    mut term: Term,
+    first: usize,
+    count: usize,
+    cpu: &mut Cpu,
+    mut step: impl FnMut(&mut Cpu, &Instruction) -> StepStatus,
+) -> Result<Option<ReferenceTail>, String> {
+    if count <= first || count > super::BLK_MAX_INSNS {
+        return Err(format!("invalid AOT guest count {count} for {first} instructions"));
+    }
+    let mut insns = Vec::with_capacity(count - first);
+    let mut live = [FALL; 2];
+    while first + insns.len() < count {
+        let t = cpu.rip;
+        match term {
+            Term::Jmp(dst) if dst == t => {}
+            Term::Jcc { target, fall, .. } if t == target || t == fall => {}
+            _ => return Err(format!("invalid AOT region edge to {t:#x}")),
+        }
+        if !text.iter().any(|&(lo, hi)| {
+            t >= lo as u64 && (hi as u64).saturating_sub(t) >= (super::BLK_MAX_INSNS * 15) as u64
+        }) {
+            return Err(format!("AOT region leaves executable text at {t:#x}"));
+        }
+        let q = unsafe { jit::prep_block(bc, t) }.ok_or_else(|| format!("bad AOT successor {t:#x}"))?;
+        if q.k + first + insns.len() > count {
+            return Err(format!("AOT region stops inside a block at {t:#x}"));
+        }
+        let next = unsafe { decode_block_insns(&q.ops[..q.k]) }.ok_or("AOT successor decode failed")?;
+        for ins in &next {
+            if cpu.rip != ins.ip() {
+                return Err(format!("invalid AOT reference path at {:#x}", ins.ip()));
+            }
+            match step(cpu, ins) {
+                StepStatus::Ok => {}
+                StepStatus::UnsafeMem => return Ok(None),
+                StepStatus::Unhandled(mn) => {
+                    return Err(format!("unsupported AOT reference instruction {mn:?} at {:#x}", ins.ip()));
+                }
+            }
+        }
+        insns.extend(next);
+        term = q.term;
+        live = q.edge.live;
+    }
+    Ok(Some(ReferenceTail { insns, term, live }))
+}
+
 fn format_block_disasm(insns: &[Instruction]) -> String {
     insns
         .iter()
@@ -1519,7 +1634,16 @@ fn verify_with_frozen_clock(pe: &MappedPe, cfg: &VerifyConfig) -> Result<BinaryV
     let _avx512_restore = VerifyAvx512Restore(super::avx512::avx512_snapshot());
 
     let mut sb = Sandbox::new()?;
+    if cfg.interp_loops_only {
+        loops::verify(pe, cfg, &ips, &mut sb, &mut rep);
+        rep.elapsed_ms = t0.elapsed().as_millis() as u64;
+        return Ok(rep);
+    }
     let mut bc = Box::new(BlockCache::new());
+    let text = unsafe { aot::region_text(pe.base, pe.size) };
+    if !text.is_empty() {
+        bc.verify_text = Some(text.as_slice().into());
+    }
     let bcp: *mut BlockCache = &mut *bc;
     let mut jit_cache = JitCache::new();
     let mut factory = iced_x86::InstructionInfoFactory::new();
@@ -1533,7 +1657,7 @@ fn verify_with_frozen_clock(pe: &MappedPe, cfg: &VerifyConfig) -> Result<BinaryV
     for chunk in ips.chunks(CHUNK_BLOCKS) {
         // Build unlinked AOT region for this chunk (if AOT checking requested).
         let mut aot_batch = if cfg.check_aot || cfg.check_linked_aot {
-            unsafe { VerifyAotBatch::build(chunk, cfg.threads) }
+            unsafe { VerifyAotBatch::build_for_text(chunk, cfg.threads, &text) }
         } else {
             None
         };
@@ -1585,6 +1709,12 @@ fn verify_with_frozen_clock(pe: &MappedPe, cfg: &VerifyConfig) -> Result<BinaryV
                 None
             };
 
+            let aot_count = if aot_entry.is_some() {
+                aot_batch.as_ref().and_then(|b| b.guest_count(ip)).unwrap()
+            } else {
+                prep.k
+            };
+            let conditional_tail = aot_count != prep.k && aot_batch.as_ref().unwrap().has_conditional_tail(ip);
             let mut block_ran_any = false;
             for trial in 0..cfg.trials.max(1) {
                 let mut init_cpu = seed_trial(&mut sb, ip, trial);
@@ -1792,6 +1922,25 @@ fn verify_with_frozen_clock(pe: &MappedPe, cfg: &VerifyConfig) -> Result<BinaryV
                         super::apply_guest_mxcsr_hw(init_cpu.jx.mxcsr);
                         super::x87::x87_reset();
                         super::avx512::avx512_restore(init_avx512);
+                        let mut aot_ref = gen_cpu;
+                        let mut aot_mem = gen_mem;
+                        let continued = follow_tail(prep.term, aot_ref.rip, prep.k, aot_count, conditional_tail)?;
+                        let aot_mask = if continued {
+                            // Continue from the generic predecessor, including any stores.
+                            // The native run below must start from the original snapshot.
+                            unsafe { core::ptr::copy_nonoverlapping(aot_mem.as_ptr(), sb.ptr, SANDBOX_SIZE) };
+                            let Some(tail) = unsafe {
+                                reference_tail(bcp, &text, prep.term, prep.k, aot_count, &mut aot_ref,
+                                    |cpu, ins| step_generic_one(cpu, ins, &sb, pe, &mut factory))
+                            }? else {
+                                rep.aot_region_skipped_mem += 1;
+                                continue;
+                            };
+                            aot_mem.copy_from_slice(unsafe { sb.slice() });
+                            tail.flag_mask(aot_ref.rip)
+                        } else {
+                            jit_flag_mask
+                        };
                         unsafe { sb.load_snapshot() };
                         let mut acpu = clone_cpu(&init_cpu);
                         let run_res = unsafe { run_guarded(|| jit_cache.run_code_for_verify(&mut acpu, bcp, Some(enter), code, 256)) };
@@ -1803,6 +1952,9 @@ fn verify_with_frozen_clock(pe: &MappedPe, cfg: &VerifyConfig) -> Result<BinaryV
                             }
                             Ok((ex, _)) => {
                                 if unsafe { normalize_jit_exit(&mut acpu, ex, &sb) } {
+                                    rep.aot_region_trials += usize::from(continued);
+                                    rep.aot_conditional_taken += usize::from(conditional_tail && !continued);
+                                    rep.aot_conditional_fallthrough += usize::from(conditional_tail && continued);
                                     let amem = unsafe { sb.capture() };
                                     let ax87 = super::x87::x87_snapshot();
                                     let aavx512 = super::avx512::avx512_snapshot();
@@ -1810,10 +1962,10 @@ fn verify_with_frozen_clock(pe: &MappedPe, cfg: &VerifyConfig) -> Result<BinaryV
                                         merge_diff(
                                             compare_states(
                                                 &acpu,
-                                                &gen_cpu,
+                                                &aot_ref,
                                                 &amem,
-                                                &gen_mem,
-                                                jit_flag_mask,
+                                                &aot_mem,
+                                                aot_mask,
                                                 has_approx,
                                                 cfg.strict_nan_payload,
                                             ),
@@ -1875,20 +2027,17 @@ fn verify_with_frozen_clock(pe: &MappedPe, cfg: &VerifyConfig) -> Result<BinaryV
                             trace_ok = false;
                             break;
                         }
-                        let Some(prep) = (unsafe { jit::prep_block(bcp, cur_ip) }) else {
+                        let Some(mut prep) = (unsafe { jit::prep_block(bcp, cur_ip) }) else {
                             trace_ok = false;
                             break;
                         };
                         let ops = &prep.ops[..prep.k];
-                        let Some(insns) = (unsafe { decode_block_insns(ops) }) else {
+                        let Some(mut insns) = (unsafe { decode_block_insns(ops) }) else {
                             trace_ok = false;
                             break;
                         };
                         if insns.iter().any(|ins| is_approx_fp_mnemonic(ins.mnemonic())) {
                             trace_approx = true;
-                        }
-                        if trace_disasm.len() < 12 {
-                            trace_disasm.push(format_block_disasm(&insns));
                         }
                         for ins in &insns {
                             match unsafe { step_generic_one(&mut gen_cpu, ins, &sb, pe, &mut factory) } {
@@ -1901,6 +2050,25 @@ fn verify_with_frozen_clock(pe: &MappedPe, cfg: &VerifyConfig) -> Result<BinaryV
                         }
                         if !trace_ok {
                             break;
+                        }
+                        let count = batch.guest_count(cur_ip).unwrap();
+                        if follow_tail(prep.term, gen_cpu.rip, prep.k, count,
+                            count != prep.k && batch.has_conditional_tail(cur_ip))? {
+                            let Some(tail) = unsafe {
+                                reference_tail(bcp, &text, prep.term, prep.k, count, &mut gen_cpu,
+                                    |cpu, ins| step_generic_one(cpu, ins, &sb, pe, &mut factory))
+                            }? else {
+                                rep.linked_region_skipped_mem += 1;
+                                trace_ok = false;
+                                break;
+                            };
+                            insns.extend(tail.insns);
+                            prep.term = tail.term;
+                            prep.edge.live = tail.live;
+                            prep.live_out = tail.live[0] | tail.live[1];
+                        }
+                        if trace_disasm.len() < 12 {
+                            trace_disasm.push(format_block_disasm(&insns));
                         }
                         if let Term::JccPair { .. } = prep.term {
                             let f1 = ops[prep.k - 1].ip.wrapping_add(ops[prep.k - 1].len as u64);
@@ -2102,6 +2270,332 @@ mod tests {
         pe[0x2000..0x2004].copy_from_slice(&0x1000u32.to_le_bytes());
         pe[0x2004..0x2008].copy_from_slice(&(0x1000u32 + code.len() as u32).to_le_bytes());
         pe
+    }
+
+    #[test]
+    fn verify_real_loop_plans_at_multiple_trip_counts_without_jit() {
+        let code = [
+            0x48, 0xff, 0xc0, 0x80, 0x3c, 0x01, 0x00, 0x75, 0xf7, // inc rax, cmp [rcx+rax],0, jne
+            0x48, 0x03, 0x01, 0x48, 0x83, 0xc1, 0x08, 0x83, 0xea, 0x01, 0x75, 0xf4, // sum
+            0x90, 0x75, 0xfd, // no flag producer, must decline
+            0xc3,
+        ];
+        let mapped = MappedPe::from_bytes("loops.dll", &synth_pe(&code)).unwrap();
+        let cfg = VerifyConfig {
+            interp_loops_only: true, trials: 4, threads: 1,
+            rva_filter: Some((0x1000, 0x1000 + code.len() as u32)),
+            ..VerifyConfig::default()
+        };
+        let rep = verify_mapped_pe(&mapped, &cfg).unwrap();
+        assert_eq!(rep.total_critical_mismatches(), 0, "{rep:?}");
+        assert_eq!(rep.loops.heads, 3, "{rep:?}");
+        assert_eq!(rep.loops.candidates, 2, "{rep:?}");
+        assert_eq!(rep.loops.by_family.get("scan"), Some(&1));
+        assert_eq!(rep.loops.trials_by_family.get("reduction"), Some(&4));
+        assert_eq!(rep.blocks_tested, 2);
+        assert_eq!(rep.trials_executed, 8);
+        assert!(rep.loops.multi_trip_trials >= 4);
+        assert!(rep.loops.iterations >= 92);
+        assert_eq!(rep.loops.declined, 0);
+        assert_eq!(rep.aot_links_patched, 0);
+    }
+
+    #[test]
+    fn verify_indexed_records_checks_more_than_the_first_lookup() {
+        use iced_x86::code_asm::*;
+        let mut a = CodeAssembler::new(64).unwrap();
+        let mut again = a.create_label();
+        a.set_label(&mut again).unwrap();
+        a.mov(ebx, dword_ptr(rdi + rsi * 8 + 5)).unwrap();
+        a.movzx(edx, word_ptr(r8 + rbx * 2 + 1)).unwrap();
+        a.lea(ecx, ptr(rdx + 1)).unwrap();
+        a.mov(word_ptr(r8 + rbx * 2 + 1), cx).unwrap();
+        a.bsr(eax, edx).unwrap();
+        a.mov(ecx, r11d).unwrap();
+        a.sub(ecx, eax).unwrap();
+        a.mov(byte_ptr(rdi + rsi * 8 + 4), cl).unwrap();
+        a.shl(edx, cl).unwrap();
+        a.sub(edx, r12d).unwrap();
+        a.mov(word_ptr(rdi + rsi * 8 + 1), dx).unwrap();
+        a.movzx(ecx, byte_ptr(r9 + rbx)).unwrap();
+        a.mov(byte_ptr(rdi + rsi * 8 + 3), cl).unwrap();
+        a.mov(ecx, dword_ptr(r10 + rbx * 4)).unwrap();
+        a.mov(dword_ptr(rdi + rsi * 8 + 5), ecx).unwrap();
+        a.inc(rsi).unwrap();
+        a.cmp(rsi, r13).unwrap();
+        a.jne(again).unwrap();
+        a.ret().unwrap();
+        let code = a.assemble(0x1000).unwrap();
+        let mapped = MappedPe::from_bytes("records.dll", &synth_pe(&code)).unwrap();
+        let cfg = VerifyConfig {
+            interp_loops_only: true, trials: 16, threads: 1,
+            rva_filter: Some((0x1000, 0x1000 + code.len() as u32)),
+            ..VerifyConfig::default()
+        };
+        let rep = verify_mapped_pe(&mapped, &cfg).unwrap();
+        assert_eq!(rep.total_critical_mismatches(), 0, "{rep:?}");
+        assert_eq!(rep.loops.trials_by_family.get("normalize"), Some(&16), "{rep:?}");
+        assert_eq!(rep.loops.multi_trip_trials, 12);
+        assert_eq!(rep.loops.iterations, 4 * (1 + 7 + 17 + 33));
+    }
+
+    #[test]
+    fn bounded_poll_checks_the_real_load_without_changing_native_exclusions() {
+        let code = [
+            0xf3, 0x90,             // pause
+            0x0f, 0xb6, 0x01,       // movzx eax,byte [rcx]
+            0x84, 0xc0,             // test al,al
+            0x75, 0xf7, 0xc3,       // jne head, ret
+        ];
+        let pause = Decoder::new(64, &code, DecoderOptions::NONE).decode();
+        assert!(is_forbidden_ins(&pause));
+        let mapped = MappedPe::from_bytes("poll.dll", &synth_pe(&code)).unwrap();
+        let cfg = VerifyConfig {
+            interp_loops_only: true, trials: 4, threads: 1,
+            ..VerifyConfig::default()
+        };
+        let rep = verify_mapped_pe(&mapped, &cfg).unwrap();
+        assert_eq!(rep.total_critical_mismatches(), 0, "{rep:?}");
+        assert_eq!(rep.loops.trials_by_family.get("poll"), Some(&4));
+        assert!(rep.loops.multi_trip_trials >= 1);
+        let invalid = [
+            0xf3, 0x90,
+            0x0f, 0xb6, 0x81, 0, 0, 0, 0x10, // movzx eax,byte [rcx+0x10000000]
+            0x84, 0xc0,
+            0x75, 0xf3, 0xc3,
+        ];
+        let mapped = MappedPe::from_bytes("invalid.dll", &synth_pe(&invalid)).unwrap();
+        let rep = verify_mapped_pe(&mapped, &cfg).unwrap();
+        assert_eq!(rep.trials_skipped_mem, 4);
+        assert_eq!(rep.trials_executed, 0);
+    }
+
+    #[test]
+    fn loop_verifier_skips_writes_outside_the_trial_sandbox() {
+        let code = [
+            0x48, 0x89, 0x81, 0, 0, 0, 0x10, // mov [rcx+0x10000000], rax
+            0x48, 0x83, 0xc1, 0x08,           // add rcx, 8
+            0x83, 0xea, 0x01,                 // sub edx, 1
+            0x75, 0xf0, 0xc3,                 // jne head, ret
+        ];
+        let mapped = MappedPe::from_bytes("skip.dll", &synth_pe(&code)).unwrap();
+        let cfg = VerifyConfig {
+            interp_loops_only: true, trials: 4, threads: 1,
+            ..VerifyConfig::default()
+        };
+        let rep = verify_mapped_pe(&mapped, &cfg).unwrap();
+        assert_eq!(rep.loops.candidates, 1, "{rep:?}");
+        assert_eq!(rep.trials_skipped_mem, 4);
+        assert_eq!(rep.blocks_tested, 0);
+        assert_eq!(rep.loops.iterations, 0);
+        assert_eq!(rep.trials_executed, 0);
+    }
+
+    #[test]
+    fn verify_unsafe_successor_accesses_do_not_discard_the_whole_module() {
+        check_unsafe_successor(0x8b);
+        check_unsafe_successor(0x89);
+    }
+
+    fn check_unsafe_successor(opcode: u8) {
+        let code = [
+            0xb9, 1, 0, 0, 0, // mov ecx,1
+            0xeb, 1, 0xcc, // jmp next
+            opcode, 1, // MOV between eax and [rcx], unsafe only from the first block
+            0xeb, 1, 0xcc, // jmp last
+            0xc3,
+        ];
+        let mapped = MappedPe::from_bytes("guard.dll", &synth_pe(&code)).unwrap();
+        let cfg = VerifyConfig {
+            trials: 3, threads: 1,
+            rva_filter: Some((0x1000, 0x1000 + code.len() as u32)),
+            ..VerifyConfig::default()
+        };
+        jit::test_set_knobs(jit::TestKnobs { aot_opt: Some(true), ..jit::TestKnobs::NONE });
+        let result = verify_mapped_pe(&mapped, &cfg);
+        jit::test_set_knobs(jit::TestKnobs::NONE);
+        let rep = result.unwrap();
+        assert_eq!(rep.blocks_tested, 3, "{rep:?}");
+        assert_eq!(rep.trials_executed, 9, "{rep:?}");
+        assert_eq!(rep.aot_region_trials, 0, "{rep:?}");
+        let joined = usize::from(jit::budget_backedge_enabled());
+        assert_eq!(rep.aot_region_skipped_mem, 3 * joined, "{rep:?}");
+        assert_eq!(rep.linked_region_skipped_mem, joined, "{rep:?}");
+        assert_eq!(rep.total_critical_mismatches(), 0, "{rep:?}");
+        assert!(rep.linked_traces_tested > 0, "{rep:?}");
+    }
+
+    #[test]
+    fn verify_ordered_aliases_in_joined_aot_and_independent_store_entries() {
+        let code = [
+            0x41, 0xb9, 0xa5, 0xb6, 0, 0,       // mov r9d,0xb6a5
+            0xeb, 1, 0xcc,
+            0x66, 0x45, 0x89, 0x48, 1,          // mov [r8+1],r9w
+            0xeb, 1, 0xcc,
+            0x41, 0x0f, 0xb6, 0x58, 2,          // movzx ebx,byte [r8+2]
+            0xeb, 1, 0xcc,
+            0x41, 0xc7, 0x40, 1, 1, 2, 3, 4,   // mov dword [r8+1],0x04030201
+            0xeb, 1, 0xcc, 0xc3,
+        ];
+        let mapped = MappedPe::from_bytes("stores.dll", &synth_pe(&code)).unwrap();
+        let cfg = VerifyConfig {
+            trials: 16, threads: 1,
+            rva_filter: Some((0x1000, 0x1000 + code.len() as u32)),
+            ..VerifyConfig::default()
+        };
+        jit::test_set_knobs(jit::TestKnobs { aot_opt: Some(true), ..jit::TestKnobs::NONE });
+        let result = verify_mapped_pe(&mapped, &cfg);
+        jit::test_set_knobs(jit::TestKnobs::NONE);
+        let rep = result.unwrap();
+        assert_eq!(rep.blocks_tested, 5, "{rep:?}");
+        assert_eq!(rep.trials_executed, 80, "{rep:?}");
+        assert_eq!(rep.total_critical_mismatches(), 0, "{rep:?}");
+        assert_eq!(rep.aot_region_trials, 48 * usize::from(jit::budget_backedge_enabled()), "{rep:?}");
+        assert_eq!(rep.aot_region_skipped_mem, 0);
+        assert_eq!(rep.linked_region_skipped_mem, 0);
+        assert!(rep.linked_traces_tested > 0, "{rep:?}");
+    }
+
+    #[test]
+    fn verify_optimized_forward_regions_and_independent_tail_entries() {
+        let code = [
+            0xb8, 0xff, 0xff, 0xff, 0xff, // mov eax, -1
+            0xeb, 0x01, 0xcc,             // jmp next, skipping int3
+            0x83, 0xc0, 0x02,             // add eax, 2 (wrap to 1)
+            0x89, 0xc2,                   // mov edx, eax
+            0xeb, 0x01, 0xcc,             // jmp last
+            0x89, 0xca,                   // mov edx, ecx (kills the previous copy)
+            0x85, 0xd2,                   // test edx, edx
+            0x74, 0x01,                   // jz second_ret
+            0xc3, 0xc3,
+        ];
+        let mapped = MappedPe::from_bytes("regions.dll", &synth_pe(&code)).unwrap();
+        let cfg = VerifyConfig {
+            trials: 12, threads: 1,
+            rva_filter: Some((0x1000, 0x1000 + code.len() as u32)),
+            ..VerifyConfig::default()
+        };
+        // This small batch is translated on the calling thread. Exercise the optimized
+        // path even when the process-wide switch is at its production default.
+        jit::test_set_knobs(jit::TestKnobs { aot_opt: Some(true), ..jit::TestKnobs::NONE });
+        let rep = verify_mapped_pe(&mapped, &cfg).unwrap();
+        jit::test_set_knobs(jit::TestKnobs::NONE);
+        assert_eq!(rep.blocks_tested, 5, "{rep:?}");
+        assert_eq!(rep.trials_executed, 60, "{rep:?}");
+        assert_eq!(rep.total_critical_mismatches(), 0, "{rep:?}");
+        assert!(rep.linked_traces_tested > 0, "{rep:?}");
+        let joined = jit::budget_backedge_enabled();
+        assert_eq!(rep.aot_region_trials, if joined { 24 } else { 0 }, "{rep:?}");
+    }
+
+    #[test]
+    fn verify_conditional_tails_count_only_the_generic_fallthroughs() {
+        let mut taken = 0;
+        let mut extended = 0;
+        for branch in [0x72, 0x73] {
+            let code = [
+                0x39, 0xd1, branch, 8,       // cmp ecx,edx / jb (or jae) high
+                0x83, 0xf8, 3, 0x75, 3,     // cmp eax,3 / jne high
+                0x39, 0xf6, 0xc3,            // cmp esi,esi / ret
+                0x39, 0xf6, 0xc3,            // high: cmp esi,esi / ret
+            ];
+            let mapped = MappedPe::from_bytes("decisions.dll", &synth_pe(&code)).unwrap();
+            let cfg = VerifyConfig {
+                trials: 24, threads: 1,
+                rva_filter: Some((0x1000, 0x1000 + code.len() as u32)),
+                ..VerifyConfig::default()
+            };
+            jit::test_set_knobs(jit::TestKnobs {
+                aot_opt: Some(true), budget_be: Some(true), budget_light: Some(true), ..jit::TestKnobs::NONE
+            });
+            let result = verify_mapped_pe(&mapped, &cfg);
+            jit::test_set_knobs(jit::TestKnobs::NONE);
+            let rep = result.unwrap();
+            assert_eq!((rep.blocks_tested, rep.trials_executed), (4, 96), "{rep:?}");
+            assert_eq!(rep.total_critical_mismatches(), 0, "{rep:?}");
+            assert_eq!(rep.aot_region_skipped_mem + rep.linked_region_skipped_mem, 0);
+            assert_eq!(rep.aot_conditional_fallthrough, rep.aot_region_trials, "{rep:?}");
+            assert_eq!(rep.aot_conditional_taken + rep.aot_region_trials, 24, "{rep:?}");
+            assert!(rep.linked_traces_tested > 0);
+            taken += rep.aot_conditional_taken;
+            extended += rep.aot_conditional_fallthrough;
+        }
+        assert!(taken > 0 && extended > 0);
+        let term = Term::Jcc { cc: 5, target: 12, fall: 4, near: false };
+        assert!(follow_tail(term, 11, 2, 4, true).is_err());
+        assert!(follow_tail(term, 12, 2, 5, true).is_err());
+        assert!(follow_tail(Term::Jmp(12), 12, 2, 4, true).is_err());
+        assert_eq!(follow_tail(term, 12, 2, 4, false), Ok(true));
+    }
+
+    #[test]
+    fn verify_regions_follow_the_generic_predicates_at_each_original_entry() {
+        for (first, second) in [(1, 2), (1, 3), (2, 2)] {
+            let code = [
+                0xb8, 1, 0, 0, 0, 0x83, 0xf8, first, 0x74, 1, 0xc3, // eax=1, cmp, je add, ret
+                0x83, 0xc0, 1, 0x83, 0xf8, second, 0x75, 7, // add 1, cmp, jne ret
+                0x8d, 0x40, 1, 0x85, 0xc9, 0x74, 1, 0xc3, 0xc3, // eax++, test ecx,ecx, jz
+            ];
+            let mapped = MappedPe::from_bytes("conditions.dll", &synth_pe(&code)).unwrap();
+            let cfg = VerifyConfig {
+                trials: 24, threads: 1,
+                rva_filter: Some((0x1000, 0x1000 + code.len() as u32)),
+                ..VerifyConfig::default()
+            };
+            jit::test_set_knobs(jit::TestKnobs { aot_opt: Some(true), ..jit::TestKnobs::NONE });
+            let result = verify_mapped_pe(&mapped, &cfg);
+            jit::test_set_knobs(jit::TestKnobs::NONE);
+            let rep = result.unwrap();
+            assert_eq!(rep.blocks_tested, 6, "{rep:?}");
+            assert_eq!(rep.trials_executed, 144, "{rep:?}");
+            assert_eq!(rep.total_critical_mismatches(), 0, "{rep:?}");
+            assert!(rep.linked_traces_tested > 0, "{rep:?}");
+            let joined = first == 1 && jit::budget_backedge_enabled();
+            assert_eq!(rep.aot_region_trials, if joined { 24 } else { 0 }, "{rep:?}");
+        }
+    }
+
+    #[test]
+    fn verify_aot_predicates_preserve_registers_and_live_comparison_flags() {
+        for body in [
+            &[0x0f, 0xb6, 0xc1, 0x3d, 0, 1, 0, 0, 0x72][..], // movzx / cmp 256 / jb
+            &[0x89, 0xc8, 0x39, 0xc8, 0x74], // 32-bit copy / cmp / je
+            &[0x89, 0xc8, 0x48, 0x39, 0xc8, 0x74], // upper half is still significant
+            &[0xc1, 0xe0, 8, 0x85, 0xc0, 0x7a], // shl 8 / test / jp
+            &[0x83, 0xc8, 0x40, 0x85, 0xc0, 0x74], // or 64 / test / jz
+            &[0x89, 0xc8, 0x38, 0xc8, 0x74], // low-byte copy is equal
+            &[0x89, 0xc8, 0x66, 0x39, 0xc8, 0x74], // low-word copy is equal
+            &[0xc1, 0xe0, 8, 0x84, 0xc0, 0x74], // test al,al
+            &[0xc1, 0xe0, 8, 0x66, 0x85, 0xc0, 0x74], // test ax,ax can vary
+            &[0x0d, 0x80, 0, 0, 0, 0x3c, 0, 0x7c], // cmp al,0 / jl
+            &[0x31, 0xc0, 0x74], // xor eax,eax / jz
+            &[0x89, 0xc8, 0x29, 0xc8, 0x72], // sub eax,ecx / jc
+            &[0x83, 0xe0, 0x7f, 0x78], // and eax,127 / js
+            &[0x83, 0xc8, 1, 0x74], // or eax,1 / jz
+            &[0xb8, 1, 0, 0, 0, 0xf7, 0xd8, 0x72], // neg eax / jc
+            &[0x0f, 0xb6, 0xc3, 0x01, 0xc0, 0x72], // add eax,eax / jc
+            &[0xb8, 0xff, 0xff, 0xff, 0x7f, 0x83, 0xc0, 1, 0x89, 0xc8, 0x70], // jo across MOV
+            &[0x31, 0xc0, 0x23, 2, 0x74], // and eax,[rdx] / jz
+            &[0x31, 0xc0, 0x83, 0xf8, 1, 0x89, 0xc8, 0x72], // cmp / mov / jb
+        ] {
+            let mut code = body.to_vec();
+            // Both successors consume flags from the original producer.
+            code.extend([4, 0x0f, 0x92, 0xc2, 0xc3, 0x0f, 0x9a, 0xc2, 0xc3]); // setb dl / ret, setp dl / ret
+            let mapped = MappedPe::from_bytes("predicates.dll", &synth_pe(&code)).unwrap();
+            let cfg = VerifyConfig {
+                trials: 64, threads: 1,
+                rva_filter: Some((0x1000, 0x1000 + code.len() as u32)),
+                ..VerifyConfig::default()
+            };
+            jit::test_set_knobs(jit::TestKnobs { aot_opt: Some(true), ..jit::TestKnobs::NONE });
+            let result = verify_mapped_pe(&mapped, &cfg);
+            jit::test_set_knobs(jit::TestKnobs::NONE);
+            let rep = result.unwrap();
+            assert_eq!(rep.blocks_tested, 3, "{rep:?}");
+            assert_eq!(rep.trials_executed, 192, "{rep:?}");
+            assert_eq!(rep.total_critical_mismatches(), 0, "{code:x?}: {rep:?}");
+            assert!(rep.linked_traces_tested > 0, "{rep:?}");
+        }
     }
 
     #[test]
