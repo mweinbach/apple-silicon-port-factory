@@ -148,6 +148,9 @@ fn main() {
     if cfg!(feature = "experimental-mip-extents") {
         key.bytes(b"experimental-mip-extents");
     }
+    if cfg!(feature = "experimental-distinct-mips") {
+        key.bytes(b"experimental-distinct-mips");
+    }
     if cfg!(feature = "experimental-shared-levels") {
         key.bytes(b"experimental-shared-levels");
     }

@@ -534,7 +534,8 @@ fn plan_emission(
                     optimize::mip_extents(ir, plan, optimizations);
                 }
                 if passes.group_texture_loads {
-                    plan.texture_loads = texture::LoadGroups::derive(ir, plan, optimizations);
+                    plan.texture_loads =
+                        texture::LoadGroups::derive(ir, plan, optimizations, passes.distinct_mips);
                 }
             }
         }

@@ -14,6 +14,8 @@ use d3d12_metal::{
 use dxil_metal::{native::NativeBindings, ShaderStage};
 use objc2_metal::MTLCullMode;
 
+#[path = "indexed_draw/distinct_mips.rs"]
+mod distinct_mips;
 #[path = "indexed_draw/passes.rs"]
 mod passes;
 #[path = "indexed_draw/reuse.rs"]
@@ -582,6 +584,7 @@ pub(super) fn run(q: &Queue) {
     channel_vectors(q);
     repeat_levels(q);
     mip_extents(q);
+    distinct_mips::run(q);
     joined_reads(q);
     dependent_reads(q);
     structured_fields(q);

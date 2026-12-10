@@ -4,13 +4,20 @@
 //! A later coordinate that consumes a deferred result ends the group.
 use super::{descriptor_type, emit_load, Class, Kind, Plan, Result, Shader};
 use crate::native_dxil::{emit, indexed, ir::*, Optimization};
-use std::{collections::BTreeMap, fmt::Write};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write,
+};
+
+mod distinct;
 
 #[derive(Default)]
 pub(in crate::native_dxil) struct LoadGroups {
     // Empty for a delayed instruction. The final load owns the indices
     // of all delayed reads and extracts in the same verified block.
     at: BTreeMap<Id, Vec<usize>>,
+    // Final loads whose entire group lies on a proven non-null edge.
+    nonnull: BTreeSet<Id>,
 }
 
 fn row(plan: &Plan, i: &Inst) -> Option<usize> {
@@ -33,6 +40,7 @@ impl LoadGroups {
         ir: &Shader,
         plan: &Plan,
         changes: &mut Vec<Optimization>,
+        distinct_mips: bool,
     ) -> Self {
         let mut groups = Self::default();
         if plan.reused_texture_slots.is_empty() {
@@ -97,6 +105,9 @@ impl LoadGroups {
                 });
             }
         }
+        if distinct_mips {
+            groups.prove_nonnull(ir, plan, changes);
+        }
         groups
     }
 
@@ -128,14 +139,20 @@ impl LoadGroups {
             "    constant auto& t = *reinterpret_cast<constant {ty}*>(pf_texture_slot);"
         )
         .unwrap();
-        for i in reads() {
-            writeln!(s, "    v{} = float4(0);", i.result.unwrap()).unwrap();
+        let guard = !self.nonnull.contains(&id);
+        if guard {
+            for i in reads() {
+                writeln!(s, "    v{} = float4(0);", i.result.unwrap()).unwrap();
+            }
+            s.push_str("    if (!is_null_texture(t.tex)) {\n");
         }
-        s.push_str("    if (!is_null_texture(t.tex)) {\n");
         for i in reads() {
             emit_load(s, ir, i, r, "float4").map_err(|e| e.at(i.loc))?;
         }
-        s.push_str("    }\n  }\n");
+        if guard {
+            s.push_str("    }\n");
+        }
+        s.push_str("  }\n");
         for &n in group {
             let i = &code[n];
             if matches!(i.op, Op::Extract(_)) {
