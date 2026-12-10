@@ -51,6 +51,10 @@ const SECOND_SITE: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.secondsite.dxil");
 const RESTART: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.restart.dxil");
+const JOIN_ROWS: &[u8] =
+    include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.joinrows.dxil");
+const SPLIT_ROWS: &[u8] =
+    include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.splitrows.dxil");
 const CHANNELS: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.channels.dxil");
 const DRIFTING: &[u8] =
@@ -572,6 +576,7 @@ pub(super) fn run(q: &Queue) {
     page_runs(q);
     page_groups(q);
     mixed_page_group(q);
+    joined_page_groups(q);
     channel_vectors(q);
     repeat_levels(q);
     mip_extents(q);
@@ -1369,6 +1374,57 @@ fn channel_vectors(q: &Queue) {
             f.submit(q, f.direct(mesh, 4, [0, 31, 14, 1]), jobs, None, None);
             let [a, b] = [0, 1].map(|odd| expected(14, 1, true, odd));
             f.expect([a, b, a, b]);
+        }
+    }
+}
+
+fn joined_page_groups(q: &Queue) {
+    for code in [JOIN_ROWS, SPLIT_ROWS] {
+        let f = Draw::with(q, VS, code);
+        f.sampler();
+        for i in [19, 33] {
+            f.write(TILE + i, Some(&f.a), mip(1));
+        }
+        for i in [17, 35] {
+            f.write(TILE + i, Some(&f.b), mip(1));
+        }
+        let jobs = [7, 7];
+        let y = [66., 22., 0., 1.];
+        for mesh in [false, true] {
+            f.submit(q, f.direct(mesh, 4, [0, 1, 0, 0]), jobs, None, None);
+            let x = [22., 66., 0., 1.];
+            f.expect([x, y, x, y]);
+            f.submit(
+                q,
+                f.direct(mesh, 4, [0, 1, 2, 0]),
+                jobs,
+                None,
+                Some("texture SRV t21 space 1, table slot 22"),
+            );
+        }
+        f.write(TILE + 21, Some(&f.b), mip(1));
+        if code == SPLIT_ROWS {
+            f.submit(
+                q,
+                f.direct(false, 4, [0, 1, 2, 0]),
+                jobs,
+                None,
+                Some("texture SRV t22 space 1, table slot 23"),
+            );
+            f.write(TILE + 22, Some(&f.a), mip(1));
+        }
+        for mesh in [false, true] {
+            f.submit(q, f.direct(mesh, 4, [0, 1, 2, 0]), jobs, None, None);
+            let x = [33., 77., if code == JOIN_ROWS { 33. } else { 55. }, 1.];
+            f.expect([x, y, x, y]);
+        }
+        // A null in the original group remains zero at the join. Odd
+        // lanes skip the arm, leaving t37 and t38 unwritten.
+        f.write(TILE + 19, None, mip(1));
+        for mesh in [false, true] {
+            f.submit(q, f.direct(mesh, 4, [0, 1, 2, 0]), jobs, None, None);
+            let x = [0., 77., if code == JOIN_ROWS { 33. } else { 55. }, 1.];
+            f.expect([x, y, x, y]);
         }
     }
 }

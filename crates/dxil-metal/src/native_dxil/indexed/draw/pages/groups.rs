@@ -128,10 +128,23 @@ pub(super) struct Groups {
     saved: BTreeSet<Id>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct Previous {
     owner: Id,
     rows: BTreeMap<usize, Id>,
+}
+
+impl Previous {
+    // Every lane reaching a join must have executed the same check and
+    // stored the very same slots. An unseen edge (including the first
+    // visit to a loop header) contributes no proof.
+    fn incoming(pred: &[usize], exit: &[Option<Self>]) -> Option<Self> {
+        let (&first, rest) = pred.split_first()?;
+        let old = exit[first].as_ref()?;
+        rest.iter()
+            .all(|&p| exit[p].as_ref() == Some(old))
+            .then(|| old.clone())
+    }
 }
 
 impl Groups {
@@ -162,12 +175,7 @@ impl Groups {
         };
         let mut exit: Vec<Option<Previous>> = vec![None; ir.blocks.len()];
         for block in order {
-            // Only carry one preceding group across a single-predecessor
-            // edge. An unseen predecessor never makes a register available.
-            let mut last = match pred[block].as_slice() {
-                &[p] => exit[p].clone(),
-                _ => None,
-            };
+            let mut last = Previous::incoming(&pred[block], &exit);
             let code = &ir.blocks[block].code;
             let mut start = 0;
             while start < code.len() {
@@ -306,6 +314,28 @@ pub(super) fn check(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restore_at_join_requires_the_same_check_on_every_edge() {
+        let previous = |owner, id| {
+            Some(Previous {
+                owner,
+                rows: BTreeMap::from([(3, 7), (1, id)]),
+            })
+        };
+        let exit = [
+            previous(1, 8),
+            previous(1, 8),
+            previous(2, 8),
+            previous(1, 9),
+            None,
+        ];
+        assert!(Previous::incoming(&[0], &exit) == exit[0]);
+        assert!(Previous::incoming(&[1, 0], &exit) == exit[0]);
+        for pred in [&[][..], &[0, 2], &[0, 3], &[0, 1, 4], &[4, 0]] {
+            assert!(Previous::incoming(pred, &exit).is_none());
+        }
+    }
 
     #[test]
     fn rebased_mask_matches_individual_membership() {

@@ -191,9 +191,11 @@ have exactly the same valid interval at every member. A missing bit
 rejects the first request in program order, even when several bits are
 absent. An explicit null is present. Each actual access retains its
 own null check. A later use of the same immutable row can reuse a
-checked slot from a dominating group within the same page run. Other
-requests on that path keep their own checks. A shared fault routine
-arbitrates the first report with the same atomics.
+checked slot from a dominating group within the same page run. A join
+requires all predecessors to agree on the owner and every saved slot.
+Unknown edges, including loop backedges, stop reuse. Other requests
+keep their own checks. A shared fault routine arbitrates the first
+report with the same atomics.
 
 The opt-in `experimental-repeat-levels` pass recognizes an indexed
 SampleLevel in a read-only fragment loop header. A zero-based induction

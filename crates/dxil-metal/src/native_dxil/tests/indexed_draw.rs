@@ -24,6 +24,8 @@ const WRAP: &[u8] = include_bytes!("../fixtures/indexed_draw.wrap.dxil");
 const STRIDE: &[u8] = include_bytes!("../fixtures/indexed_draw.stride.dxil");
 const SECOND_SITE: &[u8] = include_bytes!("../fixtures/indexed_draw.secondsite.dxil");
 const RESTART: &[u8] = include_bytes!("../fixtures/indexed_draw.restart.dxil");
+const JOIN_ROWS: &[u8] = include_bytes!("../fixtures/indexed_draw.joinrows.dxil");
+const SPLIT_ROWS: &[u8] = include_bytes!("../fixtures/indexed_draw.splitrows.dxil");
 const CHANNELS: &[u8] = include_bytes!("../fixtures/indexed_draw.channels.dxil");
 const DRIFTING: &[u8] = include_bytes!("../fixtures/indexed_draw.drifting.dxil");
 const REPLACE_ONE: &[u8] = include_bytes!("../fixtures/indexed_draw.replaceone.dxil");
@@ -354,6 +356,13 @@ fn page_groups_follow_program_order_and_require_a_common_interval() {
         b.optimizations
             .retain(|o| !matches!(o.pass, "group_page_slots" | "restore_checked_slot"));
         assert_eq!(a, b);
+        let join = lower(JOIN_ROWS, true, true);
+        assert_eq!(join.msl.matches("pf_texture_slot = pf_checked").count(), 2);
+        assert_eq!(join.msl.matches("if (missing != 0u)").count(), 1);
+        assert_eq!(join.msl.matches("if (denied)").count(), 1);
+        let split = lower(SPLIT_ROWS, true, true);
+        assert!(!split.msl.contains("pf_checked"));
+        assert_eq!(split.msl.matches("if (missing != 0u)").count(), 3);
         let c = lower(MIXED, true, true);
         assert!(c
             .msl
@@ -1495,6 +1504,8 @@ fn offline_indexed_draw_libraries() {
             GROUPS,
             MIXED,
             PREFIX,
+            JOIN_ROWS,
+            SPLIT_ROWS,
             CHANNELS,
             DRIFTING,
             REPLACE_ONE,
