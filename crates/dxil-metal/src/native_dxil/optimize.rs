@@ -19,6 +19,8 @@ pub struct Passes {
     pub scalar_identities: bool,
     /// Use precise Metal saturation for surviving scalar clamps.
     pub native_saturate: bool,
+    /// Use an ordered zero guard and one upper bound for precise saturation.
+    pub ordered_saturate: bool,
     /// Widen finite legacy half operands in hardware on compute stages.
     pub half_widen: bool,
     pub prune_control_flow: bool,
@@ -127,6 +129,7 @@ impl Passes {
         simplify: false,
         scalar_identities: false,
         native_saturate: false,
+        ordered_saturate: false,
         half_widen: false,
         prune_control_flow: false,
         shared_pixel_outputs: false,
@@ -188,6 +191,7 @@ impl Default for Passes {
             simplify: true,
             scalar_identities: cfg!(feature = "experimental-scalar-identities"),
             native_saturate: cfg!(feature = "experimental-native-saturate"),
+            ordered_saturate: cfg!(feature = "experimental-ordered-saturate"),
             half_widen: cfg!(feature = "experimental-half-widen"),
             prune_control_flow: true,
             shared_pixel_outputs: cfg!(feature = "experimental-shared-pixel-outputs"),
@@ -384,15 +388,25 @@ pub(super) fn run_with(
             }
         }
     }
-    if passes.native_saturate {
+    if passes.native_saturate || passes.ordered_saturate {
+        // Keep the existing hardware experiment independent of the proof
+        // for an ordered comparison, even with every feature enabled.
+        let (pass, reason) = if passes.native_saturate {
+            (
+                "native_saturate",
+                "use the precise binary32 saturate intrinsic",
+            )
+        } else {
+            (
+                "ordered_saturate",
+                "clamp positive operands and map NaN and both zeros to positive zero",
+            )
+        };
         for i in ir.blocks.iter().flat_map(|b| &b.code) {
             if matches!(i.op, Op::Dx { opcode: 7, .. }) {
-                plan.native_saturate = true;
-                changes.push(Optimization::inst(
-                    "native_saturate",
-                    i,
-                    "use the precise binary32 saturate intrinsic",
-                ));
+                plan.native_saturate = passes.native_saturate;
+                plan.ordered_saturate = !passes.native_saturate;
+                changes.push(Optimization::inst(pass, i, reason));
             }
         }
     }

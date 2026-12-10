@@ -42,8 +42,9 @@ fn classify(ir: &Shader, plan: &Plan, facts: &[Fact], i: &Inst) -> Fact {
         // full uint and round up to 2^32 when converted to float.
         Op::Extract(0 | 1 | 3) if matches!(fact(0), Dimensions) => UnsignedExtent,
         Op::Cast(5) if matches!(fact(0), UnsignedExtent) => Extent,
-        // The portable saturate expands to numeric FMin/FMax. Never
-        // consume a hardware saturate as proof about a NaN.
+        // The portable numeric min/max and the ordered x > 0 path
+        // both map NaN to zero. Do not use a bare hardware saturation
+        // as a proof of finite input to another operation.
         Op::Dx { opcode: 7, .. } if !plan.native_saturate => Unit,
         // DXIL FMax selects the numeric operand on a single NaN.
         Op::Dx { opcode: 35, .. } if operand(0) => Nonnegative,

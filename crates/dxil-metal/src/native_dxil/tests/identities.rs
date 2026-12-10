@@ -1,5 +1,7 @@
 use super::*;
 
+pub(super) const CLAMPS: &[u8] = include_bytes!("../fixtures/ordered_clamps.dxil");
+
 pub(super) const SAT: &[u8] = include_bytes!("../fixtures/saturate.dxil");
 pub(super) const PRECISE: &[u8] = include_bytes!("../fixtures/saturate.precise.dxil");
 
@@ -16,6 +18,7 @@ fn retain_inputs_stores_and_one_saturation_per_component() {
                     Passes {
                         scalar_identities,
                         native_saturate: false,
+                        ordered_saturate: false,
                         ..base
                     },
                 )
@@ -58,6 +61,7 @@ fn narrow_only_saturate_to_the_precise_metal_operation() {
                     Passes {
                         scalar_identities,
                         native_saturate,
+                        ordered_saturate: false,
                         ..Passes::default()
                     },
                 )
@@ -83,6 +87,51 @@ fn narrow_only_saturate_to_the_precise_metal_operation() {
             scoped.optimizations.retain(|x| x.pass != "native_saturate");
             scoped.msl = control.msl.clone();
             assert_eq!(control, scoped);
+        }
+    }
+}
+
+#[test]
+fn ordered_saturation_proves_the_bound_without_changing_binary_min_max() {
+    let rs = waves::two_buffers(RootDescriptorKind::Srv);
+    let opts = CompileOptions::default();
+    for code in [SAT, PRECISE, CLAMPS] {
+        for base in [Passes::NONE, Passes::default()] {
+            let lower = |ordered_saturate, native_saturate| {
+                translate_with_passes(
+                    &CompileRequest::new(code, Some(&rs), &opts),
+                    Passes {
+                        ordered_saturate,
+                        native_saturate,
+                        ..base
+                    },
+                )
+                .unwrap()
+            };
+            let a = lower(false, false);
+            let mut b = lower(true, false);
+            // The older hardware experiment never grants a coordinate
+            // proof, including when both options are requested.
+            assert_eq!(lower(false, true), lower(true, true));
+            if code == CLAMPS {
+                assert_eq!(a, b);
+                assert_eq!(a.msl.matches(" = pf_max(").count(), 2);
+                assert_eq!(a.msl.matches(" = pf_min(").count(), 2);
+                continue;
+            }
+            let n = a.msl.matches("pf_min(1.0f, pf_max(0.0f, ").count();
+            assert!(n >= 4);
+            assert_eq!(b.msl.matches(" = select(0.0f, min(1.0f, ").count(), n);
+            assert_eq!(
+                b.optimizations
+                    .iter()
+                    .filter(|o| o.pass == "ordered_saturate")
+                    .count(),
+                n
+            );
+            b.optimizations.retain(|o| o.pass != "ordered_saturate");
+            b.msl.clone_from(&a.msl);
+            assert_eq!(a, b);
         }
     }
 }

@@ -602,6 +602,7 @@ pub(super) struct Plan {
     /// Round packed spatial coordinates with one fused operation on bounded axes.
     pub fixed_axis: bool,
     pub native_saturate: bool,
+    pub ordered_saturate: bool,
     pub half_widen: bool,
     pub predicated_scalars: bool,
     pub fuse_mad: bool,
@@ -674,6 +675,7 @@ impl Plan {
             plane_words: false,
             fixed_axis: false,
             native_saturate: false,
+            ordered_saturate: false,
             half_widen: false,
             predicated_scalars: false,
             fuse_mad: false,

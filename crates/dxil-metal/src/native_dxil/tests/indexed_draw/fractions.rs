@@ -9,7 +9,9 @@ fn fractions_require_a_finite_upper_bound_and_a_numeric_lower_bound() {
     let req = CompileRequest::new(FRACTIONS, Some(&rs), &opts);
     for base in [Passes::NONE, Passes::default()] {
         for predicated_scalars in [false, true] {
-            for native_saturate in [false, true] {
+            for (native_saturate, ordered_saturate) in
+                [(false, false), (true, false), (false, true), (true, true)]
+            {
                 let lower = |coordinate_fractions| {
                     translate_with_passes(
                         &req,
@@ -18,6 +20,7 @@ fn fractions_require_a_finite_upper_bound_and_a_numeric_lower_bound() {
                             coordinate_casts: false,
                             predicated_scalars,
                             native_saturate,
+                            ordered_saturate,
                             ..base
                         },
                     )

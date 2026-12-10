@@ -193,6 +193,9 @@ fn main() {
     if cfg!(feature = "experimental-branch-regions") {
         key.bytes(b"experimental-branch-regions");
     }
+    if cfg!(feature = "experimental-ordered-saturate") {
+        key.bytes(b"experimental-ordered-saturate");
+    }
     if cfg!(feature = "experimental-native-saturate") {
         key.bytes(b"experimental-native-saturate");
     }
