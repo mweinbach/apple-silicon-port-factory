@@ -47,6 +47,8 @@ pub struct Passes {
     pub share_texture_base: bool,
     /// Select a valid page address before loading sparse texture metadata.
     pub predicated_pages: bool,
+    /// Share directory masks across aligned texture selections in one lane.
+    pub share_pages: bool,
     /// Reuse a dominating level-zero view query for later mip dimensions.
     pub mip_extents: bool,
     /// Guard exceptional scalar operands with selects before evaluating them.
@@ -107,6 +109,7 @@ impl Passes {
         constant_cbv: false,
         share_texture_base: false,
         predicated_pages: false,
+        share_pages: false,
         mip_extents: false,
         predicated_scalars: false,
         reuse_texture_slots: false,
@@ -151,6 +154,7 @@ impl Default for Passes {
             constant_cbv: cfg!(feature = "experimental-constant-cbv"),
             share_texture_base: cfg!(feature = "experimental-shared-texture-base"),
             predicated_pages: cfg!(feature = "experimental-predicated-pages"),
+            share_pages: cfg!(feature = "experimental-shared-pages"),
             mip_extents: cfg!(feature = "experimental-mip-extents"),
             predicated_scalars: cfg!(feature = "experimental-predicated-scalars"),
             reuse_texture_slots: cfg!(feature = "experimental-indexed-reuse"),
@@ -187,7 +191,7 @@ pub struct Optimization {
 }
 
 impl Optimization {
-    fn inst(pass: &'static str, i: &Inst, reason: impl Into<String>) -> Self {
+    pub(super) fn inst(pass: &'static str, i: &Inst, reason: impl Into<String>) -> Self {
         Self {
             pass,
             block: i.loc.block,

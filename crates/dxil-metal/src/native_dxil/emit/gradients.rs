@@ -242,7 +242,8 @@ impl Inputs<'_> {
         }
         writeln!(s, "const bool pf_take = {take};").unwrap();
         if let Some(a) = super::super::indexed::selection(self.plan, i) {
-            super::super::indexed::draw::select(&mut s, ir, self.plan, a, true, false)?;
+            use super::super::indexed::draw::{self, Selection};
+            draw::select(&mut s, ir, self.plan, a, Selection::Elected)?;
         }
         writeln!(s, "const auto pf_value = pf_eval({});", args.join(", ")).unwrap();
         writeln!(s, "if (pf_take) v{result} = pf_value;").unwrap();

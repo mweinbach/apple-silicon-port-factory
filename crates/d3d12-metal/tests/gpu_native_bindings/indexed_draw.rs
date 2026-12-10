@@ -41,6 +41,8 @@ const EDGES: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.edges.dxil");
 const EXTENTS: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.extents.dxil");
+const RUNS: &[u8] =
+    include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.runs.dxil");
 const REBASED: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.rebased.dxil");
 const REPEATED: &[u8] =
@@ -547,6 +549,7 @@ pub(super) fn run(q: &Queue) {
     terminal(q);
     repeated_reads(q);
     rebased_reads(q);
+    page_runs(q);
     mip_extents(q);
     joined_reads(q);
     dependent_reads(q);
@@ -1169,6 +1172,72 @@ fn mip_extents(q: &Queue) {
             None,
             Some("texture SRV t33"),
         );
+    }
+}
+
+fn page_runs(q: &Queue) {
+    let mut f = Draw::with(q, VS, RUNS);
+    f.sampler();
+    let jobs = [7, 7];
+    // Preceding resident bits affect the sparse rank. A written null
+    // consumes no descriptor. Leave t18 absent on the untaken arm.
+    for i in [0, 1, 3, 15, 16, 35, 47, 48] {
+        f.write(TILE + i, Some(&f.a), mip(1));
+    }
+    for i in [2, 19, 30, 32, 51] {
+        f.write(TILE + i, Some(&f.b), mip(1));
+    }
+    f.write(TILE + 31, None, mip(0));
+    for mesh in [false, true] {
+        let draw = |bias, mode, side| f.direct(mesh, 4, [0, bias, mode, side]);
+        f.submit(q, draw(1, 0, 16), jobs, None, None);
+        let a = [11., 44., 0., 44.];
+        let b = [33., 22., 11., 22.];
+        f.expect([a, b, a, b]);
+        f.submit(q, draw(2, 0, 16), jobs, None, None);
+        let c = [11., 44., 33., 0.];
+        f.expect([b, c, b, c]);
+        f.submit(
+            q,
+            draw(1, 2, 16),
+            jobs,
+            None,
+            Some("texture SRV t18 space 1, table slot 19"),
+        );
+        // t64 has a written null but the +3 suffix lies outside the
+        // exposed table. A valid first selection cannot widen it.
+        f.submit(
+            q,
+            draw(3, 0, 0),
+            jobs,
+            None,
+            Some("texture SRV t67 space 1, outside"),
+        );
+        f.submit(
+            q,
+            draw(u32::MAX, 0, 0),
+            jobs,
+            None,
+            Some("outside the checked range starting at t0"),
+        );
+    }
+    // The direct table has no compact rank and no sparse null bits.
+    let a = views::srv_entry(Some(&f.a), Some(&mip(1))).unwrap();
+    let b = views::srv_entry(Some(&f.b), Some(&mip(1))).unwrap();
+    f.dense(a);
+    for i in [18, 19, 32, 47] {
+        put(&f.heap, TILE + i, b);
+    }
+    for mesh in [false, true] {
+        f.submit(q, f.direct(mesh, 4, [0, 1, 0, 16]), jobs, None, None);
+        let x = [11., 44., 11., 44.];
+        let y = [33., 22., 33., 22.];
+        f.expect([x, y, x, y]);
+        f.submit(q, f.direct(mesh, 4, [0, 1, 2, 16]), jobs, None, None);
+        // The taken arm reads t18 at x = 0 (33). The original t19
+        // load used x = 1 (44), and the page owner t16 yields 11.
+        let z = [11., 33., 11., 44.];
+        f.expect([z, y, z, y]);
     }
 }
 

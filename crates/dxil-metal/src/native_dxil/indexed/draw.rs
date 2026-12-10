@@ -8,7 +8,10 @@ use crate::{
 };
 use std::fmt::Write;
 
+mod pages;
 mod vertex;
+
+pub(in crate::native_dxil) use pages::PageRuns;
 
 pub(in crate::native_dxil) use vertex::emit as emit_vertex_check;
 
@@ -170,6 +173,7 @@ pub(in crate::native_dxil) fn prologue(s: &mut String, plan: &Plan) -> Result<()
             .unwrap();
             if plan.predicated_pages {
                 s.push_str("  constant PFIndexedPage* pf_pages = pf_indirect ? pf_textures->pages : &pf_dense_page;\n");
+                plan.page_runs.declare(s);
             }
         }
     }
@@ -197,7 +201,7 @@ inline bool pf_indexed_slot(constant PFIndexedPage* pages, uint i, bool fits, bo
 }
 "#;
 
-fn lookup(s: &mut String, plan: &Plan, a: &ResourceAccess) -> Result<()> {
+fn lookup(s: &mut String, plan: &Plan, a: &ResourceAccess, site: Option<usize>) -> Result<()> {
     if !plan.shared_texture_base || !a.guarded_texture {
         return super::lookup(s, a);
     }
@@ -209,17 +213,22 @@ fn lookup(s: &mut String, plan: &Plan, a: &ResourceAccess) -> Result<()> {
     // Keep the page read conditional, including on the sparse path. Only
     // a valid selection may form a typed record address or update the slot.
     writeln!(s, "    bool fits = (v{v} - {base}u) < {count}u;").unwrap();
-    if plan.predicated_pages {
-        writeln!(
-            s,
-            "    ulong pf_index;
+    let shared = match site {
+        Some(id) => plan.page_runs.lookup(s, id, a)?,
+        None => false,
+    };
+    if !shared {
+        if plan.predicated_pages {
+            writeln!(
+                s,
+                "    ulong pf_index;
     denied = !pf_indexed_slot(pf_pages, v{v} - pf_texture_base, fits, pf_indirect, pf_record_start, pf_index);"
-        )
-        .unwrap();
-    } else {
-        writeln!(
-            s,
-            "    ulong pf_index = pf_record_start + ulong(v{v} - pf_texture_base);
+            )
+            .unwrap();
+        } else {
+            writeln!(
+                s,
+                "    ulong pf_index = pf_record_start + ulong(v{v} - pf_texture_base);
     denied = !fits;
     if (fits && pf_indirect) {{
       uint slot;
@@ -228,8 +237,9 @@ fn lookup(s: &mut String, plan: &Plan, a: &ResourceAccess) -> Result<()> {
       denied = !present;
       pf_index = empty ? 0ul : ulong(slot);
     }}"
-        )
-        .unwrap();
+            )
+            .unwrap();
+        }
     }
     s.push_str("    if (!denied) pf_texture_slot = pf_records + 3ul * pf_index;\n");
     Ok(())
@@ -248,13 +258,19 @@ pub(in crate::native_dxil) fn select_iteration(
     }
     let v = a.index_value.unwrap();
     s.push_str("{\n  bool denied = false;\n");
-    lookup(s, plan, a)?;
+    lookup(s, plan, a, None)?;
     writeln!(
         s,
         "  if (denied) {{ pf_order = {rank}u; pf_failed = v{v}; break; }}\n}}"
     )
     .unwrap();
     Ok(())
+}
+
+pub(in crate::native_dxil) enum Selection {
+    Lane(Option<usize>),
+    Quad,
+    Elected,
 }
 
 /// At widened implicit samples the elected pair is already quad-uniform.
@@ -264,8 +280,7 @@ pub(in crate::native_dxil) fn select(
     ir: &Shader,
     plan: &Plan,
     a: &ResourceAccess,
-    elected: bool,
-    quad: bool,
+    selection: Selection,
 ) -> Result<()> {
     let v = a.index_value.unwrap();
     let arg = if a.guarded_raw {
@@ -274,13 +289,19 @@ pub(in crate::native_dxil) fn select(
         "pf_textures"
     };
     s.push_str("{\n  bool denied = false;\n");
-    if elected {
-        writeln!(s, "  const uint v{v} = pick{v};").unwrap();
-    }
-    if quad {
-        s.push_str("  uint pf_failed = 0u;\n  if (pf_live) {\n");
-    }
-    lookup(s, plan, a)?;
+    let quad = matches!(selection, Selection::Quad);
+    let site = match selection {
+        Selection::Lane(id) => id,
+        Selection::Elected => {
+            writeln!(s, "  const uint v{v} = pick{v};").unwrap();
+            None
+        }
+        Selection::Quad => {
+            s.push_str("  uint pf_failed = 0u;\n  if (pf_live) {\n");
+            None
+        }
+    };
+    lookup(s, plan, a, site)?;
     if ir.graphics.as_ref().is_some_and(|g| g.vertex) {
         s.push_str("  if (denied) return pf_rejected_vertex();\n}\n");
         return Ok(());

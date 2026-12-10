@@ -109,6 +109,9 @@ fn main() {
     if cfg!(feature = "experimental-shared-texture-base") {
         key.bytes(b"experimental-shared-texture-base");
     }
+    if cfg!(feature = "experimental-shared-pages") {
+        key.bytes(b"experimental-shared-pages");
+    }
     if cfg!(feature = "experimental-predicated-pages") {
         key.bytes(b"experimental-predicated-pages");
     }

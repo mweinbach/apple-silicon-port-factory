@@ -532,6 +532,9 @@ fn plan_emission(
     }
     if stage == ShaderStage::Fragment && ordinary_draw && passes.share_texture_base {
         optimize::share_texture_base(ir, plan, optimizations, passes.predicated_pages);
+        if passes.share_pages {
+            plan.page_runs = indexed::draw::PageRuns::derive(ir, plan, optimizations);
+        }
     }
     if stage == ShaderStage::Fragment && ordinary_draw && passes.constant_cbv {
         optimize::constant_cbv(ir, plan, optimizations);

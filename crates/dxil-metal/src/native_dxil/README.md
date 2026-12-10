@@ -166,6 +166,15 @@ missing sparse bit fails, a written null resolves to the reserved null
 slot, and a populated entry uses the same prefix popcount. This changes
 neither the directory layout nor the timing or order of fault votes.
 
+With `experimental-shared-pages`, a fragment shader can reuse a sparse
+directory page across a run of checked registers. The index must be an
+aligned left shift with a constant low-bit suffix. The directory's first
+register must respect the same alignment. A lookup can only use a page
+selected on every incoming path, after the last derivative when one is
+present. Each executed lookup still checks its own range, resident and
+null bits, and reports the original register on failure. A skipped arm
+does no lookup. The direct table retains its original slot numbering.
+
 The opt-in `experimental-predicated-scalars` pass uses Metal selects for
 fractional parts and checked float-to-integer conversions in compute and
 ordinary fragment stages. The conversion sees an in-range operand even

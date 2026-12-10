@@ -1,0 +1,217 @@
+//! Share an immutable directory page, never the result of a per-slot check.
+use super::{emit, Plan, ResourceAccess, Shader, ShaderStage};
+use crate::native_dxil::{
+    cfg, indexed, invalid,
+    ir::{Id, Inst, Op, UINT},
+    Optimization, Result,
+};
+use std::{collections::BTreeMap, fmt::Write};
+
+// A left shift clears at least k low bits. OR only sets bits inside
+// that suffix, so it cannot carry to an adjacent directory page. Check
+// alignment relative to the common register origin, not just zero.
+fn index(ir: &Shader, defs: &[Option<&Inst>], origin: u32, mut id: Id) -> Option<Id> {
+    if ir.values.get(id)?.ty != UINT {
+        return None;
+    }
+    let mut op = defs[id]?;
+    if matches!(op.op, Op::Binary { code: 0, .. }) && ir.uint(op.args[1]).ok() == Some(0) {
+        id = op.args[0];
+        op = defs[id]?;
+    }
+    let mut suffix = 0;
+    if matches!(op.op, Op::Binary { code: 11, .. }) {
+        suffix = ir.uint(op.args[1]).ok()?;
+        id = op.args[0];
+        op = defs[id]?;
+    }
+    if !matches!(op.op, Op::Binary { code: 7, .. }) {
+        return None;
+    }
+    let shift = ir.uint(op.args[1]).ok()?;
+    if !(1..32).contains(&shift) {
+        return None;
+    }
+    let width = 1u32 << shift.min(5);
+    (suffix < width && origin & (width - 1) == 0).then_some(id)
+}
+
+#[derive(Default)]
+pub(in crate::native_dxil) struct PageRuns {
+    // Each selection refers to a single dominating owner. Only the
+    // unmodified page is shared. Keep each access and compact rank local.
+    sites: BTreeMap<Id, Id>,
+}
+
+impl PageRuns {
+    pub(in crate::native_dxil) fn derive(
+        ir: &Shader,
+        plan: &Plan,
+        changes: &mut Vec<Optimization>,
+    ) -> Self {
+        let mut out = Self::default();
+        if ir.disable_optimizations
+            || !plan.predicated_pages
+            || plan.indexed_draw() != Some(ShaderStage::Fragment)
+            || plan.access.iter().any(|a| a.write || a.atomic)
+        {
+            return out;
+        }
+        let (Ok(Some(range)), Ok(order), Ok(pred)) = (
+            indexed::texture_range(&plan.access),
+            cfg::order(&ir.blocks),
+            cfg::predecessors(&ir.blocks),
+        ) else {
+            return out;
+        };
+        let mut defs = vec![None; ir.values.len()];
+        for i in ir.blocks.iter().flat_map(|b| &b.code) {
+            if let Some(id) = i.result {
+                defs[id] = Some(i);
+            }
+        }
+        // An unvisited predecessor, including any loop backedge, ends
+        // the proof. Each dynamic definition must select its own page.
+        let mut exit: Vec<Option<(Id, Id)>> = vec![None; ir.blocks.len()];
+        let Ok(helpers) = emit::indexed_helpers(ir, plan) else {
+            return out;
+        };
+        for block in order {
+            let mut owner = pred[block].split_first().and_then(|(&p, rest)| {
+                let v = exit[p]?;
+                rest.iter().all(|&q| exit[q] == Some(v)).then_some(v)
+            });
+            for i in &ir.blocks[block].code {
+                let Some(a) = indexed::selection(plan, i) else {
+                    continue;
+                };
+                let Some(id) = i.result else {
+                    owner = None;
+                    continue;
+                };
+                if plan.reused_texture_slots.contains(&id) {
+                    continue;
+                }
+                if helpers.as_ref().is_some_and(|ids| ids.contains(&id))
+                    || !a.guarded_texture
+                    || !matches!(
+                        i.op,
+                        Op::Dx {
+                            opcode: 62 | 63 | 66 | 72,
+                            ..
+                        }
+                    )
+                    || plan.load_lanes.get(&id) == Some(&0)
+                {
+                    owner = None;
+                    continue;
+                }
+                let Some(key) = a
+                    .index_value
+                    .and_then(|v| index(ir, &defs, range.register, v as usize))
+                else {
+                    owner = None;
+                    continue;
+                };
+                if let Some((first, _)) = owner.filter(|&(_, old)| old == key) {
+                    out.sites.insert(first, first);
+                    out.sites.insert(id, first);
+                    changes.push(Optimization::inst(
+                        "share_pages",
+                        i,
+                        "reuse the checked immutable page for another aligned texture register",
+                    ));
+                } else {
+                    owner = Some((id, key));
+                }
+            }
+            exit[block] = owner;
+        }
+        out
+    }
+
+    pub(super) fn declare(&self, s: &mut String) {
+        for (&id, &first) in &self.sites {
+            if id == first {
+                writeln!(s, "  PFIndexedPage pf_page{id};").unwrap();
+            }
+        }
+    }
+
+    pub(super) fn lookup(&self, s: &mut String, id: Id, a: &ResourceAccess) -> Result<bool> {
+        let Some(&first) = self.sites.get(&id) else {
+            return Ok(false);
+        };
+        let v = a
+            .index_value
+            .ok_or_else(|| invalid("missing shared page index"))?;
+        if id == first {
+            writeln!(
+                s,
+                "    bool lookup = fits & pf_indirect;
+    uint k = select(0u, (v{v} - pf_texture_base) >> 5, lookup);
+    constant PFIndexedPage* p = lookup ? pf_pages + k : &pf_dense_page;
+    pf_page{first} = *p;"
+            )
+            .unwrap();
+        }
+        // Membership, explicit nulls, compact ranks and faults remain at
+        // the access. A skipped path must neither consume nor fault a bit.
+        writeln!(
+            s,
+            "    uint bit = 1u << ((v{v} - pf_texture_base) & 31u);
+    bool empty = (pf_page{first}.nulls & bit) != 0u;
+    bool present = ((pf_page{first}.mask | pf_page{first}.nulls) & bit) != 0u;
+    uint slot = pf_page{first}.first + popcount(pf_page{first}.mask & (bit - 1u));
+    ulong pf_index = empty ? 0ul : (pf_indirect ? ulong(slot) : pf_record_start + ulong(v{v} - pf_texture_base));
+    denied = !(fits & present);"
+        )
+        .unwrap();
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native_dxil::ir::{Data, Location, Value};
+
+    #[test]
+    fn a_low_suffix_must_stay_in_the_same_rebased_page() {
+        let select = |origin, left, suffix| {
+            let ir = Shader {
+                values: [
+                    Data::Result,
+                    Data::Bits(left),
+                    Data::Result,
+                    suffix,
+                    Data::Result,
+                ]
+                .into_iter()
+                .map(|data| Value { ty: UINT, data })
+                .collect(),
+                ..Shader::default()
+            };
+            let bin = |id, code, a, b| Inst {
+                loc: Location {
+                    block: 0,
+                    instruction: id,
+                },
+                result: Some(id),
+                op: Op::Binary { code, flags: 0 },
+                args: vec![a, b],
+            };
+            let shift = bin(2, 7, 0, 1);
+            let or = bin(4, 11, 2, 3);
+            let defs = [None, None, Some(&shift), None, Some(&or)];
+            index(&ir, &defs, origin, 4)
+        };
+        assert_eq!(select(16, 4, Data::Bits(15)), Some(2));
+        assert_eq!(select(13, 4, Data::Bits(15)), None);
+        assert_eq!(select(0, 4, Data::Bits(16)), None);
+        assert_eq!(select(0, 6, Data::Bits(31)), Some(2));
+        assert_eq!(select(0, 6, Data::Bits(32)), None);
+        assert_eq!(select(0, 4, Data::Result), None);
+        assert_eq!(select(0, 32, Data::Bits(0)), None);
+    }
+}

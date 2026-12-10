@@ -19,6 +19,7 @@ const EDGES: &[u8] = include_bytes!("../fixtures/indexed_draw.edges.dxil");
 const EXTENTS: &[u8] = include_bytes!("../fixtures/indexed_draw.extents.dxil");
 const SEPARATE: &[u8] = include_bytes!("../fixtures/indexed_draw.separate.dxil");
 const PARTIAL: &[u8] = include_bytes!("../fixtures/indexed_draw.partial.dxil");
+const RUNS: &[u8] = include_bytes!("../fixtures/indexed_draw.runs.dxil");
 const REBASED: &[u8] = include_bytes!("../fixtures/indexed_draw.rebased.dxil");
 const REPEATED: &[u8] = include_bytes!("../fixtures/indexed_draw.repeated.dxil");
 const INDEPENDENT: &[u8] = include_bytes!("../fixtures/indexed_draw.independent.dxil");
@@ -195,6 +196,75 @@ fn texture_lookup(t: &Translation) -> &'static str {
     } else {
         assert!(!t.msl.contains(by_page));
         by_directory
+    }
+}
+
+#[test]
+fn shifted_register_runs_keep_every_slot_check_and_failure() {
+    let rs = layout();
+    let opts = CompileOptions::default();
+    for base in [Passes::NONE, Passes::default()] {
+        let lower = |code: &[u8], fragment_tail, predicated_pages, share_pages| {
+            translate_with_passes(
+                &CompileRequest::new(code, Some(&rs), &opts),
+                Passes {
+                    share_texture_base: true,
+                    predicated_pages,
+                    share_pages,
+                    fragment_tail,
+                    ..base
+                },
+            )
+            .unwrap()
+        };
+        let a = lower(RUNS, true, true, false);
+        // An acyclic suffix uses the same per-lane boundary even if the
+        // optional structured tail transformation does not run.
+        assert_eq!(
+            lower(RUNS, false, true, true),
+            lower(RUNS, true, true, true)
+        );
+        let mut b = lower(RUNS, true, true, true);
+        assert_eq!(a.msl.matches("pf_indexed_slot(pf_pages,").count(), 5);
+        assert_eq!(b.msl.matches("pf_indexed_slot(pf_pages,").count(), 1);
+        assert_eq!(b.msl.matches("PFIndexedPage pf_page").count(), 1);
+        assert_eq!(
+            b.msl.matches(" = *p;").count(),
+            a.msl.matches(" = *p;").count() + 1
+        );
+        assert_eq!(b.msl.matches("denied = !(fits & present);").count(), 4);
+        for marker in [
+            "bool fits =",
+            "if (!denied) pf_texture_slot",
+            "pf_indexed_fault(",
+            "is_null_texture(",
+        ] {
+            assert_eq!(a.msl.matches(marker).count(), b.msl.matches(marker).count());
+        }
+        assert_eq!(
+            b.optimizations
+                .iter()
+                .filter(|o| o.pass == "share_pages")
+                .count(),
+            3
+        );
+        b.msl = a.msl.clone();
+        b.optimizations.retain(|o| o.pass != "share_pages");
+        assert_eq!(a, b);
+        // The derivative prefix must use the original helper votes. A
+        // repeated index alone, or a rebased index without the required
+        // alignment, cannot start a shared page.
+        for (code, tail, page) in [
+            (RUNS, true, false),
+            (REBASED, true, true),
+            (REPEATED, true, true),
+            (ITERATION, true, true),
+        ] {
+            assert_eq!(
+                lower(code, tail, page, false),
+                lower(code, tail, page, true)
+            );
+        }
     }
 }
 
@@ -1175,6 +1245,7 @@ fn offline_indexed_draw_libraries() {
             TAIL,
             REPEATED,
             REBASED,
+            RUNS,
             EXTENTS,
             SEPARATE,
             PARTIAL,

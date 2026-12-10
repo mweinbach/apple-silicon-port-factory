@@ -626,6 +626,7 @@ pub(super) struct Plan {
     pub constant_cbv: std::collections::BTreeSet<super::ir::Id>,
     pub shared_texture_base: bool,
     pub predicated_pages: bool,
+    pub page_runs: super::indexed::draw::PageRuns,
     pub mip_extents: BTreeMap<super::ir::Id, super::ir::Id>,
     locations: BTreeMap<u32, ResourceLocation>,
 }
@@ -680,6 +681,7 @@ impl Plan {
             constant_cbv: Default::default(),
             shared_texture_base: false,
             predicated_pages: false,
+            page_runs: Default::default(),
             mip_extents: Default::default(),
             locations: BTreeMap::new(),
         };

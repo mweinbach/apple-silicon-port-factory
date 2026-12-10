@@ -283,6 +283,16 @@ pub(super) fn body_in_scope(
     body_with(s, ir, plan, exit, |_, _, _| Ok(false))
 }
 
+/// Share the exact helper-lane boundary with optimizations of indexed
+/// selections. A short acyclic suffix may still use the masked schedule.
+pub(super) fn indexed_helpers(ir: &Shader, plan: &Plan) -> Result<Option<std::collections::BTreeSet<Id>>> {
+    if plan.indexed_draw().is_some() && super::graphics::uses_derivatives(ir) {
+        Ok(Some(flow::masked_schedule(ir)?.before_last_gradient(ir)))
+    } else {
+        Ok(None)
+    }
+}
+
 /// Keep CFG emission and simultaneous phi copies common to all stages.
 pub(super) fn body_with(
     s: &mut String,
@@ -294,11 +304,7 @@ pub(super) fn body_with(
     // Linked stages can have their own semantic verifier. Never omit an
     // undefined edge copy without the same proof on the final graph.
     let guards = super::guards::verify(ir)?;
-    let helpers = if plan.indexed_draw().is_some() && super::graphics::uses_derivatives(ir) {
-        Some(flow::masked_schedule(ir)?.before_last_gradient(ir))
-    } else {
-        None
-    };
+    let helpers = indexed_helpers(ir, plan)?;
     let gradients = gradients::lower(ir, plan, helpers.as_ref())?;
     let track_output = gradients.values().any(|site| site.final_selection);
     if track_output {
@@ -416,7 +422,9 @@ pub(super) fn body_with(
                         &mut text
                     };
                     if draw {
-                        super::indexed::draw::select(dst, ir, plan, a, false, quad)?;
+                        use super::indexed::draw::{self, Selection};
+                        let site = if quad { Selection::Quad } else { Selection::Lane(i.result) };
+                        draw::select(dst, ir, plan, a, site)?;
                     } else {
                         super::indexed::select(dst, a, vote)?;
                     }
