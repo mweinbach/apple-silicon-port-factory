@@ -645,6 +645,7 @@ fn directory_fields_share_one_tag_test_without_moving_a_lookup() {
                     share_texture_base: true,
                     predicated_pages,
                     directory_loads,
+                    directory_owner: false,
                     ..base
                 },
             )
@@ -702,6 +703,56 @@ fn directory_fields_share_one_tag_test_without_moving_a_lookup() {
         assert!(mixed.access.iter().any(|a| a.guarded_texture));
         for code in [PS, TAIL, MS, VS] {
             assert_eq!(lower(code, true, false), lower(code, true, true));
+        }
+    }
+}
+
+#[test]
+fn selecting_the_directory_keeps_dense_roots_and_fault_reporting_separate() {
+    let rs = layout();
+    let opts = CompileOptions::default();
+    for base in [Passes::NONE, Passes::default()] {
+        let lower = |code: &[u8], directory_loads, directory_owner| {
+            translate_with_passes(
+                &CompileRequest::new(code, Some(&rs), &opts),
+                Passes {
+                    share_texture_base: true,
+                    predicated_pages: true,
+                    directory_loads,
+                    directory_owner,
+                    ..base
+                },
+            )
+            .unwrap()
+        };
+        for code in [PS, MS, TAIL, VS] {
+            assert_eq!(lower(code, true, true), lower(code, true, false));
+        }
+        for code in [REBASED, REPEATED, ITERATION, EDGES, GROUPS] {
+            assert_eq!(lower(code, false, true), lower(code, false, false));
+            let a = lower(code, true, false);
+            let mut b = lower(code, true, true);
+            let split = "  const uint pf_texture_base = ";
+            let (start, tail) = b.msl.split_once(split).unwrap();
+            assert_eq!(tail, a.msl.split_once(split).unwrap().1);
+            assert_eq!(start.matches("pf_plain").count(), 2);
+            assert!(start.contains("pf_plain = {0ul, nullptr, nullptr, nullptr, nullptr}"));
+            assert!(start.contains("pf_tagged = (pf_tag & 7ul) == 5ul"));
+            assert!(start.contains("pf_owner = pf_tagged ?"));
+            assert!(start.contains("pf_tag - 5ul) + 3 : &pf_plain;"));
+            assert!(start.contains("pf_textures = pf_tagged ? pf_owner : nullptr;"));
+            assert!(start.contains("pf_original = pf_owner->original;"));
+            assert!(start.contains("pf_directory = pf_owner->pages;"));
+            assert!(start.contains("pf_views = pf_owner->views;"));
+            assert!(start.contains("root = pf_tagged ? pf_original : root;"));
+            assert!(!tail.contains("pf_owner"));
+            assert!(!tail.contains("pf_plain"));
+            assert!(tail.contains("pf_indirect = pf_directory != nullptr;"));
+            let n = b.optimizations.len();
+            b.optimizations.retain(|o| o.pass != "directory_owner");
+            assert_eq!(n - b.optimizations.len(), 1);
+            b.msl.clone_from(&a.msl);
+            assert_eq!(a, b);
         }
     }
 }

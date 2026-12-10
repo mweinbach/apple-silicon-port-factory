@@ -215,6 +215,9 @@ pub(super) fn source_with_gradients(
             plan.access.iter().any(|a| a.guarded_raw),
             plan.page_runs.grouped(),
         );
+        if plan.directory_owner {
+            s.push_str(super::indexed::draw::DENSE_DIRECTORY);
+        }
         if plan.predicated_pages {
             s.push_str(super::indexed::draw::PREDICATED_PAGES);
         }

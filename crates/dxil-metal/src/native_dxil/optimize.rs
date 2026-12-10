@@ -90,6 +90,8 @@ pub struct Passes {
     pub predicated_pages: bool,
     /// Read the immutable texture directory fields under a single tag check.
     pub directory_loads: bool,
+    /// Select a real or empty directory before reading any of its fields.
+    pub directory_owner: bool,
     /// Check a finite indexed selector domain before rejecting hidden quads.
     pub fragment_visibility: bool,
     /// Share directory masks across aligned texture selections in one lane.
@@ -185,6 +187,7 @@ impl Passes {
         share_texture_base: false,
         predicated_pages: false,
         directory_loads: false,
+        directory_owner: false,
         fragment_visibility: false,
         share_pages: false,
         group_page_slots: false,
@@ -256,6 +259,7 @@ impl Default for Passes {
             share_texture_base: cfg!(feature = "experimental-shared-texture-base"),
             predicated_pages: cfg!(feature = "experimental-predicated-pages"),
             directory_loads: cfg!(feature = "experimental-directory-loads"),
+            directory_owner: cfg!(feature = "experimental-directory-owner"),
             fragment_visibility: cfg!(feature = "experimental-fragment-visibility"),
             share_pages: cfg!(feature = "experimental-shared-pages"),
             group_page_slots: cfg!(feature = "experimental-page-groups"),
@@ -982,6 +986,14 @@ pub(super) fn share_texture_base(
                     first,
                     "read the immutable texture directory fields under one tag check",
                 ));
+                if passes.directory_owner {
+                    plan.directory_owner = true;
+                    changes.push(Optimization::inst(
+                        "directory_owner",
+                        first,
+                        "select a readable owner before loading immutable texture directory fields",
+                    ));
+                }
             }
         }
     }

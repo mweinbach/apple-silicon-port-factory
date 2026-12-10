@@ -190,6 +190,13 @@ pub(in crate::native_dxil) fn prologue(s: &mut String, plan: &Plan) -> Result<()
     Ok(())
 }
 
+// This is addressable metadata for the dense path, never a directory
+// to pass to fault reporting or visibility. Its pages and views are null.
+// Test the tag separately for restoring the original root. A tagged draw
+// can have no sparse pages for this stage.
+pub(in crate::native_dxil) const DENSE_DIRECTORY: &str =
+    "constant PFIndexedDispatch pf_plain = {0ul, nullptr, nullptr, nullptr, nullptr};\n";
+
 // A texture-only directory has a single owner. Resolve all its invariant
 // fields under the same tag test instead of testing the pointer again.
 // record() validates the original table word even for a sparse directory.
@@ -205,9 +212,23 @@ fn directory_loads(s: &mut String, plan: &Plan, stage: ShaderStage) -> Result<()
     let directory = slot(stage, true);
     let base = texture.register;
     let word = offset / 4;
-    writeln!(
-        s,
-        "  constant PFIndexedDispatch* pf_textures = nullptr;
+    if plan.directory_owner {
+        writeln!(
+            s,
+            "  const bool pf_tagged = (pf_tag & 7ul) == {TAG}ul;
+  constant PFIndexedDispatch* pf_owner = pf_tagged ?
+      reinterpret_cast<constant PFIndexedDispatch*>(pf_tag - {TAG}ul) + {directory} : &pf_plain;
+  constant PFIndexedDispatch* pf_textures = pf_tagged ? pf_owner : nullptr;
+  constant uint* pf_original = pf_owner->original;
+  constant PFIndexedPage* pf_directory = pf_owner->pages;
+  constant ulong* pf_views = pf_owner->views;
+  root = pf_tagged ? pf_original : root;"
+        )
+        .unwrap();
+    } else {
+        writeln!(
+            s,
+            "  constant PFIndexedDispatch* pf_textures = nullptr;
   constant PFIndexedPage* pf_directory = nullptr;
   constant ulong* pf_views = nullptr;
   if ((pf_tag & 7ul) == {TAG}ul) {{
@@ -215,8 +236,13 @@ fn directory_loads(s: &mut String, plan: &Plan, stage: ShaderStage) -> Result<()
     root = pf_textures->original;
     pf_directory = pf_textures->pages;
     pf_views = pf_textures->views;
-  }}
-  const uint pf_texture_base = {base}u;
+  }}"
+        )
+        .unwrap();
+    }
+    writeln!(
+        s,
+        "  const uint pf_texture_base = {base}u;
   constant ulong* pf_texture_slot;
   const bool pf_indirect = pf_directory != nullptr;
   const ulong pf_record_start = {index}ul;
