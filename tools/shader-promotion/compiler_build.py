@@ -71,7 +71,7 @@ def run_identity(tool, crate, features):
     return checked_id(line[len(marker):] for line in lines if line.startswith(marker))
 
 
-def verify(transcript, executable, crate):
+def verified_build(transcript, crate):
     data = transcript.read_bytes()
     events = [json.loads(line) for line in data.splitlines()]
     if not events or any(not isinstance(e, dict) for e in events):
@@ -84,24 +84,67 @@ def verify(transcript, executable, crate):
     expected = rebuild(crate.resolve(), features)
     if expected != recorded:
         raise ValueError(f"stale compiler: source {expected}, Cargo {recorded}")
+    result = dict(compiler=expected, features=features, reused_library=reused,
+                  cargo_sha256=hashlib.sha256(data).hexdigest())
+    return result, events
+
+
+def program_hash(executable, expected):
     with executable.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as image:
-        if image.find(expected.encode("ascii")) < 0:
-            raise ValueError("native compiler identity absent from executable")
-        binary_sha256 = hashlib.sha256(image).hexdigest()
-    return dict(compiler=expected, features=features, reused_library=reused,
-                cargo_sha256=hashlib.sha256(data).hexdigest(), executable_sha256=binary_sha256)
+        if expected is not None and image.find(expected.encode("ascii")) < 0:
+            raise ValueError(f"native compiler identity absent from executable {executable.name}")
+        return hashlib.sha256(image).hexdigest()
+
+
+def verify(transcript, executable, crate):
+    result, _ = verified_build(transcript, crate)
+    result["executable_sha256"] = program_hash(executable, result["compiler"])
+    return result
+
+
+def kit_hashes(transcript, release, crate, programs, examples):
+    """Return checksums for exactly the selected Cargo outputs before copying."""
+    if not programs or not examples:
+        raise ValueError("expected both kit programs and examples")
+    result, events = verified_build(transcript, crate)
+    hashes = {}
+    for names, kind, root in [(programs, "bin", release), (examples, "example", release / "examples")]:
+        for name in names:
+            if name in hashes or not re.fullmatch("[a-z][a-z0-9_-]*", name):
+                raise ValueError(f"invalid or duplicate kit tool {name!r}")
+            # Use paths supplied by the build, never read a program chosen
+            # by a transcript or substitute another target with its name.
+            row = one((e for e in events if e["reason"] == "compiler-artifact"
+                       and e["target"]["name"] == name and e["target"]["kind"] == [kind]
+                       and e.get("executable") is not None), f"kit {kind} {name}")
+            tool = root / name
+            if (tool.is_symlink() or not tool.is_file() or not os.access(tool, os.X_OK)
+                    or Path(row["executable"]).resolve() != tool.resolve()):
+                raise ValueError(f"unexpected Cargo output for {name}")
+            # This example writes fixture inputs. It does not run a
+            # compiler or carry its cache identity after dead stripping.
+            inputs = kind == "example" and name == "shader_inputs"
+            hashes[name] = program_hash(tool, None if inputs else result["compiler"])
+    return hashes
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("transcript", type=Path, help="complete Cargo --message-format=json output")
-    parser.add_argument("executable", type=Path, help="exact uncompressed program selected for testing")
+    parser.add_argument("executable", type=Path, help="exact test program or kit release directory")
     parser.add_argument("--crate", type=Path,
                         default=Path(__file__).resolve().parents[2] / "crates/dxil-metal",
                         help="trusted dxil-metal checkout whose build.rs will be compiled and run")
+    parser.add_argument("--programs", nargs="+", help="verify these kit binaries in a release directory")
+    parser.add_argument("--examples", nargs="+", help="verify these kit examples under release/examples")
     args = parser.parse_args()
     try:
-        print(json.dumps(verify(args.transcript, args.executable, args.crate), sort_keys=True))
+        if args.programs is not None or args.examples is not None:
+            hashes = kit_hashes(args.transcript, args.executable, args.crate, args.programs, args.examples)
+            for name, digest in hashes.items():
+                print(f"{digest}  {name}")
+        else:
+            print(json.dumps(verify(args.transcript, args.executable, args.crate), sort_keys=True))
     except (KeyError, TypeError, ValueError, OSError, subprocess.CalledProcessError) as error:
         parser.error(str(error))
 

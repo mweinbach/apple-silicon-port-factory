@@ -36,6 +36,11 @@ compiler. Repeat the measurements on your target hardware and inputs.
 On Apple Silicon, run [the build script](../scripts/build_shader_kit.sh) from
 the checkout. Give each build a new directory. The command builds the release
 tools with the workspace lockfile and writes checksums beside them.
+The script checks the [compiler identity](../tools/shader-promotion/COMPILER_BUILD.md)
+against the current sources and Cargo features, checks the ten tools that
+carry that identity and verifies all eleven copied files. The fixture writer
+only exports inputs. A stale compiler or an unexpected executable path fails
+the build. Use a fresh `CARGO_TARGET_DIR` and a new output directory to retry.
 
 ```sh
 scripts/build_shader_kit.sh out/shader-kit

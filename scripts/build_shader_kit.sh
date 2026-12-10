@@ -63,9 +63,17 @@ done
 for tool in $examples; do
     set -- "$@" --example "$tool"
 done
-cargo build --locked --release --target "$host" --target-dir "$target" "$@"
+# Cargo may reuse outputs from another checkout with the same mtimes.
+# Keep diagnostics on stderr while recording the machine-readable events.
+audit=$(mktemp -d "${TMPDIR:-/tmp}/shader-kit.XXXXXXXX")
+audit=$(CDPATH='' cd "$audit" && pwd)
+trap 'rm -f "$audit/events" "$audit/hashes"; rmdir "$audit"' EXIT
+cargo build --locked --release --target "$host" --target-dir "$target" \
+    --message-format=json-render-diagnostics "$@" > "$audit/events"
 
 release=$target/$host/release
+python3 -B tools/shader-promotion/compiler_build.py "$audit/events" "$release" \
+    --programs $programs --examples $examples > "$audit/hashes"
 mkdir -p "$(dirname "$dest")"
 mkdir "$dest"
 for tool in $programs; do
@@ -74,6 +82,7 @@ done
 for tool in $examples; do
     cp "$release/examples/$tool" "$dest/"
 done
+(cd "$dest" && shasum -a 256 -c "$audit/hashes")
 set -- $programs $examples
 if [ -n "$drivers" ]; then
     for kind in capture sealed; do

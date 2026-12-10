@@ -1,3 +1,4 @@
+import hashlib
 import os
 import subprocess
 import tempfile
@@ -79,6 +80,53 @@ class CompilerBuild(unittest.TestCase):
     def test_stale_even_when_cargo_and_binary_agree(self):
         with self.assertRaisesRegex(ValueError, "stale compiler"):
             self.run_check("b" * 32)
+
+    def kit(self):
+        release = self.crate / "release"
+        (release / "examples").mkdir(parents=True)
+        for kind, name in [("bin", "dxil-metald"), ("example", "native-coverage"),
+                           ("example", "shader_inputs")]:
+            tool = (release if kind == "bin" else release / "examples") / name
+            tool.write_bytes(b"fixture only" if name == "shader_inputs" else self.exe.read_bytes())
+            tool.chmod(0o755)
+            self.events.insert(-1, dict(reason="compiler-artifact", package_id="kit",
+                                        target=dict(name=name, kind=[kind]),
+                                        executable=str(tool)))
+        return release
+
+    def verify_kit(self, release, programs=("dxil-metald",), examples=("native-coverage", "shader_inputs")):
+        self.log.write_text("".join(json.dumps(e) + "\n" for e in self.events))
+        with patch.object(check, "rebuild", return_value=self.identity) as build:
+            hashes = check.kit_hashes(self.log, release, self.crate, programs, examples)
+            build.assert_called_once()
+            return hashes
+
+    def test_kit_binds_executable_paths_and_hashes_fixture_writer(self):
+        release = self.kit()
+        regular = hashlib.sha256(self.exe.read_bytes()).hexdigest()
+        self.assertEqual(self.verify_kit(release), {
+            "dxil-metald": regular, "native-coverage": regular,
+            "shader_inputs": hashlib.sha256(b"fixture only").hexdigest(),
+        })
+        (release / "examples/native-coverage").write_bytes(b"old compiler")
+        with self.assertRaisesRegex(ValueError, "absent.*native-coverage"):
+            self.verify_kit(release)
+
+    def test_kit_refuses_stale_unrelated_or_duplicate_events(self):
+        release = self.kit()
+        for names in [(), ("dxil-metald", "dxil-metald"), ("../test",), ("shader_inputs",)]:
+            with self.subTest(names=names), self.assertRaises(ValueError):
+                self.verify_kit(release, names)
+        self.events.insert(-1, self.events[-2])
+        with self.assertRaisesRegex(ValueError, "found 2"):
+            self.verify_kit(release)
+        self.events.pop(-2)
+        self.events[-2]["executable"] = str(self.exe)
+        with self.assertRaisesRegex(ValueError, "unexpected Cargo output"):
+            self.verify_kit(release)
+        self.events[2]["env"][0][1] = "b" * 32
+        with self.assertRaisesRegex(ValueError, "stale compiler"):
+            self.verify_kit(release)
 
     def test_wrong_program(self):
         self.exe.write_bytes(b"another build")
