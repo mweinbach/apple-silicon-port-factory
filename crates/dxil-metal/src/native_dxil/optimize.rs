@@ -39,6 +39,8 @@ pub struct Passes {
     pub share_levels: bool,
     /// Select the primary mip before issuing a shared 2D fetch.
     pub primary_mip: bool,
+    /// Inline a proven endpoint fetch for shared explicit levels.
+    pub level_endpoints: bool,
     /// Outline the full sampling operation for repeated explicit 2D gradients.
     pub share_gradients: bool,
     /// Keep short lines inline in a shared 2D gradient, outline the general loop.
@@ -117,6 +119,7 @@ impl Passes {
         share_filters: false,
         share_levels: false,
         primary_mip: false,
+        level_endpoints: false,
         share_gradients: false,
         short_gradient_lines: false,
         coordinate_casts: false,
@@ -168,6 +171,7 @@ impl Default for Passes {
             share_filters: cfg!(feature = "experimental-shared-filters"),
             share_levels: cfg!(feature = "experimental-shared-levels"),
             primary_mip: cfg!(feature = "experimental-primary-mip"),
+            level_endpoints: cfg!(feature = "experimental-level-endpoints"),
             share_gradients: cfg!(feature = "experimental-shared-gradients"),
             short_gradient_lines: cfg!(feature = "experimental-short-gradient-lines"),
             coordinate_casts: cfg!(feature = "experimental-coordinate-casts"),
@@ -989,7 +993,12 @@ pub(super) fn level_shape(ir: &Shader, plan: &Plan, i: &Inst) -> bool {
             .all(|&v| ir.undef(v) || bits(&ir.values, v) == Some(0))
 }
 
-pub(super) fn share_levels(ir: &Shader, plan: &mut Plan, changes: &mut Vec<Optimization>) {
+pub(super) fn share_levels(
+    ir: &Shader,
+    plan: &mut Plan,
+    changes: &mut Vec<Optimization>,
+    endpoints: bool,
+) {
     if ir.disable_optimizations {
         return;
     }
@@ -1002,8 +1011,16 @@ pub(super) fn share_levels(ir: &Shader, plan: &mut Plan, changes: &mut Vec<Optim
     if sites.len() < 4 {
         return;
     }
+    plan.level_endpoints = endpoints;
     for i in sites {
         plan.shared_levels.insert(i.result.unwrap());
+        if endpoints {
+            changes.push(Optimization::inst(
+                "level_endpoints",
+                i,
+                "take a direct sample at a proven first or last mip",
+            ));
+        }
         changes.push(Optimization::inst(
             "share_levels",
             i,

@@ -587,6 +587,8 @@ pub(super) struct Plan {
     pub shared_levels: std::collections::BTreeSet<super::ir::Id>,
     /// Combine the first fetch for point, boundary and blended mips.
     pub primary_mip: bool,
+    /// Direct integral endpoints in the ordinary shared SampleLevel path.
+    pub level_endpoints: bool,
     /// Explicit 2D gradients whose full filter body is shared.
     pub shared_gradients: std::collections::BTreeSet<super::ir::Id>,
     /// Specialize one and two samples on the ordinary shared gradient path.
@@ -660,6 +662,7 @@ impl Plan {
             shared_filters: Default::default(),
             shared_levels: Default::default(),
             primary_mip: false,
+            level_endpoints: false,
             shared_gradients: Default::default(),
             short_gradient_lines: false,
             shared_zero_lod: Default::default(),

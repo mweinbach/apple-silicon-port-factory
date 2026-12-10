@@ -192,6 +192,29 @@ static __attribute__((noinline)) float4 pf_grad_plane(
     Ok(())
 }
 
+// No approximation of fractional LOD. An ordinary minimum of zero
+// admits the first mip. The maximum must allow the last view mip to
+// take the upper arm. A one-level view can satisfy both tests. Invalid
+// mode tags, image metadata and unordered requests reach the old filter.
+// Both paths receive exactly the same biased value and mip count.
+const LEVEL_ENDPOINTS: &str = "
+inline float4 pf_shared_level(
+    constant PFTexture<texture2d<float, access::sample>>& t,
+    constant PFSampler& smp, float2 pf_pos, float pf_level) {
+  uint word = uint(smp.meta >> 32);
+  uint mode = word >> 24;
+  bool ordinary = (mode == 0xa1u) | (mode == 0xa3u) | (mode == 0xb2u) |
+                  (mode == 0xb4u) | (mode == 0xb8u) | (mode == 0xc0u);
+  float requested = pf_level + as_type<float>(uint(smp.meta));
+  float last = float(t.tex.get_num_mip_levels() - 1u);
+  bool upper = (requested >= last) & (pf_last_lod(word, last) == last);
+  bool lower = (requested <= 0.0f) & ((word & 4095u) == 0u);
+  if ((t.meta == 0ul) & ordinary & (upper | lower))
+    return t.tex.sample(smp.state, pf_pos, level(select(0.0f, last, upper)), int2(0));
+  return pf_level_slow(t, smp, pf_pos, requested, last);
+}
+";
+
 /// The sampler's signed bias belongs inside the helper, exactly once.
 pub(in crate::native_dxil) fn shared_levels(
     s: &mut String,
@@ -217,14 +240,27 @@ pub(in crate::native_dxil) fn shared_levels(
     {
         return Err(invalid("invalid shared level sites"));
     }
-    s.push_str(
-        "
+    let level = if plan.level_endpoints {
+        s.push_str(
+            "
+static __attribute__((noinline)) float4 pf_level_slow(
+    constant PFTexture<texture2d<float, access::sample>>& t,
+    constant PFSampler& smp, float2 pf_pos, float pf_requested, float pf_last) {
+  float4 pf_out;
+",
+        );
+        "pf_requested"
+    } else {
+        s.push_str(
+            "
 static __attribute__((noinline)) float4 pf_shared_level(
     constant PFTexture<texture2d<float, access::sample>>& t,
     constant PFSampler& smp, float2 pf_pos, float pf_level) {
   float4 pf_out;
 ",
-    );
+        );
+        "pf_level + pf_bias"
+    };
     lower(
         s,
         ir,
@@ -232,12 +268,15 @@ static __attribute__((noinline)) float4 pf_shared_level(
         plan,
         Sample {
             reference: None,
-            op: Operation::Level("pf_level + pf_bias".into()),
+            op: Operation::Level(level.into()),
             minimum: None,
         },
         true,
     )?;
     s.push_str("  return pf_out;\n}\n");
+    if plan.level_endpoints {
+        s.push_str(LEVEL_ENDPOINTS);
+    }
     Ok(())
 }
 
@@ -497,7 +536,10 @@ fn lower(
         "      uint pf_sampler_limits = (pf_word >> 24) == 0x4eu ? ({extended}) : pf_word;"
     )
     .unwrap();
-    writeln!(s, "      float pf_bias = as_type<float>(uint(smp.meta));").unwrap();
+    let prebiased = helper && plan.level_endpoints && plan.shared_levels.contains(&id);
+    if !prebiased {
+        writeln!(s, "      float pf_bias = as_type<float>(uint(smp.meta));").unwrap();
+    }
     let bias = match &op {
         Operation::Implicit { bias: Some(b) } => format!("pf_bias + {b}"),
         _ => "pf_bias".into(),
@@ -550,7 +592,9 @@ fn lower(
             derivative_lod(&format!("dfdx({spatial})"), &format!("dfdy({spatial})"))
         }
     };
-    writeln!(s, "        float pf_requested = {requested};").unwrap();
+    if !prebiased {
+        writeln!(s, "        float pf_requested = {requested};").unwrap();
+    }
     if filter_line {
         writeln!(
             s,
@@ -571,11 +615,13 @@ fn lower(
         )
         .unwrap();
     }
-    writeln!(
-        s,
-        "        float pf_last = float(t.tex.get_num_mip_levels() - 1u);"
-    )
-    .unwrap();
+    if !prebiased {
+        writeln!(
+            s,
+            "        float pf_last = float(t.tex.get_num_mip_levels() - 1u);"
+        )
+        .unwrap();
+    }
     if packed {
         let floor = if r.heap_lod_samplers.is_empty() {
             "0.0f"

@@ -1131,6 +1131,7 @@ fn share_explicit_levels_only_after_matching_the_filter_and_offset() {
                 Passes {
                     share_filters,
                     share_levels,
+                    level_endpoints: false,
                     primary_mip: false,
                     ..base
                 },
@@ -1188,6 +1189,68 @@ fn share_explicit_levels_only_after_matching_the_filter_and_offset() {
             4
         );
         b.optimizations.retain(|o| o.pass != "share_levels");
+        b.msl.clone_from(&a.msl);
+        assert_eq!(a, b);
+    }
+}
+
+#[test]
+fn level_endpoints_keep_one_bias_and_the_general_filter() {
+    let rs = layout();
+    let opts = CompileOptions::default();
+    for base in [Passes::NONE, Passes::default()] {
+        let lower = |code: &[u8], share_levels, level_endpoints| {
+            translate_with_passes(
+                &CompileRequest::new(code, Some(&rs), &opts),
+                Passes {
+                    share_filters: true,
+                    share_levels,
+                    level_endpoints,
+                    ..base
+                },
+            )
+            .unwrap()
+        };
+        for code in [MS, VS, PS, FILTERED, GRADIENTS, REPEATED] {
+            assert_eq!(lower(code, true, false), lower(code, true, true));
+        }
+        assert_eq!(lower(LEVELS, false, false), lower(LEVELS, false, true));
+        let a = lower(LEVELS, true, false);
+        let mut b = lower(LEVELS, true, true);
+        assert!(!a.msl.contains("pf_level_slow("));
+        let slow = b.msl.split_once("float4 pf_level_slow(").unwrap().1;
+        let (slow, fast) = slow.split_once("inline float4 pf_shared_level(").unwrap();
+        let fast = fast.split_once("\n}").unwrap().0;
+        assert!(!slow.contains("pf_bias"));
+        assert!(!slow.contains("get_num_mip_levels()"));
+        assert!(slow.contains("level(pf_requested)"));
+        assert!(slow.contains("= pf_plane_level("));
+        assert_eq!(
+            fast.matches("pf_level + as_type<float>(uint(smp.meta))")
+                .count(),
+            1
+        );
+        assert!(fast.contains("t.meta == 0ul"));
+        assert!(fast.contains("pf_last_lod(word, last) == last"));
+        assert!(fast.contains("(word & 4095u) == 0u"));
+        assert!(fast.contains("level(select(0.0f, last, upper))"));
+        assert!(fast.contains("return pf_level_slow(t, smp, pf_pos, requested, last);"));
+        for token in [
+            "!is_null_texture(",
+            "pf_indexed_fault(",
+            "int2(1, 0)",
+            "pf_sampler_limits == 0u",
+            "= pf_shared_level(t, smp,",
+        ] {
+            assert_eq!(
+                a.msl.matches(token).count(),
+                b.msl.matches(token).count(),
+                "{token}"
+            );
+        }
+        let n = b.optimizations.len();
+        b.optimizations.retain(|o| o.pass != "level_endpoints");
+        assert_eq!(n - b.optimizations.len(), 4);
         b.msl.clone_from(&a.msl);
         assert_eq!(a, b);
     }

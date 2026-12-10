@@ -278,6 +278,13 @@ merges on the [checked conversion](https://learn.microsoft.com/en-us/windows/win
 path. It never changes an address calculation's texture or residency
 checks.
 
+With `experimental-level-endpoints`, an ordinary 2D SampleLevel can
+take a direct first or last mip fetch when the biased request and both
+the view and sampler allow that endpoint. The shared helper handles
+packed formats, legacy metadata, nonfinite requests without a provable
+endpoint and fractional intervals. This never substitutes a fractional
+hardware LOD for the explicit two-level blend.
+
 The opt-in `experimental-primary-mip` feature enables the shared
 gradient and explicit level helpers. For ordinary 2D samplers, choose
 the first mip before fetching. Point samples use the original rounding

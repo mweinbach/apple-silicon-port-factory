@@ -566,7 +566,7 @@ fn plan_emission(
     if stage == ShaderStage::Fragment && passes.share_filters && ordinary_draw {
         optimize::share_filters(ir, plan, optimizations);
         if passes.share_levels {
-            optimize::share_levels(ir, plan, optimizations);
+            optimize::share_levels(ir, plan, optimizations, passes.level_endpoints);
         }
     }
     if passes.primary_mip && (!plan.shared_levels.is_empty() || !plan.shared_gradients.is_empty()) {
