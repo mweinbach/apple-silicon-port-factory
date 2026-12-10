@@ -155,6 +155,27 @@ pub(in crate::native_dxil) fn prologue(s: &mut String, plan: &Plan) -> Result<()
     Ok(())
 }
 
+/// A structured lane may stop at its first failed lookup. Never issue
+/// the corresponding read. The enclosing quad step publishes the fault.
+pub(in crate::native_dxil) fn select_iteration(
+    s: &mut String,
+    a: &ResourceAccess,
+    rank: u32,
+) -> Result<()> {
+    if !a.guarded_texture {
+        return Err(invalid("quad read loop requires a texture directory"));
+    }
+    let v = a.index_value.unwrap();
+    s.push_str("{\n  bool denied = false;\n");
+    super::lookup(s, a)?;
+    writeln!(
+        s,
+        "  if (denied) {{ pf_order = {rank}u; pf_failed = v{v}; break; }}\n}}"
+    )
+    .unwrap();
+    Ok(())
+}
+
 /// At widened implicit samples the elected pair is already quad-uniform.
 /// Resolve that exact register before the ordinary sample lambda runs.
 pub(in crate::native_dxil) fn select(

@@ -147,6 +147,16 @@ address, another resource, a derivative or any effect ends the group.
 Null results remain zero. Each non-null read uses the original mip and
 offset. The feature requires its own cache namespace.
 
+The opt-in `experimental-quad-read-loops` pass reconstructs a single
+iteration of a read-only loop before a later derivative. The header
+still waits for all lanes in the quad, including helpers. Only active
+lanes enter the body. Each denied selection stops its lane before the
+load. At the iteration boundary, one vote rejects the quad if necessary.
+The fault path picks the earliest failed site in masked execution order
+and then the lowest lane at that site. A loop with a discard, derivative,
+nested loop, effect, unrecognized operation or ambiguous exit keeps its
+original schedule. A root SRV with no view length also rules out the pass. The pass uses a separate cache namespace.
+
 For compute, `terminal_texture_writes` can omit the per-thread fence after
 an ordinary texture store. [MSL §6.13.17](https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf)
 defines the fence in terms of later reads by that thread. The pass walks

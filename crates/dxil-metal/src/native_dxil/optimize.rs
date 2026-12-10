@@ -23,6 +23,8 @@ pub struct Passes {
     pub group_guards: bool,
     /// Emit single-predecessor intervals on their incoming edge in a checked compute loop.
     pub branch_regions: bool,
+    /// Vote on ordered descriptor failures once per independent iteration.
+    pub quad_read_loops: bool,
     /// Emit independent fragment loops after all derivative and quad votes.
     pub fragment_tail: bool,
     /// Share packed-texture fallback code in repeated plane samples.
@@ -74,6 +76,7 @@ impl Passes {
         prune_control_flow: false,
         group_guards: false,
         branch_regions: false,
+        quad_read_loops: false,
         fragment_tail: false,
         share_filters: false,
         share_gradients: false,
@@ -108,6 +111,7 @@ impl Default for Passes {
             prune_control_flow: true,
             group_guards: cfg!(feature = "experimental-scope-guards"),
             branch_regions: cfg!(feature = "experimental-branch-regions"),
+            quad_read_loops: cfg!(feature = "experimental-quad-read-loops"),
             fragment_tail: cfg!(feature = "experimental-fragment-tail"),
             share_filters: cfg!(feature = "experimental-shared-filters"),
             share_gradients: cfg!(feature = "experimental-shared-gradients"),

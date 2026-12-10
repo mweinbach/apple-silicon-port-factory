@@ -9,6 +9,7 @@ use std::fmt::Write;
 
 mod counted;
 mod scoped;
+pub(in crate::native_dxil) use scoped::QuadReadLoops;
 pub(super) use scoped::{flush_active, masked_schedule, write_masked};
 
 pub(super) struct Split {
@@ -289,6 +290,9 @@ struct Regions<'a> {
     exit: &'a str,
     joins: &'a [Option<usize>],
     loops: BTreeMap<usize, usize>,
+    // A structured fragment iteration transfers its exit to the outer
+    // quad schedule. A normal loop resumes directly at its break target.
+    single_step: bool,
     emitted: BTreeSet<usize>,
     text: String,
 }
@@ -321,6 +325,7 @@ impl<'a> Regions<'a> {
             exit,
             joins,
             loops,
+            single_step: false,
             emitted: BTreeSet::new(),
             text: String::new(),
         })
@@ -357,6 +362,9 @@ impl<'a> Regions<'a> {
                     return Some(());
                 }
                 if b == exit {
+                    if self.single_step {
+                        indented(&mut self.text, &format!("block_id = {exit}u;"), depth);
+                    }
                     indented(&mut self.text, "break;", depth);
                     return Some(());
                 }

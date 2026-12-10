@@ -7,6 +7,8 @@ use crate::native_dxil::{graphics, unsupported, wave};
 use std::collections::BTreeSet;
 
 mod branches;
+mod read_loops;
+pub(in crate::native_dxil) use read_loops::QuadReadLoops;
 
 fn single_latch_and_exit(ir: &Shader, h: usize, members: &BTreeSet<usize>) -> bool {
     let mut latches = 0;
@@ -212,6 +214,7 @@ pub(in super::super) fn write_masked(
     exit: &str,
     vote: Option<crate::native_dxil::indexed::Vote>,
     tail: &BTreeSet<usize>,
+    read_loops: &QuadReadLoops,
 ) -> Result<()> {
     let MaskedSchedule {
         order,
@@ -248,6 +251,14 @@ pub(in super::super) fn write_masked(
         let mut next = i + 1;
         let mut local = None;
         if let Some(members) = loops.get(&b) {
+            if read_loops.contains(b) {
+                if !ends.is_empty() || vote != Some(crate::native_dxil::indexed::Vote::Quad) {
+                    return Err(super::invalid("invalid quad loop boundary"));
+                }
+                read_loops::write(out, ir, blocks, &joins, &loops, b)?;
+                i += members.len();
+                continue;
+            }
             // A compute guard may insert a collective even at an ordinary
             // buffer load. Keep its lexical loop and every parked voter.
             if vote.is_none() {
@@ -501,7 +512,15 @@ mod tests {
             .collect();
         let check = |ir: &Shader, guarded| -> Result<()> {
             let mut msl = String::new();
-            write_masked(&mut msl, ir, &blocks, "return;", None, &BTreeSet::new())?;
+            write_masked(
+                &mut msl,
+                ir,
+                &blocks,
+                "return;",
+                None,
+                &BTreeSet::new(),
+                &Default::default(),
+            )?;
             for block in &blocks {
                 assert_eq!(msl.matches(block).count(), 1, "{msl}");
             }
@@ -592,7 +611,16 @@ mod tests {
             .map(|b| format!("visit_{b}();"))
             .collect();
         let mut s = String::new();
-        write_masked(&mut s, &ir, &blocks, "finish();", Some(Vote::Quad), &tail).unwrap();
+        write_masked(
+            &mut s,
+            &ir,
+            &blocks,
+            "finish();",
+            Some(Vote::Quad),
+            &tail,
+            &Default::default(),
+        )
+        .unwrap();
         assert_eq!(s.matches("while (quad_any(").count(), 2, "{s}");
         assert_eq!(s.matches("while (block_id == 5u);").count(), 1, "{s}");
         assert_eq!(s.matches("finish();").count(), 1);
@@ -609,7 +637,8 @@ mod tests {
             &blocks,
             "finish();",
             Some(Vote::Quad),
-            &broken
+            &broken,
+            &Default::default()
         )
         .is_err());
         // Moving the derivative into the last loop removes the opportunity.

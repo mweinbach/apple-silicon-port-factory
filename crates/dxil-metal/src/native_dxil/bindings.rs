@@ -575,6 +575,8 @@ pub(super) struct Plan {
     pub group_guards: bool,
     /// Place mutually exclusive single-entry regions inside the original edge.
     pub branch_regions: bool,
+    /// Structured iterations before a subsequent fragment derivative.
+    pub quad_read_loops: super::emit::QuadReadLoops,
     /// Whole blocks scheduled after the last fragment collective.
     pub fragment_tail: std::collections::BTreeSet<usize>,
     /// Result to the packed plane helper kind (line or single location).
@@ -634,6 +636,7 @@ impl Plan {
             inactive_tests: Vec::new(),
             group_guards: false,
             branch_regions: false,
+            quad_read_loops: Default::default(),
             fragment_tail: Default::default(),
             shared_filters: Default::default(),
             shared_gradients: Default::default(),

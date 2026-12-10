@@ -13,6 +13,7 @@ mod flow;
 mod gradients;
 mod sample_join;
 mod sample_run;
+pub(super) use flow::QuadReadLoops;
 pub(super) use sample_join::SampleJoins;
 pub(super) use sample_run::SampleRuns;
 
@@ -297,7 +298,8 @@ pub(super) fn body_with(
     for (n, b) in ir.blocks.iter().enumerate() {
         let mut collective = String::new();
         let mut text = String::new();
-        let needs_mask = masked && !plan.fragment_tail.contains(&n);
+        let needs_mask =
+            masked && !plan.fragment_tail.contains(&n) && !plan.quad_read_loops.contains(n);
         let comment = if needs_mask { &mut collective } else { &mut text };
         writeln!(comment, "// block {n}").unwrap();
         if ir.sample_joins.skip_arm(n) {
@@ -371,7 +373,15 @@ pub(super) fn body_with(
                     continue;
                 }
             }
-            if indexed && !i.result.is_some_and(|id| plan.reused_texture_slots.contains(&id)) {
+            if let Some(rank) = i.result.and_then(|id| plan.quad_read_loops.rank(id)) {
+                let row = super::indexed::selection(plan, i)
+                    .ok_or_else(|| invalid("missing quad loop texture selection"))?;
+                super::indexed::draw::select_iteration(&mut text, row, rank)?;
+            } else if indexed
+                && !i
+                    .result
+                    .is_some_and(|id| plan.reused_texture_slots.contains(&id))
+            {
                 if let Some(a) = super::indexed::selection(plan, i) {
                     let draw = plan.indexed_draw().is_some();
                     let quad = helpers.as_ref().is_some_and(|ids|
@@ -415,7 +425,15 @@ pub(super) fn body_with(
         }
     }
     if masked {
-        flow::write_masked(s, ir, &blocks, exit, vote, &plan.fragment_tail)?;
+        flow::write_masked(
+            s,
+            ir,
+            &blocks,
+            exit,
+            vote,
+            &plan.fragment_tail,
+            &plan.quad_read_loops,
+        )?;
         return Ok((ControlFlow::Scoped, sites));
     }
     let convergent = plan.memory.group_sync || super::graphics::uses_derivatives(ir);

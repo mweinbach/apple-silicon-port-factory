@@ -520,6 +520,9 @@ fn plan_emission(
             }
         }
         heap_lod::derive(ir, plan);
+        if ordinary_draw && passes.quad_read_loops {
+            plan.quad_read_loops = emit::QuadReadLoops::derive(ir, plan, optimizations);
+        }
     }
     if stage == ShaderStage::Fragment && passes.share_gradients && ordinary_draw {
         optimize::share_gradients(ir, plan, optimizations);

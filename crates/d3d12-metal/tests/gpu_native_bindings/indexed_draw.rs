@@ -29,6 +29,8 @@ const PS: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.ps.dxil");
 const TAIL: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.tail.dxil");
+const ITERATION: &[u8] =
+    include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.iteration.dxil");
 const DEPENDENT: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.dependent.dxil");
 const EDGES: &[u8] =
@@ -490,6 +492,7 @@ pub(super) fn run(q: &Queue) {
     repeated_reads(q);
     joined_reads(q);
     dependent_reads(q);
+    quad_read_iterations(q);
     independent_loops(q);
     vertex::run(q);
 }
@@ -667,6 +670,50 @@ fn independent_loops(q: &Queue) {
                 None,
                 Some("texture SRV t33"),
             );
+        }
+    }
+}
+
+fn quad_read_iterations(q: &Queue) {
+    let f = Draw::with(q, VS, ITERATION);
+    f.sampler();
+    f.write(TILE + 32, Some(&f.b), mip(1));
+    let jobs = [7, 8];
+    let clear = [-1.; 4];
+    for mesh in [false, true] {
+        // Lane x runs x+1 iterations. Even lanes also read the second
+        // column. Both totals feed a derivative after every lane exits.
+        let a = [11., 22., 44., -22.];
+        f.submit(q, f.direct(mesh, 4, [0; 4]), jobs, None, None);
+        f.expect([
+            a,
+            [55., 0., 44., -22.],
+            [66., 88., 44., -88.],
+            [110., 0., 44., -88.],
+        ]);
+        f.submit(q, f.direct(mesh, 1, [0; 4]), jobs, None, None);
+        f.expect([a, clear, clear, clear]);
+        // t64 is a written null. The odd lanes alternate t64 and t63.
+        f.submit(q, f.direct(mesh, 4, [0, 32, 32, 0]), jobs, None, None);
+        f.expect([
+            [11., 44., 33., -44.],
+            [44., 0., 33., -44.],
+            [66., 88., 22., -88.],
+            [88., 0., 22., -88.],
+        ]);
+        for width in [1, 4] {
+            // An odd lane (only a helper at width one) faults at the
+            // first site. The even lane faults at the second site. The
+            // earlier site wins even when the lower lane id fails later.
+            for (bias, expected) in [(1, "texture SRV t33"), (0, "texture SRV t34")] {
+                f.submit(
+                    q,
+                    f.direct(mesh, width, [0, bias, 3, 0]),
+                    jobs,
+                    None,
+                    Some(expected),
+                );
+            }
         }
     }
 }

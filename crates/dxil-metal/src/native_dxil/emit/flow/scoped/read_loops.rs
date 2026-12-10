@@ -1,0 +1,202 @@
+//! Run one structured iteration per active lane, then reconverge the quad.
+//! A denied lookup stops its lane before any use of the slot. Other lanes
+//! may only finish independent reads. The original masked schedule still
+//! determines which diagnostic wins, including a miss in a helper lane.
+use super::{cfg, graphics, indented, masked_schedule, single_latch_and_exit, Regions};
+use crate::native_dxil::{
+    bindings::{Binding, Plan},
+    indexed, invalid,
+    ir::*,
+    math, Optimization, Result,
+};
+use crate::{DescriptorRangeType, ShaderStage};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Default)]
+pub(in crate::native_dxil) struct QuadReadLoops {
+    members: BTreeSet<usize>,
+    ranks: BTreeMap<Id, u32>,
+}
+
+fn independent(ir: &Shader, i: &Inst) -> bool {
+    match i.op {
+        Op::Binary { code: 3..=6, .. } => i.result.is_some_and(|v| ir.values[v].ty == FLOAT),
+        Op::Binary { code: 7..=9, .. } => ir.uint(i.args[1]).is_ok_and(|n| n < 32),
+        Op::Binary { .. }
+        | Op::Cast(_)
+        | Op::Extract(_)
+        | Op::Compare { .. }
+        | Op::Select
+        | Op::Phi(_) => true,
+        // Handles, constant buffers, explicit texture reads, dimensions
+        // and raw/structured loads. No implicit gradients, discard, waves,
+        // synchronization, local memory, writes or unknown opcodes.
+        Op::Dx { opcode, .. } => {
+            matches!(opcode, 57 | 59 | 62 | 63 | 66 | 72 | 139 | 216 | 217)
+                || math::signature(opcode).is_some()
+        }
+        _ => false,
+    }
+}
+
+fn step(
+    ir: &Shader,
+    blocks: &[String],
+    joins: &[Option<usize>],
+    loops: &cfg::Loops,
+    head: usize,
+) -> Option<String> {
+    let pair = loops.get_key_value(&head)?;
+    let mut r = Regions::new(ir, blocks, "", joins, [pair])?;
+    r.single_step = true;
+    let scope = Some((head, r.loops[&head]));
+    let next = r.block(head, scope, 0)?;
+    r.region(next, blocks.len(), scope, 0)?;
+    (r.emitted == *pair.1).then_some(r.text)
+}
+
+impl QuadReadLoops {
+    pub(in crate::native_dxil) fn derive(
+        ir: &Shader,
+        plan: &Plan,
+        changes: &mut Vec<Optimization>,
+    ) -> Self {
+        let mut out = Self::default();
+        if ir.disable_optimizations
+            || plan.indexed_draw() != Some(ShaderStage::Fragment)
+            || !graphics::uses_derivatives(ir)
+            || plan.access.iter().any(|r| {
+                // A lengthless root SRV proves only its first element on
+                // the host. Never run another lane ahead through that read.
+                matches!(r.binding, Binding::Root { .. }) && r.class != DescriptorRangeType::Cbv
+                    || r.class == DescriptorRangeType::Uav
+                    || r.write
+                    || r.atomic
+                    || r.guarded_raw
+                    || r.guarded_heap()
+                    || r.counter
+                    || r.globally_coherent
+                    || r.raster_ordered
+            })
+        {
+            return out;
+        }
+        let Ok(schedule) = masked_schedule(ir) else {
+            return out;
+        };
+        if schedule.loops.is_empty() {
+            return out;
+        }
+        let Some(last) = schedule
+            .order
+            .iter()
+            .rposition(|&b| ir.blocks[b].code.iter().any(graphics::derivative))
+        else {
+            return out;
+        };
+        let blank = vec![String::new(); ir.blocks.len()];
+        let mut pos = 0;
+        while pos < last {
+            let start = pos;
+            let head = schedule.order[start];
+            let Some(members) = schedule.loops.get(&head) else {
+                pos += 1;
+                continue;
+            };
+            // Never descend into a nested loop. A latch, a loop exit or
+            // a denied lookup must always target this iteration's do/while.
+            pos += members.len();
+            if pos > last
+                || !single_latch_and_exit(ir, head, members)
+                || members.iter().any(|&b| {
+                    let block = &ir.blocks[b];
+                    (b != head && schedule.loops.contains_key(&b))
+                        || !matches!(block.exit, Exit::Branch { .. } | Exit::Jump(_))
+                        || !block.code.iter().all(|i| independent(ir, i))
+                })
+            {
+                continue;
+            }
+            let sites: Vec<_> = schedule.order[start..pos]
+                .iter()
+                .flat_map(|&b| &ir.blocks[b].code)
+                .filter_map(|i| {
+                    let id = i.result?;
+                    (plan.load_lanes.get(&id) != Some(&0)
+                        && !plan.reused_texture_slots.contains(&id)
+                        && indexed::selection(plan, i)?.guarded_texture)
+                        .then_some(id)
+                })
+                .collect();
+            if sites.len() < 2
+                || sites.len() >= u32::MAX as usize
+                || step(ir, &blank, &schedule.joins, &schedule.loops, head).is_none()
+            {
+                continue;
+            }
+            out.members.extend(members);
+            out.ranks
+                .extend(sites.iter().enumerate().map(|(n, &v)| (v, n as u32)));
+            changes.push(Optimization {
+                pass: "quad_read_loops",
+                block: head,
+                instruction: None,
+                value: None,
+                reason: format!(
+                    "preserve {} ordered texture checks with one rejection vote per iteration",
+                    sites.len()
+                ),
+            });
+        }
+        out
+    }
+
+    pub(in crate::native_dxil) fn contains(&self, block: usize) -> bool {
+        self.members.contains(&block)
+    }
+
+    pub(in crate::native_dxil) fn rank(&self, id: Id) -> Option<u32> {
+        self.ranks.get(&id).copied()
+    }
+}
+
+pub(super) fn write(
+    out: &mut String,
+    ir: &Shader,
+    blocks: &[String],
+    joins: &[Option<usize>],
+    loops: &cfg::Loops,
+    head: usize,
+) -> Result<()> {
+    let body = step(ir, blocks, joins, loops, head)
+        .ok_or_else(|| invalid("inconsistent quad read loop"))?;
+    let g = ir
+        .graphics
+        .as_ref()
+        .ok_or_else(|| invalid("quad read loop outside graphics"))?;
+    indented(out, &format!("while (quad_any(block_id == {head}u)) {{"), 1);
+    indented(out, "uint pf_order = ~0u, pf_failed = 0u;", 2);
+    indented(out, &format!("if (block_id == {head}u) {{"), 2);
+    indented(out, "do {", 3);
+    indented(out, &body, 4);
+    indented(out, "} while (false);", 3);
+    indented(out, "}", 2);
+    // Retain parked lanes for every vote. Only the exceptional path
+    // reduces the first source site and breaks ties by lowest lane.
+    indented(out, "if (quad_any(pf_order != ~0u)) {", 2);
+    indented(out, "uint first = quad_min(pf_order);", 3);
+    indented(
+        out,
+        "ushort bad = ushort(ctz(uint(ushort(quad_ballot(pf_order == first))) & 15u));",
+        3,
+    );
+    indented(
+        out,
+        "pf_indexed_fault(pf_textures, quad_broadcast(pf_failed, bad));",
+        3,
+    );
+    indented(out, g.rejected_pixel(), 3);
+    indented(out, "}", 2);
+    indented(out, "}", 1);
+    Ok(())
+}

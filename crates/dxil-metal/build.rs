@@ -106,6 +106,9 @@ fn main() {
     if cfg!(feature = "experimental-grouped-texture-loads") {
         key.bytes(b"experimental-grouped-texture-loads");
     }
+    if cfg!(feature = "experimental-quad-read-loops") {
+        key.bytes(b"experimental-quad-read-loops");
+    }
     if cfg!(feature = "experimental-fragment-tail") {
         key.bytes(b"experimental-fragment-tail");
     }

@@ -6,6 +6,9 @@ const MS: &[u8] = include_bytes!("../fixtures/indexed_draw.ms.dxil");
 const PS: &[u8] = include_bytes!("../fixtures/indexed_draw.ps.dxil");
 const GRADIENTS: &[u8] = include_bytes!("../fixtures/indexed_draw.gradients.dxil");
 const FILTERED: &[u8] = include_bytes!("../fixtures/indexed_draw.filtered.dxil");
+const ITERATION: &[u8] = include_bytes!("../fixtures/indexed_draw.iteration.dxil");
+const ROOTED: &[u8] = include_bytes!("../fixtures/indexed_draw.rooted.dxil");
+const CLIPPED: &[u8] = include_bytes!("../fixtures/indexed_draw.clipped.dxil");
 const DEPENDENT: &[u8] = include_bytes!("../fixtures/indexed_draw.dependent.dxil");
 const EDGES: &[u8] = include_bytes!("../fixtures/indexed_draw.edges.dxil");
 const REPEATED: &[u8] = include_bytes!("../fixtures/indexed_draw.repeated.dxil");
@@ -13,13 +16,17 @@ const INDEPENDENT: &[u8] = include_bytes!("../fixtures/indexed_draw.independent.
 const TAIL: &[u8] = include_bytes!("../fixtures/indexed_draw.tail.dxil");
 
 fn layout() -> std::sync::Arc<RootSignature> {
+    layout_with_srv(Param::DescriptorTable(vec![range(Class::Srv, 0, 1, 0)]))
+}
+
+fn layout_with_srv(srv: Param) -> std::sync::Arc<RootSignature> {
     root(vec![
         Param::Constants {
             shader_register: 0,
             register_space: 0,
             num_32bit_values: 4,
         },
-        Param::DescriptorTable(vec![range(Class::Srv, 0, 1, 0)]),
+        srv,
         Param::DescriptorTable(vec![DescriptorRange {
             register_space: 2,
             ..range(Class::Srv, 0, 65, 2)
@@ -119,6 +126,90 @@ fn checked_slots_cover_only_the_same_uninterrupted_handle() {
         )
         .unwrap();
         assert!(t.optimizations.is_empty());
+    }
+}
+
+#[test]
+fn a_lengthless_root_srv_keeps_the_original_vote_positions() {
+    let table = layout();
+    let pointer = layout_with_srv(Param::Descriptor(
+        RootDescriptorKind::Srv,
+        RootDescriptor {
+            shader_register: 0,
+            register_space: 0,
+            flags: 0,
+        },
+    ));
+    let opts = CompileOptions::default();
+    let passes = Passes {
+        quad_read_loops: true,
+        ..Passes::NONE
+    };
+    let bounded =
+        translate_with_passes(&CompileRequest::new(ROOTED, Some(&table), &opts), passes).unwrap();
+    assert!(bounded.msl.contains("quad_min(pf_order)"));
+    let req = CompileRequest::new(ROOTED, Some(&pointer), &opts);
+    let ordinary = translate_with_passes(&req, Passes::NONE).unwrap();
+    let guarded = translate_with_passes(&req, passes).unwrap();
+    assert_eq!(ordinary.msl, guarded.msl);
+    assert_eq!(guarded.msl.matches("if (quad_any(denied))").count(), 2);
+}
+
+#[test]
+fn quad_loop_batches_only_read_only_iterations_before_a_derivative() {
+    let rs = layout();
+    let opts = CompileOptions::default();
+    for base in [Passes::NONE, Passes::default()] {
+        let lower = |bytes: &[u8], quad_read_loops| {
+            translate_with_passes(
+                &CompileRequest::new(bytes, Some(&rs), &opts),
+                Passes {
+                    quad_read_loops,
+                    ..base
+                },
+            )
+            .unwrap()
+        };
+        let before = lower(ITERATION, false);
+        let after = lower(ITERATION, true);
+        assert_eq!(before.access, after.access);
+        assert_eq!(before.fragment_gradients, after.fragment_gradients);
+        assert_eq!(before.msl.matches("if (quad_any(denied))").count(), 2);
+        assert!(!after.msl.contains("if (quad_any(denied))"));
+        assert_eq!(
+            after.msl.matches("if (quad_any(pf_order != ~0u))").count(),
+            1
+        );
+        assert_eq!(after.msl.matches("pf_failed = v").count(), 2);
+        assert_eq!(after.msl.matches("while (quad_any(block_id").count(), 1);
+        for op in [
+            "pf_indexed_slot(pf_textures,",
+            "!is_null_texture(",
+            ".read(",
+            "dfdx(",
+        ] {
+            assert_eq!(before.msl.matches(op).count(), 2, "{op}");
+            assert_eq!(after.msl.matches(op).count(), 2, "{op}");
+        }
+        let m = &after.msl;
+        assert!(m.find("pf_order = 0u;").unwrap() < m.find(".read(").unwrap());
+        assert!(m.find("pf_order = 1u;").unwrap() < m.rfind(".read(").unwrap());
+        assert!(m.rfind(".read(").unwrap() < m.find("quad_min(pf_order)").unwrap());
+        assert!(m.find("quad_min(pf_order)").unwrap() < m.find("dfdx(").unwrap());
+        assert_eq!(
+            after
+                .optimizations
+                .iter()
+                .filter(|op| op.pass == "quad_read_loops")
+                .count(),
+            1
+        );
+        for bytes in [CLIPPED, TAIL, INDEPENDENT, EDGES] {
+            let plain = lower(bytes, false);
+            let unchanged = lower(bytes, true);
+            assert_eq!(plain.msl, unchanged.msl);
+            assert!(!unchanged.msl.contains("quad_min(pf_order)"));
+        }
     }
 }
 
@@ -395,6 +486,9 @@ fn offline_indexed_draw_libraries() {
             REPEATED,
             EDGES,
             DEPENDENT,
+            ITERATION,
+            CLIPPED,
+            ROOTED,
             FILTERED,
             INDEPENDENT,
         ] {
