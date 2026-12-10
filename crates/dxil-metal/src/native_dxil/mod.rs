@@ -452,8 +452,21 @@ fn compile(
         passes,
         &mut optimizations,
     );
-    let (msl, fragment_gradients) =
+    let visibility = if passes.fragment_visibility
+        && stage == ShaderStage::Fragment
+        && !ordered_routing
+        && !opts.geometry_tessellation_emulation
+    {
+        indexed::draw::visibility::derive(&ir, &plan, function_name, &mut optimizations)
+    } else {
+        None
+    };
+    plan.fragment_visibility = visibility.is_some();
+    let (mut msl, fragment_gradients) =
         emit::source_with_gradients(&ir, &plan, function_name, ordered_routing)?;
+    if let Some(kernel) = visibility {
+        msl.push_str(&kernel);
+    }
     Ok(Translation {
         msl,
         group_refinements: plan.memory.refinements(&ir),

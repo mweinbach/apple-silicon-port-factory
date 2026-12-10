@@ -1,5 +1,7 @@
 use super::*;
 
+mod visibility;
+
 const VS: &[u8] = include_bytes!("../fixtures/indexed_draw.checked.dxil");
 const UNSTABLE: &[u8] = include_bytes!("../fixtures/indexed_draw.unstable.dxil");
 const MS: &[u8] = include_bytes!("../fixtures/indexed_draw.ms.dxil");

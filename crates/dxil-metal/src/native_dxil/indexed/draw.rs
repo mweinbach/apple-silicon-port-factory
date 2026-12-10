@@ -11,6 +11,7 @@ use std::fmt::Write;
 mod levels;
 mod pages;
 mod vertex;
+pub mod visibility;
 
 pub(in crate::native_dxil) use levels::LevelRuns;
 pub(in crate::native_dxil) use pages::PageRuns;

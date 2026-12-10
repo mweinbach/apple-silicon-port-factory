@@ -72,7 +72,7 @@ impl ConstantSrvs {
         out
     }
 
-    pub(super) fn contains(&self, id: Id) -> bool {
+    pub(in crate::native_dxil) fn contains(&self, id: Id) -> bool {
         self.sites.contains(&id)
     }
 

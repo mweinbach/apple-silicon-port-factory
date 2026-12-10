@@ -206,6 +206,12 @@ vertex PFOutput pf_vertex_main({args}) {{
         if self.vertex && plan.indexed_draw().is_some() {
             return self.checked_vertex(s, ir, plan, entry, &args.join(", "));
         }
+        if plan.fragment_visibility {
+            if !has_outputs || !self.can_cull_quads() {
+                return Err(unsupported("invalid visibility check interface"));
+            }
+            super::super::indexed::draw::visibility::declare(s);
+        }
         if self.early_depth {
             s.push_str("[[early_fragment_tests]]\n");
         }
@@ -222,6 +228,11 @@ vertex PFOutput pf_vertex_main({args}) {{
             s.push_str("  uint pf_primitive = pf_local_primitive + pf_in.primitive_base;\n");
         }
         super::super::indexed::draw::prologue(s, plan)?;
+        if plan.fragment_visibility {
+            s.push_str(
+                "  if (pf_hidden_quad(pf_textures, pf_position)) { discard_fragment(); return {}; }\n",
+            );
+        }
         let exit = if !has_outputs {
             "return;"
         } else {

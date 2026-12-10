@@ -57,6 +57,8 @@ pub struct Passes {
     pub share_texture_base: bool,
     /// Select a valid page address before loading sparse texture metadata.
     pub predicated_pages: bool,
+    /// Check a finite indexed selector domain before rejecting hidden quads.
+    pub fragment_visibility: bool,
     /// Share directory masks across aligned texture selections in one lane.
     pub share_pages: bool,
     /// Check aligned straight-line page members together after all derivatives.
@@ -130,6 +132,7 @@ impl Passes {
         constant_srvs: false,
         share_texture_base: false,
         predicated_pages: false,
+        fragment_visibility: false,
         share_pages: false,
         group_page_slots: false,
         channel_vectors: false,
@@ -183,6 +186,7 @@ impl Default for Passes {
             constant_srvs: cfg!(feature = "experimental-constant-srvs"),
             share_texture_base: cfg!(feature = "experimental-shared-texture-base"),
             predicated_pages: cfg!(feature = "experimental-predicated-pages"),
+            fragment_visibility: cfg!(feature = "experimental-fragment-visibility"),
             share_pages: cfg!(feature = "experimental-shared-pages"),
             group_page_slots: cfg!(feature = "experimental-page-groups"),
             channel_vectors: cfg!(feature = "experimental-channel-vectors"),

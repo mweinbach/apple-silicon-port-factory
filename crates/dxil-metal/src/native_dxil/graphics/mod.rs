@@ -122,6 +122,24 @@ pub(super) fn uses_derivatives(ir: &Shader) -> bool {
 }
 
 impl Interface {
+    pub(super) fn can_cull_quads(&self) -> bool {
+        !self.vertex
+            && !self.early_depth
+            && self.linked.is_some_and(|outputs| {
+                !outputs.coverage
+                    && outputs.depth == crate::FragmentDepth::None
+                    && outputs.colors.iter().flatten().any(|t| t.mask != 0)
+            })
+            && self.inputs.iter().any(|f| f.semantic == Semantic::Position)
+            && self.inputs.iter().all(|f| {
+                matches!(
+                    f.semantic,
+                    Semantic::Position | Semantic::Varying | Semantic::FrontFace | Semantic::PrimitiveId
+                )
+            })
+            && self.outputs.iter().all(|f| f.semantic == Semantic::Target)
+    }
+
     pub(super) fn flat_input(&self, ir: &Shader, i: &Inst) -> bool {
         self.is_pixel(ir)
             && self
