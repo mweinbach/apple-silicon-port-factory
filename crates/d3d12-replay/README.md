@@ -6,6 +6,44 @@ It compares every byte of every bound resource against the result of the
 original runtime dispatch. Each run restores the captured inputs, including
 previous UAV contents.
 
+## Compare standalone libraries
+
+Check both app signatures first. Use the same recorded request manifest
+and target for both builds. Set `replay` to the kit's `bin/d3d12-replay`.
+
+```sh
+old="$old_app/Contents/Resources/ShaderCache"
+new="$new_app/Contents/Resources/ShaderCache"
+"$replay" --standalone-keys "$old" > before.json
+"$replay" --standalone-keys "$new" > after.json
+"$replay" --compare-standalone "$old" "$new" > changes.json
+```
+
+Both commands verify the complete sealed inventory. They do not activate
+playback, create a GPU device or compile shaders. The default target is
+macOS. Append `--target ios` or `--target ios-simulator` for a matching
+mobile cache. An older inventory without a standalone manifest cannot
+answer this question.
+
+`requests` maps every recorded identifier to its input, expected stage and
+library key. `libraries` also includes generated and linked-only entries.
+The comparison follows the recorded identifiers, so a namespace change
+alone increments `rekeyed_requests` without counting a changed library.
+Two requests can resolve to the same library pair. A pair with changed
+code marks both requests and counts once in `changed_library_pairs`.
+
+The comparison identifies changes to the producer, stage, function name,
+reflection, typed bindings, Metal library or entry format. The full entry
+hash includes the key. At a fixed key an unexplained entry hash change is
+reported as `entry_encoding`. Keys and hashes are 32-digit hexadecimal
+strings. These diagnostic hashes do not authenticate packages.
+
+The comparison writes a report and returns nonzero for a difference.
+An invalid inventory, changed manifest or incompatible target fails
+without a comparison. A match covers the referenced standalone
+libraries only. Check linked stages, device pipelines and rendered
+output separately.
+
 ## Explain device pipeline counts
 
 The sealed cache records distinct portable recipes. One recipe can require

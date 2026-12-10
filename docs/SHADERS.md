@@ -135,6 +135,48 @@ above that limit cannot make background hydration more aggressive.
 Zero or an unset variable keeps automatic sizing. An explicit foreground
 `--jobs` setting takes precedence for that command.
 
+### Test grouped threadgroup transfers
+
+The DXIL compute pass `experimental-shared-vectors` is off by default.
+It can emit a single Metal `uint4` access for four ordered, aligned words
+of threadgroup memory. The pass preserves wrapping byte offsets and the
+original bounds check. It drops address calculations only after checking
+all remaining uses. A partial record, a possible scalar alias, an atomic
+access or an intervening synchronization prevents grouping that array.
+The pass does not require fast math.
+
+```sh
+cargo test --locked -p dxil-metal --lib --features experimental-shared-vectors \
+  --target aarch64-apple-darwin -- shared_vectors --test-threads=1
+cargo test --locked -p dxil-metal --lib --features experimental-shared-vectors \
+  --target aarch64-apple-darwin -- shared_vectors --ignored --test-threads=1
+```
+
+The second command needs a physical GPU and the reference converter.
+Both the native and reference kernels exchange words between lanes and
+check the output and guard region against a CPU calculation. Repeat with
+the feature disabled. For a workload comparison, build each variant into
+a fresh destination and confirm that their compiler namespaces differ.
+Use the original dispatch inputs for correctness, then run the
+[measurement procedure](../crates/d3d12-replay/MEASUREMENT.md). Compiling
+additional entry points does not establish output parity.
+
+### Verify standalone requests that share an input
+
+A sealed package can contain many requests that use one original shader
+with different root signatures. During the request pass the verifier
+keeps one input at a time. It uses the checked content hash, conversion
+flags and parsed Direct3D header for that input. Every alias still has to
+match its own request, stage and typed binding contract. The inventory
+walk rechecks the raw hashes of the records, inputs and serialized root
+signatures, including files whose canonical request hashes differ from
+their stored representation. It refuses files that change between reads.
+
+The [offline comparison](../crates/d3d12-replay/README.md#compare-standalone-libraries)
+uses the same verification pass to explain differences between compiler
+versions. It builds request and library maps only when requested. Keep
+standalone coverage, linked recipes and physical pipeline hits separate.
+
 ### Retire an archive only when its replacement is complete
 
 The `M4IX` v2 sidecar covers the archive length, typed pipeline keys and
