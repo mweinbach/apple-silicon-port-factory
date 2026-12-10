@@ -1,5 +1,42 @@
 use super::*;
 
+pub(super) const COMPARE: &[u8] = include_bytes!("../fixtures/compare_order.dxil");
+
+#[test]
+fn complement_only_the_four_unordered_inequalities() {
+    let rs = waves::two_buffers(RootDescriptorKind::Srv);
+    let opts = CompileOptions::default();
+    for base in [Passes::NONE, Passes::default()] {
+        let lower = |code: &[u8], complement_comparisons| {
+            translate_with_passes(
+                &CompileRequest::new(code, Some(&rs), &opts),
+                Passes {
+                    complement_comparisons,
+                    ..base
+                },
+            )
+            .unwrap()
+        };
+        let a = lower(COMPARE, false);
+        let mut b = lower(COMPARE, true);
+        assert_eq!(a.msl.matches(" = ((isnan(").count(), 4);
+        assert_eq!(b.msl.matches(" = ((isnan(").count(), 0);
+        let tests: Vec<_> = b.msl.lines().filter(|l| l.contains(" = !(")).collect();
+        assert_eq!(tests.len(), 4);
+        for op in [" <= ", " < ", " >= ", " > "] {
+            assert_eq!(tests.iter().filter(|l| l.contains(op)).count(), 1);
+        }
+        let pass = "complement_comparisons";
+        assert_eq!(b.optimizations.iter().filter(|o| o.pass == pass).count(), 4);
+        b.optimizations.retain(|o| o.pass != pass);
+        b.msl.clone_from(&a.msl);
+        assert_eq!(a, b);
+        for code in [SAT, PRECISE, CLAMPS] {
+            assert_eq!(lower(code, true), lower(code, false));
+        }
+    }
+}
+
 pub(super) const CLAMPS: &[u8] = include_bytes!("../fixtures/ordered_clamps.dxil");
 
 pub(super) const SAT: &[u8] = include_bytes!("../fixtures/saturate.dxil");

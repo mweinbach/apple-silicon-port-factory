@@ -21,6 +21,8 @@ pub struct Passes {
     pub native_saturate: bool,
     /// Use an ordered zero guard and one upper bound for precise saturation.
     pub ordered_saturate: bool,
+    /// Lower unordered inequalities as the complement of a single ordered test.
+    pub complement_comparisons: bool,
     /// Widen finite legacy half operands in hardware on compute stages.
     pub half_widen: bool,
     pub prune_control_flow: bool,
@@ -132,6 +134,7 @@ impl Passes {
         scalar_identities: false,
         native_saturate: false,
         ordered_saturate: false,
+        complement_comparisons: false,
         half_widen: false,
         prune_control_flow: false,
         shared_pixel_outputs: false,
@@ -195,6 +198,7 @@ impl Default for Passes {
             scalar_identities: cfg!(feature = "experimental-scalar-identities"),
             native_saturate: cfg!(feature = "experimental-native-saturate"),
             ordered_saturate: cfg!(feature = "experimental-ordered-saturate"),
+            complement_comparisons: cfg!(feature = "experimental-complement-comparisons"),
             half_widen: cfg!(feature = "experimental-half-widen"),
             prune_control_flow: true,
             shared_pixel_outputs: cfg!(feature = "experimental-shared-pixel-outputs"),
@@ -388,6 +392,24 @@ pub(super) fn run_with(
                     "fuse_mad",
                     i,
                     "contract a non-precise binary32 multiply-add",
+                ));
+            }
+        }
+    }
+    if passes.complement_comparisons {
+        for i in ir.blocks.iter().flat_map(|b| &b.code) {
+            if matches!(
+                i.op,
+                Op::Compare {
+                    predicate: 10..=13,
+                    ..
+                }
+            ) {
+                plan.complement_comparisons = true;
+                changes.push(Optimization::inst(
+                    "complement_comparisons",
+                    i,
+                    "use an ordered comparison with inverted sense, including for NaN",
                 ));
             }
         }

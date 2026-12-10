@@ -740,6 +740,17 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
             predicate: p @ 32..=41,
             ..
         } if a[0] == a[1] => matches!(p, 32 | 35 | 37 | 39 | 41).to_string(),
+        // MSL relational operators return false for either NaN operand.
+        // Inverting the opposite ordered relation gives exactly the DXIL
+        // unordered result without two explicit classifications. Equality
+        // and the ordered/unordered predicates have different truth tables.
+        Op::Compare {
+            predicate: p @ 10..=13,
+            ..
+        } if plan.complement_comparisons => {
+            let opposite = ["<=", "<", ">=", ">"][(p - 10) as usize];
+            format!("!({} {opposite} {})", v(0)?, v(1)?)
+        }
         Op::Compare { predicate, .. } => compare(predicate, &v(0)?, &v(1)?),
         Op::Select => format!("({} ? {} : {})", v(0)?, v(1)?, v(2)?),
         Op::Binary { code, .. } => match i.result.and_then(|id| plan.fusions.get(&id)) {

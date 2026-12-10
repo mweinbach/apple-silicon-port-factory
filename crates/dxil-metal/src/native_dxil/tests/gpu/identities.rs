@@ -1,6 +1,111 @@
 use super::super::identities::{PRECISE, SAT};
 use super::*;
 
+// Compare encodings directly so host floating-point modes cannot change
+// the answer. A NaN has no ordered key. Both signs of zero and inputs
+// flushed to zero by the D3D comparison have one key.
+fn ordered_key(bits: u32) -> Option<u32> {
+    match bits & 0x7fff_ffff {
+        0..=0x007f_ffff => Some(0x8000_0000),
+        0x7f80_0001.. => None,
+        _ if bits >> 31 != 0 => Some(!bits),
+        _ => Some(bits | 0x8000_0000),
+    }
+}
+
+fn compare_pairs(reference: bool) {
+    use super::super::identities::COMPARE;
+    use std::cmp::Ordering::*;
+    let g = Gpu::new();
+    let rs = super::super::waves::two_buffers(RootDescriptorKind::Srv);
+    let opts = CompileOptions::default();
+    let req = CompileRequest::new(COMPARE, Some(&rs), &opts);
+    let mut words = Vec::new();
+    for sign in [0, 0x8000_0000] {
+        for magnitude in [
+            0,
+            1,
+            0x0040_0000,
+            0x007f_ffff,
+            0x0080_0000,
+            0x0080_0001,
+            0x3eff_ffff,
+            0x3f00_0000,
+            0x3f7f_ffff,
+            0x3f80_0000,
+            0x3f80_0001,
+            0x7f7f_ffff,
+            0x7f80_0000,
+            0x7f80_0001,
+            0x7fbf_ffff,
+            0x7fc0_0000,
+            0x7fc1_2345,
+            0x7fff_ffff,
+        ] {
+            words.push(magnitude | sign);
+        }
+    }
+    let mut data = Vec::new();
+    let mut expected = Vec::new();
+    for &x in &words {
+        for &y in &words {
+            data.extend([x, y, 0, 0]);
+            let order = ordered_key(x).zip(ordered_key(y)).map(|(a, b)| a.cmp(&b));
+            expected.extend(match order {
+                None => [1, 1, 1, 1],
+                Some(Less) => [0, 0, 1, 1],
+                Some(Equal) => [0, 1, 0, 1],
+                Some(Greater) => [1, 1, 0, 0],
+            });
+        }
+    }
+    let verify = |k: &Kernel| {
+        let actual = super::waves::dispatch(
+            &g,
+            k,
+            &rs,
+            &data,
+            data.len(),
+            [(data.len() / 4).try_into().unwrap(), 1, 1],
+        );
+        assert_eq!(actual.len(), expected.len());
+        for ((input, row), want) in data
+            .chunks_exact(4)
+            .zip(actual.chunks_exact(4))
+            .zip(expected.chunks_exact(4))
+        {
+            assert_eq!(row, want, "x={:08x}, y={:08x}", input[0], input[1]);
+        }
+    };
+    if reference {
+        verify(&g.reference(&req));
+    } else {
+        for complement_comparisons in [false, true] {
+            let t = translate_with_passes(
+                &req,
+                Passes {
+                    complement_comparisons,
+                    ..Passes::default()
+                },
+            )
+            .unwrap();
+            verify(&g.native(&t));
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires physical Metal 4 and the Metal compiler"]
+fn unordered_inequalities() {
+    compare_pairs(false)
+}
+
+#[test]
+#[ignore = "requires physical Metal 4 and the reference converter"]
+fn reference_unordered_inequalities() {
+    compare_pairs(true)
+}
+
 fn run(reference: bool) {
     let g = Gpu::new();
     let rs = super::super::waves::two_buffers(RootDescriptorKind::Srv);
