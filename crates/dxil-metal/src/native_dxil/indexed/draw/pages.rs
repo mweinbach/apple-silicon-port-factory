@@ -151,6 +151,10 @@ impl PageRuns {
         out
     }
 
+    pub(in crate::native_dxil) fn participates(&self, id: Id) -> bool {
+        self.sites.contains_key(&id)
+    }
+
     pub(in crate::native_dxil) fn grouped(&self) -> bool {
         !self.groups.steps.is_empty()
     }

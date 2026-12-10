@@ -628,6 +628,7 @@ pub(super) struct Plan {
     pub shared_texture_base: bool,
     pub predicated_pages: bool,
     pub page_runs: super::indexed::draw::PageRuns,
+    pub level_runs: super::indexed::draw::LevelRuns,
     pub mip_extents: BTreeMap<super::ir::Id, super::ir::Id>,
     locations: BTreeMap<u32, ResourceLocation>,
 }
@@ -684,6 +685,7 @@ impl Plan {
             shared_texture_base: false,
             predicated_pages: false,
             page_runs: Default::default(),
+            level_runs: Default::default(),
             mip_extents: Default::default(),
             locations: BTreeMap::new(),
         };

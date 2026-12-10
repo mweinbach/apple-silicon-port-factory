@@ -43,6 +43,14 @@ const EDGES: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.edges.dxil");
 const EXTENTS: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.extents.dxil");
+const WRAP: &[u8] =
+    include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.wrap.dxil");
+const STRIDE: &[u8] =
+    include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.stride.dxil");
+const SECOND_SITE: &[u8] =
+    include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.secondsite.dxil");
+const RESTART: &[u8] =
+    include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.restart.dxil");
 const CHANNELS: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.channels.dxil");
 const DRIFTING: &[u8] =
@@ -565,6 +573,7 @@ pub(super) fn run(q: &Queue) {
     page_groups(q);
     mixed_page_group(q);
     channel_vectors(q);
+    repeat_levels(q);
     mip_extents(q);
     joined_reads(q);
     dependent_reads(q);
@@ -1228,6 +1237,37 @@ fn mip_extents(q: &Queue) {
             None,
             Some("texture SRV t33"),
         );
+    }
+}
+
+fn repeat_levels(q: &Queue) {
+    let jobs = [7, 7];
+    // t31 and t33 contain 11,22. t32 contains 33,44. Evaluate
+    // both sides of a directory boundary and the leading partial run.
+    for (code, left, right, count) in [
+        (WRAP, 77., 132., 5.),
+        (STRIDE, 55., 88., 3.),
+        (SECOND_SITE, 176., 231., 10.),
+        (RESTART, 198., 198., 9.),
+    ] {
+        let f = Draw::with(q, VS, code);
+        f.sampler();
+        f.write(TILE + 32, Some(&f.b), mip(1));
+        f.write(TILE + 33, Some(&f.a), mip(1));
+        let (mode, side) = if code == RESTART { (3, 3) } else { (5, 4) };
+        for mesh in [false, true] {
+            f.submit(q, f.direct(mesh, 4, [0, 31, mode, side]), jobs, None, None);
+            let [a, b] = [left, right].map(|r| [r, 0., 0., count]);
+            f.expect([a, a, b, b]);
+            if code == WRAP {
+                // 31 + (UINT_MAX >> 2) must fault on the second iteration.
+                f.submit(q,f.direct(mesh,4,[0,31,2,0]),jobs,None,
+                    Some("texture SRV t1073741854 space 1, outside the checked range starting at t0 (65 entries)"));
+                f.submit(q, f.direct(mesh, 4, [0, 31, 1, 0]), jobs, None, None);
+                let [a, b] = [11., 22.].map(|r| [r, 0., 0., 1.]);
+                f.expect([a, a, b, b]);
+            }
+        }
     }
 }
 

@@ -568,6 +568,9 @@ fn plan_emission(
             optimize::share_levels(ir, plan, optimizations);
         }
     }
+    if stage == ShaderStage::Fragment && ordinary_draw && passes.repeat_levels {
+        plan.level_runs = indexed::draw::LevelRuns::derive(ir, plan, optimizations);
+    }
 }
 
 fn compute_guards(ir: &ir::Shader, plan: &mut bindings::Plan) {

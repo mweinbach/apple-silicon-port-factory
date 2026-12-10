@@ -112,6 +112,9 @@ fn main() {
     if cfg!(feature = "experimental-shared-texture-base") {
         key.bytes(b"experimental-shared-texture-base");
     }
+    if cfg!(feature = "experimental-repeat-levels") {
+        key.bytes(b"experimental-repeat-levels");
+    }
     if cfg!(feature = "experimental-channel-vectors") {
         key.bytes(b"experimental-channel-vectors");
     }

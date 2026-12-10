@@ -195,6 +195,15 @@ checked slot from a dominating group within the same page run. Other
 requests on that path keep their own checks. A shared fault routine
 arbitrates the first report with the same atomics.
 
+The opt-in `experimental-repeat-levels` pass recognizes an indexed
+SampleLevel in a read-only fragment loop header. A zero-based induction
+variable increments by one, and the texture register is a fixed base plus
+a descending unsigned ordinal shifted right by 1 to 4 bits. Each lane
+checks and samples on entry and on every change of quotient, including
+wraparound. Only a single user of the descriptor row with invariant
+coordinates, sampler and LOD is eligible. Shared page state, helper-lane
+votes and gradient sites stay on their original paths.
+
 The opt-in `experimental-channel-vectors` pass recognizes a private
 four-float array initialized from the four components of one SampleLevel
 result. A single load masked to lanes 0 through 3 can read the original

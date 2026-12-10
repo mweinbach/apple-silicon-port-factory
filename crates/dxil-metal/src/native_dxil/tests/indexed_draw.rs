@@ -20,6 +20,10 @@ const EDGES: &[u8] = include_bytes!("../fixtures/indexed_draw.edges.dxil");
 const EXTENTS: &[u8] = include_bytes!("../fixtures/indexed_draw.extents.dxil");
 const SEPARATE: &[u8] = include_bytes!("../fixtures/indexed_draw.separate.dxil");
 const PARTIAL: &[u8] = include_bytes!("../fixtures/indexed_draw.partial.dxil");
+const WRAP: &[u8] = include_bytes!("../fixtures/indexed_draw.wrap.dxil");
+const STRIDE: &[u8] = include_bytes!("../fixtures/indexed_draw.stride.dxil");
+const SECOND_SITE: &[u8] = include_bytes!("../fixtures/indexed_draw.secondsite.dxil");
+const RESTART: &[u8] = include_bytes!("../fixtures/indexed_draw.restart.dxil");
 const CHANNELS: &[u8] = include_bytes!("../fixtures/indexed_draw.channels.dxil");
 const DRIFTING: &[u8] = include_bytes!("../fixtures/indexed_draw.drifting.dxil");
 const REPLACE_ONE: &[u8] = include_bytes!("../fixtures/indexed_draw.replaceone.dxil");
@@ -203,6 +207,48 @@ fn texture_lookup(t: &Translation) -> &'static str {
     } else {
         assert!(!t.msl.contains(by_page));
         by_directory
+    }
+}
+
+#[test]
+fn reuse_only_a_single_invariant_level_at_the_loop_header() {
+    let rs = layout();
+    let opts = CompileOptions::default();
+    for base in [Passes::NONE, Passes::default()] {
+        let lower = |blob: &[u8], repeat_levels| {
+            translate_with_passes(
+                &CompileRequest::new(blob, Some(&rs), &opts),
+                Passes {
+                    repeat_levels,
+                    ..base
+                },
+            )
+            .unwrap()
+        };
+        for blob in [WRAP, CHANNELS, RESTART] {
+            let a = lower(blob, false);
+            let mut b = lower(blob, true);
+            assert_eq!(b.msl.matches("// new sample run").count(), 1);
+            assert!(b.msl.contains("& 3u) == 3u"));
+            assert_eq!(
+                b.optimizations
+                    .iter()
+                    .filter(|o| o.pass == "repeat_levels")
+                    .count(),
+                1
+            );
+            for expr in ["pf_indexed_fault(", "is_null_texture(t.tex)", ".sample("] {
+                let n = a.msl.matches(expr).count();
+                assert!(n != 0);
+                assert_eq!(b.msl.matches(expr).count(), n);
+            }
+            b.msl = a.msl.clone();
+            b.optimizations.retain(|o| o.pass != "repeat_levels");
+            assert_eq!(b, a);
+        }
+        for blob in [DRIFTING, STRIDE, SECOND_SITE, LEVELS] {
+            assert_eq!(lower(blob, false), lower(blob, true));
+        }
     }
 }
 
@@ -1452,6 +1498,10 @@ fn offline_indexed_draw_libraries() {
             CHANNELS,
             DRIFTING,
             REPLACE_ONE,
+            WRAP,
+            STRIDE,
+            SECOND_SITE,
+            RESTART,
             EXTENTS,
             SEPARATE,
             PARTIAL,

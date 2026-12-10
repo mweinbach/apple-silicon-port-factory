@@ -417,6 +417,9 @@ pub(super) fn body_with(
                     continue;
                 }
             }
+            if plan.level_runs.emit(&mut text, ir, plan, i).map_err(|e| e.at(i.loc))? {
+                continue;
+            }
             if let Some(rank) = i.result.and_then(|id| plan.quad_read_loops.rank(id)) {
                 let row = super::indexed::selection(plan, i)
                     .ok_or_else(|| invalid("missing quad loop texture selection"))?;

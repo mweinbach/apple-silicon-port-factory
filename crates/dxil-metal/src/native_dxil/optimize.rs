@@ -55,6 +55,8 @@ pub struct Passes {
     pub group_page_slots: bool,
     /// Keep a bounded selection from one sampled color in its source vector.
     pub channel_vectors: bool,
+    /// Reuse one invariant sample per descending run of a descriptor index.
+    pub repeat_levels: bool,
     /// Reuse a dominating level-zero view query for later mip dimensions.
     pub mip_extents: bool,
     /// Guard exceptional scalar operands with selects before evaluating them.
@@ -119,6 +121,7 @@ impl Passes {
         share_pages: false,
         group_page_slots: false,
         channel_vectors: false,
+        repeat_levels: false,
         mip_extents: false,
         predicated_scalars: false,
         reuse_texture_slots: false,
@@ -167,6 +170,7 @@ impl Default for Passes {
             share_pages: cfg!(feature = "experimental-shared-pages"),
             group_page_slots: cfg!(feature = "experimental-page-groups"),
             channel_vectors: cfg!(feature = "experimental-channel-vectors"),
+            repeat_levels: cfg!(feature = "experimental-repeat-levels"),
             mip_extents: cfg!(feature = "experimental-mip-extents"),
             predicated_scalars: cfg!(feature = "experimental-predicated-scalars"),
             reuse_texture_slots: cfg!(feature = "experimental-indexed-reuse"),

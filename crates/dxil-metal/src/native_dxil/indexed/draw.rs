@@ -8,9 +8,11 @@ use crate::{
 };
 use std::fmt::Write;
 
+mod levels;
 mod pages;
 mod vertex;
 
+pub(in crate::native_dxil) use levels::LevelRuns;
 pub(in crate::native_dxil) use pages::PageRuns;
 
 pub(in crate::native_dxil) use vertex::emit as emit_vertex_check;
