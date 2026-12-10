@@ -400,6 +400,45 @@ still cost more on the GPU. See the
   An arbitrary pair of floating min and max operations need not have
   those semantics. The separate `experimental-native-saturate` switch
   takes precedence if both are selected.
+* `experimental-packed-taps` shares the packed 2D spatial filter for
+  compatible explicit and gradient mip requests. Shifted taps follow
+  their own address calculation.
+* `experimental-complement-comparisons` expresses an unordered
+  inequality as the negation of the opposite ordered relation.
+  [LLVM comparison predicates](https://llvm.org/docs/LangRef.html#fcmp-instruction)
+  define the unordered result when either operand is NaN.
+* `experimental-guarded-roots` selects the input of a square root
+  only when the alternate result is positive zero and the branch
+  has no other effects. Negative zero remains distinct.
+* `experimental-joined-arithmetic` shares the last scalar instruction
+  after an operand join. Its flags and operand order must agree.
+  `experimental-adjacent-tests` combines two pure tests on paths
+  with identical incoming results. `experimental-direct-phi-edges`
+  bypasses a single-predecessor empty jump and updates every affected
+  [phi](https://llvm.org/docs/LangRef.html#phi-instruction) together.
+* `experimental-linear-mip-pairs` computes one or two tap positions
+  once for neighboring linear mips over a full view range.
+  `experimental-guarded-endpoints` handles a proven first or last
+  explicit level after the null check. Both keep the general filter
+  when a clamp, format or sampler prevents the shortcut.
+* `experimental-directory-owner` selects a valid read-only record
+  for an untagged root before reading directory fields. It preserves
+  the original root, the nullable fault pointer and dense addressing.
+* `experimental-entry-words` reuses components from a constant,
+  fully covered entry-block [legacy buffer row](https://github.com/microsoft/DirectXShaderCompiler/blob/main/docs/DXIL.rst#cbufferloadlegacy).
+  Type, handle and row must match and writes and atomics disqualify
+  the shader. Per-word checks remain in the original load.
+* `experimental-shared-footprints` reuses the normalized line for
+  equal explicit 2D gradient operands in a block. Scaling requires
+  a square power-of-two view, a compatible two-tap filter and a
+  checked exponent range. Size, sampler, bias and null handling
+  remain per lookup.
+* `experimental-footprint-edges` carries that calculation to a successor
+  with exactly one incoming edge when the same immutable operands are
+  available. The original leader still executes first.
+* `experimental-outline-footprints` shares the builder body when at
+  least two distinct reusable plans are present. Samples retain their
+  own view checks and fallback paths.
 
 `experimental-fragment-visibility` also needs runtime support. A
 separate compute function validates a bounded set of possible texture

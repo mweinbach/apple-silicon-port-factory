@@ -74,6 +74,19 @@ executed work. AIR can still change during device pipeline compilation.
 | Read invariant directory fields under the same tag | 127 | 67 | 264 | 138 | 275 |
 | Skip closed zero-result regions for null views | 115 | 63 | 252 | 126 | 263 |
 | Apply scalar identities and ordered saturation | 115 | 63 | 252 | 126 | 263 |
+| Share the packed 2D tap calculation | 115 | 63 | 221 | 126 | 232 |
+| Complement ordered comparisons for unordered predicates | 115 | 63 | 221 | 126 | 232 |
+| Guard the input to a square root | 111 | 61 | 217 | 122 | 228 |
+| Move matching arithmetic to a join | 90 | 54 | 196 | 101 | 207 |
+| Reuse tap positions across linear mips | 90 | 54 | 206 | 101 | 217 |
+| Dispatch proven explicit mip endpoints | 90 | 54 | 211 | 101 | 222 |
+| Combine adjacent scalar tests | 88 | 52 | 209 | 98 | 219 |
+| Bypass empty jumps and repair phi edges | 86 | 51 | 207 | 96 | 217 |
+| Select a safe owner for the directory | 84 | 50 | 205 | 94 | 215 |
+| Retain words from the first constant row | 82 | 49 | 203 | 92 | 213 |
+| Reuse gradient axes within each block | 90 | 55 | 242 | 100 | 252 |
+| Carry the same axes across single-predecessor edges | 90 | 55 | 242 | 100 | 252 |
+| Share the builder between distinct gradient groups | 82 | 49 | 238 | 92 | 248 |
 
 The table counts `br` as in the initial report. Count `switch` separately.
 The 150-branch entry has four switches with two cases and a default each.
@@ -107,6 +120,85 @@ branches on average in the first recipe. Its contribution depends on the
 other passes. The revised reuse pass alone produced 1,164 branches, more
 than the old version alone. It improved the combination with the tail
 pass. Test the exact combination intended for playback.
+
+### Matching the first entry count
+
+The join rewrite removed 21 branches in this configuration. Each
+of seven pairs of paths ended with the same scalar operation on
+different inputs. The compiler now selects the operands at the join
+and emits that operation once. AIR contains seven fewer subtractions.
+The GPU compiler can still speculate independent arithmetic. Both
+versions have 14 divisions in the entry.
+
+The first entry reaches 82 without moving any further work into
+helpers in the last two steps. Selecting a valid directory owner
+also removes two branches from the complete module. Keeping words
+from the first constant row removes another two. The two shaders
+requested components of the same row nine and twelve times.
+Each now reads three words from that row. The first read already
+dominates every reuse. The independent bounds and null checks for
+those words remain in the generated code.
+
+In the version that stops at constant-row reuse, the first entry has 49
+conditional branches, 33 jumps, no switches and 342 phi nodes.
+The converter has 44 conditional branches, 38 jumps and 225 phis.
+Native has 131 outgoing edges and the converter has 126. The complete native
+module has 203 branches and four switches. The converter has 82 branches in the complete
+module. The second native entry still has five more branches than
+the converter. Profiling needs to include helpers, memory traffic,
+filtering and the point at which hidden fragments stop running.
+
+In the first shader, 11 explicit gradient samples use 21 of their 44
+color components. Five use only red, two use two components, and four
+use three. That does not make the other reads optional. A texture
+access can still select a hole, a null, a different mip or a packed
+format. Each original descriptor selection and sample must retain
+its own effect.
+
+### Comparing two entries with 82 branches
+
+A second version reuses gradient calculations. Two distinct gradient
+pairs serve ten explicit samples in the first recipe. Carrying the
+calculation along single-predecessor edges adds two consumers without
+executing a new operation on a skipped path. Each sample still checks
+its own view and sampler. A rectangular texture, a non-power-of-two
+dimension, a different filter or an unproved input range keeps the
+general path. Outlining just the repeated calculation removes eight
+entry branches and four module branches from this version.
+
+The two 82-branch entries have the same conditional count. The
+version with shared gradients has 238 branches in the complete module,
+35 more than the first version. It was faster on these captures.
+
+| Route | Signed starting build | 152 branches | 82 without gradient reuse | 90 with reuse across edges | 82 with the shared builder |
+|---|---:|---:|---:|---:|---:|
+| Forest | 48.637 ms | 11.232 ms | 9.854 ms | 8.262 ms | 8.276 ms |
+| Shore | 45.569 ms | 12.787 ms | 11.455 ms | 9.430 ms | 9.184 ms |
+
+These are single-draw GPU timings on private copies of five color
+attachments and depth. Each cell is the median across four draws,
+taking the median of the two signed repeats within each draw. Every
+listed result matched all six original native attachments byte for
+byte. The two versions with gradient reuse are close enough that
+these timings alone cannot establish a win for outlining.
+
+The device archives give a second view of the code size. The following
+lengths are bytes in the fragment object's `__TEXT,__text` section for
+`applegpu_g15d`. The entry span runs from its symbol to the next symbol
+or the section end. It may include padding. These counts do not
+measure executed instructions, spills or occupancy.
+
+| Version | Complete section | Fragment entry |
+|---|---:|---:|
+| Converter | 16,192 | 15,488 |
+| Native 152 | 95,972 | 45,284 |
+| Native 82 without gradient reuse | 77,672 | 41,768 |
+| Native 90 with reuse across edges | 87,130 | 48,794 |
+| Native 82 with the shared builder | 84,190 | 42,526 |
+
+Both routes yielded the same sizes for each version. The converter
+sizes come from separate converter replays. Its output stability and
+the comparison with native are discussed below.
 
 ## What actually ran
 
