@@ -193,7 +193,12 @@ pub(super) fn source_with_gradients(
     }
     super::ray_query::preamble(&mut s, ir);
     if plan.indexed_draw().is_some() {
-        super::indexed::declaration(&mut s, ir, plan.access.iter().any(|a| a.guarded_raw));
+        super::indexed::declaration(
+            &mut s,
+            ir,
+            plan.access.iter().any(|a| a.guarded_raw),
+            plan.page_runs.grouped(),
+        );
         if plan.predicated_pages {
             s.push_str(super::indexed::draw::PREDICATED_PAGES);
         }
@@ -217,7 +222,7 @@ pub(super) fn source_with_gradients(
         super::mip::declaration(&mut s, r)?;
         "pf_arguments"
     } else if let Some(first) = indexed {
-        super::indexed::declaration(&mut s, ir, first.guarded_raw);
+        super::indexed::declaration(&mut s, ir, first.guarded_raw, false);
         "pf_arguments"
     } else if !inactive.is_empty() {
         super::inactive::declaration(&mut s);

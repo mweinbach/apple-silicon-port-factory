@@ -302,7 +302,13 @@ fn mark(ir: &Shader, plan: &mut Plan, fragment: bool) {
     }
 }
 
-pub(super) fn declaration(s: &mut String, ir: &Shader, raw: bool) {
+pub(super) fn declaration(s: &mut String, ir: &Shader, raw: bool, grouped: bool) {
+    // Keep the first-fault atomic arbitration out of the hot paths.
+    let qualifier = if grouped {
+        "static __attribute__((noinline))"
+    } else {
+        "inline"
+    };
     if Vote::for_shader(ir) == Some(Vote::Group) {
         s.push_str(vote::GROUP_ANY);
     }
@@ -315,7 +321,7 @@ struct PFIndexedDispatch {{
     device atomic_uint* report;
 }};
 static_assert(sizeof(PFIndexedPage) == {} && sizeof(PFIndexedDispatch) == {}, \"indexed ABI\");
-inline void pf_indexed_fault(constant PFIndexedDispatch* d, uint reg) {{
+{qualifier} void pf_indexed_fault(constant PFIndexedDispatch* d, uint reg) {{
     if (d == nullptr) return;
     uint old = atomic_fetch_or_explicit(d->report, {FAILED}u, memory_order_relaxed);
     if ((old & {FAILED}u) == 0u)

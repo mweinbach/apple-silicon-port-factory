@@ -20,6 +20,9 @@ const EDGES: &[u8] = include_bytes!("../fixtures/indexed_draw.edges.dxil");
 const EXTENTS: &[u8] = include_bytes!("../fixtures/indexed_draw.extents.dxil");
 const SEPARATE: &[u8] = include_bytes!("../fixtures/indexed_draw.separate.dxil");
 const PARTIAL: &[u8] = include_bytes!("../fixtures/indexed_draw.partial.dxil");
+const MIXED: &[u8] = include_bytes!("../fixtures/indexed_draw.mixed.dxil");
+const GROUPS: &[u8] = include_bytes!("../fixtures/indexed_draw.groups.dxil");
+const PREFIX: &[u8] = include_bytes!("../fixtures/indexed_draw.prefix.dxil");
 const RUNS: &[u8] = include_bytes!("../fixtures/indexed_draw.runs.dxil");
 const REBASED: &[u8] = include_bytes!("../fixtures/indexed_draw.rebased.dxil");
 const REPEATED: &[u8] = include_bytes!("../fixtures/indexed_draw.repeated.dxil");
@@ -201,6 +204,88 @@ fn texture_lookup(t: &Translation) -> &'static str {
 }
 
 #[test]
+fn page_groups_follow_program_order_and_require_a_common_interval() {
+    let rs = layout();
+    let opts = CompileOptions::default();
+    for base in [Passes::NONE, Passes::default()] {
+        let lower = |code: &[u8], share_pages, group_page_slots| {
+            translate_with_passes(
+                &CompileRequest::new(code, Some(&rs), &opts),
+                Passes {
+                    share_texture_base: true,
+                    predicated_pages: true,
+                    share_pages,
+                    group_page_slots,
+                    ..base
+                },
+            )
+            .unwrap()
+        };
+        let a = lower(GROUPS, true, false);
+        let mut b = lower(GROUPS, true, true);
+        assert_eq!(a.msl.matches("if (denied)").count(), 6);
+        assert_eq!(b.msl.matches("if (missing != 0u)").count(), 1);
+        assert_eq!(b.msl.matches("uint missing = 30u").count(), 1);
+        assert!(b.msl.contains("available, fits)"));
+        assert!(b.msl.contains(" | 1u) - pf_texture_base) & 31u)) << 1u;"));
+        let positions = [2, 4, 1, 3].map(|bit| {
+            b.msl
+                .find(&format!("suffix = select(suffix, {bit}u,"))
+                .unwrap()
+        });
+        assert!(positions.windows(2).all(|p| p[0] < p[1]));
+        assert_eq!(b.msl.matches("pf_texture_slot = pf_checked").count(), 2);
+        assert_eq!(
+            b.msl.matches(" = *p;").count(),
+            a.msl.matches(" = *p;").count()
+        );
+        for marker in ["is_null_texture(t.tex)", ".read("] {
+            let count = a.msl.matches(marker).count();
+            assert!(count >= 6);
+            assert_eq!(count, b.msl.matches(marker).count());
+        }
+        assert_eq!(
+            b.optimizations
+                .iter()
+                .filter(|o| o.pass == "group_page_slots")
+                .count(),
+            3
+        );
+        assert_eq!(
+            b.optimizations
+                .iter()
+                .filter(|o| o.pass == "restore_checked_slot")
+                .count(),
+            2
+        );
+        b.msl = a.msl.clone();
+        b.optimizations
+            .retain(|o| !matches!(o.pass, "group_page_slots" | "restore_checked_slot"));
+        assert_eq!(a, b);
+        let c = lower(MIXED, true, true);
+        assert!(c
+            .msl
+            .contains("static __attribute__((noinline)) void pf_indexed_fault("));
+        assert_eq!(c.msl.matches("uint missing = 10u").count(), 1);
+        assert_eq!(c.msl.matches("pf_texture_slot = pf_checked").count(), 2);
+        // One new request interleaved with two previously checked
+        // rows must retain the original conditional range and hole test.
+        assert_eq!(c.msl.matches("if (denied)").count(), 1);
+        assert_eq!(c.msl.matches("is_null_texture(t.tex)").count(), 5);
+        // The final partial page admits suffix 0 but not 3. A derivative
+        // through the reads requires the original helper-lane votes.
+        for (bytes, pages) in [
+            (RUNS, true),
+            (PREFIX, true),
+            (REBASED, true),
+            (GROUPS, false),
+        ] {
+            assert_eq!(lower(bytes, pages, true), lower(bytes, pages, false));
+        }
+    }
+}
+
+#[test]
 fn shifted_register_runs_keep_every_slot_check_and_failure() {
     let rs = layout();
     let opts = CompileOptions::default();
@@ -212,6 +297,7 @@ fn shifted_register_runs_keep_every_slot_check_and_failure() {
                     share_texture_base: true,
                     predicated_pages,
                     share_pages,
+                    group_page_slots: false,
                     fragment_tail,
                     ..base
                 },
@@ -1314,6 +1400,9 @@ fn offline_indexed_draw_libraries() {
             REPEATED,
             REBASED,
             RUNS,
+            GROUPS,
+            MIXED,
+            PREFIX,
             EXTENTS,
             SEPARATE,
             PARTIAL,

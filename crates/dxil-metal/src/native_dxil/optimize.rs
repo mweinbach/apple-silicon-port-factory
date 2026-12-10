@@ -51,6 +51,8 @@ pub struct Passes {
     pub predicated_pages: bool,
     /// Share directory masks across aligned texture selections in one lane.
     pub share_pages: bool,
+    /// Check aligned straight-line page members together after all derivatives.
+    pub group_page_slots: bool,
     /// Reuse a dominating level-zero view query for later mip dimensions.
     pub mip_extents: bool,
     /// Guard exceptional scalar operands with selects before evaluating them.
@@ -113,6 +115,7 @@ impl Passes {
         share_texture_base: false,
         predicated_pages: false,
         share_pages: false,
+        group_page_slots: false,
         mip_extents: false,
         predicated_scalars: false,
         reuse_texture_slots: false,
@@ -159,6 +162,7 @@ impl Default for Passes {
             share_texture_base: cfg!(feature = "experimental-shared-texture-base"),
             predicated_pages: cfg!(feature = "experimental-predicated-pages"),
             share_pages: cfg!(feature = "experimental-shared-pages"),
+            group_page_slots: cfg!(feature = "experimental-page-groups"),
             mip_extents: cfg!(feature = "experimental-mip-extents"),
             predicated_scalars: cfg!(feature = "experimental-predicated-scalars"),
             reuse_texture_slots: cfg!(feature = "experimental-indexed-reuse"),

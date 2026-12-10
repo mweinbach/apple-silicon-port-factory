@@ -7,10 +7,20 @@ use crate::native_dxil::{
 };
 use std::{collections::BTreeMap, fmt::Write};
 
+mod groups;
+
+#[derive(Clone, Copy)]
+struct Aligned {
+    base: Id,
+    suffix: u32,
+    width: u32,
+}
+
 // A left shift clears at least k low bits. OR only sets bits inside
-// that suffix, so it cannot carry to an adjacent directory page. Check
-// alignment relative to the common register origin, not just zero.
-fn index(ir: &Shader, defs: &[Option<&Inst>], origin: u32, mut id: Id) -> Option<Id> {
+// that suffix. In a rebased directory the first width-aligned relative
+// address is (base | remainder) - origin. Permit only the suffixes at
+// or above that point, which cannot reach the next 32-slot page.
+fn index(ir: &Shader, defs: &[Option<&Inst>], origin: u32, mut id: Id) -> Option<Aligned> {
     if ir.values.get(id)?.ty != UINT {
         return None;
     }
@@ -33,7 +43,11 @@ fn index(ir: &Shader, defs: &[Option<&Inst>], origin: u32, mut id: Id) -> Option
         return None;
     }
     let width = 1u32 << shift.min(5);
-    (suffix < width && origin & (width - 1) == 0).then_some(id)
+    (suffix < width && suffix >= (origin & (width - 1))).then_some(Aligned {
+        base: id,
+        suffix,
+        width,
+    })
 }
 
 #[derive(Default)]
@@ -41,12 +55,14 @@ pub(in crate::native_dxil) struct PageRuns {
     // Each selection refers to a single dominating owner. Only the
     // unmodified page is shared. Keep each access and compact rank local.
     sites: BTreeMap<Id, Id>,
+    groups: groups::Groups,
 }
 
 impl PageRuns {
     pub(in crate::native_dxil) fn derive(
         ir: &Shader,
         plan: &Plan,
+        group: bool,
         changes: &mut Vec<Optimization>,
     ) -> Self {
         let mut out = Self::default();
@@ -109,6 +125,7 @@ impl PageRuns {
                 let Some(key) = a
                     .index_value
                     .and_then(|v| index(ir, &defs, range.register, v as usize))
+                    .map(|reg| reg.base)
                 else {
                     owner = None;
                     continue;
@@ -127,10 +144,19 @@ impl PageRuns {
             }
             exit[block] = owner;
         }
+        if group {
+            out.groups =
+                groups::Groups::derive(ir, plan, &out.sites, range.register, &defs, changes);
+        }
         out
     }
 
+    pub(in crate::native_dxil) fn grouped(&self) -> bool {
+        !self.groups.steps.is_empty()
+    }
+
     pub(super) fn declare(&self, s: &mut String) {
+        self.groups.declare(s);
         for (&id, &first) in &self.sites {
             if id == first {
                 writeln!(s, "  PFIndexedPage pf_page{id};").unwrap();
@@ -138,13 +164,7 @@ impl PageRuns {
         }
     }
 
-    pub(super) fn lookup(&self, s: &mut String, id: Id, a: &ResourceAccess) -> Result<bool> {
-        let Some(&first) = self.sites.get(&id) else {
-            return Ok(false);
-        };
-        let v = a
-            .index_value
-            .ok_or_else(|| invalid("missing shared page index"))?;
+    fn select_page(s: &mut String, id: Id, first: Id, v: u32) {
         if id == first {
             writeln!(
                 s,
@@ -155,18 +175,80 @@ impl PageRuns {
             )
             .unwrap();
         }
-        // Membership, explicit nulls, compact ranks and faults remain at
-        // the access. A skipped path must neither consume nor fault a bit.
+    }
+
+    fn rank(s: &mut String, first: Id, v: u32, checked: bool) {
         writeln!(
             s,
             "    uint bit = 1u << ((v{v} - pf_texture_base) & 31u);
-    bool empty = (pf_page{first}.nulls & bit) != 0u;
-    bool present = ((pf_page{first}.mask | pf_page{first}.nulls) & bit) != 0u;
-    uint slot = pf_page{first}.first + popcount(pf_page{first}.mask & (bit - 1u));
-    ulong pf_index = empty ? 0ul : (pf_indirect ? ulong(slot) : pf_record_start + ulong(v{v} - pf_texture_base));
-    denied = !(fits & present);"
+    bool empty = (pf_page{first}.nulls & bit) != 0u;"
         )
         .unwrap();
+        if !checked {
+            writeln!(
+                s,
+                "    bool present = ((pf_page{first}.mask | pf_page{first}.nulls) & bit) != 0u;"
+            )
+            .unwrap();
+        }
+        writeln!(s, "    uint slot = pf_page{first}.first + popcount(pf_page{first}.mask & (bit - 1u));
+    ulong pf_index = empty ? 0ul : (pf_indirect ? ulong(slot) : pf_record_start + ulong(v{v} - pf_texture_base));").unwrap();
+    }
+
+    pub(super) fn checked(
+        &self,
+        s: &mut String,
+        ir: &Shader,
+        id: Id,
+        a: &ResourceAccess,
+    ) -> Result<bool> {
+        use groups::Step;
+        let Some(action) = self.groups.steps.get(&id) else {
+            return Ok(false);
+        };
+        if let Step::Restore(source) = action {
+            writeln!(s, "  pf_texture_slot = pf_checked{source};").unwrap();
+            return Ok(true);
+        }
+        let first = self.sites[&id];
+        let v = a
+            .index_value
+            .ok_or_else(|| invalid("missing prechecked texture index"))?;
+        s.push_str("{\n");
+        if let Step::Check {
+            base,
+            remainder,
+            order,
+        } = action
+        {
+            let count = a
+                .count
+                .ok_or_else(|| invalid("missing checked texture interval"))?;
+            let g = ir
+                .graphics
+                .as_ref()
+                .ok_or_else(|| invalid("page group outside fragment stage"))?;
+            writeln!(s, "    bool fits = (v{v} - {}u) < {count}u;", a.register).unwrap();
+            Self::select_page(s, id, first, v);
+            groups::check(s, first, *base, *remainder, order, g.rejected_pixel());
+        }
+        Self::rank(s, first, v, true);
+        s.push_str("    pf_texture_slot = pf_records + 3ul * pf_index;\n");
+        self.groups.save(s, id);
+        s.push_str("}\n");
+        Ok(true)
+    }
+
+    pub(super) fn lookup(&self, s: &mut String, id: Id, a: &ResourceAccess) -> Result<bool> {
+        let Some(&first) = self.sites.get(&id) else {
+            return Ok(false);
+        };
+        let v = a
+            .index_value
+            .ok_or_else(|| invalid("missing shared page index"))?;
+        Self::select_page(s, id, first, v);
+        Self::rank(s, first, v, false);
+        s.push_str("    denied = !(fits & present);\n");
         Ok(true)
     }
 }
@@ -204,10 +286,14 @@ mod tests {
             let shift = bin(2, 7, 0, 1);
             let or = bin(4, 11, 2, 3);
             let defs = [None, None, Some(&shift), None, Some(&or)];
-            index(&ir, &defs, origin, 4)
+            index(&ir, &defs, origin, 4).map(|reg| reg.base)
         };
         assert_eq!(select(16, 4, Data::Bits(15)), Some(2));
-        assert_eq!(select(13, 4, Data::Bits(15)), None);
+        assert_eq!(select(13, 4, Data::Bits(12)), None);
+        assert_eq!(select(13, 4, Data::Bits(13)), Some(2));
+        assert_eq!(select(13, 4, Data::Bits(15)), Some(2));
+        assert_eq!(select(31, 5, Data::Bits(30)), None);
+        assert_eq!(select(31, 5, Data::Bits(31)), Some(2));
         assert_eq!(select(0, 4, Data::Bits(16)), None);
         assert_eq!(select(0, 6, Data::Bits(31)), Some(2));
         assert_eq!(select(0, 6, Data::Bits(32)), None);

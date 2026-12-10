@@ -177,12 +177,23 @@ neither the directory layout nor the timing or order of fault votes.
 
 With `experimental-shared-pages`, a fragment shader can reuse a sparse
 directory page across a run of checked registers. The index must be an
-aligned left shift with a constant low-bit suffix. The directory's first
-register must respect the same alignment. A lookup can only use a page
-selected on every incoming path, after the last derivative when one is
-present. Each executed lookup still checks its own range, resident and
-null bits, and reports the original register on failure. A skipped arm
+aligned left shift with a constant low-bit suffix. For an unaligned
+directory origin, the suffix must be at least the low bits of the origin
+in that aligned span. A lookup can only use a page selected on every
+incoming path, after the last derivative when one is present. Each
+executed lookup must satisfy the original range, resident and null
+checks, and reports the original register on failure. A skipped arm
 does no lookup. The direct table retains its original slot numbering.
+
+The separate `experimental-page-groups` option checks up to eight
+unconditional accesses to one such page together. The base index must
+have exactly the same valid interval at every member. A missing bit
+rejects the first request in program order, even when several bits are
+absent. An explicit null is present. Each actual access retains its
+own null check. A later use of the same immutable row can reuse a
+checked slot from a dominating group within the same page run. Other
+requests on that path keep their own checks. A shared fault routine
+arbitrates the first report with the same atomics.
 
 The opt-in `experimental-predicated-scalars` pass uses Metal selects for
 fractional parts and checked float-to-integer conversions in compute and

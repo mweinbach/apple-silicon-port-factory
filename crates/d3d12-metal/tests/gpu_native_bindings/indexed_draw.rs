@@ -43,6 +43,10 @@ const EDGES: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.edges.dxil");
 const EXTENTS: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.extents.dxil");
+const MIXED: &[u8] =
+    include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.mixed.dxil");
+const GROUPS: &[u8] =
+    include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.groups.dxil");
 const RUNS: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.runs.dxil");
 const REBASED: &[u8] =
@@ -552,6 +556,8 @@ pub(super) fn run(q: &Queue) {
     repeated_reads(q);
     rebased_reads(q);
     page_runs(q);
+    page_groups(q);
+    mixed_page_group(q);
     mip_extents(q);
     joined_reads(q);
     dependent_reads(q);
@@ -1215,6 +1221,105 @@ fn mip_extents(q: &Queue) {
             None,
             Some("texture SRV t33"),
         );
+    }
+}
+
+fn mixed_page_group(q: &Queue) {
+    let f = Draw::with(q, VS, MIXED);
+    f.sampler();
+    for i in [19, 33] {
+        f.write(TILE + i, Some(&f.a), mip(1));
+    }
+    for i in [17, 35] {
+        f.write(TILE + i, Some(&f.b), mip(1));
+    }
+    let y = [33., 11., 0., 1.];
+    for mesh in [false, true] {
+        f.submit(q, f.direct(mesh, 4, [0, 1, 0, 0]), [7, 7], None, None);
+        let x = [11., 33., 0., 1.];
+        f.expect([x, y, x, y]);
+        f.submit(
+            q,
+            f.direct(mesh, 4, [0, 1, 2, 0]),
+            [7, 7],
+            None,
+            Some("texture SRV t21 space 1, table slot 22"),
+        );
+    }
+    // No lane accesses t37. A hole there must not reject the draw.
+    f.write(TILE + 21, Some(&f.b), mip(1));
+    for mesh in [false, true] {
+        f.submit(q, f.direct(mesh, 4, [0, 1, 2, 0]), [7, 7], None, None);
+        let x = [33., 77., 33., 1.];
+        f.expect([x, y, x, y]);
+    }
+}
+
+fn page_groups(q: &Queue) {
+    let mut f = Draw::with(q, VS, GROUPS);
+    f.sampler();
+    let jobs = [7, 7];
+    for i in [18, 19, 32, 33, 36, 49, 50, 51, 52] {
+        f.write(TILE + i, Some(&f.a), mip(1));
+    }
+    for i in [15, 17, 21, 34, 35] {
+        f.write(TILE + i, Some(&f.b), mip(1));
+    }
+    f.write(TILE + 20, None, mip(1));
+    for mesh in [false, true] {
+        let draw = |bias, mode| f.direct(mesh, 4, [0, bias, mode, 0]);
+        let x = [11., 33., 0., 22.];
+        let y = [33., 11., 11., 44.];
+        f.submit(q, draw(1, 0), jobs, None, None);
+        f.expect([x, y, x, y]);
+        f.submit(q, draw(1, 2), jobs, None, None);
+        let z = [33., 33., 0., 22.];
+        f.expect([z, y, z, y]);
+        // The even lanes have four holes. t3 is accessed before t1.
+        f.submit(
+            q,
+            draw(0, 2),
+            jobs,
+            None,
+            Some("texture SRV t3 space 1, table slot 4"),
+        );
+        // The odd lanes step beyond a final page containing just t64.
+        f.submit(
+            q,
+            draw(3, 0),
+            jobs,
+            None,
+            Some("texture SRV t67 space 1, outside"),
+        );
+    }
+    for (index, missing, slot) in [(3, 1, 2), (1, 4, 5), (4, 2, 3)] {
+        f.write(TILE + index, Some(&f.a), mip(1));
+        let text = format!("texture SRV t{missing} space 1, table slot {slot}");
+        for mesh in [false, true] {
+            f.submit(q, f.direct(mesh, 4, [0, 0, 2, 0]), jobs, None, Some(&text));
+        }
+    }
+    f.write(TILE + 2, Some(&f.a), mip(1));
+    for mesh in [false, true] {
+        f.submit(
+            q,
+            f.direct(mesh, 4, [0, u32::MAX, 0, 0]),
+            jobs,
+            None,
+            Some("texture SRV t4294967283 space 1, outside the checked range starting at t1 (64 entries)"),
+        );
+    }
+    let a = views::srv_entry(Some(&f.a), Some(&mip(1))).unwrap();
+    let b = views::srv_entry(Some(&f.b), Some(&mip(1))).unwrap();
+    f.dense(a);
+    for i in [17, 20, 34, 35] {
+        put(&f.heap, TILE + i, b);
+    }
+    for mesh in [false, true] {
+        f.submit(q, f.direct(mesh, 4, [0, 1, 2, 0]), jobs, None, None);
+        let x = [33., 33., 77., 22.];
+        let y = [33., 11., 11., 44.];
+        f.expect([x, y, x, y]);
     }
 }
 

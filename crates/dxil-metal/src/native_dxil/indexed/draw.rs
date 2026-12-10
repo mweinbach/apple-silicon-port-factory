@@ -282,6 +282,11 @@ pub(in crate::native_dxil) fn select(
     a: &ResourceAccess,
     selection: Selection,
 ) -> Result<()> {
+    if let Selection::Lane(Some(id)) = selection {
+        if plan.page_runs.checked(s, ir, id, a)? {
+            return Ok(());
+        }
+    }
     let v = a.index_value.unwrap();
     let arg = if a.guarded_raw {
         "pf_indexed"

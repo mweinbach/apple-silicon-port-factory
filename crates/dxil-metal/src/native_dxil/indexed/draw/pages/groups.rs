@@ -1,0 +1,381 @@
+//! Validate a short run of unconditional, read-only page accesses at its
+//! first use. Keep the per-slot rank, written null and sample at each site.
+use super::{index, Aligned, Id, Inst, Op, Optimization, Plan, Shader};
+use crate::native_dxil::ResourceKind as Kind;
+use crate::native_dxil::{
+    ir::{FLOAT, UINT},
+    Binding,
+};
+use crate::DescriptorRangeType as Class;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write,
+};
+
+const MAX_SLOTS: usize = 8;
+const MAX_SPAN: usize = 96;
+
+// Allowed values of the *aligned base*, before the low bits are ORed
+// in. Descriptor ranges can start or end partway through the final
+// group. Compare the admitted base interval, not just the page number.
+fn bounds(start: u32, count: u32, reg: Aligned) -> Option<(u64, u64)> {
+    let step = u64::from(reg.width);
+    let lo = u64::from(start.saturating_sub(reg.suffix)).next_multiple_of(step);
+    let end = u64::from(start) + u64::from(count);
+    let hi = end.checked_sub(u64::from(reg.suffix) + 1)? / step * step;
+    (count != 0 && end <= (1u64 << 32) && lo <= hi).then_some((lo, hi))
+}
+
+#[derive(PartialEq, Eq, Copy, Clone)]
+struct Key {
+    owner: Id,
+    base: Id,
+    remainder: u32,
+    bounds: (u64, u64),
+}
+
+#[derive(Copy, Clone)]
+struct Request<'a> {
+    inst: &'a Inst,
+    id: Id,
+    row: usize,
+    key: Key,
+    suffix: u32,
+}
+
+struct Schedule<'a> {
+    ir: &'a Shader,
+    plan: &'a Plan,
+    pages: &'a BTreeMap<Id, Id>,
+    defs: &'a [Option<&'a Inst>],
+    origin: u32,
+}
+
+impl Schedule<'_> {
+    fn request<'i>(&self, inst: &'i Inst) -> Option<Request<'i>> {
+        let id = inst.result?;
+        let &owner = self.pages.get(&id)?;
+        let row = self.plan.handles[&inst.args[0]];
+        let r = &self.plan.access[row];
+        if r.class != Class::Srv || !r.read || r.mip_guard.is_some() {
+            return None;
+        }
+        let reg = index(self.ir, self.defs, self.origin, r.index_value? as Id)?;
+        Some(Request {
+            inst,
+            id,
+            row,
+            suffix: reg.suffix,
+            key: Key {
+                owner,
+                base: reg.base,
+                remainder: self.origin & (reg.width - 1),
+                bounds: bounds(r.register, r.count?, reg)?,
+            },
+        })
+    }
+
+    // No operation moves except a directory membership check. A later
+    // fault can avoid earlier pure computations or checked SRV reads,
+    // never another diagnostic, control transfer, write or derivative.
+    fn cross(&self, i: &Inst) -> bool {
+        match i.op {
+            Op::Extract(_) => true,
+            Op::Cast(5 | 11)
+            | Op::Binary {
+                code: 0..=2 | 10..=12,
+                ..
+            } => i
+                .result
+                .is_some_and(|v| matches!(self.ir.values[v].ty, UINT | FLOAT)),
+            Op::Binary { code: 7..=9, .. } => self.ir.uint(i.args[1]).is_ok_and(|k| k < 32),
+            Op::Dx {
+                opcode: 57 | 216 | 217,
+                ..
+            } => true,
+            Op::Dx { opcode: 139, .. } => {
+                let Some(&index) = self.plan.handles.get(&i.args[0]) else {
+                    return false;
+                };
+                let r = &self.plan.access[index];
+                r.class == Class::Srv
+                    && matches!(r.binding, Binding::Table { .. })
+                    && matches!(r.kind, Kind::Raw | Kind::Structured { .. })
+                    && r.index_value.is_none()
+                    && !r.guarded_index()
+                    && !r.globally_coherent
+                    && !r.raster_ordered
+                    && !r.counter
+            }
+            _ => false,
+        }
+    }
+}
+
+pub(super) enum Step {
+    Check {
+        base: Id,
+        remainder: u32,
+        order: Vec<u32>,
+    },
+    Member,
+    Restore(Id),
+}
+
+#[derive(Default)]
+pub(super) struct Groups {
+    pub(super) steps: BTreeMap<Id, Step>,
+    saved: BTreeSet<Id>,
+}
+
+#[derive(Clone)]
+struct Previous {
+    owner: Id,
+    rows: BTreeMap<usize, Id>,
+}
+
+impl Groups {
+    pub(super) fn derive(
+        ir: &Shader,
+        plan: &Plan,
+        pages: &BTreeMap<Id, Id>,
+        origin: u32,
+        defs: &[Option<&Inst>],
+        changes: &mut Vec<Optimization>,
+    ) -> Self {
+        let mut groups = Self::default();
+        if pages.is_empty() {
+            return groups;
+        }
+        let (Ok(order), Ok(pred)) = (
+            super::cfg::order(&ir.blocks),
+            super::cfg::predecessors(&ir.blocks),
+        ) else {
+            return groups;
+        };
+        let scan = Schedule {
+            ir,
+            plan,
+            pages,
+            origin,
+            defs,
+        };
+        let mut exit: Vec<Option<Previous>> = vec![None; ir.blocks.len()];
+        for block in order {
+            // Only carry one preceding group across a single-predecessor
+            // edge. An unseen predecessor never makes a register available.
+            let mut last = match pred[block].as_slice() {
+                &[p] => exit[p].clone(),
+                _ => None,
+            };
+            let code = &ir.blocks[block].code;
+            let mut start = 0;
+            while start < code.len() {
+                let Some(first) = scan.request(&code[start]) else {
+                    start += 1;
+                    continue;
+                };
+                let mut batch = vec![first];
+                let mut bits = 1u32 << first.suffix;
+                let mut end = start;
+                for (offset, i) in code[start + 1..].iter().take(MAX_SPAN).enumerate() {
+                    let Some(next) = scan.request(i) else {
+                        if !scan.cross(i) {
+                            break;
+                        }
+                        continue;
+                    };
+                    let bit = 1u32 << next.suffix;
+                    if first.key != next.key || bits & bit != 0 {
+                        break;
+                    }
+                    bits |= bit;
+                    batch.push(next);
+                    end = start + 1 + offset;
+                    if batch.len() == MAX_SLOTS {
+                        break;
+                    }
+                }
+                groups.record(batch, &mut last, changes);
+                start = end + 1;
+            }
+            exit[block] = last;
+        }
+        groups
+    }
+
+    fn record(
+        &mut self,
+        mut batch: Vec<Request<'_>>,
+        last: &mut Option<Previous>,
+        changes: &mut Vec<Optimization>,
+    ) {
+        let owner = batch[0].key.owner;
+        if let Some(old) = last.as_ref().filter(|prev| prev.owner == owner) {
+            // A later straight-line region may mix checked rows with new
+            // requests. Remove only the former, preserving the fault order
+            // of every remaining entry and its exact execution mask.
+            batch.retain(|q| {
+                let Some(&source) = old.rows.get(&q.row) else {
+                    return true;
+                };
+                self.saved.insert(source);
+                self.steps.insert(q.id, Step::Restore(source));
+                changes.push(Optimization::inst(
+                    "restore_checked_slot",
+                    q.inst,
+                    "reuse the checked immutable texture row from a dominating group",
+                ));
+                false
+            });
+        }
+        if batch.len() < 2 {
+            return;
+        }
+        let first = batch[0];
+        let order = batch.iter().map(|v| v.suffix).collect();
+        self.steps.insert(
+            first.id,
+            Step::Check {
+                base: first.key.base,
+                remainder: first.key.remainder,
+                order,
+            },
+        );
+        for q in &batch[1..] {
+            self.steps.insert(q.id, Step::Member);
+            changes.push(Optimization::inst(
+                "group_page_slots",
+                q.inst,
+                "check the aligned page mask once, preserving the first missing register",
+            ));
+        }
+        *last = Some(Previous {
+            owner: first.key.owner,
+            rows: batch.iter().map(|v| (v.row, v.id)).collect(),
+        });
+    }
+
+    pub(super) fn declare(&self, s: &mut String) {
+        for &id in &self.saved {
+            writeln!(s, "  constant ulong* pf_checked{id};").unwrap();
+        }
+    }
+
+    pub(super) fn save(&self, s: &mut String, id: Id) {
+        if self.saved.contains(&id) {
+            writeln!(s, "    pf_checked{id} = pf_texture_slot;").unwrap();
+        }
+    }
+}
+
+// fits is common to this group, including the partially populated final
+// page. An out-of-range request wins over the dense-page fallback. Pick
+// the first missing suffix in instruction order, not numeric order.
+// Shift the page down to its first admitted suffix, then back into
+// source-register coordinates. Both shifts are in [0, 31].
+pub(super) fn check(
+    s: &mut String,
+    page: Id,
+    base: Id,
+    remainder: u32,
+    order: &[u32],
+    reject: &str,
+) {
+    let mask = order.iter().fold(0u32, |mask, k| mask | (1u32 << k));
+    writeln!(s,"    uint available = ((pf_page{page}.mask | pf_page{page}.nulls) >> (((v{base} | {remainder}u) - pf_texture_base) & 31u)) << {remainder}u;
+    uint missing = {mask}u & ~select(0u, available, fits);
+    if (missing != 0u) {{
+      uint suffix = 0u;").unwrap();
+    for &k in order.iter().rev() {
+        writeln!(
+            s,
+            "      suffix = select(suffix, {k}u, (missing & {}u) != 0u);",
+            1u32 << k
+        )
+        .unwrap();
+    }
+    writeln!(
+        s,
+        "      pf_indexed_fault(pf_textures, v{base} | suffix);
+{reject}    }}"
+    )
+    .unwrap();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rebased_mask_matches_individual_membership() {
+        for width in [2u32, 4, 8, 16, 32] {
+            for origin in 0..32u32 {
+                let remainder = origin & (width - 1);
+                for block in [0, 32, 64, u32::MAX - 31] {
+                    for inner in (0..32).step_by(width as usize) {
+                        let base = block + inner;
+                        let first = (base | remainder).wrapping_sub(origin);
+                        for suffix in remainder..width {
+                            let rel = (base | suffix).wrapping_sub(origin);
+                            assert_eq!(rel >> 5, first >> 5);
+                            for bit in 0..32 {
+                                let page = 1u32 << bit;
+                                let available = (page >> (first & 31)) << remainder;
+                                assert_eq!((available >> suffix) & 1, (page >> (rel & 31)) & 1);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn admission_equivalence_includes_the_last_partial_page() {
+        let aligned = |suffix, width| Aligned {
+            base: 1,
+            suffix,
+            width,
+        };
+        assert_eq!(bounds(0, 65, aligned(0, 16)), Some((0, 64)));
+        assert_eq!(bounds(0, 65, aligned(3, 16)), Some((0, 48)));
+        assert_eq!(bounds(3, 62, aligned(3, 16)), Some((0, 48)));
+        assert_eq!(bounds(3, 62, aligned(1, 16)), Some((16, 48)));
+        assert_eq!(bounds(2, 0, aligned(2, 16)), None);
+        assert_eq!(bounds(0, 1, aligned(3, 16)), None);
+        assert_eq!(
+            bounds(u32::MAX, 1, aligned(31, 32)),
+            Some((4294967264, 4294967264))
+        );
+        assert_eq!(bounds(u32::MAX, 2, aligned(0, 32)), None);
+        for width in [2, 4, 8, 16, 32] {
+            for suffix in 0..width {
+                let reg = aligned(suffix, width);
+                for start in [0, 1, 7, 13, 15, 16, 31, 32, 47, u32::MAX - 65] {
+                    for count in [1, 2, 15, 16, 31, 32, 33, 64, 65] {
+                        let interval = bounds(start, count, reg);
+                        for base in [
+                            0,
+                            16,
+                            32,
+                            48,
+                            64,
+                            80,
+                            112,
+                            u32::MAX - 64,
+                            u32::MAX - 32,
+                            u32::MAX,
+                        ] {
+                            let base = base & !(width - 1);
+                            let fits = (base | suffix).wrapping_sub(start) < count;
+                            let admitted = interval
+                                .is_some_and(|(lo, hi)| (lo..=hi).contains(&u64::from(base)));
+                            assert_eq!(fits, admitted, "{width} {suffix} {start} {count} {base}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
