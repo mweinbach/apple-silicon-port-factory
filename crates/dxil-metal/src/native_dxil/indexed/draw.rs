@@ -139,13 +139,20 @@ pub(in crate::native_dxil) fn prologue(s: &mut String, plan: &Plan) -> Result<()
     }
     writeln!(
         s,
-        "  ulong pf_tag = *reinterpret_cast<constant ulong*>(root + {});
-  constant PFIndexedDispatch* pf_dirs = nullptr;
+        "  ulong pf_tag = *reinterpret_cast<constant ulong*>(root + {});",
+        offset / 4
+    )
+    .unwrap();
+    if plan.directory_loads {
+        return directory_loads(s, plan, stage);
+    }
+    writeln!(
+        s,
+        "  constant PFIndexedDispatch* pf_dirs = nullptr;
   if ((pf_tag & 7ul) == {TAG}ul) {{
     pf_dirs = reinterpret_cast<constant PFIndexedDispatch*>(pf_tag - {TAG}ul);
     root = pf_dirs[{}].original;
   }}",
-        offset / 4,
         slot(stage, first.guarded_texture)
     )
     .unwrap();
@@ -180,6 +187,45 @@ pub(in crate::native_dxil) fn prologue(s: &mut String, plan: &Plan) -> Result<()
             }
         }
     }
+    Ok(())
+}
+
+// A texture-only directory has a single owner. Resolve all its invariant
+// fields under the same tag test instead of testing the pointer again.
+// record() validates the original table word even for a sparse directory.
+// Loading that word cannot touch any descriptors. Only the selected
+// record base may be indexed, after the normal range and page tests.
+fn directory_loads(s: &mut String, plan: &Plan, stage: ShaderStage) -> Result<()> {
+    let texture = super::texture_range(&plan.access)?
+        .ok_or_else(|| invalid("missing checked texture table"))?;
+    let Binding::Table { offset, index } = texture.binding else {
+        return Err(invalid("expected a checked texture table"));
+    };
+    let ty = crate::native_dxil::texture::descriptor_type(&texture, false)?;
+    let directory = slot(stage, true);
+    let base = texture.register;
+    let word = offset / 4;
+    writeln!(
+        s,
+        "  constant PFIndexedDispatch* pf_textures = nullptr;
+  constant PFIndexedPage* pf_directory = nullptr;
+  constant ulong* pf_views = nullptr;
+  if ((pf_tag & 7ul) == {TAG}ul) {{
+    pf_textures = reinterpret_cast<constant PFIndexedDispatch*>(pf_tag - {TAG}ul) + {directory};
+    root = pf_textures->original;
+    pf_directory = pf_textures->pages;
+    pf_views = pf_textures->views;
+  }}
+  const uint pf_texture_base = {base}u;
+  constant ulong* pf_texture_slot;
+  const bool pf_indirect = pf_directory != nullptr;
+  const ulong pf_record_start = {index}ul;
+  constant ulong* pf_dense = reinterpret_cast<constant ulong*>(reinterpret_cast<constant PFTable<{ty}>*>(root + {word})->slots);
+  constant ulong* pf_records = pf_indirect ? pf_views : pf_dense;
+  constant PFIndexedPage* pf_pages = pf_indirect ? pf_directory : &pf_dense_page;"
+    )
+    .unwrap();
+    plan.page_runs.declare(s);
     Ok(())
 }
 

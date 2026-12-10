@@ -64,6 +64,8 @@ pub struct Passes {
     pub share_texture_base: bool,
     /// Select a valid page address before loading sparse texture metadata.
     pub predicated_pages: bool,
+    /// Read the immutable texture directory fields under a single tag check.
+    pub directory_loads: bool,
     /// Check a finite indexed selector domain before rejecting hidden quads.
     pub fragment_visibility: bool,
     /// Share directory masks across aligned texture selections in one lane.
@@ -146,6 +148,7 @@ impl Passes {
         constant_srvs: false,
         share_texture_base: false,
         predicated_pages: false,
+        directory_loads: false,
         fragment_visibility: false,
         share_pages: false,
         group_page_slots: false,
@@ -205,6 +208,7 @@ impl Default for Passes {
             constant_srvs: cfg!(feature = "experimental-constant-srvs"),
             share_texture_base: cfg!(feature = "experimental-shared-texture-base"),
             predicated_pages: cfg!(feature = "experimental-predicated-pages"),
+            directory_loads: cfg!(feature = "experimental-directory-loads"),
             fragment_visibility: cfg!(feature = "experimental-fragment-visibility"),
             share_pages: cfg!(feature = "experimental-shared-pages"),
             group_page_slots: cfg!(feature = "experimental-page-groups"),
@@ -843,7 +847,7 @@ pub(super) fn share_texture_base(
     ir: &Shader,
     plan: &mut Plan,
     changes: &mut Vec<Optimization>,
-    predicated_pages: bool,
+    passes: Passes,
 ) {
     use super::{indexed, Binding, ResourceKind};
     if ir.disable_optimizations || plan.indexed_draw() != Some(crate::ShaderStage::Fragment) {
@@ -869,13 +873,24 @@ pub(super) fn share_texture_base(
             "share the checked texture table or directory base across pixel selections",
         ));
         plan.shared_texture_base = true;
-        if predicated_pages {
+        if passes.predicated_pages {
             plan.predicated_pages = true;
             changes.push(Optimization::inst(
                 "predicated_pages",
                 first,
                 "select in-range sparse page metadata or the dense table layout",
             ));
+            if passes.directory_loads
+                && matches!(indexed::contract(&plan.access), Ok(Some(owner))
+                    if owner.guarded_texture && !owner.guarded_raw)
+            {
+                plan.directory_loads = true;
+                changes.push(Optimization::inst(
+                    "directory_loads",
+                    first,
+                    "read the immutable texture directory fields under one tag check",
+                ));
+            }
         }
     }
 }

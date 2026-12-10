@@ -145,6 +145,9 @@ fn main() {
     if cfg!(feature = "experimental-fragment-visibility") {
         key.bytes(b"experimental-fragment-visibility");
     }
+    if cfg!(feature = "experimental-directory-loads") {
+        key.bytes(b"experimental-directory-loads");
+    }
     if cfg!(feature = "experimental-predicated-pages") {
         key.bytes(b"experimental-predicated-pages");
     }

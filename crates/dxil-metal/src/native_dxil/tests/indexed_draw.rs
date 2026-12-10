@@ -541,6 +541,7 @@ fn predicated_pages_keep_checked_selectors_and_fault_sites() {
                 Passes {
                     share_texture_base,
                     predicated_pages,
+                    directory_loads: false,
                     ..base
                 },
             )
@@ -624,6 +625,79 @@ fn predicated_pages_keep_checked_selectors_and_fault_sites() {
         }
         for bytes in [MS, VS, TAIL] {
             assert_eq!(lower(bytes, true, false), lower(bytes, true, true));
+        }
+    }
+}
+
+#[test]
+fn directory_fields_share_one_tag_test_without_moving_a_lookup() {
+    let rs = layout();
+    let opts = CompileOptions::default();
+    for base in [Passes::NONE, Passes::default()] {
+        let lower = |bytes: &[u8], predicated_pages, directory_loads| {
+            translate_with_passes(
+                &CompileRequest::new(bytes, Some(&rs), &opts),
+                Passes {
+                    share_texture_base: true,
+                    predicated_pages,
+                    directory_loads,
+                    ..base
+                },
+            )
+            .unwrap()
+        };
+        for code in [REBASED, REPEATED, ITERATION, EDGES, GROUPS] {
+            assert_eq!(lower(code, false, false), lower(code, false, true));
+            let a = lower(code, true, false);
+            let mut b = lower(code, true, true);
+            let (start, tail) = b.msl.rsplit_once(" : &pf_dense_page;\n").unwrap();
+            assert_eq!(a.msl.rsplit_once(" : &pf_dense_page;\n").unwrap().1, tail);
+            assert!(start.contains("constant PFIndexedDispatch* pf_textures = nullptr;"));
+            assert!(start.contains("constant PFIndexedPage* pf_directory = nullptr;"));
+            assert!(start.contains("constant ulong* pf_views = nullptr;"));
+            let (_, tagged) = start.split_once("if ((pf_tag & 7ul) == 5ul) {").unwrap();
+            assert_eq!(
+                start
+                    .split_once("  constant PFIndexedDispatch* pf_textures")
+                    .unwrap()
+                    .0,
+                a.msl
+                    .split_once("  constant PFIndexedDispatch* pf_dirs")
+                    .unwrap()
+                    .0
+            );
+            let (tagged, common) = tagged.split_once("\n  }\n").unwrap();
+            assert!(tagged.contains("pf_tag - 5ul) + 3;"));
+            assert!(tagged.contains("root = pf_textures->original;"));
+            assert!(tagged.contains("pf_directory = pf_textures->pages;"));
+            assert!(tagged.contains("pf_views = pf_textures->views;"));
+            assert!(!common.contains("pf_textures->"));
+            assert!(common.contains("pf_indirect = pf_directory != nullptr;"));
+            assert!(common.contains("pf_records = pf_indirect ? pf_views : pf_dense;"));
+            assert!(common.contains("pf_pages = pf_indirect ? pf_directory"));
+            assert_eq!(common.matches("->slots").count(), 1);
+            assert!(!common.contains("pf_records +"));
+            if code == REBASED {
+                assert!(common.contains("pf_texture_base = 13u;"));
+                assert!(common.contains("pf_record_start = 14ul;"));
+            }
+            assert_eq!(
+                b.optimizations
+                    .iter()
+                    .filter(|o| o.pass == "directory_loads")
+                    .count(),
+                1
+            );
+            b.optimizations.retain(|o| o.pass != "directory_loads");
+            b.msl.clone_from(&a.msl);
+            assert_eq!(a, b);
+        }
+        // A guarded raw lookup takes precedence over the texture directory.
+        let mixed = lower(PS, true, true);
+        assert!(mixed.access.iter().any(|a| a.guarded_raw));
+        assert!(mixed.access.iter().any(|a| a.guarded_texture));
+        for code in [PS, TAIL, MS, VS] {
+            assert_eq!(lower(code, true, false), lower(code, true, true));
         }
     }
 }
