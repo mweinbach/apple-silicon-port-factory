@@ -6,6 +6,7 @@ const MS: &[u8] = include_bytes!("../fixtures/indexed_draw.ms.dxil");
 const PS: &[u8] = include_bytes!("../fixtures/indexed_draw.ps.dxil");
 const GRADIENTS: &[u8] = include_bytes!("../fixtures/indexed_draw.gradients.dxil");
 const FILTERED: &[u8] = include_bytes!("../fixtures/indexed_draw.filtered.dxil");
+const EDGES: &[u8] = include_bytes!("../fixtures/indexed_draw.edges.dxil");
 const REPEATED: &[u8] = include_bytes!("../fixtures/indexed_draw.repeated.dxil");
 const INDEPENDENT: &[u8] = include_bytes!("../fixtures/indexed_draw.independent.dxil");
 const TAIL: &[u8] = include_bytes!("../fixtures/indexed_draw.tail.dxil");
@@ -116,6 +117,54 @@ fn checked_slots_cover_only_the_same_uninterrupted_handle() {
         )
         .unwrap();
         assert!(t.optimizations.is_empty());
+    }
+}
+
+#[test]
+fn checked_slot_reaches_a_join_only_if_every_arm_preserves_it() {
+    let rs = layout();
+    let opts = CompileOptions::default();
+    let req = CompileRequest::new(EDGES, Some(&rs), &opts);
+    for base in [Passes::NONE, Passes::default()] {
+        let lower = |reuse_texture_slots| {
+            translate_with_passes(
+                &req,
+                Passes {
+                    reuse_texture_slots,
+                    ..base
+                },
+            )
+            .unwrap()
+        };
+        let before = lower(false);
+        let after = lower(true);
+        assert_eq!(before.access, after.access);
+        assert_eq!(before.fragment_gradients, after.fragment_gradients);
+        for check in [
+            "pf_indexed_slot(pf_textures,",
+            "quad_any(denied)",
+            "quad_ballot(denied)",
+        ] {
+            assert_eq!(before.msl.matches(check).count(), 5, "{check}");
+            assert_eq!(after.msl.matches(check).count(), 3, "{check}");
+        }
+        // One arm reads the same handle, then both arms rejoin. The next
+        // diamond can replace the selected handle, so the final read checks.
+        let reused: Vec<_> = after
+            .optimizations
+            .iter()
+            .filter(|op| op.pass == "reuse_texture_slots")
+            .map(|op| op.block)
+            .collect();
+        assert_eq!(reused, [1, 2]);
+        for check in ["!is_null_texture(", ".read(", ".get_width(", "dfdx("] {
+            assert!(before.msl.contains(check));
+            assert_eq!(
+                before.msl.matches(check).count(),
+                after.msl.matches(check).count(),
+                "{check}"
+            );
+        }
     }
 }
 
@@ -289,7 +338,7 @@ fn offline_indexed_draw_libraries() {
         MetalTarget::ios(26, 0),
     ] {
         let tools = MetalToolchain::discover(target).unwrap();
-        for bytes in [MS, VS, PS, TAIL, REPEATED, FILTERED, INDEPENDENT] {
+        for bytes in [MS, VS, PS, TAIL, REPEATED, EDGES, FILTERED, INDEPENDENT] {
             let req = CompileRequest::new(bytes, Some(&rs), &opts);
             for passes in [Passes::NONE, Passes::default()] {
                 let t = translate_with_passes(&req, passes).unwrap();

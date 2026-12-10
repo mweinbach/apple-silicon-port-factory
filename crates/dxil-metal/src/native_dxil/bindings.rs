@@ -594,7 +594,7 @@ pub(super) struct Plan {
     pub fuse_mad: bool,
     /// Specialize the unsigned volume accumulator when its eight taps fit.
     pub volume_weights: bool,
-    /// Pixel texture accesses covered by the same block's prior selection.
+    /// Pixel texture accesses covered by a prior selection on every incoming path.
     pub reused_texture_slots: std::collections::BTreeSet<super::ir::Id>,
     pub memory: super::memory::Layout,
     pub ordered: super::raster_order::Layout,

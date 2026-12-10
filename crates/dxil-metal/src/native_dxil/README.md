@@ -127,12 +127,14 @@ configuration and has no whole-frame promotion evidence.
 
 The opt-in `experimental-indexed-reuse` feature enables
 `Passes::reuse_texture_slots` in fragment shaders. A checked directory
-entry can supply another explicit sample, load or size query in the same
-block when both use the same verified binding row and SSA index. The
-first check retains its quad rejection vote when helpers are required.
+entry can supply another explicit sample, load or size query when all
+incoming paths leave the same verified binding row and SSA index selected.
+The first check retains its quad rejection vote when helpers are required.
 Each instruction keeps its own null test and actual texture read. An
-implicit sample, derivative, different selection, discard, effect or block
-boundary invalidates the proof. `indexed_draw::physical` covers divergent
+implicit sample, derivative, different selection, discard, effect or
+unknown predecessor invalidates the proof. A single reverse-postorder
+pass treats every unvisited predecessor as unknown, so loop headers cannot
+inherit a selection from a previous iteration. `indexed_draw::physical` covers divergent
 indices, uncovered neighbors, nulls and unwritten slots in both vertex and
 mesh pipelines, including cache-only playback.
 

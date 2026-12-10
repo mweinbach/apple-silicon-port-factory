@@ -565,19 +565,31 @@ fn terminal_texture_writes(
 }
 
 /// An indexed draw directory and the original table are immutable for a draw.
-/// In one straight-line run of a pixel block the exact same handle resolves to
-/// the exact same slot. Every participating lane either passed the first check
-/// or already took its rejection exit. A derivative (including any elected
-/// lookup), an effect, an unknown instruction or a new block ends that proof.
+/// Carry the last checked texture row across an edge only when every incoming
+/// path leaves that row in the per-lane slot. A lane that failed the original
+/// check already took the rejection exit. A derivative (including any elected
+/// lookup), an effect or an unknown instruction ends that proof.
 /// Never reuse a texel value, skip the null test or change the access contract.
 pub(super) fn reuse_texture_slots(ir: &Shader, plan: &mut Plan, changes: &mut Vec<Optimization>) {
     use super::{graphics, indexed};
     if ir.disable_optimizations || plan.indexed_draw() != Some(crate::ShaderStage::Fragment) {
         return;
     }
-    for b in &ir.blocks {
-        let mut selected = None;
-        for i in &b.code {
+    let (Ok(order), Ok(pred)) = (cfg::order(&ir.blocks), cfg::predecessors(&ir.blocks)) else {
+        return;
+    };
+    // A single reverse-postorder pass suffices. An unseen predecessor
+    // (including every loop backedge) contributes None. In particular a
+    // loop-carried index must be checked again for each dynamic definition.
+    let mut outgoing = vec![None; ir.blocks.len()];
+    for block in order {
+        let mut selected = pred[block].split_first().and_then(|(&first, rest)| {
+            let row = outgoing[first]?;
+            rest.iter()
+                .all(|&p| outgoing[p] == Some(row))
+                .then_some(row)
+        });
+        for i in &ir.blocks[block].code {
             if graphics::derivative(i) {
                 selected = None;
                 continue;
@@ -614,10 +626,11 @@ pub(super) fn reuse_texture_slots(ir: &Shader, plan: &mut Plan, changes: &mut Ve
                 changes.push(Optimization::inst(
                     "reuse_texture_slots",
                     i,
-                    "reuse the checked slot of the same pixel texture handle in this block",
+                    "reuse the pixel texture slot checked on every incoming path",
                 ));
             }
         }
+        outgoing[block] = selected;
     }
 }
 

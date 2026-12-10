@@ -29,6 +29,8 @@ const PS: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.ps.dxil");
 const TAIL: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.tail.dxil");
+const EDGES: &[u8] =
+    include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.edges.dxil");
 const REPEATED: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.repeated.dxil");
 const INDEPENDENT: &[u8] =
@@ -484,6 +486,7 @@ pub(super) fn run(q: &Queue) {
     passes::run(q);
     terminal(q);
     repeated_reads(q);
+    joined_reads(q);
     independent_loops(q);
     vertex::run(q);
 }
@@ -657,6 +660,40 @@ fn independent_loops(q: &Queue) {
             f.submit(
                 q,
                 f.direct(mesh, 4, words),
+                jobs,
+                None,
+                Some("texture SRV t33"),
+            );
+        }
+    }
+}
+
+fn joined_reads(q: &Queue) {
+    let f = Draw::with(q, VS, EDGES);
+    f.sampler();
+    f.write(TILE + 32, Some(&f.b), mip(1));
+    let jobs = [7, 8];
+    let clear = [-1.; 4];
+    for mesh in [false, true] {
+        // Only odd lanes replace the selection with a null. The last load
+        // must switch back to the original before contributing to ddx.
+        let a = [2., 11., 55., 11.];
+        let b = [46., 33., 55., 44.];
+        f.submit(q, f.direct(mesh, 4, [0, 0, 65, 0]), jobs, None, None);
+        f.expect([a, b, a, b]);
+        f.submit(q, f.direct(mesh, 1, [0, 0, 65, 0]), jobs, None, None);
+        f.expect([a, clear, clear, clear]);
+        // A bypass leaves the original selection in place on every path.
+        f.submit(q, f.direct(mesh, 4, [0, 32, 0, 0]), jobs, None, None);
+        let c = [2., 33., -66., 33.];
+        let null = [0., 0., -66., 0.];
+        f.expect([c, null, c, null]);
+        // The uncovered odd lane alone consults the unwritten slot. It
+        // still has to publish the failure through its covered neighbor.
+        for width in [1, 4] {
+            f.submit(
+                q,
+                f.direct(mesh, width, [0, 0, 3, 0]),
                 jobs,
                 None,
                 Some("texture SRV t33"),
