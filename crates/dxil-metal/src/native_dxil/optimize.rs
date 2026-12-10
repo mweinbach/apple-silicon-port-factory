@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 
 mod adjacent_tests;
 mod coordinates;
+mod direct_phi_edges;
 mod guarded_roots;
 mod identities;
 mod joined_arithmetic;
@@ -37,6 +38,8 @@ pub struct Passes {
     pub joined_arithmetic: bool,
     /// Combine short scalar conditions with a common exit and identical incoming values.
     pub adjacent_tests: bool,
+    /// Bypass empty jumps on the incoming edges of a parallel copy.
+    pub direct_phi_edges: bool,
     /// Shorten live ranges by grouping single-entry regions at emission.
     pub group_guards: bool,
     /// Emit single-predecessor intervals on their incoming edge in a checked compute loop.
@@ -154,6 +157,7 @@ impl Passes {
         guarded_roots: false,
         joined_arithmetic: false,
         adjacent_tests: false,
+        direct_phi_edges: false,
         group_guards: false,
         branch_regions: false,
         quad_read_loops: false,
@@ -223,6 +227,7 @@ impl Default for Passes {
             guarded_roots: cfg!(feature = "experimental-guarded-roots"),
             joined_arithmetic: cfg!(feature = "experimental-joined-arithmetic"),
             adjacent_tests: cfg!(feature = "experimental-adjacent-tests"),
+            direct_phi_edges: cfg!(feature = "experimental-direct-phi-edges"),
             group_guards: cfg!(feature = "experimental-scope-guards"),
             branch_regions: cfg!(feature = "experimental-branch-regions"),
             quad_read_loops: cfg!(feature = "experimental-quad-read-loops"),
@@ -379,6 +384,10 @@ pub(super) fn run_with(
         if passes.adjacent_tests && adjacent_tests::fold(ir, &mut changes)? {
             prune(ir, &mut original, &mut changes)?;
             validate("adjacent_tests", ir, &changes)?;
+        }
+        if passes.direct_phi_edges && direct_phi_edges::fold(ir, &original, &mut changes)? {
+            prune(ir, &mut original, &mut changes)?;
+            validate("direct_phi_edges", ir, &changes)?;
         }
         if passes.common_expressions {
             rewrite(ir, Rewrite::CommonExpressions, &mut changes)?;
@@ -1646,6 +1655,130 @@ mod tests {
             result: Some(id),
             op,
             args: args.to_vec(),
+        }
+    }
+
+    fn empty_arms() -> Shader {
+        let values = vec![
+            Value {
+                ty: BOOL,
+                data: Data::Result,
+            },
+            Value {
+                ty: FLOAT,
+                data: Data::Bits(0),
+            },
+            Value {
+                ty: FLOAT,
+                data: Data::Bits(0x8000_0000),
+            },
+            Value {
+                ty: FLOAT,
+                data: Data::Result,
+            },
+            Value {
+                ty: FLOAT,
+                data: Data::Result,
+            },
+        ];
+        let blocks = vec![
+            Block {
+                code: vec![inst(
+                    0,
+                    Op::Compare {
+                        predicate: 2,
+                        flags: 0,
+                    },
+                    &[1, 2],
+                )],
+                exit: Exit::Branch {
+                    cond: 0,
+                    yes: 1,
+                    no: 2,
+                },
+            },
+            Block {
+                code: vec![],
+                exit: Exit::Jump(3),
+            },
+            Block {
+                code: vec![],
+                exit: Exit::Jump(3),
+            },
+            Block {
+                code: vec![
+                    inst(3, Op::Phi(vec![1, 2]), &[1, 2]),
+                    inst(4, Op::Phi(vec![2, 1]), &[1, 2]),
+                ],
+                exit: Exit::Return,
+            },
+        ];
+        Shader {
+            values,
+            blocks,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn direct_edges_preserve_both_phi_orders_and_distinct_paths() {
+        let mut ir = empty_arms();
+        verify::check(&ir, None).unwrap();
+        let mut changes = Vec::new();
+        let mut original = vec![0, 1, 2, 3];
+        assert!(direct_phi_edges::fold(&mut ir, &original, &mut changes).unwrap());
+        assert_eq!(changes.len(), 1);
+        prune(&mut ir, &mut original, &mut changes).unwrap();
+        verify::check(&ir, None).unwrap();
+        let Exit::Branch { yes, no, .. } = ir.blocks[0].exit else {
+            panic!()
+        };
+        assert_ne!(yes, no);
+        for (arm, values) in [(yes, [1, 2]), (no, [2, 1])] {
+            let from = if arm == 2 { 0 } else { 1 };
+            for (phi, value) in ir.blocks[2].code.iter().zip(values) {
+                let Op::Phi(edges) = &phi.op else { panic!() };
+                let index = edges.iter().position(|&e| e == from).unwrap();
+                assert_eq!(phi.args[index], value);
+            }
+        }
+        assert!(!direct_phi_edges::fold(&mut ir, &original, &mut changes).unwrap());
+    }
+
+    #[test]
+    fn preserve_nonempty_arms_shared_predecessors_and_back_edges() {
+        for alteration in 0..4 {
+            let mut ir = empty_arms();
+            match alteration {
+                0 => ir.blocks[3].code.clear(),
+                1 => {
+                    ir.blocks[0].exit = Exit::Branch {
+                        cond: 0,
+                        yes: 1,
+                        no: 1,
+                    }
+                }
+                2 => {
+                    ir.blocks[1].exit = Exit::Jump(0);
+                    ir.blocks[2].exit = Exit::Jump(1);
+                }
+                _ => {
+                    for arm in [1, 2] {
+                        ir.blocks[arm].code.push(inst(
+                            arm + 4,
+                            Op::Binary { code: 4, flags: 0 },
+                            &[1, 2],
+                        ));
+                        ir.values.push(Value {
+                            ty: FLOAT,
+                            data: Data::Result,
+                        });
+                    }
+                }
+            }
+            let mut changes = Vec::new();
+            assert!(!direct_phi_edges::fold(&mut ir, &[0, 1, 2, 3], &mut changes).unwrap());
+            assert!(changes.is_empty());
         }
     }
 

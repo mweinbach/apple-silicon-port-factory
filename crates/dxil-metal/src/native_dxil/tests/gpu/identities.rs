@@ -262,6 +262,56 @@ fn unordered_inequalities() {
 fn reference_unordered_inequalities() {
     compare_pairs(true)
 }
+fn direct_edges(reference: bool) {
+    use super::super::identities::DIRECT;
+    let g = Gpu::new();
+    let rs = super::super::waves::two_buffers(RootDescriptorKind::Srv);
+    let opts = CompileOptions::default();
+    let req = CompileRequest::new(DIRECT, Some(&rs), &opts);
+    let mut data = Vec::new();
+    let mut expected = Vec::new();
+    for case in 0..256u32 {
+        for n in 0..32u32 {
+            let mut a = case.wrapping_mul(0x9e37_79b9);
+            let mut b = !case.rotate_left(n);
+            let tag = b ^ 0xfedc_ba98;
+            data.extend([a, b, 0xc000_0000 | n, tag]);
+            for i in 0..n {
+                (a, b) = (b, a.wrapping_add(b).wrapping_add(i));
+            }
+            expected.extend([a, b, if n == 0 { 0xcdcd_cdcd } else { b ^ tag }, n]);
+        }
+    }
+    let verify = |k: &Kernel| check_words(&g, &rs, k, &data, &expected);
+    if reference {
+        verify(&g.reference(&req));
+    } else {
+        for direct_phi_edges in [false, true] {
+            let t = translate_with_passes(
+                &req,
+                Passes {
+                    direct_phi_edges,
+                    ..Passes::default()
+                },
+            )
+            .unwrap();
+            verify(&g.native(&t));
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires physical Metal 4 and the Metal compiler"]
+fn conditional_loop_copies() {
+    direct_edges(false)
+}
+
+#[test]
+#[ignore = "requires physical Metal 4 and the reference converter"]
+fn reference_conditional_loop_copies() {
+    direct_edges(true)
+}
+
 fn adjacent(reference: bool) {
     use super::super::identities::ADJACENT;
     let g = Gpu::new();

@@ -1,5 +1,44 @@
 use super::*;
 
+pub(super) const DIRECT: &[u8] = include_bytes!("../fixtures/direct_edges.dxil");
+
+#[test]
+fn direct_edges_preserve_loop_carried_values_and_conditional_stores() {
+    let rs = waves::two_buffers(RootDescriptorKind::Srv);
+    let opts = CompileOptions::default();
+    for base in [Passes::NONE, Passes::default()] {
+        let lower = |direct_phi_edges| {
+            inspect(
+                &CompileRequest::new(DIRECT, Some(&rs), &opts),
+                Passes {
+                    direct_phi_edges,
+                    ..base
+                },
+            )
+            .unwrap()
+        };
+        let a = lower(false);
+        let b = lower(true);
+        let edits = b
+            .translation
+            .optimizations
+            .iter()
+            .filter(|o| o.pass == "direct_phi_edges")
+            .count();
+        assert!(edits >= 1);
+        assert_eq!(a.input_ir, b.input_ir);
+        assert_eq!(
+            a.output_ir.matches("Jump(").count(),
+            b.output_ir.matches("Jump(").count() + edits
+        );
+        for op in ["Branch {", "Phi(", "Dx { opcode: 140,"] {
+            let count = |s: &str| s.matches(op).count();
+            assert!(count(&a.output_ir) > 0);
+            assert_eq!(count(&a.output_ir), count(&b.output_ir));
+        }
+    }
+}
+
 pub(super) const ADJACENT: &[u8] = include_bytes!("../fixtures/adjacent_tests.dxil");
 
 #[test]
