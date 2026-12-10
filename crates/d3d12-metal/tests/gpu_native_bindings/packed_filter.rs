@@ -20,6 +20,8 @@ mod half;
 #[path = "packed_filter/precision.rs"]
 mod precision;
 
+pub(super) use half::routes::plane as half_plane;
+
 const LOW: u32 = 0x7fc0_03ff;
 const HIGH: u32 = 0x4fde_023f;
 const NAN: u32 = u32::MAX;

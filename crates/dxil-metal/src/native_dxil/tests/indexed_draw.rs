@@ -3,6 +3,7 @@ use super::*;
 mod distinct_mips;
 mod fractions;
 mod null_regions;
+mod packed_taps;
 mod shared_outputs;
 mod visibility;
 
@@ -443,16 +444,8 @@ fn early_page_rank_keeps_the_fault_ahead_of_every_lookup() {
                 assert!(fault < stop);
                 assert!(stop < rest.find("is_null_texture(").unwrap());
             }
-            for op in [
-                "pf_indexed_fault(",
-                "discard_fragment();",
-                "popcount(",
-                " = *p;",
-                "is_null_texture(",
-                ".read(",
-                "pf_checked",
-                "suffix = select(",
-            ] {
+            for op in ["pf_indexed_fault(", "discard_fragment();", "popcount(", " = *p;",
+                "is_null_texture(", ".read(", "pf_checked", "suffix = select("] {
                 assert_eq!(a.msl.matches(op).count(), b.msl.matches(op).count(), "{op}");
             }
             let n = b.optimizations.len();
@@ -1955,6 +1948,8 @@ fn offline_indexed_draw_libraries() {
             null_regions::PAIR,
             null_regions::LOOP,
             null_regions::NEXT,
+            packed_taps::PLANE,
+            packed_taps::SHIFTED,
             shared_outputs::COLORS,
             shared_outputs::ALTERED,
             shared_outputs::EFFECT,

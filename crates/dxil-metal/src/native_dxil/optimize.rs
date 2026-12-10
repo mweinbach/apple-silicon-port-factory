@@ -54,6 +54,8 @@ pub struct Passes {
     pub share_gradients: bool,
     /// Keep short lines inline in a shared 2D gradient, outline the general loop.
     pub short_gradient_lines: bool,
+    /// Reuse a single packed 2D tap across explicit levels and gradient lines.
+    pub packed_taps: bool,
     /// Simplify checked float-to-uint conversions with proven texture bounds.
     pub coordinate_casts: bool,
     /// Omit the exceptional-input guard for proven finite fractional parts.
@@ -147,6 +149,7 @@ impl Passes {
         shared_sample_guards: false,
         share_gradients: false,
         short_gradient_lines: false,
+        packed_taps: false,
         coordinate_casts: false,
         coordinate_fractions: false,
         constant_cbv: false,
@@ -209,6 +212,7 @@ impl Default for Passes {
             shared_sample_guards: cfg!(feature = "experimental-shared-sample-guards"),
             share_gradients: cfg!(feature = "experimental-shared-gradients"),
             short_gradient_lines: cfg!(feature = "experimental-short-gradient-lines"),
+            packed_taps: cfg!(feature = "experimental-packed-taps"),
             coordinate_casts: cfg!(feature = "experimental-coordinate-casts"),
             coordinate_fractions: cfg!(feature = "experimental-coordinate-fractions"),
             constant_cbv: cfg!(feature = "experimental-constant-cbv"),

@@ -20,6 +20,8 @@ mod distinct_mips;
 mod fractions;
 #[path = "indexed_draw/null_regions.rs"]
 mod null_regions;
+#[path = "indexed_draw/packed_taps.rs"]
+mod packed_taps;
 #[path = "indexed_draw/passes.rs"]
 mod passes;
 #[path = "indexed_draw/reuse.rs"]
@@ -897,6 +899,7 @@ fn filtered(q: &Queue, tex: &Resource, ps: &[u8]) {
 }
 
 pub(super) fn half(q: &Queue, tex: &Resource) {
+    packed_taps::run(q, tex);
     for ps in [FILTERED, GRADIENTS, LEVELS] {
         filtered(q, tex, ps);
     }
@@ -1809,6 +1812,7 @@ fn terminal(q: &Queue) {
 fn physical() {
     let q = Queue::new(ListType::Direct, "indexed draw tests").unwrap();
     run(&q);
+    half(&q, &crate::packed_filter::half_plane(&q));
     converters::assert_no_converters();
     let p = ShaderPipeline::global().unwrap();
     let stats = p.stats();

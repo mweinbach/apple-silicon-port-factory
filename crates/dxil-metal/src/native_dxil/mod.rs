@@ -579,6 +579,18 @@ fn plan_emission(
         optimize::share_filters(ir, plan, optimizations);
         if passes.share_levels {
             optimize::share_levels(ir, plan, optimizations, passes.level_endpoints);
+            if passes.packed_taps && plan.short_gradient_lines && !plan.shared_gradients.is_empty() {
+                if let Some(first) = ir.blocks.iter().flat_map(|b| &b.code).find(|i| {
+                    i.result.is_some_and(|id| plan.shared_levels.contains(&id))
+                }) {
+                    plan.packed_taps = true;
+                    optimizations.push(Optimization::inst(
+                        "packed_taps",
+                        first,
+                        "reuse the zero-offset packed gradient reader for explicit mip levels",
+                    ));
+                }
+            }
         }
     }
     if passes.primary_mip && (!plan.shared_levels.is_empty() || !plan.shared_gradients.is_empty()) {

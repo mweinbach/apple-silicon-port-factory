@@ -8,7 +8,7 @@ fn entry(h: &DescriptorHeap, i: usize) -> Entry {
     unsafe { (h.cpu_base as *const Entry).add(i).read_unaligned() }
 }
 
-fn plane(q: &Queue) -> Box<Resource> {
+pub(crate) fn plane(q: &Queue) -> Box<Resource> {
     upload_bytes(q, dim::TEXTURE2D, [2, 1, 1], 1, 0, 10, |_, _, x, _, _| {
         rgba([END[x as usize], 0x8000, 0xb800 + x as u16, 0x3c00])
     })
