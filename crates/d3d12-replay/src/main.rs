@@ -12,6 +12,8 @@ mod dispatch_cli;
 mod measure_cli;
 #[cfg(target_os = "macos")]
 mod pipeline_keys;
+#[cfg(target_os = "macos")]
+mod standalone_keys;
 
 #[cfg(target_os = "macos")]
 fn main() {
@@ -27,11 +29,15 @@ const USAGE: &str = "\
 usage: d3d12-replay <trace> [modes] [options]
        d3d12-replay --generate <name> --out <file>
        d3d12-replay --pipeline-keys <ShaderCache> [--pso-cache <root>]
+       d3d12-replay --standalone-keys <ShaderCache> [--target macos|ios|ios-simulator]
+       d3d12-replay --compare-standalone <baseline> <candidate> [--target macos|ios|ios-simulator]
        d3d12-replay --dispatch <snapshot> --inspect [--json]
        d3d12-replay --dispatch <snapshot> [--linear-msc | --native | --native-unoptimized | --metallib <file> --entry <name>] [--json] [--repeat N]
        d3d12-replay --measure-dispatch <snapshot> [--linear-msc] [--warmup N] [--trials N] [--seed N] [--label TEXT]
 
 sealed shader inventory:
+  --standalone-keys DIR map standalone requests to verified library identities as JSON (offline)
+  --compare-standalone  compare two sealed caches for the same request manifest (offline JSON)
   --pipeline-keys DIR   list expected pipeline keys per recipe as JSON (no device hit test)
   --pso-cache ROOT      check those keys against local device indexes under the prewarm root
 
@@ -94,6 +100,12 @@ fn run() -> anyhow::Result<()> {
     let mut out_path: Option<PathBuf> = None;
 
     let mut args = std::env::args().skip(1).peekable();
+    if args.peek().is_some_and(|a| a == "--compare-standalone") {
+        return standalone_keys::compare(args.skip(1));
+    }
+    if args.peek().is_some_and(|a| a == "--standalone-keys") {
+        return standalone_keys::run(args.skip(1));
+    }
     if args.peek().is_some_and(|a| a == "--pipeline-keys") {
         return pipeline_keys::run(args.skip(1));
     }
