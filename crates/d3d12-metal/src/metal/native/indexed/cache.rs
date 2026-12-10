@@ -22,6 +22,8 @@ use std::{
 
 #[cfg(feature = "experimental-indexed-suffixes")]
 mod suffix;
+#[cfg(feature = "experimental-indexed-payloads")]
+mod payload;
 
 // At most one full draw's and dispatch's worth of recent ranges. Evicting
 // scratch never invalidates packed bytes already referenced by a report.
@@ -51,6 +53,8 @@ struct Table<'a> {
     denied: Arc<Vec<(u32, &'static str)>>,
     views: Vec<(u32, Read<'a>)>,
     last: Option<Selection>,
+    #[cfg(feature = "experimental-indexed-payloads")]
+    retained: Option<payload::Records>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -263,6 +267,8 @@ impl<'a> Table<'a> {
             denied: Arc::new(denied),
             views,
             last: None,
+            #[cfg(feature = "experimental-indexed-payloads")]
+            retained: None,
         }
     }
 
@@ -318,6 +324,14 @@ impl<'a> Table<'a> {
             if let Some(last) = self.last.as_mut().filter(|last| last.blocked == blocked) {
                 last.excluded = excluded;
             } else {
+                #[cfg(feature = "experimental-indexed-payloads")]
+                let selection = match self.retained.take().filter(|_| {
+                    texture && complete && !direct && blocked.iter().all(Option::is_none)
+                }) {
+                    Some(records) => records.select(self, index, keep, excluded, blocked)?,
+                    None => self.build(texture, index, keep, excluded, blocked)?,
+                };
+                #[cfg(not(feature = "experimental-indexed-payloads"))]
                 let selection = self.build(texture, index, keep, excluded, blocked)?;
                 let packed = selection.packed.clone();
                 self.last = complete.then_some(selection);

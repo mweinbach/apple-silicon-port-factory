@@ -70,6 +70,23 @@ pub(in crate::metal::native) struct IndexedPlacements {
 }
 
 impl IndexedPlacements {
+    // The same owners are still pinned by this submission. Rebase every
+    // diagnostic index or fall back. Preserve both epochs so replay sees
+    // barriers, nonstorage contacts and render cuts across the two uses.
+    #[cfg(feature = "experimental-indexed-payloads")]
+    pub(in crate::metal::native) fn shifted(&self, skip: u32) -> Option<Self> {
+        let slots = self
+            .slots
+            .iter()
+            .map(|&(i, r)| Some((i.checked_sub(skip)?, r)))
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self {
+            slots: Arc::new(slots),
+            barriers: self.barriers,
+            depth_epoch: self.depth_epoch,
+        })
+    }
+
     pub(in crate::metal::native) fn pin(
         &mut self,
         slot: u32,
@@ -314,6 +331,39 @@ mod tests {
         assert!(p.depth.untouched_since(later, old));
         p.depth.named(old);
         assert!(!p.depth.untouched_since(later, old));
+    }
+
+    #[cfg(feature = "experimental-indexed-payloads")]
+    #[test]
+    fn shifted_placements_keep_cuts_and_slot_numbers() {
+        let a = Range { heap: 1, lo: 0, hi: 8, owner: 1 };
+        let b = Range { heap: 1, lo: 8, hi: 16, owner: 2 };
+        let mut pins = Pins::default();
+        pins.depth = super::super::depth_history::tracked_contacts();
+        for r in [a, b] {
+            pins.activity.access(r).unwrap();
+            pins.depth.touch(r);
+        }
+        let wide = IndexedPlacements {
+            slots: Arc::new(vec![(31, a), (64, b)]),
+            barriers: pins.activity.barriers(),
+            depth_epoch: pins.depth.epoch,
+        };
+        let cut = pins.render_cut().unwrap();
+        assert!(wide.shifted(32).is_none());
+        let mut narrow = wide.shifted(31).unwrap();
+        assert_eq!(narrow.slots[0].0, 0);
+        assert_eq!(narrow.slots[1].0, 33);
+        assert_eq!(wide.slots[0].0, 31);
+        assert_eq!(narrow.barriers, wide.barriers);
+        for r in [a, b] {
+            assert!(pins.depth.untouched_since(cut, r));
+        }
+        pins.with_placements(true, |p| narrow.replay(7, p)).unwrap();
+        for r in [a, b] {
+            assert!(!pins.depth.untouched_since(cut, r));
+        }
+        assert_ne!(wide.depth_epoch, narrow.depth_epoch);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! A consumer can start inside another table in the same submission.
 //! Only reuse destination proofs for the identical physical suffix under
-//! the registry read lock. Never reuse alias, placement or dispatch decisions.
+//! the registry read lock. Always recheck aliases and dispatch state.
 use super::{Key, Policy, Table};
 use std::sync::Arc;
 
@@ -91,6 +91,8 @@ impl<'a> Table<'a> {
                 .map(|&(i, read)| (i - skip, read))
                 .collect(),
             last: None,
+            #[cfg(feature = "experimental-indexed-payloads")]
+            retained: super::payload::Records::retain(self, skip),
         }
     }
 }

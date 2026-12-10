@@ -113,6 +113,11 @@ enum Location {
 
 struct Packed {
     buffer: Shared,
+    // A rebased page table may use the original immutable texture
+    // records. Retain the allocation (and its residency) through the
+    // report's lifetime, independently of any cache eviction.
+    #[cfg(feature = "experimental-indexed-payloads")]
+    records: Option<Arc<Packed>>,
     views: u64,
     denied: Arc<Vec<(u32, &'static str)>>,
     reads: u32,
@@ -334,6 +339,8 @@ fn pack<T: Copy>(
             .copy_from_nonoverlapping(views.as_ptr(), views.len());
     }
     Ok(Packed {
+        #[cfg(feature = "experimental-indexed-payloads")]
+        records: None,
         views: buffer.0.gpuAddress() + data as u64,
         buffer,
         denied,
