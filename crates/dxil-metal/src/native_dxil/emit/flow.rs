@@ -9,8 +9,8 @@ use std::fmt::Write;
 
 mod counted;
 mod scoped;
-pub(in crate::native_dxil) use scoped::QuadReadLoops;
 pub(super) use scoped::{flush_active, masked_schedule, write_masked};
+pub(in crate::native_dxil) use scoped::{FragmentTail, QuadReadLoops};
 
 pub(super) struct Split {
     pub block: usize,

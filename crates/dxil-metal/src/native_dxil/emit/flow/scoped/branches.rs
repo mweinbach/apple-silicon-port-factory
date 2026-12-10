@@ -37,7 +37,10 @@ pub(super) enum Entry<'a> {
     Start(&'a str),
     /// The first active block may be anywhere in the suffix. A lane
     /// that returned in the masked prefix skips the suffix altogether.
-    Tail(usize),
+    Tail {
+        start: usize,
+        frontier: usize,
+    },
 }
 
 pub(super) fn write(
@@ -50,9 +53,14 @@ pub(super) fn write(
     pos: &[usize],
 ) -> Result<()> {
     let n = order.len();
-    let (start, exit) = match entry {
-        Entry::Start(exit) => (0, exit),
-        Entry::Tail(pos) => (pos, "block_id = ~0u;"),
+    let (start, exit, frontier) = match entry {
+        Entry::Start(exit) => (0, exit, 0),
+        Entry::Tail { start, frontier } => {
+            if !(start..=n).contains(&frontier) {
+                return Err(invalid("invalid fragment join boundary"));
+            }
+            (start, "block_id = ~0u;", frontier)
+        }
     };
     let mut owner = vec![None; n];
     let mut skip = vec![0; n];
@@ -95,7 +103,7 @@ pub(super) fn write(
         owner,
         skip,
     }
-    .region(out, start, n, 1, false, if start == 0 { 0 } else { n })?;
+    .region(out, start, n, 1, false, frontier)?;
     Ok(())
 }
 

@@ -33,6 +33,8 @@ pub struct Passes {
     pub record_reads: bool,
     /// Emit independent fragment loops after all derivative and quad votes.
     pub fragment_tail: bool,
+    /// Bound bypasses in the fragment schedule at proven mandatory joins.
+    pub fragment_joins: bool,
     /// Share packed-texture fallback code in repeated plane samples.
     pub share_filters: bool,
     /// Share the full filter above repeated explicit 2D mip fallbacks.
@@ -122,6 +124,7 @@ impl Passes {
         iteration_vote: false,
         record_reads: false,
         fragment_tail: false,
+        fragment_joins: false,
         share_filters: false,
         share_levels: false,
         primary_mip: false,
@@ -177,6 +180,7 @@ impl Default for Passes {
             iteration_vote: cfg!(feature = "experimental-iteration-vote"),
             record_reads: cfg!(feature = "experimental-structured-fields"),
             fragment_tail: cfg!(feature = "experimental-fragment-tail"),
+            fragment_joins: cfg!(feature = "experimental-fragment-joins"),
             share_filters: cfg!(feature = "experimental-shared-filters"),
             share_levels: cfg!(feature = "experimental-shared-levels"),
             primary_mip: cfg!(feature = "experimental-primary-mip"),

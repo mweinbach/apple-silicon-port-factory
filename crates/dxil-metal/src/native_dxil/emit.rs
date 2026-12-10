@@ -16,13 +16,14 @@ mod record_reads;
 mod sample_join;
 mod sample_run;
 pub(super) use constant_srv::ConstantSrvs;
-pub(super) use flow::QuadReadLoops;
+pub(super) use flow::{FragmentTail, QuadReadLoops};
 pub(super) use record_reads::RecordReads;
 pub(super) use sample_join::SampleJoins;
 pub(super) use sample_run::SampleRuns;
 
 pub(super) fn plan_fragment_tail(
     ir: &Shader,
+    fragment_joins: bool,
     plan: &mut Plan,
     changes: &mut Vec<super::Optimization>,
 ) {
@@ -42,7 +43,20 @@ pub(super) fn plan_fragment_tail(
                 value: None,
                 reason: format!("{} blocks follow the final quad operation", blocks.len()),
             });
-            plan.fragment_tail = blocks;
+            plan.fragment_tail.blocks = blocks;
+            if fragment_joins {
+                let required = schedule.mandatory_joins(ir);
+                if let Some(&block) = required.first() {
+                    changes.push(super::Optimization {
+                        pass: "fragment_joins",
+                        block,
+                        instruction: None,
+                        value: None,
+                        reason: "bound pending fragment destinations at mandatory joins".into(),
+                    });
+                    plan.fragment_tail.required = required;
+                }
+            }
         }
     }
 }
@@ -343,7 +357,7 @@ pub(super) fn body_with(
         let mut collective = String::new();
         let mut text = String::new();
         let needs_mask =
-            masked && !plan.fragment_tail.contains(&n) && !plan.quad_read_loops.contains(n);
+            masked && !plan.fragment_tail.blocks.contains(&n) && !plan.quad_read_loops.contains(n);
         let comment = if needs_mask { &mut collective } else { &mut text };
         writeln!(comment, "// block {n}").unwrap();
         if ir.sample_joins.skip_arm(n) {

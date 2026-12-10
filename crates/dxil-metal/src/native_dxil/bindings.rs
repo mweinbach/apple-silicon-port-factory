@@ -580,7 +580,7 @@ pub(super) struct Plan {
     /// Fixed offsets within a single checked structured SRV element.
     pub record_reads: super::emit::RecordReads,
     /// Whole blocks scheduled after the last fragment collective.
-    pub fragment_tail: std::collections::BTreeSet<usize>,
+    pub fragment_tail: super::emit::FragmentTail,
     /// Result to the packed plane helper kind (line or single location).
     pub shared_filters: BTreeMap<super::ir::Id, bool>,
     /// Explicit 2D levels with a common filter and a per-site LOD operand.

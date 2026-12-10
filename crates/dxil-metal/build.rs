@@ -172,6 +172,9 @@ fn main() {
     if cfg!(feature = "experimental-fragment-tail") {
         key.bytes(b"experimental-fragment-tail");
     }
+    if cfg!(feature = "experimental-fragment-joins") {
+        key.bytes(b"experimental-fragment-joins");
+    }
     if cfg!(feature = "experimental-branch-regions") {
         key.bytes(b"experimental-branch-regions");
     }

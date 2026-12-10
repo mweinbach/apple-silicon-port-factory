@@ -112,7 +112,46 @@ pub(in super::super) struct MaskedSchedule {
     joins: Vec<Option<usize>>,
 }
 
+/// Every scheduled block here still executes its original transfers and
+/// phi copies. Only a mask known to be true for every lane can be omitted.
+#[derive(Default)]
+pub(in crate::native_dxil) struct FragmentTail {
+    pub(in crate::native_dxil) blocks: BTreeSet<usize>,
+    pub(in crate::native_dxil) required: BTreeSet<usize>,
+}
+
 impl MaskedSchedule {
+    /// Record joins reached by every lane that completes the preceding
+    /// schedule. Forward targets include bypasses and every loop exit.
+    /// Back edges finish inside the enclosing lexical loop. Never apply
+    /// this reasoning to its header, parked lanes or body. A source
+    /// return parks a lane permanently, including across the tail cut.
+    pub(in super::super) fn mandatory_joins(&self, ir: &Shader) -> BTreeSet<usize> {
+        let mut positions = vec![0; self.order.len()];
+        for (i, &b) in self.order.iter().enumerate() {
+            positions[b] = i;
+        }
+        let mut required = BTreeSet::new();
+        let mut until = 0;
+        let mut end = 0;
+        for (i, &b) in self.order.iter().enumerate() {
+            if let Some(members) = self.loops.get(&b) {
+                end = end.max(i + members.len());
+            }
+            if i != 0 && i >= end && i >= until {
+                required.insert(b);
+            }
+            let exit = &ir.blocks[b].exit;
+            if matches!(exit, crate::native_dxil::ir::Exit::Return) {
+                break;
+            }
+            for to in exit.targets() {
+                until = until.max(positions[to]);
+            }
+        }
+        required
+    }
+
     /// A fragment vote may still consume helper lanes through the final
     /// derivative's complete outer nest. After that point every indexed
     /// access uses the ordinary per-lane fault path. Keep the prefix in
@@ -213,7 +252,7 @@ pub(in super::super) fn write_masked(
     blocks: &[String],
     exit: &str,
     vote: Option<crate::native_dxil::indexed::Vote>,
-    tail: &BTreeSet<usize>,
+    tail: &FragmentTail,
     read_loops: &QuadReadLoops,
 ) -> Result<()> {
     let MaskedSchedule {
@@ -225,11 +264,11 @@ pub(in super::super) fn write_masked(
     indented(out, "uint block_id = 0u;", 1);
     let mut i = 0;
     while let Some(&b) = order.get(i) {
-        if tail.contains(&b) {
+        if tail.blocks.contains(&b) {
             if !ends.is_empty()
                 || vote != Some(crate::native_dxil::indexed::Vote::Quad)
-                || tail.len() != order.len() - i
-                || order[i..].iter().any(|block| !tail.contains(block))
+                || tail.blocks.len() != order.len() - i
+                || order[i..].iter().any(|block| !tail.blocks.contains(block))
             {
                 return Err(super::invalid("invalid fragment schedule boundary"));
             }
@@ -237,11 +276,17 @@ pub(in super::super) fn write_masked(
             for (j, &block) in order.iter().enumerate() {
                 pos[block] = j;
             }
+            // Even a lane skipping the first tail block must arrive by
+            // the first mandatory join. With no proof keep every guard.
+            let frontier = order[i..]
+                .iter()
+                .position(|b| tail.required.contains(b))
+                .map_or(order.len(), |j| i + j);
             branches::write(
                 out,
                 ir,
                 blocks,
-                branches::Entry::Tail(i),
+                branches::Entry::Tail { start: i, frontier },
                 &order,
                 &loops,
                 &pos,
@@ -278,11 +323,15 @@ pub(in super::super) fn write_masked(
         }
         let depth = 1 + ends.len();
         indented(out, "{", depth);
-        indented(
-            out,
-            &format!("const bool pf_live = block_id == {b}u;"),
-            depth + 1,
-        );
+        if tail.required.contains(&b) {
+            indented(out, "const bool pf_live = true;", depth + 1);
+        } else {
+            indented(
+                out,
+                &format!("const bool pf_live = block_id == {b}u;"),
+                depth + 1,
+            );
+        }
         if local.is_none() {
             indented(out, &blocks[b], depth + 1);
         }
@@ -518,7 +567,7 @@ mod tests {
                 &blocks,
                 "return;",
                 None,
-                &BTreeSet::new(),
+                &Default::default(),
                 &Default::default(),
             )?;
             for block in &blocks {
@@ -607,6 +656,10 @@ mod tests {
         let (start, tail) = schedule.fragment_tail(&ir).unwrap();
         assert_eq!(start, 5);
         assert_eq!(tail, BTreeSet::from([5, 6, 7, 8, 9]));
+        let tail = FragmentTail {
+            blocks: tail,
+            ..Default::default()
+        };
         let blocks: Vec<_> = (0..ir.blocks.len())
             .map(|b| format!("visit_{b}();"))
             .collect();
@@ -630,7 +683,7 @@ mod tests {
         assert!(s.find("if (block_id == 9u)").unwrap() < s.find("visit_9();").unwrap());
         assert_eq!(s.matches("block_id = ~0u;").count(), 2, "{s}");
         let mut broken = tail;
-        broken.remove(&9);
+        broken.blocks.remove(&9);
         assert!(write_masked(
             &mut String::new(),
             &ir,
@@ -645,6 +698,96 @@ mod tests {
         let last = ir.blocks[3].code.pop().unwrap();
         ir.blocks[8].code.push(last);
         assert!(masked_schedule(&ir).unwrap().fragment_tail(&ir).is_none());
+    }
+
+    #[test]
+    fn mandatory_joins_keep_bypasses_and_parked_returns() {
+        use crate::native_dxil::indexed::Vote;
+        let branch = |yes, no| Exit::Branch { cond: 0, yes, no };
+        // Lanes can skip 1 and 3. All lanes reach 2 (the last derivative)
+        // and 4, but 5 can be skipped or run for a different trip count.
+        let mut ir = guarded_graph(vec![
+            branch(1, 2),
+            Exit::Jump(2),
+            branch(3, 4),
+            Exit::Jump(4),
+            branch(5, 6),
+            branch(5, 6),
+            Exit::Return,
+        ]);
+        ir.blocks[2].code.push(Inst {
+            loc: Location {
+                block: 2,
+                instruction: 0,
+            },
+            result: None,
+            op: Op::Dx {
+                opcode: 60,
+                callee: 0,
+            },
+            args: vec![],
+        });
+        let schedule = masked_schedule(&ir).unwrap();
+        let (start, blocks) = schedule.fragment_tail(&ir).unwrap();
+        assert_eq!(start, 3);
+        let required = schedule.mandatory_joins(&ir);
+        assert_eq!(required, BTreeSet::from([2, 4, 6]));
+        let body: Vec<_> = (0..ir.blocks.len())
+            .map(|i| format!("visit_{i}();"))
+            .collect();
+        let render = |required| {
+            let mut s = String::new();
+            let tail = FragmentTail {
+                blocks: blocks.clone(),
+                required,
+            };
+            write_masked(
+                &mut s,
+                &ir,
+                &body,
+                "finish();",
+                Some(Vote::Quad),
+                &tail,
+                &Default::default(),
+            )
+            .unwrap();
+            for line in &body {
+                assert_eq!(s.matches(line).count(), 1);
+            }
+            for keep in [
+                "pf_live = block_id == 1u",
+                "if (block_id == 3u)",
+                "while (block_id == 5u);",
+            ] {
+                assert!(s.contains(keep), "{s}");
+            }
+            s
+        };
+        let before = render(BTreeSet::new());
+        let after = render(required);
+        for guard in ["pf_live = block_id == 2u", "if (block_id == 4u)"] {
+            assert!(before.contains(guard), "{before}");
+            assert!(!after.contains(guard), "{after}");
+        }
+        assert_eq!(after.matches("const bool pf_live = true;").count(), 1);
+
+        ir.blocks[1].exit = Exit::Return;
+        assert!(masked_schedule(&ir)
+            .unwrap()
+            .mandatory_joins(&ir)
+            .is_empty());
+        ir.blocks[1].exit = Exit::Jump(2);
+        ir.values.push(Value {
+            ty: UINT,
+            data: Data::Bits(0),
+        });
+        ir.blocks[0].exit = Exit::Switch {
+            selector: 1,
+            default: 1,
+            cases: vec![(0, 2), (1, 6)],
+        };
+        let marked = masked_schedule(&ir).unwrap().mandatory_joins(&ir);
+        assert_eq!(marked, BTreeSet::from([6]));
     }
 
     fn guarded_graph(exits: Vec<Exit>) -> Shader {
@@ -715,6 +858,7 @@ mod tests {
             exits.push(Exit::Return);
             let ir = guarded_graph(exits);
             let text = render_mode(&ir, GuardMode::Branches);
+            let mut mandatory: BTreeSet<_> = (1..ir.blocks.len()).collect();
             for votes in 0..32u32 {
                 let choose = |b: usize| votes & (1u32 << b) != 0;
                 let mut seen = Vec::new();
@@ -760,7 +904,12 @@ mod tests {
                     });
                 }
                 assert_eq!(seen, expected, "{text}");
+                mandatory.retain(|b| expected.contains(b));
             }
+            assert_eq!(
+                masked_schedule(&ir).unwrap().mandatory_joins(&ir),
+                mandatory
+            );
         }
     }
 

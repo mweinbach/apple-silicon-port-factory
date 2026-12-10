@@ -1719,6 +1719,7 @@ fn independent_loops_keep_helper_inputs_and_faults() {
                     &req,
                     Passes {
                         fragment_tail,
+                        fragment_joins: false,
                         ..base
                     },
                 )
