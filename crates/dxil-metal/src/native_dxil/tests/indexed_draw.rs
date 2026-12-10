@@ -14,6 +14,9 @@ const CLIPPED: &[u8] = include_bytes!("../fixtures/indexed_draw.clipped.dxil");
 const FIELDS: &[u8] = include_bytes!("../fixtures/indexed_draw.fields.dxil");
 const DEPENDENT: &[u8] = include_bytes!("../fixtures/indexed_draw.dependent.dxil");
 const EDGES: &[u8] = include_bytes!("../fixtures/indexed_draw.edges.dxil");
+const EXTENTS: &[u8] = include_bytes!("../fixtures/indexed_draw.extents.dxil");
+const SEPARATE: &[u8] = include_bytes!("../fixtures/indexed_draw.separate.dxil");
+const PARTIAL: &[u8] = include_bytes!("../fixtures/indexed_draw.partial.dxil");
 const REBASED: &[u8] = include_bytes!("../fixtures/indexed_draw.rebased.dxil");
 const REPEATED: &[u8] = include_bytes!("../fixtures/indexed_draw.repeated.dxil");
 const INDEPENDENT: &[u8] = include_bytes!("../fixtures/indexed_draw.independent.dxil");
@@ -98,6 +101,86 @@ fn terminal_selection_retains_coordinates_without_electing_outputless_pairs() {
         assert!(t.msl.contains("pf_output_lane = false; discard_fragment()"));
         assert!(t.msl.contains("quad_any(pf_pending)"));
         assert!(indexed::texture_range(&t.access).unwrap().unwrap().sampled);
+    }
+}
+
+#[test]
+fn checked_dimensions_require_a_dominating_mip_zero_of_the_same_view() {
+    let opts = CompileOptions::default();
+    let rs = layout();
+    for base in [Passes::NONE, Passes::default()] {
+        let lower = |bytes: &[u8], reuse_texture_slots, mip_extents| {
+            translate_with_passes(
+                &CompileRequest::new(bytes, Some(&rs), &opts),
+                Passes {
+                    reuse_texture_slots,
+                    mip_extents,
+                    ..base
+                },
+            )
+            .unwrap()
+        };
+        let a = lower(EXTENTS, true, false);
+        let mut b = lower(EXTENTS, true, true);
+        // The same DXIL reads the requested mip through a CBV between
+        // the queries. Only the inline root-constant layout is transparent.
+        let cbv = cbv_layout();
+        let pointer = translate_with_passes(
+            &CompileRequest::new(EXTENTS, Some(&cbv), &opts),
+            Passes {
+                reuse_texture_slots: true,
+                mip_extents: true,
+                ..base
+            },
+        )
+        .unwrap();
+        assert!(!pointer
+            .optimizations
+            .iter()
+            .any(|o| o.pass == "mip_extents"));
+        assert_eq!(pointer.msl.matches("get_num_mip_levels()").count(), 3);
+        assert_eq!(a.access, b.access);
+        assert_eq!(a.fragment_gradients, b.fragment_gradients);
+        for op in [
+            "get_num_mip_levels()",
+            "get_width(",
+            "get_height(",
+            "!is_null_texture(",
+        ] {
+            assert_eq!(a.msl.matches(op).count(), 3, "{op}");
+            assert_eq!(b.msl.matches(op).count(), 1, "{op}");
+        }
+        for op in ["pf_indexed_slot(pf_textures,", "pf_indexed_fault("] {
+            assert_eq!(a.msl.matches(op).count(), b.msl.matches(op).count(), "{op}");
+        }
+        assert_eq!(b.msl.matches(" >> min(mip, 31u)").count(), 2);
+        assert_eq!(
+            b.msl
+                .matches("select(uint2(0u), extent, bool2(mip < ")
+                .count(),
+            2
+        );
+        assert_eq!(
+            b.optimizations
+                .iter()
+                .filter(|o| o.pass == "mip_extents")
+                .count(),
+            2
+        );
+        b.optimizations.retain(|o| o.pass != "mip_extents");
+        assert_eq!(a.optimizations, b.optimizations);
+        for (code, reuse) in [
+            (PARTIAL, true),
+            (SEPARATE, true),
+            (EXTENTS, false),
+            (MS, true),
+            (VS, true),
+        ] {
+            let before = lower(code, reuse, false);
+            let after = lower(code, reuse, true);
+            assert_eq!(before.msl, after.msl);
+            assert_eq!(before.optimizations, after.optimizations);
+        }
     }
 }
 
@@ -826,6 +909,9 @@ fn offline_indexed_draw_libraries() {
             TAIL,
             REPEATED,
             REBASED,
+            EXTENTS,
+            SEPARATE,
+            PARTIAL,
             EDGES,
             DEPENDENT,
             FIELDS,

@@ -428,6 +428,25 @@ fn emit_slot(
     }
     let srv = r.class == Class::Srv;
     writeln!(s, "  {{ // {} dx.op {op}", i.loc).unwrap();
+    if op == 72 {
+        let id = i.result.unwrap();
+        if let Some(&base) = plan.mip_extents.get(&id) {
+            // The base is the view's own level zero. Halve each dimension
+            // with floor and clamp to one. An invalid level keeps the view
+            // count but returns zero sizes. A written null has no levels.
+            // Bound the shift separately, since select evaluates both arms.
+            writeln!(
+                s,
+                "    uint mip = {};
+    uint2 extent = max(uint2(1u), v{base}.xy >> min(mip, 31u));
+    v{id} = uint4(select(uint2(0u), extent, bool2(mip < v{base}.w)), 0u, v{base}.w);
+  }}",
+                v(1)?
+            )
+            .unwrap();
+            return Ok(());
+        }
+    }
     if op == 72 && matches!(r.kind, Kind::Raw | Kind::Structured { .. }) {
         bound_buffer(s, plan, r)?;
         let stride = match r.kind {

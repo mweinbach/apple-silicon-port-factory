@@ -517,6 +517,9 @@ fn plan_emission(
             }
             if passes.reuse_texture_slots {
                 optimize::reuse_texture_slots(ir, plan, optimizations);
+                if passes.mip_extents {
+                    optimize::mip_extents(ir, plan, optimizations);
+                }
                 if passes.group_texture_loads {
                     plan.texture_loads = texture::LoadGroups::derive(ir, plan, optimizations);
                 }

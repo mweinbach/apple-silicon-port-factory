@@ -157,6 +157,18 @@ and then the lowest lane at that site. A loop with a discard, derivative,
 nested loop, effect, unrecognized operation or ambiguous exit keeps its
 original schedule. A root SRV with no view length also rules out the pass. The pass uses a separate cache namespace.
 
+The opt-in `experimental-mip-extents` feature reuses a level-zero
+`GetDimensions` on a checked fragment Texture2D. Every predecessor must
+carry the same query and view. An intervening read of inline root words
+leaves the checked slot intact. A buffer-backed constant load remains
+a barrier to reuse. Halving each view dimension with floor
+and clamping to one follows [Metal's mipmap layout](https://developer.apple.com/library/archive/documentation/Miscellaneous/Conceptual/MetalProgrammingGuide/Mem-Obj/Mem-Obj.html).
+The shift stays in range even for a rejected mip. Invalid levels return
+zero sizes and retain the view count. An explicit null has count zero.
+[Direct3D resinfo, §22.4.14](https://microsoft.github.io/DirectX-Specs/d3d/archive/D3D11_3_FunctionalSpec.htm)
+defines dimensions relative to the bound view. For mips hidden by an LOD
+clamp this preserves the existing dimensions of the view.
+
 The opt-in `experimental-shared-texture-base` feature selects the table
 or sparse directory base once for repeated indexed fragment reads of
 2D float textures. The checked register and slot intervals must have a

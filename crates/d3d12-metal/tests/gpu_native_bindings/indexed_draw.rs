@@ -37,6 +37,8 @@ const DEPENDENT: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.dependent.dxil");
 const EDGES: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.edges.dxil");
+const EXTENTS: &[u8] =
+    include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.extents.dxil");
 const REBASED: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.rebased.dxil");
 const REPEATED: &[u8] =
@@ -541,6 +543,7 @@ pub(super) fn run(q: &Queue) {
     terminal(q);
     repeated_reads(q);
     rebased_reads(q);
+    mip_extents(q);
     joined_reads(q);
     dependent_reads(q);
     structured_fields(q);
@@ -968,6 +971,74 @@ fn joined_reads(q: &Queue) {
                 Some("texture SRV t33"),
             );
         }
+    }
+}
+
+fn mip_extents(q: &Queue) {
+    let f = Draw::with(q, VS, EXTENTS);
+    f.sampler();
+    let odd = Resource::new_committed_default(
+        &ResourceDesc {
+            Dimension: dim::TEXTURE2D,
+            Width: 19,
+            Height: 7,
+            DepthOrArraySize: 1,
+            MipLevels: 5,
+            SampleCount: 1,
+            Format: 2,
+            ..Default::default()
+        },
+        &HeapProperties {
+            Type: heap_type::DEFAULT,
+            ..Default::default()
+        },
+        "odd view extents",
+    )
+    .unwrap();
+    // Hand-derived from the guest view. The shader only queries dimensions.
+    // The last three levels of the full image have already reached height one.
+    let full = [19 + 32 * 7, 9 + 32 * 3, 4 + 32, 2 + 32, 1 + 32];
+    let view = &full[1..4];
+    let expect = |sizes: &[u32], first: u32, second: u32| {
+        let sample = |i: u32| sizes.get(i as usize).copied().unwrap_or(0) as f32;
+        [
+            sample(0),
+            sample(first),
+            sample(second),
+            (sizes.len() * 1057) as f32,
+        ]
+    };
+    let bounded = desc(&[2, 4, 0x1688, 0, 1, 3]);
+    for mesh in [false, true] {
+        f.write(TILE + 31, Some(&odd), desc(&[2, 4, 0x1688, 0, 0, 5]));
+        for (first, second) in [
+            (0, 0),
+            (1, 2),
+            (2, 3),
+            (4, 5),
+            (5, 1),
+            (31, 32),
+            (u32::MAX, 127),
+        ] {
+            let list = f.direct(mesh, 4, [0, 0, first, second + 1]);
+            f.write(TILE + 32, Some(&odd), bounded);
+            f.submit(q, list, [7, 8], None, None);
+            let a = expect(&full, first, second);
+            let b = expect(view, first, second);
+            f.expect([a, b, a, b]);
+        }
+        let list = f.direct(mesh, 4, [0, 0, 2, 0]);
+        f.write(TILE + 32, None, mip(0));
+        f.submit(q, list, [7, 8], None, None);
+        let a = expect(&full, 2, 2);
+        f.expect([a, [0.; 4], a, [0.; 4]]);
+        f.submit(
+            q,
+            f.direct(mesh, 4, [0, 1, 0, 0]),
+            [7, 8],
+            None,
+            Some("texture SRV t33"),
+        );
     }
 }
 

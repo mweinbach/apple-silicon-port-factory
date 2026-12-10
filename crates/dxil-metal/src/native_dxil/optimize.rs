@@ -43,6 +43,8 @@ pub struct Passes {
     pub constant_cbv: bool,
     /// Select the immutable record base once for repeated pixel texture lookups.
     pub share_texture_base: bool,
+    /// Reuse a dominating level-zero view query for later mip dimensions.
+    pub mip_extents: bool,
     /// Reuse a checked pixel texture slot for repeated reads of one handle.
     pub reuse_texture_slots: bool,
     /// Group independent explicit pixel reads under one checked null test.
@@ -97,6 +99,7 @@ impl Passes {
         coordinate_casts: false,
         constant_cbv: false,
         share_texture_base: false,
+        mip_extents: false,
         reuse_texture_slots: false,
         group_texture_loads: false,
         common_expressions: false,
@@ -137,6 +140,7 @@ impl Default for Passes {
             coordinate_casts: cfg!(feature = "experimental-coordinate-casts"),
             constant_cbv: cfg!(feature = "experimental-constant-cbv"),
             share_texture_base: cfg!(feature = "experimental-shared-texture-base"),
+            mip_extents: cfg!(feature = "experimental-mip-extents"),
             reuse_texture_slots: cfg!(feature = "experimental-indexed-reuse"),
             group_texture_loads: cfg!(feature = "experimental-grouped-texture-loads"),
             common_expressions: true,
@@ -631,9 +635,15 @@ pub(super) fn reuse_texture_slots(ir: &Shader, plan: &mut Plan, changes: &mut Ve
                     ..
                 }
             ) {
-                // AnnotateHandle checks the binding's type at translation
-                // time. It never selects or mutates a slot in MSL.
-                if !pure(i) && !matches!(i.op, Op::Dx { opcode: 216, .. }) {
+                // Loading inline root words cannot rebind a texture or
+                // publish a fault. Keep ordinary CBV and table accesses
+                // as barriers. AnnotateHandle only verifies the type.
+                let inline = matches!(i.op, Op::Dx { opcode: 59, .. })
+                    && matches!(
+                        plan.access[plan.handles[&i.args[0]]].binding,
+                        super::Binding::Constants { .. }
+                    );
+                if !inline && !pure(i) && !matches!(i.op, Op::Dx { opcode: 216, .. }) {
                     selected = None;
                 }
                 continue;
@@ -661,6 +671,63 @@ pub(super) fn reuse_texture_slots(ir: &Shader, plan: &mut Plan, changes: &mut Ve
             }
         }
         outgoing[block] = selected;
+    }
+}
+
+/// Reuse a dominating mip-zero dimensions result for exactly the same
+/// checked view. Track the producer SSA id as well as the descriptor row:
+/// a join of different producers cannot name either source in every lane.
+pub(super) fn mip_extents(ir: &Shader, plan: &mut Plan, changes: &mut Vec<Optimization>) {
+    use super::{indexed, ResourceKind};
+    if ir.disable_optimizations
+        || plan.reused_texture_slots.is_empty()
+        || plan.indexed_draw() != Some(crate::ShaderStage::Fragment)
+    {
+        return;
+    }
+    let (Ok(order), Ok(pred)) = (cfg::order(&ir.blocks), cfg::predecessors(&ir.blocks)) else {
+        return;
+    };
+    let mut outgoing = vec![None; ir.blocks.len()];
+    for block in order {
+        // Unseen backedges never provide a previous iteration's extent.
+        let mut base = pred[block].split_first().and_then(|(&first, rest)| {
+            let shape = outgoing[first]?;
+            rest.iter()
+                .all(|&p| outgoing[p] == Some(shape))
+                .then_some(shape)
+        });
+        for i in &ir.blocks[block].code {
+            let Some(view) = indexed::selection(plan, i).filter(|a| a.guarded_texture) else {
+                continue;
+            };
+            let Some(id) = i.result else {
+                base = None;
+                continue;
+            };
+            // Existing checked-slot reuse proves the selector is unchanged
+            // and the original lookup, including fault handling, ran.
+            let row = plan.handles[&i.args[0]];
+            if !plan.reused_texture_slots.contains(&id) {
+                base = None;
+            }
+            if !matches!(i.op, Op::Dx { opcode: 72, .. })
+                || !matches!(view.kind, ResourceKind::Texture2d { .. })
+            {
+                continue;
+            }
+            if let Some((_, producer)) = base.filter(|&(old, _)| old == row) {
+                plan.mip_extents.insert(id, producer);
+                changes.push(Optimization::inst(
+                    "mip_extents",
+                    i,
+                    "derive the queried mip from the same view's level-zero dimensions",
+                ));
+            } else if bits(&ir.values, i.args[1]) == Some(0) {
+                base = Some((row, id));
+            }
+        }
+        outgoing[block] = base;
     }
 }
 
