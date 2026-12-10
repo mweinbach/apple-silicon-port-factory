@@ -157,6 +157,13 @@ and then the lowest lane at that site. A loop with a discard, derivative,
 nested loop, effect, unrecognized operation or ambiguous exit keeps its
 original schedule. A root SRV with no view length also rules out the pass. The pass uses a separate cache namespace.
 
+With `experimental-iteration-vote` the same eligible read loops use
+one quad minimum after each step. Lanes report the first fault rank,
+`UINT_MAX - 1` to continue or `UINT_MAX` to exit. A failing lane always
+wins over continued work. A ballot still picks the lowest lane at the
+earliest site. Lanes that skip the loop do no work in its body and
+stay present for the first vote.
+
 The opt-in `experimental-constant-srvs` pass applies to static raw and
 structured SRV tables on read-only indexed fragment paths. It selects an
 in-range word address or a constant zero word before each load. A grouped

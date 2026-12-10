@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(in crate::native_dxil) struct QuadReadLoops {
     members: BTreeSet<usize>,
     ranks: BTreeMap<Id, u32>,
+    iteration_vote: bool,
 }
 
 fn independent(ir: &Shader, i: &Inst) -> bool {
@@ -60,8 +61,12 @@ impl QuadReadLoops {
         ir: &Shader,
         plan: &Plan,
         changes: &mut Vec<Optimization>,
+        iteration_vote: bool,
     ) -> Self {
-        let mut out = Self::default();
+        let mut out = Self {
+            iteration_vote,
+            ..Self::default()
+        };
         if ir.disable_optimizations
             || plan.indexed_draw() != Some(ShaderStage::Fragment)
             || !graphics::uses_derivatives(ir)
@@ -134,6 +139,18 @@ impl QuadReadLoops {
             {
                 continue;
             }
+            if iteration_vote {
+                // Rank values stop at UINT_MAX - 2. Two sentinels are
+                // available because sites.len() is strictly below UINT_MAX.
+                changes.push(Optimization {
+                    pass: "iteration_vote",
+                    block: head,
+                    instruction: None,
+                    value: None,
+                    reason: "arbitrate a fault, continuation or exit with one quad reduction"
+                        .into(),
+                });
+            }
             out.members.extend(members);
             out.ranks
                 .extend(sites.iter().enumerate().map(|(n, &v)| (v, n as u32)));
@@ -158,45 +175,100 @@ impl QuadReadLoops {
     pub(in crate::native_dxil) fn rank(&self, id: Id) -> Option<u32> {
         self.ranks.get(&id).copied()
     }
+
+    pub(super) fn write(
+        &self,
+        out: &mut String,
+        ir: &Shader,
+        blocks: &[String],
+        joins: &[Option<usize>],
+        loops: &cfg::Loops,
+        head: usize,
+    ) -> Result<()> {
+        let body = step(ir, blocks, joins, loops, head)
+            .ok_or_else(|| invalid("inconsistent quad read loop"))?;
+        let g = ir
+            .graphics
+            .as_ref()
+            .ok_or_else(|| invalid("quad read loop outside graphics"))?;
+        if self.iteration_vote {
+            indented(out, "while (true) {", 1);
+        } else {
+            indented(out, &format!("while (quad_any(block_id == {head}u)) {{"), 1);
+        }
+        indented(out, "uint pf_order = ~0u, pf_failed = 0u;", 2);
+        indented(out, &format!("if (block_id == {head}u) {{"), 2);
+        indented(out, "do {", 3);
+        indented(out, &body, 4);
+        indented(out, "} while (false);", 3);
+        indented(out, "}", 2);
+        // Keep every parked lane at the vote, including helpers. A fault
+        // outranks continuation, which outranks exit. Only an actual fault
+        // reaches the ballot that breaks ties by lowest lane.
+        if self.iteration_vote {
+            indented(out, &format!("const uint first = quad_min(min(pf_order, select(~0u, ~1u, block_id == {head}u)));"), 2);
+            indented(out, "if (first == ~1u) continue;", 2);
+            indented(out, "if (first == ~0u) break;", 2);
+            indented(out, "{", 2);
+        } else {
+            indented(out, "if (quad_any(pf_order != ~0u)) {", 2);
+            indented(out, "uint first = quad_min(pf_order);", 3);
+        }
+        indented(
+            out,
+            "ushort bad = ushort(ctz(uint(ushort(quad_ballot(pf_order == first))) & 15u));",
+            3,
+        );
+        indented(
+            out,
+            "pf_indexed_fault(pf_textures, quad_broadcast(pf_failed, bad));",
+            3,
+        );
+        indented(out, g.rejected_pixel(), 3);
+        indented(out, "}", 2);
+        indented(out, "}", 1);
+        Ok(())
+    }
 }
 
-pub(super) fn write(
-    out: &mut String,
-    ir: &Shader,
-    blocks: &[String],
-    joins: &[Option<usize>],
-    loops: &cfg::Loops,
-    head: usize,
-) -> Result<()> {
-    let body = step(ir, blocks, joins, loops, head)
-        .ok_or_else(|| invalid("inconsistent quad read loop"))?;
-    let g = ir
-        .graphics
-        .as_ref()
-        .ok_or_else(|| invalid("quad read loop outside graphics"))?;
-    indented(out, &format!("while (quad_any(block_id == {head}u)) {{"), 1);
-    indented(out, "uint pf_order = ~0u, pf_failed = 0u;", 2);
-    indented(out, &format!("if (block_id == {head}u) {{"), 2);
-    indented(out, "do {", 3);
-    indented(out, &body, 4);
-    indented(out, "} while (false);", 3);
-    indented(out, "}", 2);
-    // Retain parked lanes for every vote. Only the exceptional path
-    // reduces the first source site and breaks ties by lowest lane.
-    indented(out, "if (quad_any(pf_order != ~0u)) {", 2);
-    indented(out, "uint first = quad_min(pf_order);", 3);
-    indented(
-        out,
-        "ushort bad = ushort(ctz(uint(ushort(quad_ballot(pf_order == first))) & 15u));",
-        3,
-    );
-    indented(
-        out,
-        "pf_indexed_fault(pf_textures, quad_broadcast(pf_failed, bad));",
-        3,
-    );
-    indented(out, g.rejected_pixel(), 3);
-    indented(out, "}", 2);
-    indented(out, "}", 1);
-    Ok(())
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn combined_vote_preserves_continuation_and_first_fault() {
+        const DONE: u32 = u32::MAX;
+        const AGAIN: u32 = DONE - 1;
+        // Parked, continuing, or denied at the first, second or largest
+        // allowed rank. A denied lane can still have the header block id.
+        let states = [
+            (DONE, false),
+            (DONE, true),
+            (0, false),
+            (0, true),
+            (1, true),
+            (AGAIN - 1, true),
+        ];
+        for mut index in 0..states.len().pow(4) {
+            let lanes: [_; 4] = std::array::from_fn(|_| {
+                let pair = states[index % states.len()];
+                index /= states.len();
+                pair
+            });
+            let winner = lanes
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| p.0 != DONE)
+                .map(|(n, p)| (p.0, n))
+                .min();
+            let again = lanes.iter().any(|p| p.1);
+            let first = lanes
+                .iter()
+                .map(|&(rank, live)| rank.min(if live { AGAIN } else { DONE }))
+                .min()
+                .unwrap();
+            let ballot = lanes.iter().position(|p| p.0 == first);
+            assert_eq!(first == DONE, winner.is_none() && !again);
+            assert_eq!(first == AGAIN, winner.is_none() && again);
+            assert_eq!((first < AGAIN).then(|| (first, ballot.unwrap())), winner);
+        }
+    }
 }

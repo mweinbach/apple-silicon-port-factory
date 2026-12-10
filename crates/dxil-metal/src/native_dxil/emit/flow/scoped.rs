@@ -255,7 +255,7 @@ pub(in super::super) fn write_masked(
                 if !ends.is_empty() || vote != Some(crate::native_dxil::indexed::Vote::Quad) {
                     return Err(super::invalid("invalid quad loop boundary"));
                 }
-                read_loops::write(out, ir, blocks, &joins, &loops, b)?;
+                read_loops.write(out, ir, blocks, &joins, &loops, b)?;
                 i += members.len();
                 continue;
             }

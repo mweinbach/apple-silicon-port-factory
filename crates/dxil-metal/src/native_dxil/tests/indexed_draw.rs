@@ -710,6 +710,78 @@ fn a_lengthless_root_srv_keeps_the_original_vote_positions() {
 }
 
 #[test]
+fn iteration_vote_requires_an_independent_quad_loop() {
+    let rs = layout();
+    let opts = CompileOptions::default();
+    for base in [Passes::NONE, Passes::default()] {
+        let lower = |code: &[u8], quad_read_loops, iteration_vote| {
+            translate_with_passes(
+                &CompileRequest::new(code, Some(&rs), &opts),
+                Passes {
+                    quad_read_loops,
+                    iteration_vote,
+                    ..base
+                },
+            )
+            .unwrap()
+        };
+        let a = lower(ITERATION, true, false);
+        let mut b = lower(ITERATION, true, true);
+        assert!(!b.msl.contains("quad_any(pf_order"));
+        assert!(!b.msl.contains("while (quad_any(block_id"));
+        assert_eq!(
+            b.msl
+                .matches("quad_min(min(pf_order, select(~0u, ~1u, block_id == ")
+                .count(),
+            1
+        );
+        let mut pos = 0;
+        for word in [
+            "pf_order = 0u;",
+            "pf_order = 1u;",
+            "const uint first = quad_min(",
+            "if (first == ~1u) continue;",
+            "if (first == ~0u) break;",
+            "quad_ballot(pf_order == first)",
+            "quad_broadcast(pf_failed, bad)",
+            "dfdx(",
+        ] {
+            pos += b.msl[pos..].find(word).unwrap() + word.len();
+        }
+        for word in [
+            texture_lookup(&a),
+            "!is_null_texture(",
+            ".read(",
+            "pf_indexed_fault(",
+            "dfdx(",
+        ] {
+            assert_eq!(
+                a.msl.matches(word).count(),
+                b.msl.matches(word).count(),
+                "{word}"
+            );
+        }
+        assert_eq!(
+            b.optimizations
+                .iter()
+                .filter(|v| v.pass == "iteration_vote")
+                .count(),
+            1
+        );
+        b.msl = a.msl.clone();
+        b.optimizations.retain(|v| v.pass != "iteration_vote");
+        assert_eq!(a, b);
+        assert_eq!(
+            lower(ITERATION, false, false),
+            lower(ITERATION, false, true)
+        );
+        for code in [CLIPPED, TAIL, INDEPENDENT, EDGES] {
+            assert_eq!(lower(code, true, false), lower(code, true, true));
+        }
+    }
+}
+
+#[test]
 fn quad_loop_batches_only_read_only_iterations_before_a_derivative() {
     let rs = layout();
     let opts = CompileOptions::default();
@@ -719,6 +791,7 @@ fn quad_loop_batches_only_read_only_iterations_before_a_derivative() {
                 &CompileRequest::new(bytes, Some(&rs), &opts),
                 Passes {
                     quad_read_loops,
+                    iteration_vote: false,
                     ..base
                 },
             )

@@ -27,6 +27,8 @@ pub struct Passes {
     pub branch_regions: bool,
     /// Vote on ordered descriptor failures once per independent iteration.
     pub quad_read_loops: bool,
+    /// Use one quad reduction to select fault, exit or another iteration.
+    pub iteration_vote: bool,
     /// Share a structured SRV element guard across multiple fragment reads.
     pub record_reads: bool,
     /// Emit independent fragment loops after all derivative and quad votes.
@@ -107,6 +109,7 @@ impl Passes {
         group_guards: false,
         branch_regions: false,
         quad_read_loops: false,
+        iteration_vote: false,
         record_reads: false,
         fragment_tail: false,
         share_filters: false,
@@ -156,6 +159,7 @@ impl Default for Passes {
             group_guards: cfg!(feature = "experimental-scope-guards"),
             branch_regions: cfg!(feature = "experimental-branch-regions"),
             quad_read_loops: cfg!(feature = "experimental-quad-read-loops"),
+            iteration_vote: cfg!(feature = "experimental-iteration-vote"),
             record_reads: cfg!(feature = "experimental-structured-fields"),
             fragment_tail: cfg!(feature = "experimental-fragment-tail"),
             share_filters: cfg!(feature = "experimental-shared-filters"),

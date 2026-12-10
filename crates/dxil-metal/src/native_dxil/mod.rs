@@ -527,7 +527,8 @@ fn plan_emission(
         }
         heap_lod::derive(ir, plan);
         if ordinary_draw && passes.quad_read_loops {
-            plan.quad_read_loops = emit::QuadReadLoops::derive(ir, plan, optimizations);
+            plan.quad_read_loops =
+                emit::QuadReadLoops::derive(ir, plan, optimizations, passes.iteration_vote);
         }
     }
     if stage == ShaderStage::Fragment && ordinary_draw && passes.share_texture_base {
