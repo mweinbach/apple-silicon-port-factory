@@ -168,10 +168,34 @@ pub(in crate::native_dxil) fn prologue(s: &mut String, plan: &Plan) -> Result<()
                 offset / 4
             )
             .unwrap();
+            if plan.predicated_pages {
+                s.push_str("  constant PFIndexedPage* pf_pages = pf_indirect ? pf_textures->pages : &pf_dense_page;\n");
+            }
         }
     }
     Ok(())
 }
+
+// This page describes direct addressing, never a texture. A failed
+// range check cannot read real directory memory or override the failure.
+// A written null on a sparse page selects the reserved null record. A
+// missing bit never does. Keep the rank formula identical to the shared
+// compute/graphics helper in indexed.rs.
+pub(in crate::native_dxil) const PREDICATED_PAGES: &str = r#"constant PFIndexedPage pf_dense_page = {~0u, 0u, 0u};
+inline bool pf_indexed_slot(constant PFIndexedPage* pages, uint i, bool fits, bool indirect,
+                            ulong start, thread ulong& record) {
+    bool lookup = fits & indirect;
+    uint k = select(0u, i >> 5, lookup);
+    constant PFIndexedPage* p = lookup ? pages + k : &pf_dense_page;
+    PFIndexedPage page = *p;
+    uint bit = 1u << (i & 31u);
+    bool empty = (page.nulls & bit) != 0u;
+    bool present = ((page.mask | page.nulls) & bit) != 0u;
+    uint slot = page.first + popcount(page.mask & (bit - 1u));
+    record = empty ? 0ul : (indirect ? ulong(slot) : start + ulong(i));
+    return fits & present;
+}
+"#;
 
 fn lookup(s: &mut String, plan: &Plan, a: &ResourceAccess) -> Result<()> {
     if !plan.shared_texture_base || !a.guarded_texture {
@@ -184,10 +208,18 @@ fn lookup(s: &mut String, plan: &Plan, a: &ResourceAccess) -> Result<()> {
     // A wrapped subtraction below base is therefore always >= count.
     // Keep the page read conditional, including on the sparse path. Only
     // a valid selection may form a typed record address or update the slot.
-    writeln!(
-        s,
-        "    bool fits = (v{v} - {base}u) < {count}u;
-    ulong pf_index = pf_record_start + ulong(v{v} - pf_texture_base);
+    writeln!(s, "    bool fits = (v{v} - {base}u) < {count}u;").unwrap();
+    if plan.predicated_pages {
+        writeln!(
+            s,
+            "    ulong pf_index;
+    denied = !pf_indexed_slot(pf_pages, v{v} - pf_texture_base, fits, pf_indirect, pf_record_start, pf_index);"
+        )
+        .unwrap();
+    } else {
+        writeln!(
+            s,
+            "    ulong pf_index = pf_record_start + ulong(v{v} - pf_texture_base);
     denied = !fits;
     if (fits && pf_indirect) {{
       uint slot;
@@ -195,10 +227,11 @@ fn lookup(s: &mut String, plan: &Plan, a: &ResourceAccess) -> Result<()> {
       bool present = pf_indexed_slot(pf_textures, v{v} - pf_texture_base, slot, empty);
       denied = !present;
       pf_index = empty ? 0ul : ulong(slot);
-    }}
-    if (!denied) pf_texture_slot = pf_records + 3ul * pf_index;"
-    )
-    .unwrap();
+    }}"
+        )
+        .unwrap();
+    }
+    s.push_str("    if (!denied) pf_texture_slot = pf_records + 3ul * pf_index;\n");
     Ok(())
 }
 

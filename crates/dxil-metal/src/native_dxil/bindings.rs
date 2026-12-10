@@ -623,6 +623,7 @@ pub(super) struct Plan {
     pub coordinate_casts: BTreeMap<super::ir::Id, super::optimize::CoordinateCast>,
     pub constant_cbv: std::collections::BTreeSet<super::ir::Id>,
     pub shared_texture_base: bool,
+    pub predicated_pages: bool,
     pub mip_extents: BTreeMap<super::ir::Id, super::ir::Id>,
     locations: BTreeMap<u32, ResourceLocation>,
 }
@@ -675,6 +676,7 @@ impl Plan {
             coordinate_casts: Default::default(),
             constant_cbv: Default::default(),
             shared_texture_base: false,
+            predicated_pages: false,
             mip_extents: Default::default(),
             locations: BTreeMap::new(),
         };

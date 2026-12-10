@@ -150,7 +150,7 @@ fn checked_dimensions_require_a_dominating_mip_zero_of_the_same_view() {
             assert_eq!(a.msl.matches(op).count(), 3, "{op}");
             assert_eq!(b.msl.matches(op).count(), 1, "{op}");
         }
-        for op in ["pf_indexed_slot(pf_textures,", "pf_indexed_fault("] {
+        for op in [texture_lookup(&a), "pf_indexed_fault("] {
             assert_eq!(a.msl.matches(op).count(), b.msl.matches(op).count(), "{op}");
         }
         assert_eq!(b.msl.matches(" >> min(mip, 31u)").count(), 2);
@@ -184,6 +184,116 @@ fn checked_dimensions_require_a_dominating_mip_zero_of_the_same_view() {
     }
 }
 
+fn texture_lookup(t: &Translation) -> &'static str {
+    let by_directory = "pf_indexed_slot(pf_textures,";
+    let by_page = "pf_indexed_slot(pf_pages,";
+    if t.optimizations.iter().any(|o| o.pass == "predicated_pages") {
+        assert!(!t.msl.contains(by_directory));
+        by_page
+    } else {
+        assert!(!t.msl.contains(by_page));
+        by_directory
+    }
+}
+
+#[test]
+fn predicated_pages_keep_checked_selectors_and_fault_sites() {
+    let rs = layout();
+    let opts = CompileOptions::default();
+    for base in [Passes::NONE, Passes::default()] {
+        let lower = |bytes: &[u8], share_texture_base, predicated_pages| {
+            translate_with_passes(
+                &CompileRequest::new(bytes, Some(&rs), &opts),
+                Passes {
+                    share_texture_base,
+                    predicated_pages,
+                    ..base
+                },
+            )
+            .unwrap()
+        };
+        for code in [REBASED, REPEATED, ITERATION, EDGES, GRADIENTS] {
+            assert_eq!(lower(code, false, false), lower(code, false, true));
+            let a = lower(code, true, false);
+            let mut b = lower(code, true, true);
+            let calls = |t: &Translation| {
+                t.msl
+                    .split(texture_lookup(t))
+                    .skip(1)
+                    .map(|access| access.split_once(',').unwrap().0.trim().to_owned())
+                    .collect::<Vec<_>>()
+            };
+            let sites = calls(&a);
+            if code == GRADIENTS {
+                // Four samples of the same handle leave exactly one check
+                // after reuse. Neither table optimization should then run.
+                if base.reuse_texture_slots {
+                    assert_eq!(sites.len(), 1);
+                    assert_eq!(
+                        a.optimizations
+                            .iter()
+                            .filter(|o| o.pass == "reuse_texture_slots")
+                            .count(),
+                        3
+                    );
+                    assert_eq!(a, lower(code, false, false));
+                    assert_eq!(a, b);
+                    continue;
+                }
+                assert_eq!(sites.len(), 4);
+            }
+            assert!(sites.len() >= 2);
+            assert_eq!(sites, calls(&b));
+            assert!(b
+                .msl
+                .contains("pf_indirect ? pf_textures->pages : &pf_dense_page"));
+            assert!(b.msl.contains("select(0u, i >> 5, lookup)"));
+            assert!(b.msl.contains("lookup ? pages + k : &pf_dense_page"));
+            assert!(b.msl.contains("return fits & present;"));
+            assert!(b
+                .msl
+                .contains("record = empty ? 0ul : (indirect ? ulong(slot) : start + ulong(i))"));
+            assert_eq!(
+                b.msl
+                    .matches("if (!denied) pf_texture_slot = pf_records +")
+                    .count(),
+                sites.len()
+            );
+            for token in [
+                "bool fits =",
+                "pf_indexed_fault(",
+                "pf_order =",
+                "quad_ballot(",
+                "discard_fragment()",
+                "!is_null_texture(",
+                "t.tex.read(",
+            ] {
+                let lines = |t: &Translation| {
+                    t.msl
+                        .lines()
+                        .filter(|l| l.contains(token))
+                        .map(|l| l.trim().to_owned())
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(lines(&a), lines(&b), "{token}");
+            }
+            assert_eq!(
+                b.optimizations
+                    .iter()
+                    .filter(|o| o.pass == "predicated_pages")
+                    .count(),
+                1
+            );
+            b.optimizations.retain(|o| o.pass != "predicated_pages");
+            b.msl.clone_from(&a.msl);
+            assert_eq!(a, b);
+        }
+        for bytes in [MS, VS, TAIL] {
+            assert_eq!(lower(bytes, true, false), lower(bytes, true, true));
+        }
+    }
+}
+
 #[test]
 fn repeated_pixel_lookups_share_only_the_record_base() {
     let rs = layout();
@@ -194,6 +304,7 @@ fn repeated_pixel_lookups_share_only_the_record_base() {
                 &CompileRequest::new(bytes, Some(&rs), &opts),
                 Passes {
                     share_texture_base,
+                    predicated_pages: false,
                     ..base
                 },
             )
@@ -270,7 +381,7 @@ fn checked_slots_cover_only_the_same_uninterrupted_handle() {
         assert_eq!(a.access, b.access);
         assert_eq!(a.fragment_gradients, b.fragment_gradients);
         let count = |msl: &str, pattern: &str| msl.matches(pattern).count();
-        let lookups = "pf_indexed_slot(pf_textures,";
+        let lookups = texture_lookup(&a);
         assert_eq!(count(&a.msl, lookups), 5);
         assert_eq!(count(&b.msl, lookups), 3);
         assert_eq!(count(&a.msl, "quad_any(denied)"), 3);
@@ -355,7 +466,7 @@ fn quad_loop_batches_only_read_only_iterations_before_a_derivative() {
         assert_eq!(after.msl.matches("pf_failed = v").count(), 2);
         assert_eq!(after.msl.matches("while (quad_any(block_id").count(), 1);
         for op in [
-            "pf_indexed_slot(pf_textures,",
+            texture_lookup(&before),
             "!is_null_texture(",
             ".read(",
             "dfdx(",
@@ -523,7 +634,7 @@ fn checked_slot_reaches_a_join_only_if_every_arm_preserves_it() {
         assert_eq!(before.access, after.access);
         assert_eq!(before.fragment_gradients, after.fragment_gradients);
         for check in [
-            "pf_indexed_slot(pf_textures,",
+            texture_lookup(&before),
             "quad_any(denied)",
             "quad_ballot(denied)",
         ] {
@@ -584,7 +695,7 @@ fn shared_plane_calls_keep_their_own_offsets_and_texture_checks() {
         }
         for needle in [
             "!is_null_texture(",
-            "pf_indexed_slot(pf_textures,",
+            texture_lookup(&a),
             "int2(1, 0)",
             "int2(-1, 0)",
             "gradient2d(",
@@ -634,11 +745,7 @@ fn outline_only_repeated_explicit_gradients_after_the_texture_guard() {
                     .count(),
                 4
             );
-            for needle in [
-                "!is_null_texture(",
-                "pf_indexed_slot(pf_textures,",
-                "pf_indexed_fault(",
-            ] {
+            for needle in ["!is_null_texture(", texture_lookup(&a), "pf_indexed_fault("] {
                 assert!(a.msl.contains(needle));
                 assert_eq!(
                     a.msl.matches(needle).count(),

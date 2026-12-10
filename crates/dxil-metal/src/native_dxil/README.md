@@ -157,6 +157,15 @@ and then the lowest lane at that site. A loop with a discard, derivative,
 nested loop, effect, unrecognized operation or ambiguous exit keeps its
 original schedule. A root SRV with no view length also rules out the pass. The pass uses a separate cache namespace.
 
+The optional `experimental-predicated-pages` lowering extends the shared
+texture base. Only a valid sparse lookup can select real page memory.
+Direct mode uses a constant all-present page to describe linear records.
+Rejected indices also use this metadata for the calculation, but the
+independent range test still rejects them before any record access. A
+missing sparse bit fails, a written null resolves to the reserved null
+slot, and a populated entry uses the same prefix popcount. This changes
+neither the directory layout nor the timing or order of fault votes.
+
 The opt-in `experimental-predicated-scalars` pass uses Metal selects for
 fractional parts and checked float-to-integer conversions in compute and
 ordinary fragment stages. The conversion sees an in-range operand even

@@ -43,6 +43,8 @@ pub struct Passes {
     pub constant_cbv: bool,
     /// Select the immutable record base once for repeated pixel texture lookups.
     pub share_texture_base: bool,
+    /// Select a valid page address before loading sparse texture metadata.
+    pub predicated_pages: bool,
     /// Reuse a dominating level-zero view query for later mip dimensions.
     pub mip_extents: bool,
     /// Guard exceptional scalar operands with selects before evaluating them.
@@ -101,6 +103,7 @@ impl Passes {
         coordinate_casts: false,
         constant_cbv: false,
         share_texture_base: false,
+        predicated_pages: false,
         mip_extents: false,
         predicated_scalars: false,
         reuse_texture_slots: false,
@@ -143,6 +146,7 @@ impl Default for Passes {
             coordinate_casts: cfg!(feature = "experimental-coordinate-casts"),
             constant_cbv: cfg!(feature = "experimental-constant-cbv"),
             share_texture_base: cfg!(feature = "experimental-shared-texture-base"),
+            predicated_pages: cfg!(feature = "experimental-predicated-pages"),
             mip_extents: cfg!(feature = "experimental-mip-extents"),
             predicated_scalars: cfg!(feature = "experimental-predicated-scalars"),
             reuse_texture_slots: cfg!(feature = "experimental-indexed-reuse"),
@@ -759,7 +763,12 @@ pub(super) fn mip_extents(ir: &Shader, plan: &mut Plan, changes: &mut Vec<Optimi
 /// The root and the stage's table directory are invariant during a draw.
 /// Only share the record base. Range checks, page reads, null tags and
 /// fault publication remain at each executed selection.
-pub(super) fn share_texture_base(ir: &Shader, plan: &mut Plan, changes: &mut Vec<Optimization>) {
+pub(super) fn share_texture_base(
+    ir: &Shader,
+    plan: &mut Plan,
+    changes: &mut Vec<Optimization>,
+    predicated_pages: bool,
+) {
     use super::{indexed, Binding, ResourceKind};
     if ir.disable_optimizations || plan.indexed_draw() != Some(crate::ShaderStage::Fragment) {
         return;
@@ -784,6 +793,14 @@ pub(super) fn share_texture_base(ir: &Shader, plan: &mut Plan, changes: &mut Vec
             "share the checked texture table or directory base across pixel selections",
         ));
         plan.shared_texture_base = true;
+        if predicated_pages {
+            plan.predicated_pages = true;
+            changes.push(Optimization::inst(
+                "predicated_pages",
+                first,
+                "select in-range sparse page metadata or the dense table layout",
+            ));
+        }
     }
 }
 

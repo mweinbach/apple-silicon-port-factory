@@ -183,6 +183,9 @@ pub(super) fn source_with_gradients(
     super::ray_query::preamble(&mut s, ir);
     if plan.indexed_draw().is_some() {
         super::indexed::declaration(&mut s, ir, plan.access.iter().any(|a| a.guarded_raw));
+        if plan.predicated_pages {
+            s.push_str(super::indexed::draw::PREDICATED_PAGES);
+        }
     }
     if let Some(m) = &ir.mesh {
         m.emit(&mut s, ir, plan, entry)?;
