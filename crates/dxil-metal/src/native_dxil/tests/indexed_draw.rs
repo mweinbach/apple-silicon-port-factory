@@ -2006,6 +2006,8 @@ fn offline_indexed_draw_libraries() {
             distinct_mips::UNION,
             footprints::PAIRED,
             footprints::APART,
+            footprints::CHAIN,
+            footprints::BYPASS,
             fractions::FRACTIONS,
             null_regions::PAIR,
             null_regions::LOOP,

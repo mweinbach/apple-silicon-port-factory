@@ -18,6 +18,7 @@ fn share_only_complete_equal_axes_in_one_block() {
             shared_sample_guards: true,
             linear_mip_pairs: true,
             shared_footprints: true,
+            footprint_edges: false,
             ..base
         };
         let off = |p| Passes {
@@ -84,5 +85,80 @@ fn share_only_complete_equal_axes_in_one_block() {
         assert_eq!(count - after.optimizations.len(), 3);
         after.msl.clone_from(&before.msl);
         assert_eq!(after, before);
+    }
+}
+
+pub(super) const CHAIN: &[u8] = include_bytes!("../../fixtures/indexed_draw.chain.dxil");
+pub(super) const BYPASS: &[u8] = include_bytes!("../../fixtures/indexed_draw.bypass.dxil");
+
+#[test]
+fn carry_only_an_identical_footprint_from_the_sole_predecessor() {
+    let rs = layout();
+    let opts = CompileOptions::default();
+    let translate = |code: &[u8], passes| {
+        translate_with_passes(&CompileRequest::new(code, Some(&rs), &opts), passes).unwrap()
+    };
+    for base in [Passes::NONE, Passes::default()] {
+        let local = Passes {
+            share_gradients: true,
+            short_gradient_lines: true,
+            primary_mip: true,
+            shared_sample_guards: true,
+            linear_mip_pairs: true,
+            shared_footprints: true,
+            footprint_edges: false,
+            ..base
+        };
+        let carry = |p| Passes {
+            footprint_edges: true,
+            ..p
+        };
+        for code in [BYPASS, PAIRED, LINES, packed_taps::PLANE, MS, VS] {
+            assert_eq!(translate(code, carry(local)), translate(code, local));
+        }
+        for disabled in [
+            Passes {
+                shared_footprints: false,
+                ..local
+            },
+            Passes {
+                linear_mip_pairs: false,
+                ..local
+            },
+            Passes {
+                shared_sample_guards: false,
+                ..local
+            },
+        ] {
+            assert_eq!(
+                translate(CHAIN, carry(disabled)),
+                translate(CHAIN, disabled)
+            );
+        }
+        for (code, edges, samples) in [(CHAIN, 2, 4), (APART, 1, 2)] {
+            let before = translate(code, local);
+            let mut after = translate(code, carry(local));
+            let count = |s: &str, call: &str| s.matches(call).count();
+            assert_eq!(count(&after.msl, " = pf_plan("), 1);
+            assert_eq!(count(&after.msl, " = pf_planned("), samples);
+            assert_eq!(count(&after.msl, " = pf_grad_plane("), 4 - samples);
+            let line = after
+                .msl
+                .split_once("PFPlanePlan pf_line")
+                .unwrap()
+                .1
+                .split_once(';')
+                .unwrap()
+                .0;
+            assert_eq!(count(&after.msl, &format!(", pf_line{line});")), samples);
+            assert!(
+                after.msl.find(" = pf_plan(").unwrap() < after.msl.find(" = pf_planned(").unwrap()
+            );
+            let old = after.optimizations.len();
+            after.optimizations.retain(|o| o.pass != "footprint_edges");
+            assert_eq!(old - after.optimizations.len(), edges);
+            after.msl.clone_from(&before.msl);
+            assert_eq!(after, before);
+        }
     }
 }

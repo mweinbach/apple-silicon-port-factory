@@ -5,6 +5,12 @@ use super::*;
 const PS: &[u8] =
     include_bytes!("../../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.footprints.dxil");
 
+enum Shape {
+    Local,
+    Chain,
+    Bypass,
+}
+
 fn ramp(q: &Queue, f: &Draw) -> Resource {
     let texture = Resource::new_committed_default(
         &ResourceDesc {
@@ -46,7 +52,22 @@ fn ramp(q: &Queue, f: &Draw) -> Resource {
 }
 
 pub(super) fn run(q: &Queue) {
-    let f = Draw::with(q, VS, PS);
+    exercise(q, Shape::Local);
+    exercise(q, Shape::Chain);
+    exercise(q, Shape::Bypass);
+}
+
+fn exercise(q: &Queue, shape: Shape) {
+    let ps: &[u8] = match shape {
+        Shape::Local => PS,
+        Shape::Chain => include_bytes!(
+            "../../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.chain.dxil"
+        ),
+        Shape::Bypass => include_bytes!(
+            "../../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.bypass.dxil"
+        ),
+    };
+    let f = Draw::with(q, VS, ps);
     let a = ramp(q, &f);
     let b = constant_mips(q, &f);
     let full = desc(&[2, 4, 0x1688, 0, 0, 2]);
@@ -65,6 +86,11 @@ pub(super) fn run(q: &Queue) {
     ] {
         let words = [0, 0, dx.to_bits(), dy.to_bits()];
         for bias in [-0.5f32, 0., 1. / 256., 0.5] {
+            // Repeat the one- and two-tap cases with divergent exits
+            // and a bypass, on both sides of a mip threshold.
+            if !matches!(shape, Shape::Local) && !(dx.abs() == 1. && bias.abs() == 0.5) {
+                continue;
+            }
             unsafe {
                 samplers::write(
                     f.samplers.cpu_base,
@@ -102,10 +128,16 @@ pub(super) fn run(q: &Queue) {
                     f.expect(std::array::from_fn(|i| {
                         let u = (i as f32 + 0.5) / 4.;
                         let (x, y) = (sample(u), sample(1. - u));
-                        if i % 2 == 0 {
+                        let rgba = if i % 2 == 0 {
                             [x, color, y, color]
                         } else {
                             [color, x, color, y]
+                        };
+                        match (&shape, i) {
+                            (Shape::Chain, 0) => [rgba[0], -1., -2., -3.],
+                            (Shape::Chain, 2) => [rgba[0], rgba[1], -2., -3.],
+                            (Shape::Bypass, 0 | 2) => [-1., rgba[1], rgba[2], rgba[3]],
+                            _ => rgba,
                         }
                     }));
                 }
