@@ -41,6 +41,8 @@ const REPEATED: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.repeated.dxil");
 const INDEPENDENT: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.independent.dxil");
+const LINES: &[u8] =
+    include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.lines.dxil");
 const GRADIENTS: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.gradients.dxil");
 const FILTERED: &[u8] =
@@ -495,9 +497,59 @@ pub(super) fn run(q: &Queue) {
     joined_reads(q);
     dependent_reads(q);
     structured_fields(q);
+    gradient_lines(q);
     quad_read_iterations(q);
     independent_loops(q);
     vertex::run(q);
+}
+
+/// A single visible mip contains 0 and 48. For the four pixel centers
+/// the bilinear weights are 0, 1/4, 3/4 and 1. The two samples sit 1/4
+/// of a row either side of the center, and four add the pair at 3/4.
+/// With a two-tap limit the four-texel span instead samples at +/-1/2.
+fn gradient_lines(q: &Queue) {
+    let f = Draw::with(q, VS, LINES);
+    let row = colors_resource(q, [0., 48.]);
+    f.write(TILE + 31, Some(&row), mip(1));
+    for limit in [2, 4] {
+        unsafe {
+            samplers::write(
+                f.samplers.cpu_base,
+                &views::SamplerDesc {
+                    filter: 0x55,
+                    address: [3; 3],
+                    max_anisotropy: limit,
+                    comparison: 1,
+                    max_lod: f32::MAX,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        let wide = if limit == 2 {
+            [18., 24., 24., 30.]
+        } else {
+            [15., 21., 27., 33.]
+        };
+        let expected = [
+            [0., 6., 6., wide[0]],
+            [12., 18., 18., wide[1]],
+            [36., 30., 30., wide[2]],
+            [48., 42., 42., wide[3]],
+        ];
+        for mesh in [false, true] {
+            for bound in [true, false] {
+                let list = f.direct(mesh, 4, WORDS);
+                f.write(TILE + 32, bound.then_some(&row), mip(1));
+                f.submit(q, list, [7, 8], None, None);
+                f.expect(if bound {
+                    expected
+                } else {
+                    [expected[0], [0.; 4], expected[2], [0.; 4]]
+                });
+            }
+        }
+    }
 }
 
 fn filtered(q: &Queue, tex: &Resource, ps: &[u8]) {

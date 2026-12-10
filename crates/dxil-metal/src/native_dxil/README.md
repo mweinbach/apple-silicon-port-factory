@@ -157,6 +157,15 @@ and then the lowest lane at that site. A loop with a discard, derivative,
 nested loop, effect, unrecognized operation or ambiguous exit keeps its
 original schedule. A root SRV with no view length also rules out the pass. The pass uses a separate cache namespace.
 
+The opt-in `experimental-short-gradient-lines` feature enables
+`experimental-shared-gradients` and specializes its ordinary one- and
+two-tap filters. It keeps the original footprint, bias, mip selection,
+sample positions and blend. Longer lines still run the complete loop.
+Packed views retain the mapped border, address modes and integer
+accumulation in a separate function. This applies only to repeated
+explicit 2D gradients with zero offsets and no instruction clamp.
+Descriptor validation and the null result stay in the caller.
+
 The opt-in `experimental-structured-fields` feature checks one complete
 structured SRV element for successive reads through the same static
 table handle and SSA index. The descriptor validator already rejects

@@ -33,6 +33,8 @@ pub struct Passes {
     pub share_filters: bool,
     /// Outline the full sampling operation for repeated explicit 2D gradients.
     pub share_gradients: bool,
+    /// Keep short lines inline in a shared 2D gradient, outline the general loop.
+    pub short_gradient_lines: bool,
     /// Reuse a checked pixel texture slot for repeated reads of one handle.
     pub reuse_texture_slots: bool,
     /// Group independent explicit pixel reads under one checked null test.
@@ -83,6 +85,7 @@ impl Passes {
         fragment_tail: false,
         share_filters: false,
         share_gradients: false,
+        short_gradient_lines: false,
         reuse_texture_slots: false,
         group_texture_loads: false,
         common_expressions: false,
@@ -119,6 +122,7 @@ impl Default for Passes {
             fragment_tail: cfg!(feature = "experimental-fragment-tail"),
             share_filters: cfg!(feature = "experimental-shared-filters"),
             share_gradients: cfg!(feature = "experimental-shared-gradients"),
+            short_gradient_lines: cfg!(feature = "experimental-short-gradient-lines"),
             reuse_texture_slots: cfg!(feature = "experimental-indexed-reuse"),
             group_texture_loads: cfg!(feature = "experimental-grouped-texture-loads"),
             common_expressions: true,
@@ -668,7 +672,12 @@ pub(super) fn gradient_shape(ir: &Shader, plan: &Plan, i: &Inst) -> bool {
         && r.heap_lod_samplers.is_empty()
 }
 
-pub(super) fn share_gradients(ir: &Shader, plan: &mut Plan, changes: &mut Vec<Optimization>) {
+pub(super) fn share_gradients(
+    ir: &Shader,
+    plan: &mut Plan,
+    changes: &mut Vec<Optimization>,
+    short_lines: bool,
+) {
     if ir.disable_optimizations {
         return;
     }
@@ -681,6 +690,7 @@ pub(super) fn share_gradients(ir: &Shader, plan: &mut Plan, changes: &mut Vec<Op
     if sites.len() < 4 {
         return;
     }
+    plan.short_gradient_lines = short_lines;
     for i in sites {
         plan.shared_gradients.insert(i.result.unwrap());
         changes.push(Optimization::inst(
@@ -688,6 +698,13 @@ pub(super) fn share_gradients(ir: &Shader, plan: &mut Plan, changes: &mut Vec<Op
             i,
             "share an explicit 2D gradient filter after descriptor validation",
         ));
+        if short_lines {
+            changes.push(Optimization::inst(
+                "short_gradient_lines",
+                i,
+                "inline one and two ordinary taps with the full packed and long-line fallback",
+            ));
+        }
     }
 }
 

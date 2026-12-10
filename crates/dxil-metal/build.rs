@@ -97,6 +97,9 @@ fn main() {
     if cfg!(feature = "experimental-shared-gradients") {
         key.bytes(b"experimental-shared-gradients");
     }
+    if cfg!(feature = "experimental-short-gradient-lines") {
+        key.bytes(b"experimental-short-gradient-lines");
+    }
     if cfg!(feature = "experimental-shared-filters") {
         key.bytes(b"experimental-shared-filters");
     }

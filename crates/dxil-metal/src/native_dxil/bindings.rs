@@ -585,6 +585,8 @@ pub(super) struct Plan {
     pub shared_filters: BTreeMap<super::ir::Id, bool>,
     /// Explicit 2D gradients whose full filter body is shared.
     pub shared_gradients: std::collections::BTreeSet<super::ir::Id>,
+    /// Specialize one and two samples on the ordinary shared gradient path.
+    pub short_gradient_lines: bool,
     /// Result to whether the 2D explicit-zero helper must apply a view floor.
     pub shared_zero_lod: BTreeMap<super::ir::Id, bool>,
     /// Use paired 32-bit words on an authenticated unsigned view.
@@ -643,6 +645,7 @@ impl Plan {
             fragment_tail: Default::default(),
             shared_filters: Default::default(),
             shared_gradients: Default::default(),
+            short_gradient_lines: false,
             shared_zero_lod: Default::default(),
             rgb_words: false,
             plane_words: false,

@@ -65,6 +65,49 @@ pub(super) enum Operation {
     Implicit { bias: Option<String> },
 }
 
+/// The verified gradient shape has no view floor, array layer, comparison,
+/// instruction clamp or nonzero offset. Reuse the full packed fetcher and
+/// the general tap loop for their respective slow paths.
+fn gradient_fallbacks(s: &mut String) -> Result<()> {
+    s.push_str(
+        "
+static __attribute__((noinline)) float4 pf_grad_packed(
+    constant PFTexture<texture2d<float, access::sample>>& t,
+    constant PFSampler& smp, float2 pf_pos, PFFootprint pf_fp, float pf_last, float pf_requested) {
+    uint pf_image = uint(t.meta >> 32);
+    uint pf_word = uint(smp.meta >> 32);
+    auto pf_tex = t.tex;
+    ulong pf_state = smp.spatial;
+",
+    );
+    let dim = shape(Kind::Texture2d { component: 9 })?;
+    dim.packed_fetch(s, "pf_pos", "int2(0, 0)", "", true, false);
+    s.push_str(
+        "    return pf_packed_filter(smp.spatial, pf_word, pf_image, pf_last, 0.0f, pf_requested, false, 0.0f, pf_level_color, [&]() { return pf_mapped_color(pf_image, 0u); });
+}
+static __attribute__((noinline)) float4 pf_grad_long(
+    constant PFTexture<texture2d<float, access::sample>>& t,
+    constant PFSampler& smp, PFFootprint fp, float2 uv, float l) {
+    auto tap = [&](float2 p, float m) { return t.tex.sample(smp.state, p, level(m), int2(0, 0)); };
+    return pf_filter_line(fp, uv, l, tap);
+}
+",
+    );
+    Ok(())
+}
+
+// Exactly the first two iterations of pf_filter_line. Preserve both
+// roundings of the offset, the order of the taps and the half blend.
+const SHORT_GRADIENT_LINE: &str = "        auto pf_fetch = [&](float l) {
+          if (pf_fp.taps == 1u) return pf_tap(pf_pos, l);
+          if (pf_fp.taps == 2u) {
+            float2 delta = (pf_fp.span / 2.0f) * 0.5f;
+            return pf_weighted(pf_tap(pf_pos - delta, l), pf_tap(pf_pos + delta, l), 0.5f);
+          }
+          return pf_grad_long(t, smp, pf_fp, pf_pos, l);
+        };
+";
+
 /// The descriptor guard, null default, coordinates and gradients remain
 /// in the caller. Reuse the ordinary lowering so bias, packed views and
 /// the hardware path keep the same limits and arithmetic.
@@ -92,6 +135,9 @@ pub(in crate::native_dxil) fn shared_gradients(
     }
     if found != plan.shared_gradients.len() {
         return Err(invalid("missing shared gradient site"));
+    }
+    if plan.short_gradient_lines {
+        gradient_fallbacks(s)?;
     }
     s.push_str(
         "
@@ -299,6 +345,7 @@ fn lower(
     // Explicit levels have no footprint. A logical line has no derivative
     // in its synthetic Metal row. A volume includes its depth derivative.
     let filter_line = dim.axes == 2 && !matches!(op, Operation::Level(_));
+    let short_lines = helper && plan.short_gradient_lines && plan.shared_gradients.contains(&id);
     let rgb_words = plan.rgb_words && matches!(op, Operation::Level(_));
     let emit_level = |s: &mut String| {
         if dim.cube {
@@ -418,7 +465,11 @@ fn lower(
             fetch("uv", "level(l)")
         )
         .unwrap();
-        writeln!(s, "        auto pf_fetch = [&](float l) {{ return pf_filter_line(pf_fp, {spatial}, l, pf_tap); }};").unwrap();
+        if short_lines {
+            s.push_str(SHORT_GRADIENT_LINE);
+        } else {
+            writeln!(s, "        auto pf_fetch = [&](float l) {{ return pf_filter_line(pf_fp, {spatial}, l, pf_tap); }};").unwrap();
+        }
     } else {
         writeln!(
             s,
@@ -442,7 +493,9 @@ fn lower(
             .as_deref()
             .map_or(("false", "0.0f"), |m| ("true", m));
         writeln!(s, "        if (pf_packed) {{").unwrap();
-        if let Some(&line) = plan.shared_filters.get(&id) {
+        if short_lines {
+            s.push_str("          pf_out = pf_grad_packed(t, smp, pf_pos, pf_fp, pf_last, pf_requested);\n");
+        } else if let Some(&line) = plan.shared_filters.get(&id) {
             if line != filter_line
                 || minimum.is_some()
                 || !r.heap_lod_samplers.is_empty()

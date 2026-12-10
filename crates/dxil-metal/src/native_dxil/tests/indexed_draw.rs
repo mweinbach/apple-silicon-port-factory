@@ -4,6 +4,7 @@ const VS: &[u8] = include_bytes!("../fixtures/indexed_draw.checked.dxil");
 const UNSTABLE: &[u8] = include_bytes!("../fixtures/indexed_draw.unstable.dxil");
 const MS: &[u8] = include_bytes!("../fixtures/indexed_draw.ms.dxil");
 const PS: &[u8] = include_bytes!("../fixtures/indexed_draw.ps.dxil");
+const LINES: &[u8] = include_bytes!("../fixtures/indexed_draw.lines.dxil");
 const GRADIENTS: &[u8] = include_bytes!("../fixtures/indexed_draw.gradients.dxil");
 const FILTERED: &[u8] = include_bytes!("../fixtures/indexed_draw.filtered.dxil");
 const ITERATION: &[u8] = include_bytes!("../fixtures/indexed_draw.iteration.dxil");
@@ -475,13 +476,73 @@ fn outline_only_repeated_explicit_gradients_after_the_texture_guard() {
                     "{needle}"
                 );
             }
-            b.optimizations
-                .retain(|x| !matches!(x.pass, "share_filters" | "share_gradients"));
+            b.optimizations.retain(|x| {
+                !matches!(
+                    x.pass,
+                    "share_filters" | "share_gradients" | "short_gradient_lines"
+                )
+            });
             let mut a = a;
             a.optimizations.retain(|x| x.pass != "share_filters");
             assert!(b.msl.len() < a.msl.len());
             b.msl.clone_from(&a.msl);
             assert_eq!(b, a);
+        }
+    }
+}
+
+#[test]
+fn short_lines_preserve_the_packed_and_multi_tap_fallbacks() {
+    let rs = layout();
+    let opts = CompileOptions::default();
+    for passes in [Passes::NONE, Passes::default()] {
+        let translate = |code: &[u8], share_gradients, short_gradient_lines| {
+            let req = CompileRequest::new(code, Some(&rs), &opts);
+            translate_with_passes(
+                &req,
+                Passes {
+                    share_gradients,
+                    short_gradient_lines,
+                    ..passes
+                },
+            )
+            .unwrap()
+        };
+        for code in [PS, FILTERED, INDEPENDENT] {
+            assert_eq!(translate(code, true, true), translate(code, true, false));
+        }
+        for code in [GRADIENTS, LINES] {
+            assert_eq!(translate(code, false, false), translate(code, false, true));
+            let a = translate(code, true, false);
+            let mut b = translate(code, true, true);
+            assert!(!a.msl.contains("pf_grad_long"));
+            assert_eq!(b.msl.matches("float4 pf_grad_long(").count(), 1);
+            assert_eq!(b.msl.matches("float4 pf_grad_packed(").count(), 1);
+            assert!(b
+                .msl
+                .contains("if (pf_fp.taps == 1u) return pf_tap(pf_pos, l);"));
+            assert!(b.msl.contains("if (pf_fp.taps == 2u)"));
+            assert!(b.msl.contains("return pf_filter_line(fp, uv, l, tap);"));
+            assert!(b.msl.contains("return pf_packed_filter(smp.spatial,"));
+            for needle in [
+                "= pf_grad_plane(t, smp,",
+                "= pf_footprint(",
+                "!is_null_texture(",
+                "pf_indexed_fault(",
+                "gradient2d(",
+            ] {
+                assert!(a.msl.contains(needle));
+                assert_eq!(
+                    a.msl.matches(needle).count(),
+                    b.msl.matches(needle).count(),
+                    "{needle}"
+                );
+            }
+            let n = b.optimizations.len();
+            b.optimizations.retain(|o| o.pass != "short_gradient_lines");
+            assert_eq!(n - b.optimizations.len(), 4);
+            b.msl.clone_from(&a.msl);
+            assert_eq!(a, b);
         }
     }
 }
@@ -562,6 +623,8 @@ fn offline_indexed_draw_libraries() {
             CLIPPED,
             ROOTED,
             FILTERED,
+            GRADIENTS,
+            LINES,
             INDEPENDENT,
         ] {
             let req = CompileRequest::new(bytes, Some(&rs), &opts);

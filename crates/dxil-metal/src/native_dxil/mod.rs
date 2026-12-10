@@ -528,7 +528,7 @@ fn plan_emission(
         }
     }
     if stage == ShaderStage::Fragment && passes.share_gradients && ordinary_draw {
-        optimize::share_gradients(ir, plan, optimizations);
+        optimize::share_gradients(ir, plan, optimizations, passes.short_gradient_lines);
     }
     if stage == ShaderStage::Fragment && passes.share_filters && ordinary_draw {
         optimize::share_filters(ir, plan, optimizations);
