@@ -233,7 +233,9 @@ The opt-in `experimental-mip-extents` feature reuses a level-zero
 `GetDimensions` on a checked fragment Texture2D. Every predecessor must
 carry the same query and view. An intervening read of inline root words
 leaves the checked slot intact. A buffer-backed constant load remains
-a barrier to reuse. Halving each view dimension with floor
+a barrier to reuse. At a reused level-zero producer the shader queries
+the base of the bound view under its original null check and selects
+zero sizes for a zero count. Halving each view dimension with floor
 and clamping to one follows [Metal's mipmap layout](https://developer.apple.com/library/archive/documentation/Miscellaneous/Conceptual/MetalProgrammingGuide/Mem-Obj/Mem-Obj.html).
 The shift stays in range even for a rejected mip. Invalid levels return
 zero sizes and retain the view count. An explicit null has count zero.

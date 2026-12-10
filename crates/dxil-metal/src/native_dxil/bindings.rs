@@ -630,6 +630,7 @@ pub(super) struct Plan {
     pub page_runs: super::indexed::draw::PageRuns,
     pub level_runs: super::indexed::draw::LevelRuns,
     pub mip_extents: BTreeMap<super::ir::Id, super::ir::Id>,
+    pub mip_bases: std::collections::BTreeSet<super::ir::Id>,
     locations: BTreeMap<u32, ResourceLocation>,
 }
 
@@ -687,6 +688,7 @@ impl Plan {
             page_runs: Default::default(),
             level_runs: Default::default(),
             mip_extents: Default::default(),
+            mip_bases: Default::default(),
             locations: BTreeMap::new(),
         };
         if let Some(rs) = rs {

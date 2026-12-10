@@ -771,6 +771,7 @@ pub(super) fn mip_extents(ir: &Shader, plan: &mut Plan, changes: &mut Vec<Optimi
             }
             if let Some((_, producer)) = base.filter(|&(old, _)| old == row) {
                 plan.mip_extents.insert(id, producer);
+                plan.mip_bases.insert(producer);
                 changes.push(Optimization::inst(
                     "mip_extents",
                     i,

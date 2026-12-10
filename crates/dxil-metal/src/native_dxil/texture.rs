@@ -545,6 +545,22 @@ fn emit_slot(
                 writeln!(s, "      t.tex.fence();").unwrap();
             }
         }
+        72 if i.result.is_some_and(|id| plan.mip_bases.contains(&id)) => {
+            if !srv || !matches!(r.kind, Kind::Texture2d { .. }) || ir.uint(a[1])? != 0 {
+                return Err(invalid("invalid level-zero dimension producer"));
+            }
+            // The surrounding null check dominates all three member calls.
+            // Query the base of the bound view directly (MSL section 6.13).
+            // Preserve the zero-size result for an empty level count.
+            let id = i.result.unwrap();
+            writeln!(
+                s,
+                "      v{id}.w = t.tex.get_num_mip_levels();
+      uint2 base = uint2(t.tex.get_width(), t.tex.get_height());
+      v{id}.xy = select(uint2(0u), base, bool2(v{id}.w != 0u));"
+            )
+            .unwrap();
+        }
         72 => {
             let id = i.result.unwrap();
             let level = if srv {

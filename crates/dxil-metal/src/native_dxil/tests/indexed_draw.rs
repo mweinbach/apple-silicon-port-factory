@@ -155,6 +155,17 @@ fn checked_dimensions_require_a_dominating_mip_zero_of_the_same_view() {
             .iter()
             .any(|o| o.pass == "mip_extents"));
         assert_eq!(pointer.msl.matches("get_num_mip_levels()").count(), 3);
+        for unchanged in [&a, &pointer] {
+            assert_eq!(unchanged.msl.matches("if (mip < ").count(), 3);
+        }
+        assert!(!b.msl.contains("if (mip < "));
+        assert_eq!(
+            b.msl
+                .matches("uint2 base = uint2(t.tex.get_width(), t.tex.get_height());")
+                .count(),
+            1
+        );
+        assert!(b.msl.contains("select(uint2(0u), base, bool2("));
         assert_eq!(a.access, b.access);
         assert_eq!(a.fragment_gradients, b.fragment_gradients);
         for op in [

@@ -1230,6 +1230,13 @@ fn mip_extents(q: &Queue) {
             let b = expect(view, first, second);
             f.expect([a, b, a, b]);
         }
+        // One accessible level at the end of a non-square texture has
+        // view-relative extent 1x1. Level one is already out of range.
+        f.write(TILE + 32, Some(&odd), desc(&[2, 4, 0x1688, 0, 4, 1]));
+        f.submit(q, f.direct(mesh, 4, [0, 0, 0, 2]), [7, 8], None, None);
+        let a = expect(&full, 0, 1);
+        let b = expect(&full[4..], 0, 1);
+        f.expect([a, b, a, b]);
         let list = f.direct(mesh, 4, [0, 0, 2, 0]);
         f.write(TILE + 32, None, mip(0));
         f.submit(q, list, [7, 8], None, None);
