@@ -1,0 +1,253 @@
+# Fragment branch costs on Apple Silicon
+
+On the M3 Ultra, the first G-buffer fragment entry in this investigation
+had 1,804 static AIR branches. Its source DXIL had 89. Metal Shader
+Converter 4.0.1 produced 82. The original native path recreated descriptor
+selection, failure handling and lane synchronization around individual
+accesses. In particular, **79 guarded texture sites** produced 79 null
+queries, 58 quad-any operations and 54 ballots. Those guards protect
+real cases, including a helper lane selecting a hole in a sparse table.
+
+Of the 1,722 excess entry branches, 930 were conditional and 792 were
+unconditional. The latter include jumps to rejoin code after a check.
+In the native entry, 236 branches tested a pointer against null, 79
+branched on a texture null query and 49 branched directly on the result
+of a page lookup. These are comparisons against the immediate condition
+in AIR. Inlined checks can also appear as scalar, bit or range tests.
+
+## What the counts mean
+
+The first guest entry had 44 conditional branches, 45 unconditional
+branches and 225 phi nodes. The corresponding Apple entry had 44, 38
+and 225. The initial native entry had 974, 830 and 2,397. Both compiled
+entries contained 52 texture reads and 15 texture sample instructions.
+The first native **module** contained 127 reads and 64 samples. Packed
+format handling, LOD correction, and the hardware path can all contribute
+sites to the same operation. At runtime a lane chooses one path.
+
+Use the [static counter](../tools/shader-promotion/README.md) on the
+original DXIL disassembly and on each exact compiled library. Check the
+guest, root signature, pipeline recipe, reflected access, target and
+library digests before comparing. Count entries and complete modules
+separately. A helper call can lower the entry count without reducing
+executed work. AIR can still change during device pipeline compilation.
+
+| Cumulative change | First entry | Conditional | First module | Second entry | Second module |
+|---|---:|---:|---:|---:|---:|
+| Apple reference | 82 | 44 | 82 | 87 | 89 |
+| Native starting point | 1,804 | 974 | 2,460 | 1,873 | 2,556 |
+| Original local slot reuse | 1,080 | 564 | 1,736 | 1,149 | 1,832 |
+| Shared gradient filter | 993 | 532 | 1,237 | 1,038 | 1,282 |
+| Shared packed fallback | 989 | 532 | 1,140 | 1,034 | 1,185 |
+| Native control flow after the last derivative | 911 | 487 | 1,062 | 952 | 1,103 |
+| Slot reuse through agreeing incoming edges | 832 | 439 | 978 | 873 | 1,019 |
+| Group independent texture reads | 744 | 395 | 890 | 785 | 931 |
+| Vote once per read-only loop iteration | 701 | 382 | 830 | 729 | 875 |
+| Check adjacent fields of a structured SRV | 643 | 353 | 772 | 661 | 807 |
+| Specialize one- and two-tap gradient lines | 643 | 353 | 775 | 661 | 810 |
+| Prove coordinate conversion bounds | 583 | 313 | 715 | 601 | 750 |
+| Load immutable root CBVs in constant memory | 507 | 275 | 639 | 519 | 668 |
+| Share the texture record base | 431 | 219 | 563 | 438 | 587 |
+| Derive mip dimensions from a checked base | 407 | 203 | 539 | 414 | 563 |
+| Predicate exceptional scalar inputs safely | 335 | 175 | 467 | 342 | 491 |
+| Select a safe page address before a lookup | 293 | 154 | 425 | 298 | 447 |
+| Share explicit-level filtering | 261 | 138 | 402 | 278 | 419 |
+| Keep field groups through scalar unpacking | 250 | 132 | 391 | 267 | 408 |
+| Reuse aligned directory pages | 250 | 132 | 391 | 267 | 408 |
+| Use checked constant-memory reads for fixed SRV tables | 201 | 108 | 342 | 214 | 355 |
+| Check a group of page suffixes once | 186 | 99 | 327 | 199 | 340 |
+| Keep local channels in vector values | 186 | 99 | 327 | 199 | 340 |
+| Reuse explicit levels while the quotient is fixed | 187 | 100 | 328 | 200 | 341 |
+| Keep agreeing checked slots through a join | 185 | 99 | 326 | 198 | 339 |
+| Reuse a checked mip-zero query | 181 | 95 | 322 | 194 | 335 |
+| Combine iteration voting | 179 | 91 | 320 | 192 | 333 |
+| Share the first mip fetch | 179 | 91 | 314 | 192 | 327 |
+| Add explicit endpoint fetches | 179 | 91 | 319 | 192 | 332 |
+| Share null checks, omit endpoint fetches | 150 | 76 | 287 | 161 | 298 |
+| Also keep the original iteration vote | 152 | 80 | 289 | 163 | 300 |
+| Enable both endpoint fetches and combined voting | 157 | 80 | 298 | 168 | 309 |
+
+The table counts `br` as in the initial report. Count `switch` separately.
+The 150-branch entry has four switches with two cases and a default each.
+It has 154 control-flow sites and 238 outgoing edges. The 152-branch entry
+has no switches and 232 outgoing edges. The respective modules have eight
+and four switches. The unmodified native module has three. Both entry
+counts and module counts can matter when choosing a build. All counts
+were checked against an independent parse of the saved AIR.
+
+The recipes start with `1f564782` and `104c4b3d`. All rows use the original
+inputs for each recipe. The first four optional passes already existed.
+Across their 24 possible orders, slot reuse accounts for 720 fewer entry
+branches on average in the first recipe. Its contribution depends on the
+other passes. The revised reuse pass alone produced 1,164 branches, more
+than the old version alone. It improved the combination with the tail
+pass. Test the exact combination intended for playback.
+
+## What actually ran
+
+One separate diagnostic counted 26,146 live fragment invocations on a
+fixed 1-in-64 pixel grid. The two marked loops ran 128,501 and zero
+iterations. None of the recorded accesses failed. All 589,717 observed
+samples used explicit mip selection with hardware spatial sampling.
+A second instrumented comparison failed the stability check and cannot
+support that conclusion for other draws. These counts describe the
+sampled invocations only. Instrumented times are excluded.
+
+In the uninstrumented scratch renders, the original draw ran first. For
+each repeat, restore the five color attachments and depth from their
+pre-draw bytes and replay the same indirect draw with the same resources.
+Compare all six resulting attachments against the original and repeat the
+control. Check command completion and timestamp ordering independently.
+These measurements include mesh work and render pass overhead. They do
+not isolate fragment cycles.
+
+| Route and draw set | Signed native control | Through adjacent fields | With short gradient lines |
+|---|---:|---:|---:|
+| Forest, four draws | 44.73 ms | 13.87 ms | 11.94 ms |
+| Shore, four draws | 46.88 ms | 15.79 ms | 13.63 ms |
+
+These are medians across draws after taking each arm's median within
+each draw. Every attachment matched in both sets. Short gradient lines
+improved all eight comparisons with the adjacent-fields arm even though
+the module grew by three branches. Conversely, in a separate four-draw
+shore comparison the 407-branch entry took 18.80 ms versus 14.36 ms for
+the 643-branch short-line control. The 335-branch entry measured 13.76 ms.
+The second pipeline had a replay with no changed pixels and invalid
+counter intervals. It gets no execution or timing credit from that run.
+
+That second pipeline was selected again on a 31-draw survey. Each
+three-word indirect dispatch count was zero before and after its draw.
+The argument guard bytes stayed intact. The first pipeline had 2,731
+to 2,809 groups in X and one each in Y and Z on the four comparison
+draws. Selecting the pipeline and actually invoking it are separate
+coverage checks.
+
+The following checks illustrate why branch counts and GPU times are
+reported separately.
+
+* A page-reuse experiment removed eleven additional directory loads
+  from the source of each fragment entry. The two branch counts stayed
+  flat. A repeated filter can do less work even if AIR keeps the same
+  control flow.
+* In another forest set with four productive draws, the signed starting
+  point took 46.41 ms. Grouped read-only record selection took 11.64 ms
+  with 231 entry branches. A version with 192 took 12.40 ms, and
+  another 192-branch version with different page and filter handling took
+  11.65 ms. All outputs matched the signed control. These are exploratory
+  alternatives, with variation across draws and positions in the run.
+
+### Why early depth stays gated
+
+On two forest draws using the native pre-pass data, both Apple stages
+together took 0.216–0.278 ms on scratch attachments. Using the same
+native mesh stage with Apple's fragment stage took 0.304–0.317 ms.
+The two repeated Apple renders disagreed on 6,744 and 7,362 pixels of
+color target zero. Using the native mesh stage did not make the Apple
+fragment results repeatable. Native explicit-level sharing took
+11.19 and 11.27 ms and matched the original native outputs. None of
+these timings qualifies an Apple-relative speedup.
+
+The same comparison needs the same geometry and visibility.
+
+* Fusing fourteen original mesh multiply-adds matched the Apple mesh
+  stage on both draws when the native late fragment stage was held
+  fixed. It changed 127,203 and 123,706 pixels of target three against
+  the signed native pair. Four other texture-coordinate multiply-adds
+  alone did not reproduce that change. Preserve the arithmetic policy
+  until the depth pre-pass and consuming passes have independent checks.
+* The read-only D32 attachment used equality testing. On a sampled
+  pixel grid, a CPU reconstruction of the comparison from the late
+  fragment inputs and pre-draw depth explained all 5,167 and 5,226
+  changed pixels of target three. Explicit early tests changed 167
+  and 149 additional pixels. Their recorded fragment depths were one
+  float step above the stored values. Repeated early color outputs
+  disagreed. Do not enable early tests from this evidence.
+* A separate trace matched 5,443 and 5,288 unique invocations between
+  schedules by position and interpolated UV bits. Coarse gradients
+  differed for 1,816 and 1,750 pairs. In each case the live-lane mask
+  had also changed. Reconstructing the gradient independently from the
+  four recorded neighboring values matched each shader. Replacing the
+  derivative formula would not address the observed input changes.
+
+### Testing visibility without changing the late depth test
+
+A second set of controls used the converter's own pre-pass. Repeating
+the archived converter pair on two forest and two shore draws
+still changed at least one color target at 40,451 locations in aggregate. Of
+those changes, 38,920 were inside fully covered 2-by-2 neighborhoods.
+The two repeated draws agreed on depth and color targets three and
+four. Fresh converter output also varied against itself. An edge-only
+comparison would have missed most of this instability.
+
+The next experiment first checked which indexed textures the shader
+could select. The physical directory contained 263,168 slots. On one
+draw it contained 48,841 usable records, 47,472 explicit nulls and
+166,855 holes. A single GPU thread enumerated a conservative set of
+selectors from the original root constants, read-only tables and
+bounded induction variables. It included both sides of lane-dependent
+branches. An independent CPU walk over the captured inputs reproduced
+all 460 visits, 213 distinct occupied slots and 18 distinct nulls.
+Those counts apply to this input. A missing selection, unrecognized
+loop or exhausted budget must leave the full checked shader in charge.
+
+Two attempts failed.
+
+* Redirecting work between two indirect records in the same encoder
+  lost the fallback draw on forced rejection. Reading the argument bytes
+  back gave the expected counts. Splitting encoders restored the images.
+  Separate minimal tests with shader validation on and off could not
+  reproduce the failure, including 64 threads and a 2,854-group grid.
+  The cause remains open.
+* Removing the in-fragment checks after a successful GPU preflight
+  produced a 120-branch entry. It changed coverage by roughly ten
+  thousand pixels per draw and failed the repeat control. Exclude it.
+
+The single-draw experiment kept the original indirect argument, checked
+lookups, fault reports and late depth test. It used an immutable copy of
+the single-sample, read-only D32 attachment. It considered only a depth
+equality test with no depth bias, depth writes or stencil operations.
+The conservative variant kept a quad if any covered lane could pass.
+It retained non-normal or boundary depths, differences up to 64 float
+steps, and differences up to 2⁻¹⁸ in absolute depth. Failed preflight
+also retained every quad. This margin is an experimental guard. The
+observed one-step differences do not establish a general error bound.
+
+| Four scratch draws per route | Signed native | 150-branch control | With preflight and conservative quad exit |
+|---|---:|---:|---:|
+| Forest | 46.840 ms | 12.061 ms | 3.730 ms |
+| Shore | 55.090 ms | 15.029 ms | 2.605 ms |
+
+These runs disabled validation during timing. The interval includes
+the depth copy and preflight. All six raw attachments matched on each
+draw. A zero visit budget and a forced stop after 83 visits exercised
+the full checked path on each draw. The prototype added nine branches
+to the entry and a separate compute kernel. That increased static
+count while reducing work on these particular inputs. This was a
+private replay experiment, separate from the 152-branch package.
+
+For that package, four independent sets of four draws compared the
+152-branch entry with an earlier 181-branch candidate. It lowered the
+time on 15 of 16 draws with a median paired reduction of 6.0%. The
+150-branch variant improved 13 of 16. Both matched every attachment.
+The selection favors repeatability across the two routes. It does
+not imply that the 152-branch variant wins every comparison.
+
+## Correctness and deployment
+
+A faster result needs an independent check. In a signed-bias mip test
+with known colors, the two native paths matched the reference. The
+converter's ordinary and bias-compatibility runs each differed on 192 of
+448 payload words. The [D3D filtering rules](https://microsoft.github.io/DirectX-Specs/d3d/archive/D3D11_3_FunctionalSpec.htm)
+include sampler bias in the requested level. A correct lowering must
+preserve that bias and the original gradient footprint. The
+[Metal shading language specification](https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf)
+also rules out calling texture member functions on a null texture.
+
+Keep the [experimental passes](../crates/dxil-metal/src/native_dxil/README.md)
+off by default. Each feature combination has a separate cache identity.
+Rebuild portable libraries and local device archives for the chosen
+configuration. Roll back by selecting the original build with its matching
+cache. The [promotion procedure](../tools/shader-promotion/README.md)
+requires strict readbacks, productive matched work, unchanged controls,
+balanced launch orders, stable frame pacing and a held-out route.
+A static count or a time for one draw cannot approve a default change.

@@ -194,6 +194,11 @@ and use archive-only replay to verify execution on the destination.
 
 ## 4. Benchmark Validation (Alan Wake 2 Corpus)
 
+The [fragment performance study](FRAGMENT_PERFORMANCE.md) traces two
+original mesh pipelines from DXIL through AIR and M3 Ultra readbacks.
+It separates entry and module branch counts, paired draw timings,
+visibility experiments and the conditions for changing defaults.
+
 Alan Wake 2's shader corpus is the main stress test for `dxil-metal` and `d3d12-metal`:
 
 - **Conversion:** **5,052 / 5,052 (100%)** shaders across all 153 `.binrfx` bundles and PE
