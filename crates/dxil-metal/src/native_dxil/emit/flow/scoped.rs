@@ -7,6 +7,8 @@ use crate::native_dxil::{graphics, unsupported, wave};
 use std::collections::BTreeSet;
 
 mod branches;
+mod loop_defaults;
+pub(super) use loop_defaults::literal_pairs;
 mod read_loops;
 pub(in crate::native_dxil) use read_loops::QuadReadLoops;
 
@@ -118,6 +120,7 @@ pub(in super::super) struct MaskedSchedule {
 pub(in crate::native_dxil) struct FragmentTail {
     pub(in crate::native_dxil) blocks: BTreeSet<usize>,
     pub(in crate::native_dxil) required: BTreeSet<usize>,
+    pub(in crate::native_dxil) defaults: std::collections::BTreeMap<usize, usize>,
 }
 
 impl MaskedSchedule {
@@ -255,11 +258,15 @@ pub(in super::super) fn write_masked(
     tail: &FragmentTail,
     read_loops: &QuadReadLoops,
 ) -> Result<()> {
+    let schedule = masked_schedule(ir)?;
+    if !tail.defaults.is_empty() && tail.defaults != schedule.loop_defaults(ir, &tail.blocks) {
+        return Err(super::invalid("changed nested loop bypass"));
+    }
     let MaskedSchedule {
         order,
         loops,
         joins,
-    } = masked_schedule(ir)?;
+    } = schedule;
     let mut ends = Vec::new();
     indented(out, "uint block_id = 0u;", 1);
     let mut i = 0;
@@ -286,7 +293,11 @@ pub(in super::super) fn write_masked(
                 out,
                 ir,
                 blocks,
-                branches::Entry::Tail { start: i, frontier },
+                branches::Entry::Tail {
+                    start: i,
+                    frontier,
+                    defaults: &tail.defaults,
+                },
                 &order,
                 &loops,
                 &pos,
@@ -740,6 +751,7 @@ mod tests {
             let tail = FragmentTail {
                 blocks: blocks.clone(),
                 required,
+                ..Default::default()
             };
             write_masked(
                 &mut s,

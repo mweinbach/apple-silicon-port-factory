@@ -27,7 +27,7 @@ pub(super) use sample_run::SampleRuns;
 
 pub(super) fn plan_fragment_tail(
     ir: &Shader,
-    fragment_joins: bool,
+    passes: &super::Passes,
     plan: &mut Plan,
     changes: &mut Vec<super::Optimization>,
 ) {
@@ -48,7 +48,20 @@ pub(super) fn plan_fragment_tail(
                 reason: format!("{} blocks follow the final quad operation", blocks.len()),
             });
             plan.fragment_tail.blocks = blocks;
-            if fragment_joins {
+            if passes.loop_defaults {
+                let defaults = schedule.loop_defaults(ir, &plan.fragment_tail.blocks);
+                for (&block, &join) in &defaults {
+                    changes.push(super::Optimization {
+                        pass: "loop_defaults",
+                        block,
+                        instruction: None,
+                        value: None,
+                        reason: format!("initialize the zero-trip values before entering the loop ending at block {join}"),
+                    });
+                }
+                plan.fragment_tail.defaults = defaults;
+            }
+            if passes.fragment_joins {
                 let required = schedule.mandatory_joins(ir);
                 if let Some(&block) = required.first() {
                     changes.push(super::Optimization {

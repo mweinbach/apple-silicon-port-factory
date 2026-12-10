@@ -104,7 +104,7 @@ fn cases(
 }
 
 fn transfer(s: &mut String, ir: &Shader, b: usize, exit: &str, depth: usize) -> Result<()> {
-    transfer_with(s, ir, b, exit, depth, |_, _, _| Ok(()))
+    transfer_with(s, ir, b, exit, depth, None, |_, _, _| Ok(()))
 }
 
 /// An edge body observes the simultaneous phi copies and the new selector.
@@ -115,11 +115,14 @@ fn transfer_with(
     b: usize,
     exit: &str,
     depth: usize,
+    seed: Option<usize>,
     mut after: impl FnMut(&mut String, usize, usize) -> Result<()>,
 ) -> Result<()> {
     let mut edge = |s: &mut String, to: usize, depth: usize| -> Result<()> {
         let mut t = String::new();
-        copies(&mut t, ir, b, to)?;
+        if seed != Some(to) {
+            copies(&mut t, ir, b, to)?;
+        }
         writeln!(t, "block_id = {to}u;").unwrap();
         indented(s, &t, depth);
         after(s, to, depth)
@@ -128,6 +131,15 @@ fn transfer_with(
         Exit::Return => indented(s, exit, depth),
         Exit::Jump(to) => edge(s, to, depth)?,
         Exit::Branch { cond, yes, no } => {
+            if let Some(join) = seed {
+                // Only the literal incoming edge moves. Leave the selector
+                // and all loop-exit snapshots at their original sites.
+                let pairs = scoped::literal_pairs(ir, b, join)
+                    .ok_or_else(|| invalid("loop bypass values changed after verification"))?;
+                for (id, input) in pairs {
+                    indented(s, &format!("v{id} = {};", value(ir, input)?), depth);
+                }
+            }
             indented(s, &format!("if ({}) {{", value(ir, cond)?), depth);
             edge(s, yes, depth + 1)?;
             indented(s, "} else {", depth);

@@ -5,6 +5,7 @@ mod entry_words;
 mod footprints;
 mod fractions;
 mod linear_mips;
+mod loop_defaults;
 mod null_regions;
 mod packed_taps;
 mod shared_outputs;
@@ -2009,6 +2010,8 @@ fn offline_indexed_draw_libraries() {
             footprints::CHAIN,
             footprints::BYPASS,
             footprints::TWO_LINES,
+            loop_defaults::FIXED,
+            loop_defaults::VARY,
             fractions::FRACTIONS,
             null_regions::PAIR,
             null_regions::LOOP,

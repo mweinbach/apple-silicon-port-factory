@@ -26,6 +26,7 @@ struct Schedule<'a> {
     blocks: &'a [String],
     exit: &'a str,
     order: &'a [usize],
+    defaults: Option<&'a BTreeMap<usize, usize>>,
     // All fields below use positions in the loop-contiguous schedule.
     loop_end: Vec<Option<usize>>,
     limit: Vec<usize>,
@@ -40,6 +41,7 @@ pub(super) enum Entry<'a> {
     Tail {
         start: usize,
         frontier: usize,
+        defaults: &'a BTreeMap<usize, usize>,
     },
 }
 
@@ -53,13 +55,17 @@ pub(super) fn write(
     pos: &[usize],
 ) -> Result<()> {
     let n = order.len();
-    let (start, exit, frontier) = match entry {
-        Entry::Start(exit) => (0, exit, 0),
-        Entry::Tail { start, frontier } => {
+    let (start, exit, frontier, defaults) = match entry {
+        Entry::Start(exit) => (0, exit, 0, None),
+        Entry::Tail {
+            start,
+            frontier,
+            defaults,
+        } => {
             if !(start..=n).contains(&frontier) {
                 return Err(invalid("invalid fragment join boundary"));
             }
-            (start, "block_id = ~0u;", frontier)
+            (start, "block_id = ~0u;", frontier, Some(defaults))
         }
     };
     let mut owner = vec![None; n];
@@ -98,6 +104,7 @@ pub(super) fn write(
         blocks,
         exit,
         order,
+        defaults,
         loop_end,
         limit: entry_limits(ir, order, pos),
         owner,
@@ -156,7 +163,8 @@ impl Schedule<'_> {
                 }
                 skip = skip.max(self.skip[i]);
                 indented(out, &self.blocks[b], depth + 1);
-                transfer_with(out, self.ir, b, self.exit, depth + 1, |s, to, d| {
+                let seed = self.defaults.and_then(|m| m.get(&b).copied());
+                transfer_with(out, self.ir, b, self.exit, depth + 1, seed, |s, to, d| {
                     if let Some((a, z)) = arms.remove(&to) {
                         skip = skip.max(self.region(s, a, z, d, false, 0)?);
                     }

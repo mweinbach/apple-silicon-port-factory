@@ -526,7 +526,7 @@ fn plan_emission(
                 plan.record_reads = emit::RecordReads::derive(ir, plan, optimizations);
             }
             if passes.fragment_tail {
-                emit::plan_fragment_tail(ir, passes.fragment_joins, plan, optimizations);
+                emit::plan_fragment_tail(ir, &passes, plan, optimizations);
             }
             if passes.reuse_texture_slots {
                 optimize::reuse_texture_slots(ir, plan, optimizations);
