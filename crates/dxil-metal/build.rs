@@ -124,6 +124,12 @@ fn main() {
     if cfg!(feature = "experimental-level-endpoints") {
         key.bytes(b"experimental-level-endpoints");
     }
+    if cfg!(feature = "experimental-linear-mip-pairs") {
+        key.bytes(b"experimental-linear-mip-pairs");
+    }
+    if cfg!(feature = "experimental-guarded-endpoints") {
+        key.bytes(b"experimental-guarded-endpoints");
+    }
     if cfg!(feature = "experimental-primary-mip") {
         key.bytes(b"experimental-primary-mip");
     }

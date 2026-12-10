@@ -58,6 +58,10 @@ pub struct Passes {
     pub level_endpoints: bool,
     /// Check the texture and select a fixed sampler in a shared filter.
     pub shared_sample_guards: bool,
+    /// Reuse the same short line on the two neighboring linear mips.
+    pub linear_mip_pairs: bool,
+    /// Resolve an explicit first or last level after the shared null check.
+    pub guarded_endpoints: bool,
     /// Outline the full sampling operation for repeated explicit 2D gradients.
     pub share_gradients: bool,
     /// Keep short lines inline in a shared 2D gradient, outline the general loop.
@@ -158,6 +162,8 @@ impl Passes {
         primary_mip: false,
         level_endpoints: false,
         shared_sample_guards: false,
+        linear_mip_pairs: false,
+        guarded_endpoints: false,
         share_gradients: false,
         short_gradient_lines: false,
         packed_taps: false,
@@ -224,6 +230,8 @@ impl Default for Passes {
             primary_mip: cfg!(feature = "experimental-primary-mip"),
             level_endpoints: cfg!(feature = "experimental-level-endpoints"),
             shared_sample_guards: cfg!(feature = "experimental-shared-sample-guards"),
+            linear_mip_pairs: cfg!(feature = "experimental-linear-mip-pairs"),
+            guarded_endpoints: cfg!(feature = "experimental-guarded-endpoints"),
             share_gradients: cfg!(feature = "experimental-shared-gradients"),
             short_gradient_lines: cfg!(feature = "experimental-short-gradient-lines"),
             packed_taps: cfg!(feature = "experimental-packed-taps"),

@@ -600,6 +600,7 @@ pub(super) fn run(q: &Queue) {
     unpack_fields(q);
     constant_words(q);
     gradient_lines(q);
+    linear_mips(q);
     explicit_levels(q);
     coordinate_casts(q);
     fractions::run(q);
@@ -614,8 +615,7 @@ pub(super) fn run(q: &Queue) {
 // Two constant mips make the reference independent of spatial and
 // border filtering. At 1/256 of a level even a one-step mip error is
 // visible in the R32 result. Check the full view, a subview and null.
-fn explicit_levels(q: &Queue) {
-    let f = Draw::with(q, VS, LEVELS);
+fn constant_mips(q: &Queue, f: &Draw) -> Resource {
     let tex = colors_resource(q, [40., 40.]);
     let src = buffer(&[8.0f32.to_bits(); 128]);
     let mut l = CommandList::new(ListType::Direct).unwrap();
@@ -630,6 +630,66 @@ fn explicit_levels(q: &Queue) {
     l.close().unwrap();
     q.try_submit(&[&l.cb]).unwrap();
     q.wait_idle();
+    tex
+}
+
+// Each of the four explicit gradients spans 2, 4, 4 or 8 base
+// texels. A two-tap horizontal line halves the requested mip scale.
+// Distinct constant colors make the exact mip weight visible, even
+// one 256th of a mip away from an endpoint.
+fn linear_mips(q: &Queue) {
+    let f = Draw::with(q, VS, LINES);
+    let tex = constant_mips(q, &f);
+    let full = desc(&[2, 4, 0x1688, 0, 0, 2]);
+    f.write(TILE + 31, Some(&tex), full);
+    for (filter, max_anisotropy, lod) in [
+        (0x15, 1, [1.0f32, 2., 2., 3.]),
+        (0x55, 2, [0.0, 1., 1., 2.]),
+    ] {
+        for (bias, min_lod, max_lod) in [
+            (-1.25f32, 0.0f32, f32::MAX),
+            (-1. / 256., 0., 1.),
+            (0., 0., f32::MAX),
+            (1. / 256., 0., f32::MAX),
+            (0.5, 0., 1.),
+            (-0.5, 0.25, 0.75),
+        ] {
+            unsafe {
+                samplers::write(
+                    f.samplers.cpu_base,
+                    &views::SamplerDesc {
+                        filter,
+                        address: [3; 3],
+                        max_anisotropy,
+                        comparison: 1,
+                        mip_lod_bias: bias,
+                        min_lod,
+                        max_lod,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            }
+            let a = lod.map(|l| 8. + 32. * (l + bias).clamp(min_lod, max_lod).min(1.));
+            for mesh in [false, true] {
+                for (second, view, b) in [
+                    (Some(&tex), full, a),
+                    (Some(&tex), mip(1), [40.; 4]),
+                    (None, mip(0), [0.; 4]),
+                ] {
+                    let draw = f.direct(mesh, 4, WORDS);
+                    f.write(TILE + 32, second, view);
+                    f.submit(q, draw, [7, 8], None, None);
+                    f.expect([a, b, a, b]);
+                }
+            }
+        }
+    }
+}
+
+fn explicit_levels(q: &Queue) {
+    let f = Draw::with(q, VS, LEVELS);
+    let tex = constant_mips(q, &f);
     let full = desc(&[2, 4, 0x1688, 0, 0, 2]);
     f.write(TILE + 31, Some(&tex), full);
     for bias in [-0.25f32, 0.0, 0.25] {

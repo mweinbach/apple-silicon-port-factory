@@ -161,9 +161,40 @@ inline float4 pf_primary_mip(uint limits, float lo, float hi, float lod, Fetch f
 }
 ";
 
-/// The descriptor guard, null default, coordinates and gradients remain
-/// in the caller. Reuse the ordinary lowering so bias, packed views and
-/// the hardware path keep the same limits and arithmetic.
+// For full-range linear mips, a non-integral clamped LOD lies strictly
+// between consecutive integers. The interpolation denominator is one.
+// A1 has one tap and B2 caps the line at two. Compute its positions
+// once, preserve the original order within each mip, and never touch
+// the upper mip at an integer LOD. The slow helper receives the same
+// sampler without a second lookup. No packed view reaches this body.
+const LINEAR_MIP_PAIRS: &str = "  uint pf_limits = uint(smp.meta >> 32);
+  uint pf_mode = pf_limits >> 24;
+  float last = float(t.tex.get_num_mip_levels() - 1u);
+  if ((uint(t.meta >> 32) != 0u) | ((pf_mode != 0xb2u) & (pf_mode != 0xa1u)) |
+      ((pf_limits & 4095u) != 0u) | (pf_last_lod(pf_limits, last) != last))
+    return pf_grad_other(t, smp, pf_pos, pf_dx, pf_dy);
+  float2 extent = float2(t.tex.get_width(), t.tex.get_height());
+  auto fp = pf_footprint(pf_limits, extent, pf_dx, pf_dy);
+  float lod = fp.lod + as_type<float>(uint(smp.meta));
+  float l = min(last, pf_max(0.0f, pf_min(last, lod)));
+  float base = floor(l);
+  auto sample_at = [&](float2 uv, float l) { return t.tex.sample(smp.state, uv, level(l), int2(0, 0)); };
+  float2 delta = (fp.span / 2.0f) * 0.5f;
+  bool one = fp.taps == 1u;
+  float2 first = select(pf_pos - delta, pf_pos, bool2(one));
+  float2 second = pf_pos + delta;
+  auto at = [&](float m) {
+    float4 a = sample_at(first, m);
+    if (one) return a;
+    return pf_weighted(a, sample_at(second, m), 0.5f);
+  };
+  float4 a = at(base);
+  if (l == base) return a;
+  return pf_weighted(a, at(base + 1.0f), l - base);
+}\n";
+
+/// Coordinates and gradients remain in the caller. Reuse the ordinary
+/// lowering for all other views, sampler modes and clamp intervals.
 pub(in crate::native_dxil) fn shared_gradients(
     s: &mut String,
     ir: &Shader,
@@ -195,12 +226,14 @@ pub(in crate::native_dxil) fn shared_gradients(
     if plan.short_gradient_lines {
         gradient_fallbacks(s, plan.packed_taps)?;
     }
-    super::sample_guards::header(
-        s,
-        "pf_grad_plane",
-        plan.sample_guards.gradient_table,
-        "float2 pf_dx, float2 pf_dy",
-    );
+    let params = "float2 pf_dx, float2 pf_dy";
+    let guards = &plan.sample_guards;
+    if guards.linear_mip_pairs {
+        super::sample_guards::header(s, "pf_grad_other", None, params);
+    } else {
+        super::sample_guards::header(s, "pf_grad_plane", guards.gradient_table, params);
+    }
+    s.push_str("  float4 pf_out;\n");
     lower(
         s,
         ir,
@@ -217,8 +250,25 @@ pub(in crate::native_dxil) fn shared_gradients(
         true,
     )?;
     s.push_str("  return pf_out;\n}\n");
+    if guards.linear_mip_pairs {
+        super::sample_guards::header(s, "pf_grad_plane", guards.gradient_table, params);
+        s.push_str(LINEAR_MIP_PAIRS);
+    }
     Ok(())
 }
+
+// The physical sampler must admit the selected endpoint. Unordered
+// levels and nonzero image tags retain the complete level calculation.
+const GUARDED_ENDPOINTS: &str = "  uint word = uint(smp.meta >> 32);
+  uint mode = word >> 24;
+  float biased = pf_level + as_type<float>(uint(smp.meta));
+  float last = float(t.tex.get_num_mip_levels() - 1u);
+  bool zero = (biased <= 0.0f) & ((word & 4095u) == 0u);
+  bool top = (biased >= last) & (pf_last_lod(word,last) == last) & ((word & 4095u) <= uint(last)*64u);
+  if ((uint(t.meta >> 32) == 0u) & ((mode == 0xb2u) | (mode == 0xa1u)) & (zero | top))
+      return t.tex.sample(smp.state, pf_pos, level(select(0.0f, last, top)), int2(0, 0));
+  return pf_other_level(t, smp, pf_pos, pf_level);
+}\n";
 
 // No approximation of fractional LOD. An ordinary minimum of zero
 // admits the first mip. The maximum must allow the last view mip to
@@ -268,6 +318,8 @@ pub(in crate::native_dxil) fn shared_levels(
     {
         return Err(invalid("invalid shared level sites"));
     }
+    let guards = &plan.sample_guards;
+    let params = "float pf_level";
     let level = if plan.level_endpoints {
         s.push_str(
             "
@@ -279,12 +331,12 @@ static __attribute__((noinline)) float4 pf_level_slow(
         );
         "pf_requested"
     } else {
-        super::sample_guards::header(
-            s,
-            "pf_shared_level",
-            plan.sample_guards.level_table,
-            "float pf_level",
-        );
+        if guards.guarded_endpoints {
+            super::sample_guards::header(s, "pf_other_level", None, params);
+        } else {
+            super::sample_guards::header(s, "pf_shared_level", guards.level_table, params);
+        }
+        s.push_str("  float4 pf_out;\n");
         "pf_level + pf_bias"
     };
     lower(
@@ -302,6 +354,9 @@ static __attribute__((noinline)) float4 pf_level_slow(
     s.push_str("  return pf_out;\n}\n");
     if plan.level_endpoints {
         s.push_str(LEVEL_ENDPOINTS);
+    } else if guards.guarded_endpoints {
+        super::sample_guards::header(s, "pf_shared_level", guards.level_table, params);
+        s.push_str(GUARDED_ENDPOINTS);
     }
     Ok(())
 }

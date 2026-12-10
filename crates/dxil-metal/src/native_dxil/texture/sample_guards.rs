@@ -2,13 +2,15 @@
 //! sampler is addressed only on the non-null side. Keep dynamic,
 //! excluded, heap and ordered sampler operands in the original caller.
 use super::{invalid, Binding, Inst, Kind, Plan, Result, Shader};
-use crate::native_dxil::{ir::Id, Optimization};
+use crate::native_dxil::{ir::Id, Optimization, Passes};
 use std::{collections::BTreeMap, fmt::Write};
 
 #[derive(Default)]
 pub(in crate::native_dxil) struct SampleGuards {
     pub(super) gradient_table: Option<u32>,
     pub(super) level_table: Option<u32>,
+    pub(super) linear_mip_pairs: bool,
+    pub(super) guarded_endpoints: bool,
     slots: BTreeMap<Id, u32>,
 }
 
@@ -33,6 +35,7 @@ impl SampleGuards {
     pub(in crate::native_dxil) fn derive(
         ir: &Shader,
         plan: &Plan,
+        passes: &Passes,
         changes: &mut Vec<Optimization>,
     ) -> Self {
         let mut out = Self::default();
@@ -62,8 +65,24 @@ impl SampleGuards {
             }
             if gradient {
                 out.gradient_table = table;
+                if plan.primary_mip && plan.short_gradient_lines && passes.linear_mip_pairs {
+                    out.linear_mip_pairs = true;
+                    changes.push(Optimization::inst(
+                        "linear_mip_pairs",
+                        rows[0].0,
+                        "share one short gradient line across adjacent full-range linear mips",
+                    ));
+                }
             } else {
                 out.level_table = table;
+                if plan.primary_mip && passes.guarded_endpoints {
+                    out.guarded_endpoints = true;
+                    changes.push(Optimization::inst(
+                        "guarded_endpoints",
+                        rows[0].0,
+                        "sample a proven mip endpoint after the shared null check",
+                    ));
+                }
             }
             for (i, id, index) in rows {
                 out.slots.insert(id, index);
@@ -122,5 +141,4 @@ static __attribute__((noinline)) float4 {name}(
         )
         .unwrap();
     }
-    s.push_str("  float4 pf_out;\n");
 }

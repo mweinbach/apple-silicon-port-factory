@@ -2,6 +2,7 @@ use super::*;
 
 mod distinct_mips;
 mod fractions;
+mod linear_mips;
 mod null_regions;
 mod packed_taps;
 mod shared_outputs;
@@ -1349,6 +1350,8 @@ fn shared_guards_test_the_texture_before_addressing_the_sampler() {
                     share_filters: true,
                     share_levels: true,
                     shared_sample_guards,
+                    linear_mip_pairs: false,
+                    guarded_endpoints: false,
                     level_endpoints,
                     ..Passes::default()
                 },
@@ -1477,6 +1480,8 @@ fn primary_mip_only_combines_ordinary_shared_2d_fetches() {
                     share_gradients: share,
                     share_filters: true,
                     primary_mip,
+                    linear_mip_pairs: false,
+                    guarded_endpoints: false,
                     ..base
                 },
             )
