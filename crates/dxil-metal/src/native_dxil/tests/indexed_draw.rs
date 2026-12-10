@@ -12,6 +12,7 @@ const FILTERED: &[u8] = include_bytes!("../fixtures/indexed_draw.filtered.dxil")
 const ITERATION: &[u8] = include_bytes!("../fixtures/indexed_draw.iteration.dxil");
 const ROOTED: &[u8] = include_bytes!("../fixtures/indexed_draw.rooted.dxil");
 const CLIPPED: &[u8] = include_bytes!("../fixtures/indexed_draw.clipped.dxil");
+const WORDS_PS: &[u8] = include_bytes!("../fixtures/indexed_draw.words.dxil");
 const UNPACK: &[u8] = include_bytes!("../fixtures/indexed_draw.unpack.dxil");
 const FIELDS: &[u8] = include_bytes!("../fixtures/indexed_draw.fields.dxil");
 const DEPENDENT: &[u8] = include_bytes!("../fixtures/indexed_draw.dependent.dxil");
@@ -569,6 +570,71 @@ fn quad_loop_batches_only_read_only_iterations_before_a_derivative() {
 }
 
 #[test]
+fn constant_srv_tables_preserve_record_and_word_bounds() {
+    let rs = layout();
+    let opts = CompileOptions::default();
+    for base in [Passes::NONE, Passes::default()] {
+        let lower = |bytes: &[u8], record_reads, constant_srvs| {
+            translate_with_passes(
+                &CompileRequest::new(bytes, Some(&rs), &opts),
+                Passes {
+                    record_reads,
+                    constant_srvs,
+                    ..base
+                },
+            )
+            .unwrap()
+        };
+        for code in [WORDS_PS, UNPACK] {
+            for group in [false, true] {
+                let a = lower(code, group, false);
+                let mut b = lower(code, group, true);
+                assert!(b.msl.contains("sizeof(PFReadBuffer) == sizeof(PFBuffer)"));
+                assert!(b
+                    .msl
+                    .contains("valid ? p + (offset >> 2) : &pf_invalid_word"));
+                assert!(!b.msl.contains("device uint* p = slot.data"));
+                let record = group && code == UNPACK;
+                let words = if code == WORDS_PS {
+                    3
+                } else if record {
+                    1
+                } else {
+                    6
+                };
+                assert_eq!(
+                    b.msl.matches("pf_const_load(p, size, base +").count(),
+                    words
+                );
+                assert_eq!(
+                    b.msl.matches("constant uint* record = valid ?").count(),
+                    usize::from(record)
+                );
+                if record {
+                    assert!(b.msl.contains("pf_invalid_field[7]"));
+                    assert!(b.msl.contains("(base + 28ul <= size)"));
+                    assert_eq!(b.msl.matches(">(record[").count(), 5);
+                }
+                assert_eq!(
+                    b.optimizations
+                        .iter()
+                        .filter(|o| o.pass == "constant_srvs")
+                        .count(),
+                    if code == WORDS_PS { 1 } else { 6 }
+                );
+                b.msl = a.msl.clone();
+                b.optimizations.retain(|o| o.pass != "constant_srvs");
+                assert_eq!(a, b);
+            }
+        }
+        // The guarded array and first-stage buffers keep their own paths.
+        for bytes in [PS, VS, MS] {
+            assert_eq!(lower(bytes, false, false), lower(bytes, false, true));
+        }
+    }
+}
+
+#[test]
 fn structured_fields_share_a_guard_only_for_a_complete_element() {
     use crate::runtime::DescriptorTableEntry as Slot;
     let rs = layout();
@@ -578,6 +644,7 @@ fn structured_fields_share_a_guard_only_for_a_complete_element() {
             translate_with_passes(
                 &CompileRequest::new(bytes, Some(&rs), &opts),
                 Passes {
+                    constant_srvs: false,
                     record_reads,
                     ..base
                 },
@@ -648,6 +715,7 @@ fn fixed_fields_can_span_unpacking_but_a_dependent_index_is_checked_separately()
             translate_with_passes(
                 &request,
                 Passes {
+                    constant_srvs: false,
                     record_reads,
                     ..base
                 },
@@ -1002,7 +1070,7 @@ fn root_cbv_word_selection_preserves_all_checks() {
             .contains("valid ? p + (offset >> 2) : &pf_invalid_word"));
         assert!(b.msl.contains("constant PFConstantAddress*"));
         assert!(b.msl.contains("ulong size = 16ul;"));
-        let changed = b.msl.matches("pf_cbv_load(p, size,").count();
+        let changed = b.msl.matches("pf_const_load(p, size,").count();
         assert!(changed >= 3);
         assert_eq!(
             a.msl.matches("pf_load(p, size,").count(),
@@ -1236,7 +1304,7 @@ fn offline_indexed_draw_libraries() {
             },
         )
         .unwrap();
-        assert!(t.msl.contains("pf_cbv_load(p, size,"));
+        assert!(t.msl.contains("pf_const_load(p, size,"));
         assert!(tools.compile(&t.msl).unwrap().starts_with(b"MTLB"));
         for bytes in [
             MS,
@@ -1253,6 +1321,7 @@ fn offline_indexed_draw_libraries() {
             DEPENDENT,
             FIELDS,
             UNPACK,
+            WORDS_PS,
             ITERATION,
             CLIPPED,
             ROOTED,

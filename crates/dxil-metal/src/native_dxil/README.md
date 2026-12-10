@@ -157,6 +157,15 @@ and then the lowest lane at that site. A loop with a discard, derivative,
 nested loop, effect, unrecognized operation or ambiguous exit keeps its
 original schedule. A root SRV with no view length also rules out the pass. The pass uses a separate cache namespace.
 
+The opt-in `experimental-constant-srvs` pass applies to static raw and
+structured SRV tables on read-only indexed fragment paths. It selects an
+in-range word address or a constant zero word before each load. A grouped
+record uses a constant zero record sized for the largest eligible stride.
+A partial [raw load](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/ld-raw--sm5---asm-)
+keeps its in-bounds components. Root SRVs, dynamic arrays, inactive
+bindings, atomics, writable stages and ordered layouts retain the original
+address space. Descriptor validation and the table ABI are unchanged.
+
 The optional `experimental-predicated-pages` lowering extends the shared
 texture base. Only a valid sparse lookup can select real page memory.
 Direct mode uses a constant all-present page to describe linear records.

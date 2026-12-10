@@ -142,14 +142,28 @@ impl RecordReads {
             field(ir, plan, first).ok_or_else(|| invalid("missing structured SRV field"))?;
         let r = &plan.access[plan.handles[&handle]];
         writeln!(s, "  {{ // {} structured record", first.loc).unwrap();
-        bound_buffer(s, plan, r)?;
+        let constant = plan.constant_srvs.contains(id);
+        if constant {
+            super::constant_srv::bind(s, plan, r)?;
+        } else {
+            bound_buffer(s, plan, r)?;
+        }
         writeln!(
             s,
             "    ulong base = ulong({}) * {stride}ul;",
             value(ir, index)?
         )
         .unwrap();
-        writeln!(s, "    if (p != nullptr && base + {stride}ul <= size) {{").unwrap();
+        if constant {
+            writeln!(
+                s,
+                "    bool valid = (p != nullptr) & (base + {stride}ul <= size);
+    constant uint* record = valid ? p + (base >> 2) : pf_invalid_field;"
+            )
+            .unwrap();
+        } else {
+            writeln!(s, "    if (p != nullptr && base + {stride}ul <= size) {{").unwrap();
+        }
         let mut zeros = String::new();
         for i in &code[n..=last] {
             if can_cross(ir, i) {
@@ -167,18 +181,29 @@ impl RecordReads {
                 if mask & (1 << lane) == 0 {
                     continue;
                 }
-                writeln!(
-                    s,
-                    "      v{v}[{lane}] = as_type<{component}>(p[(base >> 2) + {}ul]);",
-                    offset + lane
-                )
-                .unwrap();
-                writeln!(zeros, "      v{v}[{lane}] = {component}(0);").unwrap();
+                let word = offset + lane;
+                if constant {
+                    writeln!(
+                        s,
+                        "    v{v}[{lane}] = as_type<{component}>(record[{word}ul]);"
+                    )
+                    .unwrap();
+                } else {
+                    writeln!(
+                        s,
+                        "      v{v}[{lane}] = as_type<{component}>(p[(base >> 2) + {word}ul]);"
+                    )
+                    .unwrap();
+                    writeln!(zeros, "      v{v}[{lane}] = {component}(0);").unwrap();
+                }
             }
         }
-        s.push_str("    } else {\n");
-        s.push_str(&zeros);
-        s.push_str("    }\n  }\n");
+        if !constant {
+            s.push_str("    } else {\n");
+            s.push_str(&zeros);
+            s.push_str("    }\n");
+        }
+        s.push_str("  }\n");
         Ok(true)
     }
 }

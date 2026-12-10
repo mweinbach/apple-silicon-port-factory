@@ -43,6 +43,8 @@ pub struct Passes {
     pub coordinate_casts: bool,
     /// Read immutable fragment root constants through checked constant pointers.
     pub constant_cbv: bool,
+    /// Predicate immutable raw and structured SRV reads in the constant address space.
+    pub constant_srvs: bool,
     /// Select the immutable record base once for repeated pixel texture lookups.
     pub share_texture_base: bool,
     /// Select a valid page address before loading sparse texture metadata.
@@ -107,6 +109,7 @@ impl Passes {
         short_gradient_lines: false,
         coordinate_casts: false,
         constant_cbv: false,
+        constant_srvs: false,
         share_texture_base: false,
         predicated_pages: false,
         share_pages: false,
@@ -152,6 +155,7 @@ impl Default for Passes {
             short_gradient_lines: cfg!(feature = "experimental-short-gradient-lines"),
             coordinate_casts: cfg!(feature = "experimental-coordinate-casts"),
             constant_cbv: cfg!(feature = "experimental-constant-cbv"),
+            constant_srvs: cfg!(feature = "experimental-constant-srvs"),
             share_texture_base: cfg!(feature = "experimental-shared-texture-base"),
             predicated_pages: cfg!(feature = "experimental-predicated-pages"),
             share_pages: cfg!(feature = "experimental-shared-pages"),

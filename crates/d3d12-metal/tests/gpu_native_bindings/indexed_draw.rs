@@ -31,6 +31,8 @@ const TAIL: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.tail.dxil");
 const ITERATION: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.iteration.dxil");
+const WORDS_PS: &[u8] =
+    include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.words.dxil");
 const UNPACK: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.unpack.dxil");
 const FIELDS: &[u8] =
@@ -555,6 +557,7 @@ pub(super) fn run(q: &Queue) {
     dependent_reads(q);
     structured_fields(q);
     unpack_fields(q);
+    constant_words(q);
     gradient_lines(q);
     explicit_levels(q);
     coordinate_casts(q);
@@ -947,6 +950,46 @@ fn quad_read_iterations(q: &Queue) {
                 );
             }
         }
+    }
+}
+
+fn constant_words(q: &Queue) {
+    let f = Draw::with(q, VS, WORDS_PS);
+    f.sampler();
+    f.write(TILE + 32, Some(&f.b), mip(1));
+    // Restrict a larger allocation to five words at byte offset 16.
+    // A three-component raw read can straddle the end of this view.
+    let words = buffer(&[
+        GUARD, GUARD, GUARD, GUARD, 1, 2, 3, 4, 5, GUARD, GUARD, GUARD,
+    ]);
+    let view = desc(&[39, 1, 0x1688, 0, 4, 0, 5, 0, 1]);
+    // A constant pointer can also address a large read-only table.
+    // Cross 64 KiB in the view and leave real words beyond its limit.
+    let mut large = vec![GUARD; 4 + 16384 + 8];
+    large[4 + 16384..4 + 16384 + 5].copy_from_slice(&[6, 7, 8, 9, 10]);
+    let wide = buffer(&large);
+    let extended = desc(&[39, 1, 0x1688, 0, 4, 0, 16384 + 5, 0, 1]);
+    let a = [0., 0., 0., 11.];
+    let b = [0., 0., 0., 33.];
+    for mesh in [false, true] {
+        f.write(RAW + 3, Some(&words), view);
+        for (bias, expected) in [
+            (
+                0,
+                [[1., 2., 3., 11.], [3., 4., 5., 33.], [5., 0., 0., 11.], b],
+            ),
+            (4, [[2., 3., 4., 11.], [4., 5., 0., 33.], a, b]),
+            (u32::MAX - 63, [a, b, a, b]),
+        ] {
+            f.submit(q, f.direct(mesh, 4, [0, bias, 0, 0]), [7, 8], None, None);
+            f.expect(expected);
+        }
+        f.write(RAW + 3, Some(&wide), extended);
+        f.submit(q, f.direct(mesh, 4, [0, 65536, 0, 0]), [7, 8], None, None);
+        f.expect([[6., 7., 8., 11.], [8., 9., 10., 33.], [10., 0., 0., 11.], b]);
+        f.write(RAW + 3, None, view);
+        f.submit(q, f.direct(mesh, 4, [0; 4]), [7, 8], None, None);
+        f.expect([a, b, a, b]);
     }
 }
 

@@ -103,6 +103,9 @@ fn main() {
     if cfg!(feature = "experimental-coordinate-casts") {
         key.bytes(b"experimental-coordinate-casts");
     }
+    if cfg!(feature = "experimental-constant-srvs") {
+        key.bytes(b"experimental-constant-srvs");
+    }
     if cfg!(feature = "experimental-constant-cbv") {
         key.bytes(b"experimental-constant-cbv");
     }

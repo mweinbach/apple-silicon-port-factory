@@ -8,12 +8,14 @@ use super::{
 };
 use std::fmt::Write;
 
+mod constant_srv;
 mod fixed_level;
 mod flow;
 mod gradients;
 mod record_reads;
 mod sample_join;
 mod sample_run;
+pub(super) use constant_srv::ConstantSrvs;
 pub(super) use flow::QuadReadLoops;
 pub(super) use record_reads::RecordReads;
 pub(super) use sample_join::SampleJoins;
@@ -67,14 +69,16 @@ inline void pf_store(device uint* p, ulong size, ulong offset, uint bits) {
 }
 "#;
 
-// Offset is a widened uint index times 16, plus at most 12. Select
-// the address before the load, so the failed arm never forms a pointer
-// outside the buffer. The invalid word has the same value as pf_load.
 const CONSTANT_CBV: &str = r#"
 struct PFConstantAddress { constant uint* data; };
 static_assert(sizeof(PFConstantAddress) == sizeof(PFAddress), "CBV ABI");
+"#;
+
+// Widen the 32-bit index before multiplying by the checked stride
+// (at most 2048 bytes). No failed arm forms an out-of-buffer pointer.
+const CONSTANT_WORD: &str = r#"
 constant uint pf_invalid_word = 0u;
-inline uint pf_cbv_load(constant uint* p, ulong size, ulong offset) {
+inline uint pf_const_load(constant uint* p, ulong size, ulong offset) {
     bool valid = (p != nullptr) & (offset + 4ul <= size);
     constant uint* word = valid ? p + (offset >> 2) : &pf_invalid_word;
     return *word;
@@ -102,6 +106,12 @@ pub(super) fn preamble_for(plan: &Plan) -> String {
     let mut s = common_preamble(plan.half_widen, plan.predicated_scalars);
     if !plan.constant_cbv.is_empty() {
         s.push_str(CONSTANT_CBV);
+    }
+    if plan.constant_srvs.active() {
+        plan.constant_srvs.declare(&mut s);
+    }
+    if !plan.constant_cbv.is_empty() || plan.constant_srvs.active() {
+        s.push_str(CONSTANT_WORD);
     }
     if !plan.reciprocals.is_empty() {
         s.push_str(include_str!("reciprocal.metal"));
@@ -816,6 +826,7 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
             let r = resource(0);
             writeln!(s, "  {{ // {} buffer", i.loc).unwrap();
             let constant_cbv = i.result.is_some_and(|id| plan.constant_cbv.contains(&id));
+            let constant_srv = i.result.is_some_and(|id| plan.constant_srvs.contains(id));
             if constant_cbv {
                 let (Binding::Root { offset }, Kind::ConstantBuffer { bytes }) =
                     (r.binding, r.kind)
@@ -823,13 +834,15 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
                     return Err(invalid("constant CBV binding changed after verification"));
                 };
                 writeln!(s, "    constant uint* p = reinterpret_cast<constant PFConstantAddress*>(root + {})->data;\n    ulong size = {bytes}ul;", offset / 4).unwrap();
+            } else if constant_srv {
+                constant_srv::bind(s, plan, r)?;
             } else if r.guarded_raw {
                 s.push_str("    device uint* p = pf_selected.data;\n    ulong size = pf_selected.bytes;\n");
             } else {
                 bound_buffer(s, plan, r)?;
             }
-            let prefix = if constant_cbv {
-                "pf_cbv"
+            let prefix = if constant_cbv || constant_srv {
+                "pf_const"
             } else if r.globally_coherent {
                 "pf_coherent"
             } else if super::memory::atomic::may_alias(&plan.access, r) {

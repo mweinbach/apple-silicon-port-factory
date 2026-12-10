@@ -536,6 +536,9 @@ fn plan_emission(
             plan.page_runs = indexed::draw::PageRuns::derive(ir, plan, optimizations);
         }
     }
+    if stage == ShaderStage::Fragment && ordinary_draw && passes.constant_srvs {
+        plan.constant_srvs = emit::ConstantSrvs::derive(ir, plan, optimizations);
+    }
     if stage == ShaderStage::Fragment && ordinary_draw && passes.constant_cbv {
         optimize::constant_cbv(ir, plan, optimizations);
     }
