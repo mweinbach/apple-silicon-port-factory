@@ -1413,17 +1413,44 @@ fn bundle_verify_checks_acquire_manifest_and_flags_custom_steam_app_id() {
     );
 }
 
+// Cargo walks up to the nearest manifest. When TMPDIR is inside the checkout,
+// a synthetic workspace without its own manifest builds the real runner and
+// helper, bypassing the staged probes and mutating the developer's target dir.
+fn conversion_workspace(tmp: &TempDirGuard) -> PathBuf {
+    let root = tmp.path().join("ws");
+    crate::win32_db::test_pe_fixture::build_synthetic_win32_workspace(&root);
+    fs::write(root.join("Cargo.toml"), "[workspace]\n").unwrap();
+    root
+}
+
+#[test]
+fn conversion_probes_are_isolated_from_parent_cargo_workspaces() {
+    let tmp = make_temp_dir("cargo_isolation");
+    fs::write(tmp.path().join("Cargo.toml"), "[workspace]\n").unwrap();
+    let root = conversion_workspace(&tmp);
+    let located = Command::new("cargo")
+        .current_dir(&root)
+        .args(["locate-project", "--workspace", "--message-format", "plain"])
+        .output()
+        .unwrap();
+    assert!(located.status.success(), "{:?}", located.stderr);
+    let manifest = PathBuf::from(String::from_utf8(located.stdout).unwrap().trim_end());
+    assert_eq!(
+        manifest.canonicalize().unwrap(),
+        root.join("Cargo.toml").canonicalize().unwrap()
+    );
+}
+
 #[test]
 fn steam_convert_surfaces_prewarm_aot_failure_clearly() {
-    use crate::win32_db::test_pe_fixture::{build_synthetic_pe, build_synthetic_win32_workspace};
+    use crate::win32_db::test_pe_fixture::build_synthetic_pe;
 
     let tmp = make_temp_dir("prewarm_fail_surface");
-    let fake_ws = tmp.path().join("ws");
-    build_synthetic_win32_workspace(&fake_ws);
+    let fake_ws = conversion_workspace(&tmp);
 
     // Stage tiny fake `port-runner` (exits 1 with a diagnostic stderr error) and `dxil-metald`
     // in `<fake_ws>/target/aarch64-apple-darwin/release/` so `convert_steam_game` exercises the
-    // real packaging + `--prewarm-aot` failure surfacing path quickly without invoking cargo.
+    // real packaging + `--prewarm-aot` failure path without building the enclosing project.
     let rel_dir = fake_ws.join("target/aarch64-apple-darwin/release");
     fs::create_dir_all(&rel_dir).unwrap();
     let fake_runner_rs = tmp.path().join("fake_failing_runner.rs");
@@ -1556,11 +1583,10 @@ fn steam_convert_surfaces_prewarm_aot_failure_clearly() {
 
 #[test]
 fn steam_convert_sanitizes_bundled_acquire_manifests_and_gates_non_steam_numeric_ids() {
-    use crate::win32_db::test_pe_fixture::{build_synthetic_pe, build_synthetic_win32_workspace};
+    use crate::win32_db::test_pe_fixture::build_synthetic_pe;
 
     let tmp = make_temp_dir("sanitize_and_gog_gate");
-    let fake_ws = tmp.path().join("ws");
-    build_synthetic_win32_workspace(&fake_ws);
+    let fake_ws = conversion_workspace(&tmp);
 
     // Stage tiny fake `port-runner` (prints Steam env vars during launch, exits 0 on --prewarm-aot)
     // and fake `dxil-metald` so `convert_steam_game` runs end-to-end quickly.
