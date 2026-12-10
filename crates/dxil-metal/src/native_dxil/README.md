@@ -157,6 +157,14 @@ and then the lowest lane at that site. A loop with a discard, derivative,
 nested loop, effect, unrecognized operation or ambiguous exit keeps its
 original schedule. A root SRV with no view length also rules out the pass. The pass uses a separate cache namespace.
 
+The opt-in `experimental-constant-cbv` feature uses Metal's read-only
+constant address space for ordinary fragment root CBVs. Each live word
+still checks the pointer and declared byte length. A failed check selects
+a separate constant word containing the existing zero result before any
+load. Submission still validates the root address, complete allocation
+range, lifetime and aliasing. Inline constants, table CBVs, ordered and
+atomic accesses retain their existing paths.
+
 The opt-in `experimental-coordinate-casts` feature traces scalar SSA
 values from a 2D SRV's width, height or mip count. The
 [Metal feature tables](https://developer.apple.com/metal/Metal-Feature-Set-Tables.pdf)

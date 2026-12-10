@@ -23,12 +23,33 @@ fn layout() -> std::sync::Arc<RootSignature> {
 }
 
 fn layout_with_srv(srv: Param) -> std::sync::Arc<RootSignature> {
-    root(vec![
+    layout_with_arguments(
         Param::Constants {
             shader_register: 0,
             register_space: 0,
             num_32bit_values: 4,
         },
+        srv,
+    )
+}
+
+fn cbv_layout() -> std::sync::Arc<RootSignature> {
+    layout_with_arguments(
+        Param::Descriptor(
+            RootDescriptorKind::Cbv,
+            RootDescriptor {
+                shader_register: 0,
+                register_space: 0,
+                flags: 0,
+            },
+        ),
+        Param::DescriptorTable(vec![range(Class::Srv, 0, 1, 0)]),
+    )
+}
+
+fn layout_with_arguments(arguments: Param, srv: Param) -> std::sync::Arc<RootSignature> {
+    root(vec![
+        arguments,
         srv,
         Param::DescriptorTable(vec![DescriptorRange {
             register_space: 2,
@@ -493,6 +514,62 @@ fn outline_only_repeated_explicit_gradients_after_the_texture_guard() {
 }
 
 #[test]
+fn root_cbv_word_selection_preserves_all_checks() {
+    let opts = CompileOptions::default();
+    let pointer = cbv_layout();
+    let words = layout();
+    let table = layout_with_arguments(
+        Param::DescriptorTable(vec![range(Class::Cbv, 0, 1, 0)]),
+        Param::DescriptorTable(vec![range(Class::Srv, 0, 1, 0)]),
+    );
+    for passes in [Passes::NONE, Passes::default()] {
+        let translate = |rs: &RootSignature, code: &[u8], constant_cbv| {
+            let req = CompileRequest::new(code, Some(rs), &opts);
+            translate_with_passes(
+                &req,
+                Passes {
+                    constant_cbv,
+                    ..passes
+                },
+            )
+            .unwrap()
+        };
+        for rs in [&words, &table] {
+            assert_eq!(
+                translate(rs, COORDINATES, false),
+                translate(rs, COORDINATES, true)
+            );
+        }
+        for code in [MS, VS] {
+            assert_eq!(
+                translate(&pointer, code, false),
+                translate(&pointer, code, true)
+            );
+        }
+        let a = translate(&pointer, COORDINATES, false);
+        let mut b = translate(&pointer, COORDINATES, true);
+        assert!(!a.msl.contains("pf_invalid_word"));
+        assert!(b.msl.contains("(p != nullptr) & (offset + 4ul <= size)"));
+        assert!(b
+            .msl
+            .contains("valid ? p + (offset >> 2) : &pf_invalid_word"));
+        assert!(b.msl.contains("constant PFConstantAddress*"));
+        assert!(b.msl.contains("ulong size = 16ul;"));
+        let changed = b.msl.matches("pf_cbv_load(p, size,").count();
+        assert!(changed >= 3);
+        assert_eq!(
+            a.msl.matches("pf_load(p, size,").count(),
+            b.msl.matches("pf_load(p, size,").count() + changed
+        );
+        let count = b.optimizations.len();
+        b.optimizations.retain(|o| o.pass != "constant_cbv");
+        assert!(b.optimizations.len() < count);
+        b.msl.clone_from(&a.msl);
+        assert_eq!(b, a);
+    }
+}
+
+#[test]
 fn texture_bounds_prove_only_finite_coordinate_casts() {
     let rs = layout();
     let opts = CompileOptions::default();
@@ -665,6 +742,18 @@ fn offline_indexed_draw_libraries() {
         MetalTarget::ios(26, 0),
     ] {
         let tools = MetalToolchain::discover(target).unwrap();
+        let cbv = cbv_layout();
+        let req = CompileRequest::new(COORDINATES, Some(&cbv), &opts);
+        let t = translate_with_passes(
+            &req,
+            Passes {
+                constant_cbv: true,
+                ..Passes::default()
+            },
+        )
+        .unwrap();
+        assert!(t.msl.contains("pf_cbv_load(p, size,"));
+        assert!(tools.compile(&t.msl).unwrap().starts_with(b"MTLB"));
         for bytes in [
             MS,
             VS,

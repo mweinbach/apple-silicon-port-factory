@@ -83,13 +83,23 @@ impl Draw {
     }
 
     fn with_cut(q: &Queue, vs: &[u8], ps: &[u8], strip_cut: u32) -> Self {
+        Self::with_argument(
+            q,
+            vs,
+            ps,
+            strip_cut,
+            Param::Constants {
+                shader_register: 0,
+                register_space: 0,
+                num_32bit_values: 4,
+            },
+        )
+    }
+
+    fn with_argument(q: &Queue, vs: &[u8], ps: &[u8], strip_cut: u32, argument: Param) -> Self {
         let rs = signature(
             vec![
-                Param::Constants {
-                    shader_register: 0,
-                    register_space: 0,
-                    num_32bit_values: 4,
-                },
+                argument,
                 Param::DescriptorTable(vec![range(Class::Srv, 0, 0, 1, 0)]),
                 Param::DescriptorTable(vec![range(Class::Srv, 0, 2, 65, 2)]),
                 Param::DescriptorTable(vec![range(Class::Srv, 0, 1, 65, 1)]),
@@ -219,6 +229,17 @@ impl Draw {
     }
 
     fn begin(&self, mesh: bool, width: i32, words: [u32; 4]) -> CommandList {
+        self.begin_with(mesh, width, |l| {
+            l.gfx_root.set_constants(0, 0, &words).unwrap()
+        })
+    }
+
+    fn begin_with(
+        &self,
+        mesh: bool,
+        width: i32,
+        bind: impl FnOnce(&mut CommandList),
+    ) -> CommandList {
         let mut l = CommandList::new(ListType::Direct).unwrap();
         l.begin(&self.alloc).unwrap();
         let tv = TargetView::rtv(&self.target, None).unwrap();
@@ -239,7 +260,7 @@ impl Draw {
         }
         l.set_descriptor_heaps(self.heap.gpu_base, self.samplers.gpu_base);
         l.gfx_root.set_root_signature(self.rs.clone()).unwrap();
-        l.gfx_root.set_constants(0, 0, &words).unwrap();
+        bind(&mut l);
         for (param, index) in [(1, 0), (2, RAW - 2), (3, TILE - 1)] {
             l.gfx_root
                 .set_table(
@@ -501,9 +522,43 @@ pub(super) fn run(q: &Queue) {
     structured_fields(q);
     gradient_lines(q);
     coordinate_casts(q);
+    constant_cbv(q);
     quad_read_iterations(q);
     independent_loops(q);
     vertex::run(q);
+}
+
+fn constant_cbv(q: &Queue) {
+    let f = Draw::with_argument(q, VS, COORDINATES, 0, root(RootDescriptorKind::Cbv, 0));
+    f.sampler();
+    f.write(TILE + 32, Some(&f.a), mip(1));
+    let cb = buffer(&[0; 4]);
+    for mesh in [false, true] {
+        let draw = |va| {
+            let mut l = f.begin_with(mesh, 4, |l| l.gfx_root.set_descriptor(0, va).unwrap());
+            if mesh {
+                l.dispatch_mesh(1, 1, 1).unwrap();
+            } else {
+                l.draw(3, 1, 0, 0).unwrap();
+            }
+            f.end(l)
+        };
+        for va in [0, cb.gpu_va + 1] {
+            rejected(q, &draw(va), "null or misaligned root address");
+        }
+        for (level, factor, z, w) in [(1.25_f32, 1.5_f32, 1., 3.), (0.75, 4., 0., 8.)] {
+            let list = draw(cb.gpu_va);
+            // Same descriptor, fresh contents after recording.
+            write(&cb, &[0, 0, level.to_bits(), factor.to_bits()]);
+            f.submit(q, list, [7, 8], None, None);
+            f.expect([
+                [0., 0., z, w],
+                [0., 0., z, w],
+                [1., 0., z, w],
+                [1., 1., z, w],
+            ]);
+        }
+    }
 }
 
 /// The four pixel centers map to x = 1/4, 3/4, 5/4 and 7/4 on

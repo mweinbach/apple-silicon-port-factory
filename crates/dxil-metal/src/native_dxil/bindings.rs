@@ -620,6 +620,7 @@ pub(super) struct Plan {
     pub fusions: BTreeMap<super::ir::Id, super::fused::Action>,
     pub reciprocals: std::collections::BTreeSet<super::ir::Id>,
     pub coordinate_casts: BTreeMap<super::ir::Id, super::optimize::CoordinateCast>,
+    pub constant_cbv: std::collections::BTreeSet<super::ir::Id>,
     locations: BTreeMap<u32, ResourceLocation>,
 }
 
@@ -668,6 +669,7 @@ impl Plan {
             fusions: BTreeMap::new(),
             reciprocals: Default::default(),
             coordinate_casts: Default::default(),
+            constant_cbv: Default::default(),
             locations: BTreeMap::new(),
         };
         if let Some(rs) = rs {

@@ -39,6 +39,8 @@ pub struct Passes {
     pub short_gradient_lines: bool,
     /// Simplify checked float-to-uint conversions with proven texture bounds.
     pub coordinate_casts: bool,
+    /// Read immutable fragment root constants through checked constant pointers.
+    pub constant_cbv: bool,
     /// Reuse a checked pixel texture slot for repeated reads of one handle.
     pub reuse_texture_slots: bool,
     /// Group independent explicit pixel reads under one checked null test.
@@ -91,6 +93,7 @@ impl Passes {
         share_gradients: false,
         short_gradient_lines: false,
         coordinate_casts: false,
+        constant_cbv: false,
         reuse_texture_slots: false,
         group_texture_loads: false,
         common_expressions: false,
@@ -129,6 +132,7 @@ impl Default for Passes {
             share_gradients: cfg!(feature = "experimental-shared-gradients"),
             short_gradient_lines: cfg!(feature = "experimental-short-gradient-lines"),
             coordinate_casts: cfg!(feature = "experimental-coordinate-casts"),
+            constant_cbv: cfg!(feature = "experimental-constant-cbv"),
             reuse_texture_slots: cfg!(feature = "experimental-indexed-reuse"),
             group_texture_loads: cfg!(feature = "experimental-grouped-texture-loads"),
             common_expressions: true,
@@ -653,6 +657,40 @@ pub(super) fn reuse_texture_slots(ir: &Shader, plan: &mut Plan, changes: &mut Ve
             }
         }
         outgoing[block] = selected;
+    }
+}
+
+/// A root CBV points to a checked, read-only allocation. The CPU still
+/// validates alignment, length, lifetime and aliases at submission. Limit
+/// this lowering to ordinary legacy CBV loads in an untyped fragment root.
+pub(super) fn constant_cbv(ir: &Shader, plan: &mut Plan, changes: &mut Vec<Optimization>) {
+    use super::bindings::{Binding, ResourceKind};
+    use crate::DescriptorRangeType as Class;
+    if ir.disable_optimizations {
+        return;
+    }
+    for i in ir.blocks.iter().flat_map(|b| &b.code) {
+        let (Op::Dx { opcode: 59, .. }, Some(id)) = (&i.op, i.result) else {
+            continue;
+        };
+        let r = &plan.access[plan.handles[&i.args[0]]];
+        if r.class == Class::Cbv
+            && matches!(r.kind, ResourceKind::ConstantBuffer { bytes: 1..=65536 })
+            && matches!(r.binding, Binding::Root { offset } if offset % 4 == 0)
+            && !r.globally_coherent
+            && !r.raster_ordered
+            && !r.atomic
+            && !r.write
+            && !plan.ordered.typed(r)
+            && !super::memory::atomic::may_alias(&plan.access, r)
+        {
+            plan.constant_cbv.insert(id);
+            changes.push(Optimization::inst(
+                "constant_cbv",
+                i,
+                "select the checked root CBV word in the constant address space",
+            ));
+        }
     }
 }
 
