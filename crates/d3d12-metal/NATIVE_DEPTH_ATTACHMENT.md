@@ -89,6 +89,39 @@ recording, including possible indirect work. Even positive feedback cannot
 establish the indirect count, fragment coverage, later validation results
 or correct pixels.
 
+### Check the recorded tickets
+
+Use the [offline checker](../../scripts/check_recipe_trace.py) in the
+checkout or the full shader kit. Keep the selected keys and input hashes
+with each log. Pass a single raw process log, including any refusals.
+The checker accepts the runner's `d3d` log format and plain test rows.
+It processes the log one line at a time with a 4 MiB limit per line.
+The initial filter can appear in a separate startup log. A filter present
+in this file must match the requested set. Never combine process logs.
+
+```sh
+"$replay" --pipeline-keys "$cache" > expected.json &&
+  python3 scripts/check_recipe_trace.py "$log" --keys "$keys" \
+    --stage ps --require-attachments --pipeline-keys expected.json > trace.json
+```
+
+The recorded and final diagnostics can show different bindings, even
+`final_close_dsv=None`. The checker verifies their presence and ticket
+membership. Review the referenced lines to diagnose actual attachment
+actions. The most recent pass can still belong to a previous draw.
+
+`recorded_only` counts tickets without admission, including abandoned
+recordings. `native_by_device` groups observed positive completions by
+device key when every listed shader is native and the requested stage is
+present. `different_primary` counts completed commands that disagree with
+the supplied primary key or pipeline kind. Read these counters alongside
+`passed`, the process exit, any inactive view messages and any parsing
+errors. The report includes the first 30 parsing errors and their total.
+An absent recipe, missing callback, repeated part, failed completion,
+unexpected producer, primary mismatch or inactive view refusal keeps the
+check from passing. A successful command trace cannot validate the signed inventory,
+the index contents or the image.
+
 ## Focused checks on a Metal 4 Mac
 
 Run from the repository root with the offline Metal toolchain available.

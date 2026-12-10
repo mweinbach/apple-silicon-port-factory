@@ -54,7 +54,7 @@ SUPPORT = (
     "crates/port-loader/tests/d3d12/triangle_compute.c",
     "scripts/build_d3d12_example.sh", "scripts/check_d3d12_example.py",
     "scripts/check_d3d_capture.py", "scripts/check_dispatches.py", "scripts/compare_dispatches.py",
-    "scripts/locate_dispatch.py", "scripts/repeat_dispatches.py",
+    "scripts/locate_dispatch.py", "scripts/repeat_dispatches.py", "scripts/check_recipe_trace.py",
     "scripts/check_precompiled_app.sh", "scripts/check_shader_kit.py",
     "scripts/check_vulkan_samples.py",
 )

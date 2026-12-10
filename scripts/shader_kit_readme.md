@@ -118,6 +118,42 @@ report. Additional device keys can include utility kernels. Always run
 the separate `pso-prewarm --verify-only` check to prove Metal can reopen
 the required pipelines without compilation.
 
+### Verify a native command
+
+Use the signed app and the successful `expected.json` from its exact
+inventory. Choose one or more full portable recipe keys. For an untimed
+diagnostic run, pass both settings to the player before launch.
+
+```sh
+export PORT_D3D12_TRACE_RECIPES="$keys"   # comma-separated 32-digit hex keys
+export PORT_D3D12_DSV_TRACE=1
+```
+
+Keep each private process log separate. Use the file containing the actual
+draws. A startup file may contain only prewarming. Check the previous step's
+exit code before using the key report.
+
+```sh
+python3 scripts/check_recipe_trace.py "$log" --keys "$keys" --stage ps \
+  --require-attachments --pipeline-keys expected.json > commands.json
+```
+
+The checker follows each recording ticket through admission, the ordered
+Metal commit attempts and successful feedback. Each requested recipe needs
+a completion. Every completed ticket must have native producers for all
+named stages and include the requested stage. `ps` checks for a fragment
+program. Use `cs` for compute. Omit `--require-attachments` if depth tracing
+was off. The optional pipeline report compares each completed device key
+with the **primary** for that exact recipe. Specializations and companion
+keys can differ. Investigate each difference separately.
+
+Exit 1 preserves a missing or inconsistent chain, a nonmatching pipeline,
+an unconfirmed admission or an inactive depth/stencil refusal. A recording
+discarded before admission earns no credit. Exit 2 indicates an invalid
+argument, unreadable input or unusable pipeline report. Confirm the log
+and report hashes against trusted originals. A completed command can still
+draw no pixels. Check readbacks and validation independently.
+
 ## Other kit contents
 
 When included, `bin/moltenvk/capture` and `bin/moltenvk/sealed` contain the
