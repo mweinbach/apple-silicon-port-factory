@@ -166,6 +166,52 @@ static __attribute__((noinline)) float4 pf_grad_plane(
     Ok(())
 }
 
+/// The sampler's signed bias belongs inside the helper, exactly once.
+pub(in crate::native_dxil) fn shared_levels(
+    s: &mut String,
+    ir: &Shader,
+    plan: &Plan,
+) -> Result<()> {
+    if plan.shared_levels.is_empty() {
+        return Ok(());
+    }
+    let mut sites = ir
+        .blocks
+        .iter()
+        .flat_map(|b| &b.code)
+        .filter(|i| i.result.is_some_and(|v| plan.shared_levels.contains(&v)));
+    let first = sites
+        .next()
+        .ok_or_else(|| invalid("missing shared level sample"))?;
+    if sites.count() + 1 != plan.shared_levels.len()
+        || !crate::native_dxil::optimize::level_shape(ir, plan, first)
+    {
+        return Err(invalid("invalid shared level sites"));
+    }
+    s.push_str(
+        "
+static __attribute__((noinline)) float4 pf_shared_level(
+    constant PFTexture<texture2d<float, access::sample>>& t,
+    constant PFSampler& smp, float2 pf_pos, float pf_level) {
+  float4 pf_out;
+",
+    );
+    lower(
+        s,
+        ir,
+        first,
+        plan,
+        Sample {
+            reference: None,
+            op: Operation::Level("pf_level + pf_bias".into()),
+            minimum: None,
+        },
+        true,
+    )?;
+    s.push_str("  return pf_out;\n}\n");
+    Ok(())
+}
+
 fn zero_name(floor: bool) -> &'static str {
     if floor {
         "pf_zero_view"
@@ -264,6 +310,24 @@ pub(super) fn emit(
         writeln!(
             output,
             "      v{id} = pf_grad_plane(t, smp, {spatial}, {dx}, {dy});"
+        )
+        .unwrap();
+        return Ok(());
+    }
+    if let Some(id) = i.result.filter(|id| plan.shared_levels.contains(id)) {
+        if !matches!(op, Operation::Level(_))
+            || reference.is_some()
+            || minimum.is_some()
+            || !crate::native_dxil::optimize::level_shape(ir, plan, i)
+        {
+            return Err(invalid("shared level shape changed after verification"));
+        }
+        let r = &plan.access[plan.handles[&i.args[0]]];
+        let spatial = shape(r.kind)?.sample_spatial(ir, &i.args[2..6])?;
+        let lod = value(ir, i.args[9])?;
+        writeln!(
+            output,
+            "      v{id} = pf_shared_level(t, smp, {spatial}, {lod});"
         )
         .unwrap();
         return Ok(());

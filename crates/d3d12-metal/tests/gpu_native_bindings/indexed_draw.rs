@@ -47,6 +47,8 @@ const INDEPENDENT: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.independent.dxil");
 const COORDINATES: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.coordinates.dxil");
+const LEVELS: &[u8] =
+    include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.levels.dxil");
 const LINES: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.lines.dxil");
 const GRADIENTS: &[u8] =
@@ -548,11 +550,67 @@ pub(super) fn run(q: &Queue) {
     dependent_reads(q);
     structured_fields(q);
     gradient_lines(q);
+    explicit_levels(q);
     coordinate_casts(q);
     constant_cbv(q);
     quad_read_iterations(q);
     independent_loops(q);
     vertex::run(q);
+}
+
+// Two constant mips make the reference independent of spatial and
+// border filtering. At 1/256 of a level even a one-step mip error is
+// visible in the R32 result. Check the full view, a subview and null.
+fn explicit_levels(q: &Queue) {
+    let f = Draw::with(q, VS, LEVELS);
+    let tex = colors_resource(q, [40., 40.]);
+    let src = buffer(&[8.0f32.to_bits(); 128]);
+    let mut l = CommandList::new(ListType::Direct).unwrap();
+    l.begin(&f.alloc).unwrap();
+    l.copy_texture_region(
+        CopyLoc::Subresource(&tex, 0),
+        [0; 3],
+        CopyLoc::Footprint(&src, footprint(4, 2)),
+        None,
+    )
+    .unwrap();
+    l.close().unwrap();
+    q.try_submit(&[&l.cb]).unwrap();
+    q.wait_idle();
+    let full = desc(&[2, 4, 0x1688, 0, 0, 2]);
+    f.write(TILE + 31, Some(&tex), full);
+    for bias in [-0.25f32, 0.0, 0.25] {
+        unsafe {
+            samplers::write(
+                f.samplers.cpu_base,
+                &views::SamplerDesc {
+                    filter: 0x15,
+                    address: [3; 3],
+                    max_anisotropy: 1,
+                    comparison: 1,
+                    mip_lod_bias: bias,
+                    max_lod: f32::MAX,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        let value = |level: f32| 8. + 32. * (level + bias).clamp(0., 1.);
+        for mesh in [false, true] {
+            for (level, second, view, other) in [
+                (0.5f32 + 1. / 256., Some(&tex), full, None),
+                (1. / 256., Some(&tex), mip(1), Some([40., 40., 40., 80.])),
+                (1. - 1. / 256., None, mip(0), Some([0.; 4])),
+            ] {
+                let draw = f.direct(mesh, 4, [0, 0, level.to_bits(), 0]);
+                f.write(TILE + 32, second, view);
+                f.submit(q, draw, [7, 8], None, None);
+                let a = [value(level), value(0.5), 8., 40. + value(0.)];
+                let b = other.unwrap_or(a);
+                f.expect([a, b, a, b]);
+            }
+        }
+    }
 }
 
 fn constant_cbv(q: &Queue) {
@@ -696,6 +754,15 @@ fn filtered(q: &Queue, tex: &Resource, ps: &[u8]) {
         // and after the two signed gradient offsets.
         let a = lo + (hi - lo) * 0.25;
         let b = lo + (hi - lo) * 0.75;
+        if ps == LEVELS {
+            // This view has only one mip, even for the clamped LODs.
+            return [
+                [lo, lo, lo, lo + b],
+                [a, a, a, a + hi],
+                [b, b, b, b + hi],
+                [hi, hi, hi, hi + hi],
+            ];
+        }
         [
             [lo, hi, b, lo],
             [a, b, hi, lo],
@@ -725,7 +792,7 @@ fn filtered(q: &Queue, tex: &Resource, ps: &[u8]) {
 }
 
 pub(super) fn half(q: &Queue, tex: &Resource) {
-    for ps in [FILTERED, GRADIENTS] {
+    for ps in [FILTERED, GRADIENTS, LEVELS] {
         filtered(q, tex, ps);
     }
     let mut f = Draw::new(q);

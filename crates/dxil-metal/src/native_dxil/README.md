@@ -221,6 +221,14 @@ merges on the [checked conversion](https://learn.microsoft.com/en-us/windows/win
 path. It never changes an address calculation's texture or residency
 checks.
 
+The optional `experimental-shared-levels` feature enables
+`experimental-shared-filters`. With four or more compatible explicit
+2D mip samples, the pixel shader shares the level selection, hardware
+and packed filtering code. Each call stays behind its own null check
+with its own texture, sampler, coordinates and unbiased LOD. The helper
+adds the signed sampler bias once. Projected mips, nonzero offsets,
+comparisons, implicit derivatives and view floors do not qualify.
+
 The opt-in `experimental-short-gradient-lines` feature enables
 `experimental-shared-gradients` and specializes its ordinary one- and
 two-tap filters. It keeps the original footprint, bias, mip selection,

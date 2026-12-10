@@ -583,6 +583,8 @@ pub(super) struct Plan {
     pub fragment_tail: std::collections::BTreeSet<usize>,
     /// Result to the packed plane helper kind (line or single location).
     pub shared_filters: BTreeMap<super::ir::Id, bool>,
+    /// Explicit 2D levels with a common filter and a per-site LOD operand.
+    pub shared_levels: std::collections::BTreeSet<super::ir::Id>,
     /// Explicit 2D gradients whose full filter body is shared.
     pub shared_gradients: std::collections::BTreeSet<super::ir::Id>,
     /// Specialize one and two samples on the ordinary shared gradient path.
@@ -650,6 +652,7 @@ impl Plan {
             record_reads: Default::default(),
             fragment_tail: Default::default(),
             shared_filters: Default::default(),
+            shared_levels: Default::default(),
             shared_gradients: Default::default(),
             short_gradient_lines: false,
             shared_zero_lod: Default::default(),

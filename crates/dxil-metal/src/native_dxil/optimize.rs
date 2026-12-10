@@ -33,6 +33,8 @@ pub struct Passes {
     pub fragment_tail: bool,
     /// Share packed-texture fallback code in repeated plane samples.
     pub share_filters: bool,
+    /// Share the full filter above repeated explicit 2D mip fallbacks.
+    pub share_levels: bool,
     /// Outline the full sampling operation for repeated explicit 2D gradients.
     pub share_gradients: bool,
     /// Keep short lines inline in a shared 2D gradient, outline the general loop.
@@ -98,6 +100,7 @@ impl Passes {
         record_reads: false,
         fragment_tail: false,
         share_filters: false,
+        share_levels: false,
         share_gradients: false,
         short_gradient_lines: false,
         coordinate_casts: false,
@@ -141,6 +144,7 @@ impl Default for Passes {
             record_reads: cfg!(feature = "experimental-structured-fields"),
             fragment_tail: cfg!(feature = "experimental-fragment-tail"),
             share_filters: cfg!(feature = "experimental-shared-filters"),
+            share_levels: cfg!(feature = "experimental-shared-levels"),
             share_gradients: cfg!(feature = "experimental-shared-gradients"),
             short_gradient_lines: cfg!(feature = "experimental-short-gradient-lines"),
             coordinate_casts: cfg!(feature = "experimental-coordinate-casts"),
@@ -941,6 +945,41 @@ pub(super) fn share_filters(ir: &Shader, plan: &mut Plan, changes: &mut Vec<Opti
                 "share a repeated 2D packed filter after the original footprint",
             ));
         }
+    }
+}
+
+/// The single-location fallback already proved an ordinary float 2D
+/// sample without a comparison or a per-view floor. Exclude projected
+/// mips and nonzero offsets. Metal requires the latter to stay literals.
+pub(super) fn level_shape(ir: &Shader, plan: &Plan, i: &Inst) -> bool {
+    matches!(i.op, Op::Dx { opcode: 62, .. })
+        && i.result.and_then(|id| plan.shared_filters.get(&id)) == Some(&false)
+        && plan.access[plan.handles[&i.args[0]]].mip_guard.is_none()
+        && i.args[6..9]
+            .iter()
+            .all(|&v| ir.undef(v) || bits(&ir.values, v) == Some(0))
+}
+
+pub(super) fn share_levels(ir: &Shader, plan: &mut Plan, changes: &mut Vec<Optimization>) {
+    if ir.disable_optimizations {
+        return;
+    }
+    let sites: Vec<_> = ir
+        .blocks
+        .iter()
+        .flat_map(|b| &b.code)
+        .filter(|i| level_shape(ir, plan, i))
+        .collect();
+    if sites.len() < 4 {
+        return;
+    }
+    for i in sites {
+        plan.shared_levels.insert(i.result.unwrap());
+        changes.push(Optimization::inst(
+            "share_levels",
+            i,
+            "share the explicit 2D mip filter after the original texture and sampler selection",
+        ));
     }
 }
 

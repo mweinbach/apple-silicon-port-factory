@@ -6,6 +6,7 @@ const MS: &[u8] = include_bytes!("../fixtures/indexed_draw.ms.dxil");
 const PS: &[u8] = include_bytes!("../fixtures/indexed_draw.ps.dxil");
 const COORDINATES: &[u8] = include_bytes!("../fixtures/indexed_draw.coordinates.dxil");
 const LINES: &[u8] = include_bytes!("../fixtures/indexed_draw.lines.dxil");
+const LEVELS: &[u8] = include_bytes!("../fixtures/indexed_draw.levels.dxil");
 const GRADIENTS: &[u8] = include_bytes!("../fixtures/indexed_draw.gradients.dxil");
 const FILTERED: &[u8] = include_bytes!("../fixtures/indexed_draw.filtered.dxil");
 const ITERATION: &[u8] = include_bytes!("../fixtures/indexed_draw.iteration.dxil");
@@ -662,6 +663,78 @@ fn checked_slot_reaches_a_join_only_if_every_arm_preserves_it() {
 }
 
 #[test]
+fn share_explicit_levels_only_after_matching_the_filter_and_offset() {
+    let rs = layout();
+    let opts = CompileOptions::default();
+    for base in [Passes::NONE, Passes::default()] {
+        let lower = |bytes: &[u8], share_filters, share_levels| {
+            translate_with_passes(
+                &CompileRequest::new(bytes, Some(&rs), &opts),
+                Passes {
+                    share_filters,
+                    share_levels,
+                    ..base
+                },
+            )
+            .unwrap()
+        };
+        assert_eq!(lower(LEVELS, false, false), lower(LEVELS, false, true));
+        for code in [MS, VS, PS, TAIL, FILTERED, GRADIENTS, REPEATED] {
+            assert_eq!(lower(code, true, false), lower(code, true, true));
+        }
+        let a = lower(LEVELS, true, false);
+        let mut b = lower(LEVELS, true, true);
+        assert!(!a.msl.contains("pf_shared_level("));
+        assert_eq!(a.msl.matches("= pf_plane_level(t.tex,").count(), 5);
+        assert_eq!(b.msl.matches("= pf_plane_level(t.tex,").count(), 2);
+        assert_eq!(b.msl.matches("float4 pf_shared_level(").count(), 1);
+        let calls: Vec<_> = b
+            .msl
+            .lines()
+            .filter(|l| l.contains("= pf_shared_level(t, smp,"))
+            .collect();
+        assert_eq!(calls.len(), 4);
+        assert!(calls.iter().all(|l| !l.contains("pf_bias")));
+        for arg in ["0x3f000000u", "0xc0000000u", "0x41700000u"] {
+            assert_eq!(calls.iter().filter(|l| l.contains(arg)).count(), 1, "{arg}");
+        }
+        assert!(b.msl.contains("level(pf_level + pf_bias)"));
+        assert!(b.msl.contains("float pf_requested = pf_level + pf_bias;"));
+        assert!(b
+            .msl
+            .lines()
+            .any(|l| l.contains("= pf_plane_level(t.tex,") && l.contains("int2(1, 0)")));
+        for token in [
+            texture_lookup(&a),
+            "pf_indexed_fault(",
+            "!is_null_texture(",
+            "constant auto& smp =",
+            "int2(1, 0)",
+        ] {
+            let sites = |t: &Translation| {
+                t.msl
+                    .lines()
+                    .filter(|l| l.contains(token))
+                    .map(|l| l.trim().to_owned())
+                    .collect::<Vec<_>>()
+            };
+            assert!(!sites(&a).is_empty(), "{token}");
+            assert_eq!(sites(&a), sites(&b), "{token}");
+        }
+        assert_eq!(
+            b.optimizations
+                .iter()
+                .filter(|o| o.pass == "share_levels")
+                .count(),
+            4
+        );
+        b.optimizations.retain(|o| o.pass != "share_levels");
+        b.msl.clone_from(&a.msl);
+        assert_eq!(a, b);
+    }
+}
+
+#[test]
 fn shared_plane_calls_keep_their_own_offsets_and_texture_checks() {
     let rs = layout();
     let opts = CompileOptions::default();
@@ -1064,6 +1137,7 @@ fn offline_indexed_draw_libraries() {
             ROOTED,
             FILTERED,
             GRADIENTS,
+            LEVELS,
             LINES,
             COORDINATES,
             INDEPENDENT,

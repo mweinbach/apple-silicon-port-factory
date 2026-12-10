@@ -550,6 +550,9 @@ fn plan_emission(
     }
     if stage == ShaderStage::Fragment && passes.share_filters && ordinary_draw {
         optimize::share_filters(ir, plan, optimizations);
+        if passes.share_levels {
+            optimize::share_levels(ir, plan, optimizations);
+        }
     }
 }
 

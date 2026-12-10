@@ -176,6 +176,7 @@ pub(super) fn source_with_gradients(
     let mut s = preamble_for(plan);
     super::texture::shared_filters(&mut s, plan);
     super::texture::shared_gradients(&mut s, ir, plan)?;
+    super::texture::shared_levels(&mut s, ir, plan)?;
     super::texture::shared_zero_lod(&mut s, ir, plan)?;
     if ir.values.iter().any(|v| v.ty == DOUBLE) {
         s.push_str(include_str!("binary64.metal"));

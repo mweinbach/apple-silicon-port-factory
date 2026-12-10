@@ -20,7 +20,7 @@ mod load_groups;
 pub(super) use load_groups::LoadGroups;
 mod gather;
 mod lod;
-pub(super) use lod::{shared_filters, shared_gradients, shared_zero_lod};
+pub(super) use lod::{shared_filters, shared_gradients, shared_levels, shared_zero_lod};
 pub(super) use explicit::check_sampling;
 pub(super) use gather::declarations as gather_declarations;
 
