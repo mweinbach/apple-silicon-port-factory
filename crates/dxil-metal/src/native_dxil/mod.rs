@@ -527,6 +527,9 @@ fn plan_emission(
             plan.quad_read_loops = emit::QuadReadLoops::derive(ir, plan, optimizations);
         }
     }
+    if stage == ShaderStage::Fragment && ordinary_draw && passes.coordinate_casts {
+        optimize::coordinate_casts(ir, plan, optimizations);
+    }
     if stage == ShaderStage::Fragment && passes.share_gradients && ordinary_draw {
         optimize::share_gradients(ir, plan, optimizations, passes.short_gradient_lines);
     }

@@ -157,6 +157,18 @@ and then the lowest lane at that site. A loop with a discard, derivative,
 nested loop, effect, unrecognized operation or ambiguous exit keeps its
 original schedule. A root SRV with no view length also rules out the pass. The pass uses a separate cache namespace.
 
+The opt-in `experimental-coordinate-casts` feature traces scalar SSA
+values from a 2D SRV's width, height or mip count. The
+[Metal feature tables](https://developer.apple.com/metal/Metal-Feature-Set-Tables.pdf)
+bound these extents by 32,768 on supported families. Multiplying by a
+proven unit-interval value cannot overflow a uint. Subtracting half a
+texel still needs a lower clamp. A mip limited by both zero and the
+level count is safe even if the original input was nonfinite. The
+pass leaves arbitrary values, buffer sizes, unknown products and
+merges on the [checked conversion](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/ftou--sm4---asm-)
+path. It never changes an address calculation's texture or residency
+checks.
+
 The opt-in `experimental-short-gradient-lines` feature enables
 `experimental-shared-gradients` and specializes its ordinary one- and
 two-tap filters. It keeps the original footprint, bias, mip selection,

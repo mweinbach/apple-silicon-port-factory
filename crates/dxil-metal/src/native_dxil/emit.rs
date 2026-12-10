@@ -688,6 +688,13 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
             }
             None => binary(ty, code, &v(0)?, &v(1)?)?,
         },
+        Op::Cast(3) => match i.result.and_then(|id| plan.coordinate_casts.get(&id)) {
+            Some(super::optimize::CoordinateCast::Direct) => format!("uint({})", v(0)?),
+            Some(super::optimize::CoordinateCast::ClampLow) => {
+                format!("uint(max(0.0f, {}))", v(0)?)
+            }
+            None => cast(ir.ty(a[0])?, ty, 3, &v(0)?)?,
+        },
         Op::Cast(code) => cast(ir.ty(a[0])?, ty, code, &v(0)?)?,
         Op::Extract(1) if ir.ty(a[0])? == Ty::CompareExchange => format!("({}.y != 0u)", v(0)?),
         Op::Extract(index) => format!("{}[{index}]", v(0)?),

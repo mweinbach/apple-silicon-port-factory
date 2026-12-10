@@ -4,6 +4,7 @@ const VS: &[u8] = include_bytes!("../fixtures/indexed_draw.checked.dxil");
 const UNSTABLE: &[u8] = include_bytes!("../fixtures/indexed_draw.unstable.dxil");
 const MS: &[u8] = include_bytes!("../fixtures/indexed_draw.ms.dxil");
 const PS: &[u8] = include_bytes!("../fixtures/indexed_draw.ps.dxil");
+const COORDINATES: &[u8] = include_bytes!("../fixtures/indexed_draw.coordinates.dxil");
 const LINES: &[u8] = include_bytes!("../fixtures/indexed_draw.lines.dxil");
 const GRADIENTS: &[u8] = include_bytes!("../fixtures/indexed_draw.gradients.dxil");
 const FILTERED: &[u8] = include_bytes!("../fixtures/indexed_draw.filtered.dxil");
@@ -492,6 +493,60 @@ fn outline_only_repeated_explicit_gradients_after_the_texture_guard() {
 }
 
 #[test]
+fn texture_bounds_prove_only_finite_coordinate_casts() {
+    let rs = layout();
+    let opts = CompileOptions::default();
+    for passes in [Passes::NONE, Passes::default()] {
+        let translate = |code: &[u8], coordinate_casts, native_saturate| {
+            let req = CompileRequest::new(code, Some(&rs), &opts);
+            translate_with_passes(
+                &req,
+                Passes {
+                    coordinate_casts,
+                    native_saturate,
+                    ..passes
+                },
+            )
+            .unwrap()
+        };
+        for code in [LINES, GRADIENTS, FIELDS, REPEATED] {
+            assert_eq!(translate(code, false, false), translate(code, true, false));
+        }
+        for hardware in [false, true] {
+            let a = translate(COORDINATES, false, hardware);
+            let mut b = translate(COORDINATES, true, hardware);
+            // SV_Position.x and width multiplied by an unchecked float
+            // retain the full conversion. Never infer NaN handling from a
+            // hardware saturate. The separately clamped mip is still safe.
+            let n = if hardware { 1 } else { 3 };
+            assert_eq!(a.msl.matches("= pf_ftou(").count(), 5);
+            assert_eq!(b.msl.matches("= pf_ftou(").count(), 5 - n);
+            assert_eq!(
+                b.msl.matches("= uint(max(0.0f, ").count(),
+                usize::from(!hardware)
+            );
+            for needle in [
+                "is_null_texture(",
+                "pf_indexed_fault(",
+                "get_num_mip_levels(",
+            ] {
+                assert!(a.msl.contains(needle));
+                assert_eq!(
+                    a.msl.matches(needle).count(),
+                    b.msl.matches(needle).count(),
+                    "{needle}"
+                );
+            }
+            let count = b.optimizations.len();
+            b.optimizations.retain(|o| o.pass != "coordinate_casts");
+            assert_eq!(count - b.optimizations.len(), n);
+            b.msl.clone_from(&a.msl);
+            assert_eq!(b, a);
+        }
+    }
+}
+
+#[test]
 fn short_lines_preserve_the_packed_and_multi_tap_fallbacks() {
     let rs = layout();
     let opts = CompileOptions::default();
@@ -625,6 +680,7 @@ fn offline_indexed_draw_libraries() {
             FILTERED,
             GRADIENTS,
             LINES,
+            COORDINATES,
             INDEPENDENT,
         ] {
             let req = CompileRequest::new(bytes, Some(&rs), &opts);

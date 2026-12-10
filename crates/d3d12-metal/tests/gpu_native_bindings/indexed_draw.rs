@@ -41,6 +41,8 @@ const REPEATED: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.repeated.dxil");
 const INDEPENDENT: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.independent.dxil");
+const COORDINATES: &[u8] =
+    include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.coordinates.dxil");
 const LINES: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.lines.dxil");
 const GRADIENTS: &[u8] =
@@ -498,9 +500,46 @@ pub(super) fn run(q: &Queue) {
     dependent_reads(q);
     structured_fields(q);
     gradient_lines(q);
+    coordinate_casts(q);
     quad_read_iterations(q);
     independent_loops(q);
     vertex::run(q);
+}
+
+/// The four pixel centers map to x = 1/4, 3/4, 5/4 and 7/4 on
+/// this two-texel view. The sampled mip count is one. The last output
+/// checks the backend's full unsigned conversion including exceptional
+/// inputs, independently of the bounded coordinate expressions.
+fn coordinate_casts(q: &Queue) {
+    let f = Draw::with(q, VS, COORDINATES);
+    f.sampler();
+    for mesh in [false, true] {
+        for (level, factor, z, w) in [
+            (1.25_f32, 1.5_f32, 1., 3.),
+            (0.75, -1., 0., 0.),
+            (f32::NAN, f32::NAN, 0., 0.),
+            (f32::INFINITY, f32::INFINITY, 1., 65535.),
+            (f32::NEG_INFINITY, 2147483648., 0., 65535.),
+        ] {
+            let words = [0, 0, level.to_bits(), factor.to_bits()];
+            let row = [
+                [0., 0., z, w],
+                [0., 0., z, w],
+                [1., 0., z, w],
+                [1., 1., z, w],
+            ];
+            for bound in [true, false] {
+                let list = f.direct(mesh, 4, words);
+                f.write(TILE + 32, bound.then_some(&f.a), mip(1));
+                f.submit(q, list, [7, 8], None, None);
+                f.expect(if bound {
+                    row
+                } else {
+                    [row[0], [0.; 4], row[2], [0.; 4]]
+                });
+            }
+        }
+    }
 }
 
 /// A single visible mip contains 0 and 48. For the four pixel centers

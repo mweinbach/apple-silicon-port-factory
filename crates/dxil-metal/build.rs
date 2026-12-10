@@ -100,6 +100,9 @@ fn main() {
     if cfg!(feature = "experimental-short-gradient-lines") {
         key.bytes(b"experimental-short-gradient-lines");
     }
+    if cfg!(feature = "experimental-coordinate-casts") {
+        key.bytes(b"experimental-coordinate-casts");
+    }
     if cfg!(feature = "experimental-shared-filters") {
         key.bytes(b"experimental-shared-filters");
     }

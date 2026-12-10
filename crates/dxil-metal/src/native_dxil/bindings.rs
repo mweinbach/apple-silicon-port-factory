@@ -619,6 +619,7 @@ pub(super) struct Plan {
     pub direct_zero_lod: Option<super::ir::Id>,
     pub fusions: BTreeMap<super::ir::Id, super::fused::Action>,
     pub reciprocals: std::collections::BTreeSet<super::ir::Id>,
+    pub coordinate_casts: BTreeMap<super::ir::Id, super::optimize::CoordinateCast>,
     locations: BTreeMap<u32, ResourceLocation>,
 }
 
@@ -666,6 +667,7 @@ impl Plan {
             direct_zero_lod: None,
             fusions: BTreeMap::new(),
             reciprocals: Default::default(),
+            coordinate_casts: Default::default(),
             locations: BTreeMap::new(),
         };
         if let Some(rs) = rs {

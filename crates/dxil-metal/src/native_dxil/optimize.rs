@@ -5,7 +5,9 @@ use super::{bindings::Plan, cfg, invalid, ir::*, verify, Result};
 use crate::RootSignature;
 use std::collections::BTreeMap;
 
+mod coordinates;
 mod identities;
+pub(super) use coordinates::{derive as coordinate_casts, CoordinateCast};
 
 /// Passes run in field order. Repeated rounds expose simplifications after
 /// constant branches and phi edges disappear. Each changed pass is verified.
@@ -35,6 +37,8 @@ pub struct Passes {
     pub share_gradients: bool,
     /// Keep short lines inline in a shared 2D gradient, outline the general loop.
     pub short_gradient_lines: bool,
+    /// Simplify checked float-to-uint conversions with proven texture bounds.
+    pub coordinate_casts: bool,
     /// Reuse a checked pixel texture slot for repeated reads of one handle.
     pub reuse_texture_slots: bool,
     /// Group independent explicit pixel reads under one checked null test.
@@ -86,6 +90,7 @@ impl Passes {
         share_filters: false,
         share_gradients: false,
         short_gradient_lines: false,
+        coordinate_casts: false,
         reuse_texture_slots: false,
         group_texture_loads: false,
         common_expressions: false,
@@ -123,6 +128,7 @@ impl Default for Passes {
             share_filters: cfg!(feature = "experimental-shared-filters"),
             share_gradients: cfg!(feature = "experimental-shared-gradients"),
             short_gradient_lines: cfg!(feature = "experimental-short-gradient-lines"),
+            coordinate_casts: cfg!(feature = "experimental-coordinate-casts"),
             reuse_texture_slots: cfg!(feature = "experimental-indexed-reuse"),
             group_texture_loads: cfg!(feature = "experimental-grouped-texture-loads"),
             common_expressions: true,
