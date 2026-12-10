@@ -61,8 +61,28 @@ The plan preserves the original error and checksum. Review
 `PORT_D3D12_DISPATCH_TEXTURE_SUBSET` on a **fresh** recording with a new
 destination. The list includes retained null and unwritten slots. The
 projected binding count assumes the old heap layout and accounts for
-splitting a gap. The recorder rechecks quotas, aliases and provenance
+splitting or filling gaps. The recorder rechecks quotas, aliases and provenance
 on each run. A proposal that already exceeds a format limit returns 2.
+
+When shader indexing or inspected inputs show a bounded set of possible
+registers, include that set in the next recording. For example, to request
+`t11`, `t19`, `t27` and `t35` in the same array, add one range.
+
+```sh
+rc=0
+python3 scripts/locate_dispatch.py --plan-texture-recapture \
+    --retain-texture-range 11 4 8 inventory.json refusal.json > wider.json || rc=$?
+test "$rc" = 1 && test -s wider.json
+```
+
+The arguments give the absolute starting shader register, number of
+candidates and stride in registers. Count and stride must be positive.
+Every member must fit the rejected declaration. The planner takes the
+union with the retained registers and the one proven fault. It reports
+how many extra candidates the range contributed in
+`recapture.requested_range.additional_registers`. A table slot or heap
+index can have a different origin. Do not pass them as register numbers.
+A wider request can copy more resources and still miss a changing index.
 
 The program only reads reports. It cannot restore missing descriptors
 or predict which registers the next dispatch will read. Inspect and replay

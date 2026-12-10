@@ -300,6 +300,79 @@ class RecaptureTests(unittest.TestCase):
             previously_retained=1, projected_bindings=3,
         ))
 
+    def test_strided_candidates_preserve_the_observed_fault_and_prior_selection(self):
+        inventory, report = refusal()
+        before = copy.deepcopy((inventory, report))
+        result = plan_texture_recapture(inventory, report, (10, 4, 2))
+        self.assertEqual((inventory, report), before)
+        self.assertEqual(result["recapture"], dict(
+            texture_subset="4:10=10,12,14,16", added_register=14,
+            requested_range=dict(start=10, count=4, stride=2, additional_registers=1),
+            previously_retained=2, projected_bindings=7,
+        ))
+        self.assertEqual(result["comparison_status"], "error")
+        self.assertFalse(result["executed"])
+        self.assertEqual(result["error"], report["error"])
+        self.assertEqual(result["omitted"]["table_slot"], 7)
+        self.assertEqual(result["omitted"]["heap_index"], 107)
+
+    def test_projected_size_matches_a_v1_run_encoder_for_every_small_progression(self):
+        inventory, report = refusal()
+        # Include an ordinary binding beyond the array in the relocation count.
+        inventory["bindings"].append(dict(
+            id=4, space=2, register=12, first_register=12, count=1, binding=dict(kind="sampler"),
+            **{"class": "sampler"}))
+        for start in range(10, 17):
+            for stride in range(1, 8):
+                candidates = set()
+                for last in range(start, 17, stride):
+                    candidates.add(last)
+                    keep = {12, 14, 16} | candidates
+                    result = plan_texture_recapture(inventory, report, (start, len(candidates), stride))
+                    plan = result["recapture"]
+                    self.assertEqual(plan["requested_range"]["additional_registers"], len(keep) - 3)
+                    self.assertEqual(plan["texture_subset"], "4:10=" + ",".join(map(str, sorted(keep))))
+                    # Emit every retained register and the first of each contiguous omission.
+                    slots = [i for i in range(10, 17) if i in keep or i == 10 or i - 1 in keep]
+                    self.assertEqual(plan["projected_bindings"], len(slots) + 1)
+
+    def test_invalid_or_oversized_candidate_ranges_never_become_a_partial_plan(self):
+        inventory, report = refusal()
+        for bad in ((9, 1, 1), (17, 1, 1), (10, 5, 2), (10, 0, 1), (10, 1, 0),
+                    (10, -2, 1), (10, 1, 2**32), (10, 2**32 - 1, 2**32 - 1),
+                    (10, True, 1), ("10", 1, 1), (10, 1.0, 1)):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                plan_texture_recapture(inventory, report, bad)
+        with patch("locate_dispatch.MAX_SUBSET_REGISTERS", 4):
+            plan_texture_recapture(inventory, report, (10, 4, 2))
+            with self.assertRaisesRegex(ValueError, "subset limit"):
+                plan_texture_recapture(inventory, report, (10, 2, 1))
+        with patch("locate_dispatch.MAX_BINDINGS", 6):
+            with self.assertRaisesRegex(ValueError, "binding limit"):
+                plan_texture_recapture(inventory, report, (10, 4, 2))
+        # A range does not confer authority when the original fault is unproven.
+        with self.assertRaises(ValueError):
+            plan_texture_recapture(inventory, dict(report, status="match"), (10, 7, 1))
+
+    def test_cli_requires_a_proven_omission_and_unsigned_register_coordinates(self):
+        inventory, report = refusal()
+        with tempfile.TemporaryDirectory() as tmp:
+            files = [Path(tmp) / name for name in ("inventory.json", "refusal.json")]
+            for f, doc in zip(files, (inventory, report)):
+                f.write_text(json.dumps(doc))
+            base = [sys.executable, "-B", "-O", Path(__file__).with_name("locate_dispatch.py"), *files]
+            mode = ["--plan-texture-recapture"]
+            selection = ["--retain-texture-range", "11", "3", "2"]
+            result = subprocess.run([*base, *mode, *selection], capture_output=True)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertEqual(json.loads(result.stdout)["recapture"]["texture_subset"], "4:10=11,12,13,14,15,16")
+            for args in (selection, ["--omitted-texture", *selection], [*mode, *selection, *selection],
+                         [*mode, *selection[:-1], "+1"], [*mode, *selection[:-1], "0"],
+                         [*mode, *selection[:-1], "4294967295"], [*mode, *selection[:-1], "1_0"]):
+                with self.subTest(args=args):
+                    invalid = subprocess.run([*base, *args], capture_output=True)
+                    self.assertEqual((invalid.returncode, invalid.stdout), (2, b""))
+
     def test_cli_never_returns_a_pass_for_a_plan(self):
         inventory, report = refusal()
         with tempfile.TemporaryDirectory() as tmp:

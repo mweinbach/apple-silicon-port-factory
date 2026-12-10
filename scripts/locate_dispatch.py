@@ -192,8 +192,8 @@ def omitted_texture(inventory, report):
                 snapshot_checksum=checksum, capture=capture, omitted=result)
 
 
-def plan_texture_recapture(inventory, report):
-    """Retain the observed selection and add exactly one proven missing register."""
+def plan_texture_recapture(inventory, report, requested_range=None):
+    """Keep the proven selection separate from optional candidates for a new capture."""
     failure = omitted_texture(inventory, report)
     gap = failure["omitted"]
     rows = inventory["bindings"]
@@ -205,20 +205,38 @@ def plan_texture_recapture(inventory, report):
                 and row["binding"]["kind"] != "omitted_textures"]
     require(len(retained) + failure["capture"]["omitted_texture_slots"] == gap["count"],
             "inconsistent retained register count")
-    require(len(retained) < MAX_SUBSET_REGISTERS, "recapture exceeds texture subset limit")
-
-    # One gap becomes a retained binding with zero, one or two adjacent gaps.
-    # This predicts the cost only for the previous placement and aliases.
     reg = gap["register"]
-    start = gap["omitted_start"]
-    extra = int(reg > start) + int(reg + 1 < start + gap["omitted_count"])
-    projected = len(rows) + extra
+    keep = set(retained) | {reg}
+    first = gap["first_register"]
+    end = first + gap["count"]
+    plan = dict(added_register=reg, previously_retained=len(retained))
+    if requested_range is not None:
+        start, count, stride = requested_range
+        require(first <= unsigned(start) < end and unsigned(count, 1) <= MAX_SUBSET_REGISTERS
+                and unsigned(stride, 1) < 2**32, "invalid texture register range")
+        last = start + (count - 1) * stride
+        require(last < end, "requested register outside the rejected array")
+        previous = len(keep)
+        keep.update(range(start, last + 1, stride))
+        plan["requested_range"] = dict(start=start, count=count, stride=stride,
+                                       additional_registers=len(keep) - previous)
+    require(len(keep) <= MAX_SUBSET_REGISTERS, "recapture exceeds texture subset limit")
+
+    # Replay the recorder's run encoding without expanding the original array.
+    # Every other declaration keeps its old cost, including physical aliases.
+    registers = sorted(keep)
+    cursor = first
+    runs = 0
+    for register in registers:
+        runs += int(cursor < register)
+        cursor = register + 1
+    runs += int(cursor < end)
+    old_runs = sum(row["binding"]["kind"] == "omitted_textures" for row in rows)
+    projected = len(rows) - len(retained) - old_runs + len(registers) + runs
     require(projected <= MAX_BINDINGS, "recapture exceeds binding limit")
-    registers = sorted([*retained, reg])
-    selection = f'{gap["space"]}:{gap["first_register"]}=' + ",".join(map(str, registers))
-    return dict(failure, schema="dispatch-recapture-plan.v1", executed=False,
-                recapture=dict(texture_subset=selection, added_register=reg,
-                               previously_retained=len(retained), projected_bindings=projected))
+    plan["projected_bindings"] = projected
+    plan["texture_subset"] = f'{gap["space"]}:{first}=' + ",".join(map(str, registers))
+    return dict(failure, schema="dispatch-recapture-plan.v1", executed=False, recapture=plan)
 
 
 def comparison_sides(inventory, report):
@@ -368,6 +386,12 @@ def repeated_locations(inventory, report):
                 snapshot_checksum=checksum, capture=report["capture"], sides=output)
 
 
+def register_number(text):
+    if not re.fullmatch(r"[0-9]{1,10}", text) or int(text) >= 2**32:
+        raise argparse.ArgumentTypeError("expected a decimal u32")
+    return int(text)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("inventory", type=Path, help="d3d12-replay --dispatch FILE --inspect --json")
@@ -379,14 +403,25 @@ def main():
                        help="suggest a fresh texture subset for a proven omission and keep exit 1")
     group.add_argument("--repetitions", action="store_true",
                        help="locate differences between completed executions of --repeat N")
+    parser.add_argument("--retain-texture-range", type=register_number, action="append", nargs=3,
+                        metavar=("START", "COUNT", "STRIDE"),
+                        help="also request one arithmetic progression of absolute shader registers "
+                             "in the rejected array with --plan-texture-recapture")
     args = parser.parse_args()
+    if args.retain_texture_range and (not args.plan_texture_recapture or len(args.retain_texture_range) != 1):
+        parser.error("--retain-texture-range needs --plan-texture-recapture and may appear only once")
     try:
-        locate_report = omitted_texture if args.omitted_texture else explain
+        inventory = json.loads(args.inventory.read_bytes())
+        report = json.loads(args.report.read_bytes())
         if args.plan_texture_recapture:
-            locate_report = plan_texture_recapture
+            requested = args.retain_texture_range[0] if args.retain_texture_range else None
+            result = plan_texture_recapture(inventory, report, requested)
         elif args.repetitions:
-            locate_report = repeated_locations
-        result = locate_report(json.loads(args.inventory.read_bytes()), json.loads(args.report.read_bytes()))
+            result = repeated_locations(inventory, report)
+        elif args.omitted_texture:
+            result = omitted_texture(inventory, report)
+        else:
+            result = explain(inventory, report)
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         parser.error(str(exc))
     print(json.dumps(result, indent=2, sort_keys=True))

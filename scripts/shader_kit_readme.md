@@ -52,8 +52,12 @@ For a guarded texture refusal, add `--omitted-texture` to locate a rejected
 register in an explicit capture gap. The error remains a failure with exit 1.
 A retained slot or unrelated error returns 2. Use `--plan-texture-recapture`
 to propose retaining the previous selection plus the rejected register.
-Review `recapture.texture_subset` for the next recording. The plan keeps exit
-1 and cannot repair the original capture.
+For a known range of possible shader registers, also pass
+`--retain-texture-range START COUNT STRIDE`. The planner checks every
+candidate against the rejected array and the recording limits. Only the
+original refusal establishes a failed access. Review
+`recapture.texture_subset` for the next recording. The plan keeps exit 1
+and cannot repair the original capture.
 
 To check for differences between repeated executions, use a new output
 directory and the same kit, libraries and original captures as the batch.
