@@ -326,6 +326,68 @@ pub(super) fn gradients(g: &Gpu, reference: bool) {
     }
 }
 
+// D3D11.3 §§7.18 and 22.4.18. Sampler bias also applies to an LOD
+// derived from explicit gradients. A converter comparison alone would miss
+// implementations that use the raw gradients without this offset.
+#[test]
+#[ignore = "requires a physical Metal 4 device"]
+fn sample_grad_applies_signed_sampler_bias_before_mip_clamping() {
+    let g = Gpu::new();
+    let rs = image_root(1);
+    let single = image(&g, MTLTextureType::Type2D, false, 2);
+    let layers = image(&g, MTLTextureType::Type2DArray, false, 2);
+    for (texture, slices) in [(&single, 1), (&layers, 3)] {
+        for slice in 0..slices {
+            put(texture, slice, 0, &[[0f32.to_bits(); 4]; 8]);
+            put(texture, slice, 1, &[[1f32.to_bits(); 4]; 2]);
+        }
+    }
+    let d = MTLSamplerDescriptor::new();
+    d.setSupportArgumentBuffers(true);
+    d.setMipFilter(MTLSamplerMipFilter::Linear);
+    d.setSAddressMode(MTLSamplerAddressMode::ClampToEdge);
+    d.setTAddressMode(MTLSamplerAddressMode::ClampToEdge);
+    let sampler = g.device.newSamplerStateWithDescriptor(&d).unwrap();
+    let (spatial, limits) =
+        crate::native_dxil::sampler::native_words(1, 1, 0., f32::MAX, [3; 3], false);
+    let layout = rs.layout();
+    for (pass, k) in g.kernels(GRADIENTS, &rs, false).iter().enumerate() {
+        for bias in [0., 1., -1., 0.25, -0.25, 0.5, -0.43725, 1. / 256.] {
+            let mut slot = Slot::sampler(rid(sampler.gpuResourceID()), bias);
+            slot.texture_view_id = spatial;
+            slot.metadata |= u64::from(limits) << 32;
+            let samplers = g.table(&[slot]);
+            let report = g.buffer(&[0xcd; 9 * 16]);
+            let resources = g.table(&[
+                Slot::texture(rid(single.gpuResourceID()), 0., 0),
+                Slot::texture(rid(layers.gpuResourceID()), 0., 0),
+                Slot::buffer(report.gpuAddress(), 8 * 16),
+            ]);
+            let mut root = layout.new_argument_buffer();
+            root.set_descriptor_table(layout, 0, resources.gpuAddress());
+            root.set_descriptor_table(layout, 1, samplers.gpuAddress());
+            g.dispatch(
+                k,
+                &root.bytes,
+                &[&report, &resources, &samplers],
+                &[&single, &layers],
+                [1; 3],
+            );
+            // The longest derivative spans exactly 1 or 2 texels. With
+            // constant mip colors 0 and 1, the answer is the biased LOD.
+            let mut expected = Vec::new();
+            let level = |n: u32| (n as f32 + bias).clamp(0., 1.).to_bits();
+            for y in 0..2 {
+                for x in 0..4 {
+                    expected.extend([level(x & 1), level(x & 1), level(y), level(y)]);
+                }
+            }
+            expected.extend([0xcdcdcdcd; 4]);
+            assert_eq!(read(&report), expected, "pass={pass} bias={bias}");
+        }
+    }
+}
+
 pub(super) fn depth(layer: usize, mip: usize, x: usize, y: usize) -> f32 {
     // Constant level one isolates bias from the footprint of linear filtering.
     if mip == 1 {
