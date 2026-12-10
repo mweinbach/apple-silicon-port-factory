@@ -26,3 +26,12 @@ output hashes with the run. This check covers the native translation
 identity. Verify the runtime, test harness, assets, target toolchain and
 cache namespace separately. A program can contain that identity without
 executing the native path.
+
+The build reads the exact [Cargo feature list](https://doc.rust-lang.org/cargo/reference/environment-variables.html#environment-variables-cargo-sets-for-build-scripts)
+from `CARGO_CFG_FEATURE` and hashes each distinct name in sorted order.
+Only `default`, `metal` and `tools` are excluded. Transitive features
+still count. The checker supplies this list and the corresponding
+`--cfg` arguments so it can also check older builds. Build fresh caches
+when changing the compiler or its translation features. An earlier
+directory-owner experiment could share an identity with its control.
+Keep its two caches separate and repeat any reuse tests before release.

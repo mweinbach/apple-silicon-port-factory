@@ -1,3 +1,5 @@
+import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -36,6 +38,37 @@ class CompilerBuild(unittest.TestCase):
             result = check.verify(self.log, self.exe, self.crate)
             build.assert_called_once_with(self.crate, ["bar", "foo"])
             return result
+
+    def test_each_translation_feature_changes_the_key(self):
+        crate = Path(__file__).resolve().parents[2] / "crates/dxil-metal"
+        packages = json.loads(subprocess.check_output(
+            ["cargo", "metadata", "--format-version=1", "--locked", "--offline", "--no-deps"],
+            cwd=crate,
+        ))["packages"]
+        package, = [p for p in packages if p["name"] == "dxil-metal"]
+        shared = {"default", "metal", "tools"}
+        active = set(package["features"]) - shared
+        self.assertIn("experimental-directory-owner", active)
+        tool = self.crate / "identity"
+        subprocess.run(["rustc", "--edition=2021", "-C", "opt-level=1", "build.rs", "-o", tool],
+                       cwd=crate, check=True)
+
+        def identity(names):
+            return check.run_identity(tool, crate, names)
+
+        with patch.dict(os.environ, CARGO_CFG_FEATURE="experimental-other-build"):
+            base = identity([])
+            self.assertEqual(identity(sorted(shared)), base)
+            full = identity(sorted(active))
+            self.assertEqual(identity(sorted(active | shared, reverse=True)), full)
+            keys = {base, full}
+            for name in sorted(active):
+                with self.subTest(feature=name):
+                    # Test one omission at a time even for a feature that
+                    # normally enables other passes as dependencies.
+                    key = identity(sorted(active - {name}))
+                    self.assertNotIn(key, keys)
+                    keys.add(key)
 
     def test_verified_reuse(self):
         result = self.run_check()

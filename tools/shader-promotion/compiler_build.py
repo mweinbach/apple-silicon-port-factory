@@ -59,9 +59,14 @@ def rebuild(crate, features):
         for name in features:
             args.extend(["--cfg", f'feature="{name}"'])
         subprocess.run(args, cwd=crate, check=True)
-        lines = subprocess.check_output(
-            [tool], cwd=crate, env=dict(os.environ, OUT_DIR=str(tool.parent)), text=True
-        ).splitlines()
+        return run_identity(tool, crate, features)
+
+
+def run_identity(tool, crate, features):
+    # Reconstruct Cargo's build-script environment even if the checker
+    # itself was launched from a build with a different feature set.
+    env = dict(os.environ, OUT_DIR=str(tool.parent), CARGO_CFG_FEATURE=",".join(features))
+    lines = subprocess.check_output([tool], cwd=crate, env=env, text=True).splitlines()
     marker = "cargo:rustc-env=PORT_SHADER_BUILD="
     return checked_id(line[len(marker):] for line in lines if line.startswith(marker))
 
