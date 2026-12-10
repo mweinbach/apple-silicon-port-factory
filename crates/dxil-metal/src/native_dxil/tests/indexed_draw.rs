@@ -721,7 +721,14 @@ fn root_cbv_word_selection_preserves_all_checks() {
 fn texture_bounds_prove_only_finite_coordinate_casts() {
     let rs = layout();
     let opts = CompileOptions::default();
-    for passes in [Passes::NONE, Passes::default()] {
+    for passes in [
+        Passes::NONE,
+        Passes {
+            predicated_scalars: true,
+            ..Passes::NONE
+        },
+        Passes::default(),
+    ] {
         let translate = |code: &[u8], coordinate_casts, native_saturate| {
             let req = CompileRequest::new(code, Some(&rs), &opts);
             translate_with_passes(
@@ -738,7 +745,7 @@ fn texture_bounds_prove_only_finite_coordinate_casts() {
             assert_eq!(translate(code, false, false), translate(code, true, false));
         }
         for hardware in [false, true] {
-            let a = translate(COORDINATES, false, hardware);
+            let mut a = translate(COORDINATES, false, hardware);
             let mut b = translate(COORDINATES, true, hardware);
             // SV_Position.x and width multiplied by an unchecked float
             // retain the full conversion. Never infer NaN handling from a
@@ -761,6 +768,36 @@ fn texture_bounds_prove_only_finite_coordinate_casts() {
                     b.msl.matches(needle).count(),
                     "{needle}"
                 );
+            }
+            // Each proven cast replaces exactly one general conversion
+            // at the same SSA definition. The reports for all other
+            // instructions must still compare in order, including reasons.
+            if passes.predicated_scalars {
+                let general = |t: &Translation| {
+                    t.optimizations
+                        .iter()
+                        .filter(|o| o.pass == "predicated_scalars")
+                        .count()
+                };
+                assert_eq!(general(&a), 5);
+                assert_eq!(general(&b), 5 - n);
+                for site in b
+                    .optimizations
+                    .iter()
+                    .filter(|o| o.pass == "coordinate_casts")
+                {
+                    let index = a
+                        .optimizations
+                        .iter()
+                        .position(|o| {
+                            o.pass == "predicated_scalars"
+                                && o.block == site.block
+                                && o.instruction == site.instruction
+                                && o.value == site.value
+                        })
+                        .expect("coordinate proof must replace a checked conversion");
+                    a.optimizations.remove(index);
+                }
             }
             let count = b.optimizations.len();
             b.optimizations.retain(|o| o.pass != "coordinate_casts");

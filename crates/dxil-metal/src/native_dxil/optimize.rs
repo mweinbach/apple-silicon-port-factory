@@ -45,6 +45,8 @@ pub struct Passes {
     pub share_texture_base: bool,
     /// Reuse a dominating level-zero view query for later mip dimensions.
     pub mip_extents: bool,
+    /// Guard exceptional scalar operands with selects before evaluating them.
+    pub predicated_scalars: bool,
     /// Reuse a checked pixel texture slot for repeated reads of one handle.
     pub reuse_texture_slots: bool,
     /// Group independent explicit pixel reads under one checked null test.
@@ -100,6 +102,7 @@ impl Passes {
         constant_cbv: false,
         share_texture_base: false,
         mip_extents: false,
+        predicated_scalars: false,
         reuse_texture_slots: false,
         group_texture_loads: false,
         common_expressions: false,
@@ -141,6 +144,7 @@ impl Default for Passes {
             constant_cbv: cfg!(feature = "experimental-constant-cbv"),
             share_texture_base: cfg!(feature = "experimental-shared-texture-base"),
             mip_extents: cfg!(feature = "experimental-mip-extents"),
+            predicated_scalars: cfg!(feature = "experimental-predicated-scalars"),
             reuse_texture_slots: cfg!(feature = "experimental-indexed-reuse"),
             group_texture_loads: cfg!(feature = "experimental-grouped-texture-loads"),
             common_expressions: true,
@@ -671,6 +675,27 @@ pub(super) fn reuse_texture_slots(ir: &Shader, plan: &mut Plan, changes: &mut Ve
             }
         }
         outgoing[block] = selected;
+    }
+}
+
+/// Only report checked casts that survive the independent range proof.
+/// Linked lowerings can share an MSL preamble across unlike stages and
+/// are excluded by the caller.
+pub(super) fn predicate_scalars(ir: &Shader, plan: &mut Plan, changes: &mut Vec<Optimization>) {
+    for i in ir.blocks.iter().flat_map(|b| &b.code) {
+        let reason = match i.op {
+            Op::Dx { opcode: 22, .. } => "guard the fractional part of nonfinite inputs",
+            Op::Cast(3)
+                if i.result
+                    .is_some_and(|id| plan.coordinate_casts.contains_key(&id)) =>
+            {
+                continue
+            }
+            Op::Cast(3 | 4) => "select a representable input before float-to-integer conversion",
+            _ => continue,
+        };
+        plan.predicated_scalars = true;
+        changes.push(Optimization::inst("predicated_scalars", i, reason));
     }
 }
 

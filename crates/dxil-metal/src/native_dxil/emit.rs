@@ -81,16 +81,16 @@ inline uint pf_cbv_load(constant uint* p, ulong size, ulong offset) {
 }
 "#;
 
-fn common_preamble(half_widen: bool) -> String {
+fn common_preamble(half_widen: bool, predicated_scalars: bool) -> String {
     let mut s = String::from(HEADER);
-    super::math::append_helpers(&mut s, half_widen);
+    super::math::append_helpers(&mut s, half_widen, predicated_scalars);
     s.push_str(super::memory::atomic::HELPERS);
     s
 }
 
 /// Includes helpers for linked stages whose plans may differ.
 pub(super) fn preamble() -> String {
-    let mut s = common_preamble(false);
+    let mut s = common_preamble(false, false);
     s.push_str(super::typed_buffer::preamble());
     s.push_str(super::packed_filter::LOD_MSL);
     s.push_str(super::packed_filter::CUBE_MSL);
@@ -99,7 +99,7 @@ pub(super) fn preamble() -> String {
 }
 
 pub(super) fn preamble_for(plan: &Plan) -> String {
-    let mut s = common_preamble(plan.half_widen);
+    let mut s = common_preamble(plan.half_widen, plan.predicated_scalars);
     if !plan.constant_cbv.is_empty() {
         s.push_str(CONSTANT_CBV);
     }
@@ -767,6 +767,9 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
         // Request the precise operation explicitly, even in a fast DXIL module.
         Op::Dx { opcode: 7, .. } if plan.native_saturate => {
             format!("metal::precise::saturate({})", v(0)?)
+        }
+        Op::Dx { opcode: 22, .. } if plan.predicated_scalars => {
+            format!("pf_fract({})", v(0)?)
         }
         Op::Dx { opcode: 46, .. } if plan.fuse_mad => {
             format!("fma({}, {}, {})", v(0)?, v(1)?, v(2)?)

@@ -539,6 +539,12 @@ fn plan_emission(
     if stage == ShaderStage::Fragment && ordinary_draw && passes.coordinate_casts {
         optimize::coordinate_casts(ir, plan, optimizations);
     }
+    if passes.predicated_scalars
+        && !ir.disable_optimizations
+        && (stage == ShaderStage::Compute || (stage == ShaderStage::Fragment && ordinary_draw))
+    {
+        optimize::predicate_scalars(ir, plan, optimizations);
+    }
     if stage == ShaderStage::Fragment && passes.share_gradients && ordinary_draw {
         optimize::share_gradients(ir, plan, optimizations, passes.short_gradient_lines);
     }

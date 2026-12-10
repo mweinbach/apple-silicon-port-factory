@@ -449,6 +449,73 @@ fn numeric_root(addresses: bool) -> std::sync::Arc<RootSignature> {
     }
 }
 
+const FRACTIONS: &[u8] = include_bytes!("fixtures/fractions.dxil");
+
+#[test]
+fn predicated_scalars_guard_operands_and_leave_bindings_unchanged() {
+    let opts = CompileOptions::default();
+    assert!(!Passes::NONE.predicated_scalars);
+    assert_eq!(
+        Passes::default().predicated_scalars,
+        cfg!(feature = "experimental-predicated-scalars")
+    );
+    for addresses in [false, true] {
+        let rs = numeric_root(addresses);
+        let req = CompileRequest::new(FRACTIONS, Some(&rs), &opts);
+        for base in [Passes::NONE, Passes::default()] {
+            let build = |predicated_scalars| {
+                translate_with_passes(
+                    &req,
+                    Passes {
+                        predicated_scalars,
+                        ..base
+                    },
+                )
+                .unwrap()
+            };
+            let control = build(false);
+            let mut trial = build(true);
+            assert!(control.msl.contains("? fract("));
+            assert!(!control.msl.contains("pf_fract("));
+            assert_eq!(trial.msl.matches("= pf_fract(").count(), 1);
+            assert!(trial.msl.contains("fract(select(0.0f, x, finite))"));
+            assert!(trial.msl.contains("select(0.0f, x, (x > 0.0f) & !high)"));
+            assert!(trial.msl.contains("select(x, 0.0f, isnan(x) | high | low)"));
+            assert!(!trial.msl.contains("? fract("));
+            assert_eq!(
+                trial
+                    .optimizations
+                    .iter()
+                    .filter(|o| o.pass == "predicated_scalars")
+                    .count(),
+                3
+            );
+            trial
+                .optimizations
+                .retain(|o| o.pass != "predicated_scalars");
+            trial.msl.clone_from(&control.msl);
+            assert_eq!(trial, control);
+        }
+        let mut ir = imported(FRACTIONS);
+        ir.disable_optimizations = true;
+        let mut plan = verify::check(&ir, Some(&rs)).unwrap();
+        let mut changes = vec![];
+        plan_emission(
+            &mut ir,
+            &mut plan,
+            crate::ShaderStage::Compute,
+            true,
+            Passes {
+                predicated_scalars: true,
+                ..Passes::NONE
+            },
+            &mut changes,
+        );
+        assert!(!plan.predicated_scalars);
+        assert!(changes.is_empty());
+    }
+}
+
 #[test]
 fn half_widen_changes_only_the_selected_compute_helper() {
     let opts = CompileOptions::default();

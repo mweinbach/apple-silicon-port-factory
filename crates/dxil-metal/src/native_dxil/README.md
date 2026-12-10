@@ -157,6 +157,21 @@ and then the lowest lane at that site. A loop with a discard, derivative,
 nested loop, effect, unrecognized operation or ambiguous exit keeps its
 original schedule. A root SRV with no view length also rules out the pass. The pass uses a separate cache namespace.
 
+The opt-in `experimental-predicated-scalars` pass uses Metal selects for
+fractional parts and checked float-to-integer conversions in compute and
+ordinary fragment stages. The conversion sees an in-range operand even
+when both arms execute. Incoming infinities still produce NaN for
+[`frc`](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/frc--sm4---asm-).
+Overflow still clamps and NaN converts to zero for
+[`ftoi`](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/ftoi--sm4---asm-)
+and [`ftou`](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/ftou--sm4---asm-).
+A proved texture coordinate retains its narrower conversion. Linked
+geometry and tessellation preambles keep the original lowering.
+`fractional_parts_and_saturating_casts_preserve_defined_bits` compares
+all outputs of the two paths under both root layouts and checks an
+independent CPU result. This includes the device's denormal choice for
+the fixture, which does not request preservation.
+
 The opt-in `experimental-mip-extents` feature reuses a level-zero
 `GetDimensions` on a checked fragment Texture2D. Every predecessor must
 carry the same query and view. An intervening read of inline root words

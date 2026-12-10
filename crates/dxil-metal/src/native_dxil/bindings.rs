@@ -597,6 +597,7 @@ pub(super) struct Plan {
     pub fixed_axis: bool,
     pub native_saturate: bool,
     pub half_widen: bool,
+    pub predicated_scalars: bool,
     pub fuse_mad: bool,
     /// Specialize the unsigned volume accumulator when its eight taps fit.
     pub volume_weights: bool,
@@ -656,6 +657,7 @@ impl Plan {
             fixed_axis: false,
             native_saturate: false,
             half_widen: false,
+            predicated_scalars: false,
             fuse_mad: false,
             volume_weights: false,
             reused_texture_slots: Default::default(),

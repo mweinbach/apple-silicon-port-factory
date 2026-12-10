@@ -22,7 +22,9 @@ pub(super) fn signature(op: u32) -> Option<(&'static str, Ty, &'static [Ty])> {
     })
 }
 
-pub(super) fn append_helpers(out: &mut String, half_widen: bool) {
+pub(super) fn append_helpers(out: &mut String, half_widen: bool, predicated: bool) {
+    out.push_str(MIN_MAX);
+    out.push_str(if predicated { PREDICATED } else { CHECKED });
     out.push_str(BEFORE_HALF);
     out.push_str(if half_widen {
         NATIVE_HALF
@@ -32,13 +34,15 @@ pub(super) fn append_helpers(out: &mut String, half_widen: bool) {
     out.push_str(AFTER_HALF);
 }
 
-const BEFORE_HALF: &str = r#"
+const MIN_MAX: &str = r#"
 // DXIL picks the non-NaN operand, and distinguishes the two zero ties.
 inline float pf_max(float a, float b) { return isnan(b) || a >= b ? a : b; }
 inline float pf_min(float a, float b) { return isnan(b) || a < b ? a : b; }
 // Avoid out-of-range MSL float-to-int conversions. D3D clamps infinities
 // and overflow, and converts a NaN to zero.
-inline uint pf_ftou(float x) {
+"#;
+
+const CHECKED: &str = r#"inline uint pf_ftou(float x) {
     if (!(x > 0.0f)) return 0u;
     return x >= 4294967296.0f ? ~0u : uint(x);
 }
@@ -48,7 +52,29 @@ inline uint pf_ftoi(float x) {
     if (x >= 2147483648.0f) return 0x7fffffffu;
     return as_type<uint>(int(x));
 }
-// D3D legacy format conversion rounds towards zero, including finite
+"#;
+
+const PREDICATED: &str = r#"// Both operands of select can execute. The cast or fract itself must
+// see a valid input, even when its result will be discarded.
+inline uint pf_ftou(float x) {
+    bool high = x >= 4294967296.0f;
+    float safe = select(0.0f, x, (x > 0.0f) & !high);
+    return select(uint(safe), ~0u, high);
+}
+inline uint pf_ftoi(float x) {
+    bool high = x >= 2147483648.0f;
+    bool low = x <= -2147483648.0f;
+    float safe = select(x, 0.0f, isnan(x) | high | low);
+    uint value = select(as_type<uint>(int(safe)), 0x80000000u, low);
+    return select(value, 0x7fffffffu, high);
+}
+inline float pf_fract(float x) {
+    bool finite = isfinite(x);
+    return select(x - x, fract(select(0.0f, x, finite)), finite);
+}
+"#;
+
+const BEFORE_HALF: &str = r#"// D3D legacy format conversion rounds towards zero, including finite
 // overflow. Operate on bits to preserve half subnormals and signed zero.
 inline uint pf_pack_half(float x) {
     uint b = as_type<uint>(x);

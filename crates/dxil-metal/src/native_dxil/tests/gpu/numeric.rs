@@ -131,6 +131,84 @@ fn dispatch_numeric(
     read(&out)
 }
 
+fn fraction_inputs() -> Vec<[u32; 2]> {
+    // Cover both signs, all exponents, adjacent powers of two, conversion
+    // boundaries, payloads on either side of the quiet NaN bit and midpoints.
+    (0u32..(512 * 64))
+        .map(|i| {
+            let j = i & 63;
+            let m = match j {
+                0..=3 => j,
+                4..=7 => 0x7fffff - (j - 4),
+                8..=11 => 0x3ffffe + (j - 8),
+                _ => i.wrapping_mul(0x9e3779b9) & 0x7fffff,
+            };
+            [((i >> 6) << 23) | m, !i]
+        })
+        .collect()
+}
+
+#[test]
+#[ignore = "requires physical Metal 4 and the Metal compiler"]
+fn fractional_parts_and_saturating_casts_preserve_defined_bits() {
+    let g = Gpu::new();
+    let opts = CompileOptions::default();
+    let inputs = fraction_inputs();
+    for addresses in [false, true] {
+        let rs = numeric_root(addresses);
+        let req = CompileRequest::new(FRACTIONS, Some(&rs), &opts);
+        let run = |predicated_scalars| {
+            let t = translate_with_passes(
+                &req,
+                Passes {
+                    predicated_scalars,
+                    ..Passes::NONE
+                },
+            )
+            .unwrap();
+            let kernel = g.native(&t);
+            dispatch_numeric(&g, &kernel, &rs, addresses, &inputs)
+        };
+        let original = run(false);
+        let trial = run(true);
+        assert_eq!(trial.len(), 16 * inputs.len() + 4);
+        for (lane, &[bits, _]) in inputs.iter().enumerate() {
+            let x = f32::from_bits(bits);
+            let words = &trial[16 * lane..16 * lane + 16];
+            let frac = f32::from_bits(words[0]);
+            if x.is_finite() {
+                // No denorm-preserve request. Pin the GPU's FTZ choice.
+                // Subtract in binary64 before rounding to the highest
+                // representable value strictly below one when necessary.
+                let v = if x.is_subnormal() || x == 0. {
+                    0.
+                } else {
+                    f64::from(x)
+                };
+                let expected = ((v - v.floor()) as f32).min(1.0f32.next_down());
+                assert_eq!(frac.to_bits(), expected.to_bits(), "frac({bits:#010x})");
+            } else {
+                assert!(frac.is_nan(), "frac({bits:#010x})");
+            }
+            // Rust's saturating float casts are an independent check of
+            // both integer limits, truncated finite inputs and NaN -> 0.
+            assert_eq!(
+                &words[1..4],
+                &[x as u32, x as i32 as u32, bits],
+                "bits={bits:#010x}"
+            );
+            assert_eq!(&words[4..], &[0xcdcdcdcd; 12]);
+        }
+        assert_eq!(&trial[inputs.len() * 16..], &[0xcdcdcdcd; 4]);
+        // Compare even the implementation-defined NaN payloads for a
+        // regression on this device, independently of the class check.
+        for (i, (&a, &b)) in original.iter().zip(&trial).enumerate() {
+            assert_eq!(a, b, "layout={addresses} word={i}");
+        }
+        assert_eq!(original.len(), trial.len());
+    }
+}
+
 #[test]
 #[ignore = "requires physical Metal 4 and the Metal compiler"]
 fn half_widen_preserves_every_encoding() {
