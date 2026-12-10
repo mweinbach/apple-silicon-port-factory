@@ -812,6 +812,12 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
         Op::Dx { opcode: 7, .. } if plan.native_saturate => {
             format!("metal::precise::saturate({})", v(0)?)
         }
+        Op::Dx { opcode: 22, .. }
+            if i.result
+                .is_some_and(|id| plan.coordinate_fractions.contains(&id)) =>
+        {
+            format!("fract({})", v(0)?)
+        }
         Op::Dx { opcode: 22, .. } if plan.predicated_scalars => {
             format!("pf_fract({})", v(0)?)
         }

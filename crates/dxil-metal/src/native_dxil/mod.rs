@@ -565,8 +565,11 @@ fn plan_emission(
     if stage == ShaderStage::Fragment && ordinary_draw && passes.constant_cbv {
         optimize::constant_cbv(ir, plan, optimizations);
     }
-    if stage == ShaderStage::Fragment && ordinary_draw && passes.coordinate_casts {
-        optimize::coordinate_casts(ir, plan, optimizations);
+    if stage == ShaderStage::Fragment
+        && ordinary_draw
+        && (passes.coordinate_casts || passes.coordinate_fractions)
+    {
+        optimize::coordinate_bounds(ir, plan, passes, optimizations);
     }
     if passes.predicated_scalars
         && !ir.disable_optimizations

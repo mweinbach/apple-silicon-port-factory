@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 mod coordinates;
 mod identities;
 mod pixel_outputs;
-pub(super) use coordinates::{derive as coordinate_casts, CoordinateCast};
+pub(super) use coordinates::{derive as coordinate_bounds, CoordinateCast};
 
 /// Passes run in field order. Repeated rounds expose simplifications after
 /// constant branches and phi edges disappear. Each changed pass is verified.
@@ -54,6 +54,8 @@ pub struct Passes {
     pub short_gradient_lines: bool,
     /// Simplify checked float-to-uint conversions with proven texture bounds.
     pub coordinate_casts: bool,
+    /// Omit the exceptional-input guard for proven finite fractional parts.
+    pub coordinate_fractions: bool,
     /// Read immutable fragment root constants through checked constant pointers.
     pub constant_cbv: bool,
     /// Predicate immutable raw and structured SRV reads in the constant address space.
@@ -137,6 +139,7 @@ impl Passes {
         share_gradients: false,
         short_gradient_lines: false,
         coordinate_casts: false,
+        coordinate_fractions: false,
         constant_cbv: false,
         constant_srvs: false,
         share_texture_base: false,
@@ -194,6 +197,7 @@ impl Default for Passes {
             share_gradients: cfg!(feature = "experimental-shared-gradients"),
             short_gradient_lines: cfg!(feature = "experimental-short-gradient-lines"),
             coordinate_casts: cfg!(feature = "experimental-coordinate-casts"),
+            coordinate_fractions: cfg!(feature = "experimental-coordinate-fractions"),
             constant_cbv: cfg!(feature = "experimental-constant-cbv"),
             constant_srvs: cfg!(feature = "experimental-constant-srvs"),
             share_texture_base: cfg!(feature = "experimental-shared-texture-base"),
@@ -749,6 +753,12 @@ pub(super) fn reuse_texture_slots(ir: &Shader, plan: &mut Plan, changes: &mut Ve
 pub(super) fn predicate_scalars(ir: &Shader, plan: &mut Plan, changes: &mut Vec<Optimization>) {
     for i in ir.blocks.iter().flat_map(|b| &b.code) {
         let reason = match i.op {
+            Op::Dx { opcode: 22, .. }
+                if i.result
+                    .is_some_and(|id| plan.coordinate_fractions.contains(&id)) =>
+            {
+                continue
+            }
             Op::Dx { opcode: 22, .. } => "guard the fractional part of nonfinite inputs",
             Op::Cast(3)
                 if i.result

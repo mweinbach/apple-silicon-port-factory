@@ -1,6 +1,7 @@
 use super::*;
 
 mod distinct_mips;
+mod fractions;
 mod shared_outputs;
 mod visibility;
 
@@ -1809,6 +1810,7 @@ fn offline_indexed_draw_libraries() {
             distinct_mips::WRAP,
             distinct_mips::OTHER,
             distinct_mips::UNION,
+            fractions::FRACTIONS,
             shared_outputs::COLORS,
             shared_outputs::ALTERED,
             shared_outputs::EFFECT,

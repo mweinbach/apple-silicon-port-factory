@@ -2,7 +2,7 @@
 //! edges. A use preceding its definition in storage order simply misses
 //! this optimization. No assumptions about interpolants or loaded texels.
 use super::super::{bindings::ResourceKind, ir::*};
-use super::{bits, Optimization, Plan};
+use super::{bits, Optimization, Passes, Plan};
 use crate::DescriptorRangeType as Class;
 
 #[derive(Clone, Copy)]
@@ -67,7 +67,12 @@ fn classify(ir: &Shader, plan: &Plan, facts: &[Fact], i: &Inst) -> Fact {
     }
 }
 
-pub(in super::super) fn derive(ir: &Shader, plan: &mut Plan, changes: &mut Vec<Optimization>) {
+pub(in super::super) fn derive(
+    ir: &Shader,
+    plan: &mut Plan,
+    passes: Passes,
+    changes: &mut Vec<Optimization>,
+) {
     if ir.disable_optimizations {
         return;
     }
@@ -77,7 +82,20 @@ pub(in super::super) fn derive(ir: &Shader, plan: &mut Plan, changes: &mut Vec<O
     let mut facts = vec![Fact::Unknown; ir.values.len()];
     for i in ir.blocks.iter().flat_map(|block| &block.code) {
         let Some(id) = i.result else { continue };
-        if matches!(i.op, Op::Cast(3))
+        if passes.coordinate_fractions
+            && matches!(i.op, Op::Dx { opcode: 22, .. })
+            && matches!(facts[i.args[0]], Fact::Extent | Fact::Shifted | Fact::Unit)
+        {
+            // The ordinary finite arm is exactly MSL fract, even for a
+            // negative half-texel shift. Nonnegative alone admits infinity.
+            plan.coordinate_fractions.insert(id);
+            changes.push(Optimization::inst(
+                "coordinate_fractions",
+                i,
+                "bounded coordinate needs no nonfinite fractional-part guard",
+            ));
+        } else if passes.coordinate_casts
+            && matches!(i.op, Op::Cast(3))
             && ir.values[i.args[0]].ty == FLOAT
             && ir.values[id].ty == UINT
         {
