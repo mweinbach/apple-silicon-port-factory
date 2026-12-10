@@ -389,6 +389,11 @@ pub(super) fn body_with(
                     }
                 }
             }
+            if let Some(id) = i.result {
+                if plan.texture_loads.emit(&mut text, ir, plan, &b.code, id)? {
+                    continue;
+                }
+            }
             let guard = guards.store_condition(i);
             if let Some((flag, nonzero)) = guard {
                 let test = if nonzero { "!=" } else { "==" };

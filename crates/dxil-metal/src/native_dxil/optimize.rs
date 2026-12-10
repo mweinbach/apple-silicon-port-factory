@@ -31,6 +31,8 @@ pub struct Passes {
     pub share_gradients: bool,
     /// Reuse a checked pixel texture slot for repeated reads of one handle.
     pub reuse_texture_slots: bool,
+    /// Group independent explicit pixel reads under one checked null test.
+    pub group_texture_loads: bool,
     pub common_expressions: bool,
     /// Coalesce adjacent 32-bit words of a fully covered shared allocation.
     pub shared_vectors: bool,
@@ -76,6 +78,7 @@ impl Passes {
         share_filters: false,
         share_gradients: false,
         reuse_texture_slots: false,
+        group_texture_loads: false,
         common_expressions: false,
         shared_vectors: false,
         dead_values: false,
@@ -109,6 +112,7 @@ impl Default for Passes {
             share_filters: cfg!(feature = "experimental-shared-filters"),
             share_gradients: cfg!(feature = "experimental-shared-gradients"),
             reuse_texture_slots: cfg!(feature = "experimental-indexed-reuse"),
+            group_texture_loads: cfg!(feature = "experimental-grouped-texture-loads"),
             common_expressions: true,
             shared_vectors: cfg!(feature = "experimental-shared-vectors"),
             dead_values: true,
@@ -569,7 +573,7 @@ fn terminal_texture_writes(
 /// path leaves that row in the per-lane slot. A lane that failed the original
 /// check already took the rejection exit. A derivative (including any elected
 /// lookup), an effect or an unknown instruction ends that proof.
-/// Never reuse a texel value, skip the null test or change the access contract.
+/// Slot reuse alone keeps every null test, read and access contract.
 pub(super) fn reuse_texture_slots(ir: &Shader, plan: &mut Plan, changes: &mut Vec<Optimization>) {
     use super::{graphics, indexed};
     if ir.disable_optimizations || plan.indexed_draw() != Some(crate::ShaderStage::Fragment) {

@@ -16,6 +16,8 @@ use crate::DescriptorRangeType as Class;
 use std::fmt::Write;
 
 mod explicit;
+mod load_groups;
+pub(super) use load_groups::LoadGroups;
 mod gather;
 mod lod;
 pub(super) use lod::{shared_filters, shared_gradients, shared_zero_lod};
@@ -383,6 +385,32 @@ pub(super) fn emit_selected_level(
     emit_slot(s, ir, plan, i, 62, Some(index))
 }
 
+fn emit_load(s: &mut String, ir: &Shader, i: &Inst, r: &ResourceAccess, vector: &str) -> Result<()> {
+    let a = &i.args;
+    let dim = shape(r.kind)?;
+    let srv = r.class == Class::Srv;
+    let offsets = dim.offsets(ir, &a[5..8])?;
+    let coords = dim.texel_coords(ir, &a[2..5], &offsets)?;
+    let mip = if srv {
+        format!(", {}", value(ir, a[1])?)
+    } else {
+        String::new()
+    };
+    // Native out-of-range reads preserve absent-channel defaults
+    // (notably alpha) and the view's component mapping.
+    let id = i.result.unwrap();
+    if r.comparison {
+        writeln!(s, "      v{id}.x = t.tex.read({coords}{mip});").unwrap();
+    } else {
+        writeln!(
+            s,
+            "      v{id} = as_type<{vector}>(t.tex.read({coords}{mip}));"
+        )
+        .unwrap();
+    }
+    Ok(())
+}
+
 fn emit_slot(
     s: &mut String,
     ir: &Shader,
@@ -485,27 +513,7 @@ fn emit_slot(
                 )?;
             }
         }
-        66 => {
-            let offsets = dim.offsets(ir, &a[5..8])?;
-            let coords = dim.texel_coords(ir, &a[2..5], &offsets)?;
-            let mip = if srv {
-                format!(", {}", v(1)?)
-            } else {
-                String::new()
-            };
-            // Native out-of-range reads preserve absent-channel defaults
-            // (notably alpha) and the view's component mapping.
-            let id = i.result.unwrap();
-            if r.comparison {
-                writeln!(s, "      v{id}.x = t.tex.read({coords}{mip});").unwrap();
-            } else {
-                writeln!(
-                    s,
-                    "      v{id} = as_type<{vector}>(t.tex.read({coords}{mip}));"
-                )
-                .unwrap();
-            }
-        }
+        66 => emit_load(s, ir, i, r, vector)?,
         67 => {
             let coords = dim.texel_coords(ir, &a[1..4], &[])?;
             let data = (4..8).map(v).collect::<Result<Vec<_>>>()?.join(", ");

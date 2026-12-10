@@ -130,13 +130,22 @@ The opt-in `experimental-indexed-reuse` feature enables
 entry can supply another explicit sample, load or size query when all
 incoming paths leave the same verified binding row and SSA index selected.
 The first check retains its quad rejection vote when helpers are required.
-Each instruction keeps its own null test and actual texture read. An
+By itself, reuse preserves each instruction's null test and read. An
 implicit sample, derivative, different selection, discard, effect or
 unknown predecessor invalidates the proof. A single reverse-postorder
 pass treats every unvisited predecessor as unknown, so loop headers cannot
 inherit a selection from a previous iteration. `indexed_draw::physical` covers divergent
 indices, uncovered neighbors, nulls and unwritten slots in both vertex and
 mesh pipelines, including cache-only playback.
+
+The additional `experimental-grouped-texture-loads` feature uses that
+same slot proof to share a null test across independent 2D float SRV
+loads in one block. The directory check stays at the first access. Only
+the coordinates' independent unsigned integer arithmetic can move ahead
+of a read. Extracted values stay after their producers, and a dependent
+address, another resource, a derivative or any effect ends the group.
+Null results remain zero. Each non-null read uses the original mip and
+offset. The feature requires its own cache namespace.
 
 For compute, `terminal_texture_writes` can omit the per-thread fence after
 an ordinary texture store. [MSL §6.13.17](https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf)

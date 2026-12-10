@@ -596,6 +596,7 @@ pub(super) struct Plan {
     pub volume_weights: bool,
     /// Pixel texture accesses covered by a prior selection on every incoming path.
     pub reused_texture_slots: std::collections::BTreeSet<super::ir::Id>,
+    pub texture_loads: super::texture::LoadGroups,
     pub memory: super::memory::Layout,
     pub ordered: super::raster_order::Layout,
     pub access: Vec<ResourceAccess>,
@@ -645,6 +646,7 @@ impl Plan {
             fuse_mad: false,
             volume_weights: false,
             reused_texture_slots: Default::default(),
+            texture_loads: Default::default(),
             memory: Default::default(),
             ordered: Default::default(),
             access: vec![],

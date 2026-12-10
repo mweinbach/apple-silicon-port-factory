@@ -29,6 +29,8 @@ const PS: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.ps.dxil");
 const TAIL: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.tail.dxil");
+const DEPENDENT: &[u8] =
+    include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.dependent.dxil");
 const EDGES: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.edges.dxil");
 const REPEATED: &[u8] =
@@ -487,6 +489,7 @@ pub(super) fn run(q: &Queue) {
     terminal(q);
     repeated_reads(q);
     joined_reads(q);
+    dependent_reads(q);
     independent_loops(q);
     vertex::run(q);
 }
@@ -665,6 +668,35 @@ fn independent_loops(q: &Queue) {
                 Some("texture SRV t33"),
             );
         }
+    }
+}
+
+fn dependent_reads(q: &Queue) {
+    let f = Draw::with(q, VS, DEPENDENT);
+    f.sampler();
+    f.write(TILE + 32, Some(&f.b), mip(1));
+    let jobs = [7, 8];
+    let clear = [-1.; 4];
+    for mesh in [false, true] {
+        // Bit one of the first red value selects column one for 11 and
+        // column zero for 33. The second load always uses a literal offset.
+        let a = [11., 22., 22., 11.];
+        let b = [33., 44., 33., 11.];
+        f.submit(q, f.direct(mesh, 4, [0; 4]), jobs, None, None);
+        f.expect([a, b, a, b]);
+        f.submit(q, f.direct(mesh, 1, [0; 4]), jobs, None, None);
+        f.expect([a, clear, clear, clear]);
+        f.submit(q, f.direct(mesh, 4, [0, 32, 0, 0]), jobs, None, None);
+        let c = [33., 44., 33., -33.];
+        let null = [0., 0., 0., -33.];
+        f.expect([c, null, c, null]);
+        f.submit(
+            q,
+            f.direct(mesh, 1, [0, 1, 0, 0]),
+            jobs,
+            None,
+            Some("texture SRV t33"),
+        );
     }
 }
 

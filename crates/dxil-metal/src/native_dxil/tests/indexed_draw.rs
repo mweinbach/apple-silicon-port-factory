@@ -6,6 +6,7 @@ const MS: &[u8] = include_bytes!("../fixtures/indexed_draw.ms.dxil");
 const PS: &[u8] = include_bytes!("../fixtures/indexed_draw.ps.dxil");
 const GRADIENTS: &[u8] = include_bytes!("../fixtures/indexed_draw.gradients.dxil");
 const FILTERED: &[u8] = include_bytes!("../fixtures/indexed_draw.filtered.dxil");
+const DEPENDENT: &[u8] = include_bytes!("../fixtures/indexed_draw.dependent.dxil");
 const EDGES: &[u8] = include_bytes!("../fixtures/indexed_draw.edges.dxil");
 const REPEATED: &[u8] = include_bytes!("../fixtures/indexed_draw.repeated.dxil");
 const INDEPENDENT: &[u8] = include_bytes!("../fixtures/indexed_draw.independent.dxil");
@@ -79,6 +80,7 @@ fn checked_slots_cover_only_the_same_uninterrupted_handle() {
                 &req,
                 Passes {
                     reuse_texture_slots,
+                    group_texture_loads: false,
                     ..base
                 },
             )
@@ -117,6 +119,53 @@ fn checked_slots_cover_only_the_same_uninterrupted_handle() {
         )
         .unwrap();
         assert!(t.optimizations.is_empty());
+    }
+}
+
+#[test]
+fn a_dependent_texel_address_ends_the_shared_null_test() {
+    let rs = layout();
+    let opts = CompileOptions::default();
+    let req = CompileRequest::new(DEPENDENT, Some(&rs), &opts);
+    for base in [Passes::NONE, Passes::default()] {
+        let lower = |reuse_texture_slots, group_texture_loads| {
+            translate_with_passes(
+                &req,
+                Passes {
+                    reuse_texture_slots,
+                    group_texture_loads,
+                    ..base
+                },
+            )
+            .unwrap()
+        };
+        let off = lower(false, true);
+        let before = lower(true, false);
+        let after = lower(true, true);
+        assert_eq!(off.msl, lower(false, false).msl);
+        assert_eq!(before.access, after.access);
+        assert_eq!(before.fragment_gradients, after.fragment_gradients);
+        assert_eq!(before.msl.matches("!is_null_texture(").count(), 3);
+        assert_eq!(after.msl.matches("!is_null_texture(").count(), 2);
+        for check in ["quad_any(denied)", "quad_ballot(denied)", "dfdx("] {
+            assert_eq!(after.msl.matches(check).count(), 1, "{check}");
+        }
+        let reads = |s: &str| {
+            s.lines()
+                .filter(|l| l.contains(".read("))
+                .map(|l| l.trim().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(reads(&after.msl).len(), 3);
+        assert_eq!(reads(&before.msl), reads(&after.msl));
+        assert_eq!(
+            after
+                .optimizations
+                .iter()
+                .filter(|op| op.pass == "group_texture_loads")
+                .count(),
+            1
+        );
     }
 }
 
@@ -338,7 +387,17 @@ fn offline_indexed_draw_libraries() {
         MetalTarget::ios(26, 0),
     ] {
         let tools = MetalToolchain::discover(target).unwrap();
-        for bytes in [MS, VS, PS, TAIL, REPEATED, EDGES, FILTERED, INDEPENDENT] {
+        for bytes in [
+            MS,
+            VS,
+            PS,
+            TAIL,
+            REPEATED,
+            EDGES,
+            DEPENDENT,
+            FILTERED,
+            INDEPENDENT,
+        ] {
             let req = CompileRequest::new(bytes, Some(&rs), &opts);
             for passes in [Passes::NONE, Passes::default()] {
                 let t = translate_with_passes(&req, passes).unwrap();
