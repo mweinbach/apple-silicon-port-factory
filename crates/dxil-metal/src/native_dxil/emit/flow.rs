@@ -415,6 +415,17 @@ impl<'a> Regions<'a> {
                 indented(&mut self.text, "} else {", depth);
                 self.edge(b, no, join, scope, depth + 1)?;
                 indented(&mut self.text, "}", depth);
+                if let Some(region) = self.ir.null_regions.get(b) {
+                    // A two-diamond interval owns its internal join. Its
+                    // last join is the first instruction outside the guard.
+                    if !self.single_step
+                        || (join != region.end && self.block(join, scope, depth)? != region.end)
+                    {
+                        return None;
+                    }
+                    region.finish(&mut self.text, depth, false);
+                    return Some(region.end);
+                }
                 // Both arms already transferred control if the join is a
                 // back edge or the enclosing loop's break target.
                 Some(if scope.is_some_and(|(h, e)| join == h || join == e) {

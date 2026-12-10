@@ -165,6 +165,9 @@ impl Schedule<'_> {
                 if !arms.is_empty() {
                     return Err(invalid("scheduled branch without an incoming transfer"));
                 }
+                if let Some(region) = self.ir.null_regions.get(b) {
+                    region.finish(out, depth + 1, true);
+                }
             }
             indented(out, "}", depth);
             i = next;

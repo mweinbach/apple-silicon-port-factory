@@ -208,6 +208,7 @@ pub(super) struct Shader {
     /// output control points. Include those reads in its access checks.
     pub refined_control_points: bool,
     /// Optional edge schedule, derived only after all bindings are final.
+    pub null_regions: super::emit::NullRegions,
     pub sample_joins: super::emit::SampleJoins,
     pub sample_runs: super::emit::SampleRuns,
     pub blocks: Vec<Block>,

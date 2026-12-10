@@ -601,6 +601,9 @@ fn plan_emission(
     if stage == ShaderStage::Fragment && ordinary_draw && passes.repeat_levels {
         plan.level_runs = indexed::draw::LevelRuns::derive(ir, plan, optimizations);
     }
+    if stage == ShaderStage::Fragment && ordinary_draw && passes.null_regions {
+        ir.null_regions = emit::NullRegions::derive(ir, plan, optimizations);
+    }
 }
 
 fn compute_guards(ir: &ir::Shader, plan: &mut bindings::Plan) {

@@ -88,6 +88,8 @@ pub struct Passes {
     pub group_texture_loads: bool,
     /// Omit a grouped null test on an edge that requires distinct clamped levels.
     pub distinct_mips: bool,
+    /// Bypass proven positive-zero read regions after a checked null selection.
+    pub null_regions: bool,
     pub common_expressions: bool,
     /// Coalesce adjacent 32-bit words of a fully covered shared allocation.
     pub shared_vectors: bool,
@@ -160,6 +162,7 @@ impl Passes {
         reuse_texture_slots: false,
         group_texture_loads: false,
         distinct_mips: false,
+        null_regions: false,
         common_expressions: false,
         shared_vectors: false,
         dead_values: false,
@@ -220,6 +223,7 @@ impl Default for Passes {
             reuse_texture_slots: cfg!(feature = "experimental-indexed-reuse"),
             group_texture_loads: cfg!(feature = "experimental-grouped-texture-loads"),
             distinct_mips: cfg!(feature = "experimental-distinct-mips"),
+            null_regions: cfg!(feature = "experimental-null-regions"),
             common_expressions: true,
             shared_vectors: cfg!(feature = "experimental-shared-vectors"),
             dead_values: true,

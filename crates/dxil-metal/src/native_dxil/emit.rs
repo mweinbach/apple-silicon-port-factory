@@ -12,11 +12,13 @@ mod constant_srv;
 mod fixed_level;
 mod flow;
 mod gradients;
+mod null_regions;
 mod record_reads;
 mod sample_join;
 mod sample_run;
 pub(super) use constant_srv::ConstantSrvs;
 pub(super) use flow::{FragmentTail, QuadReadLoops};
+pub(super) use null_regions::NullRegions;
 pub(super) use record_reads::RecordReads;
 pub(super) use sample_join::SampleJoins;
 pub(super) use sample_run::SampleRuns;
@@ -463,6 +465,7 @@ pub(super) fn body_with(
                 }
             }
             if let Some(id) = i.result {
+                ir.null_regions.open(&mut text, plan, n, i)?;
                 if plan
                     .record_reads
                     .emit(&mut text, ir, plan, &b.code, index, id)?

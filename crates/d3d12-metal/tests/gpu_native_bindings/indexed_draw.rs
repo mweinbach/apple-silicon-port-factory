@@ -18,6 +18,8 @@ use objc2_metal::MTLCullMode;
 mod distinct_mips;
 #[path = "indexed_draw/fractions.rs"]
 mod fractions;
+#[path = "indexed_draw/null_regions.rs"]
+mod null_regions;
 #[path = "indexed_draw/passes.rs"]
 mod passes;
 #[path = "indexed_draw/reuse.rs"]
@@ -599,6 +601,7 @@ pub(super) fn run(q: &Queue) {
     explicit_levels(q);
     coordinate_casts(q);
     fractions::run(q);
+    null_regions::run(q);
     constant_cbv(q);
     visibility::run(q);
     quad_read_iterations(q);

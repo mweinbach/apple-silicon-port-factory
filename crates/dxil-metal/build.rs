@@ -157,6 +157,9 @@ fn main() {
     if cfg!(feature = "experimental-mip-extents") {
         key.bytes(b"experimental-mip-extents");
     }
+    if cfg!(feature = "experimental-null-regions") {
+        key.bytes(b"experimental-null-regions");
+    }
     if cfg!(feature = "experimental-distinct-mips") {
         key.bytes(b"experimental-distinct-mips");
     }
