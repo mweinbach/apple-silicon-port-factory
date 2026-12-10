@@ -3,7 +3,8 @@
 
 use super::{invalid, Bundle, Platform};
 use crate::{
-    dxbc::Container,
+    cache::provenance::Header,
+    hash::hash128,
     manifest::{self, Manifest, ManifestKind},
     native_sm13,
     pso_manifest::{read_regular_file_nofollow, OpenGlRecipe},
@@ -14,36 +15,43 @@ use crate::{
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     io,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
 enum Expected {
-    Direct3D(PathBuf),
+    Direct3D(Header),
     Portable(ShaderProducer),
 }
 
 #[derive(Default)]
 pub(super) struct Requests {
-    pub files: HashSet<PathBuf>,
+    // Raw file hashes, including the serialized root signatures. Their canonical
+    // request hashes need not equal the digest of the stored bytes.
+    files: HashMap<PathBuf, u128>,
     // Canonical implicit/explicit entry names may share a library. Each
     // request's expected stage still matters even though it is outside the key.
     required: BTreeMap<u128, Vec<(Expected, Option<ShaderStage>)>>,
 }
 
 impl Requests {
-    pub fn load(bundle: &Bundle, legacy: &mut HashSet<u128>) -> io::Result<Self> {
+    pub fn load(
+        bundle: &Bundle,
+        legacy: &mut HashSet<u128>,
+        mut keys: Option<&mut super::StandaloneKeys>,
+    ) -> io::Result<Self> {
         let mut out = Self::default();
         let Some(dir) = bundle.standalone_manifest() else {
             return Ok(out);
         };
-        let mut capture = Manifest::load_strict(&dir).map_err(io::Error::other)?;
+        let (mut capture, records_hash) =
+            Manifest::load_strict_with_hash(&dir).map_err(io::Error::other)?;
         if capture.entries.len() != bundle.requests {
             return Err(invalid(
                 "standalone shader manifest count disagrees with inventory",
             ));
         }
-        out.files.insert(dir.join(manifest::RECORDS));
+        out.files.insert(dir.join(manifest::RECORDS), records_hash);
         let mut seen = HashSet::new();
         let mut roots = HashMap::new();
         // Many requests share large programs with different roots. Bound the
@@ -51,6 +59,7 @@ impl Requests {
         capture.entries.sort_unstable_by_key(|e| e.dxil_hash);
         let mut previous = PathBuf::new();
         let mut bytes = Vec::new();
+        let mut direct = None;
         for e in &capture.entries {
             if !seen.insert(e.key) {
                 return Err(invalid(format!(
@@ -61,8 +70,9 @@ impl Requests {
             let input = dir.join(e.input_path());
             if previous != input {
                 bytes = capture.input(e).map_err(io::Error::other)?;
-                out.files.insert(input.clone());
+                out.files.insert(input.clone(), e.dxil_hash);
                 previous = input;
+                direct = None;
             }
             let ns = &bundle.namespace;
             let stage = || {
@@ -85,7 +95,7 @@ impl Requests {
                         let desc = RootSignatureDesc::from_blob(&blob).map_err(io::Error::other)?;
                         let rs = RootSignature::new_deferred(desc);
                         roots.insert(h, Arc::clone(&rs));
-                        out.files.insert(manifest::rs_path(&dir, h));
+                        out.files.insert(manifest::rs_path(&dir, h), hash128(&blob));
                         Ok(rs)
                     };
                     let global = e.root_signature.map(&mut root).transpose()?;
@@ -98,10 +108,22 @@ impl Requests {
                         local_root_signature: local.as_deref(),
                         options: &e.options,
                     };
-                    if Container::parse(&bytes).is_ok_and(|c| c.is_sm4_bytecode()) {
-                        legacy.insert(e.dxil_hash);
-                    }
-                    (request.cache_key(ns), Expected::Direct3D(previous.clone()))
+                    let (header, lower) = *direct.get_or_insert_with(|| {
+                        // The mixed policy can contain opaque MSC inputs. Only the
+                        // native provenance path requires a supported header.
+                        let header = Header::parse(&bytes).unwrap_or(Header::Unsupported);
+                        if matches!(header, Header::Dxbc(_)) {
+                            legacy.insert(e.dxil_hash);
+                        }
+                        // Manifest::input has already computed and checked this hash.
+                        let lower =
+                            crate::bitcode::needs_fp64_lowering_for_hash(e.dxil_hash, &bytes);
+                        (header, lower)
+                    });
+                    (
+                        request.cache_key_with_dxil_hash(e.dxil_hash, lower, ns),
+                        Expected::Direct3D(header),
+                    )
                 }
                 ManifestKind::Sm13 { optimize } => (
                     native_sm13::artifact_key(ns, &bytes, stage()?, optimize),
@@ -112,12 +134,35 @@ impl Requests {
                     Expected::Portable(ShaderProducer::Naga),
                 ),
             };
+            if let Some(map) = keys.as_deref_mut() {
+                map.requests.insert(
+                    e.key,
+                    super::RequestKey {
+                        input_hash: e.dxil_hash,
+                        expected_stage: e.expected_stage,
+                        library_key: key,
+                    },
+                );
+            }
             out.required
                 .entry(key)
                 .or_default()
                 .push((expected, e.expected_stage));
         }
         Ok(out)
+    }
+
+    /// The inventory pass reads each file again. Reject a replacement between
+    /// the request parse and the seal check, even if it has the same length.
+    pub fn check_file(&mut self, file: &Path, hash: u128) -> io::Result<bool> {
+        match self.files.remove(file) {
+            Some(expected) if hash != expected => Err(invalid(format!(
+                "standalone input changed during verification: {}",
+                file.display()
+            ))),
+            Some(_) => Ok(true),
+            None => Ok(false),
+        }
     }
 
     pub fn check(&mut self, shader: &CompiledShader, linked: bool) -> io::Result<()> {
@@ -137,8 +182,7 @@ impl Requests {
         for (expected, stage) in requests {
             match expected {
                 Expected::Direct3D(input) => {
-                    crate::cache::provenance::check(&super::read(&input)?, shader)
-                        .map_err(io::Error::other)?;
+                    input.check(shader).map_err(io::Error::other)?;
                 }
                 Expected::Portable(p) if shader.producer != p => {
                     return Err(invalid(format!(

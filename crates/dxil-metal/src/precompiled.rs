@@ -3,8 +3,11 @@
 //! and target to the producer decoded from each persisted shader, including
 //! synthesized entries which have no standalone request in the capture.
 
+mod keys;
 mod ray;
 mod requests;
+
+pub use keys::{LibraryIdentity, RequestKey, StandaloneKeys};
 
 use crate::{
     cache::{decode_entry, write_atomic},
@@ -313,6 +316,7 @@ impl Bundle {
         &self,
         platform: Platform,
         minimum_os: &str,
+        mut keys: Option<&mut StandaloneKeys>,
     ) -> io::Result<(String, BTreeMap<&'static str, usize>)> {
         use std::fmt::Write;
         let policy = namespace_policy(&self.namespace).ok_or_else(|| {
@@ -438,7 +442,7 @@ impl Bundle {
         }
         let mut producers = BTreeMap::new();
         let mut legacy = HashSet::new();
-        let mut requests = requests::Requests::load(self, &mut legacy)?;
+        let mut requests = requests::Requests::load(self, &mut legacy, keys.as_deref_mut())?;
         let mut reflection = HashSet::new();
         for (rel, file) in payload {
             if archives.contains(&file) {
@@ -448,6 +452,11 @@ impl Bundle {
             }
             let bytes = read(&file)?;
             let hash = hash128(&bytes);
+            if let Some(map) = keys.as_deref_mut() {
+                if rel == "manifest/records.aw2m" {
+                    map.manifest_hash = Some(hash);
+                }
+            }
             let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("");
             let key = hex_key(stem);
             write!(index, "{hash:032x}\t{}\t{rel}", bytes.len()).unwrap();
@@ -477,13 +486,16 @@ impl Bundle {
                     return Err(invalid(format!("{rel}: missing Metal library")));
                 }
                 *producers.entry(producer).or_default() += 1;
+                if let Some(map) = keys.as_deref_mut() {
+                    map.record_library(&shader, hash, &bytes)?;
+                }
             } else if (rel == utility_library(false) || rel == utility_library(true))
                 && bytes.starts_with(b"MTLB")
             {
                 if v2 {
                     platform.check_library(&bytes, minimum, &rel)?;
                 }
-            } else if requests.files.remove(&file)
+            } else if requests.check_file(&file, hash)?
                 || (self.recipes != 0 && rel == format!("{RECIPES}/records.p2m"))
             {
                 // Parsed above.
@@ -553,7 +565,7 @@ impl Bundle {
     /// Flat iOS bundles carry target-specific libraries and may retain neutral
     /// recipes checked offline. Device pipeline archives stay local.
     pub fn seal_for(&self, platform: Platform, minimum_os: &str) -> io::Result<VerifiedBundle> {
-        let (index, producers) = self.inventory(platform, minimum_os)?;
+        let (index, producers) = self.inventory(platform, minimum_os, None)?;
         write_atomic(&self.root.join(INDEX), index.as_bytes())?;
         Ok(VerifiedBundle {
             bundle: self.clone(),
@@ -568,6 +580,14 @@ impl Bundle {
     }
 
     pub fn verify_for(root: &Path, platform: Platform) -> io::Result<VerifiedBundle> {
+        Self::verify_inventory(root, platform, None)
+    }
+
+    fn verify_inventory(
+        root: &Path,
+        platform: Platform,
+        keys: Option<&mut StandaloneKeys>,
+    ) -> io::Result<VerifiedBundle> {
         let raw = read_regular_file_nofollow(root, Path::new(INDEX)).map_err(|e| {
             io::Error::new(e.kind(), format!("{}: {e}", root.join(INDEX).display()))
         })?;
@@ -601,7 +621,7 @@ impl Bundle {
             requests: fields[5].parse().map_err(bad)?,
             recipes: fields[6].parse().map_err(bad)?,
         };
-        let (actual, producers) = bundle.inventory(platform, fields[2])?;
+        let (actual, producers) = bundle.inventory(platform, fields[2], keys)?;
         if actual != text {
             let line = text
                 .lines()

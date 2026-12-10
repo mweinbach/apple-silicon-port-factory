@@ -388,6 +388,195 @@ fn standalone_requires_checked_inputs_and_the_exact_compatible_artifact() {
 }
 
 #[test]
+fn standalone_keys_track_aliases_generated_entries_and_sealed_contents() {
+    let platform = Platform::MacOS;
+    let mut f = Fixture::new(MIXED, platform);
+    let opts = CompileOptions::default();
+    let implicit = CompileRequest::new(COMPUTE, None, &opts).stage(ShaderStage::Compute);
+    let entry = Container::parse(COMPUTE)
+        .unwrap()
+        .entry_point()
+        .unwrap_or_else(|| "main".into());
+    let explicit = CompileRequest::new(COMPUTE, None, &opts)
+        .entry_point(&entry)
+        .stage(ShaderStage::Compute);
+    let key = f.standalone(&implicit);
+    assert_eq!(f.standalone(&explicit), key);
+    let file = f.shader(key, ShaderProducer::Msc, platform);
+    let generated = f.shader(11, ShaderProducer::NativeDxil, platform);
+    f.1.seal().unwrap();
+
+    let (v, map) = Bundle::verify_standalone_keys(&f.1.root, platform).unwrap();
+    assert_eq!(
+        v.inventory_hash,
+        hash128(&fs::read(f.1.root.join(INDEX)).unwrap())
+    );
+    assert_eq!(
+        map.manifest_hash,
+        Some(hash128(
+            &fs::read(f.1.root.join("manifest").join(crate::manifest::RECORDS)).unwrap()
+        ))
+    );
+    assert_eq!(map.requests.len(), 2);
+    assert_eq!(map.libraries.len(), 2);
+    for req in [&implicit, &explicit] {
+        let r = map.requests[&req.cache_key("")];
+        assert_eq!(r.library_key, key);
+        assert_eq!(r.input_hash, hash128(COMPUTE));
+        assert_eq!(r.expected_stage, Some(ShaderStage::Compute));
+    }
+    let sh = map.libraries[&key];
+    assert_eq!(sh.entry_hash, hash128(&fs::read(&file).unwrap()));
+    assert_eq!(sh.entry_version, 3);
+    assert_eq!(map.libraries[&11].entry_version, 4);
+    assert_eq!(sh.metallib_hash, hash128(&header(platform)));
+    assert_eq!(sh.metallib_bytes, 96);
+    assert_eq!(sh.bindings_hash, None);
+    assert!(map.libraries[&11].bindings_hash.is_some());
+    assert_eq!(sh.producer, ShaderProducer::Msc);
+    assert_eq!(map.libraries[&11].producer, ShaderProducer::NativeDxil);
+    assert!(Bundle::verify_standalone_keys(&f.1.root, Platform::Ios).is_err());
+    // A different valid entry still disagrees with the sealed inventory.
+    let original = fs::read(&generated).unwrap();
+    let mut other = decode_entry(&original, 11).unwrap();
+    other.reflection.json = "changed".into();
+    fs::write(&generated, crate::cache::encode_entry(&other)).unwrap();
+    assert!(Bundle::verify_standalone_keys(&f.1.root, platform).is_err());
+    f.1.seal().unwrap();
+    let (_, next) = Bundle::verify_standalone_keys(&f.1.root, platform).unwrap();
+    let before = map.libraries[&11];
+    let after = next.libraries[&11];
+    assert_ne!(before.reflection_hash, after.reflection_hash);
+    assert_eq!(before.metallib_hash, after.metallib_hash);
+    assert_eq!(before.bindings_hash, after.bindings_hash);
+    fs::remove_file(file).unwrap();
+    assert!(Bundle::verify_standalone_keys(&f.1.root, platform).is_err());
+}
+
+#[test]
+fn standalone_keys_require_actual_requests_and_match_the_target() {
+    for platform in [Platform::Ios, Platform::IosSimulator] {
+        let mut f = Fixture::new(NATIVE, platform);
+        let opts = CompileOptions::default();
+        let key = f.standalone(&CompileRequest::new(COMPUTE, None, &opts));
+        f.shader(key, ShaderProducer::NativeDxil, platform);
+        f.1.seal_for(platform, "26.0").unwrap();
+        let (_, map) = Bundle::verify_standalone_keys(&f.1.root, platform).unwrap();
+        assert_eq!(map.requests.len(), 1);
+        assert_eq!(map.requests.values().next().unwrap().expected_stage, None);
+        assert!(Bundle::verify_standalone_keys(&f.1.root, Platform::MacOS).is_err());
+    }
+    let f = Fixture::new(NATIVE, Platform::MacOS);
+    f.shader(7, ShaderProducer::NativeDxil, Platform::MacOS);
+    f.1.seal().unwrap();
+    assert!(Bundle::verify_standalone_keys(&f.1.root, Platform::MacOS)
+        .unwrap_err()
+        .to_string()
+        .contains("no standalone manifest"));
+}
+
+#[test]
+fn standalone_headers_check_each_alias_and_original_stage() {
+    let platform = Platform::MacOS;
+    let opts = CompileOptions::default();
+    let mut f = Fixture::new(NATIVE, platform);
+    let a = CompileRequest::new(COMPUTE, None, &opts).stage(ShaderStage::Compute);
+    let name = Container::parse(COMPUTE)
+        .unwrap()
+        .entry_point()
+        .unwrap_or_else(|| "main".into());
+    let b = CompileRequest::new(COMPUTE, None, &opts)
+        .entry_point(&name)
+        .stage(ShaderStage::Fragment);
+    let key = f.standalone(&a);
+    assert_eq!(key, f.standalone(&b));
+    f.shader(key, ShaderProducer::NativeDxil, platform);
+    assert!(f
+        .1
+        .seal()
+        .unwrap_err()
+        .to_string()
+        .contains("requested stage"));
+
+    // No requested stage. The container still has to match the typed shader.
+    for bad in [
+        include_bytes!("../../tests/fixtures/entry_v2.vs.dxil").as_slice(),
+        b"invalid container".as_slice(),
+    ] {
+        let mut f = Fixture::new(NATIVE, platform);
+        for good in [COMPUTE, bad] {
+            let key = f.standalone(&CompileRequest::new(good, None, &opts));
+            f.shader(key, ShaderProducer::NativeDxil, platform);
+        }
+        assert!(f
+            .1
+            .seal()
+            .unwrap_err()
+            .to_string()
+            .contains("binding provenance"));
+    }
+}
+
+#[test]
+fn standalone_inputs_are_bound_to_both_reads_without_reopening_per_request() {
+    use crate::root_signature::{RootSignature, RootSignatureDesc, RootSignatureVersion};
+    let platform = Platform::MacOS;
+    let mut f = Fixture::new(NATIVE, platform);
+    let root = RootSignature::new_deferred(RootSignatureDesc {
+        version: RootSignatureVersion::V1_1,
+        flags: 0,
+        parameters: vec![],
+        static_samplers: vec![],
+    });
+    let opts = CompileOptions::default();
+    let mut entries = Vec::new();
+    for rs in [None, Some(root.as_ref())] {
+        let req = CompileRequest::new(COMPUTE, rs, &opts);
+        let key = f.standalone(&req);
+        let file = f.shader(key, ShaderProducer::NativeDxil, platform);
+        entries.push(decode_entry(&fs::read(file).unwrap(), key).unwrap());
+    }
+    assert_ne!(entries[0].key, entries[1].key);
+    f.1.seal().unwrap();
+    let dir = f.1.standalone_manifest().unwrap();
+    let input = dir.join(Manifest::load_strict(&dir).unwrap().entries[0].input_path());
+    let files = [
+        input.clone(),
+        crate::manifest::rs_path(&dir, root.hash()),
+        dir.join(crate::manifest::RECORDS),
+    ];
+    let load = || requests::Requests::load(&f.1, &mut HashSet::new(), None).unwrap();
+    for file in &files {
+        let mut rows = load();
+        let mut changed = fs::read(file).unwrap();
+        changed[0] ^= 1;
+        assert!(rows
+            .check_file(file, hash128(&changed))
+            .unwrap_err()
+            .to_string()
+            .contains("changed during verification"));
+    }
+    let mut rows = load();
+    // The per-request provenance check must use the parsed header. The
+    // independent inventory walk still rejects an absent or changed file.
+    fs::remove_file(&input).unwrap();
+    for stage in &entries {
+        rows.check(stage, false).unwrap();
+    }
+    for file in &files[1..] {
+        assert!(rows
+            .check_file(file, hash128(&fs::read(file).unwrap()))
+            .unwrap());
+    }
+    assert!(rows
+        .finish()
+        .unwrap_err()
+        .to_string()
+        .contains("missing standalone manifest input"));
+    assert!(Bundle::verify(&f.1.root).is_err());
+}
+
+#[test]
 fn ios_profiles_require_the_exact_platform_and_deployment() {
     for platform in [Platform::Ios, Platform::IosSimulator] {
         let mut f = Fixture::new(NATIVE, platform);

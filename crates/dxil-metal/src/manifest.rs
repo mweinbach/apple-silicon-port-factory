@@ -520,10 +520,20 @@ impl Manifest {
             .map_err(|e| io(&dir.join(RECORDS), e))
     }
 
+    /// Bind the strict parse to the bytes subsequently checked in a sealed inventory.
+    pub(crate) fn load_strict_with_hash(dir: &Path) -> Result<(Self, u128), Error> {
+        let b = Self::records(dir)?;
+        Ok((Self::decode(dir.into(), &b, true)?, hash128(&b)))
+    }
+
     fn read(dir: PathBuf, strict: bool) -> Result<Self, Error> {
-        let path = dir.join(RECORDS);
         let b = Self::records(&dir)?;
-        let (entries, clean) = parse_records(&b);
+        Self::decode(dir, &b, strict)
+    }
+
+    fn decode(dir: PathBuf, b: &[u8], strict: bool) -> Result<Self, Error> {
+        let path = dir.join(RECORDS);
+        let (entries, clean) = parse_records(b);
         if !clean {
             if strict {
                 return Err(Error::Io(format!(

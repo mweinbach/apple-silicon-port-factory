@@ -364,6 +364,13 @@ pub(crate) fn put_shader(w: &mut Writer, s: &CompiledShader) {
 mod bindings;
 mod fragment;
 
+/// Use the exact typed wire representation, including the binding ABI.
+pub(crate) fn native_binding_hash(s: &CompiledShader) -> Option<u128> {
+    let mut w = Writer::default();
+    bindings::put(&mut w, s.stage, s.native_bindings.as_ref()?);
+    Some(crate::hash::hash128(&w.buf))
+}
+
 pub(crate) fn get_shader(r: &mut Reader, key: u128) -> Result<CompiledShader, Error> {
     let producer = crate::ShaderProducer::decode(r.u8()?)?;
     let mut shader = get_shader_body(r, key, producer)?;
