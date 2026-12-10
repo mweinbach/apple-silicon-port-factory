@@ -6,13 +6,19 @@ candidate has passed cold preparation, a fresh cache-only launch and
 representative gameplay. A failed request or a change in bindings must
 remain visible to the operator.
 
-This is the decision for the M3 Ultra qualification run. The Direct3D and
-OpenGL guest checks and the 50-capture baseline used revision `4f787a22f`. The repeat diagnostics
-in `2381ad3eb` and `a0b06044a` reopened those native libraries. The
-[earlier coverage report](design/SHADER_KIT_COVERAGE.md) describes the
-capture history, independent controls and known recording limits. Keep
-the qualification results with the exact executable and input hashes.
-Check again after changing the compiler, target SDK, GPU or OS.
+The physical M3 Ultra tests below ran on macOS 27.3 with locally signed apps and
+guest tools from `82ae2cd1d`. The newer compiler and replay executables
+at `29d0a3954` include a separate opt-in threadgroup optimization and
+[sealed library comparisons](../crates/d3d12-replay/README.md#compare-standalone-libraries).
+The trace checker at `28ebaad8d` reads saved process logs. The recapture
+planner at `9e6d94f5c` checks register ranges and capture budgets. Running a
+newer checker against an existing app leaves the app's compiler and
+runtime unchanged.
+
+Keep all reports with the exact executable and input hashes. Repeat the
+relevant checks after changing the toolchain, target SDK, device or OS.
+The [earlier coverage report](design/SHADER_KIT_COVERAGE.md) explains
+the original controls and recording limits.
 
 ## What ran
 
@@ -21,19 +27,150 @@ Check again after changing the compiler, target SDK, GPU or OS.
 | Direct3D 8 and 9 | Five shader-model 1–3 guest tests per validation mode, plus prepared pair replay. The [batch scanner](OFFLINE_SHADERS.md#scan-an-offline-batch) also accepts framed vertex and pixel programs in strict mode. | Opt in for verified function pairs, vertex layouts and draw states. Keep the original tokens and pair record. |
 | Direct3D 10 and 10.1 | Seven guest tests per mode and separate prepared SM4 playback through the private D3D11 device. | Qualify each feature level and requested interface. |
 | Direct3D 11 | Seven guest tests per mode plus prepared D3D11 and external SDL playback. This subset excludes the windowed and stress tests. | Keep native DXBC opt-in. Require the generated root signature and the full pipeline inventory. |
-| Direct3D 12 graphics and compute | The [capture inventory](SHADER_KIT.md#check-a-direct3d-capture) includes mesh, compute and conventional graphics. Strict dispatch replay still has 27 differences and two guarded faults. | No general native selection. Qualify rendering, output and cost per workload. |
+| Direct3D 12 graphics and compute | The two [capture inventories](SHADER_KIT.md#check-a-direct3d-capture) cover 7,768 linked recipes and 25,476 standalone requests. The independent output gate still has 27 differences and two guarded faults. | No general native selection. Qualify rendering, output and cost per workload. |
 | Mesh and amplification | Direct mesh, amplification plus mesh, and counted amplification plus mesh each matched 1,024 expected RGBA8 pixels. | Use only within the verified stage, argument and indirect command contracts. |
 | Geometry and tessellation | Geometry, triangle tessellation, triangle tessellation with geometry, and quad tessellation each matched 1,024 expected pixels. | Keep stage, patch topology and host-side expansion requirements explicit. |
 | DXR and inline ray queries | A guest matched 24 ray payloads and both guards. Sixteen queries matched through table and root SRVs. Damaged shader identifiers were rejected. | Limit use to verified state objects, records and acceleration structures. |
 | Desktop OpenGL | A programmable WGL guest exercised live and cached objects in both modes. Prepared playback reopened a sealed program. | Retain the [programmable subset](OPENGL_PROGRAMMABLE.md) behind its opt-in switch. |
-| Vulkan through the Windows bridge | Discrete and argument-buffer tests checked compute data and pixels before presentation across 16 frames. Store replay, synchronization and refusal cases were exercised separately. | Choose the bridge and store as a pair. Require the exact layout and driver contract. |
-| Direct SPIR-V programs | With scalar layout, 587 independently valid original paths linked. Prepared and optimized inventories each linked 592 paths in 35 groups. | Keep the five invalid originals and the incompatible original group as negative controls. A direct program needs a matching Metal host. |
-| iOS and Simulator | Offline compilation, platform checks and library replay for distinct device and Simulator targets. | Device execution, OS compatibility and live frame performance still need physical tests. |
+| Vulkan through the Windows bridge | Both binding modes matched a CPU reference for 30,720 compute texels and 1,179,648 pre-present pixels each over 16 frames. A signed app, stock driver and rollback reproduced the same bytes. | Choose the bridge and store as a pair. Require the exact layout and driver contract. |
+| Direct SPIR-V programs | With scalar layout, all 587 independently valid original paths linked, with 511 distinct linked inputs and 33 of 34 groups. The prepared and optimized sets each linked 592 paths, 516 distinct inputs and 35 of 35 groups. | Keep the five invalid originals and the incompatible original group as negative controls. A direct program needs a matching Metal host. |
+| Portable sources | The relocated kit exercised WGSL, staged GLSL and SPIR-V with validation and cache reuse. | Check each entry point, target and binding layout. Execution needs a compatible host. |
+| iOS and Simulator | Distinct SDK builds checked the target platform and minimum OS. Each target reopened cached libraries and reproduced a standalone Vulkan program offline. | Device execution, OS compatibility and live frame performance still need physical tests. |
+
+For the [Win64 Vulkan guest](VULKAN_PACKAGING.md), an API observer saw
+ten guest library loads and one utility source compilation with the ordinary
+driver. The sealed driver loaded all eleven libraries with zero source
+compilations. Both created eight device pipelines. Damaged and missing
+libraries, the wrong descriptor layout and the wrong Y convention failed
+before shader submission. The ten timeline modules exercise a subset of
+the full sample inventory. The CPU model matched all 26 saved streams
+of that same program at 4,841,920 bytes each. The checks cover 16 frames
+per stream and include a fresh signed launch and rollback.
+
+A separate signed Vulkan test checked 768 compute words in all four
+modes. The metadata and two offline modes also checked two frame
+hashes and four pixel samples across a resize. Both offline modes
+reported eleven library loads, zero conversions, zero source
+compilations and six device pipelines. The two tests exercise
+different workloads.
 
 For the advanced Direct3D guest, the ordinary loose and sealed warm
 processes each reported 17 library disk hits, 13 pipeline archive hits and
 zero builds. A separate instrumented loose run built 12 local device
 pipelines. Keep validation runs out of warm-cache performance figures.
+
+The legacy guest archive tests recorded both fresh local pipeline work
+and warm replays. The SM1–3 tests built 42 device pipelines during
+preparation and later reported 63 archive hits across 12 replay reports.
+The SM4 tests built ten and reported ten hits across five replay reports.
+The D3D11 and WGL archive tests had 58 and 15 archive hits respectively
+with zero pipeline builds. None of those archive tests compiled a shader.
+Repeated reports measure reuse. Count each covered input once.
+
+### What the game packages establish
+
+Each signed application passed an empty device-cache preparation followed
+by a fresh, offline cache-only verification on the same M3 Ultra. Both
+phases had zero shader compilations. Warm verification had zero pipeline
+compilations and no misses. Recheck the signed application and archive
+on every destination Mac.
+
+| Game | Shader requests | Portable recipes | Cold device builds from recipes | Warm archive hits | Warm in-memory hits |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Alan Wake 2 | 4,782 | 1,465 | 1,596 | 1,596 | 10 |
+| Spider-Man 2 | 20,694 | 6,303 | 6,089 | 6,089 | 214 |
+
+Alan Wake 2 requested 141 additional indexed-vertex checks. Ten device
+key uses were duplicates. Spider-Man 2 had no additional checks in this
+inventory and reused 214 keys. Both device indexes also contained 84
+utility pipelines apiece. The totals above exclude those utilities.
+
+During offline preparation, the two builds used a 32 MiB limit on retained Metal source
+and library entries. They reused 2,700 exact source matches across 7,748
+stored entries. This saves offline compiler invocations. Every request
+still needs its own resolution. Worker memory, external compiler processes
+and driver allocations fall outside this limit.
+
+We timed offline device-key verification of the same signed packages
+with the verifier from each tool revision. The output matched byte for
+byte on each input. Spider-Man 2 fell from 4.55 to 4.02 seconds across ten
+paired trials. The median paired saving was 14.6%, larger than the
+7.0% maximum absolute change in the A/A controls. For Alan Wake 2 the
+16.0% saving fell inside a 22.3% control range. These measurements cover
+`--pipeline-keys` on this Mac. They exclude rendering and shader preparation.
+
+The [standalone import path](SHADER_KIT.md#check-a-direct3d-capture)
+reuses verified stages. In two smaller Mac preparations the pipeline
+phase made 4 Metal compiler calls instead of 54, and 3 instead of 68.
+All 38 and 42 recipes linked on the device. Those counts exclude the
+cost of building the import set. They do not predict a full build time.
+
+Keep strict binary comparisons when changing compiler options. In the
+Spider-Man 2 package comparison, 10,200 requests referred to changed
+Metal libraries. Two readers agreed on the complete inventories and
+the 1,702 distinct pairs of changed library contents. After matching
+numeric temporaries and labels one to one, the remaining disassembly
+changes moved sampler and descriptor address calculations. The checks
+required identical bases, indices and uses, and preserved the order of
+memory operations. This explains the observed text differences. The
+library bytes still differ, and each executable needs its own device tests.
+
+A library hit, a pipeline load and a submitted drawing command answer
+different questions. Use `--pipeline-keys` to check the primary device
+pipeline and its companions. For a selected draw, keep both the portable
+recipe and the completed device key. The full kit's
+`scripts/check_recipe_trace.py` checks one process at a time, including
+all recorded stage producers and Metal completion feedback. A positive
+completion cannot establish how many fragments ran or what they wrote.
+
+Both Spider-Man 2 city runs presented 11,775 frames. The earlier signed
+build recorded 343 completed command submissions for three of five
+selected recipes between presents 10,599 and 10,808. The new run found
+all five during preparation and traced none at runtime. Both runs warned
+about a missing aliasing barrier after a whole depth copy and unspecified
+stencil contents. The historical command list failed at close after
+present 10,821. It has no recorded recipe identity. Keep the
+[attachment rejection](../crates/d3d12-metal/NATIVE_DEPTH_ATTACHMENT.md#tracing-an-inactive-dsv-refusal)
+open. Similar frame numbers do not establish that the same draws ran.
+
+A separate check matched 6,646 active fragment stages to their linked
+Metal return types, color slots, depth outputs and early-test flags.
+It used the original signature, pipeline write masks, target formats,
+DXIL disassembly and DXBC declarations. The stages included 106 requests
+for early fragment tests and 423 depth exports. All 35,052 deliberately
+changed metadata cases failed. There were 90 requests without a declared
+source alpha. Matching static metadata cannot establish a value for those
+channels or prove fragment coverage.
+
+The forest and shore runs each presented 3,515 frames without shader
+or pipeline compilation. One mesh recipe averaged 46.29 and 40.56 ms
+of exclusive GPU time respectively in their 304-frame windows. These
+validation runs used screenshots. Use separate launches for timing.
+
+For the first pair of separate timing launches on each route, the default
+native build ran first. The second build enabled 14 experimental options.
+Both measured the same 304 frame numbers under scripted controller input.
+Times below are means in milliseconds. The mesh column counts exclusive
+time for the tracked mesh and fragment pipeline.
+
+| Route | GPU, default | GPU, trial | Frame, default | Frame, trial | Mesh, default | Mesh, trial |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Forest | 104.46 | 67.75 | 106.72 | 95.67 | 46.22 | 16.37 |
+| Shore | 100.14 | 67.04 | 107.05 | 98.90 | 40.80 | 13.93 |
+
+The tracked recipe issued one draw per frame. Its mesh library was
+byte-identical and its fragment library changed. The two builds used
+different runner binaries from the same revision. The total draw and
+compute pass counts varied, even between launches of the same build.
+Keep these results exploratory. They cannot isolate an individual pass,
+prove visual agreement or establish a win over Apple's converter.
+
+A separate 208-frame swing diagnostic recorded 4,778 invalid timestamp
+pairs and 650 overflows with ordinary pass timing. A fresh run with
+`PORT_PASS_TIMING_COMPUTE_BOUNDARIES=1` and
+`PORT_PASS_TIMING_MAX_SLICES=3` reported zero of each. That mode brackets
+compute work at command-buffer boundaries. Validation, screenshots and
+mixed work prevent a per-shader performance claim.
 
 ## Trace the remaining differences
 
@@ -45,8 +182,14 @@ hide a change of bytes or a different failing resource.
 
 The strict baseline had **15 productive matches, six unchanged matches,
 27 mismatches and two missing-texture refusals**. The two refusals
-identified missing compatible descriptor writes in the captured tables. Skipping the check or filling a
-resource with zeros would invalidate that evidence.
+correspond to omitted descriptor ranges in the captures. The game may
+have populated those slots. Use `--plan-texture-recapture` with
+[the locator](../scripts/locate_dispatch.py) to plan a new capture. Keep
+the originals and both negative results. If bytecode and descriptor
+records independently identify a bounded sequence of slots, add
+`--retain-texture-range START COUNT STRIDE` and check both projected
+limits before recording again. A plan leaves the original failure exit
+intact. It cannot reconstruct a missing texture.
 
 For a discrepancy, inspect the snapshot and run the
 [repeat procedure](../crates/d3d12-replay/README.md). The replayer restores
@@ -54,14 +197,96 @@ the same input before each execution. Preserve the exit status when the
 report contains a mismatch. The locator maps the first differing byte to
 a resource, its possible bindings and texture coordinates where available.
 
-A selected group of 16 captures ran four times in ordinary mode and three
-times under shader validation. Two refused both series. Six of 14 native
-outputs varied within each mode. Of ten recorded libraries eligible for
-comparison, three varied. The two lighting outputs were stable and still
+A separate test restored each admitted capture four times in ordinary
+mode and three times under shader validation. Six of the 48 admitted
+native inputs varied between runs. Three of 37 admissible recorded inputs
+also varied. All 255 instrumented pipeline executions confirmed that
+validation was enabled. The two lighting results were stable and still
 differed from their recordings. Variability alone cannot distinguish
-atomic ordering, multiple writers and a recording defect. A stable output
-can still contain a deterministic compiler error. Check the first differing
-operation against the original bytecode and an independent implementation.
+atomic ordering, multiple writers and a recording defect. Check the
+first differing operation against the original bytecode and an independent
+implementation.
+
+For one atomic list builder, a new recording recovered all 14 texture
+descriptors. On this input and the archived capture, an independent CPU
+model selected the same 1,159 of 5,618 active entries. It verified all
+68 reservations, order within each 32-lane reservation, counters and
+untouched storage. The order of reservations varied. Twelve deliberately
+corrupted results per input failed the model. This explains the observed
+permutations on the tested opaque BC1 textures. Keep both byte differences
+visible and check whether downstream consumers depend on the ordering.
+
+### How the native path compares with Apple's converter
+
+On the M3 Ultra, Apple Metal Shader Converter 4.0.1 was consistently
+faster than the default native compiler in 11 of 15 productive,
+byte-exact compute captures. Native had no repeatable wins. The other
+four results were inconclusive. The 15 captures cover 14 distinct
+DXIL and root-signature pairs. The test regenerated
+the converter libraries and verified their identity against the captured
+kernels. It excluded six unchanged outputs, 27 mismatches and two
+refusals. There is no corresponding speed claim for the other APIs.
+
+Each run restored the complete input for every dispatch. Two runs
+used opposite input order and 60 measured blocks each after six warmups.
+For 14 captures each block shuffled two reference submissions, two
+native submissions and a trial. The two pairings had to agree in both
+runs. The sign interval for the paired median had to clear both 95% A/A
+control ranges, with a per-comparison error budget of 0.05/120. A
+capture with an additional namespace requirement rejected both combined
+attempts. Each arm then ran in its own process with its required
+namespace and a wrong-namespace control.
+
+The largest repeatable relative gap in this set was foreground
+reactivity. Native took 248.04 and 247.79 µs. The corresponding converter
+times were 36.25 and 36.35 µs. These are medians of restored dispatches,
+including encoder overhead. A dispatch timing cannot predict frame rate.
+
+A separate test distinguishes first conversion from cached lookup.
+For each input and compiler, a fresh process created an in-process
+shader pipeline with disk caching disabled. Across ten balanced pairs,
+the median sum of 14 first compilations was 28 ms for Apple's converter
+and 4.16 seconds for native conversion. Including all 14 setup costs
+increased the medians to 68 ms and 5.24 seconds. All 448 first compilations
+across warmup, measured and control blocks reproduced the expected
+libraries. This test leaves system caches in place. It excludes device
+pipeline creation, GPU execution and graphics stages.
+
+Sharing one pipeline across all 14 inputs reduced the total including
+setup to 25.01 ms for the converter and 4,174.16 ms for native. With
+setup excluded the totals were 22.36 ms and 4,100.27 ms. Apple was
+faster in every batch pair. Once cached in memory, the combined lookup
+times were 19.70 and 20.52 µs respectively. This second experiment
+also verified all 448 first compilations and 128 memory hits per compile.
+
+In a separate test the first DXIL-to-MSL translations for the same inputs
+took 8.75 ms in total. The Metal source and binding data matched across
+20 additional translations per input. This measures the front end alone.
+Investigate the cost of invoking the offline Metal tools and building
+each library before optimizing the translator for throughput.
+
+### Which changes helped
+
+Two sealed M3 Ultra dispatch trials kept 60 measured blocks apiece and
+reversed the shader order. An experimental combination of compiler passes
+reduced depth time from 22.75 to 15.63 µs and from 22.54 to 15.29 µs
+with exact readbacks. Recorded times were 14.21 and 13.75 µs. Lighting
+time fell by 71–76%, but the two lighting dispatches still took 4.30–4.90 times
+the recorded GPU time and retained both byte mismatches. Keep these
+options off. The combined trial cannot isolate individual passes.
+
+A separate [threadgroup optimization](../crates/dxil-metal/src/native_dxil/memory/vectors.rs)
+groups four aligned words after proving the address and use constraints.
+In two prototype runs on a mip-generation dispatch it reduced native time
+from 104.02 to 70.75 µs and from 103.87 to 70.35 µs. All 96 pairs
+in each run improved and both outputs were byte-exact. The recorded
+kernel took 51.56 and 50.75 µs respectively. Across the 50 strict replays
+at `29d0a3954`, only that dispatch changed library bytes when enabling
+`experimental-shared-vectors`. Each capture kept its original status
+and all 50 deliberate cache misses failed. Separate compilation of 31
+affected sources reproduced all 93 library hashes on a second build
+for macOS, iOS and Simulator. Keep the pass opt-in pending broader
+device and frame tests.
 
 ## Dependencies by phase
 
