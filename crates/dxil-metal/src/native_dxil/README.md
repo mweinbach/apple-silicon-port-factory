@@ -240,7 +240,10 @@ Descriptor validation and the null result stay in the caller.
 
 The opt-in `experimental-structured-fields` feature checks one complete
 structured SRV element for successive reads through the same static
-table handle and SSA index. The descriptor validator already rejects
+table handle and SSA index. Independent fields may span scalar unpacking
+such as masks, fixed shifts, bitcasts and arithmetic. The arithmetic stays
+in its original order. A different index, a different resource, a call
+or an effect ends the group. The descriptor validator already rejects
 partial elements. The emitter proves the last byte of each live field
 fits in the stride, widens the index before multiplication and checks
 the pointer and view length before accessing memory. Null and out-of-view

@@ -51,6 +51,27 @@ fn field(ir: &Shader, plan: &Plan, i: &Inst) -> Option<(Id, Id, u32)> {
     (offset % 4 == 0 && end <= stride).then_some((i.args[0], i.args[1], stride))
 }
 
+// These scalar operations stay in place. Only reads of another fixed
+// field of the exact same checked element can advance over them. Never
+// cross a memory access, new descriptor, derivative, vote or side effect.
+fn can_cross(ir: &Shader, i: &Inst) -> bool {
+    match i.op {
+        Op::Extract(_) => true,
+        Op::Cast(5 | 11)
+        | Op::Binary {
+            code: 0..=2 | 10..=12,
+            ..
+        } => i
+            .result
+            .is_some_and(|v| matches!(ir.values[v].ty, UINT | FLOAT)),
+        Op::Binary { code: 7..=9, .. } => {
+            i.result.is_some_and(|v| ir.values[v].ty == UINT)
+                && ir.uint(i.args[1]).is_ok_and(|k| k < 32)
+        }
+        _ => false,
+    }
+}
+
 impl RecordReads {
     pub(in crate::native_dxil) fn derive(
         ir: &Shader,
@@ -69,12 +90,12 @@ impl RecordReads {
                     start += 1;
                     continue;
                 };
-                // Only scalar extracts may intervene. Every address uses the
-                // first handle and index plus a checked constant field offset,
-                // so no later load can depend on a preceding extract.
+                // Both handle and index already dominate the first load.
+                // An address derived from an intervening result has a
+                // different SSA index and starts another group.
                 let mut last = start;
                 for (n, i) in code.iter().enumerate().skip(start + 1).take(64) {
-                    if matches!(i.op, Op::Extract(_)) {
+                    if can_cross(ir, i) {
                         continue;
                     }
                     if field(ir, plan, i) != Some(key) {
@@ -131,7 +152,7 @@ impl RecordReads {
         writeln!(s, "    if (p != nullptr && base + {stride}ul <= size) {{").unwrap();
         let mut zeros = String::new();
         for i in &code[n..=last] {
-            if matches!(i.op, Op::Extract(_)) {
+            if can_cross(ir, i) {
                 continue;
             }
             let v = i.result.unwrap();

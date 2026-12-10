@@ -31,6 +31,8 @@ const TAIL: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.tail.dxil");
 const ITERATION: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.iteration.dxil");
+const UNPACK: &[u8] =
+    include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.unpack.dxil");
 const FIELDS: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.fields.dxil");
 const DEPENDENT: &[u8] =
@@ -549,6 +551,7 @@ pub(super) fn run(q: &Queue) {
     joined_reads(q);
     dependent_reads(q);
     structured_fields(q);
+    unpack_fields(q);
     gradient_lines(q);
     explicit_levels(q);
     coordinate_casts(q);
@@ -941,6 +944,66 @@ fn quad_read_iterations(q: &Queue) {
                 );
             }
         }
+    }
+}
+
+fn unpack_fields(q: &Queue) {
+    let f = Draw::with(q, VS, UNPACK);
+    f.sampler();
+    f.write(TILE + 32, Some(&f.b), mip(1));
+    let view = desc(&[0, 1, 0x1688, 0, 0, 0, 2, 28, 0]);
+    // Index one links to the guard record outside the two-element view.
+    // An out-of-view initial read supplies index zero for the next lookup.
+    let mut words = [GUARD; 21];
+    for (i, (rgb, scale, offset, rate)) in [
+        (0x203, 4.0f32, 0.5f32, 5.0f32),
+        (0x70b, 2.0f32, -1.0f32, 3.0f32),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        words[7 * i..7 * i + 7].copy_from_slice(&[
+            rgb,
+            scale.to_bits(),
+            offset.to_bits(),
+            i as u32 + 1,
+            GUARD,
+            rate.to_bits(),
+            GUARD,
+        ]);
+    }
+    let records = buffer(&words);
+    let jobs = [7, 8];
+    for mesh in [false, true] {
+        f.write(RAW + 3, Some(&records), view);
+        for (bias, values) in [
+            (
+                0,
+                [
+                    [12.5, 10., 3., 11.],
+                    [21., 21., 0., 33.],
+                    [0., 0., 5., 11.],
+                    [0., 0., 5., 33.],
+                ],
+            ),
+            (
+                u32::MAX,
+                [
+                    [0., 0., 5., 11.],
+                    [12.5, 10., 3., 33.],
+                    [21., 21., 0., 11.],
+                    [0., 0., 5., 33.],
+                ],
+            ),
+        ] {
+            f.submit(q, f.direct(mesh, 4, [0, bias, 0, 0]), jobs, None, None);
+            f.expect(values);
+        }
+        f.write(RAW + 3, None, view);
+        f.submit(q, f.direct(mesh, 4, [0; 4]), jobs, None, None);
+        let a = [0., 0., 0., 11.];
+        let b = [0., 0., 0., 33.];
+        f.expect([a, b, a, b]);
     }
 }
 

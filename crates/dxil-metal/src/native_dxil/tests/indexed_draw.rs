@@ -12,6 +12,7 @@ const FILTERED: &[u8] = include_bytes!("../fixtures/indexed_draw.filtered.dxil")
 const ITERATION: &[u8] = include_bytes!("../fixtures/indexed_draw.iteration.dxil");
 const ROOTED: &[u8] = include_bytes!("../fixtures/indexed_draw.rooted.dxil");
 const CLIPPED: &[u8] = include_bytes!("../fixtures/indexed_draw.clipped.dxil");
+const UNPACK: &[u8] = include_bytes!("../fixtures/indexed_draw.unpack.dxil");
 const FIELDS: &[u8] = include_bytes!("../fixtures/indexed_draw.fields.dxil");
 const DEPENDENT: &[u8] = include_bytes!("../fixtures/indexed_draw.dependent.dxil");
 const EDGES: &[u8] = include_bytes!("../fixtures/indexed_draw.edges.dxil");
@@ -564,6 +565,54 @@ fn structured_fields_share_a_guard_only_for_a_complete_element() {
         for bytes in [PS, DEPENDENT, ITERATION] {
             assert_eq!(lower(bytes, true).msl, lower(bytes, false).msl);
         }
+    }
+}
+
+#[test]
+fn fixed_fields_can_span_unpacking_but_a_dependent_index_is_checked_separately() {
+    let rs = layout();
+    let opts = CompileOptions::default();
+    let request = CompileRequest::new(UNPACK, Some(&rs), &opts);
+    for base in [Passes::NONE, Passes::default()] {
+        let lower = |record_reads| {
+            translate_with_passes(
+                &request,
+                Passes {
+                    record_reads,
+                    ..base
+                },
+            )
+            .unwrap()
+        };
+        let a = lower(false);
+        let mut b = lower(true);
+        assert_eq!(b.msl.matches(" structured record").count(), 1);
+        assert_eq!(
+            b.msl.matches("p != nullptr && base + 28ul <= size").count(),
+            1
+        );
+        assert_eq!(b.msl.matches("p[(base >> 2) + ").count(), 5);
+        for word in [0, 1, 2, 3, 5] {
+            assert_eq!(
+                b.msl.matches(&format!("p[(base >> 2) + {word}ul]")).count(),
+                1
+            );
+        }
+        assert_eq!(
+            a.msl.matches("pf_load(").count(),
+            b.msl.matches("pf_load(").count() + 5
+        );
+        assert!(b.msl.rfind("pf_load(").unwrap() > b.msl.rfind("p[(base >> 2) + ").unwrap());
+        assert_eq!(
+            b.optimizations
+                .iter()
+                .filter(|o| o.pass == "record_reads")
+                .count(),
+            1
+        );
+        b.msl = a.msl.clone();
+        b.optimizations.retain(|o| o.pass != "record_reads");
+        assert_eq!(a, b);
     }
 }
 
@@ -1132,6 +1181,7 @@ fn offline_indexed_draw_libraries() {
             EDGES,
             DEPENDENT,
             FIELDS,
+            UNPACK,
             ITERATION,
             CLIPPED,
             ROOTED,
