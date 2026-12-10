@@ -527,6 +527,9 @@ fn plan_emission(
             plan.quad_read_loops = emit::QuadReadLoops::derive(ir, plan, optimizations);
         }
     }
+    if stage == ShaderStage::Fragment && ordinary_draw && passes.share_texture_base {
+        optimize::share_texture_base(ir, plan, optimizations);
+    }
     if stage == ShaderStage::Fragment && ordinary_draw && passes.constant_cbv {
         optimize::constant_cbv(ir, plan, optimizations);
     }

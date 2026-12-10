@@ -106,6 +106,9 @@ fn main() {
     if cfg!(feature = "experimental-constant-cbv") {
         key.bytes(b"experimental-constant-cbv");
     }
+    if cfg!(feature = "experimental-shared-texture-base") {
+        key.bytes(b"experimental-shared-texture-base");
+    }
     if cfg!(feature = "experimental-shared-filters") {
         key.bytes(b"experimental-shared-filters");
     }

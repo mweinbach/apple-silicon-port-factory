@@ -14,6 +14,7 @@ const CLIPPED: &[u8] = include_bytes!("../fixtures/indexed_draw.clipped.dxil");
 const FIELDS: &[u8] = include_bytes!("../fixtures/indexed_draw.fields.dxil");
 const DEPENDENT: &[u8] = include_bytes!("../fixtures/indexed_draw.dependent.dxil");
 const EDGES: &[u8] = include_bytes!("../fixtures/indexed_draw.edges.dxil");
+const REBASED: &[u8] = include_bytes!("../fixtures/indexed_draw.rebased.dxil");
 const REPEATED: &[u8] = include_bytes!("../fixtures/indexed_draw.repeated.dxil");
 const INDEPENDENT: &[u8] = include_bytes!("../fixtures/indexed_draw.independent.dxil");
 const TAIL: &[u8] = include_bytes!("../fixtures/indexed_draw.tail.dxil");
@@ -97,6 +98,70 @@ fn terminal_selection_retains_coordinates_without_electing_outputless_pairs() {
         assert!(t.msl.contains("pf_output_lane = false; discard_fragment()"));
         assert!(t.msl.contains("quad_any(pf_pending)"));
         assert!(indexed::texture_range(&t.access).unwrap().unwrap().sampled);
+    }
+}
+
+#[test]
+fn repeated_pixel_lookups_share_only_the_record_base() {
+    let rs = layout();
+    let opts = CompileOptions::default();
+    for base in [Passes::NONE, Passes::default()] {
+        let lower = |bytes: &[u8], share_texture_base| {
+            translate_with_passes(
+                &CompileRequest::new(bytes, Some(&rs), &opts),
+                Passes {
+                    share_texture_base,
+                    ..base
+                },
+            )
+            .unwrap()
+        };
+        for bytes in [REBASED, REPEATED, ITERATION] {
+            let a = lower(bytes, false);
+            let mut b = lower(bytes, true);
+            assert!(!a.msl.contains("pf_records"));
+            assert_eq!(b.msl.matches("pf_textures->pages != nullptr").count(), 1);
+            assert_eq!(b.msl.matches("constant ulong* pf_records =").count(), 1);
+            let lookup = "pf_indexed_slot(pf_textures,";
+            let count = a.msl.matches(lookup).count();
+            assert!(count >= 2);
+            for pattern in [
+                "if (fits && pf_indirect)",
+                "if (!denied) pf_texture_slot = pf_records +",
+                "pf_index = empty ? 0ul : ulong(slot)",
+                lookup,
+            ] {
+                assert_eq!(b.msl.matches(pattern).count(), count, "{pattern}");
+            }
+            for pattern in [
+                "pf_indexed_fault(",
+                "quad_any(",
+                "!is_null_texture(",
+                ".read(",
+                "dfdx(",
+            ] {
+                assert_eq!(
+                    a.msl.matches(pattern).count(),
+                    b.msl.matches(pattern).count(),
+                    "{pattern}"
+                );
+            }
+            if bytes == REBASED {
+                assert_eq!(count, 2);
+                assert!(b.msl.contains("pf_texture_base = 13u;"));
+                assert!(b.msl.contains("pf_record_start = 14ul;"));
+                assert_eq!(b.msl.matches(" - 13u) < 52u;").count(), 2);
+            }
+            b.optimizations.retain(|o| o.pass != "share_texture_base");
+            assert_eq!(a.optimizations, b.optimizations);
+            assert_eq!(a.access, b.access);
+            assert_eq!(a.fragment_gradients, b.fragment_gradients);
+        }
+        for bytes in [MS, VS, TAIL] {
+            let t = lower(bytes, true);
+            assert_eq!(t.msl, lower(bytes, false).msl);
+            assert!(!t.msl.contains("pf_records"));
+        }
     }
 }
 
@@ -760,6 +825,7 @@ fn offline_indexed_draw_libraries() {
             PS,
             TAIL,
             REPEATED,
+            REBASED,
             EDGES,
             DEPENDENT,
             FIELDS,

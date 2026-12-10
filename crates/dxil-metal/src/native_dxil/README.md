@@ -157,6 +157,14 @@ and then the lowest lane at that site. A loop with a discard, derivative,
 nested loop, effect, unrecognized operation or ambiguous exit keeps its
 original schedule. A root SRV with no view length also rules out the pass. The pass uses a separate cache namespace.
 
+The opt-in `experimental-shared-texture-base` feature selects the table
+or sparse directory base once for repeated indexed fragment reads of
+2D float textures. The checked register and slot intervals must have a
+common end and rebasing. Each site still tests its own range before
+reading any directory page and resolves explicit nulls separately from
+unwritten entries. An invalid lookup cannot address a record. Quad fault
+votes, helper participation and typed resource reads stay in place.
+
 The opt-in `experimental-constant-cbv` feature uses Metal's read-only
 constant address space for ordinary fragment root CBVs. Each live word
 still checks the pointer and declared byte length. A failed check selects

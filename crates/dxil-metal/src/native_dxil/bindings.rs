@@ -621,6 +621,7 @@ pub(super) struct Plan {
     pub reciprocals: std::collections::BTreeSet<super::ir::Id>,
     pub coordinate_casts: BTreeMap<super::ir::Id, super::optimize::CoordinateCast>,
     pub constant_cbv: std::collections::BTreeSet<super::ir::Id>,
+    pub shared_texture_base: bool,
     locations: BTreeMap<u32, ResourceLocation>,
 }
 
@@ -670,6 +671,7 @@ impl Plan {
             reciprocals: Default::default(),
             coordinate_casts: Default::default(),
             constant_cbv: Default::default(),
+            shared_texture_base: false,
             locations: BTreeMap::new(),
         };
         if let Some(rs) = rs {

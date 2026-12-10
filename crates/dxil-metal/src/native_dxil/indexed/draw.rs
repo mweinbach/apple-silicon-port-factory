@@ -151,7 +151,54 @@ pub(in crate::native_dxil) fn prologue(s: &mut String, plan: &Plan) -> Result<()
         writeln!(s, "  constant PFIndexedDispatch* pf_textures = pf_dirs == nullptr ? nullptr : pf_dirs + {};
   const uint pf_texture_base = {}u;
   constant ulong* pf_texture_slot;", slot(stage, true), texture.register).unwrap();
+        if plan.shared_texture_base {
+            // texture_range checked the common table offset and the same
+            // register-to-slot rebasing for all selections. Read just the
+            // pointer from the restored root on the direct path.
+            let Binding::Table { offset, index } = texture.binding else {
+                return Err(invalid("expected a checked texture table"));
+            };
+            let ty = crate::native_dxil::texture::descriptor_type(&texture, false)?;
+            writeln!(
+                s,
+                "  const bool pf_indirect = pf_textures != nullptr && pf_textures->pages != nullptr;
+  const ulong pf_record_start = {index}ul;
+  constant ulong* pf_records = pf_indirect ? pf_textures->views :
+    reinterpret_cast<constant ulong*>(reinterpret_cast<constant PFTable<{ty}>*>(root + {})->slots);",
+                offset / 4
+            )
+            .unwrap();
+        }
     }
+    Ok(())
+}
+
+fn lookup(s: &mut String, plan: &Plan, a: &ResourceAccess) -> Result<()> {
+    if !plan.shared_texture_base || !a.guarded_texture {
+        return super::lookup(s, a);
+    }
+    let v = a.index_value.unwrap();
+    let base = a.register;
+    let count = a.count.unwrap();
+    // The checked interval is nonempty and ends at or below UINT_MAX.
+    // A wrapped subtraction below base is therefore always >= count.
+    // Keep the page read conditional, including on the sparse path. Only
+    // a valid selection may form a typed record address or update the slot.
+    writeln!(
+        s,
+        "    bool fits = (v{v} - {base}u) < {count}u;
+    ulong pf_index = pf_record_start + ulong(v{v} - pf_texture_base);
+    denied = !fits;
+    if (fits && pf_indirect) {{
+      uint slot;
+      bool empty;
+      bool present = pf_indexed_slot(pf_textures, v{v} - pf_texture_base, slot, empty);
+      denied = !present;
+      pf_index = empty ? 0ul : ulong(slot);
+    }}
+    if (!denied) pf_texture_slot = pf_records + 3ul * pf_index;"
+    )
+    .unwrap();
     Ok(())
 }
 
@@ -159,6 +206,7 @@ pub(in crate::native_dxil) fn prologue(s: &mut String, plan: &Plan) -> Result<()
 /// the corresponding read. The enclosing quad step publishes the fault.
 pub(in crate::native_dxil) fn select_iteration(
     s: &mut String,
+    plan: &Plan,
     a: &ResourceAccess,
     rank: u32,
 ) -> Result<()> {
@@ -167,7 +215,7 @@ pub(in crate::native_dxil) fn select_iteration(
     }
     let v = a.index_value.unwrap();
     s.push_str("{\n  bool denied = false;\n");
-    super::lookup(s, a)?;
+    lookup(s, plan, a)?;
     writeln!(
         s,
         "  if (denied) {{ pf_order = {rank}u; pf_failed = v{v}; break; }}\n}}"
@@ -181,6 +229,7 @@ pub(in crate::native_dxil) fn select_iteration(
 pub(in crate::native_dxil) fn select(
     s: &mut String,
     ir: &Shader,
+    plan: &Plan,
     a: &ResourceAccess,
     elected: bool,
     quad: bool,
@@ -198,7 +247,7 @@ pub(in crate::native_dxil) fn select(
     if quad {
         s.push_str("  uint pf_failed = 0u;\n  if (pf_live) {\n");
     }
-    super::lookup(s, a)?;
+    lookup(s, plan, a)?;
     if ir.graphics.as_ref().is_some_and(|g| g.vertex) {
         s.push_str("  if (denied) return pf_rejected_vertex();\n}\n");
         return Ok(());

@@ -395,7 +395,7 @@ pub(super) fn body_with(
             if let Some(rank) = i.result.and_then(|id| plan.quad_read_loops.rank(id)) {
                 let row = super::indexed::selection(plan, i)
                     .ok_or_else(|| invalid("missing quad loop texture selection"))?;
-                super::indexed::draw::select_iteration(&mut text, row, rank)?;
+                super::indexed::draw::select_iteration(&mut text, plan, row, rank)?;
             } else if indexed
                 && !i
                     .result
@@ -412,7 +412,7 @@ pub(super) fn body_with(
                         &mut text
                     };
                     if draw {
-                        super::indexed::draw::select(dst, ir, a, false, quad)?;
+                        super::indexed::draw::select(dst, ir, plan, a, false, quad)?;
                     } else {
                         super::indexed::select(dst, a, vote)?;
                     }

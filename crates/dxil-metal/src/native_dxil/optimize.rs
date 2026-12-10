@@ -41,6 +41,8 @@ pub struct Passes {
     pub coordinate_casts: bool,
     /// Read immutable fragment root constants through checked constant pointers.
     pub constant_cbv: bool,
+    /// Select the immutable record base once for repeated pixel texture lookups.
+    pub share_texture_base: bool,
     /// Reuse a checked pixel texture slot for repeated reads of one handle.
     pub reuse_texture_slots: bool,
     /// Group independent explicit pixel reads under one checked null test.
@@ -94,6 +96,7 @@ impl Passes {
         short_gradient_lines: false,
         coordinate_casts: false,
         constant_cbv: false,
+        share_texture_base: false,
         reuse_texture_slots: false,
         group_texture_loads: false,
         common_expressions: false,
@@ -133,6 +136,7 @@ impl Default for Passes {
             short_gradient_lines: cfg!(feature = "experimental-short-gradient-lines"),
             coordinate_casts: cfg!(feature = "experimental-coordinate-casts"),
             constant_cbv: cfg!(feature = "experimental-constant-cbv"),
+            share_texture_base: cfg!(feature = "experimental-shared-texture-base"),
             reuse_texture_slots: cfg!(feature = "experimental-indexed-reuse"),
             group_texture_loads: cfg!(feature = "experimental-grouped-texture-loads"),
             common_expressions: true,
@@ -657,6 +661,37 @@ pub(super) fn reuse_texture_slots(ir: &Shader, plan: &mut Plan, changes: &mut Ve
             }
         }
         outgoing[block] = selected;
+    }
+}
+
+/// The root and the stage's table directory are invariant during a draw.
+/// Only share the record base. Range checks, page reads, null tags and
+/// fault publication remain at each executed selection.
+pub(super) fn share_texture_base(ir: &Shader, plan: &mut Plan, changes: &mut Vec<Optimization>) {
+    use super::{indexed, Binding, ResourceKind};
+    if ir.disable_optimizations || plan.indexed_draw() != Some(crate::ShaderStage::Fragment) {
+        return;
+    }
+    let Ok(Some(range)) = indexed::texture_range(&plan.access) else {
+        return;
+    };
+    if !matches!(range.kind, ResourceKind::Texture2d { component: 9 })
+        || !matches!(range.binding, Binding::Table { .. })
+    {
+        return;
+    }
+    let mut sites = ir.blocks.iter().flat_map(|b| &b.code).filter(|i| {
+        i.result.is_some_and(|id| {
+            !plan.reused_texture_slots.contains(&id) && plan.load_lanes.get(&id) != Some(&0)
+        }) && indexed::selection(plan, i).is_some_and(|a| a.guarded_texture)
+    });
+    if let (Some(first), Some(_)) = (sites.next(), sites.next()) {
+        changes.push(Optimization::inst(
+            "share_texture_base",
+            first,
+            "share the checked texture table or directory base across pixel selections",
+        ));
+        plan.shared_texture_base = true;
     }
 }
 

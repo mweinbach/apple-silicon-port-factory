@@ -37,6 +37,8 @@ const DEPENDENT: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.dependent.dxil");
 const EDGES: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.edges.dxil");
+const REBASED: &[u8] =
+    include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.rebased.dxil");
 const REPEATED: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.repeated.dxil");
 const INDEPENDENT: &[u8] =
@@ -199,6 +201,27 @@ impl Draw {
         f.write(TILE + 63, Some(&f.b), mip(1));
         f.write(TILE + 64, None, mip(0));
         f
+    }
+
+    fn dense(&mut self, tile: Entry) {
+        // Unmanaged entries follow the original image behind the
+        // directory tag. Fill every reachable range, including entries
+        // which no invocation in this particular draw selects.
+        self.heap = DescriptorHeap::new(
+            heap_kind::CBV_SRV_UAV,
+            (TILE + 65) as u32,
+            true,
+            "dense draw",
+        )
+        .unwrap();
+        let raw = desc(&[39, 1, 0x1688, 0, 0, 0, 2, 0, 1]);
+        let job = views::srv_entry(Some(&self.jobs), Some(&raw)).unwrap();
+        let stream = views::srv_entry(Some(&self.streams[0]), Some(&raw)).unwrap();
+        put(&self.heap, 0, job);
+        for i in 0..65 {
+            put(&self.heap, RAW + i, stream);
+            put(&self.heap, TILE + i, tile);
+        }
     }
 
     fn sampler(&self) {
@@ -517,6 +540,7 @@ pub(super) fn run(q: &Queue) {
     passes::run(q);
     terminal(q);
     repeated_reads(q);
+    rebased_reads(q);
     joined_reads(q);
     dependent_reads(q);
     structured_fields(q);
@@ -720,25 +744,8 @@ pub(super) fn half(q: &Queue, tex: &Resource) {
     let view = desc(&[10, 4, 0x1688, 0, 0, 1]);
     for dense in [false, true] {
         if dense {
-            // Unmanaged entries follow the original image behind the
-            // directory tag. Fill every reachable range, including entries
-            // which no invocation in this particular draw selects.
-            f.heap = DescriptorHeap::new(
-                heap_kind::CBV_SRV_UAV,
-                (TILE + 65) as u32,
-                true,
-                "dense draw",
-            )
-            .unwrap();
-            let raw = desc(&[39, 1, 0x1688, 0, 0, 0, 2, 0, 1]);
-            let job = views::srv_entry(Some(&f.jobs), Some(&raw)).unwrap();
-            let stream = views::srv_entry(Some(&f.streams[0]), Some(&raw)).unwrap();
             let tile = views::srv_entry(Some(tex), Some(&view)).unwrap();
-            put(&f.heap, 0, job);
-            for i in 0..65 {
-                put(&f.heap, RAW + i, stream);
-                put(&f.heap, TILE + i, tile);
-            }
+            f.dense(tile);
             let l = f.direct(false, 4, WORDS);
             put(&f.heap, TILE + 1, [0; 24]);
             rejected(q, &l, "unproven null in checked SRV range");
@@ -961,6 +968,70 @@ fn joined_reads(q: &Queue) {
                 Some("texture SRV t33"),
             );
         }
+    }
+}
+
+fn rebased_reads(q: &Queue) {
+    let mut f = Draw::with(q, VS, REBASED);
+    f.sampler();
+    for i in [12, 13, 44] {
+        f.write(TILE + i, Some(&f.a), mip(1));
+    }
+    for i in [32, 45] {
+        f.write(TILE + i, Some(&f.b), mip(1));
+    }
+    let jobs = [7, 8];
+    for mesh in [false, true] {
+        // The second read hits t63 and a written null at the upper bound.
+        f.submit(q, f.direct(mesh, 4, [0, 0, 32, 0]), jobs, None, None);
+        let a = [11., 22., 44., 0.];
+        let b = [33., 22., 0., 1.];
+        f.expect([a, b, a, b]);
+        // The checked t13 interval crosses its first page at t44/t45.
+        f.submit(q, f.direct(mesh, 4, [0, 13, 0, 0]), jobs, None, None);
+        let a = [11., 22., 22., 0.];
+        let b = [33., 22., 44., 1.];
+        f.expect([a, b, a, b]);
+        // t12 is backed by a real texture below the declared range.
+        // t33 is missing, t65 is one past the end. A wrapping lower
+        // bound must not turn into a page read or a successful null.
+        for (bias, mode, reason) in [
+            (u32::MAX - 18, 0, "texture SRV t12 space 1, outside"),
+            (0, 1, "texture SRV t33 space 1, table slot 34"),
+            (0, 33, "texture SRV t65 space 1, outside"),
+            (
+                u32::MAX - 31,
+                0,
+                "outside the checked range starting at t13",
+            ),
+        ] {
+            f.submit(
+                q,
+                f.direct(mesh, 4, [0, bias, mode, 0]),
+                jobs,
+                None,
+                Some(reason),
+            );
+        }
+    }
+
+    // A fully admitted, unmanaged table uses the original slot index.
+    // t13 is table slot 14, independent of sparse page ordinals.
+    let a = views::srv_entry(Some(&f.a), Some(&mip(1))).unwrap();
+    let second = views::srv_entry(Some(&f.b), Some(&mip(1))).unwrap();
+    f.dense(a);
+    put(&f.heap, TILE + 32, second);
+    put(&f.heap, TILE + 63, second);
+    for mesh in [false, true] {
+        let list = f.direct(mesh, 4, [0, 0, 32, 0]);
+        f.submit(q, list, [7, 7], None, None);
+        let a = [11., 22., 44., 0.];
+        let b = [33., 22., 22., 1.];
+        f.expect([a, b, a, b]);
+        let list = f.direct(mesh, 4, [0, 0, 32, 0]);
+        put(&f.heap, TILE + 32, [0; 24]);
+        rejected(q, &list, "unproven null in checked SRV range");
+        put(&f.heap, TILE + 32, second);
     }
 }
 
