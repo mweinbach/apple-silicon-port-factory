@@ -17,6 +17,8 @@ use std::fmt::Write;
 
 mod explicit;
 mod load_groups;
+mod sample_guards;
+pub(super) use sample_guards::SampleGuards;
 pub(super) use load_groups::LoadGroups;
 mod gather;
 mod lod;
@@ -492,25 +494,34 @@ fn emit_slot(
     } else {
         writeln!(s, "    constant auto& t = {slot};").unwrap();
     }
-    if let Some(id) = i.result {
-        writeln!(
-            s,
-            "    v{id} = {}(0);",
-            if op == 72 { "uint4" } else { vector }
-        )
-        .unwrap();
+    let shared_guard = plan.sample_guards.contains(i);
+    if shared_guard {
+        if !matches!(op, 62 | 63) || r.mip_guard.is_some() || vector != "float4" {
+            return Err(invalid("unexpected shared null check"));
+        }
+    } else {
+        if let Some(id) = i.result {
+            writeln!(
+                s,
+                "    v{id} = {}(0);",
+                if op == 72 { "uint4" } else { vector }
+            )
+            .unwrap();
+        }
+        writeln!(s, "    if (!is_null_texture(t.tex)) {{").unwrap();
     }
-    writeln!(s, "    if (!is_null_texture(t.tex)) {{").unwrap();
     match op {
         63..=65 => explicit::emit(s, ir, plan, i, op)?,
         73 => gather::emit(s, ir, plan, i, dim, vector)?,
         60..=62 => {
-            writeln!(
-                s,
-                "      constant auto& smp = {};",
-                sampler(plan, resource(1))?
-            )
-            .unwrap();
+            if !shared_guard {
+                writeln!(
+                    s,
+                    "      constant auto& smp = {};",
+                    sampler(plan, resource(1))?
+                )
+                .unwrap();
+            }
             if op == 62 {
                 let mut level = format!("{} + pf_bias", v(9)?);
                 if r.mip_guard.is_some() {
@@ -590,6 +601,9 @@ fn emit_slot(
         }
         _ => return Err(invalid("unknown texture emission")),
     }
-    s.push_str("    }\n  }\n");
+    if !shared_guard {
+        s.push_str("    }\n");
+    }
+    s.push_str("  }\n");
     Ok(())
 }

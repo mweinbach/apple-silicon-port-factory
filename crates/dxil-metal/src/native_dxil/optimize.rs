@@ -41,6 +41,8 @@ pub struct Passes {
     pub primary_mip: bool,
     /// Inline a proven endpoint fetch for shared explicit levels.
     pub level_endpoints: bool,
+    /// Check the texture and select a fixed sampler in a shared filter.
+    pub shared_sample_guards: bool,
     /// Outline the full sampling operation for repeated explicit 2D gradients.
     pub share_gradients: bool,
     /// Keep short lines inline in a shared 2D gradient, outline the general loop.
@@ -120,6 +122,7 @@ impl Passes {
         share_levels: false,
         primary_mip: false,
         level_endpoints: false,
+        shared_sample_guards: false,
         share_gradients: false,
         short_gradient_lines: false,
         coordinate_casts: false,
@@ -172,6 +175,7 @@ impl Default for Passes {
             share_levels: cfg!(feature = "experimental-shared-levels"),
             primary_mip: cfg!(feature = "experimental-primary-mip"),
             level_endpoints: cfg!(feature = "experimental-level-endpoints"),
+            shared_sample_guards: cfg!(feature = "experimental-shared-sample-guards"),
             share_gradients: cfg!(feature = "experimental-shared-gradients"),
             short_gradient_lines: cfg!(feature = "experimental-short-gradient-lines"),
             coordinate_casts: cfg!(feature = "experimental-coordinate-casts"),

@@ -112,6 +112,9 @@ fn main() {
     if cfg!(feature = "experimental-shared-texture-base") {
         key.bytes(b"experimental-shared-texture-base");
     }
+    if cfg!(feature = "experimental-shared-sample-guards") {
+        key.bytes(b"experimental-shared-sample-guards");
+    }
     if cfg!(feature = "experimental-level-endpoints") {
         key.bytes(b"experimental-level-endpoints");
     }

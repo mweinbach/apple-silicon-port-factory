@@ -583,6 +583,9 @@ fn plan_emission(
             }
         }
     }
+    if stage == ShaderStage::Fragment && ordinary_draw && passes.shared_sample_guards {
+        plan.sample_guards = texture::SampleGuards::derive(ir, plan, optimizations);
+    }
     if stage == ShaderStage::Fragment && ordinary_draw && passes.repeat_levels {
         plan.level_runs = indexed::draw::LevelRuns::derive(ir, plan, optimizations);
     }

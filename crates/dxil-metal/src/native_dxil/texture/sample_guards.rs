@@ -1,0 +1,126 @@
+//! Move a texture null check into a shared explicit 2D filter. The
+//! sampler is addressed only on the non-null side. Keep dynamic,
+//! excluded, heap and ordered sampler operands in the original caller.
+use super::{invalid, Binding, Inst, Kind, Plan, Result, Shader};
+use crate::native_dxil::{ir::Id, Optimization};
+use std::{collections::BTreeMap, fmt::Write};
+
+#[derive(Default)]
+pub(in crate::native_dxil) struct SampleGuards {
+    pub(super) gradient_table: Option<u32>,
+    pub(super) level_table: Option<u32>,
+    slots: BTreeMap<Id, u32>,
+}
+
+fn table_slot(plan: &Plan, i: &Inst) -> Option<(u32, u32)> {
+    let r = &plan.access[*plan.handles.get(i.args.get(1)?)?];
+    if r.kind != Kind::Sampler
+        || r.index_value.is_some()
+        || r.inactive.is_some()
+        || r.comparison
+        || plan.ordered.typed(r)
+    {
+        return None;
+    }
+    let (Binding::Table { offset, index } | Binding::StaticSampler { offset, index }) = r.binding
+    else {
+        return None;
+    };
+    (offset % 4 == 0).then_some((offset / 4, index))
+}
+
+impl SampleGuards {
+    pub(in crate::native_dxil) fn derive(
+        ir: &Shader,
+        plan: &Plan,
+        changes: &mut Vec<Optimization>,
+    ) -> Self {
+        let mut out = Self::default();
+        for (gradient, group) in [(true, &plan.shared_gradients), (false, &plan.shared_levels)] {
+            // The endpoint wrapper is inline. Moving its guard there
+            // would no longer combine the checks into a shared body.
+            if group.is_empty() || (!gradient && plan.level_endpoints) {
+                continue;
+            }
+            let mut table = None;
+            let mut rows = Vec::new();
+            for i in ir.blocks.iter().flat_map(|b| &b.code) {
+                let Some(id) = i.result.filter(|id| group.contains(id)) else {
+                    continue;
+                };
+                let Some((offset, index)) = table_slot(plan, i) else {
+                    break;
+                };
+                if *table.get_or_insert(offset) != offset {
+                    break;
+                }
+                rows.push((i, id, index));
+            }
+            // All callers of one helper must use the same convention.
+            if rows.len() != group.len() {
+                continue;
+            }
+            if gradient {
+                out.gradient_table = table;
+            } else {
+                out.level_table = table;
+            }
+            for (i, id, index) in rows {
+                out.slots.insert(id, index);
+                changes.push(Optimization::inst(
+                    "shared_sample_guards",
+                    i,
+                    "check a null texture in the shared filter before loading the selected sampler",
+                ));
+            }
+        }
+        out
+    }
+
+    pub(super) fn contains(&self, i: &Inst) -> bool {
+        i.result.is_some_and(|id| self.slots.contains_key(&id))
+    }
+
+    pub(super) fn arguments(&self, plan: &Plan, i: &Inst, gradient: bool) -> Result<String> {
+        let table = if gradient {
+            self.gradient_table
+        } else {
+            self.level_table
+        };
+        let slot = i.result.and_then(|id| self.slots.get(&id)).copied();
+        match (table, slot) {
+            (None, None) => Ok("smp".into()),
+            (Some(base), Some(index)) if table_slot(plan, i) == Some((base, index)) => {
+                Ok(format!("root, {index}u"))
+            }
+            _ => Err(invalid("inconsistent shared sampler selection")),
+        }
+    }
+}
+
+/// Keep the literal root offset. Different fixed indices may select
+/// different samplers, including after the command list was recorded.
+pub(super) fn header(s: &mut String, name: &str, table: Option<u32>, params: &str) {
+    let argument = if table.is_some() {
+        "constant uint* root, uint pf_slot"
+    } else {
+        "constant PFSampler& smp"
+    };
+    writeln!(
+        s,
+        "
+static __attribute__((noinline)) float4 {name}(
+    constant PFTexture<texture2d<float, access::sample>>& t,
+    {argument}, float2 pf_pos, {params}) {{"
+    )
+    .unwrap();
+    if let Some(base) = table {
+        writeln!(s, "  if (is_null_texture(t.tex)) return float4(0);").unwrap();
+        writeln!(
+            s,
+            "  constant auto& smp = reinterpret_cast<constant PFTable<PFSampler>*>(root + {base})->slots[pf_slot];"
+        )
+        .unwrap();
+    }
+    s.push_str("  float4 pf_out;\n");
+}

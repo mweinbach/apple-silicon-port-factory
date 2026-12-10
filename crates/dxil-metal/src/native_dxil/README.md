@@ -278,6 +278,16 @@ merges on the [checked conversion](https://learn.microsoft.com/en-us/windows/win
 path. It never changes an address calculation's texture or residency
 checks.
 
+With `experimental-shared-sample-guards`, compatible explicit
+2D filters share the texture null test. All callers of a helper must
+address fixed sampler slots in one root table. The caller still checks
+the texture register and sparse directory. The helper returns zero for
+a null texture before addressing the selected sampler or calling any
+texture member. The sampler state and bias remain dynamic. A variable
+slot, mixed table, excluded binding or ordered access preserves the
+per-site check for the whole group. The inline endpoint wrapper keeps
+its own caller guards.
+
 With `experimental-level-endpoints`, an ordinary 2D SampleLevel can
 take a direct first or last mip fetch when the biased request and both
 the view and sampler allow that endpoint. The shared helper handles

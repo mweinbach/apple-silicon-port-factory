@@ -1132,6 +1132,7 @@ fn share_explicit_levels_only_after_matching_the_filter_and_offset() {
                     share_filters,
                     share_levels,
                     level_endpoints: false,
+                    shared_sample_guards: false,
                     primary_mip: false,
                     ..base
                 },
@@ -1195,6 +1196,73 @@ fn share_explicit_levels_only_after_matching_the_filter_and_offset() {
 }
 
 #[test]
+fn shared_guards_test_the_texture_before_addressing_the_sampler() {
+    for slot in [0, 7] {
+        let mut desc = layout().desc().clone();
+        desc.parameters[4].kind = Param::DescriptorTable(vec![range(Class::Sampler, 0, 1, slot)]);
+        let rs = RootSignature::new_deferred(desc);
+        let opts = CompileOptions::default();
+        let lower = |code: &[u8], shared_sample_guards, level_endpoints| {
+            translate_with_passes(
+                &CompileRequest::new(code, Some(&rs), &opts),
+                Passes {
+                    share_gradients: true,
+                    share_filters: true,
+                    share_levels: true,
+                    shared_sample_guards,
+                    level_endpoints,
+                    ..Passes::default()
+                },
+            )
+            .unwrap()
+        };
+        for code in [MS, VS, PS, FILTERED, REPEATED] {
+            assert_eq!(lower(code, false, false), lower(code, true, false));
+        }
+        assert_eq!(lower(LEVELS, false, true), lower(LEVELS, true, true));
+        for (code, helper) in [(GRADIENTS, "pf_grad_plane"), (LEVELS, "pf_shared_level")] {
+            let a = lower(code, false, false);
+            let mut b = lower(code, true, false);
+            let needle = format!("float4 {helper}(");
+            let body = b
+                .msl
+                .split_once(&needle)
+                .unwrap()
+                .1
+                .split_once("\n}")
+                .unwrap()
+                .0;
+            let check = body
+                .find("if (is_null_texture(t.tex)) return float4(0);")
+                .unwrap();
+            let fetch = body.find("->slots[pf_slot];").unwrap();
+            assert!(check < fetch && fetch < body.find("smp.meta").unwrap());
+            assert!(check < body.find("t.tex.sample(").unwrap());
+            let calls = format!("= {helper}(t, root, {slot}u,");
+            assert_eq!(b.msl.matches(&calls).count(), 4);
+            assert_eq!(
+                a.msl.matches("is_null_texture(t.tex)").count(),
+                b.msl.matches("is_null_texture(t.tex)").count() + 3
+            );
+            assert_eq!(
+                a.msl.matches("pf_indexed_fault(").count(),
+                b.msl.matches("pf_indexed_fault(").count()
+            );
+            if code == LEVELS {
+                // The offset sample stays in the caller.
+                assert_eq!(b.msl.matches("if (!is_null_texture(t.tex))").count(), 1);
+                assert!(b.msl.contains(&format!("->slots[{slot}u];")));
+            }
+            let n = b.optimizations.len();
+            b.optimizations.retain(|o| o.pass != "shared_sample_guards");
+            assert_eq!(n - b.optimizations.len(), 4);
+            b.msl.clone_from(&a.msl);
+            assert_eq!(a, b);
+        }
+    }
+}
+
+#[test]
 fn level_endpoints_keep_one_bias_and_the_general_filter() {
     let rs = layout();
     let opts = CompileOptions::default();
@@ -1206,6 +1274,7 @@ fn level_endpoints_keep_one_bias_and_the_general_filter() {
                     share_filters: true,
                     share_levels,
                     level_endpoints,
+                    shared_sample_guards: false,
                     ..base
                 },
             )
@@ -1384,6 +1453,7 @@ fn outline_only_repeated_explicit_gradients_after_the_texture_guard() {
                     Passes {
                         share_gradients,
                         share_filters,
+                        shared_sample_guards: false,
                         primary_mip: false,
                         ..passes
                     },
@@ -1589,6 +1659,7 @@ fn short_lines_preserve_the_packed_and_multi_tap_fallbacks() {
                 Passes {
                     share_gradients,
                     short_gradient_lines,
+                    shared_sample_guards: false,
                     ..passes
                 },
             )

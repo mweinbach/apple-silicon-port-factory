@@ -165,13 +165,11 @@ pub(in crate::native_dxil) fn shared_gradients(
     if plan.short_gradient_lines {
         gradient_fallbacks(s)?;
     }
-    s.push_str(
-        "
-static __attribute__((noinline)) float4 pf_grad_plane(
-    constant PFTexture<texture2d<float, access::sample>>& t,
-    constant PFSampler& smp, float2 pf_pos, float2 pf_dx, float2 pf_dy) {
-  float4 pf_out;
-",
+    super::sample_guards::header(
+        s,
+        "pf_grad_plane",
+        plan.sample_guards.gradient_table,
+        "float2 pf_dx, float2 pf_dy",
     );
     lower(
         s,
@@ -251,13 +249,11 @@ static __attribute__((noinline)) float4 pf_level_slow(
         );
         "pf_requested"
     } else {
-        s.push_str(
-            "
-static __attribute__((noinline)) float4 pf_shared_level(
-    constant PFTexture<texture2d<float, access::sample>>& t,
-    constant PFSampler& smp, float2 pf_pos, float pf_level) {
-  float4 pf_out;
-",
+        super::sample_guards::header(
+            s,
+            "pf_shared_level",
+            plan.sample_guards.level_table,
+            "float pf_level",
         );
         "pf_level + pf_bias"
     };
@@ -375,9 +371,10 @@ pub(super) fn emit(
         }
         let r = &plan.access[plan.handles[&i.args[0]]];
         let spatial = shape(r.kind)?.sample_spatial(ir, &i.args[2..6])?;
+        let sampler = plan.sample_guards.arguments(plan, i, true)?;
         writeln!(
             output,
-            "      v{id} = pf_grad_plane(t, smp, {spatial}, {dx}, {dy});"
+            "      v{id} = pf_grad_plane(t, {sampler}, {spatial}, {dx}, {dy});"
         )
         .unwrap();
         return Ok(());
@@ -393,9 +390,10 @@ pub(super) fn emit(
         let r = &plan.access[plan.handles[&i.args[0]]];
         let spatial = shape(r.kind)?.sample_spatial(ir, &i.args[2..6])?;
         let lod = value(ir, i.args[9])?;
+        let sampler = plan.sample_guards.arguments(plan, i, false)?;
         writeln!(
             output,
-            "      v{id} = pf_shared_level(t, smp, {spatial}, {lod});"
+            "      v{id} = pf_shared_level(t, {sampler}, {spatial}, {lod});"
         )
         .unwrap();
         return Ok(());

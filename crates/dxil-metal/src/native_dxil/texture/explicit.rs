@@ -171,7 +171,9 @@ pub(super) fn emit(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst, op: u32) 
     let v = |j: usize| value(ir, a[j]);
     let r = &plan.access[plan.handles[&a[0]]];
     let smp = &plan.access[plan.handles[&a[1]]];
-    writeln!(s, "      constant auto& smp = {};", sampler(plan, smp)?).unwrap();
+    if !plan.sample_guards.contains(i) {
+        writeln!(s, "      constant auto& smp = {};", sampler(plan, smp)?).unwrap();
+    }
     let dim = shape(r.kind)?;
     if matches!(op, 64 | 65) {
         let operation = if op == 64 {
