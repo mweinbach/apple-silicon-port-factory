@@ -82,6 +82,8 @@ pub struct Passes {
     pub coordinate_fractions: bool,
     /// Read immutable fragment root constants through checked constant pointers.
     pub constant_cbv: bool,
+    /// Retain repeated components of a static entry CBV load.
+    pub entry_words: bool,
     /// Predicate immutable raw and structured SRV reads in the constant address space.
     pub constant_srvs: bool,
     /// Select the immutable record base once for repeated pixel texture lookups.
@@ -183,6 +185,7 @@ impl Passes {
         coordinate_casts: false,
         coordinate_fractions: false,
         constant_cbv: false,
+        entry_words: false,
         constant_srvs: false,
         share_texture_base: false,
         predicated_pages: false,
@@ -255,6 +258,7 @@ impl Default for Passes {
             coordinate_casts: cfg!(feature = "experimental-coordinate-casts"),
             coordinate_fractions: cfg!(feature = "experimental-coordinate-fractions"),
             constant_cbv: cfg!(feature = "experimental-constant-cbv"),
+            entry_words: cfg!(feature = "experimental-entry-words"),
             constant_srvs: cfg!(feature = "experimental-constant-srvs"),
             share_texture_base: cfg!(feature = "experimental-shared-texture-base"),
             predicated_pages: cfg!(feature = "experimental-predicated-pages"),

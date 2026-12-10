@@ -9,6 +9,7 @@ use super::{
 use std::fmt::Write;
 
 mod constant_srv;
+mod entry_words;
 mod fixed_level;
 mod flow;
 mod gradients;
@@ -17,6 +18,7 @@ mod record_reads;
 mod sample_join;
 mod sample_run;
 pub(super) use constant_srv::ConstantSrvs;
+pub(super) use entry_words::EntryWords;
 pub(super) use flow::{FragmentTail, QuadReadLoops};
 pub(super) use null_regions::NullRegions;
 pub(super) use record_reads::RecordReads;
@@ -357,6 +359,7 @@ pub(super) fn body_with(
     super::texture::gather_declarations(s, ir, plan);
     ir.sample_joins.declarations(s);
     plan.sample_guards.declare_footprints(s, ir, plan)?;
+    plan.entry_words.verify(ir, plan)?;
     let mut blocks = Vec::new();
     let mut split = None;
     for (n, b) in ir.blocks.iter().enumerate() {
@@ -877,6 +880,19 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
         } => {
             let r = resource(0);
             writeln!(s, "  {{ // {} buffer", i.loc).unwrap();
+            if let Some((id, first)) = i
+                .result
+                .and_then(|id| plan.entry_words.source(id).map(|first| (id, first)))
+            {
+                let mask = plan.load_lanes[&id];
+                for lane in 0..4 {
+                    if mask & (1 << lane) != 0 {
+                        writeln!(s, "    v{id}[{lane}] = v{first}[{lane}];").unwrap();
+                    }
+                }
+                s.push_str("  }\n");
+                return Ok(());
+            }
             let constant_cbv = i.result.is_some_and(|id| plan.constant_cbv.contains(&id));
             let constant_srv = i.result.is_some_and(|id| plan.constant_srvs.contains(id));
             if constant_cbv {
@@ -909,6 +925,7 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
                     .load_lanes
                     .get(&id)
                     .ok_or_else(|| invalid("missing verified load lanes"))?;
+                let mask = plan.entry_words.mask(id, mask);
                 for j in 0..4 {
                     if mask & (1 << j) != 0 {
                         let component =

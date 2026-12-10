@@ -559,6 +559,9 @@ fn plan_emission(
     }
     if stage == ShaderStage::Fragment && ordinary_draw && passes.constant_cbv {
         optimize::constant_cbv(ir, plan, optimizations);
+        if passes.entry_words {
+            plan.entry_words = emit::EntryWords::derive(ir, plan, optimizations);
+        }
     }
     if stage == ShaderStage::Fragment
         && ordinary_draw
