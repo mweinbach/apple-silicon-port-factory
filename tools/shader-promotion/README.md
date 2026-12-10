@@ -109,6 +109,35 @@ Keep the original bytecode, library hashes, compilation settings and
 descriptor layout alongside it. This diagnostic cannot verify their
 identity, count executed instructions or qualify a performance change.
 
+## Measure device code for the same pipeline
+
+To check whether a smaller AIR entry survived pipeline creation, capture
+one pipeline per Metal 4 archive on the target device using
+`MTL4PipelineDataSetSerializer` with `CaptureBinaries`. Record the recipe,
+stage digests, descriptors, device, OS and compiler identity. Verify that
+each archive reloads with that descriptor and that the resulting pipeline
+is the one used for the readback. Keep these device archives local and
+separate from portable libraries.
+
+```sh
+python3 tools/shader-promotion/metal_text.py \
+  --stage mesh --stage fragment \
+  --archive control "$CONTROL_ARCHIVE" \
+  --archive trial "$TRIAL_ARCHIVE" > "$STUDY/device-text.json"
+```
+
+The diagnostic uses the installed `metal-lipo` and `metal-objdump` via
+`xcrun`. It expects one Apple GPU architecture and one object per requested
+stage. It rejects ambiguous sections, absent entry symbols, unsupported
+tool output and archives over 64 MiB. Compare `text_bytes` and
+`text_sha256` for each stage. Each symbol span runs to the next function
+or the end of the text section and includes any padding. An unchanged
+mesh text digest helps isolate a fragment experiment. Identical text
+alone cannot establish identical descriptor state, specialization data
+or runtime behavior. Use GPU timestamps and actual attachment comparisons
+for performance and correctness. The sizes provide no register, spill
+or dynamic instruction counts.
+
 ## Freeze a plan before timing
 
 Every document is a UTF-8 JSON object. The following shapes describe the fields.
