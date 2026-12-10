@@ -1,5 +1,46 @@
 use super::*;
 
+pub(super) const ADJACENT: &[u8] = include_bytes!("../fixtures/adjacent_tests.dxil");
+
+#[test]
+fn combine_only_pure_conditions_with_matching_exit_values() {
+    let rs = waves::two_buffers(RootDescriptorKind::Srv);
+    let opts = CompileOptions::default();
+    for base in [Passes::NONE, Passes::default()] {
+        let lower = |code: &[u8], adjacent_tests| {
+            inspect(
+                &CompileRequest::new(code, Some(&rs), &opts),
+                Passes {
+                    adjacent_tests,
+                    ..base
+                },
+            )
+            .unwrap()
+        };
+        let a = lower(ADJACENT, false);
+        let b = lower(ADJACENT, true);
+        assert_eq!(
+            b.translation
+                .optimizations
+                .iter()
+                .filter(|o| o.pass == "adjacent_tests")
+                .count(),
+            1
+        );
+        assert_eq!(a.input_ir, b.input_ir);
+        assert_eq!(a.output_ir.matches("Branch {").count(), 6);
+        assert_eq!(b.output_ir.matches("Branch {").count(), 5);
+        for op in ["Compare {", "Dx { opcode: 139,", "Dx { opcode: 140,"] {
+            let n = a.output_ir.matches(op).count();
+            assert!(n > 0);
+            assert_eq!(b.output_ir.matches(op).count(), n);
+        }
+        for code in [JOINED, ROOTS, SAT, COMPARE, PRECISE] {
+            assert_eq!(lower(code, true), lower(code, false));
+        }
+    }
+}
+
 pub(super) const JOINED: &[u8] = include_bytes!("../fixtures/joined_arithmetic.dxil");
 
 #[test]

@@ -5,6 +5,7 @@ use super::{bindings::Plan, cfg, invalid, ir::*, verify, Result};
 use crate::RootSignature;
 use std::collections::BTreeMap;
 
+mod adjacent_tests;
 mod coordinates;
 mod guarded_roots;
 mod identities;
@@ -34,6 +35,8 @@ pub struct Passes {
     pub guarded_roots: bool,
     /// Move a matching scalar operation from two arms to their join.
     pub joined_arithmetic: bool,
+    /// Combine short scalar conditions with a common exit and identical incoming values.
+    pub adjacent_tests: bool,
     /// Shorten live ranges by grouping single-entry regions at emission.
     pub group_guards: bool,
     /// Emit single-predecessor intervals on their incoming edge in a checked compute loop.
@@ -150,6 +153,7 @@ impl Passes {
         shared_pixel_outputs: false,
         guarded_roots: false,
         joined_arithmetic: false,
+        adjacent_tests: false,
         group_guards: false,
         branch_regions: false,
         quad_read_loops: false,
@@ -218,6 +222,7 @@ impl Default for Passes {
             shared_pixel_outputs: cfg!(feature = "experimental-shared-pixel-outputs"),
             guarded_roots: cfg!(feature = "experimental-guarded-roots"),
             joined_arithmetic: cfg!(feature = "experimental-joined-arithmetic"),
+            adjacent_tests: cfg!(feature = "experimental-adjacent-tests"),
             group_guards: cfg!(feature = "experimental-scope-guards"),
             branch_regions: cfg!(feature = "experimental-branch-regions"),
             quad_read_loops: cfg!(feature = "experimental-quad-read-loops"),
@@ -370,6 +375,10 @@ pub(super) fn run_with(
         if passes.joined_arithmetic && joined_arithmetic::fold(ir, &mut changes)? {
             prune(ir, &mut original, &mut changes)?;
             validate("joined_arithmetic", ir, &changes)?;
+        }
+        if passes.adjacent_tests && adjacent_tests::fold(ir, &mut changes)? {
+            prune(ir, &mut original, &mut changes)?;
+            validate("adjacent_tests", ir, &changes)?;
         }
         if passes.common_expressions {
             rewrite(ir, Rewrite::CommonExpressions, &mut changes)?;
@@ -1639,6 +1648,129 @@ mod tests {
             args: args.to_vec(),
         }
     }
+
+    fn consecutive_tests(common_on_true: bool) -> Shader {
+        let values = (0..8)
+            .map(|id| Value {
+                ty: if matches!(id, 0 | 3 | 6) { BOOL } else { FLOAT },
+                data: match id {
+                    1 | 2 => Data::Bits((id as f32).to_bits().into()),
+                    _ => Data::Result,
+                },
+            })
+            .collect();
+        let compare = |id| {
+            inst(
+                id,
+                Op::Compare {
+                    predicate: 2,
+                    flags: 0,
+                },
+                &[1, 2],
+            )
+        };
+        let branch = |cond, to| {
+            if common_on_true {
+                Exit::Branch {
+                    cond,
+                    yes: 3,
+                    no: to,
+                }
+            } else {
+                Exit::Branch {
+                    cond,
+                    yes: to,
+                    no: 3,
+                }
+            }
+        };
+        let blocks = vec![
+            Block {
+                code: vec![compare(0)],
+                exit: branch(0, 1),
+            },
+            Block {
+                code: vec![compare(3)],
+                exit: branch(3, 2),
+            },
+            Block {
+                code: vec![inst(6, Op::Phi(vec![1]), &[3])],
+                exit: Exit::Jump(3),
+            },
+            Block {
+                code: vec![
+                    inst(4, Op::Phi(vec![2, 1, 0]), &[2, 1, 1]),
+                    inst(5, Op::Phi(vec![0, 2, 1]), &[2, 1, 2]),
+                ],
+                exit: Exit::Return,
+            },
+        ];
+        Shader {
+            values,
+            blocks,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn combine_same_exit_tests_and_remap_parallel_copies() {
+        for on_true in [false, true] {
+            let mut ir = consecutive_tests(on_true);
+            verify::check(&ir, None).unwrap();
+            let mut changes = Vec::new();
+            assert!(adjacent_tests::fold(&mut ir, &mut changes).unwrap());
+            let mut original = vec![0, 1, 2, 3];
+            prune(&mut ir, &mut original, &mut changes).unwrap();
+            verify::check(&ir, None).unwrap();
+            assert_eq!(original, [0, 2, 3]);
+            let select = &ir.blocks[0].code[2];
+            assert!(matches!(select.op, Op::Select));
+            assert_eq!(select.args, if on_true { [0, 0, 3] } else { [0, 3, 0] });
+            assert!(matches!(&ir.blocks[1].code[0].op, Op::Phi(e) if e == &[0]));
+            assert_eq!(ir.blocks[1].code[0].args, [3]);
+            let phis = &ir.blocks[2].code;
+            assert!(matches!(&phis[0].op, Op::Phi(e) if e == &[1, 0]));
+            assert!(matches!(&phis[1].op, Op::Phi(e) if e == &[0, 1]));
+            assert_eq!(phis[0].args, [2, 1]);
+            assert_eq!(phis[1].args, [2, 1]);
+        }
+    }
+
+    #[test]
+    fn keep_unequal_incoming_values_and_conditional_operations() {
+        for alteration in 0..6 {
+            let mut ir = consecutive_tests(true);
+            match alteration {
+                0 => ir.blocks[3].code[1].args[2] = 1,
+                1 => ir.blocks[1]
+                    .code
+                    .insert(0, inst(7, Op::Binary { code: 4, flags: 0 }, &[1, 2])),
+                2 => ir.blocks[1].code[0].args[0] = 7,
+                3 => ir.blocks[2].exit = Exit::Jump(1),
+                4 => {
+                    ir.blocks[1].exit = Exit::Branch {
+                        cond: 3,
+                        yes: 2,
+                        no: 3,
+                    }
+                }
+                _ => {
+                    ir.blocks[1].exit = Exit::Branch {
+                        cond: 3,
+                        yes: 3,
+                        no: 0,
+                    }
+                }
+            }
+            if alteration == 2 {
+                ir.values[7].data = Data::Undef;
+            }
+            let mut changes = Vec::new();
+            assert!(!adjacent_tests::fold(&mut ir, &mut changes).unwrap());
+            assert!(changes.is_empty());
+        }
+    }
+
     fn arithmetic_pair() -> Shader {
         let values = (0..10)
             .map(|id| Value {

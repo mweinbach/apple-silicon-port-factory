@@ -202,6 +202,9 @@ fn main() {
     if cfg!(feature = "experimental-branch-regions") {
         key.bytes(b"experimental-branch-regions");
     }
+    if cfg!(feature = "experimental-adjacent-tests") {
+        key.bytes(b"experimental-adjacent-tests");
+    }
     if cfg!(feature = "experimental-joined-arithmetic") {
         key.bytes(b"experimental-joined-arithmetic");
     }

@@ -163,13 +163,7 @@ fn ordered_key(bits: u32) -> Option<u32> {
     }
 }
 
-fn compare_pairs(reference: bool) {
-    use super::super::identities::COMPARE;
-    use std::cmp::Ordering::*;
-    let g = Gpu::new();
-    let rs = super::super::waves::two_buffers(RootDescriptorKind::Srv);
-    let opts = CompileOptions::default();
-    let req = CompileRequest::new(COMPARE, Some(&rs), &opts);
+fn comparison_words() -> Vec<u32> {
     let mut words = Vec::new();
     for sign in [0, 0x8000_0000] {
         for magnitude in [
@@ -195,6 +189,36 @@ fn compare_pairs(reference: bool) {
             words.push(magnitude | sign);
         }
     }
+    words
+}
+
+fn check_words(g: &Gpu, rs: &RootSignature, k: &Kernel, data: &[u32], expected: &[u32]) {
+    let actual = super::waves::dispatch(
+        g,
+        k,
+        rs,
+        data,
+        data.len(),
+        [(data.len() / 4).try_into().unwrap(), 1, 1],
+    );
+    assert_eq!(actual.len(), expected.len());
+    for ((input, row), want) in data
+        .chunks_exact(4)
+        .zip(actual.chunks_exact(4))
+        .zip(expected.chunks_exact(4))
+    {
+        assert_eq!(row, want, "x={:08x}, y={:08x}", input[0], input[1]);
+    }
+}
+
+fn compare_pairs(reference: bool) {
+    use super::super::identities::COMPARE;
+    use std::cmp::Ordering::*;
+    let g = Gpu::new();
+    let rs = super::super::waves::two_buffers(RootDescriptorKind::Srv);
+    let opts = CompileOptions::default();
+    let req = CompileRequest::new(COMPARE, Some(&rs), &opts);
+    let words = comparison_words();
     let mut data = Vec::new();
     let mut expected = Vec::new();
     for &x in &words {
@@ -209,24 +233,7 @@ fn compare_pairs(reference: bool) {
             });
         }
     }
-    let verify = |k: &Kernel| {
-        let actual = super::waves::dispatch(
-            &g,
-            k,
-            &rs,
-            &data,
-            data.len(),
-            [(data.len() / 4).try_into().unwrap(), 1, 1],
-        );
-        assert_eq!(actual.len(), expected.len());
-        for ((input, row), want) in data
-            .chunks_exact(4)
-            .zip(actual.chunks_exact(4))
-            .zip(expected.chunks_exact(4))
-        {
-            assert_eq!(row, want, "x={:08x}, y={:08x}", input[0], input[1]);
-        }
-    };
+    let verify = |k: &Kernel| check_words(&g, &rs, k, &data, &expected);
     if reference {
         verify(&g.reference(&req));
     } else {
@@ -254,6 +261,74 @@ fn unordered_inequalities() {
 #[ignore = "requires physical Metal 4 and the reference converter"]
 fn reference_unordered_inequalities() {
     compare_pairs(true)
+}
+fn adjacent(reference: bool) {
+    use super::super::identities::ADJACENT;
+    let g = Gpu::new();
+    let rs = super::super::waves::two_buffers(RootDescriptorKind::Srv);
+    let opts = CompileOptions::default();
+    let req = CompileRequest::new(ADJACENT, Some(&rs), &opts);
+    let words = comparison_words();
+    let mut data = Vec::new();
+    let mut expected = Vec::new();
+    let zero = ordered_key(0).unwrap();
+    let one = ordered_key(1.0f32.to_bits()).unwrap();
+    for &x in &words {
+        for &y in &words {
+            let token = u32::try_from(data.len()).unwrap() | 0x1400_0000;
+            data.extend([x, y, token, !token]);
+            let x = ordered_key(x);
+            let y = ordered_key(y);
+            let positive = |v: Option<u32>| v.is_some_and(|k| k > zero);
+            let below = |v: Option<u32>| v.is_some_and(|k| k < one);
+            let outside = |v: Option<u32>| v.is_some_and(|k| k < zero || k >= one);
+            let unwritten = 0xcdcd_cdcd;
+            expected.extend([
+                if outside(x) || outside(y) {
+                    unwritten
+                } else {
+                    token
+                },
+                if !positive(x) {
+                    1
+                } else if !positive(y) {
+                    2
+                } else {
+                    !token
+                },
+                if below(x) { 3 } else { unwritten },
+                if below(x) && below(y) { 4 } else { unwritten },
+            ]);
+        }
+    }
+    let verify = |k: &Kernel| check_words(&g, &rs, k, &data, &expected);
+    if reference {
+        verify(&g.reference(&req));
+    } else {
+        for adjacent_tests in [false, true] {
+            let t = translate_with_passes(
+                &req,
+                Passes {
+                    adjacent_tests,
+                    ..Passes::default()
+                },
+            )
+            .unwrap();
+            verify(&g.native(&t));
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires physical Metal 4 and the Metal compiler"]
+fn consecutive_scalar_conditions() {
+    adjacent(false)
+}
+
+#[test]
+#[ignore = "requires physical Metal 4 and the reference converter"]
+fn reference_consecutive_scalar_conditions() {
+    adjacent(true)
 }
 
 fn run(reference: bool) {
