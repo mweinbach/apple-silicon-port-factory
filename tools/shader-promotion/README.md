@@ -83,6 +83,32 @@ Use the trial only in the isolated B process. Unfiltered `prefer-native` can
 change more recipes and cannot serve as B. Rebuild and start a new study if
 a producer, layout, target or decision changes.
 
+## Inspect static branch counts
+
+Use `branch_sites.py` to find repeated work before scheduling a timing run.
+Save the single-module listings from the original DXIL and the two linked
+libraries for one recipe. Use the entry name from each listing.
+
+```sh
+dxc -dumpbin "$PS_DXIL" > "$STUDY/guest.ll"
+xcrun metal-objdump --metallib --disassemble "$CONTROL_LIB" > "$STUDY/control.ll"
+xcrun metal-objdump --metallib --disassemble "$TRIAL_LIB" > "$STUDY/trial.ll"
+python3 tools/shader-promotion/branch_sites.py \
+  --stage guest "$GUEST_ENTRY" "$STUDY/guest.ll" \
+  --stage control "$CONTROL_ENTRY" "$STUDY/control.ll" \
+  --stage trial "$TRIAL_ENTRY" "$STUDY/trial.ll" > "$STUDY/sites.json"
+```
+
+The JSON separates conditional and unconditional LLVM `br` instructions
+and counts `switch` separately. Compare `entry` with `module`, which
+includes all helper bodies once, even when called more than once or only
+on a rare path. A smaller entry can hide costly calls. The texture counts
+identify named read and sample intrinsics, including mutually exclusive
+paths. The listing hash covers the decompressed text, including headers.
+Keep the original bytecode, library hashes, compilation settings and
+descriptor layout alongside it. This diagnostic cannot verify their
+identity, count executed instructions or qualify a performance change.
+
 ## Freeze a plan before timing
 
 Every document is a UTF-8 JSON object. The following shapes describe the fields.
