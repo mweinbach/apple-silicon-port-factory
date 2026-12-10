@@ -1,6 +1,80 @@
 use super::super::identities::{PRECISE, SAT};
 use super::*;
 
+fn roots(reference: bool) {
+    use super::super::identities::ROOTS;
+    let g = Gpu::new();
+    let rs = super::super::waves::two_buffers(RootDescriptorKind::Srv);
+    let opts = CompileOptions::default();
+    let req = CompileRequest::new(ROOTS, Some(&rs), &opts);
+    // Even exponents give exact roots. Compute their bit patterns without
+    // calling a second floating-point sqrt. Comparisons flush subnormals.
+    let mut cases = Vec::new();
+    for e in (1u32..=253).step_by(2) {
+        let x = e << 23;
+        cases.push((x, Some(((e + 127) / 2) << 23)));
+        cases.push((x | 0x8000_0000, None));
+    }
+    for bits in [0, 1, 0x007f_ffff, 0x7f80_0001, 0x7fc1_2345, 0x7fff_ffff] {
+        cases.extend([(bits, None), (bits | 0x8000_0000, None)]);
+    }
+    cases.extend([(0x7f80_0000, Some(0x7f80_0000)), (0xff80_0000, None)]);
+    for r in 1u32..=256 {
+        cases.push((((r * r) as f32).to_bits(), Some((r as f32).to_bits())));
+    }
+    let mut data = Vec::new();
+    let mut expected = Vec::new();
+    for n in 0..cases.len() {
+        // The third bypass is -0. The fourth must leave memory untouched.
+        for (j, fallback) in [0, 0, 0x8000_0000, 0xcdcd_cdcd].into_iter().enumerate() {
+            let (input, result) = cases[(n + 37 * j) % cases.len()];
+            data.push(input);
+            expected.push(result.unwrap_or(fallback));
+        }
+    }
+    let verify = |k: &Kernel| {
+        let actual = super::waves::dispatch(
+            &g,
+            k,
+            &rs,
+            &data,
+            data.len(),
+            [cases.len().try_into().unwrap(), 1, 1],
+        );
+        assert_eq!(actual.len(), expected.len());
+        for (i, (&got, &want)) in actual.iter().zip(&expected).enumerate() {
+            assert_eq!(got, want, "component {} input {:08x}", i % 4, data[i]);
+        }
+    };
+    if reference {
+        verify(&g.reference(&req));
+    } else {
+        for guarded_roots in [false, true] {
+            let t = translate_with_passes(
+                &req,
+                Passes {
+                    guarded_roots,
+                    ..Passes::default()
+                },
+            )
+            .unwrap();
+            verify(&g.native(&t));
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires physical Metal 4 and the Metal compiler"]
+fn guarded_square_roots() {
+    roots(false)
+}
+
+#[test]
+#[ignore = "requires physical Metal 4 and the reference converter"]
+fn reference_guarded_square_roots() {
+    roots(true)
+}
+
 // Compare encodings directly so host floating-point modes cannot change
 // the answer. A NaN has no ordered key. Both signs of zero and inputs
 // flushed to zero by the D3D comparison have one key.

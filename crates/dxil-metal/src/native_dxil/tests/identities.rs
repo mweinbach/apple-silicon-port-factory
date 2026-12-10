@@ -1,5 +1,48 @@
 use super::*;
 
+pub(super) const ROOTS: &[u8] = include_bytes!("../fixtures/guarded_roots.dxil");
+
+#[test]
+fn predicate_only_single_square_roots_with_a_positive_zero_bypass() {
+    let rs = waves::two_buffers(RootDescriptorKind::Srv);
+    let opts = CompileOptions::default();
+    for base in [Passes::NONE, Passes::default()] {
+        let lower = |code: &[u8], guarded_roots| {
+            translate_with_passes(
+                &CompileRequest::new(code, Some(&rs), &opts),
+                Passes {
+                    guarded_roots,
+                    ..base
+                },
+            )
+            .unwrap()
+        };
+        let a = lower(ROOTS, false);
+        let b = lower(ROOTS, true);
+        let count = |s: &str| s.matches("precise::sqrt(").count();
+        assert_eq!(count(&a.msl), 4);
+        assert_eq!(count(&b.msl), 4);
+        assert_eq!(
+            b.optimizations
+                .iter()
+                .filter(|o| o.pass == "guarded_roots")
+                .count(),
+            2
+        );
+        assert_eq!(
+            b.msl
+                .lines()
+                .filter(|s| s.contains(" ? ") && s.contains("as_type<float>(0x00000000u)"))
+                .count(),
+            2
+        );
+        assert!(b.msl.contains("as_type<float>(0x80000000u)"));
+        for code in [COMPARE, SAT, PRECISE, CLAMPS] {
+            assert_eq!(lower(code, true), lower(code, false));
+        }
+    }
+}
+
 pub(super) const COMPARE: &[u8] = include_bytes!("../fixtures/compare_order.dxil");
 
 #[test]

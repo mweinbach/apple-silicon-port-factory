@@ -6,6 +6,7 @@ use crate::RootSignature;
 use std::collections::BTreeMap;
 
 mod coordinates;
+mod guarded_roots;
 mod identities;
 mod pixel_outputs;
 pub(super) use coordinates::{derive as coordinate_bounds, CoordinateCast};
@@ -28,6 +29,8 @@ pub struct Passes {
     pub prune_control_flow: bool,
     /// Compute equivalent terminal pixel arms once, selecting only differing stores.
     pub shared_pixel_outputs: bool,
+    /// Move a positive-zero bypass before a scalar square root.
+    pub guarded_roots: bool,
     /// Shorten live ranges by grouping single-entry regions at emission.
     pub group_guards: bool,
     /// Emit single-predecessor intervals on their incoming edge in a checked compute loop.
@@ -138,6 +141,7 @@ impl Passes {
         half_widen: false,
         prune_control_flow: false,
         shared_pixel_outputs: false,
+        guarded_roots: false,
         group_guards: false,
         branch_regions: false,
         quad_read_loops: false,
@@ -202,6 +206,7 @@ impl Default for Passes {
             half_widen: cfg!(feature = "experimental-half-widen"),
             prune_control_flow: true,
             shared_pixel_outputs: cfg!(feature = "experimental-shared-pixel-outputs"),
+            guarded_roots: cfg!(feature = "experimental-guarded-roots"),
             group_guards: cfg!(feature = "experimental-scope-guards"),
             branch_regions: cfg!(feature = "experimental-branch-regions"),
             quad_read_loops: cfg!(feature = "experimental-quad-read-loops"),
@@ -344,6 +349,10 @@ pub(super) fn run_with(
         if passes.shared_pixel_outputs && pixel_outputs::merge(ir, &original, &mut changes)? {
             prune(ir, &mut original, &mut changes)?;
             validate("shared_pixel_outputs", ir, &changes)?;
+        }
+        if passes.guarded_roots && guarded_roots::fold(ir, &mut changes)? {
+            prune(ir, &mut original, &mut changes)?;
+            validate("guarded_roots", ir, &changes)?;
         }
         if passes.common_expressions {
             rewrite(ir, Rewrite::CommonExpressions, &mut changes)?;

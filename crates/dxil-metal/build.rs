@@ -196,6 +196,9 @@ fn main() {
     if cfg!(feature = "experimental-branch-regions") {
         key.bytes(b"experimental-branch-regions");
     }
+    if cfg!(feature = "experimental-guarded-roots") {
+        key.bytes(b"experimental-guarded-roots");
+    }
     if cfg!(feature = "experimental-complement-comparisons") {
         key.bytes(b"experimental-complement-comparisons");
     }
