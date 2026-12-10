@@ -357,6 +357,60 @@ the number of calls to one per invocation. The
 and checks the returned words, null behavior and rejection of an invalid
 view minimum.
 
+### Combining the fragment passes
+
+Each feature below is off by default. Build the producer and playback
+tools together, identify the
+[actual linked compiler](../../../../tools/shader-promotion/COMPILER_BUILD.md),
+and prepare a new cache for the exact feature set. A smaller entry can
+still cost more on the GPU. See the
+[measurements and controls](../../../../docs/FRAGMENT_PERFORMANCE.md).
+
+* `experimental-distinct-mips` uses an existing checked mip count
+  and a comparison between two unsigned levels capped by that count.
+  A null view cannot take the unequal edge when both levels become
+  zero. Keep the guard for a different view, an ambiguous predecessor
+  or a cap that could wrap.
+* `experimental-fragment-joins` removes a block predicate only when
+  every scheduled path must reach that block. The check accounts for
+  loop exits and lanes parked at a return. It does not remove a
+  descriptor check or change the derivative schedule.
+* `experimental-shared-pixel-outputs` matches equivalent terminal
+  blocks in lockstep. Select the differing operands of matching color
+  operations. Require identical operation flags, control flow,
+  dependencies and output order, then revalidate the graph. A kill
+  or an unrecognized effect prevents merging.
+* `experimental-coordinate-fractions` uses the existing finite range
+  proof for a texture coordinate to avoid checking it a second time
+  at `Frc`. Other inputs keep the nonfinite case.
+* `experimental-early-page-rank` calculates the prefix rank with
+  the group availability mask. It never reads a texture record before
+  rejection has been ruled out. `experimental-directory-loads` reads
+  the invariant directory fields under the original tag. A direct
+  table and a sparse directory still use their respective layouts.
+* `experimental-null-regions` skips a read-only texture region only
+  when its complete observable result for an explicit null is known
+  to be positive zero. The original slot selection has to succeed
+  first. The proof includes view dimensions, dependent values and
+  exits to the rest of the shader. A missing slot must still fault.
+* `experimental-ordered-saturate` selects the upper-clamped value only
+  on an ordered positive input. This maps NaNs and both zero signs to
+  positive zero as required for
+  [saturation](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/saturate--sm4---asm-).
+  An arbitrary pair of floating min and max operations need not have
+  those semantics. The separate `experimental-native-saturate` switch
+  takes precedence if both are selected.
+
+`experimental-fragment-visibility` also needs runtime support. A
+separate compute function validates a bounded set of possible texture
+selectors for a single indirect dispatch. The fragment can test an
+immutable copy of the read-only depth input only after the sidecar
+passes its checks. Rejection, a missing sidecar or a mismatched
+version keeps the ordinary checked behavior. The final depth test
+remains in place. **Keep this experiment out of default playback.**
+The observed difference between fragment and stored depth is not a
+general error bound for the GPU.
+
 ## Binding and submission contract
 
 Use the existing `RootSignatureLayout` and `runtime::DescriptorTableEntry`.

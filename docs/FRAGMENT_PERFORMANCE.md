@@ -66,6 +66,14 @@ executed work. AIR can still change during device pipeline compilation.
 | Share null checks, omit endpoint fetches | 150 | 76 | 287 | 161 | 298 |
 | Also keep the original iteration vote | 152 | 80 | 289 | 163 | 300 |
 | Enable both endpoint fetches and combined voting | 157 | 80 | 298 | 168 | 309 |
+| Prove that distinct clamped mips require a real texture | 144 | 76 | 281 | 155 | 292 |
+| Recognize required joins after the masked loops | 139 | 73 | 276 | 150 | 287 |
+| Merge matching terminal color expressions | 135 | 71 | 272 | 146 | 283 |
+| Reuse the finite range of texture coordinates | 135 | 71 | 272 | 146 | 283 |
+| Compute page rank alongside the availability check | 131 | 69 | 268 | 142 | 279 |
+| Read invariant directory fields under the same tag | 127 | 67 | 264 | 138 | 275 |
+| Skip closed zero-result regions for null views | 115 | 63 | 252 | 126 | 263 |
+| Apply scalar identities and ordered saturation | 115 | 63 | 252 | 126 | 263 |
 
 The table counts `br` as in the initial report. Count `switch` separately.
 The 150-branch entry has four switches with two cases and a default each.
@@ -74,6 +82,23 @@ has no switches and 232 outgoing edges. The respective modules have eight
 and four switches. The unmodified native module has three. Both entry
 counts and module counts can matter when choosing a build. All counts
 were checked against an independent parse of the saved AIR.
+
+The group beginning with distinct clamped mips continues from the 152-branch control, with
+the original iteration vote and no extra endpoint fetches. The
+115-branch entry has 52 unconditional jumps, 178 outgoing edges,
+361 phis and no switches. The complete module has four switches.
+It still performs four texture null queries and contains four
+quad-any calls, two ballots and eight calls that report denied
+access. All 52 texture reads are still present in the entry.
+These are static instruction counts. The total number of reads
+on an individual invocation depends on the input and loop counts.
+
+The 115-branch result closes 1,689 of the 1,722 excess branches
+relative to the converter. Of the remaining 33, 19 are conditional
+and 14 are jumps. A one-to-one mapping between the remaining
+conditions and redundant work would be misleading. For example,
+a hole and an explicit null have different consequences, and
+a denied lookup by a helper lane can affect a covered neighbor.
 
 The recipes start with `1f564782` and `104c4b3d`. All rows use the original
 inputs for each recipe. The first four optional passes already existed.
@@ -231,6 +256,50 @@ time on 15 of 16 draws with a median paired reduction of 6.0%. The
 150-branch variant improved 13 of 16. Both matched every attachment.
 The selection favors repeatability across the two routes. It does
 not imply that the 152-branch variant wins every comparison.
+
+### Replaying the narrower checks
+
+Each route included four productive indirect draws. The signed
+control ran first and last. Each other arm ran once per draw.
+Use the median within each draw, then the median of the four
+draws. Both controls and all candidates reproduced the original
+native bytes on all five color attachments and depth. The intervals
+include the scratch pass. The visibility arm also pays for the depth
+copy and preflight.
+
+| Route | Signed starting build | 152 branches | 115 branches | 115 plus visibility |
+|---|---:|---:|---:|---:|
+| Forest | 48.451 ms | 11.240 ms | 10.540 ms | 3.518 ms |
+| Shore | 52.890 ms | 13.728 ms | 12.542 ms | 2.442 ms |
+
+The visibility arm has 117 entry branches and a separate validation
+kernel. A rejected version and the ordinary table layout exercise the
+checked path without a visibility shortcut. The large decrease on
+these draws does not prove the depth margin safe. Keep this option
+isolated from the ordinary compiler comparison.
+
+### Separating depth rejection from fragment cost
+
+In a separate diagnostic, the same native mesh ran with each
+fragment stage on scratch targets. Two draws per route used the
+original equality test. Two more forced every covered fragment
+through the color blend by using an always-pass depth test and
+blending. Both changes apply to both arms. This setup changes the
+requested rendering and serves only to identify costs. The table
+uses the median of two repeats for each draw, then the median of
+the two draws for each setup.
+
+| Route | Equal, native | Equal, converter | Always and blend, native | Always and blend, converter |
+|---|---:|---:|---:|---:|
+| Forest | 10.842 ms | 0.297 ms | 11.345 ms | 0.843 ms |
+| Shore | 12.785 ms | 0.218 ms | 12.855 ms | 0.998 ms |
+
+This used the 127-branch native arm. With equality, repeated native
+draws were exact and the converter fragment varied on both routes.
+With forced coverage and blending, both implementations varied on
+repetition. The gap persisted when rejection was disabled. Neither
+changing depth state nor adopting the faster shader on the basis of
+these times would satisfy the output requirement.
 
 ## Correctness and deployment
 
