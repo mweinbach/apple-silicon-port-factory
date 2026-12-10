@@ -353,6 +353,7 @@ pub(super) fn body_with(
     let mut sites = Vec::with_capacity(gradients.len());
     super::texture::gather_declarations(s, ir, plan);
     ir.sample_joins.declarations(s);
+    plan.sample_guards.declare_footprints(s, ir, plan)?;
     let mut blocks = Vec::new();
     let mut split = None;
     for (n, b) in ir.blocks.iter().enumerate() {

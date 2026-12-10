@@ -10,6 +10,7 @@ pub(in crate::native_dxil) struct SampleGuards {
     pub(super) gradient_table: Option<u32>,
     pub(super) level_table: Option<u32>,
     pub(super) linear_mip_pairs: bool,
+    pub(super) footprints: BTreeMap<Id, Id>,
     pub(super) guarded_endpoints: bool,
     slots: BTreeMap<Id, u32>,
 }
@@ -29,6 +30,36 @@ fn table_slot(plan: &Plan, i: &Inst) -> Option<(u32, u32)> {
         return None;
     };
     (offset % 4 == 0).then_some((offset / 4, index))
+}
+
+// Name a shared plan by its first sample. Only the four gradient values
+// participate. The UV, descriptor, sampler, extent and mip limits remain
+// private to each lookup, and no load or failure can cross another one.
+fn footprint_groups(ir: &Shader, plan: &Plan) -> BTreeMap<Id, Id> {
+    let mut groups = BTreeMap::new();
+    for (n, block) in ir.blocks.iter().enumerate() {
+        if ir.sample_joins.skip_arm(n) {
+            continue;
+        }
+        let mut first = BTreeMap::new();
+        for i in &block.code {
+            let Some(id) = i.result.filter(|id| plan.shared_gradients.contains(id)) else {
+                continue;
+            };
+            // gradient_shape admits only explicit, unshifted float 2D
+            // operands. Ignore unused Z and reject undefined components.
+            let args = [i.args[9], i.args[10], i.args[12], i.args[13]];
+            if args.iter().any(|&v| ir.undef(v)) {
+                continue;
+            }
+            let leader = *first.entry(args).or_insert(id);
+            if leader != id {
+                groups.insert(leader, leader);
+                groups.insert(id, leader);
+            }
+        }
+    }
+    groups
 }
 
 impl SampleGuards {
@@ -93,7 +124,45 @@ impl SampleGuards {
                 ));
             }
         }
+        if out.linear_mip_pairs && passes.shared_footprints {
+            out.footprints = footprint_groups(ir, plan);
+            for i in ir.blocks.iter().flat_map(|b| &b.code) {
+                if let Some(id) = i.result {
+                    if out.footprints.get(&id).is_some_and(|&first| first != id) {
+                        changes.push(Optimization::inst(
+                            "shared_footprints",
+                            i,
+                            "reuse the normalized gradient axes of a preceding sample in this block",
+                        ));
+                    }
+                }
+            }
+        }
         out
+    }
+
+    pub(in crate::native_dxil) fn declare_footprints(
+        &self,
+        s: &mut String,
+        ir: &Shader,
+        plan: &Plan,
+    ) -> Result<()> {
+        if !self.footprints.is_empty() {
+            if !self.linear_mip_pairs
+                || self.gradient_table.is_none()
+                || self.footprints != footprint_groups(ir, plan)
+            {
+                return Err(invalid(
+                    "shared gradient operands changed after verification",
+                ));
+            }
+            for (&id, &leader) in &self.footprints {
+                if leader == id {
+                    writeln!(s, "  PFPlanePlan pf_line{id};").unwrap();
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn contains(&self, i: &Inst) -> bool {

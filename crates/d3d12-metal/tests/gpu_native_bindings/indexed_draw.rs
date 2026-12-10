@@ -16,6 +16,8 @@ use objc2_metal::MTLCullMode;
 
 #[path = "indexed_draw/distinct_mips.rs"]
 mod distinct_mips;
+#[path = "indexed_draw/footprints.rs"]
+mod footprints;
 #[path = "indexed_draw/fractions.rs"]
 mod fractions;
 #[path = "indexed_draw/null_regions.rs"]
@@ -601,6 +603,7 @@ pub(super) fn run(q: &Queue) {
     constant_words(q);
     gradient_lines(q);
     linear_mips(q);
+    footprints::run(q);
     explicit_levels(q);
     coordinate_casts(q);
     fractions::run(q);

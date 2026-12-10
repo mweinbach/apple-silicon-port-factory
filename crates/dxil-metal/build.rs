@@ -52,6 +52,11 @@ fn filter_headers(name: &str, variants: &[(&str, &str)]) {
                 "#endif" => {
                     assert!(selected.take().is_some(), "unexpected #endif in {name}");
                 }
+                // Use identical axis arithmetic in both footprint filters
+                // while keeping ordinary libraries byte-for-byte stable.
+                "#include \"ellipse.metal\"" if selected.is_none() => {
+                    text.push_str(include_str!("src/native_dxil/texture/ellipse.metal"));
+                }
                 directive if directive.starts_with('#') => {
                     assert_eq!(selected, None, "nested filter variant in {name}");
                     let flag = directive
@@ -77,6 +82,7 @@ fn main() {
     filter_headers("cube", &[rgb]);
     filter_headers("packed", &[rgb, ("PF_FIXED_AXIS", "_axis")]);
     filter_headers("lod", &[("PF_PLANE_WORDS", "_plane")]);
+    filter_headers("footprints", &[]);
     let mut key = hash::KeyHasher::new("port-factory/native-compiler/v1");
     for name in ["Cargo.toml", "build.rs", "src"] {
         println!("cargo:rerun-if-changed={name}");
@@ -126,6 +132,9 @@ fn main() {
     }
     if cfg!(feature = "experimental-linear-mip-pairs") {
         key.bytes(b"experimental-linear-mip-pairs");
+    }
+    if cfg!(feature = "experimental-shared-footprints") {
+        key.bytes(b"experimental-shared-footprints");
     }
     if cfg!(feature = "experimental-guarded-endpoints") {
         key.bytes(b"experimental-guarded-endpoints");

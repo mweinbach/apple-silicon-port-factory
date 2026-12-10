@@ -72,6 +72,20 @@ fn linear_mips_and_endpoints_require_their_own_shared_guard() {
                         ..enabled
                     },
                 );
+                // Three sites in GRADIENTS share positive axes. The
+                // reversed site still uses the ordinary short-line helper.
+                let grouped = code == GRADIENTS && linear_mip_pairs && enabled.shared_footprints;
+                let extra = usize::from(grouped);
+                assert_eq!(candidate.msl.matches(" = pf_plan(").count(), extra);
+                assert_eq!(candidate.msl.matches(" = pf_planned(").count(), 3 * extra);
+                assert_eq!(
+                    candidate
+                        .optimizations
+                        .iter()
+                        .filter(|o| o.pass == "shared_footprints")
+                        .count(),
+                    2 * extra
+                );
                 for (name, slow, pass, expected) in [
                     (
                         "pf_grad_plane",
@@ -97,7 +111,7 @@ fn linear_mips_and_endpoints_require_their_own_shared_guard() {
                     );
                     assert_eq!(
                         candidate.msl.matches(&format!("{slow}(")).count(),
-                        2 * count
+                        2 * count + usize::from(grouped && pass == "linear_mip_pairs")
                     );
                     if expected {
                         let body = candidate
@@ -130,15 +144,23 @@ fn linear_mips_and_endpoints_require_their_own_shared_guard() {
                     "pf_primary_mip(",
                     "int2(1, 0)",
                 ] {
+                    let delta = match needle {
+                        "is_null_texture(" => extra as isize,
+                        " = pf_grad_plane(" => -3 * extra as isize,
+                        _ => 0,
+                    };
                     assert_eq!(
-                        candidate.msl.matches(needle).count(),
-                        control.msl.matches(needle).count(),
+                        candidate.msl.matches(needle).count() as isize,
+                        control.msl.matches(needle).count() as isize + delta,
                         "{needle}"
                     );
                 }
-                candidate
-                    .optimizations
-                    .retain(|o| !matches!(o.pass, "linear_mip_pairs" | "guarded_endpoints"));
+                candidate.optimizations.retain(|o| {
+                    !matches!(
+                        o.pass,
+                        "linear_mip_pairs" | "guarded_endpoints" | "shared_footprints"
+                    )
+                });
                 if (pairs && linear_mip_pairs) || (endpoints && guarded_endpoints) {
                     candidate.msl.clone_from(&control.msl);
                 }

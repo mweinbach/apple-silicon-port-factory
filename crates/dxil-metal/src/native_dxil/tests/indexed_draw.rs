@@ -1,6 +1,7 @@
 use super::*;
 
 mod distinct_mips;
+mod footprints;
 mod fractions;
 mod linear_mips;
 mod null_regions;
@@ -1949,6 +1950,8 @@ fn offline_indexed_draw_libraries() {
             distinct_mips::WRAP,
             distinct_mips::OTHER,
             distinct_mips::UNION,
+            footprints::PAIRED,
+            footprints::APART,
             fractions::FRACTIONS,
             null_regions::PAIR,
             null_regions::LOOP,

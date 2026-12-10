@@ -66,6 +66,8 @@ pub struct Passes {
     pub shared_sample_guards: bool,
     /// Reuse the same short line on the two neighboring linear mips.
     pub linear_mip_pairs: bool,
+    /// Share the normalized axes of equal 2D gradients in a single block.
+    pub shared_footprints: bool,
     /// Resolve an explicit first or last level after the shared null check.
     pub guarded_endpoints: bool,
     /// Outline the full sampling operation for repeated explicit 2D gradients.
@@ -171,6 +173,7 @@ impl Passes {
         level_endpoints: false,
         shared_sample_guards: false,
         linear_mip_pairs: false,
+        shared_footprints: false,
         guarded_endpoints: false,
         share_gradients: false,
         short_gradient_lines: false,
@@ -241,6 +244,7 @@ impl Default for Passes {
             level_endpoints: cfg!(feature = "experimental-level-endpoints"),
             shared_sample_guards: cfg!(feature = "experimental-shared-sample-guards"),
             linear_mip_pairs: cfg!(feature = "experimental-linear-mip-pairs"),
+            shared_footprints: cfg!(feature = "experimental-shared-footprints"),
             guarded_endpoints: cfg!(feature = "experimental-guarded-endpoints"),
             share_gradients: cfg!(feature = "experimental-shared-gradients"),
             short_gradient_lines: cfg!(feature = "experimental-short-gradient-lines"),

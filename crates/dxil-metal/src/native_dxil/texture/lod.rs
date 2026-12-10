@@ -174,8 +174,17 @@ const LINEAR_MIP_PAIRS: &str = "  uint pf_limits = uint(smp.meta >> 32);
       ((pf_limits & 4095u) != 0u) | (pf_last_lod(pf_limits, last) != last))
     return pf_grad_other(t, smp, pf_pos, pf_dx, pf_dy);
   float2 extent = float2(t.tex.get_width(), t.tex.get_height());
-  auto fp = pf_footprint(pf_limits, extent, pf_dx, pf_dy);
-  float lod = fp.lod + as_type<float>(uint(smp.meta));
+  auto fp = pf_footprint(pf_limits, extent, pf_dx, pf_dy);\n";
+
+const RESCALE_FOOTPRINT: &str = "  uint pf_limits = uint(smp.meta >> 32);
+  uint2 size = uint2(t.tex.get_width(), t.tex.get_height());
+  float last = float(t.tex.get_num_mip_levels() - 1u);
+  if ((uint(t.meta >> 32) != 0u) | !pf_matches_plan(line, pf_limits, size) |
+      ((pf_limits & 4095u) != 0u) | (pf_last_lod(pf_limits, last) != last))
+    return pf_grad_other(t, smp, pf_pos, pf_dx, pf_dy);
+  auto fp = pf_rescale(line, size.x);\n";
+
+const SAMPLE_PAIR: &str = "  float lod = fp.lod + as_type<float>(uint(smp.meta));
   float l = min(last, pf_max(0.0f, pf_min(last, lod)));
   float base = floor(l);
   auto sample_at = [&](float2 uv, float l) { return t.tex.sample(smp.state, uv, level(l), int2(0, 0)); };
@@ -251,8 +260,22 @@ pub(in crate::native_dxil) fn shared_gradients(
     )?;
     s.push_str("  return pf_out;\n}\n");
     if guards.linear_mip_pairs {
-        super::sample_guards::header(s, "pf_grad_plane", guards.gradient_table, params);
-        s.push_str(LINEAR_MIP_PAIRS);
+        if guards.footprints.len() < plan.shared_gradients.len() {
+            super::sample_guards::header(s, "pf_grad_plane", guards.gradient_table, params);
+            s.push_str(LINEAR_MIP_PAIRS);
+            s.push_str(SAMPLE_PAIR);
+        }
+        if !guards.footprints.is_empty() {
+            s.push_str(include_str!(concat!(env!("OUT_DIR"), "/footprints.metal")));
+            super::sample_guards::header(
+                s,
+                "pf_planned",
+                guards.gradient_table,
+                "float2 pf_dx, float2 pf_dy, PFPlanePlan line",
+            );
+            s.push_str(RESCALE_FOOTPRINT);
+            s.push_str(SAMPLE_PAIR);
+        }
     }
     Ok(())
 }
@@ -457,11 +480,22 @@ pub(super) fn emit(
         let r = &plan.access[plan.handles[&i.args[0]]];
         let spatial = shape(r.kind)?.sample_spatial(ir, &i.args[2..6])?;
         let sampler = plan.sample_guards.arguments(plan, i, true)?;
-        writeln!(
-            output,
-            "      v{id} = pf_grad_plane(t, {sampler}, {spatial}, {dx}, {dy});"
-        )
-        .unwrap();
+        if let Some(&first) = plan.sample_guards.footprints.get(&id) {
+            if first == id {
+                writeln!(output, "      pf_line{id} = pf_plan({dx}, {dy});").unwrap();
+            }
+            writeln!(
+                output,
+                "      v{id} = pf_planned(t, {sampler}, {spatial}, {dx}, {dy}, pf_line{first});"
+            )
+            .unwrap();
+        } else {
+            writeln!(
+                output,
+                "      v{id} = pf_grad_plane(t, {sampler}, {spatial}, {dx}, {dy});"
+            )
+            .unwrap();
+        }
         return Ok(());
     }
     if let Some(id) = i.result.filter(|id| plan.shared_levels.contains(id)) {
