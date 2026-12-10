@@ -1,5 +1,46 @@
 use super::*;
 
+pub(super) const JOINED: &[u8] = include_bytes!("../fixtures/joined_arithmetic.dxil");
+
+#[test]
+fn join_both_operand_orders_and_preserve_conditional_work() {
+    let rs = waves::two_buffers(RootDescriptorKind::Srv);
+    let opts = CompileOptions::default();
+    for base in [Passes::NONE, Passes::default()] {
+        let lower = |code: &[u8], joined_arithmetic| {
+            translate_with_passes(
+                &CompileRequest::new(code, Some(&rs), &opts),
+                Passes {
+                    joined_arithmetic,
+                    ..base
+                },
+            )
+            .unwrap()
+        };
+        let a = lower(JOINED, false);
+        let b = lower(JOINED, true);
+        assert_eq!(
+            b.optimizations
+                .iter()
+                .filter(|o| o.pass == "joined_arithmetic")
+                .count(),
+            2
+        );
+        let count = |s: &str, op: &str| {
+            s.lines()
+                .filter(|l| l.contains(" = (v") && l.contains(op))
+                .count()
+        };
+        assert_eq!(count(&a.msl, " - "), count(&b.msl, " - ") + 2);
+        for msl in [&a.msl, &b.msl] {
+            assert_eq!(count(msl, " / "), 2);
+        }
+        for code in [COMPARE, ROOTS, SAT, PRECISE, CLAMPS] {
+            assert_eq!(lower(code, true), lower(code, false));
+        }
+    }
+}
+
 pub(super) const ROOTS: &[u8] = include_bytes!("../fixtures/guarded_roots.dxil");
 
 #[test]

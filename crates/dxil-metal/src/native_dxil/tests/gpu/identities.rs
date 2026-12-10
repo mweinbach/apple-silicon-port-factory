@@ -1,6 +1,82 @@
 use super::super::identities::{PRECISE, SAT};
 use super::*;
 
+fn joined_arithmetic(reference: bool) {
+    use super::super::identities::JOINED;
+    let g = Gpu::new();
+    let rs = super::super::waves::two_buffers(RootDescriptorKind::Srv);
+    let opts = CompileOptions::default();
+    let req = CompileRequest::new(JOINED, Some(&rs), &opts);
+    // Signed powers of two keep both selected divisions exact. Check
+    // every branch direction and the bytes of the conditional store.
+    let values: [f32; 12] = [-8., -2., -1., -0.5, -0., 0., 0.125, 0.5, 1., 2., 4., 8.];
+    let mut data = Vec::new();
+    let mut expected = Vec::new();
+    for x in values {
+        for y in values {
+            for z in values {
+                for w in values {
+                    data.extend([x, y, z, w].map(f32::to_bits));
+                    let a = if x > y { z - y } else { z * x / y.max(0.5) - x };
+                    let b = if y < w { z * w / x.max(0.5) - y } else { y - w };
+                    let c = if z < x { y - z } else { w * z + x };
+                    let d = if w > 0. { z - w } else { x * w - z };
+                    expected.extend([a, b, c + d].map(f32::to_bits));
+                    expected.push(if w > 0. { d.to_bits() } else { 0xcdcd_cdcd });
+                }
+            }
+        }
+    }
+    let verify = |k: &Kernel| {
+        let actual = super::waves::dispatch(
+            &g,
+            k,
+            &rs,
+            &data,
+            data.len(),
+            [(data.len() / 4).try_into().unwrap(), 1, 1],
+        );
+        assert_eq!(actual.len(), expected.len());
+        for (i, (&got, &want)) in actual.iter().zip(&expected).enumerate() {
+            let offset = i / 4 * 4;
+            assert_eq!(
+                got,
+                want,
+                "word {} inputs {:08x?}",
+                i % 4,
+                &data[offset..offset + 4]
+            );
+        }
+    };
+    if reference {
+        verify(&g.reference(&req));
+    } else {
+        for joined_arithmetic in [false, true] {
+            let t = translate_with_passes(
+                &req,
+                Passes {
+                    joined_arithmetic,
+                    ..Passes::default()
+                },
+            )
+            .unwrap();
+            verify(&g.native(&t));
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires physical Metal 4 and the Metal compiler"]
+fn common_floating_point_operation() {
+    joined_arithmetic(false)
+}
+
+#[test]
+#[ignore = "requires physical Metal 4 and the reference converter"]
+fn reference_common_floating_point_operation() {
+    joined_arithmetic(true)
+}
+
 fn roots(reference: bool) {
     use super::super::identities::ROOTS;
     let g = Gpu::new();

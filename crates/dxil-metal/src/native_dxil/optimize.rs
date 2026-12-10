@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 mod coordinates;
 mod guarded_roots;
 mod identities;
+mod joined_arithmetic;
 mod pixel_outputs;
 pub(super) use coordinates::{derive as coordinate_bounds, CoordinateCast};
 
@@ -31,6 +32,8 @@ pub struct Passes {
     pub shared_pixel_outputs: bool,
     /// Move a positive-zero bypass before a scalar square root.
     pub guarded_roots: bool,
+    /// Move a matching scalar operation from two arms to their join.
+    pub joined_arithmetic: bool,
     /// Shorten live ranges by grouping single-entry regions at emission.
     pub group_guards: bool,
     /// Emit single-predecessor intervals on their incoming edge in a checked compute loop.
@@ -142,6 +145,7 @@ impl Passes {
         prune_control_flow: false,
         shared_pixel_outputs: false,
         guarded_roots: false,
+        joined_arithmetic: false,
         group_guards: false,
         branch_regions: false,
         quad_read_loops: false,
@@ -207,6 +211,7 @@ impl Default for Passes {
             prune_control_flow: true,
             shared_pixel_outputs: cfg!(feature = "experimental-shared-pixel-outputs"),
             guarded_roots: cfg!(feature = "experimental-guarded-roots"),
+            joined_arithmetic: cfg!(feature = "experimental-joined-arithmetic"),
             group_guards: cfg!(feature = "experimental-scope-guards"),
             branch_regions: cfg!(feature = "experimental-branch-regions"),
             quad_read_loops: cfg!(feature = "experimental-quad-read-loops"),
@@ -353,6 +358,10 @@ pub(super) fn run_with(
         if passes.guarded_roots && guarded_roots::fold(ir, &mut changes)? {
             prune(ir, &mut original, &mut changes)?;
             validate("guarded_roots", ir, &changes)?;
+        }
+        if passes.joined_arithmetic && joined_arithmetic::fold(ir, &mut changes)? {
+            prune(ir, &mut original, &mut changes)?;
+            validate("joined_arithmetic", ir, &changes)?;
         }
         if passes.common_expressions {
             rewrite(ir, Rewrite::CommonExpressions, &mut changes)?;
@@ -1622,6 +1631,110 @@ mod tests {
             args: args.to_vec(),
         }
     }
+    fn arithmetic_pair() -> Shader {
+        let values = (0..10)
+            .map(|id| Value {
+                ty: if id == 0 { BOOL } else { FLOAT },
+                data: match id {
+                    1..=4 => Data::Bits((id as f32).to_bits().into()),
+                    _ => Data::Result,
+                },
+            })
+            .collect();
+        let sub = || Op::Binary { code: 1, flags: 0 };
+        let blocks = vec![
+            Block {
+                code: vec![inst(
+                    0,
+                    Op::Compare {
+                        predicate: 2,
+                        flags: 0,
+                    },
+                    &[1, 2],
+                )],
+                exit: Exit::Branch {
+                    cond: 0,
+                    yes: 1,
+                    no: 2,
+                },
+            },
+            Block {
+                code: vec![inst(5, sub(), &[1, 2])],
+                exit: Exit::Jump(3),
+            },
+            Block {
+                code: vec![
+                    inst(6, Op::Binary { code: 4, flags: 0 }, &[1, 3]),
+                    inst(7, sub(), &[6, 2]),
+                ],
+                exit: Exit::Jump(3),
+            },
+            Block {
+                // Deliberately the reverse of the branch target order.
+                code: vec![inst(8, Op::Phi(vec![2, 1]), &[7, 5])],
+                exit: Exit::Return,
+            },
+        ];
+        Shader {
+            values,
+            blocks,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn join_one_operand_only_and_keep_the_divide_conditional() {
+        let mut ir = arithmetic_pair();
+        verify::check(&ir, None).unwrap();
+        let mut changes = Vec::new();
+        assert!(joined_arithmetic::fold(&mut ir, &mut changes).unwrap());
+        let mut original = vec![0, 1, 2, 3];
+        prune(&mut ir, &mut original, &mut changes).unwrap();
+        verify::check(&ir, None).unwrap();
+        assert_eq!(original, [0, 2, 3]);
+        assert!(matches!(
+            ir.blocks[0].exit,
+            Exit::Branch { yes: 2, no: 1, .. }
+        ));
+        assert_eq!(ir.blocks[1].code.len(), 1);
+        assert_eq!(ir.blocks[1].code[0].result, Some(6));
+        let [phi, sub] = ir.blocks[2].code.as_slice() else {
+            panic!()
+        };
+        assert!(matches!(&phi.op, Op::Phi(edges) if edges == &[0, 1]));
+        assert_eq!(phi.args, [1, 6]);
+        assert_eq!(sub.result, Some(8));
+        assert_eq!(sub.args, [phi.result.unwrap(), 2]);
+    }
+
+    #[test]
+    fn keep_distinct_flags_uses_and_extra_incoming_values() {
+        for change in 0..6 {
+            let mut ir = arithmetic_pair();
+            match change {
+                0 => ir.blocks[1].code[0].op = Op::Binary { code: 1, flags: 31 },
+                1 => ir.blocks[1].code[0].op = Op::Binary { code: 0, flags: 0 },
+                2 => ir.blocks[3]
+                    .code
+                    .push(inst(9, Op::Phi(vec![1, 2]), &[1, 6])),
+                3 => ir.blocks[3].code[0].args[1] = 3,
+                4 => ir.values[1].data = Data::Undef,
+                _ => {
+                    // Extra use of the final result is observable at the join.
+                    ir.blocks[3]
+                        .code
+                        .push(inst(9, Op::Phi(vec![1, 2]), &[5, 7]));
+                }
+            }
+            let mut changes = Vec::new();
+            assert!(
+                !joined_arithmetic::fold(&mut ir, &mut changes).unwrap(),
+                "{change}"
+            );
+            assert!(changes.is_empty());
+        }
+    }
+
     fn graph() -> Shader {
         // A switch has two edges to block 1 and a default through block 2.
         // A wrapping add selects 0. Pruning must drop one repeated edge and

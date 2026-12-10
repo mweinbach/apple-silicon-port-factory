@@ -196,6 +196,9 @@ fn main() {
     if cfg!(feature = "experimental-branch-regions") {
         key.bytes(b"experimental-branch-regions");
     }
+    if cfg!(feature = "experimental-joined-arithmetic") {
+        key.bytes(b"experimental-joined-arithmetic");
+    }
     if cfg!(feature = "experimental-guarded-roots") {
         key.bytes(b"experimental-guarded-roots");
     }
