@@ -217,6 +217,9 @@ mod tests {
             assert_ne!(expected[0], expected[1]);
             let warm = PipelineCache::open(&dev.dev, &cfg).unwrap();
             for key in expected {
+                let pso_manifest::ExpectedCacheKey::Render(key) = key else {
+                    panic!("non-indexed mesh unexpectedly requested a compute companion");
+                };
                 assert!(
                     warm.has_indexed_render_key(key),
                     "missing mesh key {key:032x}"

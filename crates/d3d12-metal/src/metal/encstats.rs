@@ -42,6 +42,10 @@ counters!(
     ei_draws,
     ei_icb,
     ei_icb_new,
+    // Encoded work and the actual GPU decisions checked at completion.
+    fragment_preflight,
+    fragment_admitted,
+    fragment_declined,
     lists,
     qb_list,
     qb_app_full,

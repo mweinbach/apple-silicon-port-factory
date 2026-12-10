@@ -8,9 +8,12 @@ use super::{
 use dxil_metal::native_dxil::indexed::draw::{slot, BAD_INDEX_VIEW, SLOTS, TAG};
 use std::sync::Arc;
 
+pub(in crate::metal::native) mod visibility;
+
 pub(in crate::metal) struct Arguments {
     buffer: Region,
     stride: usize,
+    visibility: Option<visibility::Input>,
 }
 
 // The compiler contract has proved a common end and register rebasing
@@ -95,7 +98,11 @@ pub(in crate::metal) fn record(
         word.copy_from_slice(&tag.to_le_bytes());
     }
     group.tables = project.then(|| roots.capture(buffer.clone(), bound, Some((stride, image))));
-    group.draw = Some(Arc::new(Arguments { buffer, stride }));
+    group.draw = Some(Arc::new(Arguments {
+        buffer,
+        stride,
+        visibility: None,
+    }));
     Ok(Some(gpu))
 }
 
@@ -113,14 +120,25 @@ impl Arguments {
         pages: &mut Cache<'a>,
     ) -> Result<(), String> {
         let root = self.buffer.address() + self.stride as u64;
-        for (i, check) in directories(checks).into_iter().enumerate() {
+        let dirs = directories(checks);
+        let fragment = slot(dxil_metal::ShaderStage::Fragment, true);
+        if self.visibility.is_some() && dirs[fragment].is_none() {
+            return Err("missing fragment visibility directory".into());
+        }
+        for (i, check) in dirs.into_iter().enumerate() {
             let Some(check) = check else { continue };
             let directory = pages
                 .get(check, checks, live, aliases, keep)
                 .map_err(|e| check.diagnostic(e))?;
             let offset = self.status_offset(i);
             let (page, at) = self.buffer.range(offset, size_of::<Status>())?;
-            let dispatch = directory.dispatch(root, super::reset(page, at));
+            let mut dispatch = directory.dispatch(root, super::reset(page, at));
+            if let Some(v) = self.visibility.as_ref().filter(|_| i == fragment) {
+                if !matches!(directory.location, super::Location::Table { .. }) {
+                    return Err("fragment visibility requires a table".into());
+                }
+                dispatch.marker = v.publish()?;
+            }
             // The queue owns the recording claim. Rebuild each record on a
             // retry after failed admission, before the GPU sees any work.
             unsafe {
@@ -136,6 +154,7 @@ impl Arguments {
                 directory,
             }));
         }
+        self.publish_visibility(keep);
         Ok(())
     }
 }

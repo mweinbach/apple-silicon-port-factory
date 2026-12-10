@@ -752,7 +752,7 @@ impl CommandList {
         opening_pre_raster_reads: u8,
         captured: Option<&GraphicsPipeline>,
     ) -> Result<(Retained<ProtocolObject<dyn MTL4RenderCommandEncoder>>, (usize, usize)), String> {
-        self.open_draw_encoder(opening_pre_raster_reads, captured, None)
+        self.open_draw_encoder(opening_pre_raster_reads, captured, None, None)
     }
 
     unsafe fn open_draw_encoder(
@@ -760,6 +760,7 @@ impl CommandList {
         opening_pre_raster_reads: u8,
         captured: Option<&GraphicsPipeline>,
         observe: Option<&mut Option<usize>>,
+        visibility: Option<(u64, u64)>,
     ) -> Result<(Retained<ProtocolObject<dyn MTL4RenderCommandEncoder>>, (usize, usize)), String> {
         let pso_rtv_override = captured.map(|p| p.rtv_formats.as_slice());
         if pso_rtv_override.is_none() && self.gfx.targets_clean {
@@ -1086,6 +1087,9 @@ impl CommandList {
         }
         if let Some(pending) = &mut self.copy_pass {
             pending.check(&rp)?;
+        }
+        if let Some((root, grid)) = visibility {
+            self.check_fragment_visibility(&rp, root, grid)?;
         }
         // Arm only on a pass that was already opening. Never split an
         // ordinary pass, reuse a guest query, or infer actions on a kept pass.
@@ -1551,7 +1555,7 @@ impl CommandList {
                 || ((self.opts.opt_queue_start_stage_exact || self.list_rsplit_v2_active())
                     && self.occlusion.is_none()));
         self.bar.opening_pre_raster_stages = MTLStages::Vertex;
-        let enc_res = unsafe { self.open_draw_encoder(eff_reads, None, observe) };
+        let enc_res = unsafe { self.open_draw_encoder(eff_reads, None, observe, None) };
         self.bar.opening_pre_raster_stages = PRE_RASTER;
         self.bar.opening_render_split_ok = false;
         let (e, size) = match enc_res {
@@ -2402,7 +2406,7 @@ impl CommandList {
         ),
         String,
     > {
-        self.begin_mesh_for(indirect, false)
+        self.begin_mesh_for(indirect, false, None)
     }
 
     /// Prepare the open render pass for a mesh-shader draw. When `icb_vtx_expand` is true,
@@ -2413,6 +2417,7 @@ impl CommandList {
         &mut self,
         indirect: bool,
         icb_vtx_expand: bool,
+        plain_grid: Option<u64>,
     ) -> Result<
         (
             Retained<ProtocolObject<dyn MTL4RenderCommandEncoder>>,
@@ -2480,7 +2485,8 @@ impl CommandList {
             mesh_pre
         };
         self.bar.opening_pre_raster_stages = sync_pre;
-        let enc_res = unsafe { self.draw_encoder_for(eff_reads) };
+        let visibility = plain_grid.filter(|_| p.fragment_visibility.is_some()).map(|g| (root, g));
+        let enc_res = unsafe { self.open_draw_encoder(eff_reads, None, None, visibility) };
         self.bar.opening_pre_raster_stages = PRE_RASTER;
         self.bar.opening_render_split_ok = false;
         let (e, size) = match enc_res {

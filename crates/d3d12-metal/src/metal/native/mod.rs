@@ -98,6 +98,7 @@ pub(super) enum Step {
 #[derive(Default)]
 pub(super) struct Plan {
     pub(super) copy_images: Vec<std::sync::Arc<draw_copy::Image>>,
+    visibility_depth: Option<std::sync::Arc<indexed::draw::visibility::Image>>,
     // Only successfully encoded whole clears may enter this list. These
     // observations never replace ordered Step::Access validation.
     pub(super) encoded_clears: Vec<ClearWrite>,

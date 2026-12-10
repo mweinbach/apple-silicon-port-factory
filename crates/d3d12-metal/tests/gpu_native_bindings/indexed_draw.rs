@@ -20,6 +20,8 @@ mod passes;
 mod reuse;
 #[path = "indexed_draw/vertex.rs"]
 mod vertex;
+#[path = "indexed_draw/visibility.rs"]
+mod visibility;
 
 const MS: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.ms.dxil");
@@ -589,6 +591,7 @@ pub(super) fn run(q: &Queue) {
     explicit_levels(q);
     coordinate_casts(q);
     constant_cbv(q);
+    visibility::run(q);
     quad_read_iterations(q);
     independent_loops(q);
     vertex::run(q);

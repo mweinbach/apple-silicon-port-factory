@@ -2117,7 +2117,10 @@ impl CommandList {
         }
         if mesh {
             // D3D12_DISPATCH_MESH_ARGUMENTS are read in place by Metal.
-            let (e, p) = self.begin_mesh(!expanded)?;
+            let plain_grid = (!expanded && max_count == 1 && count.is_none()
+                && l.patches.is_empty() && self.predication.is_none())
+                .then_some(work_addr);
+            let (e, p) = self.begin_mesh_for(!expanded, false, plain_grid)?;
             for i in 0..max_count as u64 {
                 bind_root(&self.table, i);
                 if p.ps_uses_rov {
@@ -3164,8 +3167,8 @@ impl CommandList {
         let (e, icb) = if Expander::Mesh.in_pass(&formats, p.sample_count)? {
             // Preserve `pass_uav_hazard` ordering, render-pass barriers (including
             // `MTLStages::Vertex` + `READS_BUF` for the vertex expander's `args`/`count`/`pred`
-            // inputs), dynamic state, and masked RTV attachments via `begin_mesh_for(true, true)`.
-            let (e, _p) = self.begin_mesh_for(true, true)?;
+            // inputs), dynamic state, and masked RTV attachments via `begin_mesh_for(true, true, None)`.
+            let (e, _p) = self.begin_mesh_for(true, true, None)?;
             let ex = Expander::Mesh.get(&formats, p.sample_count)?;
             let (icb, location) =
                 crate::mesh::alloc_mesh_icb(cb_ptr, alloc_key, max_count, has_object)?;

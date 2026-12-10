@@ -1396,14 +1396,7 @@ fn expected_keys_for_recipe(
                 dsv_format: *dsv_format,
                 sample_count: *sample_count,
             };
-            let keys = MeshPipeline::expected_cache_keys(
-                &rs,
-                &md,
-                *with_icb,
-                *immut_opt,
-                *pso_opt_v2,
-            )?;
-            Ok(keys.into_iter().map(ExpectedCacheKey::Render).collect())
+            MeshPipeline::expected_cache_keys(&rs, &md, *with_icb, *immut_opt, *pso_opt_v2)
         }
         PsoRecipe::Geometry {
             rs_hash,

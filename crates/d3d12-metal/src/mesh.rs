@@ -132,6 +132,9 @@ pub struct MeshPipeline {
     pub blend: BlendState,
     pub depth_stencil: Retained<MtlDepthStencil>,
     pub(crate) native_depth: NativeDepth,
+    /// Only installed on eligible read-only equality draws. Also prewarmed
+    /// for the corresponding portable recipe, where depth state is absent.
+    pub(crate) fragment_visibility: Option<Retained<MtlComputePso>>,
     pub depth_bounds: bool,
     pub rtv_formats: Vec<u32>,
     pub dsv_format: u32,
@@ -198,6 +201,7 @@ fn mtl_size(t: [u32; 3]) -> MTLSize {
 }
 
 mod stages;
+mod visibility;
 
 impl MeshPipeline {
     #[inline(always)]
@@ -281,7 +285,8 @@ impl MeshPipeline {
         with_icb: bool,
         immut_opt: bool,
         pso_opt_v2: bool,
-    ) -> Result<Vec<u128>, String> {
+    ) -> Result<Vec<crate::metal::pso_manifest::ExpectedCacheKey>, String> {
+        use crate::metal::pso_manifest::ExpectedCacheKey::{Compute, Render};
         let (blend, _mtl_rtvs, _rtv_count) =
             crate::metal::pipeline::resolve_render_targets_and_blend(&d.blend, &d.rtv_formats, d.sample_count)?;
         let MeshStages { amplification, mesh, pixel } =
@@ -329,9 +334,12 @@ impl MeshPipeline {
             pso_opt_v2,
         );
         let mix = |base| mix_tbuf_cache_key(base, has_tbuf_r, has_tbuf_w, init_r, init_w);
-        let mut out = vec![mix(pso_key)];
+        let mut out = vec![Render(mix(pso_key))];
         if with_icb {
-            out.push(mix(pso_key ^ MESH_ICB_PSO_KEY_SALT));
+            out.push(Render(mix(pso_key ^ MESH_ICB_PSO_KEY_SALT)));
+        }
+        if let Some(check) = visibility::Companion::plan(d, &mesh, pixel.as_deref())? {
+            out.push(Compute(check.key));
         }
         Ok(out)
     }
@@ -394,6 +402,11 @@ impl MeshPipeline {
         };
         let colors =
             crate::metal::pipeline::NativeFragment::linked_colors(&mesh, pixel.as_deref())?;
+        let ds = if d.dsv_format == 0 { DepthStencilState::without_depth_stencil() } else { d.depth_stencil };
+        let fragment_visibility = visibility::Companion::plan(d, &mesh, pixel.as_deref())?
+            .map(|check| check.build(cache, plib.as_deref().ok_or("missing pixel library")?))
+            .transpose()?
+            .filter(|_| visibility::eligible(&ds, &d.raster, &blend));
         let build_desc = |icb_support: bool| -> Retained<MTL4MeshRenderPipelineDescriptor> {
             let desc = MTL4MeshRenderPipelineDescriptor::new();
             if let Some(f) = &obj_fn {
@@ -673,7 +686,6 @@ impl MeshPipeline {
         let as_plans = as_access.as_ref().map(crate::metal::pipeline::StageSlotPlans::from_access);
         let ms_plans = crate::metal::pipeline::StageSlotPlans::from_access(&ms_access);
         let ps_plans = ps_access.as_ref().map(crate::metal::pipeline::StageSlotPlans::from_access);
-        let ds = if d.dsv_format == 0 { DepthStencilState::without_depth_stencil() } else { d.depth_stencil };
         Ok(MeshPipeline {
             uid,
             waves,
@@ -709,6 +721,7 @@ impl MeshPipeline {
             blend,
             depth_stencil: depth_stencil_state(&ds)?,
             native_depth: NativeDepth::new(mesh.producer.is_native(), d.dsv_format, &ds),
+            fragment_visibility,
             depth_bounds: ds.depth_bounds,
             rtv_formats: d.rtv_formats.clone(),
             dsv_format: d.dsv_format,
