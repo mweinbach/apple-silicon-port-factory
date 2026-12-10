@@ -9,6 +9,7 @@ const FILTERED: &[u8] = include_bytes!("../fixtures/indexed_draw.filtered.dxil")
 const ITERATION: &[u8] = include_bytes!("../fixtures/indexed_draw.iteration.dxil");
 const ROOTED: &[u8] = include_bytes!("../fixtures/indexed_draw.rooted.dxil");
 const CLIPPED: &[u8] = include_bytes!("../fixtures/indexed_draw.clipped.dxil");
+const FIELDS: &[u8] = include_bytes!("../fixtures/indexed_draw.fields.dxil");
 const DEPENDENT: &[u8] = include_bytes!("../fixtures/indexed_draw.dependent.dxil");
 const EDGES: &[u8] = include_bytes!("../fixtures/indexed_draw.edges.dxil");
 const REPEATED: &[u8] = include_bytes!("../fixtures/indexed_draw.repeated.dxil");
@@ -209,6 +210,76 @@ fn quad_loop_batches_only_read_only_iterations_before_a_derivative() {
             let unchanged = lower(bytes, true);
             assert_eq!(plain.msl, unchanged.msl);
             assert!(!unchanged.msl.contains("quad_min(pf_order)"));
+        }
+    }
+}
+
+#[test]
+fn structured_fields_share_a_guard_only_for_a_complete_element() {
+    use crate::runtime::DescriptorTableEntry as Slot;
+    let rs = layout();
+    let opts = CompileOptions::default();
+    for base in [Passes::NONE, Passes::default()] {
+        let lower = |bytes: &[u8], record_reads| {
+            translate_with_passes(
+                &CompileRequest::new(bytes, Some(&rs), &opts),
+                Passes {
+                    record_reads,
+                    ..base
+                },
+            )
+            .unwrap()
+        };
+        let before = lower(FIELDS, false);
+        let after = lower(FIELDS, true);
+        assert_eq!(before.access, after.access);
+        assert_eq!(before.fragment_gradients, after.fragment_gradients);
+        let record = after
+            .access
+            .iter()
+            .find(|a| a.space == 2 && a.register == 3)
+            .unwrap();
+        assert_eq!(record.kind, ResourceKind::Structured { stride: 28 });
+        record.check_descriptor(&Slot::NULL).unwrap();
+        record.check_descriptor(&Slot::buffer(12, 56)).unwrap();
+        for size in [4, 24, 32, 52, 60] {
+            assert!(record.check_descriptor(&Slot::buffer(12, size)).is_err());
+        }
+        assert!(!before.msl.contains(" structured record"));
+        assert_eq!(after.msl.matches(" structured record").count(), 1);
+        assert_eq!(
+            after
+                .msl
+                .matches("p != nullptr && base + 28ul <= size")
+                .count(),
+            1
+        );
+        let lanes = after.msl.matches("p[(base >> 2) + ").count();
+        assert_eq!(
+            before.msl.matches("pf_load(").count(),
+            after.msl.matches("pf_load(").count() + lanes
+        );
+        assert!(lanes >= 4);
+        for word in [1, 2, 5, 6] {
+            assert_eq!(
+                after
+                    .msl
+                    .matches(&format!("p[(base >> 2) + {word}ul]"))
+                    .count(),
+                1
+            );
+        }
+        assert_eq!(
+            after
+                .optimizations
+                .iter()
+                .filter(|op| op.pass == "record_reads")
+                .count(),
+            1
+        );
+        // Byte-address and constant buffers have different bounds rules.
+        for bytes in [PS, DEPENDENT, ITERATION] {
+            assert_eq!(lower(bytes, true).msl, lower(bytes, false).msl);
         }
     }
 }
@@ -486,6 +557,7 @@ fn offline_indexed_draw_libraries() {
             REPEATED,
             EDGES,
             DEPENDENT,
+            FIELDS,
             ITERATION,
             CLIPPED,
             ROOTED,

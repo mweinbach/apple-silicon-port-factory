@@ -157,6 +157,15 @@ and then the lowest lane at that site. A loop with a discard, derivative,
 nested loop, effect, unrecognized operation or ambiguous exit keeps its
 original schedule. A root SRV with no view length also rules out the pass. The pass uses a separate cache namespace.
 
+The opt-in `experimental-structured-fields` feature checks one complete
+structured SRV element for successive reads through the same static
+table handle and SSA index. The descriptor validator already rejects
+partial elements. The emitter proves the last byte of each live field
+fits in the stride, widens the index before multiplication and checks
+the pointer and view length before accessing memory. Null and out-of-view
+loads return zero. Raw views, dynamic field offsets, root addresses and
+atomic aliases retain the existing checks.
+
 For compute, `terminal_texture_writes` can omit the per-thread fence after
 an ordinary texture store. [MSL §6.13.17](https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf)
 defines the fence in terms of later reads by that thread. The pass walks

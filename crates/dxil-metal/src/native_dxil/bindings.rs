@@ -577,6 +577,8 @@ pub(super) struct Plan {
     pub branch_regions: bool,
     /// Structured iterations before a subsequent fragment derivative.
     pub quad_read_loops: super::emit::QuadReadLoops,
+    /// Fixed offsets within a single checked structured SRV element.
+    pub record_reads: super::emit::RecordReads,
     /// Whole blocks scheduled after the last fragment collective.
     pub fragment_tail: std::collections::BTreeSet<usize>,
     /// Result to the packed plane helper kind (line or single location).
@@ -637,6 +639,7 @@ impl Plan {
             group_guards: false,
             branch_regions: false,
             quad_read_loops: Default::default(),
+            record_reads: Default::default(),
             fragment_tail: Default::default(),
             shared_filters: Default::default(),
             shared_gradients: Default::default(),

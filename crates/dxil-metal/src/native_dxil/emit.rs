@@ -11,9 +11,11 @@ use std::fmt::Write;
 mod fixed_level;
 mod flow;
 mod gradients;
+mod record_reads;
 mod sample_join;
 mod sample_run;
 pub(super) use flow::QuadReadLoops;
+pub(super) use record_reads::RecordReads;
 pub(super) use sample_join::SampleJoins;
 pub(super) use sample_run::SampleRuns;
 
@@ -400,6 +402,12 @@ pub(super) fn body_with(
                 }
             }
             if let Some(id) = i.result {
+                if plan
+                    .record_reads
+                    .emit(&mut text, ir, plan, &b.code, index, id)?
+                {
+                    continue;
+                }
                 if plan.texture_loads.emit(&mut text, ir, plan, &b.code, id)? {
                     continue;
                 }

@@ -31,6 +31,8 @@ const TAIL: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.tail.dxil");
 const ITERATION: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.iteration.dxil");
+const FIELDS: &[u8] =
+    include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.fields.dxil");
 const DEPENDENT: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.dependent.dxil");
 const EDGES: &[u8] =
@@ -492,6 +494,7 @@ pub(super) fn run(q: &Queue) {
     repeated_reads(q);
     joined_reads(q);
     dependent_reads(q);
+    structured_fields(q);
     quad_read_iterations(q);
     independent_loops(q);
     vertex::run(q);
@@ -715,6 +718,40 @@ fn quad_read_iterations(q: &Queue) {
                 );
             }
         }
+    }
+}
+
+fn structured_fields(q: &Queue) {
+    let f = Draw::with(q, VS, FIELDS);
+    f.sampler();
+    f.write(TILE + 32, Some(&f.b), mip(1));
+    let view = desc(&[0, 1, 0x1688, 0, 0, 0, 2, 28, 0]);
+    let mut words = [GUARD; 21];
+    for (i, fields) in [[2., 3., 4.], [5., 6., 7.]].into_iter().enumerate() {
+        let fields: [f32; 3] = fields;
+        words[7 * i + 1] = fields[0].to_bits();
+        words[7 * i + 2] = fields[1].to_bits();
+        words[7 * i + 5] = fields[2].to_bits();
+        words[7 * i + 6] = 8 + i as u32;
+    }
+    // A third element exists in the allocation but lies outside the SRV.
+    let records = buffer(&words);
+    let jobs = [7, 8];
+    let a = [2., 3., 4., 19.];
+    let b = [5., 6., 7., 42.];
+    let zero_a = [0., 0., 0., 11.];
+    let zero_b = [0., 0., 0., 33.];
+    for mesh in [false, true] {
+        f.write(RAW + 3, Some(&records), view);
+        f.submit(q, f.direct(mesh, 4, [0; 4]), jobs, None, None);
+        f.expect([a, b, zero_a, zero_b]);
+        // Multiplication of the large element index must not wrap to
+        // the first record. The guest's addition itself is uint32.
+        f.submit(q, f.direct(mesh, 4, [0, u32::MAX, 0, 0]), jobs, None, None);
+        f.expect([zero_a, [2., 3., 4., 41.], [5., 6., 7., 20.], zero_b]);
+        f.write(RAW + 3, None, view);
+        f.submit(q, f.direct(mesh, 4, [0; 4]), jobs, None, None);
+        f.expect([zero_a, zero_b, zero_a, zero_b]);
     }
 }
 

@@ -25,6 +25,8 @@ pub struct Passes {
     pub branch_regions: bool,
     /// Vote on ordered descriptor failures once per independent iteration.
     pub quad_read_loops: bool,
+    /// Share a structured SRV element guard across multiple fragment reads.
+    pub record_reads: bool,
     /// Emit independent fragment loops after all derivative and quad votes.
     pub fragment_tail: bool,
     /// Share packed-texture fallback code in repeated plane samples.
@@ -77,6 +79,7 @@ impl Passes {
         group_guards: false,
         branch_regions: false,
         quad_read_loops: false,
+        record_reads: false,
         fragment_tail: false,
         share_filters: false,
         share_gradients: false,
@@ -112,6 +115,7 @@ impl Default for Passes {
             group_guards: cfg!(feature = "experimental-scope-guards"),
             branch_regions: cfg!(feature = "experimental-branch-regions"),
             quad_read_loops: cfg!(feature = "experimental-quad-read-loops"),
+            record_reads: cfg!(feature = "experimental-structured-fields"),
             fragment_tail: cfg!(feature = "experimental-fragment-tail"),
             share_filters: cfg!(feature = "experimental-shared-filters"),
             share_gradients: cfg!(feature = "experimental-shared-gradients"),

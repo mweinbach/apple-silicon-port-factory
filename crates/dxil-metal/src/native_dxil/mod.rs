@@ -509,6 +509,9 @@ fn plan_emission(
     } else {
         if ordinary_draw {
             indexed::draw::derive(stage, ir, plan);
+            if stage == ShaderStage::Fragment && passes.record_reads {
+                plan.record_reads = emit::RecordReads::derive(ir, plan, optimizations);
+            }
             if passes.fragment_tail {
                 emit::plan_fragment_tail(ir, plan, optimizations);
             }
