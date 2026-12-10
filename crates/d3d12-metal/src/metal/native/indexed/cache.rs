@@ -20,6 +20,9 @@ use std::{
     sync::Arc,
 };
 
+#[cfg(feature = "experimental-indexed-suffixes")]
+mod suffix;
+
 // At most one full draw's and dispatch's worth of recent ranges. Evicting
 // scratch never invalidates packed bytes already referenced by a report.
 const LIMIT: usize = dxil_metal::native_dxil::indexed::draw::SLOTS + 2;
@@ -165,10 +168,22 @@ impl<'a> Cache<'a> {
             if let Some(n) = self.0.iter().position(|t| t.key == key) {
                 self.0[n..].rotate_left(1);
             } else {
+                #[cfg(feature = "experimental-indexed-suffixes")]
+                let table = match self
+                    .0
+                    .iter()
+                    .rev()
+                    .find_map(|t| t.suffix(&key).map(|skip| (t, skip)))
+                {
+                    Some((t, skip)) => t.rebase(key, skip),
+                    None => Table::resolve(key, live, a, count),
+                };
+                #[cfg(not(feature = "experimental-indexed-suffixes"))]
+                let table = Table::resolve(key, live, a, count);
                 if self.0.len() == LIMIT {
                     self.0.remove(0);
                 }
-                self.0.push(Table::resolve(key, live, a, count));
+                self.0.push(table);
             }
             Some(
                 self.0

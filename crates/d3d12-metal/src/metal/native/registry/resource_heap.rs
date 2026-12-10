@@ -70,6 +70,18 @@ type IndexedWrite = Result<Option<(Generation, Slot)>, &'static str>;
 pub(in crate::metal::native) struct IndexedRange(Range<usize>);
 
 impl IndexedRange {
+    #[cfg(feature = "experimental-indexed-suffixes")]
+    pub(in crate::metal::native) fn suffix_offset(&self, inside: &Self) -> Option<u32> {
+        if self.0.end != inside.0.end || inside.0.is_empty() {
+            return None;
+        }
+        let bytes = inside.0.start.checked_sub(self.0.start)?;
+        if bytes == 0 || bytes % STRIDE != 0 {
+            return None;
+        }
+        u32::try_from(bytes / STRIDE).ok()
+    }
+
     pub(in crate::metal::native) fn count(&self) -> u32 {
         // The pinned heap has a u32 slot count in both cases.
         (self.0.len() / STRIDE) as u32
@@ -834,4 +846,25 @@ pub unsafe fn copy(dst: usize, src: usize, count: usize) {
     #[cfg(target_os = "macos")]
     crate::metal::dispatch_snapshot::slots::copy(dst, src, count);
     descriptor::publish_desc_heap_range(dst, count * STRIDE);
+}
+
+#[cfg(feature = "experimental-indexed-suffixes")]
+#[test]
+fn only_aligned_strict_suffixes_of_the_same_physical_interval() {
+    let n = 131;
+    let at = 3;
+    let end = at + n * STRIDE;
+    let full = IndexedRange(at..end);
+    for skip in 1..n {
+        let cut = at + skip * STRIDE;
+        assert_eq!(
+            full.suffix_offset(&IndexedRange(cut..end)),
+            Some(skip as u32)
+        );
+        assert_eq!(full.suffix_offset(&IndexedRange(cut + 1..end)), None);
+        assert_eq!(full.suffix_offset(&IndexedRange(cut..end + STRIDE)), None);
+        assert_eq!(IndexedRange(cut..end).suffix_offset(&full), None);
+    }
+    assert_eq!(full.suffix_offset(&full), None);
+    assert_eq!(full.suffix_offset(&IndexedRange(end..end)), None);
 }

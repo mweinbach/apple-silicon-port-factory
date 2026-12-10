@@ -32,6 +32,8 @@ mod null_regions;
 mod packed_taps;
 #[path = "indexed_draw/passes.rs"]
 mod passes;
+#[path = "indexed_draw/suffix.rs"]
+mod suffix;
 #[path = "indexed_draw/reuse.rs"]
 mod reuse;
 #[path = "indexed_draw/shared_outputs.rs"]
@@ -151,12 +153,23 @@ impl Draw {
     }
 
     fn with_argument(q: &Queue, vs: &[u8], ps: &[u8], strip_cut: u32, argument: Param) -> Self {
+        Self::with_texture_count(q, vs, ps, strip_cut, argument, 65)
+    }
+
+    fn with_texture_count(
+        q: &Queue,
+        vs: &[u8],
+        ps: &[u8],
+        strip_cut: u32,
+        argument: Param,
+        count: u32,
+    ) -> Self {
         let rs = signature(
             vec![
                 argument,
                 Param::DescriptorTable(vec![range(Class::Srv, 0, 0, 1, 0)]),
                 Param::DescriptorTable(vec![range(Class::Srv, 0, 2, 65, 2)]),
-                Param::DescriptorTable(vec![range(Class::Srv, 0, 1, 65, 1)]),
+                Param::DescriptorTable(vec![range(Class::Srv, 0, 1, count, 1)]),
                 Param::DescriptorTable(vec![range(Class::Sampler, 0, 0, 1, 0)]),
             ],
             vec![],
@@ -592,6 +605,7 @@ pub(super) fn run(q: &Queue) {
     passes::run(q);
     terminal(q);
     repeated_reads(q);
+    suffix::run(q);
     rebased_reads(q);
     page_runs(q);
     page_groups(q);
