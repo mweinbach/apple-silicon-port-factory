@@ -20,6 +20,9 @@ const EDGES: &[u8] = include_bytes!("../fixtures/indexed_draw.edges.dxil");
 const EXTENTS: &[u8] = include_bytes!("../fixtures/indexed_draw.extents.dxil");
 const SEPARATE: &[u8] = include_bytes!("../fixtures/indexed_draw.separate.dxil");
 const PARTIAL: &[u8] = include_bytes!("../fixtures/indexed_draw.partial.dxil");
+const CHANNELS: &[u8] = include_bytes!("../fixtures/indexed_draw.channels.dxil");
+const DRIFTING: &[u8] = include_bytes!("../fixtures/indexed_draw.drifting.dxil");
+const REPLACE_ONE: &[u8] = include_bytes!("../fixtures/indexed_draw.replaceone.dxil");
 const MIXED: &[u8] = include_bytes!("../fixtures/indexed_draw.mixed.dxil");
 const GROUPS: &[u8] = include_bytes!("../fixtures/indexed_draw.groups.dxil");
 const PREFIX: &[u8] = include_bytes!("../fixtures/indexed_draw.prefix.dxil");
@@ -200,6 +203,49 @@ fn texture_lookup(t: &Translation) -> &'static str {
     } else {
         assert!(!t.msl.contains(by_page));
         by_directory
+    }
+}
+
+#[test]
+fn channel_vectors_require_four_unaliased_sample_components() {
+    let rs = layout();
+    let opts = CompileOptions::default();
+    for base in [Passes::NONE, Passes::default()] {
+        let lower = |bytes: &[u8], channel_vectors| {
+            translate_with_passes(
+                &CompileRequest::new(bytes, Some(&rs), &opts),
+                Passes {
+                    channel_vectors,
+                    ..base
+                },
+            )
+            .unwrap()
+        };
+        for blob in [CHANNELS, DRIFTING] {
+            let a = lower(blob, false);
+            let mut b = lower(blob, true);
+            assert!(a.msl.contains("uint pf_mem"));
+            assert!(!b.msl.contains("pf_mem"));
+            assert!(b.msl.contains("]; // sampled channel"));
+            assert_eq!(
+                b.optimizations
+                    .iter()
+                    .filter(|o| o.pass == "channel_vectors")
+                    .count(),
+                1
+            );
+            for expr in ["pf_indexed_fault(", "is_null_texture(t.tex)", ".sample("] {
+                let n = a.msl.matches(expr).count();
+                assert!(n != 0);
+                assert_eq!(b.msl.matches(expr).count(), n);
+            }
+            b.msl = a.msl.clone();
+            b.optimizations.retain(|o| o.pass != "channel_vectors");
+            assert_eq!(b, a);
+        }
+        for blob in [REPLACE_ONE, LEVELS] {
+            assert_eq!(lower(blob, false), lower(blob, true));
+        }
     }
 }
 
@@ -1403,6 +1449,9 @@ fn offline_indexed_draw_libraries() {
             GROUPS,
             MIXED,
             PREFIX,
+            CHANNELS,
+            DRIFTING,
+            REPLACE_ONE,
             EXTENTS,
             SEPARATE,
             PARTIAL,

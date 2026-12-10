@@ -195,6 +195,14 @@ checked slot from a dominating group within the same page run. Other
 requests on that path keep their own checks. A shared fault routine
 arbitrates the first report with the same atomics.
 
+The opt-in `experimental-channel-vectors` pass recognizes a private
+four-float array initialized from the four components of one SampleLevel
+result. A single load masked to lanes 0 through 3 can read the original
+vector directly. An aliasing store, another consumer of the allocation,
+a different source, or a control-flow edge between transfers prevents
+the transformation. Sampler, resource and null handling stay at the
+original sample site.
+
 The opt-in `experimental-predicated-scalars` pass uses Metal selects for
 fractional parts and checked float-to-integer conversions in compute and
 ordinary fragment stages. The conversion sees an in-range operand even

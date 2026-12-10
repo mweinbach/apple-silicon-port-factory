@@ -53,6 +53,8 @@ pub struct Passes {
     pub share_pages: bool,
     /// Check aligned straight-line page members together after all derivatives.
     pub group_page_slots: bool,
+    /// Keep a bounded selection from one sampled color in its source vector.
+    pub channel_vectors: bool,
     /// Reuse a dominating level-zero view query for later mip dimensions.
     pub mip_extents: bool,
     /// Guard exceptional scalar operands with selects before evaluating them.
@@ -116,6 +118,7 @@ impl Passes {
         predicated_pages: false,
         share_pages: false,
         group_page_slots: false,
+        channel_vectors: false,
         mip_extents: false,
         predicated_scalars: false,
         reuse_texture_slots: false,
@@ -163,6 +166,7 @@ impl Default for Passes {
             predicated_pages: cfg!(feature = "experimental-predicated-pages"),
             share_pages: cfg!(feature = "experimental-shared-pages"),
             group_page_slots: cfg!(feature = "experimental-page-groups"),
+            channel_vectors: cfg!(feature = "experimental-channel-vectors"),
             mip_extents: cfg!(feature = "experimental-mip-extents"),
             predicated_scalars: cfg!(feature = "experimental-predicated-scalars"),
             reuse_texture_slots: cfg!(feature = "experimental-indexed-reuse"),

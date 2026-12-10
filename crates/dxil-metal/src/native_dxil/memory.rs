@@ -17,6 +17,7 @@ use std::{
 
 pub(super) mod atomic;
 pub(super) mod barrier;
+mod channels;
 pub(super) mod uav;
 mod vectors;
 
@@ -117,6 +118,7 @@ pub(super) fn check(ir: &Shader, i: &Inst, ty: Ty, op: &Access) -> Result<()> {
 #[derive(Default)]
 pub(super) struct Layout {
     vectors: Option<Box<vectors::Plan>>,
+    channels: Option<Box<channels::Plan>>,
     /// Every executable alias, including loop-carried pointers, resolves to
     /// a single allocation. Pointers to unrelated objects cannot be merged.
     pub origins: BTreeMap<Id, Id>,
@@ -144,9 +146,18 @@ impl Layout {
         self.vectors = vectors::derive(ir, self, changes);
     }
 
+    pub(super) fn plan_channels(&mut self, ir: &Shader, changes: &mut Vec<super::Optimization>) {
+        self.channels = channels::derive(ir, self, changes);
+    }
+
     /// Only byte-address arithmetic made dead by coalesced transfers.
     pub(super) fn omitted_address(&self, id: Id) -> bool {
         self.vectors.as_ref().is_some_and(|p| p.omit.contains(&id))
+    }
+
+    /// Private array promotion can also consume single-use scalar extractions.
+    pub(super) fn omitted_value(&self, id: Id) -> bool {
+        self.omitted_address(id) || self.channels.as_ref().is_some_and(|p| p.omit.contains(&id))
     }
 
     /// Discard only the return value of an update with no live consumer.
@@ -352,6 +363,9 @@ pub(super) fn declarations(s: &mut String, ir: &Shader, l: &Layout) {
         }
     }
     for (&id, words) in &l.locals {
+        if l.omitted_value(id) {
+            continue;
+        }
         writeln!(s, "  uint pf_mem{id}[{words}];").unwrap();
     }
     if !l.entry_words.is_empty() {
@@ -376,6 +390,17 @@ pub(super) fn declarations(s: &mut String, ir: &Shader, l: &Layout) {
 }
 
 pub(super) fn emit(s: &mut String, ir: &Shader, l: &Layout, i: &Inst, op: &Access) -> Result<()> {
+    if let Some(plan) = &l.channels {
+        if matches!(op, Access::Store) && plan.omit.contains(&i.args[0]) {
+            return Ok(());
+        }
+        if let Some(id) = i.result {
+            if let Some((src, index)) = plan.loads.get(&id) {
+                writeln!(s, "  v{id} = v{src}[v{index}]; // sampled channel").unwrap();
+                return Ok(());
+            }
+        }
+    }
     if let Some(plan) = &l.vectors {
         if plan.emit(s, ir, l, i)? {
             return Ok(());

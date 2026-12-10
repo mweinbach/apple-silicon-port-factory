@@ -541,6 +541,9 @@ fn plan_emission(
             );
         }
     }
+    if stage == ShaderStage::Fragment && ordinary_draw && passes.channel_vectors {
+        plan.memory.plan_channels(ir, optimizations);
+    }
     if stage == ShaderStage::Fragment && ordinary_draw && passes.constant_srvs {
         plan.constant_srvs = emit::ConstantSrvs::derive(ir, plan, optimizations);
     }

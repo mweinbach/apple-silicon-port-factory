@@ -112,6 +112,9 @@ fn main() {
     if cfg!(feature = "experimental-shared-texture-base") {
         key.bytes(b"experimental-shared-texture-base");
     }
+    if cfg!(feature = "experimental-channel-vectors") {
+        key.bytes(b"experimental-channel-vectors");
+    }
     if cfg!(feature = "experimental-page-groups") {
         key.bytes(b"experimental-page-groups");
     }

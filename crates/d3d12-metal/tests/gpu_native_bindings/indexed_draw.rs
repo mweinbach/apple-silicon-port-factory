@@ -43,6 +43,12 @@ const EDGES: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.edges.dxil");
 const EXTENTS: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.extents.dxil");
+const CHANNELS: &[u8] =
+    include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.channels.dxil");
+const DRIFTING: &[u8] =
+    include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.drifting.dxil");
+const REPLACE_ONE: &[u8] =
+    include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.replaceone.dxil");
 const MIXED: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.mixed.dxil");
 const GROUPS: &[u8] =
@@ -558,6 +564,7 @@ pub(super) fn run(q: &Queue) {
     page_runs(q);
     page_groups(q);
     mixed_page_group(q);
+    channel_vectors(q);
     mip_extents(q);
     joined_reads(q);
     dependent_reads(q);
@@ -1221,6 +1228,108 @@ fn mip_extents(q: &Queue) {
             None,
             Some("texture SRV t33"),
         );
+    }
+}
+
+fn channel_vectors(q: &Queue) {
+    fn upload(q: &Queue, pixels: [u32; 8]) -> Resource {
+        let tex = texture(2, 1, 2, 0);
+        let src = buffer(&[0; 64]);
+        write(&src, &pixels.map(|x| (x as f32).to_bits()));
+        let alloc = CommandAllocator::new(ListType::Direct).unwrap();
+        let mut list = CommandList::new(ListType::Direct).unwrap();
+        list.begin(&alloc).unwrap();
+        list.copy_texture_region(
+            CopyLoc::Subresource(&tex, 1),
+            [0; 3],
+            CopyLoc::Footprint(&src, footprint(2, 1)),
+            None,
+        )
+        .unwrap();
+        list.close().unwrap();
+        q.try_submit(&[&list.cb]).unwrap();
+        q.wait_idle();
+        tex
+    }
+
+    let pixels = [
+        [1, 3, 5, 7, 2, 4, 6, 8],
+        [11, 13, 15, 17, 12, 14, 16, 18],
+        [23, 29, 31, 37, 24, 30, 32, 38],
+        [41, 43, 47, 53, 42, 44, 48, 54],
+    ];
+    let tiles = pixels.map(|p| Box::new(upload(q, p)));
+    let jobs = [7, 7];
+    for code in [CHANNELS, DRIFTING, REPLACE_ONE] {
+        let mut f = Draw::with(q, VS, code);
+        f.sampler();
+        for (i, tile) in tiles.iter().enumerate() {
+            f.write(TILE + 31 + i, Some(tile), mip(1));
+        }
+        f.write(TILE + 64, None, mip(1));
+        let expected = |mode: u32, side: u32, dense: bool, odd: u32| {
+            let count = (mode + (odd & side)) & 15;
+            let mut sum = [0u32; 4];
+            for i in 0..count {
+                let j = count - 1 - i;
+                let pixel = if code == DRIFTING { j & 1 } else { odd };
+                let tile = if dense { 0 } else { j / 4 };
+                let value = if code == REPLACE_ONE && i == 1 && j % 4 == side % 4 {
+                    127
+                } else {
+                    pixels[tile as usize][(pixel * 4 + j % 4) as usize]
+                };
+                sum[0] += value;
+                sum[1] += value * (j + 1);
+                sum[2] += value * (i + 1);
+                sum[3] += 1;
+            }
+            sum.map(|n| n as f32)
+        };
+        for mesh in [false, true] {
+            // Wrap to zero on one lane, vary the initial component and
+            // include partial groups on both sides of a page boundary.
+            for (count, side) in [
+                (0, 0),
+                (1, 1),
+                (2, 0),
+                (3, 1),
+                (4, 2),
+                (5, 3),
+                (7, 1),
+                (8, 0),
+                (11, 1),
+                (15, 1),
+            ] {
+                f.submit(q, f.direct(mesh, 4, [0, 31, count, side]), jobs, None, None);
+                let [a, b] = [0, 1].map(|odd| expected(count, side, false, odd));
+                f.expect([a, b, a, b]);
+            }
+            // A written null is a valid source. No request for t65
+            // exists when a group stops at four channels.
+            f.submit(
+                q,
+                f.direct(mesh, 4, [0, 64, 4, 3]),
+                jobs,
+                None,
+                Some("texture SRV t65 space 1, outside"),
+            );
+            f.submit(q, f.direct(mesh, 4, [0, 64, 4, 0]), jobs, None, None);
+            f.expect([[0., 0., 0., 4.]; 4]);
+            f.submit(
+                q,
+                f.direct(mesh, 4, [0, 30, 5, 0]),
+                jobs,
+                None,
+                Some("texture SRV t30 space 1, table slot 31"),
+            );
+        }
+        f.dense(views::srv_entry(Some(&tiles[0]), Some(&mip(1))).unwrap());
+        for mesh in [false, true] {
+            f.submit(q, f.direct(mesh, 4, [0, 31, 14, 1]), jobs, None, None);
+            let [a, b] = [0, 1].map(|odd| expected(14, 1, true, odd));
+            f.expect([a, b, a, b]);
+        }
     }
 }
 
