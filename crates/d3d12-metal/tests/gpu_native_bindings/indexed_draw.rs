@@ -20,6 +20,8 @@ mod distinct_mips;
 mod passes;
 #[path = "indexed_draw/reuse.rs"]
 mod reuse;
+#[path = "indexed_draw/shared_outputs.rs"]
+mod shared_outputs;
 #[path = "indexed_draw/vertex.rs"]
 mod vertex;
 #[path = "indexed_draw/visibility.rs"]
@@ -585,6 +587,7 @@ pub(super) fn run(q: &Queue) {
     repeat_levels(q);
     mip_extents(q);
     distinct_mips::run(q);
+    shared_outputs::run(q);
     joined_reads(q);
     dependent_reads(q);
     structured_fields(q);

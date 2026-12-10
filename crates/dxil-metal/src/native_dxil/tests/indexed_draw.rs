@@ -1,6 +1,7 @@
 use super::*;
 
 mod distinct_mips;
+mod shared_outputs;
 mod visibility;
 
 const VS: &[u8] = include_bytes!("../fixtures/indexed_draw.checked.dxil");
@@ -1808,6 +1809,9 @@ fn offline_indexed_draw_libraries() {
             distinct_mips::WRAP,
             distinct_mips::OTHER,
             distinct_mips::UNION,
+            shared_outputs::COLORS,
+            shared_outputs::ALTERED,
+            shared_outputs::EFFECT,
             SEPARATE,
             PARTIAL,
             EDGES,

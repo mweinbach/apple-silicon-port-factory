@@ -172,6 +172,9 @@ fn main() {
     if cfg!(feature = "experimental-fragment-tail") {
         key.bytes(b"experimental-fragment-tail");
     }
+    if cfg!(feature = "experimental-shared-pixel-outputs") {
+        key.bytes(b"experimental-shared-pixel-outputs");
+    }
     if cfg!(feature = "experimental-fragment-joins") {
         key.bytes(b"experimental-fragment-joins");
     }

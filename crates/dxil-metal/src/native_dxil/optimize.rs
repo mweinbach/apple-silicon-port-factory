@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 
 mod coordinates;
 mod identities;
+mod pixel_outputs;
 pub(super) use coordinates::{derive as coordinate_casts, CoordinateCast};
 
 /// Passes run in field order. Repeated rounds expose simplifications after
@@ -21,6 +22,8 @@ pub struct Passes {
     /// Widen finite legacy half operands in hardware on compute stages.
     pub half_widen: bool,
     pub prune_control_flow: bool,
+    /// Compute equivalent terminal pixel arms once, selecting only differing stores.
+    pub shared_pixel_outputs: bool,
     /// Shorten live ranges by grouping single-entry regions at emission.
     pub group_guards: bool,
     /// Emit single-predecessor intervals on their incoming edge in a checked compute loop.
@@ -118,6 +121,7 @@ impl Passes {
         native_saturate: false,
         half_widen: false,
         prune_control_flow: false,
+        shared_pixel_outputs: false,
         group_guards: false,
         branch_regions: false,
         quad_read_loops: false,
@@ -174,6 +178,7 @@ impl Default for Passes {
             native_saturate: cfg!(feature = "experimental-native-saturate"),
             half_widen: cfg!(feature = "experimental-half-widen"),
             prune_control_flow: true,
+            shared_pixel_outputs: cfg!(feature = "experimental-shared-pixel-outputs"),
             group_guards: cfg!(feature = "experimental-scope-guards"),
             branch_regions: cfg!(feature = "experimental-branch-regions"),
             quad_read_loops: cfg!(feature = "experimental-quad-read-loops"),
@@ -307,6 +312,10 @@ pub(super) fn run_with(
         if passes.prune_control_flow {
             prune(ir, &mut original, &mut changes)?;
             validate("prune_control_flow", ir, &changes)?;
+        }
+        if passes.shared_pixel_outputs && pixel_outputs::merge(ir, &original, &mut changes)? {
+            prune(ir, &mut original, &mut changes)?;
+            validate("shared_pixel_outputs", ir, &changes)?;
         }
         if passes.common_expressions {
             rewrite(ir, Rewrite::CommonExpressions, &mut changes)?;
