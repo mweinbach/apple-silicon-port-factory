@@ -19,6 +19,7 @@ fn legacy_rows_require_an_existing_entry_load_and_a_constant_root() {
                 Passes {
                     constant_cbv,
                     entry_words,
+                    constant_rows: false,
                     ..base
                 },
             )

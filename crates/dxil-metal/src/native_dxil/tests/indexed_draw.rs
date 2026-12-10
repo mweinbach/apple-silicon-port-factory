@@ -1,6 +1,7 @@
 use super::*;
 
 mod distinct_mips;
+mod constant_rows;
 mod entry_words;
 mod footprints;
 mod fractions;
@@ -1715,6 +1716,7 @@ fn root_cbv_word_selection_preserves_all_checks() {
                 Passes {
                     constant_cbv,
                     entry_words: false,
+                    constant_rows: false,
                     ..passes
                 },
             )
@@ -1969,11 +1971,13 @@ fn offline_indexed_draw_libraries() {
         let tools = MetalToolchain::discover(target).unwrap();
         let cbv = cbv_layout();
         entry_words::offline(&tools, &cbv, &opts);
+        constant_rows::offline(&tools, &cbv, &opts);
         let req = CompileRequest::new(COORDINATES, Some(&cbv), &opts);
         let t = translate_with_passes(
             &req,
             Passes {
                 constant_cbv: true,
+                constant_rows: false,
                 ..Passes::default()
             },
         )

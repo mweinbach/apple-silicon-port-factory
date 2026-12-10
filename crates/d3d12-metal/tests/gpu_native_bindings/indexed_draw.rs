@@ -14,6 +14,8 @@ use d3d12_metal::{
 use dxil_metal::{native::NativeBindings, ShaderStage};
 use objc2_metal::MTLCullMode;
 
+#[path = "indexed_draw/constant_rows.rs"]
+mod constant_rows;
 #[path = "indexed_draw/distinct_mips.rs"]
 mod distinct_mips;
 #[path = "indexed_draw/entry_words.rs"]
@@ -614,6 +616,7 @@ pub(super) fn run(q: &Queue) {
     null_regions::run(q);
     constant_cbv(q);
     entry_words::run(q);
+    constant_rows::run(q);
     loop_defaults::run(q);
     visibility::run(q);
     quad_read_iterations(q);

@@ -562,6 +562,9 @@ fn plan_emission(
         if passes.entry_words {
             plan.entry_words = emit::EntryWords::derive(ir, plan, optimizations);
         }
+        if passes.constant_rows {
+            plan.constant_rows = emit::ConstantRows::derive(ir, plan, optimizations);
+        }
     }
     if stage == ShaderStage::Fragment
         && ordinary_draw

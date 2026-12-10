@@ -8,6 +8,7 @@ use super::{
 };
 use std::fmt::Write;
 
+mod constant_rows;
 mod constant_srv;
 mod entry_words;
 mod fixed_level;
@@ -17,6 +18,7 @@ mod null_regions;
 mod record_reads;
 mod sample_join;
 mod sample_run;
+pub(super) use constant_rows::ConstantRows;
 pub(super) use constant_srv::ConstantSrvs;
 pub(super) use entry_words::EntryWords;
 pub(super) use flow::{FragmentTail, QuadReadLoops};
@@ -142,6 +144,7 @@ pub(super) fn preamble_for(plan: &Plan) -> String {
         plan.constant_srvs.declare(&mut s);
     }
     if !plan.constant_cbv.is_empty() || plan.constant_srvs.active() {
+        plan.constant_rows.declare(&mut s);
         s.push_str(CONSTANT_WORD);
     }
     if !plan.reciprocals.is_empty() {
@@ -373,6 +376,7 @@ pub(super) fn body_with(
     ir.sample_joins.declarations(s);
     plan.sample_guards.declare_footprints(s, ir, plan)?;
     plan.entry_words.verify(ir, plan)?;
+    plan.constant_rows.verify(ir, plan)?;
     let mut blocks = Vec::new();
     let mut split = None;
     for (n, b) in ir.blocks.iter().enumerate() {
@@ -908,13 +912,19 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
             }
             let constant_cbv = i.result.is_some_and(|id| plan.constant_cbv.contains(&id));
             let constant_srv = i.result.is_some_and(|id| plan.constant_srvs.contains(id));
+            let row = i.result.and_then(|id| plan.constant_rows.base(id));
             if constant_cbv {
                 let (Binding::Root { offset }, Kind::ConstantBuffer { bytes }) =
                     (r.binding, r.kind)
                 else {
                     return Err(invalid("constant CBV binding changed after verification"));
                 };
-                writeln!(s, "    constant uint* p = reinterpret_cast<constant PFConstantAddress*>(root + {})->data;\n    ulong size = {bytes}ul;", offset / 4).unwrap();
+                writeln!(s, "    constant uint* p = reinterpret_cast<constant PFConstantAddress*>(root + {})->data;", offset / 4).unwrap();
+                if row.is_some() {
+                    s.push_str("    constant uint* words = p != nullptr ? p : pf_zero_root;\n");
+                } else {
+                    writeln!(s, "    ulong size = {bytes}ul;").unwrap();
+                }
             } else if constant_srv {
                 constant_srv::bind(s, plan, r)?;
             } else if r.guarded_raw {
@@ -931,8 +941,10 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
             } else {
                 "pf"
             };
-            let base = buffer_offset(ir, i, r.kind)?;
-            writeln!(s, "    ulong base = {base};").unwrap();
+            if row.is_none() {
+                let base = buffer_offset(ir, i, r.kind)?;
+                writeln!(s, "    ulong base = {base};").unwrap();
+            }
             if let Some(id) = i.result {
                 let mask = *plan
                     .load_lanes
@@ -947,7 +959,11 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
                             } else {
                                 "uint"
                             };
-                        let load = format!("{prefix}_load(p, size, base + {}ul)", j * 4);
+                        let load = if let Some(start) = row {
+                            format!("words[{}]", start + j)
+                        } else {
+                            format!("{prefix}_load(p, size, base + {}ul)", j * 4)
+                        };
                         let word = super::inactive::loaded(s, plan, id, j, load);
                         writeln!(s, "    v{id}[{j}] = as_type<{component}>({word});").unwrap();
                     }
