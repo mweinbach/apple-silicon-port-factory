@@ -325,7 +325,8 @@ pub(super) fn body_with(
                 continue;
             }
             if let Some(id) = i.result {
-                if plan.load_lanes.get(&id) == Some(&0)
+                if plan.memory.omitted_address(id)
+                    || plan.load_lanes.get(&id) == Some(&0)
                     || matches!(plan.fusions.get(&id), Some(super::fused::Action::Product))
                 {
                     continue;

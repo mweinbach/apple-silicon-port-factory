@@ -18,6 +18,7 @@ use std::{
 pub(super) mod atomic;
 pub(super) mod barrier;
 pub(super) mod uav;
+mod vectors;
 
 pub(super) const PRIVATE: u32 = 0;
 pub(super) const SHARED: u32 = 3;
@@ -115,6 +116,7 @@ pub(super) fn check(ir: &Shader, i: &Inst, ty: Ty, op: &Access) -> Result<()> {
 
 #[derive(Default)]
 pub(super) struct Layout {
+    vectors: Option<Box<vectors::Plan>>,
     /// Every executable alias, including loop-carried pointers, resolves to
     /// a single allocation. Pointers to unrelated objects cannot be merged.
     pub origins: BTreeMap<Id, Id>,
@@ -138,6 +140,15 @@ pub(super) struct Layout {
 }
 
 impl Layout {
+    pub(super) fn plan_vectors(&mut self, ir: &Shader, changes: &mut Vec<super::Optimization>) {
+        self.vectors = vectors::derive(ir, self, changes);
+    }
+
+    /// Only byte-address arithmetic made dead by coalesced transfers.
+    pub(super) fn omitted_address(&self, id: Id) -> bool {
+        self.vectors.as_ref().is_some_and(|p| p.omit.contains(&id))
+    }
+
     /// Discard only the return value of an update with no live consumer.
     pub(super) fn atomic_destination(&self, i: &Inst) -> Result<Option<Id>> {
         let id = i.result.ok_or_else(|| invalid("missing atomic result"))?;
@@ -329,6 +340,8 @@ pub(super) fn declarations(s: &mut String, ir: &Shader, l: &Layout) {
                 write!(s, "0x{word:08x}u,").unwrap();
             }
             s.push_str("};\n");
+        } else if l.vectors.as_ref().is_some_and(|p| p.arrays.contains(&id)) {
+            writeln!(s, "  threadgroup uint4 pf_mem{id}[{}];", g.words / 4).unwrap();
         } else {
             let word = if l.atomics.contains(&id) {
                 "atomic_uint"
@@ -363,6 +376,11 @@ pub(super) fn declarations(s: &mut String, ir: &Shader, l: &Layout) {
 }
 
 pub(super) fn emit(s: &mut String, ir: &Shader, l: &Layout, i: &Inst, op: &Access) -> Result<()> {
+    if let Some(plan) = &l.vectors {
+        if plan.emit(s, ir, l, i)? {
+            return Ok(());
+        }
+    }
     let v = |n: usize| value(ir, i.args[n]);
     let expr = match op {
         Access::DescriptorIndex | Access::DescriptorLoad => {

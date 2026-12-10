@@ -488,6 +488,9 @@ fn plan_emission(
 ) {
     if stage == ShaderStage::Compute {
         compute_guards(ir, plan);
+        if passes.shared_vectors {
+            plan.memory.plan_vectors(ir, optimizations);
+        }
         if passes.reciprocal {
             refactor::plan_reciprocals(ir, plan, optimizations);
         }

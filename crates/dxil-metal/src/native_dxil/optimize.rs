@@ -32,6 +32,8 @@ pub struct Passes {
     /// Reuse a checked pixel texture slot for repeated reads of one handle.
     pub reuse_texture_slots: bool,
     pub common_expressions: bool,
+    /// Coalesce adjacent 32-bit words of a fully covered shared allocation.
+    pub shared_vectors: bool,
     pub dead_values: bool,
     /// Omit unobserved words of ordinary read-only table and inline loads.
     pub narrow_reads: bool,
@@ -75,6 +77,7 @@ impl Passes {
         share_gradients: false,
         reuse_texture_slots: false,
         common_expressions: false,
+        shared_vectors: false,
         dead_values: false,
         narrow_reads: false,
         terminal_texture_writes: false,
@@ -107,6 +110,7 @@ impl Default for Passes {
             share_gradients: cfg!(feature = "experimental-shared-gradients"),
             reuse_texture_slots: cfg!(feature = "experimental-indexed-reuse"),
             common_expressions: true,
+            shared_vectors: cfg!(feature = "experimental-shared-vectors"),
             dead_values: true,
             narrow_reads: true,
             terminal_texture_writes: true,
@@ -727,7 +731,7 @@ fn pure(i: &Inst) -> bool {
     }
 }
 
-fn bits(values: &[Value], id: Id) -> Option<u32> {
+pub(super) fn bits(values: &[Value], id: Id) -> Option<u32> {
     match values[id].data {
         Data::Zero => Some(0),
         Data::Bits(x) => x.try_into().ok(),

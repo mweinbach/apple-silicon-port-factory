@@ -22,6 +22,7 @@ mod precision;
 mod raster_order;
 mod sample_join;
 mod sample_run;
+mod shared_vectors;
 mod shared_zero;
 mod sampler_lod;
 mod selections;

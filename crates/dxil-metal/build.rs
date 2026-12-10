@@ -91,6 +91,9 @@ fn main() {
     if cfg!(feature = "experimental-scope-guards") {
         key.bytes(b"experimental-scope-guards");
     }
+    if cfg!(feature = "experimental-shared-vectors") {
+        key.bytes(b"experimental-shared-vectors");
+    }
     if cfg!(feature = "experimental-shared-gradients") {
         key.bytes(b"experimental-shared-gradients");
     }

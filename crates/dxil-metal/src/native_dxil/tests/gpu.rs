@@ -26,6 +26,7 @@ mod memory_cases;
 mod precision;
 mod sample_join;
 mod sample_run;
+mod shared_vectors;
 mod shared_zero;
 mod storage;
 mod subgroup_captures;
