@@ -162,3 +162,57 @@ fn carry_only_an_identical_footprint_from_the_sole_predecessor() {
         }
     }
 }
+
+pub(super) const TWO_LINES: &[u8] = include_bytes!("../../fixtures/indexed_draw.twolines.dxil");
+
+#[test]
+fn outline_the_builder_only_when_two_distinct_plans_exist() {
+    let rs = layout();
+    let opts = CompileOptions::default();
+    let translate = |code: &[u8], passes| {
+        translate_with_passes(&CompileRequest::new(code, Some(&rs), &opts), passes).unwrap()
+    };
+    for base in [Passes::NONE, Passes::default()] {
+        let inline = Passes {
+            share_gradients: true,
+            short_gradient_lines: true,
+            primary_mip: true,
+            shared_sample_guards: true,
+            linear_mip_pairs: true,
+            shared_footprints: true,
+            outline_footprints: false,
+            ..base
+        };
+        let outline = |p| Passes {
+            outline_footprints: true,
+            ..p
+        };
+        for code in [CHAIN, BYPASS, PAIRED, APART, LINES, VS, MS] {
+            assert_eq!(translate(code, inline), translate(code, outline(inline)));
+        }
+        let off = Passes {
+            shared_footprints: false,
+            ..inline
+        };
+        assert_eq!(
+            translate(TWO_LINES, off),
+            translate(TWO_LINES, outline(off))
+        );
+        let mut before = translate(TWO_LINES, inline);
+        let mut after = translate(TWO_LINES, outline(inline));
+        assert_eq!(before.msl.matches(" = pf_plan(").count(), 2);
+        assert_eq!(before.msl.matches(" = pf_planned(").count(), 4);
+        let signature = "inline PFPlanePlan pf_plan(";
+        assert_eq!(before.msl.matches(signature).count(), 1);
+        before.msl = before.msl.replace(
+            signature,
+            "static __attribute__((noinline)) PFPlanePlan pf_plan(",
+        );
+        let count = after.optimizations.len();
+        after
+            .optimizations
+            .retain(|o| o.pass != "outline_footprints");
+        assert_eq!(count - after.optimizations.len(), 1);
+        assert_eq!(after, before);
+    }
+}

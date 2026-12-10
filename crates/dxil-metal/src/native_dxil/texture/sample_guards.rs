@@ -15,6 +15,7 @@ pub(in crate::native_dxil) struct SampleGuards {
     pub(super) linear_mip_pairs: bool,
     pub(super) footprints: BTreeMap<Id, Id>,
     footprint_edges: bool,
+    pub(super) outline_footprints: bool,
     pub(super) guarded_endpoints: bool,
     slots: BTreeMap<Id, u32>,
 }
@@ -157,8 +158,20 @@ impl SampleGuards {
             out.footprint_edges = passes.footprint_edges;
             let groups = footprint_groups(ir, plan, out.footprint_edges);
             out.footprints = groups.leaders;
+            let mut builders = 0;
             for i in ir.blocks.iter().flat_map(|b| &b.code) {
                 if let Some(id) = i.result {
+                    if passes.outline_footprints && out.footprints.get(&id) == Some(&id) {
+                        builders += 1;
+                        if builders == 2 {
+                            out.outline_footprints = true;
+                            changes.push(Optimization::inst(
+                                "outline_footprints",
+                                i,
+                                "use one function to build distinct shared gradient plans",
+                            ));
+                        }
+                    }
                     if groups.carried.contains(&id) {
                         changes.push(Optimization::inst(
                             "footprint_edges",

@@ -9,6 +9,7 @@ enum Shape {
     Local,
     Chain,
     Bypass,
+    TwoLines,
 }
 
 fn ramp(q: &Queue, f: &Draw) -> Resource {
@@ -55,11 +56,15 @@ pub(super) fn run(q: &Queue) {
     exercise(q, Shape::Local);
     exercise(q, Shape::Chain);
     exercise(q, Shape::Bypass);
+    exercise(q, Shape::TwoLines);
 }
 
 fn exercise(q: &Queue, shape: Shape) {
     let ps: &[u8] = match shape {
         Shape::Local => PS,
+        Shape::TwoLines => include_bytes!(
+            "../../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.twolines.dxil"
+        ),
         Shape::Chain => include_bytes!(
             "../../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.chain.dxil"
         ),

@@ -82,7 +82,7 @@ fn main() {
     filter_headers("cube", &[rgb]);
     filter_headers("packed", &[rgb, ("PF_FIXED_AXIS", "_axis")]);
     filter_headers("lod", &[("PF_PLANE_WORDS", "_plane")]);
-    filter_headers("footprints", &[]);
+    filter_headers("footprints", &[("PF_OUTLINE_FOOTPRINTS", "_outline")]);
     let mut key = hash::KeyHasher::new("port-factory/native-compiler/v1");
     for name in ["Cargo.toml", "build.rs", "src"] {
         println!("cargo:rerun-if-changed={name}");

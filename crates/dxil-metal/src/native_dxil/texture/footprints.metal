@@ -24,7 +24,11 @@ struct PFPlanePlan {
     int exponent;
     int last_single;
 };
+#if defined(PF_OUTLINE_FOOTPRINTS)
+static __attribute__((noinline)) PFPlanePlan pf_plan(float2 dx, float2 dy) {
+#else
 inline PFPlanePlan pf_plan(float2 dx, float2 dy) {
+#endif
     PFLineAxes line = pf_axes(dx, dy);
     // The axis divided by any admitted extent must also stay normal.
     uint2 mag = as_type<uint2>(line.axis) & 0x7fffffffu;

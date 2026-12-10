@@ -70,6 +70,8 @@ pub struct Passes {
     pub shared_footprints: bool,
     /// Carry an explicit gradient plan from the sole predecessor.
     pub footprint_edges: bool,
+    /// Use one helper when two or more distinct gradient plans are built.
+    pub outline_footprints: bool,
     /// Resolve an explicit first or last level after the shared null check.
     pub guarded_endpoints: bool,
     /// Outline the full sampling operation for repeated explicit 2D gradients.
@@ -181,6 +183,7 @@ impl Passes {
         linear_mip_pairs: false,
         shared_footprints: false,
         footprint_edges: false,
+        outline_footprints: false,
         guarded_endpoints: false,
         share_gradients: false,
         short_gradient_lines: false,
@@ -255,6 +258,7 @@ impl Default for Passes {
             linear_mip_pairs: cfg!(feature = "experimental-linear-mip-pairs"),
             shared_footprints: cfg!(feature = "experimental-shared-footprints"),
             footprint_edges: cfg!(feature = "experimental-footprint-edges"),
+            outline_footprints: cfg!(feature = "experimental-outline-footprints"),
             guarded_endpoints: cfg!(feature = "experimental-guarded-endpoints"),
             share_gradients: cfg!(feature = "experimental-shared-gradients"),
             short_gradient_lines: cfg!(feature = "experimental-short-gradient-lines"),

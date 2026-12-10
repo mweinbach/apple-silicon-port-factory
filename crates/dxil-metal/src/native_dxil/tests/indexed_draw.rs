@@ -2008,6 +2008,7 @@ fn offline_indexed_draw_libraries() {
             footprints::APART,
             footprints::CHAIN,
             footprints::BYPASS,
+            footprints::TWO_LINES,
             fractions::FRACTIONS,
             null_regions::PAIR,
             null_regions::LOOP,
