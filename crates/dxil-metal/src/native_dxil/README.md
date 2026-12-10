@@ -278,6 +278,14 @@ merges on the [checked conversion](https://learn.microsoft.com/en-us/windows/win
 path. It never changes an address calculation's texture or residency
 checks.
 
+The opt-in `experimental-primary-mip` feature enables the shared
+gradient and explicit level helpers. For ordinary 2D samplers, choose
+the first mip before fetching. Point samples use the original rounding
+rule. Exact integers and clamped endpoints take one fetch. Interior
+blends use the same two endpoints, weight and order as before. Packed
+textures, zero-word samplers and nonzero offsets retain their existing
+paths.
+
 The optional `experimental-shared-levels` feature enables
 `experimental-shared-filters`. With four or more compatible explicit
 2D mip samples, the pixel shader shares the level selection, hardware

@@ -37,6 +37,8 @@ pub struct Passes {
     pub share_filters: bool,
     /// Share the full filter above repeated explicit 2D mip fallbacks.
     pub share_levels: bool,
+    /// Select the primary mip before issuing a shared 2D fetch.
+    pub primary_mip: bool,
     /// Outline the full sampling operation for repeated explicit 2D gradients.
     pub share_gradients: bool,
     /// Keep short lines inline in a shared 2D gradient, outline the general loop.
@@ -114,6 +116,7 @@ impl Passes {
         fragment_tail: false,
         share_filters: false,
         share_levels: false,
+        primary_mip: false,
         share_gradients: false,
         short_gradient_lines: false,
         coordinate_casts: false,
@@ -164,6 +167,7 @@ impl Default for Passes {
             fragment_tail: cfg!(feature = "experimental-fragment-tail"),
             share_filters: cfg!(feature = "experimental-shared-filters"),
             share_levels: cfg!(feature = "experimental-shared-levels"),
+            primary_mip: cfg!(feature = "experimental-primary-mip"),
             share_gradients: cfg!(feature = "experimental-shared-gradients"),
             short_gradient_lines: cfg!(feature = "experimental-short-gradient-lines"),
             coordinate_casts: cfg!(feature = "experimental-coordinate-casts"),

@@ -1131,6 +1131,7 @@ fn share_explicit_levels_only_after_matching_the_filter_and_offset() {
                 Passes {
                     share_filters,
                     share_levels,
+                    primary_mip: false,
                     ..base
                 },
             )
@@ -1189,6 +1190,72 @@ fn share_explicit_levels_only_after_matching_the_filter_and_offset() {
         b.optimizations.retain(|o| o.pass != "share_levels");
         b.msl.clone_from(&a.msl);
         assert_eq!(a, b);
+    }
+}
+
+#[test]
+fn primary_mip_only_combines_ordinary_shared_2d_fetches() {
+    let rs = layout();
+    let opts = CompileOptions::default();
+    for base in [Passes::NONE, Passes::default()] {
+        let translate = |code: &[u8], share, primary_mip| {
+            translate_with_passes(
+                &CompileRequest::new(code, Some(&rs), &opts),
+                Passes {
+                    share_levels: share,
+                    share_gradients: share,
+                    share_filters: true,
+                    primary_mip,
+                    ..base
+                },
+            )
+            .unwrap()
+        };
+        for code in [MS, VS, PS, REPEATED, FILTERED, INDEPENDENT] {
+            assert_eq!(translate(code, true, false), translate(code, true, true));
+        }
+        for code in [LEVELS, GRADIENTS] {
+            assert_eq!(translate(code, false, false), translate(code, false, true));
+            let a = translate(code, true, false);
+            let mut b = translate(code, true, true);
+            assert!(!a.msl.contains("pf_primary_mip("));
+            assert_eq!(b.msl.matches("inline float4 pf_primary_mip(").count(), 1);
+            assert_eq!(b.msl.matches("= pf_primary_mip(").count(), 1);
+            let body = b
+                .msl
+                .split_once("inline float4 pf_primary_mip(")
+                .unwrap()
+                .1
+                .split_once("\n}")
+                .unwrap()
+                .0;
+            assert_eq!(body.matches("fetch(").count(), 2);
+            let first = body.find("auto first = fetch(level0);").unwrap();
+            let done = body.find("if (point | edge) return first;").unwrap();
+            assert!(first < done && done < body.find(" / (b - a)").unwrap());
+            assert!(body.contains("base + float(l - base >= 0.5f)"));
+            assert!(body.contains("pf_weighted(first, fetch(b), f)"));
+            for needle in [
+                "!is_null_texture(",
+                "pf_indexed_fault(",
+                "pf_bias",
+                "pf_sampler_limits == 0u",
+                "pf_packed_filter(",
+                "pf_plane_level(",
+                "gradient2d(",
+            ] {
+                assert_eq!(
+                    a.msl.matches(needle).count(),
+                    b.msl.matches(needle).count(),
+                    "{needle}"
+                );
+            }
+            let n = b.optimizations.len();
+            b.optimizations.retain(|o| o.pass != "primary_mip");
+            assert_eq!(n - b.optimizations.len(), 4);
+            b.msl.clone_from(&a.msl);
+            assert_eq!(a, b);
+        }
     }
 }
 
@@ -1254,6 +1321,7 @@ fn outline_only_repeated_explicit_gradients_after_the_texture_guard() {
                     Passes {
                         share_gradients,
                         share_filters,
+                        primary_mip: false,
                         ..passes
                     },
                 )

@@ -647,6 +647,60 @@ fn explicit_levels(q: &Queue) {
             }
         }
     }
+
+    // D3D11.3 7.18. Clamp with min(MaxLOD, requested) first, so
+    // NaN selects the upper limit. Use exact 1/64 endpoints, including
+    // a zero-width interval. With point mips an exact tie rounds up.
+    f.write(TILE + 32, None, mip(0));
+    for (filter, min_lod, max_lod) in [
+        (0x14, 0.0f32, 1.0f32),
+        (0x15, 0.25, 0.75),
+        (0x15, 0.5, 0.5),
+        (0x15, 2., 3.),
+    ] {
+        unsafe {
+            samplers::write(
+                f.samplers.cpu_base,
+                &views::SamplerDesc {
+                    filter,
+                    address: [3; 3],
+                    max_anisotropy: 1,
+                    comparison: 1,
+                    min_lod,
+                    max_lod,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        let value = |level: f32| {
+            let mip = level.min(max_lod).max(min_lod).min(1.);
+            if filter == 0x14 {
+                if mip >= 0.5 {
+                    40.
+                } else {
+                    8.
+                }
+            } else {
+                8. + 32. * mip
+            }
+        };
+        for level in [
+            f32::NEG_INFINITY,
+            min_lod,
+            0.5 - 1. / 256.,
+            0.5,
+            0.5 + 1. / 256.,
+            max_lod,
+            f32::INFINITY,
+            f32::NAN,
+        ] {
+            let draw = f.direct(false, 4, [0, 0, level.to_bits(), 0]);
+            f.submit(q, draw, [7, 8], None, None);
+            let a = [value(level), value(0.5), value(-2.), value(15.) + value(0.)];
+            f.expect([a, [0.; 4], a, [0.; 4]]);
+        }
+    }
 }
 
 fn constant_cbv(q: &Queue) {

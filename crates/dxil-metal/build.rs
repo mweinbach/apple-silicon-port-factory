@@ -112,6 +112,9 @@ fn main() {
     if cfg!(feature = "experimental-shared-texture-base") {
         key.bytes(b"experimental-shared-texture-base");
     }
+    if cfg!(feature = "experimental-primary-mip") {
+        key.bytes(b"experimental-primary-mip");
+    }
     if cfg!(feature = "experimental-iteration-vote") {
         key.bytes(b"experimental-iteration-vote");
     }

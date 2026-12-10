@@ -108,6 +108,29 @@ const SHORT_GRADIENT_LINE: &str = "        auto pf_fetch = [&](float l) {
         };
 ";
 
+// The ordinary sampler path of a shared 2D filter has at most two
+// levels. Select its first level once before instantiating the tap
+// sequence. A point sample can round to the upper integer. A clamped
+// fractional endpoint must be passed intact to the physical sampler.
+// Do not divide by the interval width or read the second mip outside
+// a strict interior blend. Preserve the order of pf_min and pf_max.
+const PRIMARY_MIP: &str = "
+template<typename Fetch>
+inline float4 pf_primary_mip(uint limits, float lo, float hi, float lod, Fetch fetch) {
+    float l = min(hi, pf_max(lo, pf_min(hi, lod)));
+    float base = floor(l);
+    bool point = (limits >> 24) == 0xa3u;
+    bool edge = (l == base) | (l == lo) | (l == hi);
+    float a = max(lo, base);
+    float level0 = select(select(a, l, edge), base + float(l - base >= 0.5f), point);
+    auto first = fetch(level0);
+    if (point | edge) return first;
+    float b = min(hi, base + 1.0f);
+    float f = (l - a) / (b - a);
+    return pf_weighted(first, fetch(b), f);
+}
+";
+
 /// The descriptor guard, null default, coordinates and gradients remain
 /// in the caller. Reuse the ordinary lowering so bias, packed views and
 /// the hardware path keep the same limits and arithmetic.
@@ -116,6 +139,9 @@ pub(in crate::native_dxil) fn shared_gradients(
     ir: &Shader,
     plan: &Plan,
 ) -> Result<()> {
+    if plan.primary_mip && !plan.shared_gradients.is_empty() {
+        s.push_str(PRIMARY_MIP);
+    }
     if plan.shared_gradients.is_empty() {
         return Ok(());
     }
@@ -174,6 +200,9 @@ pub(in crate::native_dxil) fn shared_levels(
 ) -> Result<()> {
     if plan.shared_levels.is_empty() {
         return Ok(());
+    }
+    if plan.primary_mip && plan.shared_gradients.is_empty() {
+        s.push_str(PRIMARY_MIP);
     }
     let mut sites = ir
         .blocks
@@ -615,7 +644,14 @@ fn lower(
         )
         .unwrap();
     }
-    let filtered = "pf_filter_lod(pf_sampler_limits, pf_lo, pf_hi, pf_requested, pf_fetch)";
+    let filtered = if helper
+        && plan.primary_mip
+        && (plan.shared_gradients.contains(&id) || plan.shared_levels.contains(&id))
+    {
+        "pf_primary_mip(pf_sampler_limits, pf_lo, pf_hi, pf_requested, pf_fetch)"
+    } else {
+        "pf_filter_lod(pf_sampler_limits, pf_lo, pf_hi, pf_requested, pf_fetch)"
+    };
     // Branch after derivatives. The same compiled operation can see
     // different exact or projected views and samplers on successive draws.
     if let Some(minimum) = &minimum {

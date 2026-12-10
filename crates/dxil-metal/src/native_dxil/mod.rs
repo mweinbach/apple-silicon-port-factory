@@ -569,6 +569,20 @@ fn plan_emission(
             optimize::share_levels(ir, plan, optimizations);
         }
     }
+    if passes.primary_mip && (!plan.shared_levels.is_empty() || !plan.shared_gradients.is_empty()) {
+        plan.primary_mip = true;
+        for i in ir.blocks.iter().flat_map(|b| &b.code) {
+            if i.result.is_some_and(|id| {
+                plan.shared_gradients.contains(&id) || plan.shared_levels.contains(&id)
+            }) {
+                optimizations.push(Optimization::inst(
+                    "primary_mip",
+                    i,
+                    "select one primary level before the ordinary 2D mip fetch",
+                ));
+            }
+        }
+    }
     if stage == ShaderStage::Fragment && ordinary_draw && passes.repeat_levels {
         plan.level_runs = indexed::draw::LevelRuns::derive(ir, plan, optimizations);
     }
