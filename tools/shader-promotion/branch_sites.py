@@ -18,12 +18,22 @@ ASSIGN = re.compile(r"^%" + SYMBOL + r"\s*=\s*")
 TARGET = re.compile(r'target triple\s*=\s*"([^"]+)"')
 CALL = re.compile(r"(?:(?:musttail|notail|tail)\s+)?call\s+.*?@(" + SYMBOL + r")\(")
 DXIL_SAMPLE = re.compile(r"dx\.op\.sample(?:Cmp)?(?:Bias|Grad|Level|LevelZero)?\.")
+INTEGER = r"(?:-?[0-9]+|true|false)"
+LABEL = r"label\s+%" + SYMBOL
+SWITCH = re.compile(
+    r"switch\s+i([1-9][0-9]*)\s+(?:%" + SYMBOL + "|" + INTEGER
+    + r"|undef|poison)\s*,\s*" + LABEL + r"\s*\[(.*)"
+)
+CASE = re.compile(r"i([1-9][0-9]*)\s+(" + INTEGER + r")\s*,\s*" + LABEL)
+# Attachments and disassembler comments are not case labels.
+TRAILING = re.compile(r"\s*(?:,\s*![^;\n]+)?(?:;.*)?$")
 OTHER_TRANSFERS = {
     "indirectbr", "callbr", "invoke", "resume", "catchret", "catchswitch", "cleanupret"
 }
 COLUMNS = (
     "br", "conditional_br", "unconditional_br", "switch", "other_transfers",
-    "phi", "select", "load", "store", "quad_any", "quad_ballot",
+    "switch_cases", "branch_sites", "branch_successors",
+    "phi", "select", "load", "store", "quad_any", "quad_ballot", "quad_min",
     "texture_null_tests", "texture_reads", "texture_samples",
 )
 
@@ -47,6 +57,8 @@ def count_instruction(counts, line):
         name = match[1].strip('"')
         if name in {"air.quad_any", "air.quad_ballot"}:
             counts[name[4:]] += 1
+        elif name.startswith("air.quad_min."):
+            counts["quad_min"] += 1
         elif name.startswith("air.is_null_texture_"):
             counts["texture_null_tests"] += 1
         elif name.startswith(("air.read_texture_", "dx.op.textureLoad.")):
@@ -56,22 +68,47 @@ def count_instruction(counts, line):
     return op
 
 
+def switch_cases(line, width, cases, number):
+    """Consume a disassembler case list. Include repeated destinations."""
+    line = line.lstrip()
+    while line and not line.startswith(";"):
+        if line.startswith("]") and TRAILING.fullmatch(line[1:]):
+            return True
+        match = CASE.match(line)
+        if not match or match[1] != width:
+            raise ValueError(f"malformed switch case on line {number}")
+        raw = match[2]
+        if raw in {"true", "false"} and width != "1":
+            raise ValueError(f"wrong boolean case type on line {number}")
+        value = int({"true": "1", "false": "0"}.get(raw, raw))
+        # Shader integer widths only. Treat -1 and the maximum unsigned
+        # value as the same case, and never allocate a caller-sized bitset.
+        if len(width) > 3 or int(width) > 128:
+            raise ValueError(f"unsupported switch width on line {number}")
+        modulus = 1 << int(width)
+        if not -(modulus // 2) <= value < modulus or value % modulus in cases:
+            raise ValueError(f"invalid or duplicate switch case on line {number}")
+        cases.add(value % modulus)
+        line = line[match.end():].lstrip()
+    return False
+
+
 def inspect(lines, entry):
     """Read one LLVM module. Keep the selected function and all helpers separate."""
     digest = hashlib.sha256()
     target = active = last = None
-    in_switch = False
+    switch_width = None
+    cases = set()
     functions = {}
     for number, raw in enumerate(lines, start=1):
         digest.update(raw)
         line = raw.decode("utf-8").strip()
         if not line or line.startswith(";"):
             continue
-        if in_switch:
-            if line.startswith("]"):
-                in_switch = False
-            elif not re.match(r"i[0-9]+\s+[^,]+,\s*label\s+%", line):
-                raise ValueError(f"malformed switch on line {number}")
+        if switch_width is not None:
+            if switch_cases(line, switch_width, cases, number):
+                functions[active]["switch_cases"] += len(cases)
+                switch_width = None
             continue
         if m := TARGET.fullmatch(line):
             if target is not None or active is not None:
@@ -95,9 +132,14 @@ def inspect(lines, entry):
         elif active is not None:
             last = count_instruction(functions[active], line)
             if last == "switch":
-                if "[" not in line:
+                match = SWITCH.fullmatch(line)
+                if not match:
                     raise ValueError(f"unsupported switch syntax on line {number}")
-                in_switch = "]" not in line.split("[", 1)[1]
+                cases.clear()
+                if switch_cases(match[2], match[1], cases, number):
+                    functions[active]["switch_cases"] += len(cases)
+                else:
+                    switch_width = match[1]
     if active is not None:
         raise ValueError(f"truncated function {active}")
     if not target or not re.match(r"^(?:air(?:32|64)(?:_|-)|dxil-)", target):
@@ -106,6 +148,10 @@ def inspect(lines, entry):
         raise ValueError(f"no definition of {entry}")
     total = Counter(dict.fromkeys(COLUMNS, 0))
     for row in functions.values():
+        row["branch_sites"] = row["br"] + row["switch"]
+        row["branch_successors"] = (
+            row["branch_sites"] + row["conditional_br"] + row["switch_cases"]
+        )
         total.update(row)
     return {
         "entry_name": entry,

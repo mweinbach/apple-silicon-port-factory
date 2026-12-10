@@ -100,7 +100,14 @@ python3 tools/shader-promotion/branch_sites.py \
 ```
 
 The JSON separates conditional and unconditional LLVM `br` instructions
-and counts `switch` separately. Compare `entry` with `module`, which
+and counts `switch` separately. Use `branch_sites` for the sum of both
+opcodes. Use `branch_successors` for their outgoing edges. Each switch
+has one default and one edge per case, even when several cases share a
+destination. Each conditional branch contributes two edges. Other transfer
+instructions have their own counter. Replacing a branch chain with a
+switch can change all three counts without reducing GPU work.
+
+Compare `entry` with `module`, which
 includes all helper bodies once, even when called more than once or only
 on a rare path. A smaller entry can hide costly calls. The texture counts
 identify named read and sample intrinsics, including mutually exclusive

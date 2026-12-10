@@ -56,6 +56,57 @@ class SiteTests(unittest.TestCase):
         self.assertEqual(row["module"]["br"], 3)
         self.assertEqual(row["helpers"]["helper.0"]["br"], 1)
 
+    def test_conditional_and_multiway_successors(self):
+        body = HELPER.replace(
+            "i32 0, label %a",
+            "i32 -2, label %a\n    i32 -1, label %a\n    i32 0, label %b",
+        ).replace("  ]", "  ], !prof !2")
+        row = profile(BODY + body)
+        self.assertEqual(row["entry"]["branch_sites"], 2)
+        self.assertEqual(row["entry"]["branch_successors"], 3)
+        self.assertEqual(row["helpers"]["helper.0"]["switch_cases"], 3)
+        self.assertEqual(row["helpers"]["helper.0"]["branch_successors"], 5)
+        self.assertEqual(row["module"]["br"], 3)
+        self.assertEqual(row["module"]["branch_sites"], 4)
+        self.assertEqual(row["module"]["branch_successors"], 8)
+
+    def test_inline_empty_cases_and_quad_minimum(self):
+        code = """define void @main(i32 %x) {
+          %y = call i32 @air.quad_min.u.i32(i32 %x)
+          switch i32 %y, label %done [i32 1, label %"next" i32 -1, label %done]
+        "next":
+          switch i1 true, label %done [] ; no cases
+        done:
+          ret void
+        }
+        """
+        row = profile(code)["entry"]
+        self.assertEqual(row["quad_min"], 1)
+        self.assertEqual(row["quad_any"], 0)
+        self.assertEqual(row["switch_cases"], 2)
+        self.assertEqual(row["branch_sites"], 2)
+        self.assertEqual(row["branch_successors"], 4)
+
+    def test_reject_malformed_switch_cases(self):
+        for case in [
+            "i32 0, label %a trailing data",
+            "i32 0, label %a i32 0, label %b",
+            "i32 -1, label %a i32 4294967295, label %b",
+            "i32 4294967296, label %a",
+            "i32 true, label %a",
+            "i16 0, label %a",
+            "i32 0, label %",
+        ]:
+            with self.subTest(case=case), self.assertRaises(ValueError):
+                profile(BODY + HELPER.replace("i32 0, label %a", case))
+        for text in [
+            HELPER.replace("label %b [", "["),
+            HELPER.replace("  ]", "  ] incomplete"),
+            HELPER.replace("  ]", "  ; ]"),
+        ]:
+            with self.assertRaises(ValueError):
+                profile(BODY + text)
+
     def test_dxil_sites_and_comments(self):
         body = """define void @main() {
             %r = call i32 @dx.op.textureLoad.i32(i32 66)
