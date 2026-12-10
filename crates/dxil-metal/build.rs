@@ -133,6 +133,9 @@ fn main() {
     if cfg!(feature = "experimental-channel-vectors") {
         key.bytes(b"experimental-channel-vectors");
     }
+    if cfg!(feature = "experimental-early-page-rank") {
+        key.bytes(b"experimental-early-page-rank");
+    }
     if cfg!(feature = "experimental-page-groups") {
         key.bytes(b"experimental-page-groups");
     }

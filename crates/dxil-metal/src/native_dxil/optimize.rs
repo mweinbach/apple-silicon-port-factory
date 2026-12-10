@@ -70,6 +70,8 @@ pub struct Passes {
     pub share_pages: bool,
     /// Check aligned straight-line page members together after all derivatives.
     pub group_page_slots: bool,
+    /// Select the first compact address in parallel with a group's failure test.
+    pub early_page_rank: bool,
     /// Keep a bounded selection from one sampled color in its source vector.
     pub channel_vectors: bool,
     /// Reuse one invariant sample per descending run of a descriptor index.
@@ -147,6 +149,7 @@ impl Passes {
         fragment_visibility: false,
         share_pages: false,
         group_page_slots: false,
+        early_page_rank: false,
         channel_vectors: false,
         repeat_levels: false,
         mip_extents: false,
@@ -205,6 +208,7 @@ impl Default for Passes {
             fragment_visibility: cfg!(feature = "experimental-fragment-visibility"),
             share_pages: cfg!(feature = "experimental-shared-pages"),
             group_page_slots: cfg!(feature = "experimental-page-groups"),
+            early_page_rank: cfg!(feature = "experimental-early-page-rank"),
             channel_vectors: cfg!(feature = "experimental-channel-vectors"),
             repeat_levels: cfg!(feature = "experimental-repeat-levels"),
             mip_extents: cfg!(feature = "experimental-mip-extents"),

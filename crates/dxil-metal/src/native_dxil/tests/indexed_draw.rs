@@ -326,6 +326,7 @@ fn page_groups_follow_program_order_and_require_a_common_interval() {
                     predicated_pages: true,
                     share_pages,
                     group_page_slots,
+                    early_page_rank: false,
                     ..base
                 },
             )
@@ -398,6 +399,63 @@ fn page_groups_follow_program_order_and_require_a_common_interval() {
             (GROUPS, false),
         ] {
             assert_eq!(lower(bytes, pages, true), lower(bytes, pages, false));
+        }
+    }
+}
+
+#[test]
+fn early_page_rank_keeps_the_fault_ahead_of_every_lookup() {
+    let rs = layout();
+    let opts = CompileOptions::default();
+    for base in [Passes::NONE, Passes::default()] {
+        let lower = |bytes: &[u8], group_page_slots, early_page_rank| {
+            translate_with_passes(
+                &CompileRequest::new(bytes, Some(&rs), &opts),
+                Passes {
+                    share_texture_base: true,
+                    predicated_pages: true,
+                    share_pages: true,
+                    group_page_slots,
+                    early_page_rank,
+                    ..base
+                },
+            )
+            .unwrap()
+        };
+        for (shader, count) in [(GROUPS, 1), (JOIN_ROWS, 1), (SPLIT_ROWS, 3), (MIXED, 1)] {
+            let mut a = lower(shader, true, false);
+            let mut b = lower(shader, true, true);
+            let guard = "if (missing != 0u)";
+            let rank = "missing == 0u ? pf_records + 3ul * pf_index : pf_records;";
+            assert!(!a.msl.contains(rank));
+            assert_eq!(b.msl.matches(rank).count(), count);
+            assert_eq!(b.msl.matches(guard).count(), count);
+            for group in b.msl.split("uint missing = ").skip(1) {
+                let (issued, rest) = group.split_once(guard).unwrap();
+                assert!(issued.contains(rank));
+                assert_eq!(issued.matches("popcount(").count(), 1);
+                assert!(!issued.contains("->"));
+                assert!(!issued.contains("pf_texture_slot["));
+                assert!(!issued.contains(".tex"));
+                let fault = rest.find("pf_indexed_fault(").unwrap();
+                let stop = rest.find("discard_fragment(); return {};").unwrap();
+                assert!(fault < stop);
+                assert!(stop < rest.find("is_null_texture(").unwrap());
+            }
+            for op in ["pf_indexed_fault(", "discard_fragment();", "popcount(", " = *p;",
+                "is_null_texture(", ".read(", "pf_checked", "suffix = select("] {
+                assert_eq!(a.msl.matches(op).count(), b.msl.matches(op).count(), "{op}");
+            }
+            let n = b.optimizations.len();
+            b.optimizations.retain(|o| o.pass != "early_page_rank");
+            assert_eq!(n - b.optimizations.len(), count);
+            b.msl.clear();
+            a.msl.clear();
+            assert_eq!(a, b);
+            assert_eq!(lower(shader, false, false), lower(shader, false, true));
+        }
+        for bytes in [RUNS, PREFIX, REBASED] {
+            assert_eq!(lower(bytes, true, false), lower(bytes, true, true));
         }
     }
 }

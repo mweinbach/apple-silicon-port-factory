@@ -3,7 +3,7 @@ use super::{emit, Plan, ResourceAccess, Shader, ShaderStage};
 use crate::native_dxil::{
     cfg, indexed, invalid,
     ir::{Id, Inst, Op, UINT},
-    Optimization, Result,
+    Optimization, Passes, Result,
 };
 use std::{collections::BTreeMap, fmt::Write};
 
@@ -62,7 +62,7 @@ impl PageRuns {
     pub(in crate::native_dxil) fn derive(
         ir: &Shader,
         plan: &Plan,
-        group: bool,
+        passes: Passes,
         changes: &mut Vec<Optimization>,
     ) -> Self {
         let mut out = Self::default();
@@ -144,9 +144,16 @@ impl PageRuns {
             }
             exit[block] = owner;
         }
-        if group {
-            out.groups =
-                groups::Groups::derive(ir, plan, &out.sites, range.register, &defs, changes);
+        if passes.group_page_slots {
+            out.groups = groups::Groups::derive(
+                ir,
+                plan,
+                &out.sites,
+                range.register,
+                &defs,
+                passes.early_page_rank,
+                changes,
+            );
         }
         out
     }
@@ -199,6 +206,21 @@ impl PageRuns {
     ulong pf_index = empty ? 0ul : (pf_indirect ? ulong(slot) : pf_record_start + ulong(v{v} - pf_texture_base));").unwrap();
     }
 
+    fn assign(&self, s: &mut String, first: Id, id: Id, v: u32, pending: bool) {
+        Self::rank(s, first, v, true);
+        // Only the chosen pointer is formed. The page itself was selected
+        // with an in-range address. A failed group leaves the cursor at
+        // the table base and returns before any texture can be read.
+        if pending {
+            s.push_str(
+                "    pf_texture_slot = missing == 0u ? pf_records + 3ul * pf_index : pf_records;\n",
+            );
+        } else {
+            s.push_str("    pf_texture_slot = pf_records + 3ul * pf_index;\n");
+        }
+        self.groups.save(s, id);
+    }
+
     pub(super) fn checked(
         &self,
         s: &mut String,
@@ -219,6 +241,7 @@ impl PageRuns {
             .index_value
             .ok_or_else(|| invalid("missing prechecked texture index"))?;
         s.push_str("{\n");
+        let early = self.groups.early_rank && matches!(action, Step::Check { .. });
         if let Step::Check {
             base,
             remainder,
@@ -234,11 +257,15 @@ impl PageRuns {
                 .ok_or_else(|| invalid("page group outside fragment stage"))?;
             writeln!(s, "    bool fits = (v{v} - {}u) < {count}u;", a.register).unwrap();
             Self::select_page(s, id, first, v);
-            groups::check(s, first, *base, *remainder, order, g.rejected_pixel());
+            groups::mask(s, first, *base, *remainder, order);
+            if early {
+                self.assign(s, first, id, v, true);
+            }
+            groups::reject(s, *base, order, g.rejected_pixel());
         }
-        Self::rank(s, first, v, true);
-        s.push_str("    pf_texture_slot = pf_records + 3ul * pf_index;\n");
-        self.groups.save(s, id);
+        if !early {
+            self.assign(s, first, id, v, false);
+        }
         s.push_str("}\n");
         Ok(true)
     }

@@ -125,6 +125,7 @@ pub(super) enum Step {
 #[derive(Default)]
 pub(super) struct Groups {
     pub(super) steps: BTreeMap<Id, Step>,
+    pub(super) early_rank: bool,
     saved: BTreeSet<Id>,
 }
 
@@ -154,9 +155,13 @@ impl Groups {
         pages: &BTreeMap<Id, Id>,
         origin: u32,
         defs: &[Option<&Inst>],
+        early_rank: bool,
         changes: &mut Vec<Optimization>,
     ) -> Self {
-        let mut groups = Self::default();
+        let mut groups = Self {
+            early_rank,
+            ..Self::default()
+        };
         if pages.is_empty() {
             return groups;
         }
@@ -241,6 +246,13 @@ impl Groups {
             return;
         }
         let first = batch[0];
+        if self.early_rank {
+            changes.push(Optimization::inst(
+                "early_page_rank",
+                first.inst,
+                "select a safe first record while testing page membership",
+            ));
+        }
         let order = batch.iter().map(|v| v.suffix).collect();
         self.steps.insert(
             first.id,
@@ -282,19 +294,14 @@ impl Groups {
 // the first missing suffix in instruction order, not numeric order.
 // Shift the page down to its first admitted suffix, then back into
 // source-register coordinates. Both shifts are in [0, 31].
-pub(super) fn check(
-    s: &mut String,
-    page: Id,
-    base: Id,
-    remainder: u32,
-    order: &[u32],
-    reject: &str,
-) {
+pub(super) fn mask(s: &mut String, page: Id, base: Id, remainder: u32, order: &[u32]) {
     let mask = order.iter().fold(0u32, |mask, k| mask | (1u32 << k));
     writeln!(s,"    uint available = ((pf_page{page}.mask | pf_page{page}.nulls) >> (((v{base} | {remainder}u) - pf_texture_base) & 31u)) << {remainder}u;
-    uint missing = {mask}u & ~select(0u, available, fits);
-    if (missing != 0u) {{
-      uint suffix = 0u;").unwrap();
+    uint missing = {mask}u & ~select(0u, available, fits);").unwrap();
+}
+
+pub(super) fn reject(s: &mut String, base: Id, order: &[u32], reject: &str) {
+    s.push_str("    if (missing != 0u) {\n      uint suffix = 0u;\n");
     for &k in order.iter().rev() {
         writeln!(
             s,

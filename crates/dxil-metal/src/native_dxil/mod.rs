@@ -548,12 +548,7 @@ fn plan_emission(
     if stage == ShaderStage::Fragment && ordinary_draw && passes.share_texture_base {
         optimize::share_texture_base(ir, plan, optimizations, passes.predicated_pages);
         if passes.share_pages {
-            plan.page_runs = indexed::draw::PageRuns::derive(
-                ir,
-                plan,
-                passes.group_page_slots,
-                optimizations,
-            );
+            plan.page_runs = indexed::draw::PageRuns::derive(ir, plan, passes, optimizations);
         }
     }
     if stage == ShaderStage::Fragment && ordinary_draw && passes.channel_vectors {
