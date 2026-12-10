@@ -200,6 +200,65 @@ Both routes yielded the same sizes for each version. The converter
 sizes come from separate converter replays. Its output stability and
 the comparison with native are discussed below.
 
+### Live values after gradient reuse
+
+The [AIR liveness tool](../tools/shader-promotion/AIR_LIVENESS.md)
+counts live arguments and instruction results at each point in an entry.
+It treats a phi input as a use on the incoming edge. The numbers below
+are **peak live 32-bit words**. They count whole vector values and
+exclude register allocation, spills and the contents of callees.
+
+| Entry | Initial native | Grouped checks (152 on first entry) | Shared gradient builder | Builder plus loop defaults | Converter |
+|---|---:|---:|---:|---:|---:|
+| First | 937 | 207 | 218 | 194 | 157 |
+| Second | 967 | 209 | 220 | 196 | 159 |
+
+The two rows use the same sequence of compiler configurations. The
+second shader has different branch counts. The first shader gained
+eleven live words with the shared builder even
+as its branch count fell from 152 to 82. Seeding the zero-trip join
+with its original literals removed 48 phi nodes from the latter
+entry, leaving 294. It still had 82 branches. In a separate test,
+sharing the checked base of complete constant rows reduced the first
+entry's select count from 226 to 197 without changing that peak.
+
+Four productive draws on each route matched all five original native
+color attachments and depth byte for byte. These are median GPU times
+for the shared builder with and without the loop change in the same
+replay.
+
+| Route | Shared builder | With loop defaults |
+|---|---:|---:|
+| Forest | 7.915 ms | 8.326 ms |
+| Shore | 9.456 ms | 9.428 ms |
+
+The lower peak did not predict a consistent speedup. Keep both
+experiments separate from the shared-builder comparison. The second
+entry has a static result only.
+
+### Reusing host descriptor work
+
+Two opt-in Cargo features on `d3d12-metal` affect CPU submission.
+They leave shader bytecode and resource validation in place.
+
+* `experimental-indexed-suffixes` can project a validated table onto
+  a suffix in the same registry read scope. The heap, physical end,
+  view policy and visible ranges must agree. It rebases proof slots,
+  nulls and residency, then repeats the consuming placement checks.
+* `experimental-indexed-payloads` includes that option. A complete,
+  unblocked table can retain the dense allocation if the removed prefix
+  contains no accepted texture record or owner. The child constructs
+  new relative pages and null masks. It still performs the alias,
+  barrier and render-cut checks at its actual command position.
+
+The instrumented forest run projected 1,024 of 3,705 tables. Each
+projection was checked against a fresh resolution. In a 160-frame
+window, the 480 projected tables averaged 0.157 ms per frame for the
+projection and 16.017 ms per frame to resolve again. This measures
+two operations in a diagnostic build that ran both. It cannot predict
+an end-to-end frame delta. A retained allocation also needs a separate
+measurement. Neither option authorizes reuse across submissions.
+
 ## What actually ran
 
 One separate diagnostic counted 26,146 live fragment invocations on a

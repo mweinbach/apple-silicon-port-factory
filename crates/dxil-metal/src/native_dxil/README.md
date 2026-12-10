@@ -439,6 +439,15 @@ still cost more on the GPU. See the
 * `experimental-outline-footprints` shares the builder body when at
   least two distinct reusable plans are present. Samples retain their
   own view checks and fallback paths.
+* `experimental-loop-defaults` initializes a nested loop's join
+  from the guest's literal zero-trip edge. A nonempty loop still
+  executes the parallel edge copies. Undefined or refined operands
+  and ambiguous joins keep the original schedule.
+* `experimental-constant-rows` shares the checked base across two or
+  more live words of a fixed, fully covered 16-byte legacy root CBV
+  row. A null root selects an indexed zero backing of at most 256
+  bytes. No load widens. Dynamic, partial and out-of-budget rows
+  retain the individual word checks.
 
 `experimental-fragment-visibility` also needs runtime support. A
 separate compute function validates a bounded set of possible texture
