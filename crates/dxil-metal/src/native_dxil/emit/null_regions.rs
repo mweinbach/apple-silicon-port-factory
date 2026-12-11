@@ -6,12 +6,14 @@ use crate::native_dxil::{cfg, indexed, texture, Optimization};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
+mod mip_pair;
 mod proof;
 use proof::Fact;
 
 #[derive(Default, Debug)]
 pub(in crate::native_dxil) struct NullRegions {
     entries: BTreeMap<usize, Region>,
+    pairs: BTreeMap<usize, mip_pair::Pair>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -169,6 +171,7 @@ impl NullRegions {
     pub(in crate::native_dxil) fn derive(
         ir: &Shader,
         plan: &Plan,
+        mip_pairs: bool,
         changes: &mut Vec<Optimization>,
     ) -> Self {
         let mut out = Self::default();
@@ -223,6 +226,18 @@ impl NullRegions {
                 None
             };
             let region = if let Some((region, second)) = double {
+                if mip_pairs {
+                    if let Some(pair) = mip_pair::Pair::derive(
+                        ir, plan, region, head, [arm, join, second],
+                    ) {
+                        out.pairs.insert(head, pair);
+                        changes.push(Optimization::inst(
+                            "mip_pairs",
+                            &block.code[start],
+                            "read the first required mip and branch only for a second neighborhood",
+                        ));
+                    }
+                }
                 occupied.extend([join, second]);
                 region
             } else if let Some(region) = candidate(&single, join) {

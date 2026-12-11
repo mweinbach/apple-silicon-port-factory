@@ -378,6 +378,7 @@ pub(super) fn body_with(
     plan.entry_words.verify(ir, plan)?;
     plan.constant_rows.verify(ir, plan)?;
     let mut blocks = Vec::new();
+    let mut prefixes = ir.null_regions.splits();
     let mut split = None;
     for (n, b) in ir.blocks.iter().enumerate() {
         let mut collective = String::new();
@@ -489,6 +490,11 @@ pub(super) fn body_with(
                 }
             }
             if let Some(id) = i.result {
+                if !prefixes.is_empty() {
+                    if let Some(prefix) = prefixes.get_mut(&id) {
+                        *prefix = std::mem::take(&mut text);
+                    }
+                }
                 ir.null_regions.open(&mut text, plan, n, i)?;
                 if plan
                     .record_reads
@@ -520,6 +526,7 @@ pub(super) fn body_with(
             blocks.push(text);
         }
     }
+    ir.null_regions.schedule(&mut blocks, prefixes)?;
     if masked {
         flow::write_masked(
             s,

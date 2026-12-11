@@ -9,6 +9,7 @@ mod fractions;
 mod inert_channels;
 mod linear_mips;
 mod loop_defaults;
+mod mip_pairs;
 mod null_regions;
 mod packed_taps;
 mod shared_outputs;

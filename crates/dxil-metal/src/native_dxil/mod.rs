@@ -623,7 +623,7 @@ fn plan_emission(
         plan.level_runs = indexed::draw::LevelRuns::derive(ir, plan, passes.inert_channels, optimizations);
     }
     if stage == ShaderStage::Fragment && ordinary_draw && passes.null_regions {
-        ir.null_regions = emit::NullRegions::derive(ir, plan, optimizations);
+        ir.null_regions = emit::NullRegions::derive(ir, plan, passes.mip_pairs, optimizations);
     }
 }
 

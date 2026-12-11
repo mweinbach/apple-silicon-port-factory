@@ -30,6 +30,8 @@ mod loop_defaults;
 mod footprints;
 #[path = "indexed_draw/fractions.rs"]
 mod fractions;
+#[path = "indexed_draw/mip_pairs.rs"]
+mod mip_pairs;
 #[path = "indexed_draw/null_regions.rs"]
 mod null_regions;
 #[path = "indexed_draw/packed_taps.rs"]
@@ -633,6 +635,7 @@ pub(super) fn run(q: &Queue) {
     coordinate_casts(q);
     fractions::run(q);
     null_regions::run(q);
+    mip_pairs::run(q);
     constant_cbv(q);
     entry_words::run(q);
     constant_rows::run(q);

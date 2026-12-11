@@ -141,6 +141,8 @@ pub struct Passes {
     pub distinct_mips: bool,
     /// Bypass proven positive-zero read regions after a checked null selection.
     pub null_regions: bool,
+    /// Schedule two matching conditional mip neighborhoods within a closed null region.
+    pub mip_pairs: bool,
     pub common_expressions: bool,
     /// Coalesce adjacent 32-bit words of a fully covered shared allocation.
     pub shared_vectors: bool,
@@ -237,6 +239,7 @@ impl Passes {
         group_texture_loads: false,
         distinct_mips: false,
         null_regions: false,
+        mip_pairs: false,
         common_expressions: false,
         shared_vectors: false,
         dead_values: false,
@@ -321,6 +324,7 @@ impl Default for Passes {
             group_texture_loads: cfg!(feature = "experimental-grouped-texture-loads"),
             distinct_mips: cfg!(feature = "experimental-distinct-mips"),
             null_regions: cfg!(feature = "experimental-null-regions"),
+            mip_pairs: cfg!(feature = "experimental-mip-pairs"),
             common_expressions: true,
             shared_vectors: cfg!(feature = "experimental-shared-vectors"),
             dead_values: true,

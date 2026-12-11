@@ -1,30 +1,43 @@
-// for s in mip_pair mip_wrap mip_other mip_union; do dxc -T ps_6_6 -E "$s" -validator-version 1.7 -Qstrip_debug -Qstrip_reflect -Fo "indexed_draw.$s.dxil" indexed_draw.mip_pair.hlsl; done
+// for s in mip_match mip_swizzle mip_position mip_endpoint mip_unbounded; do dxc -T ps_6_6 -E "$s" -Gis -validator-version 1.7 -Qstrip_debug -Qstrip_reflect -Fo "indexed_draw.$s.dxil" indexed_draw.mip_pair.hlsl; done
 #include "indexed_draw.hlsl"
 
-// A missing mip chain reports zero levels. Only the signed clamp
-// makes both candidate levels zero in that case.
-float4 pair_loads(Vertex v, bool clampLimit, bool other, bool anySide) {
-    uint odd = uint(v.position.x) & 1;
-    uint index = 24 + v.stream + bias + odd;
-    Texture2D<float4> t = tiles[NonUniformResourceIndex(index)];
-    uint w, h, levels;
-    t.GetDimensions(0, w, h, levels);
-    uint last = clampLimit ? uint(max(int(levels) - 1, 0)) : levels - 1u;
-    uint a = min(mode, last);
-    uint b = min(side, last);
-    float x = -3, y = -5;
-    bool take = anySide ? ((a != b) | (side == 7u)) : ((a != b) & (w != 9u));
-    [branch] if (take) {
-        Texture2D<float4> u = tiles[NonUniformResourceIndex(index + uint(other))];
-        uint width, height, n;
-        u.GetDimensions(b, width, height, n);
-        x = u.Load(int3(0, 0, b)).r;
-        y = u.Load(int3(0, 0, b), int2(1, 0)).r + float(width);
-    }
-    return float4(levels, x, y, ddx_fine(x));
+float neighborhood(Texture2D<float4> t, uint level, uint variant) {
+    uint w, h, m;
+    t.GetDimensions(level, w, h, m);
+    float a = t.Load(int3(0, 0, level)).r;
+    float4 b = t.Load(int3(min(w, variant == 2 ? 2u : 1u), 0, level));
+    return a + (variant == 1 ? b.g : b.r);
 }
 
-float4 mip_pair(Vertex v) : SV_Target { return pair_loads(v, true, false, false); }
-float4 mip_wrap(Vertex v) : SV_Target { return pair_loads(v, false, false, false); }
-float4 mip_other(Vertex v) : SV_Target { return pair_loads(v, true, true, false); }
-float4 mip_union(Vertex v) : SV_Target { return pair_loads(v, true, false, true); }
+float4 paired(Vertex v, uint variant) {
+    float request = asfloat(side);
+    uint index = 24 + v.stream + bias + uint(request == 1024.0);
+    float result = 0;
+    [loop] for (uint i = 0; i < mode; i++) {
+        Texture2D<float4> t = tiles[NonUniformResourceIndex(index + i)];
+        uint w, h, n;
+        t.GetDimensions(0, w, h, n);
+        float lod = variant == 4 ? request : min(max(request, 0.0), float(n));
+        uint cap = uint(max(int(n) - 1, 0));
+        uint lo = min(uint(lod), cap);
+        uint hi = min(lo + 1, cap);
+        float f = frac(lod);
+        float p = 0;
+        [branch] if ((lo == hi) | (f > 0.0)) {
+            p = neighborhood(t, hi, 0);
+        }
+        [branch] if ((lo != hi) & (f < (variant == 3 ? 0.5 : 1.0))) {
+            float q = neighborhood(t, lo, variant);
+            p = (p - q) * f + q;
+        }
+        float extra = tiles[NonUniformResourceIndex(index + i + 1)].Load(int3(0, 0, 0)).r;
+        result += p + extra;
+    }
+    return float4(result, ddx_fine(result), 0, 1);
+}
+
+float4 mip_match(Vertex v) : SV_Target { return paired(v, 0); }
+float4 mip_swizzle(Vertex v) : SV_Target { return paired(v, 1); }
+float4 mip_position(Vertex v) : SV_Target { return paired(v, 2); }
+float4 mip_endpoint(Vertex v) : SV_Target { return paired(v, 3); }
+float4 mip_unbounded(Vertex v) : SV_Target { return paired(v, 4); }

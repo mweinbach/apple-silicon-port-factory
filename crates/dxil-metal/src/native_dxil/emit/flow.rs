@@ -401,6 +401,16 @@ impl<'a> Regions<'a> {
             return None;
         }
         indented(&mut self.text, &self.blocks[b], depth);
+        if let Some(members) = self.ir.null_regions.scheduled(b) {
+            // The scheduled head includes both arms and their internal
+            // join. Retain the ordinary loop accounting and null exit.
+            let region = self.ir.null_regions.get(b)?;
+            if !self.single_step || members.iter().any(|&n| !self.emitted.insert(n)) {
+                return None;
+            }
+            region.finish(&mut self.text, depth, false);
+            return Some(region.end);
+        }
         match self.ir.blocks[b].exit {
             Exit::Return => {
                 indented(&mut self.text, self.exit, depth);
