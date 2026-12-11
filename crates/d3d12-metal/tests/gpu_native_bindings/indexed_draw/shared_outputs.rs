@@ -2,6 +2,8 @@ use super::*;
 
 const COLORS: &[u8] =
     include_bytes!("../../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.colors.dxil");
+const SWAPPED: &[u8] =
+    include_bytes!("../../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.swapped.dxil");
 const ALTERED: &[u8] =
     include_bytes!("../../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.altered.dxil");
 const EFFECT: &[u8] =
@@ -32,6 +34,7 @@ pub(super) fn run(q: &Queue) {
     let tex = red.map(|x| colors_resource(q, [x; 2]));
     for (ps, altered, kill) in [
         (COLORS, false, false),
+        (SWAPPED, false, false),
         (ALTERED, true, false),
         (EFFECT, false, true),
     ] {
@@ -50,7 +53,12 @@ pub(super) fn run(q: &Queue) {
                     None,
                 );
                 let row = std::array::from_fn(|x| {
-                    expected(red[x & 1], y, (x & 1) == side as usize, altered, kill)
+                    let first = (x & 1) == side as usize;
+                    let mut pixel = expected(red[x & 1], y, first, altered, kill);
+                    if ps == SWAPPED && !first {
+                        pixel.swap(0, 1);
+                    }
+                    pixel
                 });
                 draw.expect(row);
                 // Include signed zeros, which compare equal as Rust floats.

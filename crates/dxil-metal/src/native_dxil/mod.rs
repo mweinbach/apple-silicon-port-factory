@@ -573,6 +573,9 @@ fn plan_emission(
             plan.page_runs = indexed::draw::PageRuns::derive(ir, plan, passes, optimizations);
         }
     }
+    if stage == ShaderStage::Fragment && ordinary_draw && passes.output_vectors {
+        plan.output_vectors = graphics::OutputVectors::derive(ir, optimizations);
+    }
     if stage == ShaderStage::Fragment && ordinary_draw && passes.channel_vectors {
         plan.memory.plan_channels(ir, optimizations);
     }

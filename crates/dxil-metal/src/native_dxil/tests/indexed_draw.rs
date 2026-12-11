@@ -2254,6 +2254,7 @@ fn offline_indexed_draw_libraries() {
             packed_taps::PLANE,
             packed_taps::SHIFTED,
             shared_outputs::COLORS,
+            shared_outputs::SWAPPED,
             shared_outputs::ALTERED,
             shared_outputs::EFFECT,
             SEPARATE,

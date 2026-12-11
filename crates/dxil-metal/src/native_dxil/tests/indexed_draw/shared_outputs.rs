@@ -4,6 +4,74 @@ pub(super) const COLORS: &[u8] = include_bytes!("../../fixtures/indexed_draw.col
 pub(super) const ALTERED: &[u8] = include_bytes!("../../fixtures/indexed_draw.altered.dxil");
 pub(super) const EFFECT: &[u8] = include_bytes!("../../fixtures/indexed_draw.effect.dxil");
 
+pub(super) const SWAPPED: &[u8] = include_bytes!("../../fixtures/indexed_draw.swapped.dxil");
+
+#[test]
+fn vector_choice_preserves_lanes_and_store_order() {
+    let rs = layout();
+    let opts = CompileOptions::default();
+    let inspect_with = |bytes: &[u8], share, vectors| {
+        inspect(
+            &CompileRequest::new(bytes, Some(&rs), &opts),
+            Passes {
+                shared_pixel_outputs: share,
+                output_vectors: vectors,
+                ..Passes::NONE
+            },
+        )
+        .unwrap()
+    };
+    let a = inspect_with(SWAPPED, true, false);
+    let b = inspect_with(SWAPPED, true, true);
+    assert_eq!(a.input_ir, b.input_ir);
+    assert_eq!(a.output_ir, b.output_ir);
+    let mut scalar = a.translation;
+    let mut grouped = b.translation;
+    assert!(!scalar.msl.contains("pf_color"));
+    let def = grouped
+        .msl
+        .lines()
+        .find(|l| l.trim_start().starts_with("pf_color") && l.contains(" ? float4("))
+        .unwrap();
+    let name = def.split_whitespace().next().unwrap();
+    assert_eq!(def.matches("float4(").count(), 2);
+    for col in 0..4 {
+        let rhs = format!("= {name}[{col}];");
+        assert_eq!(grouped.msl.matches(&rhs).count(), 1);
+    }
+    let stores = |msl: &str| {
+        msl.lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with("pf_out."))
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(stores(&scalar.msl).len(), 4);
+    assert_eq!(stores(&scalar.msl), stores(&grouped.msl));
+    assert_eq!(
+        grouped
+            .optimizations
+            .iter()
+            .filter(|o| o.pass == "output_vectors")
+            .count(),
+        1
+    );
+    grouped.optimizations.retain(|o| o.pass != "output_vectors");
+    grouped.msl.clear();
+    scalar.msl.clear();
+    assert_eq!(scalar, grouped);
+    for (bytes, shared) in [
+        (SWAPPED, false),
+        (COLORS, true),
+        (ALTERED, true),
+        (EFFECT, true),
+    ] {
+        let plain = inspect_with(bytes, shared, false);
+        let checked = inspect_with(bytes, shared, true);
+        assert_eq!(plain.translation, checked.translation);
+    }
+}
+
 #[test]
 fn share_only_matching_terminal_output_paths() {
     let rs = layout();

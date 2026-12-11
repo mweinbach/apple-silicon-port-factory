@@ -1,4 +1,4 @@
-// for s in colors altered effect; do dxc -T ps_6_6 -E write_color -D "$s=1" -validator-version 1.7 -Qstrip_debug -Qstrip_reflect -Fo "indexed_draw.$s.dxil" indexed_draw.colors.hlsl; done
+// for s in colors altered effect swapped; do dxc -T ps_6_6 -E write_color -D "$s=1" -validator-version 1.7 -Qstrip_debug -Qstrip_reflect -Fo "indexed_draw.$s.dxil" indexed_draw.colors.hlsl; done
 #include "indexed_draw.hlsl"
 
 float2 quantize(float2 xy, bool flip) {
@@ -27,6 +27,10 @@ void write_color(Vertex v, out float4 result : SV_Target) {
 #else
         float2 q = quantize(xy, flip);
 #endif
+#if swapped
+        result = float4(q.yx, -17, 1.0);
+#else
         result = float4(q, -17, 1.0);
+#endif
     }
 }

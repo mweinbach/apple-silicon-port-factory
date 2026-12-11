@@ -2,6 +2,7 @@
 //! control-flow emitter with compute. Signature IDs address DXIL elements.
 //! The Metal linker sees semantic names, independent of DXIL register packing.
 mod intrinsic;
+mod output_vectors;
 mod outputs;
 mod signature;
 mod stage;
@@ -11,6 +12,7 @@ mod tests;
 use super::{ir::*, unsupported, Result};
 use crate::{dxbc::ProgramKind, CompileOptions, StageInMode, StageInfo, Tristate, VertexAttribute};
 pub(super) use intrinsic::{check, handles, instruction};
+pub(super) use output_vectors::OutputVectors;
 pub use outputs::link_pixel_writes;
 pub(super) use signature::{signature_rows, varying, SignatureRow};
 

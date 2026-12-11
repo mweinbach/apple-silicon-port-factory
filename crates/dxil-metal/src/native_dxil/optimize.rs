@@ -41,6 +41,8 @@ pub struct Passes {
     pub prune_control_flow: bool,
     /// Compute equivalent terminal pixel arms once, selecting only differing stores.
     pub shared_pixel_outputs: bool,
+    /// Choose a full RGBA target with one conditional vector expression.
+    pub output_vectors: bool,
     /// Move a positive-zero bypass before a scalar square root.
     pub guarded_roots: bool,
     /// Move a matching scalar operation from two arms to their join.
@@ -239,6 +241,7 @@ impl Passes {
         half_widen: false,
         prune_control_flow: false,
         shared_pixel_outputs: false,
+        output_vectors: false,
         guarded_roots: false,
         joined_arithmetic: false,
         adjacent_tests: false,
@@ -349,6 +352,7 @@ impl Default for Passes {
             half_widen: cfg!(feature = "experimental-half-widen"),
             prune_control_flow: true,
             shared_pixel_outputs: cfg!(feature = "experimental-shared-pixel-outputs"),
+            output_vectors: cfg!(feature = "experimental-output-vectors"),
             guarded_roots: cfg!(feature = "experimental-guarded-roots"),
             joined_arithmetic: cfg!(feature = "experimental-joined-arithmetic"),
             adjacent_tests: cfg!(feature = "experimental-adjacent-tests"),

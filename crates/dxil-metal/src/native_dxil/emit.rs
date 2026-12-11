@@ -393,6 +393,7 @@ pub(super) fn body_with(
     plan.sample_guards.declare_footprints(s, ir, plan)?;
     plan.entry_words.verify(ir, plan)?;
     plan.constant_rows.verify(ir, plan)?;
+    plan.output_vectors.declare(s, ir)?;
     let mut blocks = Vec::new();
     let mut prefixes = ir.null_regions.splits();
     let mut split = None;
@@ -802,7 +803,10 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
             format!("!({} {opposite} {})", v(0)?, v(1)?)
         }
         Op::Compare { predicate, .. } => compare(predicate, &v(0)?, &v(1)?),
-        Op::Select => format!("({} ? {} : {})", v(0)?, v(1)?, v(2)?),
+        Op::Select => match plan.output_vectors.select(s, ir, i)? {
+            Some(expr) => expr,
+            None => format!("({} ? {} : {})", v(0)?, v(1)?, v(2)?),
+        },
         Op::Binary { code, .. } => match i.result.and_then(|id| plan.fusions.get(&id)) {
             Some(super::fused::Action::Sum(sum)) => sum.expression(ir)?,
             Some(super::fused::Action::Product) => {
