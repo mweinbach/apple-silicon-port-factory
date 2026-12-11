@@ -87,6 +87,7 @@ executed work. AIR can still change during device pipeline compilation.
 | Reuse gradient axes within each block | 90 | 55 | 242 | 100 | 252 |
 | Carry the same axes across single-predecessor edges | 90 | 55 | 242 | 100 | 252 |
 | Share the builder between distinct gradient groups | 82 | 49 | 238 | 92 | 248 |
+| Select the first required mip neighborhood | 80 | 47 | 236 | 90 | 246 |
 
 The table counts `br` as in the initial report. Count `switch` separately.
 The 150-branch entry has four switches with two cases and a default each.
@@ -120,6 +121,48 @@ branches on average in the first recipe. Its contribution depends on the
 other passes. The revised reuse pass alone produced 1,164 branches, more
 than the old version alone. It improved the combination with the tail
 pass. Test the exact combination intended for playback.
+
+### How the paired mip loops reach 80
+
+In each of two places, a non-null view had two branches for two
+possible mip neighborhoods. The compiler now proves that the fraction
+is finite, that at least one arm runs and that both arms perform the
+same read-only operations on the same view apart from the level.
+It selects the first required mip and visits the other only if both
+are needed. When both run, the upper level still comes first. It
+keeps the original blend even at an integral level. This removes two
+conditional branches from both entries and both complete modules.
+The second recipe has 53 conditions and 37 jumps, against 48 and 39
+for the converter. The paired schedule remains opt-in.
+
+A [control-flow walk](../tools/shader-promotion/AIR_LIVENESS.md#find-what-triggers-a-branch)
+of the first recipe separates rejoining a path from rechecking a
+condition. All 830 initial jumps entered blocks with multiple incoming
+edges, including 790 that began with a phi. All 33 remaining jumps
+enter phi joins. The counts below overlap. A branch on a loop can
+also be a repeated condition.
+
+| First entry | Initial native | Paired mips | Converter |
+|---|---:|---:|---:|
+| Branches in blocks on a cycle | 1,715 | 64 | 66 |
+| Further branches on an identical nonconstant SSA value | 287 | 0 | 1 |
+| Pointer-null conditions | 236 | 0 | 0 |
+| Quad-any calls | 58 | 4 | 0 |
+| Quad ballots | 54 | 2 | 0 |
+| Loads | 791 | 143 | 154 |
+| Floating-point divisions | 17 | 14 | 14 |
+| Phi nodes | 2,397 | 342 | 225 |
+
+The paired module still has 236 branches and four switches in the
+reachable functions. Of the 156 branches outside the entry, 49
+compute or plan gradient footprints, 55 handle packed taps and texel
+addressing, 49 select and apply filters, and three report a descriptor
+fault. The complete module has 200 loads and 28 floating-point
+divisions, against 154 and 14 for the converter. The module contains
+57 texture reads and 19 sample sites, against 52 and 15. Paths through
+those helpers depend on the view, sampler and incoming values.
+Counting the code once does not measure hardware instructions per
+pixel, execution time or output accuracy.
 
 ### Matching the first entry count
 
@@ -301,6 +344,26 @@ projection and 16.017 ms per frame to resolve again. This measures
 two operations in a diagnostic build that ran both. It cannot predict
 an end-to-end frame delta. A retained allocation also needs a separate
 measurement. Neither option authorizes reuse across submissions.
+
+A separate pair of signed builds used the same 82-branch fragment
+libraries and shader cache with one preparation worker. The second
+build enabled both descriptor features. In frames 3,136 through 3,295
+on each route, both arms had identical shader counters, no compilation
+and no shader or pipeline failures. The forest ran the control first
+and the shore ran it second.
+
+| Route and host | Mean frame | p95 frame | Mean command stream flush wait | Mean GPU busy |
+|---|---:|---:|---:|---:|
+| Forest, control | 103.75 ms | 115.89 ms | 85.29 ms | 68.89 ms |
+| Forest, reuse | 74.03 ms | 85.60 ms | 55.71 ms | 68.44 ms |
+| Shore, control | 97.67 ms | 111.08 ms | 79.84 ms | 71.53 ms |
+| Shore, reuse | 75.75 ms | 97.11 ms | 56.19 ms | 71.36 ms |
+
+The large change was in waiting on the CPU. GPU busy time changed
+by less than 0.5 ms on both routes. The timings overlap and cannot
+be added. With only one pair per route, launch order is confounded
+with route. These runs supplied no independent frame readback and
+cannot establish an approved host or compiler change.
 
 ## What actually ran
 

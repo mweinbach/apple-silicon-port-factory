@@ -464,6 +464,23 @@ still cost more on the GPU. See the
   in an existing shared gradient plan. The reserved zero value uses
   the complete filter. This pass preserves the one-tap threshold,
   explicit bias, per-view extent and mip checks.
+* `experimental-bounded-saturates` drops the upper clamp only where
+  every incoming path proves the ordered test against one false.
+  The lower test still handles NaN and negative zero.
+* `experimental-falling-ramps` reuses a live power-of-two product
+  for an isolated pair of saturations. Only the matched five-operation
+  chain and exact reciprocal constants qualify. Unordered inputs
+  still produce the upper endpoint.
+* `experimental-inert-channels` can stop processing components in
+  a reverse loop when the next step is an identity and the remaining
+  weight cannot increase. It keeps the descriptor checks and the
+  original threshold. A live change on the skipped edge disqualifies
+  the transformation.
+* `experimental-mip-pairs` chooses the first required neighborhood
+  in a closed null region and visits the second only if both are
+  required. The read-only arms must agree on the view, coordinates,
+  components and operations apart from the mip. An unproved fraction,
+  escaping intermediate or different swizzle keeps the original arms.
 
 `experimental-fragment-visibility` also needs runtime support. A
 separate compute function validates a bounded set of possible texture
