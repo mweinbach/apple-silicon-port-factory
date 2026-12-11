@@ -2,11 +2,14 @@
 use super::{invalid, table, Binding, Kind, Plan, ResourceAccess, Result};
 use crate::native_dxil::{ir::*, memory, Optimization};
 use crate::{DescriptorRangeType, ShaderStage};
-use std::{collections::BTreeSet, fmt::Write};
+use std::{collections::BTreeMap, fmt::Write};
+
+mod bounds;
+use bounds::Bounds;
 
 #[derive(Default)]
 pub(in crate::native_dxil) struct ConstantSrvs {
-    sites: BTreeSet<Id>,
+    sites: BTreeMap<Id, Option<Bounds>>,
     max_words: u32,
 }
 
@@ -36,6 +39,7 @@ impl ConstantSrvs {
     pub(in crate::native_dxil) fn derive(
         ir: &Shader,
         plan: &Plan,
+        compact: bool,
         changes: &mut Vec<Optimization>,
     ) -> Self {
         let mut out = Self::default();
@@ -62,7 +66,19 @@ impl ConstantSrvs {
             if let Kind::Structured { stride } = r.kind {
                 out.max_words = out.max_words.max(stride / 4);
             }
-            out.sites.insert(id);
+            let bounds = if compact {
+                Bounds::derive(ir, plan, i, id, r.kind)
+            } else {
+                None
+            };
+            if bounds.is_some() {
+                changes.push(Optimization::inst(
+                    "srv_bounds",
+                    i,
+                    "test the available bytes or records before forming a constant SRV address",
+                ));
+            }
+            out.sites.insert(id, bounds);
             changes.push(Optimization::inst(
                 "constant_srvs",
                 i,
@@ -73,7 +89,11 @@ impl ConstantSrvs {
     }
 
     pub(in crate::native_dxil) fn contains(&self, id: Id) -> bool {
-        self.sites.contains(&id)
+        self.sites.contains_key(&id)
+    }
+
+    pub(super) fn bounds(&self, id: Id) -> Option<Bounds> {
+        self.sites.get(&id).copied().flatten()
     }
 
     pub(super) fn active(&self) -> bool {

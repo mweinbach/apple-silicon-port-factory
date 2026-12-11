@@ -73,6 +73,12 @@ fn can_cross(ir: &Shader, i: &Inst) -> bool {
 }
 
 impl RecordReads {
+    /// None for an individual word load, true for a group leader and
+    /// false for a load already consumed by that leader.
+    pub(super) fn leader(&self, id: Id) -> Option<bool> {
+        self.at.get(&id).map(Option::is_some)
+    }
+
     pub(in crate::native_dxil) fn derive(
         ir: &Shader,
         plan: &Plan,
@@ -148,21 +154,25 @@ impl RecordReads {
         } else {
             bound_buffer(s, plan, r)?;
         }
-        writeln!(
-            s,
-            "    ulong base = ulong({}) * {stride}ul;",
-            value(ir, index)?
-        )
-        .unwrap();
-        if constant {
+        if let Some(bounds) = plan.constant_srvs.bounds(id) {
+            bounds.record(s, &value(ir, index)?, stride)?;
+        } else {
             writeln!(
                 s,
-                "    bool valid = (p != nullptr) & (base + {stride}ul <= size);
-    constant uint* record = valid ? p + (base >> 2) : pf_invalid_field;"
+                "    ulong base = ulong({}) * {stride}ul;",
+                value(ir, index)?
             )
             .unwrap();
-        } else {
-            writeln!(s, "    if (p != nullptr && base + {stride}ul <= size) {{").unwrap();
+            if constant {
+                writeln!(
+                    s,
+                    "    bool valid = (p != nullptr) & (base + {stride}ul <= size);
+    constant uint* record = valid ? p + (base >> 2) : pf_invalid_field;"
+                )
+                .unwrap();
+            } else {
+                writeln!(s, "    if (p != nullptr && base + {stride}ul <= size) {{").unwrap();
+            }
         }
         let mut zeros = String::new();
         for i in &code[n..=last] {

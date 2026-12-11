@@ -96,6 +96,8 @@ pub struct Passes {
     pub constant_rows: bool,
     /// Predicate immutable raw and structured SRV reads in the constant address space.
     pub constant_srvs: bool,
+    /// Test the size of an immutable SRV in bytes before computing an address.
+    pub srv_bounds: bool,
     /// Select the immutable record base once for repeated pixel texture lookups.
     pub share_texture_base: bool,
     /// Select a valid page address before loading sparse texture metadata.
@@ -204,6 +206,7 @@ impl Passes {
         entry_words: false,
         constant_rows: false,
         constant_srvs: false,
+        srv_bounds: false,
         share_texture_base: false,
         predicated_pages: false,
         directory_loads: false,
@@ -283,6 +286,7 @@ impl Default for Passes {
             entry_words: cfg!(feature = "experimental-entry-words"),
             constant_rows: cfg!(feature = "experimental-constant-rows"),
             constant_srvs: cfg!(feature = "experimental-constant-srvs"),
+            srv_bounds: cfg!(feature = "experimental-srv-bounds"),
             share_texture_base: cfg!(feature = "experimental-shared-texture-base"),
             predicated_pages: cfg!(feature = "experimental-predicated-pages"),
             directory_loads: cfg!(feature = "experimental-directory-loads"),

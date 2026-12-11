@@ -11,6 +11,7 @@ mod loop_defaults;
 mod null_regions;
 mod packed_taps;
 mod shared_outputs;
+mod srv_bounds;
 mod visibility;
 
 const VS: &[u8] = include_bytes!("../fixtures/indexed_draw.checked.dxil");
@@ -1047,6 +1048,7 @@ fn constant_srv_tables_preserve_record_and_word_bounds() {
                 Passes {
                     record_reads,
                     constant_srvs,
+                    srv_bounds: false,
                     ..base
                 },
             )

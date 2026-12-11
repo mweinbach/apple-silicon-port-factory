@@ -945,7 +945,10 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
             } else {
                 "pf"
             };
-            if row.is_none() {
+            let bounds = i.result.and_then(|id| plan.constant_srvs.bounds(id));
+            if let Some(bounds) = bounds {
+                bounds.base(s, &v(1)?)?;
+            } else if row.is_none() {
                 let base = buffer_offset(ir, i, r.kind)?;
                 writeln!(s, "    ulong base = {base};").unwrap();
             }
@@ -965,6 +968,8 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
                             };
                         let load = if let Some(start) = row {
                             format!("words[{}]", start + j)
+                        } else if let Some(bounds) = bounds {
+                            bounds.load(j)?
                         } else {
                             format!("{prefix}_load(p, size, base + {}ul)", j * 4)
                         };
