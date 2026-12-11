@@ -158,10 +158,22 @@ pub(super) fn preamble_for(plan: &Plan) -> String {
         s.push_str(super::typed_buffer::preamble());
     }
     if plan.access.iter().any(|r| r.kind == Kind::Sampler) {
-        s.push_str(if plan.plane_words {
-            super::packed_filter::LOD_PLANE
-        } else {
-            super::packed_filter::LOD_MSL
+        if plan.sample_guards.shared_ellipse {
+            // Both callers have already normalized the derivatives. Pass
+            // them by value, keeping the full filter's exponent, extent and
+            // exceptional cases separate from the narrower plan's checks.
+            s.push_str(concat!(
+                "struct PFEigen { float2 axis; float major2; float area; };\n",
+                "static __attribute__((noinline)) PFEigen pf_eigen(float2 x, float2 y) {\n",
+                include_str!("texture/ellipse.metal"),
+                "    return {axis, major2, area};\n}\n",
+            ));
+        }
+        s.push_str(match (plan.plane_words, plan.sample_guards.shared_ellipse) {
+            (false, false) => super::packed_filter::LOD_MSL,
+            (true, false) => super::packed_filter::LOD_PLANE,
+            (false, true) => include_str!(concat!(env!("OUT_DIR"), "/lod_shared.metal")),
+            (true, true) => include_str!(concat!(env!("OUT_DIR"), "/lod_plane_shared.metal")),
         });
         if plan.rgb_words {
             s.push_str(include_str!("texture/rgb.metal"));

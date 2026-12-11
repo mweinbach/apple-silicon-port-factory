@@ -39,6 +39,10 @@ fn filter_headers(name: &str, variants: &[(&str, &str)]) {
                 suffix.push_str(part);
             }
         }
+        let shared_ellipse = variants
+            .iter()
+            .enumerate()
+            .any(|(i, &(key, _))| key == "PF_SHARED_ELLIPSE" && enabled(i));
         let mut text = String::with_capacity(source.len());
         let mut selected: Option<(bool, bool)> = None;
         for line in source.split_inclusive('\n') {
@@ -55,7 +59,11 @@ fn filter_headers(name: &str, variants: &[(&str, &str)]) {
                 // Use identical axis arithmetic in both footprint filters
                 // while keeping ordinary libraries byte-for-byte stable.
                 "#include \"ellipse.metal\"" if selected.is_none() => {
-                    text.push_str(include_str!("src/native_dxil/texture/ellipse.metal"));
+                    if shared_ellipse {
+                        text.push_str(include_str!("src/native_dxil/texture/ellipse_call.metal"));
+                    } else {
+                        text.push_str(include_str!("src/native_dxil/texture/ellipse.metal"));
+                    }
                 }
                 directive if directive.starts_with('#') => {
                     assert_eq!(selected, None, "nested filter variant in {name}");
@@ -81,12 +89,14 @@ fn main() {
     let rgb = ("PF_RGB_WORDS", "_rgb");
     filter_headers("cube", &[rgb]);
     filter_headers("packed", &[rgb, ("PF_FIXED_AXIS", "_axis")]);
-    filter_headers("lod", &[("PF_PLANE_WORDS", "_plane")]);
+    let ellipse = ("PF_SHARED_ELLIPSE", "_shared");
+    filter_headers("lod", &[("PF_PLANE_WORDS", "_plane"), ellipse]);
     filter_headers(
         "footprints",
         &[
             ("PF_OUTLINE_FOOTPRINTS", "_outline"),
             ("PF_COMPACT_FOOTPRINTS", "_compact"),
+            ellipse,
         ],
     );
     let mut key = hash::KeyHasher::new("port-factory/native-compiler/v1");

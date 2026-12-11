@@ -81,6 +81,8 @@ pub struct Passes {
     pub outline_footprints: bool,
     /// Pack the two bounded exponents of an admitted shared gradient plan.
     pub compact_footprints: bool,
+    /// Share the normalized ellipse calculation between full and planned filters.
+    pub shared_ellipse: bool,
     /// Resolve an explicit first or last level after the shared null check.
     pub guarded_endpoints: bool,
     /// Outline the full sampling operation for repeated explicit 2D gradients.
@@ -213,6 +215,7 @@ impl Passes {
         footprint_edges: false,
         outline_footprints: false,
         compact_footprints: false,
+        shared_ellipse: false,
         guarded_endpoints: false,
         share_gradients: false,
         short_gradient_lines: false,
@@ -300,6 +303,7 @@ impl Default for Passes {
             footprint_edges: cfg!(feature = "experimental-footprint-edges"),
             outline_footprints: cfg!(feature = "experimental-outline-footprints"),
             compact_footprints: cfg!(feature = "experimental-compact-footprints"),
+            shared_ellipse: cfg!(feature = "experimental-shared-ellipse"),
             guarded_endpoints: cfg!(feature = "experimental-guarded-endpoints"),
             share_gradients: cfg!(feature = "experimental-shared-gradients"),
             short_gradient_lines: cfg!(feature = "experimental-short-gradient-lines"),

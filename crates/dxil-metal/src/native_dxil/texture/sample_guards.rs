@@ -17,6 +17,7 @@ pub(in crate::native_dxil) struct SampleGuards {
     footprint_edges: bool,
     pub(super) outline_footprints: bool,
     pub(super) compact_footprints: bool,
+    pub(in crate::native_dxil) shared_ellipse: bool,
     pub(super) guarded_endpoints: bool,
     slots: BTreeMap<Id, u32>,
 }
@@ -169,6 +170,14 @@ impl SampleGuards {
                             "compact_footprints",
                             i,
                             "pack the exponent and one-tap threshold of shared texture gradients",
+                        ));
+                    }
+                    if builder && passes.shared_ellipse && !out.shared_ellipse {
+                        out.shared_ellipse = true;
+                        changes.push(Optimization::inst(
+                            "shared_ellipse",
+                            i,
+                            "share normalized axis arithmetic with the full gradient filter",
                         ));
                     }
                     if builder && passes.outline_footprints {

@@ -18,6 +18,7 @@ fn linear_mips_and_endpoints_require_their_own_shared_guard() {
             primary_mip: true,
             linear_mip_pairs: true,
             compact_footprints: false,
+            shared_ellipse: false,
             guarded_endpoints: true,
             ..base
         };

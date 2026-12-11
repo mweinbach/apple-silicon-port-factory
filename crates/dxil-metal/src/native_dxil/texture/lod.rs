@@ -266,20 +266,20 @@ pub(in crate::native_dxil) fn shared_gradients(
             s.push_str(SAMPLE_PAIR);
         }
         if !guards.footprints.is_empty() {
+            macro_rules! header {
+                ($name:literal) => {
+                    if guards.shared_ellipse {
+                        include_str!(concat!(env!("OUT_DIR"), "/", $name, "_shared.metal"))
+                    } else {
+                        include_str!(concat!(env!("OUT_DIR"), "/", $name, ".metal"))
+                    }
+                };
+            }
             let header = match (guards.outline_footprints, guards.compact_footprints) {
-                (false, false) => include_str!(concat!(env!("OUT_DIR"), "/footprints.metal")),
-                (true, false) => {
-                    include_str!(concat!(env!("OUT_DIR"), "/footprints_outline.metal"))
-                }
-                (false, true) => {
-                    include_str!(concat!(env!("OUT_DIR"), "/footprints_compact.metal"))
-                }
-                (true, true) => {
-                    include_str!(concat!(
-                        env!("OUT_DIR"),
-                        "/footprints_outline_compact.metal"
-                    ))
-                }
+                (false, false) => header!("footprints"),
+                (true, false) => header!("footprints_outline"),
+                (false, true) => header!("footprints_compact"),
+                (true, true) => header!("footprints_outline_compact"),
             };
             s.push_str(header);
             super::sample_guards::header(
