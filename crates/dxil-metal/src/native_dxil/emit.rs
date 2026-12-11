@@ -165,9 +165,13 @@ pub(super) fn preamble_for(plan: &Plan) -> String {
             s.push_str(concat!(
                 "struct PFEigen { float2 axis; float major2; float area; };\n",
                 "static __attribute__((noinline)) PFEigen pf_eigen(float2 x, float2 y) {\n",
-                include_str!("texture/ellipse.metal"),
-                "    return {axis, major2, area};\n}\n",
             ));
+            s.push_str(if plan.sample_guards.bounded_ellipse {
+                include_str!("texture/ellipse_bounded.metal")
+            } else {
+                include_str!("texture/ellipse.metal")
+            });
+            s.push_str("    return {axis, major2, area};\n}\n");
         }
         s.push_str(match (plan.plane_words, plan.sample_guards.shared_ellipse) {
             (false, false) => super::packed_filter::LOD_MSL,

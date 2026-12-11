@@ -18,6 +18,7 @@ pub(in crate::native_dxil) struct SampleGuards {
     pub(super) outline_footprints: bool,
     pub(super) compact_footprints: bool,
     pub(in crate::native_dxil) shared_ellipse: bool,
+    pub(in crate::native_dxil) bounded_ellipse: bool,
     pub(super) shared_line_samples: bool,
     pub(super) guarded_endpoints: bool,
     slots: BTreeMap<Id, u32>,
@@ -180,6 +181,14 @@ impl SampleGuards {
                             i,
                             "share normalized axis arithmetic with the full gradient filter",
                         ));
+                        if passes.bounded_ellipse {
+                            out.bounded_ellipse = true;
+                            changes.push(Optimization::inst(
+                                "bounded_ellipse",
+                                i,
+                                "normalize the principal direction in the power-scaled domain",
+                            ));
+                        }
                     }
                     if builder
                         && passes.shared_line_samples

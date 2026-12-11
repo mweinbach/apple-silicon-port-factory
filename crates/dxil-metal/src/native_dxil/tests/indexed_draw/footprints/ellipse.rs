@@ -24,6 +24,7 @@ fn share_only_an_identical_normalized_ellipse() {
             shared_footprints: true,
             footprint_edges: false,
             shared_ellipse: false,
+            bounded_ellipse: false,
             ..base
         };
         let enable = |passes| Passes {
@@ -56,6 +57,66 @@ fn share_only_an_identical_normalized_ellipse() {
             after.optimizations.retain(|o| o.pass != "shared_ellipse");
             assert_eq!(after.optimizations.len() + 1, count);
             assert_eq!(after, before);
+        }
+    }
+}
+
+#[test]
+fn bound_the_shared_ellipse_only_after_derivative_normalization() {
+    let rs = layout();
+    let opts = CompileOptions::default();
+    let lower = |code: &[u8], passes| {
+        translate_with_passes(&CompileRequest::new(code, Some(&rs), &opts), passes).unwrap()
+    };
+    let plain = include_str!("../../../texture/ellipse.metal");
+    let bounded = include_str!("../../../texture/ellipse_bounded.metal");
+    let enable = |p| Passes {
+        bounded_ellipse: true,
+        ..p
+    };
+    for base in [Passes::NONE, Passes::default()] {
+        let control = Passes {
+            share_gradients: true,
+            short_gradient_lines: true,
+            primary_mip: true,
+            shared_sample_guards: true,
+            linear_mip_pairs: true,
+            shared_footprints: true,
+            footprint_edges: false,
+            shared_ellipse: false,
+            bounded_ellipse: false,
+            ..base
+        };
+        assert_eq!(lower(TWO_LINES, control), lower(TWO_LINES, enable(control)));
+        let original = Passes {
+            shared_ellipse: true,
+            ..control
+        };
+        for code in [APART, LINES, packed_taps::PLANE, VS, MS] {
+            assert_eq!(lower(code, original), lower(code, enable(original)));
+        }
+        // A valid cross-block plan also uses the same normalized helper.
+        for (code, edges, compact) in [
+            (TWO_LINES, false, false),
+            (TWO_LINES, false, true),
+            (APART, true, false),
+            (CHAIN, true, true),
+        ] {
+            let passes = Passes {
+                footprint_edges: edges,
+                compact_footprints: compact,
+                ..original
+            };
+            let before = lower(code, passes);
+            let mut after = lower(code, enable(passes));
+            assert_eq!(after.msl.matches(bounded).count(), 1);
+            assert_eq!(after.msl.matches("auto eig = pf_eigen(x, y);").count(), 2);
+            assert!(after.msl.contains("gap2 < 0x1p-103f"));
+            after.msl = after.msl.replace(bounded, plain);
+            let count = after.optimizations.len();
+            after.optimizations.retain(|o| o.pass != "bounded_ellipse");
+            assert_eq!(after.optimizations.len() + 1, count);
+            assert_eq!(before, after);
         }
     }
 }
