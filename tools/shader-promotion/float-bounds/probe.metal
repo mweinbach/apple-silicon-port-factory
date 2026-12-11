@@ -60,9 +60,44 @@ static __attribute__((noinline)) bool wrong_level(float x, uint pos, bool nan, f
     return any(changed);
 }
 
+// Compare values that may flow to a numeric sink. Integer ordering
+// checks the two arithmetic results without reusing any FP comparison.
+inline uint numeric_key(uint u) {
+    if ((u & 0x7fffffffu) > 0x7f800000u) return ~0u;
+    if ((u & 0x7fffffffu) == 0u) return 0x80000000u;
+    return u & 0x80000000u ? ~u : u ^ 0x80000000u;
+}
+
+inline uint2 extrema_key(float2 v) {
+    return uint2(numeric_key(as_type<uint>(v.x)), numeric_key(as_type<uint>(v.y)));
+}
+
+static __attribute__((noinline)) float2 ordered_extrema(float a, float b) {
+    return float2(pf_min(a, b), pf_max(a, b));
+}
+
+static __attribute__((noinline)) float2 native_extrema(float a, float b) {
+    return float2(metal::fmin(a, b), metal::fmax(a, b));
+}
+
+// Propagate through operations allowed by the pass. Observe a comparison,
+// an ordered saturate and a normal lower bound as raw output bits.
+static __attribute__((noinline)) uint3 consumers(float2 v) {
+    float p = precise::sqrt(v.x * v.x + v.y * v.y);
+    float delta = v.y - v.x;
+    float sat = select(0.0f, min(1.0f, delta), delta > 0.0f);
+    return uint3(v.x < v.y, as_type<uint>(sat), as_type<uint>(pf_max(0x1p-24f, p)));
+}
+
+static __attribute__((noinline)) uint2 roots(float x) {
+    float selected = x > 0.0f ? x : 0.0f;
+    float floor = abs(metal::fmax(0.0f, x));
+    return as_type<uint2>(float2(precise::sqrt(selected), precise::sqrt(floor)));
+}
+
 struct Row {
     uint4 origin, stats, clamps, limits, sample, composed, observed, slopes;
-    uint4 casts, converted, levels;
+    uint4 casts, converted, levels, root_checks, extrema;
 };
 
 kernel void check_words(constant uint& start [[buffer(0)]],
@@ -76,6 +111,7 @@ kernel void check_words(constant uint& start [[buffer(0)]],
     uint4 observed = 0u, slopes = 0u;
     uint checksum = 0u;
     uint4 casts = 0u, converted = 0u, levels = 0u;
+    uint4 root_checks = 0u, extrema = 0u;
 #pragma clang loop unroll(disable)
     for (uint j = 0; j < 128u; ++j) {
         uint bits = first + j;
@@ -149,6 +185,34 @@ kernel void check_words(constant uint& start [[buffer(0)]],
         levels += uint4(wrong_level(x, pos, nan, 0.0f), wrong_level(x, pos, nan, last),
                         wrong_level(x, pos, nan, 15.0f),
                         any(taps(original_level(last, x)) != taps(min(last, lower(x)))));
+        // Exercise every binary32 word as a root argument. Separately
+        // model the ordered floor with the device's input flush in bits.
+        uint2 r = roots(x);
+        uint in_bits = pos < 0x00800000u ? 0u : pos;
+        uint want_root = as_type<uint>(precise::sqrt(as_type<float>(in_bits)));
+        uint wrong_root = as_type<uint>(precise::sqrt(abs(x)));
+        root_checks += uint4(r.x != want_root, r.y != want_root, r.x != r.y, wrong_root != want_root);
+
+        // These are paired samples, not the Cartesian product of two
+        // binary32 inputs. Include opposite zeros and two distinct NaNs.
+        uint lhs = bits, rhs = bits * 0x9e3779b9u;
+        if ((j & 7u) == 0u) {
+            lhs = bits & 0x80000000u;
+            rhs = lhs ^ 0x80000000u;
+        } else if ((j & 7u) == 1u) {
+            lhs = 0x7fc00000u | (bits & 0x003fffffu);
+            rhs = 0xffc00000u | (rhs & 0x003fffffu);
+        }
+        float fa = as_type<float>(lhs) * 1.125f;
+        float fb = as_type<float>(rhs) * 0.75f;
+        uint2 keys = extrema_key(float2(fa, fb));
+        uint2 extremes = keys.x == ~0u ? keys.yy : keys.y == ~0u ? keys.xx :
+            uint2(min(keys.x, keys.y), max(keys.x, keys.y));
+        float2 old_pair = ordered_extrema(fa, fb);
+        float2 new_pair = native_extrema(fa, fb);
+        extrema += uint4(any(extrema_key(old_pair) != extremes), any(extrema_key(new_pair) != extremes),
+                         any(consumers(old_pair) != consumers(new_pair)),
+                         any(as_type<uint2>(old_pair) != as_type<uint2>(new_pair)));
         checksum += bits;
     }
     uint n = simd_sum(128u), total = simd_sum(checksum);
@@ -160,8 +224,10 @@ kernel void check_words(constant uint& start [[buffer(0)]],
     slopes = simd_sum(slopes);
     casts = simd_sum(casts);
     levels = simd_sum(levels);
+    root_checks = simd_sum(root_checks);
+    extrema = simd_sum(extrema);
     if (lane == 0u) {
         out[tid / width] = {uint4(first, n, total, width), stats, clamps, limits, sample,
-                            composed, observed, slopes, casts, converted, levels};
+                            composed, observed, slopes, casts, converted, levels, root_checks, extrema};
     }
 }

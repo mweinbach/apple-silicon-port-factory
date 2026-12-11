@@ -28,7 +28,10 @@ for line in 'float l = min(last, pf_max(0.0f, pf_min(last, lod)));' \
     test "$(grep -Fc "$line" "$lod")" -eq 1
     test "$(grep -Fc "$line" probe.metal)" -eq 1
 done
-shasum -a256 "$math" "$compact" "$lod" >control.sha256
+emit="$(dirname "$math")/emit.rs"
+test "$(grep -Fc 'format!("abs(metal::fmax(0.0f, {}))", v(1)?)' "$emit")" -eq 1
+test "$(grep -Fc 'float floor = abs(metal::fmax(0.0f, x));' probe.metal)" -eq 1
+shasum -a256 "$emit" "$math" "$compact" "$lod" >control.sha256
 sw_vers >host
 xcodebuild -version >>host
 xcrun --sdk macosx metal -std=metal4.0 -mtargetos=macosx26.0 -O2 -Wall -Werror \
@@ -40,6 +43,9 @@ xcrun metal-objdump --metallib --disassemble probe.metallib >probe.ll
 grep -q '^define void @check_words(' probe.ll
 grep -q 'call .*@air.fmax.f32(' probe.ll
 grep -q 'call .*@air.fmin.f32(' probe.ll
+grep -q 'call .*@air.sqrt.f32(' probe.ll
+grep -q 'call .*ordered_extrema' probe.ll
+grep -q 'call .*native_extrema' probe.ll
 grep -q 'call .*@air.simd_sum' probe.ll
 grep -q 'call .*@air.convert.u.i32.f.f32' probe.ll
 shasum -a256 compact_ftou.metal probe.ll host main.mm run.sh control.sha256 control.metal probe probe.air probe.metal probe.metallib >inputs.sha256

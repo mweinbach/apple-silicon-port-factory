@@ -69,6 +69,17 @@ and once with it enabled. The script requires agreement between runs.
   sees upper levels zero and fifteen plus one varying level from one to
   fifteen. Taking the lower maximum first must change the result for
   exactly the 16,777,214 NaNs when the upper level is positive.
+* Test the positive-only square root with every input encoding. Compare
+  both outputs bit for bit to a root of the independently decoded floor,
+  including positive zero. Replacing the floor with an absolute value
+  must fail on all negative normals, negative infinity and all NaNs.
+* For pairs of rounded arithmetic results, compare the two extrema
+  against ordered integer keys, then check the actual bits at comparison,
+  saturate and normal-bound consumers. The key ignores only the sign of a
+  zero and the payload and sign of a NaN. A separate raw comparison must
+  detect differences. Pairing covers opposite zeros, distinct NaNs and
+  a permutation of the remaining inputs. It samples pairs and does not
+  exhaust the 64-bit product.
 * For saturate, a negative control takes the upper minimum first and passes its
   separately observable result into the lower maximum. It must disagree
   for exactly the 16,777,214 NaN encodings. Removing the function boundary

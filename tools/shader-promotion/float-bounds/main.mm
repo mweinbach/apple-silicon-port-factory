@@ -17,9 +17,9 @@ static void require(bool good, const char *message, NSError *error = nil) {
 
 struct Row {
     uint32_t origin[4], stats[4], clamps[4], limits[4], sample[4], composed[4], observed[4], slopes[4];
-    uint32_t casts[4], converted[4], levels[4];
+    uint32_t casts[4], converted[4], levels[4], rootChecks[4], extrema[4];
 };
-static_assert(sizeof(Row) == 176);
+static_assert(sizeof(Row) == 208);
 
 static uint32_t positive(uint32_t word) {
     return word < 0x00800000u || word > 0x7f800000u ? 0u : word;
@@ -59,6 +59,7 @@ int main(int argc, char **argv) {
         uint64_t total = 0, stats[4] = {}, clamps[4] = {}, limits[4] = {}, samples = 0;
         uint64_t composed[4] = {}, observed[4] = {}, slopes[4] = {};
         uint64_t casts[4] = {}, conversions[4] = {}, levels[4] = {};
+        uint64_t rootChecks[4] = {}, extrema[4] = {};
         uint32_t firstFailure = 0;
         bool good = true;
         for (uint64_t base = 0; base < End; base += Batch) {
@@ -91,6 +92,8 @@ int main(int argc, char **argv) {
                     uint32_t integer = x > 0x7f800000u ? 0u :
                         (x >= 0x4f800000u ? UINT32_MAX : uint32_t(std::bit_cast<float>(uint32_t(x))));
                     for (unsigned k = 0; k < 4; ++k) {
+                        rootChecks[k] += r.rootChecks[k];
+                        extrema[k] += r.extrema[k];
                         casts[k] += r.casts[k];
                         levels[k] += r.levels[k];
                         conversions[k] += integer != r.converted[k];
@@ -103,6 +106,7 @@ int main(int argc, char **argv) {
                         samples += r.sample[k] != (k < 3 ? std::min(0x3f800000u, p) : p);
                         if (good && (r.clamps[k] || r.limits[k] || (k < 3 && r.composed[k]) ||
                                      (k < 3 && r.observed[k]) || (k < 2 && r.slopes[k]) ||
+                                     (k < 3 && (r.rootChecks[k] || r.extrema[k])) ||
                                      (k < 3 && (r.casts[k] || r.levels[k])) || conversions[k] ||
                                      samples || r.stats[2])) {
                             good = false;
@@ -126,6 +130,11 @@ int main(int argc, char **argv) {
         show("slope_integer,slope_fraction,two_nan,one_nan", slopes);
         show("cast_checked,predicated,capped,missing_saturation", casts);
         show("level_zero,varying,fifteen,wrong_lower_first", levels);
+        show("root_ordered,numeric,changed,wrong_abs", rootChecks);
+        show("pair_ordered,numeric,consumers,raw_differences", extrema);
+        // abs(x) keeps negative normals, negative infinity and NaNs.
+        require(rootChecks[3] == (254ull << 23) + 1 + 16777214, "wrong root negative control");
+        require(extrema[3] > 0, "missing raw extremum differences");
         require(levels[3] == 16777214, "wrong mip clamp negative control");
         show("host_sample_errors_decoder,checked,predicated,capped", conversions);
         // [2^32, +inf] consists of exponents 159..254 plus one infinity.
