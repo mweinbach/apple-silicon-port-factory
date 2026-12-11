@@ -434,6 +434,18 @@ fn emit_slot(
         let id = i.result.unwrap();
         if let Some(&base) = plan.mip_extents.get(&id) {
             if plan.capped_mips.contains(&id) {
+                if plan.prepared_spans && r.guarded_texture {
+                    // Capped against this same view. The walk proved that even its
+                    // last shift leaves at least one texel on both axes. For an
+                    // explicit null, the zero base shifted by zero stays zero.
+                    writeln!(
+                        s,
+                        "    uint mip = {};\n    v{id} = uint4(v{base}.xy >> mip, 0u, v{base}.w);\n  }}",
+                        v(1)?
+                    )
+                    .unwrap();
+                    return Ok(());
+                }
                 // A 2D view has at most 16 levels (32768 down to 1).
                 // The proven cap bounds the shift by 15, even for an
                 // empty view where the cap, base and floor are all zero.
@@ -585,10 +597,15 @@ fn emit_slot(
             } else {
                 format!("select(uint2(0u), base, bool2(v{id}.w != 0u))")
             };
+            let dimensions = if plan.prepared_spans && r.guarded_texture {
+                "t.tex.get_width()"
+            } else {
+                "t.tex.get_width(), t.tex.get_height()"
+            };
             writeln!(
                 s,
                 "      v{id}.w = t.tex.get_num_mip_levels();
-      uint2 base = uint2(t.tex.get_width(), t.tex.get_height());
+      uint2 base = uint2({dimensions});
       v{id}.xy = {extent};"
             )
             .unwrap();

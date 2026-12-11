@@ -163,6 +163,8 @@ pub struct Passes {
     pub prepared_scales: bool,
     /// Use explicit levels for mip endpoints proved by the checked view walk.
     pub prepared_endpoints: bool,
+    /// Reuse one checked dimension for both axes of a square view.
+    pub prepared_spans: bool,
     /// Share directory masks across aligned texture selections in one lane.
     pub share_pages: bool,
     /// Compute the aligned rank prefix once and address page bits by literal suffix.
@@ -302,6 +304,7 @@ impl Passes {
         prepared_ranges: false,
         prepared_scales: false,
         prepared_endpoints: false,
+        prepared_spans: false,
         share_pages: false,
         page_prefixes: false,
         group_page_slots: false,
@@ -413,6 +416,7 @@ impl Default for Passes {
             prepared_ranges: cfg!(feature = "experimental-prepared-ranges"),
             prepared_scales: cfg!(feature = "experimental-prepared-scales"),
             prepared_endpoints: cfg!(feature = "experimental-prepared-endpoints"),
+            prepared_spans: cfg!(feature = "experimental-prepared-spans"),
             share_pages: cfg!(feature = "experimental-shared-pages"),
             page_prefixes: cfg!(feature = "experimental-page-prefixes"),
             group_page_slots: cfg!(feature = "experimental-page-groups"),

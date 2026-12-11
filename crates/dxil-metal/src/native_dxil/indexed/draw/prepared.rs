@@ -186,6 +186,16 @@ pub(in crate::native_dxil) fn emit(
     // mip_bases contains only guarded texture queries. The domain
     // visits every such selector, including both sides of lane tests.
     let sizes = passes.prepared_sizes && !plan.mip_bases.is_empty();
+    let spans = sizes && filters.squares && passes.prepared_spans;
+    if spans {
+        changes.push(Optimization {
+            pass: "prepared_spans",
+            block: 0,
+            instruction: None,
+            value: None,
+            reason: "reuse the width of a checked square view on both axes".into(),
+        });
+    }
     if sizes {
         changes.push(Optimization {
             pass: "prepared_sizes",
@@ -264,7 +274,13 @@ pub(in crate::native_dxil) fn emit(
         domain,
         &entries.check,
         &filters.checks,
-        filters.squares,
+        if spans && !plan.capped_mips.is_empty() {
+            ViewShape::SquareChain
+        } else if filters.squares {
+            ViewShape::Square
+        } else {
+            ViewShape::Any
+        },
         !required.is_empty(),
     );
     // The regular stage, helpers and linked ABI are already complete. Give
@@ -296,6 +312,7 @@ pub(in crate::native_dxil) fn emit(
     plan.page_runs.prepared = pages;
     plan.prepared_reads = reads;
     plan.prepared_sizes = sizes;
+    plan.prepared_spans = spans;
     plan.prepared_squares = filters.squares;
     plan.prepared_endpoints = filters.endpoints;
     if live {
@@ -311,6 +328,7 @@ pub(in crate::native_dxil) fn emit(
     plan.prepared_squares = false;
     plan.prepared_endpoints = false;
     plan.prepared_sizes = false;
+    plan.prepared_spans = false;
     plan.prepared_reads.clear();
     plan.page_runs.prepared = None;
     if emitted? != gradients {
@@ -327,12 +345,19 @@ pub(in crate::native_dxil) fn emit(
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ViewShape {
+    Any,
+    Square,
+    SquareChain,
+}
+
 fn emit_check(
     s: &mut String,
     domain: visibility::Domain,
     name: &str,
     checks: &str,
-    squares: bool,
+    view: ViewShape,
     mandatory: bool,
 ) {
     use std::fmt::Write;
@@ -352,12 +377,23 @@ fn emit_check(
     } else {
         ("", "0u")
     };
-    let shape = if squares {
-        "        uint span = t.tex.get_width();
-        if (span < 2u || span > 32768u || span != t.tex.get_height() ||
-            (span & (span - 1u)) != 0u) return 13u;\n"
+    // A power-of-two view has exactly ctz(span) + 1 nonzero
+    // levels in its full chain. Derive the square cap from
+    // MAX_LEVELS so this bound can never admit more levels.
+    let max_levels = if view == ViewShape::SquareChain {
+        "(ctz(span) + 1u)".to_owned()
     } else {
-        ""
+        format!("{MAX_LEVELS}u")
+    };
+    let shape = if view != ViewShape::Any {
+        let limit = 1u32 << (MAX_LEVELS - 1);
+        format!(
+            "        uint span = t.tex.get_width();
+        if (span < 2u || span > {limit}u || span != t.tex.get_height() ||
+            (span & (span - 1u)) != 0u) return 13u;\n"
+        )
+    } else {
+        String::new()
     };
     let tag = super::TAG;
     let marker = super::super::MARKER;
@@ -386,7 +422,7 @@ static uint pf_check_filters(constant uint* shadow) {{
         constant auto& t = *reinterpret_cast<constant View*>(d->views + 3ul * ulong(slot));
         if (uint(t.meta >> 32) != 0u || is_null_texture(t.tex)) return 12u;
 {shape}        uint levels = t.tex.get_num_mip_levels();
-        if (levels == 0u || levels > {MAX_LEVELS}u) return 13u;
+        if (levels == 0u || levels > {max_levels}) return 13u;
         high = max(high, levels);
         return 0u;
     }};
