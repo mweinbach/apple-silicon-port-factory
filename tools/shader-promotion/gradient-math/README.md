@@ -52,7 +52,7 @@ nor validate the surrounding sampler, rank a draw or authorize deployment.
 
 ## Square views
 
-Compare the original two-tap footprint to the checked square-view helper
+Compare the original two-tap footprint to both checked square-view helpers
 on 2^26 gradient pairs across powers of two from 2 to 32768. Compare each
 axis component, LOD bits and tap count, including zero, tiny components,
 nonfinite differences and overflow after scaling. Independently check the
@@ -63,3 +63,19 @@ The negative control rescales the axis without first dividing by the view
 width. It must disagree on tiny components and on two-tap cases, where
 the span actually affects sampling. This test covers arithmetic. The GPU
 route and indirect draw tests check real view sizes and fallback decisions.
+
+The scale test separately checks the two possible sources of rounding
+error. It visits all 8,388,608 significands for each of the 15 size shifts
+and both signs on either side of the normal boundary. It also cycles
+through five binades starting at one quarter and compares the quotient
+with one. The four denominators are the previous float, the numerator
+itself, the next float and the second previous float. The quotient and
+the direct comparison must give the same strict decision. An inclusive
+comparison must fail on every tie.
+
+This relies on correctly rounded division with fast math disabled, as
+specified in [MSL section 8.4](https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf).
+For adjacent positive normal floats the exact ratio above one exceeds
+the midpoint between one and its successor. The two scale operations
+must still occur in order. A width division followed by rescaling can
+flush a component that would survive if the powers were combined.

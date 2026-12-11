@@ -153,10 +153,10 @@ struct Squares {
 };
 static_assert(sizeof(Squares) == 96);
 
-static void squares(id<MTLDevice> device, id<MTLLibrary> library, bool validated) {
+static void squares(id<MTLDevice> device, id<MTLLibrary> library, bool validated, NSString *entry) {
     uint64_t errors[4] = {}, cover[4] = {}, negative[4] = {}, samples = 0;
     uint32_t bad[4] = {~0u, ~0u, ~0u, ~0u};
-    run<Squares, 32, 1ull << 26>(device, library, @"check_squares", validated, 0,
+    run<Squares, 32, 1ull << 26>(device, library, entry, validated, 0,
         [&](const Squares& r, uint32_t start) {
             if (start < (1u << 23)) {
                 // With one nonzero component h in [0.5,1), the major
@@ -192,6 +192,41 @@ static void squares(id<MTLDevice> device, id<MTLLibrary> library, bool validated
 }
 
 
+struct Scale {
+    uint32_t origin[4], ratio[4], scaled[4], controls[4], witness[4], bad[4];
+};
+static_assert(sizeof(Scale) == 96);
+
+static void scales(id<MTLDevice> device, id<MTLLibrary> library, bool validated) {
+    uint64_t errors[4] = {}, scaled[4] = {}, controls[4] = {}, sample = 0;
+    uint32_t bad[4] = {~0u, ~0u, ~0u, ~0u};
+    constexpr uint64_t End = 15ull << 23;
+    run<Scale, 64, End>(device, library, @"check_scales", validated, 0,
+        [&](const Scale& r, uint32_t start) {
+            uint32_t sig = start & 0x007fffffu;
+            sample += r.witness[1] != (0x00800000u | sig) || r.witness[3] != (0x80800000u | sig);
+            for (unsigned k = 0; k < 4; ++k) {
+                errors[k] += r.ratio[k];
+                scaled[k] += r.scaled[k];
+                controls[k] += r.controls[k];
+                require((r.ratio[k] == 0) == (r.bad[k] == ~0u), "bad failure marker");
+                bad[k] = std::min(bad[k], r.bad[k]);
+            }
+        });
+    auto show = [](const char *name, const uint64_t (&v)[4]) {
+        printf("%s=%llu,%llu,%llu,%llu\n", name, v[0], v[1], v[2], v[3]);
+    };
+    show("prev,tie,next,prev2", errors);
+    show("pos_underflow,pos_normal,neg_underflow,neg_normal", scaled);
+    show("wrong_equal,observed_two,pos_ref,neg_ref", controls);
+    printf("first_bad=%08x,%08x,%08x,%08x sample_errors=%llu\n",
+           bad[0], bad[1], bad[2], bad[3], sample);
+    require(!sample && controls[0] == End && !controls[2] && !controls[3], "scale control");
+    require(!(scaled[0] || scaled[1] || scaled[2] || scaled[3]), "different scaled word");
+    require(controls[1] == End && !(errors[0] || errors[1] || errors[2] || errors[3]),
+            "different ratio decision");
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         require(argc == 2 && (!strcmp(argv[1], "1") || !strcmp(argv[1], "0")),
@@ -207,7 +242,9 @@ int main(int argc, char **argv) {
         printf("device=%s validation=%d\n", device.name.UTF8String, validated);
         axes(device, library, validated);
         blends(device, library, validated);
-        squares(device, library, validated);
+        squares(device, library, validated, @"check_squares");
+        squares(device, library, validated, @"check_scaled_squares");
+        scales(device, library, validated);
         return 0;
     }
 }
