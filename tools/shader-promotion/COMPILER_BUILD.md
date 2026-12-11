@@ -102,6 +102,9 @@ single mesh runtime feature. These builds still omit `loop-defaults`,
 | `checked-spans` | 72 | `prepared-spans` |
 | `checked-span-blends` | 74 | `loop-defaults` and `line-blends` |
 | `checked-span-bounds` | 75 | `normal-bounds` |
+| `checked-channels` | 73 | `checked-spans` with `prepared-channels` |
+| `checked-channel-blends` | 75 | Add `loop-defaults` and `line-blends` |
+| `checked-channel-bounds` | 76 | Add `normal-bounds` |
 
 The two 61-feature profiles test different assumptions. `checked-views`
 accepts rectangular views and enables `loop-defaults`. `checked-squares`
