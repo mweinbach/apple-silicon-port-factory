@@ -61,6 +61,7 @@ pub(in crate::native_dxil) struct PageRuns {
     // A single owner dominates each use. Share immutable metadata only.
     sites: BTreeMap<Id, Site>,
     prefix_origin: Option<u32>,
+    conditional_address: bool,
     groups: groups::Groups,
 }
 
@@ -95,6 +96,7 @@ impl PageRuns {
         // An unvisited predecessor, including any loop backedge, ends
         // the proof. Each dynamic definition must select its own page.
         out.prefix_origin = passes.page_prefixes.then_some(range.register);
+        out.conditional_address = plan.conditional_page_address;
         let mut exit: Vec<Option<(Id, Aligned)>> = vec![None; ir.blocks.len()];
         let Ok(helpers) = emit::indexed_helpers(ir, plan) else {
             return out;
@@ -195,14 +197,14 @@ impl PageRuns {
         if id != first {
             return;
         }
-        writeln!(
+        s.push_str("    bool lookup = fits & pf_indirect;\n");
+        super::page_pointer(
             s,
-            "    bool lookup = fits & pf_indirect;
-    uint k = select(0u, (v{v} - pf_texture_base) >> 5, lookup);
-    constant PFIndexedPage* p = lookup ? pf_pages + k : &pf_dense_page;
-    pf_page{first} = *p;"
-        )
-        .unwrap();
+            "pf_pages",
+            &format!("(v{v} - pf_texture_base)"),
+            self.conditional_address,
+        );
+        writeln!(s, "    pf_page{first} = *p;").unwrap();
         if let Some(origin) = self.prefix_origin {
             // In a width-aligned interval, relative = anchor + suffix - r.
             // Drop the page bits below anchor, paying their rank just once.

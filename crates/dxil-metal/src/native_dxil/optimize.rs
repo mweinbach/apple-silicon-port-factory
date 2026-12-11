@@ -109,6 +109,8 @@ pub struct Passes {
     pub share_texture_base: bool,
     /// Select a valid page address before loading sparse texture metadata.
     pub predicated_pages: bool,
+    /// Form a sparse page address only in the successful arm of the range check.
+    pub conditional_page_address: bool,
     /// Read the immutable texture directory fields under a single tag check.
     pub directory_loads: bool,
     /// Select a real or empty directory before reading any of its fields.
@@ -225,6 +227,7 @@ impl Passes {
         srv_bounds: false,
         share_texture_base: false,
         predicated_pages: false,
+        conditional_page_address: false,
         directory_loads: false,
         directory_owner: false,
         fragment_visibility: false,
@@ -311,6 +314,7 @@ impl Default for Passes {
             srv_bounds: cfg!(feature = "experimental-srv-bounds"),
             share_texture_base: cfg!(feature = "experimental-shared-texture-base"),
             predicated_pages: cfg!(feature = "experimental-predicated-pages"),
+            conditional_page_address: cfg!(feature = "experimental-conditional-page-address"),
             directory_loads: cfg!(feature = "experimental-directory-loads"),
             directory_owner: cfg!(feature = "experimental-directory-owner"),
             fragment_visibility: cfg!(feature = "experimental-fragment-visibility"),
@@ -1041,6 +1045,14 @@ pub(super) fn share_texture_base(
                 first,
                 "select in-range sparse page metadata or the dense table layout",
             ));
+            if passes.conditional_page_address {
+                plan.conditional_page_address = true;
+                changes.push(Optimization::inst(
+                    "conditional_page_address",
+                    first,
+                    "form the directory address only for a valid sparse page",
+                ));
+            }
             if passes.directory_loads
                 && matches!(indexed::contract(&plan.access), Ok(Some(owner))
                     if owner.guarded_texture && !owner.guarded_raw)

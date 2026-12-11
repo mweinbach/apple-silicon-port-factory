@@ -630,6 +630,73 @@ fn shifted_register_runs_keep_every_slot_check_and_failure() {
 }
 
 #[test]
+fn conditional_page_addresses_keep_the_full_page_contract() {
+    let rs = layout();
+    let opts = CompileOptions::default();
+    for shared in [false, true] {
+        for grouped in [false, true] {
+            let lower = |bytes: &[u8], predicated_pages, conditional_page_address| {
+                translate_with_passes(
+                    &CompileRequest::new(bytes, Some(&rs), &opts),
+                    Passes {
+                        share_texture_base: true,
+                        predicated_pages,
+                        conditional_page_address,
+                        share_pages: shared,
+                        group_page_slots: grouped,
+                        page_prefixes: grouped,
+                        ..Passes::NONE
+                    },
+                )
+                .unwrap()
+            };
+            for code in [GROUPS, REBASED, REPEATED, ITERATION, EDGES] {
+                assert_eq!(lower(code, false, false), lower(code, false, true));
+                let control = lower(code, true, false);
+                let mut candidate = lower(code, true, true);
+                let mut expected = String::new();
+                let mut guarded = 0;
+                // Reconstruct precisely the changed address expressions. Comparing
+                // everything else also checks fault order, rank, nulls and restores.
+                let mut lines = control.msl.split_inclusive('\n');
+                while let Some(line) = lines.next() {
+                    let Some(index) = line.trim().strip_prefix("uint k = select(0u, ") else {
+                        expected.push_str(line);
+                        continue;
+                    };
+                    let index = index.strip_suffix(", lookup);").unwrap();
+                    let pointer = lines.next().unwrap();
+                    assert!(pointer.contains(" + k : &pf_dense_page;"));
+                    expected.push_str(&pointer.replace(" + k :", &format!(" + ({index}) :")));
+                    guarded += 1;
+                }
+                assert!(guarded >= 1);
+                if shared && code == GROUPS {
+                    assert!(guarded >= 2);
+                }
+                assert_eq!(candidate.msl, expected);
+                assert_eq!(
+                    candidate
+                        .optimizations
+                        .iter()
+                        .filter(|o| o.pass == "conditional_page_address")
+                        .count(),
+                    1
+                );
+                candidate
+                    .optimizations
+                    .retain(|o| o.pass != "conditional_page_address");
+                candidate.msl.clone_from(&control.msl);
+                assert_eq!(candidate, control);
+            }
+            for code in [MS, VS, TAIL] {
+                assert_eq!(lower(code, true, false), lower(code, true, true));
+            }
+        }
+    }
+}
+
+#[test]
 fn predicated_pages_keep_checked_selectors_and_fault_sites() {
     let rs = layout();
     let opts = CompileOptions::default();
@@ -640,6 +707,7 @@ fn predicated_pages_keep_checked_selectors_and_fault_sites() {
                 Passes {
                     share_texture_base,
                     predicated_pages,
+                    conditional_page_address: false,
                     directory_loads: false,
                     ..base
                 },

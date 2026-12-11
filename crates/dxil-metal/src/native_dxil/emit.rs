@@ -237,7 +237,7 @@ pub(super) fn source_with_gradients(
             s.push_str(super::indexed::draw::DENSE_DIRECTORY);
         }
         if plan.predicated_pages {
-            s.push_str(super::indexed::draw::PREDICATED_PAGES);
+            super::indexed::draw::predicated_pages(&mut s, plan.conditional_page_address);
         }
     }
     if let Some(m) = &ir.mesh {

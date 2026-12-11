@@ -260,13 +260,17 @@ fn directory_loads(s: &mut String, plan: &Plan, stage: ShaderStage) -> Result<()
 // A written null on a sparse page selects the reserved null record. A
 // missing bit never does. Keep the rank formula identical to the shared
 // compute/graphics helper in indexed.rs.
-pub(in crate::native_dxil) const PREDICATED_PAGES: &str = r#"constant PFIndexedPage pf_dense_page = {~0u, 0u, 0u};
+pub(in crate::native_dxil) fn predicated_pages(s: &mut String, conditional: bool) {
+    s.push_str(
+        r#"constant PFIndexedPage pf_dense_page = {~0u, 0u, 0u};
 inline bool pf_indexed_slot(constant PFIndexedPage* pages, uint i, bool fits, bool indirect,
                             ulong start, thread ulong& record) {
     bool lookup = fits & indirect;
-    uint k = select(0u, i >> 5, lookup);
-    constant PFIndexedPage* p = lookup ? pages + k : &pf_dense_page;
-    PFIndexedPage page = *p;
+"#,
+    );
+    page_pointer(s, "pages", "i", conditional);
+    s.push_str(
+        r#"    PFIndexedPage page = *p;
     uint bit = 1u << (i & 31u);
     bool empty = (page.nulls & bit) != 0u;
     bool present = ((page.mask | page.nulls) & bit) != 0u;
@@ -274,7 +278,30 @@ inline bool pf_indexed_slot(constant PFIndexedPage* pages, uint i, bool fits, bo
     record = empty ? 0ul : (indirect ? ulong(slot) : start + ulong(i));
     return fits & present;
 }
-"#;
+"#,
+    );
+}
+
+// The conditional operator evaluates just the chosen operand. Keep the
+// pointer addition inside its true arm. A rejected index (including a
+// wrapped subtraction) must never form a pointer beyond the directory.
+// MSL select evaluates both arguments and cannot replace this operator.
+fn page_pointer(s: &mut String, pages: &str, index: &str, conditional: bool) {
+    if conditional {
+        writeln!(
+            s,
+            "    constant PFIndexedPage* p = lookup ? {pages} + ({index} >> 5) : &pf_dense_page;"
+        )
+        .unwrap();
+    } else {
+        writeln!(s, "    uint k = select(0u, {index} >> 5, lookup);").unwrap();
+        writeln!(
+            s,
+            "    constant PFIndexedPage* p = lookup ? {pages} + k : &pf_dense_page;"
+        )
+        .unwrap();
+    }
+}
 
 fn lookup(s: &mut String, plan: &Plan, a: &ResourceAccess, site: Option<usize>) -> Result<()> {
     if !plan.shared_texture_base || !a.guarded_texture {
