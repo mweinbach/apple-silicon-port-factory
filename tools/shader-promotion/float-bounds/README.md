@@ -22,7 +22,7 @@ Each run visits all 2³² binary32 encodings. Every invocation handles
 and checksum, eight raw results for its first input and seven vectors of
 counters. The CPU verifies these checks, both guard rows and complete
 interval coverage. The kernel compares every word, using integer operations
-for the reference. On a 32-lane GPU the shared buffer is 164,160 bytes.
+for the reference. On a 32-lane GPU the shared buffer is 180,576 bytes.
 Only one command is in flight. Run once with Metal validation disabled
 and once with it enabled. The script requires agreement between runs.
 
@@ -63,7 +63,13 @@ and once with it enabled. The script requires agreement between runs.
   saturation above the last float below 2³² must produce precisely
   805,306,369 errors, including positive infinity. See the
   [Direct3D conversion rules](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/ftou--sm4---asm-).
-* A negative control computes the upper minimum first and passes its
+* The short line takes the upper mip minimum first. A NaN selects the
+  last level. Check the floor, exact-level decision and active fraction
+  against an integer cap with the M3's float input flush. Each input
+  sees upper levels zero and fifteen plus one varying level from one to
+  fifteen. Taking the lower maximum first must change the result for
+  exactly the 16,777,214 NaNs when the upper level is positive.
+* For saturate, a negative control takes the upper minimum first and passes its
   separately observable result into the lower maximum. It must disagree
   for exactly the 16,777,214 NaN encodings. Removing the function boundary
   can change what the Metal compiler folds.

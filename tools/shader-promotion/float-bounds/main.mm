@@ -17,9 +17,9 @@ static void require(bool good, const char *message, NSError *error = nil) {
 
 struct Row {
     uint32_t origin[4], stats[4], clamps[4], limits[4], sample[4], composed[4], observed[4], slopes[4];
-    uint32_t casts[4], converted[4];
+    uint32_t casts[4], converted[4], levels[4];
 };
-static_assert(sizeof(Row) == 160);
+static_assert(sizeof(Row) == 176);
 
 static uint32_t positive(uint32_t word) {
     return word < 0x00800000u || word > 0x7f800000u ? 0u : word;
@@ -58,7 +58,7 @@ int main(int argc, char **argv) {
         memset(&guard, 0xf3, sizeof(guard));
         uint64_t total = 0, stats[4] = {}, clamps[4] = {}, limits[4] = {}, samples = 0;
         uint64_t composed[4] = {}, observed[4] = {}, slopes[4] = {};
-        uint64_t casts[4] = {}, conversions[4] = {};
+        uint64_t casts[4] = {}, conversions[4] = {}, levels[4] = {};
         uint32_t firstFailure = 0;
         bool good = true;
         for (uint64_t base = 0; base < End; base += Batch) {
@@ -92,6 +92,7 @@ int main(int argc, char **argv) {
                         (x >= 0x4f800000u ? UINT32_MAX : uint32_t(std::bit_cast<float>(uint32_t(x))));
                     for (unsigned k = 0; k < 4; ++k) {
                         casts[k] += r.casts[k];
+                        levels[k] += r.levels[k];
                         conversions[k] += integer != r.converted[k];
                         stats[k] += r.stats[k];
                         clamps[k] += r.clamps[k];
@@ -102,7 +103,7 @@ int main(int argc, char **argv) {
                         samples += r.sample[k] != (k < 3 ? std::min(0x3f800000u, p) : p);
                         if (good && (r.clamps[k] || r.limits[k] || (k < 3 && r.composed[k]) ||
                                      (k < 3 && r.observed[k]) || (k < 2 && r.slopes[k]) ||
-                                     (k < 3 && r.casts[k]) || conversions[k] ||
+                                     (k < 3 && (r.casts[k] || r.levels[k])) || conversions[k] ||
                                      samples || r.stats[2])) {
                             good = false;
                             firstFailure = uint32_t(x);
@@ -124,6 +125,8 @@ int main(int argc, char **argv) {
         show("mip_bits,integer,fraction,raw_differences", observed);
         show("slope_integer,slope_fraction,two_nan,one_nan", slopes);
         show("cast_checked,predicated,capped,missing_saturation", casts);
+        show("level_zero,varying,fifteen,wrong_lower_first", levels);
+        require(levels[3] == 16777214, "wrong mip clamp negative control");
         show("host_sample_errors_decoder,checked,predicated,capped", conversions);
         // [2^32, +inf] consists of exponents 159..254 plus one infinity.
         require(casts[3] == (96ull << 23) + 1, "wrong overflow negative control");

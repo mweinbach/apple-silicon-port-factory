@@ -33,9 +33,36 @@ static __attribute__((noinline)) uint decode(uint u) {
     return e >= 150u ? (frac << ((e - 150u) & 31u)) : (frac >> ((150u - e) & 31u));
 }
 
+// These two declarations mirror the emitted source. run.sh checks
+// them against the Rust emitter before compiling the probe.
+static __attribute__((noinline)) float original_level(float last, float lod) {
+    float l = min(last, pf_max(0.0f, pf_min(last, lod)));
+    return l;
+}
+static __attribute__((noinline)) float short_level(float last, float lod) {
+    float l = metal::fmax(0.0f, metal::fmin(last, lod));
+    return l;
+}
+
+inline uint3 taps(float l) {
+    float base = floor(l);
+    return uint3(as_type<uint>(base), l == base, l == base ? 0u : as_type<uint>(l - base));
+}
+
+// Check both the selected mip levels and the blend weight. Reproduce
+// the M3's input flush in integer arithmetic, including negative zero.
+static __attribute__((noinline)) bool wrong_level(float x, uint pos, bool nan, float last) {
+    uint hi = as_type<uint>(last);
+    uint ref = nan ? hi : min(pos < 0x00800000u ? 0u : pos, hi);
+    uint3 expected = taps(as_type<float>(ref));
+    bool2 changed(any(taps(original_level(last, x)) != expected),
+                  any(taps(short_level(last, x)) != expected));
+    return any(changed);
+}
+
 struct Row {
     uint4 origin, stats, clamps, limits, sample, composed, observed, slopes;
-    uint4 casts, converted;
+    uint4 casts, converted, levels;
 };
 
 kernel void check_words(constant uint& start [[buffer(0)]],
@@ -48,7 +75,7 @@ kernel void check_words(constant uint& start [[buffer(0)]],
     uint4 sample = 0u, composed = 0u;
     uint4 observed = 0u, slopes = 0u;
     uint checksum = 0u;
-    uint4 casts = 0u, converted = 0u;
+    uint4 casts = 0u, converted = 0u, levels = 0u;
 #pragma clang loop unroll(disable)
     for (uint j = 0; j < 128u; ++j) {
         uint bits = first + j;
@@ -118,6 +145,10 @@ kernel void check_words(constant uint& start [[buffer(0)]],
         uint clamped = uint(as_type<float>(min(0x4f7fffffu, pos)));
         casts += uint4(want != checked, want != predicated, want != capped, want != clamped);
         if (j == 0u) converted = uint4(want, checked, predicated, capped);
+        float last = float(1u + choice % 15u);
+        levels += uint4(wrong_level(x, pos, nan, 0.0f), wrong_level(x, pos, nan, last),
+                        wrong_level(x, pos, nan, 15.0f),
+                        any(taps(original_level(last, x)) != taps(min(last, lower(x)))));
         checksum += bits;
     }
     uint n = simd_sum(128u), total = simd_sum(checksum);
@@ -128,8 +159,9 @@ kernel void check_words(constant uint& start [[buffer(0)]],
     observed = simd_sum(observed);
     slopes = simd_sum(slopes);
     casts = simd_sum(casts);
+    levels = simd_sum(levels);
     if (lane == 0u) {
         out[tid / width] = {uint4(first, n, total, width), stats, clamps, limits, sample,
-                            composed, observed, slopes, casts, converted};
+                            composed, observed, slopes, casts, converted, levels};
     }
 }

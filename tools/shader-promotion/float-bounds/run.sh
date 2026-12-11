@@ -22,7 +22,13 @@ sed -n '/^inline uint pf_ftou(float x) {/,/^}/p' "$math" |
     sed '1s/pf_ftou/predicated_ftou/' >>control.metal
 test "$(grep -c '^inline uint .*_ftou(float x) {' control.metal)" -eq 2
 cp "$compact" .
-shasum -a256 "$math" "$compact" >control.sha256
+lod="$(dirname "$math")/texture/lod.rs"
+for line in 'float l = min(last, pf_max(0.0f, pf_min(last, lod)));' \
+            'float l = metal::fmax(0.0f, metal::fmin(last, lod));'; do
+    test "$(grep -Fc "$line" "$lod")" -eq 1
+    test "$(grep -Fc "$line" probe.metal)" -eq 1
+done
+shasum -a256 "$math" "$compact" "$lod" >control.sha256
 sw_vers >host
 xcodebuild -version >>host
 xcrun --sdk macosx metal -std=metal4.0 -mtargetos=macosx26.0 -O2 -Wall -Werror \
