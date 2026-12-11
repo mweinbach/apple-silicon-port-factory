@@ -18,16 +18,23 @@ fn checked_filter_grids() {
         .compute_pipeline_from_function(None, &library, "paint_pf_filters_v1")
         .unwrap();
     let layout = rs.layout();
-    let desc = unsafe {
-        MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
-            MTLPixelFormat::RGBA16Float,
-            4,
-            4,
-            true,
-        )
+    let make = |width, height| {
+        let desc = unsafe {
+            MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                MTLPixelFormat::RGBA16Float,
+                width,
+                height,
+                true,
+            )
+        };
+        desc.setUsage(MTLTextureUsage::ShaderRead);
+        g.device.newTextureWithDescriptor(&desc).unwrap()
     };
-    desc.setUsage(MTLTextureUsage::ShaderRead);
-    let texture = g.device.newTextureWithDescriptor(&desc).unwrap();
+    let texture = make(4, 4);
+    let small = make(2, 2);
+    let rect = make(4, 2);
+    let odd = make(3, 3);
+    let single = make(1, 1);
     assert_eq!(texture.mipmapLevelCount(), 3);
     let view = Slot::texture(rid(texture.gpuResourceID()), 0.0, 0);
     let state = |ratio, min, max, bias| {
@@ -118,7 +125,7 @@ fn checked_filter_grids() {
                 &shadow, &args, &result,
             ],
             || {},
-            &[&texture],
+            &[&texture, &small, &rect, &odd, &single],
             |encoder| {
                 encoder.setComputePipelineState(&check);
                 encoder.setArgumentTable(Some(&bindings));
@@ -256,5 +263,27 @@ fn checked_filter_grids() {
         indexed::MARKER,
         12,
     );
+    let decline = if cfg!(feature = "experimental-prepared-squares") {
+        13
+    } else {
+        0
+    };
+    for (other, reason) in [
+        (&small, 0),
+        (&rect, decline),
+        (&odd, decline),
+        (&single, decline),
+    ] {
+        let tile = Slot::texture(rid(other.gpuResourceID()), 0., 0);
+        dispatch(
+            live,
+            [Slot::NULL, tile],
+            slots,
+            grid,
+            draw::TAG,
+            indexed::MARKER,
+            reason,
+        );
+    }
     dispatch(live, views, slots, grid, draw::TAG, indexed::MARKER, 0);
 }

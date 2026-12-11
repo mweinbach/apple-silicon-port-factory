@@ -101,14 +101,16 @@ pub(in crate::native_dxil) fn emit(
     plan: &mut Plan,
     entry: &str,
     gradients: &[FragmentGradient],
-    prepare_pages: bool,
-    prepare_reads: bool,
+    passes: &crate::native_dxil::Passes,
     changes: &mut Vec<Optimization>,
 ) -> Result<()> {
-    let Some(filters) = plan.sample_guards.filters(ir, plan) else {
+    let Some(filters) = plan
+        .sample_guards
+        .filters(ir, plan, passes.prepared_squares)
+    else {
         return Ok(());
     };
-    let Some(mut domain) = visibility::checked_domain(ir, plan, prepare_reads) else {
+    let Some(mut domain) = visibility::checked_domain(ir, plan, passes.prepared_reads) else {
         return Ok(());
     };
     let graphics = ir
@@ -117,7 +119,7 @@ pub(in crate::native_dxil) fn emit(
         .ok_or_else(|| invalid("missing prepared fragment interface"))?;
     let entries = names(entry);
     let sites = domain.sites;
-    let pages = if prepare_pages {
+    let pages = if passes.prepared_pages {
         super::pages::Sparse::new(domain.base, domain.width)
     } else {
         None
@@ -135,7 +137,16 @@ pub(in crate::native_dxil) fn emit(
             ),
         });
     }
-    emit_check(s, domain, &entries.check, &filters.checks);
+    if filters.squares {
+        changes.push(Optimization {
+            pass: "prepared_squares",
+            block: 0,
+            instruction: None,
+            value: None,
+            reason: "check square power-of-two views before sharing two-tap footprints".into(),
+        });
+    }
+    emit_check(s, domain, &entries.check, &filters.checks, filters.squares);
     // The regular stage, helpers and linked ABI are already complete. Give
     // the new stage its own local types and the very same verified graph.
     s.push_str("\nnamespace pf_filtered {\n");
@@ -152,9 +163,11 @@ pub(in crate::native_dxil) fn emit(
     s.push_str(&filters.helpers);
     plan.page_runs.prepared = pages;
     plan.prepared_reads = reads;
+    plan.prepared_squares = filters.squares;
     plan.prepared_gradients = true;
     let emitted = graphics.emit(s, ir, plan, &entries.fragment, false);
     plan.prepared_gradients = false;
+    plan.prepared_squares = false;
     plan.prepared_reads.clear();
     plan.page_runs.prepared = None;
     if emitted? != gradients {
@@ -171,7 +184,7 @@ pub(in crate::native_dxil) fn emit(
     Ok(())
 }
 
-fn emit_check(s: &mut String, domain: visibility::Domain, name: &str, checks: &str) {
+fn emit_check(s: &mut String, domain: visibility::Domain, name: &str, checks: &str, squares: bool) {
     use std::fmt::Write;
     let visibility::Domain {
         offset,
@@ -180,6 +193,15 @@ fn emit_check(s: &mut String, domain: visibility::Domain, name: &str, checks: &s
         instructions,
         ..
     } = domain;
+    // Query the SRV, not the backing texture. A view can start at a
+    // smaller mip or select a rectangular slice of the full chain.
+    let shape = if squares {
+        "        uint span = t.tex.get_width();
+        if (span < 2u || span > 32768u || span != t.tex.get_height() ||
+            (span & (span - 1u)) != 0u) return 13u;\n"
+    } else {
+        ""
+    };
     let tag = super::TAG;
     let marker = super::super::MARKER;
     let dir = super::slot(ShaderStage::Fragment, true);
@@ -206,7 +228,7 @@ static uint pf_check_filters(constant uint* shadow) {{
         if (slot - 1u >= {width}u) return 11u;
         constant auto& t = *reinterpret_cast<constant View*>(d->views + 3ul * ulong(slot));
         if (uint(t.meta >> 32) != 0u || is_null_texture(t.tex)) return 12u;
-        uint levels = t.tex.get_num_mip_levels();
+{shape}        uint levels = t.tex.get_num_mip_levels();
         if (levels == 0u || levels > 16u) return 13u;
         high = max(high, levels);
         return 0u;

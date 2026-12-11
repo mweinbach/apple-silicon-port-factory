@@ -650,6 +650,7 @@ pub(super) struct Plan {
     pub directory_owner: bool,
     pub fragment_visibility: bool,
     pub prepared_gradients: bool,
+    pub prepared_squares: bool,
     /// Only populated while emitting the alternate fragment of a checked draw.
     pub prepared_reads: std::collections::BTreeSet<super::ir::Id>,
     pub page_runs: super::indexed::draw::PageRuns,
@@ -729,6 +730,7 @@ impl Plan {
             directory_owner: false,
             fragment_visibility: false,
             prepared_gradients: false,
+            prepared_squares: false,
             prepared_reads: Default::default(),
             page_runs: Default::default(),
             level_runs: Default::default(),

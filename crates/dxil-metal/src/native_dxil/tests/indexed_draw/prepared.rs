@@ -55,6 +55,7 @@ fn passes() -> Passes {
         prepared_gradients: true,
         prepared_pages: false,
         prepared_reads: false,
+        prepared_squares: false,
         ..Passes::default()
     }
 }
@@ -67,10 +68,80 @@ pub(in crate::native_dxil::tests) fn linked() -> (std::sync::Arc<RootSignature>,
     let flags = Passes {
         prepared_pages: cfg!(feature = "experimental-prepared-pages"),
         prepared_reads: cfg!(feature = "experimental-prepared-reads"),
+        prepared_squares: cfg!(feature = "experimental-prepared-squares"),
         ..passes()
     };
     let output = translate_with_passes(&request, flags).unwrap();
     (rs, output)
+}
+
+#[test]
+fn square_footprints_are_scoped_to_proved_views_and_two_tap_samplers() {
+    let rs = dual_sampler_layout();
+    let opts = options();
+    let request = CompileRequest::new(FILTERS, Some(&rs), &opts);
+    for bounded_ellipse in [false, true] {
+        let flags = Passes {
+            bounded_ellipse,
+            shared_ellipse: true,
+            ..passes()
+        };
+        let control = translate_with_passes(&request, flags).unwrap();
+        let mut candidate = translate_with_passes(
+            &request,
+            Passes {
+                prepared_squares: true,
+                ..flags
+            },
+        )
+        .unwrap();
+        if !bounded_ellipse {
+            assert_eq!(candidate, control);
+            continue;
+        }
+        let split = "static uint pf_check_filters(";
+        let (ordinary, alternate) = candidate.msl.split_once(split).unwrap();
+        assert_eq!(ordinary, control.msl.split_once(split).unwrap().0);
+        assert!(!ordinary.contains("pf_square"));
+        let (check, selected) = alternate.split_once("namespace pf_filtered {").unwrap();
+        let at = |token| check.find(token).unwrap();
+        assert!(at("if (empty) return 0u;") < at("is_null_texture(t.tex)"));
+        assert!(at("is_null_texture(t.tex)") < at("span = t.tex.get_width()"));
+        assert!(at("span = t.tex.get_width()") < at("high = max(high, levels)"));
+        assert!(check.contains("span < 2u || span > 32768u || span != t.tex.get_height()"));
+        assert!(check.contains("(span & (span - 1u)) != 0u"));
+        assert!(check.contains("mode != 0xb2u"));
+        assert!(selected.contains(" = pf_square_plan("));
+        assert_eq!(
+            selected.matches(" = pf_square_plan(").count(),
+            ordinary.matches(" = pf_plan(").count()
+        );
+        assert_eq!(selected.matches(" = pf_ready_planned(").count(), 3);
+        assert!(selected.contains("pf_isotropic_lod(dx * size, dy * size)"));
+        assert!(!selected.contains("pf_matches_plan("));
+        assert!(!selected.contains("pf_footprint("));
+        assert!(candidate
+            .optimizations
+            .iter()
+            .any(|x| x.pass == "prepared_squares"));
+        candidate
+            .optimizations
+            .retain(|x| x.pass != "prepared_squares");
+        candidate.msl = control.msl.clone();
+        assert_eq!(candidate, control);
+        let disabled = |prepared_squares| {
+            translate_with_passes(
+                &request,
+                Passes {
+                    prepared_gradients: false,
+                    prepared_squares,
+                    ..flags
+                },
+            )
+            .unwrap()
+        };
+        assert_eq!(disabled(true), disabled(false));
+    }
 }
 
 #[test]

@@ -63,6 +63,46 @@ fn additive(f: &Draw) -> Arc<MeshPipeline> {
     )
 }
 
+// Same constant colors as constant_mips, but mip 0 and mip 1 are
+// both square views inside the optional two-tap proof's domain.
+fn square_mips(q: &Queue, f: &Draw) -> Resource {
+    let tex = Resource::new_committed_default(
+        &ResourceDesc {
+            Dimension: dim::TEXTURE2D,
+            Width: 4,
+            Height: 4,
+            DepthOrArraySize: 1,
+            MipLevels: 2,
+            SampleCount: 1,
+            Format: 2,
+            ..Default::default()
+        },
+        &HeapProperties {
+            Type: heap_type::DEFAULT,
+            ..Default::default()
+        },
+        "square filter views",
+    )
+    .unwrap();
+    let first = buffer(&[8.0f32.to_bits(); 256]);
+    let second = buffer(&[40.0f32.to_bits(), 0, 0, 1.0f32.to_bits()].repeat(32));
+    let mut list = CommandList::new(ListType::Direct).unwrap();
+    list.begin(&f.alloc).unwrap();
+    for (mip, src, width) in [(0, &first, 4), (1, &second, 2)] {
+        list.copy_texture_region(
+            CopyLoc::Subresource(&tex, mip),
+            [0; 3],
+            CopyLoc::Footprint(src, footprint(width, width)),
+            None,
+        )
+        .unwrap();
+    }
+    list.close().unwrap();
+    q.try_submit(&[&list.cb]).unwrap();
+    q.wait_idle();
+    tex
+}
+
 pub(super) fn run(q: &Queue) {
     let f = Draw::with_tables(q, VS, FILTERS, 0, root(RootDescriptorKind::Cbv, 0), 65, 2);
     let library = paired_library();
@@ -73,7 +113,12 @@ pub(super) fn run(q: &Queue) {
         library
     );
     let active = library && cfg!(feature = "experimental-prepared-gradients");
-    let tiles = constant_mips(q, &f);
+    let squares = Passes::default().prepared_squares;
+    let tiles = if squares {
+        square_mips(q, &f)
+    } else {
+        constant_mips(q, &f)
+    };
     f.write(TILE + 31, Some(&tiles), mip(0));
     f.write(TILE + 63, Some(&tiles), mip(1));
     let raw = desc(&[39, 1, 0x1688, 0, 0, 0, 2, 0, 1]);
@@ -171,6 +216,19 @@ pub(super) fn run(q: &Queue) {
     for (groups, ratio, counts) in [(1, 2, yes), (2, 2, yes), (1, 4, no), (2, 4, no), (0, 2, no)] {
         let row = [a, b, a, b].map(|pixel| pixel.map(|v| groups as f32 * v - 1.0));
         check(2, [31, 63], Some(groups), ratio, Some(row), counts, true);
+    }
+    if squares {
+        // Replace only the second view. Do not carry a successful proof
+        // across descriptors or reject an unreachable rectangular view.
+        // With job=1 the mesh stage reads jobs[1] as a raw-buffer
+        // index, independently of the fragment's texture range.
+        f.write(RAW + 63, Some(&f.streams[0]), raw);
+        let rectangle = constant_mips(q, &f);
+        f.write(TILE + 63, Some(&rectangle), mip(1));
+        run(1, [31, 63], Some(1), 2, Some(even), yes);
+        run(2, [31, 63], Some(1), 2, Some([a, b, a, b]), no);
+        f.write(TILE + 63, Some(&tiles), mip(1));
+        run(2, [31, 63], Some(1), 2, Some([a, b, a, b]), yes);
     }
 }
 

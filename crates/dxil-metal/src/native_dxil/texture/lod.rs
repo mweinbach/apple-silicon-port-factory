@@ -552,7 +552,8 @@ pub(super) fn emit(
         let sampler = plan.sample_guards.arguments(plan, i, true)?;
         if let Some(&first) = plan.sample_guards.footprints.get(&id) {
             if first == id {
-                writeln!(output, "      pf_line{id} = pf_plan({dx}, {dy});").unwrap();
+                let builder = if plan.prepared_squares { "pf_square_plan" } else { "pf_plan" };
+                writeln!(output, "      pf_line{id} = {builder}({dx}, {dy});").unwrap();
             }
             writeln!(
                 output,

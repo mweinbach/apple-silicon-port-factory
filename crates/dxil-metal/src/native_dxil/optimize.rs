@@ -139,6 +139,8 @@ pub struct Passes {
     pub prepared_pages: bool,
     /// Check static read-only buffer addresses during the bounded selector walk.
     pub prepared_reads: bool,
+    /// Restrict the checked companion to square power-of-two views for two-tap footprints.
+    pub prepared_squares: bool,
     /// Share directory masks across aligned texture selections in one lane.
     pub share_pages: bool,
     /// Compute the aligned rank prefix once and address page bits by literal suffix.
@@ -264,6 +266,7 @@ impl Passes {
         prepared_gradients: false,
         prepared_pages: false,
         prepared_reads: false,
+        prepared_squares: false,
         share_pages: false,
         page_prefixes: false,
         group_page_slots: false,
@@ -362,6 +365,7 @@ impl Default for Passes {
             prepared_gradients: cfg!(feature = "experimental-prepared-gradients"),
             prepared_pages: cfg!(feature = "experimental-prepared-pages"),
             prepared_reads: cfg!(feature = "experimental-prepared-reads"),
+            prepared_squares: cfg!(feature = "experimental-prepared-squares"),
             share_pages: cfg!(feature = "experimental-shared-pages"),
             page_prefixes: cfg!(feature = "experimental-page-prefixes"),
             group_page_slots: cfg!(feature = "experimental-page-groups"),

@@ -260,7 +260,8 @@ impl SampleGuards {
             }
             for (&id, &leader) in &self.footprints {
                 if leader == id {
-                    writeln!(s, "  PFPlanePlan pf_line{id};").unwrap();
+                    let ty = if plan.prepared_squares { "PFSquarePlan" } else { "PFPlanePlan" };
+                    writeln!(s, "  {ty} pf_line{id};").unwrap();
                 }
             }
         }

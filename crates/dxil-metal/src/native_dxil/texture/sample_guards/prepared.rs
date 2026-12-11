@@ -7,6 +7,7 @@ use std::{collections::BTreeMap, fmt::Write};
 pub(in crate::native_dxil) struct Filters {
     pub checks: String,
     pub helpers: String,
+    pub squares: bool,
 }
 
 #[derive(Default)]
@@ -51,7 +52,12 @@ impl Requirements {
 }
 
 impl SampleGuards {
-    pub(in crate::native_dxil) fn filters(&self, ir: &Shader, plan: &Plan) -> Option<Filters> {
+    pub(in crate::native_dxil) fn filters(
+        &self,
+        ir: &Shader,
+        plan: &Plan,
+        prepare_squares: bool,
+    ) -> Option<Filters> {
         if !self.linear_mip_pairs
             || !self.shared_line_samples
             || plan.fragment_visibility
@@ -109,7 +115,14 @@ impl SampleGuards {
         for ((table, slot), req) in slots {
             req.emit(&mut checks, table, slot)?;
         }
+        let squares = prepare_squares
+            && self.shared_ellipse
+            && self.bounded_ellipse
+            && !self.footprints.is_empty();
         let mut helpers = String::new();
+        if squares {
+            helpers.push_str(include_str!("../square.metal"));
+        }
         let params = "float2 pf_dx, float2 pf_dy";
         header(
             &mut helpers,
@@ -136,15 +149,23 @@ impl SampleGuards {
             &mut helpers,
             "pf_ready_planned",
             self.gradient_table,
-            "float2 pf_dx, float2 pf_dy, PFPlanePlan line",
+            if squares {
+                "float2 pf_dx, float2 pf_dy, PFSquarePlan line"
+            } else {
+                "float2 pf_dx, float2 pf_dy, PFPlanePlan line"
+            },
         );
-        helpers.push_str(
+        helpers.push_str("  float last = float(t.tex.get_num_mip_levels() - 1u);\n");
+        helpers.push_str(if squares {
+            "  auto fp = pf_square(line, t.tex.get_width(), pf_dx, pf_dy);\n"
+        } else {
             "  uint2 size = uint2(t.tex.get_width(), t.tex.get_height());
-  float last = float(t.tex.get_num_mip_levels() - 1u);
   auto fp = pf_matches_plan(line, 0xb2000000u, size)
       ? pf_rescale(line, size.x)
-      : pf_footprint(0xb2000000u, float2(size), pf_dx, pf_dy);
-  return pf_short_apply(t, smp, as_type<float>(uint(smp.meta)), pf_pos, fp, last);
+      : pf_footprint(0xb2000000u, float2(size), pf_dx, pf_dy);\n"
+        });
+        helpers.push_str(
+            "  return pf_short_apply(t, smp, as_type<float>(uint(smp.meta)), pf_pos, fp, last);
 }\n",
         );
         if !plan.shared_levels.is_empty() {
@@ -160,6 +181,10 @@ impl SampleGuards {
 }\n",
             );
         }
-        Some(Filters { checks, helpers })
+        Some(Filters {
+            checks,
+            helpers,
+            squares,
+        })
     }
 }
