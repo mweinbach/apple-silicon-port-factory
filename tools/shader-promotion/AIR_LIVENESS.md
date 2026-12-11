@@ -63,3 +63,42 @@ instructions or change their order. The report does not measure physical
 registers, spills, GPU occupancy or time. Compare candidates with original
 readbacks and paired GPU measurements under the
 [performance protocol](README.md) before considering a change.
+
+## Find what triggers a branch
+
+Use the same listing to see which instructions supply branch conditions
+and which functions still contain control flow.
+
+```sh
+python3 -B tools/shader-promotion/air_branches.py example.ll \
+  --entry port_fragment > branches.json
+```
+
+The report separates the requested entry, functions reachable through
+direct calls, and the whole module. Each scope counts each included
+definition once. The function list preserves the original symbols.
+The tool rejects indirect calls and checks the entry and module totals
+against [the independent text counter](README.md#inspect-static-branch-counts).
+
+* `conditions` classifies the immediate operand of every conditional
+  branch. For example, `icmp.pointer_null` compares a pointer to null.
+  An `and` that combines several tests counts once as `and`. A call
+  result appears under its callee name. One result can feed several
+  branches. Compare `conditions` with `calls` before attributing costs.
+* `repeated_condition_sites` counts users after the first conditional
+  branch testing the same nonconstant SSA value in a function. It
+  makes no assumption about the order of execution. Different values
+  can also represent the same computation.
+* `jumps_to_join` counts unconditional branches to blocks with at least
+  two distinct predecessors. `jumps_to_phi_join` counts the subset
+  whose destination starts with a phi. Neither measurement proves a
+  jump can be removed.
+* `br_on_cycle` and `switch_on_cycle` count instructions in blocks that
+  can reach themselves along a nonempty control-flow path in the same
+  function. An exit test can belong to a cycle. A helper called inside
+  the loop can contain no cycles of its own.
+
+The analysis checks static instructions. It cannot decide which
+conditions are uniform, determine lane activity, or predict the number
+of iterations. Keep the exact listings and compare actual GPU results
+before choosing a lowering.

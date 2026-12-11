@@ -2,6 +2,7 @@
 
 import argparse
 from collections import Counter, deque
+from contextlib import contextmanager
 from dataclasses import dataclass
 import gzip
 from io import BytesIO
@@ -188,7 +189,9 @@ def measure(blocks, edges, sizes, definitions, positions, details=False):
     return result
 
 
-def inspect(data, entry, details=False):
+@contextmanager
+def verified_module(data, entry):
+    """Keep LLVM handles inside the verified module's lifetime."""
     # Only the optional, offline analysis imports LLVM. The branch counter
     # independently checks the unmodified disassembly and hashes all its bytes.
     try:
@@ -212,6 +215,11 @@ def inspect(data, entry, details=False):
             raise ValueError("LLVM could not resolve the requested AIR definition")
         if module.triple != stats["target"] or not module.data_layout:
             raise ValueError("missing data layout or ambiguous target")
+        yield llvm, module, stats
+
+
+def inspect(data, entry, details=False):
+    with verified_module(data, entry) as (llvm, module, stats):
         with llvm.create_target_data(module.data_layout) as layout:
             blocks, edges, sizes, definitions, positions, sites = graph(
                 module.get_function(entry), layout

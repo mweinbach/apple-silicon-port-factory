@@ -1,0 +1,174 @@
+"""Check condition attribution against small hand-computed AIR control-flow graphs."""
+
+import gzip
+import hashlib
+from contextlib import redirect_stdout
+from importlib.util import find_spec
+from io import StringIO
+import json
+from pathlib import Path
+import random
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import air_branches as air
+
+HEADER = """source_filename = "branches"
+target datalayout = "e-p:64:64-i64:64-n8:16:32:64"
+target triple = "air64_v29-apple-macosx27.0.0"
+"""
+
+PROGRAM = HEADER + """
+declare i1 @texture_condition(i8 addrspace(1)*)
+define i1 @probe(i8 addrspace(1)* %t) {
+start:
+  %missing = icmp eq i8 addrspace(1)* %t, null
+  br i1 %missing, label %absent, label %test
+absent:
+  ret i1 false
+test:
+  %ok = call i1 @texture_condition(i8 addrspace(1)* %t)
+  ret i1 %ok
+}
+define i32 @unused(i32 %n) {
+start:
+  %pos = icmp sgt i32 %n, 0
+  br i1 %pos, label %exit, label %zero
+zero:
+  ret i32 0
+exit:
+  ret i32 %n
+}
+define i1 @entry(i8 addrspace(1)* %t, i1 %again, i32 %k) {
+start:
+  %first = call i1 @probe(i8 addrspace(1)* %t)
+  br i1 %first, label %a, label %b
+a:
+  %second = call i1 @probe(i8 addrspace(1)* %t)
+  br label %join
+b:
+  br label %join
+join:
+  %v = phi i1 [ %second, %a ], [ false, %b ]
+  br i1 %first, label %loop, label %switch
+loop:
+  br i1 %again, label %loop, label %switch
+switch:
+  switch i32 %k, label %end [
+    i32 1, label %end
+    i32 2, label %stop
+  ]
+stop:
+  br label %end
+end:
+  ret i1 %v
+}
+"""
+
+
+def cyclic(rows):
+    pred = [set() for _ in rows]
+    for k, edges in enumerate(rows):
+        for dst in edges:
+            pred[dst].add(k)
+    return air.cyclic(rows, pred)
+
+
+class Cycles(unittest.TestCase):
+    def test_does_not_mark_tail_or_an_edge_between_cycles(self):
+        self.assertEqual(cyclic([{1}, {1, 2}, {3}, {4}, {3, 5}, set()]), {1, 3, 4})
+        self.assertEqual(cyclic([{1, 2}, {2}, {3}, {1}, {4}]), {1, 2, 3, 4})
+
+    def test_against_boolean_transitive_closure(self):
+        rng = random.Random(4178)
+        for n in range(1, 13):
+            for _ in range(12):
+                edges = [{v for v in range(n) if rng.randrange(6) == 0} for _ in range(n)]
+                paths = [set(row) for row in edges]
+                for via in range(n):
+                    for row in paths:
+                        if via in row:
+                            row.update(paths[via])
+                self.assertEqual(cyclic(edges), {i for i, row in enumerate(paths) if i in row})
+
+    def test_long_chain(self):
+        self.assertFalse(cyclic([{i + 1} for i in range(8192)] + [set()]))
+
+
+@unittest.skipUnless(find_spec("llvmlite"), "optional LLVM bindings unavailable")
+class Branches(unittest.TestCase):
+    def test_repeated_calls_do_not_multiply_definitions(self):
+        data = PROGRAM.encode()
+        r = air.inspect(data, "entry")
+        self.assertEqual(r["text_sha256"], hashlib.sha256(data).hexdigest())
+        self.assertEqual(r["reachable_names"], ["entry", "probe"])
+        self.assertEqual(r["entry"]["calls"], {"probe": 2})
+        self.assertEqual(r["reachable"]["calls"], {"probe": 2, "texture_condition": 1})
+        self.assertEqual(r["entry"]["conditions"], {"call.probe": 2, "argument": 1})
+        self.assertEqual(r["entry"]["repeated_condition_sites"], 1)
+        self.assertEqual(r["functions"]["probe"]["conditions"], {"icmp.pointer_null": 1})
+        self.assertEqual(r["module"]["conditions"]["icmp"], 1)
+        self.assertEqual(r["entry"]["br"], 6)
+        self.assertEqual(r["reachable"]["br"], 7)
+        self.assertEqual(r["module"]["br"], 8)
+        self.assertEqual(r["entry"]["unconditional_br"], 3)
+        self.assertEqual(r["entry"]["jumps_to_join"], 3)
+        self.assertEqual(r["entry"]["jumps_to_phi_join"], 2)
+        self.assertEqual(r["entry"]["br_on_cycle"], 1)
+        self.assertEqual(r["entry"]["switch"], 1)
+        self.assertEqual(r["entry"]["branch_successors"], 12)
+        self.assertEqual(r["entry"]["operations"]["ret"], 1)
+
+    def test_loop_switch_and_constant(self):
+        source = HEADER + """
+define void @entry(i32 %x) {
+start:
+  br i1 true, label %test, label %exit
+test:
+  switch i32 %x, label %exit [
+    i32 0, label %start2
+  ]
+start2:
+  br label %test
+exit:
+  ret void
+}
+"""
+        entry = air.inspect(source.encode(), "entry")["entry"]
+        self.assertEqual(entry["switch_on_cycle"], 1)
+        self.assertEqual(entry["br_on_cycle"], 1)
+        self.assertEqual(entry["conditions"], {"constant": 1})
+
+    def test_indirect_calls_are_not_silently_treated_as_leaves(self):
+        source = HEADER + """
+define i32 @entry(i32 ()* %f) {
+start:
+  %v = call i32 %f()
+  ret i32 %v
+}
+"""
+        with self.assertRaisesRegex(ValueError, "indirect"):
+            air.inspect(source.encode(), "entry")
+
+    def test_independent_counts_are_enforced(self):
+        import branch_sites
+        inspect = branch_sites.inspect
+
+        def corrupt(*args):
+            result = inspect(*args)
+            result["module"]["conditional_br"] += 1
+            return result
+
+        with patch.object(branch_sites, "inspect", corrupt):
+            with self.assertRaisesRegex(ValueError, "independent module"):
+                air.inspect(PROGRAM.encode(), "entry")
+
+    def test_compressed_cli(self):
+        with tempfile.TemporaryDirectory() as folder:
+            listing = Path(folder) / "sample.txt.gz"
+            listing.write_bytes(gzip.compress(PROGRAM.encode(), mtime=0))
+            out = StringIO()
+            with redirect_stdout(out):
+                air.main([str(listing), "--entry", "entry"])
+            self.assertEqual(json.loads(out.getvalue()), air.inspect(PROGRAM.encode(), "entry"))
