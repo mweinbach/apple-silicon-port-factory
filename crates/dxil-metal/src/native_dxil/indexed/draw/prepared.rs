@@ -104,10 +104,7 @@ pub(in crate::native_dxil) fn emit(
     passes: &crate::native_dxil::Passes,
     changes: &mut Vec<Optimization>,
 ) -> Result<()> {
-    let Some(filters) = plan
-        .sample_guards
-        .filters(ir, plan, passes.prepared_squares)
-    else {
+    let Some(filters) = plan.sample_guards.filters(ir, plan, passes) else {
         return Ok(());
     };
     let Some(mut domain) = visibility::checked_domain(ir, plan, passes.prepared_reads) else {
@@ -150,6 +147,15 @@ pub(in crate::native_dxil) fn emit(
                 "use nonempty views for {} base dimension queries",
                 plan.mip_bases.len()
             ),
+        });
+    }
+    if filters.shared_isotropic {
+        changes.push(Optimization {
+            pass: "prepared_isotropic",
+            block: 0,
+            instruction: None,
+            value: None,
+            reason: "reuse the one-tap branch for verified isotropic samplers".into(),
         });
     }
     if filters.squares {

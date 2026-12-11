@@ -57,6 +57,7 @@ fn passes() -> Passes {
         prepared_reads: false,
         prepared_squares: false,
         prepared_sizes: false,
+        prepared_isotropic: false,
         ..Passes::default()
     }
 }
@@ -71,10 +72,55 @@ pub(in crate::native_dxil::tests) fn linked() -> (std::sync::Arc<RootSignature>,
         prepared_reads: cfg!(feature = "experimental-prepared-reads"),
         prepared_squares: cfg!(feature = "experimental-prepared-squares"),
         prepared_sizes: cfg!(feature = "experimental-prepared-sizes"),
+        prepared_isotropic: cfg!(feature = "experimental-prepared-isotropic"),
         ..passes()
     };
     let output = translate_with_passes(&request, flags).unwrap();
     (rs, output)
+}
+
+#[test]
+fn checked_isotropic_shares_only_the_filter_body() {
+    let rs = dual_sampler_layout();
+    let opts = options();
+    let request = CompileRequest::new(FILTERS, Some(&rs), &opts);
+    for line_blends in [false, true] {
+        let flags = Passes {
+            line_blends,
+            ..passes()
+        };
+        let control = translate_with_passes(&request, flags).unwrap();
+        let candidate = translate_with_passes(
+            &request,
+            Passes {
+                prepared_isotropic: true,
+                ..flags
+            },
+        )
+        .unwrap();
+        let tag = "namespace pf_filtered {";
+        let (base, fast) = candidate.msl.split_once(tag).unwrap();
+        let (old, slow) = control.msl.split_once(tag).unwrap();
+        assert_eq!(base, old);
+        assert!(base.contains("mode != 0xa1u"));
+        assert!(base.contains("float2 first = select(pf_pos - delta, pf_pos, bool2(one));"));
+        assert!(base.contains("if (one) return a;"));
+        assert_eq!(fast.matches("return pf_short_apply(").count(), 2);
+        assert!(fast.contains("pf_isotropic_lod(pf_dx * size, pf_dy * size), float2(0), 1u}"));
+        assert_eq!(
+            fast.split_once("float4 pf_ready_planned(").unwrap().1,
+            slow.split_once("float4 pf_ready_planned(").unwrap().1
+        );
+        assert_eq!(fast.matches("if (is_null_texture(t.tex))").count(), 3);
+        assert_eq!(
+            candidate
+                .optimizations
+                .iter()
+                .filter(|op| op.pass == "prepared_isotropic")
+                .count(),
+            1
+        );
+    }
 }
 
 #[test]

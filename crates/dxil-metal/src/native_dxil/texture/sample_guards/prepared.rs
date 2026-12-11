@@ -8,6 +8,7 @@ pub(in crate::native_dxil) struct Filters {
     pub checks: String,
     pub helpers: String,
     pub squares: bool,
+    pub shared_isotropic: bool,
 }
 
 #[derive(Default)]
@@ -56,7 +57,7 @@ impl SampleGuards {
         &self,
         ir: &Shader,
         plan: &Plan,
-        prepare_squares: bool,
+        passes: &crate::native_dxil::Passes,
     ) -> Option<Filters> {
         if !self.linear_mip_pairs
             || !self.shared_line_samples
@@ -115,7 +116,9 @@ impl SampleGuards {
         for ((table, slot), req) in slots {
             req.emit(&mut checks, table, slot)?;
         }
-        let squares = prepare_squares
+        let shared_isotropic =
+            passes.prepared_isotropic && self.footprints.len() < plan.shared_gradients.len();
+        let squares = passes.prepared_squares
             && self.shared_ellipse
             && self.bounded_ellipse
             && !self.footprints.is_empty();
@@ -132,19 +135,32 @@ impl SampleGuards {
         );
         helpers.push_str(
             "  float last = float(t.tex.get_num_mip_levels() - 1u);
-  float2 size = float2(t.tex.get_width(), t.tex.get_height());
-  float lod = pf_isotropic_lod(pf_dx * size, pf_dy * size) + as_type<float>(uint(smp.meta));
+  float2 size = float2(t.tex.get_width(), t.tex.get_height());\n",
+        );
+        if shared_isotropic {
+            // Exactly one tap. pf_short_apply selects the unchanged
+            // position, including signed zeros, and skips both second
+            // taps. Bias is added after the longer squared length's log.
+            helpers.push_str(
+                "  PFFootprint fp = {pf_isotropic_lod(pf_dx * size, pf_dy * size), float2(0), 1u};
+  return pf_short_apply(t, smp, as_type<float>(uint(smp.meta)), pf_pos, fp, last);
+}\n",
+            );
+        } else {
+            helpers.push_str(
+                "  float lod = pf_isotropic_lod(pf_dx * size, pf_dy * size) + as_type<float>(uint(smp.meta));
   float l = min(last, pf_max(0.0f, pf_min(last, lod)));
   float base = floor(l);
   auto at = [&](float m) { return t.tex.sample(smp.state, pf_pos, level(m), int2(0)); };
   float4 a = at(base);
   if (l == base) return a;\n",
-        );
-        helpers.push_str(if self.line_blends {
-            "  return pf_between(a, at(base + 1.0f), l - base);\n}\n"
-        } else {
-            "  return pf_weighted(a, at(base + 1.0f), l - base);\n}\n"
-        });
+            );
+            helpers.push_str(if self.line_blends {
+                "  return pf_between(a, at(base + 1.0f), l - base);\n}\n"
+            } else {
+                "  return pf_weighted(a, at(base + 1.0f), l - base);\n}\n"
+            });
+        }
         header(
             &mut helpers,
             "pf_ready_planned",
@@ -185,6 +201,7 @@ impl SampleGuards {
             checks,
             helpers,
             squares,
+            shared_isotropic,
         })
     }
 }

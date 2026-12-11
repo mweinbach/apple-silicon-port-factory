@@ -143,6 +143,8 @@ pub struct Passes {
     pub prepared_squares: bool,
     /// Use validated mip counts for level-zero dimensions in a checked fragment.
     pub prepared_sizes: bool,
+    /// Share the one-tap mip filter with the two-tap path after sampler checks.
+    pub prepared_isotropic: bool,
     /// Share directory masks across aligned texture selections in one lane.
     pub share_pages: bool,
     /// Compute the aligned rank prefix once and address page bits by literal suffix.
@@ -270,6 +272,7 @@ impl Passes {
         prepared_reads: false,
         prepared_squares: false,
         prepared_sizes: false,
+        prepared_isotropic: false,
         share_pages: false,
         page_prefixes: false,
         group_page_slots: false,
@@ -370,6 +373,7 @@ impl Default for Passes {
             prepared_reads: cfg!(feature = "experimental-prepared-reads"),
             prepared_squares: cfg!(feature = "experimental-prepared-squares"),
             prepared_sizes: cfg!(feature = "experimental-prepared-sizes"),
+            prepared_isotropic: cfg!(feature = "experimental-prepared-isotropic"),
             share_pages: cfg!(feature = "experimental-shared-pages"),
             page_prefixes: cfg!(feature = "experimental-page-prefixes"),
             group_page_slots: cfg!(feature = "experimental-page-groups"),
