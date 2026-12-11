@@ -144,6 +144,14 @@ pub(in crate::native_dxil) fn prologue(s: &mut String, plan: &Plan) -> Result<()
         offset / 4
     )
     .unwrap();
+    if let Some(pages) = plan.page_runs.prepared {
+        if !plan.prepared_gradients || stage != ShaderStage::Fragment || !first.guarded_texture {
+            return Err(invalid("prepared directory outside a checked fragment"));
+        }
+        pages.prologue(s);
+        plan.page_runs.declare(s);
+        return Ok(());
+    }
     if plan.directory_loads {
         return directory_loads(s, plan, stage);
     }
@@ -305,7 +313,8 @@ fn page_pointer(s: &mut String, pages: &str, index: &str, conditional: bool) {
 }
 
 fn lookup(s: &mut String, plan: &Plan, a: &ResourceAccess, site: Option<usize>) -> Result<()> {
-    if !plan.shared_texture_base || !a.guarded_texture {
+    let sparse = plan.page_runs.prepared.is_some();
+    if (!plan.shared_texture_base && !sparse) || !a.guarded_texture {
         return super::lookup(s, a);
     }
     let v = a.index_value.unwrap();
@@ -313,15 +322,22 @@ fn lookup(s: &mut String, plan: &Plan, a: &ResourceAccess, site: Option<usize>) 
     let count = a.count.unwrap();
     // The checked interval is nonempty and ends at or below UINT_MAX.
     // A wrapped subtraction below base is therefore always >= count.
-    // Keep the page read conditional, including on the sparse path. Only
-    // a valid selection may form a typed record address or update the slot.
+    // The ordinary lookup uses a guarded page address. The prepared
+    // lookup clamps the page and sends denied indices to the inert slot.
     writeln!(s, "    bool fits = (v{v} - {base}u) < {count}u;").unwrap();
     let shared = match site {
         Some(id) => plan.page_runs.lookup(s, id, a)?,
         None => false,
     };
     if !shared {
-        if plan.predicated_pages {
+        if sparse {
+            writeln!(
+                s,
+                "    ulong pf_index;
+    denied = !pf_ready_slot(pf_pages, v{v} - pf_texture_base, fits, pf_index);"
+            )
+            .unwrap();
+        } else if plan.predicated_pages {
             writeln!(
                 s,
                 "    ulong pf_index;
@@ -344,7 +360,11 @@ fn lookup(s: &mut String, plan: &Plan, a: &ResourceAccess, site: Option<usize>) 
             .unwrap();
         }
     }
-    s.push_str("    if (!denied) pf_texture_slot = pf_records + 3ul * pf_index;\n");
+    if sparse {
+        s.push_str("    pf_texture_slot = pf_records + 3ul * pf_index;\n");
+    } else {
+        s.push_str("    if (!denied) pf_texture_slot = pf_records + 3ul * pf_index;\n");
+    }
     Ok(())
 }
 

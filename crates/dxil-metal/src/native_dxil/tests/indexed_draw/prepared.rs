@@ -53,6 +53,7 @@ fn passes() -> Passes {
         level_endpoints: false,
         fragment_visibility: false,
         prepared_gradients: true,
+        prepared_pages: false,
         ..Passes::default()
     }
 }
@@ -62,8 +63,77 @@ pub(in crate::native_dxil::tests) fn linked() -> (std::sync::Arc<RootSignature>,
     let rs = dual_sampler_layout();
     let opts = options();
     let request = CompileRequest::new(FILTERS, Some(&rs), &opts);
-    let output = translate_with_passes(&request, passes()).unwrap();
+    let flags = Passes {
+        prepared_pages: cfg!(feature = "experimental-prepared-pages"),
+        ..passes()
+    };
+    let output = translate_with_passes(&request, flags).unwrap();
     (rs, output)
+}
+
+#[test]
+fn sparse_records_only_change_the_checked_fragment() {
+    let rs = dual_sampler_layout();
+    let opts = options();
+    let req = CompileRequest::new(FILTERS, Some(&rs), &opts);
+    for predicated in [false, true] {
+        let ordinary = Passes {
+            share_texture_base: predicated,
+            predicated_pages: predicated,
+            directory_loads: predicated,
+            directory_owner: predicated,
+            reuse_texture_slots: false,
+            ..passes()
+        };
+        let sparse = Passes {
+            prepared_pages: true,
+            ..ordinary
+        };
+        let control = translate_with_passes(&req, ordinary).unwrap();
+        let candidate = translate_with_passes(&req, sparse).unwrap();
+        let (base, selected) = candidate.msl.split_once("namespace pf_filtered {").unwrap();
+        let (old, before) = control.msl.split_once("namespace pf_filtered {").unwrap();
+        assert_eq!(
+            old, base,
+            "the ordinary entry and selector must be identical"
+        );
+        assert_eq!(candidate.access, control.access);
+        assert_eq!(candidate.fragment_gradients, control.fragment_gradients);
+        assert!(candidate
+            .optimizations
+            .iter()
+            .any(|change| change.pass == "prepared_pages"));
+        assert!(selected.contains("pages[min(i >> 5, 2u)]"));
+        assert!(selected.contains("record = pf_ready_record(page, shift, fits)"));
+        assert!(selected.contains("denied = !pf_ready_slot(pf_pages,"));
+        assert!(selected.contains("return fits &"));
+        assert!(selected.contains("(page.mask & ~page.nulls) >> shift"));
+        assert!(selected.contains("slot * (live & uint(allowed))"));
+        assert!(!selected.contains("if (!denied) pf_texture_slot"));
+        assert!(!selected.contains("pf_dense"));
+        assert!(!selected.contains("pf_indirect"));
+        for op in [
+            "pf_indexed_fault(",
+            "discard_fragment()",
+            "quad_any(",
+            "pf_failed = ",
+            "is_null_texture(",
+        ] {
+            assert_eq!(
+                selected.matches(op).count(),
+                before.matches(op).count(),
+                "{op}"
+            );
+        }
+        let off = |p| Passes {
+            prepared_gradients: false,
+            ..p
+        };
+        assert_eq!(
+            translate_with_passes(&req, off(sparse)).unwrap(),
+            translate_with_passes(&req, off(ordinary)).unwrap()
+        );
+    }
 }
 
 #[test]

@@ -477,6 +477,7 @@ fn compile(
             &mut plan,
             function_name,
             &fragment_gradients,
+            passes.prepared_pages,
             &mut optimizations,
         )?;
     }

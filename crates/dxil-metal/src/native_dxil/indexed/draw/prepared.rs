@@ -101,6 +101,7 @@ pub(in crate::native_dxil) fn emit(
     plan: &mut Plan,
     entry: &str,
     gradients: &[FragmentGradient],
+    prepare_pages: bool,
     changes: &mut Vec<Optimization>,
 ) -> Result<()> {
     let Some(filters) = plan.sample_guards.filters(ir, plan) else {
@@ -115,14 +116,31 @@ pub(in crate::native_dxil) fn emit(
         .ok_or_else(|| invalid("missing prepared fragment interface"))?;
     let entries = names(entry);
     let sites = domain.sites;
+    let pages = if prepare_pages {
+        super::pages::Sparse::new(domain.base, domain.width)
+    } else {
+        None
+    };
     emit_check(s, domain, &entries.check, &filters.checks);
     // The regular stage, helpers and linked ABI are already complete. Give
     // the new stage its own local types and the very same verified graph.
     s.push_str("\nnamespace pf_filtered {\n");
+    if let Some(pages) = pages {
+        pages.helpers(s);
+        changes.push(Optimization {
+            pass: "prepared_pages",
+            block: 0,
+            instruction: None,
+            value: None,
+            reason: format!("use checked sparse pages for {sites} texture selectors"),
+        });
+    }
     s.push_str(&filters.helpers);
+    plan.page_runs.prepared = pages;
     plan.prepared_gradients = true;
     let emitted = graphics.emit(s, ir, plan, &entries.fragment, false);
     plan.prepared_gradients = false;
+    plan.page_runs.prepared = None;
     if emitted? != gradients {
         return Err(invalid("prepared fragment changed quad operations"));
     }

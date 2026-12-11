@@ -8,6 +8,8 @@ use crate::native_dxil::{
 use std::{collections::BTreeMap, fmt::Write};
 
 mod groups;
+mod sparse;
+pub(super) use sparse::Sparse;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Aligned {
@@ -63,6 +65,9 @@ pub(in crate::native_dxil) struct PageRuns {
     prefix_origin: Option<u32>,
     conditional_address: bool,
     groups: groups::Groups,
+    // Set only while emitting the checked companion. Even an ungrouped
+    // selection can use its immutable sparse directory.
+    pub(super) prepared: Option<Sparse>,
 }
 
 impl PageRuns {
@@ -197,14 +202,22 @@ impl PageRuns {
         if id != first {
             return;
         }
-        s.push_str("    bool lookup = fits & pf_indirect;\n");
-        super::page_pointer(
-            s,
-            "pf_pages",
-            &format!("(v{v} - pf_texture_base)"),
-            self.conditional_address,
-        );
-        writeln!(s, "    pf_page{first} = *p;").unwrap();
+        if self.prepared.is_some() {
+            writeln!(
+                s,
+                "    pf_page{first} = pf_ready_page(pf_pages, v{v} - pf_texture_base);"
+            )
+            .unwrap();
+        } else {
+            s.push_str("    bool lookup = fits & pf_indirect;\n");
+            super::page_pointer(
+                s,
+                "pf_pages",
+                &format!("(v{v} - pf_texture_base)"),
+                self.conditional_address,
+            );
+            writeln!(s, "    pf_page{first} = *p;").unwrap();
+        }
         if let Some(origin) = self.prefix_origin {
             // In a width-aligned interval, relative = anchor + suffix - r.
             // Drop the page bits below anchor, paying their rank just once.
@@ -212,11 +225,19 @@ impl PageRuns {
             // The dense all-ones page then contributes exactly suffix - r.
             let low = site.reg.width - 1;
             let r = origin & low;
+            let first_index = format!(
+                "pf_page{first}.first + popcount(pf_page{first}.mask & ((1u << offset) - 1u))"
+            );
+            let start = if self.prepared.is_some() {
+                first_index
+            } else {
+                format!("pf_indirect ? {first_index} : anchor")
+            };
             writeln!(
                 s,
                 "    uint anchor = (v{v} - pf_texture_base) & ~{low}u;
     uint offset = anchor & 31u;
-    pf_page{first}.first = pf_indirect ? pf_page{first}.first + popcount(pf_page{first}.mask & ((1u << offset) - 1u)) : anchor;
+    pf_page{first}.first = {start};
     pf_page{first}.mask = (pf_page{first}.mask >> offset) << {r}u;
     pf_page{first}.nulls = (pf_page{first}.nulls >> offset) << {r}u;"
             )
@@ -224,15 +245,32 @@ impl PageRuns {
         }
     }
 
-    fn rank(&self, s: &mut String, site: Site, v: u32, checked: bool) {
+    fn rank(&self, s: &mut String, site: Site, v: u32, batch: Option<&str>) {
         let first = site.owner;
+        if self.prepared.is_some() {
+            let shift = if self.prefix_origin.is_some() {
+                format!("{}u", site.reg.suffix)
+            } else {
+                format!("((v{v} - pf_texture_base) & 31u)")
+            };
+            if batch.is_none() {
+                writeln!(s, "    bool present = ((pf_page{first}.mask | pf_page{first}.nulls) & (1u << {shift})) != 0u;").unwrap();
+            }
+            let allowed = batch.unwrap_or("fits");
+            writeln!(
+                s,
+                "    ulong pf_index = pf_ready_record(pf_page{first}, {shift}, {allowed});"
+            )
+            .unwrap();
+            return;
+        }
         if self.prefix_origin.is_some() {
             writeln!(s, "    uint bit = {}u;", 1u32 << site.reg.suffix).unwrap();
         } else {
             writeln!(s, "    uint bit = 1u << ((v{v} - pf_texture_base) & 31u);").unwrap();
         }
         writeln!(s, "    bool empty = (pf_page{first}.nulls & bit) != 0u;").unwrap();
-        if !checked {
+        if batch.is_none() {
             writeln!(
                 s,
                 "    bool present = ((pf_page{first}.mask | pf_page{first}.nulls) & bit) != 0u;"
@@ -254,11 +292,12 @@ impl PageRuns {
     }
 
     fn assign(&self, s: &mut String, site: Site, id: Id, v: u32, pending: bool) {
-        self.rank(s, site, v, true);
+        let allowed = if pending { "missing == 0u" } else { "true" };
+        self.rank(s, site, v, Some(allowed));
         // Only the chosen pointer is formed. The page itself was selected
         // with an in-range address. A failed group leaves the cursor at
         // the table base and returns before any texture can be read.
-        if pending {
+        if pending && self.prepared.is_none() {
             s.push_str(
                 "    pf_texture_slot = missing == 0u ? pf_records + 3ul * pf_index : pf_records;\n",
             );
@@ -288,7 +327,8 @@ impl PageRuns {
             .index_value
             .ok_or_else(|| invalid("missing prechecked texture index"))?;
         s.push_str("{\n");
-        let early = self.groups.early_rank && matches!(action, Step::Check { .. });
+        let early = (self.groups.early_rank || self.prepared.is_some())
+            && matches!(action, Step::Check { .. });
         if let Step::Check {
             base,
             remainder,
@@ -332,7 +372,7 @@ impl PageRuns {
             .index_value
             .ok_or_else(|| invalid("missing shared page index"))?;
         self.select_page(s, id, site, v);
-        self.rank(s, site, v, false);
+        self.rank(s, site, v, None);
         s.push_str("    denied = !(fits & present);\n");
         Ok(true)
     }

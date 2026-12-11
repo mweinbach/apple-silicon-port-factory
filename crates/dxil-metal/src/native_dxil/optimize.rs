@@ -131,6 +131,8 @@ pub struct Passes {
     pub fragment_visibility: bool,
     /// Emit an optional checked short-filter entry and its per-draw selector walk.
     pub prepared_gradients: bool,
+    /// Use the sparse publication proved by the companion check.
+    pub prepared_pages: bool,
     /// Share directory masks across aligned texture selections in one lane.
     pub share_pages: bool,
     /// Compute the aligned rank prefix once and address page bits by literal suffix.
@@ -252,6 +254,7 @@ impl Passes {
         directory_owner: false,
         fragment_visibility: false,
         prepared_gradients: false,
+        prepared_pages: false,
         share_pages: false,
         page_prefixes: false,
         group_page_slots: false,
@@ -346,6 +349,7 @@ impl Default for Passes {
             directory_owner: cfg!(feature = "experimental-directory-owner"),
             fragment_visibility: cfg!(feature = "experimental-fragment-visibility"),
             prepared_gradients: cfg!(feature = "experimental-prepared-gradients"),
+            prepared_pages: cfg!(feature = "experimental-prepared-pages"),
             share_pages: cfg!(feature = "experimental-shared-pages"),
             page_prefixes: cfg!(feature = "experimental-page-prefixes"),
             group_page_slots: cfg!(feature = "experimental-page-groups"),
