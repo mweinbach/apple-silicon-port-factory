@@ -9,7 +9,7 @@ use std::{collections::BTreeMap, fmt::Write};
 
 mod groups;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Aligned {
     base: Id,
     suffix: u32,
@@ -50,11 +50,17 @@ fn index(ir: &Shader, defs: &[Option<&Inst>], origin: u32, mut id: Id) -> Option
     })
 }
 
+#[derive(Clone, Copy)]
+struct Site {
+    owner: Id,
+    reg: Aligned,
+}
+
 #[derive(Default)]
 pub(in crate::native_dxil) struct PageRuns {
-    // Each selection refers to a single dominating owner. Only the
-    // unmodified page is shared. Keep each access and compact rank local.
-    sites: BTreeMap<Id, Id>,
+    // A single owner dominates each use. Share immutable metadata only.
+    sites: BTreeMap<Id, Site>,
+    prefix_origin: Option<u32>,
     groups: groups::Groups,
 }
 
@@ -88,7 +94,8 @@ impl PageRuns {
         }
         // An unvisited predecessor, including any loop backedge, ends
         // the proof. Each dynamic definition must select its own page.
-        let mut exit: Vec<Option<(Id, Id)>> = vec![None; ir.blocks.len()];
+        out.prefix_origin = passes.page_prefixes.then_some(range.register);
+        let mut exit: Vec<Option<(Id, Aligned)>> = vec![None; ir.blocks.len()];
         let Ok(helpers) = emit::indexed_helpers(ir, plan) else {
             return out;
         };
@@ -122,24 +129,33 @@ impl PageRuns {
                     owner = None;
                     continue;
                 }
-                let Some(key) = a
+                let Some(reg) = a
                     .index_value
                     .and_then(|v| index(ir, &defs, range.register, v as usize))
-                    .map(|reg| reg.base)
                 else {
                     owner = None;
                     continue;
                 };
-                if let Some((first, _)) = owner.filter(|&(_, old)| old == key) {
-                    out.sites.insert(first, first);
-                    out.sites.insert(id, first);
+                if let Some((first, old)) = owner.filter(|&(_, old)| old.base == reg.base) {
+                    let initial = Site {
+                        owner: first,
+                        reg: old,
+                    };
+                    if out.sites.insert(first, initial).is_none() && passes.page_prefixes {
+                        changes.push(Optimization::inst(
+                            "page_prefixes",
+                            i,
+                            "reuse the aligned prefix rank and literal suffix bits of a shared page",
+                        ));
+                    }
+                    out.sites.insert(id, Site { owner: first, reg });
                     changes.push(Optimization::inst(
                         "share_pages",
                         i,
                         "reuse the checked immutable page for another aligned texture register",
                     ));
                 } else {
-                    owner = Some((id, key));
+                    owner = Some((id, reg));
                 }
             }
             exit[block] = owner;
@@ -150,7 +166,6 @@ impl PageRuns {
                 plan,
                 &out.sites,
                 range.register,
-                &defs,
                 passes.early_page_rank,
                 changes,
             );
@@ -168,33 +183,53 @@ impl PageRuns {
 
     pub(super) fn declare(&self, s: &mut String) {
         self.groups.declare(s);
-        for (&id, &first) in &self.sites {
-            if id == first {
+        for (&id, site) in &self.sites {
+            if id == site.owner {
                 writeln!(s, "  PFIndexedPage pf_page{id};").unwrap();
             }
         }
     }
 
-    fn select_page(s: &mut String, id: Id, first: Id, v: u32) {
-        if id == first {
-            writeln!(
-                s,
-                "    bool lookup = fits & pf_indirect;
+    fn select_page(&self, s: &mut String, id: Id, site: Site, v: u32) {
+        let first = site.owner;
+        if id != first {
+            return;
+        }
+        writeln!(
+            s,
+            "    bool lookup = fits & pf_indirect;
     uint k = select(0u, (v{v} - pf_texture_base) >> 5, lookup);
     constant PFIndexedPage* p = lookup ? pf_pages + k : &pf_dense_page;
     pf_page{first} = *p;"
+        )
+        .unwrap();
+        if let Some(origin) = self.prefix_origin {
+            // In a width-aligned interval, relative = anchor + suffix - r.
+            // Drop the page bits below anchor, paying their rank just once.
+            // Shifting back by r puts each eligible bit at its static suffix.
+            // The dense all-ones page then contributes exactly suffix - r.
+            let low = site.reg.width - 1;
+            let r = origin & low;
+            writeln!(
+                s,
+                "    uint anchor = (v{v} - pf_texture_base) & ~{low}u;
+    uint offset = anchor & 31u;
+    pf_page{first}.first = pf_indirect ? pf_page{first}.first + popcount(pf_page{first}.mask & ((1u << offset) - 1u)) : anchor;
+    pf_page{first}.mask = (pf_page{first}.mask >> offset) << {r}u;
+    pf_page{first}.nulls = (pf_page{first}.nulls >> offset) << {r}u;"
             )
             .unwrap();
         }
     }
 
-    fn rank(s: &mut String, first: Id, v: u32, checked: bool) {
-        writeln!(
-            s,
-            "    uint bit = 1u << ((v{v} - pf_texture_base) & 31u);
-    bool empty = (pf_page{first}.nulls & bit) != 0u;"
-        )
-        .unwrap();
+    fn rank(&self, s: &mut String, site: Site, v: u32, checked: bool) {
+        let first = site.owner;
+        if self.prefix_origin.is_some() {
+            writeln!(s, "    uint bit = {}u;", 1u32 << site.reg.suffix).unwrap();
+        } else {
+            writeln!(s, "    uint bit = 1u << ((v{v} - pf_texture_base) & 31u);").unwrap();
+        }
+        writeln!(s, "    bool empty = (pf_page{first}.nulls & bit) != 0u;").unwrap();
         if !checked {
             writeln!(
                 s,
@@ -202,12 +237,22 @@ impl PageRuns {
             )
             .unwrap();
         }
-        writeln!(s, "    uint slot = pf_page{first}.first + popcount(pf_page{first}.mask & (bit - 1u));
-    ulong pf_index = empty ? 0ul : (pf_indirect ? ulong(slot) : pf_record_start + ulong(v{v} - pf_texture_base));").unwrap();
+        writeln!(
+            s,
+            "    uint slot = pf_page{first}.first + popcount(pf_page{first}.mask & (bit - 1u));"
+        )
+        .unwrap();
+        if self.prefix_origin.is_some() {
+            // The direct record base can exceed 32 bits. Explicit nulls
+            // always select record zero, even with a nonzero table offset.
+            s.push_str("    ulong pf_index = empty ? 0ul : ulong(slot) + (pf_indirect ? 0ul : pf_record_start);\n");
+        } else {
+            writeln!(s, "    ulong pf_index = empty ? 0ul : (pf_indirect ? ulong(slot) : pf_record_start + ulong(v{v} - pf_texture_base));").unwrap();
+        }
     }
 
-    fn assign(&self, s: &mut String, first: Id, id: Id, v: u32, pending: bool) {
-        Self::rank(s, first, v, true);
+    fn assign(&self, s: &mut String, site: Site, id: Id, v: u32, pending: bool) {
+        self.rank(s, site, v, true);
         // Only the chosen pointer is formed. The page itself was selected
         // with an in-range address. A failed group leaves the cursor at
         // the table base and returns before any texture can be read.
@@ -236,7 +281,7 @@ impl PageRuns {
             writeln!(s, "  pf_texture_slot = pf_checked{source};").unwrap();
             return Ok(true);
         }
-        let first = self.sites[&id];
+        let site = self.sites[&id];
         let v = a
             .index_value
             .ok_or_else(|| invalid("missing prechecked texture index"))?;
@@ -256,29 +301,36 @@ impl PageRuns {
                 .as_ref()
                 .ok_or_else(|| invalid("page group outside fragment stage"))?;
             writeln!(s, "    bool fits = (v{v} - {}u) < {count}u;", a.register).unwrap();
-            Self::select_page(s, id, first, v);
-            groups::mask(s, first, *base, *remainder, order);
+            self.select_page(s, id, site, v);
+            groups::mask(
+                s,
+                site.owner,
+                *base,
+                *remainder,
+                order,
+                self.prefix_origin.is_some(),
+            );
             if early {
-                self.assign(s, first, id, v, true);
+                self.assign(s, site, id, v, true);
             }
             groups::reject(s, *base, order, g.rejected_pixel());
         }
         if !early {
-            self.assign(s, first, id, v, false);
+            self.assign(s, site, id, v, false);
         }
         s.push_str("}\n");
         Ok(true)
     }
 
     pub(super) fn lookup(&self, s: &mut String, id: Id, a: &ResourceAccess) -> Result<bool> {
-        let Some(&first) = self.sites.get(&id) else {
+        let Some(&site) = self.sites.get(&id) else {
             return Ok(false);
         };
         let v = a
             .index_value
             .ok_or_else(|| invalid("missing shared page index"))?;
-        Self::select_page(s, id, first, v);
-        Self::rank(s, first, v, false);
+        self.select_page(s, id, site, v);
+        self.rank(s, site, v, false);
         s.push_str("    denied = !(fits & present);\n");
         Ok(true)
     }

@@ -337,6 +337,7 @@ fn page_groups_follow_program_order_and_require_a_common_interval() {
                     predicated_pages: true,
                     share_pages,
                     group_page_slots,
+                    page_prefixes: false,
                     early_page_rank: false,
                     ..base
                 },
@@ -415,6 +416,92 @@ fn page_groups_follow_program_order_and_require_a_common_interval() {
 }
 
 #[test]
+fn aligned_page_prefixes_preserve_each_rank_fault_and_restore() {
+    let rs = layout();
+    let opts = CompileOptions::default();
+    for base in [Passes::NONE, Passes::default()] {
+        for (group_page_slots, early_page_rank) in [(false, false), (true, false), (true, true)] {
+            let lower = |code: &[u8], share_pages, page_prefixes| {
+                translate_with_passes(
+                    &CompileRequest::new(code, Some(&rs), &opts),
+                    Passes {
+                        share_texture_base: true,
+                        predicated_pages: true,
+                        fragment_tail: true,
+                        share_pages,
+                        page_prefixes,
+                        group_page_slots,
+                        early_page_rank,
+                        ..base
+                    },
+                )
+                .unwrap()
+            };
+            for code in [RUNS, GROUPS, JOIN_ROWS, SPLIT_ROWS, MIXED] {
+                let a = lower(code, true, false);
+                let mut b = lower(code, true, true);
+                let n = b.msl.matches(" = *p;").count();
+                let anchors = b.msl.matches("uint anchor = ").count();
+                assert!(anchors > 0 && anchors <= n);
+                assert_eq!(b.msl.matches("PFIndexedPage pf_page").count(), anchors);
+                assert_eq!(
+                    b.msl.matches("uint offset = anchor & 31u;").count(),
+                    anchors
+                );
+                assert_eq!(
+                    b.msl.matches(" & ((1u << offset) - 1u)) : anchor;").count(),
+                    anchors
+                );
+                let ranks = b
+                    .msl
+                    .matches("ulong(slot) + (pf_indirect ? 0ul : pf_record_start)")
+                    .count();
+                assert_eq!(ranks, a.msl.matches("ulong pf_index = empty ?").count());
+                assert!(ranks >= 2);
+                for op in [
+                    "pf_indexed_fault(",
+                    "discard_fragment();",
+                    "if (denied)",
+                    " = *p;",
+                    "if (missing != 0u)",
+                    "pf_texture_slot = pf_checked",
+                    "suffix = select(",
+                    "is_null_texture(",
+                    ".read(",
+                    "bool empty =",
+                    "bool present =",
+                    "missing == 0u ? pf_records + 3ul * pf_index : pf_records;",
+                ] {
+                    assert_eq!(a.msl.matches(op).count(), b.msl.matches(op).count(), "{op}");
+                }
+                if code == GROUPS {
+                    for bit in [2, 4, 8, 16] {
+                        assert!(b.msl.contains(&format!("uint bit = {bit}u;")));
+                    }
+                    assert!(b.msl.contains(".mask >> offset) << 1u;"));
+                    assert!(b.msl.contains(".nulls >> offset) << 1u;"));
+                    if group_page_slots {
+                        assert!(b.msl.contains("uint available = pf_page"));
+                        assert!(b
+                            .msl
+                            .contains("uint missing = 30u & ~select(0u, available, fits);"));
+                    }
+                }
+                let old = b.optimizations.len();
+                b.optimizations.retain(|o| o.pass != "page_prefixes");
+                assert_eq!(old - b.optimizations.len(), anchors);
+                b.msl = a.msl.clone();
+                assert_eq!(a, b);
+            }
+            for code in [PREFIX, REBASED, REPEATED, ITERATION] {
+                assert_eq!(lower(code, true, false), lower(code, true, true));
+            }
+            assert_eq!(lower(GROUPS, false, false), lower(GROUPS, false, true));
+        }
+    }
+}
+
+#[test]
 fn early_page_rank_keeps_the_fault_ahead_of_every_lookup() {
     let rs = layout();
     let opts = CompileOptions::default();
@@ -483,6 +570,7 @@ fn shifted_register_runs_keep_every_slot_check_and_failure() {
                     share_texture_base: true,
                     predicated_pages,
                     share_pages,
+                    page_prefixes: false,
                     group_page_slots: false,
                     fragment_tail,
                     ..base

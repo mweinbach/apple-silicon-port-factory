@@ -117,6 +117,8 @@ pub struct Passes {
     pub fragment_visibility: bool,
     /// Share directory masks across aligned texture selections in one lane.
     pub share_pages: bool,
+    /// Compute the aligned rank prefix once and address page bits by literal suffix.
+    pub page_prefixes: bool,
     /// Check aligned straight-line page members together after all derivatives.
     pub group_page_slots: bool,
     /// Select the first compact address in parallel with a group's failure test.
@@ -227,6 +229,7 @@ impl Passes {
         directory_owner: false,
         fragment_visibility: false,
         share_pages: false,
+        page_prefixes: false,
         group_page_slots: false,
         early_page_rank: false,
         channel_vectors: false,
@@ -312,6 +315,7 @@ impl Default for Passes {
             directory_owner: cfg!(feature = "experimental-directory-owner"),
             fragment_visibility: cfg!(feature = "experimental-fragment-visibility"),
             share_pages: cfg!(feature = "experimental-shared-pages"),
+            page_prefixes: cfg!(feature = "experimental-page-prefixes"),
             group_page_slots: cfg!(feature = "experimental-page-groups"),
             early_page_rank: cfg!(feature = "experimental-early-page-rank"),
             channel_vectors: cfg!(feature = "experimental-channel-vectors"),

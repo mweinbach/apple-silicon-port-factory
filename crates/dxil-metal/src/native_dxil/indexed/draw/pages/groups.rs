@@ -1,6 +1,6 @@
 //! Validate a short run of unconditional, read-only page accesses at its
 //! first use. Keep the per-slot rank, written null and sample at each site.
-use super::{index, Aligned, Id, Inst, Op, Optimization, Plan, Shader};
+use super::{Aligned, Id, Inst, Op, Optimization, Plan, Shader, Site};
 use crate::native_dxil::ResourceKind as Kind;
 use crate::native_dxil::{
     ir::{FLOAT, UINT},
@@ -46,21 +46,19 @@ struct Request<'a> {
 struct Schedule<'a> {
     ir: &'a Shader,
     plan: &'a Plan,
-    pages: &'a BTreeMap<Id, Id>,
-    defs: &'a [Option<&'a Inst>],
+    pages: &'a BTreeMap<Id, Site>,
     origin: u32,
 }
 
 impl Schedule<'_> {
     fn request<'i>(&self, inst: &'i Inst) -> Option<Request<'i>> {
         let id = inst.result?;
-        let &owner = self.pages.get(&id)?;
+        let &Site { owner, reg } = self.pages.get(&id)?;
         let row = self.plan.handles[&inst.args[0]];
         let r = &self.plan.access[row];
         if r.class != Class::Srv || !r.read || r.mip_guard.is_some() {
             return None;
         }
-        let reg = index(self.ir, self.defs, self.origin, r.index_value? as Id)?;
         Some(Request {
             inst,
             id,
@@ -152,9 +150,8 @@ impl Groups {
     pub(super) fn derive(
         ir: &Shader,
         plan: &Plan,
-        pages: &BTreeMap<Id, Id>,
+        pages: &BTreeMap<Id, Site>,
         origin: u32,
-        defs: &[Option<&Inst>],
         early_rank: bool,
         changes: &mut Vec<Optimization>,
     ) -> Self {
@@ -176,7 +173,6 @@ impl Groups {
             plan,
             pages,
             origin,
-            defs,
         };
         let mut exit: Vec<Option<Previous>> = vec![None; ir.blocks.len()];
         for block in order {
@@ -294,10 +290,29 @@ impl Groups {
 // the first missing suffix in instruction order, not numeric order.
 // Shift the page down to its first admitted suffix, then back into
 // source-register coordinates. Both shifts are in [0, 31].
-pub(super) fn mask(s: &mut String, page: Id, base: Id, remainder: u32, order: &[u32]) {
+pub(super) fn mask(
+    s: &mut String,
+    page: Id,
+    base: Id,
+    remainder: u32,
+    order: &[u32],
+    normalized: bool,
+) {
     let mask = order.iter().fold(0u32, |mask, k| mask | (1u32 << k));
-    writeln!(s,"    uint available = ((pf_page{page}.mask | pf_page{page}.nulls) >> (((v{base} | {remainder}u) - pf_texture_base) & 31u)) << {remainder}u;
-    uint missing = {mask}u & ~select(0u, available, fits);").unwrap();
+    if normalized {
+        writeln!(
+            s,
+            "    uint available = pf_page{page}.mask | pf_page{page}.nulls;"
+        )
+        .unwrap();
+    } else {
+        writeln!(s, "    uint available = ((pf_page{page}.mask | pf_page{page}.nulls) >> (((v{base} | {remainder}u) - pf_texture_base) & 31u)) << {remainder}u;").unwrap();
+    }
+    writeln!(
+        s,
+        "    uint missing = {mask}u & ~select(0u, available, fits);"
+    )
+    .unwrap();
 }
 
 pub(super) fn reject(s: &mut String, base: Id, order: &[u32], reject: &str) {
@@ -356,6 +371,19 @@ mod tests {
                         for suffix in remainder..width {
                             let rel = (base | suffix).wrapping_sub(origin);
                             assert_eq!(rel >> 5, first >> 5);
+                            assert_eq!(rel & !(width - 1), first);
+                            let offset = first & 31;
+                            let before = (1u32 << offset) - 1;
+                            for mask in [0u32, !0, 0xff00_1234, 0x8123_4567, 0xaaaa_5555] {
+                                let local = (mask >> offset) << remainder;
+                                let rank = (local & ((1u32 << suffix) - 1)).count_ones();
+                                let prefix = (mask & before).count_ones();
+                                let original = (mask & ((1u32 << (rel & 31)) - 1)).count_ones();
+                                assert_eq!(prefix + rank, original);
+                                if mask == !0 {
+                                    assert_eq!(first + rank, rel);
+                                }
+                            }
                             for bit in 0..32 {
                                 let page = 1u32 << bit;
                                 let available = (page >> (first & 31)) << remainder;
