@@ -602,7 +602,9 @@ pub(super) struct Plan {
     pub plane_words: bool,
     /// Round packed spatial coordinates with one fused operation on bounded axes.
     pub fixed_axis: bool,
-    pub native_saturate: bool,
+    /// Some means hardware saturation was requested. Even an empty
+    /// allowlist must keep the independent coordinate proofs disabled.
+    pub native_saturates: Option<std::collections::BTreeSet<super::ir::Id>>,
     pub ordered_saturate: bool,
     pub bounded_saturates: std::collections::BTreeSet<super::ir::Id>,
     pub normal_bounds: std::collections::BTreeSet<super::ir::Id>,
@@ -685,7 +687,7 @@ impl Plan {
             rgb_words: false,
             plane_words: false,
             fixed_axis: false,
-            native_saturate: false,
+            native_saturates: None,
             ordered_saturate: false,
             bounded_saturates: Default::default(),
             normal_bounds: Default::default(),

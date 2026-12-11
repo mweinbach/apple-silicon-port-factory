@@ -5,6 +5,54 @@
 //! Keep the ordered zero test on every such use.
 use super::*;
 
+// A precise Metal saturation consumed by arithmetic can still be folded
+// into that arithmetic on Apple9. For example, saturate(1 - saturate(x))
+// returns 0 for a NaN instead of 1. Allow the intrinsic only on the way
+// to a store. An abs, another saturation or a bitcast can pass the result
+// along, but any other use of any of those results rules it out.
+// Walk unary dependencies backwards once, independent of block order.
+pub(super) fn composed(ir: &Shader) -> Vec<bool> {
+    let mut used = vec![false; ir.values.len()];
+    let mut source = vec![None; ir.values.len()];
+    for block in &ir.blocks {
+        for i in &block.code {
+            if let (Op::Cast(11) | Op::Dx { opcode: 6 | 7, .. }, &[arg], Some(id)) =
+                (&i.op, i.args.as_slice(), i.result)
+            {
+                source[id] = Some(arg);
+                continue;
+            }
+            for (index, &id) in i.args.iter().enumerate() {
+                let output = match i.op {
+                    Op::Dx { opcode: 5, .. } => index == 3,
+                    Op::Dx {
+                        opcode: 69 | 140, ..
+                    } => (3..7).contains(&index),
+                    Op::Dx { opcode: 67, .. } => (4..8).contains(&index),
+                    _ => false,
+                };
+                used[id] |= !output;
+            }
+        }
+        if let Some(id) = block.exit.operand() {
+            used[id] = true;
+        }
+    }
+    for id in 0..used.len() {
+        if !used[id] {
+            continue;
+        }
+        let mut value = id;
+        while let Some(input) = source[value] {
+            if std::mem::replace(&mut used[input], true) {
+                break;
+            }
+            value = input;
+        }
+    }
+    used
+}
+
 // Each fact is an SSA input whose ordered comparison against one was false.
 // Ignore additional facts rather than allocating one set per value per block.
 const MAX_FACTS: usize = 8;

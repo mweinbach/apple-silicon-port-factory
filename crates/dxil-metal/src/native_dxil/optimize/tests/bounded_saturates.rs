@@ -166,3 +166,51 @@ fn ramp_needs_both_exact_powers_and_private_intermediates() {
     non_fast.blocks[0].code[2].op = Op::Binary { code: 0, flags: 0 };
     assert!(!rewritten(non_fast));
 }
+
+#[test]
+fn a_nonterminal_use_blocks_all_upstream_intrinsics() {
+    let mut ir = guard();
+    // A single-use chain through abs, saturation and two bitcasts.
+    // Arrange the blocks out of order to catch a one-way SSA scan.
+    for ty in [FLOAT, FLOAT, UINT, FLOAT, FLOAT] {
+        ir.values.push(Value {
+            ty,
+            data: Data::Result,
+        });
+    }
+    ir.blocks[2].code.extend([
+        inst(
+            9,
+            Op::Dx {
+                opcode: 6,
+                callee: 0,
+            },
+            &[7],
+        ),
+        sat(10, 9),
+        inst(11, Op::Cast(11), &[10]),
+        inst(12, Op::Cast(11), &[11]),
+    ]);
+    ir.blocks[2].exit = Exit::Jump(1);
+    ir.blocks[0].exit = Exit::Jump(2);
+    let store = Inst {
+        result: None,
+        ..inst(
+            0,
+            Op::Dx {
+                opcode: 5,
+                callee: 0,
+            },
+            &[0, 0, 0, 12],
+        )
+    };
+    ir.blocks[1].code = vec![store];
+    let initial = bounded::composed(&ir);
+    assert!([7, 8, 9, 10, 11, 12].into_iter().all(|i| !initial[i]));
+    ir.blocks[1]
+        .code
+        .push(inst(13, Op::Binary { code: 1, flags: 0 }, &[0, 12]));
+    let exposed = bounded::composed(&ir);
+    assert!([7, 9, 10, 11, 12].into_iter().all(|i| exposed[i]));
+    assert!(!exposed[8]);
+}

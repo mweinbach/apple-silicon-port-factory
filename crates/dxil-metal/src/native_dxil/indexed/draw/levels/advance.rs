@@ -194,7 +194,7 @@ impl<'a> Loop<'a> {
         let ir = self.ir;
         if guard.mask != 3
             || !self.plan.ordered_saturate
-            || self.plan.native_saturate
+            || self.plan.native_saturates.is_some()
             || self.plan.load_lanes.get(&sample).is_some_and(|&m| m != 15)
         {
             return None;

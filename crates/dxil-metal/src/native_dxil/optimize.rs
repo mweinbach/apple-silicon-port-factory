@@ -547,10 +547,11 @@ pub(super) fn run_with(
     if passes.native_saturate || passes.ordered_saturate {
         // Keep the existing hardware experiment independent of the proof
         // for an ordered comparison, even with every feature enabled.
+        let composed = passes.native_saturate.then(|| bounded::composed(ir));
         let (pass, reason) = if passes.native_saturate {
             (
                 "native_saturate",
-                "use the precise binary32 saturate intrinsic",
+                "use precise saturation only on the way to a store",
             )
         } else {
             (
@@ -559,9 +560,16 @@ pub(super) fn run_with(
             )
         };
         for i in ir.blocks.iter().flat_map(|b| &b.code) {
-            if matches!(i.op, Op::Dx { opcode: 7, .. }) {
-                plan.native_saturate = passes.native_saturate;
-                plan.ordered_saturate = !passes.native_saturate;
+            if let (Op::Dx { opcode: 7, .. }, Some(id)) = (&i.op, i.result) {
+                if let Some(used) = &composed {
+                    let allowed = plan.native_saturates.get_or_insert_with(Default::default);
+                    if used[id] {
+                        continue;
+                    }
+                    allowed.insert(id);
+                } else {
+                    plan.ordered_saturate = true;
+                }
                 changes.push(Optimization::inst(pass, i, reason));
             }
         }

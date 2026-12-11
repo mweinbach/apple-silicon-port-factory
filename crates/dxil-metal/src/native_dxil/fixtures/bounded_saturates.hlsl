@@ -1,4 +1,5 @@
 // dxc -T cs_6_6 -E main -validator-version 1.7 -Qstrip_debug -Qstrip_reflect -Fo bounded_saturates.dxil bounded_saturates.hlsl
+// dxc -T cs_6_6 -E main -Gis -validator-version 1.7 -Qstrip_debug -Qstrip_reflect -Fo bounded_saturates.precise.dxil bounded_saturates.hlsl
 ByteAddressBuffer source : register(t0);
 RWByteAddressBuffer result : register(u0);
 

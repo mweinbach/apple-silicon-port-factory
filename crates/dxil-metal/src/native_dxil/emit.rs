@@ -866,7 +866,13 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
         }
         // MSL §6.3 allows a fast variant with undefined NaN behavior.
         // Request the precise operation explicitly, even in a fast DXIL module.
-        Op::Dx { opcode: 7, .. } if plan.native_saturate => {
+        Op::Dx { opcode: 7, .. }
+            if plan
+                .native_saturates
+                .as_ref()
+                .zip(i.result)
+                .is_some_and(|(allowed, id)| allowed.contains(&id)) =>
+        {
             format!("metal::precise::saturate({})", v(0)?)
         }
         Op::Dx { opcode: 7, .. } if plan.ordered_saturate => {

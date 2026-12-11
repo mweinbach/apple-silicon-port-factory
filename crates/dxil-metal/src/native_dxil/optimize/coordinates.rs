@@ -47,7 +47,7 @@ fn classify(ir: &Shader, plan: &Plan, facts: &[Fact], i: &Inst) -> Fact {
         // The portable numeric min/max and the ordered x > 0 path
         // both map NaN to zero. Do not use a bare hardware saturation
         // as a proof of finite input to another operation.
-        Op::Dx { opcode: 7, .. } if !plan.native_saturate => Unit,
+        Op::Dx { opcode: 7, .. } if plan.native_saturates.is_none() => Unit,
         // DXIL FMax selects the numeric operand on a single NaN.
         Op::Dx { opcode: 35, .. } if operand(0) => Nonnegative,
         Op::Dx { opcode: 36, .. } => match (fact(0), fact(1)) {

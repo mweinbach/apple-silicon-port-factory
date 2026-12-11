@@ -530,7 +530,7 @@ fn reversed_min_max_preserves_the_nan_result() {
 #[test]
 #[ignore = "requires physical Metal 4 and the Metal compiler"]
 fn bounded_saturates_and_ramps() {
-    use super::super::identities::BOUNDED;
+    use super::super::identities::{BOUNDED, BOUNDED_PRECISE};
     // A positive word strictly between 1/2 and 1 has a 23-bit numerator
     // above 1/2. Reflect that integer within the interval before converting.
     fn ramp(x: u32) -> u32 {
@@ -593,35 +593,41 @@ fn bounded_saturates_and_ramps() {
             }
         }
     }
-    let req = CompileRequest::new(BOUNDED, Some(&rs), &opts);
-    for (bounded_saturates, falling_ramps) in
-        [(false, false), (true, false), (false, true), (true, true)]
-    {
-        let tr = translate_with_passes(
-            &req,
-            Passes {
-                ordered_saturate: true,
-                native_saturate: false,
-                bounded_saturates,
-                falling_ramps,
-                ..Passes::default()
-            },
-        )
-        .unwrap();
-        let actual = super::waves::dispatch(
-            &g,
-            &g.native(&tr),
-            &rs,
-            &data,
-            data.len(),
-            [(data.len() / 4).try_into().unwrap(), 1, 1],
-        );
-        assert_eq!(actual.len(), expected.len());
-        for (word, (got, want)) in actual.iter().zip(&expected).enumerate() {
-            assert_eq!(
-                got, want,
-                "word {word} edge={bounded_saturates} ramp={falling_ramps}"
+    for (profile, code) in [("fast", BOUNDED), ("precise", BOUNDED_PRECISE)] {
+        let req = CompileRequest::new(code, Some(&rs), &opts);
+        for (bounded_saturates, falling_ramps, native_saturate) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (true, true, false),
+            (false, false, true),
+        ] {
+            let tr = translate_with_passes(
+                &req,
+                Passes {
+                    ordered_saturate: true,
+                    native_saturate,
+                    bounded_saturates,
+                    falling_ramps,
+                    ..Passes::default()
+                },
+            )
+            .unwrap();
+            let actual = super::waves::dispatch(
+                &g,
+                &g.native(&tr),
+                &rs,
+                &data,
+                data.len(),
+                [(data.len() / 4).try_into().unwrap(), 1, 1],
             );
+            assert_eq!(actual.len(), expected.len());
+            for (word, (got, want)) in actual.iter().zip(&expected).enumerate() {
+                assert_eq!(
+                    got, want,
+                    "word {word} {profile} edge={bounded_saturates} ramp={falling_ramps} intrinsic={native_saturate}"
+                );
+            }
         }
     }
 }

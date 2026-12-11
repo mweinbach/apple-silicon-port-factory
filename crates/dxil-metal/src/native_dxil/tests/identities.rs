@@ -338,6 +338,39 @@ fn ordered_saturation_proves_the_bound_without_changing_binary_min_max() {
 }
 
 pub(super) const BOUNDED: &[u8] = include_bytes!("../fixtures/bounded_saturates.dxil");
+pub(super) const BOUNDED_PRECISE: &[u8] =
+    include_bytes!("../fixtures/bounded_saturates.precise.dxil");
+
+#[test]
+fn do_not_fold_a_saturate_across_a_subtraction() {
+    let opts = CompileOptions::default();
+    let rs = waves::two_buffers(RootDescriptorKind::Srv);
+    for code in [BOUNDED, BOUNDED_PRECISE] {
+        let tr = translate_with_passes(
+            &CompileRequest::new(code, Some(&rs), &opts),
+            Passes {
+                native_saturate: true,
+                ..Passes::NONE
+            },
+        )
+        .unwrap();
+        assert_eq!(tr.msl.matches("metal::precise::saturate(").count(), 4);
+        assert_eq!(tr.msl.matches("pf_min(1.0f, pf_max(0.0f, ").count(), 1);
+        assert_eq!(
+            tr.optimizations
+                .iter()
+                .filter(|o| o.pass == "native_saturate")
+                .count(),
+            4
+        );
+        let (inner, _) = tr
+            .msl
+            .lines()
+            .find_map(|line| line.trim().split_once(" = pf_min(1.0f, pf_max(0.0f, "))
+            .unwrap();
+        assert!(tr.msl.contains(&format!(" - {inner});")));
+    }
+}
 
 #[test]
 fn bounded_saturates_keep_the_ordered_zero_guard_and_validate_new_ssa() {
