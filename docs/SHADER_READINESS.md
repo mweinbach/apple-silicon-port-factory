@@ -315,6 +315,16 @@ each library before optimizing the translator for throughput.
 
 ### Which changes helped
 
+The [fragment comparison](FRAGMENT_PERFORMANCE.md) measures indirect
+G-buffer draws. It separates branches in the entry point from those
+in the helpers it calls. Reducing the entry from 82 branches to 80
+cost time on seven of eight draws. Checking the texture bindings on
+the GPU before selecting a narrower filter reduced time on both
+routes, including the cost of the check. These draws compare native
+variants against signed native output. They do not establish Apple
+output parity or a whole-frame improvement.
+
+The lighting and depth results below concern separate compute shaders.
 Two sealed M3 Ultra dispatch trials kept 60 measured blocks apiece and
 reversed the shader order. An experimental combination of compiler passes
 reduced depth time from 22.75 to 15.63 µs and from 22.54 to 15.29 µs

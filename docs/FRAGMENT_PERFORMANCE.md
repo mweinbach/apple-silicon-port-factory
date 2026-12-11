@@ -535,6 +535,76 @@ checked path without a visibility shortcut. The large decrease on
 these draws does not prove the depth margin safe. Keep this option
 isolated from the ordinary compiler comparison.
 
+### Choosing between 82 and 80 entry branches
+
+The [feature checker](../tools/shader-promotion/COMPILER_BUILD.md)
+distinguishes the 44-option shared builder from the 45-option
+paired-mip build. Running the latter's isolated binding test produced
+65 conversions in the first process and 65 disk hits with zero
+conversions in a new process. Withholding a required mesh library
+caused the expected cache miss. This checks the binding path separately
+from the two game replays.
+
+Each route supplied four productive indirect draws. Each draw used the
+same mesh stage and a control at both ends. The other twelve arms ran
+once each, in reversed and rotated order across the draws. The medians
+below include the render pass. Every color and depth byte matched the
+signed native draw. Neither route produced a nonempty dispatch for the
+second recipe.
+
+| Route | Signed start | Shared builder, 82 | Paired mips, 80 | Median paired change | Faster draws for 80 |
+|---|---:|---:|---:|---:|---:|
+| Forest | 53.755 ms | 8.720 ms | 10.607 ms | +8.6% | 0/4 |
+| Shore | 41.732 ms | 9.086 ms | 9.546 ms | +6.5% | 1/4 |
+
+Compute the percentage within each draw against its 82-branch time,
+then take the median of those percentages. A positive change means
+the candidate took longer. Removing two branches increased the
+measured time in seven comparisons. Keep the shared builder as the
+ordinary experimental reference. Preserve the paired-mip result as a
+regression case.
+
+### Checking texture requirements before selecting the fragment
+
+A separate replay made one conservative walk over possible texture
+selections for each draw. It used current read-only roots and tables.
+An independent CPU walk checked the events in order. On all eight
+draws the walk covered 460 selections, including 213 distinct occupied
+slots and 18 distinct explicit nulls. These counts describe the
+captured inputs. The proof is valid only for the draw it checked.
+
+Two shorter entries preserve the late depth test. Both require full
+view limits, eligible sampler modes, ordinary texture formats, valid
+indices and a real texture at the sites where the predicates were
+combined. Elsewhere explicit nulls retain their zero result. One
+version retains the general sampler bias calculation. The second
+requires the bias to preserve both explicit endpoints, further
+restricts the two sampler modes and reuses the resolved record numbers
+from the walk. The fallback draws with the full shader.
+
+| Route | Ordinary, 82 | General bias, 78 | Paired change | Precomputed slots, 78 | Paired change |
+|---|---:|---:|---:|---:|---:|
+| Forest | 9.963 ms | 7.365 ms | −26.1% | 6.603 ms | −33.7% |
+| Shore | 10.514 ms | 8.753 ms | −15.4% | 9.084 ms | −13.4% |
+
+The ordinary arm is the same shared builder without the walk. The
+other times include the preflight and the chosen draw. Across fragment
+functions the branch counts are 238, 157 and 147 respectively. The
+separate compute kernel adds work. General bias was faster on all
+eight draws. Precomputed slots were faster on seven.
+
+The zero-budget control and the interruption after 83 selections
+both took the full path on every draw. All six attachments matched
+even on fallback. In a separate Metal validation test, 28 of 100
+cases were accepted and 72 rejected. A deliberately incorrect
+check produced 2,886 and 933 wrong results for two register ranges.
+The checked versions had zero differences with validation on and off.
+
+These are scratch replay experiments. Four draws from one launch are
+correlated. Neither selection strategy has passed a balanced
+whole-frame study or a held-out route. Keep the fallback and leave
+both experiments out of default deployment.
+
 ### Separating depth rejection from fragment cost
 
 In a separate diagnostic, the same native mesh ran with each
