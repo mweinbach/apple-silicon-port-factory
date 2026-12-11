@@ -260,10 +260,23 @@ pub(in crate::native_dxil) fn shared_gradients(
     )?;
     s.push_str("  return pf_out;\n}\n");
     if guards.linear_mip_pairs {
+        let sample_pair = if guards.shared_line_samples {
+            // Both wrappers already performed their own view, null and
+            // sampler checks. Only pass the resolved, at-most-two-tap line.
+            s.push_str(
+                "static __attribute__((noinline)) float4 pf_short_apply(
+    constant PFTexture<texture2d<float, access::sample>>& t,
+    constant PFSampler& smp, float2 pf_pos, PFFootprint fp, float last) {\n",
+            );
+            s.push_str(SAMPLE_PAIR);
+            "  return pf_short_apply(t, smp, pf_pos, fp, last);\n}\n"
+        } else {
+            SAMPLE_PAIR
+        };
         if guards.footprints.len() < plan.shared_gradients.len() {
             super::sample_guards::header(s, "pf_grad_plane", guards.gradient_table, params);
             s.push_str(LINEAR_MIP_PAIRS);
-            s.push_str(SAMPLE_PAIR);
+            s.push_str(sample_pair);
         }
         if !guards.footprints.is_empty() {
             macro_rules! header {
@@ -289,7 +302,7 @@ pub(in crate::native_dxil) fn shared_gradients(
                 "float2 pf_dx, float2 pf_dy, PFPlanePlan line",
             );
             s.push_str(RESCALE_FOOTPRINT);
-            s.push_str(SAMPLE_PAIR);
+            s.push_str(sample_pair);
         }
     }
     Ok(())

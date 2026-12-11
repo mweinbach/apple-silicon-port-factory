@@ -18,6 +18,7 @@ pub(in crate::native_dxil) struct SampleGuards {
     pub(super) outline_footprints: bool,
     pub(super) compact_footprints: bool,
     pub(in crate::native_dxil) shared_ellipse: bool,
+    pub(super) shared_line_samples: bool,
     pub(super) guarded_endpoints: bool,
     slots: BTreeMap<Id, u32>,
 }
@@ -178,6 +179,18 @@ impl SampleGuards {
                             "shared_ellipse",
                             i,
                             "share normalized axis arithmetic with the full gradient filter",
+                        ));
+                    }
+                    if builder
+                        && passes.shared_line_samples
+                        && !out.shared_line_samples
+                        && out.footprints.len() < plan.shared_gradients.len()
+                    {
+                        out.shared_line_samples = true;
+                        changes.push(Optimization::inst(
+                            "shared_line_samples",
+                            i,
+                            "use the same adjacent-mip sampling body for both gradient wrappers",
                         ));
                     }
                     if builder && passes.outline_footprints {

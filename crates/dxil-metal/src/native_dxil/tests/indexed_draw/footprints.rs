@@ -2,6 +2,7 @@ use super::*;
 
 mod compact;
 mod ellipse;
+mod samples;
 
 pub(super) const PAIRED: &[u8] = include_bytes!("../../fixtures/indexed_draw.footprints.dxil");
 pub(super) const APART: &[u8] = include_bytes!("../../fixtures/indexed_draw.apart.dxil");
@@ -114,6 +115,7 @@ fn carry_only_an_identical_footprint_from_the_sole_predecessor() {
             footprint_edges: false,
             compact_footprints: false,
             shared_ellipse: false,
+            shared_line_samples: false,
             ..base
         };
         let carry = |p| Passes {
