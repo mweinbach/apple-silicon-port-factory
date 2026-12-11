@@ -1,6 +1,14 @@
 // Valid only for a two-tap line and a proved square power-of-two
 // extent in [2, 32768]. Scale each difference before inspecting its
 // exponent, just like the ordinary texel-space calculation.
+#if defined(PF_SCALED_LINE)
+// Only the clamped sample level can observe the result. The two
+// squared lengths are nonnegative, including zero. A single NaN
+// leaves the other length in charge. Two NaNs select the last mip.
+inline float pf_line_lod(float2 x, float2 y) {
+    return 0.5f * log2(metal::fmax(dot(x, x), dot(y, y)));
+}
+#endif
 struct PFSquarePlan {
     float2 axis;
     float log_minor;
@@ -31,7 +39,15 @@ static __attribute__((noinline)) PFSquarePlan pf_square_plan(float2 dx, float2 d
     // ceil(log2(root)) exactly and keeps exact powers on the tie.
     uint bits = as_type<uint>(sqrt(eig.major2));
     int ceil_log = int((bits + 0x007fffffu) >> 23) - 127;
+#if defined(PF_SCALED_LINE)
+    // For a > b > 0 in this range the nearest possible a/b above
+    // one is separated by at least 1/(2^24 - 1), beyond the
+    // half-ULP tie. The strict quotient rounds above one exactly
+    // when a > b. Preserve the strict comparison on a tie.
+    int last = eig.major2 > limited ? -power - ceil_log : 128;
+#else
     int last = eig.major2 / limited > 1.0f ? -power - ceil_log : 128;
+#endif
     return {eig.axis, 0.5f * log2(minor2), power, last};
 }
 inline PFFootprint pf_square(PFSquarePlan p, uint width, float2 dx, float2 dy) {
@@ -41,9 +57,16 @@ inline PFFootprint pf_square(PFSquarePlan p, uint width, float2 dx, float2 dy) {
     // One exponent above the largest finite float, including the
     // nonfinite sentinel. Reproduce the original isotropic path.
     if (exponent > 128)
+#if defined(PF_SCALED_LINE)
+        return {pf_line_lod(dx * size, dy * size), float2(0), 1u};
+    // Keep both scale operations. A tiny component can flush during
+    // the first one, while scaling it in the opposite order can overflow.
+    return {p.log_minor + float(exponent), ldexp(ldexp(p.axis, int2(-shift)), int2(exponent)),
+#else
         return {pf_isotropic_lod(dx * size, dy * size), float2(0), 1u};
     // Divide first, including when a tiny component flushes. Moving
     // the division past ldexp can also overflow a finite result.
     return {p.log_minor + float(exponent), ldexp(p.axis / size, int2(exponent)),
+#endif
             1u + uint(shift > p.last_single)};
 }

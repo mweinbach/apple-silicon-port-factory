@@ -11,6 +11,7 @@ pub(in crate::native_dxil) struct Filters {
     pub checks: String,
     pub helpers: String,
     pub squares: bool,
+    pub scales: bool,
     pub shared_isotropic: bool,
     pub single_lines: BTreeSet<Id>,
 }
@@ -134,8 +135,13 @@ impl SampleGuards {
             && self.bounded_ellipse
             && !self.footprints.is_empty();
         let mut helpers = String::new();
+        let scales = passes.prepared_scales && squares;
         if squares {
-            helpers.push_str(include_str!("../square.metal"));
+            helpers.push_str(if scales {
+                include_str!(concat!(env!("OUT_DIR"), "/square_scaled.metal"))
+            } else {
+                include_str!(concat!(env!("OUT_DIR"), "/square.metal"))
+            });
         }
         let params = "float2 pf_dx, float2 pf_dy";
         if !single_lines.is_empty() {
@@ -165,17 +171,25 @@ impl SampleGuards {
             self.gradient_table,
             params,
         );
-        helpers.push_str(
-            "  float last = float(t.tex.get_num_mip_levels() - 1u);
-  float2 size = float2(t.tex.get_width(), t.tex.get_height());\n",
-        );
+        helpers.push_str("  float last = float(t.tex.get_num_mip_levels() - 1u);\n");
+        // Every live view passed the same square check, including the
+        // one-tap samplers that have no shared two-tap footprint.
+        helpers.push_str(if scales {
+            "  float2 size = float2(float(t.tex.get_width()));\n"
+        } else {
+            "  float2 size = float2(t.tex.get_width(), t.tex.get_height());\n"
+        });
         if shared_isotropic {
             // Exactly one tap. pf_short_apply selects the unchanged
             // position, including signed zeros, and skips both second
             // taps. Bias is added after the longer squared length's log.
+            helpers.push_str(if scales {
+                "  PFFootprint fp = {pf_line_lod(pf_dx * size, pf_dy * size), float2(0), 1u};\n"
+            } else {
+                "  PFFootprint fp = {pf_isotropic_lod(pf_dx * size, pf_dy * size), float2(0), 1u};\n"
+            });
             helpers.push_str(
-                "  PFFootprint fp = {pf_isotropic_lod(pf_dx * size, pf_dy * size), float2(0), 1u};
-  return pf_short_apply(t, smp, as_type<float>(uint(smp.meta)), pf_pos, fp, last);
+                "  return pf_short_apply(t, smp, as_type<float>(uint(smp.meta)), pf_pos, fp, last);
 }\n",
             );
         } else {
@@ -233,6 +247,7 @@ impl SampleGuards {
             checks,
             helpers,
             squares,
+            scales,
             shared_isotropic,
             single_lines,
         })

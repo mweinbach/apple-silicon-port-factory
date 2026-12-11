@@ -157,6 +157,8 @@ pub struct Passes {
     pub prepared_regions: bool,
     /// Derive consecutive record addresses from one checked live page rank.
     pub prepared_ranges: bool,
+    /// Keep the two precise scale operations and compare the two-tap ratio directly.
+    pub prepared_scales: bool,
     /// Share directory masks across aligned texture selections in one lane.
     pub share_pages: bool,
     /// Compute the aligned rank prefix once and address page bits by literal suffix.
@@ -293,6 +295,7 @@ impl Passes {
         prepared_loops: false,
         prepared_regions: false,
         prepared_ranges: false,
+        prepared_scales: false,
         share_pages: false,
         page_prefixes: false,
         group_page_slots: false,
@@ -401,6 +404,7 @@ impl Default for Passes {
             prepared_loops: cfg!(feature = "experimental-prepared-loops"),
             prepared_regions: cfg!(feature = "experimental-prepared-regions"),
             prepared_ranges: cfg!(feature = "experimental-prepared-ranges"),
+            prepared_scales: cfg!(feature = "experimental-prepared-scales"),
             share_pages: cfg!(feature = "experimental-shared-pages"),
             page_prefixes: cfg!(feature = "experimental-page-prefixes"),
             group_page_slots: cfg!(feature = "experimental-page-groups"),

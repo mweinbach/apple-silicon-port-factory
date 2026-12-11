@@ -224,6 +224,16 @@ pub(in crate::native_dxil) fn emit(
             reason: "check square power-of-two views before sharing two-tap footprints".into(),
         });
     }
+    if filters.scales {
+        changes.push(Optimization {
+            pass: "prepared_scales",
+            block: 0,
+            instruction: None,
+            value: None,
+            reason: "compare before rounding the ratio and preserve both exact power-of-two scales"
+                .into(),
+        });
+    }
     let live = !regions.is_empty() && pages.is_some();
     if live {
         for (&query, &(block, row)) in &regions {

@@ -88,6 +88,7 @@ fn filter_headers(name: &str, variants: &[(&str, &str)]) {
 fn main() {
     let rgb = ("PF_RGB_WORDS", "_rgb");
     filter_headers("cube", &[rgb]);
+    filter_headers("square", &[("PF_SCALED_LINE", "_scaled")]);
     filter_headers("packed", &[rgb, ("PF_FIXED_AXIS", "_axis")]);
     let ellipse = ("PF_SHARED_ELLIPSE", "_shared");
     filter_headers("lod", &[("PF_PLANE_WORDS", "_plane"), ellipse]);

@@ -63,6 +63,7 @@ fn passes() -> Passes {
         prepared_loops: false,
         prepared_regions: false,
         prepared_ranges: false,
+        prepared_scales: false,
         ..Passes::default()
     }
 }
@@ -83,6 +84,7 @@ pub(in crate::native_dxil::tests) fn linked() -> (std::sync::Arc<RootSignature>,
         prepared_loops: cfg!(feature = "experimental-prepared-loops"),
         prepared_regions: cfg!(feature = "experimental-prepared-regions"),
         prepared_ranges: cfg!(feature = "experimental-prepared-ranges"),
+        prepared_scales: cfg!(feature = "experimental-prepared-scales"),
         ..passes()
     };
     let output = translate_with_passes(&request, flags).unwrap();
@@ -95,6 +97,7 @@ mod cutout;
 mod loops;
 mod ranges;
 mod regions;
+mod scales;
 
 #[test]
 fn one_off_gradients_keep_their_own_axes_and_their_sampler_check() {
