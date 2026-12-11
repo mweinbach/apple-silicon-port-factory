@@ -118,6 +118,8 @@ pub struct Passes {
     pub repeat_levels: bool,
     /// Reuse a dominating level-zero view query for later mip dimensions.
     pub mip_extents: bool,
+    /// Simplify derived extents when the level is capped by the same view.
+    pub capped_mips: bool,
     /// Guard exceptional scalar operands with selects before evaluating them.
     pub predicated_scalars: bool,
     /// Reuse a checked pixel texture slot for repeated reads of one handle.
@@ -213,6 +215,7 @@ impl Passes {
         channel_vectors: false,
         repeat_levels: false,
         mip_extents: false,
+        capped_mips: false,
         predicated_scalars: false,
         reuse_texture_slots: false,
         group_texture_loads: false,
@@ -291,6 +294,7 @@ impl Default for Passes {
             channel_vectors: cfg!(feature = "experimental-channel-vectors"),
             repeat_levels: cfg!(feature = "experimental-repeat-levels"),
             mip_extents: cfg!(feature = "experimental-mip-extents"),
+            capped_mips: cfg!(feature = "experimental-capped-mips"),
             predicated_scalars: cfg!(feature = "experimental-predicated-scalars"),
             reuse_texture_slots: cfg!(feature = "experimental-indexed-reuse"),
             group_texture_loads: cfg!(feature = "experimental-grouped-texture-loads"),

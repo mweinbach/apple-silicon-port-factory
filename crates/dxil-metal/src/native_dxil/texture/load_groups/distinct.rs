@@ -8,7 +8,20 @@ struct Facts<'a> {
     defs: Vec<Option<&'a Inst>>,
 }
 
-impl Facts<'_> {
+impl<'a> Facts<'a> {
+    fn new(ir: &'a Shader) -> Self {
+        let mut facts = Facts {
+            ir,
+            defs: vec![None; ir.values.len()],
+        };
+        for i in ir.blocks.iter().flat_map(|b| &b.code) {
+            if let Some(id) = i.result {
+                facts.defs[id] = Some(i);
+            }
+        }
+        facts
+    }
+
     fn word(&self, id: Id) -> Option<&Inst> {
         if self.ir.values[id].ty == UINT {
             self.defs[id]
@@ -92,6 +105,38 @@ impl Facts<'_> {
     }
 }
 
+/// A null view yields zero levels and zero base dimensions. For a live
+/// view, unsigned min with max(int(levels) - 1, 0) picks an existing
+/// level. Require the same SSA query that supplied the checked extent.
+pub(in crate::native_dxil) fn capped_mips(
+    ir: &Shader,
+    plan: &mut Plan,
+    changes: &mut Vec<Optimization>,
+) {
+    if ir.disable_optimizations || plan.mip_extents.is_empty() {
+        return;
+    }
+    let facts = Facts::new(ir);
+    for (&id, &base) in &plan.mip_extents {
+        let Some(query) = facts.defs[id] else {
+            continue;
+        };
+        let Some(mip) = facts.word(query.args[1]) else {
+            continue;
+        };
+        if matches!(mip.op, Op::Dx { opcode: 40, .. })
+            && mip.args.iter().any(|&arg| facts.levels(arg) == Some(base))
+        {
+            plan.capped_mips.insert(id);
+            changes.push(Optimization::inst(
+                "capped_mips",
+                query,
+                "the requested mip is capped by the same checked view",
+            ));
+        }
+    }
+}
+
 impl LoadGroups {
     pub(super) fn prove_nonnull(
         &mut self,
@@ -105,15 +150,7 @@ impl LoadGroups {
         let Ok(pred) = cfg::predecessors(&ir.blocks) else {
             return;
         };
-        let mut facts = Facts {
-            ir,
-            defs: vec![None; ir.values.len()],
-        };
-        for i in ir.blocks.iter().flat_map(|b| &b.code) {
-            if let Some(id) = i.result {
-                facts.defs[id] = Some(i);
-            }
-        }
+        let facts = Facts::new(ir);
         for (b, block) in ir.blocks.iter().enumerate() {
             let [from] = pred[b][..] else { continue };
             let Some(base) = facts.taken(from, b) else {

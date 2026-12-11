@@ -19,7 +19,7 @@ mod explicit;
 mod load_groups;
 mod sample_guards;
 pub(super) use sample_guards::SampleGuards;
-pub(super) use load_groups::LoadGroups;
+pub(super) use load_groups::{capped_mips, LoadGroups};
 mod gather;
 mod lod;
 pub(super) use lod::{shared_filters, shared_gradients, shared_levels, shared_zero_lod};
@@ -433,6 +433,21 @@ fn emit_slot(
     if op == 72 {
         let id = i.result.unwrap();
         if let Some(&base) = plan.mip_extents.get(&id) {
+            if plan.capped_mips.contains(&id) {
+                // A 2D view has at most 16 levels (32768 down to 1).
+                // The proven cap bounds the shift by 15, even for an
+                // empty view where the cap, base and floor are all zero.
+                writeln!(
+                    s,
+                    "    uint mip = {};
+    uint2 floor_size = uint2(uint(v{base}.w != 0u));
+    v{id} = uint4(max(floor_size, v{base}.xy >> mip), 0u, v{base}.w);
+  }}",
+                    v(1)?
+                )
+                .unwrap();
+                return Ok(());
+            }
             // The base is the view's own level zero. Halve each dimension
             // with floor and clamp to one. An invalid level keeps the view
             // count but returns zero sizes. A written null has no levels.

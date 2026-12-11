@@ -532,6 +532,9 @@ fn plan_emission(
                 optimize::reuse_texture_slots(ir, plan, optimizations);
                 if passes.mip_extents {
                     optimize::mip_extents(ir, plan, optimizations);
+                    if passes.capped_mips {
+                        texture::capped_mips(ir, plan, optimizations);
+                    }
                 }
                 if passes.group_texture_loads {
                     plan.texture_loads =

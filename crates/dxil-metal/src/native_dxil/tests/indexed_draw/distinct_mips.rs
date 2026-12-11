@@ -67,3 +67,48 @@ fn only_the_proven_view_on_the_true_edge_can_skip_its_group_guard() {
         }
     }
 }
+
+#[test]
+fn cap_must_come_from_the_same_level_zero_query() {
+    let rs = layout();
+    let opts = CompileOptions::default();
+    for base in [Passes::NONE, Passes::default()] {
+        let lower = |bytes: &[u8], mip_extents, capped_mips| {
+            translate_with_passes(
+                &CompileRequest::new(bytes, Some(&rs), &opts),
+                Passes {
+                    reuse_texture_slots: true,
+                    mip_extents,
+                    capped_mips,
+                    ..base
+                },
+            )
+            .unwrap()
+        };
+        for bytes in [PAIR, UNION] {
+            let a = lower(bytes, true, false);
+            let mut b = lower(bytes, true, true);
+            let count = b.optimizations.len();
+            b.optimizations.retain(|o| o.pass != "capped_mips");
+            assert_eq!(count - b.optimizations.len(), 1);
+            assert_eq!(a.msl.matches(" >> min(mip, 31u)").count(), 1);
+            assert!(!b.msl.contains(" >> min(mip, 31u)"));
+            assert_eq!(b.msl.matches(".xy >> mip").count(), 1);
+            assert!(b.msl.contains(".w != 0u));"));
+            for op in [
+                "t.tex.read(",
+                "get_num_mip_levels(",
+                "is_null_texture(",
+                "pf_indexed_fault(",
+                "dfdx(",
+            ] {
+                assert_eq!(a.msl.matches(op).count(), b.msl.matches(op).count());
+            }
+            b.msl.clone_from(&a.msl);
+            assert_eq!(a, b);
+        }
+        for (bytes, extents) in [(PAIR, false), (UNION, false), (WRAP, true), (OTHER, true)] {
+            assert_eq!(lower(bytes, extents, false), lower(bytes, extents, true));
+        }
+    }
+}

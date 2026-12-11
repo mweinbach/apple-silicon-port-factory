@@ -10,6 +10,7 @@ use std::{
 };
 
 mod distinct;
+pub(in crate::native_dxil) use distinct::capped_mips;
 
 #[derive(Default)]
 pub(in crate::native_dxil) struct LoadGroups {
