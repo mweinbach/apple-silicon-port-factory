@@ -7,14 +7,22 @@ if [[ "$#" != 1 || -z "$1" ]]; then
 fi
 src=$(cd "$(dirname "$0")" && pwd -P)
 math="$src/../../../crates/dxil-metal/src/native_dxil/math.rs"
-test -s "$math"
+compact="$(dirname "$math")/compact_ftou.metal"
+test -s "$math" && test -s "$compact"
 umask 077
 mkdir -- "$1"
 cd -- "$1"
 cp "$src"/{probe.metal,main.mm,run.sh} .
 sed -n '/^inline float pf_m[a-z]*(float a, float b)/p' "$math" >control.metal
 test "$(wc -l <control.metal)" -eq 2
-shasum -a256 "$math" >control.sha256
+# Copy both existing helpers, changing only their function names.
+sed -n '/^const CHECKED: .*inline uint pf_ftou(float x) {/,/^}/p' "$math" |
+    sed '1s/.*inline uint pf_ftou/inline uint checked_ftou/' >>control.metal
+sed -n '/^inline uint pf_ftou(float x) {/,/^}/p' "$math" |
+    sed '1s/pf_ftou/predicated_ftou/' >>control.metal
+test "$(grep -c '^inline uint .*_ftou(float x) {' control.metal)" -eq 2
+cp "$compact" .
+shasum -a256 "$math" "$compact" >control.sha256
 sw_vers >host
 xcodebuild -version >>host
 xcrun --sdk macosx metal -std=metal4.0 -mtargetos=macosx26.0 -O2 -Wall -Werror \
@@ -27,7 +35,8 @@ grep -q '^define void @check_words(' probe.ll
 grep -q 'call .*@air.fmax.f32(' probe.ll
 grep -q 'call .*@air.fmin.f32(' probe.ll
 grep -q 'call .*@air.simd_sum' probe.ll
-shasum -a256 probe.ll host main.mm run.sh control.sha256 control.metal probe probe.air probe.metal probe.metallib >inputs.sha256
+grep -q 'call .*@air.convert.u.i32.f.f32' probe.ll
+shasum -a256 compact_ftou.metal probe.ll host main.mm run.sh control.sha256 control.metal probe probe.air probe.metal probe.metallib >inputs.sha256
 for mode in 0 1; do
     if [[ "$mode" == 1 ]]; then
         export MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1

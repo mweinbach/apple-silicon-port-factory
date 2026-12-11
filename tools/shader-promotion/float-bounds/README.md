@@ -9,7 +9,8 @@ bash tools/shader-promotion/float-bounds/run.sh out/float-bounds-01
 ```
 
 The script copies the two original DXIL minimum and maximum helpers from
-the checkout and builds a Metal 4 kernel with fast math and contraction
+the checkout along with all three unsigned conversion helpers. It
+builds a Metal 4 kernel with fast math and contraction
 off. Keep the AIR disassembly, input hashes, separate validation logs and
 readbacks together. A source change, unexpected pipeline validation mode,
 bad command, invalid readback or differing result fails the run.
@@ -18,10 +19,10 @@ bad command, invalid readback or differing result fails the run.
 
 Each run visits all 2³² binary32 encodings. Every invocation handles
 128 consecutive inputs. Each SIMD group returns its first word, count
-and checksum, four raw results for its first input and six vectors of
+and checksum, eight raw results for its first input and seven vectors of
 counters. The CPU verifies these checks, both guard rows and complete
 interval coverage. The kernel compares every word, using integer operations
-for the reference. On a 32-lane GPU the shared buffer is 131,328 bytes.
+for the reference. On a 32-lane GPU the shared buffer is 164,160 bytes.
 Only one command is in flight. Run once with Metal validation disabled
 and once with it enabled. The script requires agreement between runs.
 
@@ -55,6 +56,13 @@ and once with it enabled. The script requires agreement between runs.
   smallest positive and negative normal magnitudes. A normal positive
   floor or negative ceiling excludes a denormal result and a tie
   between opposite zeros. The one-NaN case must return the other input.
+* An integer decoder reconstructs the truncated magnitude from the
+  exponent and significand. Checked, predicated and capped unsigned
+  conversions must agree on every word. The host independently checks
+  all four results on the first input of every SIMD group. Omitting
+  saturation above the last float below 2³² must produce precisely
+  805,306,369 errors, including positive infinity. See the
+  [Direct3D conversion rules](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/ftou--sm4---asm-).
 * A negative control computes the upper minimum first and passes its
   separately observable result into the lower maximum. It must disagree
   for exactly the 16,777,214 NaN encodings. Removing the function boundary

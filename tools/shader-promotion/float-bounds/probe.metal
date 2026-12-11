@@ -1,6 +1,7 @@
 #include <metal_stdlib>
 using namespace metal;
 #include "control.metal"
+#include "compact_ftou.metal"
 
 // Keep stages independent. A rearranged minimum can agree in a larger
 // expression but yield a different value when it is observed alone.
@@ -23,8 +24,18 @@ static __attribute__((noinline)) float upper(float x) {
     return metal::fmin(1.0f, x);
 }
 
+// Independent of floating-point casts and clamps. Every shift remains
+// valid even when the compiler evaluates the inactive side of a choice.
+static __attribute__((noinline)) uint decode(uint u) {
+    uint e = u >> 23, frac = (u & 0x7fffffu) | 0x800000u;
+    if (u > 0x7f800000u || e < 127u) return 0u;
+    if (e >= 159u) return ~0u;
+    return e >= 150u ? (frac << ((e - 150u) & 31u)) : (frac >> ((150u - e) & 31u));
+}
+
 struct Row {
     uint4 origin, stats, clamps, limits, sample, composed, observed, slopes;
+    uint4 casts, converted;
 };
 
 kernel void check_words(constant uint& start [[buffer(0)]],
@@ -37,6 +48,7 @@ kernel void check_words(constant uint& start [[buffer(0)]],
     uint4 sample = 0u, composed = 0u;
     uint4 observed = 0u, slopes = 0u;
     uint checksum = 0u;
+    uint4 casts = 0u, converted = 0u;
 #pragma clang loop unroll(disable)
     for (uint j = 0; j < 128u; ++j) {
         uint bits = first + j;
@@ -100,6 +112,12 @@ kernel void check_words(constant uint& start [[buffer(0)]],
         float v = metal::fmin(metal::fmax(after, 0.0f), cap);
         slopes += uint4(uint(u) != uint(v), as_type<uint>(fract(u)) != as_type<uint>(fract(v)),
                         isnan(p) && isnan(q), isnan(p) != isnan(q));
+        uint want = decode(bits);
+        uint checked = checked_ftou(x), predicated = predicated_ftou(x), capped = pf_ftou(x);
+        // Omitting the final mask is safe to execute but wrong on overflow.
+        uint clamped = uint(as_type<float>(min(0x4f7fffffu, pos)));
+        casts += uint4(want != checked, want != predicated, want != capped, want != clamped);
+        if (j == 0u) converted = uint4(want, checked, predicated, capped);
         checksum += bits;
     }
     uint n = simd_sum(128u), total = simd_sum(checksum);
@@ -109,7 +127,9 @@ kernel void check_words(constant uint& start [[buffer(0)]],
     composed = simd_sum(composed);
     observed = simd_sum(observed);
     slopes = simd_sum(slopes);
+    casts = simd_sum(casts);
     if (lane == 0u) {
-        out[tid / width] = {uint4(first, n, total, width), stats, clamps, limits, sample, composed, observed, slopes};
+        out[tid / width] = {uint4(first, n, total, width), stats, clamps, limits, sample,
+                            composed, observed, slopes, casts, converted};
     }
 }
