@@ -15,9 +15,9 @@ static void require(bool good, const char *message, NSError *error = nil) {
 }
 
 struct Row {
-    uint32_t origin[4], stats[4], clamps[4], limits[4], sample[4], composed[4];
+    uint32_t origin[4], stats[4], clamps[4], limits[4], sample[4], composed[4], observed[4], slopes[4];
 };
-static_assert(sizeof(Row) == 96);
+static_assert(sizeof(Row) == 128);
 
 static uint32_t positive(uint32_t word) {
     return word < 0x00800000u || word > 0x7f800000u ? 0u : word;
@@ -55,7 +55,7 @@ int main(int argc, char **argv) {
         Row guard;
         memset(&guard, 0xf3, sizeof(guard));
         uint64_t total = 0, stats[4] = {}, clamps[4] = {}, limits[4] = {}, samples = 0;
-        uint64_t composed[4] = {};
+        uint64_t composed[4] = {}, observed[4] = {}, slopes[4] = {};
         uint32_t firstFailure = 0;
         bool good = true;
         for (uint64_t base = 0; base < End; base += Batch) {
@@ -88,8 +88,11 @@ int main(int argc, char **argv) {
                         clamps[k] += r.clamps[k];
                         limits[k] += r.limits[k];
                         composed[k] += r.composed[k];
+                        observed[k] += r.observed[k];
+                        slopes[k] += r.slopes[k];
                         samples += r.sample[k] != (k < 3 ? std::min(0x3f800000u, p) : p);
                         if (good && (r.clamps[k] || r.limits[k] || (k < 3 && r.composed[k]) ||
+                                     (k < 3 && r.observed[k]) || (k < 2 && r.slopes[k]) ||
                                      samples || r.stats[2])) {
                             good = false;
                             firstFailure = uint32_t(x);
@@ -108,6 +111,10 @@ int main(int argc, char **argv) {
         show("original,ordered,numeric,lower", clamps);
         show("positive_right,positive_left,negative_right,negative_left", limits);
         show("integer_cap,ramp,nan_ramp,interior", composed);
+        show("mip_bits,integer,fraction,raw_differences", observed);
+        show("slope_integer,slope_fraction,two_nan,one_nan", slopes);
+        require(observed[3] == 16252928, "unexpected raw mip differences");
+        require(slopes[2] == 2154508 && slopes[3] == 564019174, "unordered slope coverage");
         require(composed[3] == 8388607, "incorrect ramp interval");
         require(total == End, "incomplete binary32 coverage");
         require(good, "discrepancy in a checked output");

@@ -18,10 +18,10 @@ bad command, invalid readback or differing result fails the run.
 
 Each run visits all 2³² binary32 encodings. Every invocation handles
 128 consecutive inputs. Each SIMD group returns its first word, count
-and checksum, four raw results for its first input and four vectors of
+and checksum, four raw results for its first input and six vectors of
 counters. The CPU verifies these checks, both guard rows and complete
 interval coverage. The kernel compares every word, using integer operations
-for the reference. On a 32-lane GPU the shared buffer is 98,496 bytes.
+for the reference. On a 32-lane GPU the shared buffer is 131,328 bytes.
 Only one command is in flight. Run once with Metal validation disabled
 and once with it enabled. The script requires agreement between runs.
 
@@ -37,6 +37,20 @@ and once with it enabled. The script requires agreement between runs.
   inputs. Outside that interval the expected result is zero or one.
   NaNs yield one after the subtraction. A standalone clamp result alone
   cannot certify the expression after the compiler combines its operations.
+* The mip test varies the upper bound across zero, positive integer
+  levels and the largest supported 2D extent. Its lower operation has
+  the variable on the **left**. The unsigned result and the exact bits
+  of its fractional part must agree. The numeric value must match the
+  integer reference. On the M3 Ultra the original raw value differs on
+  16,252,928 inputs. With a nonzero upper bound (31 of 32 choices), the
+  comparison can forward either sign of a tiny input or negative zero.
+  The two observed consumers remove those differences. Keep the original
+  comparison if the raw result can escape.
+* A second test feeds two squared lengths through maximum, precise square
+  root, multiplication by one half, precise logarithm and the same mip
+  bounds. It checks both consumers. The deterministic input pairs
+  exercise both one-NaN and two-NaN cases. Each word occurs on the
+  first input. The test does not cover all pairs of binary32 words.
 * Four constant bounds test both operand orders, both signs and the
   smallest positive and negative normal magnitudes. A normal positive
   floor or negative ceiling excludes a denormal result and a tie

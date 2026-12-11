@@ -24,7 +24,7 @@ static __attribute__((noinline)) float upper(float x) {
 }
 
 struct Row {
-    uint4 origin, stats, clamps, limits, sample, composed;
+    uint4 origin, stats, clamps, limits, sample, composed, observed, slopes;
 };
 
 kernel void check_words(constant uint& start [[buffer(0)]],
@@ -35,6 +35,7 @@ kernel void check_words(constant uint& start [[buffer(0)]],
     uint4 stats = 0u, clamps = 0u, limits = 0u;
     uint first = start + tid * 128u;
     uint4 sample = 0u, composed = 0u;
+    uint4 observed = 0u, slopes = 0u;
     uint checksum = 0u;
 #pragma clang loop unroll(disable)
     for (uint j = 0; j < 128u; ++j) {
@@ -75,6 +76,30 @@ kernel void check_words(constant uint& start [[buffer(0)]],
                                0x80000000u | max(0x00800000u, neg));
         limits += uint4(actual != expected);
         stats += uint4(nan, reverse != a, reverse != (nan ? 0x3f800000u : ftz), a != ieee);
+        // A mip expression can expose its integer and fractional parts
+        // separately. Also count raw differences that make the transform
+        // ineligible for a float export or a bitcast.
+        uint choice = (bits ^ (bits >> 16u)) & 31u;
+        float cap = float(choice == 31u ? 32768u : choice);
+        float old = pf_min(pf_max(x, 0.0f), cap);
+        float value = metal::fmin(metal::fmax(x, 0.0f), cap);
+        uint ref = min(pos < 0x00800000u ? 0u : pos, as_type<uint>(cap));
+        observed += uint4(as_type<uint>(value) != ref, uint(old) != uint(value),
+                          as_type<uint>(fract(old)) != as_type<uint>(fract(value)),
+                          as_type<uint>(old) != as_type<uint>(value));
+
+        // Exercise the whole expression. The two lengths can tie, be
+        // nonfinite or disagree on which operand is NaN.
+        float z = as_type<float>((bits & 7u) == 0u ? 0x7fc00001u : bits * 0x9e3779b9u);
+        float2 left = float2(x, -x), right = float2(z, 0.0f);
+        float p = (left.x * left.x) + (left.y * left.y);
+        float q = (right.x * right.x) + (right.y * right.y);
+        float before = precise::log2(precise::sqrt(pf_max(p, q)) * 0.5f);
+        float after = precise::log2(precise::sqrt(metal::fmax(p, q)) * 0.5f);
+        float u = pf_min(pf_max(before, 0.0f), cap);
+        float v = metal::fmin(metal::fmax(after, 0.0f), cap);
+        slopes += uint4(uint(u) != uint(v), as_type<uint>(fract(u)) != as_type<uint>(fract(v)),
+                        isnan(p) && isnan(q), isnan(p) != isnan(q));
         checksum += bits;
     }
     uint n = simd_sum(128u), total = simd_sum(checksum);
@@ -82,7 +107,9 @@ kernel void check_words(constant uint& start [[buffer(0)]],
     clamps = simd_sum(clamps);
     limits = simd_sum(limits);
     composed = simd_sum(composed);
+    observed = simd_sum(observed);
+    slopes = simd_sum(slopes);
     if (lane == 0u) {
-        out[tid / width] = {uint4(first, n, total, width), stats, clamps, limits, sample, composed};
+        out[tid / width] = {uint4(first, n, total, width), stats, clamps, limits, sample, composed, observed, slopes};
     }
 }
