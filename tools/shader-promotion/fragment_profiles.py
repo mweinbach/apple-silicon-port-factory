@@ -50,6 +50,8 @@ _RANGES = _EXTREMA + " prepared-ranges"
 _SCALES = _RANGES + " prepared-scales"
 _ENDPOINTS = _SCALES + " prepared-endpoints"
 _OUTPUTS = _ENDPOINTS + " output-vectors"
+_SPANS = _OUTPUTS + " prepared-spans"
+_SPAN_BLENDS = _SPANS + " loop-defaults line-blends"
 _MESH_FEATURE = "experimental-prepared-gradients"
 PROFILES = {
     "shared-guards": _GUARDS,
@@ -76,6 +78,9 @@ PROFILES = {
     "checked-scales": _SCALES,
     "checked-endpoints": _ENDPOINTS,
     "checked-outputs": _OUTPUTS,
+    "checked-spans": _SPANS,
+    "checked-span-blends": _SPAN_BLENDS,
+    "checked-span-bounds": _SPAN_BLENDS + " normal-bounds",
 }
 CRATE = Path(__file__).resolve().parents[2] / "crates/dxil-metal"
 
