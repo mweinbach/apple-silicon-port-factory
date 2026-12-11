@@ -236,6 +236,49 @@ The lower peak did not predict a consistent speedup. Keep both
 experiments separate from the shared-builder comparison. The second
 entry has a static result only.
 
+### Removing repeated bounds work
+
+The shared gradient builder is the control for each row. The first
+entry starts at 3,404 lines of disassembled AIR and the second at
+3,546. The table measures each change in isolation. All four retain
+82 branches in the first entry and 92 in the second.
+
+| Additional pass | Sites or plans, first / second | AIR line change, first / second | Cold builds / warm hits |
+|---|---:|---:|---:|
+| Coordinate clamps | 40 / 40 | −40 / −40 | 60 / 60 |
+| Capped mip dimensions | 8 / 8 | −22 / −22 | 60 / 60 |
+| Read-only buffer bounds | 16 / 17 | +13 / +12 | 63 / 63 |
+| Compact footprint record | 1 / 1 | −2 / −2 | 63 / 63 |
+
+The line count includes labels and formatting. Buffer bounds trade wide
+address calculations for size tests and, on some structured buffers,
+unsigned division. The compact plan stores the scale and the one-tap
+threshold in a single word, reducing the Metal struct from 24 to 16
+bytes. Neither change implies fewer device instructions.
+
+The cache columns come from separate physical indexed-draw test builds.
+Each build includes the preceding options in this table and has its own
+cache namespace. A fresh process consumed the populated cache with zero
+conversions. The deliberate empty-cache run had to fail. These counts
+cover the fixtures in that build and must not be added to game coverage.
+
+### Checking neighboring texels
+
+An experiment used a pixel-coordinate gather for a complete 2-by-2
+red-channel neighborhood at the base mip. The shader retained the
+original reads on the other paths. Each cell is the median GPU interval
+across four productive draws. All five color targets and depth matched
+the signed native control in every case.
+
+| Route | Shared builder | Builder plus capped mips | Builder plus base gather |
+|---|---:|---:|---:|
+| Forest | 8.402 ms | 8.730 ms | 7.608 ms |
+| Shore | 9.270 ms | 9.818 ms | 10.054 ms |
+
+The gather saved 0.794 ms in the forest and cost 0.784 ms on the
+shore in this replay. Keep it experimental. These comparisons do not
+establish a whole-frame improvement or a speedup over the converter.
+
 ### Reusing host descriptor work
 
 Two opt-in Cargo features on `d3d12-metal` affect CPU submission.

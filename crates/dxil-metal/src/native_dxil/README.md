@@ -448,6 +448,22 @@ still cost more on the GPU. See the
   row. A null root selects an indexed zero backing of at most 256
   bytes. No load widens. Dynamic, partial and out-of-budget rows
   retain the individual word checks.
+* `experimental-coordinate-clamps` omits a clamp only when the
+  coordinate and bound trace to the same scalar extent. Dimensions
+  from a different query cannot supply the proof. The zero-extent
+  case and unsigned wraparound are part of the analysis.
+* `experimental-capped-mips` uses the dimensions from a checked
+  level-zero query when the requested mip is capped by that query's
+  own level count. Null views still have zero dimensions. An arbitrary
+  level keeps the full bounds test.
+* `experimental-srv-bounds` checks raw bytes, constant fields or
+  complete records against the immutable view's 32-bit byte length.
+  The GPU address stays full width. Short records and unaligned final
+  words must retain the original per-access result.
+* `experimental-compact-footprints` packs two bounded scale fields
+  in an existing shared gradient plan. The reserved zero value uses
+  the complete filter. This pass preserves the one-tap threshold,
+  explicit bias, per-view extent and mip checks.
 
 `experimental-fragment-visibility` also needs runtime support. A
 separate compute function validates a bounded set of possible texture
