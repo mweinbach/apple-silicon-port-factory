@@ -66,6 +66,25 @@ kernel and an alternate entry for the first fragment. That alternate
 has the same entry branch count as the corresponding ordinary entry
 in these runs. The second fragment has no alternate in this set.
 
+The following profiles extend the square-view experiment. They leave
+the ordinary fragment in the same library. With the late discard
+checks enabled, the second fragment can have a separate checked entry.
+Inspect the ordinary entry, checked entry and dispatch kernel individually.
+
+| Profile | Translator features | Added work or proof relative to the previous row |
+|---|---:|---|
+| `checked-single-lines` | 62 | Start with `checked-squares` and verify the sampler for independent gradients |
+| `checked-cutouts` | 63 | Preserve a single late discard before the final outputs |
+| `checked-loops` | 64 | Validate bounded read-only loops before postponing fault votes |
+| `checked-loop-blends` | 66 | Add `loop-defaults` and `line-blends` |
+| `checked-loop-bounds` | 67 | Add `normal-bounds` |
+
+The binding tests use the first three profiles. The last two describe
+the explicit pass selections for the original draw study. A build of
+`checked-loops` does not establish the cache identity or timings of
+`checked-loop-blends`. A comparison build that instruments lane choices
+must also remain separate from a timing build.
+
 The two 61-feature profiles test different assumptions. `checked-views`
 accepts rectangular views and enables `loop-defaults`. `checked-squares`
 specializes two-tap gradients for square power-of-two views and omits

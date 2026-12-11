@@ -37,6 +37,12 @@ _LATCH = _CHECKED + " prepared-pages prepared-reads latch-copies"
 _SIZES = _LATCH + " mip-extrema prepared-sizes prepared-isotropic"
 _SQUARES = _SIZES + " prepared-squares"
 _BLEND_SQUARES = _SQUARES + " loop-defaults line-blends"
+# The mesh fixtures isolate checked control flow from the optional
+# loop initialization and arithmetic choices used in the draw replays.
+_SINGLE = _SQUARES + " prepared-single-lines"
+_CUTOUTS = _SINGLE + " prepared-cutouts"
+_LOOPS = _CUTOUTS + " prepared-loops"
+_LOOP_BLENDS = _LOOPS + " loop-defaults line-blends"
 _MESH_FEATURE = "experimental-prepared-gradients"
 PROFILES = {
     "shared-guards": _GUARDS,
@@ -51,6 +57,11 @@ PROFILES = {
     "checked-squares": _SQUARES,
     "checked-square-blends": _BLEND_SQUARES,
     "checked-bounds": _BLEND_SQUARES + " normal-bounds",
+    "checked-single-lines": _SINGLE,
+    "checked-cutouts": _CUTOUTS,
+    "checked-loops": _LOOPS,
+    "checked-loop-blends": _LOOP_BLENDS,
+    "checked-loop-bounds": _LOOP_BLENDS + " normal-bounds",
 }
 CRATE = Path(__file__).resolve().parents[2] / "crates/dxil-metal"
 

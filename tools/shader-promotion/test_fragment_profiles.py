@@ -66,6 +66,27 @@ class FragmentProfiles(unittest.TestCase):
         self.assertEqual(blends, views | squares | {"experimental-line-blends"})
         self.assertEqual(selected("bounds", 64), blends | {"experimental-normal-bounds"})
 
+    def test_checked_loop_fixture_and_replay_have_distinct_inputs(self):
+        def checked(suffix):
+            return set(profiles.required("checked-" + suffix, profiles.CRATE, True))
+
+        base = checked("squares")
+        extra = set()
+        for name in ("single-lines", "cutouts", "loops"):
+            extra.add("experimental-prepared-" + name)
+            self.assertEqual(checked(name), base | extra)
+        fixture = checked("loops")
+        replay = checked("loop-blends")
+        self.assertEqual(replay, checked("square-blends") | extra)
+        self.assertEqual(replay - fixture, {
+            "experimental-loop-defaults", "experimental-line-blends"})
+        self.assertEqual(checked("loop-bounds"), replay | {"experimental-normal-bounds"})
+        for need, built in ((fixture, replay), (replay, fixture),
+                            (checked("bounds"), fixture),
+                            (replay, checked("loop-bounds"))):
+            with self.assertRaisesRegex(ValueError, "feature mismatch"):
+                profiles.check_features(need, ["metal", *built])
+
     def test_mesh_feature_is_independent_of_compiler_features(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder).resolve()
