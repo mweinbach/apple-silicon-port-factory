@@ -466,6 +466,19 @@ fn compile(
         emit::source_with_gradients(&ir, &plan, function_name, ordered_routing)?;
     if let Some(kernel) = visibility {
         msl.push_str(&kernel);
+    } else if passes.prepared_gradients
+        && stage == ShaderStage::Fragment
+        && !ordered_routing
+        && !opts.geometry_tessellation_emulation
+    {
+        indexed::draw::prepared::emit(
+            &mut msl,
+            &ir,
+            &mut plan,
+            function_name,
+            &fragment_gradients,
+            &mut optimizations,
+        )?;
     }
     Ok(Translation {
         msl,

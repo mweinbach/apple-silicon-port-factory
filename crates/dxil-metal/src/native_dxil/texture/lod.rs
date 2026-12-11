@@ -533,6 +533,11 @@ pub(super) fn emit(
     op: Operation,
     minimum: Option<String>,
 ) -> Result<()> {
+    let prefix = if plan.prepared_gradients {
+        "pf_ready"
+    } else {
+        "pf"
+    };
     if let Some(id) = i.result.filter(|id| plan.shared_gradients.contains(id)) {
         let Operation::Gradient { dx, dy } = op else {
             return Err(invalid("missing explicit gradients for shared sample"));
@@ -551,13 +556,13 @@ pub(super) fn emit(
             }
             writeln!(
                 output,
-                "      v{id} = pf_planned(t, {sampler}, {spatial}, {dx}, {dy}, pf_line{first});"
+                "      v{id} = {prefix}_planned(t, {sampler}, {spatial}, {dx}, {dy}, pf_line{first});"
             )
             .unwrap();
         } else {
             writeln!(
                 output,
-                "      v{id} = pf_grad_plane(t, {sampler}, {spatial}, {dx}, {dy});"
+                "      v{id} = {prefix}_grad_plane(t, {sampler}, {spatial}, {dx}, {dy});"
             )
             .unwrap();
         }
@@ -577,7 +582,7 @@ pub(super) fn emit(
         let sampler = plan.sample_guards.arguments(plan, i, false)?;
         writeln!(
             output,
-            "      v{id} = pf_shared_level(t, {sampler}, {spatial}, {lod});"
+            "      v{id} = {prefix}_shared_level(t, {sampler}, {spatial}, {lod});"
         )
         .unwrap();
         return Ok(());

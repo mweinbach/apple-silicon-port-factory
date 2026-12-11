@@ -1,0 +1,203 @@
+//! Optional entry pair for one indirect draw against immutable, read-only
+//! descriptor publications. The ordinary fragment remains the default export.
+//! No depth prediction. The alternate still performs the fragment's original
+//! checked lookups, including null handling, diagnostics and late tests.
+use super::{visibility, Plan, Shader, ShaderStage};
+use crate::native_dxil::{invalid, FragmentGradient, Optimization, Result};
+use crate::{CompiledShader, ShaderProducer};
+
+/// A private result of one dispatch. The two group counts can be consumed
+/// as indirect mesh arguments only after the compute writes are visible.
+/// Bind a fresh record to buffer 3. Buffer 2 is the draw's unchanged
+/// shadow root and buffer 4 is its original three-word indirect grid.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Route {
+    pub selected: [u32; 3],
+    pub reason: u32,
+    pub ordinary: [u32; 3],
+    pub version: u32,
+}
+
+/// A valid record routes a nonempty grid to precisely one draw. A decline
+/// is a request for the ordinary shader, never a guest descriptor fault.
+pub const VERSION: u32 = 0x4654_0001;
+pub const ORDINARY_OFFSET: usize = std::mem::offset_of!(Route, ordinary);
+const _: () = assert!(size_of::<Route>() == 32 && ORDINARY_OFFSET == 16);
+
+impl Route {
+    /// Check a completed record against the input consumed by the dispatch.
+    pub fn selection(&self, grid: [u32; 3]) -> Option<bool> {
+        if self.version != VERSION || self.reason > 18 || (self.reason == 9) != grid.contains(&0) {
+            return None;
+        }
+        let selected = self.reason == 0;
+        let (active, inactive) = if selected {
+            (self.selected, self.ordinary)
+        } else {
+            (self.ordinary, self.selected)
+        };
+        (inactive == [0; 3] && active == grid).then_some(selected)
+    }
+}
+
+/// Never resolve the alternate without the kernel from the same library.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Entries {
+    pub check: String,
+    pub fragment: String,
+}
+
+fn names(entry: &str) -> Entries {
+    Entries {
+        check: format!("{entry}_pf_filters_v1"),
+        fragment: format!("{entry}_pf_filtered_v1"),
+    }
+}
+
+/// Inspect the exported stages before preparing either companion PSO.
+/// Consumers must retain the ordinary PSO and order the two indirect grids
+/// after the check, with the same resources throughout all three commands.
+pub fn companion(shader: &CompiledShader) -> std::result::Result<Option<Entries>, crate::Error> {
+    if !cfg!(feature = "experimental-prepared-gradients")
+        || shader.producer != ShaderProducer::NativeDxil
+        || shader.stage != ShaderStage::Fragment
+    {
+        return Ok(None);
+    }
+    let Some(crate::native::NativeBindings::Dxil(rows)) = &shader.native_bindings else {
+        return Ok(None);
+    };
+    if !rows
+        .iter()
+        .any(|r| r.guarded_texture && r.indexed_draw == Some(ShaderStage::Fragment))
+    {
+        return Ok(None);
+    }
+    let names = names(&shader.function_name);
+    let exports = crate::formats::metal_exports(&shader.metallib)?;
+    if !exports.contains_key(&names.check) && !exports.contains_key(&names.fragment) {
+        return Ok(None);
+    }
+    if exports.get(&names.check) != Some(&2)
+        || exports.get(&names.fragment) != Some(&1)
+        || exports.get(&shader.function_name) != Some(&1)
+        || shader.function_name != shader.reflection.function_name
+        || !matches!(&shader.reflection.info, crate::StageInfo::LinkedFragment { outputs, discards: false }
+            if !outputs.coverage && outputs.depth == crate::FragmentDepth::None)
+        || rows.iter().any(visibility::incompatible)
+        || !rows.iter().any(|r| r.guarded_texture && r.sampled)
+    {
+        return Err(crate::Error::InvalidInput(
+            "inconsistent prepared fragment entries".into(),
+        ));
+    }
+    Ok(Some(names))
+}
+
+pub(in crate::native_dxil) fn emit(
+    s: &mut String,
+    ir: &Shader,
+    plan: &mut Plan,
+    entry: &str,
+    gradients: &[FragmentGradient],
+    changes: &mut Vec<Optimization>,
+) -> Result<()> {
+    let Some(filters) = plan.sample_guards.filters(ir, plan) else {
+        return Ok(());
+    };
+    let Some(domain) = visibility::checked_domain(ir, plan) else {
+        return Ok(());
+    };
+    let graphics = ir
+        .graphics
+        .as_ref()
+        .ok_or_else(|| invalid("missing prepared fragment interface"))?;
+    let entries = names(entry);
+    let sites = domain.sites;
+    emit_check(s, domain, &entries.check, &filters.checks);
+    // The regular stage, helpers and linked ABI are already complete. Give
+    // the new stage its own local types and the very same verified graph.
+    s.push_str("\nnamespace pf_filtered {\n");
+    s.push_str(&filters.helpers);
+    plan.prepared_gradients = true;
+    let emitted = graphics.emit(s, ir, plan, &entries.fragment, false);
+    plan.prepared_gradients = false;
+    if emitted? != gradients {
+        return Err(invalid("prepared fragment changed quad operations"));
+    }
+    s.push_str("} // namespace pf_filtered\n");
+    changes.push(Optimization {
+        pass: "prepared_gradients",
+        block: 0,
+        instruction: None,
+        value: None,
+        reason: format!("check {sites} texture selectors before choosing a short gradient filter"),
+    });
+    Ok(())
+}
+
+fn emit_check(s: &mut String, domain: visibility::Domain, name: &str, checks: &str) {
+    use std::fmt::Write;
+    let visibility::Domain {
+        offset,
+        base,
+        width,
+        instructions,
+        ..
+    } = domain;
+    let tag = super::TAG;
+    let marker = super::super::MARKER;
+    let dir = super::slot(ShaderStage::Fragment, true);
+    writeln!(
+        s,
+        r#"
+static uint pf_check_filters(constant uint* shadow) {{
+    ulong tag = *reinterpret_cast<constant ulong*>(shadow + {offset});
+    if ((tag & 7ul) != {tag}ul || tag == {tag}ul) return 1u;
+    constant auto* d = reinterpret_cast<constant PFIndexedDispatch*>(tag - {tag}ul) + {dir};
+    constant uint* root = d->original;
+    if (d->marker != {marker}ul || d->pages == nullptr || d->views == nullptr ||
+        d->report == nullptr || root == nullptr) return 2u;
+    using View = PFTexture<texture2d<float, access::sample>>;
+    if (!is_null_texture(reinterpret_cast<constant View*>(d->views)->tex)) return 10u;
+    uint tested = 0u, iterations = 0u, high = 0u;
+    auto visit = [&](uint reg, uint lower, uint count) -> uint {{
+        if (++tested > 16384u) return 3u;
+        if (reg - lower >= count || reg - {base}u >= {width}u) return 4u;
+        uint slot;
+        bool empty;
+        if (!pf_indexed_slot(d, reg - {base}u, slot, empty)) return 5u;
+        if (empty) return 0u;
+        if (slot - 1u >= {width}u) return 11u;
+        constant auto& t = *reinterpret_cast<constant View*>(d->views + 3ul * ulong(slot));
+        if (uint(t.meta >> 32) != 0u || is_null_texture(t.tex)) return 12u;
+        uint levels = t.tex.get_num_mip_levels();
+        if (levels == 0u || levels > 16u) return 13u;
+        high = max(high, levels);
+        return 0u;
+    }};
+{instructions}
+    if (!high) return 14u;
+    float last = float(high - 1u);
+{checks}
+    return 0u;
+}}
+[[host_name("{name}")]]
+kernel void pf_route_filters(constant uint* shadow [[buffer(2)]],
+                             device uint* route [[buffer(3)]],
+                             const device uint* grid [[buffer(4)]],
+                             uint3 tid [[thread_position_in_grid]]) {{
+    if (any(tid != uint3(0u))) return;
+    uint3 groups(grid[0], grid[1], grid[2]);
+    uint reason = any(groups == uint3(0u)) ? 9u : pf_check_filters(shadow);
+    for (uint i = 0u; i < 3u; ++i) {{
+        route[i] = reason ? 0u : groups[i];
+        route[i + 4u] = reason ? groups[i] : 0u;
+    }}
+    route[3] = reason;
+    route[7] = {VERSION}u;
+}}"#
+    )
+    .unwrap();
+}

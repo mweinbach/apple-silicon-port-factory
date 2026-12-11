@@ -10,6 +10,7 @@ use std::fmt::Write;
 
 mod levels;
 mod pages;
+pub mod prepared;
 mod vertex;
 pub mod visibility;
 

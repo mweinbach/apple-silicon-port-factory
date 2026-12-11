@@ -14,6 +14,7 @@ mod convergence;
 mod gather;
 mod images;
 mod numeric;
+mod prepared;
 
 mod atomics;
 mod defined;

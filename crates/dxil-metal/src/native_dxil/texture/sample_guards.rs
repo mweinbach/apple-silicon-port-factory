@@ -8,6 +8,8 @@ use std::{
     fmt::Write,
 };
 
+mod prepared;
+
 #[derive(Default)]
 pub(in crate::native_dxil) struct SampleGuards {
     pub(super) gradient_table: Option<u32>,

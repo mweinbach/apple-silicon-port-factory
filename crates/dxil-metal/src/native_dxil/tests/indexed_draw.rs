@@ -12,6 +12,7 @@ mod loop_defaults;
 mod mip_pairs;
 mod null_regions;
 mod packed_taps;
+pub(super) mod prepared;
 mod shared_outputs;
 mod srv_bounds;
 mod visibility;

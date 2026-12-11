@@ -1,0 +1,261 @@
+use super::*;
+use crate::native_dxil::indexed::draw::prepared;
+
+const FILTERS: &[u8] = include_bytes!("../../fixtures/indexed_draw.filters.dxil");
+
+fn dual_sampler_layout() -> std::sync::Arc<RootSignature> {
+    root(vec![
+        Param::Descriptor(
+            RootDescriptorKind::Cbv,
+            RootDescriptor {
+                shader_register: 0,
+                register_space: 0,
+                flags: 0,
+            },
+        ),
+        Param::DescriptorTable(vec![range(Class::Srv, 0, 1, 0)]),
+        Param::DescriptorTable(vec![DescriptorRange {
+            register_space: 1,
+            ..range(Class::Srv, 0, 65, 1)
+        }]),
+        Param::DescriptorTable(vec![range(Class::Sampler, 0, 2, 0)]),
+    ])
+}
+
+fn options() -> CompileOptions {
+    let mut targets = [None; 8];
+    targets[0] = Some(crate::FragmentTarget {
+        component: crate::FragmentComponent::Float,
+        mask: 15,
+        width: 4,
+    });
+    CompileOptions {
+        native_fragment: Some(targets.into()),
+        metal_function_name: Some("paint".into()),
+        ..CompileOptions::default()
+    }
+}
+
+fn passes() -> Passes {
+    Passes {
+        constant_cbv: true,
+        constant_srvs: true,
+        share_gradients: true,
+        share_filters: true,
+        share_levels: true,
+        shared_sample_guards: true,
+        primary_mip: true,
+        short_gradient_lines: true,
+        linear_mip_pairs: true,
+        shared_footprints: true,
+        shared_line_samples: true,
+        guarded_endpoints: true,
+        level_endpoints: false,
+        fragment_visibility: false,
+        prepared_gradients: true,
+        ..Passes::default()
+    }
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub(in crate::native_dxil::tests) fn linked() -> (std::sync::Arc<RootSignature>, Translation) {
+    let rs = dual_sampler_layout();
+    let opts = options();
+    let request = CompileRequest::new(FILTERS, Some(&rs), &opts);
+    let output = translate_with_passes(&request, passes()).unwrap();
+    (rs, output)
+}
+
+#[test]
+fn one_complete_grid_or_a_checked_decline() {
+    use prepared::{Route, VERSION};
+    let grid = [17, 2, 3];
+    let mut r = Route {
+        version: VERSION,
+        selected: grid,
+        ..Route::default()
+    };
+    assert_eq!(r.selection(grid), Some(true));
+    assert_eq!(r.selection([17, 1, 3]), None);
+    r.ordinary = grid;
+    assert_eq!(r.selection(grid), None);
+    r.reason = 3;
+    assert_eq!(r.selection(grid), None);
+    r.selected = [0; 3];
+    assert_eq!(r.selection(grid), Some(false));
+    r.ordinary = [17, 0, 3];
+    assert_eq!(r.selection(r.ordinary), None);
+    r.reason = 9;
+    assert_eq!(r.selection(r.ordinary), Some(false));
+    r.reason = u32::MAX;
+    r.ordinary = grid;
+    assert_eq!(r.selection(grid), None);
+    r.reason = 1;
+    r.version ^= 1;
+    assert_eq!(r.selection(r.ordinary), None);
+    assert_eq!(Route::default().selection([0; 3]), None);
+    r = Route {
+        version: VERSION,
+        ..Route::default()
+    };
+    assert_eq!(r.selection([0; 3]), None);
+}
+
+#[test]
+fn preparing_a_filter_keeps_the_original_and_all_its_selection_checks() {
+    let rs = dual_sampler_layout();
+    let opts = options();
+    let req = CompileRequest::new(FILTERS, Some(&rs), &opts);
+    let off = |p| Passes {
+        prepared_gradients: false,
+        ..p
+    };
+    for line_blends in [false, true] {
+        let p = Passes {
+            line_blends,
+            ..passes()
+        };
+        let mut candidate = translate_with_passes(&req, p).unwrap();
+        let control = translate_with_passes(&req, off(p)).unwrap();
+        let addition = candidate.msl.strip_prefix(&control.msl).unwrap();
+        let (check, selected) = addition.split_once("namespace pf_filtered {").unwrap();
+        assert!(check.contains("[[host_name(\"paint_pf_filters_v1\")]]"));
+        assert!(check.contains("if (uint error = visit("));
+        assert!(check.contains("if (!pf_indexed_slot("));
+        assert!(check.contains("if (empty) return 0u;"));
+        assert!(check.contains("uint(t.meta >> 32) != 0u"));
+        assert_eq!(check.matches("pf_last_lod(word, last)").count(), 2);
+        assert!(check.contains("mode != 0xa1u"));
+        assert!(check.contains("mode != 0xb2u"));
+        assert!(check.contains("if (bias > 0.0f)"));
+        assert!(check.contains("as_type<float>(0x40000000u) + bias >= last"));
+        assert!(!check.contains("pf_indexed_fault("));
+        assert!(selected.contains("[[host_name(\"paint_pf_filtered_v1\")]]"));
+        assert_eq!(selected.matches(" = pf_ready_shared_level(").count(), 4);
+        assert_eq!(selected.matches(" = pf_ready_grad_plane(").count(), 1);
+        assert_eq!(selected.matches(" = pf_ready_planned(").count(), 3);
+        assert_eq!(selected.matches("if (is_null_texture(t.tex))").count(), 3);
+        assert_eq!(selected.contains("return pf_between("), line_blends);
+        assert!(selected.contains(": pf_footprint(0xb2000000u"));
+        assert!(!selected.contains("pf_grad_other("));
+        assert!(!selected.contains("pf_other_level("));
+        assert!(!addition.contains("early_fragment_tests"));
+        assert!(!addition.contains("pf_hidden_quad("));
+        let entry = control
+            .msl
+            .split_once("fragment PFOutput pf_fragment_main(")
+            .unwrap()
+            .1;
+        for op in [
+            "pf_indexed_fault(",
+            "discard_fragment()",
+            "quad_any(",
+            "pf_failed = ",
+        ] {
+            assert_eq!(
+                selected.matches(op).count(),
+                entry.matches(op).count(),
+                "{op}"
+            );
+        }
+        assert_eq!(
+            candidate.optimizations.pop().unwrap().pass,
+            "prepared_gradients"
+        );
+        candidate.msl.truncate(control.msl.len());
+        assert_eq!(candidate, control);
+    }
+    for flags in [
+        Passes {
+            constant_cbv: false,
+            ..passes()
+        },
+        Passes {
+            constant_srvs: false,
+            ..passes()
+        },
+        Passes {
+            shared_sample_guards: false,
+            ..passes()
+        },
+        Passes {
+            guarded_endpoints: false,
+            ..passes()
+        },
+        Passes {
+            shared_line_samples: false,
+            ..passes()
+        },
+        Passes {
+            linear_mip_pairs: false,
+            ..passes()
+        },
+        Passes {
+            level_endpoints: true,
+            ..passes()
+        },
+        Passes {
+            fragment_visibility: true,
+            ..passes()
+        },
+    ] {
+        assert_eq!(
+            translate_with_passes(&req, flags).unwrap(),
+            translate_with_passes(&req, off(flags)).unwrap()
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires offline Metal toolchains for macOS and iPhoneOS"]
+fn offline_prepared_entries_share_the_checked_library() {
+    use crate::spirv_metal::{MetalTarget, MetalToolchain};
+    let rs = dual_sampler_layout();
+    let opts = options();
+    let req = CompileRequest::new(FILTERS, Some(&rs), &opts);
+    let output = translate_with_passes(&req, passes()).unwrap();
+    for target in [
+        MetalTarget::macos(26, 0),
+        MetalTarget::macos(27, 0),
+        MetalTarget::ios(26, 0),
+    ] {
+        let tools = MetalToolchain::discover(target).unwrap();
+        let bytes = tools.compile(&output.msl).unwrap();
+        let exports = crate::formats::metal_exports(&bytes).unwrap();
+        assert_eq!(exports.len(), 3);
+        assert_eq!(exports.get("paint"), Some(&1));
+        assert_eq!(exports.get("paint_pf_filtered_v1"), Some(&1));
+        assert_eq!(exports.get("paint_pf_filters_v1"), Some(&2));
+        let mut shader = crate::CompiledShader {
+            producer: crate::ShaderProducer::NativeDxil,
+            native_bindings: Some(crate::native::NativeBindings::Dxil(output.access.clone())),
+            metallib: bytes,
+            function_name: output.reflection.function_name.clone(),
+            stage: ShaderStage::Fragment,
+            reflection: output.reflection.clone(),
+            key: 1,
+        };
+        let companion = prepared::companion;
+        if cfg!(feature = "experimental-prepared-gradients") {
+            let names = companion(&shader).unwrap().unwrap();
+            assert_eq!(names.check, "paint_pf_filters_v1");
+            assert_eq!(names.fragment, "paint_pf_filtered_v1");
+            shader.reflection.function_name.push('_');
+            assert!(companion(&shader).is_err());
+            shader.reflection = output.reflection.clone();
+            let Some(crate::native::NativeBindings::Dxil(rows)) = &mut shader.native_bindings
+            else {
+                unreachable!()
+            };
+            rows[0].write = true;
+            assert!(companion(&shader).is_err());
+            shader.native_bindings =
+                Some(crate::native::NativeBindings::Dxil(output.access.clone()));
+            shader.metallib.truncate(32);
+            assert!(companion(&shader).is_err());
+        } else {
+            assert_eq!(companion(&shader).unwrap(), None);
+        }
+    }
+}

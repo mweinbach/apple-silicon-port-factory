@@ -1,0 +1,165 @@
+//! Prepay only checks that are identical for every invocation of a draw.
+//! Collect requirements from the verified calls, never from a capture.
+use super::{header, table_slot, Kind, Plan, SampleGuards, Shader};
+use crate::native_dxil::optimize;
+use std::{collections::BTreeMap, fmt::Write};
+
+pub(in crate::native_dxil) struct Filters {
+    pub checks: String,
+    pub helpers: String,
+}
+
+#[derive(Default)]
+struct Requirements {
+    isotropic: bool,
+    line: bool,
+    first: bool,
+    upper: Option<u32>,
+}
+
+impl Requirements {
+    // Compare every sampler to the largest mip interval visited by the
+    // domain. A single-level view, or a smaller interval, is safe too.
+    fn emit(&self, s: &mut String, table: u32, slot: u32) -> Option<()> {
+        let reject = match (self.isotropic, self.line) {
+            (true, false) => "mode != 0xa1u",
+            (false, true) => "mode != 0xb2u",
+            (false, false) => "(mode != 0xa1u && mode != 0xb2u)",
+            (true, true) => return None,
+        };
+        writeln!(s, "    {{
+        constant auto* samplers = reinterpret_cast<constant PFTable<PFSampler>*>(root + {table})->slots;
+        if (samplers == nullptr) return 15u;
+        ulong meta = samplers[{slot}u].meta;
+        uint word = uint(meta >> 32), mode = word >> 24;
+        float bias = as_type<float>(uint(meta));
+        if ({reject} || !isfinite(bias) || (word & 4095u) != 0u ||
+            pf_last_lod(word, last) != last) return 16u;").ok()?;
+        if self.first {
+            s.push_str("        if (bias > 0.0f) return 17u;\n");
+        }
+        if let Some(bits) = self.upper {
+            writeln!(
+                s,
+                "        if (!(as_type<float>(0x{bits:08x}u) + bias >= last)) return 18u;"
+            )
+            .ok()?;
+        }
+        s.push_str("    }\n");
+        Some(())
+    }
+}
+
+impl SampleGuards {
+    pub(in crate::native_dxil) fn filters(&self, ir: &Shader, plan: &Plan) -> Option<Filters> {
+        if !self.linear_mip_pairs
+            || !self.shared_line_samples
+            || plan.fragment_visibility
+            || plan.prepared_gradients
+            || (!plan.shared_levels.is_empty() && !self.guarded_endpoints)
+            || plan
+                .access
+                .iter()
+                .any(|r| r.guarded_texture && !matches!(r.kind, Kind::Texture2d { component: 9 }))
+        {
+            return None;
+        }
+        let mut slots = BTreeMap::<_, Requirements>::new();
+        let mut seen = 0;
+        for i in ir.blocks.iter().flat_map(|b| &b.code) {
+            let Some(id) = i.result else { continue };
+            let gradient = plan.shared_gradients.contains(&id);
+            if !gradient && !plan.shared_levels.contains(&id) {
+                continue;
+            }
+            // A fixed texture used by the same helper is outside the
+            // selector walk. Likewise, never infer a sampler from a
+            // dynamic table index, an excluded binding or another call.
+            let texture = &plan.access[*plan.handles.get(i.args.first()?)?];
+            if !texture.guarded_texture || !self.contains(i) {
+                return None;
+            }
+            let req = slots.entry(table_slot(plan, i)?).or_default();
+            if gradient {
+                if self.footprints.contains_key(&id) {
+                    req.line = true;
+                } else {
+                    req.isotropic = true;
+                }
+            } else {
+                match optimize::bits(&ir.values, *i.args.get(9)?)? {
+                    0 => req.first = true,
+                    // For one bias and positive normal levels, it
+                    // suffices to check the smallest requested level.
+                    v @ 0x0080_0000..=0x7f7f_ffff => {
+                        req.upper = Some(req.upper.map_or(v, |old| old.min(v)))
+                    }
+                    _ => return None,
+                }
+            }
+            seen += 1;
+        }
+        if seen != plan.shared_gradients.len() + plan.shared_levels.len()
+            || slots.is_empty()
+            || slots.len() > 32
+        {
+            return None;
+        }
+        let mut checks = String::new();
+        for ((table, slot), req) in slots {
+            req.emit(&mut checks, table, slot)?;
+        }
+        let mut helpers = String::new();
+        let params = "float2 pf_dx, float2 pf_dy";
+        header(
+            &mut helpers,
+            "pf_ready_grad_plane",
+            self.gradient_table,
+            params,
+        );
+        helpers.push_str(
+            "  float last = float(t.tex.get_num_mip_levels() - 1u);
+  float2 size = float2(t.tex.get_width(), t.tex.get_height());
+  float lod = pf_isotropic_lod(pf_dx * size, pf_dy * size) + as_type<float>(uint(smp.meta));
+  float l = min(last, pf_max(0.0f, pf_min(last, lod)));
+  float base = floor(l);
+  auto at = [&](float m) { return t.tex.sample(smp.state, pf_pos, level(m), int2(0)); };
+  float4 a = at(base);
+  if (l == base) return a;\n",
+        );
+        helpers.push_str(if self.line_blends {
+            "  return pf_between(a, at(base + 1.0f), l - base);\n}\n"
+        } else {
+            "  return pf_weighted(a, at(base + 1.0f), l - base);\n}\n"
+        });
+        header(
+            &mut helpers,
+            "pf_ready_planned",
+            self.gradient_table,
+            "float2 pf_dx, float2 pf_dy, PFPlanePlan line",
+        );
+        helpers.push_str(
+            "  uint2 size = uint2(t.tex.get_width(), t.tex.get_height());
+  float last = float(t.tex.get_num_mip_levels() - 1u);
+  auto fp = pf_matches_plan(line, 0xb2000000u, size)
+      ? pf_rescale(line, size.x)
+      : pf_footprint(0xb2000000u, float2(size), pf_dx, pf_dy);
+  return pf_short_apply(t, smp, as_type<float>(uint(smp.meta)), pf_pos, fp, last);
+}\n",
+        );
+        if !plan.shared_levels.is_empty() {
+            header(
+                &mut helpers,
+                "pf_ready_shared_level",
+                self.level_table,
+                "float pf_level",
+            );
+            helpers.push_str(
+                "  float m = pf_level == 0.0f ? 0.0f : float(t.tex.get_num_mip_levels() - 1u);
+  return t.tex.sample(smp.state, pf_pos, level(m), int2(0));
+}\n",
+            );
+        }
+        Some(Filters { checks, helpers })
+    }
+}

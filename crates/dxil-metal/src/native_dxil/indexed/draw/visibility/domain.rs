@@ -15,7 +15,7 @@ use std::{
 /// the binding of every handle. Only reconstruct the closed subset below.
 /// Evaluating more selectors than a particular pixel visits is intentional.
 /// An unproved selector disables the entire pass.
-pub(super) struct Domain {
+pub(in crate::native_dxil::indexed::draw) struct Domain {
     pub instructions: String,
     pub offset: u32,
     pub base: u32,

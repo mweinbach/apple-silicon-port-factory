@@ -78,7 +78,7 @@ pub fn companion(shader: &CompiledShader) -> Result<Option<String>, crate::Error
     Ok(Some(entry))
 }
 
-fn incompatible(r: &super::ResourceAccess) -> bool {
+pub(super) fn incompatible(r: &super::ResourceAccess) -> bool {
     r.write
         || r.atomic
         || r.globally_coherent
@@ -128,12 +128,11 @@ fn independent(ir: &Shader, i: &Inst) -> bool {
     }
 }
 
-pub(in crate::native_dxil) fn derive(
-    ir: &Shader,
-    plan: &Plan,
-    entry: &str,
-    changes: &mut Vec<Optimization>,
-) -> Option<String> {
+pub(super) use domain::Domain;
+
+// Both companions need the same conservative selector proof. A filter
+// check neither snapshots depth nor authorizes culling a single lane.
+pub(super) fn checked_domain(ir: &Shader, plan: &Plan) -> Option<Domain> {
     if !ir.graphics.as_ref()?.can_cull_quads()
         || plan.access.iter().any(incompatible)
         || !ir
@@ -144,7 +143,16 @@ pub(in crate::native_dxil) fn derive(
     {
         return None;
     }
-    let d = domain::derive(ir, plan)?;
+    domain::derive(ir, plan)
+}
+
+pub(in crate::native_dxil) fn derive(
+    ir: &Shader,
+    plan: &Plan,
+    entry: &str,
+    changes: &mut Vec<Optimization>,
+) -> Option<String> {
+    let d = checked_domain(ir, plan)?;
     let domain::Domain {
         offset,
         base,
