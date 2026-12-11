@@ -495,6 +495,50 @@ repetition. The gap persisted when rejection was disabled. Neither
 changing depth state nor adopting the faster shader on the basis of
 these times would satisfy the output requirement.
 
+### Testing a retry after late depth rejection
+
+A separate experiment kept the original late D32 equality test. It
+first checked the reachable descriptors and copied the depth image.
+If every covered lane of a quad predicted rejection, the fragment
+returned a marker in the five existing scratch colors. A reduction
+looked for the marker in the first color after the hardware depth
+test. A surviving marker or incomplete scan triggered another
+indirect draw with the complete shader. The original draw arguments
+were never changed.
+
+The following intervals include validation, the depth copy, the scan
+and the retry where applicable. They exclude setting up the scratch
+attachments and copying the final images to the CPU. Each column is
+the median across four productive draws per route. Only the signed
+control has two repeats per draw. The shared builder is the 82-branch
+entry without prediction.
+
+| Route | Signed control | Shared builder | Guarded prediction | Unequal depth bits | Forced error and retry | Missing tile and retry |
+|---|---:|---:|---:|---:|---:|---:|
+| Forest | 55.031 ms | 8.784 ms | 3.153 ms | 2.643 ms | 11.230 ms | 10.571 ms |
+| Shore | 58.364 ms | 10.688 ms | 1.839 ms | 2.186 ms | 11.185 ms | 11.115 ms |
+
+The guarded prediction required a difference greater than both 64
+representable steps and `2^-18` in the interior of the depth range.
+Neither prediction needed a retry on these draws. All listed results
+matched the original native bytes on all five colors and depth.
+A deliberately wrong prediction **without recovery** changed all
+five colors at 175,258 pixel locations across the forest draws and
+86,433 across the shore draws. Depth stayed exact. The same fault
+with recovery caused all eight draws to repeat and restored every
+attachment. Omitting a tile also forced all eight repeats. The
+negative arm remains a failed comparison in each capture.
+
+Adding a sixth color for the marker had already changed the original
+color outputs, even with the guarded prediction. That design was
+rejected. A marker in an existing target can collide with an ordinary
+color, which must conservatively trigger a retry. The
+[standalone mesh test](../tools/shader-promotion/mesh-retry/README.md)
+also shows why this requires complete, opaque, repeatable writes.
+A retry cannot undo a speculative write if the original shader
+discards that pixel. The observed margin, marker scheme and retry
+remain diagnostic. They have no default deployment approval.
+
 ## Correctness and deployment
 
 A faster result needs an independent check. In a signed-bias mip test
