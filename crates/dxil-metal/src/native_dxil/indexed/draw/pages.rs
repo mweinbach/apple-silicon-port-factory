@@ -1,4 +1,4 @@
-//! Share an immutable directory page, never the result of a per-slot check.
+//! Reuse immutable directory pages and prove each admitted slot.
 use super::{emit, Plan, ResourceAccess, Shader, ShaderStage};
 use crate::native_dxil::{
     cfg, indexed, invalid,
@@ -8,6 +8,7 @@ use crate::native_dxil::{
 use std::{collections::BTreeMap, fmt::Write};
 
 mod groups;
+mod ranges;
 mod sparse;
 pub(super) use sparse::Sparse;
 
@@ -168,14 +169,8 @@ impl PageRuns {
             exit[block] = owner;
         }
         if passes.group_page_slots {
-            out.groups = groups::Groups::derive(
-                ir,
-                plan,
-                &out.sites,
-                range.register,
-                passes.early_page_rank,
-                changes,
-            );
+            out.groups =
+                groups::Groups::derive(ir, plan, &out.sites, range.register, passes, changes);
         }
         out
     }
@@ -188,8 +183,24 @@ impl PageRuns {
         !self.groups.steps.is_empty()
     }
 
+    pub(super) fn range_rows(&self) -> impl Iterator<Item = usize> + '_ {
+        self.groups.runs.values().map(|r| r.row)
+    }
+
+    fn live_run(&self, id: Id) -> Option<ranges::Member> {
+        self.prepared?;
+        self.groups.runs.get(&id).copied()
+    }
+
     pub(super) fn declare(&self, s: &mut String) {
         self.groups.declare(s);
+        if self.prepared.is_some() {
+            for (&id, run) in &self.groups.runs {
+                if id == run.leader {
+                    writeln!(s, "  uint pf_run{id};").unwrap();
+                }
+            }
+        }
         for (&id, site) in &self.sites {
             if id == site.owner {
                 writeln!(s, "  PFIndexedPage pf_page{id};").unwrap();
@@ -292,8 +303,12 @@ impl PageRuns {
     }
 
     fn assign(&self, s: &mut String, site: Site, id: Id, v: u32, pending: bool) {
-        let allowed = if pending { "missing == 0u" } else { "true" };
-        self.rank(s, site, v, Some(allowed));
+        if let Some(run) = self.live_run(id) {
+            run.assign(s, site, pending);
+        } else {
+            let allowed = if pending { "missing == 0u" } else { "true" };
+            self.rank(s, site, v, Some(allowed));
+        }
         // Only the chosen pointer is formed. The page itself was selected
         // with an in-range address. A failed group leaves the cursor at
         // the table base and returns before any texture can be read.
@@ -344,6 +359,7 @@ impl PageRuns {
                 .ok_or_else(|| invalid("page group outside fragment stage"))?;
             writeln!(s, "    bool fits = (v{v} - {}u) < {count}u;", a.register).unwrap();
             self.select_page(s, id, site, v);
+            let run = self.live_run(id);
             groups::mask(
                 s,
                 site.owner,
@@ -351,11 +367,15 @@ impl PageRuns {
                 *remainder,
                 order,
                 self.prefix_origin.is_some(),
+                run.is_some(),
             );
+            if let Some(group) = run {
+                group.start(s, site.owner, *base, self.prefix_origin.is_some());
+            }
             if early {
                 self.assign(s, site, id, v, true);
             }
-            groups::reject(s, *base, order, g.rejected_pixel());
+            groups::reject(s, *base, order, run, g.rejected_pixel());
         }
         if !early {
             self.assign(s, site, id, v, false);

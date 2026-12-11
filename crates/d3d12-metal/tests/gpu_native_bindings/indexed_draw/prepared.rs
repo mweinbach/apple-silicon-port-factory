@@ -115,6 +115,7 @@ enum Case {
     Cutout,
     Loops,
     Neighbors,
+    Runs,
 }
 
 fn exercise(q: &Queue, case: Case) {
@@ -126,7 +127,10 @@ fn exercise(q: &Queue, case: Case) {
     );
     const CUTOUT: &[u8] =
         include_bytes!("../../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.cutout.dxil");
-    let shader = match case {
+    let shader: &[u8] = match case {
+        Case::Runs => include_bytes!(
+            "../../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.checked_run.dxil"
+        ),
         Case::Neighbors => include_bytes!(
             "../../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.checked_neighbors.dxil"
         ),
@@ -143,7 +147,7 @@ fn exercise(q: &Queue, case: Case) {
     let gradients = flags.prepared_gradients && !flags.fragment_visibility;
     let library = match case {
         Case::Filters => paired_library(),
-        Case::Sizes | Case::Loops | Case::Neighbors => gradients,
+        Case::Sizes | Case::Loops | Case::Neighbors | Case::Runs => gradients,
         Case::Mixed => gradients && flags.prepared_single_lines,
         // A shader with discard cannot have a visibility kernel.
         Case::Cutout => {
@@ -211,7 +215,10 @@ fn exercise(q: &Queue, case: Case) {
             list.dispatch_mesh(1, 1, 1).unwrap();
         }
         let args = [GUARD, grid.unwrap_or(0), 1, 1, GUARD];
-        let failure = expected.is_none().then_some("texture SRV t33");
+        let failure = expected.is_none().then_some(match case {
+            Case::Runs => "texture SRV t36",
+            _ => "texture SRV t33",
+        });
         let words = [job, 0, params[0], params[1]];
         f.submit_with(q, f.end(list), jobs, failure, || {
             write(&cb, &words);
@@ -248,6 +255,51 @@ fn exercise(q: &Queue, case: Case) {
     };
     let yes = [1, 1, 0];
     let no = [1, 0, 1];
+    if case == Case::Runs {
+        let dense = flags.prepared_ranges
+            && flags.prepared_pages
+            && flags.share_texture_base
+            && flags.predicated_pages
+            && flags.share_pages
+            && flags.group_page_slots;
+        // Two different pages with distinct preceding rows. Slots zero
+        // through five have complementary mip values in the two groups.
+        let views = [0, 1, 0, 1, 1, 0];
+        f.write(TILE + 7, Some(&tiles), mip(1));
+        for (k, &view) in views.iter().enumerate() {
+            f.write(TILE + 24 + k, Some(&tiles), mip(view));
+            f.write(TILE + 56 + k, Some(&tiles), mip(1 - view));
+        }
+        let both = Some([[144., 144., 48., 48.]; 4]);
+        // The color sums use suffix order 4,2 and 1,5 plus 3 and 0.
+        // Removing a single view identifies changes in the packed rank.
+        let without = [
+            [144., 144., 48., 40.],
+            [144., 104., 48., 48.],
+            [128., 144., 48., 48.],
+            [144., 144., 8., 48.],
+            [104., 144., 48., 48.],
+            [144., 128., 48., 48.],
+        ];
+        for (grid, outcome) in [(None, [0; 3]), (Some(1), yes)] {
+            run(2, [3, 7], grid, 2, both, outcome);
+            for (k, &view) in views.iter().enumerate() {
+                f.write(TILE + 24 + k, None, mip(0));
+                let result = if dense && k > 0 && grid.is_some() {
+                    no
+                } else {
+                    outcome
+                };
+                run(2, [3, 7], grid, 2, Some([without[k]; 4]), result);
+                f.write(TILE + 24 + k, Some(&tiles), mip(view));
+            }
+        }
+        // Several holes including t33. The first request is t36.
+        f.write(TILE + 32, None, mip(0));
+        run(1, [4, 7], Some(1), 2, None, no);
+        run(2, [3, 7], Some(1), 2, both, yes);
+        return;
+    }
     if case == Case::Neighbors {
         f.write(TILE + 30, Some(&tiles), mip(0));
         f.write(TILE + 62, Some(&tiles), mip(1));
@@ -512,6 +564,14 @@ fn physical_sizes() {
 fn physical_mixed() {
     let q = Queue::new(ListType::Direct, "checked one-off gradient").unwrap();
     exercise(&q, Case::Mixed);
+    converters::assert_no_converters();
+}
+
+#[test]
+#[ignore = "requires a physical Metal 4 GPU"]
+fn physical_runs() {
+    let q = Queue::new(ListType::Direct, "checked consecutive texture records").unwrap();
+    exercise(&q, Case::Runs);
     converters::assert_no_converters();
 }
 

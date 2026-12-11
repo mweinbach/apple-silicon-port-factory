@@ -155,6 +155,8 @@ pub struct Passes {
     pub prepared_loops: bool,
     /// Check live mip regions before combining the view and directory predicates.
     pub prepared_regions: bool,
+    /// Derive consecutive record addresses from one checked live page rank.
+    pub prepared_ranges: bool,
     /// Share directory masks across aligned texture selections in one lane.
     pub share_pages: bool,
     /// Compute the aligned rank prefix once and address page bits by literal suffix.
@@ -290,6 +292,7 @@ impl Passes {
         prepared_cutouts: false,
         prepared_loops: false,
         prepared_regions: false,
+        prepared_ranges: false,
         share_pages: false,
         page_prefixes: false,
         group_page_slots: false,
@@ -397,6 +400,7 @@ impl Default for Passes {
             prepared_cutouts: cfg!(feature = "experimental-prepared-cutouts"),
             prepared_loops: cfg!(feature = "experimental-prepared-loops"),
             prepared_regions: cfg!(feature = "experimental-prepared-regions"),
+            prepared_ranges: cfg!(feature = "experimental-prepared-ranges"),
             share_pages: cfg!(feature = "experimental-shared-pages"),
             page_prefixes: cfg!(feature = "experimental-page-prefixes"),
             group_page_slots: cfg!(feature = "experimental-page-groups"),

@@ -132,7 +132,13 @@ pub(in crate::native_dxil) fn emit(
     } else {
         Default::default()
     };
-    let required = regions.values().map(|&(_, row)| row).collect();
+    // The walk must visit every member. A written null in any live
+    // run selects the ordinary grid, even if a lane might skip it.
+    let required = regions
+        .values()
+        .map(|&(_, row)| row)
+        .chain(plan.page_runs.range_rows())
+        .collect();
     let Some(mut domain) =
         visibility::checked_domain(ir, plan, passes.prepared_reads, discard, &required)
     else {
@@ -236,13 +242,25 @@ pub(in crate::native_dxil) fn emit(
         &entries.check,
         &filters.checks,
         filters.squares,
-        !regions.is_empty(),
+        !required.is_empty(),
     );
     // The regular stage, helpers and linked ABI are already complete. Give
     // the new stage its own local types and the very same verified graph.
     s.push_str("\nnamespace pf_filtered {\n");
     if let Some(pages) = pages {
         pages.helpers(s);
+        let members = plan.page_runs.range_rows().count();
+        if members != 0 {
+            changes.push(Optimization {
+                pass: "prepared_ranges",
+                block: 0,
+                instruction: None,
+                value: None,
+                reason: format!(
+                    "share the first live rank across {members} consecutive page requests"
+                ),
+            });
+        }
         changes.push(Optimization {
             pass: "prepared_pages",
             block: 0,

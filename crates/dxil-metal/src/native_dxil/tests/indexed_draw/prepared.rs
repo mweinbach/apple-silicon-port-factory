@@ -62,6 +62,7 @@ fn passes() -> Passes {
         prepared_cutouts: false,
         prepared_loops: false,
         prepared_regions: false,
+        prepared_ranges: false,
         ..Passes::default()
     }
 }
@@ -81,6 +82,7 @@ pub(in crate::native_dxil::tests) fn linked() -> (std::sync::Arc<RootSignature>,
         prepared_cutouts: cfg!(feature = "experimental-prepared-cutouts"),
         prepared_loops: cfg!(feature = "experimental-prepared-loops"),
         prepared_regions: cfg!(feature = "experimental-prepared-regions"),
+        prepared_ranges: cfg!(feature = "experimental-prepared-ranges"),
         ..passes()
     };
     let output = translate_with_passes(&request, flags).unwrap();
@@ -91,6 +93,7 @@ const MIXED: &[u8] = include_bytes!("../../fixtures/indexed_draw.mixed_lines.dxi
 
 mod cutout;
 mod loops;
+mod ranges;
 mod regions;
 
 #[test]

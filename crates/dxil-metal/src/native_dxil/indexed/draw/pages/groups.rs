@@ -1,6 +1,6 @@
 //! Validate a short run of unconditional, read-only page accesses at its
 //! first use. Keep the per-slot rank, written null and sample at each site.
-use super::{Aligned, Id, Inst, Op, Optimization, Plan, Shader, Site};
+use super::{ranges, Aligned, Id, Inst, Op, Optimization, Passes, Plan, Shader, Site};
 use crate::native_dxil::ResourceKind as Kind;
 use crate::native_dxil::{
     ir::{FLOAT, UINT},
@@ -124,6 +124,7 @@ pub(super) enum Step {
 pub(super) struct Groups {
     pub(super) steps: BTreeMap<Id, Step>,
     pub(super) early_rank: bool,
+    pub(super) runs: BTreeMap<Id, ranges::Member>,
     saved: BTreeSet<Id>,
 }
 
@@ -152,11 +153,11 @@ impl Groups {
         plan: &Plan,
         pages: &BTreeMap<Id, Site>,
         origin: u32,
-        early_rank: bool,
+        passes: Passes,
         changes: &mut Vec<Optimization>,
     ) -> Self {
         let mut groups = Self {
-            early_rank,
+            early_rank: passes.early_page_rank,
             ..Self::default()
         };
         if pages.is_empty() {
@@ -168,6 +169,7 @@ impl Groups {
         ) else {
             return groups;
         };
+        let ranges = passes.prepared_ranges && passes.prepared_pages && passes.prepared_gradients;
         let scan = Schedule {
             ir,
             plan,
@@ -205,7 +207,7 @@ impl Groups {
                         break;
                     }
                 }
-                groups.record(batch, &mut last, changes);
+                groups.record(batch, &mut last, ranges, changes);
                 start = end + 1;
             }
             exit[block] = last;
@@ -217,6 +219,7 @@ impl Groups {
         &mut self,
         mut batch: Vec<Request<'_>>,
         last: &mut Option<Previous>,
+        ranges: bool,
         changes: &mut Vec<Optimization>,
     ) {
         let owner = batch[0].key.owner;
@@ -249,7 +252,21 @@ impl Groups {
                 "select a safe first record while testing page membership",
             ));
         }
-        let order = batch.iter().map(|v| v.suffix).collect();
+        let order = batch.iter().map(|v| v.suffix).collect::<Vec<_>>();
+        if ranges {
+            if let Some(low) = ranges::consecutive(&order) {
+                for q in &batch {
+                    self.runs.insert(
+                        q.id,
+                        ranges::Member {
+                            leader: first.id,
+                            low,
+                            row: q.row,
+                        },
+                    );
+                }
+            }
+        }
         self.steps.insert(
             first.id,
             Step::Check {
@@ -297,16 +314,17 @@ pub(super) fn mask(
     remainder: u32,
     order: &[u32],
     normalized: bool,
+    live: bool,
 ) {
     let mask = order.iter().fold(0u32, |mask, k| mask | (1u32 << k));
+    // A live run rejects a missing or unexpectedly null member
+    // before any sample. The ordinary path admits written nulls.
+    let op = if live { "& ~" } else { "| " };
+    let bits = format!("pf_page{page}.mask {op}pf_page{page}.nulls");
     if normalized {
-        writeln!(
-            s,
-            "    uint available = pf_page{page}.mask | pf_page{page}.nulls;"
-        )
-        .unwrap();
+        writeln!(s, "    uint available = {bits};").unwrap();
     } else {
-        writeln!(s, "    uint available = ((pf_page{page}.mask | pf_page{page}.nulls) >> (((v{base} | {remainder}u) - pf_texture_base) & 31u)) << {remainder}u;").unwrap();
+        writeln!(s, "    uint available = (({bits}) >> (((v{base} | {remainder}u) - pf_texture_base) & 31u)) << {remainder}u;").unwrap();
     }
     writeln!(
         s,
@@ -315,15 +333,24 @@ pub(super) fn mask(
     .unwrap();
 }
 
-pub(super) fn reject(s: &mut String, base: Id, order: &[u32], reject: &str) {
-    s.push_str("    if (missing != 0u) {\n      uint suffix = 0u;\n");
-    for &k in order.iter().rev() {
-        writeln!(
-            s,
-            "      suffix = select(suffix, {k}u, (missing & {}u) != 0u);",
-            1u32 << k
-        )
-        .unwrap();
+pub(super) fn reject(
+    s: &mut String,
+    base: Id,
+    order: &[u32],
+    run: Option<ranges::Member>,
+    reject: &str,
+) {
+    s.push_str("    if (missing != 0u) {\n");
+    if !run.is_some_and(|r| ranges::fault_suffix(s, order, r.low)) {
+        s.push_str("      uint suffix = 0u;\n");
+        for &k in order.iter().rev() {
+            writeln!(
+                s,
+                "      suffix = select(suffix, {k}u, (missing & {}u) != 0u);",
+                1u32 << k
+            )
+            .unwrap();
+        }
     }
     writeln!(
         s,
