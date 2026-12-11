@@ -133,6 +133,8 @@ pub struct Passes {
     pub prepared_gradients: bool,
     /// Use the sparse publication proved by the companion check.
     pub prepared_pages: bool,
+    /// Check static read-only buffer addresses during the bounded selector walk.
+    pub prepared_reads: bool,
     /// Share directory masks across aligned texture selections in one lane.
     pub share_pages: bool,
     /// Compute the aligned rank prefix once and address page bits by literal suffix.
@@ -255,6 +257,7 @@ impl Passes {
         fragment_visibility: false,
         prepared_gradients: false,
         prepared_pages: false,
+        prepared_reads: false,
         share_pages: false,
         page_prefixes: false,
         group_page_slots: false,
@@ -350,6 +353,7 @@ impl Default for Passes {
             fragment_visibility: cfg!(feature = "experimental-fragment-visibility"),
             prepared_gradients: cfg!(feature = "experimental-prepared-gradients"),
             prepared_pages: cfg!(feature = "experimental-prepared-pages"),
+            prepared_reads: cfg!(feature = "experimental-prepared-reads"),
             share_pages: cfg!(feature = "experimental-shared-pages"),
             page_prefixes: cfg!(feature = "experimental-page-prefixes"),
             group_page_slots: cfg!(feature = "experimental-page-groups"),

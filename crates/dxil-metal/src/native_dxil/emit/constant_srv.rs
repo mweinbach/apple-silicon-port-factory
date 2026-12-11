@@ -117,7 +117,7 @@ static_assert(sizeof(PFReadBuffer) == sizeof(PFBuffer), \"read buffer ABI\");
     }
 }
 
-pub(super) fn bind(s: &mut String, plan: &Plan, r: &ResourceAccess) -> Result<()> {
+pub(super) fn bind(s: &mut String, plan: &Plan, r: &ResourceAccess, prepared: bool) -> Result<()> {
     if !eligible(plan, r) {
         return Err(invalid("constant SRV changed after verification"));
     }
@@ -125,9 +125,11 @@ pub(super) fn bind(s: &mut String, plan: &Plan, r: &ResourceAccess) -> Result<()
     writeln!(
         s,
         "    constant PFReadBuffer& slot = {slot};
-    constant uint* p = slot.data;
-    ulong size = uint(slot.meta);"
+    constant uint* p = slot.data;"
     )
     .unwrap();
+    if !prepared {
+        s.push_str("    ulong size = uint(slot.meta);\n");
+    }
     Ok(())
 }

@@ -149,12 +149,24 @@ impl RecordReads {
         let r = &plan.access[plan.handles[&handle]];
         writeln!(s, "  {{ // {} structured record", first.loc).unwrap();
         let constant = plan.constant_srvs.contains(id);
+        let prepared = plan.prepared_reads.contains(&id);
+        if prepared && (!plan.prepared_gradients || !constant) {
+            return Err(invalid("prepared record escaped its checked fragment"));
+        }
         if constant {
-            super::constant_srv::bind(s, plan, r)?;
+            super::constant_srv::bind(s, plan, r, prepared)?;
         } else {
             bound_buffer(s, plan, r)?;
         }
-        if let Some(bounds) = plan.constant_srvs.bounds(id) {
+        if prepared {
+            writeln!(
+                s,
+                "    constant uint* record = p + ulong({}) * {}ul;",
+                value(ir, index)?,
+                stride / 4
+            )
+            .unwrap();
+        } else if let Some(bounds) = plan.constant_srvs.bounds(id) {
             bounds.record(s, &value(ir, index)?, stride)?;
         } else {
             writeln!(

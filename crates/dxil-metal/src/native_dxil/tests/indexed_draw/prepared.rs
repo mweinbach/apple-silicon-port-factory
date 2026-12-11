@@ -54,6 +54,7 @@ fn passes() -> Passes {
         fragment_visibility: false,
         prepared_gradients: true,
         prepared_pages: false,
+        prepared_reads: false,
         ..Passes::default()
     }
 }
@@ -65,6 +66,7 @@ pub(in crate::native_dxil::tests) fn linked() -> (std::sync::Arc<RootSignature>,
     let request = CompileRequest::new(FILTERS, Some(&rs), &opts);
     let flags = Passes {
         prepared_pages: cfg!(feature = "experimental-prepared-pages"),
+        prepared_reads: cfg!(feature = "experimental-prepared-reads"),
         ..passes()
     };
     let output = translate_with_passes(&request, flags).unwrap();
@@ -132,6 +134,60 @@ fn sparse_records_only_change_the_checked_fragment() {
         assert_eq!(
             translate_with_passes(&req, off(sparse)).unwrap(),
             translate_with_passes(&req, off(ordinary)).unwrap()
+        );
+    }
+}
+
+#[test]
+fn prepared_reads_preserve_the_ordinary_entry_and_access_contract() {
+    let rs = dual_sampler_layout();
+    let opts = options();
+    let req = CompileRequest::new(FILTERS, Some(&rs), &opts);
+    for compact in [false, true] {
+        let p = Passes {
+            srv_bounds: compact,
+            ..passes()
+        };
+        let guarded = translate_with_passes(&req, p).unwrap();
+        let prepare = Passes {
+            prepared_reads: true,
+            ..p
+        };
+        let checked = translate_with_passes(&req, prepare).unwrap();
+        assert_eq!(checked.access, guarded.access);
+        assert_eq!(checked.fragment_gradients, guarded.fragment_gradients);
+        let (ordinary, rest) = checked
+            .msl
+            .split_once("static uint pf_check_filters(")
+            .unwrap();
+        assert_eq!(
+            ordinary,
+            guarded
+                .msl
+                .split_once("static uint pf_check_filters(")
+                .unwrap()
+                .0
+        );
+        let (proof, selected) = rest.split_once("namespace pf_filtered {").unwrap();
+        assert!(checked
+            .optimizations
+            .iter()
+            .any(|x| x.pass == "prepared_reads"));
+        assert!(proof.contains("->data == nullptr) return 8u;"));
+        assert!(proof.contains("->slots == nullptr) return 8u;"));
+        let loop_at = proof.find("for (uint counter").unwrap();
+        let range = proof.find("span.data == nullptr").unwrap();
+        assert!(range > loop_at && proof[range..].contains("* 1ul + 4ul > uint(span.meta)"));
+        assert!(proof.contains("pf_const_load("));
+        assert!(selected.contains("p[(base >> 2) + 0ul]"));
+        assert!(!selected.contains("pf_const_load("));
+        let off = |p| Passes {
+            prepared_gradients: false,
+            ..p
+        };
+        assert_eq!(
+            translate_with_passes(&req, off(prepare)).unwrap(),
+            translate_with_passes(&req, off(p)).unwrap()
         );
     }
 }

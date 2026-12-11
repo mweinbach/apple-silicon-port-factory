@@ -55,16 +55,21 @@ fn checked_filter_grids() {
     let positive = state(2, 0., 31., 0.25);
     let slots = [linear.1, pair.1];
     let grid = [7, 1, 2];
-    let dispatch = |jobs: &[u32],
-                    views: [Slot; 2],
-                    states: [Slot; 2],
-                    groups: [u32; 3],
-                    tag: u64,
-                    marker: u64,
-                    expected: u32| {
+    let probe = |view_bytes: Option<u64>,
+                 root_present: bool,
+                 jobs: &[u32],
+                 views: [Slot; 2],
+                 states: [Slot; 2],
+                 groups: [u32; 3],
+                 tag: u64,
+                 marker: u64,
+                 expected: u32| {
         let cbv = g.buffer(&bytes(&[jobs.len() as u32, 0, 0, 0]));
         let offsets = g.buffer(&bytes(jobs));
-        let table = g.table(&[Slot::buffer(offsets.gpuAddress(), offsets.length() as u64)]);
+        let table = g.table(&[Slot::buffer(
+            offsets.gpuAddress(),
+            view_bytes.unwrap_or(offsets.length() as u64),
+        )]);
         let samplers = g.table(&states);
         let records = g.table(&views);
         // Live slot 1 and explicit null 2. Register 64 occupies the
@@ -72,7 +77,7 @@ fn checked_filter_grids() {
         let pages = g.buffer(&bytes(&[2, 1, 4, 0, 0, 0, 0, 0, 1]));
         let status = g.buffer(&[0; 8]);
         let mut image = layout.new_argument_buffer();
-        image.set_root_descriptor(layout, 0, cbv.gpuAddress());
+        image.set_root_descriptor(layout, 0, if root_present { cbv.gpuAddress() } else { 0 });
         image.set_descriptor_table(layout, 1, table.gpuAddress());
         image.set_descriptor_table(layout, 2, records.gpuAddress());
         image.set_descriptor_table(layout, 3, samplers.gpuAddress());
@@ -137,6 +142,50 @@ fn checked_filter_grids() {
     };
     let views = [Slot::NULL, view];
     let live = &[1, 2, 64];
+    if cfg!(feature = "experimental-prepared-reads") {
+        // All three words exist in the allocation. The descriptor hides
+        // the last byte. The last iteration is where the proof must decline.
+        for size in [0, 3, 4, 7, 8, 11] {
+            probe(
+                Some(size),
+                true,
+                live,
+                views,
+                slots,
+                grid,
+                draw::TAG,
+                indexed::MARKER,
+                8,
+            );
+        }
+        probe(
+            Some(12),
+            true,
+            live,
+            views,
+            slots,
+            grid,
+            draw::TAG,
+            indexed::MARKER,
+            0,
+        );
+        probe(
+            None,
+            false,
+            live,
+            views,
+            slots,
+            grid,
+            draw::TAG,
+            indexed::MARKER,
+            8,
+        );
+    }
+    let dispatch = |jobs: &[u32], views, states, groups, tag, marker, expected| {
+        probe(
+            None, true, jobs, views, states, groups, tag, marker, expected,
+        );
+    };
     for (jobs, reason) in [
         (&live[..], 0),
         (&[1, 1, 1], 0),

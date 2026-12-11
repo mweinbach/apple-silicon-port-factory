@@ -132,7 +132,7 @@ pub(super) use domain::Domain;
 
 // Both companions need the same conservative selector proof. A filter
 // check neither snapshots depth nor authorizes culling a single lane.
-pub(super) fn checked_domain(ir: &Shader, plan: &Plan) -> Option<Domain> {
+pub(super) fn checked_domain(ir: &Shader, plan: &Plan, prepare_reads: bool) -> Option<Domain> {
     if !ir.graphics.as_ref()?.can_cull_quads()
         || plan.access.iter().any(incompatible)
         || !ir
@@ -143,7 +143,7 @@ pub(super) fn checked_domain(ir: &Shader, plan: &Plan) -> Option<Domain> {
     {
         return None;
     }
-    domain::derive(ir, plan)
+    domain::derive(ir, plan, prepare_reads)
 }
 
 pub(in crate::native_dxil) fn derive(
@@ -152,13 +152,14 @@ pub(in crate::native_dxil) fn derive(
     entry: &str,
     changes: &mut Vec<Optimization>,
 ) -> Option<String> {
-    let d = checked_domain(ir, plan)?;
+    let d = checked_domain(ir, plan, false)?;
     let domain::Domain {
         offset,
         base,
         width,
         sites,
         instructions,
+        ..
     } = d;
     let name = name(entry);
     let root_tag = super::TAG;

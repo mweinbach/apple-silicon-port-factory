@@ -11,6 +11,8 @@ use std::{
     fmt::Write,
 };
 
+mod reads;
+
 /// The verifier has already checked types, SSA dominance and
 /// the binding of every handle. Only reconstruct the closed subset below.
 /// Evaluating more selectors than a particular pixel visits is intentional.
@@ -21,6 +23,7 @@ pub(in crate::native_dxil::indexed::draw) struct Domain {
     pub base: u32,
     pub width: u32,
     pub sites: usize,
+    pub reads: BTreeSet<Id>,
 }
 
 type Node = usize;
@@ -390,6 +393,7 @@ impl<'a> Analysis<'a> {
 
 #[derive(Default)]
 struct Group {
+    checks: reads::Checks,
     sites: Vec<(Node, u32, u32)>,
     children: BTreeMap<(Id, Node), Group>,
 }
@@ -440,6 +444,7 @@ impl Emitter<'_> {
     }
 
     fn body(&mut self, group: &Group, mut scope: BTreeSet<Node>) -> Option<()> {
+        self.read_checks(&mut scope, &group.checks)?;
         for &(n, reg, count) in &group.sites {
             self.materialize(&mut scope, n, 64)?;
             writeln!(
@@ -464,7 +469,7 @@ if (++iterations > 4096u) return 7u;"
     }
 }
 
-pub(super) fn derive(ir: &Shader, plan: &Plan) -> Option<Domain> {
+pub(super) fn derive(ir: &Shader, plan: &Plan, prepare_reads: bool) -> Option<Domain> {
     let mut check = Analysis::new(ir, plan)?;
     let range = indexed::texture_range(&plan.access).ok()??;
     let Binding::Table { offset, .. } = range.binding else {
@@ -502,6 +507,11 @@ pub(super) fn derive(ir: &Shader, plan: &Plan) -> Option<Domain> {
     if count == 0 || group.children.is_empty() {
         return None;
     }
+    let reads = if prepare_reads {
+        check.check_reads(&mut group)
+    } else {
+        BTreeSet::new()
+    };
     let mut emitter = Emitter {
         nodes: &check.nodes,
         output: String::new(),
@@ -514,5 +524,6 @@ pub(super) fn derive(ir: &Shader, plan: &Plan) -> Option<Domain> {
         base,
         width,
         sites: count,
+        reads,
     })
 }

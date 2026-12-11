@@ -962,6 +962,10 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
             let constant_cbv = i.result.is_some_and(|id| plan.constant_cbv.contains(&id));
             let constant_srv = i.result.is_some_and(|id| plan.constant_srvs.contains(id));
             let row = i.result.and_then(|id| plan.constant_rows.base(id));
+            let prepared = i.result.is_some_and(|id| plan.prepared_reads.contains(&id));
+            if prepared && (!plan.prepared_gradients || !(constant_cbv || constant_srv)) {
+                return Err(invalid("prepared load escaped its checked fragment"));
+            }
             if constant_cbv {
                 let (Binding::Root { offset }, Kind::ConstantBuffer { bytes }) =
                     (r.binding, r.kind)
@@ -969,13 +973,15 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
                     return Err(invalid("constant CBV binding changed after verification"));
                 };
                 writeln!(s, "    constant uint* p = reinterpret_cast<constant PFConstantAddress*>(root + {})->data;", offset / 4).unwrap();
-                if row.is_some() {
+                if prepared && row.is_some() {
+                    s.push_str("    constant uint* words = p;\n");
+                } else if row.is_some() {
                     s.push_str("    constant uint* words = p != nullptr ? p : pf_zero_root;\n");
-                } else {
+                } else if !prepared {
                     writeln!(s, "    ulong size = {bytes}ul;").unwrap();
                 }
             } else if constant_srv {
-                constant_srv::bind(s, plan, r)?;
+                constant_srv::bind(s, plan, r, prepared)?;
             } else if r.guarded_raw {
                 s.push_str("    device uint* p = pf_selected.data;\n    ulong size = pf_selected.bytes;\n");
             } else {
@@ -990,7 +996,10 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
             } else {
                 "pf"
             };
-            let bounds = i.result.and_then(|id| plan.constant_srvs.bounds(id));
+            let bounds = i
+                .result
+                .filter(|_| !prepared)
+                .and_then(|id| plan.constant_srvs.bounds(id));
             if let Some(bounds) = bounds {
                 bounds.base(s, &v(1)?)?;
             } else if row.is_none() {
@@ -1013,6 +1022,8 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
                             };
                         let load = if let Some(start) = row {
                             format!("words[{}]", start + j)
+                        } else if prepared {
+                            format!("p[(base >> 2) + {j}ul]")
                         } else if let Some(bounds) = bounds {
                             bounds.load(j)?
                         } else {

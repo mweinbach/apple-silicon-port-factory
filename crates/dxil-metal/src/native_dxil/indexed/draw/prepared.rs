@@ -102,12 +102,13 @@ pub(in crate::native_dxil) fn emit(
     entry: &str,
     gradients: &[FragmentGradient],
     prepare_pages: bool,
+    prepare_reads: bool,
     changes: &mut Vec<Optimization>,
 ) -> Result<()> {
     let Some(filters) = plan.sample_guards.filters(ir, plan) else {
         return Ok(());
     };
-    let Some(domain) = visibility::checked_domain(ir, plan) else {
+    let Some(mut domain) = visibility::checked_domain(ir, plan, prepare_reads) else {
         return Ok(());
     };
     let graphics = ir
@@ -121,6 +122,19 @@ pub(in crate::native_dxil) fn emit(
     } else {
         None
     };
+    let reads = std::mem::take(&mut domain.reads);
+    if !reads.is_empty() {
+        changes.push(Optimization {
+            pass: "prepared_reads",
+            block: 0,
+            instruction: None,
+            value: None,
+            reason: format!(
+                "prove {} read-only buffer sites during selector enumeration",
+                reads.len()
+            ),
+        });
+    }
     emit_check(s, domain, &entries.check, &filters.checks);
     // The regular stage, helpers and linked ABI are already complete. Give
     // the new stage its own local types and the very same verified graph.
@@ -137,9 +151,11 @@ pub(in crate::native_dxil) fn emit(
     }
     s.push_str(&filters.helpers);
     plan.page_runs.prepared = pages;
+    plan.prepared_reads = reads;
     plan.prepared_gradients = true;
     let emitted = graphics.emit(s, ir, plan, &entries.fragment, false);
     plan.prepared_gradients = false;
+    plan.prepared_reads.clear();
     plan.page_runs.prepared = None;
     if emitted? != gradients {
         return Err(invalid("prepared fragment changed quad operations"));
