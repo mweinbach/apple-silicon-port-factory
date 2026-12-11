@@ -6,6 +6,7 @@ mod coordinate_clamps;
 mod entry_words;
 mod footprints;
 mod fractions;
+mod mip_extrema;
 mod inert_channels;
 mod linear_mips;
 mod loop_defaults;
@@ -2236,6 +2237,7 @@ fn offline_indexed_draw_libraries() {
             loop_defaults::FIXED,
             loop_defaults::VARY,
             fractions::FRACTIONS,
+            mip_extrema::MIP_EXTREMA,
             null_regions::PAIR,
             null_regions::LOOP,
             null_regions::NEXT,

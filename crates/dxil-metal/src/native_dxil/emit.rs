@@ -912,7 +912,7 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
             if let Some(&keep) = i.result.and_then(|id| plan.coordinate_clamps.get(&id)) {
                 v(keep)?
             } else if matches!(opcode, 35 | 36)
-                && i.result.is_some_and(|id| plan.normal_bounds.contains(&id))
+                && i.result.is_some_and(|id| plan.numeric_extrema.contains(&id))
             {
                 let op = if opcode == 35 { "fmax" } else { "fmin" };
                 format!("metal::{op}({}, {})", v(0)?, v(1)?)

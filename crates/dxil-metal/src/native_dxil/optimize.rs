@@ -109,6 +109,8 @@ pub struct Passes {
     pub coordinate_clamps: bool,
     /// Omit the exceptional-input guard for proven finite fractional parts.
     pub coordinate_fractions: bool,
+    /// Numeric extrema for bounded mip levels with no observable float use.
+    pub mip_extrema: bool,
     /// Read immutable fragment root constants through checked constant pointers.
     pub constant_cbv: bool,
     /// Retain repeated components of a static entry CBV load.
@@ -247,6 +249,7 @@ impl Passes {
         coordinate_casts: false,
         coordinate_clamps: false,
         coordinate_fractions: false,
+        mip_extrema: false,
         constant_cbv: false,
         entry_words: false,
         constant_rows: false,
@@ -344,6 +347,7 @@ impl Default for Passes {
             coordinate_casts: cfg!(feature = "experimental-coordinate-casts"),
             coordinate_clamps: cfg!(feature = "experimental-coordinate-clamps"),
             coordinate_fractions: cfg!(feature = "experimental-coordinate-fractions"),
+            mip_extrema: cfg!(feature = "experimental-mip-extrema"),
             constant_cbv: cfg!(feature = "experimental-constant-cbv"),
             entry_words: cfg!(feature = "experimental-entry-words"),
             constant_rows: cfg!(feature = "experimental-constant-rows"),
@@ -626,7 +630,7 @@ pub(super) fn run_with(
             if i.args.iter().any(|&arg| {
                 bits(&ir.values, arg).is_some_and(|word| identities::normal_bound(op, word))
             }) {
-                plan.normal_bounds.insert(id);
+                plan.numeric_extrema.insert(id);
                 changes.push(Optimization::inst(
                     "normal_bounds",
                     i,
