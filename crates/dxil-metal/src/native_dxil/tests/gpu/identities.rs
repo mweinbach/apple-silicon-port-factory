@@ -526,3 +526,102 @@ fn reversed_min_max_preserves_the_nan_result() {
         );
     }
 }
+
+#[test]
+#[ignore = "requires physical Metal 4 and the Metal compiler"]
+fn bounded_saturates_and_ramps() {
+    use super::super::identities::BOUNDED;
+    // A positive word strictly between 1/2 and 1 has a 23-bit numerator
+    // above 1/2. Reflect that integer within the interval before converting.
+    fn ramp(x: u32) -> u32 {
+        match x {
+            0..=0x3f00_0000 | 0x7f80_0001.. => 0x3f80_0000,
+            0x3f80_0000..=0x7f80_0000 => 0,
+            _ => {
+                let n = 0x3f80_0000 - x;
+                let bit = 31 - n.leading_zeros();
+                ((104 + bit) << 23) | ((n << (23 - bit)) & 0x007f_ffff)
+            }
+        }
+    }
+    fn clamp(x: u32) -> u32 {
+        if x > 0x7f80_0000 {
+            0
+        } else {
+            x.min(0x3f80_0000)
+        }
+    }
+    let g = Gpu::new();
+    let rs = super::super::waves::two_buffers(RootDescriptorKind::Srv);
+    let opts = CompileOptions::default();
+    let mut data = vec![];
+    let mut expected = vec![];
+    let words = [
+        0,
+        0x8000_0000,
+        0x0080_0000,
+        0x8080_0000,
+        0x3eff_ffff,
+        0x3f00_0000,
+        0x3f00_0001,
+        0x3f30_4321,
+        0x3f7f_ffff,
+        0x3f80_0000,
+        0x3f80_0001,
+        0x7f7f_ffff,
+        0x7f80_0000,
+        0xff80_0000,
+        0x7fa0_0001,
+        0xffc0_0123,
+    ];
+    for x in words {
+        for y in words {
+            for z in words {
+                data.extend([x, y, z, 0]);
+                let first = match x {
+                    0 | 0x7f80_0001.. => 0,
+                    0x3f00_0000.. => 0x3f80_0000,
+                    _ => x + 0x0080_0000,
+                };
+                expected.extend([first, ramp(x)]);
+                let reject = |w: &u32| (0x3f80_0000..=0x7f80_0000).contains(w);
+                expected.extend(if reject(&y) || reject(&z) {
+                    [0xcdcd_cdcd; 2]
+                } else {
+                    [clamp(y), clamp(z)]
+                });
+            }
+        }
+    }
+    let req = CompileRequest::new(BOUNDED, Some(&rs), &opts);
+    for (bounded_saturates, falling_ramps) in
+        [(false, false), (true, false), (false, true), (true, true)]
+    {
+        let tr = translate_with_passes(
+            &req,
+            Passes {
+                ordered_saturate: true,
+                native_saturate: false,
+                bounded_saturates,
+                falling_ramps,
+                ..Passes::default()
+            },
+        )
+        .unwrap();
+        let actual = super::waves::dispatch(
+            &g,
+            &g.native(&tr),
+            &rs,
+            &data,
+            data.len(),
+            [(data.len() / 4).try_into().unwrap(), 1, 1],
+        );
+        assert_eq!(actual.len(), expected.len());
+        for (word, (got, want)) in actual.iter().zip(&expected).enumerate() {
+            assert_eq!(
+                got, want,
+                "word {word} edge={bounded_saturates} ramp={falling_ramps}"
+            );
+        }
+    }
+}

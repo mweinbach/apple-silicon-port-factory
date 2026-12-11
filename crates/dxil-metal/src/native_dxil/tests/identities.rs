@@ -336,3 +336,51 @@ fn ordered_saturation_proves_the_bound_without_changing_binary_min_max() {
         }
     }
 }
+
+pub(super) const BOUNDED: &[u8] = include_bytes!("../fixtures/bounded_saturates.dxil");
+
+#[test]
+fn bounded_saturates_keep_the_ordered_zero_guard_and_validate_new_ssa() {
+    let rs = waves::two_buffers(RootDescriptorKind::Srv);
+    let opts = CompileOptions::default();
+    for base in [Passes::NONE, Passes::default()] {
+        let lower = |bounded_saturates, falling_ramps, ordered_saturate, native_saturate| {
+            translate_with_passes(
+                &CompileRequest::new(BOUNDED, Some(&rs), &opts),
+                Passes {
+                    bounded_saturates,
+                    falling_ramps,
+                    ordered_saturate,
+                    native_saturate,
+                    ..base
+                },
+            )
+            .unwrap()
+        };
+        for (ordered, native) in [(false, false), (false, true), (true, true)] {
+            assert_eq!(
+                lower(false, false, ordered, native),
+                lower(true, true, ordered, native)
+            );
+        }
+        for (edge, ramp) in [(false, false), (true, false), (false, true), (true, true)] {
+            let t = lower(edge, ramp, true, false);
+            let count = |name: &str| t.optimizations.iter().filter(|o| o.pass == name).count();
+            assert_eq!(count("bounded_saturates"), 2 * usize::from(edge));
+            assert_eq!(count("falling_ramps"), usize::from(ramp));
+            assert_eq!(
+                t.msl.matches(" = select(0.0f, min(1.0f, ").count(),
+                5 - 2 * usize::from(edge) - 2 * usize::from(ramp)
+            );
+            assert_eq!(
+                t.msl.matches(" = select(0.0f, v").count(),
+                2 * usize::from(edge)
+            );
+            assert_eq!(
+                t.msl.matches(" * as_type<float>(0x40000000u)").count(),
+                if ramp { 1 } else { 2 }
+            );
+            assert_eq!(t.msl.contains(" + as_type<float>(0xbf000000u)"), !ramp);
+        }
+    }
+}

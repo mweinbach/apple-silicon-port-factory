@@ -6,6 +6,7 @@ use crate::RootSignature;
 use std::collections::BTreeMap;
 
 mod adjacent_tests;
+mod bounded;
 mod coordinates;
 mod direct_phi_edges;
 mod guarded_roots;
@@ -25,6 +26,10 @@ pub struct Passes {
     pub native_saturate: bool,
     /// Use an ordered zero guard and one upper bound for precise saturation.
     pub ordered_saturate: bool,
+    /// Drop redundant upper bounds on the matching false branch.
+    pub bounded_saturates: bool,
+    /// Reuse a dominating scale in a falling saturated ramp.
+    pub falling_ramps: bool,
     /// Lower unordered inequalities as the complement of a single ordered test.
     pub complement_comparisons: bool,
     /// Widen finite legacy half operands in hardware on compute stages.
@@ -172,6 +177,8 @@ impl Passes {
         scalar_identities: false,
         native_saturate: false,
         ordered_saturate: false,
+        bounded_saturates: false,
+        falling_ramps: false,
         complement_comparisons: false,
         half_widen: false,
         prune_control_flow: false,
@@ -253,6 +260,8 @@ impl Default for Passes {
             scalar_identities: cfg!(feature = "experimental-scalar-identities"),
             native_saturate: cfg!(feature = "experimental-native-saturate"),
             ordered_saturate: cfg!(feature = "experimental-ordered-saturate"),
+            bounded_saturates: cfg!(feature = "experimental-bounded-saturates"),
+            falling_ramps: cfg!(feature = "experimental-falling-ramps"),
             complement_comparisons: cfg!(feature = "experimental-complement-comparisons"),
             half_widen: cfg!(feature = "experimental-half-widen"),
             prune_control_flow: true,
@@ -385,7 +394,7 @@ pub(super) fn run_with(
     let mut original: Vec<_> = (0..ir.blocks.len()).collect();
     // Bound work on chains of loop-carried phis. Stopping short of a fixed
     // point can leave work for Metal, without changing the result.
-    for _ in 0..4 {
+    for round in 0..4 {
         let start = changes.len();
         let mut checked = start;
         let mut validate = |name: &str, ir: &Shader, changes: &[Optimization]| -> Result<()> {
@@ -436,6 +445,11 @@ pub(super) fn run_with(
         if passes.common_expressions {
             rewrite(ir, Rewrite::CommonExpressions, &mut changes)?;
             validate("common_expressions", ir, &changes)?;
+        }
+        if round == 0 && passes.falling_ramps && passes.ordered_saturate && !passes.native_saturate
+        {
+            bounded::ramps(ir, &mut changes);
+            validate("falling_ramps", ir, &changes)?;
         }
         if passes.dead_values {
             live = Some(dead_values(ir, &mut changes));
@@ -523,6 +537,9 @@ pub(super) fn run_with(
                 changes.push(Optimization::inst(pass, i, reason));
             }
         }
+    }
+    if passes.bounded_saturates && plan.ordered_saturate {
+        bounded::upper_bounds(ir, plan, &mut changes)?;
     }
     if passes.half_widen && super::wave::is_compute(ir) {
         for i in ir.blocks.iter().flat_map(|b| &b.code) {
@@ -1697,6 +1714,8 @@ pub(super) fn select_lanes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod bounded_saturates;
 
     fn inst(id: usize, op: Op, args: &[Id]) -> Inst {
         Inst {

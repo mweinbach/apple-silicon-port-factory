@@ -854,7 +854,13 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
             // The operand is an SSA name or a literal. An unordered
             // comparison selects +0 independently of the min result.
             let x = v(0)?;
-            format!("select(0.0f, min(1.0f, {x}), {x} > 0.0f)")
+            if i.result
+                .is_some_and(|id| plan.bounded_saturates.contains(&id))
+            {
+                format!("select(0.0f, {x}, {x} > 0.0f)")
+            } else {
+                format!("select(0.0f, min(1.0f, {x}), {x} > 0.0f)")
+            }
         }
         Op::Dx { opcode: 22, .. }
             if i.result
