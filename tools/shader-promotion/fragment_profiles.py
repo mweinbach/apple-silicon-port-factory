@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Print a measured fragment feature set, or check a real Cargo build against it."""
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -25,10 +26,22 @@ footprint-edges fragment-joins guarded-endpoints guarded-roots joined-arithmetic
 linear-mip-pairs null-regions ordered-saturate outline-footprints packed-taps
 scalar-identities shared-footprints shared-pixel-outputs
 """
+# Each pair has an ordinary entry. Its alternate requires a GPU check in
+# the very same library. The runtime opt-in is a separate Cargo feature.
+_GRADIENTS = _BUILDER + """
+bounded-ellipse bounded-saturates capped-mips conditional-page-address
+constant-rows coordinate-clamps numeric-saturate shared-ellipse shared-line-samples
+"""
+_CHECKED = _GRADIENTS + " prepared-gradients"
+_MESH_FEATURE = "experimental-prepared-gradients"
 PROFILES = {
     "shared-guards": _GUARDS,
     "shared-builder": _BUILDER,
     "paired-mips": _BUILDER + " mip-pairs",
+    "short-lines": _GRADIENTS,
+    "short-blends": _GRADIENTS + " line-blends",
+    "checked-lines": _CHECKED,
+    "checked-blends": _CHECKED + " line-blends",
 }
 CRATE = Path(__file__).resolve().parents[2] / "crates/dxil-metal"
 
@@ -61,10 +74,39 @@ def check_features(wanted, built):
         raise ValueError(f"feature mismatch (missing {missing}, extra {extra})")
 
 
-def verify(profile, crate, transcript, executable):
+def check_mesh(crate, transcript, expected):
+    # Bind the runtime to the exact Cargo transcript already used for the
+    # compiler identity. A compiler-only build may contain all three Metal
+    # functions without ever creating the companion render pipelines.
+    data = transcript.read_bytes()
+    if hashlib.sha256(data).hexdigest() != expected:
+        raise ValueError("Cargo transcript changed during verification")
+    rows = (json.loads(line) for line in data.splitlines())
+    runtime = compiler_build.one(
+        (e for e in rows if e["reason"] == "compiler-artifact"
+         and e["target"]["name"] == "d3d12_metal" and e["target"]["kind"] == ["lib"]),
+        "d3d12-metal library")
+    source = crate.resolve().parent / "d3d12-metal/src/lib.rs"
+    if Path(runtime["target"]["src_path"]).resolve() != source:
+        raise ValueError("unexpected d3d12-metal checkout")
+    if runtime["features"] != [_MESH_FEATURE]:
+        raise ValueError("expected only the prepared mesh feature on d3d12-metal")
+    return runtime["features"]
+
+
+def required(profile, crate, mesh):
     wanted = features(profile, crate)
+    if mesh and _MESH_FEATURE not in wanted:
+        raise ValueError("mesh routing requires a prepared fragment profile")
+    return wanted
+
+
+def verify(profile, crate, transcript, executable, mesh=False):
+    wanted = required(profile, crate, mesh)
     result = compiler_build.verify(transcript, executable, crate)
     check_features(wanted, result["features"])
+    if mesh:
+        result["mesh_features"] = check_mesh(crate, transcript, result["cargo_sha256"])
     return dict(result, fragment_profile=profile)
 
 
@@ -75,12 +117,17 @@ def main():
                         help="trusted dxil-metal tree used for the build and identity check")
     parser.add_argument("--verify", nargs=2, metavar=("TRANSCRIPT", "EXECUTABLE"), type=Path,
                         help="check the full Cargo JSON log, active passes and program fingerprint")
+    parser.add_argument("--mesh", action="store_true",
+                        help="include and check the d3d12-metal indirect mesh routing feature")
     args = parser.parse_args()
     try:
         if args.verify is None:
-            print(",".join("dxil-metal/" + x for x in features(args.profile, args.crate)))
+            flags = ["dxil-metal/" + x for x in required(args.profile, args.crate, args.mesh)]
+            if args.mesh:
+                flags.append("d3d12-metal/" + _MESH_FEATURE)
+            print(",".join(flags))
         else:
-            print(json.dumps(verify(args.profile, args.crate, *args.verify), sort_keys=True))
+            print(json.dumps(verify(args.profile, args.crate, *args.verify, mesh=args.mesh), sort_keys=True))
     except (KeyError, OSError, TypeError, ValueError, subprocess.CalledProcessError) as error:
         parser.error(str(error))
 

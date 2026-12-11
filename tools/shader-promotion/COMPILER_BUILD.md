@@ -47,11 +47,19 @@ never enable the visibility shortcut or change Cargo defaults.
 | `shared-guards` | 22 | 152 | 163 |
 | `shared-builder` | 44 | 82 | 92 |
 | `paired-mips` | 45 | 80 | 90 |
+| `short-lines` | 53 | 82 | 92 |
+| `short-blends` | 54 | 82 | 92 |
+| `checked-lines` | 54 | 82 | 92 |
+| `checked-blends` | 55 | 82 | 92 |
 
 The two columns on the right count AIR branches in the
 [original linked fragments](../../docs/FRAGMENT_PERFORMANCE.md).
 They identify the measured configurations. Check the actual output again
-on a new compiler, toolchain or recipe.
+on a new compiler, toolchain or recipe. The counts above describe
+the ordinary entry only. The first fragment also has an alternate
+entry with 82 branches in both checked profiles. The second fragment
+has no alternate in these runs. Each checked profile also has a
+separate compute kernel on the first fragment.
 
 For an indexed-draw test build, use a new evidence directory and set
 `STUDY` to its absolute path. Stop if any step fails. Use the same
@@ -81,6 +89,33 @@ features, including implied dependencies. For example, an otherwise
 identical build with `experimental-fragment-visibility` fails this check.
 A broad test binary can explicitly select individual passes in a study.
 Its default pass set can still differ from the one being measured.
+
+For a checked profile that can route an indirect mesh draw, use
+`profile=checked-lines` or `profile=checked-blends` and include
+`--mesh` in **both** checker commands. The table counts compiler
+features. The extra runtime feature belongs to `d3d12-metal`.
+Only the compiler flags apply when building a standalone translator.
+A shader library can contain all three functions while a runtime
+built without the extra feature still launches only the ordinary one.
+
+```sh
+profile=checked-lines
+flags=$(python3 "$checker" "$profile" --mesh)
+# Use the indexed-draw cargo test and executable selection above.
+# Keep build.jsonl and the exact executable together in a new directory.
+python3 "$checker" "$profile" --mesh --verify "$STUDY/build.jsonl" "$STUDY/bindings" \
+  > "$STUDY/profile.json"
+```
+
+The mesh check requires a single runtime library from the same
+checkout in the same Cargo transcript. It rejects an absent or
+unexpected runtime feature, a second runtime library, or a changed
+transcript. Use the physical `indexed_draw::prepared::physical` test
+to observe which grid actually ran. The device archive tests
+`indexed_draw::prepared::prepare_archive` and
+`indexed_draw::prepared::replay_archive` use fresh processes with
+the same private caches. Repeat the second run with an empty
+device archive to check that a forbidden rebuild fails.
 
 The command only builds and identifies a test program. Keep the GPU
 readbacks, negative tests, cache checks and measurements for each build

@@ -1,5 +1,7 @@
 import contextlib
+import hashlib
 import io
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -22,6 +24,43 @@ class FragmentProfiles(unittest.TestCase):
             self.assertNotIn("experimental-fragment-visibility", f)
             profiles.check_features(f, [*reversed(f), "metal"])
             profiles.check_features(f, ["tools", "default", "metal", *f])
+
+    def test_checked_pairs_keep_the_ordinary_profile(self):
+        for suffix in ("lines", "blends"):
+            base = profiles.features("short-" + suffix, profiles.CRATE)
+            pair = "checked-" + suffix
+            checked = profiles.required(pair, profiles.CRATE, True)
+            self.assertEqual(len(base), 53 + (suffix == "blends"))
+            self.assertEqual(set(checked), {*base, "experimental-prepared-gradients"})
+            self.assertNotIn("experimental-fragment-visibility", checked)
+            self.assertEqual("experimental-line-blends" in checked, suffix == "blends")
+            with self.assertRaisesRegex(ValueError, "requires a prepared"):
+                profiles.required("short-" + suffix, profiles.CRATE, True)
+
+    def test_mesh_feature_is_independent_of_compiler_features(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            crate = root / "dxil-metal"
+            transcript = root / "events"
+            expected = ["experimental-prepared-gradients"]
+            target = dict(name="d3d12_metal", kind=["lib"],
+                          src_path=str(root / "d3d12-metal/src/lib.rs"))
+            log = dict(reason="compiler-artifact", target=target, features=expected)
+
+            def check(*rows):
+                data = b"".join(json.dumps(r).encode() + b"\n" for r in rows)
+                transcript.write_bytes(data)
+                return profiles.check_mesh(crate, transcript, hashlib.sha256(data).hexdigest())
+
+            self.assertEqual(check(log), expected)
+            with self.assertRaisesRegex(ValueError, "transcript changed"):
+                profiles.check_mesh(crate, transcript, "0" * 64)
+            for invalid in ((), (log, log), (dict(log, features=[]),),
+                            (dict(log, features=[*expected, "experimental-indexed-payloads"]),),
+                            (dict(log, target=dict(target, kind=["test"])),),
+                            (dict(log, target=dict(target, src_path="other/src/lib.rs")),)):
+                with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                    check(*invalid)
 
     def test_implied_feature_drift(self):
         with tempfile.TemporaryDirectory() as tmp:
