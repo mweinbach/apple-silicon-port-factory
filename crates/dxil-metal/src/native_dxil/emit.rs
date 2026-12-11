@@ -805,6 +805,10 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
             format!("!({} {opposite} {})", v(0)?, v(1)?)
         }
         Op::Compare { predicate, .. } => compare(predicate, &v(0)?, &v(1)?),
+        Op::Select if i.result.is_some_and(|id| plan.positive_roots.contains(&id)) => {
+            // fmax discards the NaN. Clear the sign even on a tied zero.
+            format!("abs(metal::fmax(0.0f, {}))", v(1)?)
+        }
         Op::Select => match plan.output_vectors.select(s, ir, i)? {
             Some(expr) => expr,
             None => format!("({} ? {} : {})", v(0)?, v(1)?, v(2)?),

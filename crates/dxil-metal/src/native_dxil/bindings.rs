@@ -608,7 +608,9 @@ pub(super) struct Plan {
     pub ordered_saturate: bool,
     pub numeric_saturate: bool,
     pub bounded_saturates: std::collections::BTreeSet<super::ir::Id>,
-    // Proven literal bounds or a closed integer-level and weight computation.
+    // Positive-only square root arguments with a positive-zero fallback.
+    pub positive_roots: std::collections::BTreeSet<super::ir::Id>,
+    // Literal bounds, closed mip calculations or verified insensitive uses.
     pub numeric_extrema: std::collections::BTreeSet<super::ir::Id>,
     pub complement_comparisons: bool,
     pub half_widen: bool,
@@ -706,6 +708,7 @@ impl Plan {
             numeric_saturate: false,
             bounded_saturates: Default::default(),
             numeric_extrema: Default::default(),
+            positive_roots: Default::default(),
             complement_comparisons: false,
             half_widen: false,
             predicated_scalars: false,

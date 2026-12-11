@@ -511,3 +511,57 @@ fn numeric_saturate_replaces_only_the_ordered_clamp() {
         }
     }
 }
+
+pub(super) const OBSERVED_EXTREMA: &[u8] = include_bytes!("../fixtures/observed_extrema.dxil");
+
+#[test]
+fn closed_extrema_and_positive_roots_are_independent() {
+    let rs = waves::two_buffers(RootDescriptorKind::Srv);
+    let opts = CompileOptions::default();
+    for observed_extrema in [false, true] {
+        for positive_roots in [false, true] {
+            let lower = |bytes: &[u8], saturate| {
+                translate_with_passes(
+                    &CompileRequest::new(bytes, Some(&rs), &opts),
+                    Passes {
+                        guarded_roots: true,
+                        ordered_saturate: saturate,
+                        observed_extrema,
+                        positive_roots,
+                        ..Passes::NONE
+                    },
+                )
+                .unwrap()
+            };
+            let words = lower(
+                include_bytes!("../fixtures/observed_extrema.words.dxil"),
+                true,
+            );
+            assert!(!words
+                .optimizations
+                .iter()
+                .any(|x| matches!(x.pass, "guarded_roots" | "positive_roots")));
+            let a = lower(OBSERVED_EXTREMA, true);
+            let changes = |name| a.optimizations.iter().filter(|x| x.pass == name).count();
+            assert_eq!(
+                changes("observed_extrema"),
+                if observed_extrema { 3 } else { 0 }
+            );
+            assert_eq!(changes("positive_roots"), usize::from(positive_roots));
+            assert_eq!(
+                a.msl.matches(" = pf_min(").count(),
+                if observed_extrema { 1 } else { 3 }
+            );
+            assert_eq!(
+                a.msl.matches("abs(metal::fmax(0.0f, ").count(),
+                usize::from(positive_roots)
+            );
+            // The raw load and the negative-zero bypass in ROOTS are ineligible.
+            assert!(!lower(ROOTS, true).msl.contains("abs(metal::fmax(0.0f, "));
+            assert!(!lower(OBSERVED_EXTREMA, false)
+                .optimizations
+                .iter()
+                .any(|x| x.pass == "observed_extrema"));
+        }
+    }
+}

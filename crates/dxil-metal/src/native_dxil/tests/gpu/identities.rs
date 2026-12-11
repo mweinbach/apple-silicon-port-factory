@@ -718,3 +718,158 @@ fn normal_bounds_special_values() {
 fn compare_normal_bounds_special_values() {
     check_normal_bounds(true);
 }
+
+fn observed_extrema(reference: bool) {
+    use super::super::identities::OBSERVED_EXTREMA;
+    let g = Gpu::new();
+    let rs = super::super::waves::two_buffers(RootDescriptorKind::Srv);
+    let opts = CompileOptions::default();
+    let req = CompileRequest::new(OBSERVED_EXTREMA, Some(&rs), &opts);
+    let mut data = vec![];
+    let mut expected = vec![];
+    let mut raw = vec![];
+    let values = [
+        0.0f32,
+        -0.0,
+        1.0,
+        -1.0,
+        0.5,
+        -0.5,
+        2.0,
+        -2.0,
+        4.0,
+        16.0,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::from_bits(0x7fc1_2345),
+        f32::from_bits(0xff80_0123),
+        f32::from_bits(1),
+        f32::from_bits(0x807f_ffff),
+    ];
+    let flush = |x: f32| {
+        if x.is_subnormal() {
+            0.0f32.copysign(x)
+        } else {
+            x
+        }
+    };
+    for &x in &values {
+        for &y in &values {
+            let a = flush(x) + flush(y);
+            // The CPU oracle needs no approximate square root. Retain
+            // exact positive squares, nonpositive and exceptional values.
+            let r = if a <= 0.0 || a.is_nan() {
+                0.0f32
+            } else if a == 1.0 {
+                1.0
+            } else if a == 4.0 {
+                2.0
+            } else if a == 16.0 {
+                4.0
+            } else if a.is_infinite() {
+                a
+            } else {
+                continue;
+            };
+            for &z in &values {
+                for &w in &values {
+                    let b = flush(z) - flush(w);
+                    let c = a.max(b);
+                    let d = (flush(x) - flush(z)).min(c);
+                    let e = d.min(flush(y) + flush(w));
+                    let f = (e * 0.5).max(0.0).min(1.0);
+                    expected.push([
+                        f.to_bits(),
+                        (if e <= 0.0 { 1.0f32 } else { 2.0f32 }).to_bits(),
+                        r.to_bits(),
+                    ]);
+                    raw.push(if b.is_nan() || a < b { a } else { b });
+                    data.extend([x, y, z, w].map(f32::to_bits));
+                }
+            }
+        }
+    }
+    let run = |k: &Kernel| {
+        let got = super::waves::dispatch(
+            &g,
+            k,
+            &rs,
+            &data,
+            data.len(),
+            [expected.len().try_into().unwrap(), 1, 1],
+        );
+        assert_eq!(got.len(), data.len());
+        let mut different_zero = 0usize;
+        let mut different_nan = 0usize;
+        for (lane, (out, oracle)) in got.chunks_exact(4).zip(&expected).enumerate() {
+            assert_eq!(
+                &out[..3],
+                oracle,
+                "lane {lane} input {:08x?}",
+                &data[4 * lane..4 * lane + 4]
+            );
+            if out[3] != raw[lane].to_bits() {
+                let found = f32::from_bits(out[3]);
+                if raw[lane].is_nan() && found.is_nan() {
+                    different_nan += 1;
+                } else if raw[lane] == 0.0 && found == 0.0 {
+                    different_zero += 1;
+                } else {
+                    panic!(
+                        "unexpected raw minimum at lane {lane}: {:08x} instead of {:08x}",
+                        out[3],
+                        raw[lane].to_bits()
+                    );
+                }
+            }
+        }
+        eprintln!(
+            "extrema {} lanes, raw differences from CPU: {different_zero} zero signs, {different_nan} NaN encodings",
+            expected.len()
+        );
+        got
+    };
+
+    // Compare all four words, including every sign and payload. Keep
+    // the reference comparison separate from converter-free execution.
+    let mut baseline = reference.then(|| run(&g.reference(&req)));
+    for (observed_extrema, positive_roots) in
+        [(false, false), (true, false), (false, true), (true, true)]
+    {
+        let t = translate_with_passes(
+            &req,
+            Passes {
+                guarded_roots: true,
+                ordered_saturate: true,
+                numeric_saturate: true,
+                observed_extrema,
+                positive_roots,
+                ..Passes::NONE
+            },
+        )
+        .unwrap();
+        let got = run(&g.native(&t));
+        if let Some(before) = &baseline {
+            for (i, (&x, &y)) in got.iter().zip(before).enumerate() {
+                assert_eq!(
+                    x, y,
+                    "word {i} with observed_extrema={observed_extrema}, positive_roots={positive_roots}"
+                );
+            }
+        } else {
+            baseline = Some(got);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires physical Metal 4 and the Metal compiler"]
+fn observed_extrema_readback() {
+    observed_extrema(false)
+}
+
+#[test]
+#[ignore = "requires physical Metal 4 and the reference converter"]
+fn reference_observed_extrema_readback() {
+    observed_extrema(true)
+}

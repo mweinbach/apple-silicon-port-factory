@@ -12,6 +12,7 @@ mod direct_phi_edges;
 mod guarded_roots;
 mod identities;
 mod joined_arithmetic;
+mod observed;
 mod pixel_outputs;
 pub(super) use coordinates::{derive as coordinate_bounds, CoordinateCast};
 
@@ -30,6 +31,10 @@ pub struct Passes {
     pub bounded_saturates: bool,
     /// Use native float min/max when a literal excludes zero, denormals and NaNs.
     pub normal_bounds: bool,
+    /// Use numeric extrema only when every result use loses zero signs and NaN bits.
+    pub observed_extrema: bool,
+    /// Lower the positive-only input of a square root to a numeric zero floor.
+    pub positive_roots: bool,
     /// Use a numeric zero floor, then cap the nonnegative encoding.
     pub numeric_saturate: bool,
     /// Reuse a dominating scale in a falling saturated ramp.
@@ -239,6 +244,8 @@ impl Passes {
         ordered_saturate: false,
         bounded_saturates: false,
         normal_bounds: false,
+        observed_extrema: false,
+        positive_roots: false,
         numeric_saturate: false,
         falling_ramps: false,
         complement_comparisons: false,
@@ -352,6 +359,8 @@ impl Default for Passes {
             ordered_saturate: cfg!(feature = "experimental-ordered-saturate"),
             bounded_saturates: cfg!(feature = "experimental-bounded-saturates"),
             normal_bounds: cfg!(feature = "experimental-normal-bounds"),
+            observed_extrema: cfg!(feature = "experimental-observed-extrema"),
+            positive_roots: cfg!(feature = "experimental-positive-roots"),
             numeric_saturate: cfg!(feature = "experimental-numeric-saturate"),
             falling_ramps: cfg!(feature = "experimental-falling-ramps"),
             complement_comparisons: cfg!(feature = "experimental-complement-comparisons"),
@@ -698,6 +707,9 @@ pub(super) fn run_with(
                 ));
             }
         }
+    }
+    if passes.observed_extrema || passes.positive_roots {
+        observed::derive(ir, plan, passes, &mut changes)?;
     }
     if passes.half_widen && super::wave::is_compute(ir) {
         for i in ir.blocks.iter().flat_map(|b| &b.code) {
@@ -1900,6 +1912,7 @@ mod tests {
     use super::*;
 
     mod bounded_saturates;
+    mod observed;
 
     fn inst(id: usize, op: Op, args: &[Id]) -> Inst {
         Inst {
