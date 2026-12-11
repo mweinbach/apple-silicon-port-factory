@@ -35,3 +35,53 @@ still count. The checker supplies this list and the corresponding
 when changing the compiler or its translation features. An earlier
 directory-owner experiment could share an identity with its control.
 Keep its two caches separate and repeat any reuse tests before release.
+
+## Reproduce one fragment experiment
+
+Use [fragment_profiles.py](fragment_profiles.py) with Python 3.11 or newer
+to choose a complete feature set. The options below are experimental. They
+never enable the visibility shortcut or change Cargo defaults.
+
+| Profile | Experimental features | First entry | Second entry |
+|---|---:|---:|---:|
+| `shared-guards` | 22 | 152 | 163 |
+| `shared-builder` | 44 | 82 | 92 |
+| `paired-mips` | 45 | 80 | 90 |
+
+The two columns on the right count AIR branches in the
+[original linked fragments](../../docs/FRAGMENT_PERFORMANCE.md).
+They identify the measured configurations. Check the actual output again
+on a new compiler, toolchain or recipe.
+
+For an indexed-draw test build, use a new evidence directory and set
+`STUDY` to its absolute path. Stop if any step fails. Use the same
+`--features` argument on every compiler and preparation tool in the
+comparison. A serialized build limits load while another job is active.
+
+```sh
+set -eu
+profile=paired-mips
+checker=tools/shader-promotion/fragment_profiles.py
+flags=$(python3 "$checker" "$profile")
+cargo test --locked --jobs 1 --target aarch64-apple-darwin \
+  -p d3d12-metal --test gpu_native_bindings --features "$flags" \
+  --no-run --message-format=json > "$STUDY/build.jsonl"
+exe=$(jq -sr -e '[.[] | select(.reason == "compiler-artifact" and
+  .target.name == "gpu_native_bindings" and .executable != null)
+  | .executable] | if length == 1 then .[0] else error("ambiguous program") end' \
+  "$STUDY/build.jsonl")
+cp "$exe" "$STUDY/bindings"
+python3 "$checker" "$profile" --verify "$STUDY/build.jsonl" "$STUDY/bindings" \
+  > "$STUDY/profile.json"
+```
+
+The checker includes the compiler identity test above. It also checks
+that Cargo enabled the Metal backend and exactly the expected translation
+features, including implied dependencies. For example, an otherwise
+identical build with `experimental-fragment-visibility` fails this check.
+A broad test binary can explicitly select individual passes in a study.
+Its default pass set can still differ from the one being measured.
+
+The command only builds and identifies a test program. Keep the GPU
+readbacks, negative tests, cache checks and measurements for each build
+separate. Revert to the previous program **and its own cache** to roll back.
