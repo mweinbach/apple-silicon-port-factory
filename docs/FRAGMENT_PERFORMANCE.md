@@ -164,6 +164,36 @@ those helpers depend on the view, sampler and incoming values.
 Counting the code once does not measure hardware instructions per
 pixel, execution time or output accuracy.
 
+### Which operations replaced the branches
+
+The [predicate report](../tools/shader-promotion/AIR_LIVENESS.md#find-what-triggers-a-branch)
+also counts `select` instructions. A select chooses between values.
+One condition can drive several selections. Treating each selection
+as a new comparison would overcount the work.
+
+| First recipe | Entry selects | Driven by pointer-null tests | Distinct nonconstant predicates | Most selects on one predicate | Selects on cycles | Selects with helpers |
+|---|---:|---:|---:|---:|---:|---:|
+| Initial native | 705 | 1 | 365 | 29 | 675 | 1,443 |
+| Shared builder | 226 | 50 | 140 | 18 | 179 | 353 |
+| Paired mips | 228 | 50 | 140 | 18 | 181 | 355 |
+| Converter | 33 | 0 | 20 | 2 | 27 | 33 |
+
+The initial native entry tested pointers directly in 236 branches.
+Both shorter entries have zero such branches, but still select on
+pointer validity. One predicate selects 18 word addresses between
+a constant buffer and a safe zero word. A second selects 11. The
+bounded constant-row pass brings the number of direct pointer-null
+selections from 50 to 21 and from 51 to 22 in the two recipes. The
+total select counts fall from 226 to 197 and from 233 to 204. Neither
+branch count changes. Keep the bounds, null and alias checks in place.
+
+Compared to the shared builder, paired mips remove two branches, four
+floating-point comparisons, four calls to `air.fmin.f32` and two calls
+to `air.get_read_sampler` from the first entry. They add two selects
+and two logical ANDs. Both entries have 25 direct calls to local
+helpers. This accounting explains how the code changed. It does not
+identify which hardware resource limited the slower draws.
+
 ### Matching the first entry count
 
 The join rewrite removed 21 branches in this configuration. Each
@@ -593,12 +623,45 @@ functions the branch counts are 238, 157 and 147 respectively. The
 separate compute kernel adds work. General bias was faster on all
 eight draws. Precomputed slots were faster on seven.
 
+The [library reader](../tools/shader-promotion/AIR_LIVENESS.md#keep-a-preflight-kernel-separate-from-the-fragment)
+keeps the preflight and fragment modules separate. The first numeric
+column covers the entry. The others include reachable functions.
+The GPU launches one check thread per draw. Fragment invocations
+depend on coverage and depth. Adding the static counts across the
+two modules cannot predict GPU time.
+
+| Stage | Entry branches | Total branches | Switches | Selects | Loads | Floating-point divides |
+|---|---:|---:|---:|---:|---:|---:|
+| Ordinary fragment | 82 | 238 | 4 | 353 | 200 | 28 |
+| General bias fragment | 78 | 157 | 0 | 284 | 161 | 23 |
+| General bias preflight | 75 | 87 | 2 | 21 | 79 | 0 |
+| Precomputed slots fragment | 78 | 147 | 0 | 252 | 147 | 22 |
+| Precomputed slots preflight | 76 | 88 | 2 | 24 | 79 | 0 |
+
 The zero-budget control and the interruption after 83 selections
 both took the full path on every draw. All six attachments matched
 even on fallback. In a separate Metal validation test, 28 of 100
 cases were accepted and 72 rejected. A deliberately incorrect
 check produced 2,886 and 933 wrong results for two register ranges.
 The checked versions had zero differences with validation on and off.
+
+The two rejection controls used the audit kernel. On rejection, it
+gave zero groups to the specialized draw and sent the original
+indirect dimensions to the signed pipeline. On success it did the
+opposite. Re-signing a temporary copy of the saved observer reproduced
+the packaged library byte for byte. Its first timestamp preceded
+the check. The final timestamp followed both draws. There was no
+separate timestamp isolating the check.
+
+| Route | Signed start | Ordinary 82 | Audit then 82 | Zero budget | Stop at 83 |
+|---|---:|---:|---:|---:|---:|
+| Forest | 50.529 ms | 9.963 ms | 11.290 ms | 53.934 ms | 46.300 ms |
+| Shore | 55.678 ms | 10.514 ms | 10.061 ms | 55.639 ms | 59.785 ms |
+
+Each forced rejection cost more than the ordinary 82-branch arm on
+every draw. These medians characterize the cost of returning to the
+signed pipeline on the captured inputs. They cannot predict how
+often a different scene would require fallback.
 
 These are scratch replay experiments. Four draws from one launch are
 correlated. Neither selection strategy has passed a balanced
