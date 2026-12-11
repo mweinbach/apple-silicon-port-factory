@@ -1,13 +1,14 @@
 //! Guest memory-ordering helpers and code-modification diagnostics for the interpreter.
 //!
-//! x86-64 is TSO: every load has acquire and every store has release semantics. The
-//! interpreter performs guest loads/stores as plain host accesses, and aarch64 is weakly
-//! ordered, so lock-free guest code that relies on x86 ordering without fences (std::atomic
-//! acquire/release compiles to plain `mov` on x64) can observe reordered memory on the host.
-//! Setting [`TSO`] to `true` makes every interpreted load an acquire (`ldapr`/`ldar`) and every
-//! store a release (`stlr`); unaligned accesses fall back to a plain access plus a `dmb`.
-//! It is a compile-time switch (off) because a runtime check costs ~2-3% of interpreter time
-//! and enabling it did not change the V8 crash that motivated it (that was `rep movs`).
+//! x86 code routinely publishes data with plain loads and stores. On AArch64
+//! we enable software ordering by default. Naturally aligned scalar accesses
+//! use acquire loads or release stores. An unaligned scalar access uses an
+//! unaligned read followed by an acquire fence or a release fence followed by
+//! an unaligned write. Ordering alone does not make a split access atomic.
+//!
+//! Vector and bulk transfers inherit `PORT_JIT_TSO` unless explicitly configured.
+//! These switches govern guest CPU memory accesses. GPU resource visibility
+//! also depends on the graphics API's command and resource synchronization.
 
 use core::sync::atomic::{fence, AtomicU16, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 

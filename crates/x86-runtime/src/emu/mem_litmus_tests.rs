@@ -158,6 +158,18 @@ impl SharedPair {
 /// across Interpreter, JIT, and AOT.
 #[test]
 fn litmus_mp_scalar_interp_jit_aot() {
+    scalar_publication(0);
+}
+
+/// A packed command can contain a pointer-sized field straddling a 16-byte
+/// boundary. Publish it with a separate aligned flag. The payload need not
+/// be atomic, but every byte must be visible after the flag is observed.
+#[test]
+fn litmus_mp_straddling_payload_interp_jit_aot() {
+    scalar_publication(13);
+}
+
+fn scalar_publication(offset: usize) {
     let mut code = CodeBuf::new(0x4000);
     let base = code.base();
     let prod_ip = base + 0x100;
@@ -185,7 +197,18 @@ fn litmus_mp_scalar_interp_jit_aot() {
     code.put(0x200, &a.assemble(cons_ip).unwrap());
 
     let shared = SharedPair::new();
-    let data_ptr = shared.a.as_ptr() as u64;
+    assert!(offset + 8 <= core::mem::size_of_val(&shared.a));
+    let data_ptr = shared.a.as_ptr() as u64 + offset as u64;
+    assert_eq!(data_ptr & 15, offset as u64);
+    // Use distinct nonzero flags. Vary both sides of the boundary so a
+    // stale upper fragment of the value is observable even at small counts.
+    let payload = move |i: u64| {
+        if offset == 0 {
+            i
+        } else {
+            i.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        }
+    };
     let flag_ptr = shared.b.as_ptr() as u64;
 
     for mode in [ExecMode::Interp, ExecMode::Jit, ExecMode::Aot] {
@@ -209,7 +232,7 @@ fn litmus_mp_scalar_interp_jit_aot() {
             let shared_r = &*shared;
             let t_cons = s.spawn(move || {
                 let g = ParticipantGuard::enter(mode, "mp-scalar-consumer");
-                for iter in 1..=iters {
+                for iter in (1..=iters).map(payload) {
                     sb_r.wait();
                     let got = unsafe { call_va8(cons_ip, data_ptr, flag_ptr, iter, 0, 0, 0, 0, 0) };
                     if got != iter {
@@ -221,8 +244,10 @@ fn litmus_mp_scalar_interp_jit_aot() {
             });
             let t_prod = s.spawn(move || {
                 let g = ParticipantGuard::enter(mode, "mp-scalar-producer");
-                for iter in 1..=iters {
-                    shared_r.a[0].store(0, Ordering::SeqCst);
+                for iter in (1..=iters).map(payload) {
+                    for word in &shared_r.a[offset / 8..=(offset + 7) / 8] {
+                        word.store(0, Ordering::SeqCst);
+                    }
                     shared_r.b[0].store(0, Ordering::SeqCst);
                     sb_r.wait();
                     unsafe { call_va8(prod_ip, data_ptr, flag_ptr, iter, 0, 0, 0, 0, 0) };
@@ -237,7 +262,7 @@ fn litmus_mp_scalar_interp_jit_aot() {
         assert_eq!(
             stale.load(Ordering::Relaxed),
             0,
-            "scalar MP observed stale data in {mode:?}"
+            "scalar MP observed stale data at offset {offset} in {mode:?}"
         );
     }
 }
