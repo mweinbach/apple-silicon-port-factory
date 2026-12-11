@@ -305,6 +305,8 @@ struct Regions<'a> {
     // A structured fragment iteration transfers its exit to the outer
     // quad schedule. A normal loop resumes directly at its break target.
     single_step: bool,
+    // A single-step loop may have proved a joint transfer for its latch.
+    latch: Option<&'a (usize, String)>,
     emitted: BTreeSet<usize>,
     text: String,
 }
@@ -338,6 +340,7 @@ impl<'a> Regions<'a> {
             joins,
             loops,
             single_step: false,
+            latch: None,
             emitted: BTreeSet::new(),
             text: String::new(),
         })
@@ -410,6 +413,10 @@ impl<'a> Regions<'a> {
             }
             region.finish(&mut self.text, depth, false);
             return Some(region.end);
+        }
+        if let Some((_, updates)) = self.latch.filter(|(from, _)| *from == b) {
+            indented(&mut self.text, updates, depth);
+            return Some(self.blocks.len());
         }
         match self.ir.blocks[b].exit {
             Exit::Return => {

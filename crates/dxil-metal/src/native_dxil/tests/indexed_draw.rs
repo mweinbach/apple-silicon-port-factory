@@ -1066,6 +1066,56 @@ fn a_lengthless_root_srv_keeps_the_original_vote_positions() {
 }
 
 #[test]
+fn parallel_latch_preserves_quad_faults_and_the_ordinary_schedule() {
+    let rs = layout();
+    let opts = CompileOptions::default();
+    for iteration_vote in [false, true] {
+        let translate = |bytes: &[u8], quad_read_loops, latch_copies| {
+            translate_with_passes(
+                &CompileRequest::new(bytes, Some(&rs), &opts),
+                Passes {
+                    quad_read_loops,
+                    iteration_vote,
+                    direct_phi_edges: true,
+                    latch_copies,
+                    ..Passes::NONE
+                },
+            )
+            .unwrap()
+        };
+        // A zero-trip bypass supplies the other incoming edge of the
+        // result phi. DXC leaves an empty jump on the loop exit.
+        let paired = null_regions::LOOP;
+        let a = translate(paired, true, false);
+        let mut b = translate(paired, true, true);
+        assert!(b.msl.contains("// parallel quad latch"));
+        assert_eq!(b.msl.matches("if (!pf_again) block_id = ").count(), 1);
+        for word in [
+            texture_lookup(&a),
+            ".read(",
+            "pf_indexed_fault(",
+            "pf_order = ",
+            "quad_min(",
+            "quad_ballot(",
+            "quad_broadcast(",
+            "dfdx(",
+        ] {
+            assert_eq!(a.msl.matches(word).count(), b.msl.matches(word).count(), "{word}");
+        }
+        assert_eq!(b.optimizations.iter().filter(|v| v.pass == "latch_copies").count(), 1);
+        b.msl = a.msl.clone();
+        b.optimizations.retain(|v| v.pass != "latch_copies");
+        assert_eq!(a, b);
+        assert_eq!(translate(paired, false, false), translate(paired, false, true));
+        // At least one iteration is required here. Only the back edge
+        // makes copies, so there is no redundant exit transfer to remove.
+        assert_eq!(translate(ITERATION, true, false), translate(ITERATION, true, true));
+        assert_eq!(translate(ITERATION, false, false), translate(ITERATION, false, true));
+        assert_eq!(translate(CLIPPED, true, false), translate(CLIPPED, true, true));
+    }
+}
+
+#[test]
 fn iteration_vote_requires_an_independent_quad_loop() {
     let rs = layout();
     let opts = CompileOptions::default();

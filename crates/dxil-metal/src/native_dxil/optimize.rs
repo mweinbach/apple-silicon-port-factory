@@ -57,6 +57,8 @@ pub struct Passes {
     pub quad_read_loops: bool,
     /// Use one quad reduction to select fault, exit or another iteration.
     pub iteration_vote: bool,
+    /// Join a quad loop's matching exit and back-edge assignments.
+    pub latch_copies: bool,
     /// Share a structured SRV element guard across multiple fragment reads.
     pub record_reads: bool,
     /// Emit independent fragment loops after all derivative and quad votes.
@@ -219,6 +221,7 @@ impl Passes {
         branch_regions: false,
         quad_read_loops: false,
         iteration_vote: false,
+        latch_copies: false,
         record_reads: false,
         fragment_tail: false,
         fragment_joins: false,
@@ -315,6 +318,7 @@ impl Default for Passes {
             branch_regions: cfg!(feature = "experimental-branch-regions"),
             quad_read_loops: cfg!(feature = "experimental-quad-read-loops"),
             iteration_vote: cfg!(feature = "experimental-iteration-vote"),
+            latch_copies: cfg!(feature = "experimental-latch-copies"),
             record_reads: cfg!(feature = "experimental-structured-fields"),
             fragment_tail: cfg!(feature = "experimental-fragment-tail"),
             fragment_joins: cfg!(feature = "experimental-fragment-joins"),

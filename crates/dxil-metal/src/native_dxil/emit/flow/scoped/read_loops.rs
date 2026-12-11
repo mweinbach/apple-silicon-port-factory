@@ -12,8 +12,11 @@ use crate::native_dxil::{
 use crate::{DescriptorRangeType, ShaderStage};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod latch;
+
 #[derive(Default)]
 pub(in crate::native_dxil) struct QuadReadLoops {
+    latches: BTreeMap<usize, (usize, String)>,
     members: BTreeSet<usize>,
     ranks: BTreeMap<Id, u32>,
     iteration_vote: bool,
@@ -46,10 +49,12 @@ fn step(
     joins: &[Option<usize>],
     loops: &cfg::Loops,
     head: usize,
+    latch: Option<&(usize, String)>,
 ) -> Option<String> {
     let pair = loops.get_key_value(&head)?;
     let mut r = Regions::new(ir, blocks, "", joins, [pair])?;
     r.single_step = true;
+    r.latch = latch;
     let scope = Some((head, r.loops[&head]));
     let next = r.block(head, scope, 0)?;
     r.region(next, blocks.len(), scope, 0)?;
@@ -62,6 +67,7 @@ impl QuadReadLoops {
         plan: &Plan,
         changes: &mut Vec<Optimization>,
         iteration_vote: bool,
+        latch_copies: bool,
     ) -> Self {
         let mut out = Self {
             iteration_vote,
@@ -99,6 +105,7 @@ impl QuadReadLoops {
         else {
             return out;
         };
+        let uses = latch_copies.then(|| latch::uses(ir, plan));
         let blank = vec![String::new(); ir.blocks.len()];
         let mut pos = 0;
         while pos < last {
@@ -135,7 +142,7 @@ impl QuadReadLoops {
                 .collect();
             if sites.len() < 2
                 || sites.len() >= u32::MAX as usize
-                || step(ir, &blank, &schedule.joins, &schedule.loops, head).is_none()
+                || step(ir, &blank, &schedule.joins, &schedule.loops, head, None).is_none()
             {
                 continue;
             }
@@ -148,6 +155,20 @@ impl QuadReadLoops {
                     instruction: None,
                     value: None,
                     reason: "arbitrate a fault, continuation or exit with one quad reduction"
+                        .into(),
+                });
+            }
+            if let Some(update) = uses
+                .as_deref()
+                .and_then(|counts| latch::derive(ir, plan, head, members, counts))
+            {
+                out.latches.insert(head, update);
+                changes.push(Optimization {
+                    pass: "latch_copies",
+                    block: head,
+                    instruction: None,
+                    value: None,
+                    reason: "share the parallel snapshot at a quad loop's only exit and back edge"
                         .into(),
                 });
             }
@@ -185,7 +206,7 @@ impl QuadReadLoops {
         loops: &cfg::Loops,
         head: usize,
     ) -> Result<()> {
-        let body = step(ir, blocks, joins, loops, head)
+        let body = step(ir, blocks, joins, loops, head, self.latches.get(&head))
             .ok_or_else(|| invalid("inconsistent quad read loop"))?;
         let g = ir
             .graphics
