@@ -876,15 +876,20 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
             format!("metal::precise::saturate({})", v(0)?)
         }
         Op::Dx { opcode: 7, .. } if plan.ordered_saturate => {
-            // The operand is an SSA name or a literal. An unordered
-            // comparison selects +0 independently of the min result.
             let x = v(0)?;
-            if i.result
-                .is_some_and(|id| plan.bounded_saturates.contains(&id))
-            {
-                format!("select(0.0f, {x}, {x} > 0.0f)")
-            } else {
-                format!("select(0.0f, min(1.0f, {x}), {x} > 0.0f)")
+            let bounded = i.result.is_some_and(|id| plan.bounded_saturates.contains(&id));
+            // The numeric maximum maps a NaN and both signs of zero to
+            // +0. Nonnegative binary32 encodings then sort as unsigned
+            // integers. Keep the cap in that domain. On Apple9, float
+            // min(max(...)) folded through 1 - saturate(NaN) can return
+            // zero instead of one even with safe math enabled.
+            match (plan.numeric_saturate, bounded) {
+                (true, true) => format!("metal::fmax(0.0f, {x})"),
+                (true, false) => format!(
+                    "as_type<float>(min(as_type<uint>(metal::fmax(0.0f, {x})), 0x3f800000u))"
+                ),
+                (false, true) => format!("select(0.0f, {x}, {x} > 0.0f)"),
+                (false, false) => format!("select(0.0f, min(1.0f, {x}), {x} > 0.0f)"),
             }
         }
         Op::Dx { opcode: 22, .. }

@@ -426,13 +426,15 @@ fn run(reference: bool) {
     };
     for code in [SAT, PRECISE] {
         let req = CompileRequest::new(code, Some(&rs), &opts);
-        for (scalar_identities, native_saturate, ordered_saturate) in [
-            (false, false, false),
-            (true, false, false),
-            (false, true, false),
-            (true, true, false),
-            (false, false, true),
-            (true, false, true),
+        for (scalar_identities, native_saturate, ordered_saturate, numeric_saturate) in [
+            (false, false, false, false),
+            (true, false, false, false),
+            (false, true, false, false),
+            (true, true, false, false),
+            (false, false, true, false),
+            (true, false, true, false),
+            (false, false, true, true),
+            (true, false, true, true),
         ] {
             let t = translate_with_passes(
                 &req,
@@ -440,6 +442,7 @@ fn run(reference: bool) {
                     scalar_identities,
                     native_saturate,
                     ordered_saturate,
+                    numeric_saturate,
                     ..Passes::default()
                 },
             )
@@ -595,18 +598,23 @@ fn bounded_saturates_and_ramps() {
     }
     for (profile, code) in [("fast", BOUNDED), ("precise", BOUNDED_PRECISE)] {
         let req = CompileRequest::new(code, Some(&rs), &opts);
-        for (bounded_saturates, falling_ramps, native_saturate) in [
-            (false, false, false),
-            (true, false, false),
-            (false, true, false),
-            (true, true, false),
-            (false, false, true),
+        for (bounded_saturates, falling_ramps, native_saturate, numeric_saturate) in [
+            (false, false, false, false),
+            (true, false, false, false),
+            (false, true, false, false),
+            (true, true, false, false),
+            (false, false, true, false),
+            (false, false, false, true),
+            (true, false, false, true),
+            (false, true, false, true),
+            (true, true, false, true),
         ] {
             let tr = translate_with_passes(
                 &req,
                 Passes {
                     ordered_saturate: true,
                     native_saturate,
+                    numeric_saturate,
                     bounded_saturates,
                     falling_ramps,
                     ..Passes::default()
@@ -625,7 +633,7 @@ fn bounded_saturates_and_ramps() {
             for (word, (got, want)) in actual.iter().zip(&expected).enumerate() {
                 assert_eq!(
                     got, want,
-                    "word {word} {profile} edge={bounded_saturates} ramp={falling_ramps} intrinsic={native_saturate}"
+                    "word {word} {profile} edge={bounded_saturates} ramp={falling_ramps} intrinsic={native_saturate} numeric={numeric_saturate}"
                 );
             }
         }

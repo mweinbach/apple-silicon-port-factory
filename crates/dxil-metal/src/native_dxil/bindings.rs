@@ -606,6 +606,7 @@ pub(super) struct Plan {
     /// allowlist must keep the independent coordinate proofs disabled.
     pub native_saturates: Option<std::collections::BTreeSet<super::ir::Id>>,
     pub ordered_saturate: bool,
+    pub numeric_saturate: bool,
     pub bounded_saturates: std::collections::BTreeSet<super::ir::Id>,
     pub normal_bounds: std::collections::BTreeSet<super::ir::Id>,
     pub complement_comparisons: bool,
@@ -689,6 +690,7 @@ impl Plan {
             fixed_axis: false,
             native_saturates: None,
             ordered_saturate: false,
+            numeric_saturate: false,
             bounded_saturates: Default::default(),
             normal_bounds: Default::default(),
             complement_comparisons: false,

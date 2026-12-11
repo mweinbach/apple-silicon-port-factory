@@ -30,6 +30,8 @@ pub struct Passes {
     pub bounded_saturates: bool,
     /// Use native float min/max when a literal excludes zero, denormals and NaNs.
     pub normal_bounds: bool,
+    /// Use a numeric zero floor, then cap the nonnegative encoding.
+    pub numeric_saturate: bool,
     /// Reuse a dominating scale in a falling saturated ramp.
     pub falling_ramps: bool,
     /// Lower unordered inequalities as the complement of a single ordered test.
@@ -193,6 +195,7 @@ impl Passes {
         ordered_saturate: false,
         bounded_saturates: false,
         normal_bounds: false,
+        numeric_saturate: false,
         falling_ramps: false,
         complement_comparisons: false,
         half_widen: false,
@@ -283,6 +286,7 @@ impl Default for Passes {
             ordered_saturate: cfg!(feature = "experimental-ordered-saturate"),
             bounded_saturates: cfg!(feature = "experimental-bounded-saturates"),
             normal_bounds: cfg!(feature = "experimental-normal-bounds"),
+            numeric_saturate: cfg!(feature = "experimental-numeric-saturate"),
             falling_ramps: cfg!(feature = "experimental-falling-ramps"),
             complement_comparisons: cfg!(feature = "experimental-complement-comparisons"),
             half_widen: cfg!(feature = "experimental-half-widen"),
@@ -571,6 +575,14 @@ pub(super) fn run_with(
                     plan.ordered_saturate = true;
                 }
                 changes.push(Optimization::inst(pass, i, reason));
+                if plan.ordered_saturate && passes.numeric_saturate {
+                    plan.numeric_saturate = true;
+                    changes.push(Optimization::inst(
+                        "numeric_saturate",
+                        i,
+                        "floor at positive zero before capping the binary32 encoding",
+                    ));
+                }
             }
         }
     }

@@ -304,6 +304,7 @@ fn ordered_saturation_proves_the_bound_without_changing_binary_min_max() {
                     Passes {
                         ordered_saturate,
                         native_saturate,
+                        numeric_saturate: false,
                         ..base
                     },
                 )
@@ -385,6 +386,7 @@ fn bounded_saturates_keep_the_ordered_zero_guard_and_validate_new_ssa() {
                     falling_ramps,
                     ordered_saturate,
                     native_saturate,
+                    numeric_saturate: false,
                     ..base
                 },
             )
@@ -450,5 +452,62 @@ fn normal_bounds_keep_zero_ties_and_unbounded_extrema_on_the_checked_path() {
             .replace(" = metal::fmax(", " = pf_max(")
             .replace(" = metal::fmin(", " = pf_min(");
         assert_eq!(control, fast);
+    }
+}
+
+#[test]
+fn numeric_saturate_replaces_only_the_ordered_clamp() {
+    let rs = waves::two_buffers(RootDescriptorKind::Srv);
+    let opts = CompileOptions::default();
+    for base in [Passes::NONE, Passes::default()] {
+        for code in [SAT, PRECISE, BOUNDED, BOUNDED_PRECISE, CLAMPS] {
+            let lower = |numeric_saturate, ordered_saturate, native_saturate| {
+                translate_with_passes(
+                    &CompileRequest::new(code, Some(&rs), &opts),
+                    Passes {
+                        numeric_saturate,
+                        ordered_saturate,
+                        native_saturate,
+                        bounded_saturates: true,
+                        ..base
+                    },
+                )
+                .unwrap()
+            };
+            for (ordered, native) in [(false, false), (false, true), (true, true)] {
+                assert_eq!(lower(false, ordered, native), lower(true, ordered, native));
+            }
+            let mut before = lower(false, true, false);
+            let mut after = lower(true, true, false);
+            if code == CLAMPS {
+                assert_eq!(before, after);
+                continue;
+            }
+            let mut n = 0;
+            let original = std::mem::take(&mut before.msl);
+            for line in original.split_inclusive('\n') {
+                let Some((prefix, inputs)) = line.split_once(" = select(0.0f, ") else {
+                    before.msl.push_str(line);
+                    continue;
+                };
+                let (positive, test) = inputs.rsplit_once(", ").unwrap();
+                let operand = test.strip_suffix(" > 0.0f);\n").unwrap();
+                let floor = format!("metal::fmax(0.0f, {operand})");
+                let value = if positive == operand {
+                    assert!(code == BOUNDED || code == BOUNDED_PRECISE);
+                    floor
+                } else {
+                    assert_eq!(positive, format!("min(1.0f, {operand})"));
+                    format!("as_type<float>(min(as_type<uint>({floor}), 0x3f800000u))")
+                };
+                before.msl.push_str(&format!("{prefix} = {value};\n"));
+                n += 1;
+            }
+            assert!(n > 0);
+            let count = after.optimizations.len();
+            after.optimizations.retain(|o| o.pass != "numeric_saturate");
+            assert_eq!(after.optimizations.len() + n, count);
+            assert_eq!(after, before);
+        }
     }
 }
