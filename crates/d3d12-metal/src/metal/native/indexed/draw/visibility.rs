@@ -130,7 +130,11 @@ impl Plan {
             return None;
         }
         let args = Arc::get_mut(group.draw.as_mut()?)?;
-        if root == 0 || args.buffer.address() != root || args.visibility.is_some() {
+        if root == 0
+            || args.buffer.address() != root
+            || args.visibility.is_some()
+            || args.filters.is_some()
+        {
             return None;
         }
         if self.visibility_depth.is_none() {

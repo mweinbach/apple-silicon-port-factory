@@ -9,11 +9,13 @@ use dxil_metal::native_dxil::indexed::draw::{slot, BAD_INDEX_VIEW, SLOTS, TAG};
 use std::sync::Arc;
 
 pub(in crate::metal::native) mod visibility;
+mod prepared;
 
 pub(in crate::metal) struct Arguments {
     buffer: Region,
     stride: usize,
     visibility: Option<visibility::Input>,
+    filters: Option<prepared::Output>,
 }
 
 // The compiler contract has proved a common end and register rebasing
@@ -102,6 +104,7 @@ pub(in crate::metal) fn record(
         buffer,
         stride,
         visibility: None,
+        filters: None,
     }));
     Ok(Some(gpu))
 }
@@ -125,6 +128,9 @@ impl Arguments {
         if self.visibility.is_some() && dirs[fragment].is_none() {
             return Err("missing fragment visibility directory".into());
         }
+        if self.filters.is_some() && (dirs[fragment].is_none() || self.visibility.is_some()) {
+            return Err("missing or conflicting fragment filter directory".into());
+        }
         for (i, check) in dirs.into_iter().enumerate() {
             let Some(check) = check else { continue };
             let directory = pages
@@ -133,6 +139,12 @@ impl Arguments {
             let offset = self.status_offset(i);
             let (page, at) = self.buffer.range(offset, size_of::<Status>())?;
             let mut dispatch = directory.dispatch(root, super::reset(page, at));
+            if let Some(f) = self.filters.as_ref().filter(|_| i == fragment) {
+                if !matches!(directory.location, super::Location::Table { .. }) {
+                    return Err("fragment filters require a table".into());
+                }
+                f.reset()?;
+            }
             if let Some(v) = self.visibility.as_ref().filter(|_| i == fragment) {
                 if !matches!(directory.location, super::Location::Table { .. }) {
                     return Err("fragment visibility requires a table".into());
@@ -155,6 +167,7 @@ impl Arguments {
             }));
         }
         self.publish_visibility(keep);
+        self.publish_filters(keep);
         Ok(())
     }
 }

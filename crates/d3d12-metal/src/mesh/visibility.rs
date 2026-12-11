@@ -36,25 +36,7 @@ impl Companion {
         let Some(entry) = visibility::companion(ps).map_err(|e| e.to_string())? else {
             return Ok(None);
         };
-        // The preflight runs before the original mesh work. Exclude every
-        // possible writer. Keep the runtime's conservative UAV hazard masks
-        // intact even if native reflection proves the shader only reads.
-        let Some(NativeBindings::Dxil(rows)) = mesh.native_bindings.as_ref() else {
-            return Ok(None);
-        };
-        if rows.iter().any(|r| {
-            r.write
-                || r.atomic
-                || r.globally_coherent
-                || r.raster_ordered
-                || r.counter
-                || r.inactive.is_some()
-                || (r.class == DescriptorRangeType::Uav
-                    && (!r.read
-                        || r.kind != ResourceKind::Raw
-                        || r.count != Some(1)
-                        || r.index_value.is_some()))
-        }) {
+        if !read_only(mesh) {
             return Ok(None);
         }
         let mut key = KeyHasher::new("d3d12-metal fragment visibility compute v1");
@@ -75,6 +57,31 @@ impl Companion {
             .compute_pipeline_from_function(Some(self.key), library, &self.entry)
             .map_err(|e| format!("fragment visibility kernel {:032x}: {e}", self.key))
     }
+}
+
+pub(super) fn read_only(mesh: &CompiledShader) -> bool {
+    // The preflight runs before the original mesh work. Exclude every
+    // possible writer. Keep the runtime's conservative UAV hazard masks
+    // intact even if native reflection proves the shader only reads.
+    let Some(NativeBindings::Dxil(rows)) = mesh.native_bindings.as_ref() else {
+        return false;
+    };
+    if rows.iter().any(|r| {
+        r.write
+            || r.atomic
+            || r.globally_coherent
+            || r.raster_ordered
+            || r.counter
+            || r.inactive.is_some()
+            || (r.class == DescriptorRangeType::Uav
+                && (!r.read
+                    || r.kind != ResourceKind::Raw
+                    || r.count != Some(1)
+                    || r.index_value.is_some()))
+    }) {
+        return false;
+    }
+    true
 }
 
 pub(super) fn eligible(ds: &DepthStencilState, rs: &RasterState, blend: &BlendState) -> bool {

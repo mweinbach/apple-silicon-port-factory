@@ -46,6 +46,8 @@ mod reuse;
 mod shared_outputs;
 #[path = "indexed_draw/vertex.rs"]
 mod vertex;
+#[path = "indexed_draw/prepared.rs"]
+mod prepared;
 #[path = "indexed_draw/visibility.rs"]
 mod visibility;
 
@@ -170,13 +172,25 @@ impl Draw {
         argument: Param,
         count: u32,
     ) -> Self {
+        Self::with_tables(q, vs, ps, strip_cut, argument, count, 1)
+    }
+
+    fn with_tables(
+        q: &Queue,
+        vs: &[u8],
+        ps: &[u8],
+        strip_cut: u32,
+        argument: Param,
+        count: u32,
+        sampler_count: u32,
+    ) -> Self {
         let rs = signature(
             vec![
                 argument,
                 Param::DescriptorTable(vec![range(Class::Srv, 0, 0, 1, 0)]),
                 Param::DescriptorTable(vec![range(Class::Srv, 0, 2, 65, 2)]),
                 Param::DescriptorTable(vec![range(Class::Srv, 0, 1, count, 1)]),
-                Param::DescriptorTable(vec![range(Class::Sampler, 0, 0, 1, 0)]),
+                Param::DescriptorTable(vec![range(Class::Sampler, 0, 0, sampler_count, 0)]),
             ],
             vec![],
         );
@@ -254,7 +268,7 @@ impl Draw {
             graphics,
             alloc: CommandAllocator::new(ListType::Direct).unwrap(),
             heap: srv::new((TILE + 65) as u32, true, "draw tables").unwrap(),
-            samplers: samplers::new(1, true, "draw sampler").unwrap(),
+            samplers: samplers::new(sampler_count, true, "draw sampler").unwrap(),
             jobs: buffer(&[0; 2]).into(),
             streams: [buffer(&[7, 31]).into(), buffer(&[8, 63]).into()],
             a: colors_resource(q, [11., 22.]).into(),
@@ -642,6 +656,7 @@ pub(super) fn run(q: &Queue) {
     coordinate_clamps::run(q);
     loop_defaults::run(q);
     visibility::run(q);
+    prepared::run(q);
     quad_read_iterations(q);
     independent_loops(q);
     vertex::run(q);

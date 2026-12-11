@@ -135,6 +135,8 @@ pub struct MeshPipeline {
     /// Only installed on eligible read-only equality draws. Also prewarmed
     /// for the corresponding portable recipe, where depth state is absent.
     pub(crate) fragment_visibility: Option<Retained<MtlComputePso>>,
+    /// Same raster state, one checked selector kernel, separate device keys.
+    pub(crate) fragment_filters: Option<prepared::Pipelines>,
     pub depth_bounds: bool,
     pub rtv_formats: Vec<u32>,
     pub dsv_format: u32,
@@ -202,6 +204,7 @@ fn mtl_size(t: [u32; 3]) -> MTLSize {
 
 mod stages;
 mod visibility;
+mod prepared;
 
 impl MeshPipeline {
     #[inline(always)]
@@ -334,12 +337,18 @@ impl MeshPipeline {
             pso_opt_v2,
         );
         let mix = |base| mix_tbuf_cache_key(base, has_tbuf_r, has_tbuf_w, init_r, init_w);
-        let mut out = vec![Render(mix(pso_key))];
+        let primary = mix(pso_key);
+        let filters = prepared::Plan::for_draw(d, &mesh, pixel.as_deref(), primary)?;
+        let mut out = vec![Render(filters.as_ref().map_or(primary, |plan| plan.ordinary))];
         if with_icb {
             out.push(Render(mix(pso_key ^ MESH_ICB_PSO_KEY_SALT)));
         }
         if let Some(check) = visibility::Companion::plan(d, &mesh, pixel.as_deref())? {
             out.push(Compute(check.key));
+        }
+        if let Some(plan) = filters {
+            out.push(Compute(plan.check));
+            out.push(Render(plan.render));
         }
         Ok(out)
     }
@@ -483,12 +492,30 @@ impl MeshPipeline {
         let icb_base_key = pso_key ^ MESH_ICB_PSO_KEY_SALT;
         let primary_key =
             mix_tbuf_cache_key(pso_key, has_tbuf_r, has_tbuf_w, init_r, init_w);
+        let filter_plan = prepared::Plan::for_draw(d, &mesh, pixel.as_deref(), primary_key)?;
+        let (base_primary_key, primary_key) = if let Some(plan) = &filter_plan {
+            prepared::request_bindings(&desc);
+            // A filter plan excludes typed buffer specialization. Binding
+            // reflection is part of the device identity even at generation 0.
+            (plan.ordinary, plan.ordinary)
+        } else {
+            (pso_key, primary_key)
+        };
         let build_tok = lifecycle::begin_build();
         let (pso, build_meta) = cache
             .render_pipeline_with_meta(Some(primary_key), &desc)
             .map_err(|e| format!("mesh render pipeline: {e}"))?;
         let waves = stages::Waves::new(d, mesh.producer.is_native())?;
         waves.check(&pso)?;
+        let fragment_filters = filter_plan
+            .map(|plan| {
+                let lib = plib.as_deref().ok_or("missing filter library")?;
+                let prepared = plan.build(cache, lib, &build_desc(false))?;
+                waves.check(&prepared.render)?;
+                Ok::<_, String>(prepared)
+            })
+            .transpose()?
+            .filter(|pair| prepared::uses_root(&pso) && prepared::uses_root(&pair.render));
         let uid = next_pso_uid();
         let portable_recipe_key =
             (passtiming::enabled() || lifecycle::enabled() || cfg!(test)).then(|| {
@@ -509,7 +536,7 @@ impl MeshPipeline {
             pso_kind: "mesh",
             pso_uid: uid,
             portable_recipe_key,
-            base_device_key: Some(pso_key),
+            base_device_key: Some(base_primary_key),
             device_key: Some(primary_key),
             stages: stages.keys(),
             stage_producers: stages.producers(),
@@ -552,7 +579,7 @@ impl MeshPipeline {
                         as_has_fc: as_r || as_w,
                         ms_has_fc: ms_r || ms_w,
                         ps_has_fc: ps_r || ps_w,
-                        base_primary_key: pso_key,
+                        base_primary_key,
                         base_icb_key: icb_base_key,
                         base_contrib: contrib_key,
                         spec_read: AtomicU64::new(init_r),
@@ -722,6 +749,7 @@ impl MeshPipeline {
             depth_stencil: depth_stencil_state(&ds)?,
             native_depth: NativeDepth::new(mesh.producer.is_native(), d.dsv_format, &ds),
             fragment_visibility,
+            fragment_filters,
             depth_bounds: ds.depth_bounds,
             rtv_formats: d.rtv_formats.clone(),
             dsv_format: d.dsv_format,

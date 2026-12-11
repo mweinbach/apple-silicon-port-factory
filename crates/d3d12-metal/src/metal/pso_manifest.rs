@@ -2998,7 +2998,11 @@ mod tests {
                 let key = u128::from_str_radix(key.trim(), 16).unwrap();
                 m.entries
                     .iter()
-                    .find(|e| e.key == key && matches!(e.recipe, PsoRecipe::Graphics { .. }))
+                    .find(|e| {
+                        e.key == key && matches!(
+                            e.recipe, PsoRecipe::Graphics { .. } | PsoRecipe::Mesh { .. }
+                        )
+                    })
                     .unwrap_or_else(|| panic!("missing graphics recipe {key:032x}"))
             })
             .collect();
@@ -3029,14 +3033,13 @@ mod tests {
             dxil_metal::pso_cache::run_archive_only(|| {
                 for entry in &entries {
                     for expected in expected_keys_for_recipe(&m, entry, &load_rs).unwrap() {
-                        let ExpectedCacheKey::Render(key) = expected else {
-                            panic!("expected render key")
+                        let indexed = match expected {
+                            ExpectedCacheKey::Compute(k) => warm.has_indexed_compute_key(k),
+                            ExpectedCacheKey::Render(k) => warm.has_indexed_render_key(k),
                         };
-                        assert!(
-                            warm.has_indexed_render_key(key),
-                            "missing predicted key {key:032x}"
-                        );
-                        keys.insert(key);
+                        assert!(indexed, "missing predicted device key {expected:032x?}");
+                        eprintln!("recipe {:032x} archive {expected:032x?}", entry.key);
+                        keys.insert(expected);
                     }
                     replay_one_recipe(&warm, &m, entry, &load_rs).unwrap();
                 }

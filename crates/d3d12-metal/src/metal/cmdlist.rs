@@ -20,6 +20,7 @@ mod copy;
 mod depth_trace;
 mod draw;
 mod draw_copy;
+mod fragment_filters;
 mod fragment_visibility;
 mod encoder;
 mod exact_binds;

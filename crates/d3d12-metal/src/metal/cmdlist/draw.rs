@@ -760,7 +760,7 @@ impl CommandList {
         opening_pre_raster_reads: u8,
         captured: Option<&GraphicsPipeline>,
         observe: Option<&mut Option<usize>>,
-        visibility: Option<(u64, u64)>,
+        preflight: Option<super::fragment_filters::Preflight<'_>>,
     ) -> Result<(Retained<ProtocolObject<dyn MTL4RenderCommandEncoder>>, (usize, usize)), String> {
         let pso_rtv_override = captured.map(|p| p.rtv_formats.as_slice());
         if pso_rtv_override.is_none() && self.gfx.targets_clean {
@@ -1088,8 +1088,9 @@ impl CommandList {
         if let Some(pending) = &mut self.copy_pass {
             pending.check(&rp)?;
         }
-        if let Some((root, grid)) = visibility {
-            self.check_fragment_visibility(&rp, root, grid)?;
+        if let Some(check) = preflight {
+            self.check_fragment_visibility(&rp, check.root, check.grid)?;
+            *check.output = self.check_fragment_filters(check.root, check.grid)?;
         }
         // Arm only on a pass that was already opening. Never split an
         // ordinary pass, reuse a guest query, or infer actions on a kept pass.
@@ -2406,7 +2407,7 @@ impl CommandList {
         ),
         String,
     > {
-        self.begin_mesh_for(indirect, false, None)
+        self.begin_mesh_for(indirect, false, None).map(|(e, p, _)| (e, p))
     }
 
     /// Prepare the open render pass for a mesh-shader draw. When `icb_vtx_expand` is true,
@@ -2422,6 +2423,7 @@ impl CommandList {
         (
             Retained<ProtocolObject<dyn MTL4RenderCommandEncoder>>,
             Arc<crate::mesh::MeshPipeline>,
+            Option<u64>,
         ),
         String,
     > {
@@ -2485,8 +2487,11 @@ impl CommandList {
             mesh_pre
         };
         self.bar.opening_pre_raster_stages = sync_pre;
-        let visibility = plain_grid.filter(|_| p.fragment_visibility.is_some()).map(|g| (root, g));
-        let enc_res = unsafe { self.open_draw_encoder(eff_reads, None, None, visibility) };
+        let mut output = None;
+        let preflight = plain_grid
+            .filter(|_| p.fragment_visibility.is_some() || p.fragment_filters.is_some())
+            .map(|grid| super::fragment_filters::Preflight { root, grid, output: &mut output });
+        let enc_res = unsafe { self.open_draw_encoder(eff_reads, None, None, preflight) };
         self.bar.opening_pre_raster_stages = PRE_RASTER;
         self.bar.opening_render_split_ok = false;
         let (e, size) = match enc_res {
@@ -2583,7 +2588,7 @@ impl CommandList {
             ran |= MTLStages::Fragment;
         }
         self.note_stage_ran(ran);
-        Ok((e, p))
+        Ok((e, p, output))
     }
 }
 
