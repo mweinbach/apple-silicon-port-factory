@@ -28,6 +28,8 @@ pub struct Passes {
     pub ordered_saturate: bool,
     /// Drop redundant upper bounds on the matching false branch.
     pub bounded_saturates: bool,
+    /// Use native float min/max when a literal excludes zero, denormals and NaNs.
+    pub normal_bounds: bool,
     /// Reuse a dominating scale in a falling saturated ramp.
     pub falling_ramps: bool,
     /// Lower unordered inequalities as the complement of a single ordered test.
@@ -190,6 +192,7 @@ impl Passes {
         native_saturate: false,
         ordered_saturate: false,
         bounded_saturates: false,
+        normal_bounds: false,
         falling_ramps: false,
         complement_comparisons: false,
         half_widen: false,
@@ -279,6 +282,7 @@ impl Default for Passes {
             native_saturate: cfg!(feature = "experimental-native-saturate"),
             ordered_saturate: cfg!(feature = "experimental-ordered-saturate"),
             bounded_saturates: cfg!(feature = "experimental-bounded-saturates"),
+            normal_bounds: cfg!(feature = "experimental-normal-bounds"),
             falling_ramps: cfg!(feature = "experimental-falling-ramps"),
             complement_comparisons: cfg!(feature = "experimental-complement-comparisons"),
             half_widen: cfg!(feature = "experimental-half-widen"),
@@ -564,6 +568,28 @@ pub(super) fn run_with(
     }
     if passes.bounded_saturates && plan.ordered_saturate {
         bounded::upper_bounds(ir, plan, &mut changes)?;
+    }
+    if passes.normal_bounds {
+        for i in ir.blocks.iter().flat_map(|b| &b.code) {
+            let Op::Dx {
+                opcode: op @ (35 | 36),
+                ..
+            } = i.op
+            else {
+                continue;
+            };
+            let Some(id) = i.result else { continue };
+            if i.args.iter().any(|&arg| {
+                bits(&ir.values, arg).is_some_and(|word| identities::normal_bound(op, word))
+            }) {
+                plan.normal_bounds.insert(id);
+                changes.push(Optimization::inst(
+                    "normal_bounds",
+                    i,
+                    "use a numeric extremum whose literal excludes zero and subnormal results",
+                ));
+            }
+        }
     }
     if passes.half_widen && super::wave::is_compute(ir) {
         for i in ir.blocks.iter().flat_map(|b| &b.code) {

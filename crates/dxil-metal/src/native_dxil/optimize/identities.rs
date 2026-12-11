@@ -67,10 +67,33 @@ pub(super) fn observe(
     None
 }
 
+// A positive normal lower bound or negative normal upper bound rules
+// out zero and denormal results. A NaN always loses to the literal and
+// ties have identical bits. No assumptions about the other operand.
+pub(super) fn normal_bound(op: u32, word: u32) -> bool {
+    let x = f32::from_bits(word);
+    x.is_normal() && matches!((op, x.is_sign_positive()), (35, true) | (36, false))
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{rewrite, Rewrite};
     use super::*;
+
+    #[test]
+    fn normal_bound_requires_the_matching_sign_and_a_finite_normal() {
+        for sign in [0, 0x8000_0000] {
+            for mag in [0, 1, 0x007f_ffff, 0x7f80_0000, 0x7f80_0001, 0x7fc0_0000] {
+                assert!(!normal_bound(35, mag | sign));
+                assert!(!normal_bound(36, mag | sign));
+            }
+            for mag in [0x0080_0000, 0x3f80_0000, 0x7f7f_ffff] {
+                assert_eq!(normal_bound(35, mag | sign), sign == 0);
+                assert_eq!(normal_bound(36, mag | sign), sign != 0);
+                assert!(!normal_bound(37, mag | sign));
+            }
+        }
+    }
 
     #[test]
     fn cancel_inverse_pairs_and_rewrite_uses_in_branches_and_phis() {

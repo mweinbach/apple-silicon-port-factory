@@ -896,6 +896,11 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
         Op::Dx { opcode, .. } if super::math::signature(opcode).is_some() => {
             if let Some(&keep) = i.result.and_then(|id| plan.coordinate_clamps.get(&id)) {
                 v(keep)?
+            } else if matches!(opcode, 35 | 36)
+                && i.result.is_some_and(|id| plan.normal_bounds.contains(&id))
+            {
+                let op = if opcode == 35 { "fmax" } else { "fmin" };
+                format!("metal::{op}({}, {})", v(0)?, v(1)?)
             } else {
                 let args = (0..a.len()).map(v).collect::<Result<Vec<_>>>()?;
                 super::math::expression(opcode, &args)?

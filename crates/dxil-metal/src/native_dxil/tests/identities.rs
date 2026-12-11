@@ -384,3 +384,38 @@ fn bounded_saturates_keep_the_ordered_zero_guard_and_validate_new_ssa() {
         }
     }
 }
+
+pub(super) const NORMAL_BOUNDS: &[u8] = include_bytes!("../fixtures/normal_bounds.dxil");
+
+#[test]
+fn normal_bounds_keep_zero_ties_and_unbounded_extrema_on_the_checked_path() {
+    let rs = waves::two_buffers(RootDescriptorKind::Srv);
+    let opts = CompileOptions::default();
+    for base in [Passes::NONE, Passes::default()] {
+        let lower = |code: &[u8], normal_bounds| {
+            translate_with_passes(
+                &CompileRequest::new(code, Some(&rs), &opts),
+                Passes {
+                    normal_bounds,
+                    ..base
+                },
+            )
+            .unwrap()
+        };
+        // A positive minimum and a zero lower bound still use the original helpers.
+        assert_eq!(lower(CLAMPS, false), lower(CLAMPS, true));
+        let control = lower(NORMAL_BOUNDS, false);
+        let mut fast = lower(NORMAL_BOUNDS, true);
+        assert_eq!(fast.msl.matches(" = metal::fmax(").count(), 2);
+        assert_eq!(fast.msl.matches(" = metal::fmin(").count(), 2);
+        let n = fast.optimizations.len();
+        fast.optimizations
+            .retain(|item| item.pass != "normal_bounds");
+        assert_eq!(fast.optimizations.len() + 4, n);
+        fast.msl = fast
+            .msl
+            .replace(" = metal::fmax(", " = pf_max(")
+            .replace(" = metal::fmin(", " = pf_min(");
+        assert_eq!(control, fast);
+    }
+}

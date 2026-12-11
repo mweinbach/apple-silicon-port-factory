@@ -625,3 +625,82 @@ fn bounded_saturates_and_ramps() {
         }
     }
 }
+
+fn check_normal_bounds(reference: bool) {
+    use super::super::identities::NORMAL_BOUNDS;
+    let g = Gpu::new();
+    let rs = super::super::waves::two_buffers(RootDescriptorKind::Srv);
+    let opts = CompileOptions::default();
+    let req = CompileRequest::new(NORMAL_BOUNDS, Some(&rs), &opts);
+    let mut data = Vec::new();
+    let mut expected = Vec::new();
+    // Work directly in binary32 encodings. Do not let host arithmetic
+    // quiet a signaling NaN, canonicalize a zero or flush a tiny input.
+    const SIGN: u32 = 1 << 31;
+    const TINY: u32 = 0x0080_0000;
+    const FLOOR: u32 = 0x38d1_b717;
+    const CEILING: u32 = 0x3e80_0000;
+    for sign in [0, SIGN] {
+        let powers = (0..=255u32).flat_map(|exp| {
+            [0, 1, 0x003f_ffff, 0x0040_0000, 0x007f_ffff].map(|frac| (exp << 23) | frac)
+        });
+        for mag in powers.chain([
+            FLOOR - 1,
+            FLOOR,
+            FLOOR + 1,
+            CEILING - 1,
+            CEILING,
+            CEILING + 1,
+        ]) {
+            data.extend([mag | sign, 0xcccc_cccc, 0xdddd_dddd, 0xeeee_eeee]);
+            let numeric = mag <= 0x7f80_0000;
+            let positive = if numeric && sign == 0 { mag } else { 0 };
+            let negative = if numeric && sign != 0 { mag } else { 0 };
+            expected.extend([
+                positive.max(FLOOR),
+                positive.max(TINY),
+                SIGN | negative.max(CEILING),
+                SIGN | negative.max(TINY),
+            ]);
+        }
+    }
+    let verify = |k: &Kernel| {
+        let got = super::waves::dispatch(
+            &g,
+            k,
+            &rs,
+            &data,
+            data.len(),
+            [(data.len() / 4).try_into().unwrap(), 1, 1],
+        );
+        for (i, (&a, &b)) in got.iter().zip(&expected).enumerate() {
+            assert_eq!(a, b, "input {:08x}, lane {}", data[i & !3], i % 4);
+        }
+    };
+    for normal_bounds in [false, true] {
+        let t = translate_with_passes(
+            &req,
+            Passes {
+                normal_bounds,
+                ..Passes::default()
+            },
+        )
+        .unwrap();
+        verify(&g.native(&t));
+    }
+    if reference {
+        verify(&g.reference(&req));
+    }
+}
+
+#[test]
+#[ignore = "requires physical Metal 4 and the Metal compiler"]
+fn normal_bounds_special_values() {
+    check_normal_bounds(false);
+}
+
+#[test]
+#[ignore = "requires physical Metal 4 and the reference converter"]
+fn compare_normal_bounds_special_values() {
+    check_normal_bounds(true);
+}
