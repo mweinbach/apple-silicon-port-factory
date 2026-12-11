@@ -12,6 +12,7 @@ pub(in crate::native_dxil) struct Filters {
     pub helpers: String,
     pub squares: bool,
     pub scales: bool,
+    pub endpoints: bool,
     pub shared_isotropic: bool,
     pub single_lines: BTreeSet<Id>,
 }
@@ -230,6 +231,7 @@ impl SampleGuards {
             "  return pf_short_apply(t, smp, as_type<float>(uint(smp.meta)), pf_pos, fp, last);
 }\n",
         );
+        let endpoints = passes.prepared_endpoints && !plan.shared_levels.is_empty();
         if !plan.shared_levels.is_empty() {
             header(
                 &mut helpers,
@@ -237,17 +239,23 @@ impl SampleGuards {
                 self.level_table,
                 "float pf_level",
             );
-            helpers.push_str(
+            // The original call still checks for a null before sampling.
+            // Only the checked callers remap upper requests to a level
+            // guaranteed to reach the last mip of the actual view.
+            helpers.push_str(if endpoints {
+                "  return t.tex.sample(smp.state, pf_pos, level(pf_level), int2(0));\n}\n"
+            } else {
                 "  float m = pf_level == 0.0f ? 0.0f : float(t.tex.get_num_mip_levels() - 1u);
   return t.tex.sample(smp.state, pf_pos, level(m), int2(0));
-}\n",
-            );
+}\n"
+            });
         }
         Some(Filters {
             checks,
             helpers,
             squares,
             scales,
+            endpoints,
             shared_isotropic,
             single_lines,
         })

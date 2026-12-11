@@ -596,7 +596,19 @@ pub(super) fn emit(
         }
         let r = &plan.access[plan.handles[&i.args[0]]];
         let spatial = shape(r.kind)?.sample_spatial(ir, &i.args[2..6])?;
-        let lod = value(ir, i.args[9])?;
+        let lod = if plan.prepared_gradients && plan.prepared_endpoints {
+            // Requirements::emit checked the smallest upper request plus
+            // sampler bias against the largest last level. Use that proof
+            // even if the original unbiased argument was below this mip.
+            let last = crate::native_dxil::indexed::draw::prepared::MAX_LEVELS - 1;
+            match crate::native_dxil::optimize::bits(&ir.values, i.args[9]) {
+                Some(0) => "0.0f".to_owned(),
+                Some(0x0080_0000..=0x7f7f_ffff) => format!("{last}.0f"),
+                _ => return Err(invalid("unproved checked mip endpoint")),
+            }
+        } else {
+            value(ir, i.args[9])?
+        };
         let sampler = plan.sample_guards.arguments(plan, i, false)?;
         writeln!(
             output,

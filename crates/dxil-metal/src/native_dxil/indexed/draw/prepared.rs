@@ -6,6 +6,10 @@ use super::{visibility, Plan, Shader, ShaderStage};
 use crate::native_dxil::{invalid, FragmentGradient, Optimization, Result};
 use crate::{CompiledShader, ShaderProducer};
 
+/// Both the probe and the endpoint code generator use this limit. The
+/// highest admitted level is representable exactly by the hardware sampler.
+pub(in crate::native_dxil) const MAX_LEVELS: u32 = 16;
+
 /// A private result of one dispatch. The two group counts can be consumed
 /// as indirect mesh arguments only after the compute writes are visible.
 /// Bind a fresh record to buffer 3. Buffer 2 is the draw's unchanged
@@ -224,6 +228,15 @@ pub(in crate::native_dxil) fn emit(
             reason: "check square power-of-two views before sharing two-tap footprints".into(),
         });
     }
+    if filters.endpoints {
+        changes.push(Optimization {
+            pass: "prepared_endpoints",
+            block: 0,
+            instruction: None,
+            value: None,
+            reason: "use the hardware view clamp at verified first and last mip levels".into(),
+        });
+    }
     if filters.scales {
         changes.push(Optimization {
             pass: "prepared_scales",
@@ -284,6 +297,7 @@ pub(in crate::native_dxil) fn emit(
     plan.prepared_reads = reads;
     plan.prepared_sizes = sizes;
     plan.prepared_squares = filters.squares;
+    plan.prepared_endpoints = filters.endpoints;
     if live {
         plan.prepared_regions = regions.into_keys().collect();
     }
@@ -295,6 +309,7 @@ pub(in crate::native_dxil) fn emit(
     plan.prepared_regions.clear();
     plan.prepared_single_lines.clear();
     plan.prepared_squares = false;
+    plan.prepared_endpoints = false;
     plan.prepared_sizes = false;
     plan.prepared_reads.clear();
     plan.page_runs.prepared = None;
@@ -371,7 +386,7 @@ static uint pf_check_filters(constant uint* shadow) {{
         constant auto& t = *reinterpret_cast<constant View*>(d->views + 3ul * ulong(slot));
         if (uint(t.meta >> 32) != 0u || is_null_texture(t.tex)) return 12u;
 {shape}        uint levels = t.tex.get_num_mip_levels();
-        if (levels == 0u || levels > 16u) return 13u;
+        if (levels == 0u || levels > {MAX_LEVELS}u) return 13u;
         high = max(high, levels);
         return 0u;
     }};
