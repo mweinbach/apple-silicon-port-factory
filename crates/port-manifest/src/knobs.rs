@@ -5048,6 +5048,7 @@ mod tests {
     /// Standard host OS, Cargo, toolchain, SDK, and subprocess-test harness env vars
     /// that are intentionally external to the Port Factory knob registry.
     const STANDARD_EXTERNAL_ENV_VARS: &[&str] = &[
+        "CARGO_CFG_FEATURE",
         "CARGO_MANIFEST_DIR",
         "CARGO_PKG_NAME",
         "CARGO_TARGET_DIR",
