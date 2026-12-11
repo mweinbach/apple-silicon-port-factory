@@ -18,10 +18,10 @@ bad command, invalid readback or differing result fails the run.
 
 Each run visits all 2³² binary32 encodings. Every invocation handles
 128 consecutive inputs. Each SIMD group returns its first word, count
-and checksum, four raw results for its first input and three vectors of
+and checksum, four raw results for its first input and four vectors of
 counters. The CPU verifies these checks, both guard rows and complete
 interval coverage. The kernel compares every word, using integer operations
-for the reference. On a 32-lane GPU the shared buffer is 82,080 bytes.
+for the reference. On a 32-lane GPU the shared buffer is 98,496 bytes.
 Only one command is in flight. Run once with Metal validation disabled
 and once with it enabled. The script requires agreement between runs.
 
@@ -31,6 +31,12 @@ and once with it enabled. The script requires agreement between runs.
 * The ordered form and the numeric form must match the original bits.
   The lower-only form is compared on the false edge of the ordered
   greater-than-one test, including unordered inputs.
+* The unsigned upper cap must match every result. The inline expression
+  `saturate(1 - saturate((x - 0.5) * 2))` must also agree with an
+  independent reference. Its interior is exactly 8,388,607 representable
+  inputs. Outside that interval the expected result is zero or one.
+  NaNs yield one after the subtraction. A standalone clamp result alone
+  cannot certify the expression after the compiler combines its operations.
 * Four constant bounds test both operand orders, both signs and the
   smallest positive and negative normal magnitudes. A normal positive
   floor or negative ceiling excludes a denormal result and a tie

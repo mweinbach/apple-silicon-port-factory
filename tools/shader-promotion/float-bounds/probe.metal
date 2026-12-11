@@ -13,6 +13,9 @@ static __attribute__((noinline)) float ordered(float x) {
 static __attribute__((noinline)) float numeric(float x) {
     return metal::fmin(1.0f, metal::fmax(0.0f, x));
 }
+static __attribute__((noinline)) float integer_cap(float x) {
+    return as_type<float>(min(as_type<uint>(metal::fmax(0.0f, x)), 0x3f800000u));
+}
 static __attribute__((noinline)) float lower(float x) {
     return metal::fmax(0.0f, x);
 }
@@ -21,7 +24,7 @@ static __attribute__((noinline)) float upper(float x) {
 }
 
 struct Row {
-    uint4 origin, stats, clamps, limits, sample;
+    uint4 origin, stats, clamps, limits, sample, composed;
 };
 
 kernel void check_words(constant uint& start [[buffer(0)]],
@@ -31,7 +34,7 @@ kernel void check_words(constant uint& start [[buffer(0)]],
                         uint width [[threads_per_simdgroup]]) {
     uint4 stats = 0u, clamps = 0u, limits = 0u;
     uint first = start + tid * 128u;
-    uint4 sample = 0u;
+    uint4 sample = 0u, composed = 0u;
     uint checksum = 0u;
 #pragma clang loop unroll(disable)
     for (uint j = 0; j < 128u; ++j) {
@@ -47,6 +50,16 @@ kernel void check_words(constant uint& start [[buffer(0)]],
         uint b = as_type<uint>(ordered(x));
         uint c = as_type<uint>(numeric(x));
         uint d = as_type<uint>(lower(x));
+        uint e = as_type<uint>(integer_cap(x));
+        // Exercise the whole falling ramp in one optimization unit. Integer
+        // numerators in (1/2, 1) give an exact complement in units of 2^-23.
+        float y = (x - 0.5f) * 2.0f;
+        float inner = as_type<float>(min(as_type<uint>(metal::fmax(0.0f, y)), 0x3f800000u));
+        uint ramp = min(as_type<uint>(metal::fmax(0.0f, 1.0f - inner)), 0x3f800000u);
+        uint expected_ramp = pos <= 0x3f000000u ? 0x3f800000u :
+            pos >= 0x3f800000u ? 0u : as_type<uint>(float(0x3f800000u - pos) * 0x1p-23f);
+        composed += uint4(e != a, ramp != expected_ramp, nan && ramp != 0x3f800000u,
+                          0x3f000000u < pos && pos < 0x3f800000u);
         uint reverse = as_type<uint>(lower(upper(x)));
         if (j == 0u) sample = uint4(a, b, c, d);
         // The upper-only proof excludes values > 1. It admits NaNs on
@@ -68,7 +81,8 @@ kernel void check_words(constant uint& start [[buffer(0)]],
     stats = simd_sum(stats);
     clamps = simd_sum(clamps);
     limits = simd_sum(limits);
+    composed = simd_sum(composed);
     if (lane == 0u) {
-        out[tid / width] = {uint4(first, n, total, width), stats, clamps, limits, sample};
+        out[tid / width] = {uint4(first, n, total, width), stats, clamps, limits, sample, composed};
     }
 }

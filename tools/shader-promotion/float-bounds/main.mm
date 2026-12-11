@@ -15,9 +15,9 @@ static void require(bool good, const char *message, NSError *error = nil) {
 }
 
 struct Row {
-    uint32_t origin[4], stats[4], clamps[4], limits[4], sample[4];
+    uint32_t origin[4], stats[4], clamps[4], limits[4], sample[4], composed[4];
 };
-static_assert(sizeof(Row) == 80);
+static_assert(sizeof(Row) == 96);
 
 static uint32_t positive(uint32_t word) {
     return word < 0x00800000u || word > 0x7f800000u ? 0u : word;
@@ -55,6 +55,7 @@ int main(int argc, char **argv) {
         Row guard;
         memset(&guard, 0xf3, sizeof(guard));
         uint64_t total = 0, stats[4] = {}, clamps[4] = {}, limits[4] = {}, samples = 0;
+        uint64_t composed[4] = {};
         uint32_t firstFailure = 0;
         bool good = true;
         for (uint64_t base = 0; base < End; base += Batch) {
@@ -86,8 +87,10 @@ int main(int argc, char **argv) {
                         stats[k] += r.stats[k];
                         clamps[k] += r.clamps[k];
                         limits[k] += r.limits[k];
+                        composed[k] += r.composed[k];
                         samples += r.sample[k] != (k < 3 ? std::min(0x3f800000u, p) : p);
-                        if (good && (r.clamps[k] || r.limits[k] || samples || r.stats[2])) {
+                        if (good && (r.clamps[k] || r.limits[k] || (k < 3 && r.composed[k]) ||
+                                     samples || r.stats[2])) {
                             good = false;
                             firstFailure = uint32_t(x);
                         }
@@ -104,6 +107,8 @@ int main(int argc, char **argv) {
         show("nan,reversed_wrong,reversed_unexpected,positive_tiny", stats);
         show("original,ordered,numeric,lower", clamps);
         show("positive_right,positive_left,negative_right,negative_left", limits);
+        show("integer_cap,ramp,nan_ramp,interior", composed);
+        require(composed[3] == 8388607, "incorrect ramp interval");
         require(total == End, "incomplete binary32 coverage");
         require(good, "discrepancy in a checked output");
         require(stats[0] == 16777214 && stats[1] == stats[0] && !stats[2] && stats[3] == 8388607,
