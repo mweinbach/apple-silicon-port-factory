@@ -107,10 +107,16 @@ class FragmentProfiles(unittest.TestCase):
                     profiles.check_features(actual, ["metal", *wrong])
             row = actual
         self.assertEqual(len(row), 72)
+        observed = ["experimental-observed-extrema", "experimental-positive-roots"]
         slim = sorted([*row, "experimental-prepared-channels"])
         filtered = sorted([*slim, "experimental-loop-defaults", "experimental-line-blends"])
         blends = sorted([*row, "experimental-loop-defaults", "experimental-line-blends"])
         for profile, expected in [
+            ("checked-floats", sorted([*slim, *observed])),
+            ("checked-float-blends", sorted([*filtered, *observed])),
+            ("checked-float-bounds", sorted([*filtered, *observed, "experimental-normal-bounds"])),
+            ("checked-span-floats", sorted([*blends, *observed])),
+            ("checked-span-float-bounds", sorted([*blends, *observed, "experimental-normal-bounds"])),
             ("checked-channels", slim),
             ("checked-channel-blends", filtered),
             ("checked-channel-bounds", sorted([*filtered, "experimental-normal-bounds"])),
