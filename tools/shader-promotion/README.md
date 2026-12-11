@@ -83,6 +83,13 @@ Use the trial only in the isolated B process. Unfiltered `prefer-native` can
 change more recipes and cannot serve as B. Rebuild and start a new study if
 a producer, layout, target or decision changes.
 
+## Check fragment draws
+
+The [physical draw verifier](FRAGMENT_DRAWS.md) checks the route, pixels
+and validation logs for one generated fixture in two fresh processes.
+Use it to test descriptor faults and recovery before replaying original
+game draws. Fixture checks alone cannot qualify a performance change.
+
 ## Check binary32 bounds
 
 Use the [float bounds test](float-bounds/README.md) for bitwise comparisons
