@@ -78,30 +78,31 @@ fn share_samples_only_with_both_checked_wrappers() {
     }
 }
 
-#[test]
-fn simplify_only_fixed_and_interior_line_blends() {
+fn check_line_transform(
+    pass: &str,
+    toggle: impl Fn(Passes, bool) -> Passes,
+    restore: impl Fn(&str, usize) -> String,
+) {
     let rs = layout();
     let opts = CompileOptions::default();
     let lower = |code: &[u8], passes| {
         translate_with_passes(&CompileRequest::new(code, Some(&rs), &opts), passes).unwrap()
     };
-    let helpers = include_str!("../../../texture/line_blends.metal");
-    let enable = |p| Passes {
-        line_blends: true,
-        ..p
-    };
+    let enable = |p| toggle(p, true);
     for base in [Passes::NONE, Passes::default()] {
-        let control = Passes {
-            share_gradients: true,
-            short_gradient_lines: true,
-            primary_mip: true,
-            shared_sample_guards: true,
-            linear_mip_pairs: true,
-            shared_footprints: true,
-            footprint_edges: true,
-            line_blends: false,
-            ..base
-        };
+        let control = toggle(
+            Passes {
+                share_gradients: true,
+                short_gradient_lines: true,
+                primary_mip: true,
+                shared_sample_guards: true,
+                linear_mip_pairs: true,
+                shared_footprints: true,
+                footprint_edges: true,
+                ..base
+            },
+            false,
+        );
         for code in [LEVELS, MS, VS] {
             assert_eq!(lower(code, control), lower(code, enable(control)));
         }
@@ -133,37 +134,64 @@ fn simplify_only_fixed_and_interior_line_blends() {
                 };
                 let before = lower(code, passes);
                 let mut after = lower(code, enable(passes));
-                assert_eq!(after.msl.matches(helpers).count(), 1);
-                let mut body = after.msl.replace(helpers, "");
                 let n = if code == APART && !shared_line_samples {
                     2
                 } else {
                     1
                 };
-                assert_eq!(body.matches("return pf_between(").count(), n);
-                assert_eq!(body.matches("return pf_midpoint(").count(), n + 1);
-                assert_eq!(
-                    body.matches("if (l == base) return a;\n  return pf_between(")
-                        .count(),
-                    n
-                );
-                body = body.replace(
-                    "pf_midpoint(pf_tap(pf_pos - delta, l), pf_tap(pf_pos + delta, l))",
-                    "pf_weighted(pf_tap(pf_pos - delta, l), pf_tap(pf_pos + delta, l), 0.5f)",
-                );
-                body = body.replace(
-                    "pf_midpoint(a, sample_at(second, m))",
-                    "pf_weighted(a, sample_at(second, m), 0.5f)",
-                );
-                after.msl = body.replace(
-                    "pf_between(a, at(base + 1.0f), l - base)",
-                    "pf_weighted(a, at(base + 1.0f), l - base)",
-                );
+                after.msl = restore(&after.msl, n);
                 let count = after.optimizations.len();
-                after.optimizations.retain(|o| o.pass != "line_blends");
+                after.optimizations.retain(|o| o.pass != pass);
                 assert_eq!(after.optimizations.len() + 1, count);
                 assert_eq!(before, after);
             }
         }
     }
+}
+
+#[test]
+fn simplify_only_fixed_and_interior_line_blends() {
+    check_line_transform(
+        "line_blends",
+        |p, line_blends| Passes { line_blends, ..p },
+        |msl, n| {
+            let helpers = include_str!("../../../texture/line_blends.metal");
+            assert_eq!(msl.matches(helpers).count(), 1);
+            let mut body = msl.replace(helpers, "");
+            assert_eq!(body.matches("return pf_between(").count(), n);
+            assert_eq!(body.matches("return pf_midpoint(").count(), n + 1);
+            assert_eq!(
+                body.matches("if (l == base) return a;\n  return pf_between(")
+                    .count(),
+                n
+            );
+            body = body.replace(
+                "pf_midpoint(pf_tap(pf_pos - delta, l), pf_tap(pf_pos + delta, l))",
+                "pf_weighted(pf_tap(pf_pos - delta, l), pf_tap(pf_pos + delta, l), 0.5f)",
+            );
+            body = body.replace(
+                "pf_midpoint(a, sample_at(second, m))",
+                "pf_weighted(a, sample_at(second, m), 0.5f)",
+            );
+            body.replace(
+                "pf_between(a, at(base + 1.0f), l - base)",
+                "pf_weighted(a, at(base + 1.0f), l - base)",
+            )
+        },
+    );
+}
+
+#[test]
+fn cap_short_line_lods_before_taking_the_numeric_lower_bound() {
+    check_line_transform(
+        "line_extrema",
+        |p, line_extrema| Passes { line_extrema, ..p },
+        |msl, n| {
+            let old = "float l = min(last, pf_max(0.0f, pf_min(last, lod)));";
+            let new = "float l = metal::fmax(0.0f, metal::fmin(last, lod));";
+            assert_eq!(msl.matches(new).count(), n);
+            assert!(!msl.contains(old));
+            msl.replace(new, old)
+        },
+    );
 }

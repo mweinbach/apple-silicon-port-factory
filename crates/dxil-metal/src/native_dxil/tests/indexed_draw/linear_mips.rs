@@ -17,6 +17,8 @@ fn linear_mips_and_endpoints_require_their_own_shared_guard() {
             shared_sample_guards: true,
             primary_mip: true,
             linear_mip_pairs: true,
+            // The clamp has its own pass record and a dedicated differential test.
+            line_extrema: false,
             compact_footprints: false,
             shared_ellipse: false,
             shared_line_samples: false,

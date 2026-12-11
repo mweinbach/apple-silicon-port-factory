@@ -16,6 +16,7 @@ pub(in crate::native_dxil) struct SampleGuards {
     pub(super) level_table: Option<u32>,
     pub(super) linear_mip_pairs: bool,
     pub(super) line_blends: bool,
+    pub(super) line_extrema: bool,
     pub(super) footprints: BTreeMap<Id, Id>,
     footprint_edges: bool,
     pub(super) outline_footprints: bool,
@@ -140,6 +141,14 @@ impl SampleGuards {
                         rows[0].0,
                         "share one short gradient line across adjacent full-range linear mips",
                     ));
+                    if passes.line_extrema {
+                        out.line_extrema = true;
+                        changes.push(Optimization::inst(
+                            "line_extrema",
+                            rows[0].0,
+                            "clamp a short line to its upper mip before the lower endpoint",
+                        ));
+                    }
                     if passes.line_blends {
                         out.line_blends = true;
                         changes.push(Optimization::inst(

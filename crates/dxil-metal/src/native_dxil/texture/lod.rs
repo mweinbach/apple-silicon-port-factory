@@ -195,10 +195,18 @@ const RESCALE_FOOTPRINT: &str = "  uint pf_limits = uint(smp.meta >> 32);
     return pf_grad_other(t, smp, pf_pos, pf_dx, pf_dy);
   auto fp = pf_rescale(line, size.x);\n";
 
-fn sample_pair_body(s: &mut String, line_blends: bool) {
+fn sample_pair_body(s: &mut String, guards: &super::sample_guards::SampleGuards) {
+    // The upper endpoint is a finite nonnegative mip index. Take it
+    // first so a NaN LOD selects the last level, including when the
+    // view has only one level. Both endpoints are already in range.
+    // The only consumers are floor, the exact-level test and l - base.
+    s.push_str(if guards.line_extrema {
+        "  float l = metal::fmax(0.0f, metal::fmin(last, lod));\n"
+    } else {
+        "  float l = min(last, pf_max(0.0f, pf_min(last, lod)));\n"
+    });
     s.push_str(
-        "  float l = min(last, pf_max(0.0f, pf_min(last, lod)));
-  float base = floor(l);
+        "  float base = floor(l);
   auto sample_at = [&](float2 uv, float l) { return t.tex.sample(smp.state, uv, level(l), int2(0, 0)); };
   float2 delta = (fp.span / 2.0f) * 0.5f;
   bool one = fp.taps == 1u;
@@ -209,7 +217,7 @@ fn sample_pair_body(s: &mut String, line_blends: bool) {
     if (one) return a;
 ",
     );
-    s.push_str(if line_blends {
+    s.push_str(if guards.line_blends {
         "    return pf_midpoint(a, sample_at(second, m));\n"
     } else {
         "    return pf_weighted(a, sample_at(second, m), 0.5f);\n"
@@ -220,7 +228,7 @@ fn sample_pair_body(s: &mut String, line_blends: bool) {
   if (l == base) return a;
 ",
     );
-    s.push_str(if line_blends {
+    s.push_str(if guards.line_blends {
         "  return pf_between(a, at(base + 1.0f), l - base);\n}\n"
     } else {
         "  return pf_weighted(a, at(base + 1.0f), l - base);\n}\n"
@@ -298,7 +306,7 @@ pub(in crate::native_dxil) fn shared_gradients(
     constant PFSampler& smp, float bias, float2 pf_pos, PFFootprint fp, float last) {
   float lod = fp.lod + bias;\n",
             );
-            sample_pair_body(s, guards.line_blends);
+            sample_pair_body(s, guards);
         }
         let sample_pair = |s: &mut String| {
             if guards.shared_line_samples {
@@ -307,7 +315,7 @@ pub(in crate::native_dxil) fn shared_gradients(
                 );
             } else {
                 s.push_str("  float lod = fp.lod + as_type<float>(uint(smp.meta));\n");
-                sample_pair_body(s, guards.line_blends);
+                sample_pair_body(s, guards);
             }
         };
         if guards.footprints.len() < plan.shared_gradients.len() {
