@@ -1,19 +1,23 @@
 //! Prepay only checks that are identical for every invocation of a draw.
 //! Collect requirements from the verified calls, never from a capture.
-use super::{header, table_slot, Kind, Plan, SampleGuards, Shader};
+use super::{header, table_slot, Id, Kind, Plan, SampleGuards, Shader};
 use crate::native_dxil::optimize;
-use std::{collections::BTreeMap, fmt::Write};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write,
+};
 
 pub(in crate::native_dxil) struct Filters {
     pub checks: String,
     pub helpers: String,
     pub squares: bool,
     pub shared_isotropic: bool,
+    pub single_lines: BTreeSet<Id>,
 }
 
 #[derive(Default)]
 struct Requirements {
-    isotropic: bool,
+    single: Vec<Id>,
     line: bool,
     first: bool,
     upper: Option<u32>,
@@ -23,7 +27,7 @@ impl Requirements {
     // Compare every sampler to the largest mip interval visited by the
     // domain. A single-level view, or a smaller interval, is safe too.
     fn emit(&self, s: &mut String, table: u32, slot: u32) -> Option<()> {
-        let reject = match (self.isotropic, self.line) {
+        let reject = match (!self.single.is_empty(), self.line) {
             (true, false) => "mode != 0xa1u",
             (false, true) => "mode != 0xb2u",
             (false, false) => "(mode != 0xa1u && mode != 0xb2u)",
@@ -91,7 +95,7 @@ impl SampleGuards {
                 if self.footprints.contains_key(&id) {
                     req.line = true;
                 } else {
-                    req.isotropic = true;
+                    req.single.push(id);
                 }
             } else {
                 match optimize::bits(&ir.values, *i.args.get(9)?)? {
@@ -113,11 +117,18 @@ impl SampleGuards {
             return None;
         }
         let mut checks = String::new();
-        for ((table, slot), req) in slots {
+        let mut single_lines = BTreeSet::new();
+        for ((table, slot), mut req) in slots {
+            // Only a repeated footprint at this exact table and slot
+            // establishes the B2 check. Keep A1 for unrelated samplers.
+            // No two calls share derivatives just because the slot agrees.
+            if passes.prepared_single_lines && req.line {
+                single_lines.extend(std::mem::take(&mut req.single));
+            }
             req.emit(&mut checks, table, slot)?;
         }
-        let shared_isotropic =
-            passes.prepared_isotropic && self.footprints.len() < plan.shared_gradients.len();
+        let shared_isotropic = passes.prepared_isotropic
+            && self.footprints.len() + single_lines.len() < plan.shared_gradients.len();
         let squares = passes.prepared_squares
             && self.shared_ellipse
             && self.bounded_ellipse
@@ -127,6 +138,27 @@ impl SampleGuards {
             helpers.push_str(include_str!("../square.metal"));
         }
         let params = "float2 pf_dx, float2 pf_dy";
+        if !single_lines.is_empty() {
+            // No reusable plan for this call. Evaluate its own gradients
+            // only after the null check. The general path uses the same
+            // texel-space footprint as an unplanned ordinary SampleGrad.
+            header(
+                &mut helpers,
+                "pf_ready_single_line",
+                self.gradient_table,
+                params,
+            );
+            helpers.push_str("  float last = float(t.tex.get_num_mip_levels() - 1u);\n");
+            helpers.push_str(if squares {
+                "  auto fp = pf_square(pf_square_plan(pf_dx, pf_dy), t.tex.get_width(), pf_dx, pf_dy);\n"
+            } else {
+                "  float2 size = float2(t.tex.get_width(), t.tex.get_height());
+  auto fp = pf_footprint(0xb2000000u, size, pf_dx, pf_dy);\n"
+            });
+            helpers.push_str(
+                "  return pf_short_apply(t, smp, as_type<float>(uint(smp.meta)), pf_pos, fp, last);\n}\n",
+            );
+        }
         header(
             &mut helpers,
             "pf_ready_grad_plane",
@@ -202,6 +234,7 @@ impl SampleGuards {
             helpers,
             squares,
             shared_isotropic,
+            single_lines,
         })
     }
 }

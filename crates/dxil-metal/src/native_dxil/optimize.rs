@@ -145,6 +145,8 @@ pub struct Passes {
     pub prepared_sizes: bool,
     /// Share the one-tap mip filter with the two-tap path after sampler checks.
     pub prepared_isotropic: bool,
+    /// Allow one-off gradients on a sampler already proved to use two-tap filtering.
+    pub prepared_single_lines: bool,
     /// Share directory masks across aligned texture selections in one lane.
     pub share_pages: bool,
     /// Compute the aligned rank prefix once and address page bits by literal suffix.
@@ -273,6 +275,7 @@ impl Passes {
         prepared_squares: false,
         prepared_sizes: false,
         prepared_isotropic: false,
+        prepared_single_lines: false,
         share_pages: false,
         page_prefixes: false,
         group_page_slots: false,
@@ -374,6 +377,7 @@ impl Default for Passes {
             prepared_squares: cfg!(feature = "experimental-prepared-squares"),
             prepared_sizes: cfg!(feature = "experimental-prepared-sizes"),
             prepared_isotropic: cfg!(feature = "experimental-prepared-isotropic"),
+            prepared_single_lines: cfg!(feature = "experimental-prepared-single-lines"),
             share_pages: cfg!(feature = "experimental-shared-pages"),
             page_prefixes: cfg!(feature = "experimental-page-prefixes"),
             group_page_slots: cfg!(feature = "experimental-page-groups"),

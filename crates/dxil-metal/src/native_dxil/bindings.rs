@@ -652,6 +652,7 @@ pub(super) struct Plan {
     pub prepared_gradients: bool,
     pub prepared_squares: bool,
     pub prepared_sizes: bool,
+    pub prepared_single_lines: std::collections::BTreeSet<super::ir::Id>,
     /// Only populated while emitting the alternate fragment of a checked draw.
     pub prepared_reads: std::collections::BTreeSet<super::ir::Id>,
     pub page_runs: super::indexed::draw::PageRuns,
@@ -733,6 +734,7 @@ impl Plan {
             prepared_gradients: false,
             prepared_squares: false,
             prepared_sizes: false,
+            prepared_single_lines: Default::default(),
             prepared_reads: Default::default(),
             page_runs: Default::default(),
             level_runs: Default::default(),

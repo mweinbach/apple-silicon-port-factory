@@ -58,6 +58,7 @@ fn passes() -> Passes {
         prepared_squares: false,
         prepared_sizes: false,
         prepared_isotropic: false,
+        prepared_single_lines: false,
         ..Passes::default()
     }
 }
@@ -73,10 +74,120 @@ pub(in crate::native_dxil::tests) fn linked() -> (std::sync::Arc<RootSignature>,
         prepared_squares: cfg!(feature = "experimental-prepared-squares"),
         prepared_sizes: cfg!(feature = "experimental-prepared-sizes"),
         prepared_isotropic: cfg!(feature = "experimental-prepared-isotropic"),
+        prepared_single_lines: cfg!(feature = "experimental-prepared-single-lines"),
         ..passes()
     };
     let output = translate_with_passes(&request, flags).unwrap();
     (rs, output)
+}
+
+const MIXED: &[u8] = include_bytes!("../../fixtures/indexed_draw.mixed_lines.dxil");
+
+#[test]
+fn one_off_gradients_keep_their_own_axes_and_their_sampler_check() {
+    let rs = dual_sampler_layout();
+    let opts = options();
+    let req = CompileRequest::new(MIXED, Some(&rs), &opts);
+    for squares in [false, true] {
+        let flags = Passes {
+            prepared_isotropic: true,
+            prepared_squares: squares,
+            bounded_ellipse: squares,
+            shared_ellipse: squares,
+            ..passes()
+        };
+        let ordinary = translate_with_passes(&req, flags).unwrap();
+        assert!(!ordinary.msl.contains("pf_check_filters("));
+        let on = Passes {
+            prepared_single_lines: true,
+            ..flags
+        };
+        let candidate = translate_with_passes(&req, on).unwrap();
+        let (base, pair) = candidate
+            .msl
+            .split_once("\nstatic uint pf_check_filters(")
+            .unwrap();
+        assert_eq!(ordinary.msl, base);
+        assert_eq!(candidate.access, ordinary.access);
+        assert_eq!(candidate.reflection, ordinary.reflection);
+        assert_eq!(candidate.fragment_gradients, ordinary.fragment_gradients);
+        let (proof, fast) = pair.split_once("namespace pf_filtered {").unwrap();
+        assert_eq!(proof.matches("mode != 0xb2u").count(), 1);
+        assert_eq!(proof.matches("mode != 0xa1u").count(), 1);
+        let slots = proof.split("ulong meta = samplers[").collect::<Vec<_>>();
+        assert_eq!(slots.len(), 3);
+        assert!(slots[1].starts_with("0u]") && slots[1].contains("mode != 0xa1u"));
+        assert!(slots[2].starts_with("1u]") && slots[2].contains("mode != 0xb2u"));
+        assert_eq!(fast.matches(" = pf_ready_planned(").count(), 3);
+        assert_eq!(fast.matches(" = pf_ready_single_line(").count(), 1);
+        assert_eq!(fast.matches(" = pf_ready_grad_plane(").count(), 1);
+        let helper = fast
+            .split_once("float4 pf_ready_single_line(")
+            .unwrap()
+            .1
+            .split_once("\n}")
+            .unwrap()
+            .0;
+        assert!(
+            helper.find("if (is_null_texture(t.tex))").unwrap() < helper.find("->slots[").unwrap()
+        );
+        assert_eq!(helper.contains("pf_square_plan(pf_dx, pf_dy)"), squares);
+        assert_eq!(
+            helper.contains("pf_footprint(0xb2000000u, size, pf_dx, pf_dy)"),
+            !squares
+        );
+        assert!(helper.contains("return pf_short_apply("));
+        assert!(!helper.contains("pf_line"));
+        let single = fast
+            .lines()
+            .find(|l| l.contains(" = pf_ready_single_line("))
+            .unwrap();
+        assert_eq!(
+            single.replace("pf_ready_single_line(", "pf_grad_plane("),
+            base.lines()
+                .find(|l| l.contains(" = pf_grad_plane("))
+                .unwrap()
+        );
+        assert_eq!(
+            candidate
+                .optimizations
+                .iter()
+                .filter(|op| op.pass == "prepared_single_lines")
+                .count(),
+            1
+        );
+        for p in [
+            Passes {
+                prepared_gradients: false,
+                ..flags
+            },
+            Passes {
+                shared_footprints: false,
+                ..flags
+            },
+            Passes {
+                shared_line_samples: false,
+                ..flags
+            },
+        ] {
+            assert_eq!(
+                translate_with_passes(&req, p).unwrap(),
+                translate_with_passes(
+                    &req,
+                    Passes {
+                        prepared_single_lines: true,
+                        ..p
+                    }
+                )
+                .unwrap()
+            );
+        }
+        let separate = CompileRequest::new(FILTERS, Some(&rs), &opts);
+        assert_eq!(
+            translate_with_passes(&separate, flags).unwrap(),
+            translate_with_passes(&separate, on).unwrap()
+        );
+    }
 }
 
 #[test]

@@ -550,7 +550,16 @@ pub(super) fn emit(
         let r = &plan.access[plan.handles[&i.args[0]]];
         let spatial = shape(r.kind)?.sample_spatial(ir, &i.args[2..6])?;
         let sampler = plan.sample_guards.arguments(plan, i, true)?;
-        if let Some(&first) = plan.sample_guards.footprints.get(&id) {
+        if plan.prepared_single_lines.contains(&id) {
+            if !plan.prepared_gradients || plan.sample_guards.footprints.contains_key(&id) {
+                return Err(invalid("invalid standalone line in checked filter"));
+            }
+            writeln!(
+                output,
+                "      v{id} = pf_ready_single_line(t, {sampler}, {spatial}, {dx}, {dy});"
+            )
+            .unwrap();
+        } else if let Some(&first) = plan.sample_guards.footprints.get(&id) {
             if first == id {
                 let builder = if plan.prepared_squares { "pf_square_plan" } else { "pf_plan" };
                 writeln!(output, "      pf_line{id} = {builder}({dx}, {dy});").unwrap();

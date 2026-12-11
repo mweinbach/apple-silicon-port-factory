@@ -104,20 +104,35 @@ fn square_mips(q: &Queue, f: &Draw) -> Resource {
 }
 
 pub(super) fn run(q: &Queue) {
-    exercise(q, false);
+    exercise(q, Case::Filters);
 }
 
-fn exercise(q: &Queue, dimensions: bool) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Case {
+    Filters,
+    Sizes,
+    Mixed,
+}
+
+fn exercise(q: &Queue, case: Case) {
     const SIZES: &[u8] = include_bytes!(
         "../../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.filtered_sizes.dxil"
     );
-    let shader = if dimensions { SIZES } else { FILTERS };
+    const MIXED: &[u8] = include_bytes!(
+        "../../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.mixed_lines.dxil"
+    );
+    let shader = match case {
+        Case::Filters => FILTERS,
+        Case::Sizes => SIZES,
+        Case::Mixed => MIXED,
+    };
     let f = Draw::with_tables(q, VS, shader, 0, root(RootDescriptorKind::Cbv, 0), 65, 2);
     let flags = Passes::default();
-    let library = if dimensions {
-        flags.prepared_gradients && !flags.fragment_visibility
-    } else {
-        paired_library()
+    let gradients = flags.prepared_gradients && !flags.fragment_visibility;
+    let library = match case {
+        Case::Filters => paired_library(),
+        Case::Sizes => gradients,
+        Case::Mixed => gradients && flags.prepared_single_lines,
     };
     assert_eq!(
         companion(f.mesh.pixel.as_deref().unwrap())
@@ -127,7 +142,7 @@ fn exercise(q: &Queue, dimensions: bool) {
     );
     let active = library && cfg!(feature = "experimental-prepared-gradients");
     let squares = Passes::default().prepared_squares;
-    let tiles = if squares || dimensions {
+    let tiles = if squares || case != Case::Filters {
         square_mips(q, &f)
     } else {
         constant_mips(q, &f)
@@ -208,7 +223,32 @@ fn exercise(q: &Queue, dimensions: bool) {
     };
     let yes = [1, 1, 0];
     let no = [1, 0, 1];
-    if dimensions {
+    if case == Case::Mixed {
+        // The first four SampleGrads use the line sampler, the
+        // last is isotropic. Each view exposes exactly one mip.
+        let a = [40.; 4];
+        let b = [200., 0., 0., 5.];
+        let z = [0.; 4];
+        for (grid, outcome) in [(None, [0; 3]), (Some(1), yes)] {
+            run(2, [31, 63], grid, 2, Some([a, b, a, b]), outcome);
+            run(2, [64, 63], grid, 2, Some([z, b, z, b]), outcome);
+        }
+        for ratio in [1, 4] {
+            run(2, [31, 63], Some(1), ratio, Some([a, b, a, b]), no);
+        }
+        run(1, [33, 7], Some(1), 2, None, no);
+        run(2, [63, 31], Some(1), 2, Some([b, a, b, a]), yes);
+        // Odd lanes have both texel lengths >= 2. Only the fourth
+        // gradient is scaled by 1/8 and must see the first mip.
+        // Aliasing it to the repeated axes would incorrectly return b.
+        f.write(TILE + 62, Some(&tiles), desc(&[2, 4, 0x1688, 0, 0, 2]));
+        let split = [168., 8., 8., 12.];
+        for (grid, outcome) in [(None, [0; 3]), (Some(1), yes)] {
+            run(2, [64, 62], grid, 2, Some([z, split, z, split]), outcome);
+        }
+        return;
+    }
+    if case == Case::Sizes {
         // The two single-level views have different base dimensions.
         // A null must stay zero, even next to an admitted live view.
         let small = [132., 132., 33., 160.];
@@ -294,7 +334,15 @@ fn physical() {
 #[ignore = "requires a physical Metal 4 GPU"]
 fn physical_sizes() {
     let q = Queue::new(ListType::Direct, "checked view sizes").unwrap();
-    exercise(&q, true);
+    exercise(&q, Case::Sizes);
+    converters::assert_no_converters();
+}
+
+#[test]
+#[ignore = "requires a physical Metal 4 GPU"]
+fn physical_mixed() {
+    let q = Queue::new(ListType::Direct, "checked one-off gradient").unwrap();
+    exercise(&q, Case::Mixed);
     converters::assert_no_converters();
 }
 

@@ -149,6 +149,18 @@ pub(in crate::native_dxil) fn emit(
             ),
         });
     }
+    if !filters.single_lines.is_empty() {
+        changes.push(Optimization {
+            pass: "prepared_single_lines",
+            block: 0,
+            instruction: None,
+            value: None,
+            reason: format!(
+                "apply the same two-tap sampler check to {} independent gradients",
+                filters.single_lines.len()
+            ),
+        });
+    }
     if filters.shared_isotropic {
         changes.push(Optimization {
             pass: "prepared_isotropic",
@@ -186,9 +198,11 @@ pub(in crate::native_dxil) fn emit(
     plan.prepared_reads = reads;
     plan.prepared_sizes = sizes;
     plan.prepared_squares = filters.squares;
+    plan.prepared_single_lines = filters.single_lines;
     plan.prepared_gradients = true;
     let emitted = graphics.emit(s, ir, plan, &entries.fragment, false);
     plan.prepared_gradients = false;
+    plan.prepared_single_lines.clear();
     plan.prepared_squares = false;
     plan.prepared_sizes = false;
     plan.prepared_reads.clear();
