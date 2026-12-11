@@ -227,9 +227,9 @@ impl NullRegions {
             };
             let region = if let Some((region, second)) = double {
                 if mip_pairs {
-                    if let Some(pair) = mip_pair::Pair::derive(
-                        ir, plan, region, head, [arm, join, second],
-                    ) {
+                    if let Some(pair) =
+                        mip_pair::Pair::derive(ir, plan, region, head, [arm, join, second])
+                    {
                         out.pairs.insert(head, pair);
                         changes.push(Optimization::inst(
                             "mip_pairs",
@@ -254,6 +254,38 @@ impl NullRegions {
             ));
         }
         out
+    }
+
+    /// Only the dimension query that opens a closed interval needs a
+    /// live record. Identify it by SSA result in the fragment and by
+    /// exact access row in the walk. Another handle with the very same
+    /// register range must still be allowed to select an explicit null.
+    pub(in crate::native_dxil) fn checked_views(
+        &self,
+        ir: &Shader,
+        plan: &Plan,
+    ) -> BTreeMap<Id, (usize, usize)> {
+        self.entries
+            .iter()
+            .filter_map(|(&b, r)| {
+                // Shared page runs have a different lookup and fault order.
+                if plan.page_runs.participates(r.query)
+                    || (!plan.fragment_tail.blocks.contains(&b)
+                        && plan.quad_read_loops.rank(r.query).is_none())
+                {
+                    return None;
+                }
+                let i = ir.blocks[b]
+                    .code
+                    .iter()
+                    .find(|i| i.result == Some(r.query))?;
+                let row = *plan.handles.get(i.args.first()?)?;
+                plan.access
+                    .get(row)?
+                    .guarded_texture
+                    .then_some((r.query, (b, row)))
+            })
+            .collect()
     }
 
     pub(super) fn get(&self, b: usize) -> Option<Region> {

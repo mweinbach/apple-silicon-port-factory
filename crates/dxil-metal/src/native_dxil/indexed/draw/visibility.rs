@@ -139,6 +139,7 @@ pub(super) fn checked_domain(
     plan: &Plan,
     prepare_reads: bool,
     allowed_discard: Option<&Inst>,
+    required: &std::collections::BTreeSet<usize>,
 ) -> Option<Domain> {
     if !ir.graphics.as_ref()?.can_cull_quads()
         || plan.access.iter().any(incompatible)
@@ -150,7 +151,7 @@ pub(super) fn checked_domain(
     {
         return None;
     }
-    domain::derive(ir, plan, prepare_reads)
+    domain::derive(ir, plan, prepare_reads, required)
 }
 
 pub(in crate::native_dxil) fn derive(
@@ -159,7 +160,7 @@ pub(in crate::native_dxil) fn derive(
     entry: &str,
     changes: &mut Vec<Optimization>,
 ) -> Option<String> {
-    let d = checked_domain(ir, plan, false, None)?;
+    let d = checked_domain(ir, plan, false, None, &Default::default())?;
     let domain::Domain {
         offset,
         base,

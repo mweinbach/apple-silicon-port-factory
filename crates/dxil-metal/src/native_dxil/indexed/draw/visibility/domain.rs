@@ -402,11 +402,12 @@ impl<'a> Analysis<'a> {
 #[derive(Default)]
 struct Group {
     checks: reads::Checks,
-    sites: Vec<(Node, u32, u32)>,
+    sites: Vec<(Node, u32, u32, bool)>,
     children: BTreeMap<(Id, Node), Group>,
 }
 
 struct Emitter<'a> {
+    distinguish_nulls: bool,
     nodes: &'a [Term],
     output: String,
     limit: usize,
@@ -453,11 +454,16 @@ impl Emitter<'_> {
 
     fn body(&mut self, group: &Group, mut scope: BTreeSet<Node>) -> Option<()> {
         self.read_checks(&mut scope, &group.checks)?;
-        for &(n, reg, count) in &group.sites {
+        for &(n, reg, count, required) in &group.sites {
+            let arg = match (self.distinguish_nulls, required) {
+                (false, _) => "",
+                (true, false) => ", false",
+                (true, true) => ", true",
+            };
             self.materialize(&mut scope, n, 64)?;
             writeln!(
                 self.output,
-                "if (uint error = visit(word{n}, {reg}u, {count}u)) return error;"
+                "if (uint error = visit(word{n}, {reg}u, {count}u{arg})) return error;"
             )
             .ok()?;
         }
@@ -477,7 +483,12 @@ if (++iterations > 4096u) return 7u;"
     }
 }
 
-pub(super) fn derive(ir: &Shader, plan: &Plan, prepare_reads: bool) -> Option<Domain> {
+pub(super) fn derive(
+    ir: &Shader,
+    plan: &Plan,
+    prepare_reads: bool,
+    required: &BTreeSet<usize>,
+) -> Option<Domain> {
     let mut check = Analysis::new(ir, plan)?;
     let range = indexed::texture_range(&plan.access).ok()??;
     let Binding::Table { offset, .. } = range.binding else {
@@ -490,7 +501,8 @@ pub(super) fn derive(ir: &Shader, plan: &Plan, prepare_reads: bool) -> Option<Do
     }
     let mut group = Group::default();
     let mut count = 0usize;
-    for row in &plan.access {
+    let mut must_visit = required.clone();
+    for (row_id, row) in plan.access.iter().enumerate() {
         if !row.guarded_texture {
             continue;
         }
@@ -505,14 +517,15 @@ pub(super) fn derive(ir: &Shader, plan: &Plan, prepare_reads: bool) -> Option<Do
         for key in check.domain(n)? {
             here = here.children.entry(key).or_default();
         }
-        here.sites.push((n, row.register, row.count?));
+        here.sites
+            .push((n, row.register, row.count?, must_visit.remove(&row_id)));
         count += 1;
         if count > 128 {
             return None;
         }
     }
     // Avoid scheduling a preflight for straight-line or constant-only selections.
-    if count == 0 || group.children.is_empty() {
+    if count == 0 || group.children.is_empty() || !must_visit.is_empty() {
         return None;
     }
     let reads = if prepare_reads {
@@ -521,6 +534,7 @@ pub(super) fn derive(ir: &Shader, plan: &Plan, prepare_reads: bool) -> Option<Do
         BTreeSet::new()
     };
     let mut emitter = Emitter {
+        distinguish_nulls: !required.is_empty(),
         nodes: &check.nodes,
         output: String::new(),
         limit: 1024,

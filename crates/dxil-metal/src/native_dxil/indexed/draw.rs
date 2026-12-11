@@ -312,7 +312,13 @@ fn page_pointer(s: &mut String, pages: &str, index: &str, conditional: bool) {
     }
 }
 
-fn lookup(s: &mut String, plan: &Plan, a: &ResourceAccess, site: Option<usize>) -> Result<()> {
+fn lookup(
+    s: &mut String,
+    plan: &Plan,
+    a: &ResourceAccess,
+    site: Option<usize>,
+    live: bool,
+) -> Result<()> {
     let sparse = plan.page_runs.prepared.is_some();
     if (!plan.shared_texture_base && !sparse) || !a.guarded_texture {
         return super::lookup(s, a);
@@ -325,6 +331,21 @@ fn lookup(s: &mut String, plan: &Plan, a: &ResourceAccess, site: Option<usize>) 
     // The ordinary lookup uses a guarded page address. The prepared
     // lookup clamps the page and sends denied indices to the inert slot.
     writeln!(s, "    bool fits = (v{v} - {base}u) < {count}u;").unwrap();
+    if live && sparse {
+        // The preflight visits this exact handle and declines any
+        // explicit null. The sparse rank sends invalid, absent and
+        // empty records to the complete, inert record zero. Retain a
+        // texture null test before any member call, and keep the same
+        // rejection path and the same first-fault ordering.
+        let ty = crate::native_dxil::texture::descriptor_type(a, false)?;
+        writeln!(s,
+            "    ulong pf_index;
+    (void)pf_ready_slot(pf_pages, v{v} - pf_texture_base, fits, pf_index);
+    pf_texture_slot = pf_records + 3ul * pf_index;
+    denied = (pf_index == 0ul) | is_null_texture(reinterpret_cast<constant {ty}*>(pf_texture_slot)->tex);"
+        ).unwrap();
+        return Ok(());
+    }
     let shared = match site {
         Some(id) => plan.page_runs.lookup(s, id, a)?,
         None => false,
@@ -374,6 +395,7 @@ pub(in crate::native_dxil) fn select_iteration(
     s: &mut String,
     plan: &Plan,
     a: &ResourceAccess,
+    id: Id,
     (rank, counter): (u32, Option<Id>),
 ) -> Result<()> {
     if !a.guarded_texture {
@@ -381,7 +403,7 @@ pub(in crate::native_dxil) fn select_iteration(
     }
     let v = a.index_value.unwrap();
     s.push_str("{\n  bool denied = false;\n");
-    lookup(s, plan, a, None)?;
+    lookup(s, plan, a, None, plan.prepared_regions.contains(&id))?;
     // A bounded lane can stop before the rest of its quad. Snapshot
     // the current iteration on failure, before any latch updates. For
     // equal keys the quad ballot still picks the lowest lane.
@@ -436,7 +458,8 @@ pub(in crate::native_dxil) fn select(
             None
         }
     };
-    lookup(s, plan, a, site)?;
+    let live = site.is_some_and(|id| plan.prepared_regions.contains(&id));
+    lookup(s, plan, a, site, live)?;
     if ir.graphics.as_ref().is_some_and(|g| g.vertex) {
         s.push_str("  if (denied) return pf_rejected_vertex();\n}\n");
         return Ok(());

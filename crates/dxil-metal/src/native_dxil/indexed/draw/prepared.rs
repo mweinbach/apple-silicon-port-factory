@@ -127,7 +127,14 @@ pub(in crate::native_dxil) fn emit(
     } else {
         None
     };
-    let Some(mut domain) = visibility::checked_domain(ir, plan, passes.prepared_reads, discard)
+    let regions = if passes.prepared_regions && passes.prepared_pages {
+        ir.null_regions.checked_views(ir, plan)
+    } else {
+        Default::default()
+    };
+    let required = regions.values().map(|&(_, row)| row).collect();
+    let Some(mut domain) =
+        visibility::checked_domain(ir, plan, passes.prepared_reads, discard, &required)
     else {
         return Ok(());
     };
@@ -211,7 +218,26 @@ pub(in crate::native_dxil) fn emit(
             reason: "check square power-of-two views before sharing two-tap footprints".into(),
         });
     }
-    emit_check(s, domain, &entries.check, &filters.checks, filters.squares);
+    let live = !regions.is_empty() && pages.is_some();
+    if live {
+        for (&query, &(block, row)) in &regions {
+            changes.push(Optimization {
+                pass: "prepared_regions",
+                block,
+                instruction: None,
+                value: Some(query),
+                reason: format!("require a live texture for the mip query at access row {row}"),
+            });
+        }
+    }
+    emit_check(
+        s,
+        domain,
+        &entries.check,
+        &filters.checks,
+        filters.squares,
+        !regions.is_empty(),
+    );
     // The regular stage, helpers and linked ABI are already complete. Give
     // the new stage its own local types and the very same verified graph.
     s.push_str("\nnamespace pf_filtered {\n");
@@ -230,11 +256,15 @@ pub(in crate::native_dxil) fn emit(
     plan.prepared_reads = reads;
     plan.prepared_sizes = sizes;
     plan.prepared_squares = filters.squares;
+    if live {
+        plan.prepared_regions = regions.into_keys().collect();
+    }
     plan.prepared_single_lines = filters.single_lines;
     plan.prepared_gradients = true;
     let emitted = graphics.emit(s, ir, plan, &entries.fragment, false);
     plan.prepared_gradients = false;
     plan.quad_read_loops.clear_prepared();
+    plan.prepared_regions.clear();
     plan.prepared_single_lines.clear();
     plan.prepared_squares = false;
     plan.prepared_sizes = false;
@@ -254,7 +284,14 @@ pub(in crate::native_dxil) fn emit(
     Ok(())
 }
 
-fn emit_check(s: &mut String, domain: visibility::Domain, name: &str, checks: &str, squares: bool) {
+fn emit_check(
+    s: &mut String,
+    domain: visibility::Domain,
+    name: &str,
+    checks: &str,
+    squares: bool,
+    mandatory: bool,
+) {
     use std::fmt::Write;
     let visibility::Domain {
         offset,
@@ -265,6 +302,13 @@ fn emit_check(s: &mut String, domain: visibility::Domain, name: &str, checks: &s
     } = domain;
     // Query the SRV, not the backing texture. A view can start at a
     // smaller mip or select a rectangular slice of the full chain.
+    // Fallback is still the ordinary shader. A required null does
+    // not reach the checked fragment and is not a descriptor fault.
+    let (parameter, empty) = if mandatory {
+        (", bool required", "required ? 12u : 0u")
+    } else {
+        ("", "0u")
+    };
     let shape = if squares {
         "        uint span = t.tex.get_width();
         if (span < 2u || span > 32768u || span != t.tex.get_height() ||
@@ -288,13 +332,13 @@ static uint pf_check_filters(constant uint* shadow) {{
     using View = PFTexture<texture2d<float, access::sample>>;
     if (!is_null_texture(reinterpret_cast<constant View*>(d->views)->tex)) return 10u;
     uint tested = 0u, iterations = 0u, high = 0u;
-    auto visit = [&](uint reg, uint lower, uint count) -> uint {{
+    auto visit = [&](uint reg, uint lower, uint count{parameter}) -> uint {{
         if (++tested > 16384u) return 3u;
         if (reg - lower >= count || reg - {base}u >= {width}u) return 4u;
         uint slot;
         bool empty;
         if (!pf_indexed_slot(d, reg - {base}u, slot, empty)) return 5u;
-        if (empty) return 0u;
+        if (empty) return {empty};
         if (slot - 1u >= {width}u) return 11u;
         constant auto& t = *reinterpret_cast<constant View*>(d->views + 3ul * ulong(slot));
         if (uint(t.meta >> 32) != 0u || is_null_texture(t.tex)) return 12u;

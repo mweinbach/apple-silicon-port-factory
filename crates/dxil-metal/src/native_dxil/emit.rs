@@ -477,10 +477,13 @@ pub(super) fn body_with(
             if plan.level_runs.emit(&mut text, ir, plan, i).map_err(|e| e.at(i.loc))? {
                 continue;
             }
-            if let Some(rank) = i.result.and_then(|id| plan.quad_read_loops.rank(id)) {
+            if let Some((id, rank)) = i
+                .result
+                .and_then(|id| plan.quad_read_loops.rank(id).map(|rank| (id, rank)))
+            {
                 let row = super::indexed::selection(plan, i)
                     .ok_or_else(|| invalid("missing quad loop texture selection"))?;
-                super::indexed::draw::select_iteration(&mut text, plan, row, rank)?;
+                super::indexed::draw::select_iteration(&mut text, plan, row, id, rank)?;
             } else if indexed
                 && !i
                     .result

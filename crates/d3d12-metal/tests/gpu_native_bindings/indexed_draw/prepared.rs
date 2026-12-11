@@ -114,6 +114,7 @@ enum Case {
     Mixed,
     Cutout,
     Loops,
+    Neighbors,
 }
 
 fn exercise(q: &Queue, case: Case) {
@@ -126,6 +127,9 @@ fn exercise(q: &Queue, case: Case) {
     const CUTOUT: &[u8] =
         include_bytes!("../../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.cutout.dxil");
     let shader = match case {
+        Case::Neighbors => include_bytes!(
+            "../../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.checked_neighbors.dxil"
+        ),
         Case::Filters => FILTERS,
         Case::Sizes => SIZES,
         Case::Mixed => MIXED,
@@ -139,7 +143,7 @@ fn exercise(q: &Queue, case: Case) {
     let gradients = flags.prepared_gradients && !flags.fragment_visibility;
     let library = match case {
         Case::Filters => paired_library(),
-        Case::Sizes | Case::Loops => gradients,
+        Case::Sizes | Case::Loops | Case::Neighbors => gradients,
         Case::Mixed => gradients && flags.prepared_single_lines,
         // A shader with discard cannot have a visibility kernel.
         Case::Cutout => {
@@ -244,6 +248,51 @@ fn exercise(q: &Queue, case: Case) {
     };
     let yes = [1, 1, 0];
     let no = [1, 0, 1];
+    if case == Case::Neighbors {
+        f.write(TILE + 30, Some(&tiles), mip(0));
+        f.write(TILE + 62, Some(&tiles), mip(1));
+        // Three loads from each first view. Four explicit gradients
+        // from each neighbor. Both sites share the same table range.
+        let both = Some([[144., 192., 0., 1.]; 4]);
+        let required = flags.prepared_regions
+            && flags.prepared_pages
+            && flags.null_regions
+            && flags.quad_read_loops
+            && flags.mip_extents
+            && flags.reuse_texture_slots;
+        for (grid, outcome) in [(None, [0; 3]), (Some(1), yes)] {
+            run(2, [31, 63], grid, 2, both, outcome);
+            f.write(TILE + 30, None, mip(0));
+            run(
+                2,
+                [31, 63],
+                grid,
+                2,
+                Some([[144., 160., 0., 1.]; 4]),
+                outcome,
+            );
+            f.write(TILE + 30, Some(&tiles), mip(0));
+            f.write(TILE + 31, None, mip(0));
+            let fallback = if required && grid.is_some() {
+                no
+            } else {
+                outcome
+            };
+            run(
+                2,
+                [31, 63],
+                grid,
+                2,
+                Some([[120., 192., 0., 1.]; 4]),
+                fallback,
+            );
+            f.write(TILE + 31, Some(&tiles), mip(0));
+        }
+        f.write(TILE + 32, None, mip(0));
+        run(1, [32, 7], Some(1), 2, None, no);
+        run(2, [31, 63], Some(1), 2, both, yes);
+        return;
+    }
     if case == Case::Loops {
         f.write(TILE + 30, Some(&tiles), mip(0));
         f.write(TILE + 62, Some(&tiles), mip(1));
@@ -463,6 +512,14 @@ fn physical_sizes() {
 fn physical_mixed() {
     let q = Queue::new(ListType::Direct, "checked one-off gradient").unwrap();
     exercise(&q, Case::Mixed);
+    converters::assert_no_converters();
+}
+
+#[test]
+#[ignore = "requires a physical Metal 4 GPU"]
+fn physical_neighbors() {
+    let q = Queue::new(ListType::Direct, "checked neighboring views").unwrap();
+    exercise(&q, Case::Neighbors);
     converters::assert_no_converters();
 }
 
