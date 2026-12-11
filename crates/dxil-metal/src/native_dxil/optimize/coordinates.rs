@@ -5,6 +5,8 @@ use super::super::{bindings::ResourceKind, ir::*};
 use super::{bits, Optimization, Passes, Plan};
 use crate::DescriptorRangeType as Class;
 
+mod clamps;
+
 #[derive(Clone, Copy)]
 pub(in super::super) enum CoordinateCast {
     Direct,
@@ -116,5 +118,8 @@ pub(in super::super) fn derive(
         } else {
             facts[id] = classify(ir, plan, &facts, i);
         }
+    }
+    if passes.coordinate_clamps && passes.coordinate_casts && !plan.coordinate_casts.is_empty() {
+        clamps::derive(ir, plan, &facts, changes);
     }
 }

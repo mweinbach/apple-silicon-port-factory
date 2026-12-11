@@ -84,6 +84,8 @@ pub struct Passes {
     pub packed_taps: bool,
     /// Simplify checked float-to-uint conversions with proven texture bounds.
     pub coordinate_casts: bool,
+    /// Elide integer clamps only when the same checked texture dimension bounds them.
+    pub coordinate_clamps: bool,
     /// Omit the exceptional-input guard for proven finite fractional parts.
     pub coordinate_fractions: bool,
     /// Read immutable fragment root constants through checked constant pointers.
@@ -194,6 +196,7 @@ impl Passes {
         short_gradient_lines: false,
         packed_taps: false,
         coordinate_casts: false,
+        coordinate_clamps: false,
         coordinate_fractions: false,
         constant_cbv: false,
         entry_words: false,
@@ -271,6 +274,7 @@ impl Default for Passes {
             short_gradient_lines: cfg!(feature = "experimental-short-gradient-lines"),
             packed_taps: cfg!(feature = "experimental-packed-taps"),
             coordinate_casts: cfg!(feature = "experimental-coordinate-casts"),
+            coordinate_clamps: cfg!(feature = "experimental-coordinate-clamps"),
             coordinate_fractions: cfg!(feature = "experimental-coordinate-fractions"),
             constant_cbv: cfg!(feature = "experimental-constant-cbv"),
             entry_words: cfg!(feature = "experimental-entry-words"),

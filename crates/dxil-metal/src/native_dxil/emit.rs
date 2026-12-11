@@ -869,8 +869,12 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
             format!("fma({}, {}, {})", v(0)?, v(1)?, v(2)?)
         }
         Op::Dx { opcode, .. } if super::math::signature(opcode).is_some() => {
-            let args = (0..a.len()).map(v).collect::<Result<Vec<_>>>()?;
-            super::math::expression(opcode, &args)?
+            if let Some(&keep) = i.result.and_then(|id| plan.coordinate_clamps.get(&id)) {
+                v(keep)?
+            } else {
+                let args = (0..a.len()).map(v).collect::<Result<Vec<_>>>()?;
+                super::math::expression(opcode, &args)?
+            }
         }
         Op::Dx {
             opcode: 93..=95, ..

@@ -2,6 +2,7 @@ use super::*;
 
 mod distinct_mips;
 mod constant_rows;
+mod coordinate_clamps;
 mod entry_words;
 mod footprints;
 mod fractions;
@@ -2040,6 +2041,7 @@ fn offline_indexed_draw_libraries() {
             LEVELS,
             LINES,
             COORDINATES,
+            coordinate_clamps::CLAMPS,
             INDEPENDENT,
         ] {
             let req = CompileRequest::new(bytes, Some(&rs), &opts);
