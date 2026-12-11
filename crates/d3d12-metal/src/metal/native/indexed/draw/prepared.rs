@@ -47,6 +47,11 @@ impl guarded::Report for Report {
         encstats::inc(if selected {
             &c::fragment_filter_selected
         } else {
+            // Version 1 reason 14 means the walk saw no sampled mip.
+            // Count only completed, validated ordinary routes.
+            if value.reason == 14 {
+                encstats::inc(&c::fragment_filter_no_live_mips);
+            }
             &c::fragment_filter_ordinary
         });
         Ok(())

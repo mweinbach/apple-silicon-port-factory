@@ -3,7 +3,7 @@
 //! from the original image, including ordinary consumers sharing a table.
 use super::{contract, invalid, Binding, Class, Kind, Op, Plan, ResourceAccess, Result, Shader};
 use crate::{
-    native_dxil::{emit, graphics, wave},
+    native_dxil::{emit, graphics, ir::Id, wave},
     ShaderStage, StageInfo,
 };
 use std::fmt::Write;
@@ -374,7 +374,7 @@ pub(in crate::native_dxil) fn select_iteration(
     s: &mut String,
     plan: &Plan,
     a: &ResourceAccess,
-    rank: u32,
+    (rank, counter): (u32, Option<Id>),
 ) -> Result<()> {
     if !a.guarded_texture {
         return Err(invalid("quad read loop requires a texture directory"));
@@ -382,9 +382,16 @@ pub(in crate::native_dxil) fn select_iteration(
     let v = a.index_value.unwrap();
     s.push_str("{\n  bool denied = false;\n");
     lookup(s, plan, a, None)?;
+    // A bounded lane can stop before the rest of its quad. Snapshot
+    // the current iteration on failure, before any latch updates. For
+    // equal keys the quad ballot still picks the lowest lane.
+    let order = match counter {
+        Some(id) => format!("(v{id} << 16u) | {rank}u"),
+        None => format!("{rank}u"),
+    };
     writeln!(
         s,
-        "  if (denied) {{ pf_order = {rank}u; pf_failed = v{v}; break; }}\n}}"
+        "  if (denied) {{ pf_order = {order}; pf_failed = v{v}; break; }}\n}}"
     )
     .unwrap();
     Ok(())

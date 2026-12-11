@@ -16,9 +16,11 @@ mod latch;
 
 #[derive(Default)]
 pub(in crate::native_dxil) struct QuadReadLoops {
-    latches: BTreeMap<usize, (usize, String)>,
+    latches: BTreeMap<usize, latch::Latch>,
+    prepared: BTreeMap<usize, Id>,
     members: BTreeSet<usize>,
-    ranks: BTreeMap<Id, u32>,
+    // Selection result -> (site rank, loop header).
+    ranks: BTreeMap<Id, (u32, usize)>,
     iteration_vote: bool,
 }
 
@@ -173,8 +175,12 @@ impl QuadReadLoops {
                 });
             }
             out.members.extend(members);
-            out.ranks
-                .extend(sites.iter().enumerate().map(|(n, &v)| (v, n as u32)));
+            out.ranks.extend(
+                sites
+                    .iter()
+                    .enumerate()
+                    .map(|(n, &v)| (v, (n as u32, head))),
+            );
             changes.push(Optimization {
                 pass: "quad_read_loops",
                 block: head,
@@ -193,8 +199,40 @@ impl QuadReadLoops {
         self.members.contains(&block)
     }
 
-    pub(in crate::native_dxil) fn rank(&self, id: Id) -> Option<u32> {
-        self.ranks.get(&id).copied()
+    /// A preflight count bounds how far a lane can run beyond another
+    /// lane's failed lookup. Require the independent read proof and a
+    /// latch that takes all its parallel copies after the last check.
+    pub(in crate::native_dxil) fn prepare(
+        &mut self,
+        counters: BTreeMap<usize, Id>,
+        changes: &mut Vec<Optimization>,
+    ) {
+        if self.iteration_vote || self.ranks.values().any(|&(n, _)| n > u16::MAX as u32) {
+            return;
+        }
+        for (head, id) in counters {
+            if self.latches.contains_key(&head) {
+                self.prepared.insert(head, id);
+                changes.push(Optimization {
+                    pass: "prepared_loops",
+                    block: head,
+                    instruction: None,
+                    value: Some(id),
+                    reason:
+                        "reconverge at the end of a bounded read loop and vote in iteration order"
+                            .into(),
+                });
+            }
+        }
+    }
+
+    pub(in crate::native_dxil) fn clear_prepared(&mut self) {
+        self.prepared.clear();
+    }
+
+    pub(in crate::native_dxil) fn rank(&self, id: Id) -> Option<(u32, Option<Id>)> {
+        let &(rank, head) = self.ranks.get(&id)?;
+        Some((rank, self.prepared.get(&head).copied()))
     }
 
     pub(super) fn write(
@@ -206,23 +244,33 @@ impl QuadReadLoops {
         loops: &cfg::Loops,
         head: usize,
     ) -> Result<()> {
-        let body = step(ir, blocks, joins, loops, head, self.latches.get(&head))
+        let local = self.prepared.contains_key(&head);
+        let latch = self.latches.get(&head).map(|l| l.emit(local));
+        let body = step(ir, blocks, joins, loops, head, latch.as_ref())
             .ok_or_else(|| invalid("inconsistent quad read loop"))?;
         let g = ir
             .graphics
             .as_ref()
             .ok_or_else(|| invalid("quad read loop outside graphics"))?;
-        if self.iteration_vote {
-            indented(out, "while (true) {", 1);
+        if local {
+            indented(out, "{", 1);
+            indented(out, "uint pf_order = ~0u, pf_failed = 0u;", 2);
+            indented(out, &format!("while (block_id == {head}u) {{"), 2);
+            indented(out, &body, 3);
+            indented(out, "}", 2);
         } else {
-            indented(out, &format!("while (quad_any(block_id == {head}u)) {{"), 1);
+            if self.iteration_vote {
+                indented(out, "while (true) {", 1);
+            } else {
+                indented(out, &format!("while (quad_any(block_id == {head}u)) {{"), 1);
+            }
+            indented(out, "uint pf_order = ~0u, pf_failed = 0u;", 2);
+            indented(out, &format!("if (block_id == {head}u) {{"), 2);
+            indented(out, "do {", 3);
+            indented(out, &body, 4);
+            indented(out, "} while (false);", 3);
+            indented(out, "}", 2);
         }
-        indented(out, "uint pf_order = ~0u, pf_failed = 0u;", 2);
-        indented(out, &format!("if (block_id == {head}u) {{"), 2);
-        indented(out, "do {", 3);
-        indented(out, &body, 4);
-        indented(out, "} while (false);", 3);
-        indented(out, "}", 2);
         // Keep every parked lane at the vote, including helpers. A fault
         // outranks continuation, which outranks exit. Only an actual fault
         // reaches the ballot that breaks ties by lowest lane.
@@ -254,6 +302,41 @@ impl QuadReadLoops {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn packed_faults_vote_by_trip_then_site_then_lane() {
+        let states = [
+            None,
+            Some((0u32, 0u32)),
+            Some((0, 65535)),
+            Some((1, 0)),
+            Some((1, 1)),
+            Some((1023, 0)),
+            Some((1023, 65535)),
+        ];
+        for mut index in 0..states.len().pow(4) {
+            let lanes: [_; 4] = std::array::from_fn(|_| {
+                let state = states[index % states.len()];
+                index /= states.len();
+                state
+            });
+            let expected = lanes
+                .iter()
+                .enumerate()
+                .filter_map(|(lane, &fault)| fault.map(|(i, site)| (i, site, lane)))
+                .min();
+            let keys = lanes.map(|s| s.map_or(u32::MAX, |(i, site)| (i << 16) | site));
+            let first = *keys.iter().min().unwrap();
+            let actual = (first != u32::MAX).then(|| {
+                (
+                    first >> 16,
+                    first & 65535,
+                    keys.iter().position(|&k| k == first).unwrap(),
+                )
+            });
+            assert_eq!(actual, expected);
+        }
+    }
+
     #[test]
     fn combined_vote_preserves_continuation_and_first_fault() {
         const DONE: u32 = u32::MAX;

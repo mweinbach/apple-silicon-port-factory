@@ -52,6 +52,28 @@ fn incoming(ir: &Shader, from: usize, to: usize) -> Option<Vec<(Id, Id)>> {
     (!pairs.is_empty()).then_some(pairs)
 }
 
+pub(super) struct Latch {
+    from: usize,
+    exit: usize,
+    copies: String,
+}
+
+impl Latch {
+    pub(super) fn emit(&self, local: bool) -> (usize, String) {
+        let mut body = self.copies.clone();
+        let exit = self.exit;
+        if local {
+            // The continue now targets the lane's loop. A denial in
+            // its body breaks the loop before any of these copies.
+            writeln!(body, "if (pf_again) continue;\nblock_id = {exit}u;").unwrap();
+        } else {
+            writeln!(body, "if (!pf_again) block_id = {exit}u;").unwrap();
+        }
+        body.push_str("break;\n}\n");
+        (self.from, body)
+    }
+}
+
 // The caller already proved one entry, one latch, a single exit edge
 // and no nested cycles. Require the latch to make the exit decision.
 pub(super) fn derive(
@@ -60,7 +82,7 @@ pub(super) fn derive(
     head: usize,
     members: &BTreeSet<usize>,
     uses: &[usize],
-) -> Option<(usize, String)> {
+) -> Option<Latch> {
     let mut local = BTreeMap::<Id, usize>::new();
     let mut latch = None;
     for &n in members {
@@ -112,8 +134,11 @@ pub(super) fn derive(
     for (dst, _) in carry {
         writeln!(body, "v{dst} = next{dst};").ok()?;
     }
-    writeln!(body, "if (!pf_again) block_id = {exit}u;\nbreak;\n}}").ok()?;
-    Some((from, body))
+    Some(Latch {
+        from,
+        exit,
+        copies: body,
+    })
 }
 
 #[cfg(test)]
@@ -195,7 +220,8 @@ mod tests {
 
     fn joined(ir: &Shader) -> Option<String> {
         let plan = Plan::new(&[], None, 0).unwrap();
-        derive(ir, &plan, 1, &BTreeSet::from([1]), &uses(ir, &plan)).map(|(_, code)| code)
+        derive(ir, &plan, 1, &BTreeSet::from([1]), &uses(ir, &plan))
+            .map(|latch| latch.emit(false).1)
     }
 
     #[test]

@@ -149,6 +149,10 @@ pub(in crate::native_dxil) fn emit(
     } else {
         None
     };
+    if passes.prepared_loops {
+        plan.quad_read_loops
+            .prepare(std::mem::take(&mut domain.counters), changes);
+    }
     let reads = std::mem::take(&mut domain.reads);
     if !reads.is_empty() {
         changes.push(Optimization {
@@ -230,6 +234,7 @@ pub(in crate::native_dxil) fn emit(
     plan.prepared_gradients = true;
     let emitted = graphics.emit(s, ir, plan, &entries.fragment, false);
     plan.prepared_gradients = false;
+    plan.quad_read_loops.clear_prepared();
     plan.prepared_single_lines.clear();
     plan.prepared_squares = false;
     plan.prepared_sizes = false;

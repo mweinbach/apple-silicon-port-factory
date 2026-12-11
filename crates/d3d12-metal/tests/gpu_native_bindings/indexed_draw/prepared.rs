@@ -113,6 +113,7 @@ enum Case {
     Sizes,
     Mixed,
     Cutout,
+    Loops,
 }
 
 fn exercise(q: &Queue, case: Case) {
@@ -129,13 +130,16 @@ fn exercise(q: &Queue, case: Case) {
         Case::Sizes => SIZES,
         Case::Mixed => MIXED,
         Case::Cutout => CUTOUT,
+        Case::Loops => include_bytes!(
+            "../../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.counted_lines.dxil"
+        ),
     };
     let f = Draw::with_tables(q, VS, shader, 0, root(RootDescriptorKind::Cbv, 0), 65, 2);
     let flags = Passes::default();
     let gradients = flags.prepared_gradients && !flags.fragment_visibility;
     let library = match case {
         Case::Filters => paired_library(),
-        Case::Sizes => gradients,
+        Case::Sizes | Case::Loops => gradients,
         Case::Mixed => gradients && flags.prepared_single_lines,
         // A shader with discard cannot have a visibility kernel.
         Case::Cutout => {
@@ -171,6 +175,7 @@ fn exercise(q: &Queue, case: Case) {
                  accumulate: bool,
                  params: [u32; 2]| {
         let before = counters();
+        let empty_before = c::fragment_filter_no_live_mips.load(Relaxed);
         for (slot, limit) in [1, ratio].into_iter().enumerate() {
             // SAFETY: Two complete sampler records. The previous command
             // list and all of its completion callbacks have retired.
@@ -214,6 +219,12 @@ fn exercise(q: &Queue, case: Case) {
         if encstats::active() {
             let after = counters();
             let delta: [u64; 3] = std::array::from_fn(|i| after[i] - before[i]);
+            if case == Case::Loops {
+                let empty = c::fragment_filter_no_live_mips.load(Relaxed) - empty_before;
+                let bypass = active && job == 0 && grid.is_some();
+                assert_eq!(empty, u64::from(bypass));
+                eprintln!("loop preflight no live mips={empty}");
+            }
             let want = if active { counts } else { [0; 3] };
             eprintln!("filters grid={grid:?} job={job} tiles={jobs:?} ratio={ratio} encoded/selected/ordinary={delta:?}");
             if failure.is_none() {
@@ -233,6 +244,50 @@ fn exercise(q: &Queue, case: Case) {
     };
     let yes = [1, 1, 0];
     let no = [1, 0, 1];
+    if case == Case::Loops {
+        f.write(TILE + 30, Some(&tiles), mip(0));
+        f.write(TILE + 62, Some(&tiles), mip(1));
+        // Lanes stop independently after four samples. Even lanes
+        // see alpha 32 and stop on the first trip. Odd lanes take
+        // another trip, contributing 160 to both lanes' fine ddx.
+        let a = [32., 32., 32., 160.];
+        let b = [192., 32., 32., 160.];
+        let z = [0.; 4];
+        for (grid, outcome) in [(None, [0; 3]), (Some(1), yes)] {
+            // The loop is the only source of sampled views. Zero trips
+            // leave high == 0, so a nonempty grid must use the ordinary
+            // entry with reason 14. No access to the hole at t7 is legal.
+            let empty = if grid.is_some() { no } else { [0; 3] };
+            run(0, [7, 63], grid, 2, Some([z; 4]), empty);
+            run(1, [31, 7], grid, 2, Some([[32., 32., 32., 0.]; 4]), outcome);
+            run(2, [31, 63], grid, 2, Some([a, b, a, b]), outcome);
+            run(
+                2,
+                [63, 31],
+                grid,
+                2,
+                Some([
+                    [160., 0., 0., 32.],
+                    [192., 32., 32., 32.],
+                    [160., 0., 0., 32.],
+                    [192., 32., 32., 32.],
+                ]),
+                outcome,
+            );
+        }
+        run(2, [31, 63], Some(1), 4, Some([a, b, a, b]), no);
+        // A valid null second site contributes zero and does not
+        // prevent the later derivative. A hole fails and a fresh
+        // draw must still be able to take the checked path.
+        f.write(TILE + 30, None, mip(0));
+        let c = [24., 24., 24., 160.];
+        let d = [184., 24., 24., 160.];
+        run(2, [31, 63], Some(1), 2, Some([c, d, c, d]), yes);
+        run(1, [33, 7], Some(1), 2, None, no);
+        f.write(TILE + 30, Some(&tiles), mip(0));
+        run(2, [31, 63], Some(1), 2, Some([a, b, a, b]), yes);
+        return;
+    }
     if case == Case::Cutout {
         let clear = [-1.; 4];
         let a = [40.; 4];
@@ -408,6 +463,14 @@ fn physical_sizes() {
 fn physical_mixed() {
     let q = Queue::new(ListType::Direct, "checked one-off gradient").unwrap();
     exercise(&q, Case::Mixed);
+    converters::assert_no_converters();
+}
+
+#[test]
+#[ignore = "requires a physical Metal 4 GPU"]
+fn physical_loops() {
+    let q = Queue::new(ListType::Direct, "checked bounded quad loops").unwrap();
+    exercise(&q, Case::Loops);
     converters::assert_no_converters();
 }
 

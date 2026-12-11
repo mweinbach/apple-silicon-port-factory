@@ -24,7 +24,15 @@ pub(in crate::native_dxil::indexed::draw) struct Domain {
     pub width: u32,
     pub sites: usize,
     pub reads: BTreeSet<Id>,
+    /// Only counters that are actually walked from the root. A cached
+    /// range from an abandoned analysis need not have a runtime check.
+    pub counters: BTreeMap<usize, Id>,
 }
+
+// The checked fragment may pack a zero-based iteration and a site
+// rank into a uint. Reserve all ones for a lane with no fault.
+const MAX_LOOP_TRIPS: u32 = 1024;
+const _: () = assert!(MAX_LOOP_TRIPS < (1 << 16));
 
 type Node = usize;
 
@@ -457,7 +465,7 @@ impl Emitter<'_> {
             self.materialize(&mut scope, count, 64)?;
             writeln!(
                 self.output,
-                "if (word{count} > 1024u) return 6u;
+                "if (word{count} > {MAX_LOOP_TRIPS}u) return 6u;
 for (uint counter{id}=0u; counter{id}<word{count}; ++counter{id}) {{
 if (++iterations > 4096u) return 7u;"
             )
@@ -518,6 +526,13 @@ pub(super) fn derive(ir: &Shader, plan: &Plan, prepare_reads: bool) -> Option<Do
         limit: 1024,
     };
     emitter.body(&group, BTreeSet::new())?;
+    let mut counters = BTreeMap::new();
+    for &(id, _) in group.children.keys() {
+        // range() requires the zero-based phi in the natural header.
+        // Every top-level loop, even one whose count is zero, passed
+        // the same 1024-trip limit before the checked entry can run.
+        counters.insert(check.defs[id]?.0, id);
+    }
     Some(Domain {
         instructions: emitter.output,
         offset: offset / 4,
@@ -525,5 +540,6 @@ pub(super) fn derive(ir: &Shader, plan: &Plan, prepare_reads: bool) -> Option<Do
         width,
         sites: count,
         reads,
+        counters,
     })
 }

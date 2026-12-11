@@ -49,6 +49,7 @@ counters!(
     fragment_filter_preflight,
     fragment_filter_selected,
     fragment_filter_ordinary,
+    fragment_filter_no_live_mips,
     lists,
     qb_list,
     qb_app_full,

@@ -60,6 +60,7 @@ fn passes() -> Passes {
         prepared_isotropic: false,
         prepared_single_lines: false,
         prepared_cutouts: false,
+        prepared_loops: false,
         ..Passes::default()
     }
 }
@@ -77,6 +78,7 @@ pub(in crate::native_dxil::tests) fn linked() -> (std::sync::Arc<RootSignature>,
         prepared_isotropic: cfg!(feature = "experimental-prepared-isotropic"),
         prepared_single_lines: cfg!(feature = "experimental-prepared-single-lines"),
         prepared_cutouts: cfg!(feature = "experimental-prepared-cutouts"),
+        prepared_loops: cfg!(feature = "experimental-prepared-loops"),
         ..passes()
     };
     let output = translate_with_passes(&request, flags).unwrap();
@@ -86,6 +88,7 @@ pub(in crate::native_dxil::tests) fn linked() -> (std::sync::Arc<RootSignature>,
 const MIXED: &[u8] = include_bytes!("../../fixtures/indexed_draw.mixed_lines.dxil");
 
 mod cutout;
+mod loops;
 
 #[test]
 fn one_off_gradients_keep_their_own_axes_and_their_sampler_check() {
