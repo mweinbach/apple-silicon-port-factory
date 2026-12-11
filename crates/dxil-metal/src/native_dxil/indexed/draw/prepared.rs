@@ -48,10 +48,13 @@ pub struct Entries {
     pub fragment: String,
 }
 
-fn names(entry: &str) -> Entries {
+mod cutout;
+
+fn names(entry: &str, cutout: bool) -> Entries {
+    let prefix = if cutout { "pf_cutout" } else { "pf" };
     Entries {
-        check: format!("{entry}_pf_filters_v1"),
-        fragment: format!("{entry}_pf_filtered_v1"),
+        check: format!("{entry}_{prefix}_filters_v1"),
+        fragment: format!("{entry}_{prefix}_filtered_v1"),
     }
 }
 
@@ -74,17 +77,29 @@ pub fn companion(shader: &CompiledShader) -> std::result::Result<Option<Entries>
     {
         return Ok(None);
     }
-    let names = names(&shader.function_name);
+    let normal = names(&shader.function_name, false);
+    let late = names(&shader.function_name, true);
     let exports = crate::formats::metal_exports(&shader.metallib)?;
-    if !exports.contains_key(&names.check) && !exports.contains_key(&names.fragment) {
-        return Ok(None);
-    }
+    let any =
+        |pair: &Entries| exports.contains_key(&pair.check) || exports.contains_key(&pair.fragment);
+    // Keep cached cutout libraries distinct from the never-discard
+    // contract. One half of either pair is enough to demand validation.
+    let (names, cutout) = match (any(&normal), any(&late)) {
+        (false, false) => return Ok(None),
+        (true, false) => (normal, false),
+        (false, true) => (late, true),
+        (true, true) => {
+            return Err(crate::Error::InvalidInput(
+                "ambiguous prepared fragment entries".into(),
+            ))
+        }
+    };
     if exports.get(&names.check) != Some(&2)
         || exports.get(&names.fragment) != Some(&1)
         || exports.get(&shader.function_name) != Some(&1)
         || shader.function_name != shader.reflection.function_name
-        || !matches!(&shader.reflection.info, crate::StageInfo::LinkedFragment { outputs, discards: false }
-            if !outputs.coverage && outputs.depth == crate::FragmentDepth::None)
+        || !matches!(&shader.reflection.info, crate::StageInfo::LinkedFragment { outputs, discards }
+            if *discards == cutout && !outputs.coverage && outputs.depth == crate::FragmentDepth::None)
         || rows.iter().any(visibility::incompatible)
         || !rows.iter().any(|r| r.guarded_texture && r.sampled)
     {
@@ -92,7 +107,7 @@ pub fn companion(shader: &CompiledShader) -> std::result::Result<Option<Entries>
             "inconsistent prepared fragment entries".into(),
         ));
     }
-    Ok(Some(names))
+    Ok((!cutout || cfg!(feature = "experimental-prepared-cutouts")).then_some(names))
 }
 
 pub(in crate::native_dxil) fn emit(
@@ -107,14 +122,27 @@ pub(in crate::native_dxil) fn emit(
     let Some(filters) = plan.sample_guards.filters(ir, plan, passes) else {
         return Ok(());
     };
-    let Some(mut domain) = visibility::checked_domain(ir, plan, passes.prepared_reads) else {
+    let discard = if passes.prepared_cutouts {
+        cutout::eligible(ir, plan)
+    } else {
+        None
+    };
+    let Some(mut domain) = visibility::checked_domain(ir, plan, passes.prepared_reads, discard)
+    else {
         return Ok(());
     };
     let graphics = ir
         .graphics
         .as_ref()
         .ok_or_else(|| invalid("missing prepared fragment interface"))?;
-    let entries = names(entry);
+    let entries = names(entry, discard.is_some());
+    if let Some(kill) = discard {
+        changes.push(Optimization::inst(
+            "prepared_cutouts",
+            kill,
+            "keep one late discard and the same output tail in both fragment entries",
+        ));
+    }
     let sites = domain.sites;
     let pages = if passes.prepared_pages {
         super::pages::Sparse::new(domain.base, domain.width)

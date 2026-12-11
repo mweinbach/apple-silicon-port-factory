@@ -132,14 +132,21 @@ pub(super) use domain::Domain;
 
 // Both companions need the same conservative selector proof. A filter
 // check neither snapshots depth nor authorizes culling a single lane.
-pub(super) fn checked_domain(ir: &Shader, plan: &Plan, prepare_reads: bool) -> Option<Domain> {
+// An exception identifies exactly one verified tail instruction. The
+// visibility kernel never receives one, even if both passes are enabled.
+pub(super) fn checked_domain(
+    ir: &Shader,
+    plan: &Plan,
+    prepare_reads: bool,
+    allowed_discard: Option<&Inst>,
+) -> Option<Domain> {
     if !ir.graphics.as_ref()?.can_cull_quads()
         || plan.access.iter().any(incompatible)
-        || !ir
-            .blocks
-            .iter()
-            .flat_map(|b| &b.code)
-            .all(|i| independent(ir, i))
+        || !ir.blocks.iter().flat_map(|b| &b.code).all(|i| {
+            independent(ir, i)
+                || (matches!(i.op, Op::Dx { opcode: 82, .. })
+                    && allowed_discard.is_some_and(|kill| std::ptr::eq(kill, i)))
+        })
     {
         return None;
     }
@@ -152,7 +159,7 @@ pub(in crate::native_dxil) fn derive(
     entry: &str,
     changes: &mut Vec<Optimization>,
 ) -> Option<String> {
-    let d = checked_domain(ir, plan, false)?;
+    let d = checked_domain(ir, plan, false, None)?;
     let domain::Domain {
         offset,
         base,

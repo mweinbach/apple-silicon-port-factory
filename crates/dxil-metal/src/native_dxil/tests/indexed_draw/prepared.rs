@@ -59,6 +59,7 @@ fn passes() -> Passes {
         prepared_sizes: false,
         prepared_isotropic: false,
         prepared_single_lines: false,
+        prepared_cutouts: false,
         ..Passes::default()
     }
 }
@@ -75,6 +76,7 @@ pub(in crate::native_dxil::tests) fn linked() -> (std::sync::Arc<RootSignature>,
         prepared_sizes: cfg!(feature = "experimental-prepared-sizes"),
         prepared_isotropic: cfg!(feature = "experimental-prepared-isotropic"),
         prepared_single_lines: cfg!(feature = "experimental-prepared-single-lines"),
+        prepared_cutouts: cfg!(feature = "experimental-prepared-cutouts"),
         ..passes()
     };
     let output = translate_with_passes(&request, flags).unwrap();
@@ -82,6 +84,8 @@ pub(in crate::native_dxil::tests) fn linked() -> (std::sync::Arc<RootSignature>,
 }
 
 const MIXED: &[u8] = include_bytes!("../../fixtures/indexed_draw.mixed_lines.dxil");
+
+mod cutout;
 
 #[test]
 fn one_off_gradients_keep_their_own_axes_and_their_sampler_check() {
@@ -658,6 +662,13 @@ fn offline_prepared_entries_share_the_checked_library() {
             let names = companion(&shader).unwrap().unwrap();
             assert_eq!(names.check, "paint_pf_filters_v1");
             assert_eq!(names.fragment, "paint_pf_filtered_v1");
+            let crate::StageInfo::LinkedFragment { discards, .. } = &mut shader.reflection.info
+            else {
+                panic!()
+            };
+            *discards = true;
+            assert!(companion(&shader).is_err());
+            shader.reflection = output.reflection.clone();
             shader.reflection.function_name.push('_');
             assert!(companion(&shader).is_err());
             shader.reflection = output.reflection.clone();

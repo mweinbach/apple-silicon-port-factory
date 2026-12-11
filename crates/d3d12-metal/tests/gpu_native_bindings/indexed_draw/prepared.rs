@@ -112,6 +112,7 @@ enum Case {
     Filters,
     Sizes,
     Mixed,
+    Cutout,
 }
 
 fn exercise(q: &Queue, case: Case) {
@@ -121,10 +122,13 @@ fn exercise(q: &Queue, case: Case) {
     const MIXED: &[u8] = include_bytes!(
         "../../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.mixed_lines.dxil"
     );
+    const CUTOUT: &[u8] =
+        include_bytes!("../../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.cutout.dxil");
     let shader = match case {
         Case::Filters => FILTERS,
         Case::Sizes => SIZES,
         Case::Mixed => MIXED,
+        Case::Cutout => CUTOUT,
     };
     let f = Draw::with_tables(q, VS, shader, 0, root(RootDescriptorKind::Cbv, 0), 65, 2);
     let flags = Passes::default();
@@ -133,6 +137,10 @@ fn exercise(q: &Queue, case: Case) {
         Case::Filters => paired_library(),
         Case::Sizes => gradients,
         Case::Mixed => gradients && flags.prepared_single_lines,
+        // A shader with discard cannot have a visibility kernel.
+        Case::Cutout => {
+            flags.prepared_gradients && flags.prepared_single_lines && flags.prepared_cutouts
+        }
     };
     assert_eq!(
         companion(f.mesh.pixel.as_deref().unwrap())
@@ -160,7 +168,8 @@ fn exercise(q: &Queue, case: Case) {
                  ratio: u32,
                  expected: Option<[[f32; 4]; 4]>,
                  counts: [u64; 3],
-                 accumulate: bool| {
+                 accumulate: bool,
+                 params: [u32; 2]| {
         let before = counters();
         for (slot, limit) in [1, ratio].into_iter().enumerate() {
             // SAFETY: Two complete sampler records. The previous command
@@ -194,13 +203,14 @@ fn exercise(q: &Queue, case: Case) {
         }
         let args = [GUARD, grid.unwrap_or(0), 1, 1, GUARD];
         let failure = expected.is_none().then_some("texture SRV t33");
+        let words = [job, 0, params[0], params[1]];
         f.submit_with(q, f.end(list), jobs, failure, || {
-            write(&cb, &[job, 0, 0, 0]);
+            write(&cb, &words);
             write(&f.indirect, &args);
         });
         assert_eq!(read::<5>(&f.indirect), args);
         assert_eq!(read::<2>(&f.jobs), jobs);
-        assert_eq!(read::<4>(&cb), [job, 0, 0, 0]);
+        assert_eq!(read::<4>(&cb), words);
         if encstats::active() {
             let after = counters();
             let delta: [u64; 3] = std::array::from_fn(|i| after[i] - before[i]);
@@ -219,10 +229,56 @@ fn exercise(q: &Queue, case: Case) {
         }
     };
     let run = |job, jobs, grid, ratio, expected, counts| {
-        check(job, jobs, grid, ratio, expected, counts, false)
+        check(job, jobs, grid, ratio, expected, counts, false, [0; 2])
     };
     let yes = [1, 1, 0];
     let no = [1, 0, 1];
+    if case == Case::Cutout {
+        let clear = [-1.; 4];
+        let a = [40.; 4];
+        let b = [200., 0., 0., 5.];
+        let swapped = [0., 200., 0., 5.];
+        let keep = |grid, ratio, counts, threshold: f32, side, pixels| {
+            check(
+                2,
+                [31, 63],
+                grid,
+                ratio,
+                Some(pixels),
+                counts,
+                false,
+                [threshold.to_bits(), side],
+            )
+        };
+        for (grid, ratio, outcome) in [(None, 2, [0; 3]), (Some(1), 2, yes), (Some(1), 4, no)] {
+            keep(grid, ratio, outcome, 40., 0, [a, b, a, b]);
+            keep(grid, ratio, outcome, 100., 0, [clear, b, clear, b]);
+            keep(
+                grid,
+                ratio,
+                outcome,
+                200.,
+                1,
+                [clear, swapped, clear, swapped],
+            );
+            keep(grid, ratio, outcome, 201., 1, [clear; 4]);
+        }
+        // A null samples zero. The positive threshold must discard it.
+        check(
+            2,
+            [64, 63],
+            Some(1),
+            2,
+            Some([clear, b, clear, b]),
+            yes,
+            false,
+            [1f32.to_bits(), 0],
+        );
+        run(1, [33, 7], Some(1), 2, None, no);
+        // A skipped lane does not fail just because another draw did.
+        keep(Some(1), 2, yes, 100., 1, [clear, swapped, clear, swapped]);
+        return;
+    }
     if case == Case::Mixed {
         // The first four SampleGrads use the line sampler, the
         // last is isotropic. Each view exposes exactly one mip.
@@ -305,7 +361,16 @@ fn exercise(q: &Queue, case: Case) {
     // state. Only one may contribute, even when both samplers are legal.
     for (groups, ratio, counts) in [(1, 2, yes), (2, 2, yes), (1, 4, no), (2, 4, no), (0, 2, no)] {
         let row = [a, b, a, b].map(|pixel| pixel.map(|v| groups as f32 * v - 1.0));
-        check(2, [31, 63], Some(groups), ratio, Some(row), counts, true);
+        check(
+            2,
+            [31, 63],
+            Some(groups),
+            ratio,
+            Some(row),
+            counts,
+            true,
+            [0; 2],
+        );
     }
     if squares {
         // Replace only the second view. Do not carry a successful proof
@@ -343,6 +408,14 @@ fn physical_sizes() {
 fn physical_mixed() {
     let q = Queue::new(ListType::Direct, "checked one-off gradient").unwrap();
     exercise(&q, Case::Mixed);
+    converters::assert_no_converters();
+}
+
+#[test]
+#[ignore = "requires a physical Metal 4 GPU"]
+fn physical_cutout() {
+    let q = Queue::new(ListType::Direct, "checked late discard").unwrap();
+    exercise(&q, Case::Cutout);
     converters::assert_no_converters();
 }
 
