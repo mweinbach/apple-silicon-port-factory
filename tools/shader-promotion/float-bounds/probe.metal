@@ -1,0 +1,74 @@
+#include <metal_stdlib>
+using namespace metal;
+#include "control.metal"
+
+// Keep stages independent. A rearranged minimum can agree in a larger
+// expression but yield a different value when it is observed alone.
+static __attribute__((noinline)) float original(float x) {
+    return pf_min(1.0f, pf_max(0.0f, x));
+}
+static __attribute__((noinline)) float ordered(float x) {
+    return select(0.0f, min(1.0f, x), x > 0.0f);
+}
+static __attribute__((noinline)) float numeric(float x) {
+    return metal::fmin(1.0f, metal::fmax(0.0f, x));
+}
+static __attribute__((noinline)) float lower(float x) {
+    return metal::fmax(0.0f, x);
+}
+static __attribute__((noinline)) float upper(float x) {
+    return metal::fmin(1.0f, x);
+}
+
+struct Row {
+    uint4 origin, stats, clamps, limits, sample;
+};
+
+kernel void check_words(constant uint& start [[buffer(0)]],
+                        device Row* out [[buffer(1)]],
+                        uint tid [[thread_position_in_grid]],
+                        uint lane [[thread_index_in_simdgroup]],
+                        uint width [[threads_per_simdgroup]]) {
+    uint4 stats = 0u, clamps = 0u, limits = 0u;
+    uint first = start + tid * 128u;
+    uint4 sample = 0u;
+    uint checksum = 0u;
+#pragma clang loop unroll(disable)
+    for (uint j = 0; j < 128u; ++j) {
+        uint bits = first + j;
+        float x = as_type<float>(bits);
+        uint mag = bits & 0x7fffffffu;
+        bool nan = mag > 0x7f800000u;
+        uint pos = (bits < 0x80000000u && !nan) ? mag : 0u;
+        uint neg = (bits >= 0x80000000u && !nan) ? mag : 0u;
+        uint ieee = min(0x3f800000u, pos);
+        uint ftz = pos < 0x00800000u ? 0u : ieee;
+        uint a = as_type<uint>(original(x));
+        uint b = as_type<uint>(ordered(x));
+        uint c = as_type<uint>(numeric(x));
+        uint d = as_type<uint>(lower(x));
+        uint reverse = as_type<uint>(lower(upper(x)));
+        if (j == 0u) sample = uint4(a, b, c, d);
+        // The upper-only proof excludes values > 1. It admits NaNs on
+        // the false branch of the original ordered comparison.
+        clamps += uint4(a != ftz, b != a, c != a, (pos <= 0x3f800000u) && d != a);
+        uint4 actual = as_type<uint4>(float4(
+            metal::fmax(x, as_type<float>(0x38d1b717u)),
+            metal::fmax(as_type<float>(0x00800000u), x),
+            metal::fmin(x, as_type<float>(0xbe800000u)),
+            metal::fmin(as_type<float>(0x80800000u), x)));
+        uint4 expected = uint4(max(0x38d1b717u, pos), max(0x00800000u, pos),
+                               0x80000000u | max(0x3e800000u, neg),
+                               0x80000000u | max(0x00800000u, neg));
+        limits += uint4(actual != expected);
+        stats += uint4(nan, reverse != a, reverse != (nan ? 0x3f800000u : ftz), a != ieee);
+        checksum += bits;
+    }
+    uint n = simd_sum(128u), total = simd_sum(checksum);
+    stats = simd_sum(stats);
+    clamps = simd_sum(clamps);
+    limits = simd_sum(limits);
+    if (lane == 0u) {
+        out[tid / width] = {uint4(first, n, total, width), stats, clamps, limits, sample};
+    }
+}

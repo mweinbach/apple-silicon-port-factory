@@ -83,6 +83,13 @@ Use the trial only in the isolated B process. Unfiltered `prefer-native` can
 change more recipes and cannot serve as B. Rebuild and start a new study if
 a producer, layout, target or decision changes.
 
+## Check binary32 bounds
+
+Use the [float bounds test](float-bounds/README.md) for bitwise comparisons
+of the original clamp, its numeric forms and a deliberately reversed order
+over all binary32 encodings on one GPU. Keep these results separate from
+the linked-shader and launch comparisons.
+
 ## Inspect static branch counts
 
 Use `branch_sites.py` to find repeated work before scheduling a timing run.
