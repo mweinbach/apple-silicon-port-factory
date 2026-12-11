@@ -6,8 +6,8 @@ candidate has passed cold preparation, a fresh cache-only launch and
 representative gameplay. A failed request or a change in bindings must
 remain visible to the operator.
 
-The physical M3 Ultra tests below ran on macOS 27.3 with locally signed apps and
-guest tools from `82ae2cd1d`. The newer compiler and replay executables
+The original M3 Ultra qualification ran on macOS 27.3 with locally signed
+apps and guest tools from `82ae2cd1d`. The newer compiler and replay executables
 at `29d0a3954` include a separate opt-in threadgroup optimization and
 [sealed library comparisons](../crates/d3d12-replay/README.md#compare-standalone-libraries).
 The trace checker at `28ebaad8d` reads saved process logs. The recapture
@@ -20,7 +20,55 @@ relevant checks after changing the toolchain, target SDK, device or OS.
 The [earlier coverage report](design/SHADER_KIT_COVERAGE.md) explains
 the original controls and recording limits.
 
+## Compiler and package recheck at `e0f0c6b056`
+
+This revision produced two separate tool sets. The standard compiler
+used identity `d596e3e0856dd5a62d6b96cd3e77c203`. A build with 44
+explicit options used `57b7709246786fb1d3b60fcb5d569dc1`. The latter
+includes the [82-branch shared gradient builder](FRAGMENT_PERFORMANCE.md#comparing-two-entries-with-82-branches).
+It excludes the experimental visibility test. Both builds recorded
+11 executable digests and checked the compiler identity in the ten
+executables that embed it. A later compiler build needs its own evidence.
+
+The standard portable distribution passed the standalone compiler
+and shader kit archive checks. The compiler archive SHA-256 begins
+with `b549224a9d88c43a` and the kit archive with `5da859c0c3897c6c`.
+Check the full digest in the corresponding sidecar before extraction.
+The signed Direct3D example reused three shader files and two archived
+pipelines with zero builds.
+
+* The scalar Vulkan profile validated and linked 587 original paths.
+  The two prepared profiles each linked 592 paths in 35 groups. Five
+  alternate paths are exclusive to preparation. The 592 correspond to
+  516 distinct linked entries. In each profile, 484 package requests
+  linked against 446 libraries. Packaging and sample linking alone
+  do not exercise Vulkan command translation.
+* The two signed offline Vulkan playback layouts each checked 768
+  compute words, two frame hashes and four pixel values. They loaded
+  eleven libraries, created six device pipelines and reported zero
+  conversions and zero source compilations. The standalone guest
+  regressions also repeated the SM1–3, SM4, D3D11 and WGL runs.
+* All 50 compute captures kept their previous status in the standard
+  build. Of 21 exact matches, 15 changed the destination and six left
+  it untouched. The other 27 differed and two stopped at access guards.
+  Six captures had different native resource bytes between revisions.
+  Five had different mismatch counts. No prior match changed. The
+  strict output gate still fails.
+
+The experimental build has a separate, locally signed Alan Wake 2
+package. It passed 19 package checks. Cold preparation created 1,596
+device pipelines from the 1,465 recipes and their companion stages.
+A fresh process verified all 4,782 shader requests and all 1,465
+recipes, with 1,596 archive hits, ten memory hits, zero misses and
+zero builds. Its device index also contains 84 utility pipelines.
+This result covers package preparation and reuse for this game.
+The Spider-Man 2 totals below remain tied to the earlier package.
+The new compiler has no corresponding full-game result for it.
+
 ## What ran
+
+The original per-API qualification follows. Keep these results scoped to
+the builds and workloads listed above.
 
 | API or stage | Evidence on the test Mac | Decision |
 | --- | --- | --- |
