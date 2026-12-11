@@ -8,7 +8,7 @@ fn share_samples_only_with_both_checked_wrappers() {
         translate_with_passes(&CompileRequest::new(code, Some(&rs), &opts), passes).unwrap()
     };
     let signature = "static __attribute__((noinline)) float4 pf_short_apply(";
-    let call = "  return pf_short_apply(t, smp, pf_pos, fp, last);\n}\n";
+    let call = "  return pf_short_apply(t, smp, as_type<float>(uint(smp.meta)), pf_pos, fp, last);\n}\n";
     for base in [Passes::NONE, Passes::default()] {
         let control = Passes {
             share_gradients: true,
@@ -58,6 +58,9 @@ fn share_samples_only_with_both_checked_wrappers() {
             .unwrap()
             .1
             .to_owned();
+        assert!(body.contains("float lod = fp.lod + bias;"));
+        assert!(!body.contains("smp.meta"));
+        let body = body.replace(" + bias;", " + as_type<float>(uint(smp.meta));");
         assert_eq!(before.msl.matches(&body).count(), 2);
         assert!(body.contains("if (one) return a;"));
         assert!(body.contains("if (l == base) return a;"));

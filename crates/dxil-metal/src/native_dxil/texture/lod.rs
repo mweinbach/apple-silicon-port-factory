@@ -184,8 +184,7 @@ const RESCALE_FOOTPRINT: &str = "  uint pf_limits = uint(smp.meta >> 32);
     return pf_grad_other(t, smp, pf_pos, pf_dx, pf_dy);
   auto fp = pf_rescale(line, size.x);\n";
 
-const SAMPLE_PAIR: &str = "  float lod = fp.lod + as_type<float>(uint(smp.meta));
-  float l = min(last, pf_max(0.0f, pf_min(last, lod)));
+const SAMPLE_PAIR: &str = "  float l = min(last, pf_max(0.0f, pf_min(last, lod)));
   float base = floor(l);
   auto sample_at = [&](float2 uv, float l) { return t.tex.sample(smp.state, uv, level(l), int2(0, 0)); };
   float2 delta = (fp.span / 2.0f) * 0.5f;
@@ -260,23 +259,32 @@ pub(in crate::native_dxil) fn shared_gradients(
     )?;
     s.push_str("  return pf_out;\n}\n");
     if guards.linear_mip_pairs {
-        let sample_pair = if guards.shared_line_samples {
-            // Both wrappers already performed their own view, null and
-            // sampler checks. Only pass the resolved, at-most-two-tap line.
+        if guards.shared_line_samples {
+            // Both wrappers have already loaded smp.meta to check the
+            // filter mode. Pass its low word as the bias so the helper
+            // need not load the same record again.
             s.push_str(
                 "static __attribute__((noinline)) float4 pf_short_apply(
     constant PFTexture<texture2d<float, access::sample>>& t,
-    constant PFSampler& smp, float2 pf_pos, PFFootprint fp, float last) {\n",
+    constant PFSampler& smp, float bias, float2 pf_pos, PFFootprint fp, float last) {
+  float lod = fp.lod + bias;\n",
             );
             s.push_str(SAMPLE_PAIR);
-            "  return pf_short_apply(t, smp, pf_pos, fp, last);\n}\n"
-        } else {
-            SAMPLE_PAIR
+        }
+        let sample_pair = |s: &mut String| {
+            if guards.shared_line_samples {
+                s.push_str(
+                    "  return pf_short_apply(t, smp, as_type<float>(uint(smp.meta)), pf_pos, fp, last);\n}\n",
+                );
+            } else {
+                s.push_str("  float lod = fp.lod + as_type<float>(uint(smp.meta));\n");
+                s.push_str(SAMPLE_PAIR);
+            }
         };
         if guards.footprints.len() < plan.shared_gradients.len() {
             super::sample_guards::header(s, "pf_grad_plane", guards.gradient_table, params);
             s.push_str(LINEAR_MIP_PAIRS);
-            s.push_str(sample_pair);
+            sample_pair(s);
         }
         if !guards.footprints.is_empty() {
             macro_rules! header {
@@ -302,7 +310,7 @@ pub(in crate::native_dxil) fn shared_gradients(
                 "float2 pf_dx, float2 pf_dy, PFPlanePlan line",
             );
             s.push_str(RESCALE_FOOTPRINT);
-            s.push_str(sample_pair);
+            sample_pair(s);
         }
     }
     Ok(())
