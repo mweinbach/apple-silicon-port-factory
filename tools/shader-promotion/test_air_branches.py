@@ -67,6 +67,54 @@ end:
 """
 
 
+def library():
+    data = b"two.metallib:\nDisassembly of section MODULE_LIST:\n\n"
+    for offset, name in [(128, "check"), (1024, "paint")]:
+        data += f"0x{offset:014x} -- {name}:\n".encode()
+        data += PROGRAM.replace('"branches"', f'"{name}"').replace("@entry(", f"@{name}(").encode()
+    return data
+
+
+@unittest.skipUnless(find_spec("llvmlite"), "optional LLVM bindings unavailable")
+class ModuleList(unittest.TestCase):
+    def test_reused_helper_symbols_and_separate_digests(self):
+        data = library()
+        output = air.inspect_library(data)
+        self.assertEqual(output["text_sha256"], hashlib.sha256(data).hexdigest())
+        self.assertEqual(set(output["modules"]), {"check", "paint"})
+        first, last = data.index(b"0x"), data.rindex(b"0x")
+        for name, part in [("check", data[first:last]), ("paint", data[last:])]:
+            self.assertEqual(output["modules"][name], air.inspect(part, name))
+            self.assertEqual(output["modules"][name]["reachable"]["br"], 7)
+        with self.assertRaisesRegex(ValueError, "multiple"):
+            air.inspect(data, "check")
+
+    def test_malformed_or_incomplete_list_fails_as_a_unit(self):
+        data = library()
+        for i, bad in enumerate([
+            data.split(b"\n", 1)[1],
+            data.replace(b"paint", b"check"),
+            data.replace(b"0400 --", b"0001 --"),
+            data.replace(b" -- check:", b" -- other:"),
+            data.replace(b"@paint(", b"@other("),
+            data.replace(b"macosx27", b"macosx26", 1),
+            data.replace(b"source_filename", b"; source_filename", 1),
+            data + PROGRAM.encode(),
+        ]):
+            self.assertNotEqual(data, bad)
+            with self.subTest(case=i), self.assertRaises((ValueError, RuntimeError)):
+                air.inspect_library(bad)
+
+    def test_compressed_module_list_cli(self):
+        with tempfile.TemporaryDirectory() as folder:
+            listing = Path(folder) / "all.ll.gz"
+            listing.write_bytes(gzip.compress(library(), mtime=0))
+            out = StringIO()
+            with redirect_stdout(out):
+                air.main([str(listing), "--module-list"])
+            self.assertEqual(json.loads(out.getvalue()), air.inspect_library(library()))
+
+
 def cyclic(rows):
     pred = [set() for _ in rows]
     for k, edges in enumerate(rows):

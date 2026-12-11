@@ -3,8 +3,10 @@
 import argparse
 from collections import Counter
 import gzip
+import hashlib
 import json
 from pathlib import Path
+import re
 import zlib
 
 from air_liveness import verified_module
@@ -194,16 +196,45 @@ def inspect(data, entry):
     return result
 
 
+def inspect_library(data):
+    """Verify every labelled definition in one metal-objdump MODULE_LIST."""
+    header = re.match(rb"[^\r\n]+:\r?\nDisassembly of section MODULE_LIST:\r?\n\r?\n", data)
+    labels = list(re.finditer(rb"^0x([0-9a-fA-F]{1,16}) -- ([-a-zA-Z$._0-9]+):\r?\n", data, re.M))
+    if not header or not labels or header.end() != labels[0].start():
+        raise ValueError("expected a Metal MODULE_LIST with labelled entries")
+    previous = -1
+    modules = {}
+    for i, label in enumerate(labels):
+        offset = int(label[1], 16)
+        name = label[2].decode("ascii")
+        if offset <= previous or name in modules:
+            raise ValueError("duplicate name or out-of-order Metal module")
+        previous = offset
+        end = labels[i + 1].start() if i + 1 < len(labels) else len(data)
+        # Require the label, source name and an actual function definition to
+        # agree. Never let one module supply a missing entry in another.
+        expected = b'source_filename = "' + label[2] + b'"'
+        if not data.startswith((expected + b"\n", expected + b"\r\n"), label.end(), end):
+            raise ValueError("Metal module label and source filename disagree")
+        modules[name] = inspect(data[label.start():end], name)
+    if len({row["target"] for row in modules.values()}) != 1:
+        raise ValueError("mixed AIR targets in Metal library")
+    return {"text_sha256": hashlib.sha256(data).hexdigest(), "modules": modules}
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("disassembly", type=Path)
-    parser.add_argument("--entry", required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--entry", help="function in a single AIR module")
+    mode.add_argument("--module-list", action="store_true",
+                      help="report each labelled module of one Metal library separately")
     args = parser.parse_args(argv)
     try:
         data = args.disassembly.read_bytes()
         if data.startswith(b"\x1f\x8b"):
             data = gzip.decompress(data)
-        result = inspect(data, args.entry)
+        result = inspect_library(data) if args.module_list else inspect(data, args.entry)
     except (OSError, EOFError, ValueError, RuntimeError, zlib.error) as error:
         parser.error(str(error))
     print(json.dumps(result, sort_keys=True))

@@ -114,3 +114,28 @@ The analysis checks static instructions. It cannot decide which
 conditions are uniform, determine lane activity, or predict the number
 of iterations. Keep the exact listings and compare actual GPU results
 before choosing a lowering.
+
+### Keep a preflight kernel separate from the fragment
+
+For a library with several entry points, save the entire output from
+`metal-objdump --metallib --disassemble`. Use the following command
+when it contains a `MODULE_LIST` section.
+
+```sh
+python3 -B tools/shader-promotion/air_branches.py checked.ll.gz \
+    --module-list > checked.json
+```
+
+This mode accepts labelled modules in ascending offset order. Each
+label must match the source filename and an entry definition. The tool
+checks every module independently, including helpers that reuse names
+from other modules. A malformed second module fails the whole command.
+The outer digest covers the full uncompressed listing. Each module
+digest starts with its offset label and ends just before the next one
+or at the end of the listing.
+
+Keep the results grouped by entry point. A preflight can run once
+per draw while a fragment can run for many samples. Adding their
+static totals cannot estimate cost. Time the combined work and a full
+fallback with the same inputs. The single-module `--entry` mode still
+rejects concatenated modules.
