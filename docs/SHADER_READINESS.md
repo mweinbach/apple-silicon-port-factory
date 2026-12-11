@@ -313,6 +313,17 @@ took 8.75 ms in total. The Metal source and binding data matched across
 Investigate the cost of invoking the offline Metal tools and building
 each library before optimizing the translator for throughput.
 
+### Checked fragment builds
+
+The [checked gradient profiles](CHECKED_GRADIENTS.md) are experimental.
+On two development routes the checked-views profile reproduced all
+six attachments on eight productive indirect draws and reduced the
+median paired draw interval by 42.21% and 35.03% relative to the
+ordinary short-blends build. The [measurement details](FRAGMENT_PERFORMANCE.md#replaying-the-compiler-generated-filter-entries)
+include the cost of the GPU check and a forced fallback. These results
+do not establish a whole-frame win, stable converter output or equivalent
+coverage on a second title. Keep the existing deployment decision.
+
 ### Which changes helped
 
 The [fragment comparison](FRAGMENT_PERFORMANCE.md) measures indirect

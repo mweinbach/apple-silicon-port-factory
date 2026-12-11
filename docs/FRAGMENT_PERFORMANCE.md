@@ -273,6 +273,68 @@ Both routes yielded the same sizes for each version. The converter
 sizes come from separate converter replays. Its output stability and
 the comparison with native are discussed below.
 
+### Where the 238 branches and 226 selects came from
+
+The two counts used different scopes. On the first original fragment,
+**82** branches were in the entry and **156** in reachable helpers.
+The entry had **226** selects, with **353** across the fragment.
+The converter entry had 82 branches and 33 selects with no local helper
+calls. These are instructions in optimized AIR. Both conditional branches
+and unconditional transfers count as branches. A Metal texture intrinsic
+does not expose the work done inside the hardware sampler.
+
+| Function group in the shared builder | Branches |
+|---|---:|
+| Entry, including the original control flow and guarded selections | 82 |
+| Gradient footprints, axes and planning | 49 |
+| Packed texture taps, addressed coordinates and texel selection | 55 |
+| Sampler dispatch, mip levels and the remaining filter code | 49 |
+| Fault publication | 3 |
+| **Total across reachable functions** | **238** |
+
+The entry's 226 selects used 140 distinct conditions. The condition
+producers were 50 pointer-null comparisons, 31 other integer comparisons,
+63 floating-point comparisons, 60 ANDs, ten ORs and twelve vector
+shuffles. Of the 226 selects, 179 were on cycles. The high counts came
+from several sources. A guarded pointer can require multiple downstream
+values. A precise filter has to handle bias, view bounds, mip ties and
+nulls. Lowering two original control-flow arms into a select can also
+execute arithmetic from both arms.
+
+The [checked filter path](CHECKED_GRADIENTS.md) separates facts that
+hold for a single draw from per-lane choices. The following rows use
+the first original linked fragment. The columns with a slash give
+**entry / all reachable** counts, and the conditional column includes
+helpers. Peak live words cover the entry only. Load, divide, read and
+sample counts include helpers. They count static instructions, so a
+single sampling instruction reached from multiple places can perform
+many texture operations at runtime.
+
+| Profile or reference | Branches | Conditional | Selects | Peak words | Loads | Divides | Texture reads | Sample sites | AIR operations |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Converter | 82 / 82 | 44 | 33 / 33 | 157 | 154 | 14 | 52 | 15 | 2,910 |
+| Shared builder | 82 / 238 | 130 | 226 / 353 | 218 | 200 | 28 | 57 | 19 | 5,212 |
+| Short blends, ordinary | 82 / 203 | 108 | 162 / 256 | 218 | 200 | 27 | 57 | 15 | 4,816 |
+| Checked views | 82 / 120 | 70 | 63 / 87 | 178 | 147 | 21 | 52 | 5 | 3,484 |
+| Checked square blends | 82 / 111 | 64 | 63 / 77 | 179 | 147 | 18 | 52 | 5 | 3,364 |
+| Checked bounds | 96 / 125 | 71 | 39 / 53 | 179 | 147 | 18 | 52 | 5 | 3,364 |
+
+The two square profiles illustrate a real trade. With numeric bounds,
+Metal kept seven more conditional branches and seven additional transfers,
+preserving the conditional evaluation of seven original divisions.
+Without that pass, the compiler replaced the arms with selects. There
+were 24 more selects and 14 fewer branches. The total count of AIR
+operations was identical. On these inputs Apple's version also branches
+around the divisions.
+
+The checked fragments have a separate compute entry. For checked views
+it has 84 / 92 branches, 27 / 29 selects and 631 operations. For checked
+square blends and checked bounds the corresponding counts are 84 / 94,
+27 / 29 and 641. A single thread can visit hundreds of descriptors.
+Measure the complete sequence, including both indirect grids, barriers
+and the cost of falling back. The shader chosen for a failed check is
+the ordinary entry in the same library.
+
 ### Live values after gradient reuse
 
 The [AIR liveness tool](../tools/shader-promotion/AIR_LIVENESS.md)
@@ -667,6 +729,50 @@ These are scratch replay experiments. Four draws from one launch are
 correlated. Neither selection strategy has passed a balanced
 whole-frame study or a held-out route. Keep the fallback and leave
 both experiments out of default deployment.
+
+### Replaying the compiler-generated filter entries
+
+The pilot used four productive indirect draws on each of two routes.
+Both routes sampled presents 3,138, 3,145, 3,162 and 3,180 during
+64-frame windows. The native mesh, render state, viewport, pre-draw
+attachments and original guest inputs were fixed within each draw.
+Metal API validation was on and shader validation was off. These are
+scratch renderings in a game process. Their intervals start before
+the check, where applicable, and include both indirect grids. They
+exclude readback and unrelated frame work.
+
+The signed native build and short-blends control ran at both ends
+of each sequence. The other ten arms ran once, with their order
+rotated and reversed across the four draws. First take the median
+within each draw and then across draws. Percent changes compare each
+draw with its own short-blends control before taking the median.
+
+| Arm | Forest, ms | Paired change | Shore, ms | Paired change |
+|---|---:|---:|---:|---:|
+| Signed native starting build | 54.881 | +472.91% | 54.674 | +471.27% |
+| Short blends, ordinary | 9.166 | 0% | 9.431 | 0% |
+| Checked latch | 5.491 | −41.40% | 6.737 | −31.56% |
+| Checked squares | 6.006 | −35.49% | 6.797 | −31.10% |
+| Checked views | 5.334 | −42.21% | 6.218 | −35.03% |
+| Checked square blends | 5.476 | −40.58% | 6.234 | −34.81% |
+| Checked bounds | 5.392 | −41.31% | 6.323 | −35.51% |
+| Forced fallback | 9.539 | −1.66% | 9.356 | −3.38% |
+
+These rows show the named [build profiles](../tools/shader-promotion/COMPILER_BUILD.md)
+and controls. The remaining arms isolated ordinary execution, the mip
+expression, base dimensions and zero-trip copies. The forced fallback
+used the same ordinary function as the zero-trip copy experiment.
+Each draw recorded eight accepted checks and one deliberate decline.
+All fourteen renderings matched every byte of the five original native
+color targets and depth on all eight draws. Checked views beat short
+blends in all eight comparisons, even though the checked square blends
+fragment contains fewer static operations.
+
+The checks establish parity with the native draw on these inputs.
+They do not resolve the converter's repeat differences or rank the
+candidates above measurement noise. Both routes were used to develop
+the passes. Promotion still needs an untouched route, repeated A/A
+and balanced A/B comparisons, and whole-frame measurements.
 
 ### Separating depth rejection from fragment cost
 
