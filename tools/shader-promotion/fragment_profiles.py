@@ -49,6 +49,7 @@ _EXTREMA = _CASTS + " line-extrema"
 _RANGES = _EXTREMA + " prepared-ranges"
 _SCALES = _RANGES + " prepared-scales"
 _ENDPOINTS = _SCALES + " prepared-endpoints"
+_OUTPUTS = _ENDPOINTS + " output-vectors"
 _MESH_FEATURE = "experimental-prepared-gradients"
 PROFILES = {
     "shared-guards": _GUARDS,
@@ -74,6 +75,7 @@ PROFILES = {
     "checked-ranges": _RANGES,
     "checked-scales": _SCALES,
     "checked-endpoints": _ENDPOINTS,
+    "checked-outputs": _OUTPUTS,
 }
 CRATE = Path(__file__).resolve().parents[2] / "crates/dxil-metal"
 

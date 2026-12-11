@@ -95,7 +95,8 @@ class FragmentProfiles(unittest.TestCase):
                 ("extrema", "line-extrema"),
                 ("ranges", "prepared-ranges"),
                 ("scales", "prepared-scales"),
-                ("endpoints", "prepared-endpoints")):
+                ("endpoints", "prepared-endpoints"),
+                ("outputs", "output-vectors")):
             expected = sorted([*row, "experimental-" + feature])
             actual = profiles.required("checked-" + profile, profiles.CRATE, True)
             self.assertEqual(actual, expected)
@@ -104,7 +105,7 @@ class FragmentProfiles(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "feature mismatch"):
                     profiles.check_features(actual, ["metal", *wrong])
             row = actual
-        self.assertEqual(len(row), 70)
+        self.assertEqual(len(row), 71)
 
     def test_mesh_feature_is_independent_of_compiler_features(self):
         with tempfile.TemporaryDirectory() as folder:
