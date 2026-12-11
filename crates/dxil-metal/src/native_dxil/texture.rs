@@ -577,13 +577,19 @@ fn emit_slot(
             }
             // The surrounding null check dominates all three member calls.
             // Query the base of the bound view directly (MSL section 6.13).
-            // Preserve the zero-size result for an empty level count.
+            // The companion rejects zero levels for every live view. Keep
+            // the ordinary select for every site outside that proof.
             let id = i.result.unwrap();
+            let extent = if plan.prepared_sizes && r.guarded_texture {
+                "base".to_owned()
+            } else {
+                format!("select(uint2(0u), base, bool2(v{id}.w != 0u))")
+            };
             writeln!(
                 s,
                 "      v{id}.w = t.tex.get_num_mip_levels();
       uint2 base = uint2(t.tex.get_width(), t.tex.get_height());
-      v{id}.xy = select(uint2(0u), base, bool2(v{id}.w != 0u));"
+      v{id}.xy = {extent};"
             )
             .unwrap();
         }

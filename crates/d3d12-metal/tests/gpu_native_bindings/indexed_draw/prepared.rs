@@ -69,8 +69,8 @@ fn square_mips(q: &Queue, f: &Draw) -> Resource {
     let tex = Resource::new_committed_default(
         &ResourceDesc {
             Dimension: dim::TEXTURE2D,
-            Width: 4,
-            Height: 4,
+            Width: 8,
+            Height: 8,
             DepthOrArraySize: 1,
             MipLevels: 2,
             SampleCount: 1,
@@ -84,11 +84,11 @@ fn square_mips(q: &Queue, f: &Draw) -> Resource {
         "square filter views",
     )
     .unwrap();
-    let first = buffer(&[8.0f32.to_bits(); 256]);
-    let second = buffer(&[40.0f32.to_bits(), 0, 0, 1.0f32.to_bits()].repeat(32));
+    let first = buffer(&[8.0f32.to_bits(); 512]);
+    let second = buffer(&[40.0f32.to_bits(), 0, 0, 1.0f32.to_bits()].repeat(64));
     let mut list = CommandList::new(ListType::Direct).unwrap();
     list.begin(&f.alloc).unwrap();
-    for (mip, src, width) in [(0, &first, 4), (1, &second, 2)] {
+    for (mip, src, width) in [(0, &first, 8), (1, &second, 4)] {
         list.copy_texture_region(
             CopyLoc::Subresource(&tex, mip),
             [0; 3],
@@ -104,8 +104,21 @@ fn square_mips(q: &Queue, f: &Draw) -> Resource {
 }
 
 pub(super) fn run(q: &Queue) {
-    let f = Draw::with_tables(q, VS, FILTERS, 0, root(RootDescriptorKind::Cbv, 0), 65, 2);
-    let library = paired_library();
+    exercise(q, false);
+}
+
+fn exercise(q: &Queue, dimensions: bool) {
+    const SIZES: &[u8] = include_bytes!(
+        "../../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.filtered_sizes.dxil"
+    );
+    let shader = if dimensions { SIZES } else { FILTERS };
+    let f = Draw::with_tables(q, VS, shader, 0, root(RootDescriptorKind::Cbv, 0), 65, 2);
+    let flags = Passes::default();
+    let library = if dimensions {
+        flags.prepared_gradients && !flags.fragment_visibility
+    } else {
+        paired_library()
+    };
     assert_eq!(
         companion(f.mesh.pixel.as_deref().unwrap())
             .unwrap()
@@ -114,7 +127,7 @@ pub(super) fn run(q: &Queue) {
     );
     let active = library && cfg!(feature = "experimental-prepared-gradients");
     let squares = Passes::default().prepared_squares;
-    let tiles = if squares {
+    let tiles = if squares || dimensions {
         square_mips(q, &f)
     } else {
         constant_mips(q, &f)
@@ -195,6 +208,43 @@ pub(super) fn run(q: &Queue) {
     };
     let yes = [1, 1, 0];
     let no = [1, 0, 1];
+    if dimensions {
+        // The two single-level views have different base dimensions.
+        // A null must stay zero, even next to an admitted live view.
+        let small = [132., 132., 33., 160.];
+        let base = [264., 264., 33., 32.];
+        let z = [0.; 4];
+        for (grid, outcome) in [(None, [0; 3]), (Some(1), yes)] {
+            run(
+                2,
+                [31, 63],
+                grid,
+                2,
+                Some([base, small, base, small]),
+                outcome,
+            );
+            run(2, [31, 64], grid, 2, Some([base, z, base, z]), outcome);
+        }
+        run(
+            2,
+            [31, 63],
+            Some(1),
+            4,
+            Some([base, small, base, small]),
+            no,
+        );
+
+        // Let the second descriptor expose both levels. On odd pixels
+        // both gradient lengths are >= 2 texels, so all four SampleGrads
+        // must choose the last mip. Query that same mip explicitly.
+        f.write(TILE + 62, Some(&tiles), desc(&[2, 4, 0x1688, 0, 0, 2]));
+        let both = [264., 132., 66., 160.];
+        for (grid, outcome) in [(None, [0; 3]), (Some(1), yes)] {
+            run(2, [64, 62], grid, 2, Some([z, both, z, both]), outcome);
+        }
+        run(1, [33, 7], Some(1), 2, None, no);
+        return;
+    }
     let a = [64.; 4];
     let b = [320., 0., 0., 8.];
     let z = [0.; 4];
@@ -237,6 +287,14 @@ pub(super) fn run(q: &Queue) {
 fn physical() {
     let q = Queue::new(ListType::Direct, "checked filter draws").unwrap();
     run(&q);
+    converters::assert_no_converters();
+}
+
+#[test]
+#[ignore = "requires a physical Metal 4 GPU"]
+fn physical_sizes() {
+    let q = Queue::new(ListType::Direct, "checked view sizes").unwrap();
+    exercise(&q, true);
     converters::assert_no_converters();
 }
 

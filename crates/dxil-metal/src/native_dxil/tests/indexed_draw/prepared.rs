@@ -56,6 +56,7 @@ fn passes() -> Passes {
         prepared_pages: false,
         prepared_reads: false,
         prepared_squares: false,
+        prepared_sizes: false,
         ..Passes::default()
     }
 }
@@ -69,10 +70,72 @@ pub(in crate::native_dxil::tests) fn linked() -> (std::sync::Arc<RootSignature>,
         prepared_pages: cfg!(feature = "experimental-prepared-pages"),
         prepared_reads: cfg!(feature = "experimental-prepared-reads"),
         prepared_squares: cfg!(feature = "experimental-prepared-squares"),
+        prepared_sizes: cfg!(feature = "experimental-prepared-sizes"),
         ..passes()
     };
     let output = translate_with_passes(&request, flags).unwrap();
     (rs, output)
+}
+
+#[test]
+fn checked_sizes_only_skip_the_empty_level_count_select() {
+    const SIZES: &[u8] = include_bytes!("../../fixtures/indexed_draw.filtered_sizes.dxil");
+    let rs = dual_sampler_layout();
+    let opts = options();
+    let req = CompileRequest::new(SIZES, Some(&rs), &opts);
+    for (reuse_texture_slots, mip_extents, prepared_gradients) in [
+        (false, true, true),
+        (true, false, true),
+        (true, true, false),
+        (true, true, true),
+    ] {
+        let flags = Passes {
+            reuse_texture_slots,
+            mip_extents,
+            prepared_gradients,
+            ..passes()
+        };
+        let control = translate_with_passes(&req, flags).unwrap();
+        let mut output = translate_with_passes(
+            &req,
+            Passes {
+                prepared_sizes: true,
+                ..flags
+            },
+        )
+        .unwrap();
+        if !(reuse_texture_slots && mip_extents && prepared_gradients) {
+            assert_eq!(output, control);
+            continue;
+        }
+        let (before, after) = output.msl.split_once("namespace pf_filtered {").unwrap();
+        let (regular, slow) = control.msl.split_once("namespace pf_filtered {").unwrap();
+        assert_eq!(before, regular);
+        assert!(before.contains("if (empty) return 0u;"));
+        assert!(before.contains("if (levels == 0u || levels > 16u) return 13u;"));
+        let line = |msl: &str| {
+            msl.lines()
+                .find(|l| l.contains(".xy = select(uint2(0u), base,"))
+                .unwrap()
+                .to_owned()
+        };
+        let guarded = line(slow);
+        let (target, _) = guarded.split_once(" = ").unwrap();
+        assert_eq!(after, slow.replace(&guarded, &format!("{target} = base;")));
+        assert_eq!(
+            output
+                .optimizations
+                .iter()
+                .filter(|op| op.pass == "prepared_sizes")
+                .count(),
+            1
+        );
+        output
+            .optimizations
+            .retain(|op| op.pass != "prepared_sizes");
+        output.msl = control.msl.clone();
+        assert_eq!(output, control);
+    }
 }
 
 #[test]

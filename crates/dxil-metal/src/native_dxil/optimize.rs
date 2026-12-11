@@ -141,6 +141,8 @@ pub struct Passes {
     pub prepared_reads: bool,
     /// Restrict the checked companion to square power-of-two views for two-tap footprints.
     pub prepared_squares: bool,
+    /// Use validated mip counts for level-zero dimensions in a checked fragment.
+    pub prepared_sizes: bool,
     /// Share directory masks across aligned texture selections in one lane.
     pub share_pages: bool,
     /// Compute the aligned rank prefix once and address page bits by literal suffix.
@@ -267,6 +269,7 @@ impl Passes {
         prepared_pages: false,
         prepared_reads: false,
         prepared_squares: false,
+        prepared_sizes: false,
         share_pages: false,
         page_prefixes: false,
         group_page_slots: false,
@@ -366,6 +369,7 @@ impl Default for Passes {
             prepared_pages: cfg!(feature = "experimental-prepared-pages"),
             prepared_reads: cfg!(feature = "experimental-prepared-reads"),
             prepared_squares: cfg!(feature = "experimental-prepared-squares"),
+            prepared_sizes: cfg!(feature = "experimental-prepared-sizes"),
             share_pages: cfg!(feature = "experimental-shared-pages"),
             page_prefixes: cfg!(feature = "experimental-page-prefixes"),
             group_page_slots: cfg!(feature = "experimental-page-groups"),

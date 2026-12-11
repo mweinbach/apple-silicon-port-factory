@@ -137,6 +137,21 @@ pub(in crate::native_dxil) fn emit(
             ),
         });
     }
+    // mip_bases contains only guarded texture queries. The domain
+    // visits every such selector, including both sides of lane tests.
+    let sizes = passes.prepared_sizes && !plan.mip_bases.is_empty();
+    if sizes {
+        changes.push(Optimization {
+            pass: "prepared_sizes",
+            block: 0,
+            instruction: None,
+            value: None,
+            reason: format!(
+                "use nonempty views for {} base dimension queries",
+                plan.mip_bases.len()
+            ),
+        });
+    }
     if filters.squares {
         changes.push(Optimization {
             pass: "prepared_squares",
@@ -163,11 +178,13 @@ pub(in crate::native_dxil) fn emit(
     s.push_str(&filters.helpers);
     plan.page_runs.prepared = pages;
     plan.prepared_reads = reads;
+    plan.prepared_sizes = sizes;
     plan.prepared_squares = filters.squares;
     plan.prepared_gradients = true;
     let emitted = graphics.emit(s, ir, plan, &entries.fragment, false);
     plan.prepared_gradients = false;
     plan.prepared_squares = false;
+    plan.prepared_sizes = false;
     plan.prepared_reads.clear();
     plan.page_runs.prepared = None;
     if emitted? != gradients {
