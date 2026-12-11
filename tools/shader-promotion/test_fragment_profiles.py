@@ -87,6 +87,25 @@ class FragmentProfiles(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "feature mismatch"):
                 profiles.check_features(need, ["metal", *built])
 
+    def test_checked_view_fixtures_use_the_exact_predecessor(self):
+        row = profiles.required("checked-loops", profiles.CRATE, True)
+        for profile, feature in (
+                ("regions", "prepared-regions"),
+                ("casts", "compact-ftou"),
+                ("extrema", "line-extrema"),
+                ("ranges", "prepared-ranges"),
+                ("scales", "prepared-scales"),
+                ("endpoints", "prepared-endpoints")):
+            expected = sorted([*row, "experimental-" + feature])
+            actual = profiles.required("checked-" + profile, profiles.CRATE, True)
+            self.assertEqual(actual, expected)
+            profiles.check_features(actual, [*row, "metal", "experimental-" + feature])
+            for wrong in (row, [*actual, "experimental-line-blends"]):
+                with self.assertRaisesRegex(ValueError, "feature mismatch"):
+                    profiles.check_features(actual, ["metal", *wrong])
+            row = actual
+        self.assertEqual(len(row), 70)
+
     def test_mesh_feature_is_independent_of_compiler_features(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder).resolve()

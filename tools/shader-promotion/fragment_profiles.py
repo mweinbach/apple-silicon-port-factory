@@ -43,6 +43,12 @@ _SINGLE = _SQUARES + " prepared-single-lines"
 _CUTOUTS = _SINGLE + " prepared-cutouts"
 _LOOPS = _CUTOUTS + " prepared-loops"
 _LOOP_BLENDS = _LOOPS + " loop-defaults line-blends"
+_REGIONS = _LOOPS + " prepared-regions"
+_CASTS = _REGIONS + " compact-ftou"
+_EXTREMA = _CASTS + " line-extrema"
+_RANGES = _EXTREMA + " prepared-ranges"
+_SCALES = _RANGES + " prepared-scales"
+_ENDPOINTS = _SCALES + " prepared-endpoints"
 _MESH_FEATURE = "experimental-prepared-gradients"
 PROFILES = {
     "shared-guards": _GUARDS,
@@ -62,6 +68,12 @@ PROFILES = {
     "checked-loops": _LOOPS,
     "checked-loop-blends": _LOOP_BLENDS,
     "checked-loop-bounds": _LOOP_BLENDS + " normal-bounds",
+    "checked-regions": _REGIONS,
+    "checked-casts": _CASTS,
+    "checked-extrema": _EXTREMA,
+    "checked-ranges": _RANGES,
+    "checked-scales": _SCALES,
+    "checked-endpoints": _ENDPOINTS,
 }
 CRATE = Path(__file__).resolve().parents[2] / "crates/dxil-metal"
 

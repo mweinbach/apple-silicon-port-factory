@@ -85,6 +85,20 @@ the explicit pass selections for the original draw study. A build of
 `checked-loop-blends`. A comparison build that instruments lane choices
 must also remain separate from a timing build.
 
+The next set of binding fixtures starts at `checked-loops`. Each row
+adds exactly one compiler feature to the preceding row, with the same
+single mesh runtime feature. These builds still omit `loop-defaults`,
+`line-blends` and `normal-bounds`.
+
+| Fixture | Compiler features | Added feature |
+|---|---:|---|
+| `checked-regions` | 65 | `prepared-regions` |
+| `checked-casts` | 66 | `compact-ftou` |
+| `checked-extrema` | 67 | `line-extrema` |
+| `checked-ranges` | 68 | `prepared-ranges` |
+| `checked-scales` | 69 | `prepared-scales` |
+| `checked-endpoints` | 70 | `prepared-endpoints` |
+
 The two 61-feature profiles test different assumptions. `checked-views`
 accepts rectangular views and enables `loop-defaults`. `checked-squares`
 specializes two-tap gradients for square power-of-two views and omits
