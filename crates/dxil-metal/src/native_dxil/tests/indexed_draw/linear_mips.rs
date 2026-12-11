@@ -20,6 +20,7 @@ fn linear_mips_and_endpoints_require_their_own_shared_guard() {
             compact_footprints: false,
             shared_ellipse: false,
             shared_line_samples: false,
+            line_blends: false,
             guarded_endpoints: true,
             ..base
         };

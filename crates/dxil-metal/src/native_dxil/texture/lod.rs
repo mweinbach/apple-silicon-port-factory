@@ -128,15 +128,26 @@ static __attribute__((noinline)) float4 pf_grad_long(
 
 // Exactly the first two iterations of pf_filter_line. Preserve both
 // roundings of the offset, the order of the taps and the half blend.
-const SHORT_GRADIENT_LINE: &str = "        auto pf_fetch = [&](float l) {
+fn short_gradient_line(s: &mut String, line_blends: bool) {
+    s.push_str(
+        "        auto pf_fetch = [&](float l) {
           if (pf_fp.taps == 1u) return pf_tap(pf_pos, l);
           if (pf_fp.taps == 2u) {
             float2 delta = (pf_fp.span / 2.0f) * 0.5f;
-            return pf_weighted(pf_tap(pf_pos - delta, l), pf_tap(pf_pos + delta, l), 0.5f);
-          }
+",
+    );
+    s.push_str(if line_blends {
+        "            return pf_midpoint(pf_tap(pf_pos - delta, l), pf_tap(pf_pos + delta, l));\n"
+    } else {
+        "            return pf_weighted(pf_tap(pf_pos - delta, l), pf_tap(pf_pos + delta, l), 0.5f);\n"
+    });
+    s.push_str(
+        "          }
           return pf_grad_long(t, smp, pf_fp, pf_pos, l);
         };
-";
+",
+    );
+}
 
 // The ordinary sampler path of a shared 2D filter has at most two
 // levels. Select its first level once before instantiating the tap
@@ -184,7 +195,9 @@ const RESCALE_FOOTPRINT: &str = "  uint pf_limits = uint(smp.meta >> 32);
     return pf_grad_other(t, smp, pf_pos, pf_dx, pf_dy);
   auto fp = pf_rescale(line, size.x);\n";
 
-const SAMPLE_PAIR: &str = "  float l = min(last, pf_max(0.0f, pf_min(last, lod)));
+fn sample_pair_body(s: &mut String, line_blends: bool) {
+    s.push_str(
+        "  float l = min(last, pf_max(0.0f, pf_min(last, lod)));
   float base = floor(l);
   auto sample_at = [&](float2 uv, float l) { return t.tex.sample(smp.state, uv, level(l), int2(0, 0)); };
   float2 delta = (fp.span / 2.0f) * 0.5f;
@@ -194,12 +207,25 @@ const SAMPLE_PAIR: &str = "  float l = min(last, pf_max(0.0f, pf_min(last, lod))
   auto at = [&](float m) {
     float4 a = sample_at(first, m);
     if (one) return a;
-    return pf_weighted(a, sample_at(second, m), 0.5f);
-  };
+",
+    );
+    s.push_str(if line_blends {
+        "    return pf_midpoint(a, sample_at(second, m));\n"
+    } else {
+        "    return pf_weighted(a, sample_at(second, m), 0.5f);\n"
+    });
+    s.push_str(
+        "  };
   float4 a = at(base);
   if (l == base) return a;
-  return pf_weighted(a, at(base + 1.0f), l - base);
-}\n";
+",
+    );
+    s.push_str(if line_blends {
+        "  return pf_between(a, at(base + 1.0f), l - base);\n}\n"
+    } else {
+        "  return pf_weighted(a, at(base + 1.0f), l - base);\n}\n"
+    });
+}
 
 /// Coordinates and gradients remain in the caller. Reuse the ordinary
 /// lowering for all other views, sampler modes and clamp intervals.
@@ -236,6 +262,9 @@ pub(in crate::native_dxil) fn shared_gradients(
     }
     let params = "float2 pf_dx, float2 pf_dy";
     let guards = &plan.sample_guards;
+    if guards.line_blends {
+        s.push_str(include_str!("line_blends.metal"));
+    }
     if guards.linear_mip_pairs {
         super::sample_guards::header(s, "pf_grad_other", None, params);
     } else {
@@ -269,7 +298,7 @@ pub(in crate::native_dxil) fn shared_gradients(
     constant PFSampler& smp, float bias, float2 pf_pos, PFFootprint fp, float last) {
   float lod = fp.lod + bias;\n",
             );
-            s.push_str(SAMPLE_PAIR);
+            sample_pair_body(s, guards.line_blends);
         }
         let sample_pair = |s: &mut String| {
             if guards.shared_line_samples {
@@ -278,7 +307,7 @@ pub(in crate::native_dxil) fn shared_gradients(
                 );
             } else {
                 s.push_str("  float lod = fp.lod + as_type<float>(uint(smp.meta));\n");
-                s.push_str(SAMPLE_PAIR);
+                sample_pair_body(s, guards.line_blends);
             }
         };
         if guards.footprints.len() < plan.shared_gradients.len() {
@@ -756,7 +785,7 @@ fn lower(
         )
         .unwrap();
         if short_lines {
-            s.push_str(SHORT_GRADIENT_LINE);
+            short_gradient_line(s, plan.sample_guards.line_blends);
         } else {
             writeln!(s, "        auto pf_fetch = [&](float l) {{ return pf_filter_line(pf_fp, {spatial}, l, pf_tap); }};").unwrap();
         }

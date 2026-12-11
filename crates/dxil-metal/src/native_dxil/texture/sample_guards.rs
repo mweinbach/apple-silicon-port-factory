@@ -13,6 +13,7 @@ pub(in crate::native_dxil) struct SampleGuards {
     pub(super) gradient_table: Option<u32>,
     pub(super) level_table: Option<u32>,
     pub(super) linear_mip_pairs: bool,
+    pub(super) line_blends: bool,
     pub(super) footprints: BTreeMap<Id, Id>,
     footprint_edges: bool,
     pub(super) outline_footprints: bool,
@@ -137,6 +138,14 @@ impl SampleGuards {
                         rows[0].0,
                         "share one short gradient line across adjacent full-range linear mips",
                     ));
+                    if passes.line_blends {
+                        out.line_blends = true;
+                        changes.push(Optimization::inst(
+                            "line_blends",
+                            rows[0].0,
+                            "use fixed half weights and strictly interior mip interpolation",
+                        ));
+                    }
                 }
             } else {
                 out.level_table = table;
