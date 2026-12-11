@@ -165,6 +165,8 @@ pub struct Passes {
     pub prepared_endpoints: bool,
     /// Reuse one checked dimension for both axes of a square view.
     pub prepared_spans: bool,
+    /// Skip unused color arithmetic in checked gradient helpers.
+    pub prepared_channels: bool,
     /// Share directory masks across aligned texture selections in one lane.
     pub share_pages: bool,
     /// Compute the aligned rank prefix once and address page bits by literal suffix.
@@ -305,6 +307,7 @@ impl Passes {
         prepared_scales: false,
         prepared_endpoints: false,
         prepared_spans: false,
+        prepared_channels: false,
         share_pages: false,
         page_prefixes: false,
         group_page_slots: false,
@@ -417,6 +420,7 @@ impl Default for Passes {
             prepared_scales: cfg!(feature = "experimental-prepared-scales"),
             prepared_endpoints: cfg!(feature = "experimental-prepared-endpoints"),
             prepared_spans: cfg!(feature = "experimental-prepared-spans"),
+            prepared_channels: cfg!(feature = "experimental-prepared-channels"),
             share_pages: cfg!(feature = "experimental-shared-pages"),
             page_prefixes: cfg!(feature = "experimental-page-prefixes"),
             group_page_slots: cfg!(feature = "experimental-page-groups"),

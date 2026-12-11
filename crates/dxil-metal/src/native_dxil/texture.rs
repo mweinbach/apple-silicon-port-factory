@@ -15,7 +15,9 @@ use super::{
 use crate::DescriptorRangeType as Class;
 use std::fmt::Write;
 
+mod color;
 mod explicit;
+pub(super) use color::GradientColor;
 mod load_groups;
 mod sample_guards;
 pub(super) use sample_guards::SampleGuards;

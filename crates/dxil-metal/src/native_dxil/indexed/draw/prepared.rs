@@ -313,6 +313,19 @@ pub(in crate::native_dxil) fn emit(
     plan.prepared_reads = reads;
     plan.prepared_sizes = sizes;
     plan.prepared_spans = spans;
+    plan.prepared_color = filters.color;
+    if filters.color != crate::native_dxil::texture::GradientColor::Rgba {
+        changes.push(Optimization {
+            pass: "prepared_channels",
+            block: 0,
+            instruction: None,
+            value: None,
+            reason: format!(
+                "interpolate only the checked gradient prefix as {}",
+                filters.color.msl()
+            ),
+        });
+    }
     plan.prepared_squares = filters.squares;
     plan.prepared_endpoints = filters.endpoints;
     if live {
@@ -329,6 +342,7 @@ pub(in crate::native_dxil) fn emit(
     plan.prepared_endpoints = false;
     plan.prepared_sizes = false;
     plan.prepared_spans = false;
+    plan.prepared_color = Default::default();
     plan.prepared_reads.clear();
     plan.page_runs.prepared = None;
     if emitted? != gradients {

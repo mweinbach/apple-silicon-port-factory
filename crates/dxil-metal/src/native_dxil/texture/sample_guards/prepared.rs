@@ -1,7 +1,7 @@
 //! Prepay only checks that are identical for every invocation of a draw.
 //! Collect requirements from the verified calls, never from a capture.
 use super::{header, table_slot, Id, Kind, Plan, SampleGuards, Shader};
-use crate::native_dxil::optimize;
+use crate::native_dxil::{optimize, texture::GradientColor};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write,
@@ -12,6 +12,7 @@ pub(in crate::native_dxil) struct Filters {
     pub helpers: String,
     pub squares: bool,
     pub scales: bool,
+    pub color: GradientColor,
     pub endpoints: bool,
     pub shared_isotropic: bool,
     pub single_lines: BTreeSet<Id>,
@@ -131,6 +132,14 @@ impl SampleGuards {
         }
         let shared_isotropic = passes.prepared_isotropic
             && self.footprints.len() + single_lines.len() < plan.shared_gradients.len();
+        // One common type keeps a single short filter. Unless all
+        // calls are lines, require the checked one-tap helper too.
+        let all_lines = self.footprints.len() + single_lines.len() == plan.shared_gradients.len();
+        let color = if passes.prepared_channels && (shared_isotropic || all_lines) {
+            GradientColor::required(ir, &plan.shared_gradients)
+        } else {
+            GradientColor::Rgba
+        };
         let squares = passes.prepared_squares
             && self.shared_ellipse
             && self.bounded_ellipse
@@ -144,16 +153,24 @@ impl SampleGuards {
                 include_str!(concat!(env!("OUT_DIR"), "/square.metal"))
             });
         }
+        if color != GradientColor::Rgba {
+            super::super::lod::short_apply(&mut helpers, self, color);
+        }
+        let apply = color.apply();
+        let filtered = format!(
+            "  return {apply}(t, smp, as_type<float>(uint(smp.meta)), pf_pos, fp, last);\n}}\n"
+        );
         let params = "float2 pf_dx, float2 pf_dy";
         if !single_lines.is_empty() {
             // No reusable plan for this call. Evaluate its own gradients
             // only after the null check. The general path uses the same
             // texel-space footprint as an unplanned ordinary SampleGrad.
-            header(
+            super::color_header(
                 &mut helpers,
                 "pf_ready_single_line",
                 self.gradient_table,
                 params,
+                color,
             );
             helpers.push_str("  float last = float(t.tex.get_num_mip_levels() - 1u);\n");
             helpers.push_str(if squares {
@@ -162,15 +179,18 @@ impl SampleGuards {
                 "  float2 size = float2(t.tex.get_width(), t.tex.get_height());
   auto fp = pf_footprint(0xb2000000u, size, pf_dx, pf_dy);\n"
             });
-            helpers.push_str(
-                "  return pf_short_apply(t, smp, as_type<float>(uint(smp.meta)), pf_pos, fp, last);\n}\n",
-            );
+            helpers.push_str(&filtered);
         }
-        header(
+        super::color_header(
             &mut helpers,
             "pf_ready_grad_plane",
             self.gradient_table,
             params,
+            if shared_isotropic {
+                color
+            } else {
+                GradientColor::Rgba
+            },
         );
         helpers.push_str("  float last = float(t.tex.get_num_mip_levels() - 1u);\n");
         // Every live view passed the same square check, including the
@@ -189,10 +209,7 @@ impl SampleGuards {
             } else {
                 "  PFFootprint fp = {pf_isotropic_lod(pf_dx * size, pf_dy * size), float2(0), 1u};\n"
             });
-            helpers.push_str(
-                "  return pf_short_apply(t, smp, as_type<float>(uint(smp.meta)), pf_pos, fp, last);
-}\n",
-            );
+            helpers.push_str(&filtered);
         } else {
             helpers.push_str(
                 "  float lod = pf_isotropic_lod(pf_dx * size, pf_dy * size) + as_type<float>(uint(smp.meta));
@@ -208,7 +225,7 @@ impl SampleGuards {
                 "  return pf_weighted(a, at(base + 1.0f), l - base);\n}\n"
             });
         }
-        header(
+        super::color_header(
             &mut helpers,
             "pf_ready_planned",
             self.gradient_table,
@@ -217,6 +234,7 @@ impl SampleGuards {
             } else {
                 "float2 pf_dx, float2 pf_dy, PFPlanePlan line"
             },
+            color,
         );
         helpers.push_str("  float last = float(t.tex.get_num_mip_levels() - 1u);\n");
         helpers.push_str(if squares {
@@ -227,10 +245,7 @@ impl SampleGuards {
       ? pf_rescale(line, size.x)
       : pf_footprint(0xb2000000u, float2(size), pf_dx, pf_dy);\n"
         });
-        helpers.push_str(
-            "  return pf_short_apply(t, smp, as_type<float>(uint(smp.meta)), pf_pos, fp, last);
-}\n",
-        );
+        helpers.push_str(&filtered);
         let endpoints = passes.prepared_endpoints && !plan.shared_levels.is_empty();
         if !plan.shared_levels.is_empty() {
             header(
@@ -255,6 +270,7 @@ impl SampleGuards {
             helpers,
             squares,
             scales,
+            color,
             endpoints,
             shared_isotropic,
             single_lines,

@@ -66,6 +66,7 @@ fn passes() -> Passes {
         prepared_scales: false,
         prepared_endpoints: false,
         prepared_spans: false,
+        prepared_channels: false,
         ..Passes::default()
     }
 }
@@ -89,6 +90,7 @@ pub(in crate::native_dxil::tests) fn linked() -> (std::sync::Arc<RootSignature>,
         prepared_scales: cfg!(feature = "experimental-prepared-scales"),
         prepared_endpoints: cfg!(feature = "experimental-prepared-endpoints"),
         prepared_spans: cfg!(feature = "experimental-prepared-spans"),
+        prepared_channels: cfg!(feature = "experimental-prepared-channels"),
         ..passes()
     };
     let output = translate_with_passes(&request, flags).unwrap();
@@ -97,6 +99,7 @@ pub(in crate::native_dxil::tests) fn linked() -> (std::sync::Arc<RootSignature>,
 
 const MIXED: &[u8] = include_bytes!("../../fixtures/indexed_draw.mixed_lines.dxil");
 
+mod channels;
 mod cutout;
 mod endpoints;
 mod loops;

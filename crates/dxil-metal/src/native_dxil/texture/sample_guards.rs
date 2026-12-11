@@ -301,6 +301,17 @@ impl SampleGuards {
 /// Keep the literal root offset. Different fixed indices may select
 /// different samplers, including after the command list was recorded.
 pub(super) fn header(s: &mut String, name: &str, table: Option<u32>, params: &str) {
+    color_header(s, name, table, params, super::GradientColor::Rgba)
+}
+
+fn color_header(
+    s: &mut String,
+    name: &str,
+    table: Option<u32>,
+    params: &str,
+    color: super::GradientColor,
+) {
+    let ty = color.msl();
     let argument = if table.is_some() {
         "constant uint* root, uint pf_slot"
     } else {
@@ -309,13 +320,13 @@ pub(super) fn header(s: &mut String, name: &str, table: Option<u32>, params: &st
     writeln!(
         s,
         "
-static __attribute__((noinline)) float4 {name}(
+static __attribute__((noinline)) {ty} {name}(
     constant PFTexture<texture2d<float, access::sample>>& t,
     {argument}, float2 pf_pos, {params}) {{"
     )
     .unwrap();
     if let Some(base) = table {
-        writeln!(s, "  if (is_null_texture(t.tex)) return float4(0);").unwrap();
+        writeln!(s, "  if (is_null_texture(t.tex)) return {ty}(0);").unwrap();
         writeln!(
             s,
             "  constant auto& smp = reinterpret_cast<constant PFTable<PFSampler>*>(root + {base})->slots[pf_slot];"

@@ -195,7 +195,30 @@ const RESCALE_FOOTPRINT: &str = "  uint pf_limits = uint(smp.meta >> 32);
     return pf_grad_other(t, smp, pf_pos, pf_dx, pf_dy);
   auto fp = pf_rescale(line, size.x);\n";
 
-fn sample_pair_body(s: &mut String, guards: &super::sample_guards::SampleGuards) {
+// Both callers load the same texture. Keep the full type for the
+// ordinary entry, including its fallback for a different filter.
+pub(super) fn short_apply(s: &mut String, guards: &super::SampleGuards, color: GradientColor) {
+    let ty = color.msl();
+    if color != GradientColor::Rgba && guards.line_blends {
+        // Only this component-wise arithmetic uses the color type.
+        // Keep all coordinates, eigenvectors and mip math unchanged.
+        s.push_str(&include_str!("line_blends.metal").replace("float4", ty));
+    }
+    let name = color.apply();
+    writeln!(
+        s,
+        "static __attribute__((noinline)) {ty} {name}(
+    constant PFTexture<texture2d<float, access::sample>>& t,
+    constant PFSampler& smp, float bias, float2 pf_pos, PFFootprint fp, float last) {{
+  float lod = fp.lod + bias;"
+    )
+    .unwrap();
+    sample_pair_body(s, guards, color);
+}
+
+fn sample_pair_body(s: &mut String, guards: &super::SampleGuards, color: GradientColor) {
+    let ty = color.msl();
+    let suffix = color.suffix();
     // The upper endpoint is a finite nonnegative mip index. Take it
     // first so a NaN LOD selects the last level, including when the
     // view has only one level. Both endpoints are already in range.
@@ -205,29 +228,30 @@ fn sample_pair_body(s: &mut String, guards: &super::sample_guards::SampleGuards)
     } else {
         "  float l = min(last, pf_max(0.0f, pf_min(last, lod)));\n"
     });
-    s.push_str(
+    writeln!(
+        s,
         "  float base = floor(l);
-  auto sample_at = [&](float2 uv, float l) { return t.tex.sample(smp.state, uv, level(l), int2(0, 0)); };
+  auto sample_at = [&](float2 uv, float l) {{ return t.tex.sample(smp.state, uv, level(l), int2(0, 0)){suffix}; }};
   float2 delta = (fp.span / 2.0f) * 0.5f;
   bool one = fp.taps == 1u;
   float2 first = select(pf_pos - delta, pf_pos, bool2(one));
   float2 second = pf_pos + delta;
-  auto at = [&](float m) {
-    float4 a = sample_at(first, m);
-    if (one) return a;
-",
-    );
+  auto at = [&](float m) {{
+    {ty} a = sample_at(first, m);
+    if (one) return a;"
+    ).unwrap();
     s.push_str(if guards.line_blends {
         "    return pf_midpoint(a, sample_at(second, m));\n"
     } else {
         "    return pf_weighted(a, sample_at(second, m), 0.5f);\n"
     });
-    s.push_str(
-        "  };
-  float4 a = at(base);
-  if (l == base) return a;
-",
-    );
+    writeln!(
+        s,
+        "  }};
+  {ty} a = at(base);
+  if (l == base) return a;"
+    )
+    .unwrap();
     s.push_str(if guards.line_blends {
         "  return pf_between(a, at(base + 1.0f), l - base);\n}\n"
     } else {
@@ -300,13 +324,7 @@ pub(in crate::native_dxil) fn shared_gradients(
             // Both wrappers have already loaded smp.meta to check the
             // filter mode. Pass its low word as the bias so the helper
             // need not load the same record again.
-            s.push_str(
-                "static __attribute__((noinline)) float4 pf_short_apply(
-    constant PFTexture<texture2d<float, access::sample>>& t,
-    constant PFSampler& smp, float bias, float2 pf_pos, PFFootprint fp, float last) {
-  float lod = fp.lod + bias;\n",
-            );
-            sample_pair_body(s, guards);
+            short_apply(s, guards, GradientColor::Rgba);
         }
         let sample_pair = |s: &mut String| {
             if guards.shared_line_samples {
@@ -315,7 +333,7 @@ pub(in crate::native_dxil) fn shared_gradients(
                 );
             } else {
                 s.push_str("  float lod = fp.lod + as_type<float>(uint(smp.meta));\n");
-                sample_pair_body(s, guards);
+                sample_pair_body(s, guards, GradientColor::Rgba);
             }
         };
         if guards.footprints.len() < plan.shared_gradients.len() {

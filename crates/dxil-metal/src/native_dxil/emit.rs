@@ -445,6 +445,8 @@ pub(super) fn body_with(
                 ) {
                     writeln!(s, "  PFIntersectionQuery q{id};").unwrap();
                     writeln!(s, "  PFRayQuery<{}u> v{id};", ir.uint(i.args[0])?).unwrap();
+                } else if plan.prepared_gradients && plan.shared_gradients.contains(&id) {
+                    writeln!(s, "  {} v{id};", plan.prepared_color.msl()).unwrap();
                 } else if guards.leader_only.contains(&id) {
                     // An observable broadcast always has a defining leader.
                     // Metal still passes the other lanes' storage by value.
@@ -826,6 +828,13 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
         },
         Op::Cast(code) => cast(ir.ty(a[0])?, ty, code, &v(0)?)?,
         Op::Extract(1) if ir.ty(a[0])? == Ty::CompareExchange => format!("({}.y != 0u)", v(0)?),
+        Op::Extract(0)
+            if plan.prepared_gradients
+                && plan.prepared_color == super::texture::GradientColor::Red
+                && plan.shared_gradients.contains(&a[0]) =>
+        {
+            v(0)?
+        }
         Op::Extract(index) => format!("{}[{index}]", v(0)?),
         Op::Dx { opcode: 101, .. } => format!("(ulong({}) | (ulong({}) << 32))", v(0)?, v(1)?),
         Op::Dx { opcode: 102, .. } => format!("uint2(uint({0}), uint({0} >> 32))", v(0)?),

@@ -66,6 +66,10 @@ fn additive(f: &Draw) -> Arc<MeshPipeline> {
 // Same constant colors as constant_mips, but mip 0 and mip 1 are
 // both square views inside the optional two-tap proof's domain.
 fn square_mips(q: &Queue, f: &Draw) -> Resource {
+    square_colors(q, f, [[8.; 4], [40., 0., 0., 1.]])
+}
+
+fn square_colors(q: &Queue, f: &Draw, colors: [[f32; 4]; 2]) -> Resource {
     let tex = Resource::new_committed_default(
         &ResourceDesc {
             Dimension: dim::TEXTURE2D,
@@ -84,8 +88,8 @@ fn square_mips(q: &Queue, f: &Draw) -> Resource {
         "square filter views",
     )
     .unwrap();
-    let first = buffer(&[8.0f32.to_bits(); 512]);
-    let second = buffer(&[40.0f32.to_bits(), 0, 0, 1.0f32.to_bits()].repeat(64));
+    let first = buffer(&colors[0].map(f32::to_bits).repeat(128));
+    let second = buffer(&colors[1].map(f32::to_bits).repeat(64));
     let mut list = CommandList::new(ListType::Direct).unwrap();
     list.begin(&f.alloc).unwrap();
     for (mip, src, width) in [(0, &first, 8), (1, &second, 4)] {
@@ -116,6 +120,8 @@ enum Case {
     Loops,
     Neighbors,
     Runs,
+    Pair,
+    Triple,
 }
 
 fn exercise(q: &Queue, case: Case) {
@@ -128,6 +134,12 @@ fn exercise(q: &Queue, case: Case) {
     const CUTOUT: &[u8] =
         include_bytes!("../../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.cutout.dxil");
     let shader: &[u8] = match case {
+        Case::Pair => include_bytes!(
+            "../../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.checked_pair.dxil"
+        ),
+        Case::Triple => include_bytes!(
+            "../../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.checked_triple.dxil"
+        ),
         Case::Runs => include_bytes!(
             "../../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.checked_run.dxil"
         ),
@@ -147,7 +159,9 @@ fn exercise(q: &Queue, case: Case) {
     let gradients = flags.prepared_gradients && !flags.fragment_visibility;
     let library = match case {
         Case::Filters => paired_library(),
-        Case::Sizes | Case::Loops | Case::Neighbors | Case::Runs => gradients,
+        Case::Sizes | Case::Loops | Case::Neighbors | Case::Runs | Case::Pair | Case::Triple => {
+            gradients
+        }
         Case::Mixed => gradients && flags.prepared_single_lines,
         // A shader with discard cannot have a visibility kernel.
         Case::Cutout => {
@@ -162,7 +176,10 @@ fn exercise(q: &Queue, case: Case) {
     );
     let active = library && cfg!(feature = "experimental-prepared-gradients");
     let squares = Passes::default().prepared_squares;
-    let tiles = if squares || case != Case::Filters {
+    let colors = matches!(case, Case::Pair | Case::Triple);
+    let tiles = if colors {
+        square_colors(q, &f, [[8., -16., 24., 64.], [40., -48., 56., 96.]])
+    } else if squares || case != Case::Filters {
         square_mips(q, &f)
     } else {
         constant_mips(q, &f)
@@ -255,6 +272,23 @@ fn exercise(q: &Queue, case: Case) {
     };
     let yes = [1, 1, 0];
     let no = [1, 0, 1];
+    if colors {
+        // Four samples of each distinct single-mip view. The pair
+        // returns a literal in B. The triple must preserve that lane.
+        let expected = |r, g, b| Some([[r, g, if case == Case::Pair { -2. } else { b }, 1.]; 4]);
+        let both = expected(192., -256., 320.);
+        let second = expected(160., -192., 224.);
+        for (grid, outcome) in [(None, [0; 3]), (Some(1), yes)] {
+            run(2, [31, 63], grid, 2, both, outcome);
+            f.write(TILE + 31, None, mip(0));
+            run(2, [31, 63], grid, 2, second, outcome);
+            f.write(TILE + 31, Some(&tiles), mip(0));
+        }
+        run(2, [31, 63], Some(1), 4, both, no);
+        run(2, [31, 33], Some(1), 2, None, no);
+        run(2, [31, 63], Some(1), 2, both, yes);
+        return;
+    }
     if case == Case::Runs {
         let dense = flags.prepared_ranges
             && flags.prepared_pages
@@ -572,6 +606,22 @@ fn physical_mixed() {
 fn physical_runs() {
     let q = Queue::new(ListType::Direct, "checked consecutive texture records").unwrap();
     exercise(&q, Case::Runs);
+    converters::assert_no_converters();
+}
+
+#[test]
+#[ignore = "requires a physical Metal 4 GPU"]
+fn physical_pair() {
+    let q = Queue::new(ListType::Direct, "checked two-channel interpolation").unwrap();
+    exercise(&q, Case::Pair);
+    converters::assert_no_converters();
+}
+
+#[test]
+#[ignore = "requires a physical Metal 4 GPU"]
+fn physical_triple() {
+    let q = Queue::new(ListType::Direct, "checked three-channel interpolation").unwrap();
+    exercise(&q, Case::Triple);
     converters::assert_no_converters();
 }
 
