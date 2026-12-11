@@ -6,6 +6,7 @@ mod coordinate_clamps;
 mod entry_words;
 mod footprints;
 mod fractions;
+mod inert_channels;
 mod linear_mips;
 mod loop_defaults;
 mod null_regions;
@@ -1975,6 +1976,13 @@ fn offline_indexed_draw_libraries() {
         let cbv = cbv_layout();
         entry_words::offline(&tools, &cbv, &opts);
         constant_rows::offline(&tools, &cbv, &opts);
+        let grouped = translate_with_passes(
+            &CompileRequest::new(inert_channels::IDLE, Some(&rs), &opts),
+            inert_channels::eligible(),
+        )
+        .unwrap();
+        assert!(grouped.msl.contains("uint3 pf_marks"));
+        assert!(tools.compile(&grouped.msl).unwrap().starts_with(b"MTLB"));
         let req = CompileRequest::new(COORDINATES, Some(&cbv), &opts);
         let t = translate_with_passes(
             &req,

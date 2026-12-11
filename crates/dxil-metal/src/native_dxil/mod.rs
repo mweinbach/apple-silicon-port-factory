@@ -620,7 +620,7 @@ fn plan_emission(
         plan.sample_guards = texture::SampleGuards::derive(ir, plan, &passes, optimizations);
     }
     if stage == ShaderStage::Fragment && ordinary_draw && passes.repeat_levels {
-        plan.level_runs = indexed::draw::LevelRuns::derive(ir, plan, optimizations);
+        plan.level_runs = indexed::draw::LevelRuns::derive(ir, plan, passes.inert_channels, optimizations);
     }
     if stage == ShaderStage::Fragment && ordinary_draw && passes.null_regions {
         ir.null_regions = emit::NullRegions::derive(ir, plan, optimizations);

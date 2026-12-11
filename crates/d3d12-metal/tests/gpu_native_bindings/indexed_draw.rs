@@ -16,6 +16,8 @@ use objc2_metal::MTLCullMode;
 
 #[path = "indexed_draw/constant_rows.rs"]
 mod constant_rows;
+#[path = "indexed_draw/inert_channels.rs"]
+mod inert_channels;
 #[path = "indexed_draw/coordinate_clamps.rs"]
 mod coordinate_clamps;
 #[path = "indexed_draw/distinct_mips.rs"]
@@ -614,6 +616,7 @@ pub(super) fn run(q: &Queue) {
     mixed_page_group(q);
     joined_page_groups(q);
     channel_vectors(q);
+    inert_channels::run(q);
     repeat_levels(q);
     mip_extents(q);
     distinct_mips::run(q);

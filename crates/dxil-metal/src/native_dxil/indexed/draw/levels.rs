@@ -12,8 +12,13 @@ use std::{
     fmt::Write,
 };
 
+mod advance;
+
 #[derive(Default)]
-pub(in crate::native_dxil) struct LevelRuns(BTreeMap<Id, Guard>);
+pub(in crate::native_dxil) struct LevelRuns {
+    samples: BTreeMap<Id, Guard>,
+    advances: BTreeMap<Id, advance::Advance>,
+}
 
 struct Guard {
     iteration: Id,
@@ -158,6 +163,7 @@ impl LevelRuns {
     pub(in crate::native_dxil) fn derive(
         ir: &Shader,
         plan: &Plan,
+        inert: bool,
         changes: &mut Vec<Optimization>,
     ) -> Self {
         let mut out = Self::default();
@@ -246,7 +252,17 @@ impl LevelRuns {
                 let Some(guard) = r.index_value.and_then(|v| proof.guard(v as Id)) else {
                     continue;
                 };
-                out.0.insert(id, guard);
+                if inert {
+                    if let Some((step, advance)) = proof.advance(id, &guard) {
+                        out.advances.insert(step, advance);
+                        changes.push(Optimization::inst(
+                            "inert_channels",
+                            i,
+                            "advance over identity edges within one checked channel group",
+                        ));
+                    }
+                }
+                out.samples.insert(id, guard);
                 changes.push(Optimization::inst("repeat_levels",i,"reuse this explicit sample only while all coordinates, sampler and texture are invariant"));
             }
         }
@@ -263,11 +279,15 @@ impl LevelRuns {
         let Some(id) = i.result else {
             return Ok(false);
         };
+        if let Some(advance) = self.advances.get(&id) {
+            advance.emit(s, id);
+            return Ok(true);
+        }
         let Some(&Guard {
             iteration,
             ordinal,
             mask,
-        }) = self.0.get(&id)
+        }) = self.samples.get(&id)
         else {
             return Ok(false);
         };

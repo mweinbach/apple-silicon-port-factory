@@ -123,6 +123,8 @@ pub struct Passes {
     pub early_page_rank: bool,
     /// Keep a bounded selection from one sampled color in its source vector.
     pub channel_vectors: bool,
+    /// Skip false edges that cannot affect a reverse component loop.
+    pub inert_channels: bool,
     /// Reuse one invariant sample per descending run of a descriptor index.
     pub repeat_levels: bool,
     /// Reuse a dominating level-zero view query for later mip dimensions.
@@ -226,6 +228,7 @@ impl Passes {
         group_page_slots: false,
         early_page_rank: false,
         channel_vectors: false,
+        inert_channels: false,
         repeat_levels: false,
         mip_extents: false,
         capped_mips: false,
@@ -309,6 +312,7 @@ impl Default for Passes {
             group_page_slots: cfg!(feature = "experimental-page-groups"),
             early_page_rank: cfg!(feature = "experimental-early-page-rank"),
             channel_vectors: cfg!(feature = "experimental-channel-vectors"),
+            inert_channels: cfg!(feature = "experimental-inert-channels"),
             repeat_levels: cfg!(feature = "experimental-repeat-levels"),
             mip_extents: cfg!(feature = "experimental-mip-extents"),
             capped_mips: cfg!(feature = "experimental-capped-mips"),

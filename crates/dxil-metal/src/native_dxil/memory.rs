@@ -150,6 +150,30 @@ impl Layout {
         self.channels = channels::derive(ir, self, changes);
     }
 
+    pub(super) fn sampled_channel(&self, id: Id) -> Option<(Id, Id)> {
+        self.channels.as_ref()?.loads.get(&id).copied()
+    }
+
+    // DXC may put the start in the header and the end in the latch.
+    // A lifetime marker is inert only for an alias of a private array
+    // already eliminated by the channel proof.
+    pub(super) fn promoted_channel_lifetime(&self, i: &Inst) -> bool {
+        matches!(i.op, Op::Memory(Access::Lifetime))
+            && self.channels.as_ref().is_some_and(|p| p.omit.contains(&i.args[1]))
+    }
+
+    pub(super) fn promoted_channel_access(&self, i: &Inst, load: Id) -> bool {
+        let Some(plan) = &self.channels else { return false };
+        match i.op {
+            Op::Memory(Access::Load) => i.result == Some(load) && plan.loads.contains_key(&load),
+            Op::Memory(Access::Store) => plan.omit.contains(&i.args[0]),
+            Op::Memory(Access::Offset { .. } | Access::Bitcast) => {
+                i.result.is_some_and(|id| plan.omit.contains(&id))
+            }
+            _ => self.promoted_channel_lifetime(i),
+        }
+    }
+
     /// Only byte-address arithmetic made dead by coalesced transfers.
     pub(super) fn omitted_address(&self, id: Id) -> bool {
         self.vectors.as_ref().is_some_and(|p| p.omit.contains(&id))
