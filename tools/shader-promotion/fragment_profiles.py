@@ -33,6 +33,10 @@ bounded-ellipse bounded-saturates capped-mips conditional-page-address
 constant-rows coordinate-clamps numeric-saturate shared-ellipse shared-line-samples
 """
 _CHECKED = _GRADIENTS + " prepared-gradients"
+_LATCH = _CHECKED + " prepared-pages prepared-reads latch-copies"
+_SIZES = _LATCH + " mip-extrema prepared-sizes prepared-isotropic"
+_SQUARES = _SIZES + " prepared-squares"
+_BLEND_SQUARES = _SQUARES + " loop-defaults line-blends"
 _MESH_FEATURE = "experimental-prepared-gradients"
 PROFILES = {
     "shared-guards": _GUARDS,
@@ -42,6 +46,11 @@ PROFILES = {
     "short-blends": _GRADIENTS + " line-blends",
     "checked-lines": _CHECKED,
     "checked-blends": _CHECKED + " line-blends",
+    "checked-latch": _LATCH,
+    "checked-views": _SIZES + " loop-defaults",
+    "checked-squares": _SQUARES,
+    "checked-square-blends": _BLEND_SQUARES,
+    "checked-bounds": _BLEND_SQUARES + " normal-bounds",
 }
 CRATE = Path(__file__).resolve().parents[2] / "crates/dxil-metal"
 

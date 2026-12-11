@@ -51,15 +51,29 @@ never enable the visibility shortcut or change Cargo defaults.
 | `short-blends` | 54 | 82 | 92 |
 | `checked-lines` | 54 | 82 | 92 |
 | `checked-blends` | 55 | 82 | 92 |
+| `checked-latch` | 57 | 82 | 92 |
+| `checked-views` | 61 | 82 | 92 |
+| `checked-squares` | 61 | 82 | 92 |
+| `checked-square-blends` | 63 | 82 | 92 |
+| `checked-bounds` | 64 | 96 | 106 |
 
 The two columns on the right count AIR branches in the
 [original linked fragments](../../docs/FRAGMENT_PERFORMANCE.md).
 They identify the measured configurations. Check the actual output again
 on a new compiler, toolchain or recipe. The counts above describe
-the ordinary entry only. The first fragment also has an alternate
-entry with 82 branches in both checked profiles. The second fragment
-has no alternate in these runs. Each checked profile also has a
-separate compute kernel on the first fragment.
+the ordinary entry only. The checked profiles add a separate compute
+kernel and an alternate entry for the first fragment. That alternate
+has the same entry branch count as the corresponding ordinary entry
+in these runs. The second fragment has no alternate in this set.
+
+The two 61-feature profiles test different assumptions. `checked-views`
+accepts rectangular views and enables `loop-defaults`. `checked-squares`
+specializes two-tap gradients for square power-of-two views and omits
+`loop-defaults`. The 63-feature profile combines both passes and uses
+the shorter line blends. `checked-bounds` adds numeric extrema when a
+literal guarantees a finite normal bound. On the measured fragments the
+compiler then keeps branches around seven floating-point divisions.
+It would be misleading to rank these builds by entry branches alone.
 
 For an indexed-draw test build, use a new evidence directory and set
 `STUDY` to its absolute path. Stop if any step fails. Use the same
@@ -90,8 +104,7 @@ identical build with `experimental-fragment-visibility` fails this check.
 A broad test binary can explicitly select individual passes in a study.
 Its default pass set can still differ from the one being measured.
 
-For a checked profile that can route an indirect mesh draw, use
-`profile=checked-lines` or `profile=checked-blends` and include
+To route an indirect mesh draw, choose a checked profile and include
 `--mesh` in **both** checker commands. The table counts compiler
 features. The extra runtime feature belongs to `d3d12-metal`.
 Only the compiler flags apply when building a standalone translator.

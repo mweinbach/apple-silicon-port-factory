@@ -37,6 +37,35 @@ class FragmentProfiles(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "requires a prepared"):
                 profiles.required("short-" + suffix, profiles.CRATE, True)
 
+    def test_checked_view_and_arithmetic_experiments(self):
+        checked = set(profiles.features("checked-lines", profiles.CRATE))
+
+        def selected(name, count):
+            flags = profiles.required("checked-" + name, profiles.CRATE, True)
+            self.assertEqual(count, len(flags))
+            self.assertEqual(flags, sorted(set(flags)))
+            self.assertLess(checked, set(flags))
+            self.assertNotIn("experimental-fragment-visibility", flags)
+            profiles.check_features(flags, ["metal", *flags])
+            return set(flags)
+
+        latch = selected("latch", 57)
+        self.assertEqual(latch - checked, {"experimental-prepared-pages",
+                                          "experimental-prepared-reads",
+                                          "experimental-latch-copies"})
+        sizes = latch | {"experimental-mip-extrema", "experimental-prepared-sizes",
+                         "experimental-prepared-isotropic"}
+        views = selected("views", 61)
+        squares = selected("squares", 61)
+        self.assertEqual(views, sizes | {"experimental-loop-defaults"})
+        self.assertEqual(squares, sizes | {"experimental-prepared-squares"})
+        # Equally many flags can certify different inputs and different code.
+        with self.assertRaisesRegex(ValueError, "feature mismatch"):
+            profiles.check_features(views, ["metal", *squares])
+        blends = selected("square-blends", 63)
+        self.assertEqual(blends, views | squares | {"experimental-line-blends"})
+        self.assertEqual(selected("bounds", 64), blends | {"experimental-normal-bounds"})
+
     def test_mesh_feature_is_independent_of_compiler_features(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder).resolve()
