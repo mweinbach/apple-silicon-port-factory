@@ -17,6 +17,7 @@ fn linear_mips_and_endpoints_require_their_own_shared_guard() {
             shared_sample_guards: true,
             primary_mip: true,
             linear_mip_pairs: true,
+            compact_footprints: false,
             guarded_endpoints: true,
             ..base
         };

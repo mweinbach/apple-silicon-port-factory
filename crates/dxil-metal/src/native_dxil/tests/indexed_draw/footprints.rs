@@ -1,5 +1,7 @@
 use super::*;
 
+mod compact;
+
 pub(super) const PAIRED: &[u8] = include_bytes!("../../fixtures/indexed_draw.footprints.dxil");
 pub(super) const APART: &[u8] = include_bytes!("../../fixtures/indexed_draw.apart.dxil");
 
@@ -19,6 +21,7 @@ fn share_only_complete_equal_axes_in_one_block() {
             linear_mip_pairs: true,
             shared_footprints: true,
             footprint_edges: false,
+            compact_footprints: false,
             ..base
         };
         let off = |p| Passes {
@@ -107,6 +110,7 @@ fn carry_only_an_identical_footprint_from_the_sole_predecessor() {
             linear_mip_pairs: true,
             shared_footprints: true,
             footprint_edges: false,
+            compact_footprints: false,
             ..base
         };
         let carry = |p| Passes {

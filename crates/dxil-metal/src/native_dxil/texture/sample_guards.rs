@@ -16,6 +16,7 @@ pub(in crate::native_dxil) struct SampleGuards {
     pub(super) footprints: BTreeMap<Id, Id>,
     footprint_edges: bool,
     pub(super) outline_footprints: bool,
+    pub(super) compact_footprints: bool,
     pub(super) guarded_endpoints: bool,
     slots: BTreeMap<Id, u32>,
 }
@@ -161,7 +162,16 @@ impl SampleGuards {
             let mut builders = 0;
             for i in ir.blocks.iter().flat_map(|b| &b.code) {
                 if let Some(id) = i.result {
-                    if passes.outline_footprints && out.footprints.get(&id) == Some(&id) {
+                    let builder = out.footprints.get(&id) == Some(&id);
+                    if builder && passes.compact_footprints && !out.compact_footprints {
+                        out.compact_footprints = true;
+                        changes.push(Optimization::inst(
+                            "compact_footprints",
+                            i,
+                            "pack the exponent and one-tap threshold of shared texture gradients",
+                        ));
+                    }
+                    if builder && passes.outline_footprints {
                         builders += 1;
                         if builders == 2 {
                             out.outline_footprints = true;
