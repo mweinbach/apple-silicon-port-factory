@@ -7,8 +7,8 @@ if [[ "$#" != 1 || -z "$1" ]]; then
 fi
 src=$(cd "$(dirname "$0")" && pwd -P)
 math=$(cd "$src/../../../crates/dxil-metal/src/native_dxil/texture" && pwd -P)
-inputs=("$math"/{ellipse.metal,ellipse_bounded.metal,lod.metal,line_blends.metal}
-        "$src"/{axes.metal,blends.metal,main.mm,run.sh})
+inputs=("$math"/{ellipse.metal,ellipse_bounded.metal,lod.metal,line_blends.metal,square.metal} "$math/../math.rs"
+        "$src"/{axes.metal,blends.metal,squares.metal,main.mm,run.sh})
 umask 077
 mkdir -- "$1"
 cd -- "$1"
@@ -22,18 +22,23 @@ fi
 echo 'template<typename T>' >weighted.metal
 sed -n '/^inline T pf_weighted(/,/^}/p' lod.metal >>weighted.metal
 test "$(grep -c '^inline T pf_weighted(' weighted.metal)" = 1
+sed -n '/^inline float pf_max(float a, float b)/p' math.rs >original.metal
+sed -n '/^struct PFFootprint {/,/^template<typename Fetch>/{ /^template<typename Fetch>/!p; }' lod.metal >>original.metal
+test "$(grep -c '^inline PFFootprint pf_footprint(' original.metal)" = 1
+test "$(grep -c '^inline float pf_max(' original.metal)" = 1
 sw_vers >host
 xcodebuild -version >>host
-for part in axes blends; do
+for part in axes blends squares; do
     xcrun --sdk macosx metal -std=metal4.0 -mtargetos=macosx26.0 -O2 -Wall -Werror \
         -fno-fast-math -ffp-contract=off -c "$part.metal" -o "$part.air"
 done
-xcrun --sdk macosx metallib axes.air blends.air -o probe.metallib
+xcrun --sdk macosx metallib axes.air blends.air squares.air -o probe.metallib
 xcrun --sdk macosx clang++ -std=c++20 -mmacosx-version-min=26.0 -O2 \
     -Wall -Wextra -Werror -fobjc-arc -framework Metal -framework Foundation main.mm -o probe
 xcrun metal-objdump --metallib --disassemble probe.metallib >probe.ll
 grep -q '^define void @check_axes(' probe.ll
 grep -q '^define void @check_blends(' probe.ll
+grep -q '^define void @check_squares(' probe.ll
 grep -q 'call .*@air.rsqrt.f32(' probe.ll
 grep -q 'call .*@air.fmax.v4f32(' probe.ll
 grep -q 'call .*@air.fmin.v4f32(' probe.ll

@@ -148,6 +148,50 @@ static void blends(id<MTLDevice> device, id<MTLLibrary> library, bool validated)
     }
 }
 
+struct Squares {
+    uint32_t origin[4], footprint[4], cover[4], negative[4], firstBad[4], sample[4];
+};
+static_assert(sizeof(Squares) == 96);
+
+static void squares(id<MTLDevice> device, id<MTLLibrary> library, bool validated) {
+    uint64_t errors[4] = {}, cover[4] = {}, negative[4] = {}, samples = 0;
+    uint32_t bad[4] = {~0u, ~0u, ~0u, ~0u};
+    run<Squares, 32, 1ull << 26>(device, library, @"check_squares", validated, 0,
+        [&](const Squares& r, uint32_t start) {
+            if (start < (1u << 23)) {
+                // With one nonzero component h in [0.5,1), the major
+                // vector is exactly (h,0) and the ratio before limiting
+                // by the texel span is two. A span equal to one is one tap.
+                unsigned shift = 1 + ((start >> 2) % 15);
+                uint32_t taps = shift == 1 && start == 0 ? 1u : 2u;
+                samples += r.sample[0] != (0x3f000000u | start) || r.sample[1] || r.sample[3] != taps;
+                if (start == 0)
+                    samples += r.sample[2] != std::bit_cast<uint32_t>(-1.0f);
+            }
+            for (unsigned k = 0; k < 4; ++k) {
+                errors[k] += r.footprint[k];
+                cover[k] += r.cover[k];
+                negative[k] += r.negative[k];
+                require((r.footprint[k] == 0) == (r.firstBad[k] == ~0u), "bad failure marker");
+                bad[k] = std::min(bad[k], r.firstBad[k]);
+            }
+        });
+    auto show = [](const char *name, const uint64_t (&v)[4]) {
+        printf("%s=%llu,%llu,%llu,%llu\n", name, v[0], v[1], v[2], v[3]);
+    };
+    show("span_x,span_y,lod,taps", errors);
+    show("one,two,nonfinite,exceptional", cover);
+    show("reordered,small_component,two_taps,small_cases", negative);
+    printf("first_bad=%08x,%08x,%08x,%08x sample_errors=%llu\n",
+           bad[0], bad[1], bad[2], bad[3], samples);
+    require(cover[0] && cover[1] && cover[2] && cover[3] &&
+            cover[0] + cover[1] == (1ull << 26), "incomplete tap range");
+    require(!samples && !(errors[0] || errors[1] || errors[2] || errors[3]), "unequal footprint");
+    require(negative[1] > 0 && negative[2] > 0 && negative[3] == (1u << 22),
+            "lost sensitivity to changing scale order");
+}
+
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         require(argc == 2 && (!strcmp(argv[1], "1") || !strcmp(argv[1], "0")),
@@ -163,6 +207,7 @@ int main(int argc, char **argv) {
         printf("device=%s validation=%d\n", device.name.UTF8String, validated);
         axes(device, library, validated);
         blends(device, library, validated);
+        squares(device, library, validated);
         return 0;
     }
 }

@@ -49,3 +49,17 @@ control, NaN, invalid weight and equality counters count four-wide groups.
 These are differential checks of the generated arithmetic with a sampled
 independent reference. They neither enumerate every binary32 pair and weight
 nor validate the surrounding sampler, rank a draw or authorize deployment.
+
+## Square views
+
+Compare the original two-tap footprint to the checked square-view helper
+on 2^26 gradient pairs across powers of two from 2 to 32768. Compare each
+axis component, LOD bits and tap count, including zero, tiny components,
+nonfinite differences and overflow after scaling. Independently check the
+axis and tap count for a sample of single-component inputs on the host.
+At the exact one-texel tie check the LOD too.
+
+The negative control rescales the axis without first dividing by the view
+width. It must disagree on tiny components and on two-tap cases, where
+the span actually affects sampling. This test covers arithmetic. The GPU
+route and indirect draw tests check real view sizes and fallback decisions.
