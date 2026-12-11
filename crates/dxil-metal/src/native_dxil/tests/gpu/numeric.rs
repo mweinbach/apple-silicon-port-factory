@@ -157,11 +157,12 @@ fn fractional_parts_and_saturating_casts_preserve_defined_bits() {
     for addresses in [false, true] {
         let rs = numeric_root(addresses);
         let req = CompileRequest::new(FRACTIONS, Some(&rs), &opts);
-        let run = |predicated_scalars| {
+        let run = |predicated_scalars, compact_ftou| {
             let t = translate_with_passes(
                 &req,
                 Passes {
                     predicated_scalars,
+                    compact_ftou,
                     ..Passes::NONE
                 },
             )
@@ -169,8 +170,13 @@ fn fractional_parts_and_saturating_casts_preserve_defined_bits() {
             let kernel = g.native(&t);
             dispatch_numeric(&g, &kernel, &rs, addresses, &inputs)
         };
-        let original = run(false);
-        let trial = run(true);
+        let original = run(false, false);
+        let trial = run(true, false);
+        let capped = run(true, true);
+        assert_eq!(capped.len(), trial.len());
+        for (i, (&a, &b)) in trial.iter().zip(&capped).enumerate() {
+            assert_eq!(a, b, "compact cast layout={addresses} word={i}");
+        }
         assert_eq!(trial.len(), 16 * inputs.len() + 4);
         for (lane, &[bits, _]) in inputs.iter().enumerate() {
             let x = f32::from_bits(bits);

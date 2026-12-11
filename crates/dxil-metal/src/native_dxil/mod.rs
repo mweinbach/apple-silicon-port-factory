@@ -598,7 +598,7 @@ fn plan_emission(
         && !ir.disable_optimizations
         && (stage == ShaderStage::Compute || (stage == ShaderStage::Fragment && ordinary_draw))
     {
-        optimize::predicate_scalars(ir, plan, optimizations);
+        optimize::predicate_scalars(ir, plan, optimizations, passes.compact_ftou);
     }
     if stage == ShaderStage::Fragment && passes.share_gradients && ordinary_draw {
         optimize::share_gradients(ir, plan, optimizations, passes.short_gradient_lines);

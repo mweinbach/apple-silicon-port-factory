@@ -613,6 +613,7 @@ pub(super) struct Plan {
     pub complement_comparisons: bool,
     pub half_widen: bool,
     pub predicated_scalars: bool,
+    pub compact_ftou: bool,
     pub fuse_mad: bool,
     /// Specialize the unsigned volume accumulator when its eight taps fit.
     pub volume_weights: bool,
@@ -704,6 +705,7 @@ impl Plan {
             complement_comparisons: false,
             half_widen: false,
             predicated_scalars: false,
+            compact_ftou: false,
             fuse_mad: false,
             volume_weights: false,
             reused_texture_slots: Default::default(),

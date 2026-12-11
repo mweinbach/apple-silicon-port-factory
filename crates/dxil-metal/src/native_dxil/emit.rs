@@ -118,16 +118,16 @@ inline uint pf_const_load(constant uint* p, ulong size, ulong offset) {
 }
 "#;
 
-fn common_preamble(half_widen: bool, predicated_scalars: bool) -> String {
+fn common_preamble(half_widen: bool, predicated_scalars: bool, compact_ftou: bool) -> String {
     let mut s = String::from(HEADER);
-    super::math::append_helpers(&mut s, half_widen, predicated_scalars);
+    super::math::append_helpers(&mut s, half_widen, predicated_scalars, compact_ftou);
     s.push_str(super::memory::atomic::HELPERS);
     s
 }
 
 /// Includes helpers for linked stages whose plans may differ.
 pub(super) fn preamble() -> String {
-    let mut s = common_preamble(false, false);
+    let mut s = common_preamble(false, false, false);
     s.push_str(super::typed_buffer::preamble());
     s.push_str(super::packed_filter::LOD_MSL);
     s.push_str(super::packed_filter::CUBE_MSL);
@@ -136,7 +136,7 @@ pub(super) fn preamble() -> String {
 }
 
 pub(super) fn preamble_for(plan: &Plan) -> String {
-    let mut s = common_preamble(plan.half_widen, plan.predicated_scalars);
+    let mut s = common_preamble(plan.half_widen, plan.predicated_scalars, plan.compact_ftou);
     if !plan.constant_cbv.is_empty() {
         s.push_str(CONSTANT_CBV);
     }

@@ -1980,6 +1980,11 @@ fn texture_bounds_prove_only_finite_coordinate_casts() {
             predicated_scalars: true,
             ..Passes::NONE
         },
+        Passes {
+            predicated_scalars: true,
+            compact_ftou: true,
+            ..Passes::NONE
+        },
         Passes::default(),
     ] {
         let translate = |code: &[u8], coordinate_casts, native_saturate| {
@@ -2026,10 +2031,15 @@ fn texture_bounds_prove_only_finite_coordinate_casts() {
             // at the same SSA definition. The reports for all other
             // instructions must still compare in order, including reasons.
             if passes.predicated_scalars {
+                let name = if passes.compact_ftou {
+                    "compact_ftou"
+                } else {
+                    "predicated_scalars"
+                };
                 let general = |t: &Translation| {
                     t.optimizations
                         .iter()
-                        .filter(|o| o.pass == "predicated_scalars")
+                        .filter(|o| o.pass == name)
                         .count()
                 };
                 assert_eq!(general(&a), 5);
@@ -2043,7 +2053,7 @@ fn texture_bounds_prove_only_finite_coordinate_casts() {
                         .optimizations
                         .iter()
                         .position(|o| {
-                            o.pass == "predicated_scalars"
+                            o.pass == name
                                 && o.block == site.block
                                 && o.instruction == site.instruction
                                 && o.value == site.value

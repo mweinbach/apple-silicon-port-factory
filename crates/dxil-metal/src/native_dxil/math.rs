@@ -22,9 +22,23 @@ pub(super) fn signature(op: u32) -> Option<(&'static str, Ty, &'static [Ty])> {
     })
 }
 
-pub(super) fn append_helpers(out: &mut String, half_widen: bool, predicated: bool) {
+pub(super) fn append_helpers(
+    out: &mut String,
+    half_widen: bool,
+    predicated: bool,
+    compact_ftou: bool,
+) {
     out.push_str(MIN_MAX);
-    out.push_str(if predicated { PREDICATED } else { CHECKED });
+    if predicated {
+        out.push_str(if compact_ftou {
+            include_str!("compact_ftou.metal")
+        } else {
+            PREDICATED_UNSIGNED
+        });
+        out.push_str(PREDICATED);
+    } else {
+        out.push_str(CHECKED);
+    }
     out.push_str(BEFORE_HALF);
     out.push_str(if half_widen {
         NATIVE_HALF
@@ -54,14 +68,16 @@ inline uint pf_ftoi(float x) {
 }
 "#;
 
-const PREDICATED: &str = r#"// Both operands of select can execute. The cast or fract itself must
+const PREDICATED_UNSIGNED: &str = r#"// Both operands of select can execute. The cast or fract itself must
 // see a valid input, even when its result will be discarded.
 inline uint pf_ftou(float x) {
     bool high = x >= 4294967296.0f;
     float safe = select(0.0f, x, (x > 0.0f) & !high);
     return select(uint(safe), ~0u, high);
 }
-inline uint pf_ftoi(float x) {
+"#;
+
+const PREDICATED: &str = r#"inline uint pf_ftoi(float x) {
     bool high = x >= 2147483648.0f;
     bool low = x <= -2147483648.0f;
     float safe = select(x, 0.0f, isnan(x) | high | low);

@@ -455,6 +455,11 @@ const FRACTIONS: &[u8] = include_bytes!("fixtures/fractions.dxil");
 fn predicated_scalars_guard_operands_and_leave_bindings_unchanged() {
     let opts = CompileOptions::default();
     assert!(!Passes::NONE.predicated_scalars);
+    assert!(!Passes::NONE.compact_ftou);
+    assert_eq!(
+        Passes::default().compact_ftou,
+        cfg!(feature = "experimental-compact-ftou")
+    );
     assert_eq!(
         Passes::default().predicated_scalars,
         cfg!(feature = "experimental-predicated-scalars")
@@ -463,18 +468,21 @@ fn predicated_scalars_guard_operands_and_leave_bindings_unchanged() {
         let rs = numeric_root(addresses);
         let req = CompileRequest::new(FRACTIONS, Some(&rs), &opts);
         for base in [Passes::NONE, Passes::default()] {
-            let build = |predicated_scalars| {
+            let build = |predicated_scalars, compact_ftou| {
                 translate_with_passes(
                     &req,
                     Passes {
                         predicated_scalars,
+                        compact_ftou,
                         ..base
                     },
                 )
                 .unwrap()
             };
-            let control = build(false);
-            let mut trial = build(true);
+            let control = build(false, false);
+            assert_eq!(control, build(false, true));
+            let mut trial = build(true, false);
+            let mut capped = build(true, true);
             assert!(control.msl.contains("? fract("));
             assert!(!control.msl.contains("pf_fract("));
             assert_eq!(trial.msl.matches("= pf_fract(").count(), 1);
@@ -490,6 +498,36 @@ fn predicated_scalars_guard_operands_and_leave_bindings_unchanged() {
                     .count(),
                 3
             );
+            assert!(capped.msl.contains(include_str!("compact_ftou.metal")));
+            assert!(!capped.msl.contains("select(0.0f, x, (x > 0.0f) & !high)"));
+            assert_eq!(capped.msl.matches("inline uint pf_ftou(").count(), 1);
+            // The entire source outside the unsigned helper stays identical.
+            let old = trial.msl.find("// Both operands of select").unwrap();
+            let end = trial.msl.find("inline uint pf_ftoi(").unwrap();
+            let mut expected = trial.msl.clone();
+            expected.replace_range(old..end, include_str!("compact_ftou.metal"));
+            assert_eq!(capped.msl, expected);
+            assert_eq!(
+                capped
+                    .optimizations
+                    .iter()
+                    .filter(|o| o.pass == "compact_ftou")
+                    .count(),
+                1
+            );
+            assert_eq!(capped.optimizations.len(), trial.optimizations.len());
+            for (a, b) in capped.optimizations.iter_mut().zip(&trial.optimizations) {
+                if a.pass == "compact_ftou" {
+                    assert_eq!(b.pass, "predicated_scalars");
+                    assert_eq!(
+                        (a.block, a.instruction, a.value),
+                        (b.block, b.instruction, b.value)
+                    );
+                    a.clone_from(b);
+                }
+            }
+            capped.msl.clone_from(&trial.msl);
+            assert_eq!(capped, trial);
             trial
                 .optimizations
                 .retain(|o| o.pass != "predicated_scalars");
@@ -507,11 +545,13 @@ fn predicated_scalars_guard_operands_and_leave_bindings_unchanged() {
             true,
             Passes {
                 predicated_scalars: true,
+                compact_ftou: true,
                 ..Passes::NONE
             },
             &mut changes,
         );
         assert!(!plan.predicated_scalars);
+        assert!(!plan.compact_ftou);
         assert!(changes.is_empty());
     }
 }
