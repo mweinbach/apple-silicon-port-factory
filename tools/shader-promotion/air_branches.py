@@ -1,4 +1,4 @@
-"""Attribute static AIR branches to their immediate predicates and destinations."""
+"""Attribute static AIR branches and selects to the predicates that drive them."""
 
 import argparse
 from collections import Counter
@@ -61,7 +61,7 @@ def predicate(value, definitions):
             return "argument"
         if value.is_constant:
             return "constant"
-        raise ValueError("no definition for AIR branch condition")
+        raise ValueError("no definition for AIR predicate")
     if inst.opcode == "icmp":
         if any(arg.value_kind.name == "constant_pointer_null" for arg in inst.operands):
             return "icmp.pointer_null"
@@ -83,6 +83,8 @@ def function_counts(function):
     calls = Counter()
     operations = Counter()
     tests = Counter()
+    select_conditions = Counter()
+    select_tests = Counter()
     for index, group in enumerate(body):
         end = group[-1]
         if end.opcode not in ("br", "switch", "ret", "unreachable"):
@@ -100,6 +102,15 @@ def function_counts(function):
 
     loops = cyclic(following, incoming)
     for index, group in enumerate(body):
+        for inst in group:
+            if inst.opcode != "select":
+                continue
+            value = next(iter(inst.operands))
+            select_conditions[predicate(value, definitions)] += 1
+            if index in loops:
+                counts["select_on_cycle"] += 1
+            if not value.is_constant:
+                select_tests[value] += 1
         end = group[-1]
         if end.opcode not in ("br", "switch"):
             continue
@@ -123,20 +134,26 @@ def function_counts(function):
             if not value.is_constant:
                 tests[value] += 1
     counts["repeated_condition_sites"] = sum(n - 1 for n in tests.values())
-    return counts, conditions, calls, operations
+    # Resolve the overlap after seeing every branch, including later blocks.
+    # An SSA condition shared by 18 selects can still be computed only once.
+    counts["select_with_branch_predicate"] = sum(n for v, n in select_tests.items() if v in tests)
+    fanout = Counter(str(n) for n in select_tests.values())
+    return counts, conditions, calls, operations, select_conditions, fanout
 
 
 def summary(rows):
-    counts, conditions, calls, operations = (Counter() for _ in range(4))
+    totals = [Counter() for _ in range(6)]
     for row in rows:
-        for dest, values in zip((counts, conditions, calls, operations), row):
+        for dest, values in zip(totals, row, strict=True):
             dest.update(values)
+    counts, conditions, calls, operations, select_conditions, fanout = totals
     fields = ("br", "conditional_br", "unconditional_br", "switch", "branch_successors",
               "br_on_cycle", "switch_on_cycle", "jumps_to_join", "jumps_to_phi_join",
-              "repeated_condition_sites")
+              "repeated_condition_sites", "select_on_cycle", "select_with_branch_predicate")
     return {
         **{k: counts[k] for k in fields},
         "conditions": dict(conditions), "calls": dict(calls), "operations": dict(operations),
+        "select_conditions": dict(select_conditions), "select_fanout": dict(fanout),
     }
 
 
@@ -169,6 +186,8 @@ def inspect(data, entry):
             "functions": {k: summary([v]) for k, v in bodies.items()},
         }
         for scope in ("entry", "module"):
+            if sum(result[scope]["select_conditions"].values()) != stats[scope]["select"]:
+                raise ValueError(f"independent {scope} select counts differ")
             for key in ("br", "conditional_br", "unconditional_br", "switch", "branch_successors"):
                 if result[scope][key] != stats[scope][key]:
                     raise ValueError(f"independent {scope} {key} counts differ")

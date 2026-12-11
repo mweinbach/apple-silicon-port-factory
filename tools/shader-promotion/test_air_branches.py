@@ -120,6 +120,55 @@ class Branches(unittest.TestCase):
         self.assertEqual(r["entry"]["branch_successors"], 12)
         self.assertEqual(r["entry"]["operations"]["ret"], 1)
 
+    def test_select_fanout_and_overlap_stay_local_to_each_function(self):
+        source = HEADER + """
+define i32 @choose(i1 %flag, i32 %x) {
+start:
+  %chosen = select i1 %flag, i32 %x, i32 0
+  ret i32 %chosen
+}
+define i32 @entry(i1 %flag, i32 %x, i32* %ptr, <2 x i1> %mask) {
+start:
+  %p = icmp eq i32* %ptr, null
+  %a = select i1 %p, i32 %x, i32 1
+  %b = select i1 %p, i32 0, i32 %x
+  %c = select i1 true, i32 %a, i32 %b
+  %d = select i1 true, i32 %x, i32 %c
+  %vec = select <2 x i1> %mask, <2 x i32> zeroinitializer, <2 x i32> undef
+  br i1 %p, label %loop, label %exit
+loop:
+  %e = select i1 %flag, i32 %c, i32 %d
+  br i1 %flag, label %loop, label %exit
+exit:
+  %v = call i32 @choose(i1 %flag, i32 %x)
+  ret i32 %v
+}
+"""
+        result = air.inspect(source.encode(), "entry")
+        entry = result["entry"]
+        self.assertEqual(entry["select_conditions"],
+                         {"argument": 2, "constant": 2, "icmp.pointer_null": 2})
+        self.assertEqual(entry["select_fanout"], {"1": 2, "2": 1})
+        self.assertEqual(entry["select_with_branch_predicate"], 3)
+        self.assertEqual(entry["select_on_cycle"], 1)
+        self.assertEqual(entry["repeated_condition_sites"], 0)
+        self.assertEqual(result["reachable"]["select_fanout"], {"1": 3, "2": 1})
+        self.assertEqual(result["reachable"]["select_with_branch_predicate"], 3)
+        self.assertEqual(result["functions"]["choose"]["select_with_branch_predicate"], 0)
+
+    def test_independent_select_count_is_enforced(self):
+        import branch_sites
+        inspect = branch_sites.inspect
+
+        def corrupt(*args):
+            result = inspect(*args)
+            result["entry"]["select"] += 1
+            return result
+
+        with patch.object(branch_sites, "inspect", corrupt):
+            with self.assertRaisesRegex(ValueError, "independent entry select"):
+                air.inspect(PROGRAM.encode(), "entry")
+
     def test_loop_switch_and_constant(self):
         source = HEADER + """
 define void @entry(i32 %x) {

@@ -89,6 +89,18 @@ against [the independent text counter](README.md#inspect-static-branch-counts).
   branch testing the same nonconstant SSA value in a function. It
   makes no assumption about the order of execution. Different values
   can also represent the same computation.
+* `select_conditions` groups each `select` by its immediate predicate.
+  One vector select counts once. `select_fanout` maps a number of
+  select users to the number of nonconstant SSA predicates with that
+  many users. For example, `{"1": 2, "18": 1}` represents twenty selects
+  using three predicates. The fanout histogram excludes constants.
+  The report groups uses inside each function before adding the results.
+* `select_with_branch_predicate` counts selects whose exact nonconstant
+  condition also feeds a branch in that function, in either order.
+  `select_on_cycle` counts selects in blocks that can reach themselves.
+  These two counts can overlap. Sharing a condition does not imply that
+  computing the condition is repeated or that either operand is safe
+  to evaluate speculatively.
 * `jumps_to_join` counts unconditional branches to blocks with at least
   two distinct predecessors. `jumps_to_phi_join` counts the subset
   whose destination starts with a phi. Neither measurement proves a
