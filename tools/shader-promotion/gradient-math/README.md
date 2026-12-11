@@ -1,0 +1,51 @@
+# Gradient math readback
+
+Run `bash tools/shader-promotion/gradient-math/run.sh out/gradient-math-01`
+on an idle Apple family 9 or newer Mac with macOS 26 and the Metal toolchain.
+Give each run a new, private directory. It retains the emitter sources, AIR,
+metallib, toolchain versions, hashes and logs. Compilation is offline with
+fast math and implicit contraction off. Each of two fresh processes checks
+its actual pipeline validation state. The second requires both Metal API and
+shader validation. A command error, damaged guard, incomplete interval, change
+in a checked word, missing negative control or different readback fails the run.
+
+The driver submits one batch at a time and waits for completion before
+reading or reusing the buffer. A 32-wide device uses at most 98,496 bytes
+for this readback. Each SIMD group reports its first index, population,
+index sum modulo 2^32, width, counts and a sample. A tiny number of indices
+is copied back relative to the total. The counts compare each component by
+bit pattern on the device, including zero signs and nonfinite words.
+
+## Normalized ellipses
+
+Use the compiler's original and bounded calculations at the point where
+exponent scaling has put the largest absolute component in [0.5, 1].
+Eight stripes of 2^23 inputs cover every significand of a leading component.
+They exercise rank one, aligned and perpendicular cases, near-equal singular
+values, the tiny-length rescaling threshold, cancellation, dense and mixed
+magnitudes. Compare both coordinates, squared major length and absolute
+determinant. Also check the input range, finite bounds, axis-aligned output
+and a host word derived from the input. Taking a square root of the raw
+squared gap without rescaling must fail on the entire tiny stripe.
+
+## Line and mip interpolation
+
+Compare the fixed midpoint and strictly interior weight to the compiler's
+general weighted filter. The exact mip endpoint bypasses interpolation in
+the caller. Three streams each use 2^32 scalar indices.
+
+* Enumerate all ordered pairs of binary16 encodings, widened by Metal.
+  For a sample of finite pairs, independently add and halve in host double
+  precision and round once to binary32.
+* Enumerate each binary32 encoding in the first argument. Choose one
+  partner per index from deterministic hash, equality and opposite-sign
+  cases.
+* Concentrate both operands near the binary32 normal boundary. Encodings
+  repeat. A simple sum of two rounded half products must disagree here.
+
+One interior weight per four adjacent indices includes the smallest positive
+normal and the predecessor of one. Mismatch counts are scalar. The negative
+control, NaN, invalid weight and equality counters count four-wide groups.
+These are differential checks of the generated arithmetic with a sampled
+independent reference. They neither enumerate every binary32 pair and weight
+nor validate the surrounding sampler, rank a draw or authorize deployment.
