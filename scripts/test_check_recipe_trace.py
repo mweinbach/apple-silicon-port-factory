@@ -129,6 +129,22 @@ class RecipeTrace(unittest.TestCase):
                 broken[i] = broken[i].replace(before, after)
                 self.assertFalse(run(broken)["passed"], (i, before))
 
+    def test_partial_recording_cannot_receive_completion_credit(self):
+        a, b = rows(ticket=1), rows(ticket=3)
+        b[2] = b[2].replace("tickets=[3]", "tickets=[1, 3]")
+        b[3] = b[3].replace("tickets=[3]", "tickets=[1, 3]")
+        a[3] = a[3].replace("tickets=[1]", "tickets=[1, 3]")
+        data = a[:3] + b[:3] + [a[3], b[3]] + a[4:]
+        result = run(data, depth=True)
+        self.assertEqual(result["recipes"][KEY]["native_complete"], 1)
+        self.assertEqual(result["recipes"][KEY]["recorded_only"], 1)
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["attachment_recordings"],
+                         dict(identified=1, admitted=1, metal_complete=0, draws=0, dispatches=0, icbs=0))
+        plain = run(a[:2] + a[4:])
+        self.assertTrue(plain["passed"])
+        self.assertFalse(any(plain["attachment_recordings"].values()))
+
     def test_close_uses_its_own_binding_and_preserves_the_last_pass(self):
         view = ("Some(TargetView { resource: 7654321, format: 260, mip: 0, plane: 0, "
                 "first_slice: 0, slices: 1, ty: 2, flags: 256 })")
@@ -182,6 +198,27 @@ class RecipeTrace(unittest.TestCase):
         self.assertTrue(result["passed"], result)
         self.assertEqual(result["recipes"][KEY]["native_complete"], 2)
         self.assertEqual(result["recipes"][OTHER]["native_complete"], 1)
+        self.assertEqual(result["attachment_recordings"],
+                         dict(identified=2, admitted=2, metal_complete=2, draws=3, dispatches=0, icbs=0))
+        # Same submission fields in distinct lists must not cause a merge.
+        # Contributors on one list can supply different work counts.
+        varied = full[:-3] + [s.replace("draws=1", "draws=7") for s in full[-3:]]
+        result = run(varied, (KEY, OTHER), depth=True)
+        self.assertTrue(result["passed"])
+        self.assertEqual(result["attachment_recordings"]["draws"], 9)
+        for old, new in [("queue=0x5", "queue=0x9"), ("cb=0xe", "cb=0x1"),
+                         ("submit_frame=9", "submit_frame=10"), ("ordinal=0", "ordinal=1"),
+                         ("buffers=3", "buffers=4")]:
+            broken = full[:-3] + [s.replace(old, new) for s in full[-3:]]
+            self.assertFalse(run(broken, (KEY, OTHER), depth=True)["passed"], old)
+        # Same number of parts and aggregate count, different split.
+        split = full.copy()
+        split.insert(-1, split[-2].replace("part=0 buffers=3", "part=1 buffers=2"))
+        split.insert(14, split[13].replace("part=0 buffers=3", "part=1 buffers=2"))
+        self.assertTrue(run(split, (KEY, OTHER), depth=True)["passed"])
+        split[-3] = split[-3].replace("buffers=3", "buffers=2")
+        split[-2] = split[-2].replace("buffers=2", "buffers=3")
+        self.assertFalse(run(split, (KEY, OTHER), depth=True)["passed"])
         for i, old, new in [
             (2, "[1]", "[1, 99]"), (8, "[1, 3]", "[1, 2, 3]"), (8, "[1, 3]", "[3, 1]"),
             (8, "[1, 3]", "[3]"), (9, "[1, 3]", "[1]"), (11, "[1, 3]", "[2, 3]"),

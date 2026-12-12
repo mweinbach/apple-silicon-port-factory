@@ -3,7 +3,7 @@
 
 import argparse
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import json
 from pathlib import Path
@@ -253,6 +253,10 @@ class Recording:
     members: list
     close_digest: str = None
     closed: int = 0
+    submission_id: tuple = None
+    commit_shape: bytes = None
+    completed: int = 0
+    work: Counter = field(default_factory=Counter)
 
     @classmethod
     def attach(cls, ticket, ids, opened):
@@ -272,6 +276,20 @@ class Recording:
         self.close_digest = digest
         self.closed += 1
 
+    def admit(self, data):
+        # One Pending::admitted call supplies a common queue and command buffer.
+        # Counts belong to each contributor and can differ within the list.
+        identity = tuple(data[key] for key in ("submit_frame", "queue", "queue_kind", "ordinal", "cb"))
+        require(self.submission_id in (None, identity), "contributors disagree on submission")
+        self.submission_id = identity
+
+    def complete(self, data, shape):
+        require(self.commit_shape in (None, shape), "contributors disagree on commit parts")
+        self.commit_shape = shape
+        self.completed += 1
+        for key in ("draws", "dispatches", "icbs"):
+            self.work[key] += int(data[key])
+
 
 @dataclass
 class Ticket:
@@ -282,6 +300,7 @@ class Ticket:
     parts: int = 0
     buffers: int = 0
     recording: Recording = None
+    commit_sizes: object = field(default=None, repr=False)
 
     def advance(self, event, row, line, depth, diagnostic, ticket, opened):
         require(event == "commit_attempt" or event not in self.lines, f"repeated {event}")
@@ -318,8 +337,17 @@ class Ticket:
         if event == "final_bindings":
             self.recording.close(*diagnostic)
         if physical:
+            if self.recording:
+                self.recording.admit(physical)
+                if len(self.recording.members) > 1:
+                    self.commit_sizes = hashlib.sha256()
             self.physical = physical
+        if event == "metal_complete" and self.recording:
+            shape = self.commit_sizes.digest() if self.commit_sizes else b""
+            self.recording.complete(self.physical, shape)
         if buffers:
+            if self.commit_sizes:
+                self.commit_sizes.update(buffers.to_bytes(8, "little"))
             self.parts += 1
             self.buffers += buffers
         self.lines.setdefault(event, line)
@@ -346,6 +374,7 @@ def audit(stream, keys, stage=None, depth=False, plan=None):
                        native_by_device={}, different_primary=0) for k in keys}
     filters, errors, refusals = [], [], []
     events = Counter()
+    recordings = dict(identified=0, admitted=0, metal_complete=0, draws=0, dispatches=0, icbs=0)
     lines = error_count = 0
     for raw in iter(lambda: stream.readline(LIMIT + 1), b""):
         lines += 1
@@ -390,7 +419,18 @@ def audit(stream, keys, stage=None, depth=False, plan=None):
                 else:
                     require(ticket in opened, "ticket has no open recording")
                     entry = opened[ticket]
+                    first_admission = (event == "admitted" and entry.recording is not None
+                                       and entry.recording.submission_id is None)
                     entry.advance(event, row, lines, depth, diagnostic, ticket, opened)
+                    group = entry.recording
+                    if event == "attachments" and len(group.members) == 1:
+                        recordings["identified"] += 1
+                    if first_admission:
+                        recordings["admitted"] += 1
+                    if event == "metal_complete" and group and group.completed == len(group.members):
+                        recordings["metal_complete"] += 1
+                        for key, count in group.work.items():
+                            recordings[key] += count
                     report = recipes[entry.pipeline["recipe"]]
                     if event == "admitted":
                         report["admitted"] += 1
@@ -422,10 +462,14 @@ def audit(stream, keys, stage=None, depth=False, plan=None):
     missing = sorted(k for k, v in recipes.items() if not v["native_complete"])
     unconfirmed = any(r["incomplete"] or r["different_primary"] or r["native_complete"] != r["metal_complete"]
                       for r in recipes.values())
-    passed = not (error_count or refusals or missing or unconfirmed)
+    # Without an attachment snapshot, never infer a shared recording from
+    # a reused command-buffer address. Unsubmitted recordings may be reset.
+    incomplete_lists = recordings["admitted"] != recordings["metal_complete"]
+    passed = not (error_count or refusals or missing or unconfirmed or incomplete_lists)
     return dict(schema_version=1, log_sha256=digest.hexdigest(), lines=lines, plan=plan,
                 stage=stage, require_attachments=depth, filter_lines=filters,
-                events=dict(events), recipes=recipes, missing=missing, errors=errors,
+                events=dict(events), recipes=recipes, attachment_recordings=recordings,
+                missing=missing, errors=errors,
                 error_count=error_count, inactive_view_lines=refusals, passed=passed,
                 scope="Observed native command completions only. Indirect counts, pixel coverage, "
                       "validation outcome and rendering correctness require separate checks.")
