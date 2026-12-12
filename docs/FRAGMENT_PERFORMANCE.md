@@ -400,6 +400,46 @@ avoid work for a whole SIMD group, but a single lane requesting a
 division can still require that instruction. A site visited 43 times
 cannot explain a cost paid by millions of invocations.
 
+### Removing a square root and two redundant range tests
+
+A second pass over the two original recipes reduced the AIR in the
+checked fragments. The table above preserves the earlier builds. These
+figures include both changes below. Each pair of counts gives the entry
+first, followed by all reachable functions including that entry.
+
+| Recipe | Checked profile | Branches | Conditional | Selects | Divides | AIR operations before | After |
+|---|---|---:|---:|---:|---:|---:|---:|
+| First | Rank blends | 79 / 103 | 57 | 46 / 56 | 16 | 3,097 | 3,090 |
+| First | Rank bounds | 93 / 117 | 64 | 22 / 32 | 16 | 3,097 | 3,090 |
+| Cutout | Rank blends | 89 / 118 | 65 | 48 / 59 | 16 | 3,279 | 3,272 |
+| Cutout | Rank bounds | 103 / 132 | 72 | 24 / 35 | 16 | 3,279 | 3,272 |
+
+* The square plan decides whether the footprint crosses a one-texel
+  threshold. The [rounded-root test](../tools/shader-promotion/gradient-math/README.md#two-tap-threshold)
+  lets the compiler decide directly from the positive normal square.
+  It removes one square root from the shared helper. The first float
+  above each power of four still rounds to the same root. Ignoring
+  this rounding changed the result just above all 127 tested powers.
+* The [fraction test](../tools/shader-promotion/float-bounds/README.md)
+  checks the finite result against an integer model. Once the compiler
+  proves that the input is finite, a direct comparison with exactly
+  one has a known result. Two such sites eliminated two floating-point
+  comparisons, two integer comparisons and two conjunctions per entry.
+  The same six operations disappeared in each ordinary fallback.
+  Inputs that can produce NaN retain their original comparisons.
+
+The number of branches and selects stayed the same. The device checks
+still contained 644 and 707 AIR operations respectively. Their work is
+separate from the fragment. The rank bounds build passed all nine
+[draw groups](../tools/shader-promotion/fragment_draws.py) on the
+M3 Ultra with validation off and on, with 101 draw reports per mode.
+The cold process converted 69 stages. The warm process hit all 69
+without conversion. A separate archive test reused three stages and
+six pipelines. Both the deliberate missing mesh and the missing
+pipeline failed under their cache-only policies. These checks establish
+the emitted code and fallback behavior. Comparing frame times requires
+the separate gameplay protocol.
+
 ### Live values after gradient reuse
 
 The [AIR liveness tool](../tools/shader-promotion/AIR_LIVENESS.md)
