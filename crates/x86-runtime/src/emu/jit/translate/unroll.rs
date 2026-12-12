@@ -144,7 +144,7 @@ impl Tr<'_> {
     /// iterations, T0 their exact charge. Check the full-width guest
     /// count before narrowing and never batch through a zero/wrap entry.
     /// Neither the budget nor the guest registers change on rejection.
-    fn register_batch(&mut self, wide: bool, c: u32, min: u32, multiple: u32) -> usize {
+    pub(super) fn register_batch(&mut self, wide: bool, c: u32, min: u32, multiple: u32) -> usize {
         debug_assert!(multiple.is_power_of_two() && min >= multiple && min <= WINDOW);
         self.a.mov_imm(false, T1, WINDOW.into());
         self.a.addsub_ri(wide, true, false, XA, c, 1, false);

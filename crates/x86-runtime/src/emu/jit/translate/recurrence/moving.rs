@@ -54,14 +54,9 @@ impl Tr<'_> {
         const GROUP: u32 = 4;
         const _: () = assert!(WINDOW == 256);
         let c = g(index);
-        let charge = WINDOW * self.budget_len as u32 * 8;
-        self.a.mov_imm(false, T0, charge.into());
-        self.a.mov_imm(false, T1, WINDOW.into());
-        self.a.addsub_rr(true, true, true, ZR, XBUD, T0, 0);
-        self.a.ccmp(wide, c, T1, false, 0, GE);
-        let skip = self.a.bcond(LS);
+        let skip = self.register_batch(wide, c, GROUP, GROUP);
         self.a.addsub_rr(true, true, false, XBUD, XBUD, T0, 0);
-        self.a.addsub_ri(wide, true, false, c, c, WINDOW, false);
+        self.a.addsub_rr(wide, true, false, c, c, XA, 0);
 
         let x = xh(p.step.r0);
         let b = xh(op.r1);
@@ -71,22 +66,16 @@ impl Tr<'_> {
         let decrease = step >= VI_PSUBB;
         let linear = matches!(reduction, Interleave { .. } | Multiply | Blend) && size == step_size;
         if linear {
-            // Sum a wrapping progression in the same lane ring:
-            // n*x + n*(n-1)/2*d, with n = 256. Do not distribute
-            // over a change in element width, saturation or comparison.
-            let bits = 8 << size;
-            if size == 0 {
-                // A full cycle leaves the input intact. For byte sums
-                // 256*x vanishes and both +32640 and -32640 equal 128.
-                self.a.v_shl_i(bits, 0, delta, 7);
-            } else {
-                self.a.v_shl_i(bits, 1, delta, 8);
-                self.a.neon_3same(true, size, 16, 2, 1, delta);
-                self.a.v_shl_i(bits, 2, 2, 7);
-                self.a.v_shl_i(bits, 0, x, 8);
-                self.a.neon_3same(decrease, size, 16, 0, 0, 2);
-                self.a.neon_3same(decrease, size, 16, x, x, 1);
-            }
+            // Sum n*x + n*(n-1)/2*d in the same lane width and
+            // advance x by n*d. The integer product fits in 16 bits.
+            self.a.addsub_ri(false, true, false, T0, XA, 1, false);
+            self.a.mul(false, T0, T0, XA);
+            self.a.lsr_i(false, T0, T0, 1);
+            self.scale_sum_lanes(size, 0, x, XA);
+            self.scale_sum_lanes(size, 1, delta, XA);
+            self.scale_sum_lanes(size, 2, delta, T0);
+            self.a.neon_3same(decrease, size, 16, 0, 0, 2);
+            self.a.neon_3same(decrease, size, 16, x, x, 1);
         } else {
             let split = !matches!(reduction, SaturatingDot);
             self.a.v_zero(0);
@@ -109,7 +98,7 @@ impl Tr<'_> {
                 let bytes = 0x00ff_00ff_00ff_00ff;
                 self.mov_lit128(6, bytes, bytes);
             }
-            self.a.mov_imm(false, T1, (WINDOW / GROUP).into());
+            self.a.lsr_i(false, T1, XA, GROUP.trailing_zeros());
             let top = self.a.pos;
             for i in 0..GROUP {
                 let bank = if split { i & 1 } else { 0 };
@@ -138,7 +127,7 @@ impl Tr<'_> {
                         self.a.neon_3same(false, 1, 16, 0, 0, 2);
                     }
                     Mask => {
-                        // Split the 256 masks across two independent banks.
+                        // Split up to 256 masks across two independent banks.
                         // No byte counter can reach 256, even if always true.
                         let eq = opcode == VI_PCMPEQB;
                         self.a.neon_3same(eq, 0, if eq { 17 } else { 6 }, 2, x, b);
@@ -195,25 +184,19 @@ impl Tr<'_> {
                 self.a.addsub_rr(false, false, false, T0, T0, T1, 8);
             }
             Narrow { unsigned } => {
-                // The invariant high half is repeated 256 times. Byte
-                // sums are already zero, words need the scaled value.
-                if size == 1 {
-                    if unsigned {
-                        self.a.v_sqxtun(false, size, 2, b);
-                    } else {
-                        self.a.v_sqxtn(false, size, 2, b);
-                    }
-                    self.a.v_shl_i(16, 2, 2, 8);
-                    self.a.v_zip1(3, 0, 0, 2);
+                // The high half is invariant, but saturate it before
+                // multiplying by the number of executed trips.
+                if unsigned {
+                    self.a.v_sqxtun(false, size, 2, b);
+                } else {
+                    self.a.v_sqxtn(false, size, 2, b);
                 }
+                self.scale_sum_lanes(size, 2, 2, XA);
+                self.a.v_zip1(3, 0, 0, 2);
             }
             Multiply => self.a.neon_3same(false, size, 19, 0, 0, b),
             Interleave { .. } | Blend => {
-                if size == 0 {
-                    self.a.v_zero(1);
-                } else {
-                    self.a.v_shl_i(8 << size, 1, b, 8);
-                }
+                self.scale_sum_lanes(size, 1, b, XA);
                 match reduction {
                     Interleave { high: true } => self.a.v_zip2(size, 0, 0, 1),
                     Interleave { high: false } => self.a.v_zip1(size, 0, 0, 1),
@@ -236,5 +219,21 @@ impl Tr<'_> {
         }
         self.a.bind(skip);
         true
+    }
+
+    /// Multiply modulo the output lane width. NEON integer MUL has
+    /// byte, halfword and word forms. Use the general registers for
+    /// qwords. A narrowing result may be scaled in place.
+    fn scale_sum_lanes(&mut self, size: u32, dst: u32, src: u32, count: u32) {
+        if size == 3 {
+            for i in 0..2 {
+                self.a.v_umov_d(T3, src, i);
+                self.a.mul(true, T3, T3, count);
+                self.a.v_ins_d(dst, i, T3);
+            }
+        } else {
+            self.a.v_dup(size, 6, count);
+            self.a.neon_3same(false, size, 19, dst, src, 6);
+        }
     }
 }

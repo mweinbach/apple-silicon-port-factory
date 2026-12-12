@@ -244,13 +244,19 @@ fn moving_reductions_publish_live_registers_on_budget_exits() {
         for step in [1, 6] {
             let mut native = Native::compile(&program(variant, step));
             vector_tests::with_upper_state(|mut cpu| {
-                cpu.gpr[9] = 1051;
                 cpu.xmm[3] = 0x0001_0002_0003_0004_0005_0006_0007_0008;
                 cpu.xmm[11] = 0xffff_8000_00ff_0000_8000_7fff_7ffe_ff80;
                 cpu.xmm[14] = 0x7f7f_8080_0000_0000_ffff_ffff_0000_ffff;
-                for trips in [255, 256, 257, 258, 513, 514] {
-                    for offset in [-1, 0, 1] {
-                        native.check_partial(&cpu, trips * native.ops.len() as i64 + offset);
+                for trips in [
+                    3, 4, 5, 6, 7, 8, 9, 31, 32, 33, 255, 256, 257, 258, 513, 514,
+                ] {
+                    // A short counter can take a clipped group. A long
+                    // counter with the same budget must not overcharge.
+                    for count in [trips + 2, 1051] {
+                        cpu.gpr[9] = count as u64;
+                        for offset in [-1, 0, 1] {
+                            native.check_partial(&cpu, trips * native.ops.len() as i64 + offset);
+                        }
                     }
                 }
             });
