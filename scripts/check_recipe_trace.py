@@ -146,22 +146,80 @@ def submission(row):
     return data
 
 
+# Mirror CommandList::depth_diagnostic. The descriptor history is optional
+# and can contain nested frame/list fields. Only the fixed suffix describes
+# the current binding and the last encoder. Never log process addresses.
+TARGET_VIEW = (r"TargetView \{ resource: [0-9]+, format: [0-9]+, mip: [0-9]+, plane: [0-9]+, "
+               r"first_slice: [0-9]+, slices: [0-9]+, ty: [0-9]+, flags: [0-9]+ \}")
+OPTIONAL_VIEW = rf"(?:None|Some\({TARGET_VIEW}\))"
+DEPTH_MODE = (r"(?:Other|Unused|TestOnly|Writes \{ depth: (?:true|false), "
+              r"stencil: (?:true|false) \})")
+DEPTH_FIELDS = ("current_depth_binding", "bound_dsv", "rtvs", "pending_clears",
+                "discarded", "last_draw_pass", "pass_open")
+DEPTH_KEY = re.compile(r" (" + "|".join(DEPTH_FIELDS) + r")=")
+PASS = re.compile(
+    rf"\[source={OPTIONAL_VIEW} transient=(?:true|false) layers=[0-9]+ "
+    r"depth=\[([^\[\]]+)\] stencil=\[([^\[\]]+)\]"
+    r"(.*)\]"
+)
+ACTIONS = r"(DontCare|Load|Clear|other)/(?:DontCare|Store|other) format=[0-9]+ mip=[0-9]+ slice=[0-9]+"
+SCALAR = r"(?:NaN|-?(?:inf|[0-9]+(?:\.[0-9]+)?(?:e[+-]?[0-9]+)?))"
+ACTION = re.compile(rf"{ACTIONS}(?: clear=({SCALAR}))?")
+COLOR = re.compile(
+    rf" color([0-7])=\[{ACTIONS}(?: clear=(\[{SCALAR}(?:, {SCALAR}){{3}}\]))? plane=[0-9]+\]"
+)
+
+
+def check_depth_fields(text, close):
+    pieces = DEPTH_KEY.split(text)
+    require(tuple(pieces[1::2]) == DEPTH_FIELDS, "missing, duplicate or reordered depth fields")
+    binding, view, rtvs, pending, discarded, last, opened = pieces[2::2]
+    require(binding == "None" or re.fullmatch(rf"Some\(\({DEPTH_MODE}, [0-9]+, [0-9]+\)\)", binding),
+            "invalid current depth binding")
+    require(re.fullmatch(OPTIONAL_VIEW, view), "invalid bound DSV")
+    # These two fields come from list.gfx.dsv in the *same* close call.
+    # An earlier recording or the last encoder can have a different DSV.
+    require(close is None or close == view, "final close DSV differs from final bound DSV")
+    require(re.fullmatch(rf"\[(?:{TARGET_VIEW}(?:, {TARGET_VIEW})*)?\]", rtvs),
+            "invalid render target list")
+    require(pending.startswith("[") and pending.endswith("]"), "invalid pending clear list")
+    require(discarded in BOOLEAN and opened in BOOLEAN, "invalid discard or pass flag")
+    if last == "[none]":
+        return
+    previous = PASS.fullmatch(last)
+    require(previous, "missing depth or stencil actions")
+    for action in previous.groups()[:2]:
+        if action != "none":
+            match = ACTION.fullmatch(action)
+            require(match and (match[1] == "Clear") == bool(match[2]), "invalid attachment action")
+    colors = previous[3]
+    slot = -1
+    pos = 0
+    while pos < len(colors):
+        match = COLOR.match(colors, pos)
+        require(match and int(match[1]) > slot and (match[2] == "Clear") == bool(match[3]),
+                "invalid color attachment action")
+        pos, slot = match.end(), int(match[1])
+
+
 def depth_row(text, ticket, final):
     # depth_diagnostic() can repeat names like frame= and list= in the
     # embedded history. Never let that suffix supply a ticket or identity.
+    view = None
     if final:
         view, marker, text = text.partition(" [frame=")
         require(marker and (view == "None" or (view.startswith("Some(") and view.endswith(")")))
                 and text.endswith("]"), "invalid final depth binding")
         text = "frame=" + text[:-1]
     match = re.match(r"frame=([0-9]+) recorded_tickets=\[([0-9]+(?:, [0-9]+)*)\] ", text)
-    require(match and " last_draw_pass=[" in text and text.endswith(("] pass_open=true", "] pass_open=false")),
-            "incomplete depth diagnostic")
+    require(match, "incomplete depth diagnostic")
+    check_depth_fields(text[match.end() - 1:], view)
     require(not re.search(r"\b(?:event|recipe|ticket|recorded_tickets)=", text[match.end():]),
             "duplicate depth diagnostic identity")
     number(match[1], "diagnostic frame", 1)
-    ids = match[2].split(", ")
-    require(ticket in ids and len(ids) == len(set(ids)), "diagnostic ticket list disagrees")
+    ids = [number(value, "recorded ticket", 1) for value in match[2].split(", ")]
+    require(ticket is not None and number(ticket, "ticket", 1) in ids and len(ids) == len(set(ids)),
+            "diagnostic ticket list disagrees")
 
 
 def parse(text):
@@ -342,7 +400,7 @@ def main():
     parser.add_argument("--keys", required=True, type=selection, help="comma-separated portable recipe keys")
     parser.add_argument("--stage", choices=sorted(STAGES), help="require this stage in credited pipelines")
     parser.add_argument("--require-attachments", action="store_true",
-                        help="require both DSV trace rows on each admission")
+                        help="require complete recording and close attachment diagnostics on each admission")
     parser.add_argument("--pipeline-keys", type=Path, metavar="REPORT",
                         help="check completed commands against a sealed primary pipeline key report")
     args = parser.parse_args()

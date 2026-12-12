@@ -120,12 +120,53 @@ class RecipeTrace(unittest.TestCase):
         self.assertFalse(run(plain, depth=True)["passed"])
         self.assertFalse(run(chain[:3] + chain[4:])["passed"])
         self.assertFalse(run(chain[:2] + chain[3:])["passed"])
+        no_history = [s.replace('recent_recorded=["frame=1 list=0x1"] ', '') for s in chain]
+        self.assertTrue(run(no_history, depth=True)["passed"])
         for i in (2, 3):
             for before, after in [("tickets=[1]", "tickets=[11]"), ("pass_open=false", ""),
                                   ("list=0x1", "list=0x1 ticket=9")]:
                 broken = chain.copy()
                 broken[i] = broken[i].replace(before, after)
                 self.assertFalse(run(broken)["passed"], (i, before))
+
+    def test_close_uses_its_own_binding_and_preserves_the_last_pass(self):
+        view = ("Some(TargetView { resource: 7654321, format: 260, mip: 0, plane: 0, "
+                "first_slice: 0, slices: 1, ty: 2, flags: 256 })")
+        dsv = f"bound_dsv={view}"
+        action = "Clear/Store format=260 mip=0 slice=0 clear=0.5"
+        color = "Clear/Store format=125 mip=0 slice=0 clear=[-0.0, 1e-8, inf, NaN] plane=0"
+        last = (f"last_draw_pass=[source={view} transient=true layers=1 depth=[{action}] "
+                f"stencil=[none] color1=[{color}]]")
+        full = rows()
+        # The current DSV can change between recording and Close. The last
+        # encoder can also refer to the previous underlying attachment.
+        full[2] = full[2].replace("bound_dsv=None", dsv)
+        full[2] = full[2].replace("current_depth_binding=None",
+                                  "current_depth_binding=Some((Writes { depth: true, stencil: false }, 20, 1))")
+        full[3] = full[3].replace("last_draw_pass=[none]", last)
+        report = run(full, depth=True)
+        self.assertTrue(report["passed"], report)
+        self.assertNotIn("7654321", json.dumps(report))
+        same = full.copy()
+        same[3] = same[3].replace("bound_dsv=None", dsv).replace("final_close_dsv=None", "final_close_dsv=" + view)
+        self.assertTrue(run(same, depth=True)["passed"])
+        for i, old, new in [
+            (2, "current_depth_binding=", ""), (2, dsv, ""), (2, "rtvs=[]", ""),
+            (2, "pending_clears=[]", ""), (2, "discarded=false", "discarded=0"),
+            (2, "tickets=[1]", "tickets=[0, 1]"), (2, "tickets=[1]", "tickets=[01, 1]"),
+            (2, "tickets=[1]", "tickets=[1, 18446744073709551616]"),
+            (3, "final_close_dsv=None", "final_close_dsv=" + view), (3, "bound_dsv=None", dsv),
+            (3, "bound_dsv=None", "bound_dsv=None bound_dsv=None"),
+            (3, "stencil=[none]", ""), (3, " depth=[", " duplicate=["),
+            (3, action, "Clear/Store format=260 mip=0 slice=0"), (3, "Clear/Store", "Load/Store"),
+            (3, "Clear/Store", "Unknown/Store"), (3, "plane=0", ""),
+            (3, "color1=", "color8="), (3, "color1=", f"color1=[{color}] color1="),
+        ]:
+            with self.subTest(index=i, field=old, replacement=new):
+                broken = full.copy()
+                self.assertIn(old, broken[i])
+                broken[i] = broken[i].replace(old, new)
+                self.assertFalse(run(broken, depth=True)["passed"])
 
     def test_negative_feedback_and_identity_changes(self):
         for index, before, after in [
