@@ -10,7 +10,7 @@ The original M3 Ultra qualification ran on macOS 27.3 with locally signed
 apps and guest tools from `82ae2cd1d`. The newer compiler and replay executables
 at `29d0a3954` include a separate opt-in threadgroup optimization and
 [sealed library comparisons](../crates/d3d12-replay/README.md#compare-standalone-libraries).
-The trace checker at `28ebaad8d` reads saved process logs. The recapture
+The trace checker introduced at `28ebaad8d` reads saved process logs. The recapture
 planner at `9e6d94f5c` checks register ranges and capture budgets. Running a
 newer checker against an existing app leaves the app's compiler and
 runtime unchanged.
@@ -202,12 +202,20 @@ different questions. Use `--pipeline-keys` to check the primary device
 pipeline and its companions. For a selected draw, keep both the portable
 recipe and the completed device key. The full kit's
 `scripts/check_recipe_trace.py` checks one process at a time, including
-all recorded stage producers and Metal completion feedback. A positive
-completion cannot establish how many fragments ran or what they wrote.
+all recorded stage producers and Metal completion feedback. With
+`--require-attachments`, the `attachment_recordings` field groups
+contributors by their recorded ticket lists. Each list must have one
+consistent close snapshot, submission and sequence of commit parts.
+The work counts sum the selected contributors on fully completed lists.
+A positive completion cannot establish how many fragments ran or what
+they wrote. Without attachment diagnostics the checker leaves those
+counts at zero. A reused command buffer address cannot identify a list.
 
 Both Spider-Man 2 city runs presented 11,775 frames. The earlier signed
-build recorded 343 completed command submissions for three of five
-selected recipes between presents 10,599 and 10,808. The new run found
+build completed **343 pipeline tickets on 207 command-list recordings**
+for three of five selected recipes between presents 10,599 and 10,808.
+Of the 207 lists, 71 had a single selected contributor and 136 had two.
+The contributors recorded 623 draws and no indirect commands. The new run found
 all five during preparation and traced none at runtime. Both runs warned
 about a missing aliasing barrier after a whole depth copy and unspecified
 stencil contents. The historical command list failed at close after
