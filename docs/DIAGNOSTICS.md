@@ -40,6 +40,15 @@ region, `aot_conditional_taken` counts exits at the first branch, while
 Only the latter contribute to `aot_region_trials`. `linked_traces_tested`
 counts a separate pass after link patching. Neither count measures live game coverage.
 
+A register-only countdown can execute several trips in one native block.
+The verifier gives it one trip, then a larger budget. It replays each charged
+x86 instruction and checks every branch before comparing state, including a
+JIT side exit that stops before the final branch. The JSON fields
+`jit_loop_batches` and `aot_loop_batches` count native checks that completed
+more than one trip. These counts can differ even when both engines produce
+the same architectural state. A zero count means the check did not exercise
+a multi-trip batch in that tier.
+
 Pass `--oracle` to also export passing FP/SIMD snapshots and validate them bit-for-bit on real
 x86-64 hardware semantics via Rosetta 2:
 

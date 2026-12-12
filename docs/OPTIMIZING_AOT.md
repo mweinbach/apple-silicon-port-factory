@@ -48,6 +48,13 @@ above 10% slower. All audited instructions hit signed code. These numbers cover 
 execution of those loops. Games with interpreter misses and physical iOS devices need
 separate measurements.
 
+The [December 12 comparison across the same 100 operations](SIGNED_AOT_RESULTS.md)
+covers signed AOT, warm JIT, the loop interpreter and Rosetta 2. Across the two
+40-round series, the equal-weight AOT / warm JIT time ratios were
+0.9966 and 0.9964. The new register reductions can complete a whole loop within
+one tick of the guest clock. The comparison keeps those original readings separate
+from measurements with repeated calls.
+
 ## Try it
 
 For standalone JIT and disk AOT, the experimental settings below default to zero.
