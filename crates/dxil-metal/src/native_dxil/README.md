@@ -332,6 +332,35 @@ the pointer and view length before accessing memory. Null and out-of-view
 loads return zero. Raw views, dynamic field offsets, root addresses and
 atomic aliases retain the existing checks.
 
+The compute pass `experimental-structured-words` is independent of the
+fragment grouping above. For a single structured SRV in a static
+descriptor table it can check each live 32-bit word separately. The
+stride must be 4 to 2,048 bytes. Both the stride and literal field
+offset must be multiples of four. Every requested lane must fit in
+the declared record. The pass excludes
+dynamic handles, counters, coherent or raster-ordered views, possible
+atomic aliases, writes and root addresses.
+
+The descriptor's low 32 bits specify a byte count. For a stride of
+`s` words, no record starting at index `ceil(2^30 / s)` or later can
+contain a readable word. The compiler caps the unsigned index there
+**before** multiplying. Even the final lane stays below
+`2^30 + 2 * 512`. A read needs both a non-null buffer and a word index
+below `byte_count >> 2`. Only the successful arm forms the address.
+This preserves the byte check even on deliberately truncated test
+views. Runtime descriptor validation still requires complete records.
+
+To compare both paths against the CPU calculation, run the ignored
+GPU tests on a physical Metal 4 device. Run once without validation
+and again with the API and GPU validation layers enabled.
+
+```sh
+cargo test --locked -p dxil-metal --lib --target aarch64-apple-darwin \
+  --features experimental-structured-words -- structured_words --test-threads=1
+cargo test --locked -p dxil-metal --lib --target aarch64-apple-darwin \
+  --features experimental-structured-words -- structured_words --ignored --test-threads=1
+```
+
 For compute, `terminal_texture_writes` can omit the per-thread fence after
 an ordinary texture store. [MSL §6.13.17](https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf)
 defines the fence in terms of later reads by that thread. The pass walks
