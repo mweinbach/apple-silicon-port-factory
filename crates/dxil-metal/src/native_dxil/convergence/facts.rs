@@ -1,6 +1,6 @@
 //! Project the CFG onto facts true for the entire invocation group. This
-//! graph is only for proof. The emitter still executes the original tests,
-//! edge copies, wave calls and barriers, even on a width-infeasible path.
+//! graph is only for proof. It never rewrites tests, wave calls or barriers.
+//! A separate opt-in compute pass can specialize the checked wave width.
 use super::*;
 
 pub(super) struct Graph {

@@ -20,6 +20,8 @@ pub(super) use coordinates::{derive as coordinate_bounds, CoordinateCast};
 /// constant branches and phi edges disappear. Each changed pass is verified.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Passes {
+    /// Fold WaveGetLaneCount under the final compute pipeline width check.
+    pub checked_wave_width: bool,
     pub simplify: bool,
     /// Eliminate inverse bit operations and redundant saturation without reassociation.
     pub scalar_identities: bool,
@@ -256,6 +258,7 @@ pub struct Passes {
 
 impl Passes {
     pub const NONE: Self = Self {
+        checked_wave_width: false,
         simplify: false,
         scalar_identities: false,
         native_saturate: false,
@@ -380,6 +383,7 @@ impl Passes {
 impl Default for Passes {
     fn default() -> Self {
         Self {
+            checked_wave_width: cfg!(feature = "experimental-checked-wave-width"),
             simplify: true,
             scalar_identities: cfg!(feature = "experimental-scalar-identities"),
             native_saturate: cfg!(feature = "experimental-native-saturate"),
@@ -557,6 +561,7 @@ pub(super) fn run_with(
     }
     let mut live = None;
     let mut original: Vec<_> = (0..ir.blocks.len()).collect();
+    let mut specialized = false;
     // Bound work on chains of loop-carried phis. Stopping short of a fixed
     // point can leave work for Metal, without changing the result.
     for round in 0..4 {
@@ -574,8 +579,13 @@ pub(super) fn run_with(
             }
             Ok(())
         };
+        if round == 0 && passes.checked_wave_width && super::wave::is_compute(ir) {
+            specialize_width(ir, &mut changes);
+            specialized = changes.len() != start;
+            validate("checked_wave_width", ir, &changes)?;
+        }
         if passes.simplify {
-            rewrite(ir, Rewrite::Simplify, &mut changes)?;
+            rewrite(ir, Rewrite::Simplify { specialized }, &mut changes)?;
             validate("simplify", ir, &changes)?;
         }
         if passes.scalar_identities {
@@ -1623,8 +1633,46 @@ fn canonical(aliases: &mut [Id], mut id: Id) -> Id {
     id
 }
 
+// Validation of the original DXIL rejects a WaveOps metadata mismatch.
+// ComputeWaveRequirement is reconstructed from those original bytes on
+// cache hits, even if no wave instruction survives. The active population
+// and the size of a partial threadgroup never change the reported width.
+fn specialize_width(ir: &mut Shader, changes: &mut Vec<Optimization>) {
+    let Some(width) = super::wave::group_width(ir) else {
+        return;
+    };
+    for block in &mut ir.blocks {
+        block.code.retain(|i| {
+            if !matches!(i.op, Op::Dx { opcode: 112, .. }) {
+                return true;
+            }
+            let Some(id) = i.result else { return true };
+            ir.values[id].data = Data::Bits(u64::from(width));
+            changes.push(Optimization::inst(
+                "checked_wave_width",
+                i,
+                format!("compute pipeline requires {width} lanes"),
+            ));
+            false
+        });
+    }
+}
+
+// A folded width test and a literal can agree at a merge without having
+// the same SSA ID. Require an exact integer constant on every input.
+fn constant_phi(values: &[Value], id: Id, i: &Inst) -> Option<u32> {
+    if !matches!(i.op, Op::Phi(_)) || !matches!(values[id].ty, BOOL | UINT) {
+        return None;
+    }
+    let x = bits(values, *i.args.first()?)?;
+    i.args
+        .iter()
+        .all(|&v| bits(values, v) == Some(x))
+        .then_some(x)
+}
+
 enum Rewrite {
-    Simplify,
+    Simplify { specialized: bool },
     Identities(Vec<Option<identities::Fact>>),
     CommonExpressions,
 }
@@ -1657,6 +1705,12 @@ fn rewrite(ir: &mut Shader, mut mode: Rewrite, changes: &mut Vec<Optimization>) 
                 if let Some(x) = fold(&ir.values, id, i)
                     .map(u64::from)
                     .or_else(|| super::unsigned64::fold(&ir.values, id, i))
+                    .or_else(|| match mode {
+                        Rewrite::Simplify { specialized: true } => {
+                            constant_phi(&ir.values, id, i).map(u64::from)
+                        }
+                        _ => None,
+                    })
                 {
                     changes.push(Optimization::inst(
                         "simplify",
@@ -1959,6 +2013,20 @@ mod tests {
             result: Some(id),
             op,
             args: args.to_vec(),
+        }
+    }
+
+    #[test]
+    fn specialized_phis_require_agreement_on_all_edges() {
+        for ty in [BOOL, UINT, FLOAT] {
+            let phi = inst(2, Op::Phi(vec![0, 1]), &[0, 1]);
+            let mut values =
+                [Data::Zero, Data::Bits(0), Data::Result].map(|data| Value { ty, data });
+            assert_eq!(constant_phi(&values, 2, &phi), (ty != FLOAT).then_some(0));
+            for other in [Data::Bits(1), Data::Undef, Data::Result] {
+                values[1].data = other;
+                assert_eq!(constant_phi(&values, 2, &phi), None);
+            }
         }
     }
 

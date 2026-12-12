@@ -56,6 +56,14 @@ pub(super) fn check_sites(req: &CompileRequest<'_>, raw: &Translation, opt: &Tra
             .standalone_outputs(req.options.int_rt_mask)
             .unwrap();
     }
+    let mut widths = Vec::new();
+    if stage == ShaderStage::Compute && passes.checked_wave_width && !ir.disable_optimizations {
+        for i in ir.blocks.iter().flat_map(|b| &b.code) {
+            if matches!(i.op, Op::Dx { opcode: 112, .. }) {
+                widths.push((i.loc.block, i.loc.instruction, i.result.unwrap()));
+            }
+        }
+    }
     let (mut plan, mut changes) = lower(&mut ir, req, passes, None).unwrap();
     if stage == ShaderStage::Fragment {
         graphics::Interface::finish_standalone(&mut ir).unwrap();
@@ -63,6 +71,24 @@ pub(super) fn check_sites(req: &CompileRequest<'_>, raw: &Translation, opt: &Tra
     plan_emission(&mut ir, &mut plan, stage, true, passes, &mut changes);
     assert_eq!(plan.access, opt.access);
     assert_eq!(changes, opt.optimizations);
+    // Check every source site and its replacement before removing exactly
+    // those width queries from the dynamic effect comparison.
+    assert_eq!(
+        changes
+            .iter()
+            .filter(|c| c.pass == "checked_wave_width")
+            .map(|c| (c.block, c.instruction.unwrap(), c.value.unwrap()))
+            .collect::<Vec<_>>(),
+        widths
+    );
+    for (block, instruction, id) in widths {
+        assert!(matches!(ir.values[id].data, Data::Bits(32)));
+        let pos = expected
+            .iter()
+            .position(|&(_, b, i, op)| (b, i, op) == (block, instruction, 112))
+            .unwrap();
+        expected.remove(pos);
+    }
     let removed: std::collections::BTreeSet<_> = changes
         .iter()
         .filter(|c| c.pass == "prune_control_flow" && c.reason == "unreachable block")
@@ -193,7 +219,7 @@ fn conditional_exit_needs_the_same_uniform_predicate_and_the_admitted_width() {
     rejected(&ir, &rs, "nonuniform"); // votes can now differ between waves
 
     // A 64-lane width guard can never enter the exchange on an admitted
-    // 32-lane pipeline. Keep the guard and both calls in the actual shader.
+    // 32-lane pipeline. Verification alone must retain the guard and calls.
     let other = ir.values.len();
     ir.values.push(Value {
         ty: UINT,
@@ -221,6 +247,23 @@ fn conditional_exit_needs_the_same_uniform_predicate_and_the_admitted_width() {
         .unwrap()
         .check(64)
         .is_err());
+
+    let mut plan = plan;
+    let changes = optimize::run(
+        &mut ir,
+        Some(&rs),
+        &mut plan,
+        Passes {
+            checked_wave_width: true,
+            ..Passes::default()
+        },
+    )
+    .unwrap();
+    assert!(changes.iter().any(|c| c.pass == "checked_wave_width"));
+    let specialized = emit::source(&ir, &plan, "exchange").unwrap();
+    assert!(!specialized.contains(" = pf_width;"));
+    assert!(!specialized.contains("threadgroup_barrier("));
+    assert!(specialized.contains("simd_all("));
 }
 
 #[test]

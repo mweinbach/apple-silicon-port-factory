@@ -64,6 +64,93 @@ fn original_waves_and_pipeline_width() {
 }
 
 #[test]
+fn checked_wave_width_specializes_only_admitted_compute_queries() {
+    assert!(!Passes::NONE.checked_wave_width);
+    assert_eq!(
+        Passes::default().checked_wave_width,
+        cfg!(feature = "experimental-checked-wave-width")
+    );
+    let rs = wave_root();
+    let opts = CompileOptions::default();
+    let pixel = include_bytes!("../fixtures/pixel_waves.dxil");
+    for bytes in [WAVES, WIDTH_SYNC, SINGLE_SYNC, pixel] {
+        let req = CompileRequest::new(bytes, Some(&rs), &opts);
+        let compile = |checked_wave_width| {
+            translate_with_passes(
+                &req,
+                Passes {
+                    checked_wave_width,
+                    ..Passes::default()
+                },
+            )
+            .unwrap()
+        };
+        let raw = compile(false);
+        let opt = compile(true);
+        assert_eq!(raw.reflection, opt.reflection);
+        assert_eq!(raw.access, opt.access);
+        let changed = bytes == WAVES || bytes == WIDTH_SYNC;
+        assert_eq!(raw.msl != opt.msl, changed);
+        assert!(!raw
+            .optimizations
+            .iter()
+            .any(|c| c.pass == "checked_wave_width"));
+        assert_eq!(
+            opt.optimizations
+                .iter()
+                .filter(|c| c.pass == "checked_wave_width")
+                .count(),
+            usize::from(changed)
+        );
+        if changed {
+            assert!(raw.msl.contains(" = pf_width;"));
+            assert!(!opt.msl.contains(" = pf_width;"));
+            let check = ComputeWaveRequirement::from_dxil(bytes).unwrap();
+            check.check(32).unwrap();
+            for width in [0, 16, 64, 128] {
+                assert!(check.check(width).unwrap_err().is_unsupported());
+            }
+        }
+        if bytes == WIDTH_SYNC {
+            assert!(!opt.msl.contains("threads_per_simdgroup"));
+            assert_eq!(opt.msl.matches("threadgroup_barrier(").count(), 1);
+            assert!(opt
+                .optimizations
+                .iter()
+                .any(|c| c.pass == "prune_control_flow"));
+        }
+        if bytes == WAVES {
+            for op in ["simd_ballot(", "simd_broadcast_first(", " = pf_lane;"] {
+                assert!(raw.msl.contains(op));
+                assert_eq!(opt.msl.matches(op).count(), raw.msl.matches(op).count());
+            }
+        }
+    }
+}
+
+#[test]
+fn disabled_optimization_keeps_the_dynamic_width() {
+    let rs = wave_root();
+    let mut ir = imported(WIDTH_SYNC);
+    ir.disable_optimizations = true;
+    let mut plan = verify::check(&ir, Some(&rs)).unwrap();
+    let changes = optimize::run(
+        &mut ir,
+        Some(&rs),
+        &mut plan,
+        Passes {
+            checked_wave_width: true,
+            ..Passes::default()
+        },
+    )
+    .unwrap();
+    assert!(changes.is_empty());
+    let source = emit::source(&ir, &plan, "width").unwrap();
+    assert!(source.contains(" = pf_width;"));
+    assert_eq!(source.matches("threadgroup_barrier(").count(), 1);
+}
+
+#[test]
 fn metadata_disagreement_is_invalid() {
     let opts = CompileOptions::default();
     let rs = wave_root();
@@ -689,13 +776,15 @@ fn group_convergence_needs_the_right_width_and_active_set() {
     let opts = CompileOptions::default();
     for bytes in [SINGLE_SYNC, WIDTH_SYNC] {
         let req = CompileRequest::new(bytes, Some(&rs), &opts);
-        for t in [
-            translate(&req).unwrap(),
-            translate_unoptimized(&req).unwrap(),
-        ] {
-            assert!(t.msl.contains("threadgroup_barrier("));
-            assert!(t.msl.contains("threads_per_simdgroup"));
-        }
+        let raw = translate_unoptimized(&req).unwrap();
+        assert!(raw.msl.contains("threadgroup_barrier("));
+        assert!(raw.msl.contains("threads_per_simdgroup"));
+        let t = translate(&req).unwrap();
+        assert!(t.msl.contains("threadgroup_barrier("));
+        assert_eq!(
+            t.msl.contains("threads_per_simdgroup"),
+            bytes != WIDTH_SYNC || !Passes::default().checked_wave_width
+        );
         assert!(ComputeWaveRequirement::from_dxil(bytes)
             .unwrap()
             .check(16)
