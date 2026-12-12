@@ -279,6 +279,12 @@ impl QuadReadLoops {
             indented(out, "if (first == ~1u) continue;", 2);
             indented(out, "if (first == ~0u) break;", 2);
             indented(out, "{", 2);
+        } else if local {
+            // All participating lanes reconverge here. Each successful
+            // lane has the sentinel, and every packed fault sorts before
+            // it. The same minimum detects a fault and names its rank.
+            indented(out, "const uint first = quad_min(pf_order);", 2);
+            indented(out, "if (first != ~0u) {", 2);
         } else {
             indented(out, "if (quad_any(pf_order != ~0u)) {", 2);
             indented(out, "uint first = quad_min(pf_order);", 3);
@@ -319,21 +325,28 @@ mod tests {
                 index /= states.len();
                 state
             });
-            let expected = lanes
-                .iter()
-                .enumerate()
-                .filter_map(|(lane, &fault)| fault.map(|(i, site)| (i, site, lane)))
-                .min();
             let keys = lanes.map(|s| s.map_or(u32::MAX, |(i, site)| (i << 16) | site));
-            let first = *keys.iter().min().unwrap();
-            let actual = (first != u32::MAX).then(|| {
-                (
-                    first >> 16,
-                    first & 65535,
-                    keys.iter().position(|&k| k == first).unwrap(),
-                )
-            });
-            assert_eq!(actual, expected);
+            // Cover partial quads too. An inactive lane may carry a
+            // smaller rank, or tie with an active lane on the same site.
+            for mask in 1..16 {
+                let active = |lane: usize| mask & (1 << lane) != 0;
+                let expected = lanes
+                    .iter()
+                    .enumerate()
+                    .filter(|&(lane, _)| active(lane))
+                    .filter_map(|(lane, &fault)| fault.map(|(i, site)| (i, site, lane)))
+                    .min();
+                let first = (0..4)
+                    .filter(|&i| active(i))
+                    .map(|i| keys[i])
+                    .min()
+                    .unwrap();
+                let actual = (first != u32::MAX).then(|| {
+                    let lane = (0..4).find(|&i| active(i) && keys[i] == first).unwrap();
+                    (first >> 16, first & 65535, lane)
+                });
+                assert_eq!(actual, expected);
+            }
         }
     }
 

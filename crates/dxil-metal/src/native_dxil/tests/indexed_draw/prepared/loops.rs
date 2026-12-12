@@ -78,7 +78,7 @@ fn bound_the_independent_lanes_and_reconverge_before_derivatives() {
         assert!(fast.contains("if (pf_again) continue;"));
         assert_eq!(
             before.matches("quad_any(").count(),
-            fast.matches("quad_any(").count() + 1
+            fast.matches("quad_any(").count() + 2
         );
         for text in [
             "pf_failed = ",
@@ -100,8 +100,14 @@ fn bound_the_independent_lanes_and_reconverge_before_derivatives() {
         assert!(
             fast.rfind("pf_failed = v").unwrap() < fast.find("if (pf_again) continue;").unwrap()
         );
-        let vote = fast.find("if (quad_any(pf_order != ~0u))").unwrap();
+        let old_vote = "if (quad_any(pf_order != ~0u))";
+        assert!(before.contains(old_vote));
+        assert!(!fast.contains(old_vote));
+        let vote = fast.find("const uint first = quad_min(pf_order);").unwrap();
+        let fault = fast.find("if (first != ~0u) {").unwrap();
+        let ballot = fast.find("quad_ballot(pf_order == first)").unwrap();
         assert!(fast.find("if (pf_again) continue;").unwrap() < vote);
-        assert!(vote < fast.rfind("dfdx(").unwrap());
+        assert!(vote < fault && fault < ballot);
+        assert!(ballot < fast.rfind("dfdx(").unwrap());
     }
 }
