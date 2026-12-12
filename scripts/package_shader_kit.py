@@ -151,7 +151,26 @@ def executable(name):
     return (name.startswith("bin/") and name[4:] in TOOLS) or name.endswith((".dylib", ".sh", ".py"))
 
 
-def check_binaries(files):
+def check_static_host(file):
+    # A previous host can carry the right shader identity and still lack
+    # the macOS app entry point. Check the link input before compression.
+    with file.open("rb") as stream:
+        require(stream.read(8) == b"!<arch>\n", "expected a static port-loader archive")
+    subprocess.run(["/usr/bin/lipo", file, "-verify_arch", "arm64"], check=True)
+    command = ["/usr/bin/nm", "-arch", "arm64", "-gU", "-B", file]
+    with subprocess.Popen(command, stdout=subprocess.PIPE) as symbols:
+        # A release archive can contain hundreds of thousands of symbols.
+        # Consume all output and check nm's status even after the first hit.
+        count = sum(bool(re.fullmatch(rb"[0-9A-Fa-f]+\s+T\s+_port_static_runner_main", line.strip()))
+                    for line in symbols.stdout if b"_port_static_runner_main" in line)
+        if symbols.wait():
+            raise subprocess.CalledProcessError(symbols.returncode, command)
+    require(count == 1, f"expected one arm64 definition of _port_static_runner_main, found {count}")
+
+
+def check_binaries(files, *, compiler_only=False):
+    if not compiler_only:
+        check_static_host(files["bin/libport_loader.a"])
     for name, file in files.items():
         if not name.startswith("bin/") or not executable(name):
             continue
@@ -206,7 +225,7 @@ def verify_archive(file, prefix, checksums):
 def package(kit, out, *, compiler_only=False):
     require(not out.exists() and not out.is_symlink(), "choose a new output directory")
     files, hashes = payload(kit)
-    check_binaries(files)
+    check_binaries(files, compiler_only=compiler_only)
     out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=out.parent) as tmp:
         if compiler_only:

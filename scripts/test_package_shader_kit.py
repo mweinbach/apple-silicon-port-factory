@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import package_shader_kit as kit
 
@@ -38,6 +39,56 @@ class ShaderKitPackage(unittest.TestCase):
         self.assertIn("libport_loader.a", kit.FULL_KIT)
         self.assertFalse(kit.executable("bin/libport_loader.a"))
         self.assertNotIn("libport_loader.a", kit.COMPILERS)
+
+    def test_static_archive_must_export_the_mac_entry_point(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            host = Path(scratch) / "libport_loader.a"
+            host.write_bytes(b"wrong file")
+            # The compiler-only archive never links or ships this member.
+            kit.check_binaries({"bin/libport_loader.a": host}, compiler_only=True)
+            with self.assertRaisesRegex(ValueError, "static port-loader archive"):
+                kit.check_binaries({"bin/libport_loader.a": host})
+            host.write_bytes(b"!<arch>\n")
+            entry = b"0000000000000134 T _port_static_runner_main\n"
+
+            def check(lines, status=0):
+                with patch.object(kit.subprocess, "run") as lipo, \
+                        patch.object(kit.subprocess, "Popen") as nm:
+                    process = nm.return_value.__enter__.return_value
+                    process.stdout = iter(lines)
+                    process.wait.return_value = process.returncode = status
+                    kit.check_binaries({"bin/libport_loader.a": host})
+                    lipo.assert_called_once_with(["/usr/bin/lipo", host, "-verify_arch", "arm64"],
+                                                 check=True)
+                    nm.assert_called_once_with(["/usr/bin/nm", "-arch", "arm64", "-gU", "-B", host],
+                                               stdout=subprocess.PIPE)
+
+            check([b"lib(other.o):\n", b"0000000000000000 T _another_function\n", entry])
+            for invalid in ([], [entry, entry], [entry.replace(b" T ", b" D ")],
+                            [b"                 U _port_static_runner_main\n"],
+                            [entry.replace(b"_main", b"_main_helper")]):
+                with self.subTest(lines=invalid), self.assertRaisesRegex(ValueError, "arm64 definition"):
+                    check(invalid)
+            with self.assertRaises(subprocess.CalledProcessError):
+                check([entry], 1)
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires the macOS link tools")
+    def test_mac_link_input_with_real_archive_symbols(self):
+        # Isolate the symbol check. These objects are never linked or run.
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            for name in ("port_static_runner_main", "port_static_runner_main_old"):
+                source = f".text\n.globl _{name}\n_{name}:\n    ret\n"
+                obj = root / f"{name}.o"
+                archive = root / f"{name}.a"
+                subprocess.run(["/usr/bin/clang", "-arch", "arm64", "-c", "-x", "assembler",
+                                "-", "-o", obj], input=source, text=True, check=True)
+                subprocess.run(["/usr/bin/ar", "-rcs", archive, obj], check=True)
+                if name == "port_static_runner_main":
+                    kit.check_static_host(archive)
+                else:
+                    with self.assertRaisesRegex(ValueError, "arm64 definition"):
+                        kit.check_static_host(archive)
 
     def test_symbolic_links_are_refused_in_each_component(self):
         with tempfile.TemporaryDirectory() as d:
