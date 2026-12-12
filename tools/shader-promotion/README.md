@@ -90,6 +90,29 @@ and validation logs for one generated fixture in two fresh processes.
 Use it to test descriptor faults and recovery before replaying original
 game draws. Fixture checks alone cannot qualify a performance change.
 
+To count completed checks during a diagnostic launch, enable encoder
+statistics and add the fragment filter target to the runner log filter.
+For example, set `PORT_ENC_STATS=1` and
+`RUST_LOG=warn,d3d::fragment_filters=debug`. Read the current process log
+from the launch directory. The launcher may have redirected stderr.
+
+```sh
+python3 tools/shader-promotion/fragment_routes.py "$RUNNER_LOG"
+```
+
+The reader groups reports by **fragment shader key**. More than one
+pipeline recipe can share that key. An empty grid counts separately
+from a nonempty fallback. A fallback code identifies the first failed
+preflight condition. A trace can contain identical records for consecutive
+draws. Use one log and keep each occurrence. The reader exits with status
+1 for no reports and 2 for a malformed diagnostic or unreadable file.
+
+The renderer logs a check after GPU completion and validation of the
+route record. An earlier error can prevent reporting. A selected grid
+says nothing about fragment coverage, pixels written or elapsed time.
+Compare against the original arguments and readbacks separately. Leave
+these diagnostics off during timing.
+
 ## Check binary32 bounds
 
 Use the [float bounds test](float-bounds/README.md) for bitwise comparisons
