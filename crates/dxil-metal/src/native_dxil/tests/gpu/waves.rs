@@ -359,6 +359,83 @@ fn dispatch_crossing_forward_edges() {
 
 #[test]
 #[ignore = "requires a physical Metal 4 device"]
+fn dispatch_independent_loop_after_wave_prefix() {
+    check_wave_prefix(false);
+}
+
+#[test]
+#[ignore = "requires a physical Metal 4 device and Metal Shader Converter"]
+fn dispatch_wave_prefix_against_reference() {
+    check_wave_prefix(true);
+}
+
+fn check_wave_prefix(reference: bool) {
+    let g = Gpu::new();
+    let rs = wave_root();
+    let opts = CompileOptions::default();
+    let req = CompileRequest::new(super::super::waves::PREFIX_LOOP, Some(&rs), &opts);
+    let mut kernels = Vec::new();
+    for branch_regions in [false, true] {
+        let t = translate_with_passes(
+            &req,
+            Passes {
+                branch_regions,
+                ..Passes::NONE
+            },
+        )
+        .unwrap();
+        kernels.push(g.native(&t));
+    }
+    if reference {
+        kernels.push(g.reference(&req));
+    }
+
+    // The hardware may map thread indices to lanes differently. Use the
+    // checked input permutation in the shader's own lane order for the
+    // exclusive sum. Check untouched words even when every lane exits.
+    for k in &kernels {
+        assert_eq!(k.pso.threadExecutionWidth(), 32);
+        for retired in [0u32, !0, 1, 0xaaaa_aaaa, 0x137c_a940, 0xffff_fffe] {
+            let mut data: Vec<u32> = (0..32)
+                .map(|i| (i * 13 % 32) + (((retired >> i) & 1) << 5))
+                .collect();
+            let got = dispatch(&g, k, &rs, &data, 32 * 8, [1, 1, 1]);
+            let mut observed: Vec<_> = got.chunks_exact(8).map(|row| row[0]).collect();
+            observed.sort_unstable();
+            data.sort_unstable();
+            assert_eq!(observed, data);
+            let mask = got
+                .chunks_exact(8)
+                .enumerate()
+                .fold(0u32, |m, (lane, row)| {
+                    m | (u32::from(row[0] & 32 == 0) << lane)
+                });
+            let mut prefix = 0u32;
+            for (lane, row) in got.chunks_exact(8).enumerate() {
+                let x = row[0];
+                let mut want = [GUARD; 8];
+                want[0] = x;
+                want[1] = !0;
+                if x & 32 == 0 {
+                    want[2] = mask;
+                    want[3] = prefix;
+                    want[4] = (0..(x & 15)).fold(x ^ prefix, |v, j| match (x + j) % 5 {
+                        0 => v.wrapping_mul(37),
+                        1 => v ^ j,
+                        2 => v.wrapping_add(x),
+                        3 => v >> 2,
+                        _ => v.wrapping_sub(7),
+                    });
+                    prefix += x;
+                }
+                assert_eq!(row, want, "lane {lane}, retired indices {retired:#x}");
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a physical Metal 4 device"]
 fn dispatch_after_divergent_selector_loop() {
     let g = Gpu::new();
     let rs = wave_root();

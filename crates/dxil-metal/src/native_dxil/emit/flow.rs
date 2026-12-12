@@ -227,6 +227,27 @@ fn check_exit_masks<F: Fn(usize) -> bool>(
     Ok(())
 }
 
+/// A selector block keeps both instructions and edge copies in the mask
+/// selected by the previous transfers. The caller controls repetition.
+fn selector_block(
+    s: &mut String,
+    ir: &Shader,
+    blocks: &[String],
+    b: usize,
+    exit: &str,
+    depth: usize,
+) -> Result<()> {
+    indented(s, &format!("if (block_id == {b}u) {{"), depth);
+    indented(s, &blocks[b], depth + 1);
+    transfer(s, ir, b, exit, depth + 1)?;
+    indented(s, "}", depth);
+    Ok(())
+}
+
+// Above this many repeated intervals the ordinary selector uses a flat
+// sweep and cannot admit any wave. Keep that eligibility check shared.
+const MAX_INTERVALS: usize = 64;
+
 fn dispatch(
     ir: &Shader,
     blocks: &[String],
@@ -237,7 +258,7 @@ fn dispatch(
     let (mut end, pos) = intervals(ir, order);
     // Bound lexical nesting for the Metal parser. Very large numbers of
     // loops can always use repeated flat sweeps over the guarded blocks.
-    let flat = end.iter().flatten().count() > 64;
+    let flat = end.iter().flatten().count() > MAX_INTERVALS;
     if flat {
         end.fill(None);
     } else {
@@ -273,10 +294,7 @@ fn dispatch(
                 return Err(super::wave::unstructured(loc));
             }
         }
-        indented(&mut s, &format!("if (block_id == {b}u) {{"), depth);
-        indented(&mut s, &blocks[b], depth + 1);
-        transfer(&mut s, ir, b, exit, depth + 1)?;
-        indented(&mut s, "}", depth);
+        selector_block(&mut s, ir, blocks, b, exit, depth)?;
         while active.last().is_some_and(|&(_, last)| last == i) {
             let (head, _) = active.pop().unwrap();
             indented(
@@ -523,13 +541,25 @@ pub(super) fn write(
                 .blocks
                 .iter()
                 .all(|b| super::wave::call_site(b).is_none());
-        if convergent || loop_wave || independent {
+        let after_wave = if plan.branch_regions
+            && !convergent
+            && !loop_wave
+            && !independent
+            && split.is_none()
+            && natural.len() <= MAX_INTERVALS
+        {
+            scoped::wave_prefix(ir, &order, &natural)
+        } else {
+            None
+        };
+        if convergent || loop_wave || independent || after_wave.is_some() {
             scoped::check_loop_masks(ir, &natural, &joins)?;
-            let mode = match split {
-                Some(site) => scoped::GuardMode::Split(site),
-                None if plan.branch_regions => scoped::GuardMode::Branches,
-                None if plan.group_guards => scoped::GuardMode::Group,
-                None => scoped::GuardMode::Separate,
+            let mode = match (split, after_wave) {
+                (Some(site), _) => scoped::GuardMode::Split(site),
+                (_, Some(start)) => scoped::GuardMode::AfterWave(start),
+                _ if plan.branch_regions => scoped::GuardMode::Branches,
+                _ if plan.group_guards => scoped::GuardMode::Group,
+                _ => scoped::GuardMode::Separate,
             };
             scoped::write(out, ir, blocks, exit, &order, &natural, mode)?;
             return Ok(super::ControlFlow::Scoped);

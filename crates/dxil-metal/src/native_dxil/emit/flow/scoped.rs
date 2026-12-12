@@ -387,11 +387,33 @@ fn entry_limits(ir: &Shader, order: &[usize], pos: &[usize]) -> Vec<usize> {
     limits
 }
 
+/// Keep an acyclic compute prefix through the last wave instruction in
+/// its original selector order. Only a later, entirely lane-independent
+/// suffix can use the branch writer. No path from a loop (including a
+/// break, continue or side exit) may return to an earlier voter.
+pub(super) fn wave_prefix(ir: &Shader, order: &[usize], loops: &cfg::Loops) -> Option<usize> {
+    if !wave::is_compute(ir) || loops.is_empty() || !branches::bounded(loops, ir.blocks.len()) {
+        return None;
+    }
+    let start = order
+        .iter()
+        .rposition(|&b| wave::call_site(&ir.blocks[b]).is_some())?
+        + 1;
+    // natural_loops proved that every backward edge in this order
+    // targets a dominating loop header. Hence the prefix is acyclic,
+    // no later block can enter it, and schedule() leaves it unchanged.
+    if order[..start].iter().any(|b| loops.contains_key(b)) {
+        return None;
+    }
+    Some(start)
+}
+
 /// A split rendezvous is a distinct schedule, never an optional group.
 pub(super) enum GuardMode {
     Separate,
     Group,
     Branches,
+    AfterWave(usize),
     Split(super::Split),
 }
 
@@ -421,12 +443,20 @@ pub(super) fn write(
     // those guards and all helper-lane schedules exactly as planned.
     let (limits, split) = match mode {
         GuardMode::Separate => (None, None),
-        GuardMode::Branches if branches::bounded(loops, blocks.len()) => {
+        GuardMode::AfterWave(_) | GuardMode::Branches if branches::bounded(loops, blocks.len()) => {
+            let start = if let GuardMode::AfterWave(n) = mode {
+                for &b in &order[..n] {
+                    super::selector_block(out, ir, blocks, b, exit, 1)?;
+                }
+                n
+            } else {
+                0
+            };
             branches::write(
                 out,
                 ir,
                 blocks,
-                branches::Entry::Start(exit),
+                branches::Entry::Start { start, exit },
                 &order,
                 loops,
                 &pos,
@@ -434,6 +464,7 @@ pub(super) fn write(
             indented(out, "__builtin_unreachable();", 1);
             return Ok(());
         }
+        GuardMode::AfterWave(_) => return Err(super::invalid("unbounded wave tail")),
         GuardMode::Group | GuardMode::Branches => (Some(entry_limits(ir, &order, &pos)), None),
         GuardMode::Split(site) => (None, Some(site)),
     };
@@ -1056,8 +1087,6 @@ mod tests {
             assert_eq!(new.matches(&format!("visit_{b}();")).count(), 1);
         }
 
-        // Observe the merged lanes, then move the site to the earlier
-        // side exit. Both acceptance and rejection must match the old path.
         let site = |block| Inst {
             loc: Location {
                 block,
@@ -1070,7 +1099,35 @@ mod tests {
             },
             args: vec![],
         };
+        // The same graph can bypass the entire loop. A compute wave
+        // in the prefix must see the same source mask on both paths.
+        ir.blocks[0].code.push(site(0));
+        assert_eq!(emit(&ir, false).unwrap(), emit(&ir, true).unwrap());
+        let (container, profile, _, _, module) =
+            crate::native_dxil::checked_module(include_bytes!("../../fixtures/waves.dxil"), None)
+                .unwrap();
+        ir.wave = crate::native_dxil::decode::import(&module, &container, profile)
+            .unwrap()
+            .wave;
+        let (before, prefix) = emit(&ir, false).unwrap();
+        let (after, tail) = emit(&ir, true).unwrap();
+        assert_eq!(before, ControlFlow::BlockSelector);
+        assert_eq!(after, ControlFlow::Scoped);
+        let first = prefix.split_once("  do {").unwrap().0;
+        assert!(first.contains("visit_0();"));
+        assert!(tail.starts_with(first), "{tail}");
+        let suffix = &tail[first.len()..];
+        assert!(suffix.starts_with("  if (block_id == 1u) {"), "{suffix}");
+        assert!(suffix.contains("} while (block_id == 1u);"), "{suffix}");
+        assert!(tail.matches("if (block_id").count() < prefix.matches("if (block_id").count());
+        for b in 0..ir.blocks.len() {
+            assert_eq!(tail.matches(&format!("visit_{b}();")).count(), 1);
+        }
+        // Observe the merged lanes, then move the site to the earlier
+        // side exit. Both acceptance and rejection must match the old path.
         ir.blocks[5].code.push(site(5));
+        assert_eq!(emit(&ir, false).unwrap(), emit(&ir, true).unwrap());
+        ir.blocks[0].code.clear();
         assert_eq!(emit(&ir, false).unwrap(), emit(&ir, true).unwrap());
         ir.blocks[5].code.clear();
         ir.blocks[3].code.push(site(3));

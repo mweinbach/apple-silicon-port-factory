@@ -35,7 +35,10 @@ struct Schedule<'a> {
 }
 
 pub(super) enum Entry<'a> {
-    Start(&'a str),
+    Start {
+        start: usize,
+        exit: &'a str,
+    },
     /// The first active block may be anywhere in the suffix. A lane
     /// that returned in the masked prefix skips the suffix altogether.
     Tail {
@@ -56,7 +59,17 @@ pub(super) fn write(
 ) -> Result<()> {
     let n = order.len();
     let (start, exit, frontier, defaults) = match entry {
-        Entry::Start(exit) => (0, exit, 0, None),
+        Entry::Start { start, exit } => {
+            // A prefix can transfer to any of these forward entries.
+            // Never treat the first loop as unconditional on a bypass.
+            let frontier = order[..start]
+                .iter()
+                .flat_map(|&b| ir.blocks[b].exit.targets())
+                .map(|to| pos[to])
+                .max()
+                .unwrap_or(0);
+            (start, exit, frontier, None)
+        }
         Entry::Tail {
             start,
             frontier,
@@ -74,7 +87,7 @@ pub(super) fn write(
     for (i, &b) in order.iter().enumerate() {
         loop_end[i] = loops.get(&b).map(|members| i + members.len());
         let edge = &ir.blocks[b].exit;
-        if start != 0 && matches!(edge, Exit::Return) {
+        if defaults.is_some() && matches!(edge, Exit::Return) {
             // Source returns join the common epilogue after the schedule.
             skip[i] = n;
         }

@@ -499,6 +499,7 @@ fn compile_waves_for_apple_targets() {
             CONDITIONAL,
             FALLTHROUGH,
             AFTER_LOOP,
+            PREFIX_LOOP,
             SINGLE_SYNC,
             WIDTH_SYNC,
             include_bytes!("../fixtures/pixel_waves.dxil"),
@@ -517,6 +518,7 @@ pub(super) const LEADER: &[u8] = include_bytes!("../fixtures/leader.dxil");
 pub(super) const CONDITIONAL: &[u8] = include_bytes!("../fixtures/conditional.dxil");
 pub(super) const FALLTHROUGH: &[u8] = include_bytes!("../fixtures/fallthrough.dxil");
 pub(super) const AFTER_LOOP: &[u8] = include_bytes!("../fixtures/after_loop.dxil");
+pub(super) const PREFIX_LOOP: &[u8] = include_bytes!("../fixtures/prefix_loop.dxil");
 
 #[test]
 fn an_empty_election_requires_guarded_uses() {
@@ -748,6 +750,38 @@ fn counted_exit_requires_a_uniform_latch() {
         .unwrap();
     *start = lane;
     reject(&ir);
+}
+
+#[test]
+fn only_an_independent_suffix_can_leave_the_wave_selector() {
+    let rs = wave_root();
+    let opts = CompileOptions::default();
+    let compile = |dxil, branch_regions| {
+        translate_with_passes(
+            &CompileRequest::new(dxil, Some(&rs), &opts),
+            Passes {
+                branch_regions,
+                ..Passes::NONE
+            },
+        )
+        .unwrap()
+    };
+    let before = compile(PREFIX_LOOP, false);
+    let after = compile(PREFIX_LOOP, true);
+    let vote = "simd_prefix_exclusive_sum(";
+    let (prefix, _) = before.msl.split_once(vote).unwrap();
+    assert_eq!(prefix.matches("simd_ballot(").count(), 2);
+    assert!(after.msl.starts_with(prefix));
+    assert_eq!(after.msl.matches(vote).count(), 1);
+    assert_eq!(after.msl.matches("simd_ballot(").count(), 2);
+    assert_eq!(after.msl.matches("while (block_id").count(), 1);
+    assert!(after.msl.matches("if (block_id").count() < before.msl.matches("if (block_id").count());
+    assert_eq!(after.access, before.access);
+    assert_eq!(after.reflection, before.reflection);
+    assert_eq!(after.uav_ordering, before.uav_ordering);
+    assert_eq!(after.phi_refinements, before.phi_refinements);
+    // An additional vote after the loop must retain the old schedule.
+    assert_eq!(compile(AFTER_LOOP, false), compile(AFTER_LOOP, true));
 }
 
 #[test]
