@@ -54,6 +54,52 @@ impl Induction {
     }
 }
 
+/// The low 64 bits of sum(floor((a + i*d)/m)), 0 <= i < n.
+/// Split off multiples of the original power of two first. The
+/// remaining summands are at most i, so even their sum fits in u64.
+fn sum_shifted(count: u32, a: u128, d: u128, shift: u32) -> u64 {
+    let n = u64::from(count);
+    let m = 1u128 << shift;
+    let whole = n
+        .wrapping_mul((a >> shift) as u64)
+        .wrapping_add((n * n.saturating_sub(1) / 2).wrapping_mul((d >> shift) as u64));
+    let a = a & (m - 1);
+    let d = d & (m - 1);
+    if n == 0 || d == 0 {
+        return whole;
+    }
+    // Exchange rows and columns of the remaining lattice points.
+    // The row count never grows and the modulus strictly decreases.
+    // Use native division if (n+1)*m - 1 fits in one word.
+    macro_rules! remainder {
+        ($ty:ty) => {{
+            let mut n = n as $ty;
+            let mut a = a as $ty;
+            let mut d = d as $ty;
+            let mut m = m as $ty;
+            let mut sum = 0;
+            loop {
+                let end = n * d + a;
+                if end < m {
+                    break sum as u64;
+                }
+                n = end / m;
+                a = end % m;
+                core::mem::swap(&mut m, &mut d);
+                sum += n * (n - 1) / 2 * (d / m) + n * (a / m);
+                d %= m;
+                a %= m;
+            }
+        }};
+    }
+    let partial = if shift <= n.leading_zeros() {
+        remainder!(u64)
+    } else {
+        remainder!(u128)
+    };
+    whole.wrapping_add(partial)
+}
+
 /// A wrapping reduction of a bit transform over an arithmetic progression.
 /// The independent step can be a register, an immediate, or INC/DEC.
 struct Series {

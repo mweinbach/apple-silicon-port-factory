@@ -233,25 +233,7 @@ impl Sum {
                 } else {
                     u64::from(extra)
                 };
-                // Multiplication and addition wrap separately in each
-                // lane. No carries may flow into the adjacent element.
-                fn scale<const BITS: u32>(a: u128, b: u128, n: u64) -> u128 {
-                    let mask = (1u128 << BITS) - 1;
-                    let mut out = 0u128;
-                    for i in 0..128 / BITS {
-                        let x = (a >> (BITS * i)) as u64;
-                        let y = (b >> (BITS * i)) as u64;
-                        let z = x.wrapping_add(y.wrapping_mul(n));
-                        out |= (u128::from(z) & mask) << (BITS * i);
-                    }
-                    out
-                }
-                cpu.xmm[dst as usize] = match size {
-                    0 => scale::<8>(a, b, n),
-                    1 => scale::<16>(a, b, n),
-                    2 => scale::<32>(a, b, n),
-                    _ => scale::<64>(a, b, n),
-                };
+                cpu.xmm[dst as usize] = add_scaled(size, a, b, n);
             }
             Sum::Mask {
                 dst,
@@ -272,5 +254,28 @@ impl Sum {
                 );
             }
         }
+    }
+}
+
+/// Add n identical vectors to a in the specified wrapping lane width.
+pub(super) fn add_scaled(size: u8, a: u128, b: u128, n: u64) -> u128 {
+    // Multiplication and addition wrap separately in each
+    // lane. No carries may flow into the adjacent element.
+    fn scale<const BITS: u32>(a: u128, b: u128, n: u64) -> u128 {
+        let mask = (1u128 << BITS) - 1;
+        let mut out = 0u128;
+        for i in 0..128 / BITS {
+            let x = (a >> (BITS * i)) as u64;
+            let y = (b >> (BITS * i)) as u64;
+            let z = x.wrapping_add(y.wrapping_mul(n));
+            out |= (u128::from(z) & mask) << (BITS * i);
+        }
+        out
+    }
+    match size {
+        0 => scale::<8>(a, b, n),
+        1 => scale::<16>(a, b, n),
+        2 => scale::<32>(a, b, n),
+        _ => scale::<64>(a, b, n),
     }
 }

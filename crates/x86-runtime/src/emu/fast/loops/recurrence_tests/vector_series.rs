@@ -154,7 +154,7 @@ fn vector_steps_produce_every_live_out_with_independent_element_widths() {
             let mut native = Native::compile(&program(variant, step));
             assert!(induction(&native.ops), "variant {variant} step {step}");
             vector_tests::with_upper_state(|mut cpu| {
-                for n in [1, 2, 5, 66, 257, 515] {
+                for n in [1, 2, 5, 66, 257, 515, 1025, 2079] {
                     cpu.xmm = core::array::from_fn(|_| {
                         seed ^= seed << 11;
                         seed ^= seed >> 23;

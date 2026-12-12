@@ -3,8 +3,11 @@
 //! order. Only the modular sum may be accumulated separately.
 
 use super::*;
+mod progression;
+use crate::emu::fast::loops::recurrence::packed::add_scaled;
 use crate::emu::fast::loops::recurrence::packed::{lhs, xmm};
 use crate::emu::simd_kernels as sk;
+use progression::Progression;
 
 pub(super) struct Series {
     expr: Box<[FastOp]>,
@@ -168,6 +171,10 @@ macro_rules! mappings {
             fn parse(op: &FastOp, size: u8) -> Option<Self> {
                 match (op.kind, op.x & 63, size) {
                     $( ($kind, $opcode, $size) => Some(Self::$name), )*
+                    (K_VSHUF_RR, VS_PACKSSWB, 0) => Some(Self::Horizontal(Horizontal::SignedBytes)),
+                    (K_VSHUF_RR, VS_PACKUSWB, 0) => Some(Self::Horizontal(Horizontal::UnsignedBytes)),
+                    (K_VSHUF_RR, VS_PACKSSDW, 1) => Some(Self::Horizontal(Horizontal::SignedWords)),
+                    (K_VSHUF_RR, VS_PACKUSDW, 1) => Some(Self::Horizontal(Horizontal::UnsignedWords)),
                     (K_VINT_RR, VI_PMADDWD, 2) => Some(Self::Horizontal(Horizontal::Words)),
                     (K_VINT_RR, VI_PMADDUBSW, 1) => Some(Self::Horizontal(Horizontal::Bytes)),
                     (K_VINT_RR, VI_PSADBW, 3) => Some(Self::Horizontal(Horizontal::Distance)),
@@ -180,7 +187,27 @@ macro_rules! mappings {
 
             fn reduce(self, x: &mut u128, b: u128, inc: u128, size: u8, n: u32) -> u128 {
                 match self {
-                    $( Self::$name => accumulate(x, inc, size, n, |s, a| $sum(s, $map(a,b))), )*
+                    // Unpack and blend are wiring between whole accumulator
+                    // lanes. A low product is linear in the changing input.
+                    // Use the direct loop for short mixed-width sequences.
+                    $( Self::$name if n >= 1024 || size == $size => {
+                        let progression = Progression::new(x, inc, size, n);
+                        let lhs = progression.lanes($size);
+                        let rhs = if $kind == K_VINT_RR {
+                            b
+                        } else {
+                            add_scaled($size, 0, b, n.into())
+                        };
+                        $map(lhs, rhs)
+                    }
+                    Self::$name => accumulate(x, inc, size, n, |s, a| $sum(s, $map(a,b))), )*
+                    Self::Horizontal(Horizontal::Words) if n >= 1024 => {
+                        Progression::new(x, inc, size, n).dot_pairs(b)
+                    }
+                    Self::Blend(i) if n >= 1024 || size == 1 => {
+                        let lhs = Progression::new(x, inc, size, n).lanes(1);
+                        sk::pblendw_imm(lhs, add_scaled(1, 0, b, n.into()), i)
+                    }
                     Self::Horizontal(op) => match size {
                         0 => op.reduce::<0>(x, b, inc, n),
                         1 => op.reduce::<1>(x, b, inc, n),
@@ -198,8 +225,8 @@ macro_rules! mappings {
 }
 
 use sk::{
-    packssdw, packsswb, packusdw, packuswb, paddb, paddd, paddq, paddw, pmulld, pmullw, punpckhbw,
-    punpckhdq, punpckhqdq, punpckhwd, punpcklbw, punpckldq, punpcklqdq, punpcklwd,
+    paddb, paddd, paddq, paddw, pmulld, pmullw, punpckhbw, punpckhdq, punpckhqdq, punpckhwd,
+    punpcklbw, punpckldq, punpcklqdq, punpcklwd,
 };
 
 mappings! {
@@ -211,10 +238,6 @@ mappings! {
     UnpackHighDwords: K_VSHUF_RR VS_UNPCKHDQ 2 => punpckhdq paddd;
     UnpackLowQwords: K_VSHUF_RR VS_UNPCKLQDQ 3 => punpcklqdq paddq;
     UnpackHighQwords: K_VSHUF_RR VS_UNPCKHQDQ 3 => punpckhqdq paddq;
-    SignedBytes: K_VSHUF_RR VS_PACKSSWB 0 => packsswb paddb;
-    UnsignedBytes: K_VSHUF_RR VS_PACKUSWB 0 => packuswb paddb;
-    SignedWords: K_VSHUF_RR VS_PACKSSDW 1 => packssdw paddw;
-    UnsignedWords: K_VSHUF_RR VS_PACKUSDW 1 => packusdw paddw;
     MultiplyWords: K_VINT_RR VI_PMULLW 1 => pmullw paddw;
     MultiplyDwords: K_VINT_RR VI_PMULLD 2 => pmulld paddd;
 
@@ -242,6 +265,10 @@ fn accumulate(x: &mut u128, inc: u128, size: u8, n: u32, f: impl Fn(u128, u128) 
 
 #[derive(Clone, Copy)]
 enum Horizontal {
+    SignedBytes,
+    UnsignedBytes,
+    SignedWords,
+    UnsignedWords,
     Words,
     Bytes,
     Distance,
@@ -277,7 +304,52 @@ impl Horizontal {
                     vreinterpretq_u64_u8(d),
                 )),
             };
+            // The invariant half is narrowed once. Each varying input
+            // saturates independently before the modular addition.
+            macro_rules! narrow {
+                ($narrow:ident, $cast:ident, $add:ident, $combine:ident, $ty:ty, $high:expr) => {{
+                    let mut low = core::mem::zeroed();
+                    for _ in 0..n {
+                        low = $add(low, $narrow($cast(a)));
+                        a = advance(a);
+                    }
+                    let high = ($high)($narrow($cast(b)));
+                    transmute::<$ty, u128>($combine(low, high))
+                }};
+            }
             let result = match self {
+                Self::UnsignedBytes => narrow!(
+                    vqmovun_s16,
+                    vreinterpretq_s16_u8,
+                    vadd_u8,
+                    vcombine_u8,
+                    uint8x16_t,
+                    |h| vmul_u8(h, vdup_n_u8(n as u8))
+                ),
+                Self::SignedBytes => narrow!(
+                    vqmovn_s16,
+                    vreinterpretq_s16_u8,
+                    vadd_s8,
+                    vcombine_s8,
+                    int8x16_t,
+                    |h| vmul_s8(h, vdup_n_s8(n as i8))
+                ),
+                Self::UnsignedWords => narrow!(
+                    vqmovun_s32,
+                    vreinterpretq_s32_u8,
+                    vadd_u16,
+                    vcombine_u16,
+                    uint16x8_t,
+                    |h| vmul_n_u16(h, n as u16)
+                ),
+                Self::SignedWords => narrow!(
+                    vqmovn_s32,
+                    vreinterpretq_s32_u8,
+                    vadd_s16,
+                    vcombine_s16,
+                    int16x8_t,
+                    |h| vmul_n_s16(h, n as i16)
+                ),
                 Self::Words => {
                     // Signed products accumulate modulo 2^32, including
                     // the double MIN * MIN case. Pair only at the end.
