@@ -3,7 +3,7 @@
 //! values. All arithmetic wraps at the original guest ALU width.
 
 use super::*;
-use crate::emu::fast::loops::recurrence::{Bits, Transform, INDEX_MASKS};
+use crate::emu::fast::loops::recurrence::{Bits, INDEX_MASKS};
 
 const _: () = assert!(WINDOW == 256);
 const LOG: u32 = WINDOW.trailing_zeros();
@@ -57,21 +57,81 @@ impl Tr<'_> {
                 }
                 self.a.lsl_i(x, T0, T0, LOG - if x { 6 } else { 5 });
             }
-            Bzhi => {
-                self.a.lsl_i(x, T0, arg, LOG);
-                self.a.addsub_rr(x, true, false, T0, T0, arg, 0);
-                for (k, &mask) in INDEX_MASKS.iter().take(if x { 6 } else { 5 }).enumerate() {
-                    self.a
-                        .logic_ri(x, 0, T1, arg, enc_logic_imm(mask, x).unwrap());
-                    self.a.addsub_rr(x, true, false, T0, T0, T1, k as u32);
-                }
-            }
+            Bzhi => unreachable!(), // Variable-length prefix reduction.
             Pdep | Pext => self.sparse_sum(x, c, arg, matches!(p.transform, Pext)),
             MulXor => self.multiply_sum(x, c, arg),
             AndNot { .. } | Bextr | Rorx(_) => self.project_sum(p.transform, x, c, arg),
         }
         self.a
             .addsub_rr(x, p.subtract, false, g(p.dst), g(p.dst), T0, 0);
+    }
+
+    /// Sum the consecutive BZHI indices ending just above c. Only the
+    /// low byte is observable, even for a 64-bit BZHI on a 32-bit count.
+    /// T2 holds the number of steps already charged by reduction_span.
+    pub(super) fn bzhi_span(&mut self, p: &Bits, c: u32) {
+        let x = p.wide;
+        let arg = g(p.arg);
+        let a = &mut self.a;
+        a.ubfx(T1, c, 0, 8); // low endpoint
+        a.addsub_rr(true, false, false, T2, T2, T1, 0);
+        a.ubfx(T3, T2, 0, 8); // high endpoint
+        a.lsr_i(true, T2, T2, LOG); // index wraps, before narrowing to ALU width
+
+        // W(v) weights each set bit by its position, without cross-bit
+        // carries until after the selection. A full period sums to 255*v - W(v).
+        let weight = |a: &mut Asm, dst, src| {
+            a.logic_ri(x, 0, dst, src, enc_logic_imm(INDEX_MASKS[0], x).unwrap());
+            for (k, &mask) in INDEX_MASKS
+                .iter()
+                .take(if x { 6 } else { 5 })
+                .enumerate()
+                .skip(1)
+            {
+                a.logic_ri(x, 0, T6, src, enc_logic_imm(mask, x).unwrap());
+                a.addsub_rr(x, false, false, dst, dst, T6, k as u32);
+            }
+        };
+        weight(a, T4, arg);
+        a.lsl_i(x, T0, arg, LOG);
+        a.addsub_rr(x, true, false, T0, T0, arg, 0);
+        a.addsub_rr(x, true, false, T0, T0, T4, 0);
+        // On a completed countdown the low endpoint is 1. If the high
+        // endpoint covers the word, reuse the full period instead of
+        // computing its position weights a second time. This also works
+        // for a budget split at index zero, since prefix(0) = 0.
+        a.addsub_ri(false, true, true, ZR, T3, if x { 64 } else { 32 }, false);
+        a.ccmp(false, T1, 1, true, 2, HS);
+        let partial = a.bcond(HI);
+        a.madd(x, T0, T0, T2, T0);
+        a.add_imm(x, T3, T3, -255);
+        a.madd(x, T0, T3, arg, T0);
+        a.logic_rr(x, 0, T1, T1, arg, 0, 0);
+        a.addsub_rr(x, true, false, T0, T0, T1, 0);
+        let done = a.b();
+        a.bind(partial);
+        a.mul(x, T0, T0, T2);
+
+        // The prefix through r is r*V(r) - W(V(r)), V(r) = BZHI(arg, r).
+        // V(lo) and V(hi) are nested masks. Their weight difference is
+        // the weight of their XOR with the sign selected by index order.
+        let outside = enc_logic_imm(if x { 0xc0 } else { 0xe0 }, false).unwrap();
+        for (index, dst) in [(T1, T4), (T3, T5)] {
+            a.logic_ri(false, 3, ZR, index, outside);
+            a.movn(x, dst, 0, 0);
+            a.shiftv(x, 8, dst, dst, index);
+            a.csel(x, dst, dst, ZR, EQ);
+            a.bics_rr(x, false, dst, arg, dst);
+        }
+        a.msub(x, T0, T4, T1, T0);
+        a.madd(x, T0, T5, T3, T0);
+        a.logic_rr(x, 2, T4, T4, T5, 0, 0);
+        weight(a, T5, T4);
+        a.addsub_rr(false, true, true, ZR, T1, T3, 0);
+        a.cneg(x, T5, T5, HI);
+        a.addsub_rr(x, true, false, T0, T0, T5, 0);
+        a.bind(done);
+        a.addsub_rr(x, p.subtract, false, g(p.dst), g(p.dst), T0, 0);
     }
 
     fn project_sum(&mut self, op: Transform, x: bool, c: u32, arg: u32) {

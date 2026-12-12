@@ -291,17 +291,21 @@ impl Transform {
                     sum = arg.wrapping_mul(n).wrapping_sub(sum);
                 }
             }
-            Shlx | Shrx | Sarx | Bzhi => {
-                let period = if matches!(self, Bzhi) {
-                    256
-                } else {
-                    u64::from(width)
-                };
+            Bzhi => {
+                // Count the wrap at index 0, including when the last
+                // two partial periods straddle the register boundary.
+                let cycles = (n + (before & 255)) >> 8;
+                sum = bzhi_prefix(arg, 255)
+                    .wrapping_mul(cycles)
+                    .wrapping_add(bzhi_prefix(arg, start & 255))
+                    .wrapping_sub(bzhi_prefix(arg, before & 255));
+            }
+            Shlx | Shrx | Sarx => {
+                let period = u64::from(width);
                 // The sum of all logical right shifts is 2*x - popcount(x).
                 // Sign extension adds two modulo the operand width.
                 let cycle = match self {
                     Shlx => arg.wrapping_neg(),
-                    Bzhi => bzhi_cycle(arg),
                     _ => arg
                         .wrapping_mul(2)
                         .wrapping_sub(u64::from(arg.count_ones()))
@@ -319,8 +323,7 @@ impl Transform {
                         Shrx => arg >> j,
                         Sarx if width == 64 => ((arg as i64) >> j) as u64,
                         Sarx => ((arg as i32) >> j) as u32 as u64,
-                        _ if j >= w => arg,
-                        _ => arg & ((1u64 << j) - 1),
+                        _ => unreachable!(),
                     });
                 }
             }
@@ -347,10 +350,41 @@ pub(in crate::emu) const INDEX_MASKS: [u64; 6] = [
     0xffff_ffff_0000_0000,
 ];
 
-fn bzhi_cycle(arg: u64) -> u64 {
-    let mut result = arg.wrapping_mul(255);
+/// Sum BZHI(arg, j) for 0 <= j <= r. Only bits below r survive,
+/// each for exactly r minus its position in the word.
+fn bzhi_prefix(arg: u64, r: u64) -> u64 {
+    let arg = arg & !u64::MAX.checked_shl(r as u32).unwrap_or(0);
+    let mut result = arg.wrapping_mul(r);
     for (k, mask) in INDEX_MASKS.iter().enumerate() {
         result = result.wrapping_sub((arg & mask) << k);
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bzhi_prefix_differences_match_every_pair_of_low_byte_endpoints() {
+        for width in [32, 64] {
+            let mask = u64::MAX >> (64 - width);
+            for word in [0, 1, u64::MAX, 0x8000_0000_8000_0001, 0x8f51_46ef_94ba_d113] {
+                let arg = word & mask;
+                for start in 0..256u64 {
+                    let mut expected = 0u64;
+                    for n in 1..=513 {
+                        let index = (start.wrapping_sub(n - 1) & 255) as u32;
+                        let term = if index >= u32::from(width) {
+                            arg
+                        } else {
+                            arg & ((1u64 << index) - 1)
+                        };
+                        expected = expected.wrapping_add(term) & mask;
+                        assert_eq!(Transform::Bzhi.sum(start, arg, n, width), expected);
+                    }
+                }
+            }
+        }
+    }
 }

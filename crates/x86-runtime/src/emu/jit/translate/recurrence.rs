@@ -6,7 +6,7 @@ mod moving;
 mod scale;
 
 use super::*;
-use crate::emu::fast::loops::recurrence::{Kind, Plan, Scalar, Sum, WINDOW};
+use crate::emu::fast::loops::recurrence::{Kind, Plan, Scalar, Sum, Transform, WINDOW};
 use crate::emu::jit::xmm::xh;
 
 impl Tr<'_> {
@@ -27,6 +27,12 @@ impl Tr<'_> {
         // Register reductions and periodic shuffles can account for
         // any number of complete groups in constant native work.
         match &plan.kind {
+            Kind::Bits(b) if matches!(b.transform, Transform::Bzhi) => {
+                let skip = self.reduction_span(wide, c);
+                self.bzhi_span(b, c);
+                self.a.bind(skip);
+                return;
+            }
             Kind::Packed(p) => {
                 let skip = self.reduction_span(wide, c);
                 self.packed_span(p.sum);

@@ -1204,3 +1204,68 @@ fn packed_qword_scale_keeps_counts_above_u32() {
     assert_eq!(cpu.xmm[11], expected);
     assert_eq!(cpu.rip, native.ip + bytes.len() as u64);
 }
+
+#[test]
+fn bzhi_spans_cross_each_index_byte_with_partial_budgets() {
+    for data64 in [false, true] {
+        for count64 in [false, true] {
+            let mut native = Native::new(&bit_program(7, data64, count64));
+            let mut cpu = input();
+            for start in 0..256u32 {
+                // The odd multiplier permutes all 256 end indices. Mix
+                // partial periods of both signs and full-period boundaries.
+                let end = (start * 109 + 31) & 255;
+                let n = 256 + (start.wrapping_sub(end) & 255);
+                cpu.gpr[9] = 0xa27f_b910_0000_0400 | u64::from(start);
+                cpu.gpr[3] = 0x8b26_73b4_e4e3_4119u64.rotate_left(start);
+                cpu.gpr[8] = u64::MAX - u64::from(start);
+                assert_eq!(compare(&native.ops, &cpu, n, &mut []), n);
+                let budget = i64::from(n) * native.ops.len() as i64;
+                native.check_partial(&cpu, budget + i64::from(start % 3) - 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn bzhi_counts_whole_cycles_before_truncating_the_sum() {
+    // The count is 64 bits. Narrowing it to the ALU width before
+    // dividing by 256 loses the contribution of 2^24 complete cycles.
+    let bytes = bit_program(7, false, true);
+    let mut native = Native::new(&bytes);
+    let input_word = 0x8201_0407u32;
+    let prefix = |last: u32| {
+        (1..=last).fold(0u32, |sum, j| {
+            let bits = if j >= 32 {
+                input_word
+            } else {
+                input_word & ((1u32 << j) - 1)
+            };
+            sum.wrapping_add(bits)
+        })
+    };
+    for tail in [0, 1, 31, 32, 63, 64, 255] {
+        let mut cpu = input();
+        let count = (1u64 << 32) + u64::from(tail);
+        cpu.rip = native.ip;
+        cpu.gpr[9] = count;
+        cpu.gpr[3] = u64::from(input_word) | 0xabcd_ef01_0000_0000;
+        cpu.gpr[8] = u64::MAX;
+        let budget = count as i64 * native.ops.len() as i64;
+        let (_, used) = unsafe {
+            native.cache.run_code_for_verify(
+                &mut cpu,
+                &mut *native.blocks,
+                None,
+                native.code,
+                budget,
+            )
+        };
+        let sum = prefix(255).wrapping_mul(1 << 24).wrapping_add(prefix(tail));
+        assert_eq!(used, budget);
+        assert_eq!(cpu.gpr[8], u64::from(u32::MAX.wrapping_sub(sum)));
+        assert_eq!(cpu.gpr[14], 1);
+        assert_eq!(cpu.gpr[9], 0);
+        assert_eq!(cpu.rip, native.ip + bytes.len() as u64);
+    }
+}
