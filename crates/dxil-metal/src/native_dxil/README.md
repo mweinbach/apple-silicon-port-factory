@@ -104,6 +104,22 @@ operation or memory access. Split barriers and masked schedules retain
 their original guards. Compare the emitted MSL for this scheduling choice.
 It does not rewrite the SSA or add an instruction rewrite record.
 
+The opt-in `experimental-checked-wave-width` feature sets
+`Passes::checked_wave_width`. It specializes compute
+[WaveGetLaneCount](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/wavegetlanecount)
+to 32 only under the existing device contract. The result includes
+inactive lanes, even in a partially populated group. The compiler folds
+constant integer or Boolean phi inputs only when all incoming edges
+agree. It rechecks the optimized graph before emission.
+
+For every native compute pipeline, reconstruct `ComputeWaveRequirement`
+from the original DXIL. Check the final Metal
+[threadExecutionWidth](https://developer.apple.com/documentation/metal/mtlcomputepipelinestate/threadexecutionwidth)
+even after a cache hit, archive load or respecialization. The optimized
+library may have lost every wave call. A different execution width
+must still fail when the original shader requires 32. Leave the pass
+disabled in any driver that cannot enforce this contract.
+
 The separate `experimental-branch-regions` feature sets
 `Passes::branch_regions` for compute. In a scoped schedule, a forward
 destination with a single incoming arm can run immediately after the
@@ -118,7 +134,28 @@ diamonds, loop exits, switch phis, duplicate edges and convergence.
 For a reducible compute graph that otherwise needs a repeated block
 selector, the feature can also choose this schedule when the whole
 shader is free of wave and quad calls. This includes the side exits.
+A second eligible shape has every wave or quad operation in an acyclic
+prefix before the first loop. The prefix retains the original selectors,
+lane masks and edge copies. Only the independent suffix changes. A lane
+can bypass a loop entirely, so the first loop still checks all incoming
+transfers. Votes inside or after the loop prevent this transformation.
 Irreducible graphs retain the original selector and admission rules.
+
+The prefix fixture compares a ballot, a prefix sum and a divergent loop
+with a CPU reference. It also checks the storage left by lanes that
+exited early. Run the hardware checks with and without Metal validation.
+The second hardware command additionally needs Metal Shader Converter.
+
+```sh
+wave_tests() {
+  cargo test --locked -p dxil-metal --lib --target aarch64-apple-darwin \
+    --features experimental-checked-wave-width,experimental-branch-regions \
+    -- --test-threads=1 "$@"
+}
+wave_tests native_dxil::tests::waves:: native_dxil::tests::convergence:: native_dxil::emit::flow::
+wave_tests --ignored --exact native_dxil::tests::gpu::waves::dispatch_independent_loop_after_wave_prefix
+wave_tests --ignored --exact native_dxil::tests::gpu::waves::dispatch_wave_prefix_against_reference
+```
 
 Build a separate player and cache for each feature set. Rebuilding without
 the feature restores the ordinary emitter. `Passes::NONE` and the DXIL
