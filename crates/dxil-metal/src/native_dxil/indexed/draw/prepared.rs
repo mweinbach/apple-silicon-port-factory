@@ -333,6 +333,34 @@ pub(in crate::native_dxil) fn emit(
             reason: "pass the previously checked texture handle to the short filter".into(),
         });
     }
+    plan.prepared_planes = filters.planes;
+    for (enabled, pass, reason) in [
+        (
+            filters.planes,
+            "prepared_planes",
+            "share the checked sampler's one-tap branch",
+        ),
+        (
+            filters.zeros,
+            "prepared_zeros",
+            "send zero gradients through the original isotropic expression",
+        ),
+        (
+            filters.quarters,
+            "prepared_quarters",
+            "scale a checked two-tap span by one quarter",
+        ),
+    ] {
+        if enabled {
+            changes.push(Optimization {
+                pass,
+                block: 0,
+                instruction: None,
+                value: None,
+                reason: reason.into(),
+            });
+        }
+    }
     plan.prepared_color = filters.color;
     if filters.color != crate::native_dxil::texture::GradientColor::Rgba {
         changes.push(Optimization {
@@ -363,6 +391,7 @@ pub(in crate::native_dxil) fn emit(
     plan.prepared_sizes = false;
     plan.prepared_spans = false;
     plan.prepared_inert = false;
+    plan.prepared_planes = false;
     plan.prepared_color = Default::default();
     plan.prepared_reads.clear();
     plan.page_runs.prepared = None;

@@ -195,13 +195,19 @@ const RESCALE_FOOTPRINT: &str = "  uint pf_limits = uint(smp.meta >> 32);
     return pf_grad_other(t, smp, pf_pos, pf_dx, pf_dy);
   auto fp = pf_rescale(line, size.x);\n";
 
+#[derive(Clone, Copy)]
+pub(super) enum LineInput {
+    Record,
+    Handle { quarters: bool },
+}
+
 // Both callers load the same texture. Keep the full type for the
 // ordinary entry, including its fallback for a different filter.
 pub(super) fn short_apply(
     s: &mut String,
     guards: &super::SampleGuards,
     color: GradientColor,
-    by_value: bool,
+    input: LineInput,
 ) -> &'static str {
     let ty = color.msl();
     if color != GradientColor::Rgba && guards.line_blends {
@@ -209,18 +215,12 @@ pub(super) fn short_apply(
         // Keep all coordinates, eigenvectors and mip math unchanged.
         s.push_str(&include_str!("line_blends.metal").replace("float4", ty));
     }
-    let (name, parameter, texture) = if by_value {
-        (
-            "pf_short_handle",
-            "texture2d<float, access::sample> pf_tex",
-            "pf_tex",
-        )
-    } else {
-        (
+    let (name, parameter) = match input {
+        LineInput::Record => (
             color.apply(),
             "constant PFTexture<texture2d<float, access::sample>>& t",
-            "t.tex",
-        )
+        ),
+        LineInput::Handle { .. } => ("pf_short_handle", "texture2d<float, access::sample> pf_tex"),
     };
     writeln!(
         s,
@@ -230,7 +230,7 @@ pub(super) fn short_apply(
   float lod = fp.lod + bias;"
     )
     .unwrap();
-    sample_pair_body(s, guards, color, texture);
+    sample_pair_body(s, guards, color, input);
     name
 }
 
@@ -238,9 +238,21 @@ fn sample_pair_body(
     s: &mut String,
     guards: &super::SampleGuards,
     color: GradientColor,
-    texture: &str,
+    input: LineInput,
 ) {
     let ty = color.msl();
+    let texture = match input {
+        LineInput::Record => "t.tex",
+        LineInput::Handle { .. } => "pf_tex",
+    };
+    // Halving is exact until underflow. With gradual underflow an
+    // inexact first half rounds to an even subnormal, so its next
+    // half is exact. With flushing both paths then produce signed zero.
+    let delta = if matches!(input, LineInput::Handle { quarters: true }) {
+        "fp.span * 0.25f"
+    } else {
+        "(fp.span / 2.0f) * 0.5f"
+    };
     let suffix = color.suffix();
     // The upper endpoint is a finite nonnegative mip index. Take it
     // first so a NaN LOD selects the last level, including when the
@@ -255,7 +267,7 @@ fn sample_pair_body(
         s,
         "  float base = floor(l);
   auto sample_at = [&](float2 uv, float l) {{ return {texture}.sample(smp.state, uv, level(l), int2(0, 0)){suffix}; }};
-  float2 delta = (fp.span / 2.0f) * 0.5f;
+  float2 delta = {delta};
   bool one = fp.taps == 1u;
   float2 first = select(pf_pos - delta, pf_pos, bool2(one));
   float2 second = pf_pos + delta;
@@ -347,7 +359,7 @@ pub(in crate::native_dxil) fn shared_gradients(
             // Both wrappers have already loaded smp.meta to check the
             // filter mode. Pass its low word as the bias so the helper
             // need not load the same record again.
-            short_apply(s, guards, GradientColor::Rgba, false);
+            short_apply(s, guards, GradientColor::Rgba, LineInput::Record);
         }
         let sample_pair = |s: &mut String| {
             if guards.shared_line_samples {
@@ -356,7 +368,7 @@ pub(in crate::native_dxil) fn shared_gradients(
                 );
             } else {
                 s.push_str("  float lod = fp.lod + as_type<float>(uint(smp.meta));\n");
-                sample_pair_body(s, guards, GradientColor::Rgba, "t.tex");
+                sample_pair_body(s, guards, GradientColor::Rgba, LineInput::Record);
             }
         };
         if guards.footprints.len() < plan.shared_gradients.len() {
@@ -622,6 +634,13 @@ pub(super) fn emit(
                 "      v{id} = {prefix}_planned(t, {sampler}, {spatial}, {dx}, {dy}, pf_line{first});"
             )
             .unwrap();
+        } else if plan.prepared_planes {
+            // The plan adds ctz(width) in [1, 15]. Power 129 always
+            // enters the identical one-tap calculation after the null
+            // guard. It never normalizes a vector or computes an axis.
+            writeln!(output,
+                "      v{id} = pf_ready_planned(t, {sampler}, {spatial}, {dx}, {dy}, PFSquarePlan{{float2(0), 0.0f, 129, 128}});"
+            ).unwrap();
         } else {
             writeln!(
                 output,

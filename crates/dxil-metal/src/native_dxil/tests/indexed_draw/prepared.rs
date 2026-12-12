@@ -69,6 +69,9 @@ fn passes() -> Passes {
         prepared_channels: false,
         prepared_inert: false,
         prepared_handles: false,
+        prepared_planes: false,
+        prepared_zeros: false,
+        prepared_quarters: false,
         ..Passes::default()
     }
 }
@@ -95,6 +98,9 @@ pub(in crate::native_dxil::tests) fn linked() -> (std::sync::Arc<RootSignature>,
         prepared_channels: cfg!(feature = "experimental-prepared-channels"),
         prepared_inert: cfg!(feature = "experimental-prepared-inert"),
         prepared_handles: cfg!(feature = "experimental-prepared-handles"),
+        prepared_planes: cfg!(feature = "experimental-prepared-planes"),
+        prepared_zeros: cfg!(feature = "experimental-prepared-zeros"),
+        prepared_quarters: cfg!(feature = "experimental-prepared-quarters"),
         ..passes()
     };
     let output = translate_with_passes(&request, flags).unwrap();
@@ -106,6 +112,7 @@ const MIXED: &[u8] = include_bytes!("../../fixtures/indexed_draw.mixed_lines.dxi
 mod channels;
 mod cutout;
 mod endpoints;
+mod lines;
 mod loops;
 mod ranges;
 mod regions;

@@ -14,6 +14,9 @@ pub(in crate::native_dxil) struct Filters {
     pub scales: bool,
     pub color: GradientColor,
     pub handles: bool,
+    pub planes: bool,
+    pub zeros: bool,
+    pub quarters: bool,
     pub endpoints: bool,
     pub shared_isotropic: bool,
     pub single_lines: BTreeSet<Id>,
@@ -147,8 +150,12 @@ impl SampleGuards {
             && !self.footprints.is_empty();
         let mut helpers = String::new();
         let scales = passes.prepared_scales && squares;
+        let planes = passes.prepared_planes && shared_isotropic && scales;
+        let zeros = passes.prepared_zeros && scales;
         if squares {
-            helpers.push_str(if scales {
+            helpers.push_str(if zeros {
+                include_str!(concat!(env!("OUT_DIR"), "/square_scaled_zero.metal"))
+            } else if scales {
                 include_str!(concat!(env!("OUT_DIR"), "/square_scaled.metal"))
             } else {
                 include_str!(concat!(env!("OUT_DIR"), "/square.metal"))
@@ -159,8 +166,15 @@ impl SampleGuards {
         // uses the same sampler table entry after the texture was accepted.
         let handles = passes.prepared_handles
             && (shared_isotropic || !self.footprints.is_empty() || !single_lines.is_empty());
+        let quarters = handles && passes.prepared_quarters;
         let apply = if handles || color != GradientColor::Rgba {
-            super::super::lod::short_apply(&mut helpers, self, color, handles)
+            use super::super::lod::LineInput;
+            let input = if handles {
+                LineInput::Handle { quarters }
+            } else {
+                LineInput::Record
+            };
+            super::super::lod::short_apply(&mut helpers, self, color, input)
         } else {
             color.apply()
         };
@@ -189,37 +203,38 @@ impl SampleGuards {
             });
             helpers.push_str(&filtered);
         }
-        super::color_header(
-            &mut helpers,
-            "pf_ready_grad_plane",
-            self.gradient_table,
-            params,
-            if shared_isotropic {
-                color
-            } else {
-                GradientColor::Rgba
-            },
-        );
-        helpers.push_str("  float last = float(t.tex.get_num_mip_levels() - 1u);\n");
-        // Every live view passed the same square check, including the
-        // one-tap samplers that have no shared two-tap footprint.
-        helpers.push_str(if scales {
-            "  float2 size = float2(float(t.tex.get_width()));\n"
-        } else {
-            "  float2 size = float2(t.tex.get_width(), t.tex.get_height());\n"
-        });
-        if shared_isotropic {
-            // Exactly one tap. pf_short_apply selects the unchanged
-            // position, including signed zeros, and skips both second
-            // taps. Bias is added after the longer squared length's log.
+        if !planes {
+            super::color_header(
+                &mut helpers,
+                "pf_ready_grad_plane",
+                self.gradient_table,
+                params,
+                if shared_isotropic {
+                    color
+                } else {
+                    GradientColor::Rgba
+                },
+            );
+            helpers.push_str("  float last = float(t.tex.get_num_mip_levels() - 1u);\n");
+            // Every live view passed the same square check, including the
+            // one-tap samplers that have no shared two-tap footprint.
             helpers.push_str(if scales {
+                "  float2 size = float2(float(t.tex.get_width()));\n"
+            } else {
+                "  float2 size = float2(t.tex.get_width(), t.tex.get_height());\n"
+            });
+            if shared_isotropic {
+                // Exactly one tap. pf_short_apply selects the unchanged
+                // position, including signed zeros, and skips both second
+                // taps. Bias is added after the longer squared length's log.
+                helpers.push_str(if scales {
                 "  PFFootprint fp = {pf_line_lod(pf_dx * size, pf_dy * size), float2(0), 1u};\n"
             } else {
                 "  PFFootprint fp = {pf_isotropic_lod(pf_dx * size, pf_dy * size), float2(0), 1u};\n"
             });
-            helpers.push_str(&filtered);
-        } else {
-            helpers.push_str(
+                helpers.push_str(&filtered);
+            } else {
+                helpers.push_str(
                 "  float lod = pf_isotropic_lod(pf_dx * size, pf_dy * size) + as_type<float>(uint(smp.meta));
   float l = min(last, pf_max(0.0f, pf_min(last, lod)));
   float base = floor(l);
@@ -227,11 +242,12 @@ impl SampleGuards {
   float4 a = at(base);
   if (l == base) return a;\n",
             );
-            helpers.push_str(if self.line_blends {
-                "  return pf_between(a, at(base + 1.0f), l - base);\n}\n"
-            } else {
-                "  return pf_weighted(a, at(base + 1.0f), l - base);\n}\n"
-            });
+                helpers.push_str(if self.line_blends {
+                    "  return pf_between(a, at(base + 1.0f), l - base);\n}\n"
+                } else {
+                    "  return pf_weighted(a, at(base + 1.0f), l - base);\n}\n"
+                });
+            }
         }
         super::color_header(
             &mut helpers,
@@ -280,6 +296,9 @@ impl SampleGuards {
             scales,
             color,
             handles,
+            planes,
+            zeros,
+            quarters,
             endpoints,
             shared_isotropic,
             single_lines,

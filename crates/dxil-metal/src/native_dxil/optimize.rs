@@ -176,6 +176,12 @@ pub struct Passes {
     pub prepared_inert: bool,
     /// Pass the checked texture handle directly into the short filter.
     pub prepared_handles: bool,
+    /// Share the one-tap case with a verified square plan.
+    pub prepared_planes: bool,
+    /// Use the checked isotropic fallback for a vanishing gradient.
+    pub prepared_zeros: bool,
+    /// Scale two-tap offsets by one quarter in the checked filter.
+    pub prepared_quarters: bool,
     /// Share directory masks across aligned texture selections in one lane.
     pub share_pages: bool,
     /// Compute the aligned rank prefix once and address page bits by literal suffix.
@@ -321,6 +327,9 @@ impl Passes {
         prepared_channels: false,
         prepared_inert: false,
         prepared_handles: false,
+        prepared_planes: false,
+        prepared_zeros: false,
+        prepared_quarters: false,
         share_pages: false,
         page_prefixes: false,
         group_page_slots: false,
@@ -438,6 +447,9 @@ impl Default for Passes {
             prepared_channels: cfg!(feature = "experimental-prepared-channels"),
             prepared_inert: cfg!(feature = "experimental-prepared-inert"),
             prepared_handles: cfg!(feature = "experimental-prepared-handles"),
+            prepared_planes: cfg!(feature = "experimental-prepared-planes"),
+            prepared_zeros: cfg!(feature = "experimental-prepared-zeros"),
+            prepared_quarters: cfg!(feature = "experimental-prepared-quarters"),
             share_pages: cfg!(feature = "experimental-shared-pages"),
             page_prefixes: cfg!(feature = "experimental-page-prefixes"),
             group_page_slots: cfg!(feature = "experimental-page-groups"),

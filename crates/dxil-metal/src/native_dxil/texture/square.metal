@@ -18,12 +18,26 @@ struct PFSquarePlan {
 static __attribute__((noinline)) PFSquarePlan pf_square_plan(float2 dx, float2 dy) {
     float2 x = dx * 2.0f;
     float2 y = dy * 2.0f;
+#if defined(PF_ZERO_LINE)
+    // Classify the already rounded components in unsigned magnitude
+    // order. Zero and every nonfinite magnitude take the one-tap path.
+    // Even if a tiny component vanished on doubling, at width <= 2^15
+    // its texel-space square still rounds to zero. Thus an all-zero
+    // input produces the same log2(0), zero span and single tap.
+    uint4 magnitudes = as_type<uint4>(float4(x, y)) & 0x7fffffffu;
+    uint2 pair = max(magnitudes.xy, magnitudes.zw);
+    uint word = max(pair.x, pair.y);
+    if (word - 1u >= 0x7f7fffffu)
+        return {float2(0), 0.0f, 129, 128};
+    float size = as_type<float>(word);
+#else
     if (!all(isfinite(float4(x, y))))
         return {float2(0), 0.0f, 129, 128};
     float2 largest = max(abs(x), abs(y));
     float size = max(largest.x, largest.y);
     if (size == 0.0f)
         return {float2(0), -INFINITY, 0, 128};
+#endif
     // If dx * 2 has exponent e, dx * width has exponent
     // e + log2(width) - 1. The ordinary normalization adds one.
     // The smallest admitted width (2) also preserves its input
