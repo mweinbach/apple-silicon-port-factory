@@ -111,10 +111,15 @@ class FragmentProfiles(unittest.TestCase):
         handles = [*observed, "experimental-prepared-handles", "experimental-prepared-inert"]
         planes = [*handles, "experimental-prepared-planes", "experimental-prepared-zeros",
                   "experimental-prepared-quarters"]
+        ranks = [*planes, "experimental-prepared-prefixes", "experimental-prepared-priority",
+                 "experimental-prepared-offsets"]
         slim = sorted([*row, "experimental-prepared-channels"])
         filtered = sorted([*slim, "experimental-loop-defaults", "experimental-line-blends"])
         blends = sorted([*row, "experimental-loop-defaults", "experimental-line-blends"])
         for profile, expected in [
+            ("checked-ranks", sorted([*slim, *ranks])),
+            ("checked-rank-blends", sorted([*filtered, *ranks])),
+            ("checked-rank-bounds", sorted([*filtered, *ranks, "experimental-normal-bounds"])),
             ("checked-planes", sorted([*slim, *planes])),
             ("checked-plane-blends", sorted([*filtered, *planes])),
             ("checked-plane-bounds", sorted([*filtered, *planes, "experimental-normal-bounds"])),

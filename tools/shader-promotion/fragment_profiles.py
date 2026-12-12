@@ -57,6 +57,7 @@ _CHANNEL_BLENDS = _CHANNELS + " loop-defaults line-blends"
 _OBSERVED = " observed-extrema positive-roots"
 _HANDLES = _OBSERVED + " prepared-inert prepared-handles"
 _PLANES = _HANDLES + " prepared-planes prepared-zeros prepared-quarters"
+_RANKS = _PLANES + " prepared-prefixes prepared-priority prepared-offsets"
 _MESH_FEATURE = "experimental-prepared-gradients"
 PROFILES = {
     "shared-guards": _GUARDS,
@@ -89,6 +90,9 @@ PROFILES = {
     "checked-channels": _CHANNELS,
     "checked-channel-blends": _CHANNEL_BLENDS,
     "checked-channel-bounds": _CHANNEL_BLENDS + " normal-bounds",
+    "checked-ranks": _CHANNELS + _RANKS,
+    "checked-rank-blends": _CHANNEL_BLENDS + _RANKS,
+    "checked-rank-bounds": _CHANNEL_BLENDS + _RANKS + " normal-bounds",
     "checked-planes": _CHANNELS + _PLANES,
     "checked-plane-blends": _CHANNEL_BLENDS + _PLANES,
     "checked-plane-bounds": _CHANNEL_BLENDS + _PLANES + " normal-bounds",

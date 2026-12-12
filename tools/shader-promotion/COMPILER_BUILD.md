@@ -117,6 +117,9 @@ single mesh runtime feature. These builds still omit `loop-defaults`,
 | `checked-planes` | 80 | `checked-handles` with `prepared-planes`, `prepared-zeros` and `prepared-quarters` |
 | `checked-plane-blends` | 82 | Add `loop-defaults` and `line-blends` |
 | `checked-plane-bounds` | 83 | Add `normal-bounds` |
+| `checked-ranks` | 83 | `checked-planes` with `prepared-prefixes`, `prepared-priority` and `prepared-offsets` |
+| `checked-rank-blends` | 85 | Add `loop-defaults` and `line-blends` |
+| `checked-rank-bounds` | 86 | Add `normal-bounds` |
 | `checked-span-plane-bounds` | 82 | As above, retain all channels |
 
 The two 61-feature profiles test different assumptions. `checked-views`
