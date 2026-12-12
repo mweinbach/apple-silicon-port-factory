@@ -162,7 +162,7 @@ pub(in crate::native_dxil) fn emit(
     }
     let sites = domain.sites;
     let pages = if passes.prepared_pages {
-        super::pages::Sparse::new(domain.base, domain.width)
+        plan.page_runs.sparse(domain.base, domain.width, passes)
     } else {
         None
     };
@@ -288,6 +288,7 @@ pub(in crate::native_dxil) fn emit(
     s.push_str("\nnamespace pf_filtered {\n");
     if let Some(pages) = pages {
         pages.helpers(s);
+        pages.report(changes);
         let members = plan.page_runs.range_rows().count();
         if members != 0 {
             changes.push(Optimization {

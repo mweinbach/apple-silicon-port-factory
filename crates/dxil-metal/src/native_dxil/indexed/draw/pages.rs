@@ -208,6 +208,13 @@ impl PageRuns {
         }
     }
 
+    // Select the same coordinate system for the first lookup, every
+    // later rank, group membership and the consecutive-run anchor.
+    fn prefix(&self) -> Option<u32> {
+        self.prefix_origin
+            .or_else(|| self.prepared.filter(|p| p.prefixes).map(|p| p.base))
+    }
+
     fn select_page(&self, s: &mut String, id: Id, site: Site, v: u32) {
         let first = site.owner;
         if id != first {
@@ -229,7 +236,7 @@ impl PageRuns {
             );
             writeln!(s, "    pf_page{first} = *p;").unwrap();
         }
-        if let Some(origin) = self.prefix_origin {
+        if let Some(origin) = self.prefix() {
             // In a width-aligned interval, relative = anchor + suffix - r.
             // Drop the page bits below anchor, paying their rank just once.
             // Shifting back by r puts each eligible bit at its static suffix.
@@ -259,7 +266,7 @@ impl PageRuns {
     fn rank(&self, s: &mut String, site: Site, v: u32, batch: Option<&str>) {
         let first = site.owner;
         if self.prepared.is_some() {
-            let shift = if self.prefix_origin.is_some() {
+            let shift = if self.prefix().is_some() {
                 format!("{}u", site.reg.suffix)
             } else {
                 format!("((v{v} - pf_texture_base) & 31u)")
@@ -275,7 +282,7 @@ impl PageRuns {
             .unwrap();
             return;
         }
-        if self.prefix_origin.is_some() {
+        if self.prefix().is_some() {
             writeln!(s, "    uint bit = {}u;", 1u32 << site.reg.suffix).unwrap();
         } else {
             writeln!(s, "    uint bit = 1u << ((v{v} - pf_texture_base) & 31u);").unwrap();
@@ -293,7 +300,7 @@ impl PageRuns {
             "    uint slot = pf_page{first}.first + popcount(pf_page{first}.mask & (bit - 1u));"
         )
         .unwrap();
-        if self.prefix_origin.is_some() {
+        if self.prefix().is_some() {
             // The direct record base can exceed 32 bits. Explicit nulls
             // always select record zero, even with a nonzero table offset.
             s.push_str("    ulong pf_index = empty ? 0ul : ulong(slot) + (pf_indirect ? 0ul : pf_record_start);\n");
@@ -317,7 +324,12 @@ impl PageRuns {
                 "    pf_texture_slot = missing == 0u ? pf_records + 3ul * pf_index : pf_records;\n",
             );
         } else {
-            s.push_str("    pf_texture_slot = pf_records + 3ul * pf_index;\n");
+            writeln!(
+                s,
+                "    pf_texture_slot = pf_records + {};",
+                self.record_offset()
+            )
+            .unwrap();
         }
         self.groups.save(s, id);
     }
@@ -366,16 +378,17 @@ impl PageRuns {
                 *base,
                 *remainder,
                 order,
-                self.prefix_origin.is_some(),
+                self.prefix().is_some(),
                 run.is_some(),
             );
             if let Some(group) = run {
-                group.start(s, site.owner, *base, self.prefix_origin.is_some());
+                group.start(s, site.owner, *base, self.prefix().is_some());
             }
             if early {
                 self.assign(s, site, id, v, true);
             }
-            groups::reject(s, *base, order, run, g.rejected_pixel());
+            let priority = self.prepared.is_some_and(|p| p.priority);
+            groups::reject(s, *base, order, run, priority, g.rejected_pixel());
         }
         if !early {
             self.assign(s, site, id, v, false);

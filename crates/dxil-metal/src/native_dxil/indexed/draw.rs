@@ -341,6 +341,7 @@ fn lookup(
         // The preflight unconditionally rejects a non-null record zero.
         // In this live region that slot and every other null must fault.
         // Other lookups still distinguish an absent record from a written null.
+        let offset = plan.page_runs.record_offset();
         let zero = if plan.prepared_inert {
             ""
         } else {
@@ -350,7 +351,7 @@ fn lookup(
             s,
             "    ulong pf_index;
     (void)pf_ready_slot(pf_pages, v{v} - pf_texture_base, fits, pf_index);
-    pf_texture_slot = pf_records + 3ul * pf_index;
+    pf_texture_slot = pf_records + {offset};
     denied = {zero}is_null_texture(reinterpret_cast<constant {ty}*>(pf_texture_slot)->tex);"
         )
         .unwrap();
@@ -392,7 +393,12 @@ fn lookup(
         }
     }
     if sparse {
-        s.push_str("    pf_texture_slot = pf_records + 3ul * pf_index;\n");
+        writeln!(
+            s,
+            "    pf_texture_slot = pf_records + {};",
+            plan.page_runs.record_offset()
+        )
+        .unwrap();
     } else {
         s.push_str("    if (!denied) pf_texture_slot = pf_records + 3ul * pf_index;\n");
     }

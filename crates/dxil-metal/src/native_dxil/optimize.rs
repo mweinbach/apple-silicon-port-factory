@@ -164,6 +164,12 @@ pub struct Passes {
     pub prepared_regions: bool,
     /// Derive consecutive record addresses from one checked live page rank.
     pub prepared_ranges: bool,
+    /// Rebase the rank and membership masks once per shared checked page.
+    pub prepared_prefixes: bool,
+    /// Resolve the monotonic suffix of a failed group with a bit scan.
+    pub prepared_priority: bool,
+    /// Multiply a checked sparse record number by its stride in 32 bits.
+    pub prepared_offsets: bool,
     /// Keep the two precise scale operations and compare the two-tap ratio directly.
     pub prepared_scales: bool,
     /// Use explicit levels for mip endpoints proved by the checked view walk.
@@ -321,6 +327,9 @@ impl Passes {
         prepared_loops: false,
         prepared_regions: false,
         prepared_ranges: false,
+        prepared_prefixes: false,
+        prepared_priority: false,
+        prepared_offsets: false,
         prepared_scales: false,
         prepared_endpoints: false,
         prepared_spans: false,
@@ -441,6 +450,9 @@ impl Default for Passes {
             prepared_loops: cfg!(feature = "experimental-prepared-loops"),
             prepared_regions: cfg!(feature = "experimental-prepared-regions"),
             prepared_ranges: cfg!(feature = "experimental-prepared-ranges"),
+            prepared_prefixes: cfg!(feature = "experimental-prepared-prefixes"),
+            prepared_priority: cfg!(feature = "experimental-prepared-priority"),
+            prepared_offsets: cfg!(feature = "experimental-prepared-offsets"),
             prepared_scales: cfg!(feature = "experimental-prepared-scales"),
             prepared_endpoints: cfg!(feature = "experimental-prepared-endpoints"),
             prepared_spans: cfg!(feature = "experimental-prepared-spans"),

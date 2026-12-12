@@ -114,3 +114,98 @@ fn share_one_rank_only_after_visiting_the_live_range() {
         }
     }
 }
+
+#[test]
+fn checked_ranks_keep_written_nulls_and_each_declaration_interval() {
+    let rs = dual_sampler_layout();
+    let opts = options();
+    let req = CompileRequest::new(RUN, Some(&rs), &opts);
+    let p = Passes {
+        prepared_pages: true,
+        share_texture_base: true,
+        predicated_pages: true,
+        share_pages: true,
+        page_prefixes: false,
+        group_page_slots: true,
+        reuse_texture_slots: true,
+        fragment_tail: true,
+        ..passes()
+    };
+    let enable = |v| Passes {
+        prepared_prefixes: true,
+        prepared_priority: true,
+        prepared_offsets: true,
+        ..v
+    };
+    for off in [
+        Passes {
+            prepared_pages: false,
+            ..p
+        },
+        Passes {
+            prepared_gradients: false,
+            ..p
+        },
+    ] {
+        assert_eq!(
+            translate_with_passes(&req, off).unwrap(),
+            translate_with_passes(&req, enable(off)).unwrap()
+        );
+    }
+    for prepared_ranges in [false, true] {
+        for page_prefixes in [false, true] {
+            let flags = Passes {
+                prepared_ranges,
+                page_prefixes,
+                ..p
+            };
+            let old = translate_with_passes(&req, flags).unwrap();
+            let new = translate_with_passes(&req, enable(flags)).unwrap();
+            let split = "namespace pf_filtered {";
+            let (before, plain) = old.msl.split_once(split).unwrap();
+            let (after, checked) = new.msl.split_once(split).unwrap();
+            assert_eq!(before, after);
+            assert_eq!(new.access, old.access);
+            assert_eq!(new.reflection, old.reflection);
+            assert_eq!(new.fragment_gradients, old.fragment_gradients);
+            let applied = |name| new.optimizations.iter().filter(|o| o.pass == name).count();
+            assert_eq!(applied("prepared_priority"), usize::from(!prepared_ranges));
+            assert_eq!(applied("prepared_prefixes"), usize::from(!page_prefixes));
+            assert_eq!(applied("prepared_offsets"), 1);
+            assert_eq!(checked.matches("uint offset = anchor & 31u;").count(), 1);
+            assert_eq!(checked.matches(".mask >> offset) << 0u;").count(), 1);
+            assert_eq!(checked.matches(".nulls >> offset) << 0u;").count(), 1);
+            assert_eq!(plain.matches("pf_records + 3ul * pf_index;").count(), 6);
+            assert_eq!(
+                checked
+                    .matches("pf_records + ulong(3u * uint(pf_index));")
+                    .count(),
+                6
+            );
+            assert!(!checked.contains("pf_records + 3ul * pf_index;"));
+            for token in [
+                "bool fits = ",
+                "pf_ready_record(",
+                "if (missing != 0u)",
+                "pf_indexed_fault(",
+                "is_null_texture(",
+                "discard_fragment();",
+            ] {
+                assert!(plain.contains(token), "{token}");
+                assert_eq!(
+                    plain.matches(token).count(),
+                    checked.matches(token).count(),
+                    "{token}"
+                );
+            }
+            if prepared_ranges {
+                assert!(checked.contains("uint key = (missing >> 1u) & 31u;"));
+                assert!(checked.contains(".mask & ~pf_page"));
+            } else {
+                assert!(checked.contains(".mask | pf_page"));
+                assert!(checked.contains("uint suffix = 31u - clz(missing);"));
+                assert_eq!(checked.matches("suffix = select(suffix,").count(), 3);
+            }
+        }
+    }
+}

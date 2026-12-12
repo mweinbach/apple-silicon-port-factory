@@ -333,17 +333,45 @@ pub(super) fn mask(
     .unwrap();
 }
 
+// Inside the failure branch, missing is nonzero and contains bits
+// only from order. For the longest monotonic tail its first missing
+// member is the low or high set bit. Any earlier missing request must
+// override that tentative result, in reverse instruction order.
+fn ordered_tail(order: &[u32]) -> (&[u32], bool) {
+    debug_assert!(order.len() >= 2);
+    let mut first = order.len() - 2;
+    let ascending = order[first] < order[first + 1];
+    while first > 0 && (order[first - 1] < order[first]) == ascending {
+        first -= 1;
+    }
+    (&order[..first], ascending)
+}
+
 pub(super) fn reject(
     s: &mut String,
     base: Id,
     order: &[u32],
     run: Option<ranges::Member>,
+    priority: bool,
     reject: &str,
 ) {
     s.push_str("    if (missing != 0u) {\n");
     if !run.is_some_and(|r| ranges::fault_suffix(s, order, r.low)) {
-        s.push_str("      uint suffix = 0u;\n");
-        for &k in order.iter().rev() {
+        let (prefix, seed) = if priority && run.is_none() {
+            let (prefix, ascending) = ordered_tail(order);
+            (
+                prefix,
+                if ascending {
+                    "ctz(missing)"
+                } else {
+                    "31u - clz(missing)"
+                },
+            )
+        } else {
+            (order, "0u")
+        };
+        writeln!(s, "      uint suffix = {seed};").unwrap();
+        for &k in prefix.iter().rev() {
             writeln!(
                 s,
                 "      suffix = select(suffix, {k}u, (missing & {}u) != 0u);",
@@ -363,6 +391,46 @@ pub(super) fn reject(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_fault_uses_request_order_even_when_the_tail_has_gaps() {
+        fn check(order: &mut [u32], start: usize) {
+            if start < order.len() {
+                for j in start..order.len() {
+                    order.swap(start, j);
+                    check(order, start + 1);
+                    order.swap(start, j);
+                }
+                return;
+            }
+            let (prefix, ascending) = ordered_tail(order);
+            for subset in 1..1u32 << order.len() {
+                let mut mask = 0u32;
+                for (i, &k) in order.iter().enumerate() {
+                    mask |= ((subset >> i) & 1) << k;
+                }
+                let mut suffix = if ascending {
+                    mask.trailing_zeros()
+                } else {
+                    31 - mask.leading_zeros()
+                };
+                for &k in prefix.iter().rev() {
+                    if mask & (1u32 << k) != 0 {
+                        suffix = k;
+                    }
+                }
+                assert_eq!(suffix, order[subset.trailing_zeros() as usize]);
+            }
+        }
+        // Every permutation and nonempty missing subset, including
+        // the sign bit, the all-missing failure and out-of-order gaps.
+        for n in 2..=MAX_SLOTS {
+            let mut request = [31, 0, 17, 3, 4, 29, 15, 8];
+            check(&mut request[..n], 0);
+        }
+        assert_eq!(ordered_tail(&[3, 0, 4]), (&[3][..], true));
+        assert_eq!(ordered_tail(&[1, 4, 3, 0]), (&[1][..], false));
+    }
 
     #[test]
     fn restore_at_join_requires_the_same_check_on_every_edge() {
