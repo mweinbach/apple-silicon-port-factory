@@ -19,10 +19,10 @@ bad command, invalid readback or differing result fails the run.
 
 Each run visits all 2³² binary32 encodings. Every invocation handles
 128 consecutive inputs. Each SIMD group returns its first word, count
-and checksum, eight raw results for its first input and seven vectors of
+and checksum, eight raw results for its first input and eleven vectors of
 counters. The CPU verifies these checks, both guard rows and complete
 interval coverage. The kernel compares every word, using integer operations
-for the reference. On a 32-lane GPU the shared buffer is 180,576 bytes.
+for the reference. On a 32-lane GPU the shared buffer is 229,824 bytes.
 Only one command is in flight. Run once with Metal validation disabled
 and once with it enabled. The script requires agreement between runs.
 
@@ -38,6 +38,12 @@ and once with it enabled. The script requires agreement between runs.
   inputs. Outside that interval the expected result is zero or one.
   NaNs yield one after the subtraction. A standalone clamp result alone
   cannot certify the expression after the compiler combines its operations.
+* The [DXIL fractional part](https://github.com/microsoft/DirectXShaderCompiler/blob/main/docs/DXIL.rst#frc)
+  of a finite value must lie in [0, 1). Compare its bits against an
+  integer reference and check the upper comparison in both operand
+  orders. Infinite and NaN inputs must take the unordered path. The
+  negative control subtracts the floor directly. On 847,249,409
+  negative normal inputs that subtraction rounds to exactly one.
 * The mip test varies the upper bound across zero, positive integer
   levels and the largest supported 2D extent. Its lower operation has
   the variable on the **left**. The unsigned result and the exact bits

@@ -44,6 +44,7 @@ grep -q '^define void @check_words(' probe.ll
 grep -q 'call .*@air.fmax.f32(' probe.ll
 grep -q 'call .*@air.fmin.f32(' probe.ll
 grep -q 'call .*@air.sqrt.f32(' probe.ll
+grep -q 'call .*@air.fract.f32(' probe.ll
 grep -q 'call .*ordered_extrema' probe.ll
 grep -q 'call .*native_extrema' probe.ll
 grep -q 'call .*@air.simd_sum' probe.ll

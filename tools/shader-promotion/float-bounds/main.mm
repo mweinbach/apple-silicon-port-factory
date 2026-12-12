@@ -17,9 +17,9 @@ static void require(bool good, const char *message, NSError *error = nil) {
 
 struct Row {
     uint32_t origin[4], stats[4], clamps[4], limits[4], sample[4], composed[4], observed[4], slopes[4];
-    uint32_t casts[4], converted[4], levels[4], rootChecks[4], extrema[4];
+    uint32_t casts[4], converted[4], levels[4], rootChecks[4], extrema[4], fractions[4];
 };
-static_assert(sizeof(Row) == 208);
+static_assert(sizeof(Row) == 224);
 
 static uint32_t positive(uint32_t word) {
     return word < 0x00800000u || word > 0x7f800000u ? 0u : word;
@@ -59,7 +59,7 @@ int main(int argc, char **argv) {
         uint64_t total = 0, stats[4] = {}, clamps[4] = {}, limits[4] = {}, samples = 0;
         uint64_t composed[4] = {}, observed[4] = {}, slopes[4] = {};
         uint64_t casts[4] = {}, conversions[4] = {}, levels[4] = {};
-        uint64_t rootChecks[4] = {}, extrema[4] = {};
+        uint64_t rootChecks[4] = {}, extrema[4] = {}, fractions[4] = {};
         uint32_t firstFailure = 0;
         bool good = true;
         for (uint64_t base = 0; base < End; base += Batch) {
@@ -94,6 +94,7 @@ int main(int argc, char **argv) {
                     for (unsigned k = 0; k < 4; ++k) {
                         rootChecks[k] += r.rootChecks[k];
                         extrema[k] += r.extrema[k];
+                        fractions[k] += r.fractions[k];
                         casts[k] += r.casts[k];
                         levels[k] += r.levels[k];
                         conversions[k] += integer != r.converted[k];
@@ -105,7 +106,7 @@ int main(int argc, char **argv) {
                         slopes[k] += r.slopes[k];
                         samples += r.sample[k] != (k < 3 ? std::min(0x3f800000u, p) : p);
                         if (good && (r.clamps[k] || r.limits[k] || (k < 3 && r.composed[k]) ||
-                                     (k < 3 && r.observed[k]) || (k < 2 && r.slopes[k]) ||
+                                     (k < 3 && r.observed[k]) || (k < 2 && (r.slopes[k] || r.fractions[k])) ||
                                      (k < 3 && (r.rootChecks[k] || r.extrema[k])) ||
                                      (k < 3 && (r.casts[k] || r.levels[k])) || conversions[k] ||
                                      samples || r.stats[2])) {
@@ -135,6 +136,10 @@ int main(int argc, char **argv) {
         // abs(x) keeps negative normals, negative infinity and NaNs.
         require(rootChecks[3] == (254ull << 23) + 1 + 16777214, "wrong root negative control");
         require(extrema[3] > 0, "missing raw extremum differences");
+        show("fraction_word,upper_test,unordered,uncapped_at_one", fractions);
+        require(fractions[2] == (2ull << 23), "missing nonfinite fractions");
+        // 101 complete negative binades plus the tie at -2^-25.
+        require(fractions[3] == (101ull << 23) + 1, "fraction negative control");
         require(levels[3] == 16777214, "wrong mip clamp negative control");
         show("host_sample_errors_decoder,checked,predicated,capped", conversions);
         // [2^32, +inf] consists of exponents 159..254 plus one infinity.

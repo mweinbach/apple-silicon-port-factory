@@ -95,9 +95,38 @@ static __attribute__((noinline)) uint2 roots(float x) {
     return as_type<uint2>(float2(precise::sqrt(selected), precise::sqrt(floor)));
 }
 
+// DXIL Frc for a finite input with source denormals flushed. Decode
+// the binary point using only integers, independently of Metal fract.
+static uint fraction_word(uint bits) {
+    uint mag = bits & 0x7fffffffu;
+    uint field = mag >> 23u;
+    bool negative = (bits >> 31u) != 0u;
+    if (field == 0u || field >= 150u) return 0u;
+    uint significand = (mag & 0x7fffffu) | 0x800000u;
+    if (field < 126u) {
+        if (!negative) return mag;
+        // 1 - |x| in [0.5, 1). Round the distance from one to the
+        // nearest multiple of 2^-24, breaking ties to even. For |x|
+        // below 2^-24 even a tie at one must stay strictly below it.
+        if (field <= 102u) return 0x3f7fffffu;
+        uint shift = 126u - field;
+        uint offset = (1u << (shift - 1u)) - 1u + ((significand >> shift) & 1u);
+        return 0x3f800000u - ((significand + offset) >> shift);
+    }
+    // Retain the fractional bits. At most 24 bits survive, so both
+    // the fraction and its complement can be normalized exactly.
+    uint shift = 150u - field;
+    uint unit = 1u << shift;
+    uint value = significand & (unit - 1u);
+    if (value == 0u) return 0u;
+    if (negative) value = unit - value;
+    uint top = 31u - clz(value);
+    return ((127u + top - shift) << 23u) | ((value << (23u - top)) & 0x7fffffu);
+}
+
 struct Row {
     uint4 origin, stats, clamps, limits, sample, composed, observed, slopes;
-    uint4 casts, converted, levels, root_checks, extrema;
+    uint4 casts, converted, levels, root_checks, extrema, fractions;
 };
 
 kernel void check_words(constant uint& start [[buffer(0)]],
@@ -111,7 +140,7 @@ kernel void check_words(constant uint& start [[buffer(0)]],
     uint4 observed = 0u, slopes = 0u;
     uint checksum = 0u;
     uint4 casts = 0u, converted = 0u, levels = 0u;
-    uint4 root_checks = 0u, extrema = 0u;
+    uint4 root_checks = 0u, extrema = 0u, fractions = 0u;
 #pragma clang loop unroll(disable)
     for (uint j = 0; j < 128u; ++j) {
         uint bits = first + j;
@@ -213,6 +242,14 @@ kernel void check_words(constant uint& start [[buffer(0)]],
         extrema += uint4(any(extrema_key(old_pair) != extremes), any(extrema_key(new_pair) != extremes),
                          any(consumers(old_pair) != consumers(new_pair)),
                          any(as_type<uint2>(old_pair) != as_type<uint2>(new_pair)));
+        // A comparison with one is constant only on the finite path.
+        bool finite = mag < 0x7f800000u;
+        float f = finite ? fract(x) : as_type<float>(0x7fc00000u);
+        bool negative_normal = (bits >> 31u) && mag >= 0x00800000u && finite;
+        fractions += uint4(finite && as_type<uint>(f) != fraction_word(bits),
+                           (f < 1.0f) != finite || (1.0f > f) != finite,
+                           !finite && isnan(f),
+                           negative_normal && (x - floor(x) == 1.0f));
         checksum += bits;
     }
     uint n = simd_sum(128u), total = simd_sum(checksum);
@@ -226,8 +263,9 @@ kernel void check_words(constant uint& start [[buffer(0)]],
     levels = simd_sum(levels);
     root_checks = simd_sum(root_checks);
     extrema = simd_sum(extrema);
+    fractions = simd_sum(fractions);
     if (lane == 0u) {
         out[tid / width] = {uint4(first, n, total, width), stats, clamps, limits, sample,
-                            composed, observed, slopes, casts, converted, levels, root_checks, extrema};
+                            composed, observed, slopes, casts, converted, levels, root_checks, extrema, fractions};
     }
 }
