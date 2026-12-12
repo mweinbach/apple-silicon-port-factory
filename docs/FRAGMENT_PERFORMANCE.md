@@ -467,6 +467,50 @@ helpers. The cutout has 103 and 24, or 132 and 35 including helpers.
 The M3 Ultra repeated all 101 draw reports in each validation mode and
 the cache-only checks. These measurements establish no timing gain.
 
+### Testing faults once and sharing the square footprint
+
+The prepared loop has a point where the participating lanes meet
+again. A lane with no fault has an unsigned all-ones key. Every fault
+sorts below it, first by iteration and then by instruction. One quad
+minimum can supply both the fault test and the winning key. The [MSL specification](https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf)
+defines these operations over the active lanes. A ballot
+still breaks ties by active lane. The host test enumerates 36,015
+combinations of lane states and nonempty active masks. A smaller key
+in an inactive lane must have no effect.
+
+The checked line filter only needs to know whether to take one tap
+or two. Passing that predicate through the call avoids selecting a tap
+count and comparing it again. When both callers use square footprints,
+the common filter can also perform the width scaling once in its own
+body. This saves a second copy of the calculation in the cutout program.
+A sampler that still needs an isotropic plan keeps a separate path.
+Texture size queries remain after the null check.
+
+These are static counts from the same two input recipes. The entry column
+counts branches in the selected fragment itself. The next three
+columns include all helpers reachable from it.
+
+| Original fragment and change | Entry | Reachable | Selects | Operations |
+|---|---:|---:|---:|---:|
+| First, rank bounds after line blending | 93 | 117 | 32 | 3,085 |
+| First, one minimum | 93 | 117 | 32 | 3,083 |
+| First, pass the tap predicate | 93 | 117 | 31 | 3,081 |
+| Cutout, rank bounds after line blending | 103 | 132 | 35 | 3,267 |
+| Cutout, one minimum | 103 | 132 | 35 | 3,265 |
+| Cutout, share the square calculation | 103 | 129 | 33 | 3,225 |
+
+With rank blends the same changes yield 103 branches and 55 selects
+on the first fragment, 115 and 57 on the cutout. The converter counts
+are 82 and 33, then 89 and 34. Both native profiles have a separate
+per-draw check and an ordinary fallback. The remaining texture, loop
+and fault checks still cost work.
+
+Each change passed the nine M3 Ultra test groups in both validation
+modes, including 101 draw reports per mode. Each separate warm
+cache-only run reopened 69 shaders with zero conversions. A missing
+shader and a missing device pipeline each caused a refusal. These
+checks alone cannot establish a performance gain.
+
 ### Why the next three branches stayed
 
 When the gradient axes have nearly equal lengths, the filter guards a
