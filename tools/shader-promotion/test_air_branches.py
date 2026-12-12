@@ -146,6 +146,45 @@ class Cycles(unittest.TestCase):
 
 @unittest.skipUnless(find_spec("llvmlite"), "optional LLVM bindings unavailable")
 class Branches(unittest.TestCase):
+    def test_integer_operands_keep_width_vector_shape_and_conversion_endpoints(self):
+        data = (HEADER + """
+define i1 @fits(i64 %n, i8 addrspace(1)* %p) {
+start:
+  %missing = icmp eq i8 addrspace(1)* %p, null
+  %small = icmp ult i64 %n, 4096
+  %result = or i1 %missing, %small
+  ret i1 %result
+}
+define i32 @other(i32 %n) {
+start:
+  %dup = add i32 %n, %n
+  ret i32 %dup
+}
+define i1 @entry(i32 %idx, <2 x i16> %v, i8 addrspace(1)* %p) {
+start:
+  %wide = zext i32 %idx to i64
+  %offset = shl nuw i64 %wide, 2
+  %short = trunc i64 %offset to i32
+  %a = call i1 @fits(i64 %wide, i8 addrspace(1)* %p)
+  %b = call i1 @fits(i64 %offset, i8 addrspace(1)* %p)
+  %signed = sext <2 x i16> %v to <2 x i32>
+  %twice = add <2 x i32> %signed, %signed
+  %lt = icmp slt <2 x i32> %twice, %signed
+  %ok = icmp eq i32 %short, 1
+  ret i1 %ok
+}
+""").encode()
+        r = air.inspect(data, "entry")
+        entry = {
+            "zext.i32.i64": 1, "shl.i64": 1, "trunc.i64.i32": 1,
+            "sext.v2i16.v2i32": 1, "add.v2i32": 1, "icmp.v2i32": 1, "icmp.i32": 1,
+        }
+        helper = {"icmp.ptr": 1, "icmp.i64": 1, "or.i1": 1}
+        self.assertEqual(r["entry"]["integer_operations"], entry)
+        self.assertEqual(r["functions"]["fits"]["integer_operations"], helper)
+        self.assertEqual(r["reachable"]["integer_operations"], {**entry, **helper})
+        self.assertEqual(r["module"]["integer_operations"], {**entry, **helper, "add.i32": 1})
+
     def test_repeated_calls_do_not_multiply_definitions(self):
         data = PROGRAM.encode()
         r = air.inspect(data, "entry")

@@ -72,6 +72,38 @@ def predicate(value, definitions):
     return inst.opcode
 
 
+INTEGER_BINARY = frozenset((
+    "add", "sub", "mul", "udiv", "sdiv", "urem", "srem",
+    "shl", "lshr", "ashr", "and", "or", "xor",
+))
+INTEGER_CAST = frozenset(("sext", "zext", "trunc"))
+
+
+def operand_shape(ty):
+    """Preserve vector shape. An integer comparison can also test pointers."""
+    if ty.type_kind.name == "vector":
+        element, = ty.elements
+        return f"v{ty.element_count}{operand_shape(element)}"
+    if ty.type_kind.name == "integer":
+        return f"i{ty.type_width}"
+    if ty.type_kind.name == "pointer":
+        return "ptr"
+    raise ValueError(f"unsupported AIR integer operand type {ty}")
+
+
+def integer_operation(inst):
+    op = inst.opcode
+    if op in INTEGER_BINARY:
+        return f"{op}.{operand_shape(inst.type)}"
+    if op == "icmp" or op in INTEGER_CAST:
+        # The result of icmp is a predicate regardless of the input width.
+        source = operand_shape(next(iter(inst.operands)).type)
+        if op == "icmp":
+            return f"{op}.{source}"
+        return f"{op}.{source}.{operand_shape(inst.type)}"
+    return None
+
+
 def function_counts(function):
     """Count each transfer as printed. Only join detection deduplicates edges."""
     blocks = list(function.blocks)
@@ -84,6 +116,7 @@ def function_counts(function):
     conditions = Counter()
     calls = Counter()
     operations = Counter()
+    integer_ops = Counter()
     tests = Counter()
     select_conditions = Counter()
     select_tests = Counter()
@@ -93,6 +126,9 @@ def function_counts(function):
             raise ValueError("unsupported AIR terminator")
         for inst in group:
             operations[inst.opcode] += 1
+            key = integer_operation(inst)
+            if key is not None:
+                integer_ops[key] += 1
             if inst.opcode == "call":
                 calls[callee(inst)] += 1
         for operand in end.operands:
@@ -140,21 +176,22 @@ def function_counts(function):
     # An SSA condition shared by 18 selects can still be computed only once.
     counts["select_with_branch_predicate"] = sum(n for v, n in select_tests.items() if v in tests)
     fanout = Counter(str(n) for n in select_tests.values())
-    return counts, conditions, calls, operations, select_conditions, fanout
+    return counts, conditions, calls, operations, select_conditions, fanout, integer_ops
 
 
 def summary(rows):
-    totals = [Counter() for _ in range(6)]
+    totals = [Counter() for _ in range(7)]
     for row in rows:
         for dest, values in zip(totals, row, strict=True):
             dest.update(values)
-    counts, conditions, calls, operations, select_conditions, fanout = totals
+    counts, conditions, calls, operations, select_conditions, fanout, integer_ops = totals
     fields = ("br", "conditional_br", "unconditional_br", "switch", "branch_successors",
               "br_on_cycle", "switch_on_cycle", "jumps_to_join", "jumps_to_phi_join",
               "repeated_condition_sites", "select_on_cycle", "select_with_branch_predicate")
     return {
         **{k: counts[k] for k in fields},
         "conditions": dict(conditions), "calls": dict(calls), "operations": dict(operations),
+        "integer_operations": dict(integer_ops),
         "select_conditions": dict(select_conditions), "select_fanout": dict(fanout),
     }
 

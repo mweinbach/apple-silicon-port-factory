@@ -80,6 +80,14 @@ definition once. The function list preserves the original symbols.
 The tool rejects indirect calls and checks the entry and module totals
 against [the independent text counter](README.md#inspect-static-branch-counts).
 
+* `integer_operations` separates arithmetic, bitwise operations, shifts,
+  comparisons and integer conversions by width. For example, `icmp.i64`
+  compares two 64-bit integers, `icmp.ptr` compares pointers and
+  `zext.i32.i64` widens an integer. A vector add such as `add.v4i32`
+  counts once. Loads, address formation with `getelementptr`, casts
+  between pointers and integers, and calls remain in `operations`.
+  A wider type can require different instructions on the GPU. These
+  counts do not predict instruction scheduling or execution time.
 * `conditions` classifies the immediate operand of every conditional
   branch. For example, `icmp.pointer_null` compares a pointer to null.
   An `and` that combines several tests counts once as `and`. A call
