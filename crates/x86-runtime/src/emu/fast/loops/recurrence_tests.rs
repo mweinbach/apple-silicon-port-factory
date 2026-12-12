@@ -749,8 +749,8 @@ fn unrolled_dependencies_execute_every_iteration_and_respect_exact_budgets() {
             cpu.xmm[12] = u128::from(1.0001f64.to_bits());
             cpu.xmm[8] = u128::from((-1.0f64).to_bits());
             for n in [
-                1, 2, 3, 8, 31, 127, 254, 255, 256, 257, 258, 259, 260, 511, 512, 513, 514, 515,
-                791,
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 31, 32, 33, 127, 254, 255, 256, 257, 258, 259, 260,
+                511, 512, 513, 514, 515, 791,
             ] {
                 cpu.gpr[8] = match n % 5 {
                     0 => 0,
@@ -761,9 +761,13 @@ fn unrolled_dependencies_execute_every_iteration_and_respect_exact_budgets() {
                 };
                 cpu.gpr[9] = u64::from(n) | if wide { 0 } else { 0xbeef_ffff_0000_0000 };
                 native.check(&cpu, n);
-                cpu.gpr[9] = 0x8000_1020_0000_1000;
-                for offset in [-1, 0, 1] {
-                    native.check_partial(&cpu, i64::from(n) * native.ops.len() as i64 + offset);
+                // Exercise both a long block and the variable-sized
+                // last group, including the zero-to-MAX wrap case.
+                for counter in [0, 0x8000_1020_0000_1000, u64::from(n + 2)] {
+                    cpu.gpr[9] = counter;
+                    for offset in [-1, 0, 1] {
+                        native.check_partial(&cpu, i64::from(n) * native.ops.len() as i64 + offset);
+                    }
                 }
             }
         });

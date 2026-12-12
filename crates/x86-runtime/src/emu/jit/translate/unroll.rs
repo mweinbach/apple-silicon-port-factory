@@ -2,7 +2,7 @@
 //! Unlike a reduction, every guest operation runs once per iteration.
 
 use super::*;
-use crate::emu::fast::loops::recurrence::{countdown, WINDOW};
+use crate::emu::fast::loops::recurrence::{WINDOW, countdown};
 
 impl Tr<'_> {
     pub(super) fn unroll_register_loop(&mut self, term: Term) {
@@ -94,25 +94,15 @@ impl Tr<'_> {
             ..=32 => 2,
             _ => 1,
         };
-        let extra = WINDOW;
-        let charge = extra * self.budget_len as u32 * 8;
         let c = g(index);
-        // A single branch protects both remaining trips and the full
-        // signed instruction budget (including its three metadata bits).
-        // If budget is short, CCMP clears C so that LS skips the group.
-        self.a.mov_imm(false, T0, charge.into());
-        self.a.mov_imm(false, T1, extra.into());
-        self.a.addsub_rr(true, true, true, ZR, XBUD, T0, 0);
-        self.a.ccmp(wide, c, T1, false, 0, GE);
-        let skip = self.a.bcond(LS);
         if scalar_only && self.unroll_low_lanes(end, wide, c) {
-            self.a.bind(skip);
             return;
         }
+        let skip = self.register_batch(wide, c, copies, copies);
         self.a.addsub_rr(true, true, false, XBUD, XBUD, T0, 0);
         let entry = (self.fs, self.lb, self.xmm_hi32_zero, self.xmm_hi64_zero);
         if !reads_counter {
-            self.a.addsub_ri(wide, true, false, c, c, extra, false);
+            self.a.addsub_rr(wide, true, false, c, c, XA, 0);
         }
         if let Some((_, mask, double)) = invariant {
             self.a.permute_masks(double, g(mask));
@@ -120,7 +110,6 @@ impl Tr<'_> {
         // No allowed operation forms an address, calls a helper, or uses
         // XA. Strict NaN fixups use T0 and v0..v5. Reserve XA for this
         // bounded local loop so even long runs have a small code footprint.
-        self.a.mov_imm(false, XA, u64::from(extra / copies));
         let top = self.a.pos;
         for _ in 0..copies {
             for k in 0..end {
@@ -139,7 +128,7 @@ impl Tr<'_> {
                 self.a.addsub_ri(wide, true, false, c, c, 1, false);
             }
         }
-        self.a.addsub_ri(false, true, true, XA, XA, 1, false);
+        self.a.addsub_ri(false, true, true, XA, XA, copies, false);
         let more = self.a.bcond(NE);
         self.a.patch(more, top);
         // On both paths there is at least one ordinary iteration left.
@@ -151,10 +140,31 @@ impl Tr<'_> {
         self.xa_key = None;
     }
 
+    /// Reserve at least one ordinary trip. XA is the number of extra
+    /// iterations, T0 their exact charge. Check the full-width guest
+    /// count before narrowing and never batch through a zero/wrap entry.
+    /// Neither the budget nor the guest registers change on rejection.
+    fn register_batch(&mut self, wide: bool, c: u32, min: u32, multiple: u32) -> usize {
+        debug_assert!(multiple.is_power_of_two() && min >= multiple && min <= WINDOW);
+        self.a.mov_imm(false, T1, WINDOW.into());
+        self.a.addsub_ri(wide, true, false, XA, c, 1, false);
+        self.a.addsub_ri(wide, true, true, ZR, XA, WINDOW, false);
+        self.a.csel(false, XA, XA, T1, LS);
+        if multiple > 1 {
+            let mask = enc_logic_imm(u64::from(!(multiple - 1)), false).unwrap();
+            self.a.logic_ri(false, 0, XA, XA, mask);
+        }
+        self.a.mov_imm(false, T0, self.budget_len as u64 * 8);
+        self.a.mul(false, T0, T0, XA);
+        self.a.mov_imm(false, T1, min.into());
+        self.a.addsub_rr(true, true, true, ZR, XBUD, T0, 0);
+        self.a.ccmp(wide, c, T1, false, 0, GE);
+        self.a.bcond(LS)
+    }
+
     /// When every operation preserves its own upper lanes and has the
     /// same precision, each changed low lane can live in v0..v7. Keep the
     /// architectural registers pristine until the complete group succeeds.
-    /// The caller has checked both the countdown and the budget in T0.
     fn unroll_low_lanes(&mut self, end: usize, wide: bool, c: u32) -> bool {
         use crate::emu::jit::xmm::xh;
         use fast::*;
@@ -178,7 +188,8 @@ impl Tr<'_> {
                 (modified & ((1 << r) - 1)).count_ones()
             }
         };
-        let mut fallback = Vec::new();
+        const COPIES: u32 = 4;
+        let mut fallback = vec![self.register_batch(wide, c, COPIES, 1)];
         for r in 0..16 {
             // Avoid repeatedly speculating a whole window on sticky NaNs.
             if !self.fast_nan && (inputs | modified) & (1 << r) != 0 {
@@ -189,20 +200,33 @@ impl Tr<'_> {
                 self.a.v_mov(lane(r), xh(r));
             }
         }
-        const COPIES: u32 = 4;
-        self.a.mov_imm(false, T1, u64::from(WINDOW / COPIES));
-        let top = self.a.pos;
-        for _ in 0..COPIES {
+        // Peel at most three trips in order. Keep short remainders
+        // in the same low lanes without re-entering the block prologue.
+        let one_trip = |tr: &mut Self| {
             for op in ops {
                 let d = lane(op.r0);
                 let b = lane(op.r1);
                 match op.x & 63 {
-                    VF_SQRTSS | VF_SQRTSD => self.a.s_fsqrt(double, d, b),
-                    code => self
-                        .a
-                        .s_farith(double, if double { code - 6 } else { code }, d, d, b),
+                    VF_SQRTSS | VF_SQRTSD => tr.a.s_fsqrt(double, d, b),
+                    code => {
+                        tr.a.s_farith(double, if double { code - 6 } else { code }, d, d, b)
+                    }
                 }
             }
+        };
+        for bit in 0..COPIES.trailing_zeros() {
+            let mask = enc_logic_imm(1 << bit, false).unwrap();
+            self.a.logic_ri(false, 3, ZR, XA, mask);
+            let omit = self.a.bcond(EQ);
+            for _ in 0..(1 << bit) {
+                one_trip(self);
+            }
+            self.a.bind(omit);
+        }
+        self.a.lsr_i(false, T1, XA, COPIES.trailing_zeros());
+        let top = self.a.pos;
+        for _ in 0..COPIES {
+            one_trip(self);
         }
         self.a.addsub_ri(false, true, true, T1, T1, 1, false);
         let more = self.a.bcond(NE);
@@ -225,7 +249,7 @@ impl Tr<'_> {
             }
         }
         self.a.addsub_rr(true, true, false, XBUD, XBUD, T0, 0);
-        self.a.addsub_ri(wide, true, false, c, c, WINDOW, false);
+        self.a.addsub_rr(wide, true, false, c, c, XA, 0);
         for branch in fallback {
             self.a.bind(branch);
         }
