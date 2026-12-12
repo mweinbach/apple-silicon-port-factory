@@ -22,8 +22,8 @@ impl Tr<'_> {
         wide: bool,
         end: usize,
     ) -> bool {
-        use fast::*;
         use Reduction::*;
+        use fast::*;
         let Some(p) = PackedSeries::parse(&self.ops[..end], index) else {
             return false;
         };
@@ -67,69 +67,113 @@ impl Tr<'_> {
         let b = xh(op.r1);
         let delta = xh(p.step.r1);
         let step = p.step.x & 63;
-        self.a.v_zero(0);
-        if matches!(reduction, Dot | Distance | Mask) {
-            self.a.v_zero(1);
-        }
-        if matches!(reduction, SaturatingDot) {
-            // Sign-extend even and odd coefficients just once.
-            self.a.v_shl_i(16, 4, b, 8);
-            self.a.v_shr_i(false, 16, 4, 4, 8);
-            self.a.v_shr_i(false, 16, 5, b, 8);
-            let bytes = 0x00ff_00ff_00ff_00ff;
-            self.mov_lit128(6, bytes, bytes);
-        }
-        self.a.mov_imm(false, T1, (WINDOW / GROUP).into());
-        let top = self.a.pos;
-        for i in 0..GROUP {
-            match reduction {
-                Dot | Distance => {
-                    // PMADDWD wraps in dwords. For PSADBW each separate
-                    // word accumulates at most 256 * 255 before widening.
-                    for h in 0..2 {
-                        if matches!(reduction, Dot) {
-                            self.a.v_smull(h != 0, 1, 2, x, b);
-                        } else {
-                            self.a.v_uabdl_b(h != 0, 2, x, b);
-                        }
-                        let lane = if matches!(reduction, Dot) { 2 } else { 1 };
-                        self.a.neon_3same(false, lane, 16, h, h, 2);
-                    }
-                }
-                SaturatingDot => {
-                    self.a.v_and(2, x, 6);
-                    self.a.v_shr_i(true, 16, 3, x, 8);
-                    self.a.neon_3same(false, 1, 19, 2, 2, 4);
-                    self.a.neon_3same(false, 1, 19, 3, 3, 5);
-                    self.a.neon_3same(false, 1, 1, 2, 2, 3); // SQADD before the sum
-                    self.a.neon_3same(false, 1, 16, 0, 0, 2);
-                }
-                Mask => {
-                    // Split the 256 masks across two independent banks.
-                    // No byte counter can reach 256, even if always true.
-                    let eq = opcode == VI_PCMPEQB;
-                    self.a.neon_3same(eq, 0, if eq { 17 } else { 6 }, 2, x, b);
-                    self.a.neon_3same(true, 0, 16, i & 1, i & 1, 2);
-                }
-                Narrow { unsigned } => {
-                    if unsigned {
-                        self.a.v_sqxtun(false, size, 2, x);
-                    } else {
-                        self.a.v_sqxtn(false, size, 2, x);
-                    }
-                    self.a.neon_3same(false, size, 16, 0, 0, 2);
-                }
-                Interleave { .. } | Blend | Multiply => {
-                    self.a.neon_3same(false, size, 16, 0, 0, x);
+        let step_size = u32::from(step & 3);
+        let decrease = step >= VI_PSUBB;
+        let linear = matches!(reduction, Interleave { .. } | Multiply | Blend) && size == step_size;
+        if linear {
+            // Sum a wrapping progression in the same lane ring:
+            // n*x + n*(n-1)/2*d, with n = 256. Do not distribute
+            // over a change in element width, saturation or comparison.
+            let bits = 8 << size;
+            if size == 0 {
+                // A full cycle leaves the input intact. For byte sums
+                // 256*x vanishes and both +32640 and -32640 equal 128.
+                self.a.v_shl_i(bits, 0, delta, 7);
+            } else {
+                self.a.v_shl_i(bits, 1, delta, 8);
+                self.a.neon_3same(true, size, 16, 2, 1, delta);
+                self.a.v_shl_i(bits, 2, 2, 7);
+                self.a.v_shl_i(bits, 0, x, 8);
+                self.a.neon_3same(decrease, size, 16, 0, 0, 2);
+                self.a.neon_3same(decrease, size, 16, x, x, 1);
+            }
+        } else {
+            let split = !matches!(reduction, SaturatingDot);
+            self.a.v_zero(0);
+            if split {
+                // Separate the even and odd input streams. Both advance by
+                // two steps, so the even stream ends at the guest live-out.
+                self.a.neon_3same(decrease, step_size, 16, 7, x, delta);
+                self.a.neon_3same(false, step_size, 16, 5, delta, delta);
+                self.a.v_zero(1);
+                if matches!(reduction, Dot | Distance) {
+                    self.a.v_zero(3);
+                    self.a.v_zero(4);
                 }
             }
-            self.a
-                .neon_3same(step >= VI_PSUBB, u32::from(step & 3), 16, x, x, delta);
-        }
-        self.a.addsub_ri(false, true, true, T1, T1, 1, false);
-        let more = self.a.bcond(NE);
-        self.a.patch(more, top);
+            if matches!(reduction, SaturatingDot) {
+                // Sign-extend even and odd coefficients just once.
+                self.a.v_shl_i(16, 4, b, 8);
+                self.a.v_shr_i(false, 16, 4, 4, 8);
+                self.a.v_shr_i(false, 16, 5, b, 8);
+                let bytes = 0x00ff_00ff_00ff_00ff;
+                self.mov_lit128(6, bytes, bytes);
+            }
+            self.a.mov_imm(false, T1, (WINDOW / GROUP).into());
+            let top = self.a.pos;
+            for i in 0..GROUP {
+                let bank = if split { i & 1 } else { 0 };
+                let x = if bank == 0 { x } else { 7 };
+                match reduction {
+                    Dot | Distance => {
+                        // PMADDWD wraps in dwords. For PSADBW each separate
+                        // word accumulates at most 256 * 255 before widening.
+                        for h in 0..2 {
+                            if matches!(reduction, Dot) {
+                                self.a.v_smull(h != 0, 1, 2, x, b);
+                            } else {
+                                self.a.v_uabdl_b(h != 0, 2, x, b);
+                            }
+                            let lane = if matches!(reduction, Dot) { 2 } else { 1 };
+                            let acc = h + bank * 3;
+                            self.a.neon_3same(false, lane, 16, acc, acc, 2);
+                        }
+                    }
+                    SaturatingDot => {
+                        self.a.v_and(2, x, 6);
+                        self.a.v_shr_i(true, 16, 3, x, 8);
+                        self.a.neon_3same(false, 1, 19, 2, 2, 4);
+                        self.a.neon_3same(false, 1, 19, 3, 3, 5);
+                        self.a.neon_3same(false, 1, 1, 2, 2, 3); // SQADD before the sum
+                        self.a.neon_3same(false, 1, 16, 0, 0, 2);
+                    }
+                    Mask => {
+                        // Split the 256 masks across two independent banks.
+                        // No byte counter can reach 256, even if always true.
+                        let eq = opcode == VI_PCMPEQB;
+                        self.a.neon_3same(eq, 0, if eq { 17 } else { 6 }, 2, x, b);
+                        self.a.neon_3same(true, 0, 16, bank, bank, 2);
+                    }
+                    Narrow { unsigned } => {
+                        if unsigned {
+                            self.a.v_sqxtun(false, size, 2, x);
+                        } else {
+                            self.a.v_sqxtn(false, size, 2, x);
+                        }
+                        self.a.neon_3same(false, size, 16, bank, bank, 2);
+                    }
+                    Interleave { .. } | Blend | Multiply => {
+                        self.a.neon_3same(false, size, 16, bank, bank, x);
+                    }
+                }
+                self.a
+                    .neon_3same(decrease, step_size, 16, x, x, if split { 5 } else { delta });
+            }
+            self.a.addsub_ri(false, true, true, T1, T1, 1, false);
+            let more = self.a.bcond(NE);
+            self.a.patch(more, top);
 
+            match reduction {
+                Dot | Distance => {
+                    let lane = if matches!(reduction, Dot) { 2 } else { 1 };
+                    for h in 0..2 {
+                        self.a.neon_3same(false, lane, 16, h, h, h + 3);
+                    }
+                }
+                Mask | SaturatingDot => {}
+                _ => self.a.neon_3same(false, size, 16, 0, 0, 1),
+            }
+        }
         match reduction {
             Dot => self.a.neon_3same(false, 2, 23, 0, 0, 1), // ADDP
             SaturatingDot => {}

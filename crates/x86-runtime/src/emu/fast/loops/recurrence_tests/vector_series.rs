@@ -215,8 +215,8 @@ fn vector_steps_reject_live_aliases_dependent_masks_and_saturation() {
 #[test]
 fn horizontal_folds_retain_worst_case_overflow_at_chunk_boundaries() {
     for variant in 14..=18 {
-        let ops = decode(&program(variant, 1));
-        assert!(induction(&ops));
+        let mut native = Native::compile(&program(variant, 1));
+        assert!(induction(&native.ops));
         for n in [
             1, 127, 128, 129, 130, 254, 255, 256, 257, 510, 511, 1025, 65535,
         ] {
@@ -232,7 +232,8 @@ fn horizontal_folds_retain_worst_case_overflow_at_chunk_boundaries() {
                 17 => (u128::MAX, u128::MAX),
                 _ => (byte_max, !byte_max),
             };
-            compare(&ops, &cpu, n, &mut []);
+            compare(&native.ops, &cpu, n, &mut []);
+            native.check(&cpu, n);
         }
     }
 }
