@@ -340,6 +340,10 @@ fn reject_packed_backedge_dependencies_and_nonwrapping_sums() {
 }
 
 fn bit_program(variant: usize, data64: bool, count64: bool) -> Vec<u8> {
+    bit_sequence(variant, data64, count64, None)
+}
+
+fn bit_sequence(variant: usize, data64: bool, count64: bool, step: Option<usize>) -> Vec<u8> {
     loop_bytes(count64, |a| {
         macro_rules! program {
             ($tmp:expr, $acc:expr, $cnt:expr, $arg:expr, $prod:expr) => {{
@@ -374,7 +378,26 @@ fn bit_program(variant: usize, data64: bool, count64: bool) -> Vec<u8> {
                 }
             }}
         }
-        if data64 {
+        if let Some(form) = step {
+            macro_rules! series {
+                ($tmp:expr, $acc:expr, $cnt:expr, $arg:expr, $prod:expr, $add:expr) => {{
+                    program!($tmp, $acc, $cnt, $arg, $prod);
+                    match form {
+                        0 => a.add($cnt, $add).unwrap(),
+                        1 => a.sub($cnt, $add).unwrap(),
+                        2 => a.add($cnt, -53).unwrap(),
+                        3 => a.sub($cnt, 31).unwrap(),
+                        4 => a.inc($cnt).unwrap(),
+                        _ => a.dec($cnt).unwrap(),
+                    }
+                }};
+            }
+            if data64 {
+                series!(r14, r8, r10, rbx, r12, r13);
+            } else {
+                series!(r14d, r8d, r10d, ebx, r12d, r13d);
+            }
+        } else if data64 {
             program!(r14, r8, r9, rbx, r12);
         } else {
             program!(r14d, r8d, r9d, ebx, r12d);
@@ -748,6 +771,187 @@ fn unrolled_dependencies_execute_every_iteration_and_respect_exact_budgets() {
     jit::test_set_knobs(jit::TestKnobs::NONE);
 }
 
+fn induction(ops: &[FastOp]) -> bool {
+    matches!(Kernel::compile(ops), Some(Kernel::Induction(_)))
+}
+
+#[test]
+fn independent_series_keep_temporaries_overflow_and_implicit_operands() {
+    let mut seed = 0xb0d0_4971_01c1_7831u64;
+    for variant in 0..16 {
+        for data64 in [false, true] {
+            for form in 0..6 {
+                let count64 = (form + variant) & 1 != 0;
+                let bytes = bit_sequence(variant, data64, count64, Some(form));
+                let mut native = Native::compile(&bytes);
+                assert!(induction(&native.ops), "variant={variant} form={form}");
+                let mut cpu = input();
+                for (i, operand) in [
+                    0,
+                    u64::MAX,
+                    1,
+                    0x4014,
+                    0x0522,
+                    0x2a02,
+                    0x0ff0_0000,
+                    0xaaaa_5555_0f80_2f8d,
+                    0x8000_0000_ffff_0000,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    cpu.gpr[2] = operand;
+                    cpu.gpr[3] = operand;
+                    cpu.gpr[10] = [0, 1, u64::MAX, seed][i % 4];
+                    cpu.gpr[13] = if i == 0 { 0 } else { seed };
+                    let n = [1, 2, 3, 63, 127, 256, 257, 521, 771][i];
+                    cpu.gpr[9] = u64::from(n) | if count64 { 0 } else { 0xaced_u64 << 44 };
+                    for limit in [n.min(2), n.min(90), n + 1] {
+                        assert_eq!(compare(&native.ops, &cpu, limit, &mut []), limit.min(n));
+                    }
+                    native.check(&cpu, n);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn dependent_scalar_arithmetic_keeps_step_order_nan_priority_and_upper_lanes() {
+    for variant in 0..10 {
+        let bytes = loop_bytes(variant & 1 != 0, |a| match variant {
+            0 => {
+                a.vaddss(xmm4, xmm4, xmm9).unwrap();
+                a.addss(xmm9, xmm2).unwrap();
+            }
+            1 => {
+                a.addsd(xmm4, xmm9).unwrap();
+                a.vsubsd(xmm9, xmm9, xmm2).unwrap();
+            }
+            2 => {
+                a.vmulss(xmm4, xmm4, xmm9).unwrap();
+                a.vaddss(xmm4, xmm4, xmm2).unwrap();
+            }
+            3 => {
+                a.divsd(xmm4, xmm9).unwrap();
+                a.subsd(xmm4, xmm2).unwrap();
+            }
+            4 => {
+                a.addss(xmm4, xmm9).unwrap();
+                a.sqrtss(xmm4, xmm4).unwrap();
+                a.vaddss(xmm9, xmm9, xmm2).unwrap();
+            }
+            5 => {
+                a.mulsd(xmm4, xmm9).unwrap();
+                a.sqrtsd(xmm4, xmm4).unwrap();
+                a.subsd(xmm9, xmm2).unwrap();
+            }
+            6 => {
+                a.sqrtss(xmm4, xmm4).unwrap();
+                a.addss(xmm4, xmm2).unwrap();
+            }
+            7 => {
+                a.vsqrtsd(xmm4, xmm4, xmm4).unwrap();
+                a.subsd(xmm4, xmm2).unwrap();
+            }
+            8 => {
+                a.vsubss(xmm4, xmm4, xmm9).unwrap();
+                a.subss(xmm4, xmm2).unwrap();
+            }
+            _ => {
+                a.vdivsd(xmm4, xmm4, xmm9).unwrap();
+                a.addsd(xmm9, xmm2).unwrap();
+            }
+        });
+        let mut native = Native::compile(&bytes);
+        assert!(induction(&native.ops), "variant {variant}");
+        vector_tests::with_upper_state(|mut cpu| {
+            let values: &[u64] = if variant & 1 == 0 {
+                &[
+                    0x3fa00000, 0x3f800009, 0x37000000, 0x80000000, 0, 1, 0x7f800000, 0x7f800054,
+                    0x7fc09876, 0xffc00077, 0xbf800000, 0xff800000,
+                ]
+            } else {
+                &[
+                    0x3ff4000000000000,
+                    0x3ff0000100000000,
+                    0x3ef0000000000000,
+                    1 << 63,
+                    0,
+                    1,
+                    0x7ff0000000000000,
+                    0x7ff0000000000054,
+                    0x7ff8000000009876,
+                    0xfff8000000000077,
+                    0xbff0000000000000,
+                    0xfff0000000000000,
+                ]
+            };
+            for rounding in 0..4 {
+                for denorm in [0, 0x8040] {
+                    cpu.jx.mxcsr = 0x1f80 | (rounding << 13) | denorm;
+                    let _guard = unsafe { GuestFpcrGuard::enter(&raw const cpu.jx.mxcsr) };
+                    for (k, &x) in values.iter().enumerate() {
+                        for (r, bits) in [
+                            (4, x),
+                            (9, values[(k + 1) % values.len()]),
+                            (2, values[(k + 2) % values.len()]),
+                        ] {
+                            let width = if variant & 1 == 0 { 32 } else { 64 };
+                            cpu.xmm[r] = (u128::MAX << width) | u128::from(bits);
+                        }
+                        let n = [773, 521, 257, 256, 258, 13, 514, 257, 513, 1, 2, 777][k];
+                        cpu.gpr[9] = u64::from(n);
+                        compare(&native.ops, &cpu, n.min(67), &mut []);
+                        compare(&native.ops, &cpu, n, &mut []);
+                        native.check(&cpu, n);
+                    }
+                }
+            }
+        });
+    }
+}
+
+#[test]
+fn changing_inputs_reject_cross_dependencies_and_nonregister_sources() {
+    for variant in 0..12 {
+        let bytes = loop_bytes(true, |a| match variant {
+            0..=6 => {
+                a.bextr(r14, r10, if variant == 0 { r9 } else { rbx })
+                    .unwrap();
+                a.add(if variant == 1 { r9 } else { r8 }, r14).unwrap();
+                match variant {
+                    0 | 1 => a.add(r10, r13).unwrap(),
+                    2 => a.add(r10, r8).unwrap(),
+                    3 => a.sub(r10, r14).unwrap(),
+                    4 => a.add(r10, r9).unwrap(),
+                    5 => a.adc(r10, r13).unwrap(),
+                    _ => a.add(r10d, r13d).unwrap(),
+                }
+            }
+            7 => {
+                a.mulx(r8, r9, r10).unwrap();
+                a.xor(r8, r9).unwrap();
+                a.add(r14, r8).unwrap();
+                a.inc(r10).unwrap();
+            }
+            _ => {
+                a.mulss(xmm1, xmm2).unwrap();
+                match variant {
+                    8 => a.addss(xmm2, xmm1).unwrap(),
+                    9 => a.addsd(xmm1, xmm3).unwrap(),
+                    10 => a.vaddss(xmm1, xmm3, xmm4).unwrap(),
+                    _ => a.addss(xmm2, dword_ptr(rax)).unwrap(),
+                }
+            }
+        });
+        assert!(!induction(&decode(&bytes)), "variant {variant}");
+    }
+}
+
 #[test]
 fn multiple_live_feedback_lanes_commit_together_or_take_the_nan_path() {
     jit::test_set_knobs(jit::TestKnobs {
@@ -836,3 +1040,6 @@ fn multiple_live_feedback_lanes_commit_together_or_take_the_nan_path() {
     }
     jit::test_set_knobs(jit::TestKnobs::NONE);
 }
+
+#[path = "recurrence_tests/vector_series.rs"]
+mod vector_series;

@@ -259,6 +259,7 @@ kernels! {
     Chase(stream::Chase) => CHASE("chase");
     Transfer(transfer::Transfer) => TRANSFER("transfer") heap;
     Recurrence(recurrence::Plan) => RECURRENCE("recurrence") heap;
+    Induction(recurrence::Induction) => INDUCTION("induction") heap;
     Registers(registers::Registers) => REGISTERS("registers");
     Probe(indexed::Probe) => PROBE("probe");
     Nodes(nodes::Nodes) => NODES("nodes");
@@ -419,7 +420,11 @@ impl Plans {
         let limit = (budget / len as u32).min(u32::from(u16::MAX));
         // The ARM64 memory kernels use the same acquire/release helpers
         // as FastOp. Respect an explicit request for the plain memory path.
-        if !matches!(slot.kernel, Kernel::Registers(_) | Kernel::Recurrence(_) | Kernel::Advance(_)) && !mem::tso() {
+        if !matches!(
+            slot.kernel,
+            Kernel::Registers(_) | Kernel::Recurrence(_) | Kernel::Induction(_) | Kernel::Advance(_)
+        ) && !mem::tso()
+        {
             return 0;
         }
         let trips = unsafe { slot.kernel.run(cpu, limit) };

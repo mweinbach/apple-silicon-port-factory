@@ -29,7 +29,7 @@ pub(in crate::emu) struct Bits {
     pub arg: u8,
     pub wide: bool,
     pub subtract: bool,
-    expr: Box<[FastOp]>,
+    pub(super) expr: Box<[FastOp]>,
 }
 
 impl Bits {

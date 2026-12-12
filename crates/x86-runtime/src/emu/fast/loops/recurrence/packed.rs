@@ -4,14 +4,14 @@
 use super::*;
 use crate::emu::simd_kernels as sk;
 
-fn xmm(op: &FastOp) -> bool {
+pub(super) fn xmm(op: &FastOp) -> bool {
     matches!(op.kind, K_VSHUF_RR | K_VINT_RR)
         && matches!(op.w & 3, VM_LEG | VM_V128)
         && op.r0 < 16
         && op.r1 < 16
 }
 
-fn lhs(op: &FastOp) -> u8 {
+pub(super) fn lhs(op: &FastOp) -> u8 {
     ((op.imm >> 8) & 15) as u8
 }
 
