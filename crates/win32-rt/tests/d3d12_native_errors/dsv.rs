@@ -30,7 +30,14 @@ pub(super) fn compatible_recipe(root: &Path) -> String {
     format!("{key:032x}")
 }
 
+const FIRST: usize = 34_368;
+
+pub(super) fn indexed_probe() -> String {
+    format!("36,1,{FIRST},0,0")
+}
+
 struct Trace;
+static OBSERVATIONS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static EVENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 impl log::Log for Trace {
@@ -41,7 +48,10 @@ impl log::Log for Trace {
     fn log(&self, record: &log::Record<'_>) {
         if self.enabled(record.metadata()) {
             let row = record.args().to_string();
-            if row.starts_with("recipe trace event=") {
+            if row.starts_with("indexed depth observation ") {
+                eprintln!("{row}");
+                OBSERVATIONS.lock().unwrap().push(row);
+            } else if row.starts_with("recipe trace event=") {
                 eprintln!("{row}");
                 EVENTS.lock().unwrap().push(row);
             }
@@ -52,7 +62,25 @@ impl log::Log for Trace {
 }
 
 // A timeline signal can race the host feedback callback.
-fn check_events(key: &str, accepted: bool) {
+fn check_events(key: &str, pso: u32, view: u32) {
+    let accepted = (pso, view) == (20, 20);
+    let observed = std::mem::take(&mut *OBSERVATIONS.lock().unwrap());
+    assert_eq!(observed.len(), usize::from(depth_trace_enabled()), "{observed:?}");
+    if let Some(row) = observed.first() {
+        for expected in [
+            format!("args=(36, 1, {FIRST}, 0, 0) returned_ok={accepted}"),
+            format!("raw_dsv=[{view}, 3, 0, 0]"),
+            "bound_handle=".into(),
+            "created_handle=".into(),
+            "last_draw_pass=[".into(),
+        ] {
+            assert!(row.contains(&expected), "{row}");
+        }
+        let active = row.split_once("active=[").unwrap().1.split_once("] recording=[").unwrap().0;
+        assert!(active.contains("ps_producer=native-dxil"), "{row}");
+        assert_eq!(active.contains(&format!("recipe={key} ")), pso == 20, "{row}");
+    }
+
     let start = Instant::now();
     while accepted
         && !EVENTS
@@ -252,7 +280,6 @@ fn draw(pipeline_format: u32, view_format: u32, tracing: bool) {
     set(src, view_format);
     call!(d, CopyDescriptorsSimple(1 => u32, dsv => usize, src => usize, heap_kind::DSV => u32) -> ());
     // Twelve full-screen triangles. Exercise a 16-bit index offset above 64 KiB.
-    const FIRST: usize = 34_368;
     let mut indices = vec![0; FIRST / 2];
     indices.extend([1 << 16, 2, 1 | (2 << 16)].repeat(6));
     let ib = d.upload(&indices);
@@ -303,6 +330,10 @@ fn draw(pipeline_format: u32, view_format: u32, tracing: bool) {
     set(src, replacement);
     set(dsv, replacement);
     drop(depths);
+    // Successful no-ops share four arguments with the traced call. Neither
+    // should generate an observation or be counted as a recorded draw.
+    call!(l, DrawIndexedInstanced(36 => u32, 0 => u32, FIRST as u32 => u32, 0 => i32, 0 => u32) -> ());
+    call!(l, DrawIndexedInstanced(0 => u32, 1 => u32, FIRST as u32 => u32, 0 => i32, 0 => u32) -> ());
     call!(l, DrawIndexedInstanced(36 => u32, 1 => u32, FIRST as u32 => u32, 0 => i32, 0 => u32) -> ());
     call!(l, OMSetRenderTargets(0 => u32, null() => *const usize, 0 => i32, null() => *const usize) -> ());
     l.transition(&color, 4, 0x800);
@@ -437,7 +468,7 @@ pub(super) fn run() {
     ] {
         draw(pso, view, key.is_some());
         if let Some(key) = &key {
-            check_events(key, (pso, view) == (20, 20));
+            check_events(key, pso, view);
         }
     }
 }

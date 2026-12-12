@@ -2166,6 +2166,15 @@ pub const KNOBS: &[KnobSpec] = &[
         crates: &["d3d12-metal", "win32-rt"],
     },
     KnobSpec {
+        name: "PORT_D3D12_TRACE_INDEXED",
+        aliases: &[],
+        kind: KnobType::List,
+        default: "",
+        description: "With PORT_D3D12_DSV_TRACE, report the active pipeline and bindings for an exact five-argument DrawIndexedInstanced tuple. Logs include process addresses.",
+        affects_aot_key: false,
+        crates: &["d3d12-metal", "win32-rt"],
+    },
+    KnobSpec {
         name: "PORT_D3D12_TRACE_RECIPES",
         aliases: &[],
         kind: KnobType::List,

@@ -131,6 +131,7 @@ fn exercise(root: &Path, selected: bool) {
         .env("PORT_PSO_MANIFEST", root.join("recipes"))
         .env("PORT_SHADER_MANIFEST", root.join("requests"))
         .env_remove("PORT_D3D12_TRACE_RECIPES")
+        .env_remove("PORT_D3D12_TRACE_INDEXED")
         .env("PORT_D3D12_DSV_TRACE", cs)
         .env_remove("PORT_SHADER_SELECTION")
         .env_remove("AW2_SHADER_FINGERPRINT")
@@ -140,7 +141,8 @@ fn exercise(root: &Path, selected: bool) {
         }
         if backend == "cache-only" {
             if !selected {
-                cmd.env("PORT_D3D12_TRACE_RECIPES", dsv::compatible_recipe(root));
+                cmd.env("PORT_D3D12_TRACE_RECIPES", dsv::compatible_recipe(root))
+                    .env("PORT_D3D12_TRACE_INDEXED", dsv::indexed_probe());
             }
             cmd.env_remove("PORT_SHADER_COMPILER")
                 .env("PORT_SHADER_FINGERPRINT", fs::read_to_string(&namespace).unwrap());

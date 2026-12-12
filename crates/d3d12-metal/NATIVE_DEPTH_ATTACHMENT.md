@@ -60,6 +60,20 @@ from the last 2,048 tracked events. The history includes wildcard aliases
 and other lists in recording order. It establishes neither execution order
 nor resource state at submission.
 
+When a refusal log gives only the five indexed draw arguments, enable
+`PORT_D3D12_DSV_TRACE=1` and set `PORT_D3D12_TRACE_INDEXED` to those
+arguments in order. For example, `12,1,20,-2,0` means 12 indices, one
+instance, first index 20, base vertex −2 and first instance 0. Only the
+base vertex is signed. The values are decimal. Partial filters, wildcards
+and out-of-range values disable this additional diagnostic.
+
+An `indexed depth observation` includes the active pipeline separately
+from the last pass. Look for the recipe, device key, stage producers,
+original depth view, pending actions and transitions. `returned_ok=true`
+also covers skipped and deferred work. A draw with the same arguments
+can use another pipeline or resource. Follow the candidate keys through
+submission and compare the attachments before drawing conclusions.
+
 To follow particular pipelines, set `PORT_D3D12_TRACE_RECIPES` to one or
 more comma-separated 32-digit hexadecimal **portable recipe keys** from
 `records.p2m`. A malformed list disables this trace. Both switches default

@@ -13,6 +13,41 @@ pub fn depth_trace_enabled() -> bool {
     })
 }
 
+// The argument tuple can recur in unrelated draws. The active recipe
+// and recorded bindings identify candidates for a subsequent queue trace.
+pub(super) type IndexedDraw = (u32, u32, u32, i32, u32);
+
+fn parse_indexed(value: &str) -> Option<IndexedDraw> {
+    let mut args = value.split(',').map(str::trim);
+    let draw = (
+        args.next()?.parse().ok()?,
+        args.next()?.parse().ok()?,
+        args.next()?.parse().ok()?,
+        args.next()?.parse().ok()?,
+        args.next()?.parse().ok()?,
+    );
+    args.next().is_none().then_some(draw)
+}
+
+pub(super) fn indexed_filter() -> Option<&'static IndexedDraw> {
+    if !depth_trace_enabled() {
+        return None;
+    }
+    static FILTER: OnceLock<Option<IndexedDraw>> = OnceLock::new();
+    let filter = FILTER.get_or_init(|| {
+        let value = std::env::var("PORT_D3D12_TRACE_INDEXED").ok()?;
+        if value.trim().is_empty() {
+            return None;
+        }
+        let draw = parse_indexed(&value);
+        if draw.is_none() {
+            log::warn!(target: "d3d", "invalid PORT_D3D12_TRACE_INDEXED, expected five decimal DrawIndexedInstanced arguments. Indexed observations disabled");
+        }
+        draw
+    });
+    filter.as_ref()
+}
+
 impl GfxState {
     // Use the captured ICB pipeline when a deferred batch opens its pass.
     pub(super) fn depth_identity(&self, captured: Option<&GraphicsPipeline>) -> String {
@@ -79,6 +114,18 @@ fn attachment(
 }
 
 impl CommandList {
+    #[cold]
+    pub(super) fn note_indexed_draw(&self, args: IndexedDraw, ok: bool) {
+        // A successful return may be a zero-size or deferred draw. The
+        // last pass can belong to a different PSO, particularly on error.
+        log::warn!(
+            target: "d3d",
+            "indexed depth observation args={args:?} returned_ok={ok} active=[{}] recording=[{}]",
+            self.gfx.depth_identity(None),
+            self.depth_diagnostic()
+        );
+    }
+
     // Record the actual descriptor only after creating an encoder. A rejected
     // draw has no new actions. The last encoder can belong to an earlier draw.
     pub(super) fn note_depth_pass(
@@ -166,5 +213,33 @@ impl CommandList {
         let tickets = self.first_uses.recipes.tickets();
         format!("frame={} recorded_tickets={tickets:?} {origin} current_depth_binding={:?} bound_dsv={view:?} rtvs={:?} pending_clears={pending:?} discarded={discarded} last_draw_pass=[{pass}] pass_open={}",
             passtiming::current_submit_frame(), self.gfx.depth_binding(None), self.gfx.rtvs, self.gfx.draw_pass)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_indexed;
+
+    #[test]
+    fn indexed_draw_filter_uses_all_five_typed_arguments() {
+        assert_eq!(
+            parse_indexed(" 4294967295, 1, 0, -2147483648, 3 "),
+            Some((u32::MAX, 1, 0, i32::MIN, 3))
+        );
+        assert_eq!(parse_indexed("0,0,0,0,0"), Some((0, 0, 0, 0, 0)));
+        for invalid in [
+            "",
+            "1,2,3,4",
+            "1,2,3,4,5,",
+            "1,2,3,4,5,6",
+            "1,2,,4,5",
+            "1,2,-3,4,5",
+            "1,2,3,2147483648,5",
+            "1,2,3,-2147483649,5",
+            "1,2,3,4,4294967296",
+            "1,2,3,0x13,5",
+        ] {
+            assert_eq!(parse_indexed(invalid), None, "{invalid}");
+        }
     }
 }

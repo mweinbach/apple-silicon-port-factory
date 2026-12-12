@@ -2187,9 +2187,16 @@ impl CommandList {
         base_vertex: i32,
         first_instance: u32,
     ) -> Result<(), String> {
+        let traced = self.indexed_trace.filter(|&&args| {
+            args == (indices, instances, first_index, base_vertex, first_instance)
+        });
         let result = self.encode_draw_indexed(indices, instances, first_index, base_vertex, first_instance);
         self.gfx_root.draw_image = None;
-        self.finish_copy_draw(result)
+        let result = self.finish_copy_draw(result);
+        if let Some(&args) = traced {
+            self.note_indexed_draw(args, result.is_ok());
+        }
+        result
     }
 
     fn encode_draw_indexed(

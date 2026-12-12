@@ -361,6 +361,8 @@ pub struct CommandList {
     // Opt-in snapshots only. Keep CPU descriptor handles out of the encoding path.
     depth_origin: Option<Box<dyn Fn() -> String + Send>>,
     last_depth_pass: Option<String>,
+    // Immutable across resets. No environment or global lookup on each draw.
+    indexed_trace: Option<&'static depth_trace::IndexedDraw>,
     /// Last shader recorded on this list (for `PORT_DIAG_GPU_NAN` pass attribution; zero overhead when off).
     diag_last_kind: &'static str,
     diag_last_key: u64,
@@ -448,6 +450,7 @@ impl CommandList {
             pt_armed: false,
             depth_origin: None,
             last_depth_pass: None,
+            indexed_trace: depth_trace::indexed_filter(),
             diag_last_kind: "none",
             diag_last_key: 0,
             diag_last_vs_key: 0,
