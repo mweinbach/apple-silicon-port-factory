@@ -1,9 +1,9 @@
-//! Offline v5–v7 `.aot` -> Apple-signed static ARM64 Mach-O relocatable object (`.o`) compiler.
+//! Emit a relocatable ARM64 Mach-O object from an offline `.aot` cache.
 //!
-//! Converts a single- or multi-bank `.aot` translation cache produced by
-//! [`super::aot`] into a standard `arm64` `MH_OBJECT` Mach-O `.o` file that links directly
-//! into an iOS `.ipa`, iOS Simulator binary, or macOS binary's Apple-signed read-only
-//! `__TEXT,__text` segment and executes natively on Apple Silicon with **zero `MAP_JIT` pages**.
+//! Converts a single- or multi-bank translation from [`super::aot`] to an
+//! `arm64` `MH_OBJECT` file. The macOS, iOS and Simulator linkers place its
+//! ARM64 blocks in the executable's `__TEXT,__saot_code` section. The blocks
+//! are covered by the executable's signature and run without `MAP_JIT` pages.
 //!
 //! # Object Layout
 //!
@@ -17,7 +17,7 @@
 //!      via an `x16` GOT veneer (`ARM64_RELOC_GOT_LOAD_PAGE21` / `PAGEOFF12`). Keeping only the
 //!      tiny init thunk in `__TEXT,__text` ensures the host binary's Swift/Rust/C code stays
 //!      packed well within ±128 MiB even when hundreds of MiB of AOT modules are linked in.
-//! 2. `(__TEXT, __saot_code)` (16B aligned, `S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS`):
+//! 2. `(__TEXT, __saot_code)` (128B aligned, `S_REGULAR`):
 //!    - Every stub bank in `img.stub_banks()` receives position-independent stubs from
 //!      [`super::jit::emit_static_stubs_with_veneer`], where `host_xfer` branches locally to an
 //!      ABI-safe `x16` (`XA`) GOT veneer (`adrp x16, @GOTPAGE; ldr x16, [x16, @GOTPAGEOFF]; br x16`)
@@ -80,6 +80,12 @@ const ARM64_RELOC_PAGE21: u32 = 3;
 const ARM64_RELOC_PAGEOFF12: u32 = 4;
 const ARM64_RELOC_GOT_LOAD_PAGE21: u32 = 5;
 const ARM64_RELOC_GOT_LOAD_PAGEOFF12: u32 = 6;
+
+// Give each signed module a stable offset within a 128-byte cache line.
+// Otherwise a change in the host executable can shift every loop and
+// return site even when the guest translation is byte-for-byte identical.
+// Pay for alignment once per module, without inserting NOPs in hot blocks.
+const CODE_ALIGN: usize = 128;
 
 const ARM64_NOP: u32 = 0xD503_201F;
 const ARM64_ADRP_X0: u32 = 0x9000_0000;
@@ -465,18 +471,18 @@ pub fn emit_macho_object_from_aot_bytes(
 
     // 8. Compute segment virtual layout & file offsets.
     //    Header (32) + LC_SEGMENT_64 (72 + 5*80 = 472) + LC_BUILD_VERSION (24)
-    //    + LC_SYMTAB (24) + LC_DYSYMTAB (80) = 632 -> align up to 16 => 640.
+    //    + LC_SYMTAB (24) + LC_DYSYMTAB (80) = 632 -> align up to 128 => 640.
     const HDR_SIZE: usize = 32;
     const SEG_CMD_SIZE: usize = 72 + 5 * 80;
     const BUILD_CMD_SIZE: usize = 24;
     const SYMTAB_CMD_SIZE: usize = 24;
     const DYSYMTAB_CMD_SIZE: usize = 80;
     const SIZEOFCMDS: usize = SEG_CMD_SIZE + BUILD_CMD_SIZE + SYMTAB_CMD_SIZE + DYSYMTAB_CMD_SIZE;
-    let seg_fileoff = align_up(HDR_SIZE + SIZEOFCMDS, 16);
+    let seg_fileoff = align_up(HDR_SIZE + SIZEOFCMDS, CODE_ALIGN);
 
     let s1_addr = 0usize;
     let s1_size = sec1_init_text.len();
-    let s2_addr = align_up(s1_addr + s1_size, 16);
+    let s2_addr = align_up(s1_addr + s1_size, CODE_ALIGN);
     let s2_size = sec2_saot_code.len();
     let s3_addr = align_up(s2_addr + s2_size, 8);
     let s3_size = sec3_const.len();
@@ -749,7 +755,7 @@ pub fn emit_macho_object_from_aot_bytes(
         "__TEXT",
         s2_addr,
         s2_size,
-        4, // 2^4 = 16B
+        CODE_ALIGN.trailing_zeros(),
         s2_reloff,
         s2_relocs.len(),
         S_REGULAR,
@@ -1115,6 +1121,14 @@ mod tests {
             let s2_reloff = rd32(184 + 56) as usize;
             let s2_nreloc = rd32(184 + 60) as usize;
             assert_eq!(s2_size, rep.text_bytes);
+            // section_64.align is the base-two exponent. Check both the
+            // object layout and the alignment ld will give the code atom.
+            assert_eq!(rd32(184 + 52), 7);
+            let s2_addr = rd64(184 + 32) as usize;
+            assert_eq!(s2_addr % 128, 0);
+            assert_eq!(s2_fileoff % 128, 0);
+            assert_eq!(s2_fileoff, s1_fileoff + s2_addr);
+            assert!(s2_addr >= s1_size);
 
             // Read LC_SYMTAB (at 32 + 472 + 24 = 528) to inspect symbol names of relocs.
             assert_eq!(rd32(528), LC_SYMTAB);
@@ -1243,6 +1257,7 @@ struct StaticAotModuleDesc {
 static int g_ok = 0;
 void port_static_aot_register_desc(const struct StaticAotModuleDesc *d) {
     if (d && d->magic == 0x53414F54u && d->version == 5 && d->code_base != 0 &&
+        (d->code_base & 127u) == 0 &&
         d->entries != 0 && d->entry_count > 0 && d->module_name &&
         strcmp(d->module_name, "big_game.exe") == 0) {
         g_ok = 1;
