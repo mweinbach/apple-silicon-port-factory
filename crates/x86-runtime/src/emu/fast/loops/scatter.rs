@@ -429,32 +429,40 @@ impl Extrema {
         let mut p = base as usize;
         let mut last = [0u32; 3];
         macro_rules! update {
-            ($load:ident, $store:ident, $ahead:literal) => {
+            ($load:ident, $store:ident, $ahead:literal, $width:expr) => {
                 for _ in 0..n {
                     let mut key = unsafe { mem::$load(p, 32) } as u32;
-                    for i in 0..self.unroll {
+                    for i in 0..$width {
                         let index = key.wrapping_mul(self.factor) >> self.shift;
                         let dest = table.at(u64::from(index));
                         let old = unsafe { mem::$load(dest, 32) } as u32;
                         let best = (old ^ self.flip).max(key ^ self.flip) ^ self.flip;
                         last = [key, index, best];
                         p += 4;
-                        if $ahead && i + 1 < self.unroll {
+                        if $ahead && i + 1 < $width {
                             key = unsafe { mem::$load(p, 32) } as u32;
                         }
                         unsafe { mem::$store(dest, 32, u64::from(best)) };
-                        if !$ahead && i + 1 < self.unroll {
+                        if !$ahead && i + 1 < $width {
                             key = unsafe { mem::$load(p, 32) } as u32;
                         }
                     }
                 }
             };
         }
-        match (base & 3 == 0 && table.aligned(32), self.pipeline) {
-            (true, true) => update!(load_acq_aligned, store_rel_aligned, true),
-            (true, false) => update!(load_acq_aligned, store_rel_aligned, false),
-            (false, true) => update!(load_acq, store_rel, true),
-            (false, false) => update!(load_acq, store_rel, false),
+        // A two-key pipelined update can keep the next key in a
+        // register instead of branching inside every guest iteration.
+        // Keep its load before the first store, including on collisions.
+        match (
+            base & 3 == 0 && table.aligned(32),
+            self.pipeline,
+            self.unroll,
+        ) {
+            (true, true, 2) => update!(load_acq_aligned, store_rel_aligned, true, 2),
+            (true, true, width) => update!(load_acq_aligned, store_rel_aligned, true, width),
+            (true, false, width) => update!(load_acq_aligned, store_rel_aligned, false, width),
+            (false, true, width) => update!(load_acq, store_rel, true, width),
+            (false, false, width) => update!(load_acq, store_rel, false, width),
         }
         for (&r, x) in self.regs.iter().zip(last) {
             cpu.rset(r, 32, u64::from(x));

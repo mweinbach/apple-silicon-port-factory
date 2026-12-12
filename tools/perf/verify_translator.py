@@ -91,9 +91,9 @@ def replay(runner: Path, guest: Path, folder: Path, mode: int, mask: int, steps:
             log = launch(f"miss-{key}-{value}", "fail", expected=87, **{key: str(value)})
             require("no cache for this build/knobs" in log and "aot-strict: FAIL" in log,
                     f"{folder}: no cache miss and fallback rejection for {key}={value}")
-        # Changing either interpreter-only setting must keep the same
+        # Changing an interpreter-only setting must keep the same
         # verified image usable with fallback disabled.
-        for key, value in (("PORT_INTERP_ARM64", "0"), ("PORT_INTERP_LOOPS", "1")):
+        for key, value in (("PORT_INTERP_ARM64", "0"), ("PORT_INTERP_LOOPS", "1"), ("PORT_INTERP_HW_TSO", "1")):
             log = launch(f"reuse-{key}", "fail", **{key: value})
             require(live_blocks(log) == blocks and "entry point returned 0\n" in log
                     and "PORT_AOT_STRICT=fail" in log,

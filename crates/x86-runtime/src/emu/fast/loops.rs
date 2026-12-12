@@ -29,6 +29,8 @@ mod float;
 mod fold;
 pub(in crate::emu) mod frame;
 mod hash;
+#[cfg(target_os = "macos")]
+mod hw_tso;
 mod indexed;
 mod indirect;
 mod lanes;
@@ -132,6 +134,8 @@ pub(in crate::emu) fn record_interpreted(steps: usize) {
 }
 
 fn report() {
+    #[cfg(target_os = "macos")]
+    hw_tso::report();
     log::info!(
         "emu: loop-profile region_guest_ops={}",
         REGION_OPS.load(Ordering::Relaxed)

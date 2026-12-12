@@ -22,10 +22,14 @@ DEFAULT_ELEMENTS = 1024
 SQLITE_SUITES = ("sqlite", "sqlite-order")
 LIBRARIES = ("zlib", "zstd") + SQLITE_SUITES
 LIBRARY_OPTS = ("O2", "O3", "Os")
-SUITES = ("assembly", "compiled", "scalar", "compact", "avx2", "mixed", "general", "float") + LIBRARIES
+ASSEMBLY_SUITES = ("assembly", "transfers")
+COPY_SUITES = ("copy-sse", "copy-avx2")
+SUITES = ASSEMBLY_SUITES + COPY_SUITES + ("compiled", "scalar", "compact", "avx2", "mixed", "general", "float") + LIBRARIES
 
 
 def c_source(suite: str) -> Path:
+    if suite in COPY_SUITES:
+        return Path(__file__).with_name("loop_copies.c")
     sources = {"mixed": "loop_mixed.c", "general": "loop_general.c",
                "float": "loop_float.c", "zlib": "loop_zlib.c", "zstd": "loop_zstd.c",
                "sqlite": "loop_sqlite.c", "sqlite-order": "loop_sqlite_order.c"}
@@ -35,6 +39,8 @@ def c_source(suite: str) -> Path:
 def cases(suite: str) -> list:
     if suite == "assembly":
         return list(kernels())
+    if suite == "transfers":
+        return list(transfers(DEFAULT_ELEMENTS))
     return re.findall(r"^WORKLOAD\((\w+)\)$", c_source(suite).read_text(), flags=re.MULTILINE)
 
 
@@ -165,10 +171,84 @@ def kernels(elements=DEFAULT_ELEMENTS) -> dict:
     }
 
 
+def transfers(elements):
+    """One x86 load/store pair or one store per element, at the original width."""
+    result = {}
+    for size, move, reg in ((2, "mov", "ax"), (4, "mov", "eax"), (8, "mov", "rax"),
+                            (16, "movdqu", "xmm0"), (32, "vmovdqu", "ymm0")):
+        offsets = [("aligned", 0, 0), ("skew", 1, 3)]
+        if size <= 8:
+            offsets.extend([("src", 1, 0), ("dst", 0, 3)])
+        for label, skew, dst in offsets + [("fill", 1, 3)]:
+            fill = label == "fill"
+            name = f"fill{size * 8}_skew" if fill else f"copy{size * 8}_{label}"
+            # A different skew on each side exercises both granule crossings and
+            # unaligned accesses contained within one granule.
+            setup = f"lea r8, [rip + output + {dst}]\n mov qword ptr [r8], 0\n sub r8, rcx"
+            read = f"{move} {reg}, [rcx + {skew}]"
+            if fill:
+                setup += "\n " + read
+                read = ""
+            loop = f"""
+                {read}
+                {move} [r8 + rcx], {reg}
+                lea rcx, [rcx + {size}]
+                sub r10, 1
+                jne @loop
+            """
+            # Observe the beginning, middle and end of the output. A separate
+            # differential test checks every byte and the live registers.
+            end = size * elements
+            finish = f"""
+                mov rax, [rip + output + {dst}]
+                rol rax, 17
+                xor rax, [rip + output + {dst + end // 2}]
+                rol rax, 23
+                xor rax, [rip + output + {dst + end - 8}]
+            """
+            result[name] = (setup, loop, finish, elements)
+    return result
+
+
 def payload_bytes(elements):
     payload = [1 + (i * 187 + i // 11 + 77) % 255 for i in range(elements * 16)]
     payload[elements - 1] = 0
     return bytes(payload)
+
+
+def copy_control(suite, elements, iterations):
+    """Derive the expected digests from the input bytes without running guest code."""
+    mask = (1 << 64) - 1
+    if suite in COPY_SUITES:
+        data = payload_bytes(elements)
+        results = {}
+        for name, size in (("pixels", 4), ("samples", 2), ("records", 8), ("blocks", 16), ("ordered", 4)):
+            start = 0 if name == "blocks" else 1
+            end = start + size * elements
+            last = int.from_bytes(data[end - 4:end], "little")
+            digest = 0x7f4a7c159e3779b9
+            for j in range(iterations // elements):
+                pos = start + ((digest + j) & (elements - 1))
+                value = (int.from_bytes(data[pos:pos + 4], "little") + last * 0x100000001) & mask
+                digest = ((digest ^ value) * 0xd6e8feb86659fd93) & mask
+            results[name] = digest
+        return results
+    if suite != "transfers":
+        raise ValueError("expected a transfer suite")
+    data = payload_bytes(elements * 2 + 1)
+    results = {}
+    for name in cases(suite):
+        op, bits, mode = re.fullmatch(r"(copy|fill)(\d+)_(\w+)", name).groups()
+        size = int(bits) // 8
+        start = int(mode in ("skew", "src"))
+        end = size * elements
+        output = data[start:start + end] if op == "copy" else data[start:start + size] * elements
+        digest = int.from_bytes(output[:8], "little")
+        for shift, pos in ((17, end // 2), (23, end - 8)):
+            digest = ((digest << shift) | (digest >> (64 - shift))) & mask
+            digest ^= int.from_bytes(output[pos:pos + 8], "little")
+        results[name] = digest
+    return results
 
 
 def float_bytes(elements):
@@ -228,7 +308,8 @@ def body(iterations: int, native: bool, suite: str, elements=DEFAULT_ELEMENTS) -
     if elements not in ELEMENT_COUNTS or iterations <= 0 or iterations % elements:
         raise ValueError("need a whole number of calls with a supported element count")
     code = [".intel_syntax noprefix", ".text"]
-    functions = kernels(elements) if suite == "assembly" else {}
+    functions = {"assembly": kernels, "transfers": transfers}.get(suite)
+    functions = functions(elements) if functions else {}
     for name, (setup, loop, finish, length) in functions.items():
         prefix = f"bench_{name}"
         label = "_" + prefix if native else prefix
@@ -255,15 +336,21 @@ def body(iterations: int, native: bool, suite: str, elements=DEFAULT_ELEMENTS) -
     code.extend([".p2align 4", "leaf:", "lea rax, [rax + 1]", "ret", ".data", ".p2align 6"])
     # Nonzero byte payload for scanning, including high-bit bytes. One zero at
     # the final byte of the first scan. No uninitialized data is consumed.
-    payload = float_bytes(elements) if suite == "float" else payload_bytes(elements)
-    if suite != "assembly":
+    if suite == "transfers":
+        payload = payload_bytes(elements * 2 + 1)
+    else:
+        payload = float_bytes(elements) if suite == "float" else payload_bytes(elements)
+    if suite not in ASSEMBLY_SUITES:
         symbol = "_source" if native else "source"
         code.extend([f".globl {symbol}", f"{symbol}:"])
     else:
         code.append("source:")
     for i in range(0, len(payload), 64):
         code.append(".byte " + ",".join(map(str, payload[i:i + 64])))
-    if suite != "assembly":
+    if suite == "transfers":
+        code.extend([".p2align 6", "output:", f".zero {elements * 32 + 16}"])
+        return "\n".join(code) + "\n"
+    if suite not in ASSEMBLY_SUITES:
         return "\n".join(code) + "\n"
     code.extend(["short_data:", ".fill 15, 1, 0x80", ".byte 0", ".p2align 4",
                  "wide_data:", f".fill {elements - 1}, 2, 0x1254", ".short 0x54",
@@ -371,11 +458,11 @@ def build(root: Path, iterations: int, samples: int, oracle: bool, suite="assemb
     root.mkdir(parents=True, exist_ok=True)
     (root / "loops.S").write_text(windows(iterations, samples, suite, elements), encoding="ascii")
     extra = []
-    if suite != "assembly":
+    if suite not in ASSEMBLY_SUITES:
         (root / "workloads.c").write_bytes(c_source(suite).read_bytes())
         (root / "loop_driver.h").write_bytes(Path(__file__).with_name("loop_driver.h").read_bytes())
         optimization = "-Oz" if suite == "compact" else "-" + (library_opt or "O2")
-        isa = "-mavx2" if suite == "avx2" else "-msse4.2"
+        isa = "-mavx2" if suite in ("avx2", "copy-avx2") else "-msse4.2"
         extra = [optimization, "-fno-stack-protector", isa, f"-DELEMENTS={elements}",
                  f"-DREPEATS={iterations // elements}"]
         if suite == "zstd":
@@ -389,6 +476,8 @@ def build(root: Path, iterations: int, samples: int, oracle: bool, suite="assemb
             extra.extend(["-DSQLITE_THREADSAFE=0", "-DSQLITE_OMIT_LOAD_EXTENSION", "-DSQLITE_TEMP_STORE=3",
                           "-DSQLITE_DEFAULT_MEMSTATUS=0", "-DSQLITE_ENABLE_MEMSYS5",
                           "-I", str(header.parent), str(c)])
+        if suite in COPY_SUITES:
+            extra.extend(["-ffreestanding", "-fno-builtin"])
         if suite == "scalar":
             extra.extend(["-fno-vectorize", "-fno-slp-vectorize", "-fno-unroll-loops"])
         if suite == "float":

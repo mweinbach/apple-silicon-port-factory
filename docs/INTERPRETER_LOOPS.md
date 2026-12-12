@@ -6,7 +6,7 @@ Rust checks the decoded operations and selects a fixed implementation. AArch64 a
 handles a few high-frequency operations such as register dispatch, ordered loads and
 packed stores. The interpreter creates no executable mappings for this work.
 
-[Run the benchmarks](#measure-steady-state-execution) · [Current SQLite timings](#sqlite-dispatch-measurements) · [Earlier timings](#sqlite-versus-warm-jit) · [Branch measurements](#branch-prediction) · [Signed AOT](#signed-aot-on-the-same-sqlite-guest) · [Correctness checks](#verification-beyond-timing) · [Remaining costs](#remaining-costs)
+[Run the benchmarks](#measure-steady-state-execution) · [Hardware TSO](#hardware-tso-on-macos) · [Current SQLite timings](#sqlite-dispatch-measurements) · [Earlier timings](#sqlite-versus-warm-jit) · [Branch measurements](#branch-prediction) · [Signed AOT](#signed-aot-on-the-same-sqlite-guest) · [Correctness checks](#verification-beyond-timing) · [Remaining costs](#remaining-costs)
 
 ## Try it
 
@@ -24,6 +24,7 @@ AW2_JIT=0 PORT_AOT=0 PORT_INTERP_LOOPS=1 PORT_INTERP_LOOP_STATS=1 \
 | Variable | Effect |
 | --- | --- |
 | `PORT_INTERP_LOOPS=1` | Enable loop, multi-block, scalar and vector handlers on the ARM64 interpreter. |
+| `PORT_INTERP_HW_TSO=1` | Request hardware ordering for long transfers and packed transforms in the loop interpreter on an entitled Apple Silicon Mac. |
 | `PORT_INTERP_LOOP_STATS=1` | Log guest instruction counts, scalar transitions and cache replacements on process exit. Leave off for timing. |
 | `PORT_INTERP_ARM64=1` | Enable the older 24 register-only handlers for prefixes the new optimizer does not claim. |
 
@@ -44,6 +45,98 @@ from Rust and `table_links` counts transfers handled within the table.
 For example, a chain that runs four blocks in a single invocation records
 one entry and three links. The links already contribute to `scalar_link`.
 Keep these counters separate from the instruction total.
+
+## Hardware TSO on macOS
+
+Apple Silicon can enforce x86 Total Store Ordering (TSO) in hardware. For native
+ARM64 processes, macOS 26.5 added the per-thread
+[`thread_set_x86_64_compat` call](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/osfmk/mach/mach_traps.h#L377-L378).
+The [kernel checks the entitlement](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/osfmk/arm64/x86_64_compat.h#L35-L45).
+New threads [start with their own ordering state](https://list.winehq.org/hyperkitty/list/wine-devel%40list.winehq.org/message/CKG5CEN2BE5VRXZ7O7NX4YUSBH3247WH/).
+
+For a local development build, use a dedicated macOS app ID with the
+**Cross-architecture Compatibility** capability in Xcode. Sign the ARM64
+`port-runner` as the executable of that app with a matching embedded development
+profile and the `com.apple.developer.cross-architecture-support` entitlement.
+Keep the profile and signing materials local. The executable in the bundle takes
+the same CLI arguments as `port-runner`.
+
+```sh
+signed=/path/to/your-test.app/Contents/MacOS/your-executable
+AW2_JIT=0 PORT_AOT=0 PORT_INTERP_LOOPS=1 PORT_INTERP_HW_TSO=1 \
+  PORT_INTERP_LOOP_STATS=1 "$signed" --pe /path/to/owned.exe
+```
+
+The [thread guard](../crates/x86-runtime/src/emu/fast/loops/hw_tso.rs) defaults
+off. Enable it only when guest threads enter in normal ARM mode and the runtime
+alone controls the mode. The setter has no matching getter. The guard checks
+system support when the query is available and requires a successful enable on
+the executing thread. It fences at both boundaries and switches back before
+dispatch or a host call. A missing API, denied request, nested entry or armed
+verifier fault guard retains software ordering. A denied thread stops retrying.
+Failure to restore normal mode after successful entry aborts the process.
+
+Switching twice cost about 250 ns on an M3 Ultra. The interpreter requires at
+least 1,024 candidate ordering barriers per burst before it tries hardware TSO.
+Each unaligned endpoint counts once per 16-, 32- or 64-bit scalar element.
+A contiguous vector copy counts twice per XMM or YMM pair, excluding its final
+row, which commits the live registers in the ordinary interpreter. Grouped copies
+keep the original sequence of two or four loads followed by their stores, even
+when addresses overlap. A contiguous fill from one invariant register saves
+one barrier per store. It needs 1,024 XMM or YMM stores. YMM fills also require
+a 16-byte-aligned destination. Shorter or irregular fills retain the software
+path.
+
+The same guard covers packed single-precision scaling, clipping and two-input
+multiply-add when the existing fast path proves the scale lanes are normal and
+finite. Scaling and clipping require 512 output vectors. A two-input mix requires
+1,024. The final row still publishes all live registers on the software path.
+The arithmetic, rounding, NaN payload handling and order of aliased accesses
+are identical in both modes. In software, long packed transforms issue cache
+hints 64 vectors ahead, only for rows inside the validated spans. Short bursts,
+aligned scalar copies and reductions keep their software paths. The switch
+leaves guest atomics, explicit fences, JIT and AOT code generation, cache keys
+and iOS ordering unchanged.
+
+Look for `loop-hw-tso` in the exit log. Successful use has positive, equal
+`entered` and `restored` counts, zero `denied_threads` and at least one positive
+`scalar_elements`, `vector_elements` or `mapped_vectors` count. A capability query alone cannot
+establish activation. A workload with no eligible burst can omit this line.
+
+### Compare hardware and software ordering
+
+Create fresh guest executables with Zig and the x86-64 Rosetta control. The
+first two suites compile the [same C loops](../tools/perf/loop_copies.c) with
+different vector targets. The third covers aligned and skewed assembly copies
+and fills. An independent calculation checks the copy and fill digests. The
+fourth measures three pointwise transforms and six reductions.
+
+```sh
+root=$(mktemp -d "${TMPDIR:-/tmp}/interp-tso.XXXXXXXX")
+for suite in copy-sse copy-avx2 transfers float; do
+  iterations=1048576
+  if [ "$suite" = transfers ]; then iterations=524288; fi
+  python3 -B tools/perf/bench_nojit.py --runner "$bin/port-runner" \
+    --suite "$suite" --elements 4096 --iterations "$iterations" --samples 5 --runs 1 --oracle \
+    --out-root "$root/$suite" || exit 1
+done
+python3 -B tools/perf/compare_nojit.py --mode hw-tso --runner "$signed" \
+  --runs 20 --out-root "$root/paired" "$root"/*/run-*
+```
+
+The comparison alternates fresh processes of the same signed binary. Both arms
+disable JIT and AOT and keep software ordering checks enabled. Only the hardware
+request changes. Each timed hardware process must report a completed transfer
+and restoration. Separate audits must agree on guest steps and loop coverage.
+The comparison rejects denied, unavailable and unused hardware runs. Ratios are
+hardware time divided by software time, with equal weight per case.
+
+For the signed tests, build the runtime test executable with
+`cargo test -p x86-runtime --lib --target aarch64-apple-darwin --no-run`.
+Sign that executable in a separate copy of the development bundle and run
+`PORT_INTERP_HW_TSO=1 "$signed_test" transfer_order_tests hw_tso::tests entitled_maps long_maps_keep hashed_extrema_preserve --include-ignored --test-threads=1`.
+These tests cover overlapping buffers, interrupted budgets, register state,
+worker threads, nonlocal fault recovery and concurrent message publication.
 
 ## How a block qualifies
 

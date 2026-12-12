@@ -230,7 +230,6 @@ impl Rows {
     // even one scale lane can be zero, subnormal, infinite or NaN.
     #[inline(never)]
     unsafe fn scale_ps(&self, cpu: &Cpu, transform: Transform) -> bool {
-        use core::arch::aarch64::*;
         let (scale, reverse) = match transform {
             Transform::Binary {
                 op: 2,
@@ -250,10 +249,30 @@ impl Rows {
         if !(0..4).all(|i| matches!((bits >> (i * 32 + 23)) & 255, 1..=254)) {
             return false;
         }
+        #[cfg(target_os = "macos")]
+        if hw_tso::mapped(
+            self.n as usize * usize::from(self.count),
+            self.b.is_some(),
+            move || unsafe { self.scale_rows::<true>(cpu, transform, bits, reverse) },
+        ) {
+            return true;
+        }
+        unsafe { self.scale_rows::<false>(cpu, transform, bits, reverse) };
+        true
+    }
+
+    unsafe fn scale_rows<const HW: bool>(
+        &self,
+        cpu: &Cpu,
+        transform: Transform,
+        bits: u128,
+        reverse: bool,
+    ) {
+        use core::arch::aarch64::*;
         unsafe {
             let f = |v| core::mem::transmute::<u128, float32x4_t>(v);
             let factor = f(bits);
-            let multiply = |x: Packed<false>| {
+            let multiply = |x: Packed<false, HW>| {
                 let src = f(x.bits());
                 let (a, b) = order(src, factor, reverse);
                 let product = vmulq_f32(a, b);
@@ -261,12 +280,13 @@ impl Rows {
                 let result = vbslq_u32(vceqq_f32(src, src), vreinterpretq_u32_f32(product), quiet);
                 vreinterpretq_f32_u32(result)
             };
-            let pack = |v| Packed::unpack(core::mem::transmute::<float32x4_t, u128>(v));
+            let pack =
+                |v| Packed::<false, HW>::unpack(core::mem::transmute::<float32x4_t, u128>(v));
             match transform {
                 Transform::Clip { low, high, .. } => {
                     let lo = f(cpu.xmm[usize::from(low)]);
                     let hi = f(cpu.xmm[usize::from(high)]);
-                    self.map::<Packed<false>, false>(|x, _| {
+                    self.stream::<Packed<false, HW>, false>(!HW, |x, _| {
                         let p = multiply(x);
                         // MINPS returns its second input on equality or
                         // unordered. The later blend compares the original
@@ -278,16 +298,15 @@ impl Rows {
                 Transform::ScaleAdd {
                     sum_left, second, ..
                 } => {
-                    self.map::<Packed<false>, true>(|x, y| {
+                    self.stream::<Packed<false, HW>, true>(!HW, |x, y| {
                         let (v, term) = order(x, y, second);
                         let (a, b) = order(pack(multiply(v)), term, sum_left);
                         a.binary(0, b, false)
                     });
                 }
-                _ => self.map::<Packed<false>, false>(|x, _| pack(multiply(x))),
+                _ => self.stream::<Packed<false, HW>, false>(!HW, |x, _| pack(multiply(x))),
             }
         }
-        true
     }
 
     #[inline(never)]
@@ -358,6 +377,11 @@ impl Rows {
 
     #[inline(always)]
     unsafe fn map<T: Element, const PAIR: bool>(&self, f: impl Fn(T, T) -> T) {
+        unsafe { self.stream::<T, PAIR>(false, f) };
+    }
+
+    #[inline(always)]
+    unsafe fn stream<T: Element, const PAIR: bool>(&self, hints: bool, f: impl Fn(T, T) -> T) {
         let b = if PAIR {
             self.b.expect("proved second stream")
         } else {
@@ -367,6 +391,32 @@ impl Rows {
         macro_rules! row {
             ($k:literal) => {
                 for i in 0..self.n {
+                    // Software barriers can stall successive cache misses.
+                    // Look ahead by 64 packed vectors, staying inside the
+                    // validated rows and leaving all guest accesses in order.
+                    const AHEAD: u32 = 64 / $k;
+                    if hints && self.n >= 512 && i + AHEAD < self.n {
+                        let future = i + AHEAD;
+                        unsafe {
+                            core::arch::asm!(
+                                "prfm pldl1keep, [{addr}]",
+                                addr = in(reg) self.a.at(future),
+                                options(nostack, preserves_flags)
+                            );
+                            if PAIR {
+                                core::arch::asm!(
+                                    "prfm pldl1keep, [{addr}]",
+                                    addr = in(reg) b.at(future),
+                                    options(nostack, preserves_flags)
+                                );
+                            }
+                            core::arch::asm!(
+                                "prfm pstl1keep, [{addr}]",
+                                addr = in(reg) self.out.at(future),
+                                options(nostack, preserves_flags)
+                            );
+                        }
+                    }
                     let read = |s: Range| -> [T; $k] {
                         core::array::from_fn(|j| unsafe { T::load(s.at(i) + j * T::BYTES) })
                     };

@@ -370,6 +370,32 @@ fn scan_stops_at_last_byte_before_inaccessible_page() {
         assert_eq!(cpu.gpr[0], 16);
         assert!(cpu.zf);
     });
+
+    // Both start aligned. A one-byte stride makes alternate comparisons
+    // unaligned, while the two-byte stride stays aligned up to the guard.
+    for stride in [1, 2] {
+        let ops = assemble(|a| {
+            let mut top = a.create_label();
+            a.set_label(&mut top).unwrap();
+            a.inc(rdx).unwrap();
+            a.cmp(word_ptr(rcx + rdx * stride), r8w).unwrap();
+            a.jne(top).unwrap();
+        });
+        let id = plans.prepare(&ops, 0).unwrap();
+        before_guard_page(|end| unsafe {
+            let start = end.sub(64);
+            core::ptr::write_bytes(start, 0x41, 62);
+            let mut cpu = input();
+            cpu.gpr[1] = start as u64;
+            cpu.gpr[2] = u64::MAX;
+            cpu.gpr[8] = 0;
+            let result = crate::emu::verify::run_guarded(|| plans.run(&mut cpu, id, 0, 3, 8192));
+            let last = 62 / stride as u32;
+            assert_eq!(result, Ok(last + 1));
+            assert_eq!(cpu.gpr[2], u64::from(last));
+            assert!(cpu.zf);
+        });
+    }
 }
 
 #[path = "hash_tests.rs"]
@@ -386,6 +412,9 @@ mod fold_tests;
 
 #[path = "vector_tests.rs"]
 mod vector_tests;
+
+#[path = "transfer_order_tests.rs"]
+mod transfer_order_tests;
 
 #[path = "indexed_tests.rs"]
 mod indexed_tests;

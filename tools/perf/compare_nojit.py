@@ -9,6 +9,7 @@ import argparse
 import json
 from math import comb
 from pathlib import Path
+import re
 from statistics import geometric_mean, median
 import tempfile
 
@@ -65,11 +66,33 @@ def gap_summary(runs, names):
     }
 
 
+def hardware_coverage(log, enabled, audit):
+    """Require evidence from each process, including the uninstrumented timed runs."""
+    marker = "hardware TSO transfer completed and ARM ordering restored"
+    require(log.count(marker) == log.count("hardware TSO ") == int(enabled),
+            "hardware TSO activation or restoration failed")
+    require(log.count("loop-hw-tso ") == int(enabled and audit), "unexpected hardware TSO counters")
+    if not enabled or not audit:
+        return None
+    rows = re.findall(r"loop-hw-tso entered=(\d+) restored=(\d+) denied_threads=(\d+) "
+                      r"scalar_elements=(\d+) vector_elements=(\d+) mapped_vectors=(\d+)\b", log)
+    require(len(rows) == 1, "invalid hardware TSO counters")
+    entered, restored, denied, scalar, vector, mapped = map(int, rows[0])
+    # The shortest eligible transfer removes two fences per element.
+    require(0 < entered == restored and denied == 0 and scalar + vector + mapped >= 512 * entered,
+            "inconsistent hardware TSO counters")
+    return {"entered": entered, "restored": restored, "denied_threads": denied,
+            "scalar_elements": scalar, "vector_elements": vector, "mapped_vectors": mapped}
+
+
 def compare(folder, baseline, candidate, count, out, *, mode="loops"):
-    require(mode in ("loops", "jit", "gap"), "unsupported comparison mode")
+    require(mode in ("loops", "jit", "gap", "hw-tso"), "unsupported comparison mode")
     if mode == "gap":
         require(count >= 4 and count % 4 == 0, "gap mode requires complete sets of four rounds")
     report, guest = saved_workload(folder)
+    if mode == "hw-tso":
+        require(baseline == candidate, "hardware TSO comparison requires the same signed runner")
+        require(report["oracle"], "hardware TSO comparison requires a saved x86 oracle")
     suite, elements = report["suite"], report["elements"]
     control, names = report["results"], cases(suite)
     expected = report["coverage"]["loops"]["steps"]
@@ -80,7 +103,9 @@ def compare(folder, baseline, candidate, count, out, *, mode="loops"):
     root = Path(tempfile.mkdtemp(prefix=f"{suite}-{elements}-", dir=out))
     print(f"Logs in {root}", flush=True)
     coverage = {}
-    if mode == "gap":
+    if mode == "hw-tso":
+        arms = {"baseline": (baseline, "loops"), "candidate": (candidate, "hw-tso")}
+    elif mode == "gap":
         arms = {f"{key}_{tier}": (runner, tier)
                 for tier in ("loops", "jit") for key, runner in runners.items()}
     else:
@@ -90,11 +115,23 @@ def compare(folder, baseline, candidate, count, out, *, mode="loops"):
         runner, tier = arms[key]
         d = root / f"{label}-{key}"
         log = launch(runner, guest, d, tier, d / "cache", audit=audit)
+        hw = None
+        if mode == "hw-tso":
+            hw = hardware_coverage(log, tier == "hw-tso", audit)
+            tier = "loops"
         layouts[key] = image_layout(log)
         times = read_times(log, report["iterations"], report["samples"], control, suite)
         if audit:
             coverage[key] = compiled_coverage(log, tier) if tier == "jit" else interpreter_coverage(log, tier, suite)
             require(coverage[key]["steps"] == expected, f"{key} instruction count changed")
+            if hw is not None:
+                require(coverage[key] == coverage["baseline"], "hardware TSO changed loop coverage")
+                ops = coverage[key]["loop_ops"]
+                require(hw["scalar_elements"] <= ops.get("transfer", 0)
+                        and hw["vector_elements"] <= ops.get("vector_transfer", 0)
+                        and hw["mapped_vectors"] <= ops.get("float", 0),
+                        "hardware TSO elements exceed guest transfer instructions")
+                coverage[key]["hw_tso"] = hw
         return times
 
     audit_layouts = {}
@@ -130,13 +167,17 @@ def compare(folder, baseline, candidate, count, out, *, mode="loops"):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("folders", type=Path, nargs="+", help="completed bench_nojit run directories")
-    parser.add_argument("--baseline-runner", type=Path, required=True)
+    parser.add_argument("--baseline-runner", type=Path, help="required except in single-runner hw-tso mode")
     parser.add_argument("--runner", type=Path, required=True, help="candidate port-runner")
-    parser.add_argument("--mode", choices=("loops", "jit", "gap"), default="loops",
-                        help="compare interpreter time, JIT time, or both with each build's interpreter/JIT ratio")
+    parser.add_argument("--mode", choices=("loops", "jit", "gap", "hw-tso"), default="loops",
+                        help="compare interpreter, JIT, both tiers, or one signed interpreter with hardware TSO off/on")
     parser.add_argument("--runs", type=int, default=20, help="paired rounds per guest")
     parser.add_argument("--out-root", type=Path, default=Path("out/compare-nojit"))
     args = parser.parse_args()
+    if args.mode == "hw-tso" and args.baseline_runner is None:
+        args.baseline_runner = args.runner
+    if args.baseline_runner is None:
+        parser.error("--baseline-runner is required for two-runner comparisons")
     if args.runs < 2:
         parser.error("need at least two rounds to alternate runner order")
     if args.mode == "gap" and args.runs % 4:

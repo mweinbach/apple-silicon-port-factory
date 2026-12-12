@@ -5,11 +5,47 @@
 use super::control::Step;
 use super::transfer::{Cursors, Range, Stream};
 use super::*;
+use core::arch::aarch64::uint8x16_t;
 
+mod groups;
 mod scheduled;
-pub(super) use scheduled::{read as load_lane, write as store_lane};
 
 const MAX_ACCESSES: usize = 20;
+
+// HW=true is valid only inside a successful thread-mode guard. The asm
+// memory clobbers preserve guest order even when streams alias.
+#[inline(always)]
+pub(super) unsafe fn load_lane<const HW: bool>(p: usize) -> uint8x16_t {
+    if !HW {
+        return unsafe { scheduled::read(p) };
+    }
+    let lane;
+    unsafe {
+        core::arch::asm!("ldr {lane:q}, [{p}]", lane = out(vreg) lane,
+            p = in(reg) p, options(nostack, preserves_flags));
+    }
+    lane
+}
+
+#[inline(always)]
+pub(super) unsafe fn store_lane<const HW: bool>(p: usize, lane: uint8x16_t) {
+    if !HW {
+        return unsafe { scheduled::write(p, lane) };
+    }
+    unsafe {
+        core::arch::asm!("str {lane:q}, [{p}]", lane = in(vreg) lane,
+            p = in(reg) p, options(nostack, preserves_flags));
+    }
+}
+
+// Called only within a successful hardware ordering scope.
+#[inline(always)]
+unsafe fn store_pair_hw(p: usize, lo: uint8x16_t, hi: uint8x16_t) {
+    unsafe {
+        core::arch::asm!("stp {lo:q}, {hi:q}, [{p}]", lo = in(vreg) lo, hi = in(vreg) hi,
+            p = in(reg) p, options(nostack, preserves_flags));
+    }
+}
 
 #[inline(always)]
 pub(super) fn put(cpu: &mut Cpu, reg: u8, mode: u8, lo: u128, hi: u128) {
@@ -29,7 +65,6 @@ pub(super) fn put(cpu: &mut Cpu, reg: u8, mode: u8, lo: u128, hi: u128) {
 #[inline(always)]
 pub(super) unsafe fn load(p: usize, wide: bool) -> (u128, u128) {
     if wide {
-        use core::arch::aarch64::uint8x16_t;
         let bits = |v| unsafe { core::mem::transmute::<uint8x16_t, u128>(v) };
         let (lo, hi) = unsafe { scheduled::read_pair(p) };
         (bits(lo), bits(hi))
@@ -65,6 +100,7 @@ impl Access {
 enum Layout {
     Interleaved,
     Scheduled(scheduled::Schedule),
+    Grouped(groups::Groups),
     Copy {
         wide: u8,
         narrow: u8,
@@ -94,6 +130,9 @@ impl Layout {
             return Self::Fill { flat };
         } else if ops.len() % 2 == 0 {
             if !ops[1].store {
+                if let Some(groups) = groups::Groups::prove(ops) {
+                    return Self::Grouped(groups);
+                }
                 return scheduled::Schedule::prove(ops).map_or(Self::Interleaved, Self::Scheduled);
             }
             // One run of wide moves may be followed by narrow tails.
@@ -182,6 +221,11 @@ impl VectorTransfer {
         matches!(self.layout, Layout::Scheduled(_))
     }
 
+    #[cfg(test)]
+    pub(super) fn grouped(&self) -> bool {
+        matches!(self.layout, Layout::Grouped(_))
+    }
+
     pub(super) unsafe fn run(&self, cpu: &mut Cpu, limit: u32) -> u32 {
         let n = self.cursors.trips(cpu, limit);
         if n == 0 || !mem::tso_vec() {
@@ -198,6 +242,18 @@ impl VectorTransfer {
         let start = bound[0].at(0);
         let begin = match self.layout {
             Layout::Interleaved => 0,
+            Layout::Grouped(ref plan) => {
+                let dst = bound[plan.first_store()].at(0);
+                // Replaying the final row below commits all XMM/YMM writes.
+                unsafe {
+                    if first.wide() {
+                        plan.run::<true>(start, dst, n - 1);
+                    } else {
+                        plan.run::<false>(start, dst, n - 1);
+                    }
+                }
+                n - 1
+            }
             Layout::Scheduled(ref plan) => {
                 // Both schedules start with two loads and a store. All
                 // vector live-outs are materialized by the final row.
@@ -292,6 +348,26 @@ impl VectorTransfer {
 #[inline(never)]
 unsafe fn fill_run<const WIDE: bool>(p: usize, count: usize, lo: u128, hi: u128) {
     let size = if WIDE { 32 } else { 16 };
+    // Pure fills save only one barrier per vector. Long XMM streams
+    // benefit even when skewed. A YMM store needs both halves aligned
+    // to 16 bytes to show a consistent gain.
+    #[cfg(target_os = "macos")]
+    if count >= hw_tso::MIN_FENCES
+        && (!WIDE || p & 15 == 0)
+        && hw_tso::vectors(count, move || {
+            let lane = |v| unsafe { core::mem::transmute::<u128, uint8x16_t>(v) };
+            transfer::unrolled(count, |i| unsafe {
+                let at = p + i * size;
+                if WIDE {
+                    store_pair_hw(at, lane(lo), lane(hi));
+                } else {
+                    store_lane::<true>(at, lane(lo));
+                }
+            });
+        })
+    {
+        return;
+    }
     let bulk = count & !7;
     for i in (0..bulk).step_by(8) {
         for j in 0..8 {
@@ -326,7 +402,6 @@ unsafe fn fill_fields<const N: usize>(ops: &[Access], bound: &[Range], cpu: &Cpu
 
 #[inline(always)]
 unsafe fn fill<const WIDE: bool>(p: usize, lo: u128, hi: u128) {
-    use core::arch::aarch64::uint8x16_t;
     let lane = |v| unsafe { core::mem::transmute::<u128, uint8x16_t>(v) };
     if WIDE {
         unsafe { scheduled::write_pair(p, lane(lo), lane(hi)) };
@@ -406,6 +481,9 @@ unsafe fn copy_records(src: Range, dst: Range, w: usize, t: usize, trips: u32) {
 
 #[inline(always)]
 unsafe fn copy<const WIDE: bool>(src: usize, dst: usize, count: usize) {
+    if count >= 512 && unsafe { groups::contiguous::<WIDE>(src, dst, count) } {
+        return;
+    }
     let size = if WIDE { 32 } else { 16 };
     let chunk = 128 / size;
     let bulk = count / chunk * chunk;

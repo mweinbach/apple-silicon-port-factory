@@ -17,7 +17,7 @@ from bench_pe_loops import TEST, add_binary_options, aggregate, parse, resolve_b
 from bench_static_aot import audit, changed_entry, check_static
 from bench_translator import parse as parse_translator
 from build_static_runner import check_layout, check_replay, emission, parse_base, read_replay, stage_replay
-from loop_fixtures import SUITES, body, cases, float_bytes, payload_bytes, windows, zlib_control, zlib_files
+from loop_fixtures import SUITES, body, cases, copy_control, float_bytes, payload_bytes, windows, zlib_control, zlib_files
 from profile_nojit_branches import process_counts, sample_sites, validate_capture
 import sqlite_fixture
 import zstd_fixture
@@ -41,6 +41,11 @@ class BranchCounters(unittest.TestCase):
         self.assertEqual(timed["PORT_INTERP_LOOPS"], "1")
         self.assertEqual(timed["PORT_INTERP_LOOP_STATS"], "0")
         self.assertEqual(audit, dict(timed, PORT_INTERP_LOOP_STATS="1"))
+        self.assertEqual(timed["PORT_INTERP_HW_TSO"], "0")
+        hardware = bench_nojit.mode_environment(folder, "hw-tso", folder / "cache")
+        self.assertEqual(hardware, dict(timed, PORT_INTERP_HW_TSO="1"))
+        for key in ("PORT_JIT_TSO", "PORT_JIT_TSO_VEC", "PORT_JIT_TSO_MEMCPY"):
+            self.assertEqual(hardware[key], "1")
 
     def test_trace_has_the_requested_guest_environment_and_el0_mode(self):
         settings = {"PORT_INTERP_LOOPS": "1", "AW2_JIT": "0"}
@@ -236,6 +241,23 @@ class TimingPackets(unittest.TestCase):
             "lib_inflate": 2554184569541268997,
         })
         self.assertNotEqual(zlib_control(4096, 131072), zlib_control(4096, 65536))
+
+    def test_copy_digests_match_independently_built_x86_controls(self):
+        for suite in ("copy-sse", "copy-avx2"):
+            results = copy_control(suite, 4096, 1048576)
+            self.assertEqual(set(results), set(cases(suite)))
+            self.assertEqual(results["samples"], 12600600358930870016)
+            self.assertEqual(results["blocks"], 2852168232891899282)
+            self.assertEqual(results["ordered"], results["pixels"])
+            self.assertNotEqual(results, copy_control(suite, 4096, 524288))
+        results = copy_control("transfers", 1024, 524288)
+        self.assertEqual(set(results), set(cases("transfers")))
+        self.assertEqual(results["copy16_aligned"], 3063421560700927531)
+        self.assertEqual(results["copy32_src"], 3957695744986965191)
+        self.assertEqual(results["fill32_skew"], 4132633016530505685)
+        for width in (16, 32, 64):
+            self.assertEqual(results[f"copy{width}_skew"], results[f"copy{width}_src"])
+            self.assertEqual(results[f"copy{width}_aligned"], results[f"copy{width}_dst"])
 
     def test_zstd_external_inputs_and_reference(self):
         with self.assertRaises(ValueError):
@@ -634,6 +656,67 @@ class RunnerComparisons(unittest.TestCase):
         self.assertAlmostEqual(result["overall"]["ratio"], math.sqrt(2))
         self.assertNotIn("median_interval_95", compare_nojit.summarize(range(5)))
         self.assertEqual(compare_nojit.summarize(range(20))["median_interval_95"], [5, 14])
+
+    def test_hardware_tso_needs_successful_switches_and_restoration(self):
+        marker = "emu: hardware TSO transfer completed and ARM ordering restored\n"
+        counters = ("emu: loop-hw-tso entered=3 restored=3 denied_threads=0 "
+                    "scalar_elements=1024 vector_elements=2046 mapped_vectors=0\n")
+        proof = compare_nojit.hardware_coverage
+        self.assertEqual(proof(marker + counters, True, True)["restored"], 3)
+        transforms = counters.replace("1024", "0").replace("2046", "0").replace("mapped_vectors=0", "mapped_vectors=1536")
+        self.assertEqual(proof(marker + transforms, True, True)["mapped_vectors"], 1536)
+        self.assertIsNone(proof(marker, True, False))
+        self.assertIsNone(proof("", False, True))
+        for invalid in ["", counters, marker, marker * 2 + counters, marker + counters * 2,
+                        marker + counters.replace("restored=3", "restored=2"),
+                        marker + counters.replace("denied_threads=0", "denied_threads=1"),
+                        marker + counters.replace("2046", "511"),
+                        marker + counters.replace("1024", "0").replace("2046", "0"),
+                        marker + "emu: hardware TSO denied\n" + counters]:
+            with self.assertRaises(RuntimeError):
+                proof(invalid, True, True)
+        for log, enabled in [("", True), ("emu: hardware TSO denied\n", True),
+                             (marker, False), (marker + counters, True)]:
+            with self.assertRaises(RuntimeError):
+                proof(log, enabled, False)
+
+    @patch("builtins.print")
+    def test_hardware_tso_pairs_one_executable_and_rejects_inconsistent_audits(self, _print):
+        report, _ = CombinedReports.record("copy-sse", 2)
+        for coverage in report["coverage"].values():
+            coverage["steps"] = 4096
+        audit = "loop-profile region_guest_ops=4096\nloop-kernel vector_transfer guest_ops=2048\n"
+        marker = "hardware TSO transfer completed and ARM ordering restored\n"
+        counters = ("loop-hw-tso entered=1 restored=1 denied_threads=0 "
+                    "scalar_elements=0 vector_elements=1024 mapped_vectors=0\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner, guest = root / "runner", root / "guest"
+            runner.write_bytes(b"runner")
+            guest.write_bytes(b"guest")
+            report["sha256"]["guest"] = digest(guest)
+            times = dict.fromkeys(cases("copy-sse"), [1])
+            with patch("compare_nojit.saved_workload", return_value=(report, guest)), \
+                    patch("compare_nojit.read_times", return_value=times):
+                def compare():
+                    return compare_nojit.compare(root, runner, runner, 2, root, mode="hw-tso")
+
+                with patch("compare_nojit.launch", side_effect=[
+                        audit, audit + marker + counters, "", marker, marker, ""]) as launch:
+                    result = compare()
+                    self.assertEqual([c.args[3] for c in launch.call_args_list],
+                                     ["loops", "hw-tso", "loops", "hw-tso", "hw-tso", "loops"])
+                    self.assertEqual(result["coverage"]["candidate"]["hw_tso"]["vector_elements"], 1024)
+                with self.assertRaisesRegex(RuntimeError, "same signed runner"):
+                    compare_nojit.compare(root, guest, runner, 2, root, mode="hw-tso")
+                with patch.dict(report, oracle=False), self.assertRaisesRegex(RuntimeError, "oracle"):
+                    compare()
+                for invalid in (audit.replace("2048", "2047") + marker + counters,
+                                audit + marker + counters.replace("1024", "2049"),
+                                audit + marker + counters.replace("mapped_vectors=0", "mapped_vectors=1"),
+                                audit + marker + counters.replace("scalar_elements=0", "scalar_elements=1")):
+                    with patch("compare_nojit.launch", side_effect=[audit, invalid]), self.assertRaises(RuntimeError):
+                        compare()
 
     @patch("builtins.print")
     def test_replay_alternates_runners_and_checks_the_saved_guest_and_both_audits(self, _print):

@@ -103,15 +103,27 @@ impl Scan {
 
     #[inline(always)]
     unsafe fn walk<const W: u32>(&self, mut addr: u64, limit: u32, needle: u64) -> (u32, u64) {
-        let mut n = 0;
-        loop {
-            let value = unsafe { mem::load_acq(addr as usize, W) };
-            n += 1;
-            if (value == needle) != self.repeat_equal || n == limit {
-                return (n, value);
-            }
-            addr += self.step;
+        // The first address and stride can prove natural alignment
+        // for the entire scan. Retain one acquire per guest compare,
+        // including the sentinel, without reading any later element.
+        macro_rules! scan {
+            ($load:ident) => {{
+                let mut n = 0;
+                loop {
+                    let value = unsafe { mem::$load(addr as usize, W) };
+                    n += 1;
+                    if (value == needle) != self.repeat_equal || n == limit {
+                        return (n, value);
+                    }
+                    addr += self.step;
+                }
+            }};
         }
+        let mask = u64::from(W / 8 - 1);
+        if (addr | self.step) & mask == 0 {
+            scan!(load_acq_aligned);
+        }
+        scan!(load_acq);
     }
 }
 

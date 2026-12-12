@@ -3021,6 +3021,15 @@ pub const KNOBS: &[KnobSpec] = &[
         crates: &["port-loader", "x86-runtime"],
     },
     KnobSpec {
+        name: "PORT_INTERP_HW_TSO",
+        aliases: &[],
+        kind: KnobType::Bool,
+        default: "0",
+        description: "Request hardware x86 ordering for long transfers and packed transforms on entitled Apple Silicon Macs. Requires PORT_INTERP_LOOPS.",
+        affects_aot_key: false,
+        crates: &["x86-runtime"],
+    },
+    KnobSpec {
         name: "PORT_INTERP_LOOPS",
         aliases: &[],
         kind: KnobType::Bool,
@@ -5944,6 +5953,7 @@ mod tests {
         assert!(!aot_names.contains("PORT_AOT_REPLAY_REPORT"));
         assert!(aot_names.contains("PORT_JIT_OPT"));
         assert!(!aot_names.contains("PORT_INTERP_ARM64"));
+        assert!(!aot_names.contains("PORT_INTERP_HW_TSO"));
         assert!(!aot_names.contains("PORT_INTERP_LOOPS"));
         assert!(!aot_names.contains("PORT_INTERP_LOOP_STATS"));
     }

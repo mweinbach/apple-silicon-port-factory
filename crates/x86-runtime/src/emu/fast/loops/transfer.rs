@@ -30,6 +30,31 @@ impl Cursors {
     /// amongst the accesses. The two updates must be independent.
     pub(super) fn split(body: &[FastOp], cc: u8) -> Option<(Self, &[FastOp])> {
         let (test, body) = body.split_last()?;
+        // Compilers encode a positive stride as SUB of a negative immediate
+        // when that fits in fewer bytes. Only fold the terminal update here,
+        // where CMP overwrites its flags and no later access uses the cursor.
+        if let Some((op, actions)) = body.split_last() {
+            if op.kind == K_ALU_RI
+                && op.x == A_SUB
+                && matches!(test.kind, K_CMPJ_RI | K_CMPJ_RR)
+                && !actions.iter().any(|op| Step::parse(op).is_some())
+            {
+                let step = Step::parse(&FastOp {
+                    x: A_ADD,
+                    imm: op.imm.wrapping_neg(),
+                    ..*op
+                })?;
+                let stop = Stop::parse(test, cc, step)?;
+                return Some((
+                    Self {
+                        step,
+                        second: Companion::Independent(None),
+                        stop,
+                    },
+                    actions,
+                ));
+            }
+        }
         if let Some(plan) = Self::derived(body, test, cc) {
             return Some(plan);
         }
@@ -570,21 +595,45 @@ impl Bound {
     #[inline(never)]
     unsafe fn repeat<const W: u32>(&mut self, n: u32) {
         // A multiple-of-width stride proves that each stream has one
-        // alignment class for every trip. Retain the original acquire or
-        // release fence when one or both endpoints are unaligned.
+        // alignment class for every trip. Count only the unaligned
+        // endpoints that would require a separate per-element fence.
         let mask = u64::from(W / 8 - 1);
         if self.target.stride & mask == 0 && self.source.is_none_or(|r| r.stride & mask == 0) {
             let aligned = self.target.first & mask == 0;
             if let Some(src) = self.source {
+                let bytes = u64::from(W / 8);
+                let flat = W > 8 && n >= 512 && src.stride == bytes && self.target.stride == bytes;
+                let src_aligned = src.first & mask == 0;
+                #[cfg(target_os = "macos")]
+                let fences = usize::from(!aligned) + usize::from(!src_aligned);
+                #[cfg(target_os = "macos")]
+                if flat && n as usize * fences >= hw_tso::MIN_FENCES {
+                    if let Some(value) =
+                        unsafe { hw_tso::copy::<W>(src.at(0), self.target.at(0), n as usize) }
+                    {
+                        self.value = value;
+                        return;
+                    }
+                }
                 macro_rules! stream {
                     ($load:ident, $store:ident) => {{
-                        for i in 0..n {
-                            self.value = unsafe { mem::$load(src.at(i), W) };
-                            unsafe { mem::$store(self.target.at(i), W, self.value) };
+                        if flat {
+                            let (s, d) = (src.at(0), self.target.at(0));
+                            self.value = unrolled(n as usize, |i| {
+                                let off = i * (W as usize / 8);
+                                let value = unsafe { mem::$load(s + off, W) };
+                                unsafe { mem::$store(d + off, W, value) };
+                                value
+                            });
+                        } else {
+                            for i in 0..n {
+                                self.value = unsafe { mem::$load(src.at(i), W) };
+                                unsafe { mem::$store(self.target.at(i), W, self.value) };
+                            }
                         }
                     }};
                 }
-                match (src.first & mask == 0, aligned) {
+                match (src_aligned, aligned) {
                     (true, true) => stream!(load_acq_aligned, store_rel_aligned),
                     (false, true) => stream!(load_acq_misaligned, store_rel_aligned),
                     (true, false) => stream!(load_acq_aligned, store_rel_misaligned),
@@ -595,6 +644,18 @@ impl Bound {
                     for i in 0..n {
                         unsafe { mem::store_rel_aligned(self.target.at(i), W, self.value) };
                     }
+                } else if W > 8 && n >= 512 && self.target.stride == u64::from(W / 8) {
+                    let dst = self.target.at(0);
+                    let value = self.value;
+                    #[cfg(target_os = "macos")]
+                    if n as usize >= hw_tso::MIN_FENCES
+                        && unsafe { hw_tso::fill::<W>(dst, n as usize, value) }
+                    {
+                        return;
+                    }
+                    unrolled(n as usize, |i| unsafe {
+                        mem::store_rel_misaligned(dst + i * (W as usize / 8), W, value);
+                    });
                 } else {
                     for i in 0..n {
                         unsafe { mem::store_rel_misaligned(self.target.at(i), W, self.value) };
@@ -607,4 +668,21 @@ impl Bound {
             unsafe { self.perform(i, W) };
         }
     }
+}
+
+// The hardware and software paths visit precisely the same elements.
+// Never widen accesses, read ahead or re-read the final scalar temporary.
+#[inline(always)]
+pub(super) fn unrolled<T: Default>(count: usize, mut element: impl FnMut(usize) -> T) -> T {
+    let mut last = T::default();
+    let bulk = count & !7;
+    for i in (0..bulk).step_by(8) {
+        for j in 0..8 {
+            last = element(i + j);
+        }
+    }
+    for i in bulk..count {
+        last = element(i);
+    }
+    last
 }

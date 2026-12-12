@@ -295,6 +295,64 @@ fn transforms_keep_order_for_aliases_misalignment_and_signed_nan_payloads() {
     }
 }
 
+fn set_map_constants(cpu: &mut Cpu) {
+    let splat = |v: u32| u128::from(v) * 0x0000_0001_0000_0001_0000_0001_0000_0001;
+    cpu.xmm[0] = splat(0x3e99_999a);
+    cpu.xmm[2] = splat(0x3f7f_fffb);
+    cpu.xmm[3] = splat(0xbf80_0000);
+    cpu.xmm[4] = splat(0x3f80_0000);
+}
+
+#[test]
+fn long_maps_keep_overlapping_reads_and_partial_budgets_in_order() {
+    // Exercise one, two and four vectors per row around the software
+    // prefetch threshold, including a destination inside the second input.
+    for variant in [2, 4, 5] {
+        let ops = map_shape(variant);
+        modes(|cpu| {
+            set_map_constants(cpu);
+            cpu.gpr[8] = 1031;
+            for limit in [512, 513, 1031] {
+                let mut data = samples(false, 0).repeat(66);
+                cpu.gpr[1] = data.as_mut_ptr() as u64 + 67;
+                cpu.gpr[2] = cpu.gpr[1] + 337;
+                assert_eq!(compare(&ops, cpu, limit, &mut data), limit);
+            }
+        });
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires an entitled arm64 macOS test binary with PORT_INTERP_HW_TSO=1"]
+fn entitled_maps_preserve_rounding_nan_payloads_overlap_and_last_row() {
+    // Two-input multiply-add, clamp and scale. Each row must complete all
+    // its reads before the first write, including on partial overlaps.
+    for (variant, width, threshold) in [(2, 2, 1024), (4, 1, 512), (5, 4, 512)] {
+        let ops = map_shape(variant);
+        modes(|cpu| {
+            set_map_constants(cpu);
+            let trips = threshold / width + 1;
+            cpu.gpr[8] = u64::from(trips);
+            for delta in [-17, 0, 1, 336] {
+                for limit in [trips - 1, trips] {
+                    let mut data = samples(false, 0).repeat(20);
+                    cpu.gpr[1] = data.as_mut_ptr() as u64 + 67;
+                    cpu.gpr[2] = cpu.gpr[1].wrapping_add_signed(delta);
+                    let before = hw_tso::COMPLETED.get();
+                    let fpcr = crate::emu::cpu::read_fpcr();
+                    assert_eq!(compare(&ops, cpu, limit, &mut data), limit);
+                    assert_eq!(crate::emu::cpu::read_fpcr(), fpcr);
+                    let eligible =
+                        limit == trips && !(variant == 4 && crate::emu::denorm::minmax_flush());
+                    let expected = if eligible { threshold as usize } else { 0 };
+                    assert_eq!(hw_tso::COMPLETED.get() - before, expected);
+                }
+            }
+        });
+    }
+}
+
 #[test]
 fn transform_refuses_observable_reordering_and_out_of_range_destinations() {
     let mut ops = map_shape(2);

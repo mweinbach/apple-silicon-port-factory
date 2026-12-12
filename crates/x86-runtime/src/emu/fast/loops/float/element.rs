@@ -98,9 +98,9 @@ scalar!(f32, u32, false, cpu::x86_nan32, "s");
 scalar!(f64, u64, true, cpu::x86_nan64, "d");
 
 #[derive(Clone, Copy)]
-pub(super) struct Packed<const DOUBLE: bool>(uint8x16_t);
+pub(super) struct Packed<const DOUBLE: bool, const HW: bool = false>(uint8x16_t);
 
-impl<const DOUBLE: bool> Element for Packed<DOUBLE> {
+impl<const DOUBLE: bool, const HW: bool> Element for Packed<DOUBLE, HW> {
     const BYTES: usize = 16;
     const HIGH: u128 = 0;
 
@@ -116,14 +116,12 @@ impl<const DOUBLE: bool> Element for Packed<DOUBLE> {
 
     #[inline(always)]
     unsafe fn load(p: usize) -> Self {
-        Self(unsafe { vector::load_lane(p) })
+        Self(unsafe { vector::load_lane::<HW>(p) })
     }
 
     #[inline(always)]
     unsafe fn store(self, p: usize) {
-        // Every row begins with ordered Q loads. Each load has its own
-        // ISHLD, and the existing vector store path issues ISHST per store.
-        unsafe { vector::store_lane(p, self.0) }
+        unsafe { vector::store_lane::<HW>(p, self.0) }
     }
 
     #[inline(always)]

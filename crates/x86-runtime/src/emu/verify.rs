@@ -98,6 +98,12 @@ unsafe extern "C" fn verify_fault_handler(sig: i32, info: *const SigInfo, _ctx: 
     siglongjmp(buf, if sig != 0 { sig } else { 1 });
 }
 
+/// A fault here can skip destructors, including any thread-mode restoration.
+#[cfg(target_os = "macos")]
+pub(super) fn fault_guard_armed() -> bool {
+    FAULT_ARMED.get()
+}
+
 /// Run `f` under a per-thread `SIGSEGV`/`SIGBUS` guard; returns `Err((sig, fault_addr))` if it faults.
 pub(super) unsafe fn run_guarded<T>(f: impl FnOnce() -> T) -> Result<T, (i32, usize)> {
     static INSTALLED: std::sync::Once = std::sync::Once::new();

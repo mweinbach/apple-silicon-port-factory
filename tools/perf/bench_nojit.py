@@ -18,8 +18,8 @@ from statistics import geometric_mean, median
 import subprocess
 import tempfile
 
-from loop_fixtures import (DEFAULT_ELEMENTS, ELEMENT_COUNTS, LIBRARIES, LIBRARY_OPTS, SQLITE_SUITES, SUITES,
-                           build, cases, payload_bytes, zlib_control, zlib_files)
+from loop_fixtures import (COPY_SUITES, DEFAULT_ELEMENTS, ELEMENT_COUNTS, LIBRARIES, LIBRARY_OPTS, SQLITE_SUITES,
+                           SUITES, build, cases, copy_control, payload_bytes, zlib_control, zlib_files)
 import sqlite_fixture
 import zstd_fixture
 
@@ -95,10 +95,11 @@ def live_blocks(log):
 
 def mode_environment(folder, mode, cache, *, audit=False):
     """Explicit guest runtime settings shared by timing and counter runs."""
-    jt, aot, prefix, loops = MODES[mode]
+    jt, aot, prefix, loops = MODES["loops" if mode == "hw-tso" else mode]
     return dict(
         AW2_JIT=str(jt), AW2_JIT_HOT="1", PORT_AOT=str(aot), PORT_AOT_OPT="1", PORT_JIT_OPT="13",
-        PORT_JIT_TSO="1", PORT_JIT_TSO_VEC="1", PORT_JIT_FAST_NAN="0",
+        PORT_JIT_TSO="1", PORT_JIT_TSO_VEC="1", PORT_JIT_TSO_MEMCPY="1", PORT_JIT_FAST_NAN="0",
+        PORT_INTERP_HW_TSO=str(int(mode == "hw-tso")),
         PORT_JIT_BUDGET_LIGHT="0", PORT_INTERP_ARM64=str(prefix),
         PORT_INTERP_LOOPS=str(loops), PORT_INTERP_LOOP_STATS=str(int(audit and not jt)),
         PORT_LOG_DIR=str(folder), PORT_HEADLESS="1", PORT_AOT_THREADS="1",
@@ -136,7 +137,7 @@ def launch(runner, guest, folder, mode, cache, *, prewarm=False, audit=False):
     if prewarm:
         require(re.search(r"built [1-9]\d* blocks", log), f"{folder}: no prewarm")
         return log
-    validate_run(log, mode, folder)
+    validate_run(log, "loops" if mode == "hw-tso" else mode, folder)
     return log
 
 
@@ -166,6 +167,8 @@ def interpreter_coverage(log, mode, suite):
         required = {"scan", "multiply", "table", "transfer", "reduction", "chase",
                     "registers", "packed", "ring", "diamond", "leaf", "row_scan"}
         require(required <= counts.keys(), f"missing kernels {required - counts.keys()}")
+    if mode == "loops" and suite == "transfers":
+        require({"transfer", "vector_transfer"} <= counts.keys(), "missing transfer kernels")
     if mode != "loops":
         require(not counts, f"unexpected interpreter kernels in {mode}")
     executed = {k: int(v) for k, v in counts.items()}
@@ -248,6 +251,8 @@ def saved_workload(folder):
     require(set(control) == set(names) and all(type(v) is int and 0 <= v < 2**64 for v in control.values()),
             "incomplete or invalid reference results")
     require(type(report["oracle"]) is bool, "invalid reference oracle setting")
+    if suite == "transfers" or suite in COPY_SUITES:
+        require(control == copy_control(suite, elements, iterations), "saved copy digest differs from input")
     if report["oracle"]:
         require(read_control((guest.parent / "control.txt").read_text(), names) == control,
                 "saved x86 results differ from the report")
@@ -279,6 +284,8 @@ def build_workload(root, args):
         require(sources == {name: digest(f) for name, f in inputs.items()}, "external source changed during compilation")
     names = cases(args.suite)
     control = zlib_control(args.elements, args.iterations) if args.suite == "zlib" else {}
+    if args.suite == "transfers" or args.suite in COPY_SUITES:
+        control = copy_control(args.suite, args.elements, args.iterations)
     if args.suite == "zstd":
         control = zstd_fixture.control(payload_bytes(args.elements)[:args.elements], args.iterations)
     if args.suite == "sqlite":

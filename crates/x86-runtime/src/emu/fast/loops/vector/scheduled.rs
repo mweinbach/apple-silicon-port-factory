@@ -11,7 +11,7 @@ pub(super) enum Schedule {
     SavedTail { wide: usize, narrow: usize },
 }
 
-fn pair(load: &Access, store: &Access, src: Stream, dst: Stream, off: u64) -> bool {
+pub(super) fn pair(load: &Access, store: &Access, src: Stream, dst: Stream, off: u64) -> bool {
     !load.store
         && store.store
         && load.reg == store.reg

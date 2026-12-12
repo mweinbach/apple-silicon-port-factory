@@ -217,12 +217,31 @@ fn diamond(
     ))
 }
 
+// Keep the push/pop loop separate from register and flag recovery so
+// the host can keep the trip count and current destination in registers.
+#[inline(never)]
+unsafe fn check_returns(
+    rsp: usize,
+    ret_ip: u64,
+    n: u32,
+    mut read_return: impl FnMut(usize) -> u64,
+) -> Option<(u32, u64)> {
+    for i in 0..n {
+        unsafe { mem::store_rel(rsp, 64, ret_ip) };
+        let destination = read_return(rsp);
+        if destination != ret_ip {
+            return Some((i, destination));
+        }
+    }
+    None
+}
+
 unsafe fn calls(
     cpu: &mut Cpu,
     blocks: &Blocks<'_>,
     call: &FastOp,
     limit: u32,
-    mut read_return: impl FnMut(usize) -> u64,
+    read_return: impl FnMut(usize) -> u64,
 ) -> Option<Progress> {
     if !mem::tso() {
         return None;
@@ -250,26 +269,22 @@ unsafe fn calls(
     let n = count.trips(cpu, limit);
     // The leaf cannot read or write RSP or memory. Still perform each real
     // stack push and pop, preserving order with any external stack observer.
-    for i in 0..n {
-        unsafe { mem::store_rel(rsp as usize, 64, ret_ip) };
-        let destination = read_return(rsp as usize);
-        if destination != ret_ip {
-            // Complete earlier trips, then recover the interrupted leaf's
-            // exact flag producer, including preserved CF for INC and DEC.
-            if i != 0 {
-                update.apply(cpu, i);
-                count.finish(cpu, i);
-            }
-            let fx = unsafe { exec(cpu, action) };
-            debug_assert!(matches!(fx, Fx::Done));
-            cpu.rip = destination;
-            return Some(progress(
-                &LEAF,
-                5 * i + 3,
-                3 * i + 1,
-                Resume::Returned(ret.ip),
-            ));
+    if let Some((i, destination)) = unsafe { check_returns(rsp as usize, ret_ip, n, read_return) } {
+        // Complete earlier trips, then recover the interrupted leaf's
+        // exact flag producer, including preserved CF for INC and DEC.
+        if i != 0 {
+            update.apply(cpu, i);
+            count.finish(cpu, i);
         }
+        let fx = unsafe { exec(cpu, action) };
+        debug_assert!(matches!(fx, Fx::Done));
+        cpu.rip = destination;
+        return Some(progress(
+            &LEAF,
+            5 * i + 3,
+            3 * i + 1,
+            Resume::Returned(ret.ip),
+        ));
     }
     update.apply(cpu, n);
     count.finish(cpu, n);
