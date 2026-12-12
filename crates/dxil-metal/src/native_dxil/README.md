@@ -357,7 +357,7 @@ accumulation in a separate function. This applies only to repeated
 explicit 2D gradients with zero offsets and no instruction clamp.
 Descriptor validation and the null result stay in the caller.
 
-The opt-in `experimental-structured-fields` feature checks one complete
+In a fragment, `experimental-structured-fields` checks one complete
 structured SRV element for successive reads through the same static
 table handle and SSA index. Independent fields may span scalar unpacking
 such as masks, fixed shifts, bitcasts and arithmetic. The arithmetic stays
@@ -387,15 +387,31 @@ below `byte_count >> 2`. Only the successful arm forms the address.
 This preserves the byte check even on deliberately truncated test
 views. Runtime descriptor validation still requires complete records.
 
-To compare both paths against the CPU calculation, run the ignored
-GPU tests on a physical Metal 4 device. Run once without validation
-and again with the API and GPU validation layers enabled.
+Turning on **both** features also groups compute loads from one
+verified element. Each member must qualify for the word checks above.
+The first read tests the non-null buffer and the exclusive end of the
+last requested word, including any gaps. The complete path then forms
+one pointer and reads only the requested lanes. A short view takes the
+[per-field fallback](emit/partial_record.metal), which checks each
+requested word and leaves missing words at zero. The compiler gives
+each lane its own lifetime so a partial vector assignment does not
+keep the other lanes alive across a loop.
+
+The [test shader](fixtures/read_record.hlsl) reads ten words per
+40-byte element and leaves two output words untouched per thread.
+The physical test checks all three configurations against 64-bit host
+addresses, including a null descriptor, byte limits inside a word,
+and indices whose 32-bit byte offsets would wrap. Run the device
+tests once without validation and again with the API and GPU validation
+layers enabled.
 
 ```sh
 cargo test --locked -p dxil-metal --lib --target aarch64-apple-darwin \
-  --features experimental-structured-words -- structured_words --test-threads=1
+  --features experimental-structured-words,experimental-structured-fields \
+  -- structured_words --test-threads=1
 cargo test --locked -p dxil-metal --lib --target aarch64-apple-darwin \
-  --features experimental-structured-words -- structured_words --ignored --test-threads=1
+  --features experimental-structured-words,experimental-structured-fields \
+  -- structured_words --ignored --test-threads=1
 ```
 
 For compute, `terminal_texture_writes` can omit the per-thread fence after
