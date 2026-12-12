@@ -440,6 +440,33 @@ pipeline failed under their cache-only policies. These checks establish
 the emitted code and fallback behavior. Comparing frame times requires
 the separate gameplay protocol.
 
+### Preserving zero signs without a separate range test
+
+The [line filter](../crates/dxil-metal/src/native_dxil/texture/line_blends.metal)
+at `4f38ea978` computes the difference as `a - b`. The midpoint uses
+`fma(-0.5, a - b, a)` for close endpoints. When both endpoints are
+negative zero the subtraction gives positive zero, the product has
+negative sign, and the result remains negative zero. Opposite zero
+signs give positive zero. For an interior mip weight the filter negates
+the difference instead. It retains both endpoint clamps.
+
+The [interpolation test](../tools/shader-promotion/gradient-math/README.md#line-and-mip-interpolation)
+covered three streams of 2^32 scalar inputs each on the M3 Ultra.
+Both helpers agreed with the prior versions. All 4,063,232 sampled
+finite binary16 midpoints also matched an independent host calculation.
+A control with the old subtraction direction and no positive-bound
+test lost a negative zero. Removing the interior clamps changed
+380,274 four-component groups in the binary32 stream and 34,317,975
+near the normal boundary.
+
+The two rank profiles now each use **3,085** reachable AIR operations
+on the first fragment and **3,267** on the cutout, five fewer per
+fragment. Branches and selects stayed unchanged. The first rank bounds
+entry still has 93 branches and 22 selects, or 117 and 32 including its
+helpers. The cutout has 103 and 24, or 132 and 35 including helpers.
+The M3 Ultra repeated all 101 draw reports in each validation mode and
+the cache-only checks. These measurements establish no timing gain.
+
 ### Why the next three branches stayed
 
 When the gradient axes have nearly equal lengths, the filter guards a
