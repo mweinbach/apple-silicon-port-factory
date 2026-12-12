@@ -45,7 +45,21 @@ the caller. Three streams each use 2^32 scalar indices.
 
 One interior weight per four adjacent indices includes the smallest positive
 normal and the predecessor of one. Mismatch counts are scalar. The negative
-control, NaN, invalid weight and equality counters count four-wide groups.
+control, prior specialization, NaN, invalid weight and equality counters count
+four-wide groups.
+
+For close nonzero endpoints, reversing the subtraction and then negating
+one factor of the fused product preserves its value. Subtracting two
+negative zeros gives positive zero. Negating the midpoint weight or the
+interior difference makes the product negative zero. Adding it to the
+negative base preserves negative zero.
+Opposite zero signs give positive zero in either order. Check all four
+ordered zero pairs in the binary16 stream. Keeping a positive factor
+with the original subtraction and removing the positive-bound check
+must miss the double negative zero. Dropping the endpoint clamps must
+change output near the normal boundary. Also compare both helpers directly
+with their prior versions.
+
 These are differential checks of the generated arithmetic with a sampled
 independent reference. They neither enumerate every binary32 pair and weight
 nor validate the surrounding sampler, rank a draw or authorize deployment.

@@ -20,9 +20,9 @@ struct Axes {
     uint32_t origin[4], stats[4], errors[4], checks[4], sample[4];
 };
 struct Blends {
-    uint32_t origin[4], midpoint[4], blend[4], sample[4], stats[4], example[4];
+    uint32_t origin[4], midpoint[4], blend[4], sample[4], stats[4], example[4], trials[4];
 };
-static_assert(sizeof(Axes) == 80 && sizeof(Blends) == 96);
+static_assert(sizeof(Axes) == 80 && sizeof(Blends) == 112);
 
 template<class Row, uint32_t Steps, uint64_t End, class Check>
 static void run(id<MTLDevice> device, id<MTLLibrary> library, NSString *entry,
@@ -112,6 +112,7 @@ static void axes(id<MTLDevice> device, id<MTLLibrary> library, bool validated) {
 
 static void blends(id<MTLDevice> device, id<MTLLibrary> library, bool validated) {
     for (uint32_t mode = 0; mode < 3; ++mode) {
+        uint64_t trials[4] = {};
         uint64_t stats[4] = {}, midpoint = 0, blend = 0, samples = 0, independent = 0;
         bool first = true;
         run<Blends, 128, 1ull << 32>(device, library, @"check_blends", validated, mode,
@@ -123,6 +124,7 @@ static void blends(id<MTLDevice> device, id<MTLLibrary> library, bool validated)
                 }
                 for (unsigned k = 0; k < 4; ++k) {
                     stats[k] += r.stats[k];
+                    trials[k] += r.trials[k];
                     midpoint += r.midpoint[k];
                     blend += r.blend[k];
                     if (mode != 0)
@@ -139,6 +141,13 @@ static void blends(id<MTLDevice> device, id<MTLLibrary> library, bool validated)
         printf("midpoint=%llu blend=%llu independent_errors=%llu independent_samples=%llu "
                "naive=%llu nan=%llu weights=%llu equal=%llu\n",
                midpoint, blend, independent, samples, stats[0], stats[1], stats[2], stats[3]);
+        printf("prior_midpoint=%llu prior_interior=%llu unclamped=%llu lost_zero=%llu\n",
+               trials[0], trials[1], trials[2], trials[3]);
+        require(!trials[0] && !trials[1], "prior specialization mismatch");
+        if (mode == 0)
+            require(trials[3] == 1, "negative zero control");
+        if (mode == 2)
+            require(trials[2] > 0, "lost sensitivity to missing endpoint clamps");
         require(!stats[2] && stats[3], "weight or equality coverage");
         if (mode == 0)
             require(samples && stats[1], "missing finite or non-finite controls");
