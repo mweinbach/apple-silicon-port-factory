@@ -10,13 +10,19 @@ impl Tr<'_> {
         let Term::Jcc { cc: 6, target, .. } = term else {
             return;
         };
-        if !(2..=8).contains(&self.body) || target != self.ops[0].ip {
+        if !(2..=9).contains(&self.body) || target != self.ops[0].ip {
             return;
         }
         let end = self.body - 1;
         let Some((index, wide)) = countdown(&self.ops[end]) else {
             return;
         };
+        if self.xpin && self.xon && self.batch_packed_fp(end, wide, g(index)) {
+            return;
+        }
+        if self.body > 8 {
+            return;
+        }
         if self.xpin && self.xon && self.emit_moving_sum(index, wide, end) {
             return;
         }

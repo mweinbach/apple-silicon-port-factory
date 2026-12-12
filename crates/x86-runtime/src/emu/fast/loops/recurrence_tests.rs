@@ -29,6 +29,7 @@ struct Native {
     cache: Box<jit::JitCache>,
     blocks: Box<BlockCache>,
     ip: u64,
+    enter: Option<usize>,
     code: usize,
     ops: Vec<FastOp>,
 }
@@ -56,6 +57,7 @@ impl Native {
             cache,
             blocks,
             ip,
+            enter: None,
             code,
             ops,
         }
@@ -82,8 +84,13 @@ impl Native {
         got.rip = self.ip;
         let budget = i64::from(trips) * ops.len() as i64;
         let (exit, used) = unsafe {
-            self.cache
-                .run_code_for_verify(&mut got, &mut *self.blocks, None, self.code, budget)
+            self.cache.run_code_for_verify(
+                &mut got,
+                &mut *self.blocks,
+                self.enter,
+                self.code,
+                budget,
+            )
         };
         let actual_ext = avx512_snapshot();
         avx512_restore(ext);
@@ -98,7 +105,14 @@ impl Native {
         assert_eq!(got.rflags(), expected.rflags());
         assert_eq!(got.xmm, expected.xmm);
         assert_eq!(got.ymm_hi, expected.ymm_hi);
-        assert_eq!(got.jx.ymm_dirty, expected.jx.ymm_dirty);
+        // The JIT tracks potentially nonzero upper halves for packed
+        // arithmetic, even when the computed bits all happen to be zero.
+        // FastOp checks the actual bits. The entire vector was checked above.
+        let written = ops
+            .iter()
+            .filter(|op| op.kind == K_VFP_RR && op.w & 3 == VM_V256)
+            .fold(0u16, |mask, op| mask | (1 << op.r0));
+        assert_eq!(got.jx.ymm_dirty, expected.jx.ymm_dirty | written);
         assert_eq!(got.jx.zmm_hi_dirty, expected.jx.zmm_hi_dirty);
         assert_eq!(got.jx.mxcsr, expected.jx.mxcsr);
     }
@@ -583,8 +597,13 @@ impl Native {
         actual.rip = self.ip;
         let ext = avx512_snapshot();
         let (exit, used) = unsafe {
-            self.cache
-                .run_code_for_verify(&mut actual, &mut *self.blocks, None, self.code, budget)
+            self.cache.run_code_for_verify(
+                &mut actual,
+                &mut *self.blocks,
+                self.enter,
+                self.code,
+                budget,
+            )
         };
         let got_ext = avx512_snapshot();
         avx512_restore(ext);
@@ -615,6 +634,7 @@ impl Native {
         assert_eq!(actual.rip, self.ip + (expected.rip - BASE));
         assert_eq!(actual.gpr, expected.gpr);
         assert_eq!(actual.xmm, expected.xmm);
+        assert_eq!(actual.jx.mxcsr, expected.jx.mxcsr);
         assert_eq!(actual.ymm_hi, expected.ymm_hi);
         assert_eq!(actual.rflags(), expected.rflags());
     }
@@ -1044,6 +1064,9 @@ fn multiple_live_feedback_lanes_commit_together_or_take_the_nan_path() {
     }
     jit::test_set_knobs(jit::TestKnobs::NONE);
 }
+
+#[path = "recurrence_tests/packed_fp.rs"]
+mod packed_fp;
 
 #[path = "recurrence_tests/vector_series.rs"]
 mod vector_series;

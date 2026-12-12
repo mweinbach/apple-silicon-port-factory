@@ -9,8 +9,8 @@ import subprocess
 
 from bench_nojit import digest, require
 
-# Five XMM inputs, seven GPR inputs, MXCSR and padding. Observe four XMM
-# registers, the seven live GPRs, and all arithmetic flags on every trial.
+# The first 80 input bytes fit five XMM or two YMM registers. Observe
+# 64 vector bytes, the seven live GPRs and all arithmetic flags each time.
 INPUT_SIZE = 160
 OUTPUT_SIZE = 128
 COUNTS = (1, 2, 3, 15, 31, 63, 127, 128, 255, 256, 257, 258, 511, 512, 513,
@@ -23,6 +23,7 @@ class Case:
     name: str
     body: tuple[str, ...]
     precision: int = 0
+    ymm: bool = False
 
 
 def cases():
@@ -90,6 +91,23 @@ def cases():
                 extra = (f"sub{suffix} xmm{update},xmm2",) if update is not None else ()
                 yield Case(f"{op}{suffix}-{update if extra else 'feedback'}", body + extra, width)
 
+    # Keep the existing programs and random stream first. Exercise feedback
+    # with an invariant source, a dependency chain and two live results.
+    for width, suffix in ((32, "ps"), (64, "pd")):
+        for form in ("legacy", "xmm", "ymm"):
+            def arithmetic(op, dst=0, src=1):
+                if form == "legacy":
+                    return f"{op}{suffix} xmm{dst},xmm{src}"
+                return f"v{op}{suffix} {form}{dst},{form}{dst},{form}{src}"
+
+            for op in ("add", "sub", "mul", "div", "mixed"):
+                if op == "mixed":
+                    body = (arithmetic("add"), arithmetic("sub", 1, 0),
+                            arithmetic("mul"), arithmetic("div", 1, 0))
+                else:
+                    body = (arithmetic(op),) * (4 if op == "add" else 1)
+                yield Case(f"{op}{suffix}-{form}", body, width, form == "ymm")
+
 
 def record(rng, case, i, trips):
     result = bytearray(rng.randbytes(INPUT_SIZE))
@@ -116,7 +134,8 @@ def record(rng, case, i, trips):
         if i % 13 == 12:
             y = (one + gap + 7) | (sign if i & 1 else 0)
         for lane, bits in enumerate((x, y, (bias - min(k + 3, frac)) << frac)):
-            struct.pack_into(fmt, result, 16 * lane, bits)
+            offset = (0, 32, 16)[lane] if case.ymm else 16 * lane
+            struct.pack_into(fmt, result, offset, bits)
     elif i % 5 == 0:
         pattern = [0, 0xff, 0x80, 0x7f][(i // 5) % 4]
         result[:80] = bytes([pattern]) * 80
@@ -160,12 +179,13 @@ def generate(folder: Path, trials: int, seed: int):
             data.extend(record(rng, case, i, count))
         block(f"mov r12d,{trials}")
         source.append(f"trial{index}:")
-        block(*(f"movdqu xmm{i},[r14+{16*i}]" for i in range(5)),
+        stride, reg, move = (32, "ymm", "vmovdqu") if case.ymm else (16, "xmm", "movdqu")
+        block(*(f"{move} {reg}{i},[r14+{stride*i}]" for i in range(80 // stride)),
               *(f"mov {r},[r14+{80+8*i}]" for i, r in enumerate(gprs)),
               "ldmxcsr [r14+144]", times=trials)
         source.append(f"loop{index}:")
         block(*case.body, "sub r10d,1", f"jne loop{index}", times=sum(counts))
-        block(*(f"movdqu [r15+{16*i}],xmm{i}" for i in range(4)),
+        block(*(f"{move} [r15+{stride*i}],{reg}{i}" for i in range(64 // stride)),
               *(f"mov [r15+{64+8*i}],{r}" for i, r in enumerate(gprs)),
               "pushfq", "pop r8", "and r8d,0x8d5", "mov [r15+120],r8",
               f"add r14,{INPUT_SIZE}", f"add r15,{OUTPUT_SIZE}",
