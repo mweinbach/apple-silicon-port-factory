@@ -10,7 +10,7 @@ static __attribute__((noinline)) PFEigen pf_eigen(float2 x, float2 y) {
 #include "square.metal"
 
 struct Squares {
-    uint4 origin, footprint, cover, negative, first_bad, sample;
+    uint4 origin, footprint, cover, negative, first_bad, sample, plane;
 };
 
 static uint hash_word(uint a) {
@@ -70,7 +70,7 @@ kernel void check_squares(constant uint2& params [[buffer(0)]],
                           uint lane [[thread_index_in_simdgroup]],
                           uint width [[threads_per_simdgroup]]) {
     uint4 errors = 0u, cover = 0u, negative = 0u, sample = 0u;
-    uint4 first_bad = ~0u;
+    uint4 first_bad = ~0u, plane = 0u;
     uint first = params.x + tid * 32u;
     uint checksum = 0u;
 #pragma clang loop unroll(disable)
@@ -83,6 +83,14 @@ kernel void check_squares(constant uint2& params [[buffer(0)]],
         auto p = pf_square_plan(v.xy, v.zw);
         auto current = pf_square(p, size, v.xy, v.zw);
         uint4 before = packed(original), after = packed(current);
+#if defined(PF_SCALED_LINE)
+        // This is the exact expression in the dedicated plane helper.
+        // Check both positions and the raw LOD, including nonfinite values.
+        float2 extent = float2(float(size));
+        PFFootprint one = {pf_line_lod(v.xy * extent, v.zw * extent), float2(0), 1u};
+        auto shared = pf_square(PFSquarePlan{float2(0), 0.0f, 129, 128}, size, v.xy, v.zw);
+        plane += uint4(packed(one) != packed(shared));
+#endif
         bool4 bad = before != after;
         errors += uint4(bad);
         first_bad = min(first_bad, select(uint4(~0u), uint4(i), bad));
@@ -99,9 +107,10 @@ kernel void check_squares(constant uint2& params [[buffer(0)]],
     }
     uint n = simd_sum(32u), sum = simd_sum(checksum);
     errors = simd_sum(errors);
+    plane = simd_sum(plane);
     cover = simd_sum(cover);
     negative = simd_sum(negative);
     first_bad = simd_min(first_bad);
     if (lane == 0u)
-        out[tid / width] = {uint4(first, n, sum, width), errors, cover, negative, first_bad, sample};
+        out[tid / width] = {uint4(first, n, sum, width), errors, cover, negative, first_bad, sample, plane};
 }

@@ -79,3 +79,18 @@ For adjacent positive normal floats the exact ratio above one exceeds
 the midpoint between one and its successor. The two scale operations
 must still occur in order. A width division followed by rescaling can
 flush a component that would survive if the powers were combined.
+
+The third square build sends both zero and nonfinite gradients through
+the isotropic fallback. It must preserve the complete footprint. Both
+scaled builds also compare a forced one-tap plan against the dedicated
+one-tap calculation on the same inputs. The comparison includes raw LOD
+bits before sampler bias and clamping.
+
+The quarter-span test covers all 2³² binary32 encodings in each of two
+components, using opposite signs. It requires the two multiplications by
+one half and the single multiplication by one quarter to agree bit for
+bit. An integer exponent model independently checks all finite values
+and both infinities under the device's float flush policy. The test
+checks NaNs for class and for unchanged raw bits across implementations.
+Using one half for the offset must disagree for both signs of every
+finite encoding with biased exponent 2 through 254.

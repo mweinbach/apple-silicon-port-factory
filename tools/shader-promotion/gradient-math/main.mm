@@ -149,12 +149,12 @@ static void blends(id<MTLDevice> device, id<MTLLibrary> library, bool validated)
 }
 
 struct Squares {
-    uint32_t origin[4], footprint[4], cover[4], negative[4], firstBad[4], sample[4];
+    uint32_t origin[4], footprint[4], cover[4], negative[4], firstBad[4], sample[4], plane[4];
 };
-static_assert(sizeof(Squares) == 96);
+static_assert(sizeof(Squares) == 112);
 
 static void squares(id<MTLDevice> device, id<MTLLibrary> library, bool validated, NSString *entry) {
-    uint64_t errors[4] = {}, cover[4] = {}, negative[4] = {}, samples = 0;
+    uint64_t errors[4] = {}, cover[4] = {}, negative[4] = {}, samples = 0, plane[4] = {};
     uint32_t bad[4] = {~0u, ~0u, ~0u, ~0u};
     run<Squares, 32, 1ull << 26>(device, library, entry, validated, 0,
         [&](const Squares& r, uint32_t start) {
@@ -171,6 +171,7 @@ static void squares(id<MTLDevice> device, id<MTLLibrary> library, bool validated
             for (unsigned k = 0; k < 4; ++k) {
                 errors[k] += r.footprint[k];
                 cover[k] += r.cover[k];
+                plane[k] += r.plane[k];
                 negative[k] += r.negative[k];
                 require((r.footprint[k] == 0) == (r.firstBad[k] == ~0u), "bad failure marker");
                 bad[k] = std::min(bad[k], r.firstBad[k]);
@@ -180,6 +181,10 @@ static void squares(id<MTLDevice> device, id<MTLLibrary> library, bool validated
         printf("%s=%llu,%llu,%llu,%llu\n", name, v[0], v[1], v[2], v[3]);
     };
     show("span_x,span_y,lod,taps", errors);
+    if (![entry isEqualToString:@"check_squares"]) {
+        show("plane_x,plane_y,plane_lod,plane_taps", plane);
+        require(!(plane[0] || plane[1] || plane[2] || plane[3]), "unequal one-tap plan");
+    }
     show("one,two,nonfinite,exceptional", cover);
     show("reordered,small_component,two_taps,small_cases", negative);
     printf("first_bad=%08x,%08x,%08x,%08x sample_errors=%llu\n",
@@ -191,6 +196,36 @@ static void squares(id<MTLDevice> device, id<MTLLibrary> library, bool validated
             "lost sensitivity to changing scale order");
 }
 
+
+struct Quarters {
+    uint32_t origin[4], errors[4], controls[4], sample[4];
+};
+static_assert(sizeof(Quarters) == 64);
+
+static void quarters(id<MTLDevice> device, id<MTLLibrary> library, bool validated) {
+    uint64_t errors[4] = {}, controls[4] = {}, samples = 0;
+    run<Quarters, 128, 1ull << 32>(device, library, @"check_quarters", validated, 0,
+        [&](const Quarters& r, uint32_t start) {
+            for (unsigned k = 0; k < 4; ++k) {
+                errors[k] += r.errors[k];
+                controls[k] += r.controls[k];
+                uint32_t word = start ^ ((k & 1u) << 31);
+                uint32_t magnitude = word & 0x7fffffffu;
+                if (magnitude > 0x7f800000u) continue;
+                float expected = magnitude < 0x01800000u
+                    ? std::bit_cast<float>(word & 0x80000000u)
+                    : std::bit_cast<float>(word) * 0.25f;
+                samples += r.sample[k] != std::bit_cast<uint32_t>(expected);
+            }
+        });
+    printf("quarter_x,y,old_oracle,new_oracle=%llu,%llu,%llu,%llu sample_errors=%llu\n",
+           errors[0], errors[1], errors[2], errors[3], samples);
+    printf("nan,negative_finite,wrong_half,invalid_nan=%llu,%llu,%llu,%llu\n",
+           controls[0], controls[1], controls[2], controls[3]);
+    require(!samples && !(errors[0] || errors[1] || errors[2] || errors[3]), "unequal offsets");
+    require(controls[0] == 16777214 && controls[1] == 0x7f800000u &&
+            controls[2] == (506ull << 23) && !controls[3], "quarter interval or negative control");
+}
 
 struct Scale {
     uint32_t origin[4], ratio[4], scaled[4], controls[4], witness[4], bad[4];
@@ -244,6 +279,8 @@ int main(int argc, char **argv) {
         blends(device, library, validated);
         squares(device, library, validated, @"check_squares");
         squares(device, library, validated, @"check_scaled_squares");
+        squares(device, library, validated, @"check_zero_squares");
+        quarters(device, library, validated);
         scales(device, library, validated);
         return 0;
     }
