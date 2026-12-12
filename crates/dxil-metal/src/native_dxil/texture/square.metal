@@ -8,6 +8,13 @@
 inline float pf_line_lod(float2 x, float2 y) {
     return 0.5f * log2(metal::fmax(dot(x, x), dot(y, y)));
 }
+// Only for a positive normal square, with precise, round-to-nearest
+// binary32 sqrt. The first float above each power of four still has
+// that power's rounded root. The next float crosses the midpoint.
+// Add a carry every two binades, skipping that first successor.
+inline int pf_root_ceiling(float squared) {
+    return int((as_type<uint>(squared) + 0x017ffffeu) >> 24) - 64;
+}
 #endif
 struct PFSquarePlan {
     float2 axis;
@@ -49,17 +56,21 @@ static __attribute__((noinline)) PFSquarePlan pf_square_plan(float2 dx, float2 d
     float limited = max(eig.area, eig.major2 / 2.0f);
     float minor2 = (limited * limited) / eig.major2;
     // The ordinary line has two taps iff both the aspect ratio
-    // and the texel length exceed one. A significand carry gives
-    // ceil(log2(root)) exactly and keeps exact powers on the tie.
-    uint bits = as_type<uint>(sqrt(eig.major2));
-    int ceil_log = int((bits + 0x007fffffu) >> 23) - 127;
+    // and the texel length exceed one.
 #if defined(PF_SCALED_LINE)
+    // A normalized nonzero input has a component in [0.5, 1) in
+    // magnitude. Both the longer axis and the major eigenvalue
+    // give a positive normal squared length.
+    int ceil_log = pf_root_ceiling(eig.major2);
     // For a > b > 0 in this range the nearest possible a/b above
     // one is separated by at least 1/(2^24 - 1), beyond the
     // half-ULP tie. The strict quotient rounds above one exactly
     // when a > b. Preserve the strict comparison on a tie.
     int last = eig.major2 > limited ? -power - ceil_log : 128;
 #else
+    // The significand carry gives ceil(log2(root)) exactly.
+    uint bits = as_type<uint>(sqrt(eig.major2));
+    int ceil_log = int((bits + 0x007fffffu) >> 23) - 127;
     int last = eig.major2 / limited > 1.0f ? -power - ceil_log : 128;
 #endif
     return {eig.axis, 0.5f * log2(minor2), power, last};

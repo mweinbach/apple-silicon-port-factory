@@ -262,6 +262,36 @@ static void scales(id<MTLDevice> device, id<MTLLibrary> library, bool validated)
             "different ratio decision");
 }
 
+struct Roots {
+    uint32_t origin[4], errors[4], controls[4], sample[4];
+};
+static_assert(sizeof(Roots) == 64);
+
+static void roots(id<MTLDevice> device, id<MTLLibrary> library, bool validated) {
+    uint64_t errors[4] = {}, controls[4] = {}, samples = 0;
+    run<Roots, 128, (254ull << 23)>(device, library, @"check_roots", validated, 0,
+        [&](const Roots& r, uint32_t start) {
+            for (unsigned k = 0; k < 4; ++k) {
+                errors[k] += r.errors[k];
+                controls[k] += r.controls[k];
+            }
+            uint32_t word = start + 0x00800000u;
+            float root = std::sqrt(std::bit_cast<float>(word));
+            int exponent;
+            float fraction = std::frexp(root, &exponent);
+            auto expected = uint32_t(exponent - int(fraction == 0.5f) + 64);
+            samples += r.sample[0] != word || r.sample[1] != std::bit_cast<uint32_t>(root) ||
+                       r.sample[2] != expected || r.sample[3] != expected;
+        });
+    printf("root_delta,old_oracle,new_oracle,wrong_marker=%llu,%llu,%llu,%llu sample_errors=%llu\n",
+           errors[0], errors[1], errors[2], errors[3], samples);
+    printf("power,successor,second_successor,wrong_ceiling=%llu,%llu,%llu,%llu\n",
+           controls[0], controls[1], controls[2], controls[3]);
+    require(!samples && !(errors[0] || errors[1] || errors[2] || errors[3]), "root thresholds");
+    require(controls[0] == 127 && controls[1] == 127 && controls[2] == 127 &&
+            controls[3] == 127, "missing root boundary or insensitive control");
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         require(argc == 2 && (!strcmp(argv[1], "1") || !strcmp(argv[1], "0")),
@@ -282,6 +312,7 @@ int main(int argc, char **argv) {
         squares(device, library, validated, @"check_zero_squares");
         quarters(device, library, validated);
         scales(device, library, validated);
+        roots(device, library, validated);
         return 0;
     }
 }

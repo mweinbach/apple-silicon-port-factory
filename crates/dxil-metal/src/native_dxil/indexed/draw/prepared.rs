@@ -253,8 +253,7 @@ pub(in crate::native_dxil) fn emit(
             block: 0,
             instruction: None,
             value: None,
-            reason: "compare before rounding the ratio and preserve both exact power-of-two scales"
-                .into(),
+            reason: "compare the ratio and squared length directly and preserve both scales".into(),
         });
     }
     let live = !regions.is_empty() && pages.is_some();

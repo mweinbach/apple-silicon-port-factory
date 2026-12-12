@@ -94,3 +94,26 @@ and both infinities under the device's float flush policy. The test
 checks NaNs for class and for unchanged raw bits across implementations.
 Using one half for the offset must disagree for both signs of every
 finite encoding with biased exponent 2 through 254.
+
+## Two-tap threshold
+
+The checked scale pass needs the ceiling of the base-two logarithm of
+the rounded root. It uses the squared major length directly. This
+identity requires positive normal binary32 inputs and precise square
+root with round-to-nearest. It is unsuitable for fast math.
+
+At each power of four, divide the interval by that power to work near
+one. Let `u = 2^-23`. The midpoint between 1 and its successor is
+`1 + u/2`. Its square is `1 + u + u²/4`, strictly between the first
+and second floats above one. Both the power and its first successor
+therefore give the same rounded root. Every remaining word before the
+next power has a rounded root above this threshold. A carry every two
+binary32 exponent intervals implements that decision.
+
+The probe reads the helper from the compiler and compares all
+2,130,706,432 positive normal binary32 inputs to the original square
+root, the original exponent calculation and a separate interval count.
+The host checks a root and both results from every SIMD group. Using the mathematical root before binary32
+rounding must disagree at exactly 127 words, one above
+each representable normal power of four. The full footprint comparisons
+also cover the zero and nonfinite paths, which bypass this helper.

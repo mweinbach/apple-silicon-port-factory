@@ -8,7 +8,7 @@ fi
 src=$(cd "$(dirname "$0")" && pwd -P)
 math=$(cd "$src/../../../crates/dxil-metal/src/native_dxil/texture" && pwd -P)
 inputs=("$math"/{lod.rs,ellipse.metal,ellipse_bounded.metal,lod.metal,line_blends.metal,square.metal} "$math/../math.rs"
-        "$src"/{axes.metal,blends.metal,squares.metal,scales.metal,quarters.metal,main.mm,run.sh})
+        "$src"/{axes.metal,blends.metal,squares.metal,scales.metal,quarters.metal,roots.metal,main.mm,run.sh})
 umask 077
 mkdir -- "$1"
 cd -- "$1"
@@ -31,9 +31,12 @@ sed -n '/^inline float pf_max(float a, float b)/p' math.rs >original.metal
 sed -n '/^struct PFFootprint {/,/^template<typename Fetch>/{ /^template<typename Fetch>/!p; }' lod.metal >>original.metal
 test "$(grep -c '^inline PFFootprint pf_footprint(' original.metal)" = 1
 test "$(grep -c '^inline float pf_max(' original.metal)" = 1
+sed -n '/^inline int pf_root_ceiling(/,/^}/p' square.metal >root_ceiling.metal
+test "$(grep -c '^inline int pf_root_ceiling(' root_ceiling.metal)" = 1
+test "$(grep -Fc 'int ceil_log = pf_root_ceiling(eig.major2);' square.metal)" = 1
 sw_vers >host
 xcodebuild -version >>host
-for part in axes blends squares scales quarters; do
+for part in axes blends squares scales quarters roots; do
     xcrun --sdk macosx metal -std=metal4.0 -mtargetos=macosx26.0 -O2 -Wall -Werror \
         -fno-fast-math -ffp-contract=off -c "$part.metal" -o "$part.air"
 done
@@ -43,7 +46,7 @@ xcrun --sdk macosx metal -std=metal4.0 -mtargetos=macosx26.0 -O2 -Wall -Werror \
 xcrun --sdk macosx metal -std=metal4.0 -mtargetos=macosx26.0 -O2 -Wall -Werror \
     -fno-fast-math -ffp-contract=off -DPF_SCALED_LINE -DPF_ZERO_LINE -Dcheck_squares=check_zero_squares \
     -c squares.metal -o zero.air
-xcrun --sdk macosx metallib axes.air blends.air squares.air scaled.air zero.air scales.air quarters.air -o probe.metallib
+xcrun --sdk macosx metallib axes.air blends.air squares.air scaled.air zero.air scales.air quarters.air roots.air -o probe.metallib
 xcrun --sdk macosx clang++ -std=c++20 -mmacosx-version-min=26.0 -O2 \
     -Wall -Wextra -Werror -fobjc-arc -framework Metal -framework Foundation main.mm -o probe
 xcrun metal-objdump --metallib --disassemble probe.metallib >probe.ll
@@ -54,13 +57,16 @@ grep -q '^define void @check_scaled_squares(' probe.ll
 grep -q '^define void @check_zero_squares(' probe.ll
 grep -q '^define void @check_quarters(' probe.ll
 grep -q '^define void @check_scales(' probe.ll
+grep -q '^define void @check_roots(' probe.ll
+sed -n '/^define .*original_ceiling.*{[[:space:]]*$/,/^}/p' probe.ll >root-reference.ll
+grep -q 'call .*@air.sqrt.f32(' root-reference.ll
 grep -q 'fdiv <4 x float>' probe.ll
 grep -q 'call .*@air.ldexp' probe.ll
 grep -q 'call .*@air.rsqrt.f32(' probe.ll
 grep -q 'call .*@air.fmax.v4f32(' probe.ll
 grep -q 'call .*@air.fmin.v4f32(' probe.ll
 grep -q 'call .*@air.simd_sum' probe.ll
-shasum -a256 probe.ll host main.mm run.sh math.rs lod.rs control.sha256 *.metal probe *.air probe.metallib >inputs.sha256
+shasum -a256 probe.ll root-reference.ll host main.mm run.sh math.rs lod.rs control.sha256 *.metal probe *.air probe.metallib >inputs.sha256
 for mode in 0 1; do
     if [[ "$mode" == 1 ]]; then
         export MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1

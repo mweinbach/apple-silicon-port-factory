@@ -41,6 +41,10 @@ fn exact_scales_require_a_checked_square_and_keep_the_intermediate() {
         let scaled = include_str!(concat!(env!("OUT_DIR"), "/square_scaled.metal"));
         assert!(plain.contains("eig.major2 / limited > 1.0f"));
         assert!(scaled.contains("eig.major2 > limited ?"));
+        assert!(plain.contains("sqrt(eig.major2)"));
+        assert!(!plain.contains("pf_root_ceiling("));
+        assert!(scaled.contains("pf_root_ceiling(eig.major2)"));
+        assert!(!scaled.contains("sqrt(eig.major2)"));
         assert!(scaled.contains("ldexp(ldexp(p.axis, int2(-shift)), int2(exponent))"));
         for prepared_isotropic in [false, true] {
             let p = Passes {
@@ -71,4 +75,25 @@ fn exact_scales_require_a_checked_square_and_keep_the_intermediate() {
             assert_eq!(before, after);
         }
     }
+}
+
+#[test]
+fn scaled_tap_threshold_preserves_both_neighbors_of_every_power_of_four() {
+    let helper = include_str!(concat!(env!("OUT_DIR"), "/square_scaled.metal"));
+    let expression = "(as_type<uint>(squared) + 0x017ffffeu) >> 24) - 64";
+    assert!(helper.contains(expression));
+    let mut wrong = 0;
+    for power in -63_i32..=63 {
+        let base = ((2 * power + 127) as u32) << 23;
+        for bits in (base - 2).max(0x0080_0000)..=base + 3 {
+            let root = f32::from_bits(bits).sqrt().to_bits();
+            let reference = ((root + 0x007f_ffff) >> 23) as i32 - 127;
+            assert_eq!(reference, power + i32::from(bits > base + 1));
+            let actual = ((bits + 0x017f_fffe) >> 24) as i32 - 64;
+            assert_eq!(actual, reference, "square {bits:08x}");
+            let unrounded = ((bits + 0x017f_ffff) >> 24) as i32 - 64;
+            wrong += i32::from(unrounded != reference);
+        }
+    }
+    assert_eq!(wrong, 127);
 }
