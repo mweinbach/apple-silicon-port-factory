@@ -265,11 +265,11 @@ pub(super) enum IcCold {
         lookup_stub: usize,
         plain_stub: Option<usize>,
     },
-    /// Indirect `call`: probes way 1 at `[XA, #16]`, dispatches cached `DF_PLAIN`/fast entries via
-    /// `plain_call_ic`, else calls/branches `lookup_call_ic`.
+    /// Indirect `call`: probe way 1 out of line only if the hot path
+    /// checked a single target. Both layouts share the lookup miss.
     Call {
         miss_ne: usize,
-        hot_hit: usize,
+        hot_hit: Option<usize>,
         bud_fix: Option<usize>,
         unal_fix: Option<usize>,
         hot_landing: Option<usize>,
@@ -1192,7 +1192,8 @@ impl Tr<'_> {
     /// Indirect guest call (`T0` = dynamic target, `fall` = return address) with a per-site
     /// 2-way polymorphic inline cache backed by `Cpu::jx.ic_table` (W^X & shifted-base safe).
     /// Way 0 is checked inline in the hot path (with same-cache-line `plain_call_ic` dispatch so
-    /// cached COM/Win32 calls avoid the far AOT cold section); way 1 and miss populate live out-of-line.
+    /// cached COM/Win32 calls avoid the far AOT cold section). AOT with a return stack
+    /// fits the way-1 probe next to the host thunk. Lookup misses stay out of line.
     pub(super) fn call_ic_or_lookup(&mut self, op_ip: u64, fall: u64) {
         if !ic_enabled() || self.lookup_call_ic == 0 || self.plain_call_ic == 0 {
             self.call_lookup(fall);
@@ -1205,21 +1206,29 @@ impl Tr<'_> {
         // `plain_call_ic`), eliminating `mov T1, T2` on cached plain/fast hits.
         self.a.ldp_x(T2, T1, XA, 0);
         self.a.addsub_rr(true, true, true, ZR, T2, T0, 0); // cmp x2, x0
-        let miss_ne = self.a.bcond(NE);
-        // Bit 0 == 1 catches both cached `DF_PLAIN`/fast entries and `IcSet::EMPTY` (`code == 1`).
-        // Keep both way-0 paths hot. AOT puts consecutive guest blocks
-        // together. Put the host thunk first so a guest return can fall
-        // through the final link into the next hot block.
-        let (miss_tag, plain_land) = if self.aot && self.ras_miss != 0 {
+        let first_miss = self.a.bcond(NE);
+        // AOT separates the cold tails from the guest code. Keep a second
+        // target beside the host thunk so both guest hits can use the same
+        // stack push and return directly to the adjacent block.
+        let (miss_ne, miss_tag, plain_land, hot_hit) = if self.aot && self.ras_miss != 0 {
             let guest = self.a.tbz(T1, 0);
+            let host = self.a.pos;
             self.a.bl_to(self.plain_call_ic);
             let plain = self.a.b();
+            self.a.bind(first_miss);
+            self.a.ldp_x(T2, T1, XA, 16);
+            self.a.addsub_rr(true, true, true, ZR, T2, T0, 0);
+            let miss = self.a.bcond(NE);
+            // Tagged entries include the empty sentinel and must go
+            // through the same checked thunk regardless of cache way.
+            let tagged = self.a.tbnz(T1, 0);
+            self.a.patch(tagged, host);
             self.a.bind(guest);
-            (None, Some(plain))
+            (miss, None, Some(plain), None)
         } else {
-            (Some(self.a.tbnz(T1, 0)), None)
+            let tag = self.a.tbnz(T1, 0);
+            (first_miss, Some(tag), None, Some(self.a.pos))
         };
-        let hot_hit = self.a.pos;
         let unal_fix = if pushpop_enabled() {
             self.a.str_pre(T3, g(4), -8);
             None
@@ -1372,19 +1381,21 @@ impl Tr<'_> {
                 }
                 IcCold::Call { miss_ne, hot_hit, bud_fix, unal_fix, hot_landing } => {
                     self.a.bind(miss_ne);
-                    self.a.ldp_x(T2, T1, XA, 16);
-                    self.a.addsub_rr(true, true, true, ZR, T2, T0, 0); // cmp x2, x0
-                    let miss_w1 = self.a.bcond(NE);
-                    let hit_w1 = self.a.tbz(T1, 0);
-                    self.a.patch(hit_w1, hot_hit);
-                    if let Some(land) = hot_landing {
-                        self.a.bl_to(self.plain_call_ic);
-                        let b_land = self.a.b();
-                        self.a.patch(b_land, land);
-                    } else {
-                        self.a.b_to(self.plain_call_ic);
+                    if let Some(hot_hit) = hot_hit {
+                        self.a.ldp_x(T2, T1, XA, 16);
+                        self.a.addsub_rr(true, true, true, ZR, T2, T0, 0); // cmp x2, x0
+                        let miss_w1 = self.a.bcond(NE);
+                        let hit_w1 = self.a.tbz(T1, 0);
+                        self.a.patch(hit_w1, hot_hit);
+                        if let Some(land) = hot_landing {
+                            self.a.bl_to(self.plain_call_ic);
+                            let b_land = self.a.b();
+                            self.a.patch(b_land, land);
+                        } else {
+                            self.a.b_to(self.plain_call_ic);
+                        }
+                        self.a.bind(miss_w1);
                     }
-                    self.a.bind(miss_w1);
                     self.a.mov_rr(true, T4, XA);
                     if let Some(land) = hot_landing {
                         self.a.bl_to(self.lookup_call_ic);

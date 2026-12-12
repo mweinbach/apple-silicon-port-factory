@@ -1,6 +1,7 @@
 //! Tests for the A64 emitter and JIT cache.
 
 mod bit_permute;
+mod call_cache;
 mod opcode_encodings;
 mod ordinary;
 mod shuffle;
@@ -535,7 +536,12 @@ fn indirect_branch_ic_emitter_encodes_zero_relocs_and_uses_ic_table() {
                             assert_eq!(hot[main - 1] >> 26, 0b000101, "{ins}: expected a landing branch");
                             assert!(tr.links.iter().any(|&(at, ip)| at == main - 1 && ip == ins.next_ip()));
                         }
-                        assert!(!cold.is_empty(), "{ins}: IC way-1/miss tail must live in cold section");
+                        // LDP x2, x1, [x16, #16] is the way-1 probe. With
+                        // AOT and a return stack it sits beside the host thunk.
+                        let probe = 0xa941_0000 | (T1 << 10) | (XA << 5) | T2;
+                        assert_eq!(hot.contains(&probe), ras_on, "{ins}: hot second probe");
+                        assert_eq!(cold.contains(&probe), !ras_on, "{ins}: cold second probe");
+                        assert!(!cold.is_empty(), "{ins}: the lookup miss must remain out of line");
                     }
                     Term::JmpR | Term::JmpM => {
                         assert!(hot.contains(&want_ldr_ic_xa), "{ins}: hot path must load OFF_IC_TABLE");
