@@ -33,7 +33,23 @@ fn differential(n: usize, build: impl Fn(&mut CodeAssembler), init: impl Fn(&mut
     // These probes never overwrite a 256-bit result with another width.
     let vector_writes = ops
         .iter()
-        .filter(|op| op.kind == fast::K_VINT_RR && op.w & 3 == fast::VM_V256)
+        .filter(|op| {
+            matches!(
+                op.kind,
+                fast::K_VINT_RR | fast::K_VSHUF_RR | fast::K_VSHUF_RM
+            ) && op.w & 3 == fast::VM_V256
+        })
+        .fold(0u16, |mask, op| mask | (1 << op.r0));
+    // A VEX.128 clear stores zero in the actual lane and can leave
+    // its incoming conservative bit set if this block also uses YMM.
+    let cleared = ops
+        .iter()
+        .filter(|op| {
+            matches!(
+                op.kind,
+                fast::K_VINT_RR | fast::K_VSHUF_RR | fast::K_VSHUF_RM
+            ) && op.w & 3 == fast::VM_V128
+        })
         .fold(0u16, |mask, op| mask | (1 << op.r0));
     let ext = avx512_snapshot();
     let mut cache = JitCache::new();
@@ -68,7 +84,13 @@ fn differential(n: usize, build: impl Fn(&mut CodeAssembler), init: impl Fn(&mut
             assert_eq!(got.rflags(), expected.rflags(), "input {i} stub={stub:?}");
             assert_eq!(got.xmm, expected.xmm, "input {i} stub={stub:?}");
             assert_eq!(got.ymm_hi, expected.ymm_hi);
-            assert_eq!(got.jx.ymm_dirty, expected.jx.ymm_dirty | vector_writes);
+            let required = expected.jx.ymm_dirty | vector_writes;
+            let optional = cleared & cpu.jx.ymm_dirty & !required;
+            assert_eq!(
+                got.jx.ymm_dirty & !optional,
+                required,
+                "input {i} stub={stub:?}"
+            );
             assert_eq!(got.jx.zmm_hi_dirty, expected.jx.zmm_hi_dirty);
             assert_eq!(got.jx.mxcsr, expected.jx.mxcsr);
             assert_eq!(avx512_snapshot(), expected_ext);
@@ -234,6 +256,71 @@ fn adjacent_scalar_arithmetic_preserves_merges_and_nan_operands() {
                 cpu.jx.ymm_dirty = u16::MAX;
             },
         );
+    }
+    test_set_knobs(TestKnobs::NONE);
+}
+
+#[test]
+fn pack_and_blend_keep_aliases_high_halves_and_unaligned_sources() {
+    let data: [u8; 64] = core::array::from_fn(|i| (i as u8).wrapping_mul(83));
+    for pin in [false, true] {
+        for opt in [0, OPT_SHUFFLE] {
+            test_set_knobs(TestKnobs {
+                xmmreg: Some(true),
+                xmm_pin: Some(pin),
+                backend: Some(opt),
+                ..TestKnobs::NONE
+            });
+            for control in [0, 1, 0x37, 0x5a, 0xaa, 0xff] {
+                differential(
+                    256,
+                    |a| {
+                        // The second operand aliases the low result, the
+                        // first aliases it, or both sources are identical.
+                        a.packsswb(xmm2, xmm2).unwrap();
+                        a.vpackuswb(xmm4, xmm5, xmm4).unwrap();
+                        a.vpackssdw(xmm5, xmm5, xmm14).unwrap();
+                        a.vpackusdw(xmm6, xmm6, xmm6).unwrap();
+                        a.pblendw(xmm3, xmm4, control).unwrap();
+                        a.vpblendw(xmm4, xmm5, xmm4, control).unwrap();
+                        a.vpacksswb(ymm0, ymm2, ymm0).unwrap();
+                        a.vpackuswb(ymm9, ymm9, ymm2).unwrap();
+                        a.vpackssdw(ymm10, ymm10, ymm10).unwrap();
+                        a.vpackusdw(ymm7, ymm8, ymm12).unwrap();
+                        a.vpblendw(ymm8, ymm11, ymm8, control).unwrap();
+                        a.vpblendw(ymm12, ymm8, ymm12, control).unwrap();
+                        a.vpackuswb(ymm11, ymm11, ymmword_ptr(rdi + 3)).unwrap();
+                        a.vpblendw(ymm15, ymm14, ymmword_ptr(rdi + 9), control)
+                            .unwrap();
+                        a.vpackssdw(xmm13, xmm15, xmmword_ptr(rdi + 1)).unwrap();
+                        a.vpblendw(xmm1, xmm14, xmmword_ptr(rdi + 5), control)
+                            .unwrap();
+                    },
+                    |cpu, i| {
+                        cpu.gpr[7] = data.as_ptr() as u64;
+                        let mut gen = |j: usize| {
+                            let x = (i as u128 + 1)
+                                .wrapping_mul(0x9e37_79b9_7f4a_7c15_93c4_6783_52f1_bb55);
+                            if i < 3 {
+                                [0, u128::MAX, 0x8000_7fff_8000_7fff_ffff_8000_7fff_0000][i]
+                            } else {
+                                x.rotate_right((j * 17) as u32)
+                            }
+                        };
+                        cpu.xmm = core::array::from_fn(&mut gen);
+                        cpu.ymm_hi = core::array::from_fn(|j| gen(8 + j).reverse_bits());
+                        // The verification stub derives this entry mask
+                        // from the actual high lanes. Match it even in
+                        // the all-zero input case.
+                        cpu.jx.ymm_dirty = cpu
+                            .ymm_hi
+                            .iter()
+                            .enumerate()
+                            .fold(0, |m, (reg, &v)| m | (u16::from(v != 0) << reg));
+                    },
+                );
+            }
+        }
     }
     test_set_knobs(TestKnobs::NONE);
 }

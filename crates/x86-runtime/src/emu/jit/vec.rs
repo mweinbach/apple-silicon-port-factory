@@ -456,6 +456,24 @@ impl Tr<'_> {
         }
     }
 
+    /// Saturating narrow into the low and then high halves. An aliased
+    /// second input must survive the first write, including PACKxx d,d.
+    pub(super) fn emit_pack_regs(&mut self, sub: u8, vd: u32, va: u32, vb: u32) {
+        use fast::*;
+        let size = u32::from(matches!(sub, VS_PACKSSDW | VS_PACKUSDW));
+        let out = if vd == vb { 3 } else { vd };
+        if matches!(sub, VS_PACKUSWB | VS_PACKUSDW) {
+            self.a.v_sqxtun(false, size, out, va);
+            self.a.v_sqxtun(true, size, out, vb);
+        } else {
+            self.a.v_sqxtn(false, size, out, va);
+            self.a.v_sqxtn(true, size, out, vb);
+        }
+        if vd != out {
+            self.a.v_mov(vd, out);
+        }
+    }
+
     /// Emit one 128-bit lane of `K_VSHUF_*` on `(v0 = a, v1 = b) -> v0`.
     pub(super) fn emit_vshuf_lane(&mut self, sub: u8, imm8: u8) {
         use fast::*;
@@ -490,26 +508,8 @@ impl Tr<'_> {
             VS_UNPCKHWD => self.a.v_zip2(1, 0, 0, 1),
             VS_UNPCKHDQ => self.a.v_zip2(2, 0, 0, 1),
             VS_UNPCKHQDQ => self.a.v_zip2(3, 0, 0, 1),
-            VS_PACKSSWB => {
-                self.a.v_sqxtn(false, 0, 2, 0);
-                self.a.v_sqxtn(true, 0, 2, 1);
-                self.a.v_mov(0, 2);
-            }
-            VS_PACKSSDW => {
-                self.a.v_sqxtn(false, 1, 2, 0);
-                self.a.v_sqxtn(true, 1, 2, 1);
-                self.a.v_mov(0, 2);
-            }
-            VS_PACKUSWB => {
-                self.a.v_sqxtun(false, 0, 2, 0);
-                self.a.v_sqxtun(true, 0, 2, 1);
-                self.a.v_mov(0, 2);
-            }
-            VS_PACKUSDW => {
-                self.a.v_sqxtun(false, 1, 2, 0);
-                self.a.v_sqxtun(true, 1, 2, 1);
-                self.a.v_mov(0, 2);
-            }
+            VS_PACKSSWB | VS_PACKSSDW | VS_PACKUSWB | VS_PACKUSDW =>
+                self.emit_pack_regs(sub, 0, 0, 1),
             VS_PSHUFD | VS_PSHUFLW | VS_PSHUFHW | VS_VPERMILPD_I => {
                 if sub == VS_PSHUFD {
                     match imm8 {
@@ -2105,6 +2105,9 @@ impl Tr<'_> {
             K_MOVMSK => {
                 let sub = op.x & 0x3F;
                 let is_256 = (sub & 1) != 0;
+                // UMOV, FMOV W and logical W forms all zero the high
+                // half. The result can land directly in the guest GPR.
+                let dst = g(op.r0);
                 let low = self.xget(op.r1);
                 let high = if is_256 { self.yget(op.r1, 1) } else { 1 };
                 match sub >> 1 {
@@ -2137,12 +2140,12 @@ impl Tr<'_> {
                             self.a.neon_3same(false, 0, 23, 0, 0, 1); // addp v0.16b, v0.16b, v1.16b
                             self.a.neon_3same(false, 0, 23, 0, 0, 0);
                             self.a.neon_3same(false, 0, 23, 0, 0, 0);
-                            self.a.fmov_fg(false, T0, 0);
+                            self.a.fmov_fg(false, dst, 0);
                         } else {
                             self.a.neon_3same(false, 0, 23, 0, 0, 0);
                             self.a.neon_3same(false, 0, 23, 0, 0, 0);
                             self.a.neon_3same(false, 0, 23, 0, 0, 0);
-                            self.a.v_umov_elem(1, T0, 0, 0);
+                            self.a.v_umov_elem(1, dst, 0, 0);
                         }
                     }
                     1 => {
@@ -2151,31 +2154,31 @@ impl Tr<'_> {
                         self.a.v_cmlt0(2, 0, low);
                         self.a.v_and(0, 0, 2);
                         self.a.v_addv_4s(0, 0);
-                        self.a.fmov_fg(false, T0, 0);
+                        self.a.fmov_fg(false, dst, 0);
                         if is_256 {
                             self.a.v_cmlt0(2, 1, high);
                             self.a.v_and(1, 1, 2);
                             self.a.v_addv_4s(1, 1);
                             self.a.fmov_fg(false, T1, 1);
-                            self.a.logic_rr(false, 1, T0, T0, T1, 0, 4);
+                            self.a.logic_rr(false, 1, dst, dst, T1, 0, 4);
                         }
                     }
                     _ => {
                         // movmskpd / vmovmskpd
                         self.a.v_shr_i(true, 64, 0, low, 63);
-                        self.a.fmov_fg(true, T0, 0);
+                        self.a.fmov_fg(true, dst, 0);
                         self.a.v_umov_d(T1, 0, 1);
-                        self.a.logic_rr(false, 1, T0, T0, T1, 0, 1);
+                        self.a.logic_rr(false, 1, dst, dst, T1, 0, 1);
                         if is_256 {
                             self.a.v_shr_i(true, 64, 1, high, 63);
                             self.a.fmov_fg(true, T1, 1);
                             self.a.v_umov_d(T2, 1, 1);
-                            self.a.logic_rr(false, 1, T0, T0, T1, 0, 2);
-                            self.a.logic_rr(false, 1, T0, T0, T2, 0, 3);
+                            self.a.logic_rr(false, 1, dst, dst, T1, 0, 2);
+                            self.a.logic_rr(false, 1, dst, dst, T2, 0, 3);
                         }
                     }
                 }
-                self.wr_gpr(op.r0, w, T0);
+                self.set_lb(op.r0, w);
             }
             K_PINSR => {
                 let lg = (op.w >> 4) as u32;

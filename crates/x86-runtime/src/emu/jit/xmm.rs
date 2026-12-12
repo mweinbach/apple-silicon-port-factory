@@ -1301,6 +1301,8 @@ impl Tr<'_> {
             Dup(u32),
             Ext(u32),
             Align(u32),
+            Pack,
+            BlendWords,
             Rev,
             Zip(u32, bool),
             Unzip(bool),
@@ -1327,6 +1329,8 @@ impl Tr<'_> {
         let imm = op.imm as u8;
         let lane = match sub {
             VS_PALIGNR => Lane::Align(u32::from(imm)),
+            VS_PACKSSWB | VS_PACKSSDW | VS_PACKUSWB | VS_PACKUSDW => Lane::Pack,
+            VS_PBLENDW => Lane::BlendWords,
             VS_PSHUFD | VS_SHUFPS if same => match imm {
                 0x00 | 0x55 | 0xaa | 0xff => Lane::Dup(u32::from(imm & 3)),
                 0xe4 => Lane::Copy,
@@ -1379,6 +1383,12 @@ impl Tr<'_> {
         if let Lane::Table(kind) = lane {
             let (lo, hi) = super::vec::shuf_tbl_mask(kind, imm);
             self.mov_lit128(2, lo, hi);
+        } else if let Lane::BlendWords = lane {
+            // PBLENDW repeats the eight-bit selection in each half.
+            let mask = (0..8).fold(0u128, |m, i| {
+                if imm & (1 << i) != 0 { m | (0xffffu128 << (16 * i)) } else { m }
+            });
+            self.mov_lit128(2, mask as u64, (mask >> 64) as u64);
         }
         for (half, (vd, va, vb)) in core::iter::once((xh(d), al, bl)).chain(high).enumerate() {
             match lane {
@@ -1396,6 +1406,19 @@ impl Tr<'_> {
                     self.a.v_ext(vd, va, 2, n - 16);
                 }
                 Lane::Align(_) => self.a.v_zero(vd),
+                Lane::Pack => self.emit_pack_regs(sub, vd, va, vb),
+                Lane::BlendWords => {
+                    if vd == vb {
+                        self.a.v_mov(3, 2);
+                        self.a.v_bsl(3, vb, va);
+                        self.a.v_mov(vd, 3);
+                    } else {
+                        if vd != va {
+                            self.a.v_mov(vd, va);
+                        }
+                        self.a.neon_3same(true, 2, 3, vd, vb, 2); // BIT
+                    }
+                }
                 Lane::Rev => self.a.v_rev64_4s(vd, va),
                 Lane::Zip(size, false) => self.a.v_zip1(size, vd, va, vb),
                 Lane::Zip(size, true) => self.a.v_zip2(size, vd, va, vb),
