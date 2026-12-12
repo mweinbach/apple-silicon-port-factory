@@ -17,12 +17,29 @@ Generated databases, Ghidra projects, and logs live in gitignored directories (`
 | `tools/debug/live_probe.py` | Universal frame-paced `PORT_CONTROL_DIR` automation, input scripting, PNG capture, and pass/fail reproducer (`cargo opsdb -- live-probe`). See [docs/DIAGNOSTICS.md](../docs/DIAGNOSTICS.md). |
 | `tools/debug/bisect_runtime.py` | Execution-mode knob matrix (`PORT_AOT`, `FAST_NAN`, `LSE2_TRAP`, `STACK_TSO`, `XMM_PIN`, `AW2_JIT`, `AW2_EMU_FAST`) + `O(log N)` `PORT_AOT_SKIP`/`PORT_JIT_SKIP` bisector (`cargo opsdb -- bisect-runtime`). |
 | `tools/debug/x86_oracle.py` | Replays `PORT_NAN_TRACE` / `x86-verify` JSON snapshots (including exact GPR/XMM/YMM/`MXCSR`) on real Rosetta 2 x86-64 hardware (`cargo opsdb -- oracle`). |
+| `tools/perf/verify_register_loops.py` | Checks x86 register loops against a separately compiled Rosetta 2 reference. Audits the interpreter with loop optimization off and on, JIT, and signed static AOT. |
 | `tools/perf/boot_time.sh` | Launches the loader (headless by default) and times boot until the first log line matching `-m REGEX` (default `CreateDXGIFactory`). Supports `-n N` runs and `-s AT[:DUR]` `/usr/bin/sample` captures into `out/perf/`. Build first (`cargo runner-build` or `cargo loader-build`). |
 | `tools/perf/busy.py` | Summarizes a macOS `/usr/bin/sample` file into per-thread busy percentages (filtering idle waits) and hottest leaf paths. |
 | `tools/lldb.sh` | Safe LLDB wrapper that **attaches by PID** after `port-loader` maps guest images (`AW2_WAIT_DEBUGGER`), installs `-b <va\|rva\|name>` breakpoints, and resumes. Includes a timeout watchdog and exit cleanup trap. |
 | `tools/debug/lldb_aw2.py` | LLDB helper commands: `aw2sym <addr>`, `aw2b <va\|rva\|name>`, `aw2bt`, `aw2report [all]`, `aw2info`, `aw2attach`, `aw2go`. |
 | `tools/rosetta_run.sh` | Cargo runner for legacy `x86_64-apple-darwin` Rosetta differential tests (`cargo hybrid-test`). |
 | `tools/jobprof*.py` | Offline analyzers for `x86-runtime` job/frame/GPU/pass profiler traces. |
+
+### Register loop verification
+
+On an Apple Silicon Mac with Rosetta, Xcode, Rust and Zig, run the check from the project root.
+
+```sh
+python3 tools/perf/verify_register_loops.py --trials 48 --seed 673918
+```
+
+The same x86 assembly runs on randomized inputs and boundary cases in a Mach-O reference and
+a Windows guest. Each input records four XMM registers, seven integer registers, and the
+arithmetic flags. The check compares every output bit, balances the guest instruction counts,
+and requires the signed run to execute entirely from its linked code. Two negative controls
+change a reference word and the guest entry point. The first must report the exact mismatch
+and the second must reject the stale object. Inspect `results.json` and the per-mode logs
+under the reported `out/register-verification/run-*` directory. Keep generated binaries local.
 
 ### Built-in crash reports (`crates/win32-rt/src/crash.rs`)
 On an unhandled guest exception, host fault, `__fastfail`, unresolved-import trap, or CRT abort,
