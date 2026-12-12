@@ -53,6 +53,10 @@ if [ -n "$drivers" ]; then
     "$build" --sealed --archives "$drivers/capture/downloads" "$drivers/sealed"
 fi
 host=aarch64-apple-darwin
+# Match rustc's arm64 deployment floor for cc-rs as well. Without an
+# explicit target native dependencies can inherit the build SDK version,
+# even though the app links its static runner for macOS 14.
+export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-11.0}"
 target=${CARGO_TARGET_DIR:-"$PWD/target"}
 programs="port-factory port-runner dxil-metald d3d12-replay vulkan-program vulkan-store"
 examples="native-coverage standalone-coverage vulkan-coverage portable_selection shader_inputs"
@@ -74,6 +78,13 @@ cargo build --locked --release --target "$host" --target-dir "$target" \
 release=$target/$host/release
 python3 -B tools/shader-promotion/compiler_build.py "$audit/events" "$release" \
     --programs $programs --examples $examples > "$audit/hashes"
+python3 -B - "$release/libport_loader.a" <<'PY'
+from pathlib import Path
+import sys
+sys.path.insert(0, "scripts")
+from package_shader_kit import check_static_host
+check_static_host(Path(sys.argv[1]))
+PY
 mkdir -p "$(dirname "$dest")"
 mkdir "$dest"
 for tool in $programs; do

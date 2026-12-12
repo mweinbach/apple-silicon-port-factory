@@ -45,10 +45,18 @@ unexpected executable path fails the build. Use a fresh `CARGO_TARGET_DIR`
 and a new output directory to retry.
 
 A shader identity alone cannot establish that an older archive will link.
-Before writing a full distribution, `package_shader_kit.py` checks for one
-ARM64 text definition of `_port_static_runner_main` in `libport_loader.a`.
-The compiler-only distribution omits this link input. Verify a signed app
-separately to exercise the actual link and launch.
+The build and full distribution checks read every object in
+`libport_loader.a`. Each must target arm64 macOS at or below the static
+runner's 14.0 link target. The kit build sets `MACOSX_DEPLOYMENT_TARGET`
+to 11.0 by default to keep native dependencies aligned with Rust even on
+newer SDKs. A sealed app can require a newer OS for its Metal libraries.
+
+The archive must define `_port_static_runner_main` exactly once in native
+text. The checker reads the Mach-O symbols directly and rejects standalone
+bitcode members. Optional embedded LLVM bitcode can use a newer format
+than the installed Xcode understands. The compiler-only distribution omits
+this link input. Verify a signed app separately to exercise the actual
+link and launch.
 
 ```sh
 scripts/build_shader_kit.sh out/shader-kit

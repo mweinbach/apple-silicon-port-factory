@@ -152,6 +152,33 @@ def executable(name):
     return (name.startswith("bin/") and name[4:] in TOOLS) or name.endswith((".dylib", ".sh", ".py"))
 
 
+def check_host_object(stream, end):
+    """Require a native macOS object usable at the static runner's link target."""
+    require(end - stream.tell() >= 32, "short Mach-O archive member")
+    magic, cpu, _, kind, count, size, _, _ = struct.unpack("<8I", stream.read(32))
+    # mach_header_64, CPU_TYPE_ARM64, MH_OBJECT.
+    require((magic, cpu, kind) == (0xFEEDFACF, 0x0100000C, 1),
+            "expected a native arm64 object in the static archive")
+    limit = stream.tell() + size
+    require(limit <= end and count <= size // 8, "invalid Mach-O command table")
+    target = None
+    for _ in range(count):
+        start = stream.tell()
+        require(start + 8 <= limit, "short Mach-O command")
+        cmd, length = struct.unpack("<II", stream.read(8))
+        require(length >= 8 and length % 8 == 0 and start + length <= limit,
+                "invalid Mach-O command size")
+        require(cmd not in (0x24, 0x25, 0x2F, 0x30), "unexpected legacy deployment target")
+        if cmd == 0x32:  # LC_BUILD_VERSION, required for arm64 macOS
+            require(target is None and length >= 24, "invalid Mach-O build version")
+            platform, target, _, tools = struct.unpack("<4I", stream.read(16))
+            require(platform == 1 and length == 24 + 8 * tools, "expected a macOS build version")
+        stream.seek(start + length)
+    require(stream.tell() == limit and target, "missing macOS deployment target")
+    # Match RUNNER_MIN_MACOS in port-factory's macos_bundle.rs.
+    require(target <= (14 << 16), "static host object requires newer than macOS 14.0")
+
+
 def check_host_objects(stream):
     """Check each member before asking nm for native symbols only."""
     # With --no-llvm-bc, nm silently skips standalone bitcode members.
@@ -187,11 +214,7 @@ def check_host_objects(stream):
         if not objects and not has_names and name == b"//":
             has_names = True
         elif not index:
-            require(end - stream.tell() >= 32, "short Mach-O archive member")
-            magic, cpu, _, kind = struct.unpack("<4I", stream.read(16))
-            # mach_header_64, CPU_TYPE_ARM64, MH_OBJECT.
-            require((magic, cpu, kind) == (0xFEEDFACF, 0x0100000C, 1),
-                    "expected a native arm64 object in the static archive")
+            check_host_object(stream, end)
             objects += 1
         stream.seek(following)
     require(objects, "expected a nonempty static port-loader archive")

@@ -19,8 +19,10 @@ def ar_member(name, payload):
     return header + payload + (b"\n" if len(payload) % 2 else b"")
 
 
-def host_object():
-    return struct.pack("<8I", 0xFEEDFACF, 0x0100000C, 0, 1, 0, 0, 0, 0)
+def host_object(*, platform=1, target=14 << 16, repeats=1):
+    command = struct.pack("<6I", 0x32, 24, platform, target, 0x001B0300, 0)
+    return (struct.pack("<8I", 0xFEEDFACF, 0x0100000C, 0, 1, repeats, len(command) * repeats, 0, 0)
+            + command * repeats)
 
 
 def manifest(names):
@@ -74,6 +76,20 @@ class ShaderKitPackage(unittest.TestCase):
                     host.write_bytes(invalid)
                     kit.check_static_host(host)
 
+    def test_all_objects_must_support_the_macos_link_target(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            host = Path(scratch) / "libport_loader.a"
+            prefix = b"!<arch>\n" + ar_member("host.o", host_object(target=11 << 16))
+            for obj in (host_object(platform=2), host_object(target=(14 << 16) + 1),
+                        host_object(target=0), host_object(repeats=0), host_object(repeats=2),
+                        host_object()[:32] + struct.pack("<I", 0x24) + host_object()[36:],
+                        host_object()[:-4], host_object()[:-4] + struct.pack("<I", 1),
+                        host_object()[:36] + struct.pack("<I", 0) + host_object()[40:]):
+                with self.subTest(member=obj), self.assertRaises(ValueError):
+                    host.write_bytes(prefix + ar_member("later.o", obj))
+                    with host.open("rb") as stream:
+                        kit.check_host_objects(stream)
+
     def test_static_archive_must_export_the_mac_entry_point(self):
         with tempfile.TemporaryDirectory() as scratch:
             host = Path(scratch) / "libport_loader.a"
@@ -116,7 +132,8 @@ class ShaderKitPackage(unittest.TestCase):
                 obj = root / f"{name}.o"
                 archive = root / f"{name}.a"
                 subprocess.run(["/usr/bin/clang", "-arch", "arm64", "-c", "-x", "assembler",
-                                "-", "-o", obj], input=source, text=True, check=True)
+                                "-mmacosx-version-min=14.0", "-", "-o", obj],
+                               input=source, text=True, check=True)
                 subprocess.run(["/usr/bin/ar", "-rcs", archive, obj], check=True)
                 if name == "port_static_runner_main":
                     kit.check_static_host(archive)
@@ -145,7 +162,7 @@ class ShaderKitPackage(unittest.TestCase):
                     archive = root / f"{native}.a"
                     subprocess.run(
                         ["/usr/bin/clang", "-arch", "arm64", "-c", "-x", "assembler",
-                         "-", "-o", obj],
+                         "-mmacosx-version-min=14.0", "-", "-o", obj],
                         input=asm, text=True, cwd=root, check=True)
                     subprocess.run(["/usr/bin/ar", "-rcs", archive, obj], check=True)
                     if native == entry:
