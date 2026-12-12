@@ -528,6 +528,13 @@ fn indirect_branch_ic_emitter_encodes_zero_relocs_and_uses_ic_table() {
                             has_branch_to(hot, 0x2000, ras_on, stubs.plain_call_ic),
                             "{ins}: way-0 plain_call_ic dispatch must stay in hot path"
                         );
+                        if ras_on {
+                            // AOT can turn the final direct link into a
+                            // fallthrough only if the landing pad is last.
+                            assert_eq!(hot[main - 2], want_blr_x1, "{ins}: misplaced indirect call");
+                            assert_eq!(hot[main - 1] >> 26, 0b000101, "{ins}: expected a landing branch");
+                            assert!(tr.links.iter().any(|&(at, ip)| at == main - 1 && ip == ins.next_ip()));
+                        }
                         assert!(!cold.is_empty(), "{ins}: IC way-1/miss tail must live in cold section");
                     }
                     Term::JmpR | Term::JmpM => {

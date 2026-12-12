@@ -1207,7 +1207,18 @@ impl Tr<'_> {
         self.a.addsub_rr(true, true, true, ZR, T2, T0, 0); // cmp x2, x0
         let miss_ne = self.a.bcond(NE);
         // Bit 0 == 1 catches both cached `DF_PLAIN`/fast entries and `IcSet::EMPTY` (`code == 1`).
-        let miss_tag = self.a.tbnz(T1, 0);
+        // Keep both way-0 paths hot. AOT puts consecutive guest blocks
+        // together. Put the host thunk first so a guest return can fall
+        // through the final link into the next hot block.
+        let (miss_tag, plain_land) = if self.aot && self.ras_miss != 0 {
+            let guest = self.a.tbz(T1, 0);
+            self.a.bl_to(self.plain_call_ic);
+            let plain = self.a.b();
+            self.a.bind(guest);
+            (None, Some(plain))
+        } else {
+            (Some(self.a.tbnz(T1, 0)), None)
+        };
         let hot_hit = self.a.pos;
         let unal_fix = if pushpop_enabled() {
             self.a.str_pre(T3, g(4), -8);
@@ -1249,14 +1260,17 @@ impl Tr<'_> {
             self.a.br(T1);
             None
         };
-        // Keep way-0 cached plain/fast dispatch right in the hot section (same cache line).
-        self.a.bind(miss_tag);
-        if let Some(land) = hot_landing {
-            self.a.bl_to(self.plain_call_ic);
-            let b_land = self.a.b();
-            self.a.patch(b_land, land);
-        } else {
-            self.a.b_to(self.plain_call_ic);
+        if let Some(tag) = miss_tag {
+            self.a.bind(tag);
+            if let Some(land) = hot_landing {
+                self.a.bl_to(self.plain_call_ic);
+                let b_land = self.a.b();
+                self.a.patch(b_land, land);
+            } else {
+                self.a.b_to(self.plain_call_ic);
+            }
+        } else if let (Some(plain), Some(land)) = (plain_land, hot_landing) {
+            self.a.patch(plain, land);
         }
         self.ic_colds.push(IcCold::Call {
             miss_ne,
