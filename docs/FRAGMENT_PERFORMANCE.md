@@ -440,6 +440,43 @@ pipeline failed under their cache-only policies. These checks establish
 the emitted code and fallback behavior. Comparing frame times requires
 the separate gameplay protocol.
 
+### Why the next three branches stayed
+
+When the gradient axes have nearly equal lengths, the filter guards a
+small squared distance against underflow. An experiment scaled just the
+off-diagonal term and shared one square root across both paths. It saved
+three reachable branches and two operations in total, while adding two
+selects. The first checked entry went from 117 branches and 32 selects
+to 114 and 34. The cutout entry went from 132 and 35 to 129 and 37.
+
+The [near-tie test](../tools/shader-promotion/gradient-math/README.md#nearly-equal-axes)
+matched the original calculation on 4,328,521,728 pairs per validation
+mode. Squaring without the small-distance guard lost 1,056,964,608
+lengths at ties. Rounding a product before the addition changed 151
+host samples at the adjacent separation. The fused reference matched
+the device in all of those cases.
+
+Each scene had one new M3 Ultra launch with four productive draws of
+the first recipe. For each draw we restored the same inputs for 14
+renders and checked five color targets and depth against the signed
+native control. Every attachment matched. The table reports medians
+from the original GPU timestamps. Each checked interval includes the
+device check and both indirect commands.
+
+| GPU interval per draw | Forest, ms | Shore, ms |
+|---|---:|---:|
+| Earlier rank bounds | 5.040 | 5.833 |
+| Rank bounds with the two changes above | 4.865 | 5.858 |
+| Also sharing the small-distance root | 5.001 | 5.957 |
+
+Sharing that root was slower on three of four draws in each scene.
+The median paired increases were 1.35% and 2.35%. A repeated,
+unchanged fragment in the same sequences moved by a median absolute
+2.54% and 2.31% respectively. These single observations per arm and
+draw give no reliable speedup. The compiler keeps the original guard
+and the regression suite keeps the experiment. The intervals exclude
+other frame work and provide no comparison with the Apple converter.
+
 ### Live values after gradient reuse
 
 The [AIR liveness tool](../tools/shader-promotion/AIR_LIVENESS.md)
