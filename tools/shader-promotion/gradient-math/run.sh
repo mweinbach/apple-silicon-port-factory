@@ -16,7 +16,8 @@ shasum -a256 "${inputs[@]}" >control.sha256
 cp "${inputs[@]}" .
 # These probes exercise both variants of the emitter. Fail on template drift.
 for literal in 'PFSquarePlan{{float2(0), 0.0f, 129, 128}}' \
-               '"fp.span * 0.25f"' '"(fp.span / 2.0f) * 0.5f"'; do
+               '"fp.span * 0.25f"' '"(fp.span / 2.0f) * 0.5f"' \
+               '"span * 0.25f"' '"(span / 2.0f) * 0.5f"'; do
     test "$(grep -Fc -- "$literal" lod.rs)" = 1
 done
 sed 's/float d = length(float2(a - c, b));/float d = sqrt(dot(float2(a - c, b), float2(a - c, b)));/' ellipse.metal >negative.metal

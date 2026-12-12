@@ -165,9 +165,14 @@ fn quarter_offsets_and_zero_gradients_only_change_their_checked_expressions() {
                     expected = expected.replace(old, new);
                 }
                 if prepared_quarters {
-                    let scale = "(fp.span / 2.0f) * 0.5f";
-                    assert_eq!(fast.matches(scale).count(), 1);
-                    expected = expected.replace(scale, "fp.span * 0.25f");
+                    let span = if fast.contains("auto fp = pf_square(line, pf_tex.get_width()") {
+                        "fp.span"
+                    } else {
+                        "span"
+                    };
+                    let scale = format!("({span} / 2.0f) * 0.5f");
+                    assert_eq!(fast.matches(&scale).count(), 1);
+                    expected = expected.replace(&scale, &format!("{span} * 0.25f"));
                 }
                 assert_eq!(after.msl, format!("{head}{split}{expected}"));
                 let count = after.optimizations.len();
@@ -184,5 +189,106 @@ fn quarter_offsets_and_zero_gradients_only_change_their_checked_expressions() {
                 assert_eq!(before, after);
             }
         }
+    }
+}
+
+#[test]
+fn scale_new_and_reused_squares_inside_one_checked_handle_filter() {
+    let rs = dual_sampler_layout();
+    let opts = options();
+    let req = CompileRequest::new(MIXED, Some(&rs), &opts);
+    for prepared_quarters in [false, true] {
+        let p = Passes {
+            prepared_planes: true,
+            prepared_quarters,
+            ..flags()
+        };
+        let old = translate_with_passes(
+            &req,
+            Passes {
+                prepared_handles: false,
+                ..p
+            },
+        )
+        .unwrap();
+        let new = translate_with_passes(&req, p).unwrap();
+        assert_eq!(old.access, new.access);
+        assert_eq!(old.reflection, new.reflection);
+        assert_eq!(old.fragment_gradients, new.fragment_gradients);
+        let marker = "namespace pf_filtered {";
+        let (original, before) = old.msl.split_once(marker).unwrap();
+        let (ordinary, after) = new.msl.split_once(marker).unwrap();
+        assert_eq!(original, ordinary);
+        assert_eq!(before.matches("auto fp = pf_square(").count(), 2);
+        assert_eq!(after.matches("auto fp = pf_square(").count(), 1);
+        assert!(after.contains("auto fp = pf_square(line, pf_tex.get_width(), pf_dx, pf_dy);"));
+        assert_eq!(after.matches("pf_tex.get_num_mip_levels()").count(), 1);
+        for (helper, plan) in [
+            ("pf_ready_single_line", "pf_square_plan(pf_dx, pf_dy)"),
+            ("pf_ready_planned", "line"),
+        ] {
+            let body = after
+                .split_once(&format!(" {helper}("))
+                .unwrap()
+                .1
+                .split_once("\n}")
+                .unwrap()
+                .0;
+            let null = body.find("if (is_null_texture(t.tex)) return ").unwrap();
+            let slot = body.find("->slots[").unwrap();
+            let sample = body
+                .find(&format!(
+                    "return pf_short_handle(t.tex, smp, pf_pos, pf_dx, pf_dy, {plan});"
+                ))
+                .unwrap();
+            assert!(null < slot && slot < sample);
+            assert!(!body.contains("get_width()") && !body.contains("get_num_mip_levels()"));
+        }
+        for guard in [
+            "is_null_texture(",
+            "pf_indexed_fault(",
+            "discard_fragment();",
+            "pf_square_plan(",
+            "dfdx(",
+            "dfdy(",
+        ] {
+            assert_eq!(
+                after.matches(guard).count(),
+                before.matches(guard).count(),
+                "{guard}"
+            );
+        }
+
+        // The RGBA record path calls the ordinary helper outside the
+        // namespace. Compare the two actual filter bodies in their scopes.
+        assert_eq!(before.matches("return pf_short_apply(t, smp,").count(), 2);
+        for (scope, name) in [
+            (original, "float4 pf_short_apply("),
+            (after, "float4 pf_short_handle("),
+        ] {
+            let filter = scope
+                .split_once(name)
+                .unwrap()
+                .1
+                .split_once("\n}")
+                .unwrap()
+                .0;
+            assert_eq!(filter.matches("if (one) return a;").count(), 1);
+            assert_eq!(filter.matches("if (l == base) return a;").count(), 1);
+        }
+
+        // An independent one-tap caller still uses the footprint interface.
+        let separate = translate_with_passes(
+            &req,
+            Passes {
+                prepared_planes: false,
+                ..p
+            },
+        )
+        .unwrap();
+        let (_, fast) = separate.msl.split_once(marker).unwrap();
+        assert!(fast.contains("float inputLod, float2 span, bool single, float last"));
+        assert!(fast.contains("pf_ready_grad_plane("));
+        assert!(!fast.contains("pf_tex.get_width()"));
     }
 }

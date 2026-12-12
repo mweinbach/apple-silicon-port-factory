@@ -167,10 +167,18 @@ impl SampleGuards {
         let handles = passes.prepared_handles
             && (shared_isotropic || !self.footprints.is_empty() || !single_lines.is_empty());
         let quarters = handles && passes.prepared_quarters;
+        // The two checked line helpers can share the complete scale and
+        // sample calculation. A separate isotropic caller still needs
+        // the general footprint interface until it uses a square plan.
+        let share_square =
+            handles && squares && !single_lines.is_empty() && (!shared_isotropic || planes);
         let apply = if handles || color != GradientColor::Rgba {
             use super::super::lod::LineInput;
             let input = if handles {
-                LineInput::Handle { quarters }
+                LineInput::Handle {
+                    quarters,
+                    square: share_square,
+                }
             } else {
                 LineInput::Record
             };
@@ -178,9 +186,13 @@ impl SampleGuards {
         } else {
             color.apply()
         };
-        let arg = if handles { "t.tex" } else { "t" };
+        let (arg, footprint) = if handles {
+            ("t.tex", "fp.lod, fp.span, fp.taps == 1u")
+        } else {
+            ("t", "fp")
+        };
         let filtered = format!(
-            "  return {apply}({arg}, smp, as_type<float>(uint(smp.meta)), pf_pos, fp, last);\n}}\n"
+            "  return {apply}({arg}, smp, as_type<float>(uint(smp.meta)), pf_pos, {footprint}, last);\n}}\n"
         );
         let params = "float2 pf_dx, float2 pf_dy";
         if !single_lines.is_empty() {
@@ -194,14 +206,20 @@ impl SampleGuards {
                 params,
                 color,
             );
-            helpers.push_str("  float last = float(t.tex.get_num_mip_levels() - 1u);\n");
-            helpers.push_str(if squares {
-                "  auto fp = pf_square(pf_square_plan(pf_dx, pf_dy), t.tex.get_width(), pf_dx, pf_dy);\n"
+            if share_square {
+                helpers.push_str(
+                    "  return pf_short_handle(t.tex, smp, pf_pos, pf_dx, pf_dy, pf_square_plan(pf_dx, pf_dy));\n}\n",
+                );
             } else {
-                "  float2 size = float2(t.tex.get_width(), t.tex.get_height());
+                helpers.push_str("  float last = float(t.tex.get_num_mip_levels() - 1u);\n");
+                helpers.push_str(if squares {
+                    "  auto fp = pf_square(pf_square_plan(pf_dx, pf_dy), t.tex.get_width(), pf_dx, pf_dy);\n"
+                } else {
+                    "  float2 size = float2(t.tex.get_width(), t.tex.get_height());
   auto fp = pf_footprint(0xb2000000u, size, pf_dx, pf_dy);\n"
-            });
-            helpers.push_str(&filtered);
+                });
+                helpers.push_str(&filtered);
+            }
         }
         if !planes {
             super::color_header(
@@ -260,16 +278,21 @@ impl SampleGuards {
             },
             color,
         );
-        helpers.push_str("  float last = float(t.tex.get_num_mip_levels() - 1u);\n");
-        helpers.push_str(if squares {
-            "  auto fp = pf_square(line, t.tex.get_width(), pf_dx, pf_dy);\n"
+        if share_square {
+            helpers
+                .push_str("  return pf_short_handle(t.tex, smp, pf_pos, pf_dx, pf_dy, line);\n}\n");
         } else {
-            "  uint2 size = uint2(t.tex.get_width(), t.tex.get_height());
+            helpers.push_str("  float last = float(t.tex.get_num_mip_levels() - 1u);\n");
+            helpers.push_str(if squares {
+                "  auto fp = pf_square(line, t.tex.get_width(), pf_dx, pf_dy);\n"
+            } else {
+                "  uint2 size = uint2(t.tex.get_width(), t.tex.get_height());
   auto fp = pf_matches_plan(line, 0xb2000000u, size)
       ? pf_rescale(line, size.x)
       : pf_footprint(0xb2000000u, float2(size), pf_dx, pf_dy);\n"
-        });
-        helpers.push_str(&filtered);
+            });
+            helpers.push_str(&filtered);
+        }
         let endpoints = passes.prepared_endpoints && !plan.shared_levels.is_empty();
         if !plan.shared_levels.is_empty() {
             header(

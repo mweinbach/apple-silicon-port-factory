@@ -198,7 +198,7 @@ const RESCALE_FOOTPRINT: &str = "  uint pf_limits = uint(smp.meta >> 32);
 #[derive(Clone, Copy)]
 pub(super) enum LineInput {
     Record,
-    Handle { quarters: bool },
+    Handle { quarters: bool, square: bool },
 }
 
 // Both callers load the same texture. Keep the full type for the
@@ -225,11 +225,23 @@ pub(super) fn short_apply(
     writeln!(
         s,
         "static __attribute__((noinline)) {ty} {name}(
-    {parameter},
-    constant PFSampler& smp, float bias, float2 pf_pos, PFFootprint fp, float last) {{
-  float lod = fp.lod + bias;"
+    {parameter},"
     )
     .unwrap();
+    // For a handle the short filter only needs to distinguish a single
+    // tap from a pair. Keep that decision as a predicate across the call.
+    s.push_str(match input {
+        LineInput::Record => "    constant PFSampler& smp, float bias, float2 pf_pos, PFFootprint fp, float last) {
+  float lod = fp.lod + bias;\n",
+        LineInput::Handle { square: false, .. } => "    constant PFSampler& smp, float bias, float2 pf_pos, float inputLod, float2 span, bool single, float last) {
+  float lod = inputLod + bias;\n",
+        // Both wrappers have already checked the texture and selected
+        // the sampler. Scale once here for a new or a reused square plan.
+        LineInput::Handle { square: true, .. } => "    constant PFSampler& smp, float2 pf_pos, float2 pf_dx, float2 pf_dy, PFSquarePlan line) {
+  auto fp = pf_square(line, pf_tex.get_width(), pf_dx, pf_dy);
+  float last = float(pf_tex.get_num_mip_levels() - 1u);
+  float lod = fp.lod + as_type<float>(uint(smp.meta));\n",
+    });
     sample_pair_body(s, guards, color, input);
     name
 }
@@ -241,17 +253,28 @@ fn sample_pair_body(
     input: LineInput,
 ) {
     let ty = color.msl();
-    let texture = match input {
-        LineInput::Record => "t.tex",
-        LineInput::Handle { .. } => "pf_tex",
+    let (texture, one) = match input {
+        LineInput::Record => ("t.tex", "fp.taps == 1u"),
+        LineInput::Handle { square: true, .. } => ("pf_tex", "fp.taps == 1u"),
+        LineInput::Handle { square: false, .. } => ("pf_tex", "single"),
     };
     // Halving is exact until underflow. With gradual underflow an
     // inexact first half rounds to an even subnormal, so its next
     // half is exact. With flushing both paths then produce signed zero.
-    let delta = if matches!(input, LineInput::Handle { quarters: true }) {
-        "fp.span * 0.25f"
-    } else {
-        "(fp.span / 2.0f) * 0.5f"
+    let delta = match input {
+        LineInput::Handle {
+            quarters: true,
+            square: true,
+        } => "fp.span * 0.25f",
+        LineInput::Handle {
+            quarters: true,
+            square: false,
+        } => "span * 0.25f",
+        LineInput::Handle {
+            quarters: false,
+            square: false,
+        } => "(span / 2.0f) * 0.5f",
+        _ => "(fp.span / 2.0f) * 0.5f",
     };
     let suffix = color.suffix();
     // The upper endpoint is a finite nonnegative mip index. Take it
@@ -268,7 +291,7 @@ fn sample_pair_body(
         "  float base = floor(l);
   auto sample_at = [&](float2 uv, float l) {{ return {texture}.sample(smp.state, uv, level(l), int2(0, 0)){suffix}; }};
   float2 delta = {delta};
-  bool one = fp.taps == 1u;
+  bool one = {one};
   float2 first = select(pf_pos - delta, pf_pos, bool2(one));
   float2 second = pf_pos + delta;
   auto at = [&](float m) {{

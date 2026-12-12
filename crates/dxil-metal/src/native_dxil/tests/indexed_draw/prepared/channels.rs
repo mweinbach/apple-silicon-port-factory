@@ -177,6 +177,13 @@ fn checked_texture_value_is_taken_after_the_same_null_guard() {
             let (head, fast) = new.msl.split_once(marker).unwrap();
             assert_eq!(head, base);
             assert_eq!(fast.matches(&format!("{ty} pf_short_handle(")).count(), 1);
+            assert!(fast.contains("float inputLod, float2 span, bool single, float last"));
+            assert!(fast.contains("bool one = single;"));
+            assert_eq!(
+                fast.matches("pf_pos, fp.lod, fp.span, fp.taps == 1u, last)")
+                    .count(),
+                2
+            );
             assert_eq!(
                 fast.matches("texture2d<float, access::sample> pf_tex,")
                     .count(),
