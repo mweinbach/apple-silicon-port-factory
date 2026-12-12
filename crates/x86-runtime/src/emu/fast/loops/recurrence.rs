@@ -12,6 +12,7 @@ mod scalar;
 pub(in crate::emu) mod scale;
 pub(in crate::emu) use self::bits::{Bits, Transform, INDEX_MASKS};
 pub(super) use self::induction::Induction;
+pub(in crate::emu) use self::induction::PackedSeries;
 pub(in crate::emu) use self::packed::{Packed, Shuffle, Sum};
 pub(in crate::emu) use self::scalar::Scalar;
 

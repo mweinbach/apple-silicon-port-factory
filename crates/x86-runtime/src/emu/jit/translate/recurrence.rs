@@ -2,6 +2,7 @@
 //! budget permits. This is shared by JIT and signed Mach-O emission.
 
 mod bits;
+mod moving;
 mod scale;
 
 use super::*;

@@ -19,59 +19,86 @@ enum Work {
     Accumulate { map: Map, rhs: u8, sum: Sum },
 }
 
-impl Series {
-    pub(super) fn parse(expr: &[FastOp], count: u8) -> Option<Self> {
-        let (step, prefix) = expr.split_last()?;
-        if !xmm(step)
-            || step.kind != K_VINT_RR
-            || step.x & 63 > VI_PSUBQ
-            || lhs(step) != step.r0
-            || step.r1 == step.r0
+/// A single transforming operation followed by an independent
+/// accumulation and a step. Its proof is shared with native emission.
+pub(in crate::emu) struct PackedSeries {
+    pub step: FastOp,
+    pub transform: FastOp,
+    pub sum: Sum,
+    map: Map,
+}
+
+fn split_step(expr: &[FastOp]) -> Option<(&FastOp, &[FastOp])> {
+    let (step, prefix) = expr.split_last()?;
+    if !xmm(step)
+        || step.kind != K_VINT_RR
+        || step.x & 63 > VI_PSUBQ
+        || lhs(step) != step.r0
+        || step.r1 == step.r0
+    {
+        return None;
+    }
+    Some((step, prefix))
+}
+
+impl PackedSeries {
+    pub(in crate::emu) fn parse(expr: &[FastOp], count: u8) -> Option<Self> {
+        let (step, prefix) = split_step(expr)?;
+        // Packed proves the use-def chain up to the accumulator and
+        // any trailing copies. Resolve the one changing input through
+        // leading copies. Neither invariant source may be overwritten.
+        let p = Packed::parse(prefix, count)?;
+        let (ops, src, size) = match p.sum {
+            Sum::Lanes { src, size, .. } => (&prefix[..p.slot], src, size),
+            Sum::Mask { .. } => {
+                let (mask, ops) = prefix[..p.slot].split_last()?;
+                if mask.x != 0 {
+                    return None;
+                }
+                (ops, mask.r1, 4)
+            }
+        };
+        let (transform, copies) = ops.split_last()?;
+        if transform.r0 != src || transform.r1 == step.r0 {
+            return None;
+        }
+        let mut input = lhs(transform);
+        for op in copies.iter().rev() {
+            if op.kind != K_VSHUF_RR || op.x & 63 != VS_MOV || op.r0 != input {
+                return None;
+            }
+            input = op.r1;
+        }
+        if input != step.r0
+            || prefix
+                .iter()
+                .any(|o| xmm(o) && [step.r0, step.r1, transform.r1].contains(&o.r0))
         {
             return None;
         }
+        let map = Map::parse(transform, size)?;
+        Some(Self {
+            step: *step,
+            transform: *transform,
+            sum: p.sum,
+            map,
+        })
+    }
+}
+
+impl Series {
+    pub(super) fn parse(expr: &[FastOp], count: u8) -> Option<Self> {
+        let (step, prefix) = split_step(expr)?;
         let work = if let Some(shuffle) = Shuffle::parse(prefix) {
             if shuffle.dst != step.r0 {
                 return None;
             }
             Work::Shuffle(shuffle.folded_indices(1)?)
         } else {
-            // Packed proves the use-def chain up to the accumulator and
-            // any trailing copies. Resolve the one changing input through
-            // leading copies. Neither invariant source may be overwritten.
-            let p = Packed::parse(prefix, count)?;
-            let (ops, src, size) = match p.sum {
-                Sum::Lanes { src, size, .. } => (&prefix[..p.slot], src, size),
-                Sum::Mask { .. } => {
-                    let (mask, ops) = prefix[..p.slot].split_last()?;
-                    if mask.x != 0 {
-                        return None;
-                    }
-                    (ops, mask.r1, 4)
-                }
-            };
-            let (transform, copies) = ops.split_last()?;
-            if transform.r0 != src || transform.r1 == step.r0 {
-                return None;
-            }
-            let mut input = lhs(transform);
-            for op in copies.iter().rev() {
-                if op.kind != K_VSHUF_RR || op.x & 63 != VS_MOV || op.r0 != input {
-                    return None;
-                }
-                input = op.r1;
-            }
-            if input != step.r0
-                || prefix
-                    .iter()
-                    .any(|o| xmm(o) && [step.r0, step.r1, transform.r1].contains(&o.r0))
-            {
-                return None;
-            }
-            let map = Map::parse(transform, size)?;
+            let p = PackedSeries::parse(expr, count)?;
             Work::Accumulate {
-                map,
-                rhs: transform.r1,
+                map: p.map,
+                rhs: p.transform.r1,
                 sum: p.sum,
             }
         };

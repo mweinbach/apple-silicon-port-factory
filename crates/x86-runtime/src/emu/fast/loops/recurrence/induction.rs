@@ -6,6 +6,7 @@ use super::*;
 
 mod integer;
 mod vector;
+pub(in crate::emu) use self::vector::PackedSeries;
 
 pub(in crate::emu::fast::loops) struct Induction {
     count: Count,
