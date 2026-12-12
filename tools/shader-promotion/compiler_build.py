@@ -3,7 +3,6 @@
 import argparse
 import hashlib
 import json
-import mmap
 from pathlib import Path
 import os
 import re
@@ -89,11 +88,29 @@ def verified_build(transcript, crate):
     return result, events
 
 
+# A release kit includes a static host archive much larger than any one
+# shader. Search the same bytes we hash, including identities split by I/O.
+PROGRAM_CHUNK_SIZE = 256 * 1024
+
+
 def program_hash(executable, expected):
-    with executable.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as image:
-        if expected is not None and image.find(expected.encode("ascii")) < 0:
-            raise ValueError(f"native compiler identity absent from executable {executable.name}")
-        return hashlib.sha256(image).hexdigest()
+    needle = checked_id([expected]).encode("ascii") if expected is not None else None
+    overlap = b""
+    digest = hashlib.sha256()
+    with executable.open("rb") as stream:
+        while block := stream.read(PROGRAM_CHUNK_SIZE):
+            digest.update(block)
+            if needle is not None:
+                window = overlap + block
+                if needle in window:
+                    needle = None
+                else:
+                    overlap = window[1 - len(needle):]
+        if not stream.tell():
+            raise ValueError(f"empty program {executable.name}")
+    if needle is not None:
+        raise ValueError(f"native compiler identity absent from executable {executable.name}")
+    return digest.hexdigest()
 
 
 def verify(transcript, executable, crate):

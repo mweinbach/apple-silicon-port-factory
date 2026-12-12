@@ -71,6 +71,30 @@ class CompilerBuild(unittest.TestCase):
                     self.assertNotIn(key, keys)
                     keys.add(key)
 
+    def test_identity_across_chunk_boundaries_hashes_every_byte(self):
+        identity = "0123456789abcdef" * 2
+        for chunk in (7, 32, 67):
+            with patch.object(check, "PROGRAM_CHUNK_SIZE", chunk):
+                for position in range(chunk + 1):
+                    data = b"\x01" * position + identity.encode() + bytes(range(256))
+                    self.exe.write_bytes(data)
+                    with self.subTest(chunk=chunk, position=position):
+                        self.assertEqual(check.program_hash(self.exe, identity),
+                                         hashlib.sha256(data).hexdigest())
+
+    def test_partial_identity_and_empty_fixture_are_rejected(self):
+        identity = self.identity.encode()
+        with patch.object(check, "PROGRAM_CHUNK_SIZE", 11):
+            for data in (identity[:-1], identity[:16] + b"\0" + identity[16:],
+                         identity[:15] + b"!" + identity[16:]):
+                self.exe.write_bytes(data)
+                with self.assertRaisesRegex(ValueError, "identity absent"):
+                    check.program_hash(self.exe, self.identity)
+                self.assertEqual(check.program_hash(self.exe, None), hashlib.sha256(data).hexdigest())
+        self.exe.write_bytes(b"")
+        with self.assertRaisesRegex(ValueError, "empty"):
+            check.program_hash(self.exe, None)
+
     def test_verified_reuse(self):
         result = self.run_check()
         self.assertTrue(result["reused_library"])
