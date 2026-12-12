@@ -137,6 +137,89 @@ fn checked_gradient_arithmetic_has_one_width_and_keeps_all_lookups() {
 }
 
 #[test]
+fn checked_texture_value_is_taken_after_the_same_null_guard() {
+    let rs = dual_sampler_layout();
+    let opts = options();
+    for (code, ty) in [
+        (RED, "float"),
+        (PAIR, "float2"),
+        (TRIPLE, "float3"),
+        (FILTERS, "float4"),
+    ] {
+        let req = CompileRequest::new(code, Some(&rs), &opts);
+        let compile = |p| translate_with_passes(&req, p).unwrap();
+        let enable = |p| Passes {
+            prepared_handles: true,
+            ..p
+        };
+        for off in [
+            Passes {
+                prepared_gradients: false,
+                ..flags()
+            },
+            Passes {
+                shared_line_samples: false,
+                ..flags()
+            },
+        ] {
+            assert_eq!(compile(off), compile(enable(off)));
+        }
+        for line_blends in [false, true] {
+            let p = Passes {
+                line_blends,
+                prepared_channels: true,
+                ..flags()
+            };
+            let old = compile(p);
+            let mut new = compile(enable(p));
+            let marker = "namespace pf_filtered {";
+            let (base, prior) = old.msl.split_once(marker).unwrap();
+            let (head, fast) = new.msl.split_once(marker).unwrap();
+            assert_eq!(head, base);
+            assert_eq!(fast.matches(&format!("{ty} pf_short_handle(")).count(), 1);
+            assert_eq!(
+                fast.matches("texture2d<float, access::sample> pf_tex,")
+                    .count(),
+                1
+            );
+            assert_eq!(
+                fast.matches("return pf_tex.sample(smp.state, uv,").count(),
+                1
+            );
+            assert_eq!(
+                fast.matches("return pf_short_handle(t.tex, smp,").count(),
+                2
+            );
+            for token in [
+                "is_null_texture(",
+                "t.tex.get_num_mip_levels()",
+                "pf_indexed_fault(",
+                "as_type<float>(uint(smp.meta))",
+                "discard_fragment();",
+            ] {
+                assert_eq!(
+                    fast.matches(token).count(),
+                    prior.matches(token).count(),
+                    "{token}"
+                );
+            }
+            for name in ["pf_ready_planned", "pf_ready_grad_plane"] {
+                let part = fast.split_once(&format!("{ty} {name}(")).unwrap().1;
+                let body = part.split_once("return pf_short_handle(").unwrap().0;
+                let (guard, access) = body.split_once("t.tex.get_num_mip_levels()").unwrap();
+                assert!(guard.contains(&format!("if (is_null_texture(t.tex)) return {ty}(0);")));
+                assert!(!access.contains("is_null_texture("));
+            }
+            let n = new.optimizations.len();
+            new.optimizations.retain(|o| o.pass != "prepared_handles");
+            assert_eq!(new.optimizations.len() + 1, n);
+            new.msl.clone_from(&old.msl);
+            assert_eq!(new, old);
+        }
+    }
+}
+
+#[test]
 #[ignore = "requires the offline Metal toolchain"]
 fn offline_gradient_prefixes_keep_both_entries_and_the_preflight() {
     use crate::spirv_metal::{MetalTarget, MetalToolchain};
@@ -145,28 +228,35 @@ fn offline_gradient_prefixes_keep_both_entries_and_the_preflight() {
     for code in [RED, PAIR, TRIPLE] {
         let req = CompileRequest::new(code, Some(&rs), &opts);
         for line_blends in [false, true] {
-            let output = translate_with_passes(
-                &req,
-                Passes {
-                    prepared_channels: true,
-                    line_blends,
-                    ..flags()
-                },
-            )
-            .unwrap();
-            assert!(output.msl.contains("pf_short_color("));
-            for target in [
-                MetalTarget::macos(26, 0),
-                MetalTarget::macos(27, 0),
-                MetalTarget::ios(26, 0),
-            ] {
-                let tools = MetalToolchain::discover(target).unwrap();
-                let bytes = tools.compile(&output.msl).unwrap();
-                let exports = crate::formats::metal_exports(&bytes).unwrap();
-                assert_eq!(exports.len(), 3);
-                assert_eq!(exports.get("paint"), Some(&1));
-                assert_eq!(exports.get("paint_pf_filtered_v1"), Some(&1));
-                assert_eq!(exports.get("paint_pf_filters_v1"), Some(&2));
+            for prepared_handles in [false, true] {
+                let output = translate_with_passes(
+                    &req,
+                    Passes {
+                        prepared_channels: true,
+                        prepared_handles,
+                        line_blends,
+                        ..flags()
+                    },
+                )
+                .unwrap();
+                assert!(output.msl.contains(if prepared_handles {
+                    "pf_short_handle("
+                } else {
+                    "pf_short_color("
+                }));
+                for target in [
+                    MetalTarget::macos(26, 0),
+                    MetalTarget::macos(27, 0),
+                    MetalTarget::ios(26, 0),
+                ] {
+                    let tools = MetalToolchain::discover(target).unwrap();
+                    let bytes = tools.compile(&output.msl).unwrap();
+                    let exports = crate::formats::metal_exports(&bytes).unwrap();
+                    assert_eq!(exports.len(), 3);
+                    assert_eq!(exports.get("paint"), Some(&1));
+                    assert_eq!(exports.get("paint_pf_filtered_v1"), Some(&1));
+                    assert_eq!(exports.get("paint_pf_filters_v1"), Some(&2));
+                }
             }
         }
     }

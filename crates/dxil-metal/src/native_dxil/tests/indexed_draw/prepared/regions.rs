@@ -53,7 +53,14 @@ fn only_the_mip_region_query_requires_a_live_view() {
     ] {
         assert_eq!(
             translate_with_passes(&req, off).unwrap(),
-            translate_with_passes(&req, enable(off)).unwrap()
+            translate_with_passes(
+                &req,
+                Passes {
+                    prepared_inert: true,
+                    ..enable(off)
+                }
+            )
+            .unwrap()
         );
     }
 
@@ -63,7 +70,26 @@ fn only_the_mip_region_query_requires_a_live_view() {
             ..flags
         };
         let old = translate_with_passes(&req, p).unwrap();
+        let inert = |p| Passes {
+            prepared_inert: true,
+            ..p
+        };
+        assert_eq!(old, translate_with_passes(&req, inert(p)).unwrap());
         let new = translate_with_passes(&req, enable(p)).unwrap();
+        let mut checked = translate_with_passes(&req, inert(enable(p))).unwrap();
+        let n = checked.optimizations.len();
+        checked.optimizations.retain(|o| o.pass != "prepared_inert");
+        assert_eq!(checked.optimizations.len() + 1, n);
+        // Only remove the slot comparison. In particular, the selector
+        // must still reject a non-null inert record before choosing this path.
+        let zero = "(pf_index == 0ul) | ";
+        assert_eq!(new.msl.matches(zero).count(), 1);
+        assert!(new.msl.contains(
+            "if (!is_null_texture(reinterpret_cast<constant View*>(d->views)->tex)) return 10u;"
+        ));
+        assert_eq!(checked.msl, new.msl.replace(zero, ""));
+        checked.msl.clone_from(&new.msl);
+        assert_eq!(checked, new);
         assert_eq!(
             new.optimizations
                 .iter()

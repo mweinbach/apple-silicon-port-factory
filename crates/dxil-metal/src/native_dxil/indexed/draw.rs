@@ -338,12 +338,22 @@ fn lookup(
         // texture null test before any member call, and keep the same
         // rejection path and the same first-fault ordering.
         let ty = crate::native_dxil::texture::descriptor_type(a, false)?;
-        writeln!(s,
+        // The preflight unconditionally rejects a non-null record zero.
+        // In this live region that slot and every other null must fault.
+        // Other lookups still distinguish an absent record from a written null.
+        let zero = if plan.prepared_inert {
+            ""
+        } else {
+            "(pf_index == 0ul) | "
+        };
+        writeln!(
+            s,
             "    ulong pf_index;
     (void)pf_ready_slot(pf_pages, v{v} - pf_texture_base, fits, pf_index);
     pf_texture_slot = pf_records + 3ul * pf_index;
-    denied = (pf_index == 0ul) | is_null_texture(reinterpret_cast<constant {ty}*>(pf_texture_slot)->tex);"
-        ).unwrap();
+    denied = {zero}is_null_texture(reinterpret_cast<constant {ty}*>(pf_texture_slot)->tex);"
+        )
+        .unwrap();
         return Ok(());
     }
     let shared = match site {

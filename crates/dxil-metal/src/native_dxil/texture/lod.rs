@@ -197,26 +197,49 @@ const RESCALE_FOOTPRINT: &str = "  uint pf_limits = uint(smp.meta >> 32);
 
 // Both callers load the same texture. Keep the full type for the
 // ordinary entry, including its fallback for a different filter.
-pub(super) fn short_apply(s: &mut String, guards: &super::SampleGuards, color: GradientColor) {
+pub(super) fn short_apply(
+    s: &mut String,
+    guards: &super::SampleGuards,
+    color: GradientColor,
+    by_value: bool,
+) -> &'static str {
     let ty = color.msl();
     if color != GradientColor::Rgba && guards.line_blends {
         // Only this component-wise arithmetic uses the color type.
         // Keep all coordinates, eigenvectors and mip math unchanged.
         s.push_str(&include_str!("line_blends.metal").replace("float4", ty));
     }
-    let name = color.apply();
+    let (name, parameter, texture) = if by_value {
+        (
+            "pf_short_handle",
+            "texture2d<float, access::sample> pf_tex",
+            "pf_tex",
+        )
+    } else {
+        (
+            color.apply(),
+            "constant PFTexture<texture2d<float, access::sample>>& t",
+            "t.tex",
+        )
+    };
     writeln!(
         s,
         "static __attribute__((noinline)) {ty} {name}(
-    constant PFTexture<texture2d<float, access::sample>>& t,
+    {parameter},
     constant PFSampler& smp, float bias, float2 pf_pos, PFFootprint fp, float last) {{
   float lod = fp.lod + bias;"
     )
     .unwrap();
-    sample_pair_body(s, guards, color);
+    sample_pair_body(s, guards, color, texture);
+    name
 }
 
-fn sample_pair_body(s: &mut String, guards: &super::SampleGuards, color: GradientColor) {
+fn sample_pair_body(
+    s: &mut String,
+    guards: &super::SampleGuards,
+    color: GradientColor,
+    texture: &str,
+) {
     let ty = color.msl();
     let suffix = color.suffix();
     // The upper endpoint is a finite nonnegative mip index. Take it
@@ -231,7 +254,7 @@ fn sample_pair_body(s: &mut String, guards: &super::SampleGuards, color: Gradien
     writeln!(
         s,
         "  float base = floor(l);
-  auto sample_at = [&](float2 uv, float l) {{ return t.tex.sample(smp.state, uv, level(l), int2(0, 0)){suffix}; }};
+  auto sample_at = [&](float2 uv, float l) {{ return {texture}.sample(smp.state, uv, level(l), int2(0, 0)){suffix}; }};
   float2 delta = (fp.span / 2.0f) * 0.5f;
   bool one = fp.taps == 1u;
   float2 first = select(pf_pos - delta, pf_pos, bool2(one));
@@ -324,7 +347,7 @@ pub(in crate::native_dxil) fn shared_gradients(
             // Both wrappers have already loaded smp.meta to check the
             // filter mode. Pass its low word as the bias so the helper
             // need not load the same record again.
-            short_apply(s, guards, GradientColor::Rgba);
+            short_apply(s, guards, GradientColor::Rgba, false);
         }
         let sample_pair = |s: &mut String| {
             if guards.shared_line_samples {
@@ -333,7 +356,7 @@ pub(in crate::native_dxil) fn shared_gradients(
                 );
             } else {
                 s.push_str("  float lod = fp.lod + as_type<float>(uint(smp.meta));\n");
-                sample_pair_body(s, guards, GradientColor::Rgba);
+                sample_pair_body(s, guards, GradientColor::Rgba, "t.tex");
             }
         };
         if guards.footprints.len() < plan.shared_gradients.len() {
@@ -587,7 +610,11 @@ pub(super) fn emit(
             .unwrap();
         } else if let Some(&first) = plan.sample_guards.footprints.get(&id) {
             if first == id {
-                let builder = if plan.prepared_squares { "pf_square_plan" } else { "pf_plan" };
+                let builder = if plan.prepared_squares {
+                    "pf_square_plan"
+                } else {
+                    "pf_plan"
+                };
                 writeln!(output, "      pf_line{id} = {builder}({dx}, {dy});").unwrap();
             }
             writeln!(

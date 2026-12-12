@@ -67,6 +67,8 @@ fn passes() -> Passes {
         prepared_endpoints: false,
         prepared_spans: false,
         prepared_channels: false,
+        prepared_inert: false,
+        prepared_handles: false,
         ..Passes::default()
     }
 }
@@ -91,6 +93,8 @@ pub(in crate::native_dxil::tests) fn linked() -> (std::sync::Arc<RootSignature>,
         prepared_endpoints: cfg!(feature = "experimental-prepared-endpoints"),
         prepared_spans: cfg!(feature = "experimental-prepared-spans"),
         prepared_channels: cfg!(feature = "experimental-prepared-channels"),
+        prepared_inert: cfg!(feature = "experimental-prepared-inert"),
+        prepared_handles: cfg!(feature = "experimental-prepared-handles"),
         ..passes()
     };
     let output = translate_with_passes(&request, flags).unwrap();

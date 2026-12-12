@@ -172,6 +172,10 @@ pub struct Passes {
     pub prepared_spans: bool,
     /// Skip unused color arithmetic in checked gradient helpers.
     pub prepared_channels: bool,
+    /// Reuse the checked directory's null texture to reject the inert record.
+    pub prepared_inert: bool,
+    /// Pass the checked texture handle directly into the short filter.
+    pub prepared_handles: bool,
     /// Share directory masks across aligned texture selections in one lane.
     pub share_pages: bool,
     /// Compute the aligned rank prefix once and address page bits by literal suffix.
@@ -315,6 +319,8 @@ impl Passes {
         prepared_endpoints: false,
         prepared_spans: false,
         prepared_channels: false,
+        prepared_inert: false,
+        prepared_handles: false,
         share_pages: false,
         page_prefixes: false,
         group_page_slots: false,
@@ -430,6 +436,8 @@ impl Default for Passes {
             prepared_endpoints: cfg!(feature = "experimental-prepared-endpoints"),
             prepared_spans: cfg!(feature = "experimental-prepared-spans"),
             prepared_channels: cfg!(feature = "experimental-prepared-channels"),
+            prepared_inert: cfg!(feature = "experimental-prepared-inert"),
+            prepared_handles: cfg!(feature = "experimental-prepared-handles"),
             share_pages: cfg!(feature = "experimental-shared-pages"),
             page_prefixes: cfg!(feature = "experimental-page-prefixes"),
             group_page_slots: cfg!(feature = "experimental-page-groups"),

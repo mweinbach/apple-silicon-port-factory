@@ -13,6 +13,7 @@ pub(in crate::native_dxil) struct Filters {
     pub squares: bool,
     pub scales: bool,
     pub color: GradientColor,
+    pub handles: bool,
     pub endpoints: bool,
     pub shared_isotropic: bool,
     pub single_lines: BTreeSet<Id>,
@@ -153,12 +154,19 @@ impl SampleGuards {
                 include_str!(concat!(env!("OUT_DIR"), "/square.metal"))
             });
         }
-        if color != GradientColor::Rgba {
-            super::super::lod::short_apply(&mut helpers, self, color);
-        }
-        let apply = color.apply();
+        // Each caller already has a handle for its null and mip checks.
+        // Only the texture crosses this boundary by value. Sampling still
+        // uses the same sampler table entry after the texture was accepted.
+        let handles = passes.prepared_handles
+            && (shared_isotropic || !self.footprints.is_empty() || !single_lines.is_empty());
+        let apply = if handles || color != GradientColor::Rgba {
+            super::super::lod::short_apply(&mut helpers, self, color, handles)
+        } else {
+            color.apply()
+        };
+        let arg = if handles { "t.tex" } else { "t" };
         let filtered = format!(
-            "  return {apply}(t, smp, as_type<float>(uint(smp.meta)), pf_pos, fp, last);\n}}\n"
+            "  return {apply}({arg}, smp, as_type<float>(uint(smp.meta)), pf_pos, fp, last);\n}}\n"
         );
         let params = "float2 pf_dx, float2 pf_dy";
         if !single_lines.is_empty() {
@@ -271,6 +279,7 @@ impl SampleGuards {
             squares,
             scales,
             color,
+            handles,
             endpoints,
             shared_isotropic,
             single_lines,

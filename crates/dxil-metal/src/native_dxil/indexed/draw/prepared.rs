@@ -313,6 +313,26 @@ pub(in crate::native_dxil) fn emit(
     plan.prepared_reads = reads;
     plan.prepared_sizes = sizes;
     plan.prepared_spans = spans;
+    plan.prepared_inert = live && passes.prepared_inert;
+    if plan.prepared_inert {
+        changes.push(Optimization {
+            pass: "prepared_inert",
+            block: 0,
+            instruction: None,
+            value: None,
+            reason: "the checked null texture also rejects the reserved record in live regions"
+                .into(),
+        });
+    }
+    if filters.handles {
+        changes.push(Optimization {
+            pass: "prepared_handles",
+            block: 0,
+            instruction: None,
+            value: None,
+            reason: "pass the previously checked texture handle to the short filter".into(),
+        });
+    }
     plan.prepared_color = filters.color;
     if filters.color != crate::native_dxil::texture::GradientColor::Rgba {
         changes.push(Optimization {
@@ -342,6 +362,7 @@ pub(in crate::native_dxil) fn emit(
     plan.prepared_endpoints = false;
     plan.prepared_sizes = false;
     plan.prepared_spans = false;
+    plan.prepared_inert = false;
     plan.prepared_color = Default::default();
     plan.prepared_reads.clear();
     plan.page_runs.prepared = None;
