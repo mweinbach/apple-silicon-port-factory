@@ -227,10 +227,16 @@ impl Asm {
         self.emit(if x { 0xDAC0_0C00 } else { 0x5AC0_0800 } | n << 5 | d);
     }
     pub(super) fn mul(&mut self, x: bool, d: u32, n: u32, m: u32) {
-        self.emit(0x1B00_0000 | sf(x) | m << 16 | ZR << 10 | n << 5 | d);
+        self.madd(x, d, n, m, ZR);
+    }
+    pub(super) fn madd(&mut self, x: bool, d: u32, n: u32, m: u32, a: u32) {
+        self.emit(0x1B00_0000 | sf(x) | m << 16 | a << 10 | n << 5 | d);
     }
     pub(super) fn smulh(&mut self, d: u32, n: u32, m: u32) {
         self.emit(0x9B40_7C00 | m << 16 | n << 5 | d);
+    }
+    pub(super) fn umull(&mut self, d: u32, n: u32, m: u32) {
+        self.emit(0x9BA0_7C00 | m << 16 | n << 5 | d);
     }
     pub(super) fn umulh(&mut self, d: u32, n: u32, m: u32) {
         self.emit(0x9BC0_7C00 | m << 16 | n << 5 | d);

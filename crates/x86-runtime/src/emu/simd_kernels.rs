@@ -2852,6 +2852,91 @@ pub(in crate::emu) fn pmovsx_zx(raw: u128, code: u8, ymm: bool) -> (u128, u128) 
     }
 }
 
+/// Six independent masks describing a selected set of bit positions.
+/// Sources change on every call. Only the selection is reused.
+pub(in crate::emu) struct BitPermutation {
+    mask: u64,
+    moves: [u64; 6],
+}
+
+impl BitPermutation {
+    #[inline]
+    pub(in crate::emu) fn new(mask: u64) -> Self {
+        let mut holes = !mask << 1;
+        let mut moves = [0; 6];
+        for m in &mut moves {
+            *m = Self::prefix_xor(holes);
+            holes &= !*m;
+        }
+        Self { mask, moves }
+    }
+
+    #[inline]
+    fn prefix_xor(mut x: u64) -> u64 {
+        #[cfg(target_arch = "aarch64")]
+        if super::features::host().has(super::features::HostFeatures::PMULL) {
+            // SAFETY: the host probe covers vmull_p64.
+            return unsafe { vmull_p64(x, u64::MAX) as u64 };
+        }
+        for bits in [1, 2, 4, 8, 16, 32] {
+            x ^= x << bits;
+        }
+        x
+    }
+
+    #[inline]
+    pub(in crate::emu) fn extract(&self, src: u64) -> u64 {
+        let mut v = src & self.mask;
+        for (i, &m) in self.moves.iter().enumerate() {
+            v = (v & !m) | ((v & m) >> (1 << i));
+        }
+        v
+    }
+
+    #[inline]
+    pub(in crate::emu) fn deposit(&self, mut v: u64) -> u64 {
+        for (i, &m) in self.moves.iter().enumerate().rev() {
+            v = (v & !m) | ((v << (1 << i)) & m);
+        }
+        v & self.mask
+    }
+}
+
+/// PDEP and PEXT are inverse bit permutations on the selected positions.
+/// On hosts with PMULL use the same prefix XOR construction as the block
+/// emitter. Keep a scalar fallback for every other host.
+#[inline]
+pub(in crate::emu) fn bit_permute(src: u64, mask: u64, extract: bool) -> u64 {
+    if mask == 0 {
+        return 0;
+    }
+    if mask & mask.wrapping_add(mask & mask.wrapping_neg()) == 0 {
+        return if extract {
+            (src & mask) >> mask.trailing_zeros()
+        } else {
+            (src << mask.trailing_zeros()) & mask
+        };
+    }
+    #[cfg(target_arch = "aarch64")]
+    if super::features::host().has(super::features::HostFeatures::PMULL) {
+        let perm = BitPermutation::new(mask);
+        return if extract { perm.extract(src) } else { perm.deposit(src) };
+    }
+    let mut result = 0;
+    let mut m = mask;
+    let mut dense = 1;
+    while m != 0 {
+        let sparse = m & m.wrapping_neg();
+        let (input, output) = if extract { (sparse, dense) } else { (dense, sparse) };
+        if src & input != 0 {
+            result |= output;
+        }
+        dense <<= 1;
+        m &= m - 1;
+    }
+    result
+}
+
 // ---- PCLMULQDQ, AES-NI, F16C, CRC32C, PCMPSTR, SHA-NI ----
 
 #[inline(always)]

@@ -1638,28 +1638,7 @@ pub(super) unsafe fn exec_ext_all_remaining(cpu: &mut Cpu, op: &FastOp) -> bool 
                 if w == 32 {
                     m &= 0xFFFF_FFFF;
                 }
-                let mut res = 0u64;
-                if sub == 0 {
-                    // Pdep (sparse-bit loop: iterates only over set mask bits)
-                    let mut s = src;
-                    while m != 0 {
-                        let lsb = m & m.wrapping_neg();
-                        if (s & 1) != 0 {
-                            res |= lsb;
-                        }
-                        s >>= 1;
-                        m &= m - 1;
-                    }
-                } else {
-                    // Pext (sparse-bit loop)
-                    let mut k = 0u32;
-                    while m != 0 {
-                        let tz = m.trailing_zeros();
-                        res |= ((src >> tz) & 1) << k;
-                        k += 1;
-                        m &= m - 1;
-                    }
-                }
+                let res = sk::bit_permute(src, m, sub == 1);
                 cpu.rset(op.r0, w, res);
             } else {
                 // Rcl (2) / Rcr (3)

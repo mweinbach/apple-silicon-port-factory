@@ -422,6 +422,7 @@ impl Tr<'_> {
                 self.x_move_256(op, sub)
             }
             K_VSHUF_RR | K_VSHUF_RM if self.x_shuffle(k, op, sub) => {}
+            K_VINT_RR if self.x_vint_rr(op, sub) => {}
             K_VFMA_RR | K_VFMA_RM => self.emit_vfma_op(k, op),
             // Everything else: the generic NEON path (operands via `xsrc`, result written
             // through to `Cpu::xmm` by `vstore_dst`, which drops the cached copy).
@@ -526,13 +527,22 @@ impl Tr<'_> {
         } else {
             (self.xmm_hi32_live[k + 1] & (1u16 << d)) == 0
         };
-        let direct = (hi_zero || hi_dead) && (self.fast_nan || is_minmax || cvt);
+        // The preceding scalar arithmetic left its low result in v2.
+        // Forward it across the lane merge only if no intervening code
+        // could have reused that scratch register. Keep the architectural
+        // inputs in va/vb for the exceptional path, including aliases.
+        let forward = self.scalar_result.filter(|&(at, _, double)| {
+            at == self.a.pos && double == is_sd_op
+        });
+        let scalar = |v| if forward.is_some_and(|(_, reg, _)| reg == v) { 2 } else { v };
+        let no_merge = hi_zero || hi_dead;
+        let direct = no_merge && (self.fast_nan || is_minmax || cvt);
         let dst_v = if direct { xh(d) } else { 2 };
         let lg = match sub {
             0..=3 | 6..=9 => {
                 let is_sd = sub >= 6;
                 let aop = if is_sd { sub - 6 } else { sub };
-                self.a.s_farith(is_sd, aop, dst_v, va, vb);
+                self.a.s_farith(is_sd, aop, dst_v, scalar(va), scalar(vb));
                 if !self.fast_nan {
                     self.a.fcmp(is_sd, 2, 2);
                     let fix = self.a.bcond(VS);
@@ -552,7 +562,7 @@ impl Tr<'_> {
             }
             VF_SQRTSS | VF_SQRTSD => {
                 let is_sd = sub == VF_SQRTSD;
-                self.a.s_fsqrt(is_sd, dst_v, vb);
+                self.a.s_fsqrt(is_sd, dst_v, scalar(vb));
                 if !self.fast_nan {
                     self.a.fcmp(is_sd, 2, 2);
                     let fix = self.a.bcond(VS);
@@ -569,11 +579,20 @@ impl Tr<'_> {
                 2
             }
         };
-        if direct {
+        if no_merge {
+            // Strict arithmetic still uses v2 until its NaN test has
+            // finished. The scalar result has zero upper lanes and the
+            // cold correction preserves those numeric zeros.
+            if !direct {
+                self.a.v_mov(xh(d), 2);
+            }
             self.xdef(d);
             self.x_mark_hi(d, lg == 2, true);
         } else {
             self.x_merge_lane(d, s1, va, lg);
+        }
+        if !direct {
+            self.scalar_result = Some((self.a.pos, xh(d), lg == 3));
         }
         if op.w & 3 == VM_V128 {
             self.clear_ymm_hi(d);
@@ -1244,6 +1263,34 @@ impl Tr<'_> {
         }
     }
 
+    /// Keep source and destination registers pinned through integer SIMD.
+    /// High YMM operands can occupy v0/v1 when they are not cached.
+    fn x_vint_rr(&mut self, op: &FastOp, sub: u8) -> bool {
+        let d = op.r0 & 15;
+        let a = (op.imm >> 8) as u8 & 15;
+        let b = op.r1 & 15;
+        let va = self.xget(a);
+        let vb = self.xget(b);
+        if !self.emit_vint_regs(sub, xh(d), va, vb) {
+            return false;
+        }
+        self.xdef(d);
+        if op.w & 3 == fast::VM_V256 {
+            let high = self.yh_reg(d);
+            let ah = self.yget(a, 0);
+            let bh = self.yget(b, 1);
+            self.emit_vint_regs(sub, high.unwrap_or(0), ah, bh);
+            if high.is_some() {
+                self.mark_ymm_hi_written(d);
+            } else {
+                self.write_ymm_hi(d, 0);
+            }
+        } else if op.w & 3 == fast::VM_V128 {
+            self.clear_ymm_hi(d);
+        }
+        true
+    }
+
     /// Shuffle directly into the cached destination. The memory path must
     /// read the entire source before any write, even for a constant lane.
     pub(super) fn x_shuffle(&mut self, k: usize, op: &FastOp, sub: u8) -> bool {
@@ -1253,6 +1300,7 @@ impl Tr<'_> {
             Copy,
             Dup(u32),
             Ext(u32),
+            Align(u32),
             Rev,
             Zip(u32, bool),
             Unzip(bool),
@@ -1278,6 +1326,7 @@ impl Tr<'_> {
         let same = unary || (!memory && a == b);
         let imm = op.imm as u8;
         let lane = match sub {
+            VS_PALIGNR => Lane::Align(u32::from(imm)),
             VS_PSHUFD | VS_SHUFPS if same => match imm {
                 0x00 | 0x55 | 0xaa | 0xff => Lane::Dup(u32::from(imm & 3)),
                 0xe4 => Lane::Copy,
@@ -1337,6 +1386,16 @@ impl Tr<'_> {
                 Lane::Copy => self.a.v_mov(vd, va),
                 Lane::Dup(i) => self.a.v_dup_lane_s(vd, va, i),
                 Lane::Ext(bytes) => self.a.v_ext(vd, va, vb, bytes),
+                // PALIGNR concatenates b below a and zero-fills beyond
+                // byte 31. Even a fully shifted-out memory input is read.
+                Lane::Align(0) => self.a.v_mov(vd, vb),
+                Lane::Align(n @ 1..=15) => self.a.v_ext(vd, vb, va, n),
+                Lane::Align(16) => self.a.v_mov(vd, va),
+                Lane::Align(n @ 17..=31) => {
+                    self.a.v_zero(2);
+                    self.a.v_ext(vd, va, 2, n - 16);
+                }
+                Lane::Align(_) => self.a.v_zero(vd),
                 Lane::Rev => self.a.v_rev64_4s(vd, va),
                 Lane::Zip(size, false) => self.a.v_zip1(size, vd, va, vb),
                 Lane::Zip(size, true) => self.a.v_zip2(size, vd, va, vb),

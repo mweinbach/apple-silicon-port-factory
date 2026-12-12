@@ -439,6 +439,9 @@ pub(super) struct Tr<'a> {
     /// Bitmasks of guest `xmm0..15` whose upper bits `[127:32]` / `[127:64]` are known 0.
     pub(super) xmm_hi32_zero: u16,
     pub(super) xmm_hi64_zero: u16,
+    /// At exactly this emission position, v2 also contains the low lane
+    /// of the named XMM register, at the indicated precision.
+    pub(super) scalar_result: Option<(usize, u32, bool)>,
     /// `xmm_hi32_live[k]` / `xmm_hi64_live[k]`: guest `xmm0..15` whose bits `[127:32]` /
     /// `[127:64]` may be read at/after op `k`.
     pub(super) xmm_hi32_live: [u16; BLK_MAX_INSNS + 1],

@@ -1,6 +1,8 @@
 //! Tests for the A64 emitter and JIT cache.
 
+mod bit_permute;
 mod opcode_encodings;
+mod ordinary;
 mod shuffle;
 mod x87_tests;
 

@@ -154,6 +154,10 @@ impl Asm {
         let imm = 2 * ebits - shift;
         self.emit(0x4F00_0400 | (u as u32) << 29 | imm << 16 | vn << 5 | vd);
     }
+    pub(super) fn v_usra_2d(&mut self, vd: u32, vn: u32, shift: u32) {
+        debug_assert!((1..=64).contains(&shift));
+        self.emit(0x6F00_1400 | (128 - shift) << 16 | vn << 5 | vd);
+    }
     pub(super) fn v_smull(&mut self, q: bool, size: u32, vd: u32, vn: u32, vm: u32) {
         self.emit(0x0E20_C000 | (q as u32) << 30 | (size & 3) << 22 | vm << 16 | vn << 5 | vd);
     }
@@ -665,28 +669,79 @@ impl Tr<'_> {
         }
     }
 
+    /// Same arithmetic for cached XMMs and the general vector path. The
+    /// sources may alias the result. Temporaries v2..v5 are private here.
+    pub(super) fn emit_vint_regs(&mut self, sub: u8, vd: u32, va: u32, vb: u32) -> bool {
+        use fast::*;
+        match sub {
+            VI_PADDB..=VI_PSUBQ =>
+                self.a.neon_3same(sub >= VI_PSUBB, u32::from(sub & 3), 16, vd, va, vb),
+            VI_PADDSB..=VI_PSUBUSW => {
+                let opcode = if sub >= VI_PSUBSB { 5 } else { 1 };
+                self.a.neon_3same(sub & 2 != 0, u32::from(sub & 1), opcode, vd, va, vb);
+            }
+            VI_PMULLW => self.a.neon_3same(false, 1, 19, vd, va, vb),
+            VI_PMULLD => self.a.neon_3same(false, 2, 19, vd, va, vb),
+            VI_PMADDWD => {
+                self.a.v_smull(false, 1, 2, va, vb);
+                self.a.v_smull(true, 1, 3, va, vb);
+                self.a.neon_3same(false, 2, 23, vd, 2, 3); // addp
+            }
+            VI_PMADDUBSW => {
+                self.a.v_uxtl_b(false, 2, va);
+                self.a.v_uxtl_b(true, 3, va);
+                self.a.v_sxtl_b(false, 4, vb);
+                self.a.v_sxtl_b(true, 5, vb);
+                self.a.neon_3same(false, 1, 19, 2, 2, 4); // mul v2.8h, v2.8h, v4.8h
+                self.a.neon_3same(false, 1, 19, 3, 3, 5); // mul v3.8h, v3.8h, v5.8h
+                self.a.v_uzp1(1, 4, 2, 3);
+                self.a.v_uzp2(1, 5, 2, 3);
+                self.a.neon_3same(false, 1, 1, vd, 4, 5); // sqadd
+            }
+            VI_PMINUB => self.a.neon_3same(true, 0, 13, vd, va, vb),
+            VI_PMAXUB => self.a.neon_3same(true, 0, 12, vd, va, vb),
+            VI_PMINSW => self.a.neon_3same(false, 1, 13, vd, va, vb),
+            VI_PMAXSW => self.a.neon_3same(false, 1, 12, vd, va, vb),
+            VI_PMINSB => self.a.neon_3same(false, 0, 13, vd, va, vb),
+            VI_PMAXSB => self.a.neon_3same(false, 0, 12, vd, va, vb),
+            VI_PMINUW => self.a.neon_3same(true, 1, 13, vd, va, vb),
+            VI_PMAXUW => self.a.neon_3same(true, 1, 12, vd, va, vb),
+            VI_PMINUD => self.a.neon_3same(true, 2, 13, vd, va, vb),
+            VI_PMAXUD => self.a.neon_3same(true, 2, 12, vd, va, vb),
+            VI_PMINSD => self.a.neon_3same(false, 2, 13, vd, va, vb),
+            VI_PMAXSD => self.a.neon_3same(false, 2, 12, vd, va, vb),
+            VI_PAVGB => self.a.neon_3same(true, 0, 2, vd, va, vb),
+            VI_PAVGW => self.a.neon_3same(true, 1, 2, vd, va, vb),
+            VI_PCMPEQB => self.a.neon_3same(true, 0, 17, vd, va, vb),
+            VI_PCMPEQW => self.a.neon_3same(true, 1, 17, vd, va, vb),
+            VI_PCMPEQD => self.a.neon_3same(true, 2, 17, vd, va, vb),
+            VI_PCMPEQQ => self.a.neon_3same(true, 3, 17, vd, va, vb),
+            VI_PCMPGTB => self.a.neon_3same(false, 0, 6, vd, va, vb),
+            VI_PCMPGTW => self.a.neon_3same(false, 1, 6, vd, va, vb),
+            VI_PCMPGTD => self.a.neon_3same(false, 2, 6, vd, va, vb),
+            VI_PCMPGTQ => self.a.neon_3same(false, 3, 6, vd, va, vb),
+            VI_PABSB => self.a.v_abs(0, vd, vb),
+            VI_PABSW => self.a.v_abs(1, vd, vb),
+            VI_PABSD => self.a.v_abs(2, vd, vb),
+            VI_PSADBW => {
+                self.a.v_uabdl_b(false, 2, va, vb);
+                self.a.v_uabdl_b(true, 3, va, vb);
+                self.a.v_uaddlv_h(2, 2);
+                self.a.v_uaddlv_h(3, 3);
+                self.a.v_zip1(3, vd, 2, 3);
+            }
+            _ => return false,
+        }
+        true
+    }
+
     /// Emit one 128-bit lane of `K_VINT_*` on `(v0 = a, v1 = b) -> v0`.
     pub(super) fn emit_vint_lane(&mut self, sub: u8, imm8: u8) {
         use fast::*;
+        if self.emit_vint_regs(sub, 0, 0, 1) {
+            return;
+        }
         match sub {
-            VI_PADDB => self.a.neon_3same(false, 0, 16, 0, 0, 1),
-            VI_PADDW => self.a.neon_3same(false, 1, 16, 0, 0, 1),
-            VI_PADDD => self.a.neon_3same(false, 2, 16, 0, 0, 1),
-            VI_PADDQ => self.a.neon_3same(false, 3, 16, 0, 0, 1),
-            VI_PSUBB => self.a.neon_3same(true, 0, 16, 0, 0, 1),
-            VI_PSUBW => self.a.neon_3same(true, 1, 16, 0, 0, 1),
-            VI_PSUBD => self.a.neon_3same(true, 2, 16, 0, 0, 1),
-            VI_PSUBQ => self.a.neon_3same(true, 3, 16, 0, 0, 1),
-            VI_PADDSB => self.a.neon_3same(false, 0, 1, 0, 0, 1),
-            VI_PADDSW => self.a.neon_3same(false, 1, 1, 0, 0, 1),
-            VI_PADDUSB => self.a.neon_3same(true, 0, 1, 0, 0, 1),
-            VI_PADDUSW => self.a.neon_3same(true, 1, 1, 0, 0, 1),
-            VI_PSUBSB => self.a.neon_3same(false, 0, 5, 0, 0, 1),
-            VI_PSUBSW => self.a.neon_3same(false, 1, 5, 0, 0, 1),
-            VI_PSUBUSB => self.a.neon_3same(true, 0, 5, 0, 0, 1),
-            VI_PSUBUSW => self.a.neon_3same(true, 1, 5, 0, 0, 1),
-            VI_PMULLW => self.a.neon_3same(false, 1, 19, 0, 0, 1),
-            VI_PMULLD => self.a.neon_3same(false, 2, 19, 0, 0, 1),
             VI_PMULHW => {
                 self.a.v_smull(false, 1, 2, 0, 1);
                 self.a.v_smull(true, 1, 3, 0, 1);
@@ -703,22 +758,6 @@ impl Tr<'_> {
                 self.a.v_rshrn15_h(false, 0, 2);
                 self.a.v_rshrn15_h(true, 0, 3);
             }
-            VI_PMADDWD => {
-                self.a.v_smull(false, 1, 2, 0, 1);
-                self.a.v_smull(true, 1, 3, 0, 1);
-                self.a.neon_3same(false, 2, 23, 0, 2, 3); // addp v0.4s, v2.4s, v3.4s
-            }
-            VI_PMADDUBSW => {
-                self.a.v_uxtl_b(false, 2, 0);
-                self.a.v_uxtl_b(true, 3, 0);
-                self.a.v_sxtl_b(false, 4, 1);
-                self.a.v_sxtl_b(true, 5, 1);
-                self.a.neon_3same(false, 1, 19, 2, 2, 4); // mul v2.8h, v2.8h, v4.8h
-                self.a.neon_3same(false, 1, 19, 3, 3, 5); // mul v3.8h, v3.8h, v5.8h
-                self.a.v_uzp1(1, 4, 2, 3);
-                self.a.v_uzp2(1, 5, 2, 3);
-                self.a.neon_3same(false, 1, 1, 0, 4, 5); // sqadd v0.8h, v4.8h, v5.8h
-            }
             VI_PMULUDQ => {
                 self.a.v_uzp1(2, 2, 0, 0);
                 self.a.v_uzp1(2, 3, 1, 1);
@@ -729,31 +768,6 @@ impl Tr<'_> {
                 self.a.v_uzp1(2, 3, 1, 1);
                 self.a.v_smull(false, 2, 0, 2, 3);
             }
-            VI_PMINUB => self.a.neon_3same(true, 0, 13, 0, 0, 1),
-            VI_PMAXUB => self.a.neon_3same(true, 0, 12, 0, 0, 1),
-            VI_PMINSW => self.a.neon_3same(false, 1, 13, 0, 0, 1),
-            VI_PMAXSW => self.a.neon_3same(false, 1, 12, 0, 0, 1),
-            VI_PMINSB => self.a.neon_3same(false, 0, 13, 0, 0, 1),
-            VI_PMAXSB => self.a.neon_3same(false, 0, 12, 0, 0, 1),
-            VI_PMINUW => self.a.neon_3same(true, 1, 13, 0, 0, 1),
-            VI_PMAXUW => self.a.neon_3same(true, 1, 12, 0, 0, 1),
-            VI_PMINUD => self.a.neon_3same(true, 2, 13, 0, 0, 1),
-            VI_PMAXUD => self.a.neon_3same(true, 2, 12, 0, 0, 1),
-            VI_PMINSD => self.a.neon_3same(false, 2, 13, 0, 0, 1),
-            VI_PMAXSD => self.a.neon_3same(false, 2, 12, 0, 0, 1),
-            VI_PAVGB => self.a.neon_3same(true, 0, 2, 0, 0, 1),
-            VI_PAVGW => self.a.neon_3same(true, 1, 2, 0, 0, 1),
-            VI_PCMPEQB => self.a.neon_3same(true, 0, 17, 0, 0, 1),
-            VI_PCMPEQW => self.a.neon_3same(true, 1, 17, 0, 0, 1),
-            VI_PCMPEQD => self.a.neon_3same(true, 2, 17, 0, 0, 1),
-            VI_PCMPEQQ => self.a.neon_3same(true, 3, 17, 0, 0, 1),
-            VI_PCMPGTB => self.a.neon_3same(false, 0, 6, 0, 0, 1),
-            VI_PCMPGTW => self.a.neon_3same(false, 1, 6, 0, 0, 1),
-            VI_PCMPGTD => self.a.neon_3same(false, 2, 6, 0, 0, 1),
-            VI_PCMPGTQ => self.a.neon_3same(false, 3, 6, 0, 0, 1),
-            VI_PABSB => self.a.v_abs(0, 0, 1),
-            VI_PABSW => self.a.v_abs(1, 0, 1),
-            VI_PABSD => self.a.v_abs(2, 0, 1),
             VI_PSIGNB | VI_PSIGNW | VI_PSIGND => {
                 let sz = (sub - VI_PSIGNB) as u32;
                 self.a.v_neg(sz, 2, 0);
@@ -773,13 +787,6 @@ impl Tr<'_> {
                 self.a.v_uzp1(2, 2, 0, 1);
                 self.a.v_uzp2(2, 3, 0, 1);
                 self.a.neon_3same(true, 2, 16, 0, 2, 3);
-            }
-            VI_PSADBW => {
-                self.a.v_uabdl_b(false, 2, 0, 1);
-                self.a.v_uabdl_b(true, 3, 0, 1);
-                self.a.v_uaddlv_h(2, 2);
-                self.a.v_uaddlv_h(3, 3);
-                self.a.v_zip1(3, 0, 2, 3);
             }
             VI_VPSLLVD => {
                 self.a.v_shr_i(true, 32, 3, 1, 5);
@@ -2098,21 +2105,35 @@ impl Tr<'_> {
             K_MOVMSK => {
                 let sub = op.x & 0x3F;
                 let is_256 = (sub & 1) != 0;
-                self.xsrc(0, op.r1);
-                if is_256 {
-                    self.ysrc(1, op.r1);
-                }
+                let low = self.xget(op.r1);
+                let high = if is_256 { self.yget(op.r1, 1) } else { 1 };
                 match sub >> 1 {
                     0 => {
-                        // pmovmskb / vpmovmskb: `cmlt < 0` + bit-weight AND + 3× pairwise `addp.16b`
-                        // packs all 16 (or 32) sign bits straight into `s0` with zero NEON mul/addv.
-                        self.mov_lit(T2, 0x8040_2010_0804_0201);
-                        self.a.v_dup(3, 2, T2);
-                        self.a.v_cmlt0(0, 0, 0);
-                        self.a.v_and(0, 0, 2);
+                        // PCMP already produces whole bytes of ones or zeros.
+                        // Legacy SSE leaves YMM high untouched, so prove the
+                        // upper half separately before eliding its sign test.
+                        let prev = k.checked_sub(1).map(|i| &self.ops[i]);
+                        let compare = prev.filter(|p| {
+                            p.r0 == op.r1 && matches!(p.kind, K_VINT_RR | K_VINT_RM)
+                                && matches!(p.x & 63,
+                                    VI_PCMPEQB | VI_PCMPEQW | VI_PCMPEQD | VI_PCMPEQQ
+                                    | VI_PCMPGTB | VI_PCMPGTW | VI_PCMPGTD | VI_PCMPGTQ)
+                        });
+                        let weights = 0x8040_2010_0804_0201;
+                        self.mov_lit128(2, weights, weights);
+                        if compare.is_some() {
+                            self.a.v_and(0, low, 2);
+                        } else {
+                            self.a.v_cmlt0(0, 0, low);
+                            self.a.v_and(0, 0, 2);
+                        }
                         if is_256 {
-                            self.a.v_cmlt0(0, 1, 1);
-                            self.a.v_and(1, 1, 2);
+                            if compare.is_some_and(|p| p.w & 3 == VM_V256) {
+                                self.a.v_and(1, high, 2);
+                            } else {
+                                self.a.v_cmlt0(0, 1, high);
+                                self.a.v_and(1, 1, 2);
+                            }
                             self.a.neon_3same(false, 0, 23, 0, 0, 1); // addp v0.16b, v0.16b, v1.16b
                             self.a.neon_3same(false, 0, 23, 0, 0, 0);
                             self.a.neon_3same(false, 0, 23, 0, 0, 0);
@@ -2121,23 +2142,19 @@ impl Tr<'_> {
                             self.a.neon_3same(false, 0, 23, 0, 0, 0);
                             self.a.neon_3same(false, 0, 23, 0, 0, 0);
                             self.a.neon_3same(false, 0, 23, 0, 0, 0);
-                            self.a.fmov_fg(false, T0, 0);
-                            self.a.ubfm(false, T0, T0, 0, 15);
+                            self.a.v_umov_elem(1, T0, 0, 0);
                         }
                     }
                     1 => {
                         // movmskps / vmovmskps
-                        self.a.mov_imm(true, T2, 0x0000_0002_0000_0001);
-                        self.a.mov_imm(true, T3, 0x0000_0008_0000_0004);
-                        self.a.fmov_gf(true, 2, T2);
-                        self.a.v_ins_d(2, 1, T3);
-                        self.a.v_shr_i(true, 32, 0, 0, 31);
-                        self.a.neon_3same(false, 2, 19, 0, 0, 2); // mul v0.4s, v0.4s, v2.4s
+                        self.mov_lit128(2, 0x0000_0002_0000_0001, 0x0000_0008_0000_0004);
+                        self.a.v_cmlt0(2, 0, low);
+                        self.a.v_and(0, 0, 2);
                         self.a.v_addv_4s(0, 0);
                         self.a.fmov_fg(false, T0, 0);
                         if is_256 {
-                            self.a.v_shr_i(true, 32, 1, 1, 31);
-                            self.a.neon_3same(false, 2, 19, 1, 1, 2);
+                            self.a.v_cmlt0(2, 1, high);
+                            self.a.v_and(1, 1, 2);
                             self.a.v_addv_4s(1, 1);
                             self.a.fmov_fg(false, T1, 1);
                             self.a.logic_rr(false, 1, T0, T0, T1, 0, 4);
@@ -2145,12 +2162,12 @@ impl Tr<'_> {
                     }
                     _ => {
                         // movmskpd / vmovmskpd
-                        self.a.v_shr_i(true, 64, 0, 0, 63);
+                        self.a.v_shr_i(true, 64, 0, low, 63);
                         self.a.fmov_fg(true, T0, 0);
                         self.a.v_umov_d(T1, 0, 1);
                         self.a.logic_rr(false, 1, T0, T0, T1, 0, 1);
                         if is_256 {
-                            self.a.v_shr_i(true, 64, 1, 1, 63);
+                            self.a.v_shr_i(true, 64, 1, high, 63);
                             self.a.fmov_fg(true, T1, 1);
                             self.a.v_umov_d(T2, 1, 1);
                             self.a.logic_rr(false, 1, T0, T0, T1, 0, 2);

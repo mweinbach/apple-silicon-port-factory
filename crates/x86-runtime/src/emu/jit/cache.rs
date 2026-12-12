@@ -2474,6 +2474,7 @@ pub(super) fn new_tr<'a>(
         ic_colds,
         xmm_hi32_zero: 0,
         xmm_hi64_zero: 0,
+        scalar_result: None,
         xmm_hi32_live: [0xFFFF; BLK_MAX_INSNS + 1],
         xmm_hi64_live: [0xFFFF; BLK_MAX_INSNS + 1],
         xa_key: None,
@@ -2536,7 +2537,9 @@ pub(in crate::emu) unsafe fn test_translate_live_words(
         rdtscp_slow: 0x1a00,
     };
     let mut scratch = TrScratch::new();
-    let mut buf = vec![0u32; 512];
+    // Large register-only permutations can exceed 512 words. Use the
+    // same limit as compile_single_for_verify and the AOT builder.
+    let mut buf = vec![0u32; MAX_BLOCK_BYTES / 4];
     let asm = Asm::new(buf.as_mut_ptr(), 0x2000, buf.len());
     let mut tr = new_tr(asm, &p.ops[..p.k], &p, &stubs, false, &mut scratch);
     let main = tr.translate(p.term, p.live_out);

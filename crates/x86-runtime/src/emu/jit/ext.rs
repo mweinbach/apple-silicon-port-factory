@@ -618,157 +618,46 @@ impl Tr<'_> {
                         self.set_lb(op.r0, w);
                     }
                     5..=7 => {
-                        // Blsr (a & (a-1)), Blsmsk (a ^ (a-1)), Blsi (a & -a)
-                        let a_src = if mem {
+                        // BLSR / BLSMSK / BLSI. Capture carry from the
+                        // original input before any aliasing destination write.
+                        let src = if mem {
                             let a = self.addr_into(op, XA);
                             self.load(k, T0, a, wb, Self::chk_of(op));
                             T0
                         } else {
                             g(op.r1)
                         };
-                        if a_src != T0 {
-                            self.a.mov_rr(x, T0, a_src);
-                        }
-                        match sub {
-                            5 => {
-                                self.a.addsub_ri(x, true, false, T1, T0, 1, false);
-                                self.a.logic_rr(x, 0, T2, T0, T1, 0, 0);
-                            }
-                            6 => {
-                                self.a.addsub_ri(x, true, false, T1, T0, 1, false);
-                                self.a.logic_rr(x, 2, T2, T0, T1, 0, 0);
-                            }
-                            _ => {
-                                self.a.addsub_rr(x, true, false, T1, ZR, T0, 0);
-                                self.a.logic_rr(x, 0, T2, T0, T1, 0, 0);
-                            }
-                        }
-                        self.wr_gpr(op.r0, w, T2);
                         if la & FC != 0 {
-                            self.a.clz(true, T3, T0);
-                            self.a.lsr_i(true, T3, T3, 6);
-                            if sub == 7 {
-                                self.a.logic_ri(false, 2, T3, T3, enc_logic_imm(1, false).unwrap());
-                            }
+                            self.a.logic_rr(x, 3, ZR, src, src, 0, 0);
+                            self.a.cset(T3, if sub == 7 { NE } else { EQ });
                             self.a.str(8, T3, XCPU, OFF_CF);
                         }
-                        if la & FZ != 0 {
-                            self.a.clz(true, T3, T2);
-                            self.a.lsr_i(true, T3, T3, 6);
-                            self.a.str(8, T3, XCPU, OFF_ZF);
-                        }
-                        if la & FS != 0 {
-                            self.a.ubfx(T3, T2, wb - 1, 1);
-                            self.a.str(8, T3, XCPU, OFF_SF);
-                        }
-                        if la & FO != 0 {
-                            self.a.str(8, ZR, XCPU, OFF_OF);
-                        }
-                        self.fs.host &= !(FC | FZ | FS | FO);
-                        self.fs.mem = (self.fs.mem & !(FC | FZ | FS | FO)) | (la & (FC | FZ | FS | FO));
-                    }
-                    8 => {
-                        // Bzhi
-                        let a_src = if mem {
-                            let a = self.addr_into(op, XA);
-                            self.load(k, T0, a, wb, Self::chk_of(op));
-                            T0
+                        if sub == 7 {
+                            self.a.addsub_rr(x, true, false, T1, ZR, src, 0);
                         } else {
-                            g(op.imm as u8)
-                        };
-                        if a_src != T0 {
-                            self.a.mov_rr(x, T0, a_src);
+                            self.a.addsub_ri(x, true, false, T1, src, 1, false);
                         }
-                        self.a.ubfm(false, T1, g(op.r1), 0, 7); // idx = r1 & 0xFF
-                        let sh = wb.trailing_zeros();
-                        self.a.lsr_i(false, T3, T1, sh); // T3 != 0 iff idx >= wb
-                        let ge_wb = self.a.cbnz(false, T3);
-                        self.a.mov_imm(true, T4, u64::MAX);
-                        self.a.shiftv(true, 8, T4, T4, T1);
-                        self.a.bic_rr(x, T2, T0, T4);
-                        if la & FC != 0 {
-                            self.a.str(8, ZR, XCPU, OFF_CF);
-                        }
-                        let done = self.a.b();
-                        self.a.bind(ge_wb);
-                        self.a.mov_rr(x, T2, T0);
-                        if la & FC != 0 {
-                            self.a.movz(false, T4, 1, 0);
-                            self.a.str(8, T4, XCPU, OFF_CF);
-                        }
-                        self.a.bind(done);
-                        self.wr_gpr(op.r0, w, T2);
-                        if la & FZ != 0 {
-                            self.a.clz(true, T3, T2);
-                            self.a.lsr_i(true, T3, T3, 6);
-                            self.a.str(8, T3, XCPU, OFF_ZF);
-                        }
-                        if la & FS != 0 {
-                            self.a.ubfx(T3, T2, wb - 1, 1);
-                            self.a.str(8, T3, XCPU, OFF_SF);
-                        }
-                        // OF is cleared (SDM; checked under Rosetta 2).
-                        if la & FO != 0 {
-                            self.a.str(8, ZR, XCPU, OFF_OF);
-                        }
-                        self.fs.host &= !(FC | FZ | FS | FO);
-                        self.fs.mem = (self.fs.mem & !(FC | FZ | FS | FO)) | (la & (FC | FZ | FS | FO));
-                    }
-                    9 => {
-                        // Bextr
-                        let a_src = if mem {
-                            let a = self.addr_into(op, XA);
-                            self.load(k, T0, a, wb, Self::chk_of(op));
-                            T0
+                        let dst = g(op.r0);
+                        let nzv = la & (FZ | FS | FO);
+                        if sub == 6 {
+                            self.a.logic_rr(x, 2, dst, src, T1, 0, 0);
+                            if nzv != 0 {
+                                self.a.logic_rr(x, 3, ZR, dst, dst, 0, 0);
+                            }
                         } else {
-                            g(op.imm as u8)
-                        };
-                        if a_src != T0 {
-                            self.a.mov_rr(x, T0, a_src);
+                            self.a.logic_rr(x, if nzv != 0 { 3 } else { 0 }, dst, src, T1, 0, 0);
                         }
-                        let ctl = g(op.r1);
-                        self.a.ubfm(false, T1, ctl, 0, 7); // start
-                        self.a.ubfx(T2, ctl, 8, 8); // len
-                        self.a.lsr_i(false, T3, T1, wb.trailing_zeros());
-                        let start_oob = self.a.cbnz(false, T3);
-                        self.a.shiftv(x, 9, T4, T0, T1);
-                        let after_shr = self.a.b();
-                        self.a.bind(start_oob);
-                        self.a.movz(true, T4, 0, 0);
-                        self.a.bind(after_shr);
-                        self.a.lsr_i(false, T3, T2, 6);
-                        let len_ge64 = self.a.cbnz(false, T3);
-                        self.a.mov_imm(true, T5, u64::MAX);
-                        self.a.shiftv(true, 8, T5, T5, T2);
-                        self.a.bic_rr(x, T4, T4, T5);
-                        self.a.bind(len_ge64);
-                        self.wr_gpr(op.r0, w, T4);
-                        if la & FZ != 0 {
-                            self.a.clz(true, T3, T4);
-                            self.a.lsr_i(true, T3, T3, 6);
-                            self.a.str(8, T3, XCPU, OFF_ZF);
-                        }
-                        if la & FS != 0 {
-                            self.a.ubfx(T3, T4, wb - 1, 1);
-                            self.a.str(8, T3, XCPU, OFF_SF);
-                        }
-                        if la & FC != 0 {
-                            self.a.str(8, ZR, XCPU, OFF_CF);
-                        }
-                        if la & FO != 0 {
-                            self.a.str(8, ZR, XCPU, OFF_OF);
-                        }
-                        if la & FP != 0 {
-                            self.a.str(8, T4, XCPU, OFF_PFV);
-                        }
+                        self.set_lb(op.r0, w);
                         self.fs = FlagState {
-                            src: Src::None,
-                            host: 0,
-                            mem: (self.fs.mem & !FALL) | (la & FALL),
+                            src: Src::Logic,
+                            host: nzv,
+                            mem: (self.fs.mem & !FNZCV) | (la & FC),
                         };
                     }
-                    10 => {
-                        // Mulx: r0 = hi, r1 = lo, src * rdx
+                    8 | 9 => {
+                        // BZHI and BEXTR. LSLV/LSRV mask the shift count.
+                        // Test the remaining bits of the control byte to
+                        // distinguish out-of-range counts without branches.
                         let src = if mem {
                             let a = self.addr_into(op, XA);
                             self.load(k, T0, a, wb, Self::chk_of(op));
@@ -776,19 +665,74 @@ impl Tr<'_> {
                         } else {
                             g(op.imm as u8)
                         };
-                        if wb == 64 {
-                            self.a.mul(true, T1, g(2), src);
-                            self.a.umulh(T2, g(2), src);
-                            self.wr_gpr(op.r1, 64, T1);
-                            self.wr_gpr(op.r0, 64, T2);
+                        let ctl = g(op.r1);
+                        let outside = enc_logic_imm(256 - u64::from(wb), false).unwrap();
+                        self.a.logic_ri(false, 3, ZR, ctl, outside);
+                        let (input, len) = if sub == 9 {
+                            // Start past the end returns zero. Length is
+                            // independent of start, in control bits 15:8.
+                            self.a.shiftv(x, 9, T1, src, ctl);
+                            self.a.csel(x, T1, T1, ZR, EQ);
+                            self.a.lsr_i(false, T2, ctl, 8);
+                            self.a.logic_ri(false, 3, ZR, T2, outside);
+                            (T1, T2)
                         } else {
-                            self.a.ubfm(true, T0, src, 0, 31);
-                            self.a.ubfm(true, T1, g(2), 0, 31);
-                            self.a.mul(true, T2, T1, T0);
-                            self.wr_gpr(op.r1, 32, T2);
-                            self.a.lsr_i(true, T3, T2, 32);
-                            self.wr_gpr(op.r0, 32, T3);
+                            if la & FC != 0 {
+                                self.a.cset(T3, NE);
+                                self.a.str(8, T3, XCPU, OFF_CF);
+                            }
+                            (src, ctl)
+                        };
+                        self.a.movn(x, T4, 0, 0);
+                        self.a.shiftv(x, 8, T4, T4, len);
+                        self.a.csel(x, T4, T4, ZR, EQ);
+                        let logic = if sub == 9 { FNZCV } else { FZ | FS | FO };
+                        self.a.bics_rr(x, la & logic != 0, g(op.r0), input, T4);
+                        self.set_lb(op.r0, w);
+                        // BZHI leaves the runtime's parity value intact.
+                        // BEXTR uses the same full logic flags as FastOp.
+                        if sub == 9 && la & FP != 0 {
+                            self.a.str(8, g(op.r0), XCPU, OFF_PFV);
                         }
+                        self.fs = FlagState {
+                            src: Src::Logic,
+                            host: la & logic,
+                            mem: if sub == 9 {
+                                (self.fs.mem & !FALL) | (la & FP)
+                            } else {
+                                (self.fs.mem & !FNZCV) | (la & FC)
+                            },
+                        };
+                    }
+                    10 => {
+                        // MULX writes low, then high. In the common case
+                        // both halves can land in their guest registers.
+                        let src = if mem {
+                            let a = self.addr_into(op, XA);
+                            self.load(k, T0, a, wb, Self::chk_of(op));
+                            T0
+                        } else {
+                            g(op.imm as u8)
+                        };
+                        let (hi, lo) = (g(op.r0), g(op.r1));
+                        if x {
+                            if lo == hi {
+                                self.a.umulh(hi, g(2), src);
+                            } else if lo != g(2) && lo != src {
+                                self.a.mul(true, lo, g(2), src);
+                                self.a.umulh(hi, g(2), src);
+                            } else {
+                                self.a.mul(true, T1, g(2), src);
+                                self.a.umulh(hi, g(2), src);
+                                self.a.mov_rr(true, lo, T1);
+                            }
+                        } else {
+                            self.a.umull(T2, g(2), src);
+                            self.a.mov_rr(false, lo, T2);
+                            self.a.lsr_i(true, hi, T2, 32);
+                        }
+                        self.set_lb(op.r1, w);
+                        self.set_lb(op.r0, w);
                     }
                     11 | 12 => {
                         // Adcx (CF) / Adox (OF)

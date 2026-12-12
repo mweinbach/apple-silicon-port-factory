@@ -49,6 +49,24 @@ impl Cases {
         direct_cases::register(&mut cases);
         // Append new forms to retain stable IDs in the checked-in catalog.
         core_cases::register_conditional_compare(&mut cases);
+        cases.check("v_usra_2d", &[("usra_advsimd", "usra v4.2d, v3.2d, #32")], |a| {
+            a.v_usra_2d(4, 3, 32);
+        });
+        cases.check("madd", &[("madd", "madd x1, x4, x6, x7")], |a| {
+            a.madd(true, 1, 4, 6, 7);
+        });
+        cases.check("umull", &[("umull_umaddl", "umull x5, w8, w11")], |a| {
+            a.umull(5, 8, 11);
+        });
+        cases.check("cmhi_2d", &[("cmhi_advsimd", "cmhi v5.2d, v2.2d, v6.2d")], |a| {
+            a.neon_3same(true, 3, 6, 5, 2, 6);
+        });
+        cases.check("addp_2d", &[("addp_advsimd_vec", "addp v4.2d, v4.2d, v4.2d")], |a| {
+            a.neon_3same(false, 3, 23, 4, 4, 4);
+        });
+        cases.check("bit_16b", &[("bit_advsimd", "bit v0.16b, v2.16b, v7.16b")], |a| {
+            a.neon_3same(true, 2, 3, 0, 2, 7);
+        });
         assert!(!cases.words.is_empty(), "empty opcode corpus");
         cases
     }

@@ -8,6 +8,87 @@ use super::*;
 use crate::emu::fast::{self, FastOp};
 
 impl Asm {
+    /// PDEP / PEXT with the original source in T0 and the mask in T1. The
+    /// mask has already been read, even for the zero-input cases. None of
+    /// the instructions below touch NZCV, which is live across both ops.
+    fn bit_permute(&mut self, wide: bool, extract: bool) {
+        // A single run of ones needs only a shift and a mask. This includes
+        // full-width and empty masks (the mask always forces a zero result).
+        self.addsub_rr(true, true, false, T3, ZR, T1, 0);
+        self.logic_rr(true, 0, T3, T1, T3, 0, 0);
+        self.addsub_rr(true, false, false, T4, T1, T3, 0);
+        self.logic_rr(true, 0, T4, T4, T1, 0, 0);
+        let scattered = self.cbnz(true, T4);
+        self.rbit(true, T3, T3);
+        self.clz(true, T3, T3);
+        if extract {
+            self.logic_rr(true, 0, T0, T0, T1, 0, 0);
+        }
+        self.shiftv(true, if extract { 9 } else { 8 }, T2, T0, T3);
+        if !extract {
+            self.logic_rr(true, 0, T2, T2, T1, 0, 0);
+        }
+        let done = self.b();
+        self.bind(scattered);
+        self.permute_masks(wide, T1);
+        self.permute_value(wide, extract, T0, T1);
+        self.bind(done);
+    }
+
+    // v1 holds outstanding holes and can be reused on the final multiply.
+    // Keep v8..v31 untouched, including all pinned YMM/XMM lanes.
+    fn move_regs(wide: bool) -> &'static [u32] {
+        &[3, 4, 5, 6, 7, 1][..if wide { 6 } else { 5 }]
+    }
+
+    /// Compress in log2(width) stages. At each stage the low half of
+    /// holes * (1 + x + ... + x^63) over GF(2) is a prefix XOR, marking
+    /// bits that move by the current distance. Erase every other hole
+    /// before doubling that distance. Only the low D lane is used.
+    pub(super) fn permute_masks(&mut self, wide: bool, selection: u32) {
+        self.movn(true, T3, 0, 0);
+        self.logic_rr(true, 2, T4, selection, T3, 0, 0);
+        self.lsl_i(true, T4, T4, 1);
+        self.fmov_gf(true, 1, T4);
+        self.fmov_gf(true, 2, T3);
+        let moves = Self::move_regs(wide);
+        for (i, &mask) in moves.iter().enumerate() {
+            self.v_pmull_1q(mask, 1, 2);
+            if i + 1 < moves.len() {
+                self.v_bic(1, 1, mask);
+            }
+        }
+    }
+
+    /// Apply the masks above. Only v0, v2, T0 and the result T2 change,
+    /// so a proven invariant selection can serve multiple projections.
+    pub(super) fn permute_value(&mut self, wide: bool, extract: bool, src: u32, selection: u32) {
+        let moves = Self::move_regs(wide);
+        if extract {
+            self.logic_rr(wide, 0, T0, src, selection, 0, 0);
+            self.fmov_gf(wide, 0, T0);
+            for (i, &mask) in moves.iter().enumerate() {
+                // Moved and stationary bits never overlap, so USRA can
+                // shift and merge in a single instruction without carries.
+                self.v_and(2, 0, mask);
+                self.v_bic(0, 0, mask);
+                self.v_usra_2d(0, 2, 1 << i);
+            }
+        } else {
+            // Deposit reverses the same moves. Each destination selects
+            // the shifted or stationary value, then we clear all holes.
+            self.fmov_gf(wide, 0, src);
+            for (i, &mask) in moves.iter().enumerate().rev() {
+                self.v_shl_i(64, 2, 0, 1 << i);
+                self.neon_3same(true, 2, 3, 0, 2, mask); // BIT v0.16b, v2.16b, mask
+            }
+        }
+        self.fmov_fg(wide, T2, 0);
+        if !extract {
+            self.logic_rr(wide, 0, T2, T2, selection, 0, 0);
+        }
+    }
+
     pub(super) fn tbz(&mut self, t: u32, bit: u32) -> usize {
         self.emit(0x3600_0000 | (bit >> 5) << 31 | (bit & 31) << 19 | t);
         self.pos - 1
@@ -1691,6 +1772,11 @@ impl Tr<'_> {
                 self.load(k, T1, a, wb, Self::chk_of(op));
             } else {
                 self.a.mov_rr(x, T1, g(op.r1));
+            }
+            if crate::emu::features::host().has(crate::emu::features::HostFeatures::PMULL) {
+                self.a.bit_permute(x, sub == 1);
+                self.wr_gpr(op.r0, op.w, T2);
+                return;
             }
             self.a.movz(true, T2, 0, 0); // res = 0
             if sub == 0 {
