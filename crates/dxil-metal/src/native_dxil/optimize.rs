@@ -68,7 +68,8 @@ pub struct Passes {
     pub iteration_vote: bool,
     /// Join a quad loop's matching exit and back-edge assignments.
     pub latch_copies: bool,
-    /// Share a structured SRV element guard across multiple fragment reads.
+    /// Share a structured SRV element guard across fixed fragment fields or
+    /// across compute fields with the bounded structured_words proof.
     pub record_reads: bool,
     /// Emit independent fragment loops after all derivative and quad votes.
     pub fragment_tail: bool,

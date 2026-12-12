@@ -145,6 +145,9 @@ pub(super) fn preamble_for(plan: &Plan) -> String {
     if plan.constant_srvs.active() {
         plan.constant_srvs.declare(&mut s);
     }
+    if !plan.structured_words.is_empty() && plan.record_reads.active() {
+        s.push_str(include_str!("emit/partial_record.metal"));
+    }
     if !plan.constant_cbv.is_empty() || plan.constant_srvs.active() {
         plan.constant_rows.declare(&mut s);
         s.push_str(CONSTANT_WORD);
@@ -462,6 +465,18 @@ pub(super) fn body_with(
                         msl_type(ty)?
                     )
                     .unwrap();
+                } else if plan.structured_words.contains_key(&id)
+                    && plan.record_reads.leader(id).is_some()
+                {
+                    // Every user extracts a fixed lane. Array elements
+                    // give each word its own lifetime. A partially written
+                    // vector can keep all four lanes live around a loop.
+                    let scalar = match ty {
+                        Ty::Resource(Scalar::F32) => "float",
+                        Ty::Resource(Scalar::U32) => "uint",
+                        _ => return Err(invalid("unexpected compute field type")),
+                    };
+                    writeln!(s, "  {scalar} v{id}[4];").unwrap();
                 } else if ty != Ty::Handle && !plan.memory.discarded_atomics.contains(&id) {
                     writeln!(s, "  {} v{id};", msl_type(ty)?).unwrap();
                 }

@@ -111,3 +111,69 @@ fn structured_words_check_each_lane_against_the_byte_limit() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires physical Metal 4"]
+fn grouped_compute_records_preserve_partial_words_and_skip_wrapped_indices() {
+    let g = Gpu::new();
+    let rs = guard_root();
+    let opts = CompileOptions::default();
+    let req = CompileRequest::new(super::super::structured_words::RECORD, Some(&rs), &opts);
+    let layout = rs.layout();
+    let input: Vec<u32> = (0u32..120)
+        .map(|i| i.wrapping_mul(0x9e37_79b9) ^ 0x7fc0_0101)
+        .collect();
+    let src = g.buffer(&bytes(&input));
+    for (structured_words, record_reads) in [(false, false), (true, false), (true, true)] {
+        let t = translate_with_passes(
+            &req,
+            Passes {
+                structured_words,
+                record_reads,
+                ..Passes::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(t.msl.contains("pf_partial_record("), record_reads);
+        let k = g.native(&t);
+        for (addr, limits) in [
+            (0, vec![0, 40, 480, u32::MAX]),
+            (
+                src.gpuAddress(),
+                (0..=43)
+                    .chain([79, 80, 81, 439, 440, 441, 476, 479, 480])
+                    .collect(),
+            ),
+        ] {
+            for limit in limits {
+                let dst = g.buffer(&[0xcd; 194 * 4]);
+                let table = g.table(&[
+                    Slot::buffer(addr, 0xabcd_0101_0000_0000 | u64::from(limit)),
+                    Slot::buffer(dst.gpuAddress(), 192 * 4),
+                ]);
+                let mut root = layout.new_argument_buffer();
+                root.set_descriptor_table(layout, 0, table.gpuAddress());
+                g.dispatch(&k, &root.bytes, &[&src, &dst, &table], &[], [1, 1, 1]);
+                let mut expected = [0xcdcd_cdcd; 194];
+                for lane in 0..16 {
+                    let index = if lane < 12 {
+                        lane as u64
+                    } else {
+                        [0xffff_ffff, 0x2000_0000, 107374183, 0x8000_0000][lane - 12]
+                    };
+                    for field in 0..10 {
+                        let word = index * 10 + field as u64;
+                        expected[lane * 12 + field] =
+                            if addr != 0 && word * 4 + 4 <= u64::from(limit) {
+                                input[word as usize]
+                            } else {
+                                0
+                            };
+                    }
+                }
+                assert_eq!(read(&src), input);
+                assert_eq!(read(&dst), expected, "addr={addr:#x} limit={limit}");
+            }
+        }
+    }
+}

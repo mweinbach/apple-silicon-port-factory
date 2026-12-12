@@ -93,6 +93,23 @@ impl StructuredWords {
         (1u32 << 30).div_ceil(self.stride)
     }
 
+    /// Begin a fast path for a group of fields from the same record.
+    /// The furthest requested word is inside the proven stride. Only
+    /// form the record pointer after validating the entire requested span.
+    pub(super) fn begin_record(self, s: &mut String, index: &str, end: u32) {
+        debug_assert!((1..=self.stride).contains(&end));
+        writeln!(
+            s,
+            "    uint pf_record = min({index}, {}u) * {}u;
+    uint pf_words = uint(size) >> 2;
+    if ((p != nullptr) & (pf_record + {end}u <= pf_words)) {{
+      device const uint* pf_start = p + pf_record;",
+            self.cap(),
+            self.stride,
+        )
+        .unwrap();
+    }
+
     pub(super) fn base(self, s: &mut String, index: &str) {
         writeln!(
             s,
@@ -143,6 +160,16 @@ mod tests {
                 let words = StructuredWords::layout(stride, field, (1 << lanes) - 1).unwrap();
                 let cap = words.cap();
                 for index in [0, 1, cap - 1, cap, cap + 1, u32::MAX / stride + 1, u32::MAX] {
+                    let end = index
+                        .min(cap)
+                        .checked_mul(words.stride)
+                        .unwrap()
+                        .checked_add(words.stride)
+                        .unwrap();
+                    let end_bytes = (u64::from(index) + 1) * u64::from(stride);
+                    for limit in [0, stride - 1, stride, u32::MAX] {
+                        assert_eq!(end <= limit >> 2, end_bytes <= u64::from(limit));
+                    }
                     for lane in 0..lanes {
                         let word = index
                             .min(cap)

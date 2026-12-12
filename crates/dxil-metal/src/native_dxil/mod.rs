@@ -517,6 +517,9 @@ fn plan_emission(
         compute_guards(ir, plan);
         if passes.structured_words {
             plan.structured_words = emit::StructuredWords::derive(ir, plan, optimizations);
+            if passes.record_reads && !plan.structured_words.is_empty() {
+                plan.record_reads = emit::RecordReads::derive(ir, plan, optimizations);
+            }
         }
         if passes.shared_vectors {
             plan.memory.plan_vectors(ir, optimizations);

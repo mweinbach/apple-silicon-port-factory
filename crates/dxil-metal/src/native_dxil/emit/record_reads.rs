@@ -1,6 +1,7 @@
 //! Batch fixed fields of the same structured SRV element.
 //! ResourceAccess::check_descriptor admits only whole elements in a table
 //! view. An in-bounds element therefore contains every proven field.
+//! Compute also preserves per-word behavior on a short final element.
 //! Root addresses, byte-address buffers and dynamic offsets keep word checks.
 use super::{bound_buffer, invalid, value, Binding, Kind, Plan, Result};
 use crate::native_dxil::{ir::*, memory, Optimization};
@@ -10,18 +11,46 @@ use std::{collections::BTreeMap, fmt::Write};
 #[derive(Default)]
 pub(in crate::native_dxil) struct RecordReads {
     // The first load emits the group. Other loads are consumed there.
-    at: BTreeMap<Id, Option<usize>>,
+    at: BTreeMap<Id, Option<Group>>,
 }
 
-fn field(ir: &Shader, plan: &Plan, i: &Inst) -> Option<(Id, Id, u32)> {
-    let Op::Dx { opcode: 139, .. } = i.op else {
+#[derive(Clone, Copy)]
+struct Group {
+    last: usize,
+    // Exclusive upper bound in words, including holes between fields.
+    end: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Element {
+    handle: Id,
+    index: Id,
+    stride: u32,
+}
+
+fn field(ir: &Shader, plan: &Plan, i: &Inst) -> Option<(Element, u32)> {
+    let id = i.result?;
+    // A fragment load keeps the original field proof. Compute may
+    // additionally group BufferLoad, but every member must have passed
+    // its own fixed-layout, alias and bounded-word checks.
+    if crate::native_dxil::wave::is_compute(ir) {
+        if !matches!(
+            i.op,
+            Op::Dx {
+                opcode: 68 | 139,
+                ..
+            }
+        ) || !plan.structured_words.contains_key(&id)
+        {
+            return None;
+        }
+    } else if !matches!(i.op, Op::Dx { opcode: 139, .. }) {
         return None;
-    };
+    }
     let r = &plan.access[*plan.handles.get(&i.args[0])?];
     let Kind::Structured { stride } = r.kind else {
         return None;
     };
-    let id = i.result?;
     if !matches!(ir.values[id].ty, Ty::Resource(Scalar::F32 | Scalar::U32)) {
         return None;
     }
@@ -48,7 +77,14 @@ fn field(ir: &Shader, plan: &Plan, i: &Inst) -> Option<(Id, Id, u32)> {
     }
     let offset = ir.uint(i.args[2]).ok()?;
     let end = offset.checked_add((mask.ilog2() + 1) * 4)?;
-    (offset % 4 == 0 && end <= stride).then_some((i.args[0], i.args[1], stride))
+    (offset % 4 == 0 && end <= stride).then_some((
+        Element {
+            handle: i.args[0],
+            index: i.args[1],
+            stride,
+        },
+        end / 4,
+    ))
 }
 
 // These scalar operations stay in place. Only reads of another fixed
@@ -73,6 +109,10 @@ fn can_cross(ir: &Shader, i: &Inst) -> bool {
 }
 
 impl RecordReads {
+    pub(super) fn active(&self) -> bool {
+        !self.at.is_empty()
+    }
+
     /// None for an individual word load, true for a group leader and
     /// false for a load already consumed by that leader.
     pub(super) fn leader(&self, id: Id) -> Option<bool> {
@@ -92,7 +132,7 @@ impl RecordReads {
             let code = &b.code;
             let mut start = 0;
             while let Some(first) = code.get(start) {
-                let Some(key) = field(ir, plan, first) else {
+                let Some((key, mut end)) = field(ir, plan, first) else {
                     start += 1;
                     continue;
                 };
@@ -104,14 +144,19 @@ impl RecordReads {
                     if can_cross(ir, i) {
                         continue;
                     }
-                    if field(ir, plan, i) != Some(key) {
+                    let Some((element, limit)) = field(ir, plan, i) else {
+                        break;
+                    };
+                    if element != key {
                         break;
                     }
+                    end = end.max(limit);
                     last = n;
                     out.at.insert(i.result.unwrap(), None);
                 }
                 if last > start {
-                    out.at.insert(first.result.unwrap(), Some(last));
+                    out.at
+                        .insert(first.result.unwrap(), Some(Group { last, end }));
                     changes.push(Optimization {
                         pass: "record_reads",
                         block: first.loc.block,
@@ -140,12 +185,17 @@ impl RecordReads {
         let Some(group) = self.at.get(&id) else {
             return Ok(false);
         };
-        let Some(&last) = group.as_ref() else {
+        let Some(&Group { last, end }) = group.as_ref() else {
             return Ok(true);
         };
         let first = &code[n];
-        let (handle, index, stride) =
+        let (element, _) =
             field(ir, plan, first).ok_or_else(|| invalid("missing structured SRV field"))?;
+        let Element {
+            handle,
+            index,
+            stride,
+        } = element;
         let r = &plan.access[plan.handles[&handle]];
         writeln!(s, "  {{ // {} structured record", first.loc).unwrap();
         let constant = plan.constant_srvs.contains(id);
@@ -158,7 +208,13 @@ impl RecordReads {
         } else {
             bound_buffer(s, plan, r)?;
         }
-        if prepared {
+        let words = plan.structured_words.get(&id);
+        if let Some(layout) = words {
+            if constant || prepared {
+                return Err(invalid("conflicting structured record plans"));
+            }
+            layout.begin_record(s, &value(ir, index)?, end);
+        } else if prepared {
             writeln!(
                 s,
                 "    constant uint* record = p + ulong({}) * {}ul;",
@@ -186,7 +242,7 @@ impl RecordReads {
                 writeln!(s, "    if (p != nullptr && base + {stride}ul <= size) {{").unwrap();
             }
         }
-        let mut zeros = String::new();
+        let mut fallback = String::new();
         for i in &code[n..=last] {
             if can_cross(ir, i) {
                 continue;
@@ -199,6 +255,16 @@ impl RecordReads {
                 _ => return Err(invalid("unexpected structured SRV result")),
             };
             let offset = ir.uint(i.args[2])? / 4;
+            if words.is_some() {
+                if !field(ir, plan, i).is_some_and(|(key, limit)| key == element && limit <= end) {
+                    return Err(invalid("mismatched compute record field"));
+                }
+                writeln!(
+                    fallback,
+                    "      auto pf_field{v} = pf_partial_record(p, pf_words, pf_record + {offset}u, {mask}u);"
+                )
+                .unwrap();
+            }
             for lane in 0..4 {
                 if mask & (1 << lane) == 0 {
                     continue;
@@ -210,19 +276,30 @@ impl RecordReads {
                         "    v{v}[{lane}] = as_type<{component}>(record[{word}ul]);"
                     )
                     .unwrap();
+                } else if words.is_some() {
+                    writeln!(
+                        s,
+                        "      v{v}[{lane}] = as_type<{component}>(pf_start[{word}u]);"
+                    )
+                    .unwrap();
+                    writeln!(
+                        fallback,
+                        "      v{v}[{lane}] = as_type<{component}>(pf_field{v}[{lane}]);"
+                    )
+                    .unwrap();
                 } else {
                     writeln!(
                         s,
                         "      v{v}[{lane}] = as_type<{component}>(p[(base >> 2) + {word}ul]);"
                     )
                     .unwrap();
-                    writeln!(zeros, "      v{v}[{lane}] = {component}(0);").unwrap();
+                    writeln!(fallback, "      v{v}[{lane}] = {component}(0);").unwrap();
                 }
             }
         }
         if !constant {
             s.push_str("    } else {\n");
-            s.push_str(&zeros);
+            s.push_str(&fallback);
             s.push_str("    }\n");
         }
         s.push_str("  }\n");
