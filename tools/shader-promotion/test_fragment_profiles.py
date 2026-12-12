@@ -109,10 +109,16 @@ class FragmentProfiles(unittest.TestCase):
         self.assertEqual(len(row), 72)
         observed = ["experimental-observed-extrema", "experimental-positive-roots"]
         handles = [*observed, "experimental-prepared-handles", "experimental-prepared-inert"]
+        planes = [*handles, "experimental-prepared-planes", "experimental-prepared-zeros",
+                  "experimental-prepared-quarters"]
         slim = sorted([*row, "experimental-prepared-channels"])
         filtered = sorted([*slim, "experimental-loop-defaults", "experimental-line-blends"])
         blends = sorted([*row, "experimental-loop-defaults", "experimental-line-blends"])
         for profile, expected in [
+            ("checked-planes", sorted([*slim, *planes])),
+            ("checked-plane-blends", sorted([*filtered, *planes])),
+            ("checked-plane-bounds", sorted([*filtered, *planes, "experimental-normal-bounds"])),
+            ("checked-span-plane-bounds", sorted([*blends, *planes, "experimental-normal-bounds"])),
             ("checked-handles", sorted([*slim, *handles])),
             ("checked-handle-blends", sorted([*filtered, *handles])),
             ("checked-handle-bounds", sorted([*filtered, *handles, "experimental-normal-bounds"])),
