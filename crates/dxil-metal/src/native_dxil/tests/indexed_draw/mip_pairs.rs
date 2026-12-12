@@ -78,3 +78,38 @@ fn schedule_only_the_same_checked_neighborhood_with_covering_guards() {
         }
     }
 }
+
+#[test]
+fn compare_only_a_proven_finite_fraction_with_exactly_one() {
+    let rs = layout();
+    let opts = CompileOptions::default();
+    for base in [Passes::NONE, Passes::default()] {
+        for code in [MATCH, ENDPOINT, UNBOUNDED] {
+            for enabled in [false, true] {
+                let out = translate_with_passes(
+                    &CompileRequest::new(code, Some(&rs), &opts),
+                    Passes {
+                        coordinate_fractions: enabled,
+                        ..base
+                    },
+                )
+                .unwrap();
+                let folded: Vec<_> = out
+                    .optimizations
+                    .iter()
+                    .filter(|o| o.pass == "fraction_bounds")
+                    .collect();
+                let expect = enabled && code == MATCH;
+                assert_eq!(folded.len(), usize::from(expect));
+                if expect {
+                    let id = folded[0].value.unwrap();
+                    let use_site = format!("v{id} = ((void)v");
+                    let line = out.msl.lines().find(|l| l.contains(&use_site)).unwrap();
+                    assert!(line.ends_with(", true);"));
+                    // An integral level must still skip the upper sample.
+                    assert!(out.msl.contains(" > as_type<float>(0x00000000u)"));
+                }
+            }
+        }
+    }
+}

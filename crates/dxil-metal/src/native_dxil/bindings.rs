@@ -642,6 +642,8 @@ pub(super) struct Plan {
     pub coordinate_casts: BTreeMap<super::ir::Id, super::optimize::CoordinateCast>,
     pub coordinate_clamps: BTreeMap<super::ir::Id, usize>,
     pub coordinate_fractions: std::collections::BTreeSet<super::ir::Id>,
+    /// Direct comparison of a finite fractional part with the exact float one.
+    pub fraction_tests: BTreeMap<super::ir::Id, (super::ir::Id, bool)>,
     pub constant_cbv: std::collections::BTreeSet<super::ir::Id>,
     pub entry_words: super::emit::EntryWords,
     pub constant_rows: super::emit::ConstantRows,
@@ -733,6 +735,7 @@ impl Plan {
             coordinate_casts: Default::default(),
             coordinate_clamps: Default::default(),
             coordinate_fractions: Default::default(),
+            fraction_tests: Default::default(),
             constant_cbv: Default::default(),
             entry_words: Default::default(),
             constant_rows: Default::default(),

@@ -793,18 +793,20 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
             predicate: p @ 32..=41,
             ..
         } if a[0] == a[1] => matches!(p, 32 | 35 | 37 | 39 | 41).to_string(),
-        // MSL relational operators return false for either NaN operand.
-        // Inverting the opposite ordered relation gives exactly the DXIL
-        // unordered result without two explicit classifications. Equality
-        // and the ordered/unordered predicates have different truth tables.
-        Op::Compare {
-            predicate: p @ 10..=13,
-            ..
-        } if plan.complement_comparisons => {
-            let opposite = ["<=", "<", ">=", ">"][(p - 10) as usize];
-            format!("!({} {opposite} {})", v(0)?, v(1)?)
+        Op::Compare { predicate, .. } => {
+            if let Some(&(fraction, result)) = i.result.and_then(|id| plan.fraction_tests.get(&id))
+            {
+                // Preserve the SSA use if this was the only consumer.
+                format!("((void){}, {result})", value(ir, fraction)?)
+            } else if plan.complement_comparisons && matches!(predicate, 10..=13) {
+                // MSL relations are false on a NaN. Invert the opposite
+                // ordered relation for an unordered inequality.
+                let opposite = ["<=", "<", ">=", ">"][(predicate - 10) as usize];
+                format!("!({} {opposite} {})", v(0)?, v(1)?)
+            } else {
+                compare(predicate, &v(0)?, &v(1)?)
+            }
         }
-        Op::Compare { predicate, .. } => compare(predicate, &v(0)?, &v(1)?),
         Op::Select if i.result.is_some_and(|id| plan.positive_roots.contains(&id)) => {
             // fmax discards the NaN. Clear the sign even on a tied zero.
             format!("abs(metal::fmax(0.0f, {}))", v(1)?)

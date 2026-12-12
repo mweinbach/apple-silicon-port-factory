@@ -71,6 +71,43 @@ fn classify(ir: &Shader, plan: &Plan, facts: &[Fact], i: &Inst) -> Fact {
     }
 }
 
+// Frc of a finite operand is in [0, 1), including for a negative
+// half-texel offset. The integer boundary can produce zero, so comparisons
+// with zero are deliberately left alone. A raw Frc can still return NaN.
+fn below_one(ir: &Shader, plan: &Plan, i: &Inst) -> Option<(Id, bool)> {
+    let Op::Compare { predicate, .. } = i.op else {
+        return None;
+    };
+    let [x, y] = i.args[..] else { return None };
+    if ir.values[x].ty != FLOAT || ir.values[y].ty != FLOAT {
+        return None;
+    }
+    let (fraction, bound, left) = if plan.coordinate_fractions.contains(&x) {
+        (x, y, true)
+    } else if plan.coordinate_fractions.contains(&y) {
+        (y, x, false)
+    } else {
+        return None;
+    };
+    if bits(&ir.values, bound) != Some(1.0f32.to_bits()) {
+        return None;
+    }
+    Some((fraction, finite_test(predicate, left)?))
+}
+
+fn finite_test(predicate: u32, left: bool) -> Option<bool> {
+    // Both inputs are ordered. Ordered and unordered inequalities thus
+    // share their result, even when the fraction rounds to the last float
+    // below one. Never apply this to the integer predicates.
+    Some(match predicate {
+        1 | 8 | 9 => false,
+        6 | 7 | 14 => true,
+        2 | 3 | 10 | 11 => !left,
+        4 | 5 | 12 | 13 => left,
+        _ => return None,
+    })
+}
+
 pub(in super::super) fn derive(
     ir: &Shader,
     plan: &mut Plan,
@@ -116,6 +153,15 @@ pub(in super::super) fn derive(
             };
             plan.coordinate_casts.insert(id, kind);
             changes.push(Optimization::inst("coordinate_casts", i, why));
+        } else if passes.coordinate_fractions && matches!(i.op, Op::Compare { .. }) {
+            if let Some(proof) = below_one(ir, plan, i) {
+                plan.fraction_tests.insert(id, proof);
+                changes.push(Optimization::inst(
+                    "fraction_bounds",
+                    i,
+                    "finite coordinate fraction is strictly below the literal one",
+                ));
+            }
         } else {
             facts[id] = classify(ir, plan, &facts, i);
         }
@@ -128,5 +174,32 @@ pub(in super::super) fn derive(
     }
     if passes.coordinate_clamps && passes.coordinate_casts && !plan.coordinate_casts.is_empty() {
         clamps::derive(ir, plan, &facts, changes);
+    }
+}
+
+#[test]
+fn direct_finite_fraction_comparisons_preserve_operand_order() {
+    for f in [
+        0.0f32,
+        -0.0,
+        f32::MIN_POSITIVE,
+        0.25,
+        0.5,
+        1.0f32.next_down(),
+    ] {
+        for (left, x, y) in [(true, f, 1.0), (false, 1.0, f)] {
+            let ordered = !x.is_nan() && !y.is_nan();
+            let ordinary = [x == y, x > y, x >= y, x < y, x <= y, x != y];
+            for (index, result) in ordinary.into_iter().enumerate() {
+                let p = index as u32 + 1;
+                assert_eq!(finite_test(p, left), Some(ordered && result));
+                assert_eq!(finite_test(p + 8, left), Some(!ordered || result));
+            }
+            assert_eq!(finite_test(7, left), Some(ordered));
+            assert_eq!(finite_test(8, left), Some(!ordered));
+            for p in [0, 15, 32, 33, 39, 41] {
+                assert_eq!(finite_test(p, left), None);
+            }
+        }
     }
 }

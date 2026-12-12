@@ -382,7 +382,11 @@ still cost more on the GPU. See the
   or an unrecognized effect prevents merging.
 * `experimental-coordinate-fractions` uses the existing finite range
   proof for a texture coordinate to avoid checking it a second time
-  at `Frc`. Other inputs keep the nonfinite case.
+  at [`Frc`](https://github.com/microsoft/DirectXShaderCompiler/blob/main/docs/DXIL.rst#frc).
+  A finite fraction is strictly below one. Fold its direct comparisons
+  with that exact literal in either operand order. Retain comparisons
+  with zero and interior weights. An unbounded input can produce NaN
+  and keeps both the exceptional case and its original comparison.
 * `experimental-early-page-rank` calculates the prefix rank with
   the group availability mask. It never reads a texture record before
   rejection has been ruled out. `experimental-directory-loads` reads
