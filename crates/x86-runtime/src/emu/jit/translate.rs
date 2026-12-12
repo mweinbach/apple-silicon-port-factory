@@ -1,5 +1,8 @@
 //! Block translator core (`Tr`), flag/liveness state, memory access emission, and inline host calls.
 
+mod recurrence;
+mod unroll;
+
 use super::aot::AotReloc;
 use super::cache::TrScratch;
 use super::emit::{enc_logic_imm, Asm};
@@ -776,6 +779,15 @@ impl Tr<'_> {
             self.compute_xmm_hi_live(body);
         }
         self.plan_groups(starts);
+        let recurrence = if guards.is_none() && bud_dec && self.budget_len == n && !self.target_host {
+            let plan = self.plan_recurrence(term);
+            if plan.is_none() {
+                self.unroll_register_loop(term);
+            }
+            plan
+        } else {
+            None
+        };
         let record_pc = self.pc_map.is_some();
         if let Some(m) = self.pc_map.as_mut() {
             if self.a.pos > 0 {
@@ -805,6 +817,9 @@ impl Tr<'_> {
                 let op_start = self.a.pos;
                 if self.pf != PF_NONE {
                     self.pf_before_op(k);
+                }
+                if let Some(plan) = recurrence.as_ref().filter(|p| p.slot() == k) {
+                    self.emit_recurrence(plan);
                 }
                 if let Some(d) = decision.filter(|d| d.slot == k) {
                     self.decision(d);

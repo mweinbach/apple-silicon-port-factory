@@ -328,7 +328,7 @@ pub(in crate::emu) fn sext(v: u64, sw: u8) -> u64 {
 
 /// `K_VSHUF_*` sub-ops routed through [`crate::emu::simd_kernels`].
 #[inline(never)]
-fn vshuf(sub: u8, a: u128, b: u128, imm: u8) -> u128 {
+pub(super) fn vshuf(sub: u8, a: u128, b: u128, imm: u8) -> u128 {
     let ic = imm as u64;
     let bc = b as u64;
     match sub {

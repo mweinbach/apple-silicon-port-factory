@@ -457,3 +457,6 @@ mod frame_tests;
 
 #[path = "float_tests.rs"]
 mod float_tests;
+
+#[path = "recurrence_tests.rs"]
+mod recurrence_tests;

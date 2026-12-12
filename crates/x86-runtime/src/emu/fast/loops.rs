@@ -42,6 +42,7 @@ mod packed;
 pub(in crate::emu) use packed::prefix;
 mod predicate;
 mod product;
+pub(in crate::emu) mod recurrence;
 mod records;
 pub(in crate::emu) mod region;
 mod registers;
@@ -257,6 +258,7 @@ kernels! {
     Reduction(stream::Reduction) => REDUCTION("reduction");
     Chase(stream::Chase) => CHASE("chase");
     Transfer(transfer::Transfer) => TRANSFER("transfer") heap;
+    Recurrence(recurrence::Plan) => RECURRENCE("recurrence") heap;
     Registers(registers::Registers) => REGISTERS("registers");
     Probe(indexed::Probe) => PROBE("probe");
     Nodes(nodes::Nodes) => NODES("nodes");
@@ -417,7 +419,7 @@ impl Plans {
         let limit = (budget / len as u32).min(u32::from(u16::MAX));
         // The ARM64 memory kernels use the same acquire/release helpers
         // as FastOp. Respect an explicit request for the plain memory path.
-        if !matches!(slot.kernel, Kernel::Registers(_) | Kernel::Advance(_)) && !mem::tso() {
+        if !matches!(slot.kernel, Kernel::Registers(_) | Kernel::Recurrence(_) | Kernel::Advance(_)) && !mem::tso() {
             return 0;
         }
         let trips = unsafe { slot.kernel.run(cpu, limit) };

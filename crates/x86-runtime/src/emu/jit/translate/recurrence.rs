@@ -1,0 +1,197 @@
+//! Collect register-only self-loop iterations while the instruction
+//! budget permits. This is shared by JIT and signed Mach-O emission.
+
+mod bits;
+
+use super::*;
+use crate::emu::fast::loops::recurrence::{Kind, Plan, Scalar, Sum, WINDOW};
+use crate::emu::jit::xmm::xh;
+
+impl Tr<'_> {
+    pub(super) fn plan_recurrence(&self, term: Term) -> Option<Plan> {
+        let Term::Jcc { cc: 6, target, .. } = term else {
+            return None;
+        };
+        if target != self.ops.first()?.ip {
+            return None;
+        }
+        let plan = Plan::compile(&self.ops[..self.body], 6)?;
+        (matches!(plan.kind, Kind::Bits(_)) || (self.xon && self.xpin)).then_some(plan)
+    }
+
+    pub(super) fn emit_recurrence(&mut self, plan: &Plan) {
+        let (counter, wide) = plan.counter();
+        let c = g(counter);
+        // The prologue already charged the ordinary iteration. Retain
+        // exactly one or more trips for the original block on every path.
+        // This also leaves the wraparound case (entry count zero) alone.
+        self.a.addsub_ri(wide, true, true, ZR, c, WINDOW, false);
+        let short = self.a.bcond(LS);
+        // A 64-bit read can see pre-existing high bits until the
+        // first normal 32-bit decrement has zero-extended the value.
+        let dirty = (!wide && matches!(&plan.kind, Kind::Bits(b) if b.wide)).then(|| {
+            self.a.lsr_i(true, T1, c, 32);
+            self.a.cbnz(false, T1)
+        });
+        let cost = self.budget_len as u64 * 8 * u64::from(WINDOW);
+        self.a.mov_imm(true, T0, cost);
+        self.a.addsub_rr(true, true, true, ZR, XBUD, T0, 0);
+        let limited = self.a.bcond(LT);
+        self.a.addsub_rr(true, true, false, XBUD, XBUD, T0, 0);
+        match plan.kind {
+            Kind::Bits(ref b) => self.bit_window(b, c),
+            Kind::Scalar(s) => self.scalar_window(s),
+            Kind::Shuffle(s) => {
+                if let Some(idx) = s.folded_indices(WINDOW) {
+                    self.mov_lit128(0, idx as u64, (idx >> 64) as u64);
+                    self.a.v_tbl1(xh(s.dst), xh(s.dst), 0);
+                }
+            }
+            Kind::Packed(ref p) => self.packed_window(p.sum),
+        };
+        self.a.addsub_ri(wide, true, false, c, c, WINDOW, false);
+        self.a.bind(limited);
+        if let Some(at) = dirty {
+            self.a.bind(at);
+        }
+        self.a.bind(short);
+    }
+
+    fn packed_window(&mut self, sum: Sum) {
+        const SHIFT: u32 = WINDOW.trailing_zeros();
+        const _: () = assert!(WINDOW.is_power_of_two());
+        match sum {
+            Sum::Lanes {
+                dst,
+                src,
+                size,
+                sub,
+            } => {
+                // Multiply by the window length modulo each lane width.
+                // A whole period of byte additions has no net effect.
+                let bits = 8u32 << size;
+                if SHIFT < bits {
+                    self.a.v_shl_i(bits, 0, xh(src), SHIFT);
+                    self.a.neon_3same(sub, size.into(), 16, xh(dst), xh(dst), 0);
+                }
+            }
+            Sum::Mask {
+                dst,
+                src,
+                wide,
+                sub,
+            } => self
+                .a
+                .addsub_rr(wide, sub, false, g(dst), g(dst), g(src), SHIFT),
+        }
+    }
+
+    /// See scalar::progression in the shared interpreter plan for the
+    /// uniform-spacing proof. The first and last steps are both real FP
+    /// operations in the guest rounding mode. Any failed check falls
+    /// through to ordered scalar execution from the original input.
+    fn scalar_progression(&mut self, s: Scalar, op: u8) -> usize {
+        let x = s.double;
+        let (frac, exp_bits) = if x { (52, 11) } else { (23, 8) };
+        let mantissa = enc_logic_imm((1 << frac) - 1, x).unwrap();
+        let a = &mut self.a;
+        a.s_farith(x, op, 0, xh(s.dst), xh(s.rhs));
+        a.fmov_fg(x, T1, xh(s.dst));
+        a.fmov_fg(x, T2, 0);
+        a.addsub_rr(x, true, false, T3, T2, T1, 0);
+        a.addsub_rr(x, false, false, T4, T1, T3, WINDOW.trailing_zeros());
+        a.logic_rr(x, 2, T5, T1, T2, 0, 0);
+        a.logic_rr(x, 2, T6, T1, T4, 0, 0);
+        a.logic_rr(x, 1, T5, T5, T6, 0, 0);
+        a.lsr_i(x, T5, T5, frac);
+        let crosses = a.cbnz(x, T5);
+        a.ubfx(T5, T1, frac, exp_bits);
+        a.add_imm(false, T5, T5, -2);
+        a.addsub_ri(false, true, true, ZR, T5, (1 << exp_bits) - 4, false);
+        let exceptional = a.bcond(HS);
+        a.logic_ri(x, 3, ZR, T1, mantissa);
+        let first_edge = a.bcond(EQ);
+        a.logic_ri(x, 3, ZR, T4, mantissa);
+        let last_edge = a.bcond(EQ);
+        a.addsub_rr(x, true, false, T5, T4, T3, 0);
+        a.fmov_gf(x, 0, T5);
+        a.s_farith(x, op, 0, 0, xh(s.rhs));
+        a.fmov_fg(x, T5, 0);
+        a.addsub_rr(x, true, true, ZR, T5, T4, 0);
+        let exact = a.bcond(EQ);
+        for at in [crosses, exceptional, first_edge, last_edge] {
+            a.bind(at);
+        }
+        exact
+    }
+
+    fn scalar_window(&mut self, s: Scalar) {
+        // The only loop-carried value is the low lane. No reassociation,
+        // contraction, or FPCR change. Merge with the other lanes once.
+        const UNROLL: u32 = 4;
+        let dst = xh(s.dst);
+        // Scalar windows start *after* the first ordinary iteration.
+        // Its NaN, if any, is already quieted with x86 operand priority.
+        let sticky = (!self.fast_nan).then(|| {
+            self.a.fcmp(s.double, dst, dst);
+            self.a.bcond(VS)
+        });
+        let exact = s
+            .binary
+            .filter(|_| !s.sqrt)
+            .map(|op| self.scalar_progression(s, op));
+        self.a.v_mov(0, dst);
+        self.a.mov_imm(false, T1, u64::from(WINDOW / UNROLL));
+        let top = self.a.pos;
+        if s.sqrt {
+            self.a.fmov_fg(s.double, T2, 0);
+        }
+        for _ in 0..UNROLL {
+            if let Some(op) = s.binary {
+                self.a.s_farith(s.double, op, 0, 0, xh(s.rhs));
+            }
+            if s.sqrt {
+                self.a.s_fsqrt(s.double, 0, 0);
+            }
+        }
+        // A repeating group maps precisely back to itself. The number of
+        // pending trips is a multiple of UNROLL, even for a short cycle.
+        let stable = s.sqrt.then(|| {
+            self.a.fmov_fg(s.double, T3, 0);
+            self.a.addsub_rr(s.double, true, true, ZR, T2, T3, 0);
+            self.a.bcond(EQ)
+        });
+        self.a.addsub_ri(false, true, true, T1, T1, 1, false);
+        let back = self.a.bcond(NE);
+        self.a.patch(back, top);
+        if let Some(at) = stable {
+            self.a.bind(at);
+        }
+        if !self.fast_nan {
+            // We started with a numeric result after executing every
+            // op once. Thus the invariant input cannot be NaN either.
+            // A later invalid operation produces the x86 indefinite.
+            self.a.fcmp(s.double, 0, 0);
+            let numeric = self.a.bcond(VC);
+            self.a.mov_imm(
+                s.double,
+                T2,
+                if s.double {
+                    0xfff8_0000_0000_0000
+                } else {
+                    0xffc0_0000
+                },
+            );
+            self.a.fmov_gf(s.double, 0, T2);
+            self.a.bind(numeric);
+        }
+        if let Some(at) = exact {
+            self.a.bind(at);
+        }
+        self.a
+            .v_ins_lane(if s.double { 3 } else { 2 }, dst, 0, 0, 0);
+        if let Some(at) = sticky {
+            self.a.bind(at);
+        }
+    }
+}
