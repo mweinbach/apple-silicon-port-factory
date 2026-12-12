@@ -318,8 +318,12 @@ many texture operations at runtime.
 | Checked views | 82 / 120 | 70 | 63 / 87 | 178 | 147 | 21 | 52 | 5 | 3,484 |
 | Checked square blends | 82 / 111 | 64 | 63 / 77 | 179 | 147 | 18 | 52 | 5 | 3,364 |
 | Checked bounds | 96 / 125 | 71 | 39 / 53 | 179 | 147 | 18 | 52 | 5 | 3,364 |
+| Checked handle bounds | 93 / 120 | 66 | 23 / 33 | 174 | 146 | 16 | 52 | 5 | 3,142 |
+| Checked plane bounds | 93 / 117 | 64 | 23 / 33 | 174 | 143 | 16 | 52 | 5 | 3,111 |
+| Checked rank blends | 79 / 103 | 57 | 46 / 56 | 173 | 143 | 16 | 52 | 5 | 3,097 |
+| Checked rank bounds | 93 / 117 | 64 | 22 / 32 | 173 | 143 | 16 | 52 | 5 | 3,097 |
 
-The two square profiles illustrate a real trade. With numeric bounds,
+Both the square and rank pairs show the same trade. With numeric bounds,
 Metal kept seven more conditional branches and seven additional transfers,
 preserving the conditional evaluation of seven original divisions.
 Without that pass, the compiler replaced the arms with selects. There
@@ -334,6 +338,67 @@ square blends and checked bounds the corresponding counts are 84 / 94,
 Measure the complete sequence, including both indirect grids, barriers
 and the cost of falling back. The shader chosen for a failed check is
 the ordinary entry in the same library.
+
+### Where the remaining branches run
+
+For `checked-rank-bounds` on the first recipe, the entry accounts for
+2,810 of the 3,097 AIR operations. Its 52 conditions include eight more
+than the converter's 44. The remaining 12 conditions are in the helpers.
+The table counts a shared function once, irrespective of call count.
+
+| Reachable code | Conditional | Unconditional | Selects | Operations |
+|---|---:|---:|---:|---:|
+| Fragment entry | 52 | 41 | 22 | 2,810 |
+| Gradient plan and texture check | 2 | 3 | 1 | 51 |
+| Short one- or two-tap filter | 3 | 3 | 6 | 88 |
+| Square plan | 1 | 1 | 1 | 49 |
+| Ellipse axes | 3 | 3 | 2 | 72 |
+| Explicit mip level | 1 | 1 | 0 | 14 |
+| Fault report | 2 | 1 | 0 | 13 |
+| **Total** | **64** | **53** | **32** | **3,097** |
+
+The entry branches directly on four texture-null results, two quad
+votes, 18 float comparisons, 12 integer comparisons, 13 combined
+conditions and three values merged from earlier paths. This is a count
+of the final producers of the branch conditions. Some comparisons also
+contribute to combined conditions. The source repeats an outer read
+guard around four dimension queries and their loads, but AIR already
+reuses each successful test. Removing repeated source text would give
+no credit for reducing these four checks.
+
+Eleven gradient sites call the same plan helper. A texture can be a
+written null. The sampler can need a second tap, another mip or both.
+Inlining the frequently called wrapper in a separate experiment raised
+the reachable count from 120 to 165 branches and the load count from
+146 to 173. Retain the measured control. The second original fragment
+has its own cutout and costs. Its checked rank bounds entry has 103
+branches and 24 selects, with 132 and 35 across reachable code.
+The converter has 87 / 89 branches and 34 / 34 selects on that recipe.
+
+The first rank profile has a separate GPU check with 84 / 97 branches,
+27 / 29 selects and 644 operations. The second has 93 / 106 branches,
+31 / 33 selects and 707 operations. Their ordinary fallbacks have
+96 / 217 and 106 / 227 branches respectively with bounds enabled.
+The check executes once per eligible draw. Adding all three static
+programs together would describe neither accepted nor rejected work.
+
+Seven of the conditional divisions illustrate why the two rank
+profiles have identical instruction totals. An instrumented replay
+counted the visits at the join ahead of those comparisons. The
+original inputs produced the following counts over four draws per
+route. Entries exclude helper invocations. Visits can repeat inside a
+loop. The SIMD-group columns count groups with an active lane at a
+site. This diagnostic gets no timing credit.
+
+| Route | Entries | Join visits | Lane divisions / possible | Group divisions / possible |
+|---|---:|---:|---:|---:|
+| Forest | 6,775,228 | 43 | 166 / 301 | 65 / 98 |
+| Shore | 7,011,806 | 27,450 | 144,570 / 192,150 | 27,857 / 31,570 |
+
+All six attachments matched on each observed draw. A branch may
+avoid work for a whole SIMD group, but a single lane requesting a
+division can still require that instruction. A site visited 43 times
+cannot explain a cost paid by millions of invocations.
 
 ### Live values after gradient reuse
 
@@ -773,6 +838,40 @@ They do not resolve the converter's repeat differences or rank the
 candidates above measurement noise. Both routes were used to develop
 the passes. Promotion still needs an untouched route, repeated A/A
 and balanced A/B comparisons, and whole-frame measurements.
+
+### Replaying sparse page ranks
+
+Two fresh M3 Ultra launches compared the same eight original draws.
+Each draw restored five color targets and depth, with the signed
+control repeated at both ends of the sequence. The ordinary and
+checked entries below share the same library. The checked interval
+includes the device preflight and both indirect grid commands. The
+preflight sends zero groups to one of those commands. The forced
+fallback deliberately supplied an untagged root to the check alone.
+
+| Median GPU interval per draw | Forest, ms | Shore, ms |
+|---|---:|---:|
+| Signed native control | 46.054 | 49.617 |
+| Ordinary member | 7.719 | 8.919 |
+| Checked rank blends | 4.958 | 5.814 |
+| Checked rank bounds | 4.933 | 5.627 |
+| Forced fallback | 8.300 | 8.891 |
+
+With rank bounds the median paired reduction from the ordinary member
+was 37.34% in the forest and 35.07% on the shore. It was faster on
+each of the four draws per route. All six resulting attachments matched
+the signed native comparison on every arm, including the forced fallback.
+A separate [streaming check](../tools/shader-promotion/FRAGMENT_SAMPLES.md)
+verified the attachment bytes against the saved receipts. Each route
+had 52 recorded renders referring to 21 distinct images, including
+the preimages. Those renders share four draws and a single launch.
+
+The difference between rank profiles is much smaller than the difference
+from the ordinary member. One launch per scene cannot establish an
+ordering between the rank profiles. See the
+[converter repeat failures](#why-early-depth-stays-gated) before making
+a comparison against Apple. These measurements give no whole-frame
+or deployment approval.
 
 ### Separating depth rejection from fragment cost
 

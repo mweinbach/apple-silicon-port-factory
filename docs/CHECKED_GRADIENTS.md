@@ -83,6 +83,39 @@ alone is insufficient. With Metal validation off and on, each run
 checked 1,280 pairs, including 320 guarded pairs with no wrong pixels.
 Keep the failing controls in the test.
 
+### Ordering on Apple Silicon
+
+In the host runtime, x86 total store order matters when a guest thread
+publishes a command to another thread. The
+[message-passing test](../crates/x86-runtime/src/emu/mem_litmus_tests.rs)
+writes an eight-byte value at offset 13 across a 16-byte boundary, then
+publishes an aligned flag. After observing the flag, the consumer must
+see the complete payload. On the M3 Ultra the interpreter passed 1,000
+such handoffs. Both the JIT and the AOT path passed 4,000 each. These
+tests cover publication after the flag. They do not guarantee atomic
+updates to a split field under concurrent access.
+
+The opt-in [hardware TSO path](INTERPRETER_LOOPS.md#hardware-tso-on-macos)
+only covers eligible interpreter transfer loops. Our handoff tests used the
+software ordering path. Count a hardware run only after verifying successful
+entry and restoration on the same thread. Keep the CPU path fixed within
+each shader comparison.
+
+The [Metal command encoder](../crates/d3d12-metal/src/metal/cmdlist/fragment_filters.rs)
+has a separate obligation. Make prior device writes visible to the
+check, then make its chosen arguments visible to the indirect draws.
+Keep both barriers and resource-alias visibility. An x86 memory-ordering
+choice on a CPU thread cannot establish either GPU dependency. See
+[Metal resource synchronization](https://developer.apple.com/documentation/metal/resource-synchronization).
+
+### Checking saved attachments
+
+Use the [sample reader](../tools/shader-promotion/FRAGMENT_SAMPLES.md)
+to verify the replay receipt and every saved attachment. The comparison
+keeps all bits of each 32-bit word, including signed zeros. Repeated
+renders can reference one saved image. Count those as repeated checks of
+the same content and report the number of distinct images separately.
+
 ## How the compiler removes work
 
 * **Sparse tables.** Check the directory type, its owner, the inert
@@ -90,6 +123,24 @@ Keep the failing controls in the test.
   declaration interval and the distinction between an explicit null
   and a hole. Form a safe address before the original fault branch.
   No member function can run on a null texture.
+* **Sparse ranks and fault order.** The checked page can count occupied
+  records before its aligned group once. Rebase both membership masks
+  by the same displacement. A gap in the selected suffixes can contain
+  a real texture, so its occupancy still contributes to rank. A live
+  consecutive run can share the first rank only if every member passed
+  the walk. The checked word offset fits in 32 bits when three times the
+  maximum slot fits. The base address stays 64-bit. Keep dense offsets
+  on their original path.
+* **Missing requests.** On group failure, the mask only contains bits
+  for requested slots. A low or high bit scan finds the first failure
+  in a final sequence of increasing or decreasing registers. Resolve
+  earlier requests in reverse instruction order. If registers 3, 0 and
+  4 were requested in that order and all are missing, report 3.
+* **Quad loops.** For a bounded, read-only loop with no internal quad
+  operations, a lane can stop at the first denied access. Record the
+  iteration and site, then arbitrate once after the loop. The walk
+  must bound the actual counter. An invalid descriptor remains a guest
+  fault when its access executes.
 * **Buffer reads.** For an admitted expression, the walk checks the
   actual buffer address, byte range and stride. A consumer outside
   that proof keeps its own guard. No pointer check on a root CBV can
@@ -115,12 +166,31 @@ Keep the failing controls in the test.
   on 4,468,449 gradient pairs. Preserve the overflow fallback and
   the exact one-texel tie.
 
+* **Observed float values.** Follow all users of a candidate through
+  the verified instruction graph. An operation that can expose the sign
+  of a zero or the payload of a NaN blocks the corresponding rewrite.
+  The [float probes](../tools/shader-promotion/README.md) compare raw words as
+  well as the affected consumers. Preserve the output of every observable
+  use, including stores and bitcasts.
+* **Repeated gradient samples.** A checked square plan carries the axis,
+  scale and last one-tap level. An isotropic call can enter the same
+  helper through the one-tap case. Zero and nonfinite gradients also
+  retain that path, including its original LOD calculation. A quarter
+  span replaces two successive halvings only in the checked two-tap
+  filter. The texture must pass the null check before the helper
+  accesses any of its members. Use a shorter vector only when every
+  reachable use of the interpolated result fits in that prefix.
+
 The `checked-views` profile keeps rectangular views eligible.
 `checked-square-blends` does more work during the check and uses a
 shorter fragment for square views. A rejected check still executes
 the ordinary shader with the original bindings. Select the profile
 using representative complete frames and revalidate after changing
-the Metal toolchain.
+the Metal toolchain. The later `checked-rank-bounds` profile includes
+the sparse rank and single-tap changes. `checked-rank-blends` omits
+`normal-bounds`. Check the feature names as well as the count. For
+example, `checked-ranks` and `checked-plane-bounds` each have 83
+compiler features but produce different programs.
 
 ## Verification on the M3 Ultra
 

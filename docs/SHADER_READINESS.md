@@ -20,6 +20,40 @@ relevant checks after changing the toolchain, target SDK, device or OS.
 The [earlier coverage report](design/SHADER_KIT_COVERAGE.md) explains
 the original controls and recording limits.
 
+## Portable compiler at `a6c4f8b2b`
+
+The standard build has compiler identity
+`ef6f0ca6d70aa6e957b9bada6be158e1`. Its two arm64 archives were
+unpacked and tested with repository access denied. The following
+SHA-256 values identify the compressed files.
+
+| Archive | SHA-256 |
+|---|---|
+| Standalone compiler | `ad57911016a192c06406b7d697ca13a2e6ccf63be10fa96bae2825957647f578` |
+| Shader kit | `bd69ce7994bc0138ed56084e9a353a0531715d81af4e65c63fc96af73339a17f` |
+
+For each archive, the macOS 27, iOS 26 and iOS Simulator 26 targets
+each passed 11 library checks and seven cache-only requests. Each also
+reproduced a standalone Vulkan program. These are offline compiler and
+package checks. They do not exercise a physical iOS GPU or the Vulkan
+command bridge.
+
+This full kit predates the static ARM64 host added in `a17f3ef5f`.
+When using that earlier kit with a newer app packager, pass
+`--no-static-aot` to retain its original CPU path. For static app builds,
+use a full kit containing `libport_loader.a` from the same Cargo build
+as `port-runner`. Verify the archive, the linked modules and the signed
+app separately. The compiler-only archive excludes the host library.
+
+A separate build uses compiler identity
+`dd097795efe97b5493a179343c12e246` with the
+[checked rank profile](CHECKED_GRADIENTS.md) and mesh routing.
+The [draw comparison](FRAGMENT_PERFORMANCE.md#replaying-sparse-page-ranks)
+includes a forced fallback on both routes. Its scope is the measured
+fragment and accompanying mesh work. Keep the checked route opt-in and
+use a separate device archive. Verify each shader key in the completed
+route log before assigning it any performance benefit.
+
 ## Compiler and package recheck at `e0f0c6b056`
 
 This revision produced two separate tool sets. The standard compiler
