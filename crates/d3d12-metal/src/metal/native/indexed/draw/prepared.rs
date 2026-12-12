@@ -21,12 +21,15 @@ impl Output {
     }
 }
 
-struct Report(Arc<Arguments>);
+struct Report {
+    arguments: Arc<Arguments>,
+    fragment: u128,
+}
 
 impl guarded::Report for Report {
     fn check(&self) -> Result<(), String> {
         let output = self
-            .0
+            .arguments
             .filters
             .as_ref()
             .ok_or("missing fragment filter route")?;
@@ -44,6 +47,17 @@ impl guarded::Report for Report {
             .selection(grid)
             .ok_or_else(|| format!("invalid fragment filter route {value:?}"))?;
         use crate::metal::encstats::{self, c};
+        // A rounded per-frame average can hide rare selections and
+        // declines. Report only completed, validated grids. A selected
+        // grid need not have produced any visible fragments.
+        if encstats::active() {
+            log::debug!(
+                target: "d3d::fragment_filters",
+                "shader={:032x} selected={selected} reason={} grid={grid:?}",
+                self.fragment,
+                value.reason,
+            );
+        }
         encstats::inc(if selected {
             &c::fragment_filter_selected
         } else {
@@ -59,9 +73,12 @@ impl guarded::Report for Report {
 }
 
 impl Arguments {
-    pub(super) fn publish_filters(self: &Arc<Self>, keep: &mut super::Pins) {
+    pub(super) fn publish_filters(self: &Arc<Self>, keep: &mut super::Pins, fragment: u128) {
         if self.filters.is_some() {
-            keep.reports.push(Box::new(Report(self.clone())));
+            keep.reports.push(Box::new(Report {
+                arguments: self.clone(),
+                fragment,
+            }));
         }
     }
 }

@@ -167,7 +167,9 @@ impl Arguments {
             }));
         }
         self.publish_visibility(keep);
-        self.publish_filters(keep);
+        if let Some(check) = dirs[fragment] {
+            self.publish_filters(keep, check.key);
+        }
         Ok(())
     }
 }
