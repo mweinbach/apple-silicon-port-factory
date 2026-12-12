@@ -2854,11 +2854,13 @@ pub(in crate::emu) fn pmovsx_zx(raw: u128, code: u8, ymm: bool) -> (u128, u128) 
 
 /// Six independent masks describing a selected set of bit positions.
 /// Sources change on every call. Only the selection is reused.
+#[cfg(target_arch = "aarch64")]
 pub(in crate::emu) struct BitPermutation {
     mask: u64,
     moves: [u64; 6],
 }
 
+#[cfg(target_arch = "aarch64")]
 impl BitPermutation {
     #[inline]
     pub(in crate::emu) fn new(mask: u64) -> Self {
@@ -2873,7 +2875,6 @@ impl BitPermutation {
 
     #[inline]
     fn prefix_xor(mut x: u64) -> u64 {
-        #[cfg(target_arch = "aarch64")]
         if super::features::host().has(super::features::HostFeatures::PMULL) {
             // SAFETY: the host probe covers vmull_p64.
             return unsafe { vmull_p64(x, u64::MAX) as u64 };
