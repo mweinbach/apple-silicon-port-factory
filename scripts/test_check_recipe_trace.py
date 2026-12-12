@@ -168,6 +168,40 @@ class RecipeTrace(unittest.TestCase):
                 broken[i] = broken[i].replace(old, new)
                 self.assertFalse(run(broken, depth=True)["passed"])
 
+    def test_recording_lineage_with_multiple_contributors(self):
+        a = rows(ticket=1)
+        separate = rows(ticket=2)
+        b = rows(OTHER, 3)
+        # Each initial diagnostic captures the ticket list so far. The
+        # close snapshot is shared by the first and third tickets only.
+        for seq, index, old in [(a, 3, "1"), (b, 2, "3"), (b, 3, "3")]:
+            seq[index] = seq[index].replace(f"tickets=[{old}]", "tickets=[1, 3]")
+        full = a[:3] + separate[:3] + b[:3] + [a[3], separate[3], b[3]]
+        full += a[4:] + separate[4:] + b[4:]
+        result = run(full, (KEY, OTHER), depth=True)
+        self.assertTrue(result["passed"], result)
+        self.assertEqual(result["recipes"][KEY]["native_complete"], 2)
+        self.assertEqual(result["recipes"][OTHER]["native_complete"], 1)
+        for i, old, new in [
+            (2, "[1]", "[1, 99]"), (8, "[1, 3]", "[1, 2, 3]"), (8, "[1, 3]", "[3, 1]"),
+            (8, "[1, 3]", "[3]"), (9, "[1, 3]", "[1]"), (11, "[1, 3]", "[2, 3]"),
+            (11, "pass_open=false", "pass_open=true"), (11, "frame=8 recorded", "frame=9 recorded"),
+            (11, "[1, 3]", "[1, 3, 99]"), (9, "[1, 3]", "[1, 1, 3]"),
+        ]:
+            with self.subTest(index=i, old=old, new=new):
+                broken = full.copy()
+                self.assertIn(old, broken[i])
+                broken[i] = broken[i].replace(old, new)
+                self.assertFalse(run(broken, (KEY, OTHER), depth=True)["passed"])
+        # Each of these supplies individually consistent tickets, but
+        # closes or admits the recording at an impossible time.
+        late = full.copy()
+        late.insert(6, late.pop(9).replace("tickets=[1, 3]", "tickets=[1]"))
+        early = full.copy()
+        early[11], early[12] = early[12], early[11]
+        for broken in (late, early):
+            self.assertFalse(run(broken, (KEY, OTHER), depth=True)["passed"])
+
     def test_negative_feedback_and_identity_changes(self):
         for index, before, after in [
             (0, "prewarm=true", "prewarm=1"), (1, "ticket=1", "ticket=0"),

@@ -218,8 +218,10 @@ def depth_row(text, ticket, final):
             "duplicate depth diagnostic identity")
     number(match[1], "diagnostic frame", 1)
     ids = [number(value, "recorded ticket", 1) for value in match[2].split(", ")]
-    require(ticket is not None and number(ticket, "ticket", 1) in ids and len(ids) == len(set(ids)),
+    require(ticket is not None and number(ticket, "ticket", 1) in ids,
             "diagnostic ticket list disagrees")
+    require(all(a < b for a, b in zip(ids, ids[1:])), "invalid contributor order")
+    return ids, hashlib.sha256(text.encode()).hexdigest() if final else None
 
 
 def parse(text):
@@ -236,10 +238,39 @@ def parse(text):
         require(sep and field and value and field not in row, "invalid or duplicate trace field")
         row[field] = value
     event = take(row, "event")
+    diagnostic = None
     if event in {"attachments", "final_bindings"}:
         require(suffix, "missing depth diagnostic")
-        depth_row(suffix, row.get("ticket"), event == "final_bindings")
-    return event, row
+        diagnostic = depth_row(suffix, row.get("ticket"), event == "final_bindings")
+    return event, row, diagnostic
+
+
+@dataclass
+class Recording:
+    # pt_record_work appends a ticket immediately before its initial
+    # diagnostic. final_bindings snapshots the entire list once for all
+    # contributors. Other command lists may interleave between those rows.
+    members: list
+    close_digest: str = None
+    closed: int = 0
+
+    @classmethod
+    def attach(cls, ticket, ids, opened):
+        require(ids[-1] == ticket, "new ticket is not the last recorded contributor")
+        if len(ids) == 1:
+            return cls([ticket])
+        first = opened.get(ids[0])
+        group = first and first.recording
+        require(group and not group.closed and group.members == ids[:-1],
+                "inconsistent recording ticket history")
+        group.members.append(ticket)
+        return group
+
+    def close(self, ids, digest):
+        require(ids == self.members, "final ticket list differs from recording")
+        require(self.close_digest in (None, digest), "final binding snapshots disagree")
+        self.close_digest = digest
+        self.closed += 1
 
 
 @dataclass
@@ -250,13 +281,15 @@ class Ticket:
     physical: dict = None
     parts: int = 0
     buffers: int = 0
+    recording: Recording = None
 
-    def advance(self, event, row, line, depth):
+    def advance(self, event, row, line, depth, diagnostic, ticket, opened):
         require(event == "commit_attempt" or event not in self.lines, f"repeated {event}")
         if event in {"attachments", "final_bindings"}:
             require(not self.physical, "depth diagnostic after admission")
             if event == "attachments":
                 require(not row, "extra attachment field")
+                self.recording = Recording.attach(ticket, diagnostic[0], opened)
                 self.lines[event] = line
                 return
             require("attachments" in self.lines, "missing initial attachments")
@@ -268,6 +301,8 @@ class Ticket:
             require(take(row, "feedback") == "true", "Metal feedback unavailable")
             if depth or "attachments" in self.lines:
                 require("final_bindings" in self.lines, "missing final bindings")
+                require(self.recording.closed == len(self.recording.members),
+                        "admission before all final binding snapshots")
             physical = submission(row)
         elif event in {"commit_attempt", "metal_complete"}:
             require(self.physical and self.physical == submission(row), "missing or changed admission")
@@ -280,6 +315,8 @@ class Ticket:
         else:
             require(event == "final_bindings", "unknown ticket event")
         require(identity(row) == self.pipeline, "pipeline identity changed")
+        if event == "final_bindings":
+            self.recording.close(*diagnostic)
         if physical:
             self.physical = physical
         if buffers:
@@ -330,7 +367,7 @@ def audit(stream, keys, stage=None, depth=False, plan=None):
                 require(set(selection(text[len(HEADER):])) == set(keys), "trace filter differs")
                 filters.append(lines)
                 continue
-            event, row = parse(text)
+            event, row, diagnostic = parse(text)
             if event == "ready":
                 number(take(row, "frame"), "frame", 1)
                 prewarm = take(row, "prewarm")
@@ -353,7 +390,7 @@ def audit(stream, keys, stage=None, depth=False, plan=None):
                 else:
                     require(ticket in opened, "ticket has no open recording")
                     entry = opened[ticket]
-                    entry.advance(event, row, lines, depth)
+                    entry.advance(event, row, lines, depth, diagnostic, ticket, opened)
                     report = recipes[entry.pipeline["recipe"]]
                     if event == "admitted":
                         report["admitted"] += 1
