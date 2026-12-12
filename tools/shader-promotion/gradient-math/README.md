@@ -117,3 +117,30 @@ The host checks a root and both results from every SIMD group. Using the mathema
 rounding must disagree at exactly 127 words, one above
 each representable normal power of four. The full footprint comparisons
 also cover the zero and nonfinite paths, which bypass this helper.
+
+## Nearly equal axes
+
+For normalized gradients, one diagonal of the two-by-two matrix is
+at least 1/4. Its nearest smaller neighbor is at least 2^-26 away.
+When both components of the gap are below 2^-32 in magnitude, the
+diagonal difference must therefore be zero. The candidate scales only
+the off-diagonal component by 2^64 before squaring and undoes that
+factor after the root. This covers the compiler's small-vector path. In the
+additional range the original and scaled squares are both normal and
+the power-of-two scaling preserves their rounding.
+
+The probe extracts the calculation from the compiler and compares it
+with the single-root experiment in `gaps.metal`. The compiler keeps
+the existing two-path formula. The test visits both signs of every
+binary32 magnitude below four, first at a diagonal tie and then at a
+separation of 2^-26. Each sweep covers 2,164,260,864 pairs. Squaring
+the unscaled gap directly must lose small nonzero lengths at ties.
+
+In the second sweep the separation squared is exactly 2^-52. The observed
+M3 Ultra dot product adds that term while rounding the other square,
+even with implicit contraction disabled. Check the fused model on the
+device and one sample per SIMD group against host `std::fma` followed
+by square root. A separate host multiplication and addition must split
+from this model at 151 samples for the specified 32-lane schedule.
+This last test characterizes the observed device and toolchain. A
+different dot-product reduction requires a new investigation.

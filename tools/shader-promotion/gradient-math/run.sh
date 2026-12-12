@@ -8,7 +8,7 @@ fi
 src=$(cd "$(dirname "$0")" && pwd -P)
 math=$(cd "$src/../../../crates/dxil-metal/src/native_dxil/texture" && pwd -P)
 inputs=("$math"/{lod.rs,ellipse.metal,ellipse_bounded.metal,lod.metal,line_blends.metal,square.metal} "$math/../math.rs"
-        "$src"/{axes.metal,blends.metal,squares.metal,scales.metal,quarters.metal,roots.metal,main.mm,run.sh})
+        "$src"/{axes.metal,blends.metal,squares.metal,scales.metal,quarters.metal,roots.metal,gaps.metal,main.mm,run.sh})
 umask 077
 mkdir -- "$1"
 cd -- "$1"
@@ -36,7 +36,11 @@ test "$(grep -c '^inline int pf_root_ceiling(' root_ceiling.metal)" = 1
 test "$(grep -Fc 'int ceil_log = pf_root_ceiling(eig.major2);' square.metal)" = 1
 sw_vers >host
 xcodebuild -version >>host
-for part in axes blends squares scales quarters roots; do
+sed -n '/^        float2 gap = float2(a - c, b);$/,/^        if (d != 0.0f) {$/p' ellipse_bounded.metal |
+    sed '1d;$d' >emitted_gap.metal
+test "$(grep -Fc 'float gap2 = dot(gap, gap);' emitted_gap.metal)" = 1
+test "$(grep -Fc 'd = sqrt(dot(wide, wide)) * 0x1p-64f;' emitted_gap.metal)" = 1
+for part in axes blends squares scales quarters roots gaps; do
     xcrun --sdk macosx metal -std=metal4.0 -mtargetos=macosx26.0 -O2 -Wall -Werror \
         -fno-fast-math -ffp-contract=off -c "$part.metal" -o "$part.air"
 done
@@ -46,7 +50,7 @@ xcrun --sdk macosx metal -std=metal4.0 -mtargetos=macosx26.0 -O2 -Wall -Werror \
 xcrun --sdk macosx metal -std=metal4.0 -mtargetos=macosx26.0 -O2 -Wall -Werror \
     -fno-fast-math -ffp-contract=off -DPF_SCALED_LINE -DPF_ZERO_LINE -Dcheck_squares=check_zero_squares \
     -c squares.metal -o zero.air
-xcrun --sdk macosx metallib axes.air blends.air squares.air scaled.air zero.air scales.air quarters.air roots.air -o probe.metallib
+xcrun --sdk macosx metallib axes.air blends.air squares.air scaled.air zero.air scales.air quarters.air roots.air gaps.air -o probe.metallib
 xcrun --sdk macosx clang++ -std=c++20 -mmacosx-version-min=26.0 -O2 \
     -Wall -Wextra -Werror -fobjc-arc -framework Metal -framework Foundation main.mm -o probe
 xcrun metal-objdump --metallib --disassemble probe.metallib >probe.ll
@@ -58,6 +62,8 @@ grep -q '^define void @check_zero_squares(' probe.ll
 grep -q '^define void @check_quarters(' probe.ll
 grep -q '^define void @check_scales(' probe.ll
 grep -q '^define void @check_roots(' probe.ll
+grep -q '^define void @check_gaps(' probe.ll
+grep -q 'call .*@air.dot.v2f32(' probe.ll
 sed -n '/^define .*original_ceiling.*{[[:space:]]*$/,/^}/p' probe.ll >root-reference.ll
 grep -q 'call .*@air.sqrt.f32(' root-reference.ll
 grep -q 'fdiv <4 x float>' probe.ll

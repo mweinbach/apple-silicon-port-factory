@@ -292,6 +292,49 @@ static void roots(id<MTLDevice> device, id<MTLLibrary> library, bool validated) 
             controls[3] == 127, "missing root boundary or insensitive control");
 }
 
+struct Gaps {
+    uint32_t origin[4], errors[4], controls[4], sample[4];
+};
+static_assert(sizeof(Gaps) == 64);
+
+static void gaps(id<MTLDevice> device, id<MTLLibrary> library, bool validated, uint32_t mode) {
+    uint64_t errors[4] = {}, controls[4] = {}, samples = 0, separate = 0, fmaSplit = 0;
+    run<Gaps, 128, (258ull << 23)>(device, library, @"check_gaps", validated, mode,
+        [&](const Gaps& r, uint32_t start) {
+            require(r.origin[3] == 32, "calibrated sample width");
+            for (int k = 0; k < 4; ++k) {
+                errors[k] += r.errors[k];
+                controls[k] += r.controls[k];
+            }
+            const uint32_t word = (start >> 1) | (start << 31);
+            const uint32_t x = mode == 0 ? 0 : std::bit_cast<uint32_t>(-0x1p-26f);
+            samples += r.sample[0] != word || r.sample[1] != x || r.sample[2] != r.sample[3];
+            if (word >= 0x00800000u) {
+                float a = std::bit_cast<float>(x), b = std::bit_cast<float>(word);
+                // With equal diagonals the exact norm is |b|. Squaring
+                // first would underflow in the independent CPU check.
+                // Preserve the separately rounded multiply as a control.
+                volatile float product = b * b;
+                float rounded = mode == 0 ? std::abs(b) : std::sqrt(a * a + product);
+                float norm = mode == 0 ? std::abs(b) : std::sqrt(std::fma(b, b, a * a));
+                uint32_t bits = std::bit_cast<uint32_t>(rounded);
+                separate += r.sample[2] != bits || r.sample[3] != bits;
+                fmaSplit += norm != rounded;
+                auto value = std::bit_cast<uint32_t>(norm);
+                samples += r.sample[2] != value || r.sample[3] != value;
+            }
+        });
+    printf("mode=%u changed=%llu prior_model=%llu candidate_model=%llu insensitive=%llu samples=%llu\n",
+           mode, errors[0], errors[1], errors[2], errors[3], samples);
+    printf("normal=%llu naive=%llu tiny=%llu zeros=%llu separate=%llu split=%llu\n",
+           controls[0], controls[1], controls[2], controls[3], separate, fmaSplit);
+    require(separate == (mode ? 151 : 0) && fmaSplit == separate, "independent split model");
+    require(!(errors[0] || errors[1] || errors[2] || errors[3] || samples), "gap comparison");
+    require(controls[0] == (256ull << 23) && controls[2] == (102ull << 23), "coverage");
+    if (!mode) require(controls[1] >= controls[2] && controls[3] == 2, "negative control");
+    else require(!controls[1] && controls[3] == 0, "separated inputs");
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         require(argc == 2 && (!strcmp(argv[1], "1") || !strcmp(argv[1], "0")),
@@ -313,6 +356,8 @@ int main(int argc, char **argv) {
         quarters(device, library, validated);
         scales(device, library, validated);
         roots(device, library, validated);
+        gaps(device, library, validated, 0);
+        gaps(device, library, validated, 1);
         return 0;
     }
 }
