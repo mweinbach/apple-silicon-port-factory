@@ -3,7 +3,7 @@
 
 use super::VulkanOptions;
 use crate::bundle_codesign::{hex_encode, sha256_file};
-use crate::bundle_common::{build_release_binary, TempDirGuard};
+use crate::bundle_common::{build_release_binary, cargo_target_dir, TempDirGuard};
 use anyhow::{ensure, Context, Result};
 use port_manifest::GameManifest;
 use std::{
@@ -52,6 +52,30 @@ impl BuildTools<'_> {
         match self {
             Self::Workspace(root) => root,
             Self::Kit(kit) => &kit.root,
+        }
+    }
+
+    /// Build both sides of the static AOT ABI together. Never fall back to
+    /// stale host tools if Cargo fails, or to an unverified archive in a kit.
+    pub fn static_runner_inputs(&self) -> Result<(PathBuf, PathBuf)> {
+        match self {
+            Self::Workspace(root) => {
+                let status = std::process::Command::new("cargo")
+                    .current_dir(root)
+                    .args([
+                        "build", "--release", "--target", "aarch64-apple-darwin",
+                        "-p", "port-loader", "--lib", "--bin", "port-runner",
+                    ])
+                    .status()
+                    .context("building the macOS runner and static host library")?;
+                ensure!(status.success(), "static host build failed ({status})");
+                let dir = cargo_target_dir(root).join("aarch64-apple-darwin/release");
+                Ok((dir.join("port-runner"), dir.join("libport_loader.a")))
+            }
+            Self::Kit(kit) => Ok((
+                kit.copy_verified("port-runner", true)?,
+                kit.copy_verified("libport_loader.a", false)?,
+            )),
         }
     }
 

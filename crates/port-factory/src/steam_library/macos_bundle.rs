@@ -60,7 +60,7 @@ pub enum NativePipelines {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConversionFormat {
     /// Self-contained macOS `.app` bundle with `port-runner`, optional `dxil-metald`,
-    /// `steam_appid.txt`, `steam_registry.tsv`, prewarmed `.aot` block caches,
+    /// `steam_appid.txt`, `steam_registry.tsv`, signed ARM64 blocks,
     /// and pre-converted Metal shaders.
     MacOsApp,
     /// Standalone embeddable Rust AOT crate (`Cargo.toml` + `src/lib.rs`).
@@ -93,6 +93,9 @@ pub struct SteamConvertOptions {
     pub precompile_shaders: bool,
     /// Optional cap on embedded shaders to precompile (`None` = convert all discovered shaders).
     pub shader_limit: Option<usize>,
+    /// Compile and sign mapped PEs as part of the macOS runner.
+    pub emit_static_aot: bool,
+    /// Independent prototype Rust source translation limit.
     pub max_aot_functions: usize,
     /// Optional host shader cache root (e.g. `~/Translator/ShaderCache`) whose portable
     /// Tier-1 entries (`ir*`, `manifest/`, `pso/pso_manifest/`, excluding host-specific
@@ -491,9 +494,13 @@ pub struct BundleLauncherConfig<'a> {
     pub extra_aot_dylibs: &'a [String],
 }
 
+// Match MachoPlatform::MacOs for the CPU objects and the linked runner. A
+// sealed shader library can impose a newer app requirement via Info.plist.
+const RUNNER_MIN_MACOS: &str = "14.0";
+
 /// Generate a valid macOS `Contents/Info.plist` for a self-contained `.app` bundle.
 pub fn generate_info_plist(clean_title: &str, exec_ident: &str, build_id: &str) -> String {
-    info_plist_for_target(clean_title, exec_ident, build_id, "14.0")
+    info_plist_for_target(clean_title, exec_ident, build_id, RUNNER_MIN_MACOS)
 }
 
 fn info_plist_for_target(clean_title: &str, exec_ident: &str, build_id: &str, min_os: &str) -> String {
@@ -811,10 +818,15 @@ fn sanitize_launcher_cache_key(app_id: &str) -> String {
 /// via single-pass placeholder expansion so untrusted manifest fields can never inject code
 /// or trigger secondary placeholder substitution.
 pub fn generate_bundle_launcher_source(cfg: &BundleLauncherConfig<'_>) -> String {
-    launcher_source(cfg, "", "")
+    launcher_source(cfg, "", "", 0)
 }
 
-fn launcher_source(cfg: &BundleLauncherConfig<'_>, namespace: &str, vulkan: &str) -> String {
+fn launcher_source(
+    cfg: &BundleLauncherConfig<'_>,
+    namespace: &str,
+    vulkan: &str,
+    static_aot_modules: usize,
+) -> String {
     let policy = dxil_metal::precompiled::namespace_policy(namespace)
         .map_or("", dxil_metal::CompilerPolicy::as_str);
     let is_non_steam_store = cfg
@@ -856,6 +868,7 @@ fn launcher_source(cfg: &BundleLauncherConfig<'_>, namespace: &str, vulkan: &str
             format!("{:08X}", cfg.size_of_image),
         ),
         ("__AOT_FN_COUNT__", cfg.aot_fn_count.to_string()),
+        ("__STATIC_AOT_MODULES__", static_aot_modules.to_string()),
         (
             "__AOT_DYLIB_NAME_DEBUG__",
             format!("{:?}", cfg.aot_dylib_name),
@@ -912,6 +925,7 @@ pub struct SteamConvertResult {
     pub host_pso_prewarmed: usize,
     pub registry_keys_seeded: usize,
     pub aot_cache_modules: usize,
+    pub static_aot_modules: usize,
     pub aot_prewarm_error: Option<String>,
     pub aot_functions_compiled: usize,
     pub aot_instructions_lowered: usize,
@@ -922,6 +936,60 @@ pub struct SteamConvertResult {
     pub signing_summary: String,
     pub warnings: Vec<String>,
     pub stage_timings: BundleStageTimings,
+}
+
+/// Link the translated objects into a private copy of the CLI, just as
+/// PortHost embeds them on iOS. Only the final executable enters the bundle.
+fn link_static_runner(
+    compiler: &mut Command,
+    primary: &Path,
+    archive: &Path,
+    runner: &Path,
+) -> Result<usize> {
+    let stage = TempDirGuard::create_unique("port-macos-static-aot")?;
+    let emitted = compiler
+        .arg("--emit-static-o")
+        .arg(stage.path())
+        .args(["--static-platform", "macos"])
+        .output()
+        .context("running port-runner --emit-static-o")?;
+    print!("{}", String::from_utf8_lossy(&emitted.stdout));
+    anyhow::ensure!(
+        emitted.status.success(),
+        "macOS static AOT compilation failed ({}): {}",
+        emitted.status,
+        String::from_utf8_lossy(&emitted.stderr).trim()
+    );
+    let objects = crate::static_aot::emitted_objects(stage.path(), primary)?;
+    let output = stage.path().join("port-runner");
+    // LC_MAIN enters the same CLI as the general runner. Link against the
+    // SDK's system frameworks, never a path discovered from the guest.
+    let mut link = Command::new("xcrun");
+    link.args(["--sdk", "macosx", "clang", "-arch", "arm64"])
+        .arg(format!("-mmacosx-version-min={RUNNER_MIN_MACOS}"))
+        .args(["-Wl,-e,_port_static_runner_main", "-Wl,-dead_strip"])
+        .args(&objects)
+        .arg(archive)
+        .args(["-lz", "-liconv", "-lobjc"]);
+    for framework in [
+        "AppKit", "AudioToolbox", "CoreAudio", "CoreFoundation", "CoreGraphics",
+        "CoreHaptics", "CoreMedia", "CoreText", "CoreVideo", "Foundation",
+        "GameController", "IOKit", "ImageIO", "Metal", "QuartzCore", "Security",
+        "VideoToolbox",
+    ] {
+        link.arg("-framework").arg(framework);
+    }
+    let result = link.arg("-o").arg(&output).output().context("linking the static macOS runner")?;
+    anyhow::ensure!(
+        result.status.success(),
+        "static macOS runner link failed ({}): {}",
+        result.status,
+        String::from_utf8_lossy(&result.stderr).trim()
+    );
+    let linked = crate::static_aot::linked_modules(&output)?;
+    crate::static_aot::check_count(linked, objects.len())?;
+    fs::copy(output, runner).context("installing the linked macOS runner")?;
+    Ok(linked)
 }
 
 fn summarize_prewarm_failure(status: std::process::ExitStatus, stdout: &[u8], stderr: &[u8]) -> String {
@@ -1401,6 +1469,7 @@ fn convert_game(
                 host_pso_prewarmed: 0,
                 registry_keys_seeded: post.registry_entries.len(),
                 aot_cache_modules: 0,
+                static_aot_modules: 0,
                 aot_prewarm_error: None,
                 aot_functions_compiled: summary.function_count,
                 aot_instructions_lowered: summary.lowered_instructions,
@@ -1441,6 +1510,7 @@ fn convert_game(
                 host_pso_prewarmed: 0,
                 registry_keys_seeded: 0,
                 aot_cache_modules: 0,
+                static_aot_modules: 0,
                 aot_prewarm_error: None,
                 aot_functions_compiled: 0,
                 aot_instructions_lowered: 0,
@@ -1513,6 +1583,7 @@ fn convert_game(
                 source_manifest,
                 opts.precompile_shaders,
                 shader_limit,
+                opts.emit_static_aot,
                 opts.max_aot_functions,
                 opts.bundle_shader_cache_from.as_deref(),
                 pso_manifest_from.as_deref(),
@@ -1573,6 +1644,7 @@ fn package_macos_game_bundle(
     source_manifest: Option<String>,
     precompile_shaders: bool,
     shader_limit: usize,
+    emit_static_aot: bool,
     max_aot_functions: usize,
     bundle_shader_cache_from: Option<&Path>,
     pso_manifest_from: Option<&Path>,
@@ -1586,7 +1658,7 @@ fn package_macos_game_bundle(
     let t_total = Instant::now();
     let workspace_root = tools.root();
     let sealed = precompiled.is_some() || vulkan.is_some();
-    // With static AOT disabled the launcher still needs the image layout.
+    // Without prototype Rust translation the launcher still needs the image layout.
     // Validate the selected PE before copying a game or building its shaders.
     let image_layout = if max_aot_functions == 0 {
         let pe_bytes = fs::read(primary_exe)
@@ -1645,16 +1717,19 @@ fn package_macos_game_bundle(
     let min_os = if sealed {
         dxil_metal::compiler::DEFAULT_MIN_MACOS
     } else {
-        "14.0"
+        RUNNER_MIN_MACOS
     };
     let info_plist = info_plist_for_target(clean_title, exec_ident, &entry.build_id, min_os);
-    fs::write(contents_dir.join("Info.plist"), info_plist)?;
+    fs::write(contents_dir.join("Info.plist"), &info_plist)?;
 
     // 3. Copy or build lightweight universal `port-runner` (zero game-specific shards) and `dxil-metald`
-    let loader_bin = if sealed {
-        tools.release_binary("port-runner")?
+    let (loader_bin, static_host) = if emit_static_aot {
+        let (runner, archive) = tools.static_runner_inputs()?;
+        (runner, Some(archive))
+    } else if sealed {
+        (tools.release_binary("port-runner")?, None)
     } else {
-        find_or_build_release_binary(workspace_root, "port-runner")?
+        (find_or_build_release_binary(workspace_root, "port-runner")?, None)
     };
     let dst_runner = macos_dir.join("port-runner");
     fs::copy(&loader_bin, &dst_runner)?;
@@ -1954,9 +2029,7 @@ fn package_macos_game_bundle(
     }
     stage_timings.shader_precompile_secs = bake_secs + t_shaders.elapsed().as_secs_f64();
 
-    // 6b. Offline ARM64 `.aot` block-cache prewarming into `Contents/Resources/AotCache`
-    //     (passes `--manifest` so curated `builtin_overrides` and `v8_jitless` are honored).
-    //     Failures are surfaced clearly in both stderr and `SteamConvertResult` (never hidden).
+    // 6b. Use the same game files, routing and shader inventory at compile and launch.
     let t_aot = Instant::now();
     let prewarm_target_pe = bundle_game_dir.join(&exe_rel);
     let prewarm_pe = if prewarm_target_pe.is_file() {
@@ -2000,10 +2073,7 @@ fn package_macos_game_bundle(
         .arg("--game-dir")
         .arg(prewarm_game_dir)
         .arg("--pe")
-        .arg(prewarm_pe)
-        .arg("--prewarm-aot")
-        .arg("--aot-dir")
-        .arg(&aot_cache_dir);
+        .arg(prewarm_pe);
     // Feed any fingerprint-verified runtime callbacks & profiles from the host's default AOT
     // cache directory into the bundle's `Contents/Resources/AotCache` prewarm.
     if vulkan.is_none() && std::env::var_os("PORT_AOT_FALLBACK_DIR").is_none() {
@@ -2014,44 +2084,56 @@ fn package_macos_game_bundle(
             }
         }
     }
-    let mut aot_prewarm_error: Option<String> = None;
-    match prewarm_cmd.output() {
-        Ok(out) if out.status.success() => {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            if !stdout.trim().is_empty() {
-                print!("{stdout}");
+    let (static_aot_modules, aot_cache_modules, aot_prewarm_error) = if let Some(host) = static_host {
+        let count = link_static_runner(&mut prewarm_cmd, prewarm_pe, &host, &dst_runner)
+            .context("building signed static AOT (use --no-static-aot for the disk-cache/JIT path)")?;
+        fs::write(
+            contents_dir.join("Info.plist"),
+            crate::static_aot::mark_plist(&info_plist, count),
+        )?;
+        (count, 0, None)
+    } else {
+        prewarm_cmd.arg("--prewarm-aot").arg("--aot-dir").arg(&aot_cache_dir);
+        let mut aot_prewarm_error: Option<String> = None;
+        match prewarm_cmd.output() {
+            Ok(out) if out.status.success() => {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                if !stdout.trim().is_empty() {
+                    print!("{stdout}");
+                }
+            }
+            Ok(out) => {
+                let err_summary = summarize_prewarm_failure(out.status, &out.stdout, &out.stderr);
+                eprintln!("WARNING: offline --prewarm-aot FAILED for {clean_title}: {err_summary}");
+                eprintln!("         Contents/Resources/AotCache will be incomplete or empty; first launch will JIT on demand.");
+                aot_prewarm_error = Some(err_summary.clone());
+                warnings.push(format!("offline --prewarm-aot failed: {err_summary}"));
+            }
+            Err(e) => {
+                let err_summary = format!("could not launch port-runner for --prewarm-aot: {e}");
+                eprintln!("WARNING: {err_summary}");
+                aot_prewarm_error = Some(err_summary.clone());
+                warnings.push(err_summary);
             }
         }
-        Ok(out) => {
-            let err_summary = summarize_prewarm_failure(out.status, &out.stdout, &out.stderr);
-            eprintln!("WARNING: offline --prewarm-aot FAILED for {clean_title}: {err_summary}");
-            eprintln!("         Contents/Resources/AotCache will be incomplete or empty; first launch will JIT on demand.");
-            aot_prewarm_error = Some(err_summary.clone());
-            warnings.push(format!("offline --prewarm-aot failed: {err_summary}"));
+        let aot_cache_modules = fs::read_dir(&aot_cache_dir)
+            .ok()
+            .map(|rd| {
+                rd.flatten()
+                    .filter(|e| {
+                        let p = e.path();
+                        p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("aot")
+                    })
+                    .count()
+            })
+            .unwrap_or(0);
+        if aot_prewarm_error.is_none() && aot_cache_modules == 0 {
+            let msg = "offline --prewarm-aot exited cleanly but wrote 0 .aot files into Contents/Resources/AotCache".to_string();
+            eprintln!("WARNING: {msg}");
+            warnings.push(msg);
         }
-        Err(e) => {
-            let err_summary = format!("could not launch port-runner for --prewarm-aot: {e}");
-            eprintln!("WARNING: {err_summary}");
-            aot_prewarm_error = Some(err_summary.clone());
-            warnings.push(err_summary);
-        }
-    }
-    let aot_cache_modules = fs::read_dir(&aot_cache_dir)
-        .ok()
-        .map(|rd| {
-            rd.flatten()
-                .filter(|e| {
-                    let p = e.path();
-                    p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("aot")
-                })
-                .count()
-        })
-        .unwrap_or(0);
-    if aot_prewarm_error.is_none() && aot_cache_modules == 0 {
-        let msg = "offline --prewarm-aot exited cleanly but wrote 0 .aot files into Contents/Resources/AotCache".to_string();
-        eprintln!("WARNING: {msg}");
-        warnings.push(msg);
-    }
+        (0, aot_cache_modules, aot_prewarm_error)
+    };
     stage_timings.aot_prewarm_secs = t_aot.elapsed().as_secs_f64();
 
     // 7. Optional Prototype Static Rust AOT (`--max-fns N`, skipped cleanly when `max_aot_functions == 0`,
@@ -2227,6 +2309,7 @@ fn package_macos_game_bundle(
         &launcher_cfg,
         baked.as_ref().map_or("", |b| b.bundle.namespace.as_str()),
         package.as_ref().map_or("", |p| p.id.as_str()),
+        static_aot_modules,
     );
     fs::write(&standalone_rs_path, &standalone_src)?;
 
@@ -2282,6 +2365,7 @@ fn package_macos_game_bundle(
         host_pso_prewarmed,
         registry_keys_seeded: post.registry_entries.len(),
         aot_cache_modules,
+        static_aot_modules,
         aot_prewarm_error,
         aot_functions_compiled,
         aot_instructions_lowered,

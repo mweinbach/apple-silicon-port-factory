@@ -21,6 +21,12 @@ to exercise independent SPIR-V validation and program packaging. The fixture
 check exercises compilation and library replay. Test device execution
 separately on each target.
 
+When packaging a macOS app with `steam-convert --shader-kit bin`, keep
+`bin/libport_loader.a` alongside `bin/port-runner`. The Mac precompiles the
+Windows modules and links their ARM64 code into the signed runner by default.
+The installed app does not need the archive. Use `--no-static-aot` for a
+disk cache and JIT instead. The separate Rust source translator stays off.
+
 ## Convert a Direct3D capture
 
 Supply your own shader and pipeline manifests. Use new output directories.

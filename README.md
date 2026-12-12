@@ -36,8 +36,10 @@ plus a starter template at [`games/_template/game.toml`](games/_template/game.to
 
 - **Universal ARM64 execution (`crates/x86-runtime`, `crates/port-loader`, `crates/pe-image`)** —
   Loads Windows PE32+ executables and DLLs, translates x86-64 to ARM64/NEON through an `iced-x86`
-  interpreter, block JIT, relocatable `.aot` disk cache (`--prewarm-aot`), and static iOS Mach-O
-  `.aot.o` emitter, with MSVC FH4/SEH unwinding. The default `port-runner` builds independently of game-specific crates.
+  interpreter, block JIT, relocatable `.aot` disk cache (`--prewarm-aot`), and MSVC FH4/SEH unwinding.
+  [macOS and iOS app builds](docs/OPTIMIZING_AOT.md#signed-apps) precompile the guest on a Mac
+  and link ARM64 code into the signed executable by default. The standalone `port-runner`
+  builds independently of game-specific crates.
   [Current instruction and export counts](docs/STATUS.md#catalog-totals)
 - **Native Win32 & OS layer (`crates/win32-rt`)** — Native Rust Windows and middleware DLL exports
   built directly on macOS/iOS primitives: Mach/POSIX threads & sync, `~/Translator` virtual `C:\`

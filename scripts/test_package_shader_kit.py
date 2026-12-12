@@ -18,20 +18,26 @@ def manifest(names):
 
 class ShaderKitPackage(unittest.TestCase):
     def test_closed_inventory(self):
-        for valid in (kit.TOOLS, kit.TOOLS | kit.DRIVERS):
+        for valid in (kit.FULL_KIT, kit.FULL_KIT | kit.DRIVERS):
             self.assertEqual(set(kit.inventory(manifest(valid))), valid)
         for names in (
-            kit.TOOLS - {"shader_inputs"},
-            kit.TOOLS | {"moltenvk/sealed/libMoltenVK.dylib"},
-            (kit.TOOLS | kit.DRIVERS) - {"moltenvk/capture/MoltenVK-notices.txt"},
-            kit.TOOLS | {"../extra"},
-            kit.TOOLS | {"/outside"},
-            kit.TOOLS | {"PORT-FACTORY"},
+            kit.FULL_KIT - {"shader_inputs"},
+            kit.FULL_KIT - {"libport_loader.a"},
+            kit.FULL_KIT | {"moltenvk/sealed/libMoltenVK.dylib"},
+            (kit.FULL_KIT | kit.DRIVERS) - {"moltenvk/capture/MoltenVK-notices.txt"},
+            kit.FULL_KIT | {"../extra"},
+            kit.FULL_KIT | {"/outside"},
+            kit.FULL_KIT | {"PORT-FACTORY"},
         ):
             with self.subTest(names=names), self.assertRaises(ValueError):
                 kit.inventory(manifest(names))
         with self.assertRaisesRegex(ValueError, "duplicate"):
-            kit.inventory(manifest(kit.TOOLS) + manifest({"port-runner"}))
+            kit.inventory(manifest(kit.FULL_KIT) + manifest({"port-runner"}))
+
+    def test_static_host_is_a_link_input_only(self):
+        self.assertIn("libport_loader.a", kit.FULL_KIT)
+        self.assertFalse(kit.executable("bin/libport_loader.a"))
+        self.assertNotIn("libport_loader.a", kit.COMPILERS)
 
     def test_symbolic_links_are_refused_in_each_component(self):
         with tempfile.TemporaryDirectory() as d:
@@ -82,7 +88,7 @@ class ShaderKitPackage(unittest.TestCase):
     def test_offline_subset_rewrites_pins_and_excludes_playback(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
-            names = {f"bin/{name}" for name in kit.TOOLS | kit.DRIVERS} | set(kit.SUPPORT)
+            names = {f"bin/{name}" for name in kit.FULL_KIT | kit.DRIVERS} | set(kit.SUPPORT)
             names.update(("README.md", "scripts/shader_compiler_readme.md"))
             files = {name: root / name for name in names}
             for name, file in files.items():
@@ -119,7 +125,7 @@ class ShaderKitPackage(unittest.TestCase):
             expected = {**pins, "SHA256SUMS": hashlib.sha256(sums).hexdigest()}
             kit.verify_archive(archive, "compiler", expected)
             # A full kit index from the same build must not verify as a compiler index.
-            expected["bin/SHA256SUMS"] = hashlib.sha256(manifest(kit.TOOLS).encode()).hexdigest()
+            expected["bin/SHA256SUMS"] = hashlib.sha256(manifest(kit.FULL_KIT).encode()).hexdigest()
             with self.assertRaises(ValueError):
                 kit.verify_archive(archive, "compiler", expected)
 
@@ -128,7 +134,7 @@ class ShaderKitPackage(unittest.TestCase):
             scratch = Path(d)
             # Only support files are exercised here. Executables are checked on a build Mac.
             files = {name: kit.ROOT / name for name in kit.SUPPORT}
-            files.update({f"bin/{name}": None for name in kit.TOOLS})
+            files.update({f"bin/{name}": None for name in kit.FULL_KIT})
             selected, _ = kit.compiler_payload(files, dict.fromkeys(files, "a" * 64), scratch)
             scripts = scratch / "scripts"
             scripts.mkdir()

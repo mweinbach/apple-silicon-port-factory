@@ -20,7 +20,7 @@ the marked block in STATUS. Correct broken source references in the generator.
 | **PE Coverage Scanner** | `crates/port-factory/src/scanner.rs`, `db/ops_profiles.tsv` | Disassembles any Windows x86-64 `.exe`/`.dll` and measures ARM64 JIT coverage, instruction mix, and Win32 import readiness. |
 | **Offline `.aot` & PSO Prewarmers** | `crates/x86-runtime/src/emu/aot.rs`, `crates/port-factory/src/pso_prewarm.rs`, `port-factory {aot-prewarm,pso-prewarm}` | Drives `port-runner --prewarm-aot` to compile PE `.pdata` + exports + entry + static CFG closures into relocatable ARM64 `.aot` block caches ahead of launch, and drives portable `PsoManifest` inspection, `.app` bundle export (zero `*.mtl4a`), offline `MTL4Archive` prewarming, and strict archive-only cache-hit verification (`--verify`). |
 | **Auditors** | `anticheat.rs`, `dotnet.rs`, `gpu_shaders.rs`, `game_profiles.rs` | Audits anti-cheat / direct syscalls / VEH traps, .NET CLR / ReadyToRun / Unity Mono / IL2CPP, desktop/GPU capabilities, embedded shaders, and known engine profiles (`db/game_profiles.tsv`, `db/shader_formats.tsv`). |
-| **Steam Scanner & `.app` Bundler** | `crates/port-factory/src/steam_library.rs` | Scans macOS/CrossOver/Heroic Steam libraries, runs `installscript.vdf` post-install, and packages self-contained macOS `.app` bundles containing `port-runner`, `dxil-metald`, `game.toml`, and prewarmed `AotCache`. |
+| **Steam Scanner & `.app` Bundler** | `crates/port-factory/src/steam_library.rs` | Scans macOS/CrossOver/Heroic Steam libraries, runs `installscript.vdf` post-install, and packages self-contained macOS apps with [signed ARM64 code](OPTIMIZING_AOT.md#signed-apps) linked into `port-runner`. Use `--no-static-aot` for a prewarmed disk cache and JIT. |
 | **iOS Bundler & Storage Optimizer** | `crates/port-factory/src/{ios_bundle,storage_opt}.rs`, `crates/bink2-codec/` | Packages any Windows game into a signed ARM64 iOS `.app`/`.ipa` with static `.aot.o` code, trimmed runtime-only `ShaderCache/`, and opt-in storage optimization (`optimize-assets` / `ios-bundle --optimize-storage`: unused PC DLL stripping, Bink 2 → `KB2v` hardware `VideoToolbox` HEVC, lossless DDS mipmap capping, plus declarative `[storage].archive_repacker` delegation). |
 | **Scaffolding & Prototype Rust AOT** | `scaffold.rs`, `aot/` | Generates starter code for missing x86 ops (`scaffold-op`) and Win32 DLL modules (`scaffold-dll`), plus an experimental C-leaf PE → Rust transpiler (`aot` / `aot-crate`) for small self-contained DLLs like `zlib1.dll`. |
 | **Diagnostic & Verification Toolkit** | `diag_toolkit.rs`, `x86-verify`, `tools/debug/{x86_oracle,bisect_runtime,live_probe}.py` | Static runtime-hazard auditing (`runtime-audit`), offline 4-tier PE/DLL differential verification (`verify-x86 --oracle`), Rosetta 2 x86-64 snapshot replay (`oracle`), knob-matrix + VA bisection (`bisect-runtime`), frame-paced game automation (`live-probe`), and `PORT_NAN_TRACE` runner (`nan-trace`). See [docs/DIAGNOSTICS.md](DIAGNOSTICS.md). |
@@ -151,7 +151,8 @@ cargo opsdb -- steam-download 2357570 --qr --validate
 cargo opsdb -- steam-port 2357570 --qr --copy-to /Volumes/MySSD
 
 # Convert an existing game directory and verify/export the .app bundle
-cargo opsdb -- steam-convert /path/to/Game --format app --copy-game --max-fns 0 --out out/apps/Game.app
+cargo opsdb -- steam-convert /path/to/Game --format app --copy-game --out out/apps/Game.app
+cargo opsdb -- bundle-verify out/apps/Game.app --full
 cargo opsdb -- bundles
 cargo opsdb -- bundle-verify out/apps/Overwatch.app
 cargo opsdb -- bundle-export out/apps/Overwatch.app /Volumes/MySSD

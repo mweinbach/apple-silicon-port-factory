@@ -198,7 +198,7 @@ pub fn cmd_steam_download(args: &[String]) -> Result<i32> {
 pub fn cmd_steam_port(args: &[String]) -> Result<i32> {
     if args.is_empty() {
         return Err(usage_err(
-            "steam-port requires <APPID_OR_NAME> [--qr | --user ACCOUNT] [--validate] [--skip-download] [--dir DIR] [--out PATH.app] [--copy-to /Volumes/SSD] [--dry-run]",
+            "steam-port requires <APPID_OR_NAME> [--qr | --user ACCOUNT] [--validate] [--skip-download] [--no-static-aot] [--dir DIR] [--out PATH.app] [--copy-to /Volumes/SSD] [--dry-run]",
         ));
     }
     let mut target: Option<String> = None;
@@ -210,6 +210,7 @@ pub fn cmd_steam_port(args: &[String]) -> Result<i32> {
     let mut validate = false;
     let mut skip_download = false;
     let mut precompile_shaders = true;
+    let mut emit_static_aot = true;
     let mut shader_limit: Option<usize> = None;
     let mut copy_to: Option<PathBuf> = None;
     let mut dry_run = false;
@@ -237,6 +238,7 @@ pub fn cmd_steam_port(args: &[String]) -> Result<i32> {
             "--validate" | "--repair" => validate = true,
             "--skip-download" => skip_download = true,
             "--no-shaders" => precompile_shaders = false,
+            "--no-static-aot" => emit_static_aot = false,
             "--shader-limit" | "--limit" => {
                 let raw = cur.next_or_err("--shader-limit requires N")?;
                 let parsed: usize = raw
@@ -267,6 +269,7 @@ pub fn cmd_steam_port(args: &[String]) -> Result<i32> {
             use_qr,
             validate,
             skip_download,
+            emit_static_aot,
             precompile_shaders,
             shader_limit,
             copy_to,
@@ -361,7 +364,9 @@ pub fn cmd_steam_postinstall(args: &[String]) -> Result<i32> {
 const CONVERT_HELP: &str = "\
 steam-convert TARGET [--format app|aot-crate|shaders] [--out PATH] [--sign-identity ID]
   By default build from the workspace. TARGET can be a store ID, name or local path.
-  Use --max-fns N for static Rust AOT (default 2000, 0 disables it).
+  Apps link signed ARM64 blocks into port-runner by default. --no-static-aot
+  selects the older disk cache and writable JIT. --max-fns N controls the separate
+  prototype Rust translation (off for static apps, otherwise 2000 for workspace builds).
   Development options include --no-shaders, --shader-limit N, --bundle-shader-cache [DIR]
   and --no-host-pso-prewarm. Sealed apps require full replay.
 
@@ -376,11 +381,12 @@ For a sealed macOS app select Direct3D, direct Vulkan, or both.
 To package without a checkout or Cargo, use a trusted scripts/build_shader_kit.sh release.
   steam-convert PE|DIR|APP --shader-kit DIR --out NEW.app [--manifest FILE] <sealed options>
   Run the matching port-factory. SHA256SUMS checks consistency only. The kit supplies
-  port-runner and, for msc or prefer-native, dxil-metald. Install any required converter
+  port-runner, libport_loader.a for static AOT and, for msc or prefer-native,
+  dxil-metald. Install any required converter
   libraries separately. For Vulkan, select both files from one inventoried moltenvk/
   build or supply your own driver and notices outside the kit.
   Xcode tools, Metal and rustc for the app launcher are still required.
-  Only --max-fns 0 is supported (the kit default). Block cache prewarming still runs.
+  Only --max-fns 0 is supported (the kit default). Older kits need --no-static-aot.
   For PE or DIR, supply --pso-manifest for Direct3D and --shader-manifest for standalone
   stages. There is no checkout profile or host capture discovery. A PE copies its parent.
   DIR uses normal executable discovery. To choose a nested exe, pass DIR and
@@ -403,6 +409,7 @@ pub fn cmd_steam_convert(args: &[String]) -> Result<i32> {
     let mut format = ConversionFormat::MacOsApp;
     let mut output_path: Option<PathBuf> = None;
     let mut precompile_shaders = true;
+    let mut emit_static_aot = true;
     let mut shader_limit: Option<usize> = None;
     let mut max_aot_functions = None;
     let (mut shader_kit, mut manifest) = (None, None);
@@ -435,6 +442,7 @@ pub fn cmd_steam_convert(args: &[String]) -> Result<i32> {
                 // Self-contained copy into `Contents/Resources/Game` is always enabled.
             }
             "--no-shaders" => precompile_shaders = false,
+            "--no-static-aot" => emit_static_aot = false,
             "--precompiled-shaders" => precompiled = true,
             "--with-moltenvk" => release.include_moltenvk = true,
             "--out" | "-o" | "--shader-kit" | "--manifest" | "--shader-manifest"
@@ -551,7 +559,14 @@ pub fn cmd_steam_convert(args: &[String]) -> Result<i32> {
         output_path,
         precompile_shaders,
         shader_limit,
-        max_aot_functions: max_aot_functions.unwrap_or(if shader_kit.is_some() { 0 } else { 2000 }),
+        emit_static_aot,
+        max_aot_functions: max_aot_functions.unwrap_or(
+            if shader_kit.is_some() || (format == ConversionFormat::MacOsApp && emit_static_aot) {
+                0
+            } else {
+                2000
+            },
+        ),
         bundle_shader_cache_from,
         pso_manifest_from,
         prewarm_host_pso_cache,
@@ -614,7 +629,9 @@ pub fn cmd_steam_convert(args: &[String]) -> Result<i32> {
         if !res.signing_summary.is_empty() {
             println!("  Code Signing       : {}", res.signing_summary);
         }
-        if let Some(ref err) = res.aot_prewarm_error {
+        if res.static_aot_modules > 0 {
+            println!("  Signed static AOT  : {} ARM64 module(s) linked into port-runner", res.static_aot_modules);
+        } else if let Some(ref err) = res.aot_prewarm_error {
             println!(
                 "  AOT Block Cache    : FAILED ({} .aot module(s)) — {err}",
                 res.aot_cache_modules
@@ -627,7 +644,7 @@ pub fn cmd_steam_convert(args: &[String]) -> Result<i32> {
         }
     }
     println!(
-        "  AOT Compilation    : {} function(s) compiled ({} instructions lowered to native ARM64)",
+        "  Rust AOT prototype : {} function(s) compiled ({} instructions lowered to native ARM64)",
         res.aot_functions_compiled, res.aot_instructions_lowered
     );
     println!("  Win32 API Coverage : {:.2}%", res.win32_readiness_pct);

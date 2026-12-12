@@ -228,6 +228,113 @@ fn info_plist_and_manifest_are_valid_for_finder_cold_launch() {
     assert!(toml.contains("aot_dir = \"AotCache\""));
 }
 
+/// Exercise the actual factory, link, signature and launcher with a synthetic
+/// PE. A second launch supplies a changed copy without altering the signed app.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+#[ignore = "requires release host builds, the macOS SDK, signing and the Metal converter"]
+fn signed_static_app_launches_without_jit_and_rejects_stale_code() {
+    use port_factory::bundle_common::extract_plist_string;
+
+    let tmp = make_temp_dir("signed-static");
+    let root = &tmp.0;
+    let game = root.join("Game");
+    let app = root.join("Portable.app");
+    let pe = game.join("ColdTest.exe");
+    fs::create_dir(&game).unwrap();
+    let mut image = build_synthetic_pe32plus();
+    fs::write(&pe, &image).unwrap();
+    let mut package = Command::new(env!("CARGO_BIN_EXE_port-factory"));
+    for (key, _) in std::env::vars_os() {
+        let name = key.to_string_lossy();
+        if name.starts_with("PORT_") || name.starts_with("AW2_") {
+            package.env_remove(key);
+        }
+    }
+    let output = package
+        .current_dir(workspace_root())
+        .arg("steam-convert")
+        .arg(&pe)
+        .arg("--out")
+        .arg(&app)
+        .args(["--no-shaders", "--sign-identity", "-"])
+        .env("TRANSLATOR_HOME", root.join("drive"))
+        .env("PORT_LOG_DIR", root.join("logs"))
+        .env("PORT_AOT_FALLBACK_DIR", root.join("empty"))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let info = fs::read_to_string(app.join("Contents/Info.plist")).unwrap();
+    assert_eq!(
+        extract_plist_string(&info, "PortStaticAOTModules").as_deref(),
+        Some("1")
+    );
+    let launcher = app
+        .join("Contents/MacOS")
+        .join(extract_plist_string(&info, "CFBundleExecutable").unwrap());
+    let cache = app.join("Contents/Resources/AotCache");
+    assert_eq!(fs::read_dir(&cache).unwrap().count(), 0);
+    let verify = verify_app_bundle(&app).unwrap();
+    assert!(verify.passed(), "{}", format_bundle_verify_report(&verify));
+    assert!(verify
+        .checks
+        .iter()
+        .any(|c| c.name == "static_aot" && c.status == BundleCheckStatus::Pass));
+
+    for stale in [false, true] {
+        let mut run = Command::new(&launcher);
+        run.env_clear()
+            .env("HOME", root)
+            .env("PORT_HEADLESS", "1")
+            .env("PORT_LOG_DIR", root.join("logs"))
+            .env("PORT_AOT_STRICT", "report")
+            .env("TRANSLATOR_HOME", root.join("drive"));
+        if stale {
+            // add_and_tag now adds eight. Keep the PE name, layout and size.
+            image[0x244] = 8;
+            fs::write(&pe, &image).unwrap();
+            run.arg("--pe").arg(&pe);
+        }
+        let call = run
+            .args(["--call-export", "add_and_tag", "--", "100", "23"])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&call.stdout);
+        let log = String::from_utf8_lossy(&call.stderr);
+        assert!(call.status.success(), "{stdout}\n{log}");
+        assert!(
+            log.contains("PORT_EXEC_MODE=static-aot; MAP_JIT disabled"),
+            "{log}"
+        );
+        assert!(log.contains("runtime_jit_compiles: 0 "), "{log}");
+        if stale {
+            assert!(stdout.contains("returned 0x83"), "{stdout}");
+            assert!(log.contains("image hash mismatch"), "{log}");
+            assert!(!log.contains("bound static AOT module"), "{log}");
+            assert!(log.contains("guest instrs 2: aot 0 "), "{log}");
+        } else {
+            assert!(stdout.contains("returned 0x82"), "{stdout}");
+            assert!(
+                log.contains("initialized zero-MAP_JIT static-AOT dispatch"),
+                "{log}"
+            );
+            assert!(log.contains("guest instrs 2: aot 2 "), "{log}");
+        }
+    }
+    assert_eq!(fs::read_dir(cache).unwrap().count(), 0);
+    assert!(Command::new("codesign")
+        .args(["--verify", "--deep", "--strict"])
+        .arg(&app)
+        .status()
+        .unwrap()
+        .success());
+}
+
 #[test]
 fn self_contained_app_bundle_cold_launch_with_empty_env() {
     let ws_root = workspace_root();

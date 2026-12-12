@@ -21,7 +21,7 @@ mod shaders;
 
 use crate::bundle_common::{
     cargo_target_dir, codesign_verify_deep_strict, codesign_with_identity, copy_dir_recursive, copy_ios_shader_cache,
-    extract_plist_string, find_or_build_host_port_runner, otool_linked_libs, scan_shader_cache,
+    extract_plist_string, build_release_binary, otool_linked_libs, scan_shader_cache,
     TempDirGuard,
 };
 use crate::gpu_shaders::precompile_shaders_for_paths;
@@ -760,7 +760,9 @@ pub fn build_ios_bundle(opts: &IosBundleOptions) -> Result<IosBundleReport> {
     let mut aot_objects: Vec<PathBuf> = opts.extra_aot_objs.clone();
     let aot_stage_dir = stage_root.join("aot_objs");
     if opts.emit_static_aot {
-        let runner = find_or_build_host_port_runner(&opts.workspace_root)?;
+        // Match the emitter to the target runtime even when another checkout
+        // left a newer debug runner or a user has set PORT_RUNNER.
+        let runner = build_release_binary(&opts.workspace_root, "port-runner")?;
         fs::create_dir_all(&aot_stage_dir)?;
         let mut cmd = Command::new(&runner);
         if let Some(profile) = &sealed {
@@ -806,13 +808,7 @@ pub fn build_ios_bundle(opts: &IosBundleOptions) -> Result<IosBundleReport> {
                 String::from_utf8_lossy(&out.stderr).trim()
             );
         }
-        let mut emitted: Vec<PathBuf> = fs::read_dir(&aot_stage_dir)?
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("o"))
-            .collect();
-        emitted.sort();
-        aot_objects.extend(emitted);
+        aot_objects.extend(crate::static_aot::emitted_objects(&aot_stage_dir, &primary_exe)?);
     }
 
     // 4. Compile & link the native ARM64 iOS host binary (`ios/PortHost/*.swift` + `.aot.o` + `libport_loader.a`).
@@ -914,6 +910,11 @@ pub fn build_ios_bundle(opts: &IosBundleOptions) -> Result<IosBundleReport> {
         &opts.deployment_target,
         opts.target,
     );
+    if !aot_objects.is_empty() {
+        let linked = crate::static_aot::linked_modules(&exec_path)?;
+        crate::static_aot::check_count(linked, aot_objects.len())?;
+        plist = crate::static_aot::mark_plist(&plist, linked);
+    }
     if let Some(profile) = &sealed {
         let pin = format!(
             "<dict>\n    <key>{}</key>\n    <string>{}</string>",
@@ -1270,14 +1271,18 @@ pub fn verify_ios_bundle(path: &Path) -> Result<IosBundleVerifyReport> {
             Err(e) => issues.push(format!("invalid Mach-O executable: {e}")),
         }
 
-        if let Ok(nm_out) = Command::new("nm").arg("-n").arg(&exec_path).output() {
-            if nm_out.status.success() {
-                let text = String::from_utf8_lossy(&nm_out.stdout);
-                static_aot_modules = text
-                    .lines()
-                    .filter(|l| l.contains("_port_static_aot_desc_"))
-                    .count();
+        let expected = extract_plist_string(&plist_xml, crate::static_aot::PLIST_KEY);
+        match crate::static_aot::linked_modules(&exec_path) {
+            Ok(n) => {
+                static_aot_modules = n;
+                if let Some(expected) = expected {
+                    if let Err(e) = crate::static_aot::check_count(n, expected.parse().unwrap_or(0)) {
+                        issues.push(e.to_string());
+                    }
+                }
             }
+            Err(e) if expected.is_some() => issues.push(format!("static AOT verification failed: {e}")),
+            Err(_) => {}
         }
         if let Ok(Some(deps)) = otool_linked_libs(&exec_path, None) {
             for forbidden in ["AppKit.framework", "IOKit.framework", "CoreAudio.framework"] {

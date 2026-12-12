@@ -7,9 +7,51 @@ and sequences of integer or vector operations using code already present in the 
 See the [performance checkpoint](INTERPRETER_LOOPS.md#performance-checkpoint) for
 comparisons with the JIT across isolated loops and library workloads.
 
+## Signed apps
+
+On an Apple Silicon Mac, `steam-convert --format app`, `steam-port` and `ios-bundle` precompile
+the mapped Windows modules by default. The builder links the resulting ARM64 Mach-O objects
+into the macOS runner or iOS host, checks the linked module count, then signs the app.
+It fails if the primary executable produces no object or the link loses a module.
+Repackage after updating the guest or the translator.
+
+```sh
+cargo opsdb -- steam-convert /path/to/Game.exe --out out/Game.app --sign-identity -
+cargo opsdb -- bundle-verify out/Game.app --full
+cargo opsdb -- ios-bundle /path/to/Game.exe --target sim --release --out out/GameSim.app --sign -
+cargo opsdb -- ios-verify out/GameSim.app
+```
+
+These examples use local ad hoc signing. Use the appropriate identity and provisioning
+profile for device builds. A signed module can cover only some entry points. The default
+host interprets misses, including changed images, without generating executable memory.
+Set `PORT_AOT_STRICT=report` to inspect executed instructions per tier and runtime compile
+counts. Verify coverage on the workload you ship. A successful link alone cannot establish it.
+
+On macOS, `--no-static-aot` packages the disk-cache and JIT runner. With the signed host,
+`PORT_EXEC_MODE=jit` allows dynamic compilation on misses and `PORT_EXEC_MODE=interp` forces
+interpretation. On iOS, `--no-static-aot` packages an interpreter build. The macOS
+`--max-fns` option controls the independent Rust source translator and defaults to zero
+for signed static apps. The standalone `port-runner --pe` keeps its existing execution policy.
+
+For `--emit-static-o`, the default code generation settings are `PORT_JIT_OPT=13`,
+`PORT_AOT_OPT=1`, `PORT_JIT_FAST_NAN=0` and `PORT_JIT_BUDGET_LIGHT=0`. Explicit settings
+take precedence. Static emission also disables writable call patches and alignment fault
+patching. Ordered REP copies and fills check natural alignment once per run, skipping even
+that check for proven addresses. Skewed addresses keep the checked path.
+
+On December 11, 2026, the signed macOS apps took 0.26% less time than warm JIT across
+100 equally weighted x86-64 loops on an M3 Ultra. The 96.15% interval over 40 paired
+rounds ranged from 0.54% faster to 0.08% slower. The upper bound stayed below the 5%
+slowdown limit overall and in all ten families. No individual loop had a lower bound
+above 10% slower. All audited instructions hit signed code. These numbers cover steady-state
+execution of those loops. Games with interpreter misses and physical iOS devices need
+separate measurements.
+
 ## Try it
 
-The experimental settings below default to zero. Use the same compiler settings to prewarm
+For standalone JIT and disk AOT, the experimental settings below default to zero.
+Use the same compiler settings to prewarm
 and run. Start a fresh process when changing a setting. A new compiler or a change to either
 code-generation setting requires a matching AOT cache.
 

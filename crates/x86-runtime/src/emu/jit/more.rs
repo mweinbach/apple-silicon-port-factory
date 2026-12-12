@@ -1483,6 +1483,28 @@ impl Tr<'_> {
         }
     }
 
+    /// A full-width constant write fixes the low address bits. A later write
+    /// (even to SIL/DIL or by an implicit operand) invalidates that proof.
+    fn rep_pointer_aligned(&self, k: usize, reg: u8, step: u32) -> bool {
+        if !self.has_wr {
+            return false;
+        }
+        let Some(i) = self.wr[..k].iter().rposition(|&w| w & (1u16 << reg) != 0) else {
+            return false;
+        };
+        let op = &self.ops[i];
+        if op.r0 != reg || !matches!(op.w, 32 | 64) {
+            return false;
+        }
+        let addr = match op.kind {
+            fast::K_MOV_RI => op.imm,
+            // The decoder has already resolved RIP-relative displacements.
+            fast::K_LEA if op.base == fast::RNONE && op.index == fast::RNONE => op.disp as u64,
+            _ => return false,
+        };
+        addr & u64::from(step - 1) == 0
+    }
+
     pub(super) fn emit_string_op(&mut self, k: usize, op: &FastOp) {
         let wb = op.w as u32;
         let step_bytes = wb / 8;
@@ -1504,6 +1526,54 @@ impl Tr<'_> {
         } else {
             None
         };
+        // Signed AOT cannot patch a faulting acquire/release instruction. MOVS and
+        // STOS step by exactly one element in either direction, so natural alignment
+        // holds for the entire run if it holds on entry. Keep the existing checked
+        // loop for any skew and for hosts that need software address-range checks.
+        let mut aligned_done = None;
+        if let Some(zero) = skip_rep.filter(|_| {
+            op_k <= 1 && wb > 8 && hw_range_enabled() && !lse2_trap_enabled() && self.memcpy_tso(k)
+        }) {
+            let check_src = op_k == 0 && !self.rep_pointer_aligned(k, 6, step_bytes);
+            let check_dst = !self.rep_pointer_aligned(k, 7, step_bytes);
+            let unchecked = match (check_src, check_dst) {
+                (true, true) => {
+                    self.a.logic_rr(true, 1, T5, g(6), g(7), 0, 0); // RSI | RDI
+                    Some(T5)
+                }
+                (true, false) => Some(g(6)),
+                (false, true) => Some(g(7)),
+                (false, false) => None,
+            };
+            let skewed = unchecked.map(|addr| {
+                let mask = enc_logic_imm(u64::from(step_bytes - 1), true).unwrap();
+                self.a.logic_ri(true, 0, T5, addr, mask);
+                self.a.cbnz(true, T5)
+            });
+            let top = self.a.pos;
+            // Preserve one ordered guest access at a time, including overlapping
+            // copies. Commit indices and count only after the store succeeds.
+            if op_k == 0 {
+                self.a.ldapr(wb, T0, g(6));
+                self.a.stlr(wb, T0, g(7));
+                self.a.addsub_rr(true, false, false, g(6), g(6), T4, 0);
+            } else {
+                self.a.stlr(wb, g(0), g(7));
+            }
+            self.a.addsub_rr(true, false, false, g(7), g(7), T4, 0);
+            self.a.addsub_ri(true, true, false, g(1), g(1), 1, false);
+            let more = self.a.cbnz(true, g(1));
+            self.a.patch(more, top);
+            if let Some(check) = skewed {
+                aligned_done = Some(self.a.b());
+                self.a.bind(check);
+            } else {
+                // Both pointers are provably aligned. No second loop is needed.
+                self.set_lb(1, 64);
+                self.a.bind(zero);
+                return;
+            }
+        }
         let loop_top = self.a.pos;
         match op_k {
             0 => {
@@ -1585,18 +1655,21 @@ impl Tr<'_> {
         }
         if rep_mode != 0 {
             self.a.addsub_ri(true, true, false, g(1), g(1), 1, false);
-            let done_rcx = self.a.cbz(true, g(1));
             if op_k >= 3 {
+                let done_rcx = self.a.cbz(true, g(1));
                 // repe (rep_mode==1) continues while EQ; repne (rep_mode==2) continues while NE.
                 let cont_cond = if rep_mode == 1 { EQ } else { NE };
                 let br = self.a.bcond(cont_cond);
                 self.a.patch(br, loop_top);
+                self.a.bind(done_rcx);
             } else {
-                let br = self.a.b();
+                let br = self.a.cbnz(true, g(1));
                 self.a.patch(br, loop_top);
             }
-            self.a.bind(done_rcx);
             self.set_lb(1, 64);
+        }
+        if let Some(done) = aligned_done {
+            self.a.bind(done);
         }
         if let Some(s) = skip_rep {
             self.a.bind(s);

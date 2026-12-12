@@ -37,6 +37,7 @@ pub mod frame_report;
 pub mod game_profiles;
 pub mod gpu_shaders;
 pub mod ios_bundle;
+mod static_aot;
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 pub mod isa_coverage;
 pub mod json_output;

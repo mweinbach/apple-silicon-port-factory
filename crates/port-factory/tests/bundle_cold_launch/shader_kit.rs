@@ -142,6 +142,18 @@ fn rejects_inconsistent_options_tools_and_manifests_without_publishing() {
     fs::copy("/usr/bin/false", kit.join("port-runner")).unwrap();
     run(build, "SHA-256 mismatch for port-runner");
     inventory(&kit, &["port-factory", "port-runner"]);
+    run(build, "libport_loader.a");
+    run(&format!("{build} --no-static-aot"), "dxil-metald");
+    let archive = kit.join("libport_loader.a");
+    symlink(FACTORY, &archive).unwrap();
+    run(build, "without symlinks");
+    fs::remove_file(&archive).unwrap();
+    fs::write(&archive, b"test archive").unwrap();
+    run(build, "missing libport_loader.a in shader kit SHA256SUMS");
+    inventory(&kit, &["port-factory", "port-runner", "libport_loader.a"]);
+    fs::write(&archive, b"changed archive").unwrap();
+    run(build, "SHA-256 mismatch for libport_loader.a");
+    inventory(&kit, &["port-factory", "port-runner", "libport_loader.a"]);
     run(build, "dxil-metald");
 
     // Both files point outside, and the kit root is the current directory.
@@ -180,7 +192,7 @@ fn rejects_inconsistent_options_tools_and_manifests_without_publishing() {
 }
 
 #[test]
-#[ignore = "build the matching port-runner beside port-factory first. Needs Xcode, rustc, signing and Metal 4"]
+#[ignore = "build the matching port-runner and libport_loader.a beside port-factory first. Needs Xcode, rustc, signing and Metal 4"]
 fn relocates_and_signs_without_cargo_or_workspace_access() {
     let tmp = make_temp_dir("kit-relocated");
     let dir = tmp.0.canonicalize().unwrap();
@@ -189,10 +201,11 @@ fn relocates_and_signs_without_cargo_or_workspace_access() {
     let cwd = dir.join("empty");
     fs::create_dir(&kit).unwrap();
     fs::create_dir(&cwd).unwrap();
-    for name in ["port-factory", "port-runner"] {
+    let inputs = ["port-factory", "port-runner", "libport_loader.a"];
+    for name in inputs {
         fs::copy(Path::new(FACTORY).with_file_name(name), kit.join(name)).unwrap();
     }
-    inventory(&kit, &["port-factory", "port-runner"]);
+    inventory(&kit, &inputs);
     let manifest =
         "[app]\nid = \"local\"\nexe = \"ColdTest.exe\"\n\n[runtime]\naot_dir = \"AotCache\"\n";
     fs::write(dir.join("game.toml"), manifest).unwrap();
@@ -262,6 +275,9 @@ fn relocates_and_signs_without_cargo_or_workspace_access() {
         manifest
     );
     assert!(!app.join("Contents/MacOS/dxil-metald").exists());
+    let plist = fs::read_to_string(app.join("Contents/Info.plist")).unwrap();
+    assert_eq!(extract_plist_string(&plist, "PortStaticAOTModules").as_deref(), Some("1"));
+    assert!(!app.join("Contents/MacOS/libport_loader.a").exists());
     check(
         isolated()
             .arg(kit.join("port-factory"))

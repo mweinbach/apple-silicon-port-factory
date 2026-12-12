@@ -101,6 +101,29 @@ class CompilerBuild(unittest.TestCase):
             build.assert_called_once()
             return hashes
 
+    def test_full_kit_checks_the_host_archive_from_the_runner_build(self):
+        release = self.kit()
+        runner = release / "port-runner"
+        runner.write_bytes(self.exe.read_bytes())
+        runner.chmod(0o755)
+        host = release / "libport_loader.a"
+        host.write_bytes(b"archive" + self.exe.read_bytes())
+        self.events.insert(-1, dict(reason="compiler-artifact", package_id="loader",
+                                    target=dict(name="port-runner", kind=["bin"]),
+                                    executable=str(runner)))
+        archive = dict(reason="compiler-artifact", package_id="loader",
+                       target=dict(name="port_loader", kind=["rlib", "staticlib"]),
+                       filenames=[str(host)])
+        self.events.insert(-1, archive)
+        hashes = self.verify_kit(release, programs=("port-runner",))
+        self.assertEqual(hashes[host.name], hashlib.sha256(host.read_bytes()).hexdigest())
+        archive["filenames"] = [str(runner)]
+        with self.assertRaisesRegex(ValueError, "unexpected Cargo output"):
+            self.verify_kit(release, programs=("port-runner",))
+        archive["package_id"] = "other"
+        with self.assertRaisesRegex(ValueError, "static port-loader host"):
+            self.verify_kit(release, programs=("port-runner",))
+
     def test_kit_binds_executable_paths_and_hashes_fixture_writer(self):
         release = self.kit()
         regular = hashlib.sha256(self.exe.read_bytes()).hexdigest()

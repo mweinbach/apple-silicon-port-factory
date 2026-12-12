@@ -10346,6 +10346,173 @@ fn deferred_x87_cold_helper_preserves_pending_ymm_hi() {
     }
 }
 
+/// Force the signed-code memory policy. In particular, neither a misaligned
+/// source nor a misaligned destination may enter the ordered, aligned loop.
+#[test]
+fn rep_transfer_alignment_and_direction_across_tiers() {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            jit::test_set_knobs(jit::TestKnobs::NONE);
+            jit::force(0);
+            aot::test_uninstall();
+        }
+    }
+    let _reset = Reset;
+    jit::test_set_knobs(jit::TestKnobs {
+        hw_range: Some(true),
+        lse2_trap: Some(false),
+        ..jit::TestKnobs::NONE
+    });
+    const FILL: u64 = 0x9374_e3b0_825f_1129;
+    let data = arena_alloc(512, 64);
+    for width in [1usize, 2, 4, 8] {
+        for copy in [true, false] {
+            for backwards in [false, true] {
+                let mut a = CodeAssembler::new(64).unwrap();
+                a.mov(r8, rcx).unwrap();
+                a.mov(rsi, qword_ptr(r8)).unwrap();
+                a.mov(rdi, qword_ptr(r8 + 8)).unwrap();
+                a.mov(rcx, qword_ptr(r8 + 16)).unwrap();
+                a.mov(rax, FILL).unwrap();
+                a.cmp(eax, eax).unwrap();
+                if backwards {
+                    a.std().unwrap();
+                }
+                match (copy, width) {
+                    (true, 1) => a.rep().movsb(),
+                    (true, 2) => a.rep().movsw(),
+                    (true, 4) => a.rep().movsd(),
+                    (true, 8) => a.rep().movsq(),
+                    (false, 1) => a.rep().stosb(),
+                    (false, 2) => a.rep().stosw(),
+                    (false, 4) => a.rep().stosd(),
+                    (false, 8) => a.rep().stosq(),
+                    _ => unreachable!(),
+                }.unwrap();
+                a.mov(qword_ptr(r8), rsi).unwrap();
+                a.mov(qword_ptr(r8 + 8), rdi).unwrap();
+                a.mov(qword_ptr(r8 + 16), rcx).unwrap();
+                a.pushfq().unwrap();
+                a.pop(rax).unwrap();
+                a.cld().unwrap();
+                a.ret().unwrap();
+                let bytes = a.assemble(0).unwrap();
+                // A compiled block can remain in the dispatch cache after the
+                // test AOT image is uninstalled. Use distinct guest addresses.
+                let make_code = || {
+                    let code = arena_alloc(bytes.len() + 16, 16);
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(bytes.as_ptr(), code, bytes.len());
+                        core::ptr::write_bytes(code.add(bytes.len()), 0xcc, 16);
+                    }
+                    code
+                };
+                let run_cases = |code, mode| {
+                    let overlap = if backwards { 192 - width } else { 192 + width };
+                    for (src, dst, n) in [
+                        (0, 0, 0), (192, 384, 1), (192, 384, 13), (207, 384, 13),
+                        (192, 399, 13), (207, 399, 13), (192, overlap, 13), (192, 193, 13),
+                    ] {
+                        let mut init: Vec<u8> = (0..512).map(|i| (i * 71 + 13) as u8).collect();
+                        let ptr = |i| if n == 0 { 0 } else { data as u64 + i as u64 };
+                        let regs = |buf: &mut [u8], s, d, count: u64| {
+                            buf[..8].copy_from_slice(&ptr(s).to_le_bytes());
+                            buf[8..16].copy_from_slice(&ptr(d).to_le_bytes());
+                            buf[16..24].copy_from_slice(&count.to_le_bytes());
+                        };
+                        regs(&mut init, src, dst, n);
+                        let mut want = init.clone();
+                        let (mut s, mut d) = (src, dst);
+                        let advance = |p: usize| if backwards { p - width } else { p + width };
+                        for _ in 0..n {
+                            if copy {
+                                want.copy_within(s..s + width, d);
+                                s = advance(s);
+                            } else {
+                                want[d..d + width].copy_from_slice(&FILL.to_le_bytes()[..width]);
+                            }
+                            d = advance(d);
+                        }
+                        regs(&mut want, s, d, 0);
+                        let (flags, got) = unsafe { run_mode(code, data, &init, mode) };
+                        assert_eq!(flags & 0xcc5, 0x44 | ((backwards as u64) << 10));
+                        assert_eq!(got, want, "width={width} copy={copy} df={backwards} src={src} dst={dst} n={n}");
+                    }
+                };
+                let code = make_code();
+                run_cases(code, 2);
+                let before = jit::test_aot_installs();
+                assert_eq!(unsafe { aot::test_install(&[code as u64], || {}) }.0, 1);
+                run_cases(code, 1);
+                assert!(jit::test_aot_installs() > before);
+                aot::test_uninstall();
+                let code = make_code();
+                let translated = jit::test_executed();
+                jit::test_dump_start();
+                run_cases(code, 1);
+                assert!(jit::test_dump_take().iter().any(|b| b.ip == code as u64));
+                assert!(jit::test_executed() > translated);
+            }
+        }
+    }
+}
+
+#[test]
+fn rep_transfer_alignment_uses_last_register_write() {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            jit::test_set_knobs(jit::TestKnobs::NONE);
+            jit::force(0);
+        }
+    }
+    let _reset = Reset;
+    jit::test_set_knobs(jit::TestKnobs {
+        hw_range: Some(true),
+        lse2_trap: Some(false),
+        ..jit::TestKnobs::NONE
+    });
+    // Use one RIP-relative LEA and one immediate MOV. Each optional byte
+    // write changes a pointer to an address crossing a 16-byte granule.
+    for (skew_src, skew_dst) in [(false, false), (true, false), (false, true), (true, true)] {
+        let code = arena_alloc(768, 256);
+        let data = unsafe { code.add(256) };
+        let mut bytes = vec![0x48, 0x8d, 0x35]; // lea rsi, [rip + disp32]
+        bytes.extend_from_slice(&(256i32 - 7).to_le_bytes());
+        let mut a = CodeAssembler::new(64).unwrap();
+        a.mov(rdi, data as u64 + 256).unwrap();
+        if skew_src {
+            a.mov(sil, 15u32).unwrap();
+        }
+        if skew_dst {
+            a.mov(dil, 15u32).unwrap();
+        }
+        a.mov(ecx, 8u32).unwrap();
+        a.rep().movsq().unwrap();
+        a.ret().unwrap();
+        bytes.extend(a.assemble(0).unwrap());
+        unsafe {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), code, bytes.len());
+            core::ptr::write_bytes(code.add(bytes.len()), 0xcc, 16);
+        }
+        let init: Vec<u8> = (0..512).map(|i| (i * 71 + i / 256) as u8).collect();
+        let mut want = init.clone();
+        let s = if skew_src { 15 } else { 0 };
+        let d = if skew_dst { 271 } else { 256 };
+        want.copy_within(s..s + 64, d);
+        jit::test_dump_start();
+        let (_, got) = unsafe { run_mode(code, data, &init, 1) };
+        assert_eq!(got, want);
+        let blocks = jit::test_dump_take();
+        let block = blocks.iter().find(|b| b.ip == code as u64).unwrap();
+        // Exactly one ordered load in the proven loop. An unproven pointer
+        // must retain the checked fallback with its own ordered load.
+        let loads = block.words.iter().filter(|&&w| w & 0x3fff_fc00 == 0x38bf_c000).count();
+        assert_eq!(loads, 1 + usize::from(skew_src || skew_dst));
+    }
+}
+
 /// Compile-time constant (`Chk::Abs`) misaligned accesses must emit inline exact-TSO
 /// (`ldr; dmb ishld` / `dmb ishst; str`) without `ldapr`/`stlr` traps or `SlowMem` stubs:
 /// - Under `lse2_trap=1`: provably 16-byte-granule-crossing constants emit inline exact-TSO

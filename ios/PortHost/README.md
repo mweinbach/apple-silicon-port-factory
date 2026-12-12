@@ -74,8 +74,10 @@ Configure Xcode build settings:
 
 ## Static ARM64 AOT Objects (Milestone #2 — Zero `MAP_JIT`)
 
-Non-jailbroken iOS apps cannot map writable+executable `MAP_JIT` pages. Compile each Windows
-`.exe` and `.dll` offline on macOS into an Apple-signed ARM64 Mach-O relocatable object (`.aot.o`):
+The default `ios-bundle` build compiles mapped Windows modules on macOS into ARM64
+Mach-O relocatable objects (`.aot.o`), links them into PortHost and signs the finished app.
+The runtime interprets missing blocks. Use `--no-static-aot` for an interpreter-only build.
+For a manual Xcode build, generate the objects first.
 
 ```sh
 # 1. Precompile all mapped PEs directly to iOS ARM64 Mach-O `.aot.o` objects

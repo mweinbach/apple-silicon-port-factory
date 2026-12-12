@@ -69,7 +69,7 @@ audit=$(mktemp -d "${TMPDIR:-/tmp}/shader-kit.XXXXXXXX")
 audit=$(CDPATH='' cd "$audit" && pwd)
 trap 'rm -f "$audit/events" "$audit/hashes"; rmdir "$audit"' EXIT
 cargo build --locked --release --target "$host" --target-dir "$target" \
-    --message-format=json-render-diagnostics "$@" > "$audit/events"
+    --message-format=json-render-diagnostics --lib "$@" > "$audit/events"
 
 release=$target/$host/release
 python3 -B tools/shader-promotion/compiler_build.py "$audit/events" "$release" \
@@ -82,8 +82,10 @@ done
 for tool in $examples; do
     cp "$release/examples/$tool" "$dest/"
 done
+# macOS app builds link game-specific objects into this matching host.
+cp "$release/libport_loader.a" "$dest/"
 (cd "$dest" && shasum -a 256 -c "$audit/hashes")
-set -- $programs $examples
+set -- $programs $examples libport_loader.a
 if [ -n "$drivers" ]; then
     for kind in capture sealed; do
         (cd "$drivers/$kind" && shasum -a 256 -c SHA256SUMS)

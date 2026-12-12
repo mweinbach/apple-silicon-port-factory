@@ -123,6 +123,7 @@ pub fn verify_app_bundle_with_options(
     // 1. Info.plist + CFBundleExecutable
     let plist_path = contents.join("Info.plist");
     let mut bundle_executable: Option<String> = None;
+    let mut expected_static = None;
     if !plist_path.is_file() {
         push(
             &mut checks,
@@ -133,6 +134,7 @@ pub fn verify_app_bundle_with_options(
     } else {
         let plist_xml = fs::read_to_string(&plist_path).unwrap_or_default();
         bundle_executable = extract_plist_string(&plist_xml, "CFBundleExecutable");
+        expected_static = extract_plist_string(&plist_xml, crate::static_aot::PLIST_KEY);
         #[cfg(target_os = "macos")]
         {
             let lint = Command::new("/usr/bin/plutil")
@@ -710,7 +712,17 @@ pub fn verify_app_bundle_with_options(
             }
         }
     }
-    if aot_count > 0 {
+    if let Some(expected) = expected_static {
+        let verified = crate::static_aot::linked_modules(&runner_path).and_then(|count| {
+            crate::static_aot::check_count(count, expected.parse().unwrap_or(0))?;
+            Ok(count)
+        });
+        let (status, message) = match verified {
+            Ok(count) => (BundleCheckStatus::Pass, format!("{count} signed ARM64 module(s) linked into port-runner")),
+            Err(e) => (BundleCheckStatus::Fail, format!("static AOT verification failed: {e:#}")),
+        };
+        push(&mut checks, "static_aot", status, message);
+    } else if aot_count > 0 {
         push(
             &mut checks,
             "aot_cache",

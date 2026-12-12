@@ -125,6 +125,18 @@ def kit_hashes(transcript, release, crate, programs, examples):
             # compiler or carry its cache identity after dead stripping.
             inputs = kind == "example" and name == "shader_inputs"
             hashes[name] = program_hash(tool, None if inputs else result["compiler"])
+            if kind == "bin" and name == "port-runner":
+                # A full kit links signed apps with the static library from
+                # the very same port-loader build as the offline compiler.
+                host = release / "libport_loader.a"
+                archive = one((e for e in events if e["reason"] == "compiler-artifact"
+                               and e["package_id"] == row["package_id"]
+                               and e["target"]["name"] == "port_loader"
+                               and "staticlib" in e["target"]["kind"]), "static port-loader host")
+                if (host.is_symlink() or not host.is_file() or
+                        host.resolve() not in {Path(p).resolve() for p in archive["filenames"]}):
+                    raise ValueError("unexpected Cargo output for libport_loader.a")
+                hashes[host.name] = program_hash(host, result["compiler"])
     return hashes
 
 

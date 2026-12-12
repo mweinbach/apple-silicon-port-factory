@@ -8,6 +8,9 @@ fn main() {
     let target = std::env::var("TARGET").unwrap_or_default();
     if target == "x86_64-apple-darwin" {
         println!("cargo:rustc-link-arg-bins=-Wl,-pagezero_size,0x10000");
+        // The Intel CoreMedia overlay is linked as @rpath/libswiftCoreMedia.
+        // Resolve it when the signed Rosetta control is launched directly.
+        println!("cargo:rustc-link-arg-bins=-Wl,-rpath,/usr/lib/swift");
     }
     if target.ends_with("apple-darwin") {
         let plist = std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("Info.plist");

@@ -37,8 +37,8 @@ On Apple Silicon, run [the build script](../scripts/build_shader_kit.sh) from
 the checkout. Give each build a new directory. The command builds the release
 tools with the workspace lockfile and writes checksums beside them.
 The script checks the [compiler identity](../tools/shader-promotion/COMPILER_BUILD.md)
-against the current sources and Cargo features, checks the ten tools that
-carry that identity and verifies all eleven copied files. The fixture writer
+against the current sources and Cargo features, checks the ten tools and
+static host library that carry that identity and verifies all twelve copied files. The fixture writer
 only exports inputs. A stale compiler or an unexpected executable path fails
 the build. Use a fresh `CARGO_TARGET_DIR` and a new output directory to retry.
 
@@ -283,6 +283,7 @@ separate.
 | --- | --- |
 | `port-factory` | Inspect and compile an original program, inspect a saved library, join frame measurements to recipes, prewarm or package. |
 | `port-runner` and `dxil-metald` | Execute guest programs and optionally run compilation in a separate process. |
+| `libport_loader.a` | Link the macOS runner with guest ARM64 code before signing the app. |
 | `d3d12-replay` | Check captured dispatches and measure paired runs. |
 | `native-coverage` | Count translations, libraries and device links separately. |
 | `standalone-coverage` | Check every captured Direct3D stage request, including historical keys, and compare a fresh cache-only run to its build. |
@@ -349,15 +350,17 @@ Start with a trusted kit. These checks detect inconsistent files and do
 not authenticate the publisher.
 
 This path can run outside a checkout. Keep `rustc` on the build Mac for
-the small per-app launcher, along with Xcode's Metal and signing tools.
-It uses the kit player and still prepares the block cache. It disables
-static Rust AOT generation (`--max-fns 0`). For a raw executable, supply
+the small per-app launcher, along with Xcode's macOS SDK, linker, Metal and signing tools.
+The full kit supplies a matching `port-runner` and `libport_loader.a`. The builder checks
+both hashes, compiles the Windows modules and links their ARM64 code into the runner
+before signing. Use `--no-static-aot` for disk-cache prewarming and JIT with an older kit.
+The separate Rust source translator stays disabled (`--max-fns 0`). For a raw executable, supply
 `--manifest FILE` if the generated defaults are insufficient. Use a
 game directory with that option when the manifest names a nested
 executable. An existing app supplies its own manifest.
 
 Without `--shader-kit`, the sealed builder uses Cargo to rebuild the
-player. Keep the matching checkout for that path, static AOT and the
+player and library. Keep the matching checkout for that path and the
 measurement review scripts. For workspace commands outside the repo,
 set `PORT_FACTORY_WORKSPACE` to its absolute path. If several builds are
 available, set `PORT_RUNNER` and `PORT_SHADERD` to the matching binaries

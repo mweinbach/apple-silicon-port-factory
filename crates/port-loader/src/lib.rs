@@ -129,6 +129,20 @@ fn print_knobs_report(args: &Args) -> anyhow::Result<()> {
 }
 
 pub fn run_cli() {
+    run_cli_profile(false);
+}
+
+/// LC_MAIN for the macOS app packager. The ARM64 objects and libport_loader.a
+/// are linked into one executable before signing. No per-game objects enter
+/// Cargo's shared target directory or the general-purpose runner.
+#[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "cli"))]
+#[no_mangle]
+pub extern "C" fn port_static_runner_main() -> i32 {
+    run_cli_profile(true);
+    0
+}
+
+fn run_cli_profile(linked_static: bool) {
     boot_report::mark_boot_start();
     let want_json = std::env::args().any(|a| a == "--json");
     let knobs_cli = is_knobs_cli();
@@ -168,7 +182,7 @@ pub fn run_cli() {
         return;
     }
     init_boot_log();
-    if let Err(e) = real_main() {
+    if let Err(e) = parse_args().and_then(|args| run_with_args(args, false, linked_static)) {
         let code = if e.downcast_ref::<CliUsageError>().is_some() {
             run_limits::exit_codes::USAGE_ERROR
         } else {
@@ -1412,10 +1426,6 @@ fn anchor_static_aot_symbols() {
     }
 }
 
-fn real_main() -> anyhow::Result<()> {
-    run_with_args(parse_args()?, false)
-}
-
 fn init_embedded_log() {
     let log_dir = log_dir_path();
     let _ = std::fs::create_dir_all(&log_dir);
@@ -1434,7 +1444,7 @@ fn init_embedded_log() {
 pub(crate) fn run_embedded(args: Args) -> anyhow::Result<()> {
     register_builtin_plugins();
     init_embedded_log();
-    run_with_args(args, true)
+    run_with_args(args, true, false)
 }
 
 fn resolve_fail_on_unimpl_op(
@@ -1597,6 +1607,20 @@ fn apply_startup_manifest_knobs(
     }
     if args.emit_static_o.is_some() {
         force_emit_static_o_env();
+        // Defaults for offline native code only. Explicit tuning from the
+        // manifest or environment wins. Leave ordinary JIT and disk AOT alone.
+        for (name, value) in [
+            ("PORT_JIT_OPT", "13"),
+            ("PORT_AOT_OPT", "1"),
+            // Retain x86 NaN selection and count forward blocks too. A signed
+            // build cannot add missing counter instructions at audit time.
+            ("PORT_JIT_FAST_NAN", "0"),
+            ("PORT_JIT_BUDGET_LIGHT", "0"),
+        ] {
+            if std::env::var_os(name).is_none() {
+                std::env::set_var(name, value);
+            }
+        }
     }
 
     // Consume `PORT_GAME_DIR` and `PORT_AUDIO_HARNESS` after manifest `[knobs]` and aliases
@@ -1710,7 +1734,7 @@ fn configure_manifest_native_modules(
     out
 }
 
-fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
+fn run_with_args(mut args: Args, embedded_host: bool, linked_static: bool) -> anyhow::Result<()> {
     use anyhow::bail;
     use win32_rt as w;
 
@@ -1770,6 +1794,13 @@ fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
         manifest_dir.as_deref(),
         child_process_mode,
     )?;
+    // Resolve this after manifest/environment precedence and before any
+    // MAP_JIT probe. Offline actions still need the writable compiler.
+    if linked_static && is_live_run(&args) && !child_process_mode
+        && port_manifest::knobs::get_str("PORT_EXEC_MODE") == "auto"
+    {
+        std::env::set_var("PORT_EXEC_MODE", "static-aot");
+    }
     #[cfg(target_os = "macos")]
     if !embedded_host {
         let exe = vulkan_package::activate(
@@ -2533,6 +2564,7 @@ fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
             let prewarm_reports = x86_runtime::emu::aot_prewarm_all_mapped(args.aot_max_funcs);
             print_aot_prewarm_summary(&prewarm_reports);
             let mut obj_reports = Vec::new();
+            let mut names = std::collections::HashSet::new();
             for r in &prewarm_reports {
                 let Some(ref aot_path) = r.cache_path else {
                     continue;
@@ -2542,6 +2574,9 @@ fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
                     .chars()
                     .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' })
                     .collect();
+                if !names.insert(safe_stem.to_ascii_lowercase()) {
+                    bail!("--emit-static-o: duplicate object name for {}", r.module);
+                }
                 let obj_path = out_dir.join(format!("{safe_stem}.aot.o"));
                 let rep = emit_macho_object_from_aot_file(aot_path, &obj_path, plat)
                     .map_err(anyhow::Error::msg)?;
@@ -3219,6 +3254,10 @@ mod tests {
     #[test]
     fn emit_static_o_forces_plaincall_off_over_manifest_knobs() {
         let _guard = EnvRestore::capture(&[
+            "PORT_JIT_FAST_NAN",
+            "PORT_JIT_BUDGET_LIGHT",
+            "PORT_JIT_OPT",
+            "PORT_AOT_OPT",
             "PORT_JIT_PLAINCALL",
             "AW2_JIT_PLAINCALL",
             "PORT_JIT_LSE2_TRAP",
@@ -3228,6 +3267,10 @@ mod tests {
             "AW2_DLL_AOT_DIR",
         ]);
         for k in [
+            "PORT_JIT_FAST_NAN",
+            "PORT_JIT_BUDGET_LIGHT",
+            "PORT_JIT_OPT",
+            "PORT_AOT_OPT",
             "PORT_JIT_PLAINCALL",
             "AW2_JIT_PLAINCALL",
             "PORT_JIT_LSE2_TRAP",
@@ -3268,11 +3311,22 @@ mod tests {
         let stage = apply_startup_manifest_knobs(&mut args, Some(&manifest), None, false)
             .expect("apply_startup_manifest_knobs --emit-static-o");
         assert!(stage.is_some());
+        assert_eq!(std::env::var("PORT_JIT_FAST_NAN").as_deref(), Ok("0"));
+        assert_eq!(std::env::var("PORT_JIT_BUDGET_LIGHT").as_deref(), Ok("0"));
+        assert_eq!(std::env::var("PORT_JIT_OPT").as_deref(), Ok("13"));
+        assert_eq!(std::env::var("PORT_AOT_OPT").as_deref(), Ok("1"));
         assert_eq!(std::env::var("PORT_JIT_PLAINCALL").as_deref(), Ok("0"));
         assert_eq!(std::env::var("AW2_JIT_PLAINCALL").as_deref(), Ok("0"));
         assert_eq!(std::env::var("PORT_JIT_LSE2_TRAP").as_deref(), Ok("0"));
         assert_eq!(std::env::var("PORT_HEADLESS").as_deref(), Ok("1"));
         assert_eq!(std::env::var("AW2_HEADLESS").as_deref(), Ok("1"));
+
+        std::env::set_var("PORT_JIT_OPT", "4");
+        std::env::remove_var("PORT_AOT_OPT");
+        manifest.knobs.insert("PORT_AOT_OPT".into(), "0".into());
+        apply_startup_manifest_knobs(&mut args, Some(&manifest), None, false).unwrap();
+        assert_eq!(std::env::var("PORT_JIT_OPT").as_deref(), Ok("4"));
+        assert_eq!(std::env::var("PORT_AOT_OPT").as_deref(), Ok("0"));
 
         let _ = std::fs::remove_dir_all(&out_dir);
     }

@@ -48,7 +48,7 @@ Silicon hardware:
      cache invalidation.
 3. **Self-contained one-click `.app` bundles:**
    - `cargo opsdb -- steam-convert <game> --format app` outputs a working `.app` containing
-     `port-runner`, `dxil-metald`, `game.toml`, prewarmed `AotCache`, and required converter
+     `port-runner` with signed ARM64 guest code, `dxil-metald`, `game.toml`, and required converter
      dylibs (`libmetalirconverter.dylib`, optional `libdxilconv.dylib`) that boots without manual
      env-var wrangling.
 4. **Solid OS, input, and audio layer:**

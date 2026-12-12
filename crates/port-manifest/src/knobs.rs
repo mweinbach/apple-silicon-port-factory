@@ -1164,7 +1164,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "0",
         description: "Optimize register runs and bounded direct-jump regions during AOT translation.",
         affects_aot_key: true,
-        crates: &["x86-runtime"],
+        crates: &["port-loader", "x86-runtime"],
     },
     KnobSpec {
         name: "PORT_AOT_PCMAP",
@@ -1236,7 +1236,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "off",
         description: "Strict AOT fallback accounting: 'report' logs & counts runtime JIT compiles, interpreter steps, and software-FP fallbacks with module+RVA; 'fail' aborts (exit 87) on the first fallback.",
         affects_aot_key: false,
-        crates: &["x86-runtime"],
+        crates: &["port-factory", "x86-runtime"],
     },
     KnobSpec {
         name: "PORT_AOT_THREADS",
@@ -2532,7 +2532,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "auto",
         description: "Executable codegen policy: auto, jit, static-aot, or interp.",
         affects_aot_key: false,
-        crates: &["x86-runtime"],
+        crates: &["port-loader", "x86-runtime"],
     },
     KnobSpec {
         name: "PORT_EXE_GUEST_LOG",
@@ -3189,7 +3189,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "1",
         description: "Elide instruction-budget decrements on forward-only blocks.",
         affects_aot_key: true,
-        crates: &["x86-runtime"],
+        crates: &["port-loader", "x86-runtime"],
     },
     KnobSpec {
         name: "PORT_JIT_COV_DEPTH",
@@ -3225,7 +3225,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "1",
         description: "Use native IEEE-754 ARM64 FP NaN semantics without per-op x86 QNaN tiebreak.",
         affects_aot_key: true,
-        crates: &["x86-runtime"],
+        crates: &["port-loader", "x86-runtime"],
     },
     KnobSpec {
         name: "PORT_JIT_FLAGLAZY",
@@ -3342,7 +3342,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "0",
         description: "ARM64 backend bitmask. 1 atomics, 2 plain calls, 4 SIMD shuffles and indexed loads/stores, 8 indirect cache addressing.",
         affects_aot_key: true,
-        crates: &["x86-runtime"],
+        crates: &["port-loader", "x86-runtime"],
     },
     KnobSpec {
         name: "PORT_JIT_PLAINCALL",

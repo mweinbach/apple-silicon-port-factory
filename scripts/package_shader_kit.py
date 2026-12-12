@@ -19,6 +19,8 @@ TOOLS = {
     "vulkan-program", "vulkan-store", "native-coverage", "standalone-coverage",
     "vulkan-coverage", "portable_selection", "shader_inputs",
 }
+# The archive is a link input. It has no standalone executable signature.
+FULL_KIT = TOOLS | {"libport_loader.a"}
 # Offline Direct3D stages and links, shader batches and Vulkan programs.
 # Keep this separate from the full distribution accepted by steam-convert.
 COMPILERS = {
@@ -87,11 +89,11 @@ def inventory(text):
         match = re.fullmatch(r"([0-9a-f]{64})  (.+)", line)
         require(match, "invalid SHA256SUMS line")
         h, name = match.groups()
-        require(name in TOOLS or name in DRIVERS, f"unknown kit entry {name!r}")
+        require(name in FULL_KIT or name in DRIVERS, f"unknown kit entry {name!r}")
         require(name not in files, f"duplicate kit entry {name}")
         files[name] = h
-    require(set(files) in (TOOLS, TOOLS | DRIVERS),
-            "expected every tool and either both drivers with notices or neither")
+    require(set(files) in (FULL_KIT, FULL_KIT | DRIVERS),
+            "expected every tool, libport_loader.a and either both drivers with notices or neither")
     return files
 
 
