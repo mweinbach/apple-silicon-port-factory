@@ -1142,3 +1142,65 @@ fn near_unity_scales_preserve_rounding_binades_and_signed_results() {
         }
     }
 }
+
+#[test]
+fn packed_spans_stop_at_the_first_unaffordable_iteration() {
+    for wide in [false, true] {
+        for variant in 0..5 {
+            let bytes = loop_bytes(wide, |a| match variant {
+                0 => a.vpalignr(xmm11, xmm11, xmm11, 3).unwrap(),
+                1 => a.pshufd(xmm11, xmm11, 0x39).unwrap(),
+                2 => a.vpsubq(xmm11, xmm11, xmm12).unwrap(),
+                3 => {
+                    a.movdqa(xmm7, xmm3).unwrap();
+                    a.packuswb(xmm7, xmm4).unwrap();
+                    a.paddb(xmm11, xmm7).unwrap();
+                    a.movdqa(xmm7, xmm11).unwrap();
+                }
+                _ => {
+                    a.pmovmskb(r12d, xmm5).unwrap();
+                    a.sub(rsi, r12).unwrap();
+                }
+            });
+            let mut native = Native::new(&bytes);
+            vector_tests::with_upper_state(|mut cpu| {
+                for count in [0, 0x0123_4567_0000_1000, u64::MAX] {
+                    cpu.gpr[9] = count;
+                    for n in [1, 2, 3, 4, 5, 15, 16, 17, 511, 1031] {
+                        for offset in [-1, 0, 1] {
+                            native.check_partial(&cpu, n * native.ops.len() as i64 + offset);
+                        }
+                    }
+                }
+            });
+        }
+    }
+}
+
+#[test]
+fn packed_qword_scale_keeps_counts_above_u32() {
+    let bytes = loop_bytes(true, |a| a.psubq(xmm11, xmm12).unwrap());
+    let mut native = Native::new(&bytes);
+    let mut cpu = input();
+    let count = (1u64 << 32) + 37;
+    cpu.rip = native.ip;
+    cpu.gpr[9] = count;
+    cpu.xmm[11] = 0x1234_5678_aabb_ccdd_0000_0000_0000_0001;
+    cpu.xmm[12] = 0x0000_0000_0000_0003_0102_0304_0506_0709;
+    let lane = |shift: u32| {
+        let x = (cpu.xmm[11] >> shift) as u64;
+        let y = (cpu.xmm[12] >> shift) as u64;
+        u128::from(x.wrapping_sub(y.wrapping_mul(count)))
+    };
+    let expected = lane(0) | (lane(64) << 64);
+    let budget = count as i64 * native.ops.len() as i64;
+    let (_, used) = unsafe {
+        native
+            .cache
+            .run_code_for_verify(&mut cpu, &mut *native.blocks, None, native.code, budget)
+    };
+    assert_eq!(used, budget);
+    assert_eq!(cpu.gpr[9], 0);
+    assert_eq!(cpu.xmm[11], expected);
+    assert_eq!(cpu.rip, native.ip + bytes.len() as u64);
+}

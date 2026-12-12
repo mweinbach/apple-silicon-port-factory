@@ -24,6 +24,36 @@ impl Tr<'_> {
     pub(super) fn emit_recurrence(&mut self, plan: &Plan) {
         let (counter, wide) = plan.counter();
         let c = g(counter);
+        // Register reductions and periodic shuffles can account for
+        // any number of complete groups in constant native work.
+        match &plan.kind {
+            Kind::Packed(p) => {
+                let skip = self.reduction_span(wide, c);
+                self.packed_span(p.sum);
+                self.a.bind(skip);
+                return;
+            }
+            Kind::Shuffle(s) => {
+                if let Some(shift) = s.byte_rotation() {
+                    let skip = self.reduction_span(wide, c);
+                    if shift != 0 {
+                        // Each output selects (lane + count*shift) mod 16.
+                        // A variable EXT is a byte table lookup on NEON.
+                        self.mov_lit128(1, 0x0706_0504_0302_0100, 0x0f0e_0d0c_0b0a_0908);
+                        self.a.mov_imm(false, T0, shift.into());
+                        self.a.mul(false, T0, T2, T0);
+                        self.a.v_dup(0, 0, T0);
+                        self.a.neon_3same(false, 0, 16, 0, 0, 1);
+                        self.a.v_shl_i(8, 0, 0, 4);
+                        self.a.v_shr_i(true, 8, 0, 0, 4);
+                        self.a.v_tbl1(xh(s.dst), xh(s.dst), 0);
+                    }
+                    self.a.bind(skip);
+                    return;
+                }
+            }
+            _ => {}
+        }
         // The prologue already charged the ordinary iteration. Retain
         // exactly one or more trips for the original block on every path.
         // This also leaves the wraparound case (entry count zero) alone.
@@ -49,7 +79,7 @@ impl Tr<'_> {
                     self.a.v_tbl1(xh(s.dst), xh(s.dst), 0);
                 }
             }
-            Kind::Packed(ref p) => self.packed_window(p.sum),
+            Kind::Packed(_) => unreachable!(),
         };
         self.a.addsub_ri(wide, true, false, c, c, WINDOW, false);
         self.a.bind(limited);
@@ -59,9 +89,30 @@ impl Tr<'_> {
         self.a.bind(short);
     }
 
-    fn packed_window(&mut self, sum: Sum) {
-        const SHIFT: u32 = WINDOW.trailing_zeros();
-        const _: () = assert!(WINDOW.is_power_of_two());
+    /// T2 = the number of additional complete guest iterations. Leave at
+    /// least one ordinary iteration to publish flags, destinations and VEX
+    /// side effects. Reject zero before c - 1 can wrap. The three low bits
+    /// of XBUD carry register state and survive the exact multiple-of-8 debit.
+    fn reduction_span(&mut self, wide: bool, c: u32) -> usize {
+        let cost = self.budget_len as u64 * 8;
+        self.a.mov_imm(true, T0, cost);
+        self.a.addsub_rr(true, true, true, ZR, XBUD, T0, 0);
+        self.a.ccmp(wide, c, 1, true, 0, GE);
+        let skip = self.a.bcond(LS);
+        self.a.addsub_ri(wide, true, false, T2, c, 1, false);
+        if cost.is_power_of_two() {
+            self.a.lsr_i(true, T1, XBUD, cost.trailing_zeros());
+        } else {
+            self.a.udiv(true, T1, XBUD, T0);
+        }
+        self.a.addsub_rr(true, true, true, ZR, T2, T1, 0);
+        self.a.csel(true, T2, T2, T1, LS);
+        self.a.msub(true, XBUD, T2, T0, XBUD);
+        self.a.addsub_rr(wide, true, false, c, c, T2, 0);
+        skip
+    }
+
+    fn packed_span(&mut self, sum: Sum) {
         match sum {
             Sum::Lanes {
                 dst,
@@ -69,22 +120,21 @@ impl Tr<'_> {
                 size,
                 sub,
             } => {
-                // Multiply by the window length modulo each lane width.
-                // A whole period of byte additions has no net effect.
-                let bits = 8u32 << size;
-                if SHIFT < bits {
-                    self.a.v_shl_i(bits, 0, xh(src), SHIFT);
-                    self.a.neon_3same(sub, size.into(), 16, xh(dst), xh(dst), 0);
-                }
+                self.scale_sum_lanes(size.into(), 0, xh(src), T2);
+                self.a.neon_3same(sub, size.into(), 16, xh(dst), xh(dst), 0);
             }
             Sum::Mask {
                 dst,
                 src,
                 wide,
                 sub,
-            } => self
-                .a
-                .addsub_rr(wide, sub, false, g(dst), g(dst), g(src), SHIFT),
+            } => {
+                if sub {
+                    self.a.msub(wide, g(dst), g(src), T2, g(dst));
+                } else {
+                    self.a.madd(wide, g(dst), g(src), T2, g(dst));
+                }
+            }
         }
     }
 

@@ -224,7 +224,7 @@ impl Tr<'_> {
     /// Multiply modulo the output lane width. NEON integer MUL has
     /// byte, halfword and word forms. Use the general registers for
     /// qwords. A narrowing result may be scaled in place.
-    fn scale_sum_lanes(&mut self, size: u32, dst: u32, src: u32, count: u32) {
+    pub(super) fn scale_sum_lanes(&mut self, size: u32, dst: u32, src: u32, count: u32) {
         if size == 3 {
             for i in 0..2 {
                 self.a.v_umov_d(T3, src, i);

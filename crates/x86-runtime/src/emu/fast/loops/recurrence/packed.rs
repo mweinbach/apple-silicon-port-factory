@@ -56,6 +56,13 @@ impl Shuffle {
         sk::psubb(labels, u128::MAX / 255)
     }
 
+    /// A byte rotation can be composed for a runtime trip count with
+    /// one lookup. Checking the whole map excludes duplicates and zeros.
+    pub(in crate::emu) fn byte_rotation(self) -> Option<u32> {
+        let bytes = u32::from((self.labels as u8).checked_sub(1)?);
+        (Self::ID.rotate_right(8 * bytes) == self.labels).then_some(bytes)
+    }
+
     pub(in crate::emu) fn folded_indices(self, mut trips: u32) -> Option<u128> {
         let mut out = Self::ID;
         let mut power = self.labels;
