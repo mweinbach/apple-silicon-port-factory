@@ -258,6 +258,7 @@ pub fn start_timeout_watchdog() {
                         // Flush any runtime-discovered AOT miss profiles and callback roots
                         // (both strictly use `try_lock`, so they can never deadlock here).
                         x86_runtime::emu::aot_profile_dump();
+                        #[cfg(target_arch = "aarch64")]
                         x86_runtime::emu::flush_runtime_callbacks();
                         // Terminate immediately via `_exit` so a deadlocked guest mutex
                         // cannot block the timeout watchdog.
