@@ -29,6 +29,7 @@ mod sample_join;
 mod sample_run;
 mod shared_vectors;
 mod shared_zero;
+mod structured_words;
 mod storage;
 mod subgroup_captures;
 mod tessellation;

@@ -24,6 +24,7 @@ mod sample_join;
 mod sample_run;
 mod shared_vectors;
 mod shared_zero;
+mod structured_words;
 mod sampler_lod;
 mod selections;
 mod texture1d;
@@ -372,9 +373,17 @@ fn inspect_and_compare_baseline() {
     )
     .unwrap();
     assert!(only.optimizations.iter().all(|c| c.pass == "narrow_reads"));
+    // The structured SRV has two live words. Each inlined load must
+    // replace exactly one guarded helper call with its own bounds check.
+    let inlined = if Passes::default().structured_words {
+        2
+    } else {
+        0
+    };
+    assert_eq!(t.msl.matches(" < (uint(size) >> 2)").count(), inlined);
     assert_eq!(
         only.msl.matches("pf_load(").count(),
-        t.msl.matches("pf_load(").count()
+        t.msl.matches("pf_load(").count() + inlined
     );
 }
 

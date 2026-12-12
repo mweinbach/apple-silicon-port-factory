@@ -18,6 +18,7 @@ mod null_regions;
 mod record_reads;
 mod sample_join;
 mod sample_run;
+mod structured_words;
 pub(super) use constant_rows::ConstantRows;
 pub(super) use constant_srv::ConstantSrvs;
 pub(super) use entry_words::EntryWords;
@@ -26,6 +27,7 @@ pub(super) use null_regions::NullRegions;
 pub(super) use record_reads::RecordReads;
 pub(super) use sample_join::SampleJoins;
 pub(super) use sample_run::SampleRuns;
+pub(super) use structured_words::StructuredWords;
 
 pub(super) fn plan_fragment_tail(
     ir: &Shader,
@@ -1022,7 +1024,13 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
                 .result
                 .filter(|_| !prepared)
                 .and_then(|id| plan.constant_srvs.bounds(id));
-            if let Some(bounds) = bounds {
+            let words = i.result.and_then(|id| plan.structured_words.get(&id));
+            if let Some(words) = words {
+                if prefix != "pf" || prepared || row.is_some() || bounds.is_some() {
+                    return Err(invalid("conflicting buffer load plans for structured SRV"));
+                }
+                words.base(s, &v(1)?);
+            } else if let Some(bounds) = bounds {
                 bounds.base(s, &v(1)?)?;
             } else if row.is_none() {
                 let base = buffer_offset(ir, i, r.kind)?;
@@ -1048,6 +1056,8 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
                             format!("p[(base >> 2) + {j}ul]")
                         } else if let Some(bounds) = bounds {
                             bounds.load(j)?
+                        } else if let Some(words) = words {
+                            words.load(j)
                         } else {
                             format!("{prefix}_load(p, size, base + {}ul)", j * 4)
                         };

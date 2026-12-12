@@ -633,6 +633,8 @@ pub(super) struct Plan {
     /// Ordinary buffer lanes to issue. Root SRVs and UAVs have no bound,
     /// so a legacy load must never invent reads of unused adjacent words.
     pub load_lanes: BTreeMap<usize, u32>,
+    /// Fixed field layouts for checked word indexing of compute SRV tables.
+    pub structured_words: BTreeMap<super::ir::Id, super::emit::StructuredWords>,
     /// Only the compute emitter uses this proof. Binding and hazard facts stay intact.
     pub terminal_texture_writes: std::collections::BTreeSet<super::ir::Location>,
     /// A single explicit level-zero result eligible for a live descriptor check.
@@ -727,6 +729,7 @@ impl Plan {
             access: vec![],
             handles: BTreeMap::new(),
             selections: arrays::Selections::new(rs),
+            structured_words: BTreeMap::new(),
             load_lanes: BTreeMap::new(),
             terminal_texture_writes: Default::default(),
             direct_zero_lod: None,

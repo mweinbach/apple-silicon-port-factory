@@ -515,6 +515,9 @@ fn plan_emission(
 ) {
     if stage == ShaderStage::Compute {
         compute_guards(ir, plan);
+        if passes.structured_words {
+            plan.structured_words = emit::StructuredWords::derive(ir, plan, optimizations);
+        }
         if passes.shared_vectors {
             plan.memory.plan_vectors(ir, optimizations);
         }

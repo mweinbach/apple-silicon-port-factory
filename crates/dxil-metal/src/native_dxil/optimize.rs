@@ -221,6 +221,8 @@ pub struct Passes {
     /// Schedule two matching conditional mip neighborhoods within a closed null region.
     pub mip_pairs: bool,
     pub common_expressions: bool,
+    /// Use bounded word indices for fixed fields of structured compute SRVs.
+    pub structured_words: bool,
     /// Coalesce adjacent 32-bit words of a fully covered shared allocation.
     pub shared_vectors: bool,
     pub dead_values: bool,
@@ -356,6 +358,7 @@ impl Passes {
         null_regions: false,
         mip_pairs: false,
         common_expressions: false,
+        structured_words: false,
         shared_vectors: false,
         dead_values: false,
         narrow_reads: false,
@@ -479,6 +482,7 @@ impl Default for Passes {
             null_regions: cfg!(feature = "experimental-null-regions"),
             mip_pairs: cfg!(feature = "experimental-mip-pairs"),
             common_expressions: true,
+            structured_words: cfg!(feature = "experimental-structured-words"),
             shared_vectors: cfg!(feature = "experimental-shared-vectors"),
             dead_values: true,
             narrow_reads: true,

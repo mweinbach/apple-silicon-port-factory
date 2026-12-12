@@ -1,0 +1,168 @@
+//! Bounds in whole words for ordinary compute loads from structured SRV tables.
+//! Each lane still has its own check, including in a partial final record.
+use super::{Binding, Kind, Plan, ResourceAccess};
+use crate::native_dxil::{ir::*, memory, Optimization};
+use crate::DescriptorRangeType;
+use std::{collections::BTreeMap, fmt::Write};
+
+#[derive(Clone, Copy)]
+pub(in crate::native_dxil) struct StructuredWords {
+    stride: u32,
+    field: u32,
+}
+
+fn eligible(plan: &Plan, r: &ResourceAccess) -> bool {
+    r.class == DescriptorRangeType::Srv
+        && matches!(r.binding, Binding::Table { offset, .. } if offset % 4 == 0)
+        && r.index_value.is_none()
+        && r.count == Some(1)
+        && r.read
+        && !r.write
+        && !r.counter
+        && !r.atomic
+        && !r.globally_coherent
+        && !r.raster_ordered
+        && !r.guarded_index()
+        && r.inactive.is_none()
+        && !memory::atomic::may_alias(&plan.access, r)
+}
+
+impl StructuredWords {
+    fn layout(stride: u32, field: u32, mask: u32) -> Option<Self> {
+        if !(4..=2048).contains(&stride)
+            || stride % 4 != 0
+            || field % 4 != 0
+            || !(1..=15).contains(&mask)
+            || field.checked_add((mask.ilog2() + 1) * 4)? > stride
+        {
+            return None;
+        }
+        Some(Self {
+            stride: stride / 4,
+            field: field / 4,
+        })
+    }
+
+    pub(in crate::native_dxil) fn derive(
+        ir: &Shader,
+        plan: &Plan,
+        changes: &mut Vec<Optimization>,
+    ) -> BTreeMap<Id, Self> {
+        let mut sites = BTreeMap::new();
+        if ir.disable_optimizations {
+            return sites;
+        }
+        for i in ir.blocks.iter().flat_map(|block| &block.code) {
+            let (
+                Op::Dx {
+                    opcode: 68 | 139, ..
+                },
+                Some(id),
+            ) = (&i.op, i.result)
+            else {
+                continue;
+            };
+            let r = &plan.access[plan.handles[&i.args[0]]];
+            let Kind::Structured { stride } = r.kind else {
+                continue;
+            };
+            let (Some(&mask), Ok(field)) = (plan.load_lanes.get(&id), ir.uint(i.args[2])) else {
+                continue;
+            };
+            let Some(words) = Self::layout(stride, field, mask) else {
+                continue;
+            };
+            if !eligible(plan, r) {
+                continue;
+            }
+            sites.insert(id, words);
+            changes.push(Optimization::inst(
+                "structured_words",
+                i,
+                "check each aligned word against the table byte limit without widening the index",
+            ));
+        }
+        sites
+    }
+
+    // Table byte counts fit in 32 bits, so a complete word must have
+    // index < 2^30. Cap the record index at the first impossible record
+    // before multiplying. Its final lane is below 2^30 + 2 * 512 words.
+    // Thus even UINT_MAX cannot wrap to a valid address.
+    fn cap(self) -> u32 {
+        (1u32 << 30).div_ceil(self.stride)
+    }
+
+    pub(super) fn base(self, s: &mut String, index: &str) {
+        writeln!(
+            s,
+            "    uint pf_base = min({index}, {}u) * {}u + {}u;",
+            self.cap(),
+            self.stride,
+            self.field
+        )
+        .unwrap();
+    }
+
+    pub(super) fn load(self, lane: u32) -> String {
+        // Count full words only. Form the actual pointer only in the
+        // successful arm of the conditional, just like pf_load.
+        let word = format!("(pf_base + {lane}u)");
+        format!("(((p != nullptr) & ({word} < (uint(size) >> 2))) ? p[{word}] : 0u)")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_complete_aligned_fields_fit() {
+        for args in [
+            (0, 0, 1),
+            (6, 0, 1),
+            (2052, 0, 1),
+            (8, 2, 1),
+            (8, 0, 0),
+            (8, 0, 16),
+            (8, 0, 5),
+            (8, 8, 1),
+            (16, u32::MAX - 3, 1),
+            (16, 4, 9),
+        ] {
+            assert!(StructuredWords::layout(args.0, args.1, args.2).is_none());
+        }
+        assert!(StructuredWords::layout(20, 4, 9).is_some());
+    }
+
+    #[test]
+    fn compare_word_bounds_with_full_width_byte_addresses() {
+        for stride in (4..=2048u32).step_by(4) {
+            for field in [0, stride - 4] {
+                let lanes = ((stride - field) / 4).min(4);
+                let words = StructuredWords::layout(stride, field, (1 << lanes) - 1).unwrap();
+                let cap = words.cap();
+                for index in [0, 1, cap - 1, cap, cap + 1, u32::MAX / stride + 1, u32::MAX] {
+                    for lane in 0..lanes {
+                        let word = index
+                            .min(cap)
+                            .checked_mul(words.stride)
+                            .unwrap()
+                            .checked_add(words.field + lane)
+                            .unwrap();
+                        let byte =
+                            u64::from(index) * u64::from(stride) + u64::from(field + lane * 4);
+                        let edge = byte.min(u64::from(u32::MAX - 4)) as u32;
+                        for size in [0, 3, 4, edge, edge + 3, edge + 4, u32::MAX] {
+                            let valid = byte + 4 <= u64::from(size);
+                            assert_eq!(word < size >> 2, valid);
+                            if valid {
+                                assert_eq!(u64::from(word) * 4, byte);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
