@@ -1,0 +1,52 @@
+# Checking hardware volume filtering against the compiler
+
+Run this on a Mac with the Metal 4 toolchain and a physical GPU that supports
+[32-bit float filtering](https://developer.apple.com/documentation/metal/mtldevice/supports32bitfloatfiltering).
+Choose a new directory for the results.
+
+```sh
+bash tools/shader-promotion/volume-filter/run.sh out/volume-filter
+```
+
+The test compares three ways to filter the same 32 × 32 × 32 volume.
+
+* The compiler's [spatial helper](../../../crates/dxil-metal/src/native_dxil/texture/volume_weights.metal)
+  reads the packed texture at integer texel coordinates.
+* The GPU samples that RG11B10Float texture with linear filtering.
+* The GPU samples an RGBA32Float texture containing the exact same channel
+  values after expansion. Alpha is one in both views.
+
+The CPU decodes each finite packed component and accumulates all eight
+weighted contributions in integer arithmetic. It rounds the complete sum
+to nearest binary32, with ties to even. The weights total `2^24`.
+Every requested coordinate is exactly representable, at least half a texel
+inside the image and on a 1/256 texel grid. A single mip removes any
+ambiguity about level selection.
+
+The four distributions use one exponent, a narrow exponent range, the full
+finite range and sparse extremes. For each distribution, `axes=0` tests
+texel centers. Values 1 through 3 give the number of coordinates allowed
+a fractional displacement. A displacement can still be zero. Each row
+compares 16,384 positions and 49,152 RGB components. The program checks
+alpha, point reads, input echoes, canaries and command completion separately.
+
+## Reading the output
+
+`packed` and `expanded` count components differing from the integer reference.
+`between` counts differences between the hardware paths. `maxPacked` and
+`maxWide` report the largest bit distance for the nonnegative results.
+`narrowed` measures a deliberately rounded binary16 control. The first
+examples include the deterministic case number and raw binary32 words.
+
+A successful run requires exact software results, exact centers and a
+sensitive negative control. The script compares complete output with and
+without Metal validation. It also builds the Metal source for iOS and the
+simulator. Only the macOS binary runs here. The script records the
+hardware differences even when software passes. Any difference rules
+out an unconditional replacement under the compiler's bitwise comparison.
+
+On an M3 Ultra, the single-exponent three-axis row differed on 49,135
+packed components and 44,950 expanded components. The expanded image
+matched every single-exponent one- and two-axis result in this run.
+These are observations for the test inputs. They cannot establish a
+general filtering guarantee or identify the cause of a game mismatch.
