@@ -8,6 +8,7 @@ import io
 import os
 from pathlib import Path
 import re
+import struct
 import subprocess
 import tarfile
 import tempfile
@@ -151,13 +152,61 @@ def executable(name):
     return (name.startswith("bin/") and name[4:] in TOOLS) or name.endswith((".dylib", ".sh", ".py"))
 
 
+def check_host_objects(stream):
+    """Check each member before asking nm for native symbols only."""
+    # With --no-llvm-bc, nm silently skips standalone bitcode members.
+    # Allow embedded IR inside native objects, but never a second link
+    # input whose definitions would be invisible to the symbol check.
+    limit = os.fstat(stream.fileno()).st_size
+    require(stream.read(8) == b"!<arch>\n", "expected a static port-loader archive")
+    objects = 0
+    first = True
+    has_names = False
+    while stream.tell() < limit:
+        header = stream.read(60)
+        size = header[48:58].rstrip(b" ")
+        require(len(header) == 60 and header[58:] == b"\x60\n" and size.isdigit(),
+                "invalid static archive member header")
+        size = int(size)
+        end = stream.tell() + size
+        following = end + (size & 1)
+        require(following <= limit, "truncated static archive member")
+        name = header[:16].rstrip(b" ")
+        if name.startswith(b"#1/"):
+            # BSD extended names include padding in the length. Only
+            # the short archive index names are needed for classification.
+            require(name[3:].isdigit() and 0 < int(name[3:]) <= size,
+                    "invalid static archive member name")
+            length = int(name[3:])
+            start = stream.tell() + length
+            name = stream.read(length).rstrip(b"\0") if length <= 32 else None
+            stream.seek(start)
+        index = first and name in {b"__.SYMDEF", b"__.SYMDEF SORTED", b"__.SYMDEF_64",
+                                    b"__.SYMDEF_64 SORTED", b"/", b"/SYM64/"}
+        first = False
+        if not objects and not has_names and name == b"//":
+            has_names = True
+        elif not index:
+            require(end - stream.tell() >= 32, "short Mach-O archive member")
+            magic, cpu, _, kind = struct.unpack("<4I", stream.read(16))
+            # mach_header_64, CPU_TYPE_ARM64, MH_OBJECT.
+            require((magic, cpu, kind) == (0xFEEDFACF, 0x0100000C, 1),
+                    "expected a native arm64 object in the static archive")
+            objects += 1
+        stream.seek(following)
+    require(objects, "expected a nonempty static port-loader archive")
+
+
 def check_static_host(file):
     # A previous host can carry the right shader identity and still lack
     # the macOS app entry point. Check the link input before compression.
     with file.open("rb") as stream:
-        require(stream.read(8) == b"!<arch>\n", "expected a static port-loader archive")
+        check_host_objects(stream)
     subprocess.run(["/usr/bin/lipo", file, "-verify_arch", "arm64"], check=True)
-    command = ["/usr/bin/nm", "-arch", "arm64", "-gU", "-B", file]
+    # Inspect the Mach-O symbols available to the native linker. Rust objects
+    # may also embed optional LLVM bitcode produced by a newer LLVM than
+    # the one in Xcode. That copy can even name different functions.
+    command = ["/usr/bin/nm", "--no-llvm-bc", "-arch", "arm64", "-gU", "-B", file]
     with subprocess.Popen(command, stdout=subprocess.PIPE) as symbols:
         # A release archive can contain hundreds of thousands of symbols.
         # Consume all output and check nm's status even after the first hit.

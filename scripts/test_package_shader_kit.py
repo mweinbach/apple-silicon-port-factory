@@ -3,6 +3,7 @@
 import gzip
 import hashlib
 import os
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -11,6 +12,15 @@ import unittest
 from unittest.mock import patch
 
 import package_shader_kit as kit
+
+
+def ar_member(name, payload):
+    header = f"{name:<16}{0:<12}{0:<6}{0:<6}{0:<8}{len(payload):<10}\x60\n".encode()
+    return header + payload + (b"\n" if len(payload) % 2 else b"")
+
+
+def host_object():
+    return struct.pack("<8I", 0xFEEDFACF, 0x0100000C, 0, 1, 0, 0, 0, 0)
 
 
 def manifest(names):
@@ -40,6 +50,30 @@ class ShaderKitPackage(unittest.TestCase):
         self.assertFalse(kit.executable("bin/libport_loader.a"))
         self.assertNotIn("libport_loader.a", kit.COMPILERS)
 
+    def test_native_symbol_scan_rejects_skipped_and_truncated_members(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            host = Path(scratch) / "libport_loader.a"
+            prefix = b"!<arch>\n" + ar_member("#1/12", b"__.SYMDEF\0\0\0" + bytes(8))
+            obj = host_object()
+            native = prefix + ar_member("#1/6", b"host.o" + obj)
+            host.write_bytes(native)
+            with host.open("rb") as stream:
+                kit.check_host_objects(stream)
+            for invalid in (
+                prefix,
+                native[:-1],
+                native + b"bad header",
+                native + ar_member("#1/50", obj),
+                native + ar_member("short.o", obj[:16]),
+                native + ar_member("x86.o", obj[:4] + struct.pack("<I", 0x01000007) + obj[8:]),
+                native + ar_member("exe", obj[:12] + struct.pack("<I", 2) + obj[16:]),
+                native + ar_member("ir.bc", b"BC\xc0\xde" + bytes(28)),
+                native + ar_member("__.SYMDEF", b"BC\xc0\xde" + bytes(28)),
+            ):
+                with self.subTest(tail=invalid[-40:]), self.assertRaises(ValueError):
+                    host.write_bytes(invalid)
+                    kit.check_static_host(host)
+
     def test_static_archive_must_export_the_mac_entry_point(self):
         with tempfile.TemporaryDirectory() as scratch:
             host = Path(scratch) / "libport_loader.a"
@@ -48,7 +82,7 @@ class ShaderKitPackage(unittest.TestCase):
             kit.check_binaries({"bin/libport_loader.a": host}, compiler_only=True)
             with self.assertRaisesRegex(ValueError, "static port-loader archive"):
                 kit.check_binaries({"bin/libport_loader.a": host})
-            host.write_bytes(b"!<arch>\n")
+            host.write_bytes(b"!<arch>\n" + ar_member("host.o", host_object()))
             entry = b"0000000000000134 T _port_static_runner_main\n"
 
             def check(lines, status=0):
@@ -60,7 +94,7 @@ class ShaderKitPackage(unittest.TestCase):
                     kit.check_binaries({"bin/libport_loader.a": host})
                     lipo.assert_called_once_with(["/usr/bin/lipo", host, "-verify_arch", "arm64"],
                                                  check=True)
-                    nm.assert_called_once_with(["/usr/bin/nm", "-arch", "arm64", "-gU", "-B", host],
+                    nm.assert_called_once_with(["/usr/bin/nm", "--no-llvm-bc", "-arch", "arm64", "-gU", "-B", host],
                                                stdout=subprocess.PIPE)
 
             check([b"lib(other.o):\n", b"0000000000000000 T _another_function\n", entry])
@@ -89,6 +123,36 @@ class ShaderKitPackage(unittest.TestCase):
                 else:
                     with self.assertRaisesRegex(ValueError, "arm64 definition"):
                         kit.check_static_host(archive)
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires the macOS link tools")
+    def test_mac_entry_is_defined_in_the_native_symbol_table(self):
+        # Give each object a valid but deliberately unrelated embedded
+        # module. Only the definition that the arm64 linker can see counts.
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            entry = "port_static_runner_main"
+            other = "another_entry"
+            for native, embedded in ((entry, other), (other, entry)):
+                with self.subTest(native=native):
+                    source = f"int {embedded}(void) {{ return 0; }}\n"
+                    subprocess.run(
+                        ["/usr/bin/clang", "-arch", "arm64", "-x", "c", "-emit-llvm",
+                         "-c", "-", "-o", "info.bc"],
+                        input=source, text=True, cwd=root, check=True)
+                    asm = (f".text\n.globl _{native}\n_{native}:\n    ret\n"
+                           '.section __LLVM,__bitcode,regular\n.incbin "info.bc"\n')
+                    obj = root / f"{native}.o"
+                    archive = root / f"{native}.a"
+                    subprocess.run(
+                        ["/usr/bin/clang", "-arch", "arm64", "-c", "-x", "assembler",
+                         "-", "-o", obj],
+                        input=asm, text=True, cwd=root, check=True)
+                    subprocess.run(["/usr/bin/ar", "-rcs", archive, obj], check=True)
+                    if native == entry:
+                        kit.check_static_host(archive)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "arm64 definition"):
+                            kit.check_static_host(archive)
 
     def test_symbolic_links_are_refused_in_each_component(self):
         with tempfile.TemporaryDirectory() as d:
