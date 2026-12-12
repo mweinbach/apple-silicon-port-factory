@@ -120,6 +120,39 @@ of the original clamp, its numeric forms and a deliberately reversed order
 over all binary32 encodings on one GPU. Keep these results separate from
 the linked-shader and launch comparisons.
 
+## Diagnose a packed append buffer
+
+Use [append_streams.py](append_streams.py) offline when independent shader
+inspection establishes one contiguous reservation per nonempty wave, one
+possible record per coordinate and increasing row-major lane order within
+each disjoint wave tile. Establish the lane mapping on the target device.
+The tool cannot infer that mapping or whether a later pass observes the order.
+
+Supply three pairs of raw little-endian buffers. Each pair contains one
+32-bit word count and the complete fixed-capacity array of 32-bit records.
+Each record packs X into the low bits, then Y, then the payload. For example,
+the following invocation uses 13 bits per coordinate and six payload bits.
+
+```sh
+python3 tools/shader-promotion/append_streams.py \
+  --grid 1424 800 --extent 1418 798 --wave 8 4 --bits 13 13 \
+  --before "$STUDY/in.count" "$STUDY/in.words" \
+  --reference "$STUDY/ref.count" "$STUDY/ref.words" \
+  --candidate "$STUDY/out.count" "$STUDY/out.words"
+```
+
+The grid includes padding. The extent identifies the logical rectangle at
+the origin. The tool retains padded lanes and zero payloads, verifies the
+seeded prefix and unused tail against the initial bytes, and checks every
+appended record for invalid coordinates, split waves and lane order. It
+compares the full buffers and separately reports missing coordinates and
+changed payloads. The first coordinate in each category follows image order.
+
+Exit 0 requires a valid byte match, 1 indicates a byte difference and 2
+indicates invalid input. A permutation of intact intervals still exits 1.
+Keep all original bytes and check every other resource independently. This
+diagnostic cannot approve a trial or override a failed comparison.
+
 ## Inspect static branch counts
 
 Use `branch_sites.py` to find repeated work before scheduling a timing run.
