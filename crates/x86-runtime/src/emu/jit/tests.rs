@@ -3,6 +3,7 @@
 mod bit_permute;
 mod call_cache;
 mod opcode_encodings;
+mod ordered;
 mod ordinary;
 mod shuffle;
 mod x87_tests;

@@ -1564,26 +1564,24 @@ impl Tr<'_> {
         }
     }
 
-    /// A full-width constant write fixes the low address bits. A later write
-    /// (even to SIL/DIL or by an implicit operand) invalidates that proof.
-    fn rep_pointer_aligned(&self, k: usize, reg: u8, step: u32) -> bool {
+    /// Use only the last full-register definition in this block. Even an
+    /// implicit or byte write invalidates an earlier constant.
+    fn rep_constant(&self, k: usize, reg: u8) -> Option<u64> {
         if !self.has_wr {
-            return false;
+            return None;
         }
-        let Some(i) = self.wr[..k].iter().rposition(|&w| w & (1u16 << reg) != 0) else {
-            return false;
-        };
+        let i = self.wr[..k].iter().rposition(|&w| w & (1u16 << reg) != 0)?;
         let op = &self.ops[i];
         if op.r0 != reg || !matches!(op.w, 32 | 64) {
-            return false;
+            return None;
         }
-        let addr = match op.kind {
+        let value = match op.kind {
             fast::K_MOV_RI => op.imm,
             // The decoder has already resolved RIP-relative displacements.
             fast::K_LEA if op.base == fast::RNONE && op.index == fast::RNONE => op.disp as u64,
-            _ => return false,
+            _ => return None,
         };
-        addr & u64::from(step - 1) == 0
+        Some(if op.w == 32 { value as u32 as u64 } else { value })
     }
 
     pub(super) fn emit_string_op(&mut self, k: usize, op: &FastOp) {
@@ -1602,21 +1600,25 @@ impl Tr<'_> {
         self.a.addsub_rr(true, true, false, T4, ZR, T4, 0);
         self.a.bind(df_clear);
 
-        let skip_rep = if rep_mode != 0 {
-            Some(self.a.cbz(true, g(1)))
+        let aligned_rep = rep_mode != 0 && op_k <= 1 && wb > 8
+            && hw_range_enabled() && !lse2_trap_enabled() && self.memcpy_tso(k);
+        // Spend at most 16 elements of code space on a short constant REP
+        // in optimized AOT. The live compiler keeps its compact loop.
+        let fixed = if aligned_rep && self.aot && aot_opt_enabled() {
+            self.rep_constant(k, 1).filter(|n| (1..=16).contains(n))
         } else {
             None
         };
+        let skip_rep = (rep_mode != 0 && fixed.is_none()).then(|| self.a.cbz(true, g(1)));
         // Signed AOT cannot patch a faulting acquire/release instruction. MOVS and
         // STOS step by exactly one element in either direction, so natural alignment
         // holds for the entire run if it holds on entry. Keep the existing checked
         // loop for any skew and for hosts that need software address-range checks.
         let mut aligned_done = None;
-        if let Some(zero) = skip_rep.filter(|_| {
-            op_k <= 1 && wb > 8 && hw_range_enabled() && !lse2_trap_enabled() && self.memcpy_tso(k)
-        }) {
-            let check_src = op_k == 0 && !self.rep_pointer_aligned(k, 6, step_bytes);
-            let check_dst = !self.rep_pointer_aligned(k, 7, step_bytes);
+        if aligned_rep {
+            let aligned = |reg| self.rep_constant(k, reg).is_some_and(|v| v & u64::from(step_bytes - 1) == 0);
+            let check_src = op_k == 0 && !aligned(6);
+            let check_dst = !aligned(7);
             let unchecked = match (check_src, check_dst) {
                 (true, true) => {
                     self.a.logic_rr(true, 1, T5, g(6), g(7), 0, 0); // RSI | RDI
@@ -1633,25 +1635,34 @@ impl Tr<'_> {
             });
             let top = self.a.pos;
             // Preserve one ordered guest access at a time, including overlapping
-            // copies. Commit indices and count only after the store succeeds.
-            if op_k == 0 {
-                self.a.ldapr(wb, T0, g(6));
-                self.a.stlr(wb, T0, g(7));
-                self.a.addsub_rr(true, false, false, g(6), g(6), T4, 0);
-            } else {
-                self.a.stlr(wb, g(0), g(7));
+            // copies. Commit indices and count only after each store succeeds,
+            // so a subsequent fault sees exactly the completed prefix.
+            for left in (0..fixed.unwrap_or(1)).rev() {
+                if op_k == 0 {
+                    self.a.ldapr(wb, T0, g(6));
+                    self.a.stlr(wb, T0, g(7));
+                    self.a.addsub_rr(true, false, false, g(6), g(6), T4, 0);
+                } else {
+                    self.a.stlr(wb, g(0), g(7));
+                }
+                self.a.addsub_rr(true, false, false, g(7), g(7), T4, 0);
+                if fixed.is_some() {
+                    self.a.movz(false, g(1), left as u32, 0);
+                } else {
+                    self.a.addsub_ri(true, true, false, g(1), g(1), 1, false);
+                    let more = self.a.cbnz(true, g(1));
+                    self.a.patch(more, top);
+                }
             }
-            self.a.addsub_rr(true, false, false, g(7), g(7), T4, 0);
-            self.a.addsub_ri(true, true, false, g(1), g(1), 1, false);
-            let more = self.a.cbnz(true, g(1));
-            self.a.patch(more, top);
             if let Some(check) = skewed {
                 aligned_done = Some(self.a.b());
                 self.a.bind(check);
             } else {
                 // Both pointers are provably aligned. No second loop is needed.
                 self.set_lb(1, 64);
-                self.a.bind(zero);
+                if let Some(zero) = skip_rep {
+                    self.a.bind(zero);
+                }
                 return;
             }
         }
