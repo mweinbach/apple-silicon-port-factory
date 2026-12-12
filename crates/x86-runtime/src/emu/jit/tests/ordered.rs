@@ -139,3 +139,65 @@ fn fixed_rep_preserves_progress_overlap_and_live_flags() {
         }
     }
 }
+
+#[test]
+fn xchg_fences_split_stores_and_returns_the_old_value() {
+    let _reset = signed_policy();
+    let mut cache = JitCache::new();
+    let mut blocks = Box::new(BlockCache::new());
+    let mut data = [0u8; 64];
+    let base = data.as_mut_ptr() as u64;
+    for width in [1usize, 2, 4, 8] {
+        let mut a = CodeAssembler::new(64).unwrap();
+        match width {
+            1 => a.xchg(byte_ptr(rcx), dl),
+            2 => a.xchg(word_ptr(rcx), dx),
+            4 => a.xchg(dword_ptr(rcx), edx),
+            8 => a.xchg(qword_ptr(rcx), rdx),
+            _ => unreachable!(),
+        }
+        .unwrap();
+        let ip = program(a);
+        // SAFETY: The guest code and its exit remain in the test arena.
+        let jit = unsafe { cache.compile_single_for_verify(ip, &mut *blocks) }.unwrap();
+        let batch = unsafe { aot::VerifyAotBatch::build(&[ip], 1) }.unwrap();
+        let (enter, aot) = batch.block_entry(ip).unwrap();
+        const DMB_ISH: u32 = 0xd503_3bbf;
+        let hot = batch.hot_words(ip);
+        let swap = hot
+            .iter()
+            .copied()
+            .find(|w| w & 0x3fe0_fc00 == 0x38e0_8000)
+            .expect("SWPAL");
+        assert_ne!(swap & 31, 31, "writing ZR suppresses acquire");
+        assert_eq!(swap >> 30, width.trailing_zeros());
+        assert!(!hot.contains(&DMB_ISH));
+        assert_eq!(batch.cold_words(ip).contains(&DMB_ISH), width > 1);
+        for offset in 0..16 {
+            let start = (base.next_multiple_of(16) - base) as usize + offset;
+            let old = 0xbed0_a842_73ef_9abc_u64;
+            let new = 0x3127_5293_e410_da62_u64;
+            let mut want = [0x37; 64];
+            want[start..start + width].copy_from_slice(&new.to_le_bytes()[..width]);
+            for (stub, code) in [(None, jit), (Some(enter), aot)] {
+                data.fill(0x37);
+                data[start..start + width].copy_from_slice(&old.to_le_bytes()[..width]);
+                let mut cpu = Cpu::new_zeroed();
+                cpu.rip = ip;
+                cpu.gpr[1] = base + start as u64;
+                cpu.gpr[2] = new;
+                cpu.set_rflags(if offset % 2 == 0 { 0xec7 } else { 0x202 });
+                let flags = cpu.rflags();
+                let mut regs = cpu.gpr;
+                let mask = u64::MAX >> (64 - width * 8);
+                regs[2] = (old & mask) | if width < 4 { new & !mask } else { 0 };
+                // SAFETY: This entire possibly unaligned operand is in data.
+                unsafe { cache.run_code_for_verify(&mut cpu, &mut *blocks, stub, code, 16) };
+                assert_eq!(cpu.rip, ip + 256);
+                assert_eq!(cpu.gpr, regs);
+                assert_eq!(cpu.rflags(), flags);
+                assert_eq!(data, want);
+            }
+        }
+    }
+}

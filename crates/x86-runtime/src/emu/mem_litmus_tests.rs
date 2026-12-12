@@ -489,19 +489,36 @@ fn litmus_sb_mfence_and_xchg_interp_jit_aot() {
     a.ret().unwrap();
     code.put(0x200, &a.assemble(sb_xchg).unwrap());
 
-    // Cover [0x100, 0x300) with empty VolatileAccessTable so plain stores/loads elide TSO
+    // Isolate the full-fence property from the atomic store itself.
+    // The two participants exchange with separate, otherwise private words.
+    let sb_private = base + 0x300;
+    let mut a = CodeAssembler::new(64).unwrap();
+    a.mov(dword_ptr(rcx), 1).unwrap();
+    a.mov(eax, 1).unwrap();
+    a.xchg(dword_ptr(r8), eax).unwrap();
+    a.mov(eax, dword_ptr(rdx)).unwrap();
+    a.ret().unwrap();
+    code.put(0x300, &a.assemble(sb_private).unwrap());
+
+    // Cover [0x100, 0x400) with empty VolatileAccessTable so plain stores/loads elide TSO
     // while `mfence` and `xchg` MUST still enforce full Store-Buffering ordering!
     let _vol = VolMetaGuard::enable(base);
-    aot::test_register_volatile_meta(base, code.len() as u64, &[(0x100, 0x300)], &[]);
+    aot::test_register_volatile_meta(base, code.len() as u64, &[(0x100, 0x400)], &[]);
 
     let shared = SharedPair::new();
     let x_ptr = shared.a.as_ptr() as u64;
     let y_ptr = shared.b.as_ptr() as u64;
 
-    for (label, fn_ip) in [("mfence", sb_mfence), ("xchg", sb_xchg)] {
+    let private0 = shared.c.as_ptr() as u64;
+    let private1 = private0 + 64;
+    for (label, fn_ip) in [("mfence", sb_mfence), ("xchg", sb_xchg), ("private-xchg", sb_private)] {
         for mode in [ExecMode::Interp, ExecMode::Jit, ExecMode::Aot] {
             let _aot = if mode == ExecMode::Aot {
+                // Exercise the optimized SWPAL path on AOT and the original
+                // explicitly fenced path on live JIT.
+                jit::test_set_knobs(jit::TestKnobs { backend: Some(jit::OPT_ATOMIC), ..jit::TestKnobs::NONE });
                 let (live, _, _) = unsafe { aot::test_install(&[fn_ip], || {}) };
+                jit::test_set_knobs(jit::TestKnobs::NONE);
                 assert!(live >= 1);
                 Some(AotGuard)
             } else {
@@ -524,7 +541,7 @@ fn litmus_sb_mfence_and_xchg_interp_jit_aot() {
                     let g = ParticipantGuard::enter(mode, "sb-t1");
                     for _ in 0..iters {
                         sb_r.wait();
-                        let r1 = unsafe { call_va8(fn_ip, y_ptr, x_ptr, 0, 0, 0, 0, 0, 0) };
+                        let r1 = unsafe { call_va8(fn_ip, y_ptr, x_ptr, private1, 0, 0, 0, 0, 0) };
                         r1_r.store(r1, Ordering::Relaxed);
                         eb_r.wait();
                     }
@@ -537,7 +554,7 @@ fn litmus_sb_mfence_and_xchg_interp_jit_aot() {
                         shared_r.a[0].store(0, Ordering::SeqCst);
                         shared_r.b[0].store(0, Ordering::SeqCst);
                         sb_r.wait();
-                        let r0 = unsafe { call_va8(fn_ip, x_ptr, y_ptr, 0, 0, 0, 0, 0, 0) };
+                        let r0 = unsafe { call_va8(fn_ip, x_ptr, y_ptr, private0, 0, 0, 0, 0, 0) };
                         eb_r.wait();
                         let r1 = r1_r.load(Ordering::Relaxed);
                         if r0 == 0 && r1 == 0 {

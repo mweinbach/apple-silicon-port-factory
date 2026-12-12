@@ -973,6 +973,12 @@ impl VerifyAotBatch {
         self.img.hot_words_of(&self.img.blocks[i])
     }
 
+    #[cfg(test)]
+    pub(in crate::emu) fn cold_words(&self, ip: u64) -> &[u32] {
+        let (_, _, i) = self.blocks[&ip];
+        self.img.cold_words_of(&self.img.blocks[i])
+    }
+
     #[inline]
     pub(in crate::emu) fn has_conditional_tail(&self, ip: u64) -> bool {
         self.blocks.get(&ip).is_some_and(|&(_, _, i)| {

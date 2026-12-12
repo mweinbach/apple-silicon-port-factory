@@ -1969,6 +1969,14 @@ impl Tr<'_> {
         self.a.bind(got);
     }
 
+    /// SWPAL always writes and returns the old value in a real register.
+    /// Arm's barrier-ordered-before relation orders earlier accesses before
+    /// the release write and that acquire-release AMO write before later
+    /// accesses. This does not extend to a failed CAS or a split-lock STR.
+    fn ordered_swap(&self, sub: u8) -> bool {
+        sub == 13 && self.opt & OPT_ATOMIC != 0
+    }
+
     pub(super) fn emit_atomic_op(&mut self, k: usize, op: &FastOp) {
         let sub = op.x & 0x3F;
         let wb = op.w as u32;
@@ -2052,7 +2060,9 @@ impl Tr<'_> {
                         src,
                     });
                 }
-                self.a.dmb_ish();
+                if !self.ordered_swap(sub) {
+                    self.a.dmb_ish();
+                }
                 if matches!(sub, 13 | 14) {
                     self.wr_gpr(op.r1, op.w, T0);
                 }
@@ -2382,6 +2392,11 @@ impl Tr<'_> {
                 self.a.str(c.wb, T2, XA, 0);
             }
             self.a.stlr(32, ZR, XS);
+            // The lock has protected a plain store. Keep a full fence
+            // before rejoining an XCHG whose hot path uses SWPAL alone.
+            if self.ordered_swap(c.sub) {
+                self.a.dmb_ish();
+            }
             let back = self.a.b();
             self.a.patch(back, c.back);
             self.record_fallback_span(main, start, Some(c.fix));
