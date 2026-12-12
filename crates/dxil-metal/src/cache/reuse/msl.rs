@@ -36,7 +36,10 @@ pub struct MslReuseStats {
 #[derive(PartialEq, Eq)]
 struct Source {
     digest: u64,
-    text: String,
+    // The emitter grows a String geometrically. A finished source will
+    // never be appended to again. Drop its spare capacity before it can
+    // displace another library from this byte-limited build cache.
+    text: Box<str>,
 }
 
 impl Hash for Source {
@@ -85,7 +88,7 @@ impl MslReuse {
         }
         let source = Arc::new(Source {
             digest: crate::hash::xxh64(source.as_bytes(), 0),
-            text: source,
+            text: source.into_boxed_str(),
         });
         let (result, shared) = self.libraries.get(
             source.clone(),
@@ -93,7 +96,7 @@ impl MslReuse {
             |lib| {
                 (
                     lib.clone(),
-                    source.text.capacity() as u64 + lib.capacity() as u64,
+                    source.text.len() as u64 + lib.capacity() as u64,
                 )
             },
             || {
@@ -213,6 +216,40 @@ mod tests {
         assert_eq!(a.stats().resident_bytes, 0);
         a.compile(text.into(), echo).unwrap();
         assert_eq!(a.stats().build_attempts, 3);
+    }
+
+    #[test]
+    fn unused_emitter_capacity_cannot_evict_another_completed_source() {
+        let cache = MslReuse::new(8);
+        for text in ["ab", "cd"] {
+            let mut source = String::with_capacity(1024);
+            source.push_str(text);
+            assert!(source.capacity() > cache.stats().limit_bytes as usize);
+            assert_eq!(cache.compile(source, echo).unwrap(), text.as_bytes());
+        }
+        for text in ["ab", "cd"] {
+            assert_eq!(
+                cache
+                    .compile(text.into(), |_| panic!("unexpected build"))
+                    .unwrap(),
+                text.as_bytes()
+            );
+        }
+        let stats = cache.stats();
+        assert_eq!((stats.build_attempts, stats.reuses), (2, 2));
+        assert_eq!((stats.entries, stats.resident_bytes), (2, 8));
+        // The returned library is still a Vec. It must be charged at its
+        // real capacity, even when its logical length is only one byte.
+        let result = cache.compile("e".into(), |_| {
+            let mut bytes = Vec::with_capacity(32);
+            bytes.push(1);
+            Ok(bytes)
+        });
+        assert_eq!(result.unwrap(), [1]);
+        assert_eq!(cache.stats().entries, 2);
+        assert_eq!(cache.stats().resident_bytes, 8);
+        cache.compile("e".into(), echo).unwrap();
+        assert_eq!(cache.stats().build_attempts, 4);
     }
 
     #[test]
