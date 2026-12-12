@@ -137,6 +137,18 @@ impl Scalar {
                                     left = 0;
                                     break;
                                 }
+                                if let Some(op @ (2 | 3)) = self.binary {
+                                    if let Some(end) = super::scale::window(
+                                        z.to_bits() as u64,
+                                        y.to_bits() as u64,
+                                        self.double,
+                                        op == 3,
+                                        cpu.jx.mxcsr,
+                                    ) {
+                                        z = <$f>::from_bits(end as $bits);
+                                        continue;
+                                    }
+                                }
                                 z = first;
                                 // A changing multiplicative step rarely
                                 // becomes uniform again. Stop probing for

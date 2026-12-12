@@ -2,6 +2,7 @@
 //! budget permits. This is shared by JIT and signed Mach-O emission.
 
 mod bits;
+mod scale;
 
 use super::*;
 use crate::emu::fast::loops::recurrence::{Kind, Plan, Scalar, Sum, WINDOW};
@@ -140,6 +141,10 @@ impl Tr<'_> {
             .binary
             .filter(|_| !s.sqrt)
             .map(|op| self.scalar_progression(s, op));
+        let scaled = match s.binary {
+            Some(op @ (2 | 3)) if !s.sqrt => Some(self.scale_window(s, op == 3)),
+            _ => None,
+        };
         self.a.v_mov(0, dst);
         self.a.mov_imm(false, T1, u64::from(WINDOW / UNROLL));
         let top = self.a.pos;
@@ -184,6 +189,9 @@ impl Tr<'_> {
             );
             self.a.fmov_gf(s.double, 0, T2);
             self.a.bind(numeric);
+        }
+        if let Some(at) = scaled {
+            self.a.bind(at);
         }
         if let Some(at) = exact {
             self.a.bind(at);

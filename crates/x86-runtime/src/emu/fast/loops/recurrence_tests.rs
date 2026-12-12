@@ -1043,3 +1043,98 @@ fn multiple_live_feedback_lanes_commit_together_or_take_the_nan_path() {
 
 #[path = "recurrence_tests/vector_series.rs"]
 mod vector_series;
+
+#[test]
+fn near_unity_scales_preserve_rounding_binades_and_signed_results() {
+    use recurrence::scale::{self, MIN_SHIFT};
+    let mut random = 0x6fb8_af04_ba37_5f37u64;
+    for double in [true, false] {
+        let (frac, exp, sign) = if double {
+            (52, 1023u64, 1u64 << 63)
+        } else {
+            (23, 127u64, 1u64 << 31)
+        };
+        let unit = 1u64 << frac;
+        let one = exp << frac;
+        for divide in [true, false] {
+            let mut native = Native::new(&loop_bytes(double, |a| match (double, divide) {
+                (false, false) => a.vmulss(xmm0, xmm0, xmm7).unwrap(),
+                (true, false) => a.mulsd(xmm0, xmm7).unwrap(),
+                (false, true) => a.divss(xmm0, xmm7).unwrap(),
+                (true, true) => a.vdivsd(xmm0, xmm0, xmm7).unwrap(),
+            }));
+            let mut accepted = [0, 0];
+            vector_tests::with_upper_state(|mut cpu| {
+                for below in [true, false] {
+                    for k in MIN_SHIFT - 2..=frac + u32::from(below) {
+                        let gap = 1 << (frac + u32::from(below) - k);
+                        let rhs = if below { one - gap } else { one + gap };
+                        for i in 0..32 {
+                            random ^= random << 13;
+                            random ^= random >> 7;
+                            random ^= random << 17;
+                            let mode = if i < 28 { 0 } else { i & 3 };
+                            cpu.jx.mxcsr = 0x1f80 | (mode << 13);
+                            let _guard = unsafe { GuestFpcrGuard::enter(&raw const cpu.jx.mxcsr) };
+                            let exponent = match i {
+                                0 => 0,
+                                1 | 2 => 1,
+                                3 | 4 => exp * 2,
+                                5 => exp * 2 + 1,
+                                _ => (random % (2 * exp)) + 1,
+                            };
+                            let mantissa = match i {
+                                1 | 4 | 5 => 0,
+                                2 | 3 => unit - 1,
+                                6 => unit / 2,
+                                7 => 1,
+                                8 => unit - 2,
+                                9..=12 => ((1 << (k - 1)) + ((i as u64 - 9) << k)) & (unit - 1),
+                                _ => random & (unit - 1),
+                            };
+                            let x = (exponent << frac) | mantissa | (random & sign);
+                            let y = match i {
+                                25 => rhs | sign,
+                                26 => rhs + 3,
+                                27 => rhs - 3,
+                                _ => rhs,
+                            };
+                            let scaled = scale::window(x, y, double, divide, cpu.jx.mxcsr);
+                            if let Some(end) = scaled {
+                                // A perturbed last bit can itself yield a
+                                // different valid power-of-two distance.
+                                let actual = one.abs_diff(y);
+                                assert!(mode == 0 && actual.is_power_of_two());
+                                assert!(actual <= (1 << (frac + u32::from(y < one) - MIN_SHIFT)));
+                                accepted[below as usize] += 1;
+                                macro_rules! ordered {
+                                    ($f:ty,$u:ty) => {{
+                                        let mut a = <$f>::from_bits(x as $u);
+                                        let b = <$f>::from_bits(y as $u);
+                                        for _ in 0..recurrence::WINDOW {
+                                            a = if divide { a / b } else { a * b };
+                                        }
+                                        a.to_bits() as u64
+                                    }};
+                                }
+                                let expected = if double {
+                                    ordered!(f64, u64)
+                                } else {
+                                    ordered!(f32, u32)
+                                };
+                                assert_eq!(end, expected, "x={x:x} y={y:x} k={k} divide={divide}");
+                            }
+                            let n = 257 + (random as u32 & 511);
+                            cpu.gpr[9] = u64::from(n);
+                            cpu.xmm[0] = (u128::from(random) << 64) | u128::from(x);
+                            cpu.xmm[7] = u128::from(y);
+                            compare(&native.ops, &cpu, n, &mut []);
+                            native.check(&cpu, n);
+                        }
+                    }
+                }
+            });
+            assert!(accepted.iter().all(|&a| a > 0));
+        }
+    }
+}
