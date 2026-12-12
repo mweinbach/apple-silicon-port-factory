@@ -807,7 +807,7 @@ fn independent_series_keep_temporaries_overflow_and_implicit_operands() {
                     cpu.gpr[3] = operand;
                     cpu.gpr[10] = [0, 1, u64::MAX, seed][i % 4];
                     cpu.gpr[13] = if i == 0 { 0 } else { seed };
-                    let n = [1, 2, 3, 63, 127, 256, 257, 521, 771][i];
+                    let n = [1, 2, 3, 63, 127, 256, 257, 521, 2079][i];
                     cpu.gpr[9] = u64::from(n) | if count64 { 0 } else { 0xaced_u64 << 44 };
                     for limit in [n.min(2), n.min(90), n + 1] {
                         assert_eq!(compare(&native.ops, &cpu, limit, &mut []), limit.min(n));

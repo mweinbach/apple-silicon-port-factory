@@ -4,6 +4,7 @@
 
 use super::*;
 
+mod integer;
 mod vector;
 
 pub(in crate::emu::fast::loops) struct Induction {
@@ -209,6 +210,12 @@ impl Series {
             AndNot {
                 invert_count: false,
             } => reduce!(|v: u64| v & !arg),
+            Tzcnt if n >= 64 => integer::trailing(n, first, delta, width, true),
+            Blsi if n >= 256 => integer::trailing(n, first, delta, width, false),
+            Blsr if n >= 256 => integer::reset_lowest(n, first, delta, width),
+            Blsmsk if n >= 256 => integer::trailing(n, first, delta, width, false)
+                .wrapping_mul(2)
+                .wrapping_sub(u64::from(n)),
             Tzcnt => reduce!(|v: u64| u64::from(v.trailing_zeros().min(width))),
             Blsr => reduce!(|v: u64| v & v.wrapping_sub(1)),
             Blsmsk => reduce!(|v: u64| v ^ v.wrapping_sub(1)),
@@ -221,13 +228,22 @@ impl Series {
                 let field = !u64::MAX.checked_shl((arg >> 8) as u8 as u32).unwrap_or(0);
                 reduce!(|v: u64| (v >> start) & field)
             }
-            Bzhi => reduce!(|v: u64| arg & !u64::MAX.checked_shl(v as u8 as u32).unwrap_or(0)),
-            Shlx => reduce!(|v: u64| arg << (v as u32 & (width - 1))),
-            Shrx => reduce!(|v: u64| arg >> (v as u32 & (width - 1))),
+            Bzhi => integer::cyclic(n, first, delta, 256, |v: u64| {
+                arg & !u64::MAX.checked_shl(v as u8 as u32).unwrap_or(0)
+            }),
+            Shlx => integer::cyclic(n, first, delta, width, |v: u64| {
+                arg << (v as u32 & (width - 1))
+            }),
+            Shrx => integer::cyclic(n, first, delta, width, |v: u64| {
+                arg >> (v as u32 & (width - 1))
+            }),
             Sarx => {
                 let signed = if wide { arg as i64 } else { arg as i32 as i64 };
-                reduce!(|v: u64| (signed >> (v as u32 & (width - 1))) as u64)
+                integer::cyclic(n, first, delta, width, |v: u64| {
+                    (signed >> (v as u32 & (width - 1))) as u64
+                })
             }
+            Rorx(k) if n >= 1024 => integer::rotate(n, first, delta & mask, width, k),
             Rorx(k) if wide => reduce!(|v: u64| v.rotate_right(k)),
             Rorx(k) => reduce!(|v: u64| u64::from((v as u32).rotate_right(k))),
             Pdep | Pext => {
@@ -239,10 +255,7 @@ impl Series {
                     reduce!(|v: u64| perm.deposit(v))
                 }
             }
-            MulXor if wide => reduce!(|v: u64| {
-                let product = u128::from(v) * u128::from(arg);
-                (product >> 64) as u64 ^ product as u64
-            }),
+            MulXor if wide => integer::products(n, first, delta, arg),
             MulXor => reduce!(|v: u64| {
                 let product = v * arg;
                 (product >> 32) ^ product
