@@ -19,6 +19,7 @@
 //! (`tools/debug/x86_oracle.py`).
 
 mod loops;
+mod native_loop;
 
 use super::{
     aot::{self, VerifyAotBatch},
@@ -400,6 +401,9 @@ pub struct BinaryVerifyReport {
     pub fast_mismatches: usize,
     pub jit_mismatches: usize,
     pub aot_mismatches: usize,
+    /// Additional register-loop probes that retired more than one trip.
+    pub jit_loop_batches: usize,
+    pub aot_loop_batches: usize,
     /// Unlinked AOT comparisons that actually ran across at least one interior jump.
     pub aot_region_trials: usize,
     /// Actual paths chosen by the generic first branch of a conditional region.
@@ -1721,6 +1725,13 @@ fn verify_with_frozen_clock(pe: &MappedPe, cfg: &VerifyConfig) -> Result<BinaryV
                 prep.k
             };
             let conditional_tail = aot_count != prep.k && aot_batch.as_ref().unwrap().has_conditional_tail(ip);
+            // A single native entry can collect several trips without a link.
+            // Never admit a memory operand here: only the first trip has passed
+            // the generic sandbox checks when native execution starts.
+            let register_loop = aot_count == prep.k && prep.k >= 2
+                && matches!(prep.term, Term::Jcc { cc: 6, target, .. } if target == ip)
+                && fast::loops::recurrence::countdown(&ops[prep.k - 2]).is_some()
+                && insns.iter().all(|ins| factory.info(ins).used_memory().is_empty());
             let mut block_ran_any = false;
             for trial in 0..cfg.trials.max(1) {
                 let mut init_cpu = seed_trial(&mut sb, ip, trial);
@@ -1874,9 +1885,41 @@ fn verify_with_frozen_clock(pe: &MappedPe, cfg: &VerifyConfig) -> Result<BinaryV
                 // graceful null-call guard (`rax = 0; continue at fallthrough rip`) instead of
                 // crashing at `rip = 0`. Skip JIT/AOT comparison on such null-target trials.
                 let null_indirect_call = matches!(prep.term, Term::CallR | Term::CallM) && gen_cpu.rip == 0;
-                // Live JIT emits direct in-block back-edges for self-looping blocks (`target == ip`),
-                // so a taken self-loop executes multiple iterations instead of stopping after 1 block.
+                // A live backedge can execute several trips. Keep memory loops
+                // out of that path because only one trip has been sandboxed.
                 let taken_self_loop = gen_cpu.rip == ip;
+
+                if taken_self_loop && register_loop {
+                    let mut probe = native_loop::Probe {
+                        insns: &insns, live: prep.edge.live, initial: &init_cpu, extended: init_avx512,
+                        sandbox: &mut sb, pe, factory: &mut factory, approx: has_approx,
+                        strict: cfg.strict_nan_payload,
+                    };
+                    let tiers = [
+                        ("jit", jit_code.map(|code| (None, code)), &mut rep.jit_mismatches, &mut rep.jit_loop_batches),
+                        ("aot", aot_entry.map(|(enter, code)| (Some(enter), code)), &mut rep.aot_mismatches, &mut rep.aot_loop_batches),
+                    ];
+                    let cost = prep.k as i64;
+                    for (engine, entry, errors, batches) in tiers {
+                        let Some((enter, code)) = entry else { continue };
+                        // Try a one-trip budget, then let lowering choose a legal
+                        // number of trips. JIT backedges test after the block,
+                        // so give them a whole number of blocks as well.
+                        for budget in [cost, 256 / cost * cost] {
+                            let (diff, trips) = probe.compare(budget, enter.is_none(), |cpu, limit| unsafe {
+                                jit_cache.run_code_for_verify(cpu, bcp, enter, code, limit)
+                            });
+                            *batches += usize::from(trips > 1);
+                            let mut c = 0;
+                            record_diff(engine, diff, &mut c);
+                            *errors += c;
+                            if c != 0 {
+                                break;
+                            }
+                        }
+                    }
+                    continue;
+                }
 
                 // 3) Live ARM64 JIT vs Generic (fault-guarded)
                 if let Some(code) = jit_code {
@@ -2276,6 +2319,70 @@ mod tests {
         pe[0x2000..0x2004].copy_from_slice(&0x1000u32.to_le_bytes());
         pe[0x2004..0x2008].copy_from_slice(&(0x1000u32 + code.len() as u32).to_le_bytes());
         pe
+    }
+
+    #[test]
+    fn verify_native_countdowns_at_one_trip_and_across_the_budget() {
+        use iced_x86::code_asm::*;
+        let mut a = CodeAssembler::new(64).unwrap();
+        for kind in 0..3 {
+            let mut head = a.create_label();
+            a.set_label(&mut head).unwrap();
+            match kind {
+                0 => a.paddd(xmm0, xmm1).unwrap(),
+                1 => a.shufps(xmm0, xmm0, 0x39).unwrap(),
+                _ => {
+                    a.bzhi(rdx, rcx, r10).unwrap();
+                    a.add(rax, rdx).unwrap();
+                }
+            }
+            a.sub(r10d, 1).unwrap();
+            a.jne(head).unwrap();
+        }
+        a.ret().unwrap();
+        let code = a.assemble(0x1000).unwrap();
+        let mapped = MappedPe::from_bytes("countdowns.dll", &synth_pe(&code)).unwrap();
+        let cfg = VerifyConfig {
+            trials: 4, threads: 1,
+            rva_filter: Some((0x1000, 0x1000 + code.len() as u32 - 1)),
+            ..VerifyConfig::default()
+        };
+        for (backedge, light) in [(false, false), (true, false), (true, true)] {
+            jit::test_set_knobs(jit::TestKnobs {
+                budget_be: Some(backedge), budget_light: Some(light), ..jit::TestKnobs::NONE
+            });
+            let result = verify_mapped_pe(&mapped, &cfg);
+            jit::test_set_knobs(jit::TestKnobs::NONE);
+            let rep = result.unwrap();
+            assert_eq!(rep.blocks_tested, 3, "{rep:?}");
+            assert_eq!(rep.trials_executed, 12, "{rep:?}");
+            assert_eq!(rep.total_critical_mismatches(), 0, "{rep:?}");
+            assert_eq!(rep.jit_loop_batches, 12, "{rep:?}");
+            assert_eq!(rep.aot_loop_batches, 12, "{rep:?}");
+        }
+    }
+
+    #[test]
+    fn loop_probe_rejects_charge_without_work_and_work_past_fallthrough() {
+        // add eax,edx / sub ecx,1 / jne back. Exit after exactly two trips.
+        let code = [0x01, 0xd0, 0x83, 0xe9, 0x01, 0x75, 0xf9];
+        let mapped = MappedPe::from_bytes("replay.dll", &synth_pe(&code)).unwrap();
+        let ip = mapped.base as u64 + 0x1000;
+        let insns: Vec<_> = Decoder::with_ip(64, &code, ip, DecoderOptions::NONE).into_iter().collect();
+        let mut sb = Sandbox::new().unwrap();
+        let mut cpu = seed_trial(&mut sb, ip, 0);
+        cpu.gpr[1] = 2;
+        let mut factory = iced_x86::InstructionInfoFactory::new();
+        let mut probe = native_loop::Probe {
+            insns: &insns, live: [FALL; 2], initial: &cpu, extended: seed_avx512(ip, 0),
+            sandbox: &mut sb, pe: &mapped, factory: &mut factory, approx: false, strict: true,
+        };
+        let (diff, _) = probe.compare(9, false, |_, _| (EXIT_RIP, 3));
+        assert!(matches!(diff, DiffResult::Critical("gpr", _)));
+        let (diff, _) = probe.compare(9, false, |_, _| (EXIT_RIP, 9));
+        assert!(matches!(diff, DiffResult::Critical("budget", _)));
+        let (diff, _) = probe.compare(9, false, |_, _| (EXIT_SIDE, 9));
+        assert!(matches!(diff, DiffResult::Critical("exit", _)));
     }
 
     #[test]

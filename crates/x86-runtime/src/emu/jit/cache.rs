@@ -1544,8 +1544,8 @@ impl JitCache {
     }
 
     /// Offline differential verifier helper: compile a single guest block at `ip` into this
-    /// thread's JIT buffer and leave `self.index[jslot(ip)]` empty so running it via
-    /// [`Self::run_code_for_verify`] executes strictly one block (even for self-loops).
+    /// thread's JIT buffer and leave its lookup slots empty. A direct self-edge
+    /// or a register reduction can still execute more than one guest trip.
     pub(in crate::emu) unsafe fn compile_single_for_verify(&mut self, ip: u64, bc: *mut BlockCache) -> Option<usize> {
         if self.enter == 0 {
             self.init();

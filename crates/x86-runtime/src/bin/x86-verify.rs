@@ -245,6 +245,8 @@ fn main() -> std::process::ExitCode {
     let mut grand_trials = 0usize;
     let mut grand_linked = 0usize;
     let mut grand_regions = 0usize;
+    let mut jit_batches = 0usize;
+    let mut aot_batches = 0usize;
     let mut conditional_taken = 0usize;
     let mut conditional_fallthrough = 0usize;
     let mut skipped_regions = 0usize;
@@ -267,6 +269,8 @@ fn main() -> std::process::ExitCode {
                 grand_trials += rep.trials_executed;
                 grand_linked += rep.linked_traces_tested;
                 grand_regions += rep.aot_region_trials;
+                jit_batches += rep.jit_loop_batches;
+                aot_batches += rep.aot_loop_batches;
                 conditional_taken += rep.aot_conditional_taken;
                 conditional_fallthrough += rep.aot_conditional_fallthrough;
                 skipped_regions += rep.aot_region_skipped_mem;
@@ -283,13 +287,15 @@ fn main() -> std::process::ExitCode {
                             l.iterations, l.declined, rep.trials_skipped_mem, rep.trials_skipped_unsup, l.mismatches, l.by_family);
                     } else {
                         println!(
-                            "[{tag}] {:30} roots={:6} disc={:6} tested={:6} trials={:7} region_trials={:7} linked={:6} (links={} nop={} cond={}) | diff(fast={} jit={} aot={} link={} nan_pay={}) ({:.2}s)",
+                            "[{tag}] {:30} roots={:6} disc={:6} tested={:6} trials={:7} region_trials={:7} loop_batches(jit={} aot={}) linked={:6} (links={} nop={} cond={}) | diff(fast={} jit={} aot={} link={} nan_pay={}) ({:.2}s)",
                             rep.module,
                             rep.roots,
                             rep.discovered_blocks,
                             rep.blocks_tested,
                             rep.trials_executed,
                             rep.aot_region_trials,
+                            rep.jit_loop_batches,
+                            rep.aot_loop_batches,
                             rep.linked_traces_tested,
                             rep.aot_links_patched,
                             rep.aot_fallthrough_nops,
@@ -360,6 +366,8 @@ fn main() -> std::process::ExitCode {
         let _ = writeln!(out, "    \"binaries_verified\": {},", reports.len());
         let _ = writeln!(out, "    \"blocks_tested\": {grand_blocks},");
         let _ = writeln!(out, "    \"trials_executed\": {grand_trials},");
+        let _ = writeln!(out, "    \"jit_loop_batches\": {jit_batches},");
+        let _ = writeln!(out, "    \"aot_loop_batches\": {aot_batches},");
         let _ = writeln!(out, "    \"aot_region_trials\": {grand_regions},");
         let _ = writeln!(out, "    \"aot_conditional_taken\": {conditional_taken},");
         let _ = writeln!(out, "    \"aot_conditional_fallthrough\": {conditional_fallthrough},");
@@ -418,6 +426,8 @@ fn main() -> std::process::ExitCode {
                     let _ = writeln!(out, "        \"{key}\": {{{}}},", fields.join(","));
                 }
             }
+            let _ = writeln!(out, "        \"jit_loop_batches\": {},", rep.jit_loop_batches);
+            let _ = writeln!(out, "        \"aot_loop_batches\": {},", rep.aot_loop_batches);
             let _ = writeln!(out, "        \"aot_region_trials\": {},", rep.aot_region_trials);
             let _ = writeln!(out, "        \"aot_conditional_taken\": {},", rep.aot_conditional_taken);
             let _ = writeln!(out, "        \"aot_conditional_fallthrough\": {},", rep.aot_conditional_fallthrough);
