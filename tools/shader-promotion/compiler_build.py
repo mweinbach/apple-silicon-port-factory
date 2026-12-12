@@ -119,6 +119,21 @@ def verify(transcript, executable, crate):
     return result
 
 
+def check_loader_pair(crate, runner, archive):
+    # Both artifacts need the universal macOS CLI configuration. A shader
+    # identity can also occur in an embedding library with no app entry.
+    source = crate.resolve().parent / "port-loader" / "src"
+    for row, relative in [(runner, "bin/port-runner.rs"), (archive, "lib.rs")]:
+        if Path(row["target"]["src_path"]).resolve() != source / relative:
+            raise ValueError("port-loader and the intended checkout disagree")
+        features = row["features"]
+        if (not isinstance(features, list) or not all(isinstance(x, str) for x in features)
+                or sorted(features) not in (["cli"], ["cli", "default"])):
+            raise ValueError("expected universal port-loader CLI features")
+    if sorted(runner["features"]) != sorted(archive["features"]):
+        raise ValueError("inconsistent port-loader features")
+
+
 def kit_hashes(transcript, release, crate, programs, examples):
     """Return checksums for exactly the selected Cargo outputs before copying."""
     if not programs or not examples:
@@ -149,7 +164,9 @@ def kit_hashes(transcript, release, crate, programs, examples):
                 archive = one((e for e in events if e["reason"] == "compiler-artifact"
                                and e["package_id"] == row["package_id"]
                                and e["target"]["name"] == "port_loader"
+                               and isinstance(e["target"]["kind"], list)
                                and "staticlib" in e["target"]["kind"]), "static port-loader host")
+                check_loader_pair(crate, row, archive)
                 if (host.is_symlink() or not host.is_file() or
                         host.resolve() not in {Path(p).resolve() for p in archive["filenames"]}):
                     raise ValueError("unexpected Cargo output for libport_loader.a")

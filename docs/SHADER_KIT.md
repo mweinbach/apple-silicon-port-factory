@@ -39,8 +39,16 @@ tools with the workspace lockfile and writes checksums beside them.
 The script checks the [compiler identity](../tools/shader-promotion/COMPILER_BUILD.md)
 against the current sources and Cargo features, checks the ten tools and
 static host library that carry that identity and verifies all twelve copied files. The fixture writer
-only exports inputs. A stale compiler or an unexpected executable path fails
-the build. Use a fresh `CARGO_TARGET_DIR` and a new output directory to retry.
+only exports inputs. Both host artifacts must come from this checkout's
+`port-loader` with matching universal CLI features. A stale compiler or an
+unexpected executable path fails the build. Use a fresh `CARGO_TARGET_DIR`
+and a new output directory to retry.
+
+A shader identity alone cannot establish that an older archive will link.
+Before writing a full distribution, `package_shader_kit.py` checks for one
+ARM64 text definition of `_port_static_runner_main` in `libport_loader.a`.
+The compiler-only distribution omits this link input. Verify a signed app
+separately to exercise the actual link and launch.
 
 ```sh
 scripts/build_shader_kit.sh out/shader-kit

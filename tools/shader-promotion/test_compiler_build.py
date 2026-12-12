@@ -132,15 +132,31 @@ class CompilerBuild(unittest.TestCase):
         runner.chmod(0o755)
         host = release / "libport_loader.a"
         host.write_bytes(b"archive" + self.exe.read_bytes())
-        self.events.insert(-1, dict(reason="compiler-artifact", package_id="loader",
-                                    target=dict(name="port-runner", kind=["bin"]),
-                                    executable=str(runner)))
-        archive = dict(reason="compiler-artifact", package_id="loader",
-                       target=dict(name="port_loader", kind=["rlib", "staticlib"]),
+        src = self.crate.parent / "port-loader" / "src"
+        binary = dict(reason="compiler-artifact", package_id="loader", features=["cli", "default"],
+                      target=dict(name="port-runner", kind=["bin"], src_path=str(src / "bin/port-runner.rs")),
+                      executable=str(runner))
+        self.events.insert(-1, binary)
+        archive = dict(reason="compiler-artifact", package_id="loader", features=["default", "cli"],
+                       target=dict(name="port_loader", kind=["rlib", "staticlib"], src_path=str(src / "lib.rs")),
                        filenames=[str(host)])
         self.events.insert(-1, archive)
         hashes = self.verify_kit(release, programs=("port-runner",))
         self.assertEqual(hashes[host.name], hashlib.sha256(host.read_bytes()).hexdigest())
+        for row in (binary, archive):
+            with self.subTest(target=row["target"]["name"]):
+                with patch.dict(row["target"], src_path=str(self.crate / "src/lib.rs")), \
+                        self.assertRaisesRegex(ValueError, "port-loader and the intended checkout"):
+                    self.verify_kit(release, programs=("port-runner",))
+                for invalid in ([], "cli", ["cli", "cli"], ["cli", "extra"], ["cli"], ["default"]):
+                    with self.subTest(features=invalid), patch.dict(row, features=invalid), \
+                            self.assertRaisesRegex(ValueError, "port-loader"):
+                        self.verify_kit(release, programs=("port-runner",))
+        with patch.dict(binary, features=["cli"]), patch.dict(archive, features=["cli"]):
+            self.assertEqual(self.verify_kit(release, programs=("port-runner",)), hashes)
+        with patch.dict(archive["target"], kind="staticlib"), \
+                self.assertRaisesRegex(ValueError, "static port-loader host"):
+            self.verify_kit(release, programs=("port-runner",))
         archive["filenames"] = [str(runner)]
         with self.assertRaisesRegex(ValueError, "unexpected Cargo output"):
             self.verify_kit(release, programs=("port-runner",))
