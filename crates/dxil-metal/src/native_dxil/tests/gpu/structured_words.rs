@@ -2,21 +2,30 @@
 //! emitter fault injections, separate from the runtime's whole-record checks.
 use super::*;
 
-fn pair(g: &Gpu, shader: &[u8], rs: &RootSignature) -> [Kernel; 2] {
+fn word_kernels(g: &Gpu, shader: &[u8], rs: &RootSignature) -> Vec<Kernel> {
     let opts = CompileOptions::default();
     let req = CompileRequest::new(shader, Some(rs), &opts);
-    [false, true].map(|structured_words| {
-        let t = translate_with_passes(
-            &req,
-            Passes {
-                structured_words,
-                ..Passes::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(t.msl.contains("uint pf_base = min("), structured_words);
-        g.native(&t)
-    })
+    [(false, false), (true, false), (true, true)]
+        .into_iter()
+        .filter(|&(_, limits)| !limits || shader == GUARD)
+        .map(|(structured_words, record_limits)| {
+            let t = translate_with_passes(
+                &req,
+                Passes {
+                    structured_words,
+                    record_limits,
+                    ..Passes::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                t.msl.contains("uint pf_base = min("),
+                structured_words && !record_limits
+            );
+            assert_eq!(t.msl.contains("uint pf_base = v"), record_limits);
+            g.native(&t)
+        })
+        .collect()
 }
 
 #[test]
@@ -27,7 +36,7 @@ fn structured_words_preserve_null_partial_and_wrapped_indices() {
     let layout = rs.layout();
     // The first three oversized keys would read the nonzero word at
     // index one if byte addressing wrapped at 32 bits.
-    let kernels = pair(&g, GUARD, &rs);
+    let kernels = word_kernels(&g, GUARD, &rs);
     for input in [
         [7, 0x4000_0001, 0, 0x8000_0001, 8, 0xc000_0001, 1, u32::MAX],
         [7, 0, 2, 5, 8, 7, 1, 6],
@@ -78,7 +87,7 @@ fn structured_words_check_each_lane_against_the_byte_limit() {
     let input: Vec<u32> = (0..16).map(|i| 0x7fc0_0100 + i).collect();
     let src = g.buffer(&bytes(&input));
     let salt = 0xfedc_ba98u32;
-    for k in pair(&g, CONTROL, &rs) {
+    for k in word_kernels(&g, CONTROL, &rs) {
         for limit in [0, 1, 3, 4, 5, 6, 7, 8, 11, 12, 15, 16, 59, 60, 63, 64] {
             let dst = g.buffer(&[0xcd; 34 * 4]);
             let mut slots = [Slot::NULL; 5];
@@ -124,17 +133,27 @@ fn grouped_compute_records_preserve_partial_words_and_skip_wrapped_indices() {
         .map(|i| i.wrapping_mul(0x9e37_79b9) ^ 0x7fc0_0101)
         .collect();
     let src = g.buffer(&bytes(&input));
-    for (structured_words, record_reads) in [(false, false), (true, false), (true, true)] {
+    for (structured_words, record_reads, record_tails) in [
+        (false, false, false),
+        (true, false, false),
+        (true, true, false),
+        (true, true, true),
+    ] {
         let t = translate_with_passes(
             &req,
             Passes {
                 structured_words,
                 record_reads,
+                record_tails,
                 ..Passes::default()
             },
         )
         .unwrap();
         assert_eq!(t.msl.contains("pf_partial_record("), record_reads);
+        assert_eq!(
+            t.optimizations.iter().any(|o| o.pass == "record_tails"),
+            record_tails
+        );
         let k = g.native(&t);
         for (addr, limits) in [
             (0, vec![0, 40, 480, u32::MAX]),

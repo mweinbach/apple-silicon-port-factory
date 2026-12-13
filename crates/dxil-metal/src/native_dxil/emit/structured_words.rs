@@ -12,6 +12,7 @@ pub(in crate::native_dxil) struct StructuredWords {
     stride: u32,
     field: u32,
     static_first: Option<u32>,
+    direct_index: bool,
 }
 
 fn eligible(plan: &Plan, r: &ResourceAccess) -> bool {
@@ -44,6 +45,7 @@ impl StructuredWords {
             stride: stride / 4,
             field: field / 4,
             static_first: None,
+            direct_index: false,
         })
     }
 
@@ -114,7 +116,102 @@ impl StructuredWords {
         .unwrap();
     }
 
-    pub(super) fn base(self, s: &mut String, index: &str) {
+    pub(super) fn checked(self, ir: &Shader, plan: &Plan, i: &Inst) -> bool {
+        let Some(id) = i.result else { return false };
+        let Some(r) = i
+            .args
+            .first()
+            .and_then(|h| plan.handles.get(h))
+            .and_then(|&key| plan.access.get(key))
+        else {
+            return false;
+        };
+        let Kind::Structured { stride } = r.kind else {
+            return false;
+        };
+        let (Some(&mask), Some(field)) = (
+            plan.load_lanes.get(&id),
+            i.args.get(2).and_then(|&v| ir.uint(v).ok()),
+        ) else {
+            return false;
+        };
+        !ir.disable_optimizations
+            && crate::native_dxil::wave::is_compute(ir)
+            && matches!(
+                i.op,
+                Op::Dx {
+                    opcode: 68 | 139,
+                    ..
+                }
+            )
+            && plan.inactive_tests.is_empty()
+            && self.static_first.is_none()
+            && eligible(plan, r)
+            && !plan.prepared_reads.contains(&id)
+            && !plan.memory.omitted_value(id)
+            && Self::layout(stride, field, mask)
+                .is_some_and(|layout| layout.stride == self.stride && layout.field == self.field)
+    }
+
+    pub(super) fn mark_single(&mut self) -> bool {
+        self.direct_index = self.stride == 1 && self.field == 0;
+        self.direct_index
+    }
+
+    /// For s = 2^k words and 1 <= end <= s, i*s + end <= words
+    /// iff i < ((words + s - end) >> k). The bias is at most 511
+    /// and words <= 2^30-1. Shift only on success. Keep the original
+    /// capped base on failure, including null and wrapped byte indices.
+    pub(super) fn begin_indexed(
+        self,
+        s: &mut String,
+        fallback: &mut String,
+        index: &str,
+        end: u32,
+    ) -> super::Result<()> {
+        if self.stride <= 1 || !self.stride.is_power_of_two() || !(1..=self.stride).contains(&end) {
+            return Err(super::invalid("invalid structured SRV index limit"));
+        }
+        let shift = self.stride.ilog2();
+        let limit = if self.stride == end {
+            format!("(uint(size) >> {})", shift + 2)
+        } else {
+            format!("((pf_words + {}u) >> {shift})", self.stride - end)
+        };
+        writeln!(
+            s,
+            "    uint pf_words = uint(size) >> 2;
+    if ((p != nullptr) & ({index} < {limit})) {{
+      device const uint* pf_start = p + ({index} << {shift});"
+        )
+        .unwrap();
+        writeln!(
+            fallback,
+            "      uint pf_record = min({index}, {}u) * {}u;",
+            self.cap(),
+            self.stride
+        )
+        .unwrap();
+        Ok(())
+    }
+
+    pub(super) fn base(
+        self,
+        s: &mut String,
+        index: &str,
+        ir: &Shader,
+        plan: &Plan,
+        i: &Inst,
+    ) -> super::Result<()> {
+        if self.direct_index {
+            if self.stride != 1 || self.field != 0 || !self.checked(ir, plan, i) {
+                return Err(super::invalid("lost single-word SRV index proof"));
+            }
+            // Only lane zero can be live. Its existing guard i < words
+            // excludes all impossible indices before address formation.
+            writeln!(s, "    uint pf_base = {index};").unwrap();
+            return Ok(());
+        }
         writeln!(
             s,
             "    uint pf_base = min({index}, {}u) * {}u + {}u;",
@@ -123,6 +220,7 @@ impl StructuredWords {
             self.field
         )
         .unwrap();
+        Ok(())
     }
 
     pub(super) fn load(self, lane: u32) -> String {
@@ -194,6 +292,40 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn complete_and_projected_index_limits_match_byte_extents() {
+        for k in 1..=9 {
+            let stride = 1u32 << k;
+            let proof = StructuredWords::layout(4 * stride, 0, 1).unwrap();
+            for end in 1..=stride {
+                let (mut fast, mut slow) = (String::new(), String::new());
+                proof.begin_indexed(&mut fast, &mut slow, "i", end).unwrap();
+                let condition = if end == stride {
+                    format!("i < (uint(size) >> {})", k + 2)
+                } else {
+                    format!("i < ((pf_words + {}u) >> {k})", stride - end)
+                };
+                assert!(fast.contains(&condition) && !fast.contains("min("));
+                assert!(fast.find("p != nullptr").unwrap() < fast.find("p + (i <<").unwrap());
+                assert!(slow.contains("pf_record = min(i,"));
+                for i in [0, 1, proof.cap() - 1, proof.cap(), u32::MAX] {
+                    let bytes = (u64::from(i) * u64::from(stride) + u64::from(end)) * 4;
+                    let edge = bytes.min(u64::from(u32::MAX)) as u32;
+                    for size in [0, 3, edge - 1, edge, u32::MAX] {
+                        let limit = ((size >> 2) + (stride - end)) >> k;
+                        assert_eq!(i < limit, bytes <= u64::from(size));
+                    }
+                }
+            }
+        }
+        for (stride, end) in [(1, 1), (3, 2), (4, 0), (4, 5)] {
+            let proof = StructuredWords::layout(4 * stride, 0, 1).unwrap();
+            assert!(proof
+                .begin_indexed(&mut String::new(), &mut String::new(), "i", end)
+                .is_err());
         }
     }
 }

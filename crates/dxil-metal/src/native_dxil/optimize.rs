@@ -252,6 +252,10 @@ pub struct Passes {
     pub common_expressions: bool,
     /// Use bounded word indices for fixed fields of structured compute SRVs.
     pub structured_words: bool,
+    /// Use an exact index limit for checked power-of-two compute SRVs.
+    pub record_limits: bool,
+    /// Pack short fields of existing record_reads groups into masked helper calls.
+    pub record_tails: bool,
     /// Check one complete static structured field, retaining its exact short tail.
     pub static_fields: bool,
     /// Coalesce adjacent 32-bit words of a fully covered shared allocation.
@@ -436,6 +440,8 @@ impl Passes {
         mip_pairs: false,
         common_expressions: false,
         structured_words: false,
+        record_limits: false,
+        record_tails: false,
         static_fields: false,
         shared_vectors: false,
         private_loop_bounds: false,
@@ -589,6 +595,8 @@ impl Default for Passes {
             mip_pairs: cfg!(feature = "experimental-mip-pairs"),
             common_expressions: true,
             structured_words: cfg!(feature = "experimental-structured-words"),
+            record_limits: cfg!(feature = "experimental-record-limits"),
+            record_tails: cfg!(feature = "experimental-record-tails"),
             static_fields: cfg!(feature = "experimental-static-fields"),
             shared_vectors: cfg!(feature = "experimental-shared-vectors"),
             private_loop_bounds: cfg!(feature = "experimental-private-loop-bounds"),

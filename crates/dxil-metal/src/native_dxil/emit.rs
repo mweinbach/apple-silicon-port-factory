@@ -1178,7 +1178,7 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
                     s.push_str("  }\n");
                     return Ok(());
                 }
-                words.base(s, &v(1)?);
+                words.base(s, &v(1)?, ir, plan, i)?;
             } else if let Some(bounds) = bounds {
                 bounds.base(s, &v(1)?)?;
             } else if row.is_none() {

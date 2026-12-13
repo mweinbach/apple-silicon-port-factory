@@ -8,17 +8,21 @@ use crate::native_dxil::{ir::*, memory, Optimization};
 use crate::DescriptorRangeType;
 use std::{collections::BTreeMap, fmt::Write};
 
+mod refine;
+
 #[derive(Default)]
 pub(in crate::native_dxil) struct RecordReads {
     // The first load emits the group. Other loads are consumed there.
     at: BTreeMap<Id, Option<Group>>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Group {
     last: usize,
     // Exclusive upper bound in words, including holes between fields.
     end: u32,
+    index_limit: bool,
+    pack_tails: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -30,6 +34,9 @@ struct Element {
 
 fn field(ir: &Shader, plan: &Plan, i: &Inst) -> Option<(Element, u32)> {
     let id = i.result?;
+    if i.args.len() < 3 {
+        return None;
+    }
     // A fragment load keeps the original field proof. Compute may
     // additionally group BufferLoad, but every member must have passed
     // its own fixed-layout, alias and bounded-word checks.
@@ -155,8 +162,14 @@ impl RecordReads {
                     out.at.insert(i.result.unwrap(), None);
                 }
                 if last > start {
-                    out.at
-                        .insert(first.result.unwrap(), Some(Group { last, end }));
+                    out.at.insert(
+                        first.result.unwrap(),
+                        Some(Group {
+                            last,
+                            end,
+                            ..Group::default()
+                        }),
+                    );
                     changes.push(Optimization {
                         pass: "record_reads",
                         block: first.loc.block,
@@ -185,10 +198,21 @@ impl RecordReads {
         let Some(group) = self.at.get(&id) else {
             return Ok(false);
         };
-        let Some(&Group { last, end }) = group.as_ref() else {
+        let Some(&Group {
+            last,
+            end,
+            index_limit,
+            pack_tails,
+        }) = group.as_ref()
+        else {
             return Ok(true);
         };
-        let first = &code[n];
+        let code = code
+            .get(n..=last)
+            .ok_or_else(|| invalid("lost structured SRV group"))?;
+        let first = code
+            .first()
+            .ok_or_else(|| invalid("empty structured SRV group"))?;
         let (element, _) =
             field(ir, plan, first).ok_or_else(|| invalid("missing structured SRV field"))?;
         let Element {
@@ -209,11 +233,19 @@ impl RecordReads {
             bound_buffer(s, plan, r)?;
         }
         let words = plan.structured_words.get(&id);
+        if (index_limit || pack_tails) && (words.is_none() || !plan.inactive_tests.is_empty()) {
+            return Err(invalid("lost checked compute record"));
+        }
+        let mut fallback = String::new();
         if let Some(layout) = words {
             if constant || prepared {
                 return Err(invalid("conflicting structured record plans"));
             }
-            layout.begin_record(s, &value(ir, index)?, end);
+            if index_limit {
+                layout.begin_indexed(s, &mut fallback, &value(ir, index)?, end)?;
+            } else {
+                layout.begin_record(s, &value(ir, index)?, end);
+            }
         } else if prepared {
             writeln!(
                 s,
@@ -242,28 +274,58 @@ impl RecordReads {
                 writeln!(s, "    if (p != nullptr && base + {stride}ul <= size) {{").unwrap();
             }
         }
-        let mut fallback = String::new();
-        for i in &code[n..=last] {
+        let mut windows = if pack_tails {
+            refine::windows(ir, plan, code).ok_or_else(|| invalid("lost partial record windows"))?
+        } else {
+            Vec::new()
+        }
+        .into_iter();
+        for i in code {
             if can_cross(ir, i) {
                 continue;
             }
-            let v = i.result.unwrap();
-            let mask = plan.load_lanes[&v];
+            let v = i
+                .result
+                .ok_or_else(|| invalid("lost structured SRV value"))?;
+            let mask = *plan
+                .load_lanes
+                .get(&v)
+                .ok_or_else(|| invalid("lost structured SRV mask"))?;
             let component = match ir.ty(v)? {
                 Ty::Resource(Scalar::F32) => "float",
                 Ty::Resource(Scalar::U32) => "uint",
                 _ => return Err(invalid("unexpected structured SRV result")),
             };
-            let offset = ir.uint(i.args[2])? / 4;
+            let offset = ir.uint(*i.args.get(2).ok_or_else(|| invalid("missing SRV offset"))?)? / 4;
+            let mut owner = v;
+            let mut shift = 0;
             if words.is_some() {
+                if (index_limit || pack_tails)
+                    && !plan
+                        .structured_words
+                        .get(&v)
+                        .is_some_and(|w| w.checked(ir, plan, i))
+                {
+                    return Err(invalid("lost compute record layout"));
+                }
                 if !field(ir, plan, i).is_some_and(|(key, limit)| key == element && limit <= end) {
                     return Err(invalid("mismatched compute record field"));
                 }
-                writeln!(
-                    fallback,
-                    "      auto pf_field{v} = pf_partial_record(p, pf_words, pf_record + {offset}u, {mask}u);"
-                )
-                .unwrap();
+                let mut requested = mask;
+                if pack_tails {
+                    let window = windows
+                        .next()
+                        .ok_or_else(|| invalid("lost short-record field"))?;
+                    owner = window.owner;
+                    shift = offset - window.first;
+                    requested = window.mask;
+                }
+                if owner == v {
+                    writeln!(
+                        fallback,
+                        "      auto pf_field{v} = pf_partial_record(p, pf_words, pf_record + {offset}u, {requested}u);"
+                    ).unwrap();
+                }
             }
             for lane in 0..4 {
                 if mask & (1 << lane) == 0 {
@@ -284,7 +346,8 @@ impl RecordReads {
                     .unwrap();
                     writeln!(
                         fallback,
-                        "      v{v}[{lane}] = as_type<{component}>(pf_field{v}[{lane}]);"
+                        "      v{v}[{lane}] = as_type<{component}>(pf_field{owner}[{}]);",
+                        shift + lane
                     )
                     .unwrap();
                 } else {

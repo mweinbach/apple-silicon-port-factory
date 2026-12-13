@@ -32,6 +32,7 @@ fn narrow_only_ordinary_compute_srv_fields() {
                     &req,
                     Passes {
                         structured_words,
+                        record_limits: false,
                         ..base
                     },
                 )
@@ -235,5 +236,128 @@ fn compile_compute_record_fields_for_apple_targets() {
         let tool = MetalToolchain::discover(target).unwrap();
         let lib = tool.compile(&t.msl).unwrap();
         assert!(lib.starts_with(b"MTLB"));
+    }
+}
+
+#[test]
+fn record_limits_and_tails_are_independent_and_opt_in() {
+    assert!(!Passes::NONE.record_limits && !Passes::NONE.record_tails);
+    assert_eq!(
+        Passes::default().record_limits,
+        cfg!(feature = "experimental-record-limits")
+    );
+    assert_eq!(
+        Passes::default().record_tails,
+        cfg!(feature = "experimental-record-tails")
+    );
+    let rs = guard_root();
+    let opts = CompileOptions::default();
+    for shader in [GUARD, RECORD] {
+        let req = CompileRequest::new(shader, Some(&rs), &opts);
+        let compile = |structured_words, record_reads, record_limits, record_tails| {
+            inspect(
+                &req,
+                Passes {
+                    structured_words,
+                    record_reads,
+                    record_limits,
+                    record_tails,
+                    ..Passes::NONE
+                },
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            compile(false, true, false, false),
+            compile(false, true, true, true)
+        );
+        assert_eq!(
+            compile(true, false, false, false),
+            compile(true, false, false, true)
+        );
+        let before = compile(true, true, false, false);
+        let mut after = compile(true, true, true, true);
+        let (src, dst) = (&before.translation.msl, &after.translation.msl);
+        let (pass, count) = if shader == GUARD {
+            assert_eq!(before, compile(true, true, false, true));
+            assert_eq!(after, compile(true, true, true, false));
+            assert_eq!(src.matches("uint pf_base = min(").count(), 2);
+            assert_eq!(dst.matches("uint pf_base = v").count(), 2);
+            assert_eq!(dst.matches("(pf_base + 0u) < (uint(size) >> 2)").count(), 2);
+            ("record_limits", 2)
+        } else {
+            // 40-byte stride, mixed float3 and uint neighbors. No power-of-two shortcut.
+            assert_eq!(before, compile(true, true, true, false));
+            assert_eq!(after, compile(true, true, false, true));
+            let partial = "pf_partial_record(p, pf_words, pf_record + ";
+            assert_eq!(src.matches(partial).count(), 4);
+            assert_eq!(dst.matches(partial).count(), 3);
+            assert!(dst.contains("pf_record + 4u, 15u)"));
+            assert_eq!(
+                src.split_once(partial).unwrap().0,
+                dst.split_once(partial).unwrap().0
+            );
+            assert_eq!(dst.matches("pf_start[").count(), 10);
+            ("record_tails", 1)
+        };
+        let log = &mut after.translation.optimizations;
+        assert_eq!(log.iter().filter(|o| o.pass == pass).count(), count);
+        log.retain(|o| o.pass != pass);
+        after.translation.msl.clone_from(&before.translation.msl);
+        assert_eq!(before, after);
+    }
+}
+
+#[test]
+fn projected_power_of_two_record_requires_a_current_layout() {
+    let rs = guard_root();
+    // Test-only IR with an unused 24-byte suffix after the last live field.
+    let mut ir = imported(RECORD);
+    ir.resources
+        .iter_mut()
+        .find(|r| r.class == Class::Srv)
+        .unwrap()
+        .kind = ResourceKind::Structured { stride: 64 };
+    let passes = Passes {
+        structured_words: true,
+        record_reads: true,
+        record_limits: true,
+        record_tails: true,
+        ..Passes::NONE
+    };
+    for change in 0..5 {
+        let mut plan = verify::check(&ir, Some(&rs)).unwrap();
+        let mut log = Vec::new();
+        plan.structured_words = emit::StructuredWords::derive(&ir, &plan, &mut log);
+        plan.record_reads = emit::RecordReads::derive(&ir, &plan, &mut log);
+        emit::RecordReads::refine_compute(&ir, &mut plan, passes, &mut log);
+        assert_eq!(log.iter().filter(|o| o.pass == "record_limits").count(), 1);
+        assert_eq!(log.iter().filter(|o| o.pass == "record_tails").count(), 1);
+        let src = emit::source(&ir, &plan, "issued").unwrap();
+        let (before, after) = src.split_once("< ((pf_words + 6u) >> 4)").unwrap();
+        assert!(!before.contains("pf_record = min("));
+        assert!(after.find("pf_start = p + (").unwrap() < after.find("pf_record = min(").unwrap());
+        let srv = plan
+            .access
+            .iter()
+            .position(|r| r.class == Class::Srv)
+            .unwrap();
+        match change {
+            0 => plan.access[srv].kind = ResourceKind::Structured { stride: 68 },
+            1 => plan.access[srv].write = true,
+            2 => plan.access[srv].globally_coherent = true,
+            3 => {
+                plan.access
+                    .iter_mut()
+                    .find(|r| r.class == Class::Uav)
+                    .unwrap()
+                    .atomic = true
+            }
+            _ => {
+                let id = *plan.structured_words.keys().next_back().unwrap();
+                plan.structured_words.remove(&id);
+            }
+        }
+        assert!(emit::source(&ir, &plan, "changed").is_err());
     }
 }
