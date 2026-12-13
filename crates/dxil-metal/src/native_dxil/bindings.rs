@@ -608,6 +608,7 @@ pub(super) struct Plan {
     /// Use paired 32-bit words on an authenticated unsigned view.
     pub rgb_words: bool,
     pub rgb_split: bool,
+    pub rgb_fold: bool,
     pub cube_centers: bool,
     /// Use a bounded binary32 plane or a single-word corner numerator.
     pub cube_weights: bool,
@@ -747,6 +748,7 @@ impl Plan {
             level_calls: Default::default(),
             rgb_words: false,
             rgb_split: false,
+            rgb_fold: false,
             cube_centers: false,
             cube_weights: false,
             cube_terms: false,

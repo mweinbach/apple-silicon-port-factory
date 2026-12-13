@@ -213,7 +213,11 @@ pub(super) fn preamble_for(plan: &Plan) -> String {
             }
         });
         if plan.rgb_words {
-            s.push_str(include_str!("texture/rgb.metal"));
+            s.push_str(if plan.rgb_fold {
+                include_str!(concat!(env!("OUT_DIR"), "/rgb_fold.metal"))
+            } else {
+                include_str!(concat!(env!("OUT_DIR"), "/rgb.metal"))
+            });
             if plan.rgb_split {
                 s.push('\n');
                 s.push_str(include_str!("texture/rgb_split.metal"));

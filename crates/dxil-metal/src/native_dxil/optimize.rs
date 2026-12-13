@@ -289,6 +289,8 @@ pub struct Passes {
     pub rgb_words: bool,
     /// Accumulate exact unsigned plane and cube products as split binary32 values.
     pub rgb_split: bool,
+    /// Normalize the two unsigned words together before rounding a packed sum.
+    pub rgb_fold: bool,
     /// Transport exact packed cube taps through the point sampler.
     pub cube_centers: bool,
     /// Use a bounded binary32 plane or a single-word corner numerator.
@@ -479,6 +481,7 @@ impl Passes {
         direct_zero_lod: false,
         rgb_words: false,
         rgb_split: false,
+        rgb_fold: false,
         cube_centers: false,
         cube_weights: false,
         cube_terms: false,
@@ -643,6 +646,7 @@ impl Default for Passes {
             direct_zero_lod: cfg!(feature = "experimental-sample-lod"),
             rgb_words: cfg!(feature = "experimental-rgb-words"),
             rgb_split: cfg!(feature = "experimental-rgb-split"),
+            rgb_fold: cfg!(feature = "experimental-rgb-fold"),
             cube_centers: cfg!(feature = "experimental-cube-centers"),
             cube_weights: cfg!(feature = "experimental-cube-weights"),
             cube_terms: cfg!(feature = "experimental-cube-terms"),
@@ -1097,6 +1101,14 @@ pub(super) fn rgb_words(
                     "share active planar taps and fuse two exact rows behind an exponent check",
                 ));
                 continue;
+            }
+            if passes.rgb_fold {
+                plan.rgb_fold = true;
+                changes.push(Optimization::inst(
+                    "rgb_fold",
+                    i,
+                    "normalize the exact packed sum before the final conversion",
+                ));
             }
             let split = passes.rgb_split
                 && !matches!(

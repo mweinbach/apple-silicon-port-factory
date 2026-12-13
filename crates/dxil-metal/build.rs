@@ -141,6 +141,7 @@ fn filter_headers(name: &str, variants: &[(&str, &str)]) {
 fn main() {
     let rgb = ("PF_RGB_WORDS", "_rgb");
     filter_headers("cube", &[rgb]);
+    filter_headers("rgb", &[("PF_RGB_FOLD", "_fold")]);
     filter_headers(
         "cube_centers",
         &[

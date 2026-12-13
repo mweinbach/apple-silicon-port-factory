@@ -33,6 +33,17 @@ inline float4 pf_rgb_finish(uint4 largest, float4 value) {
 
 template<uint Fraction>
 inline float4 pf_packed_result(PFRgbSum<Fraction> sum) {
+#if defined(PF_RGB_FOLD)
+    // At most 60 significant bits. For an empty high word clz(0)
+    // returns 32, so drop is zero and the masked high shift is safe.
+    // Shifting the top word back recovers every retained low bit.
+    uint4 k = clz(sum.hi);
+    uint4 drop = 32u - k;
+    uint4 top = (sum.hi << (k & 31u)) | (sum.lo >> drop);
+    uint4 v = top | uint4((top << drop) != sum.lo);
+    float4 scale = as_type<float4>((127u - Fraction + drop) << 23);
+    return pf_rgb_finish(sum.largest, float4(v) * scale);
+#else
     // Keep 32 leading bits and OR the remaining bits into the low bit.
     // The sticky bit is below the halfway bit of the binary32 conversion.
     uint4 k = clamp(clz(sum.hi), 1u, 31u);
@@ -40,9 +51,26 @@ inline float4 pf_packed_result(PFRgbSum<Fraction> sum) {
     float4 scale = as_type<float4>((159u - Fraction - k) << 23);
     float small = as_type<float>((127u - Fraction) << 23);
     return pf_rgb_finish(sum.largest, select(float4(v) * scale, float4(sum.lo) * small, sum.hi == 0u));
+#endif
 }
 
 inline float4 pf_packed_thirds(PFRgbSum<36> sum) {
+#if defined(PF_RGB_FOLD)
+    // At most 60 significant bits. For an empty high word clz(0)
+    // returns 32, so drop is zero and the masked high shift is safe.
+    // Shifting the top word back recovers every retained low bit.
+    uint4 k = clz(sum.hi);
+    uint4 drop = 32u - k;
+    uint4 top = (sum.hi << (k & 31u)) | (sum.lo >> drop);
+    // Normalize the low-only case before dividing so the quotient
+    // keeps at least 30 bits. The all-zero numerator remains zero.
+    uint4 extra = select(uint4(0u), min(clz(sum.lo), 31u), sum.hi == 0u);
+    uint4 n = top << extra;
+    uint4 q = n / 3u;
+    uint4 sticky = uint4((q * 3u != n) | ((top << drop) != sum.lo));
+    float4 scale = as_type<float4>((91u + drop - extra) << 23);
+    return pf_rgb_finish(sum.largest, float4(q | sticky) * scale);
+#else
     // The normalized quotient retains at least 30 significant bits.
     // Both the remainder and the discarded numerator bits count as sticky.
     bool4 small = sum.hi == 0u;
@@ -54,4 +82,5 @@ inline float4 pf_packed_thirds(PFRgbSum<36> sum) {
     uint4 sticky = uint4((q * 3u != n) | (!small & ((sum.lo << k) != 0u)));
     float4 scale = as_type<float4>(select(123u - k, 91u - r, small) << 23);
     return pf_rgb_finish(sum.largest, float4(q | sticky) * scale);
+#endif
 }
