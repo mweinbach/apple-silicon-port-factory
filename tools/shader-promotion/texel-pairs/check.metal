@@ -2,7 +2,7 @@
 using namespace metal;
 
 struct Sample {
-    uint4 plain[4], rows[4], columns[4], scalar[4], upper, clamped;
+    uint4 plain[4], rows[4], columns[4], scalar[4], upper, clamped, rim[5], pair[4], center[2];
 };
 
 // K = 0 clamps positive neighbors. K = -1 clamps negative neighbors.
@@ -42,6 +42,44 @@ inline Sample quartet(texture2d<float, access::read> t, int2 coord, uint level) 
     // A pair with an edge sampler would then change its value.
     r.upper = as_type<uint4>(t.read(uint2(coord + 1), level));
     r.clamped = as_type<uint4>(t.read(point, coord, int2(1), level));
+    // The other five taps of a 3x3 stencil clamp negative coordinates
+    // to zero and preserve out-of-range positive coordinates. Keep
+    // the explicit reference independent of the sampler address modes.
+    if (K == 0) {
+        int2 low = max(coord - 1, int2(0));
+        r.rim[0] = as_type<uint4>(t.read(uint2(low.x, coord.y + 1), level));
+        r.rim[1] = as_type<uint4>(t.read(uint2(coord.x, coord.y + 1), level));
+        r.rim[2] = as_type<uint4>(t.read(uint2(coord.x + 1, low.y), level));
+        r.rim[3] = as_type<uint4>(t.read(uint2(coord.x + 1, coord.y), level));
+        r.rim[4] = r.upper;
+        for (uint p = 0; p < 4; ++p) r.pair[p] = r.rim[p];
+        r.center[0] = r.rim[1];
+        r.center[1] = r.rim[3];
+    } else {
+        constexpr sampler bottom(s_address::clamp_to_edge, t_address::clamp_to_border,
+                                 border_color::transparent_black, filter::nearest, mip_filter::nearest);
+        constexpr sampler right(s_address::clamp_to_border, t_address::clamp_to_edge,
+                                border_color::transparent_black, filter::nearest, mip_filter::nearest);
+        constexpr sampler border(address::clamp_to_border, border_color::transparent_black,
+                                 filter::nearest, mip_filter::nearest);
+        r.rim[0] = as_type<uint4>(t.read(bottom, coord, int2(-1, 1), level));
+        r.rim[1] = as_type<uint4>(t.read(bottom, coord, int2(0, 1), level));
+        r.rim[2] = as_type<uint4>(t.read(right, coord, int2(1, -1), level));
+        r.rim[3] = as_type<uint4>(t.read(right, coord, int2(1, 0), level));
+        auto south = t.block_read<2, 1>(bottom, coord, int2(-1, 1), level);
+        auto east = t.block_read<1, 2>(right, coord, int2(1, -1), level);
+        r.pair[0] = as_type<uint4>(south.value<0, 0>());
+        r.pair[1] = as_type<uint4>(south.value<1, 0>());
+        r.pair[2] = as_type<uint4>(east.value<0, 0>());
+        r.pair[3] = as_type<uint4>(east.value<0, 1>());
+        r.center[0] = as_type<uint4>(t.read(border, coord, int2(0, 1), level));
+        r.center[1] = as_type<uint4>(t.read(border, coord, int2(1, 0), level));
+#if defined(WRONG_BORDER)
+        r.rim[4] = as_type<uint4>(t.read(point, coord, int2(1, 1), level));
+#else
+        r.rim[4] = as_type<uint4>(t.read(border, coord, int2(1, 1), level));
+#endif
+    }
     return r;
 }
 

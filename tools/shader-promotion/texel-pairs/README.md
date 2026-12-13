@@ -13,13 +13,22 @@ Every origin is inside the selected mip, including the last row and
 column. Negative offsets at zero and positive offsets at the last
 texel must clamp **per texel**.
 
-The seven configurations cover single-channel and four-channel float,
-signed half values, R11G11B10, normalized and sRGB data, and a view
-with reordered channels and a constant. The test varies the first
+The nine configurations cover single-channel and four-channel float,
+signed half values, R11G11B10, normalized and sRGB data, and three views
+with reordered channels, missing alpha and swizzle constants. The test varies the first
 visible mip and the length of the view. It also checks non-square and
 odd dimensions and one-texel mips. The CPU independently predicts
 the exact pixels for all four floating-point formats. For normalized
 views the reference includes the device's own decoding.
+
+The five other neighbors of a 3×3 stencil clamp negative coordinates
+to zero. Positive offsets can go out of bounds. This probe uses
+per-axis edge and transparent border modes, then checks each component
+against the original integer reads. It covers scalar and paired reads
+and checks both ways of addressing the two axial offsets. A negative
+control incorrectly
+clamps the upper diagonal. The verifier must detect the discrepancy
+with validation active.
 
 The edge control reads the unclamped positive diagonal and verifies
 that clamping changes it exactly when it is out of bounds. A compiler

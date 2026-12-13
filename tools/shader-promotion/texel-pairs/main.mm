@@ -13,9 +13,9 @@
 using Word = uint32_t;
 struct Pixel { Word c[4]; };
 struct Sample {
-    Pixel plain[4], rows[4], columns[4], scalar[4], upper, clamped;
+    Pixel plain[4], rows[4], columns[4], scalar[4], upper, clamped, rim[5], pair[4], center[2];
 };
-static_assert(sizeof(Sample) == 288);
+static_assert(sizeof(Sample) == 464);
 
 static void require(bool ok, const char *why, NSError *err = nil) {
     if (ok) return;
@@ -31,7 +31,7 @@ struct Format {
     MTLPixelFormat metal;
     Word channels, bytesPerPixel;
     bool normalized = false;
-    bool swizzle = false;
+    Word swizzle = 0;
 };
 
 static Word bits(float f) { return std::bit_cast<Word>(f); }
@@ -94,12 +94,35 @@ static void upload(id<MTLTexture> t, Format f, Word mip, Word w, Word h) {
 }
 
 struct Stats {
-    size_t samples = 0, checks = 0, direct = 0, border = 0, views = 0, faults = 0;
+    size_t samples = 0, checks = 0, direct = 0, border = 0, views = 0, faults = 0, rim = 0, mismatches[4] = {};
 };
 
 static void inspect(const Sample *rows, Word base, Word level, Word w, Word h, Format fmt, Stats &counts) {
     for (Word y = 0; y < h; ++y) {
         for (Word x = 0; x < w; ++x) {
+            const Sample *p = rows + 2 * (y * w + x);
+            for (Word i = 0; i < 5; ++i) {
+                const Word sx[] = {x ? x - 1 : 0, x, x + 1, x + 1, x + 1};
+                const Word sy[] = {y + 1, y + 1, y ? y - 1 : 0, y, y + 1};
+                Pixel a = p[0].rim[i], b = p[1].rim[i];
+                if (!fmt.normalized)
+                    require(equal(a, expected(w, h, base + level, sx[i], sy[i], fmt)), "host edge");
+                for (Word c = 0; c < 4; ++c) if (a.c[c] != b.c[c]) {
+                    if (!counts.mismatches[c]) fprintf(stderr,
+                        "border mismatch fmt=%lu swizzle=%u base=%u mip=%u x=%u y=%u i=%u c=%u expected=%08x got=%08x\n",
+                        (unsigned long)fmt.metal, fmt.swizzle, base, level, x, y, i, c, a.c[c], b.c[c]);
+                    ++counts.mismatches[c];
+                }
+                ++counts.rim;
+                if (i < 4) {
+                    require(equal(a, p[1].pair[i]), "asymmetric pair");
+                    ++counts.rim;
+                }
+                if (i == 1 || i == 3) {
+                    require(equal(a, p[1].center[i / 2]), "axial border");
+                    ++counts.rim;
+                }
+            }
             for (int k : {0,-1}) {
                 const Sample &s = rows[2 * (y * w + x) + size_t(-k)];
                 ++counts.samples;
@@ -156,7 +179,9 @@ static void run(bool validate) {
         {MTLPixelFormatRG11B10Float, 3, 4},
         {MTLPixelFormatRGBA8Unorm, 4, 4, true},
         {MTLPixelFormatRGBA8Unorm_sRGB, 4, 4, true},
-        {MTLPixelFormatRGBA8Unorm, 4, 4, true, true},
+        {MTLPixelFormatRGBA8Unorm, 4, 4, true, 1},
+        {MTLPixelFormatRGBA8Unorm, 4, 4, true, 2},
+        {MTLPixelFormatR8Unorm, 1, 1, true, 3},
     };
     Stats stats;
     for (auto shape : shapes) for (auto fmt : formats) @autoreleasepool {
@@ -172,9 +197,15 @@ static void run(bool validate) {
         for (Word base = 0; base < levels; ++base) @autoreleasepool {
             Word span = base && levels - base > 1 ? levels - base - 1 : levels - base;
             auto channels = MTLTextureSwizzleChannelsDefault;
-            if (fmt.swizzle) {
+            if (fmt.swizzle == 1) {
                 channels = MTLTextureSwizzleChannelsMake(MTLTextureSwizzleBlue, MTLTextureSwizzleRed,
                                                           MTLTextureSwizzleGreen, MTLTextureSwizzleOne);
+            } else if (fmt.swizzle == 2) {
+                channels = MTLTextureSwizzleChannelsMake(MTLTextureSwizzleOne, MTLTextureSwizzleAlpha,
+                                                          MTLTextureSwizzleBlue, MTLTextureSwizzleZero);
+            } else if (fmt.swizzle == 3) {
+                channels = MTLTextureSwizzleChannelsMake(MTLTextureSwizzleAlpha, MTLTextureSwizzleRed,
+                                                          MTLTextureSwizzleOne, MTLTextureSwizzleRed);
             }
             auto view = [texture newTextureViewWithPixelFormat:fmt.metal textureType:MTLTextureType2D
                         levels:NSMakeRange(base, span) slices:NSMakeRange(0, 1) swizzle:channels];
@@ -218,7 +249,10 @@ static void run(bool validate) {
     }
     printf("views=%zu stencils=%zu check=%zu direct=%zu upper=%zu faults=%zu\n",
             stats.views, stats.samples, stats.checks, stats.direct, stats.border, stats.faults);
+    printf("rim=%zu differing=%zu,%zu,%zu,%zu\n", stats.rim, stats.mismatches[0],
+           stats.mismatches[1], stats.mismatches[2], stats.mismatches[3]);
     require(stats.direct && stats.border && !stats.faults, "block reads");
+    for (auto n : stats.mismatches) require(!n, "border reads");
 }
 int main(int argc, char **argv) {
     require(argc == 2 && (!strcmp(argv[1], "0") || !strcmp(argv[1], "1")), "validation mode");
