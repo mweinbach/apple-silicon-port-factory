@@ -1,6 +1,8 @@
 //! Closed forms for independent integer recurrences in counted self-loops.
 //! The ordinary final trip still runs, including the arithmetic flag writer.
 
+mod series;
+
 use super::*;
 use crate::emu::fast::loops::recurrence::WINDOW;
 use fast::*;
@@ -155,6 +157,9 @@ fn independent(ops: &[FastOp], counter: u8) -> Option<([Affine; 8], usize)> {
 
 impl Tr<'_> {
     pub(super) fn batch_integer(&mut self, end: usize, counter: u8, wide: bool) -> bool {
+        if self.counter_series(end, counter, wide) {
+            return true;
+        }
         let body = &self.ops[..end];
         let c = g(counter);
         if let [op] = body {

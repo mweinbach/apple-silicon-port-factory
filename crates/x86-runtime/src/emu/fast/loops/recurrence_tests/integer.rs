@@ -84,3 +84,125 @@ fn dependent_or_mixed_width_updates_cannot_look_invariant() {
         a.add(rax, r8).unwrap();
     });
 }
+
+#[test]
+fn counter_scans_match_partial_and_wrapping_windows() {
+    check_kernel(|a| {
+        a.bsr(rsi, r9).unwrap();
+        a.add(r8, rsi).unwrap();
+    });
+    check_kernel(|a| {
+        a.popcnt(rsi, r9).unwrap();
+        a.add(r8, rsi).unwrap();
+    });
+    check_kernel(|a| {
+        a.bsr(edx, r9d).unwrap();
+        a.add(eax, edx).unwrap();
+    });
+    check_kernel(|a| {
+        a.popcnt(r11d, r9d).unwrap();
+        a.add(ecx, r11d).unwrap();
+    });
+    check_kernel(|a| {
+        a.bsr(r8, r9).unwrap();
+        a.add(r8, r8).unwrap();
+    });
+}
+
+#[test]
+fn shifting_and_crc_keep_byte_order_and_live_suffixes() {
+    check_kernel(|a| {
+        a.shl(r12, 3).unwrap();
+        a.xor(r12, r9).unwrap();
+    });
+    check_kernel(|a| {
+        a.shr(edx, 1).unwrap();
+        a.xor(edx, r9d).unwrap();
+    });
+    check_kernel(|a| {
+        a.shr(rax, 63).unwrap();
+        a.xor(rax, r9).unwrap();
+    });
+    if crate::emu::features::host().has(crate::emu::features::HostFeatures::CRC32) {
+        check_kernel(|a| a.crc32(eax, r9b).unwrap());
+        check_kernel(|a| a.crc32(r15, r9b).unwrap());
+    }
+}
+
+#[test]
+fn paired_adds_keep_carries_and_invariant_operands() {
+    check_kernel(|a| {
+        a.add(rcx, rdx).unwrap();
+        a.adc(rax, 7).unwrap();
+    });
+    check_kernel(|a| {
+        a.add(r8d, edi).unwrap();
+        a.adc(eax, -0x4433_2211).unwrap();
+    });
+    check_kernel(|a| {
+        a.add(rax, r8).unwrap();
+        a.adc(r8, -5).unwrap();
+    });
+    check_kernel(|a| {
+        a.add(rcx, r9).unwrap();
+        a.adc(rax, -3).unwrap();
+    });
+}
+
+#[test]
+fn selects_keep_high_bits_previous_values_and_last_pair() {
+    check_kernel(|a| {
+        a.test(r9d, 1).unwrap();
+        a.setne(dl).unwrap();
+        a.add(rax, rdx).unwrap();
+    });
+    check_kernel(|a| {
+        a.test(r9, 0x8a).unwrap();
+        a.sete(r8b).unwrap();
+        a.add(esi, r8d).unwrap();
+    });
+    check_kernel(|a| {
+        a.test(r9d, 1).unwrap();
+        a.cmovne(rdx, r9).unwrap();
+        a.add(rax, rdx).unwrap();
+    });
+    check_kernel(|a| {
+        a.test(r9, 1).unwrap();
+        a.cmove(esi, r9d).unwrap();
+        a.add(eax, esi).unwrap();
+    });
+    check_kernel(|a| {
+        a.test(r9d, 1).unwrap();
+        a.cmovne(rax, r9).unwrap();
+        a.add(rax, rax).unwrap();
+    });
+}
+
+#[test]
+fn counter_windows_cover_every_low_byte_and_power_of_two_crossings() {
+    let mut scans = Vec::new();
+    for wide in [false, true] {
+        scans.push(Native::compile(&loop_bytes(wide, |a| {
+            a.popcnt(rcx, r9).unwrap();
+            a.add(rax, rcx).unwrap();
+        })));
+        scans.push(Native::compile(&loop_bytes(wide, |a| {
+            a.bsr(r12, r9).unwrap();
+            a.add(r14, r12).unwrap();
+        })));
+        if crate::emu::features::host().has(crate::emu::features::HostFeatures::CRC32) {
+            scans.push(Native::compile(&loop_bytes(wide, |a| {
+                a.crc32(r8d, r9b).unwrap();
+            })));
+        }
+    }
+    let mut cpu = input();
+    for residue in 0..256 {
+        cpu.gpr[0] = 0xc58b_c90f_d7f5_db17u64.wrapping_mul(residue);
+        cpu.gpr[8] = !cpu.gpr[0];
+        cpu.gpr[9] = (1 << (9 + residue % 23)) + residue;
+        for native in &mut scans {
+            native.check_partial(&cpu, 257 * native.ops.len() as i64);
+        }
+    }
+}
