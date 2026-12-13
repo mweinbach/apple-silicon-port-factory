@@ -24,8 +24,8 @@ impl Tr<'_> {
         if op.kind == K_YMM_LANE && op.w == 0 && sub == 2 && src == dst && op.imm & 0x88 == 0 {
             // Both VPERM2x128 operands name the running pair. Without
             // forced zeros the map either swaps, repeats one half, or is
-            // the identity, so applying it WINDOW+1 times equals one.
-            self.fixed_window(wide, c, false, |_| {});
+            // the identity, so applying it an odd number of times equals one.
+            self.composed_window(wide, c, false, 64, |_, _| {});
             return true;
         }
         let mode = op.w & 3;
@@ -43,13 +43,13 @@ impl Tr<'_> {
             (K_VSHUF_RR, VS_PSHUFB) => None,
             _ => return false,
         };
-        self.fixed_window(wide, c, false, |tr| {
+        self.composed_window(wide, c, false, 64, |tr, trips| {
             let a = &mut tr.a;
             let mut apply = |d, s| {
                 if let Some(lane) = size {
                     // Multiplication modulo the lane width is associative.
                     a.neon_3same(false, lane, 19, 0, s, s);
-                    for _ in 1..WINDOW.trailing_zeros() {
+                    for _ in 1..trips.trailing_zeros() {
                         a.neon_3same(false, lane, 19, 0, 0, 0);
                     }
                     a.neon_3same(false, lane, 19, d, d, 0);
@@ -61,7 +61,7 @@ impl Tr<'_> {
                     a.mov_imm(false, T0, 0x8f);
                     a.v_dup(0, 0, T0);
                     a.v_and(0, s, 0);
-                    for _ in 0..WINDOW.trailing_zeros() {
+                    for _ in 0..trips.trailing_zeros() {
                         a.v_cmlt0(0, 1, 0);
                         a.v_tbl1(0, 0, 0);
                         a.v_orr(0, 0, 1);

@@ -3,7 +3,6 @@
 
 use super::*;
 
-const BITS: u32 = WINDOW.trailing_zeros();
 const _: () = assert!(WINDOW == 256);
 
 impl Tr<'_> {
@@ -37,8 +36,8 @@ impl Tr<'_> {
                     && next.r1 == index
                     && d == t
                 {
-                    self.fixed_window(wide, c, x, |tr| {
-                        shift_xor(&mut tr.a, x, d, c, op.x == SHIFT_SHR, op.imm as u32)
+                    self.composed_window(wide, c, x, 64, |tr, trips| {
+                        shift_xor(&mut tr.a, x, d, c, op.x == SHIFT_SHR, op.imm as u32, trips)
                     });
                 } else if matches!(op.kind, K_BSR_RR | K_POPCNT_RR)
                     && op.r1 == index
@@ -50,11 +49,11 @@ impl Tr<'_> {
                 {
                     // The scanned values must all be nonzero at the
                     // operand width. Reject a truncated 64-bit counter.
-                    self.fixed_window(wide, c, x, |tr| {
+                    self.composed_window(wide, c, x, 64, |tr, trips| {
                         if op.kind == K_BSR_RR {
-                            bsr_sum(&mut tr.a, x, d, c);
+                            bsr_sum(&mut tr.a, x, d, c, trips);
                         } else {
-                            population_sum(&mut tr.a, x, d, c);
+                            population_sum(&mut tr.a, x, d, c, trips);
                         }
                     });
                 } else if op.kind == K_ALU_RR
@@ -65,13 +64,14 @@ impl Tr<'_> {
                     && op.r1 < RNONE
                     && ![index, op.r0, next.r0].contains(&op.r1)
                 {
-                    self.fixed_window(wide, c, false, |tr| {
+                    self.composed_window(wide, c, false, 64, |tr, trips| {
+                        let bits = trips.trailing_zeros();
                         // One double-width integer add with a loop-invariant
                         // addend. Include the bits shifted out of its low half.
                         let a = &mut tr.a;
-                        a.lsr_i(x, T0, g(op.r1), u32::from(op.w) - BITS);
-                        a.add_imm(x, T0, T0, (next.imm << BITS) as i64);
-                        a.addsub_rr(x, false, true, t, t, g(op.r1), BITS);
+                        a.lsr_i(x, T0, g(op.r1), u32::from(op.w) - bits);
+                        a.add_imm(x, T0, T0, (next.imm << bits) as i64);
+                        a.addsub_rr(x, false, true, t, t, g(op.r1), bits);
                         a.adcs(x, false, d, d, T0);
                     });
                 } else {
@@ -102,14 +102,15 @@ impl Tr<'_> {
                 let t = g(select.r0);
                 let nz = select.x == 6;
                 if select.kind == K_SETCC_R {
-                    // Exactly 2^(8-popcount(mask)) low bytes pass TEST Z.
+                    // A complete byte period is necessary for the mask.
                     // SETcc leaves the other bytes of the source intact.
-                    let zeros = WINDOW >> op.imm.count_ones();
-                    let ones = if nz { WINDOW - zeros } else { zeros };
-                    self.fixed_window(wide, c, false, |tr| {
+                    self.composed_window(wide, c, false, WINDOW, |tr, trips| {
+                        let bits = trips.trailing_zeros();
+                        let zeros = trips >> op.imm.count_ones();
+                        let ones = if nz { trips - zeros } else { zeros };
                         let a = &mut tr.a;
                         a.logic_ri(x, 0, T0, t, enc_logic_imm(!255, x).unwrap());
-                        a.addsub_rr(x, false, false, d, d, T0, BITS);
+                        a.addsub_rr(x, false, false, d, d, T0, bits);
                         a.addsub_ri(x, false, false, d, d, ones, false);
                     });
                 } else if select.kind == K_CMOV_RR
@@ -117,8 +118,8 @@ impl Tr<'_> {
                     && select.w == sum.w
                     && op.imm == 1
                 {
-                    self.fixed_window(wide, c, x, |tr| {
-                        alternating_select(&mut tr.a, x, d, t, c, nz)
+                    self.composed_window(wide, c, x, 64, |tr, trips| {
+                        alternating_select(&mut tr.a, x, d, t, c, nz, trips)
                     });
                 } else {
                     return false;
@@ -130,13 +131,14 @@ impl Tr<'_> {
     }
 }
 
-fn alternating_select(a: &mut Asm, x: bool, d: u32, t: u32, c: u32, nz: bool) {
+fn alternating_select(a: &mut Asm, x: bool, d: u32, t: u32, c: u32, nz: bool, trips: u32) {
+    let bits = trips.trailing_zeros();
     // A match on the first trip gives pairs c,c,c-2,c-2,... .
     // A miss uses the old destination once, then c-1,c-1,c-3,c-3,...
-    // and an unpaired c-WINDOW+1. The two sums differ by t-c-1.
-    a.addsub_rr(x, false, false, d, d, c, BITS);
-    a.add_imm(x, d, d, -i64::from(WINDOW * (WINDOW / 2 - 1)));
-    a.addsub_ri(x, true, false, T0, c, WINDOW - 2, false);
+    // and an unpaired c-trips+1. The two sums differ by t-c-1.
+    a.addsub_rr(x, false, false, d, d, c, bits);
+    a.add_imm(x, d, d, -i64::from(trips * (trips / 2 - 1)));
+    a.addsub_ri(x, true, false, T0, c, trips - 2, false);
     a.logic_ri(false, 3, ZR, c, enc_logic_imm(1, false).unwrap());
     let paired = a.bcond(if nz { NE } else { EQ });
     a.addsub_rr(x, true, false, T1, t, c, 0);
@@ -147,11 +149,12 @@ fn alternating_select(a: &mut Asm, x: bool, d: u32, t: u32, c: u32, nz: bool) {
     a.mov_rr(x, t, T0);
 }
 
-fn population_sum(a: &mut Asm, x: bool, d: u32, c: u32) {
-    // Every low byte occurs once. The high part h = c >> 8 occurs
-    // (c & 255) + 1 times and h-1 fills the rest. Subtracting one
+fn population_sum(a: &mut Asm, x: bool, d: u32, c: u32, trips: u32) {
+    let bits = trips.trailing_zeros();
+    // Each low residue occurs once. The quotient h = c / trips occurs
+    // (c % trips) + 1 times and h-1 fills the rest. Subtracting one
     // changes its population by trailing_zeros(h) - 1, since h != 0.
-    a.lsr_i(x, T0, c, BITS);
+    a.lsr_i(x, T0, c, bits);
     a.fmov_gf(true, 0, T0);
     a.v_cnt_8b(0, 0);
     a.v_addv_8b(0, 0);
@@ -159,20 +162,20 @@ fn population_sum(a: &mut Asm, x: bool, d: u32, c: u32) {
     a.rbit(x, T0, T0);
     a.clz(x, T0, T0);
     a.addsub_ri(false, true, false, T0, T0, 1, false);
-    a.ubfx(T2, c, 0, BITS);
-    a.mov_imm(false, T3, u64::from(WINDOW - 1));
+    a.ubfx(T2, c, 0, bits);
+    a.mov_imm(false, T3, u64::from(trips - 1));
     a.addsub_rr(false, true, false, T2, T3, T2, 0);
-    a.lsl_i(false, T1, T1, BITS);
+    a.lsl_i(false, T1, T1, bits);
     a.madd(false, T0, T0, T2, T1);
-    a.addsub_ri(false, false, false, T0, T0, WINDOW * BITS / 2, false);
+    a.addsub_ri(false, false, false, T0, T0, trips * bits / 2, false);
     a.addsub_rr(x, false, false, d, d, T0, 0);
 }
 
-fn bsr_sum(a: &mut Asm, x: bool, d: u32, c: u32) {
+fn bsr_sum(a: &mut Asm, x: bool, d: u32, c: u32, trips: u32) {
     // Sum floor(log2 i) from 1 to n by counting the powers of two
     // reached. F(n) = (n+1)*h - 2*2^h + 2, h=floor(log2 n).
     // Both endpoints are positive. The constant cancels in F(c)-F(c-W).
-    a.addsub_ri(x, true, false, T4, c, WINDOW, false);
+    a.addsub_ri(x, true, false, T4, c, trips, false);
     for (n, subtract) in [(c, false), (T4, true)] {
         a.clz(x, T0, n);
         a.mov_imm(false, T1, if x { 63 } else { 31 });
@@ -185,10 +188,10 @@ fn bsr_sum(a: &mut Asm, x: bool, d: u32, c: u32) {
     }
 }
 
-fn shift_xor(a: &mut Asm, x: bool, d: u32, c: u32, right: bool, shift: u32) {
+fn shift_xor(a: &mut Asm, x: bool, d: u32, c: u32, right: bool, shift: u32, trips: u32) {
     // All earlier bits shift out. Replay only the suffix that survives.
     let steps = (if x { 64u32 } else { 32 }).div_ceil(shift);
-    a.addsub_ri(x, true, false, T0, c, WINDOW - steps, false);
+    a.addsub_ri(x, true, false, T0, c, trips - steps, false);
     a.mov_imm(false, T1, steps.into());
     let top = a.pos;
     a.logic_rr(x, 2, d, T0, d, right.into(), shift);

@@ -190,11 +190,13 @@ fn packed_powers_handle_lane_overflow_zero_selectors_and_aliases() {
         let mut native = Native::compile(&bytes);
         // SAFETY: Both entries refer to the same live, immutable guest code.
         let mut batch = unsafe { VerifyAotBatch::build(&[native.ip], 1) }.unwrap();
-        let emitted = batch
-            .hot_words(native.ip)
-            .iter()
-            .any(|word| word & 0x7fff_fc1f == 0x7104_001f);
-        assert_eq!(emitted, case < 9, "window for case {case}");
+        for trips in [64, 512] {
+            let emitted = batch
+                .hot_words(native.ip)
+                .iter()
+                .any(|word| word & 0x7fff_fc1f == 0x7100_001f | (trips << 10));
+            assert_eq!(emitted, case < 9, "case {case}, {trips} trips");
+        }
         unsafe { batch.apply_intra_links() };
         let (enter, entry) = batch.block_entry(native.ip).unwrap();
         for (stub, code) in [(None, native.code), (Some(enter), entry)] {
@@ -210,7 +212,7 @@ fn packed_powers_handle_lane_overflow_zero_selectors_and_aliases() {
                 ] {
                     cpu.xmm[1] = mask;
                     cpu.ymm_hi[1] = mask.rotate_right(32);
-                    for n in [1u32, 255, 256, 257, 258, 513, 1029] {
+                    for n in [1u32, 64, 65, 255, 256, 257, 258, 512, 513, 1029] {
                         cpu.gpr[9] = n.into();
                         native.check(&cpu, n);
                     }

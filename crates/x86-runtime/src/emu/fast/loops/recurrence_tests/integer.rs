@@ -3,24 +3,34 @@ use super::*;
 fn check_kernel(f: impl Fn(&mut CodeAssembler)) {
     for wide in [false, true] {
         let mut native = Native::compile(&loop_bytes(wide, &f));
-        let mut cpu = input();
-        cpu.gpr[0] = 0x9137_6f83_0d75_000d;
-        cpu.gpr[8] = 0x6786_8758_9df0_4401;
-        for n in [1, 7, 255, 256, 257, 258, 511, 514, 1623] {
-            cpu.gpr[9] = n.into();
-            native.check(&cpu, n);
-            if !wide {
-                cpu.gpr[9] |= 0xdef0_cafe_0000_0000;
+        // SAFETY: Both entries and the immutable guest block stay live.
+        let mut batch = unsafe { crate::emu::aot::VerifyAotBatch::build(&[native.ip], 1) }.unwrap();
+        unsafe { batch.apply_intra_links() };
+        let (enter, entry) = batch.block_entry(native.ip).unwrap();
+        for (stub, code) in [(None, native.code), (Some(enter), entry)] {
+            native.enter = stub;
+            native.code = code;
+            let mut cpu = input();
+            cpu.gpr[0] = 0x9137_6f83_0d75_000d;
+            cpu.gpr[8] = 0x6786_8758_9df0_4401;
+            for n in [
+                1, 7, 64, 65, 66, 255, 256, 257, 258, 511, 512, 513, 514, 1623,
+            ] {
+                cpu.gpr[9] = n.into();
                 native.check(&cpu, n);
+                if !wide {
+                    cpu.gpr[9] |= 0xdef0_cafe_0000_0000;
+                    native.check(&cpu, n);
+                }
             }
-        }
-        // Exercise both wraparound and wide counters. In particular,
-        // allow a partial run to end immediately after a full window.
-        for start in [0, u64::MAX, (1 << 32) + 2075] {
-            cpu.gpr[9] = start;
-            for n in [256, 257, 515] {
-                for extra in [-1, 0, 1] {
-                    native.check_partial(&cpu, n * native.ops.len() as i64 + extra);
+            // Exercise both wraparound and wide counters. In particular,
+            // allow a partial run to end immediately after a full window.
+            for start in [0, u64::MAX, (1 << 32) + 2075] {
+                cpu.gpr[9] = start;
+                for n in [64, 65, 256, 257, 512, 513, 515] {
+                    for extra in [-1, 0, 1] {
+                        native.check_partial(&cpu, n * native.ops.len() as i64 + extra);
+                    }
                 }
             }
         }

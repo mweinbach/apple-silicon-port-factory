@@ -95,7 +95,51 @@ impl Tr<'_> {
         trips: u32,
         emit: impl FnOnce(&mut Self),
     ) {
-        debug_assert!((1..=WINDOW).contains(&trips));
+        let reject = self.reserve_trips(wide, c, reads_high, trips);
+        emit(self);
+        self.a.addsub_ri(wide, true, false, c, c, trips, false);
+        for at in reject.into_iter().flatten() {
+            self.a.bind(at);
+        }
+    }
+
+    /// Closed forms with no failure once the counter and budget admit
+    /// them. Spend extra code space in optimized AOT on a longer span and
+    /// a short tail. Keep the single compact emission in dynamic blocks.
+    /// Both paths leave at least one ordinary iteration for live outputs.
+    pub(super) fn composed_window(
+        &mut self,
+        wide: bool,
+        c: u32,
+        reads_high: bool,
+        tail: u32,
+        emit: impl Fn(&mut Self, u32),
+    ) {
+        debug_assert!(tail.is_power_of_two() && (64..=WINDOW).contains(&tail));
+        if !self.aot || !aot_opt_enabled() {
+            self.fixed_window(wide, c, reads_high, |tr| emit(tr, WINDOW));
+            return;
+        }
+        const LONG: u32 = WINDOW * 2;
+        let short = self.reserve_trips(wide, c, reads_high, LONG);
+        emit(self, LONG);
+        self.a.addsub_ri(wide, true, false, c, c, LONG, false);
+        let done = self.a.b();
+        for at in short.into_iter().flatten() {
+            self.a.bind(at);
+        }
+        self.fixed_trips(wide, c, reads_high, tail, |tr| emit(tr, tail));
+        self.a.bind(done);
+    }
+
+    fn reserve_trips(
+        &mut self,
+        wide: bool,
+        c: u32,
+        reads_high: bool,
+        trips: u32,
+    ) -> [Option<usize>; 3] {
+        debug_assert!((1..=WINDOW * 2).contains(&trips));
         self.a.addsub_ri(wide, true, true, ZR, c, trips, false);
         let short = self.a.bcond(LS);
         // A 64-bit read can see pre-existing high bits until the
@@ -109,13 +153,7 @@ impl Tr<'_> {
         self.a.addsub_rr(true, true, true, ZR, XBUD, T0, 0);
         let limited = self.a.bcond(LT);
         self.a.addsub_rr(true, true, false, XBUD, XBUD, T0, 0);
-        emit(self);
-        self.a.addsub_ri(wide, true, false, c, c, trips, false);
-        self.a.bind(limited);
-        if let Some(at) = dirty {
-            self.a.bind(at);
-        }
-        self.a.bind(short);
+        [Some(short), dirty, Some(limited)]
     }
 
     /// Run one full rounding proof per independent low lane. Each guest

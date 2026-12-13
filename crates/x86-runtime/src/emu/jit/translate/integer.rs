@@ -80,10 +80,10 @@ impl Affine {
         Some(())
     }
 
-    fn window(mut self, counter: u8) -> Self {
+    fn window(mut self, counter: u8, trips: u32) -> Self {
         // Compose two adjacent n-trip runs. The second sees counter - n.
         // Repeated squaring needs no division, even for an even multiplier.
-        for i in 0..WINDOW.trailing_zeros() {
+        for i in 0..trips.trailing_zeros() {
             let delta = if self.src == counter {
                 self.b * W(1 << i)
             } else {
@@ -144,13 +144,12 @@ fn independent(ops: &[FastOp], counter: u8) -> Option<([Affine; 8], usize)> {
         lanes[slot].append(op)?;
         writes |= 1 << op.r0;
     }
-    for lane in &mut lanes[..len] {
+    for lane in &lanes[..len] {
         // Reject cross-destination dependencies regardless of order or
         // width, including a later 32-bit write to a 64-bit source.
         if lane.src != RNONE && writes & (1 << lane.src) != 0 {
             return None;
         }
-        *lane = lane.window(counter);
     }
     Some((lanes, len))
 }
@@ -171,16 +170,16 @@ impl Tr<'_> {
                     // width of fixed rotates, are the identity. The final
                     // ordinary 32-bit write zero extends the result.
                     K_BSWAP_R | K_ROT_RI if op.kind == K_BSWAP_R || op.x <= 1 => {
-                        self.fixed_window(wide, c, false, |_| {});
+                        self.composed_window(wide, c, false, 64, |_, _| {});
                         return true;
                     }
                     K_ALU_RR if op.x == A_XOR && op.r1 == counter => {
-                        self.fixed_window(wide, c, x, |tr| {
+                        self.composed_window(wide, c, x, 64, |tr, trips| {
                             // XOR of each aligned group of four is zero.
                             // For c odd the two edge pairs also cancel.
-                            // For c even only c and c - WINDOW survive.
+                            // For c even only c and c - trips survive.
                             let odd = tr.a.tbnz(c, 0);
-                            tr.a.addsub_ri(x, true, false, T0, c, WINDOW, false);
+                            tr.a.addsub_ri(x, true, false, T0, c, trips, false);
                             tr.a.logic_rr(x, 2, T0, T0, c, 0, 0);
                             tr.a.logic_rr(x, 2, d, d, T0, 0, 0);
                             tr.a.bind(odd);
@@ -203,7 +202,7 @@ impl Tr<'_> {
         let reads_high = lanes[..len]
             .iter()
             .any(|p| p.src == counter && p.width == 64);
-        self.fixed_window(wide, c, reads_high, |tr| {
+        let apply = |tr: &mut Self, trips| {
             // The decoder groups LFENCE with MFENCE and SFENCE. Preserve
             // execution ordering as well as data ordering on both sides
             // of the combined arithmetic, even for a load fence.
@@ -212,13 +211,21 @@ impl Tr<'_> {
                 tr.a.isb();
             }
             for lane in &lanes[..len] {
-                lane.emit(&mut tr.a);
+                lane.window(counter, trips).emit(&mut tr.a);
             }
             if fenced {
                 tr.a.dsb_ish();
                 tr.a.isb();
             }
-        });
+        };
+        // A plain sum folds to one shifted add plus a constant. Keep a
+        // compact block for linear updates and for the serializing case.
+        // Duplicate the transform only to shorten multiplication chains.
+        if fenced || lanes[..len].iter().all(|p| p.a == W(1)) {
+            self.fixed_window(wide, c, reads_high, |tr| apply(tr, WINDOW));
+        } else {
+            self.composed_window(wide, c, reads_high, 64, apply);
+        }
         true
     }
 }
