@@ -309,6 +309,8 @@ pub struct Passes {
     pub volume_fma: bool,
     /// Reuse the positive first tap for inactive terms of the exact RGB sum.
     pub volume_terms: bool,
+    /// Use exact XY products and combine the fixed-point planes once in Z.
+    pub volume_planes: bool,
     /// Prove all eight in-bounds taps at once on linear clamp volumes.
     pub volume_interior: bool,
     /// Use the integer offset read overload where Metal 4.1 is available.
@@ -479,6 +481,7 @@ impl Passes {
         volume_weights: false,
         volume_fma: false,
         volume_terms: false,
+        volume_planes: false,
         volume_interior: false,
         volume_offsets: false,
         plane_fma: false,
@@ -638,6 +641,7 @@ impl Default for Passes {
             volume_weights: cfg!(feature = "experimental-volume-weights"),
             volume_fma: cfg!(feature = "experimental-volume-fma"),
             volume_terms: cfg!(feature = "experimental-volume-terms"),
+            volume_planes: cfg!(feature = "experimental-volume-planes"),
             volume_interior: cfg!(feature = "experimental-volume-interior"),
             volume_offsets: cfg!(feature = "experimental-volume-offsets"),
             plane_fma: cfg!(feature = "experimental-plane-fma"),
@@ -1167,7 +1171,14 @@ pub(super) fn rgb_words(
                         ));
                     }
                 }
-                if passes.volume_terms {
+                if passes.volume_planes {
+                    plan.volume_planes = true;
+                    changes.push(Optimization::inst(
+                        "volume_planes",
+                        i,
+                        "combine exact narrow-float plane products without per-tap word shifts",
+                    ));
+                } else if passes.volume_terms {
                     plan.volume_terms = true;
                     changes.push(Optimization::inst(
                         "volume_terms",

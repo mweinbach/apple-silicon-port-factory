@@ -85,6 +85,19 @@ fn filter_headers(name: &str, variants: &[(&str, &str)]) {
                         text.push_str(include_str!("src/native_dxil/texture/ellipse.metal"));
                     }
                 }
+                // The range-independent volume reduction never needs
+                // extrema unless it shares them with the FMA guard.
+                "#if !defined(PF_VOLUME_PLANES) || defined(PF_VOLUME_FMA)"
+                    if name == "volume_weights" =>
+                {
+                    let has =
+                        |key: &str| enabled(variants.iter().position(|&(k, _)| k == key).unwrap());
+                    selected.push(Branch {
+                        active: !has("PF_VOLUME_PLANES") || has("PF_VOLUME_FMA"),
+                        seen_else: false,
+                        target_check: false,
+                    });
+                }
                 directive if directive.starts_with('#') => {
                     let flag = directive
                         .strip_prefix("#if defined(")
@@ -134,6 +147,7 @@ fn main() {
             ("PF_VOLUME_FMA", "_fma"),
             ("PF_VOLUME_INTERIOR", "_interior"),
             ("PF_VOLUME_TERMS", "_terms"),
+            ("PF_VOLUME_PLANES", "_planes"),
         ],
     );
     filter_headers("volume_interior", &[("PF_VOLUME_OFFSETS", "_offsets")]);

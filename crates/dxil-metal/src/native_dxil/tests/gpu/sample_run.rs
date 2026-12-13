@@ -201,12 +201,20 @@ fn volume_interior_with_both_language_versions() {
     let opts = CompileOptions::default();
     let rs = layout();
     let req = CompileRequest::new(CODE, Some(&rs), &opts);
-    for (sample_runs, volume_fma) in [(false, false), (false, true), (true, true)] {
+    for (sample_runs, volume_fma, volume_planes) in [
+        (false, false, false),
+        (false, true, false),
+        (true, true, false),
+        (false, false, true),
+        (false, true, true),
+        (true, true, true),
+    ] {
         let t = translate_with_passes(
             &req,
             Passes {
                 sample_runs,
                 volume_fma,
+                volume_planes,
                 volume_interior: true,
                 volume_offsets: true,
                 fixed_axis: true,
@@ -217,6 +225,7 @@ fn volume_interior_with_both_language_versions() {
         )
         .unwrap();
         assert!(t.msl.contains("return pf_dense_volume("));
+        assert_eq!(t.msl.contains("plane_add(t111,"), volume_planes);
         // Check the selected language in the same compilation as the
         // generated body. These readbacks never spawn offline tools.
         for (version, expected) in [(4 << 16, 400), ((4 << 16) + 1, 410)] {

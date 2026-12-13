@@ -230,15 +230,24 @@ pub(super) fn preamble_for(plan: &Plan) -> String {
                         ))
                     };
                 }
-                match (plan.volume_fma, plan.volume_interior, plan.volume_terms) {
-                    (false, false, false) => header!(""),
-                    (true, false, false) => header!("_fma"),
-                    (false, true, false) => header!("_interior"),
-                    (true, true, false) => header!("_fma_interior"),
-                    (false, false, true) => header!("_terms"),
-                    (true, false, true) => header!("_fma_terms"),
-                    (false, true, true) => header!("_interior_terms"),
-                    (true, true, true) => header!("_fma_interior_terms"),
+                if plan.volume_planes {
+                    match (plan.volume_fma, plan.volume_interior) {
+                        (false, false) => header!("_planes"),
+                        (true, false) => header!("_fma_planes"),
+                        (false, true) => header!("_interior_planes"),
+                        (true, true) => header!("_fma_interior_planes"),
+                    }
+                } else {
+                    match (plan.volume_fma, plan.volume_interior, plan.volume_terms) {
+                        (false, false, false) => header!(""),
+                        (true, false, false) => header!("_fma"),
+                        (false, true, false) => header!("_interior"),
+                        (true, true, false) => header!("_fma_interior"),
+                        (false, false, true) => header!("_terms"),
+                        (true, false, true) => header!("_fma_terms"),
+                        (false, true, true) => header!("_interior_terms"),
+                        (true, true, true) => header!("_fma_interior_terms"),
+                    }
                 }
             } else {
                 include_str!("texture/rgb_taps.metal")
