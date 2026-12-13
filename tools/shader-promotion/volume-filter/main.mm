@@ -19,8 +19,9 @@ struct Vector {
 struct Output {
     Vector exact, original, expanded, first, wide_first, wrong, echo;
     Vector points, shifted, coverage, fused, unchecked;
+    Vector terms, both, special, support;
 };
-static_assert(sizeof(Output) == 12 * 16);
+static_assert(sizeof(Output) == 16 * 16);
 static void require(bool ok, const char *label, NSError *error = nil) {
     if (!ok) {
         fprintf(stderr, "%s: %s\n", label, error ? error.description.UTF8String : "check failed");
@@ -262,6 +263,22 @@ int main() {
                     require(!memcmp(&first, &got.first, 16) && !memcmp(&first, &got.wide_first, 16),
                             "input precision");
                     auto want = expected(in, src);
+                    require(!memcmp(&want, &got.terms, sizeof(want)), "aliased volume sample");
+                    require(!memcmp(&want, &got.both, sizeof(want)), "aliased fused volume sample");
+                    const Word axes = i % 8, tag = (i / 8) % 8;
+                    Word tapMask = 0;
+                    for (Word k = 0; k < 8; ++k) {
+                        if ((axes & k) == k) tapMask |= 1u << k;
+                    }
+                    bool selected = ((tapMask >> tag) & 1u) != 0;
+                    const Word taps = 1u << std::popcount(axes);
+                    constexpr Word infBits = 0x7f800000u, quietNaN = 0x7fc00000u;
+                    Vector special = {{infBits, selected ? quietNaN : infBits,
+                                       selected ? std::bit_cast<Word>(1.0f / float(taps)) : 0u,
+                                       0x3f800000u}};
+                    Vector support = {{tapMask, taps, quietNaN, tag}};
+                    require(!memcmp(&special, &got.special, sizeof(special)), "special tap result");
+                    require(!memcmp(&support, &got.support, sizeof(support)), "tap tapMask or negative control");
                     require(!memcmp(&want, &got.fused, sizeof(want)), "fused volume sample");
                     if (memcmp(&want, &got.exact, sizeof(want))) {
                         if (bad++ < 3)

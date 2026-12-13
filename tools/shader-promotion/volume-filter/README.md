@@ -69,3 +69,15 @@ to 7 on the 256-step grid. At 6, a common factor of two lets both planes
 fit exactly in binary32. At 7, the guarded path must still match
 `0x39605943` while the unchecked formula returns `0x39605942`. These
 two boundary probes are reported separately from the 262,144 samples.
+
+### Zero-weight volume terms
+
+Both fixed-point variants also run with `PF_VOLUME_TERMS`. A zero
+coefficient multiplies a copy of the first positive tap. It never causes
+another texture read. For each of the eight possible active-axis sets,
+the test labels each of the eight neighbors in turn. It checks which
+neighbors the filter requested, how often, whether infinity or NaN wins
+and the exact contribution of the labeled texel. These 64 combinations
+repeat within the existing input count. A separate control intentionally
+feeds a new NaN with zero weight. That changes the maximum used to resolve
+special values and must produce the canonical NaN.

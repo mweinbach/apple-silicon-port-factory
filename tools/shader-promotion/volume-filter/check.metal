@@ -9,9 +9,21 @@ namespace guarded {
 #undef PF_VOLUME_FMA
 }
 
+#define PF_VOLUME_TERMS
+namespace terms {
+#include "volume_weights.metal"
+}
+#define PF_VOLUME_FMA
+namespace both {
+#include "volume_weights.metal"
+}
+#undef PF_VOLUME_FMA
+#undef PF_VOLUME_TERMS
+
 struct Output {
     uint4 exact, original, expanded, first, wide_first, wrong, echo;
     uint4 points, shifted, coverage, fused, unchecked;
+    uint4 terms, both, special, support;
 };
 
 kernel void test_volume(texture3d<float> packed [[texture(0)]],
@@ -88,5 +100,32 @@ kernel void test_volume(texture3d<float> packed [[texture(0)]],
         float4 hi = fma(row(1, 1) - a01, float4(w.y), a01);
         out.unchecked = as_type<uint4>(fma(hi - lo, float4(w.z), lo));
     }
+    out.terms = as_type<uint4>(terms::pf_volume_taps(PFRgbSum<44>{}, x, y, z, float4(0), read));
+    out.both = as_type<uint4>(both::pf_volume_taps(PFRgbSum<44>{}, x, y, z, float4(0), read));
+
+    // The inactive tap must never run. Inactive values in the sum alias
+    // the first positive tap. A zero weight alone cannot suppress a NaN.
+    uint axes = i & 7u;
+    uint tagged = (i >> 3u) & 7u;
+    uint seen = 0u, calls = 0u;
+    float nan_value = as_type<float>(0x7fc01234u);
+    float infinity = as_type<float>(0x7f800000u);
+    auto special = [&](uint3 t) {
+        uint n = t.x + 2u * t.y + 4u * t.z;
+        seen |= 1u << n;
+        calls += 1u;
+        if (n & ~axes) return float4(nan_value);
+        float r = n == 0u ? infinity : 1.0f;
+        return float4(r, n == tagged ? nan_value : r, float(n == tagged), 1.0f);
+    };
+    Axis a0 = {int2(0, 1), (axes & 1u) ? 128u : 0u};
+    Axis a1 = {int2(0, 1), (axes & 2u) ? 128u : 0u};
+    Axis a2 = {int2(0, 1), (axes & 4u) ? 128u : 0u};
+    float4 edge = terms::pf_volume_taps(PFRgbSum<44>{}, a0, a1, a2, float4(0), special);
+    out.special = as_type<uint4>(edge);
+    PFRgbSum<44> invalid = {};
+    pf_packed_add(invalid, float4(1), 1u << 24u);
+    pf_packed_add(invalid, float4(nan_value), 0u);
+    out.support = uint4(seen, calls, as_type<uint>(pf_packed_result(invalid).x), tagged);
     results[i] = out;
 }
