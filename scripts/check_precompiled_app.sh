@@ -2,11 +2,11 @@
 # Exercise a packaged game's own launcher on the destination Mac.
 set -eu
 usage() {
-  echo "Usage: sh ${0##*/} /path/to/Game.app [--test-rebuild | --prepare]" >&2
+  echo "Usage: sh ${0##*/} /path/to/Game.app [--test-rebuild | --prepare | --verify-only]" >&2
   exit 2
 }
 [ "$#" -ge 1 ] && [ "$#" -le 2 ] || usage
-case ${2-} in ''|--test-rebuild|--prepare) ;; *) usage ;; esac
+case ${2-} in ''|--test-rebuild|--prepare|--verify-only) ;; *) usage ;; esac
 app=$(cd "$1" && pwd -P)
 cache=$app/Contents/Resources/ShaderCache
 if [ ! -f "$cache/precompiled.tsv" ]; then
@@ -24,15 +24,78 @@ tmp=$(mktemp -d "${TMPDIR:-/tmp}/port-check.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' INT TERM HUP
 home=$tmp
-if [ "${2-}" = --prepare ]; then
-  home=${HOME:?Set HOME to prepare the Metal cache}
-fi
+case ${2-} in
+  --prepare|--verify-only) home=${HOME:?Set HOME for the destination Metal cache} ;;
+esac
 echo "Checking $app on $(/usr/sbin/sysctl -n machdep.cpu.brand_string), macOS $(sw_vers -productVersion) ($(sw_vers -buildVersion))" >&2
-expect() {
-  actual=$(/usr/bin/plutil -extract "data.$1" raw -o - "$tmp/report.json")
-  if [ "$actual" != "$2" ]; then
-    echo "Expected $1=$2, got $actual" >&2
+require_field() {
+  if ! actual=$(/usr/bin/plutil -extract "$1" raw -expect "$2" -o - "$tmp/report.json"); then
+    echo "Missing or mistyped $1 in launcher report. Expected $2." >&2
     exit 1
+  fi
+  if [ "$actual" != "$3" ]; then
+    echo "Expected $1=$3, got $actual" >&2
+    exit 1
+  fi
+}
+expect() {
+  require_field "data.$1" "${3-integer}" "$2"
+}
+check_verify_phase() {
+  # A successful nested probe cannot excuse builds in the same process.
+  # Mirror checked_runner_prewarm_json for a separate verify-only launch.
+  for field in tier1_total tier1_compiled tier1_failed pso_total pso_compiled pso_failed pso_new_compiles; do
+    expect "$field" 0
+  done
+  require_null data.archive_written
+  if /usr/bin/plutil -type data.msl_reuse "$tmp/report.json" >/dev/null 2>&1; then
+    echo "Expected no MSL build statistics on the verify-only launch" >&2
+    exit 1
+  fi
+}
+require_null() {
+  # plutil cannot extract a JSON null as a raw value. Compare types
+  # with an explicit null so an omitted field or a path cannot pass.
+  if ! actual=$(/usr/bin/plutil -type "$1" "$tmp/report.json") ||
+      [ "$actual" != "$null_type" ]; then
+    echo "Expected a null $1 in launcher report" >&2
+    exit 1
+  fi
+}
+check_report() {
+  if [ "$version" = port-precompiled-v2 ]; then
+    null_type=$(printf '%s' '{"value":null}' | /usr/bin/plutil -type value -- -)
+    require_null error
+    require_field schema_version integer 1
+    require_field command string port-runner
+    require_field ok bool true
+    require_field exit_code integer 0
+    expect shader_namespace "$namespace" string
+    expect shader_compiler "$compiler" string
+    expect shader_backend cache-only string
+    if [ "$mode" = --verify-pso-cache ]; then
+      check_verify_phase
+      expect verify.tier1_total "$requests"
+      expect verify.tier1_hits "$requests"
+      expect verify.tier1_misses 0
+    else
+      expect tier1_total "$requests"
+      expect tier1_compiled "$requests"
+      expect tier1_failed 0
+    fi
+  fi
+  expect tier1_new_compiles 0
+  if [ "$mode" = --verify-pso-cache ]; then
+    expect verify.passed true bool
+    expect verify.pso_total "$recipes"
+    expect verify.pso_hits "$recipes"
+    expect verify.pso_misses 0
+    expect verify.compiles 0
+    expect verify.tier1_compiles 0
+  else
+    expect pso_total "$recipes"
+    expect pso_compiled "$recipes"
+    expect pso_failed 0
   fi
 }
 run() {
@@ -49,35 +112,10 @@ run() {
     PORT_LOG_DIR="$tmp/logs" PORT_HEADLESS=1 "$@" > "$tmp/report.json" || status=$?
   cat "$tmp/report.json"
   [ "$status" = 0 ] || exit "$status"
-  if [ "$version" = port-precompiled-v2 ]; then
-    expect shader_namespace "$namespace"
-    expect shader_compiler "$compiler"
-    expect shader_backend cache-only
-    if [ "$mode" = --verify-pso-cache ]; then
-      expect verify.tier1_total "$requests"
-      expect verify.tier1_hits "$requests"
-      expect verify.tier1_misses 0
-    else
-      expect tier1_total "$requests"
-      expect tier1_compiled "$requests"
-      expect tier1_failed 0
-    fi
-  fi
-  expect tier1_new_compiles 0
-  if [ "$mode" = --verify-pso-cache ]; then
-    expect verify.passed true
-    expect verify.pso_total "$recipes"
-    expect verify.pso_hits "$recipes"
-    expect verify.pso_misses 0
-    expect verify.compiles 0
-    expect verify.tier1_compiles 0
-  else
-    expect pso_total "$recipes"
-    expect pso_compiled "$recipes"
-    expect pso_failed 0
-  fi
+  check_report
 }
-if [ -n "${2-}" ] || [ ! -f "$cache/pipelines.metallib" ]; then
+if [ "${2-}" != --verify-only ] &&
+    { [ -n "${2-}" ] || [ ! -f "$cache/pipelines.metallib" ]; }; then
   if [ "${2-}" = --prepare ]; then
     echo "Preparing Metal pipelines in the current user's cache for future launches" >&2
   else

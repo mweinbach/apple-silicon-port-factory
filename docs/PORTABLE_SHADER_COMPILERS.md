@@ -119,6 +119,12 @@ app="$OUT/Mixed.app"
 PORT_BUNDLE_VERIFY_THREADS=2 "$factory" bundle-verify "$app" --full
 sh scripts/check_precompiled_app.sh "$app"
 
+# Prepare the destination account's cache and check it in a fresh process.
+sh scripts/check_precompiled_app.sh "$app" --prepare
+
+# Reopen the same cache without first building or repairing pipelines.
+sh scripts/check_precompiled_app.sh "$app" --verify-only
+
 # Exercise the workspace runner against the same signed input.
 "$factory" pso-prewarm --game-dir "$app" --inspect --verify-blobs --json
 device_cache=$(mktemp -d)
@@ -127,6 +133,15 @@ device_cache=$(mktemp -d)
 "$factory" pso-prewarm --game-dir "$app" --pso-cache "$device_cache" \
   --jobs 1 --verify-only --json
 ```
+
+The launcher check with `--verify-only` uses the current account’s
+cache and skips preparation even if the cache is missing. A miss fails
+the check. Run `--prepare` separately on the destination Mac to populate
+the cache. A v2 launcher must report success with a null error, zero
+build counts, no archive write and no MSL reuse statistics during the
+separate verification process. The checker validates the JSON types
+as well as the values. A successful nested lookup cannot excuse a
+compile earlier in that process.
 
 The workspace path also validates and activates the inventory. Its optional
 `--pso-cache` is a writable base outside the app. Each inventory gets a
