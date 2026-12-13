@@ -28,6 +28,7 @@ mod shared_vectors;
 mod shared_zero;
 mod level_calls;
 mod static_fields;
+mod texture_updates;
 mod structured_words;
 mod sampler_lod;
 mod selections;

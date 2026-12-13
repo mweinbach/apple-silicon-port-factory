@@ -666,6 +666,9 @@ fn plan_emission(
             }
         }
     }
+    if stage == ShaderStage::Compute && passes.texture_updates && !ir.disable_optimizations {
+        plan.texture_updates = texture::Updates::derive(ir, plan, optimizations);
+    }
     if stage == ShaderStage::Fragment && ordinary_draw && passes.shared_sample_guards {
         plan.sample_guards = texture::SampleGuards::derive(ir, plan, &passes, optimizations);
     }

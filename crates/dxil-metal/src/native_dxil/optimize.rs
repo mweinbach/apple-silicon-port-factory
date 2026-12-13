@@ -239,6 +239,8 @@ pub struct Passes {
     pub narrow_reads: bool,
     /// Omit a per-thread texture fence when no later operation can observe the write.
     pub terminal_texture_writes: bool,
+    /// Keep both sides of a closed compute texel update under one null check.
+    pub texture_updates: bool,
     /// Guard a direct level-zero sample with the actual texture and sampler metadata.
     pub direct_zero_lod: bool,
     /// Specialize explicit compute samples for unsigned narrow-float formats.
@@ -386,6 +388,7 @@ impl Passes {
         dead_values: false,
         narrow_reads: false,
         terminal_texture_writes: false,
+        texture_updates: false,
         direct_zero_lod: false,
         rgb_words: false,
         rgb_split: false,
@@ -519,6 +522,7 @@ impl Default for Passes {
             dead_values: true,
             narrow_reads: true,
             terminal_texture_writes: true,
+            texture_updates: cfg!(feature = "experimental-texture-updates"),
             direct_zero_lod: cfg!(feature = "experimental-sample-lod"),
             rgb_words: cfg!(feature = "experimental-rgb-words"),
             rgb_split: cfg!(feature = "experimental-rgb-split"),

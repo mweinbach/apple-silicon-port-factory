@@ -624,6 +624,7 @@ pub(super) struct Plan {
     /// Pixel texture accesses covered by a prior selection on every incoming path.
     pub reused_texture_slots: std::collections::BTreeSet<super::ir::Id>,
     pub texture_loads: super::texture::LoadGroups,
+    pub texture_updates: super::texture::Updates,
     pub sample_guards: super::texture::SampleGuards,
     pub memory: super::memory::Layout,
     pub ordered: super::raster_order::Layout,
@@ -727,6 +728,7 @@ impl Plan {
             volume_weights: false,
             reused_texture_slots: Default::default(),
             texture_loads: Default::default(),
+            texture_updates: Default::default(),
             sample_guards: Default::default(),
             memory: Default::default(),
             ordered: Default::default(),

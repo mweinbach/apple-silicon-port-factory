@@ -19,6 +19,8 @@ mod color;
 mod explicit;
 pub(super) use color::GradientColor;
 mod load_groups;
+mod updates;
+pub(super) use updates::Updates;
 mod sample_guards;
 pub(super) use sample_guards::SampleGuards;
 pub(super) use load_groups::{capped_mips, LoadGroups};
@@ -415,6 +417,40 @@ fn emit_load(s: &mut String, ir: &Shader, i: &Inst, r: &ResourceAccess, vector: 
     Ok(())
 }
 
+fn texel_vector(kind: Kind) -> Result<&'static str> {
+    Ok(if component(kind)?.0 == Scalar::U32 {
+        "uint4"
+    } else {
+        "float4"
+    })
+}
+
+fn emit_store(
+    s: &mut String,
+    ir: &Shader,
+    plan: &Plan,
+    i: &Inst,
+    r: &ResourceAccess,
+    vector: &str,
+    read_write: bool,
+) -> Result<()> {
+    let a = &i.args;
+    let v = |j: usize| value(ir, a[j]);
+    let dim = shape(r.kind)?;
+    let (_, elem) = component(r.kind)?;
+    let coords = dim.texel_coords(ir, &a[1..4], &[])?;
+    let data = (4..8).map(v).collect::<Result<Vec<_>>>()?.join(", ");
+    writeln!(
+        s,
+        "      t.tex.write(as_type<{elem}4>({vector}({data})), {coords});"
+    )
+    .unwrap();
+    if read_write && !plan.terminal_texture_writes.contains(&i.loc) {
+        writeln!(s, "      t.tex.fence();").unwrap();
+    }
+    Ok(())
+}
+
 fn emit_slot(
     s: &mut String,
     ir: &Shader,
@@ -493,12 +529,7 @@ fn emit_slot(
         return Ok(());
     }
     let dim = shape(r.kind)?;
-    let (scalar, elem) = component(r.kind)?;
-    let vector = if scalar == Scalar::U32 {
-        "uint4"
-    } else {
-        "float4"
-    };
+    let vector = texel_vector(r.kind)?;
     let read_write = r.needs_texture_read_write(&plan.access);
     let slot = if r.guarded_texture {
         // Only the checked site may select a typed slot. This also covers
@@ -577,18 +608,7 @@ fn emit_slot(
             }
         }
         66 => emit_load(s, ir, i, r, vector)?,
-        67 => {
-            let coords = dim.texel_coords(ir, &a[1..4], &[])?;
-            let data = (4..8).map(v).collect::<Result<Vec<_>>>()?.join(", ");
-            writeln!(
-                s,
-                "      t.tex.write(as_type<{elem}4>({vector}({data})), {coords});"
-            )
-            .unwrap();
-            if read_write && !plan.terminal_texture_writes.contains(&i.loc) {
-                writeln!(s, "      t.tex.fence();").unwrap();
-            }
-        }
+        67 => emit_store(s, ir, plan, i, r, vector, read_write)?,
         72 if i.result.is_some_and(|id| plan.mip_bases.contains(&id)) => {
             if !srv || !matches!(r.kind, Kind::Texture2d { .. }) || ir.uint(a[1])? != 0 {
                 return Err(invalid("invalid level-zero dimension producer"));

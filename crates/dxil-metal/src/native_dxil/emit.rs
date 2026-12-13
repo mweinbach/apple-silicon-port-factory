@@ -413,6 +413,7 @@ pub(super) fn body_with(
     plan.sample_guards.declare_footprints(s, ir, plan)?;
     plan.entry_words.verify(ir, plan)?;
     plan.constant_rows.verify(ir, plan)?;
+    plan.texture_updates.verify(ir, plan)?;
     plan.output_vectors.declare(s, ir)?;
     let mut blocks = Vec::new();
     let mut prefixes = ir.null_regions.splits();
@@ -559,6 +560,10 @@ pub(super) fn body_with(
                 if plan.texture_loads.emit(&mut text, ir, plan, &b.code, id)? {
                     continue;
                 }
+            }
+            if let Some(edge) = plan.texture_updates.edge(n, index) {
+                edge.emit(&mut text, ir, plan, i).map_err(|e| e.at(i.loc))?;
+                continue;
             }
             let guard = guards.store_condition(i);
             if let Some((flag, nonzero)) = guard {

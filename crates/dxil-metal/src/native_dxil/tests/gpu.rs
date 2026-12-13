@@ -589,6 +589,46 @@ fn read_texture(t: &Texture) -> Vec<u32> {
 
 fn terminal_store(g: &Gpu, reference: bool) {
     let rs = texel_root();
+    let kernels = g.kernels(TERMINAL_STORE, &rs, reference);
+    check_terminal_store(g, &rs, &kernels, false);
+}
+
+#[test]
+#[ignore = "requires a physical Metal 4 device"]
+fn checked_texture_updates() {
+    let g = Gpu::new();
+    let rs = texel_root();
+    let opts = CompileOptions::default();
+    let req = CompileRequest::new(TERMINAL_STORE, Some(&rs), &opts);
+    for base in [Passes::NONE, Passes::default()] {
+        let kernels = [false, true].map(|texture_updates| {
+            let t = translate_with_passes(
+                &req,
+                Passes {
+                    texture_updates,
+                    ..base
+                },
+            )
+            .unwrap();
+            let count = if texture_updates { 2 } else { 0 };
+            assert_eq!(t.msl.matches("checked UAV update").count(), count);
+            g.native(&t)
+        });
+        check_terminal_store(&g, &rs, &kernels, true);
+    }
+}
+
+#[test]
+#[ignore = "requires a physical Metal 4 device and the reference converter"]
+fn reference_texture_updates() {
+    let g = Gpu::new();
+    let rs = texel_root();
+    let opts = CompileOptions::default();
+    let req = CompileRequest::new(TERMINAL_STORE, Some(&rs), &opts);
+    check_terminal_store(&g, &rs, &[g.reference(&req)], false);
+}
+
+fn check_terminal_store(g: &Gpu, rs: &RootSignature, kernels: &[Kernel], check_null: bool) {
     let l = rs.layout();
     let dst = g.texture(
         MTLPixelFormat::RGBA32Sint,
@@ -613,10 +653,20 @@ fn terminal_store(g: &Gpu, reference: bool) {
             expected[idx] = (n ^ [17, 33, 65, 129][c]) as u32;
         }
     }
-    for k in g.kernels(TERMINAL_STORE, &rs, reference) {
+    for k in kernels {
         upload(&dst, &input);
-        g.dispatch(&k, &root.bytes, &[&table], &[&dst], [1, 1, 1]);
+        g.dispatch(k, &root.bytes, &[&table], &[&dst], [1, 1, 1]);
         assert_eq!(read_texture(&dst), expected);
+        if check_null {
+            let empty = g.table(&[Slot::NULL, Slot::NULL, Slot::NULL]);
+            root.set_descriptor_table(l, 0, empty.gpuAddress());
+            upload(&dst, &input);
+            g.dispatch(k, &root.bytes, &[&empty], &[&dst], [1, 1, 1]);
+            assert_eq!(read_texture(&dst), input);
+            root.set_descriptor_table(l, 0, table.gpuAddress());
+            g.dispatch(k, &root.bytes, &[&table], &[&dst], [1, 1, 1]);
+            assert_eq!(read_texture(&dst), expected);
+        }
     }
 }
 
