@@ -26,6 +26,7 @@ mod raster_order;
 mod sample_join;
 mod sample_priority;
 mod sample_run;
+mod private_tables;
 mod shared_vectors;
 mod shared_zero;
 mod level_calls;

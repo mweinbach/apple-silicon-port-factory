@@ -18,6 +18,7 @@ use std::{
 pub(super) mod atomic;
 pub(super) mod barrier;
 mod channels;
+mod private_tables;
 pub(super) mod uav;
 mod vectors;
 
@@ -119,6 +120,7 @@ pub(super) fn check(ir: &Shader, i: &Inst, ty: Ty, op: &Access) -> Result<()> {
 pub(super) struct Layout {
     vectors: Option<Box<vectors::Plan>>,
     channels: Option<Box<channels::Plan>>,
+    tables: Option<Box<private_tables::Plan>>,
     /// Every executable alias, including loop-carried pointers, resolves to
     /// a single allocation. Pointers to unrelated objects cannot be merged.
     pub origins: BTreeMap<Id, Id>,
@@ -150,6 +152,17 @@ impl Layout {
         self.channels = channels::derive(ir, self, changes);
     }
 
+    pub(super) fn plan_private_tables(&mut self, ir: &Shader, changes: &mut Vec<super::Optimization>) {
+        self.tables = private_tables::derive(ir, self, changes);
+    }
+
+    pub(super) fn verify_private_tables(&self, ir: &Shader) -> Result<()> {
+        if self.tables.is_some() && self.tables != private_tables::derive(ir, self, &mut Vec::new()) {
+            return Err(invalid("stale private table bounds"));
+        }
+        Ok(())
+    }
+
     pub(super) fn sampled_channel(&self, id: Id) -> Option<(Id, Id)> {
         self.channels.as_ref()?.loads.get(&id).copied()
     }
@@ -174,9 +187,10 @@ impl Layout {
         }
     }
 
-    /// Only byte-address arithmetic made dead by coalesced transfers.
+    /// Only address arithmetic made dead by a coalesced or directly indexed load.
     pub(super) fn omitted_address(&self, id: Id) -> bool {
         self.vectors.as_ref().is_some_and(|p| p.omit.contains(&id))
+            || self.tables.as_ref().is_some_and(|p| p.omit.contains(&id))
     }
 
     /// Private array promotion can also consume single-use scalar extractions.
@@ -423,6 +437,11 @@ pub(super) fn emit(s: &mut String, ir: &Shader, l: &Layout, i: &Inst, op: &Acces
                 writeln!(s, "  v{id} = v{src}[v{index}]; // sampled channel").unwrap();
                 return Ok(());
             }
+        }
+    }
+    if let Some(tables) = &l.tables {
+        if tables.emit(s, i)? {
+            return Ok(());
         }
     }
     if let Some(plan) = &l.vectors {

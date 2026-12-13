@@ -248,6 +248,8 @@ pub struct Passes {
     pub static_fields: bool,
     /// Coalesce adjacent 32-bit words of a fully covered shared allocation.
     pub shared_vectors: bool,
+    /// Use a verified loop induction variable for private table addresses.
+    pub private_loop_bounds: bool,
     pub dead_values: bool,
     /// Omit unobserved words of ordinary read-only table and inline loads.
     pub narrow_reads: bool,
@@ -416,6 +418,7 @@ impl Passes {
         structured_words: false,
         static_fields: false,
         shared_vectors: false,
+        private_loop_bounds: false,
         dead_values: false,
         narrow_reads: false,
         terminal_texture_writes: false,
@@ -561,6 +564,7 @@ impl Default for Passes {
             structured_words: cfg!(feature = "experimental-structured-words"),
             static_fields: cfg!(feature = "experimental-static-fields"),
             shared_vectors: cfg!(feature = "experimental-shared-vectors"),
+            private_loop_bounds: cfg!(feature = "experimental-private-loop-bounds"),
             dead_values: true,
             narrow_reads: true,
             terminal_texture_writes: true,

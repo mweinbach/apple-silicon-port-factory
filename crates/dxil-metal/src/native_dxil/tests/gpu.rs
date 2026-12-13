@@ -31,6 +31,7 @@ mod precision;
 mod sample_join;
 mod sample_priority;
 mod sample_run;
+mod private_tables;
 mod shared_vectors;
 mod shared_zero;
 mod static_fields;

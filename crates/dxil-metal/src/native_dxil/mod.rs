@@ -533,6 +533,9 @@ fn plan_emission(
         if passes.shared_vectors {
             plan.memory.plan_vectors(ir, optimizations);
         }
+        if passes.private_loop_bounds {
+            plan.memory.plan_private_tables(ir, optimizations);
+        }
         if passes.reciprocal {
             refactor::plan_reciprocals(ir, plan, optimizations);
         }

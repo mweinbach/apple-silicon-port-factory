@@ -448,6 +448,7 @@ pub(super) fn body_with(
     plan.constant_rows.verify(ir, plan)?;
     plan.checked_cbv.verify(ir, plan)?;
     plan.texture_updates.verify(ir, plan)?;
+    plan.memory.verify_private_tables(ir)?;
     plan.output_vectors.declare(s, ir)?;
     let mut blocks = Vec::new();
     let mut prefixes = ir.null_regions.splits();
