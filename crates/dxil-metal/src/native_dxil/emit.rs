@@ -193,6 +193,10 @@ pub(super) fn preamble_for(plan: &Plan) -> String {
         });
         if plan.rgb_words {
             s.push_str(include_str!("texture/rgb.metal"));
+            if plan.rgb_split {
+                s.push('\n');
+                s.push_str(include_str!("texture/rgb_split.metal"));
+            }
             s.push('\n');
             s.push_str(if plan.volume_weights {
                 include_str!("texture/volume_weights.metal")

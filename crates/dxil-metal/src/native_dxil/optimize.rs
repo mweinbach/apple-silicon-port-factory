@@ -241,6 +241,8 @@ pub struct Passes {
     pub direct_zero_lod: bool,
     /// Specialize explicit compute samples for unsigned narrow-float formats.
     pub rgb_words: bool,
+    /// Accumulate exact unsigned plane and cube products as split binary32 values.
+    pub rgb_split: bool,
     /// Split signed planar accumulation into two words on compute filters.
     pub plane_words: bool,
     /// Round packed spatial coordinates with one fused operation on bounded axes.
@@ -379,6 +381,7 @@ impl Passes {
         terminal_texture_writes: false,
         direct_zero_lod: false,
         rgb_words: false,
+        rgb_split: false,
         plane_words: false,
         fixed_axis: false,
         volume_weights: false,
@@ -508,6 +511,7 @@ impl Default for Passes {
             terminal_texture_writes: true,
             direct_zero_lod: cfg!(feature = "experimental-sample-lod"),
             rgb_words: cfg!(feature = "experimental-rgb-words"),
+            rgb_split: cfg!(feature = "experimental-rgb-split"),
             plane_words: cfg!(feature = "experimental-plane-words"),
             fixed_axis: cfg!(feature = "experimental-fixed-axis"),
             volume_weights: cfg!(feature = "experimental-volume-weights"),
@@ -871,7 +875,7 @@ pub(super) fn rgb_words(
     ir: &Shader,
     plan: &mut Plan,
     changes: &mut Vec<Optimization>,
-    volume_weights: bool,
+    passes: Passes,
 ) {
     if ir.disable_optimizations || !super::wave::is_compute(ir) {
         return;
@@ -881,12 +885,26 @@ pub(super) fn rgb_words(
             && plan.access[plan.handles[&i.args[0]]].float16_filter
         {
             plan.rgb_words = true;
-            changes.push(Optimization::inst(
-                "rgb_words",
-                i,
-                "accumulate R11G11B10 spatial samples in paired uints",
-            ));
-            if volume_weights
+            let split = passes.rgb_split
+                && !matches!(
+                    plan.access[plan.handles[&i.args[0]]].kind,
+                    super::ResourceKind::Texture3d { .. }
+                );
+            if split {
+                plan.rgb_split = true;
+                changes.push(Optimization::inst(
+                    "rgb_split",
+                    i,
+                    "accumulate exact R11G11B10 products in whole and fractional parts",
+                ));
+            } else {
+                changes.push(Optimization::inst(
+                    "rgb_words",
+                    i,
+                    "accumulate R11G11B10 spatial samples in paired uints",
+                ));
+            }
+            if passes.volume_weights
                 && matches!(
                     plan.access[plan.handles[&i.args[0]]].kind,
                     super::ResourceKind::Texture3d { component: 9 }

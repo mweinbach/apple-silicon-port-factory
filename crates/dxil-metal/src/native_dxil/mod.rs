@@ -695,7 +695,7 @@ fn link_access(
         optimize::plane_words(ir, plan, &mut changes);
     }
     if let Some(p) = passes.filter(|p| p.rgb_words) {
-        optimize::rgb_words(ir, plan, &mut changes, p.volume_weights);
+        optimize::rgb_words(ir, plan, &mut changes, p);
     }
     if passes.is_some_and(|p| p.direct_zero_lod) {
         optimize::direct_zero_lod(ir, plan, &mut changes);

@@ -242,6 +242,8 @@ fn offline_plane_words_preserve_cube_and_array_overloads() {
     }
 }
 
+mod split;
+
 const RGB_WORDS: Passes = Passes {
     rgb_words: true,
     ..Passes::NONE

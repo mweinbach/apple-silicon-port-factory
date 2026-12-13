@@ -212,7 +212,7 @@ pub(crate) fn token_fetch(s: &mut String, cube: bool, array: bool, offset: &str,
             offset,
             layer,
             line,
-            false,
+            None,
         );
 }
 

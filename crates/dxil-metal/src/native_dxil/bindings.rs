@@ -599,6 +599,7 @@ pub(super) struct Plan {
     pub level_calls: super::texture::LevelCalls,
     /// Use paired 32-bit words on an authenticated unsigned view.
     pub rgb_words: bool,
+    pub rgb_split: bool,
     /// Use two unsigned words for signed planar and cube sums.
     pub plane_words: bool,
     /// Round packed spatial coordinates with one fused operation on bounded axes.
@@ -709,6 +710,7 @@ impl Plan {
             shared_zero_lod: Default::default(),
             level_calls: Default::default(),
             rgb_words: false,
+            rgb_split: false,
             plane_words: false,
             fixed_axis: false,
             native_saturates: None,

@@ -57,7 +57,7 @@ static __attribute__((noinline)) float4 {name}(
         )
         .unwrap();
         let dim = shape(Kind::Texture2d { component: 9 }).unwrap();
-        dim.packed_fetch(s, "pf_uv", "pf_offset", "", line, false);
+        dim.packed_fetch(s, "pf_uv", "pf_offset", "", line, None);
         s.push_str("    return pf_packed_filter(pf_state, pf_word, pf_image, pf_last, 0.0f, pf_requested, false, 0.0f, pf_level_color, [&]() { return pf_mapped_color(pf_image, 0u); });\n}\n");
     }
 }
@@ -113,7 +113,7 @@ static __attribute__((noinline)) float4 pf_grad_packed(
         s.push_str(PACKED_LINE);
     } else {
         let dim = shape(Kind::Texture2d { component: 9 })?;
-        dim.packed_fetch(s, "pf_pos", "int2(0, 0)", "", true, false);
+        dim.packed_fetch(s, "pf_pos", "int2(0, 0)", "", true, None);
     }
     s.push_str(
         "    return pf_packed_filter(smp.spatial, pf_word, pf_image, pf_last, 0.0f, pf_requested, false, 0.0f, pf_level_color, [&]() { return pf_mapped_color(pf_image, 0u); });
@@ -785,7 +785,13 @@ fn lower(
     // in its synthetic Metal row. A volume includes its depth derivative.
     let filter_line = dim.axes == 2 && !matches!(op, Operation::Level(_));
     let short_lines = helper && plan.short_gradient_lines && plan.shared_gradients.contains(&id);
-    let rgb_words = plan.rgb_words && matches!(op, Operation::Level(_));
+    let rgb_plane = if !plan.rgb_words || !matches!(op, Operation::Level(_)) {
+        None
+    } else if plan.rgb_split && (dim.cube || dim.axes < 3) {
+        Some("PFRgbSplit")
+    } else {
+        Some("PFRgbSum<36>")
+    };
     let emit_level = |s: &mut String| {
         if dim.cube {
             writeln!(s, "          auto pf_tex = t.tex;").unwrap();
@@ -796,7 +802,7 @@ fn lower(
             )
             .unwrap();
         }
-        dim.packed_fetch(s, &spatial, &offset, &extra, filter_line, rgb_words);
+        dim.packed_fetch(s, &spatial, &offset, &extra, filter_line, rgb_plane);
     };
     let packed = r.float16_filter;
     if packed {
@@ -1081,7 +1087,7 @@ impl Shape {
         offset: &str,
         extra: &str,
         line: bool,
-        rgb_words: bool,
+        rgb_plane: Option<&'static str>,
     ) {
         if self.cube {
             writeln!(s, "          auto pf_cube = pf_cube_project({spatial});").unwrap();
@@ -1092,8 +1098,8 @@ impl Shape {
             .unwrap();
             writeln!(s, "            auto read_texel = [&](uint2 p, uint f) {{ return pf_tex.read(p, f{extra}, m); }};").unwrap();
             let args = "pf_cube.face, pf_cube.uv, int(pf_tex.get_width(m)), linear, read_texel";
-            if rgb_words {
-                writeln!(s, "            if ((pf_image & 255u) == 26u) return pf_cube_spatial<PFRgbSum<36>>({args});").unwrap();
+            if let Some(plane) = rgb_plane {
+                writeln!(s, "            if ((pf_image & 255u) == 26u) return pf_cube_spatial<{plane}>({args});").unwrap();
             }
             writeln!(s, "            return pf_cube_spatial({args});").unwrap();
             writeln!(s, "          }};").unwrap();
@@ -1142,8 +1148,8 @@ impl Shape {
             )
             .unwrap();
         } else {
-            if rgb_words {
-                writeln!(s, "            if ((pf_image & 255u) == 26u) return pf_packed_spatial<PFRgbSum<36>, PFRgbSum<44>>({uv}, {args});").unwrap();
+            if let Some(plane) = rgb_plane {
+                writeln!(s, "            if ((pf_image & 255u) == 26u) return pf_packed_spatial<{plane}, PFRgbSum<44>>({uv}, {args});").unwrap();
             }
             writeln!(s, "            return pf_packed_spatial({uv}, {args});").unwrap();
         }
