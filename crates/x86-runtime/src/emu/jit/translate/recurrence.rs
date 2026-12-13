@@ -60,14 +60,35 @@ impl Tr<'_> {
             }
             _ => {}
         }
-        // The prologue already charged the ordinary iteration. Retain
-        // exactly one or more trips for the original block on every path.
-        // This also leaves the wraparound case (entry count zero) alone.
+        let reads_high = matches!(&plan.kind, Kind::Bits(b) if b.wide);
+        self.fixed_window(wide, c, reads_high, |tr| match plan.kind {
+            Kind::Bits(ref b) => tr.bit_window(b, c),
+            Kind::Scalar(s) => tr.scalar_window(s),
+            Kind::Shuffle(s) => {
+                if let Some(idx) = s.folded_indices(WINDOW) {
+                    tr.mov_lit128(0, idx as u64, (idx >> 64) as u64);
+                    tr.a.v_tbl1(xh(s.dst), xh(s.dst), 0);
+                }
+            }
+            Kind::Packed(_) => unreachable!(),
+        });
+    }
+
+    /// The prologue already charged the ordinary iteration. Retain at
+    /// least one trip to publish the original flags and register metadata.
+    /// Leave the wraparound case (entry count zero) alone.
+    pub(super) fn fixed_window(
+        &mut self,
+        wide: bool,
+        c: u32,
+        reads_high: bool,
+        emit: impl FnOnce(&mut Self),
+    ) {
         self.a.addsub_ri(wide, true, true, ZR, c, WINDOW, false);
         let short = self.a.bcond(LS);
         // A 64-bit read can see pre-existing high bits until the
         // first normal 32-bit decrement has zero-extended the value.
-        let dirty = (!wide && matches!(&plan.kind, Kind::Bits(b) if b.wide)).then(|| {
+        let dirty = (!wide && reads_high).then(|| {
             self.a.lsr_i(true, T1, c, 32);
             self.a.cbnz(false, T1)
         });
@@ -76,17 +97,7 @@ impl Tr<'_> {
         self.a.addsub_rr(true, true, true, ZR, XBUD, T0, 0);
         let limited = self.a.bcond(LT);
         self.a.addsub_rr(true, true, false, XBUD, XBUD, T0, 0);
-        match plan.kind {
-            Kind::Bits(ref b) => self.bit_window(b, c),
-            Kind::Scalar(s) => self.scalar_window(s),
-            Kind::Shuffle(s) => {
-                if let Some(idx) = s.folded_indices(WINDOW) {
-                    self.mov_lit128(0, idx as u64, (idx >> 64) as u64);
-                    self.a.v_tbl1(xh(s.dst), xh(s.dst), 0);
-                }
-            }
-            Kind::Packed(_) => unreachable!(),
-        };
+        emit(self);
         self.a.addsub_ri(wide, true, false, c, c, WINDOW, false);
         self.a.bind(limited);
         if let Some(at) = dirty {

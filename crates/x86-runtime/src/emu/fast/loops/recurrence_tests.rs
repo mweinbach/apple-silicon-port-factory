@@ -1065,6 +1065,9 @@ fn multiple_live_feedback_lanes_commit_together_or_take_the_nan_path() {
     jit::test_set_knobs(jit::TestKnobs::NONE);
 }
 
+#[path = "recurrence_tests/integer.rs"]
+mod integer;
+
 #[path = "recurrence_tests/packed_fp.rs"]
 mod packed_fp;
 
