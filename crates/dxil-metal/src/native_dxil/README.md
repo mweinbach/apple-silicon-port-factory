@@ -414,6 +414,47 @@ cargo test --locked -p dxil-metal --lib --target aarch64-apple-darwin \
   -- structured_words --ignored --test-threads=1
 ```
 
+Two independent compute experiments share checks at different points in
+the shader. Both are disabled by default.
+
+* `experimental-static-runs` enables `static_fields` and `structured_words`.
+  A [run](emit/record_reads/static_runs.rs) contains two to eight adjacent
+  four-word loads from one structured SRV handle in one basic block.
+  All four lanes of each load must be requested. The emitter rechecks
+  the handle, offsets, types and intervening instructions before moving
+  the loads to the first site. Pure scalar work stays in place. A null
+  pointer or a byte length short of the final word takes the per-field
+  path, which still returns every complete word in the requested range.
+  The [fixture](fixtures/static_run.hlsl) exercises every byte length
+  from 0 through 128 and null pointers with nonzero lengths.
+* `experimental-cube-terms` enables `cube_weights`, `cube_centers` and
+  `rgb_words`. The [weighted filter](texture/cube_centers.metal) already
+  selects the primary tap in place of each inactive neighbor before
+  testing whether the packed RGB sum fits in one word. The primary
+  weight is positive, including at a cube corner. If the sum needs the
+  wider RGB accumulator, repeating the selected primary bits with a
+  weight of zero leaves both the integer sum and the special-value
+  maximum unchanged. This removes three weight tests per
+  fallback without reading an absent texel. It leaves signed formats,
+  corner division, mip interpolation and the
+  [packed sampling requirements](../../../d3d12-metal/NATIVE_CUBE_FILTER.md)
+  intact.
+
+Run the emitter tests first. The two offline checks need the Metal tools.
+Repeat the final dispatch with Metal API and shader validation enabled.
+
+```sh
+compute_checks() {
+  cargo test --locked -p dxil-metal --lib --target aarch64-apple-darwin \
+    --features experimental-static-runs,experimental-cube-terms \
+    -- --test-threads=1 "$@"
+}
+compute_checks native_dxil::tests::static_run:: native_dxil::tests::sampler_lod::centers::terms::
+compute_checks --ignored --exact native_dxil::tests::static_run::compile_static_run_for_apple_targets
+compute_checks --ignored --exact native_dxil::tests::sampler_lod::centers::terms::compile_masked_rgb_terms_for_each_target
+compute_checks --ignored --exact native_dxil::tests::gpu::static_run::preserve_every_prefix_of_a_static_run
+```
+
 For compute, `terminal_texture_writes` can omit the per-thread fence after
 an ordinary texture store. [MSL §6.13.17](https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf)
 defines the fence in terms of later reads by that thread. The pass walks
