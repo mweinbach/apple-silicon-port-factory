@@ -394,6 +394,8 @@ pub(super) struct Tr<'a> {
     pub(super) target_host: bool,
     /// Register-only callee proved inside the current immutable AOT text.
     pub(super) inline_leaf: Option<region::leaf::Leaf>,
+    /// Immutable bounds of a private read/write PE section, when proved.
+    pub(super) aot_ram: Option<(usize, usize)>,
     /// Optional PE `IMAGE_VOLATILE_METADATA` table for the module containing this block
     /// (`PORT_JIT_VOLATILE_META=1`), enabling safe TSO elision for non-volatile accesses
     /// inside compiler-certified covered ranges.

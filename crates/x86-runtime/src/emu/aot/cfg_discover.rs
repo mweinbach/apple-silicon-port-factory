@@ -221,6 +221,7 @@ pub(super) unsafe fn discover_with_threads_qos(
 ) -> (Vec<u64>, Closure) {
     // A pool is reused across modules. Replace the previous module's permissions.
     pool.text = unsafe { super::format::region_text(base, size) };
+    pool.ram = unsafe { super::format::region_ram(base, size) };
     discover_inner(None, Some(pool), base, size, prof, depth, threads, worker_qos)
 }
 

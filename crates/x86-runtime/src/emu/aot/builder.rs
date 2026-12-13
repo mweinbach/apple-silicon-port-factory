@@ -37,11 +37,12 @@ pub(super) const PARALLEL_WORKER_STACK: usize = 8 << 20;
 pub(super) struct WorkerCaches {
     caches: Vec<Box<BlockCache>>,
     pub(super) text: Vec<(usize, usize)>,
+    pub(super) ram: Option<(usize, usize)>,
 }
 
 impl WorkerCaches {
     pub(super) fn new() -> Self {
-        Self { caches: Vec::new(), text: Vec::new() }
+        Self { caches: Vec::new(), text: Vec::new(), ram: None }
     }
     pub(super) fn get_one(&mut self) -> *mut BlockCache {
         if self.caches.is_empty() {
@@ -244,7 +245,7 @@ impl ChunkAssembler {
 /// region at `vbase`. Blocks the translator rejects are skipped (the JIT handles them).
 #[cfg_attr(not(test), allow(dead_code))]
 pub(super) unsafe fn build_image(bc: *mut BlockCache, ips: &[u64], vbase: usize) -> Option<Image> {
-    unsafe { build_image_with_limits(bc, ips, vbase, AOT_BANK_SPAN, MAX_CODE, &[]) }
+    unsafe { build_image_with_limits(bc, ips, vbase, AOT_BANK_SPAN, MAX_CODE, &[], None) }
 }
 
 pub(super) unsafe fn build_image_with_limits(
@@ -254,6 +255,7 @@ pub(super) unsafe fn build_image_with_limits(
     bank_span: usize,
     max_code: usize,
     text: &[(usize, usize)],
+    ram: Option<(usize, usize)>,
 ) -> Option<Image> {
     let mut stub_buf = vec![0u32; AOT_STUBS_BYTES / 4];
     let offs = jit::aot_emit_stubs(stub_buf.as_mut_ptr(), vbase)?;
@@ -262,6 +264,7 @@ pub(super) unsafe fn build_image_with_limits(
     let mut scratch = Vec::new();
     let mut tr_scratch = jit::TrScratch::new();
     tr_scratch.aot_text.extend_from_slice(text);
+    tr_scratch.aot_ram = ram;
     for &ip in ips {
         if let Some(b) = jit::aot_translate(
             bc,
@@ -293,7 +296,7 @@ pub(in crate::emu) unsafe fn build_image_for_test_with_limits(
     bank_span: usize,
     max_code: usize,
 ) -> Option<Image> {
-    build_image_with_limits(bc, ips, BUILD_VBASE, bank_span, max_code, &[])
+    build_image_with_limits(bc, ips, BUILD_VBASE, bank_span, max_code, &[], None)
 }
 
 /// Translate `ips` (sorted, deduplicated) in AOT emission mode using up to `threads` worker
@@ -378,7 +381,7 @@ pub(super) unsafe fn build_image_with_threads_pcmap(
     if workers == 1 && !emit_spans {
         // SAFETY: the worker cache belongs exclusively to this single-threaded build.
         return unsafe {
-            build_image_with_limits(pool.get_one(), ips, vbase, bank_span, max_code, &pool.text)
+            build_image_with_limits(pool.get_one(), ips, vbase, bank_span, max_code, &pool.text, pool.ram)
         }.map(|img| (img, Vec::new()));
     }
     let mut stub_buf = vec![0u32; AOT_STUBS_BYTES / 4];
@@ -405,6 +408,7 @@ pub(super) unsafe fn build_image_with_threads_pcmap(
         let mut scratch = Vec::new();
         let mut tr_scratch = jit::TrScratch::new();
         tr_scratch.aot_text.clone_from(&pool.text);
+        tr_scratch.aot_ram = pool.ram;
         for &ip in ips {
             if let Some((b, spans)) = jit::aot_translate_with_spans(
                 bcp, ip, vbase + PARALLEL_VOFF, vbase, &offs, &mut scratch, &mut tr_scratch,
@@ -422,6 +426,7 @@ pub(super) unsafe fn build_image_with_threads_pcmap(
         let chunk_len = (ips.len() / (workers * 8)).clamp(1, 256);
         let jobs = std::sync::Mutex::new(ips.chunks(chunk_len));
         let text = pool.text.clone();
+        let ram = pool.ram;
         let worker_bcs = pool.ensure(workers);
         std::thread::scope(|scope| {
             let (announce, sequence) = std::sync::mpsc::channel();
@@ -447,6 +452,7 @@ pub(super) unsafe fn build_image_with_threads_pcmap(
                         let mut scratch = Vec::with_capacity(jit::AOT_MAX_BLOCK_BYTES / 4);
                         let mut tr_scratch = jit::TrScratch::new();
                         tr_scratch.aot_text.clone_from(text);
+                        tr_scratch.aot_ram = ram;
                         loop {
                             let slice = {
                                 let mut pending = jobs.lock().unwrap();
@@ -875,6 +881,12 @@ impl VerifyAotBatch {
     pub(in crate::emu) unsafe fn build_for_text(
         ips: &[u64], threads: usize, text: &[(usize, usize)],
     ) -> Option<Self> {
+        unsafe { Self::build_for_ranges(ips, threads, text, None) }
+    }
+
+    pub(in crate::emu) unsafe fn build_for_ranges(
+        ips: &[u64], threads: usize, text: &[(usize, usize)], ram: Option<(usize, usize)>,
+    ) -> Option<Self> {
         if ips.is_empty() || !jit_writable() {
             return None;
         }
@@ -883,6 +895,7 @@ impl VerifyAotBatch {
         sorted.dedup();
         let mut pool = WorkerCaches::new();
         pool.text.extend_from_slice(text);
+        pool.ram = ram;
         let build_threads = if sorted.len() >= PARALLEL_MIN_BLOCKS {
             threads.max(1)
         } else {

@@ -5468,3 +5468,87 @@ fn aot_parallel_stream_stops_at_code_limit_and_keeps_order() {
         }
     }
 }
+
+#[test]
+fn private_atomic_range_is_bound_to_the_optimized_image_hash() {
+    let mut buf = vec![0u8; 0x4000];
+    let base = buf.as_ptr() as usize;
+    init_synth_pe(&mut buf, base as u64, 0x1000, 0x1000, 0x1000, 0x2000, 0x1000, None, None);
+    let data = 0x58 + 240 + 40;
+    let write = |buf: &mut [u8], off: usize, value: u32| {
+        buf[off..off + 4].copy_from_slice(&value.to_le_bytes());
+    };
+    let saved = jit::test_knobs();
+    let enabled = |on| jit::test_set_knobs(jit::TestKnobs { aot_opt: Some(on), ..saved });
+    let range = || unsafe { super::format::region_ram(base, 0x4000) };
+    let matches = |digest| unsafe { super::format::matches_static_image(base, 0x4000, digest) };
+    write(&mut buf, data + 36, 0x4000_0040);
+    enabled(true);
+    assert!(range().is_none());
+    let legacy = unsafe { module_key(base, 0x4000) }.image_hash;
+    write(&mut buf, data + 36, 0xc000_0040);
+    assert_eq!(range(), Some((base + 0x2000, base + 0x3000)));
+    let digest = unsafe { module_key(base, 0x4000) }.image_hash;
+    assert_ne!(digest, legacy);
+    assert!(matches(legacy), "legacy code uses no private data guard");
+    buf[0x2200] ^= 0x5a;
+    assert!(matches(digest), "mutable contents do not affect the range key");
+    enabled(false);
+    assert!(range().is_none());
+    assert!(matches(digest));
+    enabled(true);
+    for flags in [
+        0x4000_0040, // read-only
+        0x8000_0040, // write-only
+        0xe000_0040, // executable
+        0xc200_0040, // discardable
+        0xc400_0040, // non-cacheable
+        0xd000_0040, // shared
+    ] {
+        write(&mut buf, data + 36, flags);
+        assert!(range().is_none());
+        assert!(!matches(digest));
+    }
+    write(&mut buf, data + 36, 0xc000_0040);
+    let opt = 0x58;
+    for (off, invalid, initial) in [
+        (opt + 60, 0x2010, 0x400), // candidate overlaps PE headers
+        (opt + 60, 0x80, 0x400),   // section table outside headers
+        (opt + 108, 17, 16),       // directories extend into section table
+    ] {
+        write(&mut buf, off, invalid);
+        assert!(range().is_none());
+        assert!(!matches(digest));
+        write(&mut buf, off, initial);
+    }
+    // Malformed load config and non-null VolatileMetadataPointer both
+    // disable prediction, even if the volatile table cannot be parsed.
+    let dir = opt + 112 + 10 * 8;
+    let lc = 0x3011;
+    write(&mut buf, dir, lc as u32);
+    write(&mut buf, dir + 4, 0x108);
+    write(&mut buf, lc, 0x108);
+    assert!(matches(digest));
+    for (off, invalid, initial) in [
+        (dir, 0, lc as u32),
+        (dir, 0x3ffc, lc as u32),
+        (dir + 4, 0x107, 0x108),
+        (lc, 0, 0x108),
+        (lc, 0x104, 0x108),
+        (lc + 0x100, 1, 0),
+        (lc + 0x104, 1, 0),
+    ] {
+        write(&mut buf, off, invalid);
+        assert!(range().is_none());
+        assert!(!matches(digest));
+        write(&mut buf, off, initial);
+    }
+    assert!(matches(digest));
+    write(&mut buf, dir, 0);
+    write(&mut buf, dir + 4, 0);
+    write(&mut buf, data + 8, 0x800);
+    assert!(!matches(digest));
+    write(&mut buf, data + 12, 0x1fff);
+    assert!(range().is_none());
+    jit::test_set_knobs(saved);
+}

@@ -336,6 +336,66 @@ unsafe fn code_sections(base: usize, size: usize, immutable: bool) -> Vec<(usize
 /// Non-executable initialized data sections `[start, end)` of the PE32+ AMD64 image mapped at
 /// `[base, base + size)`, excluding PE headers `[0..0x400)` and discardable sections.
 pub(super) unsafe fn data_sections(base: usize, size: usize) -> Vec<(usize, usize)> {
+    unsafe { initialized_sections(base, size, false) }
+}
+
+/// A conservative range for same-address atomic runs. Only a private,
+/// initialized, cached, read/write PE section qualifies. Take the largest
+/// to bound the run-time check to one interval. The immutable code check
+/// rejects overlapping or malformed mappings. No data bytes are read.
+pub(super) unsafe fn region_ram(base: usize, size: usize) -> Option<(usize, usize)> {
+    if !jit::aot_opt_enabled() || unsafe { code_sections(base, size, true) }.is_empty() {
+        return None;
+    }
+    unsafe { private_ram(base, size) }
+}
+
+unsafe fn private_ram(base: usize, size: usize) -> Option<(usize, usize)> {
+    unsafe { initialized_sections(base, size, true) }.into_iter().max_by_key(|&(lo, hi)| hi - lo)
+}
+
+/// A missing volatile table and an unreadable one both produce `None` in
+/// the volatile parser. For an ordinary-RAM proof require the former.
+/// Validate the directory before examining any part of the load config.
+fn private_section_floor(
+    opt: usize,
+    table: usize,
+    table_end: usize,
+    size: usize,
+    rd32: impl Fn(usize) -> u32,
+) -> Option<usize> {
+    if table - opt < 112 {
+        return None;
+    }
+    let headers = rd32(opt + 60) as usize;
+    let dirs = rd32(opt + 108) as usize;
+    if !(table_end..=size).contains(&headers) || dirs > (table - opt - 112) / 8 {
+        return None;
+    }
+    if dirs > 10 {
+        let cfg = opt + 112 + 10 * 8;
+        let rva = rd32(cfg) as usize;
+        let len = rd32(cfg + 4) as usize;
+        if rva != 0 || len != 0 {
+            if rva == 0 || len < 4 || rva.checked_add(len)? > size {
+                return None;
+            }
+            let used = rd32(rva) as usize;
+            if !(4..=len).contains(&used) {
+                return None;
+            }
+            // IMAGE_LOAD_CONFIG_DIRECTORY64.VolatileMetadataPointer
+            if used > 0x100
+                && (used < 0x108 || rd32(rva + 0x100) != 0 || rd32(rva + 0x104) != 0)
+            {
+                return None;
+            }
+        }
+    }
+    Some(headers.max(0x1000))
+}
+
+unsafe fn initialized_sections(base: usize, size: usize, private_only: bool) -> Vec<(usize, usize)> {
     const CNT_CODE: u32 = 0x20;
     const CNT_INIT_DATA: u32 = 0x40;
     const MEM_DISCARDABLE: u32 = 0x0200_0000;
@@ -360,6 +420,14 @@ pub(super) unsafe fn data_sections(base: usize, size: usize) -> Vec<(usize, usiz
     if table_end > size {
         return out;
     }
+    let floor = if private_only {
+        let Some(floor) = private_section_floor(nt_end, table, table_end, size, rd32) else {
+            return out;
+        };
+        floor
+    } else {
+        0x400
+    };
     for i in 0..nsec {
         let e = table + i * 40;
         let vsize = rd32(e + 8) as usize;
@@ -370,6 +438,19 @@ pub(super) unsafe fn data_sections(base: usize, size: usize) -> Vec<(usize, usiz
             || vsize == 0
         {
             continue;
+        }
+        if private_only {
+            const MEM_READ: u32 = 0x4000_0000;
+            const MEM_WRITE: u32 = 0x8000_0000;
+            // Require exactly these characteristics. In particular, never
+            // assume ordinary memory for shared or non-cacheable sections.
+            if ch != (MEM_READ | MEM_WRITE | CNT_INIT_DATA)
+                || va < floor
+                || vsize < 8
+                || va.saturating_add(vsize) > size
+            {
+                continue;
+            }
         }
         let start = va.max(0x400);
         let end = va.saturating_add(vsize).min(size);
@@ -388,7 +469,8 @@ pub(super) unsafe fn image_hash(base: usize, size: usize) -> [u64; 2] {
 
 /// Signed objects embed the builder's image hash. Either compiler mode
 /// may have produced the object, independently of this process's settings.
-/// Hash the executable bytes once and check both existing key formats.
+/// Hash executable bytes once. Retain support for optimized images
+/// predating the optional private-data range in the translation key.
 pub(super) unsafe fn matches_static_image(base: usize, size: usize, expected: [u64; 2]) -> bool {
     let sections = unsafe { exec_sections(base, size) };
     if sections.is_empty() {
@@ -397,7 +479,8 @@ pub(super) unsafe fn matches_static_image(base: usize, size: usize, expected: [u
     let h = unsafe { hash_code(base, size, &sections) };
     unsafe {
         finish_image_hash(h.clone(), base, size, false) == expected
-            || finish_image_hash(h, base, size, true) == expected
+            || finish_image_hash(h.clone(), base, size, true) == expected
+            || finish_image_hash_inner(h, base, size, true, false) == expected
     }
 }
 
@@ -410,14 +493,28 @@ unsafe fn hash_code(base: usize, size: usize, sections: &[(usize, usize)]) -> H1
     h
 }
 
-unsafe fn finish_image_hash(mut h: H128, base: usize, size: usize, regions: bool) -> [u64; 2] {
+unsafe fn finish_image_hash(h: H128, base: usize, size: usize, regions: bool) -> [u64; 2] {
+    unsafe { finish_image_hash_inner(h, base, size, regions, true) }
+}
+
+unsafe fn finish_image_hash_inner(
+    mut h: H128, base: usize, size: usize, regions: bool, bind_ram: bool,
+) -> [u64; 2] {
     // The same instruction bytes can be mapped with different section permissions.
     // Bind eligibility to the key, using RVAs so rebasing does not change the digest.
     if regions {
         h.word(u64::from_le_bytes(*b"REGION01"));
-        for (s, e) in unsafe { code_sections(base, size, true) } {
+        let code = unsafe { code_sections(base, size, true) };
+        for &(s, e) in &code {
             h.word((s - base) as u64);
             h.word((e - base) as u64);
+        }
+        if bind_ram && !code.is_empty() {
+            if let Some((s, e)) = unsafe { private_ram(base, size) } {
+                h.word(u64::from_le_bytes(*b"AOTRAM01"));
+                h.word((s - base) as u64);
+                h.word((e - base) as u64);
+            }
         }
     }
     if let Some(vm) = super::volatile::parse_mapped_volatile_metadata(base, size) {

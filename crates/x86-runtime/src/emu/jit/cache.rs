@@ -2304,6 +2304,8 @@ pub(super) unsafe fn prep_block_with(
 pub(in crate::emu) struct TrScratch {
     /// Immutable executable sections of the current mapped PE, empty for live JIT.
     pub(in crate::emu) aot_text: Vec<(usize, usize)>,
+    /// Optional cache-keyed bounds for ordinary data in the same PE.
+    pub(in crate::emu) aot_ram: Option<(usize, usize)>,
     pub(super) info_factory: iced_x86::InstructionInfoFactory,
     pub(super) side_exits: Vec<SideExit>,
     pub(super) slow: Vec<SlowMem>,
@@ -2332,6 +2334,7 @@ impl TrScratch {
     pub(in crate::emu) fn new() -> Self {
         Self {
             aot_text: Vec::new(),
+            aot_ram: None,
             info_factory: iced_x86::InstructionInfoFactory::new(),
             side_exits: Vec::new(),
             slow: Vec::new(),
@@ -2439,6 +2442,7 @@ pub(super) fn new_tr<'a>(
         rdtscp_slow: st.rdtscp_slow,
         target_host: p.target_host,
         inline_leaf: None,
+        aot_ram: if aot { sc.aot_ram } else { None },
         vol_meta: if mem::volatile_meta_enabled() && !ops.is_empty() {
             let lo = to_mapped_addr(ops[0].ip);
             let last = ops[ops.len() - 1];

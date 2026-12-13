@@ -18,6 +18,9 @@ impl Tr<'_> {
         {
             return false;
         }
+        if end <= 2 {
+            return self.batch_ram_updates(end, counter, wide);
+        }
         // LEA desired,[rax + index]; LOCK CMPXCHG [base],desired;
         // MOV rax,desired. The final MOV replaces RAX on both outcomes.
         // The loop countdown replaces every arithmetic flag.
@@ -65,6 +68,86 @@ impl Tr<'_> {
             tr.a.mov_rr(true, g(0), d);
             tr.next_atomic(wide, c, top);
         });
+        true
+    }
+
+    fn batch_ram_updates(&mut self, end: usize, counter: u8, wide: bool) -> bool {
+        let Some((lo, hi)) = self.aot_ram else {
+            return false;
+        };
+        let (atom, tmp) = match &self.ops[..end] {
+            [op] if op.x == 0 && op.r1 == counter => (*op, None),
+            [mov, op]
+                if op.x == 14
+                    && mov.kind == K_MOV_RR
+                    && mov.w == 64
+                    && mov.r0 == op.r1
+                    && mov.r1 == counter
+                    && op.r1 < 16
+                    && ![counter, op.base, 4].contains(&op.r1) =>
+            {
+                (*op, Some(g(op.r1)))
+            }
+            _ => return false,
+        };
+        let base = atom.base;
+        if atom.kind != K_ATOMIC
+            || atom.w != 64
+            || atom.r0 != 0
+            || atom.index != RNONE
+            || atom.disp != 0
+            || base >= 16
+            || base == counter
+            || base == 4
+            || self.is_explicit_volatile(end - 1)
+            || hi.saturating_sub(lo) < 8
+        {
+            return false;
+        }
+
+        // Do not speculate even an extra failed comparison on an arbitrary
+        // address. The complete word must lie in the keyed private PE range.
+        self.a.mov_imm(true, T0, lo as u64);
+        self.a.addsub_rr(true, true, false, T0, g(base), T0, 0);
+        self.a.mov_imm(true, T1, (hi - lo - 8) as u64);
+        self.a.addsub_rr(true, true, true, ZR, T0, T1, 0);
+        let outside = self.a.bcond(HI);
+        self.atomic_window(base, counter, wide, |tr| {
+            let c = g(counter);
+            let addr = g(base);
+            let src = tmp.unwrap_or(c);
+            if let Some(t) = tmp {
+                tr.a.mov_rr(true, t, c);
+            }
+            // Seed the expected next word with a real atomic addition.
+            // On interference, a failed CAS has committed no addition:
+            // take the same LDADDAL once and restart from its old value.
+            let seed = tr.a.pos;
+            tr.a.ldaddal(64, src, T0, addr);
+            tr.a.addsub_rr(true, false, false, T1, T0, src, 0);
+            let seeded = tr.a.b();
+            let top = tr.a.pos;
+            if let Some(t) = tmp {
+                tr.a.mov_rr(true, t, c);
+            }
+            tr.a.mov_rr(true, T0, T2);
+            tr.a.addsub_rr(true, false, false, T1, T0, src, 0);
+            tr.a.casl(64, T0, T1, addr);
+            tr.a.addsub_rr(true, true, true, ZR, T0, T2, 0);
+            let commit = tr.a.bcond(EQ);
+            tr.a.dmb_ish();
+            let retry = tr.a.b();
+            tr.a.patch(retry, seed);
+            tr.a.bind(seeded);
+            tr.a.bind(commit);
+            tr.a.dmb_ish();
+            if let Some(t) = tmp {
+                tr.a.mov_rr(true, t, T0);
+            }
+            tr.a.mov_rr(true, T2, T1);
+            tr.next_atomic(wide, c, top);
+        });
+        self.a.bind(outside);
         true
     }
 
