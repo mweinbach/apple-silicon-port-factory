@@ -670,6 +670,73 @@ be added. With only one pair per route, launch order is confounded
 with route. These runs supplied no independent frame readback and
 cannot establish an approved host or compiler change.
 
+### Sharing guarded read helpers
+
+The first entry can reach **112 branches and 29 selects** across all
+its functions. The cutout reaches **124 and 31**. The table counts
+each reachable AIR function once. The part before the slash counts
+only the entry. A conditional branch is a subset of the branches.
+The two native pilots use the same original shader inputs and
+`metalfe-32023.928.1`. These are offline experiments.
+
+| Fragment and library | Branches | Conditional | Selects | Reachable operations |
+|---|---:|---:|---:|---:|
+| First, converter | 82 / 82 | 44 / 44 | 33 / 33 | 2,910 |
+| First, checked read helpers | 82 / 112 | 46 / 61 | 20 / 29 | 2,713 |
+| First, also simplify mip and neighbor bounds | 82 / 112 | 46 / 61 | 20 / 29 | 2,700 |
+| Cutout, converter | 87 / 89 | 48 / 49 | 34 / 34 | 3,016 |
+| Cutout, checked read helpers | 92 / 124 | 52 / 68 | 22 / 31 | 2,857 |
+| Cutout, also simplify mip and neighbor bounds | 92 / 124 | 52 / 68 | 22 / 31 | 2,844 |
+
+Moving the repeated eight-read and eighteen-read sequences into helpers
+took the first fragment from 117 to 114 branches. Removing one redundant
+test from each helper brought it to 112. Every call still tests the
+physical texture immediately before passing the same immutable descriptor
+to the helper. Four such checks remain in the entry. The call cannot
+cross an update to that descriptor.
+
+The difference of 17 conditional branches on the first fragment has
+several causes. The counts below group each predicate by the immediate
+decision in the disassembly. They describe this particular lowering.
+The converter can implement some of the same decisions inside a
+hardware gradient sample.
+
+| Decision | Converter | Checked helpers |
+|---|---:|---:|
+| Directory admission, physical nulls, quad votes and fault handling | 0 | 18 |
+| Footprint, ellipse, overflow and small inputs | 0 | 5 |
+| Tap count and reuse of a sample sequence | 0 | 3 |
+| Loops, feature masks and guarded division | 17 | 17 |
+| Mip and coordinate tests | 10 | 6 |
+| Other arithmetic and coverage | 17 | 12 |
+| **All reachable conditional branches** | **44** | **61** |
+
+Two changes saved arithmetic in both programs. Cap the lower mip at
+the last level before forming its neighbor, preserving the fractional
+weight wherever two levels contribute. For the eighteen-read helper,
+the caller has already rejected coordinates outside the unit interval.
+The existing maximum maps NaNs to zero. With a nonempty power-of-two
+extent up to 32,768, the floored coordinate is between zero and the
+last texel. Unsigned saturating subtraction handles the lower neighbor.
+The upper neighbor can equal the extent. Preserve that out-of-range
+read, including the format's defaults for absent components. Clamping it
+to the last texel changes the filter.
+
+The following alternatives exposed extra work or a correctness risk.
+
+* Grouping read pairs increased the first program to 117 branches and
+  six sample sites. Changing the order of the tap tests also produced
+  six or seven sites, up from five.
+* Separating required and optional texture calls kept every branch and
+  added eight operations to each program.
+* A selector test covered 7,680 record states. A stale nonzero record
+  can contain a null texture and a bad zero record can contain a live
+  texture. A record number cannot establish physical presence by itself.
+
+The static comparison and CPU boundary tests leave GPU output, time per
+draw and frame pacing open for these particular variants. The gameplay
+measurements below use the variants identified in each section.
+
 ## What actually ran
 
 One separate diagnostic counted 26,146 live fragment invocations on a
