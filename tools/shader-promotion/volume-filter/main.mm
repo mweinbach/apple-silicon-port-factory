@@ -18,8 +18,9 @@ struct Vector {
 };
 struct Output {
     Vector exact, original, expanded, first, wide_first, wrong, echo;
+    Vector points, shifted, coverage;
 };
-static_assert(sizeof(Output) == 7 * 16);
+static_assert(sizeof(Output) == 10 * 16);
 static void require(bool ok, const char *label, NSError *error = nil) {
     if (!ok) {
         fprintf(stderr, "%s: %s\n", label, error ? error.description.UTF8String : "check failed");
@@ -148,6 +149,7 @@ static void fill(int mode, std::vector<Word> &src, std::vector<Vector> &floats, 
 struct Differences {
     uint64_t lanes = 0, packed = 0, wide = 0, narrowed = 0, different = 0;
     uint32_t maxPacked = 0, maxWide = 0;
+    uint64_t taps = 0, missed = 0, shifted = 0;
 };
 static Word distance(Word x, Word y) { return std::max(x, y) - std::min(x, y); }
 int main() {
@@ -248,6 +250,21 @@ int main() {
                     require(got.original.a[3] == want.a[3] && got.expanded.a[3] == want.a[3],
                             "alpha");
                     auto &e = err[i & 3u];
+                    Word mask = 1, visits = 1;
+                    for (int axis = 0; axis < 3; ++axis) {
+                        if ((in.a[axis] & 255u) != 0) {
+                            mask |= mask << (1u << axis);
+                            visits *= 2;
+                        }
+                    }
+                    require(got.coverage.a[0] == mask && got.coverage.a[1] == visits &&
+                                got.coverage.a[2] == i && got.coverage.a[3] == ~i,
+                            "point sample footprint");
+                    e.taps += visits;
+                    e.missed += memcmp(&got.points, &want, sizeof(want)) != 0;
+                    const auto &neighbor = floats.at(index((in.a[0] >> 8) + 1, in.a[1] >> 8, in.a[2] >> 8));
+                    require(!memcmp(&got.shifted, &neighbor, sizeof(neighbor)), "point sample offset");
+                    e.shifted += memcmp(&got.shifted, &first, sizeof(first)) != 0;
                     for (int c = 0; c < 3; ++c) {
                         Word a = got.original.a[c], b = got.expanded.a[c], v = want.a[c];
                         if ((!e.packed && a != v) || (!e.wide && b != v)) {
@@ -271,6 +288,9 @@ int main() {
                            "narrowed=%llu maxPacked=%u maxWide=%u\n",
                            mode, d, e.lanes, e.packed, e.wide, e.different, e.narrowed, e.maxPacked,
                            e.maxWide);
+                    printf("points mode=%d axes=%d visits=%llu missed=%llu shifted=%llu\n",
+                           mode, d, e.taps, e.missed, e.shifted);
+                    require(!e.missed && e.shifted, "point sample agreement and sensitivity");
                     require(e.lanes == 3u * (count / 4), "coverage");
                     if (!d)
                         require(!e.packed && !e.wide && !e.narrowed, "texel centers");

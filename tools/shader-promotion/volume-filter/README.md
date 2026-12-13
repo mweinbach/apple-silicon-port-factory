@@ -8,10 +8,14 @@ Choose a new directory for the results.
 bash tools/shader-promotion/volume-filter/run.sh out/volume-filter
 ```
 
-The test compares three ways to filter the same 32 × 32 × 32 volume.
+The test compares four ways to filter the same 32 × 32 × 32 volume.
 
 * The compiler's [spatial helper](../../../crates/dxil-metal/src/native_dxil/texture/volume_weights.metal)
   reads the packed texture at integer texel coordinates.
+* The same helper samples at texel centers using normalized coordinates,
+  nearest filtering and constant three-dimensional offsets. The CPU
+  checks the bit pattern of all four channels and independently derives
+  the expected neighbor mask and fetch count for each sample.
 * The GPU samples that RG11B10Float texture with linear filtering.
 * The GPU samples an RGBA32Float texture containing the exact same channel
   values after expansion. Alpha is one in both views.
@@ -37,6 +41,12 @@ alpha, point reads, input echoes, canaries and command completion separately.
 `maxWide` report the largest bit distance for the nonnegative results.
 `narrowed` measures a deliberately rounded binary16 control. The first
 examples include the deterministic case number and raw binary32 words.
+
+Each `points` row counts visits to the fetch callback, mismatching
+four-channel results and the cases where a one-texel shift changed
+the first tap. The shifted sample must also match the CPU's adjacent
+texel. Counts refer to shader behavior at the helper boundary. Actual
+GPU instruction counts require separate measurement.
 
 A successful run requires exact software results, exact centers and a
 sensitive negative control. The script compares complete output with and

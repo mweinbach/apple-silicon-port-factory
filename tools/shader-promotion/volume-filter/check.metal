@@ -6,6 +6,7 @@ struct Axis { int2 p; uint f; };
 
 struct Output {
     uint4 exact, original, expanded, first, wide_first, wrong, echo;
+    uint4 points, shifted, coverage;
 };
 
 kernel void test_volume(texture3d<float> packed [[texture(0)]],
@@ -24,6 +25,35 @@ kernel void test_volume(texture3d<float> packed [[texture(0)]],
     auto read = [&](uint3 t) { return packed.read(t, 0u); };
     // Use the compiler helper without changing its precision or tap order.
     auto ans = pf_volume_taps(PFRgbSum<44>{}, x, y, z, float4(0.0f), read);
+    // The same compiler helper decides which neighbors have positive weight.
+    // Explicit offsets in sample() must be constant expressions.
+    constexpr sampler point(coord::normalized, address::clamp_to_edge, filter::nearest, mip_filter::none);
+    float3 size(packed.get_width(), packed.get_height(), packed.get_depth());
+    float3 origin = (float3(p) + 0.5f) / size;
+    uint mask = 0u, visits = 0u;
+    auto fetch = [&](uint3 t) {
+        uint3 d = t - uint3(p);
+        ++visits;
+        if (any(d > 1u)) {
+            mask |= 0x100u;
+            return float4(0.0f);
+        }
+        uint bit = d.x + 2u * d.y + 4u * d.z;
+        mask |= 1u << bit;
+        switch (bit) {
+            case 0: return packed.sample(point, origin, level(0.0f), int3(0, 0, 0));
+            case 1: return packed.sample(point, origin, level(0.0f), int3(1, 0, 0));
+            case 2: return packed.sample(point, origin, level(0.0f), int3(0, 1, 0));
+            case 3: return packed.sample(point, origin, level(0.0f), int3(1, 1, 0));
+            case 4: return packed.sample(point, origin, level(0.0f), int3(0, 0, 1));
+            case 5: return packed.sample(point, origin, level(0.0f), int3(1, 0, 1));
+            case 6: return packed.sample(point, origin, level(0.0f), int3(0, 1, 1));
+            case 7: return packed.sample(point, origin, level(0.0f), int3(1, 1, 1));
+        }
+        mask |= 0x200u;
+        return float4(0.0f);
+    };
+    auto points = pf_volume_taps(PFRgbSum<44>{}, x, y, z, float4(0.0f), fetch);
     auto a = packed.sample(linear, u, level(0.0f));
     auto b = wide.sample(linear, u, level(0.0f));
     Output out;
@@ -34,5 +64,8 @@ kernel void test_volume(texture3d<float> packed [[texture(0)]],
     out.wide_first = as_type<uint4>(wide.read(uint3(p), 0u));
     out.wrong = as_type<uint4>(float4(half4(ans)));
     out.echo = v;
+    out.points = as_type<uint4>(points);
+    out.shifted = as_type<uint4>(packed.sample(point, origin, level(0.0f), int3(1, 0, 0)));
+    out.coverage = uint4(mask, visits, i, ~i);
     results[i] = out;
 }
